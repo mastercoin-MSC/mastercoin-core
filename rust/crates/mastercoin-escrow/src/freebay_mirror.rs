@@ -128,11 +128,14 @@ pub const MAX_MIRROR_SEALED_LISTINGS: usize = 512;
 /// Bounded mirror retention cap for `MSCM1` hybrid-PQ stealth communication envelopes.
 pub const MAX_MIRROR_STEALTH_ENVELOPES: usize = 1_024;
 
-/// Maximum persisted mirror feed snapshot file size (64 MiB).
-pub const MAX_FREEBAY_FEED_FILE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum persisted mirror feed snapshot file size (`384 MiB`, accommodating all `8,192` signed
+/// slots plus isolated `512` `SealedListing` and `1,024` `StealthEnvelope` pools at max JSON size).
+pub const MAX_FREEBAY_FEED_FILE_BYTES: usize = 384 * 1024 * 1024;
 
-const MAX_FREEBAY_FEED_PAYLOAD_BYTES: usize = MAX_FREEBAY_FEED_FILE_BYTES - (256 * 1024);
-const MAX_FREEBAY_SYNC_PAGES: usize = 64;
+const MAX_SIGNED_FEED_PAYLOAD_BYTES: usize = 321 * 1024 * 1024;
+const MAX_ANON_FEED_PAYLOAD_BYTES: usize = 61 * 1024 * 1024;
+const MAX_FREEBAY_FEED_PAYLOAD_BYTES: usize = MAX_FREEBAY_FEED_FILE_BYTES - (512 * 1024);
+const MAX_FREEBAY_SYNC_PAGES: usize = 128;
 const SERVER_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -2030,7 +2033,23 @@ impl FreebayMirrorState {
             let added = e.canonical.len() + usize::from(idx > 0);
             total_payload_bytes = total_payload_bytes.saturating_add(added);
         }
-        if total_payload_bytes > MAX_FREEBAY_FEED_PAYLOAD_BYTES {
+        let mut signed_payload_bytes = 0usize;
+        let mut anon_payload_bytes = 0usize;
+        for e in &entries {
+            match e.retention {
+                MirrorEntryRetention::Signed { .. } => {
+                    signed_payload_bytes = signed_payload_bytes.saturating_add(e.canonical.len());
+                }
+                MirrorEntryRetention::SealedListing { .. }
+                | MirrorEntryRetention::StealthEnvelope { .. } => {
+                    anon_payload_bytes = anon_payload_bytes.saturating_add(e.canonical.len());
+                }
+            }
+        }
+        if signed_payload_bytes > MAX_SIGNED_FEED_PAYLOAD_BYTES
+            || anon_payload_bytes > MAX_ANON_FEED_PAYLOAD_BYTES
+            || total_payload_bytes > MAX_FREEBAY_FEED_PAYLOAD_BYTES
+        {
             return Err((429, "freebay mirror feed byte capacity reached".to_string()));
         }
         Ok(Self {
