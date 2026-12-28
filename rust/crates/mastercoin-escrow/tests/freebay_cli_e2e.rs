@@ -635,3 +635,569 @@ fn freebay_cli_adversarial_class_c_exodus_mainnet_witness_onion_and_flag_guards(
 
     let _ = dir.0.as_path();
 }
+
+#[test]
+fn freebay_cli_property_vault_binding_mirror_search_and_adversarial_e2e() {
+    use mastercoin_escrow::{
+        FreebayDcanProvenanceLog, FreebayFeedArtifact, FreebayProvenanceEventKind,
+        FREEBAY_DCAN_PROFILE, RECORD_CONTRACT_DCAN_PROFILE,
+    };
+    use mastercoin_tx::crypto::SecretKey;
+    use mastercoin_wire::ductor_anchor::{
+        ductor_profile_digest, DuctorL1Anchor, DUCTOR_BATCH_PROFILE_V1,
+    };
+
+    let dir = TempDir::new("property_vault");
+    let feed_file = dir.0.join("pv_mirror_feed.json");
+
+    let mut child = Command::new(bin())
+        .args([
+            "mirror-serve",
+            "--bind",
+            "127.0.0.1:0",
+            "--feed",
+            feed_file.to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mirror-serve");
+    let stdout = child.stdout.take().expect("child stdout");
+    let _daemon = ChildGuard(child);
+
+    let mut reader = BufReader::new(stdout);
+    let mut ready_line = String::new();
+    reader
+        .read_line(&mut ready_line)
+        .expect("read mirror-serve ready banner");
+    let mirror_addr = json_str_field(&ready_line, "listening");
+
+    let seller_kg = run_ok(&["keygen", "--network", "regtest"]);
+    let seller_wif = json_str_field(&seller_kg, "wif");
+    let seller_p2pkh = json_str_field(&seller_kg, "p2pkh_address");
+    let seller_sk = SecretKey::from_wif(&seller_wif).unwrap();
+
+    let arb_kg = run_ok(&["keygen", "--network", "regtest"]);
+    let arb_wif = json_str_field(&arb_kg, "wif");
+    let arb_pk = json_str_field(&arb_kg, "pubkey");
+
+    let seller_wif_file = dir.0.join("seller.wif");
+    fs::write(&seller_wif_file, format!("{seller_wif}\n")).unwrap();
+
+    let anchor_e1 = DuctorL1Anchor {
+        epoch_seq: 1,
+        entry_count: 3,
+        merkle_root: sha256(b"record-contract-porsche-911-title-root"),
+        profile_digest: ductor_profile_digest(RECORD_CONTRACT_DCAN_PROFILE),
+    };
+    let anchor_e1_hex = hex::encode(&anchor_e1.encode().unwrap());
+    let l1_txid_hex = "7c".repeat(32);
+
+    // 1. CLI flag validation negatives: unpaired flags, bad DCAN magic, wrong profile, zero txid
+    let unpaired_err = run_err(&[
+        "listing-create",
+        "--wif-file",
+        seller_wif_file.to_str().unwrap(),
+        "--network",
+        "regtest",
+        "--receive-address",
+        &seller_p2pkh,
+        "--title",
+        "Unpaired Vault Flag",
+        "--category",
+        "collectibles",
+        "--condition",
+        "good",
+        "--summary",
+        "Missing --dcan-anchor must fail",
+        "--asset",
+        "MSC",
+        "--property-id",
+        "1",
+        "--price-atomic",
+        "500000000",
+        "--vault-id",
+        "VAULT-ONLY-1",
+    ]);
+    assert!(
+        unpaired_err.contains("must both be provided together"),
+        "got: {unpaired_err}"
+    );
+
+    let txid_only_err = run_err(&[
+        "listing-create",
+        "--wif-file",
+        seller_wif_file.to_str().unwrap(),
+        "--network",
+        "regtest",
+        "--receive-address",
+        &seller_p2pkh,
+        "--title",
+        "Txid Without Vault",
+        "--category",
+        "collectibles",
+        "--condition",
+        "good",
+        "--summary",
+        "--dcan-txid alone must fail",
+        "--asset",
+        "MSC",
+        "--property-id",
+        "1",
+        "--price-atomic",
+        "500000000",
+        "--dcan-txid",
+        &l1_txid_hex,
+    ]);
+    assert!(
+        txid_only_err.contains("requires --vault-id and --dcan-anchor"),
+        "got: {txid_only_err}"
+    );
+
+    let mut bad_magic_raw = anchor_e1.encode().unwrap();
+    bad_magic_raw[0] = b'Z';
+    let bad_magic_err = run_err(&[
+        "listing-create",
+        "--wif-file",
+        seller_wif_file.to_str().unwrap(),
+        "--network",
+        "regtest",
+        "--receive-address",
+        &seller_p2pkh,
+        "--title",
+        "Bad DCAN Magic",
+        "--category",
+        "collectibles",
+        "--condition",
+        "good",
+        "--summary",
+        "Bad magic must fail",
+        "--asset",
+        "MSC",
+        "--property-id",
+        "1",
+        "--price-atomic",
+        "500000000",
+        "--vault-id",
+        "VAULT-BAD-MAGIC",
+        "--dcan-anchor",
+        &hex::encode(&bad_magic_raw),
+    ]);
+    assert!(bad_magic_err.contains("DCAN magic"), "got: {bad_magic_err}");
+
+    let wrong_prof_anchor = DuctorL1Anchor {
+        epoch_seq: 1,
+        entry_count: 1,
+        merkle_root: sha256(b"wrong-profile"),
+        profile_digest: ductor_profile_digest(DUCTOR_BATCH_PROFILE_V1),
+    };
+    let wrong_prof_err = run_err(&[
+        "listing-create",
+        "--wif-file",
+        seller_wif_file.to_str().unwrap(),
+        "--network",
+        "regtest",
+        "--receive-address",
+        &seller_p2pkh,
+        "--title",
+        "Wrong Profile Digest",
+        "--category",
+        "collectibles",
+        "--condition",
+        "good",
+        "--summary",
+        "Wrong profile must fail",
+        "--asset",
+        "MSC",
+        "--property-id",
+        "1",
+        "--price-atomic",
+        "500000000",
+        "--vault-id",
+        "VAULT-WRONG-PROF",
+        "--dcan-anchor",
+        &hex::encode(&wrong_prof_anchor.encode().unwrap()),
+    ]);
+    assert!(
+        wrong_prof_err.contains("profile_digest"),
+        "got: {wrong_prof_err}"
+    );
+
+    let zero_txid_err = run_err(&[
+        "listing-create",
+        "--wif-file",
+        seller_wif_file.to_str().unwrap(),
+        "--network",
+        "regtest",
+        "--receive-address",
+        &seller_p2pkh,
+        "--title",
+        "Zero L1 Anchor Txid",
+        "--category",
+        "collectibles",
+        "--condition",
+        "good",
+        "--summary",
+        "Zero txid must fail",
+        "--asset",
+        "MSC",
+        "--property-id",
+        "1",
+        "--price-atomic",
+        "500000000",
+        "--vault-id",
+        "VAULT-ZERO-TXID",
+        "--dcan-anchor",
+        &anchor_e1_hex,
+        "--dcan-txid",
+        &"00".repeat(32),
+    ]);
+    assert!(
+        zero_txid_err.contains("l1_anchor_txid"),
+        "got: {zero_txid_err}"
+    );
+
+    // 2. Happy path: create PropertyVault-bound listing (`65`-byte DCAN anchor + `l1_anchor_txid`),
+    //    submit to mirror, verify `search` reports `has_property_vault: true` & `asset_vault_id`!
+    let pv_listing_file = dir.0.join("pv_listing.json");
+    let pv_listing_json = run_ok(&[
+        "listing-create",
+        "--wif-file",
+        seller_wif_file.to_str().unwrap(),
+        "--network",
+        "regtest",
+        "--receive-address",
+        &seller_p2pkh,
+        "--title",
+        "1973 Classic Air-Cooled Chassis Deed",
+        "--category",
+        "collectibles",
+        "--condition",
+        "good",
+        "--summary",
+        "Vaulted physical vehicle title anchored via 65-byte L1 DCAN",
+        "--asset",
+        "MSC",
+        "--property-id",
+        "1",
+        "--price-atomic",
+        "950000000",
+        "--arbiter-pubkey",
+        &arb_pk,
+        "--timeout-blocks",
+        "144",
+        "--arbiter-fee-bps",
+        "50",
+        "--vault-id",
+        "VAULT-CHASSIS-1973-911",
+        "--dcan-anchor",
+        &anchor_e1_hex,
+        "--dcan-txid",
+        &l1_txid_hex,
+        "--created-at",
+        "1766000000",
+        "--ttl-secs",
+        "604800",
+        "--out",
+        pv_listing_file.to_str().unwrap(),
+    ]);
+    assert!(pv_listing_json.contains("\"asset_vault_id\":\"VAULT-CHASSIS-1973-911\""));
+    assert!(pv_listing_json.contains(&format!("\"dcan_anchor_hex\":\"{anchor_e1_hex}\"")));
+    assert!(pv_listing_json.contains(&format!("\"l1_anchor_txid\":\"{l1_txid_hex}\"")));
+
+    // Tampering `asset_vault_id` in the signed listing JSON MUST invalidate the seller signature!
+    let tampered_listing_file = dir.0.join("tampered_pv_listing.json");
+    fs::write(
+        &tampered_listing_file,
+        pv_listing_json.replace("VAULT-CHASSIS-1973-911", "VAULT-CHASSIS-FORGED-999"),
+    )
+    .unwrap();
+    let tampered_sub_err = run_err(&[
+        "mirror-submit",
+        "--mirror",
+        &mirror_addr,
+        "--file",
+        tampered_listing_file.to_str().unwrap(),
+    ]);
+    assert!(
+        tampered_sub_err.contains("signature"),
+        "got: {tampered_sub_err}"
+    );
+
+    run_ok(&[
+        "mirror-submit",
+        "--mirror",
+        &mirror_addr,
+        "--file",
+        pv_listing_file.to_str().unwrap(),
+    ]);
+
+    let search_pv = run_ok(&[
+        "search",
+        "--mirror",
+        &mirror_addr,
+        "--keyword",
+        "chassis",
+        "--timestamp",
+        "1766000050",
+    ]);
+    assert!(search_pv.contains("\"count\":1"), "got: {search_pv}");
+    assert!(
+        search_pv.contains("\"has_property_vault\":true"),
+        "got: {search_pv}"
+    );
+    assert!(
+        search_pv.contains("\"asset_vault_id\":\"VAULT-CHASSIS-1973-911\""),
+        "got: {search_pv}"
+    );
+
+    // 3. Adversarial cross-binding on `dcan-prove` & `dcan-verify`:
+    //    - Seller attaching mismatched `--vault-id` rejected;
+    //    - Seller equivocating at pinned `--epoch-seq 1` rejected;
+    //    - Seller advancing to `--epoch-seq 2` with matching `--vault-id` succeeds!
+    let ev_hash = hex::encode(&sha256(b"chassis-inspection-v2"));
+    let wrong_vid_err = run_err(&[
+        "dcan-prove",
+        "--wif-file",
+        seller_wif_file.to_str().unwrap(),
+        "--listing-file",
+        pv_listing_file.to_str().unwrap(),
+        "--vault-id",
+        "BAIT-SWITCH-VAULT-000",
+        "--event",
+        "inspection-passed",
+        "--summary",
+        "Vault-swap attempt",
+        "--evidence-sha256",
+        &ev_hash,
+        "--epoch-seq",
+        "2",
+        "--timestamp",
+        "1766000060",
+    ]);
+    assert!(
+        wrong_vid_err.contains("asset_vault_id"),
+        "got: {wrong_vid_err}"
+    );
+
+    let equiv_ep1_err = run_err(&[
+        "dcan-prove",
+        "--wif-file",
+        seller_wif_file.to_str().unwrap(),
+        "--listing-file",
+        pv_listing_file.to_str().unwrap(),
+        "--vault-id",
+        "VAULT-CHASSIS-1973-911",
+        "--event",
+        "inspection-passed",
+        "--summary",
+        "Equivocating merkle_root at pinned epoch 1",
+        "--evidence-sha256",
+        &ev_hash,
+        "--epoch-seq",
+        "1",
+        "--timestamp",
+        "1766000060",
+    ]);
+    assert!(
+        equiv_ep1_err.contains("equivocates"),
+        "got: {equiv_ep1_err}"
+    );
+
+    // Also craft a valid standalone proof file with mismatched vault ID and verify `dcan-verify --listing-file` rejects it!
+    let parsed_pv_listing = match FreebayFeedArtifact::from_verified_json(pv_listing_json.trim())
+        .expect("parse pv_listing")
+    {
+        FreebayFeedArtifact::Listing(l) => l,
+        _ => panic!("expected listing"),
+    };
+    let mut standalone_wrong_log = FreebayDcanProvenanceLog::new();
+    standalone_wrong_log
+        .append_signed_claim(
+            &seller_sk,
+            "STANDALONE-WRONG-VAULT".to_string(),
+            parsed_pv_listing.listing_id,
+            parsed_pv_listing.seller_pubkey,
+            FreebayProvenanceEventKind::TitleMinted,
+            "Standalone wrong-vault proof".to_string(),
+            sha256(b"wrong-v"),
+            false,
+            1_766_000_065,
+        )
+        .unwrap();
+    let standalone_wrong_file = dir.0.join("standalone_wrong_vault_proof.json");
+    fs::write(
+        &standalone_wrong_file,
+        FreebayFeedArtifact::DcanProvenance(standalone_wrong_log.export_proof(2, 0).unwrap())
+            .to_json(),
+    )
+    .unwrap();
+    let verify_wrong_err = run_err(&[
+        "dcan-verify",
+        "--proof-file",
+        standalone_wrong_file.to_str().unwrap(),
+        "--listing-file",
+        pv_listing_file.to_str().unwrap(),
+        "--for-checkout",
+        "true",
+    ]);
+    assert!(
+        verify_wrong_err.contains("asset_vault_id"),
+        "got: {verify_wrong_err}"
+    );
+
+    // Valid epoch-2 seller proof verifies cleanly for checkout
+    let valid_e2_proof_file = dir.0.join("valid_e2_proof.json");
+    run_ok(&[
+        "dcan-prove",
+        "--wif-file",
+        seller_wif_file.to_str().unwrap(),
+        "--listing-file",
+        pv_listing_file.to_str().unwrap(),
+        "--vault-id",
+        "VAULT-CHASSIS-1973-911",
+        "--event",
+        "inspection-passed",
+        "--summary",
+        "Compression & chassis number inspection passed",
+        "--evidence-sha256",
+        &ev_hash,
+        "--epoch-seq",
+        "2",
+        "--timestamp",
+        "1766000070",
+        "--out",
+        valid_e2_proof_file.to_str().unwrap(),
+    ]);
+    let verify_e2 = run_ok(&[
+        "dcan-verify",
+        "--proof-file",
+        valid_e2_proof_file.to_str().unwrap(),
+        "--listing-file",
+        pv_listing_file.to_str().unwrap(),
+        "--for-checkout",
+        "true",
+    ]);
+    assert!(verify_e2.contains("\"ok\":true"), "got: {verify_e2}");
+
+    // 4. Adversarial immunity attempt: seller pins `epoch_seq = u64::MAX` inside `listing.property_vault`,
+    //    yet designated authority STILL places `LegalHoldPlaced` at `epoch_seq = 1` and fences the listing!
+    let max_epoch_anchor = DuctorL1Anchor {
+        epoch_seq: u64::MAX,
+        entry_count: 1,
+        merkle_root: sha256(b"seller-max-epoch-pin"),
+        profile_digest: ductor_profile_digest(FREEBAY_DCAN_PROFILE),
+    };
+    let max_ep_listing_file = dir.0.join("max_ep_listing.json");
+    run_ok(&[
+        "listing-create",
+        "--wif-file",
+        seller_wif_file.to_str().unwrap(),
+        "--network",
+        "regtest",
+        "--receive-address",
+        &seller_p2pkh,
+        "--title",
+        "Max-Epoch Pin Industrial Turbine",
+        "--category",
+        "electronics",
+        "--condition",
+        "good",
+        "--summary",
+        "Seller pinned u64::MAX hoping for hold immunity",
+        "--asset",
+        "MSC",
+        "--property-id",
+        "1",
+        "--price-atomic",
+        "800000000",
+        "--arbiter-pubkey",
+        &arb_pk,
+        "--timeout-blocks",
+        "144",
+        "--arbiter-fee-bps",
+        "50",
+        "--vault-id",
+        "VAULT-TURBINE-MAX-EP",
+        "--dcan-anchor",
+        &hex::encode(&max_epoch_anchor.encode().unwrap()),
+        "--created-at",
+        "1766000100",
+        "--ttl-secs",
+        "604800",
+        "--out",
+        max_ep_listing_file.to_str().unwrap(),
+    ]);
+    run_ok(&[
+        "mirror-submit",
+        "--mirror",
+        &mirror_addr,
+        "--file",
+        max_ep_listing_file.to_str().unwrap(),
+    ]);
+
+    let arb_hold_e1_file = dir.0.join("arb_hold_e1.json");
+    let ev_hold = hex::encode(&sha256(b"authority-freeze-at-epoch-1"));
+    run_ok(&[
+        "dcan-prove",
+        "--wif",
+        &arb_wif,
+        "--listing-file",
+        max_ep_listing_file.to_str().unwrap(),
+        "--vault-id",
+        "VAULT-TURBINE-MAX-EP",
+        "--event",
+        "legal-hold-placed",
+        "--summary",
+        "Authority freeze at epoch 1 overrides seller u64::MAX PropertyVault pin",
+        "--evidence-sha256",
+        &ev_hold,
+        "--epoch-seq",
+        "1",
+        "--timestamp",
+        "1766000120",
+        "--out",
+        arb_hold_e1_file.to_str().unwrap(),
+    ]);
+
+    let checkout_blocked = run_err(&[
+        "dcan-verify",
+        "--proof-file",
+        arb_hold_e1_file.to_str().unwrap(),
+        "--listing-file",
+        max_ep_listing_file.to_str().unwrap(),
+        "--for-checkout",
+        "true",
+    ]);
+    assert!(
+        checkout_blocked.contains("checkout blocked"),
+        "got: {checkout_blocked}"
+    );
+
+    run_ok(&[
+        "mirror-submit",
+        "--mirror",
+        &mirror_addr,
+        "--file",
+        arb_hold_e1_file.to_str().unwrap(),
+    ]);
+
+    let search_turbine = run_ok(&[
+        "search",
+        "--mirror",
+        &mirror_addr,
+        "--keyword",
+        "turbine",
+        "--timestamp",
+        "1766000150",
+    ]);
+    assert!(
+        search_turbine.contains("\"count\":0"),
+        "got: {search_turbine}"
+    );
+    assert!(
+        search_turbine.contains("\"legal_holds_fenced\":1"),
+        "got: {search_turbine}"
+    );
+}
+

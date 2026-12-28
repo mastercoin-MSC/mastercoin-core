@@ -15,9 +15,9 @@ use mastercoin_escrow::{
     parse_address_for_network, sync_mirror_into_directory, verify_freebay_dcan_provenance_proof,
     FreebayCategory, FreebayDcanProvenanceLog, FreebayDcanProvenanceProof, FreebayDirectory,
     FreebayFeedArtifact, FreebayListingKind, FreebayMirrorClient, FreebayMirrorServer,
-    FreebayProvenanceEventKind, FreebaySearchQuery, ItemCondition, ListingLifecycleState,
-    SignedFreebayListing, SignedListingStateUpdate, SubmitOutcome, WotGraph, FREEBAY_VERSION_V1,
-    MAX_FREEBAY_ARTIFACT_JSON_BYTES,
+    FreebayPropertyVaultBinding, FreebayProvenanceEventKind, FreebaySearchQuery, ItemCondition,
+    ListingLifecycleState, SignedFreebayListing, SignedListingStateUpdate, SubmitOutcome, WotGraph,
+    FREEBAY_VERSION_V1, MAX_FREEBAY_ARTIFACT_JSON_BYTES,
 };
 use mastercoin_tx::crypto::SecretKey;
 use mastercoin_wire::address::{Address, Network};
@@ -63,6 +63,7 @@ fn print_usage() {
          \x20                [--ships-from <str>] [--onion <v3.onion:port>] [--media-sha256s <h1,h2>]\n\
          \x20                [--reserve-atomic <u64>] [--buy-it-now-atomic <u64>]\n\
          \x20                [--min-increment-bps <u16>] [--ends-at <u64>]\n\
+         \x20                [--vault-id <str> --dcan-anchor <130hex> [--dcan-txid <64hex>]]\n\
          \x20                [--created-at <u64>] [--ttl-secs <u64>] [--out <file.json>]\n\
          \x20 listing-update (--wif <wif> | --wif-file <path>) --listing-id <64hex> --seq <u64>\n\
          \x20                --state <active:<qty>|sold-out|delisted> [--txid <64hex>]\n\
@@ -240,6 +241,19 @@ fn parse_bytes_32(s: &str, label: &str) -> Result<[u8; 32], String> {
         .map_err(|_| format!("{label} decoded length mismatch"))
 }
 
+fn parse_dcan_anchor_65(s: &str, label: &str) -> Result<[u8; 65], String> {
+    let t = s.trim();
+    if t.len() != 130 || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "{label} must be 130 hex chars (65-byte Bitcoin L1 DCAN anchor)"
+        ));
+    }
+    let bytes = hex::decode(t).map_err(|_| format!("invalid hex for {label}"))?;
+    bytes
+        .try_into()
+        .map_err(|_| format!("{label} decoded length mismatch"))
+}
+
 fn parse_category(s: &str) -> Result<FreebayCategory, String> {
     match s.trim().to_ascii_lowercase().as_str() {
         "electronics" => Ok(FreebayCategory::Electronics),
@@ -389,6 +403,9 @@ fn cmd_listing_create(args: &[String]) -> Result<(), String> {
             "--buy-it-now-atomic",
             "--min-increment-bps",
             "--ends-at",
+            "--vault-id",
+            "--dcan-anchor",
+            "--dcan-txid",
             "--created-at",
             "--ttl-secs",
             "--out",
@@ -514,6 +531,32 @@ fn cmd_listing_create(args: &[String]) -> Result<(), String> {
         }
     };
 
+    let property_vault = match (
+        flags.get("--vault-id"),
+        flags.get("--dcan-anchor"),
+        flags.get("--dcan-txid"),
+    ) {
+        (None, None, None) => None,
+        (Some(vid), Some(anchor_hex), txid_opt) => {
+            let anchor_bytes = parse_dcan_anchor_65(anchor_hex, "--dcan-anchor")?;
+            let l1_anchor_txid = match txid_opt {
+                Some(t) => Some(parse_bytes_32(t, "--dcan-txid")?),
+                None => None,
+            };
+            Some(FreebayPropertyVaultBinding::new(
+                vid.clone(),
+                anchor_bytes,
+                l1_anchor_txid,
+            )?)
+        }
+        (None, None, Some(_)) => {
+            return Err("--dcan-txid requires --vault-id and --dcan-anchor".to_string())
+        }
+        _ => {
+            return Err("--vault-id and --dcan-anchor must both be provided together".to_string())
+        }
+    };
+
     let mut salt = [0u8; 32];
     fill_os_random(&mut salt)?;
     let listing_id =
@@ -538,6 +581,7 @@ fn cmd_listing_create(args: &[String]) -> Result<(), String> {
         kind,
         created_at_unix,
         expires_at_unix,
+        property_vault,
         signature: Vec::new(),
     };
     listing.sign(&seller_sk)?;
@@ -705,6 +749,7 @@ fn cmd_dcan_prove(args: &[String]) -> Result<(), String> {
     )?;
 
     let proof = log.export_proof(epoch_seq, log.len() - 1)?;
+    verify_freebay_dcan_provenance_proof(&proof, Some(&listing))?;
     let json = FreebayFeedArtifact::DcanProvenance(proof).to_json();
     emit_output(&json, flags.get("--out"))
 }
@@ -891,8 +936,12 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
                 Some(p) => format!("\"{}\"", p.claim.event_kind.as_str()),
                 None => "null".to_string(),
             };
+            let asset_vault_id_json = match &hit.listing.property_vault {
+                Some(pv) => format!("\"{}\"", escape_json_str(&pv.asset_vault_id)),
+                None => "null".to_string(),
+            };
             format!(
-                "{{\"listing_id\":\"{}\",\"title\":\"{}\",\"category\":\"{}\",\"condition\":\"{}\",\"seller_pubkey\":\"{}\",\"settle_asset\":\"{}\",\"property_id\":{},\"headline_price_atomic\":{},\"ranking_score\":{},\"wot_verdict\":\"{}\",\"wot_score\":{},\"trust_badge\":\"{}\",\"dcan_verified\":{},\"dcan_vault_id\":{},\"dcan_event_kind\":{},\"active_legal_hold\":false}}",
+                "{{\"listing_id\":\"{}\",\"title\":\"{}\",\"category\":\"{}\",\"condition\":\"{}\",\"seller_pubkey\":\"{}\",\"settle_asset\":\"{}\",\"property_id\":{},\"headline_price_atomic\":{},\"ranking_score\":{},\"wot_verdict\":\"{}\",\"wot_score\":{},\"trust_badge\":\"{}\",\"has_property_vault\":{},\"asset_vault_id\":{},\"dcan_verified\":{},\"dcan_vault_id\":{},\"dcan_event_kind\":{},\"active_legal_hold\":false}}",
                 hex::encode(&hit.listing.listing_id),
                 escape_json_str(&hit.listing.title),
                 hit.listing.category.as_str(),
@@ -905,6 +954,8 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
                 hit.wot_eval.verdict.as_str(),
                 hit.wot_eval.score,
                 escape_json_str(&hit.trust_badge),
+                hit.has_property_vault,
+                asset_vault_id_json,
                 dcan_verified,
                 vault_json,
                 event_json,

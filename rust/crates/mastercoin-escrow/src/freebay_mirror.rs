@@ -47,10 +47,10 @@ use mastercoin_wire::tx::OutPoint;
 
 use crate::commerce_link::AdvertisedEscrowTerms;
 use crate::freebay::{
-    BidOrOfferKind, FreebayCategory, FreebayDirectory, FreebayListingKind, ItemCondition,
-    ListingLifecycleState, SignedBidOrOffer, SignedFreebayListing, SignedListingStateUpdate,
-    SignedOfferAcceptance, StateUpdateOutcome, FREEBAY_VERSION_V1, MAX_ACCEPTED_RAILS,
-    MAX_LISTING_MEDIA_HASHES, MAX_MILESTONE_TRANCHES,
+    BidOrOfferKind, FreebayCategory, FreebayDirectory, FreebayListingKind,
+    FreebayPropertyVaultBinding, ItemCondition, ListingLifecycleState, SignedBidOrOffer,
+    SignedFreebayListing, SignedListingStateUpdate, SignedOfferAcceptance, StateUpdateOutcome,
+    FREEBAY_VERSION_V1, MAX_ACCEPTED_RAILS, MAX_LISTING_MEDIA_HASHES, MAX_MILESTONE_TRANCHES,
 };
 use crate::privacy::fill_os_random;
 use crate::wot::{TrustVerdict, WotGraph, WotRole};
@@ -173,7 +173,7 @@ fn push_lp_str(buf: &mut Vec<u8>, s: &str) {
     buf.extend_from_slice(s.as_bytes());
 }
 
-fn validate_asset_vault_id(vault_id: &str) -> Result<(), String> {
+pub(crate) fn validate_asset_vault_id(vault_id: &str) -> Result<(), String> {
     if vault_id.trim().is_empty() {
         return Err("asset_vault_id must not be empty or whitespace-only".to_string());
     }
@@ -648,6 +648,31 @@ pub fn verify_freebay_dcan_provenance_proof(
                 "DCAN provenance claim seller_pubkey does not match expected listing".to_string(),
             );
         }
+        if let Some(ref pv) = listing.property_vault {
+            let pinned_anchor = pv.validate()?;
+            if proof.claim.asset_vault_id != pv.asset_vault_id {
+                return Err(format!(
+                    "DCAN provenance claim asset_vault_id ('{}') does not match listing.property_vault.asset_vault_id ('{}')",
+                    proof.claim.asset_vault_id, pv.asset_vault_id
+                ));
+            }
+            if proof.claim.issuer_pubkey == listing.seller_pubkey {
+                if anchor.epoch_seq < pinned_anchor.epoch_seq {
+                    return Err(format!(
+                        "seller DCAN provenance proof epoch_seq ({}) precedes listing.property_vault pinned epoch_seq ({})",
+                        anchor.epoch_seq, pinned_anchor.epoch_seq
+                    ));
+                }
+                if anchor.epoch_seq == pinned_anchor.epoch_seq
+                    && proof.anchor_65_hex != pv.anchor_hex()
+                {
+                    return Err(format!(
+                        "seller DCAN provenance proof equivocates against listing.property_vault 65-byte anchor at pinned epoch_seq {}",
+                        pinned_anchor.epoch_seq
+                    ));
+                }
+            }
+        }
     }
 
     let sib_refs: Vec<&str> = proof.sibling_hashes.iter().map(String::as_str).collect();
@@ -874,6 +899,24 @@ fn serialize_opt_arbiter_json(opt: &Option<AdvertisedEscrowTerms>) -> String {
     }
 }
 
+fn serialize_opt_property_vault_json(opt: &Option<FreebayPropertyVaultBinding>) -> String {
+    match opt {
+        Some(pv) => {
+            let txid_json = match &pv.l1_anchor_txid {
+                Some(txid) => format!("\"{}\"", hex::encode(txid)),
+                None => "null".to_string(),
+            };
+            format!(
+                "{{\"asset_vault_id\":\"{}\",\"dcan_anchor_hex\":\"{}\",\"l1_anchor_txid\":{}}}",
+                escape_json(&pv.asset_vault_id),
+                pv.anchor_hex(),
+                txid_json
+            )
+        }
+        None => "null".to_string(),
+    }
+}
+
 fn serialize_listing_json(l: &SignedFreebayListing) -> String {
     let media: Vec<String> = l
         .media_sha256s
@@ -946,7 +989,7 @@ fn serialize_listing_json(l: &SignedFreebayListing) -> String {
     };
 
     format!(
-        "{{\"artifact_kind\":\"listing\",\"version\":{},\"listing_id\":\"{}\",\"seller_pubkey\":\"{}\",\"seller_receive_address\":\"{}\",\"network\":\"{}\",\"title\":\"{}\",\"category\":\"{}\",\"condition\":\"{}\",\"summary\":\"{}\",\"media_sha256s\":[{}],\"settle_asset\":\"{}\",\"property_id\":{},\"accepted_rails\":[{}],\"ships_from_region\":{},\"private_onion\":{},{},\"created_at_unix\":{},\"expires_at_unix\":{},\"signature\":\"{}\"}}",
+        "{{\"artifact_kind\":\"listing\",\"version\":{},\"listing_id\":\"{}\",\"seller_pubkey\":\"{}\",\"seller_receive_address\":\"{}\",\"network\":\"{}\",\"title\":\"{}\",\"category\":\"{}\",\"condition\":\"{}\",\"summary\":\"{}\",\"media_sha256s\":[{}],\"settle_asset\":\"{}\",\"property_id\":{},\"accepted_rails\":[{}],\"ships_from_region\":{},\"private_onion\":{},{},\"created_at_unix\":{},\"expires_at_unix\":{},\"property_vault\":{},\"signature\":\"{}\"}}",
         l.version,
         hex::encode(&l.listing_id),
         hex::encode(&l.seller_pubkey),
@@ -965,6 +1008,7 @@ fn serialize_listing_json(l: &SignedFreebayListing) -> String {
         mode_fields,
         l.created_at_unix,
         l.expires_at_unix,
+        serialize_opt_property_vault_json(&l.property_vault),
         hex::encode(&l.signature),
     )
 }
@@ -1144,6 +1188,61 @@ fn parse_arbiter_fields(fields: &[(String, JsonVal)]) -> Result<AdvertisedEscrow
         timeout_blocks,
         arbiter_fee_bps,
     })
+}
+
+fn parse_property_vault_fields(
+    fields: &[(String, JsonVal)],
+) -> Result<FreebayPropertyVaultBinding, String> {
+    for (k, _) in fields {
+        if !matches!(
+            k.as_str(),
+            "asset_vault_id" | "dcan_anchor_hex" | "l1_anchor_txid"
+        ) {
+            return Err(format!("unknown field '{k}' in property_vault"));
+        }
+    }
+    let asset_vault_id = field_unique_str(fields, "asset_vault_id")?
+        .ok_or("missing property_vault 'asset_vault_id'")?
+        .to_string();
+    let anchor_hex = field_unique_str(fields, "dcan_anchor_hex")?
+        .ok_or("missing property_vault 'dcan_anchor_hex'")?;
+    if anchor_hex.len() != DUCTOR_ANCHOR_LEN * 2
+        || !anchor_hex
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(
+            "property_vault.dcan_anchor_hex must be strictly 130 canonical lowercase hex characters"
+                .to_string(),
+        );
+    }
+    let anchor_vec = hex::decode(anchor_hex)
+        .map_err(|e| format!("decode property_vault.dcan_anchor_hex: {e}"))?;
+    let mut dcan_anchor_bytes = [0u8; DUCTOR_ANCHOR_LEN];
+    dcan_anchor_bytes.copy_from_slice(&anchor_vec);
+
+    let has_txid_key = fields.iter().any(|(k, _)| k == "l1_anchor_txid");
+    if !has_txid_key {
+        return Err("missing property_vault 'l1_anchor_txid'".to_string());
+    }
+    let l1_anchor_txid = match field_unique_nullable_str(fields, "l1_anchor_txid")? {
+        Some(txid_hex) => {
+            if txid_hex.len() != 64
+                || !txid_hex
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            {
+                return Err(
+                    "property_vault.l1_anchor_txid must be strictly 64 canonical lowercase hex characters or null"
+                        .to_string(),
+                );
+            }
+            Some(parse_hex_32(txid_hex, "property_vault.l1_anchor_txid")?)
+        }
+        None => None,
+    };
+
+    FreebayPropertyVaultBinding::new(asset_vault_id, dcan_anchor_bytes, l1_anchor_txid)
 }
 
 fn parse_and_verify_freebay_artifact_fields(
@@ -1332,6 +1431,10 @@ fn parse_and_verify_freebay_artifact_fields(
                 .ok_or("missing 'created_at_unix'")?;
             let expires_at_unix = field_unique_u64(fields, "expires_at_unix")?
                 .ok_or("missing 'expires_at_unix'")?;
+            let property_vault = match field_unique_object(fields, "property_vault")? {
+                Some(obj) => Some(parse_property_vault_fields(obj)?),
+                None => None,
+            };
             let signature = parse_der_sig_hex(
                 field_unique_str(fields, "signature")?.ok_or("missing 'signature'")?,
                 "signature",
@@ -1356,6 +1459,7 @@ fn parse_and_verify_freebay_artifact_fields(
                 kind: listing_kind,
                 created_at_unix,
                 expires_at_unix,
+                property_vault,
                 signature,
             })
         }
@@ -2800,9 +2904,42 @@ pub(crate) struct ListingDcanState {
 }
 
 impl ListingDcanState {
-    pub(crate) fn prune_revoked_authorities(&mut self, wot: &WotGraph) {
-        self.authority_holds
-            .retain(|pk, _| !is_issuer_revoked_in_wot(pk, wot));
+    pub(crate) fn for_listing(listing: &SignedFreebayListing) -> Self {
+        Self {
+            established_vault_id: listing
+                .property_vault
+                .as_ref()
+                .map(|pv| pv.asset_vault_id.clone()),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn prune_revoked_authorities(
+        &mut self,
+        listing: &SignedFreebayListing,
+        wot: &WotGraph,
+    ) {
+        let seller = listing.seller_pubkey;
+        let advertised_arbiter = listing.advertised_arbiter().map(|a| a.arbiter_pubkey);
+        self.authority_holds.retain(|pk, _| {
+            if is_issuer_revoked_in_wot(pk, wot) {
+                return false;
+            }
+            if *pk != seller && Some(*pk) != advertised_arbiter {
+                return is_wot_trusted_arbiter(pk, wot);
+            }
+            true
+        });
+        if let Some(ref clear) = self.latest_clear_proof {
+            let issuer = clear.claim.issuer_pubkey;
+            if is_issuer_revoked_in_wot(&issuer, wot)
+                || (issuer != seller
+                    && Some(issuer) != advertised_arbiter
+                    && !is_wot_trusted_arbiter(&issuer, wot))
+            {
+                self.latest_clear_proof = None;
+            }
+        }
     }
 
     pub(crate) fn has_active_authority_hold(&self) -> bool {
@@ -2839,6 +2976,12 @@ impl ListingDcanState {
     ) -> Result<bool, String> {
         verify_freebay_dcan_provenance_proof(&proof, Some(listing))?;
         is_authorized_provenance_issuer(&proof.claim.issuer_pubkey, listing, wot)?;
+        if self.established_vault_id.is_none() {
+            self.established_vault_id = listing
+                .property_vault
+                .as_ref()
+                .map(|pv| pv.asset_vault_id.clone());
+        }
         let new_anchor = decode_freebay_dcan_anchor(&proof.anchor_65_hex)?;
         let new_key = (new_anchor.epoch_seq, proof.claim.seq);
         let new_chain_hash = proof.claim.canonical_chain_hash_hex()?;
@@ -3078,11 +3221,15 @@ pub fn sync_mirror_into_directory(
                 match directory.ingest_listing(listing, wot, now_unix) {
                     Ok(()) => {
                         listings_accepted += 1;
-                        if !directory.dcan_ledger.contains_key(&lid) {
+                        let has_applied_cursors = directory
+                            .dcan_ledger
+                            .get(&lid)
+                            .is_some_and(|st| !st.issuer_cursors.is_empty());
+                        if !has_applied_cursors {
                             if let Some(existing_prov) = provenance_map.get(&lid).cloned() {
                                 if let Some(ingested_listing) = directory.get_listing(&lid).cloned()
                                 {
-                                    let mut st = ListingDcanState::default();
+                                    let mut st = ListingDcanState::for_listing(&ingested_listing);
                                     if st
                                         .apply_verified_proof(existing_prov, &ingested_listing, wot)
                                         .is_ok()
@@ -3130,7 +3277,10 @@ pub fn sync_mirror_into_directory(
                         Err("unknown listing_id in FreebayDirectory for DcanProvenance".to_string())
                     }
                     Some(listing) => {
-                        let st = directory.dcan_ledger.entry(lid).or_default();
+                        let st = directory
+                            .dcan_ledger
+                            .entry(lid)
+                            .or_insert_with(|| ListingDcanState::for_listing(&listing));
                         st.apply_verified_proof(proof, &listing, wot)
                     }
                 };
@@ -3216,12 +3366,15 @@ pub fn sync_mirror_into_directory(
 
     let tracked_ids: Vec<[u8; 32]> = directory.dcan_ledger.keys().copied().collect();
     for id in tracked_ids {
+        let Some(listing) = directory.get_listing(&id).cloned() else {
+            continue;
+        };
         let (hold_active, eff_opt) = {
             let st = directory
                 .dcan_ledger
                 .get_mut(&id)
                 .expect("tracked dcan_ledger id");
-            st.prune_revoked_authorities(wot);
+            st.prune_revoked_authorities(&listing, wot);
             (st.is_hold_active(), st.effective_proof().cloned())
         };
         directory.set_legal_hold_fence(id, hold_active);
@@ -3422,6 +3575,7 @@ mod tests {
             },
             created_at_unix: created_at,
             expires_at_unix: created_at + 7 * 86_400,
+            property_vault: None,
             signature: Vec::new(),
         };
         listing.sign(seller_sk).expect("sign listing");
@@ -5011,5 +5165,346 @@ mod tests {
             err_oor.contains("out-of-range page"),
             "got: {err_oor}"
         );
+    }
+
+    #[test]
+    fn property_vault_listing_json_cross_binding_equivocation_and_max_epoch_authority_fence() {
+        use crate::freebay::RECORD_CONTRACT_DCAN_PROFILE;
+
+        let server = FreebayMirrorServer::bind_in_memory("127.0.0.1:0".parse().unwrap()).unwrap();
+        let client = FreebayMirrorClient::new(&server.local_addr().to_string(), None).unwrap();
+
+        let seed_sk = test_sk(101, Network::Regtest);
+        let wot_arb_sk = test_sk(102, Network::Regtest);
+        let adv_arb_sk = test_sk(103, Network::Regtest);
+        let seller_sk = test_sk(104, Network::Regtest);
+        let now = 1_761_000_000;
+
+        let mut wot = WotGraph::new();
+        wot.add_trusted_seed(seed_sk.compressed_pubkey(), 100)
+            .unwrap();
+        wot.ingest_attestation(
+            WotAttestation::create_signed(
+                &seed_sk,
+                wot_arb_sk.compressed_pubkey(),
+                WotRole::Arbiter,
+                AttestationKind::Vouch { weight: 100 },
+                now - 100,
+                [0u8; 32],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 1. Two-phase PropertyVault listing creation: mint genesis TitleMinted at epoch 5,
+        //    bind exact 65-byte DCAN anchor + l1_anchor_txid into SignedFreebayListing, roundtrip JSON!
+        let mut listing = make_buy_now_listing(
+            &seller_sk,
+            Some(adv_arb_sk.compressed_pubkey()),
+            "1988 CNC Coordinate Measuring Machine",
+            now - 30,
+        );
+        let mut log_e5 = FreebayDcanProvenanceLog::new();
+        log_e5
+            .append_signed_claim(
+                &seller_sk,
+                "VAULT-CMM-1988-01".to_string(),
+                listing.listing_id,
+                listing.seller_pubkey,
+                FreebayProvenanceEventKind::TitleMinted,
+                "Genesis metrology calibration title deed".to_string(),
+                sha256(b"cmm-deed-v1"),
+                false,
+                now - 25,
+            )
+            .unwrap();
+        let anchor_e5 = log_e5.seal_anchor(5).unwrap();
+        let mut anchor_e5_bytes = [0u8; 65];
+        anchor_e5_bytes.copy_from_slice(&anchor_e5.encode().unwrap());
+        let proof_e5 = log_e5.export_proof(5, 0).unwrap();
+
+        let pv = FreebayPropertyVaultBinding::new(
+            "VAULT-CMM-1988-01".to_string(),
+            anchor_e5_bytes,
+            Some([0x3b; 32]),
+        )
+        .unwrap();
+        listing
+            .set_property_vault(&seller_sk, Some(pv))
+            .expect("bind PropertyVault into listing");
+
+        let listing_art = FreebayFeedArtifact::Listing(listing.clone());
+        let listing_json = listing_art.to_json();
+        assert!(listing_json.contains("\"property_vault\":{\"asset_vault_id\":\"VAULT-CMM-1988-01\""));
+        let decoded_art =
+            FreebayFeedArtifact::from_verified_json(&listing_json).expect("roundtrip PV listing");
+        assert_eq!(decoded_art, listing_art);
+
+        // Also roundtrip RecordContract DCAN profile (`"mastercoin-record-contract/v1"`) with `l1_anchor_txid: None`
+        let rc_anchor = DuctorL1Anchor {
+            epoch_seq: 2,
+            entry_count: 1,
+            merkle_root: sha256(b"record-contract-v1-root"),
+            profile_digest: ductor_profile_digest(RECORD_CONTRACT_DCAN_PROFILE),
+        };
+        let mut rc_bytes = [0u8; 65];
+        rc_bytes.copy_from_slice(&rc_anchor.encode().unwrap());
+        let mut rc_listing = make_buy_now_listing(&seller_sk, None, "RecordContract Deed", now - 28);
+        rc_listing
+            .set_property_vault(
+                &seller_sk,
+                Some(
+                    FreebayPropertyVaultBinding::new("VAULT-RC-DEED-9".into(), rc_bytes, None)
+                        .unwrap(),
+                ),
+            )
+            .unwrap();
+        let rc_art = FreebayFeedArtifact::Listing(rc_listing.clone());
+        assert_eq!(
+            FreebayFeedArtifact::from_verified_json(&rc_art.to_json()).unwrap(),
+            rc_art
+        );
+
+        // JSON negative guards: tampered asset_vault_id, uppercase hex, unknown field inside property_vault
+        let tampered_vid_json = listing_json.replace("VAULT-CMM-1988-01", "VAULT-CMM-1988-99");
+        assert!(FreebayFeedArtifact::from_verified_json(&tampered_vid_json).is_err());
+        let upper_txid_json = listing_json.replace(&"3b".repeat(32), &"3B".repeat(32));
+        assert!(FreebayFeedArtifact::from_verified_json(&upper_txid_json).is_err());
+        let extra_field_json = listing_json.replace(
+            "\"asset_vault_id\":\"VAULT-CMM-1988-01\"",
+            "\"extra\":1,\"asset_vault_id\":\"VAULT-CMM-1988-01\"",
+        );
+        assert!(FreebayFeedArtifact::from_verified_json(&extra_field_json).is_err());
+
+        // 2. Cross-binding in `verify_freebay_dcan_provenance_proof`:
+        //    - Exact pinned epoch=5 proof passes!
+        verify_freebay_dcan_provenance_proof(&proof_e5, Some(&listing))
+            .expect("pinned epoch=5 proof must verify against listing");
+
+        //    - Higher epoch=6 seller proof with same asset_vault_id passes!
+        let mut log_e6 = log_e5.clone();
+        log_e6
+            .append_signed_claim(
+                &seller_sk,
+                "VAULT-CMM-1988-01".to_string(),
+                listing.listing_id,
+                listing.seller_pubkey,
+                FreebayProvenanceEventKind::ServiceRecord,
+                "Annual laser interferometer calibration".to_string(),
+                sha256(b"cmm-cal-v2"),
+                false,
+                now - 20,
+            )
+            .unwrap();
+        let proof_e6 = log_e6.export_proof(6, 1).unwrap();
+        verify_freebay_dcan_provenance_proof(&proof_e6, Some(&listing))
+            .expect("higher epoch=6 seller proof must verify");
+
+        //    - Adversarial: seller attaches proof with mismatched `asset_vault_id` -> REJECTED!
+        let mut wrong_vault_log = FreebayDcanProvenanceLog::new();
+        wrong_vault_log
+            .append_signed_claim(
+                &seller_sk,
+                "BAIT-AND-SWITCH-VAULT-999".to_string(),
+                listing.listing_id,
+                listing.seller_pubkey,
+                FreebayProvenanceEventKind::TitleMinted,
+                "Seller attempting vault swap".to_string(),
+                sha256(b"bait"),
+                false,
+                now - 19,
+            )
+            .unwrap();
+        let wrong_vault_proof = wrong_vault_log.export_proof(10, 0).unwrap();
+        assert!(
+            verify_freebay_dcan_provenance_proof(&wrong_vault_proof, Some(&listing)).is_err(),
+            "vault-swap bait-and-switch MUST fail closed"
+        );
+
+        //    - Adversarial: seller attaches proof at lower epoch=4 (< pinned epoch=5) -> REJECTED!
+        let stale_epoch4_proof = log_e5.export_proof(4, 0).unwrap();
+        assert!(
+            verify_freebay_dcan_provenance_proof(&stale_epoch4_proof, Some(&listing)).is_err(),
+            "seller proof below listing.property_vault epoch_seq MUST fail closed"
+        );
+
+        //    - Adversarial: seller attaches equivocating `merkle_root` at equal pinned epoch=5 -> REJECTED!
+        let mut equiv_log = FreebayDcanProvenanceLog::new();
+        equiv_log
+            .append_signed_claim(
+                &seller_sk,
+                "VAULT-CMM-1988-01".to_string(),
+                listing.listing_id,
+                listing.seller_pubkey,
+                FreebayProvenanceEventKind::TitleMinted,
+                "Equivocating shadow history at pinned epoch 5".to_string(),
+                sha256(b"shadow-deed"),
+                false,
+                now - 25,
+            )
+            .unwrap();
+        let equiv_e5_proof = equiv_log.export_proof(5, 0).unwrap();
+        assert!(
+            verify_freebay_dcan_provenance_proof(&equiv_e5_proof, Some(&listing)).is_err(),
+            "seller equivocating merkle_root at pinned epoch_seq MUST fail closed"
+        );
+
+        // 3. Adversarial: seller pins `epoch_seq = u64::MAX` inside `listing.property_vault`,
+        //    yet an authority `LegalHoldPlaced` at `epoch_seq = 1` STILL fences the listing!
+        let max_ep_anchor = DuctorL1Anchor {
+            epoch_seq: u64::MAX,
+            entry_count: 1,
+            merkle_root: sha256(b"seller-max-epoch-vault"),
+            profile_digest: ductor_profile_digest(RECORD_CONTRACT_DCAN_PROFILE),
+        };
+        let mut max_ep_bytes = [0u8; 65];
+        max_ep_bytes.copy_from_slice(&max_ep_anchor.encode().unwrap());
+        let mut max_ep_listing = make_buy_now_listing(
+            &seller_sk,
+            None,
+            "Max-Epoch Immunity Attempt Listing",
+            now - 15,
+        );
+        max_ep_listing
+            .set_property_vault(
+                &seller_sk,
+                Some(
+                    FreebayPropertyVaultBinding::new(
+                        "VAULT-MAX-EP-01".into(),
+                        max_ep_bytes,
+                        Some([0xee; 32]),
+                    )
+                    .unwrap(),
+                ),
+            )
+            .unwrap();
+
+        let mut auth_hold_log = FreebayDcanProvenanceLog::new();
+        auth_hold_log
+            .append_signed_claim(
+                &wot_arb_sk,
+                "VAULT-MAX-EP-01".to_string(),
+                max_ep_listing.listing_id,
+                max_ep_listing.seller_pubkey,
+                FreebayProvenanceEventKind::LegalHoldPlaced,
+                "Judicial freeze at epoch 1 defeats seller u64::MAX PropertyVault pin".to_string(),
+                sha256(b"court-freeze-e1"),
+                true,
+                now - 5,
+            )
+            .unwrap();
+        let auth_hold_e1 = auth_hold_log.export_proof(1, 0).unwrap();
+        verify_freebay_dcan_provenance_proof(&auth_hold_e1, Some(&max_ep_listing))
+            .expect("authority LegalHoldPlaced at epoch 1 must verify despite seller u64::MAX pin");
+
+        client
+            .submit_artifact(&FreebayFeedArtifact::Listing(listing.clone()))
+            .unwrap();
+        client
+            .submit_artifact(&FreebayFeedArtifact::DcanProvenance(proof_e5))
+            .unwrap();
+        client
+            .submit_artifact(&FreebayFeedArtifact::DcanProvenance(wrong_vault_proof))
+            .unwrap();
+        client
+            .submit_artifact(&FreebayFeedArtifact::DcanProvenance(equiv_e5_proof))
+            .unwrap();
+        client
+            .submit_artifact(&FreebayFeedArtifact::Listing(max_ep_listing.clone()))
+            .unwrap();
+        client
+            .submit_artifact(&FreebayFeedArtifact::DcanProvenance(auth_hold_e1))
+            .unwrap();
+
+        let mut dir = FreebayDirectory::new();
+        let mut prov_map = BTreeMap::new();
+        let rep = sync_mirror_into_directory(&client, 0, &mut dir, &mut prov_map, &wot, now)
+            .expect("sync mirror");
+        assert_eq!(rep.listings_accepted, 2);
+        assert_eq!(rep.provenance_accepted, 2);
+        assert_eq!(rep.rejected, 2); // wrong_vault_proof + equiv_e5_proof rejected!
+        assert_eq!(rep.legal_holds_active, 1);
+        assert!(dir.is_legal_hold_fenced(&max_ep_listing.listing_id));
+        assert!(!dir.is_legal_hold_fenced(&listing.listing_id));
+
+        let hits = dir.search(&FreebaySearchQuery::default(), &wot, now);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].listing.listing_id, listing.listing_id);
+        assert!(hits[0].has_property_vault);
+
+        // 4. R2 informational note: when a third-party `WotRole::Arbiter` that issued `latest_clear_proof`
+        //    is later revoked in WoT, `prune_revoked_authorities` clears `latest_clear_proof = None`!
+        client
+            .submit_artifact(&FreebayFeedArtifact::Listing(rc_listing.clone()))
+            .unwrap();
+        let mut arb_insp_log = FreebayDcanProvenanceLog::new();
+        arb_insp_log
+            .append_signed_claim(
+                &wot_arb_sk,
+                "VAULT-RC-DEED-9".to_string(),
+                rc_listing.listing_id,
+                rc_listing.seller_pubkey,
+                FreebayProvenanceEventKind::InspectionPassed,
+                "Third-party arbiter inspection clearance".to_string(),
+                sha256(b"arb-insp"),
+                false,
+                now - 2,
+            )
+            .unwrap();
+        client
+            .submit_artifact(&FreebayFeedArtifact::DcanProvenance(
+                arb_insp_log.export_proof(1, 0).unwrap(),
+            ))
+            .unwrap();
+
+        let rep_insp = sync_mirror_into_directory(
+            &client,
+            rep.next_since,
+            &mut dir,
+            &mut prov_map,
+            &wot,
+            now,
+        )
+        .unwrap();
+        assert_eq!(rep_insp.provenance_accepted, 1);
+        assert!(prov_map.contains_key(&rc_listing.listing_id));
+
+        // Now seed revokes `wot_arb_sk` -> next sync prunes both `wot_arb_sk`'s hold on `max_ep_listing`
+        // AND `wot_arb_sk`'s `latest_clear_proof` on `rc_listing`, while preserving seller's proof on `listing`!
+        wot.ingest_attestation(
+            WotAttestation::create_signed(
+                &seed_sk,
+                wot_arb_sk.compressed_pubkey(),
+                WotRole::Arbiter,
+                AttestationKind::Revoke {
+                    reason_hash: sha256(b"Compromised third-party arbiter key"),
+                },
+                now + 1,
+                [0u8; 32],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let rep_pruned = sync_mirror_into_directory(
+            &client,
+            rep_insp.next_since,
+            &mut dir,
+            &mut prov_map,
+            &wot,
+            now + 2,
+        )
+        .unwrap();
+        assert_eq!(rep_pruned.legal_holds_active, 0);
+        assert!(
+            !prov_map.contains_key(&rc_listing.listing_id),
+            "revoked third-party arbiter's latest_clear_proof MUST be cleared to None"
+        );
+        assert!(
+            prov_map.contains_key(&listing.listing_id),
+            "unrevoked seller's latest_clear_proof MUST remain intact"
+        );
+
+        server.shutdown();
     }
 }
