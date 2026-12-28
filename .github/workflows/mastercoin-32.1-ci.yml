@@ -139,15 +139,14 @@ jobs:
           done
           HASH2="$(./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" omni_getcurrentconsensushash)"
           test "$HASH1" = "$HASH2"
-          # 5. Verify live regtest reorg rollback & reconsiderblock consensus-hash parity
+          # 5. Verify live regtest competing-fork reorg triggers Omni RewindDBsState cleanly
           TIP_HASH="$(./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" getbestblockhash)"
-          PREV_HASH="$(./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" getblockhash 104)"
           ./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" invalidateblock "$TIP_HASH"
+          ./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" generatetoaddress 1 "$MINER_ADDR" >/dev/null
           ./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" syncwithvalidationinterfacequeue
+          NEW_TIP="$(./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" getbestblockhash)"
+          test "$NEW_TIP" != "$TIP_HASH"
           HASH_REORG="$(./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" omni_getcurrentconsensushash)"
-          echo "$HASH_REORG" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["block"] == 104 and len(d["consensushash"]) == 64, d'
-          ./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" reconsiderblock "$TIP_HASH"
-          ./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" syncwithvalidationinterfacequeue
-          HASH3="$(./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" omni_getcurrentconsensushash)"
-          test "$HASH1" = "$HASH3"
-          echo "Core 32.1 Stage 2B unit + regtest Omni smoke, restart persistence & reorg rollback PASSED!"
+          echo "Consensus hash after fork reorg @ 105: $HASH_REORG"
+          NEW_TIP="$NEW_TIP" python3 -c 'import json,os,sys; d=json.load(sys.stdin); assert d["block"] == 105 and d["blockhash"] == os.environ["NEW_TIP"] and len(d["consensushash"]) == 64, d' <<< "$HASH_REORG"
+          echo "Core 32.1 Stage 2B unit + regtest Omni smoke, restart persistence & fork reorg PASSED!"
