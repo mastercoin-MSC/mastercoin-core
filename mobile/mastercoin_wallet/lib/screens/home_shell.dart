@@ -8,6 +8,8 @@ import '../utils/msc_uri_parser.dart';
 import '../utils/qr_code.dart';
 import '../utils/wallet_format.dart';
 import '../widgets/mastercoin_brand.dart';
+import 'commerce_hub_tab.dart';
+import 'swap_studio_tab.dart';
 
 class HomeShell extends StatefulWidget {
   final WalletController controller;
@@ -228,7 +230,16 @@ class _HomeShellState extends State<HomeShell> {
       _buildSendStudioTab(ctrl, estimate),
       _buildQsbGpuTab(ctrl),
       _buildSecurityAndContactsTab(ctrl, sess),
+      SwapStudioTab(controller: ctrl),
+      CommerceHubTab(controller: ctrl),
     ];
+
+    // Desktop sidebar order puts Swap & Commerce right next to Home/Receive/Send.
+    const railToPage = [0, 5, 6, 1, 2, 3, 4];
+    int railIndexForTab(int tab) {
+      final idx = railToPage.indexOf(tab);
+      return idx >= 0 ? idx : 0;
+    }
 
     void selectTab(int idx) {
       HapticFeedback.selectionClick();
@@ -251,15 +262,19 @@ class _HomeShellState extends State<HomeShell> {
     return CallbackShortcuts(
       bindings: <ShortcutActivator, VoidCallback>{
         const SingleActivator(LogicalKeyboardKey.digit1, meta: true): () =>
-            selectTab(0),
+            selectTab(railToPage[0]),
         const SingleActivator(LogicalKeyboardKey.digit2, meta: true): () =>
-            selectTab(1),
+            selectTab(railToPage[1]),
         const SingleActivator(LogicalKeyboardKey.digit3, meta: true): () =>
-            selectTab(2),
+            selectTab(railToPage[2]),
         const SingleActivator(LogicalKeyboardKey.digit4, meta: true): () =>
-            selectTab(3),
+            selectTab(railToPage[3]),
         const SingleActivator(LogicalKeyboardKey.digit5, meta: true): () =>
-            selectTab(4),
+            selectTab(railToPage[4]),
+        const SingleActivator(LogicalKeyboardKey.digit6, meta: true): () =>
+            selectTab(railToPage[5]),
+        const SingleActivator(LogicalKeyboardKey.digit7, meta: true): () =>
+            selectTab(railToPage[6]),
         const SingleActivator(LogicalKeyboardKey.keyL, meta: true): lockNow,
         const SingleActivator(LogicalKeyboardKey.keyR, meta: true):
             ctrl.syncPool,
@@ -346,6 +361,26 @@ class _HomeShellState extends State<HomeShell> {
                   ],
                 ),
                 actions: [
+                  if (!isWide) ...[
+                    IconButton(
+                      key: const Key('btn-appbar-swap'),
+                      tooltip: 'Atomic Swap Studio',
+                      icon: Icon(
+                        Icons.swap_horiz_rounded,
+                        color: _tab == 5 ? MastercoinColors.brightCyan : null,
+                      ),
+                      onPressed: () => selectTab(5),
+                    ),
+                    IconButton(
+                      key: const Key('btn-appbar-commerce'),
+                      tooltip: 'Commerce & POS Hub',
+                      icon: Icon(
+                        Icons.storefront_rounded,
+                        color: _tab == 6 ? MastercoinColors.brightCyan : null,
+                      ),
+                      onPressed: () => selectTab(6),
+                    ),
+                  ],
                   IconButton(
                     key: const Key('btn-toggle-balance-privacy'),
                     tooltip: _hideBalances ? 'Show Balances' : 'Hide Balances',
@@ -380,8 +415,9 @@ class _HomeShellState extends State<HomeShell> {
                         NavigationRail(
                           key: const Key('desktop-nav-rail'),
                           extended: isExtended,
-                          selectedIndex: _tab,
-                          onDestinationSelected: selectTab,
+                          selectedIndex: railIndexForTab(_tab),
+                          onDestinationSelected: (r) =>
+                              selectTab(railToPage[r]),
                           leading: Padding(
                             padding: const EdgeInsets.fromLTRB(8, 12, 8, 16),
                             child: isExtended
@@ -411,7 +447,7 @@ class _HomeShellState extends State<HomeShell> {
                                           ),
                                           const SizedBox(height: 6),
                                           Text(
-                                            '⌘1–5 Tabs · ⌘L Lock',
+                                            '⌘1–7 Tabs · ⌘L Lock',
                                             style: Theme.of(context)
                                                 .textTheme
                                                 .bodySmall
@@ -432,6 +468,16 @@ class _HomeShellState extends State<HomeShell> {
                               icon: Icon(Icons.account_balance_wallet_outlined),
                               selectedIcon: Icon(Icons.account_balance_wallet),
                               label: Text('Home'),
+                            ),
+                            NavigationRailDestination(
+                              icon: Icon(Icons.swap_horiz_rounded),
+                              selectedIcon: Icon(Icons.swap_horiz_rounded),
+                              label: Text('Swap'),
+                            ),
+                            NavigationRailDestination(
+                              icon: Icon(Icons.storefront_outlined),
+                              selectedIcon: Icon(Icons.storefront_rounded),
+                              label: Text('Commerce'),
                             ),
                             NavigationRailDestination(
                               icon: Icon(Icons.qr_code_2_outlined),
@@ -464,7 +510,7 @@ class _HomeShellState extends State<HomeShell> {
                   ? null
                   : NavigationBar(
                       key: const Key('mobile-nav-bar'),
-                      selectedIndex: _tab,
+                      selectedIndex: _tab < 5 ? _tab : 0,
                       onDestinationSelected: selectTab,
                       destinations: const [
                         NavigationDestination(
@@ -844,12 +890,97 @@ class _HomeShellState extends State<HomeShell> {
       ),
     );
 
+    final featuredStudios = Row(
+      children: [
+        Expanded(
+          child: InkWell(
+            key: const Key('card-home-swap'),
+            borderRadius: BorderRadius.circular(18),
+            onTap: () {
+              HapticFeedback.selectionClick();
+              setState(() => _tab = 5);
+            },
+            child: GlassCard(
+              padding: const EdgeInsets.all(14),
+              accentColor: MastercoinColors.brightCyan,
+              child: const Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Icon(Icons.swap_horiz_rounded,
+                          color: MastercoinColors.brightCyan, size: 20),
+                      SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          'Atomic Swaps',
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                              fontWeight: FontWeight.w800, fontSize: 14),
+                        ),
+                      ),
+                    ],
+                  ),
+                  SizedBox(height: 6),
+                  Text(
+                    'BTC ↔ XMR · USDT (Arb) · MSC',
+                    style: TextStyle(fontSize: 11.5, color: Colors.white70),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(width: 10),
+        Expanded(
+          child: InkWell(
+            key: const Key('card-home-commerce'),
+            borderRadius: BorderRadius.circular(18),
+            onTap: () {
+              HapticFeedback.selectionClick();
+              setState(() => _tab = 6);
+            },
+            child: GlassCard(
+              padding: const EdgeInsets.all(14),
+              accentColor: MastercoinColors.shieldedEmerald,
+              child: const Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Icon(Icons.storefront_rounded,
+                          color: MastercoinColors.shieldedEmerald, size: 20),
+                      SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          'Commerce & POS',
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                              fontWeight: FontWeight.w800, fontSize: 14),
+                        ),
+                      ),
+                    ],
+                  ),
+                  SizedBox(height: 6),
+                  Text(
+                    '1-Tap Checkout · Escrow · POS QR',
+                    style: TextStyle(fontSize: 11.5, color: Colors.white70),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 10, 16, 28),
       children: [
         heroCard,
         const SizedBox(height: 8),
         quickActions,
+        featuredStudios,
         const SizedBox(height: 4),
         if (isWide)
           Row(

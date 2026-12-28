@@ -84,6 +84,33 @@ class MastercoinFfi {
   late final _StrArgDart _mcpm2VerifyTvk;
   late final _StrArgDart _batcherAutoSplitPlan;
 
+  // Optional swap & commerce C-ABI hooks (present when built with swap_bridge / commerce_bridge).
+  _NoArgStrDart? _swapSupportedPairs;
+  _StrArgDart? _swapPlan;
+  _StrArgDart? _swapSafetyCheck;
+  _StrArgDart? _swapMakerUrlCheck;
+  _StrArgDart? _commerceEvaluateCheckout;
+  _StrArgDart? _commercePosInvoice;
+  _StrArgDart? _commerceChatSeal;
+  _StrArgDart? _commerceChatOpen;
+  _StrArgDart? _commerceSelectiveReceipt;
+
+  _NoArgStrDart? _tryLookupNoArg(String symbol) {
+    try {
+      return _lib.lookupFunction<_NoArgStrNative, _NoArgStrDart>(symbol);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  _StrArgDart? _tryLookupStrArg(String symbol) {
+    try {
+      return _lib.lookupFunction<_StrArgNative, _StrArgDart>(symbol);
+    } catch (_) {
+      return null;
+    }
+  }
+
   MastercoinFfi(this._lib) {
     _allocBytes =
         _lib.lookupFunction<_AllocNative, _AllocDart>('mastercoin_mobile_alloc_bytes');
@@ -154,6 +181,19 @@ class MastercoinFfi {
         'mastercoin_mobile_mcpm2_verify_tvk');
     _batcherAutoSplitPlan = _lib.lookupFunction<_StrArgNative, _StrArgDart>(
         'mastercoin_mobile_batcher_auto_split_plan');
+
+    _swapSupportedPairs = _tryLookupNoArg('mastercoin_mobile_swap_supported_pairs');
+    _swapPlan = _tryLookupStrArg('mastercoin_mobile_swap_plan');
+    _swapSafetyCheck = _tryLookupStrArg('mastercoin_mobile_swap_safety_check');
+    _swapMakerUrlCheck = _tryLookupStrArg('mastercoin_mobile_swap_maker_url_check');
+    _commerceEvaluateCheckout =
+        _tryLookupStrArg('mastercoin_mobile_commerce_evaluate_checkout');
+    _commercePosInvoice =
+        _tryLookupStrArg('mastercoin_mobile_commerce_pos_invoice');
+    _commerceChatSeal = _tryLookupStrArg('mastercoin_mobile_commerce_chat_seal');
+    _commerceChatOpen = _tryLookupStrArg('mastercoin_mobile_commerce_chat_open');
+    _commerceSelectiveReceipt =
+        _tryLookupStrArg('mastercoin_mobile_commerce_selective_receipt');
   }
 
   /// Opens `libmastercoin_mobile` for the current platform (iOS staticlib,
@@ -595,4 +635,94 @@ class MastercoinFfi {
         }),
         _batcherAutoSplitPlan,
       );
+
+  Map<String, dynamic>? trySwapSupportedPairs() {
+    final fn = _swapSupportedPairs;
+    if (fn == null) return null;
+    try {
+      return _decodeResult(fn());
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Map<String, dynamic>? trySwapPlan(Map<String, dynamic> params) {
+    final fn = _swapPlan;
+    if (fn == null) return null;
+    try {
+      return _callWithStr(jsonEncode(params), fn);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Map<String, dynamic>? trySwapSafetyCheck(Map<String, dynamic> params) {
+    final fn = _swapSafetyCheck;
+    if (fn == null) return null;
+    try {
+      return _callWithStr(jsonEncode(params), fn);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Map<String, dynamic>? trySwapMakerUrlCheck(Map<String, dynamic> params) {
+    final fn = _swapMakerUrlCheck;
+    if (fn == null) return null;
+    try {
+      return _callWithStr(jsonEncode(params), fn);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Map<String, dynamic>? tryCommerceEvaluateCheckout(Map<String, dynamic> params) {
+    final fn = _commerceEvaluateCheckout;
+    if (fn == null) return null;
+    try {
+      return _callWithStr(jsonEncode(params), fn);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Map<String, dynamic>? tryCommercePosInvoice(Map<String, dynamic> params) {
+    final fn = _commercePosInvoice;
+    if (fn == null) return null;
+    try {
+      return _callWithStr(jsonEncode(params), fn);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Map<String, dynamic>? tryCommerceChatSeal(Map<String, dynamic> params) {
+    final fn = _commerceChatSeal;
+    if (fn == null) return null;
+    try {
+      return _callWithStr(jsonEncode(params), fn);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Map<String, dynamic>? tryCommerceChatOpen(Map<String, dynamic> params) {
+    final fn = _commerceChatOpen;
+    if (fn == null) return null;
+    try {
+      return _callWithStr(jsonEncode(params), fn);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Map<String, dynamic>? tryCommerceSelectiveReceipt(Map<String, dynamic> params) {
+    final fn = _commerceSelectiveReceipt;
+    if (fn == null) return null;
+    try {
+      return _callWithStr(jsonEncode(params), fn);
+    } catch (_) {
+      return null;
+    }
+  }
 }
