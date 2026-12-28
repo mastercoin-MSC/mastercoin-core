@@ -797,10 +797,46 @@ rules:
         with self.assertRaisesRegex(rbv.CelValidationError, r"static cost"):
             rbv.parse_cel_expression(heavy_expr)
 
-        # Pathological nested-quantifier regex pattern scores far above MAX_PATTERN_COST
-        redos_pat = "((a+)+)+((b*)*)*((c+)+)+"
-        self.assertGreater(rbv.estimate_text_pattern_cost(redos_pat), rbv.MAX_PATTERN_COST)
-        self.assertLessEqual(rbv.estimate_text_pattern_cost("eu-west-1"), rbv.MAX_PATTERN_COST)
+        # Pathological nested-quantifier regex patterns score strictly above MAX_PATTERN_COST
+        # and fail closed with CelValidationError via validate_text_pattern.
+        redos_patterns = [
+            "(a+)+",
+            "([a-z]+)*$",
+            "(a*)*",
+            "(a?)+",
+            "(a+){2,5}",
+            "(a{1,5})+",
+            "((a+)b)+",
+            "(?:a+)+",
+            "(a+)+?",
+            "(a|aa)+",
+            "(a|a)*",
+            "a++",
+            "((a+)+)+((b*)*)*((c+)+)+",
+        ]
+        for pat in redos_patterns:
+            with self.subTest(redos_pattern=pat):
+                self.assertGreater(
+                    rbv.estimate_text_pattern_cost(pat), rbv.MAX_PATTERN_COST
+                )
+                with self.assertRaisesRegex(rbv.CelValidationError, r"static cost"):
+                    rbv.validate_text_pattern(pat)
+
+        # Benign real-world patterns stay within MAX_PATTERN_COST and pass validation.
+        benign_patterns = [
+            "eu-west-1",
+            "^[a-z0-9._-]+$",
+            "^(us|eu|ap)-(east|west)-[0-9]{1,3}$",
+            "([a-z]+)?",
+            r"(\+)+",
+            r"([a+])+",
+            "foo.*?bar",
+            "(a+)(b+)",
+        ]
+        for pat in benign_patterns:
+            with self.subTest(benign_pattern=pat):
+                cost = rbv.validate_text_pattern(pat)
+                self.assertLessEqual(cost, rbv.MAX_PATTERN_COST)
 
 
 if __name__ == "__main__":

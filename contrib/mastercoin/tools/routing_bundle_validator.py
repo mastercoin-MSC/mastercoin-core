@@ -644,9 +644,10 @@ def _validate_cel_comparison(op: str, left: CelNode, right: CelNode) -> None:
 def estimate_text_pattern_cost(pattern: str) -> int:
     """Estimate static complexity cost of a text/glob/regex pattern (Ductor #310).
 
-    Bounded O(n) scan that penalizes nested quantifiers, alternations,
-    character classes, and repeated wildcards so pathological patterns fail
-    closed before reaching any matching engine.
+    Bounded O(n) scan using a per-group stack that tracks inner quantifiers and
+    alternations across nested groups, character classes, and escapes so
+    catastrophic backtracking patterns like ``(a+)+``, ``([a-z]+)*$``,
+    ``((a+)b)+``, and ``(a|aa)+`` score strictly above ``MAX_PATTERN_COST``.
     """
     if not isinstance(pattern, str):
         raise CelValidationError("Pattern must be a string")
@@ -655,30 +656,159 @@ def estimate_text_pattern_cost(pattern: str) -> int:
             f"Text pattern length {len(pattern)} exceeds maximum {MAX_CEL_STRING_LITERAL_LEN}"
         )
     cost = max(1, len(pattern) // 8)
-    group_depth = 0
-    quantifiers_in_group = 0
+    # Each stack frame holds [inner_quantifiers, inner_alternations] for an open `(...)`.
+    group_stack: List[List[int]] = []
+    last_closed_group: Optional[Tuple[int, int]] = None
+    in_char_class = False
+    char_class_pos = 0
+    in_brace_quant = False
     escaped = False
+    prev_char = ""
+    prev_was_quantifier = False
+
     for ch in pattern:
         if escaped:
             escaped = False
             cost += 1
+            last_closed_group = None
+            prev_was_quantifier = False
+            prev_char = ""
+            if in_char_class:
+                char_class_pos += 1
             continue
         if ch == "\\":
             escaped = True
+            last_closed_group = None
+            prev_was_quantifier = False
+            prev_char = "\\"
             continue
+
+        if in_char_class:
+            # In POSIX/PCRE/Python regex, `]` immediately after `[` or `[^` is literal.
+            if ch == "]" and not (
+                char_class_pos == 0 or (char_class_pos == 1 and prev_char == "^")
+            ):
+                in_char_class = False
+                cost += 3 * (1 + len(group_stack))
+            else:
+                char_class_pos += 1
+            last_closed_group = None
+            prev_was_quantifier = False
+            prev_char = ch
+            continue
+
+        if in_brace_quant:
+            if ch == "}":
+                in_brace_quant = False
+                prev_was_quantifier = True
+            elif not (ch.isdigit() or ch == ","):
+                in_brace_quant = False
+                prev_was_quantifier = False
+            last_closed_group = None
+            prev_char = ch
+            continue
+
+        if ch == "[":
+            in_char_class = True
+            char_class_pos = 0
+            cost += 3 * (1 + len(group_stack))
+            last_closed_group = None
+            prev_was_quantifier = False
+            prev_char = ch
+            continue
+
         if ch == "(":
-            group_depth += 1
-            cost += 4 * group_depth
-        elif ch == ")":
-            group_depth = max(0, group_depth - 1)
-            if group_depth == 0:
-                quantifiers_in_group = 0
-        elif ch in ("*", "+", "?", "{"):
-            quantifiers_in_group += 1
-            # Nested/stacked quantifiers grow exponentially in backtracking engines.
-            cost += 6 * (1 + group_depth) * quantifiers_in_group
-        elif ch in ("|", "[", "]"):
-            cost += 3 * (1 + group_depth)
+            group_stack.append([0, 0])
+            cost += 4 * len(group_stack)
+            last_closed_group = None
+            prev_was_quantifier = False
+            prev_char = ch
+            continue
+
+        if ch == ")":
+            if group_stack:
+                inner_q, inner_alt = group_stack.pop()
+                last_closed_group = (inner_q, inner_alt)
+                if group_stack:
+                    group_stack[-1][0] += inner_q
+                    group_stack[-1][1] += inner_alt
+            else:
+                cost += 4
+                last_closed_group = None
+            prev_was_quantifier = False
+            prev_char = ch
+            continue
+
+        if ch == "|":
+            if group_stack:
+                group_stack[-1][1] += 1
+            cost += 3 * (1 + len(group_stack))
+            last_closed_group = None
+            prev_was_quantifier = False
+            prev_char = ch
+            continue
+
+        if ch in ("*", "+", "?", "{"):
+            # `(?` starts a group modifier (`(?:`, `(?=`, `(?i)`), not a quantifier.
+            if ch == "?" and prev_char == "(":
+                prev_was_quantifier = False
+                prev_char = ch
+                continue
+            # Lazy modifier (`*?`, `+?`, `??`, `{m,n}?`) following a quantifier is benign.
+            if ch == "?" and prev_was_quantifier:
+                cost += 1
+                last_closed_group = None
+                prev_was_quantifier = False
+                prev_char = ch
+                continue
+
+            depth = len(group_stack)
+            if group_stack:
+                group_stack[-1][0] += 1
+                q_in_group = group_stack[-1][0]
+            else:
+                q_in_group = 1
+
+            is_repeating_quant = ch in ("*", "+", "{")
+            if prev_was_quantifier and is_repeating_quant:
+                # Directly stacked repeating quantifiers (e.g. `a++`, `a*+`, `a{1,5}+`).
+                cost += MAX_PATTERN_COST + 1
+            elif last_closed_group is not None and is_repeating_quant:
+                closed_q, closed_alt = last_closed_group
+                if closed_q > 0 or closed_alt > 0:
+                    # Repeating quantifier applied to a group containing inner quantifiers
+                    # or alternations (e.g. `(a+)+`, `([a-z]+)*$`, `((a+)b)+`, `(a|aa)+`).
+                    cost += (MAX_PATTERN_COST + 1) * max(1, closed_q + closed_alt)
+
+            cost += 6 * (1 + depth) * q_in_group
+            last_closed_group = None
+            if ch == "{":
+                in_brace_quant = True
+                prev_was_quantifier = False
+            else:
+                prev_was_quantifier = True
+            prev_char = ch
+            continue
+
+        last_closed_group = None
+        prev_was_quantifier = False
+        prev_char = ch
+
+    return cost
+
+
+def validate_text_pattern(pattern: str) -> int:
+    """Validate a text/glob/regex pattern against ``MAX_PATTERN_COST`` (Ductor #310).
+
+    Returns the estimated static cost when within budget and raises
+    :class:`CelValidationError` fail-closed when the cost exceeds
+    ``MAX_PATTERN_COST``.
+    """
+    cost = estimate_text_pattern_cost(pattern)
+    if cost > MAX_PATTERN_COST:
+        raise CelValidationError(
+            f"Text pattern static cost {cost} exceeds maximum {MAX_PATTERN_COST}"
+        )
     return cost
 
 

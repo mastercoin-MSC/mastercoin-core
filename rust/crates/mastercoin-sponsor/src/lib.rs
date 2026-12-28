@@ -30,9 +30,10 @@ pub use batch_pot::{
 pub use clearing_router::{
     CanonicalRoutingKey, ClaimLease, ClaimStatus, ClearingError, JobClass, LeaseFencedClaimStore,
     RecipientSlot, StoredRotationRouter, WeightUpdateItem, WeightUpdateReceipt,
-    WeightUpdateStatus, MAX_CACHED_WEIGHT_BATCHES, MAX_CONCURRENT_JOBS_PER_WORKER,
-    MAX_LEASE_TTL_SECS, MAX_POOL_TOTAL_WEIGHT, MAX_RECIPIENT_WEIGHT,
-    MAX_WEBHOOK_SLOTS_PER_WORKER,
+    WeightUpdateStatus, MAX_CACHED_REJECTED_WEIGHT_BATCHES, MAX_CACHED_WEIGHT_BATCHES,
+    MAX_CONCURRENT_JOBS_PER_WORKER, MAX_LEASE_TTL_SECS, MAX_POOL_TOTAL_WEIGHT,
+    MAX_RECIPIENTS_PER_POOL, MAX_RECIPIENT_WEIGHT, MAX_TENANT_POOLS, MAX_TRACKED_CLAIMS,
+    MAX_WEBHOOK_SLOTS_PER_WORKER, MAX_WEIGHT_UPDATES_PER_BATCH,
 };
 
 pub use dex::{parse_omni_amount_str, parse_orderbook_json, simulate_metadex_swap, OrderbookEntry, SwapQuote};
