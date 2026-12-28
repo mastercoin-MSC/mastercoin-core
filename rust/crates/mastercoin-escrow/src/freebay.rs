@@ -1941,7 +1941,7 @@ impl SignedOfferAcceptance {
             signature: Vec::new(),
         };
         acc.sign(seller_sk)?;
-        acc.verify_against_bid_and_listing(listing, offer)?;
+        acc.verify_against_bid_and_listing(listing, offer, None)?;
         Ok(acc)
     }
 
@@ -2003,15 +2003,24 @@ impl SignedOfferAcceptance {
             signature: Vec::new(),
         };
         acc.sign(seller_sk)?;
-        acc.verify_against_bid_and_listing(listing, winning_bid)?;
+        acc.verify_against_bid_and_listing(listing, winning_bid, Some(book))?;
         Ok(acc)
     }
 
     /// Verify this acceptance's signature and strict consistency against the signed
     /// [`SignedFreebayListing`] (blocking bait-and-switch arbiter substitution, BestOffer acceptance
-    /// when `allow_best_offer == false` or after listing expiry, and below-reserve or pre-close
-    /// auction acceptances).
-    pub fn verify_against_listing(&self, listing: &SignedFreebayListing) -> Result<(), String> {
+    /// when `allow_best_offer == false` or after listing expiry, and below-reserve, non-winning,
+    /// or pre-`effective_ends_at_unix` auction acceptances).
+    ///
+    /// `AuctionBid` acceptances **fail closed** unless an authoritative [`AuctionBook`] matching
+    /// `listing` is supplied, ensuring anti-snipe `effective_ends_at_unix` extensions and the
+    /// resolved winning bid cannot be bypassed by a handcrafted acceptance at the static initial
+    /// `ends_at_unix`.
+    pub fn verify_against_listing(
+        &self,
+        listing: &SignedFreebayListing,
+        auction_book: Option<&AuctionBook>,
+    ) -> Result<(), String> {
         self.verify_signature_only()?;
         listing.verify_signature_only()?;
         if self.listing_id != listing.listing_id
@@ -2030,6 +2039,9 @@ impl SignedOfferAcceptance {
 
         match self.bid_kind {
             BidOrOfferKind::BestOffer => {
+                if auction_book.is_some() {
+                    return Err("BestOffer acceptance must not supply an AuctionBook".to_string());
+                }
                 let FreebayListingKind::BuyItNow {
                     optional_arbiter,
                     allow_best_offer,
@@ -2069,9 +2081,48 @@ impl SignedOfferAcceptance {
                         "AuctionBid acceptance requires an EnglishAuction listing".to_string()
                     );
                 };
-                if self.accepted_at_unix < *ends_at_unix {
+                let book = auction_book.ok_or_else(|| {
+                    "AuctionBid acceptance verification requires an authoritative AuctionBook to enforce anti-snipe effective_ends_at_unix".to_string()
+                })?;
+                if book.listing().listing_id != listing.listing_id
+                    || book.listing().signing_digest() != listing.signing_digest()
+                {
                     return Err(
-                        "AuctionBid acceptance accepted_at_unix precedes auction ends_at_unix"
+                        "AuctionBook does not match target SignedFreebayListing".to_string()
+                    );
+                }
+                let effective_end = book.effective_ends_at_unix();
+                if effective_end < *ends_at_unix {
+                    return Err(
+                        "AuctionBook effective_ends_at_unix precedes listing.ends_at_unix"
+                            .to_string(),
+                    );
+                }
+                if self.accepted_at_unix < effective_end {
+                    return Err(format!(
+                        "AuctionBid acceptance accepted_at_unix ({}) precedes auction effective_ends_at_unix ({effective_end})",
+                        self.accepted_at_unix
+                    ));
+                }
+                let resolution = book.resolve(self.accepted_at_unix)?;
+                let AuctionResolution::Won {
+                    winner_pubkey,
+                    winning_bid_atomic,
+                } = resolution
+                else {
+                    return Err(format!(
+                        "AuctionBook did not resolve to a winning bid (got {resolution:?})"
+                    ));
+                };
+                let winning_bid = book
+                    .high_bid()
+                    .ok_or_else(|| "AuctionBook missing winning high bid".to_string())?;
+                if self.buyer_pubkey != winner_pubkey
+                    || self.agreed_amount_atomic != winning_bid_atomic
+                    || self.bid_digest != winning_bid.signing_digest()
+                {
+                    return Err(
+                        "AuctionBid acceptance does not match AuctionBook resolved winner/amount/bid_digest"
                             .to_string(),
                     );
                 }
@@ -2095,15 +2146,18 @@ impl SignedOfferAcceptance {
         Ok(())
     }
 
-    /// Verify full 3-way cryptographic binding across `(self, listing, bid)`:
-    /// blocks seller amount inflation (`agreed_amount_atomic != bid.amount_atomic`), bidder
-    /// impersonation, bid-digest swapping, and acceptance outside `[bid.submitted_at_unix, bid.expires_at_unix)`.
+    /// Verify full 3-way cryptographic binding across `(self, listing, bid)` (plus authoritative
+    /// [`AuctionBook`] for `AuctionBid`): blocks seller amount inflation
+    /// (`agreed_amount_atomic != bid.amount_atomic`), bidder impersonation, bid-digest swapping,
+    /// premature anti-snipe auction settlement, and acceptance outside
+    /// `[bid.submitted_at_unix, bid.expires_at_unix)`.
     pub fn verify_against_bid_and_listing(
         &self,
         listing: &SignedFreebayListing,
         bid: &SignedBidOrOffer,
+        auction_book: Option<&AuctionBook>,
     ) -> Result<(), String> {
-        self.verify_against_listing(listing)?;
+        self.verify_against_listing(listing, auction_book)?;
         bid.verify_signature_only()?;
         if bid.listing_id != listing.listing_id {
             return Err("bid.listing_id does not match listing.listing_id".to_string());
@@ -2149,21 +2203,30 @@ impl SignedOfferAcceptance {
     /// Deterministically generate a seller-signed [`CommercePaymentLink`]
     /// (`mastercoin://pay?...` when direct or `mastercoin://escrow?...` when `escrow_terms`
     /// is selected) locked to the exact agreed `agreed_amount_atomic`.
+    ///
+    /// For `EnglishAuction` listings, an authoritative [`AuctionBook`] is mandatory and `now_unix`
+    /// must be `>= book.effective_ends_at_unix()`.
     pub fn to_checkout_payment_link(
         &self,
         seller_sk: &SecretKey,
         listing: &SignedFreebayListing,
+        auction_book: Option<&AuctionBook>,
         now_unix: u64,
     ) -> Result<CommercePaymentLink, String> {
         if seller_sk.compressed_pubkey() != self.seller_pubkey {
             return Err("seller_sk does not match acceptance.seller_pubkey".to_string());
         }
         self.verify_at(now_unix)?;
-        self.verify_against_listing(listing)?;
-        if let FreebayListingKind::EnglishAuction { ends_at_unix, .. } = &listing.kind {
-            if now_unix < *ends_at_unix {
+        self.verify_against_listing(listing, auction_book)?;
+        if let FreebayListingKind::EnglishAuction { .. } = &listing.kind {
+            let book = auction_book.ok_or_else(|| {
+                "EnglishAuction checkout link generation requires an authoritative AuctionBook"
+                    .to_string()
+            })?;
+            let effective_end = book.effective_ends_at_unix();
+            if now_unix < effective_end {
                 return Err(format!(
-                    "cannot generate EnglishAuction checkout link before auction close (now={now_unix} < ends_at={ends_at_unix})"
+                    "cannot generate EnglishAuction checkout link before auction effective close (now={now_unix} < effective_ends_at={effective_end})"
                 ));
             }
         }
@@ -2191,43 +2254,52 @@ impl SignedOfferAcceptance {
         Ok(link)
     }
 
-    /// Verified checkout link builder enforcing full 3-way `(self, listing, bid)` binding before
-    /// signing and emitting the [`CommercePaymentLink`].
+    /// Verified checkout link builder enforcing full 3-way `(self, listing, bid)` binding (plus
+    /// authoritative [`AuctionBook`] for `EnglishAuction`) before signing and emitting the
+    /// [`CommercePaymentLink`].
     pub fn to_verified_checkout_payment_link(
         &self,
         seller_sk: &SecretKey,
         listing: &SignedFreebayListing,
         bid: &SignedBidOrOffer,
+        auction_book: Option<&AuctionBook>,
         now_unix: u64,
     ) -> Result<CommercePaymentLink, String> {
-        self.verify_against_bid_and_listing(listing, bid)?;
+        self.verify_against_bid_and_listing(listing, bid, auction_book)?;
         bid.verify_at(now_unix)?;
-        self.to_checkout_payment_link(seller_sk, listing, now_unix)
+        self.to_checkout_payment_link(seller_sk, listing, auction_book, now_unix)
     }
 
-    /// Buyer-side verification of a [`CommercePaymentLink`] against `(self, listing, bid)`:
-    /// blocks seller amount inflation, escrow-protection stripping, unagreed arbiter substitution,
-    /// asset/network/rail/onion/memo tampering, and expired invoices.
+    /// Buyer-side verification of a [`CommercePaymentLink`] against `(self, listing, bid)` (plus
+    /// authoritative [`AuctionBook`] for `EnglishAuction`): blocks seller amount inflation,
+    /// escrow-protection stripping, unagreed arbiter substitution, premature anti-snipe auction
+    /// settlement, asset/network/rail/onion/memo tampering, and expired invoices.
     pub fn verify_checkout_payment_link(
         &self,
         link: &CommercePaymentLink,
         listing: &SignedFreebayListing,
         bid: &SignedBidOrOffer,
+        auction_book: Option<&AuctionBook>,
         require_escrow: bool,
         now_unix: u64,
     ) -> Result<(), String> {
         self.verify_at(now_unix)?;
-        self.verify_against_bid_and_listing(listing, bid)?;
+        self.verify_against_bid_and_listing(listing, bid, auction_book)?;
         if listing.created_at_unix > now_unix.saturating_add(MAX_CLOCK_SKEW_SECS) {
             return Err("listing.created_at_unix exceeds clock-skew bound".to_string());
         }
         if bid.submitted_at_unix > now_unix.saturating_add(MAX_CLOCK_SKEW_SECS) {
             return Err("bid.submitted_at_unix exceeds clock-skew bound".to_string());
         }
-        if let FreebayListingKind::EnglishAuction { ends_at_unix, .. } = &listing.kind {
-            if now_unix < *ends_at_unix {
+        if let FreebayListingKind::EnglishAuction { .. } = &listing.kind {
+            let book = auction_book.ok_or_else(|| {
+                "EnglishAuction checkout link verification requires an authoritative AuctionBook"
+                    .to_string()
+            })?;
+            let effective_end = book.effective_ends_at_unix();
+            if now_unix < effective_end {
                 return Err(format!(
-                    "cannot settle EnglishAuction checkout link before auction close (now={now_unix} < ends_at={ends_at_unix})"
+                    "cannot settle EnglishAuction checkout link before auction effective close (now={now_unix} < effective_ends_at={effective_end})"
                 ));
             }
         }
@@ -2886,7 +2958,7 @@ mod tests {
         )
         .expect("accept direct BestOffer");
         let pay_link = accept_direct
-            .to_checkout_payment_link(&seller_sk, &bin_listing, now + 30)
+            .to_checkout_payment_link(&seller_sk, &bin_listing, None, now + 30)
             .expect("generate direct pay link");
         let pay_uri = pay_link.to_uri().expect("encode pay URI");
         assert!(pay_uri.starts_with("mastercoin://pay?pk="));
@@ -2910,7 +2982,7 @@ mod tests {
         )
         .expect("accept escrowed BestOffer");
         let escrow_link = accept_escrow
-            .to_checkout_payment_link(&seller_sk, &bin_listing, now + 30)
+            .to_checkout_payment_link(&seller_sk, &bin_listing, None, now + 30)
             .expect("generate escrow link");
         let escrow_uri = escrow_link.to_uri().expect("encode escrow URI");
         assert!(escrow_uri.starts_with("mastercoin://escrow?pk="));
@@ -3256,13 +3328,14 @@ mod tests {
         )
         .expect("seller signs winning auction acceptance");
         let checkout_link = acceptance
-            .to_verified_checkout_payment_link(&seller_sk, &listing, &counter_bid, close_ts + 5)
+            .to_verified_checkout_payment_link(&seller_sk, &listing, &counter_bid, Some(&book), close_ts + 5)
             .expect("winning auction checkout link");
         acceptance
             .verify_checkout_payment_link(
                 &checkout_link,
                 &listing,
                 &counter_bid,
+                Some(&book),
                 true,
                 close_ts + 5,
             )
@@ -3819,7 +3892,7 @@ mod tests {
         });
         bait_and_switch.sign(&seller_sk).unwrap();
         assert!(bait_and_switch
-            .to_checkout_payment_link(&seller_sk, &honest_listing, now + 15)
+            .to_checkout_payment_link(&seller_sk, &honest_listing, None, now + 15)
             .is_err());
 
         let mut dir2 = FreebayDirectory::new();
@@ -3932,9 +4005,9 @@ mod tests {
         )
         .expect("winning bid remains valid throughout post-close settlement grace window");
         let link = acc
-            .to_verified_checkout_payment_link(&seller_sk, &auction, &winning_bid, settle_at + 10)
+            .to_verified_checkout_payment_link(&seller_sk, &auction, &winning_bid, Some(&book), settle_at + 10)
             .unwrap();
-        acc.verify_checkout_payment_link(&link, &auction, &winning_bid, true, settle_at + 10)
+        acc.verify_checkout_payment_link(&link, &auction, &winning_bid, Some(&book), true, settle_at + 10)
             .unwrap();
     }
 
@@ -3985,7 +4058,7 @@ mod tests {
         )
         .unwrap();
         valid_acc
-            .verify_against_bid_and_listing(&listing, &offer)
+            .verify_against_bid_and_listing(&listing, &offer, None)
             .expect("valid 3-way offer acceptance binding");
 
         // 1. Seller amount inflation in SignedOfferAcceptance MUST fail verification!
@@ -3993,10 +4066,10 @@ mod tests {
         inflated_acc.agreed_amount_atomic = offer.amount_atomic + 1;
         inflated_acc.sign(&seller_sk).unwrap();
         assert!(inflated_acc
-            .verify_against_bid_and_listing(&listing, &offer)
+            .verify_against_bid_and_listing(&listing, &offer, None)
             .is_err());
         assert!(inflated_acc
-            .to_verified_checkout_payment_link(&seller_sk, &listing, &offer, now + 30)
+            .to_verified_checkout_payment_link(&seller_sk, &listing, &offer, None, now + 30)
             .is_err());
 
         // 2. Swapped bid_digest / swapped buyer_pubkey / wrong bid_kind / out-of-window accepted_at_unix
@@ -4004,21 +4077,21 @@ mod tests {
         wrong_digest_acc.bid_digest = other_offer.signing_digest();
         wrong_digest_acc.sign(&seller_sk).unwrap();
         assert!(wrong_digest_acc
-            .verify_against_bid_and_listing(&listing, &offer)
+            .verify_against_bid_and_listing(&listing, &offer, None)
             .is_err());
 
         let mut wrong_buyer_acc = valid_acc.clone();
         wrong_buyer_acc.buyer_pubkey = other_buyer_sk.compressed_pubkey();
         wrong_buyer_acc.sign(&seller_sk).unwrap();
         assert!(wrong_buyer_acc
-            .verify_against_bid_and_listing(&listing, &offer)
+            .verify_against_bid_and_listing(&listing, &offer, None)
             .is_err());
 
         let mut before_bid_acc = valid_acc.clone();
         before_bid_acc.accepted_at_unix = offer.submitted_at_unix - 1;
         before_bid_acc.sign(&seller_sk).unwrap();
         assert!(before_bid_acc
-            .verify_against_bid_and_listing(&listing, &offer)
+            .verify_against_bid_and_listing(&listing, &offer, None)
             .is_err());
 
         let mut expired_bid_acc = valid_acc.clone();
@@ -4026,7 +4099,7 @@ mod tests {
         expired_bid_acc.checkout_expires_at_unix = offer.expires_at_unix + 1_800;
         expired_bid_acc.sign(&seller_sk).unwrap();
         assert!(expired_bid_acc
-            .verify_against_bid_and_listing(&listing, &offer)
+            .verify_against_bid_and_listing(&listing, &offer, None)
             .is_err());
 
         // BestOffer accepted at/after listing.expires_at_unix MUST be rejected even if bid hasn't expired
@@ -4046,16 +4119,16 @@ mod tests {
         post_listing_expiry_acc.checkout_expires_at_unix = listing.expires_at_unix + 1_800;
         post_listing_expiry_acc.sign(&seller_sk).unwrap();
         assert!(post_listing_expiry_acc
-            .verify_against_bid_and_listing(&listing, &long_offer)
+            .verify_against_bid_and_listing(&listing, &long_offer, None)
             .is_err());
 
         // 3. Buyer-side `verify_checkout_payment_link` blocks escrow stripping, arbiter swap,
         //    amount inflation, memo/rail/onion/network/expiry tampering!
         let valid_link = valid_acc
-            .to_verified_checkout_payment_link(&seller_sk, &listing, &offer, now + 30)
+            .to_verified_checkout_payment_link(&seller_sk, &listing, &offer, None, now + 30)
             .unwrap();
         valid_acc
-            .verify_checkout_payment_link(&valid_link, &listing, &offer, true, now + 30)
+            .verify_checkout_payment_link(&valid_link, &listing, &offer, None, true, now + 30)
             .expect("valid escrowed checkout payment link");
 
         // 3a. Seller strips escrow in SignedOfferAcceptance + DirectPay link while buyer requires escrow
@@ -4069,7 +4142,7 @@ mod tests {
         )
         .unwrap();
         let stripped_direct_link = stripped_acc
-            .to_verified_checkout_payment_link(&seller_sk, &listing, &offer, now + 30)
+            .to_verified_checkout_payment_link(&seller_sk, &listing, &offer, None, now + 30)
             .unwrap();
         assert!(
             stripped_acc
@@ -4077,6 +4150,7 @@ mod tests {
                     &stripped_direct_link,
                     &listing,
                     &offer,
+                    None,
                     true, // buyer requires escrow!
                     now + 30,
                 )
@@ -4084,7 +4158,7 @@ mod tests {
             "escrow stripping via direct acceptance must fail when require_escrow == true"
         );
         stripped_acc
-            .verify_checkout_payment_link(&stripped_direct_link, &listing, &offer, false, now + 30)
+            .verify_checkout_payment_link(&stripped_direct_link, &listing, &offer, None, false, now + 30)
             .expect("direct checkout link allowed when buyer set require_escrow == false");
 
         // 3b. Seller signed escrowed acceptance (`valid_acc`), then emits DirectPay link stripping escrow
@@ -4093,7 +4167,7 @@ mod tests {
         downgraded_link.escrow_terms = None;
         downgraded_link.sign(&seller_sk).unwrap();
         assert!(valid_acc
-            .verify_checkout_payment_link(&downgraded_link, &listing, &offer, false, now + 30)
+            .verify_checkout_payment_link(&downgraded_link, &listing, &offer, None, false, now + 30)
             .is_err());
 
         // 3c. Seller substitutes rogue arbiter in CommercePaymentLink
@@ -4101,7 +4175,7 @@ mod tests {
         rogue_link.escrow_terms = Some(sample_arbiter_terms(&rogue_arbiter_sk));
         rogue_link.sign(&seller_sk).unwrap();
         assert!(valid_acc
-            .verify_checkout_payment_link(&rogue_link, &listing, &offer, true, now + 30)
+            .verify_checkout_payment_link(&rogue_link, &listing, &offer, None, true, now + 30)
             .is_err());
 
         // 3d. Seller inflates amount, alters rails/onion/memo/expiry/asset/network in CommercePaymentLink
@@ -4109,35 +4183,35 @@ mod tests {
         amt_link.amount_atomic += 1;
         amt_link.sign(&seller_sk).unwrap();
         assert!(valid_acc
-            .verify_checkout_payment_link(&amt_link, &listing, &offer, true, now + 30)
+            .verify_checkout_payment_link(&amt_link, &listing, &offer, None, true, now + 30)
             .is_err());
 
         let mut rail_link = valid_link.clone();
         rail_link.accepted_rails = vec!["btc-ln".to_string()];
         rail_link.sign(&seller_sk).unwrap();
         assert!(valid_acc
-            .verify_checkout_payment_link(&rail_link, &listing, &offer, true, now + 30)
+            .verify_checkout_payment_link(&rail_link, &listing, &offer, None, true, now + 30)
             .is_err());
 
         let mut onion_link = valid_link.clone();
         onion_link.private_onion = None;
         onion_link.sign(&seller_sk).unwrap();
         assert!(valid_acc
-            .verify_checkout_payment_link(&onion_link, &listing, &offer, true, now + 30)
+            .verify_checkout_payment_link(&onion_link, &listing, &offer, None, true, now + 30)
             .is_err());
 
         let mut memo_link = valid_link.clone();
         memo_link.memo_hash = Some([0xee; 32]);
         memo_link.sign(&seller_sk).unwrap();
         assert!(valid_acc
-            .verify_checkout_payment_link(&memo_link, &listing, &offer, true, now + 30)
+            .verify_checkout_payment_link(&memo_link, &listing, &offer, None, true, now + 30)
             .is_err());
 
         let mut exp_link = valid_link.clone();
         exp_link.expires_at_unix += 60;
         exp_link.sign(&seller_sk).unwrap();
         assert!(valid_acc
-            .verify_checkout_payment_link(&exp_link, &listing, &offer, true, now + 30)
+            .verify_checkout_payment_link(&exp_link, &listing, &offer, None, true, now + 30)
             .is_err());
 
         // 4. Buyer-side `SignedFreebayListing::verify_direct_checkout_link` across fixed-price modes
@@ -4673,7 +4747,7 @@ mod tests {
             optional_arbiter: None,
         };
         auc_listing.sign(&seller_sk).unwrap();
-        let auc_book = AuctionBook::new(auc_listing.clone(), false).unwrap();
+        let mut auc_book = AuctionBook::new(auc_listing.clone(), false).unwrap();
         let min_exp = auc_book.min_bid_expires_at_unix().unwrap();
         let early_bid = SignedBidOrOffer::create_signed(
             &bidder_sk,
@@ -4685,6 +4759,7 @@ mod tests {
             min_exp + 600,
         )
         .unwrap();
+        auc_book.submit_bid(early_bid.clone(), now + 10).unwrap();
 
         let mut postdated_acc = SignedOfferAcceptance {
             listing_id: auc_listing.listing_id,
@@ -4701,24 +4776,105 @@ mod tests {
             signature: Vec::new(),
         };
         postdated_acc.sign(&seller_sk).unwrap();
+        // Omitting AuctionBook on EnglishAuction MUST fail closed!
+        assert!(postdated_acc.verify_against_listing(&auc_listing, None).is_err());
+        assert!(postdated_acc.verify_against_bid_and_listing(&auc_listing, &early_bid, None).is_err());
+        assert!(postdated_acc.to_checkout_payment_link(&seller_sk, &auc_listing, None, ends_at).is_err());
         // While auction is still open (`now + 20 < ends_at`), verify_at & checkout link generation/verification MUST fail!
         assert!(postdated_acc.verify_at(now + 20).is_err());
         assert!(postdated_acc
-            .to_checkout_payment_link(&seller_sk, &auc_listing, now + 20)
+            .to_checkout_payment_link(&seller_sk, &auc_listing, Some(&auc_book), now + 20)
             .is_err());
-        // Even within 300s clock skew of ends_at (`ends_at - 100`), authoritative `now < ends_at` blocks pre-close checkout!
+        // Even within 300s clock skew of ends_at (`ends_at - 100`), authoritative `now < effective_ends_at` blocks pre-close checkout!
         assert!(postdated_acc
-            .to_checkout_payment_link(&seller_sk, &auc_listing, ends_at - 100)
+            .to_checkout_payment_link(&seller_sk, &auc_listing, Some(&auc_book), ends_at - 100)
             .is_err());
-        // Once auction actually closes (`ends_at`), checkout link succeeds and verifies!
+        // Once auction actually closes (`ends_at == effective_ends_at_unix`), checkout link succeeds and verifies!
         let valid_link = postdated_acc
-            .to_verified_checkout_payment_link(&seller_sk, &auc_listing, &early_bid, ends_at)
+            .to_verified_checkout_payment_link(&seller_sk, &auc_listing, &early_bid, Some(&auc_book), ends_at)
             .unwrap();
         assert!(postdated_acc
-            .verify_checkout_payment_link(&valid_link, &auc_listing, &early_bid, false, ends_at - 10)
+            .verify_checkout_payment_link(&valid_link, &auc_listing, &early_bid, Some(&auc_book), false, ends_at - 10)
+            .is_err());
+        assert!(postdated_acc
+            .verify_checkout_payment_link(&valid_link, &auc_listing, &early_bid, None, false, ends_at)
             .is_err());
         postdated_acc
-            .verify_checkout_payment_link(&valid_link, &auc_listing, &early_bid, false, ends_at)
+            .verify_checkout_payment_link(&valid_link, &auc_listing, &early_bid, Some(&auc_book), false, ends_at)
+            .unwrap();
+
+        // 3b. Muse QA regression: after an anti-snipe extension (`effective_ends_at_unix > ends_at`),
+        //     a seller-handcrafted acceptance at the original `ends_at` MUST be rejected at ALL three
+        //     downstream sites (`verify_against_listing`, `to_checkout_payment_link`, `verify_checkout_payment_link`)!
+        let snipe_bidder_sk = sk(205, net);
+        let snipe_bid = SignedBidOrOffer::create_signed(
+            &snipe_bidder_sk,
+            &auc_listing,
+            BidOrOfferKind::AuctionBid,
+            13_000_000,
+            None,
+            ends_at - 15,
+            min_exp + 600,
+        )
+        .unwrap();
+        let snipe_out = auc_book
+            .submit_bid(snipe_bid.clone(), ends_at - 15)
+            .unwrap();
+        assert!(snipe_out.extended);
+        assert_eq!(snipe_out.effective_ends_at_unix, ends_at + 60);
+
+        let mut premature_snipe_acc = SignedOfferAcceptance {
+            listing_id: auc_listing.listing_id,
+            bid_digest: snipe_bid.signing_digest(),
+            bid_kind: BidOrOfferKind::AuctionBid,
+            seller_pubkey: seller_sk.compressed_pubkey(),
+            buyer_pubkey: snipe_bidder_sk.compressed_pubkey(),
+            agreed_amount_atomic: snipe_bid.amount_atomic,
+            settle_asset: auc_listing.settle_asset.clone(),
+            property_id: auc_listing.property_id,
+            escrow_terms: None,
+            accepted_at_unix: ends_at, // original close, BEFORE extended close (`ends_at + 60`)!
+            checkout_expires_at_unix: ends_at + 3_600,
+            signature: Vec::new(),
+        };
+        premature_snipe_acc.sign(&seller_sk).unwrap();
+        assert!(premature_snipe_acc
+            .verify_against_listing(&auc_listing, Some(&auc_book))
+            .is_err());
+        assert!(premature_snipe_acc
+            .verify_against_bid_and_listing(&auc_listing, &snipe_bid, Some(&auc_book))
+            .is_err());
+        assert!(premature_snipe_acc
+            .to_checkout_payment_link(&seller_sk, &auc_listing, Some(&auc_book), ends_at)
+            .is_err());
+        assert!(premature_snipe_acc
+            .to_verified_checkout_payment_link(&seller_sk, &auc_listing, &snipe_bid, Some(&auc_book), ends_at)
+            .is_err());
+        // Even if seller forged a raw CommercePaymentLink manually, buyer verify_checkout_payment_link rejects!
+        let mut forged_premature_link = valid_link.clone();
+        forged_premature_link.amount_atomic = u128::from(snipe_bid.amount_atomic);
+        forged_premature_link.memo_hash = Some(premature_snipe_acc.checkout_memo_hash());
+        forged_premature_link.sign(&seller_sk).unwrap();
+        assert!(premature_snipe_acc
+            .verify_checkout_payment_link(&forged_premature_link, &auc_listing, &snipe_bid, Some(&auc_book), false, ends_at)
+            .is_err());
+        // And after the extended close (`ends_at + 60`), genuine acceptance + checkout succeeds!
+        let genuine_post_ext_acc = SignedOfferAcceptance::accept_winning_auction_bid(
+            &seller_sk,
+            &auc_book,
+            false,
+            ends_at + 60,
+            ends_at + 3_660,
+        )
+        .unwrap();
+        let genuine_link = genuine_post_ext_acc
+            .to_verified_checkout_payment_link(&seller_sk, &auc_listing, &snipe_bid, Some(&auc_book), ends_at + 60)
+            .unwrap();
+        assert!(genuine_post_ext_acc
+            .verify_checkout_payment_link(&genuine_link, &auc_listing, &snipe_bid, Some(&auc_book), false, ends_at + 59)
+            .is_err());
+        genuine_post_ext_acc
+            .verify_checkout_payment_link(&genuine_link, &auc_listing, &snipe_bid, Some(&auc_book), false, ends_at + 60)
             .unwrap();
 
         // 4. apply_state_update rejects remaining_qty > listing.initial_quantity()
