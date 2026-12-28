@@ -5,6 +5,7 @@ import 'package:mastercoin_wallet/ffi/mastercoin_ffi.dart';
 import 'package:mastercoin_wallet/main.dart';
 import 'package:mastercoin_wallet/state/wallet_controller.dart';
 import 'package:mastercoin_wallet/storage/vault_storage.dart';
+import 'package:mastercoin_wallet/widgets/coin_logos.dart';
 
 void main() {
   late MastercoinFfi ffi;
@@ -39,10 +40,13 @@ void main() {
     expect(find.text('You Receive'), findsOneWidget);
     expect(find.text('DLEQ Adaptor'), findsOneWidget);
     expect(find.text('Timelock Safety Asymmetry'), findsOneWidget);
+    expect(find.byType(CoinLogoBadge), findsWidgets);
+    expect(find.text('ɱ'), findsNothing);
 
     // Open tactile Token Picker sheet and switch receive asset to USDT (Arbitrum).
     await tester.tap(find.byKey(const Key('btn-swap-to-token')));
     await tester.pumpAndSettle();
+    expect(find.byType(CoinLogoBadge), findsWidgets);
     await tester.tap(find.byKey(const Key('pick-token-USDT_ARB')));
     await tester.pumpAndSettle();
     expect(find.text('1-Hop secp256k1'), findsOneWidget);

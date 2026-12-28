@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../theme/mastercoin_theme.dart';
+import 'coin_logos.dart';
 
 /// Crisp Retina vector rendering of the official Mastercoin M+O dimensional
 /// coin emblem (`src/qt/res/src/mastercoin-dimensional.svg`).
@@ -456,45 +457,22 @@ class AssetCoinBadge extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (assetId == 1 || symbol.toUpperCase() == 'MSC') {
-      return MastercoinEmblem(size: size);
+    final upper = symbol.trim().toUpperCase();
+    if (assetId == 1 || upper == 'MSC') {
+      return CoinLogoBadge(code: 'MSC', size: size);
     }
-    final (bg1, bg2, glyph) = switch (assetId) {
-      0 => (const Color(0xFFF7931A), const Color(0xFFC26906), '₿'),
-      31 => (const Color(0xFF26A17B), const Color(0xFF146E53), '₮'),
-      _ => (
-          MastercoinColors.primaryBlue,
-          MastercoinColors.deepBlue,
-          symbol.isNotEmpty ? symbol.substring(0, 1).toUpperCase() : '#',
-        ),
-    };
-    return Container(
-      width: size,
-      height: size,
-      alignment: Alignment.center,
-      decoration: BoxDecoration(
-        shape: BoxShape.circle,
-        gradient: LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [bg1, bg2],
-        ),
-        boxShadow: [
-          BoxShadow(
-            color: bg1.withValues(alpha: 0.28),
-            blurRadius: 10,
-            offset: const Offset(0, 3),
-          ),
-        ],
-      ),
-      child: Text(
-        glyph,
-        style: TextStyle(
-          color: Colors.white,
-          fontSize: size * 0.48,
-          fontWeight: FontWeight.w800,
-        ),
-      ),
-    );
+    if (assetId == 0 || upper == 'BTC') {
+      return CoinLogoBadge(code: 'BTC', size: size);
+    }
+    if (assetId == 31 || upper == 'USDT' || upper == 'USDT_ARB') {
+      return CoinLogoBadge(
+        code: upper == 'USDT_ARB' ? 'USDT_ARB' : 'USDT',
+        size: size,
+      );
+    }
+    if (const {'XMR', 'ETH', 'LTC', 'ZEC'}.contains(upper)) {
+      return CoinLogoBadge(code: upper, size: size);
+    }
+    return CoinLogoBadge(code: upper.isNotEmpty ? upper : '#', size: size);
   }
 }

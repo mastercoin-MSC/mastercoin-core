@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 
 import '../state/wallet_controller.dart';
 import '../theme/mastercoin_theme.dart';
+import '../widgets/coin_logos.dart';
 import '../widgets/mastercoin_brand.dart';
 
 class _SwapToken {
@@ -14,9 +15,6 @@ class _SwapToken {
   final String ticker;
   final String name;
   final String network;
-  final String glyph;
-  final Color color1;
-  final Color color2;
   final double refUsd;
 
   const _SwapToken({
@@ -24,9 +22,6 @@ class _SwapToken {
     required this.ticker,
     required this.name,
     required this.network,
-    required this.glyph,
-    required this.color1,
-    required this.color2,
     required this.refUsd,
   });
 }
@@ -37,9 +32,6 @@ const List<_SwapToken> _kTokens = [
     ticker: 'BTC',
     name: 'Bitcoin',
     network: 'Taproot L1',
-    glyph: '₿',
-    color1: Color(0xFFF7931A),
-    color2: Color(0xFFC26906),
     refUsd: 95000.0,
   ),
   _SwapToken(
@@ -47,9 +39,6 @@ const List<_SwapToken> _kTokens = [
     ticker: 'XMR',
     name: 'Monero',
     network: 'Ed25519 RingCT',
-    glyph: 'ɱ',
-    color1: Color(0xFFFF6600),
-    color2: Color(0xFF424242),
     refUsd: 215.0,
   ),
   _SwapToken(
@@ -57,9 +46,6 @@ const List<_SwapToken> _kTokens = [
     ticker: 'USDT',
     name: 'Tether USD',
     network: 'Arbitrum L2',
-    glyph: '₮',
-    color1: Color(0xFF26A17B),
-    color2: Color(0xFF125A6E),
     refUsd: 1.0,
   ),
   _SwapToken(
@@ -67,9 +53,6 @@ const List<_SwapToken> _kTokens = [
     ticker: 'MSC',
     name: 'Mastercoin',
     network: 'Shielded PQ',
-    glyph: 'M',
-    color1: Color(0xFF0FA8EE),
-    color2: Color(0xFF004C91),
     refUsd: 12.50,
   ),
   _SwapToken(
@@ -77,9 +60,6 @@ const List<_SwapToken> _kTokens = [
     ticker: 'ETH',
     name: 'Ethereum',
     network: 'EVM L1 / L2',
-    glyph: 'Ξ',
-    color1: Color(0xFF6366F1),
-    color2: Color(0xFF312E81),
     refUsd: 3400.0,
   ),
   _SwapToken(
@@ -87,9 +67,6 @@ const List<_SwapToken> _kTokens = [
     ticker: 'LTC',
     name: 'Litecoin',
     network: 'SegWit L1',
-    glyph: 'Ł',
-    color1: Color(0xFF94A3B8),
-    color2: Color(0xFF334155),
     refUsd: 110.0,
   ),
   _SwapToken(
@@ -97,9 +74,6 @@ const List<_SwapToken> _kTokens = [
     ticker: 'ZEC',
     name: 'Zcash',
     network: 'Orchard / HTLC',
-    glyph: 'ⓩ',
-    color1: Color(0xFFF4B728),
-    color2: Color(0xFF926106),
     refUsd: 48.0,
   ),
 ];
@@ -135,37 +109,7 @@ class _TokenBadge extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (token.code == 'MSC') {
-      return MastercoinEmblem(size: size);
-    }
-    return Container(
-      width: size,
-      height: size,
-      alignment: Alignment.center,
-      decoration: BoxDecoration(
-        shape: BoxShape.circle,
-        gradient: LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [token.color1, token.color2],
-        ),
-        boxShadow: [
-          BoxShadow(
-            color: token.color1.withValues(alpha: 0.34),
-            blurRadius: 10,
-            offset: const Offset(0, 3),
-          ),
-        ],
-      ),
-      child: Text(
-        token.glyph,
-        style: TextStyle(
-          color: Colors.white,
-          fontSize: size * 0.48,
-          fontWeight: FontWeight.w800,
-        ),
-      ),
-    );
+    return CoinLogoBadge(code: token.code, size: size);
   }
 }
 
