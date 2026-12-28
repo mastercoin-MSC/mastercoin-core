@@ -341,12 +341,17 @@ rule 8, §8.5, and §11.11):
    every current deployment includes a council acting outside the claim
    process (Bitlayer, May 2026).
 
-**Follow-up status (26 Dec 2026):** the §7 watcher/challenger service is
+**Follow-up status (28 Dec 2026):** the §7 watcher/challenger service is
 specified in `doc/mastercoin/BITVM-WATCHER-DESIGN.md` (issue #59).
 Separately, BitVM was evaluated as a claim track for the shielded BTC /
 federation pool's force-exit (issue #306) with verdict **DEFER**
 (`doc/mastercoin/design/FORCE-EXIT.md` §10.8); that verdict does not
-change the long-horizon wrapped-BTC bond profile here.
+change the long-horizon wrapped-BTC bond profile here. To address
+BitVM2's ~14.9M sat dispute floor, BitVM3's 40 GiB–5 TB setup wall, and
+the quantum exposure of `P2TR` and `BN254` witness encryption (`BABE`),
+a post-v2 dual-lane hybrid R&D design (`P2WSH` + `BABE` ~22 MiB fast lane
++ hash-only Garbled-STARK PQ backstop + pluggable covenant backend) is
+specified in `doc/mastercoin/design/PQ-HYBRID-BITVM-VAULT.md`.
 
 **The user-facing trust statement** (the honest paragraph, for any
 future user documentation):
