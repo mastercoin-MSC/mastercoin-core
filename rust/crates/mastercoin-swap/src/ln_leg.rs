@@ -838,6 +838,20 @@ fn min_htlc_expiry_height(invoice_obj: &Json) -> Result<Option<u64>, SwapError> 
     };
     let mut min: Option<u64> = None;
     for h in items {
+        // Wave 8C: ignore explicitly canceled/failed/rejected probe HTLCs so a
+        // malicious peer cannot DoS verify_lock by probing with a 1-block CLTV
+        // HTLC that LND/CLN already canceled.
+        if let Some(state_val) = h.get("state") {
+            let Json::Str(s) = state_val else {
+                return Err(SwapError::Rpc("LN RPC HTLC 'state' is not a string".into()));
+            };
+            if matches!(
+                s.to_ascii_uppercase().as_str(),
+                "CANCELED" | "CANCELLED" | "FAILED" | "REJECTED"
+            ) {
+                continue;
+            }
+        }
         let exp = json_strict_u64(required_field(h, "expiry_height")?, "expiry_height")?;
         min = Some(min.map_or(exp, |m: u64| m.min(exp)));
     }
@@ -983,16 +997,17 @@ fn check_htlc_expiry_margin(
     Ok(())
 }
 
-/// Overwrite a secret string's bytes in place, then clear it.
+/// Overwrite a secret string's bytes in place via volatile writes, then clear it.
 fn zeroize_secret_string(s: &mut String) {
     // SAFETY: as_bytes_mut only hands out the string's own buffer; every
-    // byte is overwritten with 0 before the length is reset, and no
-    // reference to the buffer escapes this function.
+    // byte is overwritten with 0 via write_volatile before the length is
+    // reset, preventing dead-store elimination.
     unsafe {
         for b in s.as_bytes_mut() {
-            *b = 0;
+            std::ptr::write_volatile(b as *mut u8, 0);
         }
     }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     s.clear();
 }
 
@@ -1644,6 +1659,20 @@ mod tests {
         let lookup = parse_lnd_invoice_response(&resp, &test_hash()).unwrap();
         assert_eq!(lookup.state, LightningInvoiceState::Open);
         assert_eq!(lookup.min_htlc_expiry_height, Some(800100));
+    }
+
+    #[test]
+    fn wave8c_canceled_probe_htlc_does_not_dos_min_expiry_height() {
+        let resp = lnd_resp(
+            r#""amt_paid_sat":"100000","htlcs":[{"amt_msat":"1000","expiry_height":800001,"state":"CANCELED"},{"amt_msat":"100000000","expiry_height":800250,"state":"ACCEPTED"}],"state":"ACCEPTED""#,
+        );
+        let lookup = parse_lnd_invoice_response(&resp, &test_hash()).unwrap();
+        assert_eq!(lookup.state, LightningInvoiceState::Accepted);
+        assert_eq!(
+            lookup.min_htlc_expiry_height,
+            Some(800250),
+            "canceled short-CLTV probe HTLC must not override active ACCEPTED HTLC expiry"
+        );
     }
 
     #[test]

@@ -24,6 +24,8 @@ use mastercoin_wire::hash::sha256;
 struct MockSolState {
     slot: u64,
     block_time: u64,
+    owner_b58: String,
+    lamports: u64,
     account: SolanaEscrowAccount,
 }
 
@@ -97,7 +99,8 @@ fn handle_sol_rpc(body: &str, state: &Arc<Mutex<MockSolState>>) -> String {
     if body.contains(r#""method":"getAccountInfo""#) {
         let b64 = base64_encode(&st.account.encode());
         return format!(
-            r#"{{"jsonrpc":"2.0","id":1,"result":{{"value":{{"data":["{b64}","base64"]}}}}}}"#
+            r#"{{"jsonrpc":"2.0","id":1,"result":{{"value":{{"owner":"{}","lamports":{},"data":["{b64}","base64"]}}}}}}"#,
+            st.owner_b58, st.lamports
         );
     }
     if body.contains(r#""method":"sendTransaction""#) {
@@ -140,6 +143,8 @@ fn test_solana_adapter_full_usdc_xmr_lifecycle_and_adversarial() {
     let st = Arc::new(Mutex::new(MockSolState {
         slot: 310_000_000,
         block_time: now + 60,
+        owner_b58: mastercoin_wire::base58::encode(&program_id),
+        lamports: 1_000_000_000,
         account: SolanaEscrowAccount {
             stage: SolanaEscrowStage::Pending,
             swap_id,
