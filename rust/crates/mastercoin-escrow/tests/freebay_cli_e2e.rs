@@ -259,8 +259,35 @@ fn freebay_cli_full_dcan_provenance_legal_hold_fence_mirror_and_sold_out_e2e() {
     assert!(search1.contains(&listing_id), "got: {search1}");
 
     // 6. Designated arbiter places a `legal-hold-placed` proof (chained onto proof_minted)
-    let proof_hold_file = dir.0.join("proof_hold.json");
+    // Negative check first: mismatched `--vault-id` with `--prev-proof-file` MUST fail closed!
     let ev_hold = hex::encode(&sha256(b"dispute-freeze-warrant-01"));
+    let mismatch_vault_err = run_err(&[
+        "dcan-prove",
+        "--wif",
+        &arb_wif,
+        "--listing-file",
+        listing_file.to_str().unwrap(),
+        "--prev-proof-file",
+        proof_minted_file.to_str().unwrap(),
+        "--vault-id",
+        "WRONG-VAULT-999",
+        "--event",
+        "legal-hold-placed",
+        "--summary",
+        "Mismatched vault ID must fail closed",
+        "--evidence-sha256",
+        &ev_hold,
+        "--epoch-seq",
+        "2",
+        "--timestamp",
+        "1765000200",
+    ]);
+    assert!(
+        mismatch_vault_err.contains("does not match --prev-proof-file asset_vault_id"),
+        "got: {mismatch_vault_err}"
+    );
+
+    let proof_hold_file = dir.0.join("proof_hold.json");
     run_ok(&[
         "dcan-prove",
         "--wif",
@@ -333,6 +360,88 @@ fn freebay_cli_full_dcan_provenance_legal_hold_fence_mirror_and_sold_out_e2e() {
     assert!(
         search_held.contains("\"legal_holds_fenced\":1"),
         "got: {search_held}"
+    );
+
+    // 6b. Adversarial: disputed seller attempts BOTH `legal-hold-released` AND non-hold `service-record`
+    // at `epoch_seq = u64::MAX` -> MUST NOT unfence arbiter's hold OR block arbiter's epoch-3 release!
+    let seller_forged_rel_file = dir.0.join("seller_forged_release.json");
+    let ev_forged_rel = hex::encode(&sha256(b"seller-self-unfence-attempt"));
+    run_ok(&[
+        "dcan-prove",
+        "--wif-file",
+        seller_wif_file.to_str().unwrap(),
+        "--listing-file",
+        listing_file.to_str().unwrap(),
+        "--vault-id",
+        "VAULT-TEK-1972-404",
+        "--event",
+        "legal-hold-released",
+        "--summary",
+        "Disputed seller attempting to lift arbiter hold at u64::MAX",
+        "--evidence-sha256",
+        &ev_forged_rel,
+        "--epoch-seq",
+        "18446744073709551615",
+        "--timestamp",
+        "1765000260",
+        "--out",
+        seller_forged_rel_file.to_str().unwrap(),
+    ]);
+    run_ok(&[
+        "mirror-submit",
+        "--mirror",
+        &mirror_addr,
+        "--file",
+        seller_forged_rel_file.to_str().unwrap(),
+    ]);
+
+    let seller_srv_file = dir.0.join("seller_service_record.json");
+    let ev_srv = hex::encode(&sha256(b"seller-service-note"));
+    run_ok(&[
+        "dcan-prove",
+        "--wif-file",
+        seller_wif_file.to_str().unwrap(),
+        "--listing-file",
+        listing_file.to_str().unwrap(),
+        "--vault-id",
+        "VAULT-TEK-1972-404",
+        "--event",
+        "service-record",
+        "--summary",
+        "Calibration check appended while hold active",
+        "--evidence-sha256",
+        &ev_srv,
+        "--epoch-seq",
+        "18446744073709551615",
+        "--timestamp",
+        "1765000270",
+        "--out",
+        seller_srv_file.to_str().unwrap(),
+    ]);
+    run_ok(&[
+        "mirror-submit",
+        "--mirror",
+        &mirror_addr,
+        "--file",
+        seller_srv_file.to_str().unwrap(),
+    ]);
+
+    let search_still_held = run_ok(&[
+        "search",
+        "--mirror",
+        &mirror_addr,
+        "--keyword",
+        "oscilloscope",
+        "--timestamp",
+        "1765000280",
+    ]);
+    assert!(
+        search_still_held.contains("\"count\":0"),
+        "seller MUST NOT unfence arbiter hold: {search_still_held}"
+    );
+    assert!(
+        search_still_held.contains("\"legal_holds_fenced\":1"),
+        "arbiter hold MUST remain sticky: {search_still_held}"
     );
 
     // 7. Arbiter releases legal hold in epoch 3 -> listing reappears, then seller marks `sold-out`!

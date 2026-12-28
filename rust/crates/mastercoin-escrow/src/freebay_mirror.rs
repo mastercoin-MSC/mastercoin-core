@@ -8,19 +8,20 @@
 //! - Anti-forgery binding: [`FreebayDcanProvenanceClaim::canonical_chain_hash_hex`] verifies the
 //!   strict BIP-66 low-S DER `issuer_sig` and commits **every** disclosed field (`seq`,
 //!   `prev_chain_hash_hex`, `asset_vault_id`, `listing_id`, `seller_pubkey`, `issuer_pubkey`,
-//!   `event_kind`, `summary`, `evidence_sha256`, `active_legal_hold`, `recorded_at_unix`) into the
-//!   RFC 9162 §2.1 leaf hash verified against `anchor.merkle_root`. Even an attacker holding
-//!   `issuer_sk` cannot mutate an already-anchored claim without breaking the L1 Merkle root.
+//!   `event_kind`, `summary`, `evidence_sha256`, `active_legal_hold`, `recorded_at_unix`) plus
+//!   length-prefixed `issuer_sig` into the RFC 9162 §2.1 leaf hash verified against
+//!   `anchor.merkle_root`. Even an attacker holding `issuer_sk` cannot mutate an already-anchored
+//!   claim or swap signature nonces without breaking the L1 Merkle root.
 //! - Legal-hold fence: when `active_legal_hold == true` (`LegalHoldPlaced`), checkout
 //!   ([`ensure_provenance_clear_for_checkout`]) and mirror directory search automatically freeze
-//!   the listing until superseded by a higher-sequence `LegalHoldReleased` proof.
+//!   the listing with strict authority-vs-seller hold isolation and sticky non-hold semantics.
 //!
 //! ## Part B — Zero-Search-Leakage Tor-Aware Freebay Mirror
 //! - Clients NEVER send search keywords, categories, or target pubkeys to the mirror.
 //! - Mirrors serve an incremental append-only feed `GET /freebay/feed?since=<N>&limit=<K>` and
 //!   accept `POST /freebay/submit` with local cryptographic verification, SHA-256 deduplication,
-//!   per-signer Sybil quotas (`MAX_FREEBAY_ITEMS_PER_SIGNER = 64`), and atomic persistence with
-//!   in-memory rollback on disk write failure.
+//!   per-signer Sybil quotas (`MAX_FREEBAY_ITEMS_PER_SIGNER = 64`), and atomic disk persistence
+//!   prior to in-memory visibility (zero dirty-read window).
 //! - RFC 7686 fail-closed `.onion` support via loopback SOCKS5 `ATYP = 0x03` remote domain
 //!   resolution so `.onion` hostnames never leak to clearnet DNS.
 
@@ -265,18 +266,13 @@ impl FreebayDcanProvenanceClaim {
         if self.evidence_sha256 == [0u8; 32] {
             return Err("evidence_sha256 must be non-zero".to_string());
         }
-        if self.event_kind == FreebayProvenanceEventKind::LegalHoldPlaced && !self.active_legal_hold
-        {
-            return Err(
-                "active_legal_hold must be true when event_kind == LegalHoldPlaced".to_string(),
-            );
-        }
-        if self.event_kind == FreebayProvenanceEventKind::LegalHoldReleased
-            && self.active_legal_hold
-        {
-            return Err(
-                "active_legal_hold must be false when event_kind == LegalHoldReleased".to_string(),
-            );
+        let expected_hold = self.event_kind == FreebayProvenanceEventKind::LegalHoldPlaced;
+        if self.active_legal_hold != expected_hold {
+            return Err(format!(
+                "active_legal_hold ({}) does not match event_kind '{}' (expected {expected_hold})",
+                self.active_legal_hold,
+                self.event_kind.as_str()
+            ));
         }
         if self.recorded_at_unix == 0 {
             return Err("recorded_at_unix must be > 0".to_string());
@@ -372,8 +368,9 @@ impl FreebayDcanProvenanceClaim {
     /// Validate all fields, verify `issuer_sig`, and compute the canonical 64-char lowercase hex
     /// chain hash committed as an RFC 9162 §2.1 leaf in `DuctorL1Anchor`.
     ///
-    /// Commits every disclosed field under `b"Mastercoin:FreebayDcanChain:v1\0"` so zero fields
-    /// are ever unauthenticated or mutable post-anchor.
+    /// Commits every disclosed semantic field plus length-prefixed `issuer_sig` under
+    /// `b"Mastercoin:FreebayDcanChain:v1\0"` so zero fields or signature bytes are ever
+    /// unauthenticated or mutable post-anchor.
     pub fn canonical_chain_hash_hex(&self) -> Result<String, String> {
         let prev_bytes = self.validate_fields()?;
         let sign_digest = sha256(&self.encode_injective_body(
@@ -385,7 +382,10 @@ impl FreebayDcanProvenanceClaim {
         if !ok {
             return Err("FreebayDcanProvenanceClaim ECDSA signature invalid".to_string());
         }
-        let chain_preimage = self.encode_injective_body(FREEBAY_DCAN_CHAIN_DOMAIN, &prev_bytes);
+        let mut chain_preimage =
+            self.encode_injective_body(FREEBAY_DCAN_CHAIN_DOMAIN, &prev_bytes);
+        chain_preimage.extend_from_slice(&(self.issuer_sig.len() as u32).to_be_bytes());
+        chain_preimage.extend_from_slice(&self.issuer_sig);
         Ok(hex::encode(&sha256(&chain_preimage)))
     }
 }
@@ -1614,10 +1614,12 @@ fn parse_and_verify_freebay_artifact_fields(
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-struct FreebayPushUndo {
+struct PreparedMirrorPush {
+    canonical: String,
     digest: [u8; 32],
     signer: [u8; 33],
-    added_bytes: usize,
+    next_bytes: usize,
+    next_signer_count: usize,
 }
 
 #[derive(Debug, Default)]
@@ -1629,10 +1631,10 @@ struct FreebayMirrorState {
 }
 
 impl FreebayMirrorState {
-    fn push_verified(
-        &mut self,
-        artifact: FreebayFeedArtifact,
-    ) -> Result<(u64, usize, FreebayPushUndo), (u16, String)> {
+    fn prepare_push(
+        &self,
+        artifact: &FreebayFeedArtifact,
+    ) -> Result<PreparedMirrorPush, (u16, String)> {
         let canonical = artifact.to_json();
         if canonical.len() > MAX_FREEBAY_ARTIFACT_JSON_BYTES {
             return Err((
@@ -1667,33 +1669,49 @@ impl FreebayMirrorState {
             ));
         }
 
-        let seq = self.entries.len() as u64;
-        self.entries.push(canonical);
-        self.total_payload_bytes = next_bytes;
-        self.digests.insert(digest);
-        self.signer_counts.insert(signer, count + 1);
-        Ok((
-            seq,
-            self.entries.len(),
-            FreebayPushUndo {
-                digest,
-                signer,
-                added_bytes,
-            },
-        ))
+        Ok(PreparedMirrorPush {
+            canonical,
+            digest,
+            signer,
+            next_bytes,
+            next_signer_count: count + 1,
+        })
     }
 
-    fn rollback_last(&mut self, undo: FreebayPushUndo) {
-        self.entries.pop();
-        self.total_payload_bytes = self.total_payload_bytes.saturating_sub(undo.added_bytes);
-        self.digests.remove(&undo.digest);
-        if let Some(c) = self.signer_counts.get_mut(&undo.signer) {
-            if *c <= 1 {
-                self.signer_counts.remove(&undo.signer);
-            } else {
-                *c -= 1;
+    fn candidate_snapshot_json(&self, next_canonical: &str) -> String {
+        let mut out =
+            String::with_capacity(64 + self.total_payload_bytes + 1 + next_canonical.len());
+        out.push_str("{\"schema\":\"mastercoin-freebay-mirror-v1\",\"artifacts\":[");
+        for (i, entry) in self.entries.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
             }
+            out.push_str(entry);
         }
+        if !self.entries.is_empty() {
+            out.push(',');
+        }
+        out.push_str(next_canonical);
+        out.push_str("]}");
+        out
+    }
+
+    fn commit_prepared(&mut self, prep: PreparedMirrorPush) -> (u64, usize) {
+        let seq = self.entries.len() as u64;
+        self.entries.push(prep.canonical);
+        self.total_payload_bytes = prep.next_bytes;
+        self.digests.insert(prep.digest);
+        self.signer_counts
+            .insert(prep.signer, prep.next_signer_count);
+        (seq, self.entries.len())
+    }
+
+    fn push_verified(
+        &mut self,
+        artifact: FreebayFeedArtifact,
+    ) -> Result<(u64, usize), (u16, String)> {
+        let prep = self.prepare_push(&artifact)?;
+        Ok(self.commit_prepared(prep))
     }
 
     fn load_from_file(f: File) -> Result<Self, String> {
@@ -1727,13 +1745,6 @@ impl FreebayMirrorState {
                 .map_err(|(_, msg)| format!("load freebay mirror feed entry rejected: {msg}"))?;
         }
         Ok(state)
-    }
-
-    fn snapshot_json(&self) -> String {
-        format!(
-            "{{\"schema\":\"mastercoin-freebay-mirror-v1\",\"artifacts\":[{}]}}",
-            self.entries.join(",")
-        )
     }
 }
 
@@ -2263,26 +2274,31 @@ fn handle_freebay_mirror_conn(
                         match persist_lock.lock() {
                             Err(_) => Err((500, "mirror persist lock poisoned".to_string())),
                             Ok(_io_guard) => {
-                                let pushed = match state.lock() {
-                                    Ok(mut guard) => guard.push_verified(verified).map(
-                                        |(seq, total, undo)| {
-                                            (seq, total, undo, guard.snapshot_json())
-                                        },
-                                    ),
+                                // Prepare & serialize candidate snapshot BEFORE mutating visible
+                                // `state` so concurrent `GET /freebay/feed` readers NEVER observe
+                                // an unpersisted dirty entry if disk write fails.
+                                let prepared = match state.lock() {
+                                    Ok(guard) => guard.prepare_push(&verified).map(|prep| {
+                                        let snap = guard.candidate_snapshot_json(&prep.canonical);
+                                        (prep, snap)
+                                    }),
                                     Err(_) => Err((500, "mirror state lock poisoned".to_string())),
                                 };
-                                match pushed {
-                                    Ok((seq, total, undo, snap)) => {
+                                match prepared {
+                                    Ok((prep, snap)) => {
                                         if let Err(e) = save_freebay_feed_atomic(path, &snap) {
-                                            if let Ok(mut guard) = state.lock() {
-                                                guard.rollback_last(undo);
-                                            }
                                             Err((
                                                 500,
                                                 format!("persist freebay mirror feed failed: {e}"),
                                             ))
                                         } else {
-                                            Ok((seq, total))
+                                            match state.lock() {
+                                                Ok(mut guard) => Ok(guard.commit_prepared(prep)),
+                                                Err(_) => Err((
+                                                    500,
+                                                    "mirror state lock poisoned".to_string(),
+                                                )),
+                                            }
                                         }
                                     }
                                     Err(err) => Err(err),
@@ -2291,9 +2307,7 @@ fn handle_freebay_mirror_conn(
                         }
                     } else {
                         match state.lock() {
-                            Ok(mut guard) => guard
-                                .push_verified(verified)
-                                .map(|(seq, total, _undo)| (seq, total)),
+                            Ok(mut guard) => guard.push_verified(verified),
                             Err(_) => Err((500, "mirror state lock poisoned".to_string())),
                         }
                     };
@@ -2654,10 +2668,27 @@ impl FreebayMirrorClient {
         }
         let arr = field_unique_array(&root, "artifacts")?
             .ok_or_else(|| "missing 'artifacts' array in feed response".to_string())?;
-        if arr.len() > MAX_FREEBAY_FEED_LIMIT {
+        if arr.len() > clamped_limit {
             return Err(format!(
-                "mirror returned {} artifacts exceeding {MAX_FREEBAY_FEED_LIMIT} page cap",
+                "malicious mirror returned {} artifacts exceeding requested limit ({clamped_limit})",
                 arr.len()
+            ));
+        }
+        if since <= total {
+            let expected_next_since = since.saturating_add(arr.len() as u64);
+            if next_since != expected_next_since {
+                return Err(format!(
+                    "malicious mirror returned inconsistent next_since ({next_since} != expected {expected_next_since})"
+                ));
+            }
+            if arr.is_empty() && since < total {
+                return Err(format!(
+                    "malicious mirror returned empty page while since ({since}) < total ({total})"
+                ));
+            }
+        } else if !arr.is_empty() || next_since != total {
+            return Err(format!(
+                "malicious mirror returned invalid out-of-range page for since ({since}) > total ({total})"
             ));
         }
 
@@ -2698,11 +2729,7 @@ impl FreebayMirrorClient {
     }
 }
 
-fn is_authorized_provenance_issuer(
-    issuer_pubkey: &[u8; 33],
-    listing: &SignedFreebayListing,
-    wot: &WotGraph,
-) -> Result<(), String> {
+fn is_issuer_revoked_in_wot(issuer_pubkey: &[u8; 33], wot: &WotGraph) -> bool {
     let revoked_as_arbiter = wot
         .evaluate(*issuer_pubkey, WotRole::Arbiter)
         .map(|e| e.verdict == TrustVerdict::Revoked)
@@ -2711,7 +2738,21 @@ fn is_authorized_provenance_issuer(
         .evaluate(*issuer_pubkey, WotRole::Seller)
         .map(|e| e.verdict == TrustVerdict::Revoked)
         .unwrap_or(true);
-    if revoked_as_arbiter || revoked_as_seller {
+    revoked_as_arbiter || revoked_as_seller
+}
+
+fn is_wot_trusted_arbiter(issuer_pubkey: &[u8; 33], wot: &WotGraph) -> bool {
+    wot.evaluate(*issuer_pubkey, WotRole::Arbiter)
+        .map(|e| e.verdict == TrustVerdict::Trusted)
+        .unwrap_or(false)
+}
+
+fn is_authorized_provenance_issuer(
+    issuer_pubkey: &[u8; 33],
+    listing: &SignedFreebayListing,
+    wot: &WotGraph,
+) -> Result<(), String> {
+    if is_issuer_revoked_in_wot(issuer_pubkey, wot) {
         return Err("DCAN provenance issuer_pubkey is actively revoked in Web of Trust".to_string());
     }
 
@@ -2724,28 +2765,233 @@ fn is_authorized_provenance_issuer(
     {
         return Ok(());
     }
-    let trusted_arbiter = wot
-        .evaluate(*issuer_pubkey, WotRole::Arbiter)
-        .map(|e| e.verdict == TrustVerdict::Trusted)
-        .unwrap_or(false);
-    let trusted_seller = wot
-        .evaluate(*issuer_pubkey, WotRole::Seller)
-        .map(|e| e.verdict == TrustVerdict::Trusted)
-        .unwrap_or(false);
-    if trusted_arbiter || trusted_seller {
+    if is_wot_trusted_arbiter(issuer_pubkey, wot) {
         return Ok(());
     }
 
     Err(
-        "DCAN provenance issuer_pubkey is not listing seller, advertised arbiter, or WoT-trusted authority"
+        "DCAN provenance issuer_pubkey is not listing seller, advertised arbiter, or WoT-trusted WotRole::Arbiter authority"
             .to_string(),
     )
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct IssuerProvenanceCursor {
+    pub epoch_seq: u64,
+    pub seq: u64,
+    pub anchor_65_hex: String,
+    pub chain_hash_hex: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct IssuerHoldState {
+    pub active: bool,
+    pub latest_hold_cursor: Option<(u64, u64)>,
+    pub active_hold_proof: Option<FreebayDcanProvenanceProof>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ListingDcanState {
+    pub established_vault_id: Option<String>,
+    pub issuer_cursors: BTreeMap<[u8; 33], IssuerProvenanceCursor>,
+    pub authority_holds: BTreeMap<[u8; 33], IssuerHoldState>,
+    pub seller_hold: IssuerHoldState,
+    pub latest_clear_proof: Option<FreebayDcanProvenanceProof>,
+}
+
+impl ListingDcanState {
+    pub(crate) fn prune_revoked_authorities(&mut self, wot: &WotGraph) {
+        self.authority_holds
+            .retain(|pk, _| !is_issuer_revoked_in_wot(pk, wot));
+    }
+
+    pub(crate) fn has_active_authority_hold(&self) -> bool {
+        self.authority_holds.values().any(|h| h.active)
+    }
+
+    pub(crate) fn is_hold_active(&self) -> bool {
+        self.has_active_authority_hold() || self.seller_hold.active
+    }
+
+    pub(crate) fn effective_proof(&self) -> Option<&FreebayDcanProvenanceProof> {
+        if let Some(active_auth) = self
+            .authority_holds
+            .iter()
+            .filter(|(_, h)| h.active)
+            .max_by_key(|(pk, h)| (h.latest_hold_cursor, **pk))
+            .and_then(|(_, h)| h.active_hold_proof.as_ref())
+        {
+            return Some(active_auth);
+        }
+        if self.seller_hold.active {
+            if let Some(ref p) = self.seller_hold.active_hold_proof {
+                return Some(p);
+            }
+        }
+        self.latest_clear_proof.as_ref()
+    }
+
+    pub(crate) fn apply_verified_proof(
+        &mut self,
+        proof: FreebayDcanProvenanceProof,
+        listing: &SignedFreebayListing,
+        wot: &WotGraph,
+    ) -> Result<bool, String> {
+        verify_freebay_dcan_provenance_proof(&proof, Some(listing))?;
+        is_authorized_provenance_issuer(&proof.claim.issuer_pubkey, listing, wot)?;
+        let new_anchor = decode_freebay_dcan_anchor(&proof.anchor_65_hex)?;
+        let new_key = (new_anchor.epoch_seq, proof.claim.seq);
+        let new_chain_hash = proof.claim.canonical_chain_hash_hex()?;
+        let issuer = proof.claim.issuer_pubkey;
+        let is_seller = issuer == listing.seller_pubkey;
+
+        // 1. Track (epoch_seq, seq) cursors strictly per (listing_id, issuer_pubkey) so a
+        //    malicious seller sealing at epoch_seq = u64::MAX cannot block an authority hold.
+        if let Some(cur) = self.issuer_cursors.get(&issuer) {
+            let cur_key = (cur.epoch_seq, cur.seq);
+            if new_key < cur_key {
+                return Ok(false);
+            }
+            if new_key == cur_key {
+                if proof.anchor_65_hex == cur.anchor_65_hex
+                    && new_chain_hash == cur.chain_hash_hex
+                {
+                    return Ok(false);
+                }
+                return Err(format!(
+                    "equivocating DcanProvenance rejected at epoch={} seq={}",
+                    new_anchor.epoch_seq, proof.claim.seq
+                ));
+            }
+            if new_anchor.epoch_seq == cur.epoch_seq
+                && proof.claim.seq == cur.seq + 1
+                && proof.claim.prev_chain_hash_hex != cur.chain_hash_hex
+            {
+                return Err(
+                    "broken DcanProvenance prev_chain_hash_hex linkage within epoch".to_string(),
+                );
+            }
+        }
+
+        // 2. Enforce asset_vault_id consistency without allowing third-party authority holds to
+        //    squat or block the real seller's asset_vault_id (nor vice versa).
+        let is_hold_event = matches!(
+            proof.claim.event_kind,
+            FreebayProvenanceEventKind::LegalHoldPlaced
+                | FreebayProvenanceEventKind::LegalHoldReleased
+        );
+        let is_authority_hold = !is_seller && is_hold_event;
+        if !is_authority_hold {
+            if let Some(ref cur_vid) = self.established_vault_id {
+                if &proof.claim.asset_vault_id != cur_vid {
+                    return Err(format!(
+                        "DcanProvenance asset_vault_id mismatch ('{}' != '{cur_vid}')",
+                        proof.claim.asset_vault_id
+                    ));
+                }
+            }
+        }
+
+        // 3. Enforce strict authority-vs-seller legal-hold isolation & sticky non-hold semantics.
+        match proof.claim.event_kind {
+            FreebayProvenanceEventKind::LegalHoldPlaced => {
+                if is_seller {
+                    if self
+                        .seller_hold
+                        .latest_hold_cursor
+                        .is_some_and(|prev| new_key <= prev)
+                    {
+                        return Ok(false);
+                    }
+                    self.seller_hold.active = true;
+                    self.seller_hold.latest_hold_cursor = Some(new_key);
+                    self.seller_hold.active_hold_proof = Some(proof.clone());
+                } else {
+                    if self
+                        .authority_holds
+                        .get(&issuer)
+                        .and_then(|h| h.latest_hold_cursor)
+                        .is_some_and(|prev| new_key <= prev)
+                    {
+                        return Ok(false);
+                    }
+                    let h = self.authority_holds.entry(issuer).or_default();
+                    h.active = true;
+                    h.latest_hold_cursor = Some(new_key);
+                    h.active_hold_proof = Some(proof.clone());
+                }
+            }
+            FreebayProvenanceEventKind::LegalHoldReleased => {
+                if is_seller {
+                    if !self.seller_hold.active {
+                        return Err(
+                            "seller LegalHoldReleased rejected: seller cannot release an authority legal hold or release without an active seller self-hold"
+                                .to_string(),
+                        );
+                    }
+                    if self
+                        .seller_hold
+                        .latest_hold_cursor
+                        .is_some_and(|prev| new_key <= prev)
+                    {
+                        return Ok(false);
+                    }
+                    self.seller_hold.active = false;
+                    self.seller_hold.latest_hold_cursor = Some(new_key);
+                    self.seller_hold.active_hold_proof = None;
+                    if !self.has_active_authority_hold() {
+                        self.latest_clear_proof = Some(proof.clone());
+                    }
+                } else {
+                    if self
+                        .authority_holds
+                        .get(&issuer)
+                        .and_then(|h| h.latest_hold_cursor)
+                        .is_some_and(|prev| new_key <= prev)
+                    {
+                        return Ok(false);
+                    }
+                    let h = self.authority_holds.entry(issuer).or_default();
+                    h.active = false;
+                    h.latest_hold_cursor = Some(new_key);
+                    h.active_hold_proof = None;
+                    if !self.is_hold_active() {
+                        self.latest_clear_proof = Some(proof.clone());
+                    }
+                }
+            }
+            FreebayProvenanceEventKind::TitleMinted
+            | FreebayProvenanceEventKind::InspectionPassed
+            | FreebayProvenanceEventKind::ServiceRecord
+            | FreebayProvenanceEventKind::WarrantyIssued => {
+                // Sticky hold across non-hold events: never clears authority_holds or seller_hold.
+                self.latest_clear_proof = Some(proof.clone());
+            }
+        }
+
+        if !is_authority_hold
+            && self.established_vault_id.is_none()
+            && (is_seller || is_wot_trusted_arbiter(&issuer, wot))
+        {
+            self.established_vault_id = Some(proof.claim.asset_vault_id);
+        }
+
+        self.issuer_cursors.insert(
+            issuer,
+            IssuerProvenanceCursor {
+                epoch_seq: new_anchor.epoch_seq,
+                seq: proof.claim.seq,
+                anchor_65_hex: proof.anchor_65_hex,
+                chain_hash_hex: new_chain_hash,
+            },
+        );
+        Ok(true)
+    }
+}
+
 /// Incrementally page through `GET /freebay/feed?since=<since_seq>` without leaking any search
 /// keywords or pubkeys, verifying & applying `Listing`s, `StateUpdate`s, and `DcanProvenance`
-/// proofs while automatically fencing/blocking any listing whose latest verified `DcanProvenance`
-/// has `active_legal_hold == true`.
+/// proofs while enforcing per-issuer legal-hold isolation and sticky active legal-hold fencing.
 pub fn sync_mirror_into_directory(
     client: &FreebayMirrorClient,
     since_seq: u64,
@@ -2832,9 +3078,23 @@ pub fn sync_mirror_into_directory(
                 match directory.ingest_listing(listing, wot, now_unix) {
                     Ok(()) => {
                         listings_accepted += 1;
-                        if let Some(existing_prov) = provenance_map.get(&lid) {
-                            directory
-                                .set_legal_hold_fence(lid, existing_prov.claim.active_legal_hold);
+                        if !directory.dcan_ledger.contains_key(&lid) {
+                            if let Some(existing_prov) = provenance_map.get(&lid).cloned() {
+                                if let Some(ingested_listing) = directory.get_listing(&lid).cloned()
+                                {
+                                    let mut st = ListingDcanState::default();
+                                    if st
+                                        .apply_verified_proof(existing_prov, &ingested_listing, wot)
+                                        .is_ok()
+                                    {
+                                        let fenced = st.is_hold_active();
+                                        directory.dcan_ledger.insert(lid, st);
+                                        directory.set_legal_hold_fence(lid, fenced);
+                                    } else {
+                                        provenance_map.remove(&lid);
+                                    }
+                                }
+                            }
                         }
                     }
                     Err(e) => {
@@ -2864,62 +3124,28 @@ pub fn sync_mirror_into_directory(
                 }
             },
             FreebayFeedArtifact::DcanProvenance(proof) => {
-                let res: Result<bool, String> = (|| {
-                    let listing = directory
-                        .get_listing(&proof.claim.listing_id)
-                        .ok_or_else(|| {
-                            "unknown listing_id in FreebayDirectory for DcanProvenance".to_string()
-                        })?;
-                    verify_freebay_dcan_provenance_proof(&proof, Some(listing))?;
-                    is_authorized_provenance_issuer(&proof.claim.issuer_pubkey, listing, wot)?;
-                    let new_anchor = decode_freebay_dcan_anchor(&proof.anchor_65_hex)?;
-                    let new_key = (new_anchor.epoch_seq, proof.claim.seq);
-                    let new_chain_hash = proof.claim.canonical_chain_hash_hex()?;
-
-                    if let Some(existing) = provenance_map.get(&proof.claim.listing_id) {
-                        if existing.claim.asset_vault_id != proof.claim.asset_vault_id {
-                            return Err(format!(
-                                "DcanProvenance asset_vault_id mismatch ('{}' != '{}')",
-                                proof.claim.asset_vault_id, existing.claim.asset_vault_id
-                            ));
-                        }
-                        let cur_anchor = decode_freebay_dcan_anchor(&existing.anchor_65_hex)?;
-                        let cur_key = (cur_anchor.epoch_seq, existing.claim.seq);
-                        if new_key < cur_key {
-                            return Ok(false);
-                        }
-                        let cur_chain_hash = existing.claim.canonical_chain_hash_hex()?;
-                        if new_key == cur_key {
-                            if proof.anchor_65_hex == existing.anchor_65_hex
-                                && new_chain_hash == cur_chain_hash
-                            {
-                                return Ok(false);
-                            }
-                            return Err(format!(
-                                "equivocating DcanProvenance rejected at epoch={} seq={}",
-                                new_anchor.epoch_seq, proof.claim.seq
-                            ));
-                        }
-                        if new_anchor.epoch_seq == cur_anchor.epoch_seq
-                            && proof.claim.seq == existing.claim.seq + 1
-                            && proof.claim.prev_chain_hash_hex != cur_chain_hash
-                        {
-                            return Err(
-                                "broken DcanProvenance prev_chain_hash_hex linkage within epoch"
-                                    .to_string(),
-                            );
-                        }
+                let lid = proof.claim.listing_id;
+                let res: Result<bool, String> = match directory.get_listing(&lid).cloned() {
+                    None => {
+                        Err("unknown listing_id in FreebayDirectory for DcanProvenance".to_string())
                     }
-
-                    let lid = proof.claim.listing_id;
-                    let hold = proof.claim.active_legal_hold;
-                    directory.set_legal_hold_fence(lid, hold);
-                    provenance_map.insert(lid, proof);
-                    Ok(true)
-                })();
+                    Some(listing) => {
+                        let st = directory.dcan_ledger.entry(lid).or_default();
+                        st.apply_verified_proof(proof, &listing, wot)
+                    }
+                };
 
                 match res {
-                    Ok(true) => provenance_accepted += 1,
+                    Ok(true) => {
+                        provenance_accepted += 1;
+                        if let Some(st) = directory.dcan_ledger.get(&lid) {
+                            let hold_active = st.is_hold_active();
+                            if let Some(eff) = st.effective_proof().cloned() {
+                                provenance_map.insert(lid, eff);
+                            }
+                            directory.set_legal_hold_fence(lid, hold_active);
+                        }
+                    }
                     Ok(false) => {}
                     Err(e) => {
                         rejected += 1;
@@ -2967,23 +3193,52 @@ pub fn sync_mirror_into_directory(
         }
     }
 
-    // Prune any provenance_map entries whose listings were evicted/expired/revoked from `directory`,
-    // and ensure `directory` fence state matches `provenance_map` 1-to-1.
-    let stale_ids: Vec<[u8; 32]> = provenance_map
+    // Prune any dcan_ledger / provenance_map entries whose listings were evicted/expired/revoked
+    // from `directory`, prune any newly-revoked authority holds, and synchronize `directory` fence
+    // state and `provenance_map` 1-to-1 with `ListingDcanState`.
+    let dead_dcan_ids: Vec<[u8; 32]> = directory
+        .dcan_ledger
         .keys()
         .filter(|id| directory.get_listing(id).is_none())
         .copied()
         .collect();
-    for id in stale_ids {
+    for id in dead_dcan_ids {
+        directory.dcan_ledger.remove(&id);
+    }
+    let stale_prov_ids: Vec<[u8; 32]> = provenance_map
+        .keys()
+        .filter(|id| directory.get_listing(id).is_none())
+        .copied()
+        .collect();
+    for id in stale_prov_ids {
         provenance_map.remove(&id);
     }
-    for (id, proof) in provenance_map.iter() {
-        directory.set_legal_hold_fence(*id, proof.claim.active_legal_hold);
+
+    let tracked_ids: Vec<[u8; 32]> = directory.dcan_ledger.keys().copied().collect();
+    for id in tracked_ids {
+        let (hold_active, eff_opt) = {
+            let st = directory
+                .dcan_ledger
+                .get_mut(&id)
+                .expect("tracked dcan_ledger id");
+            st.prune_revoked_authorities(wot);
+            (st.is_hold_active(), st.effective_proof().cloned())
+        };
+        directory.set_legal_hold_fence(id, hold_active);
+        match eff_opt {
+            Some(eff) => {
+                provenance_map.insert(id, eff);
+            }
+            None => {
+                provenance_map.remove(&id);
+            }
+        }
     }
 
-    let legal_holds_active = provenance_map
-        .values()
-        .filter(|p| p.claim.active_legal_hold)
+    let legal_holds_active = directory
+        .dcan_ledger
+        .keys()
+        .filter(|id| directory.is_legal_hold_fenced(id))
         .count();
 
     Ok(FreebaySyncReport {
@@ -3340,10 +3595,14 @@ mod tests {
         bad_evidence.claim.sign(&issuer_sk).unwrap();
         assert!(verify_freebay_dcan_provenance_proof(&bad_evidence, Some(&listing)).is_err());
 
-        // 4. Mutate `active_legal_hold` (and test LegalHoldPlaced with active_legal_hold == false invariant)
+        // 4. Mutate `active_legal_hold` (strict parity: active_legal_hold == (event_kind == LegalHoldPlaced))
         let mut bad_hold = base_proof.clone();
         bad_hold.claim.active_legal_hold = true;
+        assert!(bad_hold.claim.validate_fields().is_err());
+        assert!(bad_hold.claim.sign(&issuer_sk).is_err());
         assert!(verify_freebay_dcan_provenance_proof(&bad_hold, Some(&listing)).is_err());
+        // Even if colluding issuer switches BOTH event_kind = LegalHoldPlaced AND active_legal_hold = true and re-signs:
+        bad_hold.claim.event_kind = FreebayProvenanceEventKind::LegalHoldPlaced;
         bad_hold.claim.sign(&issuer_sk).unwrap();
         assert!(verify_freebay_dcan_provenance_proof(&bad_hold, Some(&listing)).is_err());
         assert!(FreebayDcanProvenanceClaim::create_signed(
@@ -3944,10 +4203,813 @@ mod tests {
             0,
             "failed persistence MUST roll back in-memory mirror state"
         );
-        // Once disk obstacle is cleared, the exact same artifact succeeds at seq 0 (proving digest & quota rollback!)
+        // Once disk obstacle is cleared, the exact same artifact succeeds at seq 0 (proving zero dirty commit!)
         fs::remove_file(&blocker_file).unwrap();
         assert_eq!(broken_cli.submit_artifact(&a1).unwrap(), 0);
         broken_srv.shutdown();
         let _ = fs::remove_dir_all(&blocker_file);
+    }
+
+    #[test]
+    fn adversarial_seller_cannot_release_or_preempt_authority_legal_hold_at_max_epoch() {
+        let server = FreebayMirrorServer::bind_in_memory("127.0.0.1:0".parse().unwrap()).unwrap();
+        let client = FreebayMirrorClient::new(&server.local_addr().to_string(), None).unwrap();
+
+        let seed_sk = test_sk(51, Network::Regtest);
+        let wot_arb_sk = test_sk(52, Network::Regtest);
+        let adv_arb_sk = test_sk(53, Network::Regtest);
+        let seller_sk = test_sk(54, Network::Regtest);
+        let now = 1_760_500_000;
+
+        let mut wot = WotGraph::new();
+        wot.add_trusted_seed(seed_sk.compressed_pubkey(), 100)
+            .unwrap();
+        wot.ingest_attestation(
+            WotAttestation::create_signed(
+                &seed_sk,
+                wot_arb_sk.compressed_pubkey(),
+                WotRole::Arbiter,
+                AttestationKind::Vouch { weight: 100 },
+                now - 100,
+                [0u8; 32],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Listing A uses advertised_arbiter; Listing B has no advertised_arbiter (fenced by WoT WotRole::Arbiter).
+        let listing_a = make_buy_now_listing(
+            &seller_sk,
+            Some(adv_arb_sk.compressed_pubkey()),
+            "Preempted Seller Listing A",
+            now - 20,
+        );
+        let listing_b = make_buy_now_listing(
+            &seller_sk,
+            None,
+            "Preempted Seller Listing B",
+            now - 19,
+        );
+
+        client
+            .submit_artifact(&FreebayFeedArtifact::Listing(listing_a.clone()))
+            .unwrap();
+        client
+            .submit_artifact(&FreebayFeedArtifact::Listing(listing_b.clone()))
+            .unwrap();
+
+        // 1. Preemptive attack: seller seals TitleMinted at epoch_seq = u64::MAX on BOTH listings!
+        for (listing, vid) in [(&listing_a, "VAULT-A"), (&listing_b, "VAULT-B")] {
+            let mut seller_log = FreebayDcanProvenanceLog::new();
+            seller_log
+                .append_signed_claim(
+                    &seller_sk,
+                    vid.to_string(),
+                    listing.listing_id,
+                    listing.seller_pubkey,
+                    FreebayProvenanceEventKind::TitleMinted,
+                    "Seller preemptive max-epoch mint".to_string(),
+                    sha256(vid.as_bytes()),
+                    false,
+                    now - 10,
+                )
+                .unwrap();
+            let max_epoch_mint = seller_log.export_proof(u64::MAX, 0).unwrap();
+            client
+                .submit_artifact(&FreebayFeedArtifact::DcanProvenance(max_epoch_mint))
+                .unwrap();
+        }
+
+        let mut dir = FreebayDirectory::new();
+        let mut prov_map = BTreeMap::new();
+        let rep0 =
+            sync_mirror_into_directory(&client, 0, &mut dir, &mut prov_map, &wot, now).unwrap();
+        assert_eq!(rep0.listings_accepted, 2);
+        assert_eq!(rep0.provenance_accepted, 2);
+        assert_eq!(rep0.legal_holds_active, 0);
+
+        // 2. Both advertised_arbiter (epoch_seq = 1) and WoT WotRole::Arbiter (epoch_seq = 1) MUST still fence!
+        for (arb_sk, listing, vid) in [
+            (&adv_arb_sk, &listing_a, "VAULT-A"),
+            (&wot_arb_sk, &listing_b, "VAULT-B"),
+        ] {
+            let mut arb_log = FreebayDcanProvenanceLog::new();
+            arb_log
+                .append_signed_claim(
+                    arb_sk,
+                    vid.to_string(),
+                    listing.listing_id,
+                    listing.seller_pubkey,
+                    FreebayProvenanceEventKind::LegalHoldPlaced,
+                    "Authority dispute freeze at epoch 1".to_string(),
+                    sha256(b"authority-hold-1"),
+                    true,
+                    now + 1,
+                )
+                .unwrap();
+            let arb_hold = arb_log.export_proof(1, 0).unwrap();
+            client
+                .submit_artifact(&FreebayFeedArtifact::DcanProvenance(arb_hold))
+                .unwrap();
+        }
+
+        let rep1 = sync_mirror_into_directory(
+            &client,
+            rep0.next_since,
+            &mut dir,
+            &mut prov_map,
+            &wot,
+            now + 2,
+        )
+        .unwrap();
+        assert_eq!(rep1.provenance_accepted, 2);
+        assert_eq!(rep1.legal_holds_active, 2);
+        assert!(dir.is_legal_hold_fenced(&listing_a.listing_id));
+        assert!(dir.is_legal_hold_fenced(&listing_b.listing_id));
+        assert!(dir
+            .search(&FreebaySearchQuery::default(), &wot, now + 2)
+            .is_empty());
+        assert!(
+            ensure_provenance_clear_for_checkout(&prov_map[&listing_a.listing_id], &listing_a)
+                .is_err()
+        );
+        assert!(
+            ensure_provenance_clear_for_checkout(&prov_map[&listing_b.listing_id], &listing_b)
+                .is_err()
+        );
+
+        // 3. Disputed seller attempts direct LegalHoldReleased at (epoch_seq = u64::MAX, seq = 1) -> REJECTED!
+        for (listing, vid) in [(&listing_a, "VAULT-A"), (&listing_b, "VAULT-B")] {
+            let mut seller_log = FreebayDcanProvenanceLog::new();
+            seller_log
+                .append_signed_claim(
+                    &seller_sk,
+                    vid.to_string(),
+                    listing.listing_id,
+                    listing.seller_pubkey,
+                    FreebayProvenanceEventKind::TitleMinted,
+                    "Seller preemptive max-epoch mint".to_string(),
+                    sha256(vid.as_bytes()),
+                    false,
+                    now - 10,
+                )
+                .unwrap();
+            seller_log
+                .append_signed_claim(
+                    &seller_sk,
+                    vid.to_string(),
+                    listing.listing_id,
+                    listing.seller_pubkey,
+                    FreebayProvenanceEventKind::LegalHoldReleased,
+                    "Malicious seller attempting to lift arbiter hold".to_string(),
+                    sha256(b"forged-self-release"),
+                    false,
+                    now + 5,
+                )
+                .unwrap();
+            let seller_rel = seller_log.export_proof(u64::MAX, 1).unwrap();
+            client
+                .submit_artifact(&FreebayFeedArtifact::DcanProvenance(seller_rel))
+                .unwrap();
+        }
+
+        let rep2 = sync_mirror_into_directory(
+            &client,
+            rep1.next_since,
+            &mut dir,
+            &mut prov_map,
+            &wot,
+            now + 6,
+        )
+        .unwrap();
+        assert_eq!(rep2.rejected, 2);
+        assert_eq!(rep2.legal_holds_active, 2);
+        assert!(dir.is_legal_hold_fenced(&listing_a.listing_id));
+        assert!(dir.is_legal_hold_fenced(&listing_b.listing_id));
+
+        // 4. Disputed seller attempts 2-step self-hold + self-release at (u64::MAX, seq 1 & 2) -> authority hold STILL active!
+        {
+            let mut seller_log = FreebayDcanProvenanceLog::new();
+            seller_log
+                .append_signed_claim(
+                    &seller_sk,
+                    "VAULT-A".to_string(),
+                    listing_a.listing_id,
+                    listing_a.seller_pubkey,
+                    FreebayProvenanceEventKind::TitleMinted,
+                    "Seller preemptive max-epoch mint".to_string(),
+                    sha256(b"VAULT-A"),
+                    false,
+                    now - 10,
+                )
+                .unwrap();
+            seller_log
+                .append_signed_claim(
+                    &seller_sk,
+                    "VAULT-A".to_string(),
+                    listing_a.listing_id,
+                    listing_a.seller_pubkey,
+                    FreebayProvenanceEventKind::LegalHoldPlaced,
+                    "Seller decoy self-hold".to_string(),
+                    sha256(b"decoy-self-hold"),
+                    true,
+                    now + 7,
+                )
+                .unwrap();
+            seller_log
+                .append_signed_claim(
+                    &seller_sk,
+                    "VAULT-A".to_string(),
+                    listing_a.listing_id,
+                    listing_a.seller_pubkey,
+                    FreebayProvenanceEventKind::LegalHoldReleased,
+                    "Seller decoy self-release".to_string(),
+                    sha256(b"decoy-self-release"),
+                    false,
+                    now + 8,
+                )
+                .unwrap();
+            let p_self_hold = seller_log.export_proof(u64::MAX, 1).unwrap();
+            let p_self_rel = seller_log.export_proof(u64::MAX, 2).unwrap();
+            client
+                .submit_artifact(&FreebayFeedArtifact::DcanProvenance(p_self_hold))
+                .unwrap();
+            client
+                .submit_artifact(&FreebayFeedArtifact::DcanProvenance(p_self_rel))
+                .unwrap();
+        }
+
+        let rep3 = sync_mirror_into_directory(
+            &client,
+            rep2.next_since,
+            &mut dir,
+            &mut prov_map,
+            &wot,
+            now + 9,
+        )
+        .unwrap();
+        assert_eq!(rep3.legal_holds_active, 2);
+        assert!(dir.is_legal_hold_fenced(&listing_a.listing_id));
+        assert!(
+            ensure_provenance_clear_for_checkout(&prov_map[&listing_a.listing_id], &listing_a)
+                .is_err()
+        );
+
+        // 5. Third-party arbiter hold placed BEFORE seller mints asset_vault_id neither blocks seller's
+        //    asset_vault_id nor is cleared by seller's non-hold TitleMinted!
+        let listing_c =
+            make_buy_now_listing(&seller_sk, None, "Early Arbiter Hold Listing C", now - 5);
+        client
+            .submit_artifact(&FreebayFeedArtifact::Listing(listing_c.clone()))
+            .unwrap();
+        let mut early_hold_log = FreebayDcanProvenanceLog::new();
+        early_hold_log
+            .append_signed_claim(
+                &wot_arb_sk,
+                "COURT-WARRANT-CASE-77".to_string(),
+                listing_c.listing_id,
+                listing_c.seller_pubkey,
+                FreebayProvenanceEventKind::LegalHoldPlaced,
+                "Pre-mint judicial hold".to_string(),
+                sha256(b"warrant-77"),
+                true,
+                now + 10,
+            )
+            .unwrap();
+        client
+            .submit_artifact(&FreebayFeedArtifact::DcanProvenance(
+                early_hold_log.export_proof(1, 0).unwrap(),
+            ))
+            .unwrap();
+        let mut seller_c_log = FreebayDcanProvenanceLog::new();
+        seller_c_log
+            .append_signed_claim(
+                &seller_sk,
+                "VAULT-REAL-SELLER-C".to_string(),
+                listing_c.listing_id,
+                listing_c.seller_pubkey,
+                FreebayProvenanceEventKind::TitleMinted,
+                "Seller establishes canonical vault ID".to_string(),
+                sha256(b"seller-c-deed"),
+                false,
+                now + 11,
+            )
+            .unwrap();
+        client
+            .submit_artifact(&FreebayFeedArtifact::DcanProvenance(
+                seller_c_log.export_proof(1, 0).unwrap(),
+            ))
+            .unwrap();
+
+        let rep4 = sync_mirror_into_directory(
+            &client,
+            rep3.next_since,
+            &mut dir,
+            &mut prov_map,
+            &wot,
+            now + 12,
+        )
+        .unwrap();
+        assert_eq!(rep4.rejected, 0);
+        assert_eq!(rep4.provenance_accepted, 2);
+        assert!(dir.is_legal_hold_fenced(&listing_c.listing_id));
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn adversarial_stale_authority_release_replay_and_sticky_non_hold_events_keep_fence_active() {
+        let server = FreebayMirrorServer::bind_in_memory("127.0.0.1:0".parse().unwrap()).unwrap();
+        let client = FreebayMirrorClient::new(&server.local_addr().to_string(), None).unwrap();
+
+        let seller_sk = test_sk(61, Network::Regtest);
+        let arb_sk = test_sk(62, Network::Regtest);
+        let now = 1_760_600_000;
+        let wot = WotGraph::new();
+
+        let listing = make_buy_now_listing(
+            &seller_sk,
+            Some(arb_sk.compressed_pubkey()),
+            "Sticky Hold Industrial Lathe",
+            now - 50,
+        );
+        client
+            .submit_artifact(&FreebayFeedArtifact::Listing(listing.clone()))
+            .unwrap();
+
+        // Authority prepares an older LegalHoldReleased at epoch 1 (withheld for replay attack)
+        // and a intra-epoch (epoch=3, seq=0) LegalHoldReleased followed by (epoch=3, seq=1) LegalHoldPlaced!
+        let mut old_rel_log = FreebayDcanProvenanceLog::new();
+        old_rel_log
+            .append_signed_claim(
+                &arb_sk,
+                "VAULT-LATHE-1".to_string(),
+                listing.listing_id,
+                listing.seller_pubkey,
+                FreebayProvenanceEventKind::LegalHoldReleased,
+                "Old epoch-1 release".to_string(),
+                sha256(b"old-rel-e1"),
+                false,
+                now - 30,
+            )
+            .unwrap();
+        let stale_epoch1_release = old_rel_log.export_proof(1, 0).unwrap();
+
+        let mut epoch3_log = FreebayDcanProvenanceLog::new();
+        epoch3_log
+            .append_signed_claim(
+                &arb_sk,
+                "VAULT-LATHE-1".to_string(),
+                listing.listing_id,
+                listing.seller_pubkey,
+                FreebayProvenanceEventKind::LegalHoldReleased,
+                "Earlier seq=0 release in epoch 3".to_string(),
+                sha256(b"e3-seq0-rel"),
+                false,
+                now - 20,
+            )
+            .unwrap();
+        epoch3_log
+            .append_signed_claim(
+                &arb_sk,
+                "VAULT-LATHE-1".to_string(),
+                listing.listing_id,
+                listing.seller_pubkey,
+                FreebayProvenanceEventKind::LegalHoldPlaced,
+                "Newer seq=1 active hold in epoch 3".to_string(),
+                sha256(b"e3-seq1-hold"),
+                true,
+                now - 10,
+            )
+            .unwrap();
+        let stale_intra_epoch_release = epoch3_log.export_proof(3, 0).unwrap();
+        let newer_hold = epoch3_log.export_proof(3, 1).unwrap();
+
+        // Publish the newer active hold (epoch=3, seq=1) first
+        client
+            .submit_artifact(&FreebayFeedArtifact::DcanProvenance(newer_hold))
+            .unwrap();
+
+        let mut dir = FreebayDirectory::new();
+        let mut prov_map = BTreeMap::new();
+        let rep1 =
+            sync_mirror_into_directory(&client, 0, &mut dir, &mut prov_map, &wot, now).unwrap();
+        assert_eq!(rep1.legal_holds_active, 1);
+        assert!(dir.is_legal_hold_fenced(&listing.listing_id));
+
+        // 1. Replay BOTH older `(epoch=1, seq=0)` AND older intra-epoch `(epoch=3, seq=0)` LegalHoldReleased -> MUST NOT unfence!
+        client
+            .submit_artifact(&FreebayFeedArtifact::DcanProvenance(stale_epoch1_release))
+            .unwrap();
+        client
+            .submit_artifact(&FreebayFeedArtifact::DcanProvenance(
+                stale_intra_epoch_release,
+            ))
+            .unwrap();
+
+        let rep2 = sync_mirror_into_directory(
+            &client,
+            rep1.next_since,
+            &mut dir,
+            &mut prov_map,
+            &wot,
+            now + 5,
+        )
+        .unwrap();
+        assert_eq!(rep2.provenance_accepted, 0);
+        assert_eq!(rep2.legal_holds_active, 1);
+        assert!(dir.is_legal_hold_fenced(&listing.listing_id));
+        assert!(
+            ensure_provenance_clear_for_checkout(&prov_map[&listing.listing_id], &listing).is_err()
+        );
+
+        // 2. Appending higher-epoch non-hold ServiceRecord (by seller) & InspectionPassed (by arbiter) MUST NOT clear the hold!
+        let mut seller_srv = FreebayDcanProvenanceLog::new();
+        seller_srv
+            .append_signed_claim(
+                &seller_sk,
+                "VAULT-LATHE-1".to_string(),
+                listing.listing_id,
+                listing.seller_pubkey,
+                FreebayProvenanceEventKind::ServiceRecord,
+                "Spindle bearings lubricated during custody".to_string(),
+                sha256(b"service-rec-1"),
+                false,
+                now + 10,
+            )
+            .unwrap();
+        let mut arb_insp = FreebayDcanProvenanceLog::new();
+        arb_insp
+            .append_signed_claim(
+                &arb_sk,
+                "VAULT-LATHE-1".to_string(),
+                listing.listing_id,
+                listing.seller_pubkey,
+                FreebayProvenanceEventKind::InspectionPassed,
+                "Physical custody inspection verified".to_string(),
+                sha256(b"insp-rec-1"),
+                false,
+                now + 15,
+            )
+            .unwrap();
+        client
+            .submit_artifact(&FreebayFeedArtifact::DcanProvenance(
+                seller_srv.export_proof(10, 0).unwrap(),
+            ))
+            .unwrap();
+        client
+            .submit_artifact(&FreebayFeedArtifact::DcanProvenance(
+                arb_insp.export_proof(11, 0).unwrap(),
+            ))
+            .unwrap();
+
+        let rep3 = sync_mirror_into_directory(
+            &client,
+            rep2.next_since,
+            &mut dir,
+            &mut prov_map,
+            &wot,
+            now + 20,
+        )
+        .unwrap();
+        assert_eq!(rep3.provenance_accepted, 2);
+        assert_eq!(rep3.legal_holds_active, 1);
+        assert!(dir.is_legal_hold_fenced(&listing.listing_id));
+        assert!(dir
+            .search(&FreebaySearchQuery::default(), &wot, now + 20)
+            .is_empty());
+        assert!(
+            ensure_provenance_clear_for_checkout(&prov_map[&listing.listing_id], &listing).is_err(),
+            "provenance_map must retain active LegalHoldPlaced proof while hold remains sticky"
+        );
+
+        // 3. Strictly newer authority LegalHoldReleased at epoch 12 cleanly unfences!
+        let mut release_log = FreebayDcanProvenanceLog::new();
+        release_log
+            .append_signed_claim(
+                &arb_sk,
+                "VAULT-LATHE-1".to_string(),
+                listing.listing_id,
+                listing.seller_pubkey,
+                FreebayProvenanceEventKind::LegalHoldReleased,
+                "Dispute settled; hold lifted".to_string(),
+                sha256(b"final-release-e12"),
+                false,
+                now + 30,
+            )
+            .unwrap();
+        client
+            .submit_artifact(&FreebayFeedArtifact::DcanProvenance(
+                release_log.export_proof(12, 0).unwrap(),
+            ))
+            .unwrap();
+
+        let rep4 = sync_mirror_into_directory(
+            &client,
+            rep3.next_since,
+            &mut dir,
+            &mut prov_map,
+            &wot,
+            now + 35,
+        )
+        .unwrap();
+        assert_eq!(rep4.legal_holds_active, 0);
+        assert!(!dir.is_legal_hold_fenced(&listing.listing_id));
+        assert_eq!(
+            dir.search(&FreebaySearchQuery::default(), &wot, now + 35)
+                .len(),
+            1
+        );
+        ensure_provenance_clear_for_checkout(&prov_map[&listing.listing_id], &listing).unwrap();
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn adversarial_rival_wot_trusted_seller_rejected_on_third_party_listing_provenance_and_holds() {
+        let server = FreebayMirrorServer::bind_in_memory("127.0.0.1:0".parse().unwrap()).unwrap();
+        let client = FreebayMirrorClient::new(&server.local_addr().to_string(), None).unwrap();
+
+        let seed_sk = test_sk(71, Network::Regtest);
+        let rival_seller_sk = test_sk(72, Network::Regtest);
+        let honest_seller_sk = test_sk(73, Network::Regtest);
+        let now = 1_760_700_000;
+
+        let mut wot = WotGraph::new();
+        wot.add_trusted_seed(seed_sk.compressed_pubkey(), 100)
+            .unwrap();
+        // Rival merchant is TrustVerdict::Trusted ONLY under WotRole::Seller (NOT WotRole::Arbiter!)
+        wot.ingest_attestation(
+            WotAttestation::create_signed(
+                &seed_sk,
+                rival_seller_sk.compressed_pubkey(),
+                WotRole::Seller,
+                AttestationKind::Vouch { weight: 100 },
+                now - 100,
+                [0u8; 32],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            wot.evaluate(rival_seller_sk.compressed_pubkey(), WotRole::Seller)
+                .unwrap()
+                .verdict,
+            TrustVerdict::Trusted
+        );
+        assert_ne!(
+            wot.evaluate(rival_seller_sk.compressed_pubkey(), WotRole::Arbiter)
+                .unwrap()
+                .verdict,
+            TrustVerdict::Trusted
+        );
+
+        let victim_listing =
+            make_buy_now_listing(&honest_seller_sk, None, "Honest Merchant Camera", now - 20);
+        client
+            .submit_artifact(&FreebayFeedArtifact::Listing(victim_listing.clone()))
+            .unwrap();
+
+        // Rival WotRole::Seller attempts BOTH vault-squatting TitleMinted AND censorship LegalHoldPlaced
+        let mut squat_log = FreebayDcanProvenanceLog::new();
+        squat_log
+            .append_signed_claim(
+                &rival_seller_sk,
+                "RIVAL-SQUATTED-VAULT".to_string(),
+                victim_listing.listing_id,
+                victim_listing.seller_pubkey,
+                FreebayProvenanceEventKind::TitleMinted,
+                "Rival seller attempting vault ID squat".to_string(),
+                sha256(b"squat"),
+                false,
+                now - 10,
+            )
+            .unwrap();
+        let mut censor_log = FreebayDcanProvenanceLog::new();
+        censor_log
+            .append_signed_claim(
+                &rival_seller_sk,
+                "RIVAL-SQUATTED-VAULT".to_string(),
+                victim_listing.listing_id,
+                victim_listing.seller_pubkey,
+                FreebayProvenanceEventKind::LegalHoldPlaced,
+                "Rival seller attempting competitor freeze".to_string(),
+                sha256(b"censor"),
+                true,
+                now - 5,
+            )
+            .unwrap();
+
+        client
+            .submit_artifact(&FreebayFeedArtifact::DcanProvenance(
+                squat_log.export_proof(1, 0).unwrap(),
+            ))
+            .unwrap();
+        client
+            .submit_artifact(&FreebayFeedArtifact::DcanProvenance(
+                censor_log.export_proof(2, 0).unwrap(),
+            ))
+            .unwrap();
+
+        let mut dir = FreebayDirectory::new();
+        let mut prov_map = BTreeMap::new();
+        let rep =
+            sync_mirror_into_directory(&client, 0, &mut dir, &mut prov_map, &wot, now).unwrap();
+        assert_eq!(rep.listings_accepted, 1);
+        assert_eq!(rep.provenance_accepted, 0);
+        assert_eq!(rep.rejected, 2);
+        assert_eq!(rep.legal_holds_active, 0);
+        assert!(!dir.is_legal_hold_fenced(&victim_listing.listing_id));
+        assert_eq!(
+            dir.search(&FreebaySearchQuery::default(), &wot, now).len(),
+            1
+        );
+
+        // Honest seller can still cleanly mint their canonical asset_vault_id without interference
+        let mut honest_log = FreebayDcanProvenanceLog::new();
+        honest_log
+            .append_signed_claim(
+                &honest_seller_sk,
+                "HONEST-CAMERA-VAULT-01".to_string(),
+                victim_listing.listing_id,
+                victim_listing.seller_pubkey,
+                FreebayProvenanceEventKind::TitleMinted,
+                "Genuine seller vault registration".to_string(),
+                sha256(b"genuine-cert"),
+                false,
+                now + 1,
+            )
+            .unwrap();
+        client
+            .submit_artifact(&FreebayFeedArtifact::DcanProvenance(
+                honest_log.export_proof(1, 0).unwrap(),
+            ))
+            .unwrap();
+        let rep_honest = sync_mirror_into_directory(
+            &client,
+            rep.next_since,
+            &mut dir,
+            &mut prov_map,
+            &wot,
+            now + 2,
+        )
+        .unwrap();
+        assert_eq!(rep_honest.provenance_accepted, 1);
+        assert_eq!(
+            prov_map[&victim_listing.listing_id].claim.asset_vault_id,
+            "HONEST-CAMERA-VAULT-01"
+        );
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn adversarial_alternate_valid_ecdsa_nonce_issuer_sig_fails_dcan_merkle_proof_and_event_parity()
+    {
+        use mastercoin_tx::crypto::{ecdsa_adaptor_decrypt, ecdsa_adaptor_sign};
+
+        let seller_sk = test_sk(81, Network::Regtest);
+        let issuer_sk = test_sk(82, Network::Regtest);
+        let adaptor_sk = test_sk(83, Network::Regtest);
+        let listing = make_buy_now_listing(&seller_sk, None, "Gold Bullion Bar", 1_760_800_000);
+
+        // 1. Strict active_legal_hold parity for all 6 FreebayProvenanceEventKind variants
+        for non_hold_kind in [
+            FreebayProvenanceEventKind::TitleMinted,
+            FreebayProvenanceEventKind::InspectionPassed,
+            FreebayProvenanceEventKind::ServiceRecord,
+            FreebayProvenanceEventKind::WarrantyIssued,
+            FreebayProvenanceEventKind::LegalHoldReleased,
+        ] {
+            assert!(
+                FreebayDcanProvenanceClaim::create_signed(
+                    &issuer_sk,
+                    0,
+                    GENESIS_FREEBAY_DCAN_CHAIN_HASH.to_string(),
+                    "VAULT-AU-1".to_string(),
+                    listing.listing_id,
+                    listing.seller_pubkey,
+                    non_hold_kind,
+                    "Mismatched active_legal_hold=true".to_string(),
+                    sha256(b"ev"),
+                    true,
+                    1_760_800_010,
+                )
+                .is_err(),
+                "{:?} with active_legal_hold=true MUST be rejected",
+                non_hold_kind
+            );
+        }
+        assert!(FreebayDcanProvenanceClaim::create_signed(
+            &issuer_sk,
+            0,
+            GENESIS_FREEBAY_DCAN_CHAIN_HASH.to_string(),
+            "VAULT-AU-1".to_string(),
+            listing.listing_id,
+            listing.seller_pubkey,
+            FreebayProvenanceEventKind::LegalHoldPlaced,
+            "Mismatched active_legal_hold=false".to_string(),
+            sha256(b"ev"),
+            false,
+            1_760_800_010,
+        )
+        .is_err());
+
+        // 2. Alternate valid low-S DER ECDSA signature nonce MUST break canonical_chain_hash_hex & L1 Merkle verification!
+        let mut log = FreebayDcanProvenanceLog::new();
+        log.append_signed_claim(
+            &issuer_sk,
+            "VAULT-AU-1".to_string(),
+            listing.listing_id,
+            listing.seller_pubkey,
+            FreebayProvenanceEventKind::TitleMinted,
+            "Assay serial sealed in L1 DCAN".to_string(),
+            sha256(b"assay-cert"),
+            false,
+            1_760_800_020,
+        )
+        .unwrap();
+        let proof = log.export_proof(1, 0).unwrap();
+        verify_freebay_dcan_provenance_proof(&proof, Some(&listing)).unwrap();
+
+        let digest = proof.claim.signing_digest().unwrap();
+        let mut adaptor_scalar = [0u8; 32];
+        adaptor_scalar[0] = 0x42;
+        adaptor_scalar[31] = 83;
+        let adaptor_point = adaptor_sk.compressed_pubkey();
+        let pre_sig = ecdsa_adaptor_sign(&issuer_sk, &digest, &adaptor_point).unwrap();
+        let alt_valid_der = ecdsa_adaptor_decrypt(
+            &issuer_sk.compressed_pubkey(),
+            &digest,
+            &adaptor_point,
+            &pre_sig,
+            &adaptor_scalar,
+        )
+        .unwrap();
+        assert_ne!(alt_valid_der, proof.claim.issuer_sig);
+
+        let mut mutated_sig_proof = proof.clone();
+        mutated_sig_proof.claim.issuer_sig = alt_valid_der;
+        // Signature itself is 100% valid BIP-66 low-S DER over the exact same claim fields:
+        mutated_sig_proof.claim.verify_signature().unwrap();
+        // Yet verify_freebay_dcan_provenance_proof MUST fail closed because issuer_sig is bound into canonical_chain_hash_hex()!
+        assert!(verify_freebay_dcan_provenance_proof(&mutated_sig_proof, Some(&listing)).is_err());
+        assert!(verify_freebay_dcan_provenance_proof(&mutated_sig_proof, None).is_err());
+    }
+
+    #[test]
+    fn adversarial_malicious_mirror_inflated_next_since_and_oversized_page_rejected() {
+        let seller_sk = test_sk(91, Network::Regtest);
+        let l1 = make_buy_now_listing(&seller_sk, None, "Honest Item 1", 1_760_900_000);
+        let l2 = make_buy_now_listing(&seller_sk, None, "Honest Item 2", 1_760_900_001);
+        let j1 = FreebayFeedArtifact::Listing(l1).to_json();
+        let j2 = FreebayFeedArtifact::Listing(l2).to_json();
+
+        let spawn_mock_mirror = |resp_body: String| -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut req_buf = [0u8; 1024];
+                    let _ = stream.read(&mut req_buf);
+                    let _ = write_http_json(&mut stream, 200, "OK", &resp_body);
+                }
+            });
+            addr
+        };
+
+        // 1. Inflated `next_since` (returns 1 item at since=0, claims total=5 & next_since=5 to skip 4 items!)
+        let inflated_addr = spawn_mock_mirror(format!(
+            "{{\"ok\":true,\"since\":0,\"next_since\":5,\"total\":5,\"artifacts\":[{j1}]}}"
+        ));
+        let inflated_cli = FreebayMirrorClient::new(&inflated_addr, None).unwrap();
+        let err_inflated = inflated_cli.fetch_feed(0, 10).unwrap_err();
+        assert!(
+            err_inflated.contains("inconsistent next_since"),
+            "got: {err_inflated}"
+        );
+
+        // 2. Oversized page (`arr.len() == 2 > clamped_limit == 1`)
+        let over_limit_addr = spawn_mock_mirror(format!(
+            "{{\"ok\":true,\"since\":0,\"next_since\":2,\"total\":2,\"artifacts\":[{j1},{j2}]}}"
+        ));
+        let over_limit_cli = FreebayMirrorClient::new(&over_limit_addr, None).unwrap();
+        let err_over = over_limit_cli.fetch_feed(0, 1).unwrap_err();
+        assert!(
+            err_over.contains("exceeding requested limit"),
+            "got: {err_over}"
+        );
+
+        // 3. Out-of-range `since > total` with inconsistent `next_since != total`
+        let oor_addr = spawn_mock_mirror(
+            "{\"ok\":true,\"since\":10,\"next_since\":2,\"total\":3,\"artifacts\":[]}".to_string(),
+        );
+        let oor_cli = FreebayMirrorClient::new(&oor_addr, None).unwrap();
+        let err_oor = oor_cli.fetch_feed(10, 10).unwrap_err();
+        assert!(
+            err_oor.contains("out-of-range page"),
+            "got: {err_oor}"
+        );
     }
 }

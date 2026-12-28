@@ -2446,6 +2446,7 @@ pub struct FreebayDirectory {
     listings: HashMap<[u8; 32], SignedFreebayListing>,
     updates: HashMap<[u8; 32], SignedListingStateUpdate>,
     legal_hold_fenced: HashSet<[u8; 32]>,
+    pub(crate) dcan_ledger: HashMap<[u8; 32], crate::freebay_mirror::ListingDcanState>,
 }
 
 impl FreebayDirectory {
@@ -2526,6 +2527,7 @@ impl FreebayDirectory {
             self.listings.remove(&id);
             self.updates.remove(&id);
             self.legal_hold_fenced.remove(&id);
+            self.dcan_ledger.remove(&id);
         }
     }
 
@@ -2611,6 +2613,7 @@ impl FreebayDirectory {
                     self.listings.remove(&vid);
                     self.updates.remove(&vid);
                     self.legal_hold_fenced.remove(&vid);
+                    self.dcan_ledger.remove(&vid);
                 } else {
                     return Err(format!(
                         "FreebayDirectory capacity ({MAX_DIRECTORY_LISTINGS}) reached"

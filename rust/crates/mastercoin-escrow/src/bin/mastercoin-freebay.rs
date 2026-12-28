@@ -668,6 +668,12 @@ fn cmd_dcan_prove(args: &[String]) -> Result<(), String> {
     let default_epoch_seq = if let Some(prev_path) = flags.get("--prev-proof-file") {
         let prev_proof = load_verified_proof_file(prev_path)?;
         verify_freebay_dcan_provenance_proof(&prev_proof, Some(&listing))?;
+        if prev_proof.claim.asset_vault_id != vault_id {
+            return Err(format!(
+                "--vault-id ('{vault_id}') does not match --prev-proof-file asset_vault_id ('{}')",
+                prev_proof.claim.asset_vault_id
+            ));
+        }
         let prev_anchor = decode_freebay_dcan_anchor(&prev_proof.anchor_65_hex)?;
         if prev_proof.entry_count != 1 || prev_proof.claim.seq != 0 {
             return Err(
