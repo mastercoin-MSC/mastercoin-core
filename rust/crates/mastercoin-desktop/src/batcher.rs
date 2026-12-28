@@ -65,9 +65,35 @@ pub(crate) fn handle_batcher_route(
                     );
                 }
             }
+            let Some(acct_raw) = extract_json_str(body, "account_pubkey_hex") else {
+                return write_json_error(stream, 400, "missing account_pubkey_hex");
+            };
+            let acct_hex = acct_raw.trim();
+            match hex::decode(acct_hex) {
+                Ok(v) if v.len() == 33 => {}
+                _ => {
+                    return write_json_error(
+                        stream,
+                        400,
+                        "account_pubkey_hex must be 66 hex chars (33 bytes compressed pubkey)",
+                    );
+                }
+            }
+            let Some(asset_u64) = extract_json_u64(body, "asset") else {
+                return write_json_error(stream, 400, "missing integer asset");
+            };
+            let Ok(asset) = u32::try_from(asset_u64) else {
+                return write_json_error(stream, 400, "asset exceeds u32::MAX");
+            };
+            let Some(amount) = extract_json_u64(body, "amount") else {
+                return write_json_error(stream, 400, "missing integer amount");
+            };
             let payload = format!(
-                r#"{{"funding_deposit_id_hex":"{}"}}"#,
-                escape_json(dep_hex)
+                r#"{{"funding_deposit_id_hex":"{}","account_pubkey_hex":"{}","asset":{},"amount":{}}}"#,
+                escape_json(dep_hex),
+                escape_json(acct_hex),
+                asset,
+                amount
             );
             proxy_batcher_admin(stream, cfg, "POST", "/v1/l1-deposit/approve", Some(&payload))
         }

@@ -75,9 +75,16 @@ fn test_zero_fee_stark_sequencing_antispam_sponsored_l1_anchor_and_escape_hatch(
         "expected unapproved shield refusal, got: {unapproved_err}"
     );
 
-    // Approve confirmed L1 Shield deposit -> accepted at 0 satoshis!
-    seq.approve_l1_shield_deposit(funding_id)
-        .expect("approve L1 deposit");
+    // Approve confirmed L1 Shield deposit bound to exact (account, asset, amount) -> accepted at 0 satoshis!
+    seq.approve_l1_shield_deposit(
+        funding_id,
+        mastercoin_batcher::ApprovedL1Deposit {
+            account: shield.pt.statement.bound_account.unwrap(),
+            asset: shield.pt.statement.asset,
+            amount: shield.pt.statement.delta_amount,
+        },
+    )
+    .expect("approve L1 deposit");
     let r0 = seq
         .submit_zero_fee(&shield_wire, Some(funding_id), "alice", shield_nonce, 1_000)
         .expect("submit shield zero-fee");
@@ -269,7 +276,10 @@ fn test_zero_fee_batcher_http_server_e2e() {
         "unapproved Shield must be rejected: {unapproved}"
     );
 
-    let approve_body = format!(r#"{{"funding_deposit_id_hex":"{dep_hex}"}}"#);
+    let acct_hex = hex::encode(&shield.pt.statement.bound_account.unwrap());
+    let approve_body = format!(
+        r#"{{"funding_deposit_id_hex":"{dep_hex}","account_pubkey_hex":"{acct_hex}","asset":{ASSET_MSC},"amount":50000000}}"#
+    );
     let approved = http_call(
         srv.addr,
         &format!(
@@ -452,7 +462,15 @@ fn test_admin_fail_closed_peer_ip_rate_limit_eof_and_crash_safe_snapshot() {
     let shield_wire = wire::encode(net, &shield.pt);
     let digest = sha256(&shield_wire);
     let dep = [0x44u8; 36];
-    seq.approve_l1_shield_deposit(dep).unwrap();
+    seq.approve_l1_shield_deposit(
+        dep,
+        mastercoin_batcher::ApprovedL1Deposit {
+            account: shield.pt.statement.bound_account.unwrap(),
+            asset: shield.pt.statement.asset,
+            amount: shield.pt.statement.delta_amount,
+        },
+    )
+    .unwrap();
     seq.submit_zero_fee(&shield_wire, Some(dep), "127.0.0.1", 0, 2_000)
         .unwrap();
 

@@ -378,19 +378,77 @@ fn handle_connection(
                 );
                 return;
             }
+            let Some(acct_hex) = extract_json_str(&body, "account_pubkey_hex") else {
+                write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    r#"{"error":"missing account_pubkey_hex"}"#,
+                );
+                return;
+            };
+            let Ok(acct_raw) = hex::decode(&acct_hex) else {
+                write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    r#"{"error":"invalid account_pubkey_hex"}"#,
+                );
+                return;
+            };
+            if acct_raw.len() != 33 {
+                write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    r#"{"error":"account_pubkey_hex must be 33 bytes compressed secp256k1 pubkey hex"}"#,
+                );
+                return;
+            }
+            let Some(asset_u64) = extract_json_u64(&body, "asset") else {
+                write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    r#"{"error":"missing or invalid asset"}"#,
+                );
+                return;
+            };
+            let Ok(asset) = u32::try_from(asset_u64) else {
+                write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    r#"{"error":"asset exceeds u32::MAX"}"#,
+                );
+                return;
+            };
+            let Some(amount) = extract_json_u64(&body, "amount") else {
+                write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    r#"{"error":"missing or invalid amount"}"#,
+                );
+                return;
+            };
             let mut dep_id = [0u8; 36];
             dep_id.copy_from_slice(&dep_raw);
+            let mut account = [0u8; 33];
+            account.copy_from_slice(&acct_raw);
+            let deposit = crate::sequencer::ApprovedL1Deposit {
+                account,
+                asset,
+                amount,
+            };
             let Ok(mut seq) = sequencer.lock() else {
                 write_json(&mut stream, "500 Internal Server Error", POISONED_JSON);
                 return;
             };
-            match seq.approve_l1_shield_deposit(dep_id) {
+            match seq.approve_l1_shield_deposit(dep_id, deposit) {
                 Ok(()) => write_json(
                     &mut stream,
                     "200 OK",
                     &format!(
-                        r#"{{"ok":true,"approved_deposit_id":"{}"}}"#,
-                        hex::encode(&dep_id)
+                        r#"{{"ok":true,"approved_deposit_id":"{}","account_pubkey_hex":"{}","asset":{},"amount":{}}}"#,
+                        hex::encode(&dep_id),
+                        hex::encode(&account),
+                        asset,
+                        amount
                     ),
                 ),
                 Err(e) => write_json(
