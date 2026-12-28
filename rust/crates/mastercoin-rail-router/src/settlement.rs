@@ -1,0 +1,376 @@
+//! Full-duplex settlement state machine.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::error::RouterError;
+use crate::hash::{ct_eq_32, sha256};
+use crate::policy::SettlementMode;
+use crate::rail::{required_bond, AssetId, RailAddress};
+use crate::rfq::SolverQuote;
+
+/// Settlement lifecycle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettlementState {
+    Quoted,
+    InputLocked,
+    OutputDelivered,
+    Finalized,
+    Expired,
+    Refunded,
+    Defaulted,
+    SolverSlashed,
+}
+
+impl SettlementState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Quoted => "Quoted",
+            Self::InputLocked => "InputLocked",
+            Self::OutputDelivered => "OutputDelivered",
+            Self::Finalized => "Finalized",
+            Self::Expired => "Expired",
+            Self::Refunded => "Refunded",
+            Self::Defaulted => "Defaulted",
+            Self::SolverSlashed => "SolverSlashed",
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Finalized | Self::Refunded | Self::SolverSlashed)
+    }
+}
+
+/// Direction of the user's intent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntentDirection {
+    Inbound,
+    Outbound,
+}
+
+/// Parameters used to open a settlement intent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettlementOpen {
+    pub direction: IntentDirection,
+    pub quote: SolverQuote,
+    pub source_asset: AssetId,
+    pub target_asset: AssetId,
+    pub destination: RailAddress,
+    pub preimage: Vec<u8>,
+    pub delivery_timeout_secs: u64,
+    pub trustless_only: bool,
+}
+
+/// One any-to-any settlement intent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettlementIntent {
+    pub intent_id: [u8; 32],
+    pub direction: IntentDirection,
+    pub quote: SolverQuote,
+    pub source_asset: AssetId,
+    pub target_asset: AssetId,
+    pub destination: RailAddress,
+    pub expected_proof_hash: [u8; 32],
+    pub state: SettlementState,
+    pub input_locked_at: Option<u64>,
+    pub delivery_timeout_secs: u64,
+    pub slashed_amount: u128,
+}
+
+impl SettlementIntent {
+    /// Open an intent from an accepted quote. Bond coverage is re-checked.
+    pub fn open(params: SettlementOpen) -> Result<Self, RouterError> {
+        params.source_asset.validate(params.trustless_only)?;
+        params.target_asset.validate(params.trustless_only)?;
+        params.destination.validate(params.trustless_only)?;
+        if params.destination.rail != params.target_asset.rail {
+            return Err(RouterError::PolicyRejected {
+                reason: "settlement destination rail mismatch".to_string(),
+            });
+        }
+        if params.quote.output_amount == 0 || params.quote.input_amount == 0 {
+            return Err(RouterError::InvalidAmount {
+                reason: "settlement amounts must be > 0".to_string(),
+            });
+        }
+        if params.quote.settlement_mode == SettlementMode::BondedSolverRfq {
+            let need = required_bond(params.quote.output_amount)?;
+            if params.quote.solver_bond_amount < need {
+                return Err(RouterError::UnderCollateralized {
+                    required: need,
+                    provided: params.quote.solver_bond_amount,
+                });
+            }
+        }
+        if params.delivery_timeout_secs == 0 {
+            return Err(RouterError::BoundsViolation {
+                reason: "delivery_timeout_secs must be > 0".to_string(),
+            });
+        }
+        if params.preimage.is_empty() {
+            return Err(RouterError::ProofMismatch);
+        }
+        let expected_proof_hash = sha256(&params.preimage);
+        let intent_id = compute_intent_id(&params.quote, &params.destination, params.direction);
+        Ok(Self {
+            intent_id,
+            direction: params.direction,
+            quote: params.quote,
+            source_asset: params.source_asset,
+            target_asset: params.target_asset,
+            destination: params.destination,
+            expected_proof_hash,
+            state: SettlementState::Quoted,
+            input_locked_at: None,
+            delivery_timeout_secs: params.delivery_timeout_secs,
+            slashed_amount: 0,
+        })
+    }
+
+    fn transition(&mut self, to: SettlementState) -> Result<(), RouterError> {
+        if self.state.is_terminal() {
+            return Err(RouterError::DuplicateFill);
+        }
+        let ok = matches!(
+            (self.state, to),
+            (SettlementState::Quoted, SettlementState::InputLocked)
+                | (SettlementState::Quoted, SettlementState::Expired)
+                | (
+                    SettlementState::InputLocked,
+                    SettlementState::OutputDelivered
+                )
+                | (SettlementState::InputLocked, SettlementState::Defaulted)
+                | (SettlementState::OutputDelivered, SettlementState::Finalized)
+                | (SettlementState::Expired, SettlementState::Refunded)
+                | (SettlementState::Defaulted, SettlementState::SolverSlashed)
+        );
+        if !ok {
+            return Err(RouterError::InvalidStateTransition {
+                from: self.state.as_str().to_string(),
+                to: to.as_str().to_string(),
+            });
+        }
+        self.state = to;
+        Ok(())
+    }
+
+    /// `Quoted -> InputLocked`. Quote must still be unexpired.
+    pub fn lock_input(&mut self, now_unix: u64) -> Result<(), RouterError> {
+        if now_unix >= self.quote.expires_at {
+            return Err(RouterError::QuoteExpired);
+        }
+        self.transition(SettlementState::InputLocked)?;
+        self.input_locked_at = Some(now_unix);
+        Ok(())
+    }
+
+    /// `Quoted -> Expired` when the quote dies before input lock.
+    pub fn expire_quote(&mut self, now_unix: u64) -> Result<(), RouterError> {
+        if now_unix < self.quote.expires_at {
+            return Err(RouterError::PolicyRejected {
+                reason: "quote has not yet expired".to_string(),
+            });
+        }
+        self.transition(SettlementState::Expired)
+    }
+
+    /// `InputLocked -> OutputDelivered` after hash-lock verification.
+    pub fn deliver_output(&mut self, preimage: &[u8], now_unix: u64) -> Result<(), RouterError> {
+        if let Some(locked_at) = self.input_locked_at {
+            let deadline = locked_at
+                .checked_add(self.delivery_timeout_secs)
+                .ok_or(RouterError::Overflow)?;
+            if now_unix >= deadline {
+                return Err(RouterError::QuoteExpired);
+            }
+        }
+        let got = sha256(preimage);
+        if !ct_eq_32(&got, &self.expected_proof_hash) {
+            return Err(RouterError::ProofMismatch);
+        }
+        self.transition(SettlementState::OutputDelivered)
+    }
+
+    /// `OutputDelivered -> Finalized`.
+    pub fn finalize(&mut self) -> Result<(), RouterError> {
+        self.transition(SettlementState::Finalized)
+    }
+
+    /// `Expired -> Refunded`.
+    pub fn refund(&mut self) -> Result<(), RouterError> {
+        self.transition(SettlementState::Refunded)
+    }
+
+    /// `InputLocked -> Defaulted` after the delivery timeout.
+    pub fn mark_default(&mut self, now_unix: u64) -> Result<(), RouterError> {
+        let locked_at = self
+            .input_locked_at
+            .ok_or(RouterError::InvalidStateTransition {
+                from: self.state.as_str().to_string(),
+                to: SettlementState::Defaulted.as_str().to_string(),
+            })?;
+        let deadline = locked_at
+            .checked_add(self.delivery_timeout_secs)
+            .ok_or(RouterError::Overflow)?;
+        if now_unix < deadline {
+            return Err(RouterError::PolicyRejected {
+                reason: "delivery timeout has not elapsed".to_string(),
+            });
+        }
+        self.transition(SettlementState::Defaulted)
+    }
+
+    /// `Defaulted -> SolverSlashed`. Bond is accounted once.
+    pub fn slash_solver(&mut self) -> Result<u128, RouterError> {
+        self.transition(SettlementState::SolverSlashed)?;
+        let amount = if self.quote.settlement_mode == SettlementMode::BondedSolverRfq {
+            self.quote.solver_bond_amount
+        } else {
+            0
+        };
+        self.slashed_amount = amount;
+        Ok(amount)
+    }
+}
+
+fn compute_intent_id(
+    quote: &SolverQuote,
+    destination: &RailAddress,
+    direction: IntentDirection,
+) -> [u8; 32] {
+    let mut pre = Vec::new();
+    pre.extend_from_slice(b"Mastercoin:RailRouter:intent:v1");
+    pre.extend_from_slice(&quote.quote_id);
+    pre.extend_from_slice(destination.value.as_bytes());
+    pre.push(match direction {
+        IntentDirection::Inbound => 1,
+        IntentDirection::Outbound => 2,
+    });
+    sha256(&pre)
+}
+
+/// In-memory intent registry with replay / double-fill protection.
+#[derive(Clone, Debug, Default)]
+pub struct SettlementBook {
+    intents: BTreeMap<[u8; 32], SettlementIntent>,
+    spent_intents: BTreeSet<[u8; 32]>,
+}
+
+impl SettlementBook {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, intent: SettlementIntent) -> Result<[u8; 32], RouterError> {
+        if self.intents.contains_key(&intent.intent_id)
+            || self.spent_intents.contains(&intent.intent_id)
+        {
+            return Err(RouterError::ReplayDetected {
+                kind: "intent_id".to_string(),
+            });
+        }
+        let id = intent.intent_id;
+        self.intents.insert(id, intent);
+        Ok(id)
+    }
+
+    pub fn get_mut(&mut self, id: &[u8; 32]) -> Result<&mut SettlementIntent, RouterError> {
+        self.intents.get_mut(id).ok_or(RouterError::UnknownIntent)
+    }
+
+    pub fn get(&self, id: &[u8; 32]) -> Result<&SettlementIntent, RouterError> {
+        self.intents.get(id).ok_or(RouterError::UnknownIntent)
+    }
+
+    /// Close a terminal intent so the id cannot be reused.
+    pub fn close_if_terminal(&mut self, id: &[u8; 32]) -> Result<(), RouterError> {
+        let state = self.get(id)?.state;
+        if !state.is_terminal() {
+            return Err(RouterError::InvalidStateTransition {
+                from: state.as_str().to_string(),
+                to: "closed".to_string(),
+            });
+        }
+        if !self.spent_intents.insert(*id) {
+            return Err(RouterError::ReplayDetected {
+                kind: "intent close".to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rail::Rail;
+    use crate::rfq::SolverQuote;
+
+    fn dest_xmr() -> RailAddress {
+        RailAddress::parse(Rail::Monero, format!("8{}", "A".repeat(94)), true).unwrap()
+    }
+
+    fn quote(mode: SettlementMode, bond: u128) -> SolverQuote {
+        SolverQuote {
+            quote_id: [7u8; 32],
+            request_id: [8u8; 32],
+            solver_id: "solver-a".to_string(),
+            input_amount: 200,
+            output_amount: 100,
+            fee_bps: 10,
+            created_at: 10,
+            expires_at: 100,
+            settlement_mode: mode,
+            solver_bond_amount: bond,
+            nonce: [9u8; 32],
+        }
+    }
+
+    #[test]
+    fn happy_path_and_illegal_skip() {
+        let q = quote(SettlementMode::DirectAtomic, 0);
+        let mut intent = SettlementIntent::open(SettlementOpen {
+            direction: IntentDirection::Outbound,
+            quote: q,
+            source_asset: AssetId::new(Rail::Monero, "XMR", true).unwrap(),
+            target_asset: AssetId::new(Rail::BitcoinL1, "BTC", true).unwrap(),
+            destination: RailAddress::parse(
+                Rail::BitcoinL1,
+                "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+                true,
+            )
+            .unwrap(),
+            preimage: b"preimage-1".to_vec(),
+            delivery_timeout_secs: 30,
+            trustless_only: true,
+        })
+        .unwrap();
+        assert!(intent.finalize().is_err());
+        intent.lock_input(20).unwrap();
+        assert!(intent.deliver_output(b"wrong", 21).is_err());
+        intent.deliver_output(b"preimage-1", 21).unwrap();
+        intent.finalize().unwrap();
+        assert!(intent.finalize().is_err());
+    }
+
+    #[test]
+    fn bonded_default_slash_once() {
+        let need = required_bond(100).unwrap();
+        let q = quote(SettlementMode::BondedSolverRfq, need);
+        let mut intent = SettlementIntent::open(SettlementOpen {
+            direction: IntentDirection::Inbound,
+            quote: q,
+            source_asset: AssetId::new(Rail::Aleo, "USDCx", true).unwrap(),
+            target_asset: AssetId::new(Rail::Monero, "XMR", true).unwrap(),
+            destination: dest_xmr(),
+            preimage: b"preimage-2".to_vec(),
+            delivery_timeout_secs: 10,
+            trustless_only: true,
+        })
+        .unwrap();
+        intent.lock_input(20).unwrap();
+        assert!(intent.mark_default(25).is_err());
+        intent.mark_default(30).unwrap();
+        assert_eq!(intent.slash_solver().unwrap(), need);
+        assert!(intent.slash_solver().is_err());
+    }
+}

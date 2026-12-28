@@ -271,6 +271,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "mastercoin-rail-router"
+version = "0.1.0"
+
+[[package]]
 name = "mastercoin-shielded"
 version = "0.1.0"
 dependencies = [

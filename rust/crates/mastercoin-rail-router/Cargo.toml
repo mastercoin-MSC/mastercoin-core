@@ -1,0 +1,9 @@
+[package]
+name = "mastercoin-rail-router"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Trustless multi-rail wallet identity, per-rail receive policy, Exact-Output RFQ, and any-to-any settlement router (std-only, zero crates.io dependencies)"
+
+[dependencies]
