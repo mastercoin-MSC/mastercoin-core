@@ -52,12 +52,10 @@ else
 fi
 
 # 5. Run testnet-only preflight check before enabling systemd unit.
+# Never `source` the env file as root: values with $, backticks or ; would execute.
+# The service parses KEY=VALUE itself without shell expansion (--env-file).
 echo "[deploy] Running strict Signet + Stagenet preflight check..."
-set -a
-# shellcheck disable=SC1090
-source "${ENV_FILE}"
-set +a
-python3 "${INSTALL_DIR}/signet_maker_service.py" --check-only
+python3 "${INSTALL_DIR}/signet_maker_service.py" --env-file "${ENV_FILE}" --check-only
 
 # 6. Enable and start systemd unit alongside public-signet-verifier.service.
 systemctl daemon-reload
@@ -66,6 +64,24 @@ sleep 2
 systemctl --no-pager --full status public-signet-swap-maker.service || true
 
 echo "[deploy] Verifying local /status endpoint..."
-curl -fsS "http://${SIGNET_MAKER_LISTEN_HOST:-127.0.0.1}:${SIGNET_MAKER_LISTEN_PORT:-18800}/status"
+# Extract listen host/port via the same safe (no-expansion) parser.
+LISTEN_PAIR="$(python3 - "${ENV_FILE}" <<'PY'
+import sys
+vals = {}
+for raw in open(sys.argv[1], encoding="utf-8"):
+    line = raw.strip()
+    if not line or line.startswith("#") or "=" not in line:
+        continue
+    k, v = line.split("=", 1)
+    vals[k.strip()] = v.strip().strip('"').strip("'")
+host = vals.get("SIGNET_MAKER_LISTEN_HOST", "127.0.0.1")
+port = vals.get("SIGNET_MAKER_LISTEN_PORT", "18800")
+assert port.isdigit() and all(c.isalnum() or c in ".:-_[]" for c in host), "unsafe listen value"
+print(host, port)
+PY
+)"
+LISTEN_HOST="${LISTEN_PAIR%% *}"
+LISTEN_PORT="${LISTEN_PAIR##* }"
+curl -fsS "http://${LISTEN_HOST}:${LISTEN_PORT}/status"
 echo ""
-echo "[deploy] Done. Expose via Cloudflare Tunnel (maker.signet.mastercoin.org -> http://127.0.0.1:${SIGNET_MAKER_LISTEN_PORT:-18800})."
+echo "[deploy] Done. Expose via Cloudflare Tunnel (maker.signet.mastercoin.org -> http://127.0.0.1:${LISTEN_PORT})."

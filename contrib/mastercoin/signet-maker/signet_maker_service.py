@@ -30,6 +30,7 @@ import base64
 import collections
 import http.client
 import http.server
+import ipaddress
 import json
 import os
 import re
@@ -68,8 +69,14 @@ DEFAULT_CSV_BLOCKS = 144
 DEFAULT_MAX_BODY_BYTES = 128_000
 DEFAULT_RATE_LIMIT_RPM = 30
 DEFAULT_WRITE_RATE_LIMIT_RPM = 6
+DEFAULT_POLL_RATE_LIMIT_RPM = 60
 DEFAULT_RATE_WINDOW_SECS = 60
 MAX_TRACKED_IPS = 4096
+
+# Strict bucket: state-creating / funding endpoints. Poll bucket: idempotent
+# claim polling and swap continuations an honest taker must repeat.
+STRICT_WRITE_PATHS = frozenset({"/swap/propose", "/swap/prepare_btc_funding", "/swap/fund_btc"})
+POLL_WRITE_PATHS = frozenset({"/swap/claim_presig", "/swap/refund_presig", "/swap/fund", "/swap/settle"})
 
 # Allowed upstream Maker HTTP routes (fail-closed allowlist).
 ALLOWED_GET_PATHS = frozenset({"/swap/quote"})
@@ -129,16 +136,22 @@ class MakerBotConfig:
 
     rate_limit_rpm: int = DEFAULT_RATE_LIMIT_RPM
     write_rate_limit_rpm: int = DEFAULT_WRITE_RATE_LIMIT_RPM
+    poll_rate_limit_rpm: int = DEFAULT_POLL_RATE_LIMIT_RPM
     rate_window_secs: int = DEFAULT_RATE_WINDOW_SECS
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES
     trust_cf_headers: bool = False
 
-    watchtower_enabled: bool = True
+    # External watchtower --once is OFF by default: it would clobber the
+    # monero wallet and SwapJournal owned by the live maker-serve process.
+    watchtower_enabled: bool = False
     watchtower_interval_secs: int = 30
     watchtower_warning_blocks: int = 12
     health_poll_interval_secs: int = 30
     rpc_timeout_secs: float = 8.0
-    upstream_timeout_secs: float = 15.0
+    upstream_timeout_secs: float = 120.0
+    socket_timeout_secs: float = 10.0
+    max_concurrent_connections: int = 64
+    dry_run: bool = False
 
     # If True, do not spawn mastercoin-swap maker-serve (connect to external upstream).
     external_upstream: bool = False
@@ -149,6 +162,33 @@ class MakerBotConfig:
 # ---------------------------------------------------------------------------
 
 
+def redact_credentials(text: Any, cfg: Optional["MakerBotConfig"] = None) -> str:
+    """Strip RPC credentials / URL userinfo from a string bound for public output."""
+    out = "" if text is None else str(text)
+    secrets: List[str] = []
+    if cfg is not None:
+        for auth in (cfg.btc_auth, cfg.xmr_auth):
+            if auth:
+                secrets.append(auth)
+                secrets.extend(p for p in auth.split(":") if len(p) >= 3)
+    for secret in sorted(set(secrets), key=len, reverse=True):
+        out = out.replace(secret, "[redacted]")
+    out = re.sub(r"(https?://)[^/@\s]+@", r"\1[redacted]@", out)
+    out = re.sub(r"--(?:btc|xmr)-auth(?:=|\s+)\S+", "--auth [redacted]", out)
+    out = re.sub(r"\b[^\s:/]+:[^\s@/]+@", "[redacted]@", out)
+    return out
+
+
+def _sanitize_public(obj: Any, cfg: Optional["MakerBotConfig"] = None) -> Any:
+    if isinstance(obj, str):
+        return redact_credentials(obj, cfg)
+    if isinstance(obj, dict):
+        return {k: _sanitize_public(v, cfg) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_public(v, cfg) for v in obj]
+    return obj
+
+
 def parse_host_port(endpoint: str, label: str) -> Tuple[str, int]:
     """Parse ``host:port`` or ``http://host:port`` into ``(host, port)``."""
     raw = endpoint.strip()
@@ -157,16 +197,19 @@ def parse_host_port(endpoint: str, label: str) -> Tuple[str, int]:
             raw = raw[len(prefix) :]
     # Strip trailing path if any (e.g. /json_rpc)
     raw = raw.split("/", 1)[0]
+    if "@" in raw:
+        # Never echo the endpoint: it may carry user:pass@ credentials.
+        raise GuardrailError(f"{label} must not contain URL userinfo credentials")
     if ":" not in raw:
-        raise GuardrailError(f"{label} '{endpoint}' must include an explicit :port")
+        raise GuardrailError(f"{label} must include an explicit :port")
     host, port_s = raw.rsplit(":", 1)
     host = host.strip("[]")
     if not host:
-        raise GuardrailError(f"{label} '{endpoint}' has empty host")
+        raise GuardrailError(f"{label} has empty host")
     try:
         port = int(port_s)
     except ValueError as exc:
-        raise GuardrailError(f"{label} '{endpoint}' has invalid port '{port_s}'") from exc
+        raise GuardrailError(f"{label} has invalid port") from exc
     if not (1 <= port <= 65535):
         raise GuardrailError(f"{label} port {port} out of range 1..65535")
     return host, port
@@ -231,6 +274,7 @@ def validate_static_config(cfg: MakerBotConfig) -> None:
 
     if cfg.xmr_claim_dest is not None:
         validate_monero_stagenet_address(cfg.xmr_claim_dest, "xmr_claim_dest")
+    # Missing claim dest is enforced at the end, after cap/rate checks.
 
     # Cap validation
     if cfg.max_btc_sats <= 0 or cfg.max_btc_sats > HARD_CEILING_BTC_SATS:
@@ -252,12 +296,21 @@ def validate_static_config(cfg: MakerBotConfig) -> None:
         )
     if cfg.csv_blocks < 6:
         raise GuardrailError(f"csv_blocks={cfg.csv_blocks} is dangerously low (minimum 6)")
-    if cfg.rate_limit_rpm <= 0 or cfg.write_rate_limit_rpm <= 0:
-        raise GuardrailError("rate_limit_rpm and write_rate_limit_rpm must be positive")
+    if cfg.rate_limit_rpm <= 0 or cfg.write_rate_limit_rpm <= 0 or cfg.poll_rate_limit_rpm <= 0:
+        raise GuardrailError("rate_limit_rpm, write_rate_limit_rpm and poll_rate_limit_rpm must be positive")
     if cfg.rate_window_secs <= 0:
         raise GuardrailError("rate_window_secs must be positive")
     if cfg.max_body_bytes <= 0 or cfg.max_body_bytes > 512_000:
         raise GuardrailError("max_body_bytes must be in 1..512000")
+    if cfg.upstream_timeout_secs <= 0 or cfg.socket_timeout_secs <= 0:
+        raise GuardrailError("upstream_timeout_secs and socket_timeout_secs must be positive")
+    if cfg.max_concurrent_connections <= 0:
+        raise GuardrailError("max_concurrent_connections must be positive")
+    if cfg.xmr_claim_dest is None and not cfg.dry_run:
+        raise GuardrailError(
+            "xmr_claim_dest is required (SIGNET_MAKER_XMR_CLAIM_DEST): without it "
+            "watchtower sweeps are silently skipped; set it or run in dry-run/check-only mode"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -289,7 +342,9 @@ def _json_rpc_post(
     except urllib.error.HTTPError as exc:
         raise GuardrailError(f"RPC {method} HTTP {exc.code} from {host}:{port}") from exc
     except (urllib.error.URLError, socket.timeout, OSError) as exc:
-        raise GuardrailError(f"RPC {method} connection failed to {host}:{port}: {exc}") from exc
+        raise GuardrailError(
+            f"RPC {method} connection failed to {host}:{port}: {redact_credentials(exc)}"
+        ) from exc
 
     try:
         parsed = json.loads(raw.decode("utf-8"))
@@ -391,15 +446,18 @@ class SlidingWindowRateLimiter:
         window_secs: int = 60,
         max_tracked_ips: int = MAX_TRACKED_IPS,
         clock: Callable[[], float] = time.monotonic,
+        poll_write_limit: Optional[int] = None,
     ) -> None:
         self.read_limit = read_limit
         self.write_limit = write_limit
+        self.poll_limit = poll_write_limit if poll_write_limit is not None else write_limit
         self.window_secs = float(window_secs)
         self.max_tracked_ips = max_tracked_ips
         self._clock = clock
         self._lock = threading.Lock()
         self._read_hits: Dict[str, Deque[float]] = {}
         self._write_hits: Dict[str, Deque[float]] = {}
+        self._poll_hits: Dict[str, Deque[float]] = {}
 
     def _evict_if_full(self, table: Dict[str, Deque[float]], now: float) -> None:
         cutoff = now - self.window_secs
@@ -411,13 +469,19 @@ class SlidingWindowRateLimiter:
             oldest_ip = min(table.items(), key=lambda kv: kv[1][-1])[0]
             del table[oldest_ip]
 
-    def allow(self, ip: str, is_write: bool) -> Tuple[bool, int]:
-        """Return ``(allowed, retry_after_secs)``."""
+    def allow(self, ip: str, is_write: bool = False, bucket: Optional[str] = None) -> Tuple[bool, int]:
+        """Return ``(allowed, retry_after_secs)`` for read/write/poll bucket."""
         now = self._clock()
         cutoff = now - self.window_secs
-        limit = self.write_limit if is_write else self.read_limit
+        kind = bucket or ("write" if is_write else "read")
+        if kind == "poll":
+            limit, table0 = self.poll_limit, self._poll_hits
+        elif kind == "write":
+            limit, table0 = self.write_limit, self._write_hits
+        else:
+            limit, table0 = self.read_limit, self._read_hits
         with self._lock:
-            table = self._write_hits if is_write else self._read_hits
+            table = table0
             dq = table.get(ip)
             if dq is None:
                 if len(table) >= self.max_tracked_ips:
@@ -485,14 +549,22 @@ class MakerBotState:
     requests_rate_limited: int = 0
     cap_rejections: int = 0
 
+    def chain_health_ok(self, now: Optional[float] = None) -> bool:
+        with self.lock:
+            return self._chain_health_ok_locked(now)
+
+    def _chain_health_ok_locked(self, now: Optional[float] = None) -> bool:
+        if self.btc_chain_verified != REQUIRED_BTC_CHAIN or self.xmr_network_verified != REQUIRED_XMR_NETWORK:
+            return False
+        if self.last_chain_error is not None or self.last_chain_check_unix is None:
+            return False
+        ts = time.time() if now is None else now
+        fresh_for = max(90.0, float(self.cfg.health_poll_interval_secs) * 3.0)
+        return (ts - float(self.last_chain_check_unix)) <= fresh_for
+
     def status_snapshot(self) -> Tuple[int, Dict[str, Any]]:
         with self.lock:
-            healthy = (
-                self.btc_chain_verified == REQUIRED_BTC_CHAIN
-                and self.xmr_network_verified == REQUIRED_XMR_NETWORK
-                and self.upstream_alive
-                and self.last_chain_error is None
-            )
+            healthy = self._chain_health_ok_locked() and self.upstream_alive
             payload = {
                 "service": "mastercoin-public-signet-swap-maker",
                 "status": "ok" if healthy else "degraded",
@@ -511,6 +583,7 @@ class MakerBotState:
                     "max_xmr_piconero": self.cfg.max_xmr_piconero,
                     "rate_limit_rpm": self.cfg.rate_limit_rpm,
                     "write_rate_limit_rpm": self.cfg.write_rate_limit_rpm,
+                    "poll_rate_limit_rpm": self.cfg.poll_rate_limit_rpm,
                 },
                 "quote": {
                     "btc_amount_sats": self.cfg.btc_sats,
@@ -526,14 +599,14 @@ class MakerBotState:
                     "btc_height": self.btc_height,
                     "xmr_height": self.xmr_height,
                     "last_check_unix": self.last_chain_check_unix,
-                    "last_error": self.last_chain_error,
+                    "last_error": redact_credentials(self.last_chain_error, self.cfg) if self.last_chain_error else None,
                 },
                 "watchtower": {
                     "enabled": self.cfg.watchtower_enabled,
                     "interval_secs": self.cfg.watchtower_interval_secs,
                     "last_run_unix": self.watchtower_last_run_unix,
-                    "last_report": self.watchtower_last_report,
-                    "last_error": self.watchtower_last_error,
+                    "last_report": _sanitize_public(self.watchtower_last_report, self.cfg),
+                    "last_error": redact_credentials(self.watchtower_last_error, self.cfg) if self.watchtower_last_error else None,
                 },
                 "stats": {
                     "uptime_secs": max(0, int(time.time() - self.started_at)),
@@ -618,17 +691,23 @@ def run_watchtower_sweep_once(cfg: MakerBotConfig, state: MakerBotState) -> Opti
             timeout=max(30, cfg.watchtower_interval_secs),
             check=False,
         )
+    except subprocess.TimeoutExpired:
+        # Never store str(exc): it embeds the full argv incl. RPC credentials.
+        with state.lock:
+            state.watchtower_last_run_unix = now_unix
+            state.watchtower_last_error = "watchtower sweep timed out"
+        return None
     except (OSError, subprocess.SubprocessError) as exc:
         with state.lock:
             state.watchtower_last_run_unix = now_unix
-            state.watchtower_last_error = str(exc)
+            state.watchtower_last_error = f"watchtower_error:{type(exc).__name__}"
         return None
 
     if proc.returncode != 0:
-        err_msg = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()[:300]
+        # Coarse code only: raw stderr/stdout may echo credentials.
         with state.lock:
             state.watchtower_last_run_unix = now_unix
-            state.watchtower_last_error = err_msg
+            state.watchtower_last_error = f"watchtower exited with code {proc.returncode}"
         return None
 
     lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
@@ -659,6 +738,30 @@ def run_watchtower_sweep_once(cfg: MakerBotConfig, state: MakerBotState) -> Opti
 class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 128
+
+    def __init__(self, *args: Any, max_connections: int = 64, **kwargs: Any) -> None:
+        self._conn_sem = threading.BoundedSemaphore(max(1, max_connections))
+        super().__init__(*args, **kwargs)
+
+    def handle_error(self, request: Any, client_address: Any) -> None:  # noqa: ARG002
+        pass  # Suppress tracebacks (timeouts from slow clients are expected).
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._conn_sem.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._conn_sem.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_sem.release()
 
 
 def make_handler(
@@ -667,6 +770,18 @@ def make_handler(
 ) -> type[http.server.BaseHTTPRequestHandler]:
     class SignetMakerHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        server_version = ""
+        sys_version = ""
+
+        def version_string(self) -> str:
+            return ""
+
+        def setup(self) -> None:
+            try:
+                self.connection.settimeout(state.cfg.socket_timeout_secs)
+            except OSError:
+                pass
+            super().setup()
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             # Concise structured stderr logging without credentials or request bodies.
@@ -678,8 +793,11 @@ def make_handler(
             peer_ip = self.client_address[0] if self.client_address else "unknown"
             if state.cfg.trust_cf_headers and peer_ip in ("127.0.0.1", "::1"):
                 cf_ip = (self.headers.get("CF-Connecting-IP") or "").strip()
-                if cf_ip and len(cf_ip) <= 64 and "\r" not in cf_ip and "\n" not in cf_ip:
-                    return cf_ip
+                if cf_ip:
+                    try:
+                        return str(ipaddress.ip_address(cf_ip))
+                    except ValueError:
+                        return peer_ip
             return peer_ip
 
         def _send_json(
@@ -708,8 +826,9 @@ def make_handler(
                 for k, v in extra_headers.items():
                     self.send_header(k, v)
             self.end_headers()
-            self.wfile.write(body)
-            self.wfile.flush()
+            if getattr(self, "command", None) != "HEAD":
+                self.wfile.write(body)
+                self.wfile.flush()
             self.close_connection = True
             if status_code == 413:
                 try:
@@ -723,7 +842,35 @@ def make_handler(
 
             path = normalize_public_path(self.path)
             is_write = method == "POST"
-            allowed, retry_after = limiter.allow(self._client_ip(), is_write=is_write)
+            # Framing validation before rate limiting: malformed requests are
+            # cheap rejects and must not consume (or be masked by) a bucket.
+            content_length = 0
+            if self.headers.get("Transfer-Encoding") is not None:
+                self._send_json(400, {"error": "transfer_encoding_not_supported"})
+                return
+            if is_write:
+                cl_values = self.headers.get_all("Content-Length", failobj=[]) or []
+                if len(cl_values) == 0:
+                    self._send_json(411, {"error": "content_length_required"})
+                    return
+                if len(cl_values) != 1:
+                    self._send_json(400, {"error": "invalid_content_length"})
+                    return
+                try:
+                    content_length = int(str(cl_values[0]).strip())
+                except ValueError:
+                    self._send_json(400, {"error": "invalid_content_length"})
+                    return
+                if content_length < 0 or content_length > state.cfg.max_body_bytes:
+                    self._send_json(413, {"error": "payload_too_large", "max_body_bytes": state.cfg.max_body_bytes})
+                    return
+            if is_write and path in POLL_WRITE_PATHS:
+                bucket = "poll"
+            elif is_write:
+                bucket = "write"
+            else:
+                bucket = "read"
+            allowed, retry_after = limiter.allow(self._client_ip(), bucket=bucket)
             if not allowed:
                 with state.lock:
                     state.requests_rate_limited += 1
@@ -734,40 +881,33 @@ def make_handler(
                 )
                 return
 
+            if method not in ("GET", "POST"):
+                self._send_json(405, {"error": "method_not_allowed"})
+                return
+
             if method == "GET" and path in ("/status", "/healthz"):
                 code, snap = state.status_snapshot()
                 self._send_json(code, snap)
+                return
+
+            if path.startswith("/swap/") and not state.chain_health_ok():
+                self._send_json(503, {"error": "chain_guardrail_unavailable"})
                 return
 
             if not is_allowed_upstream_route(method, path):
                 self._send_json(404, {"error": "not_found"})
                 return
 
-            body = b""
-            if is_write:
-                cl_raw = self.headers.get("Content-Length")
-                if cl_raw is not None:
-                    try:
-                        cl = int(cl_raw.strip())
-                    except ValueError:
-                        self._send_json(400, {"error": "invalid_content_length"})
-                        return
-                    if cl < 0 or cl > state.cfg.max_body_bytes:
-                        self._send_json(
-                            413,
-                            {
-                                "error": "payload_too_large",
-                                "max_body_bytes": state.cfg.max_body_bytes,
-                            },
-                        )
-                        return
-                    body = self.rfile.read(cl) if cl > 0 else b""
+            body = self.rfile.read(content_length) if is_write and content_length > 0 else b""
 
             try:
+                up_timeout = state.cfg.upstream_timeout_secs
+                if path == "/swap/settle":
+                    up_timeout = max(up_timeout, 120.0)
                 conn = http.client.HTTPConnection(
                     state.cfg.upstream_host,
                     state.cfg.upstream_port,
-                    timeout=state.cfg.upstream_timeout_secs,
+                    timeout=up_timeout,
                 )
                 req_headers = {"Accept": "application/json"}
                 if is_write:
@@ -778,8 +918,8 @@ def make_handler(
                 resp_body = resp.read(262_144)
                 resp_status = resp.status
                 conn.close()
-            except (OSError, http.client.HTTPException) as exc:
-                self._send_json(502, {"error": f"upstream_maker_unavailable: {exc}"})
+            except (OSError, http.client.HTTPException):
+                self._send_json(502, {"error": "upstream_maker_unavailable"})
                 return
 
             # Defense-in-depth guardrail on /swap/quote responses.
@@ -792,7 +932,7 @@ def make_handler(
                         state.cap_rejections += 1
                     self._send_json(
                         502,
-                        {"error": f"quote_guardrail_rejected: {exc}"},
+                        {"error": f"quote_guardrail_rejected: {redact_credentials(exc, state.cfg)}"},
                     )
                     return
 
@@ -805,10 +945,22 @@ def make_handler(
             self._handle("POST")
 
         def do_PUT(self) -> None:  # noqa: N802
-            self._send_json(405, {"error": "method_not_allowed"})
+            self._handle("PUT")
 
         def do_DELETE(self) -> None:  # noqa: N802
-            self._send_json(405, {"error": "method_not_allowed"})
+            self._handle("DELETE")
+
+        def do_HEAD(self) -> None:  # noqa: N802
+            self._handle("HEAD")
+
+        def do_OPTIONS(self) -> None:  # noqa: N802
+            self._handle("OPTIONS")
+
+        def do_PATCH(self) -> None:  # noqa: N802
+            self._handle("PATCH")
+
+        def do_TRACE(self) -> None:  # noqa: N802
+            self._handle("TRACE")
 
     return SignetMakerHandler
 
@@ -828,7 +980,9 @@ class SignetMakerService:
             read_limit=cfg.rate_limit_rpm,
             write_limit=cfg.write_rate_limit_rpm,
             window_secs=cfg.rate_window_secs,
+            poll_write_limit=cfg.poll_rate_limit_rpm,
         )
+        self.fatal_exit_code: Optional[int] = None
         self._stop_event = threading.Event()
         self._upstream_proc: Optional[subprocess.Popen[str]] = None
         self._http_server: Optional[ThreadingHTTPServer] = None
@@ -904,6 +1058,27 @@ class SignetMakerService:
                 self.state.upstream_alive = alive
             self._stop_event.wait(5.0)
 
+    def _apply_chain_health_failure(self, exc: GuardrailError) -> None:
+        msg = redact_credentials(exc, self.cfg)
+        with self.state.lock:
+            self.state.last_chain_check_unix = int(time.time())
+            self.state.last_chain_error = msg
+            self.state.btc_chain_verified = None
+            self.state.xmr_network_verified = None
+        fatal = any(m in msg for m in ("MAINNET REFUSED", "NON-SIGNET REFUSED", "NON-STAGENET REFUSED"))
+        if fatal:
+            self.fatal_exit_code = 2
+            proc = self._upstream_proc
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+            self._stop_event.set()
+            srv = self._http_server
+            if srv is not None:
+                threading.Thread(target=srv.shutdown, daemon=True).start()
+
     def _health_poll_loop(self) -> None:
         while not self._stop_event.wait(max(5, self.cfg.health_poll_interval_secs)):
             try:
@@ -921,13 +1096,12 @@ class SignetMakerService:
                     self.state.last_chain_check_unix = int(time.time())
                     self.state.last_chain_error = None
             except GuardrailError as exc:
-                with self.state.lock:
-                    self.state.last_chain_check_unix = int(time.time())
-                    self.state.last_chain_error = str(exc)
+                self._apply_chain_health_failure(exc)
 
     def _watchtower_loop(self) -> None:
         while not self._stop_event.is_set():
-            run_watchtower_sweep_once(self.cfg, self.state)
+            if self.state.chain_health_ok():
+                run_watchtower_sweep_once(self.cfg, self.state)
             self._stop_event.wait(max(5, self.cfg.watchtower_interval_secs))
 
     def start(self) -> Tuple[str, int]:
@@ -936,7 +1110,8 @@ class SignetMakerService:
 
         handler_cls = make_handler(self.state, self.limiter)
         self._http_server = ThreadingHTTPServer(
-            (self.cfg.listen_host, self.cfg.listen_port), handler_cls
+            (self.cfg.listen_host, self.cfg.listen_port), handler_cls,
+            max_connections=self.cfg.max_concurrent_connections,
         )
         bound_host, bound_port = self._http_server.server_address
 
@@ -1001,7 +1176,41 @@ def _env_bool(name: str, default: bool) -> bool:
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def load_env_file(path: str) -> Dict[str, str]:
+    """Parse a systemd-style KEY=VALUE file without any shell expansion/execution."""
+    out: Dict[str, str] = {}
+    for raw_line in Path(path).read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].lstrip()
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if not _ENV_KEY_RE.match(key):
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        out[key] = value  # literal: $, backticks and ; are never evaluated
+    return out
+
+
 def parse_args(argv: Optional[List[str]] = None) -> Tuple[MakerBotConfig, bool]:
+    args_list = list(argv) if argv is not None else None
+    if args_list:
+        for i, tok in enumerate(args_list):
+            env_path = None
+            if tok == "--env-file" and i + 1 < len(args_list):
+                env_path = args_list[i + 1]
+            elif tok.startswith("--env-file="):
+                env_path = tok.split("=", 1)[1]
+            if env_path:
+                for k, v in load_env_file(env_path).items():
+                    os.environ.setdefault(k, v)
     p = argparse.ArgumentParser(
         description="Hardened Public Signet <-> Monero Stagenet Atomic Swap Maker Bot (#916)"
     )
@@ -1069,6 +1278,17 @@ def parse_args(argv: Optional[List[str]] = None) -> Tuple[MakerBotConfig, bool]:
         default=_env_int("SIGNET_MAKER_WRITE_RATE_LIMIT_RPM", DEFAULT_WRITE_RATE_LIMIT_RPM),
     )
     p.add_argument(
+        "--poll-rate-limit-rpm",
+        type=int,
+        default=_env_int("SIGNET_MAKER_POLL_RATE_LIMIT_RPM", DEFAULT_POLL_RATE_LIMIT_RPM),
+    )
+    p.add_argument(
+        "--upstream-timeout-secs",
+        type=float,
+        default=float(os.environ.get("SIGNET_MAKER_UPSTREAM_TIMEOUT_SECS", "120") or 120),
+    )
+    p.add_argument("--env-file", default=None, help="Safe KEY=VALUE env file (no shell expansion).")
+    p.add_argument(
         "--trust-cf-headers",
         action="store_true",
         default=_env_bool("SIGNET_MAKER_TRUST_CF_HEADERS", False),
@@ -1076,7 +1296,7 @@ def parse_args(argv: Optional[List[str]] = None) -> Tuple[MakerBotConfig, bool]:
     p.add_argument(
         "--disable-watchtower",
         action="store_true",
-        default=not _env_bool("SIGNET_MAKER_WATCHTOWER_ENABLED", True),
+        default=not _env_bool("SIGNET_MAKER_WATCHTOWER_ENABLED", False),
     )
     p.add_argument(
         "--watchtower-interval-secs",
@@ -1098,7 +1318,7 @@ def parse_args(argv: Optional[List[str]] = None) -> Tuple[MakerBotConfig, bool]:
         action="store_true",
         help="Run static + live RPC testnet-only guardrail checks, print JSON, and exit.",
     )
-    ns = p.parse_args(argv)
+    ns = p.parse_args(args_list)
     cfg = MakerBotConfig(
         listen_host=ns.listen_host,
         listen_port=ns.listen_port,
@@ -1123,7 +1343,10 @@ def parse_args(argv: Optional[List[str]] = None) -> Tuple[MakerBotConfig, bool]:
         btc_fee_sats=ns.btc_fee_sats,
         rate_limit_rpm=ns.rate_limit_rpm,
         write_rate_limit_rpm=ns.write_rate_limit_rpm,
+        poll_rate_limit_rpm=ns.poll_rate_limit_rpm,
+        upstream_timeout_secs=ns.upstream_timeout_secs,
         trust_cf_headers=ns.trust_cf_headers,
+        dry_run=bool(ns.check_only),
         watchtower_enabled=not ns.disable_watchtower,
         watchtower_interval_secs=ns.watchtower_interval_secs,
         watchtower_warning_blocks=ns.watchtower_warning_blocks,
@@ -1170,11 +1393,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     signal.signal(signal.SIGINT, _on_signal)
 
     try:
-        while not stop.is_set():
-            stop.wait(1.0)
+        while not stop.is_set() and not svc._stop_event.is_set():
+            stop.wait(0.5)
     finally:
         svc.stop()
-    return 0
+    return svc.fatal_exit_code if svc.fatal_exit_code is not None else 0
 
 
 if __name__ == "__main__":

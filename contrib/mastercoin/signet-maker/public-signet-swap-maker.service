@@ -17,11 +17,8 @@ Type=simple
 User=mastercoin
 Group=mastercoin
 
-# Operator overrides (RPC credentials, caps, claim destination, Cloudflare header trust).
-# Keep /etc/mastercoin/signet-maker.env chmod 0600 owned by root:mastercoin (or mastercoin:mastercoin).
-EnvironmentFile=-/etc/mastercoin/signet-maker.env
-
-# Explicit testnet-only defaults (enforced fail-closed by signet_maker_service.py).
+# Explicit testnet-only defaults FIRST (enforced fail-closed by signet_maker_service.py).
+# systemd: later directives win, so operator EnvironmentFile must come after these.
 Environment=SIGNET_MAKER_BTC_NETWORK=signet
 Environment=SIGNET_MAKER_XMR_NETWORK=stagenet
 Environment=SIGNET_MAKER_LISTEN_HOST=127.0.0.1
@@ -30,6 +27,11 @@ Environment=SIGNET_MAKER_UPSTREAM_HOST=127.0.0.1
 Environment=SIGNET_MAKER_UPSTREAM_PORT=18801
 Environment=SIGNET_MAKER_JOURNAL_DIR=/var/lib/mastercoin-signet-maker/journal
 Environment=PYTHONUNBUFFERED=1
+
+# Operator overrides (RPC credentials, caps, claim destination, Cloudflare header trust).
+# No leading '-': a missing env file fails closed instead of silently using defaults.
+# Keep /etc/mastercoin/signet-maker.env chmod 0600 owned by root:mastercoin (or mastercoin:mastercoin).
+EnvironmentFile=/etc/mastercoin/signet-maker.env
 
 ExecStart=/usr/bin/python3 /opt/mastercoin/signet-maker/signet_maker_service.py
 

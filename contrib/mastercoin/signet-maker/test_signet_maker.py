@@ -8,11 +8,13 @@ import http.server
 import json
 import os
 import socketserver
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
@@ -333,6 +335,7 @@ class TestLiveProxyStatusAndWatchtowerSmoke(unittest.TestCase):
             xmr_rpc=f"127.0.0.1:{self.xmr_port}",
             xmr_auth="secret_xmr_user:super_secret_xmr_pass",
             journal_dir=self.tmpdir.name,
+            xmr_claim_dest=STAGENET_STD_ADDR,
             rate_limit_rpm=5,
             write_rate_limit_rpm=2,
             trust_cf_headers=True,
@@ -405,6 +408,7 @@ class TestLiveProxyStatusAndWatchtowerSmoke(unittest.TestCase):
             btc_rpc=f"127.0.0.1:{self.btc_port}",
             xmr_rpc=f"127.0.0.1:{self.xmr_port}",
             journal_dir=self.tmpdir.name,
+            xmr_claim_dest=STAGENET_STD_ADDR,
             rate_limit_rpm=2,
             write_rate_limit_rpm=2,
             trust_cf_headers=False,
@@ -460,6 +464,7 @@ class TestLiveProxyStatusAndWatchtowerSmoke(unittest.TestCase):
                 btc_rpc=f"127.0.0.1:{self.btc_port}",
                 xmr_rpc=f"127.0.0.1:{self.xmr_port}",
                 journal_dir=self.tmpdir.name,
+                xmr_claim_dest=STAGENET_STD_ADDR,
                 max_btc_sats=500_000,
                 watchtower_enabled=False,
                 external_upstream=True,
@@ -479,6 +484,69 @@ class TestLiveProxyStatusAndWatchtowerSmoke(unittest.TestCase):
             bad_up_srv.shutdown()
             bad_up_srv.server_close()
 
+    def test_b2_swap_routes_gated_after_runtime_chain_failure(self) -> None:
+        cfg = sms.MakerBotConfig(
+            listen_host="127.0.0.1", listen_port=0, upstream_host="127.0.0.1",
+            upstream_port=self.up_port, btc_rpc=f"127.0.0.1:{self.btc_port}",
+            xmr_rpc=f"127.0.0.1:{self.xmr_port}", journal_dir=self.tmpdir.name,
+            xmr_claim_dest=STAGENET_STD_ADDR, rate_limit_rpm=100,
+            write_rate_limit_rpm=100, poll_rate_limit_rpm=100,
+            watchtower_enabled=False, external_upstream=True,
+        )
+        self.svc = sms.SignetMakerService(cfg)
+        _, listen_port = self.svc.start()
+        self.assertEqual(_http_req(listen_port, "GET", "/swap/quote")[0], 200)
+        self.svc._apply_chain_health_failure(sms.GuardrailError("RPC connection failed"))
+        self.assertEqual(_http_req(listen_port, "GET", "/swap/quote")[0], 503)
+        self.assertEqual(_http_req(listen_port, "POST", "/swap/propose", body=b"{}")[0], 503)
+        code, _, snap = _http_req(listen_port, "GET", "/status")
+        self.assertEqual(code, 503)
+        self.assertIsNone(snap["guardrails"]["btc_chain_verified"])
+
+    def test_b5_methods_headers_and_body_framing(self) -> None:
+        cfg = sms.MakerBotConfig(
+            listen_host="127.0.0.1", listen_port=0, upstream_host="127.0.0.1",
+            upstream_port=self.up_port, btc_rpc=f"127.0.0.1:{self.btc_port}",
+            xmr_rpc=f"127.0.0.1:{self.xmr_port}", journal_dir=self.tmpdir.name,
+            xmr_claim_dest=STAGENET_STD_ADDR, rate_limit_rpm=100,
+            write_rate_limit_rpm=1, poll_rate_limit_rpm=100,
+            trust_cf_headers=True, watchtower_enabled=False, external_upstream=True,
+        )
+        self.svc = sms.SignetMakerService(cfg)
+        _, listen_port = self.svc.start()
+
+        def raw(method: str, headers: list, body: bytes = b"") -> tuple:
+            conn = http.client.HTTPConnection("127.0.0.1", listen_port, timeout=5.0)
+            conn.putrequest(method, "/swap/propose")
+            for k, v in headers:
+                conn.putheader(k, v)
+            conn.endheaders(body or None)
+            resp = conn.getresponse()
+            data = resp.read()
+            hdrs = {k.lower(): v for k, v in resp.getheaders()}
+            conn.close()
+            return resp.status, hdrs, data
+
+        code, hdrs, _ = raw("HEAD", [])
+        self.assertEqual(code, 405)
+        self.assertNotIn("python", (hdrs.get("server") or "").lower())
+        self.assertNotIn("basehttp", (hdrs.get("server") or "").lower())
+        self.assertEqual(_http_req(listen_port, "OPTIONS", "/swap/propose")[0], 405)
+        self.assertEqual(_http_req(listen_port, "PATCH", "/swap/propose")[0], 405)
+        # Chunked framing must not bypass 413/body handling.
+        code, _, _ = raw("POST", [("Transfer-Encoding", "chunked")], b"0\r\n\r\n")
+        self.assertEqual(code, 400)
+        # Duplicate Content-Length -> 400; missing -> 411.
+        code, _, _ = raw("POST", [("Content-Length", "2"), ("Content-Length", "2")], b"{}")
+        self.assertEqual(code, 400)
+        code, _, _ = raw("POST", [("Content-Type", "application/json")])
+        self.assertEqual(code, 411)
+        # Invalid CF header falls back to peer IP: strict write limit is shared.
+        bad = [("Content-Type", "application/json"), ("Content-Length", "2"), ("CF-Connecting-IP", "not-an-ip")]
+        self.assertEqual(raw("POST", bad, b"{}")[0], 200)
+        bad2 = [("Content-Type", "application/json"), ("Content-Length", "2"), ("CF-Connecting-IP", "also-bad")]
+        self.assertEqual(raw("POST", bad2, b"{}")[0], 429)
+
     def test_watchtower_sweep_updates_status_report(self) -> None:
         # Create a tiny cross-platform python script acting as mock watchtower binary
         wt_script = Path(self.tmpdir.name) / "mock_wt.py"
@@ -492,6 +560,7 @@ class TestLiveProxyStatusAndWatchtowerSmoke(unittest.TestCase):
             btc_rpc=f"127.0.0.1:{self.btc_port}",
             xmr_rpc=f"127.0.0.1:{self.xmr_port}",
             journal_dir=self.tmpdir.name,
+            xmr_claim_dest=STAGENET_STD_ADDR,
             maker_bin=sys.executable,
             watchtower_enabled=True,
         )
@@ -512,6 +581,105 @@ class TestLiveProxyStatusAndWatchtowerSmoke(unittest.TestCase):
         self.assertEqual(snap["watchtower"]["last_report"]["total_records"], 2)
         self.assertIsNone(snap["watchtower"]["last_error"])
         self.assertIsNotNone(snap["watchtower"]["last_run_unix"])
+
+
+class TestGate1Regressions(unittest.TestCase):
+    # B-1: credentials must never reach public /status.
+    def test_b1_userinfo_rejected_and_secrets_redacted(self) -> None:
+        with self.assertRaises(sms.GuardrailError) as cm:
+            sms.parse_host_port("http://user:topsecretpw@127.0.0.1:38332", "btc_rpc")
+        self.assertNotIn("topsecretpw", str(cm.exception))
+        cfg = sms.MakerBotConfig(btc_auth="u:btcpass123", xmr_auth="x:xmrpass123")
+        out = sms.redact_credentials("fail u:btcpass123 x:xmrpass123 http://a:b@h:1", cfg)
+        self.assertNotIn("btcpass123", out)
+        self.assertNotIn("xmrpass123", out)
+        state = sms.MakerBotState(cfg=cfg)
+        state.last_chain_error = "leaked btcpass123"
+        state.watchtower_last_error = "leaked xmrpass123"
+        raw = json.dumps(state.status_snapshot()[1])
+        self.assertNotIn("btcpass123", raw)
+        self.assertNotIn("xmrpass123", raw)
+
+    def test_b1_watchtower_timeout_and_stderr_are_coarse(self) -> None:
+        cfg = sms.MakerBotConfig(btc_auth="u:btcpass123", xmr_auth="x:xmrpass123", xmr_claim_dest=STAGENET_STD_ADDR)
+        state = sms.MakerBotState(cfg=cfg)
+        cmd = ["wt", "--btc-auth", "u:btcpass123", "--xmr-auth", "x:xmrpass123"]
+        with unittest.mock.patch.object(
+            sms.subprocess, "run", side_effect=subprocess.TimeoutExpired(cmd, 30)
+        ):
+            self.assertIsNone(sms.run_watchtower_sweep_once(cfg, state))
+        self.assertEqual(state.watchtower_last_error, "watchtower sweep timed out")
+        done = subprocess.CompletedProcess(cmd, 1, stdout="", stderr="auth failed btcpass123 xmrpass123")
+        with unittest.mock.patch.object(sms.subprocess, "run", return_value=done):
+            self.assertIsNone(sms.run_watchtower_sweep_once(cfg, state))
+        self.assertNotIn("btcpass123", state.watchtower_last_error or "")
+        self.assertNotIn("xmrpass123", state.watchtower_last_error or "")
+
+    # B-2 (unit part): runtime failure clears verification; mainnet is fatal.
+    def test_b2_health_failure_clears_and_fatal_terminates(self) -> None:
+        cfg = sms.MakerBotConfig(xmr_claim_dest=STAGENET_STD_ADDR)
+        svc = sms.SignetMakerService(cfg)
+        svc.state.btc_chain_verified = "signet"
+        svc.state.xmr_network_verified = "stagenet"
+        svc._apply_chain_health_failure(sms.GuardrailError("RPC connection failed"))
+        self.assertIsNone(svc.state.btc_chain_verified)
+        self.assertIsNone(svc.state.xmr_network_verified)
+        self.assertFalse(svc.state.chain_health_ok())
+        self.assertIsNone(svc.fatal_exit_code)
+
+        class _Proc:
+            killed = False
+            def poll(self): return None
+            def terminate(self): self.killed = True
+        proc = _Proc()
+        svc._upstream_proc = proc  # type: ignore[assignment]
+        svc._apply_chain_health_failure(sms.GuardrailError("MAINNET REFUSED: chain='main'"))
+        self.assertEqual(svc.fatal_exit_code, 2)
+        self.assertTrue(proc.killed)
+
+    # B-3: poll bucket lets an honest taker finish after locking XMR.
+    def test_b3_poll_bucket_separate_from_strict_write(self) -> None:
+        self.assertIn("/swap/propose", sms.STRICT_WRITE_PATHS)
+        self.assertIn("/swap/fund_btc", sms.STRICT_WRITE_PATHS)
+        for p in ("/swap/claim_presig", "/swap/refund_presig", "/swap/fund", "/swap/settle"):
+            self.assertIn(p, sms.POLL_WRITE_PATHS)
+        self.assertGreaterEqual(sms.MakerBotConfig().poll_rate_limit_rpm, 45)
+        lim = sms.SlidingWindowRateLimiter(read_limit=30, write_limit=2, poll_write_limit=60, window_secs=60)
+        self.assertTrue(lim.allow("1.2.3.4", bucket="write")[0])
+        self.assertTrue(lim.allow("1.2.3.4", bucket="write")[0])
+        self.assertFalse(lim.allow("1.2.3.4", bucket="write")[0])
+        for _ in range(20):  # ~10 claim_presig polls must not 429
+            self.assertTrue(lim.allow("1.2.3.4", bucket="poll")[0])
+
+    # B-4: external watchtower off by default, settle timeout, claim dest required.
+    def test_b4_defaults_and_claim_dest_requirement(self) -> None:
+        self.assertFalse(sms.MakerBotConfig().watchtower_enabled)
+        self.assertGreaterEqual(sms.MakerBotConfig().upstream_timeout_secs, 120.0)
+        cfg2, _ = sms.parse_args([])
+        self.assertFalse(cfg2.watchtower_enabled)
+        with self.assertRaisesRegex(sms.GuardrailError, "xmr_claim_dest is required"):
+            sms.validate_static_config(sms.MakerBotConfig())
+        sms.validate_static_config(sms.MakerBotConfig(dry_run=True))  # check-only exempt
+        sms.validate_static_config(sms.MakerBotConfig(xmr_claim_dest=STAGENET_STD_ADDR))
+
+    # B-6: systemd ordering and deploy.sh safe env parsing.
+    def test_b6_systemd_order_and_deploy_no_source(self) -> None:
+        unit = (THIS_DIR / "public-signet-swap-maker.service").read_text(encoding="utf-8")
+        self.assertNotIn("EnvironmentFile=-", unit)
+        self.assertLess(unit.index("Environment=SIGNET_MAKER_BTC_NETWORK"), unit.index("EnvironmentFile=/etc"))
+        deploy = (THIS_DIR / "deploy.sh").read_text(encoding="utf-8")
+        self.assertNotIn('source "${ENV_FILE}"', deploy)
+        self.assertIn("--env-file", deploy)
+        env_ex = (THIS_DIR / "signet-maker.env.example").read_text(encoding="utf-8")
+        self.assertIn("SIGNET_MAKER_TRUST_CF_HEADERS=false", env_ex)
+        self.assertIn("SIGNET_MAKER_POLL_RATE_LIMIT_RPM=60", env_ex)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "evil.env"
+            marker = Path(td) / "pwned"
+            p.write_text(f"SIGNET_MAKER_X=$(touch {marker})\nSIGNET_MAKER_Y=`touch {marker}`\n", encoding="utf-8")
+            vals = sms.load_env_file(str(p))
+            self.assertIn("$(", vals["SIGNET_MAKER_X"])  # literal, not executed
+            self.assertFalse(marker.exists())
 
 
 if __name__ == "__main__":
