@@ -798,11 +798,27 @@ impl DirectTradeReceipt {
     /// Compute the buyer-weighted reputation credit contributed by this receipt under the
     /// anti-Sybil rule (`COMMERCE-PRIMITIVES.md` §1.7.1):
     /// - Fails closed (`Err`) on any structural violation or forged signature.
-    /// - Returns `Ok(0)` if the receipt is not quorum-attested OR if the buyer has zero
-    ///   independent WoT standing (`buyer_wot_weight == 0`, blocking sockpuppet farming).
-    /// - Returns `Ok(buyer_wot_weight)` when quorum-attested by an established buyer.
+    /// - Returns `Ok(0)` unless the buyer *themselves* validly signed (`buyer_ok`):
+    ///   attributing a buyer's WoT weight without the buyer's signature would let a
+    ///   Sybil vendor plus a sockpuppet agent copy any established buyer's pubkey and
+    ///   claim their full standing (seller+agent quorum alone is NOT sufficient).
+    /// - Returns `Ok(0)` unless at least one counterparty (`seller_ok || agent_ok`)
+    ///   also validly signed, so a lone buyer signature earns nothing.
+    /// - Returns `Ok(0)` on any non-HappyPath outcome (`DisputeBuyer`, `DisputeSeller`,
+    ///   `DisputeSplit`, `TimeoutRefund`): disputed or refunded trades earn no positive
+    ///   vendor reputation credit.
+    /// - Returns `Ok(buyer_wot_weight)` only for a HappyPath receipt countersigned by
+    ///   the buyer and at least one counterparty; a buyer with zero independent WoT
+    ///   standing (`buyer_wot_weight == 0`) therefore still yields `Ok(0)`.
     pub fn effective_buyer_weight(&self, buyer_wot_weight: u64) -> Result<u64, String> {
-        if !self.is_quorum_attested()? {
+        let (buyer_ok, seller_ok, agent_ok) = self.verify_signatures()?;
+        if !buyer_ok {
+            return Ok(0);
+        }
+        if !(seller_ok || agent_ok) {
+            return Ok(0);
+        }
+        if self.outcome != ReceiptOutcome::HappyPath {
             return Ok(0);
         }
         Ok(buyer_wot_weight)
@@ -1234,7 +1250,9 @@ mod direct_receipt_tests {
         insured.sign_as_agent(&agent).unwrap();
         assert_eq!(insured.verify_signatures(), Ok((true, false, true)));
         assert_eq!(insured.is_quorum_attested(), Ok(true));
-        assert_eq!(insured.effective_buyer_weight(900), Ok(900));
+        // DisputeBuyer outcome earns NO positive buyer-weighted credit, even with a
+        // buyer+agent quorum (non-HappyPath credit inversion fix).
+        assert_eq!(insured.effective_buyer_weight(900), Ok(0));
 
         let json = insured.to_json();
         assert!(json.contains("\"mode\":\"optional_insured_escrow\""), "{}", json);
@@ -1262,6 +1280,66 @@ mod direct_receipt_tests {
         let mut forged = insured.clone();
         forged.seller_sig = Some(agent.sign_ecdsa_der(&forged.signing_digest()));
         assert!(forged.verify_signatures().is_err());
+    }
+
+    #[test]
+    fn test_effective_buyer_weight_requires_buyer_sig_and_happy_path() {
+        let buyer = test_key(61);
+        let seller = test_key(62);
+        let agent = test_key(63);
+        let txid = [0x88u8; 32];
+
+        let insured_with = |outcome: ReceiptOutcome| {
+            DirectTradeReceipt::new_optional_insured_escrow(
+                txid,
+                31,
+                10_000_000_000,
+                10_000_000_000,
+                buyer.compressed_pubkey(),
+                seller.compressed_pubkey(),
+                agent.compressed_pubkey(),
+                outcome,
+            )
+        };
+
+        // SPOOF CASE: seller + agent sign, buyer never signs (buyer_sig = None).
+        // The receipt IS quorum-attested (2-of-3), but the named buyer's WoT weight
+        // must NOT be attributable without the buyer's own signature.
+        let mut spoof = insured_with(ReceiptOutcome::HappyPath);
+        spoof.sign_as_seller(&seller).unwrap();
+        spoof.sign_as_agent(&agent).unwrap();
+        assert_eq!(spoof.verify_signatures(), Ok((false, true, true)));
+        assert_eq!(spoof.is_quorum_attested(), Ok(true));
+        assert_eq!(spoof.effective_buyer_weight(900), Ok(0));
+
+        // Buyer alone (no counterparty countersignature) earns nothing.
+        let mut buyer_only = insured_with(ReceiptOutcome::HappyPath);
+        buyer_only.sign_as_buyer(&buyer).unwrap();
+        assert_eq!(buyer_only.effective_buyer_weight(900), Ok(0));
+
+        // Non-HappyPath outcomes earn no positive credit even with buyer + agent.
+        for outcome in [
+            ReceiptOutcome::DisputeBuyer,
+            ReceiptOutcome::TimeoutRefund,
+            ReceiptOutcome::DisputeSplit,
+            ReceiptOutcome::DisputeSeller,
+        ] {
+            let mut r = insured_with(outcome);
+            r.sign_as_buyer(&buyer).unwrap();
+            r.sign_as_agent(&agent).unwrap();
+            assert_eq!(r.is_quorum_attested(), Ok(true));
+            assert_eq!(r.effective_buyer_weight(900), Ok(0), "outcome {:?}", outcome);
+        }
+
+        // Positive control: HappyPath + buyer + one counterparty earns full weight.
+        let mut happy = insured_with(ReceiptOutcome::HappyPath);
+        happy.sign_as_buyer(&buyer).unwrap();
+        happy.sign_as_agent(&agent).unwrap();
+        assert_eq!(happy.effective_buyer_weight(900), Ok(900));
+        let mut happy2 = insured_with(ReceiptOutcome::HappyPath);
+        happy2.sign_as_buyer(&buyer).unwrap();
+        happy2.sign_as_seller(&seller).unwrap();
+        assert_eq!(happy2.effective_buyer_weight(900), Ok(900));
     }
 
     #[test]
