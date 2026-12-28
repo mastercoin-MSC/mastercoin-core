@@ -56,8 +56,13 @@ OP_TEMPLATEHASH = 0xCE         # BIP-446 (OP_SUCCESS206)
 # Signature / key profile byte lengths (exact Waystone t/3789 & BIP-363 SHRINCS specs)
 SCHNORR_SIG_BYTES = 64
 XONLY_PUBKEY_BYTES = 32
-# BIP-363 SHRINCS stateful minimum (q=1 first leaf, intact local signer state): 548 bytes
+# BIP-363 SHRINCS stateful minimum (q=1 / single-use / first UXMSS leaf): 548 bytes
 SHRINCS_STATEFUL_Q1_SIG_BYTES = 548
+# Exact 1-fee-input P2A CPFP break-even & cliff for BIP-431 TRUC_CHILD_MAX_WEIGHT (4,000 WU):
+SHRINCS_STATEFUL_Q_BREAKEVEN_SIG_BYTES = 3_399
+SHRINCS_STATEFUL_Q_CLIFF_SIG_BYTES = 3_400
+# BIP-363 SHRINCS unbalanced (UXMSS) upper stateful signature bound (~16-17 B/sig growth): 4,615 bytes
+SHRINCS_STATEFUL_MAX_SIG_BYTES = 4_615
 # Shipped in mastercoin-wire::pq_hash (WOTS+-SHA256 HashMerkle at height h=6): 2,373 bytes
 WOTS_MERKLE_H6_SIG_BYTES = 2_373
 # BIP-363 SHRINCS stateless signature (mandatory on static-seed restore / multi-device): 5,777 bytes
@@ -65,8 +70,16 @@ SHRINCS_STATELESS_SIG_BYTES = 5_777
 # NIST FIPS 205 stateless hash-based signature (SLH-DSA-SHA2-128s): 7,856 bytes
 SLH_DSA_128S_SIG_BYTES = 7_856
 
-# Waystone P2MR CHECKSIGMUX key lengths: 1B type prefix + 48B BIP-363 SHRINCS pk = 49B (32B for WOTS+/SLH root)
+# Waystone / Hashstone secp521r1 (P-521) Schnorr parameters (Delving t/3789, t/3835, t/3967)
+P521_SCHNORR_SIG_BYTES = 131
+P521_PUBKEY_BYTES = 66
+
+# Waystone P2MR CHECKSIGMUX key lengths:
+#   - Standalone SHRINCS: 1B type prefix + 48B BIP-363 SHRINCS pk = 49B (32B for WOTS+/SLH root)
+#   - Hybrid P-521 + SHRINCS: 1B type prefix + 66B P-521 pk + 48B SHRINCS pk = 115B
 WAYSTONE_SHRINCS_MUX_PK_BYTES = 49
+WAYSTONE_HYBRID_P521_SHRINCS_MUX_PK_BYTES = 1 + P521_PUBKEY_BYTES + 48
+SHRINCS_HYBRID_P521_STATELESS_SIG_BYTES = P521_SCHNORR_SIG_BYTES + SHRINCS_STATELESS_SIG_BYTES
 PQ_HASH_ROOT_PK_BYTES = 32
 
 PQ_PROFILES: Dict[str, Tuple[int, int]] = {
@@ -241,7 +254,8 @@ def compute_p2mr_ccv_root(script_merkle_root: bytes, state_data: bytes) -> bytes
     """Post-quantum pure-SHA-256 contract commitment for P2MR-CCV ('Hash-CCV').
 
     Replaces BIP-443's quantum-vulnerable secp256k1 point tweak
-    (Q = pk + H(data)*G + H(taptree)*G) with a keyless SHA-256 tagged commitment.
+    (P_data = pk + sha256(pk || data)*G, then BIP-341 TapTweak with taptree)
+    with a keyless SHA-256 tagged commitment.
     """
     if len(script_merkle_root) != 32:
         raise ValueError("script_merkle_root must be 32 bytes")
@@ -543,6 +557,53 @@ def bench_workload_3_omnibus_partial_withdrawal() -> Dict[str, object]:
     }
 
 
+def _build_truc_cpfp_child_row(
+    parent_txid: bytes,
+    parent_wu: int,
+    profile_name: str,
+    sig_len: int,
+    pk_len: int,
+    fee_inputs: int = 1,
+) -> Dict[str, object]:
+    """Serialize a v3 TRUC CPFP child spending parent's P2A anchor + `fee_inputs` PQ fee UTXOs."""
+    if fee_inputs < 1:
+        raise ValueError("fee_inputs must be >= 1")
+    raw_pk = b"".join(sha256(f"fee-sponsor-pk-{i}".encode("utf-8")) for i in range(4))[:pk_len]
+    fee_wallet_script = push_bytes(raw_pk) + bytes([OP_CHECKSIG])
+    inputs: List[TxIn] = [
+        TxIn(parent_txid, 1, 0xFFFFFFFE, ()),  # P2A spend needs 0 witness bytes!
+    ]
+    for idx in range(fee_inputs):
+        inputs.append(
+            TxIn(
+                sha256(f"fee-wallet-pq-utxo-{idx}".encode("utf-8")),
+                0,
+                0xFFFFFFFE,
+                (b"\x77" * sig_len, fee_wallet_script, p2mr_control_block(merkle_depth=0)),
+            )
+        )
+    child_tx = Transaction(
+        version=3,
+        inputs=tuple(inputs),
+        outputs=(TxOut(10_000_000, p2mr_spk(sha256(b"fee-wallet-fresh-pq-change"))),),
+    )
+    c_wu = child_tx.weight_wu()
+    pkg_vb = math.ceil((parent_wu + c_wu) / 4)
+    return {
+        "pq_fee_input_profile": profile_name,
+        "fee_inputs": fee_inputs,
+        "sig_bytes": sig_len,
+        "pk_bytes": pk_len,
+        "child_weight_wu": c_wu,
+        "child_vbytes": child_tx.vbytes(),
+        "fits_current_truc_4000_wu": c_wu <= MAX_TRUC_V3_CHILD_WEIGHT_WU,
+        "fits_proposed_pq_truc_12000_wu": c_wu <= 12_000,
+        "fits_proposed_pq_truc_16000_wu": c_wu <= 16_000,
+        "package_total_vbytes": pkg_vb,
+        "package_fee_sats_at_500_sat_vb": pkg_vb * 500,
+    }
+
+
 def bench_workload_4_fee_war_truc_cpfp() -> Dict[str, object]:
     """Workload 4: 500 sat/vB Quantum-Panic Fee War — TRUC v3 Parent + BIP-433 P2A CPFP Child."""
     prev_txid = sha256(b"w4-vault-utxo")
@@ -562,40 +623,42 @@ def bench_workload_4_fee_war_truc_cpfp() -> Dict[str, object]:
         outputs=(dest_out, anchor_out),
     )
 
-    # Child CPFP spends: consumes parent's 0-sat P2A anchor (empty witness!) + 1 PQ fee-wallet UTXO
+    # Child CPFP spends: consumes parent's 0-sat P2A anchor (empty witness!) + PQ fee-wallet UTXO(s)
+    parent_txid = parent_tx.txid()
     parent_wu = parent_tx.weight_wu()
-    child_profiles: List[Dict[str, object]] = []
-    for profile_name, (sig_len, pk_len) in PQ_PROFILES.items():
-        raw_pk = (sha256(b"fee-sponsor-pq-root") + sha256(b"fee-sponsor-ext"))[:pk_len]
-        fee_wallet_script = push_bytes(raw_pk) + bytes([OP_CHECKSIG])
-        child_tx = Transaction(
-            version=3,
-            inputs=(
-                TxIn(parent_tx.txid(), 1, 0xFFFFFFFE, ()),  # P2A spend needs 0 witness bytes!
-                TxIn(
-                    sha256(b"fee-wallet-pq-utxo"),
-                    0,
-                    0xFFFFFFFE,
-                    (b"\x77" * sig_len, fee_wallet_script, p2mr_control_block(merkle_depth=0)),
-                ),
-            ),
-            outputs=(TxOut(10_000_000, p2mr_spk(sha256(b"fee-wallet-fresh-pq-change"))),),
-        )
-        c_wu = child_tx.weight_wu()
-        pkg_vb = math.ceil((parent_wu + c_wu) / 4)
-        child_profiles.append(
-            {
-                "pq_fee_input_profile": profile_name,
-                "sig_bytes": sig_len,
-                "pk_bytes": pk_len,
-                "child_weight_wu": c_wu,
-                "child_vbytes": child_tx.vbytes(),
-                "fits_current_truc_4000_wu": c_wu <= MAX_TRUC_V3_CHILD_WEIGHT_WU,
-                "fits_proposed_pq_truc_12000_wu": c_wu <= 12_000,
-                "package_total_vbytes": pkg_vb,
-                "package_fee_sats_at_500_sat_vb": pkg_vb * 500,
-            }
-        )
+    child_profiles: List[Dict[str, object]] = [
+        _build_truc_cpfp_child_row(parent_txid, parent_wu, profile_name, sig_len, pk_len, fee_inputs=1)
+        for profile_name, (sig_len, pk_len) in PQ_PROFILES.items()
+    ]
+
+    # Additional TRUC child cliff boundaries:
+    #   - BIP-363 stateful counter q growth (exact 4,000 WU ceiling at 3,399 B, rejected at 3,400..4,615 B)
+    #   - Waystone/Waycover hybrid P-521 + SHRINCS stateless spend (115 B mux pk, 5,908 B sig)
+    #   - 2-fee-input consolidation during a 500 sat/vB fee war (stateless SHRINCS breaks 12,000 WU -> 16,000 WU)
+    edge_specs: List[Tuple[str, int, int, int]] = [
+        ("shrincs_stateful_breakeven_1in", SHRINCS_STATEFUL_Q_BREAKEVEN_SIG_BYTES, WAYSTONE_SHRINCS_MUX_PK_BYTES, 1),
+        ("shrincs_stateful_cliff_1in", SHRINCS_STATEFUL_Q_CLIFF_SIG_BYTES, WAYSTONE_SHRINCS_MUX_PK_BYTES, 1),
+        ("shrincs_stateful_max_q_1in", SHRINCS_STATEFUL_MAX_SIG_BYTES, WAYSTONE_SHRINCS_MUX_PK_BYTES, 1),
+        (
+            "waystone_hybrid_p521_shrincs_stateless_1in",
+            SHRINCS_HYBRID_P521_STATELESS_SIG_BYTES,
+            WAYSTONE_HYBRID_P521_SHRINCS_MUX_PK_BYTES,
+            1,
+        ),
+        ("shrincs_stateful_max_q_2in", SHRINCS_STATEFUL_MAX_SIG_BYTES, WAYSTONE_SHRINCS_MUX_PK_BYTES, 2),
+        ("shrincs_stateless_2in", SHRINCS_STATELESS_SIG_BYTES, WAYSTONE_SHRINCS_MUX_PK_BYTES, 2),
+        (
+            "waystone_hybrid_p521_shrincs_stateless_2in",
+            SHRINCS_HYBRID_P521_STATELESS_SIG_BYTES,
+            WAYSTONE_HYBRID_P521_SHRINCS_MUX_PK_BYTES,
+            2,
+        ),
+        ("slh_dsa_128s_2in", SLH_DSA_128S_SIG_BYTES, PQ_HASH_ROOT_PK_BYTES, 2),
+    ]
+    child_edge_cases: List[Dict[str, object]] = [
+        _build_truc_cpfp_child_row(parent_txid, parent_wu, name, sig_len, pk_len, fee_inputs=fee_in)
+        for name, sig_len, pk_len, fee_in in edge_specs
+    ]
 
     return {
         "workload": "4. 500 sat/vB Quantum-Panic Fee War (TRUC v3 + BIP-433 P2A Package)",
@@ -604,6 +667,7 @@ def bench_workload_4_fee_war_truc_cpfp() -> Dict[str, object]:
         "truc_v3_parent_limit_wu": MAX_TRUC_V3_PARENT_WEIGHT_WU,
         "truc_v3_child_limit_wu": MAX_TRUC_V3_CHILD_WEIGHT_WU,
         "child_profiles": child_profiles,
+        "child_edge_cases": child_edge_cases,
     }
 
 
@@ -632,7 +696,7 @@ def format_markdown_report(report: Dict[str, object]) -> str:
             )
         if "cases" in wl:
             lines.append("")
-            lines.append("| Construction | Weight (WU) | vBytes | Standard? | TRUC v3? | Max/Block | PQ Survival |")
+            lines.append("| Construction | Weight (WU) | vBytes | Weight <=400k? | TRUC v3? | Max/Block | PQ Survival |")
             lines.append("| --- | ---: | ---: | :---: | :---: | ---: | --- |")
             for c in wl["cases"]:
                 std = "YES" if c["standard_tx_ok"] else "**NO (>400k WU)**"
@@ -650,16 +714,17 @@ def format_markdown_report(report: Dict[str, object]) -> str:
             )
             lines.append("")
             lines.append(
-                "| CPFP Fee-Wallet PQ Sig | Child WU | Child vB | Fits Today's TRUC (4k WU)? | "
-                "Fits PQ-TRUC (12k WU)? | 1P1C Fee @ 500 sat/vB |"
+                "| CPFP Fee-Wallet PQ Sig | Fee Ins | Child WU | Child vB | Fits 4k WU? | "
+                "Fits 12k WU? | Fits 16k WU? | 1P1C Fee @ 500 sat/vB |"
             )
-            lines.append("| --- | ---: | ---: | :---: | :---: | ---: |")
-            for cp in wl["child_profiles"]:
-                ok4 = "YES" if cp["fits_current_truc_4000_wu"] else "**NO (Policy Cliff!)**"
-                ok12 = "YES" if cp["fits_proposed_pq_truc_12000_wu"] else "NO"
+            lines.append("| --- | ---: | ---: | ---: | :---: | :---: | :---: | ---: |")
+            for cp in wl["child_profiles"] + wl.get("child_edge_cases", []):
+                ok4 = "YES" if cp["fits_current_truc_4000_wu"] else "**NO**"
+                ok12 = "YES" if cp["fits_proposed_pq_truc_12000_wu"] else "**NO**"
+                ok16 = "YES" if cp["fits_proposed_pq_truc_16000_wu"] else "**NO**"
                 lines.append(
-                    f"| `{cp['pq_fee_input_profile']}` ({cp['sig_bytes']:,} B) | "
-                    f"{cp['child_weight_wu']:,} | {cp['child_vbytes']:,} | {ok4} | {ok12} | "
+                    f"| `{cp['pq_fee_input_profile']}` ({cp['sig_bytes']:,} B) | {cp['fee_inputs']} | "
+                    f"{cp['child_weight_wu']:,} | {cp['child_vbytes']:,} | {ok4} | {ok12} | {ok16} | "
                     f"{cp['package_fee_sats_at_500_sat_vb']:,} sats |"
                 )
             lines.append("")

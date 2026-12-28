@@ -89,6 +89,33 @@ class TestPqCovenantBench(unittest.TestCase):
         self.assertFalse(by_prof["shrincs_stateless"]["fits_current_truc_4000_wu"])
         self.assertFalse(by_prof["slh_dsa_128s"]["fits_current_truc_4000_wu"])
         self.assertTrue(all(c["fits_proposed_pq_truc_12000_wu"] for c in w4["child_profiles"]))
+        self.assertTrue(all(c["fits_proposed_pq_truc_16000_wu"] for c in w4["child_profiles"]))
+
+        by_edge = {c["pq_fee_input_profile"]: c for c in w4["child_edge_cases"]}
+        # Exact 4,000 WU break-even & cliff for stateful SHRINCS as leaf counter q advances
+        self.assertEqual(by_edge["shrincs_stateful_breakeven_1in"]["child_weight_wu"], 4_000)
+        self.assertTrue(by_edge["shrincs_stateful_breakeven_1in"]["fits_current_truc_4000_wu"])
+        self.assertEqual(by_edge["shrincs_stateful_cliff_1in"]["child_weight_wu"], 4_001)
+        self.assertFalse(by_edge["shrincs_stateful_cliff_1in"]["fits_current_truc_4000_wu"])
+        self.assertEqual(by_edge["shrincs_stateful_max_q_1in"]["child_weight_wu"], 5_216)
+        self.assertFalse(by_edge["shrincs_stateful_max_q_1in"]["fits_current_truc_4000_wu"])
+
+        # Waystone/Waycover hybrid P-521 + SHRINCS stateless spend
+        self.assertEqual(by_edge["waystone_hybrid_p521_shrincs_stateless_1in"]["child_weight_wu"], 6_576)
+        self.assertFalse(by_edge["waystone_hybrid_p521_shrincs_stateless_1in"]["fits_current_truc_4000_wu"])
+        self.assertTrue(by_edge["waystone_hybrid_p521_shrincs_stateless_1in"]["fits_proposed_pq_truc_12000_wu"])
+
+        # 2-fee-input consolidation during a 500 sat/vB fee war: breaks 12,000 WU, fits 16,000 WU
+        self.assertEqual(by_edge["shrincs_stateful_max_q_2in"]["child_weight_wu"], 10_053)
+        self.assertTrue(by_edge["shrincs_stateful_max_q_2in"]["fits_proposed_pq_truc_12000_wu"])
+        self.assertEqual(by_edge["shrincs_stateless_2in"]["child_weight_wu"], 12_377)
+        self.assertFalse(by_edge["shrincs_stateless_2in"]["fits_proposed_pq_truc_12000_wu"])
+        self.assertTrue(by_edge["shrincs_stateless_2in"]["fits_proposed_pq_truc_16000_wu"])
+        self.assertEqual(by_edge["waystone_hybrid_p521_shrincs_stateless_2in"]["child_weight_wu"], 12_773)
+        self.assertFalse(by_edge["waystone_hybrid_p521_shrincs_stateless_2in"]["fits_proposed_pq_truc_12000_wu"])
+        self.assertTrue(by_edge["waystone_hybrid_p521_shrincs_stateless_2in"]["fits_proposed_pq_truc_16000_wu"])
+        self.assertEqual(by_edge["slh_dsa_128s_2in"]["child_weight_wu"], 16_501)
+        self.assertFalse(by_edge["slh_dsa_128s_2in"]["fits_proposed_pq_truc_16000_wu"])
 
 
 if __name__ == "__main__":
