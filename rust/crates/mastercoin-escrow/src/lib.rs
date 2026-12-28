@@ -23,6 +23,7 @@ pub mod fulfillment_routing;
 pub mod funding_policy;
 pub mod multisig;
 pub mod privacy;
+pub mod property_mls;
 pub mod receipt_merkle;
 pub mod record_contract;
 pub mod reputation;
@@ -103,6 +104,27 @@ pub use privacy::{
     derive_trade_tweak, encrypt_commerce_memo, private_receipt_commitment, random_envelope_nonce,
     random_trade_nonce, EscrowRole, PrivateCommerceEnvelope, PrivateEscrowSession,
     MAX_COMMERCE_MEMO_BYTES,
+};
+pub use property_mls::{
+    compute_property_health_report, decode_mls_dcan_anchor, decode_property_dossier_dcan_anchor,
+    export_underwriting_packet, is_actor_revoked as is_property_mls_actor_revoked,
+    transfer_property_dossier, verify_underwriting_packet, ContingencyKind,
+    DisasterRecoveryManifest, DisclosedDossierEvent, DossierEventKind, DossierRecordScope,
+    DossierVerifierRole, MlsClosingEngine, MlsClosingPayouts, MlsClosingSettlement,
+    MlsContractStatus, MlsEscrowContract, MlsListingRecord, MlsListingStatus, OpenMlsRegistry,
+    PropertyDossier, PropertyHealthReport, SignedBrokerAgreement, SignedContingencySignoff,
+    SignedDossierEvent, SignedMlsListing, SignedMlsListingStatusUpdate, SignedMlsOffer,
+    SignedShowingPass, UnderwritingDisclosurePacket, MAX_BROKER_FEE_BPS,
+    MAX_DOSSIER_DISCLOSED_EVENTS, MAX_DOSSIER_EVENTS_PER_VAULT, MAX_MLS_CONTRACTS,
+    MAX_MLS_LISTINGS, MAX_MLS_LISTING_TTL_SECS, MAX_MLS_OFFERS_PER_LISTING,
+    MAX_MLS_SHOWING_PASSES, MAX_PROPERTY_MLS_CLOCK_SKEW_SECS, MAX_SHOWING_PASS_TTL_SECS,
+    MAX_TITLE_FEE_BPS, MAX_UNDERWRITING_PACKET_TTL_SECS, MLS_BROKER_AGREEMENT_DOMAIN,
+    MLS_CLOSING_DIGEST_DOMAIN, MLS_CONTINGENCY_SIGNOFF_DOMAIN, MLS_DCAN_PROFILE,
+    MLS_LISTING_DOMAIN, MLS_LISTING_STATUS_DOMAIN, MLS_OFFER_DOMAIN, MLS_REGISTRY_LEAF_DOMAIN,
+    MLS_SHOWING_PASS_DOMAIN, PROPERTY_DISASTER_MANIFEST_DOMAIN, PROPERTY_DOSSIER_DCAN_PROFILE,
+    PROPERTY_DOSSIER_EVENT_CHAIN_DOMAIN, PROPERTY_DOSSIER_EVENT_DOMAIN,
+    PROPERTY_DOSSIER_GENESIS_CHAIN_HASH, PROPERTY_DOSSIER_VERIFIER_ATTEST_DOMAIN,
+    PROPERTY_DOSSIER_VERSION, PROPERTY_MLS_MAX_OMNI_ATOMIC, PROPERTY_UNDERWRITING_DOMAIN,
 };
 pub use receipt_merkle::{
     compute_journal_chain_hash, export_selective_receipt_proof, leaf_hash, leaf_hash_bytes,
