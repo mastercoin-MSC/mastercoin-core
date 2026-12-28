@@ -97,14 +97,24 @@ pub const MAX_INNER_STARK_PROOF_BYTES: usize = 262_144;
 pub const MAX_RECURSIVE_BATCH_TRANSFERS: usize = 256;
 
 /// Batch FRI parameters (spec §1.1 `phase2a_compact`): blowup
-/// `2^5 = 32`, 26 queries, 16 query-PoW bits, which the spec
-/// accounts as 138-bit conjectured PQ soundness, above the
-/// 128-bit floor. Query soundness alone is `26 * 5 = 130` bits
-/// before grinding.
+/// `2^5 = 32`, 26 queries, 16 batch-PoW bits, 16 query-PoW bits.
+///
+/// Exact `p3-security-0.8.0` bounds:
+/// - Classical conjectured query soundness: `26 * 5 + 16 = 146` bits (before
+///   subtracting batch-size log terms); with `BATCH_FRI_BATCH_POW_BITS = 16`,
+///   conjectured batching RLC at `N = 100` exceeds `140` bits (fixing the
+///   pre-Wave-5B `124.85`-bit shortfall when `batch_proof_of_work_bits = 0`).
+/// - Proven Johnson-bound (LDR) soundness: ~81–84 bits.
+/// - Grover-adjusted PQ query bound: ~72–75 bits conjectured / ~40–42 bits proven
+///   (inner `P3I3` 8-limb BabyBear digest collision bound is `123.63` bits).
+/// - Mainnet activation remains parked (`NEVER_ACTIVATED_BLOCK`) pending final
+///   parameter tuning & external audit (#299).
+///
 /// Batch proofs are rejected under the v1 parameters and vice
 /// versa because the FRI verifier parameters differ.
 pub const BATCH_FRI_LOG_BLOWUP: usize = 5;
 pub const BATCH_FRI_NUM_QUERIES: usize = 26;
+pub const BATCH_FRI_BATCH_POW_BITS: usize = 16;
 pub const BATCH_FRI_QUERY_POW_BITS: usize = 16;
 pub const BATCH_FRI_MAX_LOG_ARITY: usize = 3;
 pub const BATCH_FRI_LOG_FINAL_POLY_LEN: usize = 0;
@@ -177,6 +187,7 @@ pub const POSEIDON2_INTERNAL_ROUNDS: usize = 21;
 /// (136 bits of query soundness), 16 bits of grinding, max arity 8.
 pub const FRI_LOG_BLOWUP: usize = 4;
 pub const FRI_NUM_QUERIES: usize = 34;
+pub const FRI_BATCH_POW_BITS: usize = 16;
 pub const FRI_QUERY_POW_BITS: usize = 16;
 pub const FRI_MAX_LOG_ARITY: usize = 3;
 
