@@ -14,13 +14,12 @@ void main() {
   });
 
   testWidgets(
-      'Swap Studio (BTC<->XMR, BTC<->USDT Arb, Tor fail-closed) & Commerce Hub (1-Tap Undo, POS QR, E2EE Chat, Selective Receipt)',
+      'Swap Studio (Token Picker, Flip Orb, Route & Timelock Gauge, Review Sheet) & Commerce Hub (1-Tap Undo, POS QR, E2EE Chat, Selective Receipt)',
       (WidgetTester tester) async {
     final storage = InMemoryVaultStorage();
     final ctrl = WalletController(ffi: ffi, storage: storage);
     addTearDown(ctrl.dispose);
 
-    // Pre-create & unlock a vault so we land directly inside HomeShell.
     await ctrl.createNewWallet(passphrase: 'swaps-commerce-test-pass');
 
     tester.view.physicalSize = const Size(1200, 860);
@@ -33,36 +32,38 @@ void main() {
     await tester.pumpWidget(MastercoinMobileApp(controller: ctrl));
     await tester.pumpAndSettle();
 
-    // 1. Open Atomic Swap Studio from Home featured card.
+    // 1. Open redesigned Atomic Swap Studio from Home featured card.
     await tester.tap(find.byKey(const Key('card-home-swap')));
     await tester.pumpAndSettle();
-    expect(find.text('Atomic Swap Studio'), findsOneWidget);
-    expect(find.textContaining('Experimental & Unaudited'), findsOneWidget);
+    expect(find.text('You Pay'), findsOneWidget);
+    expect(find.text('You Receive'), findsOneWidget);
+    expect(find.text('DLEQ Adaptor'), findsOneWidget);
+    expect(find.text('Timelock Safety Asymmetry'), findsOneWidget);
 
-    // Build BTC <-> XMR plan and verify Safety Receipt + timelock asymmetry.
-    final planBtn = find.byKey(const Key('btn-plan-atomic-swap'));
-    await tester.ensureVisible(planBtn);
+    // Open tactile Token Picker sheet and switch receive asset to USDT (Arbitrum).
+    await tester.tap(find.byKey(const Key('btn-swap-to-token')));
     await tester.pumpAndSettle();
-    await tester.tap(planBtn);
+    await tester.tap(find.byKey(const Key('pick-token-USDT_ARB')));
     await tester.pumpAndSettle();
-    expect(find.textContaining('Receipt:'), findsOneWidget);
-    expect(find.textContaining('Maker 144 blk > Taker 72 blk'), findsOneWidget);
+    expect(find.text('1-Hop secp256k1'), findsOneWidget);
 
-    // Switch to BTC <-> USDT (Arb) and verify 1-hop Arbitrum protocol summary.
-    final arbChip = find.text('BTC ↔ USDT (Arb)');
-    await tester.ensureVisible(arbChip);
-    await tester.pumpAndSettle();
-    await tester.tap(arbChip);
-    await tester.pumpAndSettle();
-    expect(find.textContaining('Arbitrum L2'), findsWidgets);
-
-    // Flip pair button works cleanly.
-    final flipBtn = find.byKey(const Key('btn-swap-flip'));
-    await tester.ensureVisible(flipBtn);
-    await tester.pumpAndSettle();
-    await tester.tap(flipBtn);
+    // Flip pair via spinning Flip Orb.
+    await tester.tap(find.byKey(const Key('btn-swap-flip')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('swap-est-output')), findsOneWidget);
+
+    // Open Review Atomic Swap modal -> verify Safety Receipt + Signet dry-run stepper.
+    await tester.tap(find.byKey(const Key('btn-review-atomic-swap')));
+    await tester.pumpAndSettle();
+    expect(find.text('Review Atomic Swap'), findsOneWidget);
+    expect(find.textContaining('Receipt: msw1_'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('btn-simulate-signet-swap')));
+    await tester.pump(const Duration(seconds: 3));
+    expect(find.byKey(const Key('swap-lifecycle-stepper')), findsOneWidget);
+
+    await tester.tap(find.text('Close'));
+    await tester.pumpAndSettle();
 
     // 2. Open Trust-Adaptive Commerce Hub from macOS sidebar.
     await tester.tap(find.descendant(
@@ -72,12 +73,10 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Trust-Adaptive Commerce Hub'), findsOneWidget);
 
-    // Switch goods type to Digital File -> recommends ECDSA Adaptor Key-Release!
     await tester.tap(find.text('Digital File / Key'));
     await tester.pumpAndSettle();
     expect(find.text('Atomic Digital-Goods Fair Exchange'), findsOneWidget);
 
-    // Trigger 1-Tap Pay -> verify live Undo banner appears and Undo cancels cleanly!
     final payBtn = find.byKey(const Key('btn-one-tap-checkout'));
     await tester.ensureVisible(payBtn);
     await tester.tap(payBtn);
@@ -87,13 +86,11 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('commerce-undo-banner')), findsNothing);
 
-    // Switch to Merchant POS QR segment.
     await tester.tap(find.text('POS QR'));
     await tester.pumpAndSettle();
     expect(find.text('Instant Merchant POS QR'), findsOneWidget);
     expect(find.byKey(const Key('btn-copy-pos-uri')), findsOneWidget);
 
-    // Switch to Orders segment -> generate Selective-Disclosure Receipt + seal E2EE chat.
     await tester.tap(find.text('Orders'));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('btn-generate-selective-receipt')));
@@ -106,7 +103,8 @@ void main() {
     );
     await tester.tap(find.byKey(const Key('btn-send-e2ee-chat')));
     await tester.pumpAndSettle();
-    expect(find.textContaining('Confirmed hardware package sealed'), findsOneWidget);
+    expect(find.textContaining('Confirmed hardware package sealed'),
+        findsOneWidget);
 
     ctrl.lockVault();
   });
