@@ -3347,7 +3347,7 @@ pub fn sync_mirror_into_directory(
             }
             FreebayFeedArtifact::Acceptance(acc) => {
                 if let Some(listing) = directory.get_listing(&acc.listing_id) {
-                    match acc.verify_against_listing(listing) {
+                    match acc.verify_against_listing(listing, None) {
                         Ok(()) => acceptances_observed += 1,
                         Err(e) => {
                             rejected += 1;
