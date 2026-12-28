@@ -27,9 +27,9 @@ void TXHistoryTests::sortKeyTests()
     QCOMPARE(blockHeight, 0);
     QCOMPARE(blockByteOffset, 5678);
 
-    // Maximum-ish values stay in range.
-    QVERIFY(ParseWalletHistorySortKey("00021474832147483647", blockHeight, blockByteOffset));
-    QCOMPARE(blockHeight, 2147483);
+    // Maximum INT_MAX values stay in range for both layouts.
+    QVERIFY(ParseWalletHistorySortKey("21474836472147483647", blockHeight, blockByteOffset));
+    QCOMPARE(blockHeight, 2147483647);
     QCOMPARE(blockByteOffset, 2147483647);
 
     // Legacy 16-char layout: 6-digit height + 10-digit position.
@@ -41,8 +41,41 @@ void TXHistoryTests::sortKeyTests()
     QCOMPARE(blockHeight, 0);
     QCOMPARE(blockByteOffset, 5678);
 
-    // Any other length is rejected and leaves the outputs untouched.
-    const std::string badKeys[] = {"", "123", "000085000000001234", "000085000000000012345", "850000000001234"};
+    QVERIFY(ParseWalletHistorySortKey("9999992147483647", blockHeight, blockByteOffset));
+    QCOMPARE(blockHeight, 999999);
+    QCOMPARE(blockByteOffset, 2147483647);
+
+    // Any wrong length, non-ASCII-digit character, or > INT_MAX field is
+    // rejected fail-closed without modifying either output.
+    const std::string badKeys[] = {
+        // Wrong lengths
+        "",
+        "123",
+        "000085000000001234",
+        "000085000000000012345",
+        "850000000001234",
+        // Non-digit 20-char and 16-char strings (letters, signs, spaces, NUL)
+        "000085000a0000001234",
+        "0000850000000000123z",
+        "85000a0000001234",
+        "850000000000123z",
+        "-0000000010000000001",
+        "+0000000010000000001",
+        "0000000001-000000001",
+        "-000010000000001",
+        " 0008500000000001234",
+        "0000850000 000001234",
+        " 500000000001234",
+        std::string("0000850000\0" "000001234", 20),
+        // > INT_MAX overflow in height, offset, or both (both layouts)
+        "21474836480000000001",
+        "00000000012147483648",
+        "0000012147483648",
+        "99999999990000000001",
+        "00000000019999999999",
+        "0000019999999999",
+        "99999999999999999999",
+    };
     for (const std::string& badKey : badKeys) {
         blockHeight = -7;
         blockByteOffset = -9;

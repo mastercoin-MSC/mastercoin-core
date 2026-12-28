@@ -5,7 +5,8 @@
 #ifndef BITCOIN_QT_TXHISTORYSORTKEY_H
 #define BITCOIN_QT_TXHISTORYSORTKEY_H
 
-#include <cstdlib>
+#include <cstddef>
+#include <limits>
 #include <string>
 
 // Wallet history sort keys emitted by FetchWalletOmniTransactions()
@@ -15,21 +16,46 @@
 // Keys written before that widening used a 6-digit block height with the
 // same 10-digit position, 16 characters total. Parse both layouts so the
 // Qt history dialog keeps working with current keys without dropping the
-// legacy fallback. Returns false (leaving both outputs untouched) for any
-// other length.
+// legacy fallback. Rejects any other length, any non-ASCII-digit character,
+// or any field exceeding INT_MAX without touching the outputs.
 inline bool ParseWalletHistorySortKey(const std::string& sortKey, int& blockHeight, int& blockByteOffset)
 {
+    std::size_t heightLen = 0;
     if (sortKey.length() == 20) {
-        blockHeight = std::atoi(sortKey.substr(0, 10).c_str());
-        blockByteOffset = std::atoi(sortKey.substr(10, 10).c_str());
-        return true;
+        heightLen = 10;
+    } else if (sortKey.length() == 16) {
+        heightLen = 6;
+    } else {
+        return false;
     }
-    if (sortKey.length() == 16) {
-        blockHeight = std::atoi(sortKey.substr(0, 6).c_str());
-        blockByteOffset = std::atoi(sortKey.substr(6, 10).c_str());
+
+    auto parseField = [&](std::size_t start, std::size_t len, int& out) -> bool {
+        constexpr int kMax = std::numeric_limits<int>::max();
+        int value = 0;
+        for (std::size_t i = 0; i < len; ++i) {
+            const char c = sortKey[start + i];
+            if (c < '0' || c > '9') {
+                return false;
+            }
+            const int digit = c - '0';
+            if (value > (kMax - digit) / 10) {
+                return false;
+            }
+            value = value * 10 + digit;
+        }
+        out = value;
         return true;
+    };
+
+    int parsedHeight = 0;
+    int parsedOffset = 0;
+    if (!parseField(0, heightLen, parsedHeight) || !parseField(heightLen, 10, parsedOffset)) {
+        return false;
     }
-    return false;
+
+    blockHeight = parsedHeight;
+    blockByteOffset = parsedOffset;
+    return true;
 }
 
 #endif // BITCOIN_QT_TXHISTORYSORTKEY_H
