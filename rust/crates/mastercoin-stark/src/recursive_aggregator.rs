@@ -365,7 +365,8 @@ fn check_statement_batch(statements: &[PrivateTransferStatement]) -> Result<(), 
     if statements.is_empty() || statements.len() > MAX_RECURSIVE_AGG_BATCH {
         return Err(LedgerError::InvalidPrivateStatement);
     }
-    let mut seen_roots: HashSet<[u8; 32]> = HashSet::with_capacity(mastercoin_ledger_core::MAX_BATCH_ROOTS);
+    let mut seen_roots: HashSet<[u8; 32]> =
+        HashSet::with_capacity(mastercoin_ledger_core::MAX_BATCH_ROOTS);
     let mut seen_nfs: HashSet<[u8; 32]> = HashSet::with_capacity(statements.len() * 2);
     let mut seen_cms: HashSet<[u8; 32]> = HashSet::with_capacity(statements.len() * 2);
     for stmt in statements {
@@ -537,11 +538,20 @@ fn expected_quotient_zps(
 ///    `fri_betas`, exact `log_arities == [3, 3, 3, 1]`, exact `position`
 ///    and coset `points` derived from `query_indices[q]`, and folds to
 ///    `final_poly[0]`.
+///
+/// SECURITY BOUNDARY NOTE (Phase 2B-2/3 prototype):
+/// This function checks internal consistency of extracted recursive witness
+/// components, including exact `ood.constraints.len() == 448` and final
+/// checked sponge step. It does **NOT** evaluate `BatchTransferAir`
+/// constraints in-circuit or authenticate all 26x7 MMCS openings on its own —
+/// full soundness of [`verify_recursive_inner_batch`] currently relies on
+/// native `p3_uni_stark::verify` inside `derive_and_verify_inner_claim`.
 pub fn verify_inner_cross_binding(
     network: LedgerNetwork,
     statement: &PrivateTransferStatement,
     inner: &RecursiveAggregateInnerClaim,
 ) -> Result<(), LedgerError> {
+    const EXPECTED_BATCH_AIR_CONSTRAINTS: usize = 448;
     let sponge = &inner.sponge;
     let ood = &inner.ood;
     let fri = &inner.fri;
@@ -552,6 +562,7 @@ pub fn verify_inner_cross_binding(
         || wit.degree_bits != EXPECTED_INNER_PROOF_DEGREE_BITS
         || wit.num_fri_queries != BATCH_FRI_NUM_QUERIES
         || wit.fri_commit_caps.len() != EXPECTED_INNER_FRI_LOG_ARITIES.len()
+        || ood.constraints.len() != EXPECTED_BATCH_AIR_CONSTRAINTS
         || ood.quotient_chunks.len() != EXPECTED_INNER_QUOTIENT_CHUNKS
         || ood.quotient_zps.len() != EXPECTED_INNER_QUOTIENT_CHUNKS
         || fri.log_arities != EXPECTED_INNER_FRI_LOG_ARITIES
@@ -579,7 +590,8 @@ pub fn verify_inner_cross_binding(
     }
     let (alpha_idx, alpha_rate) = checked_indices[0];
     let (zeta_idx, zeta_rate) = checked_indices[1];
-    if alpha_idx >= zeta_idx {
+    let (last_checked_idx, _) = *checked_indices.last().ok_or(LedgerError::InvalidStarkProof)?;
+    if alpha_idx >= zeta_idx || last_checked_idx + 1 != sponge.steps.len() {
         return Err(LedgerError::InvalidStarkProof);
     }
     let alpha_from_rate = basis_to_challenge([

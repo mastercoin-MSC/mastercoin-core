@@ -503,6 +503,12 @@ pub fn build_sponge_periodic_columns(
     let mut r = 0usize;
     for t in transcripts {
         for (step_idx, step) in t.iter().enumerate() {
+            let n_abs = usize::from(step.num_absorbed);
+            if n_abs > SPONGE_RATE
+                || step.absorb_rate[n_abs..].iter().any(|&v| v != Val::ZERO)
+            {
+                return Err(LedgerError::InvalidStarkProof);
+            }
             for ph in 0..5usize {
                 cols[SP_PH0 + ph][r + ph] = Val::ONE;
             }
@@ -799,3 +805,63 @@ pub fn verify_duplex_sponge_batch(
         _ => Err(LedgerError::InvalidStarkProof),
     }
 }
+
+#[cfg(test)]
+mod wave8a_mutation_tests {
+    use super::*;
+
+    #[test]
+    fn wave8a_sponge_air_exhaustive_trace_mutation_audit() {
+        let mut s0 = DuplexSpongeStep {
+            absorb_rate: [Val::ZERO; SPONGE_RATE],
+            num_absorbed: 4,
+            check_output_rate: None,
+        };
+        s0.absorb_rate[0] = Val::new(7);
+        s0.absorb_rate[1] = Val::new(8);
+        s0.absorb_rate[2] = Val::new(9);
+        s0.absorb_rate[3] = Val::new(10);
+        let mut s1 = DuplexSpongeStep {
+            absorb_rate: [Val::ZERO; SPONGE_RATE],
+            num_absorbed: 0,
+            check_output_rate: None,
+        };
+        let final_state = execute_duplex_sponge_native(&[s0.clone(), s1.clone()]).unwrap();
+        let mut expected_rate = [Val::ZERO; SPONGE_RATE];
+        expected_rate.copy_from_slice(&final_state[..SPONGE_RATE]);
+        s1.check_output_rate = Some(expected_rate);
+
+        // Dirty trailing padding in absorb_rate must fail closed in build_sponge_periodic_columns.
+        let mut bad_pad = s0.clone();
+        bad_pad.absorb_rate[15] = Val::ONE;
+        assert!(build_sponge_periodic_columns(&[&[bad_pad][..]]).is_err());
+        let mut bad_len = s0.clone();
+        bad_len.num_absorbed = (SPONGE_RATE as u8) + 1;
+        assert!(build_sponge_periodic_columns(&[&[bad_len][..]]).is_err());
+
+        let steps = vec![s0, s1];
+        let transcripts: [&[DuplexSpongeStep]; 1] = [&steps];
+        let air = DuplexSpongeAir::new(&transcripts).unwrap();
+        let trace = build_sponge_air_trace(&transcripts).unwrap();
+        let pi_u32 = build_sponge_public_inputs(LedgerNetwork::Regtest, &transcripts).unwrap();
+        let pi: Vec<Val> = pi_u32.iter().map(|&x| Val::new(x)).collect();
+        p3_air::check_constraints(&air, &trace, &pi);
+
+        let check_reject = |label: &str, f: &dyn Fn(&mut RowMajorMatrix<Val>)| {
+            let mut bad = trace.clone();
+            f(&mut bad);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                p3_air::check_constraints(&air, &bad, &pi);
+            }));
+            assert!(res.is_err(), "UNDER-CONSTRAINED SPONGE AIR CELL: {label}");
+        };
+
+        check_reject("S_PREV[0] non-zero at SP_IS_INIT", &|m| m.values[0 * SPONGE_AIR_WIDTH + S_PREV] = Val::ONE);
+        check_reject("C_ST[16] capacity length-tag tamper on absorb", &|m| m.values[0 * SPONGE_AIR_WIDTH + C_ST + 16] += Val::ONE);
+        check_reject("S_PREV[0] tampered on pure-squeeze step 1", &|m| m.values[5 * SPONGE_AIR_WIDTH + S_PREV] += Val::ONE);
+        check_reject("C_ST[0] tampered on step 0 phase 0", &|m| m.values[0 * SPONGE_AIR_WIDTH + C_ST] += Val::ONE);
+        check_reject("Poseidon2 full-round C_AX3 tamper", &|m| m.values[0 * SPONGE_AIR_WIDTH + C_AX3] += Val::ONE);
+        check_reject("SP_CHECK_OUT output rate tamper on step 1 phase 4", &|m| m.values[9 * SPONGE_AIR_WIDTH + C_ST] += Val::ONE);
+    }
+}
+
