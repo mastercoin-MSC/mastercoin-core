@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import '../models/commerce_models.dart';
 import '../utils/commerce_checkout.dart';
 
 /// Order Hub: timeline cards (`Paid -> Shipped -> Protected -> Delivered`),
@@ -36,7 +35,12 @@ class _OrderHubScreenState extends State<OrderHubScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final visibleReviews = filterReviews(widget.reviews, _filter);
+    final validReviews = widget.reviews
+        .where((r) => r.rating >= 1 && r.rating <= 5)
+        .toList(growable: false);
+    final skippedInvalidCount = widget.reviews.length - validReviews.length;
+    final visibleReviews = filterReviews(validReviews, _filter);
+
     return ListView(
       key: const Key('order-hub-screen'),
       padding: const EdgeInsets.all(16),
@@ -44,18 +48,33 @@ class _OrderHubScreenState extends State<OrderHubScreen> {
         const Text('Order Hub',
             style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
         const SizedBox(height: 8),
-        for (final order in widget.orders)
-          _OrderCard(
-            order: order,
-            disclosureFields: widget.disclosureFields,
-            onExported: (json) => setState(() => _exportedJson = json),
-          ),
+        if (widget.orders.isEmpty)
+          const Text('No commerce orders yet.')
+        else
+          for (final order in widget.orders)
+            _OrderCard(
+              order: order,
+              disclosureFields: widget.disclosureFields,
+              onExported: (json) => setState(() => _exportedJson = json),
+            ),
         const SizedBox(height: 16),
         const Text('Storefront Reviews',
             style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
         const SizedBox(height: 6),
         const Text(
             'Reviews are blinded — authors show as pseudonymous buyer tags.'),
+        if (skippedInvalidCount > 0)
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Text(
+              'Skipped $skippedInvalidCount review(s) with out-of-range rating.',
+              key: const Key('reviews-invalid-rating-notice'),
+              style: TextStyle(
+                fontSize: 12,
+                color: Theme.of(context).colorScheme.error,
+              ),
+            ),
+          ),
         const SizedBox(height: 8),
         Wrap(
           spacing: 8,
@@ -73,14 +92,14 @@ class _OrderHubScreenState extends State<OrderHubScreen> {
         if (visibleReviews.isEmpty)
           const Text('No reviews under this filter yet.')
         else
-          for (final review in visibleReviews)
+          for (var i = 0; i < visibleReviews.length; i++)
             Card(
-              key: Key('review-${review.authorId}'),
+              key: Key('review-${blindedReviewKeyTag(visibleReviews[i], i)}'),
               child: ListTile(
                 leading: const Icon(Icons.rate_review_outlined),
-                title: Text(blindedAuthorLabel(review)),
-                subtitle: Text(review.text),
-                trailing: Text('${review.rating}/5'),
+                title: Text(blindedAuthorLabel(visibleReviews[i])),
+                subtitle: Text(visibleReviews[i].text),
+                trailing: Text('${visibleReviews[i].rating}/5'),
               ),
             ),
         if (_exportedJson != null) ...[
@@ -120,7 +139,8 @@ class _OrderCard extends StatelessWidget {
     );
     Clipboard.setData(ClipboardData(text: json));
     ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Receipt JSON copied (selected fields only).')),
+      const SnackBar(
+          content: Text('Receipt JSON copied (selected fields only).')),
     );
     onExported(json);
   }
@@ -142,7 +162,7 @@ class _OrderCard extends StatelessWidget {
                       style: const TextStyle(
                           fontSize: 16, fontWeight: FontWeight.bold)),
                 ),
-                Text('${order.amountAtomic} ${order.asset.token}',
+                Text(formatAtomicAmount(order.amountAtomic, order.asset),
                     style: const TextStyle(fontFamily: 'monospace')),
               ],
             ),

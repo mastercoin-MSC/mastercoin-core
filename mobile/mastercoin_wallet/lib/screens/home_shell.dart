@@ -4,8 +4,10 @@ import 'package:flutter/services.dart';
 import '../models/wallet_models.dart';
 import '../state/wallet_controller.dart';
 import '../theme/mastercoin_theme.dart';
+import '../utils/commerce_checkout.dart';
 import '../utils/qr_code.dart';
 import '../utils/wallet_format.dart';
+import 'commerce_hub_screen.dart';
 
 class HomeShell extends StatefulWidget {
   final WalletController controller;
@@ -76,6 +78,37 @@ class _HomeShellState extends State<HomeShell> {
     );
   }
 
+  void _openCommerceHub(WalletController ctrl, MobileWalletSessionInfo sess) {
+    final l1Fallback = ctrl.contacts
+        .map((c) => c.l1Address.trim())
+        .firstWhere((a) => a.isNotEmpty, orElse: () => '');
+    Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (ctx) => Scaffold(
+          appBar: AppBar(title: const Text('Commerce Hub')),
+          body: CommerceHubScreen(
+            trustInput: const MerchantTrustInput(),
+            orders: const [],
+            reviews: const [],
+            merchantAddress: l1Fallback,
+            onConfirm: (draft) {
+              ScaffoldMessenger.of(ctx).showSnackBar(
+                SnackBar(
+                  content: Text(
+                    draft.undoWindow
+                        ? 'Checkout queued in 45-min Undo Window (${draft.payWith.token}).'
+                        : 'Checkout draft confirmed (${draft.payWith.token}).',
+                  ),
+                ),
+              );
+            },
+            onUndo: (_) => true,
+          ),
+        ),
+      ),
+    );
+  }
+
   void _onDestChanged(String raw) {
     final trimmed = raw.trim();
     if (trimmed.isEmpty) {
@@ -122,6 +155,12 @@ class _HomeShellState extends State<HomeShell> {
       appBar: AppBar(
         title: const Text('Mastercoin Mobile'),
         actions: [
+          IconButton(
+            key: const Key('btn-open-commerce-hub'),
+            tooltip: 'Commerce Hub',
+            icon: const Icon(Icons.storefront),
+            onPressed: () => _openCommerceHub(ctrl, sess),
+          ),
           IconButton(
             tooltip: 'Toggle Theme',
             icon: Icon(ctrl.darkMode ? Icons.light_mode : Icons.dark_mode),
@@ -274,6 +313,16 @@ class _HomeShellState extends State<HomeShell> {
                     onPressed: () => setState(() => _tab = 4),
                     icon: const Icon(Icons.backup),
                     label: const Text('Backup'),
+                  ),
+                  OutlinedButton.icon(
+                    key: const Key('btn-home-commerce'),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: Colors.white,
+                      side: const BorderSide(color: Colors.white54),
+                    ),
+                    onPressed: () => _openCommerceHub(ctrl, sess),
+                    icon: const Icon(Icons.storefront),
+                    label: const Text('Commerce'),
                   ),
                   OutlinedButton.icon(
                     style: OutlinedButton.styleFrom(

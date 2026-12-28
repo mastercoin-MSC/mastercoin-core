@@ -5,39 +5,51 @@
 /// atomic units (8 decimals); no `double` is used anywhere in this layer.
 library;
 
-/// Asset a checkout settles in / the buyer pays from.
+/// Settlement / payment asset supported by Mastercoin Commerce Links.
+///
+/// Exact wire tokens match `rust/crates/mastercoin-escrow/src/commerce_link.rs`
+/// (`"sUSDT"`, `"BTC"`, `"MSC"`). Payment rails (e.g. `msc-shielded`,
+/// `btc-ln`) are carried separately in [CommerceLink.acceptedRails].
 enum PayAsset {
   susdt,
   btc,
-  msc,
-  shielded;
+  msc;
 
-  /// Canonical uppercase token used inside `mastercoin://` commerce links.
+  /// Canonical wire token used inside `mastercoin://` commerce links.
   String get token => switch (this) {
-        PayAsset.susdt => 'SUSDT',
-        PayAsset.btc => 'BTC',
-        PayAsset.msc => 'MSC',
-        PayAsset.shielded => 'SHIELDED',
-      };
-
-  /// Human label for pickers and receipts.
-  String get label => switch (this) {
         PayAsset.susdt => 'sUSDT',
         PayAsset.btc => 'BTC',
         PayAsset.msc => 'MSC',
-        PayAsset.shielded => 'Shielded balance',
       };
 
+  /// Human label for pickers and receipts.
+  String get label => token;
+
   static PayAsset fromToken(String token) => switch (token) {
-        'SUSDT' => PayAsset.susdt,
+        'sUSDT' => PayAsset.susdt,
         'BTC' => PayAsset.btc,
         'MSC' => PayAsset.msc,
-        'SHIELDED' => PayAsset.shielded,
         _ => throw FormatException('Unknown pay asset token: $token'),
       };
 }
 
-/// Kind of commerce link: a direct payment or a protected escrow trade.
+/// Network domain matching `commerce_link.rs` (`mainnet`, `signet`, `regtest`).
+enum CommerceNetwork {
+  mainnet,
+  signet,
+  regtest;
+
+  String get token => name;
+
+  static CommerceNetwork fromToken(String token) => switch (token) {
+        'mainnet' => CommerceNetwork.mainnet,
+        'signet' => CommerceNetwork.signet,
+        'regtest' => CommerceNetwork.regtest,
+        _ => throw FormatException('Unsupported commerce network: $token'),
+      };
+}
+
+/// Kind of commerce link: a direct payment or an escrow-terms advertisement.
 enum CommerceLinkKind {
   pay,
   escrow;
@@ -47,6 +59,12 @@ enum CommerceLinkKind {
         CommerceLinkKind.escrow => 'escrow',
       };
 
+  /// Domain-separated signing tag byte matching `commerce_link.rs`.
+  int get tagByte => switch (this) {
+        CommerceLinkKind.pay => 1,
+        CommerceLinkKind.escrow => 2,
+      };
+
   static CommerceLinkKind fromHost(String host) => switch (host) {
         'pay' => CommerceLinkKind.pay,
         'escrow' => CommerceLinkKind.escrow,
@@ -54,58 +72,145 @@ enum CommerceLinkKind {
       };
 }
 
-/// A parsed, canonical `mastercoin://pay?...` / `mastercoin://escrow?...` link.
+/// Proposed escrow terms advertised inside a `mastercoin://escrow?...` link.
 ///
-/// Amounts are atomic units. [refHex] is an optional lowercase-hex reference
-/// (e.g. an invoice or receipt hash fragment); [endpoint] is an optional
-/// merchant `.onion:port` contact endpoint. [arbiter] / [feeBps] are only
-/// meaningful for [CommerceLinkKind.escrow] links.
+/// Mirrors `AdvertisedEscrowTerms` in `commerce_link.rs`: these are proposed
+/// terms signed by the seller and do not by themselves lock funds or create
+/// an enforceable refund path until the buyer constructs & funds an escrow.
+class AdvertisedEscrowTerms {
+  const AdvertisedEscrowTerms({
+    required this.arbiterPubkeyHex,
+    required this.timeoutBlocks,
+    required this.arbiterFeeBps,
+  });
+
+  /// 33-byte compressed secp256k1 public key (66 lowercase hex chars).
+  final String arbiterPubkeyHex;
+
+  /// Refund/dispute timeout in Bitcoin blocks (`6..=100800`).
+  final int timeoutBlocks;
+
+  /// Advertised arbiter fee in basis points (`0..=1000`, max 10%).
+  final int arbiterFeeBps;
+
+  @override
+  bool operator ==(Object other) =>
+      other is AdvertisedEscrowTerms &&
+      other.arbiterPubkeyHex == arbiterPubkeyHex &&
+      other.timeoutBlocks == timeoutBlocks &&
+      other.arbiterFeeBps == arbiterFeeBps;
+
+  @override
+  int get hashCode =>
+      Object.hash(arbiterPubkeyHex, timeoutBlocks, arbiterFeeBps);
+
+  @override
+  String toString() =>
+      'AdvertisedEscrowTerms(arb=${arbiterPubkeyHex.substring(0, arbiterPubkeyHex.length < 10 ? arbiterPubkeyHex.length : 10)}..., '
+      'to=$timeoutBlocks, fee=${arbiterFeeBps}bps)';
+}
+
+bool _listEquals(List<String> a, List<String> b) {
+  if (identical(a, b)) return true;
+  if (a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    if (a[i] != b[i]) return false;
+  }
+  return true;
+}
+
+/// A parsed, canonical `mastercoin://pay?...` / `mastercoin://escrow?...` link
+/// with full wire parity to `rust/crates/mastercoin-escrow/src/commerce_link.rs`.
+///
+/// Canonical parameter order:
+/// `pk`, `asset`, `amt`, `net`, `rails`, `exp`, `[onion]`, `[memo]`,
+/// `[arb, to, fee]`, `sig`, `cs`.
 class CommerceLink {
   const CommerceLink({
     required this.kind,
-    required this.to,
+    required this.sellerPubkeyHex,
     required this.asset,
     required this.amountAtomic,
-    this.memo,
-    this.refHex,
-    this.endpoint,
-    this.expiresAtUnix,
-    this.arbiter,
-    this.feeBps,
+    required this.network,
+    required this.acceptedRails,
+    required this.expiresAtUnix,
+    required this.signatureHex,
+    this.privateOnion,
+    this.memoHashHex,
+    this.escrowTerms,
   });
 
   final CommerceLinkKind kind;
-  final String to;
+
+  /// Seller's 33-byte compressed secp256k1 public key (66 lowercase hex).
+  final String sellerPubkeyHex;
+
+  /// Target settlement asset (`BTC`, `MSC`, or `sUSDT`).
   final PayAsset asset;
+
+  /// Exact requested settlement amount in atomic units (`1..=i64::MAX`).
   final BigInt amountAtomic;
-  final String? memo;
-  final String? refHex;
-  final String? endpoint;
-  final int? expiresAtUnix;
-  final String? arbiter;
-  final int? feeBps;
+
+  /// Network domain (`mainnet`, `signet`, `regtest`).
+  final CommerceNetwork network;
+
+  /// Accepted buyer rails (`1..=16` tokens, e.g. `['msc-shielded', 'btc-ln']`).
+  final List<String> acceptedRails;
+
+  /// Unix timestamp after which this link expires (`1..=4102444800`).
+  final int expiresAtUnix;
+
+  /// Optional Tor v3 56-char base32 `.onion:port` endpoint.
+  final String? privateOnion;
+
+  /// Optional 32-byte SHA-256 memo commitment (64 lowercase hex chars).
+  final String? memoHashHex;
+
+  /// Advertised escrow terms, present iff [kind] == [CommerceLinkKind.escrow].
+  final AdvertisedEscrowTerms? escrowTerms;
+
+  /// Strict BIP-66 low-S DER ECDSA signature hex by [sellerPubkeyHex].
+  final String signatureHex;
+
+  bool get isEscrow => kind == CommerceLinkKind.escrow;
+  String? get arbiterPubkeyHex => escrowTerms?.arbiterPubkeyHex;
+  int? get timeoutBlocks => escrowTerms?.timeoutBlocks;
+  int? get arbiterFeeBps => escrowTerms?.arbiterFeeBps;
 
   @override
   bool operator ==(Object other) =>
       other is CommerceLink &&
       other.kind == kind &&
-      other.to == to &&
+      other.sellerPubkeyHex == sellerPubkeyHex &&
       other.asset == asset &&
       other.amountAtomic == amountAtomic &&
-      other.memo == memo &&
-      other.refHex == refHex &&
-      other.endpoint == endpoint &&
+      other.network == network &&
+      _listEquals(other.acceptedRails, acceptedRails) &&
       other.expiresAtUnix == expiresAtUnix &&
-      other.arbiter == arbiter &&
-      other.feeBps == feeBps;
+      other.privateOnion == privateOnion &&
+      other.memoHashHex == memoHashHex &&
+      other.escrowTerms == escrowTerms &&
+      other.signatureHex == signatureHex;
 
   @override
-  int get hashCode => Object.hash(kind, to, asset, amountAtomic, memo, refHex,
-      endpoint, expiresAtUnix, arbiter, feeBps);
+  int get hashCode => Object.hash(
+        kind,
+        sellerPubkeyHex,
+        asset,
+        amountAtomic,
+        network,
+        Object.hashAll(acceptedRails),
+        expiresAtUnix,
+        privateOnion,
+        memoHashHex,
+        escrowTerms,
+        signatureHex,
+      );
 
   @override
   String toString() =>
-      'CommerceLink(${kind.host}, to=$to, ${asset.token}, $amountAtomic)';
+      'CommerceLink(${kind.host}, pk=${sellerPubkeyHex.substring(0, sellerPubkeyHex.length < 10 ? sellerPubkeyHex.length : 10)}..., '
+      '${asset.token}, $amountAtomic, ${network.token})';
 }
 
 /// Trust tier graduated from a merchant's web-of-trust signals.
@@ -127,6 +232,16 @@ class MerchantTrustInput {
 
   /// Whether the merchant carries an MSC badge.
   final bool hasMscBadge;
+
+  @override
+  bool operator ==(Object other) =>
+      other is MerchantTrustInput &&
+      other.wotVouches == wotVouches &&
+      other.verifiedReceipts == verifiedReceipts &&
+      other.hasMscBadge == hasMscBadge;
+
+  @override
+  int get hashCode => Object.hash(wotVouches, verifiedReceipts, hasMscBadge);
 }
 
 /// Result of Trust Strip evaluation: what the buyer sees before paying.
@@ -137,24 +252,30 @@ class TrustStrip {
     required this.protectionFeeBps,
     required this.autoRefundDays,
     required this.isHighTicket,
+    required this.highTicketThresholdAtomic,
+    required this.asset,
     required this.label,
     required this.reasons,
   });
 
   final TrustTier tier;
 
-  /// True when the UI defaults the Buyer Protection toggle on.
+  /// True when escrow / Buyer Protection is recommended for this merchant or
+  /// ticket size.
   final bool buyerProtectionRecommended;
 
-  /// 50 (0.5%) when protection is recommended, else 0.
+  /// Advertised (or typical recommended) fee in basis points when protection
+  /// applies, else 0.
   final int protectionFeeBps;
 
-  /// 7 when protection applies, else 0.
+  /// Approximate refund horizon in days when protection applies, else 0.
   final int autoRefundDays;
 
   final bool isHighTicket;
+  final BigInt highTicketThresholdAtomic;
+  final PayAsset asset;
 
-  /// `Pay Direct · 0%` or `Add Buyer Protection +0.5% · 7d auto-refund`.
+  /// Human-readable recommendation summary.
   final String label;
 
   /// Deterministic, human-readable reasons (stable order) for the verdict.
@@ -199,41 +320,93 @@ class SplitPayout {
   String toString() => 'SplitPayout($recipient, $amountAtomic)';
 }
 
+/// Exact rational exchange rate for cross-asset settlement (`BigInt` only).
+///
+/// Converts a settlement total in [settlementAsset] to the funding amount
+/// required in [payAsset] via ceiling integer division:
+/// `payAtomic = ceil(settlementAtomic * numerator / denominator)`.
+class SwapRateQuote {
+  const SwapRateQuote({
+    required this.settlementAsset,
+    required this.payAsset,
+    required this.numerator,
+    required this.denominator,
+  });
+
+  final PayAsset settlementAsset;
+  final PayAsset payAsset;
+  final BigInt numerator;
+  final BigInt denominator;
+
+  @override
+  bool operator ==(Object other) =>
+      other is SwapRateQuote &&
+      other.settlementAsset == settlementAsset &&
+      other.payAsset == payAsset &&
+      other.numerator == numerator &&
+      other.denominator == denominator;
+
+  @override
+  int get hashCode =>
+      Object.hash(settlementAsset, payAsset, numerator, denominator);
+
+  @override
+  String toString() =>
+      'SwapRateQuote(${settlementAsset.token}->${payAsset.token}: $numerator/$denominator)';
+}
+
 /// Buyer-facing checkout state: what to pay, from which balance, with which
-/// protections switched on.
+/// protections switched on, and an explicit [swapQuote] whenever
+/// `payWith != link.asset`.
 class CheckoutDraft {
   const CheckoutDraft({
     required this.link,
     required this.payWith,
     this.buyerProtection = false,
     this.undoWindow = false,
+    this.swapQuote,
   });
 
   final CommerceLink link;
 
-  /// Balance the buyer pays from; may differ from the settlement asset.
+  /// Asset the buyer pays from. When different from [link.asset], [swapQuote]
+  /// is required so cross-asset units are never conflated 1:1.
   final PayAsset payWith;
 
+  /// Must be `true` for [CommerceLinkKind.escrow] and `false` for
+  /// [CommerceLinkKind.pay] (direct-pay links carry no arbiter/escrow terms).
   final bool buyerProtection;
   final bool undoWindow;
+  final SwapRateQuote? swapQuote;
 }
 
 /// Computed checkout totals. [gasBtcAtomic] is always zero: the BTC gas is
 /// sponsored, which the UI shows as a `0 BTC` indicator.
 class CheckoutQuote {
   const CheckoutQuote({
+    required this.settlementAsset,
     required this.settlementAmountAtomic,
     required this.protectionFeeAtomic,
-    required this.totalAtomic,
+    required this.protectionFeeBps,
+    required this.settlementTotalAtomic,
     required this.payWith,
+    required this.payTotalAtomic,
     required this.buyerProtection,
+    this.swapQuote,
   });
 
+  final PayAsset settlementAsset;
   final BigInt settlementAmountAtomic;
   final BigInt protectionFeeAtomic;
-  final BigInt totalAtomic;
+  final int protectionFeeBps;
+  final BigInt settlementTotalAtomic;
   final PayAsset payWith;
+  final BigInt payTotalAtomic;
   final bool buyerProtection;
+  final SwapRateQuote? swapQuote;
+
+  /// Total amount debited from the buyer in [payWith] atomic units.
+  BigInt get totalAtomic => payTotalAtomic;
 
   BigInt get gasBtcAtomic => BigInt.zero;
   bool get gasSponsored => true;
@@ -244,7 +417,10 @@ class CheckoutQuote {
 enum UndoHoldState { held, finalized, undone }
 
 /// Direction of a held transfer from the local user's point of view.
-enum UndoDirection { incoming, outgoing }
+///
+/// Named [UndoHoldDirection] so it never collides with Flutter's
+/// `package:flutter/services.dart` `UndoDirection`.
+enum UndoHoldDirection { incoming, outgoing }
 
 /// An unfinalized hold. While [UndoHoldState.held], funds are never
 /// spendable; the UI labels the hold `Pending · Final in 45 min` (with the
@@ -258,7 +434,7 @@ class UndoHold {
     this.window = const Duration(minutes: 45),
   });
 
-  final UndoDirection direction;
+  final UndoHoldDirection direction;
   final BigInt amountAtomic;
   final DateTime startedAt;
   final UndoHoldState state;
