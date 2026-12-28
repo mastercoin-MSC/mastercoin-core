@@ -20,6 +20,7 @@ pub mod multisig;
 pub mod privacy;
 pub mod receipt_merkle;
 pub mod reputation;
+pub mod subscriptions;
 pub mod wot;
 pub mod wot_mirror;
 pub mod wot_pq;
@@ -71,6 +72,21 @@ pub use receipt_merkle::{
     MAX_WITNESS_KEY_ID_BYTES, MAX_WITNESS_PREFIX_ENTRIES,
 };
 pub use reputation::{AgentCard, ReceiptOutcome, TradeReceipt};
+pub use subscriptions::{
+    build_milestone_agent_fee_draft, build_milestone_tranche_draft,
+    build_remaining_milestone_refund_draft, carrier_oracle_attest_delivery,
+    carrier_oracle_outcome_challenge, carrier_oracle_outcome_point, decrypt_escrow_adaptor_input,
+    extract_escrow_adaptor_secret, sign_escrow_adaptor_input, validate_class_c_recipient_address,
+    verify_cancellation_receipt, verify_escrow_adaptor_input, AuthorizedSubscriptionPayment,
+    DoorstepDeliveryPair, MilestoneEscrowSchedule, MilestoneReleaseTrigger, MilestoneTrancheSpec,
+    RecurringInvoiceRequest, SubscriptionBook, SubscriptionCancellationReceipt,
+    SubscriptionMandate, SubscriptionStatus, TrackedSubscription, DOORSTEP_QR_DOMAIN,
+    MAX_DOORSTEP_QR_URI_LEN, MAX_MILESTONE_LABEL_LEN, MAX_MILESTONE_TRANCHES,
+    MAX_SETTLED_PERIODS_PER_SUBSCRIPTION, MAX_SUBSCRIPTION_LABEL_LEN,
+    MAX_SUBSCRIPTION_PERIOD_SECONDS, MAX_TRACKED_SUBSCRIPTIONS, MIN_SUBSCRIPTION_PERIOD_SECONDS,
+    RECURRING_INVOICE_DOMAIN, RECURRING_INVOICE_VERSION, SUBSCRIPTION_CANCEL_DOMAIN,
+    SUBSCRIPTION_CANCEL_VERSION, SUBSCRIPTION_MANDATE_DOMAIN, SUBSCRIPTION_MANDATE_VERSION,
+};
 pub use wot::{
     blind_review_token_digest, AnonymousReview, AttestationKind, BlindReviewToken,
     BlindedTradeProof, IdentityCard, TrustEvaluation, TrustVerdict, WotAttestation, WotGraph,
