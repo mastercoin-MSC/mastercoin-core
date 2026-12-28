@@ -1500,7 +1500,7 @@ fn freebay_cli_three_axis_privacy_dial_sealed_listing_stealth_relay_and_standing
         circle_listing_file.to_str().unwrap(),
     ]);
     assert!(
-        cleartext_leak_err.contains("non-public listing visibility"),
+        cleartext_leak_err.contains("ListingVisibility::Public"),
         "got: {cleartext_leak_err}"
     );
 
@@ -1913,15 +1913,16 @@ fn freebay_cli_three_axis_privacy_dial_sealed_listing_stealth_relay_and_standing
     fs::write(
         &merkle_bundle_file,
         format!(
-            "{{\"trusted_manifest\":{},\"selective_merkle_proofs\":[{}]}}",
-            serialize_trust_manifest_json(&manifest),
+            "{{\"selective_merkle_proofs\":[{}]}}",
             serialize_selective_receipt_proof_json(&sel_proof)
         ),
     )
     .unwrap();
+    let pinned_manifest_file = dir.0.join("buyer_pinned_manifest.json");
+    fs::write(&pinned_manifest_file, serialize_trust_manifest_json(&manifest)).unwrap();
 
     let st_curated_file = dir.0.join("standing_curated.json");
-    run_ok(&[
+    let st_curated_json = run_ok(&[
         "standing-create",
         "--wif-file",
         seller_wif_file.to_str().unwrap(),
@@ -1938,6 +1939,53 @@ fn freebay_cli_three_axis_privacy_dial_sealed_listing_stealth_relay_and_standing
         "--out",
         st_curated_file.to_str().unwrap(),
     ]);
+    assert!(
+        !st_curated_json.contains("trusted_manifest"),
+        "passport JSON MUST NEVER embed a self-supplied trusted_manifest"
+    );
+
+    // Omitting `--trust-manifest` when `selective_merkle_proofs` is non-empty MUST fail closed!
+    let no_manifest_err = run_err(&[
+        "standing-verify",
+        "--file",
+        st_curated_file.to_str().unwrap(),
+        "--wot-store",
+        wot_file.to_str().unwrap(),
+        "--timestamp",
+        &eval_now_s,
+    ]);
+    assert!(
+        no_manifest_err.contains("OrderedTrustManifest"),
+        "got: {no_manifest_err}"
+    );
+
+    // Wrong / unpinned buyer manifest MUST fail closed!
+    let wrong_witness_kg = run_ok(&["keygen", "--network", "regtest"]);
+    let wrong_witness_sk =
+        SecretKey::from_wif(&json_str_field(&wrong_witness_kg, "wif")).unwrap();
+    let wrong_manifest = OrderedTrustManifest::new(WitnessKeyGeneration {
+        key_id: "other-witness".to_string(),
+        generation: 1,
+        pubkey: wrong_witness_sk.compressed_pubkey(),
+    })
+    .unwrap();
+    let wrong_manifest_file = dir.0.join("wrong_manifest.json");
+    fs::write(&wrong_manifest_file, serialize_trust_manifest_json(&wrong_manifest)).unwrap();
+    let wrong_manifest_err = run_err(&[
+        "standing-verify",
+        "--file",
+        st_curated_file.to_str().unwrap(),
+        "--wot-store",
+        wot_file.to_str().unwrap(),
+        "--trust-manifest",
+        wrong_manifest_file.to_str().unwrap(),
+        "--timestamp",
+        &eval_now_s,
+    ]);
+    assert!(
+        wrong_manifest_err.contains("failed offline verification"),
+        "got: {wrong_manifest_err}"
+    );
 
     let replay_wal = dir.0.join("review_replay.wal");
     let ver_curated = run_ok(&[
@@ -1946,6 +1994,8 @@ fn freebay_cli_three_axis_privacy_dial_sealed_listing_stealth_relay_and_standing
         st_curated_file.to_str().unwrap(),
         "--wot-store",
         wot_file.to_str().unwrap(),
+        "--trust-manifest",
+        pinned_manifest_file.to_str().unwrap(),
         "--replay-store",
         replay_wal.to_str().unwrap(),
         "--timestamp",
@@ -1962,6 +2012,8 @@ fn freebay_cli_three_axis_privacy_dial_sealed_listing_stealth_relay_and_standing
         st_curated_file.to_str().unwrap(),
         "--wot-store",
         wot_file.to_str().unwrap(),
+        "--trust-manifest",
+        pinned_manifest_file.to_str().unwrap(),
         "--replay-store",
         replay_wal.to_str().unwrap(),
         "--timestamp",

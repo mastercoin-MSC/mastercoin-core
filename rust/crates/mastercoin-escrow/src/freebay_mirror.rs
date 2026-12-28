@@ -796,10 +796,19 @@ impl FreebayFeedArtifact {
     }
 
     /// Re-verify the cryptographic signature / `DCAN` proof / `FBP1` or `MSCM1` wire invariants
-    /// on this artifact.
+    /// on this artifact. Cleartext `FreebayFeedArtifact::Listing` MUST carry
+    /// [`ListingVisibility::Public`] so non-public listings can never leak onto or from a mirror feed.
     pub fn verify(&self) -> Result<(), String> {
         match self {
-            Self::Listing(l) => l.verify_signature_only(),
+            Self::Listing(l) => {
+                if l.visibility != ListingVisibility::Public {
+                    return Err(format!(
+                        "cleartext FreebayFeedArtifact::Listing requires ListingVisibility::Public, got '{}'",
+                        l.visibility.as_str()
+                    ));
+                }
+                l.verify_signature_only()
+            }
             Self::StateUpdate(u) => u.verify(),
             Self::Bid(b) => b.verify_signature_only(),
             Self::Acceptance(a) => a.verify_signature_only(),
@@ -1015,6 +1024,12 @@ fn serialize_opt_property_vault_json(opt: &Option<FreebayPropertyVaultBinding>) 
         }
         None => "null".to_string(),
     }
+}
+
+/// Serialize any verified [`SignedFreebayListing`] (regardless of [`ListingVisibility`]) to
+/// canonical JSON for local storage, `FBP1` circle sealing, or `MSCM1` stealth quote delivery.
+pub fn serialize_signed_listing_json(l: &SignedFreebayListing) -> String {
+    serialize_listing_json(l)
 }
 
 fn serialize_listing_json(l: &SignedFreebayListing) -> String {
@@ -1361,229 +1376,248 @@ fn parse_property_vault_fields(
     FreebayPropertyVaultBinding::new(asset_vault_id, dcan_anchor_bytes, l1_anchor_txid)
 }
 
+fn parse_signed_listing_fields(
+    fields: &[(String, JsonVal)],
+) -> Result<SignedFreebayListing, String> {
+    if let Some(kind) = field_unique_str(fields, "artifact_kind")? {
+        if kind != "listing" {
+            return Err(format!("expected artifact_kind 'listing', got '{kind}'"));
+        }
+    }
+    let version_u64 = field_unique_u64(fields, "version")?.ok_or("missing 'version'")?;
+    let version =
+        u8::try_from(version_u64).map_err(|_| "'version' exceeds u8::MAX".to_string())?;
+    if version != FREEBAY_VERSION_V1 {
+        return Err(format!("unsupported listing version {version}"));
+    }
+    let listing_id = parse_hex_32(
+        field_unique_str(fields, "listing_id")?.ok_or("missing 'listing_id'")?,
+        "listing_id",
+    )?;
+    let seller_pubkey = parse_pubkey_hex(
+        field_unique_str(fields, "seller_pubkey")?.ok_or("missing 'seller_pubkey'")?,
+        "seller_pubkey",
+    )?;
+    let network =
+        parse_network_str(field_unique_str(fields, "network")?.ok_or("missing 'network'")?)?;
+    let seller_receive_address = parse_address_for_network(
+        field_unique_str(fields, "seller_receive_address")?
+            .ok_or("missing 'seller_receive_address'")?,
+        network,
+    )?;
+    let title = field_unique_str(fields, "title")?
+        .ok_or("missing 'title'")?
+        .to_string();
+    let category =
+        parse_category_str(field_unique_str(fields, "category")?.ok_or("missing 'category'")?)?;
+    let condition = parse_condition_str(
+        field_unique_str(fields, "condition")?.ok_or("missing 'condition'")?,
+    )?;
+    let summary = field_unique_str(fields, "summary")?
+        .ok_or("missing 'summary'")?
+        .to_string();
+
+    let media_arr =
+        field_unique_array(fields, "media_sha256s")?.ok_or("missing 'media_sha256s'")?;
+    if media_arr.len() > MAX_LISTING_MEDIA_HASHES {
+        return Err("media_sha256s exceeds MAX_LISTING_MEDIA_HASHES".to_string());
+    }
+    let mut media_sha256s = Vec::with_capacity(media_arr.len());
+    for item in media_arr {
+        let JsonVal::Str(s) = item else {
+            return Err("media_sha256s item must be hex string".to_string());
+        };
+        media_sha256s.push(parse_hex_32(s, "media_sha256")?);
+    }
+
+    let settle_asset = field_unique_str(fields, "settle_asset")?
+        .ok_or("missing 'settle_asset'")?
+        .to_string();
+    let property_id = req_u32_field(fields, "property_id")?;
+
+    let rails_arr =
+        field_unique_array(fields, "accepted_rails")?.ok_or("missing 'accepted_rails'")?;
+    if rails_arr.is_empty() || rails_arr.len() > MAX_ACCEPTED_RAILS {
+        return Err("accepted_rails count out of bounds".to_string());
+    }
+    let mut accepted_rails = Vec::with_capacity(rails_arr.len());
+    for item in rails_arr {
+        let JsonVal::Str(s) = item else {
+            return Err("accepted_rails item must be string".to_string());
+        };
+        accepted_rails.push(s.clone());
+    }
+
+    let ships_from_region =
+        field_unique_nullable_str(fields, "ships_from_region")?.map(str::to_string);
+    let private_onion = field_unique_nullable_str(fields, "private_onion")?.map(str::to_string);
+
+    let mode = field_unique_str(fields, "listing_mode")?.ok_or("missing 'listing_mode'")?;
+    let listing_kind = match mode {
+        "buy_it_now" => {
+            let price_atomic =
+                field_unique_u64(fields, "price_atomic")?.ok_or("missing 'price_atomic'")?;
+            let quantity_available = req_u32_field(fields, "quantity_available")?;
+            let optional_arbiter = match field_unique_object(fields, "optional_arbiter")? {
+                Some(obj) => Some(parse_arbiter_fields(obj)?),
+                None => None,
+            };
+            let allow_best_offer = field_unique_bool(fields, "allow_best_offer")?
+                .ok_or("missing 'allow_best_offer'")?;
+            FreebayListingKind::BuyItNow {
+                price_atomic,
+                quantity_available,
+                optional_arbiter,
+                allow_best_offer,
+            }
+        }
+        "atomic_digital_download" => {
+            let price_atomic =
+                field_unique_u64(fields, "price_atomic")?.ok_or("missing 'price_atomic'")?;
+            let adaptor_point_t = parse_pubkey_hex(
+                field_unique_str(fields, "adaptor_point_t")?.ok_or("missing 'adaptor_point_t'")?,
+                "adaptor_point_t",
+            )?;
+            let ciphertext_sha256 = parse_hex_32(
+                field_unique_str(fields, "ciphertext_sha256")?
+                    .ok_or("missing 'ciphertext_sha256'")?,
+                "ciphertext_sha256",
+            )?;
+            let plaintext_sha256 = parse_hex_32(
+                field_unique_str(fields, "plaintext_sha256")?
+                    .ok_or("missing 'plaintext_sha256'")?,
+                "plaintext_sha256",
+            )?;
+            FreebayListingKind::AtomicDigitalDownload {
+                price_atomic,
+                adaptor_point_t,
+                ciphertext_sha256,
+                plaintext_sha256,
+            }
+        }
+        "milestone_custom_service" => {
+            let total_price_atomic = field_unique_u64(fields, "total_price_atomic")?
+                .ok_or("missing 'total_price_atomic'")?;
+            let shares_arr = field_unique_array(fields, "tranche_shares_bps")?
+                .ok_or("missing 'tranche_shares_bps'")?;
+            if shares_arr.is_empty() || shares_arr.len() > MAX_MILESTONE_TRANCHES {
+                return Err("tranche_shares_bps count out of bounds".to_string());
+            }
+            let mut tranche_shares_bps = Vec::with_capacity(shares_arr.len());
+            for item in shares_arr {
+                let JsonVal::Num(raw) = item else {
+                    return Err("tranche_shares_bps item must be integer".to_string());
+                };
+                if !raw.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err("tranche_shares_bps item must be unsigned".to_string());
+                }
+                let val = raw
+                    .parse::<u16>()
+                    .map_err(|_| "tranche_shares_bps u16 overflow".to_string())?;
+                tranche_shares_bps.push(val);
+            }
+            let arb_obj =
+                field_unique_object(fields, "arbiter")?.ok_or("missing 'arbiter' object")?;
+            let arbiter = parse_arbiter_fields(arb_obj)?;
+            FreebayListingKind::MilestoneCustomService {
+                total_price_atomic,
+                tranche_shares_bps,
+                arbiter,
+            }
+        }
+        "english_auction" => {
+            let starting_bid_atomic = field_unique_u64(fields, "starting_bid_atomic")?
+                .ok_or("missing 'starting_bid_atomic'")?;
+            let reserve_atomic = field_unique_nullable_u64(fields, "reserve_atomic")?;
+            let buy_it_now_atomic = field_unique_nullable_u64(fields, "buy_it_now_atomic")?;
+            let min_increment_bps = req_u16_field(fields, "min_increment_bps")?;
+            let ends_at_unix =
+                field_unique_u64(fields, "ends_at_unix")?.ok_or("missing 'ends_at_unix'")?;
+            let anti_snipe_window_secs = req_u32_field(fields, "anti_snipe_window_secs")?;
+            let anti_snipe_extend_secs = req_u32_field(fields, "anti_snipe_extend_secs")?;
+            let optional_arbiter = match field_unique_object(fields, "optional_arbiter")? {
+                Some(obj) => Some(parse_arbiter_fields(obj)?),
+                None => None,
+            };
+            FreebayListingKind::EnglishAuction {
+                starting_bid_atomic,
+                reserve_atomic,
+                buy_it_now_atomic,
+                min_increment_bps,
+                ends_at_unix,
+                anti_snipe_window_secs,
+                anti_snipe_extend_secs,
+                optional_arbiter,
+            }
+        }
+        other => return Err(format!("unsupported listing_mode '{other}'")),
+    };
+
+    let created_at_unix =
+        field_unique_u64(fields, "created_at_unix")?.ok_or("missing 'created_at_unix'")?;
+    let expires_at_unix =
+        field_unique_u64(fields, "expires_at_unix")?.ok_or("missing 'expires_at_unix'")?;
+    let property_vault = match field_unique_object(fields, "property_vault")? {
+        Some(obj) => Some(parse_property_vault_fields(obj)?),
+        None => None,
+    };
+    let visibility = match field_unique_str(fields, "visibility")? {
+        Some(v) => ListingVisibility::parse(v)?,
+        None => ListingVisibility::Public,
+    };
+    let signature = parse_der_sig_hex(
+        field_unique_str(fields, "signature")?.ok_or("missing 'signature'")?,
+        "signature",
+    )?;
+
+    Ok(SignedFreebayListing {
+        version,
+        listing_id,
+        seller_pubkey,
+        seller_receive_address,
+        network,
+        title,
+        category,
+        condition,
+        summary,
+        media_sha256s,
+        settle_asset,
+        property_id,
+        accepted_rails,
+        ships_from_region,
+        private_onion,
+        kind: listing_kind,
+        created_at_unix,
+        expires_at_unix,
+        property_vault,
+        visibility,
+        signature,
+    })
+}
+
+/// Parse and verify the ECDSA signature of a [`SignedFreebayListing`] JSON object across any
+/// [`ListingVisibility`] (`Public`, `TrustedCircle`, or `DirectSubaddressOnly`) for local CLI
+/// files, `FBP1` circle unsealing, or `MSCM1` private quote verification.
+pub fn parse_signed_listing_json(json: &str) -> Result<SignedFreebayListing, String> {
+    if json.len() > MAX_FREEBAY_ARTIFACT_JSON_BYTES {
+        return Err(format!(
+            "SignedFreebayListing JSON ({} bytes) exceeds MAX_FREEBAY_ARTIFACT_JSON_BYTES ({MAX_FREEBAY_ARTIFACT_JSON_BYTES})",
+            json.len()
+        ));
+    }
+    let fields = parse_json_root_object(json)?;
+    let listing = parse_signed_listing_fields(&fields)?;
+    listing.verify_signature_only()?;
+    Ok(listing)
+}
+
 fn parse_and_verify_freebay_artifact_fields(
     fields: &[(String, JsonVal)],
 ) -> Result<FreebayFeedArtifact, String> {
     let kind = field_unique_str(fields, "artifact_kind")?
         .ok_or_else(|| "missing 'artifact_kind'".to_string())?;
     let artifact = match kind {
-        "listing" => {
-            let version_u64 = field_unique_u64(fields, "version")?.ok_or("missing 'version'")?;
-            let version =
-                u8::try_from(version_u64).map_err(|_| "'version' exceeds u8::MAX".to_string())?;
-            if version != FREEBAY_VERSION_V1 {
-                return Err(format!("unsupported listing version {version}"));
-            }
-            let listing_id = parse_hex_32(
-                field_unique_str(fields, "listing_id")?.ok_or("missing 'listing_id'")?,
-                "listing_id",
-            )?;
-            let seller_pubkey = parse_pubkey_hex(
-                field_unique_str(fields, "seller_pubkey")?.ok_or("missing 'seller_pubkey'")?,
-                "seller_pubkey",
-            )?;
-            let network = parse_network_str(
-                field_unique_str(fields, "network")?.ok_or("missing 'network'")?,
-            )?;
-            let seller_receive_address = parse_address_for_network(
-                field_unique_str(fields, "seller_receive_address")?
-                    .ok_or("missing 'seller_receive_address'")?,
-                network,
-            )?;
-            let title = field_unique_str(fields, "title")?
-                .ok_or("missing 'title'")?
-                .to_string();
-            let category = parse_category_str(
-                field_unique_str(fields, "category")?.ok_or("missing 'category'")?,
-            )?;
-            let condition = parse_condition_str(
-                field_unique_str(fields, "condition")?.ok_or("missing 'condition'")?,
-            )?;
-            let summary = field_unique_str(fields, "summary")?
-                .ok_or("missing 'summary'")?
-                .to_string();
-
-            let media_arr =
-                field_unique_array(fields, "media_sha256s")?.ok_or("missing 'media_sha256s'")?;
-            if media_arr.len() > MAX_LISTING_MEDIA_HASHES {
-                return Err("media_sha256s exceeds MAX_LISTING_MEDIA_HASHES".to_string());
-            }
-            let mut media_sha256s = Vec::with_capacity(media_arr.len());
-            for item in media_arr {
-                let JsonVal::Str(s) = item else {
-                    return Err("media_sha256s item must be hex string".to_string());
-                };
-                media_sha256s.push(parse_hex_32(s, "media_sha256")?);
-            }
-
-            let settle_asset = field_unique_str(fields, "settle_asset")?
-                .ok_or("missing 'settle_asset'")?
-                .to_string();
-            let property_id = req_u32_field(fields, "property_id")?;
-
-            let rails_arr =
-                field_unique_array(fields, "accepted_rails")?.ok_or("missing 'accepted_rails'")?;
-            if rails_arr.is_empty() || rails_arr.len() > MAX_ACCEPTED_RAILS {
-                return Err("accepted_rails count out of bounds".to_string());
-            }
-            let mut accepted_rails = Vec::with_capacity(rails_arr.len());
-            for item in rails_arr {
-                let JsonVal::Str(s) = item else {
-                    return Err("accepted_rails item must be string".to_string());
-                };
-                accepted_rails.push(s.clone());
-            }
-
-            let ships_from_region =
-                field_unique_nullable_str(fields, "ships_from_region")?.map(str::to_string);
-            let private_onion =
-                field_unique_nullable_str(fields, "private_onion")?.map(str::to_string);
-
-            let mode =
-                field_unique_str(fields, "listing_mode")?.ok_or("missing 'listing_mode'")?;
-            let listing_kind = match mode {
-                "buy_it_now" => {
-                    let price_atomic =
-                        field_unique_u64(fields, "price_atomic")?.ok_or("missing 'price_atomic'")?;
-                    let quantity_available = req_u32_field(fields, "quantity_available")?;
-                    let optional_arbiter = match field_unique_object(fields, "optional_arbiter")? {
-                        Some(obj) => Some(parse_arbiter_fields(obj)?),
-                        None => None,
-                    };
-                    let allow_best_offer = field_unique_bool(fields, "allow_best_offer")?
-                        .ok_or("missing 'allow_best_offer'")?;
-                    FreebayListingKind::BuyItNow {
-                        price_atomic,
-                        quantity_available,
-                        optional_arbiter,
-                        allow_best_offer,
-                    }
-                }
-                "atomic_digital_download" => {
-                    let price_atomic =
-                        field_unique_u64(fields, "price_atomic")?.ok_or("missing 'price_atomic'")?;
-                    let adaptor_point_t = parse_pubkey_hex(
-                        field_unique_str(fields, "adaptor_point_t")?
-                            .ok_or("missing 'adaptor_point_t'")?,
-                        "adaptor_point_t",
-                    )?;
-                    let ciphertext_sha256 = parse_hex_32(
-                        field_unique_str(fields, "ciphertext_sha256")?
-                            .ok_or("missing 'ciphertext_sha256'")?,
-                        "ciphertext_sha256",
-                    )?;
-                    let plaintext_sha256 = parse_hex_32(
-                        field_unique_str(fields, "plaintext_sha256")?
-                            .ok_or("missing 'plaintext_sha256'")?,
-                        "plaintext_sha256",
-                    )?;
-                    FreebayListingKind::AtomicDigitalDownload {
-                        price_atomic,
-                        adaptor_point_t,
-                        ciphertext_sha256,
-                        plaintext_sha256,
-                    }
-                }
-                "milestone_custom_service" => {
-                    let total_price_atomic = field_unique_u64(fields, "total_price_atomic")?
-                        .ok_or("missing 'total_price_atomic'")?;
-                    let shares_arr = field_unique_array(fields, "tranche_shares_bps")?
-                        .ok_or("missing 'tranche_shares_bps'")?;
-                    if shares_arr.is_empty() || shares_arr.len() > MAX_MILESTONE_TRANCHES {
-                        return Err("tranche_shares_bps count out of bounds".to_string());
-                    }
-                    let mut tranche_shares_bps = Vec::with_capacity(shares_arr.len());
-                    for item in shares_arr {
-                        let JsonVal::Num(raw) = item else {
-                            return Err("tranche_shares_bps item must be integer".to_string());
-                        };
-                        if !raw.bytes().all(|b| b.is_ascii_digit()) {
-                            return Err("tranche_shares_bps item must be unsigned".to_string());
-                        }
-                        let val = raw
-                            .parse::<u16>()
-                            .map_err(|_| "tranche_shares_bps u16 overflow".to_string())?;
-                        tranche_shares_bps.push(val);
-                    }
-                    let arb_obj = field_unique_object(fields, "arbiter")?
-                        .ok_or("missing 'arbiter' object")?;
-                    let arbiter = parse_arbiter_fields(arb_obj)?;
-                    FreebayListingKind::MilestoneCustomService {
-                        total_price_atomic,
-                        tranche_shares_bps,
-                        arbiter,
-                    }
-                }
-                "english_auction" => {
-                    let starting_bid_atomic = field_unique_u64(fields, "starting_bid_atomic")?
-                        .ok_or("missing 'starting_bid_atomic'")?;
-                    let reserve_atomic = field_unique_nullable_u64(fields, "reserve_atomic")?;
-                    let buy_it_now_atomic =
-                        field_unique_nullable_u64(fields, "buy_it_now_atomic")?;
-                    let min_increment_bps = req_u16_field(fields, "min_increment_bps")?;
-                    let ends_at_unix = field_unique_u64(fields, "ends_at_unix")?
-                        .ok_or("missing 'ends_at_unix'")?;
-                    let anti_snipe_window_secs = req_u32_field(fields, "anti_snipe_window_secs")?;
-                    let anti_snipe_extend_secs = req_u32_field(fields, "anti_snipe_extend_secs")?;
-                    let optional_arbiter = match field_unique_object(fields, "optional_arbiter")? {
-                        Some(obj) => Some(parse_arbiter_fields(obj)?),
-                        None => None,
-                    };
-                    FreebayListingKind::EnglishAuction {
-                        starting_bid_atomic,
-                        reserve_atomic,
-                        buy_it_now_atomic,
-                        min_increment_bps,
-                        ends_at_unix,
-                        anti_snipe_window_secs,
-                        anti_snipe_extend_secs,
-                        optional_arbiter,
-                    }
-                }
-                other => return Err(format!("unsupported listing_mode '{other}'")),
-            };
-
-            let created_at_unix = field_unique_u64(fields, "created_at_unix")?
-                .ok_or("missing 'created_at_unix'")?;
-            let expires_at_unix = field_unique_u64(fields, "expires_at_unix")?
-                .ok_or("missing 'expires_at_unix'")?;
-            let property_vault = match field_unique_object(fields, "property_vault")? {
-                Some(obj) => Some(parse_property_vault_fields(obj)?),
-                None => None,
-            };
-            let visibility = match field_unique_str(fields, "visibility")? {
-                Some(v) => ListingVisibility::parse(v)?,
-                None => ListingVisibility::Public,
-            };
-            let signature = parse_der_sig_hex(
-                field_unique_str(fields, "signature")?.ok_or("missing 'signature'")?,
-                "signature",
-            )?;
-
-            FreebayFeedArtifact::Listing(SignedFreebayListing {
-                version,
-                listing_id,
-                seller_pubkey,
-                seller_receive_address,
-                network,
-                title,
-                category,
-                condition,
-                summary,
-                media_sha256s,
-                settle_asset,
-                property_id,
-                accepted_rails,
-                ships_from_region,
-                private_onion,
-                kind: listing_kind,
-                created_at_unix,
-                expires_at_unix,
-                property_vault,
-                visibility,
-                signature,
-            })
-        }
+        "listing" => FreebayFeedArtifact::Listing(parse_signed_listing_fields(fields)?),
         "state_update" => {
             let seq = field_unique_u64(fields, "seq")?.ok_or("missing 'seq'")?;
             let listing_id = parse_hex_32(
@@ -1936,6 +1970,7 @@ impl MirrorEntryRetention {
 
 #[derive(Debug, Clone)]
 struct MirrorStoredEntry {
+    seq: u64,
     canonical: String,
     digest: [u8; 32],
     retention: MirrorEntryRetention,
@@ -1944,10 +1979,18 @@ struct MirrorStoredEntry {
 #[derive(Debug, Clone, Default)]
 struct FreebayMirrorState {
     entries: Vec<MirrorStoredEntry>,
+    next_seq: u64,
     total_payload_bytes: usize,
 }
 
 impl FreebayMirrorState {
+    fn signed_item_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| matches!(e.retention, MirrorEntryRetention::Signed { .. }))
+            .count()
+    }
+
     fn sealed_listing_count(&self) -> usize {
         self.entries
             .iter()
@@ -1962,9 +2005,28 @@ impl FreebayMirrorState {
             .count()
     }
 
-    fn from_entries_recomputed(entries: Vec<MirrorStoredEntry>) -> Result<Self, (u16, String)> {
+    fn from_entries_recomputed(
+        entries: Vec<MirrorStoredEntry>,
+        next_seq: u64,
+    ) -> Result<Self, (u16, String)> {
         let mut total_payload_bytes = 0usize;
+        let mut prev_seq: Option<u64> = None;
         for (idx, e) in entries.iter().enumerate() {
+            if let Some(p) = prev_seq {
+                if e.seq <= p {
+                    return Err((
+                        500,
+                        "mirror entries must maintain strictly ascending monotonic seq".to_string(),
+                    ));
+                }
+            }
+            if e.seq >= next_seq {
+                return Err((
+                    500,
+                    "mirror entry seq must be strictly less than next_seq".to_string(),
+                ));
+            }
+            prev_seq = Some(e.seq);
             let added = e.canonical.len() + usize::from(idx > 0);
             total_payload_bytes = total_payload_bytes.saturating_add(added);
         }
@@ -1973,6 +2035,7 @@ impl FreebayMirrorState {
         }
         Ok(Self {
             entries,
+            next_seq,
             total_payload_bytes,
         })
     }
@@ -1981,7 +2044,7 @@ impl FreebayMirrorState {
         &self,
         artifact: &FreebayFeedArtifact,
         prune_now_unix: Option<u64>,
-    ) -> Result<Self, (u16, String)> {
+    ) -> Result<(Self, u64), (u16, String)> {
         let canonical = artifact.to_json();
         if canonical.len() > MAX_FREEBAY_ARTIFACT_JSON_BYTES {
             return Err((
@@ -2011,11 +2074,11 @@ impl FreebayMirrorState {
 
         match retention {
             MirrorEntryRetention::Signed { signer } => {
-                let count = kept
+                let signer_cnt = kept
                     .iter()
                     .filter(|e| e.retention == MirrorEntryRetention::Signed { signer })
                     .count();
-                if count >= MAX_FREEBAY_ITEMS_PER_SIGNER {
+                if signer_cnt >= MAX_FREEBAY_ITEMS_PER_SIGNER {
                     return Err((
                         429,
                         format!(
@@ -2023,7 +2086,11 @@ impl FreebayMirrorState {
                         ),
                     ));
                 }
-                if kept.len() >= MAX_FREEBAY_FEED_ITEMS {
+                let signed_total = kept
+                    .iter()
+                    .filter(|e| matches!(e.retention, MirrorEntryRetention::Signed { .. }))
+                    .count();
+                if signed_total >= MAX_FREEBAY_FEED_ITEMS {
                     return Err((429, "freebay mirror feed capacity reached".to_string()));
                 }
             }
@@ -2035,12 +2102,10 @@ impl FreebayMirrorState {
                             matches!(e.retention, MirrorEntryRetention::SealedListing { .. })
                         })
                         .count();
-                    let need_evict = sealed_cnt >= MAX_MIRROR_SEALED_LISTINGS
-                        || (kept.len() >= MAX_FREEBAY_FEED_ITEMS && sealed_cnt > 0);
-                    if !need_evict {
+                    if sealed_cnt < MAX_MIRROR_SEALED_LISTINGS {
                         break;
                     }
-                    // Deterministic earliest-expiry FIFO eviction for SealedListing
+                    // Deterministic earliest-expiry FIFO eviction within isolated SealedListing pool
                     if let Some(victim_idx) = kept
                         .iter()
                         .enumerate()
@@ -2048,7 +2113,7 @@ impl FreebayMirrorState {
                             MirrorEntryRetention::SealedListing {
                                 created_at_unix,
                                 expires_at_unix,
-                            } => Some(((expires_at_unix, created_at_unix, idx), idx)),
+                            } => Some(((expires_at_unix, created_at_unix, e.seq), idx)),
                             _ => None,
                         })
                         .min_by_key(|(k, _)| *k)
@@ -2058,9 +2123,6 @@ impl FreebayMirrorState {
                     } else {
                         break;
                     }
-                }
-                if kept.len() >= MAX_FREEBAY_FEED_ITEMS {
-                    return Err((429, "freebay mirror feed capacity reached".to_string()));
                 }
             }
             MirrorEntryRetention::StealthEnvelope { .. } => {
@@ -2071,12 +2133,10 @@ impl FreebayMirrorState {
                             matches!(e.retention, MirrorEntryRetention::StealthEnvelope { .. })
                         })
                         .count();
-                    let need_evict = stealth_cnt >= MAX_MIRROR_STEALTH_ENVELOPES
-                        || (kept.len() >= MAX_FREEBAY_FEED_ITEMS && stealth_cnt > 0);
-                    if !need_evict {
+                    if stealth_cnt < MAX_MIRROR_STEALTH_ENVELOPES {
                         break;
                     }
-                    // Deterministic earliest-expiry FIFO eviction for StealthEnvelope
+                    // Deterministic earliest-expiry FIFO eviction within isolated StealthEnvelope pool
                     if let Some(victim_idx) = kept
                         .iter()
                         .enumerate()
@@ -2084,7 +2144,7 @@ impl FreebayMirrorState {
                             MirrorEntryRetention::StealthEnvelope {
                                 created_at_unix,
                                 expires_at_unix,
-                            } => Some(((expires_at_unix, created_at_unix, idx), idx)),
+                            } => Some(((expires_at_unix, created_at_unix, e.seq), idx)),
                             _ => None,
                         })
                         .min_by_key(|(k, _)| *k)
@@ -2095,23 +2155,38 @@ impl FreebayMirrorState {
                         break;
                     }
                 }
-                if kept.len() >= MAX_FREEBAY_FEED_ITEMS {
-                    return Err((429, "freebay mirror feed capacity reached".to_string()));
-                }
             }
         }
 
+        let assigned_seq = self.next_seq;
+        let next_seq = self
+            .next_seq
+            .checked_add(1)
+            .ok_or_else(|| (500, "mirror monotonic sequence counter overflow".to_string()))?;
+
         kept.push(MirrorStoredEntry {
+            seq: assigned_seq,
             canonical,
             digest,
             retention,
         });
-        Self::from_entries_recomputed(kept)
+        let next_state = Self::from_entries_recomputed(kept, next_seq)?;
+        Ok((next_state, assigned_seq))
     }
 
     fn snapshot_json(&self) -> String {
-        let mut out = String::with_capacity(64 + self.total_payload_bytes);
-        out.push_str("{\"schema\":\"mastercoin-freebay-mirror-v1\",\"artifacts\":[");
+        let mut out =
+            String::with_capacity(128 + self.total_payload_bytes + self.entries.len() * 12);
+        out.push_str("{\"schema\":\"mastercoin-freebay-mirror-v1\",\"next_seq\":");
+        out.push_str(&self.next_seq.to_string());
+        out.push_str(",\"seqs\":[");
+        for (i, entry) in self.entries.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&entry.seq.to_string());
+        }
+        out.push_str("],\"artifacts\":[");
         for (i, entry) in self.entries.iter().enumerate() {
             if i > 0 {
                 out.push(',');
@@ -2126,12 +2201,11 @@ impl FreebayMirrorState {
         &mut self,
         artifact: &FreebayFeedArtifact,
         prune_now_unix: Option<u64>,
-    ) -> Result<(u64, usize), (u16, String)> {
-        let next_state = self.prepare_mutation(artifact, prune_now_unix)?;
-        let total = next_state.entries.len();
-        let seq = (total - 1) as u64;
+    ) -> Result<(u64, u64), (u16, String)> {
+        let (next_state, assigned_seq) = self.prepare_mutation(artifact, prune_now_unix)?;
+        let total = next_state.next_seq;
         *self = next_state;
-        Ok((seq, total))
+        Ok((assigned_seq, total))
     }
 
     fn load_from_file(f: File) -> Result<Self, String> {
@@ -2154,15 +2228,61 @@ impl FreebayMirrorState {
         }
         let arr = field_unique_array(&root, "artifacts")?
             .ok_or_else(|| "missing 'artifacts' array in freebay mirror feed".to_string())?;
+        let seqs_opt = field_unique_array(&root, "seqs")?;
+        let next_seq_opt = field_unique_u64(&root, "next_seq")?;
+
+        let explicit_seqs: Option<Vec<u64>> = match seqs_opt {
+            Some(s_arr) => {
+                if s_arr.len() != arr.len() {
+                    return Err("freebay mirror feed 'seqs' length does not match 'artifacts'".to_string());
+                }
+                let mut v = Vec::with_capacity(s_arr.len());
+                let mut prev: Option<u64> = None;
+                for item in s_arr {
+                    let JsonVal::Num(raw_num) = item else {
+                        return Err("freebay mirror feed 'seqs' item must be integer".to_string());
+                    };
+                    let seq = parse_strict_u64(raw_num)
+                        .map_err(|_| "invalid u64 in freebay mirror feed 'seqs'".to_string())?;
+                    if let Some(p) = prev {
+                        if seq <= p {
+                            return Err("freebay mirror feed 'seqs' must be strictly ascending".to_string());
+                        }
+                    }
+                    prev = Some(seq);
+                    v.push(seq);
+                }
+                Some(v)
+            }
+            None => None,
+        };
+
         let mut state = FreebayMirrorState::default();
-        for item in arr {
+        for (idx, item) in arr.iter().enumerate() {
             let JsonVal::Object(fields) = item else {
                 return Err("freebay mirror feed entry is not a JSON object".to_string());
             };
             let artifact = parse_and_verify_freebay_artifact_fields(fields)?;
+            let target_seq = match &explicit_seqs {
+                Some(v) => v[idx],
+                None => idx as u64,
+            };
+            if target_seq < state.next_seq {
+                return Err("freebay mirror feed seq regression on reload".to_string());
+            }
+            state.next_seq = target_seq;
             state
                 .push_verified_at(&artifact, None)
                 .map_err(|(_, msg)| format!("load freebay mirror feed entry rejected: {msg}"))?;
+        }
+        if let Some(persisted_next_seq) = next_seq_opt {
+            if persisted_next_seq < state.next_seq {
+                return Err(
+                    "freebay mirror feed 'next_seq' is smaller than highest loaded entry seq + 1"
+                        .to_string(),
+                );
+            }
+            state.next_seq = persisted_next_seq;
         }
         Ok(state)
     }
@@ -2229,6 +2349,16 @@ impl FreebayMirrorServer {
     /// Start a Freebay mirror bound strictly to loopback (`127.0.0.1` / `::1`), optionally
     /// loading and atomically persisting its append-only verified feed at `persist_path`.
     pub fn bind(bind_addr: SocketAddr, persist_path: Option<PathBuf>) -> Result<Self, String> {
+        Self::bind_with_clock(bind_addr, persist_path, Arc::new(unix_now_secs))
+    }
+
+    /// Start a loopback Freebay mirror with a caller-supplied wall-clock source (for deterministic
+    /// TTL expiry / clock-skew testing).
+    pub fn bind_with_clock(
+        bind_addr: SocketAddr,
+        persist_path: Option<PathBuf>,
+        clock_fn: Arc<dyn Fn() -> u64 + Send + Sync>,
+    ) -> Result<Self, String> {
         if !bind_addr.ip().is_loopback() {
             return Err(format!(
                 "refusing non-loopback Freebay mirror bind '{bind_addr}'; bind to 127.0.0.1 or ::1 (expose via Tor HiddenServicePort)"
@@ -2282,6 +2412,7 @@ impl FreebayMirrorServer {
                         let pl = Arc::clone(&persist_lock);
                         let pp = persist_path.clone();
                         let ac = Arc::clone(&active_conns);
+                        let clk = Arc::clone(&clock_fn);
                         let _ = thread::spawn(move || {
                             let _guard = ConnGuard(ac);
                             handle_freebay_mirror_conn(
@@ -2289,6 +2420,7 @@ impl FreebayMirrorServer {
                                 &st,
                                 &pl,
                                 pp.as_deref().map(PathBuf::as_path),
+                                clk(),
                             );
                         });
                     }
@@ -2584,7 +2716,7 @@ fn commit_verified_mirror_artifact(
     state: &Mutex<FreebayMirrorState>,
     persist_lock: &Mutex<()>,
     persist_path: Option<&Path>,
-) -> Result<(u64, usize), (u16, String)> {
+) -> Result<(u64, u64), (u16, String)> {
     if let Some(path) = persist_path {
         match persist_lock.lock() {
             Err(_) => Err((500, "mirror persist lock poisoned".to_string())),
@@ -2594,23 +2726,22 @@ fn commit_verified_mirror_artifact(
                 let prepared = match state.lock() {
                     Ok(guard) => guard
                         .prepare_mutation(verified, prune_now_unix)
-                        .map(|next_state| {
+                        .map(|(next_state, assigned_seq)| {
                             let snap = next_state.snapshot_json();
-                            (next_state, snap)
+                            (next_state, assigned_seq, snap)
                         }),
                     Err(_) => Err((500, "mirror state lock poisoned".to_string())),
                 };
                 match prepared {
-                    Ok((next_state, snap)) => {
+                    Ok((next_state, assigned_seq, snap)) => {
                         if let Err(e) = save_freebay_feed_atomic(path, &snap) {
                             Err((500, format!("persist freebay mirror feed failed: {e}")))
                         } else {
                             match state.lock() {
                                 Ok(mut guard) => {
-                                    let total = next_state.entries.len();
-                                    let seq = (total - 1) as u64;
+                                    let total = next_state.next_seq;
                                     *guard = next_state;
-                                    Ok((seq, total))
+                                    Ok((assigned_seq, total))
                                 }
                                 Err(_) => Err((500, "mirror state lock poisoned".to_string())),
                             }
@@ -2633,6 +2764,7 @@ fn handle_freebay_mirror_conn(
     state: &Mutex<FreebayMirrorState>,
     persist_lock: &Mutex<()>,
     persist_path: Option<&Path>,
+    server_now: u64,
 ) {
     let deadline = Instant::now() + SERVER_IO_TIMEOUT;
     let _ = stream.set_read_timeout(Some(SERVER_IO_TIMEOUT));
@@ -2663,14 +2795,18 @@ fn handle_freebay_mirror_conn(
                 match state.lock() {
                     Ok(guard) => {
                         let feed_len = guard.entries.len();
+                        let signed_cnt = guard.signed_item_count();
                         let sealed_cnt = guard.sealed_listing_count();
                         let stealth_cnt = guard.stealth_envelope_count();
+                        let next_seq = guard.next_seq;
                         drop(guard);
                         (
                             200,
                             format!(
-                                "{{\"ok\":true,\"feed_len\":{},\"max_feed_items\":{},\"sealed_listings\":{},\"max_sealed_listings\":{},\"stealth_envelopes\":{},\"max_stealth_envelopes\":{}}}",
+                                "{{\"ok\":true,\"feed_len\":{},\"next_seq\":{},\"signed_items\":{},\"max_feed_items\":{},\"sealed_listings\":{},\"max_sealed_listings\":{},\"stealth_envelopes\":{},\"max_stealth_envelopes\":{}}}",
                                 feed_len,
+                                next_seq,
+                                signed_cnt,
                                 MAX_FREEBAY_FEED_ITEMS,
                                 sealed_cnt,
                                 MAX_MIRROR_SEALED_LISTINGS,
@@ -2693,24 +2829,43 @@ fn handle_freebay_mirror_conn(
             ),
             Ok((since, limit)) => match state.lock() {
                 Ok(guard) => {
-                    let total = guard.entries.len() as u64;
-                    let start = usize::try_from(since)
-                        .unwrap_or(guard.entries.len())
-                        .min(guard.entries.len());
-                    let end = start.saturating_add(limit).min(guard.entries.len());
-                    let slice: Vec<&str> = guard.entries[start..end]
-                        .iter()
-                        .map(|e| e.canonical.as_str())
-                        .collect();
-                    let joined = slice.join(",");
-                    drop(guard);
-                    (
-                        200,
-                        format!(
-                            "{{\"ok\":true,\"since\":{},\"next_since\":{},\"cursor\":{},\"next_cursor\":{},\"total\":{},\"artifacts\":[{}]}}",
-                            since, end as u64, since, end as u64, total, joined
-                        ),
-                    )
+                    if since > guard.next_seq {
+                        let total = guard.next_seq;
+                        drop(guard);
+                        (
+                            400,
+                            format!(
+                                "{{\"ok\":false,\"error\":\"cursor/since ({since}) out of range (> next_seq {total})\"}}"
+                            ),
+                        )
+                    } else {
+                        let total = guard.next_seq;
+                        let start_idx = guard.entries.partition_point(|e| e.seq < since);
+                        let end_idx = start_idx.saturating_add(limit).min(guard.entries.len());
+                        let page = &guard.entries[start_idx..end_idx];
+                        let next_since = if start_idx + page.len() >= guard.entries.len() {
+                            guard.next_seq
+                        } else {
+                            page.last()
+                                .expect("non-empty page when more entries remain")
+                                .seq
+                                .saturating_add(1)
+                        };
+                        let seqs_str: Vec<String> =
+                            page.iter().map(|e| e.seq.to_string()).collect();
+                        let slice: Vec<&str> =
+                            page.iter().map(|e| e.canonical.as_str()).collect();
+                        let joined_seqs = seqs_str.join(",");
+                        let joined = slice.join(",");
+                        drop(guard);
+                        (
+                            200,
+                            format!(
+                                "{{\"ok\":true,\"since\":{},\"next_since\":{},\"cursor\":{},\"next_cursor\":{},\"total\":{},\"seqs\":[{}],\"artifacts\":[{}]}}",
+                                since, next_since, since, next_since, total, joined_seqs, joined
+                            ),
+                        )
+                    }
                 }
                 Err(_) => (
                     500,
@@ -2746,7 +2901,6 @@ fn handle_freebay_mirror_conn(
                     return;
                 }
 
-                let server_now = unix_now_secs();
                 let parse_res: Result<(FreebayFeedArtifact, Option<u64>), String> = match path {
                     "/freebay/submit" => {
                         FreebayFeedArtifact::from_verified_json(body_str).and_then(|art| {
@@ -2765,7 +2919,7 @@ fn handle_freebay_mirror_conn(
                                 FreebayFeedArtifact::StealthCommEnvelope { .. } => {
                                     Err("submit StealthCommEnvelope via POST /freebay/stealth-envelope".to_string())
                                 }
-                                _ => Ok((art, None)),
+                                _ => Ok((art, Some(server_now))),
                             }
                         })
                     }
@@ -3217,17 +3371,74 @@ impl FreebayMirrorClient {
                 arr.len()
             ));
         }
+        let seqs_opt = field_unique_array(&root, "seqs")?;
+        let mut parsed_seqs: Option<Vec<u64>> = None;
         if since <= total {
-            let expected_next_since = since.saturating_add(arr.len() as u64);
-            if next_since != expected_next_since {
+            if next_since < since {
                 return Err(format!(
-                    "malicious mirror returned inconsistent next_since ({next_since} != expected {expected_next_since})"
+                    "malicious mirror returned rewound next_since ({next_since} < since {since})"
                 ));
             }
-            if arr.is_empty() && since < total {
-                return Err(format!(
-                    "malicious mirror returned empty page while since ({since}) < total ({total})"
-                ));
+            if arr.is_empty() {
+                if since < total && next_since < total {
+                    return Err(format!(
+                        "malicious mirror returned empty page without advancing next_since ({next_since}) to total ({total})"
+                    ));
+                }
+            } else {
+                let min_expected_next_since = since.saturating_add(arr.len() as u64);
+                if next_since < min_expected_next_since {
+                    return Err(format!(
+                        "malicious mirror returned inconsistent next_since ({next_since} < expected minimum {min_expected_next_since})"
+                    ));
+                }
+                if let Some(s_arr) = seqs_opt {
+                    if s_arr.len() != arr.len() {
+                        return Err(format!(
+                            "malicious mirror returned mismatched seqs length ({} != {})",
+                            s_arr.len(),
+                            arr.len()
+                        ));
+                    }
+                    let mut seq_vec = Vec::with_capacity(s_arr.len());
+                    let mut prev_seq: Option<u64> = None;
+                    for item in s_arr {
+                        let JsonVal::Num(raw_num) = item else {
+                            return Err("malicious mirror returned non-numeric seq".to_string());
+                        };
+                        let seq = parse_strict_u64(raw_num)
+                            .map_err(|_| "malicious mirror returned invalid u64 seq".to_string())?;
+                        if seq < since {
+                            return Err(format!(
+                                "malicious mirror returned seq ({seq}) < requested cursor ({since})"
+                            ));
+                        }
+                        if let Some(p) = prev_seq {
+                            if seq <= p {
+                                return Err(
+                                    "malicious mirror returned non-ascending seqs".to_string(),
+                                );
+                            }
+                        }
+                        if seq >= next_since {
+                            return Err(format!(
+                                "malicious mirror returned seq ({seq}) >= next_since ({next_since})"
+                            ));
+                        }
+                        prev_seq = Some(seq);
+                        seq_vec.push(seq);
+                    }
+                    if arr.len() < clamped_limit && next_since != total {
+                        return Err(format!(
+                            "malicious mirror returned inconsistent next_since ({next_since} != total {total}) on partial page"
+                        ));
+                    }
+                    parsed_seqs = Some(seq_vec);
+                } else if next_since != min_expected_next_since {
+                    return Err(format!(
+                        "malicious mirror returned inconsistent next_since ({next_since} != expected {min_expected_next_since})"
+                    ));
+                }
             }
         } else if !arr.is_empty() || next_since != total {
             return Err(format!(
@@ -3239,23 +3450,23 @@ impl FreebayMirrorClient {
         let mut rejected_count = 0usize;
         let mut errors = Vec::new();
         for (idx, item) in arr.iter().enumerate() {
+            let entry_seq = parsed_seqs
+                .as_ref()
+                .map_or_else(|| since.saturating_add(idx as u64), |v| v[idx]);
             match item {
                 JsonVal::Object(fields) => match parse_and_verify_freebay_artifact_fields(fields) {
                     Ok(art) => verified_artifacts.push(art),
                     Err(e) => {
                         rejected_count += 1;
                         if errors.len() < 16 {
-                            errors.push(format!("seq {}: {e}", since.saturating_add(idx as u64)));
+                            errors.push(format!("seq {entry_seq}: {e}"));
                         }
                     }
                 },
                 _ => {
                     rejected_count += 1;
                     if errors.len() < 16 {
-                        errors.push(format!(
-                            "seq {}: feed entry is not a JSON object",
-                            since.saturating_add(idx as u64)
-                        ));
+                        errors.push(format!("seq {entry_seq}: feed entry is not a JSON object"));
                     }
                 }
             }
@@ -3727,6 +3938,16 @@ pub fn sync_mirror_into_directory_with_privacy(
     for art in staged_artifacts {
         match art {
             FreebayFeedArtifact::Listing(listing) => {
+                if listing.visibility != ListingVisibility::Public {
+                    rejected += 1;
+                    if errors.len() < 16 {
+                        errors.push(format!(
+                            "rejected leaked cleartext non-public listing visibility '{}'",
+                            listing.visibility.as_str()
+                        ));
+                    }
+                    continue;
+                }
                 ingest_one_listing(
                     listing,
                     directory,
@@ -6352,6 +6573,243 @@ mod tests {
         }
         assert_eq!(st.stealth_envelope_count(), MAX_MIRROR_STEALTH_ENVELOPES);
         assert_eq!(st.sealed_listing_count(), MAX_MIRROR_SEALED_LISTINGS);
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn blocking2_and_hardening4_monotonic_seq_eviction_never_skips_legal_hold_and_rejects_leaked_cleartext_circle_listing()
+    {
+        use crate::freebay_privacy::{
+            SealedListingBucket, MSCM1_BUCKET_2K_TOTAL_BYTES, MSCM1_MAGIC, MSCM1_VERSION_V1,
+        };
+        use std::sync::atomic::AtomicU64;
+
+        let now = 1_790_000_000u64;
+        let mock_clock = Arc::new(AtomicU64::new(now));
+        let clk_for_server = Arc::clone(&mock_clock);
+        let server = FreebayMirrorServer::bind_with_clock(
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            Arc::new(move || clk_for_server.load(Ordering::SeqCst)),
+        )
+        .unwrap();
+        let client = FreebayMirrorClient::new(&server.local_addr().to_string(), None).unwrap();
+
+        let seed_sk = test_sk(121, Network::Regtest);
+        let arb_sk = test_sk(122, Network::Regtest);
+        let seller_sk = test_sk(123, Network::Regtest);
+
+        let mut wot = WotGraph::new();
+        wot.add_trusted_seed(seed_sk.compressed_pubkey(), 100)
+            .unwrap();
+        wot.ingest_attestation(
+            WotAttestation::create_signed(
+                &seed_sk,
+                arb_sk.compressed_pubkey(),
+                WotRole::Arbiter,
+                AttestationKind::Vouch { weight: 100 },
+                now - 500,
+                [0u8; 32],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let circle_key = CircleListingKey::from_bytes([0x66; 32]).unwrap();
+
+        // 1. Spammer posts initial SealedListings + short-TTL (10s) StealthEnvelopes, and seller posts target Listing!
+        let mut spam_circle_listing =
+            make_buy_now_listing(&seller_sk, None, "Spam Circle Item", now - 20);
+        spam_circle_listing
+            .set_visibility(&seller_sk, ListingVisibility::TrustedCircle)
+            .unwrap();
+        for i in 0..8u64 {
+            let mut nonce = [0x11u8; 16];
+            nonce[0..8].copy_from_slice(&(i + 1).to_be_bytes());
+            let s = SealedFreebayListing::seal_with_nonce(
+                &spam_circle_listing,
+                circle_key.as_bytes(),
+                nonce,
+                Some(SealedListingBucket::Bucket4K),
+                now,
+            )
+            .unwrap();
+            client.submit_sealed_listing(&s).unwrap();
+        }
+        for i in 0..4u64 {
+            let mut env = vec![0u8; MSCM1_BUCKET_2K_TOTAL_BYTES];
+            env[0..5].copy_from_slice(MSCM1_MAGIC);
+            env[5] = MSCM1_VERSION_V1;
+            env[6] = 0x01;
+            env[16..24].copy_from_slice(&i.to_be_bytes());
+            client
+                .submit_stealth_envelope(now, now + 10, &env)
+                .unwrap();
+        }
+
+        let target_listing = make_buy_now_listing(
+            &seller_sk,
+            Some(arb_sk.compressed_pubkey()),
+            "High-Value Industrial Lathe",
+            now - 10,
+        );
+        client
+            .submit_artifact(&FreebayFeedArtifact::Listing(target_listing.clone()))
+            .unwrap();
+
+        // 2. Buyer runs initial sync and records `cursor_1`!
+        let mut buyer_dir = FreebayDirectory::new();
+        let mut buyer_prov = BTreeMap::new();
+        let rep1 = sync_mirror_into_directory_with_privacy(
+            &client,
+            0,
+            &mut buyer_dir,
+            &mut buyer_prov,
+            &[],
+            None,
+            &wot,
+            now,
+        )
+        .unwrap();
+        let cursor_1 = rep1.next_since;
+        assert_eq!(cursor_1, 13);
+        assert!(!buyer_dir.is_legal_hold_fenced(&target_listing.listing_id));
+
+        // 3. Authority posts `LegalHoldPlaced` (assigned `seq = 13`), AND seller posts a new `Listing`
+        //    (`seq = 14`) + `StateUpdate` (`seq = 15`)!
+        let mut hold_log = FreebayDcanProvenanceLog::new();
+        hold_log
+            .append_signed_claim(
+                &arb_sk,
+                "VAULT-LATHE-77".to_string(),
+                target_listing.listing_id,
+                target_listing.seller_pubkey,
+                FreebayProvenanceEventKind::LegalHoldPlaced,
+                "Court freeze order".to_string(),
+                sha256(b"court-order-77"),
+                true,
+                now,
+            )
+            .unwrap();
+        let hold_seq = client
+            .submit_artifact(&FreebayFeedArtifact::DcanProvenance(
+                hold_log.export_proof(1, 0).unwrap(),
+            ))
+            .unwrap();
+        assert_eq!(hold_seq, cursor_1);
+
+        let second_listing =
+            make_buy_now_listing(&seller_sk, None, "Second Lathe Tooling Kit", now - 5);
+        client
+            .submit_artifact(&FreebayFeedArtifact::Listing(second_listing.clone()))
+            .unwrap();
+        let sold_upd = SignedListingStateUpdate::create_signed(
+            &seller_sk,
+            second_listing.listing_id,
+            1,
+            ListingLifecycleState::SoldOut {
+                settlement_txid: Some([0x99; 32]),
+            },
+            now,
+        )
+        .unwrap();
+        client
+            .submit_artifact(&FreebayFeedArtifact::StateUpdate(sold_upd))
+            .unwrap();
+
+        // 4. Advance deterministic server clock past `now + 10` so the 4 short-TTL StealthEnvelopes
+        //    (`seq = 8..=11`) EXPIRE, AND flood `MAX_MIRROR_SEALED_LISTINGS + 10` (522) fresh
+        //    SealedListings to trigger BOTH expiry pruning of `seq 8..=11` AND FIFO eviction of all
+        //    8 initial SealedListings (`seq 0..=7`)!
+        let after_sleep_now = now + 30;
+        mock_clock.store(after_sleep_now, Ordering::SeqCst);
+        for i in 0..(MAX_MIRROR_SEALED_LISTINGS as u64 + 10) {
+            let mut nonce = [0x22u8; 16];
+            nonce[0..8].copy_from_slice(&(1_000 + i).to_be_bytes());
+            let s = SealedFreebayListing::seal_with_nonce(
+                &spam_circle_listing,
+                circle_key.as_bytes(),
+                nonce,
+                Some(SealedListingBucket::Bucket4K),
+                after_sleep_now,
+            )
+            .unwrap();
+            client.submit_sealed_listing(&s).unwrap();
+        }
+
+        // 5. Buyer performs incremental sync from `cursor_1` (`13`):
+        //    Even though `seq 0..=11` BEFORE `cursor_1` were ALL evicted/expired from `state.entries`,
+        //    monotonic `seq` cursor MUST NOT shift left — buyer MUST receive `LegalHoldPlaced` (`seq=13`),
+        //    `second_listing` (`seq=14`), and `sold_upd` (`seq=15`) with ZERO skipped items!
+        let rep2 = sync_mirror_into_directory_with_privacy(
+            &client,
+            cursor_1,
+            &mut buyer_dir,
+            &mut buyer_prov,
+            &[],
+            None,
+            &wot,
+            after_sleep_now,
+        )
+        .unwrap();
+        assert_eq!(rep2.provenance_accepted, 1);
+        assert_eq!(rep2.listings_accepted, 1);
+        assert_eq!(rep2.state_updates_applied, 1);
+        assert_eq!(rep2.legal_holds_active, 1);
+        assert!(
+            buyer_dir.is_legal_hold_fenced(&target_listing.listing_id),
+            "LegalHoldPlaced MUST NOT be skipped when earlier anonymous envelopes expire/evict!"
+        );
+        assert_eq!(
+            buyer_dir.lifecycle_state(&second_listing.listing_id),
+            Some(ListingLifecycleState::SoldOut {
+                settlement_txid: Some([0x99; 32])
+            })
+        );
+
+        // Out-of-range cursor (`> next_seq`) returns HTTP 400!
+        assert!(client.fetch_feed_cursor(rep2.next_since + 100, 10).is_err());
+
+        // 6. Hardening Item 4: cleartext `FreebayFeedArtifact::Listing` with `TrustedCircle` or
+        //    `DirectSubaddressOnly` MUST fail `verify()`, `from_verified_json()`, `load_from_file()`,
+        //    and malicious mirror feed responses!
+        let leaked_art = FreebayFeedArtifact::Listing(spam_circle_listing.clone());
+        assert!(leaked_art.verify().is_err());
+        let leaked_json = serialize_signed_listing_json(&spam_circle_listing);
+        assert!(FreebayFeedArtifact::from_verified_json(&leaked_json).is_err());
+
+        // Malicious mock mirror serving a leaked cleartext TrustedCircle listing in `GET /freebay/feed`
+        // MUST have the item rejected (`listings_accepted == 0`, `rejected == 1`)!
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mock_addr = listener.local_addr().unwrap().to_string();
+        let leaked_feed_body = format!(
+            "{{\"ok\":true,\"since\":0,\"next_since\":1,\"cursor\":0,\"next_cursor\":1,\"total\":1,\"seqs\":[0],\"artifacts\":[{leaked_json}]}}"
+        );
+        thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let _ = write_http_json(&mut s, 200, "OK", &leaked_feed_body);
+            }
+        });
+        let mock_cli = FreebayMirrorClient::new(&mock_addr, None).unwrap();
+        let mut victim_dir = FreebayDirectory::new();
+        let mut victim_prov = BTreeMap::new();
+        let rep_leaked = sync_mirror_into_directory_with_privacy(
+            &mock_cli,
+            0,
+            &mut victim_dir,
+            &mut victim_prov,
+            &[],
+            None,
+            &wot,
+            after_sleep_now,
+        )
+        .unwrap();
+        assert_eq!(rep_leaked.listings_accepted, 0);
+        assert_eq!(rep_leaked.rejected, 1);
 
         server.shutdown();
     }

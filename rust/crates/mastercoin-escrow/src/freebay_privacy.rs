@@ -41,7 +41,7 @@ use mastercoin_wire::single_use::{NoncePoint33, SingleUseStore};
 use mastercoin_wire::tx::OutPoint;
 
 use crate::freebay::{SignedFreebayListing, MAX_CLOCK_SKEW_SECS, MAX_LISTING_TTL_SECS};
-use crate::freebay_mirror::FreebayFeedArtifact;
+use crate::freebay_mirror::{parse_signed_listing_json, serialize_signed_listing_json};
 use crate::privacy::{ct_eq_32, fill_os_random, random_envelope_nonce, zeroize_slice};
 use crate::receipt_merkle::{
     verify_offline_receipt_proof, DisclosedJournalEntry, JournalEntry, OrderedTrustManifest,
@@ -512,16 +512,16 @@ impl SealedFreebayListing {
         if nonce.iter().all(|&b| b == 0) {
             return Err("SealedFreebayListing nonce must be non-zero".to_string());
         }
-        if listing.visibility == ListingVisibility::DirectSubaddressOnly {
-            return Err(
-                "DirectSubaddressOnly listings are 1-to-1 private quotes and cannot be broadcast as circle-sealed FBP1 listings"
-                    .to_string(),
-            );
+        if listing.visibility != ListingVisibility::TrustedCircle {
+            return Err(format!(
+                "SealedFreebayListing requires ListingVisibility::TrustedCircle, got '{}'",
+                listing.visibility.as_str()
+            ));
         }
         listing.verify(now_unix)?;
         let circle_routing_tag = compute_circle_routing_tag(circle_key)?;
 
-        let mut canonical_json = FreebayFeedArtifact::Listing(listing.clone()).to_json();
+        let mut canonical_json = serialize_signed_listing_json(listing);
         let plain_bytes = canonical_json.as_bytes();
         let bucket =
             SealedListingBucket::select_for_plaintext_len(plain_bytes.len(), requested_bucket)?;
@@ -628,19 +628,15 @@ impl SealedFreebayListing {
 
         let parse_res = std::str::from_utf8(&padded[4..4 + plain_len])
             .map_err(|_| "SealedFreebayListing decrypted payload is not valid UTF-8".to_string())
-            .and_then(FreebayFeedArtifact::from_verified_json);
+            .and_then(parse_signed_listing_json);
         zeroize_slice(&mut padded);
 
-        let FreebayFeedArtifact::Listing(listing) = parse_res? else {
-            return Err(
-                "SealedFreebayListing decrypted artifact is not a Freebay Listing".to_string()
-            );
-        };
-
-        if listing.visibility == ListingVisibility::DirectSubaddressOnly {
-            return Err(
-                "SealedFreebayListing cannot wrap a DirectSubaddressOnly quote".to_string()
-            );
+        let listing = parse_res?;
+        if listing.visibility != ListingVisibility::TrustedCircle {
+            return Err(format!(
+                "SealedFreebayListing requires inner ListingVisibility::TrustedCircle, got '{}'",
+                listing.visibility.as_str()
+            ));
         }
         if listing.created_at_unix != self.created_at_unix
             || listing.expires_at_unix != self.expires_at_unix
@@ -839,12 +835,12 @@ pub enum StandingDisclosureLevel {
     },
     /// Discloses `0..=32` genuine [`AnonymousReview`]s (`rating >= min_rating_stars`, distinct
     /// `token_id` + optional [`SingleUseStore`] burn) and/or `0..=16` RFC 9162
-    /// [`SelectiveReceiptProof`]s verified offline against `trusted_manifest`.
+    /// [`SelectiveReceiptProof`]s verified offline strictly against the **verifier's** pinned
+    /// [`OrderedTrustManifest`] (never a seller-supplied root of trust!).
     CuratedBlindReviewsAndSelectiveMerkle {
         min_rating_stars: u8,
         blind_reviews: Vec<AnonymousReview>,
         selective_merkle_proofs: Vec<SelectiveReceiptProof>,
-        trusted_manifest: Option<OrderedTrustManifest>,
     },
     /// Full portable storefront passport combining a verified [`IdentityCard`],
     /// [`BlindedTradeProof`]s, and [`AnonymousReview`]s.
@@ -1014,19 +1010,6 @@ fn push_selective_receipt_proof_injective(buf: &mut Vec<u8>, sp: &SelectiveRecei
     }
 }
 
-fn push_trust_manifest_injective(buf: &mut Vec<u8>, m: &OrderedTrustManifest) {
-    buf.extend_from_slice(&m.genesis_pubkey());
-    buf.extend_from_slice(&m.stream_fingerprint());
-    buf.extend_from_slice(&m.highest_generation().to_be_bytes());
-    let gens = m.active_generations();
-    buf.extend_from_slice(&(gens.len() as u32).to_be_bytes());
-    for g in gens {
-        push_str_u32(buf, &g.key_id);
-        buf.extend_from_slice(&g.generation.to_be_bytes());
-        buf.extend_from_slice(&g.pubkey);
-    }
-}
-
 fn review_token_burn_point(token: &BlindReviewToken) -> Result<NoncePoint33, String> {
     let mut pre = [0u8; 33 + 33 + 1 + 32];
     pre[0..33].copy_from_slice(&token.issuer_pubkey);
@@ -1038,6 +1021,16 @@ fn review_token_burn_point(token: &BlindReviewToken) -> Result<NoncePoint33, Str
     pt[0] = 0x02;
     pt[1..33].copy_from_slice(&digest);
     NoncePoint33::from_array(pt).map_err(|e| format!("derive review token burn point: {e}"))
+}
+
+fn is_pubkey_revoked_in_wot(pk: &[u8; 33], wot: &WotGraph) -> bool {
+    wot.evaluate(*pk, WotRole::Arbiter)
+        .map(|e| e.verdict == TrustVerdict::Revoked)
+        .unwrap_or(true)
+        || wot
+            .evaluate(*pk, WotRole::Seller)
+            .map(|e| e.verdict == TrustVerdict::Revoked)
+            .unwrap_or(true)
 }
 
 fn is_counterparty_reachable_in_wot(cp: &[u8; 33], wot: &WotGraph) -> bool {
@@ -1103,7 +1096,6 @@ impl PrivacyStandingPassport {
                 min_rating_stars,
                 blind_reviews,
                 selective_merkle_proofs,
-                trusted_manifest,
             } => {
                 buf.push(0x03);
                 buf.push(*min_rating_stars);
@@ -1114,13 +1106,6 @@ impl PrivacyStandingPassport {
                 buf.extend_from_slice(&(selective_merkle_proofs.len() as u32).to_be_bytes());
                 for sp in selective_merkle_proofs {
                     push_selective_receipt_proof_injective(&mut buf, sp);
-                }
-                match trusted_manifest {
-                    None => buf.push(0x00),
-                    Some(m) => {
-                        buf.push(0x01);
-                        push_trust_manifest_injective(&mut buf, m);
-                    }
                 }
             }
             StandingDisclosureLevel::FullPublicPassport {
@@ -1147,6 +1132,8 @@ impl PrivacyStandingPassport {
     fn validate_and_verify_inner(
         &self,
         viewer_wot: Option<&WotGraph>,
+        pinned_manifest: Option<&OrderedTrustManifest>,
+        require_manifest_for_selective: bool,
         now_unix: Option<u64>,
     ) -> Result<(StandingVerificationReport, Vec<NoncePoint33>), String> {
         if self.version != PRIVACY_STANDING_VERSION_V1 {
@@ -1280,7 +1267,6 @@ impl PrivacyStandingPassport {
                 min_rating_stars,
                 blind_reviews,
                 selective_merkle_proofs,
-                trusted_manifest,
             } => {
                 if !(1..=5).contains(min_rating_stars) {
                     return Err(format!(
@@ -1353,15 +1339,7 @@ impl PrivacyStandingPassport {
                         ));
                     }
                     if let Some(wot) = viewer_wot {
-                        let issuer_revoked = wot
-                            .evaluate(rev.token.issuer_pubkey, WotRole::Arbiter)
-                            .map(|e| e.verdict == TrustVerdict::Revoked)
-                            .unwrap_or(true)
-                            || wot
-                                .evaluate(rev.token.issuer_pubkey, WotRole::Seller)
-                                .map(|e| e.verdict == TrustVerdict::Revoked)
-                                .unwrap_or(true);
-                        if issuer_revoked {
+                        if is_pubkey_revoked_in_wot(&rev.token.issuer_pubkey, wot) {
                             return Err(format!(
                                 "blind_reviews[{idx}] token issuer is actively revoked in viewer Web of Trust"
                             ));
@@ -1375,38 +1353,21 @@ impl PrivacyStandingPassport {
                 verified_blind_reviews = blind_reviews.len() as u32;
 
                 if !selective_merkle_proofs.is_empty() {
-                    let manifest = trusted_manifest.as_ref().ok_or_else(|| {
-                        "trusted_manifest is required when selective_merkle_proofs is non-empty"
-                            .to_string()
-                    })?;
-                    let mut allowed_signers: Vec<[u8; 33]> = vec![self.seller_pubkey];
-                    if !allowed_signers.contains(&manifest.genesis_pubkey()) {
-                        allowed_signers.push(manifest.genesis_pubkey());
-                    }
-                    for g in manifest.active_generations() {
-                        if !allowed_signers.contains(&g.pubkey) {
-                            allowed_signers.push(g.pubkey);
-                        }
-                    }
-                    if let Some(wot) = viewer_wot {
-                        let genesis_revoked = wot
-                            .evaluate(manifest.genesis_pubkey(), WotRole::Arbiter)
-                            .map(|e| e.verdict == TrustVerdict::Revoked)
-                            .unwrap_or(true);
-                        if genesis_revoked {
-                            return Err(
-                                "selective_merkle_proofs witness genesis_pubkey is revoked in viewer Web of Trust"
-                                    .to_string(),
-                            );
-                        }
-                    }
-
                     let mut seen_receipt_ids: HashSet<[u8; 32]> =
                         HashSet::with_capacity(selective_merkle_proofs.len());
                     for (idx, sp) in selective_merkle_proofs.iter().enumerate() {
-                        if sp.disclosed_entries.len() > MAX_STANDING_DISCLOSED_ENTRIES_PER_PROOF {
+                        if sp.disclosed_entries.is_empty()
+                            || sp.disclosed_entries.len() > MAX_STANDING_DISCLOSED_ENTRIES_PER_PROOF
+                        {
                             return Err(format!(
-                                "selective_merkle_proofs[{idx}] exceeds MAX_STANDING_DISCLOSED_ENTRIES_PER_PROOF"
+                                "selective_merkle_proofs[{idx}] disclosed_entries count out of bounds"
+                            ));
+                        }
+                        if sp.checkpoint.entry_count == 0
+                            || sp.checkpoint.entry_count > MAX_WITNESS_PREFIX_ENTRIES
+                        {
+                            return Err(format!(
+                                "selective_merkle_proofs[{idx}] checkpoint entry_count out of bounds"
                             ));
                         }
                         if !seen_receipt_ids.insert(sp.receipt.receipt_id) {
@@ -1414,26 +1375,89 @@ impl PrivacyStandingPassport {
                                 "duplicate SelectiveReceiptProof receipt_id stuffing rejected at selective_merkle_proofs[{idx}]"
                             ));
                         }
-                        let mut local_signers = allowed_signers.clone();
-                        if let Some(wot) = viewer_wot {
-                            let signer_eval =
-                                wot.evaluate(sp.receipt.signer_pubkey, WotRole::Arbiter)?;
-                            if signer_eval.verdict == TrustVerdict::Revoked {
-                                return Err(format!(
-                                    "selective_merkle_proofs[{idx}] receipt signer is revoked in viewer Web of Trust"
-                                ));
-                            }
-                            if signer_eval.verdict == TrustVerdict::Trusted
-                                && !local_signers.contains(&sp.receipt.signer_pubkey)
-                            {
-                                local_signers.push(sp.receipt.signer_pubkey);
+                        sp.receipt.verify_self().map_err(|e| {
+                            format!("selective_merkle_proofs[{idx}] receipt self-verify failed: {e}")
+                        })?;
+                    }
+
+                    if require_manifest_for_selective || pinned_manifest.is_some() {
+                        let manifest = pinned_manifest.ok_or_else(|| {
+                            "selective_merkle_proofs require an explicit verifier-pinned OrderedTrustManifest"
+                                .to_string()
+                        })?;
+                        let mut allowed_signers: Vec<[u8; 33]> = vec![self.seller_pubkey];
+                        if !allowed_signers.contains(&manifest.genesis_pubkey()) {
+                            allowed_signers.push(manifest.genesis_pubkey());
+                        }
+                        for g in manifest.active_generations() {
+                            if !allowed_signers.contains(&g.pubkey) {
+                                allowed_signers.push(g.pubkey);
                             }
                         }
-                        verify_offline_receipt_proof(sp, &local_signers, manifest).map_err(
-                            |e| format!("selective_merkle_proofs[{idx}] failed offline verification: {e}"),
-                        )?;
+                        if let Some(wot) = viewer_wot {
+                            if is_pubkey_revoked_in_wot(&manifest.genesis_pubkey(), wot) {
+                                return Err(
+                                    "selective_merkle_proofs witness genesis_pubkey is revoked in viewer Web of Trust"
+                                        .to_string(),
+                                );
+                            }
+                        }
+
+                        for (idx, sp) in selective_merkle_proofs.iter().enumerate() {
+                            let mut local_signers = allowed_signers.clone();
+                            if let Some(wot) = viewer_wot {
+                                // Check that the checkpoint's resolved signing witness pubkey is NOT revoked in viewer_wot
+                                match &sp.checkpoint.scheme {
+                                    WitnessCheckpointScheme::V1Genesis => {
+                                        if is_pubkey_revoked_in_wot(&manifest.genesis_pubkey(), wot)
+                                        {
+                                            return Err(format!(
+                                                "selective_merkle_proofs[{idx}] v1 checkpoint witness is revoked in viewer Web of Trust"
+                                            ));
+                                        }
+                                    }
+                                    WitnessCheckpointScheme::V2Rotated {
+                                        key_id,
+                                        generation,
+                                    } => {
+                                        if let Some(gen_entry) = manifest
+                                            .active_generations()
+                                            .iter()
+                                            .find(|g| {
+                                                g.generation == *generation && g.key_id == *key_id
+                                            })
+                                        {
+                                            if is_pubkey_revoked_in_wot(&gen_entry.pubkey, wot) {
+                                                return Err(format!(
+                                                    "selective_merkle_proofs[{idx}] rotated checkpoint witness key '{key_id}' (gen {generation}) is revoked in viewer Web of Trust"
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                                if is_pubkey_revoked_in_wot(&sp.receipt.signer_pubkey, wot) {
+                                    return Err(format!(
+                                        "selective_merkle_proofs[{idx}] receipt signer is revoked in viewer Web of Trust"
+                                    ));
+                                }
+                                let signer_eval =
+                                    wot.evaluate(sp.receipt.signer_pubkey, WotRole::Arbiter)?;
+                                if signer_eval.verdict == TrustVerdict::Trusted
+                                    && !local_signers.contains(&sp.receipt.signer_pubkey)
+                                {
+                                    local_signers.push(sp.receipt.signer_pubkey);
+                                }
+                            }
+                            verify_offline_receipt_proof(sp, &local_signers, manifest).map_err(
+                                |e| {
+                                    format!(
+                                        "selective_merkle_proofs[{idx}] failed offline verification against pinned manifest: {e}"
+                                    )
+                                },
+                            )?;
+                        }
+                        selective_merkle_proofs_verified = selective_merkle_proofs.len() as u32;
                     }
-                    selective_merkle_proofs_verified = selective_merkle_proofs.len() as u32;
                 }
             }
             StandingDisclosureLevel::FullPublicPassport {
@@ -1552,6 +1576,13 @@ impl PrivacyStandingPassport {
                             "FullPublicPassport blind_reviews[{idx}] signature invalid"
                         ));
                     }
+                    if let Some(wot) = viewer_wot {
+                        if is_pubkey_revoked_in_wot(&rev.token.issuer_pubkey, wot) {
+                            return Err(format!(
+                                "FullPublicPassport blind_reviews[{idx}] token issuer is actively revoked in viewer Web of Trust"
+                            ));
+                        }
+                    }
                     if rev.token.issuer_pubkey != self.seller_pubkey {
                         independent_issuer_reviews += 1;
                     }
@@ -1594,7 +1625,7 @@ impl PrivacyStandingPassport {
         if seller_sk.compressed_pubkey() != self.seller_pubkey {
             return Err("seller_sk does not match passport.seller_pubkey".to_string());
         }
-        self.validate_and_verify_inner(None, None)?;
+        self.validate_and_verify_inner(None, None, false, None)?;
         let digest = self.signing_digest();
         let sig = seller_sk.sign_ecdsa_der(&digest);
         if !verify_ecdsa_der(&self.seller_pubkey, &digest, &sig)? {
@@ -1623,34 +1654,92 @@ impl PrivacyStandingPassport {
         Ok(passport)
     }
 
-    /// Verify `seller_sig` and all embedded cryptographic proofs without requiring `now_unix`.
+    /// Verify `seller_sig` and all embedded cryptographic proofs without requiring `now_unix`
+    /// (fails closed if `selective_merkle_proofs` is non-empty; use
+    /// [`Self::verify_signature_only_with_manifest`] when verifying selective Merkle proofs).
     pub fn verify_signature_only(&self) -> Result<StandingVerificationReport, String> {
-        let (report, _) = self.validate_and_verify_inner(None, None)?;
+        self.verify_signature_only_with_manifest(None)
+    }
+
+    /// Stateless signature + embedded proof verification with an explicit verifier-pinned
+    /// [`OrderedTrustManifest`].
+    pub fn verify_signature_only_with_manifest(
+        &self,
+        pinned_manifest: Option<&OrderedTrustManifest>,
+    ) -> Result<StandingVerificationReport, String> {
         let digest = self.signing_digest();
         let ok = verify_ecdsa_der(&self.seller_pubkey, &digest, &self.seller_sig)
             .map_err(|e| format!("PrivacyStandingPassport signature error: {e}"))?;
         if !ok {
             return Err("PrivacyStandingPassport ECDSA seller_sig invalid".to_string());
         }
+        let (report, _) =
+            self.validate_and_verify_inner(None, pinned_manifest, true, None)?;
         Ok(report)
     }
 
     /// Verify `seller_sig`, expiry/clock-skew at `now_unix`, all embedded proofs/reviews, and
-    /// optional local `viewer_wot` standing & revocation gates.
+    /// optional local `viewer_wot` standing & revocation gates (fails closed if
+    /// `selective_merkle_proofs` is non-empty; pass a verifier-pinned manifest via
+    /// [`Self::verify_with_manifest`]).
     pub fn verify(
         &self,
         viewer_wot: Option<&WotGraph>,
         now_unix: u64,
     ) -> Result<StandingVerificationReport, String> {
-        self.verify_with_replay_store(viewer_wot, None, now_unix)
+        self.verify_with_manifest(viewer_wot, None, now_unix)
+    }
+
+    /// Verify `seller_sig`, expiry/clock-skew at `now_unix`, all embedded proofs/reviews,
+    /// optional `viewer_wot` standing/revocation gates, and any `selective_merkle_proofs`
+    /// strictly against the caller's `pinned_manifest`.
+    pub fn verify_with_manifest(
+        &self,
+        viewer_wot: Option<&WotGraph>,
+        pinned_manifest: Option<&OrderedTrustManifest>,
+        now_unix: u64,
+    ) -> Result<StandingVerificationReport, String> {
+        self.verify_with_opt_replay_store_and_manifest(
+            viewer_wot,
+            pinned_manifest,
+            None,
+            now_unix,
+        )
     }
 
     /// Full verification with optional persistent [`SingleUseStore`] one-time burn for every
-    /// [`AnonymousReview`] `token_id` (burns are committed ONLY after all stateless signature,
-    /// expiry, and WoT checks succeed).
+    /// [`AnonymousReview`] `token_id` (fails closed if `selective_merkle_proofs` is non-empty).
     pub fn verify_with_replay_store(
         &self,
         viewer_wot: Option<&WotGraph>,
+        replay_store: Option<&SingleUseStore>,
+        now_unix: u64,
+    ) -> Result<StandingVerificationReport, String> {
+        self.verify_with_opt_replay_store_and_manifest(viewer_wot, None, replay_store, now_unix)
+    }
+
+    /// Full verification against an explicit verifier-pinned `pinned_manifest` AND persistent
+    /// [`SingleUseStore`] one-time review-token replay protection.
+    pub fn verify_with_replay_store_and_manifest(
+        &self,
+        viewer_wot: Option<&WotGraph>,
+        pinned_manifest: Option<&OrderedTrustManifest>,
+        replay_store: &mut SingleUseStore,
+        now_unix: u64,
+    ) -> Result<StandingVerificationReport, String> {
+        self.verify_with_opt_replay_store_and_manifest(
+            viewer_wot,
+            pinned_manifest,
+            Some(&*replay_store),
+            now_unix,
+        )
+    }
+
+    /// Full verification with optional `pinned_manifest` and optional `replay_store`.
+    pub fn verify_with_opt_replay_store_and_manifest(
+        &self,
+        viewer_wot: Option<&WotGraph>,
+        pinned_manifest: Option<&OrderedTrustManifest>,
         replay_store: Option<&SingleUseStore>,
         now_unix: u64,
     ) -> Result<StandingVerificationReport, String> {
@@ -1661,7 +1750,7 @@ impl PrivacyStandingPassport {
             return Err("PrivacyStandingPassport ECDSA seller_sig invalid".to_string());
         }
         let (report, pending_burns) =
-            self.validate_and_verify_inner(viewer_wot, Some(now_unix))?;
+            self.validate_and_verify_inner(viewer_wot, pinned_manifest, true, Some(now_unix))?;
         if let Some(store) = replay_store {
             for burn_pt in pending_burns {
                 store
@@ -1672,7 +1761,7 @@ impl PrivacyStandingPassport {
         Ok(report)
     }
 
-    /// Serialize to canonical deterministic JSON.
+    /// Serialize to canonical deterministic JSON (never embedding an untrusted `OrderedTrustManifest`).
     pub fn to_json(&self) -> String {
         let level_fields = match &self.level {
             StandingDisclosureLevel::ZeroHistoryStealth => {
@@ -1694,7 +1783,6 @@ impl PrivacyStandingPassport {
                 min_rating_stars,
                 blind_reviews,
                 selective_merkle_proofs,
-                trusted_manifest,
             } => {
                 let reviews_json: Vec<String> =
                     blind_reviews.iter().map(AnonymousReview::to_json).collect();
@@ -1702,16 +1790,11 @@ impl PrivacyStandingPassport {
                     .iter()
                     .map(serialize_selective_receipt_proof_json)
                     .collect();
-                let manifest_json = match trusted_manifest {
-                    Some(m) => serialize_trust_manifest_json(m),
-                    None => "null".to_string(),
-                };
                 format!(
-                    "\"tier\":\"curated_blind_reviews_and_selective_merkle\",\"min_rating_stars\":{},\"blind_reviews\":[{}],\"selective_merkle_proofs\":[{}],\"trusted_manifest\":{}",
+                    "\"tier\":\"curated_blind_reviews_and_selective_merkle\",\"min_rating_stars\":{},\"blind_reviews\":[{}],\"selective_merkle_proofs\":[{}]",
                     min_rating_stars,
                     reviews_json.join(","),
-                    merkle_json.join(","),
-                    manifest_json
+                    merkle_json.join(",")
                 )
             }
             StandingDisclosureLevel::FullPublicPassport {
@@ -1744,8 +1827,8 @@ impl PrivacyStandingPassport {
     }
 
     /// Parse a [`PrivacyStandingPassport`] from untrusted JSON (`<= 256 KiB`) without running
-    /// wall-clock or WoT verification yet (follow with [`Self::verify`] or
-    /// [`Self::verify_with_replay_store`]).
+    /// wall-clock or WoT verification yet (follow with [`Self::verify_with_manifest`] or
+    /// [`Self::verify_with_replay_store_and_manifest`]).
     pub fn from_unverified_json(json: &str) -> Result<Self, String> {
         if json.len() > MAX_STANDING_PASSPORT_JSON_BYTES {
             return Err(format!(
@@ -1754,6 +1837,12 @@ impl PrivacyStandingPassport {
             ));
         }
         let fields = parse_json_root_object(json)?;
+        if fields.iter().any(|(k, _)| k == "trusted_manifest") {
+            return Err(
+                "self-supplied 'trusted_manifest' is forbidden inside PrivacyStandingPassport; supply a verifier-pinned OrderedTrustManifest out-of-band"
+                    .to_string(),
+            );
+        }
         let schema = field_unique_str(&fields, "schema")?.ok_or("missing 'schema'")?;
         if schema != "mastercoin-freebay-standing-v1" {
             return Err(format!("unsupported standing passport schema '{schema}'"));
@@ -1797,16 +1886,10 @@ impl PrivacyStandingPassport {
                 let sp_arr = field_unique_array(&fields, "selective_merkle_proofs")?
                     .ok_or("missing 'selective_merkle_proofs'")?;
                 let selective_merkle_proofs = parse_selective_proof_array(sp_arr)?;
-                let trusted_manifest = match field_unique_nullable_object(&fields, "trusted_manifest")?
-                {
-                    Some(obj) => Some(parse_trust_manifest_fields(obj)?),
-                    None => None,
-                };
                 StandingDisclosureLevel::CuratedBlindReviewsAndSelectiveMerkle {
                     min_rating_stars,
                     blind_reviews,
                     selective_merkle_proofs,
-                    trusted_manifest,
                 }
             }
             "full_public_passport" => {
@@ -1843,14 +1926,26 @@ impl PrivacyStandingPassport {
         })
     }
 
-    /// Parse and cryptographically verify a [`PrivacyStandingPassport`] from untrusted JSON.
+    /// Parse and cryptographically verify a [`PrivacyStandingPassport`] from untrusted JSON
+    /// (delegates with `pinned_manifest = None`; fails closed if `selective_merkle_proofs` is non-empty).
     pub fn from_verified_json(
         json: &str,
         viewer_wot: Option<&WotGraph>,
         now_unix: u64,
     ) -> Result<(Self, StandingVerificationReport), String> {
+        Self::from_verified_json_with_manifest(json, viewer_wot, None, now_unix)
+    }
+
+    /// Parse and cryptographically verify a [`PrivacyStandingPassport`] from untrusted JSON
+    /// against an explicit verifier-pinned `pinned_manifest`.
+    pub fn from_verified_json_with_manifest(
+        json: &str,
+        viewer_wot: Option<&WotGraph>,
+        pinned_manifest: Option<&OrderedTrustManifest>,
+        now_unix: u64,
+    ) -> Result<(Self, StandingVerificationReport), String> {
         let passport = Self::from_unverified_json(json)?;
-        let report = passport.verify(viewer_wot, now_unix)?;
+        let report = passport.verify_with_manifest(viewer_wot, pinned_manifest, now_unix)?;
         Ok((passport, report))
     }
 }
@@ -2579,25 +2674,35 @@ fn parse_selective_proof_array(arr: &[JsonVal]) -> Result<Vec<SelectiveReceiptPr
     Ok(out)
 }
 
-/// Parse a JSON bundle containing `{"trusted_manifest": {...}, "selective_merkle_proofs": [...]}`
-/// for CLI `standing-create --selective-merkle-file <path>`.
+/// Parse a JSON bundle containing `{"selective_merkle_proofs": [...]}` (or a single
+/// [`SelectiveReceiptProof`] object) for CLI `standing-create --selective-merkle-file <path>`.
 pub fn parse_selective_merkle_bundle_json(
     json: &str,
-) -> Result<(Vec<SelectiveReceiptProof>, Option<OrderedTrustManifest>), String> {
+) -> Result<Vec<SelectiveReceiptProof>, String> {
     if json.len() > MAX_STANDING_PASSPORT_JSON_BYTES {
         return Err(format!(
             "selective merkle bundle exceeds {MAX_STANDING_PASSPORT_JSON_BYTES} byte cap"
         ));
     }
     let fields = parse_json_root_object(json)?;
-    let sp_arr = field_unique_array(&fields, "selective_merkle_proofs")?
-        .ok_or("missing 'selective_merkle_proofs' array")?;
-    let proofs = parse_selective_proof_array(sp_arr)?;
-    let manifest = match field_unique_nullable_object(&fields, "trusted_manifest")? {
-        Some(obj) => Some(parse_trust_manifest_fields(obj)?),
-        None => None,
-    };
-    Ok((proofs, manifest))
+    if let Some(sp_arr) = field_unique_array(&fields, "selective_merkle_proofs")? {
+        return parse_selective_proof_array(sp_arr);
+    }
+    Ok(vec![parse_selective_receipt_proof_fields(&fields)?])
+}
+
+/// Parse a verifier-pinned [`OrderedTrustManifest`] from JSON (`--trust-manifest <path>`).
+pub fn parse_trust_manifest_json(json: &str) -> Result<OrderedTrustManifest, String> {
+    if json.len() > MAX_STANDING_PASSPORT_JSON_BYTES {
+        return Err(format!(
+            "OrderedTrustManifest JSON exceeds {MAX_STANDING_PASSPORT_JSON_BYTES} byte cap"
+        ));
+    }
+    let fields = parse_json_root_object(json)?;
+    if let Some(nested) = field_unique_nullable_object(&fields, "trusted_manifest")? {
+        return parse_trust_manifest_fields(nested);
+    }
+    parse_trust_manifest_fields(&fields)
 }
 
 /// Parse an [`IdentityCard`] from JSON (`{"kind":"card",...}` or `IdentityCard::to_json()`).
@@ -2887,7 +2992,7 @@ mod tests {
         // 4. Adversarial: non-zero trailing padding byte (validly re-MACed by malicious sender!) MUST fail closed!
         let nonce = [0x33u8; 16];
         let tag = circle_key.routing_tag();
-        let raw_json = FreebayFeedArtifact::Listing(listing_small.clone()).to_json();
+        let raw_json = serialize_signed_listing_json(&listing_small);
         let mut dirty_pad = vec![0u8; SEALED_BUCKET_4K_BYTES];
         dirty_pad[0..4].copy_from_slice(&(raw_json.len() as u32).to_be_bytes());
         dirty_pad[4..4 + raw_json.len()].copy_from_slice(raw_json.as_bytes());
@@ -2920,7 +3025,7 @@ mod tests {
         assert!(pad_err.contains("trailing padding"), "got: {pad_err}");
 
         // 5. Adversarial: expired envelope, future clock-skew envelope, immortal TTL > MAX_LISTING_TTL_SECS,
-        //    non-standard bucket size, and DirectSubaddressOnly listing rejected!
+        //    non-standard bucket size, Public listing (Hardening-4), and DirectSubaddressOnly listing rejected!
         assert!(sealed_4k
             .try_unseal(circle_key.as_bytes(), listing_small.expires_at_unix)
             .is_err());
@@ -2939,6 +3044,46 @@ mod tests {
         let mut bad_bucket = sealed_4k.clone();
         bad_bucket.ciphertext.truncate(2048);
         assert!(bad_bucket.validate_structure().is_err());
+
+        // Hardening-4: Public listing rejected by `SealedFreebayListing::seal` AND rejected by `try_unseal`
+        // even if manually encrypted & validly MACed inside an FBP1 ciphertext!
+        let public_listing = make_listing(
+            &seller_sk,
+            arb_sk.compressed_pubkey(),
+            ListingVisibility::Public,
+            "Public Item Cannot Be Circle Sealed",
+            32,
+            now - 5,
+        );
+        assert!(SealedFreebayListing::seal(&public_listing, circle_key.as_bytes(), None, now).is_err());
+        let pub_raw_json = serialize_signed_listing_json(&public_listing);
+        let mut pub_pad = vec![0u8; SEALED_BUCKET_4K_BYTES];
+        pub_pad[0..4].copy_from_slice(&(pub_raw_json.len() as u32).to_be_bytes());
+        pub_pad[4..4 + pub_raw_json.len()].copy_from_slice(pub_raw_json.as_bytes());
+        let pub_ct = xor_sealed_keystream(&enc_k, &nonce, &pub_pad);
+        let pub_mac = compute_sealed_listing_mac(
+            &mac_k,
+            SEALED_LISTING_VERSION,
+            SealedListingBucket::Bucket4K,
+            &nonce,
+            &tag,
+            public_listing.created_at_unix,
+            public_listing.expires_at_unix,
+            &pub_ct,
+        );
+        let forged_pub_sealed = SealedFreebayListing {
+            version: SEALED_LISTING_VERSION,
+            bucket: SealedListingBucket::Bucket4K,
+            nonce,
+            circle_routing_tag: tag,
+            created_at_unix: public_listing.created_at_unix,
+            expires_at_unix: public_listing.expires_at_unix,
+            ciphertext: pub_ct,
+            mac: pub_mac,
+        };
+        assert!(forged_pub_sealed
+            .try_unseal(circle_key.as_bytes(), now)
+            .is_err());
 
         let direct_quote = make_listing(
             &seller_sk,
@@ -3193,17 +3338,174 @@ mod tests {
                 min_rating_stars: 4,
                 blind_reviews: vec![rev1.clone(), rev2.clone()],
                 selective_merkle_proofs: vec![sel_proof],
-                trusted_manifest: Some(manifest),
             },
         )
         .expect("sign CuratedBlindReviewsAndSelectiveMerkle");
-        let (rt_curated, rep_curated) =
-            PrivacyStandingPassport::from_verified_json(&p_curated.to_json(), Some(&wot), now)
-                .expect("roundtrip CuratedBlindReviewsAndSelectiveMerkle");
+
+        // BLOCKING-1: verifying a passport carrying non-empty `selective_merkle_proofs` WITHOUT a
+        // verifier-pinned `OrderedTrustManifest` (`pinned_manifest = None`) MUST fail closed!
+        let missing_manifest_err = p_curated.verify(Some(&wot), now).unwrap_err();
+        assert!(
+            missing_manifest_err.contains("verifier-pinned OrderedTrustManifest"),
+            "got: {missing_manifest_err}"
+        );
+        assert!(p_curated.verify_signature_only().is_err());
+
+        // Sneaking `"trusted_manifest"` into untrusted JSON MUST also fail closed!
+        let injected_manifest_json = p_curated.to_json().replace(
+            "\"selective_merkle_proofs\":",
+            &format!(
+                "\"trusted_manifest\":{},\"selective_merkle_proofs\":",
+                serialize_trust_manifest_json(&manifest)
+            ),
+        );
+        assert!(PrivacyStandingPassport::from_unverified_json(&injected_manifest_json).is_err());
+
+        // With the buyer's explicit pinned `manifest`, roundtrip & verification succeed!
+        let (rt_curated, rep_curated) = PrivacyStandingPassport::from_verified_json_with_manifest(
+            &p_curated.to_json(),
+            Some(&wot),
+            Some(&manifest),
+            now,
+        )
+        .expect("roundtrip CuratedBlindReviewsAndSelectiveMerkle with pinned manifest");
         assert_eq!(rt_curated, p_curated);
         assert_eq!(rep_curated.verified_blind_reviews, 2);
         assert_eq!(rep_curated.independent_issuer_reviews, 2);
         assert_eq!(rep_curated.selective_merkle_proofs_verified, 1);
+
+        // BLOCKING-1A regression: seller-minted `SelectiveReceiptProof` signed by a throwaway
+        // `fake_witness_sk` (`TrustVerdict::Untrusted`, not `Revoked`) MUST fail closed against
+        // both `None` AND the buyer's pinned `manifest`!
+        let fake_witness_sk = sk(91);
+        let fake_manifest = OrderedTrustManifest::new(WitnessKeyGeneration {
+            key_id: "attacker-self-witness".to_string(),
+            generation: 1,
+            pubkey: fake_witness_sk.compressed_pubkey(),
+        })
+        .unwrap();
+        let fake_ckpt =
+            SignedWitnessCheckpoint::sign_v1(&journal, 2, now - 39, &fake_witness_sk).unwrap();
+        let fake_sel_proof = sign_and_export_selective_receipt_proof(
+            &journal,
+            &fake_ckpt,
+            &fake_manifest,
+            [0x52; 32],
+            OutPoint {
+                txid: [0x62; 32],
+                vout: 2,
+            },
+            31,
+            sha256(b"policy-v1"),
+            120_000_000,
+            0,
+            120_000_000,
+            0,
+            vec![1],
+            now - 35,
+            &seller_sk,
+        )
+        .unwrap();
+        let p_fake_witness = PrivacyStandingPassport::create_signed(
+            &seller_sk,
+            now - 20,
+            now + 86_400,
+            StandingDisclosureLevel::CuratedBlindReviewsAndSelectiveMerkle {
+                min_rating_stars: 4,
+                blind_reviews: Vec::new(),
+                selective_merkle_proofs: vec![fake_sel_proof],
+            },
+        )
+        .unwrap();
+        assert!(p_fake_witness.verify(Some(&wot), now).is_err());
+        assert!(
+            p_fake_witness
+                .verify_with_manifest(Some(&wot), Some(&manifest), now)
+                .is_err(),
+            "BLOCKING-1A: throwaway fake_witness_sk MUST fail against buyer's pinned manifest!"
+        );
+
+        // BLOCKING-1B regression: seller-minted `V2Rotated` `SelectiveReceiptProof` using an
+        // attacker-injected `generation: 2` key under the REAL witness's `genesis_pubkey` MUST
+        // fail closed against the buyer's real pinned `manifest`!
+        let attacker_gen2_sk = sk(92);
+        let mut forged_rot_manifest = manifest.clone();
+        forged_rot_manifest
+            .rotate_key(WitnessKeyGeneration {
+                key_id: "forged-gen-2".to_string(),
+                generation: 2,
+                pubkey: attacker_gen2_sk.compressed_pubkey(),
+            })
+            .unwrap();
+        let forged_v2_ckpt = SignedWitnessCheckpoint::sign_v2(
+            &journal,
+            2,
+            now - 38,
+            &witness_sk.compressed_pubkey(),
+            "forged-gen-2",
+            2,
+            &attacker_gen2_sk,
+        )
+        .unwrap();
+        let forged_v2_proof = sign_and_export_selective_receipt_proof(
+            &journal,
+            &forged_v2_ckpt,
+            &forged_rot_manifest,
+            [0x52; 32],
+            OutPoint {
+                txid: [0x62; 32],
+                vout: 2,
+            },
+            31,
+            sha256(b"policy-v1"),
+            120_000_000,
+            0,
+            120_000_000,
+            0,
+            vec![1],
+            now - 35,
+            &seller_sk,
+        )
+        .unwrap();
+        let p_forged_v2 = PrivacyStandingPassport::create_signed(
+            &seller_sk,
+            now - 20,
+            now + 86_400,
+            StandingDisclosureLevel::CuratedBlindReviewsAndSelectiveMerkle {
+                min_rating_stars: 4,
+                blind_reviews: Vec::new(),
+                selective_merkle_proofs: vec![forged_v2_proof.clone()],
+            },
+        )
+        .unwrap();
+        assert!(
+            p_forged_v2
+                .verify_with_manifest(Some(&wot), Some(&manifest), now)
+                .is_err(),
+            "BLOCKING-1B: forged V2Rotated generation-2 key under real genesis_pubkey MUST fail closed!"
+        );
+
+        // Also check rotated witness key WoT revocation: even if `forged_rot_manifest` WERE pinned,
+        // revoking `attacker_gen2_sk` in `wot` causes `verify_with_manifest` to fail closed!
+        let mut wot_rev_rot = wot.clone();
+        wot_rev_rot
+            .ingest_attestation(
+                WotAttestation::create_signed(
+                    &seed_sk,
+                    attacker_gen2_sk.compressed_pubkey(),
+                    WotRole::Arbiter,
+                    AttestationKind::Revoke {
+                        reason_hash: sha256(b"compromised-gen2-witness"),
+                    },
+                    now,
+                    [0u8; 32],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        assert!(p_forged_v2
+            .verify_with_manifest(Some(&wot_rev_rot), Some(&forged_rot_manifest), now)
+            .is_err());
 
         // Adversarial Tier 3: duplicate `token_id` within passport rejected!
         assert!(PrivacyStandingPassport::create_signed(
@@ -3214,7 +3516,6 @@ mod tests {
                 min_rating_stars: 4,
                 blind_reviews: vec![rev1.clone(), rev1.clone()],
                 selective_merkle_proofs: Vec::new(),
-                trusted_manifest: None,
             },
         )
         .is_err());
@@ -3226,19 +3527,29 @@ mod tests {
             "mc_freebay_standing_su_{}.wal",
             hex::encode(&rnd)
         ));
-        let su_store = SingleUseStore::create(&wal_path).unwrap();
+        let mut su_store = SingleUseStore::create(&wal_path).unwrap();
         p_curated
-            .verify_with_replay_store(Some(&wot), Some(&su_store), now)
+            .verify_with_replay_store_and_manifest(
+                Some(&wot),
+                Some(&manifest),
+                &mut su_store,
+                now,
+            )
             .expect("first verification burns review tokens cleanly");
         assert!(
             p_curated
-                .verify_with_replay_store(Some(&wot), Some(&su_store), now)
+                .verify_with_replay_store_and_manifest(
+                    Some(&wot),
+                    Some(&manifest),
+                    &mut su_store,
+                    now
+                )
                 .is_err(),
             "replaying already-burned AnonymousReview token_id against SingleUseStore MUST fail closed"
         );
         let _ = std::fs::remove_file(&wal_path);
 
-        // Tier 4: FullPublicPassport
+        // Tier 4: FullPublicPassport (+ BLOCKING-3 revoked review token issuer gate!)
         let card = IdentityCard::create_signed(
             &seller_sk,
             WotRole::Seller,
@@ -3268,6 +3579,32 @@ mod tests {
         assert_eq!(rep_full.distinct_happy_blinded_proofs, 1);
         assert_eq!(rep_full.verified_blind_reviews, 1);
 
+        // BLOCKING-3 regression: when `arb_sk` (who blind-issued `rev1`'s token) is revoked in
+        // `viewer_wot` while `seller_sk` remains unrevoked, `FullPublicPassport::verify` MUST fail closed!
+        let mut wot_revoked_arb = wot.clone();
+        wot_revoked_arb
+            .ingest_attestation(
+                WotAttestation::create_signed(
+                    &seed_sk,
+                    arb_sk.compressed_pubkey(),
+                    WotRole::Arbiter,
+                    AttestationKind::Revoke {
+                        reason_hash: sha256(b"revoked-review-arbiter"),
+                    },
+                    now + 1,
+                    [0u8; 32],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let rev_arb_err = p_full
+            .verify(Some(&wot_revoked_arb), now + 2)
+            .unwrap_err();
+        assert!(
+            rev_arb_err.contains("token issuer is actively revoked"),
+            "got: {rev_arb_err}"
+        );
+
         // Adversarial: tampered `seller_sig` fails closed!
         let mut tampered_sig = p_full.clone();
         let last_idx = tampered_sig.seller_sig.len() - 1;
@@ -3289,12 +3626,18 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        for p in [&p_stealth, &p_thresh, &p_curated, &p_full] {
+        for p in [&p_stealth, &p_thresh, &p_full] {
             assert!(
                 p.verify(Some(&wot), now + 2).is_err(),
                 "revoked seller passport MUST fail closed under viewer_wot"
             );
         }
+        assert!(
+            p_curated
+                .verify_with_manifest(Some(&wot), Some(&manifest), now + 2)
+                .is_err(),
+            "revoked seller Tier-3 passport MUST fail closed even with valid pinned manifest"
+        );
     }
 
     #[test]

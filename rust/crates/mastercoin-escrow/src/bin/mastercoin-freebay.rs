@@ -14,7 +14,8 @@ use mastercoin_escrow::{
     decode_freebay_dcan_anchor, ensure_provenance_clear_for_checkout_with_wot,
     load_or_new_wot_graph, parse_address_for_network, parse_anonymous_reviews_collection_json,
     parse_blinded_proofs_collection_json, parse_identity_card_json,
-    parse_selective_merkle_bundle_json, sync_mirror_into_directory_with_privacy,
+    parse_selective_merkle_bundle_json, parse_signed_listing_json, parse_trust_manifest_json,
+    serialize_signed_listing_json, sync_mirror_into_directory_with_privacy,
     verify_freebay_dcan_provenance_proof, CircleListingKey, FreebayCategory,
     FreebayDcanProvenanceLog, FreebayDcanProvenanceProof, FreebayDirectory, FreebayFeedArtifact,
     FreebayListingKind, FreebayMirrorClient, FreebayMirrorServer, FreebayPropertyVaultBinding,
@@ -89,8 +90,8 @@ fn print_usage() {
          \x20                 [--min-rating <1..5>] [--reviews-file <json>]\n\
          \x20                 [--selective-merkle-file <json>] [--card-file <json>]\n\
          \x20                 [--created-at <u64>] [--ttl-secs <u64>] [--out <passport.json>]\n\
-         \x20 standing-verify --file <passport.json> [--wot-store <path>] [--replay-store <wal>]\n\
-         \x20                 [--timestamp <u64>]\n\
+         \x20 standing-verify --file <passport.json> [--wot-store <path>] [--trust-manifest <json>]\n\
+         \x20                 [--replay-store <wal>] [--timestamp <u64>]\n\
          \x20 dcan-prove (--wif <wif> | --wif-file <path>) --listing-file <listing.json>\n\
          \x20            --vault-id <str>\n\
          \x20            --event <title-minted|inspection-passed|service-record|warranty-issued|legal-hold-placed|legal-hold-released>\n\
@@ -656,7 +657,7 @@ fn cmd_listing_create(args: &[String]) -> Result<(), String> {
     };
     listing.sign(&seller_sk)?;
 
-    let json = FreebayFeedArtifact::Listing(listing).to_json();
+    let json = serialize_signed_listing_json(&listing);
     emit_output(&json, flags.get("--out"))
 }
 
@@ -727,7 +728,7 @@ fn cmd_listing_unseal(args: &[String]) -> Result<(), String> {
 
     match sealed.try_unseal(circle_key.as_bytes(), now_unix)? {
         Some(listing) => {
-            let listing_json = FreebayFeedArtifact::Listing(listing.clone()).to_json();
+            let listing_json = serialize_signed_listing_json(&listing);
             if let Some(p) = flags.get("--out") {
                 write_json_atomic(Path::new(p), &listing_json)?;
             }
@@ -821,23 +822,21 @@ fn cmd_standing_create(args: &[String]) -> Result<(), String> {
                 }
                 None => Vec::new(),
             };
-            let (selective_merkle_proofs, trusted_manifest) =
-                match flags.get("--selective-merkle-file") {
-                    Some(p) => {
-                        let raw = read_bounded_utf8_file(
-                            p,
-                            MAX_STANDING_PASSPORT_JSON_BYTES,
-                            "--selective-merkle-file",
-                        )?;
-                        parse_selective_merkle_bundle_json(&raw)?
-                    }
-                    None => (Vec::new(), None),
-                };
+            let selective_merkle_proofs = match flags.get("--selective-merkle-file") {
+                Some(p) => {
+                    let raw = read_bounded_utf8_file(
+                        p,
+                        MAX_STANDING_PASSPORT_JSON_BYTES,
+                        "--selective-merkle-file",
+                    )?;
+                    parse_selective_merkle_bundle_json(&raw)?
+                }
+                None => Vec::new(),
+            };
             StandingDisclosureLevel::CuratedBlindReviewsAndSelectiveMerkle {
                 min_rating_stars,
                 blind_reviews,
                 selective_merkle_proofs,
-                trusted_manifest,
             }
         }
         "full-passport" | "full-public-passport" | "full_public_passport" => {
@@ -895,7 +894,13 @@ fn cmd_standing_create(args: &[String]) -> Result<(), String> {
 fn cmd_standing_verify(args: &[String]) -> Result<(), String> {
     let flags = parse_flags(
         args,
-        &["--file", "--wot-store", "--replay-store", "--timestamp"],
+        &[
+            "--file",
+            "--wot-store",
+            "--trust-manifest",
+            "--replay-store",
+            "--timestamp",
+        ],
     )?;
 
     let raw = read_bounded_utf8_file(
@@ -906,6 +911,17 @@ fn cmd_standing_verify(args: &[String]) -> Result<(), String> {
     let passport = PrivacyStandingPassport::from_unverified_json(&raw)?;
     let wot_opt = match flags.get("--wot-store") {
         Some(p) => Some(load_or_new_wot_graph(Path::new(p))?),
+        None => None,
+    };
+    let manifest_opt = match flags.get("--trust-manifest") {
+        Some(p) => {
+            let m_raw = read_bounded_utf8_file(
+                p,
+                MAX_STANDING_PASSPORT_JSON_BYTES,
+                "--trust-manifest",
+            )?;
+            Some(parse_trust_manifest_json(&m_raw)?)
+        }
         None => None,
     };
     let store_opt = match flags.get("--replay-store") {
@@ -931,8 +947,12 @@ fn cmd_standing_verify(args: &[String]) -> Result<(), String> {
         None => now_unix_secs()?,
     };
 
-    let report =
-        passport.verify_with_replay_store(wot_opt.as_ref(), store_opt.as_ref(), now_unix)?;
+    let report = passport.verify_with_opt_replay_store_and_manifest(
+        wot_opt.as_ref(),
+        manifest_opt.as_ref(),
+        store_opt.as_ref(),
+        now_unix,
+    )?;
     println!("{}", report.to_json());
     Ok(())
 }
@@ -1004,13 +1024,7 @@ fn cmd_listing_update(args: &[String]) -> Result<(), String> {
 
 fn load_verified_listing_file(path: &str) -> Result<SignedFreebayListing, String> {
     let raw = read_bounded_utf8_file(path, MAX_FREEBAY_ARTIFACT_JSON_BYTES, "listing file")?;
-    match FreebayFeedArtifact::from_verified_json(&raw)? {
-        FreebayFeedArtifact::Listing(l) => Ok(l),
-        other => Err(format!(
-            "expected 'listing' artifact in '{path}', got '{}'",
-            other.kind_str()
-        )),
-    }
+    parse_signed_listing_json(&raw)
 }
 
 fn load_verified_proof_file(path: &str) -> Result<FreebayDcanProvenanceProof, String> {
