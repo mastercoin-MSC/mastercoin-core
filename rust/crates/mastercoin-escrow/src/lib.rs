@@ -15,6 +15,7 @@
 
 pub mod commerce_link;
 pub mod commercial_desk;
+pub mod digital_goods;
 pub mod dispute;
 pub mod dlc;
 pub mod flow;
@@ -39,6 +40,17 @@ pub use commercial_desk::{
     COMMERCIAL_DESK_VERSION, COMMERCIAL_GENESIS_CHAIN_HASH, MAX_MILESTONES, MAX_PUNCH_LIST_ITEMS,
     MAX_RETAINAGE_BPS, MAX_SUPPLIER_SPLITS_PER_MILESTONE, MAX_WARRANTIES_PER_PASSPORT,
     WARRANTY_PASSPORT_DCAN_PROFILE,
+};
+pub use digital_goods::{
+    build_digital_good_purchase_tx, buyer_extract_secret_from_settled_tx,
+    buyer_sign_purchase_adaptor, derive_digital_good_listing_id, encrypt_digital_good_payload,
+    seller_verify_and_settle_purchase, unlock_digital_good, verify_activated_license,
+    verify_digital_good_fraud_proof, ActivatedDigitalLicense, DigitalGoodCiphertext,
+    DigitalGoodFraudProof, DigitalGoodKind, DigitalGoodPurchaseDraft, DigitalGoodUnlockOutcome,
+    DigitalGoodsOffer, LicenseGrantTerms, DIGITAL_GOODS_OFFER_DOMAIN,
+    DIGITAL_GOOD_CIPHERTEXT_HASH_DOMAIN, DIGITAL_GOOD_CIPHERTEXT_MAC_DOMAIN,
+    DIGITAL_GOOD_CIPHERTEXT_VERSION, MAX_DIGITAL_GOOD_PLAINTEXT_BYTES, MAX_EXTRA_FEE_INPUTS,
+    MAX_LICENSE_PRODUCT_ID_BYTES, MAX_LICENSE_TIER_BYTES, MAX_SCRIPT_SIZE,
 };
 pub use dispute::{
     compute_dispute_payout_split, DisputeError, DisputeFreezeEvent, DisputeOutcome,
