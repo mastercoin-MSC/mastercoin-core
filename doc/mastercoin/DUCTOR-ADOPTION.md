@@ -863,3 +863,24 @@ rules on `main`, and carries the attribution block from [Credit](#credit).
       `verify_offline_receipt_proof` rejecting 1-unit payout mutations,
       policy-hash mutations, corrupted early journal entries, and out-of-window
       leaf indices (`cargo test --release --manifest-path rust/Cargo.toml -p mastercoin-escrow`).
+
+### Deliverable D-6 — Live Record Contract v1, Property Vault, Legal-Hold Fence & Bitcoin L1 `DCAN` Proofs (`#269` / `#273` / `#307` / `#309` / `#322` / `#323` pattern) — **SHIPPED**
+
+- [x] [`rust/crates/mastercoin-escrow/src/record_contract.rs`](../../rust/crates/mastercoin-escrow/src/record_contract.rs)
+      implements the full Record Contract state machine natively in `std`-only
+      Rust (moving beyond upstream's synthetic-only fixtures into live
+      cryptographically signed execution): signed quotes with expiry refusal,
+      dual-signed extra work/corrections, Owner + Lender payment lanes
+      (repeated owner funding never satisfies the lender lane), prompt early
+      settlement callbacks with `#309` hold-matched enforcement, `PropertyVault`
+      sale/controller handoff, M-of-N co-owners, pre-checked recovery (`56ba52c0`,
+      zero controller-key hash on unknown recipient), split/merge lineage,
+      unified survey/permit/financing/warranty grant evaluation (decoupled from
+      separate typed `WarrantyManufacturerReply`), `#307`/`#317` immutable
+      decision evidence, `#323` legal-hold deletion fencing, `#322` public-schema
+      privacy leak detection, and live 65-byte Bitcoin L1 `DCAN` RFC 9162 §2.1
+      anchoring + selective-disclosure inclusion proofs.
+- [x] [`contrib/mastercoin/tools/record_contract_verify.py`](../../contrib/mastercoin/tools/record_contract_verify.py)
+      and [`test_record_contract_verify.py`](../../contrib/mastercoin/tools/tests/test_record_contract_verify.py)
+      provide an independent second-language (`stdlib` Python) offline reader
+      for `DCAN` selective proofs, grant rules, and public-schema privacy checks.
