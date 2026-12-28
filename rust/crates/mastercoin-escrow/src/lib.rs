@@ -75,12 +75,13 @@ pub use receipt_merkle::{
     MAX_WITNESS_KEY_ID_BYTES, MAX_WITNESS_PREFIX_ENTRIES,
 };
 pub use record_contract::{
-    assert_no_private_leak, evaluate_grant, verify_record_selective_proof, DecisionEvidence,
-    GrantEvaluation, GrantKind, LegalHold, PaymentLane, ProjectStatus, PropertyVault,
-    RecordContractError, RecordProject, RecordSelectiveProof, SignedGrantRequest,
-    SignedPaymentCallback, SignedProjectQuote, SubmittedPayment, VaultStatus,
-    WarrantyManufacturerReply, KNOWN_CLAIM_POLICIES, MAX_CO_OWNERS, MAX_LEGAL_HOLDS_PER_VAULT,
-    MAX_PRIVATE_FIELDS_SCAN, MAX_RECOVERY_RECIPIENTS, MAX_SPLIT_CHILDREN,
+    assert_no_private_leak, compute_evidence_chain_hash_hex, evaluate_grant,
+    verify_record_selective_proof, DecisionEvidence, GrantEvaluation, GrantKind, LegalHold,
+    PaymentLane, ProjectStatus, PropertyVault, RecordContractError, RecordProject,
+    RecordSelectiveProof, SignedDisputeClearance, SignedGrantRequest, SignedPaymentCallback,
+    SignedProjectQuote, SubmittedPayment, VaultStatus, WarrantyManufacturerReply,
+    KNOWN_CLAIM_POLICIES, MAX_CO_OWNERS, MAX_LEGAL_HOLDS_PER_VAULT, MAX_PRIVATE_FIELDS_SCAN,
+    MAX_RECOVERY_RECIPIENTS, MAX_SPLIT_CHILDREN, RECORD_CHAIN_GENESIS_HEX,
     RECORD_CONTRACT_DCAN_PROFILE, RECORD_CONTRACT_DOMAIN, RECORD_CONTRACT_VERSION,
 };
 pub use reputation::{

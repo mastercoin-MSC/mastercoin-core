@@ -40,6 +40,9 @@ MAX_DUCTOR_WITNESS_WINDOW = 50_000
 DUCTOR_MERKLE_LEAF_PREFIX = b"\x00sj-chain-hash-v1\n"
 DUCTOR_MERKLE_NODE_PREFIX = b"\x01"
 RECORD_CONTRACT_DCAN_PROFILE = "mastercoin-record-contract/v1"
+RECORD_CHAIN_DOMAIN = b"mastercoin-record-chain-v1\x00"
+RECORD_CHAIN_GENESIS_HEX = "00" * 32
+MAX_TEXT_FIELD_BYTES = 4_096
 
 KNOWN_CLAIM_POLICIES = frozenset({
     "standard-v1",
@@ -68,8 +71,65 @@ class RecordVerifyError(ValueError):
     """Fail-closed error with structured `deny/<reason>` prefix."""
 
 
-def is_canonical_hex64(value: str) -> bool:
+def is_canonical_hex64(value: Any) -> bool:
     return isinstance(value, str) and bool(_HEX64_RE.match(value))
+
+
+def _push_lp_bytes(buf: bytearray, data: bytes) -> None:
+    buf.extend(struct.pack(">I", len(data)))
+    buf.extend(data)
+
+
+def _push_lp_str(buf: bytearray, text: str) -> None:
+    _push_lp_bytes(buf, text.encode("utf-8"))
+
+
+def validate_nonempty_id(field: str, val: Any) -> str:
+    if not isinstance(val, str):
+        raise RecordVerifyError(f"deny/invalid_input: {field} must be str")
+    raw = val.encode("utf-8")
+    if not raw or len(raw) > 128 or any(b <= 0x1F or b == 0x7F for b in raw):
+        raise RecordVerifyError(f"deny/invalid_input: {field} must be 1..=128 printable chars")
+    return val
+
+
+def compute_evidence_chain_hash_hex(
+    seq: int,
+    prev_chain_hash_hex: str,
+    event_id: str,
+    kind: str,
+    decision_digest_hex: str,
+    recorded_unix: int,
+) -> str:
+    """Recompute canonical chain_hash_hex matching Rust `compute_evidence_chain_hash_hex`."""
+    if not isinstance(seq, int) or isinstance(seq, bool) or seq < 0 or seq >= (1 << 64):
+        raise RecordVerifyError("deny/invalid_input: seq must be u64")
+    if not is_canonical_hex64(prev_chain_hash_hex):
+        raise RecordVerifyError(
+            "deny/invalid_input: prev_chain_hash_hex must be 64 lowercase hex chars"
+        )
+    validate_nonempty_id("event_id", event_id)
+    validate_nonempty_id("kind", kind)
+    if not is_canonical_hex64(decision_digest_hex):
+        raise RecordVerifyError(
+            "deny/invalid_input: decision_digest_hex must be 64 lowercase hex chars"
+        )
+    if (
+        not isinstance(recorded_unix, int)
+        or isinstance(recorded_unix, bool)
+        or recorded_unix < 0
+        or recorded_unix >= (1 << 64)
+    ):
+        raise RecordVerifyError("deny/invalid_input: recorded_unix must be u64")
+
+    pre = bytearray(RECORD_CHAIN_DOMAIN)
+    pre.extend(struct.pack(">Q", seq))
+    _push_lp_str(pre, prev_chain_hash_hex)
+    _push_lp_str(pre, event_id)
+    _push_lp_str(pre, kind)
+    pre.extend(bytes.fromhex(decision_digest_hex))
+    pre.extend(struct.pack(">Q", recorded_unix))
+    return hashlib.sha256(bytes(pre)).hexdigest()
 
 
 def ductor_profile_digest(profile_name: str) -> bytes:
@@ -202,7 +262,15 @@ def decode_dcan_anchor(anchor_hex: str) -> Dict[str, Any]:
 
 
 def verify_selective_proof_bundle(bundle: Mapping[str, Any]) -> Dict[str, Any]:
-    """Verify a JSON selective-disclosure proof bundle against its 65-byte L1 DCAN anchor."""
+    """Verify a JSON selective-disclosure proof bundle against its 65-byte L1 DCAN anchor.
+
+    Strictly recomputes canonical `chain_hash_hex` from ALL disclosed entry fields
+    (`seq`, `prev_chain_hash_hex`, `event_id`, `kind`, `decision_digest_hex`,
+    `recorded_unix`) and asserts parity against `entry.chain_hash_hex` before
+    running RFC 9162 §2.1 Merkle inclusion verification.
+    """
+    if not isinstance(bundle, Mapping):
+        raise RecordVerifyError("deny/invalid_input: proof bundle must be JSON object")
     anchor = decode_dcan_anchor(bundle.get("anchor_bytes_hex", ""))
     expected_profile = ductor_profile_digest(RECORD_CONTRACT_DCAN_PROFILE)
     if anchor["profile_digest"] != expected_profile:
@@ -215,23 +283,74 @@ def verify_selective_proof_bundle(bundle: Mapping[str, Any]) -> Dict[str, Any]:
         raise RecordVerifyError("deny/invalid_input: entry_count must be int")
     if entry_count != anchor["entry_count"]:
         raise RecordVerifyError("deny/dcan_anchor: entry_count mismatch")
+    if entry_index < 0 or entry_index >= entry_count:
+        raise RecordVerifyError("deny/invalid_merkle: entry_index out of range")
     entry = bundle.get("entry")
     if not isinstance(entry, Mapping):
         raise RecordVerifyError("deny/invalid_input: missing entry object")
+
+    seq = entry.get("seq")
+    prev_chain_hash_hex = entry.get("prev_chain_hash_hex")
+    event_id = entry.get("event_id")
+    kind = entry.get("kind")
+    decision_digest_hex = entry.get("decision_digest_hex")
+    recorded_unix = entry.get("recorded_unix")
     chain_hash_hex = entry.get("chain_hash_hex")
+
+    if not isinstance(seq, int) or isinstance(seq, bool) or seq < 0 or seq >= (1 << 64):
+        raise RecordVerifyError("deny/invalid_input: entry.seq must be u64")
+    if seq < entry_index:
+        raise RecordVerifyError(
+            "deny/invalid_evidence: entry.seq cannot be less than entry_index"
+        )
+    if not is_canonical_hex64(prev_chain_hash_hex):
+        raise RecordVerifyError(
+            "deny/invalid_input: entry.prev_chain_hash_hex must be 64 lowercase hex chars"
+        )
+    if seq == 0 and prev_chain_hash_hex != RECORD_CHAIN_GENESIS_HEX:
+        raise RecordVerifyError(
+            "deny/invalid_evidence: genesis entry (seq=0) must chain from all-zero prev_chain_hash_hex"
+        )
+    if seq > 0 and prev_chain_hash_hex == RECORD_CHAIN_GENESIS_HEX:
+        raise RecordVerifyError(
+            "deny/invalid_evidence: non-genesis entry (seq>0) cannot chain from all-zero prev_chain_hash_hex"
+        )
+    if not is_canonical_hex64(chain_hash_hex):
+        raise RecordVerifyError(
+            "deny/invalid_input: entry.chain_hash_hex must be 64 lowercase hex chars"
+        )
+
+    recomputed = compute_evidence_chain_hash_hex(
+        seq=seq,
+        prev_chain_hash_hex=prev_chain_hash_hex,
+        event_id=event_id,
+        kind=kind,
+        decision_digest_hex=decision_digest_hex,
+        recorded_unix=recorded_unix,
+    )
+    if recomputed != chain_hash_hex:
+        raise RecordVerifyError(
+            "deny/invalid_evidence: recomputed chain_hash_hex does not match disclosed entry fields"
+        )
+
     audit_path = bundle.get("audit_path_hex")
     if not isinstance(audit_path, list):
         raise RecordVerifyError("deny/invalid_input: audit_path_hex must be list")
     verify_ductor_merkle_path(
-        chain_hash_hex, entry_index, entry_count, audit_path, anchor["merkle_root"]
+        recomputed, entry_index, entry_count, audit_path, anchor["merkle_root"]
     )
     return {
         "verified": True,
         "epoch_seq": anchor["epoch_seq"],
         "entry_index": entry_index,
         "entry_count": entry_count,
-        "event_id": entry.get("event_id"),
-        "kind": entry.get("kind"),
+        "seq": seq,
+        "prev_chain_hash_hex": prev_chain_hash_hex,
+        "event_id": event_id,
+        "kind": kind,
+        "decision_digest_hex": decision_digest_hex,
+        "recorded_unix": recorded_unix,
+        "chain_hash_hex": recomputed,
         "merkle_root_hex": anchor["merkle_root_hex"],
     }
 
@@ -259,10 +378,22 @@ def evaluate_grant_policy(
         return {"allowed": False, "reason": "deny/invalid_input"}
     if kind == "survey":
         plan = grant.get("survey_plan_text")
-        if not isinstance(plan, str) or not plan.strip():
+        if (
+            not isinstance(plan, str)
+            or not plan.strip()
+            or len(plan.encode("utf-8")) > MAX_TEXT_FIELD_BYTES
+        ):
             return {"allowed": False, "reason": "deny/survey_plan_not_text"}
     expires = grant.get("expires_unix")
-    if not isinstance(expires, int) or isinstance(expires, bool) or expires <= 0 or now_unix > expires:
+    if (
+        not isinstance(now_unix, int)
+        or isinstance(now_unix, bool)
+        or now_unix < 0
+        or not isinstance(expires, int)
+        or isinstance(expires, bool)
+        or expires <= 0
+        or now_unix > expires
+    ):
         return {"allowed": False, "reason": "deny/quote_expired"}
     if grant.get("issuer_pubkey") != vault_state.get("current_controller"):
         return {"allowed": False, "reason": "deny/not_current_controller"}

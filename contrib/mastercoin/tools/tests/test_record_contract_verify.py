@@ -24,49 +24,167 @@ def _build_dcan_hex(epoch_seq: int, entry_count: int, merkle_root: bytes) -> str
     return raw.hex()
 
 
+def _build_chained_entries(count: int) -> list[dict]:
+    entries = []
+    prev = rcv.RECORD_CHAIN_GENESIS_HEX
+    for idx in range(count):
+        event_id = "quote-created" if idx == 0 else f"ev-{idx}"
+        kind = "quote/v1" if idx == 0 else "payment_callback/v1"
+        decision_digest_hex = hashlib.sha256(f"decision-{idx}".encode()).hexdigest()
+        recorded_unix = 1_800_000_000 + idx * 10
+        chain_hash_hex = rcv.compute_evidence_chain_hash_hex(
+            seq=idx,
+            prev_chain_hash_hex=prev,
+            event_id=event_id,
+            kind=kind,
+            decision_digest_hex=decision_digest_hex,
+            recorded_unix=recorded_unix,
+        )
+        entries.append(
+            {
+                "seq": idx,
+                "prev_chain_hash_hex": prev,
+                "event_id": event_id,
+                "kind": kind,
+                "decision_digest_hex": decision_digest_hex,
+                "recorded_unix": recorded_unix,
+                "chain_hash_hex": chain_hash_hex,
+            }
+        )
+        prev = chain_hash_hex
+    return entries
+
+
 class TestRecordContractVerify(unittest.TestCase):
-    def test_selective_proof_roundtrip_and_tamper_rejection(self) -> None:
-        hashes = [hashlib.sha256(f"event-{i}".encode()).hexdigest() for i in range(6)]
+    def test_selective_proof_roundtrip_and_claim_forgery_rejection(self) -> None:
+        entries = _build_chained_entries(6)
+        hashes = [e["chain_hash_hex"] for e in entries]
         root = rcv.ductor_merkle_root(hashes)
         anchor_hex = _build_dcan_hex(7, len(hashes), root)
 
-        for idx in range(len(hashes)):
+        bundle = None
+        for idx, entry in enumerate(entries):
             path = rcv.ductor_merkle_path(hashes, idx)
             bundle = {
                 "entry_index": idx,
                 "entry_count": len(hashes),
-                "entry": {
-                    "event_id": f"ev-{idx}",
-                    "kind": "payment_callback/v1",
-                    "chain_hash_hex": hashes[idx],
-                },
+                "entry": dict(entry),
                 "audit_path_hex": path,
                 "anchor_bytes_hex": anchor_hex,
             }
             res = rcv.verify_selective_proof_bundle(bundle)
             self.assertTrue(res["verified"])
             self.assertEqual(res["entry_index"], idx)
+            self.assertEqual(res["seq"], idx)
+            self.assertEqual(res["event_id"], entry["event_id"])
+            self.assertEqual(res["kind"], entry["kind"])
+            self.assertEqual(res["decision_digest_hex"], entry["decision_digest_hex"])
+            self.assertEqual(res["recorded_unix"], entry["recorded_unix"])
 
-        # Tampered leaf hash fails closed
-        bad_bundle = {
-            "entry_index": 2,
+        # Negative regression tests: mutating ANY disclosed claim while keeping
+        # chain_hash_hex + audit_path_hex fixed MUST fail closed!
+        base_idx = 2
+        base_bundle = {
+            "entry_index": base_idx,
             "entry_count": len(hashes),
-            "entry": {
-                "event_id": "ev-2",
-                "kind": "payment_callback/v1",
-                "chain_hash_hex": "ff" * 32,
-            },
-            "audit_path_hex": rcv.ductor_merkle_path(hashes, 2),
+            "entry": dict(entries[base_idx]),
+            "audit_path_hex": rcv.ductor_merkle_path(hashes, base_idx),
+            "anchor_bytes_hex": anchor_hex,
+        }
+        rcv.verify_selective_proof_bundle(base_bundle)
+
+        mutations = [
+            ("event_id", "forged-payment-event"),
+            ("kind", "quote/v1"),
+            ("decision_digest_hex", "aa" * 32),
+            ("recorded_unix", entries[base_idx]["recorded_unix"] + 1),
+            ("prev_chain_hash_hex", "bb" * 32),
+            ("seq", base_idx + 1),
+            ("seq", 0),
+            ("chain_hash_hex", "ff" * 32),
+        ]
+        for field, bad_val in mutations:
+            forged = {
+                **base_bundle,
+                "entry": {**base_bundle["entry"], field: bad_val},
+            }
+            with self.subTest(mutated_field=field, bad_val=bad_val):
+                with self.assertRaises(rcv.RecordVerifyError):
+                    rcv.verify_selective_proof_bundle(forged)
+
+        # Forging genesis (index 0) kind from "quote/v1" -> "payment_callback/v1" MUST fail
+        genesis_forged = {
+            "entry_index": 0,
+            "entry_count": len(hashes),
+            "entry": {**entries[0], "kind": "payment_callback/v1"},
+            "audit_path_hex": rcv.ductor_merkle_path(hashes, 0),
             "anchor_bytes_hex": anchor_hex,
         }
         with self.assertRaises(rcv.RecordVerifyError):
-            rcv.verify_selective_proof_bundle(bad_bundle)
+            rcv.verify_selective_proof_bundle(genesis_forged)
+
+        # Missing required binding fields (prev_chain_hash_hex / seq / decision_digest_hex / recorded_unix)
+        for missing_key in ("seq", "prev_chain_hash_hex", "decision_digest_hex", "recorded_unix"):
+            incomplete_entry = dict(base_bundle["entry"])
+            del incomplete_entry[missing_key]
+            with self.subTest(missing_key=missing_key):
+                with self.assertRaises(rcv.RecordVerifyError):
+                    rcv.verify_selective_proof_bundle({**base_bundle, "entry": incomplete_entry})
+
+        # Recomputing chain_hash_hex for a forged event_id passes local hash check
+        # but MUST fail Merkle inclusion against the L1 DCAN anchor!
+        forged_entry = {**entries[base_idx], "event_id": "forged-cb"}
+        forged_entry["chain_hash_hex"] = rcv.compute_evidence_chain_hash_hex(
+            seq=forged_entry["seq"],
+            prev_chain_hash_hex=forged_entry["prev_chain_hash_hex"],
+            event_id=forged_entry["event_id"],
+            kind=forged_entry["kind"],
+            decision_digest_hex=forged_entry["decision_digest_hex"],
+            recorded_unix=forged_entry["recorded_unix"],
+        )
+        with self.assertRaises(rcv.RecordVerifyError):
+            rcv.verify_selective_proof_bundle({**base_bundle, "entry": forged_entry})
+
+        # Non-genesis entry claiming all-zero prev_chain_hash_hex MUST fail
+        bad_non_genesis = {**entries[base_idx], "prev_chain_hash_hex": rcv.RECORD_CHAIN_GENESIS_HEX}
+        with self.assertRaises(rcv.RecordVerifyError):
+            rcv.verify_selective_proof_bundle({**base_bundle, "entry": bad_non_genesis})
 
         # CLI roundtrip
+        assert bundle is not None
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "proof.json"
             p.write_text(json.dumps(bundle), encoding="utf-8")
             self.assertEqual(rcv.main(["--proof", str(p), "--json"]), 0)
+            p_bad = Path(tmp) / "forged.json"
+            p_bad.write_text(json.dumps(genesis_forged), encoding="utf-8")
+            self.assertEqual(rcv.main(["--proof", str(p_bad), "--json"]), 1)
+
+    def test_canonical_chain_hash_cross_language_vector(self) -> None:
+        h0 = rcv.compute_evidence_chain_hash_hex(
+            seq=0,
+            prev_chain_hash_hex=rcv.RECORD_CHAIN_GENESIS_HEX,
+            event_id="quote-created",
+            kind="quote/v1",
+            decision_digest_hex="11" * 32,
+            recorded_unix=1_800_000_000,
+        )
+        h1 = rcv.compute_evidence_chain_hash_hex(
+            seq=1,
+            prev_chain_hash_hex=h0,
+            event_id="cb-owner-01",
+            kind="payment_callback/v1",
+            decision_digest_hex="22" * 32,
+            recorded_unix=1_800_000_301,
+        )
+        self.assertEqual(
+            h0,
+            "46df35aa1d5b088eab167a1b4d5cec7c99ca22a0eed0cb61eb656ecec82ef658",
+        )
+        self.assertEqual(
+            h1,
+            "29412b402ccea438bf452a6461cb49fe5ed1c8712e96476c90d87cf50567699e",
+        )
 
     def test_grant_evaluator_controller_handoff_policy_survey_and_warranty(self) -> None:
         vault = {

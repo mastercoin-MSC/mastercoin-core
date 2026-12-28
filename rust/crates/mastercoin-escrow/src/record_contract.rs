@@ -29,6 +29,9 @@ pub const RECORD_CONTRACT_DOMAIN: &[u8] = b"mastercoin-record-contract-v1\0";
 pub const RECORD_CONTRACT_VERSION: u8 = 1;
 /// Witness profile name hashed into Bitcoin L1 `DCAN` `profile_digest` (16 bytes).
 pub const RECORD_CONTRACT_DCAN_PROFILE: &str = "mastercoin-record-contract/v1";
+/// Genesis chain-hash predecessor (`64` lowercase ASCII `'0'` chars) for `seq == 0`.
+pub const RECORD_CHAIN_GENESIS_HEX: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
 
 /// Maximum bounded collections (DoS / memory safety on untrusted inputs).
 pub const MAX_CO_OWNERS: usize = 16;
@@ -97,7 +100,7 @@ impl fmt::Display for RecordContractError {
                 write!(f, "deny/repeated_owner_funding: owner funding does not credit lender lane")
             }
             Self::LegalHoldActive { hold_id } => {
-                write!(f, "deny/legal_hold_active: deletion blocked by hold '{hold_id}'")
+                write!(f, "deny/legal_hold_active: operation blocked by hold '{hold_id}'")
             }
             Self::ImmutableEvidenceConflict(m) => {
                 write!(f, "deny/immutable_evidence_conflict: {m}")
@@ -140,6 +143,38 @@ fn validate_nonempty_id(field: &str, val: &str) -> Result<(), RecordContractErro
         )));
     }
     Ok(())
+}
+
+fn is_canonical_hex64(val: &str) -> bool {
+    val.len() == 64 && val.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Canonical chain-hash commitment binding every disclosed `DecisionEvidence` field
+/// (`seq`, `prev_chain_hash_hex`, `event_id`, `kind`, `decision_digest`, `recorded_unix`).
+pub fn compute_evidence_chain_hash_hex(
+    seq: u64,
+    prev_chain_hash_hex: &str,
+    event_id: &str,
+    kind: &str,
+    decision_digest: &[u8; 32],
+    recorded_unix: u64,
+) -> Result<String, RecordContractError> {
+    if !is_canonical_hex64(prev_chain_hash_hex) {
+        return Err(RecordContractError::InvalidInput(
+            "prev_chain_hash_hex must be 64 lowercase hex chars".into(),
+        ));
+    }
+    validate_nonempty_id("event_id", event_id)?;
+    validate_nonempty_id("kind", kind)?;
+    let mut pre = Vec::new();
+    pre.extend_from_slice(b"mastercoin-record-chain-v1\0");
+    pre.extend_from_slice(&seq.to_be_bytes());
+    push_lp_str(&mut pre, prev_chain_hash_hex);
+    push_lp_str(&mut pre, event_id);
+    push_lp_str(&mut pre, kind);
+    pre.extend_from_slice(decision_digest);
+    pre.extend_from_slice(&recorded_unix.to_be_bytes());
+    Ok(hex::encode(&sha256(&pre)))
 }
 
 fn verify_typed_sig(
@@ -189,6 +224,34 @@ pub struct LegalHold {
     pub placed_unix: u64,
 }
 
+/// Cryptographically signed dispute clearance for `PropertyVault::clear_disputed_claim`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedDisputeClearance {
+    pub vault_id: String,
+    pub dispute_id: String,
+    pub signer_pubkey: [u8; 33],
+    pub cleared_unix: u64,
+    pub signature_der: Vec<u8>,
+}
+
+impl SignedDisputeClearance {
+    pub fn canonical_payload(&self) -> Vec<u8> {
+        let mut b = Vec::new();
+        push_lp_str(&mut b, &self.vault_id);
+        push_lp_str(&mut b, &self.dispute_id);
+        b.extend_from_slice(&self.signer_pubkey);
+        b.extend_from_slice(&self.cleared_unix.to_be_bytes());
+        b
+    }
+
+    pub fn sign(mut self, signer_sk: &SecretKey) -> Self {
+        self.signer_pubkey = signer_sk.compressed_pubkey();
+        let (_, sig) = sign_typed(signer_sk, "vault_dispute_clear/v1", &self.canonical_payload());
+        self.signature_der = sig;
+        self
+    }
+}
+
 /// Authoritative property vault controlling who may issue selective-disclosure
 /// grants and how ownership transfers, splits, merges, and recovers.
 #[derive(Debug, Clone)]
@@ -203,7 +266,8 @@ pub struct PropertyVault {
     pub parent_vault_ids: Vec<String>,
     pub child_vault_ids: Vec<String>,
     pub active_dispute_id: Option<String>,
-    pub legal_holds: BTreeMap<String, LegalHold>,
+    active_dispute_arbiter: Option<[u8; 33]>,
+    legal_holds: BTreeMap<String, LegalHold>,
     /// Instrumentation counter proving unknown recovery recipients never touch/hash controller key.
     pub controller_key_hash_ops: u64,
 }
@@ -240,6 +304,7 @@ impl PropertyVault {
             parent_vault_ids: Vec::new(),
             child_vault_ids: Vec::new(),
             active_dispute_id: None,
+            active_dispute_arbiter: None,
             legal_holds: BTreeMap::new(),
             controller_key_hash_ops: 0,
         })
@@ -252,6 +317,11 @@ impl PropertyVault {
         co_owners: Vec<[u8; 33]>,
         threshold: u8,
     ) -> Result<(), RecordContractError> {
+        if let Some(hold_id) = self.has_active_legal_hold() {
+            return Err(RecordContractError::LegalHoldActive {
+                hold_id: hold_id.to_string(),
+            });
+        }
         self.ensure_mutable_active()?;
         if controller_sk.compressed_pubkey() != self.current_controller {
             return Err(RecordContractError::NotCurrentController);
@@ -295,6 +365,11 @@ impl PropertyVault {
         sale_price_atomic: u64,
         sale_unix: u64,
     ) -> Result<[u8; 32], RecordContractError> {
+        if let Some(hold_id) = self.has_active_legal_hold() {
+            return Err(RecordContractError::LegalHoldActive {
+                hold_id: hold_id.to_string(),
+            });
+        }
         self.ensure_mutable_active()?;
         if seller_sk.compressed_pubkey() != self.current_controller {
             return Err(RecordContractError::NotCurrentController);
@@ -329,12 +404,12 @@ impl PropertyVault {
         recovery_sk: &SecretKey,
         new_controller: [u8; 33],
     ) -> Result<[u8; 32], RecordContractError> {
-        if self.status == VaultStatus::Cancelled {
-            return Err(RecordContractError::VaultCancelled);
+        if let Some(hold_id) = self.has_active_legal_hold() {
+            return Err(RecordContractError::LegalHoldActive {
+                hold_id: hold_id.to_string(),
+            });
         }
-        if self.status == VaultStatus::Disputed {
-            return Err(RecordContractError::VaultDisputed);
-        }
+        self.ensure_mutable_active()?;
         let recovery_pk = recovery_sk.compressed_pubkey();
         // STRICT PRE-CHECK BEFORE ANY CONTROLLER KEY HASHING (`56ba52c0`):
         if !self.recovery_recipients.contains(&recovery_pk) {
@@ -360,9 +435,17 @@ impl PropertyVault {
         Ok(digest)
     }
 
-    pub fn file_disputed_claim(&mut self, dispute_id: impl Into<String>) -> Result<(), RecordContractError> {
+    pub fn file_disputed_claim(
+        &mut self,
+        dispute_id: impl Into<String>,
+        arbiter_pubkey: Option<[u8; 33]>,
+    ) -> Result<(), RecordContractError> {
         let dispute_id = dispute_id.into();
         validate_nonempty_id("dispute_id", &dispute_id)?;
+        if let Some(apk) = arbiter_pubkey {
+            validate_compressed_pubkey(&apk)
+                .map_err(|e| RecordContractError::InvalidInput(format!("arbiter_pubkey: {e}")))?;
+        }
         if self.status == VaultStatus::Cancelled {
             return Err(RecordContractError::VaultCancelled);
         }
@@ -374,18 +457,59 @@ impl PropertyVault {
         }
         self.status = VaultStatus::Disputed;
         self.active_dispute_id = Some(dispute_id);
+        self.active_dispute_arbiter = arbiter_pubkey;
         Ok(())
     }
 
-    pub fn clear_disputed_claim(&mut self, dispute_id: &str) -> Result<(), RecordContractError> {
-        if self.status != VaultStatus::Disputed || self.active_dispute_id.as_deref() != Some(dispute_id) {
+    /// Clear an active vault dispute only with a valid typed signature from the
+    /// designated dispute arbiter (if set) or the current vault controller, and
+    /// never while an active legal hold is in place.
+    pub fn clear_disputed_claim(
+        &mut self,
+        clearance: &SignedDisputeClearance,
+    ) -> Result<[u8; 32], RecordContractError> {
+        if let Some(hold_id) = self.has_active_legal_hold() {
+            return Err(RecordContractError::LegalHoldActive {
+                hold_id: hold_id.to_string(),
+            });
+        }
+        validate_nonempty_id("vault_id", &clearance.vault_id)?;
+        validate_nonempty_id("dispute_id", &clearance.dispute_id)?;
+        if clearance.vault_id != self.vault_id {
+            return Err(RecordContractError::InvalidInput(
+                "clearance vault_id does not match target PropertyVault".into(),
+            ));
+        }
+        if self.status != VaultStatus::Disputed
+            || self.active_dispute_id.as_deref() != Some(clearance.dispute_id.as_str())
+        {
             return Err(RecordContractError::InvalidStateTransition(
                 "dispute_id does not match active vault dispute".into(),
             ));
         }
+        if let Some(arbiter_pk) = self.active_dispute_arbiter {
+            if clearance.signer_pubkey != arbiter_pk {
+                return Err(RecordContractError::InvalidSignature(
+                    "dispute clearance must be signed by designated arbiter".into(),
+                ));
+            }
+        } else if clearance.signer_pubkey != self.current_controller {
+            return Err(RecordContractError::NotCurrentController);
+        }
+        let digest = verify_typed_sig(
+            &clearance.signer_pubkey,
+            "vault_dispute_clear/v1",
+            &clearance.canonical_payload(),
+            &clearance.signature_der,
+        )?;
         self.status = VaultStatus::Active;
         self.active_dispute_id = None;
-        Ok(())
+        self.active_dispute_arbiter = None;
+        Ok(digest)
+    }
+
+    pub fn active_dispute_arbiter(&self) -> Option<[u8; 33]> {
+        self.active_dispute_arbiter
     }
 
     pub fn place_legal_hold(&mut self, hold: LegalHold) -> Result<(), RecordContractError> {
@@ -393,15 +517,23 @@ impl PropertyVault {
         validate_nonempty_id("reason", &hold.reason)?;
         validate_compressed_pubkey(&hold.placed_by)
             .map_err(|e| RecordContractError::InvalidInput(format!("placed_by: {e}")))?;
-        if self.legal_holds.len() >= MAX_LEGAL_HOLDS_PER_VAULT
-            && !self.legal_holds.contains_key(&hold.hold_id)
-        {
+        if self.legal_holds.contains_key(&hold.hold_id) {
+            return Err(RecordContractError::ImmutableEvidenceConflict(format!(
+                "legal hold '{}' already exists and cannot be overwritten",
+                hold.hold_id
+            )));
+        }
+        if self.legal_holds.len() >= MAX_LEGAL_HOLDS_PER_VAULT {
             return Err(RecordContractError::InvalidInput(format!(
                 "legal holds cap ({MAX_LEGAL_HOLDS_PER_VAULT}) reached"
             )));
         }
         self.legal_holds.insert(hold.hold_id.clone(), hold);
         Ok(())
+    }
+
+    pub fn legal_holds(&self) -> &BTreeMap<String, LegalHold> {
+        &self.legal_holds
     }
 
     pub fn has_active_legal_hold(&self) -> Option<&str> {
@@ -476,6 +608,11 @@ impl PropertyVault {
         if first.vault_id == second.vault_id {
             return Err(RecordContractError::InvalidInput(
                 "cannot merge a vault with itself".into(),
+            ));
+        }
+        if merged_id == first.vault_id || merged_id == second.vault_id {
+            return Err(RecordContractError::InvalidInput(
+                "merged_id must differ from parent vault_ids".into(),
             ));
         }
         if let Some(h) = first.has_active_legal_hold().or_else(|| second.has_active_legal_hold()) {
@@ -880,6 +1017,8 @@ pub struct SubmittedPayment {
 /// Append-only immutable decision evidence entry (`#307` / `#317`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecisionEvidence {
+    pub seq: u64,
+    pub prev_chain_hash_hex: String,
     pub event_id: String,
     pub kind: String,
     pub decision_digest: [u8; 32],
@@ -904,7 +1043,11 @@ pub struct RecordProject {
     /// Immutable decision lineage — ordinary outcomes/replays can never overwrite (`#307`).
     evidence_by_id: BTreeMap<String, DecisionEvidence>,
     evidence_order: Vec<String>,
-    /// Active legal holds preventing deletion/pruning of evidence (`#323`).
+    /// Permanent set of all previously recorded event IDs (never pruned) preventing replay.
+    seen_event_ids: BTreeSet<String>,
+    next_evidence_seq: u64,
+    last_chain_hash_hex: String,
+    /// Active legal holds preventing deletion/pruning and financial/state mutation (`#323`).
     legal_holds: BTreeMap<String, LegalHold>,
     /// Private notes (excluded from `PublicRecordProjection` and checked by `assert_no_private_leak`).
     private_notes: Vec<String>,
@@ -933,10 +1076,13 @@ impl RecordProject {
             refunded_total_atomic: 0,
             evidence_by_id: BTreeMap::new(),
             evidence_order: Vec::new(),
+            seen_event_ids: BTreeSet::new(),
+            next_evidence_seq: 0,
+            last_chain_hash_hex: RECORD_CHAIN_GENESIS_HEX.to_string(),
             legal_holds: BTreeMap::new(),
             private_notes: Vec::new(),
         };
-        proj.append_evidence("quote-created", "quote/v1", quote_digest, 0)?;
+        proj.append_new_evidence("quote-created", "quote/v1", quote_digest, 0)?;
         Ok(proj)
     }
 
@@ -952,12 +1098,25 @@ impl RecordProject {
         Ok(())
     }
 
+    pub fn legal_holds(&self) -> &BTreeMap<String, LegalHold> {
+        &self.legal_holds
+    }
+
+    pub fn has_active_legal_hold(&self) -> Option<&str> {
+        self.legal_holds.keys().next().map(|s| s.as_str())
+    }
+
     /// Buyer signs acceptance with timestamp; strictly refused after `quote.expires_unix` (`#269`).
     pub fn accept_quote(
         &mut self,
         buyer_sk: &SecretKey,
         now_unix: u64,
     ) -> Result<[u8; 32], RecordContractError> {
+        if let Some(hold_id) = self.has_active_legal_hold() {
+            return Err(RecordContractError::LegalHoldActive {
+                hold_id: hold_id.to_string(),
+            });
+        }
         if self.status != ProjectStatus::Quoted {
             return Err(RecordContractError::InvalidStateTransition(format!(
                 "cannot accept quote in status {:?}",
@@ -981,9 +1140,9 @@ impl RecordProject {
         let (digest, sig) = sign_typed(buyer_sk, "acceptance/v1", &body);
         verify_typed_sig(&self.quote.buyer_pubkey, "acceptance/v1", &body, &sig)?;
 
+        self.append_new_evidence("quote-accepted", "acceptance/v1", digest, now_unix)?;
         self.status = ProjectStatus::Accepted;
         self.accepted_unix = Some(now_unix);
-        self.append_evidence("quote-accepted", "acceptance/v1", digest, now_unix)?;
         Ok(digest)
     }
 
@@ -996,6 +1155,11 @@ impl RecordProject {
         buyer_sk: &SecretKey,
         now_unix: u64,
     ) -> Result<[u8; 32], RecordContractError> {
+        if let Some(hold_id) = self.has_active_legal_hold() {
+            return Err(RecordContractError::LegalHoldActive {
+                hold_id: hold_id.to_string(),
+            });
+        }
         validate_nonempty_id("change_id", change_id)?;
         if self.status != ProjectStatus::Accepted {
             return Err(RecordContractError::InvalidStateTransition(
@@ -1009,6 +1173,11 @@ impl RecordProject {
                 "change order requires both contractor and buyer keys".into(),
             ));
         }
+        let already_committed: u64 = self
+            .submitted_payments
+            .values()
+            .try_fold(0u64, |acc, p| acc.checked_add(p.amount_atomic))
+            .ok_or_else(|| RecordContractError::InvalidInput("funding sum overflow".into()))?;
         let new_total = if delta_atomic >= 0 {
             self.approved_total_atomic
                 .checked_add(delta_atomic as u64)
@@ -1026,6 +1195,11 @@ impl RecordProject {
             }
             v
         };
+        if new_total < already_committed {
+            return Err(RecordContractError::HoldMismatch(format!(
+                "corrected total {new_total} cannot drop below already-submitted lane funding {already_committed}"
+            )));
+        }
         let mut body = Vec::new();
         push_lp_str(&mut body, change_id);
         body.extend_from_slice(&self.quote_digest);
@@ -1036,8 +1210,15 @@ impl RecordProject {
         verify_typed_sig(&self.quote.contractor_pubkey, "extra_work/v1", &body, &sig_c)?;
         verify_typed_sig(&self.quote.buyer_pubkey, "extra_work/v1", &body, &sig_b)?;
 
+        self.append_new_evidence(change_id, "extra_work/v1", digest, now_unix)?;
         self.approved_total_atomic = new_total;
-        self.append_evidence(change_id, "extra_work/v1", digest, now_unix)?;
+        if already_committed > 0 && new_total == already_committed {
+            if self.settled_total_atomic == new_total {
+                self.status = ProjectStatus::Settled;
+            } else {
+                self.status = ProjectStatus::Funded;
+            }
+        }
         Ok(digest)
     }
 
@@ -1056,6 +1237,11 @@ impl RecordProject {
         funding_outpoint: OutPoint,
         now_unix: u64,
     ) -> Result<(), RecordContractError> {
+        if let Some(hold_id) = self.has_active_legal_hold() {
+            return Err(RecordContractError::LegalHoldActive {
+                hold_id: hold_id.to_string(),
+            });
+        }
         if self.status != ProjectStatus::Accepted && self.status != ProjectStatus::Funded {
             return Err(RecordContractError::InvalidPaymentCommand(format!(
                 "cannot submit funding in status {:?}",
@@ -1102,6 +1288,9 @@ impl RecordProject {
         }
 
         let ev_digest = sha256(&[lane.as_str().as_bytes(), &funding_outpoint.txid].concat());
+        let event_id = format!("payment-submitted-{}", lane.as_str());
+        self.append_new_evidence(&event_id, "payment_submit/v1", ev_digest, now_unix)?;
+
         self.submitted_payments.insert(
             lane,
             SubmittedPayment {
@@ -1117,12 +1306,6 @@ impl RecordProject {
         if new_committed == self.approved_total_atomic {
             self.status = ProjectStatus::Funded;
         }
-        self.append_evidence(
-            &format!("payment-submitted-{}", lane.as_str()),
-            "payment_submit/v1",
-            ev_digest,
-            now_unix,
-        )?;
         Ok(())
     }
 
@@ -1133,10 +1316,13 @@ impl RecordProject {
         &mut self,
         callback: &SignedPaymentCallback,
     ) -> Result<[u8; 32], RecordContractError> {
-        if self.status == ProjectStatus::Disputed
-            || self.status == ProjectStatus::Cancelled
-            || self.status == ProjectStatus::TimedOut
-        {
+        if let Some(hold_id) = self.has_active_legal_hold() {
+            return Err(RecordContractError::LegalHoldActive {
+                hold_id: hold_id.to_string(),
+            });
+        }
+        validate_nonempty_id("callback_id", &callback.callback_id)?;
+        if self.status != ProjectStatus::Accepted && self.status != ProjectStatus::Funded {
             return Err(RecordContractError::InvalidStateTransition(format!(
                 "cannot settle payment in status {:?}",
                 self.status
@@ -1165,10 +1351,10 @@ impl RecordProject {
             &callback.signature_der,
         )?;
 
-        // Hold-matched settlement verification (`#309`):
+        // Hold-matched settlement verification (`#309`) — read-only before evidence append:
         let submitted = self
             .submitted_payments
-            .get_mut(&callback.lane)
+            .get(&callback.lane)
             .ok_or_else(|| {
                 RecordContractError::HoldMismatch(format!(
                     "no submitted payment on lane '{}'",
@@ -1190,26 +1376,33 @@ impl RecordProject {
                 "callback does not match original held payment (amount, property, fee_split, payee, or outpoint)".into(),
             ));
         }
-
-        submitted.settled = true;
-        self.settled_total_atomic = self
+        let new_settled_total = self
             .settled_total_atomic
             .checked_add(callback.amount_atomic)
             .ok_or_else(|| RecordContractError::InvalidInput("settled_total overflow".into()))?;
-        if self.settled_total_atomic == self.approved_total_atomic {
-            self.status = ProjectStatus::Settled;
-        }
-        self.append_evidence(
+
+        // Append immutable evidence FIRST so any conflict/error leaves financial state untouched.
+        self.append_new_evidence(
             &callback.callback_id,
             "payment_callback/v1",
             digest,
             callback.settled_unix,
         )?;
+
+        self.submitted_payments
+            .get_mut(&callback.lane)
+            .expect("verified submitted lane")
+            .settled = true;
+        self.settled_total_atomic = new_settled_total;
+        if self.settled_total_atomic == self.approved_total_atomic {
+            self.status = ProjectStatus::Settled;
+        }
         Ok(digest)
     }
 
     /// Hold-matched return / clawback (`#309`): refuses any return credit whose
-    /// amount exceeds settled capture or whose property_id differs from the original hold.
+    /// amount exceeds settled capture, whose property_id differs from the original hold,
+    /// whose `return_id` was already applied (no double-refund replay), or while a legal hold is active.
     pub fn apply_return_credit(
         &mut self,
         return_id: &str,
@@ -1217,6 +1410,11 @@ impl RecordProject {
         return_amount_atomic: u64,
         now_unix: u64,
     ) -> Result<(), RecordContractError> {
+        if let Some(hold_id) = self.has_active_legal_hold() {
+            return Err(RecordContractError::LegalHoldActive {
+                hold_id: hold_id.to_string(),
+            });
+        }
         validate_nonempty_id("return_id", return_id)?;
         if property_id != self.quote.property_id {
             return Err(RecordContractError::HoldMismatch(format!(
@@ -1230,16 +1428,34 @@ impl RecordProject {
                 "return credit {return_amount_atomic} exceeds remaining captured {remaining_captured}"
             )));
         }
-        self.refunded_total_atomic += return_amount_atomic;
-        let digest = sha256(&[return_id.as_bytes(), &return_amount_atomic.to_be_bytes()].concat());
-        self.append_evidence(return_id, "return_credit/v1", digest, now_unix)?;
+        let new_refunded = self
+            .refunded_total_atomic
+            .checked_add(return_amount_atomic)
+            .ok_or_else(|| RecordContractError::InvalidInput("refunded_total overflow".into()))?;
+        let mut pre = Vec::new();
+        push_lp_str(&mut pre, return_id);
+        pre.extend_from_slice(&property_id.to_be_bytes());
+        pre.extend_from_slice(&return_amount_atomic.to_be_bytes());
+        let digest = sha256(&pre);
+
+        // Append strictly-new evidence BEFORE mutating refunded_total_atomic (blocks replay!).
+        self.append_new_evidence(return_id, "return_credit/v1", digest, now_unix)?;
+        self.refunded_total_atomic = new_refunded;
         Ok(())
     }
 
     pub fn trigger_payment_timeout(&mut self, now_unix: u64) -> Result<(), RecordContractError> {
-        if self.status == ProjectStatus::Settled || self.status == ProjectStatus::Cancelled {
+        if let Some(hold_id) = self.has_active_legal_hold() {
+            return Err(RecordContractError::LegalHoldActive {
+                hold_id: hold_id.to_string(),
+            });
+        }
+        if self.status == ProjectStatus::Settled
+            || self.status == ProjectStatus::Cancelled
+            || self.status == ProjectStatus::TimedOut
+        {
             return Err(RecordContractError::InvalidStateTransition(
-                "cannot timeout already settled/cancelled project".into(),
+                "cannot timeout already settled/cancelled/timed-out project".into(),
             ));
         }
         if now_unix <= self.quote.payment_due_unix {
@@ -1247,9 +1463,9 @@ impl RecordProject {
                 "payment_due_unix has not passed yet".into(),
             ));
         }
-        self.status = ProjectStatus::TimedOut;
         let digest = sha256(&[self.quote.project_id.as_bytes(), &now_unix.to_be_bytes()].concat());
-        self.append_evidence("payment-timeout", "timeout/v1", digest, now_unix)?;
+        self.append_new_evidence("payment-timeout", "timeout/v1", digest, now_unix)?;
+        self.status = ProjectStatus::TimedOut;
         Ok(())
     }
 
@@ -1258,6 +1474,17 @@ impl RecordProject {
         validate_nonempty_id("reason", &hold.reason)?;
         validate_compressed_pubkey(&hold.placed_by)
             .map_err(|e| RecordContractError::InvalidInput(format!("placed_by: {e}")))?;
+        if self.legal_holds.contains_key(&hold.hold_id) {
+            return Err(RecordContractError::ImmutableEvidenceConflict(format!(
+                "legal hold '{}' already exists and cannot be overwritten",
+                hold.hold_id
+            )));
+        }
+        if self.legal_holds.len() >= MAX_LEGAL_HOLDS_PER_VAULT {
+            return Err(RecordContractError::InvalidInput(format!(
+                "legal holds cap ({MAX_LEGAL_HOLDS_PER_VAULT}) reached"
+            )));
+        }
         self.legal_holds.insert(hold.hold_id.clone(), hold);
         Ok(())
     }
@@ -1265,9 +1492,9 @@ impl RecordProject {
     /// Legal-hold deletion fence (`#323`): pruning/deleting evidence is strictly
     /// refused while ANY legal hold is active on this project.
     pub fn prune_evidence_before(&mut self, cutoff_unix: u64) -> Result<usize, RecordContractError> {
-        if let Some(hold_id) = self.legal_holds.keys().next() {
+        if let Some(hold_id) = self.has_active_legal_hold() {
             return Err(RecordContractError::LegalHoldActive {
-                hold_id: hold_id.clone(),
+                hold_id: hold_id.to_string(),
             });
         }
         let before = self.evidence_order.len();
@@ -1285,9 +1512,59 @@ impl RecordProject {
         Ok(before - self.evidence_order.len())
     }
 
+    /// Strict non-duplicate evidence append used by state-mutating transitions so
+    /// replaying a financial/state operation with the same `event_id` always fails closed.
+    fn append_new_evidence(
+        &mut self,
+        event_id: &str,
+        kind: &str,
+        decision_digest: [u8; 32],
+        recorded_unix: u64,
+    ) -> Result<&DecisionEvidence, RecordContractError> {
+        validate_nonempty_id("event_id", event_id)?;
+        validate_nonempty_id("kind", kind)?;
+        if self.evidence_by_id.contains_key(event_id) || self.seen_event_ids.contains(event_id) {
+            return Err(RecordContractError::ImmutableEvidenceConflict(format!(
+                "duplicate immutable evidence event_id '{event_id}'"
+            )));
+        }
+        if self.evidence_order.len() >= MAX_DUCTOR_WITNESS_WINDOW
+            || self.seen_event_ids.len() >= MAX_DUCTOR_WITNESS_WINDOW
+        {
+            return Err(RecordContractError::DcanAnchorError(format!(
+                "evidence window cap ({MAX_DUCTOR_WITNESS_WINDOW}) reached"
+            )));
+        }
+        let seq = self.next_evidence_seq;
+        let prev_chain_hash_hex = self.last_chain_hash_hex.clone();
+        let chain_hash_hex = compute_evidence_chain_hash_hex(
+            seq,
+            &prev_chain_hash_hex,
+            event_id,
+            kind,
+            &decision_digest,
+            recorded_unix,
+        )?;
+        let ev = DecisionEvidence {
+            seq,
+            prev_chain_hash_hex,
+            event_id: event_id.to_string(),
+            kind: kind.to_string(),
+            decision_digest,
+            recorded_unix,
+            chain_hash_hex: chain_hash_hex.clone(),
+        };
+        self.evidence_by_id.insert(event_id.to_string(), ev);
+        self.evidence_order.push(event_id.to_string());
+        self.seen_event_ids.insert(event_id.to_string());
+        self.next_evidence_seq = self.next_evidence_seq.saturating_add(1);
+        self.last_chain_hash_hex = chain_hash_hex;
+        Ok(self.evidence_by_id.get(event_id).expect("present"))
+    }
+
     /// Append immutable decision evidence (`#307`, `#308`, `#317`):
-    /// - Exact replay of `(event_id, kind, decision_digest)` is idempotent (preserves original).
-    /// - Any attempt to overwrite an existing `event_id` with different digest/kind fails closed.
+    /// - Exact replay of `(event_id, kind, decision_digest, recorded_unix)` is idempotent (preserves original).
+    /// - Any attempt to overwrite an existing `event_id` with different fields fails closed.
     pub fn append_evidence(
         &mut self,
         event_id: &str,
@@ -1297,47 +1574,29 @@ impl RecordProject {
     ) -> Result<&DecisionEvidence, RecordContractError> {
         validate_nonempty_id("event_id", event_id)?;
         validate_nonempty_id("kind", kind)?;
-        if let Some(existing) = self.evidence_by_id.get(event_id) {
-            if existing.kind == kind && existing.decision_digest == decision_digest {
-                // Identical replay is idempotent without mutating stored evidence.
+        let already_matches = if let Some(existing) = self.evidence_by_id.get(event_id) {
+            if existing.kind == kind
+                && existing.decision_digest == decision_digest
+                && existing.recorded_unix == recorded_unix
+            {
+                true
             } else {
                 return Err(RecordContractError::ImmutableEvidenceConflict(format!(
                     "cannot overwrite immutable evidence '{event_id}'"
                 )));
             }
         } else {
-            if self.evidence_order.len() >= MAX_DUCTOR_WITNESS_WINDOW {
-                return Err(RecordContractError::DcanAnchorError(format!(
-                    "evidence window cap ({MAX_DUCTOR_WITNESS_WINDOW}) reached"
-                )));
-            }
-            let prev_chain = self
-                .evidence_order
-                .last()
-                .and_then(|last_id| self.evidence_by_id.get(last_id))
-                .map(|ev| ev.chain_hash_hex.as_str())
-                .unwrap_or("0000000000000000000000000000000000000000000000000000000000000000");
-
-            let mut pre = Vec::new();
-            pre.extend_from_slice(b"mastercoin-record-chain-v1\0");
-            push_lp_str(&mut pre, prev_chain);
-            push_lp_str(&mut pre, event_id);
-            push_lp_str(&mut pre, kind);
-            pre.extend_from_slice(&decision_digest);
-            pre.extend_from_slice(&recorded_unix.to_be_bytes());
-            let chain_hash_hex = hex::encode(&sha256(&pre));
-
-            let ev = DecisionEvidence {
-                event_id: event_id.to_string(),
-                kind: kind.to_string(),
-                decision_digest,
-                recorded_unix,
-                chain_hash_hex,
-            };
-            self.evidence_by_id.insert(event_id.to_string(), ev);
-            self.evidence_order.push(event_id.to_string());
+            false
+        };
+        if already_matches {
+            return Ok(self.evidence_by_id.get(event_id).expect("present"));
         }
-        Ok(self.evidence_by_id.get(event_id).expect("present"))
+        if self.seen_event_ids.contains(event_id) {
+            return Err(RecordContractError::ImmutableEvidenceConflict(format!(
+                "cannot reuse previously recorded evidence '{event_id}'"
+            )));
+        }
+        self.append_new_evidence(event_id, kind, decision_digest, recorded_unix)
     }
 
     pub fn evidence_entries(&self) -> Vec<&DecisionEvidence> {
@@ -1450,8 +1709,37 @@ pub struct RecordSelectiveProof {
     pub anchor_bytes_hex: String,
 }
 
+impl RecordSelectiveProof {
+    /// Serialize the proof bundle to the canonical JSON format accepted by
+    /// `contrib/mastercoin/tools/record_contract_verify.py`.
+    pub fn to_json(&self) -> String {
+        let path_items: Vec<String> = self
+            .audit_path_hex
+            .iter()
+            .map(|h| format!("\"{}\"", escape_json(h)))
+            .collect();
+        format!(
+            "{{\"entry_index\":{},\"entry_count\":{},\"entry\":{{\"seq\":{},\"prev_chain_hash_hex\":\"{}\",\"event_id\":\"{}\",\"kind\":\"{}\",\"decision_digest_hex\":\"{}\",\"recorded_unix\":{},\"chain_hash_hex\":\"{}\"}},\"audit_path_hex\":[{}],\"anchor_bytes_hex\":\"{}\"}}",
+            self.entry_index,
+            self.entry_count,
+            self.entry.seq,
+            escape_json(&self.entry.prev_chain_hash_hex),
+            escape_json(&self.entry.event_id),
+            escape_json(&self.entry.kind),
+            hex::encode(&self.entry.decision_digest),
+            self.entry.recorded_unix,
+            escape_json(&self.entry.chain_hash_hex),
+            path_items.join(","),
+            escape_json(&self.anchor_bytes_hex),
+        )
+    }
+}
+
 /// Standalone offline verifier: proves `proof.entry` is committed inside `dcan_anchor`
-/// using RFC 9162 §2.1 domain-separated SHA-256 Merkle verification.
+/// by recomputing the canonical chain hash over ALL disclosed fields (`seq`,
+/// `prev_chain_hash_hex`, `event_id`, `kind`, `decision_digest`, `recorded_unix`),
+/// asserting parity against `proof.entry.chain_hash_hex`, and verifying the
+/// RFC 9162 §2.1 domain-separated SHA-256 Merkle inclusion path.
 pub fn verify_record_selective_proof(
     proof: &RecordSelectiveProof,
     expected_anchor: &DuctorL1Anchor,
@@ -1475,11 +1763,50 @@ pub fn verify_record_selective_proof(
             "proof entry_count does not match DCAN anchor".into(),
         ));
     }
+    if proof.entry_index >= proof.entry_count {
+        return Err(RecordContractError::DcanAnchorError(
+            "proof entry_index out of bounds".into(),
+        ));
+    }
+    if proof.entry.seq < proof.entry_index as u64 {
+        return Err(RecordContractError::DcanAnchorError(
+            "evidence seq cannot be less than entry_index".into(),
+        ));
+    }
+    if proof.entry.seq == 0 && proof.entry.prev_chain_hash_hex != RECORD_CHAIN_GENESIS_HEX {
+        return Err(RecordContractError::DcanAnchorError(
+            "genesis evidence entry (seq=0) must chain from all-zero prev_chain_hash_hex".into(),
+        ));
+    }
+    if proof.entry.seq > 0 && proof.entry.prev_chain_hash_hex == RECORD_CHAIN_GENESIS_HEX {
+        return Err(RecordContractError::DcanAnchorError(
+            "non-genesis evidence entry (seq>0) must not chain from all-zero prev_chain_hash_hex"
+                .into(),
+        ));
+    }
+    if !is_canonical_hex64(&proof.entry.chain_hash_hex) {
+        return Err(RecordContractError::DcanAnchorError(
+            "entry chain_hash_hex must be 64 lowercase hex chars".into(),
+        ));
+    }
+    let recomputed = compute_evidence_chain_hash_hex(
+        proof.entry.seq,
+        &proof.entry.prev_chain_hash_hex,
+        &proof.entry.event_id,
+        &proof.entry.kind,
+        &proof.entry.decision_digest,
+        proof.entry.recorded_unix,
+    )?;
+    if recomputed != proof.entry.chain_hash_hex {
+        return Err(RecordContractError::DcanAnchorError(
+            "recomputed evidence chain_hash_hex does not match disclosed entry fields".into(),
+        ));
+    }
     let path_refs: Vec<&str> = proof.audit_path_hex.iter().map(|s| s.as_str()).collect();
     verify_ductor_merkle_path(
         proof.entry_index,
         proof.entry_count,
-        &proof.entry.chain_hash_hex,
+        &recomputed,
         &path_refs,
         &decoded.merkle_root,
     )
@@ -1822,5 +2149,632 @@ mod tests {
                 .unwrap();
         assert_eq!(merged.parent_vault_ids, vec!["parcel-1a", "parcel-1b"]);
         assert_eq!(merged.status, VaultStatus::Active);
+    }
+
+    fn make_accepted_project(
+        contractor: &SecretKey,
+        buyer: &SecretKey,
+        lender: Option<&SecretKey>,
+    ) -> RecordProject {
+        let quote = SignedProjectQuote {
+            project_id: "proj-neg-001".into(),
+            vault_id: "vault-neg-001".into(),
+            property_id: 31,
+            contractor_pubkey: contractor.compressed_pubkey(),
+            buyer_pubkey: buyer.compressed_pubkey(),
+            base_amount_atomic: 1_000_000_000,
+            fee_amount_atomic: 20_000_000,
+            expires_unix: 1_800_000_000,
+            payment_due_unix: 1_800_086_400,
+            scope_digest: sha256(b"negative-regression-scope"),
+            signature_der: Vec::new(),
+        }
+        .sign(contractor);
+        let mut proj =
+            RecordProject::from_signed_quote(quote, lender.map(|l| l.compressed_pubkey())).unwrap();
+        proj.accept_quote(buyer, 1_799_999_900).unwrap();
+        proj
+    }
+
+    #[test]
+    fn selective_proof_rejects_every_disclosed_claim_forgery() {
+        let contractor = sk(21);
+        let buyer = sk(22);
+        let lender = sk(23);
+        let mut proj = make_accepted_project(&contractor, &buyer, Some(&lender));
+        proj.approve_extra_work("extra-01", 200_000_000, &contractor, &buyer, 1_799_999_950)
+            .unwrap();
+        let owner_op = outpoint(0x31, 0);
+        proj.submit_payment_funding(
+            PaymentLane::Owner,
+            31,
+            400_000_000,
+            5_000_000,
+            owner_op.clone(),
+            1_800_000_100,
+        )
+        .unwrap();
+        let owner_cb = SignedPaymentCallback {
+            callback_id: "cb-owner-01".into(),
+            project_id: "proj-neg-001".into(),
+            lane: PaymentLane::Owner,
+            property_id: 31,
+            amount_atomic: 400_000_000,
+            fee_amount_atomic: 5_000_000,
+            payee_pubkey: contractor.compressed_pubkey(),
+            funding_outpoint: owner_op,
+            settled_unix: 1_800_000_301,
+            signer_pubkey: [0u8; 33],
+            signature_der: Vec::new(),
+        }
+        .sign(&buyer);
+        proj.settle_prompt_payment(&owner_cb).unwrap();
+
+        let anchor = proj.seal_dcan_anchor(9).unwrap();
+
+        // Both genesis (index 0) and non-genesis (index 2) proofs verify cleanly.
+        let genesis_proof = proj.export_selective_proof(0, 9).unwrap();
+        assert_eq!(genesis_proof.entry.seq, 0);
+        assert_eq!(genesis_proof.entry.prev_chain_hash_hex, RECORD_CHAIN_GENESIS_HEX);
+        verify_record_selective_proof(&genesis_proof, &anchor).unwrap();
+
+        let proof = proj.export_selective_proof(2, 9).unwrap();
+        assert_eq!(proof.entry.seq, 2);
+        assert_ne!(proof.entry.prev_chain_hash_hex, RECORD_CHAIN_GENESIS_HEX);
+        verify_record_selective_proof(&proof, &anchor).unwrap();
+        let json = proof.to_json();
+        assert!(json.contains("\"prev_chain_hash_hex\""));
+        assert!(json.contains("\"decision_digest_hex\""));
+        assert!(json.contains("\"seq\":2"));
+
+        // 1. Mutate event_id while keeping chain_hash_hex & audit_path_hex intact -> MUST FAIL
+        let mut p = proof.clone();
+        p.entry.event_id = "cb-owner-01".into();
+        assert!(verify_record_selective_proof(&p, &anchor).is_err());
+
+        // 2. Mutate kind (e.g. forging "quote/v1" into "payment_callback/v1") -> MUST FAIL
+        let mut p = genesis_proof.clone();
+        p.entry.kind = "payment_callback/v1".into();
+        assert!(verify_record_selective_proof(&p, &anchor).is_err());
+
+        // 3. Mutate decision_digest by 1 bit -> MUST FAIL
+        let mut p = proof.clone();
+        p.entry.decision_digest[0] ^= 0x01;
+        assert!(verify_record_selective_proof(&p, &anchor).is_err());
+
+        // 4. Mutate recorded_unix by +1 -> MUST FAIL
+        let mut p = proof.clone();
+        p.entry.recorded_unix += 1;
+        assert!(verify_record_selective_proof(&p, &anchor).is_err());
+
+        // 5. Mutate prev_chain_hash_hex -> MUST FAIL
+        let mut p = proof.clone();
+        p.entry.prev_chain_hash_hex = "ab".repeat(32);
+        assert!(verify_record_selective_proof(&p, &anchor).is_err());
+
+        // 6. Mutate seq (both +1 and 0) -> MUST FAIL
+        let mut p = proof.clone();
+        p.entry.seq += 1;
+        assert!(verify_record_selective_proof(&p, &anchor).is_err());
+        let mut p = proof.clone();
+        p.entry.seq = 0;
+        assert!(verify_record_selective_proof(&p, &anchor).is_err());
+
+        // 7. Recompute chain_hash_hex for forged event_id -> fails Merkle inclusion!
+        let mut p = proof.clone();
+        p.entry.event_id = "forged-event".into();
+        p.entry.chain_hash_hex = compute_evidence_chain_hash_hex(
+            p.entry.seq,
+            &p.entry.prev_chain_hash_hex,
+            &p.entry.event_id,
+            &p.entry.kind,
+            &p.entry.decision_digest,
+            p.entry.recorded_unix,
+        )
+        .unwrap();
+        assert!(verify_record_selective_proof(&p, &anchor).is_err());
+
+        // 8. Genesis entry (seq=0) with non-zero prev_chain_hash_hex -> MUST FAIL
+        let mut p = genesis_proof.clone();
+        p.entry.prev_chain_hash_hex = "11".repeat(32);
+        assert!(verify_record_selective_proof(&p, &anchor).is_err());
+    }
+
+    #[test]
+    fn double_refund_replay_and_pre_evidence_state_corruption_are_blocked() {
+        let contractor = sk(31);
+        let buyer = sk(32);
+
+        // A. Pre-evidence failure on accept_quote leaves status Quoted and accepted_unix None
+        let quote = SignedProjectQuote {
+            project_id: "proj-atom-001".into(),
+            vault_id: "vault-atom-001".into(),
+            property_id: 31,
+            contractor_pubkey: contractor.compressed_pubkey(),
+            buyer_pubkey: buyer.compressed_pubkey(),
+            base_amount_atomic: 1_000_000_000,
+            fee_amount_atomic: 20_000_000,
+            expires_unix: 1_800_000_000,
+            payment_due_unix: 1_800_086_400,
+            scope_digest: sha256(b"atomicity-scope"),
+            signature_der: Vec::new(),
+        }
+        .sign(&contractor);
+        let mut proj_accept = RecordProject::from_signed_quote(quote, None).unwrap();
+        proj_accept
+            .append_evidence("quote-accepted", "preoccupied/v1", [0x42; 32], 1_799_000_000)
+            .unwrap();
+        assert!(matches!(
+            proj_accept.accept_quote(&buyer, 1_799_999_900),
+            Err(RecordContractError::ImmutableEvidenceConflict(_))
+        ));
+        assert_eq!(proj_accept.status, ProjectStatus::Quoted);
+        assert_eq!(proj_accept.accepted_unix, None);
+
+        // B. Pre-evidence failure on approve_extra_work leaves approved_total_atomic unchanged
+        let mut proj = make_accepted_project(&contractor, &buyer, None);
+        assert!(matches!(
+            proj.approve_extra_work("quote-created", 100_000_000, &contractor, &buyer, 1_799_999_950),
+            Err(RecordContractError::ImmutableEvidenceConflict(_))
+        ));
+        assert_eq!(proj.approved_total_atomic, 1_000_000_000);
+
+        // Replaying the same change_id is also refused without mutating approved_total_atomic
+        proj.approve_extra_work("chg-01", 100_000_000, &contractor, &buyer, 1_799_999_951)
+            .unwrap();
+        assert_eq!(proj.approved_total_atomic, 1_100_000_000);
+        assert!(matches!(
+            proj.approve_extra_work("chg-01", 100_000_000, &contractor, &buyer, 1_799_999_952),
+            Err(RecordContractError::ImmutableEvidenceConflict(_))
+        ));
+        assert_eq!(proj.approved_total_atomic, 1_100_000_000);
+
+        // C. Negative approve_extra_work cannot drop approved_total below already-submitted partial lane funding
+        let mut proj_partial = make_accepted_project(&contractor, &buyer, Some(&sk(33)));
+        let partial_op = outpoint(0x41, 0);
+        proj_partial
+            .submit_payment_funding(
+                PaymentLane::Owner,
+                31,
+                600_000_000,
+                5_000_000,
+                partial_op,
+                1_800_000_100,
+            )
+            .unwrap();
+        assert!(matches!(
+            proj_partial.approve_extra_work(
+                "chg-under-funded",
+                -500_000_000,
+                &contractor,
+                &buyer,
+                1_800_000_101
+            ),
+            Err(RecordContractError::HoldMismatch(_))
+        ));
+        assert_eq!(proj_partial.approved_total_atomic, 1_000_000_000);
+
+        // D. Pre-evidence failure on submit_payment_funding leaves submitted_payments & status untouched
+        let mut proj_fund = make_accepted_project(&contractor, &buyer, None);
+        proj_fund
+            .append_evidence("payment-submitted-owner", "occupied/v1", [0x77; 32], 1_800_000_001)
+            .unwrap();
+        assert!(matches!(
+            proj_fund.submit_payment_funding(
+                PaymentLane::Owner,
+                31,
+                1_000_000_000,
+                20_000_000,
+                outpoint(0x42, 0),
+                1_800_000_002
+            ),
+            Err(RecordContractError::ImmutableEvidenceConflict(_))
+        ));
+        assert!(proj_fund.submitted_payments.is_empty());
+        assert_eq!(proj_fund.status, ProjectStatus::Accepted);
+
+        // E. Pre-evidence failure on settle_prompt_payment leaves settled flag, settled_total & status untouched
+        let mut proj_settle = make_accepted_project(&contractor, &buyer, None);
+        let settle_op = outpoint(0x43, 0);
+        proj_settle
+            .submit_payment_funding(
+                PaymentLane::Owner,
+                31,
+                1_000_000_000,
+                20_000_000,
+                settle_op.clone(),
+                1_800_000_100,
+            )
+            .unwrap();
+        let colliding_cb = SignedPaymentCallback {
+            callback_id: "quote-created".into(),
+            project_id: "proj-neg-001".into(),
+            lane: PaymentLane::Owner,
+            property_id: 31,
+            amount_atomic: 1_000_000_000,
+            fee_amount_atomic: 20_000_000,
+            payee_pubkey: contractor.compressed_pubkey(),
+            funding_outpoint: settle_op.clone(),
+            settled_unix: 1_800_000_200,
+            signer_pubkey: [0u8; 33],
+            signature_der: Vec::new(),
+        }
+        .sign(&buyer);
+        assert!(matches!(
+            proj_settle.settle_prompt_payment(&colliding_cb),
+            Err(RecordContractError::ImmutableEvidenceConflict(_))
+        ));
+        assert!(!proj_settle.submitted_payments[&PaymentLane::Owner].settled);
+        assert_eq!(proj_settle.settled_total_atomic, 0);
+        assert_eq!(proj_settle.status, ProjectStatus::Funded);
+
+        // Now settle cleanly with unique callback_id
+        let valid_cb = SignedPaymentCallback {
+            callback_id: "cb-unique-01".into(),
+            ..colliding_cb
+        }
+        .sign(&buyer);
+        proj_settle.settle_prompt_payment(&valid_cb).unwrap();
+        assert_eq!(proj_settle.status, ProjectStatus::Settled);
+        assert_eq!(proj_settle.settled_total_atomic, 1_000_000_000);
+
+        // F. Double-refund replay MUST fail closed with ZERO extra drain!
+        proj_settle
+            .apply_return_credit("ret-01", 31, 200_000_000, 1_800_000_300)
+            .unwrap();
+        assert_eq!(proj_settle.refunded_total_atomic, 200_000_000);
+        let ev_count_before = proj_settle.evidence_entries().len();
+
+        // Exact identical replay MUST be refused (no silent double-refund drain!)
+        assert!(matches!(
+            proj_settle.apply_return_credit("ret-01", 31, 200_000_000, 1_800_000_300),
+            Err(RecordContractError::ImmutableEvidenceConflict(_))
+        ));
+        assert_eq!(proj_settle.refunded_total_atomic, 200_000_000);
+        assert_eq!(proj_settle.evidence_entries().len(), ev_count_before);
+
+        // Colliding return_id with existing event MUST also leave refunded_total_atomic unchanged
+        assert!(matches!(
+            proj_settle.apply_return_credit("quote-created", 31, 100_000_000, 1_800_000_301),
+            Err(RecordContractError::ImmutableEvidenceConflict(_))
+        ));
+        assert_eq!(proj_settle.refunded_total_atomic, 200_000_000);
+
+        // Even after pruning older evidence (with no legal hold), replaying "ret-01" MUST STILL fail!
+        let pruned = proj_settle.prune_evidence_before(1_800_000_400).unwrap();
+        assert!(pruned > 0);
+        assert!(matches!(
+            proj_settle.apply_return_credit("ret-01", 31, 200_000_000, 1_800_000_500),
+            Err(RecordContractError::ImmutableEvidenceConflict(_))
+        ));
+        assert_eq!(proj_settle.refunded_total_atomic, 200_000_000);
+    }
+
+    #[test]
+    fn legal_hold_and_dispute_fence_block_all_bypass_paths() {
+        let owner1 = sk(41);
+        let owner2 = sk(42);
+        let recovery = sk(43);
+        let arbiter = sk(44);
+        let attacker = sk(45);
+
+        // 1. PropertyVault legal hold blocks transfer_sale, recover_controller, set_co_owners,
+        //    cancel, split_property, merge_properties, and cannot be overwritten.
+        let mut vault = PropertyVault::enroll(
+            "vault-hold-1",
+            owner1.compressed_pubkey(),
+            vec![recovery.compressed_pubkey()],
+        )
+        .unwrap();
+        let hold1 = LegalHold {
+            hold_id: "hold-vault-1".into(),
+            placed_by: arbiter.compressed_pubkey(),
+            reason: "court-order-2026".into(),
+            placed_unix: 1_800_000_000,
+        };
+        vault.place_legal_hold(hold1.clone()).unwrap();
+        assert_eq!(vault.legal_holds().len(), 1);
+
+        // Duplicate hold_id MUST NOT overwrite existing legal hold
+        assert!(matches!(
+            vault.place_legal_hold(LegalHold {
+                reason: "tampered-reason".into(),
+                ..hold1
+            }),
+            Err(RecordContractError::ImmutableEvidenceConflict(_))
+        ));
+        assert_eq!(vault.legal_holds()["hold-vault-1"].reason, "court-order-2026");
+
+        // All vault mutations MUST fail closed under active legal hold
+        assert!(matches!(
+            vault.transfer_sale(&owner1, owner2.compressed_pubkey(), 1000, 1_800_000_001),
+            Err(RecordContractError::LegalHoldActive { .. })
+        ));
+        assert!(matches!(
+            vault.recover_controller(&recovery, owner2.compressed_pubkey()),
+            Err(RecordContractError::LegalHoldActive { .. })
+        ));
+        assert_eq!(vault.controller_key_hash_ops, 0);
+        assert!(matches!(
+            vault.set_co_owners(
+                &owner1,
+                vec![owner1.compressed_pubkey(), owner2.compressed_pubkey()],
+                2
+            ),
+            Err(RecordContractError::LegalHoldActive { .. })
+        ));
+        assert!(matches!(
+            vault.cancel(&owner1),
+            Err(RecordContractError::LegalHoldActive { .. })
+        ));
+        assert!(matches!(
+            vault.split_property(&owner1, vec!["c1".into(), "c2".into()]),
+            Err(RecordContractError::LegalHoldActive { .. })
+        ));
+
+        // 2. recover_controller MUST be refused on terminal VaultStatus::Split and VaultStatus::Merged
+        let mut split_vault = PropertyVault::enroll(
+            "vault-split-term",
+            owner1.compressed_pubkey(),
+            vec![recovery.compressed_pubkey()],
+        )
+        .unwrap();
+        let mut kids = split_vault
+            .split_property(&owner1, vec!["kid-a".into(), "kid-b".into()])
+            .unwrap();
+        assert_eq!(split_vault.status, VaultStatus::Split);
+        assert!(matches!(
+            split_vault.recover_controller(&recovery, owner2.compressed_pubkey()),
+            Err(RecordContractError::InvalidStateTransition(_))
+        ));
+        assert_eq!(split_vault.controller_key_hash_ops, 0);
+
+        let (left, right) = kids.split_at_mut(1);
+        let _merged =
+            PropertyVault::merge_properties(&mut left[0], &mut right[0], &owner1, "kid-merged")
+                .unwrap();
+        assert_eq!(left[0].status, VaultStatus::Merged);
+        assert!(matches!(
+            left[0].recover_controller(&recovery, owner2.compressed_pubkey()),
+            Err(RecordContractError::InvalidStateTransition(_))
+        ));
+        assert_eq!(left[0].controller_key_hash_ops, 0);
+
+        // 3. Authenticated clear_disputed_claim (arbiter-designated and controller-only)
+        let mut disp_vault = PropertyVault::enroll(
+            "vault-dispute-1",
+            owner1.compressed_pubkey(),
+            vec![recovery.compressed_pubkey()],
+        )
+        .unwrap();
+        disp_vault
+            .file_disputed_claim("disp-arb-1", Some(arbiter.compressed_pubkey()))
+            .unwrap();
+
+        // Attacker and even controller CANNOT clear an arbiter-designated dispute
+        let attacker_clear = SignedDisputeClearance {
+            vault_id: "vault-dispute-1".into(),
+            dispute_id: "disp-arb-1".into(),
+            signer_pubkey: [0u8; 33],
+            cleared_unix: 1_800_000_100,
+            signature_der: Vec::new(),
+        }
+        .sign(&attacker);
+        assert!(matches!(
+            disp_vault.clear_disputed_claim(&attacker_clear),
+            Err(RecordContractError::InvalidSignature(_))
+        ));
+        let owner_clear = SignedDisputeClearance {
+            vault_id: "vault-dispute-1".into(),
+            dispute_id: "disp-arb-1".into(),
+            signer_pubkey: [0u8; 33],
+            cleared_unix: 1_800_000_101,
+            signature_der: Vec::new(),
+        }
+        .sign(&owner1);
+        assert!(matches!(
+            disp_vault.clear_disputed_claim(&owner_clear),
+            Err(RecordContractError::InvalidSignature(_))
+        ));
+
+        // Tampered arbiter signature MUST fail
+        let mut bad_arb_clear = SignedDisputeClearance {
+            vault_id: "vault-dispute-1".into(),
+            dispute_id: "disp-arb-1".into(),
+            signer_pubkey: [0u8; 33],
+            cleared_unix: 1_800_000_102,
+            signature_der: Vec::new(),
+        }
+        .sign(&arbiter);
+        bad_arb_clear.cleared_unix += 1;
+        assert!(matches!(
+            disp_vault.clear_disputed_claim(&bad_arb_clear),
+            Err(RecordContractError::InvalidSignature(_))
+        ));
+
+        // Valid arbiter signature clears the dispute cleanly
+        let good_arb_clear = SignedDisputeClearance {
+            vault_id: "vault-dispute-1".into(),
+            dispute_id: "disp-arb-1".into(),
+            signer_pubkey: [0u8; 33],
+            cleared_unix: 1_800_000_102,
+            signature_der: Vec::new(),
+        }
+        .sign(&arbiter);
+        disp_vault.clear_disputed_claim(&good_arb_clear).unwrap();
+        assert_eq!(disp_vault.status, VaultStatus::Active);
+
+        // Controller-only dispute (arbiter = None) rejects attacker & legal hold, accepts controller
+        disp_vault.file_disputed_claim("disp-ctrl-2", None).unwrap();
+        let ctrl_attacker = SignedDisputeClearance {
+            vault_id: "vault-dispute-1".into(),
+            dispute_id: "disp-ctrl-2".into(),
+            signer_pubkey: [0u8; 33],
+            cleared_unix: 1_800_000_200,
+            signature_der: Vec::new(),
+        }
+        .sign(&attacker);
+        assert_eq!(
+            disp_vault.clear_disputed_claim(&ctrl_attacker),
+            Err(RecordContractError::NotCurrentController)
+        );
+        let ctrl_clear = SignedDisputeClearance {
+            vault_id: "vault-dispute-1".into(),
+            dispute_id: "disp-ctrl-2".into(),
+            signer_pubkey: [0u8; 33],
+            cleared_unix: 1_800_000_201,
+            signature_der: Vec::new(),
+        }
+        .sign(&owner1);
+        disp_vault.clear_disputed_claim(&ctrl_clear).unwrap();
+        assert_eq!(disp_vault.status, VaultStatus::Active);
+
+        // 4. RecordProject legal hold blocks settle_prompt_payment, apply_return_credit,
+        //    overwrite of existing hold_id, and enforces MAX_LEGAL_HOLDS_PER_VAULT cap.
+        let contractor = sk(46);
+        let buyer = sk(47);
+        let mut proj = make_accepted_project(&contractor, &buyer, None);
+        let op = outpoint(0x51, 0);
+        proj.submit_payment_funding(
+            PaymentLane::Owner,
+            31,
+            1_000_000_000,
+            20_000_000,
+            op.clone(),
+            1_800_000_100,
+        )
+        .unwrap();
+        let cb = SignedPaymentCallback {
+            callback_id: "cb-hold-test".into(),
+            project_id: "proj-neg-001".into(),
+            lane: PaymentLane::Owner,
+            property_id: 31,
+            amount_atomic: 1_000_000_000,
+            fee_amount_atomic: 20_000_000,
+            payee_pubkey: contractor.compressed_pubkey(),
+            funding_outpoint: op,
+            settled_unix: 1_800_000_200,
+            signer_pubkey: [0u8; 33],
+            signature_der: Vec::new(),
+        }
+        .sign(&buyer);
+
+        proj.place_legal_hold(LegalHold {
+            hold_id: "hold-proj-0".into(),
+            placed_by: arbiter.compressed_pubkey(),
+            reason: "freeze-settlement".into(),
+            placed_unix: 1_800_000_150,
+        })
+        .unwrap();
+        assert!(matches!(
+            proj.settle_prompt_payment(&cb),
+            Err(RecordContractError::LegalHoldActive { .. })
+        ));
+        assert_eq!(proj.settled_total_atomic, 0);
+
+        // Duplicate hold_id cannot overwrite
+        assert!(matches!(
+            proj.place_legal_hold(LegalHold {
+                hold_id: "hold-proj-0".into(),
+                placed_by: attacker.compressed_pubkey(),
+                reason: "overwritten".into(),
+                placed_unix: 1_800_000_151,
+            }),
+            Err(RecordContractError::ImmutableEvidenceConflict(_))
+        ));
+        assert_eq!(proj.legal_holds()["hold-proj-0"].reason, "freeze-settlement");
+
+        // Cap enforcement (MAX_LEGAL_HOLDS_PER_VAULT = 64) on RecordProject
+        for i in 1..MAX_LEGAL_HOLDS_PER_VAULT {
+            proj.place_legal_hold(LegalHold {
+                hold_id: format!("hold-proj-{i}"),
+                placed_by: arbiter.compressed_pubkey(),
+                reason: "audit-cap".into(),
+                placed_unix: 1_800_000_150 + i as u64,
+            })
+            .unwrap();
+        }
+        assert!(matches!(
+            proj.place_legal_hold(LegalHold {
+                hold_id: "hold-proj-overflow".into(),
+                placed_by: arbiter.compressed_pubkey(),
+                reason: "over-cap".into(),
+                placed_unix: 1_800_000_999,
+            }),
+            Err(RecordContractError::InvalidInput(_))
+        ));
+
+        // Legal hold on settled project blocks apply_return_credit
+        let mut proj_ret = make_accepted_project(&contractor, &buyer, None);
+        let op2 = outpoint(0x52, 0);
+        proj_ret
+            .submit_payment_funding(
+                PaymentLane::Owner,
+                31,
+                1_000_000_000,
+                20_000_000,
+                op2.clone(),
+                1_800_000_100,
+            )
+            .unwrap();
+        let cb2 = SignedPaymentCallback {
+            callback_id: "cb-ret-hold".into(),
+            project_id: "proj-neg-001".into(),
+            lane: PaymentLane::Owner,
+            property_id: 31,
+            amount_atomic: 1_000_000_000,
+            fee_amount_atomic: 20_000_000,
+            payee_pubkey: contractor.compressed_pubkey(),
+            funding_outpoint: op2,
+            settled_unix: 1_800_000_200,
+            signer_pubkey: [0u8; 33],
+            signature_der: Vec::new(),
+        }
+        .sign(&buyer);
+        proj_ret.settle_prompt_payment(&cb2).unwrap();
+        proj_ret
+            .place_legal_hold(LegalHold {
+                hold_id: "hold-ret-1".into(),
+                placed_by: arbiter.compressed_pubkey(),
+                reason: "freeze-clawback".into(),
+                placed_unix: 1_800_000_250,
+            })
+            .unwrap();
+        assert!(matches!(
+            proj_ret.apply_return_credit("ret-blocked", 31, 100_000_000, 1_800_000_251),
+            Err(RecordContractError::LegalHoldActive { .. })
+        ));
+        assert_eq!(proj_ret.refunded_total_atomic, 0);
+    }
+
+    #[test]
+    fn canonical_chain_hash_matches_python_cross_language_vector() {
+        let digest = [0x11u8; 32];
+        let h0 = compute_evidence_chain_hash_hex(
+            0,
+            RECORD_CHAIN_GENESIS_HEX,
+            "quote-created",
+            "quote/v1",
+            &digest,
+            1_800_000_000,
+        )
+        .unwrap();
+        let h1 = compute_evidence_chain_hash_hex(
+            1,
+            &h0,
+            "cb-owner-01",
+            "payment_callback/v1",
+            &[0x22u8; 32],
+            1_800_000_301,
+        )
+        .unwrap();
+        assert_eq!(
+            h0,
+            "46df35aa1d5b088eab167a1b4d5cec7c99ca22a0eed0cb61eb656ecec82ef658"
+        );
+        assert_eq!(
+            h1,
+            "29412b402ccea438bf452a6461cb49fe5ed1c8712e96476c90d87cf50567699e"
+        );
     }
 }
