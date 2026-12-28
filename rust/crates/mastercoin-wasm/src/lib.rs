@@ -30,6 +30,8 @@ use mastercoin_shielded::wallet_store::{
 use mastercoin_shielded::zeroize::{zeroize_bytes, SecretBytes};
 use mastercoin_wire::{bip39, decode_qsb_address, hex, Address, AddressKind, MastercoinPaymentUri, Network, PaymentRail};
 
+mod l1_anchor_verify;
+
 const ABI_VERSION: u32 = 1;
 const MAX_WASM_INPUT_BYTES: usize = 256 * 1024;
 const MAX_OPEN_SESSIONS: usize = 16;
@@ -104,7 +106,7 @@ fn returned_strings() -> &'static Mutex<BTreeMap<usize, ()>> {
     RETURNED_STRINGS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-fn json_escape(s: &str) -> String {
+pub(crate) fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
@@ -195,7 +197,7 @@ where
 /// decoded string and the index just past the closing quote. Rejects raw
 /// control characters, bad escapes and lone surrogates; combines valid
 /// `\uD800-\uDBFF` + `\uDC00-\uDFFF` surrogate pairs.
-fn parse_json_string_token(json: &str, quote_idx: usize) -> Option<(String, usize)> {
+pub(crate) fn parse_json_string_token(json: &str, quote_idx: usize) -> Option<(String, usize)> {
     let bytes = json.as_bytes();
     if bytes.get(quote_idx) != Some(&b'"') {
         return None;
@@ -267,7 +269,7 @@ struct JsonCtx {
 
 const MAX_POOL_ADDR_BYTES: usize = 256;
 
-fn find_json_key_value_checked<'a>(json: &'a str, key: &str) -> Result<Option<&'a str>, String> {
+pub(crate) fn find_json_key_value_checked<'a>(json: &'a str, key: &str) -> Result<Option<&'a str>, String> {
     let trimmed = json.trim();
     if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
         return Err("params_json must be a JSON object".to_string());
@@ -350,7 +352,7 @@ fn find_json_key_value_checked<'a>(json: &'a str, key: &str) -> Result<Option<&'
     Ok(found.map(|idx| &trimmed[idx..]))
 }
 
-fn is_json_null(val: &str) -> bool {
+pub(crate) fn is_json_null(val: &str) -> bool {
     val.starts_with("null")
         && val[4..]
             .chars()
@@ -358,7 +360,7 @@ fn is_json_null(val: &str) -> bool {
             .map_or(true, |c| matches!(c, ',' | '}' | ']' | ' ' | '\t' | '\r' | '\n'))
 }
 
-fn json_opt_str(json: &str, key: &str) -> Result<Option<String>, String> {
+pub(crate) fn json_opt_str(json: &str, key: &str) -> Result<Option<String>, String> {
     let Some(val) = find_json_key_value_checked(json, key)? else {
         return Ok(None);
     };
@@ -373,7 +375,7 @@ fn json_opt_str(json: &str, key: &str) -> Result<Option<String>, String> {
         .ok_or_else(|| format!("invalid JSON string for '{key}'"))
 }
 
-fn json_opt_u64(json: &str, key: &str) -> Result<Option<u64>, String> {
+pub(crate) fn json_opt_u64(json: &str, key: &str) -> Result<Option<u64>, String> {
     let Some(val) = find_json_key_value_checked(json, key)? else {
         return Ok(None);
     };
@@ -395,7 +397,7 @@ fn json_opt_u64(json: &str, key: &str) -> Result<Option<u64>, String> {
         .map_err(|_| format!("'{key}' integer out of u64 range"))
 }
 
-fn json_opt_bool(json: &str, key: &str) -> Result<Option<bool>, String> {
+pub(crate) fn json_opt_bool(json: &str, key: &str) -> Result<Option<bool>, String> {
     let Some(val) = find_json_key_value_checked(json, key)? else {
         return Ok(None);
     };
@@ -421,6 +423,97 @@ fn json_opt_bool(json: &str, key: &str) -> Result<Option<bool>, String> {
     Err(format!("'{key}' must be a JSON boolean"))
 }
 
+fn skip_json_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn json_value_span_end(val: &str, open: u8, close: u8) -> Result<usize, String> {
+    let bytes = val.as_bytes();
+    if bytes.first() != Some(&open) {
+        return Err("JSON value has unexpected opening delimiter".to_string());
+    }
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let Some((_, end)) = parse_json_string_token(val, i) else {
+                    return Err("malformed JSON string inside nested value".to_string());
+                };
+                i = end;
+                continue;
+            }
+            b if b == open => depth += 1,
+            b if b == close => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Err("unterminated nested JSON value".to_string())
+}
+
+pub(crate) fn json_opt_object<'a>(json: &'a str, key: &str) -> Result<Option<&'a str>, String> {
+    let Some(val) = find_json_key_value_checked(json, key)? else {
+        return Ok(None);
+    };
+    if is_json_null(val) {
+        return Ok(None);
+    }
+    if !val.starts_with('{') {
+        return Err(format!("'{key}' must be a JSON object"));
+    }
+    let end = json_value_span_end(val, b'{', b'}')?;
+    Ok(Some(&val[..end]))
+}
+
+pub(crate) fn json_opt_str_array(json: &str, key: &str) -> Result<Option<Vec<String>>, String> {
+    let Some(val) = find_json_key_value_checked(json, key)? else {
+        return Ok(None);
+    };
+    if is_json_null(val) {
+        return Ok(None);
+    }
+    if !val.starts_with('[') {
+        return Err(format!("'{key}' must be a JSON array of strings"));
+    }
+    let end = json_value_span_end(val, b'[', b']')?;
+    let arr = &val[..end];
+    let bytes = arr.as_bytes();
+    let mut i = skip_json_ws(bytes, 1);
+    let mut out = Vec::new();
+    if bytes.get(i) == Some(&b']') {
+        return Ok(Some(out));
+    }
+    loop {
+        if out.len() >= 64 {
+            return Err(format!("'{key}' exceeds maximum of 64 entries"));
+        }
+        if bytes.get(i) != Some(&b'"') {
+            return Err(format!("'{key}' entries must be JSON strings"));
+        }
+        let Some((decoded, next)) = parse_json_string_token(arr, i) else {
+            return Err(format!("invalid JSON string in '{key}'"));
+        };
+        out.push(decoded);
+        i = skip_json_ws(bytes, next);
+        match bytes.get(i) {
+            Some(&b',') => {
+                i = skip_json_ws(bytes, i + 1);
+            }
+            Some(&b']') => return Ok(Some(out)),
+            _ => return Err(format!("malformed JSON array for '{key}'")),
+        }
+    }
+}
+
 #[cfg(test)]
 fn json_str(json: &str, key: &str) -> Option<String> {
     json_opt_str(json, key).ok().flatten()
@@ -432,6 +525,7 @@ fn json_u64(json: &str, key: &str) -> Option<u64> {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 fn json_bool(json: &str, key: &str) -> Option<bool> {
     json_opt_bool(json, key).ok().flatten()
 }
@@ -564,7 +658,7 @@ fn insert_session(root_seed: SecretBytes<32>, pool_addr: String) -> Result<(u32,
 
 pub fn version_impl() -> String {
     format!(
-        r#"{{"ok":true,"abi_version":{},"crate_version":"{}","target":"wasm32","capabilities":["shielded_v1_msc1","subaddress_v2_msc1","bip39_24word","mcw1_backup","mscseed1_recovery","universal_payment_uri","send_studio_estimator","qsb_bundle_auditor"]}}"#,
+        r#"{{"ok":true,"abi_version":{},"crate_version":"{}","target":"wasm32","capabilities":["shielded_v1_msc1","subaddress_v2_msc1","bip39_24word","mcw1_backup","mscseed1_recovery","universal_payment_uri","send_studio_estimator","qsb_bundle_auditor","l1_dcan_salted_inclusion"]}}"#,
         ABI_VERSION,
         env!("CARGO_PKG_VERSION")
     )
@@ -975,6 +1069,11 @@ pub extern "C" fn wasm_estimate_send(params_json: *const c_char) -> *mut c_char 
     wasm_guard(|| estimate_send_impl(read_c_str(params_json, "params_json")?))
 }
 
+#[no_mangle]
+pub extern "C" fn wasm_verify_l1_anchor(params_json: *const c_char) -> *mut c_char {
+    wasm_guard(|| l1_anchor_verify::verify_l1_anchor_impl(read_c_str(params_json, "params_json")?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1216,6 +1315,16 @@ mod tests {
         let text = take(str_ptr);
         assert!(text.contains("\"ok\":true"), "text: {text}");
         wasm_free_string(str_ptr);
+    }
+
+    #[test]
+    fn wasm_verify_l1_anchor_c_abi_roundtrip_and_free() {
+        let bad = CString::new("{").unwrap();
+        let out = take(wasm_verify_l1_anchor(bad.as_ptr()));
+        assert!(out.contains("\"valid\":false"), "out: {out}");
+        assert!(out.contains("\"error\":"), "out: {out}");
+        let ver = take(wasm_version());
+        assert!(ver.contains("l1_dcan_salted_inclusion"), "ver: {ver}");
     }
 
     #[test]
