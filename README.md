@@ -140,7 +140,7 @@ make -j"$(nproc)"
 ### Rust workspace, Shielded PoC & live regtest E2E
 
 ```sh
-# 1. All 12 std-only Rust crates (--release runs pure-Rust big-int crypto in ~2s):
+# 1. All 22 Rust workspace crates (17 pure-std + 5 Plonky3 STARK boundary; --release runs pure-Rust crypto in ~2s):
 cargo test --release --manifest-path rust/Cargo.toml
 
 # 2. Shielded PoC (build the Rust poc-rs binary BEFORE running the Python suite):
