@@ -14,8 +14,10 @@ import 'dart:typed_data';
 
 import '../models/commerce_models.dart';
 import 'msc_uri_parser.dart';
+import 'secp256k1_verify.dart';
 
 export '../models/commerce_models.dart';
+export 'secp256k1_verify.dart';
 
 const int kMaxCommerceUriLength = 2048;
 const int kMaxCommerceExpUnix = 4102444800; // 2100-01-01T00:00:00Z
@@ -36,19 +38,6 @@ final BigInt kMaxI64 = BigInt.parse('9223372036854775807');
 final BigInt _atomicPerUnit = BigInt.from(100000000);
 final BigInt _tenThousand = BigInt.from(10000);
 
-// secp256k1 field prime p and group order n for compressed-pubkey & BIP-66
-// low-S DER validation.
-final BigInt _secp256k1P = BigInt.parse(
-  'fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f',
-  radix: 16,
-);
-final BigInt _secp256k1SqrtExp = (_secp256k1P + BigInt.one) >> 2;
-final BigInt _secp256k1N = BigInt.parse(
-  'fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141',
-  radix: 16,
-);
-final BigInt _secp256k1HalfN = _secp256k1N >> 1;
-
 /// Asset-aware high-ticket thresholds (atomic units, 8 decimals):
 /// - `BTC`:   `>= 0.01 BTC` (`1,000,000` sats)
 /// - `sUSDT`: `>= 1000 sUSDT` (`100,000,000,000` atomic)
@@ -59,7 +48,9 @@ BigInt highTicketThresholdFor(PayAsset asset) => switch (asset) {
       PayAsset.msc => BigInt.from(100) * _atomicPerUnit,
     };
 
-/// Optional cryptographic signature verifier hook (e.g. wired to Rust FFI).
+/// Cryptographic signature verifier hook. Defaults to the built-in pure-Dart
+/// [verifySecp256k1DerSignature]; callers may optionally supply a custom
+/// implementation (e.g. wired to Rust FFI).
 typedef CommerceSignatureVerifier = bool Function(
   String sellerPubkeyHex,
   Uint8List signingDigest32,
@@ -332,84 +323,15 @@ bool _isValidToken(String s, int maxLen) {
 }
 
 /// Validates a 33-byte compressed secp256k1 public key encoded as 66 lowercase
-/// hex chars starting with `02` or `03` whose x-coordinate lies on
-/// `y^2 = x^3 + 7 (mod p)`.
+/// hex chars starting with `02` or `03` whose x-coordinate lies in `1..p-1`
+/// and satisfies `y^2 = x^3 + 7 (mod p)`.
 void validateCompressedPubkeyHex(String hex, String field) {
-  if (hex.length != 66 || !isLowercaseHex(hex)) {
-    throw FormatException('$field must be 66 lowercase hex chars (33 bytes)');
-  }
-  final prefix = hex.substring(0, 2);
-  if (prefix != '02' && prefix != '03') {
-    throw FormatException(
-        '$field must start with 02 or 03 compressed pubkey prefix');
-  }
-  final x = BigInt.parse(hex.substring(2), radix: 16);
-  if (x >= _secp256k1P) {
-    throw FormatException('$field x-coordinate >= secp256k1 field prime');
-  }
-  final rhs = (x.modPow(BigInt.from(3), _secp256k1P) + BigInt.from(7)) %
-      _secp256k1P;
-  final y = rhs.modPow(_secp256k1SqrtExp, _secp256k1P);
-  if ((y * y) % _secp256k1P != rhs) {
-    throw FormatException('$field is not a valid point on secp256k1');
-  }
-}
-
-BigInt _bytesToBigInt(List<int> bytes) {
-  var acc = BigInt.zero;
-  for (final b in bytes) {
-    acc = (acc << 8) | BigInt.from(b & 0xff);
-  }
-  return acc;
+  decompressSecp256k1PubkeyHex(hex, field: field);
 }
 
 /// Validates a strict BIP-66 low-S DER-encoded ECDSA signature hex string.
 void validateDerSignatureHex(String hex, {String field = 'sig'}) {
-  final bytes = _decodeCanonicalHex(hex, field);
-  if (bytes.length < 8 || bytes.length > 72) {
-    throw FormatException('$field DER length must be 8..=72 bytes');
-  }
-  if (bytes[0] != 0x30 || bytes[1] != bytes.length - 2) {
-    throw FormatException('$field invalid DER SEQUENCE header');
-  }
-  if (bytes[2] != 0x02) {
-    throw FormatException('$field invalid DER INTEGER tag for r');
-  }
-  final rLen = bytes[3];
-  if (rLen < 1 || rLen > 33 || 4 + rLen + 2 >= bytes.length) {
-    throw FormatException('$field invalid DER r length');
-  }
-  final rBytes = bytes.sublist(4, 4 + rLen);
-  if ((rBytes[0] & 0x80) != 0) {
-    throw FormatException('$field DER r must be positive');
-  }
-  if (rLen > 1 && rBytes[0] == 0x00 && (rBytes[1] & 0x80) == 0) {
-    throw FormatException('$field non-minimal DER padding in r');
-  }
-  final r = _bytesToBigInt(rBytes);
-  if (r <= BigInt.zero || r >= _secp256k1N) {
-    throw FormatException('$field DER r out of range 1..n-1');
-  }
-
-  final sOff = 4 + rLen;
-  if (bytes[sOff] != 0x02) {
-    throw FormatException('$field invalid DER INTEGER tag for s');
-  }
-  final sLen = bytes[sOff + 1];
-  if (sLen < 1 || sLen > 33 || sOff + 2 + sLen != bytes.length) {
-    throw FormatException('$field invalid DER s length');
-  }
-  final sBytes = bytes.sublist(sOff + 2, sOff + 2 + sLen);
-  if ((sBytes[0] & 0x80) != 0) {
-    throw FormatException('$field DER s must be positive');
-  }
-  if (sLen > 1 && sBytes[0] == 0x00 && (sBytes[1] & 0x80) == 0) {
-    throw FormatException('$field non-minimal DER padding in s');
-  }
-  final s = _bytesToBigInt(sBytes);
-  if (s <= BigInt.zero || s > _secp256k1HalfN) {
-    throw FormatException('$field DER s must satisfy low-S (1..=n/2)');
-  }
+  parseSecp256k1DerSignatureHex(hex, field: field);
 }
 
 /// Validates a Tor v3 `.onion:port` endpoint: 56 lowercase base32 chars,
@@ -722,9 +644,10 @@ int? _paramRank(String k) => switch (k) {
       _ => null,
     };
 
-/// Strictly parses, checksum-checks, expiry-checks, and optionally
-/// ECDSA-verifies a canonical `mastercoin://pay?...` or
-/// `mastercoin://escrow?...` URI matching `commerce_link.rs`.
+/// Strictly parses, checksum-checks, expiry-checks, and cryptographically
+/// ECDSA-verifies (via [verifySecp256k1DerSignature] by default) a canonical
+/// `mastercoin://pay?...` or `mastercoin://escrow?...` URI matching
+/// `commerce_link.rs`.
 CommerceLink parseCommerceLink(
   String rawUri, {
   required int nowUnix,
@@ -888,11 +811,10 @@ CommerceLink parseCommerceLink(
   );
 
   validateCommerceLinkFields(link, requireSignature: true);
-  if (verifySignature != null) {
-    final digest = commerceLinkSigningDigest(link);
-    if (!verifySignature(link.sellerPubkeyHex, digest, link.signatureHex)) {
-      throw const FormatException('Commerce link ECDSA signature invalid');
-    }
+  final verifier = verifySignature ?? verifySecp256k1DerSignature;
+  final digest = commerceLinkSigningDigest(link);
+  if (!verifier(link.sellerPubkeyHex, digest, link.signatureHex)) {
+    throw const FormatException('Commerce link ECDSA signature invalid');
   }
   if (buildCommerceLink(link) != rawUri) {
     throw const FormatException('Non-canonical commerce URI');
@@ -1130,6 +1052,59 @@ UndoHold startUndoHold({
     state: UndoHoldState.held,
     window: kUndoWindowDuration,
   );
+}
+
+/// Tracks locally queued preview Undo Window holds so UI shells only
+/// acknowledge cancellation (`onUndo` -> `true`) when a matching non-expired
+/// pending hold was genuinely queued and removed.
+class PreviewUndoHoldTracker {
+  final List<({BigInt amountAtomic, DateTime queuedAt, Duration window})>
+      _pending = [];
+
+  int get pendingCount => _pending.length;
+
+  /// Records a queued preview hold when `draft.undoWindow` is enabled.
+  void recordDraft(CheckoutDraft draft, {DateTime? now}) {
+    if (!draft.undoWindow) return;
+    final quote = quoteCheckout(draft);
+    final ts = now ?? DateTime.now();
+    _pruneExpired(ts);
+    _pending.add((
+      amountAtomic: quote.payTotalAtomic,
+      queuedAt: ts,
+      window: kUndoWindowDuration,
+    ));
+  }
+
+  /// Cancels and removes one matching non-expired pending preview hold.
+  /// Returns `true` iff a matching pending hold existed and was removed.
+  bool cancelHold(UndoHold hold, {DateTime? now}) {
+    final ts = now ?? DateTime.now();
+    _pruneExpired(ts);
+    if (hold.direction != UndoHoldDirection.outgoing ||
+        hold.state != UndoHoldState.held ||
+        hold.isSpendableAt(ts)) {
+      return false;
+    }
+    final idx = _pending.indexWhere(
+      (entry) =>
+          entry.amountAtomic == hold.amountAtomic &&
+          entry.window == hold.window &&
+          entry.queuedAt.difference(hold.startedAt).abs() <=
+              const Duration(seconds: 5),
+    );
+    if (idx < 0) return false;
+    _pending.removeAt(idx);
+    return true;
+  }
+
+  void clear() => _pending.clear();
+
+  void _pruneExpired(DateTime now) {
+    _pending.removeWhere(
+      (entry) => !now.isBefore(entry.queuedAt.add(entry.window)),
+    );
+  }
 }
 
 // ---------------------------------------------------------------------------

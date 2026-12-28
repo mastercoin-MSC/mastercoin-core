@@ -96,6 +96,11 @@ class _MerchantPosScreenState extends State<MerchantPosScreen> {
       );
       final digest = commerceLinkSigningDigest(unsigned);
       final sigHex = signer(digest);
+      if (!verifySecp256k1DerSignature(sellerPk, digest, sigHex)) {
+        throw const FormatException(
+          'POS signer returned an invalid secp256k1 ECDSA signature for sellerPubkeyHex',
+        );
+      }
       final signed = CommerceLink(
         kind: unsigned.kind,
         sellerPubkeyHex: unsigned.sellerPubkeyHex,

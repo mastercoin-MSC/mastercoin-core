@@ -52,6 +52,9 @@ class _HomeShellState extends State<HomeShell> {
   final _bakPassCtrl = TextEditingController();
   String? _backupOutput;
 
+  // Local preview Undo Window hold tracker for Commerce Hub drafts.
+  final _previewHoldTracker = PreviewUndoHoldTracker();
+
   @override
   void dispose() {
     _sendDestCtrl.dispose();
@@ -92,17 +95,28 @@ class _HomeShellState extends State<HomeShell> {
             reviews: const [],
             merchantAddress: l1Fallback,
             onConfirm: (draft) {
+              _previewHoldTracker.recordDraft(draft);
               ScaffoldMessenger.of(ctx).showSnackBar(
                 SnackBar(
                   content: Text(
                     draft.undoWindow
-                        ? 'Checkout queued in 45-min Undo Window (${draft.payWith.token}).'
-                        : 'Checkout draft confirmed (${draft.payWith.token}).',
+                        ? 'Preview hold queued in 45-min Undo Window (${draft.payWith.token}).'
+                        : 'Checkout draft prepared (${draft.payWith.token}).',
                   ),
                 ),
               );
             },
-            onUndo: (_) => true,
+            onUndo: (hold) {
+              final cancelled = _previewHoldTracker.cancelHold(hold);
+              if (cancelled) {
+                ScaffoldMessenger.of(ctx).showSnackBar(
+                  const SnackBar(
+                    content: Text('Preview Undo Window hold cancelled.'),
+                  ),
+                );
+              }
+              return cancelled;
+            },
           ),
         ),
       ),
@@ -173,6 +187,7 @@ class _HomeShellState extends State<HomeShell> {
             onPressed: () {
               setState(() => _backupOutput = null);
               _bakPassCtrl.clear();
+              _previewHoldTracker.clear();
               ctrl.lockVault();
             },
           ),

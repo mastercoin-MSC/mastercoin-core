@@ -120,7 +120,7 @@ class _CommerceHubScreenState extends State<CommerceHubScreen> {
         const SizedBox(height: 6),
         const Text(
           'Paste a signed mastercoin://pay?... or mastercoin://escrow?... link '
-          'to verify its checksum, expiry, and terms before paying.',
+          'to verify its seller signature, checksum, expiry, and terms before paying.',
         ),
         const SizedBox(height: 12),
         TextField(
