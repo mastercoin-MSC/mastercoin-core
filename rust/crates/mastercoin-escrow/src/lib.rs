@@ -24,6 +24,7 @@ pub mod receipt_merkle;
 pub mod record_contract;
 pub mod reputation;
 pub mod subscriptions;
+pub mod universal_shopping;
 pub mod wot;
 pub mod wot_mirror;
 pub mod wot_pq;
@@ -101,6 +102,23 @@ pub use subscriptions::{
     MAX_SUBSCRIPTION_PERIOD_SECONDS, MAX_TRACKED_SUBSCRIPTIONS, MIN_SUBSCRIPTION_PERIOD_SECONDS,
     RECURRING_INVOICE_DOMAIN, RECURRING_INVOICE_VERSION, SUBSCRIPTION_CANCEL_DOMAIN,
     SUBSCRIPTION_CANCEL_VERSION, SUBSCRIPTION_MANDATE_DOMAIN, SUBSCRIPTION_MANDATE_VERSION,
+};
+pub use universal_shopping::{
+    blind_envelope_digest, compute_canonical_sku_id, compute_purchase_provenance_memo_hash,
+    AgentMandateLedger, AgentOrderAuthorization, AgentShoppingMandate, BlindDestinationPayload,
+    BlindShippingLabel, BlindShippingLabelRequest, CanonicalProductCard, CanonicalProductCode,
+    CartLineItem, CartSellerPayoutLeg, CheckoutLane, CircularResaleAttestation, ComparedOffer,
+    ComparisonSortMode, FulfillmentKind, FulfillmentOption, OfferCondition,
+    SignedAgentPurchaseOrder, SignedMandateRevocation, UniversalCart, UniversalCartPlan,
+    UniversalOfferQuote, UniversalProductIndex, AGENT_MANDATE_REVOKE_DOMAIN,
+    AGENT_PURCHASE_ORDER_DOMAIN, AGENT_SHOPPING_MANDATE_DOMAIN, BLIND_SHIPPING_LABEL_DOMAIN,
+    CIRCULAR_RESALE_DOMAIN, DEFAULT_UNDO_HOLD_SECS, MAX_AGENT_MANDATES, MAX_BLIND_LABEL_FIELD_LEN,
+    MAX_CART_LINES, MAX_MANDATE_ALLOWED_CATEGORIES, MAX_MANDATE_ALLOWED_SKUS, MAX_MANDATE_TTL_SECS,
+    MAX_MANDATE_USED_NONCES, MAX_OFFERS_PER_SELLER_PER_SKU, MAX_OFFERS_PER_SKU, MAX_OFFER_TTL_SECS,
+    MAX_OMNI_ATOMIC_AMOUNT, MAX_PROTECTION_FEE_BPS, MAX_SHOPPING_CLOCK_SKEW_SECS,
+    MAX_UNDO_HOLD_SECS, MAX_UNIVERSAL_SKU_INDEX, PURCHASE_PROVENANCE_MEMO_DOMAIN,
+    UNIVERSAL_CART_DOMAIN, UNIVERSAL_OFFER_DOMAIN, UNIVERSAL_SHOPPING_VERSION,
+    UNIVERSAL_SKU_DOMAIN,
 };
 pub use wot::{
     blind_review_token_digest, AnonymousReview, AttestationKind, BlindReviewToken,
