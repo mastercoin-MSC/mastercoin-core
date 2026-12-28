@@ -56,12 +56,12 @@ OP_TEMPLATEHASH = 0xCE         # BIP-446 (OP_SUCCESS206)
 # Signature / key profile byte lengths (exact Waystone t/3789 & BIP-363 SHRINCS specs)
 SCHNORR_SIG_BYTES = 64
 XONLY_PUBKEY_BYTES = 32
-# BIP-363 SHRINCS stateful minimum (q=1 first leaf, intact local signer state): 548 bytes
+# BIP-363 SHRINCS stateful minimum (q=1 / single-use / first UXMSS leaf): 548 bytes
 SHRINCS_STATEFUL_Q1_SIG_BYTES = 548
 # Exact 1-fee-input P2A CPFP break-even & cliff for BIP-431 TRUC_CHILD_MAX_WEIGHT (4,000 WU):
 SHRINCS_STATEFUL_Q_BREAKEVEN_SIG_BYTES = 3_399
 SHRINCS_STATEFUL_Q_CLIFF_SIG_BYTES = 3_400
-# BIP-363 SHRINCS upper stateful signature bound as leaf counter q advances: 4,615 bytes
+# BIP-363 SHRINCS unbalanced (UXMSS) upper stateful signature bound (~16-17 B/sig growth): 4,615 bytes
 SHRINCS_STATEFUL_MAX_SIG_BYTES = 4_615
 # Shipped in mastercoin-wire::pq_hash (WOTS+-SHA256 HashMerkle at height h=6): 2,373 bytes
 WOTS_MERKLE_H6_SIG_BYTES = 2_373
@@ -254,7 +254,8 @@ def compute_p2mr_ccv_root(script_merkle_root: bytes, state_data: bytes) -> bytes
     """Post-quantum pure-SHA-256 contract commitment for P2MR-CCV ('Hash-CCV').
 
     Replaces BIP-443's quantum-vulnerable secp256k1 point tweak
-    (Q = pk + H(data)*G + H(taptree)*G) with a keyless SHA-256 tagged commitment.
+    (P_data = pk + sha256(pk || data)*G, then BIP-341 TapTweak with taptree)
+    with a keyless SHA-256 tagged commitment.
     """
     if len(script_merkle_root) != 32:
         raise ValueError("script_merkle_root must be 32 bytes")
@@ -695,7 +696,7 @@ def format_markdown_report(report: Dict[str, object]) -> str:
             )
         if "cases" in wl:
             lines.append("")
-            lines.append("| Construction | Weight (WU) | vBytes | Standard? | TRUC v3? | Max/Block | PQ Survival |")
+            lines.append("| Construction | Weight (WU) | vBytes | Weight <=400k? | TRUC v3? | Max/Block | PQ Survival |")
             lines.append("| --- | ---: | ---: | :---: | :---: | ---: | --- |")
             for c in wl["cases"]:
                 std = "YES" if c["standard_tx_ok"] else "**NO (>400k WU)**"
