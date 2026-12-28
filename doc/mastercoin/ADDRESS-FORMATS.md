@@ -44,6 +44,17 @@ For the normative Bech32m wire format, payload versions (`v0` / `v1`), and test 
 
 ---
 
+## Cross-Rail Auto-Shield Routing into `msc1...`
+
+`msc1...` (Signet: `smsc1...`, Testnet: `tmsc1...`, Regtest: `rmsc1...`) is the **single universal destination** across rails. The recipient publishes one shielded address; the sender's wallet chooses the settlement path. Normative routing, URI grammar, and fail-closed invariants live in **[CROSS-RAIL-MSC1-ROUTING-SPEC.md](CROSS-RAIL-MSC1-ROUTING-SPEC.md)**.
+
+- **Mastercoin-aware wallets** (`wallet.mastercoin.org`, `Mastercoin-Qt`, `mastercoin-tx`): paste `msc1...`.
+  - From L1 BTC/MSC: one-click **direct shield deposit** into the recipient's `msc1...` note.
+  - From cross-chain rails such as XMR, EVM/USDT, or Lightning: a **trustless RFQ maker** settles directly into the recipient's `msc1...` shielded note. The maker never takes custody of the recipient's spend key.
+- **Legacy exchanges & outside wallets that reject `msc1...`:** publish the unified payment URI `mastercoin:msc1...?fallback=<3.../1...>` plus a **one-time derived auto-shield deposit address**. The outside wallet pays the classical L1 fallback; once the deposit confirms, the recipient wallet sweeps and shields into `msc1...`. Fallback addresses are one-time-use and MUST match the same network as the primary `msc1...` / `smsc1...` / `tmsc1...` / `rmsc1...` address.
+
+---
+
 ## Internal / Deferred Phase-2 Pool Prototype (Not for Everyday Users)
 
 | Internal Prototype Format | Prefixes | Length | Status |
@@ -55,6 +66,7 @@ For the normative Bech32m wire format, payload versions (`v0` / `v1`), and test 
 ## Related Specifications
 
 - [UNIFIED-MSC1-ADDRESS-SPEC.md](UNIFIED-MSC1-ADDRESS-SPEC.md) — Normative `msc1` / `smsc1` / `tmsc1` / `rmsc1` Bech32m spec, payload registry, deprecation plan & 41 verified test vectors
+- [CROSS-RAIL-MSC1-ROUTING-SPEC.md](CROSS-RAIL-MSC1-ROUTING-SPEC.md) — Cross-rail auto-shield routing into `msc1...`, unified `mastercoin:` payment URI grammar, and fail-closed network matching
 - [PQSB-SIGNET-REHEARSAL-65.md](PQSB-SIGNET-REHEARSAL-65.md) — #65 PQSB-SegWit L1 vault (`3...` / `2...`) & mainnet guardrails
 - [STARK-PRIVATE-TRANSFER-SPEC.md](STARK-PRIVATE-TRANSFER-SPEC.md) — #751 pool-less Plonky3 STARK private transfer protocol
 - [PRIVACY-FOUNDATION.md](PRIVACY-FOUNDATION.md) — Deferred Phase-2 `mastercoin-shielded` pool architecture
