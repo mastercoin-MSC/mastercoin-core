@@ -35,7 +35,7 @@ jobs:
       CCACHE_MAXSIZE: 3G
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Determine version label
         id: ver
@@ -76,11 +76,11 @@ jobs:
       # Issue #751/#767: C++ configure + make link the Rust mastercoin-consensus-ffi
       # staticlib via cargo, so Rust must be installed before ./configure.
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Cache depends (x86_64-pc-linux-gnu)
         id: cache-depends-linux
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             depends/built
@@ -91,7 +91,7 @@ jobs:
             depends-linux64-
 
       - name: Restore ccache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: .ccache
           key: ccache-release-linux-${{ github.run_id }}
@@ -212,7 +212,7 @@ jobs:
           echo "Portability check passed: no non-base shared libraries, no missing libraries."
 
       - name: Upload Linux x86_64 artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-linux-x86_64
           path: |
@@ -228,7 +228,7 @@ jobs:
       CCACHE_MAXSIZE: 3G
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Determine version label
         id: ver
@@ -260,10 +260,10 @@ jobs:
       # Issue #751/#767: C++ configure + make link the Rust mastercoin-consensus-ffi
       # staticlib via cargo, so Rust must be installed before ./configure.
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Restore ccache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: .ccache
           key: ccache-release-macos-${{ github.run_id }}
@@ -303,7 +303,7 @@ jobs:
             --dmg
 
       - name: Upload macOS arm64 artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-macos-arm64
           path: |
@@ -319,7 +319,7 @@ jobs:
       CCACHE_MAXSIZE: 3G
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Determine version label
         id: ver
@@ -356,13 +356,13 @@ jobs:
       # Issue #751/#767: C++ configure + make cross-compile the Rust
       # mastercoin-consensus-ffi staticlib for x86_64-pc-windows-gnu.
       - name: Install Rust stable (with Windows GNU target)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: x86_64-pc-windows-gnu
 
       - name: Cache depends (x86_64-w64-mingw32)
         id: cache-depends
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             depends/built
@@ -373,7 +373,7 @@ jobs:
             depends-win64-
 
       - name: Restore ccache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: .ccache
           key: ccache-release-win64-${{ github.run_id }}
@@ -450,7 +450,7 @@ jobs:
           cat dist/*.sha256
 
       - name: Upload Windows x86_64 artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-windows-x86_64
           path: |
@@ -475,7 +475,7 @@ jobs:
           echo "::warning::build-macos-arm64 ended with '${{ needs.build-macos-arm64.result }}'; combined bundle includes Linux + Windows only. Build & attach macOS arm64 locally via contrib/mastercoin/tools/bundle_macos_release.sh before publishing."
 
       - name: Download all available release artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: release-files
           merge-multiple: true
@@ -495,7 +495,7 @@ jobs:
           sha256sum -c SHA256SUMS
 
       - name: Upload combined release bundle
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: mastercoin-core-release-bundle
           path: |
