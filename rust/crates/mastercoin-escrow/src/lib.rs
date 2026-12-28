@@ -14,6 +14,7 @@
 //!   insured escrows (§1.7–§1.7.1 / issue #70)
 
 pub mod commerce_link;
+pub mod commercial_desk;
 pub mod dispute;
 pub mod dlc;
 pub mod flow;
@@ -29,6 +30,16 @@ pub mod wot_mirror;
 pub mod wot_pq;
 pub mod wot_store;
 
+pub use commercial_desk::{
+    compute_milestone_retainage, csv_safe_cell, verify_scoped_proof_packet, CommercialAuditEntry,
+    CommercialError, CommercialProjectContract, DirectPaySplit, LienWaiverKind, MilestoneSpec,
+    MilestoneState, MilestoneStatus, PacketAudience, PunchListItem, PunchSeverity, PunchStatus,
+    ScopedProofPacket, SignedLienWaiver, VendorTrackRecord, WarrantyPassport, WarrantyRecord,
+    WarrantyStatus, COMMERCIAL_DESK_DCAN_PROFILE, COMMERCIAL_DESK_DOMAIN,
+    COMMERCIAL_DESK_VERSION, COMMERCIAL_GENESIS_CHAIN_HASH, MAX_MILESTONES, MAX_PUNCH_LIST_ITEMS,
+    MAX_RETAINAGE_BPS, MAX_SUPPLIER_SPLITS_PER_MILESTONE, MAX_WARRANTIES_PER_PASSPORT,
+    WARRANTY_PASSPORT_DCAN_PROFILE,
+};
 pub use dispute::{
     compute_dispute_payout_split, DisputeError, DisputeFreezeEvent, DisputeOutcome,
     DisputePayoutSplit, DisputeResolution, HeldEscrowCoordinator, HeldEscrowState,
