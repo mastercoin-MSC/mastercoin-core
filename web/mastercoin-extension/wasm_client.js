@@ -24,6 +24,37 @@ const REQUIRED_EXPORTS = [
   "wasm_build_payment_uri",
 ];
 
+export const WASM_SHA256_PLACEHOLDER = "__WASM_SHA256__";
+export const EXPECTED_WASM_SHA256 = "__WASM_SHA256__";
+
+function ctHexEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) {
+    return false;
+  }
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+export async function verifyWasmSha256(bytes, expectedSha256 = EXPECTED_WASM_SHA256) {
+  if (!expectedSha256 || expectedSha256 === WASM_SHA256_PLACEHOLDER) {
+    return;
+  }
+  const normalized = expectedSha256.trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(normalized)) {
+    throw new Error("Invalid pinned WASM SHA-256 digest");
+  }
+  const hashBuf = await crypto.subtle.digest("SHA-256", bytes);
+  const actualHex = Array.from(new Uint8Array(hashBuf), (b) =>
+    b.toString(16).padStart(2, "0")
+  ).join("");
+  if (!ctHexEqual(actualHex, normalized)) {
+    throw new Error("WASM binary integrity mismatch: refusing to instantiate untrusted module");
+  }
+}
+
 export class MastercoinWasm {
   constructor(instance) {
     const exportsObj = instance && instance.exports;
@@ -38,28 +69,29 @@ export class MastercoinWasm {
     this.e = exportsObj;
   }
 
-  static async loadFromBytes(bytes) {
+  static async loadFromBytes(bytes, expectedSha256 = EXPECTED_WASM_SHA256) {
+    await verifyWasmSha256(bytes, expectedSha256);
     const { instance } = await WebAssembly.instantiate(bytes, {});
     return new MastercoinWasm(instance);
   }
 
-  static async load(url = "./mastercoin_wasm.wasm") {
+  static async load(url = "./mastercoin_wasm.wasm", expectedSha256 = EXPECTED_WASM_SHA256) {
     const resp = await fetch(url);
     if (!resp.ok) throw new Error(`Failed to fetch ${url}: ${resp.status}`);
     const bytes = await resp.arrayBuffer();
-    return MastercoinWasm.loadFromBytes(bytes);
+    return MastercoinWasm.loadFromBytes(bytes, expectedSha256);
   }
 
   _readAndFree(ptr) {
     if (!Number.isInteger(ptr) || ptr <= 0) {
       throw new Error("WASM returned null pointer");
     }
+    let end = ptr;
     try {
       const mem = new Uint8Array(this.e.memory.buffer);
       if (ptr >= mem.length) {
         throw new Error("WASM string pointer out of bounds");
       }
-      let end = ptr;
       while (end < mem.length && mem[end] !== 0) end++;
       if (end >= mem.length) {
         throw new Error("Unterminated string in WASM linear memory");
@@ -69,6 +101,10 @@ export class MastercoinWasm {
       if (!parsed.ok) throw new Error(parsed.error || "WASM call failed");
       return parsed;
     } finally {
+      const memNow = new Uint8Array(this.e.memory.buffer);
+      if (ptr < memNow.length && end <= memNow.length && end > ptr) {
+        memNow.fill(0, ptr, end);
+      }
       this.e.wasm_free_string(ptr);
     }
   }
@@ -83,7 +119,10 @@ export class MastercoinWasm {
     const encoded = encoder.encode(input);
     const total = encoded.length + 1;
     const ptr = this.e.wasm_alloc(total);
-    if (!Number.isInteger(ptr) || ptr <= 0) throw new Error("WASM allocation failed");
+    if (!Number.isInteger(ptr) || ptr <= 0) {
+      encoded.fill(0);
+      throw new Error("WASM allocation failed");
+    }
     try {
       const mem = new Uint8Array(this.e.memory.buffer);
       if (ptr + total > mem.length) {
@@ -93,6 +132,11 @@ export class MastercoinWasm {
       mem[ptr + encoded.length] = 0;
       return this._readAndFree(fn(ptr));
     } finally {
+      encoded.fill(0);
+      const memNow = new Uint8Array(this.e.memory.buffer);
+      if (ptr + total <= memNow.length) {
+        memNow.fill(0, ptr, ptr + total);
+      }
       this.e.wasm_free(ptr, total);
     }
   }
