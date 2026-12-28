@@ -5,91 +5,90 @@ Prepared 2026-12-28 with reproducible byte-level benchmarks:
   python3 contrib/mastercoin/tools/pq_covenant_bench.py
 -->
 
-# Completing Waystone (`P2MR`): Why Post-Quantum Signatures Without Covenants Break Multi-Party Vaults, Bridges, and TRUC Fee-Bumping
+# Completing Waystone (`P2MR`): Post-Quantum Non-Aggregation, Two TRUC Policy Cliffs, and a Pure-Hash Fix for `OP_CCV`
 
-**TL;DR:** December 2026's post-quantum push on Bitcoin (`sipa` et al.'s Dec 3 prioritization statement, `Waystone` / `P2MR` + `SHRINCS` on Dec 17, and Delving threads `t/3489` & `t/4041`) solves **single-owner key authorization**, but hits two hard engineering cliffs for **institutional cold vaults, trust-minimized bridges, and emergency fee-bumping**—plus a hidden quantum vulnerability in `BIP-443` (`OP_CCV`):
+## Abstract
 
-1. **The `MuSig2` Non-Aggregation & `TRUC_MAX_WEIGHT` (`40,000 WU`) Parent Cliff:** Every trust-minimized Bitcoin bridge/vault today (BitVM2, BitVM3, Glock, BABE) emulates covenants with an $N$-of-$N$ `secp256k1` setup committee ($N = 10$ in mainnet Clementine), relying on `MuSig2` for a **64 B** signature (`496 WU` / `124 vB` hop). Because hash-based PQ signatures (`SHRINCS`, `SLH-DSA`, `WOTS+`) do not linearly aggregate, a `10-of-10` pre-signed `P2MR` hop balloons to **`42,840 WU` (`10,710 vB`)** under compact `SHRINCS` (`4,200 B`) and **`79,400 WU` (`19,850 vB`)** under `SLH-DSA-SHA2-128s` (`7,856 B`)—**exceeding BIP-431 TRUC v3's `40,000 WU` parent cap** and losing anti-pinning package relay. Porting **`OP_TEMPLATEHASH` (BIP-446)** into keyless **`P2MR` (`bc1z`)** drops that hop to **`501 WU` (`126 vB`)** with **$N = 0$ setup signers**.
-2. **The `TRUC_CHILD_MAX_WEIGHT` (`4,000 WU`) CPFP Fee-War Cliff:** A 1-input CPFP child spending a `BIP-433` `P2A` ephemeral anchor plus one PQ fee-wallet input weighs **`4,784 WU`** (`SHRINCS` `4,200 B`) or **`8,440 WU`** (`SLH-DSA-128s` `7,856 B`)—**rejected by today's `4,000 WU` (`1,000 vB`) TRUC child policy cap** precisely during a 500 sat/vB quantum-panic fee war! (`WOTS+-Merkle` at `2,373 B` fits at `2,957 WU`; Waystone should bump `TRUC_CHILD_MAX_WEIGHT` to `12,000 WU`.)
-3. **Hidden Post-Quantum Flaws in `BIP-443` (`OP_CCV`) and `BIP-347` (`OP_CAT`-only covenants):**
-   - `BIP-443` (`OP_CCV`) as drafted hardcodes `P2TR` (`bc1p`) and tweaks a `secp256k1` internal key ($Q = P + H(\text{data})\cdot G + H(\text{taptree})\cdot G$). Even with `BIP341_NUMS_KEY`, a Shor solver computes $\log_G(Q)$ from the `scriptPubKey` and sweeps the contract via key-path spend, bypassing every script leaf.
-   - `BIP-347` (`OP_CAT`) *alone* relies on Poelstra's `secp256k1` Schnorr generator-point trick inside `OP_CHECKSIG` for transaction introspection, which vanishes when `secp256k1` is disabled in `P2MR`.
-4. **Concrete Two-Step Proposal:**
-   - **Step 1 (Mandatory in Waystone):** Port **`OP_TEMPLATEHASH` (BIP-446)** natively into keyless **`P2MR`** alongside `SHRINCS` (~30 lines of C++, strictly non-recursive, zero taint/MEV risk) and raise `TRUC_CHILD_MAX_WEIGHT` from `4,000 WU` to `12,000 WU`.
-   - **Step 2 (Opt-In Stateful Vaults — `P2MR-CCV` / "Hash-CCV"):** Replace `BIP-443`'s `P2TR` elliptic-curve tweak with a pure-`SHA-256` `P2MR` root commitment `TaggedHash("P2MRContractData", script_merkle_root || SHA256(data))`, unlocking **1-tx `797 vB` (`3,188 WU`) omnibus shared-pool partial withdrawals** for holders who voluntarily opt in to assume contract risk on their own UTXOs.
+**Thesis:** Replacing `secp256k1` with hash-based post-quantum signatures (`Waystone` / `P2MR` + `SHRINCS`) solves single-key authorization, **but breaks pre-signed multi-party vaults, optimistic `1-of-N` bridges, and `BIP-431` TRUC emergency fee-bumping unless paired with a keyless covenant primitive (`OP_TEMPLATEHASH`, BIP-446).**
 
-All numbers below are reproducible from a standalone, zero-dependency Python 3 script (`contrib/mastercoin/tools/pq_covenant_bench.py`).
+Classical covenant emulation relies on `MuSig2` to collapse an `N`-of-`N` setup committee into **64 bytes** (`496 WU` / `124 vB`); because hash-based signatures cannot linearly aggregate, a `10-of-10` `P2MR` pre-signed hop balloons to **`42,840–79,400 WU`** (breaking `BIP-431`'s `40,000 WU` TRUC parent limit), while a single stateless `SHRINCS` / `SLH-DSA-128s` CPFP fee input (`4,784–8,440 WU`) breaks `BIP-431`'s `4,000 WU` TRUC child limit. Meanwhile, `BIP-443` (`OP_CCV`) as drafted embeds state in a `P2TR` `secp256k1` elliptic-curve tweak (key-path spendable under Shor even with `BIP341_NUMS_KEY`), and `BIP-347` (`OP_CAT`) loses its Schnorr generator-point introspection once `secp256k1` is omitted from `P2MR`. Based on reproducible byte/weight benchmarks across four workloads, we argue for three concrete actions: **(1)** include non-recursive **`OP_TEMPLATEHASH` (BIP-446)** natively in `P2MR` from day one (`501 WU` / `126 vB` transitions, `N = 0` setup signers, `26×–48×` higher block rescue capacity); **(2)** raise `BIP-431` `TRUC_CHILD_MAX_WEIGHT` in node policy from `4,000 WU` to **`12,000 WU`**; and **(3)** re-anchor opt-in stateful contracts (`OP_CCV`) from `P2TR` key tweaks onto pure-`SHA-256` `P2MR` roots (**`P2MR-CCV`**, `3,188 WU` / `797 vB`).
 
 ---
 
-## 1. Reproducible Byte & Weight Measurements Across Four Workloads
+## 1. Context & Scope
+
+December 2026's post-quantum work on Bitcoin—the Dec 3 prioritization statement, `Waystone` (`P2MR` / `bc1z` + `SHRINCS`), Delving thread `t/3489` (*Covenants can smooth a PQ migration, but cannot make it cheap*), and Delving thread `t/4041` (*Case for VAULT in the Post-Quantum migration era*)—evaluates single-owner key spends and one-time emergency fanout trees.
+
+While prototyping post-quantum BTC bond vaults (#38) and optimistic `1-of-N` dispute locks on stock Script, we built a zero-dependency Python 3 transaction serializer (`contrib/mastercoin/tools/pq_covenant_bench.py`) to measure exact SegWit weights (`WU`) under `P2MR` across three hash-based signature profiles:
+- `WOTS+-Merkle` (`h = 6`, few-time stateful `SHA-256` Merkle tree, shipped in `mastercoin-wire::pq_hash`): **2,373 B**
+- `SHRINCS-compact` (stateless `SHA-256` target profile): **4,200 B**
+- `SLH-DSA-SHA2-128s` (NIST FIPS 205 stateless `SHA-256` baseline): **7,856 B**
+
+---
+
+## 2. Measured Weights Across Four Workloads
 
 ### Workload 1 — Institutional `3-of-5` Cold Vault Reactive PQ Clawback Sweep
-*Scenario:* An institutional custodian or hardware-wallet treasury detects an unauthorized unvault attempt or early quantum break and sweeps staged funds to cold `P2MR` recovery (`v3` transaction + `BIP-433` 0-sat `P2A` anchor).
+*1-input `v3` emergency sweep from an unvault staging output to cold `P2MR` recovery + 0-sat `BIP-433` `P2A` anchor:*
 
-| Construction | Weight (WU) | vBytes | Reduction | Max Sweeps / Block | PQ Survival |
-| --- | ---: | ---: | ---: | ---: | --- |
-| `P2MR` `3-of-5` PQ Multisig Clawback (`shrincs_compact`, 4,200 B) | 13,249 | 3,313 | 1.00× | 301 | Tier 3 (`SHA-256`) |
-| `P2MR` `3-of-5` PQ Multisig Clawback (`slh_dsa_128s`, 7,856 B) | 24,217 | 6,055 | 1.00× | 165 | Tier 3 (`SHA-256`) |
-| **`P2MR + OP_TEMPLATEHASH` Keyless Clawback + `P2A` Anchor** | **501** | **126** | **26.3× – 48.1×** | **7,984** | **Tier 3 (`SHA-256`)** |
+| Construction | Weight (WU) | vBytes | Reduction | Max Sweeps / Block |
+| --- | ---: | ---: | ---: | ---: |
+| `P2MR` `3-of-5` PQ Multisig Clawback (`SHRINCS` 4,200 B, no covenant) | 13,249 | 3,313 | 1.00× | 301 |
+| `P2MR` `3-of-5` PQ Multisig Clawback (`SLH-DSA-128s` 7,856 B, no covenant) | 24,217 | 6,055 | 1.00× | 165 |
+| **`P2MR + OP_TEMPLATEHASH` Keyless Clawback + `P2A` Anchor** | **501** | **126** | **26.3× – 48.1×** | **7,984** |
 
-During a network-wide quantum migration panic, `OP_TEMPLATEHASH` increases per-block institutional/vault rescue throughput by **26× to 48×** while eliminating interactive pre-signing and pre-signed signature storage.
+### Workload 2 — `N-of-N` Optimistic Bridge / Vault Covenant-Emulation Hop (`Deposit -> Assert`)
+*Even when an optimistic bridge replaces `BN254` pairings (`Groth16` / `BABE`) with a 100% hash-only garbled STARK (where on-chain `Disprove` is a ~200 vB `OP_SHA256` preimage check), its graph transitions still require covenant binding (`N = 10` in production Clementine):*
 
----
-
-### Workload 2 — `N-of-N` Hybrid STARK / BABE Vault Covenant-Emulation Cliff
-*Scenario:* One covenant-emulated graph transition (`Deposit → Assert`) in an optimistic `1-of-N` BTC vault/bridge.
-
-We already built a 24-test `P2WSH`/`P2TR` BTC bond vault prototype (327 B `P2WSH` `witnessScript`, zero exposed key at rest) and designed a dual-lane optimistic verifier (`BABE` ~22 MiB fast lane + hash-only Garbled `Plonky3` STARK backstop, ~200 vB `OP_SHA256` fraud disproofs). Even when the proof system is **100% hash-only post-quantum**, look at what happens to the covenant-emulation hop:
-
-| Construction | Weight (WU) | vBytes | Fits TRUC v3 (`≤40k WU`)? | Max / Block | PQ Survival |
+| Construction | Weight (WU) | vBytes | Fits TRUC v3 (`<= 40,000 WU`)? | Max / Block | PQ Survival |
 | --- | ---: | ---: | :---: | ---: | --- |
-| Classical `P2TR` `10-of-10` `MuSig2` Hop | 496 | 124 | YES | 8,064 | **BROKEN** (at rest & mempool) |
-| `P2MR` `10-of-10` PQ Committee (`shrincs_compact`, no covenant) | 42,840 | 10,710 | **NO (>40k WU!)** | 93 | Tier 3 (`SHA-256`) |
-| `P2MR` `10-of-10` PQ Committee (`slh_dsa_128s`, no covenant) | 79,400 | 19,850 | **NO (>40k WU!)** | 50 | Tier 3 (`SHA-256`) |
-| `P2MR` `20-of-20` PQ Committee (`slh_dsa_128s`, no covenant) | 158,331 | 39,583 | **NO (>40k WU!)** | 25 | Tier 3 (`SHA-256`) |
-| **`P2MR + OP_TEMPLATEHASH` Keyless Covenant Hop (`N=0`)** | **501** | **126** | **YES** | **7,984** | **Tier 3 (`SHA-256`)** |
+| Classical `P2TR` `10-of-10` `MuSig2` Hop | 496 | 124 | YES | 8,064 | Broken (at rest & mempool) |
+| `P2MR` `10-of-10` PQ Committee (`SHRINCS` 4,200 B) | 42,840 | 10,710 | **NO (>40k WU)** | 93 | `SHA-256` |
+| `P2MR` `10-of-10` PQ Committee (`SLH-DSA-128s` 7,856 B) | 79,400 | 19,850 | **NO (>40k WU)** | 50 | `SHA-256` |
+| `P2MR` `20-of-20` PQ Committee (`SLH-DSA-128s` 7,856 B) | 158,331 | 39,583 | **NO (>40k WU)** | 25 | `SHA-256` |
+| **`P2MR + OP_TEMPLATEHASH` Keyless Hop (`N = 0`)** | **501** | **126** | **YES** | **7,984** | **`SHA-256`** |
 
-Without `OP_TEMPLATEHASH`, even a modest `10-of-10` PQ bridge committee breaks BIP-431's `40,000 WU` TRUC parent limit—meaning pre-signed bridge assertions **cannot use TRUC v3 + `P2A` package relay for anti-pinning fee-bumping**. With `OP_TEMPLATEHASH`, the entire setup committee disappears ($N = 0$) and the transaction weighs **126 vB** (within 2 vB of classical `MuSig2`).
+### Workload 3 — Porting `BIP-443` (`OP_CCV`) off `P2TR` EC Tweaks (`P2MR-CCV`)
+*Direct `0.37 BTC` partial withdrawal to a fresh `bc1z` recipient from a `1,000-BTC` shared vault, preserving `999.63 BTC` in the updated contract root with zero operator fronting:*
 
----
-
-### Workload 3 — Fixing `BIP-443` (`OP_CCV`) for Post-Quantum Omnibus Shared Pools (`P2MR-CCV`)
-*Scenario:* Alice withdraws `0.37 BTC` directly to a brand-new `bc1z` address from a `1,000-BTC` shared vault, returning `999.63 BTC` to the updated contract state with zero operator fronting.
-
-`OP_TEMPLATEHASH` alone is non-recursive and fixes output destinations when the tree is created—ideal as a zero-controversy Waystone baseline, at the cost of requiring fixed-denomination tranches or operator-fronted withdrawals. `BIP-443` (`OP_CCV`) solves dynamic omnibus partial withdrawals, **but its current `P2TR` EC-tweak construction breaks under Shor's algorithm**.
-
-Replacing `BIP-443`'s elliptic-curve tweak with a pure-`SHA-256` `P2MR` contract root (`TaggedHash("P2MRContractData", script_merkle_root || SHA256(state_data))`) makes stateful omnibus pools 100% hash-only post-quantum:
-
-| Construction | Weight (WU) | vBytes | Fits TRUC v3? | PQ Survival |
+| Construction | Weight (WU) | vBytes | Fits TRUC v3? | Cryptographic Assumption |
 | --- | ---: | ---: | :---: | --- |
-| Current `BIP-443` `OP_CCV` on `P2TR` (EC key-tweak state) | 909 | 228 | YES | **BROKEN at Tier 1** (Shor solves tweaked `P2TR` key & bypasses taptree) |
-| **Proposed `P2MR-CCV` ("Hash-CCV") + `WOTS+-Merkle` PQ Auth** | **3,188** | **797** | **YES** | **Tier 3 (100% `SHA-256`)** |
+| Current `BIP-443` `OP_CCV` on `P2TR` (EC key tweak) | 909 | 228 | YES | **Broken under Shor** (`P2TR` output key `Q` is key-path spendable) |
+| **Proposed `P2MR-CCV` + `WOTS+-Merkle` (`h=6`, 2,373 B) Auth** | **3,188** | **797** | **YES** | **100% `SHA-256`** |
 
-**On the opt-in risk & fungibility objection:** An opt-in stateful covenant (`P2MR-CCV`) encumbers *only* the UTXO whose owner voluntarily locked it to obtain shared-pool / reactive-custody guarantees—no different in consent model from locking one's own coins with `OP_CLTV`. The moment Alice withdraws her `0.37 BTC` to an ordinary `bc1z` output, her coin is completely unencumbered and fungible with every other UTXO on Bitcoin.
+### Workload 4 — `500 sat/vB` Fee-War CPFP Package (`TRUC_CHILD_MAX_WEIGHT`)
+*1P1C package: `501 WU` (`126 vB`) `P2MR + OP_TEMPLATEHASH + P2A` parent + 1-input PQ CPFP child:*
 
----
-
-### Workload 4 — The `500 sat/vB` Quantum-Panic Fee-War Policy Cliff (`TRUC_CHILD_MAX_WEIGHT`)
-*Scenario:* Fee-bumping the `501 WU` (`126 vB`) `P2MR + OP_TEMPLATEHASH + P2A` rescue parent during a 500 sat/vB congestion spike using a 1-input PQ CPFP child.
-
-| CPFP Fee-Wallet PQ Signature | Child WU | Child vB | Fits Today's TRUC (`≤4,000 WU`)? | Fits PQ-TRUC (`≤12,000 WU`)? | 1P1C Package Fee @ 500 sat/vB |
+| CPFP Fee-Wallet PQ Signature | Child WU | Child vB | Fits Today's TRUC (`<= 4,000 WU`)? | Fits `12,000 WU` Cap? | 1P1C Fee @ 500 sat/vB |
 | --- | ---: | ---: | :---: | :---: | ---: |
 | `WOTS+-Merkle` (`h=6`, 2,373 B) | 2,957 | 740 | **YES** | YES | 432,500 sats |
-| `SHRINCS-compact` (4,200 B) | 4,784 | 1,196 | **NO (Policy Cliff!)** | YES | 661,000 sats |
-| `SLH-DSA-SHA2-128s` (7,856 B) | 8,440 | 2,110 | **NO (Policy Cliff!)** | YES | 1,118,000 sats |
-
-Because BIP-431 currently caps TRUC v3 children at `1,000 vB` (`4,000 WU`), **a single stateless hash-based PQ signature (`SHRINCS` or `SLH-DSA-128s`) cannot fee-bump a TRUC `P2A` anchor today**. Raising `TRUC_CHILD_MAX_WEIGHT` to `12,000 WU` (`3,000 vB`) in Bitcoin Core policy alongside `Waystone` closes this cliff completely.
+| `SHRINCS-compact` (4,200 B) | 4,784 | 1,196 | **NO (Policy Cliff)** | YES | 661,000 sats |
+| `SLH-DSA-SHA2-128s` (7,856 B) | 8,440 | 2,110 | **NO (Policy Cliff)** | YES | 1,118,000 sats |
 
 ---
 
-## 2. Summary Recommendations for the Jan 2027 Waystone (`P2MR`) Spec Track
+## 3. Argument: What Bitcoin Should Do as a Result of This Data
 
-1. **Include `OP_TEMPLATEHASH` (BIP-446) natively in `P2MR` (`bc1z`) script execution** as part of the baseline PQ output specification—preventing a 26×–314× multi-party witness explosion and defusing the `BIP-361` coin-freeze conflict via reactive PQ vaults.
-2. **Raise BIP-431 `TRUC_CHILD_MAX_WEIGHT` from `4,000 WU` to `12,000 WU`** so stateless `SHRINCS` / `SLH-DSA` fee wallets can CPFP-bump `P2A` ephemeral anchors during congestion.
-3. **Migrate `BIP-443` (`OP_CCV`) from `P2TR` EC-tweaks to pure-`SHA-256` `P2MR` roots (`P2MR-CCV`)** as the opt-in stateful extension for omnibus vaults and shared-UTXO L2s.
+Shipping `P2MR + SHRINCS` alone without a covenant primitive does not merely leave multi-party protocols unoptimized—it breaks their fee-bumping model and creates intense economic pressure toward custodial centralization. Three concrete steps follow directly from the measurements:
 
-### Reproduce All Numbers Locally
+### 1. Bundle `OP_TEMPLATEHASH` (BIP-446) into `P2MR` (`bc1z`) on Day One—Do Not Defer It
+The standard objection to bundling covenants with post-quantum signatures is scope discipline (*"ship PQ signatures first, debate covenants later"*). The weight numbers show why splitting them backfires:
+- **Paying the PQ migration tax twice:** Once treasuries, ETF custodians, and L2s migrate millions of BTC into `P2MR`, forcing a *second* on-chain migration years later to adopt covenant vaults requires paying multi-kilobyte `SHRINCS` input witnesses all over again across already-scarce blockspace.
+- **Preventing custodial regression:** If `10-of-10` trust-minimized bridge hops cost `42.8k–79.4k WU` and lose `BIP-431` TRUC anti-pinning, while single-key custodian hot wallets cost `~4.5k WU`, protocol economics punish distributed custody and push BTC collateral back into centralized single-custodian wrappers (`cbBTC`/`WBTC`).
+- **Minimal, non-recursive consensus surface:** `OP_TEMPLATEHASH` is ~30 lines of C++ reusing `BIP-341`'s precomputed `sha_sequences`, `sha_outputs`, and `sha_annex` (`O(1)` hashing). Because it is **strictly non-recursive**, every template tree terminates in finite depth—making perpetual coin taint or L1 MEV loops impossible—while cutting emergency cold-vault clawbacks from `3,313–6,055 vB` to **`126 vB`** (`26×–48×` more rescues per block) and reducing political pressure for contentious `BIP-361` coin-freezing deadlines.
+
+### 2. Raise `BIP-431` `TRUC_CHILD_MAX_WEIGHT` from `4,000 WU` to `12,000 WU` in Node Policy
+`BIP-431`'s `4,000 WU` (`1,000 vB`) child limit was calibrated for 64-byte Schnorr witnesses. As Workload 4 demonstrates, **any** stateless hash-based signature larger than `~3,450 B` (`SHRINCS` at `4,784 WU`, `SLH-DSA-128s` at `8,440 WU`) is locked out of CPFP fee-bumping a `BIP-433` `P2A` ephemeral anchor. Raising `TRUC_CHILD_MAX_WEIGHT` to **`12,000 WU` (`3,000 vB`)** is a **mempool policy change—zero consensus risk**—that preserves TRUC's tight bounded-replacement pinning defense while keeping 1P1C package relay functional for stateless PQ wallets during a fee spike.
+
+### 3. Re-Anchor Stateful Contracts (`BIP-443` `OP_CCV`) onto Pure-`SHA-256` `P2MR` Roots (`P2MR-CCV`)
+`OP_TEMPLATEHASH` intentionally fixes output templates at deposit time; protocols needing dynamic partial withdrawals from a shared omnibus UTXO look to `BIP-443` (`OP_CCV`). However, `BIP-443` as currently drafted cannot survive Shor's algorithm because its `P2TR` key tweak (`Q = pk + H(data)*G + H(taptree)*G`) always exposes a valid elliptic-curve key-path spend on-chain (and `OP_CAT` alone cannot replace it once `secp256k1` `OP_CHECKSIG` Schnorr tricks are gone).
+
+Replacing `BIP-443`'s elliptic-curve tweak with a pure-`SHA-256` `P2MR` state root (`TaggedHash("P2MRContractData", script_merkle_root || SHA256(data))`) preserves `BIP-443`'s residual-amount deduction semantics in **`797 vB` (`3,188 WU`)** with zero elliptic-curve assumptions. Keeping `OP_TEMPLATEHASH` as the mandatory non-recursive baseline in `P2MR` and specifying `P2MR-CCV` as an **opt-in stateful extension** respects both camps: conservative single-key and cold-vault users rely solely on non-recursive `SHA-256` templates, while users who voluntarily opt into shared omnibus pools assume contract risk only on their own vaulted UTXOs—leaving every withdrawn `bc1z` recipient coin 100% unencumbered and fungible.
+
+---
+
+## 4. Reproducing the Numbers
+
 ```sh
 python3 contrib/mastercoin/tools/pq_covenant_bench.py
 python3 -m unittest -v contrib/mastercoin/tools/test_pq_covenant_bench.py
