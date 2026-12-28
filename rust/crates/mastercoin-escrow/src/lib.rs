@@ -18,6 +18,7 @@ pub mod commercial_desk;
 pub mod dispute;
 pub mod dlc;
 pub mod flow;
+pub mod fulfillment_routing;
 pub mod funding_policy;
 pub mod multisig;
 pub mod privacy;
@@ -58,6 +59,21 @@ pub use flow::{
     build_settlement_leg, finalize_escrow_spend, next_continuation_outpoint, plan_split_legs,
     sign_escrow_input, txid_of, EscrowFundingResult, EscrowSpendDraft, EscrowTerms, SettlementLeg,
     LOCKTIME_ENABLED_SEQUENCE,
+};
+pub use fulfillment_routing::{
+    compute_return_weight_tolerance_grams, CarrierEventKind, CarrierEventOutcome,
+    CuratorGuildStats, CuratorPayoutAuthorization, DeliveryRoutePlanner, DeliveryTier,
+    FulfillmentHubRegistry, HubKind, HubServiceSpec, HubSlaScorecard, PlannedDeliveryRoute,
+    RegionalStockAttestation, RegisteredHub, RouteFilterPolicy, ShipmentRecord,
+    ShipmentRegistration, ShipmentSlaLedger, ShipmentStatus, SignedCarrierOracleEvent,
+    SignedCuratorEndorsement, SignedFulfillmentHubProfile, CARRIER_ORACLE_EVENT_DOMAIN,
+    CURATOR_ENDORSEMENT_DOMAIN, FULFILLMENT_HUB_PROFILE_DOMAIN, FULFILLMENT_ROUTING_VERSION,
+    MAX_CURATOR_ENDORSEMENTS, MAX_CURATOR_FEE_BPS, MAX_ENDORSEMENT_TTL_SECS, MAX_FULFILLMENT_HUBS,
+    MAX_HUB_CLOCK_SKEW_SECS, MAX_HUB_SERVICES, MAX_HUB_ZONE_PREFIXES, MAX_PROCESSED_ORACLE_EVENTS,
+    MAX_RETURN_WINDOW_DAYS, MAX_STOCK_ATTESTATIONS, MAX_STOCK_ATTESTATION_TTL_SECS,
+    MAX_TRACKED_SHIPMENTS, MIN_RETURN_WEIGHT_TOLERANCE_GRAMS, PRIME_FAST_VERIFIED_MAX_ETA_HOURS,
+    PRIME_MAX_OMNI_ATOMIC, PRIME_MAX_UNIT_WEIGHT_GRAMS, PRIME_MIN_SLA_BPS,
+    REGIONAL_STOCK_ATTESTATION_DOMAIN, RETURN_WEIGHT_TOLERANCE_BPS,
 };
 pub use funding_policy::{
     classify_address, classify_script_pubkey, ensure_long_lived_funding_address_allowed,
