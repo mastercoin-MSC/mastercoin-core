@@ -57,6 +57,8 @@ pub const MAX_PUNCH_LIST_ITEMS: usize = 256;
 pub const MAX_WARRANTIES_PER_PASSPORT: usize = 128;
 /// Maximum text description length.
 pub const MAX_DESC_BYTES: usize = 1_024;
+/// Omni consensus signed 64-bit token amount ceiling (`i64::MAX as u64`).
+const MAX_INT_8_BYTES: u64 = i64::MAX as u64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommercialError {
@@ -261,6 +263,12 @@ impl SignedLienWaiver {
                 "lien waiver property_id, amount_atomic, and through_unix must be > 0".into(),
             ));
         }
+        if self.amount_atomic > MAX_INT_8_BYTES {
+            return Err(CommercialError::InvalidInput(format!(
+                "lien waiver amount_atomic {} exceeds Omni MAX_INT_8_BYTES ({MAX_INT_8_BYTES})",
+                self.amount_atomic
+            )));
+        }
         if matches!(
             self.kind,
             LienWaiverKind::UnconditionalProgress | LienWaiverKind::UnconditionalFinal
@@ -424,6 +432,11 @@ pub fn compute_milestone_retainage(gross_amount_atomic: u64, retainage_bps: u16)
             "retainage_bps {retainage_bps} exceeds maximum {MAX_RETAINAGE_BPS}"
         )));
     }
+    if gross_amount_atomic > MAX_INT_8_BYTES {
+        return Err(CommercialError::InvalidInput(format!(
+            "gross_amount_atomic {gross_amount_atomic} exceeds Omni MAX_INT_8_BYTES ({MAX_INT_8_BYTES})"
+        )));
+    }
     let held = ((u128::from(gross_amount_atomic) * u128::from(retainage_bps)) / 10_000u128) as u64;
     let net = gross_amount_atomic - held;
     Ok((net, held))
@@ -492,6 +505,12 @@ impl CommercialProjectContract {
                     "milestone gross_amount_atomic and due_unix must be > 0".into(),
                 ));
             }
+            if spec.gross_amount_atomic > MAX_INT_8_BYTES {
+                return Err(CommercialError::InvalidInput(format!(
+                    "milestone gross_amount_atomic {} exceeds Omni MAX_INT_8_BYTES ({MAX_INT_8_BYTES})",
+                    spec.gross_amount_atomic
+                )));
+            }
             let (net_release, ret_held) =
                 compute_milestone_retainage(spec.gross_amount_atomic, retainage_bps)?;
             if net_release == 0 {
@@ -522,10 +541,10 @@ impl CommercialProjectContract {
                     validate_compressed_pubkey(&sp.payee_pubkey).map_err(|e| {
                         CommercialError::InvalidInput(format!("split payee_pubkey: {e}"))
                     })?;
-                    if sp.amount_atomic == 0 {
-                        return Err(CommercialError::InvalidInput(
-                            "split amount_atomic must be > 0".into(),
-                        ));
+                    if sp.amount_atomic == 0 || sp.amount_atomic > MAX_INT_8_BYTES {
+                        return Err(CommercialError::InvalidInput(format!(
+                            "split amount_atomic must be in 1..={MAX_INT_8_BYTES}"
+                        )));
                     }
                     if !seen_payees.insert(sp.payee_pubkey) {
                         return Err(CommercialError::InvalidInput(
@@ -535,6 +554,11 @@ impl CommercialProjectContract {
                     split_sum = split_sum.checked_add(sp.amount_atomic).ok_or_else(|| {
                         CommercialError::InvalidInput("split sum overflow".into())
                     })?;
+                    if split_sum > MAX_INT_8_BYTES {
+                        return Err(CommercialError::InvalidInput(format!(
+                            "milestone split sum {split_sum} exceeds Omni MAX_INT_8_BYTES ({MAX_INT_8_BYTES})"
+                        )));
+                    }
                 }
                 if split_sum != net_release {
                     return Err(CommercialError::SplitConservationMismatch {
@@ -548,9 +572,19 @@ impl CommercialProjectContract {
             total_gross = total_gross
                 .checked_add(spec.gross_amount_atomic)
                 .ok_or_else(|| CommercialError::InvalidInput("contract total overflow".into()))?;
+            if total_gross > MAX_INT_8_BYTES {
+                return Err(CommercialError::InvalidInput(format!(
+                    "contract total_gross_atomic {total_gross} exceeds Omni MAX_INT_8_BYTES ({MAX_INT_8_BYTES})"
+                )));
+            }
             total_ret = total_ret
                 .checked_add(ret_held)
                 .ok_or_else(|| CommercialError::InvalidInput("retainage total overflow".into()))?;
+            if total_ret > MAX_INT_8_BYTES {
+                return Err(CommercialError::InvalidInput(format!(
+                    "contract total_retainage_held_atomic {total_ret} exceeds Omni MAX_INT_8_BYTES ({MAX_INT_8_BYTES})"
+                )));
+            }
 
             milestones.push(MilestoneState {
                 milestone_id: spec.milestone_id,
@@ -675,61 +709,73 @@ impl CommercialProjectContract {
                         ));
                     }
                 }
+                self.ensure_can_record_event(now_unix)?;
                 let ev_id = format!("waiver-final-{}", waiver.waiver_id);
                 self.final_waivers.insert(waiver.claimant_pubkey, waiver);
                 self.record_event(&ev_id, "lien_waiver/v1", digest, now_unix)?;
                 Ok(digest)
             }
             LienWaiverKind::ConditionalProgress | LienWaiverKind::UnconditionalProgress => {
-                let ms = self
+                let ms_idx = self
                     .milestones
-                    .iter_mut()
-                    .find(|m| m.milestone_id == waiver.milestone_id)
-                    .ok_or_else(|| CommercialError::MilestoneNotFound(waiver.milestone_id.clone()))?;
-                let split = ms
-                    .splits
                     .iter()
-                    .find(|s| s.payee_pubkey == waiver.claimant_pubkey)
-                    .ok_or_else(|| {
-                        CommercialError::UnauthorizedSigner(
-                            "lien waiver claimant is not a payee on this milestone".into(),
-                        )
-                    })?;
-                if waiver.amount_atomic != split.amount_atomic {
-                    return Err(CommercialError::InvalidInput(format!(
-                        "lien waiver amount {} does not match payee split {}",
-                        waiver.amount_atomic, split.amount_atomic
-                    )));
+                    .position(|m| m.milestone_id == waiver.milestone_id)
+                    .ok_or_else(|| CommercialError::MilestoneNotFound(waiver.milestone_id.clone()))?;
+                {
+                    let ms = &self.milestones[ms_idx];
+                    let split = ms
+                        .splits
+                        .iter()
+                        .find(|s| s.payee_pubkey == waiver.claimant_pubkey)
+                        .ok_or_else(|| {
+                            CommercialError::UnauthorizedSigner(
+                                "lien waiver claimant is not a payee on this milestone".into(),
+                            )
+                        })?;
+                    if waiver.amount_atomic != split.amount_atomic {
+                        return Err(CommercialError::InvalidInput(format!(
+                            "lien waiver amount {} does not match payee split {}",
+                            waiver.amount_atomic, split.amount_atomic
+                        )));
+                    }
+                    if waiver.kind == LienWaiverKind::ConditionalProgress {
+                        if ms.status == MilestoneStatus::Released {
+                            return Err(CommercialError::InvalidState(
+                                "cannot submit conditional progress waiver after milestone release"
+                                    .into(),
+                            ));
+                        }
+                    } else {
+                        if ms.status != MilestoneStatus::Released {
+                            return Err(CommercialError::InvalidState(
+                                "unconditional progress waiver requires milestone already Released".into(),
+                            ));
+                        }
+                        if ms.settlement_outpoint.is_none()
+                            || waiver.settlement_outpoint != ms.settlement_outpoint
+                        {
+                            return Err(CommercialError::InvalidInput(
+                                "unconditional progress waiver settlement_outpoint does not match milestone settlement_outpoint"
+                                    .into(),
+                            ));
+                        }
+                        if ms.unconditional_waivers.contains_key(&waiver.claimant_pubkey) {
+                            return Err(CommercialError::InvalidState(
+                                "unconditional progress waiver already recorded for claimant".into(),
+                            ));
+                        }
+                    }
                 }
+                self.ensure_can_record_event(now_unix)?;
                 let ev_id = format!("waiver-{}", waiver.waiver_id);
                 if waiver.kind == LienWaiverKind::ConditionalProgress {
-                    if ms.status == MilestoneStatus::Released {
-                        return Err(CommercialError::InvalidState(
-                            "cannot submit conditional progress waiver after milestone release"
-                                .into(),
-                        ));
-                    }
-                    ms.conditional_waivers.insert(waiver.claimant_pubkey, waiver);
+                    self.milestones[ms_idx]
+                        .conditional_waivers
+                        .insert(waiver.claimant_pubkey, waiver);
                 } else {
-                    if ms.status != MilestoneStatus::Released {
-                        return Err(CommercialError::InvalidState(
-                            "unconditional progress waiver requires milestone already Released".into(),
-                        ));
-                    }
-                    if ms.settlement_outpoint.is_none()
-                        || waiver.settlement_outpoint != ms.settlement_outpoint
-                    {
-                        return Err(CommercialError::InvalidInput(
-                            "unconditional progress waiver settlement_outpoint does not match milestone settlement_outpoint"
-                                .into(),
-                        ));
-                    }
-                    if ms.unconditional_waivers.contains_key(&waiver.claimant_pubkey) {
-                        return Err(CommercialError::InvalidState(
-                            "unconditional progress waiver already recorded for claimant".into(),
-                        ));
-                    }
-                    ms.unconditional_waivers.insert(waiver.claimant_pubkey, waiver);
+                    self.milestones[ms_idx]
+                        .unconditional_waivers
+                        .insert(waiver.claimant_pubkey, waiver);
                 }
                 self.record_event(&ev_id, "lien_waiver/v1", digest, now_unix)?;
                 Ok(digest)
@@ -778,8 +824,19 @@ impl CommercialProjectContract {
                 });
             }
         }
+        self.ensure_can_record_event(now_unix)?;
 
         let net_amount = self.milestones[idx].net_release_atomic;
+        let next_released = self
+            .total_net_released_atomic
+            .checked_add(net_amount)
+            .ok_or_else(|| CommercialError::InvalidInput("released sum overflow".into()))?;
+        if next_released > self.total_gross_atomic || next_released > MAX_INT_8_BYTES {
+            return Err(CommercialError::InvalidState(
+                "released sum exceeds contract total_gross_atomic".into(),
+            ));
+        }
+
         let mut body = Vec::new();
         push_lp_str(&mut body, &self.contract_id);
         push_lp_str(&mut body, milestone_id);
@@ -793,10 +850,7 @@ impl CommercialProjectContract {
         self.milestones[idx].status = MilestoneStatus::Released;
         self.milestones[idx].released_unix = Some(now_unix);
         self.milestones[idx].settlement_outpoint = Some(settlement_outpoint);
-        self.total_net_released_atomic = self
-            .total_net_released_atomic
-            .checked_add(net_amount)
-            .ok_or_else(|| CommercialError::InvalidInput("released sum overflow".into()))?;
+        self.total_net_released_atomic = next_released;
         self.record_event(
             &format!("milestone-released-{milestone_id}"),
             "milestone_release/v1",
@@ -846,6 +900,7 @@ impl CommercialProjectContract {
                 "punch-list item cap ({MAX_PUNCH_LIST_ITEMS}) reached"
             )));
         }
+        self.ensure_can_record_event(now_unix)?;
         self.punch_list.insert(
             item_id.clone(),
             PunchListItem {
@@ -886,17 +941,22 @@ impl CommercialProjectContract {
                 "fix_evidence_hash must be non-zero".into(),
             ));
         }
-        let item = self
-            .punch_list
-            .get_mut(item_id)
-            .ok_or_else(|| CommercialError::PunchItemNotFound(item_id.to_string()))?;
-        if item.status == PunchStatus::CustomerAccepted {
-            return Err(CommercialError::InvalidState(
-                "punch item already accepted by customer".into(),
-            ));
+        {
+            let item = self
+                .punch_list
+                .get(item_id)
+                .ok_or_else(|| CommercialError::PunchItemNotFound(item_id.to_string()))?;
+            if item.status == PunchStatus::CustomerAccepted {
+                return Err(CommercialError::InvalidState(
+                    "punch item already accepted by customer".into(),
+                ));
+            }
         }
-        item.fix_evidence_hash = Some(fix_evidence_hash);
-        item.status = PunchStatus::VendorMarkedFixed;
+        self.ensure_can_record_event(now_unix)?;
+        if let Some(item) = self.punch_list.get_mut(item_id) {
+            item.fix_evidence_hash = Some(fix_evidence_hash);
+            item.status = PunchStatus::VendorMarkedFixed;
+        }
         self.record_event(
             &format!("punch-fixed-{item_id}"),
             "punch_fix/v1",
@@ -918,25 +978,30 @@ impl CommercialProjectContract {
                 "only customer_pubkey may accept punch item".into(),
             ));
         }
-        let item = self
-            .punch_list
-            .get_mut(item_id)
-            .ok_or_else(|| CommercialError::PunchItemNotFound(item_id.to_string()))?;
-        if item.status == PunchStatus::CustomerAccepted {
-            return Err(CommercialError::InvalidState(
-                "punch item already accepted by customer".into(),
-            ));
+        let fix_hash = {
+            let item = self
+                .punch_list
+                .get(item_id)
+                .ok_or_else(|| CommercialError::PunchItemNotFound(item_id.to_string()))?;
+            if item.status == PunchStatus::CustomerAccepted {
+                return Err(CommercialError::InvalidState(
+                    "punch item already accepted by customer".into(),
+                ));
+            }
+            if item.status != PunchStatus::VendorMarkedFixed {
+                return Err(CommercialError::InvalidState(
+                    "vendor has not submitted fix evidence yet".into(),
+                ));
+            }
+            item.fix_evidence_hash.ok_or_else(|| {
+                CommercialError::InvalidState("vendor has not submitted fix evidence yet".into())
+            })?
+        };
+        self.ensure_can_record_event(now_unix)?;
+        if let Some(item) = self.punch_list.get_mut(item_id) {
+            item.status = PunchStatus::CustomerAccepted;
+            item.resolved_unix = Some(now_unix);
         }
-        if item.status != PunchStatus::VendorMarkedFixed {
-            return Err(CommercialError::InvalidState(
-                "vendor has not submitted fix evidence yet".into(),
-            ));
-        }
-        let fix_hash = item.fix_evidence_hash.ok_or_else(|| {
-            CommercialError::InvalidState("vendor has not submitted fix evidence yet".into())
-        })?;
-        item.status = PunchStatus::CustomerAccepted;
-        item.resolved_unix = Some(now_unix);
         self.record_event(
             &format!("punch-accepted-{item_id}"),
             "punch_accept/v1",
@@ -989,6 +1054,17 @@ impl CommercialProjectContract {
                 missing_signers: vec![self.vendor_pubkey],
             });
         }
+        self.ensure_can_record_event(now_unix)?;
+
+        let next_released = self
+            .total_net_released_atomic
+            .checked_add(self.total_retainage_held_atomic)
+            .ok_or_else(|| CommercialError::InvalidInput("released sum overflow".into()))?;
+        if next_released > self.total_gross_atomic || next_released > MAX_INT_8_BYTES {
+            return Err(CommercialError::InvalidState(
+                "released sum exceeds contract total_gross_atomic".into(),
+            ));
+        }
 
         let mut body = Vec::new();
         push_lp_str(&mut body, &self.contract_id);
@@ -1001,12 +1077,23 @@ impl CommercialProjectContract {
 
         self.retainage_released = true;
         self.retainage_outpoint = Some(settlement_outpoint);
-        self.total_net_released_atomic = self
-            .total_net_released_atomic
-            .checked_add(self.total_retainage_held_atomic)
-            .ok_or_else(|| CommercialError::InvalidInput("released sum overflow".into()))?;
+        self.total_net_released_atomic = next_released;
         self.record_event("retainage-released", "retainage_release/v1", digest, now_unix)?;
         Ok(digest)
+    }
+
+    fn ensure_can_record_event(&self, recorded_unix: u64) -> Result<(), CommercialError> {
+        if recorded_unix == 0 {
+            return Err(CommercialError::InvalidInput(
+                "recorded_unix / now_unix must be > 0".into(),
+            ));
+        }
+        if self.audit_log.len() >= MAX_DUCTOR_WITNESS_WINDOW {
+            return Err(CommercialError::DcanAnchorError(
+                "audit log exceeds MAX_DUCTOR_WITNESS_WINDOW".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn record_event(
@@ -1016,11 +1103,7 @@ impl CommercialProjectContract {
         digest: [u8; 32],
         recorded_unix: u64,
     ) -> Result<(), CommercialError> {
-        if self.audit_log.len() >= MAX_DUCTOR_WITNESS_WINDOW {
-            return Err(CommercialError::DcanAnchorError(
-                "audit log exceeds MAX_DUCTOR_WITNESS_WINDOW".into(),
-            ));
-        }
+        self.ensure_can_record_event(recorded_unix)?;
         let prev = self
             .audit_log
             .last()
@@ -1364,6 +1447,20 @@ pub fn verify_scoped_proof_packet(
             "disclosed entry property_id and recorded_unix must be > 0".into(),
         ));
     }
+    if entry.total_gross_atomic == 0 || entry.total_gross_atomic > MAX_INT_8_BYTES {
+        return Err(CommercialError::DcanAnchorError(format!(
+            "disclosed entry total_gross_atomic {} must be in 1..={MAX_INT_8_BYTES}",
+            entry.total_gross_atomic
+        )));
+    }
+    if entry.total_net_released_atomic > MAX_INT_8_BYTES
+        || entry.total_net_released_atomic > entry.total_gross_atomic
+    {
+        return Err(CommercialError::DcanAnchorError(format!(
+            "disclosed entry total_net_released_atomic ({}) exceeds total_gross_atomic ({}) or MAX_INT_8_BYTES",
+            entry.total_net_released_atomic, entry.total_gross_atomic
+        )));
+    }
     validate_compressed_pubkey(&entry.vendor_pubkey)
         .map_err(|e| CommercialError::DcanAnchorError(format!("vendor_pubkey: {e}")))?;
     validate_compressed_pubkey(&entry.customer_pubkey)
@@ -1690,6 +1787,11 @@ impl WarrantyPassport {
         digest: [u8; 32],
         recorded_unix: u64,
     ) -> Result<(), CommercialError> {
+        if recorded_unix == 0 {
+            return Err(CommercialError::InvalidInput(
+                "recorded_unix must be > 0".into(),
+            ));
+        }
         if self.chain_hashes.len() >= MAX_DUCTOR_WITNESS_WINDOW {
             return Err(CommercialError::DcanAnchorError(
                 "warranty passport log exceeds MAX_DUCTOR_WITNESS_WINDOW".into(),
@@ -2859,5 +2961,704 @@ mod tests {
             contract.export_scoped_packet(&customer, PacketAudience::LenderDraw, 0, 1),
             Err(CommercialError::PrivacyLeakDetected)
         );
+    }
+
+    fn build_signed_packet_for_entry(
+        entry: CommercialAuditEntry,
+        signer_sk: &SecretKey,
+        audience: PacketAudience,
+        epoch_seq: u64,
+    ) -> (ScopedProofPacket, DuctorL1Anchor) {
+        let mut entry = entry;
+        entry.chain_hash_hex = entry.compute_chain_hash();
+        let hashes = [entry.chain_hash_hex.as_str()];
+        let root = ductor_merkle_root(&hashes).unwrap();
+        let path = ductor_merkle_path(&hashes, 0).unwrap();
+        let anchor = DuctorL1Anchor {
+            epoch_seq,
+            entry_count: 1,
+            merkle_root: root,
+            profile_digest: ductor_profile_digest(COMMERCIAL_DESK_DCAN_PROFILE),
+        };
+        let anchor_hex = hex::encode(&anchor.encode().unwrap());
+        let payload_json = build_scoped_payload_json(audience, &entry, &anchor_hex);
+        let sig_body = scoped_packet_signing_payload(
+            audience,
+            0,
+            1,
+            &entry.chain_hash_hex,
+            &anchor_hex,
+            &payload_json,
+        );
+        let (_, sig) = sign_typed(signer_sk, "scoped_proof_packet/v1", &sig_body);
+        let packet = ScopedProofPacket {
+            audience,
+            entry_index: 0,
+            entry_count: 1,
+            chain_hash_hex: entry.chain_hash_hex.clone(),
+            disclosed_entry: entry,
+            audit_path_hex: path,
+            anchor_bytes_hex: anchor_hex,
+            payload_json,
+            signer_pubkey: signer_sk.compressed_pubkey(),
+            packet_signature_der: sig,
+        };
+        (packet, anchor)
+    }
+
+    #[test]
+    fn omni_max_int_8_bytes_ceiling_enforced_across_all_entrypoints() {
+        let vendor = sk(91);
+        let customer = sk(92);
+        let supplier = sk(93);
+        let over_max = (i64::MAX as u64) + 1;
+
+        // 1. compute_milestone_retainage: accepts exact i64::MAX and rejects i64::MAX + 1.
+        let (net_max, ret_max) = compute_milestone_retainage(i64::MAX as u64, 1_000).unwrap();
+        assert_eq!(net_max + ret_max, i64::MAX as u64);
+        assert!(matches!(
+            compute_milestone_retainage(over_max, 1_000),
+            Err(CommercialError::InvalidInput(_))
+        ));
+
+        // 2. SignedLienWaiver::verify: rejects amount_atomic > i64::MAX even when validly signed.
+        let over_waiver = SignedLienWaiver {
+            waiver_id: "lw-over-max".into(),
+            contract_id: "job-max-01".into(),
+            milestone_id: "ms-1".into(),
+            kind: LienWaiverKind::ConditionalProgress,
+            property_id: 31,
+            amount_atomic: over_max,
+            through_unix: 1_800_010_000,
+            settlement_outpoint: None,
+            claimant_pubkey: [0u8; 33],
+            claimant_label: "Apex".into(),
+            signature_der: Vec::new(),
+        }
+        .sign(&vendor);
+        assert!(matches!(
+            over_waiver.verify(),
+            Err(CommercialError::InvalidInput(_))
+        ));
+
+        // 3a. CommercialProjectContract::create: rejects single milestone > i64::MAX.
+        let over_ms_specs = vec![MilestoneSpec {
+            milestone_id: "ms-over".into(),
+            title: "Over Max".into(),
+            gross_amount_atomic: over_max,
+            due_unix: 1_800_050_000,
+            require_lien_waiver: false,
+            splits: vec![],
+        }];
+        assert!(matches!(
+            CommercialProjectContract::create(
+                "job-over-1",
+                "vault-over-1",
+                31,
+                "Apex",
+                vendor.compressed_pubkey(),
+                customer.compressed_pubkey(),
+                0,
+                over_ms_specs,
+                1_800_000_000,
+            ),
+            Err(CommercialError::InvalidInput(_))
+        ));
+
+        // 3b. CommercialProjectContract::create: rejects multi-milestone sum > i64::MAX
+        //     even though each individual milestone is <= i64::MAX and sum fits in u64.
+        let half_plus_one = (i64::MAX as u64 / 2) + 1;
+        let sum_over_specs = vec![
+            MilestoneSpec {
+                milestone_id: "ms-half-1".into(),
+                title: "Half 1".into(),
+                gross_amount_atomic: half_plus_one,
+                due_unix: 1_800_050_000,
+                require_lien_waiver: false,
+                splits: vec![],
+            },
+            MilestoneSpec {
+                milestone_id: "ms-half-2".into(),
+                title: "Half 2".into(),
+                gross_amount_atomic: half_plus_one,
+                due_unix: 1_800_060_000,
+                require_lien_waiver: false,
+                splits: vec![],
+            },
+        ];
+        assert!(matches!(
+            CommercialProjectContract::create(
+                "job-over-sum",
+                "vault-over-sum",
+                31,
+                "Apex",
+                vendor.compressed_pubkey(),
+                customer.compressed_pubkey(),
+                0,
+                sum_over_specs,
+                1_800_000_000,
+            ),
+            Err(CommercialError::InvalidInput(_))
+        ));
+
+        // 3c. CommercialProjectContract::create: rejects supplier split amount > i64::MAX.
+        let over_split_specs = vec![MilestoneSpec {
+            milestone_id: "ms-over-split".into(),
+            title: "Over Split".into(),
+            gross_amount_atomic: 1_000_000,
+            due_unix: 1_800_050_000,
+            require_lien_waiver: false,
+            splits: vec![DirectPaySplit {
+                payee_label: "Supplier".into(),
+                payee_pubkey: supplier.compressed_pubkey(),
+                amount_atomic: over_max,
+                role: "supplier".into(),
+            }],
+        }];
+        assert!(matches!(
+            CommercialProjectContract::create(
+                "job-over-split",
+                "vault-over-split",
+                31,
+                "Apex",
+                vendor.compressed_pubkey(),
+                customer.compressed_pubkey(),
+                0,
+                over_split_specs,
+                1_800_000_000,
+            ),
+            Err(CommercialError::InvalidInput(_))
+        ));
+
+        // 3d. Boundary: exact i64::MAX contract succeeds cleanly.
+        let exact_max_contract = CommercialProjectContract::create(
+            "job-exact-max",
+            "vault-exact-max",
+            31,
+            "Apex",
+            vendor.compressed_pubkey(),
+            customer.compressed_pubkey(),
+            1_000,
+            vec![MilestoneSpec {
+                milestone_id: "ms-max".into(),
+                title: "Exact Max".into(),
+                gross_amount_atomic: i64::MAX as u64,
+                due_unix: 1_800_050_000,
+                require_lien_waiver: false,
+                splits: vec![],
+            }],
+            1_800_000_000,
+        )
+        .unwrap();
+        assert_eq!(exact_max_contract.total_gross_atomic, i64::MAX as u64);
+
+        // 4. verify_scoped_proof_packet: rejects > i64::MAX gross, zero gross, and
+        //    total_net_released_atomic > total_gross_atomic even with valid anchor & signature!
+        let base_entry = CommercialAuditEntry {
+            prev_chain_hash_hex: COMMERCIAL_GENESIS_CHAIN_HASH.to_string(),
+            event_id: "contract-created".into(),
+            kind: "commercial_contract/v1".into(),
+            digest: sha256(b"snapshot"),
+            recorded_unix: 1_800_000_000,
+            contract_id: "job-max-01".into(),
+            property_vault_id: "vault-max-01".into(),
+            property_id: 31,
+            vendor_pubkey: vendor.compressed_pubkey(),
+            customer_pubkey: customer.compressed_pubkey(),
+            total_gross_atomic: 1_000_000,
+            total_net_released_atomic: 500_000,
+            retainage_released: false,
+            open_blocking_punch_items: 0,
+            chain_hash_hex: String::new(),
+        };
+        let (ok_pkt, ok_anchor) =
+            build_signed_packet_for_entry(base_entry.clone(), &customer, PacketAudience::LenderDraw, 1);
+        verify_scoped_proof_packet(&ok_pkt, &ok_anchor).unwrap();
+
+        let mut gross_over = base_entry.clone();
+        gross_over.total_gross_atomic = over_max;
+        let (pkt_gross_over, anc_gross_over) =
+            build_signed_packet_for_entry(gross_over, &customer, PacketAudience::LenderDraw, 1);
+        assert!(matches!(
+            verify_scoped_proof_packet(&pkt_gross_over, &anc_gross_over),
+            Err(CommercialError::DcanAnchorError(_))
+        ));
+
+        let mut gross_zero = base_entry.clone();
+        gross_zero.total_gross_atomic = 0;
+        gross_zero.total_net_released_atomic = 0;
+        let (pkt_gross_zero, anc_gross_zero) =
+            build_signed_packet_for_entry(gross_zero, &customer, PacketAudience::LenderDraw, 1);
+        assert!(matches!(
+            verify_scoped_proof_packet(&pkt_gross_zero, &anc_gross_zero),
+            Err(CommercialError::DcanAnchorError(_))
+        ));
+
+        let mut released_gt_gross = base_entry.clone();
+        released_gt_gross.total_net_released_atomic = released_gt_gross.total_gross_atomic + 1;
+        let (pkt_rel_gt, anc_rel_gt) = build_signed_packet_for_entry(
+            released_gt_gross,
+            &customer,
+            PacketAudience::LenderDraw,
+            1,
+        );
+        assert!(matches!(
+            verify_scoped_proof_packet(&pkt_rel_gt, &anc_rel_gt),
+            Err(CommercialError::DcanAnchorError(_))
+        ));
+
+        let mut released_over_max = base_entry;
+        released_over_max.total_net_released_atomic = over_max;
+        let (pkt_rel_over, anc_rel_over) = build_signed_packet_for_entry(
+            released_over_max,
+            &customer,
+            PacketAudience::LenderDraw,
+            1,
+        );
+        assert!(matches!(
+            verify_scoped_proof_packet(&pkt_rel_over, &anc_rel_over),
+            Err(CommercialError::DcanAnchorError(_))
+        ));
+    }
+
+    #[test]
+    fn zero_timestamp_fails_cleanly_with_zero_state_mutation() {
+        let vendor = sk(101);
+        let customer = sk(102);
+        let mut contract = build_two_milestone_contract(&vendor, &customer, 1_000);
+
+        let w_ms1 = SignedLienWaiver {
+            waiver_id: "lw-z-ms1".into(),
+            contract_id: "job-neg-01".into(),
+            milestone_id: "ms-1".into(),
+            kind: LienWaiverKind::ConditionalProgress,
+            property_id: 31,
+            amount_atomic: 3_600_000_000,
+            through_unix: 1_800_010_000,
+            settlement_outpoint: None,
+            claimant_pubkey: [0u8; 33],
+            claimant_label: "Apex Builders".into(),
+            signature_der: Vec::new(),
+        }
+        .sign(&vendor);
+
+        // 1. submit_lien_waiver (ConditionalProgress) with now_unix == 0
+        let log_len = contract.audit_log.len();
+        assert!(matches!(
+            contract.submit_lien_waiver(w_ms1.clone(), 0),
+            Err(CommercialError::InvalidInput(_))
+        ));
+        assert!(contract.milestones[0].conditional_waivers.is_empty());
+        assert_eq!(contract.audit_log.len(), log_len);
+
+        contract.submit_lien_waiver(w_ms1, 1_800_010_000).unwrap();
+
+        // 2. release_milestone_draw with now_unix == 0
+        let log_len = contract.audit_log.len();
+        assert!(matches!(
+            contract.release_milestone_draw("ms-1", &customer, op(0xa1, 0), 0),
+            Err(CommercialError::InvalidInput(_))
+        ));
+        assert_eq!(contract.milestones[0].status, MilestoneStatus::Scheduled);
+        assert_eq!(contract.milestones[0].released_unix, None);
+        assert_eq!(contract.milestones[0].settlement_outpoint, None);
+        assert_eq!(contract.total_net_released_atomic, 0);
+        assert_eq!(contract.audit_log.len(), log_len);
+
+        contract
+            .release_milestone_draw("ms-1", &customer, op(0xa1, 0), 1_800_010_005)
+            .unwrap();
+
+        // 3. submit_lien_waiver (UnconditionalProgress) with now_unix == 0
+        let w_ms1_uncond = SignedLienWaiver {
+            waiver_id: "lw-z-ms1-u".into(),
+            contract_id: "job-neg-01".into(),
+            milestone_id: "ms-1".into(),
+            kind: LienWaiverKind::UnconditionalProgress,
+            property_id: 31,
+            amount_atomic: 3_600_000_000,
+            through_unix: 1_800_010_010,
+            settlement_outpoint: Some(op(0xa1, 0)),
+            claimant_pubkey: [0u8; 33],
+            claimant_label: "Apex Builders".into(),
+            signature_der: Vec::new(),
+        }
+        .sign(&vendor);
+        let log_len = contract.audit_log.len();
+        assert!(matches!(
+            contract.submit_lien_waiver(w_ms1_uncond, 0),
+            Err(CommercialError::InvalidInput(_))
+        ));
+        assert!(contract.milestones[0].unconditional_waivers.is_empty());
+        assert_eq!(contract.audit_log.len(), log_len);
+
+        // 4. add_punch_item with now_unix == 0
+        let log_len = contract.audit_log.len();
+        assert!(matches!(
+            contract.add_punch_item(
+                &customer,
+                "p-zero",
+                "Trim defect",
+                PunchSeverity::Blocking,
+                sha256(b"p-zero"),
+                0,
+            ),
+            Err(CommercialError::InvalidInput(_))
+        ));
+        assert!(contract.punch_list.is_empty());
+        assert_eq!(contract.audit_log.len(), log_len);
+
+        contract
+            .add_punch_item(
+                &customer,
+                "p-zero",
+                "Trim defect",
+                PunchSeverity::Blocking,
+                sha256(b"p-zero"),
+                1_800_011_000,
+            )
+            .unwrap();
+
+        // 5. vendor_mark_punch_fixed with now_unix == 0
+        let log_len = contract.audit_log.len();
+        assert!(matches!(
+            contract.vendor_mark_punch_fixed(&vendor, "p-zero", sha256(b"fix-zero"), 0),
+            Err(CommercialError::InvalidInput(_))
+        ));
+        assert_eq!(contract.punch_list["p-zero"].status, PunchStatus::Open);
+        assert_eq!(contract.punch_list["p-zero"].fix_evidence_hash, None);
+        assert_eq!(contract.audit_log.len(), log_len);
+
+        contract
+            .vendor_mark_punch_fixed(&vendor, "p-zero", sha256(b"fix-zero"), 1_800_012_000)
+            .unwrap();
+
+        // 6. customer_accept_punch_item with now_unix == 0
+        let log_len = contract.audit_log.len();
+        assert!(matches!(
+            contract.customer_accept_punch_item(&customer, "p-zero", 0),
+            Err(CommercialError::InvalidInput(_))
+        ));
+        assert_eq!(
+            contract.punch_list["p-zero"].status,
+            PunchStatus::VendorMarkedFixed
+        );
+        assert_eq!(contract.punch_list["p-zero"].resolved_unix, None);
+        assert_eq!(contract.audit_log.len(), log_len);
+
+        contract
+            .customer_accept_punch_item(&customer, "p-zero", 1_800_013_000)
+            .unwrap();
+
+        // Complete ms-2 to test final waiver & retainage release with now_unix == 0
+        let w_ms2 = SignedLienWaiver {
+            waiver_id: "lw-z-ms2".into(),
+            contract_id: "job-neg-01".into(),
+            milestone_id: "ms-2".into(),
+            kind: LienWaiverKind::ConditionalProgress,
+            property_id: 31,
+            amount_atomic: 5_400_000_000,
+            through_unix: 1_800_020_000,
+            settlement_outpoint: None,
+            claimant_pubkey: [0u8; 33],
+            claimant_label: "Apex Builders".into(),
+            signature_der: Vec::new(),
+        }
+        .sign(&vendor);
+        contract.submit_lien_waiver(w_ms2, 1_800_020_000).unwrap();
+        contract
+            .release_milestone_draw("ms-2", &customer, op(0xa2, 0), 1_800_020_005)
+            .unwrap();
+
+        // 7. submit_lien_waiver (ConditionalFinal) with now_unix == 0
+        let w_final = SignedLienWaiver {
+            waiver_id: "lw-z-final".into(),
+            contract_id: "job-neg-01".into(),
+            milestone_id: "FINAL-RETAINAGE".into(),
+            kind: LienWaiverKind::ConditionalFinal,
+            property_id: 31,
+            amount_atomic: 1_000_000_000,
+            through_unix: 1_800_025_000,
+            settlement_outpoint: None,
+            claimant_pubkey: [0u8; 33],
+            claimant_label: "Apex Builders".into(),
+            signature_der: Vec::new(),
+        }
+        .sign(&vendor);
+        let log_len = contract.audit_log.len();
+        assert!(matches!(
+            contract.submit_lien_waiver(w_final.clone(), 0),
+            Err(CommercialError::InvalidInput(_))
+        ));
+        assert!(contract.final_waivers.is_empty());
+        assert_eq!(contract.audit_log.len(), log_len);
+
+        contract.submit_lien_waiver(w_final, 1_800_025_000).unwrap();
+
+        // 8. release_final_retainage with now_unix == 0
+        let log_len = contract.audit_log.len();
+        let released_before = contract.total_net_released_atomic;
+        assert!(matches!(
+            contract.release_final_retainage(&customer, op(0xa3, 0), 0),
+            Err(CommercialError::InvalidInput(_))
+        ));
+        assert!(!contract.retainage_released);
+        assert_eq!(contract.retainage_outpoint, None);
+        assert_eq!(contract.total_net_released_atomic, released_before);
+        assert_eq!(contract.audit_log.len(), log_len);
+
+        contract
+            .release_final_retainage(&customer, op(0xa3, 0), 1_800_025_005)
+            .unwrap();
+
+        // 9. submit_lien_waiver (UnconditionalFinal) with now_unix == 0
+        let w_final_uncond = SignedLienWaiver {
+            waiver_id: "lw-z-final-u".into(),
+            contract_id: "job-neg-01".into(),
+            milestone_id: "FINAL-RETAINAGE".into(),
+            kind: LienWaiverKind::UnconditionalFinal,
+            property_id: 31,
+            amount_atomic: 1_000_000_000,
+            through_unix: 1_800_026_000,
+            settlement_outpoint: Some(op(0xa3, 0)),
+            claimant_pubkey: [0u8; 33],
+            claimant_label: "Apex Builders".into(),
+            signature_der: Vec::new(),
+        }
+        .sign(&vendor);
+        let log_len = contract.audit_log.len();
+        assert!(matches!(
+            contract.submit_lien_waiver(w_final_uncond, 0),
+            Err(CommercialError::InvalidInput(_))
+        ));
+        assert_eq!(
+            contract.final_waivers[&vendor.compressed_pubkey()].kind,
+            LienWaiverKind::ConditionalFinal
+        );
+        assert_eq!(contract.audit_log.len(), log_len);
+    }
+
+    #[test]
+    fn full_audit_log_fails_cleanly_with_zero_state_mutation() {
+        let vendor = sk(111);
+        let customer = sk(112);
+
+        let pad_audit_log = |c: &mut CommercialProjectContract| {
+            let template = c.audit_log[0].clone();
+            c.audit_log.resize(MAX_DUCTOR_WITNESS_WINDOW, template);
+            assert_eq!(c.audit_log.len(), MAX_DUCTOR_WITNESS_WINDOW);
+        };
+
+        let mut base = build_two_milestone_contract(&vendor, &customer, 1_000);
+
+        let w_ms1 = SignedLienWaiver {
+            waiver_id: "lw-cap-ms1".into(),
+            contract_id: "job-neg-01".into(),
+            milestone_id: "ms-1".into(),
+            kind: LienWaiverKind::ConditionalProgress,
+            property_id: 31,
+            amount_atomic: 3_600_000_000,
+            through_unix: 1_800_010_000,
+            settlement_outpoint: None,
+            claimant_pubkey: [0u8; 33],
+            claimant_label: "Apex Builders".into(),
+            signature_der: Vec::new(),
+        }
+        .sign(&vendor);
+
+        // 1. submit_lien_waiver (ConditionalProgress) at full audit_log
+        let mut c1 = base.clone();
+        pad_audit_log(&mut c1);
+        assert!(matches!(
+            c1.submit_lien_waiver(w_ms1.clone(), 1_800_010_000),
+            Err(CommercialError::DcanAnchorError(_))
+        ));
+        assert!(c1.milestones[0].conditional_waivers.is_empty());
+        assert_eq!(c1.audit_log.len(), MAX_DUCTOR_WITNESS_WINDOW);
+
+        base.submit_lien_waiver(w_ms1, 1_800_010_000).unwrap();
+
+        // 2. release_milestone_draw at full audit_log
+        let mut c2 = base.clone();
+        pad_audit_log(&mut c2);
+        assert!(matches!(
+            c2.release_milestone_draw("ms-1", &customer, op(0xb1, 0), 1_800_010_005),
+            Err(CommercialError::DcanAnchorError(_))
+        ));
+        assert_eq!(c2.milestones[0].status, MilestoneStatus::Scheduled);
+        assert_eq!(c2.milestones[0].released_unix, None);
+        assert_eq!(c2.milestones[0].settlement_outpoint, None);
+        assert_eq!(c2.total_net_released_atomic, 0);
+        assert_eq!(c2.audit_log.len(), MAX_DUCTOR_WITNESS_WINDOW);
+
+        base.release_milestone_draw("ms-1", &customer, op(0xb1, 0), 1_800_010_005)
+            .unwrap();
+
+        // 3. submit_lien_waiver (UnconditionalProgress) at full audit_log
+        let w_ms1_uncond = SignedLienWaiver {
+            waiver_id: "lw-cap-ms1-u".into(),
+            contract_id: "job-neg-01".into(),
+            milestone_id: "ms-1".into(),
+            kind: LienWaiverKind::UnconditionalProgress,
+            property_id: 31,
+            amount_atomic: 3_600_000_000,
+            through_unix: 1_800_010_010,
+            settlement_outpoint: Some(op(0xb1, 0)),
+            claimant_pubkey: [0u8; 33],
+            claimant_label: "Apex Builders".into(),
+            signature_der: Vec::new(),
+        }
+        .sign(&vendor);
+        let mut c3 = base.clone();
+        pad_audit_log(&mut c3);
+        assert!(matches!(
+            c3.submit_lien_waiver(w_ms1_uncond, 1_800_010_010),
+            Err(CommercialError::DcanAnchorError(_))
+        ));
+        assert!(c3.milestones[0].unconditional_waivers.is_empty());
+        assert_eq!(c3.audit_log.len(), MAX_DUCTOR_WITNESS_WINDOW);
+
+        // 4. add_punch_item at full audit_log
+        let mut c4 = base.clone();
+        pad_audit_log(&mut c4);
+        assert!(matches!(
+            c4.add_punch_item(
+                &customer,
+                "p-cap",
+                "Flashing gap",
+                PunchSeverity::Blocking,
+                sha256(b"p-cap"),
+                1_800_011_000,
+            ),
+            Err(CommercialError::DcanAnchorError(_))
+        ));
+        assert!(c4.punch_list.is_empty());
+        assert_eq!(c4.audit_log.len(), MAX_DUCTOR_WITNESS_WINDOW);
+
+        base.add_punch_item(
+            &customer,
+            "p-cap",
+            "Flashing gap",
+            PunchSeverity::Blocking,
+            sha256(b"p-cap"),
+            1_800_011_000,
+        )
+        .unwrap();
+
+        // 5. vendor_mark_punch_fixed at full audit_log
+        let mut c5 = base.clone();
+        pad_audit_log(&mut c5);
+        assert!(matches!(
+            c5.vendor_mark_punch_fixed(&vendor, "p-cap", sha256(b"fix-cap"), 1_800_012_000),
+            Err(CommercialError::DcanAnchorError(_))
+        ));
+        assert_eq!(c5.punch_list["p-cap"].status, PunchStatus::Open);
+        assert_eq!(c5.punch_list["p-cap"].fix_evidence_hash, None);
+        assert_eq!(c5.audit_log.len(), MAX_DUCTOR_WITNESS_WINDOW);
+
+        base.vendor_mark_punch_fixed(&vendor, "p-cap", sha256(b"fix-cap"), 1_800_012_000)
+            .unwrap();
+
+        // 6. customer_accept_punch_item at full audit_log
+        let mut c6 = base.clone();
+        pad_audit_log(&mut c6);
+        assert!(matches!(
+            c6.customer_accept_punch_item(&customer, "p-cap", 1_800_013_000),
+            Err(CommercialError::DcanAnchorError(_))
+        ));
+        assert_eq!(c6.punch_list["p-cap"].status, PunchStatus::VendorMarkedFixed);
+        assert_eq!(c6.punch_list["p-cap"].resolved_unix, None);
+        assert_eq!(c6.audit_log.len(), MAX_DUCTOR_WITNESS_WINDOW);
+
+        base.customer_accept_punch_item(&customer, "p-cap", 1_800_013_000)
+            .unwrap();
+
+        // Finish ms-2 for final waiver & final retainage checks
+        let w_ms2 = SignedLienWaiver {
+            waiver_id: "lw-cap-ms2".into(),
+            contract_id: "job-neg-01".into(),
+            milestone_id: "ms-2".into(),
+            kind: LienWaiverKind::ConditionalProgress,
+            property_id: 31,
+            amount_atomic: 5_400_000_000,
+            through_unix: 1_800_020_000,
+            settlement_outpoint: None,
+            claimant_pubkey: [0u8; 33],
+            claimant_label: "Apex Builders".into(),
+            signature_der: Vec::new(),
+        }
+        .sign(&vendor);
+        base.submit_lien_waiver(w_ms2, 1_800_020_000).unwrap();
+        base.release_milestone_draw("ms-2", &customer, op(0xb2, 0), 1_800_020_005)
+            .unwrap();
+
+        // 7. submit_lien_waiver (ConditionalFinal) at full audit_log
+        let w_final = SignedLienWaiver {
+            waiver_id: "lw-cap-final".into(),
+            contract_id: "job-neg-01".into(),
+            milestone_id: "FINAL-RETAINAGE".into(),
+            kind: LienWaiverKind::ConditionalFinal,
+            property_id: 31,
+            amount_atomic: 1_000_000_000,
+            through_unix: 1_800_025_000,
+            settlement_outpoint: None,
+            claimant_pubkey: [0u8; 33],
+            claimant_label: "Apex Builders".into(),
+            signature_der: Vec::new(),
+        }
+        .sign(&vendor);
+        let mut c7 = base.clone();
+        pad_audit_log(&mut c7);
+        assert!(matches!(
+            c7.submit_lien_waiver(w_final.clone(), 1_800_025_000),
+            Err(CommercialError::DcanAnchorError(_))
+        ));
+        assert!(c7.final_waivers.is_empty());
+        assert_eq!(c7.audit_log.len(), MAX_DUCTOR_WITNESS_WINDOW);
+
+        base.submit_lien_waiver(w_final, 1_800_025_000).unwrap();
+
+        // 8. release_final_retainage at full audit_log
+        let mut c8 = base.clone();
+        pad_audit_log(&mut c8);
+        let released_before = c8.total_net_released_atomic;
+        assert!(matches!(
+            c8.release_final_retainage(&customer, op(0xb3, 0), 1_800_025_005),
+            Err(CommercialError::DcanAnchorError(_))
+        ));
+        assert!(!c8.retainage_released);
+        assert_eq!(c8.retainage_outpoint, None);
+        assert_eq!(c8.total_net_released_atomic, released_before);
+        assert_eq!(c8.audit_log.len(), MAX_DUCTOR_WITNESS_WINDOW);
+
+        base.release_final_retainage(&customer, op(0xb3, 0), 1_800_025_005)
+            .unwrap();
+
+        // 9. submit_lien_waiver (UnconditionalFinal) at full audit_log
+        let w_final_uncond = SignedLienWaiver {
+            waiver_id: "lw-cap-final-u".into(),
+            contract_id: "job-neg-01".into(),
+            milestone_id: "FINAL-RETAINAGE".into(),
+            kind: LienWaiverKind::UnconditionalFinal,
+            property_id: 31,
+            amount_atomic: 1_000_000_000,
+            through_unix: 1_800_026_000,
+            settlement_outpoint: Some(op(0xb3, 0)),
+            claimant_pubkey: [0u8; 33],
+            claimant_label: "Apex Builders".into(),
+            signature_der: Vec::new(),
+        }
+        .sign(&vendor);
+        let mut c9 = base;
+        pad_audit_log(&mut c9);
+        assert!(matches!(
+            c9.submit_lien_waiver(w_final_uncond, 1_800_026_000),
+            Err(CommercialError::DcanAnchorError(_))
+        ));
+        assert_eq!(
+            c9.final_waivers[&vendor.compressed_pubkey()].kind,
+            LienWaiverKind::ConditionalFinal
+        );
+        assert_eq!(c9.audit_log.len(), MAX_DUCTOR_WITNESS_WINDOW);
     }
 }
