@@ -159,7 +159,7 @@ mod tests {
                     sender_address: user2_addr.to_base58(),
                     sender_txid: "bb".repeat(32),
                     sender_vout: 1,
-                    sender_value_sats: 1_620,
+                    sender_value_sats: 1_638,
                     sender_kind: SpendingKind::P2shP2wpkh,
                     property_id: 3,
                     amount: 1_000_000_000,
@@ -170,7 +170,7 @@ mod tests {
             .expect("prepare 2 using chained change UTXO");
 
         let mut tx2 = Transaction::deserialize(&hex::decode(&prep2.unsigned_tx_hex).unwrap()).unwrap();
-        sign_p2sh_p2wpkh_input(&mut tx2, 0, 1_620, &user2_sk).expect("user2 signs segwit vin[0]");
+        sign_p2sh_p2wpkh_input(&mut tx2, 0, 1_638, &user2_sk).expect("user2 signs segwit vin[0]");
 
         let fin2 = relay
             .finalize(
@@ -775,8 +775,9 @@ mod tests {
         let r3 = Address::p2pkh_from_pubkey(&test_key(15).compressed_pubkey(), Network::Regtest);
 
         // 1. Live HTTP POST /api/v1/sponsor/prepare-batch with native SegWit P2WPKH sender
+        //    (sender_value_sats = 882 + 1620 + 1638 = 4140 covers all 3 recipient dust outputs; sponsor pays only miner fee)
         let req_body = format!(
-            "{{\"sender_address\":\"{}\",\"sender_txid\":\"{}\",\"sender_vout\":0,\"sender_value_sats\":882,\"sender_kind\":\"p2wpkh\",\"property_id\":3,\"recipients\":[{{\"address\":\"{}\",\"amount\":10000000}},{{\"address\":\"{}\",\"amount\":20000000}},{{\"address\":\"{}\",\"amount\":30000000}}]}}",
+            "{{\"sender_address\":\"{}\",\"sender_txid\":\"{}\",\"sender_vout\":0,\"sender_value_sats\":4140,\"sender_kind\":\"p2wpkh\",\"property_id\":3,\"recipients\":[{{\"address\":\"{}\",\"amount\":10000000}},{{\"address\":\"{}\",\"amount\":20000000}},{{\"address\":\"{}\",\"amount\":30000000}}]}}",
             user_addr.encode(),
             "22".repeat(32),
             r1.encode(),
@@ -814,7 +815,7 @@ mod tests {
         // User signs vin[0] locally with BIP-143 native P2WPKH
         let mut tx = Transaction::deserialize(&hex::decode(unsigned_hex).unwrap()).unwrap();
         assert_eq!(tx.outputs.len(), 5); // OP_RETURN + 3 recipients + sponsor change
-        sign_p2wpkh_input(&mut tx, 0, 882, &user_sk).unwrap();
+        sign_p2wpkh_input(&mut tx, 0, 4_140, &user_sk).unwrap();
 
         let fin = relay
             .finalize(
@@ -2478,6 +2479,7 @@ mod tests {
             None,
         )
         .unwrap();
+        let pin_recip = Address::p2pkh_from_pubkey(&test_key(77).compressed_pubkey(), Network::Regtest);
         let prep_pin = pin_relay
             .prepare(
                 &PrepareRequest {
@@ -2488,7 +2490,7 @@ mod tests {
                     sender_kind: SpendingKind::P2pkh,
                     property_id: 3,
                     amount: 10_000,
-                    recipient_address: user_addr.to_base58(),
+                    recipient_address: pin_recip.to_base58(),
                 },
                 t0,
             )
@@ -2716,7 +2718,7 @@ mod tests {
                     sender_address: u_p2sh_wpkh.encode(),
                     sender_txid: "15".repeat(32),
                     sender_vout: 0,
-                    sender_value_sats: 1_620,
+                    sender_value_sats: 1_638,
                     sender_kind: SpendingKind::P2shP2wpkh,
                     property_id: 3,
                     amount: 10_000,
@@ -2727,7 +2729,7 @@ mod tests {
             .expect("prepare succeeds before redeemScript reveal");
         let mut sneaky_tx =
             Transaction::deserialize(&hex::decode(&sneaky_prep.unsigned_tx_hex).unwrap()).unwrap();
-        sign_p2sh_p2wpkh_input(&mut sneaky_tx, 0, 1_620, &u_sk).unwrap();
+        sign_p2sh_p2wpkh_input(&mut sneaky_tx, 0, 1_638, &u_sk).unwrap();
         let sneaky_err = relay
             .finalize(
                 &FinalizeRequest {
