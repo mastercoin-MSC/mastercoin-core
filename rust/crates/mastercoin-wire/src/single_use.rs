@@ -8,6 +8,15 @@
 //! is appended and `sync_all()`-ed while the lock is held, before `Ok(())` is returned
 //! (reserve before broadcast, fail closed on any corrupt or truncated byte). A missing
 //! store is an error; only the explicit `create*` constructors make a new one. `std`-only.
+//!
+//! The store file's identity `(st_dev, st_ino)` (Windows: volume serial + file index)
+//! is pinned at create/open, the file is opened without following symlinks and must be
+//! a regular file with exactly one hard link, and the path must still name the locked
+//! inode after the lock is taken — so renaming or symlink-retargeting the path onto a
+//! snapshot copy cannot split the lock or roll the registry back under a live handle.
+//! WAL frames (format v2) are hash-chained (`SHA256(prev_chain || seq_be || body)`),
+//! so excising or reordering a middle frame is detected on the next open; the old
+//! unchained v1 format is refused, never silently accepted.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions, TryLockError};
@@ -435,7 +444,11 @@ impl WotsLeafPinSet {
 // SingleUseStore: locked append-only WAL
 // ---------------------------------------------------------------------------
 
-const STORE_MAGIC: &[u8; 6] = b"MCSU1\0";
+/// WAL format v2: hash-chained frames (see [`encode_record`]). The v1 magic
+/// (`MCSU1\0`, independent 64-bit per-frame tags) is refused fail-closed so a
+/// middle frame excised from an old WAL can never be loaded as valid state.
+const STORE_MAGIC: &[u8; 6] = b"MCSU2\0";
+const STORE_MAGIC_V1: &[u8; 6] = b"MCSU1\0";
 const RECORD_KIND_BURN_NONCE: u8 = 0x01;
 const RECORD_KIND_PIN_DIGEST: u8 = 0x02;
 const RECORD_KIND_BIND_ISSUER: u8 = 0x03;
@@ -457,43 +470,77 @@ fn sha256_of(bytes: &[u8]) -> [u8; 32] {
     h.finalize()
 }
 
-fn record_tag(kind: u8, key: &[u8], digest: &[u8; 32]) -> [u8; 8] {
+/// Chain head of an empty (magic-only) v2 WAL.
+fn genesis_chain() -> [u8; 32] {
+    sha256_of(STORE_MAGIC)
+}
+
+/// `SHA256(prev_chain || seq_be || body)` where `body` is
+/// `kind || key_len || key || digest`. Every frame commits to all frames
+/// before it and to its own position, so excising, reordering, duplicating,
+/// or splicing a frame breaks the chain of every later frame.
+fn record_chain(prev_chain: &[u8; 32], seq: u64, body: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
-    h.update(&[kind, key.len() as u8]);
-    h.update(key);
-    h.update(digest);
-    let full = h.finalize();
-    let mut tag = [0u8; 8];
-    tag.copy_from_slice(&full[..8]);
-    tag
+    h.update(prev_chain);
+    h.update(&seq.to_be_bytes());
+    h.update(body);
+    h.finalize()
 }
 
-fn encode_record(kind: u8, key: &[u8], digest: &[u8; 32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(2 + key.len() + 32 + 8);
-    out.push(kind);
-    out.push(key.len() as u8);
-    out.extend_from_slice(key);
-    out.extend_from_slice(digest);
-    out.extend_from_slice(&record_tag(kind, key, digest));
-    out
+/// One v2 frame: `seq_u64_be || kind || key_len || key || digest || chain(32B)`.
+/// Returns the frame bytes and the new chain head.
+fn encode_record(
+    prev_chain: &[u8; 32],
+    seq: u64,
+    kind: u8,
+    key: &[u8],
+    digest: &[u8; 32],
+) -> (Vec<u8>, [u8; 32]) {
+    let mut body = Vec::with_capacity(2 + key.len() + 32);
+    body.push(kind);
+    body.push(key.len() as u8);
+    body.extend_from_slice(key);
+    body.extend_from_slice(digest);
+    let chain = record_chain(prev_chain, seq, &body);
+    let mut out = Vec::with_capacity(8 + body.len() + 32);
+    out.extend_from_slice(&seq.to_be_bytes());
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&chain);
+    (out, chain)
 }
 
-/// Verify every frame. Any corrupt, truncated, duplicated, or conflicting record is an
-/// error: nothing in the WAL is ever skipped or ignored.
-fn parse_records(bytes: &[u8]) -> Result<Vec<Record>, WireError> {
+/// Verify every frame. Any corrupt, truncated, duplicated, conflicting,
+/// excised, or reordered record is an error: nothing in the WAL is ever
+/// skipped or ignored. Returns the records and the final chain head.
+fn parse_records_chained(bytes: &[u8]) -> Result<(Vec<Record>, [u8; 32]), WireError> {
+    if bytes.len() >= STORE_MAGIC_V1.len() && &bytes[..STORE_MAGIC_V1.len()] == STORE_MAGIC_V1 {
+        return Err(err(
+            "SingleUseStore: unsupported v1 (unchained) WAL format; refusing to load \
+             it (fail closed) — explicit recreation as v2 is required",
+        ));
+    }
     if bytes.len() < STORE_MAGIC.len() || &bytes[..STORE_MAGIC.len()] != STORE_MAGIC {
         return Err(err("SingleUseStore: bad or truncated magic header"));
     }
     let mut records = Vec::new();
     let mut burned: BTreeSet<NoncePoint33> = BTreeSet::new();
     let mut pins: BTreeMap<WotsLeafKey, [u8; 32]> = BTreeMap::new();
+    let mut chain = genesis_chain();
     let mut off = STORE_MAGIC.len();
     while off < bytes.len() {
-        if bytes.len() - off < 2 {
+        if bytes.len() - off < 10 {
             return Err(err("SingleUseStore: truncated record header"));
         }
-        let kind = bytes[off];
-        let key_len = bytes[off + 1] as usize;
+        let seq = u64::from_be_bytes(bytes[off..off + 8].try_into().expect("8-byte seq"));
+        if seq != records.len() as u64 {
+            return Err(err(format!(
+                "SingleUseStore: record seq {} != expected {} (frame excised or reordered)",
+                seq,
+                records.len()
+            )));
+        }
+        let kind = bytes[off + 8];
+        let key_len = bytes[off + 9] as usize;
         let expected_key_len = match kind {
             RECORD_KIND_BURN_NONCE => NoncePoint33::ENCODED_LEN,
             RECORD_KIND_PIN_DIGEST => WotsLeafKey::ENCODED_LEN,
@@ -511,17 +558,23 @@ fn parse_records(bytes: &[u8]) -> Result<Vec<Record>, WireError> {
                 kind, key_len, expected_key_len
             )));
         }
-        let rec_len = 2 + key_len + 32 + 8;
+        let body_len = 2 + key_len + 32;
+        let rec_len = 8 + body_len + 32;
         if bytes.len() - off < rec_len {
             return Err(err("SingleUseStore: truncated record"));
         }
-        let key = &bytes[off + 2..off + 2 + key_len];
+        let body = &bytes[off + 8..off + 8 + body_len];
+        let key = &bytes[off + 10..off + 10 + key_len];
         let mut digest = [0u8; 32];
-        digest.copy_from_slice(&bytes[off + 2 + key_len..off + 2 + key_len + 32]);
-        let tag = &bytes[off + 2 + key_len + 32..off + rec_len];
-        if tag != record_tag(kind, key, &digest) {
-            return Err(err("SingleUseStore: record tag mismatch (corrupt)"));
+        digest.copy_from_slice(&bytes[off + 10 + key_len..off + 10 + key_len + 32]);
+        let stored_chain = &bytes[off + 8 + body_len..off + rec_len];
+        let expected_chain = record_chain(&chain, seq, body);
+        if stored_chain != expected_chain {
+            return Err(err(
+                "SingleUseStore: record chain mismatch (corrupt, excised, or spliced frame)",
+            ));
         }
+        chain = expected_chain;
         match kind {
             RECORD_KIND_BIND_ISSUER => {
                 if digest != [0u8; 32] {
@@ -564,7 +617,12 @@ fn parse_records(bytes: &[u8]) -> Result<Vec<Record>, WireError> {
         }
         off += rec_len;
     }
-    Ok(records)
+    Ok((records, chain))
+}
+
+#[cfg(test)]
+fn parse_records(bytes: &[u8]) -> Result<Vec<Record>, WireError> {
+    parse_records_chained(bytes).map(|(records, _chain)| records)
 }
 
 fn io_err(context: &str, e: std::io::Error) -> WireError {
@@ -578,19 +636,365 @@ fn bound_issuer(records: &[Record]) -> Option<[u8; 33]> {
     }
 }
 
-/// What this handle last verified: length + sha256 of that prefix. A store file that
-/// shrinks, or whose verified prefix changes (deleted and recreated empty, swapped),
-/// no longer matches and every claim fails closed instead of resurrecting burned state.
+// ---------------------------------------------------------------------------
+// Store-file identity: pinned (dev, ino), no-follow opens, parent-dir sync
+// ---------------------------------------------------------------------------
+
+/// Pinned filesystem identity of the store file: `(st_dev, st_ino)` on Unix,
+/// `(volume_serial_number, file_index)` on Windows.
+type DevIno = (u64, u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileId {
+    dev_ino: DevIno,
+    nlink: u64,
+    is_file: bool,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const O_NOFOLLOW_FLAG: i32 = 0o400_000;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
+const O_NOFOLLOW_FLAG: i32 = 0x0100;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))
+))]
+// Unknown Unix: no portable O_NOFOLLOW value without libc. The mandatory
+// post-lock symlink_metadata + dev/ino equality checks still refuse a
+// followed symlink; the flag is defense in depth, never the only check.
+const O_NOFOLLOW_FLAG: i32 = 0;
+
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+#[cfg(windows)]
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+/// `OpenOptions` that never follows a final-component symlink: `O_NOFOLLOW`
+/// on Unix, `FILE_FLAG_OPEN_REPARSE_POINT` (plus an explicit reparse-point
+/// refusal after open) on Windows.
+fn open_options_no_follow() -> OpenOptions {
+    let mut opts = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(O_NOFOLLOW_FLAG);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    opts
+}
+
+/// Refuse Windows device names (`NUL`, `CON`, `COM1`, ...): opening one as
+/// the store would accept writes that persist nothing. No-op elsewhere,
+/// where `/dev/*` paths are refused by the regular-file check instead.
+fn refuse_windows_device_path(path: &Path) -> Result<(), WireError> {
+    #[cfg(windows)]
+    {
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            let stem = name.trim_end_matches(['.', ' ']);
+            let stem = stem.split('.').next().unwrap_or(stem);
+            if matches!(
+                stem.to_ascii_uppercase().as_str(),
+                "NUL" | "CON" | "PRN" | "AUX" | "CONIN$" | "CONOUT$" | "COM1" | "COM2"
+                    | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9" | "LPT1"
+                    | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+            ) {
+                return Err(err(format!(
+                    "SingleUseStore: {} is a Windows device name, not a regular file",
+                    path.display()
+                )));
+            }
+        }
+    }
+    let _ = path;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn file_id_from_metadata(meta: &std::fs::Metadata) -> FileId {
+    use std::os::unix::fs::MetadataExt;
+    FileId {
+        dev_ino: (meta.dev(), meta.ino()),
+        nlink: meta.nlink(),
+        is_file: meta.is_file(),
+    }
+}
+
+#[cfg(unix)]
+fn file_id_of_file(f: &File) -> Result<FileId, WireError> {
+    Ok(file_id_from_metadata(
+        &f.metadata().map_err(|e| io_err("fstat", e))?,
+    ))
+}
+
+#[cfg(unix)]
+fn file_id_of_path(path: &Path) -> Result<FileId, WireError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| io_err("lstat store path", e))?;
+    if meta.file_type().is_symlink() {
+        return Err(err(format!(
+            "SingleUseStore: {} is a symlink; refusing to follow it",
+            path.display()
+        )));
+    }
+    Ok(file_id_from_metadata(&meta))
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct WinFileTime {
+    lo: u32,
+    hi: u32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct ByHandleFileInformation {
+    attrs: u32,
+    creation: WinFileTime,
+    last_access: WinFileTime,
+    last_write: WinFileTime,
+    volume_serial: u32,
+    size_hi: u32,
+    size_lo: u32,
+    links: u32,
+    index_hi: u32,
+    index_lo: u32,
+}
+
+#[cfg(windows)]
+extern "system" {
+    fn GetFileInformationByHandle(
+        handle: *mut std::ffi::c_void,
+        info: *mut ByHandleFileInformation,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+fn file_id_of_file(f: &File) -> Result<FileId, WireError> {
+    use std::os::windows::io::AsRawHandle;
+    let mut info = ByHandleFileInformation {
+        attrs: 0,
+        creation: WinFileTime { lo: 0, hi: 0 },
+        last_access: WinFileTime { lo: 0, hi: 0 },
+        last_write: WinFileTime { lo: 0, hi: 0 },
+        volume_serial: 0,
+        size_hi: 0,
+        size_lo: 0,
+        links: 0,
+        index_hi: 0,
+        index_lo: 0,
+    };
+    let ok = unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut info) };
+    if ok == 0 {
+        return Err(io_err(
+            "GetFileInformationByHandle (no Windows file identity; fail closed)",
+            std::io::Error::last_os_error(),
+        ));
+    }
+    if info.attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(err(
+            "SingleUseStore: store path is a symlink/reparse point; refusing to follow it",
+        ));
+    }
+    Ok(FileId {
+        dev_ino: (
+            info.volume_serial as u64,
+            ((info.index_hi as u64) << 32) | info.index_lo as u64,
+        ),
+        nlink: info.links as u64,
+        is_file: info.attrs & FILE_ATTRIBUTE_DIRECTORY == 0,
+    })
+}
+
+#[cfg(windows)]
+fn file_id_of_path(path: &Path) -> Result<FileId, WireError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| io_err("stat store path", e))?;
+    if meta.file_type().is_symlink() {
+        return Err(err(format!(
+            "SingleUseStore: {} is a symlink; refusing to follow it",
+            path.display()
+        )));
+    }
+    let f = open_options_no_follow()
+        .read(true)
+        .open(path)
+        .map_err(|e| io_err("open store path for identity check", e))?;
+    file_id_of_file(&f)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn file_id_of_file(_f: &File) -> Result<FileId, WireError> {
+    Err(err(
+        "SingleUseStore: no (dev, ino) file-identity primitive on this platform; \
+         refusing to operate without inode pinning (fail closed)",
+    ))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn file_id_of_path(_path: &Path) -> Result<FileId, WireError> {
+    Err(err(
+        "SingleUseStore: no (dev, ino) file-identity primitive on this platform; \
+         refusing to operate without inode pinning (fail closed)",
+    ))
+}
+
+/// Under (or just before taking) the OS lock, prove the opened file and the
+/// store path still name one regular, singly-linked file, and — once pinned —
+/// the exact inode this handle created or first verified. Any mismatch means
+/// the path was renamed, replaced, or retargeted: fail closed.
+fn verify_store_identity(
+    path: &Path,
+    f: &File,
+    expected: Option<DevIno>,
+) -> Result<DevIno, WireError> {
+    let fid = file_id_of_file(f)?;
+    if !fid.is_file {
+        return Err(err(format!(
+            "SingleUseStore: {} is not a regular file (FIFO/device/directory refused)",
+            path.display()
+        )));
+    }
+    if fid.nlink != 1 {
+        return Err(err(format!(
+            "SingleUseStore: {} has {} hard links (expected 1); refusing aliasable store",
+            path.display(),
+            fid.nlink
+        )));
+    }
+    let pid = file_id_of_path(path)?;
+    if !pid.is_file {
+        return Err(err(format!(
+            "SingleUseStore: {} is not a regular file (FIFO/device/directory refused)",
+            path.display()
+        )));
+    }
+    if pid.nlink != 1 {
+        return Err(err(format!(
+            "SingleUseStore: {} has {} hard links (expected 1); refusing aliasable store",
+            path.display(),
+            pid.nlink
+        )));
+    }
+    if pid.dev_ino != fid.dev_ino {
+        return Err(err(
+            "SingleUseStore: store path no longer names the locked file \
+             (inode detached by rename/symlink retarget; fail closed)",
+        ));
+    }
+    if let Some(pin) = expected {
+        if pin != fid.dev_ino {
+            return Err(err(
+                "SingleUseStore: store file (dev, ino) changed since this handle \
+                 pinned it (snapshot copy or replaced file; fail closed)",
+            ));
+        }
+    }
+    Ok(fid.dev_ino)
+}
+
+/// Take the OS lock with bounded retries (shared by create and claim paths).
+fn try_lock_retry(f: &File) -> Result<(), WireError> {
+    for _ in 0..MAX_LOCK_ATTEMPTS {
+        match f.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(LOCK_RETRY_DELAY),
+            Err(TryLockError::Error(e)) => return Err(io_err("lock", e)),
+        }
+    }
+    Err(err(
+        "SingleUseStore: store file locked by another process (fail closed)",
+    ))
+}
+
+/// Sync the directory holding `path` so a newly created store's directory
+/// entry is durable before create returns. Errors propagate (fail closed);
+/// on Windows the directory is opened with `FILE_FLAG_BACKUP_SEMANTICS`
+/// and write access, which is what `FlushFileBuffers` requires there.
+fn sync_parent_dir(path: &Path) -> Result<(), WireError> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let meta = std::fs::metadata(parent).map_err(|e| io_err("stat parent dir", e))?;
+    if !meta.is_dir() {
+        return Err(err(format!(
+            "SingleUseStore: parent {} is not a directory; cannot sync it",
+            parent.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        let dir = File::open(parent).map_err(|e| io_err("open parent dir for sync", e))?;
+        dir.sync_all()
+            .map_err(|e| io_err("sync parent dir", e))?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(parent)
+            .map_err(|e| io_err("open parent dir for sync", e))?;
+        dir.sync_all()
+            .map_err(|e| io_err("sync parent dir", e))?;
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = parent;
+        Err(err(
+            "SingleUseStore: no directory-sync primitive on this platform; \
+             refusing to create a store whose directory entry is not durable (fail closed)",
+        ))
+    }
+}
+
+/// What this handle last verified: length + sha256 of that prefix, the
+/// pinned `(dev, ino)`, and the WAL chain head. A store file that shrinks,
+/// whose verified prefix changes (deleted and recreated empty, swapped), or
+/// whose inode changes under this handle no longer matches and every claim
+/// fails closed instead of resurrecting burned state — even when a swapped-in
+/// copy has byte-identical length and prefix hash.
 #[derive(Clone, Copy)]
 struct Seen {
     len: usize,
     prefix_hash: [u8; 32],
+    dev_ino: Option<DevIno>,
+    chain: [u8; 32],
 }
 
-/// Append-only single-use WAL at `<path>`, serialized across processes and across
-/// symlink/hard-link aliases by an OS-level lock (`File::try_lock`) on the store file
-/// itself — never a path-named `.lock` file, so a stale lockfile cannot block claims
-/// and two names for one file cannot take two different locks.
+/// Append-only single-use WAL at `<path>`, serialized across processes by an
+/// OS-level lock (`File::try_lock`) on the store file itself — never a
+/// path-named `.lock` file, so a stale lockfile cannot block claims. Symlink
+/// and hard-link aliases are refused rather than followed/shared, and the
+/// pinned `(dev, ino)` is re-verified under the lock on every claim, so two
+/// names or a replaced path cannot take two different locks.
 pub struct SingleUseStore {
     path: PathBuf,
     issuer: Option<[u8; 33]>,
@@ -669,26 +1073,50 @@ impl SingleUseStore {
     }
 
     fn create_inner(path: &Path, issuer: Option<[u8; 33]>) -> Result<Self, WireError> {
+        refuse_windows_device_path(path)?;
         let mut bytes = STORE_MAGIC.to_vec();
+        let mut chain = genesis_chain();
         if let Some(pk) = issuer {
-            bytes.extend_from_slice(&encode_record(RECORD_KIND_BIND_ISSUER, &pk, &[0u8; 32]));
+            let (frame, new_chain) =
+                encode_record(&chain, 0, RECORD_KIND_BIND_ISSUER, &pk, &[0u8; 32]);
+            bytes.extend_from_slice(&frame);
+            chain = new_chain;
         }
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
+        let mut opts = open_options_no_follow();
+        opts.read(true).write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
         let mut f = opts.open(path).map_err(|e| io_err("create", e))?;
+        // Pin the fresh inode, then hold the OS lock across the whole
+        // initialise-then-sync sequence so no other process can open the
+        // half-created file, observe it unbound, or append ahead of the
+        // bind record. The parent directory is synced while the lock is
+        // held so the directory entry itself is durable before Ok.
+        let fresh = file_id_of_file(&f)?;
+        if !fresh.is_file || fresh.nlink != 1 {
+            return Err(err(format!(
+                "SingleUseStore: newly created {} is not a regular singly-linked file",
+                path.display()
+            )));
+        }
+        try_lock_retry(&f)?;
+        let pin = verify_store_identity(path, &f, Some(fresh.dev_ino))?;
         f.write_all(&bytes).map_err(|e| io_err("init", e))?;
         f.sync_all().map_err(|e| io_err("init sync", e))?;
+        sync_parent_dir(path)?;
+        verify_store_identity(path, &f, Some(pin))?;
+        drop(f);
         Ok(Self {
             path: path.to_path_buf(),
             issuer,
             seen: Mutex::new(Seen {
                 len: bytes.len(),
                 prefix_hash: sha256_of(&bytes),
+                dev_ino: Some(pin),
+                chain,
             }),
         })
     }
@@ -704,10 +1132,12 @@ impl SingleUseStore {
             seen: Mutex::new(Seen {
                 len: 0,
                 prefix_hash: sha256_of(&[]),
+                dev_ino: None,
+                chain: genesis_chain(),
             }),
         };
         let mut f = store.lock_store_file()?;
-        let (records, _bytes) = store.read_and_verify_locked(&mut f)?;
+        let (records, _bytes, _chain) = store.read_and_verify_locked(&mut f)?;
         drop(f);
         Ok(Self {
             issuer: bound_issuer(&records),
@@ -741,9 +1171,49 @@ impl SingleUseStore {
         self.issuer
     }
 
-    /// Open the store file (existing only, read+write) and take the OS lock on it.
+    fn expected_dev_ino(&self) -> Result<Option<DevIno>, WireError> {
+        Ok(self
+            .seen
+            .lock()
+            .map_err(|_| err("SingleUseStore: seen poisoned"))?
+            .dev_ino)
+    }
+
+    /// Open the store file (existing only, read+write, never following a
+    /// symlink) and take the OS lock on it. The path type is checked before
+    /// open (so a FIFO/device is never opened or read), and the pinned
+    /// `(dev, ino)` is verified immediately after the lock is acquired:
+    /// if the path was renamed onto a different inode while this handle
+    /// waited for the lock, the lock it holds is on the wrong file and the
+    /// claim fails closed instead of approving a burn another process —
+    /// locked on the original inode — could approve a second time.
     fn lock_store_file(&self) -> Result<File, WireError> {
-        let f = OpenOptions::new()
+        refuse_windows_device_path(&self.path)?;
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(err(format!(
+                    "SingleUseStore: {} is a symlink; refusing to follow it",
+                    self.path.display()
+                )));
+            }
+            Ok(meta) if !meta.is_file() => {
+                return Err(err(format!(
+                    "SingleUseStore: {} is not a regular file \
+                     (FIFO/device/directory refused)",
+                    self.path.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(err(format!(
+                    "SingleUseStore: registry {} is missing; refusing to recreate it \
+                     empty (explicit create required)",
+                    self.path.display()
+                )));
+            }
+            Err(e) => return Err(io_err("stat store path", e)),
+        }
+        let f = open_options_no_follow()
             .read(true)
             .write(true)
             .open(&self.path)
@@ -758,24 +1228,20 @@ impl SingleUseStore {
                     io_err("open", e)
                 }
             })?;
-        for _ in 0..MAX_LOCK_ATTEMPTS {
-            match f.try_lock() {
-                Ok(()) => return Ok(f),
-                Err(TryLockError::WouldBlock) => std::thread::sleep(LOCK_RETRY_DELAY),
-                Err(TryLockError::Error(e)) => return Err(io_err("lock", e)),
-            }
-        }
-        Err(err(
-            "SingleUseStore: store file locked by another process (fail closed)",
-        ))
+        try_lock_retry(&f)?;
+        verify_store_identity(&self.path, &f, self.expected_dev_ino()?)?;
+        Ok(f)
     }
 
     /// Read + verify under the held OS lock, and check the file still extends what
     /// this handle last verified. Updates `seen` to the full verified contents.
+    /// Identity is re-verified here (not only in `lock_store_file`) so the
+    /// bytes read are proven to come from the pinned inode named by the path.
     fn read_and_verify_locked(
         &self,
         f: &mut File,
-    ) -> Result<(Vec<Record>, Vec<u8>), WireError> {
+    ) -> Result<(Vec<Record>, Vec<u8>, [u8; 32]), WireError> {
+        let actual = verify_store_identity(&self.path, f, self.expected_dev_ino()?)?;
         let meta = f.metadata().map_err(|e| io_err("stat", e))?;
         if meta.len() > MAX_SINGLE_USE_STORE_BYTES {
             return Err(err(format!(
@@ -796,13 +1262,26 @@ impl SingleUseStore {
                 MAX_SINGLE_USE_STORE_BYTES
             )));
         }
-        let records = parse_records(&bytes)?;
+        if bytes.len() as u64 != meta.len() {
+            return Err(err(
+                "SingleUseStore: store size changed while reading under lock (fail closed)",
+            ));
+        }
+        let (records, chain) = parse_records_chained(&bytes)?;
         if self.issuer.is_some() && bound_issuer(&records) != self.issuer {
             return Err(err(
                 "SingleUseStore: registry issuer binding changed (fail closed)",
             ));
         }
         let mut seen = self.seen.lock().map_err(|_| err("SingleUseStore: seen poisoned"))?;
+        if let Some(pin) = seen.dev_ino {
+            if pin != actual {
+                return Err(err(
+                    "SingleUseStore: store file (dev, ino) changed since this handle \
+                     pinned it (snapshot copy or replaced file; fail closed)",
+                ));
+            }
+        }
         if seen.len > 0 {
             if bytes.len() < seen.len || sha256_of(&bytes[..seen.len]) != seen.prefix_hash {
                 return Err(err(
@@ -810,12 +1289,20 @@ impl SingleUseStore {
                      verified it (fail closed)",
                 ));
             }
+            if bytes.len() == seen.len && chain != seen.chain {
+                return Err(err(
+                    "SingleUseStore: registry chain head changed at unchanged length \
+                     since this handle verified it (fail closed)",
+                ));
+            }
         }
         *seen = Seen {
             len: bytes.len(),
             prefix_hash: sha256_of(&bytes),
+            dev_ino: Some(actual),
+            chain,
         };
-        Ok((records, bytes))
+        Ok((records, bytes, chain))
     }
 
     fn append_and_sync_locked(
@@ -823,11 +1310,26 @@ impl SingleUseStore {
         f: &mut File,
         prior: &[u8],
         frame: &[u8],
+        new_chain: [u8; 32],
     ) -> Result<(), WireError> {
-        f.seek(SeekFrom::End(0))
+        // Identity is checked before the write (so the frame lands on the
+        // pinned inode named by the path) and again after the sync (so a
+        // path detached mid-claim reports an error and the caller never
+        // signs, even though the burn is durably — and safely — recorded
+        // on the detached inode).
+        let expected = self.expected_dev_ino()?;
+        verify_store_identity(&self.path, f, expected)?;
+        let end = f
+            .seek(SeekFrom::End(0))
             .map_err(|e| io_err("append seek", e))?;
+        if end as usize != prior.len() {
+            return Err(err(
+                "SingleUseStore: store size changed between verify and append (fail closed)",
+            ));
+        }
         f.write_all(frame).map_err(|e| io_err("append write", e))?;
         f.sync_all().map_err(|e| io_err("append sync", e))?;
+        let actual = verify_store_identity(&self.path, f, expected)?;
         let mut h = Sha256::new();
         h.update(prior);
         h.update(frame);
@@ -836,6 +1338,8 @@ impl SingleUseStore {
         *seen = Seen {
             len: prior.len() + frame.len(),
             prefix_hash,
+            dev_ino: Some(actual),
+            chain: new_chain,
         };
         Ok(())
     }
@@ -845,18 +1349,21 @@ impl SingleUseStore {
     /// OS lock; a nonce already present (by any handle, path alias, or process) refuses.
     pub fn claim_burn_once(&self, nonce: NoncePoint33) -> Result<(), WireError> {
         let mut f = self.lock_store_file()?;
-        let (records, bytes) = self.read_and_verify_locked(&mut f)?;
+        let (records, bytes, chain) = self.read_and_verify_locked(&mut f)?;
         if records
             .iter()
             .any(|r| matches!(r, Record::BurnNonce(n) if *n == nonce))
         {
             return Err(err("SingleUseStore: nonce point already burned"));
         }
-        self.append_and_sync_locked(
-            &mut f,
-            &bytes,
-            &encode_record(RECORD_KIND_BURN_NONCE, nonce.as_bytes(), &[0u8; 32]),
-        )
+        let (frame, new_chain) = encode_record(
+            &chain,
+            records.len() as u64,
+            RECORD_KIND_BURN_NONCE,
+            nonce.as_bytes(),
+            &[0u8; 32],
+        );
+        self.append_and_sync_locked(&mut f, &bytes, &frame, new_chain)
     }
 
     /// Pin `leaf` to `digest`. Idempotent if `(leaf, digest)` is already recorded;
@@ -874,7 +1381,7 @@ impl SingleUseStore {
             }
         }
         let mut f = self.lock_store_file()?;
-        let (records, bytes) = self.read_and_verify_locked(&mut f)?;
+        let (records, bytes, chain) = self.read_and_verify_locked(&mut f)?;
         for r in &records {
             if let Record::PinDigest(k, d) = r {
                 if *k == leaf {
@@ -888,11 +1395,14 @@ impl SingleUseStore {
                 }
             }
         }
-        self.append_and_sync_locked(
-            &mut f,
-            &bytes,
-            &encode_record(RECORD_KIND_PIN_DIGEST, &leaf.to_bytes(), &digest),
-        )
+        let (frame, new_chain) = encode_record(
+            &chain,
+            records.len() as u64,
+            RECORD_KIND_PIN_DIGEST,
+            &leaf.to_bytes(),
+            &digest,
+        );
+        self.append_and_sync_locked(&mut f, &bytes, &frame, new_chain)
     }
 }
 
@@ -905,11 +1415,20 @@ mod audit_tests {
         // 5,000 unique burn records would take ~12.5M comparisons with Vec::contains;
         // BTreeSet parses and deduplicates them in a few milliseconds.
         let mut wal = STORE_MAGIC.to_vec();
+        let mut chain = genesis_chain();
         for i in 1u32..=5_000 {
             let mut pt = [0u8; 33];
             pt[0] = 0x02;
             pt[1..5].copy_from_slice(&i.to_be_bytes());
-            wal.extend_from_slice(&encode_record(RECORD_KIND_BURN_NONCE, &pt, &[0u8; 32]));
+            let (frame, new_chain) = encode_record(
+                &chain,
+                (i - 1) as u64,
+                RECORD_KIND_BURN_NONCE,
+                &pt,
+                &[0u8; 32],
+            );
+            wal.extend_from_slice(&frame);
+            chain = new_chain;
         }
         let parsed = parse_records(&wal).expect("5,000 unique burn records must parse cleanly");
         assert_eq!(parsed.len(), 5_000);
@@ -919,7 +1438,9 @@ mod audit_tests {
         let mut dup = [0u8; 33];
         dup[0] = 0x03;
         dup[1..5].copy_from_slice(&1u32.to_be_bytes());
-        wal.extend_from_slice(&encode_record(RECORD_KIND_BURN_NONCE, &dup, &[0u8; 32]));
+        let (frame, _chain) =
+            encode_record(&chain, 5_000, RECORD_KIND_BURN_NONCE, &dup, &[0u8; 32]);
+        wal.extend_from_slice(&frame);
         assert!(parse_records(&wal).is_err());
     }
 
@@ -947,6 +1468,49 @@ mod audit_tests {
         store.claim_burn_once(nonce).expect("first burn");
         assert!(store.claim_burn_once(nonce).is_err(), "second burn must fail");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn gate1_sync_parent_dir_propagates_errors_and_syncs_real_dir() {
+        // A parent "directory" that is a regular file must surface an
+        // error (create_inner fails closed on it), never a silent skip.
+        let dir = std::env::temp_dir().join(format!(
+            "mc_single_use_dirsync_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let not_a_dir = dir.join("plain-file");
+        std::fs::write(&not_a_dir, b"x").unwrap();
+        assert!(sync_parent_dir(&not_a_dir.join("store.wal")).is_err());
+        assert!(sync_parent_dir(&dir.join("store.wal")).is_ok());
+        let _ = std::fs::remove_file(&not_a_dir);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn gate1_middle_frame_excision_breaks_the_chain() {
+        let mut wal = STORE_MAGIC.to_vec();
+        let mut chain = genesis_chain();
+        let mut frames = Vec::new();
+        for i in 0u64..3 {
+            let mut pt = [0u8; 33];
+            pt[0] = 0x02;
+            pt[32] = 0x30 + i as u8;
+            let (frame, new_chain) =
+                encode_record(&chain, i, RECORD_KIND_BURN_NONCE, &pt, &[0u8; 32]);
+            frames.push(frame.clone());
+            wal.extend_from_slice(&frame);
+            chain = new_chain;
+        }
+        assert_eq!(parse_records(&wal).unwrap().len(), 3);
+        // Excising the middle frame left the other two frames' independent
+        // v1 tags valid; under the v2 chain the splice must refuse to parse.
+        let mut excised = STORE_MAGIC.to_vec();
+        excised.extend_from_slice(&frames[0]);
+        excised.extend_from_slice(&frames[2]);
+        assert!(parse_records(&excised).is_err());
+        // A v1-magic WAL is refused outright, never loaded as empty state.
+        assert!(parse_records(STORE_MAGIC_V1).is_err());
     }
 
     #[test]
