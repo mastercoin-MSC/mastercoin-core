@@ -8,8 +8,10 @@
 //! - Ordinary Class C `SimpleSend` funding + pre-signed `nLockTime` buyer refund (§1.6.1)
 //! - Happy-path release (agent never signs), dispute release/refund, and chained Type 0
 //!   `SimpleSend` splits/fees (100% mainnet-valid on v0.12.0.1 today, zero Type 7 dependency)
-//! - Portable signed `AgentCard` (JSON + compact Type 200 `AnyData`) and counterparty-signed
-//!   `TradeReceipt` (§1.7 / issue #70)
+//! - Portable signed `AgentCard` (JSON + compact Type 200 `AnyData`), counterparty-signed
+//!   `TradeReceipt` (2-of-3 escrow), and escrow-optional `DirectTradeReceipt` /
+//!   `TradeSettlementMode` for direct payments, cold-start free samples, and optional
+//!   insured escrows (§1.7–§1.7.1 / issue #70)
 
 pub mod commerce_link;
 pub mod dispute;
@@ -71,7 +73,9 @@ pub use receipt_merkle::{
     WitnessCheckpointScheme, WitnessKeyGeneration, GENESIS_CHAIN_HASH, LEAF_CHAIN_HASH_LABEL,
     MAX_WITNESS_KEY_ID_BYTES, MAX_WITNESS_PREFIX_ENTRIES,
 };
-pub use reputation::{AgentCard, ReceiptOutcome, TradeReceipt};
+pub use reputation::{
+    AgentCard, DirectTradeReceipt, ReceiptOutcome, TradeReceipt, TradeSettlementMode,
+};
 pub use subscriptions::{
     build_milestone_agent_fee_draft, build_milestone_tranche_draft,
     build_remaining_milestone_refund_draft, carrier_oracle_attest_delivery,
