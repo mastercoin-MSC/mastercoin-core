@@ -40,12 +40,13 @@ use crate::adapter::evm::{
 use crate::adapter::evm_rpc::{
     abi_encode_swaps_query, compute_evm_swap_id, EvmRpcClient, EvmSwapStage, EvmSwapTuple,
 };
+use crate::btc_evm_swap::musig2_key_agg;
 use crate::monero_leg::keccak256;
 use crate::omni_p2sh_spend::{
     OmniP2shSpend, OmniP2shSpendLockDescriptor, MAX_REFUND_LOCKTIME, MIN_REFUND_LOCKTIME,
     REFUND_SEQUENCE,
 };
-use crate::secp340::{agg_internal_xonly, AffinePoint, Bip340AdaptorPreSig};
+use crate::secp340::{agg_internal_xonly, mul_g_ct, AffinePoint, Bip340AdaptorPreSig, Scalar};
 use crate::swap_leg::SwapError;
 use crate::taproot_leg::{BitcoinTaprootLeg, TaprootLockDescriptor, TaprootNetwork};
 
@@ -394,12 +395,19 @@ pub struct BtcMscPreflightInput {
     pub omni_network: WireNetwork,
     pub funding_order: BtcMscFundingOrder,
     pub current_btc_height: u32,
+    /// Confirmations already accumulated on the BTC Taproot funding tx (`0` if not yet funded).
+    /// Under `BtcLocksFirst`, the remaining CSV window is `btc_csv_blocks - btc_funding_confirmations`.
+    pub btc_funding_confirmations: u32,
     pub btc_amount_sats: u64,
     pub btc_fee_sats: u64,
     pub btc_csv_blocks: u32,
     pub btc_maker_internal_xonly: [u8; 32],
     pub btc_maker_refund_xonly: [u8; 32],
     pub adaptor_point_t: AffinePoint,
+    /// Cryptographic binding witness `t` proving `adaptor_point_t == t * G` AND
+    /// `sha256(t) == omni_preimage_hash` (SWAP-C2: without verified binding between the
+    /// secp256k1 adaptor point and the SHA-256 HTLC hash, a counterparty can pick `t != x`).
+    pub adaptor_htlc_preimage_witness: Option<[u8; 32]>,
     pub btc_refund_dest_address: String,
     pub expected_btc_p2tr_address: Option<String>,
     pub omni_property_id: u32,
@@ -653,12 +661,47 @@ pub fn verify_btc_msc_preflight(input: &BtcMscPreflightInput) -> SafetyReceipt {
         }
     };
 
-    // 7. Strict cross-chain timelock ordering margin
+    // 6b. Cross-leg secret binding (SWAP-C2): a BTC Taproot adaptor (T = t*G) paired with
+    // an Omni SHA-256 HTLC (H = sha256(x)) has zero inherent cryptographic link unless the
+    // caller verifies a witness `t` opening BOTH `T == t * G` and `sha256(t) == H`.
+    match input.adaptor_htlc_preimage_witness {
+        Some(secret) => {
+            let scalar_ok = Scalar::from_be_bytes_exact(&secret)
+                .filter(|s| !s.is_zero())
+                .map(|s| mul_g_ct(s) == input.adaptor_point_t)
+                .unwrap_or(false);
+            let hash_ok = sha256(&secret) == input.omni_preimage_hash;
+            if scalar_ok && hash_ok {
+                checks.push(SafetyCheck::pass(
+                    "cross_leg_secret_binding",
+                    "verified shared secret witness binds BTC adaptor point T == t*G and Omni HTLC H == sha256(t)",
+                ));
+            } else {
+                checks.push(SafetyCheck::fail(
+                    "cross_leg_secret_binding",
+                    format!(
+                        "CRITICAL: adaptor_htlc_preimage_witness failed cross-leg binding (T==t*G: {scalar_ok}, H==sha256(t): {hash_ok})"
+                    ),
+                ));
+            }
+        }
+        None => {
+            checks.push(SafetyCheck::fail(
+                "cross_leg_secret_binding",
+                "CRITICAL: BTC Taproot adaptor point T and Omni SHA-256 HTLC hash H have no verified cryptographic binding (supply adaptor_htlc_preimage_witness proving T == t*G and H == sha256(t))",
+            ));
+        }
+    }
+
+    // 7. Strict cross-chain timelock ordering margin (SWAP-H2: subtract elapsed BTC funding confs)
     let margin_blocks = if is_mainnet {
         PREFLIGHT_MAINNET_TIMELOCK_MARGIN_BLOCKS
     } else {
         PREFLIGHT_TESTNET_TIMELOCK_MARGIN_BLOCKS
     };
+    let btc_csv_remaining = input
+        .btc_csv_blocks
+        .saturating_sub(input.btc_funding_confirmations);
     if input.omni_refund_locktime <= input.current_btc_height {
         checks.push(SafetyCheck::fail(
             "timelock_ordering_safety_margin",
@@ -671,27 +714,39 @@ pub fn verify_btc_msc_preflight(input: &BtcMscPreflightInput) -> SafetyReceipt {
         let omni_remaining = input.omni_refund_locktime - input.current_btc_height;
         let ok = match input.funding_order {
             BtcMscFundingOrder::BtcLocksFirst => {
-                input.btc_csv_blocks >= omni_remaining.saturating_add(margin_blocks)
+                btc_csv_remaining >= omni_remaining.saturating_add(margin_blocks)
                     && omni_remaining >= min_csv
             }
             BtcMscFundingOrder::OmniLocksFirst => {
-                omni_remaining >= input.btc_csv_blocks.saturating_add(margin_blocks)
+                omni_remaining >= btc_csv_remaining.saturating_add(margin_blocks)
+                    && btc_csv_remaining >= min_csv
             }
         };
         if ok {
             checks.push(SafetyCheck::pass(
                 "timelock_ordering_safety_margin",
                 format!(
-                    "{:?}: btc_csv={} blocks, omni_remaining={} blocks (safety margin >= {} blocks)",
-                    input.funding_order, input.btc_csv_blocks, omni_remaining, margin_blocks
+                    "{:?}: btc_csv_remaining={} blocks (csv={} - confs={}), omni_remaining={} blocks (safety margin >= {} blocks)",
+                    input.funding_order,
+                    btc_csv_remaining,
+                    input.btc_csv_blocks,
+                    input.btc_funding_confirmations,
+                    omni_remaining,
+                    margin_blocks
                 ),
             ));
         } else {
             checks.push(SafetyCheck::fail(
                 "timelock_ordering_safety_margin",
                 format!(
-                    "unsafe timelock ordering for {:?}: btc_csv={} blocks vs omni_remaining={} blocks (need >= {} blocks separation)",
-                    input.funding_order, input.btc_csv_blocks, omni_remaining, margin_blocks
+                    "unsafe timelock ordering for {:?}: btc_csv_remaining={} blocks (csv={} - confs={}) vs omni_remaining={} blocks (need >= {} blocks separation and >= {} min remaining)",
+                    input.funding_order,
+                    btc_csv_remaining,
+                    input.btc_csv_blocks,
+                    input.btc_funding_confirmations,
+                    omni_remaining,
+                    margin_blocks,
+                    min_csv
                 ),
             ));
         }
@@ -944,9 +999,14 @@ pub struct BtcUsdtArbPreflightInput {
     pub csv_btc_blocks: u32,
     pub evm_depositor: [u8; 20],
     pub evm_recipient: [u8; 20],
-    pub btc_locker_internal_xonly: [u8; 32],
+    /// Compressed secp256k1 pubkey of the BTC locker (Bob) for BIP-327 2-of-2 MuSig2 KeyAgg.
+    pub btc_locker_pubkey: [u8; 33],
+    /// Compressed secp256k1 pubkey of the EVM depositor (Alice) for BIP-327 2-of-2 MuSig2 KeyAgg.
+    pub evm_depositor_btc_pubkey: [u8; 33],
     pub btc_locker_refund_xonly: [u8; 32],
     pub btc_refund_dest_address: String,
+    /// Optional presented BTC P2TR address; when set, MUST match the BIP-327 MuSig2 derived descriptor.
+    pub expected_btc_p2tr_address: Option<String>,
     pub adaptor_point_t: AffinePoint,
     pub evm_refund_point_r: AffinePoint,
     pub now_unix: u64,
@@ -1192,11 +1252,8 @@ pub fn verify_btc_usdt_arb_preflight(input: &BtcUsdtArbPreflightInput) -> Safety
         ));
     }
 
-    // 4. Keys, secp256k1 commitments & symmetric rogue-key guard
+    // 4. Keys, secp256k1 commitments & BIP-327 MuSig2 KeyAgg anti-rogue-key guard (SWAP-C1)
     let mut crypto_errs: Vec<String> = Vec::new();
-    if AffinePoint::lift_x(&input.btc_locker_internal_xonly).is_none() {
-        crypto_errs.push("btc_locker_internal_xonly off-curve".into());
-    }
     if AffinePoint::lift_x(&input.btc_locker_refund_xonly).is_none() {
         crypto_errs.push("btc_locker_refund_xonly off-curve".into());
     }
@@ -1214,18 +1271,25 @@ pub fn verify_btc_usdt_arb_preflight(input: &BtcUsdtArbPreflightInput) -> Safety
         }
     }
     let t_xonly = input.adaptor_point_t.x_only_bytes();
-    let agg_x_opt = if input.btc_locker_internal_xonly == t_xonly {
-        None
-    } else {
-        agg_internal_xonly(&input.btc_locker_internal_xonly, input.adaptor_point_t)
-    };
-    let agg_x_ok = match agg_x_opt {
-        Some(ax) if ax != input.btc_locker_internal_xonly && ax != t_xonly => Some(ax),
-        _ => {
-            crypto_errs.push(
-                "Taproot aggregate internal key collapsed or doubled (P_locker == T, P_agg == P_locker, P_agg == T, or infinity)"
-                    .into(),
-            );
+    let agg_x_ok = match musig2_key_agg(input.btc_locker_pubkey, input.evm_depositor_btc_pubkey) {
+        Ok(key_agg) => {
+            let bob_x: [u8; 32] = key_agg.bob_pubkey[1..33].try_into().unwrap();
+            let alice_x: [u8; 32] = key_agg.alice_pubkey[1..33].try_into().unwrap();
+            if t_xonly == bob_x
+                || t_xonly == alice_x
+                || t_xonly == key_agg.agg_internal_xonly
+            {
+                crypto_errs.push(
+                    "adaptor_point_t collides with bob_pubkey, alice_pubkey, or MuSig2 agg_internal_xonly"
+                        .into(),
+                );
+                None
+            } else {
+                Some(key_agg.agg_internal_xonly)
+            }
+        }
+        Err(e) => {
+            crypto_errs.push(format!("BIP-327 MuSig2 KeyAgg failed: {e}"));
             None
         }
     };
@@ -1233,7 +1297,7 @@ pub fn verify_btc_usdt_arb_preflight(input: &BtcUsdtArbPreflightInput) -> Safety
         checks.push(SafetyCheck::pass(
             "commitments_and_rogue_key_guard",
             format!(
-                "distinct claim/refund secp256k1 commitments verified; aggregate P2TR key {}.. non-degenerate",
+                "distinct claim/refund secp256k1 commitments verified; BIP-327 MuSig2 P2TR internal key {}.. non-degenerate",
                 hex::encode(&agg_x_ok.unwrap()[..8])
             ),
         ));
@@ -1491,6 +1555,15 @@ pub fn verify_btc_usdt_arb_preflight(input: &BtcUsdtArbPreflightInput) -> Safety
         )
         .map_err(|e| e.to_string())?;
         btc_addr = desc.address.clone();
+        if let Some(ref exp) = input.expected_btc_p2tr_address {
+            if exp.trim() != desc.address {
+                return Err(format!(
+                    "presented BTC P2TR address '{}' != BIP-327 MuSig2 derived '{}'",
+                    exp.trim(),
+                    desc.address
+                ));
+            }
+        }
         let dest = Address::parse(input.btc_refund_dest_address.trim())
             .map_err(|e| format!("invalid BTC refund dest: {e}"))?;
         let expected_wire = taproot_to_wire_network(input.btc_network);
@@ -1519,7 +1592,7 @@ pub fn verify_btc_usdt_arb_preflight(input: &BtcUsdtArbPreflightInput) -> Safety
                 negated_t: false,
             },
             maker_refund_sk: None,
-            agg_internal_claim: true,
+            agg_internal_claim: false,
         };
         let tx = leg.refund_tx_template().map_err(|e| e.to_string())?;
         let sh = leg.refund_sighash().map_err(|e| e.to_string())?;

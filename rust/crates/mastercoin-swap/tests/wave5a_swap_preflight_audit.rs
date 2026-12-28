@@ -1,0 +1,331 @@
+//! Wave 5A adversarial regression tests closing SWAP-C1, SWAP-C2, SWAP-H2, and SWAP-M3
+//! on `mastercoin-swap` (`safety_receipt.rs` and `btc_evm_swap.rs`).
+
+use mastercoin_swap::adapter::evm_rpc::EvmSwapStage;
+use mastercoin_swap::btc_evm_swap::{
+    btc_locker_verify_and_presign_claim, derive_btc_evm_lock_bundle,
+    evm_depositor_partial_sign_claim, musig2_generate_nonce, musig2_key_agg, BtcEvmSwapTerms,
+};
+use mastercoin_swap::safety_receipt::{
+    verify_btc_msc_preflight, verify_btc_usdt_arb_preflight, BtcMscFundingOrder,
+    BtcMscPreflightInput, BtcUsdtArbPreflightInput, ObservedEvmEscrowState,
+    CANONICAL_ARBITRUM_ONE_USDT,
+};
+use mastercoin_swap::secp340::{agg_internal_xonly, mul_g_ct, Bip340AdaptorPreSig, Scalar};
+use mastercoin_swap::taproot_leg::{BitcoinTaprootLeg, TaprootLockDescriptor, TaprootNetwork};
+use mastercoin_tx::crypto::SecretKey;
+use mastercoin_wire::address::{Address, AddressKind, Network as WireNetwork};
+use mastercoin_wire::hash::{hash160, sha256};
+use mastercoin_wire::tx::OutPoint;
+
+fn tx_sk(label: &[u8]) -> SecretKey {
+    SecretKey::from_bytes(sha256(label), WireNetwork::Mainnet).expect("valid SecretKey")
+}
+
+#[test]
+fn swap_c1_preflight_enforces_bip327_musig2_and_rejects_unweighted_p_plus_t_address() {
+    let now = 1_800_000_000u64;
+    let t0 = now + 2_700;
+    let t1 = t0 + 72 * 600 + 93_600;
+    let bob_sk = Scalar::from_be_bytes_mod_n(&sha256(b"w5a-bob-sk"));
+    let alice_sk = Scalar::from_be_bytes_mod_n(&sha256(b"w5a-alice-sk"));
+    let refund_sk = Scalar::from_be_bytes_mod_n(&sha256(b"w5a-refund-sk"));
+    let t_pt = mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"w5a-t")));
+    let r_pt = mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"w5a-r")));
+    let bob_pk = mul_g_ct(bob_sk).to_compressed_bytes();
+    let alice_pk = mul_g_ct(alice_sk).to_compressed_bytes();
+    let refund_x = mul_g_ct(refund_sk).x_only_bytes();
+    let code_hash = sha256(b"w5a-immutable-escrow");
+    let refund_addr = Address {
+        network: WireNetwork::Mainnet,
+        kind: AddressKind::P2tr(refund_x),
+    }
+    .encode();
+
+    // Real BIP-327 MuSig2 Taproot address
+    let key_agg = musig2_key_agg(bob_pk, alice_pk).expect("musig2_key_agg");
+    let musig2_desc =
+        TaprootLockDescriptor::derive(TaprootNetwork::Mainnet, key_agg.agg_internal_xonly, refund_x, 72)
+            .expect("musig2 desc");
+
+    // Vulnerable unweighted (P_bob + T) Taproot address that pre-Wave-5A preflight accepted!
+    let bob_x: [u8; 32] = bob_pk[1..33].try_into().unwrap();
+    let legacy_agg = agg_internal_xonly(&bob_x, t_pt).expect("legacy agg");
+    let legacy_desc =
+        TaprootLockDescriptor::derive(TaprootNetwork::Mainnet, legacy_agg, refund_x, 72)
+            .expect("legacy desc");
+    assert_ne!(musig2_desc.address, legacy_desc.address);
+
+    let base = BtcUsdtArbPreflightInput {
+        btc_network: TaprootNetwork::Mainnet,
+        evm_chain_id: 42161,
+        escrow: [0xEE; 20],
+        evm_asset: CANONICAL_ARBITRUM_ONE_USDT,
+        allow_custom_erc20: false,
+        btc_amount_sats: 150_000,
+        btc_fee_sats: 1_200,
+        evm_amount_atomic: 150_000_000,
+        planned_erc20_approve_amount: 150_000_000,
+        csv_btc_blocks: 72,
+        evm_depositor: [0x11; 20],
+        evm_recipient: [0x22; 20],
+        btc_locker_pubkey: bob_pk,
+        evm_depositor_btc_pubkey: alice_pk,
+        btc_locker_refund_xonly: refund_x,
+        btc_refund_dest_address: refund_addr,
+        expected_btc_p2tr_address: Some(musig2_desc.address.clone()),
+        adaptor_point_t: t_pt,
+        evm_refund_point_r: r_pt,
+        now_unix: now,
+        t0_unix: t0,
+        t1_unix: t1,
+        escrow_nonce: 1,
+        expected_escrow_code_hash: Some(code_hash),
+        observed_evm_state: Some(ObservedEvmEscrowState::clean_immutable(
+            42161,
+            290_000_001,
+            now + 60,
+            EvmSwapStage::Ready,
+            code_hash,
+            true,
+        )),
+    };
+
+    // 1. Honest BIP-327 MuSig2 address -> SAFE_TO_SIGN
+    let ok = verify_btc_usdt_arb_preflight(&base);
+    assert!(
+        ok.verdict_safe_to_sign,
+        "honest BIP-327 MuSig2 input must pass:\n{}",
+        ok.render_human()
+    );
+
+    // 2. Presenting the legacy unweighted (P_bob + T) address -> REFUSE_TO_SIGN
+    let mut bad_legacy = base.clone();
+    bad_legacy.expected_btc_p2tr_address = Some(legacy_desc.address);
+    let r = verify_btc_usdt_arb_preflight(&bad_legacy);
+    assert!(!r.verdict_safe_to_sign);
+    assert!(r
+        .failed_checks()
+        .iter()
+        .any(|c| c.id == "btc_unilateral_csv_refund_verified"));
+
+    // 3. Single-party key collapse (P_bob == P_alice) -> REFUSE_TO_SIGN
+    let mut same_key = base;
+    same_key.evm_depositor_btc_pubkey = bob_pk;
+    let r = verify_btc_usdt_arb_preflight(&same_key);
+    assert!(!r.verdict_safe_to_sign);
+    assert!(r
+        .failed_checks()
+        .iter()
+        .any(|c| c.id == "commitments_and_rogue_key_guard"));
+}
+
+#[test]
+fn swap_c2_and_h2_btc_msc_preflight_requires_cross_leg_binding_and_subtracts_btc_confs() {
+    let maker_int = Scalar::from_be_bytes_mod_n(&sha256(b"w5a-msc-int"));
+    let maker_ref = Scalar::from_be_bytes_mod_n(&sha256(b"w5a-msc-ref"));
+    let t_sk = Scalar::from_be_bytes_mod_n(&sha256(b"w5a-msc-secret-t"));
+    let t_bytes = t_sk.to_be_bytes();
+    let taker_sk = tx_sk(b"w5a-omni-taker");
+    let maker_sk = tx_sk(b"w5a-omni-maker");
+
+    let base = BtcMscPreflightInput {
+        btc_network: TaprootNetwork::Mainnet,
+        omni_network: WireNetwork::Mainnet,
+        funding_order: BtcMscFundingOrder::BtcLocksFirst,
+        current_btc_height: 890_000,
+        btc_funding_confirmations: 0,
+        btc_amount_sats: 200_000,
+        btc_fee_sats: 1_500,
+        btc_csv_blocks: 96,
+        btc_maker_internal_xonly: mul_g_ct(maker_int).x_only_bytes(),
+        btc_maker_refund_xonly: mul_g_ct(maker_ref).x_only_bytes(),
+        adaptor_point_t: mul_g_ct(t_sk),
+        adaptor_htlc_preimage_witness: Some(t_bytes),
+        btc_refund_dest_address: Address {
+            network: WireNetwork::Mainnet,
+            kind: AddressKind::P2tr(mul_g_ct(maker_ref).x_only_bytes()),
+        }
+        .encode(),
+        expected_btc_p2tr_address: None,
+        omni_property_id: 1,
+        omni_property_amount: 100_000_000,
+        omni_funding_btc_sats: 10_000,
+        omni_fee_sats: 1_500,
+        omni_taker_pubkey: taker_sk.compressed_pubkey(),
+        omni_maker_pubkey: maker_sk.compressed_pubkey(),
+        omni_preimage_hash: sha256(&t_bytes),
+        omni_refund_locktime: 890_000 + 72, // btc_csv_remaining (96) >= 72 + 12 = 84
+        omni_claim_dest_address: Address {
+            network: WireNetwork::Mainnet,
+            kind: AddressKind::P2pkh(hash160(&taker_sk.compressed_pubkey())),
+        }
+        .encode(),
+        omni_refund_dest_address: Address {
+            network: WireNetwork::Mainnet,
+            kind: AddressKind::P2pkh(hash160(&maker_sk.compressed_pubkey())),
+        }
+        .encode(),
+        expected_omni_p2sh_address: None,
+    };
+
+    // 1. Honest bound + fresh BTC lock -> SAFE_TO_SIGN
+    let ok = verify_btc_msc_preflight(&base);
+    assert!(
+        ok.verdict_safe_to_sign,
+        "valid BtcLocksFirst input must pass:\n{}",
+        ok.render_human()
+    );
+
+    // 2. SWAP-C2: Missing adaptor<->HTLC binding witness -> REFUSE_TO_SIGN
+    let mut unbound = base.clone();
+    unbound.adaptor_htlc_preimage_witness = None;
+    let r = verify_btc_msc_preflight(&unbound);
+    assert!(!r.verdict_safe_to_sign);
+    assert!(r
+        .failed_checks()
+        .iter()
+        .any(|c| c.id == "cross_leg_secret_binding"));
+
+    // 3. SWAP-C2: Attacker picks different HTLC preimage x != t -> REFUSE_TO_SIGN
+    let mut mismatched = base.clone();
+    mismatched.omni_preimage_hash = sha256(b"attacker-different-preimage-x");
+    let r = verify_btc_msc_preflight(&mismatched);
+    assert!(!r.verdict_safe_to_sign);
+    assert!(r
+        .failed_checks()
+        .iter()
+        .any(|c| c.id == "cross_leg_secret_binding"));
+
+    // 4. SWAP-H2: BTC funding tx already has 20 confirmations, shrinking remaining CSV
+    //    from 96 to 76 (< 72 + 12 = 84) -> REFUSE_TO_SIGN
+    let mut stale_btc = base;
+    stale_btc.btc_funding_confirmations = 20;
+    let r = verify_btc_msc_preflight(&stale_btc);
+    assert!(!r.verdict_safe_to_sign);
+    assert!(r
+        .failed_checks()
+        .iter()
+        .any(|c| c.id == "timelock_ordering_safety_margin"));
+}
+
+#[test]
+fn swap_m3_musig2_partial_signers_reject_mismatched_adaptor_point_and_descriptor() {
+    let now = 1_800_000_000u64;
+    let t0 = now + 2_700;
+    let t1 = t0 + 72 * 600 + 93_600;
+    let bob_sk = Scalar::from_be_bytes_mod_n(&sha256(b"w5a-m3-bob"));
+    let alice_sk = Scalar::from_be_bytes_mod_n(&sha256(b"w5a-m3-alice"));
+    let refund_sk = Scalar::from_be_bytes_mod_n(&sha256(b"w5a-m3-refund"));
+    let t_pt = mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"w5a-m3-t")));
+    let wrong_t_pt = mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"w5a-m3-wrong-t")));
+    let r_pt = mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"w5a-m3-r")));
+
+    let terms = BtcEvmSwapTerms {
+        btc_network: TaprootNetwork::Mainnet,
+        evm_chain_id: 42161,
+        escrow: [0xEE; 20],
+        evm_asset: CANONICAL_ARBITRUM_ONE_USDT,
+        btc_amount_sats: 150_000,
+        evm_amount_atomic: 150_000_000,
+        csv_btc_blocks: 72,
+        evm_depositor: [0x11; 20],
+        evm_recipient: [0x22; 20],
+        btc_locker_internal_pubkey: mul_g_ct(bob_sk).to_compressed_bytes(),
+        btc_taker_claim_pubkey: mul_g_ct(alice_sk).to_compressed_bytes(),
+        btc_locker_refund_xonly: mul_g_ct(refund_sk).x_only_bytes(),
+        t0_unix: t0,
+        t1_unix: t1,
+        quote_nonce: sha256(b"w5a-m3-nonce"),
+    };
+    let bundle = derive_btc_evm_lock_bundle(&terms, t_pt, r_pt, now).expect("bundle");
+    let claim_spk = Address {
+        network: WireNetwork::Mainnet,
+        kind: AddressKind::P2tr(mul_g_ct(alice_sk).x_only_bytes()),
+    }
+    .script_pubkey();
+    let refund_spk = Address {
+        network: WireNetwork::Mainnet,
+        kind: AddressKind::P2tr(mul_g_ct(refund_sk).x_only_bytes()),
+    }
+    .script_pubkey();
+    let leg = BitcoinTaprootLeg {
+        descriptor: bundle.taproot_descriptor.clone(),
+        funding_outpoint: OutPoint {
+            txid: sha256(b"w5a-m3-outpoint"),
+            vout: 0,
+        },
+        funding_amount_sats: terms.btc_amount_sats,
+        funding_confirmations: 6,
+        min_confs: 6,
+        claim_dest_script_pubkey: claim_spk,
+        refund_dest_script_pubkey: refund_spk,
+        fee_sats: 1_000,
+        adaptor_point: t_pt,
+        adaptor_presig: Bip340AdaptorPreSig {
+            r_compressed: [0x02; 33],
+            s_hat: [0u8; 32],
+            negated_t: false,
+        },
+        maker_refund_sk: None,
+        agg_internal_claim: false,
+    };
+    let msg = leg.claim_sighash().expect("sighash");
+    let alice_nonce = musig2_generate_nonce(
+        alice_sk,
+        &bundle.taproot_descriptor.output_xonly,
+        &msg,
+        t_pt,
+        &sha256(b"alice-n1"),
+    )
+    .expect("alice nonce");
+    let bob_nonce = musig2_generate_nonce(
+        bob_sk,
+        &bundle.taproot_descriptor.output_xonly,
+        &msg,
+        t_pt,
+        &sha256(b"bob-n1"),
+    )
+    .expect("bob nonce");
+
+    // 1. Mismatched adaptor_point_t rejected by Alice's partial signer
+    let err = evm_depositor_partial_sign_claim(
+        alice_sk,
+        &bundle,
+        &leg,
+        wrong_t_pt,
+        alice_nonce,
+        bob_nonce.public,
+    )
+    .expect_err("wrong adaptor_point_t must fail");
+    assert!(err.to_string().contains("adaptor_point_t"));
+
+    // 2. Mismatched leg.descriptor rejected by Bob's presigner
+    let mut wrong_leg = leg.clone();
+    wrong_leg.descriptor = TaprootLockDescriptor::derive(
+        TaprootNetwork::Mainnet,
+        bundle.musig2_key_agg.agg_internal_xonly,
+        mul_g_ct(refund_sk).x_only_bytes(),
+        144, // altered CSV!
+    )
+    .expect("wrong desc");
+    let err = btc_locker_verify_and_presign_claim(
+        bob_sk,
+        &bundle,
+        &wrong_leg,
+        t_pt,
+        bob_nonce,
+        musig2_generate_nonce(
+            alice_sk,
+            &bundle.taproot_descriptor.output_xonly,
+            &msg,
+            t_pt,
+            &sha256(b"alice-n2"),
+        )
+        .unwrap()
+        .public,
+        Scalar::ONE,
+    )
+    .expect_err("wrong leg.descriptor must fail");
+    assert!(err.to_string().contains("leg.descriptor"));
+}

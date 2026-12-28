@@ -208,18 +208,28 @@ fn run_btc_msc(args: &[String]) -> Result<SafetyReceipt, String> {
     let omni_claim_dest_address = req_flag(args, "--omni-claim-dest")?;
     let omni_refund_dest_address = req_flag(args, "--omni-refund-dest")?;
     let expected_omni_p2sh_address = flag_value(args, "--expected-omni-p2sh");
+    let btc_funding_confirmations: u32 = flag_value(args, "--btc-funding-confirmations")
+        .unwrap_or_else(|| "0".to_string())
+        .parse()
+        .map_err(|_| "invalid --btc-funding-confirmations")?;
+    let adaptor_htlc_preimage_witness = match flag_value(args, "--adaptor-htlc-witness") {
+        Some(h) => Some(parse_hex_fixed::<32>(&h, "--adaptor-htlc-witness")?),
+        None => None,
+    };
 
     Ok(verify_btc_msc_preflight(&BtcMscPreflightInput {
         btc_network,
         omni_network,
         funding_order,
         current_btc_height,
+        btc_funding_confirmations,
         btc_amount_sats,
         btc_fee_sats,
         btc_csv_blocks,
         btc_maker_internal_xonly,
         btc_maker_refund_xonly,
         adaptor_point_t,
+        adaptor_htlc_preimage_witness,
         btc_refund_dest_address,
         expected_btc_p2tr_address,
         omni_property_id,
@@ -272,11 +282,16 @@ fn run_btc_usdt_arb(args: &[String]) -> Result<SafetyReceipt, String> {
         parse_eth_address(&req_flag(args, "--depositor")?).map_err(|e| e.to_string())?;
     let evm_recipient =
         parse_eth_address(&req_flag(args, "--recipient")?).map_err(|e| e.to_string())?;
-    let btc_locker_internal_xonly =
-        parse_hex_fixed::<32>(&req_flag(args, "--btc-internal-xonly")?, "--btc-internal-xonly")?;
+    let btc_locker_pubkey =
+        parse_hex_fixed::<33>(&req_flag(args, "--btc-locker-pubkey")?, "--btc-locker-pubkey")?;
+    let evm_depositor_btc_pubkey = parse_hex_fixed::<33>(
+        &req_flag(args, "--evm-depositor-btc-pubkey")?,
+        "--evm-depositor-btc-pubkey",
+    )?;
     let btc_locker_refund_xonly =
         parse_hex_fixed::<32>(&req_flag(args, "--btc-refund-xonly")?, "--btc-refund-xonly")?;
     let btc_refund_dest_address = req_flag(args, "--btc-refund-dest")?;
+    let expected_btc_p2tr_address = flag_value(args, "--expected-btc-p2tr");
     let adaptor_point_t = parse_compressed_point(&req_flag(args, "--adaptor-point")?, "--adaptor-point")?;
     let evm_refund_point_r =
         parse_compressed_point(&req_flag(args, "--evm-refund-point")?, "--evm-refund-point")?;
@@ -374,9 +389,11 @@ fn run_btc_usdt_arb(args: &[String]) -> Result<SafetyReceipt, String> {
         csv_btc_blocks,
         evm_depositor,
         evm_recipient,
-        btc_locker_internal_xonly,
+        btc_locker_pubkey,
+        evm_depositor_btc_pubkey,
         btc_locker_refund_xonly,
         btc_refund_dest_address,
+        expected_btc_p2tr_address,
         adaptor_point_t,
         evm_refund_point_r,
         now_unix,

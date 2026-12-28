@@ -693,9 +693,6 @@ pub fn run_btc_evm_mandatory_preflight(
     let expected_code_hash = evm_adapter
         .expected_escrow_code_hash
         .or_else(|| (!evm_adapter.chain.mainnet).then_some(obs.escrow_runtime_code_hash));
-    let mut bob_internal_x = [0u8; 32];
-    bob_internal_x.copy_from_slice(&bundle.musig2_key_agg.bob_pubkey[1..33]);
-
     let receipt = verify_btc_usdt_arb_preflight(&BtcUsdtArbPreflightInput {
         btc_network: bundle.taproot_descriptor.network,
         evm_chain_id: bundle.evm_params.chain_id,
@@ -709,9 +706,11 @@ pub fn run_btc_evm_mandatory_preflight(
         csv_btc_blocks: bundle.taproot_descriptor.refund_blocks,
         evm_depositor: bundle.evm_params.depositor,
         evm_recipient: bundle.evm_params.recipient,
-        btc_locker_internal_xonly: bob_internal_x,
+        btc_locker_pubkey: bundle.musig2_key_agg.bob_pubkey,
+        evm_depositor_btc_pubkey: bundle.musig2_key_agg.alice_pubkey,
         btc_locker_refund_xonly: bundle.taproot_descriptor.maker_refund_xonly,
         btc_refund_dest_address,
+        expected_btc_p2tr_address: Some(bundle.taproot_descriptor.address.clone()),
         adaptor_point_t,
         evm_refund_point_r,
         now_unix,
@@ -816,6 +815,16 @@ pub fn evm_depositor_partial_sign_claim(
             "BTC <-> EVM MuSig2 Taproot claim MUST set agg_internal_claim = false (separate P_alice and T)".into(),
         ));
     }
+    if adaptor_point_t.to_compressed_bytes() != bundle.adaptor_point_compressed {
+        return Err(SwapError::InvalidProof(
+            "adaptor_point_t does not match bundle.adaptor_point_compressed".into(),
+        ));
+    }
+    if leg.descriptor != bundle.taproot_descriptor {
+        return Err(SwapError::InvalidProof(
+            "leg.descriptor does not match bundle.taproot_descriptor".into(),
+        ));
+    }
     if mul_g_ct(alice_claim_sk).to_compressed_bytes() != bundle.musig2_key_agg.alice_pubkey {
         return Err(SwapError::InvalidProof(
             "alice_claim_sk does not match bundle.musig2_key_agg.alice_pubkey".into(),
@@ -863,6 +872,16 @@ pub fn btc_locker_verify_and_presign_claim(
     if leg.agg_internal_claim {
         return Err(SwapError::InvalidState(
             "BTC <-> EVM MuSig2 Taproot claim MUST set agg_internal_claim = false".into(),
+        ));
+    }
+    if adaptor_point_t.to_compressed_bytes() != bundle.adaptor_point_compressed {
+        return Err(SwapError::InvalidProof(
+            "adaptor_point_t does not match bundle.adaptor_point_compressed".into(),
+        ));
+    }
+    if leg.descriptor != bundle.taproot_descriptor {
+        return Err(SwapError::InvalidProof(
+            "leg.descriptor does not match bundle.taproot_descriptor".into(),
         ));
     }
     if mul_g_ct(bob_internal_sk).to_compressed_bytes() != bundle.musig2_key_agg.bob_pubkey {
