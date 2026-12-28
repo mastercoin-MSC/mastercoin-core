@@ -3,7 +3,10 @@
 // SECURITY: Never reads, decrypts, or transmits raw wallet seeds or MCW1 vault bytes to pages.
 
 import { MastercoinWasm } from "./wasm_client.js";
-import { validateFreebayCheckout } from "./uri_parser.js";
+import { computeCheckoutDigest, validateFreebayCheckout } from "./uri_parser.js";
+import { isValidOrigin, toPlainObject, toSafeOriginMap } from "./origin_utils.js";
+
+export { isValidOrigin };
 
 export const ALLOWED_DAPP_METHODS = new Set([
   "mastercoin_connect",
@@ -42,49 +45,45 @@ async function getStore(key, fallback) {
   return val && typeof val === "object" && !Array.isArray(val) ? val : fallback;
 }
 
-function toSafeMap(obj) {
-  const out = Object.create(null);
-  if (obj && typeof obj === "object" && !Array.isArray(obj)) {
-    for (const k of Object.keys(obj)) {
-      if (isValidOrigin(k)) {
-        out[k] = obj[k];
-      }
+function generateRequestId() {
+  const buf = new Uint8Array(16);
+  crypto.getRandomValues(buf);
+  return bytesToHex(buf);
+}
+
+export async function updateBadge(deps = {}) {
+  const loadStore = deps.getStore || getStore;
+  const actionApi = deps.action || (typeof chrome !== "undefined" ? chrome.action : null);
+  if (!actionApi) return 0;
+  const now = deps.now ? deps.now() : Date.now();
+  const nowUnix = Math.floor(now / 1000);
+  const pendingConnect = toSafeOriginMap(await loadStore(STORAGE_PENDING, {}));
+  const pendingCheckout = toSafeOriginMap(await loadStore(STORAGE_PENDING_CHECKOUT, {}));
+  let count = 0;
+  for (const key of Object.keys(pendingConnect)) {
+    const req = pendingConnect[key];
+    if (req && typeof req.requestedAt === "number" && now >= req.requestedAt && now - req.requestedAt <= PENDING_TTL_MS) {
+      count += 1;
     }
   }
-  return out;
-}
-
-function toPlainObject(map) {
-  const out = {};
-  for (const k of Object.keys(map)) {
-    out[k] = map[k];
+  for (const key of Object.keys(pendingCheckout)) {
+    const req = pendingCheckout[key];
+    const linkNotExpired = !req?.checkout || typeof req.checkout.exp !== "number" || nowUnix <= req.checkout.exp;
+    if (
+      req &&
+      typeof req.requestedAt === "number" &&
+      now >= req.requestedAt &&
+      now - req.requestedAt <= PENDING_TTL_MS &&
+      linkNotExpired
+    ) {
+      count += 1;
+    }
   }
-  return out;
-}
-
-async function updateBadge() {
-  const pending = toSafeMap(await getStore(STORAGE_PENDING, {}));
-  const count = Object.keys(pending).length;
-  await chrome.action.setBadgeText({ text: count > 0 ? String(count) : "" });
+  await actionApi.setBadgeText({ text: count > 0 ? String(count) : "" });
   if (count > 0) {
-    await chrome.action.setBadgeBackgroundColor({ color: "#016fa2" });
+    await actionApi.setBadgeBackgroundColor({ color: "#016fa2" });
   }
-}
-
-export function isValidOrigin(origin) {
-  if (typeof origin !== "string" || origin.length === 0 || origin.length > 256) return false;
-  try {
-    const u = new URL(origin);
-    if (u.username || u.password) return false;
-    if (u.origin !== origin) return false;
-    if (u.protocol === "https:") return true;
-    if (u.protocol === "http:" && (u.hostname === "localhost" || u.hostname === "127.0.0.1")) {
-      return true;
-    }
-    return false;
-  } catch {
-    return false;
-  }
+  return count;
 }
 
 /**
@@ -190,7 +189,7 @@ export async function handleDappRequest(origin, method, params, deps = {}) {
   const loadWasm = deps.getWasm || getWasm;
   const now = deps.now ? deps.now() : Date.now();
 
-  const approved = toSafeMap(await loadStore(STORAGE_APPROVED, {}));
+  const approved = toSafeOriginMap(await loadStore(STORAGE_APPROVED, {}));
 
   if (method === "mastercoin_disconnect") {
     if (Object.hasOwn(approved, origin)) {
@@ -216,7 +215,7 @@ export async function handleDappRequest(origin, method, params, deps = {}) {
     if (grant && typeof grant.address === "string" && grant.address) {
       return { ok: true, result: { connected: true, address: grant.address, origin } };
     }
-    const pending = toSafeMap(await loadStore(STORAGE_PENDING, {}));
+    const pending = toSafeOriginMap(await loadStore(STORAGE_PENDING, {}));
     // Prune expired pending requests so stale origins cannot occupy queue capacity.
     for (const key of Object.keys(pending)) {
       const req = pending[key];
@@ -266,33 +265,62 @@ export async function handleDappRequest(origin, method, params, deps = {}) {
   }
 
   if (method === "mastercoin_requestFreebayCheckout") {
-    // Strict origin + schema validation, then USER-APPROVAL GATING ONLY:
-    // this handler never signs, broadcasts, or completes a checkout. It
-    // queues a pending checkout keyed by the resolved sender origin; only an
-    // explicit confirmation in the extension popup can approve it.
+    // Strict origin + cryptographic schema validation, then USER-APPROVAL GATING ONLY:
+    // this handler never signs, broadcasts, or completes a checkout. It queues a
+    // pending checkout bound to a unique CSPRNG request_id + SHA-256 checkout_digest
+    // keyed by the resolved sender origin, and refuses silent overwrites of any
+    // active unexpired pending checkout for the same origin (TOCTOU protection).
     const rawCheckout =
       params && typeof params === "object" && "checkout" in params ? params.checkout : params;
-    const validated = validateFreebayCheckout(rawCheckout);
+    const nowUnix = Math.floor(now / 1000);
+    const validated = validateFreebayCheckout(rawCheckout, { nowUnix });
     if (!validated.ok) {
       return { ok: false, error: `Invalid Freebay checkout: ${validated.error}` };
     }
-    const pendingCheckouts = toSafeMap(await loadStore(STORAGE_PENDING_CHECKOUT, {}));
+    const pendingCheckouts = toSafeOriginMap(await loadStore(STORAGE_PENDING_CHECKOUT, {}));
+    let prunedAny = false;
     for (const key of Object.keys(pendingCheckouts)) {
       const req = pendingCheckouts[key];
-      if (!req || typeof req.requestedAt !== "number" || now - req.requestedAt > PENDING_TTL_MS) {
+      const expiredTtl =
+        !req ||
+        typeof req.requestedAt !== "number" ||
+        !Number.isFinite(req.requestedAt) ||
+        now < req.requestedAt ||
+        now - req.requestedAt > PENDING_TTL_MS;
+      const expiredLink =
+        req && req.checkout && typeof req.checkout.exp === "number" && nowUnix > req.checkout.exp;
+      if (expiredTtl || expiredLink) {
         delete pendingCheckouts[key];
+        prunedAny = true;
       }
     }
-    if (
-      !Object.hasOwn(pendingCheckouts, origin) &&
-      Object.keys(pendingCheckouts).length >= MAX_PENDING_REQUESTS
-    ) {
+    if (Object.hasOwn(pendingCheckouts, origin)) {
+      if (prunedAny) {
+        await saveStore({ [STORAGE_PENDING_CHECKOUT]: toPlainObject(pendingCheckouts) });
+        await refreshBadge();
+      }
+      return {
+        ok: false,
+        error:
+          "An active pending Freebay checkout already exists for this origin — approve or reject it in the Mastercoin popup first.",
+      };
+    }
+    if (Object.keys(pendingCheckouts).length >= MAX_PENDING_REQUESTS) {
       return {
         ok: false,
         error: "Too many pending Freebay checkouts — review pending checkouts in the Mastercoin popup.",
       };
     }
-    pendingCheckouts[origin] = { origin, requestedAt: now, checkout: validated.value };
+    const nextRequestId = deps.generateRequestId || generateRequestId;
+    const requestId = nextRequestId();
+    const checkoutDigest = computeCheckoutDigest(validated.value);
+    pendingCheckouts[origin] = {
+      origin,
+      request_id: requestId,
+      checkout_digest: checkoutDigest,
+      requestedAt: now,
+      checkout: validated.value,
+    };
     await saveStore({ [STORAGE_PENDING_CHECKOUT]: toPlainObject(pendingCheckouts) });
     await refreshBadge();
     return {
@@ -443,7 +471,13 @@ export function verifyL1AnchorHex(rawHex) {
   return { ok: false, error: "Unrecognized or malformed Bitcoin L1 anchor payload (expected MCPP1 76B, MCPR1 72B, or DCAN 65B)" };
 }
 
-if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage) {
+// Register MV3 service-worker listeners only outside window/popup contexts.
+if (
+  typeof window === "undefined" &&
+  typeof chrome !== "undefined" &&
+  chrome.runtime &&
+  chrome.runtime.onMessage
+) {
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (!message || message.type !== "dapp_request") return false;
     const senderOrigin = resolveSenderOrigin(sender, chrome.runtime.id);
@@ -457,9 +491,11 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage)
     return true;
   });
 
-  chrome.storage.onChanged.addListener((changes, area) => {
-    if (area === "local" && changes[STORAGE_PENDING]) {
-      updateBadge().catch(() => {});
-    }
-  });
+  if (chrome.storage && chrome.storage.onChanged) {
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area === "local" && (changes[STORAGE_PENDING] || changes[STORAGE_PENDING_CHECKOUT])) {
+        updateBadge().catch(() => {});
+      }
+    });
+  }
 }
