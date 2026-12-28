@@ -365,11 +365,16 @@ fn check_statement_batch(statements: &[PrivateTransferStatement]) -> Result<(), 
     if statements.is_empty() || statements.len() > MAX_RECURSIVE_AGG_BATCH {
         return Err(LedgerError::InvalidPrivateStatement);
     }
+    let mut seen_roots: HashSet<[u8; 32]> = HashSet::with_capacity(mastercoin_ledger_core::MAX_BATCH_ROOTS);
     let mut seen_nfs: HashSet<[u8; 32]> = HashSet::with_capacity(statements.len() * 2);
     let mut seen_cms: HashSet<[u8; 32]> = HashSet::with_capacity(statements.len() * 2);
     for stmt in statements {
         validate_statement_shape(stmt)?;
         StarkDigest::from_bytes(&stmt.merkle_root)?;
+        seen_roots.insert(stmt.merkle_root);
+        if seen_roots.len() > mastercoin_ledger_core::MAX_BATCH_ROOTS {
+            return Err(LedgerError::InvalidPrivateStatement);
+        }
         for nf in &stmt.nullifiers {
             StarkDigest::from_bytes(nf)?;
             if !seen_nfs.insert(*nf) {
@@ -1131,3 +1136,55 @@ pub fn verify_recursive_inner_batch(
     verify_outer(|| verify_poseidon2_merkle_batch(network, &merkle_claims, &proof.merkle_proof))?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::params::{BATCH_FRI_BATCH_POW_BITS, FRI_BATCH_POW_BITS};
+
+    fn dummy_statement(idx: u32) -> PrivateTransferStatement {
+        let make_digest = |tag: u8, id: u32| -> [u8; 32] {
+            let mut b = [0u8; 32];
+            // Keep MSB of each 4-byte LE BabyBear limb strictly < 0x78 so every limb < p.
+            b[0] = (id as u8).wrapping_add(1);
+            b[1] = ((id >> 8) as u8).wrapping_add(1);
+            b[4] = tag;
+            b
+        };
+        PrivateTransferStatement {
+            asset: 1,
+            mode: mastercoin_ledger_core::PrivateDeltaMode::Transfer,
+            delta_amount: 0,
+            bound_account: None,
+            merkle_root: make_digest(1, idx),
+            nullifiers: [make_digest(2, idx), make_digest(3, idx)],
+            new_commitments: [make_digest(4, idx), make_digest(5, idx)],
+        }
+    }
+
+    #[test]
+    fn fri_batch_pow_bits_nonzero_in_params() {
+        assert_eq!(BATCH_FRI_BATCH_POW_BITS, 16);
+        assert_eq!(FRI_BATCH_POW_BITS, 16);
+    }
+
+    #[test]
+    fn check_statement_batch_enforces_max_batch_roots_cap() {
+        let max_roots = mastercoin_ledger_core::MAX_BATCH_ROOTS;
+        let ok_batch: Vec<PrivateTransferStatement> =
+            (0..max_roots as u32).map(dummy_statement).collect();
+        assert!(
+            check_statement_batch(&ok_batch).is_ok(),
+            "batch with exactly MAX_BATCH_ROOTS distinct roots should pass"
+        );
+
+        let too_many_roots: Vec<PrivateTransferStatement> =
+            (0..=(max_roots as u32)).map(dummy_statement).collect();
+        assert_eq!(
+            check_statement_batch(&too_many_roots),
+            Err(LedgerError::InvalidPrivateStatement),
+            "batch exceeding MAX_BATCH_ROOTS distinct roots must fail closed"
+        );
+    }
+}
+
