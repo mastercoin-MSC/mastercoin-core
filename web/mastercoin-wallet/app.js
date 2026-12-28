@@ -1,5 +1,16 @@
 // Mastercoin Standalone Web Wallet — Zero-dep Browser WASM + IndexedDB MCW1 PWA
 
+// A wallet must never run over plaintext HTTP (WebCrypto is unavailable
+// there and the page/WASM can be tampered with in transit): redirect to
+// HTTPS immediately, except on loopback where local development is safe.
+if (
+  typeof location !== "undefined" &&
+  location.protocol === "http:" &&
+  !["localhost", "127.0.0.1", "[::1]"].includes(location.hostname)
+) {
+  location.replace("https:" + location.href.slice("http:".length));
+}
+
 const DB_NAME = "mastercoin_web_vault_v1";
 const STORE_NAME = "vault";
 const MCW_KEY = "mcw_base64";
@@ -146,10 +157,10 @@ class MastercoinWasm {
       if (!parsed.ok) throw new Error(parsed.error || "WASM call failed");
       return parsed;
     } finally {
-      const memNow = new Uint8Array(this.e.memory.buffer);
-      if (ptr < memNow.length && end <= memNow.length && end > ptr) {
-        memNow.fill(0, ptr, end);
-      }
+      // Do NOT zero the buffer here: `wasm_free_string` reconstructs the
+      // allocation from its registry-recorded length and zeroizes it in
+      // Rust. Zeroing from JS first used to shrink the strlen the free
+      // path relied on to 0 and panic the allocator (unreachable abort).
       this.e.wasm_free_string(ptr);
     }
   }
@@ -222,6 +233,76 @@ const $ = (id) => document.getElementById(id);
 let wasm = null;
 let session = null;
 let nextSubIdx = 1;
+
+// Service-worker update safety (see boot()): activating a new worker
+// reloads the page, and pagehide scrubs the DOM and locks the vault, so
+// an update must never be applied over an unlocked session or over the
+// shown-once 24-word backup phrase, and never on a first visit (where
+// controllerchange only means the very first worker took control).
+export function swUpdateDecision({
+  hadController,
+  sessionActive,
+  backupVisible,
+  alreadyReloading = false,
+} = {}) {
+  if (alreadyReloading || !hadController) return "ignore";
+  if (sessionActive || backupVisible) return "defer";
+  return "apply";
+}
+
+let pendingUpdateWorker = null; // installed worker awaiting activation
+let pendingUpdateReload = false; // new worker already controls; reload deferred
+let swReloading = false;
+let swHadController = false;
+
+function backupPhraseVisible() {
+  if (typeof document === "undefined") return false;
+  const box = document.getElementById("backup-box");
+  return !!(box && !box.classList.contains("hidden"));
+}
+
+function currentSwDecision() {
+  return swUpdateDecision({
+    hadController: swHadController,
+    sessionActive: session !== null,
+    backupVisible: backupPhraseVisible(),
+    alreadyReloading: swReloading,
+  });
+}
+
+// Applies a deferred update once it is safe. Called when a waiting
+// worker appears and again after the user locks, dismisses the backup
+// phrase, or wipes the vault.
+function maybeApplyPendingSwUpdate() {
+  if (!pendingUpdateWorker && !pendingUpdateReload) return;
+  const decision = currentSwDecision();
+  if (decision === "ignore") {
+    pendingUpdateWorker = null;
+    pendingUpdateReload = false;
+    return;
+  }
+  if (decision === "defer") {
+    showBanner(
+      "A wallet update is ready. It will apply when you lock the vault, so your session and recovery phrase are not disturbed."
+    );
+    return;
+  }
+  if (pendingUpdateReload) {
+    swReloading = true;
+    location.reload();
+    return;
+  }
+  const worker = pendingUpdateWorker;
+  pendingUpdateWorker = null;
+  worker.postMessage({ type: "SKIP_WAITING" });
+  // The controllerchange handler in boot() performs the reload.
+}
+
+function noteWaitingSwUpdate(worker) {
+  if (!worker) return;
+  pendingUpdateWorker = worker;
+  maybeApplyPendingSwUpdate();
+}
 
 function showBanner(msg, isErr = false) {
   const b = $("banner");
@@ -502,7 +583,65 @@ function wireOfflineAnchorVerifier() {
 async function boot() {
   wireOfflineAnchorVerifier();
   if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("./sw.js").catch(() => {});
+    // PWA auto-update, session-safe: check for a fresh service worker on
+    // load, hourly, and whenever the tab becomes visible again — but a
+    // new worker is only ever *activated* (SKIP_WAITING) and the page
+    // only ever *reloaded* when swUpdateDecision says "apply": not on a
+    // first visit, and never while the vault is unlocked or the
+    // shown-once backup phrase is on screen. While it is unsafe the
+    // update stays pending and is applied by the lock/dismiss/wipe
+    // handlers via maybeApplyPendingSwUpdate(). The periodic
+    // reg.update() calls themselves only download a waiting worker, so
+    // they are always safe.
+    const hadController = Boolean(navigator.serviceWorker.controller);
+    swHadController = hadController;
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      const decision = swUpdateDecision({
+        hadController,
+        sessionActive: session !== null,
+        backupVisible: backupPhraseVisible(),
+        alreadyReloading: swReloading,
+      });
+      if (decision === "ignore") return;
+      if (decision === "defer") {
+        // Another tab activated the update; do not wipe this session.
+        pendingUpdateReload = true;
+        showBanner(
+          "A wallet update is ready. It will apply when you lock the vault, so your session and recovery phrase are not disturbed."
+        );
+        return;
+      }
+      swReloading = true;
+      location.reload();
+    });
+    navigator.serviceWorker
+      .register("./sw.js", { updateViaCache: "none" })
+      .then((reg) => {
+        if (reg.waiting) noteWaitingSwUpdate(reg.waiting);
+        reg.addEventListener("updatefound", () => {
+          const installing = reg.installing;
+          if (!installing) return;
+          installing.addEventListener("statechange", () => {
+            if (installing.state === "installed") {
+              noteWaitingSwUpdate(reg.waiting || installing);
+            }
+          });
+        });
+        reg.update().catch(() => {});
+        setInterval(() => reg.update().catch(() => {}), 60 * 60 * 1000);
+        document.addEventListener("visibilitychange", () => {
+          if (document.visibilityState === "visible") reg.update().catch(() => {});
+        });
+      })
+      .catch(() => {});
+  }
+  if (!window.isSecureContext || !crypto.subtle) {
+    $("wasm-status").textContent = "HTTPS Required";
+    showBanner(
+      "This wallet requires HTTPS: open https://wallet.mastercoin.org/ (WebCrypto is unavailable on insecure origins).",
+      true
+    );
+    return;
   }
   try {
     wasm = await MastercoinWasm.load("./mastercoin_wasm.wasm");
@@ -510,7 +649,7 @@ async function boot() {
     $("wasm-status").textContent = `WASM v${v.abi_version} Ready (${v.crate_version})`;
   } catch (e) {
     $("wasm-status").textContent = "WASM Load Error";
-    showBanner(`Run ./build.sh first to compile mastercoin_wasm.wasm (${e.message})`, true);
+    showBanner(`Failed to load the wallet WASM module (${e.message}). Reload to retry; if this persists, the deployment is broken — do not use a cached or third-party copy.`, true);
     return;
   }
 
@@ -580,6 +719,7 @@ async function boot() {
     // Acknowledging the backup must erase the plaintext mnemonic /
     // recovery code from the DOM and from the session object alike.
     scrubSessionSecrets();
+    maybeApplyPendingSwUpdate();
   });
 
   $("btn-lock").addEventListener("click", () => {
@@ -588,6 +728,7 @@ async function boot() {
     $("view-locked").classList.remove("hidden");
     $("tab-unlock").click();
     showBanner("Vault locked & WASM key memory zeroized.");
+    maybeApplyPendingSwUpdate();
   });
 
   window.addEventListener("pagehide", () => {
@@ -659,6 +800,7 @@ async function boot() {
     $("view-unlocked").classList.add("hidden");
     $("view-locked").classList.remove("hidden");
     showBanner("Local browser MCW1 vault wiped.");
+    maybeApplyPendingSwUpdate();
   });
 }
 

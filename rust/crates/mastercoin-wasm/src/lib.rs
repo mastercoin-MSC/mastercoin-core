@@ -14,7 +14,7 @@
 //!   syscall is ever invoked inside the browser WASM sandbox.
 
 use std::collections::BTreeMap;
-use std::ffi::{CStr, CString};
+use std::ffi::CStr;
 use std::os::raw::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Mutex, OnceLock};
@@ -94,13 +94,13 @@ impl Drop for SensitiveString {
 // (which is heap corruption), and that bound `read_c_str` scans for buffers
 // the host really allocated with `wasm_alloc`.
 static ALLOCATIONS: OnceLock<Mutex<BTreeMap<usize, usize>>> = OnceLock::new();
-static RETURNED_STRINGS: OnceLock<Mutex<BTreeMap<usize, ()>>> = OnceLock::new();
+static RETURNED_STRINGS: OnceLock<Mutex<BTreeMap<usize, (usize, usize)>>> = OnceLock::new();
 
 fn allocations() -> &'static Mutex<BTreeMap<usize, usize>> {
     ALLOCATIONS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-fn returned_strings() -> &'static Mutex<BTreeMap<usize, ()>> {
+fn returned_strings() -> &'static Mutex<BTreeMap<usize, (usize, usize)>> {
     RETURNED_STRINGS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
@@ -125,20 +125,29 @@ fn err_json(msg: &str) -> String {
 }
 
 fn to_c_string(mut s: String) -> *mut c_char {
-    // Copy into the `CString` first, then volatile-wipe the source buffer:
-    // wallet results can carry a mnemonic/recovery code and a plain drop
-    // would leave that copy in freed heap memory.
-    let ptr = match CString::new(s.as_str()) {
-        Ok(cs) => cs.into_raw(),
-        Err(_) => CString::new(r#"{"ok":false,"error":"internal CString error"}"#)
-            .unwrap()
-            .into_raw(),
-    };
+    // Wallet results can carry a mnemonic/recovery code, so the source
+    // buffer is volatile-wiped once its bytes are copied out.
+    if s.as_bytes().contains(&0) {
+        s = r#"{"ok":false,"error":"internal CString error"}"#.to_string();
+    }
+    let mut bytes = Vec::with_capacity(s.len() + 1);
+    bytes.extend_from_slice(s.as_bytes());
+    bytes.push(0);
     wipe_string(&mut s);
+    // Record the exact (length, capacity) of the leaked allocation so
+    // `wasm_free_string` can reconstruct it WITHOUT calling strlen on the
+    // buffer: a host that zeroes the string before freeing it (the old
+    // web wallet `_readAndFree` did exactly that) must not change the
+    // deallocation size -- strlen on a zeroed buffer returns 0 and the
+    // allocator aborts on the size mismatch.
+    let len = bytes.len();
+    let cap = bytes.capacity();
+    let ptr = bytes.as_mut_ptr() as *mut c_char;
+    std::mem::forget(bytes);
     returned_strings()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(ptr as usize, ());
+        .insert(ptr as usize, (len, cap));
     ptr
 }
 
@@ -916,18 +925,21 @@ pub extern "C" fn wasm_free_string(ptr: *mut c_char) {
     }
     // Only free strings this module handed out, and only once: a foreign or
     // already-freed pointer is refused instead of being double-freed.
-    let registered = returned_strings()
+    let alloc = returned_strings()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .remove(&(ptr as usize))
-        .is_some();
-    if !registered {
+        .remove(&(ptr as usize));
+    let Some((len, cap)) = alloc else {
         return;
-    }
-    // SAFETY: `ptr` came from `to_c_string`'s `CString::into_raw` (checked
-    // above) and has been removed from the registry, so this is its only free.
-    let mut bytes = unsafe { CString::from_raw(ptr) }.into_bytes_with_nul();
+    };
+    // SAFETY: `ptr` came from `to_c_string`'s leaked `Vec<u8>` with exactly
+    // this (len, cap) (checked above) and has been removed from the
+    // registry, so this is its only free. The reconstruction never reads
+    // the buffer contents, so a host that already zeroed the string cannot
+    // corrupt the deallocation size.
+    let mut bytes = unsafe { Vec::from_raw_parts(ptr as *mut u8, len, cap) };
     zeroize_bytes(&mut bytes);
+    drop(bytes);
 }
 
 #[no_mangle]
@@ -978,6 +990,7 @@ pub extern "C" fn wasm_estimate_send(params_json: *const c_char) -> *mut c_char 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::CString;
 
     fn take(ptr: *mut c_char) -> String {
         assert!(!ptr.is_null());
@@ -1216,6 +1229,24 @@ mod tests {
         let text = take(str_ptr);
         assert!(text.contains("\"ok\":true"), "text: {text}");
         wasm_free_string(str_ptr);
+    }
+
+    #[test]
+    fn free_string_survives_host_zeroing_buffer_first() {
+        // Regression for the live wallet.mastercoin.org panic: the old JS
+        // `_readAndFree` zeroed the returned string in linear memory BEFORE
+        // calling `wasm_free_string`, so a strlen-based reconstruction saw
+        // length 0 and the allocator aborted on the size mismatch.
+        let ptr = wasm_version();
+        assert!(!ptr.is_null());
+        let len = unsafe { CStr::from_ptr(ptr) }.to_bytes_with_nul().len();
+        // SAFETY: `ptr` is a live string this module handed out; simulate
+        // the hostile/buggy host wiping every byte before the free.
+        unsafe { std::ptr::write_bytes(ptr as *mut u8, 0, len) };
+        wasm_free_string(ptr);
+        // The allocator must still be healthy afterwards.
+        let text = take(wasm_version());
+        assert!(text.contains("\"ok\":true"), "text: {text}");
     }
 
     #[test]
