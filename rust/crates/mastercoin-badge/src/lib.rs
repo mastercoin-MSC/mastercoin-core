@@ -14,14 +14,21 @@
 //!   history Merkle roots for optional Bitcoin L1 `AnyData` anchoring).
 
 pub mod forum;
+pub mod forum_server;
 pub mod l1_badge;
 pub mod tiers;
 pub mod zk_badge;
 
 pub use forum::{
-    open_and_verify_forum_post, seal_forum_post, AdmittedMember, EncryptedForumEnvelope,
-    ForumRoomKey, ForumRoomLog, OpenedForumPost, MAX_FORUM_BODY_BYTES, MAX_ROOM_LOG_POSTS,
-    MAX_ROOM_MEMBERS,
+    decode_forum_l1_anchor_payload, l1_scoped_nullifier, open_and_verify_forum_post,
+    seal_forum_post, seal_forum_post_for_member, verify_forum_inclusion_proof, AdmittedMember,
+    EncryptedForumEnvelope, ForumInclusionProof, ForumRoomKey, ForumRoomLog, OpenedForumPost,
+    FORUM_L1_ANCHOR_LEN, FORUM_L1_ANCHOR_MAGIC, FORUM_L1_ANCHOR_VERSION, MAX_FORUM_BODY_BYTES,
+    MAX_ROOM_LOG_POSTS, MAX_ROOM_MEMBERS,
+};
+pub use forum_server::{
+    ForumRelayConfig, ForumRelayServer, ForumRelayStore, DEFAULT_MAX_ROOMS, MAX_HTTP_BODY_BYTES,
+    MAX_HTTP_HEADER_BYTES, MAX_POSTS_PAGE_LIMIT,
 };
 pub use l1_badge::{
     prove_l1_msc_badge, verify_l1_msc_badge, L1BadgeClaim, L1BadgeProof, L1BalanceSnapshot,
@@ -32,9 +39,9 @@ pub use tiers::{
     WILLETS_PER_MSC,
 };
 pub use zk_badge::{
-    prove_zk_msc_badge, scope_nullifier_generator, verify_zk_msc_badge, BadgeNullifierRegistry,
-    ShieldedMscNotePublic, ShieldedMscNoteSecret, ZkBadgeScope, ZkMscBadgeProof,
-    MAX_ZK_BADGE_RING_SIZE, MIN_ZK_BADGE_RING_SIZE,
+    decode_zk_ring_bytes, encode_zk_ring_bytes, prove_zk_msc_badge, scope_nullifier_generator,
+    verify_zk_msc_badge, BadgeNullifierRegistry, ShieldedMscNotePublic, ShieldedMscNoteSecret,
+    ZkBadgeScope, ZkMscBadgeProof, MAX_ZK_BADGE_RING_SIZE, MIN_ZK_BADGE_RING_SIZE,
 };
 
 #[cfg(test)]
