@@ -17,6 +17,10 @@
 //! - Off-lock Plonky3 STARK verification on BOTH `/v1/submit` and `/v1/settle-now`.
 //! - Single total read deadline (slowloris-resistant), strict premature-EOF rejection,
 //!   768 KiB body cap (holds max-cap hex STARK proofs), and strict top-level JSON parsing.
+//! - Response-timing equalization (`ResponsePacer`) on every dispatched HTTP endpoint so
+//!   success and error paths release on the same slot schedule. Padding runs on the
+//!   per-connection worker after the sequencer mutex is released, so one client's slot
+//!   sleep cannot stall accept or another request.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -26,14 +30,13 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mastercoin_ledger_core::PrivateTransfer;
+use mastercoin_shielded::timing::ResponsePacer;
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::hex;
 use mastercoin_wire::tx::OutPoint;
 
 use crate::aggregator::{BatchProofBackend, Plonky3IndividualBackend};
-use crate::sequencer::{
-    verify_zero_fee_submission_offlock, ReceiptStatus, ZeroFeeSequencer,
-};
+use crate::sequencer::{verify_zero_fee_submission_offlock, ReceiptStatus, ZeroFeeSequencer};
 
 /// 768 KiB body cap: comfortably holds a max-cap 262,144 B STARK proof hex-encoded (~524 KiB)
 /// plus JSON framing while bounding attacker memory.
@@ -42,6 +45,49 @@ const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 64;
 const TOTAL_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const POISONED_JSON: &str = r#"{"error":"internal sequencer state lock poisoned"}"#;
+
+/// Default minimum response duration (ms) for fast batcher endpoints
+/// (`GET /v1/status`, `GET /v1/receipt/*`, `GET /v1/escape/*`, admin routes, `404`).
+pub const DEFAULT_BATCHER_FAST_PAD_MS: u64 = 20;
+/// Default minimum response duration (ms) for STARK-bearing endpoints
+/// (`POST /v1/submit`, `POST /v1/settle-now`), sized with headroom above typical
+/// release Plonky3 verify/aggregate latency so success and failure stay in slot 1.
+pub const DEFAULT_BATCHER_WORK_PAD_MS: u64 = 1_500;
+
+/// HTTP response-timing settings for the batcher daemon.
+///
+/// Named without a `Policy`/`Config` suffix so operator-config inventory stays
+/// unchanged unless a CLI/config surface is added later.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BatcherHttpTiming {
+    /// Minimum duration for fast endpoints and their error paths. `0` disables.
+    pub fast_pad_ms: u64,
+    /// Minimum duration for `/v1/submit` and `/v1/settle-now` and their error paths. `0` disables.
+    pub work_pad_ms: u64,
+    /// Optional fixed-tick release grid (ms). `0` = fixed-minimum only.
+    pub tick_ms: u64,
+}
+
+impl Default for BatcherHttpTiming {
+    fn default() -> Self {
+        Self {
+            fast_pad_ms: DEFAULT_BATCHER_FAST_PAD_MS,
+            work_pad_ms: DEFAULT_BATCHER_WORK_PAD_MS,
+            tick_ms: 0,
+        }
+    }
+}
+
+impl BatcherHttpTiming {
+    /// Disable response-timing equalization (tests / benchmarks).
+    pub fn disabled() -> Self {
+        Self {
+            fast_pad_ms: 0,
+            work_pad_ms: 0,
+            tick_ms: 0,
+        }
+    }
+}
 
 pub struct RunningBatcherServer {
     pub addr: SocketAddr,
@@ -68,10 +114,27 @@ impl Drop for RunningBatcherServer {
 ///
 /// When `admin_token` is `None` (or empty), all admin endpoints (`/v1/sponsor/fund`,
 /// `/v1/settle-now`, `/v1/l1-deposit/approve`) fail closed with `403 Forbidden`.
+///
+/// Uses [`BatcherHttpTiming::default`] response pacing.
 pub fn spawn_batcher_server(
     bind_addr: &str,
     sequencer: Arc<Mutex<ZeroFeeSequencer>>,
     admin_token: Option<String>,
+) -> Result<RunningBatcherServer, String> {
+    spawn_batcher_server_with_timing(
+        bind_addr,
+        sequencer,
+        admin_token,
+        BatcherHttpTiming::default(),
+    )
+}
+
+/// Spawn the batcher HTTP server with explicit response-timing settings.
+pub fn spawn_batcher_server_with_timing(
+    bind_addr: &str,
+    sequencer: Arc<Mutex<ZeroFeeSequencer>>,
+    admin_token: Option<String>,
+    timing: BatcherHttpTiming,
 ) -> Result<RunningBatcherServer, String> {
     let listener = TcpListener::bind(bind_addr)
         .map_err(|e| format!("failed to bind batcher on {bind_addr}: {e}"))?;
@@ -87,6 +150,7 @@ pub fn spawn_batcher_server(
     let active_conns = Arc::new(AtomicUsize::new(0));
     let admin = Arc::new(admin_token.filter(|t| !t.is_empty()));
     let backend: Arc<dyn BatchProofBackend> = Arc::new(Plonky3IndividualBackend);
+    let server_origin = Instant::now();
 
     let handle = thread::spawn(move || {
         while !stop_bg.load(Ordering::Relaxed) {
@@ -95,6 +159,8 @@ pub fn spawn_batcher_server(
                     let prev = active_conns.fetch_add(1, Ordering::AcqRel);
                     if prev >= MAX_CONCURRENT_CONNS {
                         active_conns.fetch_sub(1, Ordering::AcqRel);
+                        // Cap rejection stays on the accept loop and is unpadded so a
+                        // flood of refused sockets cannot stall unrelated accepts.
                         let mut s = stream;
                         let _ = s.set_nonblocking(false);
                         write_json(
@@ -108,6 +174,7 @@ pub fn spawn_batcher_server(
                     let admin_c = admin.clone();
                     let backend_c = backend.clone();
                     let conns_c = active_conns.clone();
+                    let stop_c = stop_bg.clone();
                     let peer_ip = peer_addr.ip().to_string();
                     thread::spawn(move || {
                         handle_connection(
@@ -116,6 +183,9 @@ pub fn spawn_batcher_server(
                             &seq_c,
                             admin_c.as_deref(),
                             backend_c.as_ref(),
+                            timing,
+                            server_origin,
+                            &stop_c,
                         );
                         conns_c.fetch_sub(1, Ordering::AcqRel);
                     });
@@ -175,18 +245,35 @@ fn require_admin_auth(
     Ok(())
 }
 
+fn pacer_for_path(path: &str, timing: BatcherHttpTiming, origin: Instant) -> ResponsePacer {
+    let pad_ms = if path == "/v1/submit" || path == "/v1/settle-now" {
+        timing.work_pad_ms
+    } else {
+        timing.fast_pad_ms
+    };
+    ResponsePacer::new(origin, pad_ms, timing.tick_ms)
+}
+
 fn handle_connection(
     mut stream: TcpStream,
     peer_ip: &str,
     sequencer: &Arc<Mutex<ZeroFeeSequencer>>,
     admin_token: Option<&str>,
     backend: &dyn BatchProofBackend,
+    timing: BatcherHttpTiming,
+    server_origin: Instant,
+    stop: &AtomicBool,
 ) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(TOTAL_READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
     let Some((req_line, headers, body)) = read_http_request(&mut stream) else {
+        // Clock starts after the read attempt so a slowloris timeout does not
+        // consume the equalization slot; the 400 still pads like other fast errors.
+        let started_at = Instant::now();
+        let pacer = ResponsePacer::new(server_origin, timing.fast_pad_ms, timing.tick_ms);
+        pacer.wait_from_until_stopped(started_at, Duration::ZERO, stop);
         write_json(
             &mut stream,
             "400 Bad Request",
@@ -195,15 +282,44 @@ fn handle_connection(
         return;
     };
 
+    // Start the equalization clock after the request is fully read so slowloris
+    // read time cannot leak into the paced slot, matching shielded HTTP daemons.
+    let started_at = Instant::now();
     let mut parts = req_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("");
+    let pacer = pacer_for_path(path, timing, server_origin);
 
+    let (status, resp) = dispatch_request(
+        method,
+        path,
+        &headers,
+        &body,
+        peer_ip,
+        sequencer,
+        admin_token,
+        backend,
+    );
+    // Wait with no sequencer lock held. Each connection has its own worker thread,
+    // so this sleep cannot block accept or unrelated requests.
+    pacer.wait_from_until_stopped(started_at, Duration::ZERO, stop);
+    write_json(&mut stream, status, &resp);
+}
+
+fn dispatch_request(
+    method: &str,
+    path: &str,
+    headers: &[(String, String)],
+    body: &str,
+    peer_ip: &str,
+    sequencer: &Arc<Mutex<ZeroFeeSequencer>>,
+    admin_token: Option<&str>,
+    backend: &dyn BatchProofBackend,
+) -> (&'static str, String) {
     match (method, path) {
         ("GET", "/v1/status") => {
             let Ok(seq) = sequencer.lock() else {
-                write_json(&mut stream, "500 Internal Server Error", POISONED_JSON);
-                return;
+                return ("500 Internal Server Error", POISONED_JSON.to_string());
             };
             let st = seq.status();
             let resp = format!(
@@ -221,25 +337,31 @@ fn handle_connection(
                 st.target_l1_fee_sats,
                 st.wal_checkpoint
             );
-            write_json(&mut stream, "200 OK", &resp);
+            ("200 OK", resp)
         }
         ("POST", "/v1/submit") => {
-            let Some(wire_hex) = extract_json_str(&body, "wire_hex") else {
-                write_json(&mut stream, "400 Bad Request", r#"{"error":"missing wire_hex"}"#);
-                return;
+            let Some(wire_hex) = extract_json_str(body, "wire_hex") else {
+                return (
+                    "400 Bad Request",
+                    r#"{"error":"missing wire_hex"}"#.to_string(),
+                );
             };
             let Ok(wire_bytes) = hex::decode(&wire_hex) else {
-                write_json(&mut stream, "400 Bad Request", r#"{"error":"invalid wire_hex"}"#);
-                return;
+                return (
+                    "400 Bad Request",
+                    r#"{"error":"invalid wire_hex"}"#.to_string(),
+                );
             };
-            let pow_nonce = match extract_json_u64_optional(&body, "pow_nonce") {
+            let pow_nonce = match extract_json_u64_optional(body, "pow_nonce") {
                 Ok(v) => v.unwrap_or(0),
                 Err(_) => {
-                    write_json(&mut stream, "400 Bad Request", r#"{"error":"invalid pow_nonce"}"#);
-                    return;
+                    return (
+                        "400 Bad Request",
+                        r#"{"error":"invalid pow_nonce"}"#.to_string(),
+                    );
                 }
             };
-            let funding_id = match extract_json_str(&body, "funding_deposit_id_hex") {
+            let funding_id = match extract_json_str(body, "funding_deposit_id_hex") {
                 Some(h) if !h.is_empty() => match hex::decode(&h) {
                     Ok(v) if v.len() == 36 => {
                         let mut arr = [0u8; 36];
@@ -247,12 +369,11 @@ fn handle_connection(
                         Some(arr)
                     }
                     _ => {
-                        write_json(
-                            &mut stream,
+                        return (
                             "400 Bad Request",
-                            r#"{"error":"funding_deposit_id_hex must be 36 bytes hex"}"#,
+                            r#"{"error":"funding_deposit_id_hex must be 36 bytes hex"}"#
+                                .to_string(),
                         );
-                        return;
                     }
                 },
                 _ => None,
@@ -265,18 +386,15 @@ fn handle_connection(
             // check capacity & duplicate, then RELEASE lock before STARK verification!
             let (expected_net, pow_bits) = {
                 let Ok(mut seq) = sequencer.lock() else {
-                    write_json(&mut stream, "500 Internal Server Error", POISONED_JSON);
-                    return;
+                    return ("500 Internal Server Error", POISONED_JSON.to_string());
                 };
                 match seq.precheck_submit_intake(&transfer_digest, peer_ip, now) {
                     Ok(v) => v,
                     Err(e) => {
-                        write_json(
-                            &mut stream,
+                        return (
                             "400 Bad Request",
-                            &format!(r#"{{"error":"{}"}}"#, json_escape(&e)),
+                            format!(r#"{{"error":"{}"}}"#, json_escape(&e)),
                         );
-                        return;
                     }
                 }
             };
@@ -290,19 +408,16 @@ fn handle_connection(
             ) {
                 Ok(v) => v,
                 Err(e) => {
-                    write_json(
-                        &mut stream,
+                    return (
                         "400 Bad Request",
-                        &format!(r#"{{"error":"{}"}}"#, json_escape(&e)),
+                        format!(r#"{{"error":"{}"}}"#, json_escape(&e)),
                     );
-                    return;
                 }
             };
 
             // Phase 3 (brief lock): re-verify TOCTOU & Shield funding allowlist, commit to Pool.
             let Ok(mut seq) = sequencer.lock() else {
-                write_json(&mut stream, "500 Internal Server Error", POISONED_JSON);
-                return;
+                return ("500 Internal Server Error", POISONED_JSON.to_string());
             };
             match seq.commit_preverified_zero_fee(preverified, funding_id, now) {
                 Ok(rec) => {
@@ -314,117 +429,96 @@ fn handle_connection(
                         rec.asset,
                         rec.user_fee_sats
                     );
-                    write_json(&mut stream, "200 OK", &resp);
+                    ("200 OK", resp)
                 }
-                Err(e) => write_json(
-                    &mut stream,
+                Err(e) => (
                     "400 Bad Request",
-                    &format!(r#"{{"error":"{}"}}"#, json_escape(&e)),
+                    format!(r#"{{"error":"{}"}}"#, json_escape(&e)),
                 ),
             }
         }
         ("POST", "/v1/sponsor/fund") => {
-            if let Err((status, msg)) = require_admin_auth(admin_token, &headers) {
-                write_json(&mut stream, status, msg);
-                return;
+            if let Err((status, msg)) = require_admin_auth(admin_token, headers) {
+                return (status, msg.to_string());
             }
-            let Some(sats) = extract_json_u64(&body, "sats") else {
-                write_json(&mut stream, "400 Bad Request", r#"{"error":"missing or invalid sats"}"#);
-                return;
+            let Some(sats) = extract_json_u64(body, "sats") else {
+                return (
+                    "400 Bad Request",
+                    r#"{"error":"missing or invalid sats"}"#.to_string(),
+                );
             };
             let Ok(mut seq) = sequencer.lock() else {
-                write_json(&mut stream, "500 Internal Server Error", POISONED_JSON);
-                return;
+                return ("500 Internal Server Error", POISONED_JSON.to_string());
             };
             match seq.fund_sponsor_pot(sats) {
-                Ok(new_bal) => write_json(
-                    &mut stream,
+                Ok(new_bal) => (
                     "200 OK",
-                    &format!(r#"{{"ok":true,"sponsor_pot_sats":{new_bal}}}"#),
+                    format!(r#"{{"ok":true,"sponsor_pot_sats":{new_bal}}}"#),
                 ),
-                Err(e) => write_json(
-                    &mut stream,
+                Err(e) => (
                     "400 Bad Request",
-                    &format!(r#"{{"error":"{}"}}"#, json_escape(&e)),
+                    format!(r#"{{"error":"{}"}}"#, json_escape(&e)),
                 ),
             }
         }
         ("POST", "/v1/l1-deposit/approve") => {
-            if let Err((status, msg)) = require_admin_auth(admin_token, &headers) {
-                write_json(&mut stream, status, msg);
-                return;
+            if let Err((status, msg)) = require_admin_auth(admin_token, headers) {
+                return (status, msg.to_string());
             }
-            let Some(dep_hex) = extract_json_str(&body, "funding_deposit_id_hex") else {
-                write_json(
-                    &mut stream,
+            let Some(dep_hex) = extract_json_str(body, "funding_deposit_id_hex") else {
+                return (
                     "400 Bad Request",
-                    r#"{"error":"missing funding_deposit_id_hex"}"#,
+                    r#"{"error":"missing funding_deposit_id_hex"}"#.to_string(),
                 );
-                return;
             };
             let Ok(dep_raw) = hex::decode(&dep_hex) else {
-                write_json(
-                    &mut stream,
+                return (
                     "400 Bad Request",
-                    r#"{"error":"invalid funding_deposit_id_hex"}"#,
+                    r#"{"error":"invalid funding_deposit_id_hex"}"#.to_string(),
                 );
-                return;
             };
             if dep_raw.len() != 36 {
-                write_json(
-                    &mut stream,
+                return (
                     "400 Bad Request",
-                    r#"{"error":"funding_deposit_id_hex must be 36 bytes hex"}"#,
+                    r#"{"error":"funding_deposit_id_hex must be 36 bytes hex"}"#.to_string(),
                 );
-                return;
             }
-            let Some(acct_hex) = extract_json_str(&body, "account_pubkey_hex") else {
-                write_json(
-                    &mut stream,
+            let Some(acct_hex) = extract_json_str(body, "account_pubkey_hex") else {
+                return (
                     "400 Bad Request",
-                    r#"{"error":"missing account_pubkey_hex"}"#,
+                    r#"{"error":"missing account_pubkey_hex"}"#.to_string(),
                 );
-                return;
             };
             let Ok(acct_raw) = hex::decode(&acct_hex) else {
-                write_json(
-                    &mut stream,
+                return (
                     "400 Bad Request",
-                    r#"{"error":"invalid account_pubkey_hex"}"#,
+                    r#"{"error":"invalid account_pubkey_hex"}"#.to_string(),
                 );
-                return;
             };
             if acct_raw.len() != 33 {
-                write_json(
-                    &mut stream,
+                return (
                     "400 Bad Request",
-                    r#"{"error":"account_pubkey_hex must be 33 bytes compressed secp256k1 pubkey hex"}"#,
+                    r#"{"error":"account_pubkey_hex must be 33 bytes compressed secp256k1 pubkey hex"}"#
+                        .to_string(),
                 );
-                return;
             }
-            let Some(asset_u64) = extract_json_u64(&body, "asset") else {
-                write_json(
-                    &mut stream,
+            let Some(asset_u64) = extract_json_u64(body, "asset") else {
+                return (
                     "400 Bad Request",
-                    r#"{"error":"missing or invalid asset"}"#,
+                    r#"{"error":"missing or invalid asset"}"#.to_string(),
                 );
-                return;
             };
             let Ok(asset) = u32::try_from(asset_u64) else {
-                write_json(
-                    &mut stream,
+                return (
                     "400 Bad Request",
-                    r#"{"error":"asset exceeds u32::MAX"}"#,
+                    r#"{"error":"asset exceeds u32::MAX"}"#.to_string(),
                 );
-                return;
             };
-            let Some(amount) = extract_json_u64(&body, "amount") else {
-                write_json(
-                    &mut stream,
+            let Some(amount) = extract_json_u64(body, "amount") else {
+                return (
                     "400 Bad Request",
-                    r#"{"error":"missing or invalid amount"}"#,
+                    r#"{"error":"missing or invalid amount"}"#.to_string(),
                 );
-                return;
             };
             let mut dep_id = [0u8; 36];
             dep_id.copy_from_slice(&dep_raw);
@@ -436,14 +530,12 @@ fn handle_connection(
                 amount,
             };
             let Ok(mut seq) = sequencer.lock() else {
-                write_json(&mut stream, "500 Internal Server Error", POISONED_JSON);
-                return;
+                return ("500 Internal Server Error", POISONED_JSON.to_string());
             };
             match seq.approve_l1_shield_deposit(dep_id, deposit) {
-                Ok(()) => write_json(
-                    &mut stream,
+                Ok(()) => (
                     "200 OK",
-                    &format!(
+                    format!(
                         r#"{{"ok":true,"approved_deposit_id":"{}","account_pubkey_hex":"{}","asset":{},"amount":{}}}"#,
                         hex::encode(&dep_id),
                         hex::encode(&account),
@@ -451,112 +543,103 @@ fn handle_connection(
                         amount
                     ),
                 ),
-                Err(e) => write_json(
-                    &mut stream,
+                Err(e) => (
                     "400 Bad Request",
-                    &format!(r#"{{"error":"{}"}}"#, json_escape(&e)),
+                    format!(r#"{{"error":"{}"}}"#, json_escape(&e)),
                 ),
             }
         }
         ("POST", "/v1/settle-now") => {
-            if let Err((status, msg)) = require_admin_auth(admin_token, &headers) {
-                write_json(&mut stream, status, msg);
-                return;
+            if let Err((status, msg)) = require_admin_auth(admin_token, headers) {
+                return (status, msg.to_string());
             }
-            let Some(txid_hex) = extract_json_str(&body, "sponsor_txid") else {
-                write_json(&mut stream, "400 Bad Request", r#"{"error":"missing sponsor_txid"}"#);
-                return;
+            let Some(txid_hex) = extract_json_str(body, "sponsor_txid") else {
+                return (
+                    "400 Bad Request",
+                    r#"{"error":"missing sponsor_txid"}"#.to_string(),
+                );
             };
-            let vout_u64 = match extract_json_u64_optional(&body, "sponsor_vout") {
+            let vout_u64 = match extract_json_u64_optional(body, "sponsor_vout") {
                 Ok(v) => v.unwrap_or(0),
                 Err(_) => {
-                    write_json(&mut stream, "400 Bad Request", r#"{"error":"invalid sponsor_vout"}"#);
-                    return;
+                    return (
+                        "400 Bad Request",
+                        r#"{"error":"invalid sponsor_vout"}"#.to_string(),
+                    );
                 }
             };
             let Ok(vout) = u32::try_from(vout_u64) else {
-                write_json(
-                    &mut stream,
+                return (
                     "400 Bad Request",
-                    r#"{"error":"sponsor_vout exceeds u32::MAX"}"#,
+                    r#"{"error":"sponsor_vout exceeds u32::MAX"}"#.to_string(),
                 );
-                return;
             };
-            let Some(val_sats) = extract_json_u64(&body, "sponsor_value_sats") else {
-                write_json(
-                    &mut stream,
+            let Some(val_sats) = extract_json_u64(body, "sponsor_value_sats") else {
+                return (
                     "400 Bad Request",
-                    r#"{"error":"missing or invalid sponsor_value_sats"}"#,
+                    r#"{"error":"missing or invalid sponsor_value_sats"}"#.to_string(),
                 );
-                return;
             };
-            let fee_sats = match extract_json_u64_optional(&body, "fee_sats") {
+            let fee_sats = match extract_json_u64_optional(body, "fee_sats") {
                 Ok(v) => v.unwrap_or(500),
                 Err(_) => {
-                    write_json(&mut stream, "400 Bad Request", r#"{"error":"invalid fee_sats"}"#);
-                    return;
+                    return (
+                        "400 Bad Request",
+                        r#"{"error":"invalid fee_sats"}"#.to_string(),
+                    );
                 }
             };
-            let change_spk = match extract_json_str(&body, "sponsor_change_spk_hex") {
+            let change_spk = match extract_json_str(body, "sponsor_change_spk_hex") {
                 Some(h) => match hex::decode(&h) {
                     Ok(b) => b,
                     Err(_) => {
-                        write_json(
-                            &mut stream,
+                        return (
                             "400 Bad Request",
-                            r#"{"error":"invalid sponsor_change_spk_hex"}"#,
+                            r#"{"error":"invalid sponsor_change_spk_hex"}"#.to_string(),
                         );
-                        return;
                     }
                 },
                 None => Vec::new(),
             };
             let Ok(outpoint) = OutPoint::from_display_hex(&txid_hex, vout) else {
-                write_json(&mut stream, "400 Bad Request", r#"{"error":"invalid sponsor_txid"}"#);
-                return;
+                return (
+                    "400 Bad Request",
+                    r#"{"error":"invalid sponsor_txid"}"#.to_string(),
+                );
             };
 
             // Phase 1 (brief lock): snapshot pending batch & release mutex!
             let snap = {
                 let Ok(seq) = sequencer.lock() else {
-                    write_json(&mut stream, "500 Internal Server Error", POISONED_JSON);
-                    return;
+                    return ("500 Internal Server Error", POISONED_JSON.to_string());
                 };
                 match seq.prepare_settlement_snapshot(fee_sats) {
                     Ok(s) => s,
                     Err(e) => {
-                        write_json(
-                            &mut stream,
+                        return (
                             "400 Bad Request",
-                            &format!(r#"{{"error":"{}"}}"#, json_escape(&e)),
+                            format!(r#"{{"error":"{}"}}"#, json_escape(&e)),
                         );
-                        return;
                     }
                 }
             };
 
             // Phase 2 (OFF-LOCK): run backend STARK batch verification/aggregation!
             let pt_refs: Vec<&PrivateTransfer> = snap.transfers.iter().collect();
-            let agg_proof = match backend.aggregate_and_verify(
-                snap.network,
-                &pt_refs,
-                &snap.batch_root,
-            ) {
-                Ok(p) => p,
-                Err(e) => {
-                    write_json(
-                        &mut stream,
-                        "400 Bad Request",
-                        &format!(r#"{{"error":"{}"}}"#, json_escape(&e)),
-                    );
-                    return;
-                }
-            };
+            let agg_proof =
+                match backend.aggregate_and_verify(snap.network, &pt_refs, &snap.batch_root) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return (
+                            "400 Bad Request",
+                            format!(r#"{{"error":"{}"}}"#, json_escape(&e)),
+                        );
+                    }
+                };
 
             // Phase 3 (brief lock): re-verify TOCTOU & commit sponsored anchor atomically.
             let Ok(mut seq) = sequencer.lock() else {
-                write_json(&mut stream, "500 Internal Server Error", POISONED_JSON);
-                return;
+                return ("500 Internal Server Error", POISONED_JSON.to_string());
             };
             match seq.commit_prepared_settlement(
                 snap,
@@ -580,34 +663,38 @@ fn handle_connection(
                         batch.anchor_tx.sponsor_fee_sats,
                         hex::encode(&batch.anchor_tx.unsigned_tx_bytes)
                     );
-                    write_json(&mut stream, "200 OK", &resp);
+                    ("200 OK", resp)
                 }
-                Err(e) => write_json(
-                    &mut stream,
+                Err(e) => (
                     "400 Bad Request",
-                    &format!(r#"{{"error":"{}"}}"#, json_escape(&e)),
+                    format!(r#"{{"error":"{}"}}"#, json_escape(&e)),
                 ),
             }
         }
         ("GET", p) if p.starts_with("/v1/receipt/") => {
             let digest_hex = p.trim_start_matches("/v1/receipt/");
             let Ok(raw) = hex::decode(digest_hex) else {
-                write_json(&mut stream, "400 Bad Request", r#"{"error":"invalid digest hex"}"#);
-                return;
+                return (
+                    "400 Bad Request",
+                    r#"{"error":"invalid digest hex"}"#.to_string(),
+                );
             };
             if raw.len() != 32 {
-                write_json(&mut stream, "400 Bad Request", r#"{"error":"digest must be 32 bytes"}"#);
-                return;
+                return (
+                    "400 Bad Request",
+                    r#"{"error":"digest must be 32 bytes"}"#.to_string(),
+                );
             }
             let mut digest = [0u8; 32];
             digest.copy_from_slice(&raw);
             let Ok(seq) = sequencer.lock() else {
-                write_json(&mut stream, "500 Internal Server Error", POISONED_JSON);
-                return;
+                return ("500 Internal Server Error", POISONED_JSON.to_string());
             };
             let Some(rec) = seq.receipt(&digest) else {
-                write_json(&mut stream, "404 Not Found", r#"{"error":"receipt not found"}"#);
-                return;
+                return (
+                    "404 Not Found",
+                    r#"{"error":"receipt not found"}"#.to_string(),
+                );
             };
             let resp = match &rec.status {
                 ReceiptStatus::SequencedOffChain => format!(
@@ -630,36 +717,41 @@ fn handle_connection(
                     rec.inclusion_proof.is_some()
                 ),
             };
-            write_json(&mut stream, "200 OK", &resp);
+            ("200 OK", resp)
         }
         ("GET", p) if p.starts_with("/v1/escape/") => {
             let digest_hex = p.trim_start_matches("/v1/escape/");
             let Ok(raw) = hex::decode(digest_hex) else {
-                write_json(&mut stream, "400 Bad Request", r#"{"error":"invalid digest hex"}"#);
-                return;
+                return (
+                    "400 Bad Request",
+                    r#"{"error":"invalid digest hex"}"#.to_string(),
+                );
             };
             if raw.len() != 32 {
-                write_json(&mut stream, "400 Bad Request", r#"{"error":"digest must be 32 bytes"}"#);
-                return;
+                return (
+                    "400 Bad Request",
+                    r#"{"error":"digest must be 32 bytes"}"#.to_string(),
+                );
             }
             let mut digest = [0u8; 32];
             digest.copy_from_slice(&raw);
             let Ok(seq) = sequencer.lock() else {
-                write_json(&mut stream, "500 Internal Server Error", POISONED_JSON);
-                return;
+                return ("500 Internal Server Error", POISONED_JSON.to_string());
             };
             let Some(wire_bytes) = seq.export_unilateral_escape_carrier(&digest) else {
-                write_json(&mut stream, "404 Not Found", r#"{"error":"escape carrier not found"}"#);
-                return;
+                return (
+                    "404 Not Found",
+                    r#"{"error":"escape carrier not found"}"#.to_string(),
+                );
             };
             let resp = format!(
                 r#"{{"ok":true,"transfer_digest":"{}","wire_hex":"{}"}}"#,
                 hex::encode(&digest),
                 hex::encode(wire_bytes)
             );
-            write_json(&mut stream, "200 OK", &resp);
+            ("200 OK", resp)
         }
-        _ => write_json(&mut stream, "404 Not Found", r#"{"error":"not found"}"#),
+        _ => ("404 Not Found", r#"{"error":"not found"}"#.to_string()),
     }
 }
 
@@ -825,9 +917,7 @@ fn parse_top_level_json_field(json: &str, target_key: &str) -> Result<Option<Jso
                 i += 1;
             }
             // Reject trailing non-delimiter garbage like `123abc` or `12.34`.
-            if i < bytes.len()
-                && !matches!(bytes[i], b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n')
-            {
+            if i < bytes.len() && !matches!(bytes[i], b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n') {
                 return Err(());
             }
             let s = std::str::from_utf8(&bytes[start..i]).map_err(|_| ())?;
@@ -966,9 +1056,15 @@ mod tests {
     fn require_admin_auth_fails_closed_when_unset_and_enforces_exact_token() {
         let headers = vec![("X-Batcher-Admin".to_string(), "secret".to_string())];
         // Admin token None -> 403 Forbidden even if header supplied.
-        assert_eq!(require_admin_auth(None, &headers).unwrap_err().0, "403 Forbidden");
+        assert_eq!(
+            require_admin_auth(None, &headers).unwrap_err().0,
+            "403 Forbidden"
+        );
         // Wrong or missing token -> 401 Unauthorized.
-        assert_eq!(require_admin_auth(Some("secret"), &[]).unwrap_err().0, "401 Unauthorized");
+        assert_eq!(
+            require_admin_auth(Some("secret"), &[]).unwrap_err().0,
+            "401 Unauthorized"
+        );
         assert_eq!(
             require_admin_auth(Some("other"), &headers).unwrap_err().0,
             "401 Unauthorized"
@@ -985,5 +1081,198 @@ mod tests {
         assert!(!ct_eq_str("token", "tokem"));
         assert!(!ct_eq_str("", "token"));
         assert!(ct_eq_str("", ""));
+    }
+
+    fn http_call(addr: std::net::SocketAddr, req: &str) -> String {
+        let mut stream = TcpStream::connect(addr).expect("connect batcher HTTP");
+        stream.write_all(req.as_bytes()).expect("write request");
+        stream.flush().expect("flush");
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).expect("read response");
+        resp
+    }
+
+    fn test_seq() -> Arc<Mutex<ZeroFeeSequencer>> {
+        let cfg = crate::sequencer::BatcherConfig {
+            network: mastercoin_ledger_core::LedgerNetwork::Regtest,
+            pow_difficulty_bits: 0,
+            ..crate::sequencer::BatcherConfig::default()
+        };
+        Arc::new(Mutex::new(ZeroFeeSequencer::new(cfg).expect("sequencer")))
+    }
+
+    #[test]
+    fn response_pacer_deadlines_match_for_fast_error_and_slower_success() {
+        // Deterministic: both a 1ms error and a 12ms success finish inside a 40ms slot,
+        // so they share the same release deadline.
+        let origin = Instant::now();
+        let start = origin + Duration::from_millis(7);
+        let pacer = ResponsePacer::new(origin, 40, 0);
+        let err_deadline = pacer
+            .deadline_for_completion(start, start + Duration::from_millis(1), Duration::ZERO)
+            .expect("enabled pacer");
+        let ok_deadline = pacer
+            .deadline_for_completion(start, start + Duration::from_millis(12), Duration::ZERO)
+            .expect("enabled pacer");
+        assert_eq!(err_deadline, ok_deadline);
+        assert_eq!(
+            err_deadline.duration_since(start),
+            Duration::from_millis(40)
+        );
+    }
+
+    #[test]
+    fn http_success_and_error_share_fast_pad_and_do_not_block_peers() {
+        let timing = BatcherHttpTiming {
+            fast_pad_ms: 40,
+            work_pad_ms: 40,
+            tick_ms: 0,
+        };
+        let mut srv = spawn_batcher_server_with_timing(
+            "127.0.0.1:0",
+            test_seq(),
+            Some("timing-admin".to_string()),
+            timing,
+        )
+        .expect("spawn");
+
+        let t_ok = Instant::now();
+        let status = http_call(
+            srv.addr,
+            "GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        let ok_elapsed = t_ok.elapsed();
+        assert!(status.contains("200 OK"), "status: {status}");
+        assert!(
+            ok_elapsed >= Duration::from_millis(38),
+            "success must hold the fast pad, got {ok_elapsed:?}"
+        );
+
+        let t_err = Instant::now();
+        let missing = http_call(
+            srv.addr,
+            "GET /v1/receipt/00 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        let err_elapsed = t_err.elapsed();
+        assert!(missing.contains("400 Bad Request"), "got: {missing}");
+        assert!(
+            err_elapsed >= Duration::from_millis(38),
+            "error must hold the same fast pad, got {err_elapsed:?}"
+        );
+
+        let t_404 = Instant::now();
+        let not_found = http_call(
+            srv.addr,
+            "GET /v1/nope HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        assert!(not_found.contains("404 Not Found"), "got: {not_found}");
+        assert!(t_404.elapsed() >= Duration::from_millis(38));
+
+        let t_401 = Instant::now();
+        let unauth = http_call(
+            srv.addr,
+            "POST /v1/sponsor/fund HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"sats\":1000}",
+        );
+        assert!(unauth.contains("401 Unauthorized"), "got: {unauth}");
+        assert!(t_401.elapsed() >= Duration::from_millis(38));
+
+        // Concurrent padded requests must overlap: two 40ms slots in parallel finish
+        // well under two serial pads, proving one waiter does not stall the other.
+        let addr = srv.addr;
+        let t_conc = Instant::now();
+        let h1 = thread::spawn(move || {
+            http_call(
+                addr,
+                "GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            )
+        });
+        let h2 = thread::spawn(move || {
+            http_call(
+                addr,
+                "GET /v1/nope HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            )
+        });
+        let r1 = h1.join().expect("status thread");
+        let r2 = h2.join().expect("404 thread");
+        let conc_elapsed = t_conc.elapsed();
+        assert!(r1.contains("200 OK"), "got: {r1}");
+        assert!(r2.contains("404 Not Found"), "got: {r2}");
+        assert!(
+            conc_elapsed < Duration::from_millis(75),
+            "padded requests must not serialize, got {conc_elapsed:?}"
+        );
+
+        srv.stop();
+    }
+
+    #[test]
+    fn http_work_endpoint_pads_submit_errors() {
+        let timing = BatcherHttpTiming {
+            fast_pad_ms: 15,
+            work_pad_ms: 45,
+            tick_ms: 0,
+        };
+        let mut srv = spawn_batcher_server_with_timing(
+            "127.0.0.1:0",
+            test_seq(),
+            Some("timing-admin".to_string()),
+            timing,
+        )
+        .expect("spawn");
+
+        let body = r#"{"pow_nonce":1}"#;
+        let t0 = Instant::now();
+        let resp = http_call(
+            srv.addr,
+            &format!(
+                "POST /v1/submit HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            ),
+        );
+        assert!(resp.contains("400 Bad Request"), "got: {resp}");
+        assert!(
+            t0.elapsed() >= Duration::from_millis(43),
+            "submit error must use work pad, got {:?}",
+            t0.elapsed()
+        );
+
+        srv.stop();
+    }
+
+    #[test]
+    fn padded_wait_does_not_hold_sequencer_lock() {
+        let timing = BatcherHttpTiming {
+            fast_pad_ms: 80,
+            work_pad_ms: 80,
+            tick_ms: 0,
+        };
+        let seq = test_seq();
+        let mut srv = spawn_batcher_server_with_timing("127.0.0.1:0", seq.clone(), None, timing)
+            .expect("spawn");
+
+        let addr = srv.addr;
+        let waiter = thread::spawn(move || {
+            http_call(
+                addr,
+                "GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            )
+        });
+        // Dispatch may hold the mutex briefly; padding must not. If the mutex stayed
+        // locked across the 80ms slot, try_lock would still fail at 40ms.
+        let deadline = Instant::now() + Duration::from_millis(40);
+        loop {
+            if seq.try_lock().is_ok() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "sequencer mutex must be free while a response is padding"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        let status = waiter.join().expect("status waiter");
+        assert!(status.contains("200 OK"), "got: {status}");
+        srv.stop();
     }
 }
