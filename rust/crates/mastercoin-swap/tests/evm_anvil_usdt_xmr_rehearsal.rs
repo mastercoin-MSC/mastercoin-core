@@ -554,17 +554,17 @@ fn evm_anvil_usdt_xmr_claim_and_refund_rehearsal() {
             &sb_ed,
         )
         .expect("swap1 verify_lock_finalized");
-    assert_eq!(verified.amount_atomic, SWAP1_AMOUNT);
+    assert_eq!(verified.amount_atomic(), SWAP1_AMOUNT);
 
     let ready_tx = alice
-        .signal_xmr_locked_ready(&params, &handle)
+        .signal_xmr_locked_ready(&verified, &params, &handle)
         .expect("swap1 setReady")
         .expect("setReady tx hash");
     wait_receipt(&rpc, &ready_tx);
     println!("[ANVIL-REHEARSAL] swap1 setReady tx={ready_tx}");
 
     let claim_tx = bob
-        .claim_with_secret_s_b(&params, &handle, &sb_be, None)
+        .claim_with_secret_s_b(&verified, &params, &handle, &sb_be, None)
         .expect("swap1 claim");
     wait_receipt(&rpc, &claim_tx);
     println!("[ANVIL-REHEARSAL] swap1 claim tx={claim_tx}");
@@ -661,8 +661,11 @@ fn evm_anvil_usdt_xmr_claim_and_refund_rehearsal() {
         handle2.nonce
     );
 
+    let refund_ready = alice
+        .verify_refund_ready(&params2, &handle2)
+        .expect("swap2 verify_refund_ready");
     let refund_tx = alice
-        .refund_with_secret_s_a(&params2, &handle2, &sa_be2, None)
+        .refund_with_secret_s_a(&refund_ready, &params2, &handle2, &sa_be2, None)
         .expect("swap2 refund before t0");
     wait_receipt(&rpc, &refund_tx);
     println!("[ANVIL-REHEARSAL] swap2 refund tx={refund_tx}");
