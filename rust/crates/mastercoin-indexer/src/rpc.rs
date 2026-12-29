@@ -388,7 +388,9 @@ pub fn parse_getblock_v3_block_events(
         let tx = Transaction::deserialize(&raw_tx)
             .map_err(|e| format!("Transaction::deserialize failed: {}", e))?;
 
-        let has_class_c = mastercoin_wire::script::extract_tx_omni_class_c_payload(&tx).is_some();
+        let class_c_allowed = network != Network::Mainnet || block_height >= 395_000;
+        let has_class_c = class_c_allowed
+            && mastercoin_wire::script::extract_tx_omni_class_c_payload(&tx).is_some();
         let sender = if has_class_c {
             let prevout_obj = extract_top_level_json_raw(vin0, "prevout")
                 .ok_or("missing vin[0].prevout (requires bitcoind/omnicored verbosity=3)")?;
@@ -444,8 +446,8 @@ pub fn parse_getblock_v3_block_events(
         let mut has_exodus = false;
         let mut has_money = false;
         let mut has_multisig = false;
-        for outp in &tx.outputs {
-            if is_bare_multisig(&outp.script_pubkey) {
+        for (vout, outp) in tx.outputs.iter().enumerate() {
+            if is_multisig_script(&outp.script_pubkey) {
                 has_multisig = true;
             }
             let Some(addr) = script_pubkey_to_address(&outp.script_pubkey, network) else {
@@ -463,7 +465,7 @@ pub fn parse_getblock_v3_block_events(
                 has_exodus = true;
                 continue;
             }
-            payments.push((encoded, outp.value));
+            payments.push((vout as u32, encoded, outp.value));
         }
 
         if invested > 0 {
@@ -523,8 +525,40 @@ fn class_ab_sender(
     Ok(best.map(|(addr, _)| addr))
 }
 
-fn is_bare_multisig(spk: &[u8]) -> bool {
-    spk.len() >= 4 && spk[spk.len() - 1] == 0xae
+fn is_multisig_script(spk: &[u8]) -> bool {
+    // Bitcoin Core `Solver` MULTISIG: `OP_M <pubkeys...> OP_N OP_CHECKMULTISIG`.
+    // A trailing `0xae` alone is not enough: `OP_RETURN` payloads can end in `0xae`.
+    if spk.len() < 4 || spk[spk.len() - 1] != 0xae {
+        return false;
+    }
+    let m = spk[0];
+    if !(0x51..=0x60).contains(&m) {
+        return false;
+    }
+    let mut pos = 1usize;
+    let mut keys = 0u8;
+    while pos < spk.len() - 2 {
+        let op = spk[pos];
+        pos += 1;
+        let key_len = if (33..=75).contains(&op) {
+            op as usize
+        } else {
+            return false;
+        };
+        if pos + key_len > spk.len() - 2 {
+            return false;
+        }
+        if key_len != 33 && key_len != 65 {
+            return false;
+        }
+        pos += key_len;
+        keys = keys.saturating_add(1);
+    }
+    if pos != spk.len() - 2 {
+        return false;
+    }
+    let n = spk[pos];
+    (0x51..=0x60).contains(&n) && keys == n - 0x50 && m - 0x50 <= keys
 }
 
 fn class_a_script_hex(spk: &[u8]) -> Option<String> {
@@ -933,5 +967,17 @@ mod tests {
         assert!(is_exact_json_null(b"null}"));
         assert!(is_exact_json_null(b"null,"));
         assert!(!is_exact_json_null(b"nullify}"));
+    }
+
+    #[test]
+    fn op_return_ending_in_checkmultisig_is_not_class_b() {
+        let mut op_return = vec![0x6a, 0x04, 0xde, 0xad, 0xbe, 0xae];
+        assert!(!is_multisig_script(&op_return));
+        op_return.clear();
+        // 1-of-1 bare multisig: OP_1 <33-byte key> OP_1 OP_CHECKMULTISIG
+        let mut ms = vec![0x51, 33];
+        ms.extend_from_slice(&[0x02; 33]);
+        ms.extend_from_slice(&[0x51, 0xae]);
+        assert!(is_multisig_script(&ms));
     }
 }

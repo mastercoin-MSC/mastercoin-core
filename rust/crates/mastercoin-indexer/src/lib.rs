@@ -77,6 +77,7 @@ mod tests {
     #[test]
     fn test_full_l1_state_machine_delegates_stm_metadex_freeze_and_reorg() {
         let mut idx = ReorgSafeIndexer::new(Network::Regtest, 16);
+        idx.state.activated_features.insert(8);
 
         let issuer = Address::p2pkh_from_pubkey(&[0x02; 33], Network::Regtest);
         let delegate = Address::p2wpkh_from_pubkey(&[0x03; 33], Network::Regtest);
@@ -418,6 +419,7 @@ mod tests {
     #[test]
     fn test_sto_crowdsale_metadex_cancels_and_snapshot_roundtrip() {
         let mut idx = ReorgSafeIndexer::new(Network::Regtest, 16);
+        idx.state.activated_features.insert(8);
         let issuer = Address::p2pkh_from_pubkey(&[0x02; 33], Network::Regtest).encode();
         let alice = Address::p2wpkh_from_pubkey(&[0x03; 33], Network::Regtest).encode();
         let bob = Address::p2tr_from_xonly(&[0x44; 32], Network::Regtest).encode();

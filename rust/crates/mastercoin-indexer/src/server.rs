@@ -2222,6 +2222,30 @@ fn format_indexed_tx_json(state: &OmniState, rec: &crate::state::IndexedTxRecord
     } else {
         0
     };
+    if rec.type_name == "DEx Purchase" {
+        let purchases: Vec<String> = rec
+            .dex_purchases
+            .iter()
+            .map(|p| {
+                format!(
+                    "{{\"vout\":{},\"amountpaid\":\"{}\",\"ismine\":false,\"referenceaddress\":\"{}\",\"propertyid\":{},\"amountbought\":\"{}\",\"valid\":true}}",
+                    p.vout,
+                    state.format_balance(0, p.amount_paid),
+                    json_escape(&p.seller),
+                    p.property_id,
+                    state.format_balance(p.property_id, p.amount_bought),
+                )
+            })
+            .collect();
+        return format!(
+            "{{\"txid\":\"{}\",\"type\":\"DEx Purchase\",\"sendingaddress\":\"{}\",\"purchases\":[{}],\"block\":{},\"confirmations\":{}}}",
+            json_escape(&rec.txid),
+            json_escape(&rec.sending_address),
+            purchases.join(","),
+            rec.block_height,
+            confirmations,
+        );
+    }
     let mut fields = vec![
         format!("\"txid\":\"{}\"", json_escape(&rec.txid)),
         format!(

@@ -9,8 +9,13 @@ use crate::state::OmniState;
 
 pub const PROPERTY_MSC: u32 = 1;
 pub const PROPERTY_TMSC: u32 = 2;
+pub const FEATURE_CLASS_C: u16 = 1;
+pub const FEATURE_METADEX: u16 = 2;
+pub const FEATURE_GRANTEFFECTS: u16 = 4;
 pub const FEATURE_DEXMATH: u16 = 5;
+pub const FEATURE_TRADEALLPAIRS: u16 = 8;
 pub const FEATURE_FREEDEX: u16 = 15;
+pub const FEATURE_AMOUNTBOUNDS: u16 = 21;
 
 const EXODUS_END_SECS: u64 = 1_377_993_874;
 const SECONDS_IN_ONE_YEAR: f64 = 31_556_926.0;
@@ -19,7 +24,6 @@ const EXODUS_REWARD: f64 = 100.0;
 const EXODUS_DEADLINE: i64 = 1_377_993_600;
 const MAINNET_GENESIS: u32 = 249_498;
 const MAINNET_LAST_EXODUS: u32 = 255_365;
-const MAINNET_DEXMATH: u32 = 395_000;
 const MAINNET_DEX_BLOCK: u32 = 290_630;
 const TESTNET_GENESIS: u32 = 263_000;
 const MAX_INT_8_BYTES: u64 = i64::MAX as u64;
@@ -68,6 +72,26 @@ pub fn crowdsale_address(network: Network, height: u32) -> &'static str {
         Network::Regtest if height >= MONEYMAN_REGTEST => CROWDSALE_MONEYMAN,
         Network::Testnet if height >= MONEYMAN_TESTNET => CROWDSALE_MONEYMAN,
         Network::Testnet | Network::Regtest => EXODUS_TESTNET,
+    }
+}
+
+fn default_feature_height(network: Network, feature_id: u16) -> Option<u32> {
+    match network {
+        Network::Mainnet => match feature_id {
+            1 | 5 | 6 | 7 => Some(395_000),
+            2 => Some(400_000),
+            4 => Some(394_500),
+            8 => Some(438_500),
+            _ => None,
+        },
+        Network::Testnet => match feature_id {
+            1 | 2 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 14 | 15 | 16 | 17 | 18 | 19 | 21 => Some(0),
+            _ => None,
+        },
+        Network::Regtest => match feature_id {
+            1 | 2 | 6 | 16 | 17 | 18 | 19 | 20 | 23 => Some(0),
+            _ => None,
+        },
     }
 }
 
@@ -124,11 +148,7 @@ impl OmniState {
         if self.activated_features.contains(&feature_id) {
             return true;
         }
-        match (self.network, feature_id) {
-            (Network::Mainnet, FEATURE_DEXMATH) => height >= MAINNET_DEXMATH,
-            (Network::Testnet, FEATURE_DEXMATH | FEATURE_FREEDEX) => true,
-            _ => false,
-        }
+        default_feature_height(self.network, feature_id).is_some_and(|h| height >= h)
     }
 
     pub fn apply_pending_activations(&mut self, height: u32) {
@@ -363,6 +383,17 @@ impl OmniState {
         {
             return Err("DEx property must be MSC or TMSC before FreeDEx".to_string());
         }
+        let creates_or_updates = if version == 0 {
+            amount_for_sale != 0
+        } else {
+            sub_action == 1 || sub_action == 2
+        };
+        if creates_or_updates
+            && self.feature_active(FEATURE_AMOUNTBOUNDS, height)
+            && (amount_desired > MAX_INT_8_BYTES || min_fee > MAX_INT_8_BYTES)
+        {
+            return Err("DEx amount desired or minimum fee out of range".to_string());
+        }
 
         let exists = self
             .dex_offers
@@ -590,9 +621,9 @@ impl OmniState {
         seller: &str,
         amount_paid: u64,
         height: u32,
-    ) -> bool {
+    ) -> Option<(u32, u64)> {
         if amount_paid == 0 {
-            return false;
+            return None;
         }
         let property_id = if !self.feature_active(FEATURE_FREEDEX, height) {
             if self
@@ -606,27 +637,27 @@ impl OmniState {
             {
                 PROPERTY_TMSC
             } else {
-                return false;
+                return None;
             }
         } else {
             match self.dex_offers.keys().find(|(s, _)| s == seller) {
                 Some((_, pid)) => *pid,
-                None => return false,
+                None => return None,
             }
         };
         let key = Self::accept_key(seller, buyer, property_id);
         let Some(accept) = self.dex_accepts.get(&key).cloned() else {
-            return false;
+            return None;
         };
         if accept.btc_desired_original == 0 {
-            return false;
+            return None;
         }
         let mut purchased = if self.feature_active(FEATURE_DEXMATH, height) {
             let num = (amount_paid as u128) * (accept.offer_amount_original as u128);
             let den = accept.btc_desired_original as u128;
             let raw = num.div_ceil(den);
             if raw > MAX_INT_8_BYTES as u128 {
-                return false;
+                return None;
             }
             raw as u64
         } else {
@@ -637,10 +668,10 @@ impl OmniState {
             purchased = accept.remaining;
         }
         if purchased == 0 {
-            return false;
+            return None;
         }
         if self.sub_accept_reserve(seller, property_id, purchased).is_err() {
-            return false;
+            return None;
         }
         self.credit_balance(buyer, property_id, purchased);
         if let Some(a) = self.dex_accepts.get_mut(&key) {
@@ -660,7 +691,7 @@ impl OmniState {
                 }
             }
         }
-        true
+        Some((property_id, purchased))
     }
 }
 
@@ -730,6 +761,40 @@ mod tests {
         let main = OmniState::new(Network::Mainnet);
         assert!(!main.feature_active(FEATURE_DEXMATH, 394_999));
         assert!(main.feature_active(FEATURE_DEXMATH, 395_000));
+        let reg = OmniState::new(Network::Regtest);
+        assert!(reg.feature_active(FEATURE_METADEX, 0));
+        assert!(!reg.feature_active(FEATURE_TRADEALLPAIRS, 0));
+        assert!(main.feature_active(FEATURE_METADEX, 400_000));
+        assert!(!main.feature_active(FEATURE_METADEX, 399_999));
+    }
+
+    #[test]
+    fn snapshot_reload_accepts_zero_desired_btc_offer() {
+        let mut st = OmniState::new(Network::Regtest);
+        st.credit_exodus_purchase("seller", 1, 111, 1_700_000_000);
+        // 1 satoshi of MSC cannot buy a non-zero BTC amount after the pre-DEXMATH clamp.
+        let tiny = st.balance_of("seller", PROPERTY_MSC);
+        assert!(tiny > 0);
+        st.apply_dex_sell(
+            "t1",
+            "seller",
+            120,
+            PROPERTY_MSC,
+            tiny.saturating_mul(10),
+            1,
+            25,
+            1_000,
+            1,
+            1,
+        )
+        .expect("clamped offer");
+        let offer = &st.dex_offers[&("seller".to_string(), PROPERTY_MSC)];
+        let snap = st.to_snapshot_bytes();
+        let restored = OmniState::from_snapshot_bytes(&snap).expect("reload clamped offer");
+        assert_eq!(
+            restored.dex_offers[&("seller".to_string(), PROPERTY_MSC)].amount_original,
+            offer.amount_original
+        );
     }
 
     #[test]

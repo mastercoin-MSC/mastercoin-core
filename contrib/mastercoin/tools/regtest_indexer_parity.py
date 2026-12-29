@@ -308,8 +308,15 @@ def main() -> int:
 
     omnicored = Path(args.omnicored).resolve()
     bin_dir = Path(args.rust_bin_dir).resolve()
-    indexer_bin = bin_dir / "mastercoin-indexer"
-    dlc_bin = bin_dir / "mastercoin-dlc"
+    def resolve_bin(stem: str) -> Path:
+        candidate = bin_dir / stem
+        if candidate.is_file():
+            return candidate
+        exe = bin_dir / f"{stem}.exe"
+        return exe if exe.is_file() else candidate
+
+    indexer_bin = resolve_bin("mastercoin-indexer")
+    dlc_bin = resolve_bin("mastercoin-dlc")
     for p in (omnicored, indexer_bin, dlc_bin):
         if not p.is_file():
             print(f"ERROR: missing binary: {p}", file=sys.stderr)
@@ -420,7 +427,7 @@ def main() -> int:
             stdout=subprocess.DEVNULL,
             stderr=idx_err_fh,
         )
-        wait_for_rpc(idx_url, idx_auth, "omni_getinfo", idx_proc)
+        wait_for_rpc(idx_url, idx_auth, "omni_getinfo", idx_proc, timeout_s=180.0)
 
         # ------------------------------------------------------------------
         # Stage 2: MSC (#1) Exodus purchase + classic DEx (Types 20/22 + pay)

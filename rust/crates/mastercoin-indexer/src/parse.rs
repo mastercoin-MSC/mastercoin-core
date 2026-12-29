@@ -199,7 +199,7 @@ pub enum BlockEvent {
     DexPayment {
         txid: String,
         sender: String,
-        outputs: Vec<(String, u64)>,
+        outputs: Vec<(u32, String, u64)>,
     },
 }
 

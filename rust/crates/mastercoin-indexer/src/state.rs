@@ -162,6 +162,17 @@ pub struct IndexedTxRecord {
     /// Raw on-chain Omni payload bytes as lowercase hex for `omni_getpayload`
     /// (without the 4-byte `"omni"` Class C marker), matching `omnicored`.
     pub payload_hex: String,
+    /// Settled classic DEx purchases carried by a Class A BTC payment.
+    pub dex_purchases: Vec<DexPurchaseRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DexPurchaseRecord {
+    pub vout: u32,
+    pub amount_paid: u64,
+    pub seller: String,
+    pub property_id: u32,
+    pub amount_bought: u64,
 }
 
 impl IndexedTxRecord {
@@ -380,22 +391,29 @@ impl OmniState {
         self.voting = voting;
     }
 
-    fn record_dex_payment(&mut self, txid: &str, buyer: &str, seller: &str, height: u32) {
+    fn record_dex_payment(
+        &mut self,
+        txid: &str,
+        buyer: &str,
+        height: u32,
+        purchases: Vec<DexPurchaseRecord>,
+    ) {
         let block_list = self.block_txs.entry(height).or_default();
         if block_list.iter().any(|t| t == txid) {
             return;
         }
         let position_in_block = block_list.len();
         block_list.push(txid.to_string());
+        let first_seller = purchases.first().map(|p| p.seller.clone());
         self.tx_history.insert(
             txid.to_string(),
             IndexedTxRecord {
                 txid: txid.to_string(),
                 sending_address: buyer.to_string(),
-                reference_address: Some(seller.to_string()),
+                reference_address: first_seller,
                 version: 0,
                 type_int: 0,
-                type_name: "DEx Payment".to_string(),
+                type_name: "DEx Purchase".to_string(),
                 property_id: None,
                 divisible: None,
                 amount_willets: None,
@@ -404,17 +422,20 @@ impl OmniState {
                 block_height: height,
                 position_in_block,
                 payload_hex: String::new(),
+                dex_purchases: purchases.clone(),
             },
         );
         self.address_txs
             .entry(buyer.to_string())
             .or_default()
             .push(txid.to_string());
-        if seller != buyer {
-            self.address_txs
-                .entry(seller.to_string())
-                .or_default()
-                .push(txid.to_string());
+        for purchase in purchases {
+            if purchase.seller != buyer {
+                let list = self.address_txs.entry(purchase.seller).or_default();
+                if list.last() != Some(&txid.to_string()) {
+                    list.push(txid.to_string());
+                }
+            }
         }
     }
 
@@ -828,7 +849,13 @@ impl OmniState {
         if self.feature_active(feature_id, block_height) {
             return Err("feature is already live".to_string());
         }
-        self.pending_activations.insert(feature_id, activation_block);
+        if activation_block <= block_height {
+            self.pending_activations.remove(&feature_id);
+            self.deactivated_features.remove(&feature_id);
+            self.activated_features.insert(feature_id);
+        } else {
+            self.pending_activations.insert(feature_id, activation_block);
+        }
         Ok(())
     }
 
@@ -847,7 +874,30 @@ impl OmniState {
         self.activated_features.remove(&feature_id);
         self.pending_activations.remove(&feature_id);
         self.deactivated_features.insert(feature_id);
+        if feature_id == crate::dex::FEATURE_METADEX {
+            self.shutdown_metadex(false);
+        } else if feature_id == crate::dex::FEATURE_TRADEALLPAIRS {
+            self.shutdown_metadex(true);
+        }
         Ok(())
+    }
+
+    fn shutdown_metadex(&mut self, all_pairs_only: bool) {
+        let seqs: Vec<u64> = self
+            .metadex_orders
+            .iter()
+            .filter(|(_, o)| {
+                !all_pairs_only
+                    || (o.property_for_sale > 2 && o.property_desired > 2)
+            })
+            .map(|(&seq, _)| seq)
+            .collect();
+        for seq in seqs {
+            if let Some(o) = self.metadex_orders.remove(&seq) {
+                let _ = self.reserve_sub(&o.seller, o.property_for_sale, o.remaining_for_sale);
+                let _ = self.credit(&o.seller, o.property_for_sale, o.remaining_for_sale);
+            }
+        }
     }
 
     /// Apply a single parsed Omni Class C transaction at `block_height`.
@@ -980,6 +1030,7 @@ impl OmniState {
                 block_height,
                 position_in_block,
                 payload_hex,
+                dex_purchases: Vec::new(),
             },
         );
         // Secondary address index for `omni_getaddresstxhistory`: sender plus
@@ -1289,11 +1340,8 @@ impl OmniState {
                 // `src/omnicore/tx.cpp:2533-2536` + `rules.cpp:266,322,433`:
                 // While `FEATURE_GRANTEFFECTS` is not activated, Grant triggers passive crowdsale
                 // participation (`GRANTEFFECTS_FEATURE_BLOCK`: mainnet 394500, testnet 0, regtest never).
-                let grant_effects_disabled = match self.network {
-                    Network::Mainnet => block_height >= 394_500,
-                    Network::Testnet => true,
-                    Network::Regtest => false,
-                };
+                let grant_effects_disabled =
+                    self.feature_active(crate::dex::FEATURE_GRANTEFFECTS, block_height);
                 if !grant_effects_disabled && !is_nft {
                     self.apply_crowdsale_participation(
                         &tx.sender,
@@ -1526,6 +1574,9 @@ impl OmniState {
                 property_for_sale,
                 property_desired,
             } => {
+                if !self.feature_active(crate::dex::FEATURE_METADEX, block_height) {
+                    return Err("MetaDEx is not active at this height".to_string());
+                }
                 let to_cancel: Vec<u64> = self
                     .metadex_orders
                     .iter()
@@ -1649,6 +1700,9 @@ impl OmniState {
                 property_desired,
                 amount_desired,
             } => {
+                if !self.feature_active(crate::dex::FEATURE_METADEX, block_height) {
+                    return Err("MetaDEx is not active at this height".to_string());
+                }
                 if *property_for_sale == 0
                     || *property_desired == 0
                     || *amount_for_sale == 0
@@ -1682,6 +1736,9 @@ impl OmniState {
                 Ok(())
             }
             OmniPayload::MetaDexCancelEcosystem { ecosystem } => {
+                if !self.feature_active(crate::dex::FEATURE_METADEX, block_height) {
+                    return Err("MetaDEx is not active at this height".to_string());
+                }
                 if *ecosystem != 1 && *ecosystem != 2 {
                     return Err("MetaDexCancelEcosystem invalid ecosystem".to_string());
                 }
@@ -2274,6 +2331,9 @@ impl OmniState {
         prop_desired: u32,
         amt_desired: u64,
     ) -> Result<(), String> {
+        if !self.feature_active(crate::dex::FEATURE_METADEX, block_height) {
+            return Err("MetaDEx is not active at this height".to_string());
+        }
         if prop_sale == 0 || prop_desired == 0 || prop_sale == prop_desired {
             return Err("MetaDexTrade requires distinct non-zero properties".to_string());
         }
@@ -2301,16 +2361,14 @@ impl OmniState {
         }
         // Mainnet consensus parity (`src/omnicore/rules.cpp:269`, `tx.cpp` `logicMath_MetaDExTrade`):
         // trading non-OMNI/TOMNI pairs on mainnet requires `TRADEALLPAIRS_FEATURE_BLOCK = 438500`.
-        if self.network == Network::Mainnet
-            && block_height < 438_500
+        if !self.feature_active(crate::dex::FEATURE_TRADEALLPAIRS, block_height)
             && prop_sale != 1
             && prop_desired != 1
             && prop_sale != 2
             && prop_desired != 2
         {
             return Err(
-                "non-OMNI MetaDexTrade pair rejected on mainnet before TRADEALLPAIRS (438500)"
-                    .to_string(),
+                "non-OMNI MetaDexTrade pair rejected before TRADEALLPAIRS".to_string(),
             );
         }
 
@@ -3185,9 +3243,6 @@ impl OmniState {
                 };
                 if offer.amount_original == 0
                     || offer.amount_original > MAX_INT_8_BYTES
-                    || offer.btc_desired_original == 0
-                    || offer.btc_desired_original > MAX_INT_8_BYTES
-                    || offer.min_fee > MAX_INT_8_BYTES
                     || offer.payment_window == 0
                     || offer.seller != seller
                     || offer.property_id != pid
@@ -3219,8 +3274,6 @@ impl OmniState {
                     || acc.remaining > MAX_INT_8_BYTES
                     || acc.offer_amount_original == 0
                     || acc.offer_amount_original > MAX_INT_8_BYTES
-                    || acc.btc_desired_original == 0
-                    || acc.btc_desired_original > MAX_INT_8_BYTES
                     || acc.payment_window == 0
                     || acc.seller != seller
                     || acc.buyer != buyer
@@ -4138,14 +4191,23 @@ impl ReorgSafeIndexer {
                     let prev_balances = self.state.balances.clone();
                     let prev_reserved = self.state.reserved.clone();
                     let prev_properties = self.state.properties.clone();
-                    let mut settled_seller = None;
-                    for (seller, sats) in outputs {
-                        if self.state.apply_dex_payment(sender, seller, *sats, height) {
-                            settled_seller = Some(seller.clone());
+                    let mut purchases = Vec::new();
+                    for (vout, seller, sats) in outputs {
+                        if let Some((property_id, amount_bought)) =
+                            self.state.apply_dex_payment(sender, seller, *sats, height)
+                        {
+                            purchases.push(DexPurchaseRecord {
+                                vout: *vout,
+                                amount_paid: *sats,
+                                seller: seller.clone(),
+                                property_id,
+                                amount_bought,
+                            });
                         }
                     }
-                    if let Some(seller) = settled_seller {
-                        self.state.record_dex_payment(txid, sender, &seller, height);
+                    if !purchases.is_empty() {
+                        self.state
+                            .record_dex_payment(txid, sender, height, purchases);
                     }
                     self.state.record_state_deltas(
                         height,
