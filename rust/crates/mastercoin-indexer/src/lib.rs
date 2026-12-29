@@ -2519,4 +2519,110 @@ mod tests {
         assert_eq!(idx.state.balance_of(&sender, 1), 10_000_000);
         assert_eq!(idx.state.balance_of(&sender, 2), 10_000_000);
     }
+
+    #[test]
+    fn class_c_payload_without_vin0_sender_credits_nobody() {
+        let parsed_sender = addr(12, Network::Regtest);
+        let ab_sender = addr(13, Network::Regtest);
+        let recip = addr(14, Network::Regtest);
+        let mut idx = ReorgSafeIndexer::new(Network::Regtest, 16);
+        seed_msc(&mut idx, &parsed_sender, 1_000_000_000);
+
+        // `parseTransaction` returns -109/-110 when the Class C sender cannot
+        // be identified, so neither the Exodus purchase nor the payload applies
+        // (`omnicore.cpp:982-993`, `:1918-1927`).
+        let send = omni_tx(
+            0xa6,
+            &parsed_sender,
+            Some(&recip),
+            OmniPayload::SimpleSend {
+                property_id: 1,
+                amount: 1,
+            },
+        );
+        idx.connect_block_events(
+            200,
+            "hash200".into(),
+            1_700_000_000,
+            &[BlockEvent::Candidate(ParsedBlockTx {
+                has_class_c_marker: true,
+                class_c_sender: None,
+                class_c: Some(send),
+                class_ab_sender: Some(ab_sender.clone()),
+                invested_sats: 100_000,
+                dex_payment_txid: String::new(),
+                dex_outputs: Vec::new(),
+                class_a_empty_packet: false,
+            })],
+        );
+        assert_eq!(idx.state.balance_of(&parsed_sender, 1), 1_000_000_000);
+        assert_eq!(idx.state.balance_of(&ab_sender, 1), 0);
+        assert_eq!(idx.state.balance_of(&recip, 1), 0);
+    }
+
+    #[test]
+    fn class_c_marker_without_sender_or_payload_credits_nobody() {
+        let ab_sender = addr(15, Network::Regtest);
+        let mut idx = ReorgSafeIndexer::new(Network::Regtest, 16);
+        idx.connect_block_events(
+            200,
+            "hash200".into(),
+            1_700_000_000,
+            &[BlockEvent::Candidate(ParsedBlockTx {
+                has_class_c_marker: true,
+                class_c_sender: None,
+                class_c: None,
+                class_ab_sender: Some(ab_sender.clone()),
+                invested_sats: 100_000,
+                dex_payment_txid: String::new(),
+                dex_outputs: Vec::new(),
+                class_a_empty_packet: false,
+            })],
+        );
+        assert_eq!(idx.state.balance_of(&ab_sender, 1), 0);
+    }
+
+    #[test]
+    fn dual_purchase_after_class_c_deactivation_credits_class_ab_sender() {
+        let steward = addr(16, Network::Regtest);
+        let vin0 = addr(17, Network::Regtest);
+        let ab_sender = addr(18, Network::Regtest);
+        let mut idx = ReorgSafeIndexer::new(Network::Regtest, 16);
+
+        idx.connect_block_events(
+            200,
+            "hash200".into(),
+            0,
+            &[class_c_candidate(
+                Some(omni_tx(
+                    0xd5,
+                    &steward,
+                    None,
+                    OmniPayload::DeactivateFeature { feature_id: 1 },
+                )),
+                Some(steward.clone()),
+                0,
+            )],
+        );
+
+        // With Class C off, `GetEncodingClass` ignores the OP_RETURN marker and
+        // `parseTransaction` uses the Class A/B largest-input sender.
+        idx.connect_block_events(
+            201,
+            "hash201".into(),
+            1_700_000_000,
+            &[BlockEvent::Candidate(ParsedBlockTx {
+                has_class_c_marker: true,
+                class_c_sender: Some(vin0.clone()),
+                class_c: None,
+                class_ab_sender: Some(ab_sender.clone()),
+                invested_sats: 100_000,
+                dex_payment_txid: String::new(),
+                dex_outputs: Vec::new(),
+                class_a_empty_packet: false,
+            })],
+        );
+        assert_eq!(idx.state.balance_of(&ab_sender, 1), 10_000_000);
+        assert_eq!(idx.state.balance_of(&vin0, 1), 0);
+    }
 }

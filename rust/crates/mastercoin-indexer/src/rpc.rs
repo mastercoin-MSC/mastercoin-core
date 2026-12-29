@@ -408,23 +408,12 @@ pub fn parse_getblock_v3_block_events(
 
         let has_class_c_marker =
             mastercoin_wire::script::extract_tx_omni_class_c_payload(&tx).is_some();
+        let mut vin_prevouts = Vec::with_capacity(vin_objs.len());
+        for vin in &vin_objs {
+            vin_prevouts.push(vin_prevout_spk(vin)?);
+        }
         let class_c_sender = if has_class_c_marker {
-            let prevout_obj = extract_top_level_json_raw(vin0, "prevout")
-                .ok_or("missing vin[0].prevout (requires bitcoind/omnicored verbosity=3)")?;
-            let spk_obj = extract_top_level_json_raw(prevout_obj, "scriptPubKey")
-                .ok_or("missing vin[0].prevout.scriptPubKey")?;
-            let spk_hex = extract_top_level_json_str(spk_obj, "hex")
-                .ok_or("missing vin[0].prevout.scriptPubKey.hex")?;
-            let spk_bytes =
-                hex::decode(&spk_hex).map_err(|e| format!("invalid prevout spk hex: {}", e))?;
-            match script_pubkey_to_address(&spk_bytes, network) {
-                Some(sender_addr)
-                    if is_allowed_input_type(&sender_addr.kind, network, block_height) =>
-                {
-                    Some(sender_addr.encode())
-                }
-                _ => None,
-            }
+            class_c_sender_from_prevouts(&vin_prevouts, tx.outputs.len(), network, block_height)
         } else {
             None
         };
@@ -459,10 +448,11 @@ pub fn parse_getblock_v3_block_events(
 
         let sale = crowdsale_address(network, block_height);
         let exo = exodus_address(network);
-        let mut invested = 0u64;
+        let invested = first_crowdsale_investment(&tx, sale, network);
         let mut payments = Vec::new();
         let mut has_exodus = false;
-        let mut has_money = false;
+        let has_money = invested.is_some();
+        let invested = invested.unwrap_or(0);
         let mut has_multisig = false;
         for (vout, outp) in tx.outputs.iter().enumerate() {
             if is_multisig_script(&outp.script_pubkey) {
@@ -475,10 +465,6 @@ pub fn parse_getblock_v3_block_events(
                 continue;
             }
             let encoded = addr.encode();
-            if encoded == sale && invested == 0 {
-                invested = outp.value;
-                has_money = true;
-            }
             if encoded == exo {
                 has_exodus = true;
                 continue;
@@ -505,6 +491,86 @@ pub fn parse_getblock_v3_block_events(
     Ok(out)
 }
 
+/// First output paying the crowdsale address, matching `HandleExodusPurchase`
+/// (`omnicore.cpp:1385-1391`): `ExtractDestination` and then `break`, even if
+/// that output's value is zero. A later non-zero payment to the same address
+/// is ignored.
+fn first_crowdsale_investment(tx: &Transaction, sale: &str, network: Network) -> Option<u64> {
+    for outp in &tx.outputs {
+        let Some(addr) = script_pubkey_to_address(&outp.script_pubkey, network) else {
+            continue;
+        };
+        if addr.encode() == sale {
+            return Some(outp.value);
+        }
+    }
+    None
+}
+
+fn vin_prevout_spk(vin: &str) -> Result<Vec<u8>, String> {
+    let prevout_obj = extract_top_level_json_raw(vin, "prevout")
+        .ok_or("missing vin.prevout (requires bitcoind/omnicored verbosity=3)")?;
+    let spk_obj = extract_top_level_json_raw(prevout_obj, "scriptPubKey")
+        .ok_or("missing vin.prevout.scriptPubKey")?;
+    let spk_hex = extract_top_level_json_str(spk_obj, "hex")
+        .ok_or("missing vin.prevout.scriptPubKey.hex")?;
+    hex::decode(&spk_hex).map_err(|e| format!("invalid prevout spk hex: {}", e))
+}
+
+/// QSB inputs are allowed on testnet/regtest from height 0 and never on mainnet
+/// (`rules.cpp` `QSB_BLOCK`).
+fn qsb_inputs_allowed(network: Network, _block_height: u32) -> bool {
+    network != Network::Mainnet
+}
+
+fn input_sender_address(spk: &[u8], network: Network, block_height: u32) -> Option<String> {
+    if let Some(addr) = script_pubkey_to_address(spk, network) {
+        if is_allowed_input_type(&addr.kind, network, block_height) {
+            return Some(addr.encode());
+        }
+        return None;
+    }
+    if !qsb_inputs_allowed(network, block_height) {
+        return None;
+    }
+    let rec = mastercoin_wire::recognize_qsb_bare(spk)?;
+    mastercoin_wire::encode_qsb_address(&rec.qsb_id, network).ok()
+}
+
+/// Class C sender selection from `parseTransaction` (`omnicore.cpp:940-993`).
+/// Default is `vin[0]`. When QSB inputs are allowed, exactly one `QSB_BARE`
+/// input becomes the sender if its index is `>= vout` count; two or more QSB
+/// inputs, or a QSB input inside the output range, fail closed.
+fn class_c_sender_from_prevouts(
+    prevouts: &[Vec<u8>],
+    vout_count: usize,
+    network: Network,
+    block_height: u32,
+) -> Option<String> {
+    let mut vin_n = 0usize;
+    if qsb_inputs_allowed(network, block_height) {
+        let mut qsb_count = 0usize;
+        let mut qsb_vin_idx = 0usize;
+        for (i, spk) in prevouts.iter().enumerate() {
+            if mastercoin_wire::recognize_qsb_bare(spk).is_some() {
+                qsb_count += 1;
+                qsb_vin_idx = i;
+            }
+        }
+        if qsb_count > 1 {
+            return None;
+        }
+        if qsb_count == 1 {
+            if qsb_vin_idx < vout_count {
+                return None;
+            }
+            vin_n = qsb_vin_idx;
+        }
+    }
+    let spk = prevouts.get(vin_n)?;
+    input_sender_address(spk, network, block_height)
+}
+
 fn class_ab_sender(
     vin_objs: &[&str],
     network: Network,
@@ -520,16 +586,13 @@ fn class_ab_sender(
             .ok_or("missing vin.prevout.scriptPubKey.hex")?;
         let spk_bytes =
             hex::decode(&spk_hex).map_err(|e| format!("invalid prevout spk hex: {}", e))?;
-        let Some(addr) = script_pubkey_to_address(&spk_bytes, network) else {
+        let Some(sender) = input_sender_address(&spk_bytes, network, block_height) else {
             return Ok(None);
         };
-        if !is_allowed_input_type(&addr.kind, network, block_height) {
-            return Ok(None);
-        }
         let sats = extract_top_level_json_raw(prevout_obj, "value")
             .and_then(|v| json_btc_to_sats(v.trim()))
             .unwrap_or(0);
-        *sums.entry(addr.encode()).or_insert(0) += sats;
+        *sums.entry(sender).or_insert(0) += sats;
     }
     let mut best: Option<(String, u64)> = None;
     for (addr, sum) in sums {
@@ -1046,5 +1109,90 @@ mod tests {
         slot34.extend_from_slice(&[0x11; 34]);
         slot34.extend_from_slice(&[0x51, 0xae]);
         assert!(is_multisig_script(&slot34));
+    }
+
+    fn p2pkh_script(tag: u8, network: Network) -> Vec<u8> {
+        mastercoin_wire::Address::p2pkh_from_pubkey(&[tag; 33], network).script_pubkey()
+    }
+
+    fn synthetic_qsb_script() -> Vec<u8> {
+        let mut s = Vec::new();
+        s.push(71);
+        s.extend_from_slice(&[0x00u8; 71]);
+        s.extend_from_slice(&[0x78, 0xad, 0xa6, 0x7c, 0xad]);
+        for i in 0..40 {
+            s.push(20);
+            for j in 0..20 {
+                s.push(((i * 20 + j) & 0xff) as u8);
+            }
+        }
+        while s.len() < 6000 {
+            s.push(64);
+            s.extend_from_slice(&[0x01u8; 64]);
+        }
+        s
+    }
+
+    #[test]
+    fn first_zero_value_crowdsale_output_blocks_later_payment() {
+        let network = Network::Regtest;
+        let sale = crate::dex::crowdsale_address(network, 200);
+        let sale_spk = mastercoin_wire::Address::parse(sale)
+            .unwrap()
+            .script_pubkey();
+        let tx = Transaction {
+            version: 2,
+            inputs: Vec::new(),
+            outputs: vec![
+                mastercoin_wire::TxOut {
+                    value: 0,
+                    script_pubkey: sale_spk.clone(),
+                },
+                mastercoin_wire::TxOut {
+                    value: 100_000,
+                    script_pubkey: sale_spk,
+                },
+            ],
+            lock_time: 0,
+        };
+        assert_eq!(first_crowdsale_investment(&tx, sale, network), Some(0));
+    }
+
+    #[test]
+    fn class_c_qsb_sender_follows_parse_transaction_rules() {
+        let network = Network::Regtest;
+        let p2pkh = p2pkh_script(1, network);
+        let qsb = synthetic_qsb_script();
+        let qsb_addr = mastercoin_wire::encode_qsb_address(
+            &mastercoin_wire::recognize_qsb_bare(&qsb).unwrap().qsb_id,
+            network,
+        )
+        .unwrap();
+
+        // One QSB input at index >= vout count becomes the Class C sender.
+        assert_eq!(
+            class_c_sender_from_prevouts(&[p2pkh.clone(), qsb.clone()], 1, network, 200),
+            Some(qsb_addr)
+        );
+        // QSB input index inside the output range fails closed (`-112`).
+        assert_eq!(
+            class_c_sender_from_prevouts(&[p2pkh.clone(), qsb.clone()], 2, network, 200),
+            None
+        );
+        // Two QSB inputs fail closed (`-111`).
+        assert_eq!(
+            class_c_sender_from_prevouts(&[qsb.clone(), qsb.clone()], 1, network, 200),
+            None
+        );
+        // Mainnet never allows QSB inputs (`QSB_BLOCK = NEVER_ACTIVATED_BLOCK`).
+        assert_eq!(
+            class_c_sender_from_prevouts(&[qsb], 0, Network::Mainnet, 500_000),
+            None
+        );
+        // No QSB input: sender is vin[0].
+        assert_eq!(
+            class_c_sender_from_prevouts(&[p2pkh.clone()], 1, network, 200),
+            input_sender_address(&p2pkh, network, 200)
+        );
     }
 }

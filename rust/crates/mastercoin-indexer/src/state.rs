@@ -4135,26 +4135,26 @@ impl ReorgSafeIndexer {
             .feature_active(crate::dex::FEATURE_CLASS_C, height);
         if class_c_live && tx.has_class_c_marker {
             // `ProcessTransaction` (`omnicore.cpp`) runs `HandleExodusPurchase`
-            // for every `parseTransaction` success (`pop_ret >= 0`), then
-            // `interpretPacket`. A Class C marker with an identified sender is
-            // that success even when the payload fails to decode, so the Exodus
-            // credit still applies and Class A/B handling stays suppressed.
-            let Some(sender) = tx
-                .class_c_sender
-                .clone()
-                .or_else(|| tx.class_c.as_ref().map(|parsed| parsed.sender.clone()))
-            else {
+            // only when `parseTransaction` succeeds (`pop_ret >= 0`). A Class C
+            // marker whose `vin[0]` sender cannot be identified, or whose input
+            // type is disallowed, returns -108/-109/-110 and credits nobody
+            // (`omnicore.cpp:982-993`). Do not fall back to `class_c.sender`.
+            // A successful parse still credits Exodus when the payload later
+            // fails to decode, and Class A/B handling stays suppressed.
+            let Some(sender) = tx.class_c_sender.clone() else {
                 return Vec::new();
             };
             let mut out = Vec::new();
             if tx.invested_sats > 0 {
                 out.push(crate::parse::BlockEvent::ExodusPurchase {
-                    sender,
+                    sender: sender.clone(),
                     invested_sats: tx.invested_sats,
                 });
             }
             if let Some(parsed) = tx.class_c.clone() {
-                out.push(crate::parse::BlockEvent::Omni(parsed));
+                if parsed.sender == sender {
+                    out.push(crate::parse::BlockEvent::Omni(parsed));
+                }
             }
             return out;
         }
