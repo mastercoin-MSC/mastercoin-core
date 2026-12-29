@@ -240,6 +240,21 @@ impl BitcoinRpcClient {
         network: Network,
         block_height: u32,
     ) -> Result<(Option<String>, u64, Vec<BlockEvent>), String> {
+        self.fetch_block_omni_txs_with_meta_class_c(
+            block_hash,
+            network,
+            block_height,
+            default_class_c_enabled(network, block_height),
+        )
+    }
+
+    pub fn fetch_block_omni_txs_with_meta_class_c(
+        &self,
+        block_hash: &str,
+        network: Network,
+        block_height: u32,
+        class_c_enabled: bool,
+    ) -> Result<(Option<String>, u64, Vec<BlockEvent>), String> {
         let resp = self.call("getblock", &format!("[\"{}\",3]", block_hash))?;
         let res_obj = extract_top_level_json_raw(&resp, "result")
             .ok_or("missing result object in getblock response")?;
@@ -259,7 +274,7 @@ impl BitcoinRpcClient {
         if block_time == 0 {
             return Err("block 'time' must be non-zero".to_string());
         }
-        let events = parse_getblock_v3_block_events(&resp, network, block_height)?;
+        let events = parse_getblock_v3_block_events(&resp, network, block_height, class_c_enabled)?;
         Ok((prev, block_time, events))
     }
 
@@ -322,7 +337,12 @@ pub fn parse_getblock_v3_omni_txs(
     network: Network,
     block_height: u32,
 ) -> Result<Vec<ParsedOmniTx>, String> {
-    Ok(parse_getblock_v3_block_events(block_json, network, block_height)?
+    Ok(parse_getblock_v3_block_events(
+        block_json,
+        network,
+        block_height,
+        default_class_c_enabled(network, block_height),
+    )?
         .into_iter()
         .filter_map(|e| match e {
             BlockEvent::Omni(tx) => Some(tx),
@@ -357,10 +377,15 @@ fn json_btc_to_sats(raw: &str) -> Option<u64> {
 
 /// Parse every non-coinbase transaction in a `getblock(..., 3)` result into
 /// Class C payloads, Exodus purchases, and Class A DEx payments.
+fn default_class_c_enabled(network: Network, block_height: u32) -> bool {
+    crate::state::OmniState::new(network).feature_active(crate::dex::FEATURE_CLASS_C, block_height)
+}
+
 pub fn parse_getblock_v3_block_events(
     block_json: &str,
     network: Network,
     block_height: u32,
+    class_c_enabled: bool,
 ) -> Result<Vec<BlockEvent>, String> {
     let tx_arr_rest = extract_json_raw(block_json, "tx")
         .ok_or("missing tx array in getblock response")?
@@ -388,8 +413,7 @@ pub fn parse_getblock_v3_block_events(
         let tx = Transaction::deserialize(&raw_tx)
             .map_err(|e| format!("Transaction::deserialize failed: {}", e))?;
 
-        let class_c_allowed = network != Network::Mainnet || block_height >= 395_000;
-        let has_class_c = class_c_allowed
+        let has_class_c = class_c_enabled
             && mastercoin_wire::script::extract_tx_omni_class_c_payload(&tx).is_some();
         let sender = if has_class_c {
             let prevout_obj = extract_top_level_json_raw(vin0, "prevout")
@@ -525,9 +549,55 @@ fn class_ab_sender(
     Ok(best.map(|(addr, _)| addr))
 }
 
+fn read_script_push(spk: &[u8], pos: usize) -> Option<(usize, usize)> {
+    let op = *spk.get(pos)?;
+    if (1..=75).contains(&op) {
+        let len = op as usize;
+        let start = pos + 1;
+        let end = start.checked_add(len)?;
+        if end > spk.len() {
+            return None;
+        }
+        return Some((len, end));
+    }
+    if op == 0x4c {
+        let len = *spk.get(pos + 1)? as usize;
+        let start = pos + 2;
+        let end = start.checked_add(len)?;
+        if end > spk.len() {
+            return None;
+        }
+        return Some((len, end));
+    }
+    if op == 0x4d {
+        let len = u16::from_le_bytes([*spk.get(pos + 1)?, *spk.get(pos + 2)?]) as usize;
+        let start = pos + 3;
+        let end = start.checked_add(len)?;
+        if end > spk.len() {
+            return None;
+        }
+        return Some((len, end));
+    }
+    if op == 0x4e {
+        let len = u32::from_le_bytes([
+            *spk.get(pos + 1)?,
+            *spk.get(pos + 2)?,
+            *spk.get(pos + 3)?,
+            *spk.get(pos + 4)?,
+        ]) as usize;
+        let start = pos + 5;
+        let end = start.checked_add(len)?;
+        if end > spk.len() {
+            return None;
+        }
+        return Some((len, end));
+    }
+    None
+}
+
 fn is_multisig_script(spk: &[u8]) -> bool {
-    // Bitcoin Core `Solver` MULTISIG: `OP_M <pubkeys...> OP_N OP_CHECKMULTISIG`.
-    // A trailing `0xae` alone is not enough: `OP_RETURN` payloads can end in `0xae`.
+    // `omnicored` `SafeSolver` MULTISIG: `OP_M <33..=65-byte pushes...> OP_N OP_CHECKMULTISIG`.
+    // Pushes may use direct opcodes or `OP_PUSHDATA1/2/4`. Counts are `OP_1..=OP_16`.
     if spk.len() < 4 || spk[spk.len() - 1] != 0xae {
         return false;
     }
@@ -537,28 +607,24 @@ fn is_multisig_script(spk: &[u8]) -> bool {
     }
     let mut pos = 1usize;
     let mut keys = 0u8;
-    while pos < spk.len() - 2 {
-        let op = spk[pos];
-        pos += 1;
-        let key_len = if (33..=75).contains(&op) {
-            op as usize
-        } else {
-            return false;
-        };
-        if pos + key_len > spk.len() - 2 {
-            return false;
+    while let Some((len, next)) = read_script_push(spk, pos) {
+        if !(33..=65).contains(&len) {
+            break;
         }
-        if key_len != 33 && key_len != 65 {
-            return false;
-        }
-        pos += key_len;
+        pos = next;
         keys = keys.saturating_add(1);
+        if keys > 16 {
+            return false;
+        }
     }
-    if pos != spk.len() - 2 {
+    if pos + 1 >= spk.len() {
         return false;
     }
     let n = spk[pos];
-    (0x51..=0x60).contains(&n) && keys == n - 0x50 && m - 0x50 <= keys
+    pos + 2 == spk.len()
+        && (0x51..=0x60).contains(&n)
+        && keys == n - 0x50
+        && m - 0x50 <= keys
 }
 
 fn class_a_script_hex(spk: &[u8]) -> Option<String> {
@@ -979,5 +1045,14 @@ mod tests {
         ms.extend_from_slice(&[0x02; 33]);
         ms.extend_from_slice(&[0x51, 0xae]);
         assert!(is_multisig_script(&ms));
+        // SafeSolver accepts OP_PUSHDATA1 key pushes and 34-byte slots.
+        let mut pushdata = vec![0x51, 0x4c, 33];
+        pushdata.extend_from_slice(&[0x02; 33]);
+        pushdata.extend_from_slice(&[0x51, 0xae]);
+        assert!(is_multisig_script(&pushdata));
+        let mut slot34 = vec![0x51, 34];
+        slot34.extend_from_slice(&[0x11; 34]);
+        slot34.extend_from_slice(&[0x51, 0xae]);
+        assert!(is_multisig_script(&slot34));
     }
 }

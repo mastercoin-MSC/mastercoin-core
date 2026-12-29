@@ -89,7 +89,7 @@ fn default_feature_height(network: Network, feature_id: u16) -> Option<u32> {
             _ => None,
         },
         Network::Regtest => match feature_id {
-            1 | 2 | 6 | 16 | 17 | 18 | 19 | 20 | 23 => Some(0),
+            1 | 2 | 6 | 16 | 17 | 19 | 20 | 26 => Some(0),
             _ => None,
         },
     }
@@ -766,6 +766,9 @@ mod tests {
         assert!(!reg.feature_active(FEATURE_TRADEALLPAIRS, 0));
         assert!(main.feature_active(FEATURE_METADEX, 400_000));
         assert!(!main.feature_active(FEATURE_METADEX, 399_999));
+        assert!(!reg.feature_active(18, 0));
+        assert!(reg.feature_active(26, 0));
+        assert!(!reg.feature_active(23, 0));
     }
 
     #[test]

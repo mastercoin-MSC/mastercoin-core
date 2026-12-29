@@ -203,7 +203,11 @@ fn cmd_sync(args: &[String]) -> Result<(), String> {
     if start_height <= tip {
         for h in start_height..=tip {
             let hash = client.get_block_hash(h)?;
-            let (_prev, block_time, events) = client.fetch_block_omni_txs_with_meta(&hash, network, h)?;
+            let class_c_enabled = indexer
+                .state
+                .feature_active(mastercoin_indexer::dex::FEATURE_CLASS_C, h);
+            let (_prev, block_time, events) =
+                client.fetch_block_omni_txs_with_meta_class_c(&hash, network, h, class_c_enabled)?;
             indexer.connect_block_events(h, hash, block_time, &events);
         }
     }

@@ -102,7 +102,7 @@ def wait_for_rpc(url: str, auth: str, method: str, proc: subprocess.Popen, timeo
     raise RuntimeError(f"timed out waiting for {method} at {url}: {last_err}")
 
 
-def run_json_cli(cmd: list[str], timeout: float = 60.0) -> dict:
+def run_json_cli(cmd: list[str], timeout: float = 240.0) -> dict:
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     if proc.returncode != 0:
         raise RuntimeError(

@@ -177,7 +177,14 @@ pub fn sync_indexer_once(
     let mut connected = 0u32;
     for h in start_h..=live_tip {
         let hash = client.get_block_hash(h)?;
-        let (prev_hash, block_time, events) = client.fetch_block_omni_txs_with_meta(&hash, network, h)?;
+        let class_c_enabled = {
+            let guard = shared.read().map_err(|_| "indexer lock poisoned")?;
+            guard
+                .state
+                .feature_active(crate::dex::FEATURE_CLASS_C, h)
+        };
+        let (prev_hash, block_time, events) =
+            client.fetch_block_omni_txs_with_meta_class_c(&hash, network, h, class_c_enabled)?;
         let mut guard = shared.write().map_err(|_| "indexer lock poisoned")?;
         if guard.state.tip_height + 1 != h {
             break;

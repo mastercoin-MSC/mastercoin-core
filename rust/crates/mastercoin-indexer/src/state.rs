@@ -1574,7 +1574,9 @@ impl OmniState {
                 property_for_sale,
                 property_desired,
             } => {
-                if !self.feature_active(crate::dex::FEATURE_METADEX, block_height) {
+                if !self.feature_active(crate::dex::FEATURE_METADEX, block_height)
+                    && !crate::dex::is_test_ecosystem_property(*property_for_sale)
+                {
                     return Err("MetaDEx is not active at this height".to_string());
                 }
                 let to_cancel: Vec<u64> = self
@@ -1700,7 +1702,9 @@ impl OmniState {
                 property_desired,
                 amount_desired,
             } => {
-                if !self.feature_active(crate::dex::FEATURE_METADEX, block_height) {
+                if !self.feature_active(crate::dex::FEATURE_METADEX, block_height)
+                    && !crate::dex::is_test_ecosystem_property(*property_for_sale)
+                {
                     return Err("MetaDEx is not active at this height".to_string());
                 }
                 if *property_for_sale == 0
@@ -1736,7 +1740,7 @@ impl OmniState {
                 Ok(())
             }
             OmniPayload::MetaDexCancelEcosystem { ecosystem } => {
-                if !self.feature_active(crate::dex::FEATURE_METADEX, block_height) {
+                if !self.feature_active(crate::dex::FEATURE_METADEX, block_height) && *ecosystem != 2 {
                     return Err("MetaDEx is not active at this height".to_string());
                 }
                 if *ecosystem != 1 && *ecosystem != 2 {
@@ -2331,7 +2335,9 @@ impl OmniState {
         prop_desired: u32,
         amt_desired: u64,
     ) -> Result<(), String> {
-        if !self.feature_active(crate::dex::FEATURE_METADEX, block_height) {
+        if !self.feature_active(crate::dex::FEATURE_METADEX, block_height)
+            && !crate::dex::is_test_ecosystem_property(prop_sale)
+        {
             return Err("MetaDEx is not active at this height".to_string());
         }
         if prop_sale == 0 || prop_desired == 0 || prop_sale == prop_desired {
@@ -3434,7 +3440,7 @@ impl OmniState {
 fn known_feature_id(feature_id: u16) -> bool {
     matches!(
         feature_id,
-        1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23
+        1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 26
     )
 }
 
