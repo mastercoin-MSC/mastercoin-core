@@ -1657,4 +1657,75 @@ mod tests {
             .expect("confirmed imported note must unshield");
         assert_eq!(pool.apply_wire(&wire_of(net, &exit.pt), None), 0);
     }
+
+    #[test]
+    fn unified_private_addresses_v0_and_v1_roundtrip_and_refusals() {
+        let cases = [
+            (LedgerNetwork::Mainnet, "msc1", 63usize, 116usize),
+            (LedgerNetwork::Signet, "smsc1", 64usize, 117usize),
+            (LedgerNetwork::Testnet, "tmsc1", 64usize, 117usize),
+            (LedgerNetwork::Regtest, "rmsc1", 64usize, 117usize),
+        ];
+        let mcqr_root = [0x42u8; 32];
+        let mut generated = Vec::new();
+        for (net, prefix, v0_len, v1_len) in cases {
+            let w = Wallet::generate(net);
+            let pk_hash = w.stark_keypair().1;
+
+            let addr_v0 = w.private_address();
+            assert!(
+                addr_v0.starts_with(prefix),
+                "{net:?} v0 {addr_v0} must start with {prefix}"
+            );
+            assert_eq!(addr_v0.len(), v0_len, "{net:?} v0 length");
+            assert_eq!(decode_recipient(net, &addr_v0).expect("decode v0"), pk_hash);
+
+            let addr_v1 = mastercoin_stark::encode_private_mcqr_address(
+                net,
+                &pk_hash,
+                mastercoin_stark::McqrScheme::HashMerkleWotsSha256,
+                &mcqr_root,
+            )
+            .expect("encode v1");
+            assert!(
+                addr_v1.starts_with(prefix),
+                "{net:?} v1 {addr_v1} must start with {prefix}"
+            );
+            assert_eq!(addr_v1.len(), v1_len, "{net:?} v1 length");
+            assert_eq!(decode_recipient(net, &addr_v1).expect("decode v1"), pk_hash);
+
+            generated.push((net, addr_v0, addr_v1));
+        }
+
+        // All 12 ordered cross-network pairs refuse for both v0 and v1.
+        for (minted, v0, v1) in &generated {
+            for (presented, _, _, _) in cases {
+                if presented != *minted {
+                    assert!(
+                        decode_recipient(presented, v0).is_err(),
+                        "{minted:?} v0 must fail on {presented:?}"
+                    );
+                    assert!(
+                        decode_recipient(presented, v1).is_err(),
+                        "{minted:?} v1 must fail on {presented:?}"
+                    );
+                }
+            }
+        }
+
+        // Legacy and internal pool prefixes fail closed.
+        for legacy in [
+            format!("smscp1{}", "q".repeat(59)),
+            format!("mscp1{}", "q".repeat(59)),
+            format!("tmscp1{}", "q".repeat(59)),
+            format!("rmscp1{}", "q".repeat(59)),
+            format!("mscq1{}", "q".repeat(59)),
+            format!("mscpool1{}", "q".repeat(2007)),
+        ] {
+            assert!(
+                decode_recipient(LedgerNetwork::Signet, &legacy).is_err(),
+                "legacy/pool address {legacy} must be refused"
+            );
+        }
+    }
 }

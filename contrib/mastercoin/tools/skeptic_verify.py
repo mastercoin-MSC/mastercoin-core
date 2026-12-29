@@ -73,6 +73,9 @@ CORE_ZERO_DEP_CRATES = (
 
 DEP_SECTIONS = ("dependencies", "dev-dependencies", "build-dependencies")
 
+# PR #1026 review: wallet catalog custody may use these audited RustCrypto crates.
+SHIELDED_CUSTODY_CRATES = frozenset({"chacha20poly1305", "argon2"})
+
 
 @dataclass
 class CheckResult:
@@ -392,6 +395,8 @@ def _collect_external_deps(
         if not isinstance(deps, dict):
             continue
         for dep_name, spec in deps.items():
+            if crate_name == "mastercoin-shielded" and dep_name in SHIELDED_CUSTODY_CRATES:
+                continue
             # Only pure local workspace path dependencies resolving inside CORE_ZERO_DEP_CRATES
             # (with no registry/git/version/workspace inheritance) are allowed.
             is_allowed_local = False
