@@ -12,6 +12,21 @@
 #include <chrono>
 #include <thread>
 
+namespace {
+// Consistent snapshot of pool accounting. GetStats() reads Size() and the
+// atomic counters in separate steps, so a worker push landing mid-read can
+// skew one sample; retry until size + acquired == generated, which holds
+// exactly whenever no push/acquire interleaved with the reads.
+QSBPreGenPool::Stats ConsistentStats(const QSBPreGenPool& pool)
+{
+    for (int attempt = 0; attempt < 1000; ++attempt) {
+        QSBPreGenPool::Stats s = pool.GetStats();
+        if (s.current_size + s.total_acquired == s.total_generated) return s;
+    }
+    return pool.GetStats();
+}
+} // namespace
+
 BOOST_FIXTURE_TEST_SUITE(qsb_pregen_pool_tests, BasicTestingSetup)
 
 // ---------------------------------------------------------------------------
@@ -103,14 +118,23 @@ BOOST_AUTO_TEST_CASE(acquire_removes_entry)
 
     QSBPreGenPool pool(config);
     pool.Start();
-    pool.WaitForFill(1000);
+    BOOST_REQUIRE(pool.WaitForFill(5000));
 
-    size_t size_before = pool.Size();
+    // The worker keeps refilling toward max_size concurrently, so an exact
+    // Size() comparison races with a push landing between Acquire and the
+    // check. Prove removal through the accounting identity instead:
+    // size == generated - acquired at any consistent instant.
+    QSBPreGenPool::Stats before = ConsistentStats(pool);
+    BOOST_REQUIRE(before.current_size >= 1);
 
     QSBPoolEntry entry;
-    BOOST_CHECK(pool.Acquire(entry));
+    BOOST_REQUIRE(pool.Acquire(entry));
 
-    BOOST_CHECK_EQUAL(pool.Size(), size_before - 1);
+    QSBPreGenPool::Stats after = ConsistentStats(pool);
+    BOOST_CHECK_EQUAL(after.total_acquired, before.total_acquired + 1);
+    BOOST_CHECK_EQUAL(after.current_size + after.total_acquired, after.total_generated);
+    BOOST_CHECK_EQUAL(after.current_size,
+                      before.current_size - 1 + (after.total_generated - before.total_generated));
     BOOST_CHECK(!entry.entry_id.empty());
     BOOST_CHECK(entry.acquired_time > 0);
 
@@ -126,16 +150,29 @@ BOOST_AUTO_TEST_CASE(acquire_all_entries)
 
     QSBPreGenPool pool(config);
     pool.Start();
-    pool.WaitForFill(1000);
+    BOOST_REQUIRE(pool.WaitForFill(5000));
 
     QSBPoolEntry entry1, entry2;
-    BOOST_CHECK(pool.Acquire(entry1));
-    BOOST_CHECK(pool.Acquire(entry2));
-    BOOST_CHECK_EQUAL(pool.Size(), 0);
+    BOOST_REQUIRE(pool.Acquire(entry1));
+    BOOST_REQUIRE(pool.Acquire(entry2));
+    BOOST_CHECK(entry1.entry_id != entry2.entry_id);
 
-    // Third acquire fails
-    QSBPoolEntry entry3;
-    BOOST_CHECK(!pool.Acquire(entry3));
+    // The first Acquire wakes the worker, which may land a refill before a
+    // third Acquire runs, so "Size()==0 and third acquire fails" is not an
+    // atomic observation. Drain faster than the worker can generate (each
+    // generation builds 2x150 HORS keys) until Acquire reports empty; every
+    // drained entry must still be unique, and the drain must terminate.
+    QSBPoolEntry extra;
+    bool saw_empty = false;
+    for (int i = 0; i < 1000 && !saw_empty; ++i) {
+        if (pool.Acquire(extra)) {
+            BOOST_CHECK(extra.entry_id != entry1.entry_id);
+            BOOST_CHECK(extra.entry_id != entry2.entry_id);
+        } else {
+            saw_empty = true;
+        }
+    }
+    BOOST_CHECK(saw_empty);
 
     pool.Stop();
 }
@@ -160,10 +197,10 @@ BOOST_AUTO_TEST_CASE(worker_refills_after_acquire)
         BOOST_CHECK(pool.Acquire(entry));
     }
 
-    // Give worker time to refill
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-
-    // Pool should have refilled
+    // Wait for the worker to refill. A fixed sleep is load-dependent (each
+    // entry builds 2x150 HORS keys through the CSPRNG), so wait on the
+    // pool's own fill predicate with a generous deadline instead.
+    BOOST_CHECK(pool.WaitForFill(5000));
     BOOST_CHECK(pool.Size() >= static_cast<size_t>(config.min_size));
 
     pool.Stop();
@@ -180,10 +217,10 @@ BOOST_AUTO_TEST_CASE(generated_keys_valid_structure)
 
     QSBPreGenPool pool(config);
     pool.Start();
-    pool.WaitForFill(1000);
+    BOOST_REQUIRE(pool.WaitForFill(5000));
 
     QSBPoolEntry entry;
-    BOOST_CHECK(pool.Acquire(entry));
+    BOOST_REQUIRE(pool.Acquire(entry));
 
     // Check structure
     BOOST_CHECK_EQUAL(entry.keys.num_keys, 150);
@@ -216,11 +253,11 @@ BOOST_AUTO_TEST_CASE(generated_keys_different_per_entry)
 {
     QSBPreGenPool pool;
     pool.Start();
-    pool.WaitForFill(1000);
+    BOOST_REQUIRE(pool.WaitForFill(5000));
 
     QSBPoolEntry entry1, entry2;
-    BOOST_CHECK(pool.Acquire(entry1));
-    BOOST_CHECK(pool.Acquire(entry2));
+    BOOST_REQUIRE(pool.Acquire(entry1));
+    BOOST_REQUIRE(pool.Acquire(entry2));
 
     // Entries should have different IDs
     BOOST_CHECK(entry1.entry_id != entry2.entry_id);
@@ -440,8 +477,9 @@ BOOST_AUTO_TEST_CASE(pool_maintains_target_size)
         BOOST_CHECK(pool.Acquire(entry));
     }
 
-    // Worker should refill back to at least min_size
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    // Worker should refill back to at least min_size (wait on the fill
+    // predicate rather than a load-dependent fixed sleep)
+    BOOST_CHECK(pool.WaitForFill(5000));
     BOOST_CHECK(pool.Size() >= 3);
 
     pool.Stop();

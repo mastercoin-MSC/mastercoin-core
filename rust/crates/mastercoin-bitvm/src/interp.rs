@@ -9,7 +9,6 @@ use mastercoin_wire::tx::Transaction;
 
 use crate::error::BitvmError;
 use crate::opcodes::*;
-use crate::opcodes::MAX_PUBKEYS_PER_MULTISIG;
 
 pub struct TxContext<'a> {
     pub tx: &'a Transaction,
@@ -25,11 +24,18 @@ pub fn execute(script: &[u8], stack: &mut Vec<Vec<u8>>, ctx: &TxContext<'_>) -> 
         return Err(BitvmError::Script("script too large".into()));
     }
     let mut pc = 0usize;
-    let mut exec = Vec::new();
+    let mut exec: Vec<bool> = Vec::new();
     let mut alt: Vec<Vec<u8>> = Vec::new();
+    let mut n_ops = 0usize;
     while pc < script.len() {
         let op = script[pc];
         pc += 1;
+        if op > OP_16 {
+            n_ops += 1;
+            if n_ops > MAX_OPS_PER_SCRIPT {
+                return Err(BitvmError::Script("opcode count exceeded".into()));
+            }
+        }
         let skipping = exec.iter().any(|v| !*v);
         if op <= 75 || op == OP_PUSHDATA1 || op == OP_PUSHDATA2 {
             let (data, next) = read_push(script, pc - 1)?;
@@ -47,7 +53,11 @@ pub fn execute(script: &[u8], stack: &mut Vec<Vec<u8>>, ctx: &TxContext<'_>) -> 
                 if skipping {
                     exec.push(false);
                 } else {
-                    let v = cast_bool(&pop(stack)?);
+                    let item = pop(stack)?;
+                    if item.len() > 1 || (item.len() == 1 && item[0] != 1) {
+                        return Err(BitvmError::Script("MINIMALIF".into()));
+                    }
+                    let v = cast_bool(&item);
                     exec.push(if op == OP_NOTIF { !v } else { v });
                 }
             }
@@ -111,7 +121,11 @@ pub fn execute(script: &[u8], stack: &mut Vec<Vec<u8>>, ctx: &TxContext<'_>) -> 
                 let a = pop(stack)?;
                 let b = pop(stack)?;
                 if a != b {
-                    return Err(BitvmError::Script("OP_EQUALVERIFY failed".into()));
+                    return Err(BitvmError::Script(format!(
+                        "OP_EQUALVERIFY failed stack_len={} top_lens={:?}",
+                        stack.len(),
+                        stack.iter().rev().take(6).map(|v| v.len()).collect::<Vec<_>>()
+                    )));
                 }
             }
             OP_NOT => {
@@ -154,6 +168,10 @@ pub fn execute(script: &[u8], stack: &mut Vec<Vec<u8>>, ctx: &TxContext<'_>) -> 
                 let a = script_num(&pop(stack)?)?;
                 stack.push(encode_num(a - 1));
             }
+            OP_SIZE => {
+                let n = top(stack)?.len() as i64;
+                stack.push(encode_num(n));
+            }
             OP_SHA256 => {
                 let a = pop(stack)?;
                 stack.push(sha256(&a).to_vec());
@@ -165,18 +183,6 @@ pub fn execute(script: &[u8], stack: &mut Vec<Vec<u8>>, ctx: &TxContext<'_>) -> 
             OP_HASH160 => {
                 let a = pop(stack)?;
                 stack.push(hash160(&a).to_vec());
-            }
-            OP_CHECKMULTISIG | OP_CHECKMULTISIGVERIFY => {
-                let ok = eval_checkmultisig(stack, ctx)?;
-                if op == OP_CHECKMULTISIGVERIFY {
-                    if !ok {
-                        return Err(BitvmError::Script(
-                            "OP_CHECKMULTISIGVERIFY failed".into(),
-                        ));
-                    }
-                } else {
-                    stack.push(if ok { vec![1] } else { Vec::new() });
-                }
             }
             OP_CHECKSIG | OP_CHECKSIGVERIFY => {
                 let pk = pop(stack)?;
@@ -202,10 +208,10 @@ pub fn execute(script: &[u8], stack: &mut Vec<Vec<u8>>, ctx: &TxContext<'_>) -> 
                 let arg = script_num(top(stack)?)?;
                 check_cltv(ctx, arg)?;
             }
-            0x6b => {
+            OP_TOALTSTACK => {
                 alt.push(pop(stack)?);
             }
-            0x6c => {
+            OP_FROMALTSTACK => {
                 stack.push(
                     alt.pop()
                         .ok_or_else(|| BitvmError::Script("altstack underflow".into()))?,
@@ -247,51 +253,6 @@ pub fn script_success(stack: &[Vec<u8>]) -> bool {
     stack.last().map(|v| cast_bool(v)).unwrap_or(false)
 }
 
-fn eval_checkmultisig(stack: &mut Vec<Vec<u8>>, ctx: &TxContext<'_>) -> Result<bool, BitvmError> {
-    let n = script_num(&pop(stack)?)?;
-    if n < 0 || n > MAX_PUBKEYS_PER_MULTISIG {
-        return Err(BitvmError::Script("CHECKMULTISIG pubkey count".into()));
-    }
-    let n = n as usize;
-    let mut keys = Vec::with_capacity(n);
-    for _ in 0..n {
-        keys.push(pop(stack)?);
-    }
-    keys.reverse();
-    let m = script_num(&pop(stack)?)?;
-    if m < 0 || m as usize > n {
-        return Err(BitvmError::Script("CHECKMULTISIG signature count".into()));
-    }
-    let m = m as usize;
-    let mut sigs = Vec::with_capacity(m);
-    for _ in 0..m {
-        sigs.push(pop(stack)?);
-    }
-    sigs.reverse();
-    let dummy = pop(stack)?;
-    if !dummy.is_empty() {
-        return Err(BitvmError::Script("CHECKMULTISIG dummy must be empty".into()));
-    }
-    let mut ikey = 0usize;
-    let mut isig = 0usize;
-    while isig < m {
-        if ikey >= n {
-            return Ok(false);
-        }
-        let sig = &sigs[isig];
-        let key = &keys[ikey];
-        let matched = !sig.is_empty() && (ctx.verify_sig)(key, sig, &ctx.sighash);
-        if matched {
-            isig += 1;
-        }
-        ikey += 1;
-        if m - isig > n - ikey {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
 fn check_csv(ctx: &TxContext<'_>, arg: i64) -> Result<(), BitvmError> {
     if arg < 0 {
         return Err(BitvmError::Script("CSV negative".into()));
@@ -305,6 +266,11 @@ fn check_csv(ctx: &TxContext<'_>, arg: i64) -> Result<(), BitvmError> {
     }
     let lock = (arg as u32) & 0x0000_ffff;
     let seq_lock = seq & 0x0000_ffff;
+    let arg_type = (arg as u32) & 0x0040_0000;
+    let seq_type = seq & 0x0040_0000;
+    if arg_type != seq_type {
+        return Err(BitvmError::Script("CSV type flag mismatch".into()));
+    }
     if seq_lock < lock {
         return Err(BitvmError::Script("CSV lock not satisfied".into()));
     }

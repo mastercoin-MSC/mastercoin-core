@@ -4,9 +4,10 @@ pragma solidity ^0.8.24;
 import {MastercoinXmrEvmSwap, SafeERC20} from "../MastercoinXmrEvmSwap.sol";
 import {MockERC20, MockNoReturnUSDT, ReentrantRecipient, TestBase} from "./Mocks.sol";
 
-/// @notice 11-test adversarial attack matrix (MULTICHAIN-XMR-SWAP-SPEC §5.2
+/// @notice 12-test adversarial attack matrix (MULTICHAIN-XMR-SWAP-SPEC §5.2
 ///         attacks 01-10, plus attack 11 pinning the `_lock` input guards
-///         and `setReady` authorization so deleting them fails a test).
+///         and `setReady` authorization so deleting them fails a test, plus
+///         attack 12 pinning duplicate-commitment and self-swap refusals).
 ///         Test secrets: s_b = 1, s_a = 2 (well-known eth addresses for 1*G, 2*G;
 ///         the Rust suite asserts the same vectors via `eth_address`).
 ///         Cross-layer halves of attacks 02/05/06/09 (blacklist pre-checks, XMR
@@ -373,6 +374,31 @@ contract MastercoinXmrEvmSwapTest is TestBase {
         vm.startPrank(alice);
         vm.expectRevert(MastercoinXmrEvmSwap.InvalidStage.selector);
         escrow.setReady(s2); // t0 reached: fast path is closed
+        vm.stopPrank();
+    }
+
+    /// Attack 12: `_lock` must refuse identical claim/refund commitments and
+    /// a recipient equal to the depositor. Distinct honest terms still lock.
+    function test_attack_12_duplicate_commitments_and_self_swap_refused() public {
+        vm.startPrank(alice);
+        vm.expectRevert(MastercoinXmrEvmSwap.DuplicateCommitments.selector);
+        escrow.lock(bob, address(usd), AMT, COMMIT_B, COMMIT_B, _t0(), _t1());
+        vm.expectRevert(MastercoinXmrEvmSwap.DuplicateCommitments.selector);
+        escrow.lock(bob, address(usd), AMT, COMMIT_A, COMMIT_A, _t0(), _t1());
+        vm.expectRevert(MastercoinXmrEvmSwap.DuplicateCommitments.selector);
+        escrow.lockWithPermit(
+            bob, address(usd), AMT, COMMIT_B, COMMIT_B, _t0(), _t1(), block.timestamp + 600, 27, bytes32(0), bytes32(0)
+        );
+
+        vm.expectRevert(MastercoinXmrEvmSwap.SelfSwapUnsupported.selector);
+        escrow.lock(alice, address(usd), AMT, COMMIT_B, COMMIT_A, _t0(), _t1());
+        vm.expectRevert(MastercoinXmrEvmSwap.SelfSwapUnsupported.selector);
+        escrow.lockWithPermit(
+            alice, address(usd), AMT, COMMIT_B, COMMIT_A, _t0(), _t1(), block.timestamp + 600, 27, bytes32(0), bytes32(0)
+        );
+
+        (bytes32 id,) = escrow.lock(bob, address(usd), AMT, COMMIT_B, COMMIT_A, _t0(), _t1());
+        assertTrue(escrow.swaps(id) == MastercoinXmrEvmSwap.Stage.Pending, "honest lock must still succeed");
         vm.stopPrank();
     }
 }

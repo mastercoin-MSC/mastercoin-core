@@ -223,19 +223,20 @@ fn parse_cli_args(args: &mut [String], allowed: &[&str], switches: &[&str]) -> P
                 &format!("duplicate flag '{key}'"),
             );
         }
-        let Some(val) = args.get(i + 1).cloned() else {
+        let Some(val_ref) = args.get(i + 1) else {
             die_scrubbing_seed(
                 args,
                 seed_hex_value_index,
                 &format!("dangling CLI argument '{key}' (expected --flag <value> pairs)"),
             );
         };
-        if val.starts_with("--") {
+        if val_ref.starts_with("--") {
+            let bad = val_ref.clone();
             die_scrubbing_seed(
                 args,
                 seed_hex_value_index,
                 &format!(
-                    "flag '{key}' must be followed by a value, not flag/switch '{val}'"
+                    "flag '{key}' must be followed by a value, not flag/switch '{bad}'"
                 ),
             );
         }
@@ -243,7 +244,7 @@ fn parse_cli_args(args: &mut [String], allowed: &[&str], switches: &[&str]) -> P
             seed_hex_value_index = Some(i + 1);
             flags.insert(key, String::new());
         } else {
-            flags.insert(key, val);
+            flags.insert(key, val_ref.clone());
         }
         i += 2;
     }

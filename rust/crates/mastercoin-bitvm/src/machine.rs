@@ -2,19 +2,16 @@
 
 use mastercoin_wire::tx::OutPoint;
 
+use crate::addclaim::AddClaim;
 use crate::error::BitvmError;
-use crate::hashchain::{MscClaim, STATE_COUNT};
 
-/// Terminal settlement of one vault instance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Settlement {
     OperatorPaid,
     Disproved,
-    ChallengeTimeout,
     VaultRecovered,
 }
 
-/// Live state of one pre-signed vault graph.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DisputeState {
     Idle,
@@ -25,21 +22,11 @@ pub enum DisputeState {
     Asserted {
         assert_out: OutPoint,
         value_sats: u64,
-        claim: MscClaim,
-        commits: [[u8; 32]; STATE_COUNT],
-        claimed_sn: [u8; 32],
-    },
-    Challenged {
-        challenge_out: OutPoint,
-        value_sats: u64,
-        claim: MscClaim,
-        commits: [[u8; 32]; STATE_COUNT],
-        claimed_sn: [u8; 32],
+        claim: AddClaim,
     },
     Settled(Settlement),
 }
 
-/// Events the machine accepts. Transaction bytes live in [`crate::txgraph`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DisputeEvent {
     Fund {
@@ -49,17 +36,10 @@ pub enum DisputeEvent {
     Assert {
         assert_out: OutPoint,
         value_sats: u64,
-        claim: MscClaim,
-        commits: [[u8; 32]; STATE_COUNT],
-        claimed_sn: [u8; 32],
+        claim: AddClaim,
     },
     Payout,
-    Challenge {
-        challenge_out: OutPoint,
-        value_sats: u64,
-    },
     Disprove,
-    ChallengeTimeout,
     Recover,
 }
 
@@ -86,15 +66,11 @@ impl DisputeMachine {
                     assert_out,
                     value_sats,
                     claim,
-                    commits,
-                    claimed_sn,
                 },
             ) => DisputeState::Asserted {
                 assert_out,
                 value_sats,
                 claim,
-                commits,
-                claimed_sn,
             },
             (DisputeState::Funded { .. }, DisputeEvent::Recover) => {
                 DisputeState::Settled(Settlement::VaultRecovered)
@@ -102,33 +78,8 @@ impl DisputeMachine {
             (DisputeState::Asserted { .. }, DisputeEvent::Payout) => {
                 DisputeState::Settled(Settlement::OperatorPaid)
             }
-            (
-                DisputeState::Asserted {
-                    claim,
-                    commits,
-                    claimed_sn,
-                    ..
-                },
-                DisputeEvent::Challenge {
-                    challenge_out,
-                    value_sats,
-                },
-            ) => DisputeState::Challenged {
-                challenge_out,
-                value_sats,
-                claim: claim.clone(),
-                commits: *commits,
-                claimed_sn: *claimed_sn,
-            },
-            (DisputeState::Asserted { .. }, DisputeEvent::Disprove)
-            | (DisputeState::Challenged { .. }, DisputeEvent::Disprove) => {
+            (DisputeState::Asserted { .. }, DisputeEvent::Disprove) => {
                 DisputeState::Settled(Settlement::Disproved)
-            }
-            (DisputeState::Challenged { .. }, DisputeEvent::Payout) => {
-                DisputeState::Settled(Settlement::OperatorPaid)
-            }
-            (DisputeState::Challenged { .. }, DisputeEvent::ChallengeTimeout) => {
-                DisputeState::Settled(Settlement::ChallengeTimeout)
             }
             (state, event) => {
                 return Err(BitvmError::InvalidInput(format!(

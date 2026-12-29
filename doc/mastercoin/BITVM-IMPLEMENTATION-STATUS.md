@@ -2,72 +2,55 @@
 
 Status: regtest slice. Not a bridge. Not mainnet.
 
-This note records what `rust/crates/mastercoin-bitvm` actually runs. Design
-background stays in `BITVM-BRIDGE.md`, `BITVM-WATCHER-DESIGN.md`,
-`design/PQ-HYBRID-BITVM-VAULT.md`, and
-`design/FRONTIER-2026-PLONKY3-RECURSION-AND-BITVM3.md`.
+This note records what `rust/crates/mastercoin-bitvm` actually runs.
 
-## What works
+## Graph
 
-The crate builds a P2WSH dispute graph for one MSC claim:
+Setup builds the vault and Assert scripts from the operator Lamport public hashes and pre-signs Assert, payout, and disprove before any claim exists. The operator later opens a 3-bit `a`, 4-bit `b`, and 5-bit `c` in the Assert witness. Challengers read those openings from the chain. Every Lamport preimage is pinned to 32 bytes in Script on both the vault Assert path and the disprove path.
 
-1. Vault funds.
-2. Operator posts an Assert that commits SHA-256 hashes of a length-4 hash chain.
-3. After `T_CHALLENGE` blocks with no valid disproof, the operator can take payout.
-4. Anyone can open a Challenge with an N-of-N setup multisig.
-5. A false step, or a wrong `s0`, is disproved in Script. The spend pays recovery, not the challenger.
-6. An unanswered challenge times out to recovery.
-7. An unused vault can be recovered after `T_RECOVER`.
+CSV is a lower bound. After `T_CHALLENGE`, a false claim can be paid out if nobody disproved it. Before that delay, only disprove can spend the Assert output. Payout checks signatures and CSV. It does not recompute the ADD.
 
-`DisputeMachine` is the state table for those transitions.
+| Output | Branch | Who must sign | Delay | Funds go to |
+| --- | --- | --- | --- | --- |
+| Vault | Assert | operator and setup, plus Lamport openings | none | Assert output |
+| Vault | Recovery | recovery | `T_RECOVER` CSV | recovery |
+| Assert | Payout | operator and setup | `T_CHALLENGE` CSV | operator |
+| Assert | Disprove | setup, plus the same Lamport openings and `a + b != c` | none | recovery |
 
-Lamport one-time signatures bind off-chain state publications. Equivocation of two signed states is detected in Rust.
-
-A Taproot leaf carries the same hash-chain disprove predicate. The vault output itself stays P2WSH.
-
-Mainnet construction is refused. RPC helpers accept loopback only.
+Vault script: 1085 bytes, 140 opcodes. Assert script: 1134 bytes, 191 opcodes. Both branches of each script count toward the 201 opcode limit.
 
 ## What Script enforces
 
-On each disprove spend, Bitcoin Script checks:
+Assert checks that each Lamport preimage is exactly 32 bytes, checks each opening, and drops the bits.
 
-- every setup participant ECDSA signature (`OP_CHECKMULTISIG`, N-of-N)
-- `SHA256(s_i)` equals the committed hash
-- `SHA256(s_j)` equals the next committed hash
-- `SHA256(s_i) != s_j` for a step index, or `s0` / `sN` mismatch for the endpoint index
+Disprove checks that each preimage is exactly 32 bytes, reopens the same bits, parks partial sums on the altstack, recombines `a`, `b`, and `c`, and requires `a + b != c`.
 
-CSV enforces the challenge and recovery delays.
+Payout does not inspect the claim.
 
 ## What is assumed
 
-- An N-of-N setup committee pre-signs Challenge, Disprove, and output binding. After setup those keys must be deleted. Tests use ephemeral keys in-process. `delete_secrets` drops them here. This is not a multi-machine ceremony and is not trustless while any key remains.
-- A challenger must see the committed states. Withheld data is not solved here.
-- The MSC claim hash is bound as `s0`. Whether that claim matches a Mastercoin L1 burn is a watcher check, not a Script check.
-- Lamport verification is off-chain. Bitcoin Script has no `OP_SPLIT` or `OP_CAT`, so a 32-byte Lamport message cannot be rebound to the `OP_SHA256` input on-chain.
+- One setup key pre-signs the graph through `SetupAuth`. After setup that key must be deleted. Tests keep it in process.
+- The operator holds the Lamport secret and must not sign two claims under it.
+- A Lamport public key is accepted only when all of its hashes are unique, within a bit and across bits.
+- This slice does not enforce any link to an L1 MSC burn. `property_id` is not bound in Script. A watcher can only detect a mismatch off-chain. An arithmetically true but unrelated claim pays out.
+- The local interpreter enforces P2WSH opcode count, CLEANSTACK, MINIMALIF, empty P2WSH `scriptSig`, CSV type flags, and the standard 3600-byte, 100-item, and 80-byte witness limits. It does not enforce NULLFAIL.
+- Mainnet refusal is exact: `RoleKeys::from_seeds` and `require_test_network` refuse mainnet. Builders do not take a network.
 
 ## What this is not
 
-- Not a Groth16, STARK, BABE, or garbled-circuit verifier.
-- Not the BitVM2 watcher in open PR 925. That PR does not build these transactions.
-- Not a covenant. Output binding uses the N-of-N setup signatures and `SIGHASH_ALL`.
-- Not MuSig2. Workspace MuSig2 is 2-of-2 Taproot Schnorr. P2WSH `OP_CHECKSIG` verifies ECDSA, so this slice uses `OP_CHECKMULTISIG`.
-
-## Next steps
-
-1. Run the N-of-N ceremony on separate participant machines and delete each key there.
-2. Have the watcher pin assert data before the challenge window.
-3. Add a Script-checkable one-time signature only if a future opcode can bind bits to the hashed state.
-4. Keep SNARK verification out of this crate until a real verifier exists.
+- Not a SNARK or STARK verifier.
+- Not an 8-bit ADD. Pinning each preimage to 32 bytes on both opening paths leaves room for a 3-bit `a`, 4-bit `b`, and 5-bit `c` inside the 201 opcode limit.
+- Not a covenant. Output binding uses setup signatures and `SIGHASH_ALL`.
+- Not Tapscript. The smaller sound script is the 12-bit P2WSH form.
 
 ## How to rerun
 
 ```
-cargo test --release --manifest-path rust/Cargo.toml -p mastercoin-bitvm
+cargo test --release --locked --manifest-path rust/Cargo.toml -p mastercoin-bitvm
 ```
 
-Live node proof needs a local regtest `bitcoind` and:
+The live node test is ignored by default. Run it only with a local regtest node:
 
 ```
-BITCOIN_CLI=/path/to/bitcoin-cli BITCOIN_DATADIR=/path/to/regtest \
-  cargo test --release --manifest-path rust/Cargo.toml -p mastercoin-bitvm --test regtest_e2e -- --nocapture
+cargo test --release --locked --manifest-path rust/Cargo.toml -p mastercoin-bitvm --test regtest_e2e -- --ignored --nocapture
 ```
