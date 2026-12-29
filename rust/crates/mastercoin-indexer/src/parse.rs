@@ -184,6 +184,22 @@ pub struct ParsedOmniTx {
     /// payload (e.g. version 0 DEx sells gain a `sub_action` byte, trailing bytes are
     /// dropped), so `omni_getpayload` serves these bytes, matching `omnicored`.
     pub raw_payload: Vec<u8>,
+    /// Bitcoin fee paid by this transaction, in satoshis. Used by DEx accepts.
+    pub fee_paid: u64,
+}
+
+/// One non-coinbase transaction's consensus-relevant Mastercoin effects, in block order.
+#[derive(Debug, Clone)]
+pub enum BlockEvent {
+    /// Class C Omni payload.
+    Omni(ParsedOmniTx),
+    /// Exodus crowdsale purchase (Class A payment to the fundraiser address).
+    ExodusPurchase { sender: String, invested_sats: u64 },
+    /// Class A BTC payment that may settle a pending DEx accept.
+    DexPayment {
+        sender: String,
+        outputs: Vec<(String, u64)>,
+    },
 }
 
 /// Extract an Omni Class C transaction from a decoded Bitcoin `Transaction`
@@ -254,5 +270,6 @@ pub fn parse_class_c_tx(
         stm_outputs,
         payload,
         raw_payload,
+        fee_paid: 0,
     }))
 }

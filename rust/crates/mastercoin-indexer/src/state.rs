@@ -230,6 +230,22 @@ pub struct OmniState {
     pub ductor_witness: DuctorWitnessState,
     /// L1 `MCPP1` v1 Private Perps solvency checkpoint query index (excluded from consensus `state_hash`).
     pub perps_checkpoints: PerpsCheckpointState,
+    /// Classic DEx sell offers keyed by `(seller, property_id)`.
+    pub dex_offers: BTreeMap<(String, u32), crate::dex::DexOffer>,
+    /// Classic DEx accepts keyed by `(seller, buyer, property_id)`.
+    pub dex_accepts: BTreeMap<(String, String, u32), crate::dex::DexAccept>,
+    /// Remaining DEx sell-offer reserve (subset of `reserved`).
+    pub dex_sell_reserve: BTreeMap<(String, u32), u64>,
+    /// Remaining DEx accept reserve (subset of `reserved`).
+    pub dex_accept_reserve: BTreeMap<(String, u32), u64>,
+    /// Last vested Dev MSC amount (`exodus_prev` in `omnicore.cpp`).
+    pub exodus_prev: u64,
+    /// Features activated by Type 65534.
+    pub activated_features: BTreeSet<u16>,
+    /// Pending Type 65534 activations: feature_id -> activation height.
+    pub pending_activations: BTreeMap<u16, u32>,
+    /// Fee of the transaction currently being applied (DEx accept minimum fee).
+    pub current_tx_fee: u64,
 }
 
 impl PartialEq for OmniState {
@@ -250,6 +266,13 @@ impl PartialEq for OmniState {
             && self.next_order_seq == other.next_order_seq
             && self.tx_count == other.tx_count
             && self.valid_tx_count == other.valid_tx_count
+            && self.dex_offers == other.dex_offers
+            && self.dex_accepts == other.dex_accepts
+            && self.dex_sell_reserve == other.dex_sell_reserve
+            && self.dex_accept_reserve == other.dex_accept_reserve
+            && self.exodus_prev == other.exodus_prev
+            && self.activated_features == other.activated_features
+            && self.pending_activations == other.pending_activations
     }
 }
 
@@ -265,12 +288,12 @@ impl OmniState {
                 ecosystem: 1,
                 property_type: 2,
                 managed: false,
-                name: "Omni".to_string(),
-                category: String::new(),
-                subcategory: String::new(),
-                url: "https://www.omnilayer.org".to_string(),
-                data: "Omni serve as the binding between Bitcoin, smart properties and contracts created on the Omni Layer.".to_string(),
-                issuer: String::new(),
+                name: "Omni tokens".to_string(),
+                category: "N/A".to_string(),
+                subcategory: "N/A".to_string(),
+                url: "http://www.omnilayer.org".to_string(),
+                data: "Omni tokens serve as the binding between Bitcoin, smart properties and contracts created on the Omni Layer.".to_string(),
+                issuer: crate::dex::exodus_address(network).to_string(),
                 delegate: None,
                 freezing_enabled: false,
                 total_tokens: 0,
@@ -283,12 +306,12 @@ impl OmniState {
                 ecosystem: 2,
                 property_type: 2,
                 managed: false,
-                name: "Test Omni".to_string(),
-                category: String::new(),
-                subcategory: String::new(),
-                url: "https://www.omnilayer.org".to_string(),
-                data: "Test Omni serve as the binding between Bitcoin, smart properties and contracts created on the Omni Layer.".to_string(),
-                issuer: String::new(),
+                name: "Test Omni tokens".to_string(),
+                category: "N/A".to_string(),
+                subcategory: "N/A".to_string(),
+                url: "http://www.omnilayer.org".to_string(),
+                data: "Test Omni tokens serve as the binding between Bitcoin, smart properties and contracts created on the Omni Layer.".to_string(),
+                issuer: crate::dex::exodus_address(network).to_string(),
                 delegate: None,
                 freezing_enabled: false,
                 total_tokens: 0,
@@ -320,6 +343,14 @@ impl OmniState {
             pq_recovery: PqRecoveryState::new(),
             ductor_witness: DuctorWitnessState::new(),
             perps_checkpoints: PerpsCheckpointState::new(),
+            dex_offers: BTreeMap::new(),
+            dex_accepts: BTreeMap::new(),
+            dex_sell_reserve: BTreeMap::new(),
+            dex_accept_reserve: BTreeMap::new(),
+            exodus_prev: 0,
+            activated_features: BTreeSet::new(),
+            pending_activations: BTreeMap::new(),
+            current_tx_fee: 0,
         }
     }
 
@@ -616,6 +647,24 @@ impl OmniState {
             buf.push(0);
             buf.extend_from_slice(o.txid.as_bytes());
             buf.push(0);
+        }
+        buf.extend_from_slice(&self.exodus_prev.to_be_bytes());
+        for ((seller, pid), offer) in &self.dex_offers {
+            buf.push(b'X');
+            buf.extend_from_slice(seller.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(&pid.to_be_bytes());
+            buf.extend_from_slice(&offer.amount_original.to_be_bytes());
+            buf.extend_from_slice(&offer.btc_desired_original.to_be_bytes());
+        }
+        for ((seller, buyer, pid), acc) in &self.dex_accepts {
+            buf.push(b'Y');
+            buf.extend_from_slice(seller.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(buyer.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(&pid.to_be_bytes());
+            buf.extend_from_slice(&acc.remaining.to_be_bytes());
         }
         for (pid, peg) in &self.pegs {
             buf.push(b'P');
@@ -1270,6 +1319,36 @@ impl OmniState {
                     return Err("UnfreezeTokens target address is not frozen".to_string());
                 }
                 Ok(())
+            }
+            OmniPayload::DexSell {
+                property_id,
+                amount_for_sale,
+                amount_desired,
+                time_limit,
+                min_fee,
+                sub_action,
+            } => self.apply_dex_sell(
+                &tx.txid,
+                &tx.sender,
+                block_height,
+                *property_id,
+                *amount_for_sale,
+                *amount_desired,
+                *time_limit,
+                *min_fee,
+                *sub_action,
+                describe_payload(&tx.payload).0,
+            ),
+            OmniPayload::DexAccept { property_id, amount } => {
+                let seller = tx.reference.clone().unwrap_or_default();
+                self.apply_dex_accept(
+                    &tx.sender,
+                    &seller,
+                    block_height,
+                    *property_id,
+                    *amount,
+                    self.current_tx_fee,
+                )
             }
             OmniPayload::MetaDexTrade {
                 property_for_sale,
@@ -2013,11 +2092,23 @@ impl OmniState {
                     .retain(|o, _| peg.config.oracles.contains(o));
                 Ok(())
             }
-            // Feature activations / alerts / AnyData do not directly mutate token balances
-            OmniPayload::ActivateFeature { .. }
-            | OmniPayload::DeactivateFeature { .. }
-            | OmniPayload::OmniCoreAlert { .. }
-            | OmniPayload::AnyData { .. } => Ok(()),
+            OmniPayload::ActivateFeature {
+                feature_id,
+                activation_block,
+                ..
+            } => {
+                if *activation_block > block_height {
+                    self.pending_activations.insert(*feature_id, *activation_block);
+                }
+                Ok(())
+            }
+            OmniPayload::DeactivateFeature { feature_id } => {
+                self.activated_features.remove(feature_id);
+                self.pending_activations.remove(feature_id);
+                Ok(())
+            }
+            // Alerts / AnyData do not directly mutate token balances
+            OmniPayload::OmniCoreAlert { .. } | OmniPayload::AnyData { .. } => Ok(()),
             other => Err(format!("tx type {:?} not yet indexed", other)),
         }
     }
@@ -2176,7 +2267,7 @@ impl OmniState {
         }
 
         let mut buf = Vec::new();
-        buf.extend_from_slice(b"MSCSNAP4");
+        buf.extend_from_slice(b"MSCSNAP5");
         buf.push(match self.network {
             Network::Mainnet => 0,
             Network::Testnet => 1,
@@ -2328,6 +2419,53 @@ impl OmniState {
             }
         }
 
+        // MSCSNAP5: Exodus Dev MSC watermark, DEx offers/accepts, feature activations
+        buf.extend_from_slice(&self.exodus_prev.to_le_bytes());
+        buf.extend_from_slice(&(self.dex_offers.len() as u32).to_le_bytes());
+        for ((seller, pid), offer) in &self.dex_offers {
+            write_str(&mut buf, seller);
+            buf.extend_from_slice(&pid.to_le_bytes());
+            buf.extend_from_slice(&offer.block_height.to_le_bytes());
+            buf.extend_from_slice(&offer.amount_original.to_le_bytes());
+            buf.extend_from_slice(&offer.btc_desired_original.to_le_bytes());
+            buf.extend_from_slice(&offer.min_fee.to_le_bytes());
+            buf.push(offer.payment_window);
+            write_str(&mut buf, &offer.txid);
+        }
+        buf.extend_from_slice(&(self.dex_accepts.len() as u32).to_le_bytes());
+        for ((seller, buyer, pid), acc) in &self.dex_accepts {
+            write_str(&mut buf, seller);
+            write_str(&mut buf, buyer);
+            buf.extend_from_slice(&pid.to_le_bytes());
+            buf.extend_from_slice(&acc.remaining.to_le_bytes());
+            buf.extend_from_slice(&acc.accept_block.to_le_bytes());
+            buf.push(acc.payment_window);
+            buf.extend_from_slice(&acc.offer_amount_original.to_le_bytes());
+            buf.extend_from_slice(&acc.btc_desired_original.to_le_bytes());
+            write_str(&mut buf, &acc.offer_txid);
+        }
+        buf.extend_from_slice(&(self.dex_sell_reserve.len() as u32).to_le_bytes());
+        for ((addr, pid), &amt) in &self.dex_sell_reserve {
+            write_str(&mut buf, addr);
+            buf.extend_from_slice(&pid.to_le_bytes());
+            buf.extend_from_slice(&amt.to_le_bytes());
+        }
+        buf.extend_from_slice(&(self.dex_accept_reserve.len() as u32).to_le_bytes());
+        for ((addr, pid), &amt) in &self.dex_accept_reserve {
+            write_str(&mut buf, addr);
+            buf.extend_from_slice(&pid.to_le_bytes());
+            buf.extend_from_slice(&amt.to_le_bytes());
+        }
+        buf.extend_from_slice(&(self.activated_features.len() as u32).to_le_bytes());
+        for feat in &self.activated_features {
+            buf.extend_from_slice(&feat.to_le_bytes());
+        }
+        buf.extend_from_slice(&(self.pending_activations.len() as u32).to_le_bytes());
+        for (&feat, &h) in &self.pending_activations {
+            buf.extend_from_slice(&feat.to_le_bytes());
+            buf.extend_from_slice(&h.to_le_bytes());
+        }
+
         let digest = sha256(&buf);
         buf.extend_from_slice(&digest);
         buf
@@ -2339,6 +2477,7 @@ impl OmniState {
         const MAGIC_V2: &[u8; 8] = b"MSCSNAP2";
         const MAGIC_V3: &[u8; 8] = b"MSCSNAP3";
         const MAGIC_V4: &[u8; 8] = b"MSCSNAP4";
+        const MAGIC_V5: &[u8; 8] = b"MSCSNAP5";
         const MAX_STR_LEN: usize = 65_536;
 
         if raw.len() < 8 + 32 {
@@ -2352,10 +2491,11 @@ impl OmniState {
             3
         } else if &raw[..8] == MAGIC_V4 {
             4
+        } else if &raw[..8] == MAGIC_V5 {
+            5
         } else {
             return Err(
-                "invalid snapshot magic (expected MSCSNAP1, MSCSNAP2, MSCSNAP3, or MSCSNAP4)"
-                    .to_string(),
+                "invalid snapshot magic (expected MSCSNAP1..MSCSNAP5)".to_string(),
             );
         };
         let body = &raw[..raw.len() - 32];
@@ -2849,6 +2989,97 @@ impl OmniState {
             PqRecoveryState::seed_from_snapshot(tip_height)
         };
 
+        let (
+            exodus_prev,
+            dex_offers,
+            dex_accepts,
+            dex_sell_reserve,
+            dex_accept_reserve,
+            activated_features,
+            pending_activations,
+        ) = if version >= 5 {
+            let exodus_prev = r.read_u64()?;
+            let offer_count = r.read_count(32)?;
+            let mut dex_offers = BTreeMap::new();
+            for _ in 0..offer_count {
+                let seller = r.read_str()?;
+                let pid = r.read_u32()?;
+                let offer = crate::dex::DexOffer {
+                    seller: seller.clone(),
+                    property_id: pid,
+                    block_height: r.read_u32()?,
+                    amount_original: r.read_u64()?,
+                    btc_desired_original: r.read_u64()?,
+                    min_fee: r.read_u64()?,
+                    payment_window: r.read_u8()?,
+                    txid: r.read_str()?,
+                };
+                dex_offers.insert((seller, pid), offer);
+            }
+            let accept_count = r.read_count(32)?;
+            let mut dex_accepts = BTreeMap::new();
+            for _ in 0..accept_count {
+                let seller = r.read_str()?;
+                let buyer = r.read_str()?;
+                let pid = r.read_u32()?;
+                let acc = crate::dex::DexAccept {
+                    seller: seller.clone(),
+                    buyer: buyer.clone(),
+                    property_id: pid,
+                    remaining: r.read_u64()?,
+                    accept_block: r.read_u32()?,
+                    payment_window: r.read_u8()?,
+                    offer_amount_original: r.read_u64()?,
+                    btc_desired_original: r.read_u64()?,
+                    offer_txid: r.read_str()?,
+                };
+                dex_accepts.insert((seller, buyer, pid), acc);
+            }
+            let sell_count = r.read_count(16)?;
+            let mut dex_sell_reserve = BTreeMap::new();
+            for _ in 0..sell_count {
+                let addr = r.read_str()?;
+                let pid = r.read_u32()?;
+                dex_sell_reserve.insert((addr, pid), r.read_u64()?);
+            }
+            let acc_res_count = r.read_count(16)?;
+            let mut dex_accept_reserve = BTreeMap::new();
+            for _ in 0..acc_res_count {
+                let addr = r.read_str()?;
+                let pid = r.read_u32()?;
+                dex_accept_reserve.insert((addr, pid), r.read_u64()?);
+            }
+            let feat_count = r.read_count(2)?;
+            let mut activated_features = BTreeSet::new();
+            for _ in 0..feat_count {
+                activated_features.insert(r.read_u16()?);
+            }
+            let pend_count = r.read_count(6)?;
+            let mut pending_activations = BTreeMap::new();
+            for _ in 0..pend_count {
+                pending_activations.insert(r.read_u16()?, r.read_u32()?);
+            }
+            (
+                exodus_prev,
+                dex_offers,
+                dex_accepts,
+                dex_sell_reserve,
+                dex_accept_reserve,
+                activated_features,
+                pending_activations,
+            )
+        } else {
+            (
+                0,
+                BTreeMap::new(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+                BTreeSet::new(),
+                BTreeMap::new(),
+            )
+        };
+
         if r.remaining() != 0 {
             return Err(format!(
                 "snapshot has {} unexpected trailing bytes",
@@ -2891,6 +3122,14 @@ impl OmniState {
             pq_recovery,
             ductor_witness: DuctorWitnessState::seed_from_snapshot(tip_height),
             perps_checkpoints: PerpsCheckpointState::seed_from_snapshot(tip_height),
+            dex_offers,
+            dex_accepts,
+            dex_sell_reserve,
+            dex_accept_reserve,
+            exodus_prev,
+            activated_features,
+            pending_activations,
+            current_tx_fee: 0,
         })
     }
 }
@@ -3504,6 +3743,22 @@ impl ReorgSafeIndexer {
         block_time: u64,
         txs: &[ParsedOmniTx],
     ) -> Vec<IndexedTxResult> {
+        let events: Vec<crate::parse::BlockEvent> = txs
+            .iter()
+            .cloned()
+            .map(crate::parse::BlockEvent::Omni)
+            .collect();
+        self.connect_block_events(height, block_hash, block_time, &events)
+    }
+
+    /// Connect a block of Class C, Exodus, and DEx-payment events.
+    pub fn connect_block_events(
+        &mut self,
+        height: u32,
+        block_hash: String,
+        block_time: u64,
+        events: &[crate::parse::BlockEvent],
+    ) -> Vec<IndexedTxResult> {
         self.snapshots.insert(height, self.state.clone());
         while self.snapshots.len() > self.max_reorg_depth {
             if let Some(&oldest) = self.snapshots.keys().next() {
@@ -3524,6 +3779,7 @@ impl ReorgSafeIndexer {
         } else {
             None
         };
+        self.state.apply_pending_activations(height);
         self.state.expire_crowdsales(block_time);
         if let Some(prev_balances) = pre_expiry_balances {
             let mut voting = std::mem::take(&mut self.state.voting);
@@ -3541,10 +3797,30 @@ impl ReorgSafeIndexer {
             self.state.voting = voting;
         }
 
-        let mut results = Vec::with_capacity(txs.len());
-        for tx in txs {
-            results.push(self.state.apply_tx_at(tx, height, block_time));
+        let mut results = Vec::new();
+        for event in events {
+            match event {
+                crate::parse::BlockEvent::Omni(tx) => {
+                    self.state.current_tx_fee = tx.fee_paid;
+                    results.push(self.state.apply_tx_at(tx, height, block_time));
+                    self.state.current_tx_fee = 0;
+                }
+                crate::parse::BlockEvent::ExodusPurchase {
+                    sender,
+                    invested_sats,
+                } => {
+                    self.state
+                        .credit_exodus_purchase(sender, *invested_sats, height, block_time);
+                }
+                crate::parse::BlockEvent::DexPayment { sender, outputs } => {
+                    for (seller, sats) in outputs {
+                        self.state.apply_dex_payment(sender, seller, *sats, height);
+                    }
+                }
+            }
         }
+        self.state.expire_dex_accepts(height);
+        self.state.update_devmsc(block_time);
         self.state.tip_height = height;
         self.state.tip_hash = block_hash;
         results

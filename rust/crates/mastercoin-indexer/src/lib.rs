@@ -5,6 +5,7 @@
 //! deterministic L1 state transitions with reorg rollback, and supports willet-for-willet
 //! differential parity verification against `omnicored`.
 
+pub mod dex;
 pub mod ductor_witness;
 pub mod parse;
 pub mod perps_checkpoint;
@@ -27,12 +28,12 @@ pub use perps_checkpoint::{
     MAX_INDEXED_PERPS_CHECKPOINTS, MAX_LIST_PERPS_CHECKPOINTS, MCPP1_MAGIC, MCPP1_VERSION,
     MCPP1_WIRE_BYTES,
 };
-pub use parse::{decode_omni_address_bytes, is_allowed_input_type, is_allowed_output_type, parse_class_c_tx, script_pubkey_to_address, ParsedOmniTx};
+pub use parse::{decode_omni_address_bytes, is_allowed_input_type, is_allowed_output_type, parse_class_c_tx, script_pubkey_to_address, BlockEvent, ParsedOmniTx};
 pub use pq_recovery::{
     mcqr_scheme_name, IndexedMcqrBinding, PqRecoveryState, VerifiedClaimPropertyBalance,
     VerifiedPqClaimReport, MAX_PQ_CLAIM_SIG_HEX_LEN,
 };
-pub use rpc::{parse_getblock_v3_omni_txs, BitcoinRpcClient};
+pub use rpc::{parse_getblock_v3_block_events, parse_getblock_v3_omni_txs, BitcoinRpcClient};
 pub use server::{dispatch_jsonrpc, run_http_server, sync_indexer_once, ServerConfig};
 pub use state::{
     calculate_fundraiser, calculate_missed_issuer_bonus, CrowdsaleInfo, IndexedTxResult,
@@ -243,6 +244,7 @@ mod tests {
             stm_outputs: BTreeMap::new(),
             raw_payload: mint_eur_payload.encode(),
             payload: mint_eur_payload,
+                    fee_paid: 0,
         };
         let maker_payload = OmniPayload::MetaDexTrade {
             property_for_sale: 4,
@@ -257,6 +259,7 @@ mod tests {
             stm_outputs: BTreeMap::new(),
             raw_payload: maker_payload.encode(),
             payload: maker_payload,
+                    fee_paid: 0,
         };
         let taker_payload = OmniPayload::MetaDexTrade {
             property_for_sale: 3,
@@ -271,6 +274,7 @@ mod tests {
             stm_outputs: BTreeMap::new(),
             raw_payload: taker_payload.encode(),
             payload: taker_payload,
+                    fee_paid: 0,
         };
         let en_freeze_payload = OmniPayload::EnableFreezing { property_id: 3 };
         let en_freeze = ParsedOmniTx {
@@ -280,6 +284,7 @@ mod tests {
             stm_outputs: BTreeMap::new(),
             raw_payload: en_freeze_payload.encode(),
             payload: en_freeze_payload,
+                    fee_paid: 0,
         };
         let freeze_tr_payload =
             OmniPayload::freeze_tokens_for_address(3, 0, &taproot_user.encode()).unwrap();
@@ -292,6 +297,7 @@ mod tests {
             stm_outputs: BTreeMap::new(),
             raw_payload: freeze_tr_payload.encode(),
             payload: freeze_tr_payload,
+                    fee_paid: 0,
         };
         let r104 = idx.connect_block(
             104,
@@ -426,7 +432,8 @@ mod tests {
                 stm_outputs: BTreeMap::new(),
                 raw_payload,
                 payload,
-            }
+                        fee_paid: 0,
+        }
         };
 
         // Block 1: Issue fixed #3 (1000 units) and fixed #4 (1000 units)
@@ -709,7 +716,8 @@ mod tests {
                 stm_outputs: BTreeMap::new(),
                 raw_payload,
                 payload,
-            }
+                        fee_paid: 0,
+        }
         };
         idx.connect_block(
             10,
@@ -923,7 +931,8 @@ mod tests {
                 stm_outputs: BTreeMap::new(),
                 raw_payload,
                 payload,
-            }
+                        fee_paid: 0,
+        }
         };
 
         // Block 1: Issue collateral asset #3 (e.g., bridged BTC, 100.00000000) and NFT #4 (property_type=5)
@@ -1393,15 +1402,15 @@ mod tests {
 
         // Verify MSCSNAP4 binary snapshot roundtrip preserves NFT ranges, Pegs, crowdsale tallies, MCQR state, and state_hash
         let snap4 = idx.state.to_snapshot_bytes();
-        assert_eq!(&snap4[..8], b"MSCSNAP4");
-        let restored = OmniState::from_snapshot_bytes(&snap4).expect("restore MSCSNAP4");
+        assert_eq!(&snap4[..8], b"MSCSNAP5");
+        let restored = OmniState::from_snapshot_bytes(&snap4).expect("restore MSCSNAP5");
         assert_eq!(restored, idx.state);
         assert_eq!(restored.state_hash(), idx.state.state_hash());
 
         // Verify MSCSNAP3 and MSCSNAP1 backwards compatibility (empty state with v3/v1 magic + valid SHA-256)
         let empty_v4 = OmniState::new(Network::Regtest).to_snapshot_bytes();
         // Strip the 8-byte v4 trailing section (4B pq min_indexed_height=0 + 4B pq addrs len=0) and 32B checksum
-        let mut v3_body = empty_v4[..empty_v4.len() - 40].to_vec();
+        let mut v3_body = empty_v4[..empty_v4.len() - 72].to_vec();
         v3_body[7] = b'3';
         let v3_digest = mastercoin_wire::hash::sha256(&v3_body);
         v3_body.extend_from_slice(&v3_digest);
@@ -1409,7 +1418,7 @@ mod tests {
         assert_eq!(restored_v3, OmniState::new(Network::Regtest));
 
         // Strip the 8-byte v2 trailing section (4B nft_ranges len=0 + 4B pegs len=0), 8-byte v4 section, and 32B checksum
-        let mut v1_body = empty_v4[..empty_v4.len() - 48].to_vec();
+        let mut v1_body = empty_v4[..empty_v4.len() - 80].to_vec();
         v1_body[7] = b'1';
         let v1_digest = mastercoin_wire::hash::sha256(&v1_body);
         v1_body.extend_from_slice(&v1_digest);
@@ -1487,6 +1496,7 @@ mod tests {
             stm_outputs: BTreeMap::new(),
             raw_payload,
             payload,
+            fee_paid: 0,
         }
     }
 
@@ -1998,7 +2008,8 @@ mod tests {
                 stm_outputs: BTreeMap::new(),
                 raw_payload,
                 payload,
-            }
+                        fee_paid: 0,
+        }
         };
 
         // Block 1: Create managed #3, enable freezing, set delegate, verify delegate exclusivity

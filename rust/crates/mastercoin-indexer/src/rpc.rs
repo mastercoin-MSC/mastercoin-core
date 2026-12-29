@@ -12,7 +12,11 @@ use std::time::{Duration, Instant};
 
 use mastercoin_wire::{hex, Network, Transaction};
 
-use crate::parse::{is_allowed_input_type, parse_class_c_tx, script_pubkey_to_address, ParsedOmniTx};
+use crate::dex::{crowdsale_address, exodus_address};
+use crate::parse::{
+    is_allowed_input_type, is_allowed_output_type, parse_class_c_tx, script_pubkey_to_address,
+    BlockEvent, ParsedOmniTx,
+};
 
 const MAX_RPC_RESPONSE_BYTES: usize = 32 * 1024 * 1024; // 32 MiB cap for full 4MB blocks in JSON
 
@@ -216,8 +220,15 @@ impl BitcoinRpcClient {
         network: Network,
         block_height: u32,
     ) -> Result<(Option<String>, Vec<ParsedOmniTx>), String> {
-        let (prev, _time, txs) =
+        let (prev, _time, events) =
             self.fetch_block_omni_txs_with_meta(block_hash, network, block_height)?;
+        let txs = events
+            .into_iter()
+            .filter_map(|e| match e {
+                BlockEvent::Omni(tx) => Some(tx),
+                _ => None,
+            })
+            .collect();
         Ok((prev, txs))
     }
 
@@ -227,7 +238,7 @@ impl BitcoinRpcClient {
         block_hash: &str,
         network: Network,
         block_height: u32,
-    ) -> Result<(Option<String>, u64, Vec<ParsedOmniTx>), String> {
+    ) -> Result<(Option<String>, u64, Vec<BlockEvent>), String> {
         let resp = self.call("getblock", &format!("[\"{}\",3]", block_hash))?;
         let res_obj = extract_top_level_json_raw(&resp, "result")
             .ok_or("missing result object in getblock response")?;
@@ -247,8 +258,8 @@ impl BitcoinRpcClient {
         if block_time == 0 {
             return Err("block 'time' must be non-zero".to_string());
         }
-        let txs = parse_getblock_v3_omni_txs(&resp, network, block_height)?;
-        Ok((prev, block_time, txs))
+        let events = parse_getblock_v3_block_events(&resp, network, block_height)?;
+        Ok((prev, block_time, events))
     }
 
     /// Query `omnicored`'s `omni_getbalance(address, property_id)` for differential verification.
@@ -310,6 +321,46 @@ pub fn parse_getblock_v3_omni_txs(
     network: Network,
     block_height: u32,
 ) -> Result<Vec<ParsedOmniTx>, String> {
+    Ok(parse_getblock_v3_block_events(block_json, network, block_height)?
+        .into_iter()
+        .filter_map(|e| match e {
+            BlockEvent::Omni(tx) => Some(tx),
+            _ => None,
+        })
+        .collect())
+}
+
+fn json_btc_to_sats(raw: &str) -> Option<u64> {
+    let token_end = raw
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(raw.len());
+    let raw = &raw[..token_end];
+    let (whole, frac) = match raw.split_once('.') {
+        Some((w, f)) => (w, f),
+        None => (raw, ""),
+    };
+    if whole.is_empty() || !whole.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if !frac.bytes().all(|b| b.is_ascii_digit()) || frac.len() > 8 {
+        return None;
+    }
+    let mut frac_pad = frac.to_string();
+    while frac_pad.len() < 8 {
+        frac_pad.push('0');
+    }
+    let w: u64 = whole.parse().ok()?;
+    let f: u64 = frac_pad.parse().ok()?;
+    w.checked_mul(100_000_000)?.checked_add(f)
+}
+
+/// Parse every non-coinbase transaction in a `getblock(..., 3)` result into
+/// Class C payloads, Exodus purchases, and Class A DEx payments.
+pub fn parse_getblock_v3_block_events(
+    block_json: &str,
+    network: Network,
+    block_height: u32,
+) -> Result<Vec<BlockEvent>, String> {
     let tx_arr_rest = extract_json_raw(block_json, "tx")
         .ok_or("missing tx array in getblock response")?
         .strip_prefix('[')
@@ -317,7 +368,6 @@ pub fn parse_getblock_v3_omni_txs(
 
     let mut out = Vec::new();
     for tx_obj in iter_json_array_objects(tx_arr_rest)? {
-        // Skip coinbase transactions
         let vin_rest =
             match extract_top_level_json_raw(tx_obj, "vin").and_then(|r| r.strip_prefix('[')) {
                 Some(r) => r,
@@ -337,11 +387,6 @@ pub fn parse_getblock_v3_omni_txs(
         let tx = Transaction::deserialize(&raw_tx)
             .map_err(|e| format!("Transaction::deserialize failed: {}", e))?;
 
-        // Fast skip if tx carries no Omni Class C payload before resolving sender prevout
-        if mastercoin_wire::script::extract_tx_omni_class_c_payload(&tx).is_none() {
-            continue;
-        }
-
         let prevout_obj = extract_top_level_json_raw(vin0, "prevout")
             .ok_or("missing vin[0].prevout (requires bitcoind/omnicored verbosity=3)")?;
         let spk_obj = extract_top_level_json_raw(prevout_obj, "scriptPubKey")
@@ -353,16 +398,74 @@ pub fn parse_getblock_v3_omni_txs(
         let Some(sender_addr) = script_pubkey_to_address(&spk_bytes, network) else {
             continue;
         };
-        // F-3: omnicore.cpp -109 — a vin[0] prevout type not allowed at this
-        // height means this is not an Omni transaction at all.
         if !is_allowed_input_type(&sender_addr.kind, network, block_height) {
             continue;
         }
+        let sender = sender_addr.encode();
 
-        // Malformed or truncated `"omni"` OP_RETURN payloads are non-fatal (skip like omnicored)
-        // so an arbitrary on-chain OP_RETURN can never halt block synchronization.
-        if let Ok(Some(parsed)) = parse_class_c_tx(&tx, sender_addr.encode(), network, block_height) {
-            out.push(parsed);
+        let mut fee_paid = 0u64;
+        let mut in_sum = 0u64;
+        for vin in &vin_objs {
+            if let Some(prev) = extract_top_level_json_raw(vin, "prevout") {
+                if let Some(val) = extract_top_level_json_raw(prev, "value") {
+                    if let Some(sats) = json_btc_to_sats(val.trim()) {
+                        in_sum = in_sum.saturating_add(sats);
+                    }
+                }
+            }
+        }
+        let out_sum: u64 = tx.outputs.iter().map(|o| o.value).sum();
+        if in_sum >= out_sum {
+            fee_paid = in_sum - out_sum;
+        }
+
+        let has_class_c = mastercoin_wire::script::extract_tx_omni_class_c_payload(&tx).is_some();
+        if has_class_c {
+            if let Ok(Some(mut parsed)) =
+                parse_class_c_tx(&tx, sender.clone(), network, block_height)
+            {
+                parsed.fee_paid = fee_paid;
+                out.push(BlockEvent::Omni(parsed));
+            }
+        }
+
+        let sale = crowdsale_address(network, block_height);
+        let exo = exodus_address(network);
+        let mut invested = 0u64;
+        let mut payments = Vec::new();
+        let mut saw_class_a_marker = false;
+        for outp in &tx.outputs {
+            let Some(addr) = script_pubkey_to_address(&outp.script_pubkey, network) else {
+                continue;
+            };
+            if !is_allowed_output_type(&addr.kind, network, block_height) {
+                continue;
+            }
+            let encoded = addr.encode();
+            if encoded == sale {
+                invested = outp.value;
+                saw_class_a_marker = true;
+            }
+            if encoded == exo {
+                saw_class_a_marker = true;
+                continue;
+            }
+            payments.push((encoded, outp.value));
+        }
+
+        if invested > 0
+            && (network != Network::Mainnet
+                || (block_height >= 249_498 && block_height <= 255_365))
+        {
+            out.push(BlockEvent::ExodusPurchase {
+                sender: sender.clone(),
+                invested_sats: invested,
+            });
+        }
+
+        // Class A empty-payload transactions settle DEx payments (`parseTransaction` pop_ret > 0).
+        if !has_class_c && saw_class_a_marker && !payments.is_empty() {
+            out.push(BlockEvent::DexPayment { sender, outputs: payments });
         }
     }
     Ok(out)
