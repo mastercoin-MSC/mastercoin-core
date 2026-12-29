@@ -1,9 +1,9 @@
 {
   "name": "Mastercoin Web Wallet",
   "short_name": "Mastercoin",
-  "description": "Non-custodial Post-Quantum Mastercoin Light Wallet (Rust WASM PWA)",
+  "description": "A browser wallet for Mastercoin. Keys stay on this device.",
   "start_url": "./index.html",
   "display": "standalone",
-  "background_color": "#071426",
-  "theme_color": "#084987"
+  "background_color": "#e7efe8",
+  "theme_color": "#0c3b44"
 }

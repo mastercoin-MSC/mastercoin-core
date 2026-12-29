@@ -185,9 +185,11 @@ pub const POSEIDON2_INTERNAL_ROUNDS: usize = 21;
 
 /// FRI parameters (§2.3): blowup `2^4 = 16`, 34 queries
 /// (136 bits of query soundness), 16 bits of grinding, max arity 8.
+/// Plain v1 batch PoW is 0 (pre-#960). Batch PoW 16 is
+/// [`BATCH_FRI_BATCH_POW_BITS`] only.
 pub const FRI_LOG_BLOWUP: usize = 4;
 pub const FRI_NUM_QUERIES: usize = 34;
-pub const FRI_BATCH_POW_BITS: usize = 16;
+pub const FRI_BATCH_POW_BITS: usize = 0;
 pub const FRI_QUERY_POW_BITS: usize = 16;
 pub const FRI_MAX_LOG_ARITY: usize = 3;
 
@@ -344,6 +346,8 @@ mod tests {
         // Query soundness alone (34 * 4 = 136) clears the 128-bit
         // floor before proof-of-work grinding (§2.3).
         assert!(FRI_NUM_QUERIES * FRI_LOG_BLOWUP >= 128);
+        assert_eq!(FRI_BATCH_POW_BITS, 0);
+        assert_eq!(BATCH_FRI_BATCH_POW_BITS, 16);
         assert_eq!(POSEIDON2_RATE + POSEIDON2_CAPACITY, POSEIDON2_WIDTH);
     }
 }
