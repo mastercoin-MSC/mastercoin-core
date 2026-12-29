@@ -5,10 +5,23 @@
 //!   Version 2 plaintext additionally carries the issued subaddress range and
 //!   per-account next minor index so subaddresses past the default lookahead
 //!   survive a restart; version 1 files remain decryptable (empty state).
-//!   Wallets with no subaddress state to persist are still written as
-//!   version 1, so older importers keep accepting ordinary new backups;
-//!   version 2 is emitted only when there is state that version 1 cannot
-//!   represent.
+//!   Version 3 plaintext carries the issued subaddresses as compact
+//!   `(major, start_minor, end_minor)` ranges instead of one entry per
+//!   address, so a sequential wallet with tens of thousands of issued
+//!   subaddresses still fits the bounded wallet file. Sparse issued indices
+//!   become single-entry ranges, across any number of accounts.
+//!   Wallets are always written at the lowest version that losslessly
+//!   represents their state (version 1 for no subaddress state, version 2
+//!   while the expanded issued list fits its cap, version 3 beyond that),
+//!   so older importers keep accepting ordinary new backups, while legacy
+//!   files are upgraded on save once they outgrow the older format.
+//!   Legacy version 2 files written before issuance failed closed at the
+//!   version 2 cap may retain only the most recent issued indices; on load,
+//!   a contiguous issued suffix ending at `next_minor - 1` proves the whole
+//!   sequential prefix below it was issued (sequential counters only ever
+//!   advance past issued indices), so the missing prefix is restored rather
+//!   than silently dropped. A single sparse high index proves no such
+//!   prefix and restores exactly as before.
 //!
 //! - Key derivation: iterated domain-separated SHA3-256 (`kdf_rounds`, default 100,000)
 //!   deriving independent 32-byte encryption and MAC keys.
@@ -29,9 +42,23 @@ use crate::zeroize::{ct_eq_bytes, zeroize_bytes, SecretBytes};
 pub const WALLET_FILE_MAGIC: [u8; 4] = *b"MCW1";
 pub const WALLET_FILE_VERSION: u8 = 2;
 pub const WALLET_FILE_VERSION_V1: u8 = 1;
+/// Range-encoded issued-subaddress state (`(major, start, end)` ranges).
+pub const WALLET_FILE_VERSION_V3: u8 = 3;
 /// Upper bounds on persisted subaddress metadata (DoS guards on untrusted files).
 pub const MAX_PERSISTED_SUBADDRESS_ACCOUNTS: usize = 1_024;
+/// Cap on the expanded per-address issued list a version 2 file can carry.
+/// States beyond this are written as version 3 ranges instead of failing.
 pub const MAX_PERSISTED_ISSUED_SUBADDRESSES: usize = 4_096;
+/// Cap on the number of `(major, start_minor, end_minor)` ranges in a
+/// version 3 file (12 bytes each, so the trailer keeps the whole file
+/// inside [`MAX_WALLET_FILE_BYTES`] together with the account table).
+pub const MAX_PERSISTED_ISSUED_RANGES: usize = 4_096;
+/// Cap on the total issued subaddresses after expanding version 3 ranges
+/// (or restoring a legacy truncated sequential prefix). Matches the scan
+/// table ceiling `MAX_LOOKAHEAD_ENTRIES` in `subaddress.rs`: an issued
+/// address the wallet could not even register for scanning must fail
+/// closed on load/issuance, never be silently dropped.
+pub const MAX_EXPANDED_ISSUED_SUBADDRESSES: usize = 100_000;
 pub const DEFAULT_KDF_ROUNDS: u32 = 100_000;
 /// Upper bound on KDF iterations accepted when decrypting untrusted `.mcw` files (CPU DoS guard).
 pub const MAX_KDF_ROUNDS: u32 = 5_000_000;
@@ -57,13 +84,123 @@ pub struct WalletSubaddressState {
     pub issued: Vec<(u32, u32)>,
 }
 
+/// Collapse a sorted, deduplicated issued list into canonical
+/// `(major, start_minor, end_minor)` ranges (inclusive ends, ascending,
+/// non-overlapping, non-adjacent).
+fn issued_to_ranges(issued: &[(u32, u32)]) -> Vec<(u32, u32, u32)> {
+    let mut ranges: Vec<(u32, u32, u32)> = Vec::new();
+    for &(major, minor) in issued {
+        if let Some(last) = ranges.last_mut() {
+            if last.0 == major && last.2.checked_add(1) == Some(minor) {
+                last.2 = minor;
+                continue;
+            }
+        }
+        ranges.push((major, minor, minor));
+    }
+    ranges
+}
+
+/// Ranges of sequential minors a legacy (pre-version-3) wallet proves it
+/// issued but could not record: per account, if the retained `issued`
+/// list ends in a contiguous suffix of at least two minors finishing
+/// exactly at `next_minor - 1` with a gap below it, the sequential
+/// counter can only have advanced past every minor below the suffix by
+/// issuing it, so `[1, suffix_start)` was truncated by the legacy cap,
+/// not skipped. A lone sparse index at `next_minor - 1` (the historical
+/// counter-drag shape) proves no prefix and yields nothing, so sparse
+/// wallets never pay O(minor) derivation or mark unissued indices issued.
+/// Returned ranges may overlap sporadically-retained issued minors below
+/// the gap; callers deduplicate against the issued set. The total length
+/// of the returned ranges is not bounded here — callers must bound it
+/// (checked arithmetic) before materializing individual minors.
+pub(crate) fn legacy_sequential_missing_ranges(
+    next_minor_by_account: &[(u32, u32)],
+    issued: &[(u32, u32)],
+) -> Vec<(u32, u32, u32)> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut next_by_major: BTreeMap<u32, u32> = BTreeMap::new();
+    for &(major, next) in next_minor_by_account {
+        let entry = next_by_major.entry(major).or_insert(0);
+        *entry = (*entry).max(next);
+    }
+    let mut minors_by_major: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    for &(major, minor) in issued {
+        minors_by_major.entry(major).or_default().insert(minor);
+    }
+    let mut missing = Vec::new();
+    for (major, next) in next_by_major {
+        if next < 4 {
+            continue;
+        }
+        let Some(minors) = minors_by_major.get(&major) else {
+            continue;
+        };
+        if !minors.contains(&(next - 1)) {
+            continue;
+        }
+        let mut start = next - 1;
+        while start > 0 && minors.contains(&(start - 1)) {
+            start -= 1;
+        }
+        let suffix_len = next - start;
+        if suffix_len < 2 || start <= 1 {
+            continue;
+        }
+        missing.push((major, 1, start - 1));
+    }
+    missing
+}
+
+fn ranges_total_len(ranges: &[(u32, u32, u32)]) -> Option<u64> {
+    let mut total: u64 = 0;
+    for &(_, start, end) in ranges {
+        total = total.checked_add((end as u64).checked_sub(start as u64)?.checked_add(1)?)?;
+    }
+    Some(total)
+}
+
+/// Expand a legacy state with the sequential prefix it provably issued
+/// (see [`legacy_sequential_missing_ranges`]). Fails closed if the
+/// restored total would exceed [`MAX_EXPANDED_ISSUED_SUBADDRESSES`], so a
+/// hostile or unrepresentable file is rejected whole rather than partly
+/// restored.
+fn expand_legacy_sequential_state(
+    state: &WalletSubaddressState,
+) -> Result<WalletSubaddressState, String> {
+    let missing = legacy_sequential_missing_ranges(&state.next_minor_by_account, &state.issued);
+    if missing.is_empty() {
+        return Ok(state.clone());
+    }
+    let missing_len = ranges_total_len(&missing)
+        .ok_or_else(|| "corrupted wallet subaddress state".to_string())?;
+    if (state.issued.len() as u64).saturating_add(missing_len)
+        > MAX_EXPANDED_ISSUED_SUBADDRESSES as u64
+    {
+        return Err(format!(
+            "legacy wallet issued-subaddress state exceeds maximum restorable size ({MAX_EXPANDED_ISSUED_SUBADDRESSES})"
+        ));
+    }
+    let mut issued: std::collections::BTreeSet<(u32, u32)> =
+        state.issued.iter().copied().collect();
+    for (major, start, end) in missing {
+        for minor in start..=end {
+            issued.insert((major, minor));
+        }
+    }
+    Ok(WalletSubaddressState {
+        next_minor_by_account: state.next_minor_by_account.clone(),
+        issued: issued.into_iter().collect(),
+    })
+}
+
 fn normalize_subaddress_state(
     state: &WalletSubaddressState,
 ) -> Result<WalletSubaddressState, String> {
     if state.next_minor_by_account.len() > MAX_PERSISTED_SUBADDRESS_ACCOUNTS {
         return Err("too many persisted subaddress accounts".to_string());
     }
-    if state.issued.len() > MAX_PERSISTED_ISSUED_SUBADDRESSES {
+    if state.issued.len() > MAX_EXPANDED_ISSUED_SUBADDRESSES {
         return Err("too many persisted issued subaddresses".to_string());
     }
     let mut next = state.next_minor_by_account.clone();
@@ -86,10 +223,23 @@ fn normalize_subaddress_state(
     let mut issued = state.issued.clone();
     issued.sort_unstable();
     issued.dedup();
+    if issued_to_ranges(&issued).len() > MAX_PERSISTED_ISSUED_RANGES {
+        return Err("too many persisted issued subaddress ranges".to_string());
+    }
     Ok(WalletSubaddressState {
         next_minor_by_account: merged_next,
         issued,
     })
+}
+
+/// Validate that `state` can be persisted losslessly (account, expanded
+/// issued-count and range-count caps). Issuance paths call this on their
+/// candidate state so an address that could not survive a restart is
+/// refused up front instead of issued and then dropped on save.
+pub fn validate_persistable_subaddress_state(
+    state: &WalletSubaddressState,
+) -> Result<(), String> {
+    normalize_subaddress_state(state).map(|_| ())
 }
 
 /// Decrypted wallet seed + configuration loaded from an encrypted wallet file.
@@ -295,26 +445,37 @@ fn encrypt_wallet_bytes_with_salt_and_state_inner(
 
     let (mut enc_key, mut mac_key) = derive_keys(passphrase.as_bytes(), &salt, kdf_rounds);
 
-    // Emit version 2 only when there is subaddress state that version 1
-    // cannot represent; empty-state wallets stay byte-compatible with
-    // version-1 importers. v1 plaintext: seed(32) || pool_len(u16) || pool.
-    // v2 additionally appends: next_count(u16) ||
+    // Emit the lowest version that losslessly represents the state:
+    // empty-state wallets stay byte-compatible with version-1 importers,
+    // and ordinary state stays version 2. v1 plaintext: seed(32) ||
+    // pool_len(u16) || pool. v2 additionally appends: next_count(u16) ||
     //   (major u32, next_minor u32)*count || issued_count(u16) ||
     //   (major u32, minor u32)*count.
+    // v3 appends instead: next_count(u16) ||
+    //   (major u32, next_minor u32)*count || range_count(u32) ||
+    //   (major u32, start_minor u32, end_minor u32)*count, with canonical
+    //   (ascending, non-overlapping, non-adjacent) inclusive ranges.
     let has_state = !state.next_minor_by_account.is_empty() || !state.issued.is_empty();
-    let version = if has_state {
+    let ranges = if state.issued.len() > MAX_PERSISTED_ISSUED_SUBADDRESSES {
+        issued_to_ranges(&state.issued)
+    } else {
+        Vec::new()
+    };
+    let version = if !has_state {
+        WALLET_FILE_VERSION_V1
+    } else if ranges.is_empty() {
         WALLET_FILE_VERSION
     } else {
-        WALLET_FILE_VERSION_V1
+        WALLET_FILE_VERSION_V3
     };
     let mut pt = Vec::with_capacity(
-        32 + 2 + addr_bytes.len() + 2 + state.next_minor_by_account.len() * 8 + 2
-            + state.issued.len() * 8,
+        32 + 2 + addr_bytes.len() + 2 + state.next_minor_by_account.len() * 8 + 4
+            + state.issued.len() * 8 + ranges.len() * 12,
     );
     pt.extend_from_slice(seed);
     pt.extend_from_slice(&(addr_bytes.len() as u16).to_be_bytes());
     pt.extend_from_slice(addr_bytes);
-    if has_state {
+    if version == WALLET_FILE_VERSION {
         pt.extend_from_slice(&(state.next_minor_by_account.len() as u16).to_be_bytes());
         for (major, next_minor) in &state.next_minor_by_account {
             pt.extend_from_slice(&major.to_be_bytes());
@@ -324,6 +485,18 @@ fn encrypt_wallet_bytes_with_salt_and_state_inner(
         for (major, minor) in &state.issued {
             pt.extend_from_slice(&major.to_be_bytes());
             pt.extend_from_slice(&minor.to_be_bytes());
+        }
+    } else if version == WALLET_FILE_VERSION_V3 {
+        pt.extend_from_slice(&(state.next_minor_by_account.len() as u16).to_be_bytes());
+        for (major, next_minor) in &state.next_minor_by_account {
+            pt.extend_from_slice(&major.to_be_bytes());
+            pt.extend_from_slice(&next_minor.to_be_bytes());
+        }
+        pt.extend_from_slice(&(ranges.len() as u32).to_be_bytes());
+        for (major, start, end) in &ranges {
+            pt.extend_from_slice(&major.to_be_bytes());
+            pt.extend_from_slice(&start.to_be_bytes());
+            pt.extend_from_slice(&end.to_be_bytes());
         }
     }
 
@@ -351,6 +524,11 @@ fn encrypt_wallet_bytes_with_salt_and_state_inner(
     file_bytes.extend_from_slice(&salt);
     file_bytes.extend_from_slice(&mac);
     file_bytes.extend_from_slice(&ct);
+    if file_bytes.len() > MAX_WALLET_FILE_BYTES {
+        return Err(format!(
+            "wallet file would exceed maximum size ({MAX_WALLET_FILE_BYTES} bytes)"
+        ));
+    }
     Ok(file_bytes)
 }
 
@@ -368,7 +546,10 @@ pub fn decrypt_wallet_bytes(data: &[u8], passphrase: &str) -> Result<StoredWalle
         return Err("invalid wallet file magic (expected MCW1)".to_string());
     }
     let version = data[4];
-    if version != WALLET_FILE_VERSION && version != WALLET_FILE_VERSION_V1 {
+    if version != WALLET_FILE_VERSION
+        && version != WALLET_FILE_VERSION_V1
+        && version != WALLET_FILE_VERSION_V3
+    {
         return Err(format!("unsupported wallet file version {version}"));
     }
     let rounds = u32::from_be_bytes(data[5..9].try_into().unwrap());
@@ -484,6 +665,99 @@ pub fn decrypt_wallet_bytes(data: &[u8], passphrase: &str) -> Result<StoredWalle
             sorted_issued.sort_unstable();
             if sorted_issued.windows(2).any(|w| w[0] == w[1]) {
                 return Err("corrupted wallet subaddress state".to_string());
+            }
+            Ok(WalletSubaddressState {
+                next_minor_by_account: next,
+                issued,
+            })
+        })();
+        match parse_res.and_then(|s| expand_legacy_sequential_state(&s)) {
+            Ok(s) => subaddress_state = s,
+            Err(e) => {
+                zeroize_bytes(&mut seed_arr);
+                zeroize_bytes(&mut pt);
+                return Err(e);
+            }
+        }
+    }
+    // Version 3: strict exact-length trailer with canonical issued ranges.
+    // Every bound is checked with overflow-safe arithmetic before any
+    // minor is materialized, so malformed/overlapping/reversed ranges or
+    // an out-of-range expanded total reject the whole file.
+    if version == WALLET_FILE_VERSION_V3 {
+        let parse_res = (|| -> Result<WalletSubaddressState, String> {
+            let mut off = pool_end;
+            let take = |pt: &[u8], off: &mut usize, n: usize| -> Result<Vec<u8>, String> {
+                let end = off
+                    .checked_add(n)
+                    .ok_or_else(|| "corrupted wallet subaddress state".to_string())?;
+                if end > pt.len() {
+                    return Err("corrupted wallet subaddress state".to_string());
+                }
+                let out = pt[*off..end].to_vec();
+                *off = end;
+                Ok(out)
+            };
+            let read_u16 = |pt: &[u8], off: &mut usize| -> Result<u16, String> {
+                let b = take(pt, off, 2)?;
+                Ok(u16::from_be_bytes(b.try_into().unwrap()))
+            };
+            let read_u32 = |pt: &[u8], off: &mut usize| -> Result<u32, String> {
+                let b = take(pt, off, 4)?;
+                Ok(u32::from_be_bytes(b.try_into().unwrap()))
+            };
+            let next_count = read_u16(&pt, &mut off)? as usize;
+            if next_count > MAX_PERSISTED_SUBADDRESS_ACCOUNTS {
+                return Err("corrupted wallet subaddress state".to_string());
+            }
+            let mut next = Vec::with_capacity(next_count);
+            for _ in 0..next_count {
+                let major = read_u32(&pt, &mut off)?;
+                let minor = read_u32(&pt, &mut off)?;
+                if minor == 0 {
+                    return Err("corrupted wallet subaddress state".to_string());
+                }
+                next.push((major, minor));
+            }
+            let range_count = read_u32(&pt, &mut off)? as usize;
+            if range_count > MAX_PERSISTED_ISSUED_RANGES {
+                return Err("corrupted wallet subaddress state".to_string());
+            }
+            let mut ranges: Vec<(u32, u32, u32)> = Vec::with_capacity(range_count);
+            for _ in 0..range_count {
+                let major = read_u32(&pt, &mut off)?;
+                let start = read_u32(&pt, &mut off)?;
+                let end = read_u32(&pt, &mut off)?;
+                if start > end {
+                    return Err("corrupted wallet subaddress state".to_string());
+                }
+                if let Some(&(prev_major, _, prev_end)) = ranges.last() {
+                    // Canonical ascending order across accounts, and no
+                    // overlap or duplicate minor within an account.
+                    if major < prev_major || (major == prev_major && start <= prev_end) {
+                        return Err("corrupted wallet subaddress state".to_string());
+                    }
+                }
+                ranges.push((major, start, end));
+            }
+            if off != pt.len() {
+                return Err("corrupted wallet subaddress state".to_string());
+            }
+            let mut sorted_next = next.clone();
+            sorted_next.sort_unstable();
+            if sorted_next.windows(2).any(|w| w[0].0 == w[1].0) {
+                return Err("corrupted wallet subaddress state".to_string());
+            }
+            let total = ranges_total_len(&ranges)
+                .ok_or_else(|| "corrupted wallet subaddress state".to_string())?;
+            if total > MAX_EXPANDED_ISSUED_SUBADDRESSES as u64 {
+                return Err("corrupted wallet subaddress state".to_string());
+            }
+            let mut issued = Vec::with_capacity(total as usize);
+            for (major, start, end) in ranges {
+                for minor in start..=end {
+                    issued.push((major, minor));
+                }
             }
             Ok(WalletSubaddressState {
                 next_minor_by_account: next,
@@ -966,6 +1240,82 @@ mod tests {
         let loaded = decrypt_wallet_bytes(&raw, "correct-horse-battery").unwrap();
         assert_eq!(loaded.subaddress_state.next_minor_by_account, vec![(0, 61), (2, 3)]);
         assert_eq!(loaded.subaddress_state.issued, vec![(0, 1), (0, 60), (2, 2)]);
+    }
+
+    fn hand_build_v3(seed: &[u8; 32], pool: &str, pass: &[u8], trailer: &[u8]) -> Vec<u8> {
+        let salt = [7u8; 16];
+        let (mut enc_key, mut mac_key) = derive_keys(pass, &salt, 100);
+        let mut pt = Vec::new();
+        pt.extend_from_slice(seed);
+        pt.extend_from_slice(&(pool.len() as u16).to_be_bytes());
+        pt.extend_from_slice(pool.as_bytes());
+        pt.extend_from_slice(trailer);
+        let mut ks_in = [0u8; 48];
+        ks_in[0..32].copy_from_slice(&enc_key);
+        ks_in[32..48].copy_from_slice(&salt);
+        let ks = shake256(&ks_in, pt.len());
+        let ct: Vec<u8> = pt.iter().zip(&ks).map(|(a, b)| a ^ b).collect();
+        let mac = compute_wallet_mac(&mac_key, WALLET_FILE_VERSION_V3, 100, &salt, &ct);
+        zeroize_bytes(&mut enc_key);
+        zeroize_bytes(&mut mac_key);
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&WALLET_FILE_MAGIC);
+        raw.push(WALLET_FILE_VERSION_V3);
+        raw.extend_from_slice(&100u32.to_be_bytes());
+        raw.extend_from_slice(&salt);
+        raw.extend_from_slice(&mac);
+        raw.extend_from_slice(&ct);
+        raw
+    }
+
+    fn v3_trailer(next: &[(u32, u32)], ranges: &[(u32, u32, u32)], extra: &[u8]) -> Vec<u8> {
+        let mut t = Vec::new();
+        t.extend_from_slice(&(next.len() as u16).to_be_bytes());
+        for (a, b) in next {
+            t.extend_from_slice(&a.to_be_bytes());
+            t.extend_from_slice(&b.to_be_bytes());
+        }
+        t.extend_from_slice(&(ranges.len() as u32).to_be_bytes());
+        for (a, b, c) in ranges {
+            t.extend_from_slice(&a.to_be_bytes());
+            t.extend_from_slice(&b.to_be_bytes());
+            t.extend_from_slice(&c.to_be_bytes());
+        }
+        t.extend_from_slice(extra);
+        t
+    }
+
+    #[test]
+    fn mcw_v3_rejects_malformed_ranges_and_accepts_canonical() {
+        let seed = [0x42u8; 32];
+        let pool = "127.0.0.1:18700";
+        let pass = "correct-horse-1";
+        let good = hand_build_v3(
+            &seed,
+            pool,
+            pass.as_bytes(),
+            &v3_trailer(&[(0, 13001), (3, 13)], &[(0, 1, 13000), (0, 500_000, 500_000), (3, 7, 12)], &[]),
+        );
+        let loaded = decrypt_wallet_bytes(&good, pass).unwrap();
+        assert_eq!(loaded.subaddress_state.issued.len(), 13000 + 1 + 6);
+        assert!(loaded.subaddress_state.issued.contains(&(0, 500_000)));
+        assert!(loaded.subaddress_state.issued.contains(&(3, 12)));
+        for (name, trailer) in [
+            ("reversed", v3_trailer(&[], &[(0, 10, 5)], &[])),
+            ("overlapping", v3_trailer(&[], &[(0, 1, 10), (0, 10, 20)], &[])),
+            ("duplicate minor", v3_trailer(&[], &[(0, 1, 1), (0, 1, 1)], &[])),
+            ("unsorted majors", v3_trailer(&[], &[(1, 1, 2), (0, 1, 2)], &[])),
+            ("expanded over cap", v3_trailer(&[], &[(0, 0, 200_000)], &[])),
+            ("trailing bytes", v3_trailer(&[], &[(0, 1, 2)], &[9])),
+            ("next minor zero", v3_trailer(&[(0, 0)], &[(0, 1, 2)], &[])),
+            ("duplicate next major", v3_trailer(&[(0, 5), (0, 9)], &[(0, 1, 2)], &[])),
+        ] {
+            let raw = hand_build_v3(&seed, pool, pass.as_bytes(), &trailer);
+            assert!(
+                decrypt_wallet_bytes(&raw, pass).is_err(),
+                "malformed v3 trailer '{name}' must fail closed"
+            );
+        }
     }
 
     #[test]

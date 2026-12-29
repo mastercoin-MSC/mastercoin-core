@@ -181,12 +181,47 @@ pub const MAX_LOOKAHEAD_ENTRIES: usize = 100_000;
 /// restore. Explicitly issued (possibly sparse) indices are registered first and
 /// are not charged against this budget, so a sparse or hostile `next_minor`
 /// counter can neither brick startup nor force O(minor) curve derivations.
-/// Sized at twice the persisted issued-index cap (4,096) so wallet files
-/// written before issuance failed closed at that cap — whose persisted
-/// list may hold only the most recent sequential indices — still recover
-/// their full sequential prefix with no blind gap, while total startup
-/// derivations stay bounded in the low five figures.
+/// The budget now covers only counter-only prefixes with no proof of
+/// issuance (the historical sparse counter-drag shape). A legacy sequential
+/// prefix proven issued by a contiguous retained suffix ending at
+/// `next_minor - 1` (see `wallet_store::legacy_sequential_missing_ranges`)
+/// is restored in full and charged against [`MAX_LOOKAHEAD_ENTRIES`]
+/// instead, failing closed if it cannot fit — so sequential wallets well
+/// beyond 12,000 issued subaddresses recover with no blind gap.
 pub const MAX_RESTORE_PREFIX_ENTRIES: usize = 8_192;
+
+/// Issued indices a persisted state proves, including the sequential
+/// prefix a legacy truncated file could not record (see
+/// `wallet_store::legacy_sequential_missing_ranges`). Bounds are checked
+/// with overflow-safe arithmetic before any range is materialized.
+fn effective_issued_for_restore(
+    next_minor_by_account: &[(u32, u32)],
+    issued: &[SubaddressIndex],
+) -> Result<BTreeSet<SubaddressIndex>, String> {
+    let issued_tuples: Vec<(u32, u32)> = issued.iter().map(|i| (i.major, i.minor)).collect();
+    let missing = crate::wallet_store::legacy_sequential_missing_ranges(
+        next_minor_by_account,
+        &issued_tuples,
+    );
+    let mut missing_total: u64 = 0;
+    for &(_, start, end) in &missing {
+        missing_total = missing_total
+            .checked_add((end as u64) - (start as u64) + 1)
+            .ok_or_else(|| "persisted subaddress state overflow".to_string())?;
+    }
+    if missing_total > MAX_LOOKAHEAD_ENTRIES as u64 {
+        return Err(format!(
+            "persisted issued subaddresses exceed maximum restorable size ({MAX_LOOKAHEAD_ENTRIES})"
+        ));
+    }
+    let mut effective: BTreeSet<SubaddressIndex> = issued.iter().copied().collect();
+    for (major, start, end) in missing {
+        for minor in start..=end {
+            effective.insert(SubaddressIndex::new(major, minor));
+        }
+    }
+    Ok(effective)
+}
 
 /// Monero-style `(major, minor)` subaddress coordinate (`major` = account, `minor` = address).
 /// `(0, 0)` is the default primary/change subaddress; `(account, 1..)` are external receiving
@@ -876,20 +911,33 @@ impl SubaddressViewKey {
     ///
     /// Explicitly issued indices (including sparse far-ahead ones) are
     /// registered first — they are the addresses that may actually hold
-    /// funds. Contiguous `0..next_minor` prefixes are then backfilled only
-    /// up to [`MAX_RESTORE_PREFIX_ENTRIES`] total derivations. A persisted
-    /// `next_minor` of any size (sparse issuance, legacy or hostile files)
-    /// therefore never fails the restore and never forces O(minor) startup
-    /// work; the caller keeps the raw counter for future issuance.
+    /// funds. So is the sequential prefix a legacy file proves it issued
+    /// but could not record (retained suffix ending at `next_minor - 1`);
+    /// it restores in full up to [`MAX_LOOKAHEAD_ENTRIES`] and fails
+    /// closed — before registering anything — if it cannot fit, rather
+    /// than silently leaving issued addresses unscanned. Remaining
+    /// counter-only `0..next_minor` prefixes (no proof of issuance, e.g.
+    /// the historical sparse counter-drag) are backfilled only up to
+    /// [`MAX_RESTORE_PREFIX_ENTRIES`] total derivations, so a sparse or
+    /// hostile `next_minor` never forces O(minor) startup work; the caller
+    /// keeps the raw counter for future issuance.
     pub fn restore_registered_range(
         &mut self,
         next_minor_by_account: &[(u32, u32)],
         issued: &[SubaddressIndex],
     ) -> Result<(), String> {
-        for &idx in issued {
-            if self.registered_count >= MAX_LOOKAHEAD_ENTRIES {
-                return Ok(());
+        let effective = effective_issued_for_restore(next_minor_by_account, issued)?;
+        {
+            let already: std::collections::HashSet<SubaddressIndex> =
+                self.registered_indices().into_iter().collect();
+            let new_count = effective.iter().filter(|i| !already.contains(i)).count();
+            if self.registered_count.saturating_add(new_count) > MAX_LOOKAHEAD_ENTRIES {
+                return Err(format!(
+                    "persisted issued subaddresses exceed scan table capacity ({MAX_LOOKAHEAD_ENTRIES})"
+                ));
             }
+        }
+        for &idx in &effective {
             self.register_index(idx)?;
         }
         // Prefix backfill, shared fairly across accounts: each round
@@ -948,18 +996,34 @@ impl SubaddressViewKey {
         Ok(())
     }
 
-    /// Derive `(m_i, D_i, C_i)` for `index` without generating ML-KEM-768 keys (fast path for
-    /// lookahead table construction).
-    fn derive_curve_keys(
+    /// Derive `(m_i, D_i)` for `index` — the only points the O(1) scan
+    /// table needs (`key_id` hashes `D_i`). Registration skips the
+    /// `C_i = view_sk * D_i` scalar multiplication entirely; a
+    /// non-infinity `D_i` with the constructors' validated non-zero
+    /// `view_sk` guarantees `C_i` is non-infinity when later derived on
+    /// the decrypt path (prime-order group), so no check is lost.
+    /// Halving per-index curve work keeps restores of tens of thousands
+    /// of issued subaddresses from bricking startup.
+    fn derive_spend_point(
         &self,
         index: SubaddressIndex,
-    ) -> Result<(Scalar, AffinePoint, AffinePoint), String> {
+    ) -> Result<(Scalar, AffinePoint), String> {
         let spend_pt = validate_compressed_secp256k1(&self.spend_pk, "spend_pk")?;
         let m_i = derive_subaddr_tweak(self.view_sk.expose_ref(), index);
         let d_pt = point_add(spend_pt, mul_g_ct(m_i));
         if d_pt.infinity {
             return Err(format!("subaddress {index} produced spend point at infinity"));
         }
+        Ok((m_i, d_pt))
+    }
+
+    /// Derive `(m_i, D_i, C_i)` for `index` without generating ML-KEM-768 keys (fast path for
+    /// lookahead table construction).
+    fn derive_curve_keys(
+        &self,
+        index: SubaddressIndex,
+    ) -> Result<(Scalar, AffinePoint, AffinePoint), String> {
+        let (m_i, d_pt) = self.derive_spend_point(index)?;
         let c_pt = scalar_mul_ct(*self.view_sk.expose_ref(), d_pt);
         if c_pt.infinity {
             return Err(format!("subaddress {index} produced view point at infinity"));
@@ -987,7 +1051,7 @@ impl SubaddressViewKey {
     /// registered prefix `[0..wm)`, so sparse out-of-order registrations never cause
     /// `precompute_lookahead` or `expand_account_gap` to skip unregistered indices.
     pub fn register_index(&mut self, index: SubaddressIndex) -> Result<(), String> {
-        let (_m_i, d_pt, _c_pt) = self.derive_curve_keys(index)?;
+        let (_m_i, d_pt) = self.derive_spend_point(index)?;
         let kid = subaddr_key_id(&d_pt.to_bytes());
         let already_present = self
             .key_id_index
@@ -1463,12 +1527,24 @@ impl SubaddressWallet {
                 return Err("persisted next minor must be >= 1".to_string());
             }
         }
-        self.view.restore_registered_range(next_minor_by_account, issued)?;
+        // Materialize the full proven-issued set (explicit indices plus a
+        // legacy truncated sequential prefix) and bound-check it before
+        // mutating counters, the issued set, or the scan table.
+        let effective = effective_issued_for_restore(next_minor_by_account, issued)?;
+        let union_len = self.issued_indices.union(&effective).count();
+        if union_len > MAX_LOOKAHEAD_ENTRIES {
+            return Err(format!(
+                "persisted issued subaddresses exceed maximum restorable size ({MAX_LOOKAHEAD_ENTRIES})"
+            ));
+        }
+        let effective_vec: Vec<SubaddressIndex> = effective.iter().copied().collect();
+        self.view
+            .restore_registered_range(next_minor_by_account, &effective_vec)?;
         for &(major, next) in next_minor_by_account {
             let entry = self.next_minor_by_account.entry(major).or_insert(1);
             *entry = (*entry).max(next);
         }
-        for &idx in issued {
+        for &idx in &effective {
             self.issued_indices.insert(idx);
         }
         Ok(())

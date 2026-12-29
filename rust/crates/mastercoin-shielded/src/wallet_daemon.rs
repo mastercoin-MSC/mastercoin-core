@@ -53,9 +53,11 @@ use crate::zeroize::{ct_eq_bytes, zeroize_bytes, zeroize_u64s, SecretBytes, Secr
 
 pub const ENV_VERSION_HYBRID_PQ: u8 = 2;
 const ENVELOPE_BLOCK_SIZE: usize = 80;
-/// Display/session list cap. Persistence never reads this list (it
-/// sources `SubaddressWallet::issued_indices`), and the cap matches the
-/// persisted cap so a reload within persisted limits drops nothing.
+/// Display/session list cap. Persistence and scanning never read this
+/// list (they source `SubaddressWallet::issued_indices` and the scan
+/// table), so bounding the pre-encoded display entries — and only
+/// re-deriving the most recent ones on restore — can never drop an
+/// address from disk or make a payment invisible.
 const MAX_TRACKED_ISSUED_SUBADDRESSES: usize =
     crate::wallet_store::MAX_PERSISTED_ISSUED_SUBADDRESSES;
 
@@ -694,14 +696,34 @@ impl ShieldedWallet {
             .map(|&(major, minor)| SubaddressIndex::new(major, minor))
             .collect();
         let net = self.network;
-        let mut encoded_issued: Vec<(SubaddressIndex, String)> = Vec::with_capacity(issued.len());
+        let mut encoded_issued: Vec<(SubaddressIndex, String)> = Vec::new();
         {
             let sub_w = self
                 .subaddresses
                 .as_mut()
                 .ok_or_else(|| "subaddress wallet unavailable".to_string())?;
+            let before: std::collections::BTreeSet<SubaddressIndex> =
+                sub_w.issued_indices().into_iter().collect();
             sub_w.restore_persisted_state(&state.next_minor_by_account, &issued)?;
-            for idx in &issued {
+            // Display entries are re-derived only for indices this
+            // restore actually added (a legacy sequential prefix can add
+            // tens of thousands) plus the explicitly persisted ones, and
+            // only the most recent `MAX_TRACKED_ISSUED_SUBADDRESSES` of
+            // those — the same entries the bounded display list would
+            // retain after eviction. Scanning and persistence use the
+            // full issued set regardless, so skipping an ML-KEM
+            // derivation here never hides a payment; it only keeps
+            // startup for very large wallets usable.
+            let explicit: std::collections::BTreeSet<SubaddressIndex> =
+                issued.iter().copied().collect();
+            let display: Vec<SubaddressIndex> = sub_w
+                .issued_indices()
+                .into_iter()
+                .filter(|idx| !before.contains(idx) || explicit.contains(idx))
+                .collect();
+            let skip = display.len().saturating_sub(MAX_TRACKED_ISSUED_SUBADDRESSES);
+            encoded_issued.reserve(display.len() - skip);
+            for idx in &display[skip..] {
                 // Read-only derivation: `subaddress()` would re-run
                 // issuance bookkeeping during restore and overflow on an
                 // already-issued `(major, u32::MAX)` index.
@@ -750,22 +772,20 @@ impl ShieldedWallet {
 
     /// Current persistence state plus one newly issued index (and its
     /// sequential counter advance, when `next_after` is set). Fails
-    /// closed when the new index would exceed the persisted cap, rather
-    /// than issuing an address the wallet file cannot remember (funds
-    /// paid to it would be invisible after a restart).
+    /// closed when the resulting state could not be persisted losslessly
+    /// (expanded issued count or version-3 range count beyond the format
+    /// caps), rather than issuing an address the wallet file cannot
+    /// remember (funds paid to it would be invisible after a restart).
+    /// Sequential issuance stays a single range per account, so it is
+    /// bounded by the expanded cap, not the old per-entry version 2 cap.
     fn candidate_state_with_issued(
         &self,
         idx: SubaddressIndex,
         next_after: Option<u32>,
     ) -> Result<WalletSubaddressState, String> {
         let mut state = self.subaddress_persistence_state();
-        if !state.issued.contains(&(idx.major, idx.minor)) {
-            if state.issued.len() >= crate::wallet_store::MAX_PERSISTED_ISSUED_SUBADDRESSES {
-                return Err(format!(
-                    "persisted issued-subaddress cap ({}) reached; refusing to issue a subaddress that would not survive a restart",
-                    crate::wallet_store::MAX_PERSISTED_ISSUED_SUBADDRESSES
-                ));
-            }
+        let is_new = !state.issued.contains(&(idx.major, idx.minor));
+        if is_new {
             state.issued.push((idx.major, idx.minor));
         }
         if let Some(next) = next_after {
@@ -776,6 +796,14 @@ impl ShieldedWallet {
             {
                 Some(entry) => entry.1 = entry.1.max(next),
                 None => state.next_minor_by_account.push((idx.major, next)),
+            }
+        }
+        if is_new || next_after.is_some() {
+            if let Err(e) = crate::wallet_store::validate_persistable_subaddress_state(&state)
+            {
+                return Err(format!(
+                    "persisted issued-subaddress capacity reached ({e}); refusing to issue a subaddress that would not survive a restart"
+                ));
             }
         }
         Ok(state)
@@ -4684,27 +4712,42 @@ mod audit_wave1b_wallet_tests {
 
     #[test]
     fn issuance_fails_closed_at_persisted_cap_instead_of_dropping() {
-        // B-1: filling the persisted issued table to its cap must make
-        // further issuance fail closed, never silently evict an entry.
+        // B-1: filling the persistable issued capacity must make further
+        // issuance fail closed, never silently evict an entry. With the
+        // version-3 range format the binding constraint for isolated
+        // sparse indices is the range count: fill every range slot with
+        // an isolated odd minor, leaving the next sequential candidate
+        // (an even/odd isolated minor past them) nowhere to go.
         let seed = [0x5du8; 32];
         let mut w = ShieldedWallet::from_seed(&seed, "127.0.0.1:18700");
-        let cap = crate::wallet_store::MAX_PERSISTED_ISSUED_SUBADDRESSES as u32;
-        let issued: Vec<SubaddressIndex> =
-            (1..=cap).map(|m| SubaddressIndex::new(0, m)).collect();
+        let ranges = crate::wallet_store::MAX_PERSISTED_ISSUED_RANGES as u32;
+        let issued: Vec<SubaddressIndex> = (0..ranges)
+            .map(|i| SubaddressIndex::new(0, 2 * i + 1))
+            .collect();
+        let next = 2 * ranges + 1;
         w.subaddresses
             .as_mut()
             .unwrap()
-            .restore_persisted_state(&[(0, cap + 1)], &issued)
+            .restore_persisted_state(&[(0, next)], &issued)
             .unwrap();
-        assert_eq!(w.subaddress_persistence_state().issued.len(), cap as usize);
+        assert_eq!(
+            w.subaddress_persistence_state().issued.len(),
+            ranges as usize
+        );
         let err = w
             .next_receiving_subaddress(0)
-            .expect_err("issuance past persisted cap must fail closed");
-        assert!(err.contains("persisted issued-subaddress cap"), "got: {err}");
+            .expect_err("issuance past persisted capacity must fail closed");
+        assert!(
+            err.contains("persisted issued-subaddress capacity"),
+            "got: {err}"
+        );
         assert!(w.subaddress(SubaddressIndex::new(3, 7)).is_err());
         // Re-deriving an already-issued index stays allowed at the cap.
         assert!(w.subaddress(SubaddressIndex::new(0, 1)).is_ok());
-        assert_eq!(w.subaddress_persistence_state().issued.len(), cap as usize);
+        assert_eq!(
+            w.subaddress_persistence_state().issued.len(),
+            ranges as usize
+        );
         assert!(w
             .subaddress_persistence_state()
             .issued

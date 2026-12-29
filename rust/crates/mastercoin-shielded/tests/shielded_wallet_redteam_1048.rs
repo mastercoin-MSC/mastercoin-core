@@ -143,10 +143,18 @@ fn mcw_v2_imports_via_universal_import_and_empty_state_stays_v1() {
         _ => panic!("v2 backup must normalize to EncryptedMcw"),
     }
 
+    // Version 3 (range-encoded state) is a supported header, so import
+    // inspection accepts it structurally; decryption still rejects this
+    // byte-flipped file because the MAC binds the version byte.
     let mut v3 = v2.clone();
     v3[4] = 3;
-    assert!(mastercoin_wire::inspect_wallet_import(&encode_base64(&v3)).is_err());
+    assert!(mastercoin_wire::inspect_wallet_import(&encode_base64(&v3)).is_ok());
     assert!(decrypt_wallet_bytes(&v3, "correct-horse-1").is_err());
+    // Unknown future versions stay rejected at both layers.
+    let mut v4 = v2.clone();
+    v4[4] = 4;
+    assert!(mastercoin_wire::inspect_wallet_import(&encode_base64(&v4)).is_err());
+    assert!(decrypt_wallet_bytes(&v4, "correct-horse-1").is_err());
 }
 
 // B-4: changing network after restore must re-encode issued subaddresses;
