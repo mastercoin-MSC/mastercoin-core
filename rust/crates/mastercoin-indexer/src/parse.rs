@@ -201,6 +201,24 @@ pub enum BlockEvent {
         sender: String,
         outputs: Vec<(u32, String, u64)>,
     },
+    /// One chain transaction whose Class C vs Class A/B interpretation depends on
+    /// live `FEATURE_CLASS_C` at apply time, so a same-block activation or
+    /// deactivation is visible to later transactions.
+    Candidate(ParsedBlockTx),
+}
+
+/// Both encoding-class interpretations of one non-coinbase transaction.
+#[derive(Debug, Clone)]
+pub struct ParsedBlockTx {
+    /// True when the transaction carries an `"omni"` OP_RETURN, even if Class C is
+    /// currently inactive. While Class C is live this suppresses Class A/B handling.
+    pub has_class_c_marker: bool,
+    pub class_c: Option<ParsedOmniTx>,
+    pub class_ab_sender: Option<String>,
+    pub invested_sats: u64,
+    pub dex_payment_txid: String,
+    pub dex_outputs: Vec<(u32, String, u64)>,
+    pub class_a_empty_packet: bool,
 }
 
 /// Extract an Omni Class C transaction from a decoded Bitcoin `Transaction`

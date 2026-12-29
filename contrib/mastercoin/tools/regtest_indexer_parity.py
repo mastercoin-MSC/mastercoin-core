@@ -128,6 +128,56 @@ def find_vout_for_addr(raw_decoded: dict, target_addr: str) -> tuple[int, int]:
     raise RuntimeError(f"no output paying {target_addr} in tx {raw_decoded['txid']}")
 
 
+def broadcast_class_c_payload(
+    url: str,
+    auth: str,
+    sender_utxo: tuple[str, int, int],
+    sender_wif: str,
+    sender_addr: str,
+    payload_hex: str,
+    miner_addr: str,
+    reference_addr: str | None = None,
+    ref_sats: int = 5_000,
+    fee_sats: int = 3_000,
+) -> tuple[str, tuple[str, int, int]]:
+    """Build, sign, and broadcast a Class C Omni tx without mining."""
+    txid_in, vout_in, sats_in = sender_utxo
+    change_sats = sats_in - fee_sats - (ref_sats if reference_addr else 0)
+    check(change_sats >= 5_000, f"insufficient sats ({sats_in}) for fee/ref")
+    base_raw = rpc_call(url, auth, "createrawtransaction", [[{"txid": txid_in, "vout": vout_in}], {}])
+    with_opret = rpc_call(url, auth, "omni_createrawtx_opreturn", [base_raw, payload_hex])
+    with_chg = rpc_call(
+        url,
+        auth,
+        "omni_createrawtx_reference",
+        [with_opret, sender_addr, sats_to_btc_str(change_sats)],
+    )
+    if reference_addr is not None:
+        final_unsigned = rpc_call(
+            url,
+            auth,
+            "omni_createrawtx_reference",
+            [with_chg, reference_addr, sats_to_btc_str(ref_sats)],
+        )
+    else:
+        final_unsigned = with_chg
+    signed = rpc_call(url, auth, "signrawtransactionwithkey", [final_unsigned, [sender_wif]])
+    check(signed.get("complete") is True, f"signrawtransactionwithkey incomplete: {signed}")
+    txid = rpc_call(url, auth, "sendrawtransaction", [signed["hex"]])
+    decoded = rpc_call(url, auth, "decoderawtransaction", [signed["hex"]])
+    chg_vout = None
+    chg_val = 0
+    for vout in decoded["vout"]:
+        spk = vout.get("scriptPubKey", {})
+        if spk.get("address") == sender_addr and btc_to_sats(vout["value"]) == change_sats:
+            chg_vout = int(vout["n"])
+            chg_val = btc_to_sats(vout["value"])
+            break
+    check(chg_vout is not None, f"change output missing for {sender_addr} in {txid}")
+    _ = miner_addr
+    return txid, (txid, chg_vout, chg_val)
+
+
 def send_class_c_payload(
     url: str,
     auth: str,
@@ -869,6 +919,33 @@ def main() -> int:
             f"omni_listblocktransactions reorg mismatch: node={node_btxs} idx={idx_btxs}",
         )
         print(f"      Live reorg verified: orphaned {fork_a_txid[:12]}... and matched competing fork 100%!")
+
+        # Same-block FEATURE_CLASS_C deactivation must hide a later Class C MSC send.
+        # omnicored applies DeactivateFeature immediately (`rules.cpp` NULLDATA_BLOCK).
+        # This stays last among live stages: once Class C is off, later OP_RETURN
+        # activations are ignored by both engines.
+        print("      Same-block DeactivateFeature(1) then Class C MSC send...")
+        bob_msc_before = rpc_call(node_url, node_auth, "omni_getbalance", [bob["p2pkh_address"], 1])
+        p_deact = struct.pack(">HHH", 65535, 65533, 1).hex()
+        deact_txid, iss_utxo = broadcast_class_c_payload(
+            node_url, node_auth, iss_utxo, issuer["wif"], issuer["p2pkh_address"], p_deact,
+            miner["p2pkh_address"],
+        )
+        p_send = rpc_call(node_url, node_auth, "omni_createpayload_simplesend", [1, "1.00000000"])
+        send_txid, dana_utxo = broadcast_class_c_payload(
+            node_url, node_auth, dana_utxo, dana["wif"], dana["p2pkh_address"], p_send,
+            miner["p2pkh_address"], reference_addr=bob["p2pkh_address"],
+        )
+        rpc_call(node_url, node_auth, "generateblock", [miner["p2pkh_address"], [deact_txid, send_txid]])
+        compare_indexer_vs_omnicored(
+            node_url, node_auth, idx_url, idx_auth, [1, 2], all_addrs, "class-c-deactivate-same-block"
+        )
+        bob_msc_after = rpc_call(node_url, node_auth, "omni_getbalance", [bob["p2pkh_address"], 1])
+        check(
+            bob_msc_after["balance"] == bob_msc_before["balance"],
+            f"same-block Class C send after deactivation must be ignored, before={bob_msc_before} after={bob_msc_after}",
+        )
+        _ = (iss_utxo, dana_utxo)
 
         # ------------------------------------------------------------------
         # Stage 8: Full sync --verify-omnicored + snapshot save/reload parity

@@ -240,21 +240,6 @@ impl BitcoinRpcClient {
         network: Network,
         block_height: u32,
     ) -> Result<(Option<String>, u64, Vec<BlockEvent>), String> {
-        self.fetch_block_omni_txs_with_meta_class_c(
-            block_hash,
-            network,
-            block_height,
-            default_class_c_enabled(network, block_height),
-        )
-    }
-
-    pub fn fetch_block_omni_txs_with_meta_class_c(
-        &self,
-        block_hash: &str,
-        network: Network,
-        block_height: u32,
-        class_c_enabled: bool,
-    ) -> Result<(Option<String>, u64, Vec<BlockEvent>), String> {
         let resp = self.call("getblock", &format!("[\"{}\",3]", block_hash))?;
         let res_obj = extract_top_level_json_raw(&resp, "result")
             .ok_or("missing result object in getblock response")?;
@@ -274,8 +259,20 @@ impl BitcoinRpcClient {
         if block_time == 0 {
             return Err("block 'time' must be non-zero".to_string());
         }
-        let events = parse_getblock_v3_block_events(&resp, network, block_height, class_c_enabled)?;
+        let events = parse_getblock_v3_block_events(&resp, network, block_height)?;
         Ok((prev, block_time, events))
+    }
+
+    /// Kept so older call sites can still pass a Class C flag. Live sync resolves
+    /// `FEATURE_CLASS_C` per transaction, so the flag is ignored.
+    pub fn fetch_block_omni_txs_with_meta_class_c(
+        &self,
+        block_hash: &str,
+        network: Network,
+        block_height: u32,
+        _class_c_enabled: bool,
+    ) -> Result<(Option<String>, u64, Vec<BlockEvent>), String> {
+        self.fetch_block_omni_txs_with_meta(block_hash, network, block_height)
     }
 
     /// Query `omnicored`'s `omni_getbalance(address, property_id)` for differential verification.
@@ -337,15 +334,12 @@ pub fn parse_getblock_v3_omni_txs(
     network: Network,
     block_height: u32,
 ) -> Result<Vec<ParsedOmniTx>, String> {
-    Ok(parse_getblock_v3_block_events(
-        block_json,
-        network,
-        block_height,
-        default_class_c_enabled(network, block_height),
-    )?
+    let class_c_enabled = default_class_c_enabled(network, block_height);
+    Ok(parse_getblock_v3_block_events(block_json, network, block_height)?
         .into_iter()
         .filter_map(|e| match e {
             BlockEvent::Omni(tx) => Some(tx),
+            BlockEvent::Candidate(tx) if class_c_enabled => tx.class_c,
             _ => None,
         })
         .collect())
@@ -385,7 +379,6 @@ pub fn parse_getblock_v3_block_events(
     block_json: &str,
     network: Network,
     block_height: u32,
-    class_c_enabled: bool,
 ) -> Result<Vec<BlockEvent>, String> {
     let tx_arr_rest = extract_json_raw(block_json, "tx")
         .ok_or("missing tx array in getblock response")?
@@ -413,9 +406,9 @@ pub fn parse_getblock_v3_block_events(
         let tx = Transaction::deserialize(&raw_tx)
             .map_err(|e| format!("Transaction::deserialize failed: {}", e))?;
 
-        let has_class_c = class_c_enabled
-            && mastercoin_wire::script::extract_tx_omni_class_c_payload(&tx).is_some();
-        let sender = if has_class_c {
+        let has_class_c_marker =
+            mastercoin_wire::script::extract_tx_omni_class_c_payload(&tx).is_some();
+        let class_c_sender = if has_class_c_marker {
             let prevout_obj = extract_top_level_json_raw(vin0, "prevout")
                 .ok_or("missing vin[0].prevout (requires bitcoind/omnicored verbosity=3)")?;
             let spk_obj = extract_top_level_json_raw(prevout_obj, "scriptPubKey")
@@ -424,19 +417,21 @@ pub fn parse_getblock_v3_block_events(
                 .ok_or("missing vin[0].prevout.scriptPubKey.hex")?;
             let spk_bytes =
                 hex::decode(&spk_hex).map_err(|e| format!("invalid prevout spk hex: {}", e))?;
-            let Some(sender_addr) = script_pubkey_to_address(&spk_bytes, network) else {
-                continue;
-            };
-            if !is_allowed_input_type(&sender_addr.kind, network, block_height) {
-                continue;
+            match script_pubkey_to_address(&spk_bytes, network) {
+                Some(sender_addr)
+                    if is_allowed_input_type(&sender_addr.kind, network, block_height) =>
+                {
+                    Some(sender_addr.encode())
+                }
+                _ => None,
             }
-            sender_addr.encode()
         } else {
-            match class_ab_sender(&vin_objs, network, block_height)? {
-                Some(s) => s,
-                None => continue,
-            }
+            None
         };
+        let class_ab_sender = class_ab_sender(&vin_objs, network, block_height)?;
+        if class_c_sender.is_none() && class_ab_sender.is_none() {
+            continue;
+        }
 
         let mut fee_paid = 0u64;
         let mut in_sum = 0u64;
@@ -454,12 +449,11 @@ pub fn parse_getblock_v3_block_events(
             fee_paid = in_sum - out_sum;
         }
 
-        if has_class_c {
-            if let Ok(Some(mut parsed)) =
-                parse_class_c_tx(&tx, sender.clone(), network, block_height)
-            {
+        let mut class_c = None;
+        if let Some(sender) = class_c_sender.clone() {
+            if let Ok(Some(mut parsed)) = parse_class_c_tx(&tx, sender, network, block_height) {
                 parsed.fee_paid = fee_paid;
-                out.push(BlockEvent::Omni(parsed));
+                class_c = Some(parsed);
             }
         }
 
@@ -492,23 +486,20 @@ pub fn parse_getblock_v3_block_events(
             payments.push((vout as u32, encoded, outp.value));
         }
 
-        if invested > 0 {
-            out.push(BlockEvent::ExodusPurchase {
-                sender: sender.clone(),
-                invested_sats: invested,
-            });
-        }
-
         // `parseTransaction` returns 1 only for Class A with an empty packet
         // (`omnicore.cpp`). Class B and Class A data packets do not settle DEx.
-        let class_a = !has_class_c && (has_exodus || has_money) && !(has_exodus && has_multisig);
-        if class_a && !class_a_has_packet(&tx, network, block_height, exo) && !payments.is_empty() {
-            out.push(BlockEvent::DexPayment {
-                txid: tx.txid_hex(),
-                sender,
-                outputs: payments,
-            });
-        }
+        let class_a = (has_exodus || has_money) && !(has_exodus && has_multisig);
+        let class_a_empty_packet =
+            class_a && !class_a_has_packet(&tx, network, block_height, exo) && !payments.is_empty();
+        out.push(BlockEvent::Candidate(crate::parse::ParsedBlockTx {
+            has_class_c_marker,
+            class_c,
+            class_ab_sender,
+            invested_sats: invested,
+            dex_payment_txid: tx.txid_hex(),
+            dex_outputs: payments,
+            class_a_empty_packet,
+        }));
     }
     Ok(out)
 }

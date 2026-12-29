@@ -28,7 +28,7 @@ pub use perps_checkpoint::{
     MAX_INDEXED_PERPS_CHECKPOINTS, MAX_LIST_PERPS_CHECKPOINTS, MCPP1_MAGIC, MCPP1_VERSION,
     MCPP1_WIRE_BYTES,
 };
-pub use parse::{decode_omni_address_bytes, is_allowed_input_type, is_allowed_output_type, parse_class_c_tx, script_pubkey_to_address, BlockEvent, ParsedOmniTx};
+pub use parse::{decode_omni_address_bytes, is_allowed_input_type, is_allowed_output_type, parse_class_c_tx, script_pubkey_to_address, BlockEvent, ParsedBlockTx, ParsedOmniTx};
 pub use pq_recovery::{
     mcqr_scheme_name, IndexedMcqrBinding, PqRecoveryState, VerifiedClaimPropertyBalance,
     VerifiedPqClaimReport, MAX_PQ_CLAIM_SIG_HEX_LEN,

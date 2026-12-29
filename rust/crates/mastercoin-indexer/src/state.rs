@@ -4119,6 +4119,48 @@ impl ReorgSafeIndexer {
         self.connect_block_events(height, block_hash, block_time, &events)
     }
 
+    /// Resolve a parsed candidate with live `FEATURE_CLASS_C` at this point in the block.
+    /// Other features affect validation after a payload is decoded, and `apply_tx_at`
+    /// already reads those flags per transaction.
+    fn resolve_block_event(
+        &self,
+        event: &crate::parse::BlockEvent,
+        height: u32,
+    ) -> Vec<crate::parse::BlockEvent> {
+        let crate::parse::BlockEvent::Candidate(tx) = event else {
+            return vec![event.clone()];
+        };
+        let class_c_live = self
+            .state
+            .feature_active(crate::dex::FEATURE_CLASS_C, height);
+        if class_c_live && tx.has_class_c_marker {
+            return tx
+                .class_c
+                .clone()
+                .map(crate::parse::BlockEvent::Omni)
+                .into_iter()
+                .collect();
+        }
+        let Some(sender) = tx.class_ab_sender.clone() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if tx.invested_sats > 0 {
+            out.push(crate::parse::BlockEvent::ExodusPurchase {
+                sender: sender.clone(),
+                invested_sats: tx.invested_sats,
+            });
+        }
+        if tx.class_a_empty_packet {
+            out.push(crate::parse::BlockEvent::DexPayment {
+                txid: tx.dex_payment_txid.clone(),
+                sender,
+                outputs: tx.dex_outputs.clone(),
+            });
+        }
+        out
+    }
+
     /// Connect a block of Class C, Exodus, and DEx-payment events.
     pub fn connect_block_events(
         &mut self,
@@ -4167,60 +4209,64 @@ impl ReorgSafeIndexer {
 
         let mut results = Vec::new();
         for event in events {
-            match event {
-                crate::parse::BlockEvent::Omni(tx) => {
-                    self.state.current_tx_fee = tx.fee_paid;
-                    results.push(self.state.apply_tx_at(tx, height, block_time));
-                    self.state.current_tx_fee = 0;
-                }
-                crate::parse::BlockEvent::ExodusPurchase {
-                    sender,
-                    invested_sats,
-                } => {
-                    let prev_balances = self.state.balances.clone();
-                    let prev_reserved = self.state.reserved.clone();
-                    let prev_properties = self.state.properties.clone();
-                    self.state
-                        .credit_exodus_purchase(sender, *invested_sats, height, block_time);
-                    self.state.record_state_deltas(
-                        height,
-                        &prev_properties,
-                        &prev_balances,
-                        &prev_reserved,
-                    );
-                }
-                crate::parse::BlockEvent::DexPayment {
-                    txid,
-                    sender,
-                    outputs,
-                } => {
-                    let prev_balances = self.state.balances.clone();
-                    let prev_reserved = self.state.reserved.clone();
-                    let prev_properties = self.state.properties.clone();
-                    let mut purchases = Vec::new();
-                    for (vout, seller, sats) in outputs {
-                        if let Some((property_id, amount_bought)) =
-                            self.state.apply_dex_payment(sender, seller, *sats, height)
-                        {
-                            purchases.push(DexPurchaseRecord {
-                                vout: *vout,
-                                amount_paid: *sats,
-                                seller: seller.clone(),
-                                property_id,
-                                amount_bought,
-                            });
-                        }
+            let resolved = self.resolve_block_event(event, height);
+            for resolved_event in resolved {
+                match resolved_event {
+                    crate::parse::BlockEvent::Omni(tx) => {
+                        self.state.current_tx_fee = tx.fee_paid;
+                        results.push(self.state.apply_tx_at(&tx, height, block_time));
+                        self.state.current_tx_fee = 0;
                     }
-                    if !purchases.is_empty() {
+                    crate::parse::BlockEvent::ExodusPurchase {
+                        sender,
+                        invested_sats,
+                    } => {
+                        let prev_balances = self.state.balances.clone();
+                        let prev_reserved = self.state.reserved.clone();
+                        let prev_properties = self.state.properties.clone();
                         self.state
-                            .record_dex_payment(txid, sender, height, purchases);
+                            .credit_exodus_purchase(&sender, invested_sats, height, block_time);
+                        self.state.record_state_deltas(
+                            height,
+                            &prev_properties,
+                            &prev_balances,
+                            &prev_reserved,
+                        );
                     }
-                    self.state.record_state_deltas(
-                        height,
-                        &prev_properties,
-                        &prev_balances,
-                        &prev_reserved,
-                    );
+                    crate::parse::BlockEvent::DexPayment {
+                        txid,
+                        sender,
+                        outputs,
+                    } => {
+                        let prev_balances = self.state.balances.clone();
+                        let prev_reserved = self.state.reserved.clone();
+                        let prev_properties = self.state.properties.clone();
+                        let mut purchases = Vec::new();
+                        for (vout, seller, sats) in outputs {
+                            if let Some((property_id, amount_bought)) =
+                                self.state.apply_dex_payment(&sender, &seller, sats, height)
+                            {
+                                purchases.push(DexPurchaseRecord {
+                                    vout,
+                                    amount_paid: sats,
+                                    seller,
+                                    property_id,
+                                    amount_bought,
+                                });
+                            }
+                        }
+                        if !purchases.is_empty() {
+                            self.state
+                                .record_dex_payment(&txid, &sender, height, purchases);
+                        }
+                        self.state.record_state_deltas(
+                            height,
+                            &prev_properties,
+                            &prev_balances,
+                            &prev_reserved,
+                        );
+                    }
+                    crate::parse::BlockEvent::Candidate(_) => {}
                 }
             }
         }
