@@ -14,13 +14,16 @@
 //!   above their caps while NEVER evicting still-pending escape carriers.
 //! - Crash-safe atomic persistence: [`ZeroFeeSequencer::save_snapshot_atomic`] and
 //!   [`ZeroFeeSequencer::load_snapshot`] persist `Pool` WAL, `next_batch_id`,
-//!   `sponsor_pot_sats`, approved deposits, and pending escape carriers via temp-file +
-//!   atomic rename so restarts never lose escape hatches or reuse `batch_id`.
+//!   `sponsor_pot_sats`, approved deposits, pending transfers, and settled
+//!   receipts + escape carriers via temp-file + fsync + atomic rename so
+//!   restarts never lose escape hatches or reuse `batch_id`. When a state
+//!   path is configured ([`ZeroFeeSequencer::set_state_path`]), every accepted
+//!   submit (and settlement) is fsynced to disk before its receipt is issued.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use mastercoin_consensus_ffi::{wire, Pool, MCPT_OK};
 use mastercoin_ledger_core::{
@@ -56,7 +59,10 @@ pub const MAX_APPROVED_SHIELD_DEPOSITS: usize = 4_096;
 const SNAPSHOT_MAGIC: [u8; 4] = *b"MCBJ";
 /// Version 2 binds every approved L1 Shield `deposit_id` to its exact confirmed
 /// `(account, asset, amount)` tuple (Issue #483 / Settlement R2).
-const SNAPSHOT_VERSION: u8 = 2;
+const SNAPSHOT_VERSION_V2: u8 = 2;
+/// Version 3 additionally persists settled receipts (with inclusion proofs)
+/// and settled escape carriers, which v2 dropped on restart.
+const SNAPSHOT_VERSION: u8 = 3;
 
 /// Confirmed L1 Shield funding authorization bound to exact L1 output metadata
 /// (Issue #483 / Settlement R2).
@@ -279,6 +285,9 @@ pub struct ZeroFeeSequencer {
     sponsor_pot_sats: u64,
     next_batch_id: u64,
     total_zero_fee_txs: u64,
+    /// When set, accepted submits and settlements are fsynced to this
+    /// snapshot path before a receipt / settled batch is returned.
+    state_path: Option<PathBuf>,
 }
 
 impl ZeroFeeSequencer {
@@ -312,11 +321,31 @@ impl ZeroFeeSequencer {
             sponsor_pot_sats: 0,
             next_batch_id: 1,
             total_zero_fee_txs: 0,
+            state_path: None,
         })
     }
 
     pub fn config(&self) -> &BatcherConfig {
         &self.config
+    }
+
+    /// Configure the durable snapshot path. Once set, `commit_preverified_zero_fee`
+    /// and settlement fsync the full snapshot before returning a receipt/batch;
+    /// on persistence failure the in-memory transition is rolled back and no
+    /// receipt is issued, so a crash can never lose an accepted submit.
+    pub fn set_state_path(&mut self, path: Option<PathBuf>) {
+        self.state_path = path;
+    }
+
+    pub fn state_path(&self) -> Option<&Path> {
+        self.state_path.as_deref()
+    }
+
+    fn persist_state_if_configured(&self) -> Result<(), String> {
+        match &self.state_path {
+            Some(p) => self.save_snapshot_atomic(p),
+            None => Ok(()),
+        }
     }
 
     pub fn pool(&self) -> &Pool {
@@ -482,6 +511,16 @@ impl ZeroFeeSequencer {
             consumed_deposit = Some(dep_id);
         }
 
+        // Checkpoint for rollback if durable persistence (below) fails: no
+        // receipt may be issued for a submit that is not on disk.
+        let pool_checkpoint = self.pool.checkpoint();
+        let consumed_backup = consumed_deposit.and_then(|id| {
+            self.approved_shield_deposits
+                .get(&id)
+                .copied()
+                .map(|d| (id, d))
+        });
+
         // Apply state transition into consensus Pool (checks nullifiers, root, turnstile, sig).
         let code = self.pool.apply_wire(&wire_bytes, funding_deposit_id);
         if code != MCPT_OK {
@@ -515,6 +554,25 @@ impl ZeroFeeSequencer {
         self.receipts.insert(transfer_digest, receipt.clone());
         self.total_zero_fee_txs = self.total_zero_fee_txs.saturating_add(1);
         self.enforce_memory_bounds();
+        // Fsync the accepted submit before issuing the receipt; on failure
+        // roll the in-memory transition back so no receipt escapes undurably.
+        if let Err(e) = self.persist_state_if_configured() {
+            self.pending
+                .retain(|p| p.transfer_digest != transfer_digest);
+            self.receipts.remove(&transfer_digest);
+            self.escape_carriers.remove(&transfer_digest);
+            self.total_zero_fee_txs = self.total_zero_fee_txs.saturating_sub(1);
+            if let Some((dep_id, dep)) = consumed_backup {
+                self.approved_shield_deposits.insert(dep_id, dep);
+            }
+            let rollback_note = match self.pool.rollback(pool_checkpoint) {
+                Ok(()) => "rolled back".to_string(),
+                Err(rb) => format!("pool rollback also failed: {rb:?}"),
+            };
+            return Err(format!(
+                "failed to persist accepted submit before issuing receipt ({rollback_note}): {e}"
+            ));
+        }
         Ok(receipt)
     }
 
@@ -666,6 +724,25 @@ impl ZeroFeeSequencer {
             fee_sats,
         )?;
 
+        // Backups for rollback if durable persistence (below) fails, so a
+        // settled batch (and its upgraded receipts) is never handed out
+        // without being on disk. The Pool is untouched by settlement.
+        let sponsor_backup = self.sponsor_pot_sats;
+        let next_batch_backup = self.next_batch_id;
+        let settled_batches_backup = self.settled_batches.clone();
+        let settled_receipt_order_backup = self.settled_receipt_order.clone();
+        let settled_escape_order_backup = self.settled_escape_order.clone();
+        let receipts_backup: Vec<([u8; 32], Option<ZeroFeeReceipt>)> = self
+            .pending
+            .iter()
+            .map(|p| (p.transfer_digest, self.receipts.get(&p.transfer_digest).cloned()))
+            .collect();
+        let pending_backup: Vec<([u8; 32], Vec<u8>, PrivateTransfer)> = self
+            .pending
+            .iter()
+            .map(|p| (p.transfer_digest, p.wire_bytes.clone(), p.pt.clone()))
+            .collect();
+
         self.sponsor_pot_sats -= fee_sats;
         let tx_count = self.pending.len();
         let anchor_txid_hex = anchor_tx.anchor_txid_hex.clone();
@@ -705,6 +782,34 @@ impl ZeroFeeSequencer {
         }
         self.settled_batches.insert(snap.batch_id, settled.clone());
         self.next_batch_id = self.next_batch_id.saturating_add(1);
+        if let Err(e) = self.persist_state_if_configured() {
+            self.sponsor_pot_sats = sponsor_backup;
+            self.next_batch_id = next_batch_backup;
+            self.settled_batches = settled_batches_backup;
+            self.settled_receipt_order = settled_receipt_order_backup;
+            self.settled_escape_order = settled_escape_order_backup;
+            for (digest, rec) in receipts_backup {
+                match rec {
+                    Some(r) => {
+                        self.receipts.insert(digest, r);
+                    }
+                    None => {
+                        self.receipts.remove(&digest);
+                    }
+                }
+            }
+            self.pending = pending_backup
+                .into_iter()
+                .map(|(transfer_digest, wire_bytes, pt)| PendingZeroFeeTx {
+                    transfer_digest,
+                    wire_bytes,
+                    pt,
+                })
+                .collect();
+            return Err(format!(
+                "failed to persist settlement before returning settled batch (rolled back): {e}"
+            ));
+        }
         Ok(settled)
     }
 
@@ -736,9 +841,9 @@ impl ZeroFeeSequencer {
     }
 
     /// Persist crash-safe durable state (`Pool` WAL, `next_batch_id`, `sponsor_pot_sats`,
-    /// `total_zero_fee_txs`, approved Shield deposits, and pending escape carriers) via
-    /// temp-file write + atomic rename so a crash or restart never loses pending escape
-    /// hatches or collides prior `batch_id`s.
+    /// `total_zero_fee_txs`, approved Shield deposits, pending transfers, and settled
+    /// receipts + escape carriers) via temp-file write + fsync + atomic rename so a
+    /// crash or restart never loses escape hatches or collides prior `batch_id`s.
     pub fn save_snapshot_atomic(&self, path: &Path) -> Result<(), String> {
         let wal = self.pool.snapshot();
         let mut buf = Vec::with_capacity(64 + wal.len());
@@ -779,6 +884,103 @@ impl ZeroFeeSequencer {
             buf.extend_from_slice(&p.wire_bytes);
         }
 
+        // v3: settled receipts + settled escape carriers (v2 dropped these,
+        // losing users' emergency-exit data and settled receipts on restart).
+        // Written in FIFO settlement order so eviction order is preserved.
+        let pending_digests: BTreeSet<[u8; 32]> =
+            self.pending.iter().map(|p| p.transfer_digest).collect();
+        let ordered = |order: &VecDeque<[u8; 32]>,
+                       keys: &dyn Fn() -> Vec<[u8; 32]>|
+         -> Vec<[u8; 32]> {
+            let mut seen: BTreeSet<[u8; 32]> = BTreeSet::new();
+            let mut out: Vec<[u8; 32]> = Vec::new();
+            for d in order {
+                if !pending_digests.contains(d) && seen.insert(*d) {
+                    out.push(*d);
+                }
+            }
+            for d in keys() {
+                if !pending_digests.contains(&d) && seen.insert(d) {
+                    out.push(d);
+                }
+            }
+            out
+        };
+        let settled_receipt_digests = ordered(&self.settled_receipt_order, &|| {
+            self.receipts
+                .iter()
+                .filter(|(_, r)| matches!(r.status, ReceiptStatus::SettledOnBitcoin { .. }))
+                .map(|(d, _)| *d)
+                .collect()
+        })
+        .into_iter()
+        .filter(|d| self.receipts.contains_key(d))
+        .collect::<Vec<_>>();
+        let sr_count = u32::try_from(settled_receipt_digests.len())
+            .map_err(|_| "settled receipts exceed u32::MAX".to_string())?;
+        buf.extend_from_slice(&sr_count.to_le_bytes());
+        for digest in &settled_receipt_digests {
+            let rec = &self.receipts[digest];
+            buf.extend_from_slice(digest);
+            buf.extend_from_slice(&rec.batch_id.to_le_bytes());
+            buf.extend_from_slice(&(rec.seq_index as u64).to_le_bytes());
+            buf.extend_from_slice(&rec.asset.to_le_bytes());
+            buf.extend_from_slice(&rec.new_commitments[0]);
+            buf.extend_from_slice(&rec.new_commitments[1]);
+            buf.extend_from_slice(&rec.sequenced_at_secs.to_le_bytes());
+            match &rec.status {
+                ReceiptStatus::SequencedOffChain => buf.push(0u8),
+                ReceiptStatus::SettledOnBitcoin {
+                    batch_id,
+                    anchor_txid_hex,
+                    l1_anchor_commitment,
+                } => {
+                    buf.push(1u8);
+                    buf.extend_from_slice(&batch_id.to_le_bytes());
+                    let alen = u32::try_from(anchor_txid_hex.len())
+                        .map_err(|_| "anchor txid exceeds u32::MAX".to_string())?;
+                    buf.extend_from_slice(&alen.to_le_bytes());
+                    buf.extend_from_slice(anchor_txid_hex.as_bytes());
+                    buf.extend_from_slice(l1_anchor_commitment);
+                }
+            }
+            match &rec.inclusion_proof {
+                None => buf.push(0u8),
+                Some(proof) => {
+                    buf.push(1u8);
+                    buf.extend_from_slice(&proof.batch_id.to_le_bytes());
+                    buf.extend_from_slice(&(proof.leaf_index as u64).to_le_bytes());
+                    buf.extend_from_slice(&(proof.leaf_count as u64).to_le_bytes());
+                    buf.extend_from_slice(&proof.transfer_digest);
+                    let scount = u32::try_from(proof.siblings.len())
+                        .map_err(|_| "proof siblings exceed u32::MAX".to_string())?;
+                    buf.extend_from_slice(&scount.to_le_bytes());
+                    for (sib, is_right) in &proof.siblings {
+                        buf.extend_from_slice(sib);
+                        buf.push(u8::from(*is_right));
+                    }
+                    buf.extend_from_slice(&proof.batch_root);
+                }
+            }
+        }
+        let settled_carrier_digests = ordered(&self.settled_escape_order, &|| {
+            self.escape_carriers.keys().copied().collect()
+        })
+        .into_iter()
+        .filter(|d| self.escape_carriers.contains_key(d))
+        .collect::<Vec<_>>();
+        let sc_count = u32::try_from(settled_carrier_digests.len())
+            .map_err(|_| "settled escape carriers exceed u32::MAX".to_string())?;
+        buf.extend_from_slice(&sc_count.to_le_bytes());
+        for digest in &settled_carrier_digests {
+            let wire_bytes = &self.escape_carriers[digest];
+            buf.extend_from_slice(digest);
+            let wlen = u32::try_from(wire_bytes.len())
+                .map_err(|_| "wire_bytes exceeds u32::MAX".to_string())?;
+            buf.extend_from_slice(&wlen.to_le_bytes());
+            buf.extend_from_slice(wire_bytes);
+        }
+
         let checksum = sha256(&buf);
         buf.extend_from_slice(&checksum);
 
@@ -802,11 +1004,25 @@ impl ZeroFeeSequencer {
             let _ = fs::remove_file(path);
         }
         fs::rename(&tmp_path, path).map_err(|e| format!("failed to commit snapshot: {e}"))?;
+        // Fsync the parent directory so the rename itself survives a crash.
+        #[cfg(unix)]
+        {
+            let dir = match path.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+                _ => PathBuf::from("."),
+            };
+            let dir_file = fs::File::open(&dir)
+                .map_err(|e| format!("failed to open snapshot dir for fsync: {e}"))?;
+            dir_file
+                .sync_all()
+                .map_err(|e| format!("failed to fsync snapshot dir: {e}"))?;
+        }
         Ok(())
     }
 
-    /// Reload a persisted sequencer snapshot, verifying SHA-256 integrity, network match,
-    /// WAL replay into `Pool`, and decoding every pending escape carrier.
+    /// Reload a persisted sequencer snapshot (v2 or v3), verifying SHA-256 integrity,
+    /// network match, WAL replay into `Pool`, and decoding every pending and settled
+    /// escape carrier. The reloaded sequencer keeps persisting to `path`.
     pub fn load_snapshot(path: &Path, config: BatcherConfig) -> Result<Self, String> {
         let raw = fs::read(path).map_err(|e| format!("failed to read snapshot: {e}"))?;
         if raw.len() < 4 + 1 + 1 + 24 + 12 + 32 {
@@ -833,7 +1049,8 @@ impl ZeroFeeSequencer {
         if take(body, &mut pos, 4)? != SNAPSHOT_MAGIC {
             return Err("bad snapshot magic".into());
         }
-        if take(body, &mut pos, 1)?[0] != SNAPSHOT_VERSION {
+        let version = take(body, &mut pos, 1)?[0];
+        if version != SNAPSHOT_VERSION && version != SNAPSHOT_VERSION_V2 {
             return Err("unsupported snapshot version".into());
         }
         let net_tag = take(body, &mut pos, 1)?[0];
@@ -907,9 +1124,146 @@ impl ZeroFeeSequencer {
             seq.receipts.insert(transfer_digest, receipt);
         }
 
+        if version == SNAPSHOT_VERSION {
+            // v3 settled receipts.
+            let sr_count =
+                u32::from_le_bytes(take(body, &mut pos, 4)?.try_into().unwrap()) as usize;
+            if sr_count > MAX_RETAINED_RECEIPTS {
+                return Err("snapshot settled receipts exceed cap".into());
+            }
+            for _ in 0..sr_count {
+                let digest: [u8; 32] = take(body, &mut pos, 32)?.try_into().unwrap();
+                if seq.receipts.contains_key(&digest) {
+                    return Err("duplicate settled receipt digest in snapshot".into());
+                }
+                let batch_id = u64::from_le_bytes(take(body, &mut pos, 8)?.try_into().unwrap());
+                let seq_index = usize::try_from(u64::from_le_bytes(
+                    take(body, &mut pos, 8)?.try_into().unwrap(),
+                ))
+                .map_err(|_| "snapshot seq_index overflow".to_string())?;
+                let asset = u32::from_le_bytes(take(body, &mut pos, 4)?.try_into().unwrap());
+                let nc0: [u8; 32] = take(body, &mut pos, 32)?.try_into().unwrap();
+                let nc1: [u8; 32] = take(body, &mut pos, 32)?.try_into().unwrap();
+                let sequenced_at_secs =
+                    u64::from_le_bytes(take(body, &mut pos, 8)?.try_into().unwrap());
+                let status = match take(body, &mut pos, 1)?[0] {
+                    0 => ReceiptStatus::SequencedOffChain,
+                    1 => {
+                        let s_batch =
+                            u64::from_le_bytes(take(body, &mut pos, 8)?.try_into().unwrap());
+                        let alen = u32::from_le_bytes(take(body, &mut pos, 4)?.try_into().unwrap())
+                            as usize;
+                        if alen > 256 {
+                            return Err("snapshot anchor txid too long".into());
+                        }
+                        let anchor_bytes = take(body, &mut pos, alen)?;
+                        let anchor_txid_hex = std::str::from_utf8(anchor_bytes)
+                            .map_err(|_| "snapshot anchor txid not UTF-8".to_string())?
+                            .to_string();
+                        let commitment: [u8; 32] = take(body, &mut pos, 32)?.try_into().unwrap();
+                        ReceiptStatus::SettledOnBitcoin {
+                            batch_id: s_batch,
+                            anchor_txid_hex,
+                            l1_anchor_commitment: commitment,
+                        }
+                    }
+                    _ => return Err("invalid receipt status tag in snapshot".into()),
+                };
+                let inclusion_proof = match take(body, &mut pos, 1)?[0] {
+                    0 => None,
+                    1 => {
+                        let p_batch =
+                            u64::from_le_bytes(take(body, &mut pos, 8)?.try_into().unwrap());
+                        let leaf_index = usize::try_from(u64::from_le_bytes(
+                            take(body, &mut pos, 8)?.try_into().unwrap(),
+                        ))
+                        .map_err(|_| "snapshot leaf_index overflow".to_string())?;
+                        let leaf_count = usize::try_from(u64::from_le_bytes(
+                            take(body, &mut pos, 8)?.try_into().unwrap(),
+                        ))
+                        .map_err(|_| "snapshot leaf_count overflow".to_string())?;
+                        let p_digest: [u8; 32] = take(body, &mut pos, 32)?.try_into().unwrap();
+                        if p_digest != digest {
+                            return Err("snapshot inclusion proof digest mismatch".into());
+                        }
+                        let scount = u32::from_le_bytes(take(body, &mut pos, 4)?.try_into().unwrap())
+                            as usize;
+                        if scount > 64 {
+                            return Err("snapshot inclusion proof siblings exceed cap".into());
+                        }
+                        let mut siblings = Vec::with_capacity(scount);
+                        for _ in 0..scount {
+                            let sib: [u8; 32] = take(body, &mut pos, 32)?.try_into().unwrap();
+                            let is_right = match take(body, &mut pos, 1)?[0] {
+                                0 => false,
+                                1 => true,
+                                _ => return Err("invalid sibling flag in snapshot".into()),
+                            };
+                            siblings.push((sib, is_right));
+                        }
+                        let batch_root: [u8; 32] = take(body, &mut pos, 32)?.try_into().unwrap();
+                        let proof = BatchInclusionProof {
+                            batch_id: p_batch,
+                            leaf_index,
+                            leaf_count,
+                            transfer_digest: p_digest,
+                            siblings,
+                            batch_root,
+                        };
+                        if !proof.verify(&batch_root) {
+                            return Err("snapshot inclusion proof does not verify".into());
+                        }
+                        Some(proof)
+                    }
+                    _ => return Err("invalid inclusion proof tag in snapshot".into()),
+                };
+                seq.receipts.insert(
+                    digest,
+                    ZeroFeeReceipt {
+                        transfer_digest: digest,
+                        batch_id,
+                        seq_index,
+                        asset,
+                        new_commitments: [nc0, nc1],
+                        user_fee_sats: 0,
+                        sequenced_at_secs,
+                        status,
+                        inclusion_proof,
+                    },
+                );
+                seq.settled_receipt_order.push_back(digest);
+            }
+            // v3 settled escape carriers.
+            let sc_count =
+                u32::from_le_bytes(take(body, &mut pos, 4)?.try_into().unwrap()) as usize;
+            if sc_count > MAX_RETAINED_ESCAPE_CARRIERS {
+                return Err("snapshot settled escape carriers exceed cap".into());
+            }
+            for _ in 0..sc_count {
+                let digest: [u8; 32] = take(body, &mut pos, 32)?.try_into().unwrap();
+                if seq.escape_carriers.contains_key(&digest) {
+                    return Err("duplicate settled escape carrier digest in snapshot".into());
+                }
+                let wlen =
+                    u32::from_le_bytes(take(body, &mut pos, 4)?.try_into().unwrap()) as usize;
+                let wbytes = take(body, &mut pos, wlen)?;
+                if sha256(wbytes) != digest {
+                    return Err("settled escape carrier digest mismatch in snapshot".into());
+                }
+                let (dnet, _) = wire::decode(wbytes)
+                    .map_err(|e| format!("corrupt settled wire_bytes in snapshot: {e:?}"))?;
+                if dnet != seq.config.network {
+                    return Err("settled tx network mismatch in snapshot".into());
+                }
+                seq.escape_carriers.insert(digest, wbytes.to_vec());
+                seq.settled_escape_order.push_back(digest);
+            }
+        }
+
         if pos != body.len() {
             return Err("trailing bytes in snapshot".into());
         }
+        seq.state_path = Some(path.to_path_buf());
         Ok(seq)
     }
 }

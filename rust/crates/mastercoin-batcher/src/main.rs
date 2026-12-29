@@ -42,7 +42,7 @@ fn main() {
         target_batch_size: target_batch,
         ..BatcherConfig::default()
     };
-    let seq = if let Some(ref p) = state_file {
+    let mut seq = if let Some(ref p) = state_file {
         if p.exists() {
             ZeroFeeSequencer::load_snapshot(p, cfg).expect("reload batcher snapshot")
         } else {
@@ -51,6 +51,10 @@ fn main() {
     } else {
         ZeroFeeSequencer::new(cfg).expect("valid batcher config")
     };
+    // Fsync every accepted submit (and settlement) before its receipt is
+    // issued, so a crash never loses an accepted payment. The 30s loop
+    // below remains as a backstop for sponsor-pot / deposit changes.
+    seq.set_state_path(state_file.clone());
 
     let admin_status = if admin_token.as_deref().map_or(true, str::is_empty) {
         "DISABLED (fail-closed; pass --admin-token to enable admin routes)"
