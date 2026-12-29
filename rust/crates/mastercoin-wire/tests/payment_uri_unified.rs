@@ -8,8 +8,8 @@ use mastercoin_wire::pq_hash::McqrScheme;
 use mastercoin_wire::qsb::encode_qsb_address;
 use mastercoin_wire::unified_addr::{encode_unified_address, UnifiedNetwork, UnifiedReceiver};
 use mastercoin_wire::{
-    Address, MastercoinPaymentUri, Network, PaymentRail, PaymentUriError, RecipientKind,
-    UriNetwork, MAX_PAYMENT_URI_LEN,
+    parse_mastercoin_uri, Address, MastercoinPaymentUri, Network, PaymentRail, PaymentUriError,
+    RecipientKind, UriNetwork, MAX_PAYMENT_URI_LEN,
 };
 
 const PK_HASH: [u8; 32] = [
@@ -174,6 +174,90 @@ fn twelve_cross_network_mismatches_for_v0_and_v1() {
         }
         assert_eq!(mismatches, 12, "v1={v1}");
     }
+}
+
+fn hybrid_prototype_addr(hrp: &str, version: u8, fill: u8) -> String {
+    let payload_len = if version == 1 { 1250 } else { 1251 };
+    let mut payload = vec![fill; payload_len];
+    payload[0] = version;
+    payload[1] = 0x02;
+    if version == 2 {
+        payload[34] = 0x03;
+    }
+    let digest: [u8; 32] = if version == 1 {
+        let mut pre = Vec::new();
+        pre.extend_from_slice(b"Mastercoin:ShieldedAddr:v1:");
+        if hrp != "msc" {
+            pre.extend_from_slice(hrp.as_bytes());
+            pre.push(b':');
+        }
+        pre.extend_from_slice(&payload);
+        mastercoin_wire::hash::sha256d(&pre)
+    } else {
+        let mut pre = Vec::new();
+        pre.extend_from_slice(b"Mastercoin:ShieldedSubaddr:v2:");
+        if hrp != "msc" {
+            pre.extend_from_slice(hrp.as_bytes());
+            pre.push(b':');
+        }
+        pre.extend_from_slice(&payload);
+        mastercoin_wire::hash::sha3_256(&pre)
+    };
+    let mut wire = payload;
+    wire.extend_from_slice(&digest[..4]);
+    let charset = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+    let mut out = format!("{hrp}1");
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    for &b in &wire {
+        acc = (acc << 8) | u32::from(b);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(charset[((acc >> bits) & 31) as usize] as char);
+        }
+    }
+    if bits > 0 {
+        out.push(charset[((acc << (5 - bits)) & 31) as usize] as char);
+    }
+    out
+}
+
+#[test]
+fn canonical_and_cross_rail_codecs_agree_on_unified_recipients() {
+    let addr = encode_receiver(UnifiedNetwork::Mainnet, false);
+    let universal = MastercoinPaymentUri::parse_canonical(&format!("mastercoin:{addr}"))
+        .expect("canonical universal URI");
+    let cross_rail = parse_mastercoin_uri(&format!("mastercoin:{addr}")).expect("cross-rail URI");
+    assert_eq!(
+        universal.recipient.to_ascii_lowercase(),
+        cross_rail.recipient
+    );
+    assert_eq!(universal.recipient_kind, RecipientKind::StarkPrivate);
+}
+
+#[test]
+fn legacy_prototype_path_keeps_unmigrated_callers_working() {
+    let v1 = hybrid_prototype_addr("msc", 1, 0x42);
+    let v2 = hybrid_prototype_addr("msc", 2, 0x42);
+    assert!(v1.len() > 2000 && v2.len() > 2000);
+
+    let parsed_v1 = MastercoinPaymentUri::parse(&format!("mastercoin:{v1}?rails=shielded"))
+        .expect("compat parse accepts prototype v1");
+    assert_eq!(parsed_v1.recipient_kind, RecipientKind::ShieldedHybridPq);
+    assert_eq!(parsed_v1.network, UriNetwork::Mainnet);
+
+    let named = MastercoinPaymentUri::parse_legacy_prototype(&format!("mastercoin:{v2}"))
+        .expect("named legacy path");
+    assert_eq!(named.recipient_kind, RecipientKind::ShieldedHybridPq);
+
+    assert!(MastercoinPaymentUri::parse_canonical(&format!("mastercoin:{v1}")).is_err());
+    assert!(parse_mastercoin_uri(&format!("mastercoin:{v1}")).is_err());
+    assert!(MastercoinPaymentUri::parse_legacy_prototype(&format!(
+        "mastercoin:{}",
+        encode_receiver(UnifiedNetwork::Mainnet, false)
+    ))
+    .is_err());
 }
 
 #[test]
