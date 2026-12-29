@@ -20,7 +20,7 @@ use mastercoin_tx::{
 use mastercoin_wire::pq_hash::McqrScheme;
 use mastercoin_wire::{hex, Address, BondWithdrawAction, OutPoint, PegConfig, PegMode};
 use por_cli::{
-    attestation_json, decode_mcpr1_json, parse_hex32, sign_claim_from_fields,
+    attestation_for_anchor, decode_mcpr1_json, parse_hex32, parse_hex64, por_sign_json,
     verify_mcpr1_against_fields, verify_now, PorCliFields,
 };
 
@@ -30,10 +30,10 @@ fn usage() {
 
 Usage:
   mastercoin-issuer report --proxy <host:port> --api-key <key> --property <id> [--auditor-view-key <id>]
-  mastercoin-issuer por-sign --network-tag <tag> --property <id> --epoch <n> --l1-circulating <willets> --offchain-reserves <willets> [--l2-shielded <willets>] --issuer-wif <wif> --auditor-wif <wif> --report-sha256 <64hex> [--attestation-uri-sha256 <64hex>] --timestamp <unix> --expiry <unix>
-  mastercoin-issuer por-decode --mcpr1-hex <144hex>
-  mastercoin-issuer por-verify --mcpr1-hex <144hex> --network-tag <tag> --property <id> --epoch <n> --l1-circulating <willets> --offchain-reserves <willets> [--l2-shielded <willets>] --issuer-wif <wif> --auditor-wif <wif> --report-sha256 <64hex> [--attestation-uri-sha256 <64hex>] --timestamp <unix> --expiry <unix> [--now <unix>]
-  mastercoin-issuer anchor-por --network-tag <tag> --property <id> --epoch <n> --l1-circulating <willets> --offchain-reserves <willets> [--l2-shielded <willets>] --issuer-wif <wif> --auditor-wif <wif> --report-sha256 <64hex> [--attestation-uri-sha256 <64hex>] --timestamp <unix> --expiry <unix> [--now <unix>] <funding-flags> [<broadcast-flags>]
+  mastercoin-issuer por-sign --network-tag <tag> --property <id> --epoch <n> --l1-circulating <willets> --offchain-reserves <willets> [--l2-shielded <willets>] [--issuer-wif <wif>|--issuer-wif-file <path>] [--auditor-wif <wif>|--auditor-wif-file <path>] [--issuer-pubkey <64hex>] [--auditor-pubkey <64hex>] [--issuer-sig <128hex>] --report-sha256 <64hex> [--attestation-uri-sha256 <64hex>] --timestamp <unix> --expiry <unix> [--now <unix>]
+  mastercoin-issuer por-decode --mcpr1-hex <144hex> [--now <unix>]
+  mastercoin-issuer por-verify [--mcpr1-hex <144hex>] [--attestation-file <path>] [--issuer-pubkey <64hex> --auditor-pubkey <64hex> --issuer-sig <128hex> --auditor-sig <128hex> --network-tag <tag> --property <id> --epoch <n> --l1-circulating <willets> --offchain-reserves <willets> --report-sha256 <64hex> --timestamp <unix> --expiry <unix>] [--now <unix>]
+  mastercoin-issuer anchor-por [--attestation-file <path>] [--network-tag <tag> --property <id> --epoch <n> --l1-circulating <willets> --offchain-reserves <willets> [--issuer-wif <wif>|--issuer-wif-file <path>] [--auditor-wif <wif>|--auditor-wif-file <path>] --report-sha256 <64hex> --timestamp <unix> --expiry <unix>] [--now <unix>] <funding-flags> [<broadcast-flags>]
   mastercoin-issuer issue-managed --name <name> [--category <c>] [--subcategory <s>] [--url <u>] [--data <d>] [--ecosystem 1] [--divisible] <funding-flags> [<broadcast-flags>]
   mastercoin-issuer enable-freezing --property <id> <funding-flags> [<broadcast-flags>]
   mastercoin-issuer disable-freezing --property <id> <funding-flags> [<broadcast-flags>]
@@ -70,7 +70,7 @@ Optional broadcast flags (omit for air-gapped dry-run):
 fn parse_utxo(spec: &str) -> Result<UtxoInput, String> {
     let parts: Vec<&str> = spec.split(':').collect();
     if parts.len() != 4 && parts.len() != 5 {
-        return Err(format!("invalid --utxo '{}'", spec));
+        return Err("invalid --utxo (expected txid:vout:sats:kind[:wif])".to_string());
     }
     let outpoint = OutPoint::from_display_hex(
         parts[0],
@@ -533,6 +533,48 @@ fn parse_common_and_build(
                 i += 1;
                 por.auditor_wif = Some(args.get(i).ok_or("missing --auditor-wif")?.clone());
             }
+            "--issuer-wif-file" => {
+                i += 1;
+                por.issuer_wif_file = Some(args.get(i).ok_or("missing --issuer-wif-file")?.clone());
+            }
+            "--auditor-wif-file" => {
+                i += 1;
+                por.auditor_wif_file =
+                    Some(args.get(i).ok_or("missing --auditor-wif-file")?.clone());
+            }
+            "--issuer-pubkey" => {
+                i += 1;
+                por.issuer_pubkey = Some(parse_hex32(
+                    "--issuer-pubkey",
+                    args.get(i).ok_or("missing --issuer-pubkey")?,
+                )?);
+            }
+            "--auditor-pubkey" => {
+                i += 1;
+                por.auditor_pubkey = Some(parse_hex32(
+                    "--auditor-pubkey",
+                    args.get(i).ok_or("missing --auditor-pubkey")?,
+                )?);
+            }
+            "--issuer-sig" => {
+                i += 1;
+                por.issuer_sig = Some(parse_hex64(
+                    "--issuer-sig",
+                    args.get(i).ok_or("missing --issuer-sig")?,
+                )?);
+            }
+            "--auditor-sig" => {
+                i += 1;
+                por.auditor_sig = Some(parse_hex64(
+                    "--auditor-sig",
+                    args.get(i).ok_or("missing --auditor-sig")?,
+                )?);
+            }
+            "--attestation-file" => {
+                i += 1;
+                por.attestation_file =
+                    Some(args.get(i).ok_or("missing --attestation-file")?.clone());
+            }
             "--report-sha256" => {
                 i += 1;
                 por.report_sha256 = Some(parse_hex32(
@@ -620,6 +662,17 @@ fn parse_common_and_build(
         i += 1;
     }
 
+    if matches!(cmd, "report" | "por-sign" | "por-decode" | "por-verify")
+        && (broadcast
+            || !issuer_inputs.is_empty()
+            || !fee_inputs.is_empty()
+            || change_address.is_some())
+    {
+        return Err(format!(
+            "{cmd} is read-only and rejects --broadcast/--utxo/--fee-utxo/--change"
+        ));
+    }
+
     if cmd == "report" {
         let addr = proxy.ok_or("--proxy is required")?;
         let key = api_key.ok_or("--api-key is required")?;
@@ -632,13 +685,12 @@ fn parse_common_and_build(
 
     if cmd == "por-sign" {
         por.property_id = property_id;
-        let att = sign_claim_from_fields(&por)?;
-        println!("{}", attestation_json(&att)?);
+        println!("{}", por_sign_json(&por)?);
         return Ok(None);
     }
     if cmd == "por-decode" {
         let raw = por.mcpr1_hex.as_deref().ok_or("--mcpr1-hex is required")?;
-        println!("{}", decode_mcpr1_json(raw)?);
+        println!("{}", decode_mcpr1_json(raw, por.now_unix)?);
         return Ok(None);
     }
     if cmd == "por-verify" {
@@ -664,7 +716,7 @@ fn parse_common_and_build(
     let built = match cmd {
         "anchor-por" => {
             por.property_id = property_id;
-            let att = sign_claim_from_fields(&por)?;
+            let att = attestation_for_anchor(&por)?;
             let now = verify_now(&por)?;
             anchor_reserve_attestation(&att, now, &common.funding)?
         }
@@ -805,17 +857,21 @@ fn parse_common_and_run(cmd: &str, args: &[String]) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().collect();
+    let mut args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         usage();
         return ExitCode::FAILURE;
     }
-    let cmd = args[1].as_str();
-    if matches!(cmd, "-h" | "--help" | "help") {
+    let cmd = args[1].clone();
+    if matches!(cmd.as_str(), "-h" | "--help" | "help") {
         usage();
         return ExitCode::SUCCESS;
     }
-    match parse_common_and_run(cmd, &args[2..]) {
+    let result = parse_common_and_run(&cmd, &args[2..]);
+    for arg in &mut args {
+        por_cli::scrub_string(arg);
+    }
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {}", e);
@@ -1053,7 +1109,7 @@ mod tests {
             .unwrap()
             .is_none());
 
-        let att = sign_claim_from_fields(&{
+        let att = por_cli::attestation_for_anchor(&{
             let mut f = PorCliFields::default();
             f.network_tag = Some("regtest".into());
             f.property_id = Some(7);
@@ -1075,13 +1131,56 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        assert!(parse_common_and_build(
+            "por-decode",
+            &[
+                "--mcpr1-hex".into(),
+                mcpr1_hex.clone(),
+                "--now".into(),
+                "1900000000".into()
+            ]
+        )
+        .is_err());
 
-        let mut verify_flags = por_flags.clone();
-        verify_flags.push("--mcpr1-hex".into());
-        verify_flags.push(mcpr1_hex);
+        let verify_flags = vec![
+            "--mcpr1-hex".into(),
+            mcpr1_hex,
+            "--network-tag".into(),
+            "regtest".into(),
+            "--property".into(),
+            "7".into(),
+            "--epoch".into(),
+            "2".into(),
+            "--l1-circulating".into(),
+            "1000000000".into(),
+            "--offchain-reserves".into(),
+            "1100000000".into(),
+            "--issuer-pubkey".into(),
+            mastercoin_wire::hex::encode(&att.claim.issuer_pubkey),
+            "--auditor-pubkey".into(),
+            mastercoin_wire::hex::encode(&att.claim.auditor_pubkey),
+            "--issuer-sig".into(),
+            mastercoin_wire::hex::encode(&att.issuer_sig),
+            "--auditor-sig".into(),
+            mastercoin_wire::hex::encode(&att.auditor_sig),
+            "--report-sha256".into(),
+            mastercoin_wire::hex::encode(&sha256(b"cli-por-report")),
+            "--timestamp".into(),
+            "1767000000".into(),
+            "--expiry".into(),
+            "1767086400".into(),
+            "--now".into(),
+            "1767000030".into(),
+        ];
         assert!(parse_common_and_build("por-verify", &verify_flags)
             .unwrap()
             .is_none());
+        assert!(parse_common_and_build("por-verify", &por_flags).is_err());
+        assert!(parse_common_and_build(
+            "por-sign",
+            &[por_flags.clone(), vec!["--broadcast".into()]].concat()
+        )
+        .is_err());
 
         let mut anchor_flags = por_flags;
         anchor_flags.extend(["--utxo".into(), utxo_spec, "--change".into(), change_addr]);

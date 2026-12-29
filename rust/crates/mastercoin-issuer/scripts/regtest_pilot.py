@@ -115,11 +115,42 @@ def wait_http(url, timeout_s=20.0, proc=None):
     raise RuntimeError(f"timed out waiting for {url}: {last}")
 
 
+def redact_cmd(cmd):
+    redacted = []
+    hide_next = False
+    secret_flags = {
+        "--issuer-wif",
+        "--auditor-wif",
+        "--api-key",
+        "--issuer-wif-file",
+        "--auditor-wif-file",
+    }
+    for part in cmd:
+        if hide_next:
+            redacted.append("<redacted>")
+            hide_next = False
+            continue
+        if part in secret_flags:
+            redacted.append(part)
+            hide_next = True
+            continue
+        if part.startswith("--utxo") or part.startswith("--fee-utxo"):
+            redacted.append(part)
+            continue
+        if ":" in part and part.count(":") >= 4:
+            bits = part.split(":")
+            bits[-1] = "<redacted>"
+            redacted.append(":".join(bits))
+            continue
+        redacted.append(part)
+    return " ".join(redacted)
+
+
 def run_json(cmd, timeout=30.0):
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     if proc.returncode != 0:
         raise RuntimeError(
-            f"CLI failed ({proc.returncode}): {' '.join(cmd)}\n"
+            f"CLI failed ({proc.returncode}): {redact_cmd(cmd)}\n"
             f"stdout: {proc.stdout}\nstderr: {proc.stderr}"
         )
     return json.loads(proc.stdout.strip())
@@ -413,16 +444,37 @@ def main() -> int:
         ]
         att = run_json([str(issuer_bin), "por-sign", *por_flags])
         check("mcpr1_anchor_hex" in att, f"por-sign missing anchor: {att}")
+        att_path = tmpdir / "por-attestation.json"
+        att_path.write_text(json.dumps(att, separators=(",", ":")), encoding="utf-8")
         decoded = run_json(
-            [str(issuer_bin), "por-decode", "--mcpr1-hex", att["mcpr1_anchor_hex"]]
+            [
+                str(issuer_bin),
+                "por-decode",
+                "--mcpr1-hex",
+                att["mcpr1_anchor_hex"],
+                "--now",
+                str(now),
+            ]
         )
         check(decoded["property_id"] == prop_id, f"por-decode mismatch: {decoded}")
         verified = run_json(
-            [str(issuer_bin), "por-verify", "--mcpr1-hex", att["mcpr1_anchor_hex"], *por_flags]
+            [
+                str(issuer_bin),
+                "por-verify",
+                "--attestation-file",
+                str(att_path),
+                "--mcpr1-hex",
+                att["mcpr1_anchor_hex"],
+                "--now",
+                str(now),
+            ]
         )
         check(verified.get("ok") is True, f"por-verify failed: {verified}")
 
-        utxo, por_tx = issuer_cmd(["anchor-por", *por_flags], utxo)
+        utxo, por_tx = issuer_cmd(
+            ["anchor-por", "--attestation-file", str(att_path), "--now", str(now)],
+            utxo,
+        )
         # omni_gettransaction requires a wallet loader on ENABLE_WALLET builds,
         # even when the node is started with -disablewallet. Confirm the mined
         # Type 200 payload through wallet-independent RPCs instead.
