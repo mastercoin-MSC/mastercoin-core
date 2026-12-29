@@ -10,6 +10,7 @@ use mastercoin_wire::Network;
 
 use mastercoin_issuer::proof_of_reserve::{
     ReserveAttestation, ReserveClaim, ReserveL1Anchor, ISSUER_POR_DIGEST_TAG,
+    MAX_POR_FUTURE_SKEW_SECS,
 };
 
 const MAX_ATTESTATION_FILE_BYTES: usize = 16 * 1024;
@@ -278,6 +279,9 @@ pub fn por_sign_json(fields: &PorCliFields) -> Result<String, String> {
             check_optional_sign_pins(fields, issuer_sk.xonly_pubkey(), auditor_pubkey)?;
             let claim = claim_from_fields(fields, issuer_sk.xonly_pubkey(), auditor_pubkey)?;
             claim.validate()?;
+            if let Some(now) = fields.now_unix {
+                check_claim_freshness(&claim, now)?;
+            }
             let issuer_sig = claim.sign_party(&issuer_sk, claim.issuer_pubkey)?;
             Ok(partial_json(&claim, Some(issuer_sig), None))
         }
@@ -303,6 +307,22 @@ pub fn por_sign_json(fields: &PorCliFields) -> Result<String, String> {
                 .to_string(),
         ),
     }
+}
+
+fn check_claim_freshness(claim: &ReserveClaim, now_unix: u64) -> Result<(), String> {
+    if now_unix > claim.expiry_unix {
+        return Err(format!(
+            "reserve attestation expired at {} (now={now_unix})",
+            claim.expiry_unix
+        ));
+    }
+    if claim.timestamp_unix > now_unix.saturating_add(MAX_POR_FUTURE_SKEW_SECS) {
+        return Err(format!(
+            "reserve attestation timestamp {} exceeds future skew window (now={now_unix})",
+            claim.timestamp_unix
+        ));
+    }
+    Ok(())
 }
 
 fn check_optional_produced_sigs(
@@ -1328,5 +1348,33 @@ mod tests {
         anchor_hex.auditor_pubkey = Some(att.claim.auditor_pubkey);
         anchor_hex.mcpr1_hex = Some("00".repeat(72));
         assert!(attestation_for_anchor(&anchor_hex).is_err());
+
+        let auditor = SecretKey::from_bytes(
+            {
+                let mut r = [0u8; 32];
+                r[31] = 12;
+                r
+            },
+            Network::Regtest,
+        )
+        .unwrap();
+        let mut issuer_only = sample_fields();
+        issuer_only.auditor_wif = None;
+        issuer_only.auditor_pubkey = Some(auditor.xonly_pubkey());
+        issuer_only.expiry_unix = Some(1_767_086_400);
+        issuer_only.now_unix = Some(1_767_186_400);
+        let expired = por_sign_json(&issuer_only).unwrap_err();
+        assert!(
+            expired.contains("expired at 1767086400"),
+            "issuer-only por-sign must honour --now, got {expired}"
+        );
+
+        issuer_only.now_unix = Some(1_766_999_000);
+        issuer_only.timestamp_unix = Some(1_767_000_000);
+        let skewed = por_sign_json(&issuer_only).unwrap_err();
+        assert!(
+            skewed.contains("future skew"),
+            "issuer-only por-sign must refuse a future-skewed --now, got {skewed}"
+        );
     }
 }
