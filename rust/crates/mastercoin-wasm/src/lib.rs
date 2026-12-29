@@ -1396,17 +1396,13 @@ mod tests {
             r#"{{"address":"{src}","spent_from":true,"utxos":[{{"txid":"{}","vout":0,"sats":500000}}],"properties":[{{"property_id":1,"balance":1000}}]}}"#,
             "11".repeat(32)
         );
-        let report = take(wasm_assess_address_exposure(
-            CString::new(inspect.clone()).unwrap().as_ptr(),
-        ));
+        let report = call_wasm_str(&inspect, wasm_assess_address_exposure);
         assert!(report.contains("\"ok\":true"), "{report}");
         assert!(report.contains("\"pubkey_exposed\":true"), "{report}");
         assert!(report.contains("\"legacy_p2pkh\":true"), "{report}");
 
         let secret = format!(r#"{{"address":"{src}","wif":"not-a-real-wif","utxos":[]}}"#);
-        let rejected = take(wasm_assess_address_exposure(
-            CString::new(secret).unwrap().as_ptr(),
-        ));
+        let rejected = call_wasm_str(&secret, wasm_assess_address_exposure);
         assert!(rejected.contains("\"ok\":false"), "{rejected}");
         assert!(rejected.contains("secret field"), "{rejected}");
 
@@ -1414,9 +1410,7 @@ mod tests {
             r#"{{"address":"{src}","spent_from":true,"utxos":[{{"txid":"{}","vout":0,"sats":500000}}],"properties":[{{"property_id":1,"balance":1000}},{{"property_id":31,"balance":9}}],"l1_destination":"{dst}","order":"send_all_then_btc"}}"#,
             "11".repeat(32)
         );
-        let plan = take(wasm_build_rollover_plan(
-            CString::new(plan_req).unwrap().as_ptr(),
-        ));
+        let plan = call_wasm_str(&plan_req, wasm_build_rollover_plan);
         assert!(plan.contains("\"ok\":true"), "{plan}");
         assert!(plan.contains("send_all_ecosystem_1"), "{plan}");
         assert!(plan.contains("btc_sweep"), "{plan}");
@@ -1426,10 +1420,16 @@ mod tests {
             r#"{{"address":"{src}","utxos":[{{"txid":"{}","vout":0,"sats":500000}}],"properties":[{{"property_id":1,"balance":1}}],"l1_destination":"{dst}","order":"btc_first"}}"#,
             "11".repeat(32)
         );
-        let trap_out = take(wasm_build_rollover_plan(
-            CString::new(trap).unwrap().as_ptr(),
-        ));
+        let trap_out = call_wasm_str(&trap, wasm_build_rollover_plan);
         assert!(trap_out.contains("\"ok\":false"), "{trap_out}");
         assert!(trap_out.contains("BTC-before-MSC"), "{trap_out}");
+
+        let frozen = format!(
+            r#"{{"address":"{src}","utxos":[{{"txid":"{}","vout":0,"sats":500000}}],"properties":[{{"property_id":1,"balance":1,"frozen":true}}],"l1_destination":"{dst}"}}"#,
+            "11".repeat(32)
+        );
+        let frozen_out = call_wasm_str(&frozen, wasm_build_rollover_plan);
+        assert!(frozen_out.contains("\"ok\":false"), "{frozen_out}");
+        assert!(frozen_out.contains("frozen"), "{frozen_out}");
     }
 }
