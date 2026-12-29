@@ -908,6 +908,9 @@ pub struct MakerSwapState {
     /// output `Q(P_maker + T_secp, merkle_root)`.
     used_t_secp: HashSet<[u8; 33]>,
     used_t_ed: HashSet<[u8; 32]>,
+    /// Set when journal reload fails. New proposals must be refused so a
+    /// corrupt journal cannot re-admit previously used spend shares.
+    journal_reload_poisoned: bool,
 }
 
 impl MakerSwapState {
@@ -925,6 +928,7 @@ impl MakerSwapState {
             used_proposal_commitments: HashSet::new(),
             used_t_secp: HashSet::new(),
             used_t_ed: HashSet::new(),
+            journal_reload_poisoned: false,
         }
     }
 
@@ -942,6 +946,7 @@ impl MakerSwapState {
             used_proposal_commitments: HashSet::new(),
             used_t_secp: HashSet::new(),
             used_t_ed: HashSet::new(),
+            journal_reload_poisoned: false,
         };
         // 712-F5: the used-spend-share registry must survive restarts. The
         // journal is the durable boundary: every proposal is journaled
@@ -968,8 +973,10 @@ impl MakerSwapState {
             self.used_proposal_commitments.clear();
             self.used_t_secp.clear();
             self.used_t_ed.clear();
+            self.journal_reload_poisoned = true;
             return 0;
         };
+        self.journal_reload_poisoned = false;
         let mut loaded = 0usize;
         for rec in records {
             if rec.role != SwapRole::Maker {
@@ -1039,6 +1046,11 @@ impl MakerSwapState {
             || self.used_proposal_commitments.len() >= MAX_USED_MAKER_SPEND_PKS
             || self.used_t_secp.len() >= MAX_USED_MAKER_SPEND_PKS
             || self.used_t_ed.len() >= MAX_USED_MAKER_SPEND_PKS
+    }
+
+    /// True when startup journal reload failed and new proposals are refused.
+    pub fn journal_reload_poisoned(&self) -> bool {
+        self.journal_reload_poisoned
     }
 
     pub fn with_asset_mode(mut self, mode: SwapAssetMode) -> Self {
@@ -1600,6 +1612,14 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 );
                 return;
             }
+            if st.journal_reload_poisoned {
+                write_error(
+                    stream,
+                    "503 Service Unavailable",
+                    "maker journal reload failed; refusing new proposals",
+                );
+                return;
+            }
             if st.used_spend_pk_registry_full() {
                 write_error(stream, "503 Service Unavailable", "maker spend-share registry capacity reached");
                 return;
@@ -1701,6 +1721,15 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 stream,
                 "409 Conflict",
                 "adaptor point (t_secp/t_ed) already used by another swap",
+            );
+            return;
+        }
+        if st.journal_reload_poisoned {
+            zeroize_bytes(&mut maker_share_le);
+            write_error(
+                stream,
+                "503 Service Unavailable",
+                "maker journal reload failed; refusing new proposals",
             );
             return;
         }

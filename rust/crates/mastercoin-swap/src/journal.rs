@@ -908,9 +908,9 @@ impl SwapJournal {
                 continue;
             }
             let swap_id: [u8; 32] = id_bytes.try_into().unwrap();
-            if let Ok(rec) = self.load(&swap_id) {
-                out.push(rec);
-            }
+            // A well-named swap record that cannot be loaded is corrupt.
+            // Skipping it would drop single-use bindings on restart.
+            out.push(self.load(&swap_id)?);
         }
         Ok(out)
     }
