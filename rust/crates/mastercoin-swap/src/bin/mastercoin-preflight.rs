@@ -69,14 +69,13 @@ impl CliArgs {
                 return Err("unexpected positional argument".into());
             }
             if raw.contains('=') {
-                let name = raw.split_once('=').map(|(k, _)| k).unwrap_or("--flag");
-                return Err(format!("unsupported --flag=value form for {name}"));
+                return Err("unsupported --flag=value form".into());
             }
             if !allowed.contains(&raw.as_str()) && !switches.contains(&raw.as_str()) {
-                return Err(format!("unknown flag {raw}"));
+                return Err("unknown flag".into());
             }
             if values.contains_key(raw) || seen_switches.contains(raw) {
-                return Err(format!("duplicate flag {raw}"));
+                return Err("duplicate flag".into());
             }
             if switches.contains(&raw.as_str()) {
                 seen_switches.insert(raw.clone());
@@ -86,9 +85,9 @@ impl CliArgs {
             i += 1;
             let value = args
                 .get(i)
-                .ok_or_else(|| format!("missing value for {raw}"))?;
+                .ok_or_else(|| "missing value for flag".to_string())?;
             if value.starts_with("--") {
-                return Err(format!("missing value for {raw}"));
+                return Err("missing value for flag".into());
             }
             values.insert(raw.clone(), value.clone());
             i += 1;
@@ -217,11 +216,21 @@ fn reject_raw_secret_flags(args: &[String]) -> Result<(), String> {
 }
 
 fn parse_dleq_proof(path_or_hex: &str) -> Result<CrossCurveDLEQProof, String> {
+    let need = 4 + 128 * (33 + 32 + 32);
     let raw = if std::path::Path::new(path_or_hex).is_file() {
+        let len = std::fs::metadata(path_or_hex)
+            .map_err(|e| format!("stat --dleq-proof: {e}"))?
+            .len();
+        if len > need as u64 {
+            return Err(format!("--dleq-proof file is {len} bytes; refusing to read more than {need}"));
+        }
         std::fs::read(path_or_hex).map_err(|e| format!("read --dleq-proof: {e}"))?
     } else {
-        hex::decode(path_or_hex.strip_prefix("0x").unwrap_or(path_or_hex))
-            .map_err(|e| format!("invalid --dleq-proof hex: {e}"))?
+        let hex_body = path_or_hex.strip_prefix("0x").unwrap_or(path_or_hex);
+        if hex_body.len() > need * 2 {
+            return Err("--dleq-proof hex exceeds the 128-round proof size".into());
+        }
+        hex::decode(hex_body).map_err(|e| format!("invalid --dleq-proof hex: {e}"))?
     };
     // Wire: rounds_u32_be || 128 * (r_secp_33 || r_ed_32 || response_32)
     if raw.len() < 4 {
@@ -231,7 +240,6 @@ fn parse_dleq_proof(path_or_hex: &str) -> Result<CrossCurveDLEQProof, String> {
     if rounds != 128 {
         return Err("DLEQ rounds must be 128".into());
     }
-    let need = 4 + 128 * (33 + 32 + 32);
     if raw.len() != need {
         return Err(format!("--dleq-proof must be {need} bytes, got {}", raw.len()));
     }
@@ -300,6 +308,9 @@ fn run_btc_msc(args: &[String]) -> Result<SafetyReceipt, String> {
         ],
         &["--json"],
     )?;
+    if let Some(p) = args.value("--dleq-proof") {
+        let _ = parse_dleq_proof(&p)?;
+    }
     let btc_network = parse_btc_network(
         &args.value("--btc-network").unwrap_or_else(|| "mainnet".to_string()),
     )?;
@@ -407,6 +418,7 @@ fn run_btc_msc(args: &[String]) -> Result<SafetyReceipt, String> {
         Some(h) => Some(parse_hex_fixed::<32>(&h, "--adaptor-point-ed")?),
         None => None,
     };
+    // Bound the proof file before any later required-flag parsing can skip it.
     let cross_curve_dleq = match args.value("--dleq-proof") {
         Some(p) => Some(parse_dleq_proof(&p)?),
         None => None,

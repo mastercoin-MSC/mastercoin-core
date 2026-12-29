@@ -1186,7 +1186,7 @@ pub struct BtcUsdtArbPreflightInput {
     pub evm_depositor_btc_pubkey: [u8; 33],
     pub btc_locker_refund_xonly: [u8; 32],
     pub btc_refund_dest_address: String,
-    /// Optional presented BTC P2TR address; when set, MUST match the BIP-327 MuSig2 derived descriptor.
+    /// Optional presented BTC P2TR address; when set, MUST match the swap engine's weighted MuSig2 derived descriptor.
     pub expected_btc_p2tr_address: Option<String>,
     pub adaptor_point_t: AffinePoint,
     pub evm_refund_point_r: AffinePoint,

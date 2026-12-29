@@ -149,7 +149,8 @@ pub struct Musig2KeyAggContext {
     pub agg_internal_negated: bool,
 }
 
-/// Compute BIP-327 2-of-2 MuSig2 `KeyAgg` over Bob's and Alice's independent secp256k1 pubkeys.
+/// Compute the swap engine's weighted 2-of-2 MuSig2 `KeyAgg` over Bob's and Alice's independent secp256k1 pubkeys.
+/// This hashes both key coefficients. It is not BIP-327 KeyAgg, which fixes the second coefficient at 1.
 /// Rejects off-curve keys, identical keys (`pk_bob == pk_alice` or `x(P_bob) == x(P_alice)`),
 /// and any degenerate infinity sum.
 pub fn musig2_key_agg(
