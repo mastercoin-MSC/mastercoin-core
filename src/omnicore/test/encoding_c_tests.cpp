@@ -1,5 +1,6 @@
 #include <omnicore/encoding.h>
 
+#include <omnicore/omnicore.h>
 #include <omnicore/script.h>
 
 #include <script/script.h>
@@ -12,6 +13,8 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+using namespace mastercore;
 
 // Is reset to a norm value in each test
 extern unsigned nMaxDatacarrierBytes;
@@ -95,6 +98,24 @@ BOOST_AUTO_TEST_CASE(class_c_with_empty_payload)
 
     // Restore original data carrier size settings
     nMaxDatacarrierBytes = nMaxDatacarrierBytesOriginal;
+}
+
+BOOST_AUTO_TEST_CASE(omniencoding_policy_parse)
+{
+    OmniEncodingPolicy policy = OMNI_ENCODE_CLASS_B;
+
+    BOOST_CHECK(ParseOmniEncodingPolicy("auto", policy));
+    BOOST_CHECK_EQUAL(policy, OMNI_ENCODE_AUTO);
+
+    BOOST_CHECK(ParseOmniEncodingPolicy("classc", policy));
+    BOOST_CHECK_EQUAL(policy, OMNI_ENCODE_CLASS_C);
+
+    BOOST_CHECK(ParseOmniEncodingPolicy("classb", policy));
+    BOOST_CHECK_EQUAL(policy, OMNI_ENCODE_CLASS_B);
+
+    BOOST_CHECK(!ParseOmniEncodingPolicy("foo", policy));
+    BOOST_CHECK(!ParseOmniEncodingPolicy("ClassC", policy));
+    BOOST_CHECK(!ParseOmniEncodingPolicy("", policy));
 }
 
 

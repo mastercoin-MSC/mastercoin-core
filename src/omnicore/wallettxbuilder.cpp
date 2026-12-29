@@ -44,7 +44,10 @@ using namespace wallet;
 
 using mastercore::AddressToPubKey;
 using mastercore::GetHeight;
+using mastercore::GetOmniEncodingPolicy;
 using mastercore::IsAllowedAddressType;
+using mastercore::OMNI_ENCODE_CLASS_B;
+using mastercore::SelectTransactionEncodingClass;
 using mastercore::UseEncodingClassC;
 
 /**
@@ -88,8 +91,11 @@ int WalletTxBuilder(
     if (!AreAddressTypesAllowed(addressesToCheck)) return MP_ERR_ADDRESS_TYPE;
 
     // Determine the class to send the transaction via - default is Class C
-    int omniTxClass = OMNI_CLASS_C;
-    if (!UseEncodingClassC(payload.size() + 1 /* OP_RETURN */ + 2 /* pushdata opcodes */)) omniTxClass = OMNI_CLASS_B;
+    int omniTxClass = SelectTransactionEncodingClass(payload.size() + 1 /* OP_RETURN */ + 2 /* pushdata opcodes */);
+    if (omniTxClass < 0) {
+        PrintToLog("%s: ERROR: Class C encoding is required by -omniencoding=classc, but the payload does not fit or OP_RETURN is unavailable\n", __func__);
+        return MP_ENCODING_ERROR;
+    }
 
     // Prepare the transaction - first setup some vars
     CCoinControl coinControl;
@@ -238,9 +244,9 @@ int GetDryPayloadOutputCount(
     }
 
     // Determine the class to send the transaction via - default is Class C
-    int omniTxClass = OMNI_CLASS_C;
-    if (!UseEncodingClassC(payload.size() + 1 /* OP_RETURN */ + 2 /* pushdata opcodes */)) {
-        omniTxClass = OMNI_CLASS_B;
+    int omniTxClass = SelectTransactionEncodingClass(payload.size() + 1 /* OP_RETURN */ + 2 /* pushdata opcodes */);
+    if (omniTxClass < 0) {
+        return MP_ENCODING_ERROR;
     }
 
     std::vector<std::pair<CScript, int64_t> > vecSend;
@@ -336,7 +342,8 @@ int CreateFundedTransaction(
         return MP_ERR_ADDRESS_TYPE;
     }
 
-    if (!UseEncodingClassC(payload.size())) {
+    // Funded sends are Class C only. -omniencoding=classb disables Class C creation.
+    if (GetOmniEncodingPolicy() == OMNI_ENCODE_CLASS_B || !UseEncodingClassC(payload.size())) {
         return MP_ENCODING_ERROR;
     }
 

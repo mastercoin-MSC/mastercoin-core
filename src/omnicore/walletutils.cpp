@@ -3,6 +3,7 @@
 #include <omnicore/log.h>
 #include <omnicore/mempool.h>
 #include <omnicore/omnicore.h>
+#include <omnicore/parsing.h>
 #include <omnicore/rules.h>
 #include <omnicore/script.h>
 #include <omnicore/utilsbitcoin.h>
@@ -80,7 +81,7 @@ bool CheckFee(interfaces::Wallet& iWallet, const std::string& fromAddress, size_
     int64_t feePerKB = 0;
     int64_t inputTotal = 0;
 #ifdef ENABLE_WALLET
-    bool fUseClassC = UseEncodingClassC(nDataSize);
+    bool fUseClassC = SelectTransactionEncodingClass(nDataSize) != OMNI_CLASS_B;
 
     CCoinControl coinControl;
     inputTotal = SelectCoins(iWallet, fromAddress, coinControl, 0);

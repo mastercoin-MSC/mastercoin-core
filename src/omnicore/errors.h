@@ -86,6 +86,10 @@ inline std::string error_str(int ec) {
                    "Native SegWit (bc1q...) and Taproot (bc1p...) addresses cannot send or receive Omni tokens "
                    "until they are activated. Use a legacy (1...) or P2SH (3...) address instead";
           break;
+      case MP_ENCODING_ERROR:
+          ec_str = "Failed to encode the Omni payload. With -omniencoding=classc, the payload must fit "
+                   "into -datacarriersize and OP_RETURN must be available (check -datacarrier)";
+          break;
 
       case PKT_ERROR -1:
           ec_str = "Attempt to execute logic in RPC mode";

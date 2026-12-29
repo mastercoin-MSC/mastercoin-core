@@ -214,6 +214,26 @@ int GetEncodingClass(const CTransaction& tx, int nBlock);
 /** Determines, whether it is valid to use a Class C transaction for a given payload size. */
 bool UseEncodingClassC(size_t nDataSize);
 
+/** Wallet encoding policy for creating Omni transactions. */
+enum OmniEncodingPolicy {
+    OMNI_ENCODE_AUTO = 0,   //! Class C when it fits, otherwise Class B
+    OMNI_ENCODE_CLASS_C,    //! Class C only
+    OMNI_ENCODE_CLASS_B,    //! Class B only
+};
+
+/** Parses -omniencoding. Returns false, if the value is not classc, auto or classb. */
+bool ParseOmniEncodingPolicy(const std::string& strPolicy, OmniEncodingPolicy& policy);
+
+/** Returns the encoding policy selected with -omniencoding (default: auto). */
+OmniEncodingPolicy GetOmniEncodingPolicy();
+
+/**
+ * Selects the encoding class used to create a transaction with the given payload size.
+ *
+ * @return OMNI_CLASS_C, OMNI_CLASS_B, or -1 if Class C is required but unavailable
+ */
+int SelectTransactionEncodingClass(size_t nDataSize);
+
 bool isTestEcosystemProperty(uint32_t propertyId);
 bool isMainEcosystemProperty(uint32_t propertyId);
 uint32_t GetNextPropertyId(bool maineco); // maybe move into sp
