@@ -62,7 +62,7 @@ Start with the canonical specification and architecture suite:
 | **Quantum-Safe Bitcoin (QSB)** | Not supported | Hash-based `QSB_BLOCK` / `QSB_ID_V2_BLOCK` spend authorization (`qs1`/`qst1`/`qsrt1`, `qsb1` payment codes, encrypted `wallet.dat` persistence, 2-helper Class C spends, public-only GPU grind export) | **Built, gated** (`NEVER_ACTIVATED_BLOCK` for L1 QSB; BTC-only PQSB-SegWit [#65](https://github.com/mastercoin-MSC/mastercoin-core/issues/65) closed & confirmed on Bitcoin mainnet block `981,797`) |
 | **Hybrid-PQ Privacy Layer** | None (all transfers public on L1) | `mastercoin-shielded`: `ML-KEM-768 + X25519` note envelopes, 64-bit Bulletproofs, Triptych rings, `msc1...` PQ subaddresses, programmable time-boxed compliance disclosure, 2-of-3 Tor quorum, `"MSC1"` L1 anchors | **Built on `main`** (awaiting external crypto audit & multi-operator testnet pilot). Federation pool is **signet/prototype-only**; consensus-enforced pool is design only, not built ([doc](doc/mastercoin/design/SHIELDED-CONSENSUS-POOL.md)) |
 | **Cross-Chain Atomic Swaps & Clearinghouse** | None | `mastercoin-swap`: pair-agnostic `SwapLeg` engine, BIP-340 Schnorr adaptors, hardened 128-round `secp256k1 ↔ ed25519` DLEQ proofs, crash-safe `0600` journal & live `BTC/MSC/Shielded ↔ XMR` execution ([`CLEARINGHOUSE-AND-PRIVATE-LINK.md`](doc/mastercoin/CLEARINGHOUSE-AND-PRIVATE-LINK.md)) | **BTC/XMR merged on `main`** ([#30](https://github.com/mastercoin-MSC/mastercoin-core/issues/30) closed, PR [#232](https://github.com/mastercoin-MSC/mastercoin-core/pull/232), Signet ↔ Stagenet proven); multi-chain adapters, Clearinghouse RFQ & E2EE `private_link` open & CI-green in [#779](https://github.com/mastercoin-MSC/mastercoin-core/issues/779) (PRs [#780](https://github.com/mastercoin-MSC/mastercoin-core/pull/780)–[#783](https://github.com/mastercoin-MSC/mastercoin-core/pull/783), [#786](https://github.com/mastercoin-MSC/mastercoin-core/pull/786), [#788](https://github.com/mastercoin-MSC/mastercoin-core/pull/788); Sepolia ↔ Stagenet live-proven) |
-| **Rust Workspace (`rust/`) — Commerce, Swaps, STARKs, Perps & Wallets** | None | 23 workspace crates: **18 pure-`std` zero-`crates.io` crates** (`mastercoin-wire`, `mastercoin-tx`, `mastercoin-proxy`, `mastercoin-indexer`, `mastercoin-escrow`, `mastercoin-sponsor`, `mastercoin-issuer`, `mastercoin-shielded`, `mastercoin-swap`, `mastercoin-desktop`, `mastercoin-mcp`, `mastercoin-mobile-ffi`, `mastercoin-pqsb`, `mastercoin-wasm`, `mastercoin-hyperliquid`, `mastercoin-perps`, `mastercoin-badge`, `mastercoin-record-vault`) + **5 isolated Plonky3 STARK boundary crates** (`mastercoin-stark`, `mastercoin-ledger-core`, `mastercoin-consensus-ffi`, `mastercoin-private-sender`, `mastercoin-batcher`) | **Built & CI-verified** |
+| **Rust Workspace (`rust/`) — Commerce, Swaps, STARKs, Perps & Wallets** | None | 24 workspace crates: **19 pure-`std` zero-`crates.io` crates** (`mastercoin-wire`, `mastercoin-tx`, `mastercoin-proxy`, `mastercoin-indexer`, `mastercoin-escrow`, `mastercoin-channel-escrow`, `mastercoin-sponsor`, `mastercoin-issuer`, `mastercoin-shielded`, `mastercoin-swap`, `mastercoin-desktop`, `mastercoin-mcp`, `mastercoin-mobile-ffi`, `mastercoin-pqsb`, `mastercoin-wasm`, `mastercoin-hyperliquid`, `mastercoin-perps`, `mastercoin-badge`, `mastercoin-record-vault`) + **5 isolated Plonky3 STARK boundary crates** (`mastercoin-stark`, `mastercoin-ledger-core`, `mastercoin-consensus-ffi`, `mastercoin-private-sender`, `mastercoin-batcher`) | **Built & CI-verified** |
 | **Whitepaper L1 Extensions** | Unimplemented stubs | Bonded pegged currencies ([`PEG-DESIGN.md`](doc/mastercoin/PEG-DESIGN.md), [#38](https://github.com/mastercoin-MSC/mastercoin-core/issues/38)), guardian-reversible savings ([`REVERSIBLE-SENDS.md`](doc/mastercoin/design/REVERSIBLE-SENDS.md)), rate-limited addresses ([`RATE-LIMITED-ADDRESSES.md`](doc/mastercoin/design/RATE-LIMITED-ADDRESSES.md)), Tier 2 binding DAC execution ([`DAC-VOTING-DESIGN.md`](doc/mastercoin/DAC-VOTING-DESIGN.md)) | **Pegged C++ merged** ([#79](https://github.com/mastercoin-MSC/mastercoin-core/pull/79), 15 Dec 2026); reversible sends & rate-limited addresses **specified** ([#95](https://github.com/mastercoin-MSC/mastercoin-core/pull/95)); all gated at `NEVER_ACTIVATED_BLOCK` |
 
 Canonical binary naming: the autotools primary targets are **`omnicore-qt`**
@@ -80,14 +80,14 @@ until 11 Dec 2026.)*
 
 ### 1. Rust workspace (`rust/`) — fastest start
 
-The 23-crate Rust workspace consists of **18 pure-`std` crates with zero
+The 24-crate Rust workspace consists of **19 pure-`std` crates with zero
 external `crates.io` dependencies** (`mastercoin-wire`, `mastercoin-tx`,
 `mastercoin-proxy`, `mastercoin-indexer`, `mastercoin-escrow`,
-`mastercoin-sponsor`, `mastercoin-issuer`, `mastercoin-shielded`,
-`mastercoin-swap`, `mastercoin-desktop`, `mastercoin-mcp`,
-`mastercoin-mobile-ffi`, `mastercoin-pqsb`, `mastercoin-wasm`,
-`mastercoin-hyperliquid`, `mastercoin-perps`, `mastercoin-badge`,
-`mastercoin-record-vault`) plus
+`mastercoin-channel-escrow`, `mastercoin-sponsor`, `mastercoin-issuer`,
+`mastercoin-shielded`, `mastercoin-swap`, `mastercoin-desktop`,
+`mastercoin-mcp`, `mastercoin-mobile-ffi`, `mastercoin-pqsb`,
+`mastercoin-wasm`, `mastercoin-hyperliquid`, `mastercoin-perps`,
+`mastercoin-badge`, `mastercoin-record-vault`) plus
 **5 isolated Plonky3 STARK boundary crates** (`mastercoin-stark`,
 `mastercoin-ledger-core`, `mastercoin-consensus-ffi`,
 `mastercoin-private-sender`, `mastercoin-batcher`, pinned in `rust/Cargo.lock`

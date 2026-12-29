@@ -416,6 +416,33 @@ fn tcp_reachable(addr: SocketAddr) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok()
 }
 
+/// How `--managed` should treat the local shielded wallet daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedWalletLaunch {
+    /// Encrypted wallet file exists and a passphrase is available: start it now.
+    SpawnPersistent,
+    /// No saved wallet yet: leave the daemon down so the UI can run first-time setup.
+    DeferToUiSetup,
+    /// Saved wallet exists but is locked: leave the daemon down so the UI can unlock.
+    DeferToUiUnlock,
+}
+
+/// Decide whether `--managed` may spawn `mastercoin-shielded-wallet`.
+///
+/// First-time users must see Create / Import instead of an ephemeral in-memory
+/// wallet. Returning users without a process passphrase unlock in the UI.
+pub fn managed_wallet_launch(
+    wallet_file: Option<&Path>,
+    passphrase: Option<&str>,
+) -> ManagedWalletLaunch {
+    let pass_ready = passphrase.map(|s| !s.is_empty()).unwrap_or(false);
+    match wallet_file {
+        Some(path) if path.is_file() && pass_ready => ManagedWalletLaunch::SpawnPersistent,
+        Some(path) if path.is_file() => ManagedWalletLaunch::DeferToUiUnlock,
+        _ => ManagedWalletLaunch::DeferToUiSetup,
+    }
+}
+
 /// Supervises child daemons started by `mastercoin-desktop --managed`.
 /// All spawned children are cleanly terminated on `Drop`.
 pub struct ManagedDaemons {
@@ -434,75 +461,100 @@ impl ManagedDaemons {
             cfg.shielded_token_hex = Some(generate_random_hex_32()?);
         }
 
-        // Auto-start mastercoin-shielded-wallet if not already listening.
+        // Persist to the default per-network wallet path so first-run setup and
+        // later unlocks share one encrypted file.
+        if cfg.shielded_wallet_file.is_none() {
+            cfg.shielded_wallet_file = Some(default_wallet_file_path(&cfg.network)?);
+        }
+
+        let launch = managed_wallet_launch(
+            cfg.shielded_wallet_file.as_deref(),
+            cfg.shielded_wallet_passphrase.as_deref(),
+        );
+
+        // Auto-start mastercoin-shielded-wallet only when an encrypted wallet can
+        // be opened. Never spawn an ephemeral in-memory wallet: that skipped the
+        // first-run Create / Import flow and left keys unrestorable after exit.
         if !tcp_reachable(cfg.shielded_addr) {
-            if let Some(bin) = find_sibling_binary("mastercoin-shielded-wallet") {
-                let tok = cfg.shielded_token_hex.as_deref().unwrap_or("");
-                let mut cmd = Command::new(&bin);
-                cmd.args([
-                    "--bind",
-                    &cfg.shielded_addr.to_string(),
-                    "--pool",
-                    pool_addr.trim(),
-                    "--network",
-                    &cfg.network,
-                ]);
-                // Pass Bearer token strictly via environment (never CLI argv / ps).
-                cmd.env("MASTERCOIN_SHIELDED_TOKEN_HEX", tok);
-                if let Some(ref wf) = cfg.shielded_wallet_file {
-                    let pass = cfg
-                        .shielded_wallet_passphrase
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| {
-                            "--shielded-wallet-file requires MASTERCOIN_SHIELDED_PASSPHRASE env"
-                                .to_string()
-                        })?;
-                    cmd.arg("--wallet-file").arg(wf);
-                    // Pass passphrase via environment (never CLI argv / ps table).
-                    cmd.env("MASTERCOIN_SHIELDED_PASSPHRASE", pass);
+            match launch {
+                ManagedWalletLaunch::DeferToUiSetup => {
+                    println!(
+                        "  [managed] no saved wallet yet — create or import one in the desktop UI"
+                    );
                 }
-                if use_socks5 {
-                    if let Some(socks5) = cfg.socks5_proxy {
-                        cmd.args(["--socks5", &socks5.to_string()]);
+                ManagedWalletLaunch::DeferToUiUnlock => {
+                    println!(
+                        "  [managed] saved wallet is locked — unlock it in the desktop UI"
+                    );
+                }
+                ManagedWalletLaunch::SpawnPersistent => {
+                    if let Some(bin) = find_sibling_binary("mastercoin-shielded-wallet") {
+                        let tok = cfg.shielded_token_hex.as_deref().unwrap_or("");
+                        let wf = cfg
+                            .shielded_wallet_file
+                            .as_ref()
+                            .expect("persistent launch requires a wallet file");
+                        let pass = cfg
+                            .shielded_wallet_passphrase
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                "--shielded-wallet-file requires MASTERCOIN_SHIELDED_PASSPHRASE env"
+                                    .to_string()
+                            })?;
+                        let mut cmd = Command::new(&bin);
+                        cmd.args([
+                            "--bind",
+                            &cfg.shielded_addr.to_string(),
+                            "--pool",
+                            pool_addr.trim(),
+                            "--network",
+                            &cfg.network,
+                        ]);
+                        // Pass Bearer token strictly via environment (never CLI argv / ps).
+                        cmd.env("MASTERCOIN_SHIELDED_TOKEN_HEX", tok);
+                        cmd.arg("--wallet-file").arg(wf);
+                        // Pass passphrase via environment (never CLI argv / ps table).
+                        cmd.env("MASTERCOIN_SHIELDED_PASSPHRASE", pass);
+                        if use_socks5 {
+                            if let Some(socks5) = cfg.socks5_proxy {
+                                cmd.args(["--socks5", &socks5.to_string()]);
+                            }
+                        }
+                        match cmd
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn()
+                        {
+                            Ok(child) => {
+                                println!(
+                                    "  [managed] started mastercoin-shielded-wallet (pid {}) on {}{} [encrypted wallet: {}]",
+                                    child.id(),
+                                    cfg.shielded_addr,
+                                    if use_socks5 {
+                                        cfg.socks5_proxy
+                                            .map(|s| format!(" via Tor SOCKS5 {}", s))
+                                            .unwrap_or_default()
+                                    } else {
+                                        String::new()
+                                    },
+                                    wf.display(),
+                                );
+                                children.push(("mastercoin-shielded-wallet".to_string(), child));
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "  [managed] warning: failed to launch {}: {}",
+                                    bin.display(),
+                                    e
+                                );
+                            }
+                        }
+                    } else {
+                        eprintln!("  [managed] note: mastercoin-shielded-wallet binary not found next to executable or in PATH");
                     }
                 }
-                match cmd
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                {
-                    Ok(child) => {
-                        let persistence_note = match cfg.shielded_wallet_file {
-                            Some(ref wf) => format!(" [encrypted wallet: {}]", wf.display()),
-                            None => " [EPHEMERAL in-memory — use Shielded Layer -> Backup Wallet before closing!]".to_string(),
-                        };
-                        println!(
-                            "  [managed] started mastercoin-shielded-wallet (pid {}) on {}{}{}",
-                            child.id(),
-                            cfg.shielded_addr,
-                            if use_socks5 {
-                                cfg.socks5_proxy
-                                    .map(|s| format!(" via Tor SOCKS5 {}", s))
-                                    .unwrap_or_default()
-                            } else {
-                                String::new()
-                            },
-                            persistence_note,
-                        );
-                        children.push(("mastercoin-shielded-wallet".to_string(), child));
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "  [managed] warning: failed to launch {}: {}",
-                            bin.display(),
-                            e
-                        );
-                    }
-                }
-            } else {
-                eprintln!("  [managed] note: mastercoin-shielded-wallet binary not found next to executable or in PATH");
             }
         }
 
@@ -560,5 +612,41 @@ mod tests {
         assert!(validate_pool_target("pool.example.com:18700", socks).is_err());
         assert!(validate_pool_target("bad.onion:0", socks).is_err());
         assert!(validate_pool_target(".onion:18700", socks).is_err());
+    }
+
+    #[test]
+    fn managed_wallet_launch_defers_first_run_and_locked_wallets() {
+        let missing = PathBuf::from("/tmp/mastercoin-managed-launch-missing-wallet.mcw");
+        let _ = std::fs::remove_file(&missing);
+        assert_eq!(
+            managed_wallet_launch(None, None),
+            ManagedWalletLaunch::DeferToUiSetup
+        );
+        assert_eq!(
+            managed_wallet_launch(Some(&missing), Some("passphrase")),
+            ManagedWalletLaunch::DeferToUiSetup
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "mastercoin-managed-launch-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let saved = dir.join("regtest-shielded.mcw");
+        std::fs::write(&saved, b"MCW1-test").unwrap();
+        assert_eq!(
+            managed_wallet_launch(Some(&saved), None),
+            ManagedWalletLaunch::DeferToUiUnlock
+        );
+        assert_eq!(
+            managed_wallet_launch(Some(&saved), Some("")),
+            ManagedWalletLaunch::DeferToUiUnlock
+        );
+        assert_eq!(
+            managed_wallet_launch(Some(&saved), Some("passphrase")),
+            ManagedWalletLaunch::SpawnPersistent
+        );
+        let _ = std::fs::remove_file(&saved);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

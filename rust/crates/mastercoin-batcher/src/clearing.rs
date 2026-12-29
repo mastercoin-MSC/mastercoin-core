@@ -217,6 +217,10 @@ pub fn clear_sealed_epoch_batch(orders: &[SealedSwapOrder]) -> Option<EpochClear
         }
     }
 
+    // Sort published fills canonically by `order_id` so the output order does not
+    // leak sealed-bid limit-price priority rankings across matched participants.
+    fills.sort_by(|a, b| a.order_id.cmp(&b.order_id));
+
     Some(EpochClearingResult {
         clearing_price_e8: best_price,
         total_matched_base,
@@ -331,6 +335,46 @@ mod tests {
         assert_eq!(
             buy_quote, sell_quote,
             "buyer quote debits must exactly equal seller quote credits"
+        );
+    }
+
+    #[test]
+    fn fills_are_sorted_canonically_by_order_id_not_limit_price() {
+        // PRIV-M10 regression: a buyer with a higher secret limit price and higher order_id
+        // MUST NOT be emitted ahead of a buyer with a lower secret limit price and lower order_id.
+        let orders = vec![
+            SealedSwapOrder {
+                order_id: [0x10u8; 32],
+                side: OrderSide::Buy,
+                base_amount: 100,
+                limit_price_e8: 100_000_000, // lower bid, smaller order_id
+            },
+            SealedSwapOrder {
+                order_id: [0x20u8; 32],
+                side: OrderSide::Buy,
+                base_amount: 100,
+                limit_price_e8: 500_000_000, // much higher bid, larger order_id
+            },
+            SealedSwapOrder {
+                order_id: [0x05u8; 32],
+                side: OrderSide::Sell,
+                base_amount: 100,
+                limit_price_e8: 90_000_000, // higher ask, smaller order_id
+            },
+            SealedSwapOrder {
+                order_id: [0x30u8; 32],
+                side: OrderSide::Sell,
+                base_amount: 100,
+                limit_price_e8: 10_000_000, // lower ask, larger order_id
+            },
+        ];
+        let res = clear_sealed_epoch_batch(&orders).expect("clearing match");
+        let ids: Vec<[u8; 32]> = res.fills.iter().map(|f| f.order_id).collect();
+        let mut sorted = ids.clone();
+        sorted.sort();
+        assert_eq!(
+            ids, sorted,
+            "published fills must be canonically sorted by order_id so limit-price priority is not leaked"
         );
     }
 }
