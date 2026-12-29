@@ -14,9 +14,10 @@
 //!   above their caps while NEVER evicting still-pending escape carriers.
 //! - Crash-safe atomic persistence: [`ZeroFeeSequencer::save_snapshot_atomic`] and
 //!   [`ZeroFeeSequencer::load_snapshot`] persist `Pool` WAL, `next_batch_id`,
-//!   `sponsor_pot_sats`, approved deposits, pending transfers, and settled
-//!   receipts + escape carriers via temp-file + fsync + atomic rename so
-//!   restarts never lose escape hatches or reuse `batch_id`. When a state
+//!   `sponsor_pot_sats`, approved deposits, pending transfers, settled
+//!   receipts + escape carriers, and settled batches with their unsigned
+//!   L1 anchors via temp-file + fsync + atomic rename so
+//!   restarts never lose escape hatches, anchors, or reuse `batch_id`. When a state
 //!   path is configured ([`ZeroFeeSequencer::set_state_path`]), every accepted
 //!   submit (and settlement) is fsynced to disk before its receipt is issued.
 
@@ -32,11 +33,12 @@ use mastercoin_ledger_core::{
 use mastercoin_shielded::secp256k1::AffinePoint;
 use mastercoin_stark::Plonky3PrivateVerifier;
 use mastercoin_wire::hash::sha256;
+use mastercoin_wire::hex;
 use mastercoin_wire::tx::OutPoint;
 
 use crate::aggregator::{
-    build_batch_merkle_tree, build_sponsored_l1_anchor_tx, compute_l1_anchor_commitment,
-    BatchInclusionProof, BatchProofBackend, SponsoredL1AnchorTx,
+    build_batch_merkle_tree, build_l1_anchor_op_return_script, build_sponsored_l1_anchor_tx,
+    compute_l1_anchor_commitment, BatchInclusionProof, BatchProofBackend, SponsoredL1AnchorTx,
 };
 use crate::antispam::{verify_pow, ZeroFeeRateLimiter, MAX_POW_DIFFICULTY_BITS};
 
@@ -62,7 +64,29 @@ const SNAPSHOT_MAGIC: [u8; 4] = *b"MCBJ";
 const SNAPSHOT_VERSION_V2: u8 = 2;
 /// Version 3 additionally persists settled receipts (with inclusion proofs)
 /// and settled escape carriers, which v2 dropped on restart.
-const SNAPSHOT_VERSION: u8 = 3;
+const SNAPSHOT_VERSION_V3: u8 = 3;
+/// Version 4 additionally persists settled batches, including the unsigned
+/// L1 anchor tx, in the same atomic snapshot that clears pending. Without
+/// it a crash after settlement left receipts claiming `SettledOnBitcoin`
+/// with no way to recover the anchor to sign/broadcast.
+const SNAPSHOT_VERSION: u8 = 4;
+
+/// Bounds for settled-batch fields in a v4 snapshot. Anything outside these
+/// on load is corruption and fails closed; the save path refuses to write
+/// a batch outside them so it can never brick the next boot.
+const MAX_BACKEND_NAME_LEN: usize = 64;
+const MAX_AGGREGATE_PROOF_BYTES: usize = 1024 * 1024;
+const MAX_UNSIGNED_ANCHOR_TX_BYTES: usize = 1024 * 1024;
+
+/// Map a persisted backend name back to its `&'static str`. Only backends
+/// this build knows may be restored; an unknown name fails closed rather
+/// than being trusted from disk.
+fn known_backend_name(name: &str) -> Option<&'static str> {
+    match name {
+        "plonky3-individual-v1" => Some("plonky3-individual-v1"),
+        _ => None,
+    }
+}
 
 /// Temp path used by [`ZeroFeeSequencer::save_snapshot_atomic`]: the suffix
 /// is appended to the full file name (`snap.bin` -> `snap.bin.tmp`,
@@ -999,8 +1023,9 @@ impl ZeroFeeSequencer {
     }
 
     /// Persist crash-safe durable state (`Pool` WAL, `next_batch_id`, `sponsor_pot_sats`,
-    /// `total_zero_fee_txs`, approved Shield deposits, pending transfers, and settled
-    /// receipts + escape carriers) via temp-file write + fsync + atomic rename so a
+    /// `total_zero_fee_txs`, approved Shield deposits, pending transfers, settled
+    /// receipts + escape carriers, and settled batches with unsigned L1 anchors)
+    /// via temp-file write + fsync + atomic rename so a
     /// crash or restart never loses escape hatches or collides prior `batch_id`s.
     pub fn save_snapshot_atomic(&self, path: &Path) -> Result<(), String> {
         self.save_snapshot_atomic_inner(path).map_err(|e| e.message)
@@ -1143,6 +1168,86 @@ impl ZeroFeeSequencer {
             buf.extend_from_slice(wire_bytes);
         }
 
+        // v4: settled batches with their unsigned L1 anchors, in ascending
+        // batch_id order (BTreeMap). This is the same atomic snapshot that
+        // clears pending, so disk can never claim settlement without the
+        // anchor needed to sign/broadcast it. Refuse (pre-commit) to write
+        // any batch the loader would reject, so a save can never brick boot.
+        if self.settled_batches.len() > MAX_SETTLED_BATCH_HISTORY {
+            return Err(PersistError::pre_commit(
+                "settled batches exceed history cap".to_string(),
+            ));
+        }
+        let sb_count = u32::try_from(self.settled_batches.len())
+            .map_err(|_| "settled batches exceed u32::MAX".to_string())?;
+        buf.extend_from_slice(&sb_count.to_le_bytes());
+        for (batch_id, batch) in &self.settled_batches {
+            if *batch_id != batch.batch_id || batch.batch_id == 0 {
+                return Err(PersistError::pre_commit(
+                    "settled batch_id key mismatch".to_string(),
+                ));
+            }
+            if known_backend_name(batch.backend_name).is_none()
+                || batch.backend_name.len() > MAX_BACKEND_NAME_LEN
+            {
+                return Err(PersistError::pre_commit(format!(
+                    "settled batch backend {:?} is not persistable",
+                    batch.backend_name
+                )));
+            }
+            if batch.tx_count == 0 || batch.tx_count > MAX_PENDING_BATCH_SIZE {
+                return Err(PersistError::pre_commit(
+                    "settled batch tx_count out of bounds".to_string(),
+                ));
+            }
+            if batch.aggregate_proof_bytes.is_empty()
+                || batch.aggregate_proof_bytes.len() > MAX_AGGREGATE_PROOF_BYTES
+            {
+                return Err(PersistError::pre_commit(
+                    "settled batch aggregate proof out of bounds".to_string(),
+                ));
+            }
+            let anchor = &batch.anchor_tx;
+            if anchor.unsigned_tx_bytes.is_empty()
+                || anchor.unsigned_tx_bytes.len() > MAX_UNSIGNED_ANCHOR_TX_BYTES
+            {
+                return Err(PersistError::pre_commit(
+                    "settled batch unsigned anchor tx out of bounds".to_string(),
+                ));
+            }
+            buf.extend_from_slice(&batch.batch_id.to_le_bytes());
+            buf.extend_from_slice(&(batch.tx_count as u64).to_le_bytes());
+            buf.extend_from_slice(&batch.settled_at_secs.to_le_bytes());
+            let blen = u32::try_from(batch.backend_name.len())
+                .map_err(|_| "backend name exceeds u32::MAX".to_string())?;
+            buf.extend_from_slice(&blen.to_le_bytes());
+            buf.extend_from_slice(batch.backend_name.as_bytes());
+            buf.extend_from_slice(&batch.batch_root);
+            buf.extend_from_slice(&batch.post_wal_digest);
+            let plen = u32::try_from(batch.aggregate_proof_bytes.len())
+                .map_err(|_| "aggregate proof exceeds u32::MAX".to_string())?;
+            buf.extend_from_slice(&plen.to_le_bytes());
+            buf.extend_from_slice(&batch.aggregate_proof_bytes);
+            buf.extend_from_slice(&anchor.batch_id.to_le_bytes());
+            buf.extend_from_slice(&(anchor.tx_count as u64).to_le_bytes());
+            buf.extend_from_slice(&anchor.batch_root);
+            buf.extend_from_slice(&anchor.l1_anchor_commitment);
+            let olen = u32::try_from(anchor.op_return_script.len())
+                .map_err(|_| "op_return script exceeds u32::MAX".to_string())?;
+            buf.extend_from_slice(&olen.to_le_bytes());
+            buf.extend_from_slice(&anchor.op_return_script);
+            buf.extend_from_slice(&anchor.sponsor_fee_sats.to_le_bytes());
+            buf.extend_from_slice(&anchor.user_fee_sats.to_le_bytes());
+            let ulen = u32::try_from(anchor.unsigned_tx_bytes.len())
+                .map_err(|_| "unsigned anchor tx exceeds u32::MAX".to_string())?;
+            buf.extend_from_slice(&ulen.to_le_bytes());
+            buf.extend_from_slice(&anchor.unsigned_tx_bytes);
+            let tlen = u32::try_from(anchor.anchor_txid_hex.len())
+                .map_err(|_| "anchor txid exceeds u32::MAX".to_string())?;
+            buf.extend_from_slice(&tlen.to_le_bytes());
+            buf.extend_from_slice(anchor.anchor_txid_hex.as_bytes());
+        }
+
         let checksum = sha256(&buf);
         buf.extend_from_slice(&checksum);
 
@@ -1216,9 +1321,15 @@ impl ZeroFeeSequencer {
         Ok(())
     }
 
-    /// Reload a persisted sequencer snapshot (v2 or v3), verifying SHA-256 integrity,
+    /// Reload a persisted sequencer snapshot (v2, v3, or v4), verifying SHA-256 integrity,
     /// network match, WAL replay into `Pool`, and decoding every pending and settled
     /// escape carrier. The reloaded sequencer keeps persisting to `path`.
+    ///
+    /// Older snapshots still load: v2 has no settled receipts/carriers and
+    /// v2/v3 have no settled batches, so `settled_batches` starts empty and
+    /// no anchor is invented for settlements those formats never stored
+    /// (such pre-v4 anchors are unrecoverable; their receipts/carriers are
+    /// preserved as-is). Any corruption returns `Err` and no partial state.
     pub fn load_snapshot(path: &Path, config: BatcherConfig) -> Result<Self, String> {
         let raw = fs::read(path).map_err(|e| format!("failed to read snapshot: {e}"))?;
         if raw.len() < 4 + 1 + 1 + 24 + 12 + 32 {
@@ -1246,7 +1357,10 @@ impl ZeroFeeSequencer {
             return Err("bad snapshot magic".into());
         }
         let version = take(body, &mut pos, 1)?[0];
-        if version != SNAPSHOT_VERSION && version != SNAPSHOT_VERSION_V2 {
+        if version != SNAPSHOT_VERSION
+            && version != SNAPSHOT_VERSION_V3
+            && version != SNAPSHOT_VERSION_V2
+        {
             return Err("unsupported snapshot version".into());
         }
         let net_tag = take(body, &mut pos, 1)?[0];
@@ -1320,8 +1434,8 @@ impl ZeroFeeSequencer {
             seq.receipts.insert(transfer_digest, receipt);
         }
 
-        if version == SNAPSHOT_VERSION {
-            // v3 settled receipts.
+        if version == SNAPSHOT_VERSION || version == SNAPSHOT_VERSION_V3 {
+            // v3+ settled receipts.
             let sr_count =
                 u32::from_le_bytes(take(body, &mut pos, 4)?.try_into().unwrap()) as usize;
             if sr_count > MAX_RETAINED_RECEIPTS {
@@ -1456,9 +1570,196 @@ impl ZeroFeeSequencer {
             }
         }
 
+        // v4 settled batches: parsed into a local map and cross-checked
+        // against receipts/next_batch_id before being installed, so a
+        // corrupt entry never yields a partially restored sequencer.
+        let mut restored_batches: BTreeMap<u64, SettledBatch> = BTreeMap::new();
+        if version == SNAPSHOT_VERSION {
+            let sb_count =
+                u32::from_le_bytes(take(body, &mut pos, 4)?.try_into().unwrap()) as usize;
+            if sb_count > MAX_SETTLED_BATCH_HISTORY {
+                return Err("snapshot settled batches exceed cap".into());
+            }
+            let mut prev_batch_id: Option<u64> = None;
+            for _ in 0..sb_count {
+                let batch_id = u64::from_le_bytes(take(body, &mut pos, 8)?.try_into().unwrap());
+                if batch_id == 0 {
+                    return Err("snapshot settled batch_id is zero".into());
+                }
+                if batch_id >= seq.next_batch_id
+                    && !(batch_id == u64::MAX && seq.next_batch_id == u64::MAX)
+                {
+                    return Err(
+                        "snapshot settled batch_id not below next_batch_id".into()
+                    );
+                }
+                if prev_batch_id.is_some_and(|p| batch_id <= p) {
+                    return Err(
+                        "snapshot settled batch_ids not strictly increasing".into()
+                    );
+                }
+                prev_batch_id = Some(batch_id);
+                let tx_count = usize::try_from(u64::from_le_bytes(
+                    take(body, &mut pos, 8)?.try_into().unwrap(),
+                ))
+                .map_err(|_| "snapshot settled tx_count overflow".to_string())?;
+                if tx_count == 0 || tx_count > MAX_PENDING_BATCH_SIZE {
+                    return Err("snapshot settled tx_count out of bounds".into());
+                }
+                let settled_at_secs =
+                    u64::from_le_bytes(take(body, &mut pos, 8)?.try_into().unwrap());
+                let blen =
+                    u32::from_le_bytes(take(body, &mut pos, 4)?.try_into().unwrap()) as usize;
+                if blen == 0 || blen > MAX_BACKEND_NAME_LEN {
+                    return Err("snapshot settled backend name out of bounds".into());
+                }
+                let backend_raw = take(body, &mut pos, blen)?;
+                let backend_str = std::str::from_utf8(backend_raw)
+                    .map_err(|_| "snapshot settled backend name not UTF-8".to_string())?;
+                let backend_name = known_backend_name(backend_str)
+                    .ok_or_else(|| "snapshot settled backend name unknown".to_string())?;
+                let batch_root: [u8; 32] = take(body, &mut pos, 32)?.try_into().unwrap();
+                let post_wal_digest: [u8; 32] = take(body, &mut pos, 32)?.try_into().unwrap();
+                let plen =
+                    u32::from_le_bytes(take(body, &mut pos, 4)?.try_into().unwrap()) as usize;
+                if plen == 0 || plen > MAX_AGGREGATE_PROOF_BYTES {
+                    return Err("snapshot settled aggregate proof out of bounds".into());
+                }
+                let aggregate_proof_bytes = take(body, &mut pos, plen)?.to_vec();
+                let a_batch_id = u64::from_le_bytes(take(body, &mut pos, 8)?.try_into().unwrap());
+                let a_tx_count = usize::try_from(u64::from_le_bytes(
+                    take(body, &mut pos, 8)?.try_into().unwrap(),
+                ))
+                .map_err(|_| "snapshot anchor tx_count overflow".to_string())?;
+                let a_batch_root: [u8; 32] = take(body, &mut pos, 32)?.try_into().unwrap();
+                let l1_anchor_commitment: [u8; 32] =
+                    take(body, &mut pos, 32)?.try_into().unwrap();
+                let olen =
+                    u32::from_le_bytes(take(body, &mut pos, 4)?.try_into().unwrap()) as usize;
+                if olen > 1024 {
+                    return Err("snapshot anchor op_return script out of bounds".into());
+                }
+                let op_return_script = take(body, &mut pos, olen)?.to_vec();
+                let sponsor_fee_sats =
+                    u64::from_le_bytes(take(body, &mut pos, 8)?.try_into().unwrap());
+                let user_fee_sats =
+                    u64::from_le_bytes(take(body, &mut pos, 8)?.try_into().unwrap());
+                let ulen =
+                    u32::from_le_bytes(take(body, &mut pos, 4)?.try_into().unwrap()) as usize;
+                if ulen == 0 || ulen > MAX_UNSIGNED_ANCHOR_TX_BYTES {
+                    return Err("snapshot unsigned anchor tx out of bounds".into());
+                }
+                let unsigned_tx_bytes = take(body, &mut pos, ulen)?.to_vec();
+                let tlen =
+                    u32::from_le_bytes(take(body, &mut pos, 4)?.try_into().unwrap()) as usize;
+                if tlen != 64 {
+                    return Err("snapshot anchor txid must be 64 hex chars".into());
+                }
+                let txid_raw = take(body, &mut pos, tlen)?;
+                let anchor_txid_hex = std::str::from_utf8(txid_raw)
+                    .map_err(|_| "snapshot anchor txid not UTF-8".to_string())?
+                    .to_string();
+                if a_batch_id != batch_id || a_tx_count != tx_count || a_batch_root != batch_root
+                {
+                    return Err("snapshot settled anchor header mismatch".into());
+                }
+                if sponsor_fee_sats == 0 || user_fee_sats != 0 {
+                    return Err("snapshot settled anchor fee mismatch".into());
+                }
+                let tx_count_u32 = u32::try_from(tx_count)
+                    .map_err(|_| "snapshot settled tx_count exceeds u32".to_string())?;
+                let expected_commitment = compute_l1_anchor_commitment(
+                    seq.config.network.tag_byte(),
+                    batch_id,
+                    &batch_root,
+                    &post_wal_digest,
+                    tx_count_u32,
+                );
+                if expected_commitment != l1_anchor_commitment {
+                    return Err("snapshot settled anchor commitment mismatch".into());
+                }
+                if op_return_script != build_l1_anchor_op_return_script(&l1_anchor_commitment) {
+                    return Err("snapshot settled anchor op_return mismatch".into());
+                }
+                let mut expected_txid = sha256(&sha256(&unsigned_tx_bytes));
+                expected_txid.reverse();
+                if hex::encode(&expected_txid) != anchor_txid_hex {
+                    return Err("snapshot settled anchor txid mismatch".into());
+                }
+                let batch = SettledBatch {
+                    batch_id,
+                    tx_count,
+                    backend_name,
+                    batch_root,
+                    post_wal_digest,
+                    aggregate_proof_bytes,
+                    anchor_tx: SponsoredL1AnchorTx {
+                        batch_id: a_batch_id,
+                        tx_count: a_tx_count,
+                        batch_root: a_batch_root,
+                        l1_anchor_commitment,
+                        op_return_script,
+                        sponsor_fee_sats,
+                        user_fee_sats,
+                        unsigned_tx_bytes,
+                        anchor_txid_hex,
+                    },
+                    settled_at_secs,
+                };
+                if restored_batches.insert(batch_id, batch).is_some() {
+                    return Err("duplicate settled batch_id in snapshot".into());
+                }
+            }
+            // Cross-check against receipts: any retained settled receipt
+            // naming a restored batch must agree with it exactly. Receipts
+            // naming an evicted batch (history cap) have nothing to check.
+            let mut per_batch_receipts: BTreeMap<u64, usize> = BTreeMap::new();
+            for rec in seq.receipts.values() {
+                let ReceiptStatus::SettledOnBitcoin {
+                    batch_id: r_batch,
+                    anchor_txid_hex: r_txid,
+                    l1_anchor_commitment: r_commitment,
+                } = &rec.status
+                else {
+                    continue;
+                };
+                let Some(batch) = restored_batches.get(r_batch) else {
+                    continue;
+                };
+                if rec.batch_id != *r_batch
+                    || *r_txid != batch.anchor_tx.anchor_txid_hex
+                    || *r_commitment != batch.anchor_tx.l1_anchor_commitment
+                {
+                    return Err(
+                        "snapshot settled receipt inconsistent with settled batch".into()
+                    );
+                }
+                if let Some(proof) = &rec.inclusion_proof {
+                    if proof.batch_id != *r_batch
+                        || proof.batch_root != batch.batch_root
+                        || proof.leaf_count != batch.tx_count
+                        || !proof.verify(&batch.batch_root)
+                    {
+                        return Err(
+                            "snapshot inclusion proof inconsistent with settled batch"
+                                .into(),
+                        );
+                    }
+                }
+                let n = per_batch_receipts.entry(*r_batch).or_insert(0);
+                *n += 1;
+                if *n > batch.tx_count {
+                    return Err(
+                        "snapshot settled receipts exceed batch tx_count".into()
+                    );
+                }
+            }
+        }
+
         if pos != body.len() {
             return Err("trailing bytes in snapshot".into());
         }
+        seq.settled_batches = restored_batches;
         seq.state_path = Some(path.to_path_buf());
         Ok(seq)
     }
@@ -2001,5 +2302,179 @@ mod tests {
         assert!(err.contains("failed to persist accepted submit"), "{err}");
         assert_eq!(seq.status().total_zero_fee_txs, u64::MAX);
         let _ = std::fs::remove_file(&blocker);
+    }
+
+    #[test]
+    fn settled_batch_and_unsigned_anchor_survive_reload() {
+        let mut seq = ZeroFeeSequencer::new(test_cfg()).unwrap();
+        seq.fund_sponsor_pot(5_000).unwrap();
+        let (wire_bytes, digest) = shield_fixture(&mut seq, [0x88; 36]);
+        let path = fresh_state_path("settled_reload");
+        seq.set_state_path(Some(path.clone()));
+        seq.submit_zero_fee(&wire_bytes, Some([0x88; 36]), "127.0.0.1", 0, 7_000)
+            .unwrap();
+        let sponsor_utxo = OutPoint::from_display_hex(&"cc".repeat(32), 1).unwrap();
+        let settled = seq
+            .settle_batch(
+                &crate::aggregator::Plonky3IndividualBackend,
+                sponsor_utxo,
+                50_000,
+                vec![0x51, 0x20, 0x01],
+                500,
+                7_010,
+            )
+            .unwrap();
+        let anchor_bytes = settled.anchor_tx.unsigned_tx_bytes.clone();
+        let anchor_txid = settled.anchor_tx.anchor_txid_hex.clone();
+        assert!(!anchor_bytes.is_empty());
+        drop(seq);
+
+        let reloaded = ZeroFeeSequencer::load_snapshot(&path, test_cfg()).unwrap();
+        assert!(matches!(
+            reloaded.receipt(&digest).map(|r| &r.status),
+            Some(ReceiptStatus::SettledOnBitcoin { batch_id: 1, .. })
+        ));
+        let recovered = reloaded
+            .settled_batch(1)
+            .expect("settled batch must survive reload so its anchor can be recovered");
+        assert_eq!(recovered.anchor_tx.unsigned_tx_bytes, anchor_bytes);
+        assert_eq!(recovered.anchor_tx.anchor_txid_hex, anchor_txid);
+        assert_eq!(recovered.batch_id, 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn find_subslice(haystack: &[u8], needle: &[u8]) -> usize {
+        haystack
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("needle in snapshot")
+    }
+
+    /// Rewrite snapshot body with a fresh checksum, so only semantic
+    /// validation (not the checksum) can refuse the mutated snapshot.
+    fn rewrite_snapshot(path: &Path, orig: &[u8], mutate: impl Fn(&mut Vec<u8>)) {
+        let mut body = orig[..orig.len() - 32].to_vec();
+        mutate(&mut body);
+        let sum = sha256(&body);
+        body.extend_from_slice(&sum);
+        std::fs::write(path, body).unwrap();
+    }
+
+    fn settled_section_len(batch: &SettledBatch) -> usize {
+        4 + 8
+            + 8
+            + 8
+            + 4
+            + batch.backend_name.len()
+            + 32
+            + 32
+            + 4
+            + batch.aggregate_proof_bytes.len()
+            + 8
+            + 8
+            + 32
+            + 32
+            + 4
+            + batch.anchor_tx.op_return_script.len()
+            + 8
+            + 8
+            + 4
+            + batch.anchor_tx.unsigned_tx_bytes.len()
+            + 4
+            + batch.anchor_tx.anchor_txid_hex.len()
+    }
+
+    fn settled_snapshot(name: &str) -> (PathBuf, Vec<u8>, SettledBatch, [u8; 32]) {
+        let mut seq = ZeroFeeSequencer::new(test_cfg()).unwrap();
+        seq.fund_sponsor_pot(5_000).unwrap();
+        let (wire_bytes, digest) = shield_fixture(&mut seq, [0x99; 36]);
+        let path = fresh_state_path(name);
+        seq.set_state_path(Some(path.clone()));
+        seq.submit_zero_fee(&wire_bytes, Some([0x99; 36]), "127.0.0.1", 0, 7_100)
+            .unwrap();
+        let settled = seq
+            .settle_batch(
+                &crate::aggregator::Plonky3IndividualBackend,
+                OutPoint::from_display_hex(&"dd".repeat(32), 0).unwrap(),
+                50_000,
+                vec![0x51, 0x20, 0x01],
+                500,
+                7_110,
+            )
+            .unwrap();
+        drop(seq);
+        let orig = std::fs::read(&path).unwrap();
+        (path, orig, settled, digest)
+    }
+
+    #[test]
+    fn malformed_settled_batch_entries_are_refused_on_load() {
+        let (path, orig, settled, _digest) = settled_snapshot("malformed_settled");
+        assert_eq!(orig[4], SNAPSHOT_VERSION, "new snapshots must be v4");
+
+        // Tampered anchor txid (valid checksum): txid recomputation and
+        // receipt consistency must fail closed with no partial state.
+        let txid = settled.anchor_tx.anchor_txid_hex.clone();
+        rewrite_snapshot(&path, &orig, |body| {
+            // Last occurrence is the settled-batch copy (receipt has its own).
+            let at = body
+                .windows(txid.len())
+                .rposition(|w| w == txid.as_bytes())
+                .expect("txid in snapshot");
+            body[at] = if body[at] == b'0' { b'1' } else { b'0' };
+        });
+        let err = match ZeroFeeSequencer::load_snapshot(&path, test_cfg()) {
+            Ok(_) => panic!("tampered anchor txid must be refused"),
+            Err(e) => e,
+        };
+        assert!(err.contains("anchor"), "{err}");
+
+        // Unknown backend name (valid checksum) must fail closed.
+        rewrite_snapshot(&path, &orig, |body| {
+            let at = find_subslice(body, b"plonky3-individual-v1");
+            body[at] = b'X';
+        });
+        let err = match ZeroFeeSequencer::load_snapshot(&path, test_cfg()) {
+            Ok(_) => panic!("unknown backend must be refused"),
+            Err(e) => e,
+        };
+        assert!(err.contains("backend"), "{err}");
+
+        // Settled-batch count above the retention cap must fail closed.
+        let section_len = settled_section_len(&settled);
+        rewrite_snapshot(&path, &orig, |body| {
+            let count_at = body.len() - section_len;
+            body[count_at..count_at + 4]
+                .copy_from_slice(&((MAX_SETTLED_BATCH_HISTORY as u32 + 1).to_le_bytes()));
+        });
+        let err = match ZeroFeeSequencer::load_snapshot(&path, test_cfg()) {
+            Ok(_) => panic!("over-cap settled batch count must be refused"),
+            Err(e) => e,
+        };
+        assert!(err.contains("exceed cap"), "{err}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn v3_snapshot_loads_without_inventing_settled_anchor() {
+        let (path, orig, settled, digest) = settled_snapshot("v3_compat");
+        let section_len = settled_section_len(&settled);
+        // Downgrade to v3 by dropping the v4 settled-batches section.
+        rewrite_snapshot(&path, &orig, |body| {
+            body.truncate(body.len() - section_len);
+            body[4] = SNAPSHOT_VERSION_V3;
+        });
+        let reloaded = ZeroFeeSequencer::load_snapshot(&path, test_cfg())
+            .expect("v3 snapshots must still load");
+        assert!(matches!(
+            reloaded.receipt(&digest).map(|r| &r.status),
+            Some(ReceiptStatus::SettledOnBitcoin { batch_id: 1, .. })
+        ));
+        assert!(
+            reloaded.settled_batch(1).is_none(),
+            "v3 never stored an anchor; none may be invented"
+        );
+        assert_eq!(reloaded.status().settled_batches, 0);
+        let _ = std::fs::remove_file(&path);
     }
 }
