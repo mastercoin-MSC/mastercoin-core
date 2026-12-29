@@ -14,9 +14,15 @@ for (const required of [
   "Content-Security-Policy:",
   "default-src 'self'",
   "script-src 'self' 'wasm-unsafe-eval'",
+  "connect-src 'self'",
   "object-src 'none'",
   "base-uri 'none'",
   "frame-ancestors 'none'",
+  "/*",
+  "/lookup.html",
+  "! Content-Security-Policy",
+  "https://api.omniexplorer.info",
+  "https://mempool.space",
   "X-Frame-Options: DENY",
   "X-Content-Type-Options: nosniff",
   "Referrer-Policy: no-referrer",
@@ -29,10 +35,20 @@ for (const required of [
 }
 const buildSh = fs.readFileSync(path.join(webDir, "build.sh"), "utf8");
 assert.ok(buildSh.includes("_headers"), "build.sh must copy _headers into dist/");
+assert.ok(buildSh.includes("404.html"), "build.sh must copy 404.html into dist/");
+const notFound = fs.readFileSync(path.join(webDir, "404.html"), "utf8");
+assert.ok(notFound.includes('http-equiv="Content-Security-Policy"'));
+assert.ok(notFound.includes("connect-src 'self'"), "404.html CSP must keep connect-src 'self'");
+assert.ok(!notFound.includes("api.omniexplorer.info"), "404.html must not allow OmniExplorer");
+assert.ok(!notFound.includes("stylesheet"), "404.html must be self-contained");
+assert.ok(notFound.includes('href="/"'), "404.html must link back to /");
+assert.ok(headers.includes("/lookup.html/"), "_headers must cover /lookup.html/");
 
 // 2. PWA index.html CSP, referrer, and secret input hygiene
 const html = fs.readFileSync(path.join(webDir, "index.html"), "utf8");
 assert.ok(html.includes('http-equiv="Content-Security-Policy"'));
+assert.ok(html.includes("connect-src 'self'"), "index.html CSP must keep connect-src 'self'");
+assert.ok(!html.includes("api.omniexplorer.info"), "index.html must not allow OmniExplorer");
 assert.ok(html.includes('name="referrer" content="no-referrer"'));
 assert.ok(html.includes('id="restore-secret"') && html.includes('spellcheck="false"'));
 assert.ok(!/<script(?![^>]*src=)/i.test(html), "index.html must not contain inline scripts");
