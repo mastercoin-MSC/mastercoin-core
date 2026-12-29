@@ -871,63 +871,31 @@ fn push_kv_bool(out: &mut String, key: &str, val: bool, comma: bool) {
     out.push_str(&format!("  \"{key}\": {val}{}\n", if comma { "," } else { "" }));
 }
 
+fn journal_obj(json: &str) -> Option<std::collections::BTreeMap<String, crate::json_strict::Json>> {
+    crate::json_strict::parse_object(json).ok()
+}
+
 fn extract_str(json: &str, key: &str) -> Option<String> {
-    let needle = format!(r#""{key}""#);
-    let idx = json.find(&needle)?;
-    let rest = &json[idx + needle.len()..];
-    let after_colon = rest.trim_start().strip_prefix(':')?;
-    let after = after_colon.trim_start();
-    if !after.starts_with('"') {
-        return None;
+    match journal_obj(json)?.get(key)? {
+        crate::json_strict::Json::Str(s) => Some(s.clone()),
+        crate::json_strict::Json::Null => None,
+        _ => None,
     }
-    let inner = &after[1..];
-    let mut out = String::new();
-    let mut chars = inner.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => return Some(out),
-            '\\' => {
-                let esc = chars.next()?;
-                match esc {
-                    '"' => out.push('"'),
-                    '\\' => out.push('\\'),
-                    'n' => out.push('\n'),
-                    'r' => out.push('\r'),
-                    't' => out.push('\t'),
-                    other => out.push(other),
-                }
-            }
-            other => out.push(other),
-        }
-    }
-    None
 }
 
 fn extract_u64(json: &str, key: &str) -> Option<u64> {
-    let needle = format!(r#""{key}""#);
-    let idx = json.find(&needle)?;
-    let rest = &json[idx + needle.len()..];
-    let after_colon = rest.trim_start().strip_prefix(':')?;
-    let after = after_colon.trim_start();
-    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() {
-        return None;
+    match journal_obj(json)?.get(key)? {
+        crate::json_strict::Json::Number(_) => journal_obj(json)?.get(key)?.as_u64(),
+        crate::json_strict::Json::Null => None,
+        _ => None,
     }
-    digits.parse::<u64>().ok()
 }
 
 fn extract_bool(json: &str, key: &str) -> Option<bool> {
-    let needle = format!(r#""{key}""#);
-    let idx = json.find(&needle)?;
-    let rest = &json[idx + needle.len()..];
-    let after_colon = rest.trim_start().strip_prefix(':')?;
-    let val = after_colon.trim_start();
-    if val.starts_with("true") {
-        Some(true)
-    } else if val.starts_with("false") {
-        Some(false)
-    } else {
-        None
+    match journal_obj(json)?.get(key)? {
+        crate::json_strict::Json::Bool(b) => Some(*b),
+        crate::json_strict::Json::Null => None,
+        _ => None,
     }
 }
 
