@@ -458,17 +458,19 @@ pub fn parse_getblock_v3_block_events(
             if is_multisig_script(&outp.script_pubkey) {
                 has_multisig = true;
             }
-            let Some(addr) = script_pubkey_to_address(&outp.script_pubkey, network) else {
+            if let Some(addr) = script_pubkey_to_address(&outp.script_pubkey, network) {
+                if addr.encode() == exo {
+                    has_exodus = true;
+                    continue;
+                }
+            }
+            // `HandleDExPayments` pays every `ExtractOmniDestination` output
+            // except Exodus (`omnicore.cpp:1356-1366`), including QSB where allowed.
+            let Some(encoded) =
+                crate::parse::omni_output_address(&outp.script_pubkey, network, block_height)
+            else {
                 continue;
             };
-            if !is_allowed_output_type(&addr.kind, network, block_height) {
-                continue;
-            }
-            let encoded = addr.encode();
-            if encoded == exo {
-                has_exodus = true;
-                continue;
-            }
             payments.push((vout as u32, encoded, outp.value));
         }
 
@@ -592,7 +594,8 @@ fn class_ab_sender(
         let sats = extract_top_level_json_raw(prevout_obj, "value")
             .and_then(|v| json_btc_to_sats(v.trim()))
             .unwrap_or(0);
-        *sums.entry(sender).or_insert(0) += sats;
+        let entry = sums.entry(sender).or_insert(0);
+        *entry = entry.saturating_add(sats);
     }
     let mut best: Option<(String, u64)> = None;
     for (addr, sum) in sums {
@@ -601,7 +604,9 @@ fn class_ab_sender(
             _ => best = Some((addr, sum)),
         }
     }
-    Ok(best.map(|(addr, _)| addr))
+    // C++ leaves the sender empty and returns -5 when no input sum is positive
+    // (`omnicore.cpp:928-936,1002-1007`).
+    Ok(best.and_then(|(addr, sum)| if sum > 0 { Some(addr) } else { None }))
 }
 
 fn read_script_push(spk: &[u8], pos: usize) -> Option<(usize, usize)> {

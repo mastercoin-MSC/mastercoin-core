@@ -54,6 +54,30 @@ pub fn is_allowed_input_type(kind: &AddressKind, network: Network, block_height:
     activation_block(kind, network).map_or(false, |h| h <= block_height)
 }
 
+/// QSB inputs and outputs are allowed on testnet/regtest from height 0 and never
+/// on mainnet (`rules.cpp` `QSB_BLOCK`).
+pub fn qsb_allowed(network: Network, _block_height: u32) -> bool {
+    network != Network::Mainnet
+}
+
+/// Destination string for an allowed Omni output, matching `ExtractOmniDestination`
+/// (`script.cpp:534-547`) plus `IsAllowedOutputType` (`rules.cpp:583-615`).
+/// Standard address types use [`script_pubkey_to_address`]. On networks where
+/// QSB is allowed, a recognized `QSB_BARE` script encodes as `qs1`/`qst1`/`qsrt1`.
+pub fn omni_output_address(spk: &[u8], network: Network, block_height: u32) -> Option<String> {
+    if let Some(addr) = script_pubkey_to_address(spk, network) {
+        if is_allowed_output_type(&addr.kind, network, block_height) {
+            return Some(addr.encode());
+        }
+        return None;
+    }
+    if !qsb_allowed(network, block_height) {
+        return None;
+    }
+    let rec = mastercoin_wire::recognize_qsb_bare(spk)?;
+    mastercoin_wire::encode_qsb_address(&rec.qsb_id, network).ok()
+}
+
 /// Convert a standard Bitcoin `scriptPubKey` (`P2PKH`, `P2SH`, `P2WPKH`, `P2WSH`, `P2TR`)
 /// into its canonical `Address` for `network`.
 pub fn script_pubkey_to_address(spk: &[u8], network: Network) -> Option<Address> {
@@ -241,31 +265,37 @@ pub fn parse_class_c_tx(
     let Some((_opret_vout, raw_payload)) = extract_tx_omni_class_c_payload(tx) else {
         return Ok(None);
     };
-    // F-3: sender input-type gate (vin[0] prevout type must be allowed).
+    // F-3: sender input-type gate. Standard addresses must be allowed input
+    // types. A QSB sender is allowed only where `QSB_BLOCK` is live. Any other
+    // sender string fails closed (`omnicore.cpp` -109/-110).
     if let Ok(sender_addr) = Address::parse(&sender) {
         if !is_allowed_input_type(&sender_addr.kind, network, block_height) {
             return Ok(None);
         }
+    } else if !(qsb_allowed(network, block_height)
+        && mastercoin_wire::decode_qsb_address(&sender)
+            .map(|(net, _)| net == network)
+            .unwrap_or(false))
+    {
+        return Ok(None);
     }
     let payload = OmniPayload::decode(&raw_payload).map_err(|e| e.to_string())?;
 
     let mut non_exodus_outputs: Vec<String> = Vec::new();
     let mut stm_outputs = BTreeMap::new();
     for (vout_idx, txo) in tx.outputs.iter().enumerate() {
-        if let Some(addr) = script_pubkey_to_address(&txo.script_pubkey, network) {
-            // F-1: output allow-list gate, as in omnicore.cpp's address_data loop.
-            if !is_allowed_output_type(&addr.kind, network, block_height) {
-                continue;
-            }
+        let Some(encoded) = omni_output_address(&txo.script_pubkey, network, block_height) else {
+            continue;
+        };
+        if let Ok(addr) = Address::parse(&encoded) {
             if is_exodus_address(&addr) {
                 continue;
             }
-            let encoded = addr.encode();
-            if vout_idx <= u8::MAX as usize {
-                stm_outputs.insert(vout_idx as u8, encoded.clone());
-            }
-            non_exodus_outputs.push(encoded);
         }
+        if vout_idx <= u8::MAX as usize {
+            stm_outputs.insert(vout_idx as u8, encoded.clone());
+        }
+        non_exodus_outputs.push(encoded);
     }
 
     // Exact parity with `src/omnicore/omnicore.cpp:1096-1126`:

@@ -28,7 +28,7 @@ pub use perps_checkpoint::{
     MAX_INDEXED_PERPS_CHECKPOINTS, MAX_LIST_PERPS_CHECKPOINTS, MCPP1_MAGIC, MCPP1_VERSION,
     MCPP1_WIRE_BYTES,
 };
-pub use parse::{decode_omni_address_bytes, is_allowed_input_type, is_allowed_output_type, parse_class_c_tx, script_pubkey_to_address, BlockEvent, ParsedBlockTx, ParsedOmniTx};
+pub use parse::{decode_omni_address_bytes, is_allowed_input_type, is_allowed_output_type, omni_output_address, parse_class_c_tx, qsb_allowed, script_pubkey_to_address, BlockEvent, ParsedBlockTx, ParsedOmniTx};
 pub use pq_recovery::{
     mcqr_scheme_name, IndexedMcqrBinding, PqRecoveryState, VerifiedClaimPropertyBalance,
     VerifiedPqClaimReport, MAX_PQ_CLAIM_SIG_HEX_LEN,
@@ -2624,5 +2624,151 @@ mod tests {
         );
         assert_eq!(idx.state.balance_of(&ab_sender, 1), 10_000_000);
         assert_eq!(idx.state.balance_of(&vin0, 1), 0);
+    }
+
+    fn synthetic_qsb_script() -> Vec<u8> {
+        let mut s = Vec::new();
+        s.push(71);
+        s.extend_from_slice(&[0x00u8; 71]);
+        s.extend_from_slice(&[0x78, 0xad, 0xa6, 0x7c, 0xad]);
+        for i in 0..40 {
+            s.push(20);
+            for j in 0..20 {
+                s.push(((i * 20 + j) & 0xff) as u8);
+            }
+        }
+        while s.len() < 6000 {
+            s.push(64);
+            s.extend_from_slice(&[0x01u8; 64]);
+        }
+        s
+    }
+
+    fn qsb_addr(network: Network) -> String {
+        let script = synthetic_qsb_script();
+        let rec = mastercoin_wire::recognize_qsb_bare(&script).unwrap();
+        mastercoin_wire::encode_qsb_address(&rec.qsb_id, network).unwrap()
+    }
+
+    fn class_c_tx(payload: &OmniPayload, extra: Vec<TxOut>) -> Transaction {
+        make_tx(payload, extra)
+    }
+
+    #[test]
+    fn qsb_highest_vout_output_is_class_c_reference() {
+        let sender = addr(31, Network::Regtest);
+        let recip = Address::p2pkh_from_pubkey(&[32; 33], Network::Regtest);
+        let qsb = qsb_addr(Network::Regtest);
+        let tx = class_c_tx(
+            &OmniPayload::SimpleSend {
+                property_id: 1,
+                amount: 7,
+            },
+            vec![
+                TxOut {
+                    value: 1000,
+                    script_pubkey: recip.script_pubkey(),
+                },
+                TxOut {
+                    value: 1000,
+                    script_pubkey: synthetic_qsb_script(),
+                },
+            ],
+        );
+        let parsed = parse_class_c_tx(&tx, sender, Network::Regtest, 200)
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.reference.as_deref(), Some(qsb.as_str()));
+        assert_eq!(
+            parsed.stm_outputs.get(&2).map(String::as_str),
+            Some(qsb.as_str())
+        );
+    }
+
+    #[test]
+    fn qsb_change_output_to_sender_is_removed_before_reference() {
+        let qsb = qsb_addr(Network::Regtest);
+        let recip = Address::p2pkh_from_pubkey(&[33; 33], Network::Regtest);
+        let tx = class_c_tx(
+            &OmniPayload::SimpleSend {
+                property_id: 1,
+                amount: 7,
+            },
+            vec![
+                TxOut {
+                    value: 1000,
+                    script_pubkey: synthetic_qsb_script(),
+                },
+                TxOut {
+                    value: 1000,
+                    script_pubkey: recip.script_pubkey(),
+                },
+            ],
+        );
+        let parsed = parse_class_c_tx(&tx, qsb, Network::Regtest, 200)
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.reference.as_deref(), Some(recip.encode().as_str()));
+    }
+
+    #[test]
+    fn qsb_output_is_ignored_on_mainnet() {
+        let sender = Address::p2pkh_from_pubkey(&[34; 33], Network::Mainnet).encode();
+        let recip = Address::p2pkh_from_pubkey(&[35; 33], Network::Mainnet);
+        let tx = class_c_tx(
+            &OmniPayload::SimpleSend {
+                property_id: 1,
+                amount: 7,
+            },
+            vec![
+                TxOut {
+                    value: 1000,
+                    script_pubkey: recip.script_pubkey(),
+                },
+                TxOut {
+                    value: 1000,
+                    script_pubkey: synthetic_qsb_script(),
+                },
+            ],
+        );
+        let parsed = parse_class_c_tx(&tx, sender, Network::Mainnet, 500_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.reference.as_deref(), Some(recip.encode().as_str()));
+        assert!(parsed.stm_outputs.get(&2).is_none());
+        assert!(omni_output_address(&synthetic_qsb_script(), Network::Mainnet, 500_000).is_none());
+    }
+
+    #[test]
+    fn dex_payment_to_qsb_seller_settles() {
+        let seller = qsb_addr(Network::Regtest);
+        let buyer = addr(36, Network::Regtest);
+        let mut idx = ReorgSafeIndexer::new(Network::Regtest, 16);
+        idx.state
+            .credit_exodus_purchase(&seller, 100_000_000, 111, 1_700_000_000);
+        idx.state
+            .apply_dex_sell(
+                "sell",
+                &seller,
+                120,
+                1,
+                1_000_000_000,
+                50_000_000,
+                25,
+                1_000,
+                1,
+                1,
+            )
+            .unwrap();
+        idx.state
+            .apply_dex_accept(&buyer, &seller, 121, 1, 100_000_000, 1_000)
+            .unwrap();
+        let bought = idx
+            .state
+            .apply_dex_payment(&buyer, &seller, 5_000_000, 122)
+            .expect("QSB seller payment settles");
+        assert_eq!(bought.0, 1);
+        assert!(bought.1 > 0);
+        assert_eq!(idx.state.balance_of(&buyer, 1), bought.1);
     }
 }
