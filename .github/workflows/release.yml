@@ -3,6 +3,7 @@
 #
 # Runs on:
 #   - Pushing a version tag matching `v*` (publishes a Draft GitHub Release)
+#   - Pull requests that touch this workflow or depends/
 #   - Manual `workflow_dispatch` (uploads downloadable tarballs + SHA256SUMS
 #     as workflow artifacts without creating a release)
 name: Release Builds
@@ -11,6 +12,10 @@ on:
   push:
     tags:
       - 'v*'
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - 'depends/**'
   workflow_dispatch:
     inputs:
       version:
