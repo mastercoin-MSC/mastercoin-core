@@ -60,6 +60,7 @@ All new L1 consensus features ship parked at `NEVER_ACTIVATED_BLOCK` on mainnet 
 - **[MULTICHAIN-XMR-SWAP-SPEC.md](MULTICHAIN-XMR-SWAP-SPEC.md)** — Universal 3-adapter (`BitcoinAdapter`, `EvmAdapter`, `SolanaAdapter`) trustless XMR swap specification (`MastercoinXmrEvmSwap.sol` `ecrecover` reveal and Solana `Ed25519SigVerify` PDA escrow).
 - **[M8-SECURITY-AUDIT.md](M8-SECURITY-AUDIT.md)** — Cryptographic security audit of `mastercoin-swap` (`SwapLeg` pair-agnostic atomic swaps, BIP-340 Schnorr adaptors, and 128-round `secp256k1 ↔ ed25519` cross-curve DLEQ proofs for `BTC/MSC ↔ XMR` and additional chains).
 - **[BITVM-BRIDGE.md](BITVM-BRIDGE.md)** & **[BITVM-WATCHER-DESIGN.md](BITVM-WATCHER-DESIGN.md)** — `1-of-N` trust-minimized BitVM bridge verification and bonded challenger watcher economics.
+- **[BITVM-IMPLEMENTATION-STATUS.md](BITVM-IMPLEMENTATION-STATUS.md)** — What the `mastercoin-bitvm` regtest dispute slice enforces in Script, and what it still assumes.
 - **[design/BATCHED-SETTLEMENT.md](design/BATCHED-SETTLEMENT.md)** — Design only, not built: batched settlement on Bitcoin (issue #381), L1 footprint, correctness mechanisms, and composition with the shielded pool, sponsor model and BitVM watcher.
 
 ## 5. Ecosystem Evaluations, Operations & Build Verification
