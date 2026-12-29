@@ -681,6 +681,54 @@ class TestGate1Regressions(unittest.TestCase):
             self.assertIn("$(", vals["SIGNET_MAKER_X"])  # literal, not executed
             self.assertFalse(marker.exists())
 
+    def test_handler_setup_calls_super_before_connection(self) -> None:
+        """Fails if setup() reads self.connection before super().setup()."""
+        cfg = sms.MakerBotConfig(socket_timeout_secs=7.5, xmr_claim_dest=STAGENET_STD_ADDR)
+        state = sms.MakerBotState(cfg=cfg)
+        limiter = sms.SlidingWindowRateLimiter(read_limit=30, write_limit=6, window_secs=60)
+        handler_cls = sms.make_handler(state, limiter)
+
+        class _Sock:
+            def __init__(self) -> None:
+                self.timeout: Optional[float] = None
+
+            def settimeout(self, value: float) -> None:
+                self.timeout = value
+
+            def makefile(self, *args: Any, **kwargs: Any) -> Any:
+                import io
+
+                return io.BytesIO()
+
+        handler = handler_cls.__new__(handler_cls)
+        handler.request = _Sock()
+        handler.client_address = ("127.0.0.1", 9)
+        handler.server = None
+        handler.timeout = getattr(handler_cls, "timeout", None)
+        handler.disable_nagle_algorithm = getattr(handler_cls, "disable_nagle_algorithm", False)
+        handler_cls.setup(handler)
+        self.assertIs(handler.connection, handler.request)
+        self.assertEqual(handler.connection.timeout, 7.5)
+
+    def test_parse_args_none_honors_env_file_from_sys_argv(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env_path = Path(td) / "maker.env"
+            env_path.write_text("SIGNET_MAKER_LISTEN_PORT=19991\n", encoding="utf-8")
+            old_argv = sys.argv
+            old_port = os.environ.get("SIGNET_MAKER_LISTEN_PORT")
+            try:
+                os.environ.pop("SIGNET_MAKER_LISTEN_PORT", None)
+                sys.argv = ["signet_maker_service.py", "--env-file", str(env_path)]
+                cfg, check_only = sms.parse_args(None)
+                self.assertFalse(check_only)
+                self.assertEqual(cfg.listen_port, 19991)
+            finally:
+                sys.argv = old_argv
+                if old_port is None:
+                    os.environ.pop("SIGNET_MAKER_LISTEN_PORT", None)
+                else:
+                    os.environ["SIGNET_MAKER_LISTEN_PORT"] = old_port
+
 
 if __name__ == "__main__":
     unittest.main()

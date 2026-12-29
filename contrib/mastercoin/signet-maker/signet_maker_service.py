@@ -777,11 +777,13 @@ def make_handler(
             return ""
 
         def setup(self) -> None:
+            # StreamRequestHandler.setup() assigns self.connection = self.request.
+            # Touching the socket before that raises AttributeError on every request.
+            super().setup()
             try:
                 self.connection.settimeout(state.cfg.socket_timeout_secs)
             except OSError:
                 pass
-            super().setup()
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             # Concise structured stderr logging without credentials or request bodies.
@@ -1200,7 +1202,9 @@ def load_env_file(path: str) -> Dict[str, str]:
 
 
 def parse_args(argv: Optional[List[str]] = None) -> Tuple[MakerBotConfig, bool]:
-    args_list = list(argv) if argv is not None else None
+    # argparse treats argv=None as sys.argv[1:]; --env-file must see the same list
+    # so a CLI invocation actually loads the file before defaults are read.
+    args_list = list(sys.argv[1:] if argv is None else argv)
     if args_list:
         for i, tok in enumerate(args_list):
             env_path = None
