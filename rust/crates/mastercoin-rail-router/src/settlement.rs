@@ -1,4 +1,8 @@
 //! Full-duplex settlement state machine.
+//!
+//! This is an in-memory lifecycle. It does not verify Bitcoin, Mastercoin, or
+//! external-rail settlement, and a `Finalized` intent is not proof that value
+//! moved on chain.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -250,42 +254,6 @@ impl SettlementIntent {
     /// `OutputDelivered -> Finalized`.
     pub fn finalize(&mut self) -> Result<(), RouterError> {
         self.transition(SettlementState::Finalized)
-    }
-
-    /// Reject a caller-built `Finalized` intent that did not come from this
-    /// state machine. `preimage` must open the stored delivery hash.
-    pub fn verify_finalized_path(&self, preimage: &[u8]) -> Result<(), RouterError> {
-        if self.state != SettlementState::Finalized {
-            return Err(RouterError::PolicyRejected {
-                reason: "settlement is not finalized".to_string(),
-            });
-        }
-        if preimage.is_empty()
-            || self.intent_id == [0u8; 32]
-            || self.quote.quote_id == [0u8; 32]
-            || self.expected_proof_hash == [0u8; 32]
-        {
-            return Err(RouterError::ProofMismatch);
-        }
-        if self.input_locked_at.is_none() {
-            return Err(RouterError::PolicyRejected {
-                reason: "finalized settlement is missing the input lock".to_string(),
-            });
-        }
-        if self.quote.quote_id != self.quote.compute_quote_id() {
-            return Err(RouterError::PolicyRejected {
-                reason: "quote_id does not match canonical quote terms".to_string(),
-            });
-        }
-        let intent_id = compute_intent_id(&self.quote, &self.destination, self.direction);
-        if !ct_eq_32(&intent_id, &self.intent_id) {
-            return Err(RouterError::ProofMismatch);
-        }
-        let proof = sha256(preimage);
-        if !ct_eq_32(&proof, &self.expected_proof_hash) {
-            return Err(RouterError::ProofMismatch);
-        }
-        Ok(())
     }
 
     /// Refund the user's input after expiry or a post-lock timeout.

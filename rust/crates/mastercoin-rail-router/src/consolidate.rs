@@ -3,8 +3,8 @@
 //! This module **plans and tracks**. It does not sign, broadcast, wrap, or
 //! custody funds. Callers supply holdings and quotes. A same-rail move is
 //! marked done only on confirmed transfer evidence. A convert leg cannot be
-//! marked done: this crate has no real settlement proof, and a caller-assembled
-//! intent checked against itself is not verification.
+//! marked done: this crate has no real settlement proof. `SettlementIntent` is
+//! an in-memory state machine, not an on-chain verification path.
 //!
 //! Same-rail Mastercoin properties are ordered ahead of the BTC that pays
 //! their fees, matching the Send-All-before-BTC-sweep rule used by wallet
@@ -134,6 +134,9 @@ pub struct ConsolidationQuote {
     pub network: Network,
     /// If non-empty, this quote may only spend that wallet's holding.
     pub source_wallet_id: String,
+    /// Mastercoin property spent by this quote. MSC is property ID 1.
+    /// Must match the holding. `None` is only valid for non-property rails.
+    pub source_property_id: Option<u32>,
     /// Mid / reference output used for slippage. Must be >= quoted output.
     pub reference_output: u128,
 }
@@ -339,6 +342,13 @@ pub struct PlanExecution {
 /// Build a deterministic consolidation plan. Fail closed on security faults.
 pub fn plan_consolidation(req: &PlanRequest<'_>) -> Result<ConsolidationPlan, RouterError> {
     validate_limits(req.limits)?;
+    if let Some(policy) = req.policy {
+        if policy.trustless_only && !req.trustless_only {
+            return Err(RouterError::PolicyRejected {
+                reason: "policy trustless_only requires plan trustless_only".to_string(),
+            });
+        }
+    }
     validate_binding(req.binding, req.trustless_only)?;
     validate_target(req.target, req.binding, req.trustless_only)?;
     if req.holdings.is_empty() {
@@ -362,8 +372,15 @@ pub fn plan_consolidation(req: &PlanRequest<'_>) -> Result<ConsolidationPlan, Ro
         normalized_holdings.push(normalize_holding(holding)?);
     }
     let mut normalized_target = req.target.clone();
+    normalized_target.asset.symbol = canonical_symbol(&normalized_target.asset.symbol);
     normalized_target.property_id =
         canonical_property_id(&normalized_target.asset, normalized_target.property_id)?;
+    validate_destination_network(&normalized_target.destination, normalized_target.network)?;
+
+    let mut normalized_quotes = Vec::with_capacity(req.quotes.len());
+    for quote in req.quotes {
+        normalized_quotes.push(normalize_quote(quote)?);
+    }
 
     let mut seen_holdings = BTreeSet::new();
     for holding in &normalized_holdings {
@@ -378,7 +395,7 @@ pub fn plan_consolidation(req: &PlanRequest<'_>) -> Result<ConsolidationPlan, Ro
 
     let mut seen_quotes = BTreeSet::new();
     let mut seen_nonces = BTreeSet::new();
-    for quote in req.quotes {
+    for quote in &normalized_quotes {
         validate_consolidation_quote(quote, &normalized_target, req.limits, req.trustless_only)?;
         if !seen_quotes.insert(quote.quote.quote_id) {
             return Err(RouterError::ReplayDetected {
@@ -395,7 +412,7 @@ pub fn plan_consolidation(req: &PlanRequest<'_>) -> Result<ConsolidationPlan, Ro
     let norm_req = PlanRequest {
         holdings: &normalized_holdings,
         target: &normalized_target,
-        quotes: req.quotes,
+        quotes: &normalized_quotes,
         limits: req.limits,
         binding: req.binding,
         policy: req.policy,
@@ -799,10 +816,49 @@ fn select_route<'a>(
             preferred_mode: None,
             now_unix: req.limits.now_unix,
         };
-        match policy.evaluate_outbound(&outbound) {
-            RoutingDecision::RequestQuotes { .. } => {}
+        let decision = policy.evaluate_outbound(&outbound);
+        let (max_fee_bps, max_quote_ttl_secs, allowed_modes) = match decision {
+            RoutingDecision::RequestQuotes {
+                max_fee_bps,
+                max_quote_ttl_secs,
+                allowed_modes,
+                ..
+            } => (
+                Some(max_fee_bps),
+                Some(max_quote_ttl_secs),
+                Some(allowed_modes),
+            ),
             RoutingDecision::Reject { .. } => return Ok(None),
             _ => return Ok(None),
+        };
+        return select_route_filtered(
+            holding,
+            req,
+            used_quotes,
+            max_fee_bps,
+            max_quote_ttl_secs,
+            allowed_modes.as_deref(),
+        );
+    }
+
+    select_route_filtered(holding, req, used_quotes, None, None, None)
+}
+
+fn select_route_filtered<'a>(
+    holding: &Holding,
+    req: &'a PlanRequest<'_>,
+    used_quotes: &BTreeSet<[u8; 32]>,
+    max_fee_bps: Option<u32>,
+    max_quote_ttl_secs: Option<u64>,
+    allowed_modes: Option<&[SettlementMode]>,
+) -> Result<Option<&'a ConsolidationQuote>, RouterError> {
+    let mut baseline = 0u128;
+    for quote in req.quotes {
+        if quote_matches_holding(quote, holding, req.target)
+            && quote.quote.input_amount == holding.amount
+            && quote.reference_output > baseline
+        {
+            baseline = quote.reference_output;
         }
     }
 
@@ -824,7 +880,28 @@ fn select_route<'a>(
         {
             continue;
         }
-        if slippage_bps(quote)? > req.limits.max_slippage_bps {
+        if let Some(max_fee) = max_fee_bps {
+            if quote.quote.fee_bps > max_fee {
+                continue;
+            }
+        }
+        if let Some(max_ttl) = max_quote_ttl_secs {
+            let ttl = quote
+                .quote
+                .expires_at
+                .checked_sub(quote.quote.created_at)
+                .ok_or(RouterError::Overflow)?;
+            if ttl > max_ttl {
+                continue;
+            }
+        }
+        if let Some(modes) = allowed_modes {
+            if !modes.contains(&quote.quote.settlement_mode) {
+                continue;
+            }
+        }
+        if slippage_bps(quote, baseline.max(quote.reference_output))? > req.limits.max_slippage_bps
+        {
             continue;
         }
         let _ = quote_net_received(quote)?;
@@ -853,6 +930,9 @@ fn quote_matches_holding(
         return false;
     }
     if quote.request.source_asset != holding.asset || quote.request.target_asset != target.asset {
+        return false;
+    }
+    if quote.source_property_id != holding.property_id {
         return false;
     }
     if quote.request.destination != target.destination {
@@ -911,21 +991,29 @@ fn better_consolidation_quote<'a>(
     })
 }
 
-fn slippage_bps(quote: &ConsolidationQuote) -> Result<u32, RouterError> {
-    if quote.reference_output == 0 {
+/// Slippage in bps of gross quote output against `reference_output`.
+/// Uses ceiling division so a shortfall below one bp still counts.
+/// Callers pass the highest `reference_output` among quotes for the same holding
+/// so one quote cannot lower its own baseline.
+fn slippage_bps(quote: &ConsolidationQuote, reference_output: u128) -> Result<u32, RouterError> {
+    if reference_output == 0 {
         return Err(RouterError::InvalidAmount {
             reason: "reference_output must be > 0".to_string(),
         });
     }
-    if quote.quote.output_amount > quote.reference_output {
+    if quote.quote.output_amount > reference_output {
         return Ok(0);
     }
-    let delta = quote
-        .reference_output
+    let delta = reference_output
         .checked_sub(quote.quote.output_amount)
         .ok_or(RouterError::Overflow)?;
     let scaled = delta.checked_mul(10_000).ok_or(RouterError::Overflow)?;
-    let bps = scaled / quote.reference_output;
+    let whole = scaled / reference_output;
+    let bps = if scaled % reference_output == 0 {
+        whole
+    } else {
+        whole.checked_add(1).ok_or(RouterError::Overflow)?
+    };
     u32::try_from(bps).map_err(|_| RouterError::Overflow)
 }
 
@@ -965,6 +1053,7 @@ fn validate_target(
 ) -> Result<(), RouterError> {
     target.asset.validate(trustless_only)?;
     target.destination.validate(trustless_only)?;
+    validate_destination_network(&target.destination, target.network)?;
     if target.asset.rail != target.rail || target.destination.rail != target.rail {
         return Err(RouterError::PolicyRejected {
             reason: "target rail, asset, and destination must match".to_string(),
@@ -1029,7 +1118,7 @@ fn canonical_property_id(
     asset: &AssetId,
     property_id: Option<u32>,
 ) -> Result<Option<u32>, RouterError> {
-    if asset.symbol == "MSC" {
+    if asset.symbol.eq_ignore_ascii_case("MSC") {
         return match property_id {
             None | Some(MSC_PROPERTY_ID) => Ok(Some(MSC_PROPERTY_ID)),
             Some(_) => Err(RouterError::InvalidAsset {
@@ -1045,10 +1134,83 @@ fn canonical_property_id(
     Ok(property_id)
 }
 
+fn canonical_symbol(symbol: &str) -> String {
+    symbol.to_ascii_uppercase()
+}
+
 fn normalize_holding(holding: &Holding) -> Result<Holding, RouterError> {
     let mut out = holding.clone();
+    out.asset.symbol = canonical_symbol(&out.asset.symbol);
     out.property_id = canonical_property_id(&out.asset, out.property_id)?;
+    if out.rail == Rail::MastercoinShielded
+        && out.asset.symbol != "MSC"
+        && out.property_id.is_none()
+    {
+        return Err(RouterError::InvalidAsset {
+            reason: "Mastercoin property holding requires a property_id".to_string(),
+        });
+    }
     Ok(out)
+}
+
+fn normalize_quote(quote: &ConsolidationQuote) -> Result<ConsolidationQuote, RouterError> {
+    let mut out = quote.clone();
+    out.request.source_asset.symbol = canonical_symbol(&out.request.source_asset.symbol);
+    out.request.target_asset.symbol = canonical_symbol(&out.request.target_asset.symbol);
+    out.source_property_id =
+        canonical_property_id(&out.request.source_asset, out.source_property_id)?;
+    Ok(out)
+}
+
+fn validate_destination_network(addr: &RailAddress, network: Network) -> Result<(), RouterError> {
+    match &addr.rail {
+        Rail::MastercoinShielded => {
+            let expected = match network {
+                Network::Mainnet => mastercoin_wire::unified_addr::UnifiedNetwork::Mainnet,
+                Network::Testnet => mastercoin_wire::unified_addr::UnifiedNetwork::Testnet,
+                Network::Signet => mastercoin_wire::unified_addr::UnifiedNetwork::Signet,
+                Network::Regtest => mastercoin_wire::unified_addr::UnifiedNetwork::Regtest,
+            };
+            mastercoin_wire::unified_addr::decode_unified_address_for(expected, &addr.value)
+                .map(|_| ())
+                .map_err(|_| RouterError::PolicyRejected {
+                    reason: "destination network does not match plan network".to_string(),
+                })
+        }
+        Rail::BitcoinL1 => {
+            let parsed = mastercoin_wire::Address::parse(&addr.value).map_err(|_| {
+                RouterError::PolicyRejected {
+                    reason: "destination network does not match plan network".to_string(),
+                }
+            })?;
+            let ok = matches!(
+                (network, parsed.network),
+                (Network::Mainnet, mastercoin_wire::address::Network::Mainnet)
+                    | (
+                        Network::Testnet | Network::Signet,
+                        mastercoin_wire::address::Network::Testnet
+                    )
+                    | (Network::Regtest, mastercoin_wire::address::Network::Regtest)
+            );
+            if ok {
+                Ok(())
+            } else {
+                Err(RouterError::PolicyRejected {
+                    reason: "destination network does not match plan network".to_string(),
+                })
+            }
+        }
+        Rail::BitcoinLightning | Rail::Monero => {
+            if network == Network::Mainnet {
+                Ok(())
+            } else {
+                Err(RouterError::PolicyRejected {
+                    reason: "lightning and monero destinations are mainnet-only".to_string(),
+                })
+            }
+        }
+        _ => Ok(()),
+    }
 }
 
 fn validate_property_binding(property_id: Option<u32>, asset: &AssetId) -> Result<(), RouterError> {
@@ -1058,7 +1220,7 @@ fn validate_property_binding(property_id: Option<u32>, asset: &AssetId) -> Resul
             reason: "property_id must be >= 1 (1 = MSC)".to_string(),
         }),
         Some(MSC_PROPERTY_ID) => {
-            if asset.symbol != "MSC" {
+            if !asset.symbol.eq_ignore_ascii_case("MSC") {
                 return Err(RouterError::InvalidAsset {
                     reason: "property ID 1 is MSC".to_string(),
                 });
@@ -1139,7 +1301,7 @@ fn validate_consolidation_quote(
         validate_wallet_id(&quote.source_wallet_id)?;
     }
     let _ = quote_target_fee(&quote.quote)?;
-    let _ = slippage_bps(quote)?;
+    let _ = slippage_bps(quote, quote.reference_output)?;
     Ok(())
 }
 
@@ -1482,7 +1644,7 @@ mod tests {
     fn susd_target() -> ConsolidationTarget {
         ConsolidationTarget {
             rail: Rail::MastercoinShielded,
-            network: Network::Regtest,
+            network: Network::Mainnet,
             asset: AssetId::new(Rail::MastercoinShielded, "SUSD", false).unwrap(),
             destination: msc1(),
             owner_id: owner(),
@@ -1519,7 +1681,7 @@ mod tests {
         Holding {
             wallet_id: wallet.to_string(),
             rail: rail.clone(),
-            network: Network::Regtest,
+            network: Network::Mainnet,
             asset: AssetId::new(rail, symbol, false).unwrap(),
             amount,
             access: HoldingAccess::Spendable,
@@ -1572,8 +1734,13 @@ mod tests {
         ConsolidationQuote {
             request: req,
             quote: q,
-            network: Network::Regtest,
+            network: Network::Mainnet,
             source_wallet_id: wallet.to_string(),
+            source_property_id: if source_sym.eq_ignore_ascii_case("MSC") {
+                Some(MSC_PROPERTY_ID)
+            } else {
+                None
+            },
             reference_output: output,
         }
     }
@@ -1661,7 +1828,7 @@ mod tests {
     #[test]
     fn rejects_cross_network_duplicate_unbound_dest_and_expired_quote() {
         let mut h = holding("wallet-btc", Rail::BitcoinL1, "BTC", 100_000, None);
-        h.network = Network::Mainnet;
+        h.network = Network::Signet;
         let quotes = vec![quote_for(
             Rail::BitcoinL1,
             "BTC",

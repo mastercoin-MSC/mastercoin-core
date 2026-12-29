@@ -4,9 +4,9 @@
 use mastercoin_rail_router::{
     plan_consolidation, required_bond, AssetId, ConsolidationLimits, ConsolidationQuote,
     ConsolidationTarget, DestinationBinding, Holding, HoldingAccess, IntentDirection, LegAction,
-    LegEvidence, LegExecState, Network, PlanExecution, PlanRequest, QuoteRequest, Rail,
-    RailAddress, SettlementIntent, SettlementMode, SettlementOpen, SkipReason, SolverQuote,
-    MSC_PROPERTY_ID,
+    LegEvidence, LegExecState, Network, PlanExecution, PlanRequest, PolicyEngine, PolicyRule,
+    QuoteRequest, Rail, RailAddress, ReceivePolicy, SettlementIntent, SettlementMode,
+    SettlementOpen, SkipReason, SolverQuote, MSC_PROPERTY_ID,
 };
 
 fn owner() -> [u8; 32] {
@@ -40,7 +40,7 @@ fn xmr_addr() -> RailAddress {
 fn susd_target() -> ConsolidationTarget {
     ConsolidationTarget {
         rail: Rail::MastercoinShielded,
-        network: Network::Regtest,
+        network: Network::Mainnet,
         asset: AssetId::new(Rail::MastercoinShielded, "SUSD", false).unwrap(),
         destination: msc1(),
         owner_id: owner(),
@@ -52,7 +52,7 @@ fn susd_target() -> ConsolidationTarget {
 fn xmr_target() -> ConsolidationTarget {
     ConsolidationTarget {
         rail: Rail::Monero,
-        network: Network::Regtest,
+        network: Network::Mainnet,
         asset: AssetId::new(Rail::Monero, "XMR", true).unwrap(),
         destination: xmr_addr(),
         owner_id: owner(),
@@ -89,7 +89,7 @@ fn holding(
     Holding {
         wallet_id: wallet.into(),
         rail: rail.clone(),
-        network: Network::Regtest,
+        network: Network::Mainnet,
         asset: AssetId::new(rail, symbol, false).unwrap(),
         amount,
         access: HoldingAccess::Spendable,
@@ -163,8 +163,13 @@ fn quote_from(spec: QuoteSpec<'_>) -> ConsolidationQuote {
     ConsolidationQuote {
         request: req,
         quote: q,
-        network: Network::Regtest,
+        network: Network::Mainnet,
         source_wallet_id: spec.wallet.into(),
+        source_property_id: if spec.source_sym.eq_ignore_ascii_case("MSC") {
+            Some(mastercoin_rail_router::MSC_PROPERTY_ID)
+        } else {
+            None
+        },
         reference_output: spec.output,
     }
 }
@@ -412,7 +417,7 @@ fn adversarial_slippage_fee_cap_overflow_and_wrapped_asset() {
     let wrapped = Holding {
         wallet_id: "w-wrap".into(),
         rail: Rail::Monero,
-        network: Network::Regtest,
+        network: Network::Mainnet,
         asset: AssetId {
             rail: Rail::Monero,
             symbol: "wXMR".into(),
@@ -941,4 +946,160 @@ fn high_fee_gross_quote_cannot_mask_viable_quote() {
         }
         other => panic!("viable quote was masked: {other:?}"),
     }
+}
+
+#[test]
+fn mainnet_plan_rejects_regtest_destination() {
+    let mut pk = [0u8; 32];
+    pk[0] = 9;
+    let regtest = RailAddress::parse(
+        Rail::MastercoinShielded,
+        mastercoin_wire::unified_addr::encode_unified_address(
+            mastercoin_wire::unified_addr::UnifiedNetwork::Regtest,
+            &mastercoin_wire::unified_addr::UnifiedReceiver::ShieldedStarkV0 { pk_hash: pk },
+        )
+        .unwrap(),
+        false,
+    )
+    .unwrap();
+    assert!(regtest.value.starts_with("rmsc1"));
+    let mut target = susd_target();
+    target.destination = regtest.clone();
+    let binding = DestinationBinding {
+        owner_id: owner(),
+        addresses: vec![regtest],
+    };
+    let holdings = [holding(
+        "w-msc",
+        Rail::MastercoinShielded,
+        "SUSD",
+        5_000,
+        Some(9001),
+    )];
+    let err = plan_consolidation(&PlanRequest {
+        holdings: &holdings,
+        target: &target,
+        quotes: &[],
+        limits: &limits(),
+        binding: &binding,
+        policy: None,
+        trustless_only: false,
+    });
+    assert!(err.is_err());
+}
+
+#[test]
+fn policy_limits_reject_disallowed_mode_fee_and_ttl() {
+    let holdings = [holding("w-btc", Rail::BitcoinL1, "BTC", 250_000, None)];
+    let mut quote = quote_to_susd(Rail::BitcoinL1, "BTC", 250_000, 90_000, 61, "w-btc");
+    quote.request.max_fee_bps = 1_000;
+    quote.request.max_quote_ttl_secs = 7_200;
+    quote.request.allowed_modes = vec![SettlementMode::BondedSolverRfq];
+    quote.request.request_id = quote.request.compute_request_id();
+    quote.quote.request_id = quote.request.request_id;
+    quote.quote.fee_bps = 500;
+    quote.quote.expires_at = quote.quote.created_at + 3_600;
+    quote.quote.quote_id = quote.quote.compute_quote_id();
+    let policy = PolicyEngine::new(
+        false,
+        vec![PolicyRule {
+            rail: Rail::BitcoinL1,
+            receive: ReceivePolicy::OnDemand,
+            min_amount: 1,
+            max_amount: 1_000_000_000,
+            max_fee_bps: 10,
+            max_quote_ttl_secs: 30,
+            allowed_modes: vec![SettlementMode::DirectAtomic],
+        }],
+    )
+    .unwrap();
+    let planned = plan_consolidation(&PlanRequest {
+        holdings: &holdings,
+        target: &susd_target(),
+        quotes: &[quote],
+        limits: &limits(),
+        binding: &binding(),
+        policy: Some(&policy),
+        trustless_only: false,
+    })
+    .unwrap();
+    assert!(matches!(planned.legs[0].action, LegAction::Skip { .. }));
+
+    let strict = PolicyEngine::new(
+        true,
+        vec![PolicyRule {
+            rail: Rail::BitcoinL1,
+            receive: ReceivePolicy::OnDemand,
+            min_amount: 1,
+            max_amount: 1_000_000_000,
+            max_fee_bps: 10,
+            max_quote_ttl_secs: 30,
+            allowed_modes: vec![SettlementMode::DirectAtomic],
+        }],
+    )
+    .unwrap();
+    assert!(plan_consolidation(&PlanRequest {
+        holdings: &holdings,
+        target: &susd_target(),
+        quotes: &[],
+        limits: &limits(),
+        binding: &binding(),
+        policy: Some(&strict),
+        trustless_only: false,
+    })
+    .is_err());
+}
+
+#[test]
+fn lowercase_symbols_do_not_bypass_duplicates_msc_id_or_btc_order() {
+    let upper = holding("w-same", Rail::BitcoinL1, "BTC", 50_000, None);
+    let lower = holding("w-same", Rail::BitcoinL1, "btc", 50_000, None);
+    assert!(plan_susd(&[upper, lower], &[]).is_err());
+
+    let bad_msc = holding("w-msc", Rail::MastercoinShielded, "msc", 1_000, Some(999));
+    assert!(plan_susd(&[bad_msc], &[]).is_err());
+
+    let holdings = [
+        holding("z-xmr", Rail::Monero, "XMR", 1_000, None),
+        holding("w-btc", Rail::BitcoinL1, "btc", 50_000, None),
+        holding("w-msc", Rail::MastercoinShielded, "MSC", 1_000, Some(1)),
+    ];
+    let planned = plan_susd(&holdings, &[]).unwrap();
+    let btc = planned
+        .legs
+        .iter()
+        .position(|leg| leg.asset.symbol == "BTC")
+        .unwrap();
+    let xmr = planned
+        .legs
+        .iter()
+        .position(|leg| leg.asset.symbol == "XMR")
+        .unwrap();
+    let msc = planned
+        .legs
+        .iter()
+        .position(|leg| leg.asset.symbol == "MSC")
+        .unwrap();
+    assert!(msc < btc);
+    assert!(xmr < btc);
+}
+
+#[test]
+fn slippage_ceiling_rejects_shortfall_inside_the_cap() {
+    let holdings = [holding("w-btc", Rail::BitcoinL1, "BTC", 250_000, None)];
+    let mut quote = quote_to_susd(Rail::BitcoinL1, "BTC", 250_000, 98_991, 71, "w-btc");
+    quote.reference_output = 100_000;
+    let mut lim = limits();
+    lim.max_slippage_bps = 100;
+    let planned = plan_consolidation(&PlanRequest {
+        holdings: &holdings,
+        target: &susd_target(),
+        quotes: &[quote],
+        limits: &lim,
+        binding: &binding(),
+        policy: None,
+        trustless_only: false,
+    })
+    .unwrap();
+    assert!(matches!(planned.legs[0].action, LegAction::Skip { .. }));
 }
