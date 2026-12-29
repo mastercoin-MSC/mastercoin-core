@@ -306,6 +306,9 @@
       <label>UTXO value in sats
         <input type="text" id="roll-sats" inputmode="numeric" autocomplete="off" spellcheck="false" />
       </label>
+      <label>Previous transaction hex (required for 1... sources)
+        <textarea id="roll-prev-tx" rows="3" autocomplete="off" spellcheck="false" class="mono"></textarea>
+      </label>
       <label>MSC balance in base units, 100000000 = 1 MSC
         <input type="text" id="roll-msc" value="0" inputmode="numeric" autocomplete="off" spellcheck="false" />
       </label>
@@ -323,6 +326,9 @@
       </label>
       <label>Second UTXO value in sats
         <input type="text" id="roll-sats-2" inputmode="numeric" autocomplete="off" spellcheck="false" />
+      </label>
+      <label>Second previous transaction hex
+        <textarea id="roll-prev-tx-2" rows="3" autocomplete="off" spellcheck="false" class="mono"></textarea>
       </label>
       <label>P2SH redeem script hex
         <input type="text" id="roll-redeem" autocomplete="off" spellcheck="false" class="mono" />

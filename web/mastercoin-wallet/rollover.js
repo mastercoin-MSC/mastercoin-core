@@ -169,6 +169,8 @@ function collectUtxos() {
       sats: parseWhole("roll-sats", "the Bitcoin amount"),
     },
   ];
+  const prev = field("roll-prev-tx");
+  if (prev) utxos[0].prev_tx_hex = prev;
   if (redeem) utxos[0].redeem_script_hex = redeem;
   const txid2 = field("roll-txid-2");
   if (txid2) {
@@ -177,6 +179,8 @@ function collectUtxos() {
       vout: parseWhole("roll-vout-2", "the second output number", { allowZero: true }),
       sats: parseWhole("roll-sats-2", "the second Bitcoin amount"),
     };
+    const prev2 = field("roll-prev-tx-2");
+    if (prev2) second.prev_tx_hex = prev2;
     if (redeem) second.redeem_script_hex = redeem;
     utxos.push(second);
   }
@@ -186,13 +190,16 @@ function collectUtxos() {
 function collectProperties() {
   const properties = [];
   const msc = parseWhole("roll-msc", "the MSC balance in base units", { allowZero: true });
-  if (msc > 0) properties.push({ property_id: 1, balance: msc });
+  if (msc > 0) properties.push({ property_id: 1, balance: msc, ecosystem: 1 });
   const otherId = field("roll-other-id");
   const otherBal = field("roll-other-balance");
   if (otherId || otherBal) {
+    const property_id = parseWhole("roll-other-id", "the other property ID");
+    const ecosystem = property_id === 2 || property_id >= 0x80000003 ? 2 : 1;
     properties.push({
-      property_id: parseWhole("roll-other-id", "the other property ID"),
+      property_id,
       balance: parseWhole("roll-other-balance", "the other property balance in base units"),
+      ecosystem,
     });
   }
   return properties;
@@ -272,6 +279,8 @@ export function clearRolloverState() {
     "roll-vout-2",
     "roll-sats-2",
     "roll-redeem",
+    "roll-prev-tx",
+    "roll-prev-tx-2",
     "roll-l1-dest",
     "roll-psbt",
   ]) {

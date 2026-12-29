@@ -11,10 +11,11 @@ use std::sync::atomic::{compiler_fence, Ordering};
 use mastercoin_wire::dust::{
     get_dust_threshold, omni_dust_threshold, DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
 };
+use mastercoin_wire::hash::hash160;
 use mastercoin_wire::hex;
 use mastercoin_wire::script::omni_class_c_script;
 use mastercoin_wire::tx::{OutPoint, Transaction, TxIn, TxOut, DEFAULT_SEQUENCE, MAX_MONEY_SATS};
-use mastercoin_wire::unified_addr::UnifiedAddress;
+use mastercoin_wire::unified_addr::{UnifiedAddress, UnifiedNetwork};
 use mastercoin_wire::vsize::{estimate_vsize, fee_sats, output_size_for_script};
 use mastercoin_wire::wallet_import::inspect_wallet_import;
 use mastercoin_wire::{Address, AddressKind, Network, OmniPayload};
@@ -51,7 +52,46 @@ const SECRET_FIELD_MARKERS: &[&str] = &[
     "bip39",
     "dumpwallet",
     "hdseed",
+    "priv",
+    "phrase",
+    "words",
 ];
+
+const EXPOSURE_JSON_KEYS: &[&str] = &[
+    "address",
+    "watch_only_xpub",
+    "xpub",
+    "spent_from",
+    "first_reveal_txid",
+    "utxos",
+    "properties",
+];
+const PLAN_JSON_KEYS: &[&str] = &[
+    "address",
+    "watch_only_xpub",
+    "xpub",
+    "spent_from",
+    "first_reveal_txid",
+    "utxos",
+    "properties",
+    "l1_destination",
+    "destination",
+    "shield_destination",
+    "fee_rate_sat_vb",
+    "order",
+    "confirmed_change",
+    "confirmed_changes",
+    "anchor_record",
+];
+const UTXO_JSON_KEYS: &[&str] = &[
+    "txid",
+    "vout",
+    "sats",
+    "script_hex",
+    "redeem_script_hex",
+    "prev_tx_hex",
+];
+const PROPERTY_JSON_KEYS: &[&str] = &["property_id", "balance", "ecosystem", "frozen"];
 
 /// Volatile-zero a secret buffer and keep the wipe from being optimized away.
 pub fn wipe_secret_bytes(buf: &mut [u8]) {
@@ -71,6 +111,8 @@ pub struct RolloverUtxo {
     pub script_hex: Option<String>,
     /// Required to sign a genuine P2SH (non-nested) source input.
     pub redeem_script_hex: Option<String>,
+    /// Full previous transaction hex. Required for non-witness P2PKH inputs.
+    pub prev_tx_hex: Option<String>,
 }
 
 /// One Mastercoin property balance on the source address.
@@ -181,7 +223,36 @@ fn json_escape(s: &str) -> String {
 
 fn is_secret_field(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    SECRET_FIELD_MARKERS.iter().any(|m| n.contains(m))
+    n == "sk" || SECRET_FIELD_MARKERS.iter().any(|m| n.contains(m))
+}
+
+fn reject_unknown_keys(obj: &[(String, Json)], allowed: &[&str], label: &str) -> Result<(), String> {
+    for (k, _) in obj {
+        if !allowed.iter().any(|a| a == k) {
+            return Err(format!("unknown {label} field '{k}'"));
+        }
+    }
+    Ok(())
+}
+
+fn ecosystem_for_property_id(property_id: u32) -> Result<u8, String> {
+    if property_id == 1 || (3..=0x7fff_ffff).contains(&property_id) {
+        Ok(1)
+    } else if property_id == 2 || property_id >= 0x8000_0003 {
+        Ok(2)
+    } else {
+        Err(format!(
+            "property_id {property_id} is not a valid main or test ecosystem id"
+        ))
+    }
+}
+
+fn is_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_nested_p2wpkh_redeem(redeem: &[u8]) -> bool {
+    redeem.len() == 22 && redeem[0] == 0x00 && redeem[1] == 0x14
 }
 
 fn network_name(n: Network) -> &'static str {
@@ -212,6 +283,35 @@ fn spending_kind_for(addr: &Address) -> Result<SpendingKind, String> {
             "P2WSH sources are not supported by this rollover planner slice".to_string(),
         ),
     }
+}
+
+fn spending_kind_for_source(addr: &Address, utxos: &[RolloverUtxo]) -> Result<SpendingKind, String> {
+    if !matches!(addr.kind, AddressKind::P2sh(_)) {
+        return spending_kind_for(addr);
+    }
+    let AddressKind::P2sh(expected) = addr.kind else {
+        unreachable!();
+    };
+    if utxos.is_empty() {
+        return Err("P2SH source requires at least one UTXO with redeem_script_hex".to_string());
+    }
+    for u in utxos {
+        let redeem = u.redeem_script_hex.as_ref().ok_or_else(|| {
+            "P2SH source UTXO is missing redeem_script_hex; unsigned PSBT would not be signable"
+                .to_string()
+        })?;
+        let redeem_bytes = hex::decode(redeem).map_err(|e| format!("bad redeem_script_hex: {e}"))?;
+        if hash160(&redeem_bytes) != expected {
+            return Err("redeem_script_hex does not hash to the P2SH source address".to_string());
+        }
+        if !is_nested_p2wpkh_redeem(&redeem_bytes) {
+            return Err(
+                "unsupported P2SH redeem script; only nested P2WPKH redeem scripts are supported"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(SpendingKind::P2shP2wpkh)
 }
 
 fn is_exodus(addr: &Address) -> bool {
@@ -290,6 +390,13 @@ fn validate_property(p: &RolloverProperty) -> Result<(), String> {
             p.ecosystem
         ));
     }
+    let expected = ecosystem_for_property_id(p.property_id)?;
+    if p.ecosystem != expected {
+        return Err(format!(
+            "property_id {} belongs to ecosystem {}, not {}",
+            p.property_id, expected, p.ecosystem
+        ));
+    }
     Ok(())
 }
 
@@ -316,7 +423,7 @@ fn confirmed_change_chain(req: &RolloverPlanRequest) -> Result<Vec<RolloverUtxo>
             chain.push(one.clone());
         }
     } else if let Some(ref one) = req.confirmed_change {
-        if outpoint_key(one) != outpoint_key(&chain[0]) {
+        if one != &chain[0] {
             return Err(
                 "confirmed_change must match confirmed_changes[0] when both are supplied"
                     .to_string(),
@@ -325,6 +432,7 @@ fn confirmed_change_chain(req: &RolloverPlanRequest) -> Result<Vec<RolloverUtxo>
     }
     let mut seen = BTreeSet::new();
     for u in &chain {
+        validate_utxo_shape(u)?;
         if !seen.insert(outpoint_key(u)) {
             return Err(format!(
                 "duplicate confirmed change outpoint {}:{} would be double-spent",
@@ -333,6 +441,57 @@ fn confirmed_change_chain(req: &RolloverPlanRequest) -> Result<Vec<RolloverUtxo>
         }
     }
     Ok(chain)
+}
+
+fn validate_utxo_shape(u: &RolloverUtxo) -> Result<(), String> {
+    if u.sats == 0 || u.sats > MAX_MONEY_SATS {
+        return Err(format!("UTXO {}:{} has invalid sats {}", u.txid, u.vout, u.sats));
+    }
+    if !is_hex64(&u.txid) {
+        return Err(format!("UTXO txid '{}' must be 64 hex chars", u.txid));
+    }
+    Ok(())
+}
+
+fn validate_utxo_against_source(
+    u: &RolloverUtxo,
+    source: &Address,
+    kind: SpendingKind,
+    require_prev_tx: bool,
+) -> Result<(), String> {
+    validate_utxo_shape(u)?;
+    let expected_spk = source.script_pubkey();
+    if let Some(ref h) = u.script_hex {
+        let spk = hex::decode(h).map_err(|e| format!("bad script_hex: {e}"))?;
+        if spk != expected_spk {
+            return Err("script_hex does not match the source address".to_string());
+        }
+    }
+    if matches!(source.kind, AddressKind::P2sh(_)) {
+        let _ = spending_kind_for_source(source, std::slice::from_ref(u))?;
+    } else if u.redeem_script_hex.as_ref().is_some_and(|s| !s.is_empty()) {
+        return Err("redeem_script_hex is only valid for a P2SH source".to_string());
+    }
+    if require_prev_tx && matches!(kind, SpendingKind::P2pkh) {
+        let prev_hex = u.prev_tx_hex.as_ref().ok_or_else(|| {
+            "P2PKH source UTXO is missing prev_tx_hex; non-witness PSBTs need the previous transaction"
+                .to_string()
+        })?;
+        let prev_bytes = hex::decode(prev_hex).map_err(|e| format!("bad prev_tx_hex: {e}"))?;
+        let prev = Transaction::deserialize(&prev_bytes)
+            .map_err(|e| format!("bad prev_tx_hex: {e}"))?;
+        if prev.txid_hex() != u.txid.to_ascii_lowercase() {
+            return Err("prev_tx_hex txid does not match the UTXO txid".to_string());
+        }
+        let out = prev
+            .outputs
+            .get(u.vout as usize)
+            .ok_or_else(|| "prev_tx_hex has no output at the UTXO vout".to_string())?;
+        if out.value != u.sats || out.script_pubkey != expected_spk {
+            return Err("prev_tx_hex output does not match the UTXO value and source script".to_string());
+        }
+    }
+    Ok(())
 }
 
 /// Classify a source address and its supplied UTXO / property set.
@@ -352,6 +511,11 @@ pub fn assess_address_exposure(req: &ExposureRequest) -> Result<ExposureReport, 
     }
     let kind = script_kind_name(&addr.kind);
     let posture = classify_address_quantum_posture(&addr);
+    if let Some(ref txid) = req.first_reveal_txid {
+        if !is_hex64(txid) {
+            return Err("first_reveal_txid must be 64 hex chars".to_string());
+        }
+    }
     let revealed = req.spent_from || req.first_reveal_txid.is_some();
     let hashed = matches!(
         posture,
@@ -366,11 +530,12 @@ pub fn assess_address_exposure(req: &ExposureRequest) -> Result<ExposureReport, 
     let mut dust_utxo = false;
     let mut seen = BTreeSet::new();
     for u in &req.utxos {
-        if u.sats == 0 || u.sats > MAX_MONEY_SATS {
-            return Err(format!("UTXO {}:{} has invalid sats {}", u.txid, u.vout, u.sats));
-        }
-        if u.txid.len() != 64 || !u.txid.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(format!("UTXO txid '{}' must be 64 hex chars", u.txid));
+        validate_utxo_shape(u)?;
+        if let Some(ref h) = u.script_hex {
+            let spk = hex::decode(h).map_err(|e| format!("bad script_hex: {e}"))?;
+            if spk != addr.script_pubkey() {
+                return Err("script_hex does not match the source address".to_string());
+            }
         }
         let key = format!("{}:{}", u.txid.to_ascii_lowercase(), u.vout);
         if !seen.insert(key) {
@@ -501,10 +666,20 @@ fn unsigned_psbt(tx: &Transaction, utxos: &[RolloverUtxo], source: &Address) -> 
     write_psbt_kv(&mut psbt, &[0x00], &unsigned);
     psbt.push(0x00);
     for u in utxos {
+        let kind = spending_kind_for_source(source, std::slice::from_ref(u))?;
+        validate_utxo_against_source(u, source, kind, true)?;
+        if matches!(kind, SpendingKind::P2pkh) {
+            let prev_hex = u.prev_tx_hex.as_ref().expect("prev_tx_hex checked");
+            let prev_bytes = hex::decode(prev_hex).map_err(|e| format!("bad prev_tx_hex: {e}"))?;
+            write_psbt_kv(&mut psbt, &[0x00], &prev_bytes);
+        }
         let spk = match &u.script_hex {
             Some(h) => hex::decode(h).map_err(|e| format!("bad script_hex: {e}"))?,
             None => default_spk.clone(),
         };
+        if spk != default_spk {
+            return Err("script_hex does not match the source address".to_string());
+        }
         let mut witness_utxo = Vec::with_capacity(8 + 5 + spk.len());
         witness_utxo.extend_from_slice(&u.sats.to_le_bytes());
         write_compact_size(&mut witness_utxo, spk.len());
@@ -515,13 +690,6 @@ fn unsigned_psbt(tx: &Transaction, utxos: &[RolloverUtxo], source: &Address) -> 
                 "P2SH source UTXO is missing redeem_script_hex; unsigned PSBT would not be signable"
                     .to_string()
             })?;
-            let redeem_bytes =
-                hex::decode(redeem).map_err(|e| format!("bad redeem_script_hex: {e}"))?;
-            if redeem_bytes.is_empty() {
-                return Err("redeem_script_hex must not be empty".to_string());
-            }
-            write_psbt_kv(&mut psbt, &[0x04], &redeem_bytes);
-        } else if let Some(ref redeem) = u.redeem_script_hex {
             let redeem_bytes =
                 hex::decode(redeem).map_err(|e| format!("bad redeem_script_hex: {e}"))?;
             write_psbt_kv(&mut psbt, &[0x04], &redeem_bytes);
@@ -576,8 +744,9 @@ fn estimate_btc_sweep_fee(
     source: &Address,
     dest: &Address,
     fee_rate: u64,
+    kind: SpendingKind,
 ) -> Result<(u64, usize, u64), String> {
-    let kind = spending_kind_for(source)?;
+    let _ = source;
     let dest_spk = dest.script_pubkey();
     let dest_dust = get_dust_threshold(&dest_spk, DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB);
     let vsize = estimate_vsize(
@@ -593,11 +762,12 @@ fn build_btc_sweep_tx(
     dest: &Address,
     inputs_utxo: &[RolloverUtxo],
     fee_rate: u64,
+    kind: SpendingKind,
 ) -> Result<(Transaction, u64, usize, u64), String> {
     if inputs_utxo.is_empty() {
         return Err("BTC sweep requires at least one input".to_string());
     }
-    let kind = spending_kind_for(source)?;
+    let _ = source;
     let dest_spk = dest.script_pubkey();
     let dest_dust = get_dust_threshold(&dest_spk, DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB);
     let mut total = 0u64;
@@ -662,9 +832,7 @@ fn resolve_destinations(
     if dest.script_pubkey() == source.script_pubkey() {
         return Err("destination must not equal the source address".to_string());
     }
-    if dest.network != source.network
-        && !((dest.network == Network::Mainnet) == (source.network == Network::Mainnet))
-    {
+    if dest.network != source.network {
         return Err("destination network does not match source".to_string());
     }
     if is_exodus(&dest) {
@@ -683,12 +851,44 @@ fn resolve_destinations(
     if let Some(s) = shield_destination {
         let t = s.trim();
         if !t.is_empty() {
-            UnifiedAddress::decode(t)
+            let decoded = UnifiedAddress::decode(t)
                 .map_err(|e| format!("invalid shield_destination msc1 address: {e}"))?;
+            let shield_ok = match (source.network, decoded.network) {
+                (Network::Mainnet, UnifiedNetwork::Mainnet) => true,
+                (Network::Regtest, UnifiedNetwork::Regtest) => true,
+                (Network::Testnet, UnifiedNetwork::Testnet | UnifiedNetwork::Signet) => true,
+                _ => false,
+            };
+            if !shield_ok {
+                return Err("shield_destination network does not match source".to_string());
+            }
             shield = Some(t.to_string());
         }
     }
     Ok((dest, shield))
+}
+
+fn estimate_send_all_cost(
+    source: &Address,
+    dest: &Address,
+    fee_rate: u64,
+    kind: SpendingKind,
+) -> Result<u64, String> {
+    let payload = OmniPayload::SendAll { ecosystem: 1 }.encode();
+    let opreturn = omni_class_c_script(&payload, true).map_err(|e| e.to_string())?;
+    let vsize = estimate_vsize(
+        &[kind.to_vsize_input_type()],
+        &[
+            output_size_for_script(opreturn.len()),
+            output_size_for_script(source.script_pubkey().len()),
+            output_size_for_script(dest.script_pubkey().len()),
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    let fee = fee_sats(vsize, fee_rate);
+    let ref_dust = omni_dust_threshold(&dest.script_pubkey(), DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB);
+    fee.checked_add(ref_dust)
+        .ok_or_else(|| "send all cost overflow".to_string())
 }
 
 /// Build the deterministic unsigned rollover plan.
@@ -740,11 +940,43 @@ pub fn build_rollover_plan(req: &RolloverPlanRequest) -> Result<RolloverPlan, St
         }
     }
 
-    let kind = spending_kind_for(&source)?;
-    let (sweep_fee_est, _, dest_dust) = estimate_btc_sweep_fee(&source, &dest, req.fee_rate_sat_vb)?;
-    let reserve = sweep_fee_est
+    let kind = if has_tokens || !req.inspect.utxos.is_empty() {
+        if matches!(source.kind, AddressKind::P2sh(_)) {
+            spending_kind_for_source(&source, &req.inspect.utxos)?
+        } else {
+            spending_kind_for(&source)?
+        }
+    } else {
+        spending_kind_for(&source)?
+    };
+    for u in &req.inspect.utxos {
+        validate_utxo_against_source(u, &source, kind, true)?;
+    }
+    for u in &change_chain {
+        validate_utxo_against_source(u, &source, kind, true)?;
+    }
+    let needed_changes = if ecosystems.is_empty() {
+        0
+    } else {
+        ecosystems.len()
+    };
+    if change_chain.len() > needed_changes {
+        return Err(format!(
+            "too many confirmed_changes entries: need at most {needed_changes}"
+        ));
+    }
+    let (sweep_fee_est, _, dest_dust) =
+        estimate_btc_sweep_fee(&source, &dest, req.fee_rate_sat_vb, kind)?;
+    let sweep_reserve = sweep_fee_est
         .checked_add(dest_dust)
         .ok_or_else(|| "reserve overflow".to_string())?;
+    let mut reserve = sweep_reserve;
+    if ecosystems.len() > 1 {
+        let extra = estimate_send_all_cost(&source, &dest, req.fee_rate_sat_vb, kind)?;
+        reserve = reserve
+            .checked_add(extra)
+            .ok_or_else(|| "reserve overflow".to_string())?;
+    }
 
     let mut steps = Vec::new();
     let mut order = Vec::new();
@@ -819,7 +1051,7 @@ pub fn build_rollover_plan(req: &RolloverPlanRequest) -> Result<RolloverPlan, St
                     min_relay_fee_sat_kvb: DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
                     reference_amount_sats: None,
                 })?;
-                if built_n.change_sats < reserve {
+                if built_n.change_sats < sweep_reserve {
                     return Err(format!(
                         "insufficient BTC for fees after ecosystem {eco} Send All (dust-stranding refused)"
                     ));
@@ -859,6 +1091,7 @@ pub fn build_rollover_plan(req: &RolloverPlanRequest) -> Result<RolloverPlan, St
                     &dest,
                     std::slice::from_ref(change),
                     req.fee_rate_sat_vb,
+                    kind,
                 )?;
                 let psbt = unsigned_psbt(&tx, std::slice::from_ref(change), &source)?;
                 steps.push(PlannedTx {
@@ -901,7 +1134,7 @@ pub fn build_rollover_plan(req: &RolloverPlanRequest) -> Result<RolloverPlan, St
     } else {
         order.push("btc_sweep".to_string());
         let (tx, fee, vsize, _send) =
-            build_btc_sweep_tx(&source, &dest, &req.inspect.utxos, req.fee_rate_sat_vb)?;
+            build_btc_sweep_tx(&source, &dest, &req.inspect.utxos, req.fee_rate_sat_vb, kind)?;
         let psbt = unsigned_psbt(&tx, &req.inspect.utxos, &source)?;
         steps.push(PlannedTx {
             step: 1,
@@ -1293,6 +1526,7 @@ fn as_bool(v: &Json, label: &str) -> Result<bool, String> {
 
 fn parse_utxo(v: &Json) -> Result<RolloverUtxo, String> {
     let o = as_obj(v, "utxo")?;
+    reject_unknown_keys(o, UTXO_JSON_KEYS, "utxo")?;
     let txid = as_str(
         obj_get(o, "txid").ok_or("utxo missing txid")?,
         "txid",
@@ -1311,17 +1545,23 @@ fn parse_utxo(v: &Json) -> Result<RolloverUtxo, String> {
         Some(Json::Null) | None => None,
         Some(v) => Some(as_str(v, "redeem_script_hex")?.to_string()),
     };
+    let prev_tx_hex = match obj_get(o, "prev_tx_hex") {
+        Some(Json::Null) | None => None,
+        Some(v) => Some(as_str(v, "prev_tx_hex")?.to_string()),
+    };
     Ok(RolloverUtxo {
         txid,
         vout: vout as u32,
         sats,
         script_hex,
         redeem_script_hex,
+        prev_tx_hex,
     })
 }
 
 fn parse_property(v: &Json) -> Result<RolloverProperty, String> {
     let o = as_obj(v, "property")?;
+    reject_unknown_keys(o, PROPERTY_JSON_KEYS, "property")?;
     let property_id = as_u64(
         obj_get(o, "property_id").ok_or("property missing property_id")?,
         "property_id",
@@ -1333,8 +1573,9 @@ fn parse_property(v: &Json) -> Result<RolloverProperty, String> {
         obj_get(o, "balance").ok_or("property missing balance")?,
         "balance",
     )?;
+    let derived = ecosystem_for_property_id(property_id as u32)?;
     let ecosystem = match obj_get(o, "ecosystem") {
-        None | Some(Json::Null) => 1u8,
+        None | Some(Json::Null) => derived,
         Some(v) => {
             let e = as_u64(v, "ecosystem")?;
             if e != 1 && e != 2 {
@@ -1402,7 +1643,9 @@ fn parse_exposure_obj(o: &[(String, Json)]) -> Result<ExposureRequest, String> {
 /// JSON ABI for WASM / CLI hosts.
 pub fn assess_address_exposure_json(input: &str) -> Result<String, String> {
     let v = parse_json(input)?;
-    let req = parse_exposure_obj(as_obj(&v, "inspect request")?)?;
+    let o = as_obj(&v, "inspect request")?;
+    reject_unknown_keys(o, EXPOSURE_JSON_KEYS, "inspect")?;
+    let req = parse_exposure_obj(o)?;
     Ok(assess_address_exposure(&req)?.to_json())
 }
 
@@ -1410,6 +1653,7 @@ pub fn assess_address_exposure_json(input: &str) -> Result<String, String> {
 pub fn build_rollover_plan_json(input: &str) -> Result<String, String> {
     let v = parse_json(input)?;
     let o = as_obj(&v, "plan request")?;
+    reject_unknown_keys(o, PLAN_JSON_KEYS, "plan")?;
     let inspect = parse_exposure_obj(o)?;
     let l1_destination = as_str(
         obj_get(o, "l1_destination")
@@ -1486,13 +1730,37 @@ mod tests {
         .encode()
     }
 
-    fn utxo(n: u8, sats: u64) -> RolloverUtxo {
+    fn prev_tx_paying(addr: &str, sats: u64, tag: u8) -> (String, String) {
+        let source = Address::parse(addr).unwrap();
+        let tx = Transaction {
+            version: 1,
+            inputs: vec![TxIn {
+                previous_output: OutPoint {
+                    txid: [tag; 32],
+                    vout: 0xffff_ffff,
+                },
+                script_sig: vec![tag],
+                sequence: DEFAULT_SEQUENCE,
+                witness: Vec::new(),
+            }],
+            outputs: vec![TxOut {
+                value: sats,
+                script_pubkey: source.script_pubkey(),
+            }],
+            lock_time: 0,
+        };
+        (tx.txid_hex(), hex::encode(&tx.serialize_legacy()))
+    }
+
+    fn utxo_for(addr: &str, tag: u8, sats: u64) -> RolloverUtxo {
+        let (txid, prev_tx_hex) = prev_tx_paying(addr, sats, tag);
         RolloverUtxo {
-            txid: format!("{:02x}", n).repeat(32),
+            txid,
             vout: 0,
             sats,
             script_hex: None,
             redeem_script_hex: None,
+            prev_tx_hex: Some(prev_tx_hex),
         }
     }
 
@@ -1502,7 +1770,7 @@ mod tests {
             watch_only_xpub: None,
             spent_from: spent,
             first_reveal_txid: None,
-            utxos: vec![utxo(0x11, sats)],
+            utxos: vec![utxo_for(addr, 0x11, sats)],
             properties: props,
         }
     }
@@ -1691,16 +1959,19 @@ mod tests {
         let err = assess_address_exposure_json(&bad).unwrap_err();
         assert!(err.contains("secret field"), "{err}");
 
+        let funded = utxo_for(&src, 0x11, 500_000);
         let inspect = format!(
-            r#"{{"address":"{src}","spent_from":true,"utxos":[{{"txid":"{}","vout":0,"sats":500000}}],"properties":[{{"property_id":1,"balance":"1000"}}]}}"#,
-            "11".repeat(32)
+            r#"{{"address":"{src}","spent_from":true,"utxos":[{{"txid":"{}","vout":0,"sats":500000,"prev_tx_hex":"{}"}}],"properties":[{{"property_id":1,"balance":"1000"}}]}}"#,
+            funded.txid,
+            funded.prev_tx_hex.as_deref().unwrap()
         );
         let report = assess_address_exposure_json(&inspect).unwrap();
         assert!(report.contains("\"pubkey_exposed\":true"));
 
         let plan_req = format!(
-            r#"{{"address":"{src}","spent_from":true,"utxos":[{{"txid":"{}","vout":0,"sats":500000}}],"properties":[{{"property_id":1,"balance":1000}},{{"property_id":31,"balance":5}}],"l1_destination":"{dst}","fee_rate_sat_vb":5}}"#,
-            "11".repeat(32)
+            r#"{{"address":"{src}","spent_from":true,"utxos":[{{"txid":"{}","vout":0,"sats":500000,"prev_tx_hex":"{}"}}],"properties":[{{"property_id":1,"balance":1000}},{{"property_id":31,"balance":5}}],"l1_destination":"{dst}","fee_rate_sat_vb":5}}"#,
+            funded.txid,
+            funded.prev_tx_hex.as_deref().unwrap()
         );
         let plan = build_rollover_plan_json(&plan_req).unwrap();
         assert!(plan.contains("\"ok\":true"));
@@ -1745,8 +2016,8 @@ mod tests {
 
     #[test]
     fn two_ecosystem_plan_does_not_double_spend_confirmed_change() {
-        let change_after_eco1 = utxo(0x21, 400_000);
-        let change_after_eco2 = utxo(0x22, 380_000);
+        let change_after_eco1 = utxo_for(&p2pkh(0x42), 0x21, 400_000);
+        let change_after_eco2 = utxo_for(&p2pkh(0x42), 0x22, 380_000);
         let plan = build_rollover_plan(&RolloverPlanRequest {
             inspect: inspect_req(
                 &p2pkh(0x42),
@@ -1974,5 +2245,147 @@ mod tests {
             let err = assess_address_exposure_json(&bad).unwrap_err();
             assert!(err.contains("secret field"), "{field}: {err}");
         }
+    }
+
+    #[test]
+    fn omitted_ecosystem_follows_property_id_and_rejects_mismatch() {
+        let src = p2pkh(0x42);
+        let funded = utxo_for(&src, 0x11, 500_000);
+        let plan = build_rollover_plan_json(&format!(
+            r#"{{"address":"{src}","utxos":[{{"txid":"{}","vout":0,"sats":500000,"prev_tx_hex":"{}"}}],"properties":[{{"property_id":1,"balance":1000}},{{"property_id":2,"balance":50}}],"l1_destination":"{}"}}"#,
+            funded.txid,
+            funded.prev_tx_hex.as_deref().unwrap(),
+            p2pkh(0x43)
+        ))
+        .unwrap();
+        assert!(plan.contains("send_all_ecosystem_1"), "{plan}");
+        assert!(plan.contains("send_all_ecosystem_2"), "{plan}");
+
+        let err = assess_address_exposure(&ExposureRequest {
+            address: src,
+            watch_only_xpub: None,
+            spent_from: false,
+            first_reveal_txid: None,
+            utxos: vec![utxo_for(&p2pkh(0x42), 0x11, 500_000)],
+            properties: vec![RolloverProperty {
+                property_id: 2,
+                balance: 50,
+                ecosystem: 1,
+                frozen: false,
+            }],
+        })
+        .unwrap_err();
+        assert!(err.contains("ecosystem"), "{err}");
+    }
+
+    #[test]
+    fn two_ecosystem_stage1_reserves_second_send_all() {
+        let err = build_rollover_plan(&RolloverPlanRequest {
+            inspect: inspect_req(
+                &p2pkh(0x42),
+                true,
+                7_000,
+                vec![
+                    RolloverProperty {
+                        property_id: 1,
+                        balance: 1_000,
+                        ecosystem: 1,
+                        frozen: false,
+                    },
+                    RolloverProperty {
+                        property_id: 2,
+                        balance: 50,
+                        ecosystem: 2,
+                        frozen: false,
+                    },
+                ],
+            ),
+            l1_destination: p2pkh(0x43),
+            shield_destination: None,
+            fee_rate_sat_vb: 10,
+            requested_order: SweepOrder::SendAllThenBtc,
+            confirmed_change: None,
+            confirmed_changes: Vec::new(),
+            anchor_record: None,
+        })
+        .unwrap_err();
+        assert!(err.contains("insufficient BTC"), "{err}");
+    }
+
+    #[test]
+    fn json_rejects_miscased_and_unknown_fields() {
+        let src = p2pkh(0x42);
+        for bad in [
+            format!(r#"{{"address":"{src}","Spent_From":true,"utxos":[]}}"#),
+            format!(r#"{{"address":"{src}","sk":"opaque","utxos":[]}}"#),
+            format!(
+                r#"{{"address":"{src}","utxos":[],"properties":[{{"property_id":1,"balance":1,"Frozen":true}}]}}"#
+            ),
+        ] {
+            let err = assess_address_exposure_json(&bad).unwrap_err();
+            assert!(
+                err.contains("unknown") || err.contains("secret field"),
+                "{bad}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_bad_scripts_prev_tx_and_over_max_money_change() {
+        let src = p2pkh(0x42);
+        let mut req = inspect_req(&src, false, 200_000, vec![]);
+        req.utxos[0].script_hex = Some("6a00".to_string());
+        let err = assess_address_exposure(&req).unwrap_err();
+        assert!(err.contains("script_hex"), "{err}");
+
+        let mut missing = inspect_req(&src, false, 200_000, vec![]);
+        missing.utxos[0].prev_tx_hex = None;
+        let err = build_rollover_plan(&RolloverPlanRequest {
+            inspect: missing,
+            l1_destination: p2pkh(0x43),
+            shield_destination: None,
+            fee_rate_sat_vb: 5,
+            requested_order: SweepOrder::SendAllThenBtc,
+            confirmed_change: None,
+            confirmed_changes: Vec::new(),
+            anchor_record: None,
+        })
+        .unwrap_err();
+        assert!(err.contains("prev_tx_hex"), "{err}");
+
+        let mut change = utxo_for(&src, 0x21, 200_000);
+        change.sats = MAX_MONEY_SATS + 1;
+        let err = build_rollover_plan(&RolloverPlanRequest {
+            inspect: inspect_req(&src, false, 200_000, vec![]),
+            l1_destination: p2pkh(0x43),
+            shield_destination: None,
+            fee_rate_sat_vb: 5,
+            requested_order: SweepOrder::BtcFirst,
+            confirmed_change: Some(change),
+            confirmed_changes: Vec::new(),
+            anchor_record: None,
+        })
+        .unwrap_err();
+        assert!(err.contains("invalid sats") || err.contains("MAX_MONEY"), "{err}");
+    }
+
+    #[test]
+    fn rejects_cross_network_destinations() {
+        let src = p2pkh(0x42);
+        let err = build_rollover_plan(&RolloverPlanRequest {
+            inspect: inspect_req(&src, false, 200_000, vec![]),
+            l1_destination: p2pkh(0x43),
+            shield_destination: Some("rmsc1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq8c6h0".to_string()),
+            fee_rate_sat_vb: 5,
+            requested_order: SweepOrder::BtcFirst,
+            confirmed_change: None,
+            confirmed_changes: Vec::new(),
+            anchor_record: None,
+        })
+        .unwrap_err();
+        assert!(
+            err.contains("shield_destination") || err.contains("network"),
+            "{err}"
+        );
     }
 }

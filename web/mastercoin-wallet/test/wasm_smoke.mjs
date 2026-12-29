@@ -361,12 +361,15 @@ readAndFree(e.wasm_wallet_lock(restored.handle));
 // 6. Rollover inspect + unsigned plan (new exports; no key material)
 assert.equal(typeof e.wasm_assess_address_exposure, "function");
 assert.equal(typeof e.wasm_build_rollover_plan, "function");
+const boatPrevTx =
+  "01000000011111111111111111111111111111111111111111111111111111111111111111ffffffff0111feffffff0120a10700000000001976a9147680adec8eabcabac676be9e83854ade0bd22cdb88ac00000000";
+const boatTxid = "b626a601da0f25d18e6f6651af5c324f4b0cdb1cc0606970ccf20a0803af6b4b";
 const rollInspect = callStr(
   e.wasm_assess_address_exposure,
   JSON.stringify({
     address: "1BoatSLRHtKNngkdXEeobR76b53LETtpyT",
     spent_from: true,
-    utxos: [{ txid: "11".repeat(32), vout: 0, sats: 500000 }],
+    utxos: [{ txid: boatTxid, vout: 0, sats: 500000, prev_tx_hex: boatPrevTx }],
     properties: [{ property_id: 1, balance: 1000 }],
   })
 );
@@ -377,7 +380,7 @@ const rollPlan = callStr(
   JSON.stringify({
     address: "1BoatSLRHtKNngkdXEeobR76b53LETtpyT",
     spent_from: true,
-    utxos: [{ txid: "11".repeat(32), vout: 0, sats: 500000 }],
+    utxos: [{ txid: boatTxid, vout: 0, sats: 500000, prev_tx_hex: boatPrevTx }],
     properties: [
       { property_id: 1, balance: 1000 },
       { property_id: 31, balance: 5 },
