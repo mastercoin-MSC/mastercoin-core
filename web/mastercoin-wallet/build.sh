@@ -31,6 +31,7 @@ dist = pathlib.Path(sys.argv[1])
 wasm_bytes = (dist / "mastercoin_wasm.wasm").read_bytes()
 styles_bytes = (dist / "styles.css").read_bytes()
 app_bytes = (dist / "app.js").read_bytes()
+favicon_bytes = (dist / "favicon.svg").read_bytes()
 
 wasm_sha256 = hashlib.sha256(wasm_bytes).hexdigest()
 styles_sri = "sha384-" + base64.b64encode(hashlib.sha384(styles_bytes).digest()).decode("ascii")
@@ -54,7 +55,7 @@ html = html.replace(
 )
 html_path.write_text(html, encoding="utf-8")
 
-build_fp = hashlib.sha256(wasm_bytes + styles_bytes + app_bytes + html.encode("utf-8")).hexdigest()[:12]
+build_fp = hashlib.sha256(wasm_bytes + styles_bytes + app_bytes + html.encode("utf-8") + favicon_bytes).hexdigest()[:12]
 sw_path = dist / "sw.js"
 sw = sw_path.read_text(encoding="utf-8")
 # Match whatever CACHE name the source sw.js declares (v3 today) so a

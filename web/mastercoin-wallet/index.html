@@ -87,7 +87,18 @@
             <input type="password" id="unlock-pass" required autocomplete="current-password" spellcheck="false" autocapitalize="off" />
           </label>
           <button type="submit" class="btn primary wide">Open wallet</button>
-          <button type="button" class="btn secondary wide" data-auth-tab="restore">Restore a different wallet</button>
+          <button type="button" class="btn secondary wide" data-auth-tab="remove-saved" id="btn-start-remove-saved">Remove saved wallet</button>
+        </form>
+
+        <form id="form-remove-saved" class="stack hidden" autocomplete="off">
+          <button type="button" class="text-btn back-btn" data-back-unlock>Back</button>
+          <p class="kicker">Remove saved wallet</p>
+          <h2>Remove this wallet from the browser</h2>
+          <p class="lede">Funds stay on the network and can only be recovered with the recovery phrase. Removing the saved wallet does not move or recover funds. Type remove to confirm.</p>
+          <label>Type remove
+            <input type="text" id="remove-saved-confirm" autocomplete="off" spellcheck="false" autocapitalize="off" />
+          </label>
+          <button type="submit" class="btn danger wide">Remove saved wallet</button>
         </form>
 
         <form id="form-restore" class="stack hidden" autocomplete="off">
