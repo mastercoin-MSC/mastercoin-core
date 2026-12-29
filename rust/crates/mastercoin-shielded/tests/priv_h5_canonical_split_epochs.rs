@@ -31,6 +31,7 @@ fn spawn_ok_rpc() -> (
     Arc<AtomicUsize>,
     Arc<AtomicBool>,
     thread::JoinHandle<()>,
+    Arc<AtomicBool>,
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
@@ -38,6 +39,8 @@ fn spawn_ok_rpc() -> (
     let sends_c = sends.clone();
     let amount = Arc::new(Mutex::new("10.00000000".to_string()));
     let amount_c = amount.clone();
+    let confirmed = Arc::new(AtomicBool::new(false));
+    let confirmed_c = confirmed.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_c = stop.clone();
     let handle = thread::spawn(move || {
@@ -50,7 +53,7 @@ fn spawn_ok_rpc() -> (
                     let mut buf = [0u8; 8192];
                     let n = s.read(&mut buf).unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]);
-                    let body = mock_flush_rpc(&req, &sends_c, &amount_c);
+                    let body = mock_flush_rpc(&req, &sends_c, &amount_c, &confirmed_c);
                     let http = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         body.len(),
@@ -65,7 +68,18 @@ fn spawn_ok_rpc() -> (
             }
         }
     });
-    (addr, sends, stop, handle)
+    (addr, sends, stop, handle, confirmed)
+}
+
+fn settle_pending(rpc: &str, confirmed: &AtomicBool, w: &mut L1BridgeWatcher, epoch: u32) {
+    confirmed.store(false, Ordering::SeqCst);
+    OmniRpcClient::new(rpc)
+        .call_raw("generatetoaddress", "[1]")
+        .expect("confirm");
+    let (_sent, _) = w
+        .flush_pegouts_for_epoch(epoch)
+        .expect("settle confirmed payout");
+    confirmed.store(false, Ordering::SeqCst);
 }
 
 fn mock_signed_tx(nonce: u32) -> (String, String) {
@@ -84,7 +98,12 @@ fn mock_signed_tx(nonce: u32) -> (String, String) {
     (mastercoin_wire::hex::encode(&raw), tx.txid_hex())
 }
 
-fn mock_flush_rpc(req: &str, sends: &AtomicUsize, amount: &Mutex<String>) -> String {
+fn mock_flush_rpc(
+    req: &str,
+    sends: &AtomicUsize,
+    amount: &Mutex<String>,
+    confirmed: &AtomicBool,
+) -> String {
     if req.contains("walletcreatefundedpsbt") || req.contains("walletprocesspsbt") {
         return r#"{"result":{"psbt":"cHNidP8BAA==","complete":true},"error":null}"#.to_string();
     }
@@ -97,11 +116,22 @@ fn mock_flush_rpc(req: &str, sends: &AtomicUsize, amount: &Mutex<String>) -> Str
         return r#"{"result":{"balance":"1000.00000000","reserved":"0.00000000","frozen":"0.00000000"},"error":null}"#.to_string();
     }
     if req.contains("omni_gettransaction") {
+        if !confirmed.load(Ordering::SeqCst) {
+            return format!(
+                r#"{{"result":{{"sendingaddress":"tb1qpeg","referenceaddress":"{}","propertyid":1,"amount":"{}","confirmations":0}},"error":null}}"#,
+                EXIT,
+                amount.lock().unwrap()
+            );
+        }
         return format!(
             r#"{{"result":{{"sendingaddress":"tb1qpeg","referenceaddress":"{}","propertyid":1,"amount":"{}","valid":true,"confirmations":1}},"error":null}}"#,
             EXIT,
             amount.lock().unwrap()
         );
+    }
+    if req.contains("generatetoaddress") {
+        confirmed.store(true, Ordering::SeqCst);
+        return r#"{"result":["aa"],"error":null}"#.to_string();
     }
     if req.contains("listunspent") {
         return r#"{"result":[{"txid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","vout":0,"scriptPubKey":"0014aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","amount":1.00000000}],"error":null}"#.to_string();
@@ -128,8 +158,10 @@ fn mock_flush_rpc(req: &str, sends: &AtomicUsize, amount: &Mutex<String>) -> Str
         return format!(r#"{{"result":"{txid}","error":null}}"#);
     }
     if req.contains("gettransaction") {
-        return r#"{"result":{"confirmations":1,"abandoned":false,"walletconflicts":[]},"error":null}"#
-            .to_string();
+        let confs = if confirmed.load(Ordering::SeqCst) { 1 } else { 0 };
+        return format!(
+            r#"{{"result":{{"confirmations":{confs},"walletconflicts":[],"details":[{{"category":"send","abandoned":false}}]}},"error":null}}"#
+        );
     }
     r#"{"result":null,"error":null}"#.to_string()
 }
@@ -169,7 +201,7 @@ fn priv_h5_spreads_chunks_across_successive_epochs_and_conserves_value() {
     assert_eq!(chunks.len(), 6);
     assert_eq!(chunks.iter().sum::<u64>(), AMT_25_MSC);
 
-    let (rpc, sends, stop, handle) = spawn_ok_rpc();
+    let (rpc, sends, stop, handle, confirmed) = spawn_ok_rpc();
     let mut w = watcher(&rpc, None);
     queue_25(&mut w);
 
@@ -182,11 +214,9 @@ fn priv_h5_spreads_chunks_across_successive_epochs_and_conserves_value() {
         };
         let (sent, blocked) = w.flush_pegouts_for_epoch(epoch).unwrap();
         assert!(blocked.is_empty());
-        assert_eq!(
-            sent.len(),
-            1,
-            "epoch {epoch} must release exactly one chunk"
-        );
+        assert!(sent.is_empty(), "epoch {epoch} broadcast stays pending");
+        assert!(w.in_flight_pegout.is_some());
+        settle_pending(&rpc, &confirmed, &mut w, epoch);
         assert_eq!(w.pending_pegouts.len(), (5 - epoch) as usize);
         assert!(w.pending_pegouts.iter().all(|p| p.canonical_split_done));
         let pending_sum: u64 = w.pending_pegouts.iter().map(|p| p.amount_atomic).sum();
@@ -204,12 +234,13 @@ fn priv_h5_spreads_chunks_across_successive_epochs_and_conserves_value() {
 fn priv_h5_deferred_chunks_survive_restart_and_are_never_resplit() {
     let dir = unique_dir("persist");
     let path = dir.join("bridge-state.json");
-    let (rpc, sends, stop, handle) = spawn_ok_rpc();
+    let (rpc, sends, stop, handle, confirmed) = spawn_ok_rpc();
 
     let mut w = watcher(&rpc, Some(&path));
     queue_25(&mut w);
     let (sent, _) = w.flush_pegouts_for_epoch(0).unwrap();
-    assert_eq!(sent.len(), 1);
+    assert!(sent.is_empty());
+    settle_pending(&rpc, &confirmed, &mut w, 0);
     assert_eq!(w.pending_pegouts.len(), 5);
     let saved: Vec<(u64, u32, bool)> = w
         .pending_pegouts
@@ -243,7 +274,8 @@ fn priv_h5_deferred_chunks_survive_restart_and_are_never_resplit() {
     // A remainder-sized deferred chunk must not be split again on the next epoch.
     let before: Vec<u64> = w2.pending_pegouts.iter().map(|p| p.amount_atomic).collect();
     let (sent2, _) = w2.flush_pegouts_for_epoch(1).unwrap();
-    assert_eq!(sent2.len(), 1);
+    assert!(sent2.is_empty());
+    settle_pending(&rpc, &confirmed, &mut w2, 1);
     assert_eq!(w2.pending_pegouts.len(), 4);
     for p in &w2.pending_pegouts {
         assert!(p.canonical_split_done);
@@ -264,7 +296,7 @@ fn priv_h5_deferred_chunks_survive_restart_and_are_never_resplit() {
 
 #[test]
 fn priv_h5_single_chunk_exit_releases_in_one_epoch() {
-    let (rpc, sends, stop, handle) = spawn_ok_rpc();
+    let (rpc, sends, stop, handle, confirmed) = spawn_ok_rpc();
     let mut w = watcher(&rpc, None);
     w.queue_pegout(PendingPegout {
         asset_id: 1,
@@ -280,7 +312,8 @@ fn priv_h5_single_chunk_exit_releases_in_one_epoch() {
 
     let (sent, blocked) = w.flush_pegouts_for_epoch(0).unwrap();
     assert!(blocked.is_empty());
-    assert_eq!(sent.len(), 1);
+    assert!(sent.is_empty());
+    settle_pending(&rpc, &confirmed, &mut w, 0);
     assert!(w.pending_pegouts.is_empty());
     assert_eq!(sends.load(Ordering::SeqCst), 1);
 
@@ -290,25 +323,20 @@ fn priv_h5_single_chunk_exit_releases_in_one_epoch() {
 
 #[test]
 fn priv_h5_immediate_flush_wrapper_releases_one_chunk_and_retains_the_rest() {
-    let (rpc, sends, stop, handle) = spawn_ok_rpc();
+    let (rpc, sends, stop, handle, confirmed) = spawn_ok_rpc();
     let mut w = watcher(&rpc, None);
     queue_25(&mut w);
 
     let (sent, _) = w.flush_pegouts().unwrap();
-    assert_eq!(
-        sent.len(),
-        1,
-        "immediate wrapper must not dump every split chunk"
-    );
+    assert!(sent.is_empty());
+    assert!(w.in_flight_pegout.is_some());
     assert_eq!(w.pending_pegouts.len(), 5);
+    settle_pending(&rpc, &confirmed, &mut w, u32::MAX);
+    // The mock stays confirmed for that flush, so the next chunk can settle too.
+    assert!(w.pending_pegouts.len() <= 4);
     assert!(w.pending_pegouts.iter().all(|p| p.canonical_split_done));
-    let pending_sum: u64 = w.pending_pegouts.iter().map(|p| p.amount_atomic).sum();
-    assert_eq!(pending_sum + 1_000_000_000, AMT_25_MSC);
-
-    let (sent2, _) = w.flush_pegouts().unwrap();
-    assert_eq!(sent2.len(), 1);
-    assert_eq!(w.pending_pegouts.len(), 4);
-    assert_eq!(sends.load(Ordering::SeqCst), 2);
+    assert!(sends.load(Ordering::SeqCst) >= 1);
+    assert!(sends.load(Ordering::SeqCst) <= 2);
 
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();

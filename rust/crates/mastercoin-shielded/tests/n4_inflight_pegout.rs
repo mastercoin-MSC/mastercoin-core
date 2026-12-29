@@ -68,6 +68,7 @@ struct RpcState {
     omni_invalid: bool,
     omni_lookup_error: bool,
     omni_balance_short: bool,
+    confirmed: AtomicBool,
 }
 
 fn extract_quoted_amount(req: &str) -> Option<String> {
@@ -146,8 +147,13 @@ fn rpc_body(req: &str, state: &RpcState) -> String {
         if state.omni_lookup_error {
             return r#"{"result":null,"error":{"code":-18,"message":"No wallet is loaded"}}"#.to_string();
         }
-        let valid = if state.omni_invalid { "false" } else { "true" };
         let amount = state.last_omni_amount.lock().unwrap().clone();
+        if !state.confirmed.load(Ordering::SeqCst) {
+            return format!(
+                r#"{{"result":{{"txid":"00","sendingaddress":"tb1qpeg","referenceaddress":"{EXIT}","propertyid":1,"amount":"{amount}","confirmations":0}},"error":null}}"#
+            );
+        }
+        let valid = if state.omni_invalid { "false" } else { "true" };
         return format!(
             r#"{{"result":{{"txid":"00","sendingaddress":"tb1qpeg","referenceaddress":"{EXIT}","propertyid":1,"amount":"{amount}","valid":{valid},"confirmations":1}},"error":null}}"#
         );
@@ -189,15 +195,20 @@ fn rpc_body(req: &str, state: &RpcState) -> String {
             let txid = known.iter().find(|txid| req.contains(*txid)).unwrap();
             if state.conflicted {
                 return format!(
-                    r#"{{"result":{{"txid":"{txid}","confirmations":-1,"abandoned":false,"walletconflicts":["dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"]}},"error":null}}"#
+                    r#"{{"result":{{"txid":"{txid}","confirmations":-1,"walletconflicts":["dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"],"details":[{{"category":"send","abandoned":false}}]}},"error":null}}"#
                 );
             }
+            let confs = if state.confirmed.load(Ordering::SeqCst) { 1 } else { 0 };
             return format!(
-                r#"{{"result":{{"txid":"{txid}","confirmations":1,"abandoned":false,"walletconflicts":[]}},"error":null}}"#
+                r#"{{"result":{{"txid":"{txid}","confirmations":{confs},"walletconflicts":[],"details":[{{"category":"send","abandoned":false}}]}},"error":null}}"#
             );
         }
         return r#"{"result":null,"error":{"code":-5,"message":"Invalid or non-wallet transaction id"}}"#
             .to_string();
+    }
+    if req.contains("generatetoaddress") {
+        state.confirmed.store(true, Ordering::SeqCst);
+        return r#"{"result":["aa"],"error":null}"#.to_string();
     }
     if req.contains("listtransactions") || req.contains("omni_listtransactions") {
         // Deliberately useless for recovery: either empty or an older same-amount send.
@@ -212,6 +223,12 @@ fn rpc_body(req: &str, state: &RpcState) -> String {
         return r#"{"result":[],"error":null}"#.to_string();
     }
     r#"{"result":null,"error":null}"#.to_string()
+}
+
+fn confirm(rpc: &str) {
+    OmniRpcClient::new(rpc)
+        .call_raw("generatetoaddress", "[1]")
+        .expect("confirm mock block");
 }
 
 fn watcher(rpc: &str, path: &std::path::Path, assets: &[u32]) -> L1BridgeWatcher {
@@ -243,6 +260,7 @@ fn base_state() -> RpcState {
         omni_invalid: false,
         omni_lookup_error: false,
         omni_balance_short: false,
+        confirmed: AtomicBool::new(false),
     }
 }
 
@@ -343,8 +361,14 @@ fn n4_second_equal_split_chunk_is_not_matched_to_the_first_send() {
     w.canonical_split_enabled = true;
     // 25 MSC splits into 10 + 10 + 5. Pay the first chunk, then crash on the second 10.
     w.queue_pegout(pending(1, 25_0000_0000)).unwrap();
-    let (sent, _) = w.flush_pegouts_for_epoch(0).expect("first chunk");
-    assert_eq!(sent.len(), 1);
+    let (sent, _) = w.flush_pegouts_for_epoch(0).expect("first chunk broadcast");
+    assert!(sent.is_empty(), "unconfirmed Omni payout stays pending");
+    assert!(w.in_flight_pegout.is_some());
+    assert_eq!(state.sends.load(Ordering::SeqCst), 1);
+    confirm(&rpc);
+    let (sent_confirmed, _) = w.flush_pegouts_for_epoch(0).expect("confirm first chunk");
+    assert_eq!(sent_confirmed.len(), 0, "settlement does not rebroadcast");
+    assert!(w.in_flight_pegout.is_none());
     assert_eq!(state.sends.load(Ordering::SeqCst), 1);
     let pending_after_first = w.pending_pegouts.len();
     assert!(
@@ -370,15 +394,21 @@ fn n4_second_equal_split_chunk_is_not_matched_to_the_first_send() {
 
     let mut w2 = watcher(&rpc, &path, &[0, 1]);
     w2.canonical_split_enabled = true;
+    state.confirmed.store(false, Ordering::SeqCst);
     let (_sent2, _) = w2
         .flush_pegouts_for_epoch(1)
-        .expect("second chunk must still be paid");
+        .expect("second chunk must still be broadcast");
     assert_eq!(
         state.sends.load(Ordering::SeqCst),
         2,
         "the second 10 MSC chunk must broadcast its own bound tx, not match the first send"
     );
+    assert!(w2.in_flight_pegout.is_some());
+    confirm(&rpc);
+    w2.flush_pegouts_for_epoch(1)
+        .expect("confirmed second chunk settles");
     assert!(w2.in_flight_pegout.is_none());
+    assert_eq!(state.sends.load(Ordering::SeqCst), 2);
     assert_eq!(
         w2.pending_pegouts.len(),
         pending_after_first - 1,
@@ -414,14 +444,19 @@ fn n4_older_same_amount_send_does_not_drop_a_new_exit() {
 
     let mut w2 = watcher(&rpc, &path, &[0, 1]);
     w2.flush_pegouts_for_epoch(0)
-        .expect("new exit must still be paid");
+        .expect("new exit must still be broadcast");
     assert_eq!(
         state.sends.load(Ordering::SeqCst),
         1,
         "an older same-amount wallet send must not settle a new exit"
     );
+    assert!(w2.in_flight_pegout.is_some());
+    confirm(&rpc);
+    w2.flush_pegouts_for_epoch(0)
+        .expect("confirmed exit settles once");
     assert!(w2.in_flight_pegout.is_none());
     assert!(w2.pending_pegouts.is_empty());
+    assert_eq!(state.sends.load(Ordering::SeqCst), 1);
 
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
@@ -481,19 +516,70 @@ fn n4_omni_invalid_payout_is_not_settled() {
 
     let mut w = watcher(&rpc, &path, &[0, 1]);
     w.queue_pegout(pending(1, 10_0000_0000)).unwrap();
+    let (sent, _) = w
+        .flush_pegouts_for_epoch(0)
+        .expect("unconfirmed Omni payout stays pending");
+    assert!(sent.is_empty());
+    assert_eq!(state.sends.load(Ordering::SeqCst), 1);
+    assert!(w.in_flight_pegout.is_some());
+    confirm(&rpc);
     let err = w
         .flush_pegouts_for_epoch(0)
-        .expect_err("Omni-invalid payout must not settle");
+        .expect_err("confirmed invalid Omni payout must halt");
     assert!(
-        err.contains("not proven valid") || err.contains("Omni payout"),
+        err.contains("invalid") || err.contains("operator review"),
         "got: {err}"
     );
-    assert_eq!(state.sends.load(Ordering::SeqCst), 1);
     assert!(
         w.in_flight_pegout.is_some(),
         "Omni-invalid payout must keep the journal"
     );
-    assert_eq!(w.pending_pegouts.len(), 0);
+    assert_eq!(state.sends.load(Ordering::SeqCst), 1);
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn n4_omni_pending_then_confirmed_settles_exactly_once() {
+    let dir = unique_dir("pending");
+    let path = dir.join("bridge-state.json");
+    let state = Arc::new(base_state());
+    let (rpc, stop, handle) = spawn_rpc(state.clone());
+
+    let mut w = watcher(&rpc, &path, &[0, 1]);
+    w.queue_pegout(pending(1, 10_0000_0000)).unwrap();
+    w.queue_pegout(pending(1, 20_0000_0000)).unwrap();
+    let (sent, _) = w.flush_pegouts_for_epoch(0).expect("broadcast stays pending");
+    assert!(sent.is_empty());
+    assert_eq!(state.sends.load(Ordering::SeqCst), 1);
+    assert!(w.in_flight_pegout.is_some());
+    assert_eq!(
+        w.pending_pegouts.len(),
+        1,
+        "unsent exit must stay queued while the payout is pending"
+    );
+
+    let (sent_again, _) = w
+        .flush_pegouts_for_epoch(0)
+        .expect("pending payout returns normally");
+    assert!(sent_again.is_empty());
+    assert_eq!(state.sends.load(Ordering::SeqCst), 1);
+    assert!(w.in_flight_pegout.is_some());
+    assert_eq!(w.pending_pegouts.len(), 1);
+
+    confirm(&rpc);
+    w.flush_pegouts_for_epoch(0)
+        .expect("confirmed payout settles");
+    assert_eq!(
+        state.sends.load(Ordering::SeqCst),
+        2,
+        "settling the first payout must not rebroadcast it; the preserved exit may broadcast next"
+    );
+    w.flush_pegouts_for_epoch(0)
+        .expect("repeat flush must not pay the settled exit again");
+    assert_eq!(state.sends.load(Ordering::SeqCst), 2);
 
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();

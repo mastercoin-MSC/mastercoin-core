@@ -975,7 +975,7 @@ fn exit_h4_save_state_failure_keeps_pegout_queued_then_broadcasts_once() {
                         let (_, txid) = wave3_signed_tx(n);
                         format!(r#"{{"result":"{txid}","error":null}}"#)
                     } else if req.contains("gettransaction") {
-                        r#"{"result":{"confirmations":1,"abandoned":false,"walletconflicts":[]},"error":null}"#
+                        r#"{"result":{"confirmations":0,"walletconflicts":[],"details":[{"category":"send","abandoned":false}]},"error":null}"#
                             .to_string()
                     } else {
                         r#"{"result":null,"error":null}"#.to_string()

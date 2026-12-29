@@ -108,15 +108,29 @@ fn adversarial_signed_tx(nonce: u32) -> (String, String) {
     (mastercoin_wire::hex::encode(&raw), tx.txid_hex())
 }
 
-fn adversarial_flush_rpc(req: &str, omni_amount: &Mutex<String>) -> String {
+fn adversarial_flush_rpc(
+    req: &str,
+    omni_amount: &Mutex<String>,
+    confirmed: &AtomicBool,
+) -> String {
     if req.contains("omni_getbalance") {
         return r#"{"result":{"balance":"1000.00000000","reserved":"0.00000000","frozen":"0.00000000"},"error":null}"#.to_string();
     }
     if req.contains("omni_gettransaction") {
+        if !confirmed.load(Ordering::SeqCst) {
+            return format!(
+                r#"{{"result":{{"sendingaddress":"tb1qpeg","referenceaddress":"tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx","propertyid":1,"amount":"{}","confirmations":0}},"error":null}}"#,
+                omni_amount.lock().unwrap()
+            );
+        }
         return format!(
             r#"{{"result":{{"sendingaddress":"tb1qpeg","referenceaddress":"tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx","propertyid":1,"amount":"{}","valid":true,"confirmations":1}},"error":null}}"#,
             omni_amount.lock().unwrap()
         );
+    }
+    if req.contains("generatetoaddress") {
+        confirmed.store(true, Ordering::SeqCst);
+        return r#"{"result":["aa"],"error":null}"#.to_string();
     }
     if req.contains("listunspent") {
         return r#"{"result":[{"txid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","vout":0,"scriptPubKey":"0014aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","amount":1.00000000}],"error":null}"#.to_string();
@@ -146,8 +160,10 @@ fn adversarial_flush_rpc(req: &str, omni_amount: &Mutex<String>) -> String {
         return format!(r#"{{"result":"{txid}","error":null}}"#);
     }
     if req.contains("gettransaction") {
-        return r#"{"result":{"confirmations":1,"abandoned":false,"walletconflicts":[]},"error":null}"#
-            .to_string();
+        let confs = if confirmed.load(Ordering::SeqCst) { 1 } else { 0 };
+        return format!(
+            r#"{{"result":{{"confirmations":{confs},"walletconflicts":[],"details":[{{"category":"send","abandoned":false}}]}},"error":null}}"#
+        );
     }
     r#"{"result":null,"error":null}"#.to_string()
 }
@@ -171,6 +187,8 @@ fn test_canonical_denomination_split_and_delayed_shuffled_pegouts() {
     let stop_bg = stop.clone();
     let omni_amount = Arc::new(Mutex::new("10.00000000".to_string()));
     let omni_amount_bg = omni_amount.clone();
+    let confirmed = Arc::new(AtomicBool::new(false));
+    let confirmed_bg = confirmed.clone();
 
     let h = thread::spawn(move || {
         while !stop_bg.load(Ordering::Relaxed) {
@@ -184,7 +202,7 @@ fn test_canonical_denomination_split_and_delayed_shuffled_pegouts() {
                         .unwrap()
                         .push(String::from_utf8_lossy(&buf[..n]).to_string());
                     let req = String::from_utf8_lossy(&buf[..n]);
-                    let body = adversarial_flush_rpc(&req, &omni_amount_bg);
+                    let body = adversarial_flush_rpc(&req, &omni_amount_bg, &confirmed_bg);
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
@@ -200,7 +218,7 @@ fn test_canonical_denomination_split_and_delayed_shuffled_pegouts() {
     });
 
     let mut watcher = L1BridgeWatcher::new(
-        OmniRpcClient::new(ep),
+        OmniRpcClient::new(&ep),
         "127.0.0.1:1",
         "00",
         "tb1qpeg",
@@ -224,9 +242,15 @@ fn test_canonical_denomination_split_and_delayed_shuffled_pegouts() {
     assert_eq!(watcher.pending_pegouts.len(), 1);
 
     let (sent_e3, _) = watcher.flush_pegouts_for_epoch(3).unwrap();
-    assert_eq!(
-        sent_e3.len(),
-        1,
+    assert!(sent_e3.is_empty());
+    confirmed.store(false, Ordering::SeqCst);
+    OmniRpcClient::new(&ep)
+        .call_raw("generatetoaddress", "[1]")
+        .unwrap();
+    watcher.flush_pegouts_for_epoch(3).unwrap();
+    confirmed.store(false, Ordering::SeqCst);
+    assert!(
+        watcher.in_flight_pegout.is_none(),
         "PRIV-H5: 25 MSC splits into 6 canonical chunks, but only one chunk is released per epoch"
     );
     assert_eq!(watcher.pending_pegouts.len(), 5);
@@ -244,9 +268,15 @@ fn test_canonical_denomination_split_and_delayed_shuffled_pegouts() {
     let mut released = 1usize;
     for epoch in 4..=8 {
         let (sent, _) = watcher.flush_pegouts_for_epoch(epoch).unwrap();
-        assert_eq!(
-            sent.len(),
-            1,
+        assert!(sent.is_empty());
+        confirmed.store(false, Ordering::SeqCst);
+        OmniRpcClient::new(&ep)
+            .call_raw("generatetoaddress", "[1]")
+            .unwrap();
+        watcher.flush_pegouts_for_epoch(epoch).unwrap();
+        confirmed.store(false, Ordering::SeqCst);
+        assert!(
+            watcher.in_flight_pegout.is_none(),
             "epoch {epoch} must release exactly one deferred chunk"
         );
         released += 1;

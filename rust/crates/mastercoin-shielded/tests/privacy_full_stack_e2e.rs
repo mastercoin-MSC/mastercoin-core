@@ -211,6 +211,8 @@ fn test_l1_bridge_watcher_pegin_reorg_and_freeze_safe_pegout() {
     let sent_pegouts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let reorg_bg = reorg_flag.clone();
     let sent_bg = sent_pegouts.clone();
+    let confirmed = Arc::new(AtomicBool::new(false));
+    let confirmed_bg = confirmed.clone();
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let omni_ep = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
@@ -259,9 +261,14 @@ fn test_l1_bridge_watcher_pegin_reorg_and_freeze_safe_pegout() {
                     } else if req.contains(r#""omni_gettransaction""#) {
                         if req.contains("tx_pegin_alice") {
                             r#"{"result":{"txid":"tx_pegin_alice","sendingaddress":"tb1qalice","referenceaddress":"tb1qpeg2of3","propertyid":1,"amount":"25.00000000","valid":true,"confirmations":2,"block":100},"error":null,"id":"mc-bridge"}"#.to_string()
-                        } else {
+                        } else if confirmed_bg.load(Ordering::Relaxed) {
                             r#"{"result":{"sendingaddress":"tb1qpeg2of3","referenceaddress":"tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx","propertyid":1,"amount":"10.00000000","valid":true,"confirmations":1},"error":null}"#.to_string()
+                        } else {
+                            r#"{"result":{"sendingaddress":"tb1qpeg2of3","referenceaddress":"tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx","propertyid":1,"amount":"10.00000000","confirmations":0},"error":null}"#.to_string()
                         }
+                    } else if req.contains("generatetoaddress") {
+                        confirmed_bg.store(true, Ordering::Relaxed);
+                        r#"{"result":["aa"],"error":null}"#.to_string()
                     } else if req.contains("omni_getbalance") {
                         r#"{"result":{"balance":"1000.00000000","reserved":"0.00000000","frozen":"0.00000000"},"error":null}"#.to_string()
                     } else if req.contains("listunspent") {
@@ -279,7 +286,8 @@ fn test_l1_bridge_watcher_pegin_reorg_and_freeze_safe_pegout() {
                         let (_, txid) = privacy_signed_tx();
                         format!(r#"{{"result":"{txid}","error":null}}"#)
                     } else if req.contains("gettransaction") {
-                        r#"{"result":{"confirmations":1,"abandoned":false,"walletconflicts":[]},"error":null}"#.to_string()
+                        let confs = if confirmed_bg.load(Ordering::Relaxed) { 1 } else { 0 };
+                        format!(r#"{{"result":{{"confirmations":{confs},"walletconflicts":[],"details":[{{"category":"send","abandoned":false}}]}},"error":null}}"#)
                     } else {
                         r#"{"result":null,"error":{"code":-1,"message":"unknown"},"id":"mc-bridge"}"#
                             .to_string()
@@ -300,7 +308,7 @@ fn test_l1_bridge_watcher_pegin_reorg_and_freeze_safe_pegout() {
 
     let alice_wallet = ShieldedWallet::from_seed(&sha256(b"bridge-alice"), pool.bind_addr.clone());
     let mut watcher = L1BridgeWatcher::new(
-        OmniRpcClient::new(omni_ep),
+        OmniRpcClient::new(&omni_ep),
         pool.bind_addr.clone(),
         admin_hex,
         "tb1qpeg2of3",
@@ -345,8 +353,16 @@ fn test_l1_bridge_watcher_pegin_reorg_and_freeze_safe_pegout() {
         pegout_uid: String::new(),
     }).unwrap();
     let (sent, blocked) = watcher.flush_pegouts().unwrap();
-    assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0], privacy_signed_tx().1);
+    assert!(sent.is_empty());
+    assert!(watcher.in_flight_pegout.is_some());
+    OmniRpcClient::new(&omni_ep)
+        .call_raw("generatetoaddress", "[1]")
+        .unwrap();
+    let (settled, blocked_after) = watcher.flush_pegouts().unwrap();
+    assert!(settled.is_empty());
+    assert_eq!(blocked_after.len(), 1);
+    assert!(watcher.in_flight_pegout.is_none());
+    let _ = privacy_signed_tx();
     assert_eq!(blocked.len(), 1);
     assert_eq!(blocked[0].exit_address, "tb1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq0l98cr");
 

@@ -184,15 +184,10 @@ impl OmniRpcClient {
         let reference_address = extract_json_str(&resp, "referenceaddress").unwrap_or_default();
         let property_id = extract_json_u64(&resp, "propertyid").unwrap_or(0) as u32;
         let amount_atomic = extract_decimal_8_atomic(&resp, "amount").unwrap_or(0);
-        let valid = if resp.contains(r#""valid":true"#) || resp.contains(r#""valid": true"#) {
-            true
-        } else if resp.contains(r#""valid":false"#) || resp.contains(r#""valid": false"#) {
-            false
-        } else {
-            return Err(format!("omni_gettransaction missing valid flag: {resp}"));
-        };
-        let confirmations = extract_json_u64(&resp, "confirmations")
-            .ok_or_else(|| format!("omni_gettransaction missing confirmations: {resp}"))?;
+        // Unconfirmed Omni transactions omit `valid` (`rpctxobject.cpp`). The peg-in
+        // scan treats a missing flag as not valid and keeps scanning.
+        let valid = resp.contains(r#""valid":true"#) || resp.contains(r#""valid": true"#);
+        let confirmations = extract_json_u64(&resp, "confirmations").unwrap_or(0);
         let block_height = extract_json_u64(&resp, "block").unwrap_or(0);
         Ok(OmniSimpleSendTx {
             txid: txid.to_string(),
@@ -267,41 +262,59 @@ impl OmniRpcClient {
             .ok_or_else(|| format!("malformed omni_getbalance response: {resp}"))
     }
 
-    /// Require that `txid` is a confirmed, valid Omni SimpleSend matching the exit.
+    /// Classify an Omni payout. Unconfirmed responses omit `valid` and are Pending.
     /// Any RPC error, including a wallet-disabled node, fails closed.
-    pub fn require_valid_omni_payout(
+    pub fn classify_omni_payout(
         &self,
         txid: &str,
         from_address: &str,
         to_address: &str,
         property_id: u32,
         amount_atomic: u64,
-    ) -> Result<(), String> {
+    ) -> Result<PayoutProof, String> {
         if txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("invalid txid for omni_gettransaction".to_string());
         }
-        let tx = self.omni_get_transaction(txid).map_err(|e| {
-            format!("omni_gettransaction failed closed for {txid}: {e}")
-        })?;
-        if !tx.valid || tx.confirmations == 0 {
+        let resp = self
+            .call_raw("omni_gettransaction", &format!(r#"["{txid}"]"#))
+            .map_err(|e| format!("omni_gettransaction failed closed for {txid}: {e}"))?;
+        let Some(confirmations) = extract_json_u64(&resp, "confirmations") else {
             return Err(format!(
-                "Omni payout {txid} is not proven valid (valid={}, confirmations={})",
-                tx.valid, tx.confirmations
+                "omni_gettransaction missing confirmations for {txid}"
             ));
-        }
-        if tx.property_id != property_id || tx.amount_atomic != amount_atomic {
-            return Err(format!(
-                "Omni payout {txid} does not match property {property_id} amount {amount_atomic}"
-            ));
-        }
-        if !addresses_equivalent(&tx.sending_address, from_address)
-            || !addresses_equivalent(&tx.reference_address, to_address)
+        };
+        let sending = extract_json_str(&resp, "sendingaddress").unwrap_or_default();
+        let reference = extract_json_str(&resp, "referenceaddress").unwrap_or_default();
+        let property = extract_json_u64(&resp, "propertyid").unwrap_or(0) as u32;
+        let amount = extract_decimal_8_atomic(&resp, "amount").unwrap_or(0);
+        if property != property_id
+            || amount != amount_atomic
+            || !addresses_equivalent(&sending, from_address)
+            || !addresses_equivalent(&reference, to_address)
         {
             return Err(format!(
-                "Omni payout {txid} addresses do not match the journaled exit"
+                "Omni payout {txid} does not match the journaled exit"
             ));
         }
-        Ok(())
+        if confirmations == 0 {
+            if resp.contains(r#""valid""#) {
+                return Err(format!(
+                    "unconfirmed Omni payout {txid} unexpectedly included valid"
+                ));
+            }
+            return Ok(PayoutProof::Pending);
+        }
+        let valid_true = resp.contains(r#""valid":true"#) || resp.contains(r#""valid": true"#);
+        let valid_false = resp.contains(r#""valid":false"#) || resp.contains(r#""valid": false"#);
+        if valid_true {
+            Ok(PayoutProof::Settled)
+        } else if valid_false {
+            Err(format!("confirmed Omni payout {txid} is invalid"))
+        } else {
+            Err(format!(
+                "confirmed Omni payout {txid} omitted the valid flag"
+            ))
+        }
     }
 
     /// Build and wallet-sign a native BTC peg-out without broadcasting it.
@@ -565,13 +578,21 @@ fn prove_wallet_tx_live(resp: &str) -> Result<(), String> {
             "wallet payout is conflicted (confirmations {confirmations}); operator review required"
         ));
     }
-    if json_bool_true(resp, "abandoned") {
+    if wallet_tx_abandoned(resp) {
         return Err("wallet payout is abandoned; operator review required".to_string());
     }
     if wallet_conflicts_present(resp) {
         return Err("wallet payout has walletconflicts; operator review required".to_string());
     }
     Ok(())
+}
+
+/// Bitcoin Core puts `abandoned` on send entries inside `gettransaction`'s `details` array.
+fn wallet_tx_abandoned(resp: &str) -> bool {
+    let Some(idx) = resp.find("\"details\"") else {
+        return json_bool_true(resp, "abandoned");
+    };
+    json_bool_true(&resp[idx..], "abandoned")
 }
 
 fn wallet_conflicts_present(resp: &str) -> bool {
@@ -857,6 +878,15 @@ pub fn validate_exit_address(address: &str) -> Result<(), String> {
         }
     }
     validate_base58check_address(address)
+}
+
+/// Settlement proof for a journaled peg-out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PayoutProof {
+    /// Wallet tx is live and, for Omni, confirmed valid.
+    Settled,
+    /// Live unconfirmed Omni payout. Keep the journal and retry on a later flush.
+    Pending,
 }
 
 /// Pending L1 peg-out exit queued from a verified `ShieldedTransferM2`.
@@ -1521,6 +1551,10 @@ impl L1BridgeWatcher {
     ) -> Result<(Vec<String>, Vec<PendingPegout>), String> {
         const BTC_DUST_LIMIT_SATS: u64 = 546;
         self.reconcile_in_flight_pegout()?;
+        if self.in_flight_pegout.is_some() {
+            // A live unconfirmed Omni payout is still pending. Do not start another.
+            return Ok((Vec::new(), Vec::new()));
+        }
         let queued = std::mem::take(&mut self.pending_pegouts);
         let mut mature = Vec::new();
         let mut blocked = Vec::new();
@@ -1630,7 +1664,6 @@ impl L1BridgeWatcher {
             self.timing.tick_ms,
         );
         let mut sent = Vec::with_capacity(mature.len());
-        let mut reserved_omni: BTreeMap<u32, u64> = BTreeMap::new();
         let mut queue: std::collections::VecDeque<PendingPegout> = mature.into();
         let deferred_base_len = self.pending_pegouts.len();
         while let Some(exit) = queue.front().cloned() {
@@ -1655,7 +1688,7 @@ impl L1BridgeWatcher {
                 self.rpc
                     .prepare_signed_btc_wallet_pegout(&exit.exit_address, exit.amount_atomic)
             } else {
-                self.require_omni_peg_balance(exit.asset_id, exit.amount_atomic, &reserved_omni)
+                self.require_omni_peg_balance(exit.asset_id, exit.amount_atomic)
                     .and_then(|_| {
                         self.rpc.prepare_signed_omni_pegout(
                             &self.peg_address,
@@ -1695,21 +1728,29 @@ impl L1BridgeWatcher {
             let broadcast_start = Instant::now();
             match self.broadcast_persisted_raw_tx(&txid, &raw_tx_hex) {
                 Ok(()) => {
-                    if let Err(e) = self.prove_in_flight_settled() {
-                        self.pending_pegouts.truncate(deferred_base_len);
-                        self.pending_pegouts.extend(blocked);
-                        self.pending_pegouts.extend(queue.into_iter());
-                        let _ = self.save_state();
-                        return Err(e);
+                    match self.classify_in_flight_payout() {
+                        Ok(PayoutProof::Settled) => {
+                            self.in_flight_pegout = None;
+                            self.save_state()?;
+                            sent.push(txid);
+                            pegout_pacer.wait_from(broadcast_start);
+                        }
+                        Ok(PayoutProof::Pending) => {
+                            // Keep the journal. Unsent exits stay queued for a later flush.
+                            self.pending_pegouts.truncate(deferred_base_len);
+                            self.pending_pegouts.extend(blocked.iter().cloned());
+                            self.pending_pegouts.extend(queue.into_iter());
+                            self.save_state()?;
+                            return Ok((sent, blocked));
+                        }
+                        Err(e) => {
+                            self.pending_pegouts.truncate(deferred_base_len);
+                            self.pending_pegouts.extend(blocked);
+                            self.pending_pegouts.extend(queue.into_iter());
+                            let _ = self.save_state();
+                            return Err(e);
+                        }
                     }
-                    if exit.asset_id != BTC_ASSET_ID {
-                        let slot = reserved_omni.entry(exit.asset_id).or_insert(0);
-                        *slot = slot.saturating_add(exit.amount_atomic);
-                    }
-                    self.in_flight_pegout = None;
-                    self.save_state()?;
-                    sent.push(txid);
-                    pegout_pacer.wait_from(broadcast_start);
                 }
                 Err(e) => {
                     // Keep the in-flight record. Re-queue only the unsent items
@@ -1742,12 +1783,7 @@ impl L1BridgeWatcher {
             return Ok(());
         };
         match self.rpc.wallet_payout_is_live(&flight.txid) {
-            Ok(true) => {
-                self.prove_in_flight_settled()?;
-                self.in_flight_pegout = None;
-                self.save_state()?;
-                return Ok(());
-            }
+            Ok(true) => return self.finish_reconcile_proof(),
             Ok(false) => {}
             Err(e) => {
                 return Err(format!(
@@ -1757,12 +1793,7 @@ impl L1BridgeWatcher {
             }
         }
         match self.broadcast_persisted_raw_tx(&flight.txid, &flight.raw_tx_hex) {
-            Ok(()) => {
-                self.prove_in_flight_settled()?;
-                self.in_flight_pegout = None;
-                self.save_state()?;
-                Ok(())
-            }
+            Ok(()) => self.finish_reconcile_proof(),
             Err(e) => Err(format!(
                 "in-flight peg-out txid {} outcome is unproven; operator review required: {e}",
                 flight.txid
@@ -1770,17 +1801,22 @@ impl L1BridgeWatcher {
         }
     }
 
-    fn require_omni_peg_balance(
-        &self,
-        property_id: u32,
-        amount_atomic: u64,
-        reserved_omni: &BTreeMap<u32, u64>,
-    ) -> Result<(), String> {
+    fn finish_reconcile_proof(&mut self) -> Result<(), String> {
+        match self.classify_in_flight_payout()? {
+            PayoutProof::Settled => {
+                self.in_flight_pegout = None;
+                self.save_state()?;
+                Ok(())
+            }
+            PayoutProof::Pending => Ok(()),
+        }
+    }
+
+    fn require_omni_peg_balance(&self, property_id: u32, amount_atomic: u64) -> Result<(), String> {
         let available = self
             .rpc
             .omni_available_balance(&self.peg_address, property_id)?;
-        let reserved = reserved_omni.get(&property_id).copied().unwrap_or(0);
-        let needed = amount_atomic.saturating_add(reserved);
+        let needed = amount_atomic;
         if available < needed {
             return Err(format!(
                 "peg address {} has Omni balance {available} below required {needed} for property {property_id}",
@@ -1790,9 +1826,8 @@ impl L1BridgeWatcher {
         Ok(())
     }
 
-    /// Prove the journaled payout is live and, for Omni, confirmed and valid.
-    /// Does not clear the journal.
-    fn prove_in_flight_settled(&self) -> Result<(), String> {
+    /// Classify the journaled payout. Does not clear the journal.
+    fn classify_in_flight_payout(&self) -> Result<PayoutProof, String> {
         let flight = self
             .in_flight_pegout
             .as_ref()
@@ -1812,16 +1847,18 @@ impl L1BridgeWatcher {
                 ));
             }
         }
-        if flight.pegout.asset_id != BTC_ASSET_ID {
-            self.rpc.require_valid_omni_payout(
+        if flight.pegout.asset_id == BTC_ASSET_ID {
+            return Ok(PayoutProof::Settled);
+        }
+        self.rpc
+            .classify_omni_payout(
                 &flight.txid,
                 &self.peg_address,
                 &flight.pegout.exit_address,
                 flight.pegout.asset_id,
                 flight.pegout.amount_atomic,
-            )?;
-        }
-        Ok(())
+            )
+            .map_err(|e| format!("operator review required: {e}"))
     }
 
     fn broadcast_persisted_raw_tx(&self, txid: &str, raw_tx_hex: &str) -> Result<(), String> {
