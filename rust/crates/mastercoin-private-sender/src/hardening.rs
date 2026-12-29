@@ -19,8 +19,9 @@ use std::io::Write;
 use std::path::Path;
 
 use mastercoin_ledger_core::{
-    shield_signing_bytes, LedgerNetwork, PrivateDeltaMode, PrivateProofVerifier, PrivateTransfer,
-    MAX_ENCRYPTED_MEMO_BYTES, MAX_HISTORICAL_MERKLE_ROOTS,
+    shield_signing_bytes, validate_canonical_digest, LedgerNetwork, PrivateDeltaMode,
+    PrivateProofVerifier, PrivateTransfer, EMPTY_LEAF, MAX_ENCRYPTED_MEMO_BYTES,
+    MAX_HISTORICAL_MERKLE_ROOTS, MAX_STARK_PROOF_BYTES, NOTE_TREE_CAPACITY, NOTE_TREE_ENTRY_CAP,
 };
 use mastercoin_shielded::keccak::{sha3_256, shake256};
 use mastercoin_shielded::pq_kem::{x25519, x25519_base};
@@ -495,13 +496,108 @@ fn prefix_root(network: LedgerNetwork, leaves: &[[u8; 32]], count: usize) -> Opt
     Some(tree.root().to_bytes())
 }
 
-/// Full verification gate for a scanned transfer, mirroring what consensus
-/// checks before accepting one: the statement must be proven against a
-/// Merkle root this wallet actually knows (the root of the leaves preceding
-/// this transfer, allowing the same `MAX_HISTORICAL_MERKLE_ROOTS` historical
-/// window as the pool), the STARK proof must verify, and mode/`shield_auth`
-/// must agree (with a valid ECDSA shield authorization for `Shield`).
-/// Anything else is an unverified/forged transfer and must never be credited.
+/// Cheap, locally checkable consensus-shape gate for a scanned transfer:
+/// blob size caps, canonical digests, in-transfer nullifier/commitment
+/// uniqueness, exact mode/delta/binding/authorization agreement (including
+/// on-curve compressed pubkeys and the ECDSA shield authorization), and
+/// the note-tree entry-cap / terminal-drain rules for a transfer whose
+/// commitments are not already in the tree.
+///
+/// Returns `Some(terminal_drain)` if the shape is acceptable, `None` to
+/// refuse. This is deliberately only the subset of consensus a standalone
+/// `PrivateTransfer` can prove: it cannot show L1 funding for a `Shield`
+/// or global nullifier freshness, so passing it never makes a note
+/// confirmed (see `Wallet::scan_transfer`).
+fn scanned_transfer_shape_ok(
+    network: LedgerNetwork,
+    leaves_len: usize,
+    already_in_tree: bool,
+    pt: &PrivateTransfer,
+) -> Option<bool> {
+    let st = &pt.statement;
+    if pt.stark_proof.len() > MAX_STARK_PROOF_BYTES
+        || pt.encrypted_memos.len() > MAX_ENCRYPTED_MEMO_BYTES
+    {
+        return None;
+    }
+    for d in [
+        &st.merkle_root,
+        &st.nullifiers[0],
+        &st.nullifiers[1],
+        &st.new_commitments[0],
+        &st.new_commitments[1],
+    ] {
+        if validate_canonical_digest(d).is_err() {
+            return None;
+        }
+    }
+    if st.nullifiers[0] == st.nullifiers[1]
+        || st.new_commitments[0] == st.new_commitments[1]
+        || st.new_commitments[0] == EMPTY_LEAF
+        || st.new_commitments[1] == EMPTY_LEAF
+    {
+        return None;
+    }
+    let auth_ok = match st.mode {
+        PrivateDeltaMode::Transfer => {
+            st.delta_amount == 0 && st.bound_account.is_none() && pt.shield_auth.is_none()
+        }
+        PrivateDeltaMode::Shield => {
+            st.delta_amount > 0
+                && st.delta_amount <= i64::MAX as u64
+                && pt.shield_auth.as_ref().is_some_and(|auth| {
+                    mastercoin_tx::validate_compressed_pubkey(&auth.from).is_ok()
+                })
+                && verify_shield_auth(network, pt)
+        }
+        PrivateDeltaMode::Unshield => {
+            st.delta_amount > 0
+                && st.delta_amount <= i64::MAX as u64
+                && pt.shield_auth.is_none()
+                && st.bound_account.as_ref().is_some_and(|to| {
+                    mastercoin_tx::validate_compressed_pubkey(to).is_ok()
+                })
+        }
+    };
+    if !auth_ok {
+        return None;
+    }
+    if already_in_tree {
+        return Some(false);
+    }
+    let note_count = leaves_len as u64;
+    if st.mode != PrivateDeltaMode::Unshield && note_count > NOTE_TREE_ENTRY_CAP - 2 {
+        return None;
+    }
+    let terminal_drain =
+        st.mode == PrivateDeltaMode::Unshield && note_count > NOTE_TREE_CAPACITY - 2;
+    if terminal_drain {
+        // Consensus inserts nothing in terminal drain mode and requires
+        // both outputs to be the canonical zero-value commitments bound
+        // to the spent nullifiers.
+        let expected0 = Plonky3PrivateVerifier
+            .terminal_drain_zero_commitment(network, st.asset, &st.nullifiers[0])
+            .ok()?;
+        let expected1 = Plonky3PrivateVerifier
+            .terminal_drain_zero_commitment(network, st.asset, &st.nullifiers[1])
+            .ok()?;
+        if st.new_commitments[0] != expected0 || st.new_commitments[1] != expected1 {
+            return None;
+        }
+    } else if note_count > NOTE_TREE_CAPACITY - 2 {
+        return None;
+    }
+    Some(terminal_drain)
+}
+
+/// Proof gate for a scanned transfer: the statement must be proven against
+/// a Merkle root this wallet actually knows (the root of the leaves
+/// preceding this transfer, allowing the same
+/// `MAX_HISTORICAL_MERKLE_ROOTS` historical window as the pool) and the
+/// STARK proof must verify. Passing this gate proves the statement is
+/// well-formed against a known root; it does not prove consensus accepted
+/// the transfer (L1 funding and global nullifier freshness are not
+/// observable from a standalone transfer).
 fn scanned_transfer_verified(
     network: LedgerNetwork,
     leaves: &[[u8; 32]],
@@ -509,15 +605,6 @@ fn scanned_transfer_verified(
     pt: &PrivateTransfer,
 ) -> bool {
     let st = &pt.statement;
-    let auth_ok = match st.mode {
-        PrivateDeltaMode::Transfer | PrivateDeltaMode::Unshield => pt.shield_auth.is_none(),
-        PrivateDeltaMode::Shield => verify_shield_auth(network, pt),
-    };
-    if !auth_ok {
-        return false;
-    }
-    // Known-root check first: it is the cheap refusal for a proof honestly
-    // generated against a fabricated tree this wallet never observed.
     let mut count = first_leaf;
     let mut known_root = false;
     for _ in 0..MAX_HISTORICAL_MERKLE_ROOTS {
@@ -643,24 +730,68 @@ impl Wallet {
     /// each decrypted note hashes to one of `new_commitments`, and record discovered notes.
     /// Returns the number of newly discovered notes.
     ///
-    /// The transfer itself is verified first (known Merkle root, STARK proof,
-    /// and shield authorization; see `scanned_transfer_verified`). A forged or
-    /// otherwise unverified transfer is skipped with `Ok(0)` and mutates
-    /// neither `leaves` nor `notes`, so it can never be credited as confirmed
-    /// and can never DoS block scanning.
+    /// Untrusted input never makes this return `Err`: every refusal below
+    /// is `Ok(0)` with no mutation, so a forged transfer can neither credit
+    /// a note nor DoS a scanner loop that propagates errors. Refusals, in
+    /// order: a commitment collision that is not the exact even-aligned
+    /// pair already in `leaves`; an odd local leaf count (a canonical tree
+    /// only grows in pairs); any locally checkable consensus-shape
+    /// violation (`scanned_transfer_shape_ok`); a nullifier or shield
+    /// authorization already seen locally (double-spend / shield-nonce
+    /// replay); or a failed known-root + STARK proof check
+    /// (`scanned_transfer_verified`).
+    ///
+    /// A standalone transfer cannot prove that consensus accepted it: L1
+    /// funding for a `Shield` and global nullifier freshness are only
+    /// observable from canonical chain state. Discovered notes are
+    /// therefore recorded with `confirmed: false` (exactly like locally
+    /// prepared outputs) and only `sync_from_wal` against a canonical WAL
+    /// may confirm them; a consensus-rejected scanned transfer can then
+    /// never wedge that sync.
     pub fn scan_transfer(&mut self, pt: &PrivateTransfer) -> SResult<usize> {
         let cms = pt.statement.new_commitments;
-        let (first_leaf, already_in_tree) =
-            if let Some(pos) = self.leaves.iter().position(|l| l == &cms[0]) {
-                if self.leaves.get(pos + 1) != Some(&cms[1]) {
-                    return Err("diverged note tree for existing commitment".into());
+        let pos0 = self.leaves.iter().position(|l| l == &cms[0]);
+        let pos1 = self.leaves.iter().position(|l| l == &cms[1]);
+        let (first_leaf, already_in_tree) = match (pos0, pos1) {
+            (Some(p), Some(q)) if p % 2 == 0 && q == p + 1 => (p, true),
+            (None, None) => (self.leaves.len(), false),
+            _ => return Ok(0),
+        };
+        if !already_in_tree && self.leaves.len() % 2 != 0 {
+            return Ok(0);
+        }
+        let Some(terminal_drain) =
+            scanned_transfer_shape_ok(self.network, self.leaves.len(), already_in_tree, pt)
+        else {
+            return Ok(0);
+        };
+        if !already_in_tree {
+            if pt
+                .statement
+                .nullifiers
+                .iter()
+                .any(|nf| self.seen_nullifiers.contains(nf))
+            {
+                return Ok(0);
+            }
+            if let Some(auth) = &pt.shield_auth {
+                if self.seen_shield_auths.contains(&(auth.from, auth.nonce)) {
+                    return Ok(0);
                 }
-                (pos, true)
-            } else {
-                (self.leaves.len(), false)
-            };
+                if let Ok(own) = self.btc_key() {
+                    if auth.from == own.compressed_pubkey() && auth.nonce < self.shield_nonce {
+                        return Ok(0);
+                    }
+                }
+            }
+        }
 
         if !scanned_transfer_verified(self.network, &self.leaves, first_leaf, pt) {
+            return Ok(0);
+        }
+        self.record_seen_transfer(pt);
+        if terminal_drain {
+            self.terminal_drain_mode = true;
             return Ok(0);
         }
         if !already_in_tree {
@@ -689,7 +820,7 @@ impl Wallet {
             let Ok(Some(memo)) = decrypt_note_memo(view_sk.as_bytes(), rec) else {
                 continue;
             };
-            if memo.network != self.network || memo.asset != pt.statement.asset {
+            if memo.network != self.network || memo.asset != pt.statement.asset || memo.amount == 0 {
                 continue;
             }
             let expected_cm = OutputNoteWitness {
@@ -718,7 +849,7 @@ impl Wallet {
                     salt: memo.salt,
                     leaf,
                     spent: false,
-                    confirmed: true,
+                    confirmed: false,
                 });
                 discovered += 1;
             }
@@ -734,6 +865,11 @@ impl Wallet {
         chain_leaves: &[[u8; 32]],
         spent_nullifiers: &[[u8; 32]],
     ) -> (usize, usize, usize) {
+        for nf in spent_nullifiers {
+            if !self.seen_nullifiers.contains(nf) {
+                self.seen_nullifiers.push(*nf);
+            }
+        }
         self.leaves = chain_leaves.to_vec();
         let (sk, pk_hash) = self.stark_keypair();
         let mut pruned = 0usize;
@@ -784,7 +920,9 @@ mod tests {
 
     #[test]
     fn encrypted_wallet_roundtrip_and_tamper_refusal() {
-        let w = Wallet::generate(LedgerNetwork::Signet);
+        let mut w = Wallet::generate(LedgerNetwork::Signet);
+        w.seen_nullifiers.push([0xabu8; 32]);
+        w.seen_shield_auths.push(([0x02u8; 33], 7));
         let dir = std::env::temp_dir().join(format!("mcpt-enc-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("wallet.mcw");
@@ -806,6 +944,10 @@ mod tests {
         let loaded = Wallet::load_encrypted(&path, "correct-horse-battery").expect("load");
         assert_eq!(loaded.private_address(), w.private_address());
         assert_eq!(loaded.viewing_pubkey(), w.viewing_pubkey());
+        // Replay-tracking state must survive persistence, or a restart
+        // would reopen the double-spend replay window.
+        assert_eq!(loaded.seen_nullifiers, w.seen_nullifiers);
+        assert_eq!(loaded.seen_shield_auths, w.seen_shield_auths);
 
         // Tampered ciphertext bit fails MAC check
         let mut raw = fs::read(&path).unwrap();
@@ -1042,11 +1184,336 @@ mod tests {
         assert_eq!(bob.unspent_balance(ASSET_MSC), 0);
         assert_eq!(bob.leaves.len(), 2, "forged transfer must not append leaves");
 
-        // The genuine, verified transfer still credits exactly one confirmed note.
+        // The genuine, verified transfer still credits exactly one note.
+        // A standalone scan cannot prove consensus acceptance, so the note
+        // stays unconfirmed until canonical WAL sync confirms it.
         assert_eq!(bob.scan_transfer(&transfer.pt).expect("scan genuine transfer"), 1);
         assert_eq!(bob.notes.len(), 1);
         assert_eq!(bob.notes[0].amount, 40);
-        assert!(bob.notes[0].confirmed, "verified scanned note is confirmed");
+        assert!(!bob.notes[0].confirmed, "scanned note is unconfirmed before WAL sync");
         assert_eq!(bob.leaves.len(), 4);
+        bob.sync_from_wal(&pool.snapshot()).expect("wal sync");
+        assert!(bob.notes[0].confirmed, "WAL sync confirms the scanned note");
+    }
+
+    /// Attack (B-1a): an unfunded `Shield` from a throwaway wallet has a
+    /// valid self-signed authorization and a valid dummy-input proof, but
+    /// consensus rejects it for lack of L1 funding. Scanning it must never
+    /// mint a confirmed note, and it must never wedge WAL sync.
+    #[test]
+    fn scan_transfer_unfunded_shield_never_confirmed_and_never_wedges_wal() {
+        let net = LedgerNetwork::Regtest;
+        let mut alice = Wallet::generate(net);
+        let mut bob = Wallet::generate(net);
+        let mut pool = Pool::new(net);
+
+        let shield = alice
+            .prepare_with_memos(PrivateDeltaMode::Shield, ASSET_MSC, 100, None, None, None)
+            .expect("prepare genuine shield");
+        assert_eq!(
+            pool.apply_wire(&wire::encode(net, &shield.pt), Some([0x41u8; 36])),
+            MCPT_OK
+        );
+        alice.apply_prepared(&shield);
+        assert_eq!(bob.scan_transfer(&shield.pt).expect("scan shield"), 0);
+
+        // Attacker with 0 MSC on L1 proves against the public known root.
+        let mut attacker = Wallet::generate(net);
+        attacker.leaves = shield.pt.statement.new_commitments.to_vec();
+        let bob_addr = bob.private_address();
+        let bob_vpk = bob.viewing_pubkey();
+        let forged = attacker
+            .prepare_with_memos(
+                PrivateDeltaMode::Shield,
+                ASSET_MSC,
+                1_000_000_000,
+                Some(&bob_addr),
+                Some(&bob_vpk),
+                None,
+            )
+            .expect("prepare unfunded shield");
+        assert_ne!(
+            pool.apply_wire(&wire::encode(net, &forged.pt), None),
+            MCPT_OK,
+            "consensus must reject the unfunded shield"
+        );
+
+        let discovered = bob.scan_transfer(&forged.pt).expect("scan unfunded shield");
+        assert!(
+            bob.notes.iter().all(|n| !n.confirmed),
+            "a scanned shield can never be confirmed without canonical WAL evidence \
+             (discovered {discovered})"
+        );
+        // WAL sync against the canonical pool must succeed and must leave
+        // the forged note unspendable with the canonical leaf count.
+        bob.sync_from_wal(&pool.snapshot())
+            .expect("unfunded scanned shield must not wedge WAL sync");
+        assert_eq!(bob.leaves.len(), 2, "canonical WAL leaves replace scanned leaves");
+        assert!(
+            bob.notes.iter().all(|n| n.spent || !n.confirmed),
+            "forged note must not survive WAL sync as confirmed unspent"
+        );
+        assert_eq!(
+            bob.notes.iter().filter(|n| !n.spent && n.confirmed).count(),
+            0
+        );
+    }
+
+    /// Attack (B-1b): replaying transfers that spend an already-unshielded
+    /// note (consensus: nullifier already spent) must not credit fresh
+    /// confirmed balance each time, and must not wedge WAL sync.
+    #[test]
+    fn scan_transfer_double_spend_replay_never_confirmed_and_never_wedges_wal() {
+        let net = LedgerNetwork::Regtest;
+        let mut alice = Wallet::generate(net);
+        let mut bob = Wallet::generate(net);
+        let mut pool = Pool::new(net);
+
+        let shield = alice
+            .prepare_with_memos(PrivateDeltaMode::Shield, ASSET_MSC, 100, None, None, None)
+            .expect("prepare shield");
+        assert_eq!(
+            pool.apply_wire(&wire::encode(net, &shield.pt), Some([0x51u8; 36])),
+            MCPT_OK
+        );
+        alice.apply_prepared(&shield);
+        let alice_before_unshield = alice.clone();
+
+        // Alice legitimately unshields the full 100; pool supply is now 0.
+        let alice_pk = alice.btc_key().expect("btc key").compressed_pubkey();
+        let unshield = alice
+            .prepare_with_memos(
+                PrivateDeltaMode::Unshield,
+                ASSET_MSC,
+                100,
+                None,
+                None,
+                Some(alice_pk),
+            )
+            .expect("prepare unshield");
+        assert_eq!(pool.apply_wire(&wire::encode(net, &unshield.pt), None), MCPT_OK);
+        alice.apply_prepared(&unshield);
+
+        // Two conflicting replays of the spent note, each paying Bob 100.
+        let bob_addr = bob.private_address();
+        let bob_vpk = bob.viewing_pubkey();
+        let mut replays = Vec::new();
+        for _ in 0..2 {
+            let replay = alice_before_unshield
+                .prepare_with_memos(
+                    PrivateDeltaMode::Transfer,
+                    ASSET_MSC,
+                    100,
+                    Some(&bob_addr),
+                    Some(&bob_vpk),
+                    None,
+                )
+                .expect("prepare double-spend replay");
+            assert_ne!(
+                pool.apply_wire(&wire::encode(net, &replay.pt), None),
+                MCPT_OK,
+                "consensus must reject the double-spend replay"
+            );
+            replays.push(replay);
+        }
+
+        // Bob who scanned the genuine spend must refuse both replays outright.
+        assert_eq!(bob.scan_transfer(&shield.pt).expect("scan shield"), 0);
+        assert_eq!(bob.scan_transfer(&unshield.pt).expect("scan unshield"), 0);
+        for replay in &replays {
+            assert_eq!(
+                bob.scan_transfer(&replay.pt).expect("scan replay"),
+                0,
+                "replay of an already-scanned nullifier must be refused"
+            );
+        }
+        assert!(bob.notes.is_empty(), "double-spend replays must credit nothing");
+        assert_eq!(bob.leaves.len(), 4);
+
+        // Bob who missed the genuine spend may discover at most one
+        // unconfirmed note from the replays, never a second replay credit,
+        // and WAL sync must still succeed and neutralize it.
+        let mut bob2 = Wallet::from_seed_for_test(net, *bob.seed_bytes());
+        assert_eq!(bob2.scan_transfer(&shield.pt).expect("scan shield"), 0);
+        let first = bob2.scan_transfer(&replays[0].pt).expect("scan replay 1");
+        let second = bob2.scan_transfer(&replays[1].pt).expect("scan replay 2");
+        assert!(first <= 1 && second == 0, "second replay must be refused ({first}, {second})");
+        assert!(bob2.notes.len() <= 1, "replays must not stack credits");
+        assert!(
+            bob2.notes.iter().all(|n| !n.confirmed),
+            "replay-discovered notes must stay unconfirmed until WAL sync"
+        );
+        bob2.sync_from_wal(&pool.snapshot())
+            .expect("double-spend replay must not wedge WAL sync");
+        assert_eq!(bob2.leaves.len(), 4);
+        assert_eq!(
+            bob2.notes.iter().filter(|n| !n.spent && n.confirmed).count(),
+            0,
+            "replay note must not survive WAL sync as confirmed unspent"
+        );
+    }
+
+    /// Attacks (B-2a/B-2b): a garbage-proof commitment collision must be
+    /// skipped with `Ok(0)` (never `Err`), and consensus-invalid transfers
+    /// (oversized memo blob) must not append leaves.
+    #[test]
+    fn scan_transfer_collision_and_oversized_memo_are_skipped_without_mutation() {
+        let net = LedgerNetwork::Regtest;
+        let mut alice = Wallet::generate(net);
+        let mut bob = Wallet::generate(net);
+        let mut pool = Pool::new(net);
+
+        let shield = alice
+            .prepare_with_memos(PrivateDeltaMode::Shield, ASSET_MSC, 100, None, None, None)
+            .expect("prepare shield");
+        assert_eq!(
+            pool.apply_wire(&wire::encode(net, &shield.pt), Some([0x61u8; 36])),
+            MCPT_OK
+        );
+        alice.apply_prepared(&shield);
+        let bob_addr = bob.private_address();
+        let bob_vpk = bob.viewing_pubkey();
+        let transfer = alice
+            .prepare_with_memos(
+                PrivateDeltaMode::Transfer,
+                ASSET_MSC,
+                40,
+                Some(&bob_addr),
+                Some(&bob_vpk),
+                None,
+            )
+            .expect("prepare transfer");
+        assert_eq!(pool.apply_wire(&wire::encode(net, &transfer.pt), None), MCPT_OK);
+
+        assert_eq!(bob.scan_transfer(&shield.pt).expect("scan shield"), 0);
+
+        // 0-cost forged collision: cms[0] reuses a known leaf, cms[1] differs.
+        let mut collision = transfer.pt.clone();
+        collision.statement.new_commitments = [
+            shield.pt.statement.new_commitments[0],
+            StarkDigest([7, 1, 1, 1, 1, 1, 1, 1]).to_bytes(),
+        ];
+        collision.stark_proof = b"garbage".to_vec();
+        assert_eq!(
+            bob.scan_transfer(&collision).expect("collision must not error (scanner DoS)"),
+            0
+        );
+        assert_eq!(bob.leaves.len(), 2, "collision must not mutate leaves");
+        assert!(bob.notes.is_empty());
+
+        // 513-byte memo blob (consensus cap is 512): proof still verifies
+        // because memos are outside the statement, so only the explicit
+        // length gate can refuse it before leaf insertion.
+        let mut oversized = transfer.pt.clone();
+        oversized.encrypted_memos = vec![0u8; 513];
+        assert_eq!(bob.scan_transfer(&oversized).expect("scan oversized"), 0);
+        assert_eq!(bob.leaves.len(), 2, "oversized-memo transfer must not append leaves");
+        assert!(bob.notes.is_empty());
+
+        // The genuine transfer still scans and discovers Bob's note.
+        assert_eq!(bob.scan_transfer(&transfer.pt).expect("scan genuine"), 1);
+        assert_eq!(bob.leaves.len(), 4);
+        assert_eq!(bob.notes.len(), 1);
+        assert!(!bob.notes[0].confirmed, "scanned notes stay unconfirmed until WAL sync");
+        bob.sync_from_wal(&pool.snapshot()).expect("wal sync");
+        assert!(bob.notes[0].confirmed, "WAL sync confirms the genuine note");
+    }
+
+    /// Attack (B-2b): an `Unshield` whose bound account is an off-curve
+    /// compressed pubkey is rejected by consensus and must not append leaves.
+    #[test]
+    fn scan_transfer_off_curve_unshield_does_not_append_leaves() {
+        let net = LedgerNetwork::Regtest;
+        let mut alice = Wallet::generate(net);
+        let mut bob = Wallet::generate(net);
+        let mut pool = Pool::new(net);
+
+        let shield = alice
+            .prepare_with_memos(PrivateDeltaMode::Shield, ASSET_MSC, 100, None, None, None)
+            .expect("prepare shield");
+        assert_eq!(
+            pool.apply_wire(&wire::encode(net, &shield.pt), Some([0x71u8; 36])),
+            MCPT_OK
+        );
+        alice.apply_prepared(&shield);
+
+        let mut off_curve = [0u8; 33];
+        off_curve[0] = 0x02;
+        assert!(mastercoin_tx::validate_compressed_pubkey(&off_curve).is_err());
+        let bad_unshield = alice
+            .prepare_with_memos(
+                PrivateDeltaMode::Unshield,
+                ASSET_MSC,
+                40,
+                None,
+                None,
+                Some(off_curve),
+            )
+            .expect("prepare off-curve unshield");
+        assert_ne!(
+            pool.apply_wire(&wire::encode(net, &bad_unshield.pt), None),
+            MCPT_OK,
+            "consensus must reject the off-curve unshield"
+        );
+
+        assert_eq!(bob.scan_transfer(&shield.pt).expect("scan shield"), 0);
+        assert_eq!(bob.scan_transfer(&bad_unshield.pt).expect("scan bad unshield"), 0);
+        assert_eq!(bob.leaves.len(), 2, "off-curve unshield must not append leaves");
+        assert!(bob.notes.is_empty());
+    }
+
+    /// Capacity gates (B-2b): in exit-only mode a scanned `Transfer` must
+    /// be refused before any root/proof work, and in terminal-drain mode a
+    /// scanned `Unshield` with non-canonical commitments must be refused
+    /// without inserting leaves.
+    #[test]
+    fn scan_transfer_refuses_entry_cap_and_terminal_drain_violations() {
+        let net = LedgerNetwork::Regtest;
+        let mut alice = Wallet::generate(net);
+        let bob = Wallet::generate(net);
+        let mut pool = Pool::new(net);
+
+        let shield = alice
+            .prepare_with_memos(PrivateDeltaMode::Shield, ASSET_MSC, 100, None, None, None)
+            .expect("prepare shield");
+        assert_eq!(
+            pool.apply_wire(&wire::encode(net, &shield.pt), Some([0x81u8; 36])),
+            MCPT_OK
+        );
+        alice.apply_prepared(&shield);
+        let bob_addr = bob.private_address();
+        let bob_vpk = bob.viewing_pubkey();
+        let transfer = alice
+            .prepare_with_memos(
+                PrivateDeltaMode::Transfer,
+                ASSET_MSC,
+                40,
+                Some(&bob_addr),
+                Some(&bob_vpk),
+                None,
+            )
+            .expect("prepare transfer");
+
+        let filler = StarkDigest([3, 1, 4, 1, 5, 9, 2, 6]).to_bytes();
+        // NOTE_TREE_ENTRY_CAP is 349_524 leaves: past it only Unshield may enter.
+        let mut bob_full = Wallet::from_seed_for_test(net, *bob.seed_bytes());
+        bob_full.leaves = vec![filler; 349_524];
+        assert_eq!(bob_full.scan_transfer(&transfer.pt).expect("scan at entry cap"), 0);
+        assert_eq!(bob_full.leaves.len(), 349_524, "entry-cap scan must not append leaves");
+        assert!(bob_full.notes.is_empty());
+
+        // Terminal drain (past 1_048_574 leaves): Unshield must carry the
+        // canonical zero commitments and inserts nothing. A transfer-shaped
+        // pair of commitments is not canonical, so it is refused as-is.
+        let mut drain_pt = transfer.pt.clone();
+        drain_pt.statement.mode = PrivateDeltaMode::Unshield;
+        drain_pt.statement.delta_amount = 40;
+        drain_pt.statement.bound_account =
+            Some(alice.btc_key().expect("btc key").compressed_pubkey());
+        let mut bob_drain = Wallet::from_seed_for_test(net, *bob.seed_bytes());
+        bob_drain.leaves = vec![filler; 1_048_576];
+        assert_eq!(bob_drain.scan_transfer(&drain_pt).expect("scan terminal drain"), 0);
+        assert_eq!(bob_drain.leaves.len(), 1_048_576, "terminal drain must not append leaves");
+        assert!(bob_drain.notes.is_empty());
     }
 }

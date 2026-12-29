@@ -156,6 +156,17 @@ pub struct Wallet {
     /// (`NOTE_TREE_CAPACITY`): only zero-change `Unshield` drains are valid
     /// and new commitments are not inserted into `leaves`.
     pub terminal_drain_mode: bool,
+    /// Nullifiers from every transfer this wallet has accepted locally
+    /// (scanned, prepared, WAL-synced, or reconciled). Scanning refuses any
+    /// later transfer that reuses one, so a double-spend replay against a
+    /// historical root cannot credit a second note. This is a local view
+    /// only: a standalone scanned transfer cannot prove a nullifier is
+    /// globally unspent, which is why scanned notes stay unconfirmed until
+    /// canonical WAL sync.
+    pub seen_nullifiers: Vec<[u8; 32]>,
+    /// `(from, nonce)` pairs from every `Shield` authorization accepted
+    /// locally, used to refuse replayed shield nonces while scanning.
+    pub seen_shield_auths: Vec<([u8; 33], u64)>,
 }
 
 impl std::fmt::Debug for Wallet {
@@ -192,6 +203,8 @@ impl Wallet {
             leaves: Vec::new(),
             notes: Vec::new(),
             terminal_drain_mode: false,
+            seen_nullifiers: Vec::new(),
+            seen_shield_auths: Vec::new(),
         }
     }
     pub fn generate(network: LedgerNetwork) -> Wallet {
@@ -203,6 +216,8 @@ impl Wallet {
             leaves: Vec::new(),
             notes: Vec::new(),
             terminal_drain_mode: false,
+            seen_nullifiers: Vec::new(),
+            seen_shield_auths: Vec::new(),
         };
         zeroize_bytes(&mut seed);
         w
@@ -217,9 +232,23 @@ impl Wallet {
             leaves: Vec::new(),
             notes: Vec::new(),
             terminal_drain_mode: false,
+            seen_nullifiers: Vec::new(),
+            seen_shield_auths: Vec::new(),
         };
         zeroize_bytes(&mut seed);
         w
+    }
+    /// Record a transfer's nullifiers (and shield authorization, if any)
+    /// as locally seen, without duplicates. Used by every local acceptance
+    /// path so scanning can refuse nullifier/shield-nonce replays.
+    pub(crate) fn record_seen_transfer(&mut self, pt: &PrivateTransfer) {
+        for nf in &pt.statement.nullifiers {
+            if !self.seen_nullifiers.contains(nf) { self.seen_nullifiers.push(*nf); }
+        }
+        if let Some(auth) = &pt.shield_auth {
+            let entry = (auth.from, auth.nonce);
+            if !self.seen_shield_auths.contains(&entry) { self.seen_shield_auths.push(entry); }
+        }
     }
     pub fn is_terminal_drain_mode(&self) -> bool {
         self.terminal_drain_mode || (self.leaves.len() as u64) > NOTE_TREE_CAPACITY - 2
@@ -278,11 +307,14 @@ impl Wallet {
             s.push_str(&format!("note={},{},{},{},{},{}\n", n.asset, n.amount, hex::encode(&sb), n.leaf, n.spent as u8, n.confirmed as u8));
             zeroize_bytes(&mut sb);
         }
+        for nf in &self.seen_nullifiers { s.push_str(&format!("seen_nullifier={}\n", hex::encode(nf))); }
+        for (from, nonce) in &self.seen_shield_auths { s.push_str(&format!("seen_shield={},{}\n", hex::encode(from), nonce)); }
         s
     }
     pub(crate) fn parse_plaintext(text: &str) -> SResult<Wallet> {
         let (mut network, mut seed, mut nonce) = (None, None, 0u64);
         let (mut leaves, mut notes) = (Vec::new(), Vec::new());
+        let (mut seen_nullifiers, mut seen_shield_auths) = (Vec::new(), Vec::new());
         for line in text.lines() {
             let (k, v) = line.split_once('=').ok_or("corrupt wallet line")?;
             match k {
@@ -313,6 +345,12 @@ impl Wallet {
                         // previously observed so a vanished confirmed note still fails closed.
                         confirmed: p.get(5).map(|v| *v == "1").unwrap_or(true) });
                 }
+                "seen_nullifier" => { let b = hex::decode(v).map_err(|_| "bad seen nullifier")?; seen_nullifiers.push(<[u8; 32]>::try_from(&b[..]).map_err(|_| "bad seen nullifier")?); }
+                "seen_shield" => {
+                    let (acct, n) = v.split_once(',').ok_or("bad seen shield")?;
+                    let b = hex::decode(acct).map_err(|_| "bad seen shield")?;
+                    seen_shield_auths.push((<[u8; 33]>::try_from(&b[..]).map_err(|_| "bad seen shield")?, n.parse().map_err(|_| "bad seen shield")?));
+                }
                 _ => return Err(format!("unknown wallet key {k}")),
             }
         }
@@ -325,6 +363,8 @@ impl Wallet {
             leaves,
             notes,
             terminal_drain_mode,
+            seen_nullifiers,
+            seen_shield_auths,
         };
         zeroize_bytes(&mut seed_val);
         Ok(w)
@@ -778,6 +818,7 @@ impl Wallet {
     /// the built transaction will be submitted; there is no reorg
     /// tracking in this first sender.
     pub fn apply_prepared(&mut self, p: &Prepared) {
+        self.record_seen_transfer(&p.pt);
         for &i in &p.spent { self.notes[i].spent = true; }
         let terminal_drain =
             p.pt.statement.mode == PrivateDeltaMode::Unshield && self.is_terminal_drain_mode();

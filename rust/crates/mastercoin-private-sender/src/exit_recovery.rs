@@ -366,6 +366,11 @@ pub fn sync_wallet_from_wal(wallet: &mut Wallet, wal_bytes: &[u8]) -> SResult<Wa
     }
 
     wallet.leaves = sync.leaves;
+    for nf in &sync.spent_nullifiers {
+        if !wallet.seen_nullifiers.contains(nf) {
+            wallet.seen_nullifiers.push(*nf);
+        }
+    }
     wallet.terminal_drain_mode = sync.terminal_drain_mode;
     if let Ok(btc_key) = wallet.btc_key() {
         let acct = btc_key.compressed_pubkey();
@@ -416,8 +421,9 @@ pub fn recover_wallet_from_seed_and_wires(
     let (sk, my_pk) = wallet.stark_keypair();
     // The MCPM1 viewing key is also derived purely from the seed, so an
     // incoming memo payment is recoverable from the seed alone too.
-    let (view_sk, _) = wallet.viewing_keypair();
-    let view_sk = ZeroizeBuf(view_sk);
+    let (mut raw_view_sk, _) = wallet.viewing_keypair();
+    let view_sk = ZeroizeBuf(raw_view_sk);
+    zeroize_bytes(&mut raw_view_sk);
     let my_acct = wallet.btc_key()?.compressed_pubkey();
     let mut spent_nullifiers: BTreeSet<[u8; 32]> = BTreeSet::new();
     let mut seen_commitments: BTreeSet<[u8; 32]> = BTreeSet::new();
@@ -444,6 +450,7 @@ pub fn recover_wallet_from_seed_and_wires(
         {
             return Err("duplicate note commitment in on-chain wire stream".into());
         }
+        wallet.record_seen_transfer(&pt);
 
         if st.mode == PrivateDeltaMode::Shield {
             if let Some(auth) = &pt.shield_auth {
@@ -541,6 +548,11 @@ pub fn recover_wallet_from_seed_and_wires(
     }
 
     wallet.terminal_drain_mode = (wallet.leaves.len() as u64) > NOTE_TREE_CAPACITY - 2;
+    for nf in &spent_nullifiers {
+        if !wallet.seen_nullifiers.contains(nf) {
+            wallet.seen_nullifiers.push(*nf);
+        }
+    }
 
     // Re-pass spent nullifiers in case a recovered note was spent in a later tx.
     let flags: Vec<bool> = wallet
