@@ -233,7 +233,22 @@ impl OmniRpcClient {
         match self.call_raw("gettransaction", &format!(r#"["{txid}"]"#)) {
             Ok(resp) => {
                 prove_wallet_tx_live(&resp)?;
-                Ok(true)
+                let confirmations = extract_json_i64(&resp, "confirmations").unwrap_or(0);
+                if confirmations > 0 {
+                    return Ok(true);
+                }
+                // confirmations == 0 also covers a wallet tx evicted from the mempool.
+                match self.call_raw("getmempoolentry", &format!(r#"["{txid}"]"#)) {
+                    Ok(_) => Ok(true),
+                    Err(e) => {
+                        let lower = e.to_ascii_lowercase();
+                        if lower.contains("transaction not in mempool") {
+                            Ok(false)
+                        } else {
+                            Err(e)
+                        }
+                    }
+                }
             }
             Err(e) => {
                 let lower = e.to_ascii_lowercase();
@@ -918,6 +933,10 @@ pub struct ThresholdPegoutSettlement {
     pub signers_hex: Vec<String>,
     /// `false` after the intent is persisted and before broadcast is confirmed.
     pub broadcast: bool,
+    /// Queued exit claimed by this settlement. Empty when the caller did not queue one.
+    pub pegout_uid: String,
+    /// True once that queued exit has been removed for this settlement.
+    pub pending_dequeued: bool,
 }
 
 /// In-flight flush peg-out journal (N4). The signed raw transaction and its
@@ -992,6 +1011,8 @@ pub struct L1BridgeWatcher {
     /// When true, `flush_pegouts_for_epoch` refuses single-node `sendtoaddress` for `BTC_ASSET_ID = 0`
     /// and requires threshold-signed peg-outs via `broadcast_btc_threshold_pegout`.
     pub require_threshold_for_btc_pegouts: bool,
+    /// Network used to admit peg-out destinations. Inferred from `peg_address` when it parses.
+    pub network: Network,
 }
 
 const BRIDGE_STATE_SCHEMA: &str = "mastercoin-bridge-state-v1";
@@ -1007,11 +1028,15 @@ impl L1BridgeWatcher {
         allowed_assets: &[u32],
         min_confirmations: u64,
     ) -> Self {
+        let peg_address = peg_address.into();
+        let network = Address::parse(&peg_address)
+            .map(|addr| addr.network)
+            .unwrap_or(Network::Testnet);
         Self {
             rpc,
             pool_addr: pool_addr.into(),
             pool_admin_token_hex: pool_admin_token_hex.into(),
-            peg_address: peg_address.into(),
+            peg_address,
             allowed_assets: allowed_assets.iter().copied().collect(),
             min_confirmations,
             pegout_delay_epochs: 0,
@@ -1030,6 +1055,7 @@ impl L1BridgeWatcher {
             timing_origin: Instant::now(),
             btc_threshold_vault: None,
             require_threshold_for_btc_pegouts: false,
+            network,
         }
     }
 
@@ -1220,8 +1246,10 @@ impl L1BridgeWatcher {
                 out.push('"');
             }
             out.push_str(&format!(
-                "],\"broadcast\":{}}}",
-                if s.broadcast { "true" } else { "false" }
+                "],\"broadcast\":{},\"pegout_uid\":\"{}\",\"pending_dequeued\":{}}}",
+                if s.broadcast { "true" } else { "false" },
+                escape_json_str(&s.pegout_uid),
+                if s.pending_dequeued { "true" } else { "false" }
             ));
         }
         out.push_str("],\"in_flight_pegout\":");
@@ -1483,6 +1511,7 @@ impl L1BridgeWatcher {
         if exit.amount_atomic == 0 {
             return Err("peg-out amount_atomic must be > 0".to_string());
         }
+        self.validate_pegout_destination(exit.asset_id, &exit.exit_address, exit.amount_atomic)?;
         if exit.asset_id == BTC_ASSET_ID && exit.amount_atomic < BTC_DUST_LIMIT_SATS {
             return Err(format!(
                 "BTC peg-out amount {} sats is below L1 dust threshold ({} sats)",
@@ -1495,6 +1524,47 @@ impl L1BridgeWatcher {
         }
         self.pending_pegouts.push(exit);
         self.save_state()?;
+        Ok(())
+    }
+
+    fn validate_pegout_destination(
+        &self,
+        asset_id: u32,
+        exit_address: &str,
+        amount_atomic: u64,
+    ) -> Result<(), String> {
+        const MAX_BTC_SATS: u64 = 21_000_000 * 100_000_000;
+        if asset_id == BTC_ASSET_ID && amount_atomic > MAX_BTC_SATS {
+            return Err("BTC peg-out amount exceeds the Bitcoin supply".to_string());
+        }
+        if asset_id != BTC_ASSET_ID && amount_atomic > i64::MAX as u64 {
+            return Err("Omni peg-out amount exceeds the protocol integer range".to_string());
+        }
+        if exit_address == "1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P"
+            || exit_address == "mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv"
+        {
+            return Err("peg-out destination cannot be the Exodus address".to_string());
+        }
+        if asset_id != BTC_ASSET_ID && addresses_equivalent(exit_address, &self.peg_address) {
+            return Err("Omni peg-out destination cannot be the peg address".to_string());
+        }
+        let parsed = Address::parse(exit_address)
+            .map_err(|e| format!("invalid exit address {exit_address:?}: {e}"))?;
+        if parsed.network != self.network {
+            return Err(format!(
+                "exit address {exit_address:?} is not on the bridge network"
+            ));
+        }
+        if asset_id != BTC_ASSET_ID && self.network == Network::Mainnet {
+            match parsed.kind {
+                AddressKind::P2pkh(_) | AddressKind::P2sh(_) => {}
+                _ => {
+                    return Err(
+                        "mainnet Omni peg-out requires a P2PKH or P2SH destination".to_string(),
+                    )
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1944,6 +2014,7 @@ impl L1BridgeWatcher {
         }
 
         let finalized = finalize_btc_pegout_tx(&vault, proposal, operator_bundles)?;
+        let pegout_uid = self.claim_threshold_pegout_uid(&proposal.exit_address, proposal.amount_sat);
         let settlement = ThresholdPegoutSettlement {
             pegout_id_hex,
             exit_address: proposal.exit_address.clone(),
@@ -1953,6 +2024,8 @@ impl L1BridgeWatcher {
             vsize: finalized.vsize,
             signers_hex: finalized.signers.iter().map(|pk| hex::encode(pk)).collect(),
             broadcast: false,
+            pegout_uid,
+            pending_dequeued: false,
         };
         self.threshold_pegout_settlements.push(settlement);
         if let Err(e) = self.save_state() {
@@ -1963,22 +2036,24 @@ impl L1BridgeWatcher {
         self.reconcile_threshold_pegout_settlement(idx)
     }
 
-    fn pending_btc_pegout_matches(&self, exit_address: &str, amount_sat: u64) -> bool {
-        let Ok(target) = Address::parse(exit_address.trim()) else {
-            return self.pending_pegouts.iter().any(|p| {
+    fn claim_threshold_pegout_uid(&self, exit_address: &str, amount_sat: u64) -> String {
+        let claimed: BTreeSet<&str> = self
+            .threshold_pegout_settlements
+            .iter()
+            .map(|s| s.pegout_uid.as_str())
+            .filter(|uid| !uid.is_empty())
+            .collect();
+        self.pending_pegouts
+            .iter()
+            .find(|p| {
                 p.asset_id == BTC_ASSET_ID
                     && p.amount_atomic == amount_sat
-                    && p.exit_address == exit_address
-            });
-        };
-        let target_spk = target.script_pubkey();
-        self.pending_pegouts.iter().any(|p| {
-            p.asset_id == BTC_ASSET_ID
-                && p.amount_atomic == amount_sat
-                && Address::parse(p.exit_address.trim())
-                    .map(|a| a.script_pubkey() == target_spk)
-                    .unwrap_or(false)
-        })
+                    && addresses_equivalent(&p.exit_address, exit_address)
+                    && !p.pegout_uid.is_empty()
+                    && !claimed.contains(p.pegout_uid.as_str())
+            })
+            .map(|p| p.pegout_uid.clone())
+            .unwrap_or_default()
     }
 
     fn find_reusable_threshold_settlement(
@@ -1993,23 +2068,39 @@ impl L1BridgeWatcher {
         {
             return Some(idx);
         }
-        let pending = self.pending_btc_pegout_matches(&proposal.exit_address, proposal.amount_sat);
-        if pending {
-            // Crash/retry of a still-queued exit: reuse the unbroadcast signed tx even if
-            // the caller rebuilt a proposal with a different pegout_id / UTXO set.
-            return self.threshold_pegout_settlements.iter().position(|s| {
+        // A rebuilt proposal may reuse only an unbroadcast settlement whose claimed
+        // exit is still queued, and only when that address and amount identify one exit.
+        let matches: Vec<usize> = self
+            .threshold_pegout_settlements
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
                 !s.broadcast
                     && s.amount_sat == proposal.amount_sat
                     && addresses_equivalent(&s.exit_address, &proposal.exit_address)
-            });
+                    && (s.pegout_uid.is_empty()
+                        || self
+                            .pending_pegouts
+                            .iter()
+                            .any(|p| p.pegout_uid == s.pegout_uid))
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        if matches.len() == 1 {
+            let pending_same = self
+                .pending_pegouts
+                .iter()
+                .filter(|p| {
+                    p.asset_id == BTC_ASSET_ID
+                        && p.amount_atomic == proposal.amount_sat
+                        && addresses_equivalent(&p.exit_address, &proposal.exit_address)
+                })
+                .count();
+            if pending_same <= 1 {
+                return Some(matches[0]);
+            }
         }
-        // Repeat submission after the pending exit was settled: return the recorded payment
-        // instead of constructing a second spend.
-        self.threshold_pegout_settlements.iter().position(|s| {
-            s.broadcast
-                && s.amount_sat == proposal.amount_sat
-                && addresses_equivalent(&s.exit_address, &proposal.exit_address)
-        })
+        None
     }
 
     fn reconcile_threshold_pegout_settlement(
@@ -2028,9 +2119,10 @@ impl L1BridgeWatcher {
             ));
         }
         let finalized = recorded.to_finalized()?;
-        if recorded.broadcast
-            && !self.pending_btc_pegout_matches(&recorded.exit_address, recorded.amount_sat)
-        {
+        if recorded.broadcast && recorded.pending_dequeued {
+            // A previous post-broadcast save may have failed after memory was updated.
+            // Persist again before reporting success so disk cannot stay stale.
+            self.save_state()?;
             return Ok(finalized);
         }
 
@@ -2047,16 +2139,43 @@ impl L1BridgeWatcher {
             Err(e) => return Err(e),
         }
 
+        let pending_before = self.pending_pegouts.clone();
+        let settlements_before = self.threshold_pegout_settlements.clone();
         self.threshold_pegout_settlements[idx].broadcast = true;
-        let _ = self.settle_pending_btc_pegout(&recorded.exit_address, recorded.amount_sat);
+        if !recorded.pegout_uid.is_empty() {
+            self.pending_pegouts
+                .retain(|p| p.pegout_uid != recorded.pegout_uid);
+            self.threshold_pegout_settlements[idx].pending_dequeued = true;
+        } else if self.settle_pending_btc_pegout_in_memory(&recorded.exit_address, recorded.amount_sat)
+        {
+            self.threshold_pegout_settlements[idx].pending_dequeued = true;
+        } else {
+            self.threshold_pegout_settlements[idx].pending_dequeued = true;
+        }
         if let Err(e) = self.save_state() {
-            // Broadcast already happened (or the node already knows this tx). Keep the
-            // in-memory `broadcast` flag so this process will not mint a second payment;
-            // a restart reloads `broadcast=false` only if this save never landed, and
-            // reconciliation then reuses the same raw transaction.
+            self.pending_pegouts = pending_before;
+            self.threshold_pegout_settlements = settlements_before;
             return Err(e);
         }
         Ok(finalized)
+    }
+
+    fn settle_pending_btc_pegout_in_memory(&mut self, exit_address: &str, amount_atomic: u64) -> bool {
+        let Ok(target) = Address::parse(exit_address.trim()) else {
+            return false;
+        };
+        let target_spk = target.script_pubkey();
+        let Some(pos) = self.pending_pegouts.iter().position(|p| {
+            p.asset_id == BTC_ASSET_ID
+                && p.amount_atomic == amount_atomic
+                && Address::parse(p.exit_address.trim())
+                    .map(|a| a.script_pubkey() == target_spk)
+                    .unwrap_or(false)
+        }) else {
+            return false;
+        };
+        self.pending_pegouts.remove(pos);
+        true
     }
 }
 
@@ -2496,6 +2615,8 @@ fn parse_threshold_pegout_settlement(item_json: &str) -> Result<ThresholdPegoutS
     let mut vsize: Option<usize> = None;
     let mut signers_hex: Option<Vec<String>> = None;
     let mut broadcast: Option<bool> = None;
+    let mut pegout_uid = String::new();
+    let mut pending_dequeued: Option<bool> = None;
     loop {
         cur.skip_ws();
         if cur.consume(b'}') {
@@ -2556,6 +2677,22 @@ fn parse_threshold_pegout_settlement(item_json: &str) -> Result<ThresholdPegoutS
                 }
                 signers_hex = Some(out);
             }
+            "pegout_uid" if cur.peek() == Some(b'"') => {
+                pegout_uid = cur.parse_string()?;
+            }
+            "pending_dequeued" => {
+                let v = cur.capture_value(0)?.trim().to_string();
+                pending_dequeued = Some(match v.as_str() {
+                    "true" => true,
+                    "false" => false,
+                    _ => {
+                        return Err(
+                            "invalid pending_dequeued flag in threshold_pegout_settlement"
+                                .to_string(),
+                        )
+                    }
+                });
+            }
             "broadcast" => {
                 let v = cur.capture_value(0)?.trim().to_string();
                 broadcast = Some(match v.as_str() {
@@ -2612,6 +2749,8 @@ fn parse_threshold_pegout_settlement(item_json: &str) -> Result<ThresholdPegoutS
             .ok_or_else(|| "missing signers in threshold_pegout_settlement".to_string())?,
         broadcast: broadcast
             .ok_or_else(|| "missing broadcast in threshold_pegout_settlement".to_string())?,
+        pegout_uid,
+        pending_dequeued: pending_dequeued.unwrap_or(broadcast.unwrap_or(false)),
     })
 }
 

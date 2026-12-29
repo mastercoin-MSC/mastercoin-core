@@ -143,6 +143,67 @@ fn spawn_rawtx_rpc(
     (addr, seen, calls, stop, handle)
 }
 
+#[cfg(unix)]
+fn spawn_rawtx_rpc_chmod(
+    mode: Arc<Mutex<RpcMode>>,
+    dir: std::path::PathBuf,
+) -> (
+    String,
+    Arc<Mutex<Vec<String>>>,
+    Arc<AtomicUsize>,
+    Arc<AtomicBool>,
+    thread::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_c = seen.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_c = calls.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_c = stop.clone();
+    let handle = thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        while !stop_c.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut buf = vec![0u8; 256 * 1024];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let body = if req.contains("sendrawtransaction") {
+                        calls_c.fetch_add(1, Ordering::SeqCst);
+                        let raw = extract_raw_hex(&req).unwrap_or_default();
+                        seen_c.lock().unwrap().push(raw.clone());
+                        if calls_c.load(Ordering::SeqCst) == 1 {
+                            set_mode(&dir, 0o555);
+                        }
+                        let txid = Transaction::deserialize(&hex::decode(&raw).unwrap())
+                            .unwrap()
+                            .txid_hex();
+                        let _ = mode;
+                        format!(r#"{{"result":"{txid}","error":null}}"#)
+                    } else {
+                        r#"{"result":null,"error":null}"#.to_string()
+                    };
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(http.as_bytes());
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (addr, seen, calls, stop, handle)
+}
+
 fn extract_raw_hex(req: &str) -> Option<String> {
     let marker = r#""params":[""#;
     let start = req.find(marker)? + marker.len();
@@ -348,6 +409,117 @@ fn exit_m6_repeated_submission_does_not_double_pay() {
     assert!(frozen
         .broadcast_btc_threshold_pegout(&signed.proposal, &signed.bundles)
         .is_err());
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn exit_m6_equal_amount_retry_does_not_drop_the_second_exit() {
+    let dir = unique_dir("equal");
+    let path = dir.join("bridge-state.json");
+    let first = signed_pegout();
+    let mode = Arc::new(Mutex::new(RpcMode::Accept));
+    let (rpc_addr, _seen, calls, stop, handle) = spawn_rawtx_rpc(mode);
+
+    let mut w = watcher_with_state(&rpc_addr, first.vault.clone(), &path, &first.exit_addr);
+    w.queue_pegout(PendingPegout {
+        asset_id: BTC_ASSET_ID,
+        amount_atomic: 70_000,
+        exit_address: first.exit_addr.clone(),
+        release_after_epoch: 0,
+        canonical_split_done: false,
+        pegout_uid: String::new(),
+    })
+    .unwrap();
+    assert_eq!(w.pending_pegouts.len(), 2);
+
+    w.broadcast_btc_threshold_pegout(&first.proposal, &first.bundles)
+        .expect("first payout");
+    assert_eq!(w.pending_pegouts.len(), 1, "only the claimed exit is dequeued");
+    let remaining = w.pending_pegouts[0].pegout_uid.clone();
+
+    w.broadcast_btc_threshold_pegout(&first.proposal, &first.bundles)
+        .expect("repeat of the same proposal");
+    assert_eq!(w.pending_pegouts.len(), 1);
+    assert_eq!(w.pending_pegouts[0].pegout_uid, remaining);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let proposal2 = build_btc_threshold_pegout(
+        &first.vault,
+        vec![BtcVaultUtxo {
+            outpoint: OutPoint::from_display_hex(&"ee".repeat(32), 1).unwrap(),
+            amount_sat: 120_000,
+        }],
+        &first.exit_addr,
+        70_000,
+        1_000,
+        4,
+    )
+    .unwrap();
+    let sk1 = SecretKey::from_bytes([0x11u8; 32], Network::Testnet).unwrap();
+    let sk2 = SecretKey::from_bytes([0x22u8; 32], Network::Testnet).unwrap();
+    let bundles2 = vec![
+        sign_btc_threshold_pegout(&first.vault, &proposal2, &sk1).unwrap(),
+        sign_btc_threshold_pegout(&first.vault, &proposal2, &sk2).unwrap(),
+    ];
+    let paid = w
+        .broadcast_btc_threshold_pegout(&proposal2, &bundles2)
+        .expect("second equal-amount exit must be paid");
+    assert_ne!(paid.txid, w.threshold_pegout_settlements[0].txid);
+    assert!(w.pending_pegouts.is_empty());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn exit_m6_post_broadcast_save_failure_retry_persists() {
+    let dir = unique_dir("post-save");
+    let path = dir.join("bridge-state.json");
+    let signed = signed_pegout();
+    let mode = Arc::new(Mutex::new(RpcMode::Accept));
+    let (rpc_addr, _seen, calls, stop, handle) = spawn_rawtx_rpc_chmod(mode, dir.clone());
+
+    let mut w = watcher_with_state(&rpc_addr, signed.vault.clone(), &path, &signed.exit_addr);
+    let err = w
+        .broadcast_btc_threshold_pegout(&signed.proposal, &signed.bundles)
+        .expect_err("post-broadcast save must fail closed");
+    set_mode(&dir, 0o755);
+    assert!(
+        err.contains("bridge state")
+            || err.contains("Permission denied")
+            || err.contains("os error"),
+        "got: {err}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let fin = w
+        .broadcast_btc_threshold_pegout(&signed.proposal, &signed.bundles)
+        .expect("retry persists settlement");
+    drop(w);
+
+    let reloaded = L1BridgeWatcher::new(
+        OmniRpcClient::new(&rpc_addr),
+        "127.0.0.1:1",
+        "00",
+        "tb1qpeg",
+        &[0, 1],
+        1,
+    )
+    .with_btc_threshold_vault(signed.vault.clone(), true)
+    .with_state_file(&path)
+    .expect("reload");
+    assert!(
+        reloaded.pending_pegouts.is_empty(),
+        "disk must show the exit dequeued"
+    );
+    assert!(reloaded.threshold_pegout_settlements[0].broadcast);
+    assert_eq!(reloaded.threshold_pegout_settlements[0].txid, fin.txid);
 
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();

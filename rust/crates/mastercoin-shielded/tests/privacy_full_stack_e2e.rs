@@ -285,6 +285,12 @@ fn test_l1_bridge_watcher_pegin_reorg_and_freeze_safe_pegout() {
                         sent_bg.lock().unwrap().push(req.to_string());
                         let (_, txid) = privacy_signed_tx();
                         format!(r#"{{"result":"{txid}","error":null}}"#)
+                    } else if req.contains("getmempoolentry") {
+                        if confirmed_bg.load(Ordering::Relaxed) {
+                            r#"{"result":null,"error":{"code":-5,"message":"Transaction not in mempool"}}"#.to_string()
+                        } else {
+                            r#"{"result":{"vsize":100},"error":null}"#.to_string()
+                        }
                     } else if req.contains("gettransaction") {
                         let confs = if confirmed_bg.load(Ordering::Relaxed) { 1 } else { 0 };
                         format!(r#"{{"result":{{"confirmations":{confs},"walletconflicts":[],"details":[{{"category":"send","abandoned":false}}]}},"error":null}}"#)

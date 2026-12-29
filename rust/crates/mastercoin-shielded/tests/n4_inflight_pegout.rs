@@ -69,6 +69,7 @@ struct RpcState {
     omni_lookup_error: bool,
     omni_balance_short: bool,
     confirmed: AtomicBool,
+    evicted: AtomicBool,
 }
 
 fn extract_quoted_amount(req: &str) -> Option<String> {
@@ -183,11 +184,19 @@ fn rpc_body(req: &str, state: &RpcState) -> String {
             .unwrap()
             .txid_hex();
         state.known.lock().unwrap().insert(txid.clone());
+        state.evicted.store(false, Ordering::SeqCst);
         if state.timeout_after_accept {
             return r#"{"result":null,"error":{"code":-28,"message":"RPC timeout after accept"}}"#
                 .to_string();
         }
         return format!(r#"{{"result":"{txid}","error":null}}"#);
+    }
+    if req.contains("getmempoolentry") {
+        if state.evicted.load(Ordering::SeqCst) || state.confirmed.load(Ordering::SeqCst) {
+            return r#"{"result":null,"error":{"code":-5,"message":"Transaction not in mempool"}}"#
+                .to_string();
+        }
+        return r#"{"result":{"vsize":100},"error":null}"#.to_string();
     }
     if req.contains("gettransaction") {
         let known = state.known.lock().unwrap();
@@ -261,6 +270,7 @@ fn base_state() -> RpcState {
         omni_lookup_error: false,
         omni_balance_short: false,
         confirmed: AtomicBool::new(false),
+        evicted: AtomicBool::new(false),
     }
 }
 
@@ -624,6 +634,90 @@ fn n4_load_rejects_the_same_exit_in_pending_and_in_flight() {
         "got: {err}"
     );
     assert_eq!(state.sends.load(Ordering::SeqCst), 0);
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn n4_evicted_zero_conf_payout_is_rebroadcast_not_settled() {
+    let dir = unique_dir("evicted");
+    let path = dir.join("bridge-state.json");
+    let cfg = base_state();
+    cfg.evicted.store(true, Ordering::SeqCst);
+    let state = Arc::new(cfg);
+    let (rpc, stop, handle) = spawn_rpc(state.clone());
+
+    let (raw, txid) = signed_tx(8);
+    state.known.lock().unwrap().insert(txid.clone());
+    let mut w = watcher(&rpc, &path, &[0, 1]);
+    w.queue_pegout(pending(0, 2_000)).unwrap();
+    let queued = w.pending_pegouts[0].clone();
+    w.pending_pegouts.clear();
+    w.in_flight_pegout = Some(InFlightPegout {
+        pegout: queued,
+        txid,
+        raw_tx_hex: raw,
+    });
+    w.save_state().unwrap();
+    drop(w);
+
+    let mut w2 = watcher(&rpc, &path, &[0, 1]);
+    w2.flush_pegouts_for_epoch(0)
+        .expect("evicted payout must be rebroadcast");
+    assert_eq!(
+        state.sends.load(Ordering::SeqCst),
+        1,
+        "an evicted 0-conf wallet tx must be rebroadcast"
+    );
+    assert!(w2.in_flight_pegout.is_none());
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn n4_omni_rejects_exodus_peg_and_cross_network_destinations() {
+    let dir = unique_dir("dest");
+    let path = dir.join("bridge-state.json");
+    let state = Arc::new(base_state());
+    let (rpc, stop, handle) = spawn_rpc(state.clone());
+    let mut w = watcher(&rpc, &path, &[0, 1]);
+
+    for bad in [
+        "1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P",
+        "tb1qpeg",
+        "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+    ] {
+        let err = w
+            .queue_pegout(PendingPegout {
+                asset_id: 1,
+                amount_atomic: 10_0000_0000,
+                exit_address: bad.to_string(),
+                release_after_epoch: 0,
+                canonical_split_done: false,
+                pegout_uid: String::new(),
+            })
+            .expect_err(bad);
+        assert!(!err.is_empty(), "{bad}");
+    }
+    assert!(w.pending_pegouts.is_empty());
+    assert_eq!(state.sends.load(Ordering::SeqCst), 0);
+
+    w.network = mastercoin_wire::Network::Mainnet;
+    let err = w
+        .queue_pegout(PendingPegout {
+            asset_id: 1,
+            amount_atomic: 10_0000_0000,
+            exit_address: "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4".to_string(),
+            release_after_epoch: 0,
+            canonical_split_done: false,
+            pegout_uid: String::new(),
+        })
+        .expect_err("mainnet Omni witness destination");
+    assert!(err.contains("P2PKH") || err.contains("P2SH"), "got: {err}");
 
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();

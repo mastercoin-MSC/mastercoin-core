@@ -181,6 +181,8 @@ fn qsb_sbtc_l1_pegin_private_mscs1_transfer_and_native_btc_pegout_e2e() {
                     } else if req.contains(r#""method":"sendrawtransaction""#) {
                         let (_, txid) = native_signed_tx();
                         format!(r#"{{"result":"{txid}","error":null}}"#)
+                    } else if req.contains("getmempoolentry") {
+                        r#"{"result":{"vsize":100},"error":null}"#.to_string()
                     } else if req.contains("gettransaction") {
                         r#"{"result":{"confirmations":0,"walletconflicts":[],"details":[{"category":"send","abandoned":false}]},"error":null}"#.to_string()
                     } else {

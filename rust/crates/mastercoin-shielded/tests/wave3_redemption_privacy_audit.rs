@@ -974,6 +974,8 @@ fn exit_h4_save_state_failure_keeps_pegout_queued_then_broadcasts_once() {
                         let n = sends_c.fetch_add(1, Ordering::SeqCst) as u32 + 1;
                         let (_, txid) = wave3_signed_tx(n);
                         format!(r#"{{"result":"{txid}","error":null}}"#)
+                    } else if req.contains("getmempoolentry") {
+                        r#"{"result":{"vsize":100},"error":null}"#.to_string()
                     } else if req.contains("gettransaction") {
                         r#"{"result":{"confirmations":0,"walletconflicts":[],"details":[{"category":"send","abandoned":false}]},"error":null}"#
                             .to_string()

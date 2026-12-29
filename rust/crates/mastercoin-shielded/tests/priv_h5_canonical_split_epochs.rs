@@ -157,6 +157,13 @@ fn mock_flush_rpc(
         let (_, txid) = mock_signed_tx(n);
         return format!(r#"{{"result":"{txid}","error":null}}"#);
     }
+    if req.contains("getmempoolentry") {
+        if confirmed.load(Ordering::SeqCst) {
+            return r#"{"result":null,"error":{"code":-5,"message":"Transaction not in mempool"}}"#
+                .to_string();
+        }
+        return r#"{"result":{"vsize":100},"error":null}"#.to_string();
+    }
     if req.contains("gettransaction") {
         let confs = if confirmed.load(Ordering::SeqCst) { 1 } else { 0 };
         return format!(
