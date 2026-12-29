@@ -19,6 +19,24 @@ pub struct Sha256 {
     total_bits: u64,
 }
 
+impl Drop for Sha256 {
+    fn drop(&mut self) {
+        for w in &mut self.state {
+            // SAFETY: valid aligned mutable pointer to u32.
+            unsafe { core::ptr::write_volatile(w, 0) };
+        }
+        for b in &mut self.buf {
+            // SAFETY: valid aligned mutable pointer to u8.
+            unsafe { core::ptr::write_volatile(b, 0) };
+        }
+        unsafe {
+            core::ptr::write_volatile(&mut self.buf_len, 0);
+            core::ptr::write_volatile(&mut self.total_bits, 0);
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 impl Sha256 {
     pub fn new() -> Self {
         Self {

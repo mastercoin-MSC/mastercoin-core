@@ -45,6 +45,19 @@ function callStr(fn, input) {
   }
 }
 
+// 0. Regression: a host that zeroes the returned string BEFORE calling
+// wasm_free_string (the old app.js _readAndFree behaviour) must not panic
+// the allocator — the free path must not depend on strlen of the buffer.
+{
+  const ptr = e.wasm_version();
+  assert.ok(ptr !== 0);
+  const mem = new Uint8Array(e.memory.buffer);
+  let end = ptr;
+  while (mem[end] !== 0) end++;
+  mem.fill(0, ptr, end);
+  e.wasm_free_string(ptr); // would abort with RuntimeError before the fix
+}
+
 // 1. Version
 const ver = readAndFree(e.wasm_version());
 assert.equal(ver.abi_version, 1);

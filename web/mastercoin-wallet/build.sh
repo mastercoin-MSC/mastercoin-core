@@ -25,7 +25,7 @@ fi
 # Stamp cryptographic Subresource Integrity (SHA-384), pinned WASM SHA-256,
 # and per-build Service Worker cache key into dist/ before checksum generation.
 python3 - "$DIST" <<'PY'
-import base64, hashlib, pathlib, sys
+import base64, hashlib, pathlib, re, sys
 
 dist = pathlib.Path(sys.argv[1])
 wasm_bytes = (dist / "mastercoin_wasm.wasm").read_bytes()
@@ -57,8 +57,16 @@ html_path.write_text(html, encoding="utf-8")
 build_fp = hashlib.sha256(wasm_bytes + styles_bytes + app_bytes + html.encode("utf-8")).hexdigest()[:12]
 sw_path = dist / "sw.js"
 sw = sw_path.read_text(encoding="utf-8")
-assert 'const CACHE = "mastercoin-pwa-v2";' in sw, "sw.js missing CACHE declaration"
-sw = sw.replace('const CACHE = "mastercoin-pwa-v2";', f'const CACHE = "mastercoin-pwa-{build_fp}";', 1)
+# Match whatever CACHE name the source sw.js declares (v3 today) so a
+# cache-version bump in sw.js can never silently break this stamping.
+sw, n_stamped = re.subn(
+    r'^const CACHE = "mastercoin-pwa-[^"]+";$',
+    f'const CACHE = "mastercoin-pwa-{build_fp}";',
+    sw,
+    count=1,
+    flags=re.MULTILINE,
+)
+assert n_stamped == 1, "sw.js missing CACHE declaration"
 sw_path.write_text(sw, encoding="utf-8")
 PY
 
