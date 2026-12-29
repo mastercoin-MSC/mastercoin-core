@@ -331,10 +331,23 @@ bool ExtractPrivateTransferWire(const std::vector<unsigned char>& leaf,
 
 bool HasPrivateTransferCarrier(CCoinsViewCache& view, const CTransaction& tx)
 {
-    if (tx.vin.empty()) return false;
-    if (!IsP2TRInput(view, tx.vin[0])) return false;
+    if (tx.IsCoinBase() || tx.vin.empty()) return false;
+    // Classify the witness before resolving input 0. A missing coin
+    // must not hide an MCPT leaf: confirmed parsing has to fail closed
+    // instead of treating the carrier as an unmarked transaction.
     const std::vector<unsigned char>* leaf = CandidateLeaf(tx);
-    return leaf != nullptr && LeafStartsWithMCPT(*leaf);
+    if (leaf == nullptr || !LeafStartsWithMCPT(*leaf)) return false;
+    return IsP2TRInput(view, tx.vin[0]);
+}
+
+bool PrivateTransferCarrierInputUnresolved(CCoinsViewCache& view, const CTransaction& tx)
+{
+    if (tx.IsCoinBase() || tx.vin.empty()) return false;
+    const std::vector<unsigned char>* leaf = CandidateLeaf(tx);
+    if (leaf == nullptr || !LeafStartsWithMCPT(*leaf)) return false;
+    Coin coin;
+    if (view.GetCoin(tx.vin[0].prevout, coin) && !coin.IsSpent()) return false;
+    return !GetCoin(tx.vin[0].prevout, coin);
 }
 
 int ProcessPrivateTransfer(CCoinsViewCache& view, const CTransaction& tx, int nBlock)

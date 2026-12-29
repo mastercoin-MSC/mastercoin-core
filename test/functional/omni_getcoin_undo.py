@@ -22,11 +22,30 @@ import os
 import shutil
 
 from test_framework.blocktools import create_block, create_coinbase
-from test_framework.messages import CTxOut
-from test_framework.script import CScript, OP_RETURN
+from test_framework.key import compute_xonly_pubkey, sign_schnorr
+from test_framework.messages import (
+    COutPoint,
+    CTransaction,
+    CTxIn,
+    CTxInWitness,
+    CTxOut,
+    tx_from_hex,
+)
+from test_framework.script import (
+    CScript,
+    LEAF_VERSION_TAPSCRIPT,
+    OP_0,
+    OP_CHECKSIG,
+    OP_ENDIF,
+    OP_IF,
+    OP_RETURN,
+    SIGHASH_DEFAULT,
+    TaprootSignatureHash,
+    taproot_construct,
+)
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.test_node import ErrorMatch
-from test_framework.util import assert_equal
+from test_framework.util import assert_equal, assert_raises_rpc_error
 from test_framework.wallet import address_to_scriptpubkey
 
 EXODUS = "moneyqMan7uh8FqdCA2BV5yZ8qVrc9ikLP"
@@ -299,6 +318,217 @@ class OmniGetCoinUndoTest(BitcoinTestFramework):
         assert_equal(node.omni_getbalance(recv_plain, 1)["balance"], "1.00000000")
         assert_equal(node.omni_gettransaction(tx_cached)["valid"], True)
         assert_equal(node.omni_gettransaction(tx_plain)["valid"], True)
+
+        self.log.info("invalidateblock must not persist un-rewound balances across a restart")
+        sender_before = node.omni_getbalance(holder_plain, 1)["balance"]
+        recv_before = node.omni_getbalance(recv_plain, 1)["balance"]
+        plain_now = None
+        for utxo in node.listunspent(1, 9999999, [holder_plain]):
+            if float(utxo["amount"]) > 1.0:
+                plain_now = utxo
+                break
+        assert plain_now is not None
+        rewind_txid = self.spend_amount(node, plain_now, recv_plain, holder_plain, "1", "0.0001")
+        rewind_hash = node.generatetoaddress(1, miner, invalid_call=False)[0]
+        node.syncwithvalidationinterfacequeue()
+        assert_equal(node.omni_gettransaction(rewind_txid)["valid"], True)
+        node.invalidateblock(rewind_hash)
+        node.syncwithvalidationinterfacequeue()
+        self.stop_node(0)
+        self.start_node(0, extra_args=["-omniactivationallowsender=any"])
+        node = self.nodes[0]
+        node.loadwallet("w0")
+        node.syncwithvalidationinterfacequeue()
+        assert_equal(node.omni_getbalance(holder_plain, 1)["balance"], sender_before)
+        assert_equal(node.omni_getbalance(recv_plain, 1)["balance"], recv_before)
+        tip_time = node.getblockheader(node.getbestblockhash())["time"]
+        node.setmocktime(tip_time + 600)
+        self.mine(node, 1, miner)
+        node.syncwithvalidationinterfacequeue()
+        assert_equal(node.omni_gettransaction(rewind_txid)["valid"], True)
+        assert_equal(
+            node.omni_getbalance(recv_plain, 1)["balance"],
+            "%.8f" % (float(recv_before) + 1.0),
+        )
+
+        self.log.info("A confirmed MCPT carrier whose input cannot be resolved must halt the node")
+        mcpt_node = self.nodes[1]
+        mcpt_miner = mcpt_node.getnewaddress(address_type="legacy")
+        privkey = bytes([0x22] * 32)
+        xonly, _ = compute_xonly_pubkey(privkey)
+        leaf_script = CScript([OP_0, OP_IF, b"MCPT\x01\x03" + bytes(24), OP_ENDIF, xonly, OP_CHECKSIG])
+        taproot = taproot_construct(xonly, [("mcpt", bytes(leaf_script))])
+        funding = mcpt_node.listunspent(1, 9999999)[0]
+        commit_raw = mcpt_node.createrawtransaction(
+            [{"txid": funding["txid"], "vout": funding["vout"]}],
+            {mcpt_miner: float(funding["amount"]) - 0.002},
+        )
+        commit_tx = tx_from_hex(commit_raw)
+        commit_tx.vout.append(CTxOut(100_000, taproot.scriptPubKey))
+        commit_signed = mcpt_node.signrawtransactionwithwallet(commit_tx.serialize().hex())
+        assert_equal(commit_signed["complete"], True)
+        commit_txid = mcpt_node.sendrawtransaction(commit_signed["hex"])
+        commit_vout = len(commit_tx.vout) - 1
+        self.mine(mcpt_node, 1, mcpt_miner)
+        mcpt_node.syncwithvalidationinterfacequeue()
+        skip_mcpt = mcpt_node.getblockcount() + 1
+        self.restart_node(1, extra_args=[
+            "-omniactivationallowsender=any",
+            "-omniunsafe_skipparseheight=%d" % skip_mcpt,
+        ])
+        mcpt_node = self.nodes[1]
+        mcpt_node.loadwallet("w0")
+        reveal_tx = CTransaction()
+        reveal_tx.nVersion = 2
+        reveal_tx.vin = [CTxIn(COutPoint(int(commit_txid, 16), commit_vout))]
+        reveal_tx.vout = [CTxOut(90_000, address_to_scriptpubkey(mcpt_miner))]
+        sighash = TaprootSignatureHash(
+            reveal_tx,
+            [CTxOut(100_000, taproot.scriptPubKey)],
+            SIGHASH_DEFAULT,
+            input_index=0,
+            scriptpath=True,
+            script=leaf_script,
+        )
+        sig = sign_schnorr(privkey, sighash)
+        control_block = bytes([LEAF_VERSION_TAPSCRIPT | taproot.negflag]) + xonly
+        reveal_tx.wit.vtxinwit = [CTxInWitness()]
+        reveal_tx.wit.vtxinwit[0].scriptWitness.stack = [sig, bytes(leaf_script), control_block]
+        mcpt_node.sendrawtransaction(reveal_tx.serialize().hex())
+        self.mine(mcpt_node, 1, mcpt_miner)
+        mcpt_node.syncwithvalidationinterfacequeue()
+        assert_equal(mcpt_node.getblockcount(), skip_mcpt)
+        assert_equal(mcpt_node.omni_getinfo()["block"], skip_mcpt - 1)
+        self.stop_node(1)
+
+        rev_file = os.path.join(str(mcpt_node.chain_path), "blocks", "rev00000.dat")
+        rev_backup = os.path.join(self.options.tmpdir, "rev00000-mcpt.dat.bak")
+        shutil.copy2(rev_file, rev_backup)
+        with open(rev_file, "r+b") as rev:
+            data = rev.read()
+            magic = data[:4]
+            pos = data.rfind(magic)
+            assert pos >= 0
+            rev.seek(pos + 8)
+            rev.write(bytes([data[pos + 8] ^ 0xFF]))
+
+        mcpt_node.assert_start_raises_init_error(
+            extra_args=[
+                "-omniactivationallowsender=any",
+                "-overrideforcedshutdown=1",
+                "-checklevel=0",
+            ],
+            expected_msg="Error: Omni Core initialization stopped before confirmed-block catch-up finished",
+            match=ErrorMatch.PARTIAL_REGEX,
+        )
+        shutil.copy2(rev_backup, rev_file)
+        self.start_node(1, extra_args=["-omniactivationallowsender=any"])
+        mcpt_node = self.nodes[1]
+        mcpt_node.loadwallet("w0")
+        mcpt_node.syncwithvalidationinterfacequeue()
+        assert_equal(mcpt_node.getblockcount(), skip_mcpt)
+        assert_equal(mcpt_node.omni_getinfo()["block"], skip_mcpt)
+
+        self.log.info("A later block must not be parsed over a skipped catch-up block")
+        node = self.nodes[0]
+        gap_recv = node.getnewaddress(address_type="legacy")
+        gap_before = node.omni_getbalance(gap_recv, 1)["balance"]
+        gap_utxo = None
+        for utxo in node.listunspent(1, 9999999, [holder_plain]):
+            if float(utxo["amount"]) > 1.0:
+                gap_utxo = utxo
+                break
+        assert gap_utxo is not None
+        skip_gap = node.getblockcount() + 1
+        self.restart_node(0, extra_args=[
+            "-omniactivationallowsender=any",
+            "-omniunsafe_skipparseheight=%d" % skip_gap,
+        ])
+        node = self.nodes[0]
+        node.loadwallet("w0")
+        gap_txid = self.spend_amount(node, gap_utxo, gap_recv, holder_plain, "1", "0.0001")
+        self.mine(node, 1, miner)
+        node.syncwithvalidationinterfacequeue()
+        assert_equal(node.omni_getinfo()["block"], skip_gap - 1)
+        self.mine(node, 1, miner)
+        node.syncwithvalidationinterfacequeue()
+        assert_equal(node.getblockcount(), skip_gap + 1)
+        assert_equal(node.omni_getinfo()["block"], skip_gap - 1)
+        assert_equal(node.omni_getbalance(gap_recv, 1)["balance"], gap_before)
+        assert_raises_rpc_error(
+            -32603,
+            "Omni state is incomplete",
+            node.omni_exportsnapshot,
+            self.options.tmpdir + "/gap-snapshot",
+        )
+        self.restart_node(0, extra_args=["-omniactivationallowsender=any"])
+        node = self.nodes[0]
+        node.loadwallet("w0")
+        node.syncwithvalidationinterfacequeue()
+        assert_equal(node.omni_getinfo()["block"], node.getblockcount())
+        assert_equal(node.omni_gettransaction(gap_txid)["valid"], True)
+        assert_equal(
+            node.omni_getbalance(gap_recv, 1)["balance"],
+            "%.8f" % (float(gap_before) + 1.0),
+        )
+
+        self.log.info("A mismatched confirmed height must not bind another block's undo data")
+        nest_recv = node.getnewaddress(address_type="legacy")
+        # A plain BTC output that Omni never cached: only a wrongly bound
+        # undo record could resolve it after the output is spent.
+        node.sendtoaddress(holder_plain, 2.0)
+        self.mine(node, 1, miner)
+        node.syncwithvalidationinterfacequeue()
+        nest_utxo = None
+        for utxo in node.listunspent(1, 9999999, [holder_plain]):
+            if abs(float(utxo["amount"]) - 2.0) < 1e-8:
+                nest_utxo = utxo
+                break
+        assert nest_utxo is not None
+        payload = node.omni_createpayload_simplesend(1, "1")
+        nest_raw = node.omni_createrawtx_input("", nest_utxo["txid"], nest_utxo["vout"])
+        nest_raw = node.omni_createrawtx_opreturn(nest_raw, payload)
+        nest_raw = node.omni_createrawtx_reference(nest_raw, nest_recv, "0.00000546")
+        nest_raw = node.omni_createrawtx_change(
+            nest_raw,
+            [{
+                "txid": nest_utxo["txid"],
+                "vout": nest_utxo["vout"],
+                "scriptPubKey": nest_utxo["scriptPubKey"],
+                "value": nest_utxo["amount"],
+            }],
+            holder_plain,
+            "0.0001",
+        )
+        nest_signed = node.signrawtransactionwithwallet(nest_raw)
+        assert_equal(nest_signed["complete"], True)
+        plain_value = "%.8f" % (float(nest_utxo["amount"]) - 0.0001)
+        plain_spend = node.createrawtransaction(
+            [{"txid": nest_utxo["txid"], "vout": nest_utxo["vout"]}],
+            {miner: plain_value},
+        )
+        plain_signed = node.signrawtransactionwithwallet(plain_spend)
+        assert_equal(plain_signed["complete"], True)
+        node.sendrawtransaction(plain_signed["hex"])
+        nest_height = node.getblockcount() + 1
+        self.mine(node, 1, miner)
+        node.syncwithvalidationinterfacequeue()
+        assert_raises_rpc_error(
+            -5,
+            "Transaction inputs were not found",
+            node.omni_decodetransaction,
+            nest_signed["hex"],
+            [],
+            nest_height,
+        )
+        assert_raises_rpc_error(
+            -5,
+            "Transaction inputs were not found",
+            node.omni_decodetransaction,
+            nest_signed["hex"],
+            [],
+            0,
+        )
 
 
 if __name__ == "__main__":

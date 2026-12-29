@@ -153,7 +153,9 @@ When Omni parses a confirmed block, each spent input is resolved from chain data
 
 A coinbase has no sender input and is not an Omni transaction, even if its outputs carry an Omni marker. Omni skips it and still caches its outputs.
 
-If an input of a confirmed non-coinbase Omni transaction still cannot be resolved, Omni fails closed: it shuts down with a clear error, does not skip the transaction, and does not persist or advance Omni state for that block. `-overrideforcedshutdown` does not keep the node running after that failure. An ordinary shutdown finishes the block currently being parsed. Mempool indexing and read-only RPC decode do not use that halt path. Undo lookup is bound only to the confirmed transaction actually present in the block. Unconfirmed mempool inputs remain unspent in the tip UTXO set and are not read from undo data.
+If an input of a confirmed non-coinbase Omni transaction still cannot be resolved, Omni fails closed: it shuts down with a clear error, does not skip the transaction, and does not persist or advance Omni state for that block. The same halt applies when a confirmed private-transfer carrier's input cannot be resolved. `-overrideforcedshutdown` does not keep the node running after that failure. An ordinary shutdown finishes the block currently being parsed.
+
+Omni state and its watermark may be persisted, exported, or advanced only when in-memory state exactly matches one fully parsed block. `PersistInMemoryState` and snapshot export enforce that rule: they refuse incomplete state, a pending disconnect, and any block other than the last fully parsed block. Init, clean start, recovery, connect, disconnect, rewind, interrupted sync, and shutdown all leave an incomplete state unpersisted, so a restart reparses instead of applying a transaction twice. Mempool indexing and read-only RPC decode do not use the halt path. Undo lookup is bound only to the confirmed transaction actually present in the block, and a nested parse of an unconfirmed or mismatched transaction clears that binding for its own scope. Unconfirmed mempool inputs remain unspent in the tip UTXO set and are not read from undo data.
 
 ---
 

@@ -65,6 +65,8 @@ bool ExtractPrivateTransferWire(const std::vector<unsigned char>& leaf,
  *  with "MCPT"). Later inputs are never inspected, and a P2WSH
  *  input is never a carrier. */
 bool HasPrivateTransferCarrier(CCoinsViewCache& view, const CTransaction& tx);
+/** True when input 0 carries an MCPT leaf but that input cannot be resolved. */
+bool PrivateTransferCarrierInputUnresolved(CCoinsViewCache& view, const CTransaction& tx);
 /** Extract, verify and apply one carrier. Returns 0 when accepted,
  *  a negative code when the carrier is present but refused (bad
  *  proof, spent nullifier, over-reserve unshield, malformed or

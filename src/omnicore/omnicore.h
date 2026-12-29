@@ -227,6 +227,9 @@ const CBlockIndex* OmniLastFullyParsedBlock();
 /** Set the last fully parsed block without marking the current parse complete. */
 void SetOmniLastFullyParsedBlock(const CBlockIndex* pindex);
 
+/** Clear fail-closed and incomplete-parse flags at the start of Omni init. */
+void ResetOmniParseState();
+
 /** Retrieve a transaction (from memory pool, or from disk, if possible) */
 bool GetTransaction(const uint256& hash, CTransactionRef& tx, int& blockHeight);
 
