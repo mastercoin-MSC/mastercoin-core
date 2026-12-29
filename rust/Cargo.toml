@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/mastercoin-wire",
     "crates/mastercoin-tx",
+    "crates/mastercoin-record-vault",
     "crates/mastercoin-proxy",
     "crates/mastercoin-issuer",
     "crates/mastercoin-swap",
