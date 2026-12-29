@@ -4,12 +4,8 @@
 //! material (never a domain-hash substitute). Entry secrets are sealed with
 //! RFC 8439 ChaCha20-Poly1305; `id`, `kind`, `network`, and `rail` are
 //! associated data so ciphertexts cannot be swapped. The catalog KDF is
-//! PBKDF2-HMAC-SHA512 (workspace `hmac_sha512`), not the legacy MCW1 iterated
-//! SHA3 construction.
-//!
-//! AEAD code is the same RFC 8439 implementation already vetted in
-//! `mastercoin-swap` `private_link.rs` (copied here because `mastercoin-swap`
-//! depends on this crate).
+//! Argon2id via the audited RustCrypto `argon2` crate; the AEAD is
+//! ChaCha20-Poly1305 via the audited RustCrypto `chacha20poly1305` crate.
 
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -27,14 +23,24 @@ use mastercoin_wire::{
 
 use crate::secp256k1::fill_os_random;
 use crate::wallet_store::{decrypt_wallet_bytes, load_encrypted_wallet, MAX_WALLET_FILE_BYTES};
-use crate::zeroize::{ct_eq_bytes, zeroize_bytes};
+use crate::zeroize::zeroize_bytes;
+use argon2::{Algorithm, Argon2, Params, Version};
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 
 pub const CATALOG_MAGIC: [u8; 4] = *b"MCWS";
-pub const CATALOG_VERSION: u8 = 1;
-pub const KDF_ID_PBKDF2_HMAC_SHA512: u8 = 1;
-pub const DEFAULT_CATALOG_KDF_ROUNDS: u32 = 210_000;
-pub const MAX_CATALOG_KDF_ROUNDS: u32 = 2_000_000;
-pub const MIN_CATALOG_KDF_ROUNDS: u32 = 1;
+pub const CATALOG_VERSION: u8 = 2;
+pub const KDF_ID_ARGON2ID: u8 = 2;
+/// OWASP Argon2id recommendation: 19 MiB, 2 iterations, 1 lane.
+pub const DEFAULT_ARGON2_M_COST_KIB: u32 = 19_456;
+pub const DEFAULT_ARGON2_T_COST: u32 = 2;
+pub const DEFAULT_ARGON2_P_COST: u32 = 1;
+pub const MIN_ARGON2_M_COST_KIB: u32 = 19_456;
+pub const MIN_ARGON2_T_COST: u32 = 2;
+pub const MIN_ARGON2_P_COST: u32 = 1;
+pub const MAX_ARGON2_M_COST_KIB: u32 = 262_144;
+pub const MAX_ARGON2_T_COST: u32 = 8;
+pub const MAX_ARGON2_P_COST: u32 = 4;
 pub const MAX_CATALOG_FILE_BYTES: usize = 1024 * 1024;
 pub const MAX_CATALOG_ENTRIES: usize = 256;
 pub const MAX_LABEL_BYTES: usize = 64;
@@ -341,7 +347,7 @@ impl CatalogEntry {
 pub struct WalletCatalog {
     entries: Vec<CatalogEntry>,
     active_id: Option<[u8; WALLET_ID_LEN]>,
-    kdf_rounds: u32,
+    kdf: CatalogKdfParams,
 }
 
 impl std::fmt::Debug for WalletCatalog {
@@ -349,8 +355,35 @@ impl std::fmt::Debug for WalletCatalog {
         f.debug_struct("WalletCatalog")
             .field("entry_count", &self.entries.len())
             .field("active_id", &self.active_id.map(|id| hex_id(&id)))
-            .field("kdf_rounds", &self.kdf_rounds)
+            .field("kdf", &self.kdf)
             .finish()
+    }
+}
+
+/// Argon2id parameters stored in the authenticated catalog header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CatalogKdfParams {
+    pub m_cost_kib: u32,
+    pub t_cost: u32,
+    pub p_cost: u32,
+}
+
+impl CatalogKdfParams {
+    pub const fn production() -> Self {
+        Self {
+            m_cost_kib: DEFAULT_ARGON2_M_COST_KIB,
+            t_cost: DEFAULT_ARGON2_T_COST,
+            p_cost: DEFAULT_ARGON2_P_COST,
+        }
+    }
+
+    #[cfg(test)]
+    pub const fn test_only() -> Self {
+        Self {
+            m_cost_kib: 32,
+            t_cost: 1,
+            p_cost: 1,
+        }
     }
 }
 
@@ -419,263 +452,39 @@ fn read_os_random(buf: &mut [u8]) {
     fill_os_random(buf);
 }
 
-fn pbkdf2_hmac_sha512(password: &[u8], salt: &[u8], rounds: u32) -> [u8; 64] {
-    let mut block = Vec::with_capacity(salt.len() + 4);
-    block.extend_from_slice(salt);
-    block.extend_from_slice(&1u32.to_be_bytes());
-    let mut u = hmac_sha512(password, &block);
-    let mut out = u;
-    for _ in 1..rounds {
-        u = hmac_sha512(password, &u);
-        for i in 0..64 {
-            out[i] ^= u[i];
-        }
+fn validate_kdf_params(params: CatalogKdfParams) -> Result<(), String> {
+    let prod_ok = params.m_cost_kib >= MIN_ARGON2_M_COST_KIB
+        && params.m_cost_kib <= MAX_ARGON2_M_COST_KIB
+        && params.t_cost >= MIN_ARGON2_T_COST
+        && params.t_cost <= MAX_ARGON2_T_COST
+        && params.p_cost >= MIN_ARGON2_P_COST
+        && params.p_cost <= MAX_ARGON2_P_COST;
+    if prod_ok {
+        return Ok(());
     }
-    zeroize_bytes(&mut block);
-    zeroize_bytes(&mut u);
-    out
+    #[cfg(test)]
+    if params == CatalogKdfParams::test_only() {
+        return Ok(());
+    }
+    Err(format!(
+        "Argon2id parameters out of bounds (m={} KiB, t={}, p={})",
+        params.m_cost_kib, params.t_cost, params.p_cost
+    ))
 }
 
-fn derive_aead_key(passphrase: &str, salt: &[u8; 16], rounds: u32) -> [u8; 32] {
-    let mut dk = pbkdf2_hmac_sha512(passphrase.as_bytes(), salt, rounds);
+fn derive_aead_key(
+    passphrase: &str,
+    salt: &[u8; 16],
+    params: CatalogKdfParams,
+) -> Result<[u8; 32], String> {
+    validate_kdf_params(params)?;
+    let argon_params = Params::new(params.m_cost_kib, params.t_cost, params.p_cost, Some(32))
+        .map_err(|e| format!("invalid Argon2id parameters: {e}"))?;
+    let kdf = Argon2::new(Algorithm::Argon2id, Version::V0x13, argon_params);
     let mut key = [0u8; 32];
-    key.copy_from_slice(&dk[..32]);
-    zeroize_bytes(&mut dk);
-    key
-}
-
-// ---------------------------------------------------------------------------
-// RFC 8439 ChaCha20-Poly1305 (same construction as mastercoin-swap private_link)
-// ---------------------------------------------------------------------------
-
-#[inline(always)]
-fn quarter_round(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
-    s[a] = s[a].wrapping_add(s[b]);
-    s[d] ^= s[a];
-    s[d] = s[d].rotate_left(16);
-    s[c] = s[c].wrapping_add(s[d]);
-    s[b] ^= s[c];
-    s[b] = s[b].rotate_left(12);
-    s[a] = s[a].wrapping_add(s[b]);
-    s[d] ^= s[a];
-    s[d] = s[d].rotate_left(8);
-    s[c] = s[c].wrapping_add(s[d]);
-    s[b] ^= s[c];
-    s[b] = s[b].rotate_left(7);
-}
-
-fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
-    let mut state = [0u32; 16];
-    state[0] = 0x6170_7865;
-    state[1] = 0x3320_646e;
-    state[2] = 0x7962_2d32;
-    state[3] = 0x6b20_6574;
-    for i in 0..8 {
-        state[4 + i] = u32::from_le_bytes(key[i * 4..(i + 1) * 4].try_into().unwrap());
-    }
-    state[12] = counter;
-    for i in 0..3 {
-        state[13 + i] = u32::from_le_bytes(nonce[i * 4..(i + 1) * 4].try_into().unwrap());
-    }
-    let mut working = state;
-    for _ in 0..10 {
-        quarter_round(&mut working, 0, 4, 8, 12);
-        quarter_round(&mut working, 1, 5, 9, 13);
-        quarter_round(&mut working, 2, 6, 10, 14);
-        quarter_round(&mut working, 3, 7, 11, 15);
-        quarter_round(&mut working, 0, 5, 10, 15);
-        quarter_round(&mut working, 1, 6, 11, 12);
-        quarter_round(&mut working, 2, 7, 8, 13);
-        quarter_round(&mut working, 3, 4, 9, 14);
-    }
-    let mut out = [0u8; 64];
-    for i in 0..16 {
-        let w = working[i].wrapping_add(state[i]);
-        out[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
-    }
-    out
-}
-
-fn chacha20_xor(key: &[u8; 32], initial_counter: u32, nonce: &[u8; 12], data: &mut [u8]) {
-    let mut counter = initial_counter;
-    for chunk in data.chunks_mut(64) {
-        let mut block = chacha20_block(key, counter, nonce);
-        for (d, k) in chunk.iter_mut().zip(block.iter()) {
-            *d ^= *k;
-        }
-        zeroize_bytes(&mut block);
-        counter = counter.wrapping_add(1);
-    }
-}
-
-fn poly1305_mac(otk: &[u8; 32], msg: &[u8]) -> [u8; 16] {
-    let mut r_bytes = [0u8; 16];
-    r_bytes.copy_from_slice(&otk[0..16]);
-    r_bytes[3] &= 15;
-    r_bytes[7] &= 15;
-    r_bytes[11] &= 15;
-    r_bytes[15] &= 15;
-    r_bytes[4] &= 252;
-    r_bytes[8] &= 252;
-    r_bytes[12] &= 252;
-
-    let t0 = u32::from_le_bytes(r_bytes[0..4].try_into().unwrap()) as u64;
-    let t1 = u32::from_le_bytes(r_bytes[4..8].try_into().unwrap()) as u64;
-    let t2 = u32::from_le_bytes(r_bytes[8..12].try_into().unwrap()) as u64;
-    let t3 = u32::from_le_bytes(r_bytes[12..16].try_into().unwrap()) as u64;
-
-    let r0 = t0 & 0x03ff_ffff;
-    let r1 = ((t0 >> 26) | (t1 << 6)) & 0x03ff_ffff;
-    let r2 = ((t1 >> 20) | (t2 << 12)) & 0x03ff_ffff;
-    let r3 = ((t2 >> 14) | (t3 << 18)) & 0x03ff_ffff;
-    let r4 = t3 >> 8;
-
-    let s1 = r1 * 5;
-    let s2 = r2 * 5;
-    let s3 = r3 * 5;
-    let s4 = r4 * 5;
-
-    let mut h0: u64 = 0;
-    let mut h1: u64 = 0;
-    let mut h2: u64 = 0;
-    let mut h3: u64 = 0;
-    let mut h4: u64 = 0;
-
-    for chunk in msg.chunks(16) {
-        let mut block = [0u8; 17];
-        block[..chunk.len()].copy_from_slice(chunk);
-        block[chunk.len()] = 1;
-
-        let b0 = u32::from_le_bytes(block[0..4].try_into().unwrap()) as u64;
-        let b1 = u32::from_le_bytes(block[4..8].try_into().unwrap()) as u64;
-        let b2 = u32::from_le_bytes(block[8..12].try_into().unwrap()) as u64;
-        let b3 = u32::from_le_bytes(block[12..16].try_into().unwrap()) as u64;
-        let b4 = block[16] as u64;
-
-        h0 += b0 & 0x03ff_ffff;
-        h1 += ((b0 >> 26) | (b1 << 6)) & 0x03ff_ffff;
-        h2 += ((b1 >> 20) | (b2 << 12)) & 0x03ff_ffff;
-        h3 += ((b2 >> 14) | (b3 << 18)) & 0x03ff_ffff;
-        h4 += (b3 >> 8) | (b4 << 24);
-
-        let d0 = (h0 as u128) * (r0 as u128)
-            + (h1 as u128) * (s4 as u128)
-            + (h2 as u128) * (s3 as u128)
-            + (h3 as u128) * (s2 as u128)
-            + (h4 as u128) * (s1 as u128);
-        let d1 = (h0 as u128) * (r1 as u128)
-            + (h1 as u128) * (r0 as u128)
-            + (h2 as u128) * (s4 as u128)
-            + (h3 as u128) * (s3 as u128)
-            + (h4 as u128) * (s2 as u128);
-        let d2 = (h0 as u128) * (r2 as u128)
-            + (h1 as u128) * (r1 as u128)
-            + (h2 as u128) * (r0 as u128)
-            + (h3 as u128) * (s4 as u128)
-            + (h4 as u128) * (s3 as u128);
-        let d3 = (h0 as u128) * (r3 as u128)
-            + (h1 as u128) * (r2 as u128)
-            + (h2 as u128) * (r1 as u128)
-            + (h3 as u128) * (r0 as u128)
-            + (h4 as u128) * (s4 as u128);
-        let d4 = (h0 as u128) * (r4 as u128)
-            + (h1 as u128) * (r3 as u128)
-            + (h2 as u128) * (r2 as u128)
-            + (h3 as u128) * (r1 as u128)
-            + (h4 as u128) * (r0 as u128);
-
-        let mut c: u128;
-        c = d0 >> 26;
-        h0 = (d0 as u64) & 0x03ff_ffff;
-        let d1 = d1 + c;
-        c = d1 >> 26;
-        h1 = (d1 as u64) & 0x03ff_ffff;
-        let d2 = d2 + c;
-        c = d2 >> 26;
-        h2 = (d2 as u64) & 0x03ff_ffff;
-        let d3 = d3 + c;
-        c = d3 >> 26;
-        h3 = (d3 as u64) & 0x03ff_ffff;
-        let d4 = d4 + c;
-        c = d4 >> 26;
-        h4 = (d4 as u64) & 0x03ff_ffff;
-        h0 += (c as u64) * 5;
-        let c0 = h0 >> 26;
-        h0 &= 0x03ff_ffff;
-        h1 += c0;
-    }
-
-    let mut c = h1 >> 26;
-    h1 &= 0x03ff_ffff;
-    h2 += c;
-    c = h2 >> 26;
-    h2 &= 0x03ff_ffff;
-    h3 += c;
-    c = h3 >> 26;
-    h3 &= 0x03ff_ffff;
-    h4 += c;
-    c = h4 >> 26;
-    h4 &= 0x03ff_ffff;
-    h0 += c * 5;
-    c = h0 >> 26;
-    h0 &= 0x03ff_ffff;
-    h1 += c;
-
-    let mut g0 = h0.wrapping_add(5);
-    c = g0 >> 26;
-    g0 &= 0x03ff_ffff;
-    let mut g1 = h1.wrapping_add(c);
-    c = g1 >> 26;
-    g1 &= 0x03ff_ffff;
-    let mut g2 = h2.wrapping_add(c);
-    c = g2 >> 26;
-    g2 &= 0x03ff_ffff;
-    let mut g3 = h3.wrapping_add(c);
-    c = g3 >> 26;
-    g3 &= 0x03ff_ffff;
-    let g4 = h4.wrapping_add(c).wrapping_sub(1 << 26);
-
-    let mask = (g4 >> 63).wrapping_sub(1);
-    let nmask = !mask;
-    h0 = (h0 & nmask) | (g0 & mask);
-    h1 = (h1 & nmask) | (g1 & mask);
-    h2 = (h2 & nmask) | (g2 & mask);
-    h3 = (h3 & nmask) | (g3 & mask);
-    h4 = (h4 & nmask) | (g4 & mask);
-
-    let f0 = ((h0) | (h1 << 26)) as u32 as u64;
-    let f1 = ((h1 >> 6) | (h2 << 20)) as u32 as u64;
-    let f2 = ((h2 >> 12) | (h3 << 14)) as u32 as u64;
-    let f3 = ((h3 >> 18) | (h4 << 8)) as u32 as u64;
-
-    let mut acc = f0 + (u32::from_le_bytes(otk[16..20].try_into().unwrap()) as u64);
-    let w0 = acc as u32;
-    acc = f1 + (u32::from_le_bytes(otk[20..24].try_into().unwrap()) as u64) + (acc >> 32);
-    let w1 = acc as u32;
-    acc = f2 + (u32::from_le_bytes(otk[24..28].try_into().unwrap()) as u64) + (acc >> 32);
-    let w2 = acc as u32;
-    acc = f3 + (u32::from_le_bytes(otk[28..32].try_into().unwrap()) as u64) + (acc >> 32);
-    let w3 = acc as u32;
-
-    let mut tag = [0u8; 16];
-    tag[0..4].copy_from_slice(&w0.to_le_bytes());
-    tag[4..8].copy_from_slice(&w1.to_le_bytes());
-    tag[8..12].copy_from_slice(&w2.to_le_bytes());
-    tag[12..16].copy_from_slice(&w3.to_le_bytes());
-    tag
-}
-
-fn poly1305_aead_input(aad: &[u8], ciphertext: &[u8]) -> Vec<u8> {
-    let aad_pad = (16 - (aad.len() % 16)) % 16;
-    let ct_pad = (16 - (ciphertext.len() % 16)) % 16;
-    let mut mac_data = Vec::with_capacity(aad.len() + aad_pad + ciphertext.len() + ct_pad + 16);
-    mac_data.extend_from_slice(aad);
-    mac_data.resize(mac_data.len() + aad_pad, 0);
-    mac_data.extend_from_slice(ciphertext);
-    mac_data.resize(mac_data.len() + ct_pad, 0);
-    mac_data.extend_from_slice(&(aad.len() as u64).to_le_bytes());
-    mac_data.extend_from_slice(&(ciphertext.len() as u64).to_le_bytes());
-    mac_data
+    kdf.hash_password_into(passphrase.as_bytes(), salt, &mut key)
+        .map_err(|e| format!("Argon2id key derivation failed: {e}"))?;
+    Ok(key)
 }
 
 fn aead_seal(
@@ -683,17 +492,26 @@ fn aead_seal(
     nonce: &[u8; 12],
     aad: &[u8],
     plaintext: &[u8],
-) -> (Vec<u8>, [u8; 16]) {
-    let mut block0 = chacha20_block(key, 0, nonce);
-    let mut otk = [0u8; 32];
-    otk.copy_from_slice(&block0[0..32]);
-    zeroize_bytes(&mut block0);
-    let mut ciphertext = plaintext.to_vec();
-    chacha20_xor(key, 1, nonce, &mut ciphertext);
-    let mac_input = poly1305_aead_input(aad, &ciphertext);
-    let tag = poly1305_mac(&otk, &mac_input);
-    zeroize_bytes(&mut otk);
-    (ciphertext, tag)
+) -> Result<(Vec<u8>, [u8; 16]), String> {
+    let key = Key::try_from(key.as_slice()).map_err(|_| "invalid AEAD key")?;
+    let cipher = ChaCha20Poly1305::new(&key);
+    let nonce = Nonce::try_from(nonce.as_slice()).map_err(|_| "invalid AEAD nonce")?;
+    let mut sealed = cipher
+        .encrypt(
+            &nonce,
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .map_err(|_| "catalog AEAD seal failed".to_string())?;
+    if sealed.len() < 16 {
+        return Err("catalog AEAD seal produced a short tag".to_string());
+    }
+    let tag_vec = sealed.split_off(sealed.len() - 16);
+    let mut tag = [0u8; 16];
+    tag.copy_from_slice(&tag_vec);
+    Ok((sealed, tag))
 }
 
 fn aead_open(
@@ -703,19 +521,21 @@ fn aead_open(
     ciphertext: &[u8],
     tag: &[u8; 16],
 ) -> Result<Vec<u8>, String> {
-    let mut block0 = chacha20_block(key, 0, nonce);
-    let mut otk = [0u8; 32];
-    otk.copy_from_slice(&block0[0..32]);
-    zeroize_bytes(&mut block0);
-    let mac_input = poly1305_aead_input(aad, ciphertext);
-    let expected = poly1305_mac(&otk, &mac_input);
-    zeroize_bytes(&mut otk);
-    if !ct_eq_bytes(&expected, tag) {
-        return Err("catalog authentication failed".to_string());
-    }
-    let mut plaintext = ciphertext.to_vec();
-    chacha20_xor(key, 1, nonce, &mut plaintext);
-    Ok(plaintext)
+    let key = Key::try_from(key.as_slice()).map_err(|_| "invalid AEAD key")?;
+    let cipher = ChaCha20Poly1305::new(&key);
+    let nonce = Nonce::try_from(nonce.as_slice()).map_err(|_| "invalid AEAD nonce")?;
+    let mut sealed = Vec::with_capacity(ciphertext.len() + 16);
+    sealed.extend_from_slice(ciphertext);
+    sealed.extend_from_slice(tag);
+    cipher
+        .decrypt(
+            &nonce,
+            Payload {
+                msg: &sealed,
+                aad,
+            },
+        )
+        .map_err(|_| "catalog authentication failed".to_string())
 }
 
 fn inner_aad(
@@ -973,7 +793,7 @@ fn serialize_plain(catalog: &WalletCatalog, key: &[u8; 32]) -> Result<Vec<u8>, S
         read_os_random(&mut nonce);
         let mut pt = encode_secret(&e.secret);
         let aad = inner_aad(&e.id, e.kind, e.network, e.rail);
-        let (ct, tag) = aead_seal(key, &nonce, &aad, &pt);
+        let (ct, tag) = aead_seal(key, &nonce, &aad, &pt)?;
         zeroize_bytes(&mut pt);
         out.extend_from_slice(&nonce);
         out.extend_from_slice(&tag);
@@ -986,7 +806,7 @@ fn serialize_plain(catalog: &WalletCatalog, key: &[u8; 32]) -> Result<Vec<u8>, S
 fn deserialize_plain(
     data: &[u8],
     key: &[u8; 32],
-    kdf_rounds: u32,
+    kdf: CatalogKdfParams,
 ) -> Result<WalletCatalog, String> {
     let mut off = 0usize;
     let has_active = take(data, &mut off, 1)?[0];
@@ -1058,16 +878,25 @@ fn deserialize_plain(
     Ok(WalletCatalog {
         entries,
         active_id,
-        kdf_rounds,
+        kdf,
     })
 }
 
-fn header_bytes(rounds: u32, salt: &[u8; 16], nonce: &[u8; 12], entry_count: u16) -> Vec<u8> {
-    let mut h = Vec::with_capacity(4 + 1 + 1 + 4 + 16 + 12 + 2);
+const CATALOG_HEADER_LEN: usize = 4 + 1 + 1 + 4 + 4 + 4 + 16 + 12 + 2;
+
+fn header_bytes(
+    kdf: CatalogKdfParams,
+    salt: &[u8; 16],
+    nonce: &[u8; 12],
+    entry_count: u16,
+) -> Vec<u8> {
+    let mut h = Vec::with_capacity(CATALOG_HEADER_LEN);
     h.extend_from_slice(&CATALOG_MAGIC);
     h.push(CATALOG_VERSION);
-    h.push(KDF_ID_PBKDF2_HMAC_SHA512);
-    h.extend_from_slice(&rounds.to_be_bytes());
+    h.push(KDF_ID_ARGON2ID);
+    h.extend_from_slice(&kdf.m_cost_kib.to_be_bytes());
+    h.extend_from_slice(&kdf.t_cost.to_be_bytes());
+    h.extend_from_slice(&kdf.p_cost.to_be_bytes());
     h.extend_from_slice(salt);
     h.extend_from_slice(nonce);
     h.extend_from_slice(&entry_count.to_be_bytes());
@@ -1082,30 +911,22 @@ fn outer_aad(header: &[u8]) -> Vec<u8> {
 }
 
 /// Encrypt a catalog to `MCWS` bytes.
-pub fn encrypt_catalog_bytes(
-    catalog: &WalletCatalog,
-    passphrase: &str,
-    kdf_rounds: u32,
-) -> Result<Vec<u8>, String> {
+pub fn encrypt_catalog_bytes(catalog: &WalletCatalog, passphrase: &str) -> Result<Vec<u8>, String> {
     if passphrase.len() < MIN_CATALOG_PASSPHRASE_LEN {
         return Err(format!(
             "passphrase must be at least {MIN_CATALOG_PASSPHRASE_LEN} characters"
         ));
     }
-    if kdf_rounds < MIN_CATALOG_KDF_ROUNDS || kdf_rounds > MAX_CATALOG_KDF_ROUNDS {
-        return Err(format!(
-            "kdf_rounds must be in {MIN_CATALOG_KDF_ROUNDS}..={MAX_CATALOG_KDF_ROUNDS}"
-        ));
-    }
+    validate_kdf_params(catalog.kdf)?;
     let mut salt = [0u8; 16];
     let mut nonce = [0u8; 12];
     read_os_random(&mut salt);
     read_os_random(&mut nonce);
-    let mut key = derive_aead_key(passphrase, &salt, kdf_rounds);
+    let mut key = derive_aead_key(passphrase, &salt, catalog.kdf)?;
     let mut plain = serialize_plain(catalog, &key)?;
-    let header = header_bytes(kdf_rounds, &salt, &nonce, catalog.entries.len() as u16);
+    let header = header_bytes(catalog.kdf, &salt, &nonce, catalog.entries.len() as u16);
     let aad = outer_aad(&header);
-    let (ct, tag) = aead_seal(&key, &nonce, &aad, &plain);
+    let (ct, tag) = aead_seal(&key, &nonce, &aad, &plain)?;
     zeroize_bytes(&mut key);
     zeroize_bytes(&mut plain);
     let mut file = header;
@@ -1124,7 +945,7 @@ pub fn decrypt_catalog_bytes(data: &[u8], passphrase: &str) -> Result<WalletCata
             "catalog file exceeds maximum size ({MAX_CATALOG_FILE_BYTES} bytes)"
         ));
     }
-    if data.len() < 4 + 1 + 1 + 4 + 16 + 12 + 2 + 16 {
+    if data.len() < CATALOG_HEADER_LEN + 16 {
         return Err("catalog file too short".to_string());
     }
     if data[0..4] != CATALOG_MAGIC {
@@ -1133,20 +954,22 @@ pub fn decrypt_catalog_bytes(data: &[u8], passphrase: &str) -> Result<WalletCata
     if data[4] != CATALOG_VERSION {
         return Err(format!("unsupported catalog version {}", data[4]));
     }
-    if data[5] != KDF_ID_PBKDF2_HMAC_SHA512 {
+    if data[5] != KDF_ID_ARGON2ID {
         return Err("unsupported catalog KDF".to_string());
     }
-    let rounds = u32::from_be_bytes(data[6..10].try_into().unwrap());
-    if rounds < MIN_CATALOG_KDF_ROUNDS || rounds > MAX_CATALOG_KDF_ROUNDS {
-        return Err(format!("unsupported catalog KDF rounds {rounds}"));
-    }
-    let salt: [u8; 16] = data[10..26].try_into().unwrap();
-    let nonce: [u8; 12] = data[26..38].try_into().unwrap();
-    let entry_count = u16::from_be_bytes(data[38..40].try_into().unwrap());
-    let tag: [u8; 16] = data[40..56].try_into().unwrap();
-    let ct = &data[56..];
-    let header = header_bytes(rounds, &salt, &nonce, entry_count);
-    let mut key = derive_aead_key(passphrase, &salt, rounds);
+    let kdf = CatalogKdfParams {
+        m_cost_kib: u32::from_be_bytes(data[6..10].try_into().unwrap()),
+        t_cost: u32::from_be_bytes(data[10..14].try_into().unwrap()),
+        p_cost: u32::from_be_bytes(data[14..18].try_into().unwrap()),
+    };
+    validate_kdf_params(kdf)?;
+    let salt: [u8; 16] = data[18..34].try_into().unwrap();
+    let nonce: [u8; 12] = data[34..46].try_into().unwrap();
+    let entry_count = u16::from_be_bytes(data[46..48].try_into().unwrap());
+    let tag: [u8; 16] = data[48..64].try_into().unwrap();
+    let ct = &data[64..];
+    let header = header_bytes(kdf, &salt, &nonce, entry_count);
+    let mut key = derive_aead_key(passphrase, &salt, kdf)?;
     let aad = outer_aad(&header);
     let mut plain = match aead_open(&key, &nonce, &aad, ct, &tag) {
         Ok(p) => p,
@@ -1155,7 +978,7 @@ pub fn decrypt_catalog_bytes(data: &[u8], passphrase: &str) -> Result<WalletCata
             return Err("wrong passphrase or corrupted catalog file".to_string());
         }
     };
-    let catalog = deserialize_plain(&plain, &key, rounds);
+    let catalog = deserialize_plain(&plain, &key, kdf);
     zeroize_bytes(&mut key);
     zeroize_bytes(&mut plain);
     let catalog = catalog?;
@@ -1233,7 +1056,7 @@ fn atomic_write_0600(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
 /// Save catalog atomically with `0600` permissions.
 pub fn save_catalog(path: &Path, catalog: &WalletCatalog, passphrase: &str) -> Result<(), String> {
-    let bytes = encrypt_catalog_bytes(catalog, passphrase, catalog.kdf_rounds)?;
+    let bytes = encrypt_catalog_bytes(catalog, passphrase)?;
     atomic_write_0600(path, &bytes)
 }
 
@@ -1507,15 +1330,22 @@ fn watch_only_contains_secret(s: &str) -> bool {
 }
 
 impl WalletCatalog {
-    pub fn new(kdf_rounds: u32) -> Result<Self, String> {
-        if kdf_rounds < MIN_CATALOG_KDF_ROUNDS || kdf_rounds > MAX_CATALOG_KDF_ROUNDS {
-            return Err("invalid catalog KDF rounds".to_string());
-        }
+    pub fn new() -> Result<Self, String> {
+        Self::with_kdf(CatalogKdfParams::production())
+    }
+
+    pub fn with_kdf(kdf: CatalogKdfParams) -> Result<Self, String> {
+        validate_kdf_params(kdf)?;
         Ok(Self {
             entries: Vec::new(),
             active_id: None,
-            kdf_rounds,
+            kdf,
         })
+    }
+
+    #[cfg(test)]
+    pub fn new_for_test() -> Self {
+        Self::with_kdf(CatalogKdfParams::test_only()).expect("test KDF params")
     }
 
     pub fn list(&self) -> Vec<WalletPublicMeta> {
@@ -2153,7 +1983,7 @@ fn migrate_mcw1_seed(
 
 /// Export an encrypted backup (same MCWS format, fresh salt/nonce).
 pub fn export_catalog_backup(catalog: &WalletCatalog, passphrase: &str) -> Result<Vec<u8>, String> {
-    encrypt_catalog_bytes(catalog, passphrase, catalog.kdf_rounds)
+    encrypt_catalog_bytes(catalog, passphrase)
 }
 
 /// Test helper: produce a catalog file whose first two inner secrets were swapped
@@ -2170,7 +2000,7 @@ pub(crate) fn catalog_bytes_with_swapped_entries(
     let mut nonce = [0u8; 12];
     read_os_random(&mut salt);
     read_os_random(&mut nonce);
-    let mut key = derive_aead_key(passphrase, &salt, catalog.kdf_rounds);
+    let mut key = derive_aead_key(passphrase, &salt, catalog.kdf)?;
     // Serialize normally, then rebuild with swapped secrets.
     // Serialize public metadata from original entries but secrets from swapped ones.
     let mut plain = Vec::new();
@@ -2205,21 +2035,16 @@ pub(crate) fn catalog_bytes_with_swapped_entries(
         read_os_random(&mut inner_nonce);
         let mut pt = encode_secret(&src.secret);
         let aad = inner_aad(&e.id, e.kind, e.network, e.rail);
-        let (ct, tag) = aead_seal(&key, &inner_nonce, &aad, &pt);
+        let (ct, tag) = aead_seal(&key, &inner_nonce, &aad, &pt)?;
         zeroize_bytes(&mut pt);
         plain.extend_from_slice(&inner_nonce);
         plain.extend_from_slice(&tag);
         put_u32(&mut plain, ct.len() as u32);
         plain.extend_from_slice(&ct);
     }
-    let header = header_bytes(
-        catalog.kdf_rounds,
-        &salt,
-        &nonce,
-        catalog.entries.len() as u16,
-    );
+    let header = header_bytes(catalog.kdf, &salt, &nonce, catalog.entries.len() as u16);
     let aad = outer_aad(&header);
-    let (ct, tag) = aead_seal(&key, &nonce, &aad, &plain);
+    let (ct, tag) = aead_seal(&key, &nonce, &aad, &plain)?;
     zeroize_bytes(&mut key);
     zeroize_bytes(&mut plain);
     let mut file = header;
@@ -2236,7 +2061,6 @@ mod tests {
     use std::fs;
 
     const PASS: &str = "correct-horse-battery";
-    const TEST_ROUNDS: u32 = 1_000;
     const ABANDON: &str =
         "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 
@@ -2280,7 +2104,7 @@ mod tests {
             0x50, 0x51, 0x52, 0x53, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7,
         ];
         let pt = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
-        let (ct, tag) = aead_seal(&key, &nonce, &aad, pt);
+        let (ct, tag) = aead_seal(&key, &nonce, &aad, pt).unwrap();
         assert_eq!(
             mastercoin_wire::hex::encode(&tag),
             "1ae10b594f09e26a7e902ecbd0600691"
@@ -2291,14 +2115,14 @@ mod tests {
 
     #[test]
     fn bip39_reload_matches_bip84_and_bip44_vectors_and_signs() {
-        let mut cat = WalletCatalog::new(TEST_ROUNDS).unwrap();
+        let mut cat = WalletCatalog::new_for_test();
         let meta = cat
             .add(add_req("hd", BoundNetwork::BitcoinMainnet, ABANDON))
             .unwrap();
         assert_eq!(meta.kind, WalletKind::ImportedBip39);
         assert_eq!(meta.address, "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu");
 
-        let bytes = encrypt_catalog_bytes(&cat, PASS, TEST_ROUNDS).unwrap();
+        let bytes = encrypt_catalog_bytes(&cat, PASS).unwrap();
         let loaded = decrypt_catalog_bytes(&bytes, PASS).unwrap();
         let id = loaded.list()[0].id.clone();
         assert_eq!(
@@ -2327,11 +2151,11 @@ mod tests {
         payload.push(0x01);
         let wif = mastercoin_wire::base58::encode_check(&payload);
 
-        let mut cat = WalletCatalog::new(TEST_ROUNDS).unwrap();
+        let mut cat = WalletCatalog::new_for_test();
         let meta = cat
             .add(add_req("wif", BoundNetwork::BitcoinMainnet, &wif))
             .unwrap();
-        let bytes = encrypt_catalog_bytes(&cat, PASS, TEST_ROUNDS).unwrap();
+        let bytes = encrypt_catalog_bytes(&cat, PASS).unwrap();
         let loaded = decrypt_catalog_bytes(&bytes, PASS).unwrap();
         let (key, compressed) = loaded.recovered_wif_key(&meta.id).unwrap();
         assert_eq!(key, [0x11u8; 32]);
@@ -2361,13 +2185,13 @@ mod tests {
         let dump = format!(
             "# Wallet dump created by Mastercoin Core v24.1\n{w1} 2026-01-01T00:00:00Z label=a\n{w2} 2026-01-01T00:00:00Z label=b\n{w3} 2026-01-01T00:00:00Z label=c\n"
         );
-        let mut cat = WalletCatalog::new(TEST_ROUNDS).unwrap();
+        let mut cat = WalletCatalog::new_for_test();
         let meta = cat
             .add(add_req("dump", BoundNetwork::BitcoinMainnet, &dump))
             .unwrap();
         assert_eq!(meta.kind, WalletKind::DumpWallet);
         let loaded = decrypt_catalog_bytes(
-            &encrypt_catalog_bytes(&cat, PASS, TEST_ROUNDS).unwrap(),
+            &encrypt_catalog_bytes(&cat, PASS).unwrap(),
             PASS,
         )
         .unwrap();
@@ -2379,7 +2203,7 @@ mod tests {
         let spend = "11".repeat(32);
         let view = "22".repeat(32);
         let secret = format!("{spend} {view}");
-        let mut cat = WalletCatalog::new(TEST_ROUNDS).unwrap();
+        let mut cat = WalletCatalog::new_for_test();
         let mut req = add_req("xmr", BoundNetwork::MoneroMainnet, &secret);
         assert!(cat.add(req).unwrap_err().contains("restore height"));
         req = add_req("xmr", BoundNetwork::MoneroMainnet, &secret);
@@ -2389,7 +2213,7 @@ mod tests {
         req.restore_height = Some(1_700_000);
         let meta = cat.add(req).unwrap();
         let loaded = decrypt_catalog_bytes(
-            &encrypt_catalog_bytes(&cat, PASS, TEST_ROUNDS).unwrap(),
+            &encrypt_catalog_bytes(&cat, PASS).unwrap(),
             PASS,
         )
         .unwrap();
@@ -2401,7 +2225,7 @@ mod tests {
 
     #[test]
     fn adversarial_wrong_pass_tamper_swap_label_network_truncate_oversize() {
-        let mut cat = WalletCatalog::new(TEST_ROUNDS).unwrap();
+        let mut cat = WalletCatalog::new_for_test();
         let a = cat
             .add(add_req("one", BoundNetwork::BitcoinMainnet, ABANDON))
             .unwrap();
@@ -2412,7 +2236,7 @@ mod tests {
         cat.add(add_req("two", BoundNetwork::BitcoinMainnet, &wif))
             .unwrap();
 
-        let raw = encrypt_catalog_bytes(&cat, PASS, TEST_ROUNDS).unwrap();
+        let raw = encrypt_catalog_bytes(&cat, PASS).unwrap();
         assert!(decrypt_catalog_bytes(&raw, "wrong-passphrase").is_err());
 
         let mut tampered = raw.clone();
@@ -2464,7 +2288,7 @@ mod tests {
 
     #[test]
     fn watch_only_rejects_secrets_and_duplicate_keys_are_refused() {
-        let mut cat = WalletCatalog::new(TEST_ROUNDS).unwrap();
+        let mut cat = WalletCatalog::new_for_test();
         let xpub = "xpub661MyMwAqRbcFtXgS5sYJABqqG9YLmC4Q1Rdap9gSE8NqtwybGhePY2gZ29ESFjqJoCu1Rupje8YtGqsefD265TMg7usUDFdp6W1EGMcet8";
         let meta = cat
             .add(add_req("watch", BoundNetwork::BitcoinMainnet, xpub))
@@ -2509,7 +2333,7 @@ mod tests {
         let mcw_bytes = encrypt_wallet_bytes(&seed, "127.0.0.1:18700", PASS, 1_000).unwrap();
         fs::write(&mcw, &mcw_bytes).unwrap();
 
-        let mut cat = WalletCatalog::new(TEST_ROUNDS).unwrap();
+        let mut cat = WalletCatalog::new_for_test();
         let meta =
             migrate_mcw1(&mut cat, &mcw, PASS, "legacy", BoundNetwork::BitcoinRegtest).unwrap();
         assert_eq!(meta.kind, WalletKind::NativeMastercoinSeed);
@@ -2531,7 +2355,7 @@ mod tests {
 
     #[test]
     fn rename_select_and_handle_api() {
-        let mut cat = WalletCatalog::new(TEST_ROUNDS).unwrap();
+        let mut cat = WalletCatalog::new_for_test();
         let meta = cat
             .add(add_req("alpha", BoundNetwork::BitcoinMainnet, ABANDON))
             .unwrap();
@@ -2546,8 +2370,38 @@ mod tests {
     }
 
     #[test]
+    fn production_kdf_bounds_reject_weak_and_dos_params() {
+        assert!(validate_kdf_params(CatalogKdfParams::production()).is_ok());
+        assert!(validate_kdf_params(CatalogKdfParams {
+            m_cost_kib: 8,
+            t_cost: 1,
+            p_cost: 1,
+        })
+        .is_err());
+        assert!(validate_kdf_params(CatalogKdfParams {
+            m_cost_kib: MAX_ARGON2_M_COST_KIB + 1,
+            t_cost: DEFAULT_ARGON2_T_COST,
+            p_cost: DEFAULT_ARGON2_P_COST,
+        })
+        .is_err());
+        assert!(WalletCatalog::with_kdf(CatalogKdfParams {
+            m_cost_kib: MIN_ARGON2_M_COST_KIB - 1,
+            t_cost: MIN_ARGON2_T_COST,
+            p_cost: MIN_ARGON2_P_COST,
+        })
+        .is_err());
+
+        let cat = WalletCatalog::new_for_test();
+        let mut raw = encrypt_catalog_bytes(&cat, PASS).unwrap();
+        // Overwrite authenticated m_cost with a DoS value; load must fail closed
+        // before spending memory.
+        raw[6..10].copy_from_slice(&(MAX_ARGON2_M_COST_KIB + 1).to_be_bytes());
+        assert!(decrypt_catalog_bytes(&raw, PASS).is_err());
+    }
+
+    #[test]
     fn debug_never_prints_secrets() {
-        let mut cat = WalletCatalog::new(TEST_ROUNDS).unwrap();
+        let mut cat = WalletCatalog::new_for_test();
         cat.add(add_req("hd", BoundNetwork::BitcoinMainnet, ABANDON))
             .unwrap();
         let dbg = format!("{cat:?}");

@@ -16,7 +16,6 @@ use mastercoin_shielded::timing::WalletTimingPolicy;
 use mastercoin_shielded::wallet_daemon::{ShieldedWallet, ShieldedWalletServer};
 use mastercoin_shielded::wallet_catalog::{
     load_catalog, migrate_mcw1, save_catalog, AddWalletRequest, BoundNetwork, WalletCatalog,
-    DEFAULT_CATALOG_KDF_ROUNDS,
 };
 use mastercoin_shielded::wallet_store::{
     load_encrypted_wallet, save_encrypted_wallet, DEFAULT_KDF_ROUNDS,
@@ -394,7 +393,7 @@ fn cmd_store(args: &[String]) -> Result<(), String> {
             let mut cat = if path.is_file() {
                 load_catalog(path, &passphrase)?
             } else {
-                WalletCatalog::new(DEFAULT_CATALOG_KDF_ROUNDS)?
+                WalletCatalog::new()?
             };
             let meta = cat.add(AddWalletRequest {
                 label: &label,
@@ -460,7 +459,7 @@ fn cmd_store(args: &[String]) -> Result<(), String> {
             let mut cat = if path.is_file() {
                 load_catalog(path, &passphrase)?
             } else {
-                WalletCatalog::new(DEFAULT_CATALOG_KDF_ROUNDS)?
+                WalletCatalog::new()?
             };
             let meta = migrate_mcw1(&mut cat, Path::new(&mcw), mcw_pass.as_str()?, &label, network)?;
             save_catalog(path, &cat, &passphrase)?;
