@@ -235,6 +235,11 @@ pub fn por_sign_json(fields: &PorCliFields) -> Result<String, String> {
 
     match (issuer_sk, auditor_sk) {
         (Some(issuer_sk), Some(auditor_sk)) => {
+            check_optional_sign_pins(
+                fields,
+                issuer_sk.xonly_pubkey(),
+                auditor_sk.xonly_pubkey(),
+            )?;
             let claim = claim_from_fields(
                 fields,
                 issuer_sk.xonly_pubkey(),
@@ -250,6 +255,7 @@ pub fn por_sign_json(fields: &PorCliFields) -> Result<String, String> {
             let auditor_pubkey = fields
                 .auditor_pubkey
                 .ok_or("--auditor-pubkey is required for issuer-only por-sign")?;
+            check_optional_sign_pins(fields, issuer_sk.xonly_pubkey(), auditor_pubkey)?;
             let claim = claim_from_fields(fields, issuer_sk.xonly_pubkey(), auditor_pubkey)?;
             claim.validate()?;
             let issuer_sig = claim.sign_party(&issuer_sk, claim.issuer_pubkey)?;
@@ -262,6 +268,7 @@ pub fn por_sign_json(fields: &PorCliFields) -> Result<String, String> {
             let issuer_sig = fields
                 .issuer_sig
                 .ok_or("--issuer-sig is required for auditor por-sign")?;
+            check_optional_sign_pins(fields, issuer_pubkey, auditor_sk.xonly_pubkey())?;
             let claim = claim_from_fields(fields, issuer_pubkey, auditor_sk.xonly_pubkey())?;
             let auditor_sig = claim.sign_party(&auditor_sk, claim.auditor_pubkey)?;
             let att = ReserveAttestation::from_signed_parts(claim, issuer_sig, auditor_sig)?;
@@ -275,6 +282,24 @@ pub fn por_sign_json(fields: &PorCliFields) -> Result<String, String> {
                 .to_string(),
         ),
     }
+}
+
+fn check_optional_sign_pins(
+    fields: &PorCliFields,
+    issuer_pubkey: [u8; 32],
+    auditor_pubkey: [u8; 32],
+) -> Result<(), String> {
+    if let Some(pin) = fields.issuer_pubkey {
+        if pin != issuer_pubkey {
+            return Err("--issuer-pubkey does not match the signing key".to_string());
+        }
+    }
+    if let Some(pin) = fields.auditor_pubkey {
+        if pin != auditor_pubkey {
+            return Err("--auditor-pubkey does not match the signing key".to_string());
+        }
+    }
+    Ok(())
 }
 
 fn partial_json(claim: &ReserveClaim, issuer_sig: Option<[u8; 64]>, auditor_sig: Option<[u8; 64]>) -> String {
@@ -328,7 +353,21 @@ pub fn decode_mcpr1_json(raw_hex: &str, now_unix: Option<u64>) -> Result<String,
     ))
 }
 
+fn count_json_key(body: &str, key: &str) -> usize {
+    let needle = format!("\"{key}\":");
+    body.match_indices(&needle).count()
+}
+
+fn require_unique_json_key(body: &str, key: &str) -> Result<(), String> {
+    match count_json_key(body, key) {
+        1 => Ok(()),
+        0 => Err(format!("attestation JSON missing {key}")),
+        _ => Err(format!("attestation JSON field {key} is duplicated")),
+    }
+}
+
 fn json_str_field(body: &str, key: &str) -> Result<String, String> {
+    require_unique_json_key(body, key)?;
     let needle = format!("\"{key}\":\"");
     let start = body
         .find(&needle)
@@ -342,6 +381,7 @@ fn json_str_field(body: &str, key: &str) -> Result<String, String> {
 }
 
 fn json_u64_field(body: &str, key: &str) -> Result<u64, String> {
+    require_unique_json_key(body, key)?;
     let needle = format!("\"{key}\":");
     let start = body
         .find(&needle)
@@ -351,6 +391,11 @@ fn json_u64_field(body: &str, key: &str) -> Result<u64, String> {
     let digit_len = rest.chars().take_while(|c| c.is_ascii_digit()).count();
     if digit_len == 0 {
         return Err(format!("attestation JSON field {key} is not an integer"));
+    }
+    if digit_len > 1 && rest.starts_with('0') {
+        return Err(format!(
+            "attestation JSON field {key} has a leading zero"
+        ));
     }
     let after = rest[digit_len..].trim_start();
     match after.chars().next() {
@@ -390,7 +435,33 @@ pub fn attestation_from_json(body: &str) -> Result<ReserveAttestation, String> {
     };
     let issuer_sig = parse_hex64("issuer_sig", &json_str_field(body, "issuer_sig")?)?;
     let auditor_sig = parse_hex64("auditor_sig", &json_str_field(body, "auditor_sig")?)?;
-    ReserveAttestation::from_signed_parts(claim, issuer_sig, auditor_sig)
+    let att = ReserveAttestation::from_signed_parts(claim, issuer_sig, auditor_sig)?;
+    check_derived_attestation_fields(body, &att)?;
+    Ok(att)
+}
+
+fn check_derived_attestation_fields(body: &str, att: &ReserveAttestation) -> Result<(), String> {
+    if count_json_key(body, "reserve_ratio_bps") > 0 {
+        let got = json_u64_field(body, "reserve_ratio_bps")?;
+        if got != att.reserve_ratio_bps() {
+            return Err("attestation reserve_ratio_bps does not match the signed claim".to_string());
+        }
+    }
+    if count_json_key(body, "attestation_digest") > 0 {
+        let got = json_str_field(body, "attestation_digest")?;
+        let digest = att.verify_signatures()?;
+        if got != hex::encode(&digest) {
+            return Err("attestation_digest does not match the signed claim".to_string());
+        }
+    }
+    if count_json_key(body, "mcpr1_anchor_hex") > 0 {
+        let got = json_str_field(body, "mcpr1_anchor_hex")?;
+        let expect = hex::encode(&att.to_l1_anchor()?.encode()?);
+        if got != expect {
+            return Err("mcpr1_anchor_hex does not match the signed claim".to_string());
+        }
+    }
+    Ok(())
 }
 
 pub fn load_attestation(fields: &PorCliFields) -> Result<ReserveAttestation, String> {
@@ -706,6 +777,47 @@ mod tests {
         dual.auditor_pubkey = Some(att.claim.auditor_pubkey);
         dual.network_tag = Some("regtest".into());
         attestation_for_anchor(&dual).unwrap();
+
+        let mut swapped = sample_fields();
+        swapped.issuer_pubkey = Some(att.claim.auditor_pubkey);
+        swapped.auditor_pubkey = Some(att.claim.issuer_pubkey);
+        assert!(por_sign_json(&swapped).is_err());
+        let mut zero_pin = sample_fields();
+        zero_pin.issuer_pubkey = Some([0u8; 32]);
+        assert!(por_sign_json(&zero_pin).is_err());
+
+        let dup_prop = json.replacen(
+            "\"property_id\":3",
+            "\"property_id\":3,\"property_id\":99",
+            1,
+        );
+        assert!(attestation_from_json(&dup_prop).is_err());
+        let dup_reserves = json.replacen(
+            &format!(
+                "\"offchain_reserves_atomic\":{}",
+                att.claim.offchain_reserves_atomic
+            ),
+            &format!(
+                "\"offchain_reserves_atomic\":{},\"offchain_reserves_atomic\":1",
+                att.claim.offchain_reserves_atomic
+            ),
+            1,
+        );
+        assert!(attestation_from_json(&dup_reserves).is_err());
+        let leading = json.replace("\"property_id\":3", "\"property_id\":003");
+        assert!(attestation_from_json(&leading).is_err());
+
+        let bad_ratio = json.replace(
+            &format!("\"reserve_ratio_bps\":{}", att.reserve_ratio_bps()),
+            "\"reserve_ratio_bps\":1",
+        );
+        assert!(attestation_from_json(&bad_ratio).is_err());
+        let digest_hex = hex::encode(&att.verify_signatures().unwrap());
+        let bad_digest = json.replace(&digest_hex, &"ab".repeat(32));
+        assert!(attestation_from_json(&bad_digest).is_err());
+        let anchor_hex = hex::encode(&att.to_l1_anchor().unwrap().encode().unwrap());
+        let bad_anchor = json.replace(&anchor_hex, &"00".repeat(72));
+        assert!(attestation_from_json(&bad_anchor).is_err());
     }
 
     #[test]
