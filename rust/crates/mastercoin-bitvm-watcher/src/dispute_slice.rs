@@ -11,9 +11,9 @@
 //! - `property_id` is not carried in the Assert witness and is not bound in
 //!   Script. An arithmetically true unrelated claim is treated as honest here.
 //! - Challenge time is `T_CHALLENGE` blocks, not the Clementine hour window.
-//! - The in-process `RoleKeys` still hold the slice's setup and recovery keys.
-//!   That matches the current `mastercoin-bitvm` test ceremony. It is not an
-//!   N-of-N committee and not a production key split.
+//! - The in-process `RoleKeys` still hold the slice's N-of-N setup committee
+//!   and recovery keys. That matches the current `mastercoin-bitvm` test
+//!   ceremony. It is not a multi-machine ceremony and not a production key split.
 //! - One honest watcher can still lose if it is late: after CSV, payout can
 //!   spend the Assert output. A BitVM bridge stays trust-minimized under a
 //!   1-of-n honesty assumption. It is never trustless.
@@ -298,7 +298,8 @@ pub fn decode_asserted_claim(
         WatcherError::InvalidInput(format!("Assert spend failed local verify: {e}"))
     })?;
     let witness = &assert_tx.inputs[0].witness;
-    if witness.len() < CLAIM_BITS + 4 {
+    // Openings, operator sig, at least two setup-committee sigs, branch, script.
+    if witness.len() < CLAIM_BITS + 5 {
         return Err(WatcherError::InvalidInput(
             "Assert witness is missing Lamport openings".into(),
         ));

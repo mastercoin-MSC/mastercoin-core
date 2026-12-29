@@ -155,7 +155,7 @@ fn prepare(keys: &RoleKeys, secret: &LamportSecret) -> (VaultGraph, u64) {
     let claim_pk = secret.public_key();
     let vault_script = mastercoin_bitvm::script::vault_script(
         &keys.operator.compressed_pubkey(),
-        &keys.setup.compressed_pubkey(),
+        keys.setup.pubkeys(),
         &keys.recovery.compressed_pubkey(),
         mastercoin_bitvm::T_RECOVER,
         &claim_pk,
@@ -300,7 +300,7 @@ fn watcher_observes_false_assert_and_broadcasts_disprove() {
 fn keys_clone(keys: &RoleKeys) -> RoleKeys {
     RoleKeys {
         operator: keys.operator.clone(),
-        setup: mastercoin_bitvm::SetupAuth::from_seed(Network::Regtest).unwrap(),
+        setup: mastercoin_bitvm::SetupCommittee::ephemeral(Network::Regtest).unwrap(),
         recovery: keys.recovery.clone(),
     }
 }
