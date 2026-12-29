@@ -14,6 +14,9 @@ function showRollBanner(msg, isError) {
   el.textContent = msg;
   el.classList.remove("hidden");
   el.classList.toggle("error", Boolean(isError));
+  if (isError && typeof el.scrollIntoView === "function") {
+    el.scrollIntoView({ block: "nearest" });
+  }
 }
 
 function clearRollBanner() {
@@ -228,6 +231,15 @@ function stepTitle(step) {
   return step.kind;
 }
 
+function clearPlanOutput() {
+  if ($("roll-plan-preview")) {
+    $("roll-plan-preview").textContent = "";
+    $("roll-plan-preview").classList.add("hidden");
+  }
+  if ($("roll-psbt")) $("roll-psbt").value = "";
+  if ($("roll-psbt-box")) $("roll-psbt-box").classList.add("hidden");
+}
+
 function renderPlan(plan) {
   const preview = $("roll-plan-preview");
   const lines = [];
@@ -280,11 +292,7 @@ export function clearRolloverState() {
     $("roll-inspect-out").textContent = "";
     $("roll-inspect-out").classList.add("hidden");
   }
-  if ($("roll-plan-preview")) {
-    $("roll-plan-preview").textContent = "";
-    $("roll-plan-preview").classList.add("hidden");
-  }
-  if ($("roll-psbt-box")) $("roll-psbt-box").classList.add("hidden");
+  clearPlanOutput();
 }
 
 async function bootRollover() {
@@ -299,6 +307,7 @@ async function bootRollover() {
 
   $("btn-roll-inspect").addEventListener("click", () => {
     clearRollBanner();
+    clearPlanOutput();
     try {
       const report = wasm.call(wasm.e.wasm_assess_address_exposure, JSON.stringify(inspectPayload()));
       renderBadges(report);
@@ -317,12 +326,20 @@ async function bootRollover() {
 
   $("btn-roll-plan").addEventListener("click", () => {
     clearRollBanner();
+    clearPlanOutput();
     try {
       const plan = wasm.call(wasm.e.wasm_build_rollover_plan, JSON.stringify(planPayload()));
       renderPlan(plan);
     } catch (e) {
+      clearPlanOutput();
       showRollBanner(e.message, true);
     }
+  });
+
+  document.querySelectorAll("#view-rollover input, #view-rollover textarea").forEach((el) => {
+    el.addEventListener("input", () => {
+      clearPlanOutput();
+    });
   });
 
   $("btn-roll-copy-psbt").addEventListener("click", async () => {

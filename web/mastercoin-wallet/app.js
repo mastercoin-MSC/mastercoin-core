@@ -1128,14 +1128,16 @@ async function boot() {
     maybeApplyPendingSwUpdate();
   });
 
-  $("btn-lock").addEventListener("click", () => {
+  const lockWalletUi = () => {
     scrubUnlockedDomAndLock();
     $("view-unlocked").classList.add("hidden");
     $("view-locked").classList.remove("hidden");
     showAuthForm("unlock");
     showBanner("Wallet locked.");
     maybeApplyPendingSwUpdate();
-  });
+  };
+  $("btn-lock").addEventListener("click", lockWalletUi);
+  if ($("btn-lock-rollover")) $("btn-lock-rollover").addEventListener("click", lockWalletUi);
 
   window.addEventListener("pagehide", () => {
     scrubUnlockedDomAndLock();
