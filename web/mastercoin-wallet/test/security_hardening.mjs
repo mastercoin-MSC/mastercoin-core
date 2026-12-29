@@ -40,6 +40,9 @@ const notFound = fs.readFileSync(path.join(webDir, "404.html"), "utf8");
 assert.ok(notFound.includes('http-equiv="Content-Security-Policy"'));
 assert.ok(notFound.includes("connect-src 'self'"), "404.html CSP must keep connect-src 'self'");
 assert.ok(!notFound.includes("api.omniexplorer.info"), "404.html must not allow OmniExplorer");
+assert.ok(!notFound.includes("stylesheet"), "404.html must be self-contained");
+assert.ok(notFound.includes('href="/"'), "404.html must link back to /");
+assert.ok(headers.includes("/lookup.html/"), "_headers must cover /lookup.html/");
 
 // 2. PWA index.html CSP, referrer, and secret input hygiene
 const html = fs.readFileSync(path.join(webDir, "index.html"), "utf8");

@@ -235,18 +235,18 @@ function decodeBech32(addr) {
 function looksLikeSecret(raw) {
   const trimmed = raw.trim();
   if (!trimmed) return false;
-  const lower = trimmed.toLowerCase();
-  if (lower.startsWith("mscseed1")) return true;
-  if (/^(xprv|yprv|zprv|tprv|uprv|vprv)/i.test(trimmed)) return true;
+  const compact = trimmed.replace(/[^A-Za-z0-9]+/g, "");
+  const compactLower = compact.toLowerCase();
+  if (compactLower.startsWith("mscseed1")) return true;
+  if (/^(xprv|yprv|zprv|tprv|uprv|vprv)/i.test(compact)) return true;
   if (trimmed.startsWith("{") || trimmed.startsWith("[")) return true;
   if (/mcw[_-]?base64|mcw1|"mnemonic"\s*:|"passphrase"\s*:/i.test(trimmed)) return true;
-  if (/^6P[1-9A-HJ-NP-Za-km-z]{56}$/.test(trimmed)) return true;
-  const compact = trimmed.replace(/[^A-Za-z0-9]+/g, "");
+  if (/^6P[1-9A-HJ-NP-Za-km-z]{56}$/.test(compact)) return true;
   const hexCompact = compact.replace(/^0x/i, "");
   if (/^[0-9a-fA-F]{64}$/.test(hexCompact)) return true;
   const words = trimmed.split(/[^A-Za-z0-9]+/).filter((part) => /^[A-Za-z]+$/.test(part));
   if (words.length >= 12) return true;
-  if (/^[5KL][1-9A-HJ-NP-Za-km-z]{50,51}$/.test(trimmed) && base58CheckPayload(trimmed)) return true;
+  if (/^[5KL][1-9A-HJ-NP-Za-km-z]{50,51}$/.test(compact) && base58CheckPayload(compact)) return true;
   return false;
 }
 
@@ -268,17 +268,28 @@ export function inspectLookupInput(raw) {
         "That looks like a recovery phrase, recovery code, or private key. It was cleared and was not sent. Paste a public Bitcoin address only.",
     };
   }
+  let rejected;
   if (looksLikePrivateAddress(trimmed)) {
-    return {
+    rejected = {
       ok: false,
       reason: "private",
       message:
         "This is a prototype private address. It has no public balance to look up. Paste a regular Bitcoin address that starts with 1, 3, or bc1.",
     };
+  } else {
+    const checked = validateMainnetAddress(trimmed);
+    if (checked.ok) return { ok: true, address: checked.address, kind: checked.kind };
+    rejected = checked;
   }
-  const checked = validateMainnetAddress(trimmed);
-  if (!checked.ok) return checked;
-  return { ok: true, address: checked.address, kind: checked.kind };
+  if (trimmed.length > 90) {
+    return {
+      ok: false,
+      reason: rejected.reason || "invalid",
+      clear: true,
+      message: rejected.message || "This address is not valid.",
+    };
+  }
+  return rejected;
 }
 
 export function validateMainnetAddress(raw) {

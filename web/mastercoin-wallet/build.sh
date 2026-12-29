@@ -73,15 +73,9 @@ lookup_html = lookup_html.replace(
 )
 lookup_html_path.write_text(lookup_html, encoding="utf-8")
 
-not_found_path = dist / "404.html"
-not_found = not_found_path.read_text(encoding="utf-8")
-assert '<link rel="stylesheet" href="./styles.css" />' in not_found, "404.html missing styles.css link"
-not_found = not_found.replace(
-    '<link rel="stylesheet" href="./styles.css" />',
-    f'<link rel="stylesheet" href="./styles.css" integrity="{styles_sri}" crossorigin="anonymous" />',
-    1,
-)
-not_found_path.write_text(not_found, encoding="utf-8")
+not_found = (dist / "404.html").read_text(encoding="utf-8")
+assert "Content-Security-Policy" in not_found, "404.html missing meta CSP"
+assert "./" not in not_found, "404.html must not use relative asset links"
 
 build_fp = hashlib.sha256(wasm_bytes + styles_bytes + app_bytes + lookup_bytes + html.encode("utf-8") + lookup_html.encode("utf-8") + not_found.encode("utf-8") + favicon_bytes).hexdigest()[:12]
 sw_path = dist / "sw.js"

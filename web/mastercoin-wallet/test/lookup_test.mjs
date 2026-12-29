@@ -119,6 +119,26 @@ test("secrets, recovery material, and private addresses are refused before any r
   assert.equal(mixed.reason, "secret");
   assert.equal(mixed.clear, true);
 
+  const splitWif = inspectLookupInput("5HueCGU8rMjxEXxiPuD5BDku4MkFqeZyd4dZ1jvh TVqvbTLvyTJ");
+  assert.equal(splitWif.reason, "secret");
+  assert.equal(splitWif.clear, true);
+
+  const splitSeed = inspectLookupInput("mscseed1-qqqq-qqqq-qqqq-qqqq-qqqq-qqqq-qqqq");
+  assert.equal(splitSeed.reason, "secret");
+  assert.equal(splitSeed.clear, true);
+
+  const splitXprv = inspectLookupInput("xprv-9s21ZrQH143K3QTDL4LXw2F7HEK3wJUD2nW2nRk4stbPy6cq3jPPqjiChkVvvNKmPGJxWUtg6LnF5kejMRNNU3TGtRBeJgk33yuGBxrMPHi");
+  assert.equal(splitXprv.reason, "secret");
+  assert.equal(splitXprv.clear, true);
+
+  const splitBip38 = inspectLookupInput("6PRVWUbkzzsbcVac2qwfssoUJAN1 Xhrg6bNk8J7Nzm5H7kxEbn2Nh2ZoGg");
+  assert.equal(splitBip38.reason, "secret");
+  assert.equal(splitBip38.clear, true);
+
+  const longRejected = inspectLookupInput("x".repeat(91));
+  assert.equal(longRejected.ok, false);
+  assert.equal(longRejected.clear, true);
+
   const priv = inspectLookupInput("msc1qqqqexample");
   assert.equal(priv.reason, "private");
   assert.match(priv.message, /no public balance/i);
@@ -364,6 +384,10 @@ test("lookup page is isolated from the key-handling wallet page", () => {
   assert.ok(notFound.includes("connect-src 'self'"), "404.html must carry the wallet CSP");
   assert.ok(!notFound.includes("api.omniexplorer.info"));
   assert.ok(!/<script/i.test(notFound), "404.html must stay static");
+  assert.ok(!notFound.includes("stylesheet"), "404.html must not load an external stylesheet");
+  assert.ok(!notFound.includes("favicon"), "404.html must not load a favicon");
+  assert.ok(notFound.includes('href="/"'), "404.html must link back to /");
+  assert.ok(!notFound.includes("./"), "404.html must not use relative links");
   assert.ok(headers.includes("/lookup.html"));
   assert.ok(headers.includes("https://api.omniexplorer.info"));
 });
@@ -386,7 +410,7 @@ test("_headers gives every path the wallet CSP and lookup paths only the lookup 
   assert.ok(star.includes("connect-src 'self'"));
   assert.ok(star.includes("wasm-unsafe-eval"));
   assert.ok(!star.includes("api.omniexplorer.info"));
-  for (const pathRule of ["/lookup\n", "/lookup.html\n", "/lookup/\n"]) {
+  for (const pathRule of ["/lookup\n", "/lookup.html\n", "/lookup.html/\n", "/lookup/\n"]) {
     const idx = headers.indexOf(pathRule);
     assert.ok(idx !== -1, `_headers missing ${pathRule.trim()} rule`);
     const block = headers.slice(idx, idx + 500);
