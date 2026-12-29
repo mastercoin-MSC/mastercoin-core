@@ -4988,7 +4988,16 @@ impl TakerSwapClient {
 
         journal_rec.btc_claim_txid = Some(claim_broadcast.txid.clone());
         journal_rec.phase = SwapPhase::BtcClaimed;
-        journal_rec.secrets.zeroize_all();
+        // SWAP-C3: keep recovery secrets until the claim reaches the confirmation
+        // floor. A 0-conf eviction or maker CSV refund race still needs `t`.
+        if let Ok(Some(proof)) = crate::live::observe_confirmed_spend(
+            &params.btc_rpc,
+            &claim_broadcast.txid,
+            None,
+            crate::live::effective_btc_sweep_min_confs(journal_rec.btc_min_confs),
+        ) {
+            journal_rec.scrub_after_confirmed_spend(&proof)?;
+        }
         params.journal.save(&journal_rec)?;
 
         // Notify Maker of the broadcast claim txid (Maker verifies confs on-chain & sweeps XMR).

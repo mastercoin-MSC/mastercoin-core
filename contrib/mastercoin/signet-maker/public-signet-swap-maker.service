@@ -1,0 +1,61 @@
+# Mastercoin Always-On Public Signet <-> Monero Stagenet Swap Maker Bot (#916)
+# Designed to run on WSL2 Ubuntu alongside public-signet-verifier.service.
+#
+# Install:
+#   sudo cp public-signet-swap-maker.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now public-signet-swap-maker.service
+
+[Unit]
+Description=Mastercoin Public Signet <-> Monero Stagenet Atomic Swap Maker Bot (#916)
+Documentation=https://github.com/orgs/mastercoin-MSC/discussions/916
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mastercoin
+Group=mastercoin
+
+# Explicit testnet-only defaults FIRST (enforced fail-closed by signet_maker_service.py).
+# systemd: later directives win, so operator EnvironmentFile must come after these.
+Environment=SIGNET_MAKER_BTC_NETWORK=signet
+Environment=SIGNET_MAKER_XMR_NETWORK=stagenet
+Environment=SIGNET_MAKER_LISTEN_HOST=127.0.0.1
+Environment=SIGNET_MAKER_LISTEN_PORT=18800
+Environment=SIGNET_MAKER_UPSTREAM_HOST=127.0.0.1
+Environment=SIGNET_MAKER_UPSTREAM_PORT=18801
+Environment=SIGNET_MAKER_JOURNAL_DIR=/var/lib/mastercoin-signet-maker/journal
+Environment=PYTHONUNBUFFERED=1
+
+# Operator overrides (RPC credentials, caps, claim destination, Cloudflare header trust).
+# No leading '-': a missing env file fails closed instead of silently using defaults.
+# Keep /etc/mastercoin/signet-maker.env chmod 0600 owned by root:mastercoin (or mastercoin:mastercoin).
+EnvironmentFile=/etc/mastercoin/signet-maker.env
+
+ExecStart=/usr/bin/python3 /opt/mastercoin/signet-maker/signet_maker_service.py
+
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+
+# Dedicated 0700 state directory for crash-safe SwapJournal files.
+StateDirectory=mastercoin-signet-maker
+StateDirectoryMode=0700
+UMask=0077
+
+# Process & filesystem hardening
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target
