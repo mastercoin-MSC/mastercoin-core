@@ -313,7 +313,8 @@ pub fn sync_wallet_from_wal(wallet: &mut Wallet, wal_bytes: &[u8]) -> SResult<Wa
         .map_err(|e| format!("invalid private-pool WAL: {e:?}"))?;
 
     let (_, my_pk) = wallet.stark_keypair();
-    for n in &wallet.notes {
+    let mut relocated_leaves: Vec<(usize, usize)> = Vec::new();
+    for (idx, n) in wallet.notes.iter().enumerate() {
         if n.amount == 0 || n.spent {
             continue;
         }
@@ -327,12 +328,24 @@ pub fn sync_wallet_from_wal(wallet: &mut Wallet, wal_bytes: &[u8]) -> SResult<Wa
         match sync.leaves.get(n.leaf) {
             Some(cm) if *cm == expected_cm => {}
             _ => {
-                return Err(format!(
-                    "WAL reorg/divergence: unspent note at leaf {} does not match canonical WAL",
-                    n.leaf
-                ));
+                // Mempool/block reordering can shift a confirmed note's leaf index
+                // relative to an earlier local estimate. Relocate by exact commitment
+                // match and fail closed only if the note is completely absent from
+                // the canonical WAL.
+                if let Some(new_leaf) = sync.leaves.iter().position(|cm| *cm == expected_cm) {
+                    relocated_leaves.push((idx, new_leaf));
+                } else {
+                    return Err(format!(
+                        "WAL reorg/divergence: unspent note at leaf {} is missing from canonical WAL",
+                        n.leaf
+                    ));
+                }
             }
         }
+    }
+
+    for (idx, new_leaf) in relocated_leaves {
+        wallet.notes[idx].leaf = new_leaf;
     }
 
     wallet.leaves = sync.leaves;
@@ -351,7 +364,9 @@ pub fn sync_wallet_from_wal(wallet: &mut Wallet, wal_bytes: &[u8]) -> SResult<Wa
     let mut spent_flags = Vec::with_capacity(wallet.notes.len());
     for n in &wallet.notes {
         let nf = note_nullifier(wallet, n);
-        let is_spent = n.spent || sync.spent_nullifiers.contains(&nf);
+        // Canonical WAL truth: un-marks locally marked spends if an unconfirmed
+        // or reorged spend was dropped before finalization.
+        let is_spent = sync.spent_nullifiers.contains(&nf);
         if is_spent && !n.spent {
             newly_marked_spent += 1;
         }
