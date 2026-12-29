@@ -48,6 +48,7 @@ CRYPTO_SYMBOL_SUBSTRINGS = (
     "::bulletproofs::",
     "::triptych::",
     "::surjection::",
+    "::zk_badge::",
     "::shielded::",
     "::shielded_v2::",
     "::shielded_m2::",

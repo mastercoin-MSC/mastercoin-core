@@ -236,6 +236,13 @@ fn main() -> ExitCode {
                 },
             };
 
+            let network = match selected_network(&args) {
+                Ok(n) => n,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
             let mut watcher =
                 L1BridgeWatcher::new(client, pool, pool_tok, peg_addr, &assets, min_conf)
                     .with_timing_policy(BridgeTimingPolicy {
@@ -243,6 +250,13 @@ fn main() -> ExitCode {
                         pegout_pace_ms,
                         tick_ms,
                     });
+            watcher.network = match network {
+                ShieldedNetwork::Mainnet => mastercoin_wire::Network::Mainnet,
+                ShieldedNetwork::Regtest => mastercoin_wire::Network::Regtest,
+                ShieldedNetwork::Signet | ShieldedNetwork::Testnet => {
+                    mastercoin_wire::Network::Testnet
+                }
+            };
 
             if let Some(state_path) = flag_val(&args, "--state-file") {
                 watcher = match watcher.with_state_file(state_path) {
@@ -254,13 +268,6 @@ fn main() -> ExitCode {
                 };
             }
 
-            let network = match selected_network(&args) {
-                Ok(n) => n,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return ExitCode::FAILURE;
-                }
-            };
             for spec in flag_vals(&args, "--btc-deposit") {
                 match parse_intent_pair(&spec, "--btc-deposit", network) {
                     Ok((addr, dest)) => watcher.register_btc_deposit_address(addr, dest),

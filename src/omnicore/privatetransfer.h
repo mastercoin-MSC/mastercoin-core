@@ -29,6 +29,29 @@ bool PrivatePoolSnapshotHex(std::string& out);
 bool RestorePrivatePoolHex(const std::string& hex);
 /** Shielded-pool supply for a property (0 when uninitialized). */
 uint64_t PrivatePoolSupply(uint32_t propertyId);
+/** Read-only snapshot of shielded-pool capacity, exit-reserve state, and root. */
+struct PrivatePoolInfo {
+    uint64_t note_count{0};
+    uint64_t entry_cap{0};
+    uint64_t tree_capacity{0};
+    uint64_t remaining_entry_slots{0};
+    bool exit_only_mode{false};
+    bool terminal_drain_mode{false};
+    bool has_root{false};
+    std::string current_note_root_hex;
+};
+/** Hard DoS cap on leaves per GetPrivatePoolLeaves() call (matches MCPT_MAX_LEAVES_PAGE). */
+constexpr uint64_t MAX_PRIVATE_POOL_LEAVES_PAGE = 4096;
+/** Read pool capacity, exit-only status, and current Merkle root. False on FFI error. */
+bool GetPrivatePoolInfo(PrivatePoolInfo& out);
+/** Read up to `max_count` (<= MAX_PRIVATE_POOL_LEAVES_PAGE) ordered 64-hex note commitments
+ *  starting at `start_index`, writing total tree leaf count to `total_out`. False on error. */
+bool GetPrivatePoolLeaves(uint64_t start_index,
+                          uint64_t max_count,
+                          std::vector<std::string>& leaves_out,
+                          uint64_t& total_out);
+/** True if a 32-byte nullifier is spent in the shielded pool (fails closed as true on error). */
+bool IsPrivateNullifierSpent(const unsigned char nullifier[32]);
 /** Strict canonical parse of one tapscript carrier leaf:
  *  OP_0 OP_IF <520-byte MCPT wire slices> OP_ENDIF <32-byte x-only
  *  key> OP_CHECKSIG. On success `wire` holds the full concatenated

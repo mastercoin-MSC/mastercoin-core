@@ -169,6 +169,8 @@ fn queue_one_pegout(w: &mut L1BridgeWatcher) {
         amount_atomic: 100_000,
         exit_address: EXIT_ADDR.to_string(),
         release_after_epoch: 0,
+        canonical_split_done: false,
+        pegout_uid: String::new(),
     })
     .expect("queue peg-out");
 }

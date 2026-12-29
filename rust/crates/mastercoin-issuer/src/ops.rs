@@ -358,6 +358,7 @@ pub fn anchor_reserve_attestation(
     funding: &IssuerFunding,
 ) -> Result<BuiltTransaction, String> {
     attestation.verify_at_unix(now_unix)?;
+    bind_por_funding_to_claim(attestation, funding)?;
     let anchor = attestation.to_l1_anchor()?;
     let mcpr1_bytes = anchor.encode()?;
     build_class_c_tx_with_hygiene(
@@ -375,6 +376,72 @@ pub fn anchor_reserve_attestation(
         },
         funding.quantum_hygiene,
     )
+}
+
+fn por_networks_for_tag(tag: &str) -> Result<(mastercoin_wire::Network, mastercoin_wire::Network), String> {
+    match tag {
+        "mainnet" | "main" => Ok((
+            mastercoin_wire::Network::Mainnet,
+            mastercoin_wire::Network::Mainnet,
+        )),
+        "testnet" | "test" | "signet" => Ok((
+            mastercoin_wire::Network::Testnet,
+            mastercoin_wire::Network::Testnet,
+        )),
+        "regtest" => Ok((
+            mastercoin_wire::Network::Testnet,
+            mastercoin_wire::Network::Regtest,
+        )),
+        other => Err(format!(
+            "network_tag '{other}' must be mainnet, testnet, signet, or regtest"
+        )),
+    }
+}
+
+fn bind_por_funding_to_claim(
+    attestation: &crate::proof_of_reserve::ReserveAttestation,
+    funding: &IssuerFunding,
+) -> Result<(), String> {
+    let (wif_network, addr_network) = por_networks_for_tag(&attestation.claim.network_tag)?;
+    let change_ok = match addr_network {
+        mastercoin_wire::Network::Mainnet => {
+            funding.change_address.network == mastercoin_wire::Network::Mainnet
+        }
+        mastercoin_wire::Network::Regtest => matches!(
+            funding.change_address.network,
+            mastercoin_wire::Network::Regtest | mastercoin_wire::Network::Testnet
+        ),
+        mastercoin_wire::Network::Testnet => {
+            funding.change_address.network == mastercoin_wire::Network::Testnet
+        }
+    };
+    if !change_ok {
+        return Err("anchor-por --change network does not match claim network_tag".to_string());
+    }
+    let issuer_sk = funding
+        .issuer_inputs
+        .first()
+        .and_then(|u| u.secret_key.as_ref())
+        .ok_or("anchor-por requires a signed issuer UTXO matching claim.issuer_pubkey")?;
+    if issuer_sk.network != wif_network {
+        return Err("anchor-por issuer UTXO WIF network does not match claim network_tag".to_string());
+    }
+    if issuer_sk.xonly_pubkey() != attestation.claim.issuer_pubkey {
+        return Err(
+            "anchor-por vin[0] signing key does not match claim.issuer_pubkey".to_string(),
+        );
+    }
+    for input in funding.issuer_inputs.iter().chain(funding.fee_inputs.iter()) {
+        if let Some(sk) = &input.secret_key {
+            if sk.network != wif_network {
+                return Err(
+                    "anchor-por UTXO/fee-utxo WIF network does not match claim network_tag"
+                        .to_string(),
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Type 200 (`MCQR` v1 `AnyData`): Bind the issuer or federated reserve address (`issuer_inputs[0]`)
