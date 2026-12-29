@@ -356,7 +356,7 @@ fn spawn_mock_btc_and_xmr(
                 .iter()
                 .map(|(txid, addr, amt)| {
                     format!(
-                        r#"{{"txid":"{txid}","amount":{amt},"confirmations":{},"address":"{addr}"}}"#,
+                        r#"{{"txid":"{txid}","amount":{amt},"confirmations":{},"address":"{addr}","unlock_time":0,"locked":false,"double_spend_seen":false}}"#,
                         st.xmr_confs
                     )
                 })
@@ -465,6 +465,7 @@ fn test_live_btc_xmr_swap_end_to_end_and_claim_presig_immutability() {
         maker_refund_fee_sats: 500,
         poll_interval: Duration::from_millis(20),
         timeout: Duration::from_secs(10),
+        hold_before_claim: false,
     };
 
     let outcome = client
@@ -735,7 +736,11 @@ fn test_fund_btc_refused_before_refund_presig_and_claim_presig_requires_xmr_rpc(
     let (secret, t_secp, t_ed) = generate_adaptor_secret();
     let (_p_secp, _p_ed, proof) =
         prove_cross_curve_dleq(&secret, quote.context.as_bytes(), DEFAULT_DLEQ_ROUNDS).unwrap();
-    let placeholder_sighash = sha256(b"adv-placeholder-sighash");
+    let mut placeholder_preimage = Vec::with_capacity(91);
+    placeholder_preimage.extend_from_slice(b"Mastercoin:LivePropose:v1");
+    placeholder_preimage.extend_from_slice(&t_secp);
+    placeholder_preimage.extend_from_slice(&t_ed);
+    let placeholder_sighash = sha256(&placeholder_preimage);
     let commitment = compute_swap_id(&t_secp, &t_ed, &placeholder_sighash);
     let taker_refund_sk = Scalar::from_be_bytes_mod_n(&sha256(b"adv-taker-refund"));
     let taker_refund_xonly = mul_g_ct(taker_refund_sk).x_only_bytes();

@@ -305,6 +305,12 @@ impl SignedMakerQuote {
         if self.rate_num == 0 || self.rate_den == 0 {
             return Err(SwapError::InvalidProof("quote rate must be non-zero".into()));
         }
+        if self.reputation_score > 10_000 {
+            return Err(SwapError::InvalidProof(format!(
+                "reputation_score {} exceeds documented cap 10000",
+                self.reputation_score
+            )));
+        }
         let expected_id = Self::compute_digest(
             &self.maker_xonly,
             &self.endpoint,
@@ -335,6 +341,13 @@ impl SignedMakerQuote {
         if now_unix > self.valid_until_unix {
             return Err(SwapError::InvalidState(format!(
                 "RFQ quote expired at {} (now={now_unix})",
+                self.valid_until_unix
+            )));
+        }
+        const MAX_QUOTE_TTL_SECS: u64 = 3_600;
+        if self.valid_until_unix > now_unix.saturating_add(MAX_QUOTE_TTL_SECS) {
+            return Err(SwapError::InvalidState(format!(
+                "RFQ quote valid_until_unix {} exceeds now+{MAX_QUOTE_TTL_SECS}s cap",
                 self.valid_until_unix
             )));
         }

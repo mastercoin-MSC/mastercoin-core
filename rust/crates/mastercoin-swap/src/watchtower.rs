@@ -257,12 +257,22 @@ impl<B: WatchtowerActionBackend + 'static> SwapWatchtower<B> {
     /// Execute one fault-isolated sweep pass across every swap record in the journal.
     pub fn sweep_once(&self) -> Result<WatchtowerSweepReport, SwapError> {
         let btc_height = self.backend.current_btc_height()?;
-        let records = self.journal.list()?;
+        let (records, corrupt) = self.journal.list_partial()?;
         let mut report = WatchtowerSweepReport {
             btc_height,
             total_records: records.len(),
             ..Default::default()
         };
+        for swap_id_hex in corrupt {
+            report.errors += 1;
+            report.events.push(WatchtowerEvent {
+                swap_id_hex,
+                role: SwapRole::Maker,
+                decision: WatchtowerDecision::AwaitingFunding,
+                resulting_phase: None,
+                error: Some("corrupt journal record skipped".into()),
+            });
+        }
 
         for rec in &records {
             let swap_id_hex = hex::encode(&rec.swap_id);

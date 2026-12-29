@@ -20,6 +20,7 @@ pub mod dest_rule;
 pub mod dleq;
 pub mod easy_exchange;
 pub mod journal;
+pub(crate) mod json_strict;
 pub mod live;
 pub mod ln_leg;
 pub mod monero_leg;

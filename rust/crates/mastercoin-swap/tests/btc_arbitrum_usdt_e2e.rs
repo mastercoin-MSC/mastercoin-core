@@ -1014,6 +1014,7 @@ fn test_btc_arbitrum_usdt_adversarial_guards_and_abort_refunds() {
     .expect("Bob CSV BTC refund must succeed at 72 confs");
     assert_eq!(btc_ref.txid.len(), 64);
 
+    arb_state.lock().unwrap().block_timestamp = bundle.evm_params.t1;
     let arb_ref = evm_depositor_refund_asset(
         &alice_arb,
         &bundle,
@@ -1131,9 +1132,11 @@ fn test_btc_arbitrum_usdt_bytecode_pin_and_receipt_nonce_recovery() {
     let bundle = derive_btc_evm_lock_bundle(&terms, t_pt, r_pt, now_unix).unwrap();
     let btc_rpc = BitcoinRpcClient::new(btc_mock.addr.clone());
 
+    let pin_hash = keccak256(&arb_state.lock().unwrap().escrow_code);
     let alice_arb = EvmAdapter::new(42161, format!("http://{}", arb_mock.addr), escrow)
         .unwrap()
-        .with_signer_sk(alice_sk);
+        .with_signer_sk(alice_sk)
+        .with_expected_escrow_code_hash(pin_hash);
     let lock_rcpt = evm_depositor_lock_asset(&alice_arb, &bundle).unwrap();
     evm_depositor_mark_ready(&alice_arb, &bundle, &lock_rcpt.evm_handle).unwrap();
 
@@ -1158,7 +1161,9 @@ fn test_btc_arbitrum_usdt_bytecode_pin_and_receipt_nonce_recovery() {
     // 2. Empty runtime bytecode (EOA / undeployed address) MUST fail closed even without explicit pin.
     let saved_code = arb_state.lock().unwrap().escrow_code.clone();
     arb_state.lock().unwrap().escrow_code.clear();
-    let bob_unpinned = EvmAdapter::new(42161, format!("http://{}", arb_mock.addr), escrow).unwrap();
+    let bob_unpinned = EvmAdapter::new(42161, format!("http://{}", arb_mock.addr), escrow)
+        .unwrap()
+        .with_expected_escrow_code_hash(pin_hash);
     let empty_err = btc_locker_verify_evm_and_fund_btc(
         &bob_unpinned,
         &btc_rpc,
@@ -1170,6 +1175,21 @@ fn test_btc_arbitrum_usdt_bytecode_pin_and_receipt_nonce_recovery() {
     )
     .expect_err("empty eth_getCode at escrow must refuse to fund BTC");
     assert!(empty_err.to_string().contains("empty runtime bytecode"), "got: {empty_err}");
+    let bob_no_pin = EvmAdapter::new(42161, format!("http://{}", arb_mock.addr), escrow).unwrap();
+    let pin_err = btc_locker_verify_evm_and_fund_btc(
+        &bob_no_pin,
+        &btc_rpc,
+        &bundle,
+        &lock_rcpt.evm_handle,
+        t_pt,
+        r_pt,
+        100_000,
+    )
+    .expect_err("unpinned mainnet adapter must refuse to fund BTC");
+    assert!(
+        pin_err.to_string().contains("pinned expected_escrow_code_hash"),
+        "got: {pin_err}"
+    );
     assert_eq!(btc_state.lock().unwrap().send_count, 0);
     arb_state.lock().unwrap().escrow_code = saved_code;
 

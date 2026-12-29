@@ -154,7 +154,7 @@ fn maker_refund_fixture(confirmations: u64, discover: bool) -> RefundFixture {
         lock_time: 0,
     };
     let refund_tx_hex = hex::encode(&refund_tx.serialize());
-    let refund_txid = hex::encode(&sha256(b"c3-refund-txid"));
+    let refund_txid = refund_tx.txid_hex();
     let expected_spk = hex::encode(&desc.script_pubkey);
     let block_hash = "ab".repeat(32);
     let rtx = refund_txid.clone();

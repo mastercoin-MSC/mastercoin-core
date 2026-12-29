@@ -423,6 +423,96 @@ fn test_fake_and_upgradeable_proxy_escrow_bytecode_refused_fail_closed() {
         "PUSH32 immediate bytes must not trigger false-positive proxy detection"
     );
 
+    // 4b. Strict solc CBOR trailer may contain 0xf2 in the IPFS digest; that
+    // is not executable CALLCODE. Executable CALLCODE/DELEGATECALL/SELFDESTRUCT
+    // next to or disguised as metadata is still refused.
+    let mut cbor = vec![
+        0xa2, 0x64, b'i', b'p', b'f', b's', 0x58, 0x22, 0x12, 0x20,
+    ];
+    cbor.extend_from_slice(&[0xf2; 32]);
+    cbor.extend_from_slice(&[0x64, b's', b'o', b'l', b'c', 0x43, 0x00, 0x08, 0x18]);
+    let cbor_len = (cbor.len() as u16).to_be_bytes();
+    let mut immutable_with_cbor = vec![0x60, 0x00, 0x00]; // PUSH1 0; STOP
+    immutable_with_cbor.extend_from_slice(&cbor);
+    immutable_with_cbor.extend_from_slice(&cbor_len);
+    assert!(
+        detect_proxy_or_mutable_opcodes(&immutable_with_cbor).is_ok(),
+        "validated solc CBOR metadata must not false-positive on digest bytes"
+    );
+
+    let mut callcode_before_meta = vec![0xf2];
+    callcode_before_meta.extend_from_slice(&cbor);
+    callcode_before_meta.extend_from_slice(&cbor_len);
+    let err = detect_proxy_or_mutable_opcodes(&callcode_before_meta)
+        .expect_err("CALLCODE immediately before metadata must be refused");
+    assert!(err.to_string().contains("CALLCODE"), "got: {err}");
+
+    let mut delegate_before_meta = vec![0xf4];
+    delegate_before_meta.extend_from_slice(&cbor);
+    delegate_before_meta.extend_from_slice(&cbor_len);
+    let err = detect_proxy_or_mutable_opcodes(&delegate_before_meta)
+        .expect_err("DELEGATECALL immediately before metadata must be refused");
+    assert!(err.to_string().contains("DELEGATECALL"), "got: {err}");
+
+    let mut suicide_before_meta = vec![0xff];
+    suicide_before_meta.extend_from_slice(&cbor);
+    suicide_before_meta.extend_from_slice(&cbor_len);
+    let err = detect_proxy_or_mutable_opcodes(&suicide_before_meta)
+        .expect_err("SELFDESTRUCT immediately before metadata must be refused");
+    assert!(err.to_string().contains("SELFDESTRUCT"), "got: {err}");
+
+    // Disguised metadata: length trailer claims a CBOR map, but the payload
+    // is executable CALLCODE rather than a strict solc map.
+    let disguised = vec![0x00, 0xf2, 0x00, 0x02];
+    let err = detect_proxy_or_mutable_opcodes(&disguised)
+        .expect_err("CALLCODE disguised as metadata must be refused");
+    assert!(err.to_string().contains("CALLCODE"), "got: {err}");
+
+    // Reachable trailer bytes are not skipped. A JUMPDEST inside the solc
+    // version field, the ipfs digest, or a fall-through bzzr0 trailer must
+    // still expose SELFDESTRUCT / DELEGATECALL.
+    let jump_dest = 0x5bu8;
+    let mut solc_jump = vec![0xa2, 0x64, b'i', b'p', b'f', b's', 0x58, 0x22, 0x12, 0x20];
+    solc_jump.extend_from_slice(&[0x11; 32]);
+    solc_jump.extend_from_slice(&[0x64, b's', b'o', b'l', b'c', 0x43, jump_dest, 0xff, 0x00]);
+    let solc_len = (solc_jump.len() as u16).to_be_bytes();
+    let mut jump_into_solc = vec![0x60, 0x00, 0x56, 0x00]; // PUSH1 0; JUMP; STOP
+    jump_into_solc.extend_from_slice(&solc_jump);
+    jump_into_solc.extend_from_slice(&solc_len);
+    let err = detect_proxy_or_mutable_opcodes(&jump_into_solc)
+        .expect_err("JUMPDEST hidden in solc version bytes must not skip SELFDESTRUCT");
+    assert!(err.to_string().contains("SELFDESTRUCT"), "got: {err}");
+
+    let mut ipfs_jump = vec![0xa2, 0x64, b'i', b'p', b'f', b's', 0x58, 0x22, 0x12, 0x20, jump_dest, 0xf4];
+    ipfs_jump.extend_from_slice(&[0x11; 30]);
+    ipfs_jump.extend_from_slice(&[0x64, b's', b'o', b'l', b'c', 0x43, 0x00, 0x08, 0x18]);
+    let ipfs_len = (ipfs_jump.len() as u16).to_be_bytes();
+    let mut jump_into_ipfs = vec![0x60, 0x00, 0x56, 0x00];
+    jump_into_ipfs.extend_from_slice(&ipfs_jump);
+    jump_into_ipfs.extend_from_slice(&ipfs_len);
+    let err = detect_proxy_or_mutable_opcodes(&jump_into_ipfs)
+        .expect_err("JUMPDEST hidden in the ipfs digest must not skip DELEGATECALL");
+    assert!(err.to_string().contains("DELEGATECALL"), "got: {err}");
+
+    let mut bzzr = vec![0xa2, 0x65, b'b', b'z', b'z', b'r', b'0', 0x58, 0x20, 0xff];
+    bzzr.extend_from_slice(&[0x11; 31]);
+    bzzr.extend_from_slice(&[0x64, b's', b'o', b'l', b'c', 0x43, 0x00, 0x08, 0x18]);
+    let bzzr_len = (bzzr.len() as u16).to_be_bytes();
+    let mut fallthrough = vec![0x60, 0x00]; // PUSH1 0, no halt before metadata
+    fallthrough.extend_from_slice(&bzzr);
+    fallthrough.extend_from_slice(&bzzr_len);
+    let err = detect_proxy_or_mutable_opcodes(&fallthrough)
+        .expect_err("fall-through into a bzzr0 trailer must not hide SELFDESTRUCT");
+    assert!(err.to_string().contains("SELFDESTRUCT"), "got: {err}");
+
+    // Truncated / length-mismatched trailer is scanned as code.
+    let mut truncated = vec![0x00];
+    truncated.extend_from_slice(&cbor);
+    truncated.extend_from_slice(&[0x00, 0x01]);
+    let err = detect_proxy_or_mutable_opcodes(&truncated)
+        .expect_err("mismatched metadata length must not hide digest CALLCODE bytes");
+    assert!(err.to_string().contains("CALLCODE"), "got: {err}");
+
     // 5. Live adapter & preflight refuse DELEGATECALL proxy even if hash matches the proxy!
     let now = 1_800_000_000u64;
     let evm_state = Arc::new(Mutex::new(AdversarialEvmState {
@@ -1175,8 +1265,9 @@ fn test_rogue_key_and_mempool_rbf_theft_refused_plus_preflight_gate() {
     )
     .expect_err("mandatory preflight gate must refuse unpinned mainnet escrow bytecode");
     assert!(
-        gate_err.to_string().contains("mastercoin-preflight REFUSE_TO_SIGN")
-            && gate_err.to_string().contains("immutable_escrow_bytecode_pin"),
+        (gate_err.to_string().contains("mastercoin-preflight REFUSE_TO_SIGN")
+            && gate_err.to_string().contains("immutable_escrow_bytecode_pin"))
+            || gate_err.to_string().contains("pinned expected_escrow_code_hash"),
         "got: {gate_err}"
     );
     assert_eq!(*btc_sends.lock().unwrap(), 0);
@@ -1198,3 +1289,93 @@ fn test_rogue_key_and_mempool_rbf_theft_refused_plus_preflight_gate() {
     // Keep unused import warning away while exercising evm_depositor_mark_ready signature
     let _ = evm_depositor_mark_ready;
 }
+
+#[test]
+fn swap_h1_musig2_generate_nonce_mixes_os_csprng_on_repeated_seed() {
+    let sk = Scalar::from_be_bytes_mod_n(&sha256(b"swap-h1-sk"));
+    let output_xonly = sha256(b"swap-h1-xonly");
+    let msg = sha256(b"swap-h1-msg");
+    let t_pt = mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"swap-h1-t")));
+    let fixed_seed = sha256(b"reused-deterministic-nonce-seed");
+
+    let n1 = musig2_generate_nonce(sk, &output_xonly, &msg, t_pt, &fixed_seed).expect("nonce 1");
+    let n2 = musig2_generate_nonce(sk, &output_xonly, &msg, t_pt, &fixed_seed).expect("nonce 2");
+
+    assert_ne!(
+        n1.public.r1, n2.public.r1,
+        "reusing nonce_seed MUST NOT produce identical R1"
+    );
+    assert_ne!(
+        n1.public.r2, n2.public.r2,
+        "reusing nonce_seed MUST NOT produce identical R2"
+    );
+}
+
+#[test]
+fn swap_m1_evm_depositor_claim_rejects_overfunded_taproot_utxo_before_broadcast() {
+    let now = 1_800_000_000u64;
+    let (_, _, bob_btc_sk, alice_btc_sk, _, t_sk, terms) =
+        make_btc_evm_fixture(42161, ARBITRUM_ONE_USDT, now);
+    let t_pt = mul_g_ct(t_sk);
+    let r_pt = mul_g_ct(Scalar::from_u64(2222));
+    let bundle = derive_btc_evm_lock_bundle(&terms, t_pt, r_pt, now).unwrap();
+    let spk_hex = hex::encode(&bundle.taproot_descriptor.script_pubkey);
+    let funding_txid = hex::encode(&sha256(b"swap-m1-funding"));
+    let broadcast_count = Arc::new(Mutex::new(0usize));
+    let broadcast_bg = broadcast_count.clone();
+    let spk_bg = spk_hex.clone();
+
+    let btc_srv = MockRpcServer::start(move |body| {
+        if body.contains(r#""method":"gettxout""#) {
+            return format!(
+                r#"{{"result":{{"confirmations":6,"value":0.00151000,"scriptPubKey":{{"hex":"{spk_bg}"}}}},"error":null,"id":"m"}}"#
+            );
+        }
+        if body.contains(r#""method":"sendrawtransaction""#) {
+            *broadcast_bg.lock().unwrap() += 1;
+            return format!(r#"{{"result":"{}","error":null,"id":"m"}}"#, hex::encode(&[0xaa; 32]));
+        }
+        r#"{"result":null,"error":null,"id":"m"}"#.to_string()
+    });
+    let btc_rpc = BitcoinRpcClient::new(btc_srv.addr.clone());
+    let claim_dest = Address {
+        network: WireNetwork::Mainnet,
+        kind: AddressKind::P2tr(mul_g_ct(alice_btc_sk).x_only_bytes()),
+    }
+    .script_pubkey();
+    let leg = BitcoinTaprootLeg {
+        descriptor: bundle.taproot_descriptor.clone(),
+        funding_outpoint: OutPoint::from_display_hex(&funding_txid, 0).unwrap(),
+        funding_amount_sats: terms.btc_amount_sats,
+        funding_confirmations: 6,
+        min_confs: 1,
+        claim_dest_script_pubkey: claim_dest,
+        refund_dest_script_pubkey: Vec::new(),
+        fee_sats: 1_000,
+        adaptor_point: t_pt,
+        adaptor_presig: mastercoin_swap::secp340::Bip340AdaptorPreSig {
+            r_compressed: [0x02; 33],
+            s_hat: [0u8; 32],
+            negated_t: false,
+        },
+        maker_refund_sk: None,
+        agg_internal_claim: false,
+    };
+    let claim_sighash = leg.claim_sighash().unwrap();
+    let _bob_nonce = musig2_generate_nonce(
+        bob_btc_sk,
+        &leg.descriptor.output_xonly,
+        &claim_sighash,
+        t_pt,
+        &sha256(b"swap-m1-bob-n"),
+    )
+    .unwrap();
+    let err = evm_depositor_verify_and_claim_btc(&btc_rpc, &leg, &t_sk.to_be_bytes(), 12)
+        .expect_err("overfunded Taproot UTXO must be rejected before broadcast");
+    assert!(
+        err.to_string().contains("151000") && err.to_string().contains("150000"),
+        "got: {err}"
+    );
+    assert_eq!(*broadcast_count.lock().unwrap(), 0);
+}
+

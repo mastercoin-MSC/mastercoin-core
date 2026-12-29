@@ -151,6 +151,7 @@ pub struct ConfirmedSpendProof {
     txid: String,
     confirmations: u64,
     floor: u64,
+    spent_outpoints: Vec<(String, u32)>,
 }
 
 impl ConfirmedSpendProof {
@@ -158,6 +159,7 @@ impl ConfirmedSpendProof {
         txid: String,
         confirmations: u64,
         floor: u64,
+        spent_outpoints: Vec<(String, u32)>,
     ) -> Result<Self, SwapError> {
         if floor < 1 {
             return Err(SwapError::InvalidState(
@@ -174,7 +176,14 @@ impl ConfirmedSpendProof {
             txid,
             confirmations,
             floor,
+            spent_outpoints,
         })
+    }
+
+    pub fn spends(&self, funding_txid: &str, funding_vout: u32) -> bool {
+        self.spent_outpoints
+            .iter()
+            .any(|(txid, vout)| txid == funding_txid && *vout == funding_vout)
     }
 
     pub fn txid(&self) -> &str {
@@ -316,11 +325,26 @@ impl SwapJournalRecord {
         &mut self,
         proof: &ConfirmedSpendProof,
     ) -> Result<(), SwapError> {
-        if proof.confirmations < proof.floor || proof.floor < 1 {
+        // The record's own floor wins. A caller-supplied proof floor cannot
+        // lower the scrub below the swap's configured confirmation requirement,
+        // and never below the 6-confirmation settlement floor.
+        let floor = crate::live::effective_btc_sweep_min_confs(self.btc_min_confs);
+        if proof.confirmations < floor {
             return Err(SwapError::InsufficientConfirmations {
                 have: proof.confirmations,
-                need: proof.floor.max(1),
+                need: floor,
             });
+        }
+        let recorded_spend = self.btc_claim_txid.as_deref() == Some(proof.txid())
+            || self.btc_refund_txid.as_deref() == Some(proof.txid());
+        let spends_funding = match (&self.btc_funding_txid, self.btc_funding_vout) {
+            (Some(txid), Some(vout)) => proof.spends(txid, vout),
+            _ => false,
+        };
+        if !recorded_spend && !spends_funding {
+            return Err(SwapError::InvalidProof(
+                "confirmed spend proof does not spend this record's funding outpoint or match its recorded spend txid".into(),
+            ));
         }
         self.secrets.zeroize_all();
         Ok(())
@@ -908,11 +932,42 @@ impl SwapJournal {
                 continue;
             }
             let swap_id: [u8; 32] = id_bytes.try_into().unwrap();
-            if let Ok(rec) = self.load(&swap_id) {
-                out.push(rec);
-            }
+            // A well-named swap record that cannot be loaded is corrupt.
+            // Skipping it would drop single-use bindings on restart.
+            out.push(self.load(&swap_id)?);
         }
         Ok(out)
+    }
+
+    /// Load every well-named record, keeping corrupt siblings separate so a
+    /// watchtower pass can still act on the healthy swaps.
+    pub fn list_partial(&self) -> Result<(Vec<SwapJournalRecord>, Vec<String>), SwapError> {
+        let mut records = Vec::new();
+        let mut corrupt = Vec::new();
+        let entries = fs::read_dir(&self.dir)
+            .map_err(|e| SwapError::InvalidState(format!("read journal dir: {e}")))?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') || !name.ends_with(".json") {
+                continue;
+            }
+            let stem = &name[..name.len() - 5];
+            let Ok(id_bytes) = hex::decode(stem) else {
+                continue;
+            };
+            if id_bytes.len() != 32 {
+                continue;
+            }
+            let swap_id: [u8; 32] = id_bytes.try_into().unwrap();
+            match self.load(&swap_id) {
+                Ok(record) => records.push(record),
+                Err(_) => corrupt.push(stem.to_string()),
+            }
+        }
+        Ok((records, corrupt))
     }
 
     /// Scrub persisted recovery secrets after a confirmed Bitcoin spend at the floor.
@@ -968,63 +1023,31 @@ fn push_kv_bool(out: &mut String, key: &str, val: bool, comma: bool) {
     out.push_str(&format!("  \"{key}\": {val}{}\n", if comma { "," } else { "" }));
 }
 
+fn journal_obj(json: &str) -> Option<std::collections::BTreeMap<String, crate::json_strict::Json>> {
+    crate::json_strict::parse_object(json).ok()
+}
+
 fn extract_str(json: &str, key: &str) -> Option<String> {
-    let needle = format!(r#""{key}""#);
-    let idx = json.find(&needle)?;
-    let rest = &json[idx + needle.len()..];
-    let after_colon = rest.trim_start().strip_prefix(':')?;
-    let after = after_colon.trim_start();
-    if !after.starts_with('"') {
-        return None;
+    match journal_obj(json)?.get(key)? {
+        crate::json_strict::Json::Str(s) => Some(s.clone()),
+        crate::json_strict::Json::Null => None,
+        _ => None,
     }
-    let inner = &after[1..];
-    let mut out = String::new();
-    let mut chars = inner.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => return Some(out),
-            '\\' => {
-                let esc = chars.next()?;
-                match esc {
-                    '"' => out.push('"'),
-                    '\\' => out.push('\\'),
-                    'n' => out.push('\n'),
-                    'r' => out.push('\r'),
-                    't' => out.push('\t'),
-                    other => out.push(other),
-                }
-            }
-            other => out.push(other),
-        }
-    }
-    None
 }
 
 fn extract_u64(json: &str, key: &str) -> Option<u64> {
-    let needle = format!(r#""{key}""#);
-    let idx = json.find(&needle)?;
-    let rest = &json[idx + needle.len()..];
-    let after_colon = rest.trim_start().strip_prefix(':')?;
-    let after = after_colon.trim_start();
-    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() {
-        return None;
+    match journal_obj(json)?.get(key)? {
+        crate::json_strict::Json::Number(_) => journal_obj(json)?.get(key)?.as_u64(),
+        crate::json_strict::Json::Null => None,
+        _ => None,
     }
-    digits.parse::<u64>().ok()
 }
 
 fn extract_bool(json: &str, key: &str) -> Option<bool> {
-    let needle = format!(r#""{key}""#);
-    let idx = json.find(&needle)?;
-    let rest = &json[idx + needle.len()..];
-    let after_colon = rest.trim_start().strip_prefix(':')?;
-    let val = after_colon.trim_start();
-    if val.starts_with("true") {
-        Some(true)
-    } else if val.starts_with("false") {
-        Some(false)
-    } else {
-        None
+    match journal_obj(json)?.get(key)? {
+        crate::json_strict::Json::Bool(b) => Some(*b),
+        crate::json_strict::Json::Null => None,
+        _ => None,
     }
 }
 
@@ -1251,12 +1274,44 @@ mod tests {
         assert_eq!(scrubbed.phase, SwapPhase::Aborted);
 
         // Confirmation-gated scrub refuses a proof below the floor.
-        let below = ConfirmedSpendProof::from_observed("aa".repeat(32), 5, 6);
+        let below = ConfirmedSpendProof::from_observed("aa".repeat(32), 5, 6, vec![]);
         assert!(below.is_err());
-        let proof = ConfirmedSpendProof::from_observed("aa".repeat(32), 6, 6).expect("floor proof");
+        let proof = ConfirmedSpendProof::from_observed(
+            "cc".repeat(32),
+            6,
+            1,
+            vec![("aa".repeat(32), 1)],
+        )
+        .expect("floor proof");
         let mut gated = sample_record();
         gated.swap_id = sha256(b"stage-e-journal-confirm-scrub");
         journal.save(&gated).expect("save gated");
+        let unrelated = ConfirmedSpendProof::from_observed(
+            "dd".repeat(32),
+            6,
+            6,
+            vec![("ee".repeat(32), 0)],
+        )
+        .expect("unrelated proof");
+        assert!(
+            journal
+                .scrub_secrets_after_confirmed_spend(&gated.swap_id, &unrelated)
+                .is_err(),
+            "a proof for another outpoint must not scrub this record"
+        );
+        let proof5 = ConfirmedSpendProof::from_observed(
+            "cc".repeat(32),
+            5,
+            1,
+            vec![("aa".repeat(32), 1)],
+        )
+        .expect("caller floor of 1 still mints a 5-conf proof");
+        assert!(
+            journal
+                .scrub_secrets_after_confirmed_spend(&gated.swap_id, &proof5)
+                .is_err(),
+            "scrub must enforce the record confirmation floor, not the caller floor"
+        );
         journal
             .scrub_secrets_after_confirmed_spend(&gated.swap_id, &proof)
             .expect("confirmed scrub");

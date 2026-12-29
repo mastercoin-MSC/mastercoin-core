@@ -60,6 +60,7 @@ use crate::adapter::evm::{
 use crate::adapter::evm_rpc::{compute_evm_swap_id, EvmSwapTuple};
 use crate::adapter::{CounterpartyJournalEnvelope, CounterpartySettlementAdapter};
 use crate::btc_rpc::BitcoinRpcClient;
+use crate::dleq::fill_os_random;
 use crate::journal::zeroize_slice;
 use crate::live::{
     broadcast_taproot_claim, effective_btc_sweep_min_confs, execute_csv_refund, fund_taproot_lock,
@@ -148,7 +149,8 @@ pub struct Musig2KeyAggContext {
     pub agg_internal_negated: bool,
 }
 
-/// Compute BIP-327 2-of-2 MuSig2 `KeyAgg` over Bob's and Alice's independent secp256k1 pubkeys.
+/// Compute the swap engine's weighted 2-of-2 MuSig2 `KeyAgg` over Bob's and Alice's independent secp256k1 pubkeys.
+/// This hashes both key coefficients. It is not BIP-327 KeyAgg, which fixes the second coefficient at 1.
 /// Rejects off-curve keys, identical keys (`pk_bob == pk_alice` or `x(P_bob) == x(P_alice)`),
 /// and any degenerate infinity sum.
 pub fn musig2_key_agg(
@@ -235,15 +237,18 @@ pub fn musig2_generate_nonce(
         ));
     }
     let mut sk_bytes = signer_sk.to_be_bytes();
+    let mut os_rand = [0u8; 32];
+    fill_os_random(&mut os_rand);
     let t_bytes = adaptor_point_t.to_compressed_bytes();
     let k1_h = tagged_hash(
         b"MuSig/nonce/1",
-        &[nonce_seed, &sk_bytes, output_xonly, msg, &t_bytes],
+        &[&os_rand, nonce_seed, &sk_bytes, output_xonly, msg, &t_bytes],
     );
     let k2_h = tagged_hash(
         b"MuSig/nonce/2",
-        &[nonce_seed, &sk_bytes, output_xonly, msg, &t_bytes],
+        &[&os_rand, nonce_seed, &sk_bytes, output_xonly, msg, &t_bytes],
     );
+    zeroize_slice(&mut os_rand);
     zeroize_slice(&mut sk_bytes);
     let k1 = Scalar::from_be_bytes_mod_n(&k1_h);
     let k2 = Scalar::from_be_bytes_mod_n(&k2_h);
@@ -800,8 +805,22 @@ pub fn evm_depositor_mark_ready(
     bundle: &BtcEvmLockBundle,
     evm_handle: &EvmLockHandle,
 ) -> Result<String, SwapError> {
+    let adaptor_point_t = parse_bundle_point(&bundle.adaptor_point_compressed)?;
+    let evm_refund_point_r = parse_bundle_point(&bundle.evm_refund_point_compressed)?;
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let verified = evm_adapter.verify_lock_funded_for_ready(
+        &bundle.evm_params,
+        evm_handle,
+        adaptor_point_t,
+        evm_refund_point_r,
+        bundle.min_remaining_to_t1_secs,
+        Some(now_unix),
+    )?;
     evm_adapter
-        .signal_xmr_locked_ready(&bundle.evm_params, evm_handle)?
+        .signal_xmr_locked_ready(&verified, &bundle.evm_params, evm_handle)?
         .ok_or_else(|| SwapError::InvalidState("EVM setReady returned no tx hash".into()))
 }
 
@@ -1055,9 +1074,9 @@ pub fn evm_depositor_verify_and_claim_btc(
             txout.script_pubkey_hex, expected_spk_hex
         )));
     }
-    if txout.value_sats < leg.funding_amount_sats {
+    if txout.value_sats != leg.funding_amount_sats {
         return Err(SwapError::InvalidProof(format!(
-            "BTC funding UTXO value {} sats < expected {} sats",
+            "BTC funding UTXO value {} sats != expected {} sats (exact BIP-341 sighash match required)",
             txout.value_sats, leg.funding_amount_sats
         )));
     }
@@ -1209,7 +1228,16 @@ pub fn btc_locker_extract_and_claim_evm(
         poll_interval,
         timeout,
     )?;
+    let evm_refund_point_r = parse_bundle_point(&bundle.evm_refund_point_compressed)?;
+    let verified = evm_adapter.verify_lock_finalized_same_curve(
+        &bundle.evm_params,
+        evm_handle,
+        expected_t_pt,
+        evm_refund_point_r,
+        0,
+    )?;
     let evm_claim_tx_hash = evm_adapter.claim_with_secret_s_b(
+        &verified,
         &bundle.evm_params,
         evm_handle,
         &secret.0,
@@ -1243,5 +1271,23 @@ pub fn evm_depositor_refund_asset(
     refund_secret_be: &[u8; 32],
     payout_to: Option<&str>,
 ) -> Result<String, SwapError> {
-    evm_adapter.refund_with_secret_s_a(&bundle.evm_params, evm_handle, refund_secret_be, payout_to)
+    let verified = evm_adapter.verify_refund_ready(&bundle.evm_params, evm_handle)?;
+    evm_adapter.refund_with_secret_s_a(
+        &verified,
+        &bundle.evm_params,
+        evm_handle,
+        refund_secret_be,
+        payout_to,
+    )
+}
+
+fn parse_bundle_point(compressed: &[u8; 33]) -> Result<AffinePoint, SwapError> {
+    let rx: [u8; 32] = compressed[1..33].try_into().unwrap();
+    let pt = AffinePoint::lift_x(&rx)
+        .ok_or_else(|| SwapError::InvalidProof("invalid compressed bundle point".into()))?;
+    match compressed[0] {
+        0x02 => Ok(pt),
+        0x03 => Ok(pt.neg()),
+        _ => Err(SwapError::InvalidProof("invalid compressed point prefix".into())),
+    }
 }

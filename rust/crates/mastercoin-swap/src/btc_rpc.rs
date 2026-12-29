@@ -132,10 +132,11 @@ pub fn connect_tcp_or_socks5_isolated(
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
-    // Greeting: VER=5, methods offered depend on whether an isolation token
-    // is present: [0x00] alone, or [0x00, 0x02] (RFC 1929) with a token.
+    // Greeting: VER=5. When an isolation token is present, offer ONLY
+    // RFC 1929 (0x02) so a proxy cannot silently select NO-AUTH and drop
+    // Tor stream isolation.
     let greeting: &[u8] = if isolation_token.is_some() {
-        &[0x05, 0x02, 0x00, 0x02]
+        &[0x05, 0x01, 0x02]
     } else {
         &[0x05, 0x01, 0x00]
     };
@@ -153,7 +154,13 @@ pub fn connect_tcp_or_socks5_isolated(
         )));
     }
     match greet_resp[1] {
-        0x00 => {}
+        0x00 => {
+            if isolation_token.is_some() {
+                return Err(SwapError::Rpc(
+                    "SOCKS5 proxy selected NO-AUTH while stream isolation was required".into(),
+                ));
+            }
+        }
         0x02 => {
             let token = isolation_token.ok_or_else(|| {
                 SwapError::Rpc("SOCKS5 proxy requires RFC 1929 auth but no isolation token was supplied".to_string())

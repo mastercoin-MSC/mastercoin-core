@@ -257,7 +257,11 @@ fn f5_attack_replayed_proposal_after_restart_cannot_rebind_used_share() {
     };
 
     let (secret, t_secp, t_ed) = generate_adaptor_secret();
-    let sighash = sha256(b"w3b-f5-sighash");
+    let mut placeholder_preimage = Vec::with_capacity(91);
+    placeholder_preimage.extend_from_slice(b"Mastercoin:LivePropose:v1");
+    placeholder_preimage.extend_from_slice(&t_secp);
+    placeholder_preimage.extend_from_slice(&t_ed);
+    let sighash = sha256(&placeholder_preimage);
     let swap_id = compute_swap_id(&t_secp, &t_ed, &sighash);
 
     let mut server1 =

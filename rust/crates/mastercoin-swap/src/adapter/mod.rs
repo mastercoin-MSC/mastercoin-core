@@ -32,21 +32,122 @@ pub enum SwapDirection {
     XmrToCounterparty,
 }
 
+/// Purpose bound into a [`VerifiedLock`]. Claim-path tokens cannot refund,
+/// and refund-path tokens cannot signal ready or claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockPurpose {
+    Claim,
+    Refund,
+    /// Funded escrow that may call `setReady`, but may not claim or refund.
+    Ready,
+}
+
 /// Capability token proving the counterparty lock was verified on-chain at
 /// the required finality depth with sufficient time remaining before `t0`.
-/// `#[non_exhaustive]`: only `verify_lock_finalized` mints one, so the XMR
-/// leg cannot be funded without passing through adapter verification.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct VerifiedCounterpartyLock {
-    pub adapter_id: &'static str,
-    pub chain_domain_id: String,
-    pub lock_tx_id: String,
-    pub asset_id: String,
-    pub amount_atomic: u128,
-    pub finalized_at_height_or_slot: u64,
-    pub t0_unix_or_height: u64,
-    pub t1_unix_or_height: u64,
+/// Fields are private: only a rail constructor (`verify_lock_finalized` /
+/// `verify_refund_ready`) can mint one, and every path that signals ready,
+/// claims, or refunds must present that token.
+///
+/// Intentionally not `Clone`: this is a capability for one verified
+/// observation. Replaying the same proof requires a fresh rail verification.
+#[derive(Debug, PartialEq, Eq)]
+pub struct VerifiedLock {
+    adapter_id: &'static str,
+    chain_domain_id: String,
+    lock_tx_id: String,
+    asset_id: String,
+    amount_atomic: u128,
+    finalized_at_height_or_slot: u64,
+    t0_unix_or_height: u64,
+    t1_unix_or_height: u64,
+    swap_id: [u8; 32],
+    purpose: LockPurpose,
+}
+
+/// Historical name retained for call sites that already speak in
+/// "verified counterparty lock" terms.
+pub type VerifiedCounterpartyLock = VerifiedLock;
+
+impl VerifiedLock {
+    /// Mint a verified lock. Crate-private so external callers cannot
+    /// fabricate a token from raw RPC observations.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mint(
+        adapter_id: &'static str,
+        chain_domain_id: String,
+        lock_tx_id: String,
+        asset_id: String,
+        amount_atomic: u128,
+        finalized_at_height_or_slot: u64,
+        t0_unix_or_height: u64,
+        t1_unix_or_height: u64,
+        swap_id: [u8; 32],
+        purpose: LockPurpose,
+    ) -> Self {
+        Self {
+            adapter_id,
+            chain_domain_id,
+            lock_tx_id,
+            asset_id,
+            amount_atomic,
+            finalized_at_height_or_slot,
+            t0_unix_or_height,
+            t1_unix_or_height,
+            swap_id,
+            purpose,
+        }
+    }
+
+    pub fn adapter_id(&self) -> &'static str {
+        self.adapter_id
+    }
+    pub fn chain_domain_id(&self) -> &str {
+        &self.chain_domain_id
+    }
+    pub fn lock_tx_id(&self) -> &str {
+        &self.lock_tx_id
+    }
+    pub fn asset_id(&self) -> &str {
+        &self.asset_id
+    }
+    pub fn amount_atomic(&self) -> u128 {
+        self.amount_atomic
+    }
+    pub fn finalized_at_height_or_slot(&self) -> u64 {
+        self.finalized_at_height_or_slot
+    }
+    pub fn t0_unix_or_height(&self) -> u64 {
+        self.t0_unix_or_height
+    }
+    pub fn t1_unix_or_height(&self) -> u64 {
+        self.t1_unix_or_height
+    }
+    pub fn swap_id(&self) -> &[u8; 32] {
+        &self.swap_id
+    }
+    pub fn purpose(&self) -> LockPurpose {
+        self.purpose
+    }
+
+    pub(crate) fn require_adapter(&self, expected: &'static str) -> Result<(), SwapError> {
+        if self.adapter_id != expected {
+            return Err(SwapError::InvalidState(format!(
+                "VerifiedLock adapter '{}' != expected '{expected}'",
+                self.adapter_id
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_purpose(&self, expected: LockPurpose) -> Result<(), SwapError> {
+        if self.purpose != expected {
+            return Err(SwapError::InvalidProof(format!(
+                "VerifiedLock purpose {:?} cannot be used for {:?}",
+                self.purpose, expected
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Observed state of the counterparty escrow leg.
@@ -92,7 +193,15 @@ pub trait CounterpartySettlementAdapter: Send + Sync {
         expected_s_a_ed: &[u8; 32],
         expected_s_b_secp: Option<&[u8; 33]>,
         expected_s_b_ed: &[u8; 32],
-    ) -> Result<VerifiedCounterpartyLock, SwapError>;
+    ) -> Result<VerifiedLock, SwapError>;
+    /// Mint a refund-path token after re-checking escrow identity and the
+    /// refund window. Claim-path tokens are refused by refund; refund-path
+    /// tokens are refused by signal-ready and claim.
+    fn verify_refund_ready(
+        &self,
+        params: &Self::LockParams,
+        handle: &Self::LockHandle,
+    ) -> Result<VerifiedLock, SwapError>;
     /// Alice: lock the counterparty asset under `(S_b, S_a, t0, t1)`.
     fn fund_counterparty_lock(
         &self,
@@ -101,6 +210,7 @@ pub trait CounterpartySettlementAdapter: Send + Sync {
     /// Alice fast-path after >=10 XMR confs; `Ok(None)` where not applicable.
     fn signal_xmr_locked_ready(
         &self,
+        lock: &VerifiedLock,
         params: &Self::LockParams,
         handle: &Self::LockHandle,
     ) -> Result<Option<String>, SwapError>;
@@ -108,6 +218,7 @@ pub trait CounterpartySettlementAdapter: Send + Sync {
     /// recipient was blacklisted mid-swap by a centralized token issuer.
     fn claim_with_secret_s_b(
         &self,
+        lock: &VerifiedLock,
         params: &Self::LockParams,
         handle: &Self::LockHandle,
         s_b_be: &[u8; 32],
@@ -116,6 +227,7 @@ pub trait CounterpartySettlementAdapter: Send + Sync {
     /// Alice: refund by revealing `s_a`, so locked XMR is never stranded.
     fn refund_with_secret_s_a(
         &self,
+        lock: &VerifiedLock,
         params: &Self::LockParams,
         handle: &Self::LockHandle,
         s_a_be: &[u8; 32],

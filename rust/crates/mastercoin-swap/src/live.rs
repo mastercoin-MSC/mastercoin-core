@@ -81,10 +81,27 @@ pub fn observe_confirmed_spend(
     if confirmations < floor {
         return Ok(None);
     }
+    let raw_hex = btc_rpc.get_raw_transaction_hex_in_block(txid, block_hash)?;
+    let raw = hex::decode(&raw_hex)
+        .map_err(|e| SwapError::InvalidProof(format!("invalid spend tx hex: {e}")))?;
+    let tx = Transaction::deserialize(&raw)
+        .map_err(|e| SwapError::InvalidProof(format!("invalid spend tx: {e}")))?;
+    if tx.txid_hex() != txid {
+        return Err(SwapError::InvalidProof(format!(
+            "decoded spend transaction id {} does not match requested txid {txid}",
+            tx.txid_hex()
+        )));
+    }
+    let spent_outpoints = tx
+        .inputs
+        .iter()
+        .map(|inp| (inp.previous_output.display_txid(), inp.previous_output.vout))
+        .collect();
     Ok(Some(ConfirmedSpendProof::from_observed(
         txid.to_string(),
         confirmations,
         floor,
+        spent_outpoints,
     )?))
 }
 

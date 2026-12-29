@@ -901,6 +901,16 @@ pub struct MakerSwapState {
     /// journaled `(t_secp, t_ed, claim_sighash)` triples). Bounded by the
     /// same cap as `used_maker_xmr_spend_pks`.
     used_proposal_commitments: HashSet<[u8; 32]>,
+    /// Wave 8C F-01: global single-use taker adaptor point registries
+    /// (`t_secp` and `t_ed`). Prevents an attacker from proposing a second
+    /// swap with the same `(t_secp, t_ed)` and a different `claim_sighash`
+    /// to obtain a second BIP-340 adaptor signature for the same Taproot
+    /// output `Q(P_maker + T_secp, merkle_root)`.
+    used_t_secp: HashSet<[u8; 33]>,
+    used_t_ed: HashSet<[u8; 32]>,
+    /// Set when journal reload fails. New proposals must be refused so a
+    /// corrupt journal cannot re-admit previously used spend shares.
+    journal_reload_poisoned: bool,
 }
 
 impl MakerSwapState {
@@ -916,6 +926,9 @@ impl MakerSwapState {
             records: HashMap::new(),
             used_maker_xmr_spend_pks: HashMap::new(),
             used_proposal_commitments: HashSet::new(),
+            used_t_secp: HashSet::new(),
+            used_t_ed: HashSet::new(),
+            journal_reload_poisoned: false,
         }
     }
 
@@ -931,6 +944,9 @@ impl MakerSwapState {
             records: HashMap::new(),
             used_maker_xmr_spend_pks: HashMap::new(),
             used_proposal_commitments: HashSet::new(),
+            used_t_secp: HashSet::new(),
+            used_t_ed: HashSet::new(),
+            journal_reload_poisoned: false,
         };
         // 712-F5: the used-spend-share registry must survive restarts. The
         // journal is the durable boundary: every proposal is journaled
@@ -951,8 +967,16 @@ impl MakerSwapState {
             return 0;
         };
         let Ok(records) = journal.list() else {
+            // Fail closed: a journal list error must not look like an empty
+            // registry (that would re-admit previously used spend shares).
+            self.used_maker_xmr_spend_pks.clear();
+            self.used_proposal_commitments.clear();
+            self.used_t_secp.clear();
+            self.used_t_ed.clear();
+            self.journal_reload_poisoned = true;
             return 0;
         };
+        self.journal_reload_poisoned = false;
         let mut loaded = 0usize;
         for rec in records {
             if rec.role != SwapRole::Maker {
@@ -970,6 +994,9 @@ impl MakerSwapState {
             // reuse); an over-cap registry simply refuses new proposals.
             self.used_proposal_commitments
                 .insert(compute_swap_id(&rec.t_secp, &rec.t_ed, &rec.claim_sighash));
+            // Wave 8C F-01: persist single-use adaptor points across restarts.
+            self.used_t_secp.insert(rec.t_secp);
+            self.used_t_ed.insert(rec.t_ed);
             loaded += 1;
         }
         loaded
@@ -1017,6 +1044,13 @@ impl MakerSwapState {
     pub fn used_spend_pk_registry_full(&self) -> bool {
         self.used_maker_xmr_spend_pks.len() >= MAX_USED_MAKER_SPEND_PKS
             || self.used_proposal_commitments.len() >= MAX_USED_MAKER_SPEND_PKS
+            || self.used_t_secp.len() >= MAX_USED_MAKER_SPEND_PKS
+            || self.used_t_ed.len() >= MAX_USED_MAKER_SPEND_PKS
+    }
+
+    /// True when startup journal reload failed and new proposals are refused.
+    pub fn journal_reload_poisoned(&self) -> bool {
+        self.journal_reload_poisoned
     }
 
     pub fn with_asset_mode(mut self, mode: SwapAssetMode) -> Self {
@@ -1562,7 +1596,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         };
 
         // Snapshot context and check duplicate BEFORE releasing lock for heavy DLEQ verification
-        let (context_bytes, maker_xmr_spend_pk, mut maker_share_le) = {
+        let (context_bytes, maker_xmr_spend_pk, mut maker_share_le, live_btc_enabled) = {
             let st = state.lock().unwrap_or_else(|e| e.into_inner());
             if st.records.contains_key(&swap_id)
                 || st.used_proposal_commitments.contains(&proposal_commitment)
@@ -1570,16 +1604,58 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 write_error(stream, "409 Conflict", "duplicate swap_id");
                 return;
             }
+            if st.used_t_secp.contains(&t_secp) || st.used_t_ed.contains(&t_ed) {
+                write_error(
+                    stream,
+                    "409 Conflict",
+                    "adaptor point (t_secp/t_ed) already used by another swap",
+                );
+                return;
+            }
+            if st.journal_reload_poisoned {
+                write_error(
+                    stream,
+                    "503 Service Unavailable",
+                    "maker journal reload failed; refusing new proposals",
+                );
+                return;
+            }
             if st.used_spend_pk_registry_full() {
                 write_error(stream, "503 Service Unavailable", "maker spend-share registry capacity reached");
                 return;
             }
+            let live_btc = st.live.is_some();
             (
                 st.config.context.as_bytes().to_vec(),
                 st.config.xmr_spend_pk_for_swap(&swap_id),
                 st.config.xmr_spend_share_le_for_swap(&swap_id),
+                live_btc,
             )
         };
+
+        // Wave 8C CRITICAL F-01: when the daemon has a live BTC-funding backend,
+        // `POST /swap/propose` MUST NEVER act as a BIP-340 signing oracle over an
+        // arbitrary caller-chosen `claim_sighash` (which could be a real BIP-341
+        // sighash spending a funded Taproot UTXO before XMR is locked). Require the
+        // domain-separated non-BIP-341 placeholder hash `SHA256("Mastercoin:LivePropose:v1" || t_secp || t_ed)`.
+        // Real BIP-341 claim pre-signatures are issued exclusively by `POST /swap/claim_presig`
+        // after BTC funding, refund_presig registration, and confirmed XMR lock verification.
+        if live_btc_enabled {
+            let mut placeholder_preimage = Vec::with_capacity(91);
+            placeholder_preimage.extend_from_slice(b"Mastercoin:LivePropose:v1");
+            placeholder_preimage.extend_from_slice(&t_secp);
+            placeholder_preimage.extend_from_slice(&t_ed);
+            let expected_placeholder = sha256(&placeholder_preimage);
+            if claim_sighash != expected_placeholder {
+                zeroize_bytes(&mut maker_share_le);
+                write_error(
+                    stream,
+                    "400 Bad Request",
+                    "live BTC daemon requires Mastercoin:LivePropose:v1 placeholder claim_sighash on /swap/propose",
+                );
+                return;
+            }
+        }
 
         // Verify 128-round Mastercoin:CrossCurveDLEQ:v2 proof OUTSIDE the state mutex!
         if !verify_cross_curve_dleq(&t_secp, &t_ed, &proof, &context_bytes) {
@@ -1639,6 +1715,24 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             write_error(stream, "409 Conflict", "duplicate swap_id");
             return;
         }
+        if st.used_t_secp.contains(&t_secp) || st.used_t_ed.contains(&t_ed) {
+            zeroize_bytes(&mut maker_share_le);
+            write_error(
+                stream,
+                "409 Conflict",
+                "adaptor point (t_secp/t_ed) already used by another swap",
+            );
+            return;
+        }
+        if st.journal_reload_poisoned {
+            zeroize_bytes(&mut maker_share_le);
+            write_error(
+                stream,
+                "503 Service Unavailable",
+                "maker journal reload failed; refusing new proposals",
+            );
+            return;
+        }
         if st.used_spend_pk_registry_full() {
             zeroize_bytes(&mut maker_share_le);
             write_error(stream, "503 Service Unavailable", "maker spend-share registry capacity reached");
@@ -1685,6 +1779,8 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             return;
         }
         st.used_proposal_commitments.insert(proposal_commitment);
+        st.used_t_secp.insert(t_secp);
+        st.used_t_ed.insert(t_ed);
 
         // 712-F2: the Taproot internal key is the aggregate
         // `lift_x(P_maker) + T_secp`. There is no maker-only key path on
@@ -3080,8 +3176,33 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             return;
         }
 
-        // Optional Stage E live on-chain witness verification (supports `-txindex=0` via blockhash).
+        // Live BTC backends must observe a confirmed on-chain claim. A
+        // completed placeholder pre-sig is not settlement.
         if let Some(live) = &live_snapshot {
+            if live.btc_rpc.is_some() {
+                let mut placeholder_preimage = Vec::with_capacity(91);
+                placeholder_preimage.extend_from_slice(b"Mastercoin:LivePropose:v1");
+                placeholder_preimage.extend_from_slice(&rec_snapshot.t_secp);
+                placeholder_preimage.extend_from_slice(&rec_snapshot.t_ed);
+                if rec_snapshot.claim_sighash == sha256(&placeholder_preimage) {
+                    zeroize_bytes(&mut maker_xmr_share_le);
+                    write_error(
+                        stream,
+                        "400 Bad Request",
+                        "refusing to settle a Mastercoin:LivePropose:v1 placeholder claim",
+                    );
+                    return;
+                }
+                if claim_txid_opt.is_none() {
+                    zeroize_bytes(&mut maker_xmr_share_le);
+                    write_error(
+                        stream,
+                        "400 Bad Request",
+                        "live BTC settle requires claim_txid and an on-chain confirmation check",
+                    );
+                    return;
+                }
+            }
             if let (Some(claim_txid), Some(btc_rpc)) = (&claim_txid_opt, &live.btc_rpc) {
                 let mut resolved_bhash = claim_bhash_opt;
                 if resolved_bhash.is_none()
@@ -4065,6 +4186,9 @@ pub struct LiveBtcXmrTakerParams {
     pub maker_refund_fee_sats: u64,
     pub poll_interval: Duration,
     pub timeout: Duration,
+    /// When true, persist the funded taker journal and return before claiming BTC.
+    /// Used by the refund path so the maker can CSV-refund and the taker can resume.
+    pub hold_before_claim: bool,
 }
 
 /// Completed outcome of a live on-chain **BTC <-> XMR** Taker swap.
@@ -4575,6 +4699,11 @@ impl TakerSwapClient {
         }
 
         let quote = self.fetch_quote()?;
+        if params.hold_before_claim && !matches!(quote.btc_network, TaprootNetwork::Regtest) {
+            return Err(SwapError::InvalidState(
+                "--hold-before-claim is refused outside regtest".to_string(),
+            ));
+        }
         if !matches!(quote.asset_mode, SwapAssetMode::L1Btc) {
             return Err(SwapError::InvalidState(
                 "maker quote is not in l1_btc swap mode".to_string(),
@@ -4830,6 +4959,25 @@ impl TakerSwapClient {
             None,
             Some((&xmr_funding.txid, Some(xmr_funding.restore_height))),
         )?;
+
+        if params.hold_before_claim {
+            zeroize_bytes(&mut t_be);
+            return Ok(LiveBtcXmrSwapOutcome {
+                swap_id: proposal.swap_id,
+                btc_network: quote.btc_network,
+                xmr_network: quote.xmr_network,
+                btc_amount_sats: quote.btc_amount_sats,
+                xmr_amount_piconero: quote.xmr_amount_piconero,
+                btc_p2tr_address: expected_desc.address,
+                xmr_lock_address: proposal.xmr_lock_address.clone(),
+                btc_funding_txid: btc_funding.txid,
+                btc_funding_vout: btc_funding.vout,
+                xmr_lock_txid: xmr_funding.txid,
+                xmr_restore_height: xmr_funding.restore_height,
+                btc_claim_txid: String::new(),
+                maker_notified: false,
+            });
+        }
 
         // Poll Maker for the live claim adaptor pre-signature (Maker waits for XMR confirmations).
         let deadline = Instant::now() + params.timeout;
@@ -5244,6 +5392,12 @@ impl TakerSwapClient {
         assert_eq!(p_secp, t_secp);
         assert_eq!(p_ed, t_ed);
 
+        let _ = claim_sighash;
+        let mut placeholder_preimage = Vec::with_capacity(91);
+        placeholder_preimage.extend_from_slice(b"Mastercoin:LivePropose:v1");
+        placeholder_preimage.extend_from_slice(&t_secp);
+        placeholder_preimage.extend_from_slice(&t_ed);
+        let claim_sighash = sha256(&placeholder_preimage);
         let swap_id = compute_swap_id(&t_secp, &t_ed, &claim_sighash);
         // 737-F2: this convenience flow settles by claim immediately, so
         // it binds a fresh ephemeral taker refund key into the dual-key

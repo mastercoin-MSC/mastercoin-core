@@ -232,7 +232,10 @@ fn test_stage_e_crash_recovery_witness_extraction_xmr_sweep_and_csv_refund() {
             let start = body.find(r#"["#).unwrap() + 2;
             let end = body[start..].find('"').unwrap() + start;
             let raw_hex = body[start..end].to_string();
-            let txid = hex::encode(&sha256(raw_hex.as_bytes()));
+            let raw = hex::decode(&raw_hex).expect("broadcast hex");
+            let txid = mastercoin_wire::Transaction::deserialize(&raw)
+                .expect("broadcast tx")
+                .txid_hex();
             st.utxo_present = false;
             st.broadcast_txs.push((txid.clone(), raw_hex));
             return format!(r#"{{"result":"{txid}","error":null,"id":"mastercoin-swap"}}"#);
@@ -707,7 +710,11 @@ fn test_stage_e_daemon_security_guards_txid_validation_and_idempotent_settle() {
         mastercoin_swap::dleq::DEFAULT_DLEQ_ROUNDS,
     )
     .unwrap();
-    let claim_sighash = sha256(b"stage-e-sec-claim-sighash");
+    let mut placeholder_preimage = Vec::with_capacity(91);
+    placeholder_preimage.extend_from_slice(b"Mastercoin:LivePropose:v1");
+    placeholder_preimage.extend_from_slice(&t_secp);
+    placeholder_preimage.extend_from_slice(&t_ed);
+    let claim_sighash = sha256(&placeholder_preimage);
     let swap_id = mastercoin_swap::daemon::compute_swap_id(&t_secp, &t_ed, &claim_sighash);
     let taker_refund_xonly =
         mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"stage-e-sec-taker-refund"))).x_only_bytes();
@@ -1290,7 +1297,11 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
         mastercoin_swap::dleq::DEFAULT_DLEQ_ROUNDS,
     )
     .unwrap();
-    let claim_sighash = sha256(b"stage-e-rem-claim-sighash");
+    let mut placeholder_preimage = Vec::with_capacity(91);
+    placeholder_preimage.extend_from_slice(b"Mastercoin:LivePropose:v1");
+    placeholder_preimage.extend_from_slice(&t_secp);
+    placeholder_preimage.extend_from_slice(&t_ed);
+    let claim_sighash = sha256(&placeholder_preimage);
     let swap_id = mastercoin_swap::daemon::compute_swap_id(&t_secp, &t_ed, &claim_sighash);
     let taker_refund_xonly =
         mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"stage-e-rem-taker-refund"))).x_only_bytes();

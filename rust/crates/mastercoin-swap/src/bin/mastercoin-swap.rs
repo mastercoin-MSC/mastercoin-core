@@ -111,7 +111,7 @@ USAGE:\n\
                              [--btc-rpc <host:port> [--btc-auth <u:p>] --btc-claim-dest <btc_addr>\n\
                               --xmr-rpc <host:port> [--xmr-auth <u:p>] [--xmr-refund-dest <xmr_addr>]\n\
                               [--btc-min-confs 1] [--xmr-min-confs 10] [--fee-sats 500]\n\
-                              [--poll-secs 2] [--timeout-secs 3600]]\n\
+                              [--poll-secs 2] [--timeout-secs 3600] [--hold-before-claim]]\n\
                              [--shielded-pool <host:port> --expected-pool-id <64hex>\n\
                               (--shielded-seed-file <path> | --shielded-seed-env <VAR> | --shielded-seed-hex <64hex>)\n\
                               [--xmr-rpc <host:port>] [--xmr-auth <u:p>] [--subaddress-account <u32>]]\n\
@@ -701,6 +701,12 @@ fn run(args: &[String]) -> Result<(), String> {
             };
 
             let live_opt = if journal_dir.is_some() || btc_rpc_ep.is_some() || xmr_rpc_ep.is_some() {
+                if journal_dir.is_none() {
+                    return Err(
+                        "live maker-serve requires --journal-dir (refusing to run without durable swap state)"
+                            .into(),
+                    );
+                }
                 let journal = match journal_dir {
                     Some(dir) => Some(SwapJournal::open(&dir).map_err(|e| e.to_string())?),
                     None => None,
@@ -997,10 +1003,30 @@ fn run(args: &[String]) -> Result<(), String> {
                     maker_refund_fee_sats,
                     poll_interval: Duration::from_secs(poll_secs.max(1)),
                     timeout: Duration::from_secs(timeout_secs.max(1)),
+                    hold_before_claim: rest.iter().any(|a| a == "--hold-before-claim"),
                 };
+                if params.hold_before_claim
+                    && !matches!(preview_quote.btc_network, TaprootNetwork::Regtest)
+                {
+                    return Err(
+                        "--hold-before-claim is refused outside regtest".to_string(),
+                    );
+                }
                 let outcome = client
                     .execute_live_btc_xmr_swap(&params)
                     .map_err(|e| e.to_string())?;
+                if params.hold_before_claim {
+                    println!(
+                        "{{\n  \"mode\": \"live\",\n  \"asset_mode\": \"l1_btc\",\n  \"status\": \"xmr_funded\",\n  \"swap_id\": \"{}\",\n  \"btc_funding_txid\": \"{}\",\n  \"btc_funding_vout\": {},\n  \"xmr_lock_txid\": \"{}\",\n  \"xmr_amount_piconero\": {},\n  \"btc_amount_sats\": {}\n}}",
+                        hex::encode(&outcome.swap_id),
+                        cli_json_escape(&outcome.btc_funding_txid),
+                        outcome.btc_funding_vout,
+                        cli_json_escape(&outcome.xmr_lock_txid),
+                        outcome.xmr_amount_piconero,
+                        outcome.btc_amount_sats,
+                    );
+                    return Ok(());
+                }
                 println!(
                     "{{\n  \"mode\": \"live\",\n  \"asset_mode\": \"l1_btc\",\n  \"status\": \"btc_claimed\",\n  \"swap_id\": \"{}\",\n  \"btc_p2tr_address\": \"{}\",\n  \"xmr_lock_address\": \"{}\",\n  \"btc_amount_sats\": {},\n  \"xmr_amount_piconero\": {},\n  \"btc_funding_txid\": \"{}\",\n  \"btc_funding_vout\": {},\n  \"xmr_lock_txid\": \"{}\",\n  \"xmr_restore_height\": {},\n  \"btc_claim_txid\": \"{}\",\n  \"maker_notified\": {},\n  \"journal_dir\": \"{}\"\n}}",
                     hex::encode(&outcome.swap_id),
