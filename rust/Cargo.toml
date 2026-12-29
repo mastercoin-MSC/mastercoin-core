@@ -27,6 +27,7 @@ members = [
     "crates/mastercoin-bitvm",
     "crates/mastercoin-bitvm-watcher",
     "crates/mastercoin-rail-router",
+    "crates/mastercoin-garbled-bench",
 ]
 exclude = [
     "crates/mastercoin-shielded/fuzz",

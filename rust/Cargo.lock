@@ -298,6 +298,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "mastercoin-garbled-bench"
+version = "0.1.0"
+
+[[package]]
 name = "mastercoin-hyperliquid"
 version = "0.1.0"
 dependencies = [
