@@ -3,7 +3,8 @@
 use mastercoin_record_vault::coverage_attestation::{
     holder_policy_commitment, sign_coverage_attestation, verify_coverage_attestation,
     verify_coverage_attestation_json, CoverageAttestation, CoverageVerifyRequest, FreshnessAnchor,
-    HolderOpening,
+    HolderOpening, MAX_COVERAGE_HOST_JSON_BYTES, MAX_COVERAGE_PRESENTER_JSON_BYTES,
+    MAX_REVOCATION_BITS_HEX_CHARS,
 };
 use mastercoin_record_vault::l1_anchor::{
     coverage_state_root, decode_mccv1, encode_mccv1, mccv1_class_c_script, underwriter_id,
@@ -291,19 +292,14 @@ fn holder_commitment_hides_document_and_is_deterministic() {
     assert_eq!(a, f.holder_commitment);
 }
 
-fn json_fixture(f: &Fixture) -> String {
+fn presenter_json_fixture(f: &Fixture) -> String {
     format!(
         concat!(
             "{{",
-            "\"now_unix\":{now},",
-            "\"requested_amount\":{amount},",
             "\"holder_policy_commitment_hex\":\"{holder}\",",
             "\"holder_pubkey_hex\":\"{hpk}\",",
             "\"policy_document_hash_hex\":\"{doch}\",",
             "\"holder_salt_hex\":\"{salt}\",",
-            "\"expected_underwriter_pubkey_hex\":\"{expuw}\",",
-            "\"min_revocation_epoch\":{minep},",
-            "\"expected_revocation_merkle_root_hex\":\"{exproot}\",",
             "\"underwriter_pubkey_hex\":\"{uw}\",",
             "\"policy_id_hex\":\"{pid}\",",
             "\"policy_index\":{idx},",
@@ -328,15 +324,10 @@ fn json_fixture(f: &Fixture) -> String {
             "\"revocation_signature_der_hex\":\"{bsig}\"",
             "}}"
         ),
-        now = f.now,
-        amount = f.amount,
         holder = hex::encode(&f.holder_commitment),
         hpk = hex::encode(&f.holder_opening.holder_pubkey),
         doch = hex::encode(&f.holder_opening.policy_document_hash),
         salt = hex::encode(&f.holder_opening.salt),
-        expuw = hex::encode(&f.freshness.expected_underwriter_pubkey),
-        minep = f.freshness.min_revocation_epoch,
-        exproot = hex::encode(&f.freshness.expected_merkle_root),
         uw = hex::encode(&f.attestation.underwriter_pubkey),
         pid = hex::encode(&f.attestation.policy_id),
         idx = f.attestation.policy_index,
@@ -362,15 +353,38 @@ fn json_fixture(f: &Fixture) -> String {
     )
 }
 
+fn host_json_fixture(f: &Fixture) -> String {
+    format!(
+        concat!(
+            "{{",
+            "\"now_unix\":{now},",
+            "\"requested_amount\":{amount},",
+            "\"expected_underwriter_pubkey_hex\":\"{expuw}\",",
+            "\"min_revocation_epoch\":{minep},",
+            "\"expected_revocation_merkle_root_hex\":\"{exproot}\"",
+            "}}"
+        ),
+        now = f.now,
+        amount = f.amount,
+        expuw = hex::encode(&f.freshness.expected_underwriter_pubkey),
+        minep = f.freshness.min_revocation_epoch,
+        exproot = hex::encode(&f.freshness.expected_merkle_root),
+    )
+}
+
+fn verify_json_fixture(f: &Fixture) -> Result<String, String> {
+    verify_coverage_attestation_json(&presenter_json_fixture(f), &host_json_fixture(f))
+}
+
 #[test]
 fn json_verifier_accepts_valid_and_rejects_expired() {
     let f = fixture();
-    let ok = verify_coverage_attestation_json(&json_fixture(&f)).unwrap();
+    let ok = verify_json_fixture(&f).unwrap();
     assert!(ok.contains("\"ok\":true"), "{ok}");
 
     let mut expired = fixture();
     expired.now = expired.attestation.valid_until + 5;
-    let err = verify_coverage_attestation_json(&json_fixture(&expired)).unwrap_err();
+    let err = verify_json_fixture(&expired).unwrap_err();
     assert!(err.contains("expired"), "{err}");
 }
 
@@ -405,7 +419,7 @@ fn json_stale_bitmap_against_host_pin_fails_closed() {
     let mut f = fixture();
     // Host pin is a newer epoch than the presenter-supplied triple.
     f.freshness.min_revocation_epoch = 8;
-    let err = verify_coverage_attestation_json(&json_fixture(&f)).unwrap_err();
+    let err = verify_json_fixture(&f).unwrap_err();
     assert!(err.contains("stale revocation"), "{err}");
 }
 
@@ -463,15 +477,14 @@ fn copied_commitment_without_opening_fails_closed() {
 #[test]
 fn json_missing_freshness_pin_fails_closed() {
     let f = fixture();
-    let mut json = json_fixture(&f);
-    json = json.replace(
+    let host = host_json_fixture(&f).replace(
         &format!(
             "\"min_revocation_epoch\":{},",
             f.freshness.min_revocation_epoch
         ),
         "",
     );
-    let err = verify_coverage_attestation_json(&json).unwrap_err();
+    let err = verify_coverage_attestation_json(&presenter_json_fixture(&f), &host).unwrap_err();
     assert!(
         err.contains("min_revocation_epoch") || err.contains("missing"),
         "{err}"
@@ -504,7 +517,7 @@ fn json_unpinned_underwriter_fails_closed() {
     let mut f = fixture();
     let attacker = sk_from(0x44);
     f.freshness.expected_underwriter_pubkey = attacker.compressed_pubkey();
-    let err = verify_coverage_attestation_json(&json_fixture(&f)).unwrap_err();
+    let err = verify_json_fixture(&f).unwrap_err();
     assert!(
         err.contains("host-pinned issuer") || err.contains("underwriter"),
         "{err}"
@@ -514,14 +527,14 @@ fn json_unpinned_underwriter_fails_closed() {
 #[test]
 fn json_missing_expected_underwriter_fails_closed() {
     let f = fixture();
-    let json = json_fixture(&f).replace(
+    let host = host_json_fixture(&f).replace(
         &format!(
             "\"expected_underwriter_pubkey_hex\":\"{}\",",
             hex::encode(&f.freshness.expected_underwriter_pubkey)
         ),
         "",
     );
-    let err = verify_coverage_attestation_json(&json).unwrap_err();
+    let err = verify_coverage_attestation_json(&presenter_json_fixture(&f), &host).unwrap_err();
     assert!(
         err.contains("expected_underwriter_pubkey_hex") || err.contains("missing"),
         "{err}"
@@ -602,6 +615,67 @@ fn mccv1_zero_now_unix_fails_closed() {
 fn json_zero_now_unix_fails_closed() {
     let mut f = fixture();
     f.now = 0;
-    let err = verify_coverage_attestation_json(&json_fixture(&f)).unwrap_err();
+    let err = verify_json_fixture(&f).unwrap_err();
     assert!(err.contains("now_unix"), "{err}");
+}
+
+#[test]
+fn presenter_supplied_host_fields_fail_closed() {
+    let f = fixture();
+    let mut presenter = presenter_json_fixture(&f);
+    presenter.pop();
+    presenter.push_str(&format!(
+        ",\"now_unix\":{},\"requested_amount\":{},\"expected_underwriter_pubkey_hex\":\"{}\",\"min_revocation_epoch\":{},\"expected_revocation_merkle_root_hex\":\"{}\"}}",
+        f.now,
+        f.amount,
+        hex::encode(&f.freshness.expected_underwriter_pubkey),
+        f.freshness.min_revocation_epoch,
+        hex::encode(&f.freshness.expected_merkle_root),
+    ));
+    let err = verify_coverage_attestation_json(&presenter, &host_json_fixture(&f)).unwrap_err();
+    assert!(
+        err.contains("presenter JSON must not supply host-controlled field"),
+        "{err}"
+    );
+}
+
+#[test]
+fn oversized_presenter_json_fails_closed_before_parse() {
+    let f = fixture();
+    let oversized = "x".repeat(MAX_COVERAGE_PRESENTER_JSON_BYTES + 1);
+    let err = verify_coverage_attestation_json(&oversized, &host_json_fixture(&f)).unwrap_err();
+    assert!(err.contains("presenter JSON exceeds maximum size"), "{err}");
+}
+
+#[test]
+fn oversized_host_json_fails_closed_before_parse() {
+    let f = fixture();
+    let oversized = "x".repeat(MAX_COVERAGE_HOST_JSON_BYTES + 1);
+    let err = verify_coverage_attestation_json(&presenter_json_fixture(&f), &oversized).unwrap_err();
+    assert!(err.contains("host JSON exceeds maximum size"), "{err}");
+}
+
+#[test]
+fn oversized_revocation_bits_hex_fails_closed_before_decode() {
+    let f = fixture();
+    let mut presenter = presenter_json_fixture(&f);
+    let too_long = "00".repeat(MAX_REVOCATION_BITS_HEX_CHARS / 2 + 1);
+    presenter = presenter.replace(
+        &format!(
+            "\"revocation_bits_hex\":\"{}\"",
+            hex::encode(&f.revocation.bits)
+        ),
+        &format!("\"revocation_bits_hex\":\"{too_long}\""),
+    );
+    let err = verify_coverage_attestation_json(&presenter, &host_json_fixture(&f)).unwrap_err();
+    assert!(
+        err.contains("revocation_bits_hex exceeds maximum size"),
+        "{err}"
+    );
+}
+
+#[test]
+fn max_bitmap_json_fits_presenter_cap() {
+    // 1_048_576 bits = 131_072 bytes = 262_144 hex chars, plus JSON overhead.
+    assert!(MAX_REVOCATION_BITS_HEX_CHARS + 2048 < MAX_COVERAGE_PRESENTER_JSON_BYTES);
 }

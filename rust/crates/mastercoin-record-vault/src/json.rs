@@ -133,6 +133,15 @@ fn skip_nested(bytes: &[u8], start: usize) -> Result<usize, String> {
     Err("unterminated JSON nested value".to_string())
 }
 
+/// True when `key` is present at the top level. Parse errors fail closed.
+pub fn json_has_key(json: &str, key: &str) -> Result<bool, String> {
+    match find_top_level_value(json, key) {
+        Ok(_) => Ok(true),
+        Err(e) if e.starts_with("missing JSON key") => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 pub fn json_req_str(json: &str, key: &str) -> Result<String, String> {
     let val = find_top_level_value(json, key)?;
     if !val.starts_with('"') {

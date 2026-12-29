@@ -269,18 +269,26 @@ Wallets MUST NOT treat an unsigned "insured" label as coverage.
 Browser and wallet hosts call:
 
 ```
-wasm_verify_coverage_attestation(params_json) -> {"ok":true,...} | {"ok":false,"error":"..."}
+wasm_verify_coverage_attestation(presenter_json, host_json)
+    -> {"ok":true,...} | {"ok":false,"error":"..."}
 ```
 
 The entrypoint uses the same fail-closed Rust verifier. JSON integers are
 parsed as `u64` (no IEEE-754 truncation). Hex fields are fixed-width.
 
-The host MUST supply `now_unix`, `expected_underwriter_pubkey_hex`,
+`presenter_json` carries the signed triple and holder opening.
+`host_json` is a separate host parameter and MUST supply `now_unix`,
+`requested_amount`, `expected_underwriter_pubkey_hex`,
 `min_revocation_epoch`, and `expected_revocation_merkle_root_hex` from a
-trusted channel, plus the holder opening (`holder_pubkey_hex`,
-`policy_document_hash_hex`, `holder_salt_hex`). These pin fields MUST NOT be
-copied from the presenter blob. The presenter-supplied triple alone is not
-sufficient. `now_unix == 0` fails closed.
+trusted channel. Presenter copies of those host-controlled keys fail closed.
+The presenter-supplied triple alone is not sufficient. `now_unix == 0` fails
+closed.
+
+Native and WASM share the same size caps:
+`MAX_COVERAGE_PRESENTER_JSON_BYTES` (384 KiB) and
+`MAX_COVERAGE_HOST_JSON_BYTES` (2 KiB). Oversized input is rejected before
+hex decoding or further allocation. A max-size revocation bitmap
+(`MAX_REVOCATION_BITS = 1_048_576`) fits under the presenter cap.
 
 ---
 

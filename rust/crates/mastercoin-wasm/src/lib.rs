@@ -28,11 +28,17 @@ use mastercoin_shielded::wallet_store::{
     MAX_KDF_ROUNDS, MAX_WALLET_FILE_BYTES, MIN_BACKUP_PASSPHRASE_LEN,
 };
 use mastercoin_shielded::zeroize::{zeroize_bytes, SecretBytes};
-use mastercoin_record_vault::verify_coverage_attestation_json;
+use mastercoin_record_vault::{
+    verify_coverage_attestation_json, MAX_COVERAGE_HOST_JSON_BYTES,
+    MAX_COVERAGE_PRESENTER_JSON_BYTES,
+};
 use mastercoin_wire::{bip39, decode_qsb_address, hex, Address, AddressKind, MastercoinPaymentUri, Network, PaymentRail};
 
 const ABI_VERSION: u32 = 1;
 const MAX_WASM_INPUT_BYTES: usize = 256 * 1024;
+/// Coverage presenter JSON can exceed the wallet 256 KiB cap because a
+/// max-size revocation bitmap hex-encodes to 256 KiB before JSON overhead.
+const MAX_WASM_ALLOC_BYTES: usize = MAX_COVERAGE_PRESENTER_JSON_BYTES;
 const MAX_OPEN_SESSIONS: usize = 16;
 /// Floor for KDF rounds on *newly sealed* vaults. Accepting a caller-chosen
 /// `kdf_rounds: 1` would make an exported MCW1 backup trivially brute-forceable.
@@ -153,6 +159,14 @@ fn to_c_string(mut s: String) -> *mut c_char {
 }
 
 fn read_c_str<'a>(ptr: *const c_char, label: &str) -> Result<&'a str, String> {
+    read_c_str_bounded(ptr, label, MAX_WASM_INPUT_BYTES)
+}
+
+fn read_c_str_bounded<'a>(
+    ptr: *const c_char,
+    label: &str,
+    max_bytes: usize,
+) -> Result<&'a str, String> {
     if ptr.is_null() {
         return Err(format!("{label} pointer must not be null"));
     }
@@ -177,10 +191,8 @@ fn read_c_str<'a>(ptr: *const c_char, label: &str) -> Result<&'a str, String> {
             "{label} pointer must be allocated via wasm_alloc (unregistered pointer refused)"
         ));
     };
-    if bytes.len() > MAX_WASM_INPUT_BYTES {
-        return Err(format!(
-            "{label} exceeds maximum size ({MAX_WASM_INPUT_BYTES} bytes)"
-        ));
+    if bytes.len() > max_bytes {
+        return Err(format!("{label} exceeds maximum size ({max_bytes} bytes)"));
     }
     std::str::from_utf8(bytes).map_err(|_| format!("{label} must be valid UTF-8"))
 }
@@ -878,7 +890,7 @@ pub fn estimate_send_impl(params_json: &str) -> Result<String, String> {
 
 #[no_mangle]
 pub extern "C" fn wasm_alloc(len: usize) -> *mut u8 {
-    if len == 0 || len > MAX_WASM_INPUT_BYTES + 1 {
+    if len == 0 || len > MAX_WASM_ALLOC_BYTES + 1 {
         return std::ptr::null_mut();
     }
     let mut buf = vec![0u8; len].into_boxed_slice();
@@ -988,14 +1000,31 @@ pub extern "C" fn wasm_estimate_send(params_json: *const c_char) -> *mut c_char 
     wasm_guard(|| estimate_send_impl(read_c_str(params_json, "params_json")?))
 }
 
-fn verify_coverage_attestation_impl(params_json: &str) -> Result<String, String> {
-    verify_coverage_attestation_json(params_json)
+fn verify_coverage_attestation_impl(
+    presenter_json: &str,
+    host_json: &str,
+) -> Result<String, String> {
+    verify_coverage_attestation_json(presenter_json, host_json)
 }
 
 /// Browser / wallet fail-closed verifier for `mastercoin-coverage-proof/v1`.
+/// `presenter_json` carries the signed triple and holder opening.
+/// `host_json` carries only host-controlled pins, `now_unix`, and `requested_amount`.
 #[no_mangle]
-pub extern "C" fn wasm_verify_coverage_attestation(params_json: *const c_char) -> *mut c_char {
-    wasm_guard(|| verify_coverage_attestation_impl(read_c_str(params_json, "params_json")?))
+pub extern "C" fn wasm_verify_coverage_attestation(
+    presenter_json: *const c_char,
+    host_json: *const c_char,
+) -> *mut c_char {
+    wasm_guard(|| {
+        verify_coverage_attestation_impl(
+            read_c_str_bounded(
+                presenter_json,
+                "presenter_json",
+                MAX_COVERAGE_PRESENTER_JSON_BYTES,
+            )?,
+            read_c_str_bounded(host_json, "host_json", MAX_COVERAGE_HOST_JSON_BYTES)?,
+        )
+    })
 }
 
 #[cfg(test)]
@@ -1232,16 +1261,68 @@ mod tests {
         assert_ne!(h1, 1, "first session handle must not be the guessable 1");
     }
 
+    fn wasm_alloc_cstr(s: &str) -> (*mut u8, usize) {
+        let bytes = s.as_bytes();
+        let len = bytes.len() + 1;
+        let ptr = wasm_alloc(len);
+        assert!(!ptr.is_null());
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+            *ptr.add(bytes.len()) = 0;
+        }
+        (ptr, len)
+    }
+
     #[test]
     fn wasm_verify_coverage_attestation_rejects_malformed_json() {
         let bad = take(wasm_verify_coverage_attestation(
+            CString::new("{}").unwrap().as_ptr(),
             CString::new("{}").unwrap().as_ptr(),
         ));
         assert!(bad.contains("\"ok\":false"), "bad: {bad}");
         let empty = take(wasm_verify_coverage_attestation(
             CString::new("not-json").unwrap().as_ptr(),
+            CString::new("{}").unwrap().as_ptr(),
         ));
         assert!(empty.contains("\"ok\":false"), "empty: {empty}");
+    }
+
+    #[test]
+    fn wasm_verify_coverage_rejects_presenter_host_field_copies() {
+        let presenter = r#"{"now_unix":1750000000,"holder_policy_commitment_hex":"00"}"#;
+        let host = r#"{"now_unix":1750000000,"requested_amount":1,"expected_underwriter_pubkey_hex":"00","min_revocation_epoch":1,"expected_revocation_merkle_root_hex":"00"}"#;
+        let (pp, plen) = wasm_alloc_cstr(presenter);
+        let (hp, hlen) = wasm_alloc_cstr(host);
+        let out = take(wasm_verify_coverage_attestation(
+            pp as *const c_char,
+            hp as *const c_char,
+        ));
+        wasm_free(pp, plen);
+        wasm_free(hp, hlen);
+        assert!(out.contains("\"ok\":false"), "{out}");
+        assert!(
+            out.contains("presenter JSON must not supply host-controlled field"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn wasm_verify_coverage_rejects_oversized_input_before_alloc() {
+        assert!(
+            wasm_alloc(MAX_COVERAGE_PRESENTER_JSON_BYTES + 2).is_null(),
+            "wasm_alloc must refuse coverage input larger than the shared cap"
+        );
+        let oversized_host = "x".repeat(MAX_COVERAGE_HOST_JSON_BYTES + 1);
+        let (pp, plen) = wasm_alloc_cstr("{}");
+        let (hp, hlen) = wasm_alloc_cstr(&oversized_host);
+        let out = take(wasm_verify_coverage_attestation(
+            pp as *const c_char,
+            hp as *const c_char,
+        ));
+        wasm_free(pp, plen);
+        wasm_free(hp, hlen);
+        assert!(out.contains("\"ok\":false"), "{out}");
+        assert!(out.contains("exceeds maximum size"), "{out}");
     }
 
     #[test]

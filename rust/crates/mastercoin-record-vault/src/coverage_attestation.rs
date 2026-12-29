@@ -5,7 +5,23 @@ use mastercoin_wire::hash::sha256;
 use mastercoin_wire::hex;
 
 use crate::reserve_proof::{verify_reserve_proof, ReserveProof};
-use crate::underwriter_registry::{RevocationBitmap, UnderwriterRegistry};
+use crate::underwriter_registry::{RevocationBitmap, UnderwriterRegistry, MAX_REVOCATION_BITS};
+
+/// Host-controlled JSON keys. These MUST arrive only in the host parameter.
+pub const HOST_CONTROLLED_JSON_KEYS: &[&str] = &[
+    "now_unix",
+    "requested_amount",
+    "expected_underwriter_pubkey_hex",
+    "min_revocation_epoch",
+    "expected_revocation_merkle_root_hex",
+];
+
+/// Presenter JSON cap. Large enough for a max-size hex bitmap plus the signed triple.
+pub const MAX_COVERAGE_PRESENTER_JSON_BYTES: usize = 384 * 1024;
+/// Host JSON cap for pins, `now_unix`, and `requested_amount`.
+pub const MAX_COVERAGE_HOST_JSON_BYTES: usize = 2 * 1024;
+/// Hex length of a max-size revocation bitmap (`MAX_REVOCATION_BITS / 8 * 2`).
+pub const MAX_REVOCATION_BITS_HEX_CHARS: usize = (MAX_REVOCATION_BITS as usize / 8) * 2;
 
 /// Protocol profile identifier.
 pub const COVERAGE_PROFILE_V1: &str = "mastercoin-coverage-proof/v1";
@@ -299,8 +315,22 @@ fn parse_hex_fixed<const N: usize>(s: &str, label: &str) -> Result<[u8; N], Stri
     Ok(arr)
 }
 
+fn reject_oversized(json: &str, max: usize, label: &str) -> Result<(), String> {
+    if json.len() > max {
+        return Err(format!("{label} exceeds maximum size ({max} bytes)"));
+    }
+    Ok(())
+}
+
 fn parse_hex_vec(s: &str, label: &str) -> Result<Vec<u8>, String> {
+    parse_hex_vec_bounded(s, label, usize::MAX)
+}
+
+fn parse_hex_vec_bounded(s: &str, label: &str, max_hex_chars: usize) -> Result<Vec<u8>, String> {
     let trimmed = s.trim();
+    if trimmed.len() > max_hex_chars {
+        return Err(format!("{label} exceeds maximum size ({max_hex_chars} hex chars)"));
+    }
     if trimmed.is_empty()
         || trimmed.len() % 2 != 0
         || !trimmed.bytes().all(|b| b.is_ascii_hexdigit())
@@ -311,123 +341,144 @@ fn parse_hex_vec(s: &str, label: &str) -> Result<Vec<u8>, String> {
 }
 
 /// JSON verifier used by the WASM entrypoint. Fail-closed on any parse error.
-pub fn verify_coverage_attestation_json(params_json: &str) -> Result<String, String> {
-    use crate::json::{json_req_str, json_req_u64};
+/// Host-controlled fields are read only from `host_json`. Presenter copies of
+/// those keys are rejected.
+pub fn verify_coverage_attestation_json(
+    presenter_json: &str,
+    host_json: &str,
+) -> Result<String, String> {
+    use crate::json::{json_has_key, json_req_str, json_req_u64};
 
-    let now_unix = json_req_u64(params_json, "now_unix")?;
+    reject_oversized(
+        presenter_json,
+        MAX_COVERAGE_PRESENTER_JSON_BYTES,
+        "presenter JSON",
+    )?;
+    reject_oversized(host_json, MAX_COVERAGE_HOST_JSON_BYTES, "host JSON")?;
+    for key in HOST_CONTROLLED_JSON_KEYS {
+        if json_has_key(presenter_json, key)? {
+            return Err(format!(
+                "presenter JSON must not supply host-controlled field '{key}'"
+            ));
+        }
+    }
+
+    let now_unix = json_req_u64(host_json, "now_unix")?;
     if now_unix == 0 {
         return Err("now_unix must be >= 1".to_string());
     }
-    let requested_amount = json_req_u64(params_json, "requested_amount")?;
+    let requested_amount = json_req_u64(host_json, "requested_amount")?;
     let holder_policy_commitment = parse_hex_fixed::<32>(
-        &json_req_str(params_json, "holder_policy_commitment_hex")?,
+        &json_req_str(presenter_json, "holder_policy_commitment_hex")?,
         "holder_policy_commitment_hex",
     )?;
     let holder_opening = HolderOpening {
         holder_pubkey: parse_hex_fixed::<33>(
-            &json_req_str(params_json, "holder_pubkey_hex")?,
+            &json_req_str(presenter_json, "holder_pubkey_hex")?,
             "holder_pubkey_hex",
         )?,
         policy_document_hash: parse_hex_fixed::<32>(
-            &json_req_str(params_json, "policy_document_hash_hex")?,
+            &json_req_str(presenter_json, "policy_document_hash_hex")?,
             "policy_document_hash_hex",
         )?,
         salt: parse_hex_fixed::<32>(
-            &json_req_str(params_json, "holder_salt_hex")?,
+            &json_req_str(presenter_json, "holder_salt_hex")?,
             "holder_salt_hex",
         )?,
     };
     let freshness = FreshnessAnchor {
         expected_underwriter_pubkey: parse_hex_fixed::<33>(
-            &json_req_str(params_json, "expected_underwriter_pubkey_hex")?,
+            &json_req_str(host_json, "expected_underwriter_pubkey_hex")?,
             "expected_underwriter_pubkey_hex",
         )?,
-        min_revocation_epoch: json_req_u64(params_json, "min_revocation_epoch")?,
+        min_revocation_epoch: json_req_u64(host_json, "min_revocation_epoch")?,
         expected_merkle_root: parse_hex_fixed::<32>(
-            &json_req_str(params_json, "expected_revocation_merkle_root_hex")?,
+            &json_req_str(host_json, "expected_revocation_merkle_root_hex")?,
             "expected_revocation_merkle_root_hex",
         )?,
     };
 
     let attestation = CoverageAttestation {
         underwriter_pubkey: parse_hex_fixed::<33>(
-            &json_req_str(params_json, "underwriter_pubkey_hex")?,
+            &json_req_str(presenter_json, "underwriter_pubkey_hex")?,
             "underwriter_pubkey_hex",
         )?,
         policy_id: parse_hex_fixed::<32>(
-            &json_req_str(params_json, "policy_id_hex")?,
+            &json_req_str(presenter_json, "policy_id_hex")?,
             "policy_id_hex",
         )?,
         policy_index: {
-            let idx = json_req_u64(params_json, "policy_index")?;
+            let idx = json_req_u64(presenter_json, "policy_index")?;
             if idx > u32::MAX as u64 {
                 return Err("policy_index out of u32 range".to_string());
             }
             idx as u32
         },
         policy_commitment: parse_hex_fixed::<32>(
-            &json_req_str(params_json, "policy_commitment_hex")?,
+            &json_req_str(presenter_json, "policy_commitment_hex")?,
             "policy_commitment_hex",
         )?,
-        coverage_ceiling: json_req_u64(params_json, "coverage_ceiling")?,
+        coverage_ceiling: json_req_u64(presenter_json, "coverage_ceiling")?,
         reserve_floor_commitment: parse_hex_fixed::<32>(
-            &json_req_str(params_json, "reserve_floor_commitment_hex")?,
+            &json_req_str(presenter_json, "reserve_floor_commitment_hex")?,
             "reserve_floor_commitment_hex",
         )?,
-        valid_from: json_req_u64(params_json, "valid_from")?,
-        valid_until: json_req_u64(params_json, "valid_until")?,
-        revocation_epoch: json_req_u64(params_json, "revocation_epoch")?,
+        valid_from: json_req_u64(presenter_json, "valid_from")?,
+        valid_until: json_req_u64(presenter_json, "valid_until")?,
+        revocation_epoch: json_req_u64(presenter_json, "revocation_epoch")?,
         signature_der: parse_hex_vec(
-            &json_req_str(params_json, "attestation_signature_der_hex")?,
+            &json_req_str(presenter_json, "attestation_signature_der_hex")?,
             "attestation_signature_der_hex",
         )?,
     };
 
     let reserve_proof = ReserveProof {
         underwriter_pubkey: parse_hex_fixed::<33>(
-            &json_req_str(params_json, "reserve_underwriter_pubkey_hex")?,
+            &json_req_str(presenter_json, "reserve_underwriter_pubkey_hex")?,
             "reserve_underwriter_pubkey_hex",
         )?,
-        epoch: json_req_u64(params_json, "reserve_epoch")?,
-        reserve_floor: json_req_u64(params_json, "reserve_floor")?,
+        epoch: json_req_u64(presenter_json, "reserve_epoch")?,
+        reserve_floor: json_req_u64(presenter_json, "reserve_floor")?,
         assets_commitment: parse_hex_fixed::<32>(
-            &json_req_str(params_json, "assets_commitment_hex")?,
+            &json_req_str(presenter_json, "assets_commitment_hex")?,
             "assets_commitment_hex",
         )?,
         commitment: parse_hex_fixed::<32>(
-            &json_req_str(params_json, "reserve_commitment_hex")?,
+            &json_req_str(presenter_json, "reserve_commitment_hex")?,
             "reserve_commitment_hex",
         )?,
         signature_der: parse_hex_vec(
-            &json_req_str(params_json, "reserve_signature_der_hex")?,
+            &json_req_str(presenter_json, "reserve_signature_der_hex")?,
             "reserve_signature_der_hex",
         )?,
     };
 
     let bit_len = {
-        let n = json_req_u64(params_json, "revocation_bit_len")?;
+        let n = json_req_u64(presenter_json, "revocation_bit_len")?;
         if n > u32::MAX as u64 {
             return Err("revocation_bit_len out of u32 range".to_string());
         }
         n as u32
     };
+    let bits_hex = json_req_str(presenter_json, "revocation_bits_hex")?;
     let revocation = RevocationBitmap {
         underwriter_pubkey: parse_hex_fixed::<33>(
-            &json_req_str(params_json, "revocation_underwriter_pubkey_hex")?,
+            &json_req_str(presenter_json, "revocation_underwriter_pubkey_hex")?,
             "revocation_underwriter_pubkey_hex",
         )?,
-        epoch: json_req_u64(params_json, "revocation_bitmap_epoch")?,
+        epoch: json_req_u64(presenter_json, "revocation_bitmap_epoch")?,
         bit_len,
-        bits: parse_hex_vec(
-            &json_req_str(params_json, "revocation_bits_hex")?,
+        bits: parse_hex_vec_bounded(
+            &bits_hex,
             "revocation_bits_hex",
+            MAX_REVOCATION_BITS_HEX_CHARS,
         )?,
         merkle_root: parse_hex_fixed::<32>(
-            &json_req_str(params_json, "revocation_merkle_root_hex")?,
+            &json_req_str(presenter_json, "revocation_merkle_root_hex")?,
             "revocation_merkle_root_hex",
         )?,
         signature_der: parse_hex_vec(
-            &json_req_str(params_json, "revocation_signature_der_hex")?,
+            &json_req_str(presenter_json, "revocation_signature_der_hex")?,
             "revocation_signature_der_hex",
         )?,
     };
