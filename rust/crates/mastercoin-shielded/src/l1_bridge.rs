@@ -2012,6 +2012,11 @@ impl L1BridgeWatcher {
                 proposal.exit_address
             ));
         }
+        self.validate_pegout_destination(
+            BTC_ASSET_ID,
+            &proposal.exit_address,
+            proposal.amount_sat,
+        )?;
 
         if self.state_path.is_none() {
             return Err(
@@ -2129,6 +2134,13 @@ impl L1BridgeWatcher {
                 recorded.exit_address
             ));
         }
+        if !recorded.broadcast {
+            self.validate_pegout_destination(
+                BTC_ASSET_ID,
+                &recorded.exit_address,
+                recorded.amount_sat,
+            )?;
+        }
         let finalized = recorded.to_finalized()?;
         if recorded.broadcast && recorded.pending_dequeued {
             // A previous post-broadcast save may have failed after memory was updated.
@@ -2192,6 +2204,22 @@ impl L1BridgeWatcher {
 
 /// Mainnet stays exact. Testnet, signet, and regtest share legacy version bytes,
 /// and regtest bech32 uses `bcrt`, so those three are one non-mainnet family.
+fn reject_threshold_exit_destination(
+    exit_address: &str,
+    exit_spk: &[u8],
+    vault: &BtcMultisigVaultConfig,
+) -> Result<(), String> {
+    if exit_address == "1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P"
+        || exit_address == "mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv"
+    {
+        return Err("threshold BTC peg-out cannot pay the Exodus address".to_string());
+    }
+    if exit_spk == vault.script_pubkey() {
+        return Err("threshold BTC peg-out cannot pay the vault address".to_string());
+    }
+    Ok(())
+}
+
 fn networks_compatible(bridge: Network, destination: Network) -> bool {
     match (bridge, destination) {
         (Network::Mainnet, Network::Mainnet) => true,
@@ -3822,7 +3850,7 @@ pub fn build_btc_threshold_pegout(
 
     let parsed_exit = Address::parse(exit_address.trim())
         .map_err(|e| format!("invalid BTC exit_address '{exit_address}': {e}"))?;
-    if parsed_exit.network != vault.network {
+    if !networks_compatible(vault.network, parsed_exit.network) {
         return Err(format!(
             "exit_address network {:?} does not match vault network {:?}",
             parsed_exit.network, vault.network
@@ -3830,6 +3858,7 @@ pub fn build_btc_threshold_pegout(
     }
     let canonical_exit = parsed_exit.encode();
     let exit_spk = parsed_exit.script_pubkey();
+    reject_threshold_exit_destination(&canonical_exit, &exit_spk, vault)?;
 
     let mut seen_outpoints = BTreeSet::new();
     let mut total_in: u64 = 0;
@@ -3939,10 +3968,11 @@ fn verify_btc_pegout_proposal_invariants(
     if proposal.exit_address != parsed_exit.encode() {
         return Err("proposal exit_address must be canonically encoded".into());
     }
-    if parsed_exit.network != vault.network {
+    if !networks_compatible(vault.network, parsed_exit.network) {
         return Err("proposal exit_address network mismatch".into());
     }
     let exit_spk = parsed_exit.script_pubkey();
+    reject_threshold_exit_destination(&proposal.exit_address, &exit_spk, vault)?;
     let out0 = &proposal.unsigned_tx.outputs[0];
     if out0.script_pubkey != exit_spk || out0.value != proposal.amount_sat {
         return Err("proposal output[0] does not match exit_address and amount_sat".into());

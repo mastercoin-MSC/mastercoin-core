@@ -525,3 +525,45 @@ fn exit_m6_post_broadcast_save_failure_retry_persists() {
     let _ = handle.join();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn exit_m6_threshold_builder_accepts_regtest_family_and_rejects_vault_self_pay() {
+    let sk1 = SecretKey::from_bytes([0x11u8; 32], Network::Regtest).unwrap();
+    let sk2 = SecretKey::from_bytes([0x22u8; 32], Network::Regtest).unwrap();
+    let sk3 = SecretKey::from_bytes([0x33u8; 32], Network::Regtest).unwrap();
+    let vault = BtcMultisigVaultConfig::new(
+        2,
+        vec![
+            sk1.compressed_pubkey(),
+            sk2.compressed_pubkey(),
+            sk3.compressed_pubkey(),
+        ],
+        Network::Regtest,
+    )
+    .unwrap();
+    let utxos = vec![BtcVaultUtxo {
+        outpoint: OutPoint::from_display_hex(&"dd".repeat(32), 0).unwrap(),
+        amount_sat: 120_000,
+    }];
+    let legacy = Address::p2pkh_from_pubkey(&sk3.compressed_pubkey(), Network::Testnet).encode();
+    build_btc_threshold_pegout(&vault, utxos.clone(), &legacy, 70_000, 1_000, 3)
+        .expect("regtest vault must pay a legacy regtest exit");
+
+    let tb_vault = BtcMultisigVaultConfig::new(
+        2,
+        vec![
+            sk1.compressed_pubkey(),
+            sk2.compressed_pubkey(),
+            sk3.compressed_pubkey(),
+        ],
+        Network::Testnet,
+    )
+    .unwrap();
+    let bcrt = Address::p2wpkh_from_pubkey(&sk3.compressed_pubkey(), Network::Regtest).encode();
+    build_btc_threshold_pegout(&tb_vault, utxos.clone(), &bcrt, 70_000, 1_000, 3)
+        .expect("testnet vault must pay a bcrt exit");
+
+    let err = build_btc_threshold_pegout(&vault, utxos, &vault.deposit_address(), 70_000, 1_000, 3)
+        .expect_err("vault self-pay must be rejected");
+    assert!(err.contains("vault"), "got: {err}");
+}
