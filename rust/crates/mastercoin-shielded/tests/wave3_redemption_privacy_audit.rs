@@ -498,11 +498,8 @@ fn exit_h3_evicting_locked_swap_on_decoy_l1_exit_releases_innocent_maker_nullifi
     );
 }
 
-#[test]
-fn exit_h3_wallet_scan_unmarks_spent_after_pool_nullifier_release() {
-    let mut wallet = ShieldedWallet::from_seed(&[0x33u8; 32], "127.0.0.1:1");
-    let nf = [0xABu8; 33];
-    wallet.owned_notes.push(OwnedNote {
+fn owned_note(nf: [u8; 33], spent: bool) -> OwnedNote {
+    OwnedNote {
         pool_index: 0,
         subaddress: None,
         asset_id: 1,
@@ -510,48 +507,52 @@ fn exit_h3_wallet_scan_unmarks_spent_after_pool_nullifier_release() {
         total_blinding: SecretScalar::new(Scalar::from_u64(1)),
         note_sk: SecretScalar::new(Scalar::from_u64(2)),
         nullifier: nf,
-        spent: true,
+        spent,
         memo: Vec::new(),
-    });
+    }
+}
 
-    let mut reserved = BTreeSet::new();
-    reserved.insert(nf);
-    wallet.scan_notes(&[], &reserved);
-    assert!(
-        wallet.owned_notes[0].spent,
-        "reserved swap nullifier must keep the maker note marked spent"
-    );
+#[test]
+fn exit_h3_scan_notes_keeps_queued_dropped_and_l1_exited_notes_spent() {
+    // /v2/notes cannot positively say a missing nullifier is neither queued,
+    // dropped, nor L1-exited. Keep main's mark-only behavior for those paths.
+    let mut wallet = ShieldedWallet::from_seed(&[0x33u8; 32], "127.0.0.1:1");
+    let queued = [0xA1u8; 33];
+    let dropped = [0xA2u8; 33];
+    let l1_exited = [0xA3u8; 33];
+    wallet.owned_notes.push(owned_note(queued, true));
+    wallet.owned_notes.push(owned_note(dropped, true));
+    wallet.owned_notes.push(owned_note(l1_exited, true));
 
     wallet.scan_notes(&[], &BTreeSet::new());
+    assert!(wallet.owned_notes.iter().all(|n| n.spent));
+
+    let mut published = BTreeSet::new();
+    published.insert(queued);
+    wallet.scan_notes(&[], &published);
+    assert!(wallet.owned_notes[0].spent);
+    wallet.scan_notes(&[], &BTreeSet::new());
     assert!(
-        !wallet.owned_notes[0].spent,
-        "pool eviction that releases the reserved nullifier must un-mark spent"
+        wallet.owned_notes.iter().all(|n| n.spent),
+        "queued, dropped, and L1-exited local reservations must stay spent"
     );
 }
 
 #[test]
-fn exit_h3_scan_notes_keeps_in_flight_epoch_spend_marked_spent() {
-    // GET /v2/notes publishes confirmed/reserved nullifiers and omits pending
-    // epoch spends. A local spent mark from send_private_batched must survive
-    // scan_notes until that nullifier has actually been observed on the pool.
-    let mut wallet = ShieldedWallet::from_seed(&[0x34u8; 32], "127.0.0.1:1");
-    let nf = [0xCDu8; 33];
-    wallet.owned_notes.push(OwnedNote {
-        pool_index: 0,
-        subaddress: None,
-        asset_id: 1,
-        amount: 10_000,
-        total_blinding: SecretScalar::new(Scalar::from_u64(1)),
-        note_sk: SecretScalar::new(Scalar::from_u64(2)),
-        nullifier: nf,
-        spent: true,
-        memo: Vec::new(),
-    });
+fn exit_h3_scan_notes_marks_published_spend_and_leaves_unspent_notes_alone() {
+    let mut wallet = ShieldedWallet::from_seed(&[0x35u8; 32], "127.0.0.1:1");
+    let spent_nf = [0xB1u8; 33];
+    let open_nf = [0xB2u8; 33];
+    wallet.owned_notes.push(owned_note(spent_nf, false));
+    wallet.owned_notes.push(owned_note(open_nf, false));
 
-    wallet.scan_notes(&[], &BTreeSet::new());
+    let mut published = BTreeSet::new();
+    published.insert(spent_nf);
+    wallet.scan_notes(&[], &published);
+    assert!(wallet.owned_notes[0].spent, "published nullifier must mark spent");
     assert!(
-        wallet.owned_notes[0].spent,
-        "in-flight epoch spend must stay spent when /v2/notes omits pending_nullifiers"
+        !wallet.owned_notes[1].spent,
+        "unpublished unspent note must stay spendable"
     );
 }
 

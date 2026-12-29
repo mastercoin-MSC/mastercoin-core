@@ -522,10 +522,6 @@ pub struct ShieldedWallet {
     /// this many pool epochs ago (0 = disabled).
     pub min_exit_epochs: u64,
     pub owned_notes: Vec<OwnedNote>,
-    /// Nullifiers this wallet has observed in a published `/v2/notes` spent set.
-    /// Used to un-mark notes after Locked-swap eviction without treating omitted
-    /// pending epoch nullifiers as released spends.
-    pool_observed_nullifiers: BTreeSet<[u8; 33]>,
     /// Monotonic global note index cursor used for incremental `GET /v2/notes?since=<N>` syncs.
     pub synced_note_count: usize,
     /// Cached `(commitment, note_pk)` curve points for all synced pool notes so decoy ring
@@ -568,7 +564,6 @@ impl ShieldedWallet {
             max_jitter_ms: 0,
             min_exit_epochs: 0,
             owned_notes: Vec::new(),
-            pool_observed_nullifiers: BTreeSet::new(),
             synced_note_count: 0,
             cached_ring_points: Vec::new(),
         }
@@ -642,7 +637,6 @@ impl ShieldedWallet {
             }
         }
         self.owned_notes.clear();
-        self.pool_observed_nullifiers.clear();
         self.synced_note_count = 0;
         self.cached_ring_points.clear();
         // Re-derive the subaddress wallet from the NEW seed and drop every
@@ -872,16 +866,13 @@ impl ShieldedWallet {
             }
         }
 
-        for i in 0..self.owned_notes.len() {
-            let nf = self.owned_notes[i].nullifier;
-            if spent_nullifiers.contains(&nf) {
-                self.owned_notes[i].spent = true;
-                self.pool_observed_nullifiers.insert(nf);
-            } else if self.pool_observed_nullifiers.remove(&nf) {
-                // The pool previously published this nullifier and has now
-                // released it, as after Locked-swap eviction. Do not un-mark
-                // merely because GET /v2/notes omitted a pending epoch spend.
-                self.owned_notes[i].spent = false;
+        for n in &mut self.owned_notes {
+            // GET /v2/notes publishes confirmed/reserved nullifiers only. It
+            // does not say whether an absent nullifier is queued, dropped, or
+            // L1-exited, so a locally reserved note stays spent until a later
+            // authoritative release path exists. Keep main's mark-only behavior.
+            if spent_nullifiers.contains(&n.nullifier) {
+                n.spent = true;
             }
         }
         newly_found
@@ -926,7 +917,6 @@ impl ShieldedWallet {
                 self.synced_note_count = 0;
                 self.cached_ring_points.clear();
                 self.owned_notes.clear();
-                self.pool_observed_nullifiers.clear();
                 return self.sync_from_pool_with_count();
             }
         }
