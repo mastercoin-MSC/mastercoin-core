@@ -1288,6 +1288,91 @@ impl EvmAdapter {
         ))
     }
 
+    /// Verify a funded escrow that is still allowed to call `setReady`.
+    /// Unlike claim verification, this accepts `Stage::Pending` before `t0`.
+    /// The minted token is ready-purpose: it can signal ready, and it cannot
+    /// claim or refund. Time remaining before `t1` and sequencer freshness
+    /// are enforced the same way as claim verification.
+    pub fn verify_lock_funded_for_ready(
+        &self,
+        p: &EvmLockParams,
+        h: &EvmLockHandle,
+        expected_claim_pt: AffinePoint,
+        expected_refund_pt: AffinePoint,
+        min_remaining_to_t1_secs: u64,
+        local_now_unix: Option<u64>,
+    ) -> Result<VerifiedLock, SwapError> {
+        self.validate_params(p)?;
+        let expected_claim = commitment_from_secp_point(expected_claim_pt)?;
+        let expected_refund = commitment_from_secp_point(expected_refund_pt)?;
+        if expected_claim != p.claim_commitment || expected_refund != p.refund_commitment {
+            return Err(SwapError::InvalidProof(
+                "EVM lock commitments do not match expected secp256k1 points".into(),
+            ));
+        }
+        let tuple = Self::swap_tuple(p, h.nonce);
+        let expected_swap_id = compute_evm_swap_id(self.chain.chain_id, &self.escrow, &tuple);
+        if h.swap_id != expected_swap_id {
+            return Err(SwapError::InvalidProof(
+                "EVM handle swap_id does not match canonical computeSwapId".into(),
+            ));
+        }
+        let rpc = self.rpc_client();
+        let chain_id = rpc.eth_chain_id()?;
+        if chain_id != self.chain.chain_id {
+            return Err(SwapError::InvalidState(format!(
+                "RPC chain_id {chain_id} != adapter chain_id {}",
+                self.chain.chain_id
+            )));
+        }
+        let tag = self.finality_tag();
+        self.require_pinned_escrow()?;
+        self.verify_escrow_bytecode(tag)?;
+        if p.asset != [0u8; 20] {
+            self.verify_erc20_escrow_funded(&p.asset, p.amount_atomic, tag)?;
+        } else {
+            self.verify_native_escrow_funded(p.amount_atomic, tag)?;
+        }
+        let finalized_blk = rpc.eth_get_block_by_tag(tag)?;
+        if let Some(now_unix) = local_now_unix {
+            let stall_age = now_unix.saturating_sub(finalized_blk.timestamp);
+            if stall_age > MAX_EVM_SEQUENCER_STALL_SECS {
+                return Err(SwapError::InvalidState(format!(
+                    "EVM L2 sequencer stall detected: finalized '{tag}' block timestamp {} lags local wall-clock {} by {stall_age}s (> max {}s); refusing setReady",
+                    finalized_blk.timestamp, now_unix, MAX_EVM_SEQUENCER_STALL_SECS
+                )));
+            }
+        }
+        let stage_raw = rpc.eth_call(&self.escrow, &abi_encode_swaps_query(&h.swap_id), tag)?;
+        let stage = EvmSwapStage::from_abi_word(&stage_raw)?;
+        if !matches!(stage, EvmSwapStage::Pending | EvmSwapStage::Ready) {
+            return Err(SwapError::InvalidState(format!(
+                "EVM swap is not active at '{tag}' block (stage={stage:?})"
+            )));
+        }
+        let effective_now = local_now_unix
+            .map(|n| n.max(finalized_blk.timestamp))
+            .unwrap_or(finalized_blk.timestamp);
+        if effective_now.saturating_add(min_remaining_to_t1_secs) > p.t1 {
+            return Err(SwapError::InvalidState(format!(
+                "insufficient EVM claim window before t1={} at effective timestamp {} (need {}s)",
+                p.t1, effective_now, min_remaining_to_t1_secs
+            )));
+        }
+        Ok(VerifiedLock::mint(
+            EVM_ADAPTER_ID,
+            format!("eip155:{}", self.chain.chain_id),
+            h.lock_tx_hash.clone(),
+            format!("0x{}", hex::encode(&p.asset)),
+            p.amount_atomic,
+            finalized_blk.number,
+            p.t0,
+            p.t1,
+            h.swap_id,
+            LockPurpose::Ready,
+        ))
+    }
+
     /// Convenience wrapper for [`Self::verify_lock_finalized_same_curve_at_time`] without a
     /// local wall-clock sequencer stall bound.
     pub fn verify_lock_finalized_same_curve(
@@ -1586,7 +1671,7 @@ impl CounterpartySettlementAdapter for EvmAdapter {
         h: &EvmLockHandle,
     ) -> Result<Option<String>, SwapError> {
         self.validate_params(p)?;
-        self.require_verified_lock_binding(lock, p, h, LockPurpose::Claim)?;
+        self.require_verified_lock_binding(lock, p, h, LockPurpose::Ready)?;
         self.require_pinned_escrow()?;
         self.verify_escrow_bytecode("latest")?;
         let tuple = Self::swap_tuple(p, h.nonce);
@@ -1998,6 +2083,14 @@ mod tests {
         let err = a
             .signal_xmr_locked_ready(&refund_tok, &p, &h)
             .expect_err("refund-path token must not signal ready");
+        assert!(
+            err.to_string().contains("purpose"),
+            "got: {err}"
+        );
+
+        let err = a
+            .signal_xmr_locked_ready(&claim_tok, &p, &h)
+            .expect_err("claim-path token must not signal ready");
         assert!(
             err.to_string().contains("purpose"),
             "got: {err}"
