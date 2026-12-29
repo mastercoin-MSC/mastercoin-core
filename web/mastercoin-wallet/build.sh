@@ -10,7 +10,7 @@ cargo build --release --locked --target wasm32-unknown-unknown -p mastercoin-was
 
 rm -rf "$DIST"
 mkdir -p "$DIST"
-cp "$WEB/index.html" "$WEB/styles.css" "$WEB/app.js" "$WEB/manifest.webmanifest" "$WEB/sw.js" "$WEB/_headers" "$DIST/"
+cp "$WEB/index.html" "$WEB/styles.css" "$WEB/app.js" "$WEB/manifest.webmanifest" "$WEB/sw.js" "$WEB/_headers" "$WEB/favicon.svg" "$DIST/"
 cp "$ROOT/rust/target/wasm32-unknown-unknown/release/mastercoin_wasm.wasm" "$DIST/mastercoin_wasm.wasm"
 : > "$DIST/.nojekyll"
 
