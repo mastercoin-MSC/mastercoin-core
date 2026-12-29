@@ -135,7 +135,7 @@ fn run(args: Vec<String>) -> SResult<()> {
             print!("{out}");
         }
         _ => {
-            eprintln!("usage:\n  pq-shielded-keygen --network <signet|regtest|testnet> --wallet <path>\n  pq-shielded-receive --wallet <path> [--network <signet|regtest|testnet>]\n  pq-shielded-send (alias: send --private) --wallet <path> [--network <signet|regtest|testnet>] --asset 1 --amount <base units> \\\n    (--shield [--to <private address>] | --to <private address> | --unshield-to <pubkey33 hex>) \\\n    --utxos <file of txid:vout:satoshis lines> [--fee-rate <sat/vb>] [--out <packet>] [--out-tx <file>]\n  pq-shielded-sync --wallet <path> --wal <privatepool-wal-file>\n  pq-shielded-drain-exit --wallet <path> --asset 1 --unshield-to <pubkey33 hex> --utxos <file> [--fee-rate <sat/vb>] [--out-tx <file>]\n  pq-shielded-import-note --wallet <path> --packet <file>\n  pq-shielded-notes --wallet <path>\nMainnet is refused. The raw transaction is printed, never broadcast.");
+            eprintln!("usage:\n  pq-shielded-keygen --network <signet|regtest|testnet> --wallet <path>\n  pq-shielded-receive --wallet <path> [--network <signet|regtest|testnet>]\n  pq-shielded-send (alias: send --private) --wallet <path> [--network <signet|regtest|testnet>] --asset 1 --amount <base units> \\\n    (--shield [--to <smsc1|tmsc1|rmsc1 v0/v1 address>] | --to <smsc1|tmsc1|rmsc1 v0/v1 address> | --unshield-to <pubkey33 hex>) \\\n    --utxos <file of txid:vout:satoshis lines> [--fee-rate <sat/vb>] [--out <packet>] [--out-tx <file>]\n  pq-shielded-sync --wallet <path> --wal <privatepool-wal-file>\n  pq-shielded-drain-exit --wallet <path> --asset 1 --unshield-to <pubkey33 hex> --utxos <file> [--fee-rate <sat/vb>] [--out-tx <file>]\n  pq-shielded-import-note --wallet <path> --packet <file>\n  pq-shielded-notes --wallet <path>\nMainnet is refused. The raw transaction is printed, never broadcast.");
             exit(2);
         }
     }
@@ -386,6 +386,94 @@ mod tests {
         assert_eq!(reloaded.notes.len(), 1, "duplicate CLI import must not add a second note");
         assert_eq!(reloaded.notes[0].amount, 50_000_000);
         assert_eq!(reloaded.leaves.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn send_to_accepts_v0_and_v1_unified_addresses_and_refuses_legacy_and_cross_network() {
+        let dir = make_temp_dir("send-to-v0-v1");
+        let alice_path = dir.join("alice.wallet");
+        let alice = Wallet::generate(LedgerNetwork::Signet);
+        alice.save(&alice_path).unwrap();
+
+        let bob = Wallet::generate(LedgerNetwork::Signet);
+        let bob_v0 = bob.private_address();
+        assert!(bob_v0.starts_with("smsc1"));
+        assert_eq!(bob_v0.len(), 64);
+
+        let bob_v1 = mastercoin_stark::encode_private_mcqr_address(
+            LedgerNetwork::Signet,
+            &bob.stark_keypair().1,
+            mastercoin_stark::McqrScheme::HashMerkleWotsSha256,
+            &[0x77u8; 32],
+        )
+        .expect("encode bob v1");
+        assert!(bob_v1.starts_with("smsc1"));
+        assert_eq!(bob_v1.len(), 117);
+
+        let alice_v1 = mastercoin_stark::encode_private_mcqr_address(
+            LedgerNetwork::Signet,
+            &alice.stark_keypair().1,
+            mastercoin_stark::McqrScheme::HashMerkleWotsSha256,
+            &[0x88u8; 32],
+        )
+        .expect("encode alice v1");
+        assert!(alice_v1.starts_with("smsc1"));
+        assert_eq!(alice_v1.len(), 117);
+
+        let utxos_path = dir.join("utxos.txt");
+        std::fs::write(&utxos_path, format!("{:064x}:0:600000\n", 1)).unwrap();
+        let a_path = alice_path.to_str().unwrap();
+        let u_path = utxos_path.to_str().unwrap();
+        let out_pkt = dir.join("out.packet");
+        let out_pkt_s = out_pkt.to_str().unwrap();
+
+        // Both v0 and v1 for Bob decode cleanly and reach the --out check (not bad private address).
+        for (label, addr) in [("v0", &bob_v0), ("v1", &bob_v1)] {
+            let err = run(s(&[
+                "pq-shielded-send", "--wallet", a_path, "--amount", "1000", "--to", addr,
+                "--utxos", u_path,
+            ]))
+            .unwrap_err();
+            assert!(
+                err.contains("requires --out"),
+                "{label} unified address should decode cleanly and hit --out check, got: {err}"
+            );
+        }
+
+        // Self-transfer via v1 unified address recognizes own pk_hash identically to v0.
+        let err = run(s(&[
+            "pq-shielded-send", "--wallet", a_path, "--amount", "1000", "--to", &alice_v1,
+            "--utxos", u_path, "--out", out_pkt_s,
+        ]))
+        .unwrap_err();
+        assert!(
+            err.contains("no recipient note to export"),
+            "self-transfer to own v1 unified address must match own pk_hash, got: {err}"
+        );
+
+        // Cross-network (testnet tmsc1 and mainnet msc1) and legacy smscp1 fail closed at --to.
+        let testnet_v0 = Wallet::generate(LedgerNetwork::Testnet).private_address();
+        let mainnet_v1 = mastercoin_stark::encode_private_mcqr_address(
+            LedgerNetwork::Mainnet,
+            &bob.stark_keypair().1,
+            mastercoin_stark::McqrScheme::QsbScriptSha256,
+            &[0x99u8; 32],
+        )
+        .expect("encode mainnet v1");
+        let legacy_smscp1 = format!("smscp1{}", "q".repeat(59));
+        for bad in [&testnet_v0, &mainnet_v1, &legacy_smscp1] {
+            let err = run(s(&[
+                "pq-shielded-send", "--wallet", a_path, "--amount", "1000", "--to", bad,
+                "--utxos", u_path, "--out", out_pkt_s,
+            ]))
+            .unwrap_err();
+            assert!(
+                err.contains("bad private address"),
+                "expected bad private address for {bad}, got: {err}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
