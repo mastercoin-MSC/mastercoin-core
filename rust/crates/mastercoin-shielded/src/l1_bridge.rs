@@ -530,8 +530,11 @@ pub struct L1BridgeWatcher {
     /// Already-minted L1 deposit keys (Omni txids and `btc:<txid>:<vout>`, idempotent).
     pub minted_txids: BTreeSet<String>,
     /// Block height of each minted deposit key, so a reorg can tell which
-    /// mints it orphaned. Keys minted before this field existed have no
-    /// entry and cannot be attributed to an orphaned block.
+    /// mints it orphaned. Keys minted before this field existed (legacy
+    /// state files) are seeded conservatively at `last_scanned_height` on
+    /// load, and `rollback_to_height` treats any key still missing a
+    /// height as minted at the scanned tip — both fail closed (halt)
+    /// rather than assuming an unattributed mint survived a reorg.
     pub minted_heights: BTreeMap<String, u64>,
     /// Minted deposit keys whose L1 block was orphaned by a reorg. Their
     /// shielded notes are unbacked; while this set is non-empty the bridge
@@ -696,8 +699,35 @@ impl L1BridgeWatcher {
             return Err("bridge state file exceeds maximum allowed size".to_string());
         }
         let raw = fs::read_to_string(path).map_err(|e| format!("read bridge state file: {e}"))?;
-        let (last_h, hashes, minted, heights, reversed, pegouts) =
+        let (last_h, hashes, minted, mut heights, mut reversed, pegouts) =
             parse_and_verify_bridge_state(&raw)?;
+        // Fail-closed upgrade path: state files written before minted-height
+        // tracking record mints only in `minted_txids`. A mint with no
+        // recorded height was necessarily minted at or below the scanned
+        // cursor, so seed it conservatively at `last_scanned_height`: any
+        // rollback below the cursor then marks it reversed and halts
+        // payouts instead of silently assuming it survived the reorg.
+        // With no cursor at all there is no block the mint can be safely
+        // attributed to, so halt immediately.
+        let unattributed: Vec<String> = minted
+            .iter()
+            .filter(|k| !heights.contains_key(*k))
+            .cloned()
+            .collect();
+        if !unattributed.is_empty() {
+            match last_h {
+                Some(h) => {
+                    for k in unattributed {
+                        heights.insert(k, h);
+                    }
+                }
+                None => {
+                    for k in unattributed {
+                        reversed.insert(k);
+                    }
+                }
+            }
+        }
         self.last_scanned_height = last_h;
         self.block_hashes = hashes;
         self.minted_txids = minted;
@@ -812,6 +842,8 @@ impl L1BridgeWatcher {
     /// is unbacked. The key stays in `minted_txids` so the deposit can never
     /// be minted a second time, and the bridge halts (see `payouts_halted`)
     /// until an operator reconciles and calls `clear_reorg_halt`.
+    /// Minted keys with no recorded height fail closed the same way: they
+    /// are treated as minted at the pre-rollback scanned tip.
     pub fn rollback_to_height(&mut self, height: Option<u64>) {
         match height {
             Some(h) => {
@@ -820,10 +852,25 @@ impl L1BridgeWatcher {
                         self.reversed_minted_txids.insert(key.clone());
                     }
                 }
+                // Fail closed for minted keys with no recorded height
+                // (defense in depth behind the load-time backfill): treat
+                // them as minted at the pre-rollback scanned tip, so any
+                // rollback that orphans a scanned block reverses them.
+                let unattributed_ceiling = self.last_scanned_height.unwrap_or(u64::MAX);
+                if unattributed_ceiling > h {
+                    for key in &self.minted_txids {
+                        if !self.minted_heights.contains_key(key) {
+                            self.reversed_minted_txids.insert(key.clone());
+                        }
+                    }
+                }
                 self.block_hashes.retain(|&k, _| k <= h);
                 self.last_scanned_height = Some(h);
             }
             None => {
+                for key in &self.minted_txids {
+                    self.reversed_minted_txids.insert(key.clone());
+                }
                 for key in self.minted_heights.keys() {
                     self.reversed_minted_txids.insert(key.clone());
                 }
@@ -1424,7 +1471,8 @@ fn parse_and_verify_bridge_state(
     let mut last_scanned_height: Option<u64> = None;
     let mut block_hashes = BTreeMap::new();
     let mut minted_txids = BTreeSet::new();
-    // Absent in state files written before the reorg-halt fix; default empty.
+    // Absent in state files written before minted-height tracking; default
+    // empty here and backfilled fail-closed in `load_state_from_path`.
     let mut minted_heights: BTreeMap<String, u64> = BTreeMap::new();
     let mut reversed_minted_txids = BTreeSet::new();
     let mut pending_pegouts = Vec::new();
@@ -3417,5 +3465,178 @@ mod exit_address_tests {
             .settle_pending_btc_pegout(&other_btc_addr.to_ascii_uppercase(), 60_000)
             .unwrap());
         assert!(!w_mix.settle_pending_btc_pegout(&other_btc_addr, 60_000).unwrap());
+    }
+
+    /// Write a bridge state file in the literal pre-fix format (as written by
+    /// binaries before minted-height tracking existed: no `minted_heights`,
+    /// no `reversed_minted_txids`), with one minted key and cursor at 105.
+    fn write_legacy_prefix_state_file(path: &Path, mint_key: &str) {
+        let payload = format!(
+            "{{\"schema\":\"mastercoin-bridge-state-v1\",\"last_scanned_height\":105,\
+             \"block_hashes\":{{\"100\":\"{h100:064x}\",\"105\":\"{h105:064x}\"}},\
+             \"minted_txids\":[\"{mint_key}\"],\"pending_pegouts\":[]}}",
+            h100 = 100u64,
+            h105 = 105u64
+        );
+        let digest = hex::encode(&sha256(payload.as_bytes()));
+        let envelope =
+            format!("{{\"integrity_sha256\":\"{digest}\",\"state\":{payload}}}\n");
+        std::fs::write(path, envelope).expect("write legacy state file");
+    }
+
+    fn legacy_state_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "mc-bridge-legacy-{tag}-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ))
+    }
+
+    #[test]
+    fn legacy_preupgrade_mint_halts_when_rollback_orphans_scanned_tip() {
+        // Attack (BF1): an operator upgrades with a shallow mint recorded by
+        // the old binary only in `minted_txids` (no block height). A short
+        // reorg right after the upgrade must fail closed and halt payouts,
+        // not silently keep paying against a possibly unbacked note.
+        let key = "btc:".to_string() + &"d".repeat(64) + ":0";
+        let path = legacy_state_path("orphan");
+        let _ = std::fs::remove_file(&path);
+        write_legacy_prefix_state_file(&path, &key);
+
+        let mut w = watcher()
+            .with_state_file(&path)
+            .expect("legacy pre-fix state file must load");
+        assert!(w.minted_txids.contains(&key));
+        assert_eq!(
+            w.minted_heights.get(&key),
+            Some(&105),
+            "unattributed legacy mint must be seeded at last_scanned_height on load"
+        );
+        assert!(!w.payouts_halted(), "loading must not halt by itself");
+
+        w.queue_pegout(exit(0, 100_000)).expect("queue peg-out");
+        // One-block reorg past the seeded cursor height.
+        w.rollback_to_height(Some(104));
+        assert!(w.reversed_minted_txids.contains(&key), "legacy mint must be marked reversed");
+        assert!(w.minted_txids.contains(&key), "mint key kept so it can never re-mint");
+        assert!(w.payouts_halted(), "legacy mint rollback must fail closed");
+        let err = w
+            .flush_pegouts_for_epoch(0)
+            .expect_err("payout after a legacy-mint rollback must be refused");
+        assert!(err.contains("halt"), "expected halt refusal, got: {err}");
+        assert_eq!(w.pending_pegouts.len(), 1, "peg-out must stay queued, not paid or dropped");
+
+        // The halt and the seeded height survive a restart.
+        w.save_state().expect("persist halted state");
+        let w2 = watcher().with_state_file(&path).expect("reload state file");
+        assert!(w2.payouts_halted(), "legacy halt must survive restart");
+        assert_eq!(w2.minted_heights.get(&key), Some(&105));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn legacy_preupgrade_mint_does_not_halt_on_rollback_that_orphans_nothing() {
+        // Boundary (BF1): a rollback to the retained scanned tip itself
+        // orphans no block, so a legacy mint seeded at that height survives
+        // (strict `mint_h > h`, same as attributed mints).
+        let key = "btc:".to_string() + &"e".repeat(64) + ":1";
+        let path = legacy_state_path("survives");
+        let _ = std::fs::remove_file(&path);
+        write_legacy_prefix_state_file(&path, &key);
+
+        let mut w = watcher()
+            .with_state_file(&path)
+            .expect("legacy pre-fix state file must load");
+        w.rollback_to_height(Some(105));
+        assert!(w.reversed_minted_txids.is_empty());
+        assert!(!w.payouts_halted(), "rollback orphaning no block must not halt");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn unattributed_minted_key_fails_closed_on_rollback_without_state_file() {
+        // Defense in depth (BF1): even without the load-time backfill (e.g.
+        // state assembled in memory), a minted key with no recorded height
+        // must be treated as sitting at the scanned tip, so any rollback
+        // that orphans a scanned block — or a full reset — halts payouts.
+        let mut w = watcher();
+        let key = "btc:".to_string() + &"f".repeat(64) + ":0";
+        w.minted_txids.insert(key.clone());
+        w.last_scanned_height = Some(105);
+        w.rollback_to_height(Some(104));
+        assert!(w.reversed_minted_txids.contains(&key));
+        assert!(w.payouts_halted());
+
+        let mut w2 = watcher();
+        w2.minted_txids.insert(key.clone());
+        w2.rollback_to_height(None);
+        assert!(w2.reversed_minted_txids.contains(&key));
+        assert!(w2.payouts_halted(), "full reset must reverse unattributed mints too");
+    }
+
+    #[test]
+    fn threshold_btc_broadcast_is_refused_while_reorg_halted() {
+        // Attack (BF2): the mainnet BTC payout path is the threshold
+        // broadcast, not the single-wallet flush. After a reorg orphans a
+        // minted peg-in, `broadcast_btc_threshold_pegout` must return the
+        // halt error before any vault/finalize/RPC work.
+        let sk1 = SecretKey::from_bytes([0x11u8; 32], Network::Testnet).unwrap();
+        let sk2 = SecretKey::from_bytes([0x22u8; 32], Network::Testnet).unwrap();
+        let sk3 = SecretKey::from_bytes([0x33u8; 32], Network::Testnet).unwrap();
+        let vault = BtcMultisigVaultConfig::new(
+            2,
+            vec![
+                sk1.compressed_pubkey(),
+                sk2.compressed_pubkey(),
+                sk3.compressed_pubkey(),
+            ],
+            Network::Testnet,
+        )
+        .unwrap();
+        let exit_addr =
+            Address::p2wpkh_from_pubkey(&sk3.compressed_pubkey(), Network::Testnet).encode();
+        let utxos = vec![BtcVaultUtxo {
+            outpoint: OutPoint::from_display_hex(&"dd".repeat(32), 0).unwrap(),
+            amount_sat: 100_000,
+        }];
+        let prop = build_btc_threshold_pegout(&vault, utxos, &exit_addr, 50_000, 1_000, 7)
+            .expect("build threshold peg-out");
+        let b1 = sign_btc_threshold_pegout(&vault, &prop, &sk1).unwrap();
+        let b2 = sign_btc_threshold_pegout(&vault, &prop, &sk2).unwrap();
+
+        // Halted watcher with a fully valid vault, proposal, and signatures:
+        // the only reason to refuse is the halt.
+        let mut w = watcher().with_btc_threshold_vault(vault.clone(), true);
+        let key = "btc:".to_string() + &"a".repeat(64) + ":0";
+        w.record_minted_deposit(key, 100);
+        w.rollback_to_height(Some(99));
+        assert!(w.payouts_halted());
+        let err = w
+            .broadcast_btc_threshold_pegout(&prop, &[b1.clone(), b2.clone()])
+            .expect_err("threshold BTC broadcast must be refused while halted");
+        assert!(err.contains("halt"), "expected halt refusal, got: {err}");
+
+        // Halt precedes vault lookup: a halted watcher with no vault at all
+        // still gets the halt error, proving the gate runs before any
+        // vault/finalize/RPC work.
+        let mut w_no_vault = watcher();
+        let key2 = "btc:".to_string() + &"b".repeat(64) + ":0";
+        w_no_vault.record_minted_deposit(key2, 100);
+        w_no_vault.rollback_to_height(Some(99));
+        let err = w_no_vault
+            .broadcast_btc_threshold_pegout(&prop, &[b1.clone(), b2.clone()])
+            .expect_err("halted watcher must refuse before vault lookup");
+        assert!(err.contains("halt"), "halt must precede vault lookup, got: {err}");
+
+        // Control: the same call on an unhalted watcher is not refused as
+        // halted (it proceeds and fails only on the unreachable test RPC).
+        let w_ok = watcher().with_btc_threshold_vault(vault, true);
+        let err = w_ok
+            .broadcast_btc_threshold_pegout(&prop, &[b1, b2])
+            .expect_err("unreachable RPC must error");
+        assert!(!err.contains("halt"), "unhalted broadcast must not be halt-refused, got: {err}");
     }
 }

@@ -183,15 +183,15 @@ Zero-dependency HTTP/1.1 JSON-RPC client for `omnicored` (with optional SOCKS5/T
 | `socks5_proxy` | `Option<String>` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:102` |
 | `timeout_secs` | `u64` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:103` |
 
-### `mastercoin-shielded` — `BtcMultisigVaultConfig` (`rust/crates/mastercoin-shielded/src/l1_bridge.rs:2466`)
+### `mastercoin-shielded` — `BtcMultisigVaultConfig` (`rust/crates/mastercoin-shielded/src/l1_bridge.rs:2514`)
 
 Canonical BIP-67 `m-of-n` (`2 <= m <= n <= 15`) P2WSH multisig vault holding native Bitcoin (`BTC_ASSET_ID = 0`) L2 reserves on L1.
 
 | Field | Type | Default | Lifecycle Scope | Sensitivity | MCP Redaction Guard | Description | Source |
 |---|---|---|---|---|---|---|---|
-| `threshold` | `u8` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:2467` |
-| `pubkeys` | `Vec<[u8; 33]>` | — (required) | `static/startup/restart-required` | public | — | Lexicographically sorted (BIP-67), deduplicated 33-byte compressed SEC1 pubkeys. | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:2469` |
-| `network` | `Network` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:2470` |
+| `threshold` | `u8` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:2515` |
+| `pubkeys` | `Vec<[u8; 33]>` | — (required) | `static/startup/restart-required` | public | — | Lexicographically sorted (BIP-67), deduplicated 33-byte compressed SEC1 pubkeys. | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:2517` |
+| `network` | `Network` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:2518` |
 
 ### `mastercoin-indexer` — `ServerConfig` (`rust/crates/mastercoin-indexer/src/server.rs:51`)
 
