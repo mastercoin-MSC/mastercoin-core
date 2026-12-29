@@ -1093,17 +1093,120 @@ fn reorg_drop_of_nonowner_must_not_free_consumed_burn() {
         "reorg_drop must not free a burn whose owner still stands"
     );
 
-    // If the burn record itself is reorged away, only the owning VerifiedClean
-    // claim may release the marker.
+    // If the burn record itself is reorged away, the VerifiedClean owner is
+    // reverted, but a surviving expired duplicate still stands on the burn.
     engine.reorg_drop_burns_above(50);
     assert!(
-        engine.consumed_burn(&burn).is_none(),
-        "owner VerifiedClean release after its burn disappears"
+        engine.consumed_burn(&burn).is_some(),
+        "reorg_drop must not free a burn while a surviving consuming claim stands"
     );
     assert!(!matches!(
         engine.claim(owner).unwrap().state,
         ClaimState::VerifiedClean { .. }
     ));
+    assert!(matches!(
+        engine.claim(later).unwrap().state,
+        ClaimState::WindowExpiredUnchallenged
+    ));
+}
+
+#[test]
+fn owner_rollback_must_not_free_burn_while_expired_duplicate_survives() {
+    let mut engine = engine();
+    let instance = BridgeInstanceId([0xA1; 32]);
+    let burn = [0xC3; 32];
+    record_burn(&mut engine, burn);
+    let bundle = honest_bundle(instance, burn);
+    let claim = claim_payload(instance, burn, bundle.compute_assert_root());
+
+    let owner = ClaimId([0x11; 32]);
+    assert!(matches!(
+        drive_verify(&mut engine, owner, &claim, &bundle),
+        ClaimVerdict::Clean { .. }
+    ));
+    assert_eq!(engine.consumed_burn(&burn), Some(owner));
+
+    let duplicate = ClaimId([0x22; 32]);
+    engine
+        .observe_claim(duplicate, &claim.encode().unwrap(), 150, 1_700_010_000)
+        .unwrap();
+    engine.expire_closed_windows(1_700_010_000 + CLEMENTINE_CHALLENGE_WINDOW_SECS + 1);
+    assert!(matches!(
+        engine.claim(duplicate).unwrap().state,
+        ClaimState::WindowExpiredUnchallenged
+    ));
+
+    // Owner confirmed at 200; duplicate at 150. Drop only the owner.
+    engine.rollback_to_height(175);
+    assert!(engine.claim(owner).is_none(), "owner claim must be dropped");
+    assert!(matches!(
+        engine.claim(duplicate).unwrap().state,
+        ClaimState::WindowExpiredUnchallenged
+    ));
+    assert_eq!(
+        engine.consumed_burn(&burn),
+        Some(duplicate),
+        "burn freed although a surviving window-expired claim stands on it"
+    );
+
+    let third = drive_verify(&mut engine, ClaimId([0x33; 32]), &claim, &bundle);
+    assert!(
+        matches!(third, ClaimVerdict::Fraudulent { .. }),
+        "third claim must not clean-verify a burn whose expired duplicate still stands, got {third:?}"
+    );
+}
+
+#[test]
+fn owner_reorg_drop_must_not_free_burn_while_expired_duplicate_survives() {
+    let mut engine = engine();
+    let instance = BridgeInstanceId([0xA1; 32]);
+    let burn = [0xC3; 32];
+    record_burn(&mut engine, burn);
+    let bundle = honest_bundle(instance, burn);
+    let claim = claim_payload(instance, burn, bundle.compute_assert_root());
+
+    let owner = ClaimId([0x44; 32]);
+    assert!(matches!(
+        drive_verify(&mut engine, owner, &claim, &bundle),
+        ClaimVerdict::Clean { .. }
+    ));
+    let duplicate = ClaimId([0x55; 32]);
+    engine
+        .observe_claim(duplicate, &claim.encode().unwrap(), 150, 1_700_010_000)
+        .unwrap();
+    engine.expire_closed_windows(1_700_010_000 + CLEMENTINE_CHALLENGE_WINDOW_SECS + 1);
+
+    engine.reorg_drop_burns_above(50);
+    assert!(!matches!(
+        engine.claim(owner).unwrap().state,
+        ClaimState::VerifiedClean { .. }
+    ));
+    assert_eq!(
+        engine.consumed_burn(&burn),
+        Some(duplicate),
+        "reorg_drop freed the burn while the expired duplicate still stands"
+    );
+}
+
+#[test]
+fn owner_rollback_frees_burn_when_no_consuming_claim_survives() {
+    let mut engine = engine();
+    let instance = BridgeInstanceId([0xA1; 32]);
+    let burn = [0xC3; 32];
+    record_burn(&mut engine, burn);
+    let bundle = honest_bundle(instance, burn);
+    let claim = claim_payload(instance, burn, bundle.compute_assert_root());
+    let owner = ClaimId([0x66; 32]);
+    assert!(matches!(
+        drive_verify(&mut engine, owner, &claim, &bundle),
+        ClaimVerdict::Clean { .. }
+    ));
+    engine.rollback_to_height(150);
+    assert!(engine.claim(owner).is_none());
+    assert!(
+        engine.consumed_burn(&burn).is_none(),
+        "burn may be freed only when no consuming claim survives"
+    );
 }
 
 #[test]

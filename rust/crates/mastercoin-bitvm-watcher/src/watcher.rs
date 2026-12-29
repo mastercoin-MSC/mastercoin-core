@@ -171,16 +171,54 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
         )
     }
 
-    /// Release a consumed-burn marker only when `claim_id` is the recorded owner.
-    fn release_consumed_burn_if_owner(&mut self, burn_txid: [u8; 32], claim_id: ClaimId) {
-        if self
-            .consumed_burns
-            .get(&burn_txid)
-            .map(|rec| rec.claim_id == claim_id)
-            .unwrap_or(false)
-        {
+    /// A burn may be freed only when no surviving claim still stands on it in a
+    /// consuming state. If the recorded owner is dropped or reverted, transfer
+    /// the marker to a surviving consumer. A non-owner cannot free the burn.
+    fn surviving_consumer(
+        &self,
+        burn_txid: [u8; 32],
+        except: Option<ClaimId>,
+    ) -> Option<(ClaimId, u64)> {
+        self.claims.iter().find_map(|(id, claim)| {
+            if except == Some(*id) {
+                return None;
+            }
+            if claim.parsed.asserted_burn_txid == burn_txid
+                && Self::claim_consumes_burn(&claim.state)
+            {
+                Some((*id, claim.parsed.confirmed_height))
+            } else {
+                None
+            }
+        })
+    }
+
+    fn release_or_transfer_consumed_burn(&mut self, burn_txid: [u8; 32], claim_id: ClaimId) {
+        let Some(rec) = self.consumed_burns.get(&burn_txid).copied() else {
+            return;
+        };
+        if rec.claim_id != claim_id {
+            return;
+        }
+        if let Some((survivor, height)) = self.surviving_consumer(burn_txid, Some(claim_id)) {
+            self.consumed_burns.insert(
+                burn_txid,
+                ConsumedBurn {
+                    claim_id: survivor,
+                    confirmed_height: height,
+                },
+            );
+        } else {
             self.consumed_burns.remove(&burn_txid);
         }
+    }
+
+    fn standing_consumed_burns(&self) -> BTreeSet<[u8; 32]> {
+        self.consumed_burns
+            .keys()
+            .copied()
+            .filter(|burn| self.surviving_consumer(*burn, None).is_some())
+            .collect()
     }
 
     fn peg_out_slice(&self) -> Vec<PegOutRecord> {
@@ -267,7 +305,7 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
                 self.scheduler.remove_claim(id);
                 self.exit_mgr.mark_tail_claim_resolved(id);
                 if Self::claim_consumes_burn(&claim.state) {
-                    self.release_consumed_burn_if_owner(claim.parsed.asserted_burn_txid, id);
+                    self.release_or_transfer_consumed_burn(claim.parsed.asserted_burn_txid, id);
                 }
                 if matches!(claim.state, ClaimState::VerifiedClean { .. }) {
                     self.verified_clean_count = self.verified_clean_count.saturating_sub(1);
@@ -278,10 +316,25 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
             }
         }
         self.peg_outs.retain(|_, p| p.l1_height <= new_tip);
-        // Keep a consumed marker when the owning claim survives, or when
-        // the claim map has no owner (snapshot loaded by the caller) and the
-        // recorded height still sits at or below the new tip.
-        self.consumed_burns.retain(|_, rec| {
+        // Keep a marker while any surviving consuming claim stands on the burn.
+        // A snapshot-restored marker with no claim map entry stays only while
+        // its recorded height is at or below the new tip.
+        let standing = self.standing_consumed_burns();
+        for burn in &standing {
+            if let Some((survivor, height)) = self.surviving_consumer(*burn, None) {
+                self.consumed_burns.insert(
+                    *burn,
+                    ConsumedBurn {
+                        claim_id: survivor,
+                        confirmed_height: height,
+                    },
+                );
+            }
+        }
+        self.consumed_burns.retain(|burn, rec| {
+            if standing.contains(burn) {
+                return true;
+            }
             if rec.confirmed_height > new_tip {
                 return false;
             }
@@ -319,7 +372,7 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
                     c.pinned_bundle,
                 )
             };
-            self.release_consumed_burn_if_owner(burn, id);
+            self.release_or_transfer_consumed_burn(burn, id);
             self.verified_clean_count = self.verified_clean_count.saturating_sub(1);
             if let Some(c) = self.claims.get_mut(&id) {
                 c.state = match pinned {
@@ -335,9 +388,24 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
                     .track_claim(id, confirmed_ts, self.adapter.challenge_window_secs());
         }
         // `new_tip` here is a burn-height cutoff, not a claim-height cutoff.
-        // Keep a marker when its burn record survives, when the owning claim
-        // still stands, or when a caller restored the marker from a snapshot.
+        // Keep a marker while any surviving consuming claim stands on the burn,
+        // even if the burn record itself was reorged away.
+        let standing = self.standing_consumed_burns();
+        for burn in &standing {
+            if let Some((survivor, height)) = self.surviving_consumer(*burn, None) {
+                self.consumed_burns.insert(
+                    *burn,
+                    ConsumedBurn {
+                        claim_id: survivor,
+                        confirmed_height: height,
+                    },
+                );
+            }
+        }
         self.consumed_burns.retain(|burn, rec| {
+            if standing.contains(burn) {
+                return true;
+            }
             if surviving_burns.contains(burn) {
                 return true;
             }
