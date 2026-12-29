@@ -15,6 +15,8 @@ enum MPRPCErrorCode
     //ClassAgnosticWalletTXBuilder(
     MP_INPUTS_INVALID =             -212,
     MP_ENCODING_ERROR =             -250,
+    MP_ERR_CLASS_C_UNAVAILABLE =    -251,
+    MP_ERR_FUNDED_REQUIRES_CLASS_C = -252,
     MP_REDEMP_ILLEGAL =             -233,
     MP_REDEMP_BAD_KEYID =           -220,
     MP_REDEMP_FETCH_ERR_PUBKEY =    -221,
@@ -85,6 +87,13 @@ inline std::string error_str(int ec) {
           ec_str = "Address type is not yet supported by the Omni Layer on this network. "
                    "Native SegWit (bc1q...) and Taproot (bc1p...) addresses cannot send or receive Omni tokens "
                    "until they are activated. Use a legacy (1...) or P2SH (3...) address instead";
+          break;
+      case MP_ERR_CLASS_C_UNAVAILABLE:
+          ec_str = "Class C (OP_RETURN) encoding is required by -omniencoding=classc, but the payload "
+                   "exceeds -datacarriersize or OP_RETURN is unavailable (check -datacarrier)";
+          break;
+      case MP_ERR_FUNDED_REQUIRES_CLASS_C:
+          ec_str = "Funded sends only support Class C encoding and cannot be created with -omniencoding=classb";
           break;
 
       case PKT_ERROR -1:

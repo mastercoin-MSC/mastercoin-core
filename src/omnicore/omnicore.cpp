@@ -83,6 +83,9 @@ using namespace mastercore;
 
 bool fAddressIndex = false;
 
+//! Encoding policy used when creating Omni transactions (-omniencoding)
+OmniEncodingPolicy gOmniEncodingPolicy = OMNI_ENCODE_AUTO;
+
 //! Global lock for state objects
 RecursiveMutex cs_tally;
 
@@ -1495,6 +1498,15 @@ int mastercore_init(node::NodeContext& node)
         autoCommit = false;
     }
 
+    // Wallet encoding policy for creating transactions. Parsing is unchanged.
+    const std::string strOmniEncoding = gArgs.GetArg("-omniencoding", "auto");
+    if (!ParseOmniEncodingPolicy(strOmniEncoding, gOmniEncodingPolicy)) {
+        const std::string msg = strprintf("Invalid -omniencoding=%s. Valid values: classc, auto, classb", strOmniEncoding);
+        PrintToLog("%s\n", msg);
+        InitError(Untranslated(msg));
+        return 1;
+    }
+
     bool startClean = false;
     bool fWipe = node::fReindex;
     const auto& data_dir = gArgs.GetDataDirNet();
@@ -1811,6 +1823,44 @@ bool mastercore::UseEncodingClassC(size_t nDataSize)
         fDataEnabled = false;
     }
     return nTotalSize <= nMaxDatacarrierBytes && fDataEnabled;
+}
+
+bool mastercore::ParseOmniEncodingPolicy(const std::string& strPolicy, OmniEncodingPolicy& policy)
+{
+    if (strPolicy == "auto") {
+        policy = OMNI_ENCODE_AUTO;
+        return true;
+    }
+    if (strPolicy == "classc") {
+        policy = OMNI_ENCODE_CLASS_C;
+        return true;
+    }
+    if (strPolicy == "classb") {
+        policy = OMNI_ENCODE_CLASS_B;
+        return true;
+    }
+    return false;
+}
+
+OmniEncodingPolicy mastercore::GetOmniEncodingPolicy()
+{
+    return gOmniEncodingPolicy;
+}
+
+int mastercore::SelectTransactionEncodingClass(size_t nDataSize)
+{
+    const bool fClassCPossible = UseEncodingClassC(nDataSize);
+
+    switch (GetOmniEncodingPolicy()) {
+        case OMNI_ENCODE_CLASS_B:
+            return OMNI_CLASS_B;
+        case OMNI_ENCODE_CLASS_C:
+            return fClassCPossible ? OMNI_CLASS_C : -1;
+        case OMNI_ENCODE_AUTO:
+        default:
+            // Before Class C activation, or with -datacarrier=0, fall back to Class B
+            return fClassCPossible ? OMNI_CLASS_C : OMNI_CLASS_B;
+    }
 }
 
 /**

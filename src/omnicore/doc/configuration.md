@@ -62,10 +62,13 @@ Omni log lines are written to `omnicore.log` (or `-omnilogfile`). With `-printto
 | Name                         | Type         | Default        | Description                                                                     |
 |------------------------------|--------------|----------------|---------------------------------------------------------------------------------|
 | `autocommit`                 | boolean      | `1`            | enable or disable broadcasting of transactions, when creating transactions      |
+| `omniencoding`               | string       | `auto`         | encoding used when creating Omni transactions: `classc`, `auto`, or `classb`    |
 | `datacarrier`                | boolean      | `1`            | if disabled, payloads are embedded multisig, and not in `OP_RETURN` scripts     |
 | `datacarriersize`            | number       | `80`           | the maximum size in byte of payloads embedded in `OP_RETURN` scripts            |
 
 **Note:** the options `-datacarrier` and `datacarriersize` affect the global relay policies of transactions with `OP_RETURN` scripts.
+
+`-omniencoding` affects transaction creation only. `classc` uses `OP_RETURN` and fails if the payload exceeds `-datacarriersize`. `auto` uses Class C when it fits and otherwise falls back to Class B. `classb` always uses bare multisig and does not change `-datacarrier`. Funded sends (`omni_funded_send`, `omni_funded_sendall`) only support Class C and fail under `classb`. Parsing and consensus are unchanged.
 
 #### RPC server options:
 
