@@ -108,11 +108,29 @@ fn adversarial_signed_tx(nonce: u32) -> (String, String) {
     (mastercoin_wire::hex::encode(&raw), tx.txid_hex())
 }
 
-fn adversarial_flush_rpc(req: &str) -> String {
+fn adversarial_flush_rpc(req: &str, omni_amount: &Mutex<String>) -> String {
+    if req.contains("omni_getbalance") {
+        return r#"{"result":{"balance":"1000.00000000","reserved":"0.00000000","frozen":"0.00000000"},"error":null}"#.to_string();
+    }
+    if req.contains("omni_gettransaction") {
+        return format!(
+            r#"{{"result":{{"sendingaddress":"tb1qpeg","referenceaddress":"tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx","propertyid":1,"amount":"{}","valid":true,"confirmations":1}},"error":null}}"#,
+            omni_amount.lock().unwrap()
+        );
+    }
     if req.contains("listunspent") {
         return r#"{"result":[{"txid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","vout":0,"scriptPubKey":"0014aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","amount":1.00000000}],"error":null}"#.to_string();
     }
     if req.contains("omni_createpayload_simplesend") {
+        if let Some(params) = req.find("\"params\"") {
+            let after = &req[params + 8..];
+            if let Some(q1) = after.find('"') {
+                let inner = &after[q1 + 1..];
+                if let Some(q2) = inner.find('"') {
+                    *omni_amount.lock().unwrap() = inner[..q2].to_string();
+                }
+            }
+        }
         return r#"{"result":"00000000000000010000000000000001","error":null}"#.to_string();
     }
     if req.contains("createrawtransaction") || req.contains("omni_createrawtx_") {
@@ -128,7 +146,7 @@ fn adversarial_flush_rpc(req: &str) -> String {
         return format!(r#"{{"result":"{txid}","error":null}}"#);
     }
     if req.contains("gettransaction") {
-        return r#"{"result":null,"error":{"code":-5,"message":"Invalid or non-wallet transaction id"}}"#
+        return r#"{"result":{"confirmations":1,"abandoned":false,"walletconflicts":[]},"error":null}"#
             .to_string();
     }
     r#"{"result":null,"error":null}"#.to_string()
@@ -151,6 +169,8 @@ fn test_canonical_denomination_split_and_delayed_shuffled_pegouts() {
     listener.set_nonblocking(true).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = stop.clone();
+    let omni_amount = Arc::new(Mutex::new("10.00000000".to_string()));
+    let omni_amount_bg = omni_amount.clone();
 
     let h = thread::spawn(move || {
         while !stop_bg.load(Ordering::Relaxed) {
@@ -164,7 +184,7 @@ fn test_canonical_denomination_split_and_delayed_shuffled_pegouts() {
                         .unwrap()
                         .push(String::from_utf8_lossy(&buf[..n]).to_string());
                     let req = String::from_utf8_lossy(&buf[..n]);
-                    let body = adversarial_flush_rpc(&req);
+                    let body = adversarial_flush_rpc(&req, &omni_amount_bg);
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()

@@ -257,7 +257,13 @@ fn test_l1_bridge_watcher_pegin_reorg_and_freeze_safe_pegout() {
                             r#"{"result":[],"error":null,"id":"mc-bridge"}"#.to_string()
                         }
                     } else if req.contains(r#""omni_gettransaction""#) {
-                        r#"{"result":{"txid":"tx_pegin_alice","sendingaddress":"tb1qalice","referenceaddress":"tb1qpeg2of3","propertyid":1,"amount":"25.00000000","valid":true,"confirmations":2,"block":100},"error":null,"id":"mc-bridge"}"#.to_string()
+                        if req.contains("tx_pegin_alice") {
+                            r#"{"result":{"txid":"tx_pegin_alice","sendingaddress":"tb1qalice","referenceaddress":"tb1qpeg2of3","propertyid":1,"amount":"25.00000000","valid":true,"confirmations":2,"block":100},"error":null,"id":"mc-bridge"}"#.to_string()
+                        } else {
+                            r#"{"result":{"sendingaddress":"tb1qpeg2of3","referenceaddress":"tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx","propertyid":1,"amount":"10.00000000","valid":true,"confirmations":1},"error":null}"#.to_string()
+                        }
+                    } else if req.contains("omni_getbalance") {
+                        r#"{"result":{"balance":"1000.00000000","reserved":"0.00000000","frozen":"0.00000000"},"error":null}"#.to_string()
                     } else if req.contains("listunspent") {
                         r#"{"result":[{"txid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","vout":0,"scriptPubKey":"0014aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","amount":1.00000000}],"error":null}"#.to_string()
                     } else if req.contains("omni_createpayload_simplesend") {
@@ -273,7 +279,7 @@ fn test_l1_bridge_watcher_pegin_reorg_and_freeze_safe_pegout() {
                         let (_, txid) = privacy_signed_tx();
                         format!(r#"{{"result":"{txid}","error":null}}"#)
                     } else if req.contains("gettransaction") {
-                        r#"{"result":null,"error":{"code":-5,"message":"Invalid or non-wallet transaction id"}}"#.to_string()
+                        r#"{"result":{"confirmations":1,"abandoned":false,"walletconflicts":[]},"error":null}"#.to_string()
                     } else {
                         r#"{"result":null,"error":{"code":-1,"message":"unknown"},"id":"mc-bridge"}"#
                             .to_string()

@@ -182,7 +182,7 @@ fn qsb_sbtc_l1_pegin_private_mscs1_transfer_and_native_btc_pegout_e2e() {
                         let (_, txid) = native_signed_tx();
                         format!(r#"{{"result":"{txid}","error":null}}"#)
                     } else if req.contains("gettransaction") {
-                        r#"{"result":null,"error":{"code":-5,"message":"Invalid or non-wallet transaction id"}}"#.to_string()
+                        r#"{"result":{"confirmations":1,"abandoned":false,"walletconflicts":[]},"error":null}"#.to_string()
                     } else {
                         r#"{"result":[],"error":null}"#.to_string()
                     };

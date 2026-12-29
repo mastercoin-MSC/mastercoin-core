@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -36,6 +36,8 @@ fn spawn_ok_rpc() -> (
     let addr = listener.local_addr().unwrap().to_string();
     let sends = Arc::new(AtomicUsize::new(0));
     let sends_c = sends.clone();
+    let amount = Arc::new(Mutex::new("10.00000000".to_string()));
+    let amount_c = amount.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_c = stop.clone();
     let handle = thread::spawn(move || {
@@ -48,7 +50,7 @@ fn spawn_ok_rpc() -> (
                     let mut buf = [0u8; 8192];
                     let n = s.read(&mut buf).unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]);
-                    let body = mock_flush_rpc(&req, &sends_c);
+                    let body = mock_flush_rpc(&req, &sends_c, &amount_c);
                     let http = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         body.len(),
@@ -82,7 +84,7 @@ fn mock_signed_tx(nonce: u32) -> (String, String) {
     (mastercoin_wire::hex::encode(&raw), tx.txid_hex())
 }
 
-fn mock_flush_rpc(req: &str, sends: &AtomicUsize) -> String {
+fn mock_flush_rpc(req: &str, sends: &AtomicUsize, amount: &Mutex<String>) -> String {
     if req.contains("walletcreatefundedpsbt") || req.contains("walletprocesspsbt") {
         return r#"{"result":{"psbt":"cHNidP8BAA==","complete":true},"error":null}"#.to_string();
     }
@@ -91,10 +93,29 @@ fn mock_flush_rpc(req: &str, sends: &AtomicUsize) -> String {
         let (hex, _) = mock_signed_tx(n);
         return format!(r#"{{"result":{{"hex":"{hex}","complete":true}},"error":null}}"#);
     }
+    if req.contains("omni_getbalance") {
+        return r#"{"result":{"balance":"1000.00000000","reserved":"0.00000000","frozen":"0.00000000"},"error":null}"#.to_string();
+    }
+    if req.contains("omni_gettransaction") {
+        return format!(
+            r#"{{"result":{{"sendingaddress":"tb1qpeg","referenceaddress":"{}","propertyid":1,"amount":"{}","valid":true,"confirmations":1}},"error":null}}"#,
+            EXIT,
+            amount.lock().unwrap()
+        );
+    }
     if req.contains("listunspent") {
         return r#"{"result":[{"txid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","vout":0,"scriptPubKey":"0014aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","amount":1.00000000}],"error":null}"#.to_string();
     }
     if req.contains("omni_createpayload_simplesend") {
+        if let Some(params) = req.find("\"params\"") {
+            let after = &req[params + 8..];
+            if let Some(q1) = after.find('"') {
+                let inner = &after[q1 + 1..];
+                if let Some(q2) = inner.find('"') {
+                    *amount.lock().unwrap() = inner[..q2].to_string();
+                }
+            }
+        }
         return r#"{"result":"00000000000000010000000000000001","error":null}"#.to_string();
     }
     if req.contains("createrawtransaction") || req.contains("omni_createrawtx_") {
@@ -107,7 +128,7 @@ fn mock_flush_rpc(req: &str, sends: &AtomicUsize) -> String {
         return format!(r#"{{"result":"{txid}","error":null}}"#);
     }
     if req.contains("gettransaction") {
-        return r#"{"result":null,"error":{"code":-5,"message":"Invalid or non-wallet transaction id"}}"#
+        return r#"{"result":{"confirmations":1,"abandoned":false,"walletconflicts":[]},"error":null}"#
             .to_string();
     }
     r#"{"result":null,"error":null}"#.to_string()

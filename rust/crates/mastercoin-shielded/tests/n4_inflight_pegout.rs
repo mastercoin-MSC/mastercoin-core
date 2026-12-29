@@ -60,9 +60,25 @@ struct RpcState {
     sends: AtomicUsize,
     known: Mutex<BTreeSet<String>>,
     last_hex: Mutex<String>,
+    last_omni_amount: Mutex<String>,
     timeout_after_accept: bool,
     hide_from_recent_history: bool,
     seed_old_same_amount_send: bool,
+    conflicted: bool,
+    omni_invalid: bool,
+    omni_lookup_error: bool,
+    omni_balance_short: bool,
+}
+
+fn extract_quoted_amount(req: &str) -> Option<String> {
+    let idx = req.find("omni_createpayload_simplesend")?;
+    let rest = &req[idx..];
+    let params = rest.find("\"params\"")?;
+    let after = &rest[params + 8..];
+    let q1 = after.find('"')?;
+    let inner = &after[q1 + 1..];
+    let q2 = inner.find('"')?;
+    Some(inner[..q2].to_string())
 }
 
 fn extract_raw_hex(req: &str) -> Option<String> {
@@ -120,10 +136,29 @@ fn rpc_body(req: &str, state: &RpcState) -> String {
         *state.last_hex.lock().unwrap() = hex.clone();
         return format!(r#"{{"result":{{"hex":"{hex}","complete":true}},"error":null}}"#);
     }
+    if req.contains("omni_getbalance") {
+        if state.omni_balance_short {
+            return r#"{"result":{"balance":"0.00000000","reserved":"0.00000000","frozen":"0.00000000"},"error":null}"#.to_string();
+        }
+        return r#"{"result":{"balance":"1000.00000000","reserved":"0.00000000","frozen":"0.00000000"},"error":null}"#.to_string();
+    }
+    if req.contains("omni_gettransaction") {
+        if state.omni_lookup_error {
+            return r#"{"result":null,"error":{"code":-18,"message":"No wallet is loaded"}}"#.to_string();
+        }
+        let valid = if state.omni_invalid { "false" } else { "true" };
+        let amount = state.last_omni_amount.lock().unwrap().clone();
+        return format!(
+            r#"{{"result":{{"txid":"00","sendingaddress":"tb1qpeg","referenceaddress":"{EXIT}","propertyid":1,"amount":"{amount}","valid":{valid},"confirmations":1}},"error":null}}"#
+        );
+    }
     if req.contains("listunspent") {
         return r#"{"result":[{"txid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","vout":0,"scriptPubKey":"0014aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","amount":1.00000000}],"error":null}"#.to_string();
     }
     if req.contains("omni_createpayload_simplesend") {
+        if let Some(amount) = extract_quoted_amount(req) {
+            *state.last_omni_amount.lock().unwrap() = amount;
+        }
         return r#"{"result":"00000000000000010000000000000001","error":null}"#.to_string();
     }
     if req.contains("createrawtransaction") || req.contains("omni_createrawtx_") {
@@ -152,7 +187,14 @@ fn rpc_body(req: &str, state: &RpcState) -> String {
         let known = state.known.lock().unwrap();
         if known.iter().any(|txid| req.contains(txid)) {
             let txid = known.iter().find(|txid| req.contains(*txid)).unwrap();
-            return format!(r#"{{"result":{{"txid":"{txid}"}},"error":null}}"#);
+            if state.conflicted {
+                return format!(
+                    r#"{{"result":{{"txid":"{txid}","confirmations":-1,"abandoned":false,"walletconflicts":["dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"]}},"error":null}}"#
+                );
+            }
+            return format!(
+                r#"{{"result":{{"txid":"{txid}","confirmations":1,"abandoned":false,"walletconflicts":[]}},"error":null}}"#
+            );
         }
         return r#"{"result":null,"error":{"code":-5,"message":"Invalid or non-wallet transaction id"}}"#
             .to_string();
@@ -193,9 +235,14 @@ fn base_state() -> RpcState {
         sends: AtomicUsize::new(0),
         known: Mutex::new(BTreeSet::new()),
         last_hex: Mutex::new(String::new()),
+        last_omni_amount: Mutex::new("10.00000000".to_string()),
         timeout_after_accept: false,
         hide_from_recent_history: false,
         seed_old_same_amount_send: false,
+        conflicted: false,
+        omni_invalid: false,
+        omni_lookup_error: false,
+        omni_balance_short: false,
     }
 }
 
@@ -375,6 +422,78 @@ fn n4_older_same_amount_send_does_not_drop_a_new_exit() {
     );
     assert!(w2.in_flight_pegout.is_none());
     assert!(w2.pending_pegouts.is_empty());
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn n4_conflicted_wallet_payout_keeps_journal_and_halts() {
+    let dir = unique_dir("conflict");
+    let path = dir.join("bridge-state.json");
+    let mut cfg = base_state();
+    cfg.conflicted = true;
+    let state = Arc::new(cfg);
+    let (rpc, stop, handle) = spawn_rpc(state.clone());
+
+    let (raw, txid) = signed_tx(5);
+    state.known.lock().unwrap().insert(txid.clone());
+    let mut w = watcher(&rpc, &path, &[0, 1]);
+    w.queue_pegout(pending(0, 2_000)).unwrap();
+    let queued = w.pending_pegouts[0].clone();
+    w.pending_pegouts.clear();
+    w.in_flight_pegout = Some(InFlightPegout {
+        pegout: queued,
+        txid,
+        raw_tx_hex: raw,
+    });
+    w.save_state().unwrap();
+    drop(w);
+
+    let mut w2 = watcher(&rpc, &path, &[0, 1]);
+    let err = w2
+        .flush_pegouts_for_epoch(0)
+        .expect_err("conflicted payout must halt");
+    assert!(
+        err.contains("conflicted") || err.contains("operator review"),
+        "got: {err}"
+    );
+    assert!(
+        w2.in_flight_pegout.is_some(),
+        "conflicted payout must keep the journal"
+    );
+    assert_eq!(state.sends.load(Ordering::SeqCst), 0);
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn n4_omni_invalid_payout_is_not_settled() {
+    let dir = unique_dir("omni-invalid");
+    let path = dir.join("bridge-state.json");
+    let mut cfg = base_state();
+    cfg.omni_invalid = true;
+    let state = Arc::new(cfg);
+    let (rpc, stop, handle) = spawn_rpc(state.clone());
+
+    let mut w = watcher(&rpc, &path, &[0, 1]);
+    w.queue_pegout(pending(1, 10_0000_0000)).unwrap();
+    let err = w
+        .flush_pegouts_for_epoch(0)
+        .expect_err("Omni-invalid payout must not settle");
+    assert!(
+        err.contains("not proven valid") || err.contains("Omni payout"),
+        "got: {err}"
+    );
+    assert_eq!(state.sends.load(Ordering::SeqCst), 1);
+    assert!(
+        w.in_flight_pegout.is_some(),
+        "Omni-invalid payout must keep the journal"
+    );
+    assert_eq!(w.pending_pegouts.len(), 0);
 
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();

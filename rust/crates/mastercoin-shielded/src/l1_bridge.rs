@@ -184,8 +184,15 @@ impl OmniRpcClient {
         let reference_address = extract_json_str(&resp, "referenceaddress").unwrap_or_default();
         let property_id = extract_json_u64(&resp, "propertyid").unwrap_or(0) as u32;
         let amount_atomic = extract_decimal_8_atomic(&resp, "amount").unwrap_or(0);
-        let valid = resp.contains(r#""valid":true"#) || resp.contains(r#""valid": true"#);
-        let confirmations = extract_json_u64(&resp, "confirmations").unwrap_or(0);
+        let valid = if resp.contains(r#""valid":true"#) || resp.contains(r#""valid": true"#) {
+            true
+        } else if resp.contains(r#""valid":false"#) || resp.contains(r#""valid": false"#) {
+            false
+        } else {
+            return Err(format!("omni_gettransaction missing valid flag: {resp}"));
+        };
+        let confirmations = extract_json_u64(&resp, "confirmations")
+            .ok_or_else(|| format!("omni_gettransaction missing confirmations: {resp}"))?;
         let block_height = extract_json_u64(&resp, "block").unwrap_or(0);
         Ok(OmniSimpleSendTx {
             txid: txid.to_string(),
@@ -218,13 +225,21 @@ impl OmniRpcClient {
     }
 
     /// Broadcast a native Bitcoin / Signet sBTC (`BTC_ASSET_ID = 0`) peg-out via `sendtoaddress`.
-    /// Return true when the wallet already knows `txid` (`gettransaction`).
-    pub fn wallet_knows_txid(&self, txid: &str) -> Result<bool, String> {
+    /// Classify a wallet `gettransaction` lookup for a bound payout txid.
+    ///
+    /// `Ok(None)` means the wallet does not know the txid. `Ok(Some(()))` means
+    /// the payout is live (`confirmations >= 0`, not abandoned, no wallet
+    /// conflicts). Conflicted, abandoned, or malformed responses are errors so
+    /// the caller keeps the journal.
+    pub fn wallet_payout_is_live(&self, txid: &str) -> Result<bool, String> {
         if txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("invalid txid for gettransaction".to_string());
         }
         match self.call_raw("gettransaction", &format!(r#"["{txid}"]"#)) {
-            Ok(_) => Ok(true),
+            Ok(resp) => {
+                prove_wallet_tx_live(&resp)?;
+                Ok(true)
+            }
             Err(e) => {
                 let lower = e.to_ascii_lowercase();
                 if lower.contains("invalid or non-wallet transaction id")
@@ -236,6 +251,57 @@ impl OmniRpcClient {
                 }
             }
         }
+    }
+
+    /// Available Omni balance for `address` and `property_id`, in atomic units.
+    pub fn omni_available_balance(&self, address: &str, property_id: u32) -> Result<u64, String> {
+        validate_safe_rpc_str(address, "address")?;
+        if property_id == 0 {
+            return Err("omni_getbalance property_id must be non-zero".to_string());
+        }
+        let resp = self.call_raw(
+            "omni_getbalance",
+            &format!(r#"["{address}",{property_id}]"#),
+        )?;
+        extract_decimal_8_atomic(&resp, "balance")
+            .ok_or_else(|| format!("malformed omni_getbalance response: {resp}"))
+    }
+
+    /// Require that `txid` is a confirmed, valid Omni SimpleSend matching the exit.
+    /// Any RPC error, including a wallet-disabled node, fails closed.
+    pub fn require_valid_omni_payout(
+        &self,
+        txid: &str,
+        from_address: &str,
+        to_address: &str,
+        property_id: u32,
+        amount_atomic: u64,
+    ) -> Result<(), String> {
+        if txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalid txid for omni_gettransaction".to_string());
+        }
+        let tx = self.omni_get_transaction(txid).map_err(|e| {
+            format!("omni_gettransaction failed closed for {txid}: {e}")
+        })?;
+        if !tx.valid || tx.confirmations == 0 {
+            return Err(format!(
+                "Omni payout {txid} is not proven valid (valid={}, confirmations={})",
+                tx.valid, tx.confirmations
+            ));
+        }
+        if tx.property_id != property_id || tx.amount_atomic != amount_atomic {
+            return Err(format!(
+                "Omni payout {txid} does not match property {property_id} amount {amount_atomic}"
+            ));
+        }
+        if !addresses_equivalent(&tx.sending_address, from_address)
+            || !addresses_equivalent(&tx.reference_address, to_address)
+        {
+            return Err(format!(
+                "Omni payout {txid} addresses do not match the journaled exit"
+            ));
+        }
+        Ok(())
     }
 
     /// Build and wallet-sign a native BTC peg-out without broadcasting it.
@@ -488,6 +554,63 @@ fn validate_rpc_blob(val: &str, name: &str) -> Result<(), String> {
         return Err(format!("invalid characters in {name}"));
     }
     Ok(())
+}
+
+fn prove_wallet_tx_live(resp: &str) -> Result<(), String> {
+    let confirmations = extract_json_i64(resp, "confirmations").ok_or_else(|| {
+        "gettransaction response missing confirmations; operator review required".to_string()
+    })?;
+    if confirmations < 0 {
+        return Err(format!(
+            "wallet payout is conflicted (confirmations {confirmations}); operator review required"
+        ));
+    }
+    if json_bool_true(resp, "abandoned") {
+        return Err("wallet payout is abandoned; operator review required".to_string());
+    }
+    if wallet_conflicts_present(resp) {
+        return Err("wallet payout has walletconflicts; operator review required".to_string());
+    }
+    Ok(())
+}
+
+fn wallet_conflicts_present(resp: &str) -> bool {
+    let Some(idx) = resp.find("\"walletconflicts\"") else {
+        return false;
+    };
+    let rest = resp[idx + "\"walletconflicts\"".len()..].trim_start();
+    let Some(after) = rest.strip_prefix(':') else {
+        return true;
+    };
+    let after = after.trim_start();
+    if after.starts_with("[]") {
+        return false;
+    }
+    true
+}
+
+fn extract_json_i64(json: &str, key: &str) -> Option<i64> {
+    let needle = format!(r#""{key}""#);
+    let idx = json.find(&needle)?;
+    let rest = &json[idx + needle.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    let mut end = 0usize;
+    for (i, ch) in after.char_indices() {
+        if i == 0 && ch == '-' {
+            end = 1;
+            continue;
+        }
+        if ch.is_ascii_digit() {
+            end = i + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if end == 0 || (end == 1 && after.starts_with('-')) {
+        return None;
+    }
+    after[..end].parse().ok()
 }
 
 fn json_bool_true(json: &str, key: &str) -> bool {
@@ -1507,6 +1630,7 @@ impl L1BridgeWatcher {
             self.timing.tick_ms,
         );
         let mut sent = Vec::with_capacity(mature.len());
+        let mut reserved_omni: BTreeMap<u32, u64> = BTreeMap::new();
         let mut queue: std::collections::VecDeque<PendingPegout> = mature.into();
         let deferred_base_len = self.pending_pegouts.len();
         while let Some(exit) = queue.front().cloned() {
@@ -1531,12 +1655,15 @@ impl L1BridgeWatcher {
                 self.rpc
                     .prepare_signed_btc_wallet_pegout(&exit.exit_address, exit.amount_atomic)
             } else {
-                self.rpc.prepare_signed_omni_pegout(
-                    &self.peg_address,
-                    &exit.exit_address,
-                    exit.asset_id,
-                    exit.amount_atomic,
-                )
+                self.require_omni_peg_balance(exit.asset_id, exit.amount_atomic, &reserved_omni)
+                    .and_then(|_| {
+                        self.rpc.prepare_signed_omni_pegout(
+                            &self.peg_address,
+                            &exit.exit_address,
+                            exit.asset_id,
+                            exit.amount_atomic,
+                        )
+                    })
             };
             let (txid, raw_tx_hex) = match prepared {
                 Ok(prepared) => prepared,
@@ -1568,6 +1695,17 @@ impl L1BridgeWatcher {
             let broadcast_start = Instant::now();
             match self.broadcast_persisted_raw_tx(&txid, &raw_tx_hex) {
                 Ok(()) => {
+                    if let Err(e) = self.prove_in_flight_settled() {
+                        self.pending_pegouts.truncate(deferred_base_len);
+                        self.pending_pegouts.extend(blocked);
+                        self.pending_pegouts.extend(queue.into_iter());
+                        let _ = self.save_state();
+                        return Err(e);
+                    }
+                    if exit.asset_id != BTC_ASSET_ID {
+                        let slot = reserved_omni.entry(exit.asset_id).or_insert(0);
+                        *slot = slot.saturating_add(exit.amount_atomic);
+                    }
                     self.in_flight_pegout = None;
                     self.save_state()?;
                     sent.push(txid);
@@ -1603,13 +1741,24 @@ impl L1BridgeWatcher {
         let Some(flight) = self.in_flight_pegout.clone() else {
             return Ok(());
         };
-        if self.rpc.wallet_knows_txid(&flight.txid)? {
-            self.in_flight_pegout = None;
-            self.save_state()?;
-            return Ok(());
+        match self.rpc.wallet_payout_is_live(&flight.txid) {
+            Ok(true) => {
+                self.prove_in_flight_settled()?;
+                self.in_flight_pegout = None;
+                self.save_state()?;
+                return Ok(());
+            }
+            Ok(false) => {}
+            Err(e) => {
+                return Err(format!(
+                    "in-flight peg-out txid {} outcome is unproven; operator review required: {e}",
+                    flight.txid
+                ));
+            }
         }
         match self.broadcast_persisted_raw_tx(&flight.txid, &flight.raw_tx_hex) {
             Ok(()) => {
+                self.prove_in_flight_settled()?;
                 self.in_flight_pegout = None;
                 self.save_state()?;
                 Ok(())
@@ -1619,6 +1768,60 @@ impl L1BridgeWatcher {
                 flight.txid
             )),
         }
+    }
+
+    fn require_omni_peg_balance(
+        &self,
+        property_id: u32,
+        amount_atomic: u64,
+        reserved_omni: &BTreeMap<u32, u64>,
+    ) -> Result<(), String> {
+        let available = self
+            .rpc
+            .omni_available_balance(&self.peg_address, property_id)?;
+        let reserved = reserved_omni.get(&property_id).copied().unwrap_or(0);
+        let needed = amount_atomic.saturating_add(reserved);
+        if available < needed {
+            return Err(format!(
+                "peg address {} has Omni balance {available} below required {needed} for property {property_id}",
+                self.peg_address
+            ));
+        }
+        Ok(())
+    }
+
+    /// Prove the journaled payout is live and, for Omni, confirmed and valid.
+    /// Does not clear the journal.
+    fn prove_in_flight_settled(&self) -> Result<(), String> {
+        let flight = self
+            .in_flight_pegout
+            .as_ref()
+            .ok_or_else(|| "no in-flight peg-out to prove".to_string())?;
+        match self.rpc.wallet_payout_is_live(&flight.txid) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(format!(
+                    "in-flight peg-out txid {} is not known to the wallet; operator review required",
+                    flight.txid
+                ));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "in-flight peg-out txid {} outcome is unproven; operator review required: {e}",
+                    flight.txid
+                ));
+            }
+        }
+        if flight.pegout.asset_id != BTC_ASSET_ID {
+            self.rpc.require_valid_omni_payout(
+                &flight.txid,
+                &self.peg_address,
+                &flight.pegout.exit_address,
+                flight.pegout.asset_id,
+                flight.pegout.amount_atomic,
+            )?;
+        }
+        Ok(())
     }
 
     fn broadcast_persisted_raw_tx(&self, txid: &str, raw_tx_hex: &str) -> Result<(), String> {
