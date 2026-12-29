@@ -17,9 +17,17 @@ use mastercoin_shielded::bulletproofs::{
     prove_bulletproof_64_with_base, verify_bulletproof_64_with_base, BulletproofRangeProof,
 };
 use mastercoin_shielded::secp256k1::{
-    asset_generator, hash_scalar, hash_to_curve, mul_g_ct, pedersen_commit_asset, point_add_ct,
-    point_sub, random_scalar_from_urandom, scalar_mul_ct, zeroize_u64s, AffinePoint, Scalar,
+    asset_generator, ct_select_scalar, hash_scalar, hash_to_curve, mul_g_ct,
+    pedersen_commit_asset, point_add_ct, point_sub, random_scalar_from_urandom, scalar_mul_ct,
+    zeroize_u64s, AffinePoint, Scalar,
 };
+
+#[inline(always)]
+fn ct_eq_usize(a: usize, b: usize) -> u64 {
+    let d = (a ^ b) as u64;
+    let nz = (d | d.wrapping_neg()) >> 63;
+    core::hint::black_box(1u64 ^ nz)
+}
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::vote::network_tag;
 use mastercoin_wire::Network;
@@ -362,32 +370,49 @@ pub fn prove_zk_msc_badge(
     let r1_start = scalar_mul_ct(alpha1, u_scope);
     let l2_start = mul_g_ct(alpha2);
 
+    // Wave-4 (PRIV-M8): sequential traversal buffers + CT scatter (as in
+    // surjection.rs) so memory-access order no longer starts at secret_index+1.
+    let mut seq_c: Vec<Scalar> = Vec::with_capacity(n);
+    let mut seq_s1: Vec<Scalar> = Vec::with_capacity(n);
+    let mut seq_s2: Vec<Scalar> = Vec::with_capacity(n);
+    seq_c.push(ring_step_challenge(&msg_digest, l1_start, r1_start, l2_start));
+    let mut cur_c = seq_c[0];
+    for step in 1..n {
+        let idx = (secret_index + step) % n;
+        let rs1 = random_scalar_from_urandom();
+        let rs2 = random_scalar_from_urandom();
+        seq_s1.push(rs1);
+        seq_s2.push(rs2);
+        let (pk_i, _) = decoded[idx];
+        let d_i = shifted_d[idx];
+        let l1_i = point_add_ct(mul_g_ct(rs1), scalar_mul_ct(cur_c, pk_i));
+        let r1_i = point_add_ct(scalar_mul_ct(rs1, u_scope), scalar_mul_ct(cur_c, key_image));
+        let l2_i = point_add_ct(mul_g_ct(rs2), scalar_mul_ct(cur_c, d_i));
+        cur_c = ring_step_challenge(&msg_digest, l1_i, r1_i, l2_i);
+        seq_c.push(cur_c);
+    }
+    seq_s1.push(alpha1.sub(cur_c.mul(secret.note_sk)));
+    seq_s2.push(alpha2.sub(cur_c.mul(x2)));
     let mut s1 = vec![Scalar::ZERO; n];
     let mut s2 = vec![Scalar::ZERO; n];
     let mut c = vec![Scalar::ZERO; n];
-
-    let next_after_secret = (secret_index + 1) % n;
-    c[next_after_secret] = ring_step_challenge(&msg_digest, l1_start, r1_start, l2_start);
-
-    for step in 1..n {
-        let idx = (secret_index + step) % n;
-        s1[idx] = random_scalar_from_urandom();
-        s2[idx] = random_scalar_from_urandom();
-
-        let (pk_i, _) = decoded[idx];
-        let d_i = shifted_d[idx];
-        let l1_i = point_add_ct(mul_g_ct(s1[idx]), scalar_mul_ct(c[idx], pk_i));
-        let r1_i = point_add_ct(
-            scalar_mul_ct(s1[idx], u_scope),
-            scalar_mul_ct(c[idx], key_image),
-        );
-        let l2_i = point_add_ct(mul_g_ct(s2[idx]), scalar_mul_ct(c[idx], d_i));
-        c[(idx + 1) % n] = ring_step_challenge(&msg_digest, l1_i, r1_i, l2_i);
+    for i in 0..n {
+        let (mut ca, mut a1, mut a2) = (Scalar::ZERO, Scalar::ZERO, Scalar::ZERO);
+        for t in 0..n {
+            let sel_c = ct_eq_usize(i, (secret_index + 1 + t) % n);
+            ca = ct_select_scalar(sel_c, seq_c[t], ca);
+            let r_target = if t + 1 == n { secret_index } else { (secret_index + 1 + t) % n };
+            let sel_r = ct_eq_usize(i, r_target);
+            a1 = ct_select_scalar(sel_r, seq_s1[t], a1);
+            a2 = ct_select_scalar(sel_r, seq_s2[t], a2);
+        }
+        c[i] = ca;
+        s1[i] = a1;
+        s2[i] = a2;
     }
-
-    // Close loop at secret_index
-    s1[secret_index] = alpha1.sub(c[secret_index].mul(secret.note_sk));
-    s2[secret_index] = alpha2.sub(c[secret_index].mul(x2));
+    for s in seq_c.iter_mut().chain(seq_s1.iter_mut()).chain(seq_s2.iter_mut()) {
+        zeroize_u64s(&mut s.0);
+    }
 
     // Scrub ephemeral secrets immediately
     zeroize_u64s(&mut alpha1.0);

@@ -341,6 +341,10 @@ pub struct DecryptedNote {
 /// Owned note tracked by [`ShieldedWallet`] (includes derived one-time stealth `note_sk`).
 pub struct OwnedNote {
     pub pool_index: usize,
+    /// Real pool epoch when this note was first observed (PRIV-H4). `0` only
+    /// for notes scanned before any `/v2/status` epoch was seen; the exit
+    /// guard fails closed for such notes when `--min-exit-epochs > 0`.
+    pub received_epoch: u64,
     pub subaddress: Option<SubaddressIndex>,
     pub asset_id: u32,
     pub amount: u64,
@@ -521,6 +525,8 @@ pub struct ShieldedWallet {
     /// Fresh-note exit guard: warn/block exits of notes received fewer than
     /// this many pool epochs ago (0 = disabled).
     pub min_exit_epochs: u64,
+    /// Last pool epoch observed from `/v2/status` (PRIV-H4 real-epoch tracking).
+    pub current_pool_epoch: u64,
     pub owned_notes: Vec<OwnedNote>,
     /// Monotonic global note index cursor used for incremental `GET /v2/notes?since=<N>` syncs.
     pub synced_note_count: usize,
@@ -563,6 +569,7 @@ impl ShieldedWallet {
             isolation_token: None,
             max_jitter_ms: 0,
             min_exit_epochs: 0,
+            current_pool_epoch: 0,
             owned_notes: Vec::new(),
             synced_note_count: 0,
             cached_ring_points: Vec::new(),
@@ -667,6 +674,64 @@ impl ShieldedWallet {
     pub fn with_min_exit_epochs(mut self, min_exit_epochs: u64) -> Self {
         self.min_exit_epochs = min_exit_epochs;
         self
+    }
+
+    /// PRIV-H6: per-request-class Tor isolation token. Scan traffic
+    /// (`GET /v2/notes`, `/v2/status`) and submission traffic
+    /// (`POST /v2/transfer`, `/v2/epoch/submit`, `/v2/swap/*`) get distinct
+    /// RFC 1929 passwords, hence distinct Tor circuits, so an exit/pool
+    /// cannot link a wallet's scan and spend on one circuit.
+    pub fn isolation_token_for(&self, class: TorRequestClass) -> Option<String> {
+        self.isolation_token.as_ref().map(|base| {
+            let scoped = format!("{}:{}", base, class.suffix());
+            if scoped.len() > 255 {
+                let mut end = 255;
+                while !scoped.is_char_boundary(end) {
+                    end -= 1;
+                }
+                scoped[..end].to_string()
+            } else {
+                scoped
+            }
+        })
+    }
+
+    pub fn scan_token(&self) -> Option<String> {
+        self.isolation_token_for(TorRequestClass::Scan)
+    }
+
+    pub fn submit_token(&self) -> Option<String> {
+        self.isolation_token_for(TorRequestClass::Submit)
+    }
+
+    /// PRIV-H4: enforce `--min-exit-epochs` against the selected note using
+    /// real pool epochs. Fails closed when epoch tracking is unknown.
+    pub fn enforce_fresh_note_exit_guard(
+        &self,
+        note_pos: usize,
+        current_epoch: u64,
+    ) -> Result<(), String> {
+        if self.min_exit_epochs == 0 {
+            return Ok(());
+        }
+        let note = self
+            .owned_notes
+            .get(note_pos)
+            .ok_or_else(|| "selected note out of range".to_string())?;
+        if note.received_epoch == 0 && current_epoch > 0 {
+            return Err(
+                "fresh-note exit guard: note has unknown received epoch; resync pool before exit"
+                    .to_string(),
+            );
+        }
+        fresh_note_exit_guard(note.received_epoch, current_epoch, self.min_exit_epochs)
+    }
+
+    /// Record a pool epoch observed from `/v2/status` (monotonic).
+    pub fn observe_pool_epoch(&mut self, epoch: u64) {
+        if epoch > self.current_pool_epoch {
+            self.current_pool_epoch = epoch;
+        }
     }
 
     pub fn address(&self) -> HybridShieldedAddress {
@@ -819,6 +884,7 @@ impl ShieldedWallet {
                     ) {
                         self.owned_notes.push(OwnedNote {
                             pool_index: owned_sub.pool_index,
+                            received_epoch: self.current_pool_epoch,
                             subaddress: Some(owned_sub.subaddress),
                             asset_id: owned_sub.asset_id,
                             amount: owned_sub.amount,
@@ -848,6 +914,7 @@ impl ShieldedWallet {
                         let nf = compute_triptych_nullifier(note_sk).to_bytes();
                         self.owned_notes.push(OwnedNote {
                             pool_index: idx,
+                            received_epoch: self.current_pool_epoch,
                             subaddress: None,
                             asset_id: dec.asset_id,
                             amount: dec.amount,
@@ -892,10 +959,11 @@ impl ShieldedWallet {
         } else {
             format!("/v2/notes?since={}", self.synced_note_count)
         };
+        let iso = self.scan_token();
         let body = http_request_via_isolated(
             &self.pool_addr,
             self.socks5_proxy.as_deref(),
-            self.isolation_token.as_deref(),
+            iso.as_deref(),
             "GET",
             &path,
             None,
@@ -1055,10 +1123,11 @@ impl ShieldedWallet {
         // --max-jitter-ms).
         crate::timing::apply_submission_jitter(self.max_jitter_ms);
         // Fetch live pool status & incrementally sync any new notes (optionally via SOCKS5/Tor)
+        let iso = self.scan_token();
         let status_body = http_request_via_isolated(
             &self.pool_addr,
             self.socks5_proxy.as_deref(),
-            self.isolation_token.as_deref(),
+            iso.as_deref(),
             "GET",
             "/v2/status",
             None,
@@ -1074,6 +1143,10 @@ impl ShieldedWallet {
             .ok_or_else(|| "missing decoy_ring_size".to_string())?
             as usize;
         let allowed_assets = extract_json_u32_array(&status_body, "allowed_assets");
+        if let Some(epoch) = extract_json_u64(&status_body, "epoch") {
+            self.observe_pool_epoch(epoch);
+        }
+        let current_epoch = self.current_pool_epoch;
 
         self.sync_from_pool()?;
 
@@ -1092,6 +1165,8 @@ impl ShieldedWallet {
             .iter()
             .position(|n| !n.spent && n.asset_id == asset_id && n.amount >= amount)
             .ok_or_else(|| format!("insufficient unspent balance for asset {asset_id}"))?;
+        // PRIV-H4: block fresh-note exits on the actual transfer/exit path.
+        self.enforce_fresh_note_exit_guard(note_pos, current_epoch)?;
 
         let real_idx = self.owned_notes[note_pos].pool_index;
         let in_amount = self.owned_notes[note_pos].amount;
@@ -1147,6 +1222,9 @@ impl ShieldedWallet {
             }
         };
         out_specs.push(build_out(&change_target, change, b"change")?);
+        // PRIV-M9: randomize [payment, change] order so output position
+        // never identifies the payment (50% swap via OS CSPRNG coin flip).
+        shuffle_two_outputs(&mut out_specs);
 
         let mut witnesses = [DecoyInputWitnessM2 {
             ring_indices,
@@ -1167,10 +1245,11 @@ impl ShieldedWallet {
         let tx_hex = hex::encode(&tx.serialize());
 
         let submit_body = format!(r#"{{"tx_hex":"{tx_hex}"}}"#);
+        let iso = self.submit_token();
         let resp = http_request_via_isolated(
             &self.pool_addr,
             self.socks5_proxy.as_deref(),
-            self.isolation_token.as_deref(),
+            iso.as_deref(),
             "POST",
             submit_path,
             None,
@@ -1203,10 +1282,11 @@ impl ShieldedWallet {
             return Err("t_secp must be a valid non-infinity secp256k1 point".into());
         }
 
+        let iso = self.scan_token();
         let status_body = http_request_via_isolated(
             &self.pool_addr,
             self.socks5_proxy.as_deref(),
-            self.isolation_token.as_deref(),
+            iso.as_deref(),
             "GET",
             "/v2/status",
             None,
@@ -1220,6 +1300,7 @@ impl ShieldedWallet {
             .map_err(|_| "pool_id not 32 bytes")?;
         let raw_epoch = extract_json_u64(&status_body, "epoch")
             .ok_or_else(|| "missing epoch in /v2/status".to_string())?;
+        self.observe_pool_epoch(raw_epoch);
         let current_epoch =
             u32::try_from(raw_epoch).map_err(|_| "pool epoch exceeds u32::MAX".to_string())?;
         if refund_epoch <= current_epoch {
@@ -1246,6 +1327,8 @@ impl ShieldedWallet {
             .iter()
             .position(|n| !n.spent && n.asset_id == asset_id && n.amount >= amount)
             .ok_or_else(|| format!("insufficient unspent balance for asset {asset_id}"))?;
+        // PRIV-H4: adaptor-swap lock is an exit path; same fresh-note policy.
+        self.enforce_fresh_note_exit_guard(note_pos, self.current_pool_epoch)?;
 
         let real_idx = self.owned_notes[note_pos].pool_index;
         let in_amount = self.owned_notes[note_pos].amount;
@@ -1311,6 +1394,7 @@ impl ShieldedWallet {
                 build_out(taker_recipient, amount, memo)?,
                 build_out(&claim_change_target, in_amount - amount, b"swap:change")?,
             ];
+            shuffle_two_outputs(&mut claim_outputs);
             let mut claim_witness = [DecoyInputWitnessM2 {
                 ring_indices: claim_ring,
                 secret_pos_in_ring: claim_pos,
@@ -1353,6 +1437,7 @@ impl ShieldedWallet {
                 build_out(&maker_refund_target, in_amount, b"swap:refund")?,
                 build_out(&maker_refund_target, 0, b"swap:dummy")?,
             ];
+            shuffle_two_outputs(&mut refund_outputs);
             let mut refund_witness = [DecoyInputWitnessM2 {
                 ring_indices: refund_ring,
                 secret_pos_in_ring: refund_pos,
@@ -1387,10 +1472,11 @@ impl ShieldedWallet {
             )?;
             let lock_hex = hex::encode(&lock.serialize());
             let body = format!(r#"{{"lock_hex":"{lock_hex}"}}"#);
+            let iso = self.submit_token();
             let resp = http_request_via_isolated(
                 &self.pool_addr,
                 self.socks5_proxy.as_deref(),
-            self.isolation_token.as_deref(),
+                iso.as_deref(),
                 "POST",
                 "/v2/swap/lock",
                 None,
@@ -1533,10 +1619,11 @@ impl ShieldedWallet {
         ),
         String,
     > {
+        let iso = self.scan_token();
         let status_body = http_request_via_isolated(
             &self.pool_addr,
             self.socks5_proxy.as_deref(),
-            self.isolation_token.as_deref(),
+            iso.as_deref(),
             "GET",
             "/v2/status",
             None,
@@ -1552,6 +1639,9 @@ impl ShieldedWallet {
             .ok_or_else(|| "missing decoy_ring_size".to_string())?
             as usize;
         let allowed_assets = extract_json_u32_array(&status_body, "allowed_assets");
+        if let Some(epoch) = extract_json_u64(&status_body, "epoch") {
+            self.observe_pool_epoch(epoch);
+        }
 
         self.sync_from_pool()?;
         let ring_pts = self.cached_ring_points.clone();
@@ -1595,10 +1685,11 @@ impl ShieldedWallet {
         if send_amount == 0 {
             return Err("send_amount must be > 0".into());
         }
+        let iso = self.scan_token();
         let status_body = http_request_via_isolated(
             &self.pool_addr,
             self.socks5_proxy.as_deref(),
-            self.isolation_token.as_deref(),
+            iso.as_deref(),
             "GET",
             "/v2/status",
             None,
@@ -1611,6 +1702,9 @@ impl ShieldedWallet {
             .try_into()
             .map_err(|_| "pool_id not 32 bytes")?;
         let allowed_assets = extract_json_u32_array(&status_body, "allowed_assets");
+        if let Some(epoch) = extract_json_u64(&status_body, "epoch") {
+            self.observe_pool_epoch(epoch);
+        }
         if pool_id != expected_pool_id || allowed_assets != expected_allowed_assets {
             return Err("wallet connected to mismatched shielded pool_id or allowed_assets".into());
         }
@@ -1639,6 +1733,8 @@ impl ShieldedWallet {
                     && n.amount >= send_amount
             })
             .ok_or_else(|| format!("insufficient unspent balance for asset {send_asset_id}"))?;
+        // PRIV-H4: DEX swap spends are exit paths; same fresh-note policy.
+        self.enforce_fresh_note_exit_guard(note_pos, self.current_pool_epoch)?;
 
         let real_idx = self.owned_notes[note_pos].pool_index;
         let in_amount = self.owned_notes[note_pos].amount;
@@ -1686,10 +1782,11 @@ impl ShieldedWallet {
                 ShieldedRecipient::Subaddress(change_sub)
             }
         };
-        let out_specs = vec![
+        let mut out_specs = vec![
             build_out(counterparty, send_amount, memo)?,
             build_out(&change_target, in_amount - send_amount, b"dex:change")?,
         ];
+        shuffle_two_outputs(&mut out_specs);
         let witness = DecoyInputWitnessM2 {
             ring_indices,
             secret_pos_in_ring,
@@ -4080,20 +4177,48 @@ mod unified_addr_tests {
     }
 }
 
-/// Fresh-note exit guard: returns `Err` when a note received at pool index
-/// `received_pool_index` would be exited at `current_pool_index` fewer than
-/// `min_exit_epochs` epochs later. Pool indices advance monotonically with
-/// epochs in the pool's accounting, so the index delta is the epoch delta
-/// the wallet can observe locally. `min_exit_epochs == 0` disables the guard.
+/// PRIV-M9: coin-flip swap of a 2-output `[payment, change]` vector.
+pub fn shuffle_two_outputs<T>(outputs: &mut Vec<T>) {
+    if outputs.len() == 2 {
+        let mut b = [0u8; 1];
+        crate::secp256k1::fill_os_random(&mut b);
+        if b[0] & 1 == 1 {
+            outputs.swap(0, 1);
+        }
+    }
+}
+
+/// PRIV-H6 request class for Tor stream isolation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TorRequestClass {
+    Scan,
+    Submit,
+}
+
+impl TorRequestClass {
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Self::Scan => "scan",
+            Self::Submit => "submit",
+        }
+    }
+}
+
+/// Fresh-note exit guard (PRIV-H4): returns `Err` when a note received at
+/// real pool epoch `received_epoch` would be exited at `current_epoch`
+/// fewer than `min_exit_epochs` epochs later. Epochs come from
+/// `/v2/status` — never from note `pool_index`, whose delta counts notes,
+/// not epochs, and can be gamed by pool note injection.
+/// `min_exit_epochs == 0` disables the guard.
 pub fn fresh_note_exit_guard(
-    received_pool_index: usize,
-    current_pool_index: usize,
+    received_epoch: u64,
+    current_epoch: u64,
     min_exit_epochs: u64,
 ) -> Result<(), String> {
     if min_exit_epochs == 0 {
         return Ok(());
     }
-    let age = current_pool_index.saturating_sub(received_pool_index) as u64;
+    let age = current_epoch.saturating_sub(received_epoch);
     if age < min_exit_epochs {
         return Err(format!(
             "fresh-note exit guard: note received {age} epochs ago (< --min-exit-epochs {min_exit_epochs}); immediate peg-in -> peg-out exits are linkable"
@@ -4197,6 +4322,81 @@ mod socks5_isolation_tests {
         assert!(fresh_note_exit_guard(100, 102, 3).is_err());
         assert!(fresh_note_exit_guard(100, 103, 3).is_ok());
         assert!(fresh_note_exit_guard(100, 250, 3).is_ok());
+    }
+
+    fn note_with_received_epoch(received_epoch: u64) -> OwnedNote {
+        OwnedNote {
+            pool_index: 0,
+            received_epoch,
+            subaddress: None,
+            asset_id: 1,
+            amount: 100,
+            total_blinding: SecretScalar::new(Scalar::ZERO),
+            note_sk: SecretScalar::new(Scalar::ZERO),
+            nullifier: [0u8; 33],
+            spent: false,
+            memo: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn priv_h4_enforce_guard_uses_real_epochs_and_fails_closed() {
+        let mut w = ShieldedWallet::from_seed(&[0x42u8; 32], "127.0.0.1:18700")
+            .with_min_exit_epochs(3);
+        w.owned_notes.push(note_with_received_epoch(10));
+        assert!(w.enforce_fresh_note_exit_guard(0, 12).is_err());
+        assert!(w.enforce_fresh_note_exit_guard(0, 13).is_ok());
+        // Unknown received epoch fails closed once a real epoch is known.
+        w.owned_notes[0].received_epoch = 0;
+        let err = w.enforce_fresh_note_exit_guard(0, 99).expect_err("unknown epoch");
+        assert!(err.contains("unknown received epoch"), "{err}");
+        // Disabled guard never blocks, and out-of-range is an error when enabled.
+        w.min_exit_epochs = 0;
+        assert!(w.enforce_fresh_note_exit_guard(0, 10).is_ok());
+        w.min_exit_epochs = 1;
+        assert!(w.enforce_fresh_note_exit_guard(7, 10).is_err());
+    }
+
+    #[test]
+    fn priv_h4_observe_pool_epoch_is_monotonic() {
+        let mut w = ShieldedWallet::from_seed(&[0x43u8; 32], "127.0.0.1:18700");
+        assert_eq!(w.current_pool_epoch, 0);
+        w.observe_pool_epoch(7);
+        w.observe_pool_epoch(3);
+        assert_eq!(w.current_pool_epoch, 7);
+    }
+
+    #[test]
+    fn priv_h6_scan_and_submit_tokens_differ() {
+        let w = ShieldedWallet::from_seed(&[0x44u8; 32], "127.0.0.1:18700")
+            .with_isolation_token("wallet-1");
+        let scan = w.scan_token().expect("scan token");
+        let submit = w.submit_token().expect("submit token");
+        assert_ne!(scan, submit);
+        assert_eq!(scan, "wallet-1:scan");
+        assert_eq!(submit, "wallet-1:submit");
+        assert_eq!(w.isolation_token_for(TorRequestClass::Scan).as_deref(), Some(scan.as_str()));
+        let bare = ShieldedWallet::from_seed(&[0x45u8; 32], "127.0.0.1:18700");
+        assert!(bare.scan_token().is_none() && bare.submit_token().is_none());
+        // Long non-ASCII base truncates on a char boundary without panicking.
+        let long = ShieldedWallet::from_seed(&[0x46u8; 32], "127.0.0.1:18700")
+            .with_isolation_token("é".repeat(200));
+        assert!(long.scan_token().expect("scan").len() <= 255);
+    }
+
+    #[test]
+    fn priv_m9_shuffle_two_outputs_preserves_outputs() {
+        let mut one = vec![7u32];
+        shuffle_two_outputs(&mut one);
+        assert_eq!(one, vec![7]);
+        for _ in 0..16 {
+            let mut two = vec![1u32, 2u32];
+            shuffle_two_outputs(&mut two);
+            let mut sorted = two.clone();
+            sorted.sort_unstable();
+            assert_eq!(sorted, vec![1, 2]);
+            assert_eq!(two.len(), 2);
+        }
     }
 }
 

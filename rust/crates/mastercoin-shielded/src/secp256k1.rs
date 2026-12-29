@@ -35,10 +35,10 @@
 //!     (note public keys, generator derivation), but the loop count varies.
 //!   - `random_scalar_from_urandom` reduces 256 CSPRNG bits mod N and retries
 //!     only if 0 (probability < 2^-255).
-//!   - `prove_ring_spend` (legacy v1 linear ring, retired in v2/M2 Triptych) and
-//!     `prove_asset_surjection` (`surjection.rs`) traverse the ring starting at
-//!     `(secret_index + 1) % n` and write `responses[secret_index]` last, so
-//!     memory-access order depends on the secret index.
+//!   - `prove_ring_spend` (legacy v1 linear ring, retired in v2/M2 Triptych)
+//!     still traverses from `(secret_index + 1) % n`. `prove_asset_surjection`
+//!     (`surjection.rs`) was fixed in Wave-4 (PRIV-M8): sequential traversal
+//!     buffers plus a branchless CT scatter, so access order is secret-independent.
 //!   - The Python PoC (`contrib/mastercoin/poc/crypto.py`) has no constant-time
 //!     guarantees at all (CPython big-ints are inherently variable-time) and is
 //!     retired from live signing paths.
