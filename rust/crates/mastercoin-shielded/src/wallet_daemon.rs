@@ -754,6 +754,24 @@ impl ShieldedWallet {
         }
     }
 
+    /// Observe `reported_epoch` and backfill notes with an unknown
+    /// `received_epoch` with the monotonic observed epoch
+    /// (`current_pool_epoch` after observing), never the raw reported
+    /// value. A pool that legitimately rewound has already reset
+    /// `current_pool_epoch` (and cleared owned notes) in
+    /// `sync_from_pool_with_count`, so the observed epoch then equals the
+    /// reported one. Already-known epochs are preserved.
+    fn backfill_unknown_received_epochs(&mut self, reported_epoch: u64) {
+        self.observe_pool_epoch(reported_epoch);
+        if let Some(observed) = self.current_pool_epoch {
+            for n in &mut self.owned_notes {
+                if n.received_epoch.is_none() {
+                    n.received_epoch = Some(observed);
+                }
+            }
+        }
+    }
+
     /// PRIV-H4 helper: fail closed when a live pool response that is
     /// about to drive an exit-path guard check carries no `"epoch"`
     /// while the guard is enabled. Never fall back to a stale epoch
@@ -1095,15 +1113,11 @@ impl ShieldedWallet {
             }
         }
         if let Some(epoch) = notes_epoch {
-            self.observe_pool_epoch(epoch);
             // Conservative recovery for notes scanned earlier with an
-            // unknown epoch: stamp them with the epoch at which they
-            // were re-observed. This only ever delays maturity.
-            for n in &mut self.owned_notes {
-                if n.received_epoch.is_none() {
-                    n.received_epoch = Some(epoch);
-                }
-            }
+            // unknown epoch: stamp them with the monotonic observed epoch
+            // at which they were re-observed. This only ever delays
+            // maturity, even when this sync reports a lower epoch.
+            self.backfill_unknown_received_epochs(epoch);
         }
         let (indexed_notes, nfs) = parse_pool_notes_json_indexed(&body)?;
         let start_index = self.synced_note_count;
@@ -4503,6 +4517,40 @@ mod socks5_isolation_tests {
         w.observe_pool_epoch(7);
         w.observe_pool_epoch(3);
         assert_eq!(w.current_pool_epoch, Some(7));
+    }
+
+    #[test]
+    fn priv_h4_backfill_unknown_epoch_uses_monotonic_observed_epoch() {
+        // Forward case: no epoch observed yet, a sync reporting 5
+        // backfills an unknown note with 5.
+        let mut fwd = ShieldedWallet::from_seed(&[0x4Bu8; 32], "127.0.0.1:18700");
+        fwd.owned_notes.push(note_with_received_epoch(None));
+        fwd.backfill_unknown_received_epochs(5);
+        assert_eq!(fwd.current_pool_epoch, Some(5));
+        assert_eq!(fwd.owned_notes[0].received_epoch, Some(5));
+
+        // Rewind case: the wallet already observed 20, so a later sync
+        // reporting 12 must backfill with 20, not the raw 12 (the old
+        // backfill stamped `Some(12)` here and would fail this test).
+        // An already-known epoch is left unchanged.
+        let mut w = ShieldedWallet::from_seed(&[0x4Cu8; 32], "127.0.0.1:18700");
+        w.observe_pool_epoch(20);
+        w.owned_notes.push(note_with_received_epoch(None));
+        let mut known = note_with_received_epoch(Some(3));
+        known.pool_index = 1;
+        w.owned_notes.push(known);
+        w.backfill_unknown_received_epochs(12);
+        assert_eq!(w.current_pool_epoch, Some(20));
+        assert_eq!(
+            w.owned_notes[0].received_epoch,
+            Some(20),
+            "unknown epoch must backfill with monotonic observed epoch, not raw reported epoch"
+        );
+        assert_eq!(
+            w.owned_notes[1].received_epoch,
+            Some(3),
+            "already-known received_epoch must be preserved"
+        );
     }
 
     #[test]
