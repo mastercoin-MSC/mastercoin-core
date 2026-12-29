@@ -8,10 +8,13 @@
 //! Poseidon2/FRI machinery itself lives in `mastercoin-stark`.
 //!
 //! Slice B implements the frozen spec against the Slice A attack suite
-//! in `tests/`. Not wired into the daemon; activation parked at
-//! `NEVER_ACTIVATED_BLOCK`.
+//! in `tests/`. Slice C (`daemon` module) wires the state for daemon
+//! use through `mastercoin-consensus-ffi`: inert on mainnet/testnet
+//! (activation parked at `NEVER_ACTIVATED_BLOCK`), exercisable on
+//! signet/regtest. See `doc/mastercoin/design/LEDGER-SLICE-C-NOTES.md`.
 
 pub(crate) mod commitment;
+pub mod daemon;
 pub mod error;
 pub mod state;
 pub mod types;
@@ -37,5 +40,13 @@ pub use types::{
     MAX_STARK_BATCH_PROOF_BYTES, MAX_STARK_PROOF_BYTES, MESSAGE_DOMAIN, MESSAGE_TAG_EXIT,
     MESSAGE_TAG_PEGOUT, MESSAGE_TAG_SHIELD, MESSAGE_TAG_TRANSFER, MIN_L1_CONFIRMATIONS,
     NOTE_TREE_CAPACITY, NOTE_TREE_DEPTH, NOTE_TREE_ENTRY_CAP,
+};
+pub use daemon::{
+    anchor_carrier_vbytes, anchor_payload, attach_fees, build_epoch_anchor, load_daemon_from_file,
+    load_daemon_from_wal_bytes, merged_anchor_root, parse_anchor_payload, recover_wal_bytes,
+    replay_crash_safe, verify_relay_package, AnchorTracker, DaemonError, EpochAnchorCarrier,
+    FeeAttachment, FileWalSink, LedgerActivation, LedgerDaemon, ObservedAnchor, RelayEnvelope,
+    RelayPackage, VecWalSink as DaemonVecWalSink, WalRecovery, ANCHOR_CARRIER_PINNED_VBYTES,
+    ANCHOR_MAGIC, ANCHOR_PAYLOAD_LEN, P2A_SCRIPT, SIGHASH_ALL_ANYONECANPAY,
 };
 pub use wal::{WalBatchEntry, WalRecord};

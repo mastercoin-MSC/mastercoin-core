@@ -200,6 +200,32 @@ impl Pool {
         self.state.balance_of(account, asset)
     }
 
+    // --- Slice C read-only ledger queries (daemon wiring) ---
+
+    pub fn nonce_of(&self, account: &AccountId) -> u64 {
+        self.state.nonce_of(account)
+    }
+
+    pub fn current_epoch(&self) -> u64 {
+        self.state.current_epoch()
+    }
+
+    pub fn state_commitment(&self) -> Result<[u8; 32], LedgerError> {
+        self.state.state_commitment()
+    }
+
+    pub fn network(&self) -> LedgerNetwork {
+        self.state.network()
+    }
+
+    /// Slice C activation gate: inert unless the network's ledger
+    /// activation height has been reached (mainnet: never, parked
+    /// at `NEVER_ACTIVATED_BLOCK`; signet/regtest: height 0).
+    pub fn ledger_active_at(&self, height: i64) -> bool {
+        mastercoin_ledger_core::LedgerActivation::for_network(self.state.network())
+            .is_active(height)
+    }
+
     pub fn note_count(&self) -> u64 {
         self.state.note_count()
     }
@@ -858,6 +884,96 @@ pub extern "C" fn mcpt_note_leaves(
         }
         avail as i64
     })
+}
+
+/* --- Slice C: read-only ledger query surface -------------------
+ * The daemon exposes these as read-only `omni_*`-style reads over
+ * the ledger state it maintains alongside the Omni tallies (state
+ * loads at startup through mcpt_restore / WAL replay, crash-safe
+ * per mastercoin_ledger_core::daemon::recover_wal_bytes). All
+ * queries fail closed exactly like the pool queries above: an
+ * uninitialized pool reads as empty/inactive, never as funded. */
+
+fn account_arg(ptr: *const u8) -> Option<AccountId> {
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: caller guarantees 33 readable bytes when non-null.
+    let s = unsafe { std::slice::from_raw_parts(ptr, 33) };
+    <[u8; 33]>::try_from(s).ok()
+}
+
+/// Ledger balance of `account` (33 bytes) for `asset`; 0 for an
+/// unseen account, a NULL pointer, or an uninitialized pool.
+#[no_mangle]
+pub extern "C" fn mcl_balance_of(account: *const u8, asset: u32) -> u64 {
+    ffi_or(0, || {
+        let Some(acct) = account_arg(account) else { return 0 };
+        let Ok(guard) = pool().lock() else { return 0 };
+        guard.as_ref().map_or(0, |p| p.balance_of(&acct, asset))
+    })
+}
+
+/// Next expected ledger nonce of `account` (33 bytes); 0 for an
+/// unseen account, a NULL pointer, or an uninitialized pool.
+#[no_mangle]
+pub extern "C" fn mcl_nonce_of(account: *const u8) -> u64 {
+    ffi_or(0, || {
+        let Some(acct) = account_arg(account) else { return 0 };
+        let Ok(guard) = pool().lock() else { return 0 };
+        guard.as_ref().map_or(0, |p| p.nonce_of(&acct))
+    })
+}
+
+/// Current (open) epoch; 0 if uninitialized.
+#[no_mangle]
+pub extern "C" fn mcl_current_epoch() -> u64 {
+    ffi_or(0, || {
+        let Ok(guard) = pool().lock() else { return 0 };
+        guard.as_ref().map_or(0, |p| p.current_epoch())
+    })
+}
+
+/// Write the 32-byte state commitment into `out_32`.
+/// Returns MCPT_OK, MCPT_ERR_DECODE on NULL, or
+/// MCPT_ERR_NOT_INITIALIZED.
+#[no_mangle]
+pub extern "C" fn mcl_state_commitment(out_32: *mut u8) -> i32 {
+    ffi_or(ERR_INTERNAL, || {
+        if out_32.is_null() {
+            return ERR_DECODE;
+        }
+        let Ok(guard) = pool().lock() else { return ERR_INTERNAL };
+        let Some(p) = guard.as_ref() else { return ERR_NOT_INITIALIZED };
+        match p.state_commitment() {
+            Ok(c) => {
+                // SAFETY: out_32 verified non-null; caller guarantees 32 writable bytes.
+                unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), out_32, 32) };
+                MCPT_OK
+            }
+            Err(e) => map_error(&e),
+        }
+    })
+}
+
+/// 1 if the frictionless ledger is active on the pool's network at
+/// `height`, else 0. On mainnet this is 0 at every reachable height
+/// (activation parked at NEVER_ACTIVATED_BLOCK); the C++ side must
+/// treat 0 as "behave exactly as if Slice C did not exist".
+#[no_mangle]
+pub extern "C" fn mcl_ledger_active(height: i64) -> i32 {
+    ffi_or(0, || {
+        let Ok(guard) = pool().lock() else { return 0 };
+        i32::from(guard.as_ref().map_or(false, |p| p.ledger_active_at(height)))
+    })
+}
+
+/// Pinned epoch-anchor carrier size in vbytes (merged-root form).
+/// Constant by construction; exposed so the C++ tx builder can
+/// assert its anchor measures exactly this before broadcast.
+#[no_mangle]
+pub extern "C" fn mcl_anchor_carrier_vbytes() -> u64 {
+    mastercoin_ledger_core::ANCHOR_CARRIER_PINNED_VBYTES
 }
 
 #[cfg(test)]
