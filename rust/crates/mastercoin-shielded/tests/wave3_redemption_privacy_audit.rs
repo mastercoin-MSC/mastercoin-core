@@ -419,7 +419,27 @@ fn exit_h3_evicting_locked_swap_on_decoy_l1_exit_releases_innocent_maker_nullifi
     .unwrap();
     let lock = ShieldedAdaptorLockM2::new(&ring_pts, t_pt.to_bytes(), 5, presig, claim_tx, refund_tx)
         .unwrap();
-    let swap_id = pool.lock_adaptor_swap(&lock.serialize()).unwrap();
+    // Fail-closed: this ring is all vault-bound, so the lock itself is now
+    // refused (a claim/refund would mint an unbound successor). The purge
+    // behavior under test below still matters for Locked records created
+    // before the gate, so lock against a plain twin pool with the same
+    // notes and transplant the real Locked record + its reservations.
+    let err_lock = pool
+        .lock_adaptor_swap(&lock.serialize())
+        .expect_err("vault-bound swap lock must be refused");
+    assert!(err_lock.contains("vault-bound"), "got: {err_lock}");
+    let mut twin_pool = ShieldedPoolState::new(pool_id, allowed.clone(), 4, None).unwrap();
+    for note in &notes {
+        twin_pool
+            .peg_in(note.commitment, note.note_pk, vec![0xCC; 16])
+            .unwrap();
+    }
+    let swap_id = twin_pool.lock_adaptor_swap(&lock.serialize()).unwrap();
+    let transplanted = twin_pool.swaps.get(&swap_id).cloned().unwrap();
+    for inp in &transplanted.lock.claim_tx_unsigned.inputs {
+        pool.nullifiers.insert(inp.nullifier);
+    }
+    pool.swaps.insert(swap_id, transplanted);
     assert!(pool.swaps.contains_key(&swap_id));
 
     // Unrelated owner of DECOY note 1 force-exits on L1!

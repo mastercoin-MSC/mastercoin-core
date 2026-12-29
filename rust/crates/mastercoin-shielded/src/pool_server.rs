@@ -381,6 +381,52 @@ impl ShieldedPoolState {
         Ok(())
     }
 
+    /// Pool-wide note-commitment uniqueness: `ensure_ring_not_vault_bound`
+    /// and the exit ledger key on `commitment`, so a second note carrying an
+    /// existing commitment would inherit that note's vault-bound/exited
+    /// status (retroactively freezing a plain note, or reviving an exited
+    /// one). Every path that mints notes must reject duplicates first.
+    fn ensure_new_commitments_unused(
+        &self,
+        commitments: &[[u8; 33]],
+    ) -> Result<(), String> {
+        let mut seen = BTreeSet::new();
+        for cm in commitments {
+            if !seen.insert(cm) {
+                return Err(
+                    "duplicate note commitment within new outputs (refused)".to_string(),
+                );
+            }
+            if self.notes.iter().any(|n| &n.commitment == cm) {
+                return Err(
+                    "duplicate note commitment already present in pool (refused)".to_string(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Reject outputs that duplicate a commitment already minted by a
+    /// queued epoch transfer, so a queued batch can never become
+    /// unflushable through a later colliding queue entry.
+    fn ensure_outputs_unused_by_pending(
+        &self,
+        commitments: &[[u8; 33]],
+    ) -> Result<(), String> {
+        for tx_bytes in &self.pending_epoch_txs {
+            let pending = ShieldedTransferM2::deserialize(tx_bytes)?;
+            for out in &pending.outputs {
+                if commitments.contains(&out.commitment) {
+                    return Err(
+                        "duplicate note commitment already queued in pending epoch (refused)"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Return all pool note indices not marked force-exited on L1 (for decoy selection).
     pub fn unexited_note_indices(&self) -> Vec<usize> {
         self.notes
@@ -424,6 +470,7 @@ impl ShieldedPoolState {
         if !c.is_on_curve() || !p.is_on_curve() {
             return Err("pegin points must be on secp256k1".to_string());
         }
+        self.ensure_new_commitments_unused(&[commitment])?;
         if write_wal {
             if let Some(ref path) = self.wal_path {
                 let mut rec = Vec::with_capacity(1 + 33 + 33 + 4 + envelope_bytes.len());
@@ -473,6 +520,9 @@ impl ShieldedPoolState {
                 return Err(format!("input {} nullifier already spent or queued", i));
             }
         }
+        let out_cms: Vec<[u8; 33]> = tx.outputs.iter().map(|o| o.commitment).collect();
+        self.ensure_new_commitments_unused(&out_cms)?;
+        self.ensure_outputs_unused_by_pending(&out_cms)?;
         let ring_pts = self.ring_points()?;
         verify_transfer_m2(&ring_pts, &self.pool_id, &self.allowed_assets, &tx)?;
         let digest = tx.digest(&ring_pts)?;
@@ -509,6 +559,8 @@ impl ShieldedPoolState {
         }
         let ring_pts = self.ring_points()?;
         verify_transfer_m2(&ring_pts, &self.pool_id, &self.allowed_assets, &tx)?;
+        let out_cms: Vec<[u8; 33]> = tx.outputs.iter().map(|o| o.commitment).collect();
+        self.ensure_new_commitments_unused(&out_cms)?;
 
         if write_wal {
             if let Some(ref path) = self.wal_path {
@@ -636,6 +688,8 @@ impl ShieldedPoolState {
             ));
         }
         for (i, inp) in lock.claim_tx_unsigned.inputs.iter().enumerate() {
+            self.ensure_ring_not_exited(i, &inp.ring_indices)?;
+            self.ensure_ring_not_vault_bound(i, &inp.ring_indices)?;
             if self.nullifiers.contains(&inp.nullifier)
                 || self.pending_nullifiers.contains(&inp.nullifier)
             {
@@ -644,6 +698,10 @@ impl ShieldedPoolState {
                     i
                 ));
             }
+        }
+        for (i, inp) in lock.refund_tx.inputs.iter().enumerate() {
+            self.ensure_ring_not_exited(i, &inp.ring_indices)?;
+            self.ensure_ring_not_vault_bound(i, &inp.ring_indices)?;
         }
         let ring_pts = self.ring_points()?;
         let (claim_digest, refund_digest, claim_balance_pt) = verify_shielded_adaptor_lock(
@@ -706,6 +764,7 @@ impl ShieldedPoolState {
         }
         for (i, inp) in lock.claim_tx_unsigned.inputs.iter().enumerate() {
             self.ensure_ring_not_exited(i, &inp.ring_indices)?;
+            self.ensure_ring_not_vault_bound(i, &inp.ring_indices)?;
             if self.nullifiers.contains(&inp.nullifier)
                 || self.pending_nullifiers.contains(&inp.nullifier)
             {
@@ -717,7 +776,20 @@ impl ShieldedPoolState {
         }
         for (i, inp) in lock.refund_tx.inputs.iter().enumerate() {
             self.ensure_ring_not_exited(i, &inp.ring_indices)?;
+            self.ensure_ring_not_vault_bound(i, &inp.ring_indices)?;
         }
+        // Each settlement branch mints unbound successor notes; reject a
+        // branch whose output commitment already exists in the pool.
+        let claim_cms: Vec<[u8; 33]> = lock
+            .claim_tx_unsigned
+            .outputs
+            .iter()
+            .map(|o| o.commitment)
+            .collect();
+        self.ensure_new_commitments_unused(&claim_cms)?;
+        let refund_cms: Vec<[u8; 33]> =
+            lock.refund_tx.outputs.iter().map(|o| o.commitment).collect();
+        self.ensure_new_commitments_unused(&refund_cms)?;
 
         if write_wal {
             if let Some(ref path) = self.wal_path {
@@ -780,9 +852,11 @@ impl ShieldedPoolState {
         }
         for (i, inp) in rec.lock.claim_tx_unsigned.inputs.iter().enumerate() {
             self.ensure_ring_not_exited(i, &inp.ring_indices)?;
+            self.ensure_ring_not_vault_bound(i, &inp.ring_indices)?;
         }
         for (i, inp) in rec.lock.refund_tx.inputs.iter().enumerate() {
             self.ensure_ring_not_exited(i, &inp.ring_indices)?;
+            self.ensure_ring_not_vault_bound(i, &inp.ring_indices)?;
         }
         // Verify completed balance signature AND valid adaptor secret extraction against T_secp
         let _secret_check = extract_adaptor_balance_secret(
@@ -794,6 +868,8 @@ impl ShieldedPoolState {
         )?;
         let claim_digest = rec.claim_digest;
         let outputs = rec.lock.claim_tx_unsigned.outputs.clone();
+        let out_cms: Vec<[u8; 33]> = outputs.iter().map(|o| o.commitment).collect();
+        self.ensure_new_commitments_unused(&out_cms)?;
 
         if write_wal {
             if let Some(ref path) = self.wal_path {
@@ -851,12 +927,16 @@ impl ShieldedPoolState {
         }
         for (i, inp) in rec.lock.refund_tx.inputs.iter().enumerate() {
             self.ensure_ring_not_exited(i, &inp.ring_indices)?;
+            self.ensure_ring_not_vault_bound(i, &inp.ring_indices)?;
         }
         for (i, inp) in rec.lock.claim_tx_unsigned.inputs.iter().enumerate() {
             self.ensure_ring_not_exited(i, &inp.ring_indices)?;
+            self.ensure_ring_not_vault_bound(i, &inp.ring_indices)?;
         }
         let refund_digest = rec.refund_digest;
         let outputs = rec.lock.refund_tx.outputs.clone();
+        let out_cms: Vec<[u8; 33]> = outputs.iter().map(|o| o.commitment).collect();
+        self.ensure_new_commitments_unused(&out_cms)?;
 
         if write_wal {
             if let Some(ref path) = self.wal_path {
@@ -931,6 +1011,11 @@ impl ShieldedPoolState {
         if !c.is_on_curve() || !p.is_on_curve() {
             return Err("pegin points must be on secp256k1".to_string());
         }
+        // A commitment already in `self.notes` (plain peg-in or transfer
+        // output) must never become vault-bound retroactively: vault-bound
+        // status keys on the commitment, so binding it here would freeze
+        // the existing note and poison queued rings referencing it.
+        self.ensure_new_commitments_unused(&[commitment])?;
         if vault.rebind_count() != 0 {
             return Err(
                 "initial vault peg-in requires rebind_count == 0 (fresh vault)".to_string(),
@@ -1900,6 +1985,12 @@ fn process_swap_lock(
                     format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
                 );
             }
+            if let Err(e) = st.ensure_ring_not_vault_bound(i, &inp.ring_indices) {
+                return (
+                    "400 Bad Request",
+                    format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
+                );
+            }
             if st.nullifiers.contains(&inp.nullifier)
                 || st.pending_nullifiers.contains(&inp.nullifier)
             {
@@ -1914,6 +2005,12 @@ fn process_swap_lock(
         }
         for (i, inp) in lock.refund_tx.inputs.iter().enumerate() {
             if let Err(e) = st.ensure_ring_not_exited(i, &inp.ring_indices) {
+                return (
+                    "400 Bad Request",
+                    format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
+                );
+            }
+            if let Err(e) = st.ensure_ring_not_vault_bound(i, &inp.ring_indices) {
                 return (
                     "400 Bad Request",
                     format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
@@ -2268,6 +2365,13 @@ fn process_transfer(
             );
         }
     }
+    let out_cms: Vec<[u8; 33]> = tx.outputs.iter().map(|o| o.commitment).collect();
+    if let Err(e) = st.ensure_new_commitments_unused(&out_cms) {
+        return (
+            "400 Bad Request",
+            format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
+        );
+    }
     if let Some(ref path) = st.wal_path {
         let mut rec = Vec::with_capacity(1 + tx_bytes.len());
         rec.push(WAL_REC_TRANSFER_M2);
@@ -2392,6 +2496,16 @@ fn process_epoch_submit(
                 format!(r#"{{"error":"input {} nullifier already spent or queued"}}"#, i),
             );
         }
+    }
+    let out_cms: Vec<[u8; 33]> = tx.outputs.iter().map(|o| o.commitment).collect();
+    if let Err(e) = st
+        .ensure_new_commitments_unused(&out_cms)
+        .and_then(|()| st.ensure_outputs_unused_by_pending(&out_cms))
+    {
+        return (
+            "400 Bad Request",
+            format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
+        );
     }
     for inp in &tx.inputs {
         st.pending_nullifiers.insert(inp.nullifier);

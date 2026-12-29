@@ -647,11 +647,36 @@ fn l1_force_exit_voids_locked_adaptor_swap_and_blocks_claim_and_refund_double_sp
     let completed_sig =
         complete_adaptor_balance_sig(&presig, &t_secret_be, &t_secp).expect("complete sig");
 
-    // 1. Lock the swap while note 0 is still unexited on L1.
-    let swap_id = pool
+    // 1. Fail-closed: locking a swap whose ring contains vault-bound
+    //    notes is refused outright (claim/refund would mint an unbound
+    //    successor that survives the original vault's L1 force-exit).
+    let err_lock = pool
         .lock_adaptor_swap(&lock.serialize())
-        .expect("locking unexited note 0 must succeed");
-    let saved_swap_record = pool.swaps.get(&swap_id).cloned().expect("swap locked");
+        .expect_err("vault-bound swap lock must be refused");
+    assert!(err_lock.contains("vault-bound"), "got: {err_lock}");
+    assert!(pool.swaps.is_empty(), "refused swap lock must not be stored");
+    assert_eq!(pool.notes.len(), 4);
+
+    // 1b. Defense-in-depth fixture: a Locked swap record can still exist
+    //     from state created before the vault-bound gate (or a concurrent
+    //     legacy writer). Lock the identical swap against a plain twin
+    //     pool holding the same notes, then transplant the record so the
+    //     L1-exit purge below is exercised on a real Locked record.
+    let mut twin_pool =
+        ShieldedPoolState::new(pool_id, allowed_assets.clone(), 4, None).unwrap();
+    for note in &notes {
+        twin_pool
+            .peg_in(note.commitment, note.note_pk, vec![0xAA; 24])
+            .unwrap();
+    }
+    let swap_id = twin_pool
+        .lock_adaptor_swap(&lock.serialize())
+        .expect("locking the same notes in a plain pool must succeed");
+    let saved_swap_record = twin_pool.swaps.get(&swap_id).cloned().expect("swap locked");
+    for inp in &saved_swap_record.lock.claim_tx_unsigned.inputs {
+        pool.nullifiers.insert(inp.nullifier);
+    }
+    pool.swaps.insert(swap_id, saved_swap_record.clone());
     assert_eq!(pool.notes.len(), 4);
 
     // 2. Attacker force-exits note 0's BTC vault unilaterally on L1 and pool imports it.
