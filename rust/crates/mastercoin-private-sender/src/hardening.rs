@@ -19,14 +19,17 @@ use std::io::Write;
 use std::path::Path;
 
 use mastercoin_ledger_core::{
-    LedgerNetwork, PrivateDeltaMode, PrivateTransfer, MAX_ENCRYPTED_MEMO_BYTES,
+    shield_signing_bytes, LedgerNetwork, PrivateDeltaMode, PrivateProofVerifier, PrivateTransfer,
+    MAX_ENCRYPTED_MEMO_BYTES, MAX_HISTORICAL_MERKLE_ROOTS,
 };
 use mastercoin_shielded::keccak::{sha3_256, shake256};
 use mastercoin_shielded::pq_kem::{x25519, x25519_base};
 use mastercoin_shielded::zeroize::{ct_eq_bytes, zeroize_bytes, SecretBytes};
 use mastercoin_stark::poseidon2::hash_nullifier;
-use mastercoin_stark::{OutputNoteWitness, StarkDigest};
+use mastercoin_stark::sha256::sha256;
+use mastercoin_stark::{NoteTree, OutputNoteWitness, Plonky3PrivateVerifier, StarkDigest};
 
+use crate::exit_recovery::{SELF_RECOVERY_MEMO_LEN, SELF_RECOVERY_MEMO_MAGIC};
 use crate::{fill_os_random, Note, Prepared, SResult, Wallet};
 
 /// Magic prefix for passphrase-encrypted `mastercoin-private-sender` wallet files.
@@ -405,21 +408,134 @@ pub fn encode_memo_bundle(records: &[[u8; MEMO_RECORD_LEN]]) -> SResult<Vec<u8>>
     Ok(out)
 }
 
-/// Split an `encrypted_memos` payload into `MCPM1` slices (returns empty if unused).
+/// Split an `encrypted_memos` payload into its `MCPM1` slices (returns empty if unused).
+///
+/// The on-chain memo field is a mixed bundle: `MCPM1` recipient/change memos
+/// (117 B each) followed by any `MCSR1` seed self-recovery memos (84 B each)
+/// created by `Wallet::prepare`. Walking both record kinds by magic keeps
+/// seed recovery intact on memo sends instead of forcing one format to
+/// overwrite the other.
 pub fn decode_memo_bundle(bytes: &[u8]) -> SResult<Vec<&[u8]>> {
-    if bytes.is_empty() {
-        return Ok(Vec::new());
-    }
-    if bytes.len() > MAX_ENCRYPTED_MEMO_BYTES || bytes.len() % MEMO_RECORD_LEN != 0 {
+    if bytes.len() > MAX_ENCRYPTED_MEMO_BYTES {
         return Err("malformed MCPM1 memo bundle length".into());
     }
-    let count = bytes.len() / MEMO_RECORD_LEN;
-    if count > 2 {
+    let mut records = Vec::new();
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let rest = &bytes[offset..];
+        if rest.len() >= MEMO_RECORD_LEN && &rest[..4] == MEMO_MAGIC.as_slice() {
+            records.push(&rest[..MEMO_RECORD_LEN]);
+            offset += MEMO_RECORD_LEN;
+        } else if rest.len() >= SELF_RECOVERY_MEMO_LEN
+            && &rest[..5] == SELF_RECOVERY_MEMO_MAGIC.as_slice()
+        {
+            // Seed self-recovery record: not an MCPM1 memo, skip over it.
+            offset += SELF_RECOVERY_MEMO_LEN;
+        } else {
+            return Err("malformed MCPM1 memo bundle length".into());
+        }
+    }
+    if records.len() > 2 {
         return Err("memo bundle has > 2 records".into());
     }
-    Ok((0..count)
-        .map(|i| &bytes[i * MEMO_RECORD_LEN..(i + 1) * MEMO_RECORD_LEN])
-        .collect())
+    Ok(records)
+}
+
+/// Verify a `Shield`'s ECDSA authorization exactly as consensus does
+/// (`shield_signing_bytes` over SHA-256, strict low-S DER verifier).
+fn verify_shield_auth(network: LedgerNetwork, pt: &PrivateTransfer) -> bool {
+    let st = &pt.statement;
+    let Some(auth) = &pt.shield_auth else {
+        return false;
+    };
+    if st.bound_account != Some(auth.from) {
+        return false;
+    }
+    let message = shield_signing_bytes(
+        network,
+        &auth.from,
+        st.asset,
+        st.delta_amount,
+        auth.nonce,
+        &st.new_commitments,
+    );
+    fn der_int(x: &[u8; 32], out: &mut Vec<u8>) {
+        let mut i = 0;
+        while i < 31 && x[i] == 0 && x[i + 1] < 0x80 {
+            i += 1;
+        }
+        let body = &x[i..];
+        let pad = body[0] >= 0x80;
+        out.push(0x02);
+        out.push((body.len() + usize::from(pad)) as u8);
+        if pad {
+            out.push(0);
+        }
+        out.extend_from_slice(body);
+    }
+    let (r, s): (&[u8; 32], &[u8; 32]) = (
+        auth.signature[..32].try_into().expect("32-byte half"),
+        auth.signature[32..].try_into().expect("32-byte half"),
+    );
+    let mut inner = Vec::with_capacity(72);
+    der_int(r, &mut inner);
+    der_int(s, &mut inner);
+    let mut der = vec![0x30, inner.len() as u8];
+    der.extend_from_slice(&inner);
+    mastercoin_tx::verify_ecdsa_der(&auth.from, &sha256(&message), &der).unwrap_or(false)
+}
+
+/// Merkle root of the first `count` wallet leaves, or `None` on a
+/// non-canonical leaf.
+fn prefix_root(network: LedgerNetwork, leaves: &[[u8; 32]], count: usize) -> Option<[u8; 32]> {
+    let mut tree = NoteTree::new(network);
+    for leaf in &leaves[..count] {
+        tree.push(StarkDigest::from_bytes(leaf).ok()?);
+    }
+    Some(tree.root().to_bytes())
+}
+
+/// Full verification gate for a scanned transfer, mirroring what consensus
+/// checks before accepting one: the statement must be proven against a
+/// Merkle root this wallet actually knows (the root of the leaves preceding
+/// this transfer, allowing the same `MAX_HISTORICAL_MERKLE_ROOTS` historical
+/// window as the pool), the STARK proof must verify, and mode/`shield_auth`
+/// must agree (with a valid ECDSA shield authorization for `Shield`).
+/// Anything else is an unverified/forged transfer and must never be credited.
+fn scanned_transfer_verified(
+    network: LedgerNetwork,
+    leaves: &[[u8; 32]],
+    first_leaf: usize,
+    pt: &PrivateTransfer,
+) -> bool {
+    let st = &pt.statement;
+    let auth_ok = match st.mode {
+        PrivateDeltaMode::Transfer | PrivateDeltaMode::Unshield => pt.shield_auth.is_none(),
+        PrivateDeltaMode::Shield => verify_shield_auth(network, pt),
+    };
+    if !auth_ok {
+        return false;
+    }
+    // Known-root check first: it is the cheap refusal for a proof honestly
+    // generated against a fabricated tree this wallet never observed.
+    let mut count = first_leaf;
+    let mut known_root = false;
+    for _ in 0..MAX_HISTORICAL_MERKLE_ROOTS {
+        if prefix_root(network, leaves, count) == Some(st.merkle_root) {
+            known_root = true;
+            break;
+        }
+        if count < 2 {
+            break;
+        }
+        count -= 2;
+    }
+    if !known_root {
+        return false;
+    }
+    Plonky3PrivateVerifier
+        .verify_private_transfer(network, st, &pt.stark_proof)
+        .is_ok()
 }
 
 impl Wallet {
@@ -492,6 +608,11 @@ impl Wallet {
             None => None,
         };
         let mut prepared = self.prepare(mode, asset, amount, to_pk, unshield_to)?;
+        // `prepare` already embedded the `MCSR1` seed self-recovery memos for
+        // our own outputs. Keep them: overwriting `encrypted_memos` with only
+        // the MCPM1 bundle would make every memo send unrecoverable from the
+        // seed alone.
+        let self_recovery_memos = std::mem::take(&mut prepared.pt.encrypted_memos);
         let mut memos: Vec<[u8; MEMO_RECORD_LEN]> = Vec::new();
         if let (Some(vpk), Some(salt)) = (recipient_view_pk, prepared.recipient_salt) {
             memos.push(encrypt_note_memo(
@@ -508,9 +629,12 @@ impl Wallet {
                 memos.push(encrypt_note_memo(self.network, &own_vpk, asset, amt, &salt)?);
             }
         }
-        if !memos.is_empty() {
-            prepared.pt.encrypted_memos = encode_memo_bundle(&memos)?;
+        let mut bundle = encode_memo_bundle(&memos)?;
+        bundle.extend_from_slice(&self_recovery_memos);
+        if bundle.len() > MAX_ENCRYPTED_MEMO_BYTES {
+            return Err("memo bundle exceeds MAX_ENCRYPTED_MEMO_BYTES".into());
         }
+        prepared.pt.encrypted_memos = bundle;
         Ok(prepared)
     }
 
@@ -518,19 +642,31 @@ impl Wallet {
     /// (idempotently), decrypt any `MCPM1` memos addressed to this wallet, verify
     /// each decrypted note hashes to one of `new_commitments`, and record discovered notes.
     /// Returns the number of newly discovered notes.
+    ///
+    /// The transfer itself is verified first (known Merkle root, STARK proof,
+    /// and shield authorization; see `scanned_transfer_verified`). A forged or
+    /// otherwise unverified transfer is skipped with `Ok(0)` and mutates
+    /// neither `leaves` nor `notes`, so it can never be credited as confirmed
+    /// and can never DoS block scanning.
     pub fn scan_transfer(&mut self, pt: &PrivateTransfer) -> SResult<usize> {
         let cms = pt.statement.new_commitments;
-        let first_leaf = if let Some(pos) = self.leaves.iter().position(|l| l == &cms[0]) {
-            if self.leaves.get(pos + 1) != Some(&cms[1]) {
-                return Err("diverged note tree for existing commitment".into());
-            }
-            pos
-        } else {
-            let start = self.leaves.len();
+        let (first_leaf, already_in_tree) =
+            if let Some(pos) = self.leaves.iter().position(|l| l == &cms[0]) {
+                if self.leaves.get(pos + 1) != Some(&cms[1]) {
+                    return Err("diverged note tree for existing commitment".into());
+                }
+                (pos, true)
+            } else {
+                (self.leaves.len(), false)
+            };
+
+        if !scanned_transfer_verified(self.network, &self.leaves, first_leaf, pt) {
+            return Ok(0);
+        }
+        if !already_in_tree {
             self.leaves.push(cms[0]);
             self.leaves.push(cms[1]);
-            start
-        };
+        }
 
         // `encrypted_memos` is untrusted opaque on-chain bytes (L1 consensus does not require
         // `MCPM1` framing). Skip unrecognized/malformed bundles cleanly so third-party
@@ -703,7 +839,11 @@ mod tests {
                 None,
             )
             .expect("prepare shield");
-        assert_eq!(shield.pt.encrypted_memos.len(), MEMO_RECORD_LEN);
+        // MCPM1 self memo plus the preserved MCSR1 seed-recovery memo.
+        assert_eq!(
+            shield.pt.encrypted_memos.len(),
+            MEMO_RECORD_LEN + SELF_RECOVERY_MEMO_LEN
+        );
         let shield_wire = wire::encode(LedgerNetwork::Regtest, &shield.pt);
         assert_eq!(pool.apply_wire(&shield_wire, Some([0x11u8; 36])), MCPT_OK);
         alice.apply_prepared(&shield);
@@ -721,8 +861,12 @@ mod tests {
                 None,
             )
             .expect("prepare transfer with memos");
-        // Both Bob's note memo + Alice's 60_000_000 change memo fit in 234 B <= 512 B
-        assert_eq!(transfer.pt.encrypted_memos.len(), 2 * MEMO_RECORD_LEN);
+        // Bob's note memo + Alice's 60_000_000 change memo + Alice's preserved
+        // MCSR1 seed-recovery memo for the change (234 + 84 = 318 B <= 512 B).
+        assert_eq!(
+            transfer.pt.encrypted_memos.len(),
+            2 * MEMO_RECORD_LEN + SELF_RECOVERY_MEMO_LEN
+        );
         let transfer_wire = wire::encode(LedgerNetwork::Regtest, &transfer.pt);
         assert_eq!(pool.apply_wire(&transfer_wire, None), MCPT_OK);
         alice.apply_prepared(&transfer);
@@ -792,5 +936,117 @@ mod tests {
         let spendable: Vec<&Note> = alice.notes.iter().filter(|n| n.amount > 0 && !n.spent).collect();
         assert_eq!(spendable.len(), 1);
         assert_eq!(spendable[0].amount, 100_000_000);
+    }
+
+    #[test]
+    fn memo_payment_recoverable_from_seed_alone() {
+        let net = LedgerNetwork::Regtest;
+        let mut alice = Wallet::generate(net);
+        let alice_seed = *alice.seed_bytes();
+        let bob = Wallet::generate(net);
+        let bob_seed = *bob.seed_bytes();
+        let mut pool = Pool::new(net);
+        let mut wires: Vec<Vec<u8>> = Vec::new();
+
+        // Alice shields 100 with memos, then pays Bob 40 with memos.
+        let shield = alice
+            .prepare_with_memos(PrivateDeltaMode::Shield, ASSET_MSC, 100, None, None, None)
+            .expect("prepare shield with memos");
+        let w = wire::encode(net, &shield.pt);
+        assert_eq!(pool.apply_wire(&w, Some([0x21u8; 36])), MCPT_OK);
+        alice.apply_prepared(&shield);
+        wires.push(w);
+
+        let bob_addr = bob.private_address();
+        let bob_vpk = bob.viewing_pubkey();
+        let transfer = alice
+            .prepare_with_memos(
+                PrivateDeltaMode::Transfer,
+                ASSET_MSC,
+                40,
+                Some(&bob_addr),
+                Some(&bob_vpk),
+                None,
+            )
+            .expect("prepare memo payment to Bob");
+        let w = wire::encode(net, &transfer.pt);
+        assert_eq!(pool.apply_wire(&w, None), MCPT_OK);
+        alice.apply_prepared(&transfer);
+        wires.push(w);
+
+        // Seed alone (+ public wires) must recover Alice's 60 change...
+        let alice_recovered = Wallet::recover_from_seed_and_wires(net, alice_seed, &wires)
+            .expect("recover Alice from seed alone");
+        assert_eq!(
+            alice_recovered.unspent_balance(ASSET_MSC),
+            60,
+            "memo sends must keep seed recovery for the sender's change"
+        );
+
+        // ...and Bob's 40 memo payment.
+        let bob_recovered = Wallet::recover_from_seed_and_wires(net, bob_seed, &wires)
+            .expect("recover Bob from seed alone");
+        assert_eq!(
+            bob_recovered.unspent_balance(ASSET_MSC),
+            40,
+            "memo payment must be recoverable by the recipient from the seed alone"
+        );
+        assert_eq!(bob_recovered.notes.iter().filter(|n| !n.spent).count(), 1);
+    }
+
+    #[test]
+    fn scan_transfer_refuses_forged_unverified_transfer() {
+        let net = LedgerNetwork::Regtest;
+        let mut alice = Wallet::generate(net);
+        let mut bob = Wallet::generate(net);
+        let mut pool = Pool::new(net);
+
+        let shield = alice
+            .prepare_with_memos(PrivateDeltaMode::Shield, ASSET_MSC, 100, None, None, None)
+            .expect("prepare shield");
+        assert_eq!(
+            pool.apply_wire(&wire::encode(net, &shield.pt), Some([0x31u8; 36])),
+            MCPT_OK
+        );
+        alice.apply_prepared(&shield);
+
+        let bob_addr = bob.private_address();
+        let bob_vpk = bob.viewing_pubkey();
+        let transfer = alice
+            .prepare_with_memos(
+                PrivateDeltaMode::Transfer,
+                ASSET_MSC,
+                40,
+                Some(&bob_addr),
+                Some(&bob_vpk),
+                None,
+            )
+            .expect("prepare transfer");
+        assert_eq!(
+            pool.apply_wire(&wire::encode(net, &transfer.pt), None),
+            MCPT_OK
+        );
+
+        // Attack: the genuine memo/commitments, but a forged STARK proof.
+        // An unverified transfer must not be credited at all (and must not
+        // pollute Bob's leaf tree), let alone credited as confirmed.
+        let mut forged = transfer.pt.clone();
+        forged.stark_proof = b"forged-unverified-proof".to_vec();
+        assert_eq!(bob.scan_transfer(&shield.pt).expect("scan shield"), 0);
+        assert_eq!(
+            bob.scan_transfer(&forged).expect("scan forged transfer"),
+            0,
+            "forged/unverified transfer must not be credited"
+        );
+        assert!(bob.notes.is_empty(), "forged transfer must never credit a note");
+        assert_eq!(bob.unspent_balance(ASSET_MSC), 0);
+        assert_eq!(bob.leaves.len(), 2, "forged transfer must not append leaves");
+
+        // The genuine, verified transfer still credits exactly one confirmed note.
+        assert_eq!(bob.scan_transfer(&transfer.pt).expect("scan genuine transfer"), 1);
+        assert_eq!(bob.notes.len(), 1);
+        assert_eq!(bob.notes[0].amount, 40);
+        assert!(bob.notes[0].confirmed, "verified scanned note is confirmed");
+        assert_eq!(bob.leaves.len(), 4);
     }
 }

@@ -29,6 +29,7 @@ use mastercoin_stark::sha256::sha256;
 use mastercoin_stark::{OutputNoteWitness, StarkDigest};
 use mastercoin_wire::hex;
 
+use crate::hardening::{decrypt_note_memo, MEMO_MAGIC, MEMO_RECORD_LEN};
 use crate::{fill_os_random, Note, Prepared, SResult, Wallet};
 
 /// Fixed-size stack buffer scrubbed with volatile zero writes on drop so
@@ -413,6 +414,10 @@ pub fn recover_wallet_from_seed_and_wires(
 ) -> SResult<Wallet> {
     let mut wallet = Wallet::from_seed(network, seed);
     let (sk, my_pk) = wallet.stark_keypair();
+    // The MCPM1 viewing key is also derived purely from the seed, so an
+    // incoming memo payment is recoverable from the seed alone too.
+    let (view_sk, _) = wallet.viewing_keypair();
+    let view_sk = ZeroizeBuf(view_sk);
     let my_acct = wallet.btc_key()?.compressed_pubkey();
     let mut spent_nullifiers: BTreeSet<[u8; 32]> = BTreeSet::new();
     let mut seen_commitments: BTreeSet<[u8; 32]> = BTreeSet::new();
@@ -461,10 +466,18 @@ pub fn recover_wallet_from_seed_and_wires(
         wallet.leaves.push(st.new_commitments[0]);
         wallet.leaves.push(st.new_commitments[1]);
 
-        if !pt.encrypted_memos.is_empty()
-            && pt.encrypted_memos.len() % SELF_RECOVERY_MEMO_LEN == 0
-        {
-            for chunk in pt.encrypted_memos.chunks_exact(SELF_RECOVERY_MEMO_LEN) {
+        // `encrypted_memos` is a mixed bundle (`MCPM1` 117-byte records and
+        // `MCSR1` 84-byte records, in either order). Walk it by magic instead
+        // of assuming pure `MCSR1`: memo sends carry both, and a pure-length
+        // gate would silently skip every recoverable note in them.
+        let memos = &pt.encrypted_memos;
+        let mut offset = 0usize;
+        while offset < memos.len() {
+            let rest = &memos[offset..];
+            if rest.len() >= SELF_RECOVERY_MEMO_LEN
+                && &rest[..5] == SELF_RECOVERY_MEMO_MAGIC.as_slice()
+            {
+                let chunk = &rest[..SELF_RECOVERY_MEMO_LEN];
                 for slot in 0u8..=1u8 {
                     let cm = &st.new_commitments[slot as usize];
                     if let Some(rec) = decrypt_self_recovery_memo(network, &seed, chunk, cm) {
@@ -490,6 +503,39 @@ pub fn recover_wallet_from_seed_and_wires(
                         }
                     }
                 }
+                offset += SELF_RECOVERY_MEMO_LEN;
+            } else if rest.len() >= MEMO_RECORD_LEN && &rest[..4] == MEMO_MAGIC.as_slice() {
+                let record = &rest[..MEMO_RECORD_LEN];
+                if let Ok(Some(memo)) = decrypt_note_memo(&view_sk.0, record) {
+                    if memo.network == network && memo.asset == st.asset && memo.amount > 0 {
+                        let check_digest = OutputNoteWitness {
+                            amount: memo.amount,
+                            pk_hash: my_pk,
+                            salt: memo.salt,
+                        }
+                        .commitment(network, memo.asset);
+                        let check_cm = check_digest.to_bytes();
+                        if let Some(slot) =
+                            st.new_commitments.iter().position(|cm| *cm == check_cm)
+                        {
+                            let leaf = base_leaf + slot;
+                            if seen_notes.insert((leaf, check_cm)) {
+                                let nf = hash_nullifier(network, &sk, &check_digest).to_bytes();
+                                wallet.notes.push(Note {
+                                    asset: memo.asset,
+                                    amount: memo.amount,
+                                    salt: memo.salt,
+                                    leaf,
+                                    spent: spent_nullifiers.contains(&nf),
+                                    confirmed: true,
+                                });
+                            }
+                        }
+                    }
+                }
+                offset += MEMO_RECORD_LEN;
+            } else {
+                break;
             }
         }
     }
