@@ -7,25 +7,43 @@ pub const GIB: f64 = 1_073_741_824.0;
 pub const MIB: f64 = 1_048_576.0;
 
 // ---------- mastercoin-stark v1 outer verifier structure ----------
-// Sources: rust/crates/mastercoin-stark/src/{config.rs,params.rs} on main:
+// Sources: rust/crates/mastercoin-stark/src/{air.rs,config.rs,params.rs}:
 // BabyBear + BinomialExtensionField<_,5>, SHA-256 FRI (ByteHash=Sha256,
 // CompressionFunctionFromHasher<Sha256,2,32>, SerializingHasher leaves),
 // FRI_LOG_BLOWUP=4, FRI_NUM_QUERIES=34, FRI_MAX_LOG_ARITY=3,
 // FRI_LOG_FINAL_POLY_LEN=0, TRACE_HEIGHT=128, EXPECTED_PROOF_DEGREE_BITS=8,
 // TransferAir: 2276 constraints, 1556 batched openings (params.rs comment),
-// proof size cap MAX_STARK_PROOF_BYTES area = 262144 (MAX_INNER at line 93;
-// v1 cap documented adjacent as 256 KiB).
+// proof size cap 262144 (256 KiB). Trace width is pinned, not a free
+// parameter: air.rs `pub const WIDTH: usize = C_RBITS + 16` = 450
+// Poseidon2 columns (Poseidon2Cols<_,24,7,1,4,21>) + 158 side columns
+// = 608. PUBLIC_INPUTS_LEN = 69 (params.rs). The PCS/MMCS are hiding
+// variants (HidingFriPcs with NUM_RANDOM_CODEWORDS = 5 random codewords;
+// MerkleTreeHidingMmcs<..., 2, 32, 4> with 4-limb leaf salts), whose
+// openings/salts a purely structural count easily under-prices — so
+// proof/input size below uses the proof length measured by the
+// mastercoin-stark test `valid_proof_verifies_and_fits_cap` on this
+// checkout, with the structural count kept as a labelled lower bound.
 pub const MS_DEGREE_BITS: usize = 8;
 pub const MS_LOG_BLOWUP: usize = 4;
 pub const MS_QUERIES: usize = 34;
 pub const MS_LOG_ARITY: usize = 3;
 pub const MS_CONSTRAINTS: usize = 2276;
 pub const MS_BATCHED_OPENINGS: usize = 1556;
-/// Assumed opened trace-row width in BabyBear elements (ACTUAL WIDTH is
-/// AIR-dependent; sensitivity 64..=256 reported alongside).
-pub const MS_TRACE_WIDTH: usize = 128;
-pub const MS_TRACE_WIDTH_LOW: usize = 64;
-pub const MS_TRACE_WIDTH_HIGH: usize = 256;
+/// Pinned opened trace-row width in BabyBear elements
+/// (`mastercoin-stark/src/air.rs`: `WIDTH = C_RBITS + 16` = 608).
+pub const MS_TRACE_WIDTH: usize = 608;
+/// Public inputs per v1 proof (`mastercoin-stark/src/params.rs`:
+/// `PUBLIC_INPUTS_LEN`), each one 32-bit BabyBear word on the wire.
+pub const MS_PUBLIC_INPUTS: usize = 69;
+/// Serialized v1 TransferAir proof length on this checkout
+/// (`valid_proof_verifies_and_fits_cap`, mastercoin-stark attack
+/// suite). The length varies run to run — 236,489..=240,265 B over
+/// five runs — so the largest measured sample is used, keeping
+/// input/on-chain accounting from undercounting.
+pub const MS_PROOF_BYTES_MEASURED: usize = 240_265;
+/// Garbled-circuit input bits for a real v1 proof: proof bits plus
+/// public-input bits.
+pub const MS_INPUT_BITS_MEASURED: usize = MS_PROOF_BYTES_MEASURED * 8 + MS_PUBLIC_INPUTS * 32;
 /// Average ext-field muls per AIR constraint at OOD evaluation.
 pub const MS_EXT_MULS_PER_CONSTRAINT: usize = 2;
 /// Ext muls per FRI fold of an arity-8 point set (fold polynomial eval).
@@ -51,6 +69,9 @@ pub struct MsModel {
     pub ext_muls: usize,
     pub ext_adds: usize,
     // proof / input accounting
+    /// Structural lower bound from the openings counted below.
+    pub proof_bytes_structural: usize,
+    /// Headline proof size: the measured serialized v1 proof.
     pub proof_bytes: usize,
     pub input_bits: usize,
 }
@@ -85,18 +106,24 @@ pub fn mastercoin_stark_model(trace_width: usize) -> MsModel {
         + MS_QUERIES * fri_depths.len() * MS_EXT_MULS_PER_FOLD
         + 1000;
     let ext_adds = ext_muls; // same order; adds are ~25x cheaper per ext op, kept for completeness
-    // Proof bytes modelled from the same openings:
-    // per query: paths (node hashes * 32B) + leaves (trace row + quotient
-    // values + 3 FRI sibling sets); one-time: commitments (4*32B), OOD
-    // evaluations (openings count * ext size is already inside leaves for
-    // FRI; add trace OOD rows 2*trace_width*4), final poly (5*4B), PoW nonces.
+    // Proof bytes modelled from the same openings (structural lower
+    // bound): per query: paths (node hashes * 32B) + leaves (trace row
+    // + quotient values + 3 FRI sibling sets); one-time: commitments
+    // (4*32B), trace OOD rows as extension elements (trace_local /
+    // trace_next are Challenge = BinomialExtensionField<_,5>, 20 B per
+    // column — see mastercoin-stark proof_inspect.rs), final poly
+    // (5*4B), PoW nonces. This bound omits hiding-PCS random-codeword
+    // openings and MMCS leaf salts, so the headline proof/input sizes
+    // are the measured serialized proof (MS_PROOF_BYTES_MEASURED),
+    // never the smaller structural number.
     let per_query_bytes = node_hashes_per_query * 32
         + trace_width * 4
         + 32 * 5 * 4
         + fri_depths.len() * 8 * 5 * 4;
-    let proof_bytes = MS_QUERIES * per_query_bytes + 4 * 32 + 2 * trace_width * 4 + 20 + 64;
-    // Garbled-circuit input = proof bits + public inputs (model 64 field elems).
-    let input_bits = proof_bytes * 8 + 64 * 32;
+    let proof_bytes_structural = MS_QUERIES * per_query_bytes + 4 * 32 + 2 * trace_width * 20 + 20 + 64;
+    let proof_bytes = MS_PROOF_BYTES_MEASURED;
+    // Garbled-circuit input = proof bits + public inputs (69 field elems).
+    let input_bits = proof_bytes * 8 + MS_PUBLIC_INPUTS * 32;
     MsModel {
         trace_width,
         lde_log,
@@ -105,6 +132,7 @@ pub fn mastercoin_stark_model(trace_width: usize) -> MsModel {
         total_compressions,
         ext_muls,
         ext_adds,
+        proof_bytes_structural,
         proof_bytes,
         input_bits,
     }
@@ -190,12 +218,29 @@ pub const THRESH_GARBLE_SECONDS_8C: f64 = 120.0;
 pub fn table_bytes(and_gates: u64, bytes_per_and: usize, instances: u64) -> f64 {
     and_gates as f64 * bytes_per_and as f64 * instances as f64
 }
-/// Input-label data a watcher/evaluator holds per instance: one active
-/// label (16 B) per input bit, plus the garbler's 2-label translation
-/// entries where translation happens off-chain (modelled as 2 x 16 B/bit
-/// for the party storing the translation table).
+/// Active input labels per instance: one 16-byte label per input bit.
+/// This is only the label *transfer* size — it is not what an
+/// evaluator/watcher must store to run the circuit (see
+/// [`watcher_bytes`]) and not the translation table (see
+/// [`input_translation_bytes`]).
 pub fn input_label_bytes(input_bits: u64) -> f64 {
     input_bits as f64 * 16.0
+}
+
+/// Input translation table per instance: both labels (2 x 16 B) per
+/// input bit, held by whichever party translates published input
+/// bits into evaluator labels.
+pub fn input_translation_bytes(input_bits: u64) -> f64 {
+    input_bits as f64 * 32.0
+}
+
+/// Total per-instance data a light watcher/evaluator must hold to
+/// evaluate the garbled circuit and extract the output (disprove)
+/// label: the garbled tables (`gc.tables`, required by `evaluate`)
+/// plus the active input labels. Input labels alone give no
+/// evaluation or fraud-detection capability.
+pub fn watcher_bytes(and_gates: u64, bytes_per_and: usize, input_bits: u64) -> f64 {
+    table_bytes(and_gates, bytes_per_and, 1) + input_label_bytes(input_bits)
 }
 
 #[cfg(test)]
@@ -226,6 +271,43 @@ mod tests {
         let m = mastercoin_stark_model(MS_TRACE_WIDTH);
         assert!(m.proof_bytes < 262_144, "model proof {} exceeds repo 256 KiB cap", m.proof_bytes);
         assert!(m.ext_muls > MS_CONSTRAINTS);
+    }
+
+    #[test]
+    fn model_uses_pinned_width_and_measured_proof() {
+        // air.rs WIDTH = C_RBITS + 16 = 608; params.rs PUBLIC_INPUTS_LEN = 69.
+        assert_eq!(MS_TRACE_WIDTH, 608);
+        assert_eq!(MS_PUBLIC_INPUTS, 69);
+        assert_eq!(MS_INPUT_BITS_MEASURED, 1_924_328);
+        let m = mastercoin_stark_model(MS_TRACE_WIDTH);
+        assert_eq!(m.trace_width, 608);
+        assert_eq!(m.proof_bytes, MS_PROOF_BYTES_MEASURED);
+        assert_eq!(m.input_bits, MS_INPUT_BITS_MEASURED);
+        // The structural count must stay a lower bound, never the headline.
+        assert!(m.proof_bytes_structural < m.proof_bytes);
+        // On-chain totals at the measured input size.
+        let wots = on_chain(m.input_bits as u64, WINTERNITZ_VB_PER_INPUT_BIT_CALIBRATED);
+        assert_eq!(wots.total_vb, 14_523_446);
+        assert_eq!(wots.standard_txs_for_publication, 146);
+        let lamp = on_chain(m.input_bits as u64, LAMPORT_VB_PER_INPUT_BIT_FLOOR);
+        assert_eq!(lamp.total_vb, 63_506_024);
+    }
+
+    #[test]
+    fn watcher_storage_includes_garbled_tables() {
+        // Labels alone are the transfer size; a watcher that cannot
+        // hold gc.tables cannot evaluate or produce a disprove label.
+        assert_eq!(input_translation_bytes(100), 2.0 * input_label_bytes(100));
+        for &(and_gates, bits) in &[(175_400_000u64, 520_832u64), (218_000_000, 564_552)] {
+            let w = watcher_bytes(and_gates, 16, bits);
+            assert!(w > table_bytes(and_gates, 16, 1));
+            assert!(
+                w / MIB > THRESH_LIGHT_WATCHER_MIB,
+                "WHIR watcher storage {:.0} MiB must fail the 64 MiB sub-clause",
+                w / MIB
+            );
+            assert!(input_label_bytes(bits) / MIB <= THRESH_LIGHT_WATCHER_MIB);
+        }
     }
 
     #[test]

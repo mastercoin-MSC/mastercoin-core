@@ -3,14 +3,14 @@
 //! table and the three-threshold verdict. Run:
 //!   cargo run --release --manifest-path rust/Cargo.toml --bin garbled-bench
 
-use mastercoin_garbled_bench::circuit::{bytes_to_word_bits, u32_bits_le, word_bits_to_bytes, Circuit};
+use mastercoin_garbled_bench::circuit::{u32_bits_le, word_bits_to_bytes, Circuit};
 use mastercoin_garbled_bench::entropy::Drbg;
 use mastercoin_garbled_bench::extrapolate as ex;
 use mastercoin_garbled_bench::field_circuits as fc;
 use mastercoin_garbled_bench::garble::{evaluate, garble, Prf, Scheme};
 use mastercoin_garbled_bench::sha256_circuit::{
     blake3_compression_circuit, sha256_compression_circuit, sha256_hash_circuit,
-    sha256_p3_two_block_circuit,
+    sha256_hash_input_bits, sha256_p3_two_block_circuit,
 };
 use std::time::Instant;
 
@@ -85,10 +85,7 @@ fn main() {
     // --- correctness spot check visible in bench output ---
     let hash_circuit_abc = sha256_hash_circuit(3);
     {
-        let mut free = bytes_to_word_bits(b"abc");
-        while free.len() % 32 != 0 {
-            free.push(false);
-        }
+        let free = sha256_hash_input_bits(b"abc");
         let full = hash_circuit_abc.full_inputs(&free);
         let out = hash_circuit_abc.eval_plain(&full);
         println!(
@@ -168,19 +165,23 @@ fn main() {
     let rate_hg = all.iter()
         .filter(|m| m.name == "sha256-compress-1block" && m.scheme == Scheme::HalfGates && m.prf == Prf::Sha256)
         .map(|m| m.and as f64 / m.garble_s).next().unwrap();
+    // Fastest measured PFHG rate across PRFs, for the best-case verdict.
+    let rate_pfhg_best = all.iter()
+        .filter(|m| m.name == "sha256-compress-1block" && m.scheme == Scheme::Pfhg)
+        .map(|m| m.and as f64 / m.garble_s).fold(0.0f64, f64::max);
     println!("sha256_compression_and={sha_and} blake3_compression_and={blake_and}");
-    println!("measured_single_thread_garble_and_per_s: pfhg_sha256={rate_pfhg:.0} hg_sha256={rate_hg:.0}");
+    println!("measured_single_thread_garble_and_per_s: pfhg_sha256={rate_pfhg:.0} hg_sha256={rate_hg:.0} pfhg_best_prf={rate_pfhg_best:.0}");
 
     // --- extrapolation (a) mastercoin-stark ---
     println!("\n## extrapolation (a) mastercoin-stark v1 outer verifier (BabyBear^5 + SHA-256 FRI)");
-    for width in [ex::MS_TRACE_WIDTH_LOW, ex::MS_TRACE_WIDTH, ex::MS_TRACE_WIDTH_HIGH] {
+    for width in [ex::MS_TRACE_WIDTH] {
         let model = ex::mastercoin_stark_model(width);
         let total_and = ex::ms_total_and(&model, sha_and, ext_mul_and, ext_add_and) as u64;
         let hash_and = model.total_compressions * sha_and;
         let field_and = total_and as usize - hash_and;
         println!(
-            "width={width}: compressions={} hash_AND={} ext_muls={} field_AND={} total_AND={} proof_bytes_model={} input_bits={}",
-            model.total_compressions, hash_and, model.ext_muls, field_and, total_and, model.proof_bytes, model.input_bits
+            "width={width} (pinned, mastercoin-stark air.rs WIDTH): compressions={} hash_AND={} ext_muls={} field_AND={} total_AND={} proof_bytes_structural_lower_bound={} proof_bytes_measured={} input_bits={}",
+            model.total_compressions, hash_and, model.ext_muls, field_and, total_and, model.proof_bytes_structural, model.proof_bytes, model.input_bits
         );
         for (scheme, rate) in [(Scheme::Pfhg, rate_pfhg), (Scheme::HalfGates, rate_hg)] {
             for instances in [1u64, 40, 100] {
@@ -196,7 +197,10 @@ fn main() {
             ex::WINTERNITZ_VB_PER_INPUT_BIT_CALIBRATED, wots.assert_vb, wots.challenge_vb, wots.input_publication_vb, wots.disprove_vb, wots.total_vb, wots.total_vb as f64 / 1000.0, wots.standard_txs_for_publication);
         println!("  onchain Lamport(floor {:.0} vB/bit): TOTAL_vB={} ({:.0} kvB, {} std txs)",
             ex::LAMPORT_VB_PER_INPUT_BIT_FLOOR, lamp.total_vb, lamp.total_vb as f64 / 1000.0, lamp.standard_txs_for_publication);
-        println!("  input_labels_per_instance_MiB={:.1}", ex::input_label_bytes(model.input_bits as u64) / ex::MIB);
+        println!("  input_labels_per_instance_MiB={:.1} input_translation_table_MiB={:.1} watcher_total_GiB(tables+labels,PFHG 1x)={:.2}",
+            ex::input_label_bytes(model.input_bits as u64) / ex::MIB,
+            ex::input_translation_bytes(model.input_bits as u64) / ex::MIB,
+            ex::watcher_bytes(total_and, 16, model.input_bits as u64) / ex::GIB);
     }
 
     // --- extrapolation (b) WHIR cross-check ---
@@ -215,9 +219,10 @@ fn main() {
             let lamp = ex::on_chain(r.input_bits, ex::LAMPORT_VB_PER_INPUT_BIT_FLOOR);
             println!("  onchain Winternitz: TOTAL_vB={} ({:.0} kvB)  Lamport floor: TOTAL_vB={} ({:.0} kvB)",
                 wots.total_vb, wots.total_vb as f64 / 1000.0, lamp.total_vb, lamp.total_vb as f64 / 1000.0);
-            println!("  garble_time_s@measured_pfhg_rate: 1core={:.0} 8core_ideal={:.0}; input_labels_MiB={:.1}",
+            println!("  garble_time_s@measured_pfhg_rate: 1core={:.0} 8core_ideal={:.0}; input_labels_MiB={:.1} watcher_total_GiB(tables+labels,PFHG 1x)={:.2}",
                 r.and_gates as f64 / rate_pfhg, r.and_gates as f64 / rate_pfhg / 8.0,
-                ex::input_label_bytes(r.input_bits) / ex::MIB);
+                ex::input_label_bytes(r.input_bits) / ex::MIB,
+                ex::watcher_bytes(r.and_gates, 16, r.input_bits) / ex::GIB);
         }
     }
 
@@ -241,14 +246,15 @@ fn main() {
         let gib_1x = ex::table_bytes(and_gates, 16, 1) / ex::GIB;
         let gib_40x = ex::table_bytes(and_gates, 16, 40) / ex::GIB;
         let mib_labels = ex::input_label_bytes(input_bits) / ex::MIB;
+        let mib_watcher = ex::watcher_bytes(and_gates, 16, input_bits) / ex::MIB;
         let oc = ex::on_chain(input_bits, ex::WINTERNITZ_VB_PER_INPUT_BIT_CALIBRATED);
         let kvb = oc.total_vb as f64 / 1000.0;
-        let t8 = and_gates as f64 / rate_pfhg / 8.0;
-        println!("\nVERDICT[{name}] (best case for garbling: PFHG 16B/AND, Winternitz, ideal 8-core instance parallelism)");
+        let t8 = and_gates as f64 / rate_pfhg_best / 8.0;
+        println!("\nVERDICT[{name}] (best case for garbling: PFHG 16B/AND at fastest measured PRF rate, Winternitz, ideal 8-core instance parallelism)");
         println!("  (i)  off-chain table/instance: 1x={gib_1x:.2} GiB, 40x C&C={gib_40x:.1} GiB vs <= {} GiB => {}", ex::THRESH_OFFCHAIN_GIB,
             if gib_40x <= ex::THRESH_OFFCHAIN_GIB { "PASS" } else if gib_1x <= ex::THRESH_OFFCHAIN_GIB { "PASS@1x-only/FAIL@C&C" } else { "FAIL" });
-        println!("       light-watcher input labels: {mib_labels:.1} MiB vs <= {} MiB => {}", ex::THRESH_LIGHT_WATCHER_MIB,
-            if mib_labels <= ex::THRESH_LIGHT_WATCHER_MIB { "PASS" } else { "FAIL" });
+        println!("       light-watcher storage (gc.tables + input labels; labels alone {mib_labels:.1} MiB cannot evaluate): {mib_watcher:.0} MiB vs <= {} MiB => {}", ex::THRESH_LIGHT_WATCHER_MIB,
+            if mib_watcher <= ex::THRESH_LIGHT_WATCHER_MIB { "PASS" } else { "FAIL" });
         println!("  (ii) on-chain worst-case dispute total: {kvb:.0} kvB vs <= {} kvB => {}", ex::THRESH_ONCHAIN_KVB,
             if kvb <= ex::THRESH_ONCHAIN_KVB { "PASS" } else { "FAIL" });
         println!("  (iii) garbling time/instance 8 cores (measured rate, idealised): {t8:.0} s vs <= {} s => {}", ex::THRESH_GARBLE_SECONDS_8C,

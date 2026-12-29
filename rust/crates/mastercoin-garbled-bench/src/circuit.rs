@@ -157,6 +157,20 @@ impl Circuit {
         }
         self.outputs.iter().map(|&o| w[o as usize]).collect()
     }
+    /// Plain value of every wire (inputs, intermediates, outputs).
+    pub fn eval_plain_wires(&self, inputs: &[bool]) -> Vec<bool> {
+        assert_eq!(inputs.len(), self.num_inputs);
+        let mut w = vec![false; self.num_wires()];
+        w[..self.num_inputs].copy_from_slice(inputs);
+        for (i, g) in self.gates.iter().enumerate() {
+            let out = self.num_inputs + i;
+            w[out] = match *g {
+                Gate::Xor(a, b) => w[a as usize] ^ w[b as usize],
+                Gate::And(a, b) => w[a as usize] && w[b as usize],
+            };
+        }
+        w
+    }
     /// full input assignment given only the non-constant inputs in wire order
     pub fn full_inputs(&self, free_inputs: &[bool]) -> Vec<bool> {
         let mut w = vec![false; self.num_inputs];

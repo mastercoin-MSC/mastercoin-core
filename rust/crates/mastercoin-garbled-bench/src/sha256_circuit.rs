@@ -105,14 +105,34 @@ pub fn sha256_compression_circuit() -> Circuit {
     b.finish(outputs)
 }
 
-/// Circuit hashing `msg_len` input bytes with FIPS padding.
-/// Input wires: msg_len/4 big-endian words as LE-bit words (msg_len % 4 == 0
-/// or a final partial word whose unused low bytes must be supplied as the
-/// padding dictates — for this harness msg is padded by constant words
-/// built from `msg_len` only; free inputs are exactly msg bytes packed
-/// into ceil(msg_len/4) words, unused trailing bits ignored by masking
-/// with constants via AND-free selection: we instead require the caller
-/// to zero them, and OR-in the 0x80 byte through XOR with constants).
+/// Free-input bits for [`sha256_hash_circuit`], in circuit order:
+/// exactly `msg.len() * 8` bits — the message bytes packed into
+/// big-endian words, each word in little-endian bit order, with the
+/// padding bits of a final partial word omitted (they are circuit
+/// constants, not inputs).
+pub fn sha256_hash_input_bits(msg: &[u8]) -> Vec<bool> {
+    let mut out = Vec::with_capacity(msg.len() * 8);
+    for wi in 0..msg.len().div_ceil(4) {
+        let mut chunk = [0u8; 4];
+        let n = (msg.len() - wi * 4).min(4);
+        chunk[..n].copy_from_slice(&msg[wi * 4..wi * 4 + n]);
+        let word = u32::from_be_bytes(chunk);
+        for j in 0..32 {
+            // LE bit j of the BE word belongs to byte wi*4 + (3 - j/8).
+            if wi * 4 + (3 - j / 8) < msg.len() {
+                out.push((word >> j) & 1 == 1);
+            }
+        }
+    }
+    out
+}
+
+/// Circuit hashing `msg_len` input bytes with FIPS 180-4 padding.
+/// Exactly `msg_len * 8` free input wires are allocated (see
+/// [`sha256_hash_input_bits`] for their order); every padding bit —
+/// the `0x80` byte, zero fill, and the 64-bit length — is wired
+/// directly from circuit constants, so a prover cannot supply or
+/// flip any padding bit.
 pub fn sha256_hash_circuit(msg_len: usize) -> Circuit {
     let total_bits = msg_len * 8;
     let padded_len = ((msg_len + 9 + 63) / 64) * 64;
@@ -120,30 +140,25 @@ pub fn sha256_hash_circuit(msg_len: usize) -> Circuit {
     let n_words_total = padded_len / 4;
     let n_input_words = msg_len.div_ceil(4);
     let mut b = Builder::new();
-    let input_words = words_of(&mut b, n_input_words);
-    // Build padded word list: byte stream = msg || 0x80 || 0* || len_be64
+    // Allocate exactly the message bits, in sha256_hash_input_bits order.
+    // (No gates are created in this loop: constants are the reserved
+    // wires 0/1, so input allocation stays ahead of all gates.)
     let mut padded_bytes = vec![0u8; padded_len];
     padded_bytes[msg_len] = 0x80;
     padded_bytes[padded_len - 8..].copy_from_slice(&(total_bits as u64).to_be_bytes());
     let mut words: Vec<Word> = Vec::with_capacity(n_words_total);
     for wi in 0..n_words_total {
         if wi < n_input_words {
-            // constant XOR mask injects padding bits that fall inside the
-            // final input word (caller supplies those bit positions as 0);
-            // bytes wholly within msg contribute mask 0.
-            let mut mask = 0u32;
-            for byte_idx in 0..4 {
-                let pos = wi * 4 + byte_idx;
-                if pos >= msg_len {
-                    mask |= (padded_bytes[pos] as u32) << (24 - 8 * byte_idx);
+            let mut word: Word = Vec::with_capacity(32);
+            for j in 0..32 {
+                let pos = wi * 4 + (3 - j / 8);
+                if pos < msg_len {
+                    word.push(b.input());
+                } else {
+                    word.push(b.constant((padded_bytes[pos] >> (j % 8)) & 1 == 1));
                 }
             }
-            if mask == 0 {
-                words.push(input_words[wi].clone());
-            } else {
-                let mw = const_word(&mut b, mask);
-                words.push((0..32).map(|j| b.xor(input_words[wi][j], mw[j])).collect());
-            }
+            words.push(word);
         } else {
             let v = u32::from_be_bytes([
                 padded_bytes[4 * wi],
@@ -247,12 +262,8 @@ mod tests {
 
     fn run_hash_circuit(msg: &[u8]) -> Vec<u8> {
         let circuit = sha256_hash_circuit(msg.len());
-        let mut free = bytes_to_word_bits(msg);
-        // pad free bits to whole words
-        while free.len() % 32 != 0 {
-            free.push(false);
-        }
-        // bytes_to_word_bits on a partial final word places bytes high; matches builder convention
+        let free = sha256_hash_input_bits(msg);
+        assert_eq!(free.len(), msg.len() * 8);
         let full = circuit.full_inputs(&free);
         let out = circuit.eval_plain(&full);
         word_bits_to_bytes(&out)
@@ -306,6 +317,57 @@ mod tests {
         for i in 0..16 {
             assert_eq!(bits_to_u32_le(&out[32 * i..32 * i + 32]), plain[i], "word {i}");
         }
+    }
+
+    /// Padding-forgery attack: when `msg_len % 4 != 0` there must be
+    /// no free wire a prover can set to hash non-FIPS padding. The
+    /// circuit allocates exactly the message bits, matches the plain
+    /// hash at every length class, and garbled evaluation of "abc"
+    /// (the old 32-free-bit layout) yields the FIPS digest.
+    #[test]
+    fn hash_circuit_padding_is_constant_not_free() {
+        for &len in &[0usize, 1, 2, 3, 4, 5, 6, 7, 8, 55, 56, 57, 63, 64, 65, 119, 120, 127, 128] {
+            let circuit = sha256_hash_circuit(len);
+            assert_eq!(
+                circuit.free_input_count(),
+                len * 8,
+                "msg_len={len}: free inputs must be exactly the message bits"
+            );
+            let msg: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(37).wrapping_add(11)).collect();
+            assert_eq!(run_hash_circuit(&msg), crate::sha256::sha256(&msg), "msg_len={len}");
+        }
+        // Every free bit is a message bit: flipping byte/bit of the
+        // message through the input helper hashes the mutated message.
+        let base = b"abc";
+        for byte in 0..3 {
+            for bit in 0..8 {
+                let mut m = *base;
+                m[byte] ^= 1 << bit;
+                assert_eq!(run_hash_circuit(&m), crate::sha256::sha256(&m));
+            }
+        }
+        // Garbled path, as a prover/evaluator pair would run it.
+        use crate::entropy::Drbg;
+        use crate::garble::{evaluate, garble, Prf, Scheme};
+        let circuit = sha256_hash_circuit(3);
+        let (gc, secrets) = garble(&circuit, Scheme::Pfhg, Prf::Blake3, &mut Drbg::new_seeded());
+        let full = circuit.full_inputs(&sha256_hash_input_bits(b"abc"));
+        let (bits, _) = evaluate(&circuit, &gc, &secrets.input_labels(&full));
+        assert_eq!(
+            hex(&word_bits_to_bytes(&bits)),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "too many free inputs")]
+    fn hash_circuit_rejects_padding_bits_as_inputs() {
+        // The pre-fix layout accepted 32 free bits for a 3-byte
+        // message; the extra 8 were the forgeable padding byte.
+        let circuit = sha256_hash_circuit(3);
+        let mut free = sha256_hash_input_bits(b"abc");
+        free.extend([true; 8]);
+        let _ = circuit.full_inputs(&free);
     }
 
     #[test]
