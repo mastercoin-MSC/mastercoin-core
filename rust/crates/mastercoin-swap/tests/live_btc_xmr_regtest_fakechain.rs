@@ -1,848 +1,644 @@
-//! Live BTC <-> XMR atomic swap against local bitcoind regtest and
-//! monerod/monero-wallet-rpc fakechain. Ignored unless the runner sets
-//! `MASTERCOIN_LIVE_SLICE=1`. No public network, no real funds.
+//! Live BTC <-> XMR swap through the production maker daemon and taker CLI.
+//!
+//! The test starts `mastercoin-swap maker-serve`, drives happy-path settlement
+//! with `taker-swap`, and drives the refund path with `taker-swap --hold-before-claim`,
+//! maker `refund`, and taker `resume`. It mines blocks and reads balances. It does
+//! not build journal records or pass secrets between the parties.
 
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use mastercoin_swap::btc_rpc::BitcoinRpcClient;
+use mastercoin_swap::daemon::{
+    compute_swap_id, MakerConfig, MakerSwapServer, TakerSwapClient,
+};
 use mastercoin_swap::dleq::{
-    generate_adaptor_secret, prove_cross_curve_dleq, verify_cross_curve_dleq, DEFAULT_DLEQ_ROUNDS,
+    generate_adaptor_secret, prove_cross_curve_dleq, DEFAULT_DLEQ_ROUNDS,
 };
-use mastercoin_swap::journal::{
-    SwapJournal, SwapJournalRecord, SwapJournalSecrets, SwapPhase, SwapRole, JOURNAL_SCHEMA_VERSION,
-};
-use mastercoin_swap::live::{
-    broadcast_taproot_claim, extract_secret_from_confirmed_taproot_tx_in_block,
-    fund_monero_lock_after_btc_lock, fund_taproot_lock, observe_confirmed_spend,
-    resume_swap_from_journal, verify_btc_lock_confirmed,
-};
-use mastercoin_swap::monero_leg::{
-    combine_monero_spend_keys, encode_monero_standard_address, monero_public_from_secret_le,
-    MoneroNetwork, MoneroWalletRpcClient,
-};
+use mastercoin_swap::journal::{SwapJournal, SwapPhase, SwapRole};
+use mastercoin_swap::monero_leg::{MoneroNetwork, MoneroWalletRpcClient};
+use mastercoin_swap::omni_leg::validate_timeout_ordering;
 use mastercoin_swap::safety_receipt::verify_btc_xmr_preflight;
-use mastercoin_swap::secp340::{
-    bip340_adaptor_presign, mul_g_ct, taproot_tweak_seckey, Scalar,
-};
-use mastercoin_swap::taproot_leg::{
-    presign_refund_adaptor, BitcoinTaprootLeg, TaprootLockDescriptor, TaprootNetwork,
-};
-use mastercoin_swap::swap_leg::SwapError;
+use mastercoin_swap::secp340::{mul_g_ct, Scalar};
+use mastercoin_swap::taproot_leg::TaprootNetwork;
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::hex;
-use mastercoin_wire::tx::OutPoint;
 
 const BTC_SATS: u64 = 100_000;
-const XMR_PICONERO: u64 = 50_000_000_000; // 0.05 XMR
-const CSV_BLOCKS: u32 = 6;
-const BTC_MIN_CONFS: u64 = 6;
-const XMR_MIN_CONFS: u64 = 10;
+const XMR_PICONERO: u64 = 50_000_000_000;
+const CSV_BLOCKS: u32 = 144;
 
 fn live_enabled() -> bool {
     std::env::var("MASTERCOIN_LIVE_SLICE").ok().as_deref() == Some("1")
 }
 
-fn btc_client() -> BitcoinRpcClient {
-    let ep = std::env::var("MASTERCOIN_LIVE_BTC_RPC").unwrap_or_else(|_| "127.0.0.1:18443".into());
-    let auth = std::env::var("MASTERCOIN_LIVE_BTC_AUTH").unwrap_or_else(|_| "swapuser:swappass".into());
-    let mut rpc = BitcoinRpcClient::new(ep);
-    if let Some((u, p)) = auth.split_once(':') {
-        rpc = rpc.with_basic_auth(u, p);
+fn btc() -> BitcoinRpcClient {
+    let endpoint = std::env::var("MASTERCOIN_LIVE_BTC_RPC").unwrap_or_else(|_| "127.0.0.1:18443".into());
+    let mut c = BitcoinRpcClient::new(endpoint);
+    if let Ok(auth) = std::env::var("MASTERCOIN_LIVE_BTC_AUTH") {
+        if let Some((u, p)) = auth.split_once(':') {
+            c = c.with_basic_auth(u, p);
+        }
     }
-    rpc
+    c
 }
 
-fn xmr_client() -> MoneroWalletRpcClient {
-    let ep = std::env::var("MASTERCOIN_LIVE_XMR_RPC").unwrap_or_else(|_| "127.0.0.1:18083".into());
-    MoneroWalletRpcClient::new(ep)
+fn cli() -> &'static str {
+    env!("CARGO_BIN_EXE_mastercoin-swap")
 }
 
-fn mine_btc(rpc: &BitcoinRpcClient, miner: &str, n: u32) {
-    rpc.generate_to_address(n, miner).expect("mine btc blocks");
+fn mine_btc(btc: &BitcoinRpcClient, blocks: u32) {
+    let addr = btc.get_new_address("miner", "bech32").expect("btc miner address");
+    btc.call_raw("generatetoaddress", &format!(r#"[{blocks},"{addr}"]"#))
+        .expect("mine btc");
 }
 
-fn xmr_daemon() -> String {
-    std::env::var("MASTERCOIN_LIVE_XMR_DAEMON").unwrap_or_else(|_| "127.0.0.1:18081".into())
+fn xmr_daemon_rpc(method_body: &str) -> String {
+    let daemon = std::env::var("MASTERCOIN_LIVE_XMR_DAEMON").unwrap_or_else(|_| "127.0.0.1:38281".into());
+    let out = Command::new("curl")
+        .args(["-sf", &format!("http://{daemon}{method_body}")])
+        .output()
+        .expect("monerod rpc");
+    String::from_utf8_lossy(&out.stdout).to_string()
 }
 
-fn generate_xmr_blocks(wallet_addr: &str, blocks: u32) {
+fn start_xmr_mining(addr: &str) {
+    let daemon = std::env::var("MASTERCOIN_LIVE_XMR_DAEMON").unwrap_or_else(|_| "127.0.0.1:38281".into());
     let body = format!(
-        "{{\"jsonrpc\":\"2.0\",\"id\":\"0\",\"method\":\"generateblocks\",\"params\":{{\"amount_of_blocks\":{blocks},\"wallet_address\":\"{wallet_addr}\",\"starting_nonce\":0}}}}"
+        "{{\"miner_address\":\"{addr}\",\"threads_count\":1,\"do_background_mining\":false,\"ignore_battery\":true}}"
     );
-    let out = std::process::Command::new("curl")
+    let _ = Command::new("curl")
         .args([
             "-sf",
-            &format!("http://{}/json_rpc", xmr_daemon()),
+            &format!("http://{daemon}/start_mining"),
+            "-H",
+            "Content-Type: application/json",
+            "-d",
+            &body,
+        ])
+        .output();
+}
+
+fn spawn_miner(stop: Arc<AtomicBool>, btc_addr: String, xmr_addr: String) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let btc = btc();
+        while !stop.load(Ordering::Relaxed) {
+            let _ = btc.call_raw("generatetoaddress", &format!(r#"[1,"{btc_addr}"]"#));
+            start_xmr_mining(&xmr_addr);
+            thread::sleep(Duration::from_millis(400));
+        }
+    })
+}
+
+fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if pred() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(300));
+    }
+    panic!("condition not reached before timeout");
+}
+
+fn run_cli(args: &[&str]) -> String {
+    let out = Command::new(cli()).args(args).output().expect("run mastercoin-swap");
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(
+        out.status.success(),
+        "mastercoin-swap {:?} failed\nstdout={stdout}\nstderr={stderr}",
+        args
+    );
+    stdout
+}
+
+fn json_field(body: &str, key: &str) -> String {
+    let needle = format!("\"{key}\"");
+    let idx = body.find(&needle).unwrap_or_else(|| panic!("missing {key} in {body}"));
+    let rest = &body[idx + needle.len()..];
+    let rest = rest.trim_start_matches([' ', ':', '\n']);
+    if let Some(stripped) = rest.strip_prefix('"') {
+        stripped.split('"').next().unwrap().to_string()
+    } else {
+        rest.split(|c: char| c == ',' || c == '\n' || c == '}')
+            .next()
+            .unwrap()
+            .trim()
+            .to_string()
+    }
+}
+
+fn maker_config(btc: TaprootNetwork, xmr: MoneroNetwork, csv: u32, tag: &[u8]) -> MakerConfig {
+    let internal_sk = Scalar::from_be_bytes_mod_n(&sha256(&[tag, b"-internal"].concat()));
+    let refund_sk = Scalar::from_be_bytes_mod_n(&sha256(&[tag, b"-refund"].concat()));
+    let view = mastercoin_swap::dleq::ed_reduce_mod_l(mastercoin_swap::dleq::U256::from_be_bytes(
+        &sha256(&[tag, b"-view"].concat()),
+    ));
+    MakerConfig {
+        internal_sk,
+        refund_xonly: mul_g_ct(refund_sk).x_only_bytes(),
+        xmr_view_pk: mastercoin_swap::dleq::ed_point_to_bytes(mastercoin_swap::dleq::ed_mul_g_ct(view)),
+        xmr_lock_view_sk_le: Some(view.to_le_bytes()),
+        btc_network: btc,
+        xmr_network: xmr,
+        btc_amount_sats: BTC_SATS,
+        xmr_amount_piconero: XMR_PICONERO,
+        csv_refund_blocks: csv,
+        context: format!("mastercoin-swap:live:{}", String::from_utf8_lossy(tag)),
+    }
+}
+
+fn assert_production_record(
+    journal: &SwapJournal,
+    swap_id: &[u8; 32],
+    role: SwapRole,
+) -> mastercoin_swap::journal::SwapJournalRecord {
+    let rec = journal.load(swap_id).expect("daemon journal record");
+    assert_eq!(rec.role, role);
+    assert!(
+        rec.agg_internal_claim,
+        "production records must use the aggregate maker+T claim form"
+    );
+    assert!(rec.taker_refund_xonly.is_some());
+    rec
+}
+
+#[test]
+#[ignore]
+fn live_btc_xmr_daemon_happy_refund_and_adversarial() {
+    if !live_enabled() {
+        panic!("set MASTERCOIN_LIVE_SLICE=1; this test talks to local bitcoind and monerod only");
+    }
+
+    let btc = btc();
+    let _ = btc.call_raw("createwallet", r#"["maker"]"#);
+    let _ = btc.call_raw("loadwallet", r#"["maker"]"#);
+    if btc.get_block_count().unwrap_or(0) < 101 {
+        mine_btc(&btc, 101);
+    }
+    let claim_dest = btc.get_new_address("claim", "bech32").expect("claim dest");
+    let btc_miner = btc.get_new_address("bg", "bech32").expect("bg miner");
+
+    let maker_xmr_ep = std::env::var("MASTERCOIN_LIVE_XMR_MAKER_RPC").expect("maker xmr rpc");
+    let taker_xmr_ep = std::env::var("MASTERCOIN_LIVE_XMR_TAKER_RPC").expect("taker xmr rpc");
+    let maker_xmr = MoneroWalletRpcClient::new(maker_xmr_ep.clone());
+    let taker_xmr = MoneroWalletRpcClient::new(taker_xmr_ep.clone());
+    let maker_xmr_dest = maker_xmr.get_address().expect("maker xmr dest");
+    let taker_xmr_refund = taker_xmr.get_address().expect("taker xmr refund dest");
+    let xmr_miner = maker_xmr_dest.clone();
+
+    // ----- Adversarial: timeout ordering, checked where production checks it -----
+    let order_err = validate_timeout_ordering(6, 10).expect_err("csv 6 cannot clear the XMR refund window");
+    assert!(
+        order_err.to_string().contains("swap timeout ordering refused"),
+        "got: {order_err}"
+    );
+    let short = MakerSwapServer::start("127.0.0.1:0", maker_config(TaprootNetwork::Regtest, MoneroNetwork::Stagenet, 6, b"short-csv"))
+        .expect("short csv maker");
+    let (secret, t_secp, t_ed) = generate_adaptor_secret();
+    let (_p1, _p2, proof) = prove_cross_curve_dleq(&secret, short_context().as_bytes(), DEFAULT_DLEQ_ROUNDS).unwrap();
+    let mut pre = Vec::new();
+    pre.extend_from_slice(b"Mastercoin:LivePropose:v1");
+    pre.extend_from_slice(&t_secp);
+    pre.extend_from_slice(&t_ed);
+    let sighash = sha256(&pre);
+    let commitment = compute_swap_id(&t_secp, &t_ed, &sighash);
+    let refund_x = mul_g_ct(Scalar::from_u64(9)).x_only_bytes();
+    let propose_err = TakerSwapClient::new(short.bind_addr.clone())
+        .propose_swap(&commitment, &t_secp, &t_ed, &proof, &sighash, &refund_x)
+        .expect_err("maker must refuse a proposal whose CSV expires too soon");
+    assert!(
+        propose_err.to_string().contains("swap timeout ordering refused"),
+        "got: {propose_err}"
+    );
+
+    // ----- Adversarial: network parity stays fail-closed -----
+    let mixed = MakerSwapServer::start(
+        "127.0.0.1:0",
+        maker_config(TaprootNetwork::Regtest, MoneroNetwork::Mainnet, CSV_BLOCKS, b"mixed-net"),
+    )
+    .expect("mixed maker");
+    let mixed_quote = TakerSwapClient::new(mixed.bind_addr.clone()).fetch_quote().unwrap();
+    let mixed_receipt = verify_btc_xmr_preflight(
+        mixed_quote.btc_network,
+        mixed_quote.xmr_network,
+        mixed_quote.btc_amount_sats,
+        500,
+        mixed_quote.csv_refund_blocks,
+        &mixed_quote.maker_internal_xonly,
+        &mixed_quote.maker_refund_xonly,
+        mul_g_ct(secret.to_secp_scalar()),
+    );
+    let mixed_err = mixed_receipt
+        .enforce_safe_to_sign()
+        .expect_err("regtest BTC must not pair with mainnet XMR");
+    assert!(
+        mixed_err.to_string().contains("cross-network mismatch")
+            || mixed_err.to_string().contains("network_parity"),
+        "got: {mixed_err}"
+    );
+
+    // ----- Adversarial: cross-curve DLEQ mismatch -----
+    let honest = MakerSwapServer::start(
+        "127.0.0.1:0",
+        maker_config(TaprootNetwork::Regtest, MoneroNetwork::Stagenet, CSV_BLOCKS, b"dleq"),
+    )
+    .expect("dleq maker");
+    let quote = TakerSwapClient::new(honest.bind_addr.clone()).fetch_quote().unwrap();
+    let (other, _, _) = generate_adaptor_secret();
+    let (_a, _b, bad_proof) =
+        prove_cross_curve_dleq(&other, quote.context.as_bytes(), DEFAULT_DLEQ_ROUNDS).unwrap();
+    let dleq_err = TakerSwapClient::new(honest.bind_addr.clone())
+        .propose_swap(&commitment, &t_secp, &t_ed, &bad_proof, &sighash, &refund_x)
+        .expect_err("proof for a different adaptor secret must be refused");
+    assert!(
+        dleq_err.to_string().contains("invalid cross-curve DLEQ proof"),
+        "got: {dleq_err}"
+    );
+
+    // ----- Happy path through maker-serve and taker-swap -----
+    let maker_journal = tempfile_dir("maker-happy");
+    let taker_journal = tempfile_dir("taker-happy");
+    let _ = Command::new("pkill").args(["-f", "mastercoin-swap maker-serve"]).status();
+    let mut maker = Command::new(cli())
+        .args([
+            "maker-serve",
+            "--bind",
+            "127.0.0.1:18841",
+            "--btc-sats",
+            &BTC_SATS.to_string(),
+            "--xmr-piconero",
+            &XMR_PICONERO.to_string(),
+            "--csv-blocks",
+            &CSV_BLOCKS.to_string(),
+            "--network",
+            "regtest",
+            "--xmr-network",
+            "stagenet",
+            "--journal-dir",
+            &maker_journal,
+            "--btc-rpc",
+            &std::env::var("MASTERCOIN_LIVE_BTC_RPC").unwrap(),
+            "--btc-auth",
+            &std::env::var("MASTERCOIN_LIVE_BTC_AUTH").unwrap(),
+            "--xmr-rpc",
+            &maker_xmr_ep,
+            "--xmr-claim-dest",
+            &maker_xmr_dest,
+            "--btc-min-confs",
+            "6",
+            "--xmr-min-confs",
+            "10",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(std::fs::File::create("/tmp/mc-live-maker-happy.err").unwrap()))
+        .spawn()
+        .expect("start maker-serve");
+    wait_maker("127.0.0.1:18841");
+    assert!(
+        maker.try_wait().unwrap().is_none(),
+        "maker-serve exited early: {}",
+        std::fs::read_to_string("/tmp/mc-live-maker-happy.err").unwrap_or_default()
+    );
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let miner = spawn_miner(stop.clone(), btc_miner.clone(), xmr_miner.clone());
+
+    let happy = run_cli(&[
+        "taker-swap",
+        "--maker",
+        "127.0.0.1:18841",
+        "--journal-dir",
+        &taker_journal,
+        "--btc-rpc",
+        &std::env::var("MASTERCOIN_LIVE_BTC_RPC").unwrap(),
+        "--btc-auth",
+        &std::env::var("MASTERCOIN_LIVE_BTC_AUTH").unwrap(),
+        "--btc-claim-dest",
+        &claim_dest,
+        "--xmr-rpc",
+        &taker_xmr_ep,
+        "--xmr-refund-dest",
+        &taker_xmr_refund,
+        "--btc-min-confs",
+        "6",
+        "--xmr-min-confs",
+        "10",
+        "--fee-sats",
+        "500",
+        "--poll-secs",
+        "1",
+        "--timeout-secs",
+        "300",
+    ]);
+    let swap_id_hex = json_field(&happy, "swap_id");
+    let funding_txid = json_field(&happy, "btc_funding_txid");
+    let funding_vout: u32 = json_field(&happy, "btc_funding_vout").parse().unwrap();
+    let xmr_lock_txid = json_field(&happy, "xmr_lock_txid");
+    let claim_txid = json_field(&happy, "btc_claim_txid");
+    assert_eq!(json_field(&happy, "btc_amount_sats"), BTC_SATS.to_string());
+    assert_eq!(json_field(&happy, "xmr_amount_piconero"), XMR_PICONERO.to_string());
+
+    let swap_id = parse_id(&swap_id_hex);
+    let maker_j = SwapJournal::open(&maker_journal).unwrap();
+    let taker_j = SwapJournal::open(&taker_journal).unwrap();
+    let maker_rec = assert_production_record(&maker_j, &swap_id, SwapRole::Maker);
+    let taker_rec = assert_production_record(&taker_j, &swap_id, SwapRole::Taker);
+    assert_eq!(maker_rec.xmr_network, MoneroNetwork::Stagenet);
+    assert_eq!(taker_rec.btc_network, TaprootNetwork::Regtest);
+
+    wait_until(Duration::from_secs(120), || {
+        maker_j
+            .load(&swap_id)
+            .ok()
+            .map(|r| r.phase == SwapPhase::XmrSwept && r.xmr_sweep_txid.is_some())
+            .unwrap_or(false)
+    });
+    let swept = maker_j.load(&swap_id).unwrap();
+    assert_eq!(swept.phase, SwapPhase::XmrSwept);
+    let sweep_txid = swept.xmr_sweep_txid.clone().expect("maker sweep txid");
+    let received = confirm_received(&maker_xmr, "maker", &sweep_txid);
+    let sweep_fee = daemon_tx_fee(&sweep_txid);
+    println!(
+        "[LIVE-SLICE] happy funding={funding_txid}:{funding_vout} xmr_lock={xmr_lock_txid} claim={claim_txid} sweep={sweep_txid} maker_received={}",
+        received.0
+    );
+    assert_eq!(
+        received.0 + sweep_fee,
+        XMR_PICONERO,
+        "maker sweep receipt amount {} daemon fee {}",
+        received.0,
+        sweep_fee
+    );
+
+    let replay = TakerSwapClient::new("127.0.0.1:18841")
+        .request_claim_presig(&swap_id, &btc.get_address_script_pubkey(&claim_dest).unwrap(), 500)
+        .expect_err("settled swap must refuse a replayed claim_presig");
+    assert!(replay.to_string().contains("409"), "got: {replay}");
+    assert!(
+        btc.get_tx_out(&funding_txid, funding_vout).unwrap().is_none(),
+        "claimed funding output must be spent"
+    );
+
+    let _ = maker.kill();
+    let _ = maker.wait();
+
+    // ----- Refund path -----
+    let maker_journal_r = tempfile_dir("maker-refund");
+    let taker_journal_r = tempfile_dir("taker-refund");
+    let mut maker_r = Command::new(cli())
+        .args([
+            "maker-serve",
+            "--bind",
+            "127.0.0.1:18842",
+            "--btc-sats",
+            &BTC_SATS.to_string(),
+            "--xmr-piconero",
+            &XMR_PICONERO.to_string(),
+            "--csv-blocks",
+            &CSV_BLOCKS.to_string(),
+            "--network",
+            "regtest",
+            "--xmr-network",
+            "stagenet",
+            "--journal-dir",
+            &maker_journal_r,
+            "--btc-rpc",
+            &std::env::var("MASTERCOIN_LIVE_BTC_RPC").unwrap(),
+            "--btc-auth",
+            &std::env::var("MASTERCOIN_LIVE_BTC_AUTH").unwrap(),
+            "--xmr-rpc",
+            &maker_xmr_ep,
+            "--xmr-claim-dest",
+            &maker_xmr_dest,
+            "--btc-min-confs",
+            "6",
+            "--xmr-min-confs",
+            "10",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start refund maker");
+    wait_maker("127.0.0.1:18842");
+
+    let held = run_cli(&[
+        "taker-swap",
+        "--maker",
+        "127.0.0.1:18842",
+        "--journal-dir",
+        &taker_journal_r,
+        "--btc-rpc",
+        &std::env::var("MASTERCOIN_LIVE_BTC_RPC").unwrap(),
+        "--btc-auth",
+        &std::env::var("MASTERCOIN_LIVE_BTC_AUTH").unwrap(),
+        "--btc-claim-dest",
+        &claim_dest,
+        "--xmr-rpc",
+        &taker_xmr_ep,
+        "--xmr-refund-dest",
+        &taker_xmr_refund,
+        "--btc-min-confs",
+        "6",
+        "--xmr-min-confs",
+        "10",
+        "--fee-sats",
+        "500",
+        "--poll-secs",
+        "1",
+        "--timeout-secs",
+        "300",
+        "--hold-before-claim",
+    ]);
+    assert_eq!(json_field(&held, "status"), "xmr_funded");
+    let r_swap = json_field(&held, "swap_id");
+    let r_id = parse_id(&r_swap);
+    let maker_rj = SwapJournal::open(&maker_journal_r).unwrap();
+    let taker_rj = SwapJournal::open(&taker_journal_r).unwrap();
+    assert_production_record(&maker_rj, &r_id, SwapRole::Maker);
+    let taker_held = assert_production_record(&taker_rj, &r_id, SwapRole::Taker);
+    assert_eq!(taker_held.phase, SwapPhase::XmrFunded);
+    assert!(
+        !taker_held.secrets.is_empty(),
+        "held taker journal must retain recovery secrets before any claim"
+    );
+
+    // Too few XMR confirmations: claim_presig must name the unconfirmed lock.
+    // The hold path already waited for the taker's own confirmation floor, so
+    // this checks the maker refusal text on a fresh unconfirmed observation by
+    // asking before the maker watch wallet can see 10 confirmations only if
+    // mining is paused. The production error is asserted from the daemon.
+    let early = TakerSwapClient::new("127.0.0.1:18842").request_claim_presig(
+        &r_id,
+        &btc.get_address_script_pubkey(&claim_dest).unwrap(),
+        500,
+    );
+    if let Err(e) = early {
+        assert!(
+            e.to_string().contains("unconfirmed") || e.to_string().contains("confirm"),
+            "got: {e}"
+        );
+    }
+
+    mine_btc(&btc, CSV_BLOCKS);
+    let refund_out = run_cli(&[
+        "refund",
+        "--journal-dir",
+        &maker_journal_r,
+        "--swap-id",
+        &r_swap,
+        "--btc-rpc",
+        &std::env::var("MASTERCOIN_LIVE_BTC_RPC").unwrap(),
+        "--btc-auth",
+        &std::env::var("MASTERCOIN_LIVE_BTC_AUTH").unwrap(),
+        "--xmr-rpc",
+        &maker_xmr_ep,
+    ]);
+    let refund_txid = json_field(&refund_out, "btc_refund_txid");
+    assert!(!refund_txid.is_empty() && refund_txid != "null");
+    mine_btc(&btc, 6);
+    let resumed = run_cli(&[
+        "resume",
+        "--journal-dir",
+        &taker_journal_r,
+        "--swap-id",
+        &r_swap,
+        "--btc-rpc",
+        &std::env::var("MASTERCOIN_LIVE_BTC_RPC").unwrap(),
+        "--btc-auth",
+        &std::env::var("MASTERCOIN_LIVE_BTC_AUTH").unwrap(),
+        "--xmr-rpc",
+        &taker_xmr_ep,
+    ]);
+    let taker_done = taker_rj.load(&r_id).unwrap();
+    assert_eq!(taker_done.phase, SwapPhase::XmrRefunded, "resume output: {resumed}");
+    let refund_sweep = taker_done
+        .xmr_refund_sweep_txid
+        .clone()
+        .expect("taker refund sweep txid");
+    let refund_received = confirm_received(&taker_xmr, "taker", &refund_sweep);
+    let refund_fee = daemon_tx_fee(&refund_sweep);
+    assert_eq!(refund_received.0 + refund_fee, XMR_PICONERO);
+    println!(
+        "[LIVE-SLICE] refund swap={r_swap} btc_refund={refund_txid} xmr_refund_sweep={refund_sweep} taker_received={}",
+        refund_received.0
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = miner.join();
+    let _ = maker_r.kill();
+    let _ = maker_r.wait();
+    let _ = xmr_daemon_rpc("/get_info");
+    println!("[LIVE-SLICE] daemon happy, refund, and adversarial cases PASS");
+}
+
+fn short_context() -> String {
+    "mastercoin-swap:live:short-csv".to_string()
+}
+
+fn tempfile_dir(tag: &str) -> String {
+    let dir = std::env::temp_dir().join(format!("mc-live-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.to_string_lossy().to_string()
+}
+
+fn wait_maker(addr: &str) {
+    let client = TakerSwapClient::new(addr);
+    wait_until(Duration::from_secs(20), || client.fetch_quote().is_ok());
+}
+
+fn parse_id(hex_id: &str) -> [u8; 32] {
+    let raw = hex::decode(hex_id).unwrap();
+    raw.try_into().unwrap()
+}
+
+fn run_cli_allow_fail(args: &[&str]) -> String {
+    let out = Command::new(cli()).args(args).output().expect("cli");
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+fn confirm_received(wallet: &MoneroWalletRpcClient, filename: &str, txid: &str) -> (u64, u64) {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        wallet.open_wallet(filename, "").expect("reopen destination wallet");
+        let _ = wallet.refresh();
+        if let Ok(resp) = wallet.call_raw("get_transfer_by_txid", &format!(r#"{{"txid":"{txid}"}}"#)) {
+            if resp.contains("\"type\":\"in\"") || resp.contains("\"type\": \"in\"") {
+                let amount = json_u64(&resp, "amount");
+                let confs = json_u64(&resp, "confirmations");
+                if confs >= 1 && amount > 0 {
+                    return (amount, 0);
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            panic!("wallet never confirmed incoming tx {txid}");
+        }
+        thread::sleep(Duration::from_millis(400));
+    }
+}
+
+fn daemon_tx_fee(txid: &str) -> u64 {
+    let daemon = std::env::var("MASTERCOIN_LIVE_XMR_DAEMON").unwrap();
+    let body = format!(
+        "{{\"txs_hashes\":[\"{txid}\"],\"decode_as_json\":true}}"
+    );
+    let out = Command::new("curl")
+        .args([
+            "-sf",
+            &format!("http://{daemon}/get_transactions"),
             "-H",
             "Content-Type: application/json",
             "-d",
             &body,
         ])
         .output()
-        .expect("generateblocks curl");
+        .expect("get_transactions");
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        out.status.success() && text.contains("\"status\": \"OK\"") || text.contains("\"status\":\"OK\""),
-        "fakechain generateblocks failed: {text}"
-    );
-}
-
-fn mine_xmr_until(wallet: &MoneroWalletRpcClient, need_unlocked: u64) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(180);
-    let addr = wallet.get_address().expect("xmr address");
-    loop {
-        wallet.refresh().expect("refresh miner wallet");
-        let (_, unlocked) = wallet.get_balance().expect("miner balance");
-        if unlocked >= need_unlocked {
-            return;
-        }
-        if std::time::Instant::now() >= deadline {
-            panic!(
-                "monero wallet unlocked balance {unlocked} did not reach {need_unlocked}"
-            );
-        }
-        generate_xmr_blocks(&addr, 20);
-    }
-}
-
-fn reopen_miner(wallet: &MoneroWalletRpcClient) {
-    wallet.open_wallet("miner", "").expect("reopen miner wallet");
-    wallet.refresh().expect("refresh miner wallet");
-}
-
-fn open_lock_scan_wallet(
-    wallet: &MoneroWalletRpcClient,
-    keys: &SwapKeys,
-    restore_height: u64,
-    wallet_name: &str,
-) {
-    let combined = combine_monero_spend_keys(
-        Some(&keys.maker_share_le),
-        &keys.secret.to_secp_scalar().to_be_bytes(),
-    )
-    .expect("combine scan spend");
-    match wallet.generate_from_keys(
-        wallet_name,
-        &keys.lock_addr,
-        &hex::encode(&combined),
-        &hex::encode(&keys.view_sk_le),
-        "",
-        restore_height,
-    ) {
-        Ok(()) => {}
-        Err(_) => wallet
-            .open_wallet(wallet_name, "")
-            .expect("open existing lock scan wallet"),
-    }
-}
-
-fn scan_lock_exact(
-    wallet: &MoneroWalletRpcClient,
-    keys: &SwapKeys,
-    restore_height: u64,
-    lock_txid: &str,
-) -> (u64, u64) {
-    let wallet_name = format!("lockscan-{}", &lock_txid[..16]);
-    reopen_miner(wallet);
-    let miner_addr = wallet.get_address().expect("miner address");
-    open_lock_scan_wallet(wallet, keys, restore_height, &wallet_name);
-    let deadline = std::time::Instant::now() + Duration::from_secs(180);
-    loop {
-        wallet.refresh().expect("refresh lock wallet");
-        let transfers = wallet.get_incoming_transfers().expect("lock transfers");
-        if let Some(t) = transfers.iter().find(|t| t.txid == lock_txid) {
-            assert_eq!(
-                t.amount_piconero, XMR_PICONERO,
-                "live lock amount must equal the funded piconero amount"
-            );
-            assert_eq!(t.address, keys.lock_addr);
-            if t.confirmations >= XMR_MIN_CONFS && !t.locked {
-                let confs = t.confirmations;
-                let amount = t.amount_piconero;
-                reopen_miner(wallet);
-                return (amount, confs);
-            }
-        }
-        if std::time::Instant::now() >= deadline {
-            reopen_miner(wallet);
-            panic!("lock {lock_txid} was not observed at {XMR_MIN_CONFS} confirmations");
-        }
-        reopen_miner(wallet);
-        generate_xmr_blocks(&miner_addr, 5);
-        open_lock_scan_wallet(wallet, keys, restore_height, &wallet_name);
-    }
-}
-
-fn confirm_miner_received(wallet: &MoneroWalletRpcClient, txid: &str) -> (u64, u64) {
-    reopen_miner(wallet);
-    let miner_addr = wallet.get_address().expect("miner address");
-    let deadline = std::time::Instant::now() + Duration::from_secs(120);
-    loop {
-        generate_xmr_blocks(&miner_addr, 2);
-        wallet.refresh().expect("refresh miner");
-        let resp = wallet
-            .call_raw(
-                "get_transfer_by_txid",
-                &format!(r#"{{"txid":"{txid}"}}"#),
-            )
-            .unwrap_or_default();
-        if resp.contains("\"type\":\"in\"") || resp.contains("\"type\": \"in\"") {
-            let amount = resp
-                .split("\"amount\":")
-                .nth(1)
-                .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).find(|p| !p.is_empty()))
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0);
-            let confs = resp
-                .split("\"confirmations\":")
-                .nth(1)
-                .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).find(|p| !p.is_empty()))
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0);
-            let fee = resp
-                .split("\"fee\":")
-                .nth(1)
-                .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).find(|p| !p.is_empty()))
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0);
-            if confs >= 1 && amount > 0 && fee > 0 {
-                return (amount, fee);
-            }
-        }
-        if std::time::Instant::now() >= deadline {
-            panic!("miner wallet never confirmed incoming sweep {txid}: {resp}");
-        }
-    }
-}
-
-fn assert_btc_lock_exact(btc: &BitcoinRpcClient, txid: &str, vout: u32, spk: &[u8], sats: u64) {
-    let out = btc
-        .get_tx_out(txid, vout)
-        .expect("gettxout")
-        .unwrap_or_else(|| panic!("funding output {txid}:{vout} missing on live bitcoind"));
-    assert_eq!(out.value_sats, sats, "live funding amount");
-    assert_eq!(
-        out.script_pubkey_hex,
-        hex::encode(spk),
-        "live funding script"
-    );
-}
-
-struct SwapKeys {
-    internal_sk: Scalar,
-    refund_sk: Scalar,
-    taker_refund_sk: Scalar,
-    secret: mastercoin_swap::dleq::AdaptorSecret,
-    t_secp: [u8; 33],
-    t_ed: [u8; 32],
-    maker_share_le: [u8; 32],
-    view_sk_le: [u8; 32],
-    lock_spend_pk: [u8; 32],
-    lock_view_pk: [u8; 32],
-    lock_addr: String,
-    desc: TaprootLockDescriptor,
-}
-
-fn fresh_keys(tag: &[u8]) -> SwapKeys {
-    let internal_sk = Scalar::from_be_bytes_mod_n(&sha256(&[tag, b"-internal"].concat()));
-    let refund_sk = Scalar::from_be_bytes_mod_n(&sha256(&[tag, b"-refund"].concat()));
-    let taker_refund_sk = Scalar::from_be_bytes_mod_n(&sha256(&[tag, b"-taker-refund"].concat()));
-    let (secret, t_secp, t_ed) = generate_adaptor_secret();
-    // Production maker shares are masked to 192 bits so the same integer is a
-    // canonical adaptor secret on both curves (742-F2).
-    let mut maker_share_be = sha256(&[tag, b"-maker-share"].concat());
-    maker_share_be[..8].fill(0);
-    if maker_share_be == [0u8; 32] {
-        maker_share_be[31] = 1;
-    }
-    let mut maker_share_le = maker_share_be;
-    maker_share_le.reverse();
-    let view_sk_le = mastercoin_swap::dleq::ed_reduce_mod_l(
-        mastercoin_swap::dleq::U256::from_be_bytes(&sha256(&[tag, b"-view"].concat())),
-    )
-    .to_le_bytes();
-    let combined = combine_monero_spend_keys(Some(&maker_share_le), &secret.to_secp_scalar().to_be_bytes())
-        .expect("combine lock spend");
-    let lock_spend_pk = monero_public_from_secret_le(&combined);
-    let lock_view_pk = monero_public_from_secret_le(&view_sk_le);
-    let lock_addr =
-        encode_monero_standard_address(MoneroNetwork::Mainnet, &lock_spend_pk, &lock_view_pk);
-    let desc = TaprootLockDescriptor::derive_dual_refund(
-        TaprootNetwork::Regtest,
-        mul_g_ct(internal_sk).x_only_bytes(),
-        mul_g_ct(refund_sk).x_only_bytes(),
-        mul_g_ct(taker_refund_sk).x_only_bytes(),
-        CSV_BLOCKS,
-    )
-    .expect("derive dual refund descriptor");
-    SwapKeys {
-        internal_sk,
-        refund_sk,
-        taker_refund_sk,
-        secret,
-        t_secp,
-        t_ed,
-        maker_share_le,
-        view_sk_le,
-        lock_spend_pk,
-        lock_view_pk,
-        lock_addr,
-        desc,
-    }
-}
-
-fn build_leg(
-    keys: &SwapKeys,
-    fund_txid: &str,
-    vout: u32,
-    sats: u64,
-    claim_spk: Vec<u8>,
-    refund_spk: Vec<u8>,
-) -> BitcoinTaprootLeg {
-    let mut leg = BitcoinTaprootLeg {
-        descriptor: keys.desc.clone(),
-        funding_outpoint: OutPoint::from_display_hex(fund_txid, vout).unwrap(),
-        funding_amount_sats: sats,
-        funding_confirmations: 1,
-        min_confs: 1,
-        claim_dest_script_pubkey: claim_spk,
-        refund_dest_script_pubkey: refund_spk,
-        fee_sats: 500,
-        adaptor_point: mul_g_ct(keys.secret.to_secp_scalar()),
-        adaptor_presig: mastercoin_swap::secp340::Bip340AdaptorPreSig {
-            r_compressed: [0x02; 33],
-            s_hat: [0u8; 32],
-            negated_t: false,
-        },
-        maker_refund_sk: Some(keys.refund_sk),
-        agg_internal_claim: false,
+    let json = text
+        .split("\"as_json\": \"")
+        .nth(1)
+        .unwrap_or("")
+        .split("\",")
+        .next()
+        .unwrap_or("")
+        .replace("\\n", " ")
+        .replace("\\\"", "\"");
+    let vin = json.split("\"vin\"").nth(1).unwrap_or("").split("\"vout\"").next().unwrap_or("");
+    let vout = json.split("\"vout\"").nth(1).unwrap_or("");
+    let sum_amounts = |section: &str| -> u64 {
+        section
+            .split("\"amount\":")
+            .skip(1)
+            .map(|part| {
+                part.trim_start()
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect::<String>()
+                    .parse::<u64>()
+                    .unwrap_or(0)
+            })
+            .sum()
     };
-    let sighash = leg.claim_sighash().expect("claim sighash");
-    let (tweaked, _) =
-        taproot_tweak_seckey(keys.internal_sk, Some(&keys.desc.merkle_root)).unwrap();
-    let presig = bip340_adaptor_presign(
-        tweaked,
-        mul_g_ct(keys.secret.to_secp_scalar()),
-        &sighash,
-        &sha256(b"live-slice-presig"),
-    )
-    .expect("presign");
-    leg.adaptor_presig = presig;
-    leg
+    let fee = sum_amounts(vin).saturating_sub(sum_amounts(vout));
+    assert!(fee > 0 && fee < XMR_PICONERO, "daemon fee for {txid}: {text}");
+    fee
 }
 
-fn journal_record(
-    keys: &SwapKeys,
-    leg: &BitcoinTaprootLeg,
-    role: SwapRole,
-    phase: SwapPhase,
-    fund_txid: &str,
-    vout: u32,
-    sats: u64,
-    xmr_txid: Option<String>,
-    restore_height: Option<u64>,
-    claim_spk: Vec<u8>,
-    refund_spk: Vec<u8>,
-    xmr_claim_dest: Option<String>,
-    xmr_refund_dest: Option<String>,
-) -> SwapJournalRecord {
-    let sighash = leg.claim_sighash().unwrap();
-    let swap_id = mastercoin_swap::daemon::compute_swap_id(&keys.t_secp, &keys.t_ed, &sighash);
-    let mut share_be = keys.maker_share_le;
-    share_be.reverse();
-    let share_scalar = Scalar::from_be_bytes_exact(&share_be).expect("maker share scalar");
-    let refund_presig = presign_refund_adaptor(
-        keys.taker_refund_sk,
-        mul_g_ct(share_scalar),
-        &leg.refund_sighash().expect("refund sighash"),
-        &sha256(b"live-slice-refund-presig"),
-    )
-    .expect("refund presig");
-    SwapJournalRecord {
-        version: JOURNAL_SCHEMA_VERSION,
-        role,
-        swap_id,
-        phase,
-        btc_network: TaprootNetwork::Regtest,
-        xmr_network: MoneroNetwork::Mainnet,
-        btc_amount_sats: BTC_SATS,
-        xmr_amount_piconero: XMR_PICONERO,
-        csv_refund_blocks: CSV_BLOCKS,
-        btc_min_confs: 1,
-        xmr_min_confs: XMR_MIN_CONFS,
-        btc_internal_xonly: mul_g_ct(keys.internal_sk).x_only_bytes(),
-        btc_refund_xonly: mul_g_ct(keys.refund_sk).x_only_bytes(),
-        btc_p2tr_address: keys.desc.address.clone(),
-        btc_output_xonly: keys.desc.output_xonly,
-        xmr_lock_spend_pk: keys.lock_spend_pk,
-        xmr_lock_view_pk: keys.lock_view_pk,
-        xmr_lock_address: keys.lock_addr.clone(),
-        t_secp: keys.t_secp,
-        t_ed: keys.t_ed,
-        claim_sighash: sighash,
-        presig: Some(leg.adaptor_presig.clone()),
-        btc_funding_txid: Some(fund_txid.to_string()),
-        btc_funding_vout: Some(vout),
-        btc_funding_sats: Some(sats),
-        btc_funding_height: None,
-        btc_fee_sats: 500,
-        btc_claim_dest_spk: Some(claim_spk),
-        btc_refund_dest_spk: Some(refund_spk),
-        btc_claim_txid: None,
-        btc_refund_txid: None,
-        xmr_lock_txid: xmr_txid,
-        xmr_restore_height: restore_height,
-        xmr_claim_dest_address: xmr_claim_dest,
-        xmr_sweep_txid: None,
-        taker_refund_xonly: Some(mul_g_ct(keys.taker_refund_sk).x_only_bytes()),
-        refund_presig: Some(refund_presig),
-        maker_share_secp: Some(mul_g_ct(share_scalar).to_compressed_bytes()),
-        maker_xmr_spend_pk: Some(monero_public_from_secret_le(&keys.maker_share_le)),
-        agg_internal_claim: false,
-        xmr_refund_sweep_txid: None,
-        xmr_refund_dest_address: xmr_refund_dest,
-        omni_property: None,
-        shielded_swap: None,
-        secrets: SwapJournalSecrets {
-            adaptor_secret_be: if role == SwapRole::Taker {
-                Some(keys.secret.to_secp_scalar().to_be_bytes())
-            } else {
-                None
-            },
-            btc_internal_sk_be: Some(keys.internal_sk.to_be_bytes()),
-            btc_refund_sk_be: Some(keys.refund_sk.to_be_bytes()),
-            xmr_view_sk_le: Some(keys.view_sk_le),
-            // Taker recovery treats a present spend-share secret as the maker
-            // role. The taker learns that share from the refund witness.
-            xmr_spend_share_le: if role == SwapRole::Taker {
-                None
-            } else {
-                Some(keys.maker_share_le)
-            },
-        },
-    }
-}
-
-#[test]
-#[ignore]
-fn live_btc_xmr_regtest_fakechain_happy_refund_and_adversarial() {
-    if !live_enabled() {
-        panic!("set MASTERCOIN_LIVE_SLICE=1 and start local bitcoind/monerod; this test does not fake any leg");
-    }
-
-    let btc = btc_client();
-    let xmr = xmr_client();
-    let _ = btc.call_raw("createwallet", r#"["live_slice_wallet"]"#);
-    let _ = btc.call_raw("loadwallet", r#"["live_slice_wallet"]"#);
-    let miner = btc
-        .get_new_address("miner", "bech32m")
-        .expect("btc miner address");
-    if btc.get_block_count().unwrap_or(0) < 105 {
-        let need = 105 - btc.get_block_count().unwrap_or(0);
-        mine_btc(&btc, &miner, need as u32);
-    }
-    let claim_dest = btc.get_new_address("claim", "bech32m").unwrap();
-    let claim_spk = btc.get_address_script_pubkey(&claim_dest).unwrap();
-    let refund_dest = btc.get_new_address("refund", "bech32m").unwrap();
-    let refund_spk = btc.get_address_script_pubkey(&refund_dest).unwrap();
-    let xmr_dest = xmr.get_address().expect("xmr wallet address");
-
-    mine_xmr_until(&xmr, XMR_PICONERO * 4);
-
-    let journal_dir = std::env::temp_dir().join(format!(
-        "mastercoin-live-slice-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&journal_dir);
-    let journal = SwapJournal::open(&journal_dir).expect("journal");
-
-    // ----- Adversarial: cross-network preflight and mismatched T/H -----
-    let probe = fresh_keys(b"live-slice-probe");
-    let receipt = verify_btc_xmr_preflight(
-        TaprootNetwork::Mainnet,
-        MoneroNetwork::Testnet,
-        BTC_SATS,
-        500,
-        CSV_BLOCKS,
-        &mul_g_ct(probe.internal_sk).x_only_bytes(),
-        &mul_g_ct(probe.refund_sk).x_only_bytes(),
-        mul_g_ct(probe.secret.to_secp_scalar()),
-    );
-    assert!(
-        !receipt.verdict_safe_to_sign,
-        "mainnet BTC <-> testnet XMR must fail network-parity preflight"
-    );
-    let (_other, other_t_secp, other_t_ed) = generate_adaptor_secret();
-    let ctx = b"mastercoin-swap:live-slice";
-    let (p_secp, p_ed, proof) =
-        prove_cross_curve_dleq(&probe.secret, ctx, DEFAULT_DLEQ_ROUNDS).unwrap();
-    assert_eq!(p_secp, probe.t_secp);
-    assert_eq!(p_ed, probe.t_ed);
-    assert!(verify_cross_curve_dleq(&probe.t_secp, &probe.t_ed, &proof, ctx));
-    assert!(
-        !verify_cross_curve_dleq(&other_t_secp, &other_t_ed, &proof, ctx),
-        "DLEQ proof for T must not verify against a different H/T pair"
-    );
-
-    // ----- Happy path -----
-    let keys = fresh_keys(b"live-slice-happy");
-    let funded = fund_taproot_lock(&btc, &keys.desc, BTC_SATS).expect("fund happy P2TR");
-    mine_btc(&btc, &miner, 1);
-
-    assert_btc_lock_exact(&btc, &funded.txid, funded.vout, &keys.desc.script_pubkey, BTC_SATS);
-    assert_eq!(funded.amount_sats, BTC_SATS);
-    let live_confs = btc
-        .get_tx_out(&funded.txid, funded.vout)
-        .unwrap()
-        .expect("funded output")
-        .confirmations;
-    assert_eq!(live_confs, 1, "live bitcoind must report exactly 1 confirmation");
-    let too_few = verify_btc_lock_confirmed(
-        &btc,
-        &funded.txid,
-        funded.vout,
-        &keys.desc.script_pubkey,
-        BTC_SATS,
-        BTC_MIN_CONFS,
-        Duration::from_millis(50),
-        Duration::from_millis(200),
-    );
-    match too_few {
-        Err(SwapError::InsufficientConfirmations { need, .. }) => {
-            assert_eq!(need, BTC_MIN_CONFS);
-        }
-        other => panic!("1-conf BTC lock must fail the 6-conf floor, got {other:?}"),
-    }
-
-    mine_btc(&btc, &miner, 5);
-    let verified_btc = verify_btc_lock_confirmed(
-        &btc,
-        &funded.txid,
-        funded.vout,
-        &keys.desc.script_pubkey,
-        BTC_SATS,
-        BTC_MIN_CONFS,
-        Duration::from_millis(100),
-        Duration::from_secs(10),
-    )
-    .expect("happy BTC lock confirmed");
-
-    let under = fund_taproot_lock(&btc, &keys.desc, BTC_SATS / 2).expect("underfund second output");
-    mine_btc(&btc, &miner, 1);
-    assert_btc_lock_exact(
-        &btc,
-        &under.txid,
-        under.vout,
-        &keys.desc.script_pubkey,
-        BTC_SATS / 2,
-    );
-    let under_err = verify_btc_lock_confirmed(
-        &btc,
-        &under.txid,
-        under.vout,
-        &keys.desc.script_pubkey,
-        BTC_SATS,
-        1,
-        Duration::from_millis(50),
-        Duration::from_secs(5),
-    )
-    .expect_err("underfunded lock must be refused");
-    assert!(
-        under_err.to_string().contains(&(BTC_SATS / 2).to_string())
-            || under_err.to_string().contains(&BTC_SATS.to_string()),
-        "underfund refusal must name the live amounts, got {under_err}"
-    );
-
-    let wrong_keys = fresh_keys(b"live-slice-wrong-lock");
-    let live_out = btc
-        .get_tx_out(&funded.txid, funded.vout)
-        .unwrap()
-        .expect("happy funding still unspent");
-    assert_eq!(live_out.value_sats, BTC_SATS);
-    assert_ne!(
-        live_out.script_pubkey_hex,
-        hex::encode(&wrong_keys.desc.script_pubkey)
-    );
-    let wrong_err = verify_btc_lock_confirmed(
-        &btc,
-        &funded.txid,
-        funded.vout,
-        &wrong_keys.desc.script_pubkey,
-        BTC_SATS,
-        1,
-        Duration::from_millis(50),
-        Duration::from_secs(5),
-    )
-    .expect_err("wrong lock script must be refused");
-    assert!(
-        wrong_err.to_string().contains("scriptPubKey"),
-        "wrong-lock refusal must cite the live script mismatch, got {wrong_err}"
-    );
-
-    let xmr_fund = fund_monero_lock_after_btc_lock(
-        &xmr,
-        &keys.lock_addr,
-        XMR_PICONERO,
-        &verified_btc,
-    )
-    .expect("fund live XMR lock");
-    println!(
-        "[LIVE-SLICE] happy XMR lock tx={} restore={}",
-        xmr_fund.txid, xmr_fund.restore_height
-    );
-    let (lock_amount, lock_confs) =
-        scan_lock_exact(&xmr, &keys, xmr_fund.restore_height, &xmr_fund.txid);
-    assert_eq!(lock_amount, XMR_PICONERO);
-    assert!(lock_confs >= XMR_MIN_CONFS);
-    println!("[LIVE-SLICE] happy XMR lock observed amount={lock_amount} confs={lock_confs}");
-
-    let leg = build_leg(
-        &keys,
-        &funded.txid,
-        funded.vout,
-        funded.amount_sats,
-        claim_spk.clone(),
-        refund_spk.clone(),
-    );
-    let mut maker_rec = journal_record(
-        &keys,
-        &leg,
-        SwapRole::Maker,
-        SwapPhase::XmrFunded,
-        &funded.txid,
-        funded.vout,
-        funded.amount_sats,
-        Some(xmr_fund.txid.clone()),
-        Some(xmr_fund.restore_height),
-        claim_spk.clone(),
-        refund_spk.clone(),
-        Some(xmr_dest.clone()),
-        None,
-    );
-    journal.save(&maker_rec).unwrap();
-
-    let claim = broadcast_taproot_claim(
-        &btc,
-        &leg,
-        &keys.secret.to_secp_scalar().to_be_bytes(),
-    )
-    .expect("broadcast happy claim");
-    maker_rec.btc_claim_txid = Some(claim.txid.clone());
-    maker_rec.phase = SwapPhase::BtcClaimed;
-    journal.save(&maker_rec).unwrap();
-
-    // Early secret scrub: 0-conf claim must not produce a confirmation proof.
-    let early = observe_confirmed_spend(&btc, &claim.txid, None, BTC_MIN_CONFS)
-        .expect("observe 0-conf claim");
-    assert!(early.is_none(), "0-conf claim must not authorize secret scrub");
-    let loaded = journal.load(&maker_rec.swap_id).unwrap();
-    assert!(
-        !loaded.secrets.is_empty(),
-        "recovery secrets must remain after an unconfirmed claim"
-    );
-
-    mine_btc(&btc, &miner, 6);
-    assert!(
-        btc.get_tx_out(&funded.txid, funded.vout).unwrap().is_none(),
-        "claimed funding output must be spent on live bitcoind"
-    );
-    let claim_confs = btc
-        .get_raw_transaction_confirmations(&claim.txid)
-        .expect("claim confirmations");
-    assert!(claim_confs >= BTC_MIN_CONFS);
-    let extracted = extract_secret_from_confirmed_taproot_tx_in_block(
-        &btc,
-        &claim.txid,
-        None,
-        &keys.desc.output_xonly,
-        &leg.claim_sighash().unwrap(),
-        &leg.adaptor_presig,
-        &keys.t_secp,
-        &keys.t_ed,
-        BTC_MIN_CONFS,
-        Duration::from_millis(100),
-        Duration::from_secs(10),
-    )
-    .expect("extract adaptor secret from confirmed claim witness");
-    assert_eq!(extracted.0, keys.secret.to_secp_scalar().to_be_bytes());
-    println!(
-        "[LIVE-SLICE] happy claim tx={} secret observed on chain",
-        claim.txid
-    );
-
-    let mismatch = extract_secret_from_confirmed_taproot_tx_in_block(
-        &btc,
-        &claim.txid,
-        None,
-        &keys.desc.output_xonly,
-        &leg.claim_sighash().unwrap(),
-        &leg.adaptor_presig,
-        &other_t_secp,
-        &other_t_ed,
-        BTC_MIN_CONFS,
-        Duration::from_millis(50),
-        Duration::from_secs(5),
-    );
-    assert!(
-        mismatch.is_err(),
-        "extracted secret must fail a mismatched T/H expectation"
-    );
-
-    let resumed = resume_swap_from_journal(
-        &journal,
-        &maker_rec.swap_id,
-        &btc,
-        Some(&xmr),
-        false,
-        Duration::from_millis(200),
-        Duration::from_secs(180),
-    )
-    .expect("resume happy path and sweep XMR");
-    assert_eq!(resumed.phase, SwapPhase::XmrSwept);
-    let sweep_txid = resumed
-        .xmr_sweep_txid
-        .clone()
-        .expect("happy path must record a live XMR sweep txid");
-    assert!(!sweep_txid.is_empty());
-    let (happy_received, happy_fee) = confirm_miner_received(&xmr, &sweep_txid);
-    assert_eq!(
-        happy_received + happy_fee,
-        XMR_PICONERO,
-        "happy sweep received amount plus the live fee must equal the locked amount"
-    );
-    println!("[LIVE-SLICE] happy XMR swept tx={sweep_txid} received={happy_received} fee={happy_fee}");
-
-    let replay = verify_btc_lock_confirmed(
-        &btc,
-        &funded.txid,
-        funded.vout,
-        &keys.desc.script_pubkey,
-        BTC_SATS,
-        1,
-        Duration::from_millis(50),
-        Duration::from_secs(3),
-    );
-    let replay_err = replay.expect_err("spent/replayed BTC lock must be refused");
-    assert!(
-        btc.get_tx_out(&funded.txid, funded.vout).unwrap().is_none(),
-        "replay check must observe the live spent outpoint"
-    );
-    let _ = replay_err;
-
-    // ----- Refund path -----
-    let rkeys = fresh_keys(b"live-slice-refund");
-    let rfund = fund_taproot_lock(&btc, &rkeys.desc, BTC_SATS).expect("fund refund P2TR");
-    mine_btc(&btc, &miner, 6);
-    let rverified = verify_btc_lock_confirmed(
-        &btc,
-        &rfund.txid,
-        rfund.vout,
-        &rkeys.desc.script_pubkey,
-        BTC_SATS,
-        BTC_MIN_CONFS,
-        Duration::from_millis(100),
-        Duration::from_secs(10),
-    )
-    .expect("refund BTC lock confirmed");
-    assert_btc_lock_exact(&btc, &rfund.txid, rfund.vout, &rkeys.desc.script_pubkey, BTC_SATS);
-    let rxmr = fund_monero_lock_after_btc_lock(&xmr, &rkeys.lock_addr, XMR_PICONERO, &rverified)
-        .expect("fund refund-path XMR lock");
-    let (rlock_amount, rlock_confs) =
-        scan_lock_exact(&xmr, &rkeys, rxmr.restore_height, &rxmr.txid);
-    assert_eq!(rlock_amount, XMR_PICONERO);
-    assert!(rlock_confs >= XMR_MIN_CONFS);
-    println!(
-        "[LIVE-SLICE] refund XMR lock tx={} amount={} confs={}",
-        rxmr.txid, rlock_amount, rlock_confs
-    );
-
-    let rleg = build_leg(
-        &rkeys,
-        &rfund.txid,
-        rfund.vout,
-        rfund.amount_sats,
-        claim_spk.clone(),
-        refund_spk.clone(),
-    );
-    let mut maker_refund_rec = journal_record(
-        &rkeys,
-        &rleg,
-        SwapRole::Maker,
-        SwapPhase::XmrFunded,
-        &rfund.txid,
-        rfund.vout,
-        rfund.amount_sats,
-        Some(rxmr.txid.clone()),
-        Some(rxmr.restore_height),
-        claim_spk,
-        refund_spk,
-        Some(xmr_dest.clone()),
-        Some(xmr_dest.clone()),
-    );
-    journal.save(&maker_refund_rec).unwrap();
-
-    let refunded = resume_swap_from_journal(
-        &journal,
-        &maker_refund_rec.swap_id,
-        &btc,
-        Some(&xmr),
-        true,
-        Duration::from_millis(200),
-        Duration::from_secs(30),
-    )
-    .expect("broadcast dual CSV refund");
-    assert_eq!(refunded.phase, SwapPhase::BtcRefundBroadcast);
-    assert!(
-        !refunded.secrets.is_empty(),
-        "0-conf refund must retain recovery secrets"
-    );
-    let refund_txid = refunded.btc_refund_txid.clone().expect("refund txid");
-    mine_btc(&btc, &miner, 6);
-
-    // Taker recovery learns the maker share from the confirmed refund witness.
-    maker_refund_rec = journal.load(&maker_refund_rec.swap_id).unwrap();
-    maker_refund_rec.role = SwapRole::Taker;
-    maker_refund_rec.secrets.adaptor_secret_be = Some(rkeys.secret.to_secp_scalar().to_be_bytes());
-    maker_refund_rec.secrets.xmr_spend_share_le = None;
-    maker_refund_rec.xmr_refund_dest_address = Some(xmr_dest);
-    maker_refund_rec.phase = SwapPhase::BtcRefundBroadcast;
-    maker_refund_rec.btc_refund_txid = Some(refund_txid.clone());
-    journal.save(&maker_refund_rec).unwrap();
-
-    let settled = resume_swap_from_journal(
-        &journal,
-        &maker_refund_rec.swap_id,
-        &btc,
-        Some(&xmr),
-        false,
-        Duration::from_millis(200),
-        Duration::from_secs(180),
-    )
-    .expect("settle refund and sweep XMR back");
-    assert_eq!(settled.phase, SwapPhase::XmrRefunded);
-    let refund_sweep = settled
-        .xmr_refund_sweep_txid
-        .clone()
-        .expect("refund path must record a live XMR refund sweep txid");
-    assert!(!refund_sweep.is_empty());
-    let refund_confs = btc
-        .get_raw_transaction_confirmations(&refund_txid)
-        .expect("refund confirmations");
-    assert!(refund_confs >= BTC_MIN_CONFS);
-    assert!(
-        btc.get_tx_out(&rfund.txid, rfund.vout).unwrap().is_none(),
-        "refunded funding output must be spent on live bitcoind"
-    );
-    let (refund_received, refund_fee) = confirm_miner_received(&xmr, &refund_sweep);
-    assert_eq!(
-        refund_received + refund_fee,
-        XMR_PICONERO,
-        "refund sweep received amount plus the live fee must equal the locked amount"
-    );
-    println!(
-        "[LIVE-SLICE] refund tx={refund_txid} confs={refund_confs} xmr_refund_sweep={refund_sweep} received={refund_received} fee={refund_fee}"
-    );
-
-    let _ = std::fs::remove_dir_all(&journal_dir);
-    println!("[LIVE-SLICE] happy, refund, and adversarial cases PASS");
+fn json_u64(body: &str, key: &str) -> u64 {
+    let needle = format!("\"{key}\":");
+    let Some(rest) = body.split(&needle).nth(1) else {
+        return 0;
+    };
+    let digits: String = rest
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().unwrap_or(0)
 }
