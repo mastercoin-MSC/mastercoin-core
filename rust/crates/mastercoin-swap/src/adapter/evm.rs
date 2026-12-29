@@ -215,6 +215,9 @@ const EIP1167_MINIMAL_PROXY_PREFIX: &[u8] = &[0x36, 0x3d, 0x3d, 0x37, 0x3d, 0x3d
 /// Inspect deployed EVM runtime bytecode and fail closed on empty code, EIP-1167 minimal
 /// proxies, or upgradeable/mutable proxy opcodes (`DELEGATECALL` `0xf4`, `CALLCODE` `0xf2`,
 /// `SELFDESTRUCT` `0xff`), properly skipping `PUSH1..PUSH32` (`0x60..=0x7f`) immediate data.
+///
+/// A strictly validated trailing solc CBOR metadata section is excluded from the scan.
+/// Invalid, truncated, or opcode-bearing "metadata" is scanned as executable code.
 pub fn detect_proxy_or_mutable_opcodes(runtime_code: &[u8]) -> Result<(), SwapError> {
     if runtime_code.is_empty() {
         return Err(SwapError::InvalidProof(
@@ -226,8 +229,9 @@ pub fn detect_proxy_or_mutable_opcodes(runtime_code: &[u8]) -> Result<(), SwapEr
             "refusing EIP-1167 minimal proxy escrow contract (must be immutable bytecode)".into(),
         ));
     }
+    let scan_end = executable_scan_end(runtime_code);
     let mut pc = 0usize;
-    while pc < runtime_code.len() {
+    while pc < scan_end {
         let op = runtime_code[pc];
         match op {
             0x60..=0x7f => {
@@ -257,6 +261,141 @@ pub fn detect_proxy_or_mutable_opcodes(runtime_code: &[u8]) -> Result<(), SwapEr
         }
     }
     Ok(())
+}
+
+/// Return the exclusive end offset of executable runtime. Only a strictly
+/// validated solc CBOR trailer (`cbor || u16be(len)`) is excluded.
+fn executable_scan_end(runtime_code: &[u8]) -> usize {
+    match trailing_solc_cbor_metadata_len(runtime_code) {
+        Some(meta_len) => runtime_code.len() - meta_len,
+        None => runtime_code.len(),
+    }
+}
+
+fn trailing_solc_cbor_metadata_len(runtime_code: &[u8]) -> Option<usize> {
+    if runtime_code.len() < 13 {
+        return None;
+    }
+    let n = u16::from_be_bytes([
+        runtime_code[runtime_code.len() - 2],
+        runtime_code[runtime_code.len() - 1],
+    ]) as usize;
+    if n < 11 || n + 2 > runtime_code.len() {
+        return None;
+    }
+    let meta = &runtime_code[runtime_code.len() - 2 - n..runtime_code.len() - 2];
+    if strict_solc_cbor_map(meta) {
+        Some(n + 2)
+    } else {
+        None
+    }
+}
+
+/// Accept only a definite CBOR map whose keys are the solc metadata set
+/// (`ipfs` / `bzzr0` / `bzzr1` / `solc` / `experimental`) and whose values
+/// match the compiler encoding. Any leftover byte fails closed.
+fn strict_solc_cbor_map(meta: &[u8]) -> bool {
+    if meta.is_empty() {
+        return false;
+    }
+    let map_len = match meta[0] {
+        0xa1 => 1usize,
+        0xa2 => 2,
+        0xa3 => 3,
+        0xa4 => 4,
+        _ => return false,
+    };
+    let mut i = 1usize;
+    let mut saw_solc = false;
+    let mut saw_hash = false;
+    for _ in 0..map_len {
+        let Some((key, next)) = cbor_short_text(meta, i) else {
+            return false;
+        };
+        i = next;
+        match key {
+            b"solc" => {
+                let Some((val, next)) = cbor_short_bytes(meta, i) else {
+                    return false;
+                };
+                if val.len() != 3 {
+                    return false;
+                }
+                saw_solc = true;
+                i = next;
+            }
+            b"ipfs" => {
+                let Some((val, next)) = cbor_short_bytes(meta, i) else {
+                    return false;
+                };
+                if val.len() != 34 || val[0] != 0x12 || val[1] != 0x20 {
+                    return false;
+                }
+                saw_hash = true;
+                i = next;
+            }
+            b"bzzr0" | b"bzzr1" => {
+                let Some((val, next)) = cbor_short_bytes(meta, i) else {
+                    return false;
+                };
+                if val.len() != 32 {
+                    return false;
+                }
+                saw_hash = true;
+                i = next;
+            }
+            b"experimental" => {
+                if i >= meta.len() || (meta[i] != 0xf4 && meta[i] != 0xf5) {
+                    return false;
+                }
+                i += 1;
+            }
+            _ => return false,
+        }
+    }
+    i == meta.len() && saw_solc && saw_hash
+}
+
+fn cbor_short_text(buf: &[u8], i: usize) -> Option<(&[u8], usize)> {
+    if i >= buf.len() {
+        return None;
+    }
+    let hdr = buf[i];
+    if hdr & 0xe0 != 0x60 {
+        return None;
+    }
+    let len = (hdr & 0x1f) as usize;
+    if len == 0 || len >= 24 {
+        return None;
+    }
+    let start = i + 1;
+    let end = start.checked_add(len)?;
+    if end > buf.len() {
+        return None;
+    }
+    Some((&buf[start..end], end))
+}
+
+fn cbor_short_bytes(buf: &[u8], i: usize) -> Option<(&[u8], usize)> {
+    if i >= buf.len() {
+        return None;
+    }
+    let hdr = buf[i];
+    let (len, start) = if hdr & 0xe0 == 0x40 && (hdr & 0x1f) < 24 {
+        ((hdr & 0x1f) as usize, i + 1)
+    } else if hdr == 0x58 {
+        if i + 1 >= buf.len() {
+            return None;
+        }
+        (buf[i + 1] as usize, i + 2)
+    } else {
+        return None;
+    };
+    let end = start.checked_add(len)?;
+    if end > buf.len() {
+        return None;
+    }
+    Some((&buf[start..end], end))
 }
 
 /// Live ERC-20 freeze/blacklist/pause health snapshot for pre-flight gating.
