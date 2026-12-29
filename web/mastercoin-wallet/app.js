@@ -1,5 +1,16 @@
 // Mastercoin Standalone Web Wallet — Zero-dep Browser WASM + IndexedDB MCW1 PWA
 
+// A wallet must never run over plaintext HTTP (WebCrypto is unavailable
+// there and the page/WASM can be tampered with in transit): redirect to
+// HTTPS immediately, except on loopback where local development is safe.
+if (
+  typeof location !== "undefined" &&
+  location.protocol === "http:" &&
+  !["localhost", "127.0.0.1", "[::1]"].includes(location.hostname)
+) {
+  location.replace("https:" + location.href.slice("http:".length));
+}
+
 const DB_NAME = "mastercoin_web_vault_v1";
 const STORE_NAME = "vault";
 const MCW_KEY = "mcw_base64";
@@ -22,7 +33,7 @@ function openVaultDb() {
   });
 }
 
-async function idbGet(key) {
+export async function idbGet(key) {
   const db = await openVaultDb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, "readonly");
@@ -32,65 +43,230 @@ async function idbGet(key) {
   });
 }
 
-async function idbSet(key, val) {
+function vaultRaceError() {
+  const err = new Error("A wallet was just saved in another tab. Reload this page to unlock it.");
+  err.name = "ConstraintError";
+  return err;
+}
+
+function vaultChangedError() {
+  return new Error("The saved wallet changed. Reload this page.");
+}
+
+function isVaultCiphertext(value) {
+  return typeof value === "string" && value.length > 0;
+}
+
+// Every read, unlock, export, rewrite, and delete of an existing vault
+// must see the same ciphertext this tab showed. shownVault changes only
+// at boot and after this tab's own successful write or delete.
+export async function readShownVault() {
+  const stored = await idbGet(MCW_KEY);
+  if (stored !== shownVault) {
+    throw vaultChangedError();
+  }
+  return stored;
+}
+
+// New vaults must use add() so a second writer cannot overwrite the first.
+// The write counts as saved only after the transaction completes.
+export async function idbAddNew(key, val) {
   const db = await openVaultDb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, "readwrite");
-    tx.objectStore(STORE_NAME).put(val, key);
+    const req = tx.objectStore(STORE_NAME).add(val, key);
     tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => {
+      if (req.error && req.error.name === "ConstraintError") reject(vaultRaceError());
+      else reject(tx.error || req.error || new Error("Could not save the wallet"));
+    };
   });
 }
 
-async function idbDelete(key) {
+export async function idbReplaceIfMatch(key, expected, next) {
+  if (!isVaultCiphertext(expected) || !isVaultCiphertext(next)) {
+    throw vaultChangedError();
+  }
   const db = await openVaultDb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, "readwrite");
-    tx.objectStore(STORE_NAME).delete(key);
+    const store = tx.objectStore(STORE_NAME);
+    const req = store.get(key);
+    let mismatch = false;
+    req.onsuccess = () => {
+      const current = req.result ?? null;
+      if (current !== expected) {
+        mismatch = true;
+        tx.abort();
+        return;
+      }
+      store.put(next, key);
+    };
     tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => {
+      if (mismatch) reject(vaultChangedError());
+      else reject(tx.error || req.error || new Error("Could not update the wallet"));
+    };
   });
+}
+
+export async function idbDeleteIfMatch(key, expected) {
+  if (!isVaultCiphertext(expected)) {
+    throw vaultChangedError();
+  }
+  const db = await openVaultDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, "readwrite");
+    const store = tx.objectStore(STORE_NAME);
+    const req = store.get(key);
+    let mismatch = false;
+    req.onsuccess = () => {
+      const current = req.result ?? null;
+      if (current !== expected) {
+        mismatch = true;
+        tx.abort();
+        return;
+      }
+      store.delete(key);
+    };
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => {
+      if (mismatch) reject(vaultChangedError());
+      else reject(tx.error || req.error || new Error("Could not remove the wallet"));
+    };
+  });
+}
+
+const WASM_SHA256_PLACEHOLDER = "__WASM_SHA256__";
+const REQUIRED_WASM_EXPORTS = [
+  "memory",
+  "wasm_alloc",
+  "wasm_free",
+  "wasm_free_string",
+  "wasm_version",
+  "wasm_wallet_create",
+  "wasm_wallet_unlock_mcw",
+  "wasm_wallet_restore",
+  "wasm_wallet_lock",
+  "wasm_wallet_subaddress",
+  "wasm_validate_address",
+  "wasm_build_payment_uri",
+];
+
+function ctHexEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) {
+    return false;
+  }
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+async function verifyWasmIntegrity(bytes, expectedHex) {
+  if (!expectedHex || expectedHex === WASM_SHA256_PLACEHOLDER) {
+    return;
+  }
+  const normalized = expectedHex.trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(normalized)) {
+    throw new Error("Invalid pinned WASM SHA-256 digest metadata");
+  }
+  const hashBuf = await crypto.subtle.digest("SHA-256", bytes);
+  const actualHex = Array.from(new Uint8Array(hashBuf), (b) =>
+    b.toString(16).padStart(2, "0")
+  ).join("");
+  if (!ctHexEqual(actualHex, normalized)) {
+    throw new Error(
+      `WASM binary integrity mismatch: refusing to instantiate untrusted module`
+    );
+  }
+}
+
+function readPinnedWasmSha256() {
+  if (typeof document === "undefined") return null;
+  const meta = document.querySelector('meta[name="mastercoin-wasm-sha256"]');
+  return meta ? meta.getAttribute("content") : null;
 }
 
 class MastercoinWasm {
   constructor(instance) {
-    this.e = instance.exports;
+    const exportsObj = instance && instance.exports;
+    if (!exportsObj) {
+      throw new Error("Invalid WebAssembly instance: missing exports");
+    }
+    for (const name of REQUIRED_WASM_EXPORTS) {
+      if (!(name in exportsObj)) {
+        throw new Error(`Invalid mastercoin_wasm module: missing export '${name}'`);
+      }
+    }
+    this.e = exportsObj;
   }
 
-  static async load(url = "./mastercoin_wasm.wasm") {
+  static async load(url = "./mastercoin_wasm.wasm", expectedSha256 = readPinnedWasmSha256()) {
     const resp = await fetch(url);
     if (!resp.ok) throw new Error(`Failed to fetch ${url}: ${resp.status}`);
     const bytes = await resp.arrayBuffer();
+    await verifyWasmIntegrity(bytes, expectedSha256);
     const { instance } = await WebAssembly.instantiate(bytes, {});
     return new MastercoinWasm(instance);
   }
 
   _readAndFree(ptr) {
-    if (!ptr) throw new Error("WASM returned null pointer");
+    if (!Number.isInteger(ptr) || ptr <= 0) {
+      throw new Error("WASM returned null pointer");
+    }
+    let end = ptr;
     try {
       const mem = new Uint8Array(this.e.memory.buffer);
-      let end = ptr;
-      while (mem[end] !== 0) end++;
+      if (ptr >= mem.length) {
+        throw new Error("WASM string pointer out of bounds");
+      }
+      while (end < mem.length && mem[end] !== 0) end++;
+      if (end >= mem.length) {
+        throw new Error("Unterminated string in WASM linear memory");
+      }
       const text = decoder.decode(mem.subarray(ptr, end));
       const parsed = JSON.parse(text);
       if (!parsed.ok) throw new Error(parsed.error || "WASM call failed");
       return parsed;
     } finally {
+      // Do NOT zero the buffer here: `wasm_free_string` reconstructs the
+      // allocation from its registry-recorded length and zeroizes it in
+      // Rust. Zeroing from JS first used to shrink the strlen the free
+      // path relied on to 0 and panic the allocator (unreachable abort).
       this.e.wasm_free_string(ptr);
     }
   }
 
   _callStr(fn, input) {
+    if (typeof input !== "string") {
+      throw new Error("WASM string input must be a string");
+    }
+    if (input.includes("\0")) {
+      throw new Error("WASM input must not contain NUL bytes");
+    }
     const encoded = encoder.encode(input);
     const total = encoded.length + 1;
     const ptr = this.e.wasm_alloc(total);
-    if (!ptr) throw new Error("WASM allocation failed");
+    if (!Number.isInteger(ptr) || ptr <= 0) {
+      encoded.fill(0);
+      throw new Error("WASM allocation failed");
+    }
     try {
       const mem = new Uint8Array(this.e.memory.buffer);
+      if (ptr + total > mem.length) {
+        throw new Error("WASM allocation exceeds linear memory bounds");
+      }
       mem.set(encoded, ptr);
       mem[ptr + encoded.length] = 0;
       return this._readAndFree(fn(ptr));
     } finally {
+      encoded.fill(0);
+      const memNow = new Uint8Array(this.e.memory.buffer);
+      if (ptr + total <= memNow.length) {
+        memNow.fill(0, ptr, ptr + total);
+      }
       this.e.wasm_free(ptr, total);
     }
   }
@@ -131,6 +307,88 @@ const $ = (id) => document.getElementById(id);
 let wasm = null;
 let session = null;
 let nextSubIdx = 1;
+let shownVault = null;
+let vaultWriteInFlight = false;
+
+const WALLET_ALREADY_SAVED =
+  "A wallet is already saved in this browser. Open it, or remove it first.";
+
+function showOpenSavedWallet() {
+  const tab = $("tab-unlock");
+  if (tab) tab.classList.remove("hidden");
+}
+
+// Service-worker update safety (see boot()): activating a new worker
+// reloads the page, and pagehide scrubs the DOM and locks the vault, so
+// an update must never be applied over an unlocked session or over the
+// shown-once 24-word backup phrase, and never on a first visit (where
+// controllerchange only means the very first worker took control).
+export function swUpdateDecision({
+  hadController,
+  sessionActive,
+  backupVisible,
+  alreadyReloading = false,
+} = {}) {
+  if (alreadyReloading || !hadController) return "ignore";
+  if (sessionActive || backupVisible) return "defer";
+  return "apply";
+}
+
+let pendingUpdateWorker = null; // installed worker awaiting activation
+let pendingUpdateReload = false; // new worker already controls; reload deferred
+let swReloading = false;
+let swHadController = false;
+
+function backupPhraseVisible() {
+  if (typeof document === "undefined") return false;
+  const view = document.getElementById("view-backup");
+  if (view) return !view.classList.contains("hidden");
+  const box = document.getElementById("backup-box");
+  return !!(box && !box.classList.contains("hidden"));
+}
+
+function currentSwDecision() {
+  return swUpdateDecision({
+    hadController: swHadController,
+    sessionActive: session !== null,
+    backupVisible: backupPhraseVisible(),
+    alreadyReloading: swReloading,
+  });
+}
+
+// Applies a deferred update once it is safe. Called when a waiting
+// worker appears and again after the user locks, dismisses the backup
+// phrase, or wipes the vault.
+function maybeApplyPendingSwUpdate() {
+  if (!pendingUpdateWorker && !pendingUpdateReload) return;
+  const decision = currentSwDecision();
+  if (decision === "ignore") {
+    pendingUpdateWorker = null;
+    pendingUpdateReload = false;
+    return;
+  }
+  if (decision === "defer") {
+    showBanner(
+      "A wallet update is ready. It will apply when you lock the vault, so your session and recovery phrase are not disturbed."
+    );
+    return;
+  }
+  if (pendingUpdateReload) {
+    swReloading = true;
+    location.reload();
+    return;
+  }
+  const worker = pendingUpdateWorker;
+  pendingUpdateWorker = null;
+  worker.postMessage({ type: "SKIP_WAITING" });
+  // The controllerchange handler in boot() performs the reload.
+}
+
+function noteWaitingSwUpdate(worker) {
+  if (!worker) return;
+  pendingUpdateWorker = worker;
+  maybeApplyPendingSwUpdate();
+}
 
 function showBanner(msg, isErr = false) {
   const b = $("banner");
@@ -139,7 +397,221 @@ function showBanner(msg, isErr = false) {
   b.classList.remove("hidden");
 }
 
-function scrubSessionSecrets() {
+function setHidden(id, hidden) {
+  const el = $(id);
+  if (el) el.classList.toggle("hidden", hidden);
+}
+
+function showAppError(title, copy) {
+  setHidden("view-loading", true);
+  setHidden("view-locked", true);
+  setHidden("view-unlocked", true);
+  setHidden("view-backup", true);
+  setHidden("view-about", true);
+  setHidden("view-dev", true);
+  setHidden("view-error", false);
+  if ($("error-title")) $("error-title").textContent = title;
+  if ($("error-copy")) $("error-copy").textContent = copy;
+}
+
+function showWalletShell() {
+  setHidden("app-wallet", false);
+  setHidden("view-about", true);
+  setHidden("view-dev", true);
+}
+
+function showDocView(id) {
+  setHidden("app-wallet", true);
+  setHidden("view-about", id !== "view-about");
+  setHidden("view-dev", id !== "view-dev");
+}
+
+const MSC_DECIMALS = 8;
+const PAYMENT_RAIL_ORDER = ["btc", "xmr", "arb-usdt", "sol"];
+
+export function wholeUnitsToAtomic(raw, decimals = MSC_DECIMALS) {
+  if (typeof raw !== "string") {
+    throw new Error("Amount must be a decimal string");
+  }
+  const text = raw.trim();
+  if (!/^(?:(?:0|[1-9]\d*)(?:\.\d+)?|\.\d+)$/.test(text)) {
+    throw new Error("Enter an amount in whole units, such as 1 or 1.5");
+  }
+  const [whole, frac = ""] = text.startsWith(".") ? ["0", text.slice(1)] : text.split(".");
+  if (frac.length > decimals) {
+    throw new Error(`Amount cannot have more than ${decimals} decimal places`);
+  }
+  const digits = `${whole}${frac.padEnd(decimals, "0")}`.replace(/^0+(?=\d)/, "");
+  if (digits === "0") {
+    throw new Error("Amount must be greater than zero");
+  }
+  if (!Number.isSafeInteger(Number(digits))) {
+    throw new Error("Amount is too large");
+  }
+  return digits;
+}
+
+export function paymentRailsCsv(selected) {
+  const set = new Set(selected);
+  const rails = PAYMENT_RAIL_ORDER.filter((rail) => set.has(rail)).join(",");
+  if (!rails) {
+    throw new Error("Choose at least one payment method");
+  }
+  return rails;
+}
+
+function clearPaymentLink() {
+  const out = $("uri-output");
+  if (!out) return;
+  out.textContent = "";
+  out.classList.add("hidden");
+}
+
+function groupAddress(addr) {
+  if (typeof addr !== "string" || !addr) return "—";
+  return addr.replace(/(.{8})/g, "$1 ").trim();
+}
+
+function shortenAddress(addr) {
+  if (typeof addr !== "string" || addr.length < 28) return addr || "—";
+  return `${addr.slice(0, 14)}…${addr.slice(-10)}`;
+}
+
+let addressExpanded = false;
+
+function renderHomeAddress(addr) {
+  const el = $("home-addr");
+  const toggle = $("btn-toggle-addr");
+  if (!el) return;
+  if (!addr) {
+    el.textContent = "—";
+    el.classList.remove("expanded");
+    if (toggle) toggle.textContent = "Show full address";
+    return;
+  }
+  if (addressExpanded) {
+    el.textContent = groupAddress(addr);
+    el.classList.add("expanded");
+    if (toggle) toggle.textContent = "Hide full address";
+  } else {
+    el.textContent = shortenAddress(addr);
+    el.classList.remove("expanded");
+    if (toggle) toggle.textContent = "Show full address";
+  }
+}
+
+function markCopied(btn) {
+  if (!btn) return;
+  const original = btn.dataset.label || btn.textContent;
+  btn.dataset.label = original;
+  btn.textContent = "Copied";
+  btn.classList.add("copied");
+  setTimeout(() => {
+    btn.textContent = btn.dataset.label || "Copy address";
+    btn.classList.remove("copied");
+  }, 1400);
+}
+
+function hideBanner() {
+  const b = $("banner");
+  if (!b) return;
+  b.textContent = "";
+  b.classList.add("hidden");
+  b.classList.remove("error");
+}
+
+function showWelcome() {
+  setHidden("step-welcome", false);
+  setHidden("form-create", true);
+  setHidden("form-unlock", true);
+  setHidden("form-restore", true);
+  setHidden("form-remove-saved", true);
+}
+
+function showAuthForm(target) {
+  setHidden("step-welcome", true);
+  ["create", "unlock", "restore", "remove-saved"].forEach((id) => {
+    setHidden(`form-${id}`, id !== target);
+  });
+}
+
+export function showBackupStep(sess, mnemonicOnce) {
+  if (sess) {
+    delete sess.mnemonic;
+    delete sess.recovery_code;
+  }
+  session = sess;
+  setHidden("view-locked", true);
+  setHidden("view-unlocked", true);
+  setHidden("view-backup", false);
+  const backupBox = $("backup-box");
+  if (backupBox) backupBox.classList.remove("hidden");
+  $("backup-mnemonic").textContent = mnemonicOnce || "";
+  if ($("btn-lock")) $("btn-lock").hidden = true;
+}
+
+function showPanel(name) {
+  document.querySelectorAll("[data-panel]").forEach((panel) => {
+    panel.classList.toggle("hidden", panel.dataset.panel !== name);
+  });
+  document.querySelectorAll("[data-nav]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.nav === name);
+  });
+}
+
+function showAbout(open) {
+  if (open) showDocView("view-about");
+  else showWalletShell();
+}
+
+function applyTheme(theme) {
+  if (theme === "light" || theme === "dark") {
+    document.documentElement.setAttribute("data-theme", theme);
+  } else {
+    document.documentElement.removeAttribute("data-theme");
+  }
+}
+
+function currentTheme() {
+  const forced = document.documentElement.getAttribute("data-theme");
+  if (forced === "light" || forced === "dark") return forced;
+  return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+}
+
+function wireChrome() {
+  const themeBtn = $("btn-theme");
+  if (themeBtn) {
+    themeBtn.addEventListener("click", () => {
+      const next = currentTheme() === "dark" ? "light" : "dark";
+      applyTheme(next);
+      themeBtn.setAttribute("aria-label", next === "dark" ? "Switch to light theme" : "Switch to dark theme");
+    });
+  }
+  const aboutBtn = $("btn-about");
+  if (aboutBtn) aboutBtn.addEventListener("click", () => showAbout(true));
+  const closeAbout = $("btn-close-about");
+  if (closeAbout) closeAbout.addEventListener("click", () => showAbout(false));
+  const devBtn = $("btn-dev");
+  if (devBtn) devBtn.addEventListener("click", () => showDocView("view-dev"));
+  const closeDev = $("btn-close-dev");
+  if (closeDev) closeDev.addEventListener("click", () => showWalletShell());
+  document.querySelectorAll("[data-nav]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (!session) return;
+      showWalletShell();
+      setHidden("view-unlocked", false);
+      showPanel(btn.dataset.nav);
+    });
+  });
+  document.querySelectorAll("[data-back-welcome]").forEach((btn) => {
+    btn.addEventListener("click", () => showWelcome());
+  });
+  document.querySelectorAll("[data-back-unlock]").forEach((btn) => {
+    btn.addEventListener("click", () => showAuthForm("unlock"));
+  });
+}
+
+export function scrubSessionSecrets() {
   if (session) {
     delete session.mnemonic;
     delete session.recovery_code;
@@ -161,18 +633,22 @@ function showUnlocked(sess, mnemonicOnce = null) {
   session = sess;
   nextSubIdx = 1;
   $("view-locked").classList.add("hidden");
+  $("view-backup").classList.add("hidden");
   $("view-unlocked").classList.remove("hidden");
-  $("vault-fp").textContent = `Fingerprint: ${sess.seed_fingerprint}`;
+  showWalletShell();
+  $("vault-fp").textContent = sess.seed_fingerprint;
   $("primary-addr").value = sess.address;
+  addressExpanded = false;
+  renderHomeAddress(sess.address);
   $("subaddr-list").replaceChildren();
+  if ($("subaddr-empty")) $("subaddr-empty").classList.remove("hidden");
   $("uri-output").textContent = "";
   $("uri-output").classList.add("hidden");
+  $("backup-mnemonic").textContent = "";
+  if ($("btn-lock")) $("btn-lock").hidden = false;
+  showPanel("home");
   if (mnemonicOnce) {
-    $("backup-mnemonic").textContent = mnemonicOnce;
-    $("backup-box").classList.remove("hidden");
-  } else {
-    $("backup-mnemonic").textContent = "";
-    $("backup-box").classList.add("hidden");
+    showBackupStep(sess, mnemonicOnce);
   }
   refreshEstimate();
 }
@@ -187,12 +663,16 @@ function scrubUnlockedDomAndLock() {
   session = null;
   nextSubIdx = 1;
   $("backup-mnemonic").textContent = "";
-  $("backup-box").classList.add("hidden");
+  setHidden("view-backup", true);
   $("primary-addr").value = "";
+  addressExpanded = false;
+  renderHomeAddress("");
+  if ($("btn-lock")) $("btn-lock").hidden = true;
   $("subaddr-list").replaceChildren();
+  if ($("subaddr-empty")) $("subaddr-empty").classList.remove("hidden");
   $("uri-output").textContent = "";
   $("uri-output").classList.add("hidden");
-  $("vault-fp").textContent = "Fingerprint: —";
+  $("vault-fp").textContent = "—";
 }
 
 function refreshEstimate() {
@@ -204,7 +684,13 @@ function refreshEstimate() {
       require_quantum_safe: $("req-qs").checked,
       source_is_shielded: true,
     });
-    $("send-estimate").textContent = JSON.stringify(est, null, 2);
+    const lines = [
+      `Fee estimate: ${est.estimated_fee_sats} sats`,
+      est.quantum_safe ? "Quantum-safe: yes" : "Quantum-safe: no",
+    ];
+    if (est.blocked_by_quantum_guard) lines.push("Blocked because a quantum-safe path is required.");
+    if (est.privacy_downgrade_warning) lines.push("This option is less private.");
+    $("send-estimate").textContent = lines.join("\n");
   } catch (e) {
     $("send-estimate").textContent = String(e);
   }
@@ -409,46 +895,138 @@ function wireOfflineAnchorVerifier() {
 }
 
 async function boot() {
+  wireChrome();
   wireOfflineAnchorVerifier();
   if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("./sw.js").catch(() => {});
+    // PWA auto-update, session-safe: check for a fresh service worker on
+    // load, hourly, and whenever the tab becomes visible again — but a
+    // new worker is only ever *activated* (SKIP_WAITING) and the page
+    // only ever *reloaded* when swUpdateDecision says "apply": not on a
+    // first visit, and never while the vault is unlocked or the
+    // shown-once backup phrase is on screen. While it is unsafe the
+    // update stays pending and is applied by the lock/dismiss/wipe
+    // handlers via maybeApplyPendingSwUpdate(). The periodic
+    // reg.update() calls themselves only download a waiting worker, so
+    // they are always safe.
+    const hadController = Boolean(navigator.serviceWorker.controller);
+    swHadController = hadController;
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      const decision = swUpdateDecision({
+        hadController,
+        sessionActive: session !== null,
+        backupVisible: backupPhraseVisible(),
+        alreadyReloading: swReloading,
+      });
+      if (decision === "ignore") return;
+      if (decision === "defer") {
+        // Another tab activated the update; do not wipe this session.
+        pendingUpdateReload = true;
+        showBanner(
+          "A wallet update is ready. It will apply when you lock the vault, so your session and recovery phrase are not disturbed."
+        );
+        return;
+      }
+      swReloading = true;
+      location.reload();
+    });
+    navigator.serviceWorker
+      .register("./sw.js", { updateViaCache: "none" })
+      .then((reg) => {
+        if (reg.waiting) noteWaitingSwUpdate(reg.waiting);
+        reg.addEventListener("updatefound", () => {
+          const installing = reg.installing;
+          if (!installing) return;
+          installing.addEventListener("statechange", () => {
+            if (installing.state === "installed") {
+              noteWaitingSwUpdate(reg.waiting || installing);
+            }
+          });
+        });
+        reg.update().catch(() => {});
+        setInterval(() => reg.update().catch(() => {}), 60 * 60 * 1000);
+        document.addEventListener("visibilitychange", () => {
+          if (document.visibilityState === "visible") reg.update().catch(() => {});
+        });
+      })
+      .catch(() => {});
+  }
+  if (!window.isSecureContext || !crypto.subtle) {
+    $("wasm-status").textContent = "HTTPS required";
+    showAppError(
+      "HTTPS required",
+      "Open https://wallet.mastercoin.org/. This wallet cannot start on an insecure page."
+    );
+    showBanner(
+      "This wallet requires HTTPS: open https://wallet.mastercoin.org/ (WebCrypto is unavailable on insecure origins).",
+      true
+    );
+    return;
   }
   try {
     wasm = await MastercoinWasm.load("./mastercoin_wasm.wasm");
     const v = wasm.version();
-    $("wasm-status").textContent = `WASM v${v.abi_version} Ready (${v.crate_version})`;
+    $("wasm-status").textContent = "";
+    if ($("about-engine")) {
+      $("about-engine").textContent = `This copy started correctly (version ${v.crate_version}).`;
+    }
   } catch (e) {
-    $("wasm-status").textContent = "WASM Load Error";
-    showBanner(`Run ./build.sh first to compile mastercoin_wasm.wasm (${e.message})`, true);
+    $("wasm-status").textContent = "Could not start";
+    showAppError(
+      "Wallet could not start",
+      "Reload the page. If this persists, the deployment is broken — do not use a cached or third-party copy."
+    );
+    showBanner(`The wallet could not start (${e.message}). Reload to retry. If this keeps happening, do not use a saved or copied version of the site.`, true);
     return;
   }
 
   const saved = await idbGet(MCW_KEY);
+  shownVault = saved;
   document.querySelectorAll("[data-auth-tab]").forEach((btn) => {
     btn.addEventListener("click", () => {
       document.querySelectorAll("[data-auth-tab]").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
-      const target = btn.dataset.authTab;
-      ["create", "unlock", "restore"].forEach((id) => {
-        $(`form-${id}`).classList.toggle("hidden", id !== target);
-      });
+      showAuthForm(btn.dataset.authTab);
     });
   });
-  if (saved) $("tab-unlock").click();
+  if (saved) {
+    $("tab-unlock").classList.remove("hidden");
+    showAuthForm("unlock");
+  } else {
+    showWelcome();
+  }
 
   $("form-create").addEventListener("submit", async (ev) => {
     ev.preventDefault();
+    if (vaultWriteInFlight) return;
     const p1 = $("create-pass").value;
     const p2 = $("create-pass2").value;
     if (p1 !== p2) return showBanner("Passphrases do not match.", true);
+    vaultWriteInFlight = true;
+    let created = null;
     try {
-      const created = wasm.createWallet(p1);
-      await idbSet(MCW_KEY, created.mcw_base64);
-      showBanner(`Created encrypted MCW1 vault (${created.mcw_bytes} B).`);
-      showUnlocked(created, created.mnemonic);
+      const stored = await readShownVault();
+      if (stored) {
+        showOpenSavedWallet();
+        return showBanner(WALLET_ALREADY_SAVED, true);
+      }
+      created = wasm.createWallet(p1);
+      await idbAddNew(MCW_KEY, created.mcw_base64);
+      shownVault = created.mcw_base64;
+      showBanner("Wallet created. Write down the recovery phrase next.");
+      showBackupStep(created, created.mnemonic);
+      created = null;
     } catch (e) {
+      if (created) {
+        try {
+          wasm.lockWallet(created.handle);
+        } catch (_) {}
+      }
+      if (e && e.message === "The saved wallet changed. Reload this page.") {
+        showOpenSavedWallet();
+      }
       showBanner(e.message, true);
     } finally {
+      vaultWriteInFlight = false;
       $("create-pass").value = "";
       $("create-pass2").value = "";
     }
@@ -459,10 +1037,10 @@ async function boot() {
     const pass = $("unlock-pass").value;
     $("unlock-pass").value = "";
     try {
-      const mcw = await idbGet(MCW_KEY);
-      if (!mcw) return showBanner("No saved MCW1 vault in IndexedDB.", true);
+      const mcw = await readShownVault();
+      if (!isVaultCiphertext(mcw)) return showBanner("No wallet is saved in this browser.", true);
       const unlocked = wasm.unlockMcw(mcw, pass);
-      showBanner(`Vault unlocked (${unlocked.seed_fingerprint}).`);
+      showBanner("Wallet opened.");
       showUnlocked(unlocked);
     } catch (e) {
       showBanner(e.message, true);
@@ -471,32 +1049,83 @@ async function boot() {
 
   $("form-restore").addEventListener("submit", async (ev) => {
     ev.preventDefault();
+    if (vaultWriteInFlight) return;
     const secret = $("restore-secret").value;
     const pass = $("restore-pass").value;
     $("restore-secret").value = "";
     $("restore-pass").value = "";
+    vaultWriteInFlight = true;
+    let restored = null;
     try {
-      const restored = wasm.restoreWallet(secret, pass);
-      await idbSet(MCW_KEY, restored.mcw_base64);
-      showBanner(`Restored & sealed encrypted MCW1 vault (${restored.seed_fingerprint}).`);
+      const stored = await readShownVault();
+      if (stored) {
+        showOpenSavedWallet();
+        return showBanner(WALLET_ALREADY_SAVED, true);
+      }
+      restored = wasm.restoreWallet(secret, pass);
+      await idbAddNew(MCW_KEY, restored.mcw_base64);
+      shownVault = restored.mcw_base64;
+      showBanner("Wallet restored.");
       showUnlocked(restored);
+      restored = null;
+    } catch (e) {
+      if (restored) {
+        try {
+          wasm.lockWallet(restored.handle);
+        } catch (_) {}
+      }
+      if (e && e.message === "The saved wallet changed. Reload this page.") {
+        showOpenSavedWallet();
+      }
+      showBanner(e.message, true);
+    } finally {
+      vaultWriteInFlight = false;
+    }
+  });
+
+  $("form-remove-saved").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    if (vaultWriteInFlight) return;
+    const typed = ($("remove-saved-confirm").value || "").trim().toLowerCase();
+    $("remove-saved-confirm").value = "";
+    if (typed !== "remove") {
+      return showBanner("Type remove to confirm.", true);
+    }
+    if (!isVaultCiphertext(shownVault)) {
+      return showBanner("No wallet is saved in this browser.", true);
+    }
+    vaultWriteInFlight = true;
+    try {
+      await readShownVault();
+      await idbDeleteIfMatch(MCW_KEY, shownVault);
+      shownVault = null;
+      $("tab-unlock").classList.add("hidden");
+      showWelcome();
+      showBanner("Wallet removed from this browser. Restore it with the recovery phrase if you still have the words.");
     } catch (e) {
       showBanner(e.message, true);
+    } finally {
+      vaultWriteInFlight = false;
     }
   });
 
   $("btn-dismiss-backup").addEventListener("click", () => {
     // Acknowledging the backup must erase the plaintext mnemonic /
     // recovery code from the DOM and from the session object alike.
+    const sess = session;
     scrubSessionSecrets();
+    hideBanner();
+    if (sess) showUnlocked(sess);
+    maybeApplyPendingSwUpdate();
   });
 
   $("btn-lock").addEventListener("click", () => {
     scrubUnlockedDomAndLock();
     $("view-unlocked").classList.add("hidden");
     $("view-locked").classList.remove("hidden");
-    $("tab-unlock").click();
-    showBanner("Vault locked & WASM key memory zeroized.");
+    showAuthForm("unlock");
+    showBanner("Wallet locked.");
+    maybeApplyPendingSwUpdate();
   });
 
   window.addEventListener("pagehide", () => {
@@ -504,31 +1133,47 @@ async function boot() {
   });
 
   $("btn-copy-addr").addEventListener("click", async () => {
-    await navigator.clipboard.writeText($("primary-addr").value);
-    showBanner("Copied universal msc1... address.");
+    const addr = $("primary-addr").value;
+    if (!addr) return;
+    await navigator.clipboard.writeText(addr);
+    markCopied($("btn-copy-addr"));
+    showBanner("Address copied.");
   });
+  const toggleAddr = $("btn-toggle-addr");
+  if (toggleAddr) {
+    toggleAddr.addEventListener("click", () => {
+      addressExpanded = !addressExpanded;
+      renderHomeAddress($("primary-addr").value);
+    });
+  }
 
   $("btn-derive-sub").addEventListener("click", () => {
     if (!session) return;
     const sub = wasm.deriveSubaddress(session.handle, 0, nextSubIdx++);
     const el = document.createElement("div");
     el.className = "mono-box";
-    el.textContent = `Account #0 / Index #${sub.index}\n${sub.address}`;
+    el.textContent = groupAddress(sub.address);
     $("subaddr-list").prepend(el);
+    if ($("subaddr-empty")) $("subaddr-empty").classList.add("hidden");
   });
 
   $("btn-build-uri").addEventListener("click", () => {
     if (!session) return;
     try {
+      const amountAtomic = wholeUnitsToAtomic($("uri-amount").value, MSC_DECIMALS);
+      const rails = paymentRailsCsv(
+        [...document.querySelectorAll('input[name="uri-rail"]:checked')].map((el) => el.value)
+      );
       const res = wasm.buildPaymentUri({
         recipient: session.address,
-        asset_id: Number($("uri-asset").value) || 1,
-        amount_atomic: Number($("uri-amount").value) || 100000000,
-        rails: $("uri-rails").value,
+        asset_id: 1,
+        amount_atomic: Number(amountAtomic),
+        rails,
       });
       $("uri-output").textContent = res.uri;
       $("uri-output").classList.remove("hidden");
     } catch (e) {
+      clearPaymentLink();
       showBanner(e.message, true);
     }
   });
@@ -536,20 +1181,25 @@ async function boot() {
   $("send-addr").addEventListener("input", () => {
     const val = $("send-addr").value.trim();
     if (!val) {
-      $("addr-classification").textContent = "Enter an address to classify rail, privacy, and quantum safety.";
+      $("addr-classification").textContent = "Enter an address to see which network it belongs to and whether it is quantum-safe.";
       return;
     }
     const cls = wasm.validateAddress(val);
     $("addr-classification").textContent = cls.valid
-      ? `${cls.label} · Quantum-Safe: ${cls.quantum_safe ? "YES" : "NO"} · Private: ${cls.private ? "YES" : "NO"}`
-      : `Invalid address: ${cls.error}`;
+      ? `${cls.private ? "Private Mastercoin address" : cls.label}. Quantum-safe: ${cls.quantum_safe ? "yes" : "no"}. Private: ${cls.private ? "yes" : "no"}.`
+      : `This address is not valid: ${cls.error}`;
   });
   $("send-rail").addEventListener("change", refreshEstimate);
   $("req-qs").addEventListener("change", refreshEstimate);
 
   $("btn-download-mcw").addEventListener("click", async () => {
-    const mcw = await idbGet(MCW_KEY);
-    if (!mcw) return showBanner("No MCW1 vault saved.", true);
+    let mcw;
+    try {
+      mcw = await readShownVault();
+    } catch (e) {
+      return showBanner(e.message, true);
+    }
+    if (!isVaultCiphertext(mcw)) return showBanner("No wallet is saved in this browser.", true);
     const blob = new Blob([mcw], { type: "text/plain" });
     const url = URL.createObjectURL(blob);
     try {
@@ -563,12 +1213,30 @@ async function boot() {
   });
 
   $("btn-wipe-vault").addEventListener("click", async () => {
-    scrubUnlockedDomAndLock();
-    await idbDelete(MCW_KEY);
-    $("view-unlocked").classList.add("hidden");
-    $("view-locked").classList.remove("hidden");
-    showBanner("Local browser MCW1 vault wiped.");
+    if (vaultWriteInFlight) return;
+    if (!isVaultCiphertext(shownVault)) return showBanner("No wallet is saved in this browser.", true);
+    vaultWriteInFlight = true;
+    try {
+      await readShownVault();
+      await idbDeleteIfMatch(MCW_KEY, shownVault);
+      shownVault = null;
+      scrubUnlockedDomAndLock();
+      $("view-unlocked").classList.add("hidden");
+      $("view-locked").classList.remove("hidden");
+      $("tab-unlock").classList.add("hidden");
+      showWelcome();
+      showBanner("Wallet removed from this browser.");
+      maybeApplyPendingSwUpdate();
+    } catch (e) {
+      showBanner(e.message, true);
+    } finally {
+      vaultWriteInFlight = false;
+    }
   });
+
+  setHidden("view-loading", true);
+  setHidden("view-error", true);
+  setHidden("view-locked", false);
 }
 
 if (typeof document !== "undefined") {

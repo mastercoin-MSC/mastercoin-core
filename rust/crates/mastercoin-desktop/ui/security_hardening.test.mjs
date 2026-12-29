@@ -45,12 +45,26 @@ assert.match(
   "closeBackupModal must wipe modalSeedCache"
 );
 
-// 4. Verify no localStorage secret persistence
+// 4. Verify no localStorage secret persistence (only explicit non-secret UI preferences)
 const lsKeys = [...appJs.matchAll(/localStorage\.setItem\(\s*"([^"]+)"/g)].map((m) => m[1]);
 assert.deepEqual(
   lsKeys.sort(),
-  ["mastercoin-desktop-backup-banner-dismissed", "mastercoin-desktop-mode"],
+  [
+    "mastercoin-desktop-backup-banner-dismissed",
+    "mastercoin-desktop-mode",
+    "mastercoin-desktop-privacy-mask",
+    "mastercoin-desktop-theme",
+  ],
   `unexpected localStorage keys: ${lsKeys.join(", ")}`
 );
+
+// 5. Verify native Desktop UX polish (Command Palette, Privacy Mask, Theme, Pending URI loader, Clipboard Countdown)
+assert.match(html, /id="cmdk-modal"/, "missing Command Palette modal");
+assert.match(html, /id="uri-modal"/, "missing Payment Link modal");
+assert.match(html, /id="shortcuts-modal"/, "missing Keyboard Shortcuts modal");
+assert.match(html, /id="clipboard-countdown-pill"/, "missing clipboard auto-clear countdown pill");
+assert.ok(appJs.includes("/api/v1/platform"), "missing platform capability probe");
+assert.ok(appJs.includes("/api/v1/ui/pending-uri"), "missing pending launch URI consumer");
+assert.ok(appJs.includes("startClipboardCountdown("), "copySecretWithAutoClear must drive visible countdown");
 
 console.log("mastercoin-desktop UI security hardening checks: PASS");

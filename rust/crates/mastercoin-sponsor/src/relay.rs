@@ -32,7 +32,7 @@ use mastercoin_tx::{
 };
 use mastercoin_wire::dust::{omni_dust_threshold, DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB};
 use mastercoin_wire::hash::{hash160, sha256};
-use mastercoin_wire::script::p2sh_p2wpkh_script_sig;
+use mastercoin_wire::script::{extract_tx_omni_class_c_payload, p2sh_p2wpkh_script_sig};
 use mastercoin_wire::tx::MAX_MONEY_SATS;
 use mastercoin_wire::{hex, Address, AddressKind, Network, OmniPayload, OutPoint, Transaction};
 
@@ -784,7 +784,12 @@ impl GaslessRelay {
 
     fn release_failed_finalize(&self, lease_id: &str, utxo: SponsorUtxo, now_unix: u64, pin_spend: bool) {
         if let Ok(mut guard) = self.inner.lock() {
-            guard.pool.return_utxo(utxo);
+            // Only return the sponsor UTXO to the active pool if we know for certain it was
+            // not broadcast/accepted by omnicored; indeterminate transport errors quarantine
+            // the UTXO until reconciled on-chain so a possibly-spent UTXO never poisons the pool.
+            if !pin_spend {
+                guard.pool.return_utxo(utxo);
+            }
             guard.lease_change_steps.remove(lease_id);
             if let Some(track) = guard.active_lease_tracks.remove(lease_id) {
                 if matches!(
@@ -812,6 +817,38 @@ impl GaslessRelay {
         } else {
             (addr.network == Network::Mainnet) == (self.network == Network::Mainnet)
         }
+    }
+
+    /// Enforce exact 1-to-1 match between `sender_addr.kind` and `sender_kind`, and reject
+    /// native witness (`P2wpkh`/`P2tr`) senders on Mainnet where `WITNESS_V0/V1_BLOCK`
+    /// remains parked at `NEVER_ACTIVATED_BLOCK`.
+    fn validate_sender_kind_and_network(
+        &self,
+        sender_addr: &Address,
+        sender_kind: SpendingKind,
+    ) -> Result<(), String> {
+        let kind_matches = matches!(
+            (&sender_addr.kind, sender_kind),
+            (AddressKind::P2pkh(_), SpendingKind::P2pkh)
+                | (AddressKind::P2sh(_), SpendingKind::P2shP2wpkh)
+                | (AddressKind::P2wpkh(_), SpendingKind::P2wpkh)
+                | (AddressKind::P2tr(_), SpendingKind::P2tr)
+        );
+        if !kind_matches {
+            return Err(format!(
+                "sender_kind {:?} does not match sender_address script type",
+                sender_kind
+            ));
+        }
+        if self.network == Network::Mainnet
+            && matches!(sender_kind, SpendingKind::P2wpkh | SpendingKind::P2tr)
+        {
+            return Err(
+                "native witness (P2WPKH/P2TR) Omni senders are not activated on Mainnet"
+                    .to_string(),
+            );
+        }
+        Ok(())
     }
 
     pub fn pool_snapshot_at(&self, now_unix: u64) -> (usize, usize, u64, u64, u64) {
@@ -1403,13 +1440,25 @@ impl GaslessRelay {
                 "sender and recipient addresses must match relay network".to_string(),
             ));
         }
+        self.validate_sender_kind_and_network(&sender_addr, req.sender_kind)
+            .map_err(PrepareError::Rejected)?;
+        // Class C consensus (omnicore.cpp:1141-1171): when sponsor_change_address != sender,
+        // a self-send causes omnicored to discard vout[2] (sender) as change and credit 100%
+        // of the sent Omni tokens to sponsor_change_address! Refuse self-sends unconditionally.
+        if recipient_addr.script_pubkey() == sender_addr.script_pubkey() {
+            return Err(PrepareError::Rejected(
+                "self-send (recipient_address == sender_address) is forbidden in sponsored Class C transfers (would misroute tokens to sponsor change)"
+                    .to_string(),
+            ));
+        }
         if self.quantum_hygiene_policy() == QuantumHygienePolicy::StrictAtRest {
             validate_prepare_quantum_hygiene(&sender_addr, req.sender_kind, &[&recipient_addr])
                 .map_err(PrepareError::Rejected)?;
         }
 
         // Enforce strict Omni dust anchor bounds on vin[0]:
-        // 1. Blocks sub-Omni-dust inputs (e.g. 546 sat) from siphoning BTC top-ups out of sponsor pool.
+        // 1. Blocks sub-Omni-dust inputs (including P2WPKH 882 sat -> P2PKH 1638 sat) from siphoning
+        //    BTC top-ups out of the sponsor pool directly into recipient outputs.
         // 2. Blocks large non-dust inputs (e.g. 50,000 sat) from being swept into sponsor_change_address.
         let sender_min_dust = omni_dust_threshold(
             &sender_addr.script_pubkey(),
@@ -1419,15 +1468,14 @@ impl GaslessRelay {
             &recipient_addr.script_pubkey(),
             DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
         );
-        if req.sender_value_sats < sender_min_dust {
+        let required_anchor = sender_min_dust.max(recip_min_dust);
+        if req.sender_value_sats < required_anchor {
             return Err(PrepareError::Rejected(format!(
-                "sender_value_sats {} is below sender's 3x Omni dust anchor threshold {} sat",
-                req.sender_value_sats, sender_min_dust
+                "sender_value_sats {} is below required Omni dust anchor threshold {} sat (sender={}, recipient={})",
+                req.sender_value_sats, required_anchor, sender_min_dust, recip_min_dust
             )));
         }
-        let max_anchor = sender_min_dust
-            .max(recip_min_dust)
-            .saturating_add(MAX_USER_ANCHOR_EXCESS_SATS);
+        let max_anchor = required_anchor.saturating_add(MAX_USER_ANCHOR_EXCESS_SATS);
         if req.sender_value_sats > max_anchor {
             return Err(PrepareError::Rejected(format!(
                 "sender_value_sats {} exceeds gasless dust anchor ceiling {} sat; pass an Omni dust anchor UTXO so user BTC is never swept",
@@ -1522,6 +1570,16 @@ impl GaslessRelay {
         fee_quote: Result<Option<FeeQuote>, String>,
         now_unix: u64,
     ) -> Result<PrepareResponse, PrepareError> {
+        // FEATURE_SEND_TO_MANY (19) / MSC_SEND_TO_MANY_BLOCK is NEVER_ACTIVATED_BLOCK on
+        // mainnet. Sponsoring a Type 7 payload there would spend sponsor BTC on a
+        // Bitcoin-valid transaction that Omni consensus rejects, moving no tokens.
+        if self.network == Network::Mainnet {
+            return Err(PrepareError::Rejected(
+                "Send-to-Many (Type 7) is not activated on Mainnet (MSC_SEND_TO_MANY_BLOCK = NEVER_ACTIVATED_BLOCK); refuse gasless batch sponsorship so sponsor BTC is never spent on an invalid Omni payload"
+                    .to_string(),
+            ));
+        }
+
         let intent_id = req.intent_id();
         {
             let mut guard = self.lock_inner().map_err(PrepareError::Rejected)?;
@@ -1594,11 +1652,13 @@ impl GaslessRelay {
                 "sender_address must match relay network".to_string(),
             ));
         }
+        self.validate_sender_kind_and_network(&sender_addr, req.sender_kind)
+            .map_err(PrepareError::Rejected)?;
 
         let mut parsed_recipients: Vec<SendToManyRecipient> =
             Vec::with_capacity(req.recipients.len());
         let mut total_amount: u64 = 0;
-        let mut max_recip_dust: u64 = 0;
+        let mut total_recip_dust: u64 = 0;
         for (idx, r) in req.recipients.iter().enumerate() {
             let addr = Address::parse(r.address.trim()).map_err(|e| {
                 PrepareError::Rejected(format!("invalid recipients[{}].address: {}", idx, e))
@@ -1625,9 +1685,9 @@ impl GaslessRelay {
                 })?;
             let r_dust =
                 omni_dust_threshold(&addr.script_pubkey(), DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB);
-            if r_dust > max_recip_dust {
-                max_recip_dust = r_dust;
-            }
+            total_recip_dust = total_recip_dust.checked_add(r_dust).ok_or_else(|| {
+                PrepareError::Rejected("total recipient dust overflow".to_string())
+            })?;
             parsed_recipients.push(SendToManyRecipient {
                 address: addr,
                 amount: r.amount,
@@ -1641,19 +1701,20 @@ impl GaslessRelay {
                 .map_err(PrepareError::Rejected)?;
         }
 
+        // Sponsor pays ONLY miner fees — never direct BTC dust into user recipient outputs!
+        // Requiring vin[0] >= total_recip_dust defeats the zero-token multi-recipient BTC drain.
         let sender_min_dust = omni_dust_threshold(
             &sender_addr.script_pubkey(),
             DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
         );
-        if req.sender_value_sats < sender_min_dust {
+        let required_anchor = sender_min_dust.max(total_recip_dust);
+        if req.sender_value_sats < required_anchor {
             return Err(PrepareError::Rejected(format!(
-                "sender_value_sats {} is below sender's 3x Omni dust anchor threshold {} sat",
-                req.sender_value_sats, sender_min_dust
+                "sender_value_sats {} is below required batch recipient dust anchor {} sat (sender_min={}, total_recip_dust={})",
+                req.sender_value_sats, required_anchor, sender_min_dust, total_recip_dust
             )));
         }
-        let max_anchor = sender_min_dust
-            .max(max_recip_dust)
-            .saturating_add(MAX_USER_ANCHOR_EXCESS_SATS);
+        let max_anchor = required_anchor.saturating_add(MAX_USER_ANCHOR_EXCESS_SATS);
         if req.sender_value_sats > max_anchor {
             return Err(PrepareError::Rejected(format!(
                 "sender_value_sats {} exceeds gasless dust anchor ceiling {} sat; pass an Omni dust anchor UTXO so user BTC is never swept",
@@ -1874,6 +1935,8 @@ impl GaslessRelay {
                 "sender_address must match relay network".to_string(),
             ));
         }
+        self.validate_sender_kind_and_network(&sender_addr, req.sender_kind)
+            .map_err(PrepareError::Rejected)?;
 
         let sender_min_dust = omni_dust_threshold(
             &sender_addr.script_pubkey(),
@@ -1974,6 +2037,16 @@ impl GaslessRelay {
             let mut guard = self.lock_inner()?;
             guard.reconcile_expired_unsigned_leases(now_unix, self.policy.epoch_secs);
             let lease = guard.pool.take_lease(&req.lease_id, now_unix)?;
+            // Atomically detach from active_lease_tracks so a concurrent expiry sweep cannot
+            // release the epoch_budget reservation while broadcast is in flight.
+            if let Some(track) = guard.active_lease_tracks.remove(&lease.lease_id) {
+                if matches!(
+                    guard.intent_cache.get(&track.intent_id),
+                    Some(CachedPrepareOutcome::ActiveLease(r)) if r.lease_id == lease.lease_id
+                ) {
+                    guard.intent_cache.remove(&track.intent_id);
+                }
+            }
             let hygiene = guard.quantum_hygiene;
             let in_step = guard
                 .utxo_ratchet_steps
@@ -1996,6 +2069,28 @@ impl GaslessRelay {
         if let Err(e) = verify_unchanged_skeleton(&lease.draft_tx, &tx) {
             self.release_failed_finalize(&lease.lease_id, lease.sponsor_utxo, now_unix, false);
             return Err(e);
+        }
+
+        // Defense in depth: never co-sign or broadcast a Mainnet Type 7 payload even if a
+        // lease was somehow issued (prepare_batch already refuses Mainnet Type 7).
+        if self.network == Network::Mainnet {
+            if let Some((_, payload)) = extract_tx_omni_class_c_payload(&tx) {
+                if matches!(
+                    OmniPayload::decode(&payload),
+                    Ok(OmniPayload::SendToMany { .. })
+                ) {
+                    self.release_failed_finalize(
+                        &lease.lease_id,
+                        lease.sponsor_utxo,
+                        now_unix,
+                        false,
+                    );
+                    return Err(
+                        "Send-to-Many (Type 7) is not activated on Mainnet (MSC_SEND_TO_MANY_BLOCK = NEVER_ACTIVATED_BLOCK); refuse to co-sign or broadcast"
+                            .to_string(),
+                    );
+                }
+            }
         }
 
         if hygiene_policy == QuantumHygienePolicy::StrictAtRest && input_ratchet_step.is_none() {

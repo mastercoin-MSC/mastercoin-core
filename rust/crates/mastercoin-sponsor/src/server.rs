@@ -991,6 +991,8 @@ fn handle_escrow_draft(relay: &GaslessRelay, body: &str) -> Result<String, Strin
                 | "buyer_pubkey"
                 | "seller_pubkey"
                 | "agent_pubkey"
+                | "agent2_pubkey"
+                | "agent3_pubkey"
                 | "fee_bps"
                 | "refund_locktime"
                 | "mode"
@@ -1024,18 +1026,30 @@ fn handle_escrow_draft(relay: &GaslessRelay, body: &str) -> Result<String, Strin
     }
 
     let topology = match topology_name.as_str() {
-        "2of3" => EscrowTopology::Standard2Of3 {
-            buyer: buyer_pk,
-            seller: seller_pk,
-            agent: agent_pk,
-        },
+        "2of3" => {
+            if buyer_pk == seller_pk || buyer_pk == agent_pk || seller_pk == agent_pk {
+                return Err("2of3 escrow pubkeys (buyer, seller, agent) must be pairwise distinct".to_string());
+            }
+            EscrowTopology::Standard2Of3 {
+                buyer: buyer_pk,
+                seller: seller_pk,
+                agent: agent_pk,
+            }
+        }
         "3of5" => {
-            let aux2 = parse_pubkey33(
-                "031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
-            )?;
-            let aux3 = parse_pubkey33(
-                "03462779ad4aad39514614751a71085f2f10e1c7a593e4e030efb5b8721ce55b0b",
-            )?;
+            let aux2 = parse_pubkey33(&req_str(&fields, "agent2_pubkey")?)?;
+            let aux3 = parse_pubkey33(&req_str(&fields, "agent3_pubkey")?)?;
+            let all_keys = [buyer_pk, seller_pk, agent_pk, aux2, aux3];
+            for i in 0..all_keys.len() {
+                for j in (i + 1)..all_keys.len() {
+                    if all_keys[i] == all_keys[j] {
+                        return Err(
+                            "3of5 escrow pubkeys (buyer, seller, agent, agent2, agent3) must be pairwise distinct"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
             EscrowTopology::Panel3Of5 {
                 buyer: buyer_pk,
                 seller: seller_pk,

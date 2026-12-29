@@ -8,23 +8,54 @@
 //! - Ordinary Class C `SimpleSend` funding + pre-signed `nLockTime` buyer refund (§1.6.1)
 //! - Happy-path release (agent never signs), dispute release/refund, and chained Type 0
 //!   `SimpleSend` splits/fees (100% mainnet-valid on v0.12.0.1 today, zero Type 7 dependency)
-//! - Portable signed `AgentCard` (JSON + compact Type 200 `AnyData`) and counterparty-signed
-//!   `TradeReceipt` (§1.7 / issue #70)
+//! - Portable signed `AgentCard` (JSON + compact Type 200 `AnyData`), counterparty-signed
+//!   `TradeReceipt` (2-of-3 escrow), and escrow-optional `DirectTradeReceipt` /
+//!   `TradeSettlementMode` for direct payments, cold-start free samples, and optional
+//!   insured escrows (§1.7–§1.7.1 / issue #70)
 
 pub mod commerce_link;
+pub mod commercial_desk;
+pub mod digital_goods;
 pub mod dispute;
 pub mod dlc;
 pub mod flow;
+pub mod freebay;
+pub mod fulfillment_routing;
 pub mod funding_policy;
 pub mod multisig;
 pub mod privacy;
+pub mod property_mls;
 pub mod receipt_merkle;
+pub mod record_contract;
 pub mod reputation;
+pub mod subscriptions;
+pub mod universal_shopping;
 pub mod wot;
 pub mod wot_mirror;
 pub mod wot_pq;
 pub mod wot_store;
 
+pub use commercial_desk::{
+    compute_milestone_retainage, csv_safe_cell, verify_scoped_proof_packet, CommercialAuditEntry,
+    CommercialError, CommercialProjectContract, DirectPaySplit, LienWaiverKind, MilestoneSpec,
+    MilestoneState, MilestoneStatus, PacketAudience, PunchListItem, PunchSeverity, PunchStatus,
+    ScopedProofPacket, SignedLienWaiver, VendorTrackRecord, WarrantyPassport, WarrantyRecord,
+    WarrantyStatus, COMMERCIAL_DESK_DCAN_PROFILE, COMMERCIAL_DESK_DOMAIN,
+    COMMERCIAL_DESK_VERSION, COMMERCIAL_GENESIS_CHAIN_HASH, MAX_MILESTONES, MAX_PUNCH_LIST_ITEMS,
+    MAX_RETAINAGE_BPS, MAX_SUPPLIER_SPLITS_PER_MILESTONE, MAX_WARRANTIES_PER_PASSPORT,
+    WARRANTY_PASSPORT_DCAN_PROFILE,
+};
+pub use digital_goods::{
+    build_digital_good_purchase_tx, buyer_extract_secret_from_settled_tx,
+    buyer_sign_purchase_adaptor, derive_digital_good_listing_id, encrypt_digital_good_payload,
+    seller_verify_and_settle_purchase, unlock_digital_good, verify_activated_license,
+    verify_digital_good_fraud_proof, ActivatedDigitalLicense, DigitalGoodCiphertext,
+    DigitalGoodFraudProof, DigitalGoodKind, DigitalGoodPurchaseDraft, DigitalGoodUnlockOutcome,
+    DigitalGoodsOffer, LicenseGrantTerms, DIGITAL_GOODS_OFFER_DOMAIN,
+    DIGITAL_GOOD_CIPHERTEXT_HASH_DOMAIN, DIGITAL_GOOD_CIPHERTEXT_MAC_DOMAIN,
+    DIGITAL_GOOD_CIPHERTEXT_VERSION, MAX_DIGITAL_GOOD_PLAINTEXT_BYTES, MAX_EXTRA_FEE_INPUTS,
+    MAX_LICENSE_PRODUCT_ID_BYTES, MAX_LICENSE_TIER_BYTES, MAX_SCRIPT_SIZE,
+};
 pub use dispute::{
     compute_dispute_payout_split, DisputeError, DisputeFreezeEvent, DisputeOutcome,
     DisputePayoutSplit, DisputeResolution, HeldEscrowCoordinator, HeldEscrowState,
@@ -44,6 +75,38 @@ pub use flow::{
     sign_escrow_input, txid_of, EscrowFundingResult, EscrowSpendDraft, EscrowTerms, SettlementLeg,
     LOCKTIME_ENABLED_SEQUENCE,
 };
+pub use freebay::{
+    AuctionBook, AuctionResolution, BidOrOfferKind, BidSubmitOutcome, FreebayCategory,
+    FreebayDirectory, FreebayListingKind, FreebaySearchQuery, ItemCondition, ListingLifecycleState,
+    RankedFreebayListing, SignedBidOrOffer, SignedFreebayListing, SignedListingStateUpdate,
+    SignedOfferAcceptance, StateUpdateOutcome, BADGE_ATOMIC_DIGITAL_ZERO_FEE,
+    BADGE_ESCROW_RECOMMENDED, BADGE_TRUSTED_DIRECT_ZERO_FEE, FREEBAY_ACCEPT_DOMAIN,
+    FREEBAY_BID_DOMAIN, FREEBAY_CHECKOUT_MEMO_DOMAIN, FREEBAY_LISTING_DOMAIN,
+    FREEBAY_LISTING_UPDATE_DOMAIN, FREEBAY_VERSION_V1, MAX_ACCEPTED_RAILS,
+    MAX_ANTI_SNIPE_EXTEND_SECS, MAX_ANTI_SNIPE_WINDOW_SECS, MAX_ARBITER_FEE_BPS,
+    MAX_AUCTION_EXTENSIONS, MAX_AUCTION_INCREMENT_BPS, MAX_BIDS_PER_AUCTION, MAX_BID_TTL_SECS,
+    MAX_CLOCK_SKEW_SECS, MAX_DIRECTORY_LISTINGS, MAX_LISTING_MEDIA_HASHES,
+    MAX_LISTING_SUMMARY_CHARS, MAX_LISTING_TITLE_CHARS, MAX_LISTING_TTL_SECS,
+    MAX_RAIL_TOKEN_LEN, MAX_SEARCH_KEYWORD_LEN, MAX_SETTLE_ASSET_LEN,
+    MAX_SHIPS_FROM_REGION_CHARS, MAX_TRUSTED_LISTINGS_PER_SELLER,
+    MAX_UNVERIFIED_LISTINGS_PER_SELLER, MIN_AUCTION_INCREMENT_BPS,
+    MIN_AUCTION_SETTLEMENT_GRACE_SECS,
+};
+pub use fulfillment_routing::{
+    compute_return_weight_tolerance_grams, CarrierEventKind, CarrierEventOutcome,
+    CuratorGuildStats, CuratorPayoutAuthorization, DeliveryRoutePlanner, DeliveryTier,
+    FulfillmentHubRegistry, HubKind, HubServiceSpec, HubSlaScorecard, PlannedDeliveryRoute,
+    RegionalStockAttestation, RegisteredHub, RouteFilterPolicy, ShipmentRecord,
+    ShipmentRegistration, ShipmentSlaLedger, ShipmentStatus, SignedCarrierOracleEvent,
+    SignedCuratorEndorsement, SignedFulfillmentHubProfile, CARRIER_ORACLE_EVENT_DOMAIN,
+    CURATOR_ENDORSEMENT_DOMAIN, FULFILLMENT_HUB_PROFILE_DOMAIN, FULFILLMENT_ROUTING_VERSION,
+    MAX_CURATOR_ENDORSEMENTS, MAX_CURATOR_FEE_BPS, MAX_ENDORSEMENT_TTL_SECS, MAX_FULFILLMENT_HUBS,
+    MAX_HUB_CLOCK_SKEW_SECS, MAX_HUB_SERVICES, MAX_HUB_ZONE_PREFIXES, MAX_PROCESSED_ORACLE_EVENTS,
+    MAX_RETURN_WINDOW_DAYS, MAX_STOCK_ATTESTATIONS, MAX_STOCK_ATTESTATION_TTL_SECS,
+    MAX_TRACKED_SHIPMENTS, MIN_RETURN_WEIGHT_TOLERANCE_GRAMS, PRIME_FAST_VERIFIED_MAX_ETA_HOURS,
+    PRIME_MAX_OMNI_ATOMIC, PRIME_MAX_UNIT_WEIGHT_GRAMS, PRIME_MIN_SLA_BPS,
+    REGIONAL_STOCK_ATTESTATION_DOMAIN, RETURN_WEIGHT_TOLERANCE_BPS,
+};
 pub use funding_policy::{
     classify_address, classify_script_pubkey, ensure_long_lived_funding_address_allowed,
     ensure_long_lived_funding_script_allowed, is_hash_locked, FundingScriptClass,
@@ -60,6 +123,27 @@ pub use privacy::{
     random_trade_nonce, EscrowRole, PrivateCommerceEnvelope, PrivateEscrowSession,
     MAX_COMMERCE_MEMO_BYTES,
 };
+pub use property_mls::{
+    compute_property_health_report, decode_mls_dcan_anchor, decode_property_dossier_dcan_anchor,
+    export_underwriting_packet, is_actor_revoked as is_property_mls_actor_revoked,
+    transfer_property_dossier, verify_underwriting_packet, ContingencyKind,
+    DisasterRecoveryManifest, DisclosedDossierEvent, DossierEventKind, DossierRecordScope,
+    DossierVerifierRole, MlsClosingEngine, MlsClosingPayouts, MlsClosingSettlement,
+    MlsContractStatus, MlsEscrowContract, MlsListingRecord, MlsListingStatus, OpenMlsRegistry,
+    PropertyDossier, PropertyHealthReport, SignedBrokerAgreement, SignedContingencySignoff,
+    SignedDossierEvent, SignedMlsListing, SignedMlsListingStatusUpdate, SignedMlsOffer,
+    SignedShowingPass, UnderwritingDisclosurePacket, MAX_BROKER_FEE_BPS,
+    MAX_DOSSIER_DISCLOSED_EVENTS, MAX_DOSSIER_EVENTS_PER_VAULT, MAX_MLS_CONTRACTS,
+    MAX_MLS_LISTINGS, MAX_MLS_LISTING_TTL_SECS, MAX_MLS_OFFERS_PER_LISTING,
+    MAX_MLS_SHOWING_PASSES, MAX_PROPERTY_MLS_CLOCK_SKEW_SECS, MAX_SHOWING_PASS_TTL_SECS,
+    MAX_TITLE_FEE_BPS, MAX_UNDERWRITING_PACKET_TTL_SECS, MLS_BROKER_AGREEMENT_DOMAIN,
+    MLS_CLOSING_DIGEST_DOMAIN, MLS_CONTINGENCY_SIGNOFF_DOMAIN, MLS_DCAN_PROFILE,
+    MLS_LISTING_DOMAIN, MLS_LISTING_STATUS_DOMAIN, MLS_OFFER_DOMAIN, MLS_REGISTRY_LEAF_DOMAIN,
+    MLS_SHOWING_PASS_DOMAIN, PROPERTY_DISASTER_MANIFEST_DOMAIN, PROPERTY_DOSSIER_DCAN_PROFILE,
+    PROPERTY_DOSSIER_EVENT_CHAIN_DOMAIN, PROPERTY_DOSSIER_EVENT_DOMAIN,
+    PROPERTY_DOSSIER_GENESIS_CHAIN_HASH, PROPERTY_DOSSIER_VERIFIER_ATTEST_DOMAIN,
+    PROPERTY_DOSSIER_VERSION, PROPERTY_MLS_MAX_OMNI_ATOMIC, PROPERTY_UNDERWRITING_DOMAIN,
+};
 pub use receipt_merkle::{
     compute_journal_chain_hash, export_selective_receipt_proof, leaf_hash, leaf_hash_bytes,
     node_hash, receipt_merkle_split, sign_and_export_selective_receipt_proof,
@@ -70,7 +154,51 @@ pub use receipt_merkle::{
     WitnessCheckpointScheme, WitnessKeyGeneration, GENESIS_CHAIN_HASH, LEAF_CHAIN_HASH_LABEL,
     MAX_WITNESS_KEY_ID_BYTES, MAX_WITNESS_PREFIX_ENTRIES,
 };
-pub use reputation::{AgentCard, ReceiptOutcome, TradeReceipt};
+pub use record_contract::{
+    assert_no_private_leak, compute_evidence_chain_hash_hex, evaluate_grant,
+    verify_record_selective_proof, DecisionEvidence, GrantEvaluation, GrantKind, LegalHold,
+    PaymentLane, ProjectStatus, PropertyVault, RecordContractError, RecordProject,
+    RecordSelectiveProof, SignedDisputeClearance, SignedGrantRequest, SignedPaymentCallback,
+    SignedProjectQuote, SubmittedPayment, VaultStatus, WarrantyManufacturerReply,
+    KNOWN_CLAIM_POLICIES, MAX_CO_OWNERS, MAX_LEGAL_HOLDS_PER_VAULT, MAX_PRIVATE_FIELDS_SCAN,
+    MAX_RECOVERY_RECIPIENTS, MAX_SPLIT_CHILDREN, RECORD_CHAIN_GENESIS_HEX,
+    RECORD_CONTRACT_DCAN_PROFILE, RECORD_CONTRACT_DOMAIN, RECORD_CONTRACT_VERSION,
+};
+pub use reputation::{
+    AgentCard, DirectTradeReceipt, ReceiptOutcome, TradeReceipt, TradeSettlementMode,
+};
+pub use subscriptions::{
+    build_milestone_agent_fee_draft, build_milestone_tranche_draft,
+    build_remaining_milestone_refund_draft, carrier_oracle_attest_delivery,
+    carrier_oracle_outcome_challenge, carrier_oracle_outcome_point, decrypt_escrow_adaptor_input,
+    extract_escrow_adaptor_secret, sign_escrow_adaptor_input, validate_class_c_recipient_address,
+    verify_cancellation_receipt, verify_escrow_adaptor_input, AuthorizedSubscriptionPayment,
+    DoorstepDeliveryPair, MilestoneEscrowSchedule, MilestoneReleaseTrigger, MilestoneTrancheSpec,
+    RecurringInvoiceRequest, SubscriptionBook, SubscriptionCancellationReceipt,
+    SubscriptionMandate, SubscriptionStatus, TrackedSubscription, DOORSTEP_QR_DOMAIN,
+    MAX_DOORSTEP_QR_URI_LEN, MAX_MILESTONE_LABEL_LEN, MAX_MILESTONE_TRANCHES,
+    MAX_SETTLED_PERIODS_PER_SUBSCRIPTION, MAX_SUBSCRIPTION_LABEL_LEN,
+    MAX_SUBSCRIPTION_PERIOD_SECONDS, MAX_TRACKED_SUBSCRIPTIONS, MIN_SUBSCRIPTION_PERIOD_SECONDS,
+    RECURRING_INVOICE_DOMAIN, RECURRING_INVOICE_VERSION, SUBSCRIPTION_CANCEL_DOMAIN,
+    SUBSCRIPTION_CANCEL_VERSION, SUBSCRIPTION_MANDATE_DOMAIN, SUBSCRIPTION_MANDATE_VERSION,
+};
+pub use universal_shopping::{
+    blind_envelope_digest, compute_canonical_sku_id, compute_purchase_provenance_memo_hash,
+    AgentMandateLedger, AgentOrderAuthorization, AgentShoppingMandate, BlindDestinationPayload,
+    BlindShippingLabel, BlindShippingLabelRequest, CanonicalProductCard, CanonicalProductCode,
+    CartLineItem, CartSellerPayoutLeg, CheckoutLane, CircularResaleAttestation, ComparedOffer,
+    ComparisonSortMode, FulfillmentKind, FulfillmentOption, OfferCondition,
+    SignedAgentPurchaseOrder, SignedMandateRevocation, UniversalCart, UniversalCartPlan,
+    UniversalOfferQuote, UniversalProductIndex, AGENT_MANDATE_REVOKE_DOMAIN,
+    AGENT_PURCHASE_ORDER_DOMAIN, AGENT_SHOPPING_MANDATE_DOMAIN, BLIND_SHIPPING_LABEL_DOMAIN,
+    CIRCULAR_RESALE_DOMAIN, DEFAULT_UNDO_HOLD_SECS, MAX_AGENT_MANDATES, MAX_BLIND_LABEL_FIELD_LEN,
+    MAX_CART_LINES, MAX_MANDATE_ALLOWED_CATEGORIES, MAX_MANDATE_ALLOWED_SKUS, MAX_MANDATE_TTL_SECS,
+    MAX_MANDATE_USED_NONCES, MAX_OFFERS_PER_SELLER_PER_SKU, MAX_OFFERS_PER_SKU, MAX_OFFER_TTL_SECS,
+    MAX_OMNI_ATOMIC_AMOUNT, MAX_PROTECTION_FEE_BPS, MAX_SHOPPING_CLOCK_SKEW_SECS,
+    MAX_UNDO_HOLD_SECS, MAX_UNIVERSAL_SKU_INDEX, PURCHASE_PROVENANCE_MEMO_DOMAIN,
+    UNIVERSAL_CART_DOMAIN, UNIVERSAL_OFFER_DOMAIN, UNIVERSAL_SHOPPING_VERSION,
+    UNIVERSAL_SKU_DOMAIN,
+};
 pub use wot::{
     blind_review_token_digest, AnonymousReview, AttestationKind, BlindReviewToken,
     BlindedTradeProof, IdentityCard, TrustEvaluation, TrustVerdict, WotAttestation, WotGraph,

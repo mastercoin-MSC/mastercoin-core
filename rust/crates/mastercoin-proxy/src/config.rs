@@ -110,7 +110,7 @@ pub struct ZmqConfig {
     pub allow_private_non_loopback: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ProxyConfig {
     pub listen_addr: SocketAddr,
     /// Must be true to bind a non-loopback address (confirms TLS 1.2+ reverse proxy in front).
@@ -122,6 +122,21 @@ pub struct ProxyConfig {
     pub limits: LimitsConfig,
     pub broadcast: BroadcastConfig,
     pub zmq: Option<ZmqConfig>,
+}
+
+impl std::fmt::Debug for ProxyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyConfig")
+            .field("listen_addr", &self.listen_addr)
+            .field("behind_tls_proxy", &self.behind_tls_proxy)
+            .field("backend_addr", &self.backend_addr)
+            .field("backend_rpc_auth", &"<redacted>")
+            .field("keys", &self.keys)
+            .field("limits", &self.limits)
+            .field("broadcast", &self.broadcast)
+            .field("zmq", &self.zmq)
+            .finish()
+    }
 }
 
 impl ProxyConfig {

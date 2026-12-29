@@ -60,6 +60,14 @@
       request({ method: "mastercoin_buildPaymentUri", params }),
     verifyL1Anchor: (payloadHex) =>
       request({ method: "mastercoin_verifyL1Anchor", params: { payload_hex: payloadHex } }),
+    // Freebay 1-Tap Checkout: strictly validated in content/background and
+    // NEVER auto-signed — it only queues a request that the user must
+    // explicitly confirm in the extension popup.
+    requestFreebayCheckout: (invoiceOrListing) =>
+      request({
+        method: "mastercoin_requestFreebayCheckout",
+        params: { checkout: invoiceOrListing },
+      }),
     disconnect: () => request({ method: "mastercoin_disconnect" }),
   });
 

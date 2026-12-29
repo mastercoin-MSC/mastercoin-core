@@ -134,15 +134,14 @@ impl ZeroizingSeed {
             WireError::InvalidPayload(format!("failed to read seed file '{}': {}", path.display(), e))
         })?;
         let mut raw = Vec::with_capacity(257);
-        file.take(257)
-            .read_to_end(&mut raw)
-            .map_err(|e| {
-                WireError::InvalidPayload(format!(
-                    "failed to read seed file '{}': {}",
-                    path.display(),
-                    e
-                ))
-            })?;
+        if let Err(e) = file.take(257).read_to_end(&mut raw) {
+            zeroize_bytes(&mut raw);
+            return Err(WireError::InvalidPayload(format!(
+                "failed to read seed file '{}': {}",
+                path.display(),
+                e
+            )));
+        }
         // Reject oversized files before inspecting contents
         if raw.len() > 256 {
             zeroize_bytes(&mut raw);

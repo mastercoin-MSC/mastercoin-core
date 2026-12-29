@@ -382,7 +382,7 @@ fn alexis3_k_and_n_minus_k_are_one_burn_x_coordinate_only() {
 }
 
 #[test]
-fn alexis7_stale_lockfile_does_not_block_and_hardlinked_alias_shares_one_lock() {
+fn alexis7_stale_lockfile_does_not_block_and_hardlinked_alias_is_refused() {
     // Stale path-named lockfile (the old design's artifact) must be ignored.
     let path = temp_store_path("alexis7");
     let store = SingleUseStore::create(&path).unwrap();
@@ -393,28 +393,289 @@ fn alexis7_stale_lockfile_does_not_block_and_hardlinked_alias_shares_one_lock() 
     assert!(store.claim_burn_once(nonce(0x65)).is_ok());
     let _ = std::fs::remove_file(&lock);
 
-    // Hard-link alias: a second name for the same file shares the OS lock and the
-    // burn set, so racing claims through two names still admit exactly one burn.
+    // Gate 1 (#932) supersedes lock-sharing through a hard-link alias with
+    // fail-closed refusal (nlink must be exactly 1): no claim can succeed
+    // through either name while the alias exists, so the one-burn invariant
+    // this case has always asserted still holds, more strictly.
     let alias = temp_store_path("alexis7alias");
     let _ = std::fs::remove_file(&alias);
     if std::fs::hard_link(&path, &alias).is_ok() {
-        let via_alias = SingleUseStore::open(&alias).unwrap();
-        assert!(via_alias.claim_burn_once(nonce(0x65)).is_err()); // same underlying file
-        let target = nonce(0x66);
-        let barrier = Arc::new(Barrier::new(2));
-        let mut handles = Vec::new();
-        for p in [path.clone(), alias.clone()] {
-            let b = Arc::clone(&barrier);
-            handles.push(std::thread::spawn(move || {
-                let s = SingleUseStore::open(&p).unwrap();
-                b.wait();
-                s.claim_burn_once(target)
-            }));
-        }
-        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1, "{:?}", results);
-        assert_eq!(results.iter().filter(|r| r.is_err()).count(), 1);
+        assert!(SingleUseStore::open(&alias).is_err());
+        assert!(store.claim_burn_once(nonce(0x66)).is_err());
         let _ = std::fs::remove_file(&alias);
+        assert!(store.claim_burn_once(nonce(0x66)).is_ok());
+        assert!(store.claim_burn_once(nonce(0x65)).is_err()); // still burned
     }
     let _ = std::fs::remove_file(&path);
+}
+
+// --- Gate 1 (#932): the five SingleUseStore bypasses -------------------------
+
+/// Replace the file at `path` with `bytes` on a *new* inode: the replacement
+/// is created as a sibling while the original still exists (so it cannot
+/// reuse the original inode), then renamed over the path.
+fn replace_with_new_inode(path: &PathBuf, bytes: &[u8]) {
+    let sibling = temp_store_path("gate1-sibling");
+    std::fs::write(&sibling, bytes).unwrap();
+    std::fs::remove_file(path).unwrap();
+    std::fs::rename(&sibling, path).unwrap();
+}
+
+#[test]
+fn gate1_bypass1_path_replaced_onto_new_inode_cannot_split_the_lock() {
+    // Bypass 1 (flock inode-detachment): the handle pinned inode I1 at
+    // create. Swapping the path onto I2 (a byte-identical copy, as an
+    // attacker racing the try_lock retry would) must not let this handle
+    // lock I2 and approve a burn that a process holding I1 never sees.
+    let path = temp_store_path("gate1-b1");
+    let store = SingleUseStore::create(&path).unwrap();
+    let snapshot = std::fs::read(&path).unwrap();
+    replace_with_new_inode(&path, &snapshot);
+    assert!(
+        store.claim_burn_once(nonce(0x71)).is_err(),
+        "claim on a detached/replaced inode must fail closed"
+    );
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        snapshot,
+        "no frame may be appended to the replacement inode"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn gate1_bypass2_prefix_identical_snapshot_copy_cannot_roll_back_seen() {
+    // Bypass 2 (prefix-copy rollback): the swapped-in copy has exactly the
+    // (len, prefix_hash) this handle last verified, so the old Seen check
+    // passed it. The pinned (dev, ino) must refuse it.
+    let path = temp_store_path("gate1-b2");
+    let store = SingleUseStore::create(&path).unwrap();
+    assert!(store.claim_burn_once(nonce(0x72)).is_ok());
+    let snapshot = std::fs::read(&path).unwrap();
+    replace_with_new_inode(&path, &snapshot);
+    assert!(store.claim_burn_once(nonce(0x73)).is_err());
+    assert!(store.claim_burn_once(nonce(0x72)).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), snapshot);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn gate1_bypass3_symlink_hardlink_and_nonregular_store_paths_are_refused() {
+    // Bypass 3 (symlink/FIFO/device following): only a regular,
+    // singly-linked, non-symlink file may be a store.
+    let path = temp_store_path("gate1-b3");
+    let store = SingleUseStore::create(&path).unwrap();
+    assert!(store.claim_burn_once(nonce(0x74)).is_ok());
+
+    // Hard-link alias (nlink == 2) refuses on every platform that can link.
+    let alias = temp_store_path("gate1-b3-alias");
+    let _ = std::fs::remove_file(&alias);
+    if std::fs::hard_link(&path, &alias).is_ok() {
+        assert!(SingleUseStore::open(&alias).is_err());
+        assert!(store.claim_burn_once(nonce(0x75)).is_err());
+        let _ = std::fs::remove_file(&alias);
+        assert!(store.claim_burn_once(nonce(0x75)).is_ok());
+    }
+
+    // A symlink naming the real store is never followed. Creating one can
+    // require privilege on Windows; where creation is refused by the OS
+    // the device/directory refusals below still exercise the check, and
+    // the symlink assertion runs on Unix and privileged Windows hosts.
+    let link = temp_store_path("gate1-b3-link");
+    let _ = std::fs::remove_file(&link);
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(&path, &link).is_ok();
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_file(&path, &link).is_ok();
+    #[cfg(not(any(unix, windows)))]
+    let linked = false;
+    if linked {
+        assert!(SingleUseStore::open(&link).is_err());
+        let _ = std::fs::remove_file(&link);
+    }
+
+    // Non-regular paths: a directory, and /dev/zero on Unix, refuse
+    // without being read as a WAL.
+    assert!(SingleUseStore::open(std::env::temp_dir()).is_err());
+    #[cfg(unix)]
+    assert!(SingleUseStore::open("/dev/zero").is_err());
+    #[cfg(windows)]
+    assert!(SingleUseStore::open("NUL").is_err());
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn gate1_bypass4_create_races_open_without_an_unlocked_unbound_window() {
+    // Bypass 4 (unlocked create_inner + missing parent-dir fsync): create
+    // now holds the OS lock from before the magic/bind write until after
+    // the file and parent-directory syncs, so a process racing create can
+    // never observe or append to a half-created, unbound registry. Across
+    // repeated races exactly one claim of the raced nonce may succeed and
+    // the finished store must be bound to the creator's issuer.
+    let pk = issuer_pk(0x76);
+    for i in 0..16u8 {
+        let path = temp_store_path(&format!("gate1-b4-{}", i));
+        let target = nonce(0x80 + i);
+        let creator_path = path.clone();
+        let creator = std::thread::spawn(move || {
+            let store = SingleUseStore::create_for_issuer(&creator_path, pk).unwrap();
+            store.claim_burn_once(target).is_ok()
+        });
+        let mut opener_ok = false;
+        for _ in 0..500 {
+            match SingleUseStore::open_for_issuer(&path, pk) {
+                Ok(store) => {
+                    opener_ok = store.claim_burn_once(target).is_ok();
+                    break;
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(1)),
+            }
+        }
+        let creator_ok = creator.join().unwrap();
+        assert_eq!(
+            creator_ok as u8 + opener_ok as u8,
+            1,
+            "iteration {}: exactly one racer may burn the nonce",
+            i
+        );
+        let finished = SingleUseStore::open_for_issuer(&path, pk).unwrap();
+        assert!(finished.claim_burn_once(target).is_err());
+        assert!(SingleUseStore::open_for_issuer(&path, issuer_pk(0x77)).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // Creating under a parent path that is a regular file (so its
+    // "directory" can never be synced) fails closed.
+    let not_a_dir = temp_store_path("gate1-b4-notdir");
+    std::fs::write(&not_a_dir, b"x").unwrap();
+    assert!(SingleUseStore::create(not_a_dir.join("store.wal")).is_err());
+    let _ = std::fs::remove_file(&not_a_dir);
+}
+
+#[test]
+fn gate1_bypass5_middle_frame_excision_is_detected_after_restart() {
+    // Bypass 5 (unchained per-frame tags): excising a whole middle frame
+    // left every surviving frame's independent tag valid, so the excised
+    // burn silently resurrected across a restart. The v2 hash chain must
+    // refuse the spliced WAL on the next open.
+    let path = temp_store_path("gate1-b5");
+    let store = SingleUseStore::create(&path).unwrap();
+    for b in [0x81u8, 0x82, 0x83] {
+        assert!(store.claim_burn_once(nonce(b)).is_ok());
+    }
+    drop(store);
+    let bytes = std::fs::read(&path).unwrap();
+    let magic_len = 6usize;
+    assert_eq!((bytes.len() - magic_len) % 3, 0);
+    let frame_len = (bytes.len() - magic_len) / 3;
+    let mut excised = bytes[..magic_len + frame_len].to_vec();
+    excised.extend_from_slice(&bytes[magic_len + 2 * frame_len..]);
+    std::fs::write(&path, &excised).unwrap();
+    assert!(
+        SingleUseStore::open(&path).is_err(),
+        "a WAL with its middle burn excised must not load"
+    );
+
+    // Tail truncation mid-frame likewise refuses, and the restored WAL
+    // still enforces every burn.
+    std::fs::write(&path, &bytes[..bytes.len() - 5]).unwrap();
+    assert!(SingleUseStore::open(&path).is_err());
+    std::fs::write(&path, &bytes).unwrap();
+    let restored = SingleUseStore::open(&path).unwrap();
+    assert!(restored.claim_burn_once(nonce(0x82)).is_err());
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn gate1_bypass5_old_unchained_v1_wal_fails_closed() {
+    // Format versioning for bypass 5: a v1 (MCSU1) WAL — even a magic-only
+    // one the old parser loaded as a valid empty store — is refused, never
+    // silently accepted as resurrected empty state.
+    let path = temp_store_path("gate1-b5-v1");
+    std::fs::write(&path, b"MCSU1\0").unwrap();
+    assert!(SingleUseStore::open(&path).is_err());
+    let _ = std::fs::remove_file(&path);
+}
+
+// --- B-2 / B-3: live-handle fd pin, replacement, symlink, rollback ----------
+
+#[cfg(unix)]
+#[test]
+fn live_handle_refuses_snapshot_rollback_after_unlink_recreate() {
+    // A live signer handle must not accept a pre-burn snapshot written back
+    // onto the store path, even if the filesystem reused the inode number.
+    let path = temp_store_path("b2-rollback");
+    let store = SingleUseStore::create(&path).unwrap();
+    let rollback = std::fs::read(&path).unwrap();
+    assert!(store.claim_burn_once(nonce(0x91)).is_ok());
+    assert!(store
+        .claim_pin_digest(WotsLeafKey::new([0x42; 32], 7), sha256(b"pin-a"))
+        .is_ok());
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, &rollback).unwrap();
+    assert!(
+        store.claim_burn_once(nonce(0x91)).is_err(),
+        "ECDSA nonce resurrected by snapshot rollback must stay burned"
+    );
+    assert!(
+        store
+            .claim_pin_digest(WotsLeafKey::new([0x42; 32], 7), sha256(b"pin-b"))
+            .is_err(),
+        "WOTS+ leaf resurrected by snapshot rollback must stay pinned"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[cfg(unix)]
+#[test]
+fn live_handle_refuses_symlink_replacement_of_the_store_path() {
+    let path = temp_store_path("b2-symlink");
+    let store = SingleUseStore::create(&path).unwrap();
+    assert!(store.claim_burn_once(nonce(0x95)).is_ok());
+    let real = temp_store_path("b2-symlink-real");
+    std::fs::rename(&path, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &path).unwrap();
+    assert!(
+        store.claim_burn_once(nonce(0x96)).is_err(),
+        "symlink replacement of the store path must fail closed"
+    );
+    assert!(SingleUseStore::open(&path).is_err());
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&real);
+}
+
+#[test]
+fn restart_after_honest_close_still_refuses_spent_nonce_and_leaf() {
+    let path = temp_store_path("b2-restart");
+    {
+        let store = SingleUseStore::create(&path).unwrap();
+        assert!(store.claim_burn_once(nonce(0x97)).is_ok());
+        assert!(store
+            .claim_pin_digest(WotsLeafKey::new([0x43; 32], 1), sha256(b"restart-a"))
+            .is_ok());
+    }
+    let store = SingleUseStore::open(&path).unwrap();
+    assert!(store.claim_burn_once(nonce(0x97)).is_err());
+    assert!(store
+        .claim_pin_digest(WotsLeafKey::new([0x43; 32], 1), sha256(b"restart-b"))
+        .is_err());
+    let _ = std::fs::remove_file(&path);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_store_path_is_refused_on_open() {
+    let real = temp_store_path("nofollow-real");
+    let link = temp_store_path("nofollow-link");
+    SingleUseStore::create(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert!(
+        SingleUseStore::open(&link).is_err(),
+        "SingleUseStore::open must refuse a symlink path (O_NOFOLLOW)"
+    );
+    // The real store remains usable.
+    let store = SingleUseStore::open(&real).unwrap();
+    assert!(store.claim_burn_once(nonce(0x91)).is_ok());
+    let _ = std::fs::remove_file(&link);
+    let _ = std::fs::remove_file(&real);
 }

@@ -259,22 +259,22 @@ pub fn count_ops(script: &[u8]) -> Option<usize> {
                 }
             }
             0x4d => {
-                if i + 2 > script.len() {
+                if i.checked_add(2).map_or(true, |end| end > script.len()) {
                     return None;
                 }
                 let len = u16::from_le_bytes([script[i], script[i + 1]]) as usize;
-                i += 2 + len;
+                i = i.checked_add(2)?.checked_add(len)?;
                 if i > script.len() {
                     return None;
                 }
             }
             0x4e => {
-                if i + 4 > script.len() {
+                if i.checked_add(4).map_or(true, |end| end > script.len()) {
                     return None;
                 }
                 let len = u32::from_le_bytes([script[i], script[i + 1], script[i + 2], script[i + 3]])
                     as usize;
-                i += 4 + len;
+                i = i.checked_add(4)?.checked_add(len)?;
                 if i > script.len() {
                     return None;
                 }
@@ -301,7 +301,7 @@ pub fn codeseparator_suffix_starts(script: &[u8]) -> Option<Vec<usize>> {
         i += 1;
         match op {
             0x01..=0x4b => {
-                i += op as usize;
+                i = i.checked_add(op as usize)?;
                 if i > script.len() {
                     return None;
                 }
@@ -311,28 +311,28 @@ pub fn codeseparator_suffix_starts(script: &[u8]) -> Option<Vec<usize>> {
                     return None;
                 }
                 let len = script[i] as usize;
-                i += 1 + len;
+                i = i.checked_add(1)?.checked_add(len)?;
                 if i > script.len() {
                     return None;
                 }
             }
             0x4d => {
-                if i + 2 > script.len() {
+                if i.checked_add(2).map_or(true, |end| end > script.len()) {
                     return None;
                 }
                 let len = u16::from_le_bytes([script[i], script[i + 1]]) as usize;
-                i += 2 + len;
+                i = i.checked_add(2)?.checked_add(len)?;
                 if i > script.len() {
                     return None;
                 }
             }
             0x4e => {
-                if i + 4 > script.len() {
+                if i.checked_add(4).map_or(true, |end| end > script.len()) {
                     return None;
                 }
                 let len = u32::from_le_bytes([script[i], script[i + 1], script[i + 2], script[i + 3]])
                     as usize;
-                i += 4 + len;
+                i = i.checked_add(4)?.checked_add(len)?;
                 if i > script.len() {
                     return None;
                 }
