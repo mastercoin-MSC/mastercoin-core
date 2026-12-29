@@ -342,9 +342,21 @@ function showDocView(id) {
   setHidden("view-dev", id !== "view-dev");
 }
 
-function shortenAddress(addr) {
-  if (typeof addr !== "string" || addr.length < 28) return addr || "—";
-  return `${addr.slice(0, 12)}…${addr.slice(-10)}`;
+function groupAddress(addr) {
+  if (typeof addr !== "string" || !addr) return "—";
+  return addr.replace(/(.{8})/g, "$1 ").trim();
+}
+
+function markCopied(btn) {
+  if (!btn) return;
+  const original = btn.dataset.label || btn.textContent;
+  btn.dataset.label = original;
+  btn.textContent = "Copied";
+  btn.classList.add("copied");
+  setTimeout(() => {
+    btn.textContent = btn.dataset.label || "Copy address";
+    btn.classList.remove("copied");
+  }, 1400);
 }
 
 function hideBanner() {
@@ -379,7 +391,7 @@ function showBackupStep(sess, mnemonicOnce) {
   setHidden("view-unlocked", true);
   setHidden("view-backup", false);
   $("backup-mnemonic").textContent = mnemonicOnce || "";
-  if ($("btn-lock-top")) $("btn-lock-top").hidden = true;
+  if ($("btn-lock")) $("btn-lock").hidden = true;
 }
 
 function showPanel(name) {
@@ -414,7 +426,9 @@ function wireChrome() {
   const themeBtn = $("btn-theme");
   if (themeBtn) {
     themeBtn.addEventListener("click", () => {
-      applyTheme(currentTheme() === "dark" ? "light" : "dark");
+      const next = currentTheme() === "dark" ? "light" : "dark";
+      applyTheme(next);
+      themeBtn.setAttribute("aria-label", next === "dark" ? "Switch to light theme" : "Switch to dark theme");
     });
   }
   const aboutBtn = $("btn-about");
@@ -436,19 +450,6 @@ function wireChrome() {
   document.querySelectorAll("[data-back-welcome]").forEach((btn) => {
     btn.addEventListener("click", () => showWelcome());
   });
-  const copyHome = $("btn-copy-home");
-  if (copyHome) {
-    copyHome.addEventListener("click", async () => {
-      const addr = $("primary-addr")?.value || $("home-addr")?.textContent || "";
-      if (!addr || addr === "—") return;
-      await navigator.clipboard.writeText(addr);
-      showBanner("Address copied.");
-    });
-  }
-  const lockTop = $("btn-lock-top");
-  if (lockTop) {
-    lockTop.addEventListener("click", () => $("btn-lock")?.click());
-  }
 }
 
 function scrubSessionSecrets() {
@@ -478,13 +479,13 @@ function showUnlocked(sess, mnemonicOnce = null) {
   showWalletShell();
   $("vault-fp").textContent = sess.seed_fingerprint;
   $("primary-addr").value = sess.address;
-  if ($("home-addr")) $("home-addr").textContent = shortenAddress(sess.address);
+  if ($("home-addr")) $("home-addr").textContent = groupAddress(sess.address);
   $("subaddr-list").replaceChildren();
   if ($("subaddr-empty")) $("subaddr-empty").classList.remove("hidden");
   $("uri-output").textContent = "";
   $("uri-output").classList.add("hidden");
   $("backup-mnemonic").textContent = "";
-  if ($("btn-lock-top")) $("btn-lock-top").hidden = false;
+  if ($("btn-lock")) $("btn-lock").hidden = false;
   showPanel("home");
   if (mnemonicOnce) {
     showBackupStep(sess, mnemonicOnce);
@@ -505,12 +506,12 @@ function scrubUnlockedDomAndLock() {
   setHidden("view-backup", true);
   $("primary-addr").value = "";
   if ($("home-addr")) $("home-addr").textContent = "—";
+  if ($("btn-lock")) $("btn-lock").hidden = true;
   $("subaddr-list").replaceChildren();
   if ($("subaddr-empty")) $("subaddr-empty").classList.remove("hidden");
   $("uri-output").textContent = "";
   $("uri-output").classList.add("hidden");
   $("vault-fp").textContent = "—";
-  if ($("btn-lock-top")) $("btn-lock-top").hidden = true;
 }
 
 function refreshEstimate() {
@@ -909,7 +910,10 @@ async function boot() {
   });
 
   $("btn-copy-addr").addEventListener("click", async () => {
-    await navigator.clipboard.writeText($("primary-addr").value);
+    const addr = $("primary-addr").value;
+    if (!addr) return;
+    await navigator.clipboard.writeText(addr);
+    markCopied($("btn-copy-addr"));
     showBanner("Address copied.");
   });
 
@@ -918,7 +922,7 @@ async function boot() {
     const sub = wasm.deriveSubaddress(session.handle, 0, nextSubIdx++);
     const el = document.createElement("div");
     el.className = "mono-box";
-    el.textContent = sub.address;
+    el.textContent = groupAddress(sub.address);
     $("subaddr-list").prepend(el);
     if ($("subaddr-empty")) $("subaddr-empty").classList.add("hidden");
   });

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
-  <meta name="theme-color" content="#0f6e56" />
+  <meta name="theme-color" content="#0c3b44" />
   <meta name="referrer" content="no-referrer" />
   <meta name="mastercoin-wasm-sha256" content="__WASM_SHA256__" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'" />
@@ -16,48 +16,49 @@
   <div class="app" id="app-wallet">
     <header class="topbar">
       <div class="brand">
-        <span class="logo-dot" aria-hidden="true">M</span>
-        <h1>Mastercoin</h1>
+        <span class="logo-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" width="32" height="32"><rect width="32" height="32" rx="10" fill="currentColor"/><path d="M8 22V10h3.2l4.8 7.2L20.8 10H24v12h-2.7v-7.1L16.8 22h-1.6l-4.5-7.1V22H8z" fill="#f4efe6"/></svg>
+        </span>
+        <div>
+          <h1>Mastercoin</h1>
+          <p class="brand-sub">Browser wallet</p>
+        </div>
       </div>
       <div class="topbar-actions">
         <span class="status-pill" id="wasm-status">Starting…</span>
-        <button type="button" class="text-btn" id="btn-theme">Light / dark</button>
-        <button type="button" class="text-btn" id="btn-lock-top" hidden>Lock</button>
+        <button type="button" class="icon-btn" id="btn-theme" aria-label="Switch color theme">
+          <svg class="icon-sun" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 3v2.2M12 18.8V21M3 12h2.2M18.8 12H21M5.6 5.6l1.6 1.6M16.8 16.8l1.6 1.6M18.4 5.6l-1.6 1.6M7.2 16.8l-1.6 1.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M15.2 3.2A8.8 8.8 0 1 0 20.8 15 7 7 0 0 1 15.2 3.2z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+        </button>
+        <button type="button" class="icon-btn" id="btn-lock" hidden aria-label="Lock wallet">
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M8 11V8a4 4 0 0 1 8 0v3" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>
+        </button>
       </div>
     </header>
 
     <div id="banner" class="banner hidden" role="status"></div>
 
-    <main class="wallet-surface">
-      <section id="view-loading" class="screen center">
+    <main class="shell">
+      <section id="view-loading" class="sheet center">
         <div class="spinner" aria-hidden="true"></div>
         <h2>Getting ready</h2>
         <p class="lede">This only takes a moment.</p>
       </section>
 
-      <section id="view-error" class="screen center hidden">
+      <section id="view-error" class="sheet center hidden">
         <h2 id="error-title">Wallet could not start</h2>
         <p class="lede" id="error-copy">Reload this page. If it still fails, do not use a saved or copied version of the site.</p>
       </section>
 
-      <section id="view-locked" class="screen hidden">
-        <div id="step-welcome">
+      <section id="view-locked" class="sheet hidden">
+        <div id="step-welcome" class="welcome">
           <p class="kicker">Welcome</p>
           <h2 id="locked-title">Set up your wallet</h2>
           <p class="lede">Create a new wallet, or restore one you already have. Your keys stay in this browser.</p>
-          <div class="choice-list">
-            <button type="button" class="choice primary" data-auth-tab="create" id="btn-start-create">
-              <strong>Create a new wallet</strong>
-              <span>You will get a recovery phrase to write down.</span>
-            </button>
-            <button type="button" class="choice" data-auth-tab="restore" id="btn-start-restore">
-              <strong>Restore from a recovery phrase</strong>
-              <span>Use the 12 or 24 words you saved earlier.</span>
-            </button>
-            <button type="button" class="choice hidden" data-auth-tab="unlock" id="tab-unlock">
-              <strong>Open the wallet saved here</strong>
-              <span>Enter the passphrase for this browser.</span>
-            </button>
+          <div class="welcome-actions">
+            <button type="button" class="btn primary wide" data-auth-tab="create" id="btn-start-create">Create wallet</button>
+            <button type="button" class="btn secondary wide" data-auth-tab="restore" id="btn-start-restore">Restore wallet</button>
+            <button type="button" class="btn secondary wide hidden" data-auth-tab="unlock" id="tab-unlock">Open saved wallet</button>
           </div>
         </div>
 
@@ -83,7 +84,7 @@
             <input type="password" id="unlock-pass" required autocomplete="current-password" spellcheck="false" autocapitalize="off" />
           </label>
           <button type="submit" class="btn primary wide">Open wallet</button>
-          <button type="button" class="text-btn" data-auth-tab="restore">Restore a different wallet instead</button>
+          <button type="button" class="btn secondary wide" data-auth-tab="restore">Restore a different wallet</button>
         </form>
 
         <form id="form-restore" class="stack hidden" autocomplete="off">
@@ -101,7 +102,7 @@
         </form>
       </section>
 
-      <section id="view-backup" class="screen hidden">
+      <section id="view-backup" class="sheet hidden">
         <p class="kicker">Step 2 of 2</p>
         <h2>Write down these 24 words</h2>
         <p class="lede">This is the only time they are shown. Anyone with these words can take the wallet. Store them offline.</p>
@@ -111,40 +112,42 @@
         <button type="button" id="btn-dismiss-backup" class="btn primary wide">I wrote them down</button>
       </section>
 
-      <section id="view-unlocked" class="hidden">
-        <nav class="task-nav" aria-label="Wallet tasks">
-          <button type="button" class="task-btn active" data-nav="home">Home</button>
-          <button type="button" class="task-btn" data-nav="receive">Receive</button>
-          <button type="button" class="task-btn" data-nav="check">Check address</button>
-          <button type="button" class="task-btn" data-nav="more">More</button>
+      <section id="view-unlocked" class="wallet-layout hidden">
+        <nav class="task-nav" aria-label="Wallet">
+          <button type="button" class="task-btn active" data-nav="home">
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M4 11.5 12 5l8 6.5V20a1 1 0 0 1-1 1h-5v-6H10v6H5a1 1 0 0 1-1-1z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+            Wallet
+          </button>
+          <button type="button" class="task-btn" data-nav="check">
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><circle cx="11" cy="11" r="6.2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M16 16.5 20 20.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+            Check
+          </button>
+          <button type="button" class="task-btn" data-nav="more">
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 4.5v1.6M12 17.9v1.6M4.5 12h1.6M17.9 12h1.6M6.4 6.4l1.1 1.1M16.5 16.5l1.1 1.1M17.6 6.4l-1.1 1.1M7.5 16.5l-1.1 1.1" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+            Settings
+          </button>
         </nav>
 
-        <div id="panel-home" class="screen" data-panel="home">
-          <p class="kicker">Your receive address</p>
-          <h2>Share this to get paid</h2>
-          <p class="address-display mono" id="home-addr">—</p>
-          <button type="button" class="btn primary wide" id="btn-copy-home">Copy address</button>
-          <p class="quiet-note">The full address is on the Receive screen. This wallet does not show a balance and cannot send a payment yet.</p>
-          <p class="wallet-id">Wallet ID <span id="vault-fp">—</span></p>
-          <button type="button" id="btn-lock" class="text-btn">Lock wallet</button>
-        </div>
-
-        <div id="panel-receive" class="screen hidden" data-panel="receive">
-          <p class="kicker">Receive</p>
-          <h2>Copy your address</h2>
+        <div id="panel-home" class="wallet-card" data-panel="home">
+          <div class="wallet-card-head">
+            <p class="kicker on-brand">Preview address</p>
+            <h2>Your receive address</h2>
+          </div>
+          <p class="preview-warning">This is a prototype private address for testing. Extra addresses use the v2 format, which stays signet-only until an outside audit. Do not treat this as a mainnet payment address. This wallet does not show a balance and cannot send a payment.</p>
           <label class="sr-only" for="primary-addr">Primary receive address</label>
-          <textarea id="primary-addr" rows="4" readonly class="mono address-field"></textarea>
+          <textarea id="primary-addr" class="sr-only" readonly tabindex="-1"></textarea>
+          <p class="address-display mono" id="home-addr">—</p>
           <button type="button" id="btn-copy-addr" class="btn primary wide">Copy address</button>
-          <details class="plain-details">
+          <details class="wallet-extra">
             <summary>Need a fresh address for one person?</summary>
-            <p class="lede">Create an extra address so payments are harder to link together.</p>
-            <button type="button" id="btn-derive-sub" class="btn">Create extra address</button>
+            <p>Create an extra v2 address so payments are harder to link. These extra addresses are signet-only until an outside audit.</p>
+            <button type="button" id="btn-derive-sub" class="btn secondary">Create extra address</button>
             <p id="subaddr-empty" class="quiet-note">No extra addresses yet.</p>
             <div id="subaddr-list" class="stack"></div>
           </details>
-          <details class="plain-details">
+          <details class="wallet-extra">
             <summary>Make a payment request link</summary>
-            <p class="lede">Asset 1 is MSC. Amounts are in the smallest units.</p>
+            <p>Asset 1 is MSC. Amounts are in the smallest units. This does not send a payment.</p>
             <div class="split">
               <label>Asset
                 <input type="number" id="uri-asset" value="1" min="1" />
@@ -156,19 +159,19 @@
             <label>Payment methods to list
               <input type="text" id="uri-rails" value="btc,xmr,arb-usdt,sol" />
             </label>
-            <button type="button" id="btn-build-uri" class="btn">Create link</button>
+            <button type="button" id="btn-build-uri" class="btn secondary">Create link</button>
             <pre id="uri-output" class="mono-box hidden"></pre>
           </details>
         </div>
 
-        <div id="panel-check" class="screen hidden" data-panel="check">
+        <div id="panel-check" class="check-card hidden" data-panel="check">
           <p class="kicker">Before you pay</p>
           <h2>Check an address</h2>
           <p class="lede">Paste an address to see what kind it is. This wallet cannot send a payment.</p>
           <label>Address
             <input type="text" id="send-addr" placeholder="Paste the address here" spellcheck="false" autocomplete="off" />
           </label>
-          <p id="addr-classification" class="result-line">Waiting for an address.</p>
+          <p id="addr-classification" class="result-chip">Waiting for an address.</p>
           <details class="plain-details">
             <summary>Fee estimate options</summary>
             <label>How the payment would travel
@@ -187,21 +190,20 @@
           </details>
         </div>
 
-        <div id="panel-more" class="screen hidden" data-panel="more">
-          <p class="kicker">More</p>
+        <div id="panel-more" class="settings-card hidden" data-panel="more">
+          <p class="kicker">Settings</p>
           <h2>Backup and safety</h2>
+          <p class="settings-id">Wallet ID <span id="vault-fp">—</span></p>
           <p class="lede">Download a backup file and keep the passphrase somewhere else.</p>
           <button type="button" id="btn-download-mcw" class="btn primary wide">Download backup</button>
           <button type="button" id="btn-wipe-vault" class="btn danger wide">Remove wallet from this browser</button>
+          <div class="settings-links">
+            <button type="button" class="text-btn" id="btn-about">About this wallet</button>
+            <button type="button" class="text-btn" id="btn-dev">Developer tools</button>
+          </div>
         </div>
       </section>
     </main>
-
-    <footer class="quiet-footer">
-      <button type="button" class="text-btn" id="btn-about">About this wallet</button>
-      <span aria-hidden="true">·</span>
-      <button type="button" class="text-btn" id="btn-dev">Developer tools</button>
-    </footer>
   </div>
 
   <div class="dev-shell hidden" id="view-about">
@@ -213,6 +215,7 @@
       <h2>About this wallet</h2>
       <p>This is a browser wallet. Keys are created here and sealed with your passphrase. The site does not look up balances or send payments.</p>
       <p id="about-engine">Starting…</p>
+      <p>The receive address shown here is a prototype private address. Extra v2 addresses are signet-only until an outside audit.</p>
       <p>After the first visit, the wallet can open offline.</p>
       <h3>Other apps</h3>
       <p>Desktop and phone apps use the same backup file. Ready-made installers are not published yet; those apps are built from source for now.</p>
@@ -240,8 +243,8 @@
         <textarea id="anchor-hex-input" rows="4" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" class="mono"></textarea>
       </label>
       <div class="dev-actions">
-        <button type="button" id="btn-verify-anchor" class="btn">Check record</button>
-        <button type="button" id="btn-clear-anchor" class="btn">Clear</button>
+        <button type="button" id="btn-verify-anchor" class="btn secondary">Check record</button>
+        <button type="button" id="btn-clear-anchor" class="btn secondary">Clear</button>
       </div>
       <pre id="anchor-verify-output" class="mono-box hidden"></pre>
     </article>
