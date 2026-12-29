@@ -29,7 +29,7 @@ use crate::triptych::{
     compute_triptych_nullifier, padded_triptych_ring, prove_triptych, verify_triptych,
     TriptychProof,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const WIRE_VERSION_V2: u8 = 2;
 
@@ -128,6 +128,92 @@ pub const MAX_WIRE_INPUTS: usize = 256;
 pub const MAX_WIRE_OUTPUTS: usize = 256;
 pub const MAX_WIRE_EXITS: usize = 256;
 pub const MAX_WIRE_ENVELOPE_BYTES: usize = 131_072;
+
+/// Omni L1 balances are signed 64-bit. A public exit amount, or the per-asset
+/// sum of exit amounts, that exceeds `i64::MAX` cannot be represented on L1
+/// and must fail closed before any curve arithmetic (`Scalar::from_u64`).
+pub const MAX_SHIELDED_EXIT_AMOUNT: u64 = i64::MAX as u64;
+
+/// Fail-closed cardinality check used by v2/M2 verifiers and the swap-lock
+/// ZK core, including direct callers that never went through wire decode.
+pub fn check_transfer_cardinality(
+    n_inputs: usize,
+    n_outputs: usize,
+    n_exits: usize,
+) -> Result<(), String> {
+    if n_inputs == 0 || n_inputs > MAX_WIRE_INPUTS {
+        return Err(format!(
+            "invalid input cardinality {} (limit {})",
+            n_inputs, MAX_WIRE_INPUTS
+        ));
+    }
+    if n_outputs == 0 && n_exits == 0 {
+        return Err("transfer must have at least one output or exit".to_string());
+    }
+    if n_outputs > MAX_WIRE_OUTPUTS {
+        return Err(format!(
+            "output cardinality {} exceeds limit {}",
+            n_outputs, MAX_WIRE_OUTPUTS
+        ));
+    }
+    if n_exits > MAX_WIRE_EXITS {
+        return Err(format!(
+            "exit cardinality {} exceeds limit {}",
+            n_exits, MAX_WIRE_EXITS
+        ));
+    }
+    Ok(())
+}
+
+/// Reject zero-value, oversize, and overflowing public exits. `enforce_allowlist`
+/// is true for M2 (empty allow-list is fail-closed) and for v2 when the caller
+/// supplied a non-empty allow-list.
+pub fn check_public_exit_amount_caps(
+    exits: &[ShieldedExitV2],
+    allowed_asset_ids: &[u32],
+    enforce_allowlist: bool,
+) -> Result<(), String> {
+    if exits.len() > MAX_WIRE_EXITS {
+        return Err(format!(
+            "exit cardinality {} exceeds limit {}",
+            exits.len(),
+            MAX_WIRE_EXITS
+        ));
+    }
+    let mut exit_totals: BTreeMap<u32, u64> = BTreeMap::new();
+    for (idx, ex) in exits.iter().enumerate() {
+        if ex.amount == 0 || ex.exit_address.is_empty() {
+            return Err(format!(
+                "exit {} must have amount > 0 and non-empty exit_address",
+                idx
+            ));
+        }
+        if enforce_allowlist && !allowed_asset_ids.contains(&ex.asset_id) {
+            return Err(format!(
+                "exit {} uses unauthorized asset_id {}",
+                idx, ex.asset_id
+            ));
+        }
+        if ex.amount > MAX_SHIELDED_EXIT_AMOUNT {
+            return Err(format!(
+                "exit {} amount {} exceeds i64::MAX",
+                idx, ex.amount
+            ));
+        }
+        let prev = exit_totals.get(&ex.asset_id).copied().unwrap_or(0);
+        let next = prev
+            .checked_add(ex.amount)
+            .filter(|&tot| tot <= MAX_SHIELDED_EXIT_AMOUNT)
+            .ok_or_else(|| {
+                format!(
+                    "exit {} causes per-asset exit total overflow (> i64::MAX)",
+                    idx
+                )
+            })?;
+        exit_totals.insert(ex.asset_id, next);
+    }
+    Ok(())
+}
 
 /// Witness for a single input note being spent in `prove_transfer_v2`.
 #[derive(Clone)]
@@ -463,10 +549,25 @@ pub fn prove_transfer_v2(
         *in_totals.entry(w.asset_id).or_insert(0) += w.amount as u128;
     }
     for o in output_specs {
-        *out_totals.entry(o.asset_id).or_insert(0) += o.amount as u128;
+        let slot = out_totals.entry(o.asset_id).or_insert(0);
+        *slot = slot
+            .checked_add(o.amount as u128)
+            .ok_or_else(|| "output amount total overflow".to_string())?;
     }
     for ex in exits {
-        *out_totals.entry(ex.asset_id).or_insert(0) += ex.amount as u128;
+        if ex.amount == 0 {
+            return Err("exit amount must be > 0".to_string());
+        }
+        if ex.amount > MAX_SHIELDED_EXIT_AMOUNT {
+            return Err(format!("exit amount {} exceeds i64::MAX", ex.amount));
+        }
+        let slot = out_totals.entry(ex.asset_id).or_insert(0);
+        *slot = slot
+            .checked_add(ex.amount as u128)
+            .ok_or_else(|| "exit amount total overflow".to_string())?;
+        if *slot > MAX_SHIELDED_EXIT_AMOUNT as u128 {
+            return Err("per-asset exit total overflow (> i64::MAX)".to_string());
+        }
     }
     // Note: allow intentional mismatch tests to still construct a proof if caller wants to test
     // verifier rejection — only guard against u64 overflow in totals if needed.
@@ -595,6 +696,7 @@ pub fn verify_transfer_v2(
     if allowed_asset_ids.is_empty() {
         return Err("allowed_asset_ids must be non-empty (fail closed)".to_string());
     }
+    check_public_exit_amount_caps(&tx.exits, allowed_asset_ids, true)?;
 
     let allowed_tags: BTreeSet<[u8; 33]> = allowed_asset_ids
         .iter()

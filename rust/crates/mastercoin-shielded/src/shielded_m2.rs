@@ -16,8 +16,8 @@ use crate::secp256k1::{
 use crate::sha256::Sha256;
 use crate::shielded::{prove_schnorr, verify_schnorr, RingProof, SchnorrProof};
 use crate::shielded_v2::{
-    triptych_depth, InputProofV2, ShieldedExitV2, MAX_WIRE_ENVELOPE_BYTES, MAX_WIRE_EXITS,
-    MAX_WIRE_INPUTS, MAX_WIRE_OUTPUTS,
+    check_public_exit_amount_caps, check_transfer_cardinality, triptych_depth, InputProofV2,
+    ShieldedExitV2, MAX_WIRE_ENVELOPE_BYTES, MAX_WIRE_EXITS, MAX_WIRE_INPUTS, MAX_WIRE_OUTPUTS,
 };
 use crate::triptych::{compute_triptych_nullifier, prove_triptych, verify_triptych};
 use crate::surjection::{
@@ -481,6 +481,8 @@ pub fn prove_transfer_m2(
     if output_specs.is_empty() && exits.is_empty() {
         return Err("M2 transfer requires at least one output or exit".to_string());
     }
+    check_transfer_cardinality(input_witnesses.len(), output_specs.len(), exits.len())?;
+    check_public_exit_amount_caps(exits, allowed_asset_ids, true)?;
 
     let mut deltas = Vec::with_capacity(input_witnesses.len());
     let mut c_in_pts = Vec::with_capacity(input_witnesses.len());
@@ -641,6 +643,7 @@ pub fn verify_transfer_m2(
     {
         return Err("invalid inputs or outputs/exits cardinality".to_string());
     }
+    check_public_exit_amount_caps(&tx.exits, allowed_asset_ids, true)?;
 
     for (i, inp) in tx.inputs.iter().enumerate() {
         if inp.ring_indices.is_empty() {

@@ -1,5 +1,5 @@
-// Roll / Upgrade Wallet — read-only inspect + unsigned PSBT planner.
-// Never asks for a WIF, seed, or private key. High-value keys stay air-gapped.
+// Old-wallet planner. Builds unsigned transactions only.
+// Does not read or write the saved vault, and never asks for keys.
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -24,10 +24,22 @@ function clearRollBanner() {
   el.classList.remove("error");
 }
 
-function parseJsonField(id, fallback) {
-  const raw = ($(id).value || "").trim();
-  if (!raw) return fallback;
-  return JSON.parse(raw);
+function field(id) {
+  const el = $(id);
+  return el ? String(el.value || "").trim() : "";
+}
+
+function parseWhole(id, label, { allowZero = false } = {}) {
+  const raw = field(id);
+  if (!raw) {
+    if (allowZero) return 0;
+    throw new Error(`Enter ${label}.`);
+  }
+  if (!/^[0-9]+$/.test(raw)) throw new Error(`${label} must be a whole number.`);
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n)) throw new Error(`${label} is too large.`);
+  if (!allowZero && n <= 0) throw new Error(`${label} must be greater than zero.`);
+  return n;
 }
 
 class RolloverWasm {
@@ -104,86 +116,184 @@ class RolloverWasm {
   }
 }
 
+function flagLabel(flag) {
+  switch (flag) {
+    case "pubkey_exposed":
+      return "Public key already visible";
+    case "legacy_p2pkh":
+      return "Older 1... address";
+    case "legacy_p2sh":
+      return "Older 3... address";
+    case "non_pq_script":
+      return "Not quantum-safe";
+    case "dust_utxo":
+      return "Very small Bitcoin output";
+    case "frozen_balance":
+      return "Some tokens are frozen";
+    default:
+      return flag;
+  }
+}
+
 function renderBadges(report) {
   const box = $("roll-badges");
+  if (!box) return;
   box.replaceChildren();
   const flags = report.flags || [];
   if (!flags.length) {
     const span = document.createElement("span");
     span.className = "risk-badge ok";
-    span.textContent = "no risk flags";
+    span.textContent = "No warning flags";
     box.appendChild(span);
     return;
   }
   for (const flag of flags) {
     const span = document.createElement("span");
     span.className = "risk-badge warn";
-    span.textContent = flag;
+    span.textContent = flagLabel(flag);
     box.appendChild(span);
   }
 }
 
+function collectUtxos() {
+  const txid = field("roll-txid");
+  if (!txid) throw new Error("Enter the Bitcoin transaction ID.");
+  const redeem = field("roll-redeem");
+  const utxos = [
+    {
+      txid,
+      vout: parseWhole("roll-vout", "the output number", { allowZero: true }),
+      sats: parseWhole("roll-sats", "the Bitcoin amount"),
+    },
+  ];
+  if (redeem) utxos[0].redeem_script_hex = redeem;
+  const txid2 = field("roll-txid-2");
+  if (txid2) {
+    const second = {
+      txid: txid2,
+      vout: parseWhole("roll-vout-2", "the second output number", { allowZero: true }),
+      sats: parseWhole("roll-sats-2", "the second Bitcoin amount"),
+    };
+    if (redeem) second.redeem_script_hex = redeem;
+    utxos.push(second);
+  }
+  return utxos;
+}
+
+function collectProperties() {
+  const properties = [];
+  const msc = parseWhole("roll-msc", "the MSC balance", { allowZero: true });
+  if (msc > 0) properties.push({ property_id: 1, balance: msc });
+  const otherId = field("roll-other-id");
+  const otherBal = field("roll-other-balance");
+  if (otherId || otherBal) {
+    properties.push({
+      property_id: parseWhole("roll-other-id", "the other token ID"),
+      balance: parseWhole("roll-other-balance", "the other token balance"),
+    });
+  }
+  return properties;
+}
+
 function inspectPayload() {
-  const address = ($("roll-address").value || "").trim();
-  if (!address) throw new Error("Enter a source Bitcoin address");
-  const xpub = ($("roll-xpub").value || "").trim();
-  const payload = {
+  const address = field("roll-address");
+  if (!address) throw new Error("Enter the old Bitcoin address.");
+  return {
     address,
-    spent_from: $("roll-spent").checked,
-    utxos: parseJsonField("roll-utxos", []),
-    properties: parseJsonField("roll-properties", []),
+    spent_from: Boolean($("roll-spent") && $("roll-spent").checked),
+    utxos: collectUtxos(),
+    properties: collectProperties(),
   };
-  if (xpub) payload.watch_only_xpub = xpub;
-  return payload;
 }
 
 function planPayload() {
   const payload = inspectPayload();
-  const destMode = $("roll-dest-mode").value;
-  const l1 = ($("roll-l1-dest").value || "").trim();
-  const shield = ($("roll-shield-dest").value || "").trim();
-  if (!l1) throw new Error("Enter a hashed-at-rest L1 destination (1... / 3...)");
+  const l1 = field("roll-l1-dest");
+  if (!l1) throw new Error("Enter the new Bitcoin address.");
   payload.l1_destination = l1;
+  const shield = field("roll-shield-dest");
   if (shield) payload.shield_destination = shield;
-  payload.fee_rate_sat_vb = Number($("roll-fee-rate").value || "5");
+  payload.fee_rate_sat_vb = parseWhole("roll-fee-rate", "the fee");
   payload.order = "send_all_then_btc";
-  if (destMode === "fresh") {
-    payload.fresh_vault = true;
-  }
   return payload;
+}
+
+function stepTitle(step) {
+  if (step.kind === "send_all") {
+    return step.ecosystem === 2
+      ? "Send all test tokens"
+      : "Send all Mastercoin tokens, including MSC";
+  }
+  if (step.kind === "btc_sweep") return "Move the leftover Bitcoin";
+  return step.kind;
 }
 
 function renderPlan(plan) {
   const preview = $("roll-plan-preview");
   const lines = [];
-  lines.push(`source: ${plan.source}`);
-  lines.push(`L1 destination: ${plan.l1_destination}`);
-  if (plan.shield_destination) lines.push(`shield target: ${plan.shield_destination}`);
-  lines.push(`order: ${(plan.order || []).join(" -> ")}`);
-  lines.push(`reserved BTC sweep sats: ${plan.reserved_btc_sweep_sats}`);
+  lines.push("This plan does not send anything. Sign the unsigned files offline.");
+  lines.push(`From: ${plan.source}`);
+  lines.push(`To: ${plan.l1_destination}`);
+  if (plan.shield_destination) {
+    lines.push(`Private address noted for later: ${plan.shield_destination}`);
+  }
   for (const step of plan.steps || []) {
     lines.push("");
-    lines.push(`step ${step.step}: ${step.kind}${step.ecosystem ? " ecosystem " + step.ecosystem : ""}`);
-    lines.push(`  fee_sats=${step.fee_sats} reserved=${step.reserved_sats}`);
+    lines.push(`${step.step}. ${stepTitle(step)}`);
+    if (step.fee_sats) lines.push(`   Fee: ${step.fee_sats} sats`);
     if (step.psbt_base64) {
-      lines.push(`  PSBT: ${step.psbt_base64}`);
+      lines.push("   Unsigned file ready.");
     } else {
-      lines.push("  PSBT pending: confirm the previous Send All, then paste the change outpoint and rebuild");
+      lines.push("   Wait until the previous transaction confirms, then build again.");
     }
   }
   preview.textContent = lines.join("\n");
   preview.classList.remove("hidden");
   $("roll-psbt-box").classList.remove("hidden");
-  const firstPsbt = (plan.steps || []).map((s) => s.psbt_base64).filter(Boolean).join("\n\n");
-  $("roll-psbt").value = firstPsbt;
+  $("roll-psbt").value = (plan.steps || []).map((s) => s.psbt_base64).filter(Boolean).join("\n\n");
+}
+
+export function clearRolloverState() {
+  clearRollBanner();
+  for (const id of [
+    "roll-address",
+    "roll-txid",
+    "roll-sats",
+    "roll-other-id",
+    "roll-other-balance",
+    "roll-txid-2",
+    "roll-vout-2",
+    "roll-sats-2",
+    "roll-redeem",
+    "roll-l1-dest",
+    "roll-shield-dest",
+    "roll-psbt",
+  ]) {
+    if ($(id)) $(id).value = "";
+  }
+  if ($("roll-vout")) $("roll-vout").value = "0";
+  if ($("roll-msc")) $("roll-msc").value = "0";
+  if ($("roll-fee-rate")) $("roll-fee-rate").value = "5";
+  if ($("roll-spent")) $("roll-spent").checked = false;
+  if ($("roll-badges")) $("roll-badges").replaceChildren();
+  if ($("roll-inspect-out")) {
+    $("roll-inspect-out").textContent = "";
+    $("roll-inspect-out").classList.add("hidden");
+  }
+  if ($("roll-plan-preview")) {
+    $("roll-plan-preview").textContent = "";
+    $("roll-plan-preview").classList.add("hidden");
+  }
+  if ($("roll-psbt-box")) $("roll-psbt-box").classList.add("hidden");
 }
 
 async function bootRollover() {
+  if (!$("view-rollover")) return;
   let wasm;
   try {
     wasm = await RolloverWasm.load("./mastercoin_wasm.wasm");
   } catch (e) {
-    showRollBanner(`Rollover planner WASM unavailable (${e.message})`, true);
+    showRollBanner(`The planner could not start (${e.message}).`, true);
     return;
   }
 
@@ -192,7 +302,13 @@ async function bootRollover() {
     try {
       const report = wasm.call(wasm.e.wasm_assess_address_exposure, JSON.stringify(inspectPayload()));
       renderBadges(report);
-      $("roll-inspect-out").textContent = JSON.stringify(report, null, 2);
+      const bits = [
+        report.pubkey_exposed ? "The public key is already visible." : "The public key is still hidden.",
+        report.legacy_p2pkh || report.legacy_p2sh ? "This is an older address type." : "This address type is newer.",
+        `Bitcoin available: ${report.total_sats} sats.`,
+        `MSC: ${report.msc_balance}.`,
+      ];
+      $("roll-inspect-out").textContent = bits.join(" ");
       $("roll-inspect-out").classList.remove("hidden");
     } catch (e) {
       showRollBanner(e.message, true);
@@ -213,7 +329,7 @@ async function bootRollover() {
     const text = $("roll-psbt").value;
     if (!text) return;
     await navigator.clipboard.writeText(text);
-    showRollBanner("Unsigned PSBT copied. Sign it offline; this page never sees the key.", false);
+    showRollBanner("Unsigned files copied. Sign them offline. This page never sees the key.", false);
   });
 
   $("btn-roll-download-psbt").addEventListener("click", () => {
@@ -223,15 +339,19 @@ async function bootRollover() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = "migration_psbt.psbt.b64";
+    a.download = "unsigned-rollover-plan.txt";
     a.click();
     URL.revokeObjectURL(url);
   });
 
-  $("roll-dest-mode").addEventListener("change", () => {
-    const fresh = $("roll-dest-mode").value === "fresh";
-    $("roll-fresh-note").classList.toggle("hidden", !fresh);
+  window.addEventListener("mastercoin-wallet-locked", () => {
+    clearRolloverState();
+  });
+  window.addEventListener("pagehide", () => {
+    clearRolloverState();
   });
 }
 
-bootRollover();
+if (typeof document !== "undefined") {
+  bootRollover();
+}

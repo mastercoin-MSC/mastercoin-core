@@ -6,6 +6,7 @@ const ASSETS = [
   "./app.js",
   "./rollover.js",
   "./manifest.webmanifest",
+  "./favicon.svg",
   "./mastercoin_wasm.wasm",
 ];
 
