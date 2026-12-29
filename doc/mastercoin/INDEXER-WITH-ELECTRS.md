@@ -125,6 +125,14 @@ curl -s -u <serve-user>:<serve-pass> -H 'Content-Type: application/json' \
 
 **Address history is served by `omni_getaddresstxhistory`.** The indexer returns indexed Omni transactions for the address, most-recent-first, with optional paging (`count`, `skip`) and block bounds (`startblock`, `endblock`). A wallet that prefers to combine electrs history with `omni_gettransaction` can still do so: ask electrs for the address's Bitcoin transaction history (the Electrum `blockchain.scripthash.get_history` call), then call `omni_gettransaction` for each txid and keep the results where `sendingaddress` or `referenceaddress` is the address. That costs one indexer call per Bitcoin transaction of the address. On a genesis sync (`historyfromheight` is `0`, see `omni_getinfo`), a `-5` error means the transaction is not a Mastercoin transaction; after a snapshot load, check `omni_getinfo`'s `historyfromheight` first and skip on `-5` only when the tx cannot be below that height.
 
+### Named difference from `omnicored`: stored transaction history
+
+`mastercoin-indexer` serves the transaction record stored when the block was connected. `omni_gettransaction`, `omni_getpayload`, and `omni_getaddresstxhistory` return that stored history. They do not re-parse the Bitcoin transaction against the feature flags that are live at query time.
+
+`omnicored` re-parses on every RPC read (`ParseTransaction` in `src/omnicore/rpctxobject.cpp`). After `DeactivateFeature(1)`, a previously valid Class C Simple Send is no longer classified as an Omni transaction, so `omni_gettransaction` returns `No Omni Layer Protocol transaction`. The indexer still returns the stored record, including `"valid": true` for a send that was valid when it was indexed.
+
+This is a deliberate, named difference. Query indexes keep the history that was accepted at connect time. Balances and later blocks still follow live feature state, including a same-block Class C deactivation. `src/` is unchanged.
+
 ### Other read-only methods
 
 | Method | Params |

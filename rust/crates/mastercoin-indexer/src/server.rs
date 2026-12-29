@@ -177,7 +177,8 @@ pub fn sync_indexer_once(
     let mut connected = 0u32;
     for h in start_h..=live_tip {
         let hash = client.get_block_hash(h)?;
-        let (prev_hash, block_time, txs) = client.fetch_block_omni_txs_with_meta(&hash, network, h)?;
+        let (prev_hash, block_time, events) =
+            client.fetch_block_omni_txs_with_meta(&hash, network, h)?;
         let mut guard = shared.write().map_err(|_| "indexer lock poisoned")?;
         if guard.state.tip_height + 1 != h {
             break;
@@ -191,7 +192,7 @@ pub fn sync_indexer_once(
                 ));
             }
         }
-        guard.connect_block_with_time(h, hash, block_time, &txs);
+        guard.connect_block_events(h, hash, block_time, &events);
         connected += 1;
     }
     Ok(connected)
@@ -2222,6 +2223,30 @@ fn format_indexed_tx_json(state: &OmniState, rec: &crate::state::IndexedTxRecord
     } else {
         0
     };
+    if rec.type_name == "DEx Purchase" {
+        let purchases: Vec<String> = rec
+            .dex_purchases
+            .iter()
+            .map(|p| {
+                format!(
+                    "{{\"vout\":{},\"amountpaid\":\"{}\",\"ismine\":false,\"referenceaddress\":\"{}\",\"propertyid\":{},\"amountbought\":\"{}\",\"valid\":true}}",
+                    p.vout,
+                    state.format_balance(0, p.amount_paid),
+                    json_escape(&p.seller),
+                    p.property_id,
+                    state.format_balance(p.property_id, p.amount_bought),
+                )
+            })
+            .collect();
+        return format!(
+            "{{\"txid\":\"{}\",\"type\":\"DEx Purchase\",\"sendingaddress\":\"{}\",\"purchases\":[{}],\"block\":{},\"confirmations\":{}}}",
+            json_escape(&rec.txid),
+            json_escape(&rec.sending_address),
+            purchases.join(","),
+            rec.block_height,
+            confirmations,
+        );
+    }
     let mut fields = vec![
         format!("\"txid\":\"{}\"", json_escape(&rec.txid)),
         format!(
@@ -2383,7 +2408,7 @@ fn format_proposal_json(
 
 fn format_property_json(state: &OmniState, p: &PropertyInfo) -> String {
     let divisible = p.property_type == 2;
-    let fixed = !p.managed && !state.crowdsales.contains_key(&p.property_id);
+    let fixed = p.property_id > 2 && !p.managed && !state.crowdsales.contains_key(&p.property_id);
     let delegate_json = match &p.delegate {
         Some(d) => format!("\"{}\"", json_escape(d)),
         None => "\"\"".to_string(),
@@ -2725,7 +2750,8 @@ mod history_rpc_tests {
                 stm_outputs: BTreeMap::new(),
                 raw_payload: issue_payload.encode(),
                 payload: issue_payload,
-            },
+                        fee_paid: 0,
+        },
             105,
         );
         assert!(res_issue.valid);
@@ -2743,7 +2769,8 @@ mod history_rpc_tests {
                 stm_outputs: BTreeMap::new(),
                 raw_payload: invalid_payload.encode(),
                 payload: invalid_payload,
-            },
+                        fee_paid: 0,
+        },
             105,
         );
         assert!(!res_inv.valid);
@@ -2762,7 +2789,8 @@ mod history_rpc_tests {
                 stm_outputs: BTreeMap::new(),
                 raw_payload: grant_payload.encode(),
                 payload: grant_payload,
-            },
+                        fee_paid: 0,
+        },
             106,
         );
         let trade_payload = OmniPayload::MetaDexTrade {
@@ -2779,7 +2807,8 @@ mod history_rpc_tests {
                 stm_outputs: BTreeMap::new(),
                 raw_payload: trade_payload.encode(),
                 payload: trade_payload,
-            },
+                        fee_paid: 0,
+        },
             106,
         );
         assert!(res_trade.valid);
@@ -2877,7 +2906,8 @@ mod history_rpc_tests {
                 stm_outputs: BTreeMap::new(),
                 raw_payload: issue_payload.encode(),
                 payload: issue_payload,
-            },
+                        fee_paid: 0,
+        },
             105,
         );
         assert!(res_issue.valid);
@@ -2893,7 +2923,8 @@ mod history_rpc_tests {
                 stm_outputs: BTreeMap::new(),
                 raw_payload: send_payload.encode(),
                 payload: send_payload.clone(),
-            },
+                        fee_paid: 0,
+        },
             105,
         );
         assert!(!res_send.valid);
@@ -2910,7 +2941,8 @@ mod history_rpc_tests {
                 stm_outputs: BTreeMap::new(),
                 raw_payload: grant_payload.encode(),
                 payload: grant_payload,
-            },
+                        fee_paid: 0,
+        },
             106,
         );
         assert!(res_grant.valid);
@@ -3113,6 +3145,7 @@ mod history_rpc_tests {
             stm_outputs: BTreeMap::new(),
             raw_payload: payload.encode(),
             payload,
+                    fee_paid: 0,
         };
         let listed = (200, rpc_ok("1", &format!("[\"{txid}\"]")));
         let empty = (200, rpc_ok("1", "[]"));
@@ -3295,7 +3328,8 @@ mod history_rpc_tests {
                 stm_outputs: BTreeMap::new(),
                 raw_payload: payload.encode(),
                 payload,
-            },
+                        fee_paid: 0,
+        },
             100,
         );
         assert!(res.valid);
@@ -3629,7 +3663,8 @@ mod history_rpc_tests {
                     stm_outputs: BTreeMap::new(),
                     raw_payload: issue_payload.encode(),
                     payload: issue_payload,
-                },
+                            fee_paid: 0,
+        },
                 ParsedOmniTx {
                     txid: "22".repeat(32),
                     sender: "alice".to_string(),
@@ -3637,7 +3672,8 @@ mod history_rpc_tests {
                     stm_outputs: BTreeMap::new(),
                     raw_payload: grant_payload.encode(),
                     payload: grant_payload,
-                },
+                            fee_paid: 0,
+        },
             ],
         );
         assert!(r105.iter().all(|r| r.valid), "{r105:?}");
@@ -3664,7 +3700,8 @@ mod history_rpc_tests {
                 stm_outputs,
                 raw_payload: stm_payload.encode(),
                 payload: stm_payload,
-            }],
+                        fee_paid: 0,
+        }],
         );
         assert!(r106[0].valid, "{r106:?}");
 
@@ -3716,7 +3753,8 @@ mod history_rpc_tests {
                     stm_outputs: BTreeMap::new(),
                     raw_payload: payload.encode(),
                     payload,
-                },
+                            fee_paid: 0,
+        },
                 100,
             );
         }
@@ -3780,7 +3818,8 @@ mod history_rpc_tests {
                 stm_outputs: BTreeMap::new(),
                 raw_payload,
                 payload,
-            }
+                        fee_paid: 0,
+        }
         };
         let tx_issue = "11".repeat(32);
         let tx_grant = "22".repeat(32);
@@ -4150,7 +4189,8 @@ mod history_rpc_tests {
                 stm_outputs: BTreeMap::new(),
                 raw_payload,
                 payload,
-            }
+                        fee_paid: 0,
+        }
         };
         let tx_issue = "11".repeat(32);
         let tx_grant = "22".repeat(32);
@@ -4396,7 +4436,8 @@ mod history_rpc_tests {
                 stm_outputs: std::collections::BTreeMap::new(),
                 raw_payload,
                 payload,
-            }
+                        fee_paid: 0,
+        }
         };
 
         idx.connect_block(
@@ -4535,7 +4576,8 @@ mod history_rpc_tests {
                 payload,
                 raw_payload,
                 stm_outputs: std::collections::BTreeMap::new(),
-            }
+                        fee_paid: 0,
+        }
         };
 
         // Block 100: Issue fixed property #3 (1,000.00000000 tokens to issuer), transfer 400 to Alice
@@ -4883,8 +4925,8 @@ mod history_rpc_tests {
         //    pre-snapshot `omni_getpqrecovery` queries (`101`, `105` default) AND post-snapshot
         //    `omni_verifypqclaim` at `105` preserve Alice's pre-snapshot `kp2` binding and `400.00000000` balance!
         let snap4 = idx.state.to_snapshot_bytes();
-        assert_eq!(&snap4[..8], b"MSCSNAP4");
-        let reloaded_state = OmniState::from_snapshot_bytes(&snap4).expect("reload MSCSNAP4");
+        assert_eq!(&snap4[..8], b"MSCSNAP5");
+        let reloaded_state = OmniState::from_snapshot_bytes(&snap4).expect("reload MSCSNAP5");
         assert_eq!(reloaded_state.pq_recovery.min_indexed_height, 0);
         let mut reloaded_idx = ReorgSafeIndexer::from_state(reloaded_state, 16);
         reloaded_idx.connect_block(105, "b105".into(), &[]);
@@ -4994,7 +5036,8 @@ mod history_rpc_tests {
                 stm_outputs: BTreeMap::new(),
                 raw_payload,
                 payload,
-            }
+                        fee_paid: 0,
+        }
         };
         let tx_issue = "11".repeat(32);
         let tx_grant = "22".repeat(32);
@@ -5177,7 +5220,8 @@ mod history_rpc_tests {
                 stm_outputs: BTreeMap::new(),
                 raw_payload: issue_payload.encode(),
                 payload: issue_payload,
-            },
+                        fee_paid: 0,
+        },
             105,
         );
         assert!(res_issue.valid);
@@ -5258,7 +5302,8 @@ mod history_rpc_tests {
                 stm_outputs: BTreeMap::new(),
                 raw_payload,
                 payload,
-            }
+                        fee_paid: 0,
+        }
         };
         let tx_issue = "11".repeat(32);
         let tx_grant = "22".repeat(32);
@@ -5402,6 +5447,7 @@ mod history_rpc_tests {
             payload,
             raw_payload,
             stm_outputs: BTreeMap::new(),
+                    fee_paid: 0,
         };
         idx.connect_block(200, "h200".to_string(), std::slice::from_ref(&tx));
 
@@ -5485,6 +5531,7 @@ mod history_rpc_tests {
             payload: eq_payload,
             raw_payload: eq_raw,
             stm_outputs: BTreeMap::new(),
+                    fee_paid: 0,
         };
         idx.connect_block(201, "h201".to_string(), std::slice::from_ref(&eq_tx));
 

@@ -54,6 +54,30 @@ pub fn is_allowed_input_type(kind: &AddressKind, network: Network, block_height:
     activation_block(kind, network).map_or(false, |h| h <= block_height)
 }
 
+/// QSB inputs and outputs are allowed on testnet/regtest from height 0 and never
+/// on mainnet (`rules.cpp` `QSB_BLOCK`).
+pub fn qsb_allowed(network: Network, _block_height: u32) -> bool {
+    network != Network::Mainnet
+}
+
+/// Destination string for an allowed Omni output, matching `ExtractOmniDestination`
+/// (`script.cpp:534-547`) plus `IsAllowedOutputType` (`rules.cpp:583-615`).
+/// Standard address types use [`script_pubkey_to_address`]. On networks where
+/// QSB is allowed, a recognized `QSB_BARE` script encodes as `qs1`/`qst1`/`qsrt1`.
+pub fn omni_output_address(spk: &[u8], network: Network, block_height: u32) -> Option<String> {
+    if let Some(addr) = script_pubkey_to_address(spk, network) {
+        if is_allowed_output_type(&addr.kind, network, block_height) {
+            return Some(addr.encode());
+        }
+        return None;
+    }
+    if !qsb_allowed(network, block_height) {
+        return None;
+    }
+    let rec = mastercoin_wire::recognize_qsb_bare(spk)?;
+    mastercoin_wire::encode_qsb_address(&rec.qsb_id, network).ok()
+}
+
 /// Convert a standard Bitcoin `scriptPubKey` (`P2PKH`, `P2SH`, `P2WPKH`, `P2WSH`, `P2TR`)
 /// into its canonical `Address` for `network`.
 pub fn script_pubkey_to_address(spk: &[u8], network: Network) -> Option<Address> {
@@ -204,6 +228,45 @@ pub struct ParsedOmniTx {
     /// payload (e.g. version 0 DEx sells gain a `sub_action` byte, trailing bytes are
     /// dropped), so `omni_getpayload` serves these bytes, matching `omnicored`.
     pub raw_payload: Vec<u8>,
+    /// Bitcoin fee paid by this transaction, in satoshis. Used by DEx accepts.
+    pub fee_paid: u64,
+}
+
+/// One non-coinbase transaction's consensus-relevant Mastercoin effects, in block order.
+#[derive(Debug, Clone)]
+pub enum BlockEvent {
+    /// Class C Omni payload.
+    Omni(ParsedOmniTx),
+    /// Exodus crowdsale purchase (Class A payment to the fundraiser address).
+    ExodusPurchase { sender: String, invested_sats: u64 },
+    /// Class A BTC payment that may settle a pending DEx accept.
+    DexPayment {
+        txid: String,
+        sender: String,
+        outputs: Vec<(u32, String, u64)>,
+    },
+    /// One chain transaction whose Class C vs Class A/B interpretation depends on
+    /// live `FEATURE_CLASS_C` at apply time, so a same-block activation or
+    /// deactivation is visible to later transactions.
+    Candidate(ParsedBlockTx),
+}
+
+/// Both encoding-class interpretations of one non-coinbase transaction.
+#[derive(Debug, Clone)]
+pub struct ParsedBlockTx {
+    /// True when the transaction carries an `"omni"` OP_RETURN, even if Class C is
+    /// currently inactive. While Class C is live this suppresses Class A/B handling.
+    pub has_class_c_marker: bool,
+    /// Class C `vin[0]` sender when that input type is allowed. `parseTransaction`
+    /// succeeds (`pop_ret >= 0`) whenever this is set and the marker is present,
+    /// even if the payload itself fails to decode.
+    pub class_c_sender: Option<String>,
+    pub class_c: Option<ParsedOmniTx>,
+    pub class_ab_sender: Option<String>,
+    pub invested_sats: u64,
+    pub dex_payment_txid: String,
+    pub dex_outputs: Vec<(u32, String, u64)>,
+    pub class_a_empty_packet: bool,
 }
 
 /// Extract an Omni Class C transaction from a decoded Bitcoin `Transaction`
@@ -222,11 +285,19 @@ pub fn parse_class_c_tx(
     let Some((_opret_vout, raw_payload)) = extract_tx_omni_class_c_payload(tx) else {
         return Ok(None);
     };
-    // F-3: sender input-type gate (vin[0] prevout type must be allowed).
+    // F-3: sender input-type gate. Standard addresses must be allowed input
+    // types. A QSB sender is allowed only where `QSB_BLOCK` is live. Any other
+    // sender string fails closed (`omnicore.cpp` -109/-110).
     if let Ok(sender_addr) = Address::parse(&sender) {
         if !is_allowed_input_type(&sender_addr.kind, network, block_height) {
             return Ok(None);
         }
+    } else if !(qsb_allowed(network, block_height)
+        && mastercoin_wire::decode_qsb_address(&sender)
+            .map(|(net, _)| net == network)
+            .unwrap_or(false))
+    {
+        return Ok(None);
     }
     let payload = OmniPayload::decode(&raw_payload).map_err(|e| e.to_string())?;
     // Types 185 and 186 are virtual-reference transactions. C++
@@ -246,20 +317,18 @@ pub fn parse_class_c_tx(
     let mut non_exodus_outputs: Vec<String> = Vec::new();
     let mut stm_outputs = BTreeMap::new();
     for (vout_idx, txo) in tx.outputs.iter().enumerate() {
-        if let Some(addr) = script_pubkey_to_address(&txo.script_pubkey, network) {
-            // F-1: output allow-list gate, as in omnicore.cpp's address_data loop.
-            if !is_allowed_output_type(&addr.kind, network, block_height) {
-                continue;
-            }
+        let Some(encoded) = omni_output_address(&txo.script_pubkey, network, block_height) else {
+            continue;
+        };
+        if let Ok(addr) = Address::parse(&encoded) {
             if is_exodus_address(&addr) {
                 continue;
             }
-            let encoded = addr.encode();
-            if vout_idx <= u8::MAX as usize {
-                stm_outputs.insert(vout_idx as u8, encoded.clone());
-            }
-            non_exodus_outputs.push(encoded);
         }
+        if vout_idx <= u8::MAX as usize {
+            stm_outputs.insert(vout_idx as u8, encoded.clone());
+        }
+        non_exodus_outputs.push(encoded);
     }
 
     // Exact parity with `src/omnicore/omnicore.cpp:1096-1126`:
@@ -289,6 +358,7 @@ pub fn parse_class_c_tx(
         stm_outputs,
         payload,
         raw_payload,
+        fee_paid: 0,
     }))
 }
 
