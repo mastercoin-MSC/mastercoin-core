@@ -1136,7 +1136,15 @@ impl ShieldedPoolState {
                 }
             }
             for swap_id in doomed_swaps {
-                self.swaps.remove(&swap_id);
+                if let Some(rec) = self.swaps.remove(&swap_id) {
+                    // Release the unsettled Locked swap's reserved input nullifiers so an
+                    // innocent Maker whose note merely used the L1-exited vault as a decoy
+                    // can re-spend with a fresh ring. Any real L1-exited note itself remains
+                    // permanently blocked by `self.l1_exited_note_indices` / `ensure_ring_not_exited`.
+                    for inp in &rec.lock.claim_tx_unsigned.inputs {
+                        self.nullifiers.remove(&inp.nullifier);
+                    }
+                }
             }
         }
 
@@ -1838,6 +1846,12 @@ fn process_swap_lock(
             );
         }
         for (i, inp) in lock.claim_tx_unsigned.inputs.iter().enumerate() {
+            if let Err(e) = st.ensure_ring_not_exited(i, &inp.ring_indices) {
+                return (
+                    "400 Bad Request",
+                    format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
+                );
+            }
             if st.nullifiers.contains(&inp.nullifier)
                 || st.pending_nullifiers.contains(&inp.nullifier)
             {
@@ -1847,6 +1861,14 @@ fn process_swap_lock(
                         r#"{{"error":"swap input {} nullifier already spent or queued"}}"#,
                         i
                     ),
+                );
+            }
+        }
+        for (i, inp) in lock.refund_tx.inputs.iter().enumerate() {
+            if let Err(e) = st.ensure_ring_not_exited(i, &inp.ring_indices) {
+                return (
+                    "400 Bad Request",
+                    format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
                 );
             }
         }
@@ -2132,6 +2154,12 @@ fn process_transfer(
                     ),
                 );
             }
+            if let Err(e) = st.ensure_ring_not_exited(i, &inp.ring_indices) {
+                return (
+                    "400 Bad Request",
+                    format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
+                );
+            }
             if st.nullifiers.contains(&inp.nullifier)
                 || st.pending_nullifiers.contains(&inp.nullifier)
             {
@@ -2154,11 +2182,17 @@ fn process_transfer(
         Err(e) => return ("400 Bad Request", format!(r#"{{"error":"{e}"}}"#)),
     };
 
-    // Re-acquire lock briefly to atomically re-check nullifiers (TOCTOU guard) and commit WAL/state.
+    // Re-acquire lock briefly to atomically re-check nullifiers & L1-exited rings (TOCTOU guard) and commit WAL/state.
     let Ok(mut st) = state.lock() else {
         return ("500 Internal Server Error", POISONED_STATE_JSON.to_string());
     };
     for (i, inp) in tx.inputs.iter().enumerate() {
+        if let Err(e) = st.ensure_ring_not_exited(i, &inp.ring_indices) {
+            return (
+                "400 Bad Request",
+                format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
+            );
+        }
         if st.nullifiers.contains(&inp.nullifier)
             || st.pending_nullifiers.contains(&inp.nullifier)
         {
@@ -2207,7 +2241,7 @@ fn process_epoch_submit(
     let Ok(tx_bytes) = hex::decode(&tx_hex) else {
         return ("400 Bad Request", r#"{"error":"invalid tx_hex"}"#.to_string());
     };
-    // Verify heavy M2 proofs OUTSIDE `state.lock()`, then re-check nullifiers atomically on commit.
+    // Verify heavy M2 proofs OUTSIDE `state.lock()`, then re-check nullifiers & L1-exited rings atomically on commit.
     let tx = match ShieldedTransferM2::deserialize(&tx_bytes) {
         Ok(t) => t,
         Err(e) => return ("400 Bad Request", format!(r#"{{"error":"{e}"}}"#)),
@@ -2226,6 +2260,12 @@ fn process_epoch_submit(
                         inp.ring_indices.len(),
                         st.decoy_ring_size
                     ),
+                );
+            }
+            if let Err(e) = st.ensure_ring_not_exited(i, &inp.ring_indices) {
+                return (
+                    "400 Bad Request",
+                    format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
                 );
             }
             if st.nullifiers.contains(&inp.nullifier)
@@ -2254,6 +2294,12 @@ fn process_epoch_submit(
         return ("500 Internal Server Error", POISONED_STATE_JSON.to_string());
     };
     for (i, inp) in tx.inputs.iter().enumerate() {
+        if let Err(e) = st.ensure_ring_not_exited(i, &inp.ring_indices) {
+            return (
+                "400 Bad Request",
+                format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
+            );
+        }
         if st.nullifiers.contains(&inp.nullifier)
             || st.pending_nullifiers.contains(&inp.nullifier)
         {

@@ -9,3 +9,8 @@ description = "Zero-dependency production Mastercoin Phase 4 shielded pool engin
 [dependencies]
 mastercoin-wire = { path = "../mastercoin-wire" }
 mastercoin-tx = { path = "../mastercoin-tx" }
+# Review exception for wallet catalog custody (PR #1026): audited RustCrypto
+# AEAD/KDF instead of a second hand-written ChaCha20-Poly1305 or a weak KDF.
+# default-features disabled so wasm32-unknown-unknown does not pull getrandom.
+chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["alloc"] }
+argon2 = { version = "=0.6.0", default-features = false, features = ["alloc"] }

@@ -43,6 +43,7 @@ fn build(rng: StdRng) -> Config {
         rng,
         FRI_LOG_BLOWUP,
         FRI_NUM_QUERIES,
+        // v1 batch PoW stays 0 (pre-#960) so existing v1 proofs still verify.
         FRI_BATCH_POW_BITS,
         FRI_QUERY_POW_BITS,
         FRI_MAX_LOG_ARITY,
@@ -128,4 +129,36 @@ pub fn batch_verifier_config() -> Config {
         BATCH_FRI_MAX_LOG_ARITY,
         BATCH_FRI_LOG_FINAL_POLY_LEN,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use p3_uni_stark::StarkGenericConfig;
+
+    /// Plonky3 0.8.0 has no getter for `FriParameters` inside `HidingFriPcs`.
+    /// Read the built value from `Debug`; a format change fails this pin.
+    fn built_batch_pow_bits(config: &Config) -> usize {
+        let debug = format!("{:?}", config.pcs());
+        let marker = "batch_proof_of_work_bits:";
+        let start = debug
+            .find(marker)
+            .expect("built PCS Debug must name batch_proof_of_work_bits")
+            + marker.len();
+        debug[start..]
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse()
+            .expect("batch_proof_of_work_bits digits")
+    }
+
+    #[test]
+    fn v1_fri_batch_pow_bits_zero_batch_sixteen() {
+        assert_eq!(built_batch_pow_bits(&verifier_config()), 0);
+        assert_eq!(built_batch_pow_bits(&prover_config()), 0);
+        assert_eq!(built_batch_pow_bits(&batch_verifier_config()), 16);
+        assert_eq!(built_batch_pow_bits(&batch_prover_config()), 16);
+    }
 }
