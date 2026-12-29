@@ -1,7 +1,7 @@
 # Certified & Insured Arbiters + Non-Custodial Channel Escrow
 
 **Status:** Specification + reference implementation draft (Lane 2, non-consensus).
-**Date:** 2026-12-28
+**Date:** 2026-12-29
 **Scope approval:** Antony, 27 Dec 2026.
 **Tracking:** Refs #70.
 **Companion:** [COMMERCE-PRIMITIVES.md](COMMERCE-PRIMITIVES.md) §1 (2-of-3 escrow),
@@ -14,16 +14,21 @@ This document specifies two wallet-level, fail-closed layers that sit **above**
 Omni Core v0.12.0.1 and Bitcoin script:
 
 1. A **certified and insured arbiter registry** whose eligibility checks reject
-   expired surety, insufficient bond ceiling, revocation, and invalid signatures.
-2. A **non-custodial 2-of-3 Taproot / PSBT milestone escrow** whose chat-channel
+   expired surety, insufficient bond ceiling, aggregate exposure above the
+   ceiling, revocation, and invalid signatures.
+2. A **non-custodial 2-of-3 Taproot / PSBT escrow** whose chat-channel
    coordinator builds unsigned PSBTs and policy proofs and **never** holds
    private keys or custody of funds.
 
 Nothing in this spec is a consensus rule. Bonds remain a publicly visible
 skin-in-the-game signal plus an off-chain surety attestation. Current Omni
-consensus does not slash bonds (`COMMERCE-PRIMITIVES.md` §1.5). Slashing and
-bond-claim rules below are **coordinator and registry policy**, enforced by
-clients that refuse to proceed, not by a new L1 opcode.
+consensus does not slash bonds (`COMMERCE-PRIMITIVES.md` §1.5). Bond-claim
+rules below are **registry policy**, enforced by clients that refuse to
+proceed, not by a new L1 opcode.
+
+The escrow amount is denominated in **MSC** atomic units for eligibility and
+exposure accounting. The Taproot lock itself holds the BTC sats that carry
+the trade; this crate does not build Omni Class C token spends.
 
 ---
 
@@ -35,9 +40,10 @@ clients that refuse to proceed, not by a new L1 opcode.
 | Fail-closed | Any missing, expired, revoked, under-bonded, forged, or replayed artifact aborts the transition. There is no anonymous or "best effort" fallback. |
 | Happy path | Buyer + seller settle. The arbiter key is unused unless a dispute is open. |
 | Dispute path | Arbiter may co-sign only while the escrow is `Disputed` and the arbiter is currently eligible. |
-| Omni mainnet Class C | Native Taproot (`P2TR`) outputs are ignored by Omni Core v0.12.0.1 Class C reference selection. Token funding to a `P2TR` escrow on Omni **mainnet** is refused. Use the existing P2SH 2-of-3 convention in `mastercoin-escrow` for mainnet tokens until `WITNESS_V1` activates. BTC-only Taproot locks, and token locks on regtest/testnet, may use this Taproot path. |
-| Quantum hygiene | A long-lived `P2TR` lock exposes a tweaked secp256k1 key for the lock lifetime (`HASH-ONLY-CRYPTO-RESILIENCE.md`). Prefer short-lived milestone locks. |
-| Naming | Artifacts use Bitcoin / Mastercoin names only. |
+| Omni mainnet Class C | Native Taproot (`P2TR`) outputs are ignored by Omni Core v0.12.0.1 Class C reference selection. Token funding to a `P2TR` escrow on Omni **mainnet** is refused. Use the existing P2SH 2-of-3 convention in `mastercoin-escrow` for mainnet MSC/token settlement until `WITNESS_V1` activates. BTC-only Taproot locks, and token locks on regtest/testnet, may use this Taproot path. |
+| Quantum hygiene | A long-lived `P2TR` lock exposes a tweaked secp256k1 key for the lock lifetime (`HASH-ONLY-CRYPTO-RESILIENCE.md`). Prefer short-lived locks. |
+| Naming | Artifacts use Bitcoin / MSC names only. |
+| Text commands | Chat-channel text commands are **unsigned**. Wallets are the final check before any spend. |
 
 ---
 
@@ -53,14 +59,17 @@ own signer.
 
 Each registered profile carries:
 
-- `bond_ceiling_atomic` — maximum escrow value this surety covers, in the
-  escrow asset's atomic units.
-- `bond_address` — optional public address holding a visible MSC (`#1`) or
-  other collateral bond. Absence of a bond address does **not** waive the
-  ceiling check; the ceiling is still attested by the insurer/surety.
-- `surety_attestation_ref` — 32-byte reference (typically SHA-256 of the
-  off-chain policy document or a prior L1 `AnyData` anchor). All-zero is
-  invalid.
+- `bond_ceiling_atomic` — maximum **aggregate** open MSC escrow value this
+  surety covers. Five concurrent escrows each equal to the full ceiling are
+  rejected once reserved exposure would exceed the ceiling.
+- `bond_address` — optional advertisement of a public collateral address.
+  **This crate does not check** that the address exists, holds MSC, or is
+  spendable. Absence of a bond address does not waive the ceiling check.
+- `surety_attestation_ref` — 32-byte reference. All-zero is invalid.
+- `fee_bps` — advertised fee in basis points, `0..=1000`. **This crate does
+  not charge or collect that fee.** Settlement PSBTs pay `funding_sats -
+  fee_sats` to the buyer or seller; `fee_sats` is a miner-fee budget, not
+  `fee_bps`.
 
 ### 2.3 Active insurer / surety attestation
 
@@ -91,18 +100,17 @@ the attestation unless `valid_from_unix <= now < valid_until_unix`.
 ArbiterSuretyProfile {
   version: u8 = 1
   arbiter_pubkey: [u8; 33]
-  fee_bps: u16                  // 0..=1000
+  fee_bps: u16                  // advertised only; not charged here
   bond_ceiling_atomic: u64
-  bond_address: optional utf-8
+  bond_address: optional utf-8  // advertised only; not checked here
   attestation: SuretyAttestation
   revoked: bool
   profile_signature: DER ECDSA by arbiter_pubkey
 }
 ```
 
-The registry is an in-memory / file-backed map keyed by `arbiter_pubkey`.
-Registration replaces a prior profile only when the new profile verifies and
-is not a silent un-revoke of a revoked key without a fresh surety window.
+The registry is an in-memory map keyed by `arbiter_pubkey`. Registration
+replaces a prior profile only when the new profile verifies.
 
 ### 2.5 Fail-closed eligibility
 
@@ -121,10 +129,12 @@ when **all** of the following hold:
 8. `fee_bps <= 1000`.
 9. `bond_ceiling_atomic` on the profile equals the attestation ceiling.
 
+`propose` additionally requires `reserved_exposure + amount <= ceiling`.
+
 Any other case is an error. Callers must not treat a verification error as
 "uninsured but usable".
 
-### 2.6 Revocation
+### 2.6 Revocation and re-admission
 
 A revocation is a signed statement by the arbiter **or** the insurer:
 
@@ -139,43 +149,46 @@ ArbiterRevocation {
 ```
 
 After a verified revocation is applied, eligibility fails closed even if the
-surety window has not expired. Re-admission requires a new attestation whose
-`valid_from_unix` is `>= revoked_at_unix`.
+surety window has not expired. Re-admission requires a new signed profile
+whose attestation `valid_from_unix` is `>= revoked_at_unix`. On successful
+re-admission the registry clears the revocation record so
+`verify_registered_eligible` can succeed again.
 
-### 2.7 Slashing / bond-claim dispute rules
+A failed claim or revocation must not mutate registry state.
 
-These rules produce a `BondClaim` artifact. They do not move coins by
-themselves.
+### 2.7 Bond-claim dispute rules
 
-A claim is justified when any of the following is proven:
+These rules produce a `BondClaim` artifact. They do not move coins.
 
-| Code | Evidence | Effect on eligibility |
-|---|---|---|
-| `Equivocation` | Two distinct arbiter-signed rulings for the same `escrow_id` + `dispute_id` | Immediate revoke |
-| `RulingWithoutDispute` | Arbiter-signed ruling whose escrow state was not `Disputed` | Immediate revoke |
-| `ExpiredSuretyRuling` | Arbiter-signed ruling whose surety was expired or revoked at ruling time | Immediate revoke |
-| `ForgedAttestation` | Profile or attestation signature fails verification after a prior accept | Immediate revoke |
+**Enforced in this crate:** `Equivocation` only. The claim must carry two
+distinct arbiter-signed `ACTION_RULE` authorizations for the same
+`escrow_id` with conflicting `payload_hash` values. A claimant signature
+alone, or an arbitrary evidence hash, is not enough.
 
-A `BondClaim` binds `arbiter_pubkey`, `escrow_id`, evidence hashes, and the
-claimant's signature. The registry applies the revoke; payout of any on-chain
-bond remains a separate, publicly auditable spend of `bond_address` under
-whatever script that address uses. This crate never holds that key.
+The following reasons are **not implemented** and are not accepted:
+
+- `RulingWithoutDispute`
+- `ExpiredSuretyRuling`
+- `ForgedAttestation`
+
+Payout of any on-chain bond remains a separate spend of `bond_address`
+under whatever script that address uses. This crate never holds that key
+and never verifies the address balance.
 
 ---
 
-## 3. Non-custodial 2-of-3 Taproot / PSBT milestone escrow
+## 3. Non-custodial 2-of-3 Taproot / PSBT escrow
 
 ### 3.1 Roles
 
-- **Buyer** funds the lock and acknowledges milestones.
-- **Seller** delivers milestones.
+- **Buyer** funds the lock and acknowledges delivery.
+- **Seller** marks the single delivery milestone.
 - **Arbiter** is a registry-eligible certified/insured key used only on dispute.
-- **Channel coordinator** (chat-channel bot) parses commands, checks policy,
-  and emits **unsigned** PSBTs plus attestation payloads. It never signs.
+- **Channel coordinator** parses commands, checks policy, and emits
+  **unsigned** PSBTs plus attestation payloads. It never signs.
 
 Keys are pairwise distinct. Buyer, seller, or arbiter colliding with another
-role is rejected (a seller naming itself as arbiter would otherwise reach
-2-of-3 alone).
+role is rejected.
 
 ### 3.2 Taproot lock
 
@@ -191,9 +204,13 @@ Three tapscript leaves, leaf version `0xc0`, each a 2-of-2:
 
 | Leaf | Signers | Use |
 |---|---|---|
-| `HappyPath` | buyer + seller | `Released` |
-| `BuyerArbiter` | buyer + arbiter | dispute refund / buyer-favored ruling |
-| `SellerArbiter` | seller + arbiter | dispute release / seller-favored ruling |
+| `HappyPath` | buyer + seller | release to seller, or mutual refund to buyer |
+| `BuyerArbiter` | buyer + arbiter | dispute refund |
+| `SellerArbiter` | seller + arbiter | dispute release |
+
+There is **no timelock leaf**. A timeout is coordinator policy only. Recovering
+locked sats always needs a second signer: the seller on the happy-path leaf,
+or the arbiter after a dispute. Buyer-only timeout refund is not offered.
 
 X-only keys inside a leaf are sorted lexicographically so the leaf is
 canonical. The three leaf hashes form a BIP-341 tree (pair hashes in sorted
@@ -201,17 +218,21 @@ order). The output key is `TapTweak(NUMS || merkle_root)`.
 
 ### 3.3 Unsigned PSBT
 
-Funding, release, refund, and ruling spends are BIP-174 PSBTs that contain:
+Release, refund, and ruling spends are BIP-174 PSBTs that contain:
 
 - global unsigned transaction
 - `PSBT_IN_WITNESS_UTXO`
 - BIP-371 taproot internal key, merkle root, and leaf scripts
+- one payout output to the **buyer or seller payout script**, value
+  `funding_value_sats - fee_sats`
 
 The coordinator never inserts a partial signature. Wallets sign offline.
+Settlement PSBTs must not pay the escrow lock script.
 
-Class C token spends keep the existing output order: `OP_RETURN` first,
-optional BTC change second, recipient reference **highest** `vout`.
-`ExodusAddress` is refused as a recipient.
+This crate does **not** build Omni Class C token transactions, does **not**
+enforce Class C `OP_RETURN` / change / highest-`vout` ordering, and does
+**not** inspect `ExodusAddress`. Those rules remain the job of
+`mastercoin-escrow` / `mastercoin-tx` when a Class C spend is built.
 
 ### 3.4 State machine
 
@@ -223,24 +244,29 @@ Proposed -> Funded -> MilestonePending -> Released
                    |         |
                    +---------+--> Refunded
 Proposed -> Refunded          (cancel before funding)
-Funded   -> Refunded          (timeout / mutual refund)
+Funded / MilestonePending / Disputed -> Refunded   (mutual buyer+seller)
 ```
 
 | From | Event | To | Guard |
 |---|---|---|---|
-| — | `propose` | `Proposed` | eligible arbiter; distinct keys; amount > 0; surety covers amount |
+| — | `propose` | `Proposed` | eligible arbiter; aggregate exposure; distinct keys; amount > 0; `timeout_unix > now` |
 | `Proposed` | `fund` | `Funded` | funding outpoint recorded; arbiter re-checked eligible |
-| `Proposed` | `refund` | `Refunded` | cancel; no funds moved |
-| `Funded` | `milestone` | `MilestonePending` | seller-authenticated milestone id |
+| `Proposed` | `refund` | `Refunded` | buyer cancel; no funds moved |
+| `Funded` | `milestone` | `MilestonePending` | seller-authenticated milestone |
 | `Funded` | `dispute` | `Disputed` | buyer or seller |
-| `Funded` | `refund` | `Refunded` | timeout reached **or** buyer+seller refund authorization |
-| `MilestonePending` | `release` | `Released` | buyer+seller authorization; settlement nonce unused |
+| `Funded` | `refund` | `Refunded` | mutual buyer+seller refund authorization |
+| `MilestonePending` | `release` | `Released` | buyer+seller; same nonce **and** same `payload_hash` |
 | `MilestonePending` | `dispute` | `Disputed` | buyer or seller |
-| `Disputed` | `rule` | `ArbiterResolved` | arbiter eligible; ruling signature valid; dispute open |
-| `Disputed` | `refund` | `Refunded` | buyer-favored ruling **or** mutual refund |
+| `MilestonePending` | `refund` | `Refunded` | mutual buyer+seller refund authorization |
+| `Disputed` | `rule` | `ArbiterResolved` or `Refunded` | arbiter eligible; ruling signature valid; dispute open |
+| `Disputed` | `refund` | `Refunded` | mutual buyer+seller refund; **not** buyer-only |
 | terminal | any | — | rejected (`AlreadySettled` / invalid transition) |
 
 `Released`, `ArbiterResolved`, and `Refunded` are terminal.
+
+If surety expires while the escrow is `Disputed`, `rule` fails closed. The
+defined exit is mutual buyer+seller refund. The buyer does not receive a
+unilateral refund.
 
 ### 3.5 Strict transition guards
 
@@ -249,17 +275,17 @@ Funded   -> Refunded          (timeout / mutual refund)
 - A second release, refund, or ruling after a terminal state fails
   (`DoubleSettlementReplay`).
 - Settlement nonces are single-use.
+- Co-signers must share nonce **and** `payload_hash`.
 - Authorizations are domain-separated signatures over
   `(escrow_id, action, nonce, payload_hash)`. Forged signatures fail closed.
-- Funding on Omni mainnet with a Mastercoin property id refuses `P2TR`.
+- Funding on Omni mainnet with an MSC/property id refuses `P2TR`.
+- `unsigned_settlement_psbt` is gated on state, leaf, and recipient script.
 
 ### 3.6 Milestone accounting
 
-A schedule is 1..=16 milestones whose atomic amounts sum **exactly** to the
-escrow amount. This package's state machine tracks one active milestone at a
-time (`MilestonePending`). Completing the last milestone is what authorizes
-`Released`. Partial milestone bookkeeping is recorded; coin movement still
-requires a 2-of-3 spend.
+**Cut:** multi-milestone schedules. This crate accepts exactly one milestone
+whose amount equals the escrow amount. `release` is terminal. Partial
+settlement with change back to a fresh lock is not implemented.
 
 ---
 
@@ -268,6 +294,9 @@ requires a 2-of-3 spend.
 The coordinator is a command parser plus payload builder. Transport is a
 trait so tests inject a mock. Production transports are out of scope for
 this package; tests perform **zero** live network calls.
+
+Text commands are unsigned. A successful coordinator reply is an intent or
+an unsigned PSBT, not a state transition. Wallets are the final check.
 
 ### 4.1 Commands
 
@@ -283,15 +312,17 @@ this package; tests perform **zero** live network calls.
 ```
 
 Unknown verbs, truncated arguments, oversized lines (`> 4096` bytes), and
-non-hex fields fail closed.
+non-hex fields fail closed. Every command is gated on the current escrow
+state. `fund`, `milestone`, and `dispute` replies must not claim that a
+transition already happened.
 
 ### 4.2 Outputs
 
 Each successful command returns a `CoordinatorPayload`:
 
 - human-readable status line
-- optional unsigned PSBT (base64)
-- optional attestation / policy proof (hex digest + eligibility verdict)
+- optional unsigned PSBT (base64) paying the buyer or seller payout script
+- optional attestation / policy proof
 
 The payload never contains a private key, WIF, seed, or PSBT partial sig
 created by the coordinator.
@@ -304,13 +335,19 @@ The reference tests cover at least:
 
 1. Invalid state transitions (release from `Proposed` / `Funded`, fund twice).
 2. Under-bonded arbiter (`bond_ceiling < escrow value`).
-3. Expired surety window.
-4. Revoked arbiter.
-5. Double-release replay.
-6. Arbiter ruling without an open dispute.
-7. Forged profile, attestation, release, or ruling signatures.
-8. Role-key collision (seller == arbiter).
-9. Omni mainnet token funding to `P2TR`.
+3. Aggregate exposure above the ceiling.
+4. Expired surety window.
+5. Revoked arbiter, plus re-admission after a fresh attestation.
+6. Double-release replay.
+7. Arbiter ruling without an open dispute.
+8. Buyer-only refund from `Disputed`.
+9. Forged profile, attestation, release, or ruling signatures.
+10. Role-key collision (seller == arbiter).
+11. Omni mainnet token funding to `P2TR`.
+12. Claimant-only bond claim, and a claim against an unregistered arbiter.
+13. Coordinator PSBT paying the lock script or claiming a transition that did not happen.
+14. Co-signers with mismatched `payload_hash`.
+15. Propose with a past timeout.
 
 ---
 
@@ -320,6 +357,9 @@ The reference tests cover at least:
 - No live chat-network client in this package.
 - No custodian, hosted wallet, or coordinator-held refund key.
 - No protocol slashing opcode.
+- No on-chain verification of `bond_address` or collection of `fee_bps`.
+- No multi-milestone partial settlement.
+- No Class C token PSBT builder.
 - No claim that a surety attestation is an insurance contract under any
   particular jurisdiction; it is a signed coverage ceiling that clients
   enforce fail-closed.

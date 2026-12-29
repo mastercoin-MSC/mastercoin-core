@@ -3,17 +3,19 @@
 use mastercoin_channel_escrow::error::ChannelEscrowError;
 use mastercoin_channel_escrow::{
     issue_profile, parse_command, verify_arbiter_eligible, ArbiterRegistry, ArbiterRevocation,
-    ChannelCoordinator, ChannelEscrow, ChannelEscrowState, ChannelEscrowTerms, MockTransport,
-    RulingOutcome, SignedAction, ACTION_DISPUTE, ACTION_FUND, ACTION_MILESTONE, ACTION_REFUND,
-    ACTION_RELEASE, ACTION_RULE,
+    BondClaim, BondClaimReason, ChannelCoordinator, ChannelEscrow, ChannelEscrowState,
+    ChannelEscrowTerms, EquivocationEvidence, MockTransport, RulingOutcome, SignedAction,
+    ACTION_DISPUTE, ACTION_FUND, ACTION_MILESTONE, ACTION_REFUND, ACTION_RELEASE, ACTION_RULE,
+    DEFAULT_SETTLEMENT_FEE_SATS,
 };
 use mastercoin_tx::crypto::SecretKey;
-use mastercoin_wire::address::Network;
+use mastercoin_wire::address::{Address, Network};
 use mastercoin_wire::tx::OutPoint;
 
 const NOW: u64 = 1_800_000_000;
 const CEILING: u64 = 50_000_000;
 const AMOUNT: u64 = 10_000_000;
+const FUNDING_SATS: u64 = 25_000;
 
 fn sk(seed: u8) -> SecretKey {
     let mut bytes = [0u8; 32];
@@ -26,6 +28,10 @@ fn nonce(tag: u8) -> [u8; 32] {
     n[0] = tag;
     n[31] = 0xa5;
     n
+}
+
+fn p2pkh(sk: &SecretKey) -> Vec<u8> {
+    Address::p2pkh_from_pubkey(&sk.compressed_pubkey(), Network::Regtest).script_pubkey()
 }
 
 struct Fixture {
@@ -72,7 +78,10 @@ fn fixture_with(
         buyer_pubkey: buyer.compressed_pubkey(),
         seller_pubkey: seller.compressed_pubkey(),
         arbiter_pubkey: arbiter.compressed_pubkey(),
+        buyer_payout_spk: p2pkh(&buyer),
+        seller_payout_spk: p2pkh(&seller),
         timeout_unix: NOW + 1_000,
+        fee_sats: DEFAULT_SETTLEMENT_FEE_SATS,
         milestone_amounts: vec![AMOUNT],
     };
     Fixture {
@@ -85,8 +94,8 @@ fn fixture_with(
     }
 }
 
-fn propose(fx: &Fixture) -> ChannelEscrow {
-    ChannelEscrow::propose(fx.terms.clone(), &fx.registry, NOW).expect("propose")
+fn propose(fx: &mut Fixture) -> ChannelEscrow {
+    ChannelEscrow::propose(fx.terms.clone(), &mut fx.registry, NOW).expect("propose")
 }
 
 fn fund(escrow: &mut ChannelEscrow, fx: &Fixture) {
@@ -105,7 +114,7 @@ fn fund(escrow: &mut ChannelEscrow, fx: &Fixture) {
                 txid: [0xab; 32],
                 vout: 1,
             },
-            25_000,
+            FUNDING_SATS,
             &auth,
         )
         .expect("fund");
@@ -122,10 +131,14 @@ fn milestone(escrow: &mut ChannelEscrow, fx: &Fixture) {
     escrow.mark_milestone_pending(&auth, 0).expect("milestone");
 }
 
+fn ruling_payload(outcome: RulingOutcome) -> [u8; 32] {
+    mastercoin_channel_escrow::codec::sha256_domain(b"ruling-outcome\0", &[outcome.as_byte()])
+}
+
 #[test]
 fn happy_path_release_after_milestone() {
-    let fx = fixture();
-    let mut escrow = propose(&fx);
+    let mut fx = fixture();
+    let mut escrow = propose(&mut fx);
     fund(&mut escrow, &fx);
     milestone(&mut escrow, &fx);
     let buyer = SignedAction::sign(
@@ -142,14 +155,16 @@ fn happy_path_release_after_milestone() {
         [0x33; 32],
         &fx.seller,
     );
-    escrow.release(&buyer, &seller).expect("release");
+    escrow
+        .release(&mut fx.registry, &buyer, &seller)
+        .expect("release");
     assert_eq!(escrow.state, ChannelEscrowState::Released);
 }
 
 #[test]
 fn invalid_release_from_proposed_and_funded_fails_closed() {
-    let fx = fixture();
-    let mut escrow = propose(&fx);
+    let mut fx = fixture();
+    let mut escrow = propose(&mut fx);
     let buyer = SignedAction::sign(
         escrow.terms.escrow_id(),
         ACTION_RELEASE,
@@ -164,14 +179,18 @@ fn invalid_release_from_proposed_and_funded_fails_closed() {
         [0x33; 32],
         &fx.seller,
     );
-    let err = escrow.release(&buyer, &seller).unwrap_err();
+    let err = escrow
+        .release(&mut fx.registry, &buyer, &seller)
+        .unwrap_err();
     assert!(matches!(
         err,
         ChannelEscrowError::InvalidStateTransition { .. }
     ));
 
     fund(&mut escrow, &fx);
-    let err = escrow.release(&buyer, &seller).unwrap_err();
+    let err = escrow
+        .release(&mut fx.registry, &buyer, &seller)
+        .unwrap_err();
     assert!(matches!(
         err,
         ChannelEscrowError::InvalidStateTransition { .. }
@@ -180,8 +199,8 @@ fn invalid_release_from_proposed_and_funded_fails_closed() {
 
 #[test]
 fn fund_twice_is_invalid_transition() {
-    let fx = fixture();
-    let mut escrow = propose(&fx);
+    let mut fx = fixture();
+    let mut escrow = propose(&mut fx);
     fund(&mut escrow, &fx);
     let auth = SignedAction::sign(
         escrow.terms.escrow_id(),
@@ -198,7 +217,7 @@ fn fund_twice_is_invalid_transition() {
                 txid: [0xcd; 32],
                 vout: 0,
             },
-            25_000,
+            FUNDING_SATS,
             &auth,
         )
         .unwrap_err();
@@ -210,8 +229,8 @@ fn fund_twice_is_invalid_transition() {
 
 #[test]
 fn under_bonded_arbiter_rejected() {
-    let fx = fixture_with(Network::Regtest, 1, AMOUNT - 1, NOW - 10, NOW + 10_000);
-    let err = ChannelEscrow::propose(fx.terms.clone(), &fx.registry, NOW).unwrap_err();
+    let mut fx = fixture_with(Network::Regtest, 1, AMOUNT - 1, NOW - 10, NOW + 10_000);
+    let err = ChannelEscrow::propose(fx.terms.clone(), &mut fx.registry, NOW).unwrap_err();
     assert!(matches!(err, ChannelEscrowError::UnderBonded { .. }));
 }
 
@@ -246,14 +265,14 @@ fn revoked_arbiter_rejected() {
     };
     revocation.sign(&fx.insurer).unwrap();
     fx.registry.apply_revocation(&revocation).unwrap();
-    let err = ChannelEscrow::propose(fx.terms.clone(), &fx.registry, NOW).unwrap_err();
+    let err = ChannelEscrow::propose(fx.terms.clone(), &mut fx.registry, NOW).unwrap_err();
     assert_eq!(err, ChannelEscrowError::ArbiterRevoked);
 }
 
 #[test]
 fn double_release_replay_fails_closed() {
-    let fx = fixture();
-    let mut escrow = propose(&fx);
+    let mut fx = fixture();
+    let mut escrow = propose(&mut fx);
     fund(&mut escrow, &fx);
     milestone(&mut escrow, &fx);
     let buyer = SignedAction::sign(
@@ -270,37 +289,40 @@ fn double_release_replay_fails_closed() {
         [0x33; 32],
         &fx.seller,
     );
-    escrow.release(&buyer, &seller).unwrap();
-    let err = escrow.release(&buyer, &seller).unwrap_err();
+    escrow.release(&mut fx.registry, &buyer, &seller).unwrap();
+    let err = escrow
+        .release(&mut fx.registry, &buyer, &seller)
+        .unwrap_err();
     assert_eq!(err, ChannelEscrowError::DoubleSettlementReplay);
 }
 
 #[test]
 fn arbiter_ruling_without_dispute_fails_closed() {
-    let fx = fixture();
-    let mut escrow = propose(&fx);
+    let mut fx = fixture();
+    let mut escrow = propose(&mut fx);
     fund(&mut escrow, &fx);
     milestone(&mut escrow, &fx);
-    let payload = mastercoin_channel_escrow::codec::sha256_domain(
-        b"ruling-outcome\0",
-        &[RulingOutcome::ReleaseToSeller.as_byte()],
-    );
     let ruling = SignedAction::sign(
         escrow.terms.escrow_id(),
         ACTION_RULE,
         nonce(7),
-        payload,
+        ruling_payload(RulingOutcome::ReleaseToSeller),
         &fx.arbiter,
     );
     let err = escrow
-        .arbiter_rule(&fx.registry, NOW, &ruling, RulingOutcome::ReleaseToSeller)
+        .arbiter_rule(
+            &mut fx.registry,
+            NOW,
+            &ruling,
+            RulingOutcome::ReleaseToSeller,
+        )
         .unwrap_err();
     assert_eq!(err, ChannelEscrowError::UnauthorizedArbiterRuling);
 }
 
 #[test]
 fn forged_profile_and_action_signatures_fail_closed() {
-    let fx = fixture();
+    let mut fx = fixture();
     let mut profile = fx
         .registry
         .get(&fx.arbiter.compressed_pubkey())
@@ -310,7 +332,7 @@ fn forged_profile_and_action_signatures_fail_closed() {
     let err = verify_arbiter_eligible(&profile, AMOUNT, NOW).unwrap_err();
     assert!(matches!(err, ChannelEscrowError::InvalidSignature(_)));
 
-    let mut escrow = propose(&fx);
+    let mut escrow = propose(&mut fx);
     fund(&mut escrow, &fx);
     milestone(&mut escrow, &fx);
     let mut buyer = SignedAction::sign(
@@ -328,7 +350,9 @@ fn forged_profile_and_action_signatures_fail_closed() {
         &fx.seller,
     );
     buyer.signature[0] ^= 0xff;
-    let err = escrow.release(&buyer, &seller).unwrap_err();
+    let err = escrow
+        .release(&mut fx.registry, &buyer, &seller)
+        .unwrap_err();
     assert!(matches!(err, ChannelEscrowError::InvalidSignature(_)));
 }
 
@@ -362,8 +386,8 @@ fn seller_cannot_be_arbiter() {
 
 #[test]
 fn omni_mainnet_token_p2tr_funding_refused() {
-    let fx = fixture_with(Network::Mainnet, 1, CEILING, NOW - 10, NOW + 10_000);
-    let mut escrow = propose(&fx);
+    let mut fx = fixture_with(Network::Mainnet, 1, CEILING, NOW - 10, NOW + 10_000);
+    let mut escrow = propose(&mut fx);
     let auth = SignedAction::sign(
         escrow.terms.escrow_id(),
         ACTION_FUND,
@@ -379,7 +403,7 @@ fn omni_mainnet_token_p2tr_funding_refused() {
                 txid: [0xab; 32],
                 vout: 1,
             },
-            25_000,
+            FUNDING_SATS,
             &auth,
         )
         .unwrap_err();
@@ -388,8 +412,8 @@ fn omni_mainnet_token_p2tr_funding_refused() {
 
 #[test]
 fn dispute_then_arbiter_refund() {
-    let fx = fixture();
-    let mut escrow = propose(&fx);
+    let mut fx = fixture();
+    let mut escrow = propose(&mut fx);
     fund(&mut escrow, &fx);
     let dispute = SignedAction::sign(
         escrow.terms.escrow_id(),
@@ -399,27 +423,23 @@ fn dispute_then_arbiter_refund() {
         &fx.buyer,
     );
     escrow.open_dispute(&dispute, [0x77; 32]).unwrap();
-    let payload = mastercoin_channel_escrow::codec::sha256_domain(
-        b"ruling-outcome\0",
-        &[RulingOutcome::RefundToBuyer.as_byte()],
-    );
     let ruling = SignedAction::sign(
         escrow.terms.escrow_id(),
         ACTION_RULE,
         nonce(5),
-        payload,
+        ruling_payload(RulingOutcome::RefundToBuyer),
         &fx.arbiter,
     );
     escrow
-        .arbiter_rule(&fx.registry, NOW, &ruling, RulingOutcome::RefundToBuyer)
+        .arbiter_rule(&mut fx.registry, NOW, &ruling, RulingOutcome::RefundToBuyer)
         .unwrap();
     assert_eq!(escrow.state, ChannelEscrowState::Refunded);
 }
 
 #[test]
 fn coordinator_parser_and_mock_transport_never_need_network() {
-    let fx = fixture();
-    let mut escrow = propose(&fx);
+    let mut fx = fixture();
+    let mut escrow = propose(&mut fx);
     fund(&mut escrow, &fx);
     milestone(&mut escrow, &fx);
 
@@ -454,9 +474,9 @@ fn oversized_command_rejected() {
 }
 
 #[test]
-fn refund_from_milestone_pending_is_invalid() {
-    let fx = fixture();
-    let mut escrow = propose(&fx);
+fn buyer_only_refund_from_milestone_pending_is_invalid() {
+    let mut fx = fixture();
+    let mut escrow = propose(&mut fx);
     fund(&mut escrow, &fx);
     milestone(&mut escrow, &fx);
     let buyer = SignedAction::sign(
@@ -466,11 +486,10 @@ fn refund_from_milestone_pending_is_invalid() {
         [0x88; 32],
         &fx.buyer,
     );
-    let err = escrow.refund(NOW, Some(&buyer), None).unwrap_err();
-    assert!(matches!(
-        err,
-        ChannelEscrowError::InvalidStateTransition { .. }
-    ));
+    let err = escrow
+        .refund(&mut fx.registry, Some(&buyer), None)
+        .unwrap_err();
+    assert_eq!(err, ChannelEscrowError::UnauthorizedParty);
 }
 
 #[test]
@@ -486,4 +505,344 @@ fn taproot_lock_has_three_distinct_leaves_and_p2tr_script() {
             .len(),
         33 + 64
     );
+}
+
+// --- QA blocker regressions (would have passed on df8fe618) ---
+
+#[test]
+fn blocker1_disputed_buyer_only_refund_fails_closed() {
+    let mut fx = fixture();
+    let mut escrow = propose(&mut fx);
+    fund(&mut escrow, &fx);
+    let dispute = SignedAction::sign(
+        escrow.terms.escrow_id(),
+        ACTION_DISPUTE,
+        nonce(4),
+        [0x44; 32],
+        &fx.buyer,
+    );
+    escrow.open_dispute(&dispute, [0x77; 32]).unwrap();
+    let buyer = SignedAction::sign(
+        escrow.terms.escrow_id(),
+        ACTION_REFUND,
+        nonce(8),
+        [0x88; 32],
+        &fx.buyer,
+    );
+    let err = escrow
+        .refund(&mut fx.registry, Some(&buyer), None)
+        .unwrap_err();
+    assert_eq!(err, ChannelEscrowError::UnauthorizedParty);
+    assert_eq!(escrow.state, ChannelEscrowState::Disputed);
+}
+
+#[test]
+fn blocker1_disputed_mutual_refund_succeeds() {
+    let mut fx = fixture();
+    let mut escrow = propose(&mut fx);
+    fund(&mut escrow, &fx);
+    let dispute = SignedAction::sign(
+        escrow.terms.escrow_id(),
+        ACTION_DISPUTE,
+        nonce(4),
+        [0x44; 32],
+        &fx.buyer,
+    );
+    escrow.open_dispute(&dispute, [0x77; 32]).unwrap();
+    let buyer = SignedAction::sign(
+        escrow.terms.escrow_id(),
+        ACTION_REFUND,
+        nonce(8),
+        [0x88; 32],
+        &fx.buyer,
+    );
+    let seller = SignedAction::sign(
+        escrow.terms.escrow_id(),
+        ACTION_REFUND,
+        nonce(8),
+        [0x88; 32],
+        &fx.seller,
+    );
+    escrow
+        .refund(&mut fx.registry, Some(&buyer), Some(&seller))
+        .unwrap();
+    assert_eq!(escrow.state, ChannelEscrowState::Refunded);
+}
+
+#[test]
+fn blocker2_multi_milestone_schedule_rejected() {
+    let mut fx = fixture();
+    fx.terms.milestone_amounts = vec![AMOUNT / 2, AMOUNT / 2];
+    let err = ChannelEscrow::propose(fx.terms.clone(), &mut fx.registry, NOW).unwrap_err();
+    assert!(matches!(err, ChannelEscrowError::Policy(_)));
+}
+
+#[test]
+fn blocker3_claimant_only_bond_claim_rejected() {
+    let mut fx = fixture();
+    let claimant = sk(55);
+    let mut claim = BondClaim {
+        arbiter_pubkey: fx.arbiter.compressed_pubkey(),
+        escrow_id: [0x99; 32],
+        reason: BondClaimReason::Equivocation,
+        evidence: EquivocationEvidence {
+            ruling_a: SignedAction::sign([0x99; 32], ACTION_RULE, nonce(1), [0x01; 32], &claimant),
+            ruling_b: SignedAction::sign([0x99; 32], ACTION_RULE, nonce(2), [0x02; 32], &claimant),
+        },
+        claimant_pubkey: claimant.compressed_pubkey(),
+        signature: Vec::new(),
+    };
+    claim.sign(&claimant).unwrap();
+    let err = fx.registry.apply_bond_claim(&claim, NOW).unwrap_err();
+    assert!(matches!(
+        err,
+        ChannelEscrowError::InvalidSignature(_) | ChannelEscrowError::Policy(_)
+    ));
+    fx.registry
+        .verify_registered_eligible(&fx.arbiter.compressed_pubkey(), AMOUNT, NOW)
+        .expect("claimant-only claim must not revoke");
+}
+
+#[test]
+fn blocker3_unregistered_claim_does_not_poison_revocation_map() {
+    let mut fx = fixture();
+    let stranger = sk(66);
+    let claimant = sk(55);
+    let escrow_id = [0x42; 32];
+    let mut claim = BondClaim {
+        arbiter_pubkey: stranger.compressed_pubkey(),
+        escrow_id,
+        reason: BondClaimReason::Equivocation,
+        evidence: EquivocationEvidence {
+            ruling_a: SignedAction::sign(
+                escrow_id,
+                ACTION_RULE,
+                nonce(1),
+                ruling_payload(RulingOutcome::ReleaseToSeller),
+                &stranger,
+            ),
+            ruling_b: SignedAction::sign(
+                escrow_id,
+                ACTION_RULE,
+                nonce(2),
+                ruling_payload(RulingOutcome::RefundToBuyer),
+                &stranger,
+            ),
+        },
+        claimant_pubkey: claimant.compressed_pubkey(),
+        signature: Vec::new(),
+    };
+    claim.sign(&claimant).unwrap();
+    let err = fx.registry.apply_bond_claim(&claim, NOW).unwrap_err();
+    assert!(matches!(err, ChannelEscrowError::Policy(_)));
+    // A later registration of that key must still be possible.
+    let insurer = sk(44);
+    let profile = issue_profile(
+        &stranger,
+        &insurer,
+        10,
+        CEILING,
+        None,
+        [0x21; 32],
+        NOW - 1,
+        NOW + 100,
+    )
+    .unwrap();
+    fx.registry
+        .register(profile, NOW)
+        .expect("register stranger");
+}
+
+#[test]
+fn blocker3_real_equivocation_revokes_and_readmission_works() {
+    let mut fx = fixture();
+    let escrow_id = [0x42; 32];
+    let claimant = fx.buyer.clone();
+    let mut claim = BondClaim {
+        arbiter_pubkey: fx.arbiter.compressed_pubkey(),
+        escrow_id,
+        reason: BondClaimReason::Equivocation,
+        evidence: EquivocationEvidence {
+            ruling_a: SignedAction::sign(
+                escrow_id,
+                ACTION_RULE,
+                nonce(1),
+                ruling_payload(RulingOutcome::ReleaseToSeller),
+                &fx.arbiter,
+            ),
+            ruling_b: SignedAction::sign(
+                escrow_id,
+                ACTION_RULE,
+                nonce(2),
+                ruling_payload(RulingOutcome::RefundToBuyer),
+                &fx.arbiter,
+            ),
+        },
+        claimant_pubkey: claimant.compressed_pubkey(),
+        signature: Vec::new(),
+    };
+    claim.sign(&claimant).unwrap();
+    fx.registry.apply_bond_claim(&claim, NOW).unwrap();
+    let err = fx
+        .registry
+        .verify_registered_eligible(&fx.arbiter.compressed_pubkey(), AMOUNT, NOW)
+        .unwrap_err();
+    assert_eq!(err, ChannelEscrowError::ArbiterRevoked);
+
+    let profile = issue_profile(
+        &fx.arbiter,
+        &fx.insurer,
+        50,
+        CEILING,
+        None,
+        [0x31; 32],
+        NOW,
+        NOW + 10_000,
+    )
+    .unwrap();
+    fx.registry.register(profile, NOW).expect("re-admit");
+    fx.registry
+        .verify_registered_eligible(&fx.arbiter.compressed_pubkey(), AMOUNT, NOW)
+        .expect("re-admitted arbiter eligible");
+}
+
+#[test]
+fn blocker4_release_psbt_pays_seller_not_lock() {
+    let mut fx = fixture();
+    let mut escrow = propose(&mut fx);
+    fund(&mut escrow, &fx);
+    milestone(&mut escrow, &fx);
+    let psbt = escrow.release_psbt().unwrap();
+    assert_eq!(
+        psbt.unsigned_tx.outputs[0].script_pubkey,
+        fx.terms.seller_payout_spk
+    );
+    assert_ne!(
+        psbt.unsigned_tx.outputs[0].script_pubkey,
+        escrow.lock.script_pubkey
+    );
+    assert_eq!(
+        psbt.unsigned_tx.outputs[0].value,
+        FUNDING_SATS - DEFAULT_SETTLEMENT_FEE_SATS
+    );
+}
+
+#[test]
+fn blocker4_coordinator_fund_does_not_claim_transition() {
+    let mut fx = fixture();
+    let escrow = propose(&mut fx);
+    let coordinator = ChannelCoordinator {
+        registry: &fx.registry,
+        now_unix: NOW,
+    };
+    let cmd = format!(
+        "/escrow fund {} {} 1",
+        mastercoin_channel_escrow::codec::hex_encode(&escrow.terms.escrow_id()),
+        mastercoin_channel_escrow::codec::hex_encode(&[0xab; 32]),
+    );
+    let payload = coordinator
+        .handle(&parse_command(&cmd).unwrap(), Some(&escrow))
+        .unwrap();
+    assert!(payload.status.contains("state remains Proposed"));
+    assert_eq!(escrow.state, ChannelEscrowState::Proposed);
+}
+
+#[test]
+fn aggregate_exposure_rejects_second_full_ceiling_escrow() {
+    let mut fx = fixture_with(Network::Regtest, 1, AMOUNT, NOW - 10, NOW + 10_000);
+    let _first = ChannelEscrow::propose(fx.terms.clone(), &mut fx.registry, NOW).unwrap();
+    let mut second_terms = fx.terms.clone();
+    second_terms.timeout_unix += 1;
+    let err = ChannelEscrow::propose(second_terms, &mut fx.registry, NOW).unwrap_err();
+    assert!(matches!(
+        err,
+        ChannelEscrowError::AggregateExposureExceeded { .. }
+    ));
+}
+
+#[test]
+fn cosigners_must_share_payload_hash() {
+    let mut fx = fixture();
+    let mut escrow = propose(&mut fx);
+    fund(&mut escrow, &fx);
+    milestone(&mut escrow, &fx);
+    let buyer = SignedAction::sign(
+        escrow.terms.escrow_id(),
+        ACTION_RELEASE,
+        nonce(3),
+        [0x33; 32],
+        &fx.buyer,
+    );
+    let seller = SignedAction::sign(
+        escrow.terms.escrow_id(),
+        ACTION_RELEASE,
+        nonce(3),
+        [0x34; 32],
+        &fx.seller,
+    );
+    let err = escrow
+        .release(&mut fx.registry, &buyer, &seller)
+        .unwrap_err();
+    assert!(matches!(err, ChannelEscrowError::Policy(_)));
+}
+
+#[test]
+fn propose_rejects_past_timeout() {
+    let mut fx = fixture();
+    fx.terms.timeout_unix = NOW;
+    let err = ChannelEscrow::propose(fx.terms.clone(), &mut fx.registry, NOW).unwrap_err();
+    assert!(matches!(err, ChannelEscrowError::TimeoutNotInFuture { .. }));
+}
+
+#[test]
+fn surety_expiry_mid_dispute_allows_mutual_refund_not_buyer_only() {
+    let mut fx = fixture_with(Network::Regtest, 1, CEILING, NOW - 10, NOW + 50);
+    let mut escrow = propose(&mut fx);
+    fund(&mut escrow, &fx);
+    let dispute = SignedAction::sign(
+        escrow.terms.escrow_id(),
+        ACTION_DISPUTE,
+        nonce(4),
+        [0x44; 32],
+        &fx.buyer,
+    );
+    escrow.open_dispute(&dispute, [0x77; 32]).unwrap();
+    let ruling = SignedAction::sign(
+        escrow.terms.escrow_id(),
+        ACTION_RULE,
+        nonce(5),
+        ruling_payload(RulingOutcome::RefundToBuyer),
+        &fx.arbiter,
+    );
+    let err = escrow
+        .arbiter_rule(
+            &mut fx.registry,
+            NOW + 50,
+            &ruling,
+            RulingOutcome::RefundToBuyer,
+        )
+        .unwrap_err();
+    assert!(matches!(err, ChannelEscrowError::SuretyExpired { .. }));
+    let buyer = SignedAction::sign(
+        escrow.terms.escrow_id(),
+        ACTION_REFUND,
+        nonce(8),
+        [0x88; 32],
+        &fx.buyer,
+    );
+    let err = escrow
+        .refund(&mut fx.registry, Some(&buyer), None)
+        .unwrap_err();
+    assert_eq!(err, ChannelEscrowError::UnauthorizedParty);
+    let seller = SignedAction::sign(
+        escrow.terms.escrow_id(),
+        ACTION_REFUND,
+        nonce(8),
+        [0x88; 32],
+        &fx.seller,
+    );
+    escrow
+        .refund(&mut fx.registry, Some(&buyer), Some(&seller))
+        .unwrap();
+    assert_eq!(escrow.state, ChannelEscrowState::Refunded);
 }

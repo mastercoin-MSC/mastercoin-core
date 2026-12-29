@@ -2,10 +2,13 @@
 
 use std::collections::HashSet;
 
-use mastercoin_tx::crypto::{validate_compressed_pubkey, verify_ecdsa_der, SecretKey};
 use mastercoin_wire::address::Network;
 use mastercoin_wire::tx::{OutPoint, TxOut};
 
+use crate::action::{
+    SignedAction, ACTION_DISPUTE, ACTION_FUND, ACTION_MILESTONE, ACTION_REFUND, ACTION_RELEASE,
+    ACTION_RULE,
+};
 use crate::arbiter::{verify_arbiter_eligible, ArbiterRegistry, ArbiterSuretyProfile};
 use crate::codec::sha256_domain;
 use crate::error::{ChannelEscrowError, Result};
@@ -13,9 +16,9 @@ use crate::psbt::{build_unsigned_escrow_psbt, UnsignedEscrowPsbt};
 use crate::taproot::{TapLeafKind, TaprootEscrowLock};
 
 pub const ESCROW_TERMS_DOMAIN: &[u8] = b"mastercoin-channel-escrow-terms-v1\0";
-pub const ESCROW_ACTION_DOMAIN: &[u8] = b"mastercoin-channel-escrow-action-v1\0";
-pub const MAX_MILESTONES: usize = 16;
+pub const MAX_MILESTONES: usize = 1;
 pub const MAX_INT_8_BYTES: u64 = i64::MAX as u64;
+pub const DEFAULT_SETTLEMENT_FEE_SATS: u64 = 500;
 
 /// Channel escrow lifecycle. Terminal states reject every further settlement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,7 +81,7 @@ impl RulingOutcome {
     }
 }
 
-/// Immutable trade terms. Contains public keys only.
+/// Immutable trade terms. Contains public keys and payout scripts only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChannelEscrowTerms {
     pub network: Network,
@@ -87,7 +90,10 @@ pub struct ChannelEscrowTerms {
     pub buyer_pubkey: [u8; 33],
     pub seller_pubkey: [u8; 33],
     pub arbiter_pubkey: [u8; 33],
+    pub buyer_payout_spk: Vec<u8>,
+    pub seller_payout_spk: Vec<u8>,
     pub timeout_unix: u64,
+    pub fee_sats: u64,
     pub milestone_amounts: Vec<u64>,
 }
 
@@ -104,7 +110,12 @@ impl ChannelEscrowTerms {
         payload.extend_from_slice(&self.buyer_pubkey);
         payload.extend_from_slice(&self.seller_pubkey);
         payload.extend_from_slice(&self.arbiter_pubkey);
+        payload.extend_from_slice(&(self.buyer_payout_spk.len() as u16).to_be_bytes());
+        payload.extend_from_slice(&self.buyer_payout_spk);
+        payload.extend_from_slice(&(self.seller_payout_spk.len() as u16).to_be_bytes());
+        payload.extend_from_slice(&self.seller_payout_spk);
         payload.extend_from_slice(&self.timeout_unix.to_be_bytes());
+        payload.extend_from_slice(&self.fee_sats.to_be_bytes());
         payload.push(self.milestone_amounts.len() as u8);
         for amt in &self.milestone_amounts {
             payload.extend_from_slice(&amt.to_be_bytes());
@@ -116,93 +127,20 @@ impl ChannelEscrowTerms {
         if self.amount_atomic == 0 || self.amount_atomic > MAX_INT_8_BYTES {
             return Err(ChannelEscrowError::InvalidAmount);
         }
-        if self.milestone_amounts.is_empty() || self.milestone_amounts.len() > MAX_MILESTONES {
-            return Err(ChannelEscrowError::Policy(format!(
-                "milestone count must be 1..={MAX_MILESTONES}"
-            )));
-        }
-        let mut sum = 0u64;
-        for amt in &self.milestone_amounts {
-            if *amt == 0 {
-                return Err(ChannelEscrowError::InvalidAmount);
-            }
-            sum = sum
-                .checked_add(*amt)
-                .ok_or(ChannelEscrowError::InvalidAmount)?;
-        }
-        if sum != self.amount_atomic {
+        if self.milestone_amounts.len() != 1 || self.milestone_amounts[0] != self.amount_atomic {
             return Err(ChannelEscrowError::Policy(
-                "milestone amounts must sum exactly to escrow amount".into(),
+                "this crate supports a single milestone equal to the escrow amount".into(),
             ));
+        }
+        if self.buyer_payout_spk.is_empty() || self.seller_payout_spk.is_empty() {
+            return Err(ChannelEscrowError::Policy(
+                "buyer and seller payout scripts must be non-empty".into(),
+            ));
+        }
+        if self.fee_sats == 0 {
+            return Err(ChannelEscrowError::Policy("fee_sats must be > 0".into()));
         }
         TaprootEscrowLock::build(self.buyer_pubkey, self.seller_pubkey, self.arbiter_pubkey)
-    }
-}
-
-/// Domain-separated party authorization. The coordinator stores signatures, never keys.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SignedAction {
-    pub escrow_id: [u8; 32],
-    pub action: u8,
-    pub nonce: [u8; 32],
-    pub payload_hash: [u8; 32],
-    pub signer_pubkey: [u8; 33],
-    pub signature: Vec<u8>,
-}
-
-pub const ACTION_RELEASE: u8 = 1;
-pub const ACTION_REFUND: u8 = 2;
-pub const ACTION_DISPUTE: u8 = 3;
-pub const ACTION_RULE: u8 = 4;
-pub const ACTION_MILESTONE: u8 = 5;
-pub const ACTION_FUND: u8 = 6;
-
-impl SignedAction {
-    pub fn digest(&self) -> [u8; 32] {
-        let mut payload = Vec::with_capacity(128);
-        payload.extend_from_slice(&self.escrow_id);
-        payload.push(self.action);
-        payload.extend_from_slice(&self.nonce);
-        payload.extend_from_slice(&self.payload_hash);
-        payload.extend_from_slice(&self.signer_pubkey);
-        sha256_domain(ESCROW_ACTION_DOMAIN, &payload)
-    }
-
-    pub fn sign(
-        escrow_id: [u8; 32],
-        action: u8,
-        nonce: [u8; 32],
-        payload_hash: [u8; 32],
-        signer: &SecretKey,
-    ) -> Self {
-        let mut signed = Self {
-            escrow_id,
-            action,
-            nonce,
-            payload_hash,
-            signer_pubkey: signer.compressed_pubkey(),
-            signature: Vec::new(),
-        };
-        signed.signature = signer.sign_ecdsa_der(&signed.digest());
-        signed
-    }
-
-    pub fn verify(&self) -> Result<()> {
-        validate_compressed_pubkey(&self.signer_pubkey)
-            .map_err(ChannelEscrowError::InvalidPubkey)?;
-        if self.nonce == [0u8; 32] {
-            return Err(ChannelEscrowError::Policy(
-                "action nonce must be non-zero".into(),
-            ));
-        }
-        let ok = verify_ecdsa_der(&self.signer_pubkey, &self.digest(), &self.signature)
-            .map_err(ChannelEscrowError::InvalidSignature)?;
-        if !ok {
-            return Err(ChannelEscrowError::InvalidSignature(
-                "action signature verification failed".into(),
-            ));
-        }
-        Ok(())
     }
 }
 
@@ -214,7 +152,6 @@ pub struct ChannelEscrow {
     pub state: ChannelEscrowState,
     pub funding: Option<OutPoint>,
     pub funding_value_sats: u64,
-    pub active_milestone: usize,
     pub dispute_id: Option<[u8; 32]>,
     used_nonces: HashSet<[u8; 32]>,
 }
@@ -222,12 +159,27 @@ pub struct ChannelEscrow {
 impl ChannelEscrow {
     pub fn propose(
         terms: ChannelEscrowTerms,
-        registry: &ArbiterRegistry,
+        registry: &mut ArbiterRegistry,
         now_unix: u64,
     ) -> Result<Self> {
         let lock = terms.validate()?;
-        registry.verify_registered_eligible(
+        if terms.timeout_unix <= now_unix {
+            return Err(ChannelEscrowError::TimeoutNotInFuture {
+                now_unix,
+                timeout_unix: terms.timeout_unix,
+            });
+        }
+        if terms.buyer_payout_spk == lock.script_pubkey
+            || terms.seller_payout_spk == lock.script_pubkey
+        {
+            return Err(ChannelEscrowError::Policy(
+                "payout script must not be the escrow lock".into(),
+            ));
+        }
+        let escrow_id = terms.escrow_id();
+        registry.reserve_exposure(
             &terms.arbiter_pubkey,
+            escrow_id,
             terms.amount_atomic,
             now_unix,
         )?;
@@ -237,17 +189,15 @@ impl ChannelEscrow {
             state: ChannelEscrowState::Proposed,
             funding: None,
             funding_value_sats: 0,
-            active_milestone: 0,
             dispute_id: None,
             used_nonces: HashSet::new(),
         })
     }
 
-    fn reject_if_terminal(&self, event: &'static str) -> Result<()> {
+    fn reject_if_terminal(&self) -> Result<()> {
         if self.state.is_terminal() {
             return Err(ChannelEscrowError::DoubleSettlementReplay);
         }
-        let _ = event;
         Ok(())
     }
 
@@ -276,12 +226,41 @@ impl ChannelEscrow {
         Ok(())
     }
 
+    fn require_matching_cosigners(
+        &self,
+        a: &SignedAction,
+        b: &SignedAction,
+        action: u8,
+    ) -> Result<()> {
+        if a.nonce != b.nonce {
+            return Err(ChannelEscrowError::Policy(
+                "co-signers must share a nonce".into(),
+            ));
+        }
+        if a.payload_hash != b.payload_hash {
+            return Err(ChannelEscrowError::Policy(
+                "co-signers must sign the same payload_hash".into(),
+            ));
+        }
+        if a.action != action || b.action != action {
+            return Err(ChannelEscrowError::Policy(
+                "co-signer action code mismatch".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn recheck_arbiter(&self, registry: &ArbiterRegistry, now_unix: u64) -> Result<()> {
         registry.verify_registered_eligible(
             &self.terms.arbiter_pubkey,
             self.terms.amount_atomic,
             now_unix,
         )
+    }
+
+    fn settle(&mut self, registry: &mut ArbiterRegistry, next: ChannelEscrowState) {
+        registry.release_exposure(&self.terms.arbiter_pubkey, &self.terms.escrow_id());
+        self.state = next;
     }
 
     /// Omni mainnet Class C cannot credit native P2TR recipients.
@@ -300,7 +279,7 @@ impl ChannelEscrow {
         funding_value_sats: u64,
         buyer_auth: &SignedAction,
     ) -> Result<()> {
-        self.reject_if_terminal("fund")?;
+        self.reject_if_terminal()?;
         if self.state != ChannelEscrowState::Proposed {
             return Err(ChannelEscrowError::InvalidStateTransition {
                 from: self.state.as_str(),
@@ -310,9 +289,9 @@ impl ChannelEscrow {
         self.ensure_funding_script_allowed()?;
         self.recheck_arbiter(registry, now_unix)?;
         self.require_signer(buyer_auth, &self.terms.buyer_pubkey, ACTION_FUND)?;
-        if funding_value_sats == 0 {
+        if funding_value_sats <= self.terms.fee_sats {
             return Err(ChannelEscrowError::InvalidPsbt(
-                "funding_value_sats must be > 0".into(),
+                "funding_value_sats must exceed fee_sats".into(),
             ));
         }
         self.consume_nonce(buyer_auth.nonce)?;
@@ -327,16 +306,16 @@ impl ChannelEscrow {
         seller_auth: &SignedAction,
         milestone_index: usize,
     ) -> Result<()> {
-        self.reject_if_terminal("milestone")?;
+        self.reject_if_terminal()?;
         if self.state != ChannelEscrowState::Funded {
             return Err(ChannelEscrowError::InvalidStateTransition {
                 from: self.state.as_str(),
                 event: "milestone",
             });
         }
-        if milestone_index != self.active_milestone {
+        if milestone_index != 0 {
             return Err(ChannelEscrowError::Policy(
-                "milestone_index is not the active milestone".into(),
+                "only milestone index 0 exists in this crate".into(),
             ));
         }
         self.require_signer(seller_auth, &self.terms.seller_pubkey, ACTION_MILESTONE)?;
@@ -345,8 +324,13 @@ impl ChannelEscrow {
         Ok(())
     }
 
-    pub fn release(&mut self, buyer_auth: &SignedAction, seller_auth: &SignedAction) -> Result<()> {
-        self.reject_if_terminal("release")?;
+    pub fn release(
+        &mut self,
+        registry: &mut ArbiterRegistry,
+        buyer_auth: &SignedAction,
+        seller_auth: &SignedAction,
+    ) -> Result<()> {
+        self.reject_if_terminal()?;
         if self.state != ChannelEscrowState::MilestonePending {
             return Err(ChannelEscrowError::InvalidStateTransition {
                 from: self.state.as_str(),
@@ -355,18 +339,14 @@ impl ChannelEscrow {
         }
         self.require_signer(buyer_auth, &self.terms.buyer_pubkey, ACTION_RELEASE)?;
         self.require_signer(seller_auth, &self.terms.seller_pubkey, ACTION_RELEASE)?;
-        if buyer_auth.nonce != seller_auth.nonce {
-            return Err(ChannelEscrowError::Policy(
-                "release authorizations must share a nonce".into(),
-            ));
-        }
+        self.require_matching_cosigners(buyer_auth, seller_auth, ACTION_RELEASE)?;
         self.consume_nonce(buyer_auth.nonce)?;
-        self.state = ChannelEscrowState::Released;
+        self.settle(registry, ChannelEscrowState::Released);
         Ok(())
     }
 
     pub fn open_dispute(&mut self, party_auth: &SignedAction, dispute_id: [u8; 32]) -> Result<()> {
-        self.reject_if_terminal("dispute")?;
+        self.reject_if_terminal()?;
         if self.state != ChannelEscrowState::Funded
             && self.state != ChannelEscrowState::MilestonePending
         {
@@ -399,7 +379,7 @@ impl ChannelEscrow {
 
     pub fn arbiter_rule(
         &mut self,
-        registry: &ArbiterRegistry,
+        registry: &mut ArbiterRegistry,
         now_unix: u64,
         arbiter_auth: &SignedAction,
         outcome: RulingOutcome,
@@ -420,53 +400,35 @@ impl ChannelEscrow {
         }
         self.consume_nonce(arbiter_auth.nonce)?;
         match outcome {
-            RulingOutcome::ReleaseToSeller => self.state = ChannelEscrowState::ArbiterResolved,
-            RulingOutcome::RefundToBuyer => self.state = ChannelEscrowState::Refunded,
+            RulingOutcome::ReleaseToSeller => {
+                self.settle(registry, ChannelEscrowState::ArbiterResolved)
+            }
+            RulingOutcome::RefundToBuyer => self.settle(registry, ChannelEscrowState::Refunded),
         }
         Ok(())
     }
 
     pub fn refund(
         &mut self,
-        now_unix: u64,
+        registry: &mut ArbiterRegistry,
         buyer_auth: Option<&SignedAction>,
         seller_auth: Option<&SignedAction>,
     ) -> Result<()> {
-        self.reject_if_terminal("refund")?;
+        self.reject_if_terminal()?;
         match self.state {
             ChannelEscrowState::Proposed => {
-                if let Some(auth) = buyer_auth {
-                    self.require_signer(auth, &self.terms.buyer_pubkey, ACTION_REFUND)?;
-                    self.consume_nonce(auth.nonce)?;
-                } else {
-                    return Err(ChannelEscrowError::UnauthorizedParty);
-                }
-            }
-            ChannelEscrowState::Funded => {
-                let timeout = now_unix >= self.terms.timeout_unix;
-                if timeout {
-                    if let Some(auth) = buyer_auth {
-                        self.require_signer(auth, &self.terms.buyer_pubkey, ACTION_REFUND)?;
-                        self.consume_nonce(auth.nonce)?;
-                    } else {
-                        return Err(ChannelEscrowError::UnauthorizedParty);
-                    }
-                } else {
-                    let buyer = buyer_auth.ok_or(ChannelEscrowError::UnauthorizedParty)?;
-                    let seller = seller_auth.ok_or(ChannelEscrowError::UnauthorizedParty)?;
-                    self.require_signer(buyer, &self.terms.buyer_pubkey, ACTION_REFUND)?;
-                    self.require_signer(seller, &self.terms.seller_pubkey, ACTION_REFUND)?;
-                    if buyer.nonce != seller.nonce {
-                        return Err(ChannelEscrowError::Policy(
-                            "refund authorizations must share a nonce".into(),
-                        ));
-                    }
-                    self.consume_nonce(buyer.nonce)?;
-                }
-            }
-            ChannelEscrowState::Disputed => {
                 let buyer = buyer_auth.ok_or(ChannelEscrowError::UnauthorizedParty)?;
                 self.require_signer(buyer, &self.terms.buyer_pubkey, ACTION_REFUND)?;
+                self.consume_nonce(buyer.nonce)?;
+            }
+            ChannelEscrowState::Funded
+            | ChannelEscrowState::MilestonePending
+            | ChannelEscrowState::Disputed => {
+                let buyer = buyer_auth.ok_or(ChannelEscrowError::UnauthorizedParty)?;
+                let seller = seller_auth.ok_or(ChannelEscrowError::UnauthorizedParty)?;
+                self.require_signer(buyer, &self.terms.buyer_pubkey, ACTION_REFUND)?;
+                self.require_signer(seller, &self.terms.seller_pubkey, ACTION_REFUND)?;
+                self.require_matching_cosigners(buyer, seller, ACTION_REFUND)?;
                 self.consume_nonce(buyer.nonce)?;
             }
             other => {
@@ -476,8 +438,15 @@ impl ChannelEscrow {
                 });
             }
         }
-        self.state = ChannelEscrowState::Refunded;
+        self.settle(registry, ChannelEscrowState::Refunded);
         Ok(())
+    }
+
+    fn payout_value(&self) -> Result<u64> {
+        self.funding_value_sats
+            .checked_sub(self.terms.fee_sats)
+            .filter(|v| *v > 0)
+            .ok_or_else(|| ChannelEscrowError::InvalidPsbt("funding cannot cover fee_sats".into()))
     }
 
     pub fn unsigned_settlement_psbt(
@@ -486,15 +455,50 @@ impl ChannelEscrow {
         recipient_value_sats: u64,
         leaf: TapLeafKind,
     ) -> Result<UnsignedEscrowPsbt> {
+        let expected_recipient = match (self.state, leaf) {
+            (ChannelEscrowState::MilestonePending, TapLeafKind::HappyPath)
+                if recipient_script == self.terms.seller_payout_spk =>
+            {
+                &self.terms.seller_payout_spk
+            }
+            (
+                ChannelEscrowState::Funded | ChannelEscrowState::MilestonePending,
+                TapLeafKind::HappyPath,
+            ) if recipient_script == self.terms.buyer_payout_spk => &self.terms.buyer_payout_spk,
+            (ChannelEscrowState::Disputed, TapLeafKind::SellerArbiter) => {
+                &self.terms.seller_payout_spk
+            }
+            (ChannelEscrowState::Disputed, TapLeafKind::BuyerArbiter) => {
+                &self.terms.buyer_payout_spk
+            }
+            _ => {
+                return Err(ChannelEscrowError::InvalidPsbt(format!(
+                    "leaf {:?} is not allowed in state {}",
+                    leaf,
+                    self.state.as_str()
+                )));
+            }
+        };
+        if recipient_script != *expected_recipient {
+            return Err(ChannelEscrowError::InvalidPsbt(
+                "recipient script does not match the settlement path".into(),
+            ));
+        }
+        if recipient_script == self.lock.script_pubkey {
+            return Err(ChannelEscrowError::InvalidPsbt(
+                "settlement must not pay the escrow lock".into(),
+            ));
+        }
+        let expected_value = self.payout_value()?;
+        if recipient_value_sats != expected_value {
+            return Err(ChannelEscrowError::InvalidPsbt(
+                "recipient_value_sats must equal funding minus fee_sats".into(),
+            ));
+        }
         let funding = self
             .funding
             .clone()
             .ok_or_else(|| ChannelEscrowError::InvalidPsbt("escrow is not funded".into()))?;
-        if recipient_value_sats == 0 || recipient_value_sats > self.funding_value_sats {
-            return Err(ChannelEscrowError::InvalidPsbt(
-                "recipient_value_sats out of range".into(),
-            ));
-        }
         build_unsigned_escrow_psbt(
             &self.lock,
             funding,
@@ -506,6 +510,42 @@ impl ChannelEscrow {
             leaf,
             0,
         )
+    }
+
+    pub fn release_psbt(&self) -> Result<UnsignedEscrowPsbt> {
+        self.unsigned_settlement_psbt(
+            self.terms.seller_payout_spk.clone(),
+            self.payout_value()?,
+            TapLeafKind::HappyPath,
+        )
+    }
+
+    pub fn refund_psbt(&self) -> Result<UnsignedEscrowPsbt> {
+        let leaf = if self.state == ChannelEscrowState::Disputed {
+            TapLeafKind::BuyerArbiter
+        } else {
+            TapLeafKind::HappyPath
+        };
+        self.unsigned_settlement_psbt(
+            self.terms.buyer_payout_spk.clone(),
+            self.payout_value()?,
+            leaf,
+        )
+    }
+
+    pub fn ruling_psbt(&self, outcome: RulingOutcome) -> Result<UnsignedEscrowPsbt> {
+        match outcome {
+            RulingOutcome::ReleaseToSeller => self.unsigned_settlement_psbt(
+                self.terms.seller_payout_spk.clone(),
+                self.payout_value()?,
+                TapLeafKind::SellerArbiter,
+            ),
+            RulingOutcome::RefundToBuyer => self.unsigned_settlement_psbt(
+                self.terms.buyer_payout_spk.clone(),
+                self.payout_value()?,
+                TapLeafKind::BuyerArbiter,
+            ),
+        }
     }
 }
 

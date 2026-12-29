@@ -21,6 +21,15 @@ pub enum ChannelEscrowError {
         escrow_value: u64,
         bond_ceiling: u64,
     },
+    AggregateExposureExceeded {
+        requested: u64,
+        reserved: u64,
+        bond_ceiling: u64,
+    },
+    TimeoutNotInFuture {
+        now_unix: u64,
+        timeout_unix: u64,
+    },
     RoleCollision(&'static str),
     InvalidAmount,
     InvalidStateTransition {
@@ -66,6 +75,21 @@ impl fmt::Display for ChannelEscrowError {
             } => write!(
                 f,
                 "under-bonded arbiter: escrow value {escrow_value} exceeds bond ceiling {bond_ceiling}"
+            ),
+            ChannelEscrowError::AggregateExposureExceeded {
+                requested,
+                reserved,
+                bond_ceiling,
+            } => write!(
+                f,
+                "aggregate surety exposure exceeded: reserved {reserved} + requested {requested} > ceiling {bond_ceiling}"
+            ),
+            ChannelEscrowError::TimeoutNotInFuture {
+                now_unix,
+                timeout_unix,
+            } => write!(
+                f,
+                "timeout_unix {timeout_unix} must be strictly after now {now_unix}"
             ),
             ChannelEscrowError::RoleCollision(role) => {
                 write!(f, "role key collision: {role}")

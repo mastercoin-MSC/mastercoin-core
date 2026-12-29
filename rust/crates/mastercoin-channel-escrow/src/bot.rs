@@ -1,12 +1,13 @@
 //! Chat-channel coordinator: command parser, unsigned PSBT / attestation builder,
 //! and a mockable transport. Tests never open a network socket.
+//!
+//! Text commands are unsigned. Wallets remain the final check before any spend.
 
 use crate::arbiter::ArbiterRegistry;
 use crate::codec::{hex_decode_exact, hex_encode};
 use crate::error::{ChannelEscrowError, Result};
-use crate::escrow::{ChannelEscrow, RulingOutcome};
+use crate::escrow::{ChannelEscrow, ChannelEscrowState, RulingOutcome};
 use crate::psbt::psbt_is_unsigned_and_secret_free;
-use crate::taproot::TapLeafKind;
 
 pub const MAX_COMMAND_BYTES: usize = 4096;
 
@@ -253,20 +254,16 @@ impl<'a> ChannelCoordinator<'a> {
     ) -> Result<CoordinatorPayload> {
         match command {
             ChannelCommand::ArbiterStatus { arbiter_pubkey } => {
-                match self
-                    .registry
-                    .verify_registered_eligible(arbiter_pubkey, 1, self.now_unix)
-                {
-                    Ok(()) => Ok(CoordinatorPayload {
-                        status: format!("arbiter {} eligible", hex_encode(arbiter_pubkey)),
-                        unsigned_psbt_base64: None,
-                        attestation_hex: self
-                            .registry
-                            .get(arbiter_pubkey)
-                            .map(|p| hex_encode(&p.attestation.attestation_ref)),
-                    }),
-                    Err(e) => Err(e),
-                }
+                self.registry
+                    .verify_registered_eligible(arbiter_pubkey, 1, self.now_unix)?;
+                Ok(CoordinatorPayload {
+                    status: format!("arbiter {} eligible", hex_encode(arbiter_pubkey)),
+                    unsigned_psbt_base64: None,
+                    attestation_hex: self
+                        .registry
+                        .get(arbiter_pubkey)
+                        .map(|p| hex_encode(&p.attestation.attestation_ref)),
+                })
             }
             ChannelCommand::Propose {
                 escrow_id,
@@ -287,7 +284,7 @@ impl<'a> ChannelCoordinator<'a> {
                 }
                 Ok(CoordinatorPayload {
                     status: format!(
-                        "proposed escrow {} amount {}",
+                        "unsigned propose intent for escrow {} amount {}; coordinator did not open escrow",
                         hex_encode(escrow_id),
                         amount
                     ),
@@ -301,10 +298,16 @@ impl<'a> ChannelCoordinator<'a> {
                 vout,
             } => {
                 let escrow = require_escrow(escrow, escrow_id)?;
+                if escrow.state != ChannelEscrowState::Proposed {
+                    return Err(ChannelEscrowError::InvalidStateTransition {
+                        from: escrow.state.as_str(),
+                        event: "fund",
+                    });
+                }
                 escrow.ensure_funding_script_allowed()?;
                 Ok(CoordinatorPayload {
                     status: format!(
-                        "fund escrow {} outpoint {}:{}",
+                        "unsigned fund intent for escrow {} outpoint {}: {}; state remains Proposed",
                         hex_encode(escrow_id),
                         hex_encode(txid),
                         vout
@@ -318,12 +321,17 @@ impl<'a> ChannelCoordinator<'a> {
                 milestone_id,
             } => {
                 let escrow = require_escrow(escrow, escrow_id)?;
+                if escrow.state != ChannelEscrowState::Funded {
+                    return Err(ChannelEscrowError::InvalidStateTransition {
+                        from: escrow.state.as_str(),
+                        event: "milestone",
+                    });
+                }
                 Ok(CoordinatorPayload {
                     status: format!(
-                        "milestone {} noted for escrow {} in state {}",
+                        "unsigned milestone {} intent for escrow {}; state remains Funded",
                         milestone_id,
-                        hex_encode(escrow_id),
-                        escrow.state.as_str()
+                        hex_encode(escrow_id)
                     ),
                     unsigned_psbt_base64: None,
                     attestation_hex: None,
@@ -331,17 +339,18 @@ impl<'a> ChannelCoordinator<'a> {
             }
             ChannelCommand::Release { escrow_id, nonce } => {
                 let escrow = require_escrow(escrow, escrow_id)?;
-                if escrow.state != crate::escrow::ChannelEscrowState::MilestonePending {
+                if escrow.state != ChannelEscrowState::MilestonePending {
                     return Err(ChannelEscrowError::InvalidStateTransition {
                         from: escrow.state.as_str(),
                         event: "release",
                     });
                 }
-                let psbt = escrow.unsigned_settlement_psbt(
-                    escrow.lock.script_pubkey.clone(),
-                    escrow.funding_value_sats.saturating_sub(500).max(1),
-                    TapLeafKind::HappyPath,
-                )?;
+                let psbt = escrow.release_psbt()?;
+                if psbt.unsigned_tx.outputs[0].script_pubkey != escrow.terms.seller_payout_spk {
+                    return Err(ChannelEscrowError::InvalidPsbt(
+                        "release PSBT must pay the seller payout script".into(),
+                    ));
+                }
                 if !psbt_is_unsigned_and_secret_free(&psbt.bytes) {
                     return Err(ChannelEscrowError::InvalidPsbt(
                         "coordinator produced a non-clean PSBT".into(),
@@ -349,7 +358,7 @@ impl<'a> ChannelCoordinator<'a> {
                 }
                 Ok(CoordinatorPayload {
                     status: format!(
-                        "unsigned release psbt for escrow {} nonce {}",
+                        "unsigned release psbt for escrow {} nonce {}; wallets must sign",
                         hex_encode(escrow_id),
                         hex_encode(nonce)
                     ),
@@ -362,6 +371,14 @@ impl<'a> ChannelCoordinator<'a> {
                 party_pubkey,
             } => {
                 let escrow = require_escrow(escrow, escrow_id)?;
+                if escrow.state != ChannelEscrowState::Funded
+                    && escrow.state != ChannelEscrowState::MilestonePending
+                {
+                    return Err(ChannelEscrowError::InvalidStateTransition {
+                        from: escrow.state.as_str(),
+                        event: "dispute",
+                    });
+                }
                 if party_pubkey != &escrow.terms.buyer_pubkey
                     && party_pubkey != &escrow.terms.seller_pubkey
                 {
@@ -369,9 +386,10 @@ impl<'a> ChannelCoordinator<'a> {
                 }
                 Ok(CoordinatorPayload {
                     status: format!(
-                        "dispute opened for escrow {} by {}",
+                        "unsigned dispute intent for escrow {} by {}; state remains {}",
                         hex_encode(escrow_id),
-                        hex_encode(party_pubkey)
+                        hex_encode(party_pubkey),
+                        escrow.state.as_str()
                     ),
                     unsigned_psbt_base64: None,
                     attestation_hex: None,
@@ -383,7 +401,7 @@ impl<'a> ChannelCoordinator<'a> {
                 nonce,
             } => {
                 let escrow = require_escrow(escrow, escrow_id)?;
-                if escrow.state != crate::escrow::ChannelEscrowState::Disputed {
+                if escrow.state != ChannelEscrowState::Disputed {
                     return Err(ChannelEscrowError::UnauthorizedArbiterRuling);
                 }
                 self.registry.verify_registered_eligible(
@@ -391,18 +409,19 @@ impl<'a> ChannelCoordinator<'a> {
                     escrow.terms.amount_atomic,
                     self.now_unix,
                 )?;
-                let leaf = match outcome {
-                    RulingOutcome::ReleaseToSeller => TapLeafKind::SellerArbiter,
-                    RulingOutcome::RefundToBuyer => TapLeafKind::BuyerArbiter,
+                let psbt = escrow.ruling_psbt(*outcome)?;
+                let expected = match outcome {
+                    RulingOutcome::ReleaseToSeller => &escrow.terms.seller_payout_spk,
+                    RulingOutcome::RefundToBuyer => &escrow.terms.buyer_payout_spk,
                 };
-                let psbt = escrow.unsigned_settlement_psbt(
-                    escrow.lock.script_pubkey.clone(),
-                    escrow.funding_value_sats.saturating_sub(500).max(1),
-                    leaf,
-                )?;
+                if psbt.unsigned_tx.outputs[0].script_pubkey != *expected {
+                    return Err(ChannelEscrowError::InvalidPsbt(
+                        "ruling PSBT paid the wrong recipient".into(),
+                    ));
+                }
                 Ok(CoordinatorPayload {
                     status: format!(
-                        "unsigned ruling psbt for escrow {} nonce {}",
+                        "unsigned ruling psbt for escrow {} nonce {}; wallets must sign",
                         hex_encode(escrow_id),
                         hex_encode(nonce)
                     ),
@@ -412,14 +431,38 @@ impl<'a> ChannelCoordinator<'a> {
             }
             ChannelCommand::Refund { escrow_id, nonce } => {
                 let escrow = require_escrow(escrow, escrow_id)?;
-                let psbt = escrow.unsigned_settlement_psbt(
-                    escrow.lock.script_pubkey.clone(),
-                    escrow.funding_value_sats.saturating_sub(500).max(1),
-                    TapLeafKind::BuyerArbiter,
-                )?;
+                if !matches!(
+                    escrow.state,
+                    ChannelEscrowState::Proposed
+                        | ChannelEscrowState::Funded
+                        | ChannelEscrowState::MilestonePending
+                        | ChannelEscrowState::Disputed
+                ) {
+                    return Err(ChannelEscrowError::InvalidStateTransition {
+                        from: escrow.state.as_str(),
+                        event: "refund",
+                    });
+                }
+                if escrow.state == ChannelEscrowState::Proposed {
+                    return Ok(CoordinatorPayload {
+                        status: format!(
+                            "unsigned cancel intent for escrow {} nonce {}; no funds moved",
+                            hex_encode(escrow_id),
+                            hex_encode(nonce)
+                        ),
+                        unsigned_psbt_base64: None,
+                        attestation_hex: None,
+                    });
+                }
+                let psbt = escrow.refund_psbt()?;
+                if psbt.unsigned_tx.outputs[0].script_pubkey != escrow.terms.buyer_payout_spk {
+                    return Err(ChannelEscrowError::InvalidPsbt(
+                        "refund PSBT must pay the buyer payout script".into(),
+                    ));
+                }
                 Ok(CoordinatorPayload {
                     status: format!(
-                        "unsigned refund psbt for escrow {} nonce {}",
+                        "unsigned refund psbt for escrow {} nonce {}; wallets must sign",
                         hex_encode(escrow_id),
                         hex_encode(nonce)
                     ),

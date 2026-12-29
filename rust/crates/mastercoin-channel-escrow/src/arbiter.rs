@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use mastercoin_tx::crypto::{validate_compressed_pubkey, verify_ecdsa_der, SecretKey};
 
+use crate::action::{SignedAction, ACTION_RULE};
 use crate::codec::sha256_domain;
 use crate::error::{ChannelEscrowError, Result};
 
@@ -284,13 +285,18 @@ impl ArbiterRevocation {
 }
 
 /// Bond-claim reason codes (registry policy; not an L1 slash opcode).
+/// Only [`BondClaimReason::Equivocation`] is enforced by this crate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum BondClaimReason {
     Equivocation = 1,
-    RulingWithoutDispute = 2,
-    ExpiredSuretyRuling = 3,
-    ForgedAttestation = 4,
+}
+
+/// Two distinct arbiter-signed rulings for the same escrow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EquivocationEvidence {
+    pub ruling_a: SignedAction,
+    pub ruling_b: SignedAction,
 }
 
 /// Off-chain bond-claim artifact. Does not itself spend `bond_address`.
@@ -299,18 +305,27 @@ pub struct BondClaim {
     pub arbiter_pubkey: [u8; 33],
     pub escrow_id: [u8; 32],
     pub reason: BondClaimReason,
-    pub evidence_hash: [u8; 32],
+    pub evidence: EquivocationEvidence,
     pub claimant_pubkey: [u8; 33],
     pub signature: Vec<u8>,
 }
 
 impl BondClaim {
+    pub fn evidence_hash(&self) -> [u8; 32] {
+        let mut payload = Vec::with_capacity(256);
+        payload.extend_from_slice(&self.evidence.ruling_a.digest());
+        payload.extend_from_slice(&self.evidence.ruling_a.signature);
+        payload.extend_from_slice(&self.evidence.ruling_b.digest());
+        payload.extend_from_slice(&self.evidence.ruling_b.signature);
+        sha256_domain(b"mastercoin-equivocation-evidence-v1\0", &payload)
+    }
+
     pub fn signing_digest(&self) -> [u8; 32] {
         let mut payload = Vec::with_capacity(128);
         payload.extend_from_slice(&self.arbiter_pubkey);
         payload.extend_from_slice(&self.escrow_id);
         payload.push(self.reason as u8);
-        payload.extend_from_slice(&self.evidence_hash);
+        payload.extend_from_slice(&self.evidence_hash());
         payload.extend_from_slice(&self.claimant_pubkey);
         sha256_domain(BOND_CLAIM_DOMAIN, &payload)
     }
@@ -330,11 +345,17 @@ impl BondClaim {
             .map_err(ChannelEscrowError::InvalidPubkey)?;
         validate_compressed_pubkey(&self.claimant_pubkey)
             .map_err(ChannelEscrowError::InvalidPubkey)?;
-        if self.evidence_hash == [0u8; 32] || self.escrow_id == [0u8; 32] {
+        if self.escrow_id == [0u8; 32] {
             return Err(ChannelEscrowError::Policy(
-                "bond claim escrow_id and evidence_hash must be non-zero".into(),
+                "bond claim escrow_id must be non-zero".into(),
             ));
         }
+        if self.reason != BondClaimReason::Equivocation {
+            return Err(ChannelEscrowError::Policy(
+                "only equivocation claims are enforced".into(),
+            ));
+        }
+        verify_equivocation(self)?;
         let ok = verify_ecdsa_der(
             &self.claimant_pubkey,
             &self.signing_digest(),
@@ -350,11 +371,45 @@ impl BondClaim {
     }
 }
 
+fn verify_equivocation(claim: &BondClaim) -> Result<()> {
+    let a = &claim.evidence.ruling_a;
+    let b = &claim.evidence.ruling_b;
+    a.verify()?;
+    b.verify()?;
+    if a.signer_pubkey != claim.arbiter_pubkey || b.signer_pubkey != claim.arbiter_pubkey {
+        return Err(ChannelEscrowError::InvalidSignature(
+            "equivocation evidence must be signed by the claimed arbiter".into(),
+        ));
+    }
+    if a.action != ACTION_RULE || b.action != ACTION_RULE {
+        return Err(ChannelEscrowError::Policy(
+            "equivocation evidence must be ACTION_RULE signatures".into(),
+        ));
+    }
+    if a.escrow_id != claim.escrow_id || b.escrow_id != claim.escrow_id {
+        return Err(ChannelEscrowError::Policy(
+            "equivocation evidence escrow_id mismatch".into(),
+        ));
+    }
+    if a.payload_hash == b.payload_hash && a.nonce == b.nonce {
+        return Err(ChannelEscrowError::Policy(
+            "equivocation requires two distinct arbiter rulings".into(),
+        ));
+    }
+    if a.payload_hash == b.payload_hash {
+        return Err(ChannelEscrowError::Policy(
+            "equivocation requires conflicting ruling payloads".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// In-memory certified arbiter registry.
 #[derive(Debug, Default, Clone)]
 pub struct ArbiterRegistry {
     profiles: HashMap<[u8; 33], ArbiterSuretyProfile>,
     revoked_at: HashMap<[u8; 33], u64>,
+    reservations: HashMap<[u8; 33], HashMap<[u8; 32], u64>>,
 }
 
 impl ArbiterRegistry {
@@ -369,8 +424,60 @@ impl ArbiterRegistry {
                 return Err(ChannelEscrowError::ArbiterRevoked);
             }
         }
+        self.revoked_at.remove(&profile.arbiter_pubkey);
         self.profiles.insert(profile.arbiter_pubkey, profile);
         Ok(())
+    }
+
+    pub fn reserved_exposure(&self, arbiter_pubkey: &[u8; 33]) -> u64 {
+        self.reservations
+            .get(arbiter_pubkey)
+            .map(|m| m.values().copied().sum())
+            .unwrap_or(0)
+    }
+
+    pub fn reserve_exposure(
+        &mut self,
+        arbiter_pubkey: &[u8; 33],
+        escrow_id: [u8; 32],
+        amount: u64,
+        now_unix: u64,
+    ) -> Result<()> {
+        self.verify_registered_eligible(arbiter_pubkey, amount, now_unix)?;
+        let ceiling = self
+            .profiles
+            .get(arbiter_pubkey)
+            .map(|p| p.bond_ceiling_atomic)
+            .unwrap_or(0);
+        let reserved = self.reserved_exposure(arbiter_pubkey);
+        let already = self
+            .reservations
+            .get(arbiter_pubkey)
+            .and_then(|m| m.get(&escrow_id))
+            .copied()
+            .unwrap_or(0);
+        let next = reserved
+            .saturating_sub(already)
+            .checked_add(amount)
+            .ok_or(ChannelEscrowError::InvalidAmount)?;
+        if next > ceiling {
+            return Err(ChannelEscrowError::AggregateExposureExceeded {
+                requested: amount,
+                reserved,
+                bond_ceiling: ceiling,
+            });
+        }
+        self.reservations
+            .entry(*arbiter_pubkey)
+            .or_default()
+            .insert(escrow_id, amount);
+        Ok(())
+    }
+
+    pub fn release_exposure(&mut self, arbiter_pubkey: &[u8; 33], escrow_id: &[u8; 32]) {
+        if let Some(map) = self.reservations.get_mut(arbiter_pubkey) {
+            map.remove(escrow_id);
+        }
     }
 
     pub fn get(&self, arbiter_pubkey: &[u8; 33]) -> Option<&ArbiterSuretyProfile> {
@@ -406,15 +513,16 @@ impl ArbiterRegistry {
         Ok(())
     }
 
-    pub fn apply_bond_claim(&mut self, claim: &BondClaim) -> Result<()> {
-        claim.verify()?;
-        self.revoked_at.insert(claim.arbiter_pubkey, u64::MAX);
-        if let Some(stored) = self.profiles.get_mut(&claim.arbiter_pubkey) {
-            stored.revoked = true;
-        } else {
+    pub fn apply_bond_claim(&mut self, claim: &BondClaim, now_unix: u64) -> Result<()> {
+        if !self.profiles.contains_key(&claim.arbiter_pubkey) {
             return Err(ChannelEscrowError::Policy(
                 "arbiter is not registered".into(),
             ));
+        }
+        claim.verify()?;
+        self.revoked_at.insert(claim.arbiter_pubkey, now_unix);
+        if let Some(stored) = self.profiles.get_mut(&claim.arbiter_pubkey) {
+            stored.revoked = true;
         }
         Ok(())
     }
