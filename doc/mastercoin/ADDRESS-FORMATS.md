@@ -46,12 +46,14 @@ For the normative Bech32m wire format, payload versions (`v0` / `v1`), and test 
 
 ## Cross-Rail Auto-Shield Routing into `msc1...`
 
-`msc1...` (Signet: `smsc1...`, Testnet: `tmsc1...`, Regtest: `rmsc1...`) is the **single universal destination** across rails. The recipient publishes one shielded address; the sender's wallet chooses the settlement path. Normative routing, URI grammar, and fail-closed invariants live in **[CROSS-RAIL-MSC1-ROUTING-SPEC.md](CROSS-RAIL-MSC1-ROUTING-SPEC.md)**.
+> **Proposed design only.** The URI codec in `mastercoin-wire` (`parse_mastercoin_uri` / `encode_mastercoin_uri`) exists. `wallet.mastercoin.org`, `Mastercoin-Qt`, and `mastercoin-tx` do **not** implement the routing paths below. Treat this section as a design target, not current wallet behaviour.
 
-- **Mastercoin-aware wallets** (`wallet.mastercoin.org`, `Mastercoin-Qt`, `mastercoin-tx`): paste `msc1...`.
-  - From L1 BTC/MSC: one-click **direct shield deposit** into the recipient's `msc1...` note.
-  - From cross-chain rails such as XMR, EVM/USDT, or Lightning: a **trustless RFQ maker** settles directly into the recipient's `msc1...` shielded note. The maker never takes custody of the recipient's spend key.
-- **Legacy exchanges & outside wallets that reject `msc1...`:** publish the unified payment URI `mastercoin:msc1...?fallback=<3.../1...>` plus a **one-time derived auto-shield deposit address**. The outside wallet pays the classical L1 fallback; once the deposit confirms, the recipient wallet sweeps and shields into `msc1...`. Fallback addresses are one-time-use and MUST match the same network as the primary `msc1...` / `smsc1...` / `tmsc1...` / `rmsc1...` address.
+The design goal is for `msc1...` (Signet: `smsc1...`, Testnet: `tmsc1...`, Regtest: `rmsc1...`) to become the **single universal destination** across rails. Normative routing, URI grammar, and fail-closed invariants live in **[CROSS-RAIL-MSC1-ROUTING-SPEC.md](CROSS-RAIL-MSC1-ROUTING-SPEC.md)**.
+
+- **Intended Mastercoin-aware wallet flow** (not implemented): a future wallet would accept a pasted `msc1...`.
+  - From L1 BTC/MSC: a direct shield deposit into the recipient's `msc1...` note.
+  - From cross-chain rails such as XMR, EVM/USDT, or Lightning: an RFQ maker would settle into the recipient's `msc1...` note. This spec does **not** define an atomic lock-to-note mechanism, so that path is not trustless.
+- **Intended legacy fallback** (not implemented in wallets): publish `mastercoin:msc1...?fallback=<3.../1...>`. Outside wallets that reject `msc1...` would pay a classical P2PKH/P2SH L1 address. Native witness fallbacks (`bc1...` / `tb1...` / `bcrt1...`) are forbidden because Mainnet Omni `v0.12.0.1` ignores SegWit/Taproot reference outputs. The codec checks network match and address type only; it does **not** bind the fallback address to the `msc1...` recipient.
 
 ---
 

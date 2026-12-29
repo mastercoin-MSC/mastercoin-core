@@ -7,13 +7,16 @@
 //!
 //! Fail-closed invariants:
 //! - Primary destination MUST decode via [`crate::unified_addr`].
-//! - Optional `fallback=` L1 address MUST match the primary address network family.
+//! - Optional `fallback=` MUST be a P2PKH or P2SH address whose parsed network
+//!   matches the primary unified HRP. Native witness fallbacks are rejected.
+//! - Exodus `hash160` is rejected under P2PKH or P2SH.
 //! - Duplicate, unknown, empty, or percent-encoded query fields are rejected.
 //! - Non-ASCII, whitespace, control characters, fragments, and `mastercoin://` are rejected.
+//! - The codec does not bind `rfq=` or `fallback=` to the primary recipient.
 
 use std::fmt;
 
-use crate::address::Address;
+use crate::address::{Address, AddressKind, Network};
 use crate::unified_addr::{decode_unified_address, UnifiedAddress, UnifiedNetwork};
 
 /// Maximum accepted URI length in bytes.
@@ -23,19 +26,16 @@ pub const MIN_RFQ_HEX_LEN: usize = 32;
 /// Maximum `rfq=` hex length (64 bytes).
 pub const MAX_RFQ_HEX_LEN: usize = 128;
 
-const EXODUS_MAINNET: &str = "1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P";
-const EXODUS_TESTNET: &str = "mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv";
-
-/// L1 prefix family inferred from a fallback address.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum L1Family {
-    Mainnet,
-    /// Signet/Testnet Bech32 (`tb1...`). Distinct from Regtest `bcrt1...`.
-    SignetOrTestnetBech32,
-    /// Base58 `m...` / `n...` / `2...`, shared by Signet, Testnet, and Regtest.
-    TestFamilyBase58,
-    RegtestBech32,
-}
+/// Mainnet Exodus `hash160` (`1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P`).
+const EXODUS_HASH160_MAINNET: [u8; 20] = [
+    0x94, 0x6c, 0xb2, 0xe0, 0x80, 0x75, 0xbc, 0xba, 0xf1, 0x57, 0xe4, 0x7b, 0xcb, 0x67, 0xeb, 0x2b,
+    0x23, 0x39, 0xd2, 0x42,
+];
+/// Testnet-family Exodus `hash160` (`mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv`).
+const EXODUS_HASH160_TESTNET: [u8; 20] = [
+    0x64, 0x3c, 0xe1, 0x2b, 0x15, 0x90, 0x63, 0x30, 0x77, 0xb8, 0x62, 0x03, 0x16, 0xf4, 0x3a, 0x93,
+    0x62, 0xef, 0x18, 0xe5,
+];
 
 /// Errors produced when parsing or encoding a cross-rail `mastercoin:` URI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,10 +47,15 @@ pub enum Msc1UriError {
     ForbiddenAuthorityOrFragment,
     InvalidRecipient(String),
     InvalidFallback(String),
+    WitnessFallbackForbidden,
     ExodusFallbackForbidden,
     NetworkMismatch {
         primary: UnifiedNetwork,
         fallback: String,
+    },
+    ExpectedNetworkMismatch {
+        expected: UnifiedNetwork,
+        actual: UnifiedNetwork,
     },
     DuplicateParameter(String),
     UnknownParameter(String),
@@ -80,12 +85,20 @@ impl fmt::Display for Msc1UriError {
             }
             Self::InvalidRecipient(r) => write!(f, "invalid unified recipient address: {r}"),
             Self::InvalidFallback(r) => write!(f, "invalid fallback L1 address: {r}"),
+            Self::WitnessFallbackForbidden => write!(
+                f,
+                "native witness fallback addresses are forbidden; use P2PKH or P2SH"
+            ),
             Self::ExodusFallbackForbidden => {
-                write!(f, "ExodusAddress is forbidden as a fallback L1 address")
+                write!(f, "Exodus hash160 is forbidden as a fallback L1 address")
             }
             Self::NetworkMismatch { primary, fallback } => write!(
                 f,
                 "fallback L1 address '{fallback}' does not match primary network {primary}"
+            ),
+            Self::ExpectedNetworkMismatch { expected, actual } => write!(
+                f,
+                "URI primary network {actual} does not match expected network {expected}"
             ),
             Self::DuplicateParameter(k) => write!(f, "duplicate query parameter '{k}'"),
             Self::UnknownParameter(k) => write!(f, "unknown or unsupported query parameter '{k}'"),
@@ -105,13 +118,13 @@ pub struct PaymentUri {
     pub recipient: String,
     /// Decoded unified address (network + receiver payload).
     pub unified: UnifiedAddress,
-    /// Optional classical L1 fallback for legacy wallets.
+    /// Optional classical P2PKH/P2SH L1 fallback for legacy wallets.
     pub fallback: Option<String>,
     /// Optional exact atomic amount (`1..=i64::MAX`).
     pub amount_atomic: Option<u64>,
-    /// Optional Mastercoin property ID (`0` = BTC).
+    /// Optional Mastercoin property ID (`0` = BTC). `None` means unspecified.
     pub asset_id: Option<u32>,
-    /// Optional lowercase hex RFQ quote identifier.
+    /// Optional opaque lowercase hex token. Not bound to a quote by this codec.
     pub rfq: Option<String>,
 }
 
@@ -256,9 +269,9 @@ pub fn parse_mastercoin_uri_for(
 ) -> Result<PaymentUri, Msc1UriError> {
     let uri = parse_mastercoin_uri(raw)?;
     if uri.unified.network != expected {
-        return Err(Msc1UriError::NetworkMismatch {
-            primary: expected,
-            fallback: uri.recipient,
+        return Err(Msc1UriError::ExpectedNetworkMismatch {
+            expected,
+            actual: uri.unified.network,
         });
     }
     Ok(uri)
@@ -310,17 +323,19 @@ pub fn encode_mastercoin_uri(uri: &PaymentUri) -> Result<String, Msc1UriError> {
 }
 
 fn validate_fallback(addr: &str, primary: UnifiedNetwork) -> Result<String, Msc1UriError> {
-    if addr == EXODUS_MAINNET || addr == EXODUS_TESTNET {
-        return Err(Msc1UriError::ExodusFallbackForbidden);
-    }
     if addr.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
         return Err(Msc1UriError::InvalidFallback(
             "fallback contains whitespace, control, or non-ASCII characters".into(),
         ));
     }
     let parsed = Address::parse(addr).map_err(|e| Msc1UriError::InvalidFallback(e.to_string()))?;
-    let family = classify_l1_family(addr, &parsed)?;
-    if !fallback_compatible(primary, family) {
+    if is_native_witness(&parsed) {
+        return Err(Msc1UriError::WitnessFallbackForbidden);
+    }
+    if is_exodus_hash160(&parsed) {
+        return Err(Msc1UriError::ExodusFallbackForbidden);
+    }
+    if !fallback_network_compatible(primary, parsed.network) {
         return Err(Msc1UriError::NetworkMismatch {
             primary,
             fallback: addr.to_string(),
@@ -329,40 +344,33 @@ fn validate_fallback(addr: &str, primary: UnifiedNetwork) -> Result<String, Msc1
     Ok(parsed.encode())
 }
 
-fn classify_l1_family(addr: &str, parsed: &Address) -> Result<L1Family, Msc1UriError> {
-    let lower = addr.to_ascii_lowercase();
-    if lower.starts_with("bc1") {
-        return Ok(L1Family::Mainnet);
-    }
-    if lower.starts_with("tb1") {
-        return Ok(L1Family::SignetOrTestnetBech32);
-    }
-    if lower.starts_with("bcrt1") {
-        return Ok(L1Family::RegtestBech32);
-    }
-    match addr.as_bytes().first().copied() {
-        Some(b'1') | Some(b'3') => Ok(L1Family::Mainnet),
-        Some(b'm') | Some(b'n') | Some(b'2') => {
-            // Base58 test-family prefixes are shared by Signet, Testnet, and Regtest.
-            let _ = parsed;
-            Ok(L1Family::TestFamilyBase58)
-        }
-        _ => Err(Msc1UriError::InvalidFallback(
-            "fallback address prefix is not a recognized L1 family".into(),
-        )),
+fn is_native_witness(parsed: &Address) -> bool {
+    matches!(
+        parsed.kind,
+        AddressKind::P2wpkh(_) | AddressKind::P2wsh(_) | AddressKind::P2tr(_)
+    )
+}
+
+fn address_hash160(parsed: &Address) -> Option<[u8; 20]> {
+    match parsed.kind {
+        AddressKind::P2pkh(h) | AddressKind::P2sh(h) | AddressKind::P2wpkh(h) => Some(h),
+        AddressKind::P2wsh(_) | AddressKind::P2tr(_) => None,
     }
 }
 
-fn fallback_compatible(primary: UnifiedNetwork, family: L1Family) -> bool {
-    match (primary, family) {
-        (UnifiedNetwork::Mainnet, L1Family::Mainnet) => true,
-        (UnifiedNetwork::Signet, L1Family::SignetOrTestnetBech32 | L1Family::TestFamilyBase58) => {
-            true
-        }
-        (UnifiedNetwork::Testnet, L1Family::SignetOrTestnetBech32 | L1Family::TestFamilyBase58) => {
-            true
-        }
-        (UnifiedNetwork::Regtest, L1Family::RegtestBech32 | L1Family::TestFamilyBase58) => true,
+fn is_exodus_hash160(parsed: &Address) -> bool {
+    match address_hash160(parsed) {
+        Some(h) => h == EXODUS_HASH160_MAINNET || h == EXODUS_HASH160_TESTNET,
+        None => false,
+    }
+}
+
+fn fallback_network_compatible(primary: UnifiedNetwork, l1: Network) -> bool {
+    match (primary, l1) {
+        (UnifiedNetwork::Mainnet, Network::Mainnet) => true,
+        (UnifiedNetwork::Signet | UnifiedNetwork::Testnet, Network::Testnet) => true,
+        // Address::parse currently reports Regtest Base58 (`m`/`n`/`2`) as Testnet.
+        (UnifiedNetwork::Regtest, Network::Testnet | Network::Regtest) => true,
         _ => false,
     }
 }
@@ -408,7 +416,7 @@ fn parse_strict_u64(s: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::address::{Address, Network};
+    use crate::address::{Address, AddressKind, Network};
     use crate::unified_addr::{encode_unified_address, UnifiedNetwork, UnifiedReceiver};
 
     const V0_MAINNET: &str = "msc1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9srhmfr6";
@@ -416,6 +424,8 @@ mod tests {
     const V0_TESTNET: &str = "tmsc1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9sgclhu0";
     const V0_REGTEST: &str = "rmsc1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9sjpr0e8";
     const V1_MAINNET: &str = "msc1qyqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9sqgszyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jctfw9ul680km";
+    const EXODUS_MAINNET: &str = "1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P";
+    const EXODUS_TESTNET: &str = "mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv";
 
     fn sample_pk() -> [u8; 33] {
         let mut pk = [0x02u8; 33];
@@ -435,6 +445,10 @@ mod tests {
         Address::p2wpkh_from_pubkey(&sample_pk(), network).encode()
     }
 
+    fn l1_p2tr(network: Network) -> String {
+        Address::p2tr_from_xonly(&[0x11u8; 32], network).encode()
+    }
+
     fn sample_rfq() -> &'static str {
         "00112233445566778899aabbccddeeff"
     }
@@ -445,6 +459,7 @@ mod tests {
         assert_eq!(parsed.recipient, V0_MAINNET);
         assert_eq!(parsed.network(), UnifiedNetwork::Mainnet);
         assert!(parsed.fallback.is_none());
+        assert!(parsed.asset_id.is_none());
         assert_eq!(
             encode_mastercoin_uri(&parsed).unwrap(),
             format!("mastercoin:{V0_MAINNET}")
@@ -467,7 +482,7 @@ mod tests {
     }
 
     #[test]
-    fn accepts_same_network_fallbacks_for_all_four_networks() {
+    fn accepts_same_network_p2pkh_p2sh_fallbacks_for_all_four_networks() {
         let cases = [
             (
                 V0_MAINNET,
@@ -476,13 +491,13 @@ mod tests {
             ),
             (
                 V0_MAINNET,
-                l1_p2wpkh(Network::Mainnet),
+                l1_p2sh(Network::Mainnet),
                 UnifiedNetwork::Mainnet,
             ),
             (V0_SIGNET, l1_p2sh(Network::Testnet), UnifiedNetwork::Signet),
             (
                 V0_SIGNET,
-                l1_p2wpkh(Network::Testnet),
+                l1_p2pkh(Network::Testnet),
                 UnifiedNetwork::Signet,
             ),
             (
@@ -492,12 +507,12 @@ mod tests {
             ),
             (
                 V0_REGTEST,
-                l1_p2wpkh(Network::Regtest),
+                l1_p2sh(Network::Testnet),
                 UnifiedNetwork::Regtest,
             ),
             (
                 V0_REGTEST,
-                l1_p2sh(Network::Testnet),
+                l1_p2pkh(Network::Testnet),
                 UnifiedNetwork::Regtest,
             ),
         ];
@@ -510,25 +525,57 @@ mod tests {
     }
 
     #[test]
+    fn rejects_native_witness_fallbacks_on_parse_and_encode() {
+        let mainnet_p2wpkh = l1_p2wpkh(Network::Mainnet);
+        let mainnet_p2tr = l1_p2tr(Network::Mainnet);
+        let test_p2wpkh = l1_p2wpkh(Network::Testnet);
+        let test_p2tr = l1_p2tr(Network::Testnet);
+        let regtest_p2wpkh = l1_p2wpkh(Network::Regtest);
+        let regtest_p2tr = l1_p2tr(Network::Regtest);
+
+        let rejected = [
+            format!("mastercoin:{V0_MAINNET}?fallback={mainnet_p2wpkh}&asset=1"),
+            format!("mastercoin:{V0_MAINNET}?fallback={mainnet_p2tr}&asset=1"),
+            format!("mastercoin:{V0_SIGNET}?fallback={test_p2wpkh}"),
+            format!("mastercoin:{V0_SIGNET}?fallback={test_p2tr}"),
+            format!("mastercoin:{V0_TESTNET}?fallback={test_p2wpkh}"),
+            format!("mastercoin:{V0_REGTEST}?fallback={regtest_p2wpkh}"),
+            format!("mastercoin:{V0_REGTEST}?fallback={regtest_p2tr}"),
+        ];
+        for raw in rejected {
+            assert_eq!(
+                parse_mastercoin_uri(&raw),
+                Err(Msc1UriError::WitnessFallbackForbidden),
+                "parse must reject witness fallback {raw}"
+            );
+        }
+
+        let mut uri = parse_mastercoin_uri(&format!("mastercoin:{V0_MAINNET}?asset=1")).unwrap();
+        uri.fallback = Some(mainnet_p2wpkh);
+        assert_eq!(
+            encode_mastercoin_uri(&uri),
+            Err(Msc1UriError::WitnessFallbackForbidden)
+        );
+        uri.fallback = Some(mainnet_p2tr);
+        assert_eq!(
+            encode_mastercoin_uri(&uri),
+            Err(Msc1UriError::WitnessFallbackForbidden)
+        );
+    }
+
+    #[test]
     fn rejects_cross_network_fallback_mismatches() {
         let signet_p2sh = l1_p2sh(Network::Testnet);
         assert!(signet_p2sh.starts_with('2'));
         let mainnet_p2pkh = l1_p2pkh(Network::Mainnet);
-        let mainnet_p2wpkh = l1_p2wpkh(Network::Mainnet);
-        let test_p2wpkh = l1_p2wpkh(Network::Testnet);
-        let regtest_p2wpkh = l1_p2wpkh(Network::Regtest);
+        let mainnet_p2sh = l1_p2sh(Network::Mainnet);
 
         let mismatches = [
             format!("mastercoin:{V0_MAINNET}?fallback={signet_p2sh}"),
-            format!("mastercoin:{V0_MAINNET}?fallback={test_p2wpkh}"),
-            format!("mastercoin:{V0_MAINNET}?fallback={regtest_p2wpkh}"),
             format!("mastercoin:{V0_SIGNET}?fallback={mainnet_p2pkh}"),
-            format!("mastercoin:{V0_SIGNET}?fallback={mainnet_p2wpkh}"),
-            format!("mastercoin:{V0_SIGNET}?fallback={regtest_p2wpkh}"),
+            format!("mastercoin:{V0_SIGNET}?fallback={mainnet_p2sh}"),
             format!("mastercoin:{V0_TESTNET}?fallback={mainnet_p2pkh}"),
-            format!("mastercoin:{V0_TESTNET}?fallback={regtest_p2wpkh}"),
-            format!("mastercoin:{V0_REGTEST}?fallback={mainnet_p2wpkh}"),
-            format!("mastercoin:{V0_REGTEST}?fallback={test_p2wpkh}"),
+            format!("mastercoin:{V0_REGTEST}?fallback={mainnet_p2sh}"),
         ];
         for raw in mismatches {
             assert!(
@@ -591,7 +638,6 @@ mod tests {
             V0_MAINNET.to_ascii_uppercase().replacen('M', "m", 1)
         ))
         .is_err());
-        // Non-ASCII / control injection
         assert_eq!(
             parse_mastercoin_uri(&format!(
                 "mastercoin:{V0_MAINNET}?fallback={fallback}\u{00}"
@@ -609,7 +655,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_exodus_legacy_prefixes_and_wrong_network_parse_for() {
+    fn rejects_exodus_hash160_under_p2pkh_and_p2sh() {
         assert_eq!(
             parse_mastercoin_uri(&format!(
                 "mastercoin:{V0_MAINNET}?fallback={EXODUS_MAINNET}"
@@ -620,6 +666,43 @@ mod tests {
             parse_mastercoin_uri(&format!("mastercoin:{V0_SIGNET}?fallback={EXODUS_TESTNET}")),
             Err(Msc1UriError::ExodusFallbackForbidden)
         );
+
+        let exodus_p2sh_main = Address {
+            network: Network::Mainnet,
+            kind: AddressKind::P2sh(EXODUS_HASH160_MAINNET),
+        }
+        .encode();
+        assert!(exodus_p2sh_main.starts_with('3'));
+        assert_eq!(
+            parse_mastercoin_uri(&format!(
+                "mastercoin:{V0_MAINNET}?fallback={exodus_p2sh_main}"
+            )),
+            Err(Msc1UriError::ExodusFallbackForbidden)
+        );
+
+        let exodus_p2sh_test = Address {
+            network: Network::Testnet,
+            kind: AddressKind::P2sh(EXODUS_HASH160_TESTNET),
+        }
+        .encode();
+        assert!(exodus_p2sh_test.starts_with('2'));
+        assert_eq!(
+            parse_mastercoin_uri(&format!(
+                "mastercoin:{V0_SIGNET}?fallback={exodus_p2sh_test}"
+            )),
+            Err(Msc1UriError::ExodusFallbackForbidden)
+        );
+
+        let mut uri = parse_mastercoin_uri(&format!("mastercoin:{V0_MAINNET}")).unwrap();
+        uri.fallback = Some(exodus_p2sh_main);
+        assert_eq!(
+            encode_mastercoin_uri(&uri),
+            Err(Msc1UriError::ExodusFallbackForbidden)
+        );
+    }
+
+    #[test]
+    fn rejects_legacy_prefixes_and_wrong_network_parse_for() {
         assert!(parse_mastercoin_uri(
             "mastercoin:mscp1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9s4tsk07"
         )
@@ -629,10 +712,13 @@ mod tests {
                 .is_err()
         );
 
-        assert!(matches!(
+        assert_eq!(
             parse_mastercoin_uri_for(&format!("mastercoin:{V0_SIGNET}"), UnifiedNetwork::Mainnet),
-            Err(Msc1UriError::NetworkMismatch { .. })
-        ));
+            Err(Msc1UriError::ExpectedNetworkMismatch {
+                expected: UnifiedNetwork::Mainnet,
+                actual: UnifiedNetwork::Signet,
+            })
+        );
     }
 
     #[test]
@@ -645,7 +731,6 @@ mod tests {
         bad.recipient = V0_SIGNET.to_string();
         assert!(encode_mastercoin_uri(&bad).is_err());
 
-        // Uppercase unified address still decodes, but encoder emits lowercase canonical form.
         let upper =
             parse_mastercoin_uri(&format!("mastercoin:{}", V0_MAINNET.to_ascii_uppercase()))
                 .expect("uppercase QR parity");
@@ -671,6 +756,39 @@ mod tests {
                 sample_rfq()
             )
         );
+    }
+
+    #[test]
+    fn amount_bounds_and_uri_length_cap() {
+        let min = parse_mastercoin_uri(&format!("mastercoin:{V0_MAINNET}?amount=1")).unwrap();
+        assert_eq!(min.amount_atomic, Some(1));
+        let max =
+            parse_mastercoin_uri(&format!("mastercoin:{V0_MAINNET}?amount={}", i64::MAX)).unwrap();
+        assert_eq!(max.amount_atomic, Some(i64::MAX as u64));
+        assert!(parse_mastercoin_uri(&format!(
+            "mastercoin:{V0_MAINNET}?amount={}",
+            (i64::MAX as u64) + 1
+        ))
+        .is_err());
+
+        let mut over = parse_mastercoin_uri(&format!("mastercoin:{V0_MAINNET}")).unwrap();
+        over.amount_atomic = Some(0);
+        assert!(encode_mastercoin_uri(&over).is_err());
+        over.amount_atomic = Some((i64::MAX as u64) + 1);
+        assert!(encode_mastercoin_uri(&over).is_err());
+
+        let too_long = format!(
+            "mastercoin:{V0_MAINNET}{}",
+            "a".repeat(MAX_MSC1_PAYMENT_URI_LEN)
+        );
+        assert!(too_long.len() > MAX_MSC1_PAYMENT_URI_LEN);
+        assert_eq!(parse_mastercoin_uri(&too_long), Err(Msc1UriError::TooLong));
+
+        let at_cap = "x".repeat(MAX_MSC1_PAYMENT_URI_LEN);
+        assert_eq!(at_cap.len(), MAX_MSC1_PAYMENT_URI_LEN);
+        assert_ne!(parse_mastercoin_uri(&at_cap), Err(Msc1UriError::TooLong));
+        let over_cap = "x".repeat(MAX_MSC1_PAYMENT_URI_LEN + 1);
+        assert_eq!(parse_mastercoin_uri(&over_cap), Err(Msc1UriError::TooLong));
     }
 
     #[test]
@@ -701,10 +819,15 @@ mod tests {
             Msc1UriError::ForbiddenAuthorityOrFragment,
             Msc1UriError::InvalidRecipient("x".into()),
             Msc1UriError::InvalidFallback("x".into()),
+            Msc1UriError::WitnessFallbackForbidden,
             Msc1UriError::ExodusFallbackForbidden,
             Msc1UriError::NetworkMismatch {
                 primary: UnifiedNetwork::Mainnet,
                 fallback: "2xxx".into(),
+            },
+            Msc1UriError::ExpectedNetworkMismatch {
+                expected: UnifiedNetwork::Mainnet,
+                actual: UnifiedNetwork::Signet,
             },
             Msc1UriError::DuplicateParameter("amount".into()),
             Msc1UriError::UnknownParameter("memo".into()),
