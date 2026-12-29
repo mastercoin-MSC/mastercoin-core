@@ -241,13 +241,11 @@ function looksLikeSecret(raw) {
   if (trimmed.startsWith("{") || trimmed.startsWith("[")) return true;
   if (/mcw[_-]?base64|mcw1|"mnemonic"\s*:|"passphrase"\s*:/i.test(trimmed)) return true;
   if (/^6P[1-9A-HJ-NP-Za-km-z]{56}$/.test(trimmed)) return true;
-  const hexCompact = trimmed.replace(/^0x/i, "").replace(/[\s:_-]+/g, "");
+  const compact = trimmed.replace(/[^A-Za-z0-9]+/g, "");
+  const hexCompact = compact.replace(/^0x/i, "");
   if (/^[0-9a-fA-F]{64}$/.test(hexCompact)) return true;
-  const words = trimmed
-    .split(/[\s,;|/]+/)
-    .map((part) => part.replace(/^\d+[\.\)\:\-]*/, "").replace(/^[^A-Za-z]+|[^A-Za-z]+$/g, ""))
-    .filter(Boolean);
-  if (words.length >= 12 && words.every((w) => /^[A-Za-z]+$/.test(w))) return true;
+  const words = trimmed.split(/[^A-Za-z0-9]+/).filter((part) => /^[A-Za-z]+$/.test(part));
+  if (words.length >= 12) return true;
   if (/^[5KL][1-9A-HJ-NP-Za-km-z]{50,51}$/.test(trimmed) && base58CheckPayload(trimmed)) return true;
   return false;
 }

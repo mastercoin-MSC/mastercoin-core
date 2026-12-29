@@ -97,6 +97,28 @@ test("secrets, recovery material, and private addresses are refused before any r
   assert.equal(bip38.reason, "secret");
   assert.equal(bip38.clear, true);
 
+  const hyphenPhrase = inspectLookupInput(
+    "abandon-abandon-abandon-abandon-abandon-abandon-abandon-abandon-abandon-abandon-abandon-about"
+  );
+  assert.equal(hyphenPhrase.reason, "secret");
+  assert.equal(hyphenPhrase.clear, true);
+
+  const underscorePhrase = inspectLookupInput(
+    "abandon_abandon_abandon_abandon_abandon_abandon_abandon_abandon_abandon_abandon_abandon_about"
+  );
+  assert.equal(underscorePhrase.reason, "secret");
+  assert.equal(underscorePhrase.clear, true);
+
+  const dottedHex = inspectLookupInput(("11.".repeat(32)).slice(0, -1));
+  assert.equal(dottedHex.reason, "secret");
+  assert.equal(dottedHex.clear, true);
+
+  const mixed = inspectLookupInput(
+    "abandon-abandon_abandon.abandon,abandon;abandon/abandon|abandon abandon:abandon+abandon=about"
+  );
+  assert.equal(mixed.reason, "secret");
+  assert.equal(mixed.clear, true);
+
   const priv = inspectLookupInput("msc1qqqqexample");
   assert.equal(priv.reason, "private");
   assert.match(priv.message, /no public balance/i);
@@ -337,6 +359,11 @@ test("lookup page is isolated from the key-handling wallet page", () => {
   assert.ok(sw.includes("reqUrl.origin !== self.location.origin"));
   assert.ok(buildSh.includes("lookup.html"));
   assert.ok(buildSh.includes("lookup.js"));
+  assert.ok(buildSh.includes("404.html"), "build.sh must copy 404.html");
+  const notFound = fs.readFileSync(path.join(webDir, "404.html"), "utf8");
+  assert.ok(notFound.includes("connect-src 'self'"), "404.html must carry the wallet CSP");
+  assert.ok(!notFound.includes("api.omniexplorer.info"));
+  assert.ok(!/<script/i.test(notFound), "404.html must stay static");
   assert.ok(headers.includes("/lookup.html"));
   assert.ok(headers.includes("https://api.omniexplorer.info"));
 });

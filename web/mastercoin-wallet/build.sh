@@ -10,7 +10,7 @@ cargo build --release --locked --target wasm32-unknown-unknown -p mastercoin-was
 
 rm -rf "$DIST"
 mkdir -p "$DIST"
-cp "$WEB/index.html" "$WEB/lookup.html" "$WEB/styles.css" "$WEB/app.js" "$WEB/lookup.js" "$WEB/manifest.webmanifest" "$WEB/sw.js" "$WEB/_headers" "$WEB/favicon.svg" "$DIST/"
+cp "$WEB/index.html" "$WEB/lookup.html" "$WEB/404.html" "$WEB/styles.css" "$WEB/app.js" "$WEB/lookup.js" "$WEB/manifest.webmanifest" "$WEB/sw.js" "$WEB/_headers" "$WEB/favicon.svg" "$DIST/"
 cp "$ROOT/rust/target/wasm32-unknown-unknown/release/mastercoin_wasm.wasm" "$DIST/mastercoin_wasm.wasm"
 : > "$DIST/.nojekyll"
 
@@ -73,7 +73,17 @@ lookup_html = lookup_html.replace(
 )
 lookup_html_path.write_text(lookup_html, encoding="utf-8")
 
-build_fp = hashlib.sha256(wasm_bytes + styles_bytes + app_bytes + lookup_bytes + html.encode("utf-8") + lookup_html.encode("utf-8") + favicon_bytes).hexdigest()[:12]
+not_found_path = dist / "404.html"
+not_found = not_found_path.read_text(encoding="utf-8")
+assert '<link rel="stylesheet" href="./styles.css" />' in not_found, "404.html missing styles.css link"
+not_found = not_found.replace(
+    '<link rel="stylesheet" href="./styles.css" />',
+    f'<link rel="stylesheet" href="./styles.css" integrity="{styles_sri}" crossorigin="anonymous" />',
+    1,
+)
+not_found_path.write_text(not_found, encoding="utf-8")
+
+build_fp = hashlib.sha256(wasm_bytes + styles_bytes + app_bytes + lookup_bytes + html.encode("utf-8") + lookup_html.encode("utf-8") + not_found.encode("utf-8") + favicon_bytes).hexdigest()[:12]
 sw_path = dist / "sw.js"
 sw = sw_path.read_text(encoding="utf-8")
 # Match whatever CACHE name the source sw.js declares (v3 today) so a
@@ -92,9 +102,9 @@ PY
 (
   cd "$DIST"
   if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum mastercoin_wasm.wasm app.js lookup.js index.html lookup.html styles.css sw.js manifest.webmanifest favicon.svg > SHA256SUMS.txt
+    sha256sum mastercoin_wasm.wasm app.js lookup.js index.html lookup.html 404.html styles.css sw.js manifest.webmanifest favicon.svg > SHA256SUMS.txt
   else
-    shasum -a 256 mastercoin_wasm.wasm app.js lookup.js index.html lookup.html styles.css sw.js manifest.webmanifest favicon.svg > SHA256SUMS.txt
+    shasum -a 256 mastercoin_wasm.wasm app.js lookup.js index.html lookup.html 404.html styles.css sw.js manifest.webmanifest favicon.svg > SHA256SUMS.txt
   fi
 )
 

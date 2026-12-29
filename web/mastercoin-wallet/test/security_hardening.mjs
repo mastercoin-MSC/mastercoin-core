@@ -35,6 +35,11 @@ for (const required of [
 }
 const buildSh = fs.readFileSync(path.join(webDir, "build.sh"), "utf8");
 assert.ok(buildSh.includes("_headers"), "build.sh must copy _headers into dist/");
+assert.ok(buildSh.includes("404.html"), "build.sh must copy 404.html into dist/");
+const notFound = fs.readFileSync(path.join(webDir, "404.html"), "utf8");
+assert.ok(notFound.includes('http-equiv="Content-Security-Policy"'));
+assert.ok(notFound.includes("connect-src 'self'"), "404.html CSP must keep connect-src 'self'");
+assert.ok(!notFound.includes("api.omniexplorer.info"), "404.html must not allow OmniExplorer");
 
 // 2. PWA index.html CSP, referrer, and secret input hygiene
 const html = fs.readFileSync(path.join(webDir, "index.html"), "utf8");
