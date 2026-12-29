@@ -2,11 +2,11 @@
 
 use mastercoin_rail_router::hash::hex_encode;
 use mastercoin_rail_router::{
-    descriptor_receive_address, required_bond, select_best_quote, AssetId, InboundEvent,
-    IntentDirection, MultiRailKeyDeriver, OutboundRequest, PolicyEngine, PolicyRule,
-    ProfileRailEntry, QuoteBook, QuoteRequest, Rail, RailAddress, ReceivePolicy,
-    ReferenceKeyDeriver, RoutingDecision, SettlementBook, SettlementIntent, SettlementMode,
-    SettlementOpen, SettlementState, SolverQuote, UniversalPaymentProfile,
+    required_bond, select_best_quote, AssetId, InboundEvent, IntentDirection, MultiRailKeyDeriver,
+    OutboundRequest, PolicyEngine, PolicyRule, ProfileRailEntry, QuoteBook, QuoteRequest, Rail,
+    RailAddress, ReceivePolicy, ReferenceKeyDeriver, RoutingDecision, SettlementBook,
+    SettlementIntent, SettlementMode, SettlementOpen, SettlementState, SolverQuote,
+    UniversalPaymentProfile,
 };
 
 fn seed() -> [u8; 32] {
@@ -37,32 +37,42 @@ fn rule(rail: Rail, receive: ReceivePolicy) -> PolicyRule {
     }
 }
 
-fn xmr_subaddr(d: &ReferenceKeyDeriver) -> RailAddress {
-    let m = d
-        .derive_rail_material(&Rail::Monero, 1)
-        .expect("xmr derive");
-    descriptor_receive_address(&m).expect("xmr addr")
+fn xmr_subaddr(_d: &ReferenceKeyDeriver) -> RailAddress {
+    RailAddress::parse(
+        Rail::Monero,
+        mastercoin_rail_router::addr::encode_monero_address(0x2a, &[0x11; 32], &[0x22; 32]),
+        true,
+    )
+    .expect("xmr addr")
 }
 
-fn msc1_addr(d: &ReferenceKeyDeriver) -> RailAddress {
-    let m = d
-        .derive_rail_material(&Rail::MastercoinShielded, 0)
-        .expect("msc derive");
-    descriptor_receive_address(&m).expect("msc addr")
+fn msc1_addr(_d: &ReferenceKeyDeriver) -> RailAddress {
+    let mut pk = [0u8; 32];
+    pk[0] = 1;
+    let value = mastercoin_wire::unified_addr::encode_unified_address(
+        mastercoin_wire::unified_addr::UnifiedNetwork::Mainnet,
+        &mastercoin_wire::unified_addr::UnifiedReceiver::ShieldedStarkV0 { pk_hash: pk },
+    )
+    .expect("msc1");
+    RailAddress::parse(Rail::MastercoinShielded, value, true).expect("msc addr")
 }
 
-fn btc_addr(d: &ReferenceKeyDeriver) -> RailAddress {
-    let m = d
-        .derive_rail_material(&Rail::BitcoinL1, 0)
-        .expect("btc derive");
-    descriptor_receive_address(&m).expect("btc addr")
+fn btc_addr(_d: &ReferenceKeyDeriver) -> RailAddress {
+    RailAddress::parse(
+        Rail::BitcoinL1,
+        "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+        true,
+    )
+    .expect("btc addr")
 }
 
-fn eth_addr(d: &ReferenceKeyDeriver) -> RailAddress {
-    let m = d
-        .derive_rail_material(&Rail::EthereumErc20, 0)
-        .expect("eth derive");
-    descriptor_receive_address(&m).expect("eth addr")
+fn eth_addr(_d: &ReferenceKeyDeriver) -> RailAddress {
+    RailAddress::parse(
+        Rail::EthereumErc20,
+        "0x1111111111111111111111111111111111111111",
+        true,
+    )
+    .expect("eth addr")
 }
 
 fn make_request(
@@ -566,6 +576,8 @@ fn adversarial_expired_underbond_replay_overflow_addresses_proof_state_unlinkabi
     slash.mark_default(1_010 + 60).unwrap();
     assert_eq!(slash.slash_solver().unwrap(), bond);
     assert!(slash.slash_solver().is_err());
+    slash.refund().unwrap();
+    assert_eq!(slash.state, SettlementState::Refunded);
 
     // Cross-rail subaddress unlinkability.
     let xmr0 = d.derive_rail_material(&Rail::Monero, 0).unwrap();
@@ -598,4 +610,92 @@ fn adversarial_expired_underbond_replay_overflow_addresses_proof_state_unlinkabi
     let card = profile.to_contact_card();
     assert!(card.starts_with("mscprofile1"));
     assert!(!profile.to_canonical_json().contains("42424242"));
+}
+
+#[test]
+fn qa_blockers_placeholder_refund_single_use_allowlist_checksums() {
+    let d = deriver();
+    let material = d.derive_rail_material(&Rail::EthereumErc20, 0).unwrap();
+    assert!(mastercoin_rail_router::descriptor_receive_address(&material).is_err());
+    let dbg = format!("{material:?}");
+    assert!(dbg.contains("[redacted]"));
+
+    let req = make_request(
+        Rail::Aleo,
+        "USDCx",
+        Rail::Monero,
+        "XMR",
+        1_000,
+        xmr_subaddr(&d),
+        vec![SettlementMode::BondedSolverRfq],
+    );
+    let bond = required_bond(1_000).unwrap();
+    let live = make_quote(&req, "s", 1_100, SettlementMode::BondedSolverRfq, 21, bond);
+    let intent_a = settle(
+        IntentDirection::Inbound,
+        live.clone(),
+        req.source_asset.clone(),
+        req.target_asset.clone(),
+        req.destination.clone(),
+        b"p",
+    );
+    let mut intent_b = intent_a.clone();
+    intent_b.destination = RailAddress::parse(
+        Rail::Monero,
+        mastercoin_rail_router::addr::encode_monero_address(0x2a, &[0x33; 32], &[0x44; 32]),
+        true,
+    )
+    .unwrap();
+    intent_b.intent_id = [0x55u8; 32];
+    let mut book = SettlementBook::new();
+    book.insert(intent_a.clone()).unwrap();
+    assert!(book.insert(intent_b).is_err());
+
+    let mut early = intent_a;
+    assert!(early.lock_input(999).is_err());
+
+    let req_btc = make_request(
+        Rail::Monero,
+        "XMR",
+        Rail::BitcoinL1,
+        "BTC",
+        50_000,
+        btc_addr(&d),
+        vec![SettlementMode::DirectAtomic],
+    );
+    let q = make_quote(
+        &req_btc,
+        "adaptor",
+        2_000,
+        SettlementMode::DirectAtomic,
+        22,
+        0,
+    );
+    let mut atomic = settle(
+        IntentDirection::Outbound,
+        q,
+        req_btc.source_asset.clone(),
+        req_btc.target_asset.clone(),
+        req_btc.destination.clone(),
+        b"atomic",
+    );
+    atomic.lock_input(1_010).unwrap();
+    atomic.mark_default(1_070).unwrap();
+    atomic.refund().unwrap();
+    assert_eq!(atomic.state, SettlementState::Refunded);
+
+    assert!(AssetId::new(Rail::EthereumErc20, "wUSDC", true).is_err());
+    assert!(RailAddress::parse(
+        Rail::BitcoinLightning,
+        format!("lnbc{}", "!".repeat(40)),
+        true
+    )
+    .is_err());
+    assert!(RailAddress::parse(Rail::Monero, format!("8{}", "A".repeat(105)), true).is_err());
+    assert!(RailAddress::parse(
+        Rail::MastercoinShielded,
+        format!("msc1{}", "q".repeat(58)),
+        true
+    )
+    .is_err());
 }

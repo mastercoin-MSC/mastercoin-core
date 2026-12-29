@@ -141,7 +141,7 @@ impl SolverQuote {
                 reason: "quote TTL exceeds policy max_quote_ttl_secs".to_string(),
             });
         }
-        if !req.allowed_modes.iter().any(|m| *m == self.settlement_mode) {
+        if !req.allowed_modes.contains(&self.settlement_mode) {
             return Err(RouterError::SettlementModeNotAllowed);
         }
         if self.settlement_mode == SettlementMode::BondedSolverRfq {
@@ -276,7 +276,12 @@ mod tests {
     use crate::rail::Rail;
 
     fn dest() -> RailAddress {
-        RailAddress::parse(Rail::Monero, format!("8{}", "A".repeat(94)), true).unwrap()
+        RailAddress::parse(
+            Rail::Monero,
+            crate::addr::encode_monero_address(0x2a, &[0x11; 32], &[0x22; 32]),
+            true,
+        )
+        .unwrap()
     }
 
     fn request() -> QuoteRequest {

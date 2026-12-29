@@ -113,8 +113,25 @@ impl AssetId {
                 symbol: self.symbol.clone(),
             });
         }
+        if trustless_only && !rail_allows_symbol(&self.rail, &self.symbol) {
+            return Err(RouterError::InvalidAsset {
+                reason: format!(
+                    "symbol {} is not on the trustless allowlist for {}",
+                    self.symbol,
+                    self.rail.as_str()
+                ),
+            });
+        }
         Ok(())
     }
+}
+
+fn normalize_symbol(symbol: &str) -> String {
+    symbol
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
 }
 
 /// Returns true when `symbol` names a custodial wrapped IOU.
@@ -123,21 +140,42 @@ pub fn is_custodial_wrapped_symbol(symbol: &str) -> bool {
     if upper.contains("WRAPPED") || upper.contains("CUSTODIAL") {
         return true;
     }
-    matches!(
-        upper.as_str(),
-        "WXMR"
-            | "W-XMR"
-            | "WBTC"
-            | "W-BTC"
-            | "WETH"
-            | "W-ETH"
-            | "RENBTC"
-            | "HBTC"
-            | "TBTC"
-            | "RENZEC"
-            | "WBNB"
-            | "WSOL"
-    )
+    let norm = normalize_symbol(symbol);
+    if matches!(norm.as_str(), "RENBTC" | "HBTC" | "TBTC" | "RENZEC") {
+        return true;
+    }
+    if let Some(rest) = norm.strip_prefix('W') {
+        return matches!(
+            rest,
+            "XMR"
+                | "BTC"
+                | "ETH"
+                | "BNB"
+                | "SOL"
+                | "USDC"
+                | "USDT"
+                | "USDCX"
+                | "DAI"
+                | "MSC"
+                | "ALEO"
+                | "ZEC"
+        );
+    }
+    false
+}
+
+fn rail_allows_symbol(rail: &Rail, symbol: &str) -> bool {
+    let norm = normalize_symbol(symbol);
+    match rail {
+        // Property tickers are open; reject only wrapped IOUs (handled above).
+        Rail::MastercoinShielded => !norm.is_empty(),
+        Rail::BitcoinL1 | Rail::BitcoinLightning => norm == "BTC",
+        Rail::Monero => norm == "XMR",
+        Rail::EthereumErc20 => matches!(norm.as_str(), "ETH" | "USDT" | "USDC" | "DAI"),
+        Rail::Aleo => matches!(norm.as_str(), "ALEO" | "USDCX" | "USDC"),
+        Rail::Solana => matches!(norm.as_str(), "SOL" | "USDC" | "USDT"),
+        Rail::Custom(_) => !is_custodial_wrapped_symbol(symbol),
+    }
 }
 
 /// Validated rail address or invoice.
@@ -188,13 +226,13 @@ impl RailAddress {
             }
         }
         match &self.rail {
-            Rail::MastercoinShielded => validate_msc1(&self.value),
-            Rail::BitcoinL1 => validate_btc(&self.value),
-            Rail::BitcoinLightning => validate_lightning(&self.value),
-            Rail::Monero => validate_xmr(&self.value),
+            Rail::MastercoinShielded => crate::addr::validate_msc1(&self.value),
+            Rail::BitcoinL1 => crate::addr::validate_btc(&self.value),
+            Rail::BitcoinLightning => crate::addr::validate_lightning(&self.value),
+            Rail::Monero => crate::addr::validate_xmr(&self.value),
             Rail::EthereumErc20 => validate_eth(&self.value),
-            Rail::Aleo => validate_aleo(&self.value),
-            Rail::Solana => validate_solana(&self.value),
+            Rail::Aleo => crate::addr::validate_aleo(&self.value),
+            Rail::Solana => crate::addr::validate_solana(&self.value),
             Rail::Custom(id) => {
                 if *id == 0 {
                     return Err(invalid(&self.rail, "custom rail id must be >= 1"));
@@ -215,108 +253,6 @@ fn invalid(rail: &Rail, reason: &str) -> RouterError {
     }
 }
 
-fn is_bech32_charset(s: &str) -> bool {
-    s.bytes().all(|b| {
-        matches!(
-            b,
-            b'0'..=b'9'
-                | b'a'
-                | b'c'..=b'h'
-                | b'j'
-                | b'k'
-                | b'm'
-                | b'n'
-                | b'p'..=b'z'
-        )
-    })
-}
-
-fn validate_msc1(value: &str) -> Result<(), RouterError> {
-    let rail = Rail::MastercoinShielded;
-    let lower = value.to_ascii_lowercase();
-    if value != lower {
-        return Err(invalid(&rail, "msc1 addresses must be lowercase"));
-    }
-    let rest = if let Some(r) = lower.strip_prefix("msc1") {
-        r
-    } else if let Some(r) = lower.strip_prefix("smsc1") {
-        r
-    } else if let Some(r) = lower.strip_prefix("tmsc1") {
-        r
-    } else if let Some(r) = lower.strip_prefix("rmsc1") {
-        r
-    } else {
-        return Err(invalid(&rail, "expected msc1/smsc1/tmsc1/rmsc1 prefix"));
-    };
-    if rest.len() < 50 || rest.len() > 120 {
-        return Err(invalid(&rail, "msc1 payload length out of range"));
-    }
-    if !is_bech32_charset(rest) {
-        return Err(invalid(&rail, "msc1 payload is not Bech32 charset"));
-    }
-    Ok(())
-}
-
-fn validate_btc(value: &str) -> Result<(), RouterError> {
-    let rail = Rail::BitcoinL1;
-    if let Some(rest) = value.strip_prefix("bc1") {
-        if rest.len() < 8 || rest.len() > 87 {
-            return Err(invalid(&rail, "bc1 payload length out of range"));
-        }
-        if !is_bech32_charset(&rest.to_ascii_lowercase()) {
-            return Err(invalid(&rail, "bc1 payload is not Bech32 charset"));
-        }
-        return Ok(());
-    }
-    if value.starts_with('1') || value.starts_with('3') {
-        if value.len() < 26 || value.len() > 35 {
-            return Err(invalid(&rail, "Base58 BTC address length out of range"));
-        }
-        if !is_base58(value) {
-            return Err(invalid(&rail, "BTC address is not Base58"));
-        }
-        return Ok(());
-    }
-    Err(invalid(&rail, "expected bc1, 1, or 3 prefix"))
-}
-
-fn validate_lightning(value: &str) -> Result<(), RouterError> {
-    let rail = Rail::BitcoinLightning;
-    let lower = value.to_ascii_lowercase();
-    if lower.starts_with("lnbc") || lower.starts_with("lntb") || lower.starts_with("lnbcrt") {
-        if lower.len() < 20 {
-            return Err(invalid(&rail, "BOLT11 invoice too short"));
-        }
-        return Ok(());
-    }
-    if lower.starts_with("lnurl") {
-        return Ok(());
-    }
-    Err(invalid(
-        &rail,
-        "expected BOLT11 (lnbc/lntb/lnbcrt) or lnurl",
-    ))
-}
-
-fn validate_xmr(value: &str) -> Result<(), RouterError> {
-    let rail = Rail::Monero;
-    let prefix = value.as_bytes().first().copied().unwrap_or(0);
-    if prefix != b'4' && prefix != b'8' {
-        return Err(invalid(
-            &rail,
-            "expected Monero 4 (standard) or 8 (subaddress)",
-        ));
-    }
-    let expected = if value.len() == 106 { 106 } else { 95 };
-    if value.len() != expected {
-        return Err(invalid(&rail, "Monero address length must be 95 or 106"));
-    }
-    if !is_base58(value) {
-        return Err(invalid(&rail, "Monero address is not Base58"));
-    }
-    Ok(())
-}
-
 fn validate_eth(value: &str) -> Result<(), RouterError> {
     let rail = Rail::EthereumErc20;
     let hex = value
@@ -330,40 +266,6 @@ fn validate_eth(value: &str) -> Result<(), RouterError> {
         return Err(invalid(&rail, "ETH address is not hex"));
     }
     Ok(())
-}
-
-fn validate_aleo(value: &str) -> Result<(), RouterError> {
-    let rail = Rail::Aleo;
-    let rest = value
-        .strip_prefix("aleo1")
-        .ok_or_else(|| invalid(&rail, "expected aleo1 prefix"))?;
-    if rest.len() < 50 || rest.len() > 80 {
-        return Err(invalid(&rail, "aleo1 payload length out of range"));
-    }
-    if !is_bech32_charset(rest) {
-        return Err(invalid(&rail, "aleo1 payload is not Bech32 charset"));
-    }
-    Ok(())
-}
-
-fn validate_solana(value: &str) -> Result<(), RouterError> {
-    let rail = Rail::Solana;
-    if value.len() < 32 || value.len() > 44 {
-        return Err(invalid(&rail, "Solana address length must be 32..=44"));
-    }
-    if !is_base58(value) {
-        return Err(invalid(&rail, "Solana address is not Base58"));
-    }
-    Ok(())
-}
-
-fn is_base58(s: &str) -> bool {
-    s.bytes().all(|b| {
-        matches!(
-            b,
-            b'1'..=b'9' | b'A'..=b'H' | b'J'..=b'N' | b'P'..=b'Z' | b'a'..=b'k' | b'm'..=b'z'
-        )
-    })
 }
 
 /// Required slashable bond: `ceil(notional * 125 / 100)` with overflow checks.
@@ -408,24 +310,32 @@ mod tests {
     use super::*;
 
     fn msc1_fixture() -> String {
-        format!("msc1{}", "q".repeat(58))
+        let mut pk = [0u8; 32];
+        pk[0] = 1;
+        mastercoin_wire::unified_addr::encode_unified_address(
+            mastercoin_wire::unified_addr::UnifiedNetwork::Mainnet,
+            &mastercoin_wire::unified_addr::UnifiedReceiver::ShieldedStarkV0 { pk_hash: pk },
+        )
+        .unwrap()
     }
 
-    fn xmr_fixture(prefix: char) -> String {
-        format!("{prefix}{}", "A".repeat(94))
+    fn xmr_fixture(prefix: u8) -> String {
+        crate::addr::encode_monero_address(prefix, &[0x11; 32], &[0x22; 32])
     }
 
     #[test]
     fn accepts_canonical_prefixes() {
         RailAddress::parse(Rail::MastercoinShielded, msc1_fixture(), true).unwrap();
-        RailAddress::parse(
-            Rail::MastercoinShielded,
-            format!("smsc1{}", "q".repeat(58)),
-            true,
+        let mut pk = [0u8; 32];
+        pk[0] = 1;
+        let signet = mastercoin_wire::unified_addr::encode_unified_address(
+            mastercoin_wire::unified_addr::UnifiedNetwork::Signet,
+            &mastercoin_wire::unified_addr::UnifiedReceiver::ShieldedStarkV0 { pk_hash: pk },
         )
         .unwrap();
-        RailAddress::parse(Rail::Monero, xmr_fixture('4'), true).unwrap();
-        RailAddress::parse(Rail::Monero, xmr_fixture('8'), true).unwrap();
+        RailAddress::parse(Rail::MastercoinShielded, signet, true).unwrap();
+        RailAddress::parse(Rail::Monero, xmr_fixture(0x12), true).unwrap();
+        RailAddress::parse(Rail::Monero, xmr_fixture(0x2a), true).unwrap();
         RailAddress::parse(
             Rail::BitcoinL1,
             "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
@@ -439,17 +349,49 @@ mod tests {
             true,
         )
         .unwrap();
-        RailAddress::parse(Rail::Aleo, format!("aleo1{}", "q".repeat(58)), true).unwrap();
+        let aleo = crate::addr::encode_bech32m("aleo", &[0x11; 32]);
+        RailAddress::parse(Rail::Aleo, aleo, true).unwrap();
     }
 
     #[test]
     fn rejects_malformed_and_wrapped() {
         assert!(RailAddress::parse(Rail::MastercoinShielded, "mscp1qqqq", true).is_err());
-        assert!(RailAddress::parse(Rail::Monero, xmr_fixture('5'), true).is_err());
+        assert!(RailAddress::parse(
+            Rail::MastercoinShielded,
+            format!("msc1{}", "q".repeat(58)),
+            true
+        )
+        .is_err());
+        assert!(RailAddress::parse(Rail::Monero, format!("5{}", "A".repeat(94)), true).is_err());
+        assert!(RailAddress::parse(Rail::Monero, format!("8{}", "A".repeat(94)), true).is_err());
         assert!(RailAddress::parse(Rail::EthereumErc20, "0x1234", true).is_err());
         assert!(AssetId::new(Rail::Monero, "wXMR", true).is_err());
         assert!(AssetId::new(Rail::Monero, "XMR", true).is_ok());
         assert!(AssetId::new(Rail::Monero, "wXMR", false).is_ok());
+        assert!(AssetId::new(Rail::EthereumErc20, "wUSDC", true).is_err());
+        assert!(AssetId::new(Rail::EthereumErc20, "W-USDC", true).is_err());
+        assert!(AssetId::new(Rail::EthereumErc20, "USDC", true).is_ok());
+        assert!(AssetId::new(Rail::MastercoinShielded, "SUSD", true).is_ok());
+    }
+
+    #[test]
+    fn rejects_bad_checksums_and_loose_lightning() {
+        assert!(RailAddress::parse(
+            Rail::BitcoinLightning,
+            format!("lnbc{}", "!".repeat(40)),
+            true
+        )
+        .is_err());
+        assert!(RailAddress::parse(Rail::BitcoinLightning, "lnurl!!!!", true).is_err());
+        let mut bad = xmr_fixture(0x2a);
+        bad.replace_range(10..11, "B");
+        assert!(RailAddress::parse(Rail::Monero, bad, true).is_err());
+        assert!(RailAddress::parse(
+            Rail::BitcoinL1,
+            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t5",
+            true
+        )
+        .is_err());
     }
 
     #[test]

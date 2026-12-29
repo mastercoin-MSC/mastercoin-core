@@ -54,6 +54,7 @@ Properties:
 - Distinct `(rail, index)` pairs produce distinct spend/view material.
 - Observing one rail's public descriptor does not yield another rail's secrets (one-way hash of already domain-separated keys).
 - The master seed never appears in a payment profile or contact card.
+- This crate derives key material and public descriptors. It does **not** emit spendable receive addresses. `descriptor_receive_address` fails closed; callers supply checksum-validated rail-native addresses. Placeholder strings are never emitted outside `cfg(test)`.
 
 ### 1.2 Universal payment profile
 
@@ -166,8 +167,8 @@ Selection is deterministic given the same book, request, and clock.
 ```
 Quoted ──► InputLocked ──► OutputDelivered ──► Finalized
    │             │
-   │             ├── timeout / default ──► Defaulted ──► SolverSlashed
-   │             └── (atomic refund path)
+   │             └── timeout / default ──► Defaulted ─┬─► Refunded
+   │                                                   └─► SolverSlashed ─► Refunded
    └── expiry before lock ──► Expired ──► Refunded
 ```
 
@@ -176,7 +177,9 @@ Rules:
 - Transitions are **strictly monotonic**. Skipping a state, reversing a state, double-finalizing, or double-slashing is rejected.
 - `OutputDelivered` requires a hash-lock / delivery proof: `SHA-256(preimage) == expected_proof_hash`, and for bonded RFQ a delivery receipt binding `intent_id`, `output_amount`, and destination.
 - `Expired` is reachable only from `Quoted` (quote died before input lock). After `InputLocked`, a timeout is `Defaulted`, not `Expired`.
-- `Refunded` is reachable only from `Expired`. `SolverSlashed` is reachable only from `Defaulted`.
+- After `Defaulted`, atomic modes refund the locked input. Bonded RFQ slashes once, then refunds the locked input.
+- `lock_input` rejects `now < created_at` and `now >= expires_at`.
+- A `quote_id` and solver `nonce` may be filled only once, even if the destination string changes.
 - Intent ids and quote ids are single-use (no double-fill).
 
 Inbound examples the crate tests:
@@ -201,8 +204,8 @@ Outbound examples:
 | **No double-fill** | An intent that reached `Finalized`, `Refunded`, or `SolverSlashed` rejects any further fill. |
 | **Overflow-safe arithmetic** | All fee, bond, and notional math uses `checked_mul` / `checked_add` / `checked_div` on `u128`. Overflow is an error, never a wrap. No floating point in accounting. |
 | **Deterministic canonical serialization** | Profiles, quote ids, and intent ids hash a canonical byte encoding (fixed field order, big-endian integers, length-prefixed strings). |
-| **Trustless receive** | `trustless_only` rejects `wXMR`, `wBTC`, `WBTC`, `WETH`, and symbols containing `WRAPPED` / `CUSTODIAL`. |
-| **Address format** | Rail-specific prefix/charset/length checks (`msc1` family, `XMR` `4`/`8`, BTC `bc1`/`1`/`3`, ETH `0x`+40 hex, Aleo `aleo1`, …). Malformed addresses never enter a profile or intent. |
+| **Trustless receive** | `trustless_only` uses a per-rail allowlist and rejects separator-normalized wrapped tickers (`wUSDC`, `W-USDT`, `wXMR`, …). |
+| **Address format** | `msc1` uses `mastercoin-wire` Bech32m decode; BTC uses `mastercoin-wire::Address::parse`; Monero verifies Base58 + Keccak checksum and rejects 106-char `8…` strings; Lightning/Aleo verify Bech32/Bech32m checksums. Malformed or bad-checksum addresses never enter a profile or intent. |
 | **Proof binding** | Wrong preimage or mismatched delivery hash cannot advance `InputLocked → OutputDelivered`. |
 | **Bond slashing** | Slash amount equals the posted bond and is accounted once. |
 | **Unlinkability** | Per-rail, per-index derivation is domain-separated; public descriptors are one-way. |
