@@ -348,8 +348,20 @@ fn json_u64_field(body: &str, key: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("attestation JSON missing {key}"))?
         + needle.len();
     let rest = body[start..].trim_start();
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits
+    let digit_len = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digit_len == 0 {
+        return Err(format!("attestation JSON field {key} is not an integer"));
+    }
+    let after = rest[digit_len..].trim_start();
+    match after.chars().next() {
+        None | Some(',') | Some('}') | Some(']') => {}
+        Some(_) => {
+            return Err(format!(
+                "attestation JSON field {key} has trailing characters"
+            ));
+        }
+    }
+    rest[..digit_len]
         .parse()
         .map_err(|_| format!("attestation JSON field {key} is not an integer"))
 }
@@ -360,7 +372,8 @@ pub fn attestation_from_json(body: &str) -> Result<ReserveAttestation, String> {
     }
     let claim = ReserveClaim {
         network_tag: json_str_field(body, "network_tag")?,
-        property_id: json_u64_field(body, "property_id")? as u32,
+        property_id: u32::try_from(json_u64_field(body, "property_id")?)
+            .map_err(|_| "attestation JSON property_id exceeds u32".to_string())?,
         epoch: json_u64_field(body, "epoch")?,
         l1_circulating_atomic: json_u64_field(body, "l1_circulating_atomic")?,
         l2_shielded_locked_atomic: json_u64_field(body, "l2_shielded_locked_atomic")?,
@@ -555,7 +568,9 @@ pub fn attestation_for_anchor(fields: &PorCliFields) -> Result<ReserveAttestatio
         issuer_sk.xonly_pubkey(),
         auditor_sk.xonly_pubkey(),
     )?;
-    claim.sign_dual(&issuer_sk, &auditor_sk)
+    let att = claim.sign_dual(&issuer_sk, &auditor_sk)?;
+    pin_attestation_to_caller(fields, &att)?;
+    Ok(att)
 }
 
 #[cfg(test)]
@@ -670,6 +685,27 @@ mod tests {
         assert!(verify_mcpr1_against_fields(&extra).is_err());
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn por_cli_rejects_wrapped_property_id_and_unpinned_dual_wif_anchor() {
+        let json = por_sign_json(&sample_fields()).unwrap();
+        let att = attestation_from_json(&json).unwrap();
+        let tampered = json.replace("\"property_id\":3", "\"property_id\":4294967303");
+        assert_ne!(tampered, json);
+        assert!(attestation_from_json(&tampered).is_err());
+        let fractional = json.replace("\"property_id\":3", "\"property_id\":1.9");
+        assert!(attestation_from_json(&fractional).is_err());
+
+        let mut dual = sample_fields();
+        dual.issuer_pubkey = Some(att.claim.auditor_pubkey);
+        dual.auditor_pubkey = Some(att.claim.auditor_pubkey);
+        assert!(attestation_for_anchor(&dual).is_err());
+
+        dual.issuer_pubkey = Some(att.claim.issuer_pubkey);
+        dual.auditor_pubkey = Some(att.claim.auditor_pubkey);
+        dual.network_tag = Some("regtest".into());
+        attestation_for_anchor(&dual).unwrap();
     }
 
     #[test]

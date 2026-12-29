@@ -1118,6 +1118,8 @@ mod tests {
             f.offchain_reserves_atomic = Some(1_100_000_000);
             f.issuer_wif = Some(issuer_sk.to_wif());
             f.auditor_wif = Some(auditor_sk.to_wif());
+            f.issuer_pubkey = Some(issuer_sk.xonly_pubkey());
+            f.auditor_pubkey = Some(auditor_sk.xonly_pubkey());
             f.report_sha256 = Some(sha256(b"cli-por-report"));
             f.timestamp_unix = Some(1_767_000_000);
             f.expiry_unix = Some(1_767_086_400);
@@ -1183,7 +1185,21 @@ mod tests {
         .is_err());
 
         let mut anchor_flags = por_flags;
-        anchor_flags.extend(["--utxo".into(), utxo_spec, "--change".into(), change_addr]);
+        anchor_flags.extend([
+            "--issuer-pubkey".into(),
+            mastercoin_wire::hex::encode(&att.claim.issuer_pubkey),
+            "--auditor-pubkey".into(),
+            mastercoin_wire::hex::encode(&att.claim.auditor_pubkey),
+            "--utxo".into(),
+            utxo_spec,
+            "--change".into(),
+            change_addr,
+        ]);
+        let mut wrong_pin = anchor_flags.clone();
+        if let Some(i) = wrong_pin.iter().position(|s| s == "--issuer-pubkey") {
+            wrong_pin[i + 1] = mastercoin_wire::hex::encode(&att.claim.auditor_pubkey);
+        }
+        assert!(parse_common_and_build("anchor-por", &wrong_pin).is_err());
         let (built, common) = parse_common_and_build("anchor-por", &anchor_flags)
             .unwrap()
             .unwrap();
