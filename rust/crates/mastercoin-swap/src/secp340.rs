@@ -1055,6 +1055,9 @@ pub fn bip340_adaptor_complete(
     if !r_eff.is_on_curve() {
         return Err("R + T is infinity".to_string());
     }
+    if r_eff.is_odd_y() != pre.negated_t {
+        return Err("adaptor pre-sig negated_t parity mismatch with R + T".to_string());
+    }
     let s_hat = Scalar::from_be_bytes_exact(&pre.s_hat).ok_or("invalid s_hat")?;
     let s_final = if pre.negated_t {
         s_hat.sub(t)
@@ -1429,7 +1432,7 @@ pub fn ecdsa_verify_secp256k1(
     r_be: &[u8; 32],
     s_be: &[u8; 32],
 ) -> bool {
-    if pk.infinity {
+    if !pk.is_on_curve() {
         return false;
     }
     let Some(r) = Scalar::from_be_bytes_exact(r_be) else {

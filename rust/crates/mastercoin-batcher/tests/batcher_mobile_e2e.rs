@@ -70,11 +70,21 @@ fn mobile_ffi_zero_fee_batcher_settle_now_mcpm2_and_tor_isolation() {
         target_batch_size: 1,
         ..BatcherConfig::default()
     };
+    let alice = Wallet::generate(net);
+    let shield = alice.prepare_shield(ASSET_MSC, 25_000_000, None).unwrap();
     let seq = Arc::new(Mutex::new(ZeroFeeSequencer::new(cfg).unwrap()));
     {
         let mut s = seq.lock().unwrap();
         s.fund_sponsor_pot(5_000).unwrap();
-        s.approve_l1_shield_deposit([0x44u8; 36]).unwrap();
+        s.approve_l1_shield_deposit(
+            [0x44u8; 36],
+            mastercoin_batcher::ApprovedL1Deposit {
+                account: shield.pt.statement.bound_account.unwrap(),
+                asset: shield.pt.statement.asset,
+                amount: shield.pt.statement.delta_amount,
+            },
+        )
+        .unwrap();
     }
     let mut srv =
         spawn_batcher_server("127.0.0.1:0", seq, Some("mobile-admin-tok".to_string())).unwrap();
@@ -89,8 +99,6 @@ fn mobile_ffi_zero_fee_batcher_settle_now_mcpm2_and_tor_isolation() {
     assert!(st.contains("\"user_fee_sats\":0"), "st: {st}");
 
     // 4. Submit real Plonky3 PrivateTransfer at 0 satoshis (auto micro-PoW!)
-    let alice = Wallet::generate(net);
-    let shield = alice.prepare_shield(ASSET_MSC, 25_000_000, None).unwrap();
     let wire_hex = hex::encode(&wire::encode(net, &shield.pt));
     let sub = call_c(
         mastercoin_mobile_batcher_submit_zero_fee,

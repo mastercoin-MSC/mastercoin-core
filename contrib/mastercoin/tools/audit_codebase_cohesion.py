@@ -56,6 +56,12 @@ PLONKY3_BOUNDARY_CRATES: Set[str] = {
     "mastercoin-batcher",
 }
 
+# PR #1026 review: wallet catalog custody may use these audited RustCrypto crates.
+SHIELDED_CUSTODY_CRATES: Set[str] = {
+    "chacha20poly1305",
+    "argon2",
+}
+
 UI_AUDIT_DIRS: Tuple[str, ...] = (
     "web/mastercoin-wallet",
     "web/mastercoin-extension",
@@ -66,6 +72,8 @@ UI_AUDIT_DIRS: Tuple[str, ...] = (
 ALLOWED_DESKTOP_LOCALSTORAGE_KEYS: Set[str] = {
     "mastercoin-desktop-mode",
     "mastercoin-desktop-backup-banner-dismissed",
+    "mastercoin-desktop-theme",
+    "mastercoin-desktop-privacy-mask",
 }
 
 FORBIDDEN_JS_SINKS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
@@ -207,6 +215,11 @@ def check_workspace_crates(repo_root: Path) -> AuditCheck:
         zero_dep_count += 1
         for sec_name, dep_tbl in _iter_dep_tables(cdata):
             for dep_key, dep_spec in dep_tbl.items():
+                if (
+                    crate_name == "mastercoin-shielded"
+                    and dep_key in SHIELDED_CUSTODY_CRATES
+                ):
+                    continue
                 if not isinstance(dep_spec, dict) or "path" not in dep_spec:
                     findings.append(
                         f"{crate_name} [{sec_name}]: external crates.io dependency forbidden: {dep_key}"

@@ -121,22 +121,25 @@ fn desktop_zero_fee_batcher_settle_now_and_mcpm2_e2e() {
     assert_eq!(code, 200, "fund: {fund}");
     assert!(fund.contains("\"sponsor_pot_sats\":5000"), "fund: {fund}");
 
-    // 6. Approve confirmed L1 Shield deposit via server-side Desktop admin proxy, then
-    //    submit real Plonky3 PrivateTransfer at 0 satoshis WITHOUT pow_nonce -> Desktop auto-solves PoW!
+    // 6. Approve confirmed L1 Shield deposit bound to exact (account, asset, amount) via server-side
+    //    Desktop admin proxy, then submit real Plonky3 PrivateTransfer at 0 satoshis WITHOUT pow_nonce!
+    let alice = Wallet::generate(net);
+    let shield = alice
+        .prepare_shield(ASSET_MSC, 50_000_000, None)
+        .expect("prepare shield");
     let dep_hex = "33".repeat(36);
+    let acct_hex = hex::encode(&shield.pt.statement.bound_account.unwrap());
     let (code, approved) = http_req(
         desktop_srv.listen_addr,
         Some(desktop_srv.session_token()),
         "POST",
         "/api/v1/batcher/l1-deposit/approve",
-        Some(&format!(r#"{{"funding_deposit_id_hex":"{dep_hex}"}}"#)),
+        Some(&format!(
+            r#"{{"funding_deposit_id_hex":"{dep_hex}","account_pubkey_hex":"{acct_hex}","asset":{ASSET_MSC},"amount":50000000}}"#
+        )),
     );
     assert_eq!(code, 200, "approve: {approved}");
 
-    let alice = Wallet::generate(net);
-    let shield = alice
-        .prepare_shield(ASSET_MSC, 50_000_000, None)
-        .expect("prepare shield");
     let wire_hex = hex::encode(&wire::encode(net, &shield.pt));
     let submit_body = format!(
         r#"{{"wire_hex":"{wire_hex}","sender_tag":"alice-desktop","funding_deposit_id_hex":"{dep_hex}"}}"#,

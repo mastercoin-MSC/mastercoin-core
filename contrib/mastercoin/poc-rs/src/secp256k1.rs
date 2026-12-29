@@ -366,19 +366,28 @@ impl Fe {
     }
 
     pub fn sqrt(self) -> Option<Fe> {
+        let (y, ok) = self.sqrt_ct();
+        if ok == 1 {
+            Some(y)
+        } else {
+            None
+        }
+    }
+
+    /// Constant-time modular square root mod P (P === 3 mod 4).
+    /// Returns `(y, 1)` if `self` is a quadratic residue (`y^2 == self`), else `(y, 0)`.
+    /// Uses a fixed public exponent `(P + 1) / 4` and branchless `ct_eq`.
+    pub fn sqrt_ct(self) -> (Fe, u64) {
         // (P + 1) / 4
-        let exp = [
+        const SQRT_EXP: [u64; 4] = [
             0xFFFFFFFFBFFFFF0C,
             0xFFFFFFFFFFFFFFFF,
             0xFFFFFFFFFFFFFFFF,
             0x3FFFFFFFFFFFFFFF,
         ];
-        let y = self.pow(&exp);
-        if y.sq() == self {
-            Some(y)
-        } else {
-            None
-        }
+        let y = self.pow(&SQRT_EXP);
+        let ok = y.sq().ct_eq(self);
+        (y, ok)
     }
 }
 
@@ -399,7 +408,8 @@ impl core::fmt::Debug for Scalar {
 impl Scalar {
     /// True iff the limbs are the canonical scalar representative (`< N`).
     pub fn is_canonical(self) -> bool {
-        cmp_u256(&self.0, &N) == std::cmp::Ordering::Less
+        let (_, borrow) = sub_u256_ct(&self.0, &N);
+        core::hint::black_box(borrow) == 1
     }
 }
 
@@ -419,7 +429,8 @@ impl Scalar {
 
     pub fn from_be_bytes_exact(bytes: &[u8; 32]) -> Option<Self> {
         let limbs = from_be_bytes(bytes);
-        if cmp_u256(&limbs, &N) == std::cmp::Ordering::Less {
+        let (_, borrow) = sub_u256_ct(&limbs, &N);
+        if core::hint::black_box(borrow) == 1 {
             Some(Scalar(limbs))
         } else {
             None
@@ -898,6 +909,72 @@ pub fn hash_to_curve(domain: &[u8], data: &[u8]) -> AffinePoint {
     }
 }
 
+/// Wire-compatible constant-time try-and-increment hash-to-curve.
+///
+/// Always executes a fixed 64 iterations using branchless field range check,
+/// constant-time square root (`Fe::sqrt_ct`), branchless even-y normalization,
+/// and masked latching of the first valid `(x, y)` candidate. Produces the
+/// exact same curve point as [`hash_to_curve`] for every input while preventing
+/// the try-and-increment iteration count from leaking secret `asset_id` or
+/// `note_pk` inputs (fallback branch triggers with probability `< 2^-64`).
+pub fn hash_to_curve_ct(domain: &[u8], data: &[u8]) -> AffinePoint {
+    const CT_ITERS: u32 = 64;
+    let mut best_x = Fe::ZERO;
+    let mut best_y = Fe::ZERO;
+    let mut found: u64 = 0;
+
+    for counter in 0..CT_ITERS {
+        let mut h = Sha256::new();
+        h.update(domain);
+        h.update(data);
+        h.update(&counter.to_be_bytes());
+        let digest = h.finalize();
+        let limbs = from_be_bytes(&digest);
+        let (_, x_lt_p) = sub_u256_ct(&limbs, &P);
+        let x = ct_select_fe(x_lt_p, Fe(limbs), Fe::ONE);
+        let y_sq = x.sq().mul(x).add(Fe::from_u64(7));
+        let (y_cand, is_qr) = y_sq.sqrt_ct();
+        let y_even = ct_select_fe(y_cand.0[0] & 1, y_cand.neg(), y_cand);
+        let valid = x_lt_p & is_qr;
+        let take = valid & (found ^ 1);
+        best_x = ct_select_fe(take, x, best_x);
+        best_y = ct_select_fe(take, y_even, best_y);
+        found |= valid;
+    }
+
+    if core::hint::black_box(found) == 1 {
+        return AffinePoint {
+            x: best_x,
+            y: best_y,
+            infinity: false,
+        };
+    }
+
+    // Probability < 2^-64 fallback so the function remains mathematically total.
+    let mut counter: u32 = CT_ITERS;
+    loop {
+        let mut h = Sha256::new();
+        h.update(domain);
+        h.update(data);
+        h.update(&counter.to_be_bytes());
+        let digest = h.finalize();
+        if let Some(x) = Fe::from_be_bytes(&digest) {
+            let y_sq = x.sq().mul(x).add(Fe::from_u64(7));
+            if let Some(mut y) = y_sq.sqrt() {
+                if y.is_odd() {
+                    y = y.neg();
+                }
+                return AffinePoint {
+                    x,
+                    y,
+                    infinity: false,
+                };
+            }
+        }
+        counter = counter.wrapping_add(1);
+    }
+}
+
 pub fn generator_h() -> AffinePoint {
     static H_PT: OnceLock<AffinePoint> = OnceLock::new();
     *H_PT.get_or_init(|| hash_to_curve(b"Mastercoin:Pedersen:H:v1", b"secp256k1"))
@@ -1042,8 +1119,10 @@ pub fn pedersen_commit(value: u64, blinding: Scalar) -> AffinePoint {
 }
 
 /// Nothing-up-my-sleeve Confidential Asset generator for an Omni property ID.
+/// Uses `hash_to_curve_ct` so prover-side blinded asset creation does not leak
+/// `asset_id` via try-and-increment iteration timing.
 pub fn asset_generator(asset_id: u32) -> AffinePoint {
-    hash_to_curve(b"Mastercoin:AssetGen:v1", &asset_id.to_be_bytes())
+    hash_to_curve_ct(b"Mastercoin:AssetGen:v1", &asset_id.to_be_bytes())
 }
 
 /// Asset-bound Pedersen commitment: C = value * H_{asset_id} + blinding * G.
@@ -1052,8 +1131,11 @@ pub fn pedersen_commit_asset(value: u64, blinding: Scalar, asset_id: u32) -> Aff
     point_add_ct(scalar_mul_ct(Scalar::from_u64(value), h_a), mul_g_ct(blinding))
 }
 
+/// Hash a note public key to a curve point for nullifier derivation.
+/// Uses `hash_to_curve_ct` so computing the nullifier for the real spent note
+/// does not leak `note_pk` via try-and-increment timing.
 pub fn hash_point_for_nullifier(pub_pt: AffinePoint) -> AffinePoint {
-    hash_to_curve(b"Mastercoin:Nullifier:Hp:v1", &pub_pt.to_bytes())
+    hash_to_curve_ct(b"Mastercoin:Nullifier:Hp:v1", &pub_pt.to_bytes())
 }
 
 pub fn compute_nullifier(note_sk: Scalar, note_pk: AffinePoint) -> AffinePoint {

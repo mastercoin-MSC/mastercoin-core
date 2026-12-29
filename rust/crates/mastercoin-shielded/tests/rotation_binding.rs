@@ -45,7 +45,7 @@ fn fixture() -> Fixture {
     let pkg = &plan.exit_packages[0];
     let mut reg = BindingRegistry::new(0);
     let idx = reg
-        .bind(&pkg.note_commitment, &pkg.vault_outpoint, pkg.vault.denomination_sats())
+        .bind_vault(&pkg.note_commitment, &pkg.vault_outpoint, &pkg.vault)
         .unwrap();
     Fixture { plan, reg, idx }
 }

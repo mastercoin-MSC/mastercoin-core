@@ -55,7 +55,7 @@ fn build_inner(mut rng: StdRng) -> InnerConfig {
         log_final_poly_len: BATCH_FRI_LOG_FINAL_POLY_LEN,
         max_log_arity: BATCH_FRI_MAX_LOG_ARITY,
         num_queries: BATCH_FRI_NUM_QUERIES,
-        batch_proof_of_work_bits: 0,
+        batch_proof_of_work_bits: crate::params::BATCH_FRI_BATCH_POW_BITS,
         commit_proof_of_work_bits: 0,
         query_proof_of_work_bits: BATCH_FRI_QUERY_POW_BITS,
         mmcs: challenge_mmcs,

@@ -333,10 +333,13 @@ impl Pool {
                 }
                 // Post-credit balance covers the debit by construction
                 // (the funding credit is exactly delta_amount), and the
-                // supply addition must not overflow.
-                if state.shielded_supply(st.asset).checked_add(st.delta_amount).is_none()
-                    || state.reserve(st.asset).checked_add(st.delta_amount).is_none()
-                    || state.balance_of(&auth.from, st.asset).checked_add(st.delta_amount).is_none()
+                // cumulative supply/reserve must fit within Omni L1's signed `int64_t` ceiling.
+                let next_supply = state.shielded_supply(st.asset).checked_add(st.delta_amount);
+                let next_reserve = state.reserve(st.asset).checked_add(st.delta_amount);
+                let next_balance = state.balance_of(&auth.from, st.asset).checked_add(st.delta_amount);
+                if next_supply.map_or(true, |v| v > i64::MAX as u64)
+                    || next_reserve.map_or(true, |v| v > i64::MAX as u64)
+                    || next_balance.map_or(true, |v| v > i64::MAX as u64)
                 {
                     return map_error(&LedgerError::AmountOverflow);
                 }
@@ -461,6 +464,15 @@ impl PrivateProofVerifier for PreVerifiedProof<'_> {
         } else {
             Err(LedgerError::InvalidStarkProof)
         }
+    }
+
+    fn terminal_drain_zero_commitment(
+        &self,
+        network: LedgerNetwork,
+        asset: mastercoin_ledger_core::AssetId,
+        nullifier: &[u8; 32],
+    ) -> Result<[u8; 32], LedgerError> {
+        Plonky3PrivateVerifier.terminal_drain_zero_commitment(network, asset, nullifier)
     }
 }
 
@@ -631,7 +643,17 @@ pub extern "C" fn mcpt_apply_private_transfer(
             return ERR_INTERNAL;
         };
         match guard.as_mut() {
-            Some(p) => p.apply_wire(wire_bytes, funding),
+            Some(p) => {
+                // Run `catch_unwind` INSIDE the lock guard so any unexpected panic inside
+                // `apply_wire` is cleanly rolled back by `RollbackGuard` without poisoning
+                // the global pool mutex and permanently halting consensus processing.
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    p.apply_wire(wire_bytes, funding)
+                })) {
+                    Ok(code) => code,
+                    Err(_) => ERR_INTERNAL,
+                }
+            }
             None => ERR_NOT_INITIALIZED,
         }
     })
@@ -726,17 +748,18 @@ pub extern "C" fn mcpt_pool_supply(asset: u32) -> u64 {
 
 #[no_mangle]
 pub extern "C" fn mcpt_nullifier_spent(nullifier: *const u8) -> i32 {
-    // Fail closed as "spent": a caller acting on this refuses the
-    // spend instead of admitting a possible replay.
+    // Fail closed as "spent" (1): a caller acting on this refuses the
+    // spend instead of admitting a possible replay when given a null
+    // pointer, uninitialized pool, or poisoned mutex.
     ffi_or(1, || {
         if nullifier.is_null() {
-            return 0;
+            return 1;
         }
         // SAFETY: caller guarantees 32 readable bytes.
         let s = unsafe { std::slice::from_raw_parts(nullifier, 32) };
         let nf: [u8; 32] = s.try_into().unwrap();
         let Ok(guard) = pool().lock() else { return 1 };
-        i32::from(guard.as_ref().map_or(false, |p| p.state.nullifier_spent(&nf)))
+        i32::from(guard.as_ref().map_or(true, |p| p.state.nullifier_spent(&nf)))
     })
 }
 
@@ -856,6 +879,41 @@ mod tests {
         assert_ne!(apply_code, MCPT_OK, "a panic must never read as acceptance");
         assert_eq!(snap_code, -1, "a panic must never read as a 0-byte snapshot");
         assert_eq!(spent_code, 1, "a panic must read as spent (refuse), not unspent");
+    }
+
+    #[test]
+    fn wave8b_nullifier_spent_fails_closed_and_supply_cap_enforces_i64_max() {
+        // Null pointer MUST fail closed as spent (1), never unspent (0).
+        assert_eq!(mcpt_nullifier_spent(std::ptr::null()), 1);
+
+        // Shield delta pushing cumulative supply past Omni i64::MAX must be refused.
+        use mastercoin_ledger_core::PrivateTransferStatement;
+        let p = Pool::new(LedgerNetwork::Regtest);
+        let mut on_curve = [0u8; 33];
+        on_curve[0] = 0x02;
+        on_curve[1..].copy_from_slice(&[
+            0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce, 0x87,
+            0x0b, 0x07, 0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81, 0x5b,
+            0x16, 0xf8, 0x17, 0x98,
+        ]);
+        let shield = PrivateTransfer {
+            statement: PrivateTransferStatement {
+                asset: 1,
+                mode: PrivateDeltaMode::Shield,
+                delta_amount: (i64::MAX as u64) + 1,
+                bound_account: Some(on_curve),
+                merkle_root: [0u8; 32],
+                nullifiers: [[3u8; 32], [4u8; 32]],
+                new_commitments: [[5u8; 32], [6u8; 32]],
+            },
+            shield_auth: None,
+            stark_proof: Vec::new(),
+            encrypted_memos: Vec::new(),
+        };
+        assert_eq!(
+            p.pre_validate(&shield, None),
+            map_error(&LedgerError::InvalidPrivateStatement),
+        );
     }
 
     #[test]
@@ -1005,6 +1063,17 @@ mod tests {
             pv.verify_private_transfer(LedgerNetwork::Regtest, &st, b"tampered-proof"),
             Err(LedgerError::InvalidStarkProof)
         );
+        // EXIT-C1 regression: PreVerifiedProof MUST delegate terminal_drain_zero_commitment
+        // to Plonky3PrivateVerifier rather than inheriting the fail-closed trait default,
+        // otherwise full-tree terminal-drain Unshield exits fail in Pool::apply_wire.
+        let nf = [0x42u8; 32];
+        let expected = Plonky3PrivateVerifier
+            .terminal_drain_zero_commitment(LedgerNetwork::Regtest, 1, &nf)
+            .expect("Plonky3PrivateVerifier terminal drain commitment");
+        let got = pv
+            .terminal_drain_zero_commitment(LedgerNetwork::Regtest, 1, &nf)
+            .expect("PreVerifiedProof must delegate terminal_drain_zero_commitment");
+        assert_eq!(got, expected);
     }
 
     #[test]

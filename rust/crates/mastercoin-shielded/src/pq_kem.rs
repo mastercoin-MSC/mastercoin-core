@@ -511,7 +511,9 @@ fn kpke_keygen(d: &[u8; 32]) -> (Vec<u8>, Vec<u8>) {
         }
         let t_hat_i = poly_add(&acc, &e_hat[i]);
         ek_pke.extend_from_slice(&byte_encode(&t_hat_i, 12));
-        dk_pke.extend_from_slice(&byte_encode(&s_hat[i], 12));
+        let mut s_enc = byte_encode(&s_hat[i], 12);
+        dk_pke.extend_from_slice(&s_enc);
+        zeroize_bytes_local(&mut s_enc);
         zeroize_i32s_local(&mut acc);
     }
     ek_pke.extend_from_slice(&rho);
@@ -561,12 +563,17 @@ fn kpke_encrypt(ek_pke: &[u8], m: &[u8; 32], r_seed: &[u8; 32]) -> Vec<u8> {
             acc = poly_add(&acc, &prod);
             zeroize_i32s_local(&mut prod);
         }
-        let mut u_i = poly_add(&inv_ntt(&acc), &e1[i]);
+        let mut inv_acc = inv_ntt(&acc);
+        let mut u_i = poly_add(&inv_acc, &e1[i]);
         let mut comp = [0i32; N];
         for c in 0..N {
             comp[c] = compress(u_i[c], DU);
         }
-        ct.extend_from_slice(&byte_encode(&comp, DU));
+        let mut u_enc = byte_encode(&comp, DU);
+        ct.extend_from_slice(&u_enc);
+        zeroize_bytes_local(&mut u_enc);
+        zeroize_i32s_local(&mut comp);
+        zeroize_i32s_local(&mut inv_acc);
         zeroize_i32s_local(&mut acc);
         zeroize_i32s_local(&mut u_i);
     }
@@ -582,12 +589,19 @@ fn kpke_encrypt(ek_pke: &[u8], m: &[u8; 32], r_seed: &[u8; 32]) -> Vec<u8> {
         v_acc = poly_add(&v_acc, &prod);
         zeroize_i32s_local(&mut prod);
     }
-    let mut v = poly_add(&poly_add(&inv_ntt(&v_acc), &e2), &mu);
+    let mut v_inv = inv_ntt(&v_acc);
+    let mut v_no_mu = poly_add(&v_inv, &e2);
+    let mut v = poly_add(&v_no_mu, &mu);
     let mut v_comp = [0i32; N];
     for c in 0..N {
         v_comp[c] = compress(v[c], DV);
     }
-    ct.extend_from_slice(&byte_encode(&v_comp, DV));
+    let mut v_enc = byte_encode(&v_comp, DV);
+    ct.extend_from_slice(&v_enc);
+    zeroize_bytes_local(&mut v_enc);
+    zeroize_i32s_local(&mut v_comp);
+    zeroize_i32s_local(&mut v_inv);
+    zeroize_i32s_local(&mut v_no_mu);
 
     for p in &mut r_hat {
         zeroize_i32s_local(p);
@@ -653,10 +667,11 @@ fn kpke_decrypt(dk_pke: &[u8], ct: &[u8]) -> [u8; 32] {
 }
 
 pub fn mlkem768_keygen(seed_d: &[u8; 32], seed_z: &[u8; 32]) -> (Vec<u8>, Vec<u8>) {
-    let (ek_pke, dk_pke) = kpke_keygen(seed_d);
+    let (ek_pke, mut dk_pke) = kpke_keygen(seed_d);
     let h_ek = sha3_256(&ek_pke);
     let mut dk = Vec::with_capacity(MLKEM768_DK_BYTES);
     dk.extend_from_slice(&dk_pke);
+    zeroize_bytes_local(&mut dk_pke);
     dk.extend_from_slice(&ek_pke);
     dk.extend_from_slice(&h_ek);
     dk.extend_from_slice(seed_z);
