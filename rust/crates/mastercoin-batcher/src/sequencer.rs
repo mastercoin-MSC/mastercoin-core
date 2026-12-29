@@ -200,6 +200,9 @@ pub struct SequencerStatus {
     pub sponsor_pot_sats: u64,
     pub target_l1_fee_sats: u64,
     pub wal_checkpoint: u64,
+    /// True once the sequencer has failed closed after a durability
+    /// failure; it rejects further mutations until restarted.
+    pub poisoned: bool,
 }
 
 /// Immutable snapshot of pending batch data taken under a brief lock so
@@ -219,6 +222,44 @@ pub struct PreVerifiedSubmission {
     pub transfer_digest: [u8; 32],
     pub wire_bytes: Vec<u8>,
     pub pt: PrivateTransfer,
+}
+
+/// Failure of a durable snapshot save, classified by whether the atomic
+/// rename had already committed the new snapshot onto the state path.
+///
+/// `committed == false`: the state path still holds the previous snapshot,
+/// so callers may safely roll the in-memory transition back.
+/// `committed == true`: the state path already holds the NEW snapshot
+/// (only the post-rename parent-directory fsync failed, so the rename's
+/// durability across a power loss is unconfirmed). Callers must NEVER roll
+/// back or claim "rolled back" in this case: memory would diverge from
+/// disk and a restart would resurrect the supposedly-rejected transition.
+struct PersistError {
+    message: String,
+    committed: bool,
+}
+
+impl PersistError {
+    fn pre_commit(message: String) -> Self {
+        Self {
+            message,
+            committed: false,
+        }
+    }
+    // Only constructed on Unix / in tests; unused in non-test Windows builds.
+    #[allow(dead_code)]
+    fn committed(message: String) -> Self {
+        Self {
+            message,
+            committed: true,
+        }
+    }
+}
+
+impl From<String> for PersistError {
+    fn from(message: String) -> Self {
+        Self::pre_commit(message)
+    }
 }
 
 /// Entries removed by `enforce_memory_bounds`, kept so a persistence-failure
@@ -307,6 +348,15 @@ pub struct ZeroFeeSequencer {
     /// When set, accepted submits and settlements are fsynced to this
     /// snapshot path before a receipt / settled batch is returned.
     state_path: Option<PathBuf>,
+    /// Fail-closed latch set when durable state can no longer be trusted
+    /// to match memory (post-rename fsync failure, failed `Pool`
+    /// rollback). While set, every mutation is rejected; the operator
+    /// must restart so state is reloaded from disk.
+    poisoned: Option<String>,
+    /// Test-only fault injection: deterministically simulate a Unix
+    /// post-rename parent-directory fsync failure on every platform.
+    #[cfg(test)]
+    fail_dir_fsync_after_rename: bool,
 }
 
 impl ZeroFeeSequencer {
@@ -341,6 +391,9 @@ impl ZeroFeeSequencer {
             next_batch_id: 1,
             total_zero_fee_txs: 0,
             state_path: None,
+            poisoned: None,
+            #[cfg(test)]
+            fail_dir_fsync_after_rename: false,
         })
     }
 
@@ -350,8 +403,12 @@ impl ZeroFeeSequencer {
 
     /// Configure the durable snapshot path. Once set, `commit_preverified_zero_fee`
     /// and settlement fsync the full snapshot before returning a receipt/batch;
-    /// on persistence failure the in-memory transition is rolled back and no
-    /// receipt is issued, so a crash can never lose an accepted submit.
+    /// on a pre-commit persistence failure the in-memory transition is rolled
+    /// back and no receipt is issued, so a crash can never lose an accepted
+    /// submit. If a failure happens only after the atomic rename already
+    /// committed the new snapshot (parent-directory fsync), the transition
+    /// is kept (memory == disk), its receipt/batch is still returned, and
+    /// the sequencer poisons itself against further mutations until restart.
     pub fn set_state_path(&mut self, path: Option<PathBuf>) {
         self.state_path = path;
     }
@@ -360,11 +417,36 @@ impl ZeroFeeSequencer {
         self.state_path.as_deref()
     }
 
-    fn persist_state_if_configured(&self) -> Result<(), String> {
+    fn persist_state_if_configured(&self) -> Result<(), PersistError> {
         match &self.state_path {
-            Some(p) => self.save_snapshot_atomic(p),
+            Some(p) => self.save_snapshot_atomic_inner(p),
             None => Ok(()),
         }
+    }
+
+    /// Reason the sequencer failed closed, if it has. A poisoned sequencer
+    /// rejects every further mutation until restarted from disk.
+    pub fn poisoned_reason(&self) -> Option<&str> {
+        self.poisoned.as_deref()
+    }
+
+    fn ensure_not_poisoned(&self) -> Result<(), String> {
+        match &self.poisoned {
+            Some(reason) => Err(format!(
+                "sequencer halted after snapshot durability failure (restart required): {reason}"
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// Latch the fail-closed state after a snapshot was committed to the
+    /// state path but its directory fsync failed: the transition stays
+    /// (disk already holds it) but nothing further may mutate state.
+    fn poison_after_committed_persist_failure(&mut self, e: &PersistError) {
+        self.poisoned = Some(format!(
+            "snapshot committed to disk but directory fsync failed: {}",
+            e.message
+        ));
     }
 
     pub fn pool(&self) -> &Pool {
@@ -381,6 +463,7 @@ impl ZeroFeeSequencer {
         deposit_id: [u8; 36],
         deposit: ApprovedL1Deposit,
     ) -> Result<(), String> {
+        self.ensure_not_poisoned()?;
         deposit.validate()?;
         if let Some(existing) = self.approved_shield_deposits.get(&deposit_id) {
             if *existing != deposit {
@@ -425,12 +508,14 @@ impl ZeroFeeSequencer {
             sponsor_pot_sats: self.sponsor_pot_sats,
             target_l1_fee_sats: self.config.target_l1_fee_sats,
             wal_checkpoint: self.pool.checkpoint(),
+            poisoned: self.poisoned.is_some(),
         }
     }
 
     /// Top up the sponsor fee pot that pays the single Bitcoin L1 settlement fee
     /// so transacting Mastercoin users pay 0 satoshis.
     pub fn fund_sponsor_pot(&mut self, sats: u64) -> Result<u64, String> {
+        self.ensure_not_poisoned()?;
         if sats == 0 {
             return Err("sponsor funding amount must be > 0".into());
         }
@@ -451,6 +536,7 @@ impl ZeroFeeSequencer {
         rate_limit_key: &str,
         now_secs: u64,
     ) -> Result<(LedgerNetwork, u8), String> {
+        self.ensure_not_poisoned()?;
         if self.pending.len() >= self.config.max_pending_batch {
             return Err(format!(
                 "pending batch full ({}); settle batch before submitting more transfers",
@@ -479,6 +565,7 @@ impl ZeroFeeSequencer {
             pt,
         } = preverified;
 
+        self.ensure_not_poisoned()?;
         if self.pending.len() >= self.config.max_pending_batch {
             return Err(format!(
                 "pending batch full ({}); settle batch before submitting more transfers",
@@ -571,6 +658,7 @@ impl ZeroFeeSequencer {
         });
         self.escape_carriers.insert(transfer_digest, wire_bytes);
         self.receipts.insert(transfer_digest, receipt.clone());
+        let total_txs_backup = self.total_zero_fee_txs;
         self.total_zero_fee_txs = self.total_zero_fee_txs.saturating_add(1);
         let settled_receipt_order_backup = self.settled_receipt_order.clone();
         let settled_escape_order_backup = self.settled_escape_order.clone();
@@ -578,11 +666,18 @@ impl ZeroFeeSequencer {
         // Fsync the accepted submit before issuing the receipt; on failure
         // roll the in-memory transition back so no receipt escapes undurably.
         if let Err(e) = self.persist_state_if_configured() {
+            if e.committed {
+                // The rename already put this submit on disk; rolling back
+                // would split memory from disk and lie to the caller. The
+                // receipt describes on-disk state, so issue it, then halt.
+                self.poison_after_committed_persist_failure(&e);
+                return Ok(receipt);
+            }
             self.pending
                 .retain(|p| p.transfer_digest != transfer_digest);
             self.receipts.remove(&transfer_digest);
             self.escape_carriers.remove(&transfer_digest);
-            self.total_zero_fee_txs = self.total_zero_fee_txs.saturating_sub(1);
+            self.total_zero_fee_txs = total_txs_backup;
             self.restore_evicted(evicted);
             self.settled_receipt_order = settled_receipt_order_backup;
             self.settled_escape_order = settled_escape_order_backup;
@@ -591,10 +686,18 @@ impl ZeroFeeSequencer {
             }
             let rollback_note = match self.pool.rollback(pool_checkpoint) {
                 Ok(()) => "rolled back".to_string(),
-                Err(rb) => format!("pool rollback also failed: {rb:?}"),
+                Err(rb) => {
+                    // Memory can no longer be trusted to match the Pool;
+                    // fail closed instead of serving inconsistent state.
+                    self.poisoned = Some(format!(
+                        "pool rollback failed after persistence error: {rb:?}"
+                    ));
+                    format!("pool rollback also failed: {rb:?}")
+                }
             };
             return Err(format!(
-                "failed to persist accepted submit before issuing receipt ({rollback_note}): {e}"
+                "failed to persist accepted submit before issuing receipt ({rollback_note}): {}",
+                e.message
             ));
         }
         Ok(receipt)
@@ -678,6 +781,7 @@ impl ZeroFeeSequencer {
         &self,
         fee_sats: u64,
     ) -> Result<PendingSettlementSnapshot, String> {
+        self.ensure_not_poisoned()?;
         if self.pending.is_empty() {
             return Err("no pending zero-fee transfers to settle".into());
         }
@@ -723,6 +827,7 @@ impl ZeroFeeSequencer {
         fee_sats: u64,
         now_secs: u64,
     ) -> Result<SettledBatch, String> {
+        self.ensure_not_poisoned()?;
         if self.next_batch_id != snap.batch_id {
             return Err("concurrent settlement modified batch_id; retry settlement".into());
         }
@@ -825,6 +930,15 @@ impl ZeroFeeSequencer {
         self.settled_batches.insert(snap.batch_id, settled.clone());
         self.next_batch_id = self.next_batch_id.saturating_add(1);
         if let Err(e) = self.persist_state_if_configured() {
+            if e.committed {
+                // Disk already claims this batch settled; withholding the
+                // anchor tx or claiming "rolled back" would strand the
+                // settlement (restart would show SettledOnBitcoin against
+                // an anchor nobody can broadcast). Hand the batch out so
+                // it can be signed/broadcast, then halt for restart.
+                self.poison_after_committed_persist_failure(&e);
+                return Ok(settled);
+            }
             self.sponsor_pot_sats = sponsor_backup;
             self.next_batch_id = next_batch_backup;
             self.settled_batches = settled_batches_backup;
@@ -850,7 +964,8 @@ impl ZeroFeeSequencer {
                 })
                 .collect();
             return Err(format!(
-                "failed to persist settlement before returning settled batch (rolled back): {e}"
+                "failed to persist settlement before returning settled batch (rolled back): {}",
+                e.message
             ));
         }
         Ok(settled)
@@ -888,6 +1003,10 @@ impl ZeroFeeSequencer {
     /// receipts + escape carriers) via temp-file write + fsync + atomic rename so a
     /// crash or restart never loses escape hatches or collides prior `batch_id`s.
     pub fn save_snapshot_atomic(&self, path: &Path) -> Result<(), String> {
+        self.save_snapshot_atomic_inner(path).map_err(|e| e.message)
+    }
+
+    fn save_snapshot_atomic_inner(&self, path: &Path) -> Result<(), PersistError> {
         let wal = self.pool.snapshot();
         let mut buf = Vec::with_capacity(64 + wal.len());
         buf.extend_from_slice(&SNAPSHOT_MAGIC);
@@ -1034,31 +1153,65 @@ impl ZeroFeeSequencer {
             }
         }
         let tmp_path = snapshot_tmp_path(path);
-        {
+        // On ANY pre-rename failure the temp file is unlinked: a leaked temp
+        // would make `load_snapshot_or_new` resurrect a transition its
+        // caller was told had rolled back, or brick boot over a torn write.
+        let write_tmp = (|| -> Result<(), String> {
             let mut file = fs::File::create(&tmp_path)
                 .map_err(|e| format!("failed to create temp snapshot: {e}"))?;
             file.write_all(&buf)
                 .map_err(|e| format!("failed to write temp snapshot: {e}"))?;
             file.sync_all()
                 .map_err(|e| format!("failed to fsync temp snapshot: {e}"))?;
+            Ok(())
+        })();
+        if let Err(e) = write_tmp {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(PersistError::pre_commit(e));
         }
-        // A single rename replaces the destination atomically on Unix and
-        // on Windows (MoveFileEx with REPLACE_EXISTING). Never unlink the
-        // destination first: that opens a window where no state file exists
-        // and a crash/restart would silently boot an empty sequencer.
-        fs::rename(&tmp_path, path).map_err(|e| format!("failed to commit snapshot: {e}"))?;
-        // Fsync the parent directory so the rename itself survives a crash.
+        // Open the parent directory BEFORE the rename so an unopenable dir
+        // (EACCES/ENOENT) fails pre-commit, while the old snapshot is still
+        // in place and callers can safely roll back.
         #[cfg(unix)]
-        {
+        let dir_file = {
             let dir = match path.parent() {
                 Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
                 _ => PathBuf::from("."),
             };
-            let dir_file = fs::File::open(&dir)
-                .map_err(|e| format!("failed to open snapshot dir for fsync: {e}"))?;
-            dir_file
-                .sync_all()
-                .map_err(|e| format!("failed to fsync snapshot dir: {e}"))?;
+            match fs::File::open(&dir) {
+                Ok(f) => f,
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(PersistError::pre_commit(format!(
+                        "failed to open snapshot dir for fsync: {e}"
+                    )));
+                }
+            }
+        };
+        // A single rename replaces the destination atomically on Unix and
+        // on Windows (MoveFileEx with REPLACE_EXISTING). Never unlink the
+        // destination first: that opens a window where no state file exists
+        // and a crash/restart would silently boot an empty sequencer.
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(PersistError::pre_commit(format!(
+                "failed to commit snapshot: {e}"
+            )));
+        }
+        // Commit point: `path` now holds the new snapshot. Any failure from
+        // here is `committed`: callers must not roll back over it.
+        #[cfg(test)]
+        if self.fail_dir_fsync_after_rename {
+            return Err(PersistError::committed(
+                "failed to fsync snapshot dir: injected test failure".to_string(),
+            ));
+        }
+        // Fsync the parent directory so the rename itself survives a crash.
+        #[cfg(unix)]
+        if let Err(e) = dir_file.sync_all() {
+            return Err(PersistError::committed(format!(
+                "failed to fsync snapshot dir: {e}"
+            )));
         }
         Ok(())
     }
@@ -1317,11 +1470,20 @@ impl ZeroFeeSequencer {
     /// snapshot exists, instead of silently booting an empty sequencer
     /// over state whose outcome is uncertain.
     pub fn load_snapshot_or_new(path: &Path, config: BatcherConfig) -> Result<Self, String> {
-        if path.exists() {
+        // `try_exists`, not `exists`: `Path::exists` swallows I/O errors
+        // (EACCES/EIO/stale mount) as `false`, which would silently boot an
+        // empty sequencer over a live snapshot that a later save destroys.
+        let path_exists = path
+            .try_exists()
+            .map_err(|e| format!("failed to stat state file {}: {e}", path.display()))?;
+        if path_exists {
             return Self::load_snapshot(path, config);
         }
         let tmp_path = snapshot_tmp_path(path);
-        if tmp_path.exists() {
+        let tmp_exists = tmp_path.try_exists().map_err(|e| {
+            format!("failed to stat state file temp {}: {e}", tmp_path.display())
+        })?;
+        if tmp_exists {
             let mut seq = Self::load_snapshot(&tmp_path, config).map_err(|e| {
                 format!(
                     "state file {} is missing but interrupted snapshot temp {} \
@@ -1330,8 +1492,22 @@ impl ZeroFeeSequencer {
                     tmp_path.display()
                 )
             })?;
+            #[cfg(unix)]
+            let dir_file = {
+                let dir = match path.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+                    _ => PathBuf::from("."),
+                };
+                fs::File::open(&dir).map_err(|e| {
+                    format!("failed to open snapshot dir for fsync during recovery: {e}")
+                })?
+            };
             fs::rename(&tmp_path, path).map_err(|e| {
                 format!("failed to recover interrupted snapshot temp into place: {e}")
+            })?;
+            #[cfg(unix)]
+            dir_file.sync_all().map_err(|e| {
+                format!("failed to fsync snapshot dir after recovering temp snapshot: {e}")
             })?;
             seq.state_path = Some(path.to_path_buf());
             return Ok(seq);
@@ -1489,6 +1665,15 @@ mod tests {
         assert_eq!(seq.settled_escape_order.front(), Some(&oldest));
         assert_eq!(seq.status().pending_count, 1);
         assert_eq!(seq.status().sponsor_pot_sats, 5_000);
+        assert_eq!(
+            seq.status().current_batch_id,
+            1,
+            "next_batch_id must be restored when settlement persistence fails"
+        );
+        assert!(
+            seq.settled_batch(1).is_none(),
+            "settled batch must not survive a settlement persistence rollback"
+        );
         assert!(matches!(
             seq.receipt(&digest).map(|r| &r.status),
             Some(ReceiptStatus::SequencedOffChain)
@@ -1574,5 +1759,247 @@ mod tests {
             "{err}"
         );
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    fn fresh_state_path(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "mastercoin_batcher_unit_{}_{}.bin",
+            name,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(snapshot_tmp_path(&path));
+        path
+    }
+
+    // B-1: a post-rename directory-fsync failure must never roll memory
+    // back (claiming "rolled back") while disk already holds the new
+    // snapshot: memory and disk must agree about the transfer.
+    #[test]
+    fn post_rename_fsync_failure_on_submit_must_not_split_memory_and_disk() {
+        let mut seq = ZeroFeeSequencer::new(test_cfg()).unwrap();
+        let (wire_bytes, digest) = shield_fixture(&mut seq, [0x33; 36]);
+        let path = fresh_state_path("b1_submit");
+        seq.set_state_path(Some(path.clone()));
+        seq.fail_dir_fsync_after_rename = true;
+
+        let result = seq.submit_zero_fee(&wire_bytes, Some([0x33; 36]), "127.0.0.1", 0, 6_000);
+
+        let on_disk = ZeroFeeSequencer::load_snapshot(&path, test_cfg())
+            .expect("snapshot on disk must be loadable after post-rename fsync failure");
+        let disk_has = on_disk.receipt(&digest).is_some();
+        assert_eq!(
+            seq.receipt(&digest).is_some(),
+            disk_has,
+            "memory/disk split-brain: in-memory receipt presence must match disk"
+        );
+        if let Err(e) = &result {
+            assert!(
+                !e.contains("rolled back") || !disk_has,
+                "caller was told the submit rolled back but disk committed it: {e}"
+            );
+        }
+        assert!(
+            result.is_ok(),
+            "committed submit must issue its receipt (disk already holds it): {result:?}"
+        );
+        assert!(
+            seq.poisoned_reason().is_some(),
+            "sequencer must fail closed after a post-rename fsync failure"
+        );
+        assert!(seq.status().poisoned);
+        assert!(
+            seq.fund_sponsor_pot(1).is_err(),
+            "poisoned sequencer must reject further mutations"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // B-1 (settlement): the same post-rename failure during settlement
+    // must not tell the admin "rolled back" (withholding the anchor tx)
+    // while disk already claims the batch settled on Bitcoin.
+    #[test]
+    fn post_rename_fsync_failure_on_settlement_must_not_split_memory_and_disk() {
+        let mut seq = ZeroFeeSequencer::new(test_cfg()).unwrap();
+        seq.fund_sponsor_pot(5_000).unwrap();
+        let (wire_bytes, digest) = shield_fixture(&mut seq, [0x44; 36]);
+        let path = fresh_state_path("b1_settle");
+        seq.set_state_path(Some(path.clone()));
+        seq.submit_zero_fee(&wire_bytes, Some([0x44; 36]), "127.0.0.1", 0, 6_100)
+            .unwrap();
+        seq.fail_dir_fsync_after_rename = true;
+
+        let sponsor_utxo = OutPoint::from_display_hex(&"bb".repeat(32), 0).unwrap();
+        let result = seq.settle_batch(
+            &crate::aggregator::Plonky3IndividualBackend,
+            sponsor_utxo,
+            50_000,
+            vec![0x51, 0x20, 0x01],
+            500,
+            6_110,
+        );
+
+        let on_disk = ZeroFeeSequencer::load_snapshot(&path, test_cfg())
+            .expect("snapshot on disk must be loadable after post-rename fsync failure");
+        let disk_settled = matches!(
+            on_disk.receipt(&digest).map(|r| &r.status),
+            Some(ReceiptStatus::SettledOnBitcoin { .. })
+        );
+        let mem_settled = matches!(
+            seq.receipt(&digest).map(|r| &r.status),
+            Some(ReceiptStatus::SettledOnBitcoin { .. })
+        );
+        assert_eq!(
+            mem_settled, disk_settled,
+            "memory/disk split-brain on settlement status"
+        );
+        assert_eq!(
+            seq.status().pending_count,
+            on_disk.status().pending_count,
+            "memory/disk split-brain on pending count"
+        );
+        assert_eq!(
+            seq.status().sponsor_pot_sats,
+            on_disk.status().sponsor_pot_sats,
+            "memory/disk split-brain on sponsor pot"
+        );
+        if let Err(e) = &result {
+            assert!(
+                !e.contains("rolled back") || !disk_settled,
+                "admin was told settlement rolled back but disk claims settled: {e}"
+            );
+        }
+        assert!(
+            result.is_ok(),
+            "committed settlement must hand out the anchor tx, not strand it: {result:?}"
+        );
+        assert!(
+            seq.poisoned_reason().is_some(),
+            "sequencer must fail closed after a post-rename fsync failure"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // B-2: when the atomic rename fails (state path is an existing
+    // directory), the fully-written temp snapshot must be unlinked, or
+    // load_snapshot_or_new resurrects a submit the caller was told had
+    // rolled back.
+    #[test]
+    fn failed_rename_must_not_leak_tmp_that_resurrects_rolled_back_submit() {
+        let mut seq = ZeroFeeSequencer::new(test_cfg()).unwrap();
+        let (wire_bytes, digest) = shield_fixture(&mut seq, [0x55; 36]);
+        let path = fresh_state_path("b2_resurrect");
+        // Renaming a file onto an existing directory fails on Unix and
+        // Windows, after the temp snapshot is fully written + fsynced.
+        std::fs::create_dir_all(&path).unwrap();
+        seq.set_state_path(Some(path.clone()));
+
+        let err = seq
+            .submit_zero_fee(&wire_bytes, Some([0x55; 36]), "127.0.0.1", 0, 6_200)
+            .unwrap_err();
+        assert!(err.contains("failed to persist accepted submit"), "{err}");
+        assert!(seq.receipt(&digest).is_none(), "submit must roll back");
+        assert!(
+            seq.poisoned_reason().is_none(),
+            "a pre-commit persistence failure must stay recoverable, not poison"
+        );
+
+        let tmp = snapshot_tmp_path(&path);
+        assert!(
+            !tmp.exists(),
+            "failed save leaked temp snapshot {}",
+            tmp.display()
+        );
+
+        std::fs::remove_dir_all(&path).unwrap();
+        let booted = ZeroFeeSequencer::load_snapshot_or_new(&path, test_cfg()).unwrap();
+        assert!(
+            booted.receipt(&digest).is_none(),
+            "rolled-back submit was resurrected from leaked temp snapshot"
+        );
+        assert_eq!(booted.status().pending_count, 0);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    // B-2 (Unix): when the state path cannot even be stat'ed (parent
+    // directory without search permission), boot must fail closed
+    // instead of silently starting an empty sequencer over live state.
+    #[cfg(unix)]
+    #[test]
+    fn load_snapshot_or_new_fails_closed_when_state_path_unstatable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "mastercoin_batcher_unit_b2_stat_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("snap.bin");
+        let mut seq = ZeroFeeSequencer::new(test_cfg()).unwrap();
+        seq.fund_sponsor_pot(4_242).unwrap();
+        seq.save_snapshot_atomic(&path).unwrap();
+        drop(seq);
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let result = ZeroFeeSequencer::load_snapshot_or_new(&path, test_cfg());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let err = match result {
+            Ok(_) => panic!("unstatable state path must fail closed, not boot empty"),
+            Err(e) => e,
+        };
+        assert!(err.contains("state file"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // B-1 (Unix, real filesystem path): with an execute-only parent
+    // directory (0o300), opening the directory for fsync fails. That
+    // must happen BEFORE the rename commits the new snapshot, so a
+    // rolled-back submit leaves memory and disk in agreement.
+    #[cfg(unix)]
+    #[test]
+    fn unix_unopenable_dir_fails_submit_before_rename_commit() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "mastercoin_batcher_unit_b1_dir_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("snap.bin");
+
+        let mut seq = ZeroFeeSequencer::new(test_cfg()).unwrap();
+        let (wire_bytes, digest) = shield_fixture(&mut seq, [0x66; 36]);
+        seq.set_state_path(Some(path.clone()));
+        seq.save_snapshot_atomic(&path).unwrap();
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let result = seq.submit_zero_fee(&wire_bytes, Some([0x66; 36]), "127.0.0.1", 0, 6_300);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let on_disk = ZeroFeeSequencer::load_snapshot(&path, test_cfg()).unwrap();
+        assert_eq!(
+            seq.receipt(&digest).is_some(),
+            on_disk.receipt(&digest).is_some(),
+            "memory/disk split-brain with unopenable snapshot dir: result={result:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // NB-4: the tx counter rollback must restore the exact backup, not
+    // `saturating_sub(1)` (wrong at `u64::MAX` after `saturating_add(1)`).
+    #[test]
+    fn persistence_failure_restores_total_zero_fee_txs_exactly() {
+        let mut seq = ZeroFeeSequencer::new(test_cfg()).unwrap();
+        let (wire_bytes, _digest) = shield_fixture(&mut seq, [0x77; 36]);
+        seq.total_zero_fee_txs = u64::MAX;
+        let (bad_path, blocker) = bad_state_path("total_blocker");
+        seq.set_state_path(Some(bad_path));
+
+        let err = seq
+            .submit_zero_fee(&wire_bytes, Some([0x77; 36]), "127.0.0.1", 0, 6_400)
+            .unwrap_err();
+        assert!(err.contains("failed to persist accepted submit"), "{err}");
+        assert_eq!(seq.status().total_zero_fee_txs, u64::MAX);
+        let _ = std::fs::remove_file(&blocker);
     }
 }

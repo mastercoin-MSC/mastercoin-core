@@ -323,7 +323,7 @@ fn dispatch_request(
             };
             let st = seq.status();
             let resp = format!(
-                r#"{{"ok":true,"network_tag":{},"current_batch_id":{},"pending_count":{},"target_batch_size":{},"ready_to_settle":{},"settled_batches":{},"total_zero_fee_txs":{},"user_fee_sats":{},"pow_difficulty_bits":{},"sponsor_pot_sats":{},"target_l1_fee_sats":{},"wal_checkpoint":{}}}"#,
+                r#"{{"ok":true,"network_tag":{},"current_batch_id":{},"pending_count":{},"target_batch_size":{},"ready_to_settle":{},"settled_batches":{},"total_zero_fee_txs":{},"user_fee_sats":{},"pow_difficulty_bits":{},"sponsor_pot_sats":{},"target_l1_fee_sats":{},"wal_checkpoint":{},"poisoned":{}}}"#,
                 st.network_tag,
                 st.current_batch_id,
                 st.pending_count,
@@ -335,7 +335,8 @@ fn dispatch_request(
                 st.pow_difficulty_bits,
                 st.sponsor_pot_sats,
                 st.target_l1_fee_sats,
-                st.wal_checkpoint
+                st.wal_checkpoint,
+                st.poisoned
             );
             ("200 OK", resp)
         }

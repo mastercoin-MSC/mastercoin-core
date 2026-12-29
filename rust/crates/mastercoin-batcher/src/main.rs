@@ -50,9 +50,10 @@ fn main() {
     } else {
         ZeroFeeSequencer::new(cfg).expect("valid batcher config")
     };
-    // Fsync every accepted submit (and settlement) before its receipt is
-    // issued, so a crash never loses an accepted payment. The 30s loop
-    // below remains as a backstop for sponsor-pot / deposit changes.
+    // When a state file is configured, fsync every accepted submit (and
+    // settlement) before its receipt is issued, so a crash never loses an
+    // accepted payment; without `--state-file` the daemon stays ephemeral.
+    // The 30s loop below remains as a snapshot backstop.
     seq.set_state_path(state_file.clone());
 
     let admin_status = if admin_token.as_deref().map_or(true, str::is_empty) {
