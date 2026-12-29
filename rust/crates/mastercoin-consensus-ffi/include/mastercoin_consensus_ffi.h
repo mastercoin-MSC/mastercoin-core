@@ -84,6 +84,34 @@ uint64_t mcpt_pool_supply(uint32_t asset);
 /* 1 if `nullifier` (32 bytes) is in the spent set, else 0. */
 int32_t mcpt_nullifier_spent(const uint8_t *nullifier);
 
+/* Hard DoS cap on leaves returned per mcpt_note_leaves() call. */
+#define MCPT_MAX_LEAVES_PAGE 4096
+
+/* Read-only snapshot of shielded-pool capacity, exit-reserve mode,
+ * and current note Merkle root. Every output pointer must be non-NULL.
+ * Returns MCPT_OK (0) on success, MCPT_ERR_DECODE on NULL pointers,
+ * MCPT_ERR_NOT_INITIALIZED if uninitialized, or MCPT_ERR_INTERNAL on
+ * lock poison / panic. */
+int32_t mcpt_pool_info(uint64_t *note_count_out,
+                       uint64_t *entry_cap_out,
+                       uint64_t *tree_capacity_out,
+                       uint64_t *remaining_entry_slots_out,
+                       uint8_t *exit_only_out,
+                       uint8_t *terminal_drain_out,
+                       uint8_t *has_root_out,
+                       uint8_t *root_out_32);
+
+/* Copy up to `max_count` (must be <= MCPT_MAX_LEAVES_PAGE) ordered
+ * 32-byte note commitments starting at `start_index` into `out_buf`
+ * (capacity `out_cap` bytes; must be >= returned * 32).
+ * Always writes the total leaf count into `*total_out` (non-NULL).
+ * Returns number of leaves copied (>= 0), or -1 on error. */
+int64_t mcpt_note_leaves(uint64_t start_index,
+                         uint64_t max_count,
+                         uint8_t *out_buf,
+                         size_t out_cap,
+                         uint64_t *total_out);
+
 #ifdef __cplusplus
 }
 #endif
