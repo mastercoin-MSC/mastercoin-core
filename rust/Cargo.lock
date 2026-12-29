@@ -245,6 +245,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mastercoin-bitvm-watcher"
+version = "0.1.0"
+dependencies = [
+ "mastercoin-tx",
+ "mastercoin-wire",
+]
+
+[[package]]
 name = "mastercoin-consensus-ffi"
 version = "0.1.0"
 dependencies = [
