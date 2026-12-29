@@ -385,10 +385,32 @@ impl ShieldedPoolState {
     /// and the exit ledger key on `commitment`, so a second note carrying an
     /// existing commitment would inherit that note's vault-bound/exited
     /// status (retroactively freezing a plain note, or reviving an exited
-    /// one). Every path that mints notes must reject duplicates first.
+    /// one). Every path that mints or reserves notes must reject duplicates
+    /// first, against ALL THREE places a commitment can already be taken:
+    /// live `notes`, the queued `pending_epoch_txs` outputs (a later mint
+    /// of a queued output wedges `flush_epoch` permanently), and the
+    /// claim/refund outputs of every `Locked` adaptor swap (a later mint
+    /// of a locked swap's output bricks that swap's settlement while the
+    /// counterparty leg may already be locked).
     fn ensure_new_commitments_unused(
         &self,
         commitments: &[[u8; 33]],
+    ) -> Result<(), String> {
+        self.ensure_commitments_unused_except(commitments, None)
+    }
+
+    /// As [`Self::ensure_new_commitments_unused`], except the swap named by
+    /// `exempt_swap_id` does not reserve against itself: its own claim or
+    /// refund settlement mints exactly the outputs its lock reserved.
+    /// Reservations are derived from the authoritative state (`notes`,
+    /// `pending_epoch_txs`, `swaps`), so a swap's outputs stop reserving
+    /// the moment it leaves `Locked` — settlement moves the winning
+    /// branch into `notes`, and `import_confirmed_l1_exit` purge removes
+    /// the record outright.
+    fn ensure_commitments_unused_except(
+        &self,
+        commitments: &[[u8; 33]],
+        exempt_swap_id: Option<&[u8; 32]>,
     ) -> Result<(), String> {
         let mut seen = BTreeSet::new();
         for cm in commitments {
@@ -403,22 +425,33 @@ impl ShieldedPoolState {
                 );
             }
         }
-        Ok(())
-    }
-
-    /// Reject outputs that duplicate a commitment already minted by a
-    /// queued epoch transfer, so a queued batch can never become
-    /// unflushable through a later colliding queue entry.
-    fn ensure_outputs_unused_by_pending(
-        &self,
-        commitments: &[[u8; 33]],
-    ) -> Result<(), String> {
         for tx_bytes in &self.pending_epoch_txs {
             let pending = ShieldedTransferM2::deserialize(tx_bytes)?;
             for out in &pending.outputs {
                 if commitments.contains(&out.commitment) {
                     return Err(
                         "duplicate note commitment already queued in pending epoch (refused)"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        for (swap_id, rec) in &self.swaps {
+            if exempt_swap_id == Some(swap_id)
+                || !matches!(rec.status, ShieldedSwapStatus::Locked)
+            {
+                continue;
+            }
+            for out in rec
+                .lock
+                .claim_tx_unsigned
+                .outputs
+                .iter()
+                .chain(rec.lock.refund_tx.outputs.iter())
+            {
+                if commitments.contains(&out.commitment) {
+                    return Err(
+                        "duplicate note commitment reserved by a locked adaptor swap (refused)"
                             .to_string(),
                     );
                 }
@@ -522,7 +555,6 @@ impl ShieldedPoolState {
         }
         let out_cms: Vec<[u8; 33]> = tx.outputs.iter().map(|o| o.commitment).collect();
         self.ensure_new_commitments_unused(&out_cms)?;
-        self.ensure_outputs_unused_by_pending(&out_cms)?;
         let ring_pts = self.ring_points()?;
         verify_transfer_m2(&ring_pts, &self.pool_id, &self.allowed_assets, &tx)?;
         let digest = tx.digest(&ring_pts)?;
@@ -869,7 +901,9 @@ impl ShieldedPoolState {
         let claim_digest = rec.claim_digest;
         let outputs = rec.lock.claim_tx_unsigned.outputs.clone();
         let out_cms: Vec<[u8; 33]> = outputs.iter().map(|o| o.commitment).collect();
-        self.ensure_new_commitments_unused(&out_cms)?;
+        // Exempt this swap's own reservation; every other taken
+        // commitment (notes, pending epoch, other locked swaps) refuses.
+        self.ensure_commitments_unused_except(&out_cms, Some(swap_id))?;
 
         if write_wal {
             if let Some(ref path) = self.wal_path {
@@ -936,7 +970,7 @@ impl ShieldedPoolState {
         let refund_digest = rec.refund_digest;
         let outputs = rec.lock.refund_tx.outputs.clone();
         let out_cms: Vec<[u8; 33]> = outputs.iter().map(|o| o.commitment).collect();
-        self.ensure_new_commitments_unused(&out_cms)?;
+        self.ensure_commitments_unused_except(&out_cms, Some(swap_id))?;
 
         if write_wal {
             if let Some(ref path) = self.wal_path {
@@ -2498,10 +2532,7 @@ fn process_epoch_submit(
         }
     }
     let out_cms: Vec<[u8; 33]> = tx.outputs.iter().map(|o| o.commitment).collect();
-    if let Err(e) = st
-        .ensure_new_commitments_unused(&out_cms)
-        .and_then(|()| st.ensure_outputs_unused_by_pending(&out_cms))
-    {
+    if let Err(e) = st.ensure_new_commitments_unused(&out_cms) {
         return (
             "400 Bad Request",
             format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),

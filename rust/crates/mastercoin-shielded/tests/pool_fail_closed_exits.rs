@@ -20,10 +20,13 @@ use mastercoin_shielded::force_exit::{
     EXIT_MARKER,
 };
 use mastercoin_shielded::pool_server::{EpochFlushPolicy, ShieldedPoolServer, ShieldedPoolState};
-use mastercoin_shielded::secp256k1::{asset_generator, mul_g_ct, point_add, scalar_mul_ct, Scalar};
+use mastercoin_shielded::secp256k1::{
+    asset_generator, mul_g_ct, point_add, scalar_mul_ct, AffinePoint, Scalar,
+};
 use mastercoin_shielded::sha256::sha256;
+use mastercoin_shielded::shielded::SchnorrProof;
 use mastercoin_shielded::shielded_m2::{
-    prove_transfer_m2, BlindedOutputSpecM2, DecoyInputWitnessM2,
+    prove_transfer_m2, BlindedOutputSpecM2, DecoyInputWitnessM2, ShieldedTransferM2,
 };
 use mastercoin_shielded::shielded_v2::ShieldedExitV2;
 use mastercoin_shielded::swap_lock::{
@@ -853,4 +856,464 @@ fn l1_exit_import_evicts_legacy_queued_ring_and_keeps_clean_entry() {
     let (cp, _) = pool.flush_epoch(None).expect("clean survivor flushes");
     assert_eq!(cp.epoch, 1);
     assert_eq!(pool.notes.len(), 6);
+}
+
+// ---------------------------------------------------------------------------
+// Duplicate-commitment reservations across notes / pending epoch / locked
+// swaps (PR #1047 follow-up blockers B-1/B-2/B-3). A forced output spec
+// (`r_a = 0`, caller-chosen `r_v`) makes the output commitment a pure
+// function of `(amount, asset, r_v)`, so two independently valid transfers
+// can be made to mint the exact same commitment — the collision every
+// attack below needs. Each test asserts the collision is real first, so a
+// refusal can never pass vacuously.
+// ---------------------------------------------------------------------------
+
+fn forced_spec(amount: u64, pk_seed: u8, rv_tag: u8) -> BlindedOutputSpecM2 {
+    BlindedOutputSpecM2 {
+        amount,
+        asset_id: 0,
+        note_pk: pubkey_for(pk_seed),
+        envelope_bytes: vec![0xEE; 16],
+        r_a: Some(Scalar::ZERO),
+        r_v: Some(Scalar::from_be_bytes_mod_n(&secret_bytes(rv_tag))),
+    }
+}
+
+fn forced_tx(
+    ring_pts: &[(AffinePoint, AffinePoint)],
+    pool_id: [u8; 32],
+    allowed: &[u32],
+    note: &TestNote,
+    pos: usize,
+    specs: &[BlindedOutputSpecM2],
+) -> ShieldedTransferM2 {
+    let (tx, _) = prove_transfer_m2(
+        ring_pts,
+        pool_id,
+        allowed,
+        &[witness(note, vec![0, 1, 2, 3], pos)],
+        specs,
+        &[],
+    )
+    .unwrap();
+    tx
+}
+
+fn plain_pool(
+    pool_name: &[u8],
+    seed_base: u8,
+) -> ([u8; 32], Vec<u32>, ShieldedPoolState, Vec<TestNote>) {
+    let pool_id = sha256(pool_name);
+    let allowed = vec![0u32];
+    let mut pool = ShieldedPoolState::new(pool_id, allowed.clone(), 4, None).unwrap();
+    let mut notes = Vec::new();
+    for i in 0..4u8 {
+        let note = make_note(0, 10_000, seed_base + i);
+        pool.peg_in(note.commitment, note.note_pk, vec![0xAB; 16]).unwrap();
+        notes.push(note);
+    }
+    (pool_id, allowed, pool, notes)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_swap(
+    ring_pts: &[(AffinePoint, AffinePoint)],
+    pool_id: [u8; 32],
+    allowed: &[u32],
+    note: &TestNote,
+    pos: usize,
+    claim_spec: BlindedOutputSpecM2,
+    refund_spec: BlindedOutputSpecM2,
+    refund_epoch: u32,
+    t_tag: u8,
+) -> (Vec<u8>, SchnorrProof, [u8; 33], [u8; 33]) {
+    let t_scalar = Scalar::from_be_bytes_mod_n(&secret_bytes(t_tag));
+    let t_be = t_scalar.to_be_bytes();
+    let t_pt = mul_g_ct(t_scalar);
+    let (claim_tx, presig, _) = prove_transfer_m2_adaptor(
+        ring_pts,
+        pool_id,
+        allowed,
+        &[witness(note, vec![0, 1, 2, 3], pos)],
+        &[claim_spec],
+        &[],
+        t_pt,
+    )
+    .unwrap();
+    let claim_cm = claim_tx.outputs[0].commitment;
+    let (refund_tx, _) = prove_transfer_m2(
+        ring_pts,
+        pool_id,
+        allowed,
+        &[witness(note, vec![0, 1, 2, 3], pos)],
+        &[refund_spec],
+        &[],
+    )
+    .unwrap();
+    let refund_cm = refund_tx.outputs[0].commitment;
+    let completed_sig = complete_adaptor_balance_sig(&presig, &t_be, &t_pt.to_bytes()).unwrap();
+    let lock = ShieldedAdaptorLockM2::new(
+        ring_pts,
+        t_pt.to_bytes(),
+        refund_epoch,
+        presig,
+        claim_tx,
+        refund_tx,
+    )
+    .unwrap();
+    (lock.serialize(), completed_sig, claim_cm, refund_cm)
+}
+
+#[test]
+fn pending_epoch_output_cannot_be_poisoned_by_immediate_queued_or_pegin_mints() {
+    // B-2 attack: queue tx_A minting C_poison, then mint C_poison through
+    // an immediate transfer (or peg-in) so every later flush_epoch fails
+    // forever with the poisoned entry retained in pending_epoch_txs.
+    let (pool_id, allowed, mut pool, notes) = plain_pool(b"dup-pending-wedge-pool", 110);
+    let ring_pts = pool.ring_points().unwrap();
+
+    let tx_a = forced_tx(&ring_pts, pool_id, &allowed, &notes[0], 0, &[forced_spec(10_000, 150, 160)]);
+    let c_poison = tx_a.outputs[0].commitment;
+    pool.queue_transfer_m2(&tx_a.serialize()).unwrap();
+    assert_eq!(pool.pending_epoch_txs.len(), 1);
+
+    // Queue-vs-queue collision (same forced output, different input).
+    let tx_q = forced_tx(&ring_pts, pool_id, &allowed, &notes[2], 2, &[forced_spec(10_000, 151, 160)]);
+    assert_eq!(tx_q.outputs[0].commitment, c_poison, "collision must be real");
+    let err = pool
+        .queue_transfer_m2(&tx_q.serialize())
+        .expect_err("second queued transfer minting the pending commitment must be refused");
+    assert!(err.contains("duplicate note commitment"), "got: {err}");
+
+    // Immediate transfer minting the pending commitment: the wedge itself.
+    let tx_b = forced_tx(&ring_pts, pool_id, &allowed, &notes[1], 1, &[forced_spec(10_000, 152, 160)]);
+    assert_eq!(tx_b.outputs[0].commitment, c_poison, "collision must be real");
+    let root_before = pool.state_root();
+    let err = pool
+        .submit_transfer_m2(&tx_b.serialize())
+        .expect_err("immediate transfer minting a pending commitment must be refused");
+    assert!(err.contains("duplicate note commitment"), "got: {err}");
+    assert_eq!(pool.state_root(), root_before);
+    assert_eq!(pool.notes.len(), 4);
+    assert_eq!(pool.pending_epoch_txs.len(), 1);
+
+    // Plain and vault peg-ins of the pending commitment wedge identically.
+    let err = pool
+        .peg_in(c_poison, pubkey_for(153), vec![0xAB; 16])
+        .expect_err("peg-in of a pending commitment must be refused");
+    assert!(err.contains("duplicate note commitment"), "got: {err}");
+    let operators = [pubkey_for(51), pubkey_for(52), pubkey_for(53)];
+    let vault = VaultDescriptor::new(
+        VaultOuterForm::default_form(),
+        10_000,
+        pubkey_for(154),
+        operators,
+        200_000,
+        secret_bytes(161),
+    )
+    .unwrap();
+    let err = pool
+        .peg_in_vault_backed(
+            c_poison,
+            pubkey_for(155),
+            vec![0xAB; 16],
+            Outpoint { tx_hash: secret_bytes(162), vout: 0 },
+            vault,
+            2,
+        )
+        .expect_err("vault peg-in of a pending commitment must be refused");
+    assert!(err.contains("duplicate note commitment"), "got: {err}");
+    assert_eq!(pool.notes.len(), 4);
+    assert_eq!(pool.exit_registry.leaf_count(), 0);
+
+    // No wedge: the queued entry flushes, the epoch advances.
+    let (cp, _) = pool.flush_epoch(None).expect("flush must not be wedged");
+    assert_eq!(cp.epoch, 1);
+    assert_eq!(pool.notes.len(), 5);
+    assert!(pool.pending_epoch_txs.is_empty());
+
+    // C_poison is now a live note: an immediate or queued re-mint is refused.
+    let tx_c = forced_tx(&ring_pts, pool_id, &allowed, &notes[1], 1, &[forced_spec(10_000, 156, 160)]);
+    assert_eq!(tx_c.outputs[0].commitment, c_poison);
+    let err = pool
+        .submit_transfer_m2(&tx_c.serialize())
+        .expect_err("immediate re-mint of a live commitment must be refused");
+    assert!(err.contains("duplicate note commitment"), "got: {err}");
+    let err = pool
+        .queue_transfer_m2(&tx_c.serialize())
+        .expect_err("queued re-mint of a live commitment must be refused");
+    assert!(err.contains("duplicate note commitment"), "got: {err}");
+    assert_eq!(pool.notes.len(), 5);
+
+    // Within one transfer, two outputs carrying the same commitment (with
+    // distinct note pubkeys, so proof verification itself accepts) refuse.
+    let dup_tx = forced_tx(
+        &ring_pts,
+        pool_id,
+        &allowed,
+        &notes[3],
+        3,
+        &[forced_spec(5_000, 157, 163), forced_spec(5_000, 158, 163)],
+    );
+    assert_eq!(dup_tx.outputs[0].commitment, dup_tx.outputs[1].commitment);
+    assert_ne!(dup_tx.outputs[0].note_pk, dup_tx.outputs[1].note_pk);
+    let err = pool
+        .submit_transfer_m2(&dup_tx.serialize())
+        .expect_err("within-tx duplicate outputs must be refused (immediate)");
+    assert!(err.contains("duplicate note commitment"), "got: {err}");
+    let err = pool
+        .queue_transfer_m2(&dup_tx.serialize())
+        .expect_err("within-tx duplicate outputs must be refused (queued)");
+    assert!(err.contains("duplicate note commitment"), "got: {err}");
+    assert_eq!(pool.notes.len(), 5);
+    assert!(pool.pending_epoch_txs.is_empty());
+}
+
+#[test]
+fn locked_swap_outputs_are_reserved_against_maker_poisoning_and_cross_swap_collision() {
+    // B-1 attack: Maker knows the openings of their own lock's claim
+    // outputs, so after Taker locks the counter-leg Maker re-mints the
+    // claim commitment through an unrelated spend. Taker's claim then
+    // fails forever while Maker's refund branch still settles.
+    let (pool_id, allowed, mut pool, notes) = plain_pool(b"dup-swap-reserve-pool", 120);
+    let ring_pts = pool.ring_points().unwrap();
+
+    let (lock1, sig1, c_claim, c_refund) = build_swap(
+        &ring_pts, pool_id, &allowed, &notes[0], 0,
+        forced_spec(10_000, 170, 180), forced_spec(10_000, 171, 181), 3, 182,
+    );
+    let swap1 = pool.lock_adaptor_swap(&lock1).expect("clean lock must succeed");
+    assert_eq!(pool.notes.len(), 4);
+
+    // Maker poisoning via immediate and queued transfers (both branches).
+    let poison_claim = forced_tx(&ring_pts, pool_id, &allowed, &notes[1], 1, &[forced_spec(10_000, 172, 180)]);
+    assert_eq!(poison_claim.outputs[0].commitment, c_claim, "collision must be real");
+    let root_before = pool.state_root();
+    let err = pool
+        .submit_transfer_m2(&poison_claim.serialize())
+        .expect_err("immediate mint of a locked swap claim commitment must be refused");
+    assert!(err.contains("duplicate note commitment"), "got: {err}");
+    let err = pool
+        .queue_transfer_m2(&poison_claim.serialize())
+        .expect_err("queued mint of a locked swap claim commitment must be refused");
+    assert!(err.contains("duplicate note commitment"), "got: {err}");
+    let poison_refund = forced_tx(&ring_pts, pool_id, &allowed, &notes[1], 1, &[forced_spec(10_000, 173, 181)]);
+    assert_eq!(poison_refund.outputs[0].commitment, c_refund, "collision must be real");
+    let err = pool
+        .submit_transfer_m2(&poison_refund.serialize())
+        .expect_err("immediate mint of a locked swap refund commitment must be refused");
+    assert!(err.contains("duplicate note commitment"), "got: {err}");
+
+    // Maker poisoning via plain and vault peg-ins.
+    let err = pool
+        .peg_in(c_claim, pubkey_for(174), vec![0xAB; 16])
+        .expect_err("peg-in of a locked swap claim commitment must be refused");
+    assert!(err.contains("duplicate note commitment"), "got: {err}");
+    let operators = [pubkey_for(51), pubkey_for(52), pubkey_for(53)];
+    let vault = VaultDescriptor::new(
+        VaultOuterForm::default_form(), 10_000, pubkey_for(175), operators, 200_000,
+        secret_bytes(183),
+    )
+    .unwrap();
+    let err = pool
+        .peg_in_vault_backed(
+            c_refund, pubkey_for(176), vec![0xAB; 16],
+            Outpoint { tx_hash: secret_bytes(184), vout: 0 }, vault, 2,
+        )
+        .expect_err("vault peg-in of a locked swap refund commitment must be refused");
+    assert!(err.contains("duplicate note commitment"), "got: {err}");
+    assert_eq!(pool.state_root(), root_before);
+    assert_eq!(pool.notes.len(), 4);
+    assert!(pool.pending_epoch_txs.is_empty());
+
+    // Cross-swap collision: a second lock reusing S1's claim commitment
+    // on either of its own branches must refuse at lock time.
+    let (lock2, _, c2, _) = build_swap(
+        &ring_pts, pool_id, &allowed, &notes[2], 2,
+        forced_spec(10_000, 177, 180), forced_spec(10_000, 178, 185), 3, 186,
+    );
+    assert_eq!(c2, c_claim, "collision must be real");
+    let err = pool
+        .lock_adaptor_swap(&lock2)
+        .expect_err("swap lock whose claim output collides with a locked swap must be refused");
+    assert!(err.contains("duplicate note commitment"), "got: {err}");
+    let (lock3, _, _, r3) = build_swap(
+        &ring_pts, pool_id, &allowed, &notes[2], 2,
+        forced_spec(10_000, 179, 187), forced_spec(10_000, 188, 180), 3, 189,
+    );
+    assert_eq!(r3, c_claim, "collision must be real");
+    let err = pool
+        .lock_adaptor_swap(&lock3)
+        .expect_err("swap lock whose refund output collides with a locked swap must be refused");
+    assert!(err.contains("duplicate note commitment"), "got: {err}");
+    assert_eq!(pool.swaps.len(), 1, "refused locks must not be stored");
+    assert_eq!(pool.notes.len(), 4);
+
+    // Taker's claim still settles exactly once.
+    pool.claim_adaptor_swap(&swap1, sig1).expect("taker claim must still succeed");
+    assert_eq!(pool.notes.len(), 5);
+    assert_eq!(pool.notes[4].commitment, c_claim);
+
+    // Settlement releases the losing branch's reservation: the refund
+    // commitment was never minted, so an unrelated spend may use it now.
+    pool.submit_transfer_m2(&poison_refund.serialize())
+        .expect("refund commitment must be reusable after the swap claimed");
+    assert_eq!(pool.notes.len(), 6);
+    assert_eq!(pool.notes[5].commitment, c_refund);
+}
+
+#[test]
+fn swap_lock_claim_and_refund_refuse_commitments_taken_by_pending_epoch_then_notes() {
+    // Settlement-time guards: a lock (or a legacy Locked record settling)
+    // must refuse outputs already taken by a queued epoch transfer, and
+    // again once that queue has flushed into live notes. The Locked
+    // record is transplanted from a plain twin pool — the same technique
+    // the vault-bound swap test uses — because a correctly guarded pool
+    // can no longer reach this state through its public API alone.
+    let (pool_id, allowed, mut pool, notes) = plain_pool(b"dup-swap-settle-pool", 130);
+    let ring_pts = pool.ring_points().unwrap();
+
+    let (lock_bytes, sig, c_claim, c_refund) = build_swap(
+        &ring_pts, pool_id, &allowed, &notes[0], 0,
+        forced_spec(10_000, 190, 200), forced_spec(10_000, 191, 201), 5, 202,
+    );
+
+    // Queue transfers minting exactly the swap's branch commitments.
+    let q_claim = forced_tx(&ring_pts, pool_id, &allowed, &notes[1], 1, &[forced_spec(10_000, 192, 200)]);
+    let q_refund = forced_tx(&ring_pts, pool_id, &allowed, &notes[2], 2, &[forced_spec(10_000, 193, 201)]);
+    assert_eq!(q_claim.outputs[0].commitment, c_claim, "collision must be real");
+    assert_eq!(q_refund.outputs[0].commitment, c_refund, "collision must be real");
+    pool.queue_transfer_m2(&q_claim.serialize()).unwrap();
+    pool.queue_transfer_m2(&q_refund.serialize()).unwrap();
+
+    // Locking over pending outputs refuses (either branch poisons flush).
+    let err = pool
+        .lock_adaptor_swap(&lock_bytes)
+        .expect_err("swap lock over pending epoch outputs must be refused");
+    assert!(err.contains("duplicate note commitment"), "got: {err}");
+    assert!(pool.swaps.is_empty());
+
+    // Twin-pool record transplanted over the pending queue.
+    let mut twin = ShieldedPoolState::new(pool_id, allowed.clone(), 4, None).unwrap();
+    for note in &notes {
+        twin.peg_in(note.commitment, note.note_pk, vec![0xAB; 16]).unwrap();
+    }
+    let swap_id = twin.lock_adaptor_swap(&lock_bytes).expect("twin lock must succeed");
+    let record = twin.swaps.get(&swap_id).cloned().unwrap();
+    pool.swaps.insert(swap_id, record);
+
+    let err = pool
+        .claim_adaptor_swap(&swap_id, sig.clone())
+        .expect_err("swap claim minting a pending commitment must be refused");
+    assert!(err.contains("duplicate note commitment"), "got: {err}");
+    pool.epoch = 5;
+    let err = pool
+        .refund_adaptor_swap(&swap_id)
+        .expect_err("swap refund minting a pending commitment must be refused");
+    assert!(err.contains("duplicate note commitment"), "got: {err}");
+    pool.epoch = 0;
+    assert_eq!(pool.notes.len(), 4, "refused settlements must mint nothing");
+
+    // With the transplanted legacy record removed, the queue it collided
+    // with still flushes cleanly (no wedge left behind by the refusals).
+    let record = pool.swaps.remove(&swap_id).unwrap();
+    let (cp, _) = pool.flush_epoch(None).expect("pending queue must still flush");
+    assert_eq!(cp.epoch, 1);
+    assert_eq!(pool.notes.len(), 6);
+    assert!(pool.pending_epoch_txs.is_empty());
+    pool.swaps.insert(swap_id, record);
+
+    // Now the same settlements collide with live notes instead of pending.
+    let err = pool
+        .claim_adaptor_swap(&swap_id, sig)
+        .expect_err("swap claim minting a live commitment must be refused");
+    assert!(err.contains("duplicate note commitment"), "got: {err}");
+    pool.epoch = 5;
+    let err = pool
+        .refund_adaptor_swap(&swap_id)
+        .expect_err("swap refund minting a live commitment must be refused");
+    assert!(err.contains("duplicate note commitment"), "got: {err}");
+    assert_eq!(pool.notes.len(), 6, "refused settlements must mint nothing");
+}
+
+#[test]
+fn http_paths_refuse_pending_and_locked_swap_commitment_collisions() {
+    // Same B-1/B-2 attacks through the public HTTP handlers, whose
+    // phase-3 (under-lock) checks are separate code from the Rust API.
+    let (pool_id, allowed, pool, notes) = plain_pool(b"dup-http-pool", 140);
+    let ring_pts = pool.ring_points().unwrap();
+
+    let tx_a = forced_tx(&ring_pts, pool_id, &allowed, &notes[0], 0, &[forced_spec(10_000, 210, 220)]);
+    let c_pending = tx_a.outputs[0].commitment;
+    let tx_b = forced_tx(&ring_pts, pool_id, &allowed, &notes[1], 1, &[forced_spec(10_000, 211, 220)]);
+    assert_eq!(tx_b.outputs[0].commitment, c_pending, "collision must be real");
+    let (lock_bytes, sig, c_claim, _) = build_swap(
+        &ring_pts, pool_id, &allowed, &notes[2], 2,
+        forced_spec(10_000, 212, 221), forced_spec(10_000, 213, 222), 5, 223,
+    );
+    let poison = forced_tx(&ring_pts, pool_id, &allowed, &notes[3], 3, &[forced_spec(10_000, 214, 221)]);
+    assert_eq!(poison.outputs[0].commitment, c_claim, "collision must be real");
+
+    let mut server = ShieldedPoolServer::start_with_policy(
+        "127.0.0.1:0", pool, [0x55u8; 32], None, EpochFlushPolicy::default(),
+    )
+    .expect("start pool server");
+    let addr = server.bind_addr.clone();
+
+    let payload_a = format!(r#"{{"tx_hex":"{}"}}"#, hex::encode(&tx_a.serialize()));
+    let (st, body) = http_post_json(&addr, "/v2/epoch/submit", &payload_a);
+    assert_eq!(st, 200, "clean epoch submit must queue: {body}");
+
+    let payload_b = format!(r#"{{"tx_hex":"{}"}}"#, hex::encode(&tx_b.serialize()));
+    let (st, body) = http_post_json(&addr, "/v2/transfer", &payload_b);
+    assert_eq!(st, 400, "HTTP transfer minting a pending commitment must refuse: {body}");
+    assert!(body.contains("duplicate note commitment"), "got: {body}");
+    let (st, body) = http_post_json(&addr, "/v2/epoch/submit", &payload_b);
+    assert_eq!(st, 400, "HTTP epoch submit minting a pending commitment must refuse: {body}");
+    assert!(body.contains("duplicate note commitment"), "got: {body}");
+
+    let payload_lock = format!(r#"{{"lock_hex":"{}"}}"#, hex::encode(&lock_bytes));
+    let (st, body) = http_post_json(&addr, "/v2/swap/lock", &payload_lock);
+    assert_eq!(st, 200, "clean HTTP swap lock must succeed: {body}");
+    let swap_id_hex = body
+        .split("\"swap_id\":\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .expect("lock response carries swap_id")
+        .to_string();
+
+    let payload_p = format!(r#"{{"tx_hex":"{}"}}"#, hex::encode(&poison.serialize()));
+    let (st, body) = http_post_json(&addr, "/v2/transfer", &payload_p);
+    assert_eq!(st, 400, "HTTP transfer minting a locked swap commitment must refuse: {body}");
+    assert!(body.contains("duplicate note commitment"), "got: {body}");
+    let (st, body) = http_post_json(&addr, "/v2/epoch/submit", &payload_p);
+    assert_eq!(st, 400, "HTTP epoch submit minting a locked swap commitment must refuse: {body}");
+    assert!(body.contains("duplicate note commitment"), "got: {body}");
+
+    // Taker claim over HTTP still settles.
+    let payload_claim = format!(
+        r#"{{"swap_id":"{}","r_point":"{}","s":"{}"}}"#,
+        swap_id_hex,
+        hex::encode(&sig.r_point),
+        hex::encode(&sig.s.to_be_bytes()),
+    );
+    let (st, body) = http_post_json(&addr, "/v2/swap/claim", &payload_claim);
+    assert_eq!(st, 200, "HTTP swap claim must still succeed: {body}");
+
+    // The claim commitment is a live note now: re-minting it over HTTP
+    // refuses on both handlers, and the queued epoch entry still flushes.
+    let (st, body) = http_post_json(&addr, "/v2/transfer", &payload_p);
+    assert_eq!(st, 400, "HTTP transfer re-minting a live commitment must refuse: {body}");
+    assert!(body.contains("duplicate note commitment"), "got: {body}");
+    let (st, body) = http_post_json(&addr, "/v2/epoch/submit", &payload_p);
+    assert_eq!(st, 400, "HTTP epoch submit re-minting a live commitment must refuse: {body}");
+    assert!(body.contains("duplicate note commitment"), "got: {body}");
+    {
+        let mut st = server.state.lock().unwrap();
+        assert_eq!(st.pending_epoch_txs.len(), 1);
+        let (cp, _) = st.flush_epoch(None).expect("queued entry must still flush");
+        assert_eq!(cp.epoch, 1);
+        assert_eq!(st.notes.len(), 6, "4 initial + swap claim + flushed entry");
+    }
+    server.stop();
 }
