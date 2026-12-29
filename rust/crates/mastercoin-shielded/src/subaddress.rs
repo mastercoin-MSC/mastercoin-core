@@ -164,9 +164,10 @@ pub const MAX_MEMO_BYTES: usize = 65_000;
 /// Fixed envelope header bytes: `version(1) || R(33) || masked_key_id(8) || mlkem_ct(1088) || mac(32)`.
 pub const SUBADDR_ENVELOPE_HEADER_BYTES: usize =
     1 + 33 + SUBADDR_KEY_ID_BYTES + MLKEM768_CT_BYTES + 32;
-/// Maximum accepted envelope byte length (header + padded 65 KiB memo plaintext).
+/// Maximum accepted envelope byte length (header + padded 65 KiB memo plaintext
+/// including the 32-byte authenticated `ephemeral_r` anti-Janus binding scalar).
 pub const MAX_SUBADDR_ENVELOPE_BYTES: usize =
-    SUBADDR_ENVELOPE_HEADER_BYTES + ((46 + MAX_MEMO_BYTES).div_ceil(ENVELOPE_BLOCK_SIZE) * ENVELOPE_BLOCK_SIZE);
+    SUBADDR_ENVELOPE_HEADER_BYTES + ((78 + MAX_MEMO_BYTES).div_ceil(ENVELOPE_BLOCK_SIZE) * ENVELOPE_BLOCK_SIZE);
 
 /// Default account lookahead count (major indices `0..4`).
 pub const DEFAULT_MAJOR_LOOKAHEAD: u32 = 4;
@@ -587,17 +588,22 @@ pub fn encrypt_subaddress_note_envelope_deterministic(
     }
     let note_pk = note_pt.to_bytes();
 
-    // Plaintext: asset_id(4) || amount(8) || total_blinding(32) || memo_len(2) || memo || zero-pad
-    let raw_len = 4 + 8 + 32 + 2 + memo.len();
+    // Plaintext: asset_id(4) || amount(8) || total_blinding(32) || ephemeral_r(32) || memo_len(2) || memo || zero-pad
+    // Embedding `ephemeral_r` inside the hybrid-authenticated ciphertext lets the recipient
+    // verify `ephemeral_r * D_i == R` (eliminating the active Janus cross-subaddress linking
+    // oracle) while preserving full hybrid classical+PQ secrecy (breaking ML-KEM alone cannot
+    // decrypt `pt` to recover `ephemeral_r`, and breaking secp256k1 alone cannot decrypt `pt`).
+    let raw_len = 4 + 8 + 32 + 32 + 2 + memo.len();
     let padded_len = raw_len.div_ceil(ENVELOPE_BLOCK_SIZE) * ENVELOPE_BLOCK_SIZE;
     let mut pt = vec![0u8; padded_len];
     pt[0..4].copy_from_slice(&asset_id.to_be_bytes());
     pt[4..12].copy_from_slice(&amount.to_be_bytes());
     pt[12..44].copy_from_slice(&total_blinding.to_be_bytes());
+    pt[44..76].copy_from_slice(&ephemeral_r.to_be_bytes());
     let memo_len_u16 =
         u16::try_from(memo.len()).map_err(|_| "memo length exceeds u16::MAX".to_string())?;
-    pt[44..46].copy_from_slice(&memo_len_u16.to_be_bytes());
-    pt[46..46 + memo.len()].copy_from_slice(memo);
+    pt[76..78].copy_from_slice(&memo_len_u16.to_be_bytes());
+    pt[78..78 + memo.len()].copy_from_slice(memo);
 
     let mut enc_in = Vec::with_capacity(28 + 32);
     enc_in.extend_from_slice(b"Mastercoin:SubaddrEnvEnc:v3");
@@ -977,7 +983,6 @@ impl SubaddressViewKey {
             let mut keystream = shake256(&enc_in, ct.len());
             zeroize_bytes(&mut enc_in);
             zeroize_bytes(&mut ss_hybrid);
-            zeroize_bytes(&mut s_classical);
 
             let mut pt = vec![0u8; ct.len()];
             for i in 0..ct.len() {
@@ -985,21 +990,52 @@ impl SubaddressViewKey {
             }
             zeroize_bytes(&mut keystream);
 
+            if pt.len() < 78 {
+                zeroize_bytes(&mut pt);
+                continue;
+            }
+            // Anti-Janus verification (PRIV-C2): authenticate that the envelope's
+            // public ephemeral point `R` was honestly formed against THIS subaddress's
+            // spend key (`R == ephemeral_r * D_idx`) rather than another subaddress `D_j`.
+            let Ok(mut r_arr) = <[u8; 32]>::try_from(&pt[44..76]) else {
+                zeroize_bytes(&mut pt);
+                continue;
+            };
+            let parsed_r = Scalar::from_be_bytes_exact(&r_arr);
+            zeroize_bytes(&mut r_arr);
+            let Some(mut r_scalar) = parsed_r else {
+                zeroize_bytes(&mut pt);
+                continue;
+            };
+            if r_scalar == Scalar::ZERO {
+                zeroize_bytes(&mut pt);
+                continue;
+            }
+            let expected_r_pt = scalar_mul_ct(r_scalar, d_pt);
+            zeroize_u64s(&mut r_scalar.0);
+            if expected_r_pt.infinity || !ct_eq_bytes(&expected_r_pt.to_bytes(), &r_pub) {
+                zeroize_bytes(&mut pt);
+                continue;
+            }
+
             let asset_id = u32::from_be_bytes(pt[0..4].try_into().ok()?);
             let amount = u64::from_be_bytes(pt[4..12].try_into().ok()?);
             let total_blinding: [u8; 32] = pt[12..44].try_into().ok()?;
-            let memo_len = u16::from_be_bytes(pt[44..46].try_into().ok()?) as usize;
-            if memo_len > MAX_MEMO_BYTES || 46 + memo_len > pt.len() {
+            let memo_len = u16::from_be_bytes(pt[76..78].try_into().ok()?) as usize;
+            if memo_len > MAX_MEMO_BYTES || 78 + memo_len > pt.len() {
                 zeroize_bytes(&mut pt);
+                zeroize_bytes(&mut s_classical);
                 return None;
             }
             // Enforce canonical zero-padding bytes after the memo
-            if pt[46 + memo_len..].iter().any(|&b| b != 0) {
+            if pt[78 + memo_len..].iter().any(|&b| b != 0) {
                 zeroize_bytes(&mut pt);
+                zeroize_bytes(&mut s_classical);
                 return None;
             }
-            let memo = pt[46..46 + memo_len].to_vec();
+            let memo = pt[78..78 + memo_len].to_vec();
             zeroize_bytes(&mut pt);
+            zeroize_bytes(&mut s_classical);
 
             if expand_gap && amount > 0 {
                 self.expand_account_gap(idx);
