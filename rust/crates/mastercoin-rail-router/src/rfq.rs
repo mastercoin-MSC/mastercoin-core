@@ -276,13 +276,18 @@ mod tests {
     use crate::rail::Rail;
 
     fn dest() -> RailAddress {
-        RailAddress::parse(Rail::Monero, format!("8{}", "A".repeat(94)), true).unwrap()
+        RailAddress::parse(
+            Rail::Monero,
+            crate::addr::encode_monero_address(0x2a, &[0x11; 32], &[0x22; 32]),
+            true,
+        )
+        .unwrap()
     }
 
     fn request() -> QuoteRequest {
         let mut req = QuoteRequest {
             request_id: [0u8; 32],
-            source_asset: AssetId::new(Rail::Aleo, "USDCx", true).unwrap(),
+            source_asset: AssetId::new(Rail::Aleo, "USDCx", false).unwrap(),
             target_asset: AssetId::new(Rail::Monero, "XMR", true).unwrap(),
             output_amount: 1_000,
             destination: dest(),
@@ -293,7 +298,7 @@ mod tests {
                 SettlementMode::TwoHopAtomic,
             ],
             created_at: 100,
-            trustless_only: true,
+            trustless_only: false,
         };
         req.request_id = req.compute_request_id();
         req

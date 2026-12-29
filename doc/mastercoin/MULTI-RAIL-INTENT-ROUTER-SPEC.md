@@ -2,7 +2,7 @@
 
 - **Status:** Lane 2 reference design (non-consensus). Companion crate: `rust/crates/mastercoin-rail-router/`.
 - **Scope:** Wallet identity, per-rail receive policy, Exact-Output RFQ selection, and settlement state. Zero L1 parsing, validation, or state changes.
-- **Trust model:** One Mastercoin master seed. Native assets on native rails. Zero custodial wrapped tokens (`wXMR`, `wBTC`, and similar) in the core receive or convert path.
+- **Trust model:** One Mastercoin master seed. Native assets on native rails. Zero custodial wrapped tokens (`wXMR`, `wBTC`, and similar) in the core receive or convert path. `trustless_only` is a custody flag: it admits only native base assets (`MSC`, `BTC`, `XMR`, `ETH`, `ALEO`, `SOL`). Issuer-backed stables and invented tickers are outside that flag.
 - **User-facing asset name:** `MSC` (Mastercoin, property `#1`).
 
 This document is the Lane 2 companion to existing swap and address work. It does **not** replace `ADDRESS-FORMATS.md`, `CROSS-RAIL-MSC1-ROUTING-SPEC.md`, or `mastercoin-wire`. Address *encoding* of `msc1...` remains the job of the unified address codecs; this spec defines how a wallet **derives, binds, and routes** those identities across rails.
@@ -54,6 +54,7 @@ Properties:
 - Distinct `(rail, index)` pairs produce distinct spend/view material.
 - Observing one rail's public descriptor does not yield another rail's secrets (one-way hash of already domain-separated keys).
 - The master seed never appears in a payment profile or contact card.
+- This crate derives key material and public descriptors. It does **not** emit spendable receive addresses. `descriptor_receive_address` fails closed; callers supply checksum-validated rail-native addresses. Placeholder strings are never emitted outside `cfg(test)`.
 
 ### 1.2 Universal payment profile
 
@@ -64,7 +65,7 @@ Properties:
 | `identity_fingerprint` | 32-byte wallet identity (hex in JSON) |
 | `msc1` | Optional canonical `msc1`/`smsc1`/`tmsc1`/`rmsc1` receive string |
 | `rails[]` | Active receive rails: rail id, native address, `ReceivePolicy` |
-| `trustless_only` | When true, wrapped/custodial shortcuts are rejected |
+| `trustless_only` | Custody flag. When true, only native base assets are accepted: `MSC`, `BTC`, `XMR`, `ETH`, `ALEO`, `SOL`. Issuer-backed stables (`USDC`, `USDT`, `USDCx`, `DAI`) and invented tickers are rejected. |
 
 Canonical encoding is deterministic JSON: UTF-8, lexicographically sorted object keys, integer amounts as decimal strings, no floating point. A bech32-friendly compact form prefixes the SHA-256 of the canonical JSON with `mscprofile1`.
 
@@ -82,7 +83,7 @@ Incoming funds land on the seed-derived native rail address/subaddress and **sta
 
 Incoming funds trigger an Exact-Output RFQ settlement into the user's target asset, delivered to a seed-controlled address on `target_rail`. Examples:
 
-- Aleo `USDCx` → native `XMR` subaddress controlled by the same Mastercoin seed.
+- Aleo `USDCx` → native `XMR` is a conversion example and requires `trustless_only = false`, because `USDCx` is issuer-backed.
 - Native `XMR` → shielded `MSC` credited to the wallet's `msc1...` identity.
 
 The user specifies the **exact output amount** they want to receive. Solvers compete on the input they require. Price movement during the quote window cannot reduce the promised output; it can only cause the quote to expire.
@@ -166,8 +167,8 @@ Selection is deterministic given the same book, request, and clock.
 ```
 Quoted ──► InputLocked ──► OutputDelivered ──► Finalized
    │             │
-   │             ├── timeout / default ──► Defaulted ──► SolverSlashed
-   │             └── (atomic refund path)
+   │             └── timeout / default ──► Defaulted ─┬─► Refunded
+   │                                                   └─► SolverSlashed ─► Refunded
    └── expiry before lock ──► Expired ──► Refunded
 ```
 
@@ -176,18 +177,21 @@ Rules:
 - Transitions are **strictly monotonic**. Skipping a state, reversing a state, double-finalizing, or double-slashing is rejected.
 - `OutputDelivered` requires a hash-lock / delivery proof: `SHA-256(preimage) == expected_proof_hash`, and for bonded RFQ a delivery receipt binding `intent_id`, `output_amount`, and destination.
 - `Expired` is reachable only from `Quoted` (quote died before input lock). After `InputLocked`, a timeout is `Defaulted`, not `Expired`.
-- `Refunded` is reachable only from `Expired`. `SolverSlashed` is reachable only from `Defaulted`.
+- After `Defaulted`, atomic modes refund the locked input. Bonded RFQ slashes once, then refunds the locked input.
+- `SettlementIntent::open` checks quote expiry against `now_unix`, recomputes `quote_id` over the canonical terms, and requires `destination.rail == target_asset.rail`.
+- `lock_input` rejects `now < created_at` and `now >= expires_at`.
+- A `quote_id` and solver `nonce` may be filled only once, even if the destination string changes.
 - Intent ids and quote ids are single-use (no double-fill).
 
 Inbound examples the crate tests:
 
 1. `XMR → msc1` under `HoldNative` (stay `XMR`), `AutoConvert` to shielded `MSC`, and `OnDemand`.
-2. Aleo `USDCx` → native `XMR` on the receiver's seed-derived subaddress.
+2. Aleo `USDCx` → native `XMR` on the receiver's seed-derived subaddress (`trustless_only = false`; `USDCx` is not a native base asset).
 
 Outbound examples:
 
 1. Native `XMR` → native `BTC` via `DirectAtomic` adaptor-signature swap.
-2. Native `XMR` → ERC-20 `USDT` via `TwoHopAtomic` and via `BondedSolverRfq`.
+2. Native `XMR` → ERC-20 `USDT` via `TwoHopAtomic` and via `BondedSolverRfq` (`trustless_only = false`; `USDT` is issuer-backed).
 
 ---
 
@@ -201,8 +205,8 @@ Outbound examples:
 | **No double-fill** | An intent that reached `Finalized`, `Refunded`, or `SolverSlashed` rejects any further fill. |
 | **Overflow-safe arithmetic** | All fee, bond, and notional math uses `checked_mul` / `checked_add` / `checked_div` on `u128`. Overflow is an error, never a wrap. No floating point in accounting. |
 | **Deterministic canonical serialization** | Profiles, quote ids, and intent ids hash a canonical byte encoding (fixed field order, big-endian integers, length-prefixed strings). |
-| **Trustless receive** | `trustless_only` rejects `wXMR`, `wBTC`, `WBTC`, `WETH`, and symbols containing `WRAPPED` / `CUSTODIAL`. |
-| **Address format** | Rail-specific prefix/charset/length checks (`msc1` family, `XMR` `4`/`8`, BTC `bc1`/`1`/`3`, ETH `0x`+40 hex, Aleo `aleo1`, …). Malformed addresses never enter a profile or intent. |
+| **Trustless receive** | `trustless_only` is a custody flag: it accepts only native base assets (`MSC`, `BTC`, `XMR`, `ETH`, `ALEO`, `SOL`) and rejects wrapped IOUs, issuer-backed stables, and invented tickers. |
+| **Address format** | `msc1` uses `mastercoin-wire` Bech32m decode; BTC uses `mastercoin-wire::Address::parse`; Monero verifies Base58 + Keccak checksum and rejects 106-char `8…` strings; Lightning/Aleo verify Bech32/Bech32m checksums. Malformed or bad-checksum addresses never enter a profile or intent. |
 | **Proof binding** | Wrong preimage or mismatched delivery hash cannot advance `InputLocked → OutputDelivered`. |
 | **Bond slashing** | Slash amount equals the posted bond and is accounted once. |
 | **Unlinkability** | Per-rail, per-index derivation is domain-separated; public descriptors are one-way. |

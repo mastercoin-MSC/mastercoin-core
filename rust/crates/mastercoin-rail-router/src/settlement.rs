@@ -36,7 +36,7 @@ impl SettlementState {
     }
 
     pub fn is_terminal(self) -> bool {
-        matches!(self, Self::Finalized | Self::Refunded | Self::SolverSlashed)
+        matches!(self, Self::Finalized | Self::Refunded)
     }
 }
 
@@ -58,6 +58,7 @@ pub struct SettlementOpen {
     pub preimage: Vec<u8>,
     pub delivery_timeout_secs: u64,
     pub trustless_only: bool,
+    pub now_unix: u64,
 }
 
 /// One any-to-any settlement intent.
@@ -109,6 +110,39 @@ impl SettlementIntent {
         if params.preimage.is_empty() {
             return Err(RouterError::ProofMismatch);
         }
+        if params.quote.expires_at <= params.quote.created_at {
+            return Err(RouterError::BoundsViolation {
+                reason: "quote expires_at must be after created_at".to_string(),
+            });
+        }
+        if params.now_unix < params.quote.created_at {
+            return Err(RouterError::QuoteNotYetValid);
+        }
+        if params.now_unix >= params.quote.expires_at {
+            return Err(RouterError::QuoteExpired);
+        }
+        if params.quote.solver_id.is_empty() || params.quote.solver_id.len() > 128 {
+            return Err(RouterError::PolicyRejected {
+                reason: "solver_id length out of range".to_string(),
+            });
+        }
+        if params.quote.fee_bps > 10_000 {
+            return Err(RouterError::FeeTooHigh {
+                max_bps: 10_000,
+                provided: params.quote.fee_bps,
+            });
+        }
+        if params.quote.quote_id != params.quote.compute_quote_id() {
+            return Err(RouterError::PolicyRejected {
+                reason: "quote_id does not match canonical quote terms".to_string(),
+            });
+        }
+        if params.destination.rail != params.target_asset.rail {
+            return Err(RouterError::PolicyRejected {
+                reason: "settlement destination rail mismatch".to_string(),
+            });
+        }
+        let _ = crate::rail::fee_amount(params.quote.input_amount, params.quote.fee_bps)?;
         let expected_proof_hash = sha256(&params.preimage);
         let intent_id = compute_intent_id(&params.quote, &params.destination, params.direction);
         Ok(Self {
@@ -142,6 +176,8 @@ impl SettlementIntent {
                 | (SettlementState::OutputDelivered, SettlementState::Finalized)
                 | (SettlementState::Expired, SettlementState::Refunded)
                 | (SettlementState::Defaulted, SettlementState::SolverSlashed)
+                | (SettlementState::Defaulted, SettlementState::Refunded)
+                | (SettlementState::SolverSlashed, SettlementState::Refunded)
         );
         if !ok {
             return Err(RouterError::InvalidStateTransition {
@@ -153,8 +189,11 @@ impl SettlementIntent {
         Ok(())
     }
 
-    /// `Quoted -> InputLocked`. Quote must still be unexpired.
+    /// `Quoted -> InputLocked`. Quote must be valid at `now_unix`.
     pub fn lock_input(&mut self, now_unix: u64) -> Result<(), RouterError> {
+        if now_unix < self.quote.created_at {
+            return Err(RouterError::QuoteNotYetValid);
+        }
         if now_unix >= self.quote.expires_at {
             return Err(RouterError::QuoteExpired);
         }
@@ -195,7 +234,7 @@ impl SettlementIntent {
         self.transition(SettlementState::Finalized)
     }
 
-    /// `Expired -> Refunded`.
+    /// Refund the user's input after expiry or a post-lock timeout.
     pub fn refund(&mut self) -> Result<(), RouterError> {
         self.transition(SettlementState::Refunded)
     }
@@ -219,16 +258,17 @@ impl SettlementIntent {
         self.transition(SettlementState::Defaulted)
     }
 
-    /// `Defaulted -> SolverSlashed`. Bond is accounted once.
+    /// `Defaulted -> SolverSlashed`. Bond is accounted once. Bonded RFQ only.
     pub fn slash_solver(&mut self) -> Result<u128, RouterError> {
+        if self.quote.settlement_mode != SettlementMode::BondedSolverRfq {
+            return Err(RouterError::PolicyRejected {
+                reason: "atomic modes refund the locked input; they do not slash a solver bond"
+                    .to_string(),
+            });
+        }
         self.transition(SettlementState::SolverSlashed)?;
-        let amount = if self.quote.settlement_mode == SettlementMode::BondedSolverRfq {
-            self.quote.solver_bond_amount
-        } else {
-            0
-        };
-        self.slashed_amount = amount;
-        Ok(amount)
+        self.slashed_amount = self.quote.solver_bond_amount;
+        Ok(self.slashed_amount)
     }
 }
 
@@ -253,6 +293,8 @@ fn compute_intent_id(
 pub struct SettlementBook {
     intents: BTreeMap<[u8; 32], SettlementIntent>,
     spent_intents: BTreeSet<[u8; 32]>,
+    used_quote_ids: BTreeSet<[u8; 32]>,
+    used_nonces: BTreeSet<[u8; 32]>,
 }
 
 impl SettlementBook {
@@ -268,7 +310,19 @@ impl SettlementBook {
                 kind: "intent_id".to_string(),
             });
         }
+        if self.used_quote_ids.contains(&intent.quote.quote_id) {
+            return Err(RouterError::ReplayDetected {
+                kind: "quote_id".to_string(),
+            });
+        }
+        if self.used_nonces.contains(&intent.quote.nonce) {
+            return Err(RouterError::ReplayDetected {
+                kind: "nonce".to_string(),
+            });
+        }
         let id = intent.intent_id;
+        self.used_quote_ids.insert(intent.quote.quote_id);
+        self.used_nonces.insert(intent.quote.nonce);
         self.intents.insert(id, intent);
         Ok(id)
     }
@@ -306,12 +360,17 @@ mod tests {
     use crate::rfq::SolverQuote;
 
     fn dest_xmr() -> RailAddress {
-        RailAddress::parse(Rail::Monero, format!("8{}", "A".repeat(94)), true).unwrap()
+        RailAddress::parse(
+            Rail::Monero,
+            crate::addr::encode_monero_address(0x2a, &[0x11; 32], &[0x22; 32]),
+            true,
+        )
+        .unwrap()
     }
 
     fn quote(mode: SettlementMode, bond: u128) -> SolverQuote {
-        SolverQuote {
-            quote_id: [7u8; 32],
+        let mut q = SolverQuote {
+            quote_id: [0u8; 32],
             request_id: [8u8; 32],
             solver_id: "solver-a".to_string(),
             input_amount: 200,
@@ -322,7 +381,9 @@ mod tests {
             settlement_mode: mode,
             solver_bond_amount: bond,
             nonce: [9u8; 32],
-        }
+        };
+        q.quote_id = q.compute_quote_id();
+        q
     }
 
     #[test]
@@ -342,6 +403,7 @@ mod tests {
             preimage: b"preimage-1".to_vec(),
             delivery_timeout_secs: 30,
             trustless_only: true,
+            now_unix: 20,
         })
         .unwrap();
         assert!(intent.finalize().is_err());
@@ -359,12 +421,13 @@ mod tests {
         let mut intent = SettlementIntent::open(SettlementOpen {
             direction: IntentDirection::Inbound,
             quote: q,
-            source_asset: AssetId::new(Rail::Aleo, "USDCx", true).unwrap(),
+            source_asset: AssetId::new(Rail::Aleo, "USDCx", false).unwrap(),
             target_asset: AssetId::new(Rail::Monero, "XMR", true).unwrap(),
             destination: dest_xmr(),
             preimage: b"preimage-2".to_vec(),
             delivery_timeout_secs: 10,
-            trustless_only: true,
+            trustless_only: false,
+            now_unix: 20,
         })
         .unwrap();
         intent.lock_input(20).unwrap();
@@ -372,5 +435,70 @@ mod tests {
         intent.mark_default(30).unwrap();
         assert_eq!(intent.slash_solver().unwrap(), need);
         assert!(intent.slash_solver().is_err());
+        intent.refund().unwrap();
+        assert_eq!(intent.state, SettlementState::Refunded);
+    }
+
+    #[test]
+    fn atomic_timeout_refunds_locked_input() {
+        let q = quote(SettlementMode::DirectAtomic, 0);
+        let mut intent = SettlementIntent::open(SettlementOpen {
+            direction: IntentDirection::Outbound,
+            quote: q,
+            source_asset: AssetId::new(Rail::Monero, "XMR", true).unwrap(),
+            target_asset: AssetId::new(Rail::BitcoinL1, "BTC", true).unwrap(),
+            destination: RailAddress::parse(
+                Rail::BitcoinL1,
+                "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+                true,
+            )
+            .unwrap(),
+            preimage: b"preimage-atomic".to_vec(),
+            delivery_timeout_secs: 10,
+            trustless_only: true,
+            now_unix: 20,
+        })
+        .unwrap();
+        assert!(intent.lock_input(9).is_err());
+        intent.lock_input(20).unwrap();
+        intent.mark_default(30).unwrap();
+        assert!(intent.slash_solver().is_err());
+        intent.refund().unwrap();
+        assert_eq!(intent.state, SettlementState::Refunded);
+    }
+
+    #[test]
+    fn open_rejects_expired_tampered_terms_and_rail_mismatch() {
+        let q = quote(SettlementMode::DirectAtomic, 0);
+        let dest = RailAddress::parse(
+            Rail::BitcoinL1,
+            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+            true,
+        )
+        .unwrap();
+        let base = SettlementOpen {
+            direction: IntentDirection::Outbound,
+            quote: q.clone(),
+            source_asset: AssetId::new(Rail::Monero, "XMR", true).unwrap(),
+            target_asset: AssetId::new(Rail::BitcoinL1, "BTC", true).unwrap(),
+            destination: dest.clone(),
+            preimage: b"preimage-open".to_vec(),
+            delivery_timeout_secs: 10,
+            trustless_only: true,
+            now_unix: 20,
+        };
+        SettlementIntent::open(base.clone()).unwrap();
+
+        let mut expired = base.clone();
+        expired.now_unix = 100;
+        assert!(SettlementIntent::open(expired).is_err());
+
+        let mut tampered = base.clone();
+        tampered.quote.input_amount = 201;
+        assert!(SettlementIntent::open(tampered).is_err());
+
+        let mut bad_rail = base;
+        bad_rail.destination = dest_xmr();
+        assert!(SettlementIntent::open(bad_rail).is_err());
     }
 }

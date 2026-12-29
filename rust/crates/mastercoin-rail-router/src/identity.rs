@@ -11,7 +11,7 @@ const PUB_DOMAIN: &[u8] = b"Mastercoin:RailRouter:pub:v1";
 const ID_DOMAIN: &[u8] = b"Mastercoin:RailRouter:id:v1";
 
 /// Per-index rail key material derived from the master seed.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RailKeyMaterial {
     pub rail: Rail,
     pub index: u32,
@@ -19,6 +19,18 @@ pub struct RailKeyMaterial {
     pub view_secret: [u8; 32],
     /// One-way public descriptor safe to publish in a contact card.
     pub public_descriptor: [u8; 32],
+}
+
+impl core::fmt::Debug for RailKeyMaterial {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RailKeyMaterial")
+            .field("rail", &self.rail)
+            .field("index", &self.index)
+            .field("spend_secret", &"[redacted]")
+            .field("view_secret", &"[redacted]")
+            .field("public_descriptor", &self.public_descriptor)
+            .finish()
+    }
 }
 
 /// Deterministic multi-rail key derivation.
@@ -236,47 +248,41 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-/// Derive a format-valid placeholder receive string from key material.
-/// Wallets replace these with rail-native encodings; the router uses them
-/// so profiles can be constructed without chain I/O.
+/// Receive-address derivation is refused: this crate does not hold the
+/// rail-native public-key encoders needed to emit spendable addresses.
+/// Callers must supply a checksum-validated [`RailAddress`].
+///
+/// Placeholder strings are never emitted outside `cfg(test)`.
 pub fn descriptor_receive_address(material: &RailKeyMaterial) -> Result<RailAddress, RouterError> {
-    let hex = hex_encode(&material.public_descriptor);
-    let value = match &material.rail {
-        Rail::MastercoinShielded => format!("msc1{}", bech32_from_hex(&hex, 58)),
-        Rail::BitcoinL1 => format!("bc1{}", bech32_from_hex(&hex, 38)),
-        Rail::BitcoinLightning => format!("lnbc1{}", bech32_from_hex(&hex, 40)),
-        Rail::Monero => {
-            let prefix = if material.index == 0 { '4' } else { '8' };
-            format!("{prefix}{}", base58_from_hex(&hex, 94))
+    let _ = material;
+    Err(RouterError::DerivationFailed {
+        reason: "rail-native receive address derivation is not available in this crate; supply a checksum-validated address".to_string(),
+    })
+}
+
+/// Test-only unspendable fixture. Never compiled into production builds.
+#[cfg(test)]
+pub fn test_placeholder_address(rail: Rail) -> RailAddress {
+    let value = match rail {
+        Rail::MastercoinShielded => {
+            let mut pk = [0u8; 32];
+            pk[0] = 1;
+            mastercoin_wire::unified_addr::encode_unified_address(
+                mastercoin_wire::unified_addr::UnifiedNetwork::Mainnet,
+                &mastercoin_wire::unified_addr::UnifiedReceiver::ShieldedStarkV0 { pk_hash: pk },
+            )
+            .expect("msc1 fixture")
         }
-        Rail::EthereumErc20 => format!("0x{}", &hex[..40]),
-        Rail::Aleo => format!("aleo1{}", bech32_from_hex(&hex, 58)),
-        Rail::Solana => base58_from_hex(&hex, 44),
-        Rail::Custom(_) => format!("cust{}", hex),
+        Rail::BitcoinL1 => "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4".to_string(),
+        Rail::Monero => crate::addr::encode_monero_address(0x2a, &[0x11; 32], &[0x22; 32]),
+        Rail::EthereumErc20 => "0x1111111111111111111111111111111111111111".to_string(),
+        Rail::Aleo => crate::addr::encode_bech32m("aleo", &[0x11; 32]),
+        Rail::Solana => mastercoin_wire::base58::encode(&[0x11; 32]),
+        Rail::BitcoinLightning | Rail::Custom(_) => {
+            panic!("no production placeholder; tests must supply a validated address")
+        }
     };
-    RailAddress::parse(material.rail.clone(), value, true)
-}
-
-fn bech32_from_hex(hex: &str, len: usize) -> String {
-    const CHARSET: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
-    let bytes = hex.as_bytes();
-    let mut out = String::with_capacity(len);
-    for i in 0..len {
-        let b = bytes[i % bytes.len()];
-        out.push(CHARSET[(b as usize) % CHARSET.len()] as char);
-    }
-    out
-}
-
-fn base58_from_hex(hex: &str, len: usize) -> String {
-    const CHARSET: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-    let bytes = hex.as_bytes();
-    let mut out = String::with_capacity(len);
-    for i in 0..len {
-        let b = bytes[i % bytes.len()];
-        out.push(CHARSET[(b as usize) % CHARSET.len()] as char);
-    }
-    out
+    RailAddress::parse(rail, value, true).expect("fixture address")
 }
 
 #[cfg(test)]
@@ -318,14 +324,15 @@ mod tests {
             .derive_rail_material(&Rail::MastercoinShielded, 0)
             .unwrap();
         let xmr = d.derive_rail_material(&Rail::Monero, 1).unwrap();
-        let msc_addr = descriptor_receive_address(&msc).unwrap();
+        assert!(descriptor_receive_address(&msc).is_err());
+        let msc_addr = test_placeholder_address(Rail::MastercoinShielded);
         let profile = UniversalPaymentProfile::new(
             d.identity_fingerprint(),
             Some(msc_addr.value.clone()),
             true,
             vec![
                 ProfileRailEntry {
-                    address: descriptor_receive_address(&xmr).unwrap(),
+                    address: test_placeholder_address(Rail::Monero),
                     policy: ReceivePolicy::HoldNative,
                     descriptor_hex: hex_encode(&xmr.public_descriptor),
                 },
@@ -342,5 +349,15 @@ mod tests {
         assert_eq!(j1, j2);
         assert!(j1.contains("\"trustless_only\":true"));
         assert!(profile.to_contact_card().starts_with("mscprofile1"));
+    }
+
+    #[test]
+    fn debug_redacts_spend_and_view_secrets() {
+        let d = ReferenceKeyDeriver::new(&seed()).unwrap();
+        let m = d.derive_rail_material(&Rail::EthereumErc20, 0).unwrap();
+        let dbg = format!("{m:?}");
+        assert!(dbg.contains("[redacted]"));
+        assert!(!dbg.contains(&hex_encode(&m.spend_secret)));
+        assert!(!dbg.contains(&hex_encode(&m.view_secret)));
     }
 }

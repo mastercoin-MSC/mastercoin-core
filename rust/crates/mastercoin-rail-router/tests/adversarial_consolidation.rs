@@ -13,24 +13,35 @@ fn owner() -> [u8; 32] {
     [0x11u8; 32]
 }
 
-fn msc1() -> RailAddress {
-    RailAddress::parse(
-        Rail::MastercoinShielded,
-        format!("msc1{}", "q".repeat(58)),
-        true,
+fn msc1_with(pk0: u8) -> RailAddress {
+    let mut pk = [0u8; 32];
+    pk[0] = pk0;
+    let value = mastercoin_wire::unified_addr::encode_unified_address(
+        mastercoin_wire::unified_addr::UnifiedNetwork::Mainnet,
+        &mastercoin_wire::unified_addr::UnifiedReceiver::ShieldedStarkV0 { pk_hash: pk },
     )
-    .unwrap()
+    .expect("msc1");
+    RailAddress::parse(Rail::MastercoinShielded, value, false).unwrap()
+}
+
+fn msc1() -> RailAddress {
+    msc1_with(1)
 }
 
 fn xmr_addr() -> RailAddress {
-    RailAddress::parse(Rail::Monero, format!("4{}", "A".repeat(94)), true).unwrap()
+    RailAddress::parse(
+        Rail::Monero,
+        mastercoin_rail_router::addr::encode_monero_address(0x12, &[0x11; 32], &[0x22; 32]),
+        false,
+    )
+    .unwrap()
 }
 
 fn susd_target() -> ConsolidationTarget {
     ConsolidationTarget {
         rail: Rail::MastercoinShielded,
         network: Network::Regtest,
-        asset: AssetId::new(Rail::MastercoinShielded, "SUSD", true).unwrap(),
+        asset: AssetId::new(Rail::MastercoinShielded, "SUSD", false).unwrap(),
         destination: msc1(),
         owner_id: owner(),
         destination_wallet_id: Some("dest".into()),
@@ -79,7 +90,7 @@ fn holding(
         wallet_id: wallet.into(),
         rail: rail.clone(),
         network: Network::Regtest,
-        asset: AssetId::new(rail, symbol, true).unwrap(),
+        asset: AssetId::new(rail, symbol, false).unwrap(),
         amount,
         access: HoldingAccess::Spendable,
         frozen: false,
@@ -124,15 +135,15 @@ fn quote_to_susd(
 fn quote_from(spec: QuoteSpec<'_>) -> ConsolidationQuote {
     let mut req = QuoteRequest {
         request_id: [0u8; 32],
-        source_asset: AssetId::new(spec.source_rail, spec.source_sym, true).unwrap(),
-        target_asset: AssetId::new(spec.target_rail, spec.target_sym, true).unwrap(),
+        source_asset: AssetId::new(spec.source_rail, spec.source_sym, false).unwrap(),
+        target_asset: AssetId::new(spec.target_rail, spec.target_sym, false).unwrap(),
         output_amount: spec.output,
         destination: spec.dest,
         max_fee_bps: 75,
         max_quote_ttl_secs: 180,
         allowed_modes: vec![SettlementMode::BondedSolverRfq],
         created_at: 1_000,
-        trustless_only: true,
+        trustless_only: false,
     };
     req.request_id = req.compute_request_id();
     let mut q = SolverQuote {
@@ -170,7 +181,7 @@ fn plan_susd(
         limits: &limits(),
         binding: &binding(),
         policy: None,
-        trustless_only: true,
+        trustless_only: false,
     })
 }
 
@@ -189,7 +200,8 @@ fn finalized_intent(
         destination: dest,
         preimage: preimage.to_vec(),
         delivery_timeout_secs: 30,
-        trustless_only: true,
+        trustless_only: false,
+        now_unix: 1_010,
     })
     .unwrap();
     intent.lock_input(1_010).unwrap();
@@ -260,7 +272,7 @@ fn native_xmr_target_keeps_xmr_and_moves_other_xmr_wallet() {
         limits: &limits(),
         binding: &binding(),
         policy: None,
-        trustless_only: true,
+        trustless_only: false,
     })
     .unwrap();
     let dest_leg = planned.legs.iter().find(|l| l.wallet_id == "dest").unwrap();
@@ -299,12 +311,7 @@ fn adversarial_rejects_cross_network_expired_duplicate_quote_reuse_and_unbound_d
     assert!(plan_susd(std::slice::from_ref(&h), &dup_quotes).is_err());
 
     let mut unbound = susd_target();
-    unbound.destination = RailAddress::parse(
-        Rail::MastercoinShielded,
-        format!("msc1{}", "z".repeat(58)),
-        true,
-    )
-    .unwrap();
+    unbound.destination = msc1_with(2);
     assert!(plan_consolidation(&PlanRequest {
         holdings: std::slice::from_ref(&h),
         target: &unbound,
@@ -312,7 +319,7 @@ fn adversarial_rejects_cross_network_expired_duplicate_quote_reuse_and_unbound_d
         limits: &limits(),
         binding: &binding(),
         policy: None,
-        trustless_only: true,
+        trustless_only: false,
     })
     .is_err());
 
@@ -325,7 +332,7 @@ fn adversarial_rejects_cross_network_expired_duplicate_quote_reuse_and_unbound_d
         limits: &limits(),
         binding: &binding(),
         policy: None,
-        trustless_only: true,
+        trustless_only: false,
     })
     .is_err());
 }
@@ -360,7 +367,7 @@ fn adversarial_slippage_fee_cap_overflow_and_wrapped_asset() {
         limits: &tight,
         binding: &binding(),
         policy: None,
-        trustless_only: true,
+        trustless_only: false,
     })
     .is_err());
 
@@ -400,7 +407,7 @@ fn adversarial_slippage_fee_cap_overflow_and_wrapped_asset() {
         limits: &wide,
         binding: &binding(),
         policy: None,
-        trustless_only: true,
+        trustless_only: false,
     })
     .is_err());
 
@@ -444,7 +451,8 @@ fn tracker_rejects_unfinalized_wrong_dest_and_tampered_plan_hash() {
         destination: planned.target.destination.clone(),
         preimage: b"p".to_vec(),
         delivery_timeout_secs: 30,
-        trustless_only: true,
+        trustless_only: false,
+        now_unix: 1_010,
     })
     .unwrap();
     assert!(exec
@@ -535,7 +543,7 @@ fn resume_and_partial_failure_keep_completed_work() {
         .unwrap();
     let intent = finalized_intent(
         &usdt_quote.quote,
-        AssetId::new(Rail::EthereumErc20, "USDT", true).unwrap(),
+        AssetId::new(Rail::EthereumErc20, "USDT", false).unwrap(),
         planned.target.asset.clone(),
         planned.target.destination.clone(),
         b"usdt",

@@ -883,7 +883,7 @@ fn validate_target(
             reason: "destination is not bound to the user".to_string(),
         });
     }
-    if trustless_only && is_custodial_wrapped_symbol(&target.asset.symbol) {
+    if is_custodial_wrapped_symbol(&target.asset.symbol) {
         return Err(RouterError::CustodialWrappedAsset {
             symbol: target.asset.symbol.clone(),
         });
@@ -902,6 +902,11 @@ fn validate_holding(
 ) -> Result<(), RouterError> {
     validate_wallet_id(&holding.wallet_id)?;
     holding.asset.validate(trustless_only)?;
+    if is_custodial_wrapped_symbol(&holding.asset.symbol) {
+        return Err(RouterError::CustodialWrappedAsset {
+            symbol: holding.asset.symbol.clone(),
+        });
+    }
     if holding.asset.rail != holding.rail {
         return Err(RouterError::PolicyRejected {
             reason: "holding asset rail mismatch".to_string(),
@@ -1342,24 +1347,35 @@ mod tests {
         [0xABu8; 32]
     }
 
-    fn msc1() -> RailAddress {
-        RailAddress::parse(
-            Rail::MastercoinShielded,
-            format!("msc1{}", "q".repeat(58)),
-            true,
+    fn msc1_with(pk0: u8) -> RailAddress {
+        let mut pk = [0u8; 32];
+        pk[0] = pk0;
+        let value = mastercoin_wire::unified_addr::encode_unified_address(
+            mastercoin_wire::unified_addr::UnifiedNetwork::Mainnet,
+            &mastercoin_wire::unified_addr::UnifiedReceiver::ShieldedStarkV0 { pk_hash: pk },
         )
-        .unwrap()
+        .expect("msc1");
+        RailAddress::parse(Rail::MastercoinShielded, value, false).unwrap()
+    }
+
+    fn msc1() -> RailAddress {
+        msc1_with(1)
     }
 
     fn xmr_addr() -> RailAddress {
-        RailAddress::parse(Rail::Monero, format!("8{}", "A".repeat(94)), true).unwrap()
+        RailAddress::parse(
+            Rail::Monero,
+            crate::addr::encode_monero_address(0x12, &[0x11; 32], &[0x22; 32]),
+            false,
+        )
+        .unwrap()
     }
 
     fn susd_target() -> ConsolidationTarget {
         ConsolidationTarget {
             rail: Rail::MastercoinShielded,
             network: Network::Regtest,
-            asset: AssetId::new(Rail::MastercoinShielded, "SUSD", true).unwrap(),
+            asset: AssetId::new(Rail::MastercoinShielded, "SUSD", false).unwrap(),
             destination: msc1(),
             owner_id: owner(),
             destination_wallet_id: Some("wallet-dest".to_string()),
@@ -1396,7 +1412,7 @@ mod tests {
             wallet_id: wallet.to_string(),
             rail: rail.clone(),
             network: Network::Regtest,
-            asset: AssetId::new(rail, symbol, true).unwrap(),
+            asset: AssetId::new(rail, symbol, false).unwrap(),
             amount,
             access: HoldingAccess::Spendable,
             frozen: false,
@@ -1416,8 +1432,8 @@ mod tests {
         let dest = msc1();
         let mut req = QuoteRequest {
             request_id: [0u8; 32],
-            source_asset: AssetId::new(source_rail, source_sym, true).unwrap(),
-            target_asset: AssetId::new(Rail::MastercoinShielded, "SUSD", true).unwrap(),
+            source_asset: AssetId::new(source_rail, source_sym, false).unwrap(),
+            target_asset: AssetId::new(Rail::MastercoinShielded, "SUSD", false).unwrap(),
             output_amount: output,
             destination: dest,
             max_fee_bps: 75,
@@ -1427,7 +1443,7 @@ mod tests {
                 SettlementMode::BondedSolverRfq,
             ],
             created_at: 1_000,
-            trustless_only: true,
+            trustless_only: false,
         };
         req.request_id = req.compute_request_id();
         let bond = required_bond(output).unwrap();
@@ -1467,7 +1483,7 @@ mod tests {
             limits: &limits(),
             binding: &binding(),
             policy: None,
-            trustless_only: true,
+            trustless_only: false,
         })
     }
 
@@ -1553,12 +1569,7 @@ mod tests {
         assert!(plan(&[dup.clone(), dup], &quotes, &susd_target()).is_err());
 
         let mut unbound = susd_target();
-        unbound.destination = RailAddress::parse(
-            Rail::MastercoinShielded,
-            format!("msc1{}", "p".repeat(58)),
-            true,
-        )
-        .unwrap();
+        unbound.destination = msc1_with(2);
         let ok_h = holding("wallet-btc", Rail::BitcoinL1, "BTC", 100_000, None);
         assert!(plan(std::slice::from_ref(&ok_h), &quotes, &unbound).is_err());
 
@@ -1640,7 +1651,8 @@ mod tests {
             destination: planned.target.destination.clone(),
             preimage: b"btc-to-susd".to_vec(),
             delivery_timeout_secs: 60,
-            trustless_only: true,
+            trustless_only: false,
+            now_unix: 1_010,
         })
         .unwrap();
         let unfinished = LegEvidence::Settlement {
@@ -1693,12 +1705,13 @@ mod tests {
         let mut intent = SettlementIntent::open(crate::settlement::SettlementOpen {
             direction: crate::settlement::IntentDirection::Outbound,
             quote: xmr_quote.quote.clone(),
-            source_asset: AssetId::new(Rail::Monero, "XMR", true).unwrap(),
+            source_asset: AssetId::new(Rail::Monero, "XMR", false).unwrap(),
             target_asset: planned.target.asset.clone(),
             destination: planned.target.destination.clone(),
             preimage: b"xmr-to-susd".to_vec(),
             delivery_timeout_secs: 60,
-            trustless_only: true,
+            trustless_only: false,
+            now_unix: 1_010,
         })
         .unwrap();
         intent.lock_input(1_010).unwrap();
@@ -1738,7 +1751,7 @@ mod tests {
             limits: &limits(),
             binding: &binding(),
             policy: None,
-            trustless_only: true,
+            trustless_only: false,
         })
         .is_err());
 

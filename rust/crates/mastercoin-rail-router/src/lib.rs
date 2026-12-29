@@ -11,6 +11,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod addr;
 pub mod consolidate;
 pub mod error;
 pub mod hash;
