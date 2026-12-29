@@ -94,6 +94,15 @@ class VerifySwapSafetyTests(unittest.TestCase):
         self.assertFalse(r2.safe_to_sign)
         self.assertTrue(any("timelock_margin" in e for e in r2.errors))
 
+    def test_btc_locks_first_null_fails_closed(self) -> None:
+        sheet = valid_btc_evm_mainnet()
+        sheet["btc_locks_first"] = None
+        sheet["btc_timelock_blocks"] = 36
+        sheet["evm_timelock_secs"] = 10_800
+        r = vss.verify_swap_sheet(sheet)
+        self.assertFalse(r.safe_to_sign, r.errors)
+        self.assertTrue(any("btc_locks_first" in e for e in r.errors))
+
     def test_btc_locks_first_string_false_fails_closed(self) -> None:
         sheet = valid_btc_evm_mainnet()
         sheet["btc_locks_first"] = "false"

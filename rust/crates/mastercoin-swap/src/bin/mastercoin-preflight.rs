@@ -65,12 +65,12 @@ impl CliArgs {
         let mut i = 0;
         while i < args.len() {
             let raw = &args[i];
+            if !raw.starts_with("--") {
+                return Err("unexpected positional argument".into());
+            }
             if raw.contains('=') {
                 let name = raw.split_once('=').map(|(k, _)| k).unwrap_or("--flag");
                 return Err(format!("unsupported --flag=value form for {name}"));
-            }
-            if !raw.starts_with("--") {
-                return Err("unexpected positional argument".into());
             }
             if !allowed.contains(&raw.as_str()) && !switches.contains(&raw.as_str()) {
                 return Err(format!("unknown flag {raw}"));
@@ -735,6 +735,10 @@ fn main() -> ExitCode {
         print!("{}", usage());
         return ExitCode::SUCCESS;
     }
+    if let Err(e) = reject_raw_secret_flags(&args[1..]) {
+        eprintln!("error: {e}");
+        return ExitCode::from(1);
+    }
     let cmd = args[1].as_str();
     let rest = &args[2..];
     let json = rest.iter().any(|a| a == "--json");
@@ -743,7 +747,7 @@ fn main() -> ExitCode {
         "btc-msc" => run_btc_msc(rest),
         "btc-usdt-arb" => run_btc_usdt_arb(rest),
         "shielded-vault" => run_shielded_vault(rest),
-        other => Err(format!("unknown subcommand '{other}'\n\n{}", usage())),
+        _ => Err(format!("unknown subcommand\n\n{}", usage())),
     };
     match res {
         Ok(receipt) => emit_receipt(&receipt, json),

@@ -81,9 +81,10 @@ def _check_xonly_pubkey(val: Any, field: str, errors: List[str]) -> Optional[str
     return h
 
 
-def _require_bool(val: Any, field: str, errors: List[str], default: bool) -> Optional[bool]:
-    if val is None:
+def _require_bool(sheet: Dict[str, Any], field: str, errors: List[str], default: bool) -> Optional[bool]:
+    if field not in sheet:
         return default
+    val = sheet[field]
     if not isinstance(val, bool):
         errors.append(f"{field}: must be a JSON boolean")
         return None
@@ -208,7 +209,7 @@ def verify_swap_sheet(sheet: Dict[str, Any]) -> SwapSafetyReport:
         checked.append("evm_escrow_bytecode_pin")
 
         evm_lock_secs = _require_pos_int(sheet.get("evm_timelock_secs"), "evm_timelock_secs", errors)
-        btc_locks_first = _require_bool(sheet.get("btc_locks_first"), "btc_locks_first", errors, True)
+        btc_locks_first = _require_bool(sheet, "btc_locks_first", errors, True)
         if btc_lock_blocks is not None and evm_lock_secs is not None and btc_locks_first is not None:
             btc_lock_secs = btc_lock_blocks * BTC_BLOCK_SECS
             if btc_locks_first:
@@ -235,7 +236,7 @@ def verify_swap_sheet(sheet: Dict[str, Any]) -> SwapSafetyReport:
         counter_block_secs = _require_pos_int(
             sheet.get("counter_block_secs"), "counter_block_secs", errors
         )
-        btc_locks_first = _require_bool(sheet.get("btc_locks_first"), "btc_locks_first", errors, True)
+        btc_locks_first = _require_bool(sheet, "btc_locks_first", errors, True)
         if (
             btc_lock_blocks is not None
             and counter_lock_blocks is not None

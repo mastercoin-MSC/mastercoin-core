@@ -1087,4 +1087,26 @@ fn test_preflight_cli_rejects_malformed_flags_without_echoing_secrets() {
     let stderr = String::from_utf8_lossy(&echoed.stderr);
     assert!(stderr.contains("unexpected positional argument"), "{stderr}");
     assert!(!stderr.contains(positional), "positional value leaked: {stderr}");
+
+    let b64 = "dGVzdHNlY3JldGtleWZvcnByZWZsaWdodGF1ZGl0MTI=";
+    let b64_out = Command::new(bin)
+        .args(["btc-msc", b64])
+        .output()
+        .expect("base64 positional");
+    assert_eq!(b64_out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&b64_out.stderr);
+    assert!(stderr.contains("unexpected positional argument"), "{stderr}");
+    assert!(!stderr.contains("dGVzdHNlY3JldGtleWZvcnByZWZsaWdodGF1ZGl0MTI"), "{stderr}");
+
+    let pre = Command::new(bin)
+        .args([
+            &format!("--adaptor-secret={secret}"),
+            "btc-msc",
+        ])
+        .output()
+        .expect("pre-subcommand secret");
+    assert_eq!(pre.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&pre.stderr);
+    assert!(stderr.contains("raw adaptor secret"), "{stderr}");
+    assert!(!stderr.contains(&secret), "pre-subcommand secret leaked: {stderr}");
 }
