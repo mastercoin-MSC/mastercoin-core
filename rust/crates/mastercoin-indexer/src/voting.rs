@@ -608,6 +608,7 @@ mod tests {
             stm_outputs: BTreeMap::new(),
             raw_payload,
             payload,
+            fee_paid: 0,
         }
     }
 

@@ -823,6 +823,7 @@ function scrubUnlockedDomAndLock() {
   $("uri-output").textContent = "";
   $("uri-output").classList.add("hidden");
   $("vault-fp").textContent = "—";
+  window.dispatchEvent(new Event("mastercoin-wallet-locked"));
 }
 
 function refreshEstimate() {

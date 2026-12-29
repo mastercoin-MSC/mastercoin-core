@@ -518,6 +518,20 @@ input:focus, textarea:focus, select:focus, button:focus-visible, a:focus-visible
   .wallet-card, .settings-card { padding: 22px; }
 }
 
+#view-dev label { margin-top: 0.7rem; }
+.roll-badges { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-top: 0.7rem; }
+.risk-badge {
+  display: inline-block;
+  font-size: 0.74rem;
+  font-weight: 750;
+  letter-spacing: 0.04em;
+  padding: 0.22rem 0.55rem;
+  border-radius: 999px;
+}
+.risk-badge.warn { color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, var(--sheet)); }
+.risk-badge.ok { color: var(--brand); background: color-mix(in srgb, var(--brand) 12%, var(--sheet)); }
+#view-dev .banner { width: auto; margin: 0.8rem 0 0; }
+
 .lookup-sheet { max-width: 640px; }
 .lookup-sheet .lede + .lede { margin-top: 0.7rem; }
 .lookup-sheet .banner { width: auto; margin: 1rem 0 0; }
