@@ -998,10 +998,23 @@ pub fn resume_swap_from_journal(
                 effective_btc_sweep_min_confs(rec.btc_min_confs),
             ) {
                 Ok(Some(proof)) => {
-                    rec.phase = SwapPhase::BtcRefunded;
-                    rec.scrub_after_confirmed_spend(&proof)?;
-                    journal.save(&rec)?;
-                    return Ok(rec);
+                    // A confirmed BTC refund is not the end of a taker swap
+                    // that still holds a live XMR lock. Keep recovery secrets
+                    // and fall through so the refund witness can reveal the
+                    // maker share and the XMR can be swept.
+                    let taker_needs_xmr_refund = rec.role == SwapRole::Taker
+                        && xmr_rpc.is_some()
+                        && rec.xmr_lock_txid.is_some()
+                        && rec.xmr_refund_sweep_txid.is_none();
+                    if taker_needs_xmr_refund {
+                        rec.phase = SwapPhase::BtcRefundBroadcast;
+                        journal.save(&rec)?;
+                    } else {
+                        rec.phase = SwapPhase::BtcRefunded;
+                        rec.scrub_after_confirmed_spend(&proof)?;
+                        journal.save(&rec)?;
+                        return Ok(rec);
+                    }
                 }
                 Ok(None) => {
                     journal.save(&rec)?;
