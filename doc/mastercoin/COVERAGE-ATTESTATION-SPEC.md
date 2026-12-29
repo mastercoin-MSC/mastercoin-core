@@ -95,8 +95,8 @@ Fixed-width concatenation, big-endian integers:
 | `policy_commitment` | 32 B | Must not be all-zero |
 | `coverage_ceiling` | 8 B `u64` | Must be `> 0` |
 | `reserve_floor_commitment` | 32 B | Must equal the signed `ReserveProof.commitment` |
-| `valid_from` | 8 B `u64` | Unix seconds |
-| `valid_until` | 8 B `u64` | Must be `> valid_from` |
+| `valid_from` | 8 B `u64` | Unix seconds; must be `>= 1` |
+| `valid_until` | 8 B `u64` | Must be `> valid_from` and `>= 1` |
 | `revocation_epoch` | 8 B `u64` | Must equal the signed bitmap epoch |
 
 The signed digest is:
@@ -175,8 +175,9 @@ policy instantly. Verifiers MUST pin freshness from a trusted channel:
 - `UnderwriterRegistry`: underwriter registered; presented epoch equals the
   registered latest epoch; presented `merkle_root` equals the registered root.
   `register` rejects a same-epoch root change.
-- Or a host-supplied `FreshnessAnchor` (`min_revocation_epoch` +
-  `expected_merkle_root`) that the presented bitmap MUST match exactly.
+- Or a host-supplied `FreshnessAnchor` (`expected_underwriter_pubkey` +
+  `min_revocation_epoch` + `expected_merkle_root`) that the presented
+  underwriter and bitmap MUST match exactly. An unpinned issuer fails closed.
 
 A presenter-supplied triple with no host pin fails closed. Yesterday's
 epoch-matched bitmap cannot satisfy a pin taken from a newer publication.
@@ -189,7 +190,8 @@ epoch-matched bitmap cannot satisfy a pin taken from a newer publication.
 
 1. Underwriter, holder, and reserve pubkeys parse as compressed secp256k1 points.
 2. `CoverageAttestation` signature verifies under `underwriter_pubkey`.
-3. `valid_from <= now_unix <= valid_until` (not-yet-valid and expired both reject).
+3. `now_unix >= 1` and `valid_from <= now_unix <= valid_until` (zero time,
+   not-yet-valid, and expired all reject).
 4. Signed `RevocationBitmap` verifies; epochs match; `policy_index` is in range
    and the bit is clear.
 5. `coverage_ceiling >= requested_amount` (under-insured escrow / claim rejects).
@@ -197,7 +199,8 @@ epoch-matched bitmap cannot satisfy a pin taken from a newer publication.
 7. `ReserveProof` recomputes, verifies, matches `reserve_floor_commitment`,
    and `ReserveProof.epoch == CoverageAttestation.revocation_epoch`.
 8. Freshness is mandatory: either a registered `UnderwriterRegistry` pin or a
-   host `FreshnessAnchor`. Missing, stale, or root-mismatched pins reject.
+   host `FreshnessAnchor`. Missing, stale, issuer-mismatched, or
+   root-mismatched pins reject. If both pins are supplied, both MUST pass.
 
 Any error returns `Err`. There is no anonymous fallback and no "treat as
 uninsured but continue" path.
@@ -218,7 +221,7 @@ inside Omni Class C `AnyData` (Type `200`):
 | `5` | 1 B | `version` | Must equal `1` |
 | `6..14` | 8 B | `epoch` | Must be `>= 1` |
 | `14..46` | 32 B | `state_root` | `tagged_hash("MC_COVERAGE_STATE_V1", reserve_commitment \|\| revocation_merkle_root \|\| attestation_digest)`; not all-zero |
-| `46..52` | 6 B | `expiry_unix` | `u48`; reject if `now_unix > expiry_unix` |
+| `46..52` | 6 B | `expiry_unix` | `u48`; reject if `now_unix == 0` or `now_unix > expiry_unix` |
 | `52..72` | 20 B | `underwriter_id` | First 20 bytes of `SHA256(underwriter_pubkey)`; not all-zero |
 
 The L1 anchor timestamps the off-chain objects. ECDSA verification of the
@@ -272,10 +275,12 @@ wasm_verify_coverage_attestation(params_json) -> {"ok":true,...} | {"ok":false,"
 The entrypoint uses the same fail-closed Rust verifier. JSON integers are
 parsed as `u64` (no IEEE-754 truncation). Hex fields are fixed-width.
 
-The host MUST supply `min_revocation_epoch` and
-`expected_revocation_merkle_root_hex` from a trusted channel, plus the holder
-opening (`holder_pubkey_hex`, `policy_document_hash_hex`, `holder_salt_hex`).
-The presenter-supplied triple alone is not sufficient.
+The host MUST supply `now_unix`, `expected_underwriter_pubkey_hex`,
+`min_revocation_epoch`, and `expected_revocation_merkle_root_hex` from a
+trusted channel, plus the holder opening (`holder_pubkey_hex`,
+`policy_document_hash_hex`, `holder_salt_hex`). These pin fields MUST NOT be
+copied from the presenter blob. The presenter-supplied triple alone is not
+sufficient. `now_unix == 0` fails closed.
 
 ---
 
@@ -290,4 +295,5 @@ The presenter-supplied triple alone is not sufficient.
 
 Adversarial tests cover forged underwriter signatures, expired policies,
 revoked bitmap bits, under-insured amounts, mismatched holder commitments,
-and tampered reserve commitments.
+tampered reserve commitments, missing or stale freshness pins, unpinned
+issuers, and zero timestamps.

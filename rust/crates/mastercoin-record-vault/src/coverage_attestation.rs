@@ -40,9 +40,10 @@ pub struct HolderOpening {
 }
 
 /// Host-supplied freshness pin from a trusted channel (not the presenter).
-/// The presented bitmap epoch and Merkle root MUST match this pin.
+/// The presented underwriter, bitmap epoch, and Merkle root MUST match this pin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FreshnessAnchor {
+    pub expected_underwriter_pubkey: [u8; 33],
     pub min_revocation_epoch: u64,
     pub expected_merkle_root: [u8; 32],
 }
@@ -115,7 +116,10 @@ impl CoverageAttestation {
         if self.coverage_ceiling == 0 {
             return Err("coverage_ceiling must be > 0".to_string());
         }
-        if self.valid_until <= self.valid_from {
+        if self.valid_from == 0 {
+            return Err("valid_from must be >= 1".to_string());
+        }
+        if self.valid_until == 0 || self.valid_until <= self.valid_from {
             return Err("valid_until must be > valid_from".to_string());
         }
         if self.revocation_epoch == 0 {
@@ -175,6 +179,9 @@ pub fn verify_coverage_attestation(req: &CoverageVerifyRequest<'_>) -> Result<()
     let att = req.attestation;
     verify_attestation_signature(att)?;
 
+    if req.now_unix == 0 {
+        return Err("now_unix must be >= 1".to_string());
+    }
     if req.now_unix < att.valid_from {
         return Err("coverage not yet valid".to_string());
     }
@@ -236,25 +243,47 @@ pub fn verify_coverage_attestation(req: &CoverageVerifyRequest<'_>) -> Result<()
                 "freshness required: supply UnderwriterRegistry or FreshnessAnchor".to_string(),
             );
         }
-        (Some(registry), _) => registry.check_bitmap(att, req.revocation)?,
-        (None, Some(fresh)) => {
-            if fresh.min_revocation_epoch == 0 {
-                return Err("min_revocation_epoch must be >= 1".to_string());
+        (registry, freshness) => {
+            if let Some(registry) = registry {
+                registry.check_bitmap(att, req.revocation)?;
             }
-            if req.revocation.epoch < fresh.min_revocation_epoch
-                || att.revocation_epoch < fresh.min_revocation_epoch
-            {
-                return Err("stale revocation bitmap".to_string());
-            }
-            if req.revocation.epoch != fresh.min_revocation_epoch {
-                return Err("presented revocation epoch is not the pinned latest".to_string());
-            }
-            if !ct_eq32(&req.revocation.merkle_root, &fresh.expected_merkle_root) {
-                return Err(
-                    "presented revocation merkle_root does not match freshness pin".to_string(),
-                );
+            if let Some(fresh) = freshness {
+                check_freshness_anchor(att, req.reserve_proof, req.revocation, fresh)?;
             }
         }
+    }
+    Ok(())
+}
+
+fn check_freshness_anchor(
+    att: &CoverageAttestation,
+    reserve: &ReserveProof,
+    revocation: &RevocationBitmap,
+    fresh: &FreshnessAnchor,
+) -> Result<(), String> {
+    validate_compressed_pubkey(&fresh.expected_underwriter_pubkey)?;
+    if fresh.expected_underwriter_pubkey != att.underwriter_pubkey
+        || fresh.expected_underwriter_pubkey != reserve.underwriter_pubkey
+        || fresh.expected_underwriter_pubkey != revocation.underwriter_pubkey
+    {
+        return Err("underwriter is not the host-pinned issuer".to_string());
+    }
+    if fresh.min_revocation_epoch == 0 {
+        return Err("min_revocation_epoch must be >= 1".to_string());
+    }
+    if is_zero32(&fresh.expected_merkle_root) {
+        return Err("freshness merkle_root must not be all-zero".to_string());
+    }
+    if revocation.epoch < fresh.min_revocation_epoch
+        || att.revocation_epoch < fresh.min_revocation_epoch
+    {
+        return Err("stale revocation bitmap".to_string());
+    }
+    if revocation.epoch != fresh.min_revocation_epoch {
+        return Err("presented revocation epoch is not the pinned latest".to_string());
+    }
+    if !ct_eq32(&revocation.merkle_root, &fresh.expected_merkle_root) {
+        return Err("presented revocation merkle_root does not match freshness pin".to_string());
     }
     Ok(())
 }
@@ -286,6 +315,9 @@ pub fn verify_coverage_attestation_json(params_json: &str) -> Result<String, Str
     use crate::json::{json_req_str, json_req_u64};
 
     let now_unix = json_req_u64(params_json, "now_unix")?;
+    if now_unix == 0 {
+        return Err("now_unix must be >= 1".to_string());
+    }
     let requested_amount = json_req_u64(params_json, "requested_amount")?;
     let holder_policy_commitment = parse_hex_fixed::<32>(
         &json_req_str(params_json, "holder_policy_commitment_hex")?,
@@ -306,6 +338,10 @@ pub fn verify_coverage_attestation_json(params_json: &str) -> Result<String, Str
         )?,
     };
     let freshness = FreshnessAnchor {
+        expected_underwriter_pubkey: parse_hex_fixed::<33>(
+            &json_req_str(params_json, "expected_underwriter_pubkey_hex")?,
+            "expected_underwriter_pubkey_hex",
+        )?,
         min_revocation_epoch: json_req_u64(params_json, "min_revocation_epoch")?,
         expected_merkle_root: parse_hex_fixed::<32>(
             &json_req_str(params_json, "expected_revocation_merkle_root_hex")?,

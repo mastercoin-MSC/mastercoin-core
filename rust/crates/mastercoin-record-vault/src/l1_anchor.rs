@@ -76,6 +76,9 @@ pub fn encode_mccv1(anchor: &CoverageL1Anchor) -> Result<[u8; MCCV1_WIRE_BYTES],
 
 /// Decode and validate a 72-byte `MCCV1` body. Fail-closed on expiry.
 pub fn decode_mccv1(bytes: &[u8], now_unix: u64) -> Result<CoverageL1Anchor, String> {
+    if now_unix == 0 {
+        return Err("MCCV1 now_unix must be >= 1".to_string());
+    }
     if bytes.len() != MCCV1_WIRE_BYTES {
         return Err("MCCV1 body must be exactly 72 bytes".to_string());
     }

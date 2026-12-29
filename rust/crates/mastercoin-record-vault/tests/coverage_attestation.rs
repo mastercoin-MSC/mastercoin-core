@@ -84,6 +84,7 @@ fn fixture() -> Fixture {
     .unwrap();
 
     let freshness = FreshnessAnchor {
+        expected_underwriter_pubkey: uw_pk,
         min_revocation_epoch: revocation.epoch,
         expected_merkle_root: revocation.merkle_root,
     };
@@ -300,6 +301,7 @@ fn json_fixture(f: &Fixture) -> String {
             "\"holder_pubkey_hex\":\"{hpk}\",",
             "\"policy_document_hash_hex\":\"{doch}\",",
             "\"holder_salt_hex\":\"{salt}\",",
+            "\"expected_underwriter_pubkey_hex\":\"{expuw}\",",
             "\"min_revocation_epoch\":{minep},",
             "\"expected_revocation_merkle_root_hex\":\"{exproot}\",",
             "\"underwriter_pubkey_hex\":\"{uw}\",",
@@ -332,6 +334,7 @@ fn json_fixture(f: &Fixture) -> String {
         hpk = hex::encode(&f.holder_opening.holder_pubkey),
         doch = hex::encode(&f.holder_opening.policy_document_hash),
         salt = hex::encode(&f.holder_opening.salt),
+        expuw = hex::encode(&f.freshness.expected_underwriter_pubkey),
         minep = f.freshness.min_revocation_epoch,
         exproot = hex::encode(&f.freshness.expected_merkle_root),
         uw = hex::encode(&f.attestation.underwriter_pubkey),
@@ -473,4 +476,132 @@ fn json_missing_freshness_pin_fails_closed() {
         err.contains("min_revocation_epoch") || err.contains("missing"),
         "{err}"
     );
+}
+
+#[test]
+fn zero_now_unix_fails_closed() {
+    let mut f = fixture();
+    f.now = 0;
+    let err = verify_ok(&f).unwrap_err();
+    assert!(err.contains("now_unix"), "{err}");
+}
+
+#[test]
+fn zero_valid_from_fails_closed() {
+    let mut f = fixture();
+    f.attestation.valid_from = 0;
+    let err = sign_coverage_attestation(&f.underwriter, f.attestation.clone()).unwrap_err();
+    assert!(err.contains("valid_from"), "{err}");
+    let err = verify_ok(&f).unwrap_err();
+    assert!(
+        err.contains("valid_from") || err.contains("signature") || err.contains("forged"),
+        "{err}"
+    );
+}
+
+#[test]
+fn json_unpinned_underwriter_fails_closed() {
+    let mut f = fixture();
+    let attacker = sk_from(0x44);
+    f.freshness.expected_underwriter_pubkey = attacker.compressed_pubkey();
+    let err = verify_coverage_attestation_json(&json_fixture(&f)).unwrap_err();
+    assert!(
+        err.contains("host-pinned issuer") || err.contains("underwriter"),
+        "{err}"
+    );
+}
+
+#[test]
+fn json_missing_expected_underwriter_fails_closed() {
+    let f = fixture();
+    let json = json_fixture(&f).replace(
+        &format!(
+            "\"expected_underwriter_pubkey_hex\":\"{}\",",
+            hex::encode(&f.freshness.expected_underwriter_pubkey)
+        ),
+        "",
+    );
+    let err = verify_coverage_attestation_json(&json).unwrap_err();
+    assert!(
+        err.contains("expected_underwriter_pubkey_hex") || err.contains("missing"),
+        "{err}"
+    );
+}
+
+#[test]
+fn self_signed_unregistered_underwriter_fails_closed() {
+    let mut f = fixture();
+    let attacker = sk_from(0x55);
+    let attacker_pk = attacker.compressed_pubkey();
+    f.reserve.underwriter_pubkey = attacker_pk;
+    f.reserve = sign_reserve_proof(&attacker, f.reserve.clone()).unwrap();
+    let mut bitmap = new_revocation_bitmap(attacker_pk, 7, 64).unwrap();
+    bitmap.set_revoked(3, true).unwrap();
+    f.revocation = sign_revocation_bitmap(&attacker, bitmap).unwrap();
+    f.attestation.underwriter_pubkey = attacker_pk;
+    f.attestation.reserve_floor_commitment = f.reserve.commitment;
+    f.attestation = sign_coverage_attestation(&attacker, f.attestation.clone()).unwrap();
+    // Host pin still names the real underwriter; a self-signed triple must fail.
+    let err = verify_ok(&f).unwrap_err();
+    assert!(err.contains("host-pinned issuer"), "{err}");
+}
+
+#[test]
+fn freshness_zero_merkle_root_fails_closed() {
+    let mut f = fixture();
+    f.freshness.expected_merkle_root = [0u8; 32];
+    let err = verify_ok(&f).unwrap_err();
+    assert!(err.contains("merkle_root"), "{err}");
+}
+
+#[test]
+fn registry_and_freshness_must_both_pass() {
+    let f = fixture();
+    let mut registry = UnderwriterRegistry::new();
+    registry
+        .register(
+            f.attestation.underwriter_pubkey,
+            f.revocation.epoch,
+            f.revocation.merkle_root,
+        )
+        .unwrap();
+    let mut stale = f.freshness;
+    stale.min_revocation_epoch = f.revocation.epoch + 1;
+    let err = verify_coverage_attestation(&CoverageVerifyRequest {
+        attestation: &f.attestation,
+        reserve_proof: &f.reserve,
+        revocation: &f.revocation,
+        holder_policy_commitment: f.holder_commitment,
+        holder_opening: &f.holder_opening,
+        requested_amount: f.amount,
+        now_unix: f.now,
+        registry: Some(&registry),
+        freshness: Some(&stale),
+    })
+    .unwrap_err();
+    assert!(err.contains("stale revocation"), "{err}");
+}
+
+#[test]
+fn mccv1_zero_now_unix_fails_closed() {
+    let f = fixture();
+    let digest = f.attestation.digest().unwrap();
+    let root = coverage_state_root(&f.reserve.commitment, &f.revocation.merkle_root, &digest);
+    let anchor = CoverageL1Anchor {
+        epoch: 7,
+        state_root: root,
+        expiry_unix: 1_800_000_000,
+        underwriter_id: underwriter_id(&f.attestation.underwriter_pubkey),
+    };
+    let body = encode_mccv1(&anchor).unwrap();
+    let err = decode_mccv1(&body, 0).unwrap_err();
+    assert!(err.contains("now_unix"), "{err}");
+}
+
+#[test]
+fn json_zero_now_unix_fails_closed() {
+    let mut f = fixture();
+    f.now = 0;
+    let err = verify_coverage_attestation_json(&json_fixture(&f)).unwrap_err();
+    assert!(err.contains("now_unix"), "{err}");
 }
