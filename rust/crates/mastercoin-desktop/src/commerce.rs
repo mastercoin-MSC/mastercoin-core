@@ -20,7 +20,9 @@ use mastercoin_escrow::receipt_merkle::{
     sign_and_export_selective_receipt_proof, verify_offline_receipt_proof, OrderedTrustManifest,
     SelectiveReceiptProof, SettlementJournal, SignedWitnessCheckpoint, WitnessKeyGeneration,
 };
-use mastercoin_escrow::reputation::{ReceiptOutcome, TradeReceipt};
+use mastercoin_escrow::reputation::{
+    DirectTradeReceipt, ReceiptOutcome, TradeReceipt, TradeSettlementMode,
+};
 use mastercoin_escrow::wot::{
     AnonymousReview, AttestationKind, TrustVerdict, WotGraph, WotRole,
 };
@@ -176,6 +178,28 @@ fn decode_hash_32(hex_str: &str, field_name: &str) -> Result<[u8; 32], String> {
         .map_err(|_| format!("{} must be 32 bytes", field_name))
 }
 
+fn decode_sig_64(hex_str: &str, field_name: &str) -> Result<[u8; 64], String> {
+    let trimmed = hex_str.trim();
+    if trimmed.len() != 128 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("{} must be 128 hex characters", field_name));
+    }
+    let bytes = hex::decode(trimmed).map_err(|e| format!("invalid {}: {}", field_name, e))?;
+    bytes
+        .try_into()
+        .map_err(|_| format!("{} must be 64 bytes", field_name))
+}
+
+fn validate_xonly_pubkey(pk: &[u8; 32], field_name: &str) -> Result<(), String> {
+    if pk.iter().all(|&b| b == 0) {
+        return Err(format!("{} must be non-zero", field_name));
+    }
+    let mut compressed = [0u8; 33];
+    compressed[0] = 0x02;
+    compressed[1..33].copy_from_slice(pk);
+    validate_compressed_pubkey(&compressed)
+        .map_err(|e| format!("invalid {} x-only pubkey: {}", field_name, e))
+}
+
 fn decode_secret_key(hex_str: &str, network: Network, field_name: &str) -> Result<SecretKey, String> {
     let trimmed = hex_str.trim();
     if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -301,11 +325,17 @@ pub struct SignedSellerL1Badge {
 }
 
 impl SignedSellerL1Badge {
-    /// Verify the `MCBG-L1-V1\0` BIP-340 Schnorr badge signature and ensure `posting_pubkey_xonly`
-    /// or `holder_pubkey_xonly` matches the seller's compressed pubkey x-coordinate.
-    pub fn verify_for_seller(&self, seller_pubkey: &[u8; 33]) -> Result<SellerBadgeTier, String> {
-        validate_compressed_pubkey(seller_pubkey)?;
-        if self.scope_id.is_empty() || self.scope_id.len() > 64 || has_control_chars(&self.scope_id) {
+    /// Canonical `MCBG-L1-V1\0` BIP-340 Schnorr challenge digest.
+    pub fn signing_digest(&self) -> Result<[u8; 32], String> {
+        if self.network_tag.is_empty()
+            || self.network_tag.len() > 16
+            || has_control_chars(&self.network_tag)
+        {
+            return Err("invalid badge network_tag".to_string());
+        }
+        let _ = parse_network_name(&self.network_tag)?;
+        if self.scope_id.is_empty() || self.scope_id.len() > 64 || has_control_chars(&self.scope_id)
+        {
             return Err("invalid badge scope_id".to_string());
         }
         if self.handle.len() > 32 || has_control_chars(&self.handle) {
@@ -314,12 +344,9 @@ impl SignedSellerL1Badge {
         if self.block_height == 0 {
             return Err("badge block_height must be >= 1".to_string());
         }
-        let seller_x = &seller_pubkey[1..33];
-        if self.holder_pubkey_xonly.as_slice() != seller_x
-            && self.posting_pubkey_xonly.as_slice() != seller_x
-        {
-            return Err("badge key does not match seller_pubkey x-coordinate".to_string());
-        }
+        validate_xonly_pubkey(&self.holder_pubkey_xonly, "holder_pubkey_xonly")?;
+        validate_xonly_pubkey(&self.posting_pubkey_xonly, "posting_pubkey_xonly")?;
+
         let mut buf = Vec::with_capacity(192);
         buf.extend_from_slice(L1_BADGE_DOMAIN);
         buf.extend_from_slice(&(self.network_tag.len() as u16).to_be_bytes());
@@ -334,12 +361,94 @@ impl SignedSellerL1Badge {
         buf.extend_from_slice(self.handle.as_bytes());
         buf.extend_from_slice(&self.posting_pubkey_xonly);
         buf.extend_from_slice(&self.holder_pubkey_xonly);
-        let digest = sha256(&buf);
+        Ok(sha256(&buf))
+    }
+
+    /// Create and sign an `MCBG-L1-V1\0` BIP-340 Schnorr MSC badge claim.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_signed(
+        holder_sk: &SecretKey,
+        network_tag: &str,
+        scope_id: &str,
+        epoch: u64,
+        block_height: u32,
+        min_age_blocks: u32,
+        tier: SellerBadgeTier,
+        handle: &str,
+        posting_pubkey_xonly: [u8; 32],
+    ) -> Result<Self, String> {
+        let holder_pubkey_xonly = holder_sk.xonly_pubkey();
+        let mut badge = Self {
+            network_tag: network_tag.to_string(),
+            scope_id: scope_id.to_string(),
+            epoch,
+            block_height,
+            min_age_blocks,
+            tier,
+            handle: handle.to_string(),
+            holder_pubkey_xonly,
+            posting_pubkey_xonly,
+            signature: [0u8; 64],
+        };
+        let digest = badge.signing_digest()?;
+        badge.signature = holder_sk.sign_bip340(&digest)?;
+        Ok(badge)
+    }
+
+    /// Verify the `MCBG-L1-V1\0` BIP-340 Schnorr badge signature, bind it to `expected_network`
+    /// and `now_unix > 0`, and ensure `posting_pubkey_xonly` or `holder_pubkey_xonly` matches the
+    /// seller's compressed pubkey x-coordinate.
+    pub fn verify_for_seller(
+        &self,
+        seller_pubkey: &[u8; 33],
+        expected_network: &str,
+        now_unix: u64,
+    ) -> Result<SellerBadgeTier, String> {
+        if now_unix == 0 {
+            return Err("now_unix must be > 0 for badge verification".to_string());
+        }
+        validate_compressed_pubkey(seller_pubkey)?;
+        let digest = self.signing_digest()?;
+        let badge_net = parse_network_name(&self.network_tag)?;
+        let expected_net = parse_network_name(expected_network)?;
+        if badge_net != expected_net {
+            return Err(format!(
+                "signed badge network '{}' does not match checkout network '{}'",
+                self.network_tag, expected_network
+            ));
+        }
+        let seller_x = &seller_pubkey[1..33];
+        if self.holder_pubkey_xonly.as_slice() != seller_x
+            && self.posting_pubkey_xonly.as_slice() != seller_x
+        {
+            return Err("badge key does not match seller_pubkey x-coordinate".to_string());
+        }
         let ok = verify_bip340_schnorr(&self.holder_pubkey_xonly, &digest, &self.signature)?;
         if !ok {
             return Err("invalid BIP-340 Schnorr signature on L1 MSC badge".to_string());
         }
         Ok(self.tier)
+    }
+
+    pub fn to_json(&self) -> String {
+        format!(
+            concat!(
+                "{{\"network_tag\":\"{}\",\"scope_id\":\"{}\",\"epoch\":{},",
+                "\"block_height\":{},\"min_age_blocks\":{},\"tier\":\"{}\",",
+                "\"handle\":\"{}\",\"holder_pubkey_xonly\":\"{}\",",
+                "\"posting_pubkey_xonly\":\"{}\",\"signature\":\"{}\"}}"
+            ),
+            escape_json(&self.network_tag),
+            escape_json(&self.scope_id),
+            self.epoch,
+            self.block_height,
+            self.min_age_blocks,
+            self.tier.short_name(),
+            escape_json(&self.handle),
+            hex::encode(&self.holder_pubkey_xonly),
+            hex::encode(&self.posting_pubkey_xonly),
+            hex::encode(&self.signature),
+        )
     }
 }
 
@@ -395,7 +504,7 @@ impl CheckoutTrustStrip {
         };
         let badge_json = match self.badge_tier {
             Some(b) => format!(
-                "{{\"tier\":\"{}\",\"label\":\"{}\"}}",
+                "{{\"tier\":\"{}\",\"label\":\"{}\",\"verified\":true}}",
                 b.short_name(),
                 escape_json(b.display_pill())
             ),
@@ -446,16 +555,21 @@ impl CheckoutTrustStrip {
 
 /// Parse & verify a signed `CommercePaymentLink` (`mastercoin://pay?...` or `mastercoin://escrow?...`)
 /// and evaluate the seller against `wot_graph`, dual-signed `TradeReceipt`s (requiring BOTH
-/// buyer + seller signatures and `ReceiptOutcome::HappyPath`), and optional `SellerBadgeTier`.
+/// buyer + seller signatures and `ReceiptOutcome::HappyPath`), and an optional cryptographically
+/// verified [`SignedSellerL1Badge`].
 pub fn evaluate_checkout_trust(
     uri: &str,
     now_unix: u64,
     wot_graph: &WotGraph,
     direct_receipts: &[TradeReceipt],
-    badge_tier: Option<SellerBadgeTier>,
+    signed_badge: Option<&SignedSellerL1Badge>,
     direct_pay_limit_atomic: u128,
 ) -> Result<(CommercePaymentLink, CheckoutTrustStrip), String> {
     let link = CommercePaymentLink::parse_and_verify_uri(uri, now_unix)?;
+    let badge_tier = match signed_badge {
+        Some(badge) => Some(badge.verify_for_seller(&link.seller_pubkey, &link.network, now_unix)?),
+        None => None,
+    };
     let wot_eval = wot_graph.evaluate(link.seller_pubkey, WotRole::Seller)?;
 
     // Audit direct receipts:
@@ -1819,6 +1933,8 @@ pub fn sanitize_csv_cell(raw: &str) -> String {
 /// Order lifecycle timeline states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OrderStatus {
+    /// Order created (or exited Undo hold) awaiting verified on-chain/escrow funding evidence.
+    PendingPayment,
     PendingUndoHold,
     Paid,
     Shipped,
@@ -1832,6 +1948,7 @@ pub enum OrderStatus {
 impl OrderStatus {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::PendingPayment => "PendingPayment",
             Self::PendingUndoHold => "PendingUndoHold",
             Self::Paid => "Paid",
             Self::Shipped => "Shipped",
@@ -1942,6 +2059,150 @@ pub struct CreateOrderRequest {
     pub now_unix: u64,
 }
 
+/// Cryptographic settlement evidence required before an order may transition to `Paid`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrderSettlementEvidence {
+    /// Dual-signed 2-party direct payment or optional insured escrow receipt (`DirectTradeReceipt`).
+    Direct(DirectTradeReceipt),
+    /// Dual-signed 2-of-3 escrow settlement receipt (`TradeReceipt`).
+    Escrow(TradeReceipt),
+}
+
+impl OrderSettlementEvidence {
+    /// Verify structural invariants, buyer+seller ECDSA signatures, and exact binding to
+    /// `funding_outpoint` and order parameters. Fails closed on any mismatch or missing signature.
+    pub fn verify_for_order(
+        &self,
+        funding_outpoint: &OutPoint,
+        merchant_pubkey: &[u8; 33],
+        buyer_pubkey: &[u8; 33],
+        arbiter_pubkey: Option<[u8; 33]>,
+        property_id: u32,
+        amount_atomic: u64,
+    ) -> Result<(), String> {
+        if funding_outpoint.txid == [0u8; 32] {
+            return Err("funding_outpoint.txid must be non-zero".to_string());
+        }
+        match self {
+            Self::Direct(rec) => {
+                rec.validate()?;
+                if rec.mode == TradeSettlementMode::FreeSample {
+                    return Err(
+                        "FreeSample DirectTradeReceipt cannot confirm funded order payment"
+                            .to_string(),
+                    );
+                }
+                match rec.verify_signatures()? {
+                    (true, true, _) => {}
+                    _ => {
+                        return Err(
+                            "DirectTradeReceipt requires valid buyer AND seller ECDSA signatures"
+                                .to_string(),
+                        );
+                    }
+                }
+                if rec.payment_txid != Some(funding_outpoint.txid) {
+                    return Err(
+                        "DirectTradeReceipt payment_txid does not match funding_outpoint.txid"
+                            .to_string(),
+                    );
+                }
+                if rec.buyer_pubkey != *buyer_pubkey || rec.seller_pubkey != *merchant_pubkey {
+                    return Err(
+                        "DirectTradeReceipt buyer/seller pubkeys do not match order".to_string(),
+                    );
+                }
+                if rec.property_id != property_id || rec.amount != amount_atomic {
+                    return Err(
+                        "DirectTradeReceipt property_id or amount does not match order".to_string(),
+                    );
+                }
+                if rec.outcome != ReceiptOutcome::HappyPath {
+                    return Err(
+                        "DirectTradeReceipt outcome must be HappyPath to confirm order funding"
+                            .to_string(),
+                    );
+                }
+                if let (Some(order_arb), Some(rec_arb)) = (arbiter_pubkey, rec.agent_pubkey) {
+                    if order_arb != rec_arb {
+                        return Err(
+                            "DirectTradeReceipt agent_pubkey does not match order arbiter_pubkey"
+                                .to_string(),
+                        );
+                    }
+                }
+                Ok(())
+            }
+            Self::Escrow(rec) => {
+                match rec.verify_signatures()? {
+                    (true, true, _) => {}
+                    _ => {
+                        return Err(
+                            "TradeReceipt requires valid buyer AND seller ECDSA signatures"
+                                .to_string(),
+                        );
+                    }
+                }
+                if rec.funding_txid != funding_outpoint.txid {
+                    return Err(
+                        "TradeReceipt funding_txid does not match funding_outpoint.txid"
+                            .to_string(),
+                    );
+                }
+                if rec.buyer_pubkey != *buyer_pubkey || rec.seller_pubkey != *merchant_pubkey {
+                    return Err(
+                        "TradeReceipt buyer/seller pubkeys do not match order".to_string(),
+                    );
+                }
+                if rec.property_id != property_id || rec.amount != amount_atomic {
+                    return Err(
+                        "TradeReceipt property_id or amount does not match order".to_string(),
+                    );
+                }
+                if rec.outcome != ReceiptOutcome::HappyPath {
+                    return Err(
+                        "TradeReceipt outcome must be HappyPath to confirm order funding"
+                            .to_string(),
+                    );
+                }
+                if let Some(order_arb) = arbiter_pubkey {
+                    if rec.agent_pubkey != order_arb {
+                        return Err(
+                            "TradeReceipt agent_pubkey does not match order arbiter_pubkey"
+                                .to_string(),
+                        );
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Explicit funding/settlement confirmation request transitioning `PendingPayment` -> `Paid`.
+#[derive(Debug, Clone)]
+pub struct ConfirmOrderFundingRequest {
+    pub order_id: String,
+    pub funding_outpoint: OutPoint,
+    pub evidence: OrderSettlementEvidence,
+    pub now_unix: u64,
+}
+
+/// Explicit request for offline-verified selective-disclosure receipt export.
+///
+/// Requires caller-supplied signing keys AND caller-pinned trust anchors
+/// (`trusted_witness_pubkey` and `trusted_receipt_signer_pubkey`); never mints throwaway keys or
+/// auto-trusts self-minted signers.
+#[derive(Debug, Clone)]
+pub struct ExportSelectiveReceiptRequest {
+    pub order_id: String,
+    pub now_unix: u64,
+    pub witness_sk: SecretKey,
+    pub receipt_signer_sk: SecretKey,
+    pub trusted_witness_pubkey: [u8; 33],
+    pub trusted_receipt_signer_pubkey: [u8; 33],
+}
+
 #[derive(Debug, Clone)]
 struct StoredOrder {
     order_id: String,
@@ -1959,13 +2220,15 @@ struct StoredOrder {
     created_at_unix: u64,
     updated_at_unix: u64,
     receipt_id: [u8; 32],
-    funding_outpoint: OutPoint,
+    funding_outpoint: Option<OutPoint>,
+    settlement_evidence: Option<OrderSettlementEvidence>,
     memo_hash: [u8; 32],
     journal_seq: Option<u64>,
     chat_messages: Vec<OrderChatMessage>,
 }
 
-/// Honest consumer & merchant view of an order, including explicit non-spendable status during Undo holds.
+/// Honest consumer & merchant view of an order, including explicit non-spendable status until
+/// real funding/settlement evidence is confirmed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommerceOrderView {
     pub order_id: String,
@@ -1983,12 +2246,14 @@ pub struct CommerceOrderView {
     pub claim_reason: Option<String>,
     pub created_at_unix: u64,
     pub updated_at_unix: u64,
-    /// Strictly `false` while in `PendingUndoHold` (`COMMERCE-PRIMITIVES.md` §2.4), `CancelledUndo`, or `Refunded`.
+    /// Strictly `false` while in `PendingPayment`, `PendingUndoHold` (`COMMERCE-PRIMITIVES.md` §2.4), `CancelledUndo`, or `Refunded`.
     pub recipient_spendable: bool,
-    /// E.g. `"Pending · Final in 45 min"` while reversible, `"Paid · Final"` once finalized.
+    /// E.g. `"Pending · Final in 45 min"` while reversible, `"Pending Payment · Awaiting Verified Funding"` before confirmation, `"Paid · Final"` once confirmed.
     pub recipient_display_status: String,
     pub undo_finalizes_at_unix: Option<u64>,
     pub undo_remaining_secs: u64,
+    pub funding_txid: Option<[u8; 32]>,
+    pub funding_vout: Option<u32>,
     pub journal_seq: Option<u64>,
     pub chat_count: usize,
     pub chat_messages: Vec<OrderChatMessage>,
@@ -2006,6 +2271,14 @@ impl CommerceOrderView {
         };
         let undo_fin_json = match self.undo_finalizes_at_unix {
             Some(ts) => ts.to_string(),
+            None => "null".to_string(),
+        };
+        let funding_txid_json = match self.funding_txid {
+            Some(txid) => format!("\"{}\"", hex::encode(&txid)),
+            None => "null".to_string(),
+        };
+        let funding_vout_json = match self.funding_vout {
+            Some(v) => v.to_string(),
             None => "null".to_string(),
         };
         let seq_json = match self.journal_seq {
@@ -2034,6 +2307,8 @@ impl CommerceOrderView {
                 "\"recipient_display_status\":\"{}\",",
                 "\"undo_finalizes_at_unix\":{},",
                 "\"undo_remaining_secs\":{},",
+                "\"funding_txid\":{},",
+                "\"funding_vout\":{},",
                 "\"journal_seq\":{},",
                 "\"chat_count\":{},",
                 "\"chat_messages\":[{}]}}"
@@ -2057,6 +2332,8 @@ impl CommerceOrderView {
             escape_json(&self.recipient_display_status),
             undo_fin_json,
             self.undo_remaining_secs,
+            funding_txid_json,
+            funding_vout_json,
             seq_json,
             self.chat_count,
             chats_json.join(","),
@@ -2074,24 +2351,30 @@ pub struct VerifiedOrderReceiptBundle {
     pub asset_symbol: String,
     pub amount_atomic: u64,
     pub protection_fee_atomic: u64,
+    pub funding_outpoint: OutPoint,
     pub offline_verified: bool,
     pub total_journal_entries: usize,
     pub disclosed_entries_count: usize,
     pub sibling_orders_hidden: usize,
     pub proof: SelectiveReceiptProof,
     pub receipt_signer_pubkey: [u8; 33],
+    pub trusted_witness_pubkey: [u8; 33],
     pub witness_manifest: OrderedTrustManifest,
 }
 
 impl VerifiedOrderReceiptBundle {
-    pub fn to_json(&self) -> String {
-        let entry = &self.proof.disclosed_entries[0];
+    pub fn to_json(&self) -> Result<String, String> {
+        let entry = self
+            .proof
+            .disclosed_entries
+            .first()
+            .ok_or_else(|| "SelectiveReceiptProof contains zero disclosed entries".to_string())?;
         let path_json: Vec<String> = entry
             .inclusion_path
             .iter()
             .map(|h| format!("\"{}\"", h))
             .collect();
-        format!(
+        Ok(format!(
             concat!(
                 "{{\"ok\":true,",
                 "\"order_id\":\"{}\",",
@@ -2103,6 +2386,8 @@ impl VerifiedOrderReceiptBundle {
                 "\"seller_payout_decimal\":\"{}\",",
                 "\"captured_fee_atomic\":{},",
                 "\"total_amount_atomic\":{},",
+                "\"funding_txid\":\"{}\",",
+                "\"funding_vout\":{},",
                 "\"offline_verified\":{},",
                 "\"wallet_balance_exposed\":false,",
                 "\"total_journal_entries\":{},",
@@ -2114,6 +2399,7 @@ impl VerifiedOrderReceiptBundle {
                 "\"merkle_root\":\"{}\",",
                 "\"inclusion_path\":[{}],",
                 "\"receipt_signer_pubkey\":\"{}\",",
+                "\"trusted_witness_pubkey\":\"{}\",",
                 "\"receipt_signature\":\"{}\",",
                 "\"witness_stream_fingerprint\":\"{}\",",
                 "\"witness_checkpoint_signature\":\"{}\"}}"
@@ -2127,6 +2413,8 @@ impl VerifiedOrderReceiptBundle {
             format_atomic_8(self.amount_atomic),
             self.protection_fee_atomic,
             self.proof.receipt.total_amount,
+            hex::encode(&self.funding_outpoint.txid),
+            self.funding_outpoint.vout,
             self.offline_verified,
             self.total_journal_entries,
             self.disclosed_entries_count,
@@ -2137,10 +2425,11 @@ impl VerifiedOrderReceiptBundle {
             hex::encode(&self.proof.checkpoint.merkle_root),
             path_json.join(","),
             hex::encode(&self.receipt_signer_pubkey),
+            hex::encode(&self.trusted_witness_pubkey),
             hex::encode(&self.proof.receipt.signature),
             hex::encode(&self.proof.checkpoint.stream_fingerprint),
             hex::encode(&self.proof.checkpoint.signature),
-        )
+        ))
     }
 }
 
@@ -2149,34 +2438,39 @@ struct CommerceHubInner {
     orders: Vec<StoredOrder>,
     undo_holds: Vec<UndoHoldEntry>,
     journal: SettlementJournal,
-    witness_sk: SecretKey,
-    witness_manifest: OrderedTrustManifest,
-    receipt_signer_sk: SecretKey,
 }
 
 /// Thread-safe bounded Order Hub (`MAX_ORDERS = 512`, `MAX_CHAT_MESSAGES_PER_ORDER = 128`,
-/// `MAX_UNDO_HOLDS = 256`) backing E2EE chat, 45-min Undo windows, selective-disclosure Merkle
-/// tax/warranty receipts, and CPA-safe CSV exports.
+/// `MAX_UNDO_HOLDS = 256`) backing E2EE chat, 45-min Undo windows, verified settlement funding,
+/// selective-disclosure Merkle tax/warranty receipts, and CPA-safe CSV exports.
 pub struct CommerceHubState {
     inner: Mutex<CommerceHubInner>,
 }
 
-fn fresh_ephemeral_seckey(fallback_tag: &[u8]) -> SecretKey {
-    let mut rnd = [0u8; 32];
-    if fill_os_random(&mut rnd).is_ok() {
-        if let Ok(sk) = SecretKey::from_bytes(rnd, Network::Mainnet) {
+fn fresh_ephemeral_seckey_with<F>(net: Network, mut rng: F) -> Result<SecretKey, String>
+where
+    F: FnMut(&mut [u8]) -> Result<(), String>,
+{
+    for _ in 0..8 {
+        let mut rnd = [0u8; 32];
+        if let Err(e) = rng(&mut rnd) {
             zeroize_slice(&mut rnd);
-            return sk;
+            return Err(format!(
+                "OS CSPRNG failure generating ephemeral signing key: {}",
+                e
+            ));
+        }
+        let res = SecretKey::from_bytes(rnd, net);
+        zeroize_slice(&mut rnd);
+        if let Ok(sk) = res {
+            return Ok(sk);
         }
     }
-    zeroize_slice(&mut rnd);
-    let mut digest = sha256(fallback_tag);
-    if digest == [0u8; 32] {
-        digest[31] = 1;
-    }
-    let sk = SecretKey::from_bytes(digest, Network::Mainnet).expect("valid fallback key");
-    zeroize_slice(&mut digest);
-    sk
+    Err("OS CSPRNG failed to produce a valid non-zero secp256k1 scalar".to_string())
+}
+
+fn fresh_ephemeral_seckey(net: Network) -> Result<SecretKey, String> {
+    fresh_ephemeral_seckey_with(net, fill_os_random)
 }
 
 impl Default for CommerceHubState {
@@ -2187,26 +2481,12 @@ impl Default for CommerceHubState {
 
 impl CommerceHubState {
     pub fn new() -> Self {
-        let witness_sk = fresh_ephemeral_seckey(b"Mastercoin:CommerceHubWitnessFallback:v1\0");
-        let receipt_signer_sk =
-            fresh_ephemeral_seckey(b"Mastercoin:CommerceHubReceiptFallback:v1\0");
-        let genesis = WitnessKeyGeneration {
-            key_id: "desktop-hub-witness-v1".to_string(),
-            generation: 1,
-            pubkey: witness_sk.compressed_pubkey(),
-        };
-        let witness_manifest =
-            OrderedTrustManifest::new(genesis).expect("valid genesis witness manifest");
-
         Self {
             inner: Mutex::new(CommerceHubInner {
                 next_counter: 1,
                 orders: Vec::new(),
                 undo_holds: Vec::new(),
                 journal: SettlementJournal::new(),
-                witness_sk,
-                witness_manifest,
-                receipt_signer_sk,
             }),
         }
     }
@@ -2218,6 +2498,12 @@ impl CommerceHubState {
     ) -> CommerceOrderView {
         let (recipient_spendable, recipient_display_status, undo_fin, undo_rem) =
             match (order.status, hold_opt) {
+                (OrderStatus::PendingPayment, _) => (
+                    false,
+                    "Pending Payment · Awaiting Verified Funding".to_string(),
+                    None,
+                    0,
+                ),
                 (OrderStatus::PendingUndoHold, Some(h)) => {
                     let mins = h.remaining_minutes_ceil(now_unix).max(1);
                     (
@@ -2276,6 +2562,8 @@ impl CommerceHubState {
             recipient_display_status,
             undo_finalizes_at_unix: undo_fin,
             undo_remaining_secs: undo_rem,
+            funding_txid: order.funding_outpoint.as_ref().map(|o| o.txid),
+            funding_vout: order.funding_outpoint.as_ref().map(|o| o.vout),
             journal_seq: order.journal_seq,
             chat_count: order.chat_messages.len(),
             chat_messages: order.chat_messages.clone(),
@@ -2289,10 +2577,16 @@ impl CommerceHubState {
         if let Some(seq) = order.journal_seq {
             return Ok(seq);
         }
+        let funding_outpoint = order.funding_outpoint.clone().ok_or_else(|| {
+            format!(
+                "order '{}' has no verified funding_outpoint and cannot be posted to SettlementJournal",
+                order.order_id
+            )
+        })?;
         let entry = journal
             .append_posting(mastercoin_escrow::receipt_merkle::JournalPostingInput {
                 receipt_id: order.receipt_id,
-                funding_outpoint: order.funding_outpoint.clone(),
+                funding_outpoint,
                 property_id: order.property_id,
                 buyer_refund: 0,
                 seller_payout: order.amount_atomic,
@@ -2320,11 +2614,10 @@ impl CommerceHubState {
         for (oid, fin_ts) in &matured_ids {
             if let Some(pos) = inner.orders.iter().position(|o| &o.order_id == oid) {
                 if inner.orders[pos].status == OrderStatus::PendingUndoHold {
-                    let mut cloned = inner.orders[pos].clone();
-                    cloned.status = OrderStatus::Paid;
-                    cloned.updated_at_unix = (*fin_ts).max(now_unix);
-                    Self::post_order_to_journal(&mut inner.journal, &mut cloned)?;
-                    inner.orders[pos] = cloned;
+                    // Undo hold expired: lock out reversal and transition to `PendingPayment`
+                    // awaiting verified on-chain/escrow funding confirmation (NEVER auto-Paid!).
+                    inner.orders[pos].status = OrderStatus::PendingPayment;
+                    inner.orders[pos].updated_at_unix = (*fin_ts).max(now_unix);
                     count += 1;
                 }
             }
@@ -2335,9 +2628,9 @@ impl CommerceHubState {
         Ok(count)
     }
 
-    /// Finalize all matured reversible Undo holds where `now_unix >= finalizes_at_unix`,
-    /// transitioning them from `PendingUndoHold` (`recipient_spendable: false`) to `Paid`
-    /// (`recipient_spendable: true`) and committing them to the `SettlementJournal`.
+    /// Expire matured reversible Undo holds where `now_unix >= finalizes_at_unix`,
+    /// transitioning them from `PendingUndoHold` to `PendingPayment` (locking out reversal while
+    /// still requiring explicit [`confirm_order_funding`] with real settlement evidence before `Paid`).
     pub fn finalize_matured_holds(&self, now_unix: u64) -> Result<usize, String> {
         let mut inner = self
             .inner
@@ -2453,18 +2746,13 @@ impl CommerceHubState {
         push_len_prefixed_u32(&mut memo_pre, req.asset_symbol.as_bytes());
         let memo_hash = sha256(&memo_pre);
 
-        let funding_outpoint = OutPoint {
-            txid: sha256(&receipt_id),
-            vout: 2, // Highest-vout Class C recipient slot
-        };
-
         let initial_status = if req.undo_window_secs.is_some() {
             OrderStatus::PendingUndoHold
         } else {
-            OrderStatus::Paid
+            OrderStatus::PendingPayment
         };
 
-        let mut stored = StoredOrder {
+        let stored = StoredOrder {
             order_id: order_id.clone(),
             merchant_label: req.merchant_label,
             merchant_pubkey: req.merchant_pubkey,
@@ -2480,7 +2768,8 @@ impl CommerceHubState {
             created_at_unix: req.now_unix,
             updated_at_unix: req.now_unix,
             receipt_id,
-            funding_outpoint,
+            funding_outpoint: None,
+            settlement_evidence: None,
             memo_hash,
             journal_seq: None,
             chat_messages: Vec::new(),
@@ -2502,12 +2791,77 @@ impl CommerceHubState {
             inner.orders.push(stored);
             v
         } else {
-            Self::post_order_to_journal(&mut inner.journal, &mut stored)?;
             let v = Self::build_order_view(&stored, None, req.now_unix);
             inner.orders.push(stored);
             v
         };
 
+        Ok(view)
+    }
+
+    /// Explicitly confirm verified funding & dual-signed settlement evidence (`DirectTradeReceipt`
+    /// or `TradeReceipt`) for an order in `PendingPayment`, transitioning it to `Paid` and
+    /// committing the real `funding_outpoint` to the `SettlementJournal`.
+    pub fn confirm_order_funding(
+        &self,
+        req: ConfirmOrderFundingRequest,
+    ) -> Result<CommerceOrderView, String> {
+        if req.now_unix == 0 {
+            return Err("now_unix must be > 0".to_string());
+        }
+        if req.funding_outpoint.txid == [0u8; 32] {
+            return Err("funding_outpoint.txid must be non-zero".to_string());
+        }
+
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| "commerce hub lock poisoned".to_string())?;
+        Self::finalize_matured_locked(&mut inner, req.now_unix)?;
+
+        if inner
+            .orders
+            .iter()
+            .any(|o| o.funding_outpoint.as_ref() == Some(&req.funding_outpoint))
+        {
+            return Err(format!(
+                "funding_outpoint {}:{} is already bound to another order",
+                hex::encode(&req.funding_outpoint.txid),
+                req.funding_outpoint.vout
+            ));
+        }
+
+        let pos = inner
+            .orders
+            .iter()
+            .position(|o| o.order_id == req.order_id)
+            .ok_or_else(|| format!("order '{}' not found", req.order_id))?;
+
+        if inner.orders[pos].status != OrderStatus::PendingPayment {
+            return Err(format!(
+                "cannot confirm funding for order '{}' in state {} (must be PendingPayment)",
+                req.order_id,
+                inner.orders[pos].status.as_str()
+            ));
+        }
+
+        req.evidence.verify_for_order(
+            &req.funding_outpoint,
+            &inner.orders[pos].merchant_pubkey,
+            &inner.orders[pos].buyer_pubkey,
+            inner.orders[pos].arbiter_pubkey,
+            inner.orders[pos].property_id,
+            inner.orders[pos].amount_atomic,
+        )?;
+
+        let mut updated = inner.orders[pos].clone();
+        updated.funding_outpoint = Some(req.funding_outpoint);
+        updated.settlement_evidence = Some(req.evidence);
+        updated.status = OrderStatus::Paid;
+        updated.updated_at_unix = req.now_unix;
+        Self::post_order_to_journal(&mut inner.journal, &mut updated)?;
+        let view = Self::build_order_view(&updated, None, req.now_unix);
+        inner.orders[pos] = updated;
         Ok(view)
     }
 
@@ -2762,36 +3116,100 @@ impl CommerceHubState {
     /// Export & offline-verify a single-order [`SelectiveReceiptProof`] proving
     /// `"Paid <amount> <asset> to <merchant>"` for warranty or tax accounting without exposing
     /// wallet balance or sibling orders in the `SettlementJournal`.
+    ///
+    /// Fails closed unless:
+    /// 1. The order is funded (`Paid`, `Shipped`, or `Delivered`) with a verified `funding_outpoint`
+    ///    and dual-signed `DirectTradeReceipt`/`TradeReceipt` evidence (re-verified on export).
+    /// 2. Distinct caller-supplied witness & receipt-signer keys verify against caller-pinned
+    ///    `trusted_witness_pubkey` and `trusted_receipt_signer_pubkey` (zero throwaway keys!).
     pub fn export_selective_receipt_proof(
         &self,
-        order_id: &str,
-        now_unix: u64,
+        req: ExportSelectiveReceiptRequest,
     ) -> Result<VerifiedOrderReceiptBundle, String> {
+        if req.now_unix == 0 {
+            return Err("now_unix must be > 0".to_string());
+        }
+        validate_compressed_pubkey(&req.trusted_witness_pubkey)
+            .map_err(|e| format!("invalid trusted_witness_pubkey: {}", e))?;
+        validate_compressed_pubkey(&req.trusted_receipt_signer_pubkey)
+            .map_err(|e| format!("invalid trusted_receipt_signer_pubkey: {}", e))?;
+        if req.trusted_witness_pubkey == req.trusted_receipt_signer_pubkey {
+            return Err(
+                "trusted_witness_pubkey and trusted_receipt_signer_pubkey must be distinct"
+                    .to_string(),
+            );
+        }
+        if req.witness_sk.compressed_pubkey() == req.receipt_signer_sk.compressed_pubkey() {
+            return Err("witness_sk and receipt_signer_sk must be distinct".to_string());
+        }
+
         let mut inner = self
             .inner
             .lock()
             .map_err(|_| "commerce hub lock poisoned".to_string())?;
-        Self::finalize_matured_locked(&mut inner, now_unix)?;
+        Self::finalize_matured_locked(&mut inner, req.now_unix)?;
 
         let order = inner
             .orders
             .iter()
-            .find(|o| o.order_id == order_id)
+            .find(|o| o.order_id == req.order_id)
             .cloned()
-            .ok_or_else(|| format!("order '{}' not found", order_id))?;
+            .ok_or_else(|| format!("order '{}' not found", req.order_id))?;
+
+        if !matches!(
+            order.status,
+            OrderStatus::Paid | OrderStatus::Shipped | OrderStatus::Delivered
+        ) {
+            return Err(format!(
+                "order '{}' is in state {} and cannot export a paid receipt proof",
+                req.order_id,
+                order.status.as_str()
+            ));
+        }
+
+        let funding_outpoint = order.funding_outpoint.clone().ok_or_else(|| {
+            format!(
+                "order '{}' lacks a verified funding_outpoint; confirm funding first",
+                req.order_id
+            )
+        })?;
+        let evidence = order.settlement_evidence.as_ref().ok_or_else(|| {
+            format!(
+                "order '{}' lacks verified DirectTradeReceipt/TradeReceipt settlement evidence",
+                req.order_id
+            )
+        })?;
+        evidence.verify_for_order(
+            &funding_outpoint,
+            &order.merchant_pubkey,
+            &order.buyer_pubkey,
+            order.arbiter_pubkey,
+            order.property_id,
+            order.amount_atomic,
+        )?;
 
         let Some(seq) = order.journal_seq else {
             return Err(format!(
-                "order '{}' is in state {} and has not finalized into the SettlementJournal yet",
-                order_id,
-                order.status.as_str()
+                "order '{}' has not been committed to the SettlementJournal yet",
+                req.order_id
             ));
         };
 
+        let witness_manifest = OrderedTrustManifest::new(WitnessKeyGeneration {
+            key_id: "pinned-witness-v1".to_string(),
+            generation: 1,
+            pubkey: req.trusted_witness_pubkey,
+        })
+        .map_err(|e| format!("invalid caller-pinned witness manifest: {}", e))?;
+
         let total_entries = inner.journal.len();
-        let checkpoint =
-            SignedWitnessCheckpoint::sign_v1(&inner.journal, total_entries, now_unix, &inner.witness_sk)
-                .map_err(|e| format!("failed signing journal witness checkpoint: {}", e))?;
+        let checkpoint = SignedWitnessCheckpoint::sign_v1(
+            &inner.journal,
+            total_entries,
+            req.now_unix,
+            &req.witness_sk,
+        )
+        .map_err(|e| format!("failed signing journal witness checkpoint: {}", e))?;
 
         let mut pol_pre = Vec::with_capacity(128);
         pol_pre.extend_from_slice(ORDER_POLICY_DOMAIN);
@@ -2810,9 +3228,9 @@ impl CommerceHubState {
         let proof = sign_and_export_selective_receipt_proof(
             &inner.journal,
             &checkpoint,
-            &inner.witness_manifest,
+            &witness_manifest,
             order.receipt_id,
-            order.funding_outpoint,
+            funding_outpoint.clone(),
             order.property_id,
             policy_hash,
             total_amount,
@@ -2820,14 +3238,21 @@ impl CommerceHubState {
             order.amount_atomic,
             order.protection_fee_atomic,
             vec![seq],
-            now_unix,
-            &inner.receipt_signer_sk,
+            req.now_unix,
+            &req.receipt_signer_sk,
         )
         .map_err(|e| format!("selective receipt export failed: {}", e))?;
 
-        let signer_pk = inner.receipt_signer_sk.compressed_pubkey();
-        verify_offline_receipt_proof(&proof, &[signer_pk], &inner.witness_manifest)
-            .map_err(|e| format!("offline selective receipt verification failed: {}", e))?;
+        verify_offline_receipt_proof(
+            &proof,
+            &[req.trusted_receipt_signer_pubkey],
+            &witness_manifest,
+        )
+        .map_err(|e| format!("offline selective receipt verification failed: {}", e))?;
+
+        if proof.disclosed_entries.first().is_none() {
+            return Err("SelectiveReceiptProof contains zero disclosed entries".to_string());
+        }
 
         let statement = format!(
             "Paid {} {} to {} ({})",
@@ -2845,13 +3270,15 @@ impl CommerceHubState {
             asset_symbol: order.asset_symbol,
             amount_atomic: order.amount_atomic,
             protection_fee_atomic: order.protection_fee_atomic,
+            funding_outpoint,
             offline_verified: true,
             total_journal_entries: total_entries,
             disclosed_entries_count: proof.disclosed_entries.len(),
             sibling_orders_hidden: total_entries.saturating_sub(proof.disclosed_entries.len()),
             proof,
-            receipt_signer_pubkey: signer_pk,
-            witness_manifest: inner.witness_manifest.clone(),
+            receipt_signer_pubkey: req.trusted_receipt_signer_pubkey,
+            trusted_witness_pubkey: req.trusted_witness_pubkey,
+            witness_manifest,
         })
     }
 
@@ -3275,6 +3702,155 @@ fn parse_trade_receipt_from_jval(val: &JVal) -> Result<TradeReceipt, String> {
     Ok(rec)
 }
 
+fn parse_signed_seller_l1_badge(val: &JVal) -> Result<SignedSellerL1Badge, String> {
+    let owned_obj;
+    let o: &[(String, JVal)] = match val {
+        JVal::Object(entries) => entries.as_slice(),
+        JVal::Str(raw) => {
+            if raw.len() > 8_192 {
+                return Err("signed_badge JSON exceeds 8192 byte cap".to_string());
+            }
+            owned_obj = parse_json_obj(raw)?;
+            owned_obj.as_slice()
+        }
+        _ => {
+            return Err(
+                "'signed_badge' must be a signed MCBG-L1-V1 JSON object (or JSON string)"
+                    .to_string(),
+            );
+        }
+    };
+
+    let network_tag = obj_req_str(o, "network_tag")?.to_string();
+    let scope_id = obj_req_str(o, "scope_id")?.to_string();
+    let epoch = obj_u64(o, "epoch")?.ok_or_else(|| "missing badge 'epoch'".to_string())?;
+    let block_height = obj_u64(o, "block_height")?
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| "missing or invalid badge 'block_height'".to_string())?;
+    let min_age_blocks = obj_u64(o, "min_age_blocks")?
+        .unwrap_or(0)
+        .try_into()
+        .map_err(|_| "badge 'min_age_blocks' overflows u32".to_string())?;
+    let tier = SellerBadgeTier::parse(obj_req_str(o, "tier")?)?;
+    let handle = obj_str(o, "handle")?.unwrap_or("").to_string();
+    let holder_pubkey_xonly =
+        decode_hash_32(obj_req_str(o, "holder_pubkey_xonly")?, "holder_pubkey_xonly")?;
+    let posting_pubkey_xonly = decode_hash_32(
+        obj_req_str(o, "posting_pubkey_xonly")?,
+        "posting_pubkey_xonly",
+    )?;
+    let signature = decode_sig_64(obj_req_str(o, "signature")?, "signature")?;
+
+    Ok(SignedSellerL1Badge {
+        network_tag,
+        scope_id,
+        epoch,
+        block_height,
+        min_age_blocks,
+        tier,
+        handle,
+        holder_pubkey_xonly,
+        posting_pubkey_xonly,
+        signature,
+    })
+}
+
+fn parse_direct_trade_receipt_from_jval(val: &JVal) -> Result<DirectTradeReceipt, String> {
+    let JVal::Object(o) = val else {
+        return Err("settlement_receipt must be a JSON object".to_string());
+    };
+    let mode = match obj_str(o, "mode")?.unwrap_or("direct_payment") {
+        "direct_payment" => TradeSettlementMode::DirectPayment,
+        "optional_insured_escrow" => TradeSettlementMode::OptionalInsuredEscrow,
+        "free_sample" => TradeSettlementMode::FreeSample,
+        other => return Err(format!("unknown DirectTradeReceipt mode '{}'", other)),
+    };
+    let payment_txid = match obj_str(o, "payment_txid")? {
+        Some(h) if !h.trim().is_empty() => Some(decode_hash_32(h, "payment_txid")?),
+        _ => None,
+    };
+    let sample_reference = match obj_str(o, "sample_reference")? {
+        Some(h) if !h.trim().is_empty() => Some(decode_hash_32(h, "sample_reference")?),
+        _ => None,
+    };
+    let property_id = obj_u64(o, "property_id")?
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| "missing or invalid direct receipt property_id".to_string())?;
+    let amount =
+        obj_u64(o, "amount")?.ok_or_else(|| "missing direct receipt amount".to_string())?;
+    let insurance_cap_willets = obj_u64(o, "insurance_cap_willets")?.unwrap_or(0);
+    let buyer_pubkey = decode_pubkey_33(obj_req_str(o, "buyer_pubkey")?, "buyer_pubkey")?;
+    let seller_pubkey = decode_pubkey_33(obj_req_str(o, "seller_pubkey")?, "seller_pubkey")?;
+    let agent_pubkey = match obj_str(o, "agent_pubkey")? {
+        Some(pk) if !pk.trim().is_empty() => Some(decode_pubkey_33(pk, "agent_pubkey")?),
+        _ => None,
+    };
+    let outcome = match obj_str(o, "outcome")?.unwrap_or("happy_path") {
+        "happy_path" => ReceiptOutcome::HappyPath,
+        "dispute_buyer" => ReceiptOutcome::DisputeBuyer,
+        "dispute_seller" => ReceiptOutcome::DisputeSeller,
+        "dispute_split" => ReceiptOutcome::DisputeSplit,
+        "timeout_refund" => ReceiptOutcome::TimeoutRefund,
+        other => return Err(format!("unknown receipt outcome '{}'", other)),
+    };
+    let buyer_sig = match obj_str(o, "buyer_sig")? {
+        Some(bs) if !bs.is_empty() => {
+            Some(hex::decode(bs).map_err(|_| "invalid buyer_sig hex".to_string())?)
+        }
+        _ => None,
+    };
+    let seller_sig = match obj_str(o, "seller_sig")? {
+        Some(ss) if !ss.is_empty() => {
+            Some(hex::decode(ss).map_err(|_| "invalid seller_sig hex".to_string())?)
+        }
+        _ => None,
+    };
+    let agent_sig = match obj_str(o, "agent_sig")? {
+        Some(asig) if !asig.is_empty() => {
+            Some(hex::decode(asig).map_err(|_| "invalid agent_sig hex".to_string())?)
+        }
+        _ => None,
+    };
+    let version = obj_u64(o, "version")?
+        .unwrap_or(1)
+        .try_into()
+        .map_err(|_| "receipt version out of range".to_string())?;
+    Ok(DirectTradeReceipt {
+        version,
+        mode,
+        payment_txid,
+        sample_reference,
+        property_id,
+        amount,
+        insurance_cap_willets,
+        buyer_pubkey,
+        seller_pubkey,
+        agent_pubkey,
+        outcome,
+        buyer_sig,
+        seller_sig,
+        agent_sig,
+    })
+}
+
+fn parse_order_settlement_evidence(val: &JVal) -> Result<OrderSettlementEvidence, String> {
+    let JVal::Object(o) = val else {
+        return Err("'settlement_receipt' must be a JSON object".to_string());
+    };
+    let kind = obj_str(o, "kind")?;
+    if kind == Some("escrow")
+        || (kind.is_none()
+            && obj_get(o, "funding_txid").is_some()
+            && obj_get(o, "settlement_txid").is_some())
+    {
+        Ok(OrderSettlementEvidence::Escrow(parse_trade_receipt_from_jval(val)?))
+    } else {
+        Ok(OrderSettlementEvidence::Direct(
+            parse_direct_trade_receipt_from_jval(val)?,
+        ))
+    }
+}
+
 // ===========================================================================
 // HTTP JSON Handlers wired into `mastercoin-desktop/src/lib.rs`
 // ===========================================================================
@@ -3287,9 +3863,26 @@ pub fn handle_commerce_checkout_evaluate(
     let obj = parse_json_obj(body)?;
     let uri = obj_req_str(&obj, "uri")?;
     let now_unix = obj_u64(&obj, "now_unix")?.unwrap_or_else(current_unix_secs);
-    let badge_tier = match obj_str(&obj, "badge_tier")? {
-        Some(s) if !s.trim().is_empty() => Some(SellerBadgeTier::parse(s)?),
-        _ => None,
+
+    // Fail closed if caller attempts to spoof an unverified bare `badge_tier` string!
+    if let Some(raw_tier) = obj_get(&obj, "badge_tier") {
+        let is_empty_or_null = match raw_tier {
+            JVal::Null => true,
+            JVal::Str(s) => s.trim().is_empty(),
+            _ => false,
+        };
+        if !is_empty_or_null {
+            return Err(
+                "unverified bare 'badge_tier' is rejected; supply a cryptographically signed 'signed_badge' (MCBG-L1-V1 BIP-340 Schnorr attestation)"
+                    .to_string(),
+            );
+        }
+    }
+
+    let signed_badge = match obj_get(&obj, "signed_badge") {
+        None | Some(JVal::Null) => None,
+        Some(JVal::Str(s)) if s.trim().is_empty() => None,
+        Some(val) => Some(parse_signed_seller_l1_badge(val)?),
     };
     let direct_pay_limit = obj_u128(&obj, "direct_pay_limit_atomic")?
         .unwrap_or(DEFAULT_DIRECT_PAY_LIMIT_ATOMIC);
@@ -3312,7 +3905,7 @@ pub fn handle_commerce_checkout_evaluate(
         now_unix,
         wot_graph,
         &receipts,
-        badge_tier,
+        signed_badge.as_ref(),
         direct_pay_limit,
     )?;
 
@@ -3354,7 +3947,7 @@ pub fn handle_commerce_pos_invoice(body: &str, default_network: &str) -> Result<
         Some(sk_hex) if !sk_hex.trim().is_empty() => {
             decode_secret_key(sk_hex, net, "merchant_sk_hex")?
         }
-        _ => fresh_ephemeral_seckey(b"Mastercoin:DesktopPosEphemeralKey:v1\0"),
+        _ => fresh_ephemeral_seckey(net)?,
     };
     let settle_asset = obj_str(&obj, "settle_asset")?.unwrap_or("sUSDT").to_string();
     let amount_decimal = obj_req_str(&obj, "amount_decimal")?.to_string();
@@ -3523,7 +4116,37 @@ pub fn handle_commerce_orders_undo(
     Ok(format!("{{\"ok\":true,\"order\":{}}}", view.to_json()))
 }
 
-/// `POST /api/v1/commerce/orders/status` — Mark `Shipped`, 1-tap `Confirm Delivery`, `Open Claim`, or `Finalize`.
+/// `POST /api/v1/commerce/orders/confirm-funding` — Confirm verified `funding_outpoint` +
+/// dual-signed `DirectTradeReceipt` or `TradeReceipt` evidence (`PendingPayment` -> `Paid`).
+pub fn handle_commerce_orders_confirm_funding(
+    body: &str,
+    hub: &CommerceHubState,
+) -> Result<String, String> {
+    let obj = parse_json_obj(body)?;
+    let order_id = obj_req_str(&obj, "order_id")?.to_string();
+    let funding_txid = decode_hash_32(obj_req_str(&obj, "funding_txid")?, "funding_txid")?;
+    let funding_vout: u32 = obj_u64(&obj, "funding_vout")?
+        .ok_or_else(|| "missing required field 'funding_vout'".to_string())?
+        .try_into()
+        .map_err(|_| "funding_vout overflows u32".to_string())?;
+    let evidence_val = obj_get(&obj, "settlement_receipt")
+        .ok_or_else(|| "missing required field 'settlement_receipt'".to_string())?;
+    let evidence = parse_order_settlement_evidence(evidence_val)?;
+    let now_unix = obj_u64(&obj, "now_unix")?.unwrap_or_else(current_unix_secs);
+
+    let view = hub.confirm_order_funding(ConfirmOrderFundingRequest {
+        order_id,
+        funding_outpoint: OutPoint {
+            txid: funding_txid,
+            vout: funding_vout,
+        },
+        evidence,
+        now_unix,
+    })?;
+    Ok(format!("{{\"ok\":true,\"order\":{}}}", view.to_json()))
+}
+
+/// `POST /api/v1/commerce/orders/status` — Confirm funding, Mark `Shipped`, 1-tap `Confirm Delivery`, `Open Claim`, or `Finalize`.
 pub fn handle_commerce_orders_status(
     body: &str,
     hub: &CommerceHubState,
@@ -3540,6 +4163,10 @@ pub fn handle_commerce_orders_status(
         ));
     }
 
+    if action.eq_ignore_ascii_case("confirm_funding") {
+        return handle_commerce_orders_confirm_funding(body, hub);
+    }
+
     let order_id = obj_req_str(&obj, "order_id")?;
     let view = match action.trim().to_ascii_lowercase().as_str() {
         "shipped" | "mark_shipped" => hub.mark_shipped(order_id, now_unix)?,
@@ -3554,7 +4181,7 @@ pub fn handle_commerce_orders_status(
         "refund" | "refunded" => hub.mark_protected_refund(order_id, false, now_unix)?,
         other => {
             return Err(format!(
-                "unsupported order status action '{}' (expected shipped, confirm_delivery, open_claim, auto_refund, refund, or finalize_matured)",
+                "unsupported order status action '{}' (expected confirm_funding, shipped, confirm_delivery, open_claim, auto_refund, refund, or finalize_matured)",
                 other
             ));
         }
@@ -3657,16 +4284,45 @@ pub fn handle_commerce_orders_chat(
     ))
 }
 
-/// `POST /api/v1/commerce/orders/receipt-proof` — 1-tap Selective-Disclosure Merkle receipt export & verify.
+/// `POST /api/v1/commerce/orders/receipt-proof` — Selective-Disclosure Merkle receipt export &
+/// offline verification against caller-pinned witness & receipt-signer trust anchors.
 pub fn handle_commerce_orders_receipt_proof(
     body: &str,
     hub: &CommerceHubState,
 ) -> Result<String, String> {
     let obj = parse_json_obj(body)?;
-    let order_id = obj_req_str(&obj, "order_id")?;
+    let order_id = obj_req_str(&obj, "order_id")?.to_string();
     let now_unix = obj_u64(&obj, "now_unix")?.unwrap_or_else(current_unix_secs);
-    let bundle = hub.export_selective_receipt_proof(order_id, now_unix)?;
-    Ok(bundle.to_json())
+    let witness_sk = decode_secret_key(
+        obj_req_str(&obj, "witness_sk_hex")?,
+        Network::Mainnet,
+        "witness_sk_hex",
+    )?;
+    let receipt_signer_sk = decode_secret_key(
+        obj_req_str(&obj, "receipt_signer_sk_hex")?,
+        Network::Mainnet,
+        "receipt_signer_sk_hex",
+    )?;
+    let trusted_witness_pubkey = decode_pubkey_33(
+        obj_req_str(&obj, "trusted_witness_pubkey")?,
+        "trusted_witness_pubkey",
+    )?;
+    let trusted_signer_hex = match obj_str(&obj, "trusted_receipt_signer_pubkey")? {
+        Some(s) if !s.trim().is_empty() => s,
+        _ => obj_req_str(&obj, "expected_signer_pubkey")?,
+    };
+    let trusted_receipt_signer_pubkey =
+        decode_pubkey_33(trusted_signer_hex, "trusted_receipt_signer_pubkey")?;
+
+    let bundle = hub.export_selective_receipt_proof(ExportSelectiveReceiptRequest {
+        order_id,
+        now_unix,
+        witness_sk,
+        receipt_signer_sk,
+        trusted_witness_pubkey,
+        trusted_receipt_signer_pubkey,
+    })?;
+    bundle.to_json()
 }
 
 // ===========================================================================
@@ -3780,13 +4436,26 @@ mod tests {
         let mut valid_receipt = fake_receipt.clone();
         valid_receipt.sign_as_buyer(&buyer_sk).unwrap();
 
+        let veteran_badge = SignedSellerL1Badge::create_signed(
+            &seller_sk,
+            "mainnet",
+            "commerce:seller-badge",
+            1,
+            890_000,
+            1_008,
+            SellerBadgeTier::Veteran,
+            "trusted_vendor",
+            seller_sk.xonly_pubkey(),
+        )
+        .expect("sign veteran badge");
+
         // Pass valid_receipt twice to verify replay deduplication + fake_receipt to verify rejection!
         let (_, strip_trusted) = evaluate_checkout_trust(
             &uri_small,
             now,
             &graph,
             &[valid_receipt.clone(), valid_receipt.clone(), fake_receipt],
-            Some(SellerBadgeTier::Veteran),
+            Some(&veteran_badge),
             DEFAULT_DIRECT_PAY_LIMIT_ATOMIC,
         )
         .expect("evaluate trusted seller");
@@ -3800,6 +4469,7 @@ mod tests {
         assert_eq!(strip_trusted.rejected_unsigned_receipts, 1);
         assert_eq!(strip_trusted.badge_tier, Some(SellerBadgeTier::Veteran));
         assert!(strip_trusted.headline.contains("Pay Direct (0% fee, instant)"));
+        assert!(strip_trusted.headline.contains("Veteran [Long-Term MSC]"));
 
         // 3. High-ticket order above direct_pay_limit_atomic even for Trusted seller -> BuyerProtection!
         let uri_high_ticket = make_signed_pay_uri(
@@ -3810,12 +4480,24 @@ mod tests {
             &["msc-shielded", "btc-l1"],
             now + 3600,
         );
+        let whale_badge = SignedSellerL1Badge::create_signed(
+            &seller_sk,
+            "mainnet",
+            "commerce:seller-badge",
+            2,
+            890_500,
+            1_008,
+            SellerBadgeTier::Whale,
+            "whale_vendor",
+            seller_sk.xonly_pubkey(),
+        )
+        .expect("sign whale badge");
         let (_, strip_high) = evaluate_checkout_trust(
             &uri_high_ticket,
             now,
             &graph,
             &[valid_receipt.clone()],
-            Some(SellerBadgeTier::Whale),
+            Some(&whale_badge),
             DEFAULT_DIRECT_PAY_LIMIT_ATOMIC,
         )
         .unwrap();
@@ -3844,7 +4526,7 @@ mod tests {
             now + 10,
             &graph,
             &[valid_receipt],
-            Some(SellerBadgeTier::Whale),
+            Some(&whale_badge),
             DEFAULT_DIRECT_PAY_LIMIT_ATOMIC,
         )
         .unwrap();
@@ -4253,6 +4935,8 @@ mod tests {
         let buyer_sk = test_sk(31, Network::Mainnet);
         let merchant_sk = test_sk(32, Network::Mainnet);
         let wrong_sk = test_sk(33, Network::Mainnet);
+        let witness_sk = test_sk(34, Network::Mainnet);
+        let signer_sk = test_sk(35, Network::Mainnet);
         let hub = CommerceHubState::new();
         let t0 = 1_750_100_000u64;
 
@@ -4276,6 +4960,7 @@ mod tests {
         assert_eq!(ord_a.status, OrderStatus::PendingUndoHold);
         assert!(!ord_a.recipient_spendable);
         assert_eq!(ord_a.recipient_display_status, "Pending · Final in 45 min");
+        assert!(ord_a.funding_txid.is_none());
         assert!(ord_a.journal_seq.is_none());
 
         // Merchant cannot ship against a PendingUndoHold!
@@ -4288,7 +4973,8 @@ mod tests {
         assert_eq!(undone.status, OrderStatus::CancelledUndo);
         assert!(!undone.recipient_spendable);
 
-        // 2. Create Order B with 45-min Undo window, let it mature past t0 + 2700 -> Undo rejected!
+        // 2. Create Order B with 45-min Undo window, let it mature past t0 + 2700 -> Undo rejected,
+        //    order enters PendingPayment (NEVER auto-Paid without verified funding evidence!).
         let ord_b = hub
             .create_order(CreateOrderRequest {
                 order_id: Some("ord-mature-b".to_string()),
@@ -4307,8 +4993,8 @@ mod tests {
             .unwrap();
         assert!(!ord_b.recipient_spendable);
 
-        // Also create immediate Order C (sibling in SettlementJournal that must stay hidden!)
-        let _ord_c = hub
+        // Also create immediate Order C (starts in PendingPayment, NEVER Paid immediately!)
+        let ord_c = hub
             .create_order(CreateOrderRequest {
                 order_id: Some("ord-sibling-c".to_string()),
                 merchant_label: "\t+SUM(A1:A9)".to_string(),
@@ -4324,8 +5010,12 @@ mod tests {
                 now_unix: t0 + 10,
             })
             .unwrap();
+        assert_eq!(ord_c.status, OrderStatus::PendingPayment);
+        assert!(!ord_c.recipient_spendable);
+        assert!(ord_c.funding_txid.is_none());
+        assert!(ord_c.journal_seq.is_none());
 
-        // After 45 minutes (`t0 + 2700`), Undo on Order B MUST fail closed and Order B becomes Paid & spendable!
+        // After 45 minutes (`t0 + 2700`), Undo on Order B MUST fail closed and Order B enters PendingPayment!
         assert!(hub.undo_pending_order("ord-mature-b", t0 + 2_700).is_err());
         let (orders_after, active_holds) = hub.list_orders(t0 + 2_700).unwrap();
         assert!(active_holds.is_empty());
@@ -4333,9 +5023,75 @@ mod tests {
             .iter()
             .find(|o| o.order_id == "ord-mature-b")
             .unwrap();
-        assert_eq!(b_view.status, OrderStatus::Paid);
-        assert!(b_view.recipient_spendable);
-        assert_eq!(b_view.recipient_display_status, "Paid · Final");
+        assert_eq!(b_view.status, OrderStatus::PendingPayment);
+        assert!(!b_view.recipient_spendable);
+        assert!(b_view.journal_seq.is_none());
+
+        // Cannot ship or export paid receipt before real funding confirmation!
+        assert!(hub.mark_shipped("ord-mature-b", t0 + 2_701).is_err());
+        assert!(hub
+            .export_selective_receipt_proof(ExportSelectiveReceiptRequest {
+                order_id: "ord-mature-b".to_string(),
+                now_unix: t0 + 2_701,
+                witness_sk: witness_sk.clone(),
+                receipt_signer_sk: signer_sk.clone(),
+                trusted_witness_pubkey: witness_sk.compressed_pubkey(),
+                trusted_receipt_signer_pubkey: signer_sk.compressed_pubkey(),
+            })
+            .is_err());
+
+        // Confirm funding for Order B and sibling Order C using verified dual-signed DirectTradeReceipts!
+        let txid_b = [0x42u8; 32];
+        let mut rec_b = DirectTradeReceipt::new_direct_payment(
+            txid_b,
+            31,
+            12_000_000_000,
+            buyer_sk.compressed_pubkey(),
+            merchant_sk.compressed_pubkey(),
+        );
+        rec_b.sign_as_buyer(&buyer_sk).unwrap();
+        rec_b.sign_as_seller(&merchant_sk).unwrap();
+
+        let paid_b = hub
+            .confirm_order_funding(ConfirmOrderFundingRequest {
+                order_id: "ord-mature-b".to_string(),
+                funding_outpoint: OutPoint {
+                    txid: txid_b,
+                    vout: 2,
+                },
+                evidence: OrderSettlementEvidence::Direct(rec_b),
+                now_unix: t0 + 2_705,
+            })
+            .expect("confirm funding for order B");
+        assert_eq!(paid_b.status, OrderStatus::Paid);
+        assert!(paid_b.recipient_spendable);
+        assert_eq!(paid_b.recipient_display_status, "Paid · Final");
+        assert_eq!(paid_b.funding_txid, Some(txid_b));
+        assert_eq!(paid_b.funding_vout, Some(2));
+        assert!(paid_b.journal_seq.is_some());
+
+        let txid_c = [0x43u8; 32];
+        let mut rec_c = DirectTradeReceipt::new_direct_payment(
+            txid_c,
+            1,
+            500_000_000,
+            buyer_sk.compressed_pubkey(),
+            merchant_sk.compressed_pubkey(),
+        );
+        rec_c.sign_as_buyer(&buyer_sk).unwrap();
+        rec_c.sign_as_seller(&merchant_sk).unwrap();
+        let paid_c = hub
+            .confirm_order_funding(ConfirmOrderFundingRequest {
+                order_id: "ord-sibling-c".to_string(),
+                funding_outpoint: OutPoint {
+                    txid: txid_c,
+                    vout: 2,
+                },
+                evidence: OrderSettlementEvidence::Direct(rec_c),
+                now_unix: t0 + 2_706,
+            })
+            .expect("confirm funding for sibling order C");
+        assert_eq!(paid_c.status, OrderStatus::Paid);
 
         // 3. E2EE Order Chat round-trip + tamper & wrong-key rejection!
         let env = seal_order_chat_message(
@@ -4376,15 +5132,25 @@ mod tests {
 
         // 4. Selective-Disclosure Merkle Warranty/Tax Receipt Proof (Order B proven, sibling Order C hidden!)
         let receipt_bundle = hub
-            .export_selective_receipt_proof("ord-mature-b", t0 + 3_610)
+            .export_selective_receipt_proof(ExportSelectiveReceiptRequest {
+                order_id: "ord-mature-b".to_string(),
+                now_unix: t0 + 3_610,
+                witness_sk: witness_sk.clone(),
+                receipt_signer_sk: signer_sk.clone(),
+                trusted_witness_pubkey: witness_sk.compressed_pubkey(),
+                trusted_receipt_signer_pubkey: signer_sk.compressed_pubkey(),
+            })
             .expect("export & verify selective receipt");
         assert!(receipt_bundle.offline_verified);
         assert_eq!(receipt_bundle.total_journal_entries, 2);
         assert_eq!(receipt_bundle.disclosed_entries_count, 1);
         assert_eq!(receipt_bundle.sibling_orders_hidden, 1);
+        assert_eq!(receipt_bundle.funding_outpoint.txid, txid_b);
         assert!(receipt_bundle
             .statement
             .contains("Paid 120.00000000 sUSDT to Hardware Security Store"));
+        let json_out = receipt_bundle.to_json().expect("serialize receipt JSON");
+        assert!(json_out.contains("\"offline_verified\":true"));
 
         // Tampering with the disclosed payout amount breaks offline Merkle verification!
         let mut bad_proof = receipt_bundle.proof.clone();
@@ -4416,60 +5182,328 @@ mod tests {
     fn signed_seller_l1_badge_verifies_bip340_schnorr_and_rejects_wrong_seller_or_tampering() {
         let seller_sk = test_sk(41, Network::Mainnet);
         let other_sk = test_sk(42, Network::Mainnet);
+        let now = 1_750_000_000u64;
 
-        let holder_x = seller_sk.xonly_pubkey();
-        let tier = SellerBadgeTier::Whale;
-        let net_tag = "mainnet";
-        let scope = "commerce:seller-badge";
-        let epoch = 7u64;
-        let height = 890_500u32;
-        let min_age = 1_008u32;
-        let handle = "whale_vendor";
-
-        let mut buf = Vec::new();
-        buf.extend_from_slice(L1_BADGE_DOMAIN);
-        buf.extend_from_slice(&(net_tag.len() as u16).to_be_bytes());
-        buf.extend_from_slice(net_tag.as_bytes());
-        buf.extend_from_slice(&(scope.len() as u16).to_be_bytes());
-        buf.extend_from_slice(scope.as_bytes());
-        buf.extend_from_slice(&epoch.to_be_bytes());
-        buf.extend_from_slice(&height.to_be_bytes());
-        buf.extend_from_slice(&min_age.to_be_bytes());
-        buf.extend_from_slice(&tier.min_willets().to_be_bytes());
-        buf.extend_from_slice(&(handle.len() as u16).to_be_bytes());
-        buf.extend_from_slice(handle.as_bytes());
-        buf.extend_from_slice(&holder_x);
-        buf.extend_from_slice(&holder_x);
-        let digest = sha256(&buf);
-        let signature = seller_sk.sign_bip340(&digest).expect("sign BIP-340 badge");
-
-        let mut badge = SignedSellerL1Badge {
-            network_tag: net_tag.to_string(),
-            scope_id: scope.to_string(),
-            epoch,
-            block_height: height,
-            min_age_blocks: min_age,
-            tier,
-            handle: handle.to_string(),
-            holder_pubkey_xonly: holder_x,
-            posting_pubkey_xonly: holder_x,
-            signature,
-        };
+        let mut badge = SignedSellerL1Badge::create_signed(
+            &seller_sk,
+            "mainnet",
+            "commerce:seller-badge",
+            7,
+            890_500,
+            1_008,
+            SellerBadgeTier::Whale,
+            "whale_vendor",
+            seller_sk.xonly_pubkey(),
+        )
+        .expect("create signed L1 badge");
 
         assert_eq!(
             badge
-                .verify_for_seller(&seller_sk.compressed_pubkey())
+                .verify_for_seller(&seller_sk.compressed_pubkey(), "mainnet", now)
                 .expect("valid signed L1 badge"),
             SellerBadgeTier::Whale
         );
+        // Wrong network must fail closed
+        assert!(badge
+            .verify_for_seller(&seller_sk.compressed_pubkey(), "signet", now)
+            .is_err());
+        // Zero timestamp must fail closed
+        assert!(badge
+            .verify_for_seller(&seller_sk.compressed_pubkey(), "mainnet", 0)
+            .is_err());
         // Wrong seller key must fail closed
         assert!(badge
-            .verify_for_seller(&other_sk.compressed_pubkey())
+            .verify_for_seller(&other_sk.compressed_pubkey(), "mainnet", now)
             .is_err());
         // Tampered tier must fail Schnorr verification
         badge.tier = SellerBadgeTier::Holder;
         assert!(badge
-            .verify_for_seller(&seller_sk.compressed_pubkey())
+            .verify_for_seller(&seller_sk.compressed_pubkey(), "mainnet", now)
             .is_err());
+    }
+
+    #[test]
+    fn regression_bare_and_forged_badge_rejected_while_genuine_signed_badge_verifies() {
+        let seed_sk = test_sk(51, Network::Mainnet);
+        let seller_sk = test_sk(52, Network::Mainnet);
+        let attacker_sk = test_sk(53, Network::Mainnet);
+        let now = 1_755_000_000u64;
+
+        let uri = make_signed_pay_uri(
+            &seller_sk,
+            "sUSDT",
+            2_500_000_000,
+            "mainnet",
+            &["msc-shielded", "btc-l1"],
+            now + 3600,
+        );
+        let mut graph = WotGraph::new();
+        graph
+            .add_trusted_seed(seed_sk.compressed_pubkey(), 100)
+            .unwrap();
+        let vouch = WotAttestation::create_signed(
+            &seed_sk,
+            seller_sk.compressed_pubkey(),
+            WotRole::Seller,
+            AttestationKind::Vouch { weight: 90 },
+            now,
+            [0x55; 32],
+        )
+        .unwrap();
+        graph.ingest_attestation(vouch).unwrap();
+
+        // 1. Bare unverified `badge_tier` string MUST fail closed!
+        let bare_req = format!(
+            r#"{{"uri":"{}","now_unix":{},"badge_tier":"Whale"}}"#,
+            uri, now
+        );
+        let err = handle_commerce_checkout_evaluate(&bare_req, &graph)
+            .expect_err("bare badge_tier must be rejected");
+        assert!(err.contains("badge_tier"));
+
+        // 2. Forged signed_badge (signed by attacker for attacker, presented for seller) MUST fail closed!
+        let attacker_badge = SignedSellerL1Badge::create_signed(
+            &attacker_sk,
+            "mainnet",
+            "commerce:seller-badge",
+            1,
+            890_000,
+            1_008,
+            SellerBadgeTier::Whale,
+            "spoof",
+            attacker_sk.xonly_pubkey(),
+        )
+        .unwrap();
+        let forged_req = format!(
+            r#"{{"uri":"{}","now_unix":{},"signed_badge":{}}}"#,
+            uri,
+            now,
+            attacker_badge.to_json()
+        );
+        assert!(handle_commerce_checkout_evaluate(&forged_req, &graph).is_err());
+
+        // 3. Tampered signature on seller's badge MUST fail closed!
+        let mut tampered_badge = SignedSellerL1Badge::create_signed(
+            &seller_sk,
+            "mainnet",
+            "commerce:seller-badge",
+            1,
+            890_000,
+            1_008,
+            SellerBadgeTier::Whale,
+            "real_whale",
+            seller_sk.xonly_pubkey(),
+        )
+        .unwrap();
+        tampered_badge.signature[0] ^= 0xff;
+        let tampered_req = format!(
+            r#"{{"uri":"{}","now_unix":{},"signed_badge":{}}}"#,
+            uri,
+            now,
+            tampered_badge.to_json()
+        );
+        assert!(handle_commerce_checkout_evaluate(&tampered_req, &graph).is_err());
+
+        // 4. Genuine SignedSellerL1Badge verifies and renders verified Whale pill!
+        let genuine_badge = SignedSellerL1Badge::create_signed(
+            &seller_sk,
+            "mainnet",
+            "commerce:seller-badge",
+            1,
+            890_000,
+            1_008,
+            SellerBadgeTier::Whale,
+            "real_whale",
+            seller_sk.xonly_pubkey(),
+        )
+        .unwrap();
+        let ok_req = format!(
+            r#"{{"uri":"{}","now_unix":{},"signed_badge":{}}}"#,
+            uri,
+            now,
+            genuine_badge.to_json()
+        );
+        let resp = handle_commerce_checkout_evaluate(&ok_req, &graph)
+            .expect("genuine signed L1 badge verifies");
+        assert!(resp.contains("\"tier\":\"Whale\""));
+        assert!(resp.contains("\"verified\":true"));
+        assert!(resp.contains("Whale [1,000+ MSC]"));
+    }
+
+    #[test]
+    fn regression_unpaid_order_not_paid_and_receipt_requires_verified_funding_and_pinned_witness() {
+        let buyer_sk = test_sk(61, Network::Mainnet);
+        let merchant_sk = test_sk(62, Network::Mainnet);
+        let witness_sk = test_sk(63, Network::Mainnet);
+        let signer_sk = test_sk(64, Network::Mainnet);
+        let rogue_sk = test_sk(65, Network::Mainnet);
+        let hub = CommerceHubState::new();
+        let now = 1_756_000_000u64;
+
+        // Newly created order without undo window starts in PendingPayment (NEVER Paid!)
+        let ord = hub
+            .create_order(CreateOrderRequest {
+                order_id: Some("ord-unpaid-1".to_string()),
+                merchant_label: "Test Merchant".to_string(),
+                merchant_pubkey: merchant_sk.compressed_pubkey(),
+                buyer_pubkey: buyer_sk.compressed_pubkey(),
+                arbiter_pubkey: None,
+                property_id: 31,
+                asset_symbol: "sUSDT".to_string(),
+                amount_atomic: 5_000_000_000,
+                protection_fee_atomic: 0,
+                rail: "community_sponsor_zero_btc".to_string(),
+                undo_window_secs: None,
+                now_unix: now,
+            })
+            .unwrap();
+        assert_eq!(ord.status, OrderStatus::PendingPayment);
+        assert!(!ord.recipient_spendable);
+        assert!(ord.funding_txid.is_none());
+        assert!(ord.journal_seq.is_none());
+
+        // Exporting receipt proof for unpaid order MUST fail closed!
+        assert!(hub
+            .export_selective_receipt_proof(ExportSelectiveReceiptRequest {
+                order_id: "ord-unpaid-1".to_string(),
+                now_unix: now + 1,
+                witness_sk: witness_sk.clone(),
+                receipt_signer_sk: signer_sk.clone(),
+                trusted_witness_pubkey: witness_sk.compressed_pubkey(),
+                trusted_receipt_signer_pubkey: signer_sk.compressed_pubkey(),
+            })
+            .is_err());
+
+        // Seller-only (missing buyer signature) DirectTradeReceipt MUST be rejected!
+        let real_txid = [0x99u8; 32];
+        let mut seller_only = DirectTradeReceipt::new_direct_payment(
+            real_txid,
+            31,
+            5_000_000_000,
+            buyer_sk.compressed_pubkey(),
+            merchant_sk.compressed_pubkey(),
+        );
+        seller_only.sign_as_seller(&merchant_sk).unwrap();
+        assert!(hub
+            .confirm_order_funding(ConfirmOrderFundingRequest {
+                order_id: "ord-unpaid-1".to_string(),
+                funding_outpoint: OutPoint {
+                    txid: real_txid,
+                    vout: 2,
+                },
+                evidence: OrderSettlementEvidence::Direct(seller_only.clone()),
+                now_unix: now + 2,
+            })
+            .is_err());
+
+        // Dual-signed receipt with mismatched funding_outpoint.txid MUST be rejected!
+        let mut dual_signed = seller_only;
+        dual_signed.sign_as_buyer(&buyer_sk).unwrap();
+        assert!(hub
+            .confirm_order_funding(ConfirmOrderFundingRequest {
+                order_id: "ord-unpaid-1".to_string(),
+                funding_outpoint: OutPoint {
+                    txid: [0x88u8; 32],
+                    vout: 2,
+                },
+                evidence: OrderSettlementEvidence::Direct(dual_signed.clone()),
+                now_unix: now + 3,
+            })
+            .is_err());
+
+        // Valid dual-signed receipt + matching funding_outpoint transitions to Paid!
+        let paid = hub
+            .confirm_order_funding(ConfirmOrderFundingRequest {
+                order_id: "ord-unpaid-1".to_string(),
+                funding_outpoint: OutPoint {
+                    txid: real_txid,
+                    vout: 2,
+                },
+                evidence: OrderSettlementEvidence::Direct(dual_signed),
+                now_unix: now + 4,
+            })
+            .expect("confirm valid funding");
+        assert_eq!(paid.status, OrderStatus::Paid);
+        assert!(paid.recipient_spendable);
+
+        // Unpinned / mismatched trusted_witness_pubkey MUST fail closed!
+        assert!(hub
+            .export_selective_receipt_proof(ExportSelectiveReceiptRequest {
+                order_id: "ord-unpaid-1".to_string(),
+                now_unix: now + 5,
+                witness_sk: witness_sk.clone(),
+                receipt_signer_sk: signer_sk.clone(),
+                trusted_witness_pubkey: rogue_sk.compressed_pubkey(),
+                trusted_receipt_signer_pubkey: signer_sk.compressed_pubkey(),
+            })
+            .is_err());
+
+        // Unpinned / mismatched trusted_receipt_signer_pubkey MUST fail closed!
+        assert!(hub
+            .export_selective_receipt_proof(ExportSelectiveReceiptRequest {
+                order_id: "ord-unpaid-1".to_string(),
+                now_unix: now + 5,
+                witness_sk: witness_sk.clone(),
+                receipt_signer_sk: signer_sk.clone(),
+                trusted_witness_pubkey: witness_sk.compressed_pubkey(),
+                trusted_receipt_signer_pubkey: rogue_sk.compressed_pubkey(),
+            })
+            .is_err());
+
+        // Same key used for witness and receipt signer MUST fail closed!
+        assert!(hub
+            .export_selective_receipt_proof(ExportSelectiveReceiptRequest {
+                order_id: "ord-unpaid-1".to_string(),
+                now_unix: now + 5,
+                witness_sk: witness_sk.clone(),
+                receipt_signer_sk: witness_sk.clone(),
+                trusted_witness_pubkey: witness_sk.compressed_pubkey(),
+                trusted_receipt_signer_pubkey: witness_sk.compressed_pubkey(),
+            })
+            .is_err());
+
+        // HTTP handler without explicit pinned witness / signer keys MUST fail closed!
+        assert!(handle_commerce_orders_receipt_proof(
+            &format!(r#"{{"order_id":"ord-unpaid-1","now_unix":{}}}"#, now + 5),
+            &hub
+        )
+        .is_err());
+
+        // Genuine export with caller-pinned witness & receipt signer succeeds AND empty
+        // `disclosed_entries` fails cleanly without panicking!
+        let mut bundle = hub
+            .export_selective_receipt_proof(ExportSelectiveReceiptRequest {
+                order_id: "ord-unpaid-1".to_string(),
+                now_unix: now + 6,
+                witness_sk: witness_sk.clone(),
+                receipt_signer_sk: signer_sk.clone(),
+                trusted_witness_pubkey: witness_sk.compressed_pubkey(),
+                trusted_receipt_signer_pubkey: signer_sk.compressed_pubkey(),
+            })
+            .expect("genuine offline-verified receipt");
+        assert!(bundle.offline_verified);
+        assert!(bundle.to_json().is_ok());
+
+        bundle.proof.disclosed_entries.clear();
+        let empty_err = bundle
+            .to_json()
+            .expect_err("empty disclosed_entries must return Err, never panic");
+        assert!(empty_err.contains("zero disclosed entries"));
+    }
+
+    #[test]
+    fn regression_os_csprng_failure_fails_closed_without_fallback() {
+        let err = fresh_ephemeral_seckey_with(Network::Mainnet, |_| {
+            Err("simulated /dev/urandom unavailable".to_string())
+        })
+        .expect_err("CSPRNG failure must return Err with no deterministic fallback");
+        assert!(err.contains("OS CSPRNG failure"));
+
+        let err_zero = fresh_ephemeral_seckey_with(Network::Mainnet, |buf| {
+            buf.fill(0);
+            Ok(())
+        })
+        .expect_err("all-zero CSPRNG output must fail closed");
+        assert!(err_zero.contains("valid non-zero secp256k1 scalar"));
     }
 }

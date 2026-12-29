@@ -2233,11 +2233,88 @@ mod tests {
         );
         seller_only_rec.sign_as_seller(&merchant_sk).unwrap();
 
+        let make_signed_badge_json = |holder_sk: &SecretKey,
+                                      net_tag: &str,
+                                      tier: &str,
+                                      min_willets: u64,
+                                      posting_x: [u8; 32]|
+         -> String {
+            let scope = "commerce:seller-badge";
+            let epoch = 1u64;
+            let block_height = 890_500u32;
+            let min_age = 1_008u32;
+            let handle = "verified_vendor";
+            let holder_x = holder_sk.xonly_pubkey();
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"MCBG-L1-V1\x00");
+            buf.extend_from_slice(&(net_tag.len() as u16).to_be_bytes());
+            buf.extend_from_slice(net_tag.as_bytes());
+            buf.extend_from_slice(&(scope.len() as u16).to_be_bytes());
+            buf.extend_from_slice(scope.as_bytes());
+            buf.extend_from_slice(&epoch.to_be_bytes());
+            buf.extend_from_slice(&block_height.to_be_bytes());
+            buf.extend_from_slice(&min_age.to_be_bytes());
+            buf.extend_from_slice(&min_willets.to_be_bytes());
+            buf.extend_from_slice(&(handle.len() as u16).to_be_bytes());
+            buf.extend_from_slice(handle.as_bytes());
+            buf.extend_from_slice(&posting_x);
+            buf.extend_from_slice(&holder_x);
+            let sig = holder_sk.sign_bip340(&sha256(&buf)).unwrap();
+            format!(
+                r#"{{"network_tag":"{net_tag}","scope_id":"{scope}","epoch":{epoch},"block_height":{block_height},"min_age_blocks":{min_age},"tier":"{tier}","handle":"{handle}","holder_pubkey_xonly":"{}","posting_pubkey_xonly":"{}","signature":"{}"}}"#,
+                hex::encode(&holder_x),
+                hex::encode(&posting_x),
+                hex::encode(&sig)
+            )
+        };
+
+        // Adversarial: bare unverified `badge_tier` string MUST fail closed!
+        let chk_bare_badge = CString::new(format!(
+            r#"{{"uri":"{uri}","now_unix":{now},"badge_tier":"Whale"}}"#
+        ))
+        .unwrap();
+        assert!(
+            take_c_str(mastercoin_mobile_commerce_evaluate_checkout(
+                chk_bare_badge.as_ptr()
+            ))
+            .contains("\"ok\":false"),
+            "bare badge_tier must be rejected fail-closed"
+        );
+
+        // Adversarial: forged `signed_badge` signed by another key MUST fail closed!
+        let forged_badge_json = make_signed_badge_json(
+            &agent_sk,
+            "mainnet",
+            "Whale",
+            1_000 * 100_000_000,
+            agent_sk.xonly_pubkey(),
+        );
+        let chk_forged_badge = CString::new(format!(
+            r#"{{"uri":"{uri}","now_unix":{now},"signed_badge":{forged_badge_json}}}"#
+        ))
+        .unwrap();
+        assert!(
+            take_c_str(mastercoin_mobile_commerce_evaluate_checkout(
+                chk_forged_badge.as_ptr()
+            ))
+            .contains("\"ok\":false"),
+            "forged signed_badge must be rejected fail-closed"
+        );
+
+        // Genuine BIP-340 Schnorr signed Veteran badge for `merchant_sk` verifies!
+        let genuine_badge_json = make_signed_badge_json(
+            &merchant_sk,
+            "mainnet",
+            "Veteran",
+            10 * 100_000_000,
+            merchant_sk.xonly_pubkey(),
+        );
+
         let chk_trusted = CString::new(format!(
             r#"{{
                 "uri": "{}",
                 "now_unix": {},
-                "badge_tier": "Veteran",
+                "signed_badge": {},
                 "buyer_pay_asset": "msc-shielded",
                 "buyer_asset_balance_atomic": "50000000000",
                 "buyer_btc_gas_sats": 0,
@@ -2271,6 +2348,7 @@ mod tests {
             }}"#,
             uri,
             now,
+            genuine_badge_json,
             hex::encode(&seed_sk.compressed_pubkey()),
             json_escape(&vouch.to_json()),
             hex::encode(&dual_rec.funding_txid),
@@ -2293,6 +2371,8 @@ mod tests {
         ));
         assert!(chk2.contains("\"ok\":true"), "chk2: {chk2}");
         assert!(chk2.contains("\"recommendation\":\"pay_direct\""));
+        assert!(chk2.contains("\"verified\":true"));
+        assert!(chk2.contains("Veteran [Long-Term MSC]"));
         assert!(chk2.contains("\"verified_trades\":1"));
         assert!(chk2.contains("\"rejected_unsigned_receipts\":1"));
         assert!(chk2.contains("\"rail\":\"zero_fee_batcher_or_shielded_pool\""));
@@ -2401,7 +2481,107 @@ mod tests {
                 .contains("\"ok\":false")
         );
 
-        // 5. Mobile Selective-Disclosure Merkle Warranty/Tax Receipt Proof (hiding 3 sibling orders!)
+        // 5. Mobile Selective-Disclosure Merkle Warranty/Tax Receipt Proof:
+        //    MUST fail closed without real funding_outpoint + dual-signed settlement_receipt +
+        //    explicit caller-pinned witness & receipt-signer keys!
+        let sr_unpaid = CString::new(format!(
+            r#"{{
+                "order_id": "ord-warranty-77",
+                "merchant_label": "Sovereign Audio Lab",
+                "merchant_pubkey": "{}",
+                "property_id": 31,
+                "asset_symbol": "sUSDT",
+                "amount_decimal": "399.00",
+                "now_unix": {}
+            }}"#,
+            hex::encode(&merchant_sk.compressed_pubkey()),
+            now
+        ))
+        .unwrap();
+        assert!(
+            take_c_str(mastercoin_mobile_commerce_selective_receipt(sr_unpaid.as_ptr()))
+                .contains("\"ok\":false"),
+            "receipt without funding/settlement proof and pinned witness must fail closed"
+        );
+
+        let witness_sk = sk(66);
+        let signer_sk = sk(77);
+        let funding_txid = [0x5au8; 32];
+        let mut direct_paid = mastercoin_escrow::reputation::DirectTradeReceipt::new_direct_payment(
+            funding_txid,
+            31,
+            39_900_000_000,
+            buyer_sk.compressed_pubkey(),
+            merchant_sk.compressed_pubkey(),
+        );
+        direct_paid.sign_as_seller(&merchant_sk).unwrap();
+
+        // Seller-only (missing buyer sig) settlement_receipt MUST fail closed!
+        let sr_unsigned_buyer = CString::new(format!(
+            r#"{{
+                "order_id": "ord-warranty-77",
+                "merchant_label": "Sovereign Audio Lab",
+                "merchant_pubkey": "{}",
+                "property_id": 31,
+                "asset_symbol": "sUSDT",
+                "amount_decimal": "399.00",
+                "funding_txid": "{}",
+                "funding_vout": 2,
+                "witness_sk_hex": "{}",
+                "receipt_signer_sk_hex": "{}",
+                "trusted_witness_pubkey": "{}",
+                "trusted_receipt_signer_pubkey": "{}",
+                "settlement_receipt": {{
+                    "mode": "direct_payment",
+                    "payment_txid": "{}",
+                    "property_id": 31,
+                    "amount": 39900000000,
+                    "buyer_pubkey": "{}",
+                    "seller_pubkey": "{}",
+                    "outcome": "happy_path",
+                    "seller_sig": "{}"
+                }},
+                "now_unix": {}
+            }}"#,
+            hex::encode(&merchant_sk.compressed_pubkey()),
+            hex::encode(&funding_txid),
+            sk_hex(66),
+            sk_hex(77),
+            hex::encode(&witness_sk.compressed_pubkey()),
+            hex::encode(&signer_sk.compressed_pubkey()),
+            hex::encode(&funding_txid),
+            hex::encode(&buyer_sk.compressed_pubkey()),
+            hex::encode(&merchant_sk.compressed_pubkey()),
+            hex::encode(direct_paid.seller_sig.as_ref().unwrap()),
+            now
+        ))
+        .unwrap();
+        assert!(take_c_str(mastercoin_mobile_commerce_selective_receipt(
+            sr_unsigned_buyer.as_ptr()
+        ))
+        .contains("\"ok\":false"));
+
+        // Now add buyer signature -> genuine dual-signed settlement receipt!
+        direct_paid.sign_as_buyer(&buyer_sk).unwrap();
+        let valid_settlement_json = format!(
+            r#"{{
+                "mode": "direct_payment",
+                "payment_txid": "{}",
+                "property_id": 31,
+                "amount": 39900000000,
+                "buyer_pubkey": "{}",
+                "seller_pubkey": "{}",
+                "outcome": "happy_path",
+                "buyer_sig": "{}",
+                "seller_sig": "{}"
+            }}"#,
+            hex::encode(&funding_txid),
+            hex::encode(&buyer_sk.compressed_pubkey()),
+            hex::encode(&merchant_sk.compressed_pubkey()),
+            hex::encode(direct_paid.buyer_sig.as_ref().unwrap()),
+            hex::encode(direct_paid.seller_sig.as_ref().unwrap()),
+        );
+
         let sr_req = CString::new(format!(
             r#"{{
                 "order_id": "ord-warranty-77",
@@ -2411,10 +2591,23 @@ mod tests {
                 "asset_symbol": "sUSDT",
                 "amount_decimal": "399.00",
                 "captured_fee_atomic": 199500000,
+                "funding_txid": "{}",
+                "funding_vout": 2,
+                "witness_sk_hex": "{}",
+                "receipt_signer_sk_hex": "{}",
+                "trusted_witness_pubkey": "{}",
+                "trusted_receipt_signer_pubkey": "{}",
+                "settlement_receipt": {},
                 "sibling_amounts_atomic": [100000000, 250000000, 900000000],
                 "now_unix": {}
             }}"#,
             hex::encode(&merchant_sk.compressed_pubkey()),
+            hex::encode(&funding_txid),
+            sk_hex(66),
+            sk_hex(77),
+            hex::encode(&witness_sk.compressed_pubkey()),
+            hex::encode(&signer_sk.compressed_pubkey()),
+            valid_settlement_json,
             now
         ))
         .unwrap();
@@ -2426,7 +2619,40 @@ mod tests {
         assert!(sr_resp.contains("\"total_journal_entries\":4"));
         assert!(sr_resp.contains("\"disclosed_entries_count\":1"));
         assert!(sr_resp.contains("\"sibling_orders_hidden\":3"));
+        assert!(sr_resp.contains(&format!("\"funding_txid\":\"{}\"", hex::encode(&funding_txid))));
         assert!(sr_resp.contains("Paid 399.00000000 sUSDT to Sovereign Audio Lab"));
+
+        // Mismatched caller-pinned trusted_witness_pubkey fails offline verification!
+        let sr_bad_witness = CString::new(format!(
+            r#"{{
+                "order_id": "ord-warranty-77",
+                "merchant_label": "Sovereign Audio Lab",
+                "merchant_pubkey": "{}",
+                "property_id": 31,
+                "amount_decimal": "399.00",
+                "funding_txid": "{}",
+                "funding_vout": 2,
+                "witness_sk_hex": "{}",
+                "receipt_signer_sk_hex": "{}",
+                "trusted_witness_pubkey": "{}",
+                "trusted_receipt_signer_pubkey": "{}",
+                "settlement_receipt": {},
+                "now_unix": {}
+            }}"#,
+            hex::encode(&merchant_sk.compressed_pubkey()),
+            hex::encode(&funding_txid),
+            sk_hex(66),
+            sk_hex(77),
+            hex::encode(&agent_sk.compressed_pubkey()),
+            hex::encode(&signer_sk.compressed_pubkey()),
+            valid_settlement_json,
+            now
+        ))
+        .unwrap();
+        assert!(take_c_str(mastercoin_mobile_commerce_selective_receipt(
+            sr_bad_witness.as_ptr()
+        ))
+        .contains("\"ok\":false"));
 
         // Mismatched expected_signer_pubkey fails offline verification!
         let sr_bad_signer = CString::new(format!(
@@ -2434,11 +2660,25 @@ mod tests {
                 "order_id": "ord-warranty-77",
                 "merchant_label": "Sovereign Audio Lab",
                 "merchant_pubkey": "{}",
+                "property_id": 31,
                 "amount_decimal": "399.00",
-                "expected_signer_pubkey": "{}"
+                "funding_txid": "{}",
+                "funding_vout": 2,
+                "witness_sk_hex": "{}",
+                "receipt_signer_sk_hex": "{}",
+                "trusted_witness_pubkey": "{}",
+                "expected_signer_pubkey": "{}",
+                "settlement_receipt": {},
+                "now_unix": {}
             }}"#,
             hex::encode(&merchant_sk.compressed_pubkey()),
-            hex::encode(&agent_sk.compressed_pubkey())
+            hex::encode(&funding_txid),
+            sk_hex(66),
+            sk_hex(77),
+            hex::encode(&witness_sk.compressed_pubkey()),
+            hex::encode(&agent_sk.compressed_pubkey()),
+            valid_settlement_json,
+            now
         ))
         .unwrap();
         assert!(take_c_str(mastercoin_mobile_commerce_selective_receipt(

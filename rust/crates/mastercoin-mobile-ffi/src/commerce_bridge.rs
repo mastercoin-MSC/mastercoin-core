@@ -12,23 +12,25 @@ use mastercoin_escrow::commerce_link::{
     CommerceLinkKind, CommercePaymentLink, QrCode,
 };
 use mastercoin_escrow::privacy::{
-    decrypt_commerce_memo, encrypt_commerce_memo, random_envelope_nonce, PrivateCommerceEnvelope,
-    MAX_COMMERCE_MEMO_BYTES,
+    decrypt_commerce_memo, encrypt_commerce_memo, fill_os_random, random_envelope_nonce,
+    PrivateCommerceEnvelope, MAX_COMMERCE_MEMO_BYTES,
 };
 use mastercoin_escrow::receipt_merkle::{
     sign_and_export_selective_receipt_proof, verify_offline_receipt_proof, JournalPostingInput,
-    OrderedTrustManifest, SettlementJournal, SignedWitnessCheckpoint, WitnessKeyGeneration,
+    OrderedTrustManifest, SelectiveReceiptProof, SettlementJournal, SignedWitnessCheckpoint,
+    WitnessKeyGeneration,
 };
-use mastercoin_escrow::reputation::{ReceiptOutcome, TradeReceipt};
+use mastercoin_escrow::reputation::{
+    DirectTradeReceipt, ReceiptOutcome, TradeReceipt, TradeSettlementMode,
+};
 use mastercoin_escrow::wot::{TrustVerdict, WotGraph, WotRole};
 use mastercoin_escrow::wot_store::ingest_bundle_or_artifact_json;
-use mastercoin_shielded::secp256k1::fill_os_random;
 use mastercoin_shielded::zeroize::zeroize_bytes;
 use mastercoin_swap::easy_exchange::{
     plan_easy_exchange, EasyExchangeRequest, ExchangePreset, DEFAULT_MAX_PRIVACY_OVERHEAD_BPS,
 };
 use mastercoin_swap::pay_intent::{NetworkClass, PaymentRail};
-use mastercoin_tx::crypto::{validate_compressed_pubkey, SecretKey};
+use mastercoin_tx::crypto::{validate_compressed_pubkey, verify_bip340_schnorr, SecretKey};
 use mastercoin_wire::address::{Address, AddressKind, Network};
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::hex;
@@ -54,6 +56,7 @@ const POS_INVOICE_MEMO_DOMAIN: &[u8] = b"Mastercoin:PosInvoiceMemo:v1\0";
 const MOBILE_RECEIPT_ID_DOMAIN: &[u8] = b"Mastercoin:MobileSelectiveReceiptId:v1\0";
 const MOBILE_POLICY_DOMAIN: &[u8] = b"Mastercoin:MobileCommercePolicy:v1\0";
 const MOBILE_MEMO_DOMAIN: &[u8] = b"Mastercoin:MobileCommerceMemo:v1\0";
+const L1_BADGE_DOMAIN: &[u8] = b"MCBG-L1-V1\x00";
 
 const EXODUS_MAINNET_PKH: [u8; 20] = [
     0x94, 0x6c, 0xb2, 0xe0, 0x80, 0x75, 0xbc, 0xba, 0xf1, 0x57, 0xe4, 0x7b, 0xcb, 0x67, 0xeb, 0x2b,
@@ -132,6 +135,27 @@ fn decode_hash_32(hex_str: &str, field: &str) -> Result<[u8; 32], String> {
         .map_err(|_| format!("{field} must be 32 bytes"))
 }
 
+fn decode_sig_64(hex_str: &str, field: &str) -> Result<[u8; 64], String> {
+    let t = hex_str.trim();
+    if t.len() != 128 || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("{field} must be 128 hex chars"));
+    }
+    let bytes = hex::decode(t).map_err(|e| format!("invalid {field}: {e}"))?;
+    bytes
+        .try_into()
+        .map_err(|_| format!("{field} must be 64 bytes"))
+}
+
+fn validate_xonly_pubkey(pk: &[u8; 32], field: &str) -> Result<(), String> {
+    if pk.iter().all(|&b| b == 0) {
+        return Err(format!("{field} must be non-zero"));
+    }
+    let mut compressed = [0u8; 33];
+    compressed[0] = 0x02;
+    compressed[1..33].copy_from_slice(pk);
+    validate_compressed_pubkey(&compressed).map_err(|e| format!("invalid {field}: {e}"))
+}
+
 fn decode_secret_key_zeroizing(
     hex_str: &str,
     network: Network,
@@ -151,21 +175,29 @@ fn decode_secret_key_zeroizing(
     res
 }
 
-fn fresh_ephemeral_sk(fallback_tag: &[u8], net: Network) -> SecretKey {
-    let mut rnd = [0u8; 32];
-    fill_os_random(&mut rnd);
-    if let Ok(sk) = SecretKey::from_bytes(rnd, net) {
+fn fresh_ephemeral_sk_with<F>(net: Network, mut rng: F) -> Result<SecretKey, String>
+where
+    F: FnMut(&mut [u8]) -> Result<(), String>,
+{
+    for _ in 0..8 {
+        let mut rnd = [0u8; 32];
+        if let Err(e) = rng(&mut rnd) {
+            zeroize_bytes(&mut rnd);
+            return Err(format!(
+                "OS CSPRNG failure generating ephemeral signing key: {e}"
+            ));
+        }
+        let res = SecretKey::from_bytes(rnd, net);
         zeroize_bytes(&mut rnd);
-        return sk;
+        if let Ok(sk) = res {
+            return Ok(sk);
+        }
     }
-    zeroize_bytes(&mut rnd);
-    let mut d = sha256(fallback_tag);
-    if d == [0u8; 32] {
-        d[31] = 1;
-    }
-    let sk = SecretKey::from_bytes(d, net).expect("valid fallback key");
-    zeroize_bytes(&mut d);
-    sk
+    Err("OS CSPRNG failed to produce a valid non-zero secp256k1 scalar".to_string())
+}
+
+fn fresh_ephemeral_sk(net: Network) -> Result<SecretKey, String> {
+    fresh_ephemeral_sk_with(net, fill_os_random)
 }
 
 fn mul_div_ceil_u128(a: u128, b: u128, denom: u128) -> Result<u128, String> {
@@ -585,16 +617,191 @@ fn ou128(obj: &[(String, JVal)], key: &str) -> Result<Option<u128>, String> {
     }
 }
 
-fn normalize_badge_tier(raw: &str) -> Result<(&'static str, &'static str), String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "spark" | "0.01msc" => Ok(("Spark", "Spark [0.01+ MSC]")),
-        "holder" | "1msc" => Ok(("Holder", "Holder [1+ MSC]")),
-        "steward" | "10msc" => Ok(("Steward", "Steward [10+ MSC]")),
-        "veteran" | "og" => Ok(("Veteran", "Veteran [Long-Term MSC]")),
-        "patron" | "100msc" => Ok(("Patron", "Patron [100+ MSC]")),
-        "whale" | "1000msc" => Ok(("Whale", "Whale [1,000+ MSC]")),
-        other => Err(format!("unsupported badge_tier '{other}'")),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MobileBadgeTier {
+    Spark,
+    Holder,
+    Steward,
+    Veteran,
+    Patron,
+    Whale,
+}
+
+impl MobileBadgeTier {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "spark" | "0.01msc" => Ok(Self::Spark),
+            "holder" | "1msc" => Ok(Self::Holder),
+            "steward" | "10msc" => Ok(Self::Steward),
+            "veteran" | "og" => Ok(Self::Veteran),
+            "patron" | "100msc" => Ok(Self::Patron),
+            "whale" | "1000msc" => Ok(Self::Whale),
+            other => Err(format!("unsupported badge tier '{other}'")),
+        }
     }
+
+    fn short_name(self) -> &'static str {
+        match self {
+            Self::Spark => "Spark",
+            Self::Holder => "Holder",
+            Self::Steward => "Steward",
+            Self::Veteran => "Veteran",
+            Self::Patron => "Patron",
+            Self::Whale => "Whale",
+        }
+    }
+
+    fn display_pill(self) -> &'static str {
+        match self {
+            Self::Spark => "Spark [0.01+ MSC]",
+            Self::Holder => "Holder [1+ MSC]",
+            Self::Steward => "Steward [10+ MSC]",
+            Self::Veteran => "Veteran [Long-Term MSC]",
+            Self::Patron => "Patron [100+ MSC]",
+            Self::Whale => "Whale [1,000+ MSC]",
+        }
+    }
+
+    fn min_willets(self) -> u64 {
+        match self {
+            Self::Spark => 1_000_000,
+            Self::Holder => ATOMIC_SCALE_8,
+            Self::Steward | Self::Veteran => 10 * ATOMIC_SCALE_8,
+            Self::Patron => 100 * ATOMIC_SCALE_8,
+            Self::Whale => 1_000 * ATOMIC_SCALE_8,
+        }
+    }
+}
+
+struct SignedSellerL1Badge {
+    network_tag: String,
+    scope_id: String,
+    epoch: u64,
+    block_height: u32,
+    min_age_blocks: u32,
+    tier: MobileBadgeTier,
+    handle: String,
+    holder_pubkey_xonly: [u8; 32],
+    posting_pubkey_xonly: [u8; 32],
+    signature: [u8; 64],
+}
+
+impl SignedSellerL1Badge {
+    fn verify_for_seller(
+        &self,
+        seller_pubkey: &[u8; 33],
+        expected_network: &str,
+        now_unix: u64,
+    ) -> Result<MobileBadgeTier, String> {
+        if now_unix == 0 {
+            return Err("now_unix must be > 0 for badge verification".to_string());
+        }
+        validate_compressed_pubkey(seller_pubkey)?;
+        if self.network_tag.is_empty()
+            || self.network_tag.len() > 16
+            || has_control_chars(&self.network_tag)
+        {
+            return Err("invalid badge network_tag".to_string());
+        }
+        let badge_net = parse_network_name(&self.network_tag)?;
+        let expected_net = parse_network_name(expected_network)?;
+        if badge_net != expected_net {
+            return Err(format!(
+                "signed badge network '{}' does not match checkout network '{}'",
+                self.network_tag, expected_network
+            ));
+        }
+        if self.scope_id.is_empty() || self.scope_id.len() > 64 || has_control_chars(&self.scope_id)
+        {
+            return Err("invalid badge scope_id".to_string());
+        }
+        if self.handle.len() > 32 || has_control_chars(&self.handle) {
+            return Err("invalid badge handle".to_string());
+        }
+        if self.block_height == 0 {
+            return Err("badge block_height must be >= 1".to_string());
+        }
+        validate_xonly_pubkey(&self.holder_pubkey_xonly, "holder_pubkey_xonly")?;
+        validate_xonly_pubkey(&self.posting_pubkey_xonly, "posting_pubkey_xonly")?;
+        let seller_x = &seller_pubkey[1..33];
+        if self.holder_pubkey_xonly.as_slice() != seller_x
+            && self.posting_pubkey_xonly.as_slice() != seller_x
+        {
+            return Err("badge key does not match seller_pubkey x-coordinate".to_string());
+        }
+        let mut buf = Vec::with_capacity(192);
+        buf.extend_from_slice(L1_BADGE_DOMAIN);
+        buf.extend_from_slice(&(self.network_tag.len() as u16).to_be_bytes());
+        buf.extend_from_slice(self.network_tag.as_bytes());
+        buf.extend_from_slice(&(self.scope_id.len() as u16).to_be_bytes());
+        buf.extend_from_slice(self.scope_id.as_bytes());
+        buf.extend_from_slice(&self.epoch.to_be_bytes());
+        buf.extend_from_slice(&self.block_height.to_be_bytes());
+        buf.extend_from_slice(&self.min_age_blocks.to_be_bytes());
+        buf.extend_from_slice(&self.tier.min_willets().to_be_bytes());
+        buf.extend_from_slice(&(self.handle.len() as u16).to_be_bytes());
+        buf.extend_from_slice(self.handle.as_bytes());
+        buf.extend_from_slice(&self.posting_pubkey_xonly);
+        buf.extend_from_slice(&self.holder_pubkey_xonly);
+        let digest = sha256(&buf);
+        let ok = verify_bip340_schnorr(&self.holder_pubkey_xonly, &digest, &self.signature)?;
+        if !ok {
+            return Err("invalid BIP-340 Schnorr signature on L1 MSC badge".to_string());
+        }
+        Ok(self.tier)
+    }
+}
+
+fn parse_signed_seller_l1_badge(val: &JVal) -> Result<SignedSellerL1Badge, String> {
+    let owned_obj;
+    let o: &[(String, JVal)] = match val {
+        JVal::Object(entries) => entries.as_slice(),
+        JVal::Str(raw) => {
+            if raw.len() > 8_192 {
+                return Err("signed_badge JSON exceeds 8192 byte cap".to_string());
+            }
+            owned_obj = parse_obj(raw)?;
+            owned_obj.as_slice()
+        }
+        _ => {
+            return Err(
+                "'signed_badge' must be a signed MCBG-L1-V1 JSON object (or JSON string)"
+                    .to_string(),
+            );
+        }
+    };
+    let network_tag = oreq_str(o, "network_tag")?.to_string();
+    let scope_id = oreq_str(o, "scope_id")?.to_string();
+    let epoch = ou64(o, "epoch")?.ok_or_else(|| "missing badge 'epoch'".to_string())?;
+    let block_height: u32 = ou64(o, "block_height")?
+        .ok_or_else(|| "missing badge 'block_height'".to_string())?
+        .try_into()
+        .map_err(|_| "badge 'block_height' overflows u32".to_string())?;
+    let min_age_blocks: u32 = ou64(o, "min_age_blocks")?
+        .unwrap_or(0)
+        .try_into()
+        .map_err(|_| "badge 'min_age_blocks' overflows u32".to_string())?;
+    let tier = MobileBadgeTier::parse(oreq_str(o, "tier")?)?;
+    let handle = ostr(o, "handle")?.unwrap_or("").to_string();
+    let holder_pubkey_xonly =
+        decode_hash_32(oreq_str(o, "holder_pubkey_xonly")?, "holder_pubkey_xonly")?;
+    let posting_pubkey_xonly = decode_hash_32(
+        oreq_str(o, "posting_pubkey_xonly")?,
+        "posting_pubkey_xonly",
+    )?;
+    let signature = decode_sig_64(oreq_str(o, "signature")?, "signature")?;
+    Ok(SignedSellerL1Badge {
+        network_tag,
+        scope_id,
+        epoch,
+        block_height,
+        min_age_blocks,
+        tier,
+        handle,
+        holder_pubkey_xonly,
+        posting_pubkey_xonly,
+        signature,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -724,9 +931,30 @@ pub fn commerce_evaluate_checkout_impl(params_json: &str) -> Result<String, Stri
         }
     }
 
-    let badge_opt = match ostr(&obj, "badge_tier")? {
-        Some(s) if !s.trim().is_empty() => Some(normalize_badge_tier(s)?),
-        _ => None,
+    // Fail closed if caller attempts to spoof an unverified bare `badge_tier` string!
+    if let Some(raw_tier) = oget(&obj, "badge_tier") {
+        let is_empty_or_null = match raw_tier {
+            JVal::Null => true,
+            JVal::Str(s) => s.trim().is_empty(),
+            _ => false,
+        };
+        if !is_empty_or_null {
+            return Err(
+                "unverified bare 'badge_tier' is rejected; supply a cryptographically signed 'signed_badge' (MCBG-L1-V1 BIP-340 Schnorr attestation)"
+                    .to_string(),
+            );
+        }
+    }
+
+    let badge_opt = match oget(&obj, "signed_badge") {
+        None | Some(JVal::Null) => None,
+        Some(JVal::Str(s)) if s.trim().is_empty() => None,
+        Some(val) => {
+            let parsed = parse_signed_seller_l1_badge(val)?;
+            let verified_tier =
+                parsed.verify_for_seller(&link.seller_pubkey, &link.network, now_unix)?;
+            Some((verified_tier.short_name(), verified_tier.display_pill()))
+        }
     };
     let direct_limit =
         ou128(&obj, "direct_pay_limit_atomic")?.unwrap_or(DEFAULT_DIRECT_PAY_LIMIT_ATOMIC);
@@ -912,7 +1140,7 @@ pub fn commerce_evaluate_checkout_impl(params_json: &str) -> Result<String, Stri
 
     let badge_json = match badge_opt {
         Some((tier, label)) => format!(
-            "{{\"tier\":\"{}\",\"label\":\"{}\"}}",
+            "{{\"tier\":\"{}\",\"label\":\"{}\",\"verified\":true}}",
             tier,
             json_escape(label)
         ),
@@ -979,7 +1207,7 @@ pub fn commerce_pos_invoice_impl(params_json: &str) -> Result<String, String> {
         Some(sk_h) if !sk_h.trim().is_empty() => {
             decode_secret_key_zeroizing(sk_h, network, "merchant_sk_hex")?
         }
-        _ => fresh_ephemeral_sk(b"Mastercoin:MobilePosEphemeral:v1\0", network),
+        _ => fresh_ephemeral_sk(network)?,
     };
     let settle_asset = ostr(&obj, "settle_asset")?.unwrap_or("sUSDT");
     if !valid_ascii_token(settle_asset, 32) {
@@ -1258,6 +1486,260 @@ pub fn commerce_chat_open_impl(params_json: &str) -> Result<String, String> {
 // 5. mastercoin_mobile_commerce_selective_receipt
 // ---------------------------------------------------------------------------
 
+fn verify_mobile_settlement_receipt(
+    val: &JVal,
+    funding_outpoint: &OutPoint,
+    merchant_pubkey: &[u8; 33],
+    property_id: u32,
+    amount_atomic: u64,
+) -> Result<(), String> {
+    if funding_outpoint.txid == [0u8; 32] {
+        return Err("funding_txid must be non-zero".to_string());
+    }
+    let JVal::Object(o) = val else {
+        return Err("'settlement_receipt' must be a JSON object".to_string());
+    };
+    let kind = ostr(o, "kind")?;
+    let is_escrow = kind == Some("escrow")
+        || (kind.is_none()
+            && oget(o, "funding_txid").is_some()
+            && oget(o, "settlement_txid").is_some());
+
+    if is_escrow {
+        let funding_txid = decode_hash_32(oreq_str(o, "funding_txid")?, "funding_txid")?;
+        let settlement_txid = decode_hash_32(oreq_str(o, "settlement_txid")?, "settlement_txid")?;
+        let rec_prop: u32 = ou64(o, "property_id")?
+            .ok_or_else(|| "missing settlement_receipt property_id".to_string())?
+            .try_into()
+            .map_err(|_| "settlement_receipt property_id overflow".to_string())?;
+        let rec_amt =
+            ou64(o, "amount")?.ok_or_else(|| "missing settlement_receipt amount".to_string())?;
+        let buyer_pk = decode_pubkey_33(oreq_str(o, "buyer_pubkey")?, "buyer_pubkey")?;
+        let seller_pk = decode_pubkey_33(oreq_str(o, "seller_pubkey")?, "seller_pubkey")?;
+        let agent_pk = decode_pubkey_33(oreq_str(o, "agent_pubkey")?, "agent_pubkey")?;
+        let outcome = match ostr(o, "outcome")?.unwrap_or("happy_path") {
+            "happy_path" => ReceiptOutcome::HappyPath,
+            "dispute_buyer" => ReceiptOutcome::DisputeBuyer,
+            "dispute_seller" => ReceiptOutcome::DisputeSeller,
+            "dispute_split" => ReceiptOutcome::DisputeSplit,
+            "timeout_refund" => ReceiptOutcome::TimeoutRefund,
+            other => return Err(format!("unknown settlement_receipt outcome '{other}'")),
+        };
+        let mut rec = TradeReceipt::new(
+            funding_txid,
+            settlement_txid,
+            rec_prop,
+            rec_amt,
+            buyer_pk,
+            seller_pk,
+            agent_pk,
+            outcome,
+        );
+        if let Some(bs) = ostr(o, "buyer_sig")? {
+            if !bs.is_empty() {
+                rec.buyer_sig =
+                    Some(hex::decode(bs).map_err(|_| "invalid buyer_sig hex".to_string())?);
+            }
+        }
+        if let Some(ss) = ostr(o, "seller_sig")? {
+            if !ss.is_empty() {
+                rec.seller_sig =
+                    Some(hex::decode(ss).map_err(|_| "invalid seller_sig hex".to_string())?);
+            }
+        }
+        if let Some(asig) = ostr(o, "agent_sig")? {
+            if !asig.is_empty() {
+                rec.agent_sig =
+                    Some(hex::decode(asig).map_err(|_| "invalid agent_sig hex".to_string())?);
+            }
+        }
+        match rec.verify_signatures()? {
+            (true, true, _) => {}
+            _ => {
+                return Err(
+                    "settlement_receipt requires valid buyer AND seller ECDSA signatures"
+                        .to_string(),
+                );
+            }
+        }
+        if rec.funding_txid != funding_outpoint.txid
+            || rec.seller_pubkey != *merchant_pubkey
+            || rec.property_id != property_id
+            || rec.amount != amount_atomic
+            || rec.outcome != ReceiptOutcome::HappyPath
+        {
+            return Err(
+                "TradeReceipt does not match funding_txid, merchant_pubkey, property_id, amount, or HappyPath"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    } else {
+        let mode = match ostr(o, "mode")?.unwrap_or("direct_payment") {
+            "direct_payment" => TradeSettlementMode::DirectPayment,
+            "optional_insured_escrow" => TradeSettlementMode::OptionalInsuredEscrow,
+            "free_sample" => TradeSettlementMode::FreeSample,
+            other => return Err(format!("unknown DirectTradeReceipt mode '{other}'")),
+        };
+        if mode == TradeSettlementMode::FreeSample {
+            return Err("FreeSample receipt cannot prove a paid settlement receipt".to_string());
+        }
+        let payment_txid = match ostr(o, "payment_txid")? {
+            Some(h) if !h.trim().is_empty() => Some(decode_hash_32(h, "payment_txid")?),
+            _ => None,
+        };
+        let rec_prop: u32 = ou64(o, "property_id")?
+            .ok_or_else(|| "missing settlement_receipt property_id".to_string())?
+            .try_into()
+            .map_err(|_| "settlement_receipt property_id overflow".to_string())?;
+        let rec_amt =
+            ou64(o, "amount")?.ok_or_else(|| "missing settlement_receipt amount".to_string())?;
+        let insurance_cap_willets = ou64(o, "insurance_cap_willets")?.unwrap_or(0);
+        let buyer_pk = decode_pubkey_33(oreq_str(o, "buyer_pubkey")?, "buyer_pubkey")?;
+        let seller_pk = decode_pubkey_33(oreq_str(o, "seller_pubkey")?, "seller_pubkey")?;
+        let agent_pk = match ostr(o, "agent_pubkey")? {
+            Some(pk) if !pk.trim().is_empty() => Some(decode_pubkey_33(pk, "agent_pubkey")?),
+            _ => None,
+        };
+        let outcome = match ostr(o, "outcome")?.unwrap_or("happy_path") {
+            "happy_path" => ReceiptOutcome::HappyPath,
+            "dispute_buyer" => ReceiptOutcome::DisputeBuyer,
+            "dispute_seller" => ReceiptOutcome::DisputeSeller,
+            "dispute_split" => ReceiptOutcome::DisputeSplit,
+            "timeout_refund" => ReceiptOutcome::TimeoutRefund,
+            other => return Err(format!("unknown settlement_receipt outcome '{other}'")),
+        };
+        let buyer_sig = match ostr(o, "buyer_sig")? {
+            Some(bs) if !bs.is_empty() => {
+                Some(hex::decode(bs).map_err(|_| "invalid buyer_sig hex".to_string())?)
+            }
+            _ => None,
+        };
+        let seller_sig = match ostr(o, "seller_sig")? {
+            Some(ss) if !ss.is_empty() => {
+                Some(hex::decode(ss).map_err(|_| "invalid seller_sig hex".to_string())?)
+            }
+            _ => None,
+        };
+        let agent_sig = match ostr(o, "agent_sig")? {
+            Some(asig) if !asig.is_empty() => {
+                Some(hex::decode(asig).map_err(|_| "invalid agent_sig hex".to_string())?)
+            }
+            _ => None,
+        };
+        let rec = DirectTradeReceipt {
+            version: ou64(o, "version")?.unwrap_or(1) as u8,
+            mode,
+            payment_txid,
+            sample_reference: None,
+            property_id: rec_prop,
+            amount: rec_amt,
+            insurance_cap_willets,
+            buyer_pubkey: buyer_pk,
+            seller_pubkey: seller_pk,
+            agent_pubkey: agent_pk,
+            outcome,
+            buyer_sig,
+            seller_sig,
+            agent_sig,
+        };
+        rec.validate()?;
+        match rec.verify_signatures()? {
+            (true, true, _) => {}
+            _ => {
+                return Err(
+                    "DirectTradeReceipt requires valid buyer AND seller ECDSA signatures"
+                        .to_string(),
+                );
+            }
+        }
+        if rec.payment_txid != Some(funding_outpoint.txid)
+            || rec.seller_pubkey != *merchant_pubkey
+            || rec.property_id != property_id
+            || rec.amount != amount_atomic
+            || rec.outcome != ReceiptOutcome::HappyPath
+        {
+            return Err(
+                "DirectTradeReceipt does not match funding_txid, merchant_pubkey, property_id, amount, or HappyPath"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_selective_receipt_json(
+    order_id: &str,
+    merchant_label: &str,
+    merchant_pubkey: &[u8; 33],
+    asset_symbol: &str,
+    amount_atomic: u64,
+    captured_fee_atomic: u64,
+    funding_outpoint: &OutPoint,
+    receipt_id: &[u8; 32],
+    total_entries: usize,
+    trusted_witness_pubkey: &[u8; 33],
+    proof: &SelectiveReceiptProof,
+) -> Result<String, String> {
+    let disclosed = proof
+        .disclosed_entries
+        .first()
+        .ok_or_else(|| "SelectiveReceiptProof contains zero disclosed entries".to_string())?;
+    let path_json: Vec<String> = disclosed
+        .inclusion_path
+        .iter()
+        .map(|h| format!("\"{h}\""))
+        .collect();
+    let statement = format!(
+        "Paid {} {} to {} ({})",
+        format_atomic_8(amount_atomic),
+        asset_symbol,
+        merchant_label,
+        hex::encode(merchant_pubkey)
+    );
+
+    Ok(format!(
+        concat!(
+            "{{\"ok\":true,",
+            "\"order_id\":\"{}\",",
+            "\"statement\":\"{}\",",
+            "\"funding_txid\":\"{}\",",
+            "\"funding_vout\":{},",
+            "\"offline_verified\":true,",
+            "\"wallet_balance_exposed\":false,",
+            "\"total_journal_entries\":{},",
+            "\"disclosed_entries_count\":{},",
+            "\"sibling_orders_hidden\":{},",
+            "\"journal_seq\":{},",
+            "\"seller_payout_atomic\":{},",
+            "\"captured_fee_atomic\":{},",
+            "\"receipt_id\":\"{}\",",
+            "\"merkle_root\":\"{}\",",
+            "\"inclusion_path\":[{}],",
+            "\"receipt_signer_pubkey\":\"{}\",",
+            "\"trusted_witness_pubkey\":\"{}\",",
+            "\"receipt_signature\":\"{}\"}}"
+        ),
+        json_escape(order_id),
+        json_escape(&statement),
+        hex::encode(&funding_outpoint.txid),
+        funding_outpoint.vout,
+        total_entries,
+        proof.disclosed_entries.len(),
+        total_entries.saturating_sub(proof.disclosed_entries.len()),
+        disclosed.entry.seq,
+        amount_atomic,
+        captured_fee_atomic,
+        hex::encode(receipt_id),
+        hex::encode(&proof.checkpoint.merkle_root),
+        path_json.join(","),
+        hex::encode(&proof.receipt.signer_pubkey),
+        hex::encode(trusted_witness_pubkey),
+        hex::encode(&proof.receipt.signature),
+    ))
+}
+
 pub fn commerce_selective_receipt_impl(params_json: &str) -> Result<String, String> {
     let obj = parse_obj(params_json)?;
     let order_id = ostr(&obj, "order_id")?.unwrap_or("ord-mobile-1");
@@ -1299,21 +1781,62 @@ pub fn commerce_selective_receipt_impl(params_json: &str) -> Result<String, Stri
     }
     let now_unix = ou64(&obj, "now_unix")?.unwrap_or_else(current_unix_secs);
 
-    let witness_sk = match ostr(&obj, "witness_sk_hex")? {
-        Some(h) if !h.is_empty() => decode_secret_key_zeroizing(h, Network::Mainnet, "witness_sk_hex")?,
-        _ => fresh_ephemeral_sk(b"Mastercoin:MobileReceiptWitness:v1\0", Network::Mainnet),
+    // Require real verified funding_outpoint + dual-signed settlement_receipt (NEVER fabricate!)
+    let funding_txid = decode_hash_32(oreq_str(&obj, "funding_txid")?, "funding_txid")?;
+    let funding_vout: u32 = ou64(&obj, "funding_vout")?
+        .ok_or_else(|| "missing required field 'funding_vout'".to_string())?
+        .try_into()
+        .map_err(|_| "funding_vout overflows u32".to_string())?;
+    let funding_outpoint = OutPoint {
+        txid: funding_txid,
+        vout: funding_vout,
     };
-    let receipt_signer_sk = match ostr(&obj, "receipt_signer_sk_hex")? {
-        Some(h) if !h.is_empty() => {
-            decode_secret_key_zeroizing(h, Network::Mainnet, "receipt_signer_sk_hex")?
-        }
-        _ => fresh_ephemeral_sk(b"Mastercoin:MobileReceiptSigner:v1\0", Network::Mainnet),
+    let settlement_val = oget(&obj, "settlement_receipt")
+        .ok_or_else(|| "missing required 'settlement_receipt' proof of payment".to_string())?;
+    verify_mobile_settlement_receipt(
+        settlement_val,
+        &funding_outpoint,
+        &merchant_pubkey,
+        property_id,
+        amount_atomic,
+    )?;
+
+    // Require explicit distinct witness & receipt-signer keys AND caller-pinned trust anchors!
+    // NEVER mint throwaway keys or auto-trust self-minted keys as offline_verified!
+    let witness_sk = decode_secret_key_zeroizing(
+        oreq_str(&obj, "witness_sk_hex")?,
+        Network::Mainnet,
+        "witness_sk_hex",
+    )?;
+    let receipt_signer_sk = decode_secret_key_zeroizing(
+        oreq_str(&obj, "receipt_signer_sk_hex")?,
+        Network::Mainnet,
+        "receipt_signer_sk_hex",
+    )?;
+    let trusted_witness_pubkey = decode_pubkey_33(
+        oreq_str(&obj, "trusted_witness_pubkey")?,
+        "trusted_witness_pubkey",
+    )?;
+    let trusted_signer_hex = match ostr(&obj, "trusted_receipt_signer_pubkey")? {
+        Some(s) if !s.trim().is_empty() => s,
+        _ => oreq_str(&obj, "expected_signer_pubkey")?,
     };
+    let trusted_signer_pk =
+        decode_pubkey_33(trusted_signer_hex, "trusted_receipt_signer_pubkey")?;
+
+    if trusted_witness_pubkey == trusted_signer_pk {
+        return Err(
+            "trusted_witness_pubkey and trusted_receipt_signer_pubkey must be distinct".to_string(),
+        );
+    }
+    if witness_sk.compressed_pubkey() == receipt_signer_sk.compressed_pubkey() {
+        return Err("witness_sk_hex and receipt_signer_sk_hex must be distinct".to_string());
+    }
 
     let manifest = OrderedTrustManifest::new(WitnessKeyGeneration {
-        key_id: "mobile-witness-v1".to_string(),
+        key_id: "pinned-mobile-witness-v1".to_string(),
         generation: 1,
-        pubkey: witness_sk.compressed_pubkey(),
+        pubkey: trusted_witness_pubkey,
     })
     .map_err(|e| format!("witness manifest error: {e}"))?;
 
@@ -1362,10 +1885,12 @@ pub fn commerce_selective_receipt_impl(params_json: &str) -> Result<String, Stri
         }
     }
 
-    let mut rid_pre = Vec::with_capacity(128);
+    let mut rid_pre = Vec::with_capacity(160);
     rid_pre.extend_from_slice(MOBILE_RECEIPT_ID_DOMAIN);
     push_len_prefixed_u32(&mut rid_pre, order_id.as_bytes());
     rid_pre.extend_from_slice(&merchant_pubkey);
+    rid_pre.extend_from_slice(&funding_outpoint.txid);
+    rid_pre.extend_from_slice(&funding_outpoint.vout.to_be_bytes());
     rid_pre.extend_from_slice(&amount_atomic.to_be_bytes());
     let mut receipt_id = sha256(&rid_pre);
     if receipt_id == [0u8; 32] {
@@ -1377,11 +1902,6 @@ pub fn commerce_selective_receipt_impl(params_json: &str) -> Result<String, Stri
     push_len_prefixed_u32(&mut memo_pre, order_id.as_bytes());
     push_len_prefixed_u32(&mut memo_pre, merchant_label.as_bytes());
     let memo_hash = sha256(&memo_pre);
-
-    let funding_outpoint = OutPoint {
-        txid: sha256(&receipt_id),
-        vout: 2,
-    };
 
     let target_entry = journal
         .append_posting(JournalPostingInput {
@@ -1413,7 +1933,7 @@ pub fn commerce_selective_receipt_impl(params_json: &str) -> Result<String, Stri
         &checkpoint,
         &manifest,
         receipt_id,
-        funding_outpoint,
+        funding_outpoint.clone(),
         property_id,
         policy_hash,
         total_amount,
@@ -1426,58 +1946,113 @@ pub fn commerce_selective_receipt_impl(params_json: &str) -> Result<String, Stri
     )
     .map_err(|e| format!("selective receipt export failed: {e}"))?;
 
-    let trusted_signer_pk = match ostr(&obj, "expected_signer_pubkey")? {
-        Some(pk_h) if !pk_h.is_empty() => decode_pubkey_33(pk_h, "expected_signer_pubkey")?,
-        _ => receipt_signer_sk.compressed_pubkey(),
-    };
     verify_offline_receipt_proof(&proof, &[trusted_signer_pk], &manifest)
         .map_err(|e| format!("offline selective receipt verification failed: {e}"))?;
 
-    let disclosed = &proof.disclosed_entries[0];
-    let path_json: Vec<String> = disclosed
-        .inclusion_path
-        .iter()
-        .map(|h| format!("\"{h}\""))
-        .collect();
-    let statement = format!(
-        "Paid {} {} to {} ({})",
-        format_atomic_8(amount_atomic),
-        asset_symbol,
+    format_selective_receipt_json(
+        order_id,
         merchant_label,
-        hex::encode(&merchant_pubkey)
-    );
-
-    Ok(format!(
-        concat!(
-            "{{\"ok\":true,",
-            "\"order_id\":\"{}\",",
-            "\"statement\":\"{}\",",
-            "\"offline_verified\":true,",
-            "\"wallet_balance_exposed\":false,",
-            "\"total_journal_entries\":{},",
-            "\"disclosed_entries_count\":{},",
-            "\"sibling_orders_hidden\":{},",
-            "\"journal_seq\":{},",
-            "\"seller_payout_atomic\":{},",
-            "\"captured_fee_atomic\":{},",
-            "\"receipt_id\":\"{}\",",
-            "\"merkle_root\":\"{}\",",
-            "\"inclusion_path\":[{}],",
-            "\"receipt_signer_pubkey\":\"{}\",",
-            "\"receipt_signature\":\"{}\"}}"
-        ),
-        json_escape(order_id),
-        json_escape(&statement),
-        total_entries,
-        proof.disclosed_entries.len(),
-        total_entries.saturating_sub(proof.disclosed_entries.len()),
-        disclosed.entry.seq,
+        &merchant_pubkey,
+        asset_symbol,
         amount_atomic,
         captured_fee_atomic,
-        hex::encode(&receipt_id),
-        hex::encode(&proof.checkpoint.merkle_root),
-        path_json.join(","),
-        hex::encode(&proof.receipt.signer_pubkey),
-        hex::encode(&proof.receipt.signature),
-    ))
+        &funding_outpoint,
+        &receipt_id,
+        total_entries,
+        &trusted_witness_pubkey,
+        &proof,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn regression_mobile_os_csprng_failure_fails_closed_without_fallback() {
+        let err = fresh_ephemeral_sk_with(Network::Mainnet, |_| {
+            Err("simulated CSPRNG failure".to_string())
+        })
+        .expect_err("CSPRNG failure must return Err with no deterministic fallback");
+        assert!(err.contains("OS CSPRNG failure"));
+
+        let err_zero = fresh_ephemeral_sk_with(Network::Mainnet, |buf| {
+            buf.fill(0);
+            Ok(())
+        })
+        .expect_err("all-zero CSPRNG output must fail closed");
+        assert!(err_zero.contains("valid non-zero secp256k1 scalar"));
+    }
+
+    #[test]
+    fn regression_mobile_empty_disclosed_entries_returns_err_without_panic() {
+        let mut sk_w = [0u8; 32];
+        sk_w[31] = 81;
+        let witness_sk = SecretKey::from_bytes(sk_w, Network::Mainnet).unwrap();
+        let mut sk_s = [0u8; 32];
+        sk_s[31] = 82;
+        let signer_sk = SecretKey::from_bytes(sk_s, Network::Mainnet).unwrap();
+        let mut sk_m = [0u8; 32];
+        sk_m[31] = 83;
+        let merchant_sk = SecretKey::from_bytes(sk_m, Network::Mainnet).unwrap();
+
+        let manifest = OrderedTrustManifest::new(WitnessKeyGeneration {
+            key_id: "test-w".to_string(),
+            generation: 1,
+            pubkey: witness_sk.compressed_pubkey(),
+        })
+        .unwrap();
+        let mut journal = SettlementJournal::new();
+        let funding_outpoint = OutPoint {
+            txid: [0xaa; 32],
+            vout: 2,
+        };
+        let entry = journal
+            .append_posting(JournalPostingInput {
+                receipt_id: [0xbb; 32],
+                funding_outpoint: funding_outpoint.clone(),
+                property_id: 31,
+                buyer_refund: 0,
+                seller_payout: 100_000_000,
+                captured_fee: 0,
+                memo_hash: [0xcc; 32],
+            })
+            .unwrap();
+        let checkpoint =
+            SignedWitnessCheckpoint::sign_v1(&journal, 1, 1_765_000_000, &witness_sk).unwrap();
+        let mut proof = sign_and_export_selective_receipt_proof(
+            &journal,
+            &checkpoint,
+            &manifest,
+            [0xbb; 32],
+            funding_outpoint.clone(),
+            31,
+            [0xdd; 32],
+            100_000_000,
+            0,
+            100_000_000,
+            0,
+            vec![entry.seq],
+            1_765_000_000,
+            &signer_sk,
+        )
+        .unwrap();
+
+        proof.disclosed_entries.clear();
+        let err = format_selective_receipt_json(
+            "ord-empty",
+            "Merchant",
+            &merchant_sk.compressed_pubkey(),
+            "sUSDT",
+            100_000_000,
+            0,
+            &funding_outpoint,
+            &[0xbb; 32],
+            1,
+            &witness_sk.compressed_pubkey(),
+            &proof,
+        )
+        .expect_err("empty disclosed_entries must return Err, never panic");
+        assert!(err.contains("zero disclosed entries"));
+    }
 }

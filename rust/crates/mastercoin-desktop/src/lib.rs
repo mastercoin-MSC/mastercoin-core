@@ -1048,6 +1048,12 @@ fn handle_connection(
                 Err(e) => write_json_error(&mut stream, 400, &e),
             }
         }
+        ("POST", "/api/v1/commerce/orders/confirm-funding") => {
+            match crate::commerce::handle_commerce_orders_confirm_funding(body, commerce_hub) {
+                Ok(j) => write_http(&mut stream, 200, "application/json", j.as_bytes()),
+                Err(e) => write_json_error(&mut stream, 400, &e),
+            }
+        }
         ("POST", "/api/v1/commerce/orders/undo") => {
             match crate::commerce::handle_commerce_orders_undo(body, commerce_hub) {
                 Ok(j) => write_http(&mut stream, 200, "application/json", j.as_bytes()),

@@ -1161,16 +1161,11 @@
                 <span>Buyer BTC Gas (sats)</span>
                 <input id="cm-chk-btc-gas" type="number" min="0" value="0" />
               </label>
-              <label class="field grow">
-                <span>Optional Seller Badge</span>
-                <select id="cm-chk-badge">
-                  <option value="" selected>None</option>
-                  <option value="Holder">Holder</option>
-                  <option value="Veteran">Veteran</option>
-                  <option value="Whale">Whale</option>
-                </select>
-              </label>
             </div>
+            <label class="field">
+              <span>Optional Signed L1 MSC Badge (<code>MCBG-L1-V1</code> BIP-340 Schnorr JSON)</span>
+              <textarea id="cm-chk-signed-badge" rows="2" autocomplete="off" spellcheck="false" placeholder='Optional signed MCBG-L1-V1 badge JSON ({"network_tag":"mainnet","scope_id":"...","tier":"Whale","holder_pubkey_xonly":"...","posting_pubkey_xonly":"...","signature":"..."})'></textarea>
+            </label>
             <div class="row">
               <label class="field grow">
                 <span>Optional Swap Rate (e8, cross-asset)</span>
@@ -1238,7 +1233,7 @@
         <article class="card" style="margin-bottom:16px;">
           <div class="card-kicker">Order Hub · 45-Min "Oops" Undo Window · E2EE Chat · Selective-Disclosure Receipts</div>
           <h3>Active Orders, Reversible Holds, Private Shipping Chat &amp; CPA Export</h3>
-          <p class="muted">Reversible holds display honestly as <strong>Pending &middot; Final in X min</strong> (<code>recipient_spendable: false</code>) until finalized. Selective-disclosure receipts prove a single purchase offline without exposing sibling orders or wallet balance.</p>
+          <p class="muted">New orders start in <strong>PendingPayment</strong> (or <strong>Pending &middot; Final in X min</strong> when Undo is enabled, <code>recipient_spendable: false</code>) and transition to <strong>Paid</strong> only after verified funding + dual-signed settlement receipt confirmation. Selective-disclosure receipts require caller-pinned witness &amp; receipt-signer keys.</p>
           <div class="row">
             <label class="field grow">
               <span>Merchant Label</span>
@@ -1281,6 +1276,31 @@
             <button class="btn" id="btn-oh-confirm" type="button" style="align-self:flex-end;">Confirm Delivery</button>
             <button class="btn secondary" id="btn-oh-claim" type="button" style="align-self:flex-end;">Open Claim</button>
             <button class="btn secondary" id="btn-oh-receipt" type="button" style="align-self:flex-end;">Selective Receipt Proof</button>
+          </div>
+          <div class="row" style="margin-top:8px;">
+            <label class="field grow">
+              <span>Verified Funding Confirmation JSON (<code>funding_txid</code>, <code>funding_vout</code>, dual-signed <code>settlement_receipt</code>)</span>
+              <textarea id="oh-funding-json" rows="2" autocomplete="off" spellcheck="false" placeholder='{"funding_txid":"...","funding_vout":2,"settlement_receipt":{"mode":"direct_payment",...}}'></textarea>
+            </label>
+            <button class="btn" id="btn-oh-confirm-funding" type="button" style="align-self:flex-end;">Confirm Verified Funding</button>
+          </div>
+          <div class="row" style="margin-top:8px;">
+            <label class="field grow">
+              <span>Pinned Witness Pubkey (66 hex)</span>
+              <input id="oh-witness-pk" type="text" autocomplete="off" spellcheck="false" placeholder="Caller-pinned trusted witness pubkey" />
+            </label>
+            <label class="field grow">
+              <span>Pinned Receipt Signer Pubkey (66 hex)</span>
+              <input id="oh-signer-pk" type="text" autocomplete="off" spellcheck="false" placeholder="Caller-pinned trusted receipt signer pubkey" />
+            </label>
+            <label class="field grow">
+              <span>Witness Secret Key (64 hex, local)</span>
+              <input id="oh-witness-sk" type="password" autocomplete="off" spellcheck="false" placeholder="64-hex witness signing key" />
+            </label>
+            <label class="field grow">
+              <span>Receipt Signer Secret Key (64 hex, local)</span>
+              <input id="oh-signer-sk" type="password" autocomplete="off" spellcheck="false" placeholder="64-hex receipt signing key" />
+            </label>
           </div>
           <div class="row" style="margin-top:8px;">
             <label class="field grow">

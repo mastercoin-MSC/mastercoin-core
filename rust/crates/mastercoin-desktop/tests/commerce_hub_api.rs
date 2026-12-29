@@ -12,8 +12,9 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
+use mastercoin_desktop::commerce::{SellerBadgeTier, SignedSellerL1Badge};
 use mastercoin_desktop::{spawn_desktop_server, DesktopConfig};
-use mastercoin_escrow::reputation::{ReceiptOutcome, TradeReceipt};
+use mastercoin_escrow::reputation::{DirectTradeReceipt, ReceiptOutcome, TradeReceipt};
 use mastercoin_escrow::wot::{AttestationKind, WotAttestation, WotRole};
 use mastercoin_tx::crypto::SecretKey;
 use mastercoin_wire::address::{Address, Network};
@@ -254,11 +255,67 @@ fn desktop_commerce_hub_http_e2e_and_adversarial_security_guards() {
     );
     unsigned_buyer_rec.sign_as_seller(&merchant_sk).unwrap();
 
+    // Adversarial: bare unverified `badge_tier` string MUST fail closed (400)!
+    let eval_bare_badge = format!(
+        r#"{{"uri":"{}","now_unix":{},"badge_tier":"Whale"}}"#,
+        pos_uri, now
+    );
+    let (st_bare, bare_body) = http_req(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/v1/commerce/checkout/evaluate",
+        Some(&eval_bare_badge),
+    );
+    assert_eq!(st_bare, 400, "bare badge_tier must be rejected: {}", bare_body);
+
+    // Adversarial: forged `signed_badge` signed by another key MUST fail closed (400)!
+    let forged_badge = SignedSellerL1Badge::create_signed(
+        &agent_sk,
+        "mainnet",
+        "commerce:seller-badge",
+        1,
+        890_500,
+        1_008,
+        SellerBadgeTier::Whale,
+        "forged",
+        agent_sk.xonly_pubkey(),
+    )
+    .unwrap();
+    let eval_forged_badge = format!(
+        r#"{{"uri":"{}","now_unix":{},"signed_badge":{}}}"#,
+        pos_uri,
+        now,
+        forged_badge.to_json()
+    );
+    let (st_forged, _) = http_req(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/v1/commerce/checkout/evaluate",
+        Some(&eval_forged_badge),
+    );
+    assert_eq!(st_forged, 400);
+
+    // Genuine BIP-340 Schnorr SignedSellerL1Badge for `merchant_sk` verifies!
+    let genuine_badge = SignedSellerL1Badge::create_signed(
+        &merchant_sk,
+        "mainnet",
+        "commerce:seller-badge",
+        1,
+        890_500,
+        1_008,
+        SellerBadgeTier::Whale,
+        "whale_merchant",
+        merchant_sk.xonly_pubkey(),
+    )
+    .unwrap();
+
     let eval_trusted = format!(
         r#"{{
             "uri": "{}",
             "now_unix": {},
-            "badge_tier": "Whale",
+            "signed_badge": {},
             "buyer_pay_asset": "MSC",
             "buyer_asset_balance_atomic": "5000000000",
             "buyer_btc_gas_sats": 0,
@@ -292,6 +349,7 @@ fn desktop_commerce_hub_http_e2e_and_adversarial_security_guards() {
         }}"#,
         pos_uri,
         now,
+        genuine_badge.to_json(),
         hex::encode(&dual_rec.funding_txid),
         hex::encode(&dual_rec.settlement_txid),
         hex::encode(&buyer_sk.compressed_pubkey()),
@@ -315,6 +373,8 @@ fn desktop_commerce_hub_http_e2e_and_adversarial_security_guards() {
     );
     assert_eq!(st_ev2, 200, "ev2: {}", ev2_body);
     assert!(ev2_body.contains("\"recommendation\":\"pay_direct\""));
+    assert!(ev2_body.contains("\"verified\":true"));
+    assert!(ev2_body.contains("Whale [1,000+ MSC]"));
     assert!(ev2_body.contains("\"verified_trades\":1"));
     assert!(ev2_body.contains("\"rejected_unsigned_receipts\":1"));
     assert!(ev2_body.contains("\"rail\":\"cross_asset_sponsored_swap\""));
@@ -360,13 +420,14 @@ fn desktop_commerce_hub_http_e2e_and_adversarial_security_guards() {
     assert_eq!(st_u1, 200, "u1: {}", u1_body);
     assert!(u1_body.contains("\"status\":\"CancelledUndo\""));
 
-    // Create 2 finalized orders (so Selective-Disclosure proof hides 1 sibling!)
+    // Create 2 orders — both start unpaid (PendingUndoHold / PendingPayment, NEVER Paid immediately!)
     let create_paid_1 = format!(
         r#"{{
             "order_id": "ord-final-1",
             "merchant_label": "Sovereign Electronics",
             "merchant_pubkey": "{}",
             "buyer_pubkey": "{}",
+            "property_id": 31,
             "amount_decimal": "250.00",
             "asset_symbol": "sUSDT",
             "undo_window_secs": 2700,
@@ -376,17 +437,16 @@ fn desktop_commerce_hub_http_e2e_and_adversarial_security_guards() {
         hex::encode(&buyer_sk.compressed_pubkey()),
         now
     );
-    assert_eq!(
-        http_req(
-            &addr,
-            Some(&tok),
-            "POST",
-            "/api/v1/commerce/orders/create",
-            Some(&create_paid_1)
-        )
-        .0,
-        200
+    let (st_cp1, cp1_body) = http_req(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/v1/commerce/orders/create",
+        Some(&create_paid_1),
     );
+    assert_eq!(st_cp1, 200, "cp1: {}", cp1_body);
+    assert!(cp1_body.contains("\"status\":\"PendingUndoHold\""));
+    assert!(cp1_body.contains("\"funding_txid\":null"));
 
     let create_paid_2 = format!(
         r#"{{
@@ -394,6 +454,7 @@ fn desktop_commerce_hub_http_e2e_and_adversarial_security_guards() {
             "merchant_label": "Private VPN Guild",
             "merchant_pubkey": "{}",
             "buyer_pubkey": "{}",
+            "property_id": 31,
             "amount_decimal": "9.99",
             "asset_symbol": "sUSDT",
             "now_unix": {}
@@ -402,19 +463,19 @@ fn desktop_commerce_hub_http_e2e_and_adversarial_security_guards() {
         hex::encode(&buyer_sk.compressed_pubkey()),
         now + 5
     );
-    assert_eq!(
-        http_req(
-            &addr,
-            Some(&tok),
-            "POST",
-            "/api/v1/commerce/orders/create",
-            Some(&create_paid_2)
-        )
-        .0,
-        200
+    let (st_cp2, cp2_body) = http_req(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/v1/commerce/orders/create",
+        Some(&create_paid_2),
     );
+    assert_eq!(st_cp2, 200, "cp2: {}", cp2_body);
+    assert!(cp2_body.contains("\"status\":\"PendingPayment\""));
+    assert!(cp2_body.contains("\"recipient_spendable\":false"));
+    assert!(cp2_body.contains("\"funding_txid\":null"));
 
-    // Undo after 45 min expiry (`now + 2700`) MUST fail (400) and finalize `ord-final-1`!
+    // Undo after 45 min expiry (`now + 2700`) MUST fail (400) and transition `ord-final-1` to PendingPayment!
     let (st_late_undo, late_body) = http_req(
         &addr,
         Some(&tok),
@@ -423,6 +484,159 @@ fn desktop_commerce_hub_http_e2e_and_adversarial_security_guards() {
         Some(&format!(r#"{{"order_id":"ord-final-1","now_unix":{}}}"#, now + 2_700)),
     );
     assert_eq!(st_late_undo, 400, "late_body: {}", late_body);
+
+    let witness_sk = sk(60);
+    let signer_sk = sk(61);
+
+    // Unpaid order MUST NOT export an offline_verified receipt (400)!
+    let (st_unpaid_rcpt, _) = http_req(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/v1/commerce/orders/receipt-proof",
+        Some(&format!(
+            r#"{{"order_id":"ord-final-1","witness_sk_hex":"{}","receipt_signer_sk_hex":"{}","trusted_witness_pubkey":"{}","trusted_receipt_signer_pubkey":"{}","now_unix":{}}}"#,
+            sk_hex(60),
+            sk_hex(61),
+            hex::encode(&witness_sk.compressed_pubkey()),
+            hex::encode(&signer_sk.compressed_pubkey()),
+            now + 2_701
+        )),
+    );
+    assert_eq!(st_unpaid_rcpt, 400);
+
+    // Seller-only (missing buyer sig) settlement receipt MUST be rejected by confirm-funding (400)!
+    let txid_1 = [0x71u8; 32];
+    let mut rec_1 = DirectTradeReceipt::new_direct_payment(
+        txid_1,
+        31,
+        25_000_000_000,
+        buyer_sk.compressed_pubkey(),
+        merchant_sk.compressed_pubkey(),
+    );
+    rec_1.sign_as_seller(&merchant_sk).unwrap();
+    let bad_confirm_1 = format!(
+        r#"{{
+            "order_id": "ord-final-1",
+            "funding_txid": "{}",
+            "funding_vout": 2,
+            "now_unix": {},
+            "settlement_receipt": {{
+                "mode": "direct_payment",
+                "payment_txid": "{}",
+                "property_id": 31,
+                "amount": 25000000000,
+                "buyer_pubkey": "{}",
+                "seller_pubkey": "{}",
+                "outcome": "happy_path",
+                "seller_sig": "{}"
+            }}
+        }}"#,
+        hex::encode(&txid_1),
+        now + 2_702,
+        hex::encode(&txid_1),
+        hex::encode(&buyer_sk.compressed_pubkey()),
+        hex::encode(&merchant_sk.compressed_pubkey()),
+        hex::encode(rec_1.seller_sig.as_ref().unwrap()),
+    );
+    assert_eq!(
+        http_req(
+            &addr,
+            Some(&tok),
+            "POST",
+            "/api/v1/commerce/orders/confirm-funding",
+            Some(&bad_confirm_1),
+        )
+        .0,
+        400
+    );
+
+    // Dual-signed DirectTradeReceipt confirms funding for ord-final-1 and ord-final-2!
+    rec_1.sign_as_buyer(&buyer_sk).unwrap();
+    let ok_confirm_1 = format!(
+        r#"{{
+            "order_id": "ord-final-1",
+            "funding_txid": "{}",
+            "funding_vout": 2,
+            "now_unix": {},
+            "settlement_receipt": {{
+                "mode": "direct_payment",
+                "payment_txid": "{}",
+                "property_id": 31,
+                "amount": 25000000000,
+                "buyer_pubkey": "{}",
+                "seller_pubkey": "{}",
+                "outcome": "happy_path",
+                "buyer_sig": "{}",
+                "seller_sig": "{}"
+            }}
+        }}"#,
+        hex::encode(&txid_1),
+        now + 2_705,
+        hex::encode(&txid_1),
+        hex::encode(&buyer_sk.compressed_pubkey()),
+        hex::encode(&merchant_sk.compressed_pubkey()),
+        hex::encode(rec_1.buyer_sig.as_ref().unwrap()),
+        hex::encode(rec_1.seller_sig.as_ref().unwrap()),
+    );
+    let (st_cf1, cf1_body) = http_req(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/v1/commerce/orders/confirm-funding",
+        Some(&ok_confirm_1),
+    );
+    assert_eq!(st_cf1, 200, "cf1: {}", cf1_body);
+    assert!(cf1_body.contains("\"status\":\"Paid\""));
+    assert!(cf1_body.contains("\"recipient_spendable\":true"));
+
+    let txid_2 = [0x72u8; 32];
+    let mut rec_2 = DirectTradeReceipt::new_direct_payment(
+        txid_2,
+        31,
+        999_000_000,
+        buyer_sk.compressed_pubkey(),
+        merchant_sk.compressed_pubkey(),
+    );
+    rec_2.sign_as_buyer(&buyer_sk).unwrap();
+    rec_2.sign_as_seller(&merchant_sk).unwrap();
+    let ok_confirm_2 = format!(
+        r#"{{
+            "order_id": "ord-final-2",
+            "funding_txid": "{}",
+            "funding_vout": 2,
+            "now_unix": {},
+            "settlement_receipt": {{
+                "mode": "direct_payment",
+                "payment_txid": "{}",
+                "property_id": 31,
+                "amount": 999000000,
+                "buyer_pubkey": "{}",
+                "seller_pubkey": "{}",
+                "outcome": "happy_path",
+                "buyer_sig": "{}",
+                "seller_sig": "{}"
+            }}
+        }}"#,
+        hex::encode(&txid_2),
+        now + 2_706,
+        hex::encode(&txid_2),
+        hex::encode(&buyer_sk.compressed_pubkey()),
+        hex::encode(&merchant_sk.compressed_pubkey()),
+        hex::encode(rec_2.buyer_sig.as_ref().unwrap()),
+        hex::encode(rec_2.seller_sig.as_ref().unwrap()),
+    );
+    assert_eq!(
+        http_req(
+            &addr,
+            Some(&tok),
+            "POST",
+            "/api/v1/commerce/orders/confirm-funding",
+            Some(&ok_confirm_2),
+        )
+        .0,
+        200
+    );
 
     // E2EE Chat seal + open round-trip
     let chat_send = format!(
@@ -528,14 +742,51 @@ fn desktop_commerce_hub_http_e2e_and_adversarial_security_guards() {
     assert_eq!(st_deliv, 200);
     assert!(deliv_body.contains("\"status\":\"Delivered\""));
 
-    // Selective-Disclosure Merkle Receipt Proof for `ord-final-1` (proves 1 order, hides sibling `ord-final-2`)!
+    // Receipt proof WITHOUT caller-pinned witness / signer MUST fail closed (400)!
+    assert_eq!(
+        http_req(
+            &addr,
+            Some(&tok),
+            "POST",
+            "/api/v1/commerce/orders/receipt-proof",
+            Some(&format!(r#"{{"order_id":"ord-final-1","now_unix":{}}}"#, now + 2_910)),
+        )
+        .0,
+        400
+    );
+
+    // Receipt proof with MISMATCHED caller-pinned trusted_witness_pubkey MUST fail closed (400)!
+    assert_eq!(
+        http_req(
+            &addr,
+            Some(&tok),
+            "POST",
+            "/api/v1/commerce/orders/receipt-proof",
+            Some(&format!(
+                r#"{{"order_id":"ord-final-1","witness_sk_hex":"{}","receipt_signer_sk_hex":"{}","trusted_witness_pubkey":"{}","trusted_receipt_signer_pubkey":"{}","now_unix":{}}}"#,
+                sk_hex(60),
+                sk_hex(61),
+                hex::encode(&agent_sk.compressed_pubkey()),
+                hex::encode(&signer_sk.compressed_pubkey()),
+                now + 2_910
+            )),
+        )
+        .0,
+        400
+    );
+
+    // Selective-Disclosure Merkle Receipt Proof for `ord-final-1` with caller-pinned witness & signer (proves 1 order, hides sibling `ord-final-2`)!
     let (st_proof, proof_body) = http_req(
         &addr,
         Some(&tok),
         "POST",
         "/api/v1/commerce/orders/receipt-proof",
         Some(&format!(
-            r#"{{"order_id":"ord-final-1","now_unix":{}}}"#,
+            r#"{{"order_id":"ord-final-1","witness_sk_hex":"{}","receipt_signer_sk_hex":"{}","trusted_witness_pubkey":"{}","trusted_receipt_signer_pubkey":"{}","now_unix":{}}}"#,
+            sk_hex(60),
+            sk_hex(61),
+            hex::encode(&witness_sk.compressed_pubkey()),
+            hex::encode(&signer_sk.compressed_pubkey()),
             now + 2_910
         )),
     );
@@ -544,6 +795,7 @@ fn desktop_commerce_hub_http_e2e_and_adversarial_security_guards() {
     assert!(proof_body.contains("\"wallet_balance_exposed\":false"));
     assert!(proof_body.contains("\"disclosed_entries_count\":1"));
     assert!(proof_body.contains("\"sibling_orders_hidden\":1"));
+    assert!(proof_body.contains(&format!("\"funding_txid\":\"{}\"", hex::encode(&txid_1))));
     assert!(proof_body.contains("Paid 250.00000000 sUSDT to Sovereign Electronics"));
 
     // CPA CSV Export neutralizes `"   @HYPERLINK(...)"` and `"=1+1"` formula triggers!

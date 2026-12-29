@@ -3221,8 +3221,21 @@ function renderReceiveQr(text) {
         buyer_btc_gas_sats: Math.max(0, Math.trunc(Number($("cm-chk-btc-gas").value) || 0)),
         max_slippage_bps: Math.max(0, Math.trunc(Number($("cm-chk-slip").value) || 50)),
       };
-      const badge = ($("cm-chk-badge").value || "").trim();
-      if (badge) payload.badge_tier = badge;
+      const signedBadgeRaw = ($("cm-chk-signed-badge") ? $("cm-chk-signed-badge").value : "").trim();
+      if (signedBadgeRaw) {
+        let parsedBadge = null;
+        try {
+          parsedBadge = JSON.parse(signedBadgeRaw);
+        } catch (_err) {
+          out.textContent = "Signed L1 MSC Badge must be valid MCBG-L1-V1 JSON.";
+          return;
+        }
+        if (!parsedBadge || typeof parsedBadge !== "object" || Array.isArray(parsedBadge)) {
+          out.textContent = "Signed L1 MSC Badge must be a JSON object with signature.";
+          return;
+        }
+        payload.signed_badge = parsedBadge;
+      }
       const rateRaw = ($("cm-chk-rate").value || "").trim();
       if (rateRaw) {
         if (!/^\d+$/.test(rateRaw)) {
@@ -3424,14 +3437,61 @@ function renderReceiveQr(text) {
     });
   }
 
+  if ($("btn-oh-confirm-funding")) {
+    $("btn-oh-confirm-funding").addEventListener("click", async () => {
+      const order_id = ($("oh-selected-id").value || "").trim();
+      const raw = ($("oh-funding-json") ? $("oh-funding-json").value : "").trim();
+      if (!order_id || !raw) {
+        $("out-order-hub").textContent =
+          "Provide Selected Order ID and verified Funding Confirmation JSON (funding_txid, funding_vout, dual-signed settlement_receipt).";
+        return;
+      }
+      let parsed = null;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (_err) {
+        $("out-order-hub").textContent = "Funding Confirmation payload must be valid JSON.";
+        return;
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        $("out-order-hub").textContent = "Funding Confirmation payload must be a JSON object.";
+        return;
+      }
+      const res = await api("POST", "/api/v1/commerce/orders/confirm-funding", {
+        ...parsed,
+        order_id,
+      });
+      $("out-order-hub").textContent = pretty(res.data);
+    });
+  }
+
   if ($("btn-oh-receipt")) {
     $("btn-oh-receipt").addEventListener("click", async () => {
       const order_id = ($("oh-selected-id").value || "").trim();
-      if (!order_id) {
-        $("out-order-hub").textContent = "Select or enter a finalized Order ID first.";
+      const trusted_witness_pubkey = ($("oh-witness-pk") ? $("oh-witness-pk").value : "").trim();
+      const trusted_receipt_signer_pubkey = ($("oh-signer-pk") ? $("oh-signer-pk").value : "").trim();
+      const witness_sk_hex = ($("oh-witness-sk") ? $("oh-witness-sk").value : "").trim();
+      const receipt_signer_sk_hex = ($("oh-signer-sk") ? $("oh-signer-sk").value : "").trim();
+      if ($("oh-witness-sk")) $("oh-witness-sk").value = "";
+      if ($("oh-signer-sk")) $("oh-signer-sk").value = "";
+      if (
+        !order_id ||
+        !trusted_witness_pubkey ||
+        !trusted_receipt_signer_pubkey ||
+        !witness_sk_hex ||
+        !receipt_signer_sk_hex
+      ) {
+        $("out-order-hub").textContent =
+          "Provide a Paid Order ID plus caller-pinned Witness & Receipt Signer pubkeys and local signing keys.";
         return;
       }
-      const res = await api("POST", "/api/v1/commerce/orders/receipt-proof", { order_id });
+      const res = await api("POST", "/api/v1/commerce/orders/receipt-proof", {
+        order_id,
+        trusted_witness_pubkey,
+        trusted_receipt_signer_pubkey,
+        witness_sk_hex,
+        receipt_signer_sk_hex,
+      });
       $("out-order-hub").textContent = pretty(res.data);
     });
   }

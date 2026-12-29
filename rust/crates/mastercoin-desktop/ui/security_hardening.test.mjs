@@ -81,4 +81,22 @@ assert.ok(
 );
 assert.ok(!html.includes("mscp1qqqq"), "Easy Exchange must not default to retired mscp1 prefixes");
 
+// 7. Verify Commerce UI uses signed L1 badge attestation (never spoofable bare badge_tier) and
+//    keeps Order Hub secret signing keys out of autocomplete/history
+assert.doesNotMatch(html, /id="cm-chk-badge"/, "spoofable bare badge_tier selector must be removed");
+assert.match(html, /id="cm-chk-signed-badge"/, "signed L1 badge JSON input must be present");
+assert.ok(!appJs.includes("payload.badge_tier"), "app.js must never submit bare unverified badge_tier");
+assert.ok(appJs.includes("payload.signed_badge"), "app.js must submit cryptographically signed_badge");
+assert.ok(appJs.includes("/api/v1/commerce/orders/confirm-funding"), "app.js must wire explicit confirm-funding endpoint");
+assert.match(
+  html,
+  /id="oh-witness-sk"[^>]*autocomplete="off"[^>]*spellcheck="false"/,
+  "witness signing key input must disable autocomplete and spellcheck"
+);
+assert.match(
+  html,
+  /id="oh-signer-sk"[^>]*autocomplete="off"[^>]*spellcheck="false"/,
+  "receipt signer key input must disable autocomplete and spellcheck"
+);
+
 console.log("mastercoin-desktop UI security hardening checks: PASS");
