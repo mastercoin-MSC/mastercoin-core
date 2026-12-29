@@ -530,6 +530,32 @@ fn exit_h3_wallet_scan_unmarks_spent_after_pool_nullifier_release() {
 }
 
 #[test]
+fn exit_h3_scan_notes_keeps_in_flight_epoch_spend_marked_spent() {
+    // GET /v2/notes publishes confirmed/reserved nullifiers and omits pending
+    // epoch spends. A local spent mark from send_private_batched must survive
+    // scan_notes until that nullifier has actually been observed on the pool.
+    let mut wallet = ShieldedWallet::from_seed(&[0x34u8; 32], "127.0.0.1:1");
+    let nf = [0xCDu8; 33];
+    wallet.owned_notes.push(OwnedNote {
+        pool_index: 0,
+        subaddress: None,
+        asset_id: 1,
+        amount: 10_000,
+        total_blinding: SecretScalar::new(Scalar::from_u64(1)),
+        note_sk: SecretScalar::new(Scalar::from_u64(2)),
+        nullifier: nf,
+        spent: true,
+        memo: Vec::new(),
+    });
+
+    wallet.scan_notes(&[], &BTreeSet::new());
+    assert!(
+        wallet.owned_notes[0].spent,
+        "in-flight epoch spend must stay spent when /v2/notes omits pending_nullifiers"
+    );
+}
+
+#[test]
 fn priv_c1_verify_shielded_adaptor_lock_rejects_mismatched_claim_and_refund_decoy_rings() {
     let pool_id = sha256(b"wave3-priv-c1-pool");
     let allowed = vec![1u32];
@@ -952,6 +978,70 @@ fn exit_h4_save_state_failure_keeps_pegout_queued_then_broadcasts_once() {
 
     stop.store(true, Ordering::Relaxed);
     let _ = rpc_thread.join();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn exit_h4_final_save_state_failure_keeps_blocked_frozen_exits() {
+    let dir = unique_dir("h4-blocked-save-fail");
+    let path = dir.join("bridge-state.json");
+    let mut w = L1BridgeWatcher::new(
+        OmniRpcClient::new("127.0.0.1:1"),
+        "127.0.0.1:1",
+        "00",
+        "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+        &[0, 1],
+        1,
+    )
+    .with_state_file(&path)
+    .expect("attach durable state file");
+    w.require_threshold_for_btc_pegouts = false;
+
+    let frozen_addr = "tb1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq0l98cr";
+    w.frozen_exit_addresses.insert(frozen_addr.to_string());
+    w.queue_pegout(PendingPegout {
+        asset_id: 0,
+        amount_atomic: 2_000,
+        exit_address: frozen_addr.to_string(),
+        release_after_epoch: 0,
+    })
+    .unwrap();
+    assert_eq!(w.pending_pegouts.len(), 1);
+
+    #[cfg(unix)]
+    set_mode(&dir, 0o555);
+    let flush_err = w.flush_pegouts_for_epoch(0);
+    assert!(
+        flush_err.is_err(),
+        "flush of only frozen exits must fail closed when the final save_state cannot persist"
+    );
+    assert_eq!(
+        w.pending_pegouts.len(),
+        1,
+        "final save_state failure must keep blocked frozen exits queued in memory"
+    );
+    assert_eq!(w.pending_pegouts[0].exit_address, frozen_addr);
+
+    #[cfg(unix)]
+    set_mode(&dir, 0o755);
+    w.save_state().expect("next save after restoring write access");
+    drop(w);
+
+    let w2 = L1BridgeWatcher::new(
+        OmniRpcClient::new("127.0.0.1:1"),
+        "127.0.0.1:1",
+        "00",
+        "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+        &[0, 1],
+        1,
+    )
+    .with_state_file(&path)
+    .expect("restart watcher from persisted state");
+    assert_eq!(
+        w2.pending_pegouts.len(),
+        1,
+        "blocked frozen exit must survive restart after the failed final save"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 

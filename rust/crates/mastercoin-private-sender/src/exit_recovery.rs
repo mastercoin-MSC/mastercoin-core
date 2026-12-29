@@ -345,10 +345,18 @@ pub fn sync_wallet_from_wal(wallet: &mut Wallet, wal_bytes: &[u8]) -> SResult<Wa
                         n.leaf
                     ));
                 } else if !n.spent {
-                    return Err(format!(
-                        "WAL reorg/divergence: unspent note at leaf {} is missing from canonical WAL",
-                        n.leaf
-                    ));
+                    // apply_prepared appends unconfirmed change/self outputs and
+                    // may record a predicted leaf past the canonical tree. If
+                    // that spend never landed, the change commitment is absent
+                    // and must not wedge sync of the confirmed parent note.
+                    if n.leaf >= sync.leaves.len() {
+                        absent_spent_notes.push(idx);
+                    } else {
+                        return Err(format!(
+                            "WAL reorg/divergence: unspent note at leaf {} is missing from canonical WAL",
+                            n.leaf
+                        ));
+                    }
                 } else {
                     // Locally spent, commitment gone, nullifier not in canonical
                     // history: the create and spend were both reorged. Keep the

@@ -140,3 +140,51 @@ fn exit_h5_reorg_does_not_resurrect_phantom_unspent_note() {
         "phantom unspent note must not become exit-ready after reorg"
     );
 }
+
+#[test]
+fn exit_h5_orphaned_apply_prepared_change_does_not_wedge_parent_recovery() {
+    let net = LedgerNetwork::Regtest;
+    let mut pool = Pool::new(net);
+
+    let mut alice = Wallet::from_seed(net, [0x41u8; 32]);
+    let bob = Wallet::from_seed(net, [0x42u8; 32]);
+
+    let shield = alice.prepare_shield(ASSET_MSC, 50, None).expect("alice shield");
+    assert_eq!(pool.apply_wire(&wire_of(net, &shield.pt), Some([4u8; 36])), 0);
+    alice.apply_prepared(&shield);
+    alice
+        .sync_from_wal(&pool.snapshot())
+        .expect("sync confirmed shield");
+
+    // Real sender path: apply_prepared marks the input spent AND appends the
+    // unconfirmed change note. The transfer is never applied to the pool.
+    let transfer = alice
+        .prepare_transfer(ASSET_MSC, 20, bob.stark_keypair().1)
+        .expect("prepare transfer with change");
+    alice.apply_prepared(&transfer);
+    assert!(alice.notes.iter().any(|n| n.spent && n.amount == 50));
+    assert!(alice.notes.iter().any(|n| !n.spent && n.amount == 30));
+
+    let summary = alice
+        .sync_from_wal(&pool.snapshot())
+        .expect("orphaned change output must not fail closed and wedge parent recovery");
+    assert_eq!(summary.unspent_notes, 1);
+    assert!(
+        alice.notes.iter().any(|n| !n.spent && n.amount == 50),
+        "confirmed parent note must recover after the orphaned spend"
+    );
+    assert!(
+        alice
+            .notes
+            .iter()
+            .filter(|n| n.amount == 30)
+            .all(|n| n.spent),
+        "unconfirmed change must not resurrect as a phantom unspent note"
+    );
+
+    let dest_pk = alice.btc_key().unwrap().compressed_pubkey();
+    let exit_tx = alice
+        .prepare_unshield(ASSET_MSC, 50, dest_pk)
+        .expect("prepare_unshield of recovered parent");
+    assert_eq!(pool.apply_wire(&wire_of(net, &exit_tx.pt), None), 0);
+}

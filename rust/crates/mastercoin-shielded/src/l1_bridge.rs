@@ -1140,9 +1140,12 @@ impl L1BridgeWatcher {
                 }
             }
         }
-        // Final state after all mature peg-outs succeeded: keep only deferred (future-epoch /
-        // threshold-gated) items; `blocked` frozen exits are returned to the caller.
+        // Final state after all mature peg-outs succeeded: keep deferred
+        // (future-epoch / threshold-gated) items and frozen `blocked` exits.
+        // `blocked` is also returned to the caller. A save_state() failure here
+        // must not drop frozen exits from memory or the next disk write.
         self.pending_pegouts.truncate(deferred_base_len);
+        self.pending_pegouts.extend(blocked.iter().cloned());
         self.save_state()?;
         Ok((sent, blocked))
     }
