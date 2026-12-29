@@ -49,6 +49,7 @@ pub mod timing;
 pub mod triptych;
 pub mod vault_tx;
 pub mod wal;
+pub mod wallet_catalog;
 pub mod wallet_daemon;
 pub mod wallet_store;
 pub mod zeroize;
