@@ -884,9 +884,9 @@ pub fn validate_exit_address(address: &str) -> Result<(), String> {
                 .bytes()
                 .all(|b| BECH32_CHARSET.contains(&b.to_ascii_lowercase()));
         if looks_bech32 {
-            if hrp != "bc" && hrp != "tb" {
+            if hrp != "bc" && hrp != "tb" && hrp != "bcrt" {
                 return Err(format!(
-                    "invalid exit address {address:?}: unsupported bech32 HRP {hrp:?} (expected bc or tb)"
+                    "invalid exit address {address:?}: unsupported bech32 HRP {hrp:?} (expected bc, tb, or bcrt)"
                 ));
             }
             return validate_segwit_address(address, &hrp, data_part);
@@ -1545,12 +1545,19 @@ impl L1BridgeWatcher {
         {
             return Err("peg-out destination cannot be the Exodus address".to_string());
         }
-        if asset_id != BTC_ASSET_ID && addresses_equivalent(exit_address, &self.peg_address) {
-            return Err("Omni peg-out destination cannot be the peg address".to_string());
+        if addresses_equivalent(exit_address, &self.peg_address) {
+            return Err("peg-out destination cannot be the peg address".to_string());
+        }
+        if let Some(vault) = &self.btc_threshold_vault {
+            if let Ok(parsed_exit) = Address::parse(exit_address) {
+                if parsed_exit.script_pubkey() == vault.script_pubkey() {
+                    return Err("peg-out destination cannot be the BTC vault address".to_string());
+                }
+            }
         }
         let parsed = Address::parse(exit_address)
             .map_err(|e| format!("invalid exit address {exit_address:?}: {e}"))?;
-        if parsed.network != self.network {
+        if !networks_compatible(self.network, parsed.network) {
             return Err(format!(
                 "exit address {exit_address:?} is not on the bridge network"
             ));
@@ -1754,20 +1761,24 @@ impl L1BridgeWatcher {
             // cannot re-queue a payment the node already accepted.
             // Bind a unique signed transaction before any broadcast. A crash
             // after this point can only rebroadcast the same txid.
-            let prepared = if exit.asset_id == BTC_ASSET_ID {
-                self.rpc
-                    .prepare_signed_btc_wallet_pegout(&exit.exit_address, exit.amount_atomic)
-            } else {
-                self.require_omni_peg_balance(exit.asset_id, exit.amount_atomic)
-                    .and_then(|_| {
-                        self.rpc.prepare_signed_omni_pegout(
-                            &self.peg_address,
-                            &exit.exit_address,
-                            exit.asset_id,
-                            exit.amount_atomic,
-                        )
-                    })
-            };
+            let prepared = self
+                .validate_pegout_destination(exit.asset_id, &exit.exit_address, exit.amount_atomic)
+                .and_then(|_| {
+                    if exit.asset_id == BTC_ASSET_ID {
+                        self.rpc
+                            .prepare_signed_btc_wallet_pegout(&exit.exit_address, exit.amount_atomic)
+                    } else {
+                        self.require_omni_peg_balance(exit.asset_id, exit.amount_atomic)
+                            .and_then(|_| {
+                                self.rpc.prepare_signed_omni_pegout(
+                                    &self.peg_address,
+                                    &exit.exit_address,
+                                    exit.asset_id,
+                                    exit.amount_atomic,
+                                )
+                            })
+                    }
+                });
             let (txid, raw_tx_hex) = match prepared {
                 Ok(prepared) => prepared,
                 Err(e) => {
@@ -2176,6 +2187,16 @@ impl L1BridgeWatcher {
         };
         self.pending_pegouts.remove(pos);
         true
+    }
+}
+
+/// Mainnet stays exact. Testnet, signet, and regtest share legacy version bytes,
+/// and regtest bech32 uses `bcrt`, so those three are one non-mainnet family.
+fn networks_compatible(bridge: Network, destination: Network) -> bool {
+    match (bridge, destination) {
+        (Network::Mainnet, Network::Mainnet) => true,
+        (Network::Mainnet, _) | (_, Network::Mainnet) => false,
+        _ => true,
     }
 }
 
@@ -4172,6 +4193,8 @@ mod exit_address_tests {
         // Valid legacy base58check (Satoshi-era P2PKH, checksum-verified).
         assert!(validate_exit_address("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa").is_ok());
         assert!(validate_exit_address("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNb").is_err());
+        let bcrt = Address::p2wpkh_from_pubkey(&[3u8; 33], Network::Regtest).encode();
+        assert!(validate_exit_address(&bcrt).is_ok(), "must accept {bcrt}");
     }
 
     #[test]

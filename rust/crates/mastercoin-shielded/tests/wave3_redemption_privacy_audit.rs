@@ -808,7 +808,7 @@ fn exit_h4_l1_bridge_rejects_dust_btc_pegout_and_preserves_blocked_exits_on_flus
         rpc,
         "127.0.0.1:1",
         "00",
-        "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+        "tb1qpeg",
         &[0, 1],
         1,
     );
@@ -910,7 +910,7 @@ fn exit_h4_save_state_failure_keeps_pegout_queued_then_broadcasts_once() {
         rpc_fail,
         "127.0.0.1:1",
         "00",
-        "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+        "tb1qpeg",
         &[0, 1],
         1,
     )
@@ -1001,7 +1001,7 @@ fn exit_h4_save_state_failure_keeps_pegout_queued_then_broadcasts_once() {
         OmniRpcClient::new(rpc_addr),
         "127.0.0.1:1",
         "00",
-        "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+        "tb1qpeg",
         &[0, 1],
         1,
     )
@@ -1045,7 +1045,7 @@ fn exit_h4_final_save_state_failure_keeps_blocked_frozen_exits() {
         OmniRpcClient::new("127.0.0.1:1"),
         "127.0.0.1:1",
         "00",
-        "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+        "tb1qpeg",
         &[0, 1],
         1,
     )
@@ -1088,7 +1088,7 @@ fn exit_h4_final_save_state_failure_keeps_blocked_frozen_exits() {
         OmniRpcClient::new("127.0.0.1:1"),
         "127.0.0.1:1",
         "00",
-        "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+        "tb1qpeg",
         &[0, 1],
         1,
     )

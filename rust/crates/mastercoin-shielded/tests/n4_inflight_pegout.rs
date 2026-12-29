@@ -706,6 +706,36 @@ fn n4_omni_rejects_exodus_peg_and_cross_network_destinations() {
     assert!(w.pending_pegouts.is_empty());
     assert_eq!(state.sends.load(Ordering::SeqCst), 0);
 
+    let peg_bcrt = mastercoin_wire::Address::p2wpkh_from_pubkey(&[7u8; 33], mastercoin_wire::Network::Regtest)
+        .encode();
+    let legacy = mastercoin_wire::Address::p2pkh_from_pubkey(&[8u8; 33], mastercoin_wire::Network::Testnet)
+        .encode();
+    let mut regtest = watcher(&rpc, &path, &[0, 1]);
+    regtest.peg_address = peg_bcrt;
+    regtest.network = mastercoin_wire::Network::Regtest;
+    regtest
+        .queue_pegout(PendingPegout {
+            asset_id: 0,
+            amount_atomic: 70_000,
+            exit_address: legacy.clone(),
+            release_after_epoch: 0,
+            canonical_split_done: false,
+            pegout_uid: String::new(),
+        })
+        .expect("regtest legacy exit under a bcrt peg");
+    let bcrt_exit = mastercoin_wire::Address::p2wpkh_from_pubkey(&[9u8; 33], mastercoin_wire::Network::Regtest)
+        .encode();
+    regtest
+        .queue_pegout(PendingPegout {
+            asset_id: 1,
+            amount_atomic: 10_0000_0000,
+            exit_address: bcrt_exit,
+            release_after_epoch: 0,
+            canonical_split_done: false,
+            pegout_uid: String::new(),
+        })
+        .expect("regtest witness Omni exit");
+
     w.network = mastercoin_wire::Network::Mainnet;
     let err = w
         .queue_pegout(PendingPegout {
