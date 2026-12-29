@@ -160,6 +160,7 @@ pub fn revoke_agent_read(
             "revoked_unix must be >= 1".into(),
         ));
     }
+    crate::bundle::verify_bundle_header(bundle)?;
     bundle.epoch = bundle.epoch.saturating_add(1).max(1);
     let mut rev = AgentRevocation {
         token_id,
@@ -170,6 +171,7 @@ pub fn revoke_agent_read(
         signature_der: Vec::new(),
     };
     rev.signature_der = sign_digest(owner_sk, TAG_AGENT_REVOKE, &rev.canonical_payload());
+    crate::bundle::sign_bundle_header(bundle, owner_sk)?;
     Ok(rev)
 }
 
@@ -193,6 +195,7 @@ pub fn verify_agent_claim(
             "trusted_epoch must be supplied and >= 1".into(),
         ));
     }
+    crate::bundle::verify_bundle_header(bundle)?;
     if cap.bundle_id != bundle.bundle_id {
         return Err(RecordVaultError::OutOfScope(
             "capability bundle_id does not match vault bundle".into(),

@@ -1,7 +1,6 @@
 //! Non-security brand loyalty / perks pass.
 
 use std::collections::BTreeSet;
-use std::sync::{Mutex, OnceLock};
 
 use mastercoin_tx::SecretKey;
 use mastercoin_wire::ductor_anchor::{ductor_profile_digest, DuctorL1Anchor};
@@ -144,6 +143,11 @@ pub fn verify_loyalty_pass(
     expected_holder: Option<&str>,
     now_unix: u64,
 ) -> Result<()> {
+    if now_unix == 0 {
+        return Err(RecordVaultError::InvalidInput(
+            "now_unix must be >= 1".into(),
+        ));
+    }
     validate_pubkey(expected_issuer, "expected_issuer")?;
     validate_holder_address(&pass.holder_address)?;
     validate_id("perk_id", &pass.perk_id, 64)?;
@@ -218,11 +222,16 @@ impl PerkLedger {
     pub fn contains(&self, nullifier: &[u8; 32]) -> bool {
         self.spent.contains(nullifier)
     }
-}
 
-fn process_perk_ledger() -> &'static Mutex<PerkLedger> {
-    static LEDGER: OnceLock<Mutex<PerkLedger>> = OnceLock::new();
-    LEDGER.get_or_init(|| Mutex::new(PerkLedger::new()))
+    pub fn from_nullifiers(nullifiers: &[[u8; 32]]) -> Self {
+        Self {
+            spent: nullifiers.iter().copied().collect(),
+        }
+    }
+
+    pub fn spent_nullifiers(&self) -> Vec<[u8; 32]> {
+        self.spent.iter().copied().collect()
+    }
 }
 
 pub fn redeem_perk(
@@ -233,6 +242,11 @@ pub fn redeem_perk(
     expected_issuer: &[u8; 33],
     ledger: &mut PerkLedger,
 ) -> Result<PerkRedemption> {
+    if now_unix == 0 {
+        return Err(RecordVaultError::InvalidInput(
+            "now_unix must be >= 1".into(),
+        ));
+    }
     verify_loyalty_pass(pass, expected_issuer, Some(holder_address), now_unix)?;
     if redemption_index >= pass.quota {
         return Err(RecordVaultError::QuotaExceeded {
@@ -258,26 +272,6 @@ pub fn redeem_perk(
         redemption_index,
         nullifier,
     })
-}
-
-pub fn redeem_perk_process_ledger(
-    pass: &LoyaltyPass,
-    holder_address: &str,
-    redemption_index: u32,
-    now_unix: u64,
-    expected_issuer: &[u8; 33],
-) -> Result<PerkRedemption> {
-    let mut ledger = process_perk_ledger()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    redeem_perk(
-        pass,
-        holder_address,
-        redemption_index,
-        now_unix,
-        expected_issuer,
-        &mut ledger,
-    )
 }
 
 pub fn pass_to_json(p: &LoyaltyPass) -> String {

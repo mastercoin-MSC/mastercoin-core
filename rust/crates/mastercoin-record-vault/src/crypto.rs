@@ -21,6 +21,7 @@ pub const TAG_AGENT_REVOKE: &str = "mastercoin-record-vault/v1/agent-revoke";
 pub const TAG_LOYALTY_PASS: &str = "mastercoin-record-vault/v1/loyalty-pass";
 pub const TAG_PERK_REDEEM: &str = "mastercoin-record-vault/v1/perk-redeem";
 pub const TAG_DCAN_LEAF: &str = "mastercoin-record-vault/v1/dcan-leaf";
+pub const TAG_BUNDLE_HEADER: &str = "mastercoin-record-vault/v1/bundle-header";
 pub const DCAN_PROFILE: &str = "mastercoin-record-vault/v1";
 
 pub const MAX_TEXT: usize = 4_096;

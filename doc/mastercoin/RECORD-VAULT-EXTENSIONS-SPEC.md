@@ -185,6 +185,14 @@ Both signatures are required. The DEK is re-wrapped to the Buyer.
 
 ### 4.4 DCAN v1 provenance chain
 
+The owner signs one canonical header digest covering `bundle_id`,
+ciphertext hash, wrap hash, `records_commit`, `epoch`, legal-hold state,
+and the provenance chain. Create and transfer MUST refresh that
+signature. `verify_agent_claim`, `open_record_bundle`, and
+`verify_record_bundle_transfer` MUST verify it. When the DEK is
+available, `records_commit` MUST be recomputed from the decrypted
+records.
+
 Each successful create/transfer/delete-denied-or-accepted event appends a
 canonical chain hash:
 
@@ -210,9 +218,14 @@ Reject if any of the following hold:
 - `prev_anchor_digest` does not match the supplied previous chain
 - `bundle_id` mismatch (cross-bundle replay)
 - `transfer_seq` not exactly previous + 1 (replay)
-- Buyer cannot unwrap the new DEK
+- Header signature invalid or `records_commit` unbound
 - DCAN payload fails `DuctorL1Anchor` validation or profile mismatch
 - Active legal hold without a valid release
+
+If `buyer_sk` is supplied, an unwrappable DEK MUST be rejected and
+`buyer_decryption_verified` is true. A third-party check without
+`buyer_sk` MAY succeed on signatures and header binding, but MUST report
+`buyer_decryption_verified: false`.
 
 ---
 
@@ -300,9 +313,13 @@ nullifier = tagged_hash(".../perk-redeem",
     pass_id || perk_id || holder_address || redemption_index_be32)
 ```
 
-The issuer ledger is the only spent-nullifier source. A redeemer-supplied
-`spent_nullifiers` set MUST be refused. Verification and redemption MUST
-pin `issuer_pubkey`; a self-issued pass MUST fail closed.
+The host-held issuer ledger is the only spent-nullifier source. The JSON
+API does **not** persist that ledger and does **not** by itself enforce
+single redemption across process restarts. Callers MUST supply
+`issuer_ledger` and persist the returned updated ledger. A
+redeemer-supplied `spent_nullifiers` set MUST be refused. Verification
+and redemption MUST pin `issuer_pubkey`; a self-issued pass MUST fail
+closed. `now_unix == 0` MUST fail closed.
 Reject if:
 
 - Pass fails verification

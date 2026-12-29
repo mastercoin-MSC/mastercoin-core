@@ -10,12 +10,12 @@ use crate::bundle::{
     proof_to_json, records_from_json, release_from_json, release_to_json, transfer_record_bundle,
     verify_record_bundle_transfer, LegalHoldAttestation, LegalHoldRelease,
 };
-use crate::crypto::{hex_decode, parse_hex_fixed, secret_from_hex};
+use crate::crypto::{hex_decode, hex_encode, parse_hex_fixed, secret_from_hex};
 use crate::error::{RecordVaultError, Result};
 use crate::json::{err_json, ok_json, parse_json, Json};
 use crate::loyalty::{
-    issue_loyalty_pass, pass_from_json, pass_to_json, redeem_perk_process_ledger,
-    redemption_to_json, verify_loyalty_pass,
+    issue_loyalty_pass, pass_from_json, pass_to_json, redeem_perk, redemption_to_json,
+    verify_loyalty_pass, PerkLedger,
 };
 
 fn parse_obj(input: &str) -> Result<Json> {
@@ -111,7 +111,7 @@ pub fn verify_transfer_json(input: &str) -> Result<String> {
         }
         None => Vec::new(),
     };
-    verify_record_bundle_transfer(
+    let outcome = verify_record_bundle_transfer(
         &previous,
         &proof,
         buyer.as_ref(),
@@ -119,7 +119,10 @@ pub fn verify_transfer_json(input: &str) -> Result<String> {
         &trusted,
         release.as_ref(),
     )?;
-    Ok(ok_json(r#""valid":true"#))
+    Ok(ok_json(&format!(
+        r#""valid":true,"buyer_decryption_verified":{}"#,
+        outcome.buyer_decryption_verified
+    )))
 }
 
 pub fn delete_bundle_json(input: &str) -> Result<String> {
@@ -160,7 +163,8 @@ pub fn place_hold_json(input: &str) -> Result<String> {
     }
     .sign(&authority)?;
     let trusted = require_trusted_authorities(&obj)?;
-    place_legal_hold(&mut bundle, hold.clone(), &trusted)?;
+    let owner = secret_from_hex(obj.get("owner_sk_hex")?.as_str()?)?;
+    place_legal_hold(&mut bundle, hold.clone(), &trusted, &owner)?;
     Ok(ok_json(&format!(
         r#""bundle":{},"hold":{}"#,
         bundle_to_json(&bundle),
@@ -308,10 +312,22 @@ pub fn redeem_perk_json(input: &str) -> Result<String> {
     let index = obj.get("redemption_index")?.as_u64()? as u32;
     let now = obj.get("now_unix")?.as_u64()?;
     let issuer = parse_hex_fixed::<33>(obj.get("issuer_pubkey")?.as_str()?, "issuer_pubkey")?;
-    let red = redeem_perk_process_ledger(&pass, holder, index, now, &issuer)?;
+    let mut ledger_nulls = Vec::new();
+    for item in obj.get("issuer_ledger")?.as_array()? {
+        ledger_nulls.push(parse_hex_fixed(item.as_str()?, "issuer_ledger")?);
+    }
+    let mut ledger = PerkLedger::from_nullifiers(&ledger_nulls);
+    let red = redeem_perk(&pass, holder, index, now, &issuer, &mut ledger)?;
+    let updated = ledger
+        .spent_nullifiers()
+        .iter()
+        .map(|n| format!("\"{}\"", hex_encode(n)))
+        .collect::<Vec<_>>()
+        .join(",");
     Ok(ok_json(&format!(
-        r#""redemption":{}"#,
-        redemption_to_json(&red)
+        r#""redemption":{},"issuer_ledger":[{}],"single_redemption_enforced_by_json_api":false"#,
+        redemption_to_json(&red),
+        updated
     )))
 }
 

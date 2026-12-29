@@ -9,8 +9,8 @@ use crate::crypto::{
     aead_open, aead_seal, dcan_leaf_hex, derive_nonce, field_commitment, hex_decode, hex_encode,
     parse_hex_fixed, push_lp, push_lp_str, require_nonzero, sha256_bytes, sign_digest, unwrap_dek,
     validate_id, validate_pubkey, verify_digest, wrap_dek, WrappedDek, DCAN_PROFILE, MAX_CHAIN,
-    MAX_CIPHERTEXT, MAX_FIELDS_PER_RECORD, MAX_RECORDS, MAX_TEXT, TAG_ACCEPT, TAG_BUNDLE_ID,
-    TAG_DELETE, TAG_LEGAL_HOLD, TAG_LEGAL_RELEASE, TAG_TRANSFER,
+    MAX_CIPHERTEXT, MAX_FIELDS_PER_RECORD, MAX_RECORDS, MAX_TEXT, TAG_ACCEPT, TAG_BUNDLE_HEADER,
+    TAG_BUNDLE_ID, TAG_DELETE, TAG_LEGAL_HOLD, TAG_LEGAL_RELEASE, TAG_TRANSFER,
 };
 use crate::error::{RecordVaultError, Result};
 use crate::json::{json_escape, Json};
@@ -78,6 +78,12 @@ pub struct RecordBundle {
     pub legal_hold: Option<LegalHoldAttestation>,
     pub records_commit: Vec<RecordCommit>,
     pub epoch: u64,
+    pub header_sig: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferVerifyOutcome {
+    pub buyer_decryption_verified: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -290,6 +296,83 @@ fn decode_records(bytes: &[u8]) -> Result<Vec<VaultRecord>> {
     Ok(records)
 }
 
+pub fn records_commit_bytes(commits: &[RecordCommit]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(commits.len() as u32).to_be_bytes());
+    for rec in commits {
+        push_lp_str(&mut out, &rec.record_id);
+        push_lp_str(&mut out, &rec.kind);
+        out.extend_from_slice(&(rec.fields.len() as u32).to_be_bytes());
+        for field in &rec.fields {
+            push_lp_str(&mut out, &field.name);
+            push_lp_str(&mut out, &field.commit_hex);
+        }
+    }
+    out
+}
+
+fn wrap_hash(wrapped: &WrappedDek) -> [u8; 32] {
+    let mut wrap_bytes = Vec::new();
+    wrap_bytes.extend_from_slice(&wrapped.ephemeral_pubkey);
+    wrap_bytes.extend_from_slice(&wrapped.nonce);
+    wrap_bytes.extend_from_slice(&wrapped.tag);
+    push_lp(&mut wrap_bytes, &wrapped.ciphertext);
+    sha256_bytes(&wrap_bytes)
+}
+
+pub fn bundle_header_payload(bundle: &RecordBundle) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.push(bundle.version);
+    b.extend_from_slice(&bundle.bundle_id);
+    b.extend_from_slice(&bundle.owner_pubkey);
+    b.extend_from_slice(&bundle.created_unix.to_be_bytes());
+    b.extend_from_slice(&bundle.transfer_seq.to_be_bytes());
+    b.extend_from_slice(&sha256_bytes(&bundle.ciphertext));
+    b.extend_from_slice(&bundle.data_nonce);
+    b.extend_from_slice(&bundle.data_tag);
+    b.extend_from_slice(&wrap_hash(&bundle.wrapped_dek));
+    b.extend_from_slice(&bundle.prev_anchor_digest);
+    b.extend_from_slice(&bundle.epoch.to_be_bytes());
+    push_lp(&mut b, &records_commit_bytes(&bundle.records_commit));
+    match &bundle.legal_hold {
+        Some(hold) => {
+            b.push(1);
+            push_lp(&mut b, &hold.canonical_payload());
+            push_lp(&mut b, &hold.signature_der);
+        }
+        None => b.push(0),
+    }
+    b.extend_from_slice(&(bundle.chain_hashes.len() as u32).to_be_bytes());
+    for hash in &bundle.chain_hashes {
+        push_lp_str(&mut b, hash);
+    }
+    b
+}
+
+pub fn sign_bundle_header(bundle: &mut RecordBundle, owner_sk: &SecretKey) -> Result<()> {
+    if owner_sk.compressed_pubkey() != bundle.owner_pubkey {
+        return Err(RecordVaultError::InvalidSignature(
+            "header signer is not the current bundle owner".into(),
+        ));
+    }
+    bundle.header_sig = sign_digest(owner_sk, TAG_BUNDLE_HEADER, &bundle_header_payload(bundle));
+    Ok(())
+}
+
+pub fn verify_bundle_header(bundle: &RecordBundle) -> Result<()> {
+    if bundle.header_sig.is_empty() {
+        return Err(RecordVaultError::InvalidSignature(
+            "bundle header signature is missing".into(),
+        ));
+    }
+    verify_digest(
+        &bundle.owner_pubkey,
+        TAG_BUNDLE_HEADER,
+        &bundle_header_payload(bundle),
+        &bundle.header_sig,
+    )
+}
+
 fn commitments_for(records: &[VaultRecord]) -> Vec<RecordCommit> {
     records
         .iter()
@@ -385,12 +468,18 @@ pub fn create_record_bundle(
         legal_hold: None,
         records_commit: commitments_for(records),
         epoch: 1,
+        header_sig: Vec::new(),
     };
     let mut event = Vec::new();
     push_lp_str(&mut event, "create");
     event.extend_from_slice(&bundle.bundle_id);
     event.extend_from_slice(&bundle.owner_pubkey);
+    event.extend_from_slice(&sha256_bytes(&bundle.ciphertext));
+    event.extend_from_slice(&wrap_hash(&bundle.wrapped_dek));
+    push_lp(&mut event, &records_commit_bytes(&bundle.records_commit));
+    event.extend_from_slice(&bundle.epoch.to_be_bytes());
     append_chain(&mut bundle, &event)?;
+    sign_bundle_header(&mut bundle, owner_sk)?;
     Ok(bundle)
 }
 
@@ -400,6 +489,7 @@ pub fn open_record_bundle(owner_sk: &SecretKey, bundle: &RecordBundle) -> Result
             "owner key does not match bundle owner_pubkey".into(),
         ));
     }
+    verify_bundle_header(bundle)?;
     let dek = unwrap_dek(owner_sk, &bundle.wrapped_dek, &bundle.bundle_id)?;
     let pt = aead_open(
         &dek,
@@ -408,7 +498,13 @@ pub fn open_record_bundle(owner_sk: &SecretKey, bundle: &RecordBundle) -> Result
         &bundle.ciphertext,
         &bundle.data_tag,
     )?;
-    decode_records(&pt)
+    let records = decode_records(&pt)?;
+    if commitments_for(&records) != bundle.records_commit {
+        return Err(RecordVaultError::InvalidInput(
+            "records_commit does not match decrypted records".into(),
+        ));
+    }
+    Ok(records)
 }
 
 fn require_trusted_authority(authority: &[u8; 33], trusted: &[[u8; 33]]) -> Result<()> {
@@ -445,7 +541,14 @@ pub fn place_legal_hold(
     bundle: &mut RecordBundle,
     hold: LegalHoldAttestation,
     trusted_hold_authorities: &[[u8; 33]],
+    owner_sk: &SecretKey,
 ) -> Result<()> {
+    verify_bundle_header(bundle)?;
+    if owner_sk.compressed_pubkey() != bundle.owner_pubkey {
+        return Err(RecordVaultError::InvalidSignature(
+            "only the current owner may record a legal hold on the bundle header".into(),
+        ));
+    }
     hold.verify()?;
     require_trusted_authority(&hold.authority_pubkey, trusted_hold_authorities)?;
     if hold.bundle_id != bundle.bundle_id {
@@ -460,6 +563,7 @@ pub fn place_legal_hold(
     }
     append_chain(bundle, &hold_chain_event(&hold))?;
     bundle.legal_hold = Some(hold);
+    sign_bundle_header(bundle, owner_sk)?;
     Ok(())
 }
 
@@ -538,6 +642,7 @@ pub fn transfer_record_bundle(
             "unsupported bundle version".into(),
         ));
     }
+    verify_bundle_header(bundle)?;
     enforce_legal_hold(bundle, release, now_unix, trusted_hold_authorities)?;
     let seller_pk = seller_sk.compressed_pubkey();
     let buyer_pk = buyer_sk.compressed_pubkey();
@@ -561,13 +666,19 @@ pub fn transfer_record_bundle(
         &bundle.ciphertext,
         &bundle.data_tag,
     )?;
+    let opened = decode_records(&plaintext)?;
+    if commitments_for(&opened) != bundle.records_commit {
+        return Err(RecordVaultError::InvalidInput(
+            "records_commit does not match decrypted records".into(),
+        ));
+    }
     let new_nonce = derive_nonce(entropy, "bundle-data-xfer");
     let (new_ct, new_tag) = aead_seal(&dek, &new_nonce, &bundle.bundle_id, &plaintext)?;
     let new_wrap = wrap_dek(&dek, &buyer_pk, &bundle.bundle_id, entropy)?;
 
     let next_seq = bundle.transfer_seq.saturating_add(1);
     let prev = bundle.prev_anchor_digest;
-    let payload = transfer_payload(
+    let mut payload = transfer_payload(
         &bundle.bundle_id,
         next_seq,
         &seller_pk,
@@ -577,6 +688,8 @@ pub fn transfer_record_bundle(
         &prev,
         now_unix,
     );
+    payload.extend_from_slice(&bundle.epoch.to_be_bytes());
+    push_lp(&mut payload, &records_commit_bytes(&bundle.records_commit));
     let seller_sig = sign_digest(seller_sk, TAG_TRANSFER, &payload);
     let mut accept = Vec::new();
     accept.extend_from_slice(&crate::crypto::vault_tagged_hash(TAG_TRANSFER, &payload));
@@ -600,6 +713,7 @@ pub fn transfer_record_bundle(
     event.extend_from_slice(&seller_sig);
     event.extend_from_slice(&buyer_sig);
     let anchor = append_chain(&mut next, &event)?;
+    sign_bundle_header(&mut next, buyer_sk)?;
     let dcan_payload = anchor
         .encode()
         .map_err(|e| RecordVaultError::InvalidInput(e.to_string()))?;
@@ -623,7 +737,9 @@ pub fn verify_record_bundle_transfer(
     now_unix: u64,
     trusted_hold_authorities: &[[u8; 33]],
     release: Option<&LegalHoldRelease>,
-) -> Result<()> {
+) -> Result<TransferVerifyOutcome> {
+    verify_bundle_header(previous)?;
+    verify_bundle_header(&proof.bundle)?;
     if now_unix == 0 {
         return Err(RecordVaultError::InvalidInput(
             "now_unix must be >= 1".into(),
@@ -677,7 +793,12 @@ pub fn verify_record_bundle_transfer(
             "buyer_pubkey is not the new owner".into(),
         ));
     }
-    let payload = transfer_payload(
+    if proof.transferred_unix == 0 {
+        return Err(RecordVaultError::InvalidInput(
+            "transferred_unix must be >= 1".into(),
+        ));
+    }
+    let mut payload = transfer_payload(
         &proof.bundle.bundle_id,
         proof.bundle.transfer_seq,
         &proof.seller_pubkey,
@@ -687,6 +808,16 @@ pub fn verify_record_bundle_transfer(
         &proof.prev_anchor_digest,
         proof.transferred_unix,
     );
+    payload.extend_from_slice(&proof.bundle.epoch.to_be_bytes());
+    push_lp(
+        &mut payload,
+        &records_commit_bytes(&proof.bundle.records_commit),
+    );
+    if proof.bundle.records_commit != previous.records_commit {
+        return Err(RecordVaultError::InvalidInput(
+            "records_commit changed without a matching decrypted recomputation".into(),
+        ));
+    }
     verify_digest(
         &proof.seller_pubkey,
         TAG_TRANSFER,
@@ -724,15 +855,20 @@ pub fn verify_record_bundle_transfer(
             "bundle prev_anchor_digest does not match DCAN root".into(),
         ));
     }
-    if let Some(sk) = buyer_sk {
+    let buyer_decryption_verified = if let Some(sk) = buyer_sk {
         if sk.compressed_pubkey() != proof.buyer_pubkey {
             return Err(RecordVaultError::Crypto(
                 "provided buyer key is not the transfer recipient".into(),
             ));
         }
         let _ = open_record_bundle(sk, &proof.bundle)?;
-    }
-    Ok(())
+        true
+    } else {
+        false
+    };
+    Ok(TransferVerifyOutcome {
+        buyer_decryption_verified,
+    })
 }
 
 fn delete_or_burn(
@@ -748,6 +884,7 @@ fn delete_or_burn(
             "now_unix must be >= 1".into(),
         ));
     }
+    verify_bundle_header(bundle)?;
     enforce_legal_hold(bundle, release, now_unix, trusted_hold_authorities)?;
     if owner_sk.compressed_pubkey() != bundle.owner_pubkey {
         return Err(RecordVaultError::InvalidSignature(
@@ -771,6 +908,7 @@ fn delete_or_burn(
     push_lp_str(&mut event, action);
     event.extend_from_slice(&payload);
     append_chain(&mut next, &event)?;
+    sign_bundle_header(&mut next, owner_sk)?;
     Ok(next)
 }
 
@@ -923,7 +1061,7 @@ pub fn bundle_to_json(bundle: &RecordBundle) -> String {
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        r#"{{"version":{},"bundle_id":"{}","owner_pubkey":"{}","created_unix":"{}","transfer_seq":"{}","ciphertext_hex":"{}","data_nonce_hex":"{}","data_tag_hex":"{}","wrapped_dek_hex":"{}","wrap_ephemeral_pubkey":"{}","wrap_nonce_hex":"{}","wrap_tag_hex":"{}","prev_anchor_digest":"{}","chain_hashes":[{}],"legal_hold":{},"records_commit":[{}],"epoch":"{}"}}"#,
+        r#"{{"version":{},"bundle_id":"{}","owner_pubkey":"{}","created_unix":"{}","transfer_seq":"{}","ciphertext_hex":"{}","data_nonce_hex":"{}","data_tag_hex":"{}","wrapped_dek_hex":"{}","wrap_ephemeral_pubkey":"{}","wrap_nonce_hex":"{}","wrap_tag_hex":"{}","prev_anchor_digest":"{}","chain_hashes":[{}],"legal_hold":{},"records_commit":[{}],"epoch":"{}","header_sig_hex":"{}"}}"#,
         bundle.version,
         hex_encode(&bundle.bundle_id),
         hex_encode(&bundle.owner_pubkey),
@@ -940,7 +1078,8 @@ pub fn bundle_to_json(bundle: &RecordBundle) -> String {
         chain,
         hold,
         commits,
-        bundle.epoch
+        bundle.epoch,
+        hex_encode(&bundle.header_sig)
     )
 }
 
@@ -1025,6 +1164,7 @@ pub fn bundle_from_json(v: &Json) -> Result<RecordBundle> {
         legal_hold,
         records_commit,
         epoch,
+        header_sig: hex_decode(req_str(v, "header_sig_hex")?)?,
     })
 }
 
