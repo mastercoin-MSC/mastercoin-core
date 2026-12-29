@@ -161,18 +161,29 @@
                 <svg viewBox="0 0 24 24" width="22" height="22"><path d="M7 7h10v10H7z" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M10 12h4M12 10v4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
               </span>
               <h3>Request a payment</h3>
-              <p>Builds a payment link for this address. It does not send funds. Asset 1 is MSC.</p>
-              <div class="split">
-                <label>Asset
-                  <input type="number" id="uri-asset" value="1" min="1" />
-                </label>
-                <label>Amount
-                  <input type="number" id="uri-amount" value="100000000" min="1" />
-                </label>
-              </div>
-              <label>Payment methods to list
-                <input type="text" id="uri-rails" value="btc,xmr,arb-usdt,sol" />
+              <p>Builds a payment link for this address. It does not send funds.</p>
+              <label>Asset
+                <select id="uri-asset-select">
+                  <option value="1" selected>MSC</option>
+                </select>
               </label>
+              <label>Amount
+                <input type="text" id="uri-amount" value="1" inputmode="decimal" autocomplete="off" spellcheck="false" />
+              </label>
+              <fieldset class="rail-set">
+                <legend>Payment methods to list</legend>
+                <label class="checkbox"><input type="checkbox" name="uri-rail" value="btc" checked /> Bitcoin</label>
+                <label class="checkbox"><input type="checkbox" name="uri-rail" value="xmr" checked /> Monero</label>
+                <label class="checkbox"><input type="checkbox" name="uri-rail" value="arb-usdt" checked /> USDT on Arbitrum</label>
+                <label class="checkbox"><input type="checkbox" name="uri-rail" value="sol" checked /> Solana</label>
+              </fieldset>
+              <details class="plain-details">
+                <summary>Advanced</summary>
+                <label>Custom asset ID
+                  <input type="text" id="uri-asset-custom" inputmode="numeric" autocomplete="off" spellcheck="false" placeholder="Leave blank to use MSC" />
+                </label>
+                <p class="quiet-note">Custom amounts still use 8 decimal places, the same as MSC.</p>
+              </details>
               <button type="button" id="btn-build-uri" class="btn secondary">Create link</button>
               <pre id="uri-output" class="mono-box hidden"></pre>
             </article>

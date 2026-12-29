@@ -342,6 +342,50 @@ function showDocView(id) {
   setHidden("view-dev", id !== "view-dev");
 }
 
+const MSC_DECIMALS = 8;
+const PAYMENT_RAIL_ORDER = ["btc", "xmr", "arb-usdt", "sol"];
+
+export function wholeUnitsToAtomic(raw, decimals = MSC_DECIMALS) {
+  if (typeof raw !== "string") {
+    throw new Error("Amount must be a decimal string");
+  }
+  const text = raw.trim();
+  if (!/^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(text)) {
+    throw new Error("Enter an amount in whole units, such as 1 or 1.5");
+  }
+  const [whole, frac = ""] = text.split(".");
+  if (frac.length > decimals) {
+    throw new Error(`Amount cannot have more than ${decimals} decimal places`);
+  }
+  const digits = `${whole}${frac.padEnd(decimals, "0")}`.replace(/^0+(?=\d)/, "");
+  if (digits === "0") {
+    throw new Error("Amount must be greater than zero");
+  }
+  if (!Number.isSafeInteger(Number(digits))) {
+    throw new Error("Amount is too large");
+  }
+  return digits;
+}
+
+export function paymentRailsCsv(selected) {
+  const set = new Set(selected);
+  return PAYMENT_RAIL_ORDER.filter((rail) => set.has(rail)).join(",");
+}
+
+export function resolvePaymentAssetId(selectValue, customValue) {
+  const custom = typeof customValue === "string" ? customValue.trim() : "";
+  if (custom) {
+    if (!/^[1-9]\d*$/.test(custom)) {
+      throw new Error("Custom asset ID must be a positive whole number");
+    }
+    return custom;
+  }
+  if (selectValue !== "1") {
+    throw new Error("Choose MSC or enter a custom asset ID");
+  }
+  return "1";
+}
+
 function groupAddress(addr) {
   if (typeof addr !== "string" || !addr) return "—";
   return addr.replace(/(.{8})/g, "$1 ").trim();
@@ -873,6 +917,9 @@ async function boot() {
     const p2 = $("create-pass2").value;
     if (p1 !== p2) return showBanner("Passphrases do not match.", true);
     try {
+      if (await idbGet(MCW_KEY)) {
+        return showBanner("A wallet is already saved in this browser. Remove it from Settings before creating another.", true);
+      }
       const created = wasm.createWallet(p1);
       await idbSet(MCW_KEY, created.mcw_base64);
       showBanner("Wallet created. Write down the recovery phrase next.");
@@ -907,6 +954,9 @@ async function boot() {
     $("restore-secret").value = "";
     $("restore-pass").value = "";
     try {
+      if (await idbGet(MCW_KEY)) {
+        return showBanner("A wallet is already saved in this browser. Remove it from Settings before restoring another.", true);
+      }
       const restored = wasm.restoreWallet(secret, pass);
       await idbSet(MCW_KEY, restored.mcw_base64);
       showBanner("Wallet restored.");
@@ -967,11 +1017,19 @@ async function boot() {
   $("btn-build-uri").addEventListener("click", () => {
     if (!session) return;
     try {
+      const assetId = resolvePaymentAssetId(
+        $("uri-asset-select").value,
+        $("uri-asset-custom").value
+      );
+      const amountAtomic = wholeUnitsToAtomic($("uri-amount").value, MSC_DECIMALS);
+      const rails = paymentRailsCsv(
+        [...document.querySelectorAll('input[name="uri-rail"]:checked')].map((el) => el.value)
+      );
       const res = wasm.buildPaymentUri({
         recipient: session.address,
-        asset_id: Number($("uri-asset").value) || 1,
-        amount_atomic: Number($("uri-amount").value) || 100000000,
-        rails: $("uri-rails").value,
+        asset_id: Number(assetId),
+        amount_atomic: Number(amountAtomic),
+        rails,
       });
       $("uri-output").textContent = res.uri;
       $("uri-output").classList.remove("hidden");

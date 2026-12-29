@@ -175,7 +175,13 @@ h2 { margin: 0.15rem 0 0.55rem; font-size: clamp(1.55rem, 3vw, 2.05rem); letter-
 .welcome-actions, .stack { display: grid; gap: 0.8rem; margin-top: 1.1rem; }
 .split { display: grid; grid-template-columns: 1fr 1fr; gap: 0.7rem; }
 label { display: grid; gap: 0.35rem; color: var(--muted); font-size: 0.9rem; }
-label.checkbox { display: flex; align-items: center; gap: 0.5rem; color: var(--ink); }
+label.checkbox {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 0.5rem;
+  color: var(--ink);
+}
 input, textarea, select {
   width: 100%;
   padding: 0.85rem 0.9rem;
@@ -184,6 +190,12 @@ input, textarea, select {
   background: transparent;
   color: inherit;
   font: inherit;
+}
+input[type="checkbox"] {
+  width: auto;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
 }
 
 .btn, .task-btn, .text-btn, .icon-btn { font: inherit; }
@@ -298,6 +310,19 @@ input, textarea, select {
   padding: 1.2rem 1.15rem 1.25rem;
   display: grid;
   gap: 0.65rem;
+  align-content: start;
+}
+.rail-set {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.4rem;
+}
+.rail-set legend {
+  color: var(--muted);
+  font-size: 0.9rem;
+  margin-bottom: 0.2rem;
 }
 .action-tile h3 { margin: 0; font-size: 1.05rem; }
 .action-tile p { margin: 0; color: var(--muted); }
@@ -437,7 +462,7 @@ input:focus, textarea:focus, select:focus, button:focus-visible, a:focus-visible
 
 @media (min-width: 860px) {
   .wallet-layout {
-    grid-template-columns: 168px minmax(0, 1fr);
+    grid-template-columns: 220px minmax(0, 1fr);
     align-items: start;
   }
   .task-nav {
@@ -448,7 +473,7 @@ input:focus, textarea:focus, select:focus, button:focus-visible, a:focus-visible
     position: sticky;
     top: 1rem;
   }
-  .task-btn { justify-content: flex-start; }
+  .task-btn { justify-content: flex-start; white-space: nowrap; }
   .wallet-card, .check-card, .settings-card { min-height: 0; }
   .action-tiles { grid-template-columns: 1fr 1fr; }
   .nav-label-short { display: none; }
