@@ -75,7 +75,7 @@ impl CliArgs {
                 return Err("unknown flag".into());
             }
             if values.contains_key(raw) || seen_switches.contains(raw) {
-                return Err("duplicate flag".into());
+                return Err(format!("duplicate flag {raw}"));
             }
             if switches.contains(&raw.as_str()) {
                 seen_switches.insert(raw.clone());
@@ -85,9 +85,9 @@ impl CliArgs {
             i += 1;
             let value = args
                 .get(i)
-                .ok_or_else(|| "missing value for flag".to_string())?;
+                .ok_or_else(|| format!("missing value for {raw}"))?;
             if value.starts_with("--") {
-                return Err("missing value for flag".into());
+                return Err(format!("missing value for {raw}"));
             }
             values.insert(raw.clone(), value.clone());
             i += 1;
