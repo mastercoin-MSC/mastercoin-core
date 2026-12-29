@@ -20,6 +20,11 @@
 //! (format v2) are hash-chained (`SHA256(prev_chain || seq_be || body)`), so
 //! excising or reordering a middle frame is detected on the next open; the old
 //! unchained v1 format is refused, never silently accepted.
+//!
+//! An offline restore of an older WAL, while no signer holds the store, is not
+//! detected: the hash chain is unkeyed and has no external length or head anchor.
+//! Restoring a backup therefore looks like a legitimate older state and can
+//! resurrect spent leaves or nonces.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions, TryLockError};
@@ -519,7 +524,8 @@ fn parse_records_chained(bytes: &[u8]) -> Result<(Vec<Record>, [u8; 32]), WireEr
     if bytes.len() >= STORE_MAGIC_V1.len() && &bytes[..STORE_MAGIC_V1.len()] == STORE_MAGIC_V1 {
         return Err(err(
             "SingleUseStore: unsupported v1 (unchained) WAL format; refusing to load \
-             it (fail closed) — explicit recreation as v2 is required",
+             it (fail closed). There is no v1-to-v2 migration. Recreating the registry \
+             empty resurrects every burn",
         ));
     }
     if bytes.len() < STORE_MAGIC.len() || &bytes[..STORE_MAGIC.len()] != STORE_MAGIC {

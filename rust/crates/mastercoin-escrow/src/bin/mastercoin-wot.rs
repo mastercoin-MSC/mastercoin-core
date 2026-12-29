@@ -1028,7 +1028,8 @@ fn load_optional_sk_or_pubkey(
 
 /// Open the WOTS+ leaf registry for `kp`: explicit registry flag, else the canonical
 /// `wots-leaf-registry-<pq_root>.wal` in the seed file's directory (derived from the
-/// root, never the seed filename, so a copied seed cannot bypass a spent leaf).
+/// root, never the seed filename, so a copied seed in that same directory cannot
+/// bypass a spent leaf. A copy in another directory is a different registry path.
 /// Creation happens only with `--create-pq-registry`; a missing registry otherwise
 /// refuses instead of being silently recreated empty (#482 SR-2).
 fn open_pq_leaf_store(

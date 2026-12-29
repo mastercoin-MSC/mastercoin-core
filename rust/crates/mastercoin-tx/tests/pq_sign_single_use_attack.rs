@@ -35,6 +35,7 @@ fn pq_root_of(seed: &PathBuf) -> String {
         seed.to_str().unwrap(),
         "--height",
         "2",
+        "--create-leaf-registry",
     ]);
     assert!(ok, "pq-keygen failed: {err}");
     let needle = "\"pq_root\":\"";
@@ -99,7 +100,7 @@ fn pq_sign_refuses_when_its_registry_has_gone_missing() {
     fs::write(&seed, [0x42u8; 32]).unwrap();
     let root = pq_root_of(&seed);
     let registry = dir.join(format!("wots-leaf-registry-{root}.wal"));
-    assert!(registry.exists(), "keygen must create canonical registry");
+    assert!(registry.exists(), "explicit --create-leaf-registry must create the canonical registry");
     let a = "aa".repeat(32);
     assert!(sign(&seed, "0", &a).0);
     fs::remove_file(&registry).unwrap();
@@ -184,5 +185,40 @@ fn pq_sign_refuses_after_restart_and_symlink_or_file_replacement() {
         let _ = fs::remove_file(&registry);
         fs::rename(&real, &registry).unwrap();
     }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pq_keygen_without_create_flag_does_not_recreate_a_missing_registry() {
+    let dir = temp_dir("keygen-recreate");
+    let seed = dir.join("pq.seed");
+    fs::write(&seed, [0x42u8; 32]).unwrap();
+    let root = pq_root_of(&seed);
+    let registry = dir.join(format!("wots-leaf-registry-{root}.wal"));
+    let a = "aa".repeat(32);
+    assert!(sign(&seed, "0", &a).0, "first pq-sign must succeed");
+    fs::remove_file(&registry).unwrap();
+    let (ok, out, err) = run(&[
+        "pq-keygen",
+        "--seed-file",
+        seed.to_str().unwrap(),
+        "--height",
+        "2",
+    ]);
+    assert!(
+        ok,
+        "pq-keygen without --create-leaf-registry must still print the root: {err}"
+    );
+    assert!(out.contains(&root), "stdout: {out}");
+    assert!(
+        !registry.exists(),
+        "pq-keygen must not recreate a missing leaf registry"
+    );
+    let (signed, sign_err) = sign(&seed, "0", &"bb".repeat(32));
+    assert!(
+        !signed,
+        "pq-sign must still refuse after keygen, stderr: {sign_err}"
+    );
+    assert!(sign_err.contains("missing"), "stderr: {sign_err}");
     let _ = fs::remove_dir_all(&dir);
 }
