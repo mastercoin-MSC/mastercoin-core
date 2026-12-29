@@ -261,8 +261,8 @@ pub struct PlanRequest<'a> {
     pub trustless_only: bool,
 }
 
-/// Evidence a caller obtained from a real settlement or same-rail transfer.
-/// The tracker never invents this.
+/// Evidence a caller obtained from a real settlement, same-rail transfer, or
+/// confirmed on-chain fill. The tracker never invents this.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LegEvidence {
     /// Convert leg: settlement must be [`SettlementState::Finalized`].
@@ -272,6 +272,14 @@ pub enum LegEvidence {
     },
     /// Same-rail move: caller-observed delivery to the bound destination.
     SameRailTransfer {
+        txid: [u8; 32],
+        delivered_amount: u128,
+        destination: RailAddress,
+        confirmations: u32,
+    },
+    /// Confirmed L1 fill or delivery. `txid` and `confirmations` come from the
+    /// node; `delivered_amount` is the actual amount received by this leg.
+    OnChainFill {
         txid: [u8; 32],
         delivered_amount: u128,
         destination: RailAddress,
@@ -1205,6 +1213,18 @@ fn hash_evidence(plan_hash: [u8; 32], leg_index: u32, evidence: &LegEvidence) ->
             encode_str(&mut pre, &destination.value);
             pre.extend_from_slice(&confirmations.to_be_bytes());
         }
+        LegEvidence::OnChainFill {
+            txid,
+            delivered_amount,
+            destination,
+            confirmations,
+        } => {
+            pre.push(3);
+            pre.extend_from_slice(txid);
+            pre.extend_from_slice(&delivered_amount.to_be_bytes());
+            encode_str(&mut pre, &destination.value);
+            pre.extend_from_slice(&confirmations.to_be_bytes());
+        }
     }
     sha256(&pre)
 }
@@ -1250,16 +1270,51 @@ fn verify_evidence(
             destination,
             *confirmations,
         ),
+        (
+            LegAction::Convert { .. },
+            LegEvidence::OnChainFill {
+                txid,
+                delivered_amount,
+                destination,
+                confirmations,
+            },
+        ) => verify_onchain_fill(
+            plan,
+            txid,
+            *delivered_amount,
+            destination,
+            *confirmations,
+            None,
+        ),
+        (
+            LegAction::Move {
+                expected_received, ..
+            },
+            LegEvidence::OnChainFill {
+                txid,
+                delivered_amount,
+                destination,
+                confirmations,
+            },
+        ) => verify_onchain_fill(
+            plan,
+            txid,
+            *delivered_amount,
+            destination,
+            *confirmations,
+            Some(*expected_received),
+        ),
         (LegAction::NeedsExternalSignature { intended }, ev) => {
             let mut shadow = leg.clone();
             shadow.action = (**intended).clone();
             verify_evidence(plan, &shadow, ev)
         }
         (LegAction::Convert { .. }, _) => Err(RouterError::PolicyRejected {
-            reason: "convert leg requires finalized settlement evidence".to_string(),
+            reason: "convert leg requires finalized settlement or on-chain fill evidence"
+                .to_string(),
         }),
         (LegAction::Move { .. }, _) => Err(RouterError::PolicyRejected {
-            reason: "move leg requires same-rail transfer evidence".to_string(),
+            reason: "move leg requires same-rail transfer or on-chain fill evidence".to_string(),
         }),
         _ => Err(RouterError::PolicyRejected {
             reason: "leg does not accept settlement evidence".to_string(),
@@ -1334,6 +1389,43 @@ fn verify_move(
             expected: expected_received,
             provided: delivered_amount,
         });
+    }
+    Ok(())
+}
+
+fn verify_onchain_fill(
+    plan: &ConsolidationPlan,
+    txid: &[u8; 32],
+    delivered_amount: u128,
+    destination: &RailAddress,
+    confirmations: u32,
+    exact_received: Option<u128>,
+) -> Result<(), RouterError> {
+    if txid == &[0u8; 32] {
+        return Err(RouterError::ProofMismatch);
+    }
+    if confirmations == 0 {
+        return Err(RouterError::PolicyRejected {
+            reason: "on-chain fill is unconfirmed".to_string(),
+        });
+    }
+    if destination != &plan.target.destination {
+        return Err(RouterError::PolicyRejected {
+            reason: "on-chain fill destination mismatch".to_string(),
+        });
+    }
+    if delivered_amount == 0 || delivered_amount < plan.limits.min_received {
+        return Err(RouterError::BoundsViolation {
+            reason: "delivered amount below min_received".to_string(),
+        });
+    }
+    if let Some(expected) = exact_received {
+        if delivered_amount != expected {
+            return Err(RouterError::OutputMismatch {
+                expected,
+                provided: delivered_amount,
+            });
+        }
     }
     Ok(())
 }
@@ -1788,5 +1880,74 @@ mod tests {
         let planned = plan(&[ok], &quotes, &susd_target()).unwrap();
         assert_eq!(planned.target.property_id, Some(9001));
         assert_eq!(planned.legs[0].property_id, Some(MSC_PROPERTY_ID));
+    }
+
+    #[test]
+    fn convert_accepts_confirmed_onchain_fill_and_rejects_invented_txid() {
+        let holdings = vec![holding("wallet-btc", Rail::BitcoinL1, "BTC", 100_000, None)];
+        let quotes = vec![quote_for(
+            Rail::BitcoinL1,
+            "BTC",
+            100_000,
+            40_000,
+            7,
+            "wallet-btc",
+        )];
+        let planned = plan(&holdings, &quotes, &susd_target()).unwrap();
+        let mut exec = PlanExecution::start(&planned).unwrap();
+
+        let zero = LegEvidence::OnChainFill {
+            txid: [0u8; 32],
+            delivered_amount: 40_000,
+            destination: planned.target.destination.clone(),
+            confirmations: 1,
+        };
+        assert!(exec.record_evidence(&planned, 0, &zero, 1_010).is_err());
+
+        let unconfirmed = LegEvidence::OnChainFill {
+            txid: [0x11; 32],
+            delivered_amount: 40_000,
+            destination: planned.target.destination.clone(),
+            confirmations: 0,
+        };
+        assert!(exec
+            .record_evidence(&planned, 0, &unconfirmed, 1_010)
+            .is_err());
+
+        let below_min = LegEvidence::OnChainFill {
+            txid: [0x11; 32],
+            delivered_amount: 0,
+            destination: planned.target.destination.clone(),
+            confirmations: 1,
+        };
+        assert!(exec
+            .record_evidence(&planned, 0, &below_min, 1_010)
+            .is_err());
+
+        let fill = LegEvidence::OnChainFill {
+            txid: [0x11; 32],
+            delivered_amount: 39_500,
+            destination: planned.target.destination.clone(),
+            confirmations: 1,
+        };
+        exec.record_evidence(&planned, 0, &fill, 1_011).unwrap();
+        exec.record_evidence(&planned, 0, &fill, 1_012).unwrap();
+        assert!(matches!(exec.states()[0], LegExecState::Done { .. }));
+    }
+
+    #[test]
+    fn tampered_leg_amount_fails_plan_hash_check() {
+        let holdings = vec![holding("wallet-btc", Rail::BitcoinL1, "BTC", 100_000, None)];
+        let quotes = vec![quote_for(
+            Rail::BitcoinL1,
+            "BTC",
+            100_000,
+            40_000,
+            7,
+            "wallet-btc",
+        )];
+        let mut planned = plan(&holdings, &quotes, &susd_target()).unwrap();
+        planned.legs[0].amount = planned.legs[0].amount.saturating_add(1);
+        assert!(PlanExecution::start(&planned).is_err());
     }
 }
