@@ -10,7 +10,7 @@ cargo build --release --locked --target wasm32-unknown-unknown -p mastercoin-was
 
 rm -rf "$DIST"
 mkdir -p "$DIST"
-cp "$WEB/index.html" "$WEB/styles.css" "$WEB/app.js" "$WEB/manifest.webmanifest" "$WEB/sw.js" "$WEB/_headers" "$DIST/"
+cp "$WEB/index.html" "$WEB/styles.css" "$WEB/app.js" "$WEB/manifest.webmanifest" "$WEB/sw.js" "$WEB/_headers" "$WEB/favicon.svg" "$DIST/"
 cp "$ROOT/rust/target/wasm32-unknown-unknown/release/mastercoin_wasm.wasm" "$DIST/mastercoin_wasm.wasm"
 : > "$DIST/.nojekyll"
 
@@ -31,6 +31,7 @@ dist = pathlib.Path(sys.argv[1])
 wasm_bytes = (dist / "mastercoin_wasm.wasm").read_bytes()
 styles_bytes = (dist / "styles.css").read_bytes()
 app_bytes = (dist / "app.js").read_bytes()
+favicon_bytes = (dist / "favicon.svg").read_bytes()
 
 wasm_sha256 = hashlib.sha256(wasm_bytes).hexdigest()
 styles_sri = "sha384-" + base64.b64encode(hashlib.sha384(styles_bytes).digest()).decode("ascii")
@@ -54,7 +55,7 @@ html = html.replace(
 )
 html_path.write_text(html, encoding="utf-8")
 
-build_fp = hashlib.sha256(wasm_bytes + styles_bytes + app_bytes + html.encode("utf-8")).hexdigest()[:12]
+build_fp = hashlib.sha256(wasm_bytes + styles_bytes + app_bytes + html.encode("utf-8") + favicon_bytes).hexdigest()[:12]
 sw_path = dist / "sw.js"
 sw = sw_path.read_text(encoding="utf-8")
 # Match whatever CACHE name the source sw.js declares (v3 today) so a
@@ -73,9 +74,9 @@ PY
 (
   cd "$DIST"
   if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum mastercoin_wasm.wasm app.js index.html styles.css sw.js manifest.webmanifest > SHA256SUMS.txt
+    sha256sum mastercoin_wasm.wasm app.js index.html styles.css sw.js manifest.webmanifest favicon.svg > SHA256SUMS.txt
   else
-    shasum -a 256 mastercoin_wasm.wasm app.js index.html styles.css sw.js manifest.webmanifest > SHA256SUMS.txt
+    shasum -a 256 mastercoin_wasm.wasm app.js index.html styles.css sw.js manifest.webmanifest favicon.svg > SHA256SUMS.txt
   fi
 )
 
