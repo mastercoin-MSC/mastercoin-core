@@ -32,7 +32,7 @@ use mastercoin_tx::{
 };
 use mastercoin_wire::dust::{omni_dust_threshold, DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB};
 use mastercoin_wire::hash::{hash160, sha256};
-use mastercoin_wire::script::p2sh_p2wpkh_script_sig;
+use mastercoin_wire::script::{extract_tx_omni_class_c_payload, p2sh_p2wpkh_script_sig};
 use mastercoin_wire::tx::MAX_MONEY_SATS;
 use mastercoin_wire::{hex, Address, AddressKind, Network, OmniPayload, OutPoint, Transaction};
 
@@ -1570,6 +1570,16 @@ impl GaslessRelay {
         fee_quote: Result<Option<FeeQuote>, String>,
         now_unix: u64,
     ) -> Result<PrepareResponse, PrepareError> {
+        // FEATURE_SEND_TO_MANY (19) / MSC_SEND_TO_MANY_BLOCK is NEVER_ACTIVATED_BLOCK on
+        // mainnet. Sponsoring a Type 7 payload there would spend sponsor BTC on a
+        // Bitcoin-valid transaction that Omni consensus rejects, moving no tokens.
+        if self.network == Network::Mainnet {
+            return Err(PrepareError::Rejected(
+                "Send-to-Many (Type 7) is not activated on Mainnet (MSC_SEND_TO_MANY_BLOCK = NEVER_ACTIVATED_BLOCK); refuse gasless batch sponsorship so sponsor BTC is never spent on an invalid Omni payload"
+                    .to_string(),
+            ));
+        }
+
         let intent_id = req.intent_id();
         {
             let mut guard = self.lock_inner().map_err(PrepareError::Rejected)?;
@@ -2059,6 +2069,28 @@ impl GaslessRelay {
         if let Err(e) = verify_unchanged_skeleton(&lease.draft_tx, &tx) {
             self.release_failed_finalize(&lease.lease_id, lease.sponsor_utxo, now_unix, false);
             return Err(e);
+        }
+
+        // Defense in depth: never co-sign or broadcast a Mainnet Type 7 payload even if a
+        // lease was somehow issued (prepare_batch already refuses Mainnet Type 7).
+        if self.network == Network::Mainnet {
+            if let Some((_, payload)) = extract_tx_omni_class_c_payload(&tx) {
+                if matches!(
+                    OmniPayload::decode(&payload),
+                    Ok(OmniPayload::SendToMany { .. })
+                ) {
+                    self.release_failed_finalize(
+                        &lease.lease_id,
+                        lease.sponsor_utxo,
+                        now_unix,
+                        false,
+                    );
+                    return Err(
+                        "Send-to-Many (Type 7) is not activated on Mainnet (MSC_SEND_TO_MANY_BLOCK = NEVER_ACTIVATED_BLOCK); refuse to co-sign or broadcast"
+                            .to_string(),
+                    );
+                }
+            }
         }
 
         if hygiene_policy == QuantumHygienePolicy::StrictAtRest && input_ratchet_step.is_none() {

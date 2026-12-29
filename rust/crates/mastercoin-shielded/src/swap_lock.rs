@@ -45,7 +45,10 @@ use crate::shielded_m2::{
     verify_transfer_m2, BlindedOutputM2, BlindedOutputSpecM2, DecoyInputM2, DecoyInputWitnessM2,
     ShieldedTransferM2, WIRE_VERSION_M2,
 };
-use crate::shielded_v2::{triptych_depth, InputProofV2, ShieldedExitV2};
+use crate::shielded_v2::{
+    check_public_exit_amount_caps, check_transfer_cardinality, triptych_depth, InputProofV2,
+    ShieldedExitV2,
+};
 use crate::surjection::{blind_asset_tag, prove_asset_surjection, verify_asset_surjection};
 use crate::triptych::{compute_triptych_nullifier, prove_triptych, verify_triptych};
 use crate::zeroize::{ct_eq_bytes, SecretBytes, SecretScalar};
@@ -224,9 +227,8 @@ pub fn verify_transfer_m2_zk_core(
     if &tx.pool_id != expected_pool_id {
         return Err("pool_id mismatch".to_string());
     }
-    if tx.inputs.is_empty() || (tx.outputs.is_empty() && tx.exits.is_empty()) {
-        return Err("empty inputs or outputs/exits".to_string());
-    }
+    check_transfer_cardinality(tx.inputs.len(), tx.outputs.len(), tx.exits.len())?;
+    check_public_exit_amount_caps(&tx.exits, allowed_asset_ids, true)?;
 
     for (i, inp) in tx.inputs.iter().enumerate() {
         if inp.ring_indices.is_empty() {
@@ -307,13 +309,7 @@ pub fn verify_transfer_m2_zk_core(
         sum_out = point_add(sum_out, c_out);
     }
 
-    for (idx, ex) in tx.exits.iter().enumerate() {
-        if ex.amount == 0
-            || ex.exit_address.is_empty()
-            || !allowed_asset_ids.contains(&ex.asset_id)
-        {
-            return Err(format!("invalid exit {}", idx));
-        }
+    for ex in &tx.exits {
         let h_asset = asset_generator(ex.asset_id);
         sum_out = point_add(sum_out, scalar_mul(Scalar::from_u64(ex.amount), h_asset));
     }
