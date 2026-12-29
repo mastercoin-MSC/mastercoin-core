@@ -632,36 +632,19 @@ fn io_err(context: &str, e: std::io::Error) -> WireError {
     err(format!("SingleUseStore {}: {}", context, e))
 }
 
-fn bound_issuer(records: &[Record]) -> Option<[u8; 33]> {
-    match records.first() {
-        Some(Record::BindIssuer(pk)) => Some(*pk),
-        _ => None,
-    }
-}
-
 // ---------------------------------------------------------------------------
-// Store-file identity: pinned (dev, ino), no-follow opens, parent-dir sync
+// O_NOFOLLOW: architecture-correct Linux/Android constants (no libc)
 // ---------------------------------------------------------------------------
+//
+// Linux `O_NOFOLLOW` is **not** a single numeric value:
+//   * asm-generic / x86 / x86_64 / riscv / s390 / mips / sparc / loongarch:
+//     `0o400_000` (`0x20000`)
+//   * aarch64 / arm / powerpc / powerpc64:
+//     `0o100_000` (`0x8000`); on those arches `0o400_000` is `O_LARGEFILE`
+//     (a silent no-op on 64-bit), which would disable symlink refusal.
+// The workspace is `std`-only, so the flag is selected by `target_arch`
+// rather than `libc::O_NOFOLLOW`.
 
-/// Pinned filesystem identity of the store file: `(st_dev, st_ino)` on Unix,
-/// `(volume_serial_number, file_index)` on Windows.
-type DevIno = (u64, u64);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileId {
-    dev_ino: DevIno,
-    nlink: u64,
-    is_file: bool,
-}
-
-// O_NOFOLLOW is not one numeric value. Compatible with PR #997:
-//   * Linux/Android aarch64 / arm / powerpc / powerpc64: 0o100_000
-//     (0o400_000 is O_LARGEFILE on those arches — a silent no-op on 64-bit —
-//     and O_DIRECT on powerpc, which breaks unaligned WAL writes with EINVAL)
-//   * other Linux/Android (asm-generic, x86, x86_64, riscv, s390, mips,
-//     sparc, loongarch): 0o400_000
-//   * macOS / iOS / FreeBSD / NetBSD / OpenBSD / DragonFly: 0x0100
-// Unknown Unix has no portable value without libc: open fails closed.
 #[cfg(all(
     any(target_os = "linux", target_os = "android"),
     any(
@@ -672,6 +655,7 @@ struct FileId {
     )
 ))]
 pub(crate) const O_NOFOLLOW_FLAG: i32 = 0o100_000;
+
 #[cfg(all(
     any(target_os = "linux", target_os = "android"),
     not(any(
@@ -682,6 +666,7 @@ pub(crate) const O_NOFOLLOW_FLAG: i32 = 0o100_000;
     ))
 ))]
 pub(crate) const O_NOFOLLOW_FLAG: i32 = 0o400_000;
+
 #[cfg(any(
     target_os = "macos",
     target_os = "ios",
@@ -691,6 +676,7 @@ pub(crate) const O_NOFOLLOW_FLAG: i32 = 0o400_000;
     target_os = "dragonfly"
 ))]
 pub(crate) const O_NOFOLLOW_FLAG: i32 = 0x0100;
+
 #[cfg(all(
     unix,
     not(any(
@@ -704,16 +690,9 @@ pub(crate) const O_NOFOLLOW_FLAG: i32 = 0x0100;
         target_os = "dragonfly"
     ))
 ))]
+// Unknown Unix: no portable O_NOFOLLOW value without libc. Callers still
+// refuse a followed symlink via `symlink_metadata` before open.
 pub(crate) const O_NOFOLLOW_FLAG: i32 = 0;
-
-#[cfg(windows)]
-const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-#[cfg(windows)]
-const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-#[cfg(windows)]
-const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
-#[cfg(windows)]
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
 /// `OpenOptions` that never follows a final-component symlink: `O_NOFOLLOW`
 /// on Unix, `FILE_FLAG_OPEN_REPARSE_POINT` (plus an explicit reparse-point
@@ -738,6 +717,49 @@ fn open_options_no_follow() -> Result<OpenOptions, WireError> {
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     Ok(opts)
+}
+
+/// Refuse a store path whose final component is a symlink. Combined with
+/// `O_NOFOLLOW` this closes the `lstat` → `open` TOCTOU on Unix.
+fn refuse_symlink_store_path(path: &Path) -> Result<(), WireError> {
+    #[cfg(unix)]
+    {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(err(format!(
+                    "SingleUseStore: {} is a symlink; refusing to follow it",
+                    path.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_err("lstat store path", e)),
+        }
+    }
+    let _ = path;
+    Ok(())
+}
+
+fn bound_issuer(records: &[Record]) -> Option<[u8; 33]> {
+    match records.first() {
+        Some(Record::BindIssuer(pk)) => Some(*pk),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Store-file identity: pinned (dev, ino), no-follow opens, parent-dir sync
+// ---------------------------------------------------------------------------
+
+/// Pinned filesystem identity of the store file: `(st_dev, st_ino)` on Unix,
+/// `(volume_serial_number, file_index)` on Windows.
+type DevIno = (u64, u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileId {
+    dev_ino: DevIno,
+    nlink: u64,
+    is_file: bool,
 }
 
 /// Refuse Windows device names (`NUL`, `CON`, `COM1`, ...): opening one as
@@ -1188,6 +1210,7 @@ impl SingleUseStore {
             bytes.extend_from_slice(&frame);
             chain = new_chain;
         }
+        refuse_symlink_store_path(path)?;
         let mut opts = open_options_no_follow()?;
         opts.read(true).write(true).create_new(true);
         #[cfg(unix)]
@@ -1237,6 +1260,7 @@ impl SingleUseStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, WireError> {
         let path = path.as_ref();
         refuse_windows_device_path(path)?;
+        refuse_symlink_store_path(path)?;
         match std::fs::symlink_metadata(path) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 return Err(err(format!(
@@ -1289,9 +1313,18 @@ impl SingleUseStore {
             }),
             file: Mutex::new(f),
         };
+        // The fd is already OS-locked above. Do not call `lock_pinned_file`
+        // here: Windows `LockFileEx` refuses a second exclusive lock on the
+        // same handle, which made a later `open` fail closed as "locked by
+        // another process" even after the creating process had exited.
         let records = {
-            let mut locked = store.lock_pinned_file()?;
-            let (records, _bytes, _chain) = store.read_and_verify_locked(locked.file_mut())?;
+            let mut guard = store
+                .file
+                .lock()
+                .map_err(|_| err("SingleUseStore: file mutex poisoned"))?;
+            let read = store.read_and_verify_locked(&mut guard);
+            let _ = guard.unlock();
+            let (records, _bytes, _chain) = read?;
             records
         };
         Ok(Self {
@@ -1338,8 +1371,11 @@ impl SingleUseStore {
     /// never re-opened here: re-opening would drop the original inode and
     /// let Unix reuse `(st_dev, st_ino)` after unlink+recreate. After the
     /// OS lock is taken, the path must still name this fd's inode.
+    /// `#997` `refuse_symlink_store_path` still runs so a retargeted alias
+    /// cannot be followed even though the original fd stays open.
     fn lock_pinned_file(&self) -> Result<StoreLock<'_>, WireError> {
         refuse_windows_device_path(&self.path)?;
+        refuse_symlink_store_path(&self.path)?;
         match std::fs::symlink_metadata(&self.path) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 return Err(err(format!(
@@ -1745,10 +1781,18 @@ mod audit_tests {
         }
         #[cfg(unix)]
         {
-            assert_ne!(
-                O_NOFOLLOW_FLAG, 0,
-                "known Unix targets must not silently drop O_NOFOLLOW"
-            );
+            // Known Unix targets we ship must not silently drop the flag.
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd",
+                target_os = "dragonfly"
+            ))]
+            assert_ne!(O_NOFOLLOW_FLAG, 0);
         }
     }
 
@@ -1968,5 +2012,91 @@ mod audit_tests {
             created.is_err(),
             "create must fail closed when the parent directory cannot be synced"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_and_claim_refuse_symlink_store_path() {
+        let dir = std::env::temp_dir();
+        let stamp = format!(
+            "{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let real = dir.join(format!("mc_single_use_real_{stamp}.wal"));
+        let link = dir.join(format!("mc_single_use_link_{stamp}.wal"));
+        let _ = std::fs::remove_file(&real);
+        let _ = std::fs::remove_file(&link);
+
+        let store = SingleUseStore::create(&real).expect("create real store");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+
+        assert!(
+            SingleUseStore::open(&link).is_err(),
+            "open must refuse a symlink path"
+        );
+
+        // Retarget the live handle's path onto a symlink after create: the next
+        // claim must refuse rather than follow, even though the pinned fd stays open.
+        std::fs::rename(&real, dir.join(format!("mc_single_use_moved_{stamp}.wal"))).unwrap();
+        std::os::unix::fs::symlink(dir.join(format!("mc_single_use_moved_{stamp}.wal")), &real)
+            .unwrap();
+        let mut pt = [0u8; 33];
+        pt[0] = 0x02;
+        pt[32] = 0x43;
+        let nonce = NoncePoint33::from_array(pt).unwrap();
+        assert!(
+            store.claim_burn_once(nonce).is_err(),
+            "claim must refuse a store path that became a symlink"
+        );
+
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_file(&real);
+        let _ = std::fs::remove_file(dir.join(format!("mc_single_use_moved_{stamp}.wal")));
+    }
+
+    #[test]
+    fn open_after_create_does_not_relock_the_same_handle() {
+        // Windows LockFileEx refuses a second exclusive lock on one handle.
+        // `open` must verify under the lock it already took, then a later
+        // process (or this one, after drop) must be able to open and lock.
+        let path = audit_temp_path("relock");
+        let store = SingleUseStore::create(&path).expect("create");
+        let mut pt = [0u8; 33];
+        pt[0] = 0x02;
+        pt[32] = 0x51;
+        let nonce = NoncePoint33::from_array(pt).unwrap();
+        store.claim_burn_once(nonce).expect("burn");
+        drop(store);
+        let reopened = SingleUseStore::open(&path).expect("open after create must lock once");
+        assert!(reopened.claim_burn_once(nonce).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_retained_fd_allows_replacement_and_refuses_the_live_handle() {
+        // Rust opens with FILE_SHARE_DELETE, so a retained fd must not pin
+        // the directory entry. After the path is replaced, the live handle
+        // must fail closed instead of signing against the new file.
+        let path = audit_temp_path("win-replace");
+        let store = SingleUseStore::create(&path).expect("create");
+        let snapshot = std::fs::read(&path).expect("snapshot");
+        let moved = audit_temp_path("win-replace-moved");
+        std::fs::rename(&path, &moved).expect("rename open store");
+        std::fs::write(&path, &snapshot).expect("replacement");
+        let mut pt = [0u8; 33];
+        pt[0] = 0x02;
+        pt[32] = 0x52;
+        let nonce = NoncePoint33::from_array(pt).unwrap();
+        assert!(
+            store.claim_burn_once(nonce).is_err(),
+            "live handle must refuse a replaced store path"
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&moved);
     }
 }
