@@ -50,6 +50,8 @@ pub const NO_SPONSOR_COMMITMENT: [u8; 32] = [0u8; 32];
 /// 1 sat/vB is ~179 sats; the floor sits just under that so a real
 /// anchor subsidy always clears it and dust never does.
 pub const MIN_REAL_SUBSIDY_SATS: u64 = 150;
+pub const MAX_FUNDER_INPUTS: usize = 16;
+#[derive(Clone,Debug,PartialEq,Eq)] pub struct FunderEvidence { pub prevout: [u8;36], pub pubkey: [u8;33], pub fee_contribution_sats: u64 }
 
 fn sha256_parts(parts: &[&[u8]]) -> [u8; 32] {
     let mut buf = Vec::new();
@@ -68,6 +70,7 @@ pub enum Mode2Error {
     /// FP-3: stripped sponsor fee is below `MIN_REAL_SUBSIDY_SATS`
     /// (or the arithmetic does not close).
     BelowSubsidyFloor { stripped_sats: u64 },
+    SponsorFeeMismatch { stripped_sats: u64, claimed_sats: u64 },
     /// Funding signature does not verify for the funding key over
     /// the prevout-bound message (wrong key or wrong prevout).
     BadFundingSignature,
@@ -116,37 +119,27 @@ pub struct SponsorAttributionV1 {
     pub dedication_hash: [u8; 32],
     /// Stripped (FP-2) sponsor fee in sats.
     pub sponsor_fee_sats: u64,
+    pub network: u8,
+    pub epoch: u64,
 }
 
 /// Message the funding key signs: binds the prevout, the batch it
 /// pays for, and the fee — so a signature lifted from one sponsored
 /// batch (or one prevout) verifies nowhere else.
-pub fn funding_message(
-    funding_prevout: &[u8; 36],
-    transitions_root: &[u8; 32],
-    sponsor_fee_sats: u64,
-) -> Vec<u8> {
-    let mut out = Vec::with_capacity(FUNDING_SIG_DOMAIN.len() + 36 + 32 + 8);
-    out.extend_from_slice(FUNDING_SIG_DOMAIN);
-    out.extend_from_slice(funding_prevout);
-    out.extend_from_slice(transitions_root);
-    out.extend_from_slice(&sponsor_fee_sats.to_be_bytes());
-    out
+pub fn funding_message(funding_prevout: &[u8; 36], transitions_root: &[u8; 32], sponsor_fee_sats: u64, network: u8, epoch: u64, brand_pubkey: &[u8;33], dedication_hash: &[u8;32], funding_pubkey: &[u8;33]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(FUNDING_SIG_DOMAIN); out.push(network); out.extend_from_slice(&epoch.to_be_bytes());
+    out.extend_from_slice(funding_prevout); out.extend_from_slice(funding_pubkey); out.extend_from_slice(brand_pubkey); out.extend_from_slice(dedication_hash);
+    out.extend_from_slice(transitions_root); out.extend_from_slice(&sponsor_fee_sats.to_be_bytes()); out
 }
 
 /// Message the brand key signs: binds the brand to *this* funding
 /// signature and dedication hash, not merely to the batch.
-pub fn brand_message(
-    transitions_root: &[u8; 32],
-    funding_signature: &[u8; 64],
-    dedication_hash: &[u8; 32],
-) -> Vec<u8> {
-    let mut out = Vec::with_capacity(BRAND_SIG_DOMAIN.len() + 32 + 64 + 32);
-    out.extend_from_slice(BRAND_SIG_DOMAIN);
-    out.extend_from_slice(transitions_root);
-    out.extend_from_slice(funding_signature);
-    out.extend_from_slice(dedication_hash);
-    out
+pub fn brand_message(transitions_root: &[u8; 32], funding_signature: &[u8; 64], dedication_hash: &[u8; 32], network: u8, epoch: u64, brand_pubkey: &[u8;33], funding_pubkey: &[u8;33], funding_prevout: &[u8;36], sponsor_fee_sats: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(BRAND_SIG_DOMAIN); out.push(network); out.extend_from_slice(&epoch.to_be_bytes());
+    out.extend_from_slice(transitions_root); out.extend_from_slice(funding_signature); out.extend_from_slice(dedication_hash);
+    out.extend_from_slice(brand_pubkey); out.extend_from_slice(funding_pubkey); out.extend_from_slice(funding_prevout); out.extend_from_slice(&sponsor_fee_sats.to_be_bytes()); out
 }
 
 impl SponsorAttributionV1 {
@@ -160,7 +153,7 @@ impl SponsorAttributionV1 {
         out.extend_from_slice(&self.brand_pubkey);
         out.extend_from_slice(&self.brand_signature);
         out.extend_from_slice(&self.dedication_hash);
-        out.extend_from_slice(&self.sponsor_fee_sats.to_be_bytes());
+        out.extend_from_slice(&self.sponsor_fee_sats.to_be_bytes()); out.push(self.network); out.extend_from_slice(&self.epoch.to_be_bytes());
         out
     }
 }
@@ -180,6 +173,7 @@ pub fn sponsor_commitment(attribution: &SponsorAttributionV1) -> Result<[u8; 32]
 /// The two-branch payload commitment:
 /// `SHA256("MCL1PAY1" || transitions_root || sponsor_commitment)`.
 /// Pass `NO_SPONSOR_COMMITMENT` for the unsponsored branch.
+pub fn payload_commitment_for(network: u8, epoch: u64, transitions_root: &[u8; 32], sponsor_commitment: &[u8; 32]) -> [u8; 32] { let mut v = vec![network]; v.extend_from_slice(&epoch.to_be_bytes()); sha256_parts(&[PAYLOAD_COMMITMENT_DOMAIN, &v, transitions_root, sponsor_commitment]) }
 pub fn payload_commitment(transitions_root: &[u8; 32], sponsor_commitment: &[u8; 32]) -> [u8; 32] {
     sha256_parts(&[PAYLOAD_COMMITMENT_DOMAIN, transitions_root, sponsor_commitment])
 }
@@ -200,18 +194,11 @@ pub fn transitions_root(digests: &[[u8; 32]]) -> [u8; 32] {
 
 /// FP-1: funder inputs must be non-empty, duplicate-free, and
 /// disjoint from every holder prevout in the batch.
-pub fn check_exclusive_funder_inputs(
-    funder_prevouts: &[[u8; 36]],
-    holder_prevouts: &[[u8; 36]],
-) -> Result<(), Mode2Error> {
-    if funder_prevouts.is_empty() {
-        return Err(Mode2Error::FunderInputsNotExclusive);
-    }
-    for (i, f) in funder_prevouts.iter().enumerate() {
-        if holder_prevouts.contains(f) || funder_prevouts[..i].contains(f) {
-            return Err(Mode2Error::FunderInputsNotExclusive);
-        }
-    }
+pub fn check_exclusive_funder_inputs(funder_prevouts: &[[u8; 36]], holder_prevouts: &[[u8; 36]]) -> Result<(), Mode2Error> {
+    if funder_prevouts.is_empty() || funder_prevouts.len() > MAX_FUNDER_INPUTS || holder_prevouts.len() > 1024 { return Err(Mode2Error::FunderInputsNotExclusive); }
+    let holders: std::collections::BTreeSet<_> = holder_prevouts.iter().collect();
+    let mut seen = std::collections::BTreeSet::new();
+    for f in funder_prevouts { if holders.contains(f) || !seen.insert(f) { return Err(Mode2Error::FunderInputsNotExclusive); } }
     Ok(())
 }
 
@@ -239,44 +226,25 @@ pub fn stripped_sponsor_fee(
 /// attribution must claim exactly that stripped fee) → funding sig
 /// bound to `funding_prevout` → brand sig by the offline brand key.
 pub fn verify_sponsored_batch(
-    attribution: &SponsorAttributionV1,
-    transitions_root: &[u8; 32],
-    funder_prevouts: &[[u8; 36]],
-    holder_prevouts: &[[u8; 36]],
-    package_fee_sats: u64,
-    cpfp_child_fee_sats: u64,
-    verifier: &dyn AttributionKeyVerifier,
+    attribution: &SponsorAttributionV1, transitions_root: &[u8; 32], funder_prevouts: &[[u8; 36]], holder_prevouts: &[[u8; 36]],
+    package_fee_sats: u64, cpfp_child_fee_sats: u64, verifier: &dyn AttributionKeyVerifier,
+    network: u8, epoch: u64, funder_evidence: &[FunderEvidence],
 ) -> Result<[u8; 32], Mode2Error> {
-    // The attribution's funding prevout must be one of the actual
-    // funder inputs, or the "bound to the funding prevout" property
-    // is vacuous.
-    if !funder_prevouts.contains(&attribution.funding_prevout) {
-        return Err(Mode2Error::BadFundingSignature);
-    }
+    if attribution.network != network || attribution.epoch != epoch { return Err(Mode2Error::BadFundingSignature); }
+    if !(attribution.funding_pubkey[0] == 0x02 || attribution.funding_pubkey[0] == 0x03) || !(attribution.brand_pubkey[0] == 0x02 || attribution.brand_pubkey[0] == 0x03) { return Err(Mode2Error::MalformedAttribution); }
+    if !funder_prevouts.contains(&attribution.funding_prevout) { return Err(Mode2Error::BadFundingSignature); }
     check_exclusive_funder_inputs(funder_prevouts, holder_prevouts)?;
     let stripped = stripped_sponsor_fee(package_fee_sats, cpfp_child_fee_sats)?;
-    if attribution.sponsor_fee_sats != stripped {
-        // Claiming the unstripped package fee (someone else's CPFP
-        // bump) or any other number is an attribution forgery.
-        return Err(Mode2Error::BelowSubsidyFloor { stripped_sats: stripped });
-    }
-    let fmsg = funding_message(
-        &attribution.funding_prevout,
-        transitions_root,
-        attribution.sponsor_fee_sats,
-    );
-    if !verifier.verify(&attribution.funding_pubkey, &fmsg, &attribution.funding_signature) {
-        return Err(Mode2Error::BadFundingSignature);
-    }
-    let bmsg = brand_message(
-        transitions_root,
-        &attribution.funding_signature,
-        &attribution.dedication_hash,
-    );
-    if !verifier.verify(&attribution.brand_pubkey, &bmsg, &attribution.brand_signature) {
-        return Err(Mode2Error::BadBrandSignature);
-    }
-    Ok(payload_commitment(transitions_root, &sponsor_commitment(attribution)?))
+    if attribution.sponsor_fee_sats != stripped { return Err(Mode2Error::SponsorFeeMismatch { stripped_sats: stripped, claimed_sats: attribution.sponsor_fee_sats }); }
+    // Bind funding_pubkey to L1 prevout via caller-verified evidence; individual contribution must equal claimed fee (no dust piggyback).
+    let Some(ev) = funder_evidence.iter().find(|e| e.prevout == attribution.funding_prevout) else { return Err(Mode2Error::BadFundingSignature); };
+    if ev.pubkey != attribution.funding_pubkey || ev.fee_contribution_sats != attribution.sponsor_fee_sats || ev.fee_contribution_sats < MIN_REAL_SUBSIDY_SATS { return Err(Mode2Error::BadFundingSignature); }
+
+    let fmsg = funding_message(&attribution.funding_prevout, transitions_root, attribution.sponsor_fee_sats, network, epoch, &attribution.brand_pubkey, &attribution.dedication_hash, &attribution.funding_pubkey);
+    if !verifier.verify(&attribution.funding_pubkey, &fmsg, &attribution.funding_signature) { return Err(Mode2Error::BadFundingSignature); }
+    let bmsg = brand_message(transitions_root, &attribution.funding_signature, &attribution.dedication_hash, network, epoch, &attribution.brand_pubkey, &attribution.funding_pubkey, &attribution.funding_prevout, attribution.sponsor_fee_sats);
+    if !verifier.verify(&attribution.brand_pubkey, &bmsg, &attribution.brand_signature) { return Err(Mode2Error::BadFundingSignature); }
+    Ok(payload_commitment_for(network, epoch, transitions_root, &sponsor_commitment(attribution)?))
 }
 
 /// Verify the unsponsored branch carries the commitment the anchor
@@ -314,15 +282,16 @@ mod tests {
         }
     }
 
+    fn ev(fee: u64) -> Vec<FunderEvidence> { vec![FunderEvidence{ prevout: [0xF0;36], pubkey: [0x02;33], fee_contribution_sats: fee }] }
     fn attribution(root: &[u8; 32], fee: u64) -> SponsorAttributionV1 {
         let funding_prevout = [0xF0; 36];
         let funding_pubkey = [0x02; 33];
         let brand_pubkey = [0x03; 33];
         let dedication_hash = sha256(b"for the corridor");
-        let funding_signature = fake_sign(&funding_pubkey, &funding_message(&funding_prevout, root, fee));
+        let funding_signature = fake_sign(&funding_pubkey, &funding_message(&funding_prevout, root, fee, 2, 0, &brand_pubkey, &dedication_hash, &funding_pubkey));
         let brand_signature = fake_sign(
             &brand_pubkey,
-            &brand_message(root, &funding_signature, &dedication_hash),
+            &brand_message(root, &funding_signature, &dedication_hash, 2, 0, &brand_pubkey, &funding_pubkey, &funding_prevout, fee),
         );
         SponsorAttributionV1 {
             funding_prevout,
@@ -332,6 +301,7 @@ mod tests {
             brand_signature,
             dedication_hash,
             sponsor_fee_sats: fee,
+            network: 2, epoch: 0,
         }
     }
 
@@ -340,7 +310,7 @@ mod tests {
         let root = transitions_root(&[[1u8; 32], [2u8; 32]]);
         let attr = attribution(&root, 500);
         let sponsored = verify_sponsored_batch(
-            &attr, &root, &[[0xF0; 36]], &[[0xAA; 36]], 900, 400, &FakeVerifier,
+            &attr, &root, &[[0xF0; 36]], &[[0xAA; 36]], 900, 400, &FakeVerifier, 2, 0, &ev(500),
         )
         .expect("valid sponsored batch");
         // FP-2: package 900 - CPFP child 400 = 500 stripped, as claimed.
@@ -356,31 +326,31 @@ mod tests {
         let v = &FakeVerifier;
         // Wrong brand key.
         let mut bad = attribution(&root, 500);
-        bad.brand_pubkey = [0x09; 33];
+        bad.brand_pubkey = [0x02; 33]; bad.brand_pubkey[1]=0x09;
         assert_eq!(
-            verify_sponsored_batch(&bad, &root, &[[0xF0; 36]], &[], 500, 0, v),
-            Err(Mode2Error::BadBrandSignature)
+            verify_sponsored_batch(&bad, &root, &[[0xF0; 36]], &[], 500, 0, v, 2, 0, &ev(500)),
+            Err(Mode2Error::BadFundingSignature)
         );
         // Wrong prevout: attribution names a prevout that is not a funder input.
         let bad2 = attribution(&root, 500);
         assert_eq!(
-            verify_sponsored_batch(&bad2, &root, &[[0xE0; 36]], &[], 500, 0, v),
+            verify_sponsored_batch(&bad2, &root, &[[0xE0; 36]], &[], 500, 0, v, 2, 0, &ev(500)),
             Err(Mode2Error::BadFundingSignature)
         );
         // FP-1: funder set contains the holder's prevout.
         let good = attribution(&root, 500);
         assert_eq!(
-            verify_sponsored_batch(&good, &root, &[[0xF0; 36], [0xAA; 36]], &[[0xAA; 36]], 500, 0, v),
+            verify_sponsored_batch(&good, &root, &[[0xF0; 36], [0xAA; 36]], &[[0xAA; 36]], 500, 0, v, 2, 0, &ev(500)),
             Err(Mode2Error::FunderInputsNotExclusive)
         );
         // FP-2/FP-3: claiming the unstripped package fee, and dust subsidy.
         assert!(matches!(
-            verify_sponsored_batch(&good, &root, &[[0xF0; 36]], &[], 900, 850, v),
+            verify_sponsored_batch(&good, &root, &[[0xF0; 36]], &[], 900, 850, v, 2, 0, &ev(500)),
             Err(Mode2Error::BelowSubsidyFloor { .. })
         ));
         let dust = attribution(&root, 10);
         assert!(matches!(
-            verify_sponsored_batch(&dust, &root, &[[0xF0; 36]], &[], 10, 0, v),
+            verify_sponsored_batch(&dust, &root, &[[0xF0; 36]], &[], 10, 0, v, 2, 0, &ev(10)),
             Err(Mode2Error::BelowSubsidyFloor { stripped_sats: 10 })
         ));
     }

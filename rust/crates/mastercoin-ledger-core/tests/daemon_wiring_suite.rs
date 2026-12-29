@@ -296,6 +296,7 @@ fn observed(daemon: &LedgerDaemon<DaemonVecWalSink>, txid: [u8; 32]) -> Observed
         epoch: daemon.current_epoch(),
         state_commitment: daemon.state_commitment().unwrap(),
         payload_commitment: [0xC0; 32],
+        merged_root: mastercoin_ledger_core::merged_anchor_root(&daemon.state_commitment().unwrap(), &[0xC0; 32]),
         block_height: None,
         tx_index: None,
     }

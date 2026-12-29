@@ -140,7 +140,7 @@ int32_t mcl_state_commitment(uint8_t *out_32);
 int32_t mcl_ledger_active(int64_t height);
 
 /* Pinned epoch-anchor carrier size, vbytes (merged-root form,
- * 179). The anchor tx builder must assert equality pre-broadcast. */
+ * 178). The anchor tx builder must assert equality pre-broadcast. */
 uint64_t mcl_anchor_carrier_vbytes(void);
 
 #ifdef __cplusplus

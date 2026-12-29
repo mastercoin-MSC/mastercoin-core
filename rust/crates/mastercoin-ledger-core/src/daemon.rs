@@ -114,6 +114,7 @@ impl LedgerActivation {
 
     /// Test/operator override; production callers use `for_network`.
     pub fn with_height(network: LedgerNetwork, activation_block: i32) -> Self {
+        let activation_block = if network == LedgerNetwork::Mainnet { NEVER_ACTIVATED_BLOCK } else { activation_block };
         LedgerActivation { network, activation_block }
     }
 
@@ -155,30 +156,37 @@ pub struct WalRecovery {
 /// commit boundary. An unknown tag is NOT a torn tail — it means a
 /// different writer produced the file — and fails closed (I10).
 pub fn recover_wal_bytes(bytes: &[u8]) -> Result<WalRecovery, LedgerError> {
+    fn record_total(b: &[u8], off: usize) -> Option<usize> {
+        if b.len().saturating_sub(off) < 4 { return None; }
+        let len = u32::from_be_bytes([b[off], b[off+1], b[off+2], b[off+3]]) as usize;
+        if len == 0 { return None; }
+        4usize.checked_add(len).and_then(|n| n.checked_add(4))
+    }
+    fn has_nonzero_after(b: &[u8], off: usize, total: Option<usize>) -> bool {
+        match total { Some(tot) if off+tot < b.len() => b[off+tot..].iter().any(|&x| x != 0), _ => false }
+    }
     let mut offset = 0usize;
     let mut records = 0u64;
     while offset < bytes.len() {
+        if bytes[offset..].iter().all(|&x| x == 0) { break; }
+        let total = record_total(bytes, offset);
         match WalRecord::decode(&bytes[offset..]) {
-            Ok((_, used)) if used > 0 => {
-                offset += used;
-                records += 1;
-            }
+            Ok((_, used)) if used > 0 => { offset += used; records += 1; }
             Ok(_) => break,
-            Err(LedgerError::WalUnknownTag(_) ) if offset + 4 < bytes.len() => {
-                // A length+tag were readable but the tag was never
-                // allocated: fail closed rather than guessing a
-                // resync point that does not exist.
-                return Err(LedgerError::WalUnknownTag(bytes[offset + 4]));
+            Err(LedgerError::WalUnknownTag(tag)) => {
+                if has_nonzero_after(bytes, offset, total) { return Err(LedgerError::WalUnknownTag(tag)); }
+                if tag == 0x00 || tag == 0xFF { break; }
+                return Err(LedgerError::WalUnknownTag(tag));
             }
-            Err(LedgerError::WalTruncated) | Err(LedgerError::WalChecksumMismatch) => break,
+            Err(LedgerError::WalChecksumMismatch) => {
+                if has_nonzero_after(bytes, offset, total) { return Err(LedgerError::WalChecksumMismatch); }
+                break;
+            }
+            Err(LedgerError::WalTruncated) => break,
             Err(e) => return Err(e),
         }
     }
-    Ok(WalRecovery {
-        committed_len: offset,
-        discarded_bytes: bytes.len() - offset,
-        records,
-    })
+    Ok(WalRecovery { committed_len: offset, discarded_bytes: bytes.len() - offset, records })
 }
 
 /// Replay only the committed prefix of a possibly torn WAL.
@@ -199,6 +207,7 @@ pub struct FileWalSink {
     path: PathBuf,
     file: File,
     pub bytes_written: u64,
+    poisoned: bool,
 }
 
 impl FileWalSink {
@@ -219,6 +228,8 @@ impl FileWalSink {
             Err(_) => return Err(DaemonError::Io),
         };
         let recovery = recover_wal_bytes(&bytes)?;
+        // Replay BEFORE truncating: mid-file corruption fails closed above and never reaches set_len.
+        let state = LedgerState::replay_for_network(&bytes[..recovery.committed_len], network)?;
         let mut file = OpenOptions::new()
             .write(true)
             .create(true)
@@ -230,11 +241,11 @@ impl FileWalSink {
             file.sync_all().map_err(|_| DaemonError::Io)?;
         }
         file.seek(SeekFrom::End(0)).map_err(|_| DaemonError::Io)?;
-        let state = LedgerState::replay_for_network(&bytes[..recovery.committed_len], network)?;
         let sink = FileWalSink {
             path: path.to_path_buf(),
             file,
             bytes_written: recovery.committed_len as u64,
+            poisoned: false,
         };
         Ok((sink, state, recovery))
     }
@@ -246,13 +257,14 @@ impl FileWalSink {
 
 impl WalSink for FileWalSink {
     fn append(&mut self, record: &WalRecord) -> Result<(), LedgerError> {
+        if self.poisoned { return Err(LedgerError::WalSinkFailed); }
         let encoded = record.encode()?;
-        self.file
-            .write_all(&encoded)
-            .map_err(|_: io::Error| LedgerError::WalSinkFailed)?;
-        self.file
-            .sync_all()
-            .map_err(|_: io::Error| LedgerError::WalSinkFailed)?;
+        let attempt = self.file.write_all(&encoded).and_then(|_| self.file.sync_all());
+        if attempt.is_err() {
+            let restored = self.file.set_len(self.bytes_written).and_then(|_| self.file.seek(SeekFrom::Start(self.bytes_written))).and_then(|_| self.file.sync_all());
+            if restored.is_err() { self.poisoned = true; }
+            return Err(LedgerError::WalSinkFailed);
+        }
         self.bytes_written += encoded.len() as u64;
         Ok(())
     }
@@ -291,7 +303,7 @@ pub const ANCHOR_PAYLOAD_LEN: usize = 44;
 /// count stays 1 in the pinned form), outputs =
 /// OP_RETURN anchor payload + P2WPKH change + P2A ephemeral anchor
 /// (zero-value, lets anyone CPFP the carrier without touching it).
-pub const ANCHOR_CARRIER_PINNED_VBYTES: u64 = 179;
+pub const ANCHOR_CARRIER_PINNED_VBYTES: u64 = 178;
 
 /// Merged root committing both halves of an epoch in one hash:
 /// `SHA256("MCLA" || state_commitment || payload_commitment)`.
@@ -338,7 +350,7 @@ pub fn anchor_carrier_vbytes() -> u64 {
     let change_out: u64 = 8 + 1 + 22;
     // P2A output: value(8) + script_len(1) + script(5:
     // OP_1 OP_PUSHDATA "P2A"-style ephemeral anchor program).
-    let p2a_out: u64 = 8 + 1 + 5;
+    let p2a_out: u64 = 8 + 1 + 4; // real BIP-433 P2A script is 4 bytes
     let base = version + locktime + vin_count + vout_count + input_base + op_return_out
         + change_out + p2a_out;
     // Witness bytes: marker+flag(2) + per-input stack
@@ -397,6 +409,7 @@ pub struct ObservedAnchor {
     pub epoch: EpochId,
     pub state_commitment: [u8; 32],
     pub payload_commitment: [u8; 32],
+    pub merged_root: [u8; 32],
     /// `None` while mempool-only. State is NEVER derived from an
     /// anchor in this state (deliverable 3c).
     pub block_height: Option<i64>,
@@ -404,6 +417,13 @@ pub struct ObservedAnchor {
 }
 
 impl ObservedAnchor {
+    pub fn new(txid: [u8;32], epoch: EpochId, state_commitment: [u8;32], payload_commitment: [u8;32], block_height: Option<i64>, tx_index: Option<u32>) -> Self {
+        let merged_root = merged_anchor_root(&state_commitment, &payload_commitment);
+        Self { txid, epoch, state_commitment, payload_commitment, merged_root, block_height, tx_index }
+    }
+    pub fn from_merged_root(txid: [u8;32], epoch: EpochId, merged_root: [u8;32], block_height: Option<i64>, tx_index: Option<u32>) -> Self {
+        Self { txid, epoch, state_commitment: [0;32], payload_commitment: [0;32], merged_root, block_height, tx_index }
+    }
     fn order_key(&self) -> Option<(i64, u32, [u8; 32])> {
         Some((self.block_height?, self.tx_index?, self.txid))
     }
@@ -438,6 +458,7 @@ impl AnchorTracker {
         block_height: i64,
         tx_index: u32,
     ) -> Result<(), DaemonError> {
+        if block_height < 0 { return Err(DaemonError::UnknownAnchorTx); }
         let a = self.by_txid.get_mut(txid).ok_or(DaemonError::UnknownAnchorTx)?;
         a.block_height = Some(block_height);
         a.tx_index = Some(tx_index);
@@ -480,14 +501,21 @@ impl AnchorTracker {
 
     /// FP-4 winner for `epoch`, if any anchor for it is confirmed.
     pub fn winner(&self, epoch: EpochId) -> Option<&ObservedAnchor> {
-        self.by_txid
-            .values()
-            .filter(|a| a.epoch == epoch && a.order_key().is_some())
+        self.by_txid.values()
+            .filter(|a| a.epoch == epoch && a.order_key().is_some() && a.merged_root == merged_anchor_root(&a.state_commitment, &a.payload_commitment))
             .min_by_key(|a| a.order_key())
     }
+    pub fn winner_for(&self, epoch: EpochId, state_commitment: &[u8;32], payload_commitment: &[u8;32]) -> Option<&ObservedAnchor> {
+        let want = merged_anchor_root(state_commitment, payload_commitment);
+        self.by_txid.values()
+            .filter(|a| a.epoch == epoch && a.order_key().is_some() && a.merged_root == want)
+            .min_by_key(|a| a.order_key())
+    }
+    pub fn get(&self, txid: &[u8;32]) -> Option<&ObservedAnchor> { self.by_txid.get(txid) }
+    pub fn rehydrate_anchored(&mut self, anchor: ObservedAnchor) { self.by_txid.insert(anchor.txid, anchor); }
 
     pub fn is_confirmed(&self, txid: &[u8; 32]) -> bool {
-        self.by_txid.get(txid).is_some_and(|a| a.block_height.is_some())
+        self.by_txid.get(txid).is_some_and(|a| a.block_height.is_some() && a.tx_index.is_some())
     }
 }
 
@@ -502,7 +530,7 @@ pub const SIGHASH_ALL_ANYONECANPAY: u32 = 0x81;
 /// Pay-to-anchor witness program marker (`OP_1` + push): a
 /// zero-value ephemeral output anyone may spend to CPFP-bump the
 /// carrier fee without touching the signed payload.
-pub const P2A_SCRIPT: [u8; 5] = [0x51, 0x03, b'P', b'2', b'A'];
+pub const P2A_SCRIPT: [u8; 4] = [0x51, 0x02, 0x4e, 0x73]; // BIP-433 Pay-to-Anchor
 
 /// A holder-signed transfer packaged for third-party relay. The
 /// signed payload is exactly the core `SignedTransfer`; fee
@@ -524,7 +552,7 @@ impl RelayEnvelope {
         sighash_type: u32,
         holder_prevout: [u8; 36],
     ) -> Result<Self, DaemonError> {
-        if sighash_type & 0x80 == 0 {
+        if sighash_type != SIGHASH_ALL_ANYONECANPAY {
             return Err(DaemonError::MissingAnyoneCanPay);
         }
         Ok(RelayEnvelope { signed, sighash_type, holder_prevout })
@@ -536,7 +564,7 @@ impl RelayEnvelope {
     /// a fee-attacher cannot malleate the transfer undetected.
     pub fn signed_payload_digest(&self, network: LedgerNetwork) -> [u8; 32] {
         let bytes = self.signed.transfer.signing_bytes(network);
-        sha256_parts(&[&bytes, &self.signed.signature])
+        sha256_parts(&[&bytes, &self.signed.signature, &self.holder_prevout, &self.sighash_type.to_be_bytes()])
     }
 }
 
@@ -571,8 +599,10 @@ pub fn attach_fees(
     if attachment.funder_prevouts.contains(&envelope.holder_prevout) {
         return Err(DaemonError::FeeAttachmentInvalid);
     }
-    if attachment.fee_sats == 0
+    if attachment.fee_sats == 0 || attachment.funder_prevouts.len() > 16
         || (attachment.funder_prevouts.is_empty() && !attachment.via_p2a)
+        || (attachment.via_p2a && !attachment.funder_prevouts.is_empty())
+        || { let mut s = std::collections::BTreeSet::new(); attachment.funder_prevouts.iter().any(|f| !s.insert(*f)) }
     {
         return Err(DaemonError::FeeAttachmentInvalid);
     }
@@ -585,17 +615,17 @@ pub fn attach_fees(
 /// signature check, and the core check then independently refuses
 /// any tampered transfer as `BadSignature`.
 pub fn verify_relay_package(package: &RelayPackage, network: LedgerNetwork) -> Result<(), DaemonError> {
-    if package.envelope.sighash_type & 0x80 == 0 {
-        return Err(DaemonError::MissingAnyoneCanPay);
-    }
-    if package.attachment.funder_prevouts.contains(&package.envelope.holder_prevout)
-        || package.attachment.fee_sats == 0
-    {
+    if package.envelope.sighash_type != SIGHASH_ALL_ANYONECANPAY { return Err(DaemonError::MissingAnyoneCanPay); }
+    let funders = &package.attachment.funder_prevouts;
+    if package.attachment.fee_sats == 0 || funders.len() > 16
+        || (funders.is_empty() && !package.attachment.via_p2a)
+        || (package.attachment.via_p2a && !funders.is_empty())
+        || funders.contains(&package.envelope.holder_prevout) {
         return Err(DaemonError::FeeAttachmentInvalid);
     }
-    if package.envelope.signed_payload_digest(network) != package.signed_payload_digest {
-        return Err(DaemonError::FeeAttachmentInvalid);
-    }
+    let mut seen = std::collections::BTreeSet::new();
+    if funders.iter().any(|f| !seen.insert(*f)) { return Err(DaemonError::FeeAttachmentInvalid); }
+    if package.envelope.signed_payload_digest(network) != package.signed_payload_digest { return Err(DaemonError::FeeAttachmentInvalid); }
     Ok(())
 }
 
@@ -677,11 +707,18 @@ impl<S: WalSink> LedgerDaemon<S> {
         l1_exits: &dyn L1ExitVerifier,
     ) -> Result<TransitionReceipt, DaemonError> {
         self.activation.require_active(height)?;
-        if let Transition::EpochAnchor { epoch, anchor_txid, .. } = transition {
-            if !self.anchors.is_confirmed(anchor_txid) {
-                return Err(DaemonError::AnchorNotConfirmed);
+        if let Transition::EpochAnchor { epoch, anchor_txid, state_commitment, payload_commitment } = transition {
+            if !self.anchors.is_confirmed(anchor_txid) { return Err(DaemonError::AnchorNotConfirmed); }
+            let Some(obs) = self.anchors.get(anchor_txid) else { return Err(DaemonError::AnchorNotConfirmed); };
+            if obs.epoch != *epoch || obs.merged_root != merged_anchor_root(state_commitment, payload_commitment) {
+                return Err(DaemonError::AnchorNotWinner);
             }
-            match self.anchors.winner(*epoch) {
+            // If observed carries unpacked commitments (non-zero), they must match exactly.
+            if (obs.state_commitment != [0;32] || obs.payload_commitment != [0;32])
+                && (&obs.state_commitment != state_commitment || &obs.payload_commitment != payload_commitment) {
+                return Err(DaemonError::AnchorNotWinner);
+            }
+            match self.anchors.winner_for(*epoch, state_commitment, payload_commitment) {
                 Some(w) if &w.txid == anchor_txid => {}
                 _ => return Err(DaemonError::AnchorNotWinner),
             }
@@ -723,13 +760,27 @@ impl<S: WalSink> LedgerDaemon<S> {
 /// Startup load for the in-memory/FFI path: crash-safe replay of
 /// the persisted WAL bytes, returning the daemon and the recovery
 /// report so the caller can log (and persist back) any torn tail.
+fn rehydrate_anchors<S: WalSink>(daemon: &mut LedgerDaemon<S>, wal_bytes: &[u8]) {
+    let mut off = 0usize;
+    while off < wal_bytes.len() {
+        match WalRecord::decode(&wal_bytes[off..]) {
+            Ok((rec, used)) if used > 0 => {
+                if let WalRecord::EpochAnchored { epoch, state_commitment, payload_commitment, anchor_txid } = rec {
+                    daemon.anchors.rehydrate_anchored(ObservedAnchor::new(anchor_txid, epoch, state_commitment, payload_commitment, Some(0), Some(0)));
+                }
+                off += used;
+            }
+            _ => break,
+        }
+    }
+}
 pub fn load_daemon_from_wal_bytes(
     wal_bytes: &[u8],
     network: LedgerNetwork,
 ) -> Result<(LedgerDaemon<VecWalSink>, WalRecovery), LedgerError> {
     let (state, recovery) = replay_crash_safe(wal_bytes, network)?;
     let wal = VecWalSink { bytes: wal_bytes[..recovery.committed_len].to_vec() };
-    Ok((LedgerDaemon::from_state(state, wal), recovery))
+    let mut d = LedgerDaemon::from_state(state, wal); rehydrate_anchors(&mut d, &wal_bytes[..recovery.committed_len]); Ok((d, recovery))
 }
 
 /// Startup load for the on-disk path used by a long-running daemon.
@@ -738,7 +789,7 @@ pub fn load_daemon_from_file(
     network: LedgerNetwork,
 ) -> Result<(LedgerDaemon<FileWalSink>, WalRecovery), DaemonError> {
     let (sink, state, recovery) = FileWalSink::open_and_recover(path, network)?;
-    Ok((LedgerDaemon::from_state(state, sink), recovery))
+    let committed = sink.bytes_written as usize; let wal_bytes = std::fs::read(path).unwrap_or_default(); let mut d = LedgerDaemon::from_state(state, sink); rehydrate_anchors(&mut d, &wal_bytes[..committed.min(wal_bytes.len())]); Ok((d, recovery))
 }
 
 #[cfg(test)]

@@ -25,9 +25,9 @@ amended only with dated Slice C paragraphs in §8/§10).
    (plus `mcl_ledger_active`, `mcl_anchor_carrier_vbytes`), all
    fail-closed like the existing `mcpt_*` reads. Header updated in
    sync. No `src/omnicore` change was needed: the daemon already
-   loads ledger state through this FFI (`mcpt_restore`/snapshot),
+   loads ledger state through this FFI (`mcpt_restore`/snapshot; `mcpt_restore` does not use `recover_wal_bytes` and `LedgerDaemon` is not wired through the FFI),
    so no C++ unit-suite run applies to this slice.
-2. **Pinned anchor** — merged-root carrier is exactly **179 vB**
+2. **Pinned anchor** — merged-root carrier is exactly **178 vB**
    (inside the fixed 168–201 band): 44-byte fixed-width
    `"MCLA"||epoch||merged_root` OP_RETURN payload,
    `merged_root = SHA256("MCLA"||state||payload)`, template

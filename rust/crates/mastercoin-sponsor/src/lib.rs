@@ -42,8 +42,7 @@ pub use mode2::{
     sponsor_commitment, stripped_sponsor_fee, transitions_root, verify_payload_commitment,
     verify_sponsored_batch, AttributionKeyVerifier, Mode2Error, SponsorAttributionV1,
     BRAND_SIG_DOMAIN, FUNDING_SIG_DOMAIN, MIN_REAL_SUBSIDY_SATS, NO_SPONSOR_COMMITMENT,
-    PAYLOAD_COMMITMENT_DOMAIN,
-};
+    PAYLOAD_COMMITMENT_DOMAIN, FunderEvidence, payload_commitment_for, };
 pub use dex::{parse_omni_amount_str, parse_orderbook_json, simulate_metadex_swap, OrderbookEntry, SwapQuote};
 pub use policy::{
     checked_fee_sats_ceil, checked_fee_sats_from_sat_kvb_ceil, fee_rate_sat_vb_from_sat_kvb_ceil,

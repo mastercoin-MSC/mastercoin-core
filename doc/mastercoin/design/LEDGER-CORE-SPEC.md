@@ -443,7 +443,7 @@ anchors are the cross-check against rewritten history).
 
 Each active epoch settles behind ONE L1 anchor committing
 `(epoch, state_commitment, payload_commitment)`. **Slice C pinning
-(29 Dec 2026): the carrier is exactly 179 vB, merged-root form —
+(29 Dec 2026): the carrier is exactly 178 vB, merged-root form —
 no floating size.** The OP_RETURN payload is fixed-width
 `"MCLA" || epoch(u64 BE) || merged_root(32)` (44 bytes) with
 `merged_root = SHA256("MCLA" || state_commitment ||
@@ -499,7 +499,7 @@ resolve first-valid by `(block_height, tx_index)` (FP-4), and a
 pre-confirmation RBF/reorg of a carrier never touches ledger state
 (a confirmed-anchor reorg pairs with the frozen `UnwindEpoch`).
 Anyone-can-relay uses `SIGHASH_ALL|ANYONECANPAY` envelopes plus the
-P2A output on the pinned 179 vB carrier; fee attachment is verified
+P2A output on the pinned 178 vB carrier; fee attachment is verified
 against the signed payload's content digest. Sponsor Mode 2
 attribution (`mastercoin-sponsor::mode2`) feeds the epoch
 `payload_commitment` through the two-branch

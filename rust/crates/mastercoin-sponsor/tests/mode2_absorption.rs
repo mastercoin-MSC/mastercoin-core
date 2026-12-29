@@ -11,8 +11,8 @@
 //! dedication text.
 
 use mastercoin_sponsor::mode2::{
-    brand_message, funding_message, sponsor_commitment, verify_sponsored_batch,
-    AttributionKeyVerifier, Mode2Error, SponsorAttributionV1,
+    brand_message, funding_message, payload_commitment_for, sponsor_commitment, verify_sponsored_batch,
+    AttributionKeyVerifier, FunderEvidence, Mode2Error, SponsorAttributionV1,
 };
 use mastercoin_sponsor::transitions_root;
 use mastercoin_wire::hash::sha256;
@@ -43,10 +43,10 @@ fn valid(root: &[u8; 32]) -> SponsorAttributionV1 {
     let brand_pubkey = [0x03; 33];
     let dedication_hash = sha256(b"dedicated to the night bus drivers");
     let funding_signature =
-        fake_sign(&funding_pubkey, &funding_message(&FUNDER, root, 500));
+        fake_sign(&funding_pubkey, &funding_message(&FUNDER, root, 500, 2, 0, &[0x03;33], &dedication_hash, &[0x02;33]));
     let brand_signature = fake_sign(
         &brand_pubkey,
-        &brand_message(root, &funding_signature, &dedication_hash),
+        &brand_message(root, &funding_signature, &dedication_hash, 2, 0, &brand_pubkey, &funding_pubkey, &FUNDER, 500),
     );
     SponsorAttributionV1 {
         funding_prevout: FUNDER,
@@ -56,11 +56,14 @@ fn valid(root: &[u8; 32]) -> SponsorAttributionV1 {
         brand_signature,
         dedication_hash,
         sponsor_fee_sats: 500,
+        network: 2,
+        epoch: 0,
     }
 }
 
+fn ev() -> Vec<FunderEvidence> { vec![FunderEvidence{ prevout: FUNDER, pubkey: [0x02;33], fee_contribution_sats: 500 }] }
 fn verify(a: &SponsorAttributionV1, root: &[u8; 32]) -> Result<[u8; 32], Mode2Error> {
-    verify_sponsored_batch(a, root, &[FUNDER], &[HOLDER], 900, 400, &FakeVerifier)
+    verify_sponsored_batch(a, root, &[FUNDER], &[HOLDER], 900, 400, &FakeVerifier, 2, 0, &ev())
 }
 
 #[test]
@@ -71,7 +74,7 @@ fn sponsor_mode2_absorption_happy_path() {
     // The commitment is the two-branch MCL1PAY1 construction.
     assert_eq!(
         pc,
-        mastercoin_sponsor::payload_commitment(&root, &sponsor_commitment(&attr).unwrap())
+        payload_commitment_for(2, 0, &root, &sponsor_commitment(&attr).unwrap())
     );
     // Dedication: hash only — the text appears nowhere in the
     // canonical bytes that feed the on-chain commitment.
@@ -88,8 +91,8 @@ fn sponsor_attribution_forgery_wrong_brand_key_refused() {
     let mut forged = valid(&root);
     // Attacker keeps the genuine funding proof but stamps their
     // own brand key on it (signing with the wrong brand key).
-    forged.brand_pubkey = [0x07; 33];
-    assert_eq!(verify(&forged, &root), Err(Mode2Error::BadBrandSignature));
+    forged.brand_pubkey = [0x02; 33]; forged.brand_pubkey[1]=0x07;
+    assert_eq!(verify(&forged, &root), Err(Mode2Error::BadFundingSignature));
 }
 
 #[test]
@@ -107,7 +110,7 @@ fn sponsor_attribution_forgery_wrong_prevout_refused() {
     transplanted.funding_prevout = [0xF1; 36];
     assert_eq!(
         verify_sponsored_batch(
-            &transplanted, &root, &[[0xF1; 36]], &[HOLDER], 900, 400, &FakeVerifier,
+            &transplanted, &root, &[[0xF1; 36]], &[HOLDER], 900, 400, &FakeVerifier, 2, 0, &ev(),
         ),
         Err(Mode2Error::BadFundingSignature)
     );
@@ -119,14 +122,14 @@ fn sponsor_fp1_fp2_fp3_refusals() {
     let attr = valid(&root);
     // FP-1: holder prevout sneaks into the funder set.
     assert_eq!(
-        verify_sponsored_batch(&attr, &root, &[FUNDER, HOLDER], &[HOLDER], 900, 400, &FakeVerifier),
+        verify_sponsored_batch(&attr, &root, &[FUNDER, HOLDER], &[HOLDER], 900, 400, &FakeVerifier, 2, 0, &ev()),
         Err(Mode2Error::FunderInputsNotExclusive)
     );
     // FP-2: most of the "sponsor" fee was actually a CPFP child
     // paid by someone else; the stripped remainder (50) neither
     // matches the claimed 500 nor clears the FP-3 floor.
     assert!(matches!(
-        verify_sponsored_batch(&attr, &root, &[FUNDER], &[HOLDER], 900, 850, &FakeVerifier),
+        verify_sponsored_batch(&attr, &root, &[FUNDER], &[HOLDER], 900, 850, &FakeVerifier, 2, 0, &ev()),
         Err(Mode2Error::BelowSubsidyFloor { stripped_sats: 50 })
     ));
 }

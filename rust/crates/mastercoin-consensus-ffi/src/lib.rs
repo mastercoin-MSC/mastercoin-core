@@ -1292,4 +1292,15 @@ mod tests {
         assert_eq!(mcpt_note_leaves(0, 10, buf.as_mut_ptr(), buf.len(), &mut total), 0);
         assert_eq!(total, 0);
     }
+
+    #[test]
+    fn mcl_ffi_exports_fail_closed_uninitialized_and_pinned_178() {
+        // B-6/M5: mutation mcl_ledger_active->1 on Mainnet would fail here (uninitialized pool reads inactive).
+        assert_eq!(mcl_ledger_active(900_000), 0);
+        assert_eq!(mcl_anchor_carrier_vbytes(), 178);
+        assert_eq!(mcl_balance_of(std::ptr::null(), 31), 0);
+        assert_eq!(mcl_nonce_of(std::ptr::null()), 0);
+        assert_eq!(mcl_current_epoch(), 0);
+        assert_ne!(mcl_state_commitment(std::ptr::null_mut()), 0);
+    }
 }
