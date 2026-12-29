@@ -494,6 +494,45 @@ pub struct PendingPegout {
     pub release_after_epoch: u32,
 }
 
+/// Durable settlement record for a threshold-signed BTC peg-out (EXIT-M6).
+///
+/// Written *before* `sendrawtransaction` so a crash, ambiguous RPC error, or
+/// repeat call reuses the same signed transaction instead of paying twice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThresholdPegoutSettlement {
+    pub pegout_id_hex: String,
+    pub exit_address: String,
+    pub amount_sat: u64,
+    pub txid: String,
+    pub raw_tx_hex: String,
+    pub vsize: usize,
+    pub signers_hex: Vec<String>,
+    /// `false` after the intent is persisted and before broadcast is confirmed.
+    pub broadcast: bool,
+}
+
+impl ThresholdPegoutSettlement {
+    fn to_finalized(&self) -> Result<FinalizedBtcPegout, String> {
+        let mut signers = Vec::with_capacity(self.signers_hex.len());
+        for hex_pk in &self.signers_hex {
+            let bytes = hex::decode(hex_pk)
+                .map_err(|_| "threshold settlement signer is not valid hex".to_string())?;
+            if bytes.len() != 33 {
+                return Err("threshold settlement signer must be 33 bytes".to_string());
+            }
+            let mut pk = [0u8; 33];
+            pk.copy_from_slice(&bytes);
+            signers.push(pk);
+        }
+        Ok(FinalizedBtcPegout {
+            txid: self.txid.clone(),
+            raw_tx_hex: self.raw_tx_hex.clone(),
+            vsize: self.vsize,
+            signers,
+        })
+    }
+}
+
 /// Automated Rust L1 Bridge Watcher connecting `omnicored` <-> `ShieldedPoolServer`.
 pub struct L1BridgeWatcher {
     pub rpc: OmniRpcClient,
@@ -519,6 +558,8 @@ pub struct L1BridgeWatcher {
     /// Already-minted L1 deposit keys (Omni txids and `btc:<txid>:<vout>`, idempotent).
     pub minted_txids: BTreeSet<String>,
     pub pending_pegouts: Vec<PendingPegout>,
+    /// Threshold BTC peg-out settlement intents and completed broadcasts (EXIT-M6).
+    pub threshold_pegout_settlements: Vec<ThresholdPegoutSettlement>,
     /// Optional durable state file path (`mastercoin-bridge-state-v1` with SHA-256 integrity envelope).
     pub state_path: Option<PathBuf>,
     /// Optional outbound pacing / timing-equalization policy for scans and L1 peg-out broadcasts.
@@ -560,6 +601,7 @@ impl L1BridgeWatcher {
             last_scanned_height: None,
             minted_txids: BTreeSet::new(),
             pending_pegouts: Vec::new(),
+            threshold_pegout_settlements: Vec::new(),
             state_path: None,
             timing: BridgeTimingPolicy::disabled(),
             timing_origin: Instant::now(),
@@ -589,8 +631,9 @@ impl L1BridgeWatcher {
 
     /// Attach a durable crash-proof state file (`mastercoin-bridge-state-v1`).
     /// - If `path` already exists on disk, verifies its SHA-256 integrity envelope and restores
-    ///   `last_scanned_height`, `block_hashes`, `minted_txids`, and `pending_pegouts` (fail-closed
-    ///   on any corruption/tampering so a broken file can never silently cause double-minting).
+    ///   `last_scanned_height`, `block_hashes`, `minted_txids`, `pending_pegouts`, and
+    ///   `threshold_pegout_settlements` (fail-closed on any corruption/tampering so a broken
+    ///   file can never silently cause double-minting or double-paying a peg-out).
     /// - If `path` does not exist yet, writes an initial empty checkpoint atomically on disk.
     pub fn with_state_file(mut self, path: impl Into<PathBuf>) -> Result<Self, String> {
         let p = path.into();
@@ -610,15 +653,12 @@ impl L1BridgeWatcher {
         };
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("create bridge state dir: {e}"))?;
+                fs::create_dir_all(parent).map_err(|e| format!("create bridge state dir: {e}"))?;
             }
         }
         let payload = self.serialize_state_payload();
         let digest = hex::encode(&sha256(payload.as_bytes()));
-        let envelope = format!(
-            "{{\"integrity_sha256\":\"{digest}\",\"state\":{payload}}}\n"
-        );
+        let envelope = format!("{{\"integrity_sha256\":\"{digest}\",\"state\":{payload}}}\n");
 
         let mut rand_bytes = [0u8; 8];
         crate::secp256k1::fill_os_random(&mut rand_bytes);
@@ -674,11 +714,12 @@ impl L1BridgeWatcher {
             return Err("bridge state file exceeds maximum allowed size".to_string());
         }
         let raw = fs::read_to_string(path).map_err(|e| format!("read bridge state file: {e}"))?;
-        let (last_h, hashes, minted, pegouts) = parse_and_verify_bridge_state(&raw)?;
+        let (last_h, hashes, minted, pegouts, settlements) = parse_and_verify_bridge_state(&raw)?;
         self.last_scanned_height = last_h;
         self.block_hashes = hashes;
         self.minted_txids = minted;
         self.pending_pegouts = pegouts;
+        self.threshold_pegout_settlements = settlements;
         Ok(())
     }
 
@@ -721,6 +762,33 @@ impl L1BridgeWatcher {
                 p.amount_atomic,
                 escape_json_str(&p.exit_address),
                 p.release_after_epoch
+            ));
+        }
+        out.push_str("],\"threshold_pegout_settlements\":[");
+        for (i, s) in self.threshold_pegout_settlements.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"pegout_id\":\"{}\",\"exit_address\":\"{}\",\"amount_sat\":{},\"txid\":\"{}\",\"raw_tx_hex\":\"{}\",\"vsize\":{},\"signers\":[",
+                escape_json_str(&s.pegout_id_hex),
+                escape_json_str(&s.exit_address),
+                s.amount_sat,
+                escape_json_str(&s.txid),
+                escape_json_str(&s.raw_tx_hex),
+                s.vsize
+            ));
+            for (j, pk) in s.signers_hex.iter().enumerate() {
+                if j > 0 {
+                    out.push(',');
+                }
+                out.push('"');
+                out.push_str(&escape_json_str(pk));
+                out.push('"');
+            }
+            out.push_str(&format!(
+                "],\"broadcast\":{}}}",
+                if s.broadcast { "true" } else { "false" }
             ));
         }
         out.push_str("]}");
@@ -823,8 +891,8 @@ impl L1BridgeWatcher {
         };
         let mut minted = 0usize;
         let scan_omni = self.allowed_assets.iter().any(|&a| a != BTC_ASSET_ID);
-        let scan_btc = self.allowed_assets.contains(&BTC_ASSET_ID)
-            && !self.btc_deposit_intents.is_empty();
+        let scan_btc =
+            self.allowed_assets.contains(&BTC_ASSET_ID) && !self.btc_deposit_intents.is_empty();
         let btc_deposit_addrs: BTreeSet<String> = if scan_btc {
             self.btc_deposit_intents.keys().cloned().collect()
         } else {
@@ -859,7 +927,11 @@ impl L1BridgeWatcher {
                     {
                         continue;
                     }
-                    let tx_confs = if tip >= height { confs } else { tx.confirmations };
+                    let tx_confs = if tip >= height {
+                        confs
+                    } else {
+                        tx.confirmations
+                    };
                     if tx_confs < self.min_confirmations {
                         continue;
                     }
@@ -1181,15 +1253,20 @@ impl L1BridgeWatcher {
     /// peg-out via `sendrawtransaction`. Enforces `frozen_exit_addresses` (canonical + scriptPubKey
     /// equivalence), vault validity, and full BIP-143 ECDSA verification across all `m` distinct
     /// vault operators before touching the RPC transport.
+    ///
+    /// EXIT-M6: the signed transaction and settlement intent are persisted *before* broadcast.
+    /// A restart, ambiguous RPC error, or repeat call reuses that same transaction. Persistence
+    /// failure fails closed and never broadcasts.
     pub fn broadcast_btc_threshold_pegout(
-        &self,
+        &mut self,
         proposal: &BtcThresholdPegoutProposal,
         operator_bundles: &[BtcPegoutOperatorBundle],
     ) -> Result<FinalizedBtcPegout, String> {
         let vault = self
             .btc_threshold_vault
             .as_ref()
-            .ok_or_else(|| "btc_threshold_vault is not configured on L1BridgeWatcher".to_string())?;
+            .ok_or_else(|| "btc_threshold_vault is not configured on L1BridgeWatcher".to_string())?
+            .clone();
         vault.validate()?;
         if self.is_exit_address_frozen(&proposal.exit_address) {
             return Err(format!(
@@ -1197,16 +1274,152 @@ impl L1BridgeWatcher {
                 proposal.exit_address
             ));
         }
-        let finalized = finalize_btc_pegout_tx(vault, proposal, operator_bundles)?;
-        let rpc_txid = self.rpc.send_raw_transaction(&finalized.raw_tx_hex)?;
-        if rpc_txid != finalized.txid {
+
+        if self.state_path.is_none() {
+            return Err(
+                "threshold BTC peg-out requires a durable state file before broadcast".to_string(),
+            );
+        }
+
+        let pegout_id_hex = hex::encode(&proposal.pegout_id);
+        if let Some(idx) = self.find_reusable_threshold_settlement(proposal, &pegout_id_hex) {
+            return self.reconcile_threshold_pegout_settlement(idx);
+        }
+
+        let finalized = finalize_btc_pegout_tx(&vault, proposal, operator_bundles)?;
+        let settlement = ThresholdPegoutSettlement {
+            pegout_id_hex,
+            exit_address: proposal.exit_address.clone(),
+            amount_sat: proposal.amount_sat,
+            txid: finalized.txid.clone(),
+            raw_tx_hex: finalized.raw_tx_hex.clone(),
+            vsize: finalized.vsize,
+            signers_hex: finalized.signers.iter().map(|pk| hex::encode(pk)).collect(),
+            broadcast: false,
+        };
+        self.threshold_pegout_settlements.push(settlement);
+        if let Err(e) = self.save_state() {
+            self.threshold_pegout_settlements.pop();
+            return Err(e);
+        }
+        let idx = self.threshold_pegout_settlements.len() - 1;
+        self.reconcile_threshold_pegout_settlement(idx)
+    }
+
+    fn pending_btc_pegout_matches(&self, exit_address: &str, amount_sat: u64) -> bool {
+        let Ok(target) = Address::parse(exit_address.trim()) else {
+            return self.pending_pegouts.iter().any(|p| {
+                p.asset_id == BTC_ASSET_ID
+                    && p.amount_atomic == amount_sat
+                    && p.exit_address == exit_address
+            });
+        };
+        let target_spk = target.script_pubkey();
+        self.pending_pegouts.iter().any(|p| {
+            p.asset_id == BTC_ASSET_ID
+                && p.amount_atomic == amount_sat
+                && Address::parse(p.exit_address.trim())
+                    .map(|a| a.script_pubkey() == target_spk)
+                    .unwrap_or(false)
+        })
+    }
+
+    fn find_reusable_threshold_settlement(
+        &self,
+        proposal: &BtcThresholdPegoutProposal,
+        pegout_id_hex: &str,
+    ) -> Option<usize> {
+        if let Some(idx) = self
+            .threshold_pegout_settlements
+            .iter()
+            .position(|s| s.pegout_id_hex == pegout_id_hex)
+        {
+            return Some(idx);
+        }
+        let pending = self.pending_btc_pegout_matches(&proposal.exit_address, proposal.amount_sat);
+        if pending {
+            // Crash/retry of a still-queued exit: reuse the unbroadcast signed tx even if
+            // the caller rebuilt a proposal with a different pegout_id / UTXO set.
+            return self.threshold_pegout_settlements.iter().position(|s| {
+                !s.broadcast
+                    && s.amount_sat == proposal.amount_sat
+                    && addresses_equivalent(&s.exit_address, &proposal.exit_address)
+            });
+        }
+        // Repeat submission after the pending exit was settled: return the recorded payment
+        // instead of constructing a second spend.
+        self.threshold_pegout_settlements.iter().position(|s| {
+            s.broadcast
+                && s.amount_sat == proposal.amount_sat
+                && addresses_equivalent(&s.exit_address, &proposal.exit_address)
+        })
+    }
+
+    fn reconcile_threshold_pegout_settlement(
+        &mut self,
+        idx: usize,
+    ) -> Result<FinalizedBtcPegout, String> {
+        let recorded = self
+            .threshold_pegout_settlements
+            .get(idx)
+            .cloned()
+            .ok_or_else(|| "threshold peg-out settlement index out of range".to_string())?;
+        if self.is_exit_address_frozen(&recorded.exit_address) && !recorded.broadcast {
             return Err(format!(
-                "sendrawtransaction returned unexpected txid '{}' (expected '{}')",
-                rpc_txid, finalized.txid
+                "exit address '{}' is frozen; refusing threshold BTC peg-out",
+                recorded.exit_address
             ));
+        }
+        let finalized = recorded.to_finalized()?;
+        if recorded.broadcast
+            && !self.pending_btc_pegout_matches(&recorded.exit_address, recorded.amount_sat)
+        {
+            return Ok(finalized);
+        }
+
+        match self.rpc.send_raw_transaction(&recorded.raw_tx_hex) {
+            Ok(rpc_txid) => {
+                if rpc_txid != recorded.txid {
+                    return Err(format!(
+                        "sendrawtransaction returned unexpected txid '{}' (expected '{}')",
+                        rpc_txid, recorded.txid
+                    ));
+                }
+            }
+            Err(e) if rpc_error_means_already_broadcast(&e) => {}
+            Err(e) => return Err(e),
+        }
+
+        self.threshold_pegout_settlements[idx].broadcast = true;
+        let _ = self.settle_pending_btc_pegout(&recorded.exit_address, recorded.amount_sat);
+        if let Err(e) = self.save_state() {
+            // Broadcast already happened (or the node already knows this tx). Keep the
+            // in-memory `broadcast` flag so this process will not mint a second payment;
+            // a restart reloads `broadcast=false` only if this save never landed, and
+            // reconciliation then reuses the same raw transaction.
+            return Err(e);
         }
         Ok(finalized)
     }
+}
+
+fn addresses_equivalent(a: &str, b: &str) -> bool {
+    if a.trim() == b.trim() {
+        return true;
+    }
+    match (Address::parse(a.trim()), Address::parse(b.trim())) {
+        (Ok(left), Ok(right)) => left.script_pubkey() == right.script_pubkey(),
+        _ => false,
+    }
+}
+
+fn rpc_error_means_already_broadcast(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("already in block chain")
+        || lower.contains("txn-already-in-mempool")
+        || lower.contains("already in mempool")
+        || lower.contains("transaction already in block chain")
+        || lower.contains("already known")
 }
 
 fn escape_json_str(s: &str) -> String {
@@ -1228,7 +1441,16 @@ fn escape_json_str(s: &str) -> String {
 #[allow(clippy::type_complexity)]
 fn parse_and_verify_bridge_state(
     raw: &str,
-) -> Result<(Option<u64>, BTreeMap<u64, String>, BTreeSet<String>, Vec<PendingPegout>), String> {
+) -> Result<
+    (
+        Option<u64>,
+        BTreeMap<u64, String>,
+        BTreeSet<String>,
+        Vec<PendingPegout>,
+        Vec<ThresholdPegoutSettlement>,
+    ),
+    String,
+> {
     let mut cur = JsonScan::new(raw);
     cur.skip_ws();
     if !cur.consume(b'{') {
@@ -1301,6 +1523,7 @@ fn parse_and_verify_bridge_state(
     let mut block_hashes = BTreeMap::new();
     let mut minted_txids = BTreeSet::new();
     let mut pending_pegouts = Vec::new();
+    let mut threshold_pegout_settlements = Vec::new();
     loop {
         scur.skip_ws();
         if scur.consume(b'}') {
@@ -1321,10 +1544,10 @@ fn parse_and_verify_bridge_state(
                 if v == "null" {
                     last_scanned_height = None;
                 } else {
-                    last_scanned_height = Some(
-                        v.parse::<u64>()
-                            .map_err(|_| "invalid last_scanned_height in bridge state".to_string())?,
-                    );
+                    last_scanned_height =
+                        Some(v.parse::<u64>().map_err(|_| {
+                            "invalid last_scanned_height in bridge state".to_string()
+                        })?);
                 }
             }
             "block_hashes" if scur.peek() == Some(b'{') => {
@@ -1402,6 +1625,28 @@ fn parse_and_verify_bridge_state(
                     return Err("expected ',' or ']' in pending_pegouts".to_string());
                 }
             }
+            "threshold_pegout_settlements" if scur.peek() == Some(b'[') => {
+                let arr = scur.capture_value(0)?;
+                let mut scur_set = JsonScan::new(arr);
+                scur_set.skip_ws();
+                scur_set.consume(b'[');
+                loop {
+                    scur_set.skip_ws();
+                    if scur_set.consume(b']') {
+                        break;
+                    }
+                    let item = scur_set.capture_value(0)?;
+                    threshold_pegout_settlements.push(parse_threshold_pegout_settlement(item)?);
+                    scur_set.skip_ws();
+                    if scur_set.consume(b',') {
+                        continue;
+                    }
+                    if scur_set.consume(b']') {
+                        break;
+                    }
+                    return Err("expected ',' or ']' in threshold_pegout_settlements".to_string());
+                }
+            }
             _ => {
                 scur.skip_value(0)?;
             }
@@ -1424,7 +1669,141 @@ fn parse_and_verify_bridge_state(
         block_hashes,
         minted_txids,
         pending_pegouts,
+        threshold_pegout_settlements,
     ))
+}
+
+fn parse_threshold_pegout_settlement(item_json: &str) -> Result<ThresholdPegoutSettlement, String> {
+    let mut cur = JsonScan::new(item_json);
+    cur.skip_ws();
+    if !cur.consume(b'{') {
+        return Err("threshold_pegout_settlement entry must be an object".to_string());
+    }
+    let mut pegout_id_hex: Option<String> = None;
+    let mut exit_address: Option<String> = None;
+    let mut amount_sat: Option<u64> = None;
+    let mut txid: Option<String> = None;
+    let mut raw_tx_hex: Option<String> = None;
+    let mut vsize: Option<usize> = None;
+    let mut signers_hex: Option<Vec<String>> = None;
+    let mut broadcast: Option<bool> = None;
+    loop {
+        cur.skip_ws();
+        if cur.consume(b'}') {
+            break;
+        }
+        let k = cur.parse_string()?;
+        cur.skip_ws();
+        if !cur.consume(b':') {
+            return Err("expected ':' in threshold_pegout_settlement".to_string());
+        }
+        cur.skip_ws();
+        match k.as_str() {
+            "pegout_id" if cur.peek() == Some(b'"') => {
+                pegout_id_hex = Some(cur.parse_string()?);
+            }
+            "exit_address" if cur.peek() == Some(b'"') => {
+                exit_address = Some(cur.parse_string()?);
+            }
+            "amount_sat" => {
+                amount_sat = Some(cur.capture_value(0)?.trim().parse::<u64>().map_err(|_| {
+                    "invalid amount_sat in threshold_pegout_settlement".to_string()
+                })?);
+            }
+            "txid" if cur.peek() == Some(b'"') => {
+                txid = Some(cur.parse_string()?);
+            }
+            "raw_tx_hex" if cur.peek() == Some(b'"') => {
+                raw_tx_hex = Some(cur.parse_string()?);
+            }
+            "vsize" => {
+                vsize = Some(
+                    cur.capture_value(0)?
+                        .trim()
+                        .parse::<usize>()
+                        .map_err(|_| "invalid vsize in threshold_pegout_settlement".to_string())?,
+                );
+            }
+            "signers" if cur.peek() == Some(b'[') => {
+                let arr = cur.capture_value(0)?;
+                let mut scur = JsonScan::new(arr);
+                scur.skip_ws();
+                scur.consume(b'[');
+                let mut out = Vec::new();
+                loop {
+                    scur.skip_ws();
+                    if scur.consume(b']') {
+                        break;
+                    }
+                    out.push(scur.parse_string()?);
+                    scur.skip_ws();
+                    if scur.consume(b',') {
+                        continue;
+                    }
+                    if scur.consume(b']') {
+                        break;
+                    }
+                    return Err("expected ',' or ']' in threshold settlement signers".to_string());
+                }
+                signers_hex = Some(out);
+            }
+            "broadcast" => {
+                let v = cur.capture_value(0)?.trim().to_string();
+                broadcast = Some(match v.as_str() {
+                    "true" => true,
+                    "false" => false,
+                    _ => {
+                        return Err(
+                            "invalid broadcast flag in threshold_pegout_settlement".to_string()
+                        )
+                    }
+                });
+            }
+            _ => {
+                cur.skip_value(0)?;
+            }
+        }
+        cur.skip_ws();
+        if cur.consume(b',') {
+            continue;
+        }
+        if cur.consume(b'}') {
+            break;
+        }
+        return Err("expected ',' or '}' in threshold_pegout_settlement".to_string());
+    }
+    let pegout_id_hex = pegout_id_hex
+        .ok_or_else(|| "missing pegout_id in threshold_pegout_settlement".to_string())?;
+    if pegout_id_hex.len() != 64 || !pegout_id_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("threshold settlement pegout_id must be 32-byte hex".to_string());
+    }
+    let txid = txid.ok_or_else(|| "missing txid in threshold_pegout_settlement".to_string())?;
+    if txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("threshold settlement txid must be 32-byte hex".to_string());
+    }
+    let raw_tx_hex = raw_tx_hex
+        .ok_or_else(|| "missing raw_tx_hex in threshold_pegout_settlement".to_string())?;
+    if raw_tx_hex.is_empty()
+        || raw_tx_hex.len() > 800_000
+        || raw_tx_hex.len() % 2 != 0
+        || !raw_tx_hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err("threshold settlement raw_tx_hex is invalid".to_string());
+    }
+    Ok(ThresholdPegoutSettlement {
+        pegout_id_hex,
+        exit_address: exit_address
+            .ok_or_else(|| "missing exit_address in threshold_pegout_settlement".to_string())?,
+        amount_sat: amount_sat
+            .ok_or_else(|| "missing amount_sat in threshold_pegout_settlement".to_string())?,
+        txid,
+        raw_tx_hex,
+        vsize: vsize.ok_or_else(|| "missing vsize in threshold_pegout_settlement".to_string())?,
+        signers_hex: signers_hex
+            .ok_or_else(|| "missing signers in threshold_pegout_settlement".to_string())?,
+        broadcast: broadcast
+            .ok_or_else(|| "missing broadcast in threshold_pegout_settlement".to_string())?,
+    })
 }
 
 fn parse_pending_pegout(item_json: &str) -> Result<PendingPegout, String> {
@@ -1469,12 +1848,10 @@ fn parse_pending_pegout(item_json: &str) -> Result<PendingPegout, String> {
                 exit_address = Some(cur.parse_string()?);
             }
             "release_after_epoch" => {
-                release_after_epoch = Some(
-                    cur.capture_value(0)?
-                        .trim()
-                        .parse::<u32>()
-                        .map_err(|_| "invalid release_after_epoch in pending_pegout".to_string())?,
-                );
+                release_after_epoch =
+                    Some(cur.capture_value(0)?.trim().parse::<u32>().map_err(|_| {
+                        "invalid release_after_epoch in pending_pegout".to_string()
+                    })?);
             }
             _ => {
                 cur.skip_value(0)?;
@@ -1738,10 +2115,7 @@ fn parse_single_tx_deposits(
         return Err("expected ',' or '}' in tx object".to_string());
     }
 
-    if is_coinbase
-        || txid.len() != 64
-        || !txid.bytes().all(|b| b.is_ascii_hexdigit())
-    {
+    if is_coinbase || txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Ok(());
     }
     let Some(vouts_raw) = vout_slice else {
@@ -2189,11 +2563,17 @@ impl RustL1AnchorVerifier {
         quorum: usize,
     ) -> Result<(), String> {
         if !checkpoint.verify_quorum(operator_pubkeys, quorum) {
-            return Err("checkpoint not authenticated: quorum signature verification failed"
-                .to_string());
+            return Err(
+                "checkpoint not authenticated: quorum signature verification failed".to_string(),
+            );
         }
         let tag = crate::wal::checkpoint_pool_tag(&checkpoint.pool_id);
-        self.record(block_height, Some(tag), checkpoint.epoch, checkpoint.state_root)
+        self.record(
+            block_height,
+            Some(tag),
+            checkpoint.epoch,
+            checkpoint.state_root,
+        )
     }
 
     pub fn rollback_above(&mut self, height: u64) -> usize {
@@ -2253,7 +2633,11 @@ fn extract_decimal_8_atomic(json: &str, key: &str) -> Option<u64> {
         Some((w, f)) => (w, f),
         None => (s.as_str(), ""),
     };
-    let whole: u64 = if whole_s.is_empty() { 0 } else { whole_s.parse().ok()? };
+    let whole: u64 = if whole_s.is_empty() {
+        0
+    } else {
+        whole_s.parse().ok()?
+    };
     let mut frac_pad = String::with_capacity(8);
     for ch in frac_s.chars().take(8) {
         frac_pad.push(ch);
@@ -2290,7 +2674,11 @@ pub struct BtcMultisigVaultConfig {
 impl BtcMultisigVaultConfig {
     /// Construct and validate a BIP-67 `m-of-n` (`2 <= m <= n <= 15`) P2WSH vault.
     /// Fails closed on `threshold < 2`, `n > 15`, invalid SEC1 prefixes, or duplicate keys.
-    pub fn new(threshold: u8, mut pubkeys: Vec<[u8; 33]>, network: Network) -> Result<Self, String> {
+    pub fn new(
+        threshold: u8,
+        mut pubkeys: Vec<[u8; 33]>,
+        network: Network,
+    ) -> Result<Self, String> {
         pubkeys.sort();
         let cfg = Self {
             threshold,
@@ -2581,7 +2969,9 @@ fn verify_btc_pegout_proposal_invariants(
     let mut total_out = out0.value;
     if let Some(out1) = proposal.unsigned_tx.outputs.get(1) {
         if out1.script_pubkey != vault.script_pubkey() {
-            return Err("proposal change output does not return strictly to vault script_pubkey".into());
+            return Err(
+                "proposal change output does not return strictly to vault script_pubkey".into(),
+            );
         }
         if out1.value < MIN_BTC_PEGOUT_DUST_SAT {
             return Err("proposal change output is below dust limit".into());
@@ -2636,8 +3026,12 @@ fn verify_btc_pegout_proposal_invariants(
             proposal.fee_sat
         ));
     }
-    let expected_id =
-        compute_btc_pegout_id(&proposal.unsigned_tx, proposal.epoch, &exit_spk, proposal.amount_sat);
+    let expected_id = compute_btc_pegout_id(
+        &proposal.unsigned_tx,
+        proposal.epoch,
+        &exit_spk,
+        proposal.amount_sat,
+    );
     if proposal.pegout_id != expected_id {
         return Err("proposal pegout_id commitment mismatch".into());
     }
@@ -2659,12 +3053,8 @@ pub fn sign_btc_threshold_pegout(
     let witness_script = vault.witness_script();
     let mut input_sigs = Vec::with_capacity(proposal.inputs.len());
     for (idx, utxo) in proposal.inputs.iter().enumerate() {
-        let sighash = bip143_p2wsh_sighash(
-            &proposal.unsigned_tx,
-            idx,
-            &witness_script,
-            utxo.amount_sat,
-        )?;
+        let sighash =
+            bip143_p2wsh_sighash(&proposal.unsigned_tx, idx, &witness_script, utxo.amount_sat)?;
         let der = operator_sk.sign_ecdsa_der(&sighash);
         if !verify_ecdsa_der(&pubkey, &sighash, &der)? {
             return Err(format!("self-verification failed for input {idx}"));
@@ -2827,10 +3217,17 @@ mod exit_address_tests {
         let mut bad_exit = exit(1, 500);
         bad_exit.exit_address = "bc1qnotarealaddress".to_string();
         assert!(w.queue_pegout(bad_exit).is_err());
-        assert!(w.pending_pegouts.is_empty(), "rejected exit must not persist");
-        assert!(w.queue_pegout_at_epoch(1, 500, "tb1qnotarealaddress", 0).is_err());
+        assert!(
+            w.pending_pegouts.is_empty(),
+            "rejected exit must not persist"
+        );
+        assert!(w
+            .queue_pegout_at_epoch(1, 500, "tb1qnotarealaddress", 0)
+            .is_err());
         assert!(w.pending_pegouts.is_empty());
-        assert!(w.queue_pegout_at_epoch(1, 500, "not-an-address", 0).is_err());
+        assert!(w
+            .queue_pegout_at_epoch(1, 500, "not-an-address", 0)
+            .is_err());
         assert!(w.pending_pegouts.is_empty());
         // A well-formed exit still queues normally.
         assert!(w.queue_pegout(exit(1, 500)).is_ok());
@@ -2868,7 +3265,10 @@ mod exit_address_tests {
             "unsent peg-outs must be re-queued after a failed flush"
         );
         let total: u64 = w.pending_pegouts.iter().map(|p| p.amount_atomic).sum();
-        assert_eq!(total, 6000, "no peg-out amount may be lost in a failed flush");
+        assert_eq!(
+            total, 6000,
+            "no peg-out amount may be lost in a failed flush"
+        );
 
         // Persisted: a fresh watcher loading the same state file sees all three.
         let w2 = watcher()
@@ -2906,8 +3306,12 @@ mod exit_address_tests {
         assert_eq!(vault_a.deposit_address(), vault_b.deposit_address());
         assert!(vault_a.deposit_address().starts_with("tb1q"));
 
-        let exit_addr = Address::p2wpkh_from_pubkey(&sk_outsider.compressed_pubkey(), Network::Testnet).encode();
-        let mainnet_addr = Address::p2wpkh_from_pubkey(&sk_outsider.compressed_pubkey(), Network::Mainnet).encode();
+        let exit_addr =
+            Address::p2wpkh_from_pubkey(&sk_outsider.compressed_pubkey(), Network::Testnet)
+                .encode();
+        let mainnet_addr =
+            Address::p2wpkh_from_pubkey(&sk_outsider.compressed_pubkey(), Network::Mainnet)
+                .encode();
 
         let utxos = vec![
             BtcVaultUtxo {
@@ -2921,13 +3325,39 @@ mod exit_address_tests {
         ];
 
         // Cross-network exit address rejected
-        assert!(build_btc_threshold_pegout(&vault_a, utxos.clone(), &mainnet_addr, 70_000, 1_000, 5).is_err());
+        assert!(build_btc_threshold_pegout(
+            &vault_a,
+            utxos.clone(),
+            &mainnet_addr,
+            70_000,
+            1_000,
+            5
+        )
+        .is_err());
         // Dust exit rejected
-        assert!(build_btc_threshold_pegout(&vault_a, utxos.clone(), &exit_addr, 500, 1_000, 5).is_err());
+        assert!(
+            build_btc_threshold_pegout(&vault_a, utxos.clone(), &exit_addr, 500, 1_000, 5).is_err()
+        );
         // Excessive miner fee rejected
-        assert!(build_btc_threshold_pegout(&vault_a, utxos.clone(), &exit_addr, 10_000, MAX_BTC_PEGOUT_FEE_SAT + 1, 5).is_err());
+        assert!(build_btc_threshold_pegout(
+            &vault_a,
+            utxos.clone(),
+            &exit_addr,
+            10_000,
+            MAX_BTC_PEGOUT_FEE_SAT + 1,
+            5
+        )
+        .is_err());
         // Duplicate outpoint rejected
-        assert!(build_btc_threshold_pegout(&vault_a, vec![utxos[0].clone(), utxos[0].clone()], &exit_addr, 70_000, 1_000, 5).is_err());
+        assert!(build_btc_threshold_pegout(
+            &vault_a,
+            vec![utxos[0].clone(), utxos[0].clone()],
+            &exit_addr,
+            70_000,
+            1_000,
+            5
+        )
+        .is_err());
 
         // Valid 2-input proposal with change returning strictly to vault_a.script_pubkey()
         let prop = build_btc_threshold_pegout(&vault_a, utxos, &exit_addr, 70_000, 1_000, 5)
@@ -2935,7 +3365,10 @@ mod exit_address_tests {
         assert_eq!(prop.unsigned_tx.outputs.len(), 2);
         assert_eq!(prop.unsigned_tx.outputs[0].value, 70_000);
         assert_eq!(prop.unsigned_tx.outputs[1].value, 39_000);
-        assert_eq!(prop.unsigned_tx.outputs[1].script_pubkey, vault_a.script_pubkey());
+        assert_eq!(
+            prop.unsigned_tx.outputs[1].script_pubkey,
+            vault_a.script_pubkey()
+        );
 
         // Outsider key refused at signing time
         assert!(sign_btc_threshold_pegout(&vault_a, &prop, &sk_outsider).is_err());
@@ -2965,7 +3398,10 @@ mod exit_address_tests {
         assert_eq!(fin.txid.len(), 64);
         assert!(fin.vsize > 100);
         assert_eq!(fin.signers.len(), 2);
-        assert!(fin.signers[0] < fin.signers[1], "signers must be in BIP-67 order");
+        assert!(
+            fin.signers[0] < fin.signers[1],
+            "signers must be in BIP-67 order"
+        );
 
         // Deserialize final SegWit transaction and verify witness stack structure
         let raw = hex::decode(&fin.raw_tx_hex).expect("valid hex");
@@ -2994,7 +3430,11 @@ mod exit_address_tests {
             err.contains("threshold multisig"),
             "expected threshold refusal, got: {err}"
         );
-        assert_eq!(w.pending_pegouts.len(), 1, "refused BTC peg-out must remain queued");
+        assert_eq!(
+            w.pending_pegouts.len(),
+            1,
+            "refused BTC peg-out must remain queued"
+        );
     }
 
     #[test]
@@ -3041,7 +3481,15 @@ mod exit_address_tests {
             pubkeys: vault.pubkeys.clone(),
             network: Network::Testnet,
         };
-        assert!(build_btc_threshold_pegout(&bad_single, utxos.clone(), &exit_lower, 50_000, 1_000, 9).is_err());
+        assert!(build_btc_threshold_pegout(
+            &bad_single,
+            utxos.clone(),
+            &exit_lower,
+            50_000,
+            1_000,
+            9
+        )
+        .is_err());
         assert!(sign_btc_threshold_pegout(&bad_single, &prop, &sk1).is_err());
         assert!(finalize_btc_pegout_tx(&bad_single, &prop, &[b1.clone(), b2.clone()]).is_err());
 
@@ -3146,6 +3594,8 @@ mod exit_address_tests {
         assert!(w_mix
             .settle_pending_btc_pegout(&other_btc_addr.to_ascii_uppercase(), 60_000)
             .unwrap());
-        assert!(!w_mix.settle_pending_btc_pegout(&other_btc_addr, 60_000).unwrap());
+        assert!(!w_mix
+            .settle_pending_btc_pegout(&other_btc_addr, 60_000)
+            .unwrap());
     }
 }
