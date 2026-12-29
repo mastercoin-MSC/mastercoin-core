@@ -654,6 +654,11 @@ impl BlindReviewToken {
         nonce_sk: SecretKey,
         blinded_c: &[u8; 32],
     ) -> Result<[u8; 32], String> {
+        if store.issuer() != Some(issuer_sk.compressed_pubkey()) {
+            return Err(
+                "SingleUseStore: nonce registry is not bound to this issuer key".to_string(),
+            );
+        }
         let r = NoncePoint33::from_array(nonce_sk.compressed_pubkey())
             .map_err(|e| e.to_string())?;
         store.claim_burn_once(r).map_err(|e| e.to_string())?;
