@@ -1,0 +1,17 @@
+[package]
+name = "mastercoin-regtest-slice"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Regtest-only vertical slice joining the encrypted wallet catalog, consolidation planner, and rollover builders against a real omnicored node"
+
+[[bin]]
+name = "mastercoin-regtest-slice"
+path = "src/main.rs"
+
+[dependencies]
+mastercoin-rail-router = { path = "../mastercoin-rail-router" }
+mastercoin-shielded = { path = "../mastercoin-shielded" }
+mastercoin-tx = { path = "../mastercoin-tx" }
+mastercoin-wire = { path = "../mastercoin-wire" }
