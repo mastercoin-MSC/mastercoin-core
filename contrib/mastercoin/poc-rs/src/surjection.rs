@@ -179,23 +179,23 @@ pub fn prove_asset_surjection(
     zeroize_u64s(&mut alpha.0);
     zeroize_u64s(&mut r_a.0);
     // CT scatter into index order: fixed double loop over all (i, step) pairs.
+    // The ring target for step t is advanced with division-free `wrap_inc_ct`
+    // (never `% k`, which lowers to a variable-time hardware `div` — the CT
+    // disassembly audit rejects any `div` in crypto symbols). Both sequential
+    // buffers share that target: for t<k-1 it is the visited index, and at
+    // t=k-1 it wraps to `secret_pos`, which is exactly where the final
+    // sequential challenge and the secret response belong.
     let mut challenges = vec![Scalar::ZERO; k];
     let mut responses = vec![Scalar::ZERO; k];
     for i in 0..k {
         let mut c_acc = Scalar::ZERO;
         let mut r_acc = Scalar::ZERO;
+        let mut target = wrap_inc_ct(secret_pos, k);
         for t in 0..k {
-            let c_target = (secret_pos + 1 + t) % k;
-            let sel_c = ct_eq_usize(i, c_target);
-            c_acc = ct_select_scalar(sel_c, seq_challenges[t], c_acc);
-            // seq_responses[t] for t<k-1 maps to index (secret_pos+1+t)%k; last maps to secret_pos.
-            let r_target = if t + 1 == k {
-                secret_pos
-            } else {
-                (secret_pos + 1 + t) % k
-            };
-            let sel_r = ct_eq_usize(i, r_target);
-            r_acc = ct_select_scalar(sel_r, seq_responses[t], r_acc);
+            let sel = ct_eq_usize(i, target);
+            c_acc = ct_select_scalar(sel, seq_challenges[t], c_acc);
+            r_acc = ct_select_scalar(sel, seq_responses[t], r_acc);
+            target = wrap_inc_ct(target, k);
         }
         challenges[i] = c_acc;
         responses[i] = r_acc;

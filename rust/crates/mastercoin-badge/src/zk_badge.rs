@@ -28,6 +28,17 @@ fn ct_eq_usize(a: usize, b: usize) -> u64 {
     let nz = (d | d.wrapping_neg()) >> 63;
     core::hint::black_box(1u64 ^ nz)
 }
+
+/// Division-free, branchless `(idx + 1) % len` for `0 <= idx < len`
+/// (mirrors `surjection.rs`; `% len` would lower to a hardware `div`).
+#[inline(always)]
+fn wrap_inc_ct(idx: usize, len: usize) -> usize {
+    let next = idx + 1;
+    let diff = next ^ len;
+    let nz = (diff | diff.wrapping_neg()) >> (usize::BITS - 1);
+    let mask = core::hint::black_box(0usize.wrapping_sub(nz));
+    next & mask
+}
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::vote::network_tag;
 use mastercoin_wire::Network;
@@ -377,8 +388,8 @@ pub fn prove_zk_msc_badge(
     let mut seq_s2: Vec<Scalar> = Vec::with_capacity(n);
     seq_c.push(ring_step_challenge(&msg_digest, l1_start, r1_start, l2_start));
     let mut cur_c = seq_c[0];
-    for step in 1..n {
-        let idx = (secret_index + step) % n;
+    let mut idx = wrap_inc_ct(secret_index, n);
+    for _step in 1..n {
         let rs1 = random_scalar_from_urandom();
         let rs2 = random_scalar_from_urandom();
         seq_s1.push(rs1);
@@ -390,21 +401,26 @@ pub fn prove_zk_msc_badge(
         let l2_i = point_add_ct(mul_g_ct(rs2), scalar_mul_ct(cur_c, d_i));
         cur_c = ring_step_challenge(&msg_digest, l1_i, r1_i, l2_i);
         seq_c.push(cur_c);
+        idx = wrap_inc_ct(idx, n);
     }
     seq_s1.push(alpha1.sub(cur_c.mul(secret.note_sk)));
     seq_s2.push(alpha2.sub(cur_c.mul(x2)));
     let mut s1 = vec![Scalar::ZERO; n];
     let mut s2 = vec![Scalar::ZERO; n];
     let mut c = vec![Scalar::ZERO; n];
+    // CT scatter: advance the ring target with division-free `wrap_inc_ct`
+    // (never `% n`, a hardware `div`). All three sequential buffers share
+    // that target: at t=n-1 it wraps to `secret_index`, where the final
+    // challenge and both secret responses belong.
     for i in 0..n {
         let (mut ca, mut a1, mut a2) = (Scalar::ZERO, Scalar::ZERO, Scalar::ZERO);
+        let mut target = wrap_inc_ct(secret_index, n);
         for t in 0..n {
-            let sel_c = ct_eq_usize(i, (secret_index + 1 + t) % n);
-            ca = ct_select_scalar(sel_c, seq_c[t], ca);
-            let r_target = if t + 1 == n { secret_index } else { (secret_index + 1 + t) % n };
-            let sel_r = ct_eq_usize(i, r_target);
-            a1 = ct_select_scalar(sel_r, seq_s1[t], a1);
-            a2 = ct_select_scalar(sel_r, seq_s2[t], a2);
+            let sel = ct_eq_usize(i, target);
+            ca = ct_select_scalar(sel, seq_c[t], ca);
+            a1 = ct_select_scalar(sel, seq_s1[t], a1);
+            a2 = ct_select_scalar(sel, seq_s2[t], a2);
+            target = wrap_inc_ct(target, n);
         }
         c[i] = ca;
         s1[i] = a1;
