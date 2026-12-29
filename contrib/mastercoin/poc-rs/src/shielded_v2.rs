@@ -684,8 +684,19 @@ pub fn verify_transfer_v2(
     if &tx.pool_id != expected_pool_id {
         return Err("pool_id mismatch (cross-pool replay rejected)".to_string());
     }
-    check_transfer_cardinality(tx.inputs.len(), tx.outputs.len(), tx.exits.len())?;
-    check_public_exit_amount_caps(&tx.exits, allowed_asset_ids, !allowed_asset_ids.is_empty())?;
+    if tx.inputs.is_empty() || tx.inputs.len() > MAX_WIRE_INPUTS {
+        return Err("transfer input count must be in 1..=256".to_string());
+    }
+    if (tx.outputs.is_empty() && tx.exits.is_empty())
+        || tx.outputs.len() > MAX_WIRE_OUTPUTS
+        || tx.exits.len() > MAX_WIRE_EXITS
+    {
+        return Err("transfer output/exit count out of bounds".to_string());
+    }
+    if allowed_asset_ids.is_empty() {
+        return Err("allowed_asset_ids must be non-empty (fail closed)".to_string());
+    }
+    check_public_exit_amount_caps(&tx.exits, allowed_asset_ids, true)?;
 
     let allowed_tags: BTreeSet<[u8; 33]> = allowed_asset_ids
         .iter()
@@ -746,7 +757,7 @@ pub fn verify_transfer_v2(
     let mut sum_out = AffinePoint::INFINITY;
 
     for (idx, out) in tx.outputs.iter().enumerate() {
-        if !allowed_tags.is_empty() && !allowed_tags.contains(&out.asset_tag) {
+        if !allowed_tags.contains(&out.asset_tag) {
             return Err(format!("output {} uses unauthorized asset_tag", idx));
         }
         let c_out = AffinePoint::from_bytes(&out.commitment)
@@ -771,9 +782,21 @@ pub fn verify_transfer_v2(
         sum_out = point_add(sum_out, c_out);
     }
 
-    // 3. Accumulate public exits under their respective asset generators.
-    // Amount caps were already enforced by `check_public_exit_amount_caps`.
-    for ex in &tx.exits {
+    // 3. Accumulate public exits under their respective asset generators
+    let mut exit_totals: std::collections::BTreeMap<u32, u64> = std::collections::BTreeMap::new();
+    for (idx, ex) in tx.exits.iter().enumerate() {
+        if ex.amount == 0 || ex.exit_address.is_empty() {
+            return Err(format!("exit {} must have amount > 0 and non-empty exit_address", idx));
+        }
+        if !allowed_asset_ids.contains(&ex.asset_id) {
+            return Err(format!("exit {} uses unauthorized asset_id {}", idx, ex.asset_id));
+        }
+        let prev = exit_totals.get(&ex.asset_id).copied().unwrap_or(0);
+        let next = prev
+            .checked_add(ex.amount)
+            .filter(|&tot| tot <= i64::MAX as u64)
+            .ok_or_else(|| format!("exit {} causes per-asset exit total overflow (> i64::MAX)", idx))?;
+        exit_totals.insert(ex.asset_id, next);
         let h_asset = asset_generator(ex.asset_id);
         sum_out = point_add(sum_out, scalar_mul(Scalar::from_u64(ex.amount), h_asset));
     }
@@ -799,10 +822,14 @@ pub struct ProveV2Request {
 
 impl ProveV2Request {
     pub fn deserialize(data: &[u8]) -> Result<Self, String> {
+        const MAX_PROVE_RING: usize = 65_536;
         let mut cur = Cursor::new(data);
         let pool_id = cur.read_32()?;
 
         let ring_len = cur.read_u32()? as usize;
+        if ring_len > MAX_PROVE_RING || ring_len.saturating_mul(66) > cur.remaining() {
+            return Err("ring_len exceeds bounds or remaining bytes".to_string());
+        }
         let mut ring = Vec::with_capacity(ring_len);
         for _ in 0..ring_len {
             let c_pt = AffinePoint::from_bytes(&cur.read_33()?)?;
@@ -811,6 +838,9 @@ impl ProveV2Request {
         }
 
         let num_inputs = cur.read_u16()? as usize;
+        if num_inputs > MAX_WIRE_INPUTS || num_inputs.saturating_mul(84) > cur.remaining() {
+            return Err("num_inputs exceeds bounds or remaining bytes".to_string());
+        }
         let mut inputs = Vec::with_capacity(num_inputs);
         for _ in 0..num_inputs {
             let secret_index = cur.read_u32()? as usize;
@@ -830,6 +860,9 @@ impl ProveV2Request {
         }
 
         let num_outputs = cur.read_u16()? as usize;
+        if num_outputs > MAX_WIRE_OUTPUTS || num_outputs.saturating_mul(81) > cur.remaining() {
+            return Err("num_outputs exceeds bounds or remaining bytes".to_string());
+        }
         let mut outputs = Vec::with_capacity(num_outputs);
         for _ in 0..num_outputs {
             let amount = cur.read_u64()?;
@@ -837,6 +870,9 @@ impl ProveV2Request {
             let blinding = cur.read_scalar()?;
             let note_pk = cur.read_33()?;
             let ev_len = cur.read_u32()? as usize;
+            if ev_len > MAX_WIRE_ENVELOPE_BYTES || ev_len > cur.remaining() {
+                return Err("envelope_bytes exceeds bounds".to_string());
+            }
             let envelope_bytes = cur.read_exact(ev_len)?.to_vec();
             outputs.push(OutputSpecV2 {
                 amount,
@@ -848,6 +884,9 @@ impl ProveV2Request {
         }
 
         let num_exits = cur.read_u16()? as usize;
+        if num_exits > MAX_WIRE_EXITS || num_exits.saturating_mul(14) > cur.remaining() {
+            return Err("num_exits exceeds bounds or remaining bytes".to_string());
+        }
         let mut exits = Vec::with_capacity(num_exits);
         for _ in 0..num_exits {
             let asset_id = cur.read_u32()?;

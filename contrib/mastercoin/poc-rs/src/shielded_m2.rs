@@ -10,14 +10,14 @@ use crate::bulletproofs::{
     prove_bulletproof_64_with_base, verify_bulletproof_64_with_base, BulletproofRangeProof,
 };
 use crate::secp256k1::{
-    asset_generator, mul_g_ct, point_add, point_sub, random_scalar_from_urandom, scalar_mul,
-    scalar_mul_ct, AffinePoint, Scalar,
+    asset_generator, mul_g_ct, point_add, point_add_ct, point_sub, random_scalar_from_urandom,
+    scalar_mul, scalar_mul_ct, AffinePoint, Scalar,
 };
 use crate::sha256::Sha256;
 use crate::shielded::{prove_schnorr, verify_schnorr, RingProof, SchnorrProof};
 use crate::shielded_v2::{
     check_public_exit_amount_caps, check_transfer_cardinality, triptych_depth, InputProofV2,
-    ShieldedExitV2,
+    ShieldedExitV2, MAX_WIRE_ENVELOPE_BYTES, MAX_WIRE_EXITS, MAX_WIRE_INPUTS, MAX_WIRE_OUTPUTS,
 };
 use crate::triptych::{compute_triptych_nullifier, prove_triptych, verify_triptych};
 use crate::surjection::{
@@ -360,14 +360,23 @@ pub struct ProveM2Request {
 
 impl ProveM2Request {
     pub fn deserialize(data: &[u8]) -> Result<Self, String> {
+        const MAX_PROVE_ASSETS: usize = 4096;
+        const MAX_PROVE_POOL_NOTES: usize = 65_536;
+        const MAX_PROVE_RING_K: usize = 4096;
         let mut cur = Cursor::new(data);
         let pool_id = cur.read_32()?;
         let acnt = cur.read_u16()? as usize;
+        if acnt > MAX_PROVE_ASSETS || acnt.saturating_mul(4) > cur.remaining() {
+            return Err("allowed_asset_ids count exceeds bounds".to_string());
+        }
         let mut allowed_asset_ids = Vec::with_capacity(acnt);
         for _ in 0..acnt {
             allowed_asset_ids.push(cur.read_u32()?);
         }
         let n_notes = cur.read_u32()? as usize;
+        if n_notes > MAX_PROVE_POOL_NOTES || n_notes.saturating_mul(66) > cur.remaining() {
+            return Err("pool_notes count exceeds bounds".to_string());
+        }
         let mut pool_notes = Vec::with_capacity(n_notes);
         for _ in 0..n_notes {
             let c = AffinePoint::from_bytes(&cur.read_33()?)?;
@@ -375,9 +384,15 @@ impl ProveM2Request {
             pool_notes.push((c, p));
         }
         let n_in = cur.read_u16()? as usize;
+        if n_in > MAX_WIRE_INPUTS || n_in.saturating_mul(80) > cur.remaining() {
+            return Err("inputs count exceeds bounds".to_string());
+        }
         let mut inputs = Vec::with_capacity(n_in);
         for _ in 0..n_in {
             let k = cur.read_u16()? as usize;
+            if k > MAX_PROVE_RING_K || k.saturating_mul(4) > cur.remaining() {
+                return Err("ring_indices count exceeds bounds".to_string());
+            }
             let mut ring_indices = Vec::with_capacity(k);
             for _ in 0..k {
                 ring_indices.push(cur.read_u32()?);
@@ -397,6 +412,9 @@ impl ProveM2Request {
             });
         }
         let n_out = cur.read_u16()? as usize;
+        if n_out > MAX_WIRE_OUTPUTS || n_out.saturating_mul(113) > cur.remaining() {
+            return Err("outputs count exceeds bounds".to_string());
+        }
         let mut outputs = Vec::with_capacity(n_out);
         for _ in 0..n_out {
             let amount = cur.read_u64()?;
@@ -405,6 +423,9 @@ impl ProveM2Request {
             let r_v = cur.read_scalar()?;
             let note_pk = cur.read_33()?;
             let ev_len = cur.read_u32()? as usize;
+            if ev_len > MAX_WIRE_ENVELOPE_BYTES || ev_len > cur.remaining() {
+                return Err("envelope_bytes exceeds bounds".to_string());
+            }
             let envelope_bytes = cur.read_exact(ev_len)?.to_vec();
             outputs.push(BlindedOutputSpecM2 {
                 amount,
@@ -416,6 +437,9 @@ impl ProveM2Request {
             });
         }
         let n_ex = cur.read_u16()? as usize;
+        if n_ex > MAX_WIRE_EXITS || n_ex.saturating_mul(14) > cur.remaining() {
+            return Err("exits count exceeds bounds".to_string());
+        }
         let mut exits = Vec::with_capacity(n_ex);
         for _ in 0..n_ex {
             let asset_id = cur.read_u32()?;
@@ -482,7 +506,7 @@ pub fn prove_transfer_m2(
         let real_note_idx = w.ring_indices[w.secret_pos_in_ring] as usize;
         let (c_k, _p_k) = pool_notes[real_note_idx];
         let delta = random_scalar_from_urandom();
-        let c_in_blinded = point_add(c_k, mul_g_ct(delta));
+        let c_in_blinded = point_add_ct(c_k, mul_g_ct(delta));
         // P4-F7: M2 enforces a single canonical nullifier (Triptych linking tag J = sk^-1 * U)
         // by mandating power-of-two decoy rings >= 2. Non-power-of-two rings are rejected so a
         // note can never be double-spent across Triptych (J) and Linear (I) nullifier domains.
@@ -523,12 +547,14 @@ pub fn prove_transfer_m2(
             .ok_or_else(|| format!("output {} asset_id {} not in allowed_asset_ids", idx, spec.asset_id))?;
 
         let (a_out, r_a) = match spec.r_a {
-            Some(ra) => (point_add(asset_generator(spec.asset_id), mul_g_ct(ra)), ra),
+            Some(ra) => (point_add_ct(asset_generator(spec.asset_id), mul_g_ct(ra)), ra),
             None => blind_asset_tag(spec.asset_id),
         };
         let r_v = spec.r_v.unwrap_or_else(random_scalar_from_urandom);
         // C_out = v * A_out + r_v * G = v * H_asset + (v * r_a + r_v) * G
-        let c_out = point_add(scalar_mul_ct(Scalar::from_u64(spec.amount), a_out), mul_g_ct(r_v));
+        // Use constant-time point addition so amount == 0 (dummy/cover outputs) does not
+        // short-circuit Jacobian addition / Fe::inv() and leak via timing.
+        let c_out = point_add_ct(scalar_mul_ct(Scalar::from_u64(spec.amount), a_out), mul_g_ct(r_v));
         let total_g_blinding = Scalar::from_u64(spec.amount).mul(r_a).add(r_v);
 
         let mut ctx = Vec::with_capacity(32 + 33 + 2 + 33);
@@ -609,7 +635,14 @@ pub fn verify_transfer_m2(
     if &tx.pool_id != expected_pool_id {
         return Err("pool_id mismatch".to_string());
     }
-    check_transfer_cardinality(tx.inputs.len(), tx.outputs.len(), tx.exits.len())?;
+    if tx.inputs.is_empty()
+        || tx.inputs.len() > MAX_WIRE_INPUTS
+        || (tx.outputs.is_empty() && tx.exits.is_empty())
+        || tx.outputs.len() > MAX_WIRE_OUTPUTS
+        || tx.exits.len() > MAX_WIRE_EXITS
+    {
+        return Err("invalid inputs or outputs/exits cardinality".to_string());
+    }
     check_public_exit_amount_caps(&tx.exits, allowed_asset_ids, true)?;
 
     for (i, inp) in tx.inputs.iter().enumerate() {
@@ -695,7 +728,17 @@ pub fn verify_transfer_m2(
         sum_out = point_add(sum_out, c_out);
     }
 
-    for ex in &tx.exits {
+    let mut exit_totals: std::collections::BTreeMap<u32, u64> = std::collections::BTreeMap::new();
+    for (idx, ex) in tx.exits.iter().enumerate() {
+        if ex.amount == 0 || ex.exit_address.is_empty() || !allowed_asset_ids.contains(&ex.asset_id) {
+            return Err(format!("invalid exit {}", idx));
+        }
+        let prev = exit_totals.get(&ex.asset_id).copied().unwrap_or(0);
+        let next = prev
+            .checked_add(ex.amount)
+            .filter(|&tot| tot <= i64::MAX as u64)
+            .ok_or_else(|| format!("exit {} causes per-asset exit total overflow (> i64::MAX)", idx))?;
+        exit_totals.insert(ex.asset_id, next);
         let h_asset = asset_generator(ex.asset_id);
         sum_out = point_add(sum_out, scalar_mul(Scalar::from_u64(ex.amount), h_asset));
     }

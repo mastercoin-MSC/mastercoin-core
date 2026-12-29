@@ -226,7 +226,7 @@ fn force_exit_cltv_refuses_timestamp_mode_locktimes() {
         [3u8; 32],
     )
     .expect_err("timestamp-mode CLTV must fail closed");
-    assert_eq!(err, ForceExitError::Overflow);
+    assert_eq!(err, ForceExitError::ScriptMismatch);
 
     // Honest height still constructs.
     VaultDescriptor::new(

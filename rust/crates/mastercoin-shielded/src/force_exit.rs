@@ -421,13 +421,11 @@ impl VaultDescriptor {
             .checked_add(CLTV_INITIAL_DELAY)
             .and_then(|v| v.checked_sub(ladder_drop))
             .ok_or(ForceExitError::Overflow)?;
-        if self.cltv_height != expected {
+        if self.cltv_height != expected
+            || self.cltv_height <= CLTV_MIN_HEIGHT
+            || self.cltv_height >= CLTV_LOCKTIME_THRESHOLD
+        {
             return Err(ForceExitError::ScriptMismatch);
-        }
-        // BIP-65: refuse timestamp-mode locktimes and the disabled-CLTV floor
-        // so a vault cannot unlock before its intended block height.
-        if self.cltv_height <= CLTV_MIN_HEIGHT || self.cltv_height >= CLTV_LOCKTIME_THRESHOLD {
-            return Err(ForceExitError::Overflow);
         }
         Ok(())
     }
@@ -1220,10 +1218,7 @@ impl BindingRegistry {
         if self.leaves.len() >= MAX_BINDING_COUNT {
             return Err(ForceExitError::CountTooLarge);
         }
-        if denomination_sats == 0
-            || denomination_sats > i64::MAX as u64
-            || !DENOMINATIONS_SATS.contains(&denomination_sats)
-        {
+        if !DENOMINATIONS_SATS.contains(&denomination_sats) {
             return Err(ForceExitError::InvalidDenomination);
         }
         let key = (vault_outpoint.tx_hash, vault_outpoint.vout);
@@ -1326,10 +1321,18 @@ impl BindingRegistry {
         // validation guarantees the holder is not an operator, so
         // an operator key can never satisfy this equality.
         old_vault.validate()?;
-        if let Some(expected_digest) = self.vault_digests.get(idx as usize).copied().flatten() {
-            if vault_binding_digest(old_vault)? != expected_digest {
-                return Err(ForceExitError::BindingMismatch);
-            }
+        // Fail closed if the binding was created via unpinned `bind()` rather
+        // than `bind_vault()`: without a pinned vault digest, a caller could
+        // supply a fabricated `old_vault` naming their own holder pubkey and
+        // hijack the binding.
+        let expected_digest = self
+            .vault_digests
+            .get(idx as usize)
+            .copied()
+            .flatten()
+            .ok_or(ForceExitError::BindingMismatch)?;
+        if vault_binding_digest(old_vault)? != expected_digest {
+            return Err(ForceExitError::BindingMismatch);
         }
         if authorizing_holder_pubkey != &old_vault.holder_pubkey {
             return Err(ForceExitError::MissingHolderSig);
@@ -2369,7 +2372,7 @@ mod tests {
             VaultDescriptor::new(
                 VaultOuterForm::P2wsh, 10_000, holder(), ops(), ts_funding, sha256(&[1u8; 32]),
             ).err(),
-            Some(ForceExitError::Overflow)
+            Some(ForceExitError::ScriptMismatch)
         );
     }
 }
