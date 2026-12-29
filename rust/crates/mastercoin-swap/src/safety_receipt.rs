@@ -47,9 +47,10 @@ use crate::omni_p2sh_spend::{
     OmniP2shSpend, OmniP2shSpendLockDescriptor, MAX_REFUND_LOCKTIME, MIN_REFUND_LOCKTIME,
     REFUND_SEQUENCE,
 };
+use crate::journal::zeroize_slice;
 use crate::secp340::{
-    agg_internal_xonly, bip340_adaptor_preverify_agg_internal, point_add, scalar_mul_public,
-    tagged_hash, AffinePoint, Bip340AdaptorPreSig, Scalar,
+    agg_internal_xonly, bip340_adaptor_preverify_agg_internal, mul_g_ct, point_add,
+    scalar_mul_public, tagged_hash, AffinePoint, Bip340AdaptorPreSig, Scalar,
 };
 use crate::swap_leg::SwapError;
 use crate::taproot_leg::{BitcoinTaprootLeg, TaprootLockDescriptor, TaprootNetwork};
@@ -440,12 +441,27 @@ pub enum BtcMscFundingOrder {
     OmniLocksFirst,
 }
 
+/// Who is running BTC<->MSC preflight.
+///
+/// The secret holder generates `t`, locks BTC as Taproot maker, and claims MSC as Omni
+/// taker. The counterparty locks MSC as Omni maker and later claims BTC. Only the secret
+/// holder may ever see `t`. The counterparty loses MSC if `T` and `H` do not share `t`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BtcMscCheckerRole {
+    /// BTC maker / Omni taker. May verify `T == t*G` and `H == sha256(t)` locally.
+    SecretHolder,
+    /// Omni maker / BTC claimant. Cannot establish `sha256(t) == H` and must fail closed.
+    Counterparty,
+}
+
 /// Complete pre-flight verification input for a **BTC Taproot <-> Omni/MSC P2SH HTLC** atomic swap.
 #[derive(Clone, Debug)]
 pub struct BtcMscPreflightInput {
     pub btc_network: TaprootNetwork,
     pub omni_network: WireNetwork,
     pub funding_order: BtcMscFundingOrder,
+    /// Role of the party requesting this receipt. Counterparty always fails T/H closed.
+    pub checker_role: BtcMscCheckerRole,
     pub current_btc_height: u32,
     /// Confirmations already accumulated on the BTC Taproot funding tx (`0` if not yet funded).
     /// Under `BtcLocksFirst`, the remaining CSV window is `btc_csv_blocks - btc_funding_confirmations`.
@@ -525,8 +541,28 @@ pub fn compute_btc_msc_swap_id(input: &BtcMscPreflightInput) -> [u8; 32] {
     sha256(&buf)
 }
 
+/// Secret-holder preflight: verify `T == t*G` and `H == sha256(t)` in process, then zeroize `secret`.
+/// Refuses if `checker_role` is not [`BtcMscCheckerRole::SecretHolder`].
+pub fn verify_btc_msc_preflight_with_local_secret(
+    input: &BtcMscPreflightInput,
+    secret: &mut [u8; 32],
+) -> SafetyReceipt {
+    let receipt = verify_btc_msc_preflight_inner(input, Some(secret));
+    zeroize_slice(secret);
+    receipt
+}
+
 /// Run all pre-flight safety checks for a **BTC Taproot <-> Omni/MSC P2SH HTLC** atomic swap.
+/// Does not accept the adaptor secret. Secret-holder callers that generated `t` must use
+/// [`verify_btc_msc_preflight_with_local_secret`].
 pub fn verify_btc_msc_preflight(input: &BtcMscPreflightInput) -> SafetyReceipt {
+    verify_btc_msc_preflight_inner(input, None)
+}
+
+fn verify_btc_msc_preflight_inner(
+    input: &BtcMscPreflightInput,
+    local_secret: Option<&[u8; 32]>,
+) -> SafetyReceipt {
     let mut checks = Vec::new();
     let is_mainnet = input.btc_network == TaprootNetwork::Mainnet;
 
@@ -849,6 +885,46 @@ pub fn verify_btc_msc_preflight(input: &BtcMscPreflightInput) -> SafetyReceipt {
             "cross_leg_secret_binding",
             format!("CRITICAL: {}", bind_errs.join("; ")),
         ));
+    }
+
+    // 6c. T/H correspondence (SWAP-C2). Public proofs bind the published pair to this
+    // swap; they do not prove sha256(t) == H. DLEQ is secp256k1<->Ed25519 only and is
+    // never a substitute for that hash binding.
+    match input.checker_role {
+        BtcMscCheckerRole::Counterparty => {
+            checks.push(SafetyCheck::fail(
+                "cross_leg_th_correspondence",
+                "UNSAFE: counterparty (Omni maker / BTC claimant) cannot establish sha256(t)==H for adaptor point T; locking MSC can lose funds if T and H do not share t. DLEQ is not a substitute. Fail closed.",
+            ));
+        }
+        BtcMscCheckerRole::SecretHolder => match local_secret {
+            Some(secret) => {
+                let scalar_ok = Scalar::from_be_bytes_exact(secret)
+                    .filter(|s| !s.is_zero())
+                    .map(|s| mul_g_ct(s) == input.adaptor_point_t)
+                    .unwrap_or(false);
+                let hash_ok = sha256(secret) == input.omni_preimage_hash;
+                if scalar_ok && hash_ok {
+                    checks.push(SafetyCheck::pass(
+                        "cross_leg_th_correspondence",
+                        "secret holder locally verified T == t*G and H == sha256(t); secret zeroized after check",
+                    ));
+                } else {
+                    checks.push(SafetyCheck::fail(
+                        "cross_leg_th_correspondence",
+                        format!(
+                            "UNSAFE: secret holder local T/H check failed (T==t*G: {scalar_ok}, H==sha256(t): {hash_ok})"
+                        ),
+                    ));
+                }
+            }
+            None => {
+                checks.push(SafetyCheck::fail(
+                    "cross_leg_th_correspondence",
+                    "UNSAFE: secret holder must verify T/H locally via verify_btc_msc_preflight_with_local_secret; public proofs alone cannot prove sha256(t)==H",
+                ));
+            }
+        },
     }
 
     // 7. Strict cross-chain timelock ordering margin (SWAP-H2: subtract elapsed BTC funding confs)

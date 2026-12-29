@@ -16,7 +16,8 @@ use mastercoin_swap::adapter::evm_rpc::{
 use mastercoin_swap::dleq::CrossCurveDLEQProof;
 use mastercoin_swap::safety_receipt::{
     fetch_live_evm_escrow_state_for_swap, verify_btc_msc_preflight,
-    verify_btc_usdt_arb_preflight, verify_shielded_vault_preflight, BtcMscFundingOrder,
+    verify_btc_msc_preflight_with_local_secret, verify_btc_usdt_arb_preflight,
+    verify_shielded_vault_preflight, BtcMscCheckerRole, BtcMscFundingOrder,
     BtcMscPreflightInput, BtcUsdtArbPreflightInput, ObservedEvmEscrowState, SafetyReceipt,
     ShieldedVaultPreflightInput, CANONICAL_ARBITRUM_ONE_USDC, CANONICAL_ARBITRUM_ONE_USDT,
     CANONICAL_BASE_USDC, CANONICAL_BASE_USDT, CANONICAL_ETHEREUM_USDC, CANONICAL_ETHEREUM_USDT,
@@ -32,10 +33,12 @@ USAGE:\n\
   mastercoin-preflight btc-msc [FLAGS] [--json]\n\
       Verify BTC Taproot <-> Omni/MSC P2SH HTLC keys, rogue-key guard, absolute CLTV,\n\
       no-Exodus/no-mainnet-witness destinations, timelocks, and both unilateral refunds.\n\
-      Public binding only: --swap-id, --adaptor-presig-r/--adaptor-presig-s,\n\
-      --btc-claim-sighash, committed --omni-preimage-hash. Optional --adaptor-point-ed\n\
-      plus --dleq-proof. Never accepts a raw adaptor secret. Requires explicit\n\
-      --btc-funding-confirmations.\n\n\
+      Public binding: --swap-id, --adaptor-presig-r/--adaptor-presig-s,\n\
+      --btc-claim-sighash, committed --omni-preimage-hash. Requires --role\n\
+      secret-holder|counterparty and explicit --btc-funding-confirmations.\n\
+      Counterparty always REFUSE: it cannot prove sha256(t)==H. Secret holder\n\
+      may pass t only via --adaptor-secret-file (mode 0600) or --adaptor-secret-fd.\n\
+      Never argv. DLEQ is not a T/H substitute.\n\n\
   mastercoin-preflight btc-usdt-arb [FLAGS] [--evm-rpc <url>] [--json]\n\
       Verify BTC Taproot <-> Arbitrum One USDT (or EVM ERC-20/ETH) network parity,\n\
       canonical asset, exact ERC-20 approve cap, 26h Arbitrum force-inclusion margin,\n\
@@ -152,6 +155,65 @@ fn emit_receipt(receipt: &SafetyReceipt, json: bool) -> ExitCode {
     }
 }
 
+fn read_secret_holder_t(args: &[String], role: BtcMscCheckerRole) -> Result<Option<[u8; 32]>, String> {
+    let file = flag_value(args, "--adaptor-secret-file");
+    let fd = flag_value(args, "--adaptor-secret-fd");
+    if file.is_none() && fd.is_none() {
+        return Ok(None);
+    }
+    if role != BtcMscCheckerRole::SecretHolder {
+        return Err(
+            "adaptor secret may be supplied only by --role secret-holder (the party that generated t)"
+                .into(),
+        );
+    }
+    if file.is_some() && fd.is_some() {
+        return Err("pass only one of --adaptor-secret-file or --adaptor-secret-fd".into());
+    }
+    let raw = if let Some(path) = file {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = std::fs::metadata(&path).map_err(|e| format!("stat --adaptor-secret-file: {e}"))?;
+            let mode = meta.permissions().mode() & 0o777;
+            if mode != 0o600 {
+                return Err(format!(
+                    "--adaptor-secret-file must be mode 0600, got {mode:04o}"
+                ));
+            }
+        }
+        std::fs::read(&path).map_err(|e| format!("read --adaptor-secret-file: {e}"))?
+    } else {
+        let n: i32 = fd
+            .unwrap()
+            .parse()
+            .map_err(|_| "invalid --adaptor-secret-fd")?;
+        if n < 0 {
+            return Err("invalid --adaptor-secret-fd".into());
+        }
+        std::fs::read(format!("/dev/fd/{n}")).map_err(|e| format!("read --adaptor-secret-fd: {e}"))?
+    };
+    parse_secret_bytes(&raw)
+}
+
+fn parse_secret_bytes(raw: &[u8]) -> Result<Option<[u8; 32]>, String> {
+    let trimmed = std::str::from_utf8(raw).ok().map(str::trim);
+    let bytes = if raw.len() == 32 {
+        raw.to_vec()
+    } else if let Some(hex_str) = trimmed {
+        hex::decode(hex_str.strip_prefix("0x").unwrap_or(hex_str))
+            .map_err(|e| format!("invalid adaptor secret hex: {e}"))?
+    } else {
+        return Err("adaptor secret must be 32 raw bytes or 64 hex chars".into());
+    };
+    if bytes.len() != 32 {
+        return Err("adaptor secret must be 32 bytes".into());
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes);
+    Ok(Some(out))
+}
+
 fn reject_raw_secret_flags(args: &[String]) -> Result<(), String> {
     for forbidden in [
         "--adaptor-htlc-witness",
@@ -221,6 +283,18 @@ fn run_btc_msc(args: &[String]) -> Result<SafetyReceipt, String> {
     let omni_network = parse_wire_network(
         &flag_value(args, "--omni-network").unwrap_or_else(|| "mainnet".to_string()),
     )?;
+    let checker_role = match req_flag(args, "--role")?
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "secret-holder" | "btc-maker" | "omni-taker" => BtcMscCheckerRole::SecretHolder,
+        "counterparty" | "omni-maker" | "btc-claimant" => BtcMscCheckerRole::Counterparty,
+        other => {
+            return Err(format!(
+                "invalid --role '{other}' (expected secret-holder|counterparty)"
+            ))
+        }
+    };
     let funding_order = match flag_value(args, "--funding-order")
         .unwrap_or_else(|| "omni-first".to_string())
         .to_ascii_lowercase()
@@ -331,6 +405,7 @@ fn run_btc_msc(args: &[String]) -> Result<SafetyReceipt, String> {
         btc_network,
         omni_network,
         funding_order,
+        checker_role,
         current_btc_height,
         btc_funding_confirmations,
         btc_amount_sats,
@@ -360,7 +435,13 @@ fn run_btc_msc(args: &[String]) -> Result<SafetyReceipt, String> {
     };
     input.swap_id = parse_hex_fixed::<32>(&req_flag(args, "--swap-id")?, "--swap-id")?;
 
-    Ok(verify_btc_msc_preflight(&input))
+    match read_secret_holder_t(args, checker_role)? {
+        Some(mut secret) => {
+            let receipt = verify_btc_msc_preflight_with_local_secret(&input, &mut secret);
+            Ok(receipt)
+        }
+        None => Ok(verify_btc_msc_preflight(&input)),
+    }
 }
 
 fn run_btc_usdt_arb(args: &[String]) -> Result<SafetyReceipt, String> {

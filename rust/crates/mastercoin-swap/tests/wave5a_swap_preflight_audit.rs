@@ -8,9 +8,9 @@ use mastercoin_swap::btc_evm_swap::{
     musig2_key_agg, BtcEvmSwapTerms,
 };
 use mastercoin_swap::safety_receipt::{
-    compute_btc_msc_swap_id, verify_btc_msc_preflight, verify_btc_usdt_arb_preflight,
-    BtcMscFundingOrder, BtcMscPreflightInput, BtcUsdtArbPreflightInput, ObservedEvmEscrowState,
-    CANONICAL_ARBITRUM_ONE_USDT,
+    compute_btc_msc_swap_id, verify_btc_msc_preflight, verify_btc_msc_preflight_with_local_secret,
+    verify_btc_usdt_arb_preflight, BtcMscCheckerRole, BtcMscFundingOrder, BtcMscPreflightInput,
+    BtcUsdtArbPreflightInput, ObservedEvmEscrowState, CANONICAL_ARBITRUM_ONE_USDT,
 };
 use mastercoin_swap::secp340::{
     agg_internal_xonly, bip340_adaptor_presign_agg_internal, mul_g_ct, Bip340AdaptorPreSig, Scalar,
@@ -150,6 +150,7 @@ fn swap_c2_and_h2_btc_msc_preflight_requires_cross_leg_binding_and_subtracts_btc
         btc_network: TaprootNetwork::Mainnet,
         omni_network: WireNetwork::Mainnet,
         funding_order: BtcMscFundingOrder::BtcLocksFirst,
+        checker_role: BtcMscCheckerRole::SecretHolder,
         current_btc_height: 890_000,
         btc_funding_confirmations: 0,
         btc_amount_sats: 200_000,
@@ -191,13 +192,39 @@ fn swap_c2_and_h2_btc_msc_preflight_requires_cross_leg_binding_and_subtracts_btc
     };
     base.swap_id = compute_btc_msc_swap_id(&base);
 
-    // 1. Honest public binding + fresh BTC lock -> SAFE_TO_SIGN (no raw secret)
-    let ok = verify_btc_msc_preflight(&base);
+    // 1. Secret holder with local t + fresh BTC lock -> SAFE_TO_SIGN
+    let mut secret = t_bytes;
+    let ok = verify_btc_msc_preflight_with_local_secret(&base, &mut secret);
+    assert_eq!(secret, [0u8; 32]);
     assert!(
         ok.verdict_safe_to_sign,
         "valid BtcLocksFirst input must pass:\n{}",
         ok.render_human()
     );
+
+    // 1b. Counterparty cannot establish sha256(t)==H -> distinct UNSAFE refuse
+    let mut counterparty = base.clone();
+    counterparty.checker_role = BtcMscCheckerRole::Counterparty;
+    let r = verify_btc_msc_preflight(&counterparty);
+    assert!(!r.verdict_safe_to_sign);
+    assert!(r
+        .failed_checks()
+        .iter()
+        .any(|c| c.id == "cross_leg_th_correspondence"));
+
+    // 1c. Attacker-chosen mismatched (T, H) with valid adaptor presig and swap_id -> REFUSE
+    let mut forged = base.clone();
+    forged.omni_preimage_hash = sha256(b"attacker-chosen-unrelated-preimage");
+    forged.swap_id = compute_btc_msc_swap_id(&forged);
+    let mut forged_secret = t_bytes;
+    let r = verify_btc_msc_preflight_with_local_secret(&forged, &mut forged_secret);
+    assert!(!r.verdict_safe_to_sign);
+    assert!(r
+        .failed_checks()
+        .iter()
+        .any(|c| c.id == "cross_leg_th_correspondence"));
+    let r = verify_btc_msc_preflight(&forged);
+    assert!(!r.verdict_safe_to_sign);
 
     // 2. SWAP-C2: Missing public adaptor pre-signature -> REFUSE_TO_SIGN
     let mut unbound = base.clone();

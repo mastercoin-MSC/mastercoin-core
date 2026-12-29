@@ -19,9 +19,10 @@ use mastercoin_swap::monero_leg::keccak256;
 use mastercoin_swap::omni_p2sh_spend::EXODUS_ADDRESS;
 use mastercoin_swap::safety_receipt::{
     compute_btc_msc_swap_id, fetch_live_evm_escrow_state, verify_btc_msc_preflight,
-    verify_btc_usdt_arb_preflight, verify_shielded_vault_preflight, BtcMscFundingOrder,
-    BtcMscPreflightInput, BtcUsdtArbPreflightInput, ObservedEvmEscrowState,
-    ShieldedVaultPreflightInput, CANONICAL_ARBITRUM_ONE_USDT,
+    verify_btc_msc_preflight_with_local_secret, verify_btc_usdt_arb_preflight,
+    verify_shielded_vault_preflight, BtcMscCheckerRole, BtcMscFundingOrder,
+    BtcMscPreflightInput, BtcUsdtArbPreflightInput,
+    ObservedEvmEscrowState, ShieldedVaultPreflightInput, CANONICAL_ARBITRUM_ONE_USDT,
 };
 use mastercoin_swap::secp340::{
     agg_internal_xonly, bip340_adaptor_presign_agg_internal, mul_g_ct, point_add, AffinePoint,
@@ -96,6 +97,7 @@ fn valid_btc_msc_input() -> BtcMscPreflightInput {
         btc_network: TaprootNetwork::Mainnet,
         omni_network: WireNetwork::Mainnet,
         funding_order: BtcMscFundingOrder::OmniLocksFirst,
+        checker_role: BtcMscCheckerRole::SecretHolder,
         current_btc_height: 890_000,
         btc_funding_confirmations: 0,
         btc_amount_sats: 200_000,
@@ -219,7 +221,10 @@ fn valid_shielded_vault_input() -> ShieldedVaultPreflightInput {
 fn test_btc_msc_preflight_happy_and_adversarial_matrix() {
     // 1. Happy path
     let good = valid_btc_msc_input();
-    let receipt = verify_btc_msc_preflight(&good);
+    let mut secret = mastercoin_swap::secp340::Scalar::from_be_bytes_mod_n(&sha256(b"pf-adaptor-t"))
+        .to_be_bytes();
+    let receipt = verify_btc_msc_preflight_with_local_secret(&good, &mut secret);
+    assert_eq!(secret, [0u8; 32], "local secret must be zeroized");
     assert!(
         receipt.verdict_safe_to_sign,
         "valid BTC<->MSC swap must pass:\n{}",
@@ -231,7 +236,10 @@ fn test_btc_msc_preflight_happy_and_adversarial_matrix() {
     // 2. Cross-network mixing (Mainnet BTC + Testnet Omni) -> REFUSE
     let mut mixed = good.clone();
     mixed.omni_network = WireNetwork::Testnet;
-    let r = verify_btc_msc_preflight(&mixed);
+    mixed.swap_id = mastercoin_swap::safety_receipt::compute_btc_msc_swap_id(&mixed);
+    let mut mixed_secret =
+        mastercoin_swap::secp340::Scalar::from_be_bytes_mod_n(&sha256(b"pf-adaptor-t")).to_be_bytes();
+    let r = verify_btc_msc_preflight_with_local_secret(&mixed, &mut mixed_secret);
     assert!(!r.verdict_safe_to_sign);
     assert!(r.failed_checks().iter().any(|c| c.id == "network_parity"));
 
@@ -796,9 +804,26 @@ fn test_mastercoin_preflight_cli_live_rpc_and_exit_codes() {
 
     // 3. CLI `btc-msc` happy path (EXIT 0) and Exodus trap (EXIT 2)
     let msc = valid_btc_msc_input();
+    let secret_path = std::env::temp_dir().join(format!(
+        "msc-preflight-t-{}.hex",
+        std::process::id()
+    ));
+    let adaptor_t = mastercoin_swap::secp340::Scalar::from_be_bytes_mod_n(&sha256(b"pf-adaptor-t"))
+        .to_be_bytes();
+    std::fs::write(&secret_path, hex::encode(&adaptor_t)).expect("write secret");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod 0600");
+    }
     let msc_ok = Command::new(bin)
         .args([
             "btc-msc",
+            "--role",
+            "secret-holder",
+            "--adaptor-secret-file",
+            secret_path.to_str().unwrap(),
             "--current-btc-height",
             &msc.current_btc_height.to_string(),
             "--btc-sats",
@@ -876,6 +901,8 @@ fn test_mastercoin_preflight_cli_live_rpc_and_exit_codes() {
     let missing_confs = Command::new(bin)
         .args([
             "btc-msc",
+            "--role",
+            "secret-holder",
             "--current-btc-height",
             &msc.current_btc_height.to_string(),
             "--btc-sats",
@@ -916,6 +943,8 @@ fn test_mastercoin_preflight_cli_live_rpc_and_exit_codes() {
     let mismatch = Command::new(bin)
         .args([
             "btc-msc",
+            "--role",
+            "counterparty",
             "--current-btc-height",
             &bad_id.current_btc_height.to_string(),
             "--btc-sats",
