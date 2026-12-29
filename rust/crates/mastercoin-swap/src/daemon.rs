@@ -4186,6 +4186,9 @@ pub struct LiveBtcXmrTakerParams {
     pub maker_refund_fee_sats: u64,
     pub poll_interval: Duration,
     pub timeout: Duration,
+    /// When true, persist the funded taker journal and return before claiming BTC.
+    /// Used by the refund path so the maker can CSV-refund and the taker can resume.
+    pub hold_before_claim: bool,
 }
 
 /// Completed outcome of a live on-chain **BTC <-> XMR** Taker swap.
@@ -4951,6 +4954,25 @@ impl TakerSwapClient {
             None,
             Some((&xmr_funding.txid, Some(xmr_funding.restore_height))),
         )?;
+
+        if params.hold_before_claim {
+            zeroize_bytes(&mut t_be);
+            return Ok(LiveBtcXmrSwapOutcome {
+                swap_id: proposal.swap_id,
+                btc_network: quote.btc_network,
+                xmr_network: quote.xmr_network,
+                btc_amount_sats: quote.btc_amount_sats,
+                xmr_amount_piconero: quote.xmr_amount_piconero,
+                btc_p2tr_address: expected_desc.address,
+                xmr_lock_address: proposal.xmr_lock_address.clone(),
+                btc_funding_txid: btc_funding.txid,
+                btc_funding_vout: btc_funding.vout,
+                xmr_lock_txid: xmr_funding.txid,
+                xmr_restore_height: xmr_funding.restore_height,
+                btc_claim_txid: String::new(),
+                maker_notified: false,
+            });
+        }
 
         // Poll Maker for the live claim adaptor pre-signature (Maker waits for XMR confirmations).
         let deadline = Instant::now() + params.timeout;
