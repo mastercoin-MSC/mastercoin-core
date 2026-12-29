@@ -159,11 +159,12 @@ fn classify_spending_tx(
         .ok()?;
     let raw = hex::decode(&raw_hex).ok()?;
     let tx = Transaction::deserialize(&raw).ok()?;
+    // Fail closed on a tx that does not spend this swap's funding
+    // outpoint; never classify some other input's witness.
     let inp = tx
         .inputs
         .iter()
-        .find(|i| i.previous_output == leg.funding_outpoint)
-        .or_else(|| tx.inputs.first())?;
+        .find(|i| i.previous_output == leg.funding_outpoint)?;
     Some(classify_spend_witness(
         &inp.witness,
         &leg.descriptor.refund_script,
@@ -171,19 +172,69 @@ fn classify_spending_tx(
     ))
 }
 
+/// Maximum blocks a spend scan may walk when the journal has no
+/// funding height. Bounds watchtower work per tick; a spend older
+/// than the window stays undiscovered (fail closed) until an
+/// operator backfills `btc_funding_height`.
+const MAX_SPEND_SCAN_BLOCKS: u64 = 2016;
+
+/// Start height for a funding-spend scan: the journaled funding
+/// height when present, otherwise a bounded recent window ending
+/// at `tip`. Never an unbounded walk to genesis on a tall chain.
+fn scan_start_height(funding_height: Option<u64>, tip: u64) -> u64 {
+    match funding_height {
+        Some(h) => h.min(tip),
+        None => tip.saturating_sub(MAX_SPEND_SCAN_BLOCKS),
+    }
+}
+
+/// Whether the funding UTXO is provably spent: `gettxout` with
+/// `include_mempool = true` returning `Ok(None)` means neither the
+/// active chain nor the mempool holds it unspent. Any other outcome
+/// (unspent, RPC error, missing funding txid) is not proof of a
+/// spend, so callers must not scan or settle on it.
+fn funding_utxo_provably_spent(rec: &SwapJournalRecord, btc_rpc: &BitcoinRpcClient) -> bool {
+    let Some(funding_txid) = rec.btc_funding_txid.as_deref().filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let funding_vout = rec.btc_funding_vout.unwrap_or(0);
+    matches!(btc_rpc.get_tx_out(funding_txid, funding_vout), Ok(None))
+}
+
+/// Bounded scan for the transaction spending the funding outpoint.
+/// Callers must already know (or have just proven via
+/// [`funding_utxo_provably_spent`]) that the UTXO is spent, because
+/// the scan itself walks the mempool and blocks.
+fn find_funding_spend_bounded(
+    rec: &SwapJournalRecord,
+    btc_rpc: &BitcoinRpcClient,
+) -> Result<Option<(String, Option<String>)>, SwapError> {
+    let funding_txid = rec.btc_funding_txid.as_deref().unwrap_or_default();
+    if funding_txid.is_empty() {
+        return Ok(None);
+    }
+    let funding_vout = rec.btc_funding_vout.unwrap_or(0);
+    let tip = btc_rpc.get_block_count()?;
+    let start_h = scan_start_height(rec.btc_funding_height, tip);
+    btc_rpc.find_spending_txid_with_block(funding_txid, funding_vout, start_h)
+}
+
 /// Rediscover the transaction that actually spends the funding
 /// outpoint when it differs from a recorded (e.g. still 0-conf)
 /// `recorded_txid`. `None` when no different spend is found or the
 /// scan fails, so callers keep their previous waiting behaviour.
+/// The 1-RPC `gettxout` precheck runs first: an unspent UTXO (in
+/// chain or mempool) proves there is no other spend to find, so
+/// the mempool/block scan never runs for still-unspent swaps.
 fn rediscover_funding_spend(
     rec: &SwapJournalRecord,
     btc_rpc: &BitcoinRpcClient,
     recorded_txid: &str,
 ) -> Option<(String, Option<String>)> {
-    let funding_txid = rec.btc_funding_txid.as_deref().filter(|s| !s.is_empty())?;
-    let funding_vout = rec.btc_funding_vout.unwrap_or(0);
-    let start_h = rec.btc_funding_height.unwrap_or(0);
-    match btc_rpc.find_spending_txid_with_block(funding_txid, funding_vout, start_h) {
+    if !funding_utxo_provably_spent(rec, btc_rpc) {
+        return None;
+    }
+    match find_funding_spend_bounded(rec, btc_rpc) {
         Ok(Some((txid, bhash))) if txid != recorded_txid => Some((txid, bhash)),
         _ => None,
     }
@@ -199,10 +250,7 @@ fn scrub_after_observed_spend(
     let observed = match observe_confirmed_spend(btc_rpc, txid, block_hash, floor) {
         Ok(v) => v,
         Err(_) if block_hash.is_none() => {
-            let funding_txid = rec.btc_funding_txid.as_deref().unwrap_or_default();
-            let funding_vout = rec.btc_funding_vout.unwrap_or(0);
-            let start_h = rec.btc_funding_height.unwrap_or(0);
-            match btc_rpc.find_spending_txid_with_block(funding_txid, funding_vout, start_h)? {
+            match find_funding_spend_bounded(rec, btc_rpc)? {
                 Some((found_txid, found_bhash)) => observe_confirmed_spend(
                     btc_rpc,
                     &found_txid,
@@ -972,6 +1020,27 @@ fn completed_taker_refund_sig_from_journal(
     Ok((taker_refund_xonly, completed))
 }
 
+/// Broadcast the taker's deterministically rebuilt claim, branching
+/// on the journaled asset: an `L1Omni` presig commits to the Omni
+/// Class C claim template (`OmniPropertyLeg::claim_sighash`), so it
+/// must be completed against that template — completing it against
+/// the plain BTC template fails BIP-340 verification every time.
+/// Callers must have proven the funding UTXO unspent, a journaled
+/// presig present, and a non-empty claim destination.
+fn broadcast_journaled_taker_claim(
+    btc_rpc: &BitcoinRpcClient,
+    rec: &SwapJournalRecord,
+    leg: &BitcoinTaprootLeg,
+    t_be: &[u8; 32],
+) -> Result<BroadcastTxResult, SwapError> {
+    if let Some(omni_meta) = rec.omni_property {
+        let omni_leg = rebuild_omni_leg_from_journal(rec, omni_meta)?;
+        broadcast_omni_taproot_claim(btc_rpc, &omni_leg, t_be)
+    } else {
+        broadcast_taproot_claim(btc_rpc, leg, t_be)
+    }
+}
+
 /// Resume a persisted swap (`L1Btc`, `L1Omni`, or `ShieldedPool`) after a crash/restart:
 /// - **ShieldedPool mode:**
 ///   * If `force_refund == true`, executes `POST /v2/swap/refund` on `ShieldedPoolServer`.
@@ -1063,9 +1132,17 @@ pub fn resume_swap_from_journal(
         return Ok(rec);
     }
 
+    // A spend rediscovered by the early `BtcRefundBroadcast` handler,
+    // forwarded (with its block hash) to Maker claim recovery below so
+    // `-txindex=0` nodes need no second scan.
+    let mut prediscovered_spend: Option<(String, Option<String>)> = None;
+
     // Broadcast-but-unconfirmed CSV refund: re-check the confirmation floor
     // before any terminal transition. Watchtower must keep polling this phase.
-    if rec.phase == SwapPhase::BtcRefundBroadcast {
+    // Maker-only: only Maker code broadcasts a CSV refund, and a Taker
+    // record in this phase must keep its own claim/refund recovery below
+    // instead of being settled (and scrubbed) as a Maker refund.
+    if rec.role == SwapRole::Maker && rec.phase == SwapPhase::BtcRefundBroadcast {
         if let Some(refund_txid) = rec.btc_refund_txid.clone() {
             match observe_confirmed_spend(
                 btc_rpc,
@@ -1080,12 +1157,21 @@ pub fn resume_swap_from_journal(
                     return Ok(rec);
                 }
                 Ok(None) => {
-                    // The recorded refund is still below the floor
-                    // (incl. 0-conf). It may never confirm because a
-                    // different transaction actually spent the funding
-                    // outpoint (a replaced refund, or the counterparty's
-                    // claim winning the race). Rediscover the real
-                    // spend before waiting on the stale txid again.
+                    // The recorded refund is still below the floor.
+                    // At >= 1 confirmation it is in the active chain,
+                    // so no different tx can spend the same outpoint
+                    // there: keep waiting without rescanning the whole
+                    // mempool/chain on every watchtower tick. Only a
+                    // 0-conf (or unlookupable) recorded refund may have
+                    // been displaced by a different spend (a replaced
+                    // refund, or the counterparty's claim winning the
+                    // race); rediscover the real spend then.
+                    let recorded_confs =
+                        btc_rpc.get_raw_transaction_confirmations_in_block(&refund_txid, None);
+                    if matches!(recorded_confs, Ok(confs) if confs >= 1) {
+                        journal.save(&rec)?;
+                        return Ok(rec);
+                    }
                     match rediscover_funding_spend(&rec, btc_rpc, &refund_txid) {
                         Some((found_txid, found_bhash)) => match classify_spending_tx(
                             &rec,
@@ -1107,9 +1193,13 @@ pub fn resume_swap_from_journal(
                                 // Counterparty claim, not our refund:
                                 // adopt it and fall through to the claim
                                 // recovery below. Never settle/scrub as
-                                // a refund on a claim spend.
-                                rec.btc_claim_txid = Some(found_txid);
-                                rec.btc_refund_txid = None;
+                                // a refund on a claim spend. Keep the
+                                // recorded refund txid until the claim
+                                // reaches the floor: if the claim is
+                                // evicted/reorged and our refund later
+                                // confirms, recovery must still find it.
+                                rec.btc_claim_txid = Some(found_txid.clone());
+                                prediscovered_spend = Some((found_txid, found_bhash));
                                 journal.save(&rec)?;
                             }
                             _ => {
@@ -1121,8 +1211,28 @@ pub fn resume_swap_from_journal(
                             }
                         },
                         None => {
-                            journal.save(&rec)?;
-                            return Ok(rec);
+                            // No different spend exists. When the
+                            // caller demands a refund (watchtower
+                            // `force_refund`) and `gettxout`
+                            // (include_mempool) proves the funding
+                            // UTXO unspent again — e.g. the recorded
+                            // refund was reorged out or evicted, which
+                            // `-txindex=1` nodes still report as
+                            // `Ok(0)` — fall through so the refund is
+                            // rebroadcast instead of waiting forever
+                            // on a dead txid.
+                            let funding_txid =
+                                rec.btc_funding_txid.as_deref().unwrap_or_default();
+                            let funding_vout = rec.btc_funding_vout.unwrap_or(0);
+                            let provably_unspent = !funding_txid.is_empty()
+                                && matches!(
+                                    btc_rpc.get_tx_out(funding_txid, funding_vout),
+                                    Ok(Some(_))
+                                );
+                            if !(force_refund && provably_unspent) {
+                                journal.save(&rec)?;
+                                return Ok(rec);
+                            }
                         }
                     }
                 }
@@ -1159,17 +1269,46 @@ pub fn resume_swap_from_journal(
                         let _ = journal.save(&rec);
                     }
                 }
-                return Err(SwapError::InvalidState(
-                    "swap funding UTXO is still unspent and force_refund=false".to_string(),
-                ));
-            }
-            let start_h = rec.btc_funding_height.unwrap_or(0);
-            match btc_rpc.find_spending_txid_with_block(funding_txid, funding_vout, start_h)? {
-                Some((txid, bhash)) => (txid, bhash),
-                None => {
+                // Crash window: the taker journaled its claim presig
+                // and adaptor secret and already entered `BtcClaimed`,
+                // but crashed before persisting `btc_claim_txid`. The
+                // UTXO is provably unspent (chain + mempool), so no
+                // claim reached the network: rebuild and broadcast it
+                // now instead of failing recovery on every tick.
+                let claim_dest_ready = rec
+                    .btc_claim_dest_spk
+                    .as_ref()
+                    .map(|s| !s.is_empty())
+                    .unwrap_or(false);
+                if rec.phase == SwapPhase::BtcClaimed
+                    && rec.presig.is_some()
+                    && claim_dest_ready
+                {
+                    if let Some(t_be) = rec.secrets.adaptor_secret_be {
+                        let rebroadcast = broadcast_journaled_taker_claim(btc_rpc, &rec, &leg, &t_be)?;
+                        rec.btc_claim_txid = Some(rebroadcast.txid.clone());
+                        journal.save(&rec)?;
+                        (rebroadcast.txid, None)
+                    } else {
+                        return Err(SwapError::InvalidState(
+                            "swap funding UTXO is still unspent and force_refund=false"
+                                .to_string(),
+                        ));
+                    }
+                } else {
                     return Err(SwapError::InvalidState(
                         "swap funding UTXO is still unspent and force_refund=false".to_string(),
                     ));
+                }
+            } else {
+                match find_funding_spend_bounded(&rec, btc_rpc)? {
+                    Some((txid, bhash)) => (txid, bhash),
+                    None => {
+                        return Err(SwapError::InvalidState(
+                            "swap funding UTXO is still unspent and force_refund=false"
+                                .to_string(),
+                        ));
+                    }
                 }
             }
         };
@@ -1187,18 +1326,33 @@ pub fn resume_swap_from_journal(
         // closed rather than broadcast a bogus claim.
         if rec.btc_refund_txid.is_none() && spend_bhash.is_none() {
             if let Some(claim_txid) = rec.btc_claim_txid.clone() {
+                // `Ok(0)` counts as unknown, not just `Err`: on a
+                // `-txindex=1` node a reorged-out/evicted claim is
+                // still locatable and reports 0 confirmations. The
+                // `gettxout` check below (include_mempool) is the
+                // authority: `Ok(Some(_))` proves the claim is in
+                // neither the chain nor the mempool, while a live
+                // mempool claim reports the UTXO spent and is never
+                // double-broadcast.
                 let claim_unknown = claim_txid == spend_txid
-                    && btc_rpc
-                        .get_raw_transaction_confirmations_in_block(&claim_txid, None)
-                        .is_err();
+                    && matches!(
+                        btc_rpc.get_raw_transaction_confirmations_in_block(&claim_txid, None),
+                        Err(_) | Ok(0)
+                    );
                 if claim_unknown {
                     let funding_txid = rec.btc_funding_txid.as_deref().unwrap_or_default();
                     let funding_vout = rec.btc_funding_vout.unwrap_or(0);
                     let still_unspent =
                         matches!(btc_rpc.get_tx_out(funding_txid, funding_vout), Ok(Some(_)));
-                    if still_unspent && rec.presig.is_some() {
+                    let claim_dest_ready = rec
+                        .btc_claim_dest_spk
+                        .as_ref()
+                        .map(|s| !s.is_empty())
+                        .unwrap_or(false);
+                    if still_unspent && rec.presig.is_some() && claim_dest_ready {
                         if let Some(t_be) = rec.secrets.adaptor_secret_be {
-                            let rebroadcast = broadcast_taproot_claim(btc_rpc, &leg, &t_be)?;
+                            let rebroadcast =
+                                broadcast_journaled_taker_claim(btc_rpc, &rec, &leg, &t_be)?;
                             rec.btc_claim_txid = Some(rebroadcast.txid.clone());
                             spend_txid = rebroadcast.txid;
                             journal.save(&rec)?;
@@ -1215,20 +1369,33 @@ pub fn resume_swap_from_journal(
                 .get_raw_transaction_confirmations_in_block(&spend_txid, spend_bhash.as_deref())
             {
                 Ok(confs) if confs >= min_confs => break,
-                Ok(_) => {}
-                Err(_) => {
-                    // SWAP-H4: `-txindex=0` lookup of a recorded txid without
-                    // `block_hash` fails once confirmed; rescan from funding height.
-                    if spend_bhash.is_none() {
-                        let funding_txid = rec.btc_funding_txid.as_deref().unwrap_or_default();
-                        let funding_vout = rec.btc_funding_vout.unwrap_or(0);
-                        let start_h = rec.btc_funding_height.unwrap_or(0);
-                        if let Ok(Some((found_txid, found_bhash))) = btc_rpc
-                            .find_spending_txid_with_block(funding_txid, funding_vout, start_h)
+                Ok(confs) if confs >= 1 => {
+                    // In the active chain below the floor: no other
+                    // tx can spend this outpoint there. Just wait.
+                }
+                Ok(_) | Err(_) => {
+                    // 0-conf or unlookupable (incl. SWAP-H4
+                    // `-txindex=0` lookups without `block_hash`, and
+                    // reorged-out txs a `-txindex=1` node still
+                    // reports at `Ok(0)`): the recorded spend may
+                    // have been displaced by a competing confirmed
+                    // spend (Maker CSV refund, or an RBF replacement).
+                    // Rescan regardless of any stale `spend_bhash`,
+                    // but only when `gettxout` proves the UTXO spent
+                    // — an unspent UTXO has no spend to find, and
+                    // scanning for one every tick would walk the
+                    // whole mempool/chain. Without this the taker
+                    // polls a dead txid forever and never learns the
+                    // maker share revealed by a confirmed refund.
+                    if funding_utxo_provably_spent(&rec, btc_rpc) {
+                        if let Ok(Some((found_txid, found_bhash))) =
+                            find_funding_spend_bounded(&rec, btc_rpc)
                         {
-                            spend_txid = found_txid;
-                            spend_bhash = found_bhash;
-                            continue;
+                            if found_txid != spend_txid || found_bhash != spend_bhash {
+                                spend_txid = found_txid;
+                                spend_bhash = found_bhash;
+                                continue;
+                            }
                         }
                     }
                 }
@@ -1253,9 +1420,10 @@ pub fn resume_swap_from_journal(
             .inputs
             .iter()
             .find(|inp| inp.previous_output == leg.funding_outpoint)
-            .or_else(|| tx.inputs.first())
             .ok_or_else(|| {
-                SwapError::InvalidProof(format!("spending tx {spend_txid} has no inputs"))
+                SwapError::InvalidProof(format!(
+                    "spending tx {spend_txid} does not spend the swap funding outpoint"
+                ))
             })?;
 
         if spend_input.witness.len() == 1 && is_taproot_schnorr_sig(&spend_input.witness[0]) {
@@ -1392,7 +1560,6 @@ pub fn resume_swap_from_journal(
     // funding UTXO is still unspent (MSC-HIGH-01). If the Taker already claimed on-chain while
     // the Maker was offline, do NOT deadlock retrying a rejected refund — fall through to
     // spending-tx inspection and XMR sweep!
-    let mut prediscovered_spend: Option<(String, Option<String>)> = None;
     if force_refund {
         let funding_txid = rec.btc_funding_txid.as_deref().unwrap_or_default();
         let funding_vout = rec.btc_funding_vout.unwrap_or(0);
@@ -1404,10 +1571,7 @@ pub fn resume_swap_from_journal(
 
         if utxo_already_spent {
             let leg = rebuild_taproot_leg_from_journal(&rec)?;
-            let start_h = rec.btc_funding_height.unwrap_or(0);
-            if let Some((spend_txid, spend_bhash)) =
-                btc_rpc.find_spending_txid_with_block(funding_txid, funding_vout, start_h)?
-            {
+            if let Some((spend_txid, spend_bhash)) = find_funding_spend_bounded(&rec, btc_rpc)? {
                 // Distinguish our own previously-broadcast CSV refund (crash before journal save)
                 // from the Taker's key-path claim.
                 if let Ok(raw_hex) =
@@ -1419,7 +1583,6 @@ pub fn resume_swap_from_journal(
                                 .inputs
                                 .iter()
                                 .find(|inp| inp.previous_output == leg.funding_outpoint)
-                                .or_else(|| tx.inputs.first())
                                 .map(|inp| {
                                     inp.witness.len() == 4
                                         && inp.witness[2] == leg.descriptor.refund_script
@@ -1525,15 +1688,15 @@ pub fn resume_swap_from_journal(
                         Ok(confs) if confs > 0
                     ) {
                         (Some(txid.clone()), None)
+                    } else if !funding_utxo_provably_spent(&rec, btc_rpc) {
+                        // 1-RPC precheck: the UTXO is unspent in
+                        // chain + mempool (normal 0-conf wait, or an
+                        // evicted claim), so no different spend
+                        // exists. Skip the mempool/block scan entirely
+                        // and keep waiting on the recorded txid.
+                        (Some(txid.clone()), None)
                     } else {
-                        let funding_txid = rec.btc_funding_txid.as_deref().unwrap_or_default();
-                        let funding_vout = rec.btc_funding_vout.unwrap_or(0);
-                        let start_h = rec.btc_funding_height.unwrap_or(0);
-                        match btc_rpc.find_spending_txid_with_block(
-                            funding_txid,
-                            funding_vout,
-                            start_h,
-                        )? {
+                        match find_funding_spend_bounded(&rec, btc_rpc)? {
                             Some((found_txid, found_bhash)) => (Some(found_txid), found_bhash),
                             None => (Some(txid.clone()), None),
                         }
@@ -1558,12 +1721,7 @@ pub fn resume_swap_from_journal(
                                 .to_string(),
                         ));
                     }
-                    let start_h = rec.btc_funding_height.unwrap_or(0);
-                    match btc_rpc.find_spending_txid_with_block(
-                        funding_txid,
-                        funding_vout,
-                        start_h,
-                    )? {
+                    match find_funding_spend_bounded(&rec, btc_rpc)? {
                         Some((txid, bhash)) => (Some(txid), bhash),
                         None => (None, None),
                     }
@@ -1818,7 +1976,7 @@ pub fn extract_secret_from_shielded_pool_claim(
 
 #[cfg(test)]
 mod spend_classification_tests {
-    use super::{classify_spend_witness, SpendKind};
+    use super::{classify_spend_witness, scan_start_height, SpendKind, MAX_SPEND_SCAN_BLOCKS};
 
     const SCRIPT: &[u8] = b"expected-refund-script";
     const CB: &[u8] = b"expected-control-block";
@@ -1829,7 +1987,9 @@ mod spend_classification_tests {
             classify_spend_witness(&[vec![0xAA; 64]], SCRIPT, CB),
             SpendKind::Claim
         );
-        // 65-byte form is claim only with the SIGHASH_DEFAULT annex byte.
+        // 65-byte form is a claim only with a trailing 0x01
+        // (SIGHASH_ALL) sighash-type byte; the 64-byte form is the
+        // implicit SIGHASH_DEFAULT signature our own claims carry.
         let mut sig65 = vec![0xAA; 65];
         sig65[64] = 0x01;
         assert_eq!(
@@ -1872,7 +2032,27 @@ mod spend_classification_tests {
     }
 
     #[test]
+    fn scan_start_height_is_bounded_without_funding_height() {
+        // Journaled height wins, clamped to the tip.
+        assert_eq!(scan_start_height(Some(123), 500), 123);
+        assert_eq!(scan_start_height(Some(900), 500), 500);
+        // No journaled height: bounded recent window, never genesis
+        // on a tall chain. Literal bound, not the constant itself:
+        // a mutation raising the window must fail here.
+        assert_eq!(MAX_SPEND_SCAN_BLOCKS, 2016);
+        assert_eq!(scan_start_height(None, 900_000), 900_000 - 2016);
+        assert_eq!(scan_start_height(None, 100), 0);
+    }
+
+    #[test]
     fn malformed_witnesses_classify_as_other() {
+        // 65-byte sig without the SIGHASH_ALL trailing byte is not a claim.
+        let mut sig65_bad = vec![0xAA; 65];
+        sig65_bad[64] = 0x02;
+        assert_eq!(
+            classify_spend_witness(&[sig65_bad], SCRIPT, CB),
+            SpendKind::Other
+        );
         assert_eq!(classify_spend_witness(&[], SCRIPT, CB), SpendKind::Other);
         assert_eq!(
             classify_spend_witness(&[vec![0xAA; 63]], SCRIPT, CB),

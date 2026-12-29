@@ -28,15 +28,19 @@ use std::time::Duration;
 use mastercoin_swap::btc_rpc::BitcoinRpcClient;
 use mastercoin_swap::dleq::generate_adaptor_secret;
 use mastercoin_swap::journal::{
-    SwapJournal, SwapJournalRecord, SwapJournalSecrets, SwapPhase, SwapRole,
+    OmniJournalMeta, SwapJournal, SwapJournalRecord, SwapJournalSecrets, SwapPhase, SwapRole,
     JOURNAL_SCHEMA_VERSION,
 };
 use mastercoin_swap::live::resume_swap_from_journal;
-use mastercoin_swap::monero_leg::MoneroNetwork;
+use mastercoin_swap::monero_leg::{
+    combine_monero_spend_keys_from_shares_be, monero_public_from_secret_le, MoneroNetwork,
+};
+use mastercoin_swap::omni_leg::OmniPropertyLeg;
 use mastercoin_swap::secp340::{bip340_adaptor_presign, mul_g_ct, taproot_tweak_seckey, Scalar};
 use mastercoin_swap::swap_leg::SwapLeg;
 use mastercoin_swap::taproot_leg::{
-    presign_refund_adaptor, BitcoinTaprootLeg, TaprootLockDescriptor, TaprootNetwork,
+    complete_refund_adaptor, presign_refund_adaptor, BitcoinTaprootLeg, TaprootLockDescriptor,
+    TaprootNetwork,
 };
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::{hex, OutPoint, Transaction, TxIn, TxOut};
@@ -71,18 +75,58 @@ impl MockHttpServer {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                        let mut buf = vec![0u8; 65536];
-                        let n = stream.read(&mut buf).unwrap_or(0);
-                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                        let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
-                        let resp_body = handler(body);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        // Read the full request: headers first, then
+                        // exactly Content-Length body bytes. A single
+                        // read() can truncate the JSON body, and
+                        // dropping the socket without a write shutdown
+                        // aborts the client on Windows (os error 10053).
+                        let mut buf: Vec<u8> = Vec::new();
+                        let mut chunk = [0u8; 8192];
+                        let body_start = loop {
+                            if let Some(pos) = buf
+                                .windows(4)
+                                .position(|w| w == b"\r\n\r\n")
+                                .map(|p| p + 4)
+                            {
+                                break pos;
+                            }
+                            match stream.read(&mut chunk) {
+                                Ok(0) | Err(_) => break buf.len(),
+                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                            }
+                        };
+                        let headers = String::from_utf8_lossy(&buf[..body_start]).to_string();
+                        let content_len = headers
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        while buf.len() < body_start + content_len {
+                            match stream.read(&mut chunk) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                            }
+                        }
+                        let body_end = if content_len > 0 {
+                            (body_start + content_len).min(buf.len())
+                        } else {
+                            buf.len()
+                        };
+                        let body =
+                            String::from_utf8_lossy(&buf[body_start..body_end]).to_string();
+                        let resp_body = handler(&body);
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                             resp_body.len(),
                             resp_body
                         );
                         let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(2));
@@ -149,6 +193,12 @@ struct MockNode {
     utxo_spk_hex: String,
     sendraw_count: usize,
     sendraw_confs: u64,
+    /// Scan-cost probes: a recovery path that rescans the mempool or
+    /// blocks when a 1-RPC `gettxout` precheck (or a >= 1-conf
+    /// recorded spend) already settles the question must fail tests.
+    gettxout_calls: usize,
+    mempool_calls: usize,
+    getblock_calls: usize,
 }
 
 fn spawn_mock_node(node: MockNode) -> (MockHttpServer, Arc<Mutex<MockNode>>) {
@@ -157,6 +207,7 @@ fn spawn_mock_node(node: MockNode) -> (MockHttpServer, Arc<Mutex<MockNode>>) {
     let server = MockHttpServer::start(move |body| {
         let mut st = bg.lock().unwrap();
         if body.contains(r#""method":"gettxout""#) {
+            st.gettxout_calls += 1;
             if st.utxo_present {
                 return format!(
                     r#"{{"result":{{"confirmations":6,"value":0.00100000,"scriptPubKey":{{"hex":"{}"}}}},"error":null,"id":"m"}}"#,
@@ -179,6 +230,7 @@ fn spawn_mock_node(node: MockNode) -> (MockHttpServer, Arc<Mutex<MockNode>>) {
                 .to_string();
         }
         if body.contains(r#""method":"getrawmempool""#) {
+            st.mempool_calls += 1;
             let ids: Vec<String> = st.mempool.iter().map(|id| format!(r#""{id}""#)).collect();
             return format!(r#"{{"result":[{}],"error":null,"id":"m"}}"#, ids.join(","));
         }
@@ -189,6 +241,7 @@ fn spawn_mock_node(node: MockNode) -> (MockHttpServer, Arc<Mutex<MockNode>>) {
             return format!(r#"{{"result":"{}","error":null,"id":"m"}}"#, st.block_hash);
         }
         if body.contains(r#""method":"getblock""#) {
+            st.getblock_calls += 1;
             let ids: Vec<String> =
                 st.block_txids.iter().map(|id| format!(r#""{id}""#)).collect();
             return format!(
@@ -224,6 +277,17 @@ struct Fixture {
     refund_a_hex: String,
     refund_b_txid: String,
     refund_b_hex: String,
+    /// Real dual-key CSV refund (valid witnesses) for taker
+    /// maker-share extraction tests.
+    real_refund_txid: String,
+    real_refund_hex: String,
+    /// Omni (`L1Omni`) claim artifacts: presig/sighash/tx over the
+    /// Class C claim template, NOT the plain BTC template.
+    omni_presig: mastercoin_swap::secp340::Bip340AdaptorPreSig,
+    omni_claim_sighash: [u8; 32],
+    omni_claim_txid: String,
+    omni_property_id: u32,
+    omni_property_amount: u64,
     spk_hex: String,
     block_hash: String,
 }
@@ -260,7 +324,13 @@ fn build_fixture(tag: &str, role: SwapRole, phase: SwapPhase) -> Fixture {
     let internal_sk = Scalar::from_be_bytes_mod_n(&sha256(b"redisc-internal"));
     let maker_refund_sk = Scalar::from_be_bytes_mod_n(&sha256(b"redisc-maker-refund"));
     let taker_refund_sk = Scalar::from_be_bytes_mod_n(&sha256(b"redisc-taker-refund"));
-    let maker_share_sk = Scalar::from_be_bytes_mod_n(&sha256(b"redisc-maker-share"));
+    // The maker share must be canonical on BOTH curves (it is a
+    // secp256k1 adaptor share and half of the Ed25519 XMR spend
+    // key), so keep it well below Ed25519 L (~2^252).
+    let mut maker_share_bytes = sha256(b"redisc-maker-share");
+    maker_share_bytes[0] = 0;
+    maker_share_bytes[1] &= 0x0f;
+    let maker_share_sk = Scalar::from_be_bytes_mod_n(&maker_share_bytes);
     let (secret, t_secp, t_ed) = generate_adaptor_secret();
     let t_scalar = secret.to_secp_scalar();
     let t_be = t_scalar.to_be_bytes();
@@ -325,6 +395,68 @@ fn build_fixture(tag: &str, role: SwapRole, phase: SwapPhase) -> Fixture {
     let (refund_b_txid, refund_b_hex) =
         refund_tx_hex_and_txid(&desc, &funding_outpoint, &dest_spk, 99_400);
 
+    // Real dual-key refund: completing the refund presig with the
+    // maker share yields a witness the taker can extract that share
+    // back from.
+    let taker_completed =
+        complete_refund_adaptor(&refund_presig, maker_share_sk, maker_share_pt).unwrap();
+    let real_refund_art = leg
+        .build_refund_dual(
+            &mul_g_ct(taker_refund_sk).x_only_bytes(),
+            &taker_completed,
+        )
+        .expect("real dual refund");
+    let real_refund_hex = real_refund_art.txid_or_hex.clone();
+    let real_refund_txid =
+        Transaction::deserialize(&hex::decode(&real_refund_hex).unwrap())
+            .unwrap()
+            .txid_hex();
+
+    // Omni claim artifacts over the Class C template.
+    let omni_property_id = 1u32;
+    let omni_property_amount = 50_000_000u64;
+    let mut omni_leg = OmniPropertyLeg {
+        property_id: omni_property_id,
+        property_amount: omni_property_amount,
+        descriptor: desc.clone(),
+        funding_outpoint: funding_outpoint.clone(),
+        funding_btc_sats: 100_000,
+        funding_confirmations: 6,
+        min_confs: 1,
+        claim_dest_script_pubkey: dest_spk.clone(),
+        refund_dest_script_pubkey: dest_spk.clone(),
+        fee_sats: 500,
+        adaptor_point: t_pt,
+        adaptor_presig: presig.clone(),
+        maker_refund_sk: Some(maker_refund_sk),
+        agg_internal_claim: false,
+    };
+    let omni_claim_sighash = omni_leg.claim_sighash().expect("omni claim sighash");
+    assert_ne!(
+        omni_claim_sighash, claim_sighash,
+        "fixture must exercise the distinct Omni claim template"
+    );
+    let omni_presig = bip340_adaptor_presign(
+        tweaked_sk,
+        t_pt,
+        &omni_claim_sighash,
+        &sha256(b"redisc-omni-nonce"),
+    )
+    .unwrap();
+    omni_leg.adaptor_presig = omni_presig.clone();
+    let omni_claim_art = omni_leg.claim_with_secret(&t_be).expect("omni claim artifact");
+    let omni_claim_txid =
+        Transaction::deserialize(&hex::decode(&omni_claim_art.txid_or_hex).unwrap())
+            .unwrap()
+            .txid_hex();
+
+    // The 2-of-2 XMR lock spend pubkey the taker refund path
+    // re-derives from (t, maker share).
+    let maker_share_be = maker_share_sk.to_be_bytes();
+    let combined_sk_le = combine_monero_spend_keys_from_shares_be(&t_be, &maker_share_be)
+        .expect("combined XMR spend key");
+    let xmr_lock_spend_pk = monero_public_from_secret_le(&combined_sk_le);
+
     let journal_dir = unique_temp_dir(tag);
     let journal = SwapJournal::open(&journal_dir).unwrap();
     let swap_id = sha256(format!("redisc-{tag}").as_bytes());
@@ -371,7 +503,7 @@ fn build_fixture(tag: &str, role: SwapRole, phase: SwapPhase) -> Fixture {
         btc_claim_dest_spk: Some(dest_spk.clone()),
         btc_refund_dest_spk: Some(dest_spk),
         xmr_lock_address: "55".repeat(47),
-        xmr_lock_spend_pk: [0x33u8; 32],
+        xmr_lock_spend_pk,
         xmr_lock_view_pk: [0x11u8; 32],
         xmr_lock_txid: Some("22".repeat(32)),
         xmr_restore_height: Some(1),
@@ -402,6 +534,13 @@ fn build_fixture(tag: &str, role: SwapRole, phase: SwapPhase) -> Fixture {
         refund_a_hex,
         refund_b_txid,
         refund_b_hex,
+        real_refund_txid,
+        real_refund_hex,
+        omni_presig,
+        omni_claim_sighash,
+        omni_claim_txid,
+        omni_property_id,
+        omni_property_amount,
         spk_hex: hex::encode(&desc.script_pubkey),
         block_hash: "ab".repeat(32),
     }
@@ -412,6 +551,15 @@ fn save_and_resume(
     rpc_url: &str,
     timeout: Duration,
 ) -> Result<SwapJournalRecord, mastercoin_swap::swap_leg::SwapError> {
+    save_and_resume_with(fx, rpc_url, false, timeout)
+}
+
+fn save_and_resume_with(
+    fx: &Fixture,
+    rpc_url: &str,
+    force_refund: bool,
+    timeout: Duration,
+) -> Result<SwapJournalRecord, mastercoin_swap::swap_leg::SwapError> {
     fx.journal.save(&fx.record).unwrap();
     let btc_rpc = BitcoinRpcClient::new(rpc_url.to_string());
     resume_swap_from_journal(
@@ -419,7 +567,7 @@ fn save_and_resume(
         &fx.swap_id,
         &btc_rpc,
         None,
-        false,
+        force_refund,
         Duration::from_millis(5),
         timeout,
     )
@@ -585,12 +733,28 @@ fn taker_evicted_claim_without_presig_is_not_rebroadcast() {
     let (server, state) = spawn_mock_node(node);
 
     let res = save_and_resume(&fx, &server.addr, Duration::from_millis(300));
-    assert!(res.is_err(), "missing presig must fail closed, got {res:?}");
+    // Exact-error assertion (mutation check): without the journaled
+    // presig the rebroadcast gate must skip the broadcast and the
+    // confirmation loop must time out. If the `presig.is_some()` gate
+    // were deleted, the dummy-presig rebuild would instead fail with
+    // SwapError::Crypto before any broadcast — which this catches.
+    assert!(
+        matches!(
+            res,
+            Err(mastercoin_swap::swap_leg::SwapError::InsufficientConfirmations { .. })
+        ),
+        "missing presig must fail closed by timing out, got {res:?}"
+    );
+    let st = state.lock().unwrap();
     assert_eq!(
-        state.lock().unwrap().sendraw_count,
-        0,
+        st.sendraw_count, 0,
         "no transaction may be broadcast without a journaled presig"
     );
+    assert!(
+        st.gettxout_calls > 0,
+        "recovery must have consulted gettxout before deciding not to rebroadcast"
+    );
+    drop(st);
     cleanup(&fx);
 }
 
@@ -801,6 +965,244 @@ fn refund_presig_before_broadcast_does_not_journal_btc_funded() {
     assert_eq!(rec.phase, SwapPhase::BtcFunded);
 
     let _ = std::fs::remove_dir_all(&maker_journal_dir);
+}
+
+/// Attack (claim/refund race): the taker's recorded claim stays at
+/// 0-conf while the maker's dual-key CSV refund confirms and reveals
+/// the maker share. Taker recovery must rediscover the confirmed
+/// refund spend instead of polling the dead claim txid until
+/// timeout on every tick (which locked the taker's XMR forever).
+#[test]
+fn taker_recorded_claim_0conf_rediscovers_confirmed_maker_refund() {
+    let mut fx = build_fixture("taker-claim-vs-refund", SwapRole::Taker, SwapPhase::BtcClaimed);
+    fx.record.btc_claim_txid = Some(fx.claim_txid.clone());
+    let mut node = node_for(&fx);
+    // Claim visible only at 0 confs (e.g. conflicted/stale on a
+    // -txindex=1 node); the real refund confirmed at 6.
+    node.txs
+        .insert(fx.claim_txid.clone(), (fx.claim_hex.clone(), 0));
+    node.txs
+        .insert(fx.real_refund_txid.clone(), (fx.real_refund_hex.clone(), 6));
+    node.block_txids = vec![fx.real_refund_txid.clone()];
+    node.utxo_present = false;
+    let (server, state) = spawn_mock_node(node);
+
+    let after = save_and_resume(&fx, &server.addr, Duration::from_millis(1500))
+        .expect("taker recovery must rediscover the confirmed maker refund");
+    assert_eq!(
+        after.btc_refund_txid.as_deref(),
+        Some(fx.real_refund_txid.as_str()),
+        "taker must adopt the rediscovered refund spend"
+    );
+    assert_eq!(
+        state.lock().unwrap().sendraw_count,
+        0,
+        "a spent UTXO must never trigger a claim rebroadcast"
+    );
+    cleanup(&fx);
+}
+
+/// Reorg: the taker's claim was mined, then reorged out and dropped
+/// from the mempool. A `-txindex=1` node still reports it at
+/// `Ok(0)` confirmations, but `gettxout` (include_mempool) proves
+/// the funding UTXO unspent again — recovery must rebroadcast.
+#[test]
+fn taker_reorged_claim_reported_0conf_is_rebroadcast() {
+    let mut fx = build_fixture("taker-reorg-0conf", SwapRole::Taker, SwapPhase::BtcClaimed);
+    fx.record.btc_claim_txid = Some(fx.claim_txid.clone());
+    let mut node = node_for(&fx);
+    node.txs
+        .insert(fx.claim_txid.clone(), (fx.claim_hex.clone(), 0));
+    node.utxo_present = true;
+    node.sendraw_confs = 6;
+    let (server, state) = spawn_mock_node(node);
+
+    let after = save_and_resume(&fx, &server.addr, Duration::from_millis(1500))
+        .expect("Ok(0) reorged-out claim with unspent UTXO must be rebroadcast");
+    assert_eq!(state.lock().unwrap().sendraw_count, 1);
+    assert_eq!(after.phase, SwapPhase::BtcClaimed);
+    assert_eq!(
+        after.btc_claim_txid.as_deref(),
+        Some(fx.claim_txid.as_str())
+    );
+    cleanup(&fx);
+}
+
+/// `L1Omni`: the evicted taker claim presig commits to the Omni
+/// Class C claim template. Rebroadcast must rebuild the Omni leg;
+/// completing the presig against the plain BTC template fails
+/// BIP-340 verification and would strand every evicted Omni claim.
+#[test]
+fn taker_evicted_omni_claim_is_rebroadcast_via_omni_leg() {
+    let mut fx = build_fixture("taker-omni-rebroadcast", SwapRole::Taker, SwapPhase::BtcClaimed);
+    fx.record.omni_property = Some(OmniJournalMeta {
+        property_id: fx.omni_property_id,
+        property_amount: fx.omni_property_amount,
+    });
+    fx.record.presig = Some(fx.omni_presig.clone());
+    fx.record.claim_sighash = fx.omni_claim_sighash;
+    fx.record.btc_claim_txid = Some(fx.omni_claim_txid.clone());
+    let mut node = node_for(&fx);
+    // Omni claim absent (evicted); funding UTXO still unspent.
+    node.utxo_present = true;
+    node.sendraw_confs = 6;
+    let (server, state) = spawn_mock_node(node);
+
+    let after = save_and_resume(&fx, &server.addr, Duration::from_millis(1500))
+        .expect("evicted Omni taker claim must rebroadcast via the Omni leg");
+    assert_eq!(state.lock().unwrap().sendraw_count, 1);
+    assert_eq!(after.phase, SwapPhase::BtcClaimed);
+    assert_eq!(
+        after.btc_claim_txid.as_deref(),
+        Some(fx.omni_claim_txid.as_str()),
+        "deterministic Omni rebuild must reproduce the original claim txid"
+    );
+    cleanup(&fx);
+}
+
+/// Guard: an empty journaled claim destination must fail closed —
+/// no broadcast — instead of building a claim to nowhere.
+#[test]
+fn taker_evicted_claim_with_empty_dest_is_not_rebroadcast() {
+    let mut fx = build_fixture("taker-empty-dest", SwapRole::Taker, SwapPhase::BtcClaimed);
+    fx.record.btc_claim_txid = Some(fx.claim_txid.clone());
+    fx.record.btc_claim_dest_spk = Some(Vec::new());
+    let mut node = node_for(&fx);
+    node.utxo_present = true;
+    node.sendraw_confs = 6;
+    let (server, state) = spawn_mock_node(node);
+
+    let res = save_and_resume(&fx, &server.addr, Duration::from_millis(300));
+    assert!(
+        matches!(
+            res,
+            Err(mastercoin_swap::swap_leg::SwapError::InsufficientConfirmations { .. })
+        ),
+        "empty claim dest must fail closed by timing out, got {res:?}"
+    );
+    assert_eq!(state.lock().unwrap().sendraw_count, 0);
+    cleanup(&fx);
+}
+
+/// Crash window: presig + adaptor secret journaled and phase
+/// `BtcClaimed`, but the crash hit before `btc_claim_txid` was
+/// persisted. With the UTXO provably unspent, recovery must
+/// broadcast the deterministic claim instead of erroring forever.
+#[test]
+fn taker_crash_before_claim_txid_persisted_broadcasts_claim() {
+    let mut fx = build_fixture("taker-crash-window", SwapRole::Taker, SwapPhase::BtcClaimed);
+    fx.record.btc_claim_txid = None;
+    let mut node = node_for(&fx);
+    node.utxo_present = true;
+    node.sendraw_confs = 6;
+    let (server, state) = spawn_mock_node(node);
+
+    let after = save_and_resume(&fx, &server.addr, Duration::from_millis(1500))
+        .expect("journaled presig+secret must allow claim broadcast after crash");
+    assert_eq!(state.lock().unwrap().sendraw_count, 1);
+    assert_eq!(after.phase, SwapPhase::BtcClaimed);
+    assert_eq!(
+        after.btc_claim_txid.as_deref(),
+        Some(fx.claim_txid.as_str())
+    );
+    cleanup(&fx);
+}
+
+/// Reorg on the Maker side: the recorded CSV refund is reported at
+/// `Ok(0)` (-txindex=1) with the UTXO unspent again. With
+/// `force_refund` (the watchtower call) recovery must fall through
+/// and rebroadcast the refund, not return early and wait forever.
+#[test]
+fn maker_reorged_refund_force_refund_is_rebroadcast() {
+    let mut fx = build_fixture(
+        "maker-reorg-refund",
+        SwapRole::Maker,
+        SwapPhase::BtcRefundBroadcast,
+    );
+    fx.record.btc_refund_txid = Some(fx.refund_a_txid.clone());
+    let mut node = node_for(&fx);
+    node.txs
+        .insert(fx.refund_a_txid.clone(), (fx.refund_a_hex.clone(), 0));
+    node.utxo_present = true;
+    node.sendraw_confs = 6;
+    let (server, state) = spawn_mock_node(node);
+
+    let after = save_and_resume_with(&fx, &server.addr, true, Duration::from_secs(5))
+        .expect("force_refund must rebroadcast a reorged-out refund");
+    assert!(
+        state.lock().unwrap().sendraw_count >= 1,
+        "the CSV refund must be rebroadcast"
+    );
+    assert_eq!(after.phase, SwapPhase::BtcRefunded);
+    assert!(after.secrets.is_empty(), "floor reached: secrets scrubbed");
+    cleanup(&fx);
+}
+
+/// Watchtower liveness: a recorded refund at 1..5 confirmations is
+/// in the active chain, so no different spend can exist there.
+/// Recovery must keep waiting WITHOUT rescanning the mempool or
+/// blocks on every tick (which starved co-hosted swaps).
+#[test]
+fn maker_refund_below_floor_above_zero_conf_does_not_rescan() {
+    let mut fx = build_fixture(
+        "refund-no-rescan",
+        SwapRole::Maker,
+        SwapPhase::BtcRefundBroadcast,
+    );
+    fx.record.btc_refund_txid = Some(fx.refund_a_txid.clone());
+    let mut node = node_for(&fx);
+    node.txs
+        .insert(fx.refund_a_txid.clone(), (fx.refund_a_hex.clone(), 3));
+    // A tempting confirmed alternative spend exists in the block;
+    // it must not even be looked for while refund A has >= 1 conf.
+    node.txs
+        .insert(fx.refund_b_txid.clone(), (fx.refund_b_hex.clone(), 6));
+    node.block_txids = vec![fx.refund_b_txid.clone()];
+    node.utxo_present = false;
+    let (server, state) = spawn_mock_node(node);
+
+    let after = save_and_resume(&fx, &server.addr, Duration::from_secs(5))
+        .expect("below-floor refund keeps waiting");
+    assert_eq!(after.phase, SwapPhase::BtcRefundBroadcast);
+    assert_eq!(
+        after.btc_refund_txid.as_deref(),
+        Some(fx.refund_a_txid.as_str())
+    );
+    let st = state.lock().unwrap();
+    assert_eq!(st.mempool_calls, 0, "no mempool scan for a >= 1-conf refund");
+    assert_eq!(st.getblock_calls, 0, "no block scan for a >= 1-conf refund");
+    drop(st);
+    cleanup(&fx);
+}
+
+/// Watchtower liveness: a Maker recorded claim still at 0-conf
+/// with the funding UTXO unspent (normal mempool wait) must not
+/// trigger a mempool/block scan; the 1-RPC `gettxout` precheck
+/// already proves no different spend exists.
+#[test]
+fn maker_claim_0conf_unspent_utxo_does_not_rescan() {
+    let mut fx = build_fixture("claim-no-rescan", SwapRole::Maker, SwapPhase::XmrFunded);
+    fx.record.btc_claim_txid = Some(fx.claim_txid.clone());
+    let mut node = node_for(&fx);
+    node.txs
+        .insert(fx.claim_txid.clone(), (fx.claim_hex.clone(), 0));
+    node.utxo_present = true;
+    let (server, state) = spawn_mock_node(node);
+
+    let res = save_and_resume(&fx, &server.addr, Duration::from_millis(300));
+    assert!(
+        matches!(
+            res,
+            Err(mastercoin_swap::swap_leg::SwapError::InsufficientConfirmations { .. })
+        ),
+        "0-conf claim must keep waiting, got {res:?}"
+    );
+    let st = state.lock().unwrap();
+    assert_eq!(st.mempool_calls, 0, "no mempool scan while UTXO unspent");
+    assert_eq!(st.getblock_calls, 0, "no block scan while UTXO unspent");
+    assert!(st.gettxout_calls > 0, "the gettxout precheck must run");
+    drop(st);
+    cleanup(&fx);
 }
 
 
