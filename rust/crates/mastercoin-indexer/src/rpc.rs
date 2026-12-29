@@ -15,8 +15,8 @@ use mastercoin_wire::{hex, Network, Transaction};
 
 use crate::dex::{crowdsale_address, exodus_address};
 use crate::parse::{
-    is_allowed_input_type, is_allowed_output_type, parse_class_c_tx, script_pubkey_to_address,
-    BlockEvent, ParsedOmniTx,
+    is_allowed_input_type, omni_output_address, parse_class_c_tx,
+    script_pubkey_to_address, BlockEvent, ParsedOmniTx,
 };
 
 const MAX_RPC_RESPONSE_BYTES: usize = 32 * 1024 * 1024; // 32 MiB cap for full 4MB blocks in JSON
@@ -719,16 +719,25 @@ fn class_a_has_packet(
                 exodus_values.push(outp.value);
                 continue;
             }
-            if !is_allowed_output_type(&addr.kind, network, block_height) {
-                continue;
-            }
+        }
+        // Mirror `parseTransaction` address collection (`omnicore.cpp:1017-1042`):
+        // every allowed `ExtractOmniDestination` output except Exodus, including
+        // `QSB_BARE` where allowed. QSB pushes an empty `script_data` placeholder
+        // so Step 1/2 skip it and Step 3 still sees the address and value.
+        let Some(encoded) = omni_output_address(&outp.script_pubkey, network, block_height) else {
+            continue;
+        };
+        let script_hex = if script_pubkey_to_address(&outp.script_pubkey, network).is_some() {
             let Some(script_hex) = class_a_script_hex(&outp.script_pubkey) else {
                 continue;
             };
-            address_data.push(addr.encode());
-            script_data.push(script_hex);
-            value_data.push(outp.value);
-        }
+            script_hex
+        } else {
+            String::new()
+        };
+        address_data.push(encoded);
+        script_data.push(script_hex);
+        value_data.push(outp.value);
     }
     let mut data_address = String::new();
     let mut data_seq = 0u8;
@@ -1199,5 +1208,121 @@ mod tests {
             class_c_sender_from_prevouts(&[p2pkh.clone()], 1, network, 200),
             input_sender_address(&p2pkh, network, 200)
         );
+    }
+
+    fn p2pkh_from_hash(hash: [u8; 20]) -> Vec<u8> {
+        let mut spk = vec![0x76, 0xa9, 20];
+        spk.extend_from_slice(&hash);
+        spk.extend_from_slice(&[0x88, 0xac]);
+        spk
+    }
+
+    fn class_a_header_hash(seq: u8) -> [u8; 20] {
+        let mut hash = [0x11u8; 20];
+        hash[0] = seq;
+        hash[1..9].copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
+        hash
+    }
+
+    fn tx_with_outputs(outputs: Vec<mastercoin_wire::TxOut>) -> Transaction {
+        Transaction {
+            version: 2,
+            inputs: Vec::new(),
+            outputs,
+            lock_time: 0,
+        }
+    }
+
+    #[test]
+    fn class_a_qsb_step3_collision_clears_packet_and_allows_dex_payment() {
+        let network = Network::Regtest;
+        let exo = exodus_address(network);
+        let exo_spk = mastercoin_wire::Address::parse(exo).unwrap().script_pubkey();
+        let value = 10_000u64;
+        let tx = tx_with_outputs(vec![
+            mastercoin_wire::TxOut {
+                value,
+                script_pubkey: exo_spk,
+            },
+            mastercoin_wire::TxOut {
+                value,
+                script_pubkey: p2pkh_from_hash(class_a_header_hash(1)),
+            },
+            mastercoin_wire::TxOut {
+                value,
+                // seq 9 does not match data seq 1 + 1, so Step 2 finds no reference.
+                script_pubkey: p2pkh_from_hash({
+                    let mut h = [0x22u8; 20];
+                    h[0] = 9;
+                    h
+                }),
+            },
+            mastercoin_wire::TxOut {
+                value,
+                script_pubkey: synthetic_qsb_script(),
+            },
+        ]);
+        // Seller and QSB both match the data and Exodus amounts, so Step 3
+        // collides (`omnicore.cpp:1100-1109`) and the Class A packet is dropped.
+        assert!(!class_a_has_packet(&tx, network, 200, exo));
+    }
+
+    #[test]
+    fn class_a_qsb_step3_reference_keeps_packet_and_blocks_dex_payment() {
+        let network = Network::Regtest;
+        let exo = exodus_address(network);
+        let exo_spk = mastercoin_wire::Address::parse(exo).unwrap().script_pubkey();
+        let dust = 10_000u64;
+        let tx = tx_with_outputs(vec![
+            mastercoin_wire::TxOut {
+                value: dust,
+                script_pubkey: exo_spk,
+            },
+            mastercoin_wire::TxOut {
+                value: dust,
+                script_pubkey: p2pkh_from_hash(class_a_header_hash(1)),
+            },
+            mastercoin_wire::TxOut {
+                value: dust,
+                script_pubkey: synthetic_qsb_script(),
+            },
+            mastercoin_wire::TxOut {
+                value: 5_000_000,
+                script_pubkey: p2pkh_from_hash({
+                    let mut h = [0x33u8; 20];
+                    h[0] = 9;
+                    h
+                }),
+            },
+        ]);
+        // Only the QSB output matches the data and Exodus amounts, so Step 3
+        // selects it as the reference (`omnicore.cpp:1100-1106`) and the packet stays valid.
+        assert!(class_a_has_packet(&tx, network, 200, exo));
+        // Mainnet never allows QSB outputs, so the same QSB script is invisible
+        // and Step 3 finds no reference.
+        let main_exo = exodus_address(Network::Mainnet);
+        let main_exo_spk = mastercoin_wire::Address::parse(main_exo)
+            .unwrap()
+            .script_pubkey();
+        let main_tx = tx_with_outputs(vec![
+            mastercoin_wire::TxOut {
+                value: dust,
+                script_pubkey: main_exo_spk,
+            },
+            mastercoin_wire::TxOut {
+                value: dust,
+                script_pubkey: p2pkh_from_hash(class_a_header_hash(1)),
+            },
+            mastercoin_wire::TxOut {
+                value: dust,
+                script_pubkey: synthetic_qsb_script(),
+            },
+        ]);
+        assert!(!class_a_has_packet(
+            &main_tx,
+            Network::Mainnet,
+            500_000,
+            main_exo
+        ));
     }
 }
