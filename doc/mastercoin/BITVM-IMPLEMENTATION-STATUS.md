@@ -6,37 +6,41 @@ This note records what `rust/crates/mastercoin-bitvm` actually runs.
 
 ## Graph
 
-CSV is a lower bound. No branch stops being valid because a later delay expires. Payout and disprove are exclusive because payout must open a correct committed chain, and disprove must open a committed false step.
+Setup builds the vault and Assert scripts from the operator Lamport public hashes and pre-signs Assert, payout, and disprove before any claim exists. The operator later opens a 4-bit `a`, 4-bit `b`, and 5-bit `c` in the Assert witness. Challengers read those openings from the chain.
 
-The challenge round is gone. A direct disprove on the Assert output does the same job, and it avoids a second output whose payout and slash could both be valid.
-
-Setup vets `s0` against the MSC claim before the graph is built. `claimed_sn` is `states[N]`. Once every opened state is checked against its commitment, a separate endpoint inequality adds nothing.
+CSV is a lower bound. After `T_CHALLENGE`, a false claim can be paid out if nobody disproved it. Before that delay, only disprove can spend the Assert output. Payout checks signatures and CSV. It does not recompute the ADD.
 
 | Output | Branch | Who must sign | Delay | Funds go to |
 | --- | --- | --- | --- | --- |
-| Vault | Assert | operator and setup | none | Assert output |
+| Vault | Assert | operator and setup, plus Lamport openings | none | Assert output |
 | Vault | Recovery | recovery | `T_RECOVER` CSV | recovery |
-| Assert | Payout | operator and setup, plus a correct opened chain | `T_CHALLENGE` CSV | operator |
-| Assert | Disprove | setup, plus a committed false step | none | recovery |
+| Assert | Payout | operator and setup | `T_CHALLENGE` CSV | operator |
+| Assert | Disprove | setup, plus the same Lamport openings and `a + b != c` | none | recovery |
+
+Vault script: 1114 bytes, 125 opcodes. Assert script: 1168 bytes, 181 opcodes. Both branches of each script count toward the 201 opcode limit.
 
 ## What Script enforces
 
-Disprove checks `SHA256(s_i)` and `SHA256(s_j)` against the operator commitments, then checks `SHA256(s_i) != s_j`.
+Assert checks each Lamport opening and drops the bits.
 
-Payout checks every opened state against its commitment and every step `SHA256(s_i) == s_{i+1}`.
+Disprove reopens the same bits, parks partial sums on the altstack, recombines `a`, `b`, and `c`, and requires `a + b != c`.
+
+Payout does not inspect the claim.
 
 ## What is assumed
 
-- One setup key pre-signs Assert, payout, and disprove through `SetupAuth`. After setup that key must be deleted. Tests keep it in process. Setup alone can broadcast a pre-signed disprove only when the fraud predicate holds. Setup alone cannot take the operator payout.
-- The local interpreter is looser than Bitcoin Core. It does not enforce CLEANSTACK, MINIMALIF, or NULLFAIL. A local pass is not evidence that Core will accept the transaction.
+- One setup key pre-signs the graph through `SetupAuth`. After setup that key must be deleted. Tests keep it in process.
+- The operator holds the Lamport secret and must not sign two claims under it.
+- Matching `a`, `b`, and `c` to a Mastercoin L1 MSC burn is a watcher duty.
+- The local interpreter enforces P2WSH opcode count, CLEANSTACK, MINIMALIF, and the standard 3600-byte, 100-item, and 80-byte witness limits. It does not enforce NULLFAIL.
 - Mainnet refusal is exact: `RoleKeys::from_seeds` and `require_test_network` refuse mainnet. Builders do not take a network.
-- A challenger must see the committed states.
-- Lamport checks are off-chain.
 
 ## What this is not
 
 - Not a SNARK or STARK verifier.
+- Not an 8-bit ADD. Eight-bit operands need more opcodes than a P2WSH script may contain once both branches are counted.
 - Not a covenant. Output binding uses setup signatures and `SIGHASH_ALL`.
+- Not Tapscript. The smaller sound script is the 13-bit P2WSH form.
 
 ## How to rerun
 

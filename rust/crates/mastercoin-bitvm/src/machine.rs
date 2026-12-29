@@ -2,8 +2,8 @@
 
 use mastercoin_wire::tx::OutPoint;
 
+use crate::addclaim::AddClaim;
 use crate::error::BitvmError;
-use crate::hashchain::{MscClaim, STATE_COUNT};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Settlement {
@@ -22,9 +22,7 @@ pub enum DisputeState {
     Asserted {
         assert_out: OutPoint,
         value_sats: u64,
-        claim: MscClaim,
-        commits: [[u8; 32]; STATE_COUNT],
-        claimed_sn: [u8; 32],
+        claim: AddClaim,
     },
     Settled(Settlement),
 }
@@ -38,9 +36,7 @@ pub enum DisputeEvent {
     Assert {
         assert_out: OutPoint,
         value_sats: u64,
-        claim: MscClaim,
-        commits: [[u8; 32]; STATE_COUNT],
-        claimed_sn: [u8; 32],
+        claim: AddClaim,
     },
     Payout,
     Disprove,
@@ -70,15 +66,11 @@ impl DisputeMachine {
                     assert_out,
                     value_sats,
                     claim,
-                    commits,
-                    claimed_sn,
                 },
             ) => DisputeState::Asserted {
                 assert_out,
                 value_sats,
                 claim,
-                commits,
-                claimed_sn,
             },
             (DisputeState::Funded { .. }, DisputeEvent::Recover) => {
                 DisputeState::Settled(Settlement::VaultRecovered)

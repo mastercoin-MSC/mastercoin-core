@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "BitVM-style MSC dispute slice: P2WSH/Taproot graphs, Lamport commitments, Script-enforced hash-chain disproof (regtest/signet only)"
+description = "BitVM-style MSC dispute slice: pre-signed P2WSH graph, Lamport claim openings, optimistic payout, Script ADD disproof (regtest/signet only)"
 
 [dependencies]
 mastercoin-wire = { path = "../mastercoin-wire" }

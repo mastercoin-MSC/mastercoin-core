@@ -5,8 +5,8 @@ use std::process::Command;
 
 use mastercoin_bitvm::{
     build_assert_tx, build_disprove_tx, build_operator_bypass_tx, build_payout_tx, build_recover_tx,
-    chain_input, evaluate_chain, first_false_step, verify_p2wsh_spend, MscClaim, RoleKeys,
-    VaultGraph, FEE_SATS, T_CHALLENGE, T_RECOVER,
+    open_claim, verify_p2wsh_spend, AddClaim, LamportSecret, RoleKeys, VaultGraph, FEE_SATS,
+    T_CHALLENGE, T_RECOVER,
 };
 use mastercoin_wire::address::{Address, AddressKind};
 use mastercoin_wire::hash::sha256;
@@ -81,6 +81,10 @@ fn find_vout(raw_json: &str, spk_hex: &str) -> u32 {
 }
 
 fn send(tx_hex: &str) -> Result<String, String> {
+    let accept = cli(&["testmempoolaccept", &format!("[\"{tx_hex}\"]")])?;
+    if !(accept.contains("\"allowed\": true") || accept.contains("\"allowed\":true")) {
+        return Err(format!("mempool rejected standard tx: {accept}"));
+    }
     cli(&["sendrawtransaction", tx_hex])
 }
 
@@ -98,19 +102,38 @@ fn mine(n: u32) {
     cli(&["-rpcwallet=bitvm", "generatetoaddress", &n.to_string(), &addr]).unwrap();
 }
 
-fn claim() -> MscClaim {
-    MscClaim {
-        property_id: 1,
-        amount: 50_000_000,
-        pegout_txid: [0xab; 32],
-        destination_spk_hash: [0xcd; 32],
-    }
+fn script_reject(reason: &str) -> bool {
+    reason.contains("Script")
+        || reason.contains("mandatory-script-verify-flag-failed")
+        || reason.contains("non-mandatory-script-verify-flag")
 }
 
-fn assert_graph(keys: &RoleKeys, graph: &VaultGraph) -> (OutPoint, u64) {
-    let (vault, value) = fund_vault(&graph.vault_script);
-    let assert_tx = build_assert_tx(keys, graph, vault, value).unwrap();
-    verify_p2wsh_spend(&assert_tx, 0, value, &graph.vault_spk).unwrap();
+fn prepare(
+    keys: &RoleKeys,
+    secret: &LamportSecret,
+) -> (VaultGraph, OutPoint, u64) {
+    let claim_pk = secret.public_key();
+    let vault_script =
+        mastercoin_bitvm::script::vault_script(
+            &keys.operator.compressed_pubkey(),
+            &keys.setup.compressed_pubkey(),
+            &keys.recovery.compressed_pubkey(),
+            T_RECOVER,
+            &claim_pk,
+        )
+        .unwrap();
+    let (vault, value) = fund_vault(&vault_script);
+    let graph = VaultGraph::presign(keys, claim_pk, vault.clone(), value).unwrap();
+    (graph, vault, value)
+}
+
+fn assert_claim(
+    keys: &RoleKeys,
+    graph: &VaultGraph,
+    openings: &mastercoin_bitvm::LamportSignature,
+) -> (OutPoint, u64) {
+    let assert_tx = build_assert_tx(keys, graph, openings).unwrap();
+    verify_p2wsh_spend(&assert_tx, 0, graph.vault_value, &graph.vault_spk).unwrap();
     send(&hex::encode(&assert_tx.serialize())).expect("assert accepted");
     mine(1);
     (
@@ -118,20 +141,19 @@ fn assert_graph(keys: &RoleKeys, graph: &VaultGraph) -> (OutPoint, u64) {
             txid: assert_tx.txid_bytes(),
             vout: 0,
         },
-        value - FEE_SATS,
+        graph.vault_value - FEE_SATS,
     )
 }
 
 #[test]
 #[ignore = "requires a local regtest bitcoind"]
-fn regtest_branch_table_and_qa_attacks() {
+fn regtest_branch_table_and_optimistic_dispute() {
     require_node();
     let keys = RoleKeys::from_seeds(Network::Regtest).unwrap();
+    let secret = LamportSecret::from_seed(&[0x44; 32]);
 
-    // Vault recovery timeout.
-    let honest = VaultGraph::honest(&keys, &claim()).unwrap();
-    let (vault, value) = fund_vault(&honest.vault_script);
-    let mut recover = build_recover_tx(&keys, &honest, vault.clone(), value).unwrap();
+    let (recover_graph, vault, value) = prepare(&keys, &secret);
+    let mut recover = build_recover_tx(&keys, &recover_graph, vault.clone(), value).unwrap();
     recover.inputs[0].sequence = 1;
     let reason = reject_reason(&hex::encode(&recover.serialize()));
     assert!(
@@ -139,89 +161,46 @@ fn regtest_branch_table_and_qa_attacks() {
         "{reason}"
     );
     mine(T_RECOVER);
-    let recover = build_recover_tx(&keys, &honest, vault, value).unwrap();
+    let recover = build_recover_tx(&keys, &recover_graph, vault, value).unwrap();
     send(&hex::encode(&recover.serialize())).expect("recovery after CSV");
     mine(1);
 
-    // Operator cannot bypass Assert.
-    let (vault, value) = fund_vault(&honest.vault_script);
-    let bypass = build_operator_bypass_tx(&keys, &honest, vault, value).unwrap();
+    let (bypass_graph, _, _) = prepare(&keys, &secret);
+    let bypass = build_operator_bypass_tx(&keys, &bypass_graph).unwrap();
     let reason = reject_reason(&hex::encode(&bypass.serialize()));
-    assert!(
-        reason.contains("Script")
-            || reason.contains("mandatory-script-verify-flag-failed")
-            || reason.contains("non-mandatory-script-verify-flag"),
-        "{reason}"
-    );
+    assert!(script_reject(&reason), "{reason}");
 
-    // Honest assert, early payout rejected, later payout accepted.
-    let (assert_out, v1) = assert_graph(&keys, &honest);
-    let payout = build_payout_tx(&keys, &honest, assert_out.clone(), v1).unwrap();
+    let (honest_graph, _, _) = prepare(&keys, &secret);
+    let honest_open = open_claim(&secret, &AddClaim::honest(9, 6)).unwrap();
+    let (assert_out, v1) = assert_claim(&keys, &honest_graph, &honest_open);
+    let payout = build_payout_tx(&keys, &honest_graph, assert_out.clone(), v1).unwrap();
     let reason = reject_reason(&hex::encode(&payout.serialize()));
     assert!(reason.contains("non-BIP68-final"), "{reason}");
 
-    // Honest claim cannot be disproved at any step.
-    for index in 0..mastercoin_bitvm::CHAIN_LEN {
-        let disprove = build_disprove_tx(
-            &keys,
-            &honest,
-            assert_out.clone(),
-            v1,
-            honest.states[index],
-            honest.states[index + 1],
-            index as u32,
-        )
-        .unwrap();
-        let reason = reject_reason(&hex::encode(&disprove.serialize()));
-        assert!(
-            reason.contains("Script")
-            || reason.contains("mandatory-script-verify-flag-failed")
-            || reason.contains("non-mandatory-script-verify-flag"),
-            "index {index}: {reason}"
-        );
-    }
-    // Unbound fake state cannot disprove the honest claim.
-    let mut fake = honest.states[0];
-    fake[0] ^= 1;
-    let unbound = build_disprove_tx(&keys, &honest, assert_out.clone(), v1, fake, honest.states[1], 0)
-        .unwrap();
-    let reason = reject_reason(&hex::encode(&unbound.serialize()));
-    assert!(
-        reason.contains("Script")
-            || reason.contains("mandatory-script-verify-flag-failed")
-            || reason.contains("non-mandatory-script-verify-flag"),
-        "{reason}"
-    );
+    let honest_disprove =
+        build_disprove_tx(&keys, &honest_graph, assert_out.clone(), v1, &honest_open).unwrap();
+    let reason = reject_reason(&hex::encode(&honest_disprove.serialize()));
+    assert!(script_reject(&reason), "{reason}");
 
     mine(T_CHALLENGE);
     send(&hex::encode(&payout.serialize())).expect("honest payout after CSV");
     mine(1);
 
-    // False claim: payout rejected even after the delay; disprove accepted.
-    let mut states = evaluate_chain(chain_input(&claim()));
-    states[2][0] ^= 1;
-    let bad = VaultGraph::build(&keys, &claim(), states).unwrap();
-    let (bad_out, vbad) = assert_graph(&keys, &bad);
-    mine(T_CHALLENGE);
-    let bad_payout = build_payout_tx(&keys, &bad, bad_out.clone(), vbad).unwrap();
-    let reason = reject_reason(&hex::encode(&bad_payout.serialize()));
-    assert!(
-        reason.contains("Script")
-            || reason.contains("mandatory-script-verify-flag-failed")
-            || reason.contains("non-mandatory-script-verify-flag"),
-        "{reason}"
-    );
-    let idx = first_false_step(&states).unwrap();
-    let disprove = build_disprove_tx(
-        &keys,
-        &bad,
-        bad_out,
-        vbad,
-        states[idx],
-        states[idx + 1],
-        idx as u32,
-    )
-    .unwrap();
+    let (cheat_graph, _, _) = prepare(&keys, &secret);
+    let cheat = AddClaim {
+        property_id: 1,
+        a: 9,
+        b: 6,
+        c: 20,
+    };
+    let cheat_open = open_claim(&secret, &cheat).unwrap();
+    let (cheat_out, vbad) = assert_claim(&keys, &cheat_graph, &cheat_open);
+    let early_cheat_payout =
+        build_payout_tx(&keys, &cheat_graph, cheat_out.clone(), vbad).unwrap();
+    let reason = reject_reason(&hex::encode(&early_cheat_payout.serialize()));
+    assert!(reason.contains("non-BIP68-final"), "{reason}");
+    let disprove =
+        build_disprove_tx(&keys, &cheat_graph, cheat_out, vbad, &cheat_open).unwrap();
     send(&hex::encode(&disprove.serialize())).expect("false claim disproved");
     mine(1);
 }

@@ -26,9 +26,16 @@ pub fn execute(script: &[u8], stack: &mut Vec<Vec<u8>>, ctx: &TxContext<'_>) -> 
     let mut pc = 0usize;
     let mut exec: Vec<bool> = Vec::new();
     let mut alt: Vec<Vec<u8>> = Vec::new();
+    let mut n_ops = 0usize;
     while pc < script.len() {
         let op = script[pc];
         pc += 1;
+        if op > OP_16 {
+            n_ops += 1;
+            if n_ops > MAX_OPS_PER_SCRIPT {
+                return Err(BitvmError::Script("opcode count exceeded".into()));
+            }
+        }
         let skipping = exec.iter().any(|v| !*v);
         if op <= 75 || op == OP_PUSHDATA1 || op == OP_PUSHDATA2 {
             let (data, next) = read_push(script, pc - 1)?;
@@ -46,7 +53,11 @@ pub fn execute(script: &[u8], stack: &mut Vec<Vec<u8>>, ctx: &TxContext<'_>) -> 
                 if skipping {
                     exec.push(false);
                 } else {
-                    let v = cast_bool(&pop(stack)?);
+                    let item = pop(stack)?;
+                    if item.len() > 1 || (item.len() == 1 && item[0] != 1) {
+                        return Err(BitvmError::Script("MINIMALIF".into()));
+                    }
+                    let v = cast_bool(&item);
                     exec.push(if op == OP_NOTIF { !v } else { v });
                 }
             }
@@ -110,7 +121,11 @@ pub fn execute(script: &[u8], stack: &mut Vec<Vec<u8>>, ctx: &TxContext<'_>) -> 
                 let a = pop(stack)?;
                 let b = pop(stack)?;
                 if a != b {
-                    return Err(BitvmError::Script("OP_EQUALVERIFY failed".into()));
+                    return Err(BitvmError::Script(format!(
+                        "OP_EQUALVERIFY failed stack_len={} top_lens={:?}",
+                        stack.len(),
+                        stack.iter().rev().take(6).map(|v| v.len()).collect::<Vec<_>>()
+                    )));
                 }
             }
             OP_NOT => {
@@ -189,10 +204,10 @@ pub fn execute(script: &[u8], stack: &mut Vec<Vec<u8>>, ctx: &TxContext<'_>) -> 
                 let arg = script_num(top(stack)?)?;
                 check_cltv(ctx, arg)?;
             }
-            0x6b => {
+            OP_TOALTSTACK => {
                 alt.push(pop(stack)?);
             }
-            0x6c => {
+            OP_FROMALTSTACK => {
                 stack.push(
                     alt.pop()
                         .ok_or_else(|| BitvmError::Script("altstack underflow".into()))?,

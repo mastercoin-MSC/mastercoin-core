@@ -1,14 +1,14 @@
-//! P2WSH script builders for the dispute graph.
+//! P2WSH scripts for a pre-signed optimistic dispute graph.
 //!
-//! CSV is a lower bound. A branch that becomes valid after a delay stays
-//! valid. Payout and disprove are mutually exclusive by the chain predicate,
-//! not by a closing window.
+//! Lamport public hashes are fixed at setup, before any claim exists.
+//! Payout is CSV plus signatures. Disprove opens the same bits and checks ADD.
 
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::script::{p2wsh_script_pubkey, push_data};
 
+use crate::addclaim::{A_BITS, B_BITS, C_BITS, CLAIM_BITS};
 use crate::error::BitvmError;
-use crate::hashchain::{CHAIN_LEN, STATE_COUNT};
+use crate::lamport::LamportPublic;
 use crate::opcodes::*;
 
 fn push(script: &mut Vec<u8>, data: &[u8]) -> Result<(), BitvmError> {
@@ -39,35 +39,21 @@ pub fn push_script_num(script: &mut Vec<u8>, n: i64) -> Result<(), BitvmError> {
     push(script, &bytes)
 }
 
-pub fn encode_script_num(n: i64) -> Vec<u8> {
-    let mut s = Vec::new();
-    if n == 0 {
-        return s;
-    }
-    let _ = push_script_num(&mut s, n);
-    if s.len() == 1 && (OP_1..=OP_16).contains(&s[0]) {
-        return vec![(s[0] - OP_1 + 1) as u8];
-    }
-    if s.is_empty() {
-        return s;
-    }
-    s[1..].to_vec()
-}
-
-/// Vault: operator and setup must both sign the Assert spend.
-/// Recovery is the documented timeout.
 pub fn vault_script(
     operator_pk: &[u8; 33],
     setup_pk: &[u8; 33],
     recovery_pk: &[u8; 33],
     t_recover: u32,
+    claim_pk: &LamportPublic,
 ) -> Result<Vec<u8>, BitvmError> {
     let mut s = Vec::new();
     s.push(OP_IF);
     push(&mut s, setup_pk)?;
     s.push(OP_CHECKSIGVERIFY);
     push(&mut s, operator_pk)?;
-    s.push(OP_CHECKSIG);
+    s.push(OP_CHECKSIGVERIFY);
+    append_verify_and_drop_bits(&mut s, claim_pk)?;
+    s.push(OP_1);
     s.push(OP_ELSE);
     push_script_num(&mut s, t_recover as i64)?;
     s.push(OP_CHECKSEQUENCEVERIFY);
@@ -75,19 +61,15 @@ pub fn vault_script(
     push(&mut s, recovery_pk)?;
     s.push(OP_CHECKSIG);
     s.push(OP_ENDIF);
-    Ok(s)
+    cap_script(s, "vault")
 }
 
-/// Assert output: delayed payout that opens the committed chain, or
-/// delay-free disprove. No challenge round.
 pub fn assert_script(
     operator_pk: &[u8; 33],
     setup_pk: &[u8; 33],
     t_challenge: u32,
-    commits: &[[u8; 32]; STATE_COUNT],
+    claim_pk: &LamportPublic,
 ) -> Result<Vec<u8>, BitvmError> {
-    let payout = payout_chain_fragment(commits)?;
-    let disprove = hashchain_disprove_fragment(commits)?;
     let mut s = Vec::new();
     s.push(OP_IF);
     push_script_num(&mut s, t_challenge as i64)?;
@@ -96,102 +78,134 @@ pub fn assert_script(
     push(&mut s, setup_pk)?;
     s.push(OP_CHECKSIGVERIFY);
     push(&mut s, operator_pk)?;
-    s.push(OP_CHECKSIGVERIFY);
-    s.extend_from_slice(&payout);
+    s.push(OP_CHECKSIG);
     s.push(OP_ELSE);
     push(&mut s, setup_pk)?;
     s.push(OP_CHECKSIGVERIFY);
-    s.extend_from_slice(&disprove);
+    append_add_disprove(&mut s, claim_pk)?;
     s.push(OP_ENDIF);
     cap_script(s, "assert")
 }
 
 fn cap_script(s: Vec<u8>, name: &str) -> Result<Vec<u8>, BitvmError> {
-    if s.len() > MAX_SCRIPT_SIZE {
+    if s.len() > MAX_STANDARD_P2WSH_SCRIPT_SIZE {
         return Err(BitvmError::Script(format!(
-            "{name} script {} exceeds MAX_SCRIPT_SIZE {MAX_SCRIPT_SIZE}",
+            "{name} script {} exceeds standard P2WSH size {MAX_STANDARD_P2WSH_SCRIPT_SIZE}",
             s.len()
+        )));
+    }
+    let ops = script_op_count(&s)?;
+    if ops > MAX_OPS_PER_SCRIPT {
+        return Err(BitvmError::Script(format!(
+            "{name} script {ops} ops exceeds MAX_OPS_PER_SCRIPT {MAX_OPS_PER_SCRIPT}"
         )));
     }
     Ok(s)
 }
 
-/// Witness pushes `s0..sN` with `sN` on top. Every state is checked against
-/// its commitment, and every step must hash forward.
-pub fn payout_chain_fragment(commits: &[[u8; 32]; STATE_COUNT]) -> Result<Vec<u8>, BitvmError> {
-    let mut s = Vec::new();
-    for i in (1..STATE_COUNT).rev() {
-        s.push(OP_DUP);
-        s.push(OP_SHA256);
-        push(&mut s, &commits[i])?;
-        s.push(OP_EQUALVERIFY);
-        s.push(OP_OVER);
-        s.push(OP_SHA256);
-        s.push(OP_SWAP);
-        s.push(OP_EQUALVERIFY);
+/// Count non-push opcodes the way Bitcoin Core does for P2WSH.
+/// Opcodes `> OP_16` count, including in unexecuted branches.
+pub fn script_op_count(script: &[u8]) -> Result<usize, BitvmError> {
+    let mut pc = 0usize;
+    let mut ops = 0usize;
+    while pc < script.len() {
+        let op = script[pc];
+        pc += 1;
+        if op <= 75 || op == OP_PUSHDATA1 || op == OP_PUSHDATA2 || op == OP_PUSHDATA4 {
+            let len = if op <= 75 {
+                op as usize
+            } else if op == OP_PUSHDATA1 {
+                if pc >= script.len() {
+                    return Err(BitvmError::Script("truncated PUSHDATA1".into()));
+                }
+                let n = script[pc] as usize;
+                pc += 1;
+                n
+            } else if op == OP_PUSHDATA2 {
+                if pc + 1 >= script.len() {
+                    return Err(BitvmError::Script("truncated PUSHDATA2".into()));
+                }
+                let n = u16::from_le_bytes([script[pc], script[pc + 1]]) as usize;
+                pc += 2;
+                n
+            } else {
+                if pc + 3 >= script.len() {
+                    return Err(BitvmError::Script("truncated PUSHDATA4".into()));
+                }
+                let n = u32::from_le_bytes([
+                    script[pc],
+                    script[pc + 1],
+                    script[pc + 2],
+                    script[pc + 3],
+                ]) as usize;
+                pc += 4;
+                n
+            };
+            if pc + len > script.len() {
+                return Err(BitvmError::Script("truncated push".into()));
+            }
+            pc += len;
+        }
+        if op > OP_16 {
+            ops += 1;
+        }
     }
-    s.push(OP_DUP);
+    Ok(ops)
+}
+
+fn append_open_bit(s: &mut Vec<u8>, hash0: &[u8; 32], hash1: &[u8; 32]) -> Result<(), BitvmError> {
     s.push(OP_SHA256);
-    push(&mut s, &commits[0])?;
-    s.push(OP_EQUALVERIFY);
+    s.push(OP_DUP);
+    push(s, hash0)?;
+    s.push(OP_EQUAL);
+    s.push(OP_IF);
     s.push(OP_DROP);
-    s.push(OP_1);
-    Ok(s)
-}
-
-/// Consume `s_i`, `s_j`, `index` with `index` on top.
-/// Both opened states must match the operator commitments.
-pub fn hashchain_disprove_fragment(
-    commits: &[[u8; 32]; STATE_COUNT],
-) -> Result<Vec<u8>, BitvmError> {
-    let mut s = Vec::new();
-    append_indexed_step_check(&mut s, commits)?;
-    Ok(s)
-}
-
-fn append_indexed_step_check(
-    s: &mut Vec<u8>,
-    commits: &[[u8; 32]; STATE_COUNT],
-) -> Result<(), BitvmError> {
-    for i in 0..CHAIN_LEN {
-        s.push(OP_DUP);
-        push_script_num(s, i as i64)?;
-        s.push(OP_NUMEQUAL);
-        s.push(OP_IF);
-        s.push(OP_DROP);
-        s.push(OP_OVER);
-        s.push(OP_SHA256);
-        push(s, &commits[i])?;
-        s.push(OP_EQUALVERIFY);
-        s.push(OP_DUP);
-        s.push(OP_SHA256);
-        push(s, &commits[i + 1])?;
-        s.push(OP_EQUALVERIFY);
-        s.push(OP_SWAP);
-        s.push(OP_SHA256);
-        s.push(OP_EQUAL);
-        s.push(OP_NOT);
-        s.push(OP_ELSE);
-    }
     s.push(OP_0);
-    for _ in 0..CHAIN_LEN {
-        s.push(OP_ENDIF);
+    s.push(OP_ELSE);
+    push(s, hash1)?;
+    s.push(OP_EQUALVERIFY);
+    s.push(OP_1);
+    s.push(OP_ENDIF);
+    Ok(())
+}
+
+fn append_verify_and_drop_bits(s: &mut Vec<u8>, claim_pk: &LamportPublic) -> Result<(), BitvmError> {
+    for bit in 0..CLAIM_BITS {
+        append_open_bit(s, &claim_pk.hashes[bit][0], &claim_pk.hashes[bit][1])?;
+        s.push(OP_DROP);
     }
+    Ok(())
+}
+
+fn append_recombine(s: &mut Vec<u8>, claim_pk: &LamportPublic, start: usize, nbits: usize) -> Result<(), BitvmError> {
+    append_open_bit(s, &claim_pk.hashes[start][0], &claim_pk.hashes[start][1])?;
+    for bit in 1..nbits {
+        s.push(OP_TOALTSTACK);
+        let idx = start + bit;
+        append_open_bit(s, &claim_pk.hashes[idx][0], &claim_pk.hashes[idx][1])?;
+        s.push(OP_FROMALTSTACK);
+        s.push(OP_DUP);
+        s.push(OP_ADD);
+        s.push(OP_SWAP);
+        s.push(OP_ADD);
+    }
+    s.push(OP_TOALTSTACK);
+    Ok(())
+}
+
+fn append_add_disprove(s: &mut Vec<u8>, claim_pk: &LamportPublic) -> Result<(), BitvmError> {
+    append_recombine(s, claim_pk, 0, A_BITS)?;
+    append_recombine(s, claim_pk, A_BITS, B_BITS)?;
+    append_recombine(s, claim_pk, A_BITS + B_BITS, C_BITS)?;
+    s.push(OP_FROMALTSTACK);
+    s.push(OP_FROMALTSTACK);
+    s.push(OP_FROMALTSTACK);
+    s.push(OP_ADD);
+    s.push(OP_NUMEQUAL);
+    s.push(OP_NOT);
     Ok(())
 }
 
 pub fn p2wsh_spk(witness_script: &[u8]) -> Vec<u8> {
     p2wsh_script_pubkey(&sha256(witness_script))
-}
-
-pub fn taproot_disprove_leaf(
-    setup_xonly: &[u8; 32],
-    commits: &[[u8; 32]; STATE_COUNT],
-) -> Result<Vec<u8>, BitvmError> {
-    let frag = hashchain_disprove_fragment(commits)?;
-    let mut s = Vec::new();
-    push(&mut s, setup_xonly)?;
-    s.push(OP_CHECKSIGVERIFY);
-    s.extend_from_slice(&frag);
-    Ok(s)
 }

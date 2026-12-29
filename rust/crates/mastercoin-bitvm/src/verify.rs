@@ -24,6 +24,20 @@ pub fn verify_p2wsh_spend(
         return Err(BitvmError::Script("P2WSH witness too short".into()));
     }
     let witness_script = input.witness.last().unwrap();
+    if witness_script.len() > crate::opcodes::MAX_STANDARD_P2WSH_SCRIPT_SIZE {
+        return Err(BitvmError::Script("P2WSH witness script exceeds 3600 bytes".into()));
+    }
+    let stack_items = input.witness.len() - 1;
+    if stack_items > crate::opcodes::MAX_STANDARD_P2WSH_STACK_ITEMS {
+        return Err(BitvmError::Script("P2WSH witness stack exceeds 100 items".into()));
+    }
+    for item in &input.witness[..stack_items] {
+        if item.len() > crate::opcodes::MAX_STANDARD_P2WSH_STACK_ITEM_SIZE {
+            return Err(BitvmError::Script(
+                "P2WSH witness stack item exceeds 80 bytes".into(),
+            ));
+        }
+    }
     if p2wsh_spk(witness_script) != script_pubkey {
         return Err(BitvmError::Script(
             "witness script hash does not match scriptPubKey".into(),
@@ -55,6 +69,13 @@ pub fn verify_p2wsh_spend(
     execute(witness_script, &mut stack, &ctx)?;
     if !script_success(&stack) {
         return Err(BitvmError::Script("script did not return true".into()));
+    }
+    if stack.len() != 1 {
+        return Err(BitvmError::Script(format!(
+            "unclean stack len={} lens={:?}",
+            stack.len(),
+            stack.iter().map(|v| v.len()).collect::<Vec<_>>()
+        )));
     }
     Ok(())
 }
