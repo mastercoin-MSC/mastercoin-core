@@ -56,6 +56,17 @@ fn base64_encode(input: &[u8]) -> String {
 /// Canonical shielded asset ID for native Bitcoin / Signet sBTC (matches `OMNI_PROPERTY_BTC = 0`).
 pub const BTC_ASSET_ID: u32 = 0;
 
+/// Default L1 confirmation depth before a peg-in deposit may mint a shielded
+/// note. Six confirmations (~1 hour) is the conventional Bitcoin finality
+/// threshold and matches this repo's mainnet floor for BTC value transfer
+/// (`doc/mastercoin/SWAP-PREFLIGHT-SPEC.md`, `MAINNET_BTC_MIN_CONFS` in
+/// `contrib/mastercoin/tools/verify_swap_safety.py`). A minted shielded note
+/// cannot be clawed back, so minting at the old default of 1 confirmation let
+/// a routine 1-2 block reorg create an unbacked note. Operators may still set
+/// a lower depth explicitly (e.g. regtest), and the orphaned-mint halt below
+/// covers reorgs deeper than any chosen depth.
+pub const DEFAULT_MIN_CONFIRMATIONS: u64 = 6;
+
 /// Maximum valid Bitcoin supply in satoshis (21,000,000 BTC).
 const MAX_BTC_SATS: u64 = 2_100_000_000_000_000;
 
@@ -518,6 +529,14 @@ pub struct L1BridgeWatcher {
     pub last_scanned_height: Option<u64>,
     /// Already-minted L1 deposit keys (Omni txids and `btc:<txid>:<vout>`, idempotent).
     pub minted_txids: BTreeSet<String>,
+    /// Block height of each minted deposit key, so a reorg can tell which
+    /// mints it orphaned. Keys minted before this field existed have no
+    /// entry and cannot be attributed to an orphaned block.
+    pub minted_heights: BTreeMap<String, u64>,
+    /// Minted deposit keys whose L1 block was orphaned by a reorg. Their
+    /// shielded notes are unbacked; while this set is non-empty the bridge
+    /// is halted (see `payouts_halted`).
+    pub reversed_minted_txids: BTreeSet<String>,
     pub pending_pegouts: Vec<PendingPegout>,
     /// Optional durable state file path (`mastercoin-bridge-state-v1` with SHA-256 integrity envelope).
     pub state_path: Option<PathBuf>,
@@ -559,6 +578,8 @@ impl L1BridgeWatcher {
             block_hashes: BTreeMap::new(),
             last_scanned_height: None,
             minted_txids: BTreeSet::new(),
+            minted_heights: BTreeMap::new(),
+            reversed_minted_txids: BTreeSet::new(),
             pending_pegouts: Vec::new(),
             state_path: None,
             timing: BridgeTimingPolicy::disabled(),
@@ -589,7 +610,8 @@ impl L1BridgeWatcher {
 
     /// Attach a durable crash-proof state file (`mastercoin-bridge-state-v1`).
     /// - If `path` already exists on disk, verifies its SHA-256 integrity envelope and restores
-    ///   `last_scanned_height`, `block_hashes`, `minted_txids`, and `pending_pegouts` (fail-closed
+    ///   `last_scanned_height`, `block_hashes`, `minted_txids`, `minted_heights`,
+    ///   `reversed_minted_txids`, and `pending_pegouts` (fail-closed
     ///   on any corruption/tampering so a broken file can never silently cause double-minting).
     /// - If `path` does not exist yet, writes an initial empty checkpoint atomically on disk.
     pub fn with_state_file(mut self, path: impl Into<PathBuf>) -> Result<Self, String> {
@@ -674,10 +696,13 @@ impl L1BridgeWatcher {
             return Err("bridge state file exceeds maximum allowed size".to_string());
         }
         let raw = fs::read_to_string(path).map_err(|e| format!("read bridge state file: {e}"))?;
-        let (last_h, hashes, minted, pegouts) = parse_and_verify_bridge_state(&raw)?;
+        let (last_h, hashes, minted, heights, reversed, pegouts) =
+            parse_and_verify_bridge_state(&raw)?;
         self.last_scanned_height = last_h;
         self.block_hashes = hashes;
         self.minted_txids = minted;
+        self.minted_heights = heights;
+        self.reversed_minted_txids = reversed;
         self.pending_pegouts = pegouts;
         Ok(())
     }
@@ -703,6 +728,25 @@ impl L1BridgeWatcher {
         }
         out.push_str("},\"minted_txids\":[");
         for (i, k) in self.minted_txids.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push('"');
+            out.push_str(&escape_json_str(k));
+            out.push('"');
+        }
+        out.push_str("],\"minted_heights\":{");
+        for (i, (k, h)) in self.minted_heights.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push('"');
+            out.push_str(&escape_json_str(k));
+            out.push_str("\":");
+            out.push_str(&h.to_string());
+        }
+        out.push_str("},\"reversed_minted_txids\":[");
+        for (i, k) in self.reversed_minted_txids.iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
@@ -761,17 +805,71 @@ impl L1BridgeWatcher {
     }
 
     /// Roll back tracked block hashes strictly above `height` on L1 chain reorganization.
+    ///
+    /// Any minted deposit whose block is orphaned by the rollback is marked
+    /// reversed (`reversed_minted_txids`): its shielded note was already
+    /// minted into the pool and cannot be un-minted from here, so the credit
+    /// is unbacked. The key stays in `minted_txids` so the deposit can never
+    /// be minted a second time, and the bridge halts (see `payouts_halted`)
+    /// until an operator reconciles and calls `clear_reorg_halt`.
     pub fn rollback_to_height(&mut self, height: Option<u64>) {
         match height {
             Some(h) => {
+                for (key, &mint_h) in &self.minted_heights {
+                    if mint_h > h {
+                        self.reversed_minted_txids.insert(key.clone());
+                    }
+                }
                 self.block_hashes.retain(|&k, _| k <= h);
                 self.last_scanned_height = Some(h);
             }
             None => {
+                for key in self.minted_heights.keys() {
+                    self.reversed_minted_txids.insert(key.clone());
+                }
                 self.block_hashes.clear();
                 self.last_scanned_height = None;
             }
         }
+    }
+
+    /// Record a freshly minted deposit key and the L1 block height that
+    /// backed it, so a later reorg can detect if this mint is orphaned.
+    pub fn record_minted_deposit(&mut self, mint_key: String, block_height: u64) {
+        self.minted_heights.insert(mint_key.clone(), block_height);
+        self.minted_txids.insert(mint_key);
+    }
+
+    /// True while any minted credit is reversed (orphaned by a reorg).
+    /// Shielded exits are unlinkable to their peg-ins, so the bridge cannot
+    /// block only the unbacked note: all L1 payouts halt instead.
+    pub fn payouts_halted(&self) -> bool {
+        !self.reversed_minted_txids.is_empty()
+    }
+
+    fn halt_error(&self) -> String {
+        format!(
+            "bridge halted: {} minted peg-in(s) orphaned by L1 reorg (reversed: {}); \
+             payouts refused until an operator reconciles the unbacked credit \
+             and clears the halt",
+            self.reversed_minted_txids.len(),
+            self.reversed_minted_txids
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    }
+
+    /// Operator-only: clear the reorg halt after manual reconciliation
+    /// (the orphaned deposit re-confirmed on the active chain, or an equal
+    /// shielded credit burned/frozen in the pool). Returns how many reversed
+    /// credits were cleared and persists the cleared state.
+    pub fn clear_reorg_halt(&mut self) -> Result<usize, String> {
+        let cleared = self.reversed_minted_txids.len();
+        self.reversed_minted_txids.clear();
+        self.save_state()?;
+        Ok(cleared)
     }
 
     /// Reorg-safe incremental scan of `mastercoind`/`omnicored` blocks, minting confirmed
@@ -815,6 +913,13 @@ impl L1BridgeWatcher {
             if reorg_detected {
                 self.save_state()?;
             }
+        }
+
+        // Halted: a reorg orphaned an already-minted deposit. Freeze here —
+        // no new mints and no cursor advance — until an operator reconciles
+        // the unbacked credit and clears the halt.
+        if self.payouts_halted() {
+            return Ok((0, reorg_detected));
         }
 
         let scan_from = match self.last_scanned_height {
@@ -886,7 +991,7 @@ impl L1BridgeWatcher {
                         Some(&self.pool_admin_token_hex),
                         Some(&body),
                     )?;
-                    self.minted_txids.insert(txid);
+                    self.record_minted_deposit(txid, height);
                     // Persist immediately after each mint so a crash mid-block can never double-mint.
                     self.save_state()?;
                     minted += 1;
@@ -929,7 +1034,7 @@ impl L1BridgeWatcher {
                         Some(&self.pool_admin_token_hex),
                         Some(&body),
                     )?;
-                    self.minted_txids.insert(mint_key);
+                    self.record_minted_deposit(mint_key, height);
                     // Persist immediately after each mint so a crash mid-block can never double-mint.
                     self.save_state()?;
                     minted += 1;
@@ -1021,6 +1126,9 @@ impl L1BridgeWatcher {
         &mut self,
         current_epoch: u32,
     ) -> Result<(Vec<String>, Vec<PendingPegout>), String> {
+        if self.payouts_halted() {
+            return Err(self.halt_error());
+        }
         const BTC_DUST_LIMIT_SATS: u64 = 546;
         let queued = std::mem::take(&mut self.pending_pegouts);
         let mut mature = Vec::new();
@@ -1189,6 +1297,9 @@ impl L1BridgeWatcher {
         proposal: &BtcThresholdPegoutProposal,
         operator_bundles: &[BtcPegoutOperatorBundle],
     ) -> Result<FinalizedBtcPegout, String> {
+        if self.payouts_halted() {
+            return Err(self.halt_error());
+        }
         let vault = self
             .btc_threshold_vault
             .as_ref()
@@ -1231,7 +1342,17 @@ fn escape_json_str(s: &str) -> String {
 #[allow(clippy::type_complexity)]
 fn parse_and_verify_bridge_state(
     raw: &str,
-) -> Result<(Option<u64>, BTreeMap<u64, String>, BTreeSet<String>, Vec<PendingPegout>), String> {
+) -> Result<
+    (
+        Option<u64>,
+        BTreeMap<u64, String>,
+        BTreeSet<String>,
+        BTreeMap<String, u64>,
+        BTreeSet<String>,
+        Vec<PendingPegout>,
+    ),
+    String,
+> {
     let mut cur = JsonScan::new(raw);
     cur.skip_ws();
     if !cur.consume(b'{') {
@@ -1303,6 +1424,9 @@ fn parse_and_verify_bridge_state(
     let mut last_scanned_height: Option<u64> = None;
     let mut block_hashes = BTreeMap::new();
     let mut minted_txids = BTreeSet::new();
+    // Absent in state files written before the reorg-halt fix; default empty.
+    let mut minted_heights: BTreeMap<String, u64> = BTreeMap::new();
+    let mut reversed_minted_txids = BTreeSet::new();
     let mut pending_pegouts = Vec::new();
     loop {
         scur.skip_ws();
@@ -1383,6 +1507,60 @@ fn parse_and_verify_bridge_state(
                     return Err("expected ',' or ']' in minted_txids".to_string());
                 }
             }
+            "minted_heights" if scur.peek() == Some(b'{') => {
+                let obj = scur.capture_value(0)?;
+                let mut hcur = JsonScan::new(obj);
+                hcur.skip_ws();
+                hcur.consume(b'{');
+                loop {
+                    hcur.skip_ws();
+                    if hcur.consume(b'}') {
+                        break;
+                    }
+                    let hk = hcur.parse_string()?;
+                    hcur.skip_ws();
+                    if !hcur.consume(b':') {
+                        return Err("expected ':' in minted_heights".to_string());
+                    }
+                    hcur.skip_ws();
+                    let hv: u64 = hcur
+                        .capture_value(0)?
+                        .trim()
+                        .parse()
+                        .map_err(|_| "invalid minted height in bridge state".to_string())?;
+                    minted_heights.insert(hk, hv);
+                    hcur.skip_ws();
+                    if hcur.consume(b',') {
+                        continue;
+                    }
+                    if hcur.consume(b'}') {
+                        break;
+                    }
+                    return Err("expected ',' or '}' in minted_heights".to_string());
+                }
+            }
+            "reversed_minted_txids" if scur.peek() == Some(b'[') => {
+                let arr = scur.capture_value(0)?;
+                let mut mcur = JsonScan::new(arr);
+                mcur.skip_ws();
+                mcur.consume(b'[');
+                loop {
+                    mcur.skip_ws();
+                    if mcur.consume(b']') {
+                        break;
+                    }
+                    let id = mcur.parse_string()?;
+                    reversed_minted_txids.insert(id);
+                    mcur.skip_ws();
+                    if mcur.consume(b',') {
+                        continue;
+                    }
+                    if mcur.consume(b']') {
+                        break;
+                    }
+                    return Err("expected ',' or ']' in reversed_minted_txids".to_string());
+                }
+            }
             "pending_pegouts" if scur.peek() == Some(b'[') => {
                 let arr = scur.capture_value(0)?;
                 let mut pcur = JsonScan::new(arr);
@@ -1426,6 +1604,8 @@ fn parse_and_verify_bridge_state(
         last_scanned_height,
         block_hashes,
         minted_txids,
+        minted_heights,
+        reversed_minted_txids,
         pending_pegouts,
     ))
 }
@@ -2882,6 +3062,93 @@ mod exit_address_tests {
             3,
             "re-queued peg-outs must survive on disk after a failed flush"
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn watcher_with_mint_at(height: u64) -> (L1BridgeWatcher, String) {
+        let mut w = watcher();
+        let key = "btc:".to_string() + &"d".repeat(64) + ":0";
+        w.record_minted_deposit(key.clone(), height);
+        for h in 95..=105u64 {
+            w.block_hashes.insert(h, format!("{h:064x}"));
+        }
+        w.last_scanned_height = Some(105);
+        (w, key)
+    }
+
+    #[test]
+    fn default_min_confirmations_is_six_not_one() {
+        // The old CLI default of 1 let a routine 1-2 block reorg orphan a
+        // minted note; the raised default matches the repo mainnet floor.
+        assert_eq!(DEFAULT_MIN_CONFIRMATIONS, 6);
+        assert!(DEFAULT_MIN_CONFIRMATIONS > 1);
+    }
+
+    #[test]
+    fn reorg_orphaning_minted_deposit_halts_payouts_and_marks_reversed() {
+        // Attack: deposit minted from block 100, then a reorg rolls back to
+        // 99. The attacker still holds the (now unbacked) note; its exit —
+        // and every payout, since exits are unlinkable — must be refused.
+        let (mut w, key) = watcher_with_mint_at(100);
+        w.queue_pegout(exit(0, 100_000)).expect("queue peg-out");
+        assert!(!w.payouts_halted());
+
+        w.rollback_to_height(Some(99));
+
+        assert!(w.reversed_minted_txids.contains(&key), "mint must be marked reversed");
+        assert!(w.minted_txids.contains(&key), "mint key kept so it can never re-mint");
+        assert!(w.payouts_halted());
+        let err = w
+            .flush_pegouts_for_epoch(0)
+            .expect_err("payout against an orphaned minted deposit must be refused");
+        assert!(err.contains("halt"), "expected halt refusal, got: {err}");
+        assert_eq!(w.pending_pegouts.len(), 1, "peg-out must stay queued, not paid or dropped");
+
+        // Operator reconciliation clears the halt; normal gating resumes.
+        assert_eq!(w.clear_reorg_halt().unwrap(), 1);
+        assert!(!w.payouts_halted());
+        assert!(w.reversed_minted_txids.is_empty());
+    }
+
+    #[test]
+    fn reorg_deeper_than_old_default_but_above_minted_block_does_not_halt() {
+        // Depth-3 reorg from the scanned tip (105 -> 102) is deeper than the
+        // old 1-confirmation default, but the mint at block 100 survives, so
+        // payouts must not halt (the flush then fails only on the dead RPC).
+        let (mut w, _key) = watcher_with_mint_at(100);
+        w.queue_pegout(exit(0, 100_000)).expect("queue peg-out");
+
+        w.rollback_to_height(Some(102));
+
+        assert!(w.reversed_minted_txids.is_empty());
+        assert!(!w.payouts_halted());
+        let err = w.flush_pegouts_for_epoch(0).expect_err("unreachable RPC must error");
+        assert!(!err.contains("halt"), "surviving mint must not halt, got: {err}");
+        assert_eq!(w.pending_pegouts.len(), 1);
+    }
+
+    #[test]
+    fn reorg_halt_survives_state_file_restart() {
+        let path = std::env::temp_dir().join(format!(
+            "mc-bridge-reorg-halt-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_file(&path);
+        let (w, key) = watcher_with_mint_at(100);
+        // with_state_file on a fresh path writes current in-memory state.
+        let mut w = w.with_state_file(&path).expect("attach state file");
+        w.rollback_to_height(Some(99));
+        w.save_state().expect("persist halted state");
+        assert!(w.payouts_halted());
+
+        let w2 = watcher().with_state_file(&path).expect("reload state file");
+        assert!(w2.payouts_halted(), "halt must survive restart");
+        assert!(w2.reversed_minted_txids.contains(&key));
+        assert_eq!(w2.minted_heights.get(&key), Some(&100));
         let _ = std::fs::remove_file(&path);
     }
 

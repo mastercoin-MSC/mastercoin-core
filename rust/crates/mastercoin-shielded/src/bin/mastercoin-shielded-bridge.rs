@@ -6,7 +6,9 @@ use std::env;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use mastercoin_shielded::l1_bridge::{L1BridgeWatcher, OmniRpcClient};
+use mastercoin_shielded::l1_bridge::{
+    L1BridgeWatcher, OmniRpcClient, DEFAULT_MIN_CONFIRMATIONS,
+};
 use mastercoin_shielded::subaddress::ShieldedNetwork;
 use mastercoin_shielded::timing::{
     next_grid_tick, sleep_until_deadline, BridgeTimingPolicy, DEFAULT_BRIDGE_CLI_SCAN_PAD_MS,
@@ -19,7 +21,7 @@ USAGE:\n\
   mastercoin-shielded-bridge status --omni-rpc <host:port> [--auth <user:pass>] [--socks5 <host:port>]\n\
   mastercoin-shielded-bridge watch  --omni-rpc <host:port> --pool <host:port> --pool-admin-token <64hex>\n\
                                     --peg-address <l1_addr> [--state-file <path>] [--assets 0,1,31]\n\
-                                    [--min-conf 1] [--start-height <H>] [--poll-secs 10] [--once]\n\
+                                    [--min-conf 6] [--start-height <H>] [--poll-secs 10] [--once]\n\
                                     [--scan-pad-ms <MS>] [--pegout-pace-ms <MS>] [--tick-ms <MS>]\n\
                                     [--btc-deposit <l1_addr>=<msc1...>]...\n\
                                     [--omni-intent <sender_l1_addr>=<msc1...>]...\n\
@@ -172,7 +174,7 @@ fn main() -> ExitCode {
                         return ExitCode::FAILURE;
                     }
                 },
-                None => 1,
+                None => DEFAULT_MIN_CONFIRMATIONS,
             };
             let poll_secs: u64 = match flag_val(&args, "--poll-secs") {
                 Some(s) => match s.parse::<u64>() {
@@ -286,11 +288,12 @@ fn main() -> ExitCode {
                 match watcher.scan_and_mint_pegins(start_height) {
                     Ok((minted, reorged)) => {
                         println!(
-                            "{{\"ok\":true,\"scanned_height\":{},\"minted\":{},\"reorg_detected\":{},\"minted_total\":{}}}",
+                            "{{\"ok\":true,\"scanned_height\":{},\"minted\":{},\"reorg_detected\":{},\"minted_total\":{},\"payouts_halted\":{}}}",
                             watcher.last_scanned_height.unwrap_or(start_height),
                             minted,
                             reorged,
-                            watcher.minted_txids.len()
+                            watcher.minted_txids.len(),
+                            watcher.payouts_halted()
                         );
                     }
                     Err(e) => {
@@ -374,6 +377,15 @@ mod tests {
         assert!(regtest.starts_with("rmsc1"));
         let spec = format!("bcrt1qexample={regtest}");
         assert!(parse_intent_pair(&spec, "--btc-deposit", ShieldedNetwork::Regtest).is_ok());
+    }
+
+    #[test]
+    fn default_min_conf_is_raised_above_one() {
+        // No --min-conf flag: the watch loop falls back to
+        // DEFAULT_MIN_CONFIRMATIONS, and usage must advertise the same value.
+        assert_eq!(DEFAULT_MIN_CONFIRMATIONS, 6);
+        assert!(usage().contains("[--min-conf 6]"), "usage: {}", usage());
+        assert!(!usage().contains("[--min-conf 1]"));
     }
 
     #[test]
