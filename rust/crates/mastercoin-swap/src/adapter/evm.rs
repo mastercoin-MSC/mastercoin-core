@@ -17,7 +17,7 @@ use super::evm_rpc::{
 };
 use super::{
     CounterpartyCurve, CounterpartyJournalEnvelope, CounterpartySettlementAdapter,
-    CounterpartySettlementStatus, VerifiedLock,
+    CounterpartySettlementStatus, LockPurpose, VerifiedLock,
 };
 use crate::monero_leg::{keccak256, MoneroNetwork};
 use crate::secp340::{mul_g_ct, AffinePoint, Scalar};
@@ -1252,6 +1252,7 @@ impl EvmAdapter {
             p.t0,
             p.t1,
             h.swap_id,
+            LockPurpose::Claim,
         ))
     }
 
@@ -1500,6 +1501,7 @@ impl CounterpartySettlementAdapter for EvmAdapter {
             p.t0,
             p.t1,
             h.swap_id,
+            LockPurpose::Claim,
         ))
     }
 
@@ -1534,6 +1536,7 @@ impl CounterpartySettlementAdapter for EvmAdapter {
             p.t0,
             p.t1,
             h.swap_id,
+            LockPurpose::Refund,
         ))
     }
 
@@ -1552,6 +1555,7 @@ impl CounterpartySettlementAdapter for EvmAdapter {
     ) -> Result<Option<String>, SwapError> {
         self.validate_params(p)?;
         lock.require_adapter(EVM_ADAPTER_ID)?;
+        lock.require_purpose(LockPurpose::Claim)?;
         if lock.swap_id() != &h.swap_id {
             return Err(SwapError::InvalidProof(
                 "VerifiedLock swap_id does not match EVM handle".into(),
@@ -1574,6 +1578,7 @@ impl CounterpartySettlementAdapter for EvmAdapter {
     ) -> Result<String, SwapError> {
         self.validate_params(p)?;
         lock.require_adapter(EVM_ADAPTER_ID)?;
+        lock.require_purpose(LockPurpose::Claim)?;
         if lock.swap_id() != &h.swap_id {
             return Err(SwapError::InvalidProof(
                 "VerifiedLock swap_id does not match EVM handle".into(),
@@ -1599,6 +1604,7 @@ impl CounterpartySettlementAdapter for EvmAdapter {
     ) -> Result<String, SwapError> {
         self.validate_params(p)?;
         lock.require_adapter(EVM_ADAPTER_ID)?;
+        lock.require_purpose(LockPurpose::Refund)?;
         if lock.swap_id() != &h.swap_id {
             return Err(SwapError::InvalidProof(
                 "VerifiedLock swap_id does not match EVM handle".into(),
@@ -1927,6 +1933,60 @@ mod tests {
                 &a.dleq_domain_context(&evil_testnet, b"recipient")
             ),
             "proof bound to mainnet must be refused for testnet params"
+        );
+    }
+
+    fn mint_purpose(p: &EvmLockParams, h: &EvmLockHandle, purpose: LockPurpose) -> VerifiedLock {
+        VerifiedLock::mint(
+            "evm-escrow-v1",
+            format!("eip155:{}", p.chain_id),
+            h.lock_tx_hash.clone(),
+            format!("0x{}", hex::encode(&p.asset)),
+            p.amount_atomic,
+            h.lock_block,
+            p.t0,
+            p.t1,
+            h.swap_id,
+            purpose,
+        )
+    }
+
+    #[test]
+    fn claim_refuses_refund_purpose_token_and_refund_refuses_claim_purpose_token() {
+        let a = EvmAdapter::new(42161, "http://127.0.0.1:1".into(), [0xEE; 20]).unwrap();
+        let p = params(42161);
+        let h = EvmLockHandle {
+            swap_id: [9u8; 32],
+            nonce: 0,
+            lock_tx_hash: "0xabc".into(),
+            lock_block: 5,
+        };
+        let claim_tok = mint_purpose(&p, &h, LockPurpose::Claim);
+        let refund_tok = mint_purpose(&p, &h, LockPurpose::Refund);
+        let secret = [1u8; 32];
+
+        let err = a
+            .refund_with_secret_s_a(&claim_tok, &p, &h, &secret, None)
+            .expect_err("claim-path token must not refund");
+        assert!(
+            err.to_string().contains("purpose"),
+            "got: {err}"
+        );
+
+        let err = a
+            .claim_with_secret_s_b(&refund_tok, &p, &h, &secret, None)
+            .expect_err("refund-path token must not claim");
+        assert!(
+            err.to_string().contains("purpose"),
+            "got: {err}"
+        );
+
+        let err = a
+            .signal_xmr_locked_ready(&refund_tok, &p, &h)
+            .expect_err("refund-path token must not signal ready");
+        assert!(
+            err.to_string().contains("purpose"),
+            "got: {err}"
         );
     }
 }

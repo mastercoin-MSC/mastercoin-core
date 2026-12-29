@@ -32,11 +32,20 @@ pub enum SwapDirection {
     XmrToCounterparty,
 }
 
+/// Purpose bound into a [`VerifiedLock`]. Claim-path tokens cannot refund,
+/// and refund-path tokens cannot signal ready or claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockPurpose {
+    Claim,
+    Refund,
+}
+
 /// Capability token proving the counterparty lock was verified on-chain at
 /// the required finality depth with sufficient time remaining before `t0`.
 /// Fields are private: only a rail constructor (`verify_lock_finalized` /
 /// `verify_refund_ready`) can mint one, and every path that signals ready,
 /// claims, or refunds must present that token.
+///
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedLock {
     adapter_id: &'static str,
@@ -48,6 +57,7 @@ pub struct VerifiedLock {
     t0_unix_or_height: u64,
     t1_unix_or_height: u64,
     swap_id: [u8; 32],
+    purpose: LockPurpose,
 }
 
 /// Historical name retained for call sites that already speak in
@@ -68,6 +78,7 @@ impl VerifiedLock {
         t0_unix_or_height: u64,
         t1_unix_or_height: u64,
         swap_id: [u8; 32],
+        purpose: LockPurpose,
     ) -> Self {
         Self {
             adapter_id,
@@ -79,6 +90,7 @@ impl VerifiedLock {
             t0_unix_or_height,
             t1_unix_or_height,
             swap_id,
+            purpose,
         }
     }
 
@@ -109,12 +121,25 @@ impl VerifiedLock {
     pub fn swap_id(&self) -> &[u8; 32] {
         &self.swap_id
     }
+    pub fn purpose(&self) -> LockPurpose {
+        self.purpose
+    }
 
     pub(crate) fn require_adapter(&self, expected: &'static str) -> Result<(), SwapError> {
         if self.adapter_id != expected {
             return Err(SwapError::InvalidState(format!(
                 "VerifiedLock adapter '{}' != expected '{expected}'",
                 self.adapter_id
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_purpose(&self, expected: LockPurpose) -> Result<(), SwapError> {
+        if self.purpose != expected {
+            return Err(SwapError::InvalidProof(format!(
+                "VerifiedLock purpose {:?} cannot be used for {:?}",
+                self.purpose, expected
             )));
         }
         Ok(())
@@ -166,7 +191,8 @@ pub trait CounterpartySettlementAdapter: Send + Sync {
         expected_s_b_ed: &[u8; 32],
     ) -> Result<VerifiedLock, SwapError>;
     /// Mint a refund-path token after re-checking escrow identity and the
-    /// refund window. Claim-path `VerifiedLock`s are not accepted for refund.
+    /// refund window. Claim-path tokens are refused by refund; refund-path
+    /// tokens are refused by signal-ready and claim.
     fn verify_refund_ready(
         &self,
         params: &Self::LockParams,

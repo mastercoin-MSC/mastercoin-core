@@ -13,7 +13,7 @@ use mastercoin_wire::hex;
 
 use super::{
     CounterpartyCurve, CounterpartyJournalEnvelope, CounterpartySettlementAdapter,
-    CounterpartySettlementStatus, VerifiedLock,
+    CounterpartySettlementStatus, LockPurpose, VerifiedLock,
 };
 use crate::btc_rpc::connect_tcp_or_socks5_isolated;
 use crate::dleq::{ed_mul_g_ct, ed_point_to_bytes, U256};
@@ -691,6 +691,7 @@ impl CounterpartySettlementAdapter for SolanaAdapter {
             p.t0,
             p.t1,
             h.swap_id,
+            LockPurpose::Claim,
         ))
     }
 
@@ -732,6 +733,7 @@ impl CounterpartySettlementAdapter for SolanaAdapter {
             p.t0,
             p.t1,
             h.swap_id,
+            LockPurpose::Refund,
         ))
     }
 
@@ -780,6 +782,7 @@ impl CounterpartySettlementAdapter for SolanaAdapter {
     ) -> Result<Option<String>, SwapError> {
         self.validate_params(p)?;
         lock.require_adapter(SOLANA_ADAPTER_ID)?;
+        lock.require_purpose(LockPurpose::Claim)?;
         if lock.swap_id() != &h.swap_id {
             return Err(SwapError::InvalidProof(
                 "VerifiedLock swap_id does not match Solana handle".into(),
@@ -802,6 +805,7 @@ impl CounterpartySettlementAdapter for SolanaAdapter {
     ) -> Result<String, SwapError> {
         self.validate_params(p)?;
         lock.require_adapter(SOLANA_ADAPTER_ID)?;
+        lock.require_purpose(LockPurpose::Claim)?;
         if lock.swap_id() != &h.swap_id {
             return Err(SwapError::InvalidProof(
                 "VerifiedLock swap_id does not match Solana handle".into(),
@@ -829,6 +833,7 @@ impl CounterpartySettlementAdapter for SolanaAdapter {
     ) -> Result<String, SwapError> {
         self.validate_params(p)?;
         lock.require_adapter(SOLANA_ADAPTER_ID)?;
+        lock.require_purpose(LockPurpose::Refund)?;
         if lock.swap_id() != &h.swap_id {
             return Err(SwapError::InvalidProof(
                 "VerifiedLock swap_id does not match Solana handle".into(),
