@@ -1,4 +1,4 @@
-//! Lamport bit commitments for the 13-bit ADD claim.
+//! Lamport bit commitments for the 12-bit ADD claim.
 //!
 //! Each bit has two SHA-256 hashes. Revealing one preimage opens that bit.
 //! Script verifies the same openings on Assert and on Disprove.
@@ -19,7 +19,7 @@ pub struct LamportSecret {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LamportPublic {
-    pub hashes: [[[u8; 32]; 2]; LAMPORT_BITS],
+    hashes: [[[u8; 32]; 2]; LAMPORT_BITS],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,7 +49,7 @@ impl LamportSecret {
             hashes[bit][0] = sha256(&self.preimages[bit][0]);
             hashes[bit][1] = sha256(&self.preimages[bit][1]);
         }
-        LamportPublic { hashes }
+        LamportPublic::new(hashes).expect("derived Lamport hashes are unique")
     }
 
     pub fn sign_bits(&self, bits: &[usize; LAMPORT_BITS]) -> Result<LamportSignature, BitvmError> {
@@ -66,7 +66,41 @@ impl LamportSecret {
 }
 
 impl LamportPublic {
+    /// Accept a public key only when every hash is unique, within a bit and across bits.
+    pub fn new(hashes: [[[u8; 32]; 2]; LAMPORT_BITS]) -> Result<Self, BitvmError> {
+        let pk = Self { hashes };
+        pk.validate()?;
+        Ok(pk)
+    }
+
+    pub fn validate(&self) -> Result<(), BitvmError> {
+        let mut seen = Vec::with_capacity(LAMPORT_BITS * 2);
+        for bit in 0..LAMPORT_BITS {
+            for side in 0..2 {
+                let hash = self.hashes[bit][side];
+                if seen.iter().any(|prev| prev == &hash) {
+                    return Err(BitvmError::InvalidInput(
+                        "Lamport public key repeats a hash".into(),
+                    ));
+                }
+                seen.push(hash);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn hash(&self, bit: usize, side: usize) -> &[u8; 32] {
+        &self.hashes[bit][side]
+    }
+
+    pub fn hashes(&self) -> &[[[u8; 32]; 2]; LAMPORT_BITS] {
+        &self.hashes
+    }
+
     pub fn verify_bits(&self, bits: &[usize; LAMPORT_BITS], sig: &LamportSignature) -> bool {
+        if self.validate().is_err() {
+            return false;
+        }
         for bit in 0..LAMPORT_BITS {
             let side = bits[bit];
             if side > 1 || sha256(&sig.revealed[bit]) != self.hashes[bit][side] {

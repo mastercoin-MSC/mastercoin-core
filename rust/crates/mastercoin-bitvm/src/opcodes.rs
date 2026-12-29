@@ -34,6 +34,7 @@ pub const OP_LESSTHAN: u8 = 0x9f;
 pub const OP_GREATERTHAN: u8 = 0xa0;
 pub const OP_LESSTHANOREQUAL: u8 = 0xa1;
 pub const OP_GREATERTHANOREQUAL: u8 = 0xa2;
+pub const OP_SIZE: u8 = 0x82;
 pub const OP_SHA256: u8 = 0xa8;
 pub const OP_HASH160: u8 = 0xa9;
 pub const OP_HASH256: u8 = 0xaa;

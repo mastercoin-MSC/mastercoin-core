@@ -3,8 +3,9 @@
 use mastercoin_bitvm::{
     build_assert_tx, build_disprove_tx, build_operator_bypass_tx, build_payout_tx, build_recover_tx,
     find_equivocation, open_claim, require_local_rpc, require_test_network, verify_p2wsh_spend,
-    AddClaim, DisputeEvent, DisputeMachine, DisputeState, LamportSecret, RoleKeys, SetupAuth,
-    Settlement, VaultGraph, FEE_SATS, T_CHALLENGE, T_RECOVER, VAULT_VALUE_SATS,
+    AddClaim, DisputeEvent, DisputeMachine, DisputeState, LamportPublic, LamportSecret, RoleKeys,
+    SetupAuth, Settlement, VaultGraph, CLAIM_BITS, FEE_SATS, T_CHALLENGE, T_RECOVER,
+    VAULT_VALUE_SATS,
 };
 use mastercoin_wire::tx::OutPoint;
 use mastercoin_wire::Network;
@@ -29,13 +30,13 @@ fn presign(keys: &RoleKeys) -> VaultGraph {
 }
 
 fn honest_claim() -> AddClaim {
-    AddClaim::honest(9, 6)
+    AddClaim::honest(5, 6)
 }
 
 fn cheat_claim() -> AddClaim {
     AddClaim {
         property_id: 1,
-        a: 9,
+        a: 5,
         b: 6,
         c: 20,
     }
@@ -51,6 +52,8 @@ fn seed_constructor_refuses_mainnet_builders_do_not_take_a_network() {
     assert!(SetupAuth::from_seed(Network::Regtest).is_ok());
     assert!(require_local_rpc("http://127.0.0.1:18443").is_ok());
     assert!(require_local_rpc("https://mempool.space").is_err());
+    assert!(require_local_rpc("http://127.0.0.1:pass@evil.example:18443").is_err());
+    assert!(require_local_rpc("http://127.0.0.1:").is_err());
 }
 
 #[test]
@@ -262,4 +265,79 @@ fn machine_happy_path() {
     .unwrap();
     m.apply(DisputeEvent::Payout).unwrap();
     assert_eq!(m.state, DisputeState::Settled(Settlement::OperatorPaid));
+}
+
+#[test]
+fn non_32_byte_preimage_is_rejected_by_script() {
+    let keys = keys();
+    let graph = presign(&keys);
+    let openings = open_claim(&lamport(), &honest_claim()).unwrap();
+    let mut assert_tx = build_assert_tx(&keys, &graph, &openings).unwrap();
+    verify_p2wsh_spend(&assert_tx, 0, VAULT_VALUE_SATS, &graph.vault_spk).unwrap();
+    assert_eq!(assert_tx.inputs[0].witness[0].len(), 32);
+    assert_tx.inputs[0].witness[0].push(0x00);
+    let err = verify_p2wsh_spend(&assert_tx, 0, VAULT_VALUE_SATS, &graph.vault_spk).unwrap_err();
+    assert!(
+        err.to_string().contains("EQUALVERIFY") || err.to_string().contains("script"),
+        "{err}"
+    );
+
+    let cheat = open_claim(&lamport(), &cheat_claim()).unwrap();
+    let cheat_assert = build_assert_tx(&keys, &graph, &cheat).unwrap();
+    let value = VAULT_VALUE_SATS - FEE_SATS;
+    let mut disprove = build_disprove_tx(
+        &keys,
+        &graph,
+        OutPoint {
+            txid: cheat_assert.txid_bytes(),
+            vout: 0,
+        },
+        value,
+        &cheat,
+    )
+    .unwrap();
+    verify_p2wsh_spend(&disprove, 0, value, &graph.assert_spk).unwrap();
+    assert_eq!(disprove.inputs[0].witness[0].len(), 32);
+    disprove.inputs[0].witness[0].push(0x00);
+    let err = verify_p2wsh_spend(&disprove, 0, value, &graph.assert_spk).unwrap_err();
+    assert!(
+        err.to_string().contains("EQUALVERIFY") || err.to_string().contains("script"),
+        "{err}"
+    );
+    assert_eq!(CLAIM_BITS, 12);
+}
+
+#[test]
+fn repeated_lamport_hashes_are_rejected_before_script_build() {
+    let keys = keys();
+    let pk = lamport().public_key();
+    let mut within = *pk.hashes();
+    within[8][1] = within[8][0];
+    assert!(LamportPublic::new(within).is_err());
+
+    let mut across = *pk.hashes();
+    across[1][0] = across[0][1];
+    assert!(LamportPublic::new(across).is_err());
+
+    assert!(VaultGraph::presign(&keys, pk.clone(), vault_op(), VAULT_VALUE_SATS).is_ok());
+    let vault = mastercoin_bitvm::script::vault_script(
+        &keys.operator.compressed_pubkey(),
+        &keys.setup.compressed_pubkey(),
+        &keys.recovery.compressed_pubkey(),
+        T_RECOVER,
+        &pk,
+    );
+    assert!(vault.is_ok());
+}
+
+#[test]
+fn recovery_rejects_time_typed_csv_sequence() {
+    let keys = keys();
+    let graph = presign(&keys);
+    let mut recover = build_recover_tx(&keys, &graph, vault_op(), VAULT_VALUE_SATS).unwrap();
+    recover.inputs[0].sequence = T_RECOVER | 0x0040_0000;
+    let err = verify_p2wsh_spend(&recover, 0, VAULT_VALUE_SATS, &graph.vault_spk).unwrap_err();
+    assert!(err.to_string().contains("CSV"), "{err}");
+    let recover = build_recover_tx(&keys, &graph, vault_op(), VAULT_VALUE_SATS).unwrap();
+    verify_p2wsh_spend(&recover, 0, VAULT_VALUE_SATS, &graph.vault_spk).unwrap();
 }

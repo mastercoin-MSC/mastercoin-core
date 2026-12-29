@@ -33,7 +33,7 @@ fn run() -> Result<(), String> {
         mastercoin_bitvm::script::script_op_count(&graph.assert_script).map_err(|e| e.to_string())?
     );
 
-    let honest = open_claim(&secret, &AddClaim::honest(9, 6)).map_err(|e| e.to_string())?;
+    let honest = open_claim(&secret, &AddClaim::honest(5, 6)).map_err(|e| e.to_string())?;
     let assert_tx = build_assert_tx(&keys, &graph, &honest).map_err(|e| e.to_string())?;
     verify_p2wsh_spend(&assert_tx, 0, VAULT_VALUE_SATS, &graph.vault_spk)
         .map_err(|e| e.to_string())?;
@@ -63,7 +63,7 @@ fn run() -> Result<(), String> {
 
     let cheat = AddClaim {
         property_id: 1,
-        a: 9,
+        a: 5,
         b: 6,
         c: 20,
     };

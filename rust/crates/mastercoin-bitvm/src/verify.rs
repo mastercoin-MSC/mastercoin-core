@@ -20,6 +20,9 @@ pub fn verify_p2wsh_spend(
         .inputs
         .get(input_index)
         .ok_or_else(|| BitvmError::InvalidInput("input index out of range".into()))?;
+    if !input.script_sig.is_empty() {
+        return Err(BitvmError::Script("P2WSH scriptSig must be empty".into()));
+    }
     if input.witness.len() < 2 {
         return Err(BitvmError::Script("P2WSH witness too short".into()));
     }

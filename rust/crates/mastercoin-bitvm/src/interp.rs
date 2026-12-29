@@ -168,6 +168,10 @@ pub fn execute(script: &[u8], stack: &mut Vec<Vec<u8>>, ctx: &TxContext<'_>) -> 
                 let a = script_num(&pop(stack)?)?;
                 stack.push(encode_num(a - 1));
             }
+            OP_SIZE => {
+                let n = top(stack)?.len() as i64;
+                stack.push(encode_num(n));
+            }
             OP_SHA256 => {
                 let a = pop(stack)?;
                 stack.push(sha256(&a).to_vec());
@@ -262,6 +266,11 @@ fn check_csv(ctx: &TxContext<'_>, arg: i64) -> Result<(), BitvmError> {
     }
     let lock = (arg as u32) & 0x0000_ffff;
     let seq_lock = seq & 0x0000_ffff;
+    let arg_type = (arg as u32) & 0x0040_0000;
+    let seq_type = seq & 0x0040_0000;
+    if arg_type != seq_type {
+        return Err(BitvmError::Script("CSV type flag mismatch".into()));
+    }
     if seq_lock < lock {
         return Err(BitvmError::Script("CSV lock not satisfied".into()));
     }

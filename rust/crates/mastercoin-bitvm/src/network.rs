@@ -21,9 +21,17 @@ pub fn require_test_network(network: Network) -> Result<(), BitvmError> {
 /// RPC URL gate for the local-node harness. Only loopback HTTP is accepted.
 pub fn require_local_rpc(url: &str) -> Result<(), BitvmError> {
     let lower = url.to_ascii_lowercase();
-    let ok = lower.starts_with("http://127.0.0.1:")
-        || lower.starts_with("http://localhost:")
-        || lower.starts_with("http://[::1]:");
+    let rest = lower
+        .strip_prefix("http://127.0.0.1:")
+        .or_else(|| lower.strip_prefix("http://localhost:"))
+        .or_else(|| lower.strip_prefix("http://[::1]:"));
+    let ok = rest.is_some_and(|tail| {
+        let port = tail.split('/').next().unwrap_or("");
+        !tail.contains('@')
+            && !port.is_empty()
+            && port.bytes().all(|b| b.is_ascii_digit())
+            && port.parse::<u16>().is_ok()
+    });
     if !ok {
         return Err(BitvmError::Network(format!(
             "RPC must be loopback http://127.0.0.1:<port>, got {url}"

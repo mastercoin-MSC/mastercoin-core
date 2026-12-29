@@ -25,7 +25,7 @@ pub fn push_script_num(script: &mut Vec<u8>, n: i64) -> Result<(), BitvmError> {
         return Ok(());
     }
     let neg = n < 0;
-    let mut v = if neg { -n } else { n } as u64;
+    let mut v = n.unsigned_abs();
     let mut bytes = Vec::new();
     while v > 0 {
         bytes.push((v & 0xff) as u8);
@@ -46,6 +46,7 @@ pub fn vault_script(
     t_recover: u32,
     claim_pk: &LamportPublic,
 ) -> Result<Vec<u8>, BitvmError> {
+    claim_pk.validate()?;
     let mut s = Vec::new();
     s.push(OP_IF);
     push(&mut s, setup_pk)?;
@@ -70,6 +71,7 @@ pub fn assert_script(
     t_challenge: u32,
     claim_pk: &LamportPublic,
 ) -> Result<Vec<u8>, BitvmError> {
+    claim_pk.validate()?;
     let mut s = Vec::new();
     s.push(OP_IF);
     push_script_num(&mut s, t_challenge as i64)?;
@@ -154,6 +156,9 @@ pub fn script_op_count(script: &[u8]) -> Result<usize, BitvmError> {
 }
 
 fn append_open_bit(s: &mut Vec<u8>, hash0: &[u8; 32], hash1: &[u8; 32]) -> Result<(), BitvmError> {
+    s.push(OP_SIZE);
+    push_script_num(s, 32)?;
+    s.push(OP_EQUALVERIFY);
     s.push(OP_SHA256);
     s.push(OP_DUP);
     push(s, hash0)?;
@@ -171,18 +176,18 @@ fn append_open_bit(s: &mut Vec<u8>, hash0: &[u8; 32], hash1: &[u8; 32]) -> Resul
 
 fn append_verify_and_drop_bits(s: &mut Vec<u8>, claim_pk: &LamportPublic) -> Result<(), BitvmError> {
     for bit in 0..CLAIM_BITS {
-        append_open_bit(s, &claim_pk.hashes[bit][0], &claim_pk.hashes[bit][1])?;
+        append_open_bit(s, claim_pk.hash(bit, 0), claim_pk.hash(bit, 1))?;
         s.push(OP_DROP);
     }
     Ok(())
 }
 
 fn append_recombine(s: &mut Vec<u8>, claim_pk: &LamportPublic, start: usize, nbits: usize) -> Result<(), BitvmError> {
-    append_open_bit(s, &claim_pk.hashes[start][0], &claim_pk.hashes[start][1])?;
+    append_open_bit(s, claim_pk.hash(start, 0), claim_pk.hash(start, 1))?;
     for bit in 1..nbits {
         s.push(OP_TOALTSTACK);
         let idx = start + bit;
-        append_open_bit(s, &claim_pk.hashes[idx][0], &claim_pk.hashes[idx][1])?;
+        append_open_bit(s, claim_pk.hash(idx, 0), claim_pk.hash(idx, 1))?;
         s.push(OP_FROMALTSTACK);
         s.push(OP_DUP);
         s.push(OP_ADD);

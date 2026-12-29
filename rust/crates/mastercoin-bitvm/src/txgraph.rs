@@ -61,6 +61,7 @@ impl VaultGraph {
         vault: OutPoint,
         vault_value: u64,
     ) -> Result<Self, BitvmError> {
+        claim_pk.validate()?;
         if vault_value <= FEE_SATS * 2 {
             return Err(BitvmError::InvalidInput("vault value too small".into()));
         }
@@ -267,7 +268,7 @@ pub fn open_claim(
 ) -> Result<LamportSignature, BitvmError> {
     if !claim.in_range() {
         return Err(BitvmError::InvalidInput(
-            "ADD claim operands exceed the 4/4/5-bit Script range".into(),
+            "ADD claim operands exceed the 3/4/5-bit Script range".into(),
         ));
     }
     secret.sign_bits(&claim.bits())

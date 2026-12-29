@@ -171,7 +171,7 @@ fn regtest_branch_table_and_optimistic_dispute() {
     assert!(script_reject(&reason), "{reason}");
 
     let (honest_graph, _, _) = prepare(&keys, &secret);
-    let honest_open = open_claim(&secret, &AddClaim::honest(9, 6)).unwrap();
+    let honest_open = open_claim(&secret, &AddClaim::honest(5, 6)).unwrap();
     let (assert_out, v1) = assert_claim(&keys, &honest_graph, &honest_open);
     let payout = build_payout_tx(&keys, &honest_graph, assert_out.clone(), v1).unwrap();
     let reason = reject_reason(&hex::encode(&payout.serialize()));
@@ -189,7 +189,7 @@ fn regtest_branch_table_and_optimistic_dispute() {
     let (cheat_graph, _, _) = prepare(&keys, &secret);
     let cheat = AddClaim {
         property_id: 1,
-        a: 9,
+        a: 5,
         b: 6,
         c: 20,
     };

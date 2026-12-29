@@ -6,11 +6,11 @@
 //! arithmetically true but unrelated claim pays out.
 
 pub const MSC_PROPERTY_ID: u32 = 1;
-pub const A_BITS: usize = 4;
+pub const A_BITS: usize = 3;
 pub const B_BITS: usize = 4;
 pub const C_BITS: usize = 5;
 pub const CLAIM_BITS: usize = A_BITS + B_BITS + C_BITS;
-pub const A_MAX: u8 = 15;
+pub const A_MAX: u8 = 7;
 pub const B_MAX: u8 = 15;
 pub const C_MAX: u8 = 31;
 
