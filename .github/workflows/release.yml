@@ -233,6 +233,8 @@ jobs:
   build-macos-arm64:
     if: github.event_name != 'workflow_dispatch' || inputs.include_macos != false
     runs-on: macos-latest
+    # Hosted macos-latest can sit queued; a cancelled job means no runner
+    # was assigned (runner_id 0), not a compile failure.
     timeout-minutes: 120
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
