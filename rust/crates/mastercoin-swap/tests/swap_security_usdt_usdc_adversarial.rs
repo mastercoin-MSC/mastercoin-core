@@ -423,6 +423,59 @@ fn test_fake_and_upgradeable_proxy_escrow_bytecode_refused_fail_closed() {
         "PUSH32 immediate bytes must not trigger false-positive proxy detection"
     );
 
+    // 4b. Strict solc CBOR trailer may contain 0xf2 in the IPFS digest; that
+    // is not executable CALLCODE. Executable CALLCODE/DELEGATECALL/SELFDESTRUCT
+    // next to or disguised as metadata is still refused.
+    let mut cbor = vec![
+        0xa2, 0x64, b'i', b'p', b'f', b's', 0x58, 0x22, 0x12, 0x20,
+    ];
+    cbor.extend_from_slice(&[0xf2; 32]);
+    cbor.extend_from_slice(&[0x64, b's', b'o', b'l', b'c', 0x43, 0x00, 0x08, 0x18]);
+    let cbor_len = (cbor.len() as u16).to_be_bytes();
+    let mut immutable_with_cbor = vec![0x60, 0x00, 0x00]; // PUSH1 0; STOP
+    immutable_with_cbor.extend_from_slice(&cbor);
+    immutable_with_cbor.extend_from_slice(&cbor_len);
+    assert!(
+        detect_proxy_or_mutable_opcodes(&immutable_with_cbor).is_ok(),
+        "validated solc CBOR metadata must not false-positive on digest bytes"
+    );
+
+    let mut callcode_before_meta = vec![0xf2];
+    callcode_before_meta.extend_from_slice(&cbor);
+    callcode_before_meta.extend_from_slice(&cbor_len);
+    let err = detect_proxy_or_mutable_opcodes(&callcode_before_meta)
+        .expect_err("CALLCODE immediately before metadata must be refused");
+    assert!(err.to_string().contains("CALLCODE"), "got: {err}");
+
+    let mut delegate_before_meta = vec![0xf4];
+    delegate_before_meta.extend_from_slice(&cbor);
+    delegate_before_meta.extend_from_slice(&cbor_len);
+    let err = detect_proxy_or_mutable_opcodes(&delegate_before_meta)
+        .expect_err("DELEGATECALL immediately before metadata must be refused");
+    assert!(err.to_string().contains("DELEGATECALL"), "got: {err}");
+
+    let mut suicide_before_meta = vec![0xff];
+    suicide_before_meta.extend_from_slice(&cbor);
+    suicide_before_meta.extend_from_slice(&cbor_len);
+    let err = detect_proxy_or_mutable_opcodes(&suicide_before_meta)
+        .expect_err("SELFDESTRUCT immediately before metadata must be refused");
+    assert!(err.to_string().contains("SELFDESTRUCT"), "got: {err}");
+
+    // Disguised metadata: length trailer claims a CBOR map, but the payload
+    // is executable CALLCODE rather than a strict solc map.
+    let disguised = vec![0x00, 0xf2, 0x00, 0x02];
+    let err = detect_proxy_or_mutable_opcodes(&disguised)
+        .expect_err("CALLCODE disguised as metadata must be refused");
+    assert!(err.to_string().contains("CALLCODE"), "got: {err}");
+
+    // Truncated / length-mismatched trailer is scanned as code.
+    let mut truncated = vec![0x00];
+    truncated.extend_from_slice(&cbor);
+    truncated.extend_from_slice(&[0x00, 0x01]);
+    let err = detect_proxy_or_mutable_opcodes(&truncated)
+        .expect_err("mismatched metadata length must not hide digest CALLCODE bytes");
+    assert!(err.to_string().contains("CALLCODE"), "got: {err}");
+
     // 5. Live adapter & preflight refuse DELEGATECALL proxy even if hash matches the proxy!
     let now = 1_800_000_000u64;
     let evm_state = Arc::new(Mutex::new(AdversarialEvmState {
