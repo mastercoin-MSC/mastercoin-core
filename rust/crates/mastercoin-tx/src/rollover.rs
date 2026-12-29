@@ -226,6 +226,32 @@ fn is_secret_field(name: &str) -> bool {
     n == "sk" || SECRET_FIELD_MARKERS.iter().any(|m| n.contains(m))
 }
 
+fn alias_field<'a>(
+    obj: &'a [(String, Json)],
+    primary: &str,
+    alias: &str,
+) -> Result<Option<&'a Json>, String> {
+    match (obj_get(obj, primary), obj_get(obj, alias)) {
+        (Some(_), Some(_)) => Err(format!(
+            "ambiguous alias pair '{primary}' and '{alias}': supply only one"
+        )),
+        (Some(v), None) => Ok(Some(v)),
+        (None, Some(v)) => Ok(Some(v)),
+        (None, None) => Ok(None),
+    }
+}
+
+fn refuse_spendable_secret(label: &str, value: &str) -> Result<(), String> {
+    if let Ok(inspection) = inspect_wallet_import(value) {
+        if inspection.can_spend {
+            return Err(format!(
+                "refusing secret material in '{label}': rollover inspect/plan never accepts keys, WIFs, or seeds"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn reject_unknown_keys(obj: &[(String, Json)], allowed: &[&str], label: &str) -> Result<(), String> {
     for (k, _) in obj {
         if !allowed.iter().any(|a| a == k) {
@@ -868,6 +894,63 @@ fn resolve_destinations(
     Ok((dest, shield))
 }
 
+fn dry_run_utxo(sats: u64) -> RolloverUtxo {
+    RolloverUtxo {
+        txid: "00".repeat(32),
+        vout: 1,
+        sats,
+        script_hex: None,
+        redeem_script_hex: None,
+        prev_tx_hex: None,
+    }
+}
+
+/// Rebuild every later step with the same builders Stage 2 will use.
+/// Stage 1 must not emit a PSBT unless those later steps can finish.
+fn dry_run_remaining_steps(
+    source: &Address,
+    dest: &Address,
+    kind: SpendingKind,
+    fee_rate: u64,
+    mut change_sats: u64,
+    later_ecosystems: &[u8],
+) -> Result<(), String> {
+    for eco in later_ecosystems {
+        if change_sats == 0 {
+            return Err(
+                "insufficient BTC for fees: later Send All has no change output to spend (dust-stranding refused)"
+                    .to_string(),
+            );
+        }
+        let change = dry_run_utxo(change_sats);
+        let built = build_class_c_tx(&BuildClassCRequest {
+            payload: OmniPayload::SendAll { ecosystem: *eco },
+            recipient: Some(dest.clone()),
+            sender_inputs: utxos_to_inputs(std::slice::from_ref(&change), kind)?,
+            fee_inputs: Vec::new(),
+            change_address: source.clone(),
+            fee_rate_sat_vb: fee_rate,
+            min_relay_fee_sat_kvb: DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
+            reference_amount_sats: None,
+        })?;
+        if built.change_sats == 0 {
+            return Err(format!(
+                "insufficient BTC for fees: ecosystem {eco} Send All cannot leave change for the BTC sweep (dust-stranding refused)"
+            ));
+        }
+        change_sats = built.change_sats;
+    }
+    if change_sats == 0 {
+        return Err(
+            "insufficient BTC for remainder sweep: no change left after Send All (dust-stranding refused)"
+                .to_string(),
+        );
+    }
+    let change = dry_run_utxo(change_sats);
+    build_btc_sweep_tx(source, dest, std::slice::from_ref(&change), fee_rate, kind)?;
+    Ok(())
+}
+
 fn estimate_send_all_cost(
     source: &Address,
     dest: &Address,
@@ -998,7 +1081,16 @@ pub fn build_rollover_plan(req: &RolloverPlanRequest) -> Result<RolloverPlan, St
             min_relay_fee_sat_kvb: DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
             reference_amount_sats: None,
         })?;
-        if built.change_sats < reserve {
+        if change_chain.is_empty() {
+            dry_run_remaining_steps(
+                &source,
+                &dest,
+                kind,
+                req.fee_rate_sat_vb,
+                built.change_sats,
+                &ecosystems[1..],
+            )?;
+        } else if built.change_sats < reserve {
             return Err(format!(
                 "insufficient BTC for fees: Send All change {} sat cannot reserve {} sat for the final BTC sweep (dust-stranding refused)",
                 built.change_sats, reserve
@@ -1602,9 +1694,15 @@ fn parse_exposure_obj(o: &[(String, Json)]) -> Result<ExposureRequest, String> {
         "address",
     )?
     .to_string();
-    let watch_only_xpub = match obj_get(o, "watch_only_xpub").or_else(|| obj_get(o, "xpub")) {
+    refuse_spendable_secret("address", &address)?;
+    let watch_only_xpub = match alias_field(o, "watch_only_xpub", "xpub")? {
         None | Some(Json::Null) => None,
-        Some(v) => Some(as_str(v, "watch_only_xpub")?.to_string()),
+        Some(v) => {
+            let xpub = as_str(v, "watch_only_xpub")?.to_string();
+            refuse_spendable_secret("watch_only_xpub", &xpub)?;
+            validate_watch_only_xpub(&xpub)?;
+            Some(xpub)
+        }
     };
     let spent_from = match obj_get(o, "spent_from") {
         None | Some(Json::Null) => false,
@@ -1656,15 +1754,18 @@ pub fn build_rollover_plan_json(input: &str) -> Result<String, String> {
     reject_unknown_keys(o, PLAN_JSON_KEYS, "plan")?;
     let inspect = parse_exposure_obj(o)?;
     let l1_destination = as_str(
-        obj_get(o, "l1_destination")
-            .or_else(|| obj_get(o, "destination"))
-            .ok_or("missing l1_destination")?,
+        alias_field(o, "l1_destination", "destination")?.ok_or("missing l1_destination")?,
         "l1_destination",
     )?
     .to_string();
+    refuse_spendable_secret("l1_destination", &l1_destination)?;
     let shield_destination = match obj_get(o, "shield_destination") {
         None | Some(Json::Null) => None,
-        Some(v) => Some(as_str(v, "shield_destination")?.to_string()),
+        Some(v) => {
+            let shield = as_str(v, "shield_destination")?.to_string();
+            refuse_spendable_secret("shield_destination", &shield)?;
+            Some(shield)
+        }
     };
     let fee_rate_sat_vb = match obj_get(o, "fee_rate_sat_vb") {
         None | Some(Json::Null) => 5,
@@ -2309,7 +2410,10 @@ mod tests {
             anchor_record: None,
         })
         .unwrap_err();
-        assert!(err.contains("insufficient BTC"), "{err}");
+        assert!(
+            err.contains("insufficient BTC") || err.contains("insufficient funds"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -2387,5 +2491,202 @@ mod tests {
             err.contains("shield_destination") || err.contains("network"),
             "{err}"
         );
+    }
+
+    fn testnet_p2pkh(seed: u8) -> String {
+        let sk = SecretKey::from_bytes([seed; 32], Network::Testnet).unwrap();
+        Address::p2pkh_from_pubkey(&sk.compressed_pubkey(), Network::Testnet).encode()
+    }
+
+    fn testnet_p2wpkh(seed: u8) -> String {
+        let sk = SecretKey::from_bytes([seed; 32], Network::Testnet).unwrap();
+        Address::p2wpkh_from_pubkey(&sk.compressed_pubkey(), Network::Testnet).encode()
+    }
+
+    fn testnet_p2wsh(tag: u8) -> String {
+        Address {
+            network: Network::Testnet,
+            kind: AddressKind::P2wsh([tag; 32]),
+        }
+        .encode()
+    }
+
+    fn testnet_p2sh(tag: u8) -> String {
+        Address {
+            network: Network::Testnet,
+            kind: AddressKind::P2sh([tag; 20]),
+        }
+        .encode()
+    }
+
+    fn nested_p2sh_source(seed: u8) -> (String, String) {
+        let sk = SecretKey::from_bytes([seed; 32], Network::Testnet).unwrap();
+        let pkh = hash160(&sk.compressed_pubkey());
+        let mut redeem = vec![0x00, 0x14];
+        redeem.extend_from_slice(&pkh);
+        let addr = Address {
+            network: Network::Testnet,
+            kind: AddressKind::P2sh(hash160(&redeem)),
+        }
+        .encode();
+        (addr, hex::encode(&redeem))
+    }
+
+    fn both_ecosystems() -> Vec<RolloverProperty> {
+        vec![
+            RolloverProperty {
+                property_id: 1,
+                balance: 100_000_000,
+                ecosystem: 1,
+                frozen: false,
+            },
+            RolloverProperty {
+                property_id: 2,
+                balance: 50_000_000,
+                ecosystem: 2,
+                frozen: false,
+            },
+        ]
+    }
+
+    fn plan_with(
+        source: &str,
+        dest: &str,
+        sats: u64,
+        fee: u64,
+        props: Vec<RolloverProperty>,
+        redeem: Option<&str>,
+        change: Option<RolloverUtxo>,
+    ) -> Result<RolloverPlan, String> {
+        let mut inspect = inspect_req(source, true, sats, props);
+        if let Some(r) = redeem {
+            inspect.utxos[0].redeem_script_hex = Some(r.to_string());
+            inspect.utxos[0].prev_tx_hex = None;
+        }
+        let mut confirmed_change = change;
+        if let (Some(c), Some(r)) = (confirmed_change.as_mut(), redeem) {
+            c.redeem_script_hex = Some(r.to_string());
+            c.prev_tx_hex = None;
+        }
+        build_rollover_plan(&RolloverPlanRequest {
+            inspect,
+            l1_destination: dest.to_string(),
+            shield_destination: None,
+            fee_rate_sat_vb: fee,
+            requested_order: SweepOrder::SendAllThenBtc,
+            confirmed_change,
+            confirmed_changes: Vec::new(),
+            anchor_record: None,
+        })
+    }
+
+    fn assert_stage1_can_finish(
+        source: &str,
+        dest: &str,
+        sats: u64,
+        fee: u64,
+        redeem: Option<&str>,
+    ) {
+        let stage1 = plan_with(source, dest, sats, fee, both_ecosystems(), redeem, None);
+        let Ok(plan) = stage1 else {
+            return;
+        };
+        assert!(
+            !plan.steps[0].psbt_base64.is_empty(),
+            "accepted stage 1 must emit the first PSBT"
+        );
+        let change1 = plan.steps[0].reserved_sats;
+        let stage2 = plan_with(
+            source,
+            dest,
+            change1,
+            fee,
+            vec![RolloverProperty {
+                property_id: 2,
+                balance: 50_000_000,
+                ecosystem: 2,
+                frozen: false,
+            }],
+            redeem,
+            None,
+        )
+        .unwrap_or_else(|e| {
+            panic!("stage 1 accepted {sats} sat at {fee} sat/vB but stage 2 failed: {e}")
+        });
+        let change2 = stage2.steps[0].reserved_sats;
+        let stage3 = plan_with(source, dest, change2, fee, vec![], redeem, None).unwrap_or_else(|e| {
+            panic!("stage 2 completed but BTC sweep failed: {e}")
+        });
+        assert_eq!(stage3.order, vec!["btc_sweep"]);
+        assert!(!stage3.steps[0].psbt_base64.is_empty());
+    }
+
+    #[test]
+    fn stage1_never_emits_a_plan_a_later_step_will_refuse() {
+        let p2pkh_src = testnet_p2pkh(0x42);
+        let (p2sh_src, redeem) = nested_p2sh_source(0x42);
+        let dests = [
+            testnet_p2pkh(0x43),
+            testnet_p2sh(0x33),
+            testnet_p2wpkh(0x43),
+            testnet_p2wsh(0x44),
+        ];
+        // Exact repro from the QA failure: stage 1 must refuse, not emit a PSBT.
+        let repro = plan_with(
+            &p2pkh_src,
+            &testnet_p2wpkh(0x43),
+            2_750,
+            1,
+            both_ecosystems(),
+            None,
+            None,
+        );
+        assert!(repro.is_err(), "underfunded two-ecosystem stage 1 must fail closed");
+
+        for fee in [1u64, 2] {
+            for dest in &dests {
+                for sats in 1_800..=4_200 {
+                    assert_stage1_can_finish(&p2pkh_src, dest, sats, fee, None);
+                    assert_stage1_can_finish(&p2sh_src, dest, sats, fee, Some(&redeem));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn json_alias_pairs_and_secret_values_fail_closed() {
+        let src = p2pkh(0x42);
+        let dst = p2pkh(0x43);
+        let funded = utxo_for(&src, 0x11, 500_000);
+        let wif = "KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn";
+        let smuggle = format!(
+            r#"{{"address":"{src}","watch_only_xpub":null,"xpub":"{wif}","utxos":[]}}"#
+        );
+        let err = assess_address_exposure_json(&smuggle).unwrap_err();
+        assert!(
+            err.contains("alias") || err.contains("secret") || err.contains("watch-only"),
+            "{err}"
+        );
+
+        let both = format!(
+            r#"{{"address":"{src}","watch_only_xpub":"xpub-one","xpub":"xpub-two","utxos":[]}}"#
+        );
+        let err = assess_address_exposure_json(&both).unwrap_err();
+        assert!(err.contains("alias"), "{err}");
+
+        let secret_alone = format!(r#"{{"address":"{src}","xpub":"{wif}","utxos":[]}}"#);
+        let err = assess_address_exposure_json(&secret_alone).unwrap_err();
+        assert!(
+            err.contains("secret") || err.contains("watch-only") || err.contains("spendable"),
+            "{err}"
+        );
+
+        let conflict = format!(
+            r#"{{"address":"{src}","utxos":[{{"txid":"{}","vout":0,"sats":500000,"prev_tx_hex":"{}"}}],"l1_destination":"{dst}","destination":"{EXODUS_MAINNET}"}}"#,
+            funded.txid,
+            funded.prev_tx_hex.as_deref().unwrap()
+        );
+        let err = build_rollover_plan_json(&conflict).unwrap_err();
+        assert!(err.contains("alias") || err.contains("conflict"), "{err}");
     }
 }
