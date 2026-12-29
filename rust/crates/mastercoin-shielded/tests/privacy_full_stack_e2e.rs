@@ -25,6 +25,15 @@ use mastercoin_shielded::wallet_daemon::{build_hybrid_pegin_note, http_request, 
 use mastercoin_shielded::wallet_store::{load_encrypted_wallet, save_encrypted_wallet};
 use mastercoin_wire::hex;
 
+fn privacy_signed_tx() -> (String, String) {
+    let raw = hex::decode(
+        "010000000100000000000000000000000000000000000000000000000000000000000000000000000000ffffffff01d0070000000000000000000000",
+    )
+    .unwrap();
+    let tx = mastercoin_wire::Transaction::deserialize(&raw).unwrap();
+    (hex::encode(&raw), tx.txid_hex())
+}
+
 struct MockServer {
     endpoint: String,
     stop: Arc<AtomicBool>,
@@ -249,9 +258,22 @@ fn test_l1_bridge_watcher_pegin_reorg_and_freeze_safe_pegout() {
                         }
                     } else if req.contains(r#""omni_gettransaction""#) {
                         r#"{"result":{"txid":"tx_pegin_alice","sendingaddress":"tb1qalice","referenceaddress":"tb1qpeg2of3","propertyid":1,"amount":"25.00000000","valid":true,"confirmations":2,"block":100},"error":null,"id":"mc-bridge"}"#.to_string()
-                    } else if req.contains(r#""omni_send""#) {
+                    } else if req.contains("listunspent") {
+                        r#"{"result":[{"txid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","vout":0,"scriptPubKey":"0014aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","amount":1.00000000}],"error":null}"#.to_string()
+                    } else if req.contains("omni_createpayload_simplesend") {
+                        r#"{"result":"00000000000000010000000000000001","error":null}"#.to_string()
+                    } else if req.contains("createrawtransaction") || req.contains("omni_createrawtx_") {
+                        let (hex, _) = privacy_signed_tx();
+                        format!(r#"{{"result":"{hex}","error":null}}"#)
+                    } else if req.contains("signrawtransactionwithwallet") {
+                        let (hex, _) = privacy_signed_tx();
+                        format!(r#"{{"result":{{"hex":"{hex}","complete":true}},"error":null}}"#)
+                    } else if req.contains("sendrawtransaction") {
                         sent_bg.lock().unwrap().push(req.to_string());
-                        r#"{"result":"tx_pegout_clean","error":null,"id":"mc-bridge"}"#.to_string()
+                        let (_, txid) = privacy_signed_tx();
+                        format!(r#"{{"result":"{txid}","error":null}}"#)
+                    } else if req.contains("gettransaction") {
+                        r#"{"result":null,"error":{"code":-5,"message":"Invalid or non-wallet transaction id"}}"#.to_string()
                     } else {
                         r#"{"result":null,"error":{"code":-1,"message":"unknown"},"id":"mc-bridge"}"#
                             .to_string()
@@ -306,6 +328,7 @@ fn test_l1_bridge_watcher_pegin_reorg_and_freeze_safe_pegout() {
         exit_address: "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx".to_string(),
         release_after_epoch: 0,
         canonical_split_done: false,
+        pegout_uid: String::new(),
     }).unwrap();
     watcher.queue_pegout(PendingPegout {
         asset_id: 1,
@@ -313,9 +336,11 @@ fn test_l1_bridge_watcher_pegin_reorg_and_freeze_safe_pegout() {
         exit_address: "tb1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq0l98cr".to_string(),
         release_after_epoch: 0,
         canonical_split_done: false,
+        pegout_uid: String::new(),
     }).unwrap();
     let (sent, blocked) = watcher.flush_pegouts().unwrap();
-    assert_eq!(sent, vec!["tx_pegout_clean".to_string()]);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0], privacy_signed_tx().1);
     assert_eq!(blocked.len(), 1);
     assert_eq!(blocked[0].exit_address, "tb1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq0l98cr");
 

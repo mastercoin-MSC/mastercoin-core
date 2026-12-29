@@ -48,12 +48,7 @@ fn spawn_ok_rpc() -> (
                     let mut buf = [0u8; 8192];
                     let n = s.read(&mut buf).unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]);
-                    let body = if req.contains("omni_send") || req.contains("sendtoaddress") {
-                        let i = sends_c.fetch_add(1, Ordering::SeqCst);
-                        format!(r#"{{"result":"{:064x}","error":null}}"#, i + 1)
-                    } else {
-                        r#"{"result":null,"error":null}"#.to_string()
-                    };
+                    let body = mock_flush_rpc(&req, &sends_c);
                     let http = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         body.len(),
@@ -69,6 +64,53 @@ fn spawn_ok_rpc() -> (
         }
     });
     (addr, sends, stop, handle)
+}
+
+fn mock_signed_tx(nonce: u32) -> (String, String) {
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&1i32.to_le_bytes());
+    raw.push(1);
+    raw.extend_from_slice(&[0u8; 32]);
+    raw.extend_from_slice(&0u32.to_le_bytes());
+    raw.push(0);
+    raw.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+    raw.push(1);
+    raw.extend_from_slice(&2_000u64.to_le_bytes());
+    raw.push(0);
+    raw.extend_from_slice(&nonce.to_le_bytes());
+    let tx = mastercoin_wire::Transaction::deserialize(&raw).expect("minimal tx");
+    (mastercoin_wire::hex::encode(&raw), tx.txid_hex())
+}
+
+fn mock_flush_rpc(req: &str, sends: &AtomicUsize) -> String {
+    if req.contains("walletcreatefundedpsbt") || req.contains("walletprocesspsbt") {
+        return r#"{"result":{"psbt":"cHNidP8BAA==","complete":true},"error":null}"#.to_string();
+    }
+    if req.contains("finalizepsbt") || req.contains("signrawtransactionwithwallet") {
+        let n = sends.load(Ordering::SeqCst) as u32 + 1;
+        let (hex, _) = mock_signed_tx(n);
+        return format!(r#"{{"result":{{"hex":"{hex}","complete":true}},"error":null}}"#);
+    }
+    if req.contains("listunspent") {
+        return r#"{"result":[{"txid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","vout":0,"scriptPubKey":"0014aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","amount":1.00000000}],"error":null}"#.to_string();
+    }
+    if req.contains("omni_createpayload_simplesend") {
+        return r#"{"result":"00000000000000010000000000000001","error":null}"#.to_string();
+    }
+    if req.contains("createrawtransaction") || req.contains("omni_createrawtx_") {
+        let (hex, _) = mock_signed_tx(0);
+        return format!(r#"{{"result":"{hex}","error":null}}"#);
+    }
+    if req.contains("sendrawtransaction") {
+        let n = sends.fetch_add(1, Ordering::SeqCst) as u32 + 1;
+        let (_, txid) = mock_signed_tx(n);
+        return format!(r#"{{"result":"{txid}","error":null}}"#);
+    }
+    if req.contains("gettransaction") {
+        return r#"{"result":null,"error":{"code":-5,"message":"Invalid or non-wallet transaction id"}}"#
+            .to_string();
+    }
+    r#"{"result":null,"error":null}"#.to_string()
 }
 
 fn watcher(rpc: &str, state: Option<&std::path::Path>) -> L1BridgeWatcher {
@@ -95,6 +137,7 @@ fn queue_25(w: &mut L1BridgeWatcher) {
         exit_address: EXIT.to_string(),
         release_after_epoch: 0,
         canonical_split_done: false,
+        pegout_uid: String::new(),
     })
     .unwrap();
 }
@@ -208,6 +251,7 @@ fn priv_h5_single_chunk_exit_releases_in_one_epoch() {
         exit_address: EXIT.to_string(),
         release_after_epoch: 0,
         canonical_split_done: false,
+        pegout_uid: String::new(),
     })
     .unwrap();
     let chunks = split_canonical_denominations(1_000_000_000, 6);

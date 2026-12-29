@@ -121,6 +121,7 @@ fn bridge_state_survives_restart_prevents_double_mint_and_persists_pegouts_and_r
             exit_address: "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx".to_string(),
             release_after_epoch: 5,
             canonical_split_done: false,
+            pegout_uid: String::new(),
         }).unwrap();
         assert!(state_file.is_file());
     }

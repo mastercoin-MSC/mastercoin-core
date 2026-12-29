@@ -1,6 +1,7 @@
-//! N4: flush peg-outs must survive a crash between the in-flight save and the
-//! RPC, and an RPC timeout after the node accepted the payment must not pay twice.
+//! N4: flush peg-outs bind a signed raw transaction and txid before broadcast.
+//! Recovery uses that identity only. Address-and-amount wallet matching is unsound.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -12,9 +13,10 @@ use std::time::Duration;
 use mastercoin_shielded::l1_bridge::{
     InFlightPegout, L1BridgeWatcher, OmniRpcClient, PendingPegout,
 };
+use mastercoin_wire::Transaction;
 
 const EXIT: &str = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
-const TXID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const OLD_TXID: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 
 fn unique_dir(tag: &str) -> std::path::PathBuf {
     let nanos = std::time::SystemTime::now()
@@ -26,20 +28,53 @@ fn unique_dir(tag: &str) -> std::path::PathBuf {
     dir
 }
 
-fn pending(amount: u64) -> PendingPegout {
+fn pending(asset_id: u32, amount: u64) -> PendingPegout {
     PendingPegout {
-        asset_id: 0,
+        asset_id,
         amount_atomic: amount,
         exit_address: EXIT.to_string(),
         release_after_epoch: 0,
         canonical_split_done: false,
+        pegout_uid: String::new(),
     }
 }
 
+fn signed_tx(nonce: u32) -> (String, String) {
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&1i32.to_le_bytes());
+    raw.push(1);
+    raw.extend_from_slice(&[0u8; 32]);
+    raw.extend_from_slice(&0u32.to_le_bytes());
+    raw.push(0);
+    raw.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+    raw.push(1);
+    raw.extend_from_slice(&2_000u64.to_le_bytes());
+    raw.push(0);
+    raw.extend_from_slice(&nonce.to_le_bytes());
+    let tx = Transaction::deserialize(&raw).expect("minimal tx");
+    (mastercoin_wire::hex::encode(&raw), tx.txid_hex())
+}
+
 struct RpcState {
+    prepares: AtomicUsize,
     sends: AtomicUsize,
-    accepted: Mutex<bool>,
+    known: Mutex<BTreeSet<String>>,
+    last_hex: Mutex<String>,
     timeout_after_accept: bool,
+    hide_from_recent_history: bool,
+    seed_old_same_amount_send: bool,
+}
+
+fn extract_raw_hex(req: &str) -> Option<String> {
+    let key = "sendrawtransaction";
+    let idx = req.find(key)?;
+    let rest = &req[idx..];
+    let start = rest.find('[')?;
+    let after = &rest[start + 1..];
+    let q1 = after.find('"')?;
+    let inner = &after[q1 + 1..];
+    let q2 = inner.find('"')?;
+    Some(inner[..q2].to_string())
 }
 
 fn spawn_rpc(state: Arc<RpcState>) -> (String, Arc<AtomicBool>, thread::JoinHandle<()>) {
@@ -54,36 +89,10 @@ fn spawn_rpc(state: Arc<RpcState>) -> (String, Arc<AtomicBool>, thread::JoinHand
                 Ok((mut s, _)) => {
                     let _ = s.set_nonblocking(false);
                     let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
-                    let mut buf = [0u8; 8192];
+                    let mut buf = [0u8; 16384];
                     let n = s.read(&mut buf).unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]);
-                    let body = if req.contains("sendtoaddress") {
-                        state.sends.fetch_add(1, Ordering::SeqCst);
-                        *state.accepted.lock().unwrap() = true;
-                        if state.timeout_after_accept {
-                            r#"{"result":null,"error":{"code":-28,"message":"RPC timeout after accept"}}"#
-                                .to_string()
-                        } else {
-                            format!(r#"{{"result":"{TXID}","error":null}}"#)
-                        }
-                    } else if req.contains("listtransactions") {
-                        if *state.accepted.lock().unwrap() {
-                            format!(
-                                r#"{{"result":[{{"address":"{EXIT}","category":"send","amount":-0.00002000,"txid":"{TXID}"}}],"error":null}}"#
-                            )
-                        } else {
-                            r#"{"result":[],"error":null}"#.to_string()
-                        }
-                    } else if req.contains("gettransaction") {
-                        if *state.accepted.lock().unwrap() {
-                            format!(r#"{{"result":{{"txid":"{TXID}"}},"error":null}}"#)
-                        } else {
-                            r#"{"result":null,"error":{"code":-5,"message":"Invalid or non-wallet transaction id"}}"#
-                                .to_string()
-                        }
-                    } else {
-                        r#"{"result":null,"error":null}"#.to_string()
-                    };
+                    let body = rpc_body(&req, &state);
                     let http = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         body.len(),
@@ -101,13 +110,75 @@ fn spawn_rpc(state: Arc<RpcState>) -> (String, Arc<AtomicBool>, thread::JoinHand
     (addr, stop, handle)
 }
 
-fn watcher(rpc: &str, path: &std::path::Path) -> L1BridgeWatcher {
+fn rpc_body(req: &str, state: &RpcState) -> String {
+    if req.contains("walletcreatefundedpsbt") || req.contains("walletprocesspsbt") {
+        return r#"{"result":{"psbt":"cHNidP8BAA==","complete":true},"error":null}"#.to_string();
+    }
+    if req.contains("finalizepsbt") || req.contains("signrawtransactionwithwallet") {
+        let n = state.prepares.fetch_add(1, Ordering::SeqCst) as u32 + 1;
+        let (hex, _) = signed_tx(n);
+        *state.last_hex.lock().unwrap() = hex.clone();
+        return format!(r#"{{"result":{{"hex":"{hex}","complete":true}},"error":null}}"#);
+    }
+    if req.contains("listunspent") {
+        return r#"{"result":[{"txid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","vout":0,"scriptPubKey":"0014aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","amount":1.00000000}],"error":null}"#.to_string();
+    }
+    if req.contains("omni_createpayload_simplesend") {
+        return r#"{"result":"00000000000000010000000000000001","error":null}"#.to_string();
+    }
+    if req.contains("createrawtransaction") || req.contains("omni_createrawtx_") {
+        let hex = state.last_hex.lock().unwrap().clone();
+        let hex = if hex.is_empty() {
+            signed_tx(0).0
+        } else {
+            hex
+        };
+        return format!(r#"{{"result":"{hex}","error":null}}"#);
+    }
+    if req.contains("sendrawtransaction") {
+        state.sends.fetch_add(1, Ordering::SeqCst);
+        let hex = extract_raw_hex(req).unwrap_or_else(|| state.last_hex.lock().unwrap().clone());
+        let txid = Transaction::deserialize(&mastercoin_wire::hex::decode(&hex).unwrap())
+            .unwrap()
+            .txid_hex();
+        state.known.lock().unwrap().insert(txid.clone());
+        if state.timeout_after_accept {
+            return r#"{"result":null,"error":{"code":-28,"message":"RPC timeout after accept"}}"#
+                .to_string();
+        }
+        return format!(r#"{{"result":"{txid}","error":null}}"#);
+    }
+    if req.contains("gettransaction") {
+        let known = state.known.lock().unwrap();
+        if known.iter().any(|txid| req.contains(txid)) {
+            let txid = known.iter().find(|txid| req.contains(*txid)).unwrap();
+            return format!(r#"{{"result":{{"txid":"{txid}"}},"error":null}}"#);
+        }
+        return r#"{"result":null,"error":{"code":-5,"message":"Invalid or non-wallet transaction id"}}"#
+            .to_string();
+    }
+    if req.contains("listtransactions") || req.contains("omni_listtransactions") {
+        // Deliberately useless for recovery: either empty or an older same-amount send.
+        if state.hide_from_recent_history {
+            return r#"{"result":[],"error":null}"#.to_string();
+        }
+        if state.seed_old_same_amount_send {
+            return format!(
+                r#"{{"result":[{{"address":"{EXIT}","referenceaddress":"{EXIT}","category":"send","propertyid":1,"amount":"-10.00000000","txid":"{OLD_TXID}"}}],"error":null}}"#
+            );
+        }
+        return r#"{"result":[],"error":null}"#.to_string();
+    }
+    r#"{"result":null,"error":null}"#.to_string()
+}
+
+fn watcher(rpc: &str, path: &std::path::Path, assets: &[u32]) -> L1BridgeWatcher {
     let mut w = L1BridgeWatcher::new(
         OmniRpcClient::new(rpc),
         "127.0.0.1:1",
         "00",
         "tb1qpeg",
-        &[0, 1],
+        assets,
         1,
     )
     .with_state_file(path)
@@ -116,43 +187,50 @@ fn watcher(rpc: &str, path: &std::path::Path) -> L1BridgeWatcher {
     w
 }
 
+fn base_state() -> RpcState {
+    RpcState {
+        prepares: AtomicUsize::new(0),
+        sends: AtomicUsize::new(0),
+        known: Mutex::new(BTreeSet::new()),
+        last_hex: Mutex::new(String::new()),
+        timeout_after_accept: false,
+        hide_from_recent_history: false,
+        seed_old_same_amount_send: false,
+    }
+}
+
 #[test]
 fn n4_crash_between_inflight_save_and_rpc_does_not_lose_item() {
     let dir = unique_dir("crash");
     let path = dir.join("bridge-state.json");
-    let state = Arc::new(RpcState {
-        sends: AtomicUsize::new(0),
-        accepted: Mutex::new(false),
-        timeout_after_accept: false,
-    });
+    let state = Arc::new(base_state());
     let (rpc, stop, handle) = spawn_rpc(state.clone());
 
-    let mut w = watcher(&rpc, &path);
-    w.queue_pegout(pending(2_000)).unwrap();
-    // Simulate the persisted state that exists after the in-flight save and
-    // before the RPC call: the item is gone from pending_pegouts and recorded
-    // as in-flight with no txid yet.
+    let (raw, txid) = signed_tx(7);
+    let mut w = watcher(&rpc, &path, &[0, 1]);
+    w.queue_pegout(pending(0, 2_000)).unwrap();
+    let queued = w.pending_pegouts[0].clone();
     w.pending_pegouts.clear();
     w.in_flight_pegout = Some(InFlightPegout {
-        pegout: pending(2_000),
-        txid: None,
+        pegout: queued,
+        txid,
+        raw_tx_hex: raw,
     });
     w.save_state().unwrap();
     drop(w);
 
-    let mut w2 = watcher(&rpc, &path);
+    let mut w2 = watcher(&rpc, &path, &[0, 1]);
     assert!(w2.pending_pegouts.is_empty());
     assert!(
         w2.in_flight_pegout.is_some(),
         "crash must not lose the in-flight item"
     );
-    let (sent, blocked) = w2.flush_pegouts_for_epoch(0).expect("reconcile and pay");
+    let (_sent, blocked) = w2.flush_pegouts_for_epoch(0).expect("reconcile and pay");
     assert!(blocked.is_empty());
-    assert_eq!(sent.len(), 1);
     assert_eq!(
         state.sends.load(Ordering::SeqCst),
         1,
-        "crash recovery must pay exactly once"
+        "crash recovery must broadcast the bound transaction exactly once"
     );
     assert!(w2.pending_pegouts.is_empty());
     assert!(w2.in_flight_pegout.is_none());
@@ -166,15 +244,14 @@ fn n4_crash_between_inflight_save_and_rpc_does_not_lose_item() {
 fn n4_rpc_timeout_after_accept_does_not_pay_twice() {
     let dir = unique_dir("timeout");
     let path = dir.join("bridge-state.json");
-    let state = Arc::new(RpcState {
-        sends: AtomicUsize::new(0),
-        accepted: Mutex::new(false),
-        timeout_after_accept: true,
-    });
+    let mut cfg = base_state();
+    cfg.timeout_after_accept = true;
+    cfg.hide_from_recent_history = true;
+    let state = Arc::new(cfg);
     let (rpc, stop, handle) = spawn_rpc(state.clone());
 
-    let mut w = watcher(&rpc, &path);
-    w.queue_pegout(pending(2_000)).unwrap();
+    let mut w = watcher(&rpc, &path, &[0, 1]);
+    w.queue_pegout(pending(0, 2_000)).unwrap();
     let err = w.flush_pegouts_for_epoch(0).unwrap_err();
     assert!(
         err.contains("timeout") || err.contains("omni rpc"),
@@ -185,10 +262,10 @@ fn n4_rpc_timeout_after_accept_does_not_pay_twice() {
     assert!(w.pending_pegouts.is_empty());
     drop(w);
 
-    let mut w2 = watcher(&rpc, &path);
+    let mut w2 = watcher(&rpc, &path, &[0, 1]);
     let (sent, _) = w2
         .flush_pegouts_for_epoch(0)
-        .expect("timeout reconcile must treat the accepted payment as settled");
+        .expect("timeout reconcile must treat the accepted txid as settled");
     assert!(
         sent.is_empty(),
         "reconcile must not broadcast a second payment"
@@ -196,10 +273,152 @@ fn n4_rpc_timeout_after_accept_does_not_pay_twice() {
     assert_eq!(
         state.sends.load(Ordering::SeqCst),
         1,
-        "RPC timeout after accept must not pay twice"
+        "RPC timeout after accept must not pay twice even when history is empty"
     );
     assert!(w2.in_flight_pegout.is_none());
     assert!(w2.pending_pegouts.is_empty());
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn n4_second_equal_split_chunk_is_not_matched_to_the_first_send() {
+    let dir = unique_dir("split");
+    let path = dir.join("bridge-state.json");
+    let mut cfg = base_state();
+    cfg.seed_old_same_amount_send = true;
+    let state = Arc::new(cfg);
+    let (rpc, stop, handle) = spawn_rpc(state.clone());
+
+    let mut w = watcher(&rpc, &path, &[0, 1]);
+    w.canonical_split_enabled = true;
+    // 25 MSC splits into 10 + 10 + 5. Pay the first chunk, then crash on the second 10.
+    w.queue_pegout(pending(1, 25_0000_0000)).unwrap();
+    let (sent, _) = w.flush_pegouts_for_epoch(0).expect("first chunk");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(state.sends.load(Ordering::SeqCst), 1);
+    let pending_after_first = w.pending_pegouts.len();
+    assert!(
+        pending_after_first >= 2,
+        "split must leave later chunks queued"
+    );
+
+    let second = w
+        .pending_pegouts
+        .iter()
+        .find(|p| p.release_after_epoch <= 1 && p.amount_atomic == 10_0000_0000)
+        .cloned()
+        .expect("second 10 MSC chunk");
+    let (raw, txid) = signed_tx(99);
+    w.pending_pegouts.retain(|p| p.pegout_uid != second.pegout_uid);
+    w.in_flight_pegout = Some(InFlightPegout {
+        pegout: second,
+        txid,
+        raw_tx_hex: raw,
+    });
+    w.save_state().unwrap();
+    drop(w);
+
+    let mut w2 = watcher(&rpc, &path, &[0, 1]);
+    w2.canonical_split_enabled = true;
+    let (_sent2, _) = w2
+        .flush_pegouts_for_epoch(1)
+        .expect("second chunk must still be paid");
+    assert_eq!(
+        state.sends.load(Ordering::SeqCst),
+        2,
+        "the second 10 MSC chunk must broadcast its own bound tx, not match the first send"
+    );
+    assert!(w2.in_flight_pegout.is_none());
+    assert_eq!(
+        w2.pending_pegouts.len(),
+        pending_after_first - 1,
+        "paying the second chunk must not drop the other deferred chunks"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn n4_older_same_amount_send_does_not_drop_a_new_exit() {
+    let dir = unique_dir("older");
+    let path = dir.join("bridge-state.json");
+    let mut cfg = base_state();
+    cfg.seed_old_same_amount_send = true;
+    let state = Arc::new(cfg);
+    let (rpc, stop, handle) = spawn_rpc(state.clone());
+
+    let (raw, txid) = signed_tx(3);
+    let mut w = watcher(&rpc, &path, &[0, 1]);
+    w.queue_pegout(pending(1, 10_0000_0000)).unwrap();
+    let queued = w.pending_pegouts[0].clone();
+    w.pending_pegouts.clear();
+    w.in_flight_pegout = Some(InFlightPegout {
+        pegout: queued,
+        txid,
+        raw_tx_hex: raw,
+    });
+    w.save_state().unwrap();
+    drop(w);
+
+    let mut w2 = watcher(&rpc, &path, &[0, 1]);
+    w2.flush_pegouts_for_epoch(0)
+        .expect("new exit must still be paid");
+    assert_eq!(
+        state.sends.load(Ordering::SeqCst),
+        1,
+        "an older same-amount wallet send must not settle a new exit"
+    );
+    assert!(w2.in_flight_pegout.is_none());
+    assert!(w2.pending_pegouts.is_empty());
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn n4_load_rejects_the_same_exit_in_pending_and_in_flight() {
+    let dir = unique_dir("dup");
+    let path = dir.join("bridge-state.json");
+    let state = Arc::new(base_state());
+    let (rpc, stop, handle) = spawn_rpc(state.clone());
+
+    let (raw, txid) = signed_tx(4);
+    let mut w = watcher(&rpc, &path, &[0, 1]);
+    w.queue_pegout(pending(0, 2_000)).unwrap();
+    let queued = w.pending_pegouts[0].clone();
+    w.in_flight_pegout = Some(InFlightPegout {
+        pegout: queued,
+        txid,
+        raw_tx_hex: raw,
+    });
+    // Leave the same exit in pending_pegouts as well.
+    w.save_state().unwrap();
+    drop(w);
+
+    let loaded = L1BridgeWatcher::new(
+        OmniRpcClient::new(&rpc),
+        "127.0.0.1:1",
+        "00",
+        "tb1qpeg",
+        &[0, 1],
+        1,
+    )
+    .with_state_file(&path);
+    let err = match loaded {
+        Ok(_) => panic!("duplicate pending+in-flight exit must fail closed"),
+        Err(err) => err,
+    };
+    assert!(
+        err.contains("pending_pegouts and in_flight_pegout"),
+        "got: {err}"
+    );
+    assert_eq!(state.sends.load(Ordering::SeqCst), 0);
 
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();

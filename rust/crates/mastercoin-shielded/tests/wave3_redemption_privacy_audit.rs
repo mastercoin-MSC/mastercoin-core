@@ -822,6 +822,7 @@ fn exit_h4_l1_bridge_rejects_dust_btc_pegout_and_preserves_blocked_exits_on_flus
             exit_address: "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx".to_string(),
             release_after_epoch: 0,
             canonical_split_done: false,
+            pegout_uid: String::new(),
         })
         .is_err());
     assert!(w
@@ -831,6 +832,7 @@ fn exit_h4_l1_bridge_rejects_dust_btc_pegout_and_preserves_blocked_exits_on_flus
             exit_address: "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx".to_string(),
             release_after_epoch: 0,
             canonical_split_done: false,
+            pegout_uid: String::new(),
         })
         .is_err());
 
@@ -843,6 +845,7 @@ fn exit_h4_l1_bridge_rejects_dust_btc_pegout_and_preserves_blocked_exits_on_flus
         exit_address: frozen_addr.to_string(),
         release_after_epoch: 0,
         canonical_split_done: false,
+        pegout_uid: String::new(),
     })
     .unwrap();
     w.queue_pegout(PendingPegout {
@@ -851,6 +854,7 @@ fn exit_h4_l1_bridge_rejects_dust_btc_pegout_and_preserves_blocked_exits_on_flus
         exit_address: "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx".to_string(),
         release_after_epoch: 0,
         canonical_split_done: false,
+        pegout_uid: String::new(),
     })
     .unwrap();
 
@@ -860,6 +864,22 @@ fn exit_h4_l1_bridge_rejects_dust_btc_pegout_and_preserves_blocked_exits_on_flus
         2,
         "both the failed normal exit and the frozen (blocked) exit must remain queued after RPC error"
     );
+}
+
+fn wave3_signed_tx(nonce: u32) -> (String, String) {
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&1i32.to_le_bytes());
+    raw.push(1);
+    raw.extend_from_slice(&[0u8; 32]);
+    raw.extend_from_slice(&0u32.to_le_bytes());
+    raw.push(0);
+    raw.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+    raw.push(1);
+    raw.extend_from_slice(&2_000u64.to_le_bytes());
+    raw.push(0);
+    raw.extend_from_slice(&nonce.to_le_bytes());
+    let tx = mastercoin_wire::Transaction::deserialize(&raw).expect("minimal tx");
+    (mastercoin_wire::hex::encode(&raw), tx.txid_hex())
 }
 
 fn unique_dir(tag: &str) -> std::path::PathBuf {
@@ -903,6 +923,7 @@ fn exit_h4_save_state_failure_keeps_pegout_queued_then_broadcasts_once() {
         exit_address: "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx".to_string(),
         release_after_epoch: 0,
         canonical_split_done: false,
+        pegout_uid: String::new(),
     })
     .unwrap();
     assert_eq!(w.pending_pegouts.len(), 1);
@@ -941,9 +962,20 @@ fn exit_h4_save_state_failure_keeps_pegout_queued_then_broadcasts_once() {
                     let mut buf = [0u8; 8192];
                     let n = s.read(&mut buf).unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]);
-                    let body = if req.contains(r#""method":"sendtoaddress""#) {
-                        sends_c.fetch_add(1, Ordering::SeqCst);
-                        r#"{"result":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","error":null}"#
+                    let body = if req.contains("finalizepsbt") || req.contains("signrawtransactionwithwallet")
+                    {
+                        let n = sends_c.load(Ordering::SeqCst) as u32 + 1;
+                        let (hex, _) = wave3_signed_tx(n);
+                        format!(r#"{{"result":{{"hex":"{hex}","complete":true}},"error":null}}"#)
+                    } else if req.contains("walletcreatefundedpsbt") || req.contains("walletprocesspsbt")
+                    {
+                        r#"{"result":{"psbt":"cHNidP8BAA==","complete":true},"error":null}"#.to_string()
+                    } else if req.contains("sendrawtransaction") {
+                        let n = sends_c.fetch_add(1, Ordering::SeqCst) as u32 + 1;
+                        let (_, txid) = wave3_signed_tx(n);
+                        format!(r#"{{"result":"{txid}","error":null}}"#)
+                    } else if req.contains("gettransaction") {
+                        r#"{"result":null,"error":{"code":-5,"message":"Invalid or non-wallet transaction id"}}"#
                             .to_string()
                     } else {
                         r#"{"result":null,"error":null}"#.to_string()
@@ -1027,6 +1059,7 @@ fn exit_h4_final_save_state_failure_keeps_blocked_frozen_exits() {
         exit_address: frozen_addr.to_string(),
         release_after_epoch: 0,
         canonical_split_done: false,
+        pegout_uid: String::new(),
     })
     .unwrap();
     assert_eq!(w.pending_pegouts.len(), 1);

@@ -238,31 +238,180 @@ impl OmniRpcClient {
         }
     }
 
-    /// Find a recent wallet payment of `amount_atomic` to `exit_address`.
-    /// Used to reconcile an in-flight peg-out whose RPC timed out after accept.
-    pub fn find_wallet_payment_txid(
+    /// Build and wallet-sign a native BTC peg-out without broadcasting it.
+    /// Returns `(txid, raw_tx_hex)` so the caller can persist the identity first.
+    pub fn prepare_signed_btc_wallet_pegout(
         &self,
-        asset_id: u32,
-        exit_address: &str,
-        amount_atomic: u64,
-    ) -> Result<Option<String>, String> {
-        validate_safe_rpc_str(exit_address, "exit_address")?;
-        if asset_id == BTC_ASSET_ID {
-            let resp = self.call_raw("listtransactions", r#"["*",100]"#)?;
-            Ok(find_btc_payment_in_listtransactions(
-                &resp,
-                exit_address,
-                amount_atomic,
-            ))
-        } else {
-            let resp = self.call_raw("omni_listtransactions", r#"["*",100]"#)?;
-            Ok(find_omni_payment_in_listtransactions(
-                &resp,
-                exit_address,
-                asset_id,
-                amount_atomic,
-            ))
+        to_address: &str,
+        amount_sat: u64,
+    ) -> Result<(String, String), String> {
+        validate_safe_rpc_str(to_address, "to_address")?;
+        if amount_sat == 0 || amount_sat > MAX_BTC_SATS {
+            return Err(format!("invalid BTC peg-out amount_sat: {amount_sat}"));
         }
+        let amt = sats_to_btc_decimal(amount_sat);
+        let funded = self.call_raw(
+            "walletcreatefundedpsbt",
+            &format!(r#"[[],[{{"{to_address}":{amt}}}]]"#),
+        )?;
+        let psbt = extract_json_str(&funded, "psbt")
+            .ok_or_else(|| format!("missing walletcreatefundedpsbt psbt: {funded}"))?;
+        validate_rpc_blob(&psbt, "psbt")?;
+        let processed = self.call_raw("walletprocesspsbt", &format!(r#"["{psbt}"]"#))?;
+        let processed_psbt = extract_json_str(&processed, "psbt")
+            .ok_or_else(|| format!("missing walletprocesspsbt psbt: {processed}"))?;
+        validate_rpc_blob(&processed_psbt, "psbt")?;
+        let finalized = self.call_raw("finalizepsbt", &format!(r#"["{processed_psbt}"]"#))?;
+        if !json_bool_true(&finalized, "complete") {
+            return Err(format!("finalizepsbt did not complete signing: {finalized}"));
+        }
+        let raw = extract_json_str(&finalized, "hex")
+            .ok_or_else(|| format!("missing finalizepsbt hex: {finalized}"))?;
+        let txid = txid_from_raw_hex(&raw)?;
+        Ok((txid, raw))
+    }
+
+    /// Build and wallet-sign an Omni Class C SimpleSend without broadcasting it.
+    pub fn prepare_signed_omni_pegout(
+        &self,
+        from_address: &str,
+        to_address: &str,
+        property_id: u32,
+        amount_atomic: u64,
+    ) -> Result<(String, String), String> {
+        validate_safe_rpc_str(from_address, "from_address")?;
+        validate_safe_rpc_str(to_address, "to_address")?;
+        if property_id == 0 || amount_atomic == 0 {
+            return Err("invalid Omni peg-out property or amount".to_string());
+        }
+        let utxos = self.list_unspent_for_address(from_address)?;
+        if utxos.is_empty() {
+            return Err(format!(
+                "no spendable UTXOs at peg address {from_address} for Omni peg-out"
+            ));
+        }
+        let mut selected = Vec::new();
+        let mut total = 0u64;
+        const OMNI_FEE_SATS: u64 = 10_000;
+        const OMNI_REFERENCE_SATS: u64 = 546;
+        for utxo in utxos {
+            total = total.saturating_add(utxo.amount_sat);
+            selected.push(utxo);
+            if total >= OMNI_FEE_SATS.saturating_add(OMNI_REFERENCE_SATS) {
+                break;
+            }
+        }
+        if total < OMNI_FEE_SATS.saturating_add(OMNI_REFERENCE_SATS) {
+            return Err("insufficient BTC UTXOs to fund Omni peg-out fee and reference".to_string());
+        }
+        let mut inputs = String::from("[");
+        for (i, utxo) in selected.iter().enumerate() {
+            if i > 0 {
+                inputs.push(',');
+            }
+            inputs.push_str(&format!(
+                r#"{{"txid":"{}","vout":{}}}"#,
+                utxo.txid, utxo.vout
+            ));
+        }
+        inputs.push(']');
+        let created = self.call_raw("createrawtransaction", &format!("[{inputs},{{}}]"))?;
+        let mut raw = extract_json_str(&created, "result")
+            .ok_or_else(|| format!("missing createrawtransaction result: {created}"))?;
+        let whole = amount_atomic / 100_000_000;
+        let frac = amount_atomic % 100_000_000;
+        let payload_resp = self.call_raw(
+            "omni_createpayload_simplesend",
+            &format!(r#"[{property_id},"{whole}.{frac:08}"]"#),
+        )?;
+        let payload = extract_json_str(&payload_resp, "result")
+            .ok_or_else(|| format!("missing omni payload: {payload_resp}"))?;
+        validate_rpc_hex(&raw, "rawtx")?;
+        validate_rpc_hex(&payload, "payload")?;
+        let with_payload = self.call_raw(
+            "omni_createrawtx_opreturn",
+            &format!(r#"["{raw}","{payload}"]"#),
+        )?;
+        raw = extract_json_str(&with_payload, "result")
+            .ok_or_else(|| format!("missing omni_createrawtx_opreturn: {with_payload}"))?;
+        validate_rpc_hex(&raw, "rawtx")?;
+        let with_ref = self.call_raw(
+            "omni_createrawtx_reference",
+            &format!(r#"["{raw}","{to_address}"]"#),
+        )?;
+        raw = extract_json_str(&with_ref, "result")
+            .ok_or_else(|| format!("missing omni_createrawtx_reference: {with_ref}"))?;
+        let mut prevtxs = String::from("[");
+        for (i, utxo) in selected.iter().enumerate() {
+            if i > 0 {
+                prevtxs.push(',');
+            }
+            prevtxs.push_str(&format!(
+                r#"{{"txid":"{}","vout":{},"scriptPubKey":"{}","value":{}}}"#,
+                utxo.txid,
+                utxo.vout,
+                utxo.script_pubkey,
+                sats_to_btc_decimal(utxo.amount_sat)
+            ));
+        }
+        prevtxs.push(']');
+        validate_rpc_hex(&raw, "rawtx")?;
+        let with_change = self.call_raw(
+            "omni_createrawtx_change",
+            &format!(
+                r#"["{raw}",{prevtxs},"{from_address}",{}]"#,
+                sats_to_btc_decimal(OMNI_FEE_SATS)
+            ),
+        )?;
+        raw = extract_json_str(&with_change, "result")
+            .ok_or_else(|| format!("missing omni_createrawtx_change: {with_change}"))?;
+        validate_rpc_hex(&raw, "rawtx")?;
+        let signed = self.call_raw("signrawtransactionwithwallet", &format!(r#"["{raw}"]"#))?;
+        if !json_bool_true(&signed, "complete") {
+            return Err(format!(
+                "signrawtransactionwithwallet did not complete signing: {signed}"
+            ));
+        }
+        let signed_hex = extract_json_str(&signed, "hex")
+            .ok_or_else(|| format!("missing signed Omni tx hex: {signed}"))?;
+        let txid = txid_from_raw_hex(&signed_hex)?;
+        Ok((txid, signed_hex))
+    }
+
+    fn list_unspent_for_address(&self, address: &str) -> Result<Vec<WalletUtxo>, String> {
+        validate_safe_rpc_str(address, "address")?;
+        let resp = self.call_raw("listunspent", &format!(r#"[1,9999999,["{address}"]]"#))?;
+        let Some(items) = extract_json_result_array(&resp) else {
+            return Err(format!("missing listunspent result: {resp}"));
+        };
+        let mut out = Vec::new();
+        for item in items {
+            let txid = extract_json_str(item, "txid").unwrap_or_default();
+            if txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            let vout = extract_json_u64(item, "vout").unwrap_or(u64::MAX);
+            if vout > u32::MAX as u64 {
+                continue;
+            }
+            let script = extract_json_str(item, "scriptPubKey").unwrap_or_default();
+            if script.is_empty() || !script.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            let amount = extract_json_str(item, "amount")
+                .or_else(|| extract_json_number_token(item, "amount"))
+                .unwrap_or_default();
+            let Some(amount_sat) = parse_btc_decimal_to_sats(&amount) else {
+                continue;
+            };
+            out.push(WalletUtxo {
+                txid,
+                vout: vout as u32,
+                script_pubkey: script,
+                amount_sat,
+            });
+        }
+        Ok(out)
     }
 
     pub fn send_to_address_btc(&self, to_address: &str, amount_sat: u64) -> Result<String, String> {
@@ -295,6 +444,62 @@ impl OmniRpcClient {
         extract_json_str(&resp, "result")
             .ok_or_else(|| format!("missing sendrawtransaction txid: {resp}"))
     }
+}
+
+struct WalletUtxo {
+    txid: String,
+    vout: u32,
+    script_pubkey: String,
+    amount_sat: u64,
+}
+
+fn sats_to_btc_decimal(amount_sat: u64) -> String {
+    let whole = amount_sat / 100_000_000;
+    let frac = amount_sat % 100_000_000;
+    format!("{whole}.{frac:08}")
+}
+
+fn txid_from_raw_hex(raw_tx_hex: &str) -> Result<String, String> {
+    let bytes = hex::decode(raw_tx_hex.trim())
+        .map_err(|_| "signed peg-out raw tx is not valid hex".to_string())?;
+    let tx = Transaction::deserialize(&bytes)
+        .map_err(|e| format!("signed peg-out raw tx failed to parse: {e}"))?;
+    Ok(tx.txid_hex())
+}
+
+fn validate_rpc_hex(val: &str, name: &str) -> Result<(), String> {
+    if val.is_empty()
+        || val.len() > 800_000
+        || val.len() % 2 != 0
+        || !val.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(format!("invalid hex in {name}"));
+    }
+    Ok(())
+}
+
+fn validate_rpc_blob(val: &str, name: &str) -> Result<(), String> {
+    if val.is_empty()
+        || val.len() > 800_000
+        || val
+            .bytes()
+            .any(|b| b <= 0x20 || b >= 0x7f || b == b'"' || b == b'\\')
+    {
+        return Err(format!("invalid characters in {name}"));
+    }
+    Ok(())
+}
+
+fn json_bool_true(json: &str, key: &str) -> bool {
+    let needle = format!(r#""{key}""#);
+    let Some(idx) = json.find(&needle) else {
+        return false;
+    };
+    let rest = json[idx + needle.len()..].trim_start();
+    let Some(after) = rest.strip_prefix(':') else {
+        return false;
+    };
+    after.trim_start().starts_with("true")
 }
 
 fn validate_safe_rpc_str(val: &str, name: &str) -> Result<(), String> {
@@ -541,6 +746,8 @@ pub struct PendingPegout {
     pub release_after_epoch: u32,
     /// When true, this entry is already a canonical-split chunk and must never be split again.
     pub canonical_split_done: bool,
+    /// Unique queue identity. Empty on construction; assigned when the exit is queued or split.
+    pub pegout_uid: String,
 }
 
 /// Durable settlement record for a threshold-signed BTC peg-out (EXIT-M6).
@@ -560,14 +767,15 @@ pub struct ThresholdPegoutSettlement {
     pub broadcast: bool,
 }
 
-/// In-flight flush peg-out journal (N4). Persisted *before* `sendtoaddress` /
-/// `omni_send` so a crash cannot lose the item, and a timeout after the node
-/// accepted the transaction is reconciled by txid instead of paying again.
+/// In-flight flush peg-out journal (N4). The signed raw transaction and its
+/// txid are persisted *before* `sendrawtransaction`. Recovery rebroadcasts that
+/// same transaction or proves the wallet already knows the txid. Address and
+/// amount matching is never used.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InFlightPegout {
     pub pegout: PendingPegout,
-    /// Set once the RPC returns a txid. `None` means the broadcast outcome is unknown.
-    pub txid: Option<String>,
+    pub txid: String,
+    pub raw_tx_hex: String,
 }
 
 impl ThresholdPegoutSettlement {
@@ -776,11 +984,17 @@ impl L1BridgeWatcher {
             return Err("bridge state file exceeds maximum allowed size".to_string());
         }
         let raw = fs::read_to_string(path).map_err(|e| format!("read bridge state file: {e}"))?;
-        let (last_h, hashes, minted, pegouts, settlements, in_flight) =
+        let (last_h, hashes, minted, mut pegouts, settlements, in_flight) =
             parse_and_verify_bridge_state(&raw)?;
         self.last_scanned_height = last_h;
         self.block_hashes = hashes;
         self.minted_txids = minted;
+        for pegout in &mut pegouts {
+            if pegout.pegout_uid.is_empty() {
+                pegout.pegout_uid = new_pegout_uid();
+            }
+        }
+        validate_loaded_pegout_journal(&pegouts, in_flight.as_ref())?;
         self.pending_pegouts = pegouts;
         self.threshold_pegout_settlements = settlements;
         self.in_flight_pegout = in_flight;
@@ -821,12 +1035,13 @@ impl L1BridgeWatcher {
                 out.push(',');
             }
             out.push_str(&format!(
-                "{{\"asset_id\":{},\"amount_atomic\":{},\"exit_address\":\"{}\",\"release_after_epoch\":{},\"canonical_split_done\":{}}}",
+                "{{\"asset_id\":{},\"amount_atomic\":{},\"exit_address\":\"{}\",\"release_after_epoch\":{},\"canonical_split_done\":{},\"pegout_uid\":\"{}\"}}",
                 p.asset_id,
                 p.amount_atomic,
                 escape_json_str(&p.exit_address),
                 p.release_after_epoch,
-                if p.canonical_split_done { "true" } else { "false" }
+                if p.canonical_split_done { "true" } else { "false" },
+                escape_json_str(&p.pegout_uid)
             ));
         }
         out.push_str("],\"threshold_pegout_settlements\":[");
@@ -861,22 +1076,16 @@ impl L1BridgeWatcher {
             None => out.push_str("null"),
             Some(f) => {
                 out.push_str(&format!(
-                    "{{\"asset_id\":{},\"amount_atomic\":{},\"exit_address\":\"{}\",\"release_after_epoch\":{},\"canonical_split_done\":{},\"txid\":",
+                    "{{\"asset_id\":{},\"amount_atomic\":{},\"exit_address\":\"{}\",\"release_after_epoch\":{},\"canonical_split_done\":{},\"pegout_uid\":\"{}\",\"txid\":\"{}\",\"raw_tx_hex\":\"{}\"}}",
                     f.pegout.asset_id,
                     f.pegout.amount_atomic,
                     escape_json_str(&f.pegout.exit_address),
                     f.pegout.release_after_epoch,
-                    if f.pegout.canonical_split_done { "true" } else { "false" }
+                    if f.pegout.canonical_split_done { "true" } else { "false" },
+                    escape_json_str(&f.pegout.pegout_uid),
+                    escape_json_str(&f.txid),
+                    escape_json_str(&f.raw_tx_hex)
                 ));
-                match &f.txid {
-                    Some(txid) => {
-                        out.push('"');
-                        out.push_str(&escape_json_str(txid));
-                        out.push('"');
-                    }
-                    None => out.push_str("null"),
-                }
-                out.push('}');
             }
         }
         out.push('}');
@@ -1127,6 +1336,10 @@ impl L1BridgeWatcher {
                 exit.amount_atomic, BTC_DUST_LIMIT_SATS
             ));
         }
+        let mut exit = exit;
+        if exit.pegout_uid.is_empty() {
+            exit.pegout_uid = new_pegout_uid();
+        }
         self.pending_pegouts.push(exit);
         self.save_state()?;
         Ok(())
@@ -1148,6 +1361,7 @@ impl L1BridgeWatcher {
             exit_address: exit_address.into(),
             release_after_epoch: current_epoch.saturating_add(self.pegout_delay_epochs),
             canonical_split_done: false,
+            pegout_uid: String::new(),
         })
     }
 
@@ -1224,6 +1438,7 @@ impl L1BridgeWatcher {
                         exit_address: exit.exit_address.clone(),
                         release_after_epoch: exit.release_after_epoch,
                         canonical_split_done: true,
+                        pegout_uid: new_pegout_uid(),
                     });
                 } else {
                     // Spread chunks over successive epochs: release only the first chunk
@@ -1239,6 +1454,7 @@ impl L1BridgeWatcher {
                                 current_epoch.saturating_add(i as u32)
                             },
                             canonical_split_done: true,
+                            pegout_uid: new_pegout_uid(),
                         };
                         if i == 0 {
                             mature.push(piece);
@@ -1309,9 +1525,35 @@ impl L1BridgeWatcher {
             // N4: persist the in-flight item *before* the RPC so a crash between
             // this save and the broadcast cannot lose it, and a later timeout
             // cannot re-queue a payment the node already accepted.
+            // Bind a unique signed transaction before any broadcast. A crash
+            // after this point can only rebroadcast the same txid.
+            let prepared = if exit.asset_id == BTC_ASSET_ID {
+                self.rpc
+                    .prepare_signed_btc_wallet_pegout(&exit.exit_address, exit.amount_atomic)
+            } else {
+                self.rpc.prepare_signed_omni_pegout(
+                    &self.peg_address,
+                    &exit.exit_address,
+                    exit.asset_id,
+                    exit.amount_atomic,
+                )
+            };
+            let (txid, raw_tx_hex) = match prepared {
+                Ok(prepared) => prepared,
+                Err(e) => {
+                    self.in_flight_pegout = None;
+                    self.pending_pegouts = pending_before;
+                    self.pending_pegouts.truncate(deferred_base_len);
+                    self.pending_pegouts.extend(blocked.iter().cloned());
+                    self.pending_pegouts.extend(queue.iter().cloned());
+                    let _ = self.save_state();
+                    return Err(e);
+                }
+            };
             self.in_flight_pegout = Some(InFlightPegout {
                 pegout: exit.clone(),
-                txid: None,
+                txid: txid.clone(),
+                raw_tx_hex: raw_tx_hex.clone(),
             });
             if let Err(e) = self.save_state() {
                 self.in_flight_pegout = None;
@@ -1324,23 +1566,8 @@ impl L1BridgeWatcher {
             queue.pop_front();
 
             let broadcast_start = Instant::now();
-            let result = if exit.asset_id == BTC_ASSET_ID {
-                self.rpc
-                    .send_to_address_btc(&exit.exit_address, exit.amount_atomic)
-            } else {
-                self.rpc.omni_send(
-                    &self.peg_address,
-                    &exit.exit_address,
-                    exit.asset_id,
-                    exit.amount_atomic,
-                )
-            };
-            match result {
-                Ok(txid) => {
-                    if let Some(flight) = self.in_flight_pegout.as_mut() {
-                        flight.txid = Some(txid.clone());
-                    }
-                    self.save_state()?;
+            match self.broadcast_persisted_raw_tx(&txid, &raw_tx_hex) {
+                Ok(()) => {
                     self.in_flight_pegout = None;
                     self.save_state()?;
                     sent.push(txid);
@@ -1348,9 +1575,8 @@ impl L1BridgeWatcher {
                 }
                 Err(e) => {
                     // Keep the in-flight record. Re-queue only the unsent items
-                    // behind it and the blocked frozen exits. Reconciliation on
-                    // the next flush decides by txid / wallet lookup whether the
-                    // node already accepted this payment.
+                    // behind it and the blocked frozen exits. The next flush
+                    // rebroadcasts the same signed transaction or halts.
                     self.pending_pegouts.truncate(deferred_base_len);
                     self.pending_pegouts.extend(blocked);
                     self.pending_pegouts.extend(queue.into_iter());
@@ -1369,40 +1595,41 @@ impl L1BridgeWatcher {
         Ok((sent, blocked))
     }
 
-    /// Reconcile a persisted in-flight flush peg-out by txid (N4).
-    /// If the wallet already knows the payment, clear the journal. If the
-    /// outcome is unknown and no matching wallet payment exists, retry the
-    /// same item once. Fail closed if the node cannot be queried.
+    /// Reconcile a persisted in-flight flush peg-out by its bound txid (N4).
+    /// If the wallet already knows that txid, the payout is settled. Otherwise
+    /// rebroadcast the same signed transaction. If neither proof is available,
+    /// halt for operator review and leave the journal in place.
     fn reconcile_in_flight_pegout(&mut self) -> Result<(), String> {
         let Some(flight) = self.in_flight_pegout.clone() else {
             return Ok(());
         };
-        if let Some(txid) = flight.txid.as_deref() {
-            if self.rpc.wallet_knows_txid(txid)? {
-                self.in_flight_pegout = None;
-                self.save_state()?;
-                return Ok(());
-            }
-            return Err(format!(
-                "in-flight peg-out txid {txid} is not known to the wallet; refusing to pay again"
-            ));
-        }
-        if let Some(txid) = self.rpc.find_wallet_payment_txid(
-            flight.pegout.asset_id,
-            &flight.pegout.exit_address,
-            flight.pegout.amount_atomic,
-        )? {
-            let _ = txid;
+        if self.rpc.wallet_knows_txid(&flight.txid)? {
             self.in_flight_pegout = None;
             self.save_state()?;
             return Ok(());
         }
-        // No txid and no matching wallet payment: the earlier RPC never landed.
-        // Put the item back at the front of the queue for this flush.
-        self.pending_pegouts.insert(0, flight.pegout);
-        self.in_flight_pegout = None;
-        self.save_state()?;
-        Ok(())
+        match self.broadcast_persisted_raw_tx(&flight.txid, &flight.raw_tx_hex) {
+            Ok(()) => {
+                self.in_flight_pegout = None;
+                self.save_state()?;
+                Ok(())
+            }
+            Err(e) => Err(format!(
+                "in-flight peg-out txid {} outcome is unproven; operator review required: {e}",
+                flight.txid
+            )),
+        }
+    }
+
+    fn broadcast_persisted_raw_tx(&self, txid: &str, raw_tx_hex: &str) -> Result<(), String> {
+        match self.rpc.send_raw_transaction(raw_tx_hex) {
+            Ok(rpc_txid) if rpc_txid == txid => Ok(()),
+            Ok(rpc_txid) => Err(format!(
+                "sendrawtransaction returned unexpected txid '{rpc_txid}' (expected '{txid}')"
+            )),
+            Err(e) if rpc_error_means_already_broadcast(&e) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     /// Remove one settled threshold BTC peg-out from `pending_pegouts` (matching by
@@ -1882,7 +2109,7 @@ fn parse_in_flight_pegout(item_json: &str) -> Result<InFlightPegout, String> {
         return Err("in_flight_pegout must be an object".to_string());
     }
     let mut txid: Option<String> = None;
-    let mut saw_txid = false;
+    let mut raw_tx_hex: Option<String> = None;
     loop {
         cur.skip_ws();
         if cur.consume(b'}') {
@@ -1895,22 +2122,19 @@ fn parse_in_flight_pegout(item_json: &str) -> Result<InFlightPegout, String> {
         }
         cur.skip_ws();
         if k == "txid" {
-            saw_txid = true;
-            if cur.peek() == Some(b'n') {
-                let v = cur.capture_value(0)?;
-                if v.trim() != "null" {
-                    return Err("invalid txid in in_flight_pegout".to_string());
-                }
-                txid = None;
-            } else if cur.peek() == Some(b'"') {
-                let id = cur.parse_string()?;
-                if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return Err("in_flight_pegout txid must be 32-byte hex".to_string());
-                }
-                txid = Some(id);
-            } else {
-                return Err("invalid txid in in_flight_pegout".to_string());
+            if cur.peek() != Some(b'"') {
+                return Err("in_flight_pegout txid must be bound before load".to_string());
             }
+            let id = cur.parse_string()?;
+            if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("in_flight_pegout txid must be 32-byte hex".to_string());
+            }
+            txid = Some(id);
+        } else if k == "raw_tx_hex" {
+            if cur.peek() != Some(b'"') {
+                return Err("invalid raw_tx_hex in in_flight_pegout".to_string());
+            }
+            raw_tx_hex = Some(cur.parse_string()?);
         } else {
             cur.skip_value(0)?;
         }
@@ -1923,68 +2147,58 @@ fn parse_in_flight_pegout(item_json: &str) -> Result<InFlightPegout, String> {
         }
         return Err("expected ',' or '}' in in_flight_pegout".to_string());
     }
-    if !saw_txid {
-        return Err("missing txid in in_flight_pegout".to_string());
-    }
-    Ok(InFlightPegout { pegout, txid })
+    let txid = txid.ok_or_else(|| "missing txid in in_flight_pegout".to_string())?;
+    let raw_tx_hex =
+        raw_tx_hex.ok_or_else(|| "missing raw_tx_hex in in_flight_pegout".to_string())?;
+    Ok(InFlightPegout {
+        pegout,
+        txid,
+        raw_tx_hex,
+    })
 }
 
-fn find_btc_payment_in_listtransactions(
-    resp: &str,
-    exit_address: &str,
-    amount_sat: u64,
-) -> Option<String> {
-    let arr = extract_json_result_array(resp)?;
-    for item in arr {
-        let addr = extract_json_str(item, "address").unwrap_or_default();
-        if addr != exit_address {
-            continue;
-        }
-        let category = extract_json_str(item, "category").unwrap_or_default();
-        if category != "send" {
-            continue;
-        }
-        let amount = extract_json_str(item, "amount")
-            .or_else(|| extract_json_number_token(item, "amount"))
-            .unwrap_or_default();
-        let sats = parse_btc_decimal_to_sats(amount.trim_start_matches('-'))?;
-        if sats == amount_sat {
-            if let Some(txid) = extract_json_str(item, "txid") {
-                if txid.len() == 64 {
-                    return Some(txid);
-                }
-            }
-        }
-    }
-    None
+fn new_pegout_uid() -> String {
+    let mut bytes = [0u8; 16];
+    crate::secp256k1::fill_os_random(&mut bytes);
+    hex::encode(&bytes)
 }
 
-fn find_omni_payment_in_listtransactions(
-    resp: &str,
-    exit_address: &str,
-    asset_id: u32,
-    amount_atomic: u64,
-) -> Option<String> {
-    let arr = extract_json_result_array(resp)?;
-    for item in arr {
-        let addr = extract_json_str(item, "referenceaddress").unwrap_or_default();
-        if addr != exit_address {
-            continue;
+fn validate_loaded_pegout_journal(
+    pending: &[PendingPegout],
+    in_flight: Option<&InFlightPegout>,
+) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    for pegout in pending {
+        if pegout.pegout_uid.is_empty() {
+            return Err("pending peg-out is missing pegout_uid".to_string());
         }
-        let property = extract_json_u64(item, "propertyid").unwrap_or(0) as u32;
-        if property != asset_id {
-            continue;
-        }
-        let amount = extract_decimal_8_atomic(item, "amount").unwrap_or(0);
-        if amount == amount_atomic {
-            if let Some(txid) = extract_json_str(item, "txid") {
-                if txid.len() == 64 {
-                    return Some(txid);
-                }
-            }
+        if !seen.insert(pegout.pegout_uid.clone()) {
+            return Err(format!(
+                "duplicate pegout_uid {} in pending_pegouts",
+                pegout.pegout_uid
+            ));
         }
     }
-    None
+    let Some(flight) = in_flight else {
+        return Ok(());
+    };
+    if flight.pegout.pegout_uid.is_empty() {
+        return Err("in-flight peg-out is missing pegout_uid".to_string());
+    }
+    if seen.contains(&flight.pegout.pegout_uid) {
+        return Err(format!(
+            "pegout_uid {} is present in both pending_pegouts and in_flight_pegout",
+            flight.pegout.pegout_uid
+        ));
+    }
+    let computed = txid_from_raw_hex(&flight.raw_tx_hex)?;
+    if computed != flight.txid {
+        return Err(format!(
+            "in-flight peg-out txid {} does not match signed raw transaction {computed}",
+            flight.txid
+        ));
+    }
+    Ok(())
 }
 
 fn extract_json_result_array(resp: &str) -> Option<Vec<&str>> {
@@ -2172,6 +2386,7 @@ fn parse_pending_pegout(item_json: &str) -> Result<PendingPegout, String> {
     let mut exit_address: Option<String> = None;
     let mut release_after_epoch: Option<u32> = None;
     let mut canonical_split_done = false;
+    let mut pegout_uid = String::new();
     loop {
         cur.skip_ws();
         if cur.consume(b'}') {
@@ -2217,6 +2432,9 @@ fn parse_pending_pegout(item_json: &str) -> Result<PendingPegout, String> {
                     _ => return Err("invalid canonical_split_done in pending_pegout".to_string()),
                 };
             }
+            "pegout_uid" if cur.peek() == Some(b'"') => {
+                pegout_uid = cur.parse_string()?;
+            }
             _ => {
                 cur.skip_value(0)?;
             }
@@ -2238,6 +2456,7 @@ fn parse_pending_pegout(item_json: &str) -> Result<PendingPegout, String> {
             .ok_or_else(|| "missing exit_address in pending_pegout".to_string())?,
         release_after_epoch: release_after_epoch.unwrap_or(0),
         canonical_split_done,
+        pegout_uid,
     })
 }
 
@@ -3540,6 +3759,7 @@ mod exit_address_tests {
             exit_address: "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx".to_string(),
             release_after_epoch: 0,
             canonical_split_done: false,
+            pegout_uid: String::new(),
         }
     }
 
@@ -3800,6 +4020,7 @@ mod exit_address_tests {
             exit_address: exit_addr,
             release_after_epoch: 0,
             canonical_split_done: false,
+            pegout_uid: String::new(),
         })
         .expect("queue btc pegout");
         let err = w.flush_pegouts_for_epoch(0).unwrap_err();
@@ -3940,6 +4161,7 @@ mod exit_address_tests {
                 exit_address: exit_upper.clone(), // frozen via uppercase Bech32 -> blocked
                 release_after_epoch: 0,
                 canonical_split_done: false,
+                pegout_uid: String::new(),
             })
             .unwrap();
         let other_btc_addr =
@@ -3951,6 +4173,7 @@ mod exit_address_tests {
                 exit_address: other_btc_addr.clone(), // kept queued for threshold broadcast
                 release_after_epoch: 0,
                 canonical_split_done: false,
+                pegout_uid: String::new(),
             })
             .unwrap();
         // Queue an Omni exit that will attempt RPC (proving it wasn't head-of-line blocked by BTC);
@@ -3963,6 +4186,7 @@ mod exit_address_tests {
                 exit_address: other_btc_addr.clone(),
                 release_after_epoch: 0,
                 canonical_split_done: false,
+                pegout_uid: String::new(),
             })
             .unwrap();
         let mix_err = w_mix.flush_pegouts_for_epoch(0).unwrap_err();

@@ -175,6 +175,7 @@ fn watcher_with_state(
             exit_address: exit_addr.to_string(),
             release_after_epoch: 0,
             canonical_split_done: false,
+            pegout_uid: String::new(),
         })
         .unwrap();
     }

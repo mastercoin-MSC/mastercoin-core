@@ -92,6 +92,48 @@ fn test_recency_weighted_decoy_sampling_distribution() {
     );
 }
 
+fn adversarial_signed_tx(nonce: u32) -> (String, String) {
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&1i32.to_le_bytes());
+    raw.push(1);
+    raw.extend_from_slice(&[0u8; 32]);
+    raw.extend_from_slice(&0u32.to_le_bytes());
+    raw.push(0);
+    raw.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+    raw.push(1);
+    raw.extend_from_slice(&2_000u64.to_le_bytes());
+    raw.push(0);
+    raw.extend_from_slice(&nonce.to_le_bytes());
+    let tx = mastercoin_wire::Transaction::deserialize(&raw).expect("minimal tx");
+    (mastercoin_wire::hex::encode(&raw), tx.txid_hex())
+}
+
+fn adversarial_flush_rpc(req: &str) -> String {
+    if req.contains("listunspent") {
+        return r#"{"result":[{"txid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","vout":0,"scriptPubKey":"0014aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","amount":1.00000000}],"error":null}"#.to_string();
+    }
+    if req.contains("omni_createpayload_simplesend") {
+        return r#"{"result":"00000000000000010000000000000001","error":null}"#.to_string();
+    }
+    if req.contains("createrawtransaction") || req.contains("omni_createrawtx_") {
+        let (hex, _) = adversarial_signed_tx(1);
+        return format!(r#"{{"result":"{hex}","error":null}}"#);
+    }
+    if req.contains("signrawtransactionwithwallet") || req.contains("finalizepsbt") {
+        let (hex, _) = adversarial_signed_tx(1);
+        return format!(r#"{{"result":{{"hex":"{hex}","complete":true}},"error":null}}"#);
+    }
+    if req.contains("sendrawtransaction") {
+        let (_, txid) = adversarial_signed_tx(1);
+        return format!(r#"{{"result":"{txid}","error":null}}"#);
+    }
+    if req.contains("gettransaction") {
+        return r#"{"result":null,"error":{"code":-5,"message":"Invalid or non-wallet transaction id"}}"#
+            .to_string();
+    }
+    r#"{"result":null,"error":null}"#.to_string()
+}
+
 #[test]
 fn test_canonical_denomination_split_and_delayed_shuffled_pegouts() {
     // 1. Canonical splitting preserves exact sum and breaks unique amounts into standard power-of-10 chunks
@@ -121,7 +163,8 @@ fn test_canonical_denomination_split_and_delayed_shuffled_pegouts() {
                         .lock()
                         .unwrap()
                         .push(String::from_utf8_lossy(&buf[..n]).to_string());
-                    let body = r#"{"result":"tx_split_out","error":null,"id":"mc-bridge"}"#;
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = adversarial_flush_rpc(&req);
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
