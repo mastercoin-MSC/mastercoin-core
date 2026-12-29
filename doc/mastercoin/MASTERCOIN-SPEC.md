@@ -127,7 +127,7 @@ Every consensus constant and design reservation across `src/omnicore/rules.h`, `
 | `50`, `51`, `53` | `CREATE_PROPERTY_FIXED`, `VARIABLE`, `CLOSE_CROWDSALE` | **LIVE** (`297110`) | Fixed-supply issuance & crowdsales |
 | `54`, `55`, `56` | `CREATE_PROPERTY_MANUAL`, `GRANT`, `REVOKE` | **LIVE** (`323230`) | Managed-supply issuance, minting, and burning |
 | `57–62` | Bond deposit/issue/redeem/withdraw & Phase B oracle (`61/62`) | **BUILT (Gated)** | Protocol-level pegged currencies (`FEATURE_PEGGED = 22`, [PEG-DESIGN.md](PEG-DESIGN.md)) |
-| `70–72`, `185–186` | `CHANGE_ISSUER`, `ENABLE/DISABLE_FREEZING`, `FREEZE/UNFREEZE` | **LIVE** (`323230`) | Managed issuer rotation and compliance freezing |
+| `70–72`, `185–186` | `CHANGE_ISSUER`, `ENABLE/DISABLE_FREEZING`, `FREEZE/UNFREEZE` | **LIVE** (`323230`) | Managed issuer rotation and compliance freezing. Types 185 and 186 take the target address from the payload, not from the reference output. See §3.5. |
 | `73`, `74` | `MSC_TYPE_ADD_DELEGATE`, `REMOVE_DELEGATE` | **LIVE** (`702250`) | Delegated managed minting (`FEATURE_DELEGATEDISSUANCE = 17`) |
 | `80–82` | `PROPOSAL_CREATE`, `PROPOSAL_VOTE`, `PROPOSAL_EXECUTE` | **SPECIFIED** | Optional Tier 2 binding DAC governance (`FEATURE_VOTING = 25`, [DAC-VOTING-DESIGN.md](DAC-VOTING-DESIGN.md)) |
 | `200` | `MSC_TYPE_ANYDATA` | **LIVE** (`0`) | Generic up-to-72-byte Class C data payload (`tx.cpp:1031`) |
@@ -146,6 +146,14 @@ Every consensus constant and design reservation across `src/omnicore/rules.h`, `
 ### 3.4 Mandatory Class C Reference Output Rule (`src/omnicore/omnicore.cpp`)
 
 Every L1 Class C transaction builder, PSBT fee sponsor, escrow release, swap leg, and DLC CET **must** obey `omnicored`'s recipient selection rule: `omnicored` selects the **highest-`vout`** spendable non-`OP_RETURN` output as the token recipient and **explicitly skips `ExodusAddress`** (`1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P` / `mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv`). Any BTC fee change or multi-leg continuation output **must** be placed at a strictly lower `vout` than the intended recipient reference output.
+
+### 3.5 Freeze and unfreeze payload address (Types 185 and 186)
+
+Types 185 and 186 are virtual-reference transactions. The reference output is ignored. The target address is the address field that starts at payload offset 16. A packet shorter than 37 bytes is invalid. The reference address already stored on the parsed transaction is never the freeze target.
+
+Where witness is inactive, including every mainnet height (`WITNESS_V0_BLOCK` and `WITNESS_V1_BLOCK` are `NEVER_ACTIVATED_BLOCK`), decoding matches Omni Core `v0.12.0.1`: any payload of at least 37 bytes uses the version byte and the following 20-byte hash, and trailing bytes are ignored. `HashToAddress` accepts only the network pubkey-hash and script-hash version bytes. Every other `address_version` byte, including `0xFF` and `0xFE`, makes the packet invalid.
+
+Where witness is active (testnet, signet, and regtest), an exact 49-byte packet with a witness version byte is the 32-byte witness program (`0xFF` P2WSH, `0xFE` P2TR), including when the last 12 program bytes are zero. A packet of 37 bytes, or a longer packet whose bytes after offset 37 are zero, uses the 21-byte form, including version `0xFF` as P2WPKH. Class B carries both forms as 60 bytes, so the zero-tail rule is what keeps a padded P2WPKH freeze from being read as a witness program. A witness-version packet longer than 49 bytes is the witness form only when the bytes after offset 49 are zero and the bytes after offset 37 are not all zero. Non-zero trailing bytes make the packet invalid.
 
 ---
 

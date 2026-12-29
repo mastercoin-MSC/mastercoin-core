@@ -106,67 +106,86 @@ pub fn script_pubkey_to_address(spk: &[u8], network: Network) -> Option<Address>
     None
 }
 
-/// Decode Omni's 21-byte or 33-byte address encoding used in Type 185/186 Freeze/Unfreeze payloads.
-pub fn decode_omni_address_bytes(bytes: &[u8], network: Network) -> Option<Address> {
-    match (bytes.first().copied(), bytes.len()) {
-        (Some(0x00), 21) if network == Network::Mainnet => {
-            let mut h = [0u8; 20];
-            h.copy_from_slice(&bytes[1..21]);
-            Some(Address {
-                network,
-                kind: AddressKind::P2pkh(h),
-            })
-        }
-        (Some(0x05), 21) if network == Network::Mainnet => {
-            let mut h = [0u8; 20];
-            h.copy_from_slice(&bytes[1..21]);
-            Some(Address {
-                network,
-                kind: AddressKind::P2sh(h),
-            })
-        }
-        (Some(0x6f), 21) if network != Network::Mainnet => {
-            let mut h = [0u8; 20];
-            h.copy_from_slice(&bytes[1..21]);
-            Some(Address {
-                network,
-                kind: AddressKind::P2pkh(h),
-            })
-        }
-        (Some(0xc4), 21) if network != Network::Mainnet => {
-            let mut h = [0u8; 20];
-            h.copy_from_slice(&bytes[1..21]);
-            Some(Address {
-                network,
-                kind: AddressKind::P2sh(h),
-            })
-        }
-        (Some(v), 21) if v == OMNI_WITNESS_V0_BYTE => {
-            let mut h = [0u8; 20];
-            h.copy_from_slice(&bytes[1..21]);
-            Some(Address {
-                network,
-                kind: AddressKind::P2wpkh(h),
-            })
-        }
-        (Some(v), 33) if v == OMNI_WITNESS_V0_BYTE => {
-            let mut h = [0u8; 32];
-            h.copy_from_slice(&bytes[1..33]);
-            Some(Address {
-                network,
-                kind: AddressKind::P2wsh(h),
-            })
-        }
-        (Some(v), 33) if v == OMNI_WITNESS_V1_BYTE => {
-            let mut x = [0u8; 32];
-            x.copy_from_slice(&bytes[1..33]);
-            Some(Address {
-                network,
-                kind: AddressKind::P2tr(x),
-            })
-        }
-        _ => None,
+fn trailing_bytes_are_zero(bytes: &[u8], from: usize) -> bool {
+    bytes.len() >= from && bytes[from..].iter().all(|b| *b == 0)
+}
+
+fn legacy_address(bytes: &[u8], network: Network) -> Option<Address> {
+    if bytes.len() < 21 {
+        return None;
     }
+    let mut h = [0u8; 20];
+    h.copy_from_slice(&bytes[1..21]);
+    let kind = match (bytes[0], network) {
+        (0x00, Network::Mainnet) | (0x6f, Network::Testnet) | (0x6f, Network::Regtest) => {
+            AddressKind::P2pkh(h)
+        }
+        (0x05, Network::Mainnet) | (0xc4, Network::Testnet) | (0xc4, Network::Regtest) => {
+            AddressKind::P2sh(h)
+        }
+        // v0.12.0.1 HashToAddress does not accept 0xFF. This fork's HashToAddress
+        // maps that byte to P2WPKH only where witness is active.
+        (v, Network::Testnet) | (v, Network::Regtest) if v == OMNI_WITNESS_V0_BYTE => {
+            AddressKind::P2wpkh(h)
+        }
+        _ => return None,
+    };
+    Some(Address { network, kind })
+}
+
+/// Decode the Type 185/186 address field.
+///
+/// Mainnet keeps witness inactive, so this matches Omni Core v0.12.0.1: any
+/// field of at least 21 bytes uses the first version byte and hash160, and
+/// trailing bytes are ignored. Only version `0x00` and `0x05` are valid.
+///
+/// Testnet and regtest have witness active. An exact 33-byte field with a
+/// witness version is the witness form, including when the last 12 program
+/// bytes are zero. Otherwise zero padding after 21 bytes selects the legacy
+/// form, including version `0xFF` as P2WPKH. A witness-version field longer
+/// than 33 bytes is the witness form only when the bytes after those 33 bytes
+/// are zero and the bytes after 21 bytes are not all zero. Non-zero trailing
+/// bytes are rejected.
+pub fn decode_omni_address_bytes(bytes: &[u8], network: Network) -> Option<Address> {
+    if network == Network::Mainnet {
+        return legacy_address(bytes, network);
+    }
+    let version = *bytes.first()?;
+    let witness_version = version == OMNI_WITNESS_V0_BYTE || version == OMNI_WITNESS_V1_BYTE;
+    if witness_version && bytes.len() == 33 {
+        return witness_address(bytes, network);
+    }
+    if trailing_bytes_are_zero(bytes, 21) {
+        return legacy_address(bytes, network);
+    }
+    if witness_version && bytes.len() > 33 && trailing_bytes_are_zero(bytes, 33) {
+        return witness_address(bytes, network);
+    }
+    None
+}
+
+fn witness_address(bytes: &[u8], network: Network) -> Option<Address> {
+    if bytes.len() < 33 {
+        return None;
+    }
+    let version = bytes[0];
+    if version == OMNI_WITNESS_V0_BYTE {
+        let mut h = [0u8; 32];
+        h.copy_from_slice(&bytes[1..33]);
+        return Some(Address {
+            network,
+            kind: AddressKind::P2wsh(h),
+        });
+    }
+    if version == OMNI_WITNESS_V1_BYTE {
+        let mut x = [0u8; 32];
+        x.copy_from_slice(&bytes[1..33]);
+        return Some(Address {
+            network,
+            kind: AddressKind::P2tr(x),
+        });
+    }
+    None
 }
 
 /// Extracted Omni Class C transaction ready for state-machine application.
@@ -255,4 +274,72 @@ pub fn parse_class_c_tx(
         payload,
         raw_payload,
     }))
+}
+
+#[cfg(test)]
+mod freeze_address_tests {
+    use super::*;
+
+    fn field(version: u8, tail: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![version];
+        bytes.extend_from_slice(&[0x11; 20]);
+        bytes.extend_from_slice(tail);
+        bytes
+    }
+
+    #[test]
+    fn mainnet_matches_v012_for_every_version_byte() {
+        for version in 0u8..=255 {
+            let plain = field(version, &[]);
+            let padded = field(version, &[0x5a, 0x00, 0x7f]);
+            let decoded = decode_omni_address_bytes(&plain, Network::Mainnet);
+            let decoded_padded = decode_omni_address_bytes(&padded, Network::Mainnet);
+            if version == 0x00 || version == 0x05 {
+                assert!(decoded.is_some(), "version {version} should decode");
+                assert_eq!(decoded, decoded_padded);
+            } else {
+                assert!(decoded.is_none(), "version {version} should be rejected");
+                assert!(decoded_padded.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn regtest_keeps_p2wpkh_and_padded_witness_forms() {
+        let p2wpkh = field(OMNI_WITNESS_V0_BYTE, &[]);
+        assert!(matches!(
+            decode_omni_address_bytes(&p2wpkh, Network::Regtest).map(|a| a.kind),
+            Some(AddressKind::P2wpkh(_))
+        ));
+        let mut class_b = p2wpkh.clone();
+        class_b.resize(44, 0); // 60-byte Class B packet minus the 16-byte header
+        assert!(matches!(
+            decode_omni_address_bytes(&class_b, Network::Regtest).map(|a| a.kind),
+            Some(AddressKind::P2wpkh(_))
+        ));
+
+        let mut witness = vec![OMNI_WITNESS_V0_BYTE];
+        witness.extend_from_slice(&[0x22; 32]);
+        assert!(matches!(
+            decode_omni_address_bytes(&witness, Network::Regtest).map(|a| a.kind),
+            Some(AddressKind::P2wsh(_))
+        ));
+        witness.resize(44, 0);
+        assert!(matches!(
+            decode_omni_address_bytes(&witness, Network::Regtest).map(|a| a.kind),
+            Some(AddressKind::P2wsh(_))
+        ));
+
+        let mut zero_tail_witness = vec![OMNI_WITNESS_V0_BYTE];
+        zero_tail_witness.extend_from_slice(&[0x33; 20]);
+        zero_tail_witness.extend_from_slice(&[0u8; 12]);
+        assert!(matches!(
+            decode_omni_address_bytes(&zero_tail_witness, Network::Regtest).map(|a| a.kind),
+            Some(AddressKind::P2wsh(_))
+        ));
+
+        let mut junk = field(0x6f, &[]);
+        junk.push(0x01);
+        assert!(decode_omni_address_bytes(&junk, Network::Regtest).is_none());
+    }
 }
