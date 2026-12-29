@@ -15,8 +15,12 @@
 //!   both unsent and frozen (`blocked`) peg-outs on mid-flush failure.
 
 use std::collections::BTreeSet;
+use std::fs;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Duration;
 
 use mastercoin_shielded::force_exit::{
@@ -40,6 +44,8 @@ use mastercoin_shielded::subaddress::{
 use mastercoin_shielded::swap_lock::{
     prove_transfer_m2_adaptor, verify_shielded_adaptor_lock, ShieldedAdaptorLockM2,
 };
+use mastercoin_shielded::wallet_daemon::{OwnedNote, ShieldedWallet};
+use mastercoin_shielded::zeroize::SecretScalar;
 use mastercoin_wire::hex;
 
 fn pedersen_commit_asset(amount: u64, blinding: Scalar, asset_id: u32) -> AffinePoint {
@@ -224,6 +230,119 @@ fn exit_c2_http_transfer_and_epoch_submit_reject_l1_exited_ring() {
 }
 
 #[test]
+fn exit_c2_http_swap_lock_rejects_l1_exited_ring() {
+    let pool_id = sha256(b"wave3-exit-c2-swap-lock-pool");
+    let allowed = vec![0u32];
+    let mut pool = ShieldedPoolState::new(pool_id, allowed.clone(), 4, None).unwrap();
+
+    let operators = [pubkey_for(11), pubkey_for(12), pubkey_for(13)];
+    let mut notes = Vec::new();
+    let mut outpoints = Vec::new();
+    for i in 0..4u8 {
+        let note = make_note(10_000, 0, 10 + i);
+        let op = Outpoint {
+            tx_hash: tagged_hash_byte(b"c2-swap-vault:", i),
+            vout: 0,
+        };
+        let vault = VaultDescriptor::new(
+            VaultOuterForm::default_form(),
+            10_000,
+            pubkey_for(20 + i),
+            operators,
+            200_000,
+            tagged_hash_byte(b"c2-swap-pre:", i),
+        )
+        .unwrap();
+        pool.peg_in_vault_backed(note.commitment, note.note_pk, vec![0xAA; 16], op, vault, 2)
+            .unwrap();
+        notes.push(note);
+        outpoints.push(op);
+    }
+
+    let ring_pts = pool.ring_points().unwrap();
+    let t_pt = mul_g_ct(Scalar::from_u64(777));
+    let witness = DecoyInputWitnessM2 {
+        ring_indices: vec![0, 1, 2, 3],
+        secret_pos_in_ring: 0,
+        amount: 10_000,
+        asset_id: 0,
+        blinding: notes[0].blinding,
+        note_sk: notes[0].note_sk,
+    };
+    let (claim_tx, presig, _) = prove_transfer_m2_adaptor(
+        &ring_pts,
+        pool_id,
+        &allowed,
+        &[witness.clone()],
+        &[BlindedOutputSpecM2 {
+            amount: 10_000,
+            asset_id: 0,
+            note_pk: pubkey_for(99),
+            envelope_bytes: vec![0xBB; 16],
+            r_a: None,
+            r_v: None,
+        }],
+        &[],
+        t_pt,
+    )
+    .expect("prove claim");
+    let (refund_tx, _) = prove_transfer_m2(
+        &ring_pts,
+        pool_id,
+        &allowed,
+        &[witness],
+        &[BlindedOutputSpecM2 {
+            amount: 10_000,
+            asset_id: 0,
+            note_pk: pubkey_for(98),
+            envelope_bytes: vec![0xBC; 16],
+            r_a: None,
+            r_v: None,
+        }],
+        &[],
+    )
+    .expect("prove refund");
+    let lock = ShieldedAdaptorLockM2::new(&ring_pts, t_pt.to_bytes(), 5, presig, claim_tx, refund_tx)
+        .unwrap();
+    let lock_hex = hex::encode(&lock.serialize());
+
+    let nf0 = derive_nullifier(&notes[0].commitment, &outpoints[0]);
+    let mut opret0 = Vec::from(EXIT_MARKER.as_slice());
+    opret0.extend_from_slice(&nf0);
+    let ev0 = ConfirmedExitEvidence {
+        vault_outpoint: outpoints[0],
+        nullifier: nf0,
+        nullifier_opreturn: opret0,
+    };
+    assert!(pool.import_confirmed_l1_exit(&ev0).unwrap());
+
+    let mut server = ShieldedPoolServer::start_with_policy(
+        "127.0.0.1:0",
+        pool,
+        [0x55u8; 32],
+        None,
+        EpochFlushPolicy::default(),
+    )
+    .expect("start pool server");
+    let addr = server.bind_addr.clone();
+    let payload = format!(r#"{{"lock_hex":"{lock_hex}"}}"#);
+    let (st, body) = http_post_json(&addr, "/v2/swap/lock", &payload);
+    assert_eq!(
+        st, 400,
+        "POST /v2/swap/lock must reject L1-exited ring, got {st}: {body}"
+    );
+    assert!(
+        body.contains("force-exited on L1"),
+        "expected force-exited error, got: {body}"
+    );
+    {
+        let st = server.state.lock().unwrap();
+        assert!(st.swaps.is_empty(), "rejected swap lock must not be stored");
+    }
+    server.stop();
+}
+
+#[test]
 fn exit_h3_evicting_locked_swap_on_decoy_l1_exit_releases_innocent_maker_nullifier() {
     let pool_id = sha256(b"wave3-exit-h3-pool");
     let allowed = vec![0u32];
@@ -376,6 +495,37 @@ fn exit_h3_evicting_locked_swap_on_decoy_l1_exit_releases_innocent_maker_nullifi
     assert!(
         pool.queue_transfer_m2(&bad_tx.serialize()).is_err(),
         "L1-exited note 1 must stay permanently blocked"
+    );
+}
+
+#[test]
+fn exit_h3_wallet_scan_unmarks_spent_after_pool_nullifier_release() {
+    let mut wallet = ShieldedWallet::from_seed(&[0x33u8; 32], "127.0.0.1:1");
+    let nf = [0xABu8; 33];
+    wallet.owned_notes.push(OwnedNote {
+        pool_index: 0,
+        subaddress: None,
+        asset_id: 1,
+        amount: 10_000,
+        total_blinding: SecretScalar::new(Scalar::from_u64(1)),
+        note_sk: SecretScalar::new(Scalar::from_u64(2)),
+        nullifier: nf,
+        spent: true,
+        memo: Vec::new(),
+    });
+
+    let mut reserved = BTreeSet::new();
+    reserved.insert(nf);
+    wallet.scan_notes(&[], &reserved);
+    assert!(
+        wallet.owned_notes[0].spent,
+        "reserved swap nullifier must keep the maker note marked spent"
+    );
+
+    wallet.scan_notes(&[], &BTreeSet::new());
+    assert!(
+        !wallet.owned_notes[0].spent,
+        "pool eviction that releases the reserved nullifier must un-mark spent"
     );
 }
 
@@ -662,4 +812,336 @@ fn exit_h4_l1_bridge_rejects_dust_btc_pegout_and_preserves_blocked_exits_on_flus
         2,
         "both the failed normal exit and the frozen (blocked) exit must remain queued after RPC error"
     );
+}
+
+fn unique_dir(tag: &str) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "mc-wave3-{tag}-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+#[cfg(unix)]
+fn set_mode(path: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod");
+}
+
+#[test]
+fn exit_h4_save_state_failure_keeps_pegout_queued_then_broadcasts_once() {
+    let dir = unique_dir("h4-save-fail");
+    let path = dir.join("bridge-state.json");
+    let rpc_fail = OmniRpcClient::new("127.0.0.1:1");
+    let mut w = L1BridgeWatcher::new(
+        rpc_fail,
+        "127.0.0.1:1",
+        "00",
+        "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+        &[0, 1],
+        1,
+    )
+    .with_state_file(&path)
+    .expect("attach durable state file");
+    w.require_threshold_for_btc_pegouts = false;
+    w.queue_pegout(PendingPegout {
+        asset_id: 0,
+        amount_atomic: 2_000,
+        exit_address: "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx".to_string(),
+        release_after_epoch: 0,
+    })
+    .unwrap();
+    assert_eq!(w.pending_pegouts.len(), 1);
+
+    #[cfg(unix)]
+    set_mode(&dir, 0o555);
+    let flush_err = w.flush_pegouts_for_epoch(0);
+    assert!(
+        flush_err.is_err(),
+        "flush must fail closed when save_state cannot persist"
+    );
+    assert_eq!(
+        w.pending_pegouts.len(),
+        1,
+        "save_state failure must leave the unbroadcast peg-out queued in memory"
+    );
+    assert_eq!(w.pending_pegouts[0].amount_atomic, 2_000);
+
+    #[cfg(unix)]
+    set_mode(&dir, 0o755);
+    w.save_state().expect("next save after restoring write access");
+    drop(w);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let rpc_addr = listener.local_addr().unwrap().to_string();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_c = stop.clone();
+    let sends = Arc::new(AtomicUsize::new(0));
+    let sends_c = sends.clone();
+    let rpc_thread = thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        while !stop_c.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut buf = [0u8; 8192];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.contains(r#""method":"sendtoaddress""#) {
+                        sends_c.fetch_add(1, Ordering::SeqCst);
+                        r#"{"result":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","error":null}"#
+                            .to_string()
+                    } else {
+                        r#"{"result":null,"error":null}"#.to_string()
+                    };
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(http.as_bytes());
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let mut w2 = L1BridgeWatcher::new(
+        OmniRpcClient::new(rpc_addr),
+        "127.0.0.1:1",
+        "00",
+        "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+        &[0, 1],
+        1,
+    )
+    .with_state_file(&path)
+    .expect("restart watcher from persisted state");
+    w2.require_threshold_for_btc_pegouts = false;
+    assert_eq!(
+        w2.pending_pegouts.len(),
+        1,
+        "peg-out must survive restart after the failed save and subsequent successful save"
+    );
+
+    let (sent, blocked) = w2
+        .flush_pegouts_for_epoch(0)
+        .expect("flush after restart must broadcast");
+    assert!(blocked.is_empty());
+    assert_eq!(sent.len(), 1, "peg-out must broadcast exactly once");
+    assert_eq!(sends.load(Ordering::SeqCst), 1);
+    assert!(w2.pending_pegouts.is_empty());
+
+    let (sent2, _) = w2
+        .flush_pegouts_for_epoch(0)
+        .expect("second flush must be a no-op");
+    assert!(sent2.is_empty());
+    assert_eq!(
+        sends.load(Ordering::SeqCst),
+        1,
+        "restarted flush must not broadcast the same peg-out twice"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = rpc_thread.join();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn spawn_forwarding_socks5() -> (
+    String,
+    Arc<Mutex<Vec<String>>>,
+    Arc<AtomicBool>,
+    thread::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind socks5");
+    let addr = listener.local_addr().unwrap().to_string();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_c = seen.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_c = stop.clone();
+    let handle = thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        while !stop_c.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut client, _)) => {
+                    let seen_conn = seen_c.clone();
+                    thread::spawn(move || {
+                        let _ = client.set_nonblocking(false);
+                        let mut greet = [0u8; 2];
+                        if client.read_exact(&mut greet).is_err() {
+                            return;
+                        }
+                        let mut methods = vec![0u8; greet[1] as usize];
+                        if client.read_exact(&mut methods).is_err() {
+                            return;
+                        }
+                        if client.write_all(&[0x05, 0x00]).is_err() {
+                            return;
+                        }
+                        let mut hdr = [0u8; 4];
+                        if client.read_exact(&mut hdr).is_err() {
+                            return;
+                        }
+                        let dest = match hdr[3] {
+                            0x01 => {
+                                let mut tail = [0u8; 6];
+                                if client.read_exact(&mut tail).is_err() {
+                                    return;
+                                }
+                                format!(
+                                    "{}.{}.{}.{}:{}",
+                                    tail[0],
+                                    tail[1],
+                                    tail[2],
+                                    tail[3],
+                                    u16::from_be_bytes([tail[4], tail[5]])
+                                )
+                            }
+                            0x03 => {
+                                let mut len = [0u8; 1];
+                                if client.read_exact(&mut len).is_err() {
+                                    return;
+                                }
+                                let mut host = vec![0u8; len[0] as usize];
+                                if client.read_exact(&mut host).is_err() {
+                                    return;
+                                }
+                                let mut port = [0u8; 2];
+                                if client.read_exact(&mut port).is_err() {
+                                    return;
+                                }
+                                format!(
+                                    "{}:{}",
+                                    String::from_utf8_lossy(&host),
+                                    u16::from_be_bytes(port)
+                                )
+                            }
+                            _ => return,
+                        };
+                        seen_conn.lock().unwrap().push(dest.clone());
+                        let Ok(mut upstream) = TcpStream::connect(&dest) else {
+                            let _ = client.write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+                            return;
+                        };
+                        if client
+                            .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                            .is_err()
+                        {
+                            return;
+                        }
+                        let mut client_rd = match client.try_clone() {
+                            Ok(s) => s,
+                            Err(_) => return,
+                        };
+                        let mut upstream_wr = match upstream.try_clone() {
+                            Ok(s) => s,
+                            Err(_) => return,
+                        };
+                        let t = thread::spawn(move || {
+                            let _ = std::io::copy(&mut client_rd, &mut upstream_wr);
+                            let _ = upstream_wr.shutdown(std::net::Shutdown::Write);
+                        });
+                        let _ = std::io::copy(&mut upstream, &mut client);
+                        let _ = client.shutdown(std::net::Shutdown::Write);
+                        let _ = t.join();
+                    });
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (addr, seen, stop, handle)
+}
+
+#[test]
+fn priv_h6_pegin_http_honors_configured_socks5_proxy() {
+    let pool_id = sha256(b"wave3-priv-h6-pool");
+    let admin_token = sha256(b"wave3-priv-h6-admin");
+    let admin_hex = hex::encode(&admin_token);
+    let state = ShieldedPoolState::new(pool_id, vec![1], 4, None).unwrap();
+    let pool = ShieldedPoolServer::start("127.0.0.1:0", state, admin_token, None).unwrap();
+    let dest = ShieldedWallet::from_seed(&sha256(b"priv-h6-dest"), pool.bind_addr.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let rpc_addr = listener.local_addr().unwrap().to_string();
+    let stop_rpc = Arc::new(AtomicBool::new(false));
+    let stop_rpc_c = stop_rpc.clone();
+    let peg_vault = "tb1qshieldedpegprivh6";
+    let sender = "tb1qprivh6sender";
+    let rpc_thread = thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        while !stop_rpc_c.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut buf = [0u8; 8192];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.contains(r#""method":"getblockcount""#) {
+                        r#"{"result":10,"error":null}"#.to_string()
+                    } else if req.contains(r#""method":"getblockhash""#) {
+                        r#"{"result":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","error":null}"#
+                            .to_string()
+                    } else if req.contains(r#""method":"omni_listblocktransactions""#) {
+                        r#"{"result":["privh6tx"],"error":null}"#.to_string()
+                    } else if req.contains(r#""method":"omni_gettransaction""#) {
+                        format!(
+                            r#"{{"result":{{"txid":"privh6tx","sendingaddress":"{sender}","referenceaddress":"{peg_vault}","propertyid":1,"amount":"1.00000000","valid":true,"confirmations":2,"block":10}},"error":null}}"#
+                        )
+                    } else {
+                        r#"{"result":null,"error":null}"#.to_string()
+                    };
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(http.as_bytes());
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let (socks_addr, seen, stop_socks, socks_thread) = spawn_forwarding_socks5();
+    let mut watcher = L1BridgeWatcher::new(
+        OmniRpcClient::new(rpc_addr).with_socks5_proxy(socks_addr),
+        pool.bind_addr.clone(),
+        admin_hex,
+        peg_vault,
+        &[1],
+        1,
+    );
+    watcher.register_pegin_intent(sender, dest.address());
+    let (minted, _) = watcher
+        .scan_and_mint_pegins(10)
+        .expect("pegin scan through SOCKS5");
+    assert_eq!(minted, 1, "SOCKS5-routed pegin must mint");
+    assert_eq!(pool.state.lock().unwrap().notes.len(), 1);
+
+    let destinations = seen.lock().unwrap().clone();
+    assert!(
+        destinations.iter().any(|d| d == &pool.bind_addr),
+        "POST /v2/pegin must traverse the configured SOCKS5 proxy, saw {destinations:?}"
+    );
+
+    stop_rpc.store(true, Ordering::Relaxed);
+    stop_socks.store(true, Ordering::Relaxed);
+    let _ = rpc_thread.join();
+    let _ = socks_thread.join();
 }

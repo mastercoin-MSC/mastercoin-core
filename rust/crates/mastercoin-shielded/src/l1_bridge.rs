@@ -1089,15 +1089,27 @@ impl L1BridgeWatcher {
         let mut sent = Vec::with_capacity(mature.len());
         let mut queue: std::collections::VecDeque<PendingPegout> = mature.into();
         let deferred_base_len = self.pending_pegouts.len();
-        while let Some(exit) = queue.pop_front() {
+        while let Some(exit) = queue.front().cloned() {
             // Crash-safe per-item persistence (EXIT-H4): persist ALL deferred, blocked,
             // and remaining unsent peg-outs BEFORE broadcasting ONLY this single `exit`.
             // A SIGKILL mid-broadcast can neither double-pay `exit` nor lose any unsent
             // peg-outs queued behind it (nor drop `blocked` frozen exits).
+            //
+            // Persistence is transactional: `exit` stays in `queue` until `save_state`
+            // succeeds. A transient save failure restores both the in-memory queue and
+            // `pending_pegouts` and never broadcasts an unrecorded peg-out.
+            let pending_before = self.pending_pegouts.clone();
             self.pending_pegouts.truncate(deferred_base_len);
             self.pending_pegouts.extend(blocked.iter().cloned());
-            self.pending_pegouts.extend(queue.iter().cloned());
-            self.save_state()?;
+            self.pending_pegouts.extend(queue.iter().skip(1).cloned());
+            if let Err(e) = self.save_state() {
+                self.pending_pegouts = pending_before;
+                self.pending_pegouts.truncate(deferred_base_len);
+                self.pending_pegouts.extend(blocked.iter().cloned());
+                self.pending_pegouts.extend(queue.iter().cloned());
+                return Err(e);
+            }
+            queue.pop_front();
 
             let broadcast_start = Instant::now();
             let result = if exit.asset_id == BTC_ASSET_ID {

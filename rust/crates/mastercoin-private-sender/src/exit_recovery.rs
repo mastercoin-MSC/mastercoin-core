@@ -305,17 +305,20 @@ pub fn note_nullifier(wallet: &Wallet, note: &Note) -> [u8; 32] {
 /// Synchronize a wallet's Merkle leaves, spent-note flags, and `shield_nonce`
 /// from a canonical L1 `privatepool-*.dat` WAL snapshot.
 ///
-/// Refuses to sync if any previously tracked unspent note's commitment is
-/// missing at its recorded leaf index (protecting against silent reorg
-/// divergence before signing an exit).
+/// Leaf positions and spent flags are reconciled from canonical WAL history
+/// regardless of the wallet's previous `spent` bit. An unspent note whose
+/// commitment is absent from the canonical tree fails closed. A locally spent
+/// note whose commitment and nullifier are both absent (create+spend reorged
+/// away) stays spent so a phantom unspent note cannot reappear.
 pub fn sync_wallet_from_wal(wallet: &mut Wallet, wal_bytes: &[u8]) -> SResult<WalSyncSummary> {
     let sync = extract_private_pool_sync_from_wal(wal_bytes)
         .map_err(|e| format!("invalid private-pool WAL: {e:?}"))?;
 
     let (_, my_pk) = wallet.stark_keypair();
     let mut relocated_leaves: Vec<(usize, usize)> = Vec::new();
+    let mut absent_spent_notes: Vec<usize> = Vec::new();
     for (idx, n) in wallet.notes.iter().enumerate() {
-        if n.amount == 0 || n.spent {
+        if n.amount == 0 {
             continue;
         }
         let expected_cm = OutputNoteWitness {
@@ -325,20 +328,32 @@ pub fn sync_wallet_from_wal(wallet: &mut Wallet, wal_bytes: &[u8]) -> SResult<Wa
         }
         .commitment(wallet.network, n.asset)
         .to_bytes();
+        let nf = note_nullifier(wallet, n);
+        let canonical_spent = sync.spent_nullifiers.contains(&nf);
         match sync.leaves.get(n.leaf) {
             Some(cm) if *cm == expected_cm => {}
             _ => {
                 // Mempool/block reordering can shift a confirmed note's leaf index
                 // relative to an earlier local estimate. Relocate by exact commitment
-                // match and fail closed only if the note is completely absent from
-                // the canonical WAL.
+                // match even when the wallet still has a local spent mark from an
+                // orphaned spend.
                 if let Some(new_leaf) = sync.leaves.iter().position(|cm| *cm == expected_cm) {
                     relocated_leaves.push((idx, new_leaf));
-                } else {
+                } else if canonical_spent {
+                    return Err(format!(
+                        "WAL reorg/divergence: spent nullifier for note at leaf {} is missing its canonical commitment",
+                        n.leaf
+                    ));
+                } else if !n.spent {
                     return Err(format!(
                         "WAL reorg/divergence: unspent note at leaf {} is missing from canonical WAL",
                         n.leaf
                     ));
+                } else {
+                    // Locally spent, commitment gone, nullifier not in canonical
+                    // history: the create and spend were both reorged. Keep the
+                    // note spent so it cannot resurrect as a phantom unspent note.
+                    absent_spent_notes.push(idx);
                 }
             }
         }
@@ -362,11 +377,11 @@ pub fn sync_wallet_from_wal(wallet: &mut Wallet, wal_bytes: &[u8]) -> SResult<Wa
     let mut newly_marked_spent = 0usize;
     let mut unspent_notes = 0usize;
     let mut spent_flags = Vec::with_capacity(wallet.notes.len());
-    for n in &wallet.notes {
+    for (idx, n) in wallet.notes.iter().enumerate() {
         let nf = note_nullifier(wallet, n);
-        // Canonical WAL truth: un-marks locally marked spends if an unconfirmed
-        // or reorged spend was dropped before finalization.
-        let is_spent = sync.spent_nullifiers.contains(&nf);
+        // Canonical WAL truth, except a reorged-away locally spent note stays
+        // spent until its commitment reappears in canonical history.
+        let is_spent = absent_spent_notes.contains(&idx) || sync.spent_nullifiers.contains(&nf);
         if is_spent && !n.spent {
             newly_marked_spent += 1;
         }

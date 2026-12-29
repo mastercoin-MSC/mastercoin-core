@@ -867,9 +867,9 @@ impl ShieldedWallet {
         }
 
         for n in &mut self.owned_notes {
-            if spent_nullifiers.contains(&n.nullifier) {
-                n.spent = true;
-            }
+            // Canonical pool truth: mark spent when the nullifier is reserved or
+            // confirmed, and un-mark when a Locked swap eviction releases it.
+            n.spent = spent_nullifiers.contains(&n.nullifier);
         }
         newly_found
     }
