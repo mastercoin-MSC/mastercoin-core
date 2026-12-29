@@ -40,12 +40,18 @@ use crate::adapter::evm::{
 use crate::adapter::evm_rpc::{
     abi_encode_swaps_query, compute_evm_swap_id, EvmRpcClient, EvmSwapStage, EvmSwapTuple,
 };
+use crate::btc_evm_swap::musig2_key_agg;
+use crate::dleq::{verify_cross_curve_dleq, CrossCurveDLEQProof};
 use crate::monero_leg::keccak256;
 use crate::omni_p2sh_spend::{
     OmniP2shSpend, OmniP2shSpendLockDescriptor, MAX_REFUND_LOCKTIME, MIN_REFUND_LOCKTIME,
     REFUND_SEQUENCE,
 };
-use crate::secp340::{agg_internal_xonly, AffinePoint, Bip340AdaptorPreSig};
+use crate::journal::zeroize_slice;
+use crate::secp340::{
+    agg_internal_xonly, bip340_adaptor_preverify_agg_internal, mul_g_ct, point_add,
+    scalar_mul_public, tagged_hash, AffinePoint, Bip340AdaptorPreSig, Scalar,
+};
 use crate::swap_leg::SwapError;
 use crate::taproot_leg::{BitcoinTaprootLeg, TaprootLockDescriptor, TaprootNetwork};
 
@@ -351,6 +357,54 @@ fn json_escape(s: &str) -> String {
     out
 }
 
+/// BIP-327 KeyAgg x-only internal key with the mandated `a_second = 1` coefficient.
+/// The in-tree [`musig2_key_agg`] hashes both coefficients; this helper exists only so
+/// preflight can fail closed when a presented encoding follows BIP-327 instead of the
+/// swap engine's wire format. It does not change aggregation.
+fn bip327_a_second_one_agg_xonly(bob_pubkey: [u8; 33], alice_pubkey: [u8; 33]) -> Option<[u8; 32]> {
+    if bob_pubkey == alice_pubkey {
+        return None;
+    }
+    let parse = |bytes: &[u8; 33]| -> Option<AffinePoint> {
+        if bytes[0] != 0x02 && bytes[0] != 0x03 {
+            return None;
+        }
+        let x: [u8; 32] = bytes[1..33].try_into().ok()?;
+        let even = AffinePoint::lift_x(&x)?;
+        Some(if bytes[0] == 0x03 { even.neg() } else { even })
+    };
+    let p_bob = parse(&bob_pubkey)?;
+    let p_alice = parse(&alice_pubkey)?;
+    let (k0, k1) = if bob_pubkey < alice_pubkey {
+        (&bob_pubkey, &alice_pubkey)
+    } else {
+        (&alice_pubkey, &bob_pubkey)
+    };
+    let l_hash = tagged_hash(b"KeyAgg list", &[k0, k1]);
+    // BIP-327: the second distinct key in list order has coefficient 1.
+    let second = *k1;
+    let coeff = |pk: &[u8; 33]| -> Scalar {
+        if pk == &second {
+            Scalar::ONE
+        } else {
+            Scalar::from_be_bytes_mod_n(&tagged_hash(b"KeyAgg coefficient", &[&l_hash, pk]))
+        }
+    };
+    let a_bob = coeff(&bob_pubkey);
+    let a_alice = coeff(&alice_pubkey);
+    if a_bob.is_zero() || a_alice.is_zero() {
+        return None;
+    }
+    let p_agg = point_add(
+        scalar_mul_public(a_bob, p_bob),
+        scalar_mul_public(a_alice, p_alice),
+    );
+    if p_agg.infinity || !p_agg.is_on_curve() {
+        return None;
+    }
+    Some(p_agg.x_only_bytes())
+}
+
 fn taproot_to_wire_network(net: TaprootNetwork) -> WireNetwork {
     match net {
         TaprootNetwork::Mainnet => WireNetwork::Mainnet,
@@ -387,19 +441,49 @@ pub enum BtcMscFundingOrder {
     OmniLocksFirst,
 }
 
+/// Who is running BTC<->MSC preflight.
+///
+/// The secret holder generates `t`, locks BTC as Taproot maker, and claims MSC as Omni
+/// taker. The counterparty locks MSC as Omni maker and later claims BTC. Only the secret
+/// holder may ever see `t`. The counterparty loses MSC if `T` and `H` do not share `t`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BtcMscCheckerRole {
+    /// BTC maker / Omni taker. May verify `T == t*G` and `H == sha256(t)` locally.
+    SecretHolder,
+    /// Omni maker / BTC claimant. Cannot establish `sha256(t) == H` and must fail closed.
+    Counterparty,
+}
+
 /// Complete pre-flight verification input for a **BTC Taproot <-> Omni/MSC P2SH HTLC** atomic swap.
 #[derive(Clone, Debug)]
 pub struct BtcMscPreflightInput {
     pub btc_network: TaprootNetwork,
     pub omni_network: WireNetwork,
     pub funding_order: BtcMscFundingOrder,
+    /// Role of the party requesting this receipt. Counterparty always fails T/H closed.
+    pub checker_role: BtcMscCheckerRole,
     pub current_btc_height: u32,
+    /// Confirmations already accumulated on the BTC Taproot funding tx (`0` if not yet funded).
+    /// Under `BtcLocksFirst`, the remaining CSV window is `btc_csv_blocks - btc_funding_confirmations`.
+    pub btc_funding_confirmations: u32,
     pub btc_amount_sats: u64,
     pub btc_fee_sats: u64,
     pub btc_csv_blocks: u32,
     pub btc_maker_internal_xonly: [u8; 32],
     pub btc_maker_refund_xonly: [u8; 32],
     pub adaptor_point_t: AffinePoint,
+    /// Domain-separated swap id committing the public `(T, H)` pair and swap parameters.
+    /// Recomputed by [`compute_btc_msc_swap_id`]; a proof from another swap fails closed.
+    pub swap_id: [u8; 32],
+    /// Public BIP-340 adaptor pre-signature over [`Self::btc_claim_sighash`], bound to `T`.
+    /// Never a raw adaptor secret.
+    pub adaptor_presig: Option<Bip340AdaptorPreSig>,
+    /// Public claim sighash the adaptor pre-signature is bound to.
+    pub btc_claim_sighash: Option<[u8; 32]>,
+    /// Optional Ed25519 adaptor point. When set, [`Self::cross_curve_dleq`] is required.
+    pub adaptor_point_ed: Option<[u8; 32]>,
+    /// Optional `Mastercoin:CrossCurveDLEQ:v2` proof that `T_secp` and `T_ed` share a secret.
+    pub cross_curve_dleq: Option<CrossCurveDLEQProof>,
     pub btc_refund_dest_address: String,
     pub expected_btc_p2tr_address: Option<String>,
     pub omni_property_id: u32,
@@ -415,8 +499,70 @@ pub struct BtcMscPreflightInput {
     pub expected_omni_p2sh_address: Option<String>,
 }
 
+/// Domain-separated public swap id for a BTC Taproot <-> Omni/MSC HTLC pair.
+/// Binds adaptor point `T`, HTLC hash `H`, keys, amounts, and timelocks. Contains no secrets.
+pub fn compute_btc_msc_swap_id(input: &BtcMscPreflightInput) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(512);
+    buf.extend_from_slice(b"Mastercoin:BtcMscPreflightBinding:v1");
+    buf.push(match input.btc_network {
+        TaprootNetwork::Mainnet => 0,
+        TaprootNetwork::Testnet => 1,
+        TaprootNetwork::Signet => 2,
+        TaprootNetwork::Regtest => 3,
+    });
+    buf.push(match input.omni_network {
+        WireNetwork::Mainnet => 0,
+        WireNetwork::Testnet => 1,
+        WireNetwork::Regtest => 2,
+    });
+    buf.push(match input.funding_order {
+        BtcMscFundingOrder::BtcLocksFirst => 0,
+        BtcMscFundingOrder::OmniLocksFirst => 1,
+    });
+    buf.extend_from_slice(&input.adaptor_point_t.to_compressed_bytes());
+    buf.extend_from_slice(&input.omni_preimage_hash);
+    buf.extend_from_slice(&input.btc_maker_internal_xonly);
+    buf.extend_from_slice(&input.btc_maker_refund_xonly);
+    buf.extend_from_slice(&input.omni_taker_pubkey);
+    buf.extend_from_slice(&input.omni_maker_pubkey);
+    buf.extend_from_slice(&input.btc_amount_sats.to_be_bytes());
+    buf.extend_from_slice(&input.btc_fee_sats.to_be_bytes());
+    buf.extend_from_slice(&input.btc_csv_blocks.to_be_bytes());
+    buf.extend_from_slice(&input.omni_property_id.to_be_bytes());
+    buf.extend_from_slice(&input.omni_property_amount.to_be_bytes());
+    buf.extend_from_slice(&input.omni_funding_btc_sats.to_be_bytes());
+    buf.extend_from_slice(&input.omni_fee_sats.to_be_bytes());
+    buf.extend_from_slice(&input.omni_refund_locktime.to_be_bytes());
+    buf.extend_from_slice(input.btc_refund_dest_address.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(input.omni_claim_dest_address.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(input.omni_refund_dest_address.as_bytes());
+    sha256(&buf)
+}
+
+/// Secret-holder preflight: verify `T == t*G` and `H == sha256(t)` in process, then zeroize `secret`.
+/// Refuses if `checker_role` is not [`BtcMscCheckerRole::SecretHolder`].
+pub fn verify_btc_msc_preflight_with_local_secret(
+    input: &BtcMscPreflightInput,
+    secret: &mut [u8; 32],
+) -> SafetyReceipt {
+    let receipt = verify_btc_msc_preflight_inner(input, Some(secret));
+    zeroize_slice(secret);
+    receipt
+}
+
 /// Run all pre-flight safety checks for a **BTC Taproot <-> Omni/MSC P2SH HTLC** atomic swap.
+/// Does not accept the adaptor secret. Secret-holder callers that generated `t` must use
+/// [`verify_btc_msc_preflight_with_local_secret`].
 pub fn verify_btc_msc_preflight(input: &BtcMscPreflightInput) -> SafetyReceipt {
+    verify_btc_msc_preflight_inner(input, None)
+}
+
+fn verify_btc_msc_preflight_inner(
+    input: &BtcMscPreflightInput,
+    local_secret: Option<&[u8; 32]>,
+) -> SafetyReceipt {
     let mut checks = Vec::new();
     let is_mainnet = input.btc_network == TaprootNetwork::Mainnet;
 
@@ -494,8 +640,25 @@ pub fn verify_btc_msc_preflight(input: &BtcMscPreflightInput) -> SafetyReceipt {
     if input.omni_taker_pubkey == input.omni_maker_pubkey {
         key_errs.push("omni_taker_pubkey and omni_maker_pubkey must be distinct".into());
     }
+    if input.btc_maker_refund_xonly == input.btc_maker_internal_xonly {
+        key_errs.push("btc_maker_refund_xonly must differ from btc_maker_internal_xonly".into());
+    }
+    if input.btc_maker_refund_xonly == input.adaptor_point_t.x_only_bytes() {
+        key_errs.push("btc_maker_refund_xonly must differ from adaptor point T".into());
+    }
     if input.omni_preimage_hash == [0u8; 32] {
         key_errs.push("omni_preimage_hash must not be all-zero".into());
+    }
+    let t_compressed = input.adaptor_point_t.to_compressed_bytes();
+    if input.omni_preimage_hash == sha256(&t_compressed)
+        || input.omni_preimage_hash == sha256(&input.adaptor_point_t.x_only_bytes())
+        || input.omni_preimage_hash == sha256(&input.btc_maker_internal_xonly)
+        || input.omni_preimage_hash == sha256(&input.btc_maker_refund_xonly)
+    {
+        key_errs.push(
+            "omni_preimage_hash equals sha256 of a public key/point; HTLC preimage would be public"
+                .into(),
+        );
     }
     if key_errs.is_empty() {
         checks.push(SafetyCheck::pass(
@@ -653,12 +816,126 @@ pub fn verify_btc_msc_preflight(input: &BtcMscPreflightInput) -> SafetyReceipt {
         }
     };
 
-    // 7. Strict cross-chain timelock ordering margin
+    // 6b. Cross-leg public binding (SWAP-C2): never accept a raw adaptor secret `t`.
+    // Bind T and H with public evidence only: swap_id, committed Omni hashlock,
+    // adaptor pre-signature against T, and optional cross-curve DLEQ.
+    let mut bind_errs: Vec<String> = Vec::new();
+    let expected_swap_id = compute_btc_msc_swap_id(input);
+    if input.swap_id != expected_swap_id {
+        bind_errs.push(
+            "swap_id does not match public (T, H, keys, amounts, timelocks) for this swap".into(),
+        );
+    }
+    if let Some(ref lock) = omni_lock {
+        if lock.preimage_hash != input.omni_preimage_hash {
+            bind_errs.push("Omni P2SH descriptor hashlock != omni_preimage_hash".into());
+        }
+    } else {
+        bind_errs.push("Omni P2SH lock unavailable to bind HTLC hash H".into());
+    }
+    match (input.adaptor_presig.as_ref(), input.btc_claim_sighash.as_ref(), taproot_desc.as_ref()) {
+        (Some(presig), Some(sighash), Some(desc)) => {
+            if !bip340_adaptor_preverify_agg_internal(
+                &desc.output_xonly,
+                input.adaptor_point_t,
+                sighash,
+                presig,
+            ) {
+                bind_errs.push(
+                    "adaptor pre-signature failed public verification against T and the Taproot output key"
+                        .into(),
+                );
+            }
+        }
+        (None, _, _) | (_, None, _) => {
+            bind_errs.push(
+                "missing public adaptor pre-signature or claim sighash bound to T (raw secret t is never accepted)"
+                    .into(),
+            );
+        }
+        (_, _, None) => {
+            bind_errs.push("Taproot descriptor unavailable to verify adaptor pre-signature".into());
+        }
+    }
+    match (input.adaptor_point_ed, input.cross_curve_dleq.as_ref()) {
+        (Some(t_ed), Some(proof)) => {
+            let t_secp = input.adaptor_point_t.to_compressed_bytes();
+            if !verify_cross_curve_dleq(&t_secp, &t_ed, proof, &input.swap_id) {
+                bind_errs.push(
+                    "cross-curve DLEQ proof missing, malformed, or bound to a different swap/T"
+                        .into(),
+                );
+            }
+        }
+        (Some(_), None) => {
+            bind_errs.push("adaptor_point_ed supplied without a cross-curve DLEQ proof".into());
+        }
+        (None, Some(_)) => {
+            bind_errs.push("cross-curve DLEQ proof supplied without adaptor_point_ed".into());
+        }
+        (None, None) => {}
+    }
+    if bind_errs.is_empty() {
+        checks.push(SafetyCheck::pass(
+            "cross_leg_secret_binding",
+            "public swap_id, committed Omni HTLC hash H, and adaptor pre-signature bind T to this swap; raw secret t is never required",
+        ));
+    } else {
+        checks.push(SafetyCheck::fail(
+            "cross_leg_secret_binding",
+            format!("CRITICAL: {}", bind_errs.join("; ")),
+        ));
+    }
+
+    // 6c. T/H correspondence (SWAP-C2). Public proofs bind the published pair to this
+    // swap; they do not prove sha256(t) == H. DLEQ is secp256k1<->Ed25519 only and is
+    // never a substitute for that hash binding.
+    match input.checker_role {
+        BtcMscCheckerRole::Counterparty => {
+            checks.push(SafetyCheck::fail(
+                "cross_leg_th_correspondence",
+                "UNSAFE: counterparty (Omni maker / BTC claimant) cannot establish sha256(t)==H for adaptor point T; locking MSC can lose funds if T and H do not share t. DLEQ is not a substitute. Fail closed.",
+            ));
+        }
+        BtcMscCheckerRole::SecretHolder => match local_secret {
+            Some(secret) => {
+                let scalar_ok = Scalar::from_be_bytes_exact(secret)
+                    .filter(|s| !s.is_zero())
+                    .map(|s| mul_g_ct(s) == input.adaptor_point_t)
+                    .unwrap_or(false);
+                let hash_ok = sha256(secret) == input.omni_preimage_hash;
+                if scalar_ok && hash_ok {
+                    checks.push(SafetyCheck::pass(
+                        "cross_leg_th_correspondence",
+                        "secret holder locally verified T == t*G and H == sha256(t); secret zeroized after check",
+                    ));
+                } else {
+                    checks.push(SafetyCheck::fail(
+                        "cross_leg_th_correspondence",
+                        format!(
+                            "UNSAFE: secret holder local T/H check failed (T==t*G: {scalar_ok}, H==sha256(t): {hash_ok})"
+                        ),
+                    ));
+                }
+            }
+            None => {
+                checks.push(SafetyCheck::fail(
+                    "cross_leg_th_correspondence",
+                    "UNSAFE: secret holder must verify T/H locally via verify_btc_msc_preflight_with_local_secret; public proofs alone cannot prove sha256(t)==H",
+                ));
+            }
+        },
+    }
+
+    // 7. Strict cross-chain timelock ordering margin (SWAP-H2: subtract elapsed BTC funding confs)
     let margin_blocks = if is_mainnet {
         PREFLIGHT_MAINNET_TIMELOCK_MARGIN_BLOCKS
     } else {
         PREFLIGHT_TESTNET_TIMELOCK_MARGIN_BLOCKS
     };
+    let btc_csv_remaining = input
+        .btc_csv_blocks
+        .saturating_sub(input.btc_funding_confirmations);
     if input.omni_refund_locktime <= input.current_btc_height {
         checks.push(SafetyCheck::fail(
             "timelock_ordering_safety_margin",
@@ -671,27 +948,39 @@ pub fn verify_btc_msc_preflight(input: &BtcMscPreflightInput) -> SafetyReceipt {
         let omni_remaining = input.omni_refund_locktime - input.current_btc_height;
         let ok = match input.funding_order {
             BtcMscFundingOrder::BtcLocksFirst => {
-                input.btc_csv_blocks >= omni_remaining.saturating_add(margin_blocks)
+                btc_csv_remaining >= omni_remaining.saturating_add(margin_blocks)
                     && omni_remaining >= min_csv
             }
             BtcMscFundingOrder::OmniLocksFirst => {
-                omni_remaining >= input.btc_csv_blocks.saturating_add(margin_blocks)
+                omni_remaining >= btc_csv_remaining.saturating_add(margin_blocks)
+                    && btc_csv_remaining >= min_csv
             }
         };
         if ok {
             checks.push(SafetyCheck::pass(
                 "timelock_ordering_safety_margin",
                 format!(
-                    "{:?}: btc_csv={} blocks, omni_remaining={} blocks (safety margin >= {} blocks)",
-                    input.funding_order, input.btc_csv_blocks, omni_remaining, margin_blocks
+                    "{:?}: btc_csv_remaining={} blocks (csv={} - confs={}), omni_remaining={} blocks (safety margin >= {} blocks)",
+                    input.funding_order,
+                    btc_csv_remaining,
+                    input.btc_csv_blocks,
+                    input.btc_funding_confirmations,
+                    omni_remaining,
+                    margin_blocks
                 ),
             ));
         } else {
             checks.push(SafetyCheck::fail(
                 "timelock_ordering_safety_margin",
                 format!(
-                    "unsafe timelock ordering for {:?}: btc_csv={} blocks vs omni_remaining={} blocks (need >= {} blocks separation)",
-                    input.funding_order, input.btc_csv_blocks, omni_remaining, margin_blocks
+                    "unsafe timelock ordering for {:?}: btc_csv_remaining={} blocks (csv={} - confs={}) vs omni_remaining={} blocks (need >= {} blocks separation and >= {} min remaining)",
+                    input.funding_order,
+                    btc_csv_remaining,
+                    input.btc_csv_blocks,
+                    input.btc_funding_confirmations,
+                    omni_remaining,
+                    margin_blocks,
+                    min_csv
                 ),
             ));
         }
@@ -944,9 +1233,14 @@ pub struct BtcUsdtArbPreflightInput {
     pub csv_btc_blocks: u32,
     pub evm_depositor: [u8; 20],
     pub evm_recipient: [u8; 20],
-    pub btc_locker_internal_xonly: [u8; 32],
+    /// Compressed secp256k1 pubkey of the BTC locker (Bob) for BIP-327 2-of-2 MuSig2 KeyAgg.
+    pub btc_locker_pubkey: [u8; 33],
+    /// Compressed secp256k1 pubkey of the EVM depositor (Alice) for BIP-327 2-of-2 MuSig2 KeyAgg.
+    pub evm_depositor_btc_pubkey: [u8; 33],
     pub btc_locker_refund_xonly: [u8; 32],
     pub btc_refund_dest_address: String,
+    /// Optional presented BTC P2TR address; when set, MUST match the BIP-327 MuSig2 derived descriptor.
+    pub expected_btc_p2tr_address: Option<String>,
     pub adaptor_point_t: AffinePoint,
     pub evm_refund_point_r: AffinePoint,
     pub now_unix: u64,
@@ -1192,11 +1486,8 @@ pub fn verify_btc_usdt_arb_preflight(input: &BtcUsdtArbPreflightInput) -> Safety
         ));
     }
 
-    // 4. Keys, secp256k1 commitments & symmetric rogue-key guard
+    // 4. Keys, secp256k1 commitments & BIP-327 MuSig2 KeyAgg anti-rogue-key guard (SWAP-C1)
     let mut crypto_errs: Vec<String> = Vec::new();
-    if AffinePoint::lift_x(&input.btc_locker_internal_xonly).is_none() {
-        crypto_errs.push("btc_locker_internal_xonly off-curve".into());
-    }
     if AffinePoint::lift_x(&input.btc_locker_refund_xonly).is_none() {
         crypto_errs.push("btc_locker_refund_xonly off-curve".into());
     }
@@ -1214,18 +1505,35 @@ pub fn verify_btc_usdt_arb_preflight(input: &BtcUsdtArbPreflightInput) -> Safety
         }
     }
     let t_xonly = input.adaptor_point_t.x_only_bytes();
-    let agg_x_opt = if input.btc_locker_internal_xonly == t_xonly {
-        None
-    } else {
-        agg_internal_xonly(&input.btc_locker_internal_xonly, input.adaptor_point_t)
-    };
-    let agg_x_ok = match agg_x_opt {
-        Some(ax) if ax != input.btc_locker_internal_xonly && ax != t_xonly => Some(ax),
-        _ => {
-            crypto_errs.push(
-                "Taproot aggregate internal key collapsed or doubled (P_locker == T, P_agg == P_locker, P_agg == T, or infinity)"
-                    .into(),
-            );
+    let agg_x_ok = match musig2_key_agg(input.btc_locker_pubkey, input.evm_depositor_btc_pubkey) {
+        Ok(key_agg) => {
+            let bob_x: [u8; 32] = key_agg.bob_pubkey[1..33].try_into().unwrap();
+            let alice_x: [u8; 32] = key_agg.alice_pubkey[1..33].try_into().unwrap();
+            if t_xonly == bob_x
+                || t_xonly == alice_x
+                || t_xonly == key_agg.agg_internal_xonly
+            {
+                crypto_errs.push(
+                    "adaptor_point_t collides with bob_pubkey, alice_pubkey, or MuSig2 agg_internal_xonly"
+                        .into(),
+                );
+                None
+            } else if input.btc_locker_refund_xonly == bob_x
+                || input.btc_locker_refund_xonly == alice_x
+                || input.btc_locker_refund_xonly == t_xonly
+                || input.btc_locker_refund_xonly == key_agg.agg_internal_xonly
+            {
+                crypto_errs.push(
+                    "btc_locker_refund_xonly must differ from alice_x, bob_x, adaptor T, and MuSig2 aggregate"
+                        .into(),
+                );
+                None
+            } else {
+                Some(key_agg.agg_internal_xonly)
+            }
+        }
+        Err(e) => {
+            crypto_errs.push(format!("BIP-327 MuSig2 KeyAgg failed: {e}"));
             None
         }
     };
@@ -1233,7 +1541,7 @@ pub fn verify_btc_usdt_arb_preflight(input: &BtcUsdtArbPreflightInput) -> Safety
         checks.push(SafetyCheck::pass(
             "commitments_and_rogue_key_guard",
             format!(
-                "distinct claim/refund secp256k1 commitments verified; aggregate P2TR key {}.. non-degenerate",
+                "distinct claim/refund secp256k1 commitments verified; BIP-327 MuSig2 P2TR internal key {}.. non-degenerate",
                 hex::encode(&agg_x_ok.unwrap()[..8])
             ),
         ));
@@ -1491,6 +1799,36 @@ pub fn verify_btc_usdt_arb_preflight(input: &BtcUsdtArbPreflightInput) -> Safety
         )
         .map_err(|e| e.to_string())?;
         btc_addr = desc.address.clone();
+        if let Some(ref exp) = input.expected_btc_p2tr_address {
+            if exp.trim() != desc.address {
+                if let Some(bip327_x) = bip327_a_second_one_agg_xonly(
+                    input.btc_locker_pubkey,
+                    input.evm_depositor_btc_pubkey,
+                ) {
+                    if bip327_x != ax {
+                        if let Ok(bip327_desc) = TaprootLockDescriptor::derive(
+                            input.btc_network,
+                            bip327_x,
+                            input.btc_locker_refund_xonly,
+                            input.csv_btc_blocks,
+                        ) {
+                            if exp.trim() == bip327_desc.address {
+                                return Err(format!(
+                                    "presented BTC P2TR '{}' uses BIP-327 a_second=1 KeyAgg encoding, incompatible with this swap engine's MuSig2 wire format '{}'",
+                                    exp.trim(),
+                                    desc.address
+                                ));
+                            }
+                        }
+                    }
+                }
+                return Err(format!(
+                    "presented BTC P2TR address '{}' != MuSig2 derived '{}'",
+                    exp.trim(),
+                    desc.address
+                ));
+            }
+        }
         let dest = Address::parse(input.btc_refund_dest_address.trim())
             .map_err(|e| format!("invalid BTC refund dest: {e}"))?;
         let expected_wire = taproot_to_wire_network(input.btc_network);
@@ -1519,7 +1857,7 @@ pub fn verify_btc_usdt_arb_preflight(input: &BtcUsdtArbPreflightInput) -> Safety
                 negated_t: false,
             },
             maker_refund_sk: None,
-            agg_internal_claim: true,
+            agg_internal_claim: false,
         };
         let tx = leg.refund_tx_template().map_err(|e| e.to_string())?;
         let sh = leg.refund_sighash().map_err(|e| e.to_string())?;

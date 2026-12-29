@@ -18,13 +18,17 @@ use mastercoin_swap::adapter::evm_rpc::{abi_selector, EvmSwapStage};
 use mastercoin_swap::monero_leg::keccak256;
 use mastercoin_swap::omni_p2sh_spend::EXODUS_ADDRESS;
 use mastercoin_swap::safety_receipt::{
-    fetch_live_evm_escrow_state, verify_btc_msc_preflight, verify_btc_usdt_arb_preflight,
-    verify_shielded_vault_preflight, BtcMscFundingOrder, BtcMscPreflightInput,
-    BtcUsdtArbPreflightInput, ObservedEvmEscrowState, ShieldedVaultPreflightInput,
-    CANONICAL_ARBITRUM_ONE_USDT,
+    compute_btc_msc_swap_id, fetch_live_evm_escrow_state, verify_btc_msc_preflight,
+    verify_btc_msc_preflight_with_local_secret, verify_btc_usdt_arb_preflight,
+    verify_shielded_vault_preflight, BtcMscCheckerRole, BtcMscFundingOrder,
+    BtcMscPreflightInput, BtcUsdtArbPreflightInput,
+    ObservedEvmEscrowState, ShieldedVaultPreflightInput, CANONICAL_ARBITRUM_ONE_USDT,
 };
-use mastercoin_swap::secp340::{mul_g_ct, point_add, AffinePoint, Scalar};
-use mastercoin_swap::taproot_leg::TaprootNetwork;
+use mastercoin_swap::secp340::{
+    agg_internal_xonly, bip340_adaptor_presign_agg_internal, mul_g_ct, point_add, AffinePoint,
+    Scalar,
+};
+use mastercoin_swap::taproot_leg::{TaprootLockDescriptor, TaprootNetwork};
 use mastercoin_tx::crypto::SecretKey;
 use mastercoin_wire::address::{Address, AddressKind, Network as WireNetwork};
 use mastercoin_wire::hash::{hash160, sha256};
@@ -39,6 +43,30 @@ fn test_tx_sk(seed: &[u8]) -> SecretKey {
         m = sha256(&m);
     }
     panic!("valid SecretKey");
+}
+
+fn seal_btc_msc_public_proofs(input: &mut BtcMscPreflightInput, maker_internal_sk: Scalar) {
+    let sighash = sha256(b"pf-btc-msc-claim-sighash");
+    let agg = agg_internal_xonly(&input.btc_maker_internal_xonly, input.adaptor_point_t)
+        .expect("agg internal");
+    let desc = TaprootLockDescriptor::derive(
+        input.btc_network,
+        agg,
+        input.btc_maker_refund_xonly,
+        input.btc_csv_blocks,
+    )
+    .expect("taproot desc");
+    let presig = bip340_adaptor_presign_agg_internal(
+        maker_internal_sk,
+        input.adaptor_point_t,
+        Some(&desc.merkle_root),
+        &sighash,
+        &sha256(b"pf-btc-msc-presig-nonce"),
+    )
+    .expect("adaptor presig");
+    input.adaptor_presig = Some(presig);
+    input.btc_claim_sighash = Some(sighash);
+    input.swap_id = compute_btc_msc_swap_id(input);
 }
 
 fn valid_btc_msc_input() -> BtcMscPreflightInput {
@@ -64,17 +92,25 @@ fn valid_btc_msc_input() -> BtcMscPreflightInput {
     }
     .encode();
 
-    BtcMscPreflightInput {
+    let adaptor_secret = adaptor_sk.to_be_bytes();
+    let mut input = BtcMscPreflightInput {
         btc_network: TaprootNetwork::Mainnet,
         omni_network: WireNetwork::Mainnet,
         funding_order: BtcMscFundingOrder::OmniLocksFirst,
+        checker_role: BtcMscCheckerRole::SecretHolder,
         current_btc_height: 890_000,
+        btc_funding_confirmations: 0,
         btc_amount_sats: 200_000,
         btc_fee_sats: 1_500,
         btc_csv_blocks: 72,
         btc_maker_internal_xonly: mul_g_ct(maker_btc_internal_sk).x_only_bytes(),
         btc_maker_refund_xonly: mul_g_ct(maker_btc_refund_sk).x_only_bytes(),
         adaptor_point_t: mul_g_ct(adaptor_sk),
+        swap_id: [0u8; 32],
+        adaptor_presig: None,
+        btc_claim_sighash: None,
+        adaptor_point_ed: None,
+        cross_curve_dleq: None,
         btc_refund_dest_address: btc_refund_addr,
         expected_btc_p2tr_address: None,
         omni_property_id: 1, // MSC
@@ -83,12 +119,14 @@ fn valid_btc_msc_input() -> BtcMscPreflightInput {
         omni_fee_sats: 1_500,
         omni_taker_pubkey: omni_taker_sk.compressed_pubkey(),
         omni_maker_pubkey: omni_maker_sk.compressed_pubkey(),
-        omni_preimage_hash: sha256(b"pf-htlc-preimage"),
+        omni_preimage_hash: sha256(&adaptor_secret),
         omni_refund_locktime: 890_000 + 96, // 96 blocks > 72 + 12 safety margin
         omni_claim_dest_address: omni_claim_addr,
         omni_refund_dest_address: omni_refund_addr,
         expected_omni_p2sh_address: None,
-    }
+    };
+    seal_btc_msc_public_proofs(&mut input, maker_btc_internal_sk);
+    input
 }
 
 fn valid_btc_usdt_arb_input(code_hash: [u8; 32]) -> BtcUsdtArbPreflightInput {
@@ -97,6 +135,7 @@ fn valid_btc_usdt_arb_input(code_hash: [u8; 32]) -> BtcUsdtArbPreflightInput {
     // 72 blocks (12h) + 26h Arbitrum force-inclusion margin = 38h
     let t1_unix = t0_unix + 72 * 600 + 93_600;
     let bob_internal_sk = Scalar::from_be_bytes_mod_n(&sha256(b"pf-arb-bob-internal"));
+    let alice_btc_sk = Scalar::from_be_bytes_mod_n(&sha256(b"pf-arb-alice-btc"));
     let bob_refund_sk = Scalar::from_be_bytes_mod_n(&sha256(b"pf-arb-bob-refund"));
     let t_pt = mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"pf-arb-secret-t")));
     let r_pt = mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"pf-arb-secret-r")));
@@ -119,9 +158,11 @@ fn valid_btc_usdt_arb_input(code_hash: [u8; 32]) -> BtcUsdtArbPreflightInput {
         csv_btc_blocks: 72,
         evm_depositor: [0x11; 20],
         evm_recipient: [0x22; 20],
-        btc_locker_internal_xonly: mul_g_ct(bob_internal_sk).x_only_bytes(),
+        btc_locker_pubkey: mul_g_ct(bob_internal_sk).to_compressed_bytes(),
+        evm_depositor_btc_pubkey: mul_g_ct(alice_btc_sk).to_compressed_bytes(),
         btc_locker_refund_xonly: mul_g_ct(bob_refund_sk).x_only_bytes(),
         btc_refund_dest_address: btc_refund_addr,
+        expected_btc_p2tr_address: None,
         adaptor_point_t: t_pt,
         evm_refund_point_r: r_pt,
         now_unix,
@@ -180,7 +221,10 @@ fn valid_shielded_vault_input() -> ShieldedVaultPreflightInput {
 fn test_btc_msc_preflight_happy_and_adversarial_matrix() {
     // 1. Happy path
     let good = valid_btc_msc_input();
-    let receipt = verify_btc_msc_preflight(&good);
+    let mut secret = mastercoin_swap::secp340::Scalar::from_be_bytes_mod_n(&sha256(b"pf-adaptor-t"))
+        .to_be_bytes();
+    let receipt = verify_btc_msc_preflight_with_local_secret(&good, &mut secret);
+    assert_eq!(secret, [0u8; 32], "local secret must be zeroized");
     assert!(
         receipt.verdict_safe_to_sign,
         "valid BTC<->MSC swap must pass:\n{}",
@@ -192,7 +236,10 @@ fn test_btc_msc_preflight_happy_and_adversarial_matrix() {
     // 2. Cross-network mixing (Mainnet BTC + Testnet Omni) -> REFUSE
     let mut mixed = good.clone();
     mixed.omni_network = WireNetwork::Testnet;
-    let r = verify_btc_msc_preflight(&mixed);
+    mixed.swap_id = mastercoin_swap::safety_receipt::compute_btc_msc_swap_id(&mixed);
+    let mut mixed_secret =
+        mastercoin_swap::secp340::Scalar::from_be_bytes_mod_n(&sha256(b"pf-adaptor-t")).to_be_bytes();
+    let r = verify_btc_msc_preflight_with_local_secret(&mixed, &mut mixed_secret);
     assert!(!r.verdict_safe_to_sign);
     assert!(r.failed_checks().iter().any(|c| c.id == "network_parity"));
 
@@ -351,7 +398,8 @@ fn test_btc_usdt_arbitrum_preflight_happy_and_adversarial_matrix() {
 
     // 10. P1: Single-party key-doubling (P_locker.x == T.x) -> REFUSE
     let mut doubled = good.clone();
-    doubled.adaptor_point_t = AffinePoint::lift_x(&good.btc_locker_internal_xonly).unwrap();
+    let bob_x: [u8; 32] = good.btc_locker_pubkey[1..33].try_into().unwrap();
+    doubled.adaptor_point_t = AffinePoint::lift_x(&bob_x).unwrap();
     let r = verify_btc_usdt_arb_preflight(&doubled);
     assert!(!r.verdict_safe_to_sign);
     assert!(r.failed_checks().iter().any(|c| c.id == "commitments_and_rogue_key_guard"));
@@ -498,7 +546,8 @@ fn test_mastercoin_preflight_cli_live_rpc_and_exit_codes() {
         }
     });
 
-    let bob_internal_x = mul_g_ct(Scalar::from_u64(0x1111)).x_only_bytes();
+    let bob_internal_pk = mul_g_ct(Scalar::from_u64(0x1111)).to_compressed_bytes();
+    let alice_btc_pk = mul_g_ct(Scalar::from_u64(0x1112)).to_compressed_bytes();
     let bob_refund_x = mul_g_ct(Scalar::from_u64(0x2222)).x_only_bytes();
     let btc_refund_addr = Address {
         network: WireNetwork::Mainnet,
@@ -548,8 +597,10 @@ fn test_mastercoin_preflight_cli_live_rpc_and_exit_codes() {
             &format!("0x{}", hex::encode(&depositor)),
             "--recipient",
             &format!("0x{}", hex::encode(&recipient)),
-            "--btc-internal-xonly",
-            &hex::encode(&bob_internal_x),
+            "--btc-locker-pubkey",
+            &hex::encode(&bob_internal_pk),
+            "--evm-depositor-btc-pubkey",
+            &hex::encode(&alice_btc_pk),
             "--btc-refund-xonly",
             &hex::encode(&bob_refund_x),
             "--btc-refund-dest",
@@ -606,8 +657,10 @@ fn test_mastercoin_preflight_cli_live_rpc_and_exit_codes() {
             &format!("0x{}", hex::encode(&depositor)),
             "--recipient",
             &format!("0x{}", hex::encode(&recipient)),
-            "--btc-internal-xonly",
-            &hex::encode(&bob_internal_x),
+            "--btc-locker-pubkey",
+            &hex::encode(&bob_internal_pk),
+            "--evm-depositor-btc-pubkey",
+            &hex::encode(&alice_btc_pk),
             "--btc-refund-xonly",
             &hex::encode(&bob_refund_x),
             "--btc-refund-dest",
@@ -663,8 +716,10 @@ fn test_mastercoin_preflight_cli_live_rpc_and_exit_codes() {
             &format!("0x{}", hex::encode(&depositor)),
             "--recipient",
             &format!("0x{}", hex::encode(&recipient)),
-            "--btc-internal-xonly",
-            &hex::encode(&bob_internal_x),
+            "--btc-locker-pubkey",
+            &hex::encode(&bob_internal_pk),
+            "--evm-depositor-btc-pubkey",
+            &hex::encode(&alice_btc_pk),
             "--btc-refund-xonly",
             &hex::encode(&bob_refund_x),
             "--btc-refund-dest",
@@ -720,8 +775,10 @@ fn test_mastercoin_preflight_cli_live_rpc_and_exit_codes() {
             &format!("0x{}", hex::encode(&depositor)),
             "--recipient",
             &format!("0x{}", hex::encode(&recipient)),
-            "--btc-internal-xonly",
-            &hex::encode(&bob_internal_x),
+            "--btc-locker-pubkey",
+            &hex::encode(&bob_internal_pk),
+            "--evm-depositor-btc-pubkey",
+            &hex::encode(&alice_btc_pk),
             "--btc-refund-xonly",
             &hex::encode(&bob_refund_x),
             "--btc-refund-dest",
@@ -747,9 +804,26 @@ fn test_mastercoin_preflight_cli_live_rpc_and_exit_codes() {
 
     // 3. CLI `btc-msc` happy path (EXIT 0) and Exodus trap (EXIT 2)
     let msc = valid_btc_msc_input();
+    let secret_path = std::env::temp_dir().join(format!(
+        "msc-preflight-t-{}.hex",
+        std::process::id()
+    ));
+    let adaptor_t = mastercoin_swap::secp340::Scalar::from_be_bytes_mod_n(&sha256(b"pf-adaptor-t"))
+        .to_be_bytes();
+    std::fs::write(&secret_path, hex::encode(&adaptor_t)).expect("write secret");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod 0600");
+    }
     let msc_ok = Command::new(bin)
         .args([
             "btc-msc",
+            "--role",
+            "secret-holder",
+            "--adaptor-secret-file",
+            secret_path.to_str().unwrap(),
             "--current-btc-height",
             &msc.current_btc_height.to_string(),
             "--btc-sats",
@@ -764,6 +838,85 @@ fn test_mastercoin_preflight_cli_live_rpc_and_exit_codes() {
             &hex::encode(&msc.btc_maker_refund_xonly),
             "--adaptor-point",
             &hex::encode(&msc.adaptor_point_t.to_compressed_bytes()),
+            "--swap-id",
+            &hex::encode(&msc.swap_id),
+            "--adaptor-presig-r",
+            &hex::encode(&msc.adaptor_presig.as_ref().unwrap().r_compressed),
+            "--adaptor-presig-s",
+            &hex::encode(&msc.adaptor_presig.as_ref().unwrap().s_hat),
+            "--adaptor-negated-t",
+            if msc.adaptor_presig.as_ref().unwrap().negated_t {
+                "1"
+            } else {
+                "0"
+            },
+            "--btc-claim-sighash",
+            &hex::encode(&msc.btc_claim_sighash.unwrap()),
+            "--btc-funding-confirmations",
+            "0",
+            "--btc-refund-dest",
+            &msc.btc_refund_dest_address,
+            "--omni-amount",
+            &msc.omni_property_amount.to_string(),
+            "--omni-carrier-sats",
+            &msc.omni_funding_btc_sats.to_string(),
+            "--omni-fee-sats",
+            &msc.omni_fee_sats.to_string(),
+            "--omni-taker-pubkey",
+            &hex::encode(&msc.omni_taker_pubkey),
+            "--omni-maker-pubkey",
+            &hex::encode(&msc.omni_maker_pubkey),
+            "--omni-preimage-hash",
+            &hex::encode(&msc.omni_preimage_hash),
+            "--omni-refund-locktime",
+            &msc.omni_refund_locktime.to_string(),
+            "--omni-claim-dest",
+            &msc.omni_claim_dest_address,
+            "--omni-refund-dest",
+            &msc.omni_refund_dest_address,
+        ])
+        .output()
+        .expect("run mastercoin-preflight btc-msc");
+    assert_eq!(
+        msc_ok.status.code(),
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&msc_ok.stdout),
+        String::from_utf8_lossy(&msc_ok.stderr)
+    );
+    assert!(String::from_utf8_lossy(&msc_ok.stdout).contains("VERDICT: SAFE TO SIGN"));
+
+    // 3b. CLI refuses raw adaptor secrets, missing confirmations, mismatched swap_id
+    let secret_rejected = Command::new(bin)
+        .args([
+            "btc-msc",
+            "--adaptor-htlc-witness",
+            &"11".repeat(32),
+        ])
+        .output()
+        .expect("raw secret flag");
+    assert_eq!(secret_rejected.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&secret_rejected.stderr).contains("raw adaptor secret"));
+
+    let missing_confs = Command::new(bin)
+        .args([
+            "btc-msc",
+            "--role",
+            "secret-holder",
+            "--current-btc-height",
+            &msc.current_btc_height.to_string(),
+            "--btc-sats",
+            &msc.btc_amount_sats.to_string(),
+            "--btc-csv-blocks",
+            &msc.btc_csv_blocks.to_string(),
+            "--btc-maker-internal-xonly",
+            &hex::encode(&msc.btc_maker_internal_xonly),
+            "--btc-maker-refund-xonly",
+            &hex::encode(&msc.btc_maker_refund_xonly),
+            "--adaptor-point",
+            &hex::encode(&msc.adaptor_point_t.to_compressed_bytes()),
+            "--swap-id",
+            &hex::encode(&msc.swap_id),
             "--btc-refund-dest",
             &msc.btc_refund_dest_address,
             "--omni-amount",
@@ -782,9 +935,71 @@ fn test_mastercoin_preflight_cli_live_rpc_and_exit_codes() {
             &msc.omni_refund_dest_address,
         ])
         .output()
-        .expect("run mastercoin-preflight btc-msc");
-    assert_eq!(msc_ok.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&msc_ok.stdout).contains("VERDICT: SAFE TO SIGN"));
+        .expect("missing confirmations");
+    assert_eq!(missing_confs.status.code(), Some(1));
+
+    let mut bad_id = msc.clone();
+    bad_id.swap_id = sha256(b"cli-wrong-swap-id");
+    let mismatch = Command::new(bin)
+        .args([
+            "btc-msc",
+            "--role",
+            "counterparty",
+            "--current-btc-height",
+            &bad_id.current_btc_height.to_string(),
+            "--btc-sats",
+            &bad_id.btc_amount_sats.to_string(),
+            "--btc-fee-sats",
+            &bad_id.btc_fee_sats.to_string(),
+            "--btc-csv-blocks",
+            &bad_id.btc_csv_blocks.to_string(),
+            "--btc-maker-internal-xonly",
+            &hex::encode(&bad_id.btc_maker_internal_xonly),
+            "--btc-maker-refund-xonly",
+            &hex::encode(&bad_id.btc_maker_refund_xonly),
+            "--adaptor-point",
+            &hex::encode(&bad_id.adaptor_point_t.to_compressed_bytes()),
+            "--swap-id",
+            &hex::encode(&bad_id.swap_id),
+            "--adaptor-presig-r",
+            &hex::encode(&bad_id.adaptor_presig.as_ref().unwrap().r_compressed),
+            "--adaptor-presig-s",
+            &hex::encode(&bad_id.adaptor_presig.as_ref().unwrap().s_hat),
+            "--adaptor-negated-t",
+            if bad_id.adaptor_presig.as_ref().unwrap().negated_t {
+                "1"
+            } else {
+                "0"
+            },
+            "--btc-claim-sighash",
+            &hex::encode(&bad_id.btc_claim_sighash.unwrap()),
+            "--btc-funding-confirmations",
+            "0",
+            "--btc-refund-dest",
+            &bad_id.btc_refund_dest_address,
+            "--omni-amount",
+            &bad_id.omni_property_amount.to_string(),
+            "--omni-carrier-sats",
+            &bad_id.omni_funding_btc_sats.to_string(),
+            "--omni-fee-sats",
+            &bad_id.omni_fee_sats.to_string(),
+            "--omni-taker-pubkey",
+            &hex::encode(&bad_id.omni_taker_pubkey),
+            "--omni-maker-pubkey",
+            &hex::encode(&bad_id.omni_maker_pubkey),
+            "--omni-preimage-hash",
+            &hex::encode(&bad_id.omni_preimage_hash),
+            "--omni-refund-locktime",
+            &bad_id.omni_refund_locktime.to_string(),
+            "--omni-claim-dest",
+            &bad_id.omni_claim_dest_address,
+            "--omni-refund-dest",
+            &bad_id.omni_refund_dest_address,
+        ])
+        .output()
+        .expect("mismatched swap_id");
+    assert_eq!(mismatch.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&mismatch.stdout).contains("REFUSE"));
 
     // 4. CLI `shielded-vault` happy path (EXIT 0)
     let v = valid_shielded_vault_input();

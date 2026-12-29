@@ -13,14 +13,16 @@ use mastercoin_swap::adapter::evm::commitment_from_secp_point;
 use mastercoin_swap::adapter::evm_rpc::{
     compute_evm_swap_id, parse_eth_address, EvmSwapStage, EvmSwapTuple,
 };
+use mastercoin_swap::dleq::CrossCurveDLEQProof;
 use mastercoin_swap::safety_receipt::{
-    fetch_live_evm_escrow_state_for_swap, verify_btc_msc_preflight, verify_btc_usdt_arb_preflight,
-    verify_shielded_vault_preflight, BtcMscFundingOrder, BtcMscPreflightInput,
-    BtcUsdtArbPreflightInput, ObservedEvmEscrowState, SafetyReceipt, ShieldedVaultPreflightInput,
-    CANONICAL_ARBITRUM_ONE_USDC, CANONICAL_ARBITRUM_ONE_USDT, CANONICAL_BASE_USDC,
-    CANONICAL_BASE_USDT, CANONICAL_ETHEREUM_USDC, CANONICAL_ETHEREUM_USDT,
+    fetch_live_evm_escrow_state_for_swap, verify_btc_msc_preflight,
+    verify_btc_msc_preflight_with_local_secret, verify_btc_usdt_arb_preflight,
+    verify_shielded_vault_preflight, BtcMscCheckerRole, BtcMscFundingOrder,
+    BtcMscPreflightInput, BtcUsdtArbPreflightInput, ObservedEvmEscrowState, SafetyReceipt,
+    ShieldedVaultPreflightInput, CANONICAL_ARBITRUM_ONE_USDC, CANONICAL_ARBITRUM_ONE_USDT,
+    CANONICAL_BASE_USDC, CANONICAL_BASE_USDT, CANONICAL_ETHEREUM_USDC, CANONICAL_ETHEREUM_USDT,
 };
-use mastercoin_swap::secp340::AffinePoint;
+use mastercoin_swap::secp340::{AffinePoint, Bip340AdaptorPreSig};
 use mastercoin_swap::taproot_leg::TaprootNetwork;
 use mastercoin_wire::address::Network as WireNetwork;
 use mastercoin_wire::hex;
@@ -30,11 +32,20 @@ fn usage() -> &'static str {
 USAGE:\n\
   mastercoin-preflight btc-msc [FLAGS] [--json]\n\
       Verify BTC Taproot <-> Omni/MSC P2SH HTLC keys, rogue-key guard, absolute CLTV,\n\
-      no-Exodus/no-mainnet-witness destinations, timelocks, and both unilateral refunds.\n\n\
+      no-Exodus/no-mainnet-witness destinations, timelocks, and both unilateral refunds.\n\
+      Public binding: --swap-id, --adaptor-presig-r/--adaptor-presig-s,\n\
+      --btc-claim-sighash, committed --omni-preimage-hash. Requires --role\n\
+      secret-holder|counterparty and explicit --btc-funding-confirmations.\n\
+      Counterparty always REFUSE: it cannot prove sha256(t)==H. Secret holder\n\
+      may pass t only via --adaptor-secret-file (mode 0600) or --adaptor-secret-fd.\n\
+      Never argv. DLEQ is not a T/H substitute.\n\n\
   mastercoin-preflight btc-usdt-arb [FLAGS] [--evm-rpc <url>] [--json]\n\
       Verify BTC Taproot <-> Arbitrum One USDT (or EVM ERC-20/ETH) network parity,\n\
       canonical asset, exact ERC-20 approve cap, 26h Arbitrum force-inclusion margin,\n\
-      Stage.Pending early-abort closure, pinned immutable bytecode hash, and BTC refund.\n\n\
+      Stage.Pending early-abort closure, pinned immutable bytecode hash, and BTC refund.\n\
+      Requires --btc-locker-pubkey and --evm-depositor-btc-pubkey (33-byte compressed).\n\
+      Refund x-only key must differ from Alice, Bob, and T. Presented P2TR addresses\n\
+      that use BIP-327 a_second=1 KeyAgg are refused as incompatible encodings.\n\n\
   mastercoin-preflight shielded-vault [FLAGS] [--json]\n\
       Verify #306 P2WSH shielded BTC vault via wallet_verify_vault (zero operator-only\n\
       path), pre-broadcast ExitPackage, and unilateral CLTV ExitTx with CPFP anchor.\n\n\
@@ -144,13 +155,146 @@ fn emit_receipt(receipt: &SafetyReceipt, json: bool) -> ExitCode {
     }
 }
 
+fn read_secret_holder_t(args: &[String], role: BtcMscCheckerRole) -> Result<Option<[u8; 32]>, String> {
+    let file = flag_value(args, "--adaptor-secret-file");
+    let fd = flag_value(args, "--adaptor-secret-fd");
+    if file.is_none() && fd.is_none() {
+        return Ok(None);
+    }
+    if role != BtcMscCheckerRole::SecretHolder {
+        return Err(
+            "adaptor secret may be supplied only by --role secret-holder (the party that generated t)"
+                .into(),
+        );
+    }
+    if file.is_some() && fd.is_some() {
+        return Err("pass only one of --adaptor-secret-file or --adaptor-secret-fd".into());
+    }
+    let raw = if let Some(path) = file {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = std::fs::metadata(&path).map_err(|e| format!("stat --adaptor-secret-file: {e}"))?;
+            let mode = meta.permissions().mode() & 0o777;
+            if mode != 0o600 {
+                return Err(format!(
+                    "--adaptor-secret-file must be mode 0600, got {mode:04o}"
+                ));
+            }
+        }
+        std::fs::read(&path).map_err(|e| format!("read --adaptor-secret-file: {e}"))?
+    } else {
+        let n: i32 = fd
+            .unwrap()
+            .parse()
+            .map_err(|_| "invalid --adaptor-secret-fd")?;
+        if n < 0 {
+            return Err("invalid --adaptor-secret-fd".into());
+        }
+        std::fs::read(format!("/dev/fd/{n}")).map_err(|e| format!("read --adaptor-secret-fd: {e}"))?
+    };
+    parse_secret_bytes(&raw)
+}
+
+fn parse_secret_bytes(raw: &[u8]) -> Result<Option<[u8; 32]>, String> {
+    let trimmed = std::str::from_utf8(raw).ok().map(str::trim);
+    let bytes = if raw.len() == 32 {
+        raw.to_vec()
+    } else if let Some(hex_str) = trimmed {
+        hex::decode(hex_str.strip_prefix("0x").unwrap_or(hex_str))
+            .map_err(|e| format!("invalid adaptor secret hex: {e}"))?
+    } else {
+        return Err("adaptor secret must be 32 raw bytes or 64 hex chars".into());
+    };
+    if bytes.len() != 32 {
+        return Err("adaptor secret must be 32 bytes".into());
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes);
+    Ok(Some(out))
+}
+
+fn reject_raw_secret_flags(args: &[String]) -> Result<(), String> {
+    for forbidden in [
+        "--adaptor-htlc-witness",
+        "--adaptor-secret",
+        "--htlc-preimage",
+        "--raw-secret",
+    ] {
+        if has_flag(args, forbidden) || flag_value(args, forbidden).is_some() {
+            return Err(format!(
+                "{forbidden} is not accepted: preflight never takes a raw adaptor secret"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_dleq_proof(path_or_hex: &str) -> Result<CrossCurveDLEQProof, String> {
+    let raw = if std::path::Path::new(path_or_hex).is_file() {
+        std::fs::read(path_or_hex).map_err(|e| format!("read --dleq-proof: {e}"))?
+    } else {
+        hex::decode(path_or_hex.strip_prefix("0x").unwrap_or(path_or_hex))
+            .map_err(|e| format!("invalid --dleq-proof hex: {e}"))?
+    };
+    // Wire: rounds_u32_be || 128 * (r_secp_33 || r_ed_32 || response_32)
+    if raw.len() < 4 {
+        return Err("truncated --dleq-proof".into());
+    }
+    let rounds = u32::from_be_bytes(raw[0..4].try_into().unwrap());
+    if rounds != 128 {
+        return Err("DLEQ rounds must be 128".into());
+    }
+    let need = 4 + 128 * (33 + 32 + 32);
+    if raw.len() != need {
+        return Err(format!("--dleq-proof must be {need} bytes, got {}", raw.len()));
+    }
+    let mut r_secp = Vec::with_capacity(128);
+    let mut r_ed = Vec::with_capacity(128);
+    let mut responses = Vec::with_capacity(128);
+    let mut off = 4;
+    for _ in 0..128 {
+        let mut rs = [0u8; 33];
+        rs.copy_from_slice(&raw[off..off + 33]);
+        off += 33;
+        let mut re = [0u8; 32];
+        re.copy_from_slice(&raw[off..off + 32]);
+        off += 32;
+        let mut resp = [0u8; 32];
+        resp.copy_from_slice(&raw[off..off + 32]);
+        off += 32;
+        r_secp.push(rs);
+        r_ed.push(re);
+        responses.push(mastercoin_swap::dleq::U256::from_be_bytes(&resp));
+    }
+    Ok(CrossCurveDLEQProof {
+        rounds,
+        r_secp,
+        r_ed,
+        responses,
+    })
+}
+
 fn run_btc_msc(args: &[String]) -> Result<SafetyReceipt, String> {
+    reject_raw_secret_flags(args)?;
     let btc_network = parse_btc_network(
         &flag_value(args, "--btc-network").unwrap_or_else(|| "mainnet".to_string()),
     )?;
     let omni_network = parse_wire_network(
         &flag_value(args, "--omni-network").unwrap_or_else(|| "mainnet".to_string()),
     )?;
+    let checker_role = match req_flag(args, "--role")?
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "secret-holder" | "btc-maker" | "omni-taker" => BtcMscCheckerRole::SecretHolder,
+        "counterparty" | "omni-maker" | "btc-claimant" => BtcMscCheckerRole::Counterparty,
+        other => {
+            return Err(format!(
+                "invalid --role '{other}' (expected secret-holder|counterparty)"
+            ))
+        }
+    };
     let funding_order = match flag_value(args, "--funding-order")
         .unwrap_or_else(|| "omni-first".to_string())
         .to_ascii_lowercase()
@@ -208,18 +352,73 @@ fn run_btc_msc(args: &[String]) -> Result<SafetyReceipt, String> {
     let omni_claim_dest_address = req_flag(args, "--omni-claim-dest")?;
     let omni_refund_dest_address = req_flag(args, "--omni-refund-dest")?;
     let expected_omni_p2sh_address = flag_value(args, "--expected-omni-p2sh");
+    let btc_funding_confirmations: u32 = req_flag(args, "--btc-funding-confirmations")?
+        .parse()
+        .map_err(|_| "invalid --btc-funding-confirmations")?;
+    let adaptor_presig = match (
+        flag_value(args, "--adaptor-presig-r"),
+        flag_value(args, "--adaptor-presig-s"),
+    ) {
+        (Some(r), Some(s)) => {
+            let r_compressed = parse_hex_fixed::<33>(&r, "--adaptor-presig-r")?;
+            let s_hat = parse_hex_fixed::<32>(&s, "--adaptor-presig-s")?;
+            let negated_t = match flag_value(args, "--adaptor-negated-t")
+                .unwrap_or_else(|| "0".to_string())
+                .as_str()
+            {
+                "0" | "false" => false,
+                "1" | "true" => true,
+                other => {
+                    return Err(format!(
+                        "invalid --adaptor-negated-t '{other}' (expected 0|1)"
+                    ))
+                }
+            };
+            Some(Bip340AdaptorPreSig {
+                r_compressed,
+                s_hat,
+                negated_t,
+            })
+        }
+        (None, None) => None,
+        _ => {
+            return Err(
+                "adaptor pre-signature requires both --adaptor-presig-r and --adaptor-presig-s"
+                    .into(),
+            )
+        }
+    };
+    let btc_claim_sighash = match flag_value(args, "--btc-claim-sighash") {
+        Some(h) => Some(parse_hex_fixed::<32>(&h, "--btc-claim-sighash")?),
+        None => None,
+    };
+    let adaptor_point_ed = match flag_value(args, "--adaptor-point-ed") {
+        Some(h) => Some(parse_hex_fixed::<32>(&h, "--adaptor-point-ed")?),
+        None => None,
+    };
+    let cross_curve_dleq = match flag_value(args, "--dleq-proof") {
+        Some(p) => Some(parse_dleq_proof(&p)?),
+        None => None,
+    };
 
-    Ok(verify_btc_msc_preflight(&BtcMscPreflightInput {
+    let mut input = BtcMscPreflightInput {
         btc_network,
         omni_network,
         funding_order,
+        checker_role,
         current_btc_height,
+        btc_funding_confirmations,
         btc_amount_sats,
         btc_fee_sats,
         btc_csv_blocks,
         btc_maker_internal_xonly,
         btc_maker_refund_xonly,
         adaptor_point_t,
+        swap_id: [0u8; 32],
+        adaptor_presig,
+        btc_claim_sighash,
+        adaptor_point_ed,
+        cross_curve_dleq,
         btc_refund_dest_address,
         expected_btc_p2tr_address,
         omni_property_id,
@@ -233,10 +432,20 @@ fn run_btc_msc(args: &[String]) -> Result<SafetyReceipt, String> {
         omni_claim_dest_address,
         omni_refund_dest_address,
         expected_omni_p2sh_address,
-    }))
+    };
+    input.swap_id = parse_hex_fixed::<32>(&req_flag(args, "--swap-id")?, "--swap-id")?;
+
+    match read_secret_holder_t(args, checker_role)? {
+        Some(mut secret) => {
+            let receipt = verify_btc_msc_preflight_with_local_secret(&input, &mut secret);
+            Ok(receipt)
+        }
+        None => Ok(verify_btc_msc_preflight(&input)),
+    }
 }
 
 fn run_btc_usdt_arb(args: &[String]) -> Result<SafetyReceipt, String> {
+    reject_raw_secret_flags(args)?;
     let btc_network = parse_btc_network(
         &flag_value(args, "--btc-network").unwrap_or_else(|| "mainnet".to_string()),
     )?;
@@ -272,11 +481,16 @@ fn run_btc_usdt_arb(args: &[String]) -> Result<SafetyReceipt, String> {
         parse_eth_address(&req_flag(args, "--depositor")?).map_err(|e| e.to_string())?;
     let evm_recipient =
         parse_eth_address(&req_flag(args, "--recipient")?).map_err(|e| e.to_string())?;
-    let btc_locker_internal_xonly =
-        parse_hex_fixed::<32>(&req_flag(args, "--btc-internal-xonly")?, "--btc-internal-xonly")?;
+    let btc_locker_pubkey =
+        parse_hex_fixed::<33>(&req_flag(args, "--btc-locker-pubkey")?, "--btc-locker-pubkey")?;
+    let evm_depositor_btc_pubkey = parse_hex_fixed::<33>(
+        &req_flag(args, "--evm-depositor-btc-pubkey")?,
+        "--evm-depositor-btc-pubkey",
+    )?;
     let btc_locker_refund_xonly =
         parse_hex_fixed::<32>(&req_flag(args, "--btc-refund-xonly")?, "--btc-refund-xonly")?;
     let btc_refund_dest_address = req_flag(args, "--btc-refund-dest")?;
+    let expected_btc_p2tr_address = flag_value(args, "--expected-btc-p2tr");
     let adaptor_point_t = parse_compressed_point(&req_flag(args, "--adaptor-point")?, "--adaptor-point")?;
     let evm_refund_point_r =
         parse_compressed_point(&req_flag(args, "--evm-refund-point")?, "--evm-refund-point")?;
@@ -374,9 +588,11 @@ fn run_btc_usdt_arb(args: &[String]) -> Result<SafetyReceipt, String> {
         csv_btc_blocks,
         evm_depositor,
         evm_recipient,
-        btc_locker_internal_xonly,
+        btc_locker_pubkey,
+        evm_depositor_btc_pubkey,
         btc_locker_refund_xonly,
         btc_refund_dest_address,
+        expected_btc_p2tr_address,
         adaptor_point_t,
         evm_refund_point_r,
         now_unix,
