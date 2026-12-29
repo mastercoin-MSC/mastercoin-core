@@ -795,7 +795,7 @@ pub fn evm_depositor_mark_ready(
             evm_refund_point_r,
             0,
         )
-        .or_else(|_| evm_adapter.verify_refund_ready(&bundle.evm_params, evm_handle))?;
+        ?;
     evm_adapter
         .signal_xmr_locked_ready(&verified, &bundle.evm_params, evm_handle)?
         .ok_or_else(|| SwapError::InvalidState("EVM setReady returned no tx hash".into()))
