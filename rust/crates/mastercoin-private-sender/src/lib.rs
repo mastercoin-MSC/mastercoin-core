@@ -522,6 +522,7 @@ pub fn carrier_commit(wire: &[u8], key: &SecretKey) -> SResult<(Vec<u8>, Vec<u8>
     Ok((p2tr_script_pubkey(&output_key), leaf, control))
 }
 
+#[derive(Clone)]
 pub struct Prepared {
     pub pt: PrivateTransfer,
     spent: Vec<usize>,
