@@ -827,9 +827,10 @@ fn select_route<'a>(
         if slippage_bps(quote)? > req.limits.max_slippage_bps {
             continue;
         }
+        let _ = quote_net_received(quote)?;
         best = Some(match best {
             None => quote,
-            Some(cur) => better_consolidation_quote(cur, quote),
+            Some(cur) => better_consolidation_quote(cur, quote)?,
         });
     }
     Ok(best)
@@ -863,32 +864,51 @@ fn quote_matches_holding(
     true
 }
 
+/// Net target units after the derived fee. `None` means the fee consumes the output.
+fn quote_net_received(quote: &ConsolidationQuote) -> Result<Option<u128>, RouterError> {
+    let fee = quote_target_fee(&quote.quote)?;
+    if fee >= quote.quote.output_amount {
+        return Ok(None);
+    }
+    Ok(Some(
+        quote
+            .quote
+            .output_amount
+            .checked_sub(fee)
+            .ok_or(RouterError::Overflow)?,
+    ))
+}
+
 fn better_consolidation_quote<'a>(
     a: &'a ConsolidationQuote,
     b: &'a ConsolidationQuote,
-) -> &'a ConsolidationQuote {
-    match a.quote.output_amount.cmp(&b.quote.output_amount) {
+) -> Result<&'a ConsolidationQuote, RouterError> {
+    let a_net = quote_net_received(a)?.unwrap_or(0);
+    let b_net = quote_net_received(b)?.unwrap_or(0);
+    Ok(match a_net.cmp(&b_net) {
         core::cmp::Ordering::Greater => a,
         core::cmp::Ordering::Less => b,
-        core::cmp::Ordering::Equal => match quote_target_fee(&a.quote)
-            .unwrap_or(u128::MAX)
-            .cmp(&quote_target_fee(&b.quote).unwrap_or(u128::MAX))
-        {
-            core::cmp::Ordering::Less => a,
-            core::cmp::Ordering::Greater => b,
-            core::cmp::Ordering::Equal => match a.quote.input_amount.cmp(&b.quote.input_amount) {
+        core::cmp::Ordering::Equal => {
+            let a_fee = quote_target_fee(&a.quote)?;
+            let b_fee = quote_target_fee(&b.quote)?;
+            match a_fee.cmp(&b_fee) {
                 core::cmp::Ordering::Less => a,
                 core::cmp::Ordering::Greater => b,
-                core::cmp::Ordering::Equal => {
-                    if a.quote.quote_id <= b.quote.quote_id {
-                        a
-                    } else {
-                        b
+                core::cmp::Ordering::Equal => match a.quote.input_amount.cmp(&b.quote.input_amount)
+                {
+                    core::cmp::Ordering::Less => a,
+                    core::cmp::Ordering::Greater => b,
+                    core::cmp::Ordering::Equal => {
+                        if a.quote.quote_id <= b.quote.quote_id {
+                            a
+                        } else {
+                            b
+                        }
                     }
-                }
-            },
-        },
-    }
+                },
+            }
+        }
+    })
 }
 
 fn slippage_bps(quote: &ConsolidationQuote) -> Result<u32, RouterError> {

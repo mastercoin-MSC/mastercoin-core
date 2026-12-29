@@ -887,3 +887,58 @@ fn resume_rejects_done_without_evidence() {
     }];
     assert!(PlanExecution::resume(&planned, forged, &[], 1_010).is_err());
 }
+
+fn quote_with_fee(output: u128, fee_bps: u32, max_fee_bps: u32, nonce: u8) -> ConsolidationQuote {
+    let mut quote = quote_to_susd(Rail::BitcoinL1, "BTC", 250_000, output, nonce, "w-btc");
+    quote.request.max_fee_bps = max_fee_bps;
+    quote.request.output_amount = output;
+    quote.request.request_id = quote.request.compute_request_id();
+    quote.quote.request_id = quote.request.request_id;
+    quote.quote.output_amount = output;
+    quote.quote.fee_bps = fee_bps;
+    quote.quote.solver_bond_amount = required_bond(output).unwrap();
+    quote.quote.quote_id = quote.quote.compute_quote_id();
+    quote.reference_output = output;
+    quote
+}
+
+#[test]
+fn quote_selection_ranks_net_not_gross() {
+    let holdings = vec![holding("w-btc", Rail::BitcoinL1, "BTC", 250_000, None)];
+    let better_net = quote_with_fee(90_000, 10, 75, 31);
+    let higher_gross = quote_with_fee(90_100, 75, 75, 32);
+    assert_eq!(
+        mastercoin_rail_router::quote_target_fee(&better_net.quote).unwrap(),
+        90
+    );
+    assert_eq!(
+        mastercoin_rail_router::quote_target_fee(&higher_gross.quote).unwrap(),
+        676
+    );
+    let planned = plan_susd(&holdings, &[better_net.clone(), higher_gross]).unwrap();
+    match &planned.legs[0].action {
+        LegAction::Convert {
+            quote_id,
+            expected_received,
+            ..
+        } => {
+            assert_eq!(*quote_id, better_net.quote.quote_id);
+            assert_eq!(*expected_received, 89_910);
+        }
+        other => panic!("expected convert, got {other:?}"),
+    }
+}
+
+#[test]
+fn high_fee_gross_quote_cannot_mask_viable_quote() {
+    let holdings = vec![holding("w-btc", Rail::BitcoinL1, "BTC", 250_000, None)];
+    let viable = quote_with_fee(90_000, 10, 75, 41);
+    let consuming = quote_with_fee(90_100, 10_000, 10_000, 42);
+    let planned = plan_susd(&holdings, &[viable.clone(), consuming]).unwrap();
+    match &planned.legs[0].action {
+        LegAction::Convert { quote_id, .. } => {
+            assert_eq!(*quote_id, viable.quote.quote_id);
+        }
+        other => panic!("viable quote was masked: {other:?}"),
+    }
+}
