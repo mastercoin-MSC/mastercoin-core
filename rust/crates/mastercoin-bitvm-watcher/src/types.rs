@@ -122,11 +122,13 @@ pub enum ClaimState {
     DisproofReadyAwaitingHumanConfirm {
         reason: String,
         disproof_hash: [u8; 32],
+        window_closed: bool,
     },
     /// Claim is fraudulent for a reason that is not a false Groth16 chunk
     /// (missing/replayed burn, root mismatch, and similar). Not broadcastable.
     ClaimFraudNoChunkDisproof {
         reason: String,
+        window_closed: bool,
     },
     DisputeBroadcast {
         disproof_txid: [u8; 32],

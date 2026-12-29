@@ -1210,6 +1210,119 @@ fn owner_rollback_frees_burn_when_no_consuming_claim_survives() {
 }
 
 #[test]
+fn expired_no_chunk_disproof_must_consume_standing_burn() {
+    let mut engine = engine();
+    let instance = BridgeInstanceId([0xA1; 32]);
+    let burn = [0xC3; 32];
+    engine
+        .record_l1_peg_out(PegOutRecord {
+            burn_txid: burn,
+            instance_id: instance,
+            property_id: 100,
+            amount_sats: CLEMENTINE_DEFAULT_TRANCHE_SATS,
+            btc_destination: DEST.into(),
+            l1_height: 100,
+            confirmations: 5,
+        })
+        .unwrap();
+    let bundle = honest_bundle(instance, burn);
+    let claim = claim_payload(instance, burn, bundle.compute_assert_root());
+    let first = ClaimId([0x91; 32]);
+    let v1 = drive_verify(&mut engine, first, &claim, &bundle);
+    assert!(matches!(v1, ClaimVerdict::Fraudulent { .. }));
+    assert!(matches!(
+        engine.claim(first).unwrap().state,
+        ClaimState::ClaimFraudNoChunkDisproof { .. }
+    ));
+
+    let after_window = 1_700_000_000 + CLEMENTINE_CHALLENGE_WINDOW_SECS + 1;
+    engine.expire_closed_windows(after_window);
+    assert!(matches!(
+        engine.claim(first).unwrap().state,
+        ClaimState::ClaimFraudNoChunkDisproof {
+            window_closed: true,
+            ..
+        }
+    ));
+    assert_eq!(
+        engine.consumed_burn(&burn),
+        Some(first),
+        "window-closed no-chunk fraud must consume the standing burn"
+    );
+
+    engine
+        .record_l1_peg_out(PegOutRecord {
+            burn_txid: burn,
+            instance_id: instance,
+            property_id: 100,
+            amount_sats: CLEMENTINE_DEFAULT_TRANCHE_SATS,
+            btc_destination: DEST.into(),
+            l1_height: 100,
+            confirmations: 6,
+        })
+        .unwrap();
+    let second = drive_verify(&mut engine, ClaimId([0x92; 32]), &claim, &bundle);
+    assert!(
+        matches!(second, ClaimVerdict::Fraudulent { .. }),
+        "second claim clean-verified a burn whose no-chunk withdrawal stood: {second:?}"
+    );
+}
+
+#[test]
+fn no_chunk_disproof_window_close_unblocks_graceful_exit() {
+    let mut engine = engine();
+    let instance = BridgeInstanceId([0xA1; 32]);
+    let burn = [0x99; 32];
+    let bundle = honest_bundle(instance, burn);
+    let claim = claim_payload(instance, burn, bundle.compute_assert_root());
+    let id = ClaimId([0x93; 32]);
+    let v = drive_verify(&mut engine, id, &claim, &bundle);
+    assert!(matches!(v, ClaimVerdict::Fraudulent { .. }));
+    engine.announce_graceful_exit(1_700_000_300).unwrap();
+    let after_window = 1_700_000_000 + CLEMENTINE_CHALLENGE_WINDOW_SECS + 1;
+    let after_notice =
+        1_700_000_300 + GRACEFUL_EXIT_MIN_WINDOWS * CLEMENTINE_CHALLENGE_WINDOW_SECS;
+    let released = engine
+        .complete_graceful_exit(after_window.max(after_notice))
+        .expect("window-closed no-chunk fraud must not lock the watcher bond");
+    assert_eq!(released, 50_000_000);
+}
+
+#[test]
+fn expired_unbroadcast_disproof_must_consume_standing_burn() {
+    let mut engine = engine();
+    let instance = BridgeInstanceId([0xA1; 32]);
+    let burn = [0xC3; 32];
+    record_burn(&mut engine, burn);
+    let mut bad = honest_bundle(instance, burn);
+    bad.chunks[1].output_state = [0xEE; 32];
+    let claim = claim_payload(instance, burn, bad.compute_assert_root());
+    let id = ClaimId([0x94; 32]);
+    let v = drive_verify(&mut engine, id, &claim, &bad);
+    assert!(matches!(v, ClaimVerdict::Fraudulent { .. }));
+    assert!(matches!(
+        engine.claim(id).unwrap().state,
+        ClaimState::DisproofReadyAwaitingHumanConfirm { .. }
+    ));
+
+    let after_window = 1_700_000_000 + CLEMENTINE_CHALLENGE_WINDOW_SECS + 1;
+    engine.expire_closed_windows(after_window);
+    assert_eq!(
+        engine.consumed_burn(&burn),
+        Some(id),
+        "unbroadcast disproof whose window closed must consume the standing burn"
+    );
+
+    let honest = honest_bundle(instance, burn);
+    let honest_claim = claim_payload(instance, burn, honest.compute_assert_root());
+    let second = drive_verify(&mut engine, ClaimId([0x95; 32]), &honest_claim, &honest);
+    assert!(
+        matches!(second, ClaimVerdict::Fraudulent { .. }),
+        "second claim clean-verified a burn whose unbroadcast challenge window closed: {second:?}"
+    );
+}
+
+#[test]
 fn conflicting_l1_height_and_confirmations_must_be_rejected() {
     let mut engine = engine();
     let instance = BridgeInstanceId([0xA1; 32]);

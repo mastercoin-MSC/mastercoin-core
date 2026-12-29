@@ -182,6 +182,28 @@ fn watcher_for(keys: RoleKeys, graph: VaultGraph, scan_from: u64) -> DisputeSlic
 
 #[test]
 #[ignore = "requires a local regtest node"]
+fn mempool_assert_is_not_treated_as_confirmed_observation() {
+    require_node();
+    ensure_wallet_and_funds();
+    let keys = RoleKeys::from_seeds(Network::Regtest).unwrap();
+    let secret = LamportSecret::from_seed(&[0x44; 32]);
+    let (graph, height) = prepare(&keys, &secret);
+    let open = open_claim(&secret, &AddClaim::honest(5, 6)).unwrap();
+    let assert_tx = build_assert_tx(&keys, &graph, &open).unwrap();
+    send(&hex::encode(&assert_tx.serialize()));
+    let watcher = watcher_for(keys_clone(&keys), graph, height);
+    let observed = watcher
+        .observe_assertion()
+        .expect("unconfirmed mempool Assert must not error");
+    assert!(
+        observed.is_none(),
+        "mempool-only Assert must not count as an on-chain observation"
+    );
+    mine(1);
+}
+
+#[test]
+#[ignore = "requires a local regtest node"]
 fn watcher_observes_false_assert_and_broadcasts_disprove() {
     require_node();
     ensure_wallet_and_funds();

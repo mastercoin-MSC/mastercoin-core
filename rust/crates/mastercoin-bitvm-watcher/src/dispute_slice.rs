@@ -129,8 +129,13 @@ impl DisputeSliceWatcher {
         Ok(())
     }
 
-    fn txout_unspent(&self, out: &OutPoint) -> Result<bool, WatcherError> {
-        let params = format!("[\"{}\",{},true]", out.display_txid(), out.vout);
+    fn txout_unspent(&self, out: &OutPoint, include_mempool: bool) -> Result<bool, WatcherError> {
+        let params = format!(
+            "[\"{}\",{},{}]",
+            out.display_txid(),
+            out.vout,
+            if include_mempool { "true" } else { "false" }
+        );
         let result = self.rpc.call("gettxout", &params)?;
         Ok(result.trim() != "null")
     }
@@ -193,7 +198,9 @@ impl DisputeSliceWatcher {
     /// Observe a confirmed on-chain Assert of this vault, if one exists.
     pub fn observe_assertion(&self) -> Result<Option<ObservedAssertion>, WatcherError> {
         self.require_matching_chain()?;
-        if self.txout_unspent(&self.graph.vault)? {
+        // Confirmed UTXO set only. A mempool Assert must not look like a
+        // confirmed spend, and must not error the observation poll.
+        if self.txout_unspent(&self.graph.vault, false)? {
             return Ok(None);
         }
         let Some((spend, height)) = self.find_confirmed_spend(&self.graph.vault)? else {
@@ -234,7 +241,7 @@ impl DisputeSliceWatcher {
         if assertion.honest_add {
             return Ok(ChallengeOutcome::HonestClaim { assertion });
         }
-        if !self.txout_unspent(&assertion.assert_out)? {
+        if !self.txout_unspent(&assertion.assert_out, true)? {
             return Ok(ChallengeOutcome::AlreadySpent { assertion });
         }
         let disprove = prepare_disprove_tx(&self.keys, &self.graph, &assertion)?;

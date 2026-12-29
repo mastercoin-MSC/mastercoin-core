@@ -15,7 +15,9 @@
 //! is missing or mismatched, is `Fraudulent` with no chunk disproof. This
 //! adapter cannot broadcast a Clementine challenge that defeats that claim.
 //! The watcher records `ClaimFraudNoChunkDisproof` and does not treat window
-//! expiry as a successful challenge.
+//! expiry as a successful challenge. After the window closes, that standing
+//! withdrawal still consumes the asserted burn so a later claim cannot
+//! clean-verify it.
 
 use crate::addr::{
     destination_script, network_byte, network_from_byte, reject_forbidden_destination,

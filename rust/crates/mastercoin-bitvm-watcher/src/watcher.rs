@@ -168,6 +168,14 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
             ClaimState::VerifiedClean { .. }
                 | ClaimState::WindowExpiredUnchallenged
                 | ClaimState::DisputeResolved { won: false, .. }
+                | ClaimState::ClaimFraudNoChunkDisproof {
+                    window_closed: true,
+                    ..
+                }
+                | ClaimState::DisproofReadyAwaitingHumanConfirm {
+                    window_closed: true,
+                    ..
+                }
         )
     }
 
@@ -417,7 +425,9 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
     }
 
     /// Expire claims whose challenge window has closed without a dispute in flight (H-4).
-    /// Broadcast disputes and prepared disproofs stay resolvable after the window.
+    /// Broadcast disputes stay resolvable after the window. A no-chunk fraud or an
+    /// unbroadcast disproof keeps its state label, but window closure means the
+    /// operator withdrawal stands: consume the burn and unblock graceful exit.
     pub fn expire_closed_windows(&mut self, now_ts: u64) {
         let expired: Vec<ClaimId> = self
             .claims
@@ -433,6 +443,45 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
                 let height = c.parsed.confirmed_height;
                 c.state = ClaimState::WindowExpiredUnchallenged;
                 c.disproof = None;
+                self.consume_burn(burn, id, height);
+            }
+            self.ledger
+                .append(now_ts, LedgerEvent::ClaimWindowExpired { claim_id: id });
+        }
+
+        let standing_fraud: Vec<ClaimId> = self
+            .claims
+            .iter()
+            .filter(|(_, c)| {
+                now_ts >= c.window_close_ts
+                    && matches!(
+                        c.state,
+                        ClaimState::ClaimFraudNoChunkDisproof {
+                            window_closed: false,
+                            ..
+                        } | ClaimState::DisproofReadyAwaitingHumanConfirm {
+                            window_closed: false,
+                            ..
+                        }
+                    )
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in standing_fraud {
+            self.scheduler.remove_claim(id);
+            self.exit_mgr.mark_tail_claim_resolved(id);
+            if let Some(c) = self.claims.get_mut(&id) {
+                let burn = c.parsed.asserted_burn_txid;
+                let height = c.parsed.confirmed_height;
+                match &mut c.state {
+                    ClaimState::ClaimFraudNoChunkDisproof { window_closed, .. } => {
+                        *window_closed = true;
+                    }
+                    ClaimState::DisproofReadyAwaitingHumanConfirm { window_closed, .. } => {
+                        *window_closed = true;
+                    }
+                    _ => {}
+                }
                 self.consume_burn(burn, id, height);
             }
             self.ledger
@@ -705,6 +754,7 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
                     let c = self.claims.get_mut(&claim_id).unwrap();
                     c.state = ClaimState::ClaimFraudNoChunkDisproof {
                         reason: reason.clone(),
+                        window_closed: false,
                     };
                     c.disproof = None;
                     return Ok((verdict, BudgetAlert::WithinBudget));
@@ -740,6 +790,7 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
                 c.state = ClaimState::DisproofReadyAwaitingHumanConfirm {
                     reason: reason.clone(),
                     disproof_hash: disproof.disproof_hash,
+                    window_closed: false,
                 };
                 c.disproof = Some(disproof);
                 Ok((verdict, alert))
@@ -878,6 +929,10 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
         if !won {
             // Dispute lost: the operator withdrawal stands, so the burn is spent.
             self.consume_burn(burn, claim_id, height);
+        } else {
+            // A won dispute means the withdrawal did not stand. Release only if
+            // this claim owns the marker and no other consuming claim survives.
+            self.release_or_transfer_consumed_burn(burn, claim_id);
         }
         Ok(())
     }
@@ -1120,6 +1175,14 @@ fn claim_is_closed(state: &ClaimState) -> bool {
         ClaimState::VerifiedClean { .. }
             | ClaimState::DisputeResolved { .. }
             | ClaimState::WindowExpiredUnchallenged
+            | ClaimState::ClaimFraudNoChunkDisproof {
+                window_closed: true,
+                ..
+            }
+            | ClaimState::DisproofReadyAwaitingHumanConfirm {
+                window_closed: true,
+                ..
+            }
     )
 }
 
