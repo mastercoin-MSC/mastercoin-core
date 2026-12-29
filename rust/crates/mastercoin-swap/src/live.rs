@@ -17,7 +17,9 @@ use mastercoin_wire::tx::{OutPoint, Transaction};
 
 use crate::btc_rpc::BitcoinRpcClient;
 use crate::dleq::{extract_cross_curve_scalar, map_secp_adaptor_secret_to_ed_scalar};
-use crate::journal::{zeroize_slice, SwapJournal, SwapJournalRecord, SwapPhase, SwapRole};
+use crate::journal::{
+    zeroize_slice, ConfirmedSpendProof, SwapJournal, SwapJournalRecord, SwapPhase, SwapRole,
+};
 use crate::monero_leg::{
     combine_monero_spend_keys, combine_monero_spend_keys_from_shares_be,
     encode_monero_standard_address, monero_public_from_secret_le, MoneroNetwork,
@@ -64,6 +66,89 @@ pub const DEFAULT_BTC_SWEEP_MIN_CONFS: u64 = 6;
 /// value raised to at least [`DEFAULT_BTC_SWEEP_MIN_CONFS`].
 pub fn effective_btc_sweep_min_confs(configured: u64) -> u64 {
     configured.max(DEFAULT_BTC_SWEEP_MIN_CONFS)
+}
+
+/// Observe `txid` and return a [`ConfirmedSpendProof`] only when confirmations
+/// meet `floor`. `Ok(None)` means the spend is visible but still below the floor.
+pub fn observe_confirmed_spend(
+    btc_rpc: &BitcoinRpcClient,
+    txid: &str,
+    block_hash: Option<&str>,
+    floor: u64,
+) -> Result<Option<ConfirmedSpendProof>, SwapError> {
+    let floor = floor.max(1);
+    let confirmations = btc_rpc.get_raw_transaction_confirmations_in_block(txid, block_hash)?;
+    if confirmations < floor {
+        return Ok(None);
+    }
+    Ok(Some(ConfirmedSpendProof::from_observed(
+        txid.to_string(),
+        confirmations,
+        floor,
+    )?))
+}
+
+fn is_taproot_schnorr_sig(witness_item: &[u8]) -> bool {
+    witness_item.len() == 64 || (witness_item.len() == 65 && witness_item[64] == 0x01)
+}
+
+fn settle_refund_at_confirmation_floor(
+    rec: &mut SwapJournalRecord,
+    btc_rpc: &BitcoinRpcClient,
+    refund_txid: &str,
+    block_hash: Option<&str>,
+) -> Result<bool, SwapError> {
+    rec.btc_refund_txid = Some(refund_txid.to_string());
+    let floor = effective_btc_sweep_min_confs(rec.btc_min_confs);
+    match observe_confirmed_spend(btc_rpc, refund_txid, block_hash, floor) {
+        Ok(Some(proof)) => {
+            rec.phase = SwapPhase::BtcRefunded;
+            rec.scrub_after_confirmed_spend(&proof)?;
+            Ok(true)
+        }
+        Ok(None) | Err(_) => {
+            rec.phase = SwapPhase::BtcRefundBroadcast;
+            Ok(false)
+        }
+    }
+}
+
+fn scrub_after_observed_spend(
+    rec: &mut SwapJournalRecord,
+    btc_rpc: &BitcoinRpcClient,
+    txid: &str,
+    block_hash: Option<&str>,
+) -> Result<(), SwapError> {
+    let floor = effective_btc_sweep_min_confs(rec.btc_min_confs);
+    let observed = match observe_confirmed_spend(btc_rpc, txid, block_hash, floor) {
+        Ok(v) => v,
+        Err(_) if block_hash.is_none() => {
+            let funding_txid = rec.btc_funding_txid.as_deref().unwrap_or_default();
+            let funding_vout = rec.btc_funding_vout.unwrap_or(0);
+            let start_h = rec.btc_funding_height.unwrap_or(0);
+            match btc_rpc.find_spending_txid_with_block(funding_txid, funding_vout, start_h)? {
+                Some((found_txid, found_bhash)) => observe_confirmed_spend(
+                    btc_rpc,
+                    &found_txid,
+                    found_bhash.as_deref(),
+                    floor,
+                )?,
+                None => {
+                    return Err(SwapError::InvalidState(
+                        "confirmed spend required before scrubbing recovery secrets".to_string(),
+                    ))
+                }
+            }
+        }
+        Err(e) => return Err(e),
+    };
+    match observed {
+        Some(proof) => rec.scrub_after_confirmed_spend(&proof),
+        None => Err(SwapError::InsufficientConfirmations {
+            have: 0,
+            need: floor,
+        }),
+    }
 }
 
 /// On-chain Bitcoin P2TR funding receipt.
@@ -862,7 +947,7 @@ pub fn resume_swap_from_journal(
             let refund_art = leg.build_refund()?;
             rec.btc_refund_txid = Some(refund_art.txid_or_hex);
             rec.phase = SwapPhase::BtcRefunded;
-            rec.secrets.zeroize_all();
+            rec.scrub_after_shielded_pool_settlement();
             journal.save(&rec)?;
             return Ok(rec);
         }
@@ -896,10 +981,38 @@ pub fn resume_swap_from_journal(
             )?;
             rec.xmr_sweep_txid = Some(sweep_txid);
             rec.phase = SwapPhase::XmrSwept;
-            rec.secrets.zeroize_all();
+            rec.scrub_after_shielded_pool_settlement();
             journal.save(&rec)?;
         }
         return Ok(rec);
+    }
+
+    // Broadcast-but-unconfirmed CSV refund: re-check the confirmation floor
+    // before any terminal transition. Watchtower must keep polling this phase.
+    if rec.phase == SwapPhase::BtcRefundBroadcast {
+        if let Some(refund_txid) = rec.btc_refund_txid.clone() {
+            match observe_confirmed_spend(
+                btc_rpc,
+                &refund_txid,
+                None,
+                effective_btc_sweep_min_confs(rec.btc_min_confs),
+            ) {
+                Ok(Some(proof)) => {
+                    rec.phase = SwapPhase::BtcRefunded;
+                    rec.scrub_after_confirmed_spend(&proof)?;
+                    journal.save(&rec)?;
+                    return Ok(rec);
+                }
+                Ok(None) => {
+                    journal.save(&rec)?;
+                    return Ok(rec);
+                }
+                Err(_) => {
+                    // SWAP-H4 / eviction: lookup failed, fall through to
+                    // spending-tx discovery or refund rebroadcast.
+                }
+            }
+        }
     }
 
     // 2. L1 Omni / L1 BTC Taproot crash recovery — Taker role (MSC-HIGH-02):
@@ -912,7 +1025,7 @@ pub fn resume_swap_from_journal(
     //   `rec.xmr_refund_dest_address`, and transition to `SwapPhase::XmrRefunded`.
     if rec.role == SwapRole::Taker && rec.secrets.xmr_spend_share_le.is_none() {
         let leg = rebuild_taproot_leg_from_journal(&rec)?;
-        let (spend_txid, spend_bhash) = if let Some(ref txid) = rec.btc_refund_txid {
+        let (mut spend_txid, mut spend_bhash) = if let Some(ref txid) = rec.btc_refund_txid {
             (txid.clone(), None)
         } else if let Some(ref txid) = rec.btc_claim_txid {
             (txid.clone(), None)
@@ -949,16 +1062,31 @@ pub fn resume_swap_from_journal(
                 .get_raw_transaction_confirmations_in_block(&spend_txid, spend_bhash.as_deref())
             {
                 Ok(confs) if confs >= min_confs => break,
-                Ok(_) | Err(_) => {
-                    if Instant::now() >= deadline {
-                        return Err(SwapError::InsufficientConfirmations {
-                            have: 0,
-                            need: min_confs,
-                        });
+                Ok(_) => {}
+                Err(_) => {
+                    // SWAP-H4: `-txindex=0` lookup of a recorded txid without
+                    // `block_hash` fails once confirmed; rescan from funding height.
+                    if spend_bhash.is_none() {
+                        let funding_txid = rec.btc_funding_txid.as_deref().unwrap_or_default();
+                        let funding_vout = rec.btc_funding_vout.unwrap_or(0);
+                        let start_h = rec.btc_funding_height.unwrap_or(0);
+                        if let Ok(Some((found_txid, found_bhash))) = btc_rpc
+                            .find_spending_txid_with_block(funding_txid, funding_vout, start_h)
+                        {
+                            spend_txid = found_txid;
+                            spend_bhash = found_bhash;
+                            continue;
+                        }
                     }
-                    thread::sleep(poll_interval);
                 }
             }
+            if Instant::now() >= deadline {
+                return Err(SwapError::InsufficientConfirmations {
+                    have: 0,
+                    need: min_confs,
+                });
+            }
+            thread::sleep(poll_interval);
         }
 
         let raw_hex =
@@ -977,16 +1105,18 @@ pub fn resume_swap_from_journal(
                 SwapError::InvalidProof(format!("spending tx {spend_txid} has no inputs"))
             })?;
 
-        if spend_input.witness.len() == 1 && spend_input.witness[0].len() == 64 {
-            rec.btc_claim_txid = Some(spend_txid);
+        if spend_input.witness.len() == 1 && is_taproot_schnorr_sig(&spend_input.witness[0]) {
+            rec.btc_claim_txid = Some(spend_txid.clone());
             rec.phase = SwapPhase::BtcClaimed;
+            // Claim is confirmed at the floor; taker recovery secrets may be scrubbed.
+            scrub_after_observed_spend(&mut rec, btc_rpc, &spend_txid, spend_bhash.as_deref())?;
             journal.save(&rec)?;
             return Ok(rec);
         }
 
         if spend_input.witness.len() != 4
-            || spend_input.witness[0].len() != 64
-            || spend_input.witness[1].len() != 64
+            || !is_taproot_schnorr_sig(&spend_input.witness[0])
+            || !is_taproot_schnorr_sig(&spend_input.witness[1])
             || spend_input.witness[2] != leg.descriptor.refund_script
             || spend_input.witness[3] != leg.descriptor.control_block.as_slice()
         {
@@ -996,7 +1126,7 @@ pub fn resume_swap_from_journal(
         }
 
         let mut completed_sig = [0u8; 64];
-        completed_sig.copy_from_slice(&spend_input.witness[0]);
+        completed_sig.copy_from_slice(&spend_input.witness[0][..64]);
 
         let refund_presig = rec.refund_presig.as_ref().ok_or_else(|| {
             SwapError::InvalidState(
@@ -1045,7 +1175,7 @@ pub fn resume_swap_from_journal(
             ));
         }
 
-        rec.btc_refund_txid = Some(spend_txid);
+        rec.btc_refund_txid = Some(spend_txid.clone());
         journal.save(&rec)?;
 
         if let Some(xmr_rpc) = xmr_rpc {
@@ -1096,7 +1226,7 @@ pub fn resume_swap_from_journal(
             let sweep_txid = sweep_res?;
             rec.xmr_refund_sweep_txid = Some(sweep_txid);
             rec.phase = SwapPhase::XmrRefunded;
-            rec.secrets.zeroize_all();
+            scrub_after_observed_spend(&mut rec, btc_rpc, &spend_txid, spend_bhash.as_deref())?;
             journal.save(&rec)?;
         } else {
             zeroize_slice(&mut maker_share_be);
@@ -1144,9 +1274,16 @@ pub fn resume_swap_from_journal(
                                 })
                                 .unwrap_or(false);
                             if is_our_csv_refund {
-                                rec.btc_refund_txid = Some(spend_txid);
-                                rec.phase = SwapPhase::BtcRefunded;
-                                rec.secrets.zeroize_all();
+                                // Discovery may see a mempool (0-conf) refund:
+                                // `find_spending_txid_with_block` scans mempool
+                                // first and returns `block_hash == None`. Keep
+                                // secrets and a non-terminal phase until the floor.
+                                settle_refund_at_confirmation_floor(
+                                    &mut rec,
+                                    btc_rpc,
+                                    &spend_txid,
+                                    spend_bhash.as_deref(),
+                                )?;
                                 journal.save(&rec)?;
                                 return Ok(rec);
                             }
@@ -1196,9 +1333,7 @@ pub fn resume_swap_from_journal(
                     timeout,
                 )?
             };
-            rec.btc_refund_txid = Some(refund_res.txid);
-            rec.phase = SwapPhase::BtcRefunded;
-            rec.secrets.zeroize_all();
+            settle_refund_at_confirmation_floor(&mut rec, btc_rpc, &refund_res.txid, None)?;
             journal.save(&rec)?;
             return Ok(rec);
         }
@@ -1225,7 +1360,28 @@ pub fn resume_swap_from_journal(
             (Some(txid), bhash)
         } else {
             match &rec.btc_claim_txid {
-                Some(txid) => (Some(txid.clone()), None),
+                Some(txid) => {
+                    // SWAP-H4: recorded claim txid lookup without block_hash
+                    // fails on `-txindex=0`; fall back to a funding-height scan.
+                    if btc_rpc
+                        .get_raw_transaction_confirmations_in_block(txid, None)
+                        .is_ok()
+                    {
+                        (Some(txid.clone()), None)
+                    } else {
+                        let funding_txid = rec.btc_funding_txid.as_deref().unwrap_or_default();
+                        let funding_vout = rec.btc_funding_vout.unwrap_or(0);
+                        let start_h = rec.btc_funding_height.unwrap_or(0);
+                        match btc_rpc.find_spending_txid_with_block(
+                            funding_txid,
+                            funding_vout,
+                            start_h,
+                        )? {
+                            Some((found_txid, found_bhash)) => (Some(found_txid), found_bhash),
+                            None => (Some(txid.clone()), None),
+                        }
+                    }
+                }
                 None => {
                     let funding_txid = rec.btc_funding_txid.as_deref().unwrap_or_default();
                     let funding_vout = rec.btc_funding_vout.unwrap_or(0);
@@ -1314,7 +1470,13 @@ pub fn resume_swap_from_journal(
         )?;
         rec.xmr_sweep_txid = Some(sweep_txid);
         rec.phase = SwapPhase::XmrSwept;
-        rec.secrets.zeroize_all();
+        let claim_txid = rec.btc_claim_txid.clone().ok_or_else(|| {
+            SwapError::InvalidState(
+                "maker journal missing btc_claim_txid required to scrub after XMR sweep"
+                    .to_string(),
+            )
+        })?;
+        scrub_after_observed_spend(&mut rec, btc_rpc, &claim_txid, None)?;
         journal.save(&rec)?;
     }
     Ok(rec)

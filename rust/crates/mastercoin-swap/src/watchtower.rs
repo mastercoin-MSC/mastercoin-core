@@ -80,6 +80,27 @@ pub fn evaluate_record(
 
     match rec.phase {
         SwapPhase::Proposed => WatchtowerDecision::AwaitingFunding,
+        SwapPhase::BtcRefundBroadcast => {
+            // Refund is visible but below the confirmation floor. Keep watching
+            // so confirmation, eviction, or a winning claim can still be handled.
+            if rec.role == SwapRole::Maker && policy.auto_refund_on_expiry {
+                WatchtowerDecision::TriggerTimeoutRefund {
+                    current_height: current_btc_height,
+                    refund_maturity_height: rec
+                        .btc_funding_height
+                        .unwrap_or(0)
+                        .saturating_add(rec.csv_refund_blocks as u64),
+                }
+            } else if policy.auto_claim_sweep {
+                WatchtowerDecision::AttemptClaimSweep {
+                    phase: SwapPhase::BtcRefundBroadcast,
+                }
+            } else {
+                WatchtowerDecision::MonitorHealthy {
+                    blocks_until_maturity: None,
+                }
+            }
+        }
         SwapPhase::BtcClaimed => {
             if policy.auto_claim_sweep {
                 WatchtowerDecision::AttemptClaimSweep {
