@@ -1,6 +1,7 @@
 //! CLI helpers for dual-signed Proof-of-Reserve and 72-byte `MCPR1` L1 anchors.
 
 use std::fs;
+use std::io::Read;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mastercoin_tx::SecretKey;
@@ -141,12 +142,20 @@ fn load_wif(flag: &str, inline: Option<&str>, file: Option<&str>) -> Result<Secr
     parsed
 }
 
-fn read_secret_file(path: &str, max_bytes: usize) -> Result<String, String> {
-    let meta = fs::metadata(path).map_err(|e| format!("cannot read key file: {e}"))?;
-    if meta.len() as usize > max_bytes {
-        return Err("key file exceeds size limit".to_string());
+fn read_capped_file(path: &str, max_bytes: usize) -> Result<String, String> {
+    let file = fs::File::open(path).map_err(|e| format!("cannot read file: {e}"))?;
+    let mut buf = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("cannot read file: {e}"))?;
+    if buf.len() > max_bytes {
+        return Err("file exceeds size limit".to_string());
     }
-    fs::read_to_string(path).map_err(|e| format!("cannot read key file: {e}"))
+    String::from_utf8(buf).map_err(|_| "file is not valid UTF-8".to_string())
+}
+
+fn read_secret_file(path: &str, max_bytes: usize) -> Result<String, String> {
+    read_capped_file(path, max_bytes)
 }
 
 fn bind_wif_network(flag: &str, sk: &SecretKey, tag: &str) -> Result<(), String> {
@@ -380,12 +389,10 @@ pub fn load_attestation(fields: &PorCliFields) -> Result<ReserveAttestation, Str
         return Err("por-verify and attestation-file anchor-por reject private WIF flags".to_string());
     }
     if let Some(path) = fields.attestation_file.as_deref() {
-        let meta = fs::metadata(path).map_err(|e| format!("cannot read attestation file: {e}"))?;
-        if meta.len() as usize > MAX_ATTESTATION_FILE_BYTES {
-            return Err("attestation file exceeds size limit".to_string());
-        }
-        let body = fs::read_to_string(path).map_err(|e| format!("cannot read attestation file: {e}"))?;
-        return attestation_from_json(&body);
+        let body = read_capped_file(path, MAX_ATTESTATION_FILE_BYTES)?;
+        let att = attestation_from_json(&body)?;
+        pin_attestation_to_caller(fields, &att)?;
+        return Ok(att);
     }
     let issuer_pubkey = fields
         .issuer_pubkey
@@ -400,26 +407,123 @@ pub fn load_attestation(fields: &PorCliFields) -> Result<ReserveAttestation, Str
         .auditor_sig
         .ok_or("--attestation-file or --auditor-sig is required")?;
     let claim = claim_from_fields(fields, issuer_pubkey, auditor_pubkey)?;
-    ReserveAttestation::from_signed_parts(claim, issuer_sig, auditor_sig)
+    let att = ReserveAttestation::from_signed_parts(claim, issuer_sig, auditor_sig)?;
+    pin_attestation_to_caller(fields, &att)?;
+    Ok(att)
+}
+
+fn pin_attestation_to_caller(
+    fields: &PorCliFields,
+    att: &ReserveAttestation,
+) -> Result<(), String> {
+    let expected_issuer = fields
+        .issuer_pubkey
+        .ok_or("--issuer-pubkey is required")?;
+    let expected_auditor = fields
+        .auditor_pubkey
+        .ok_or("--auditor-pubkey is required")?;
+    let expected_network = fields
+        .network_tag
+        .as_deref()
+        .ok_or("--network-tag is required")?;
+    if att.claim.issuer_pubkey != expected_issuer {
+        return Err("attestation issuer_pubkey does not match --issuer-pubkey".to_string());
+    }
+    if att.claim.auditor_pubkey != expected_auditor {
+        return Err("attestation auditor_pubkey does not match --auditor-pubkey".to_string());
+    }
+    if att.claim.network_tag != expected_network {
+        return Err("attestation network_tag does not match --network-tag".to_string());
+    }
+    match_opt_u32("--property", fields.property_id, att.claim.property_id)?;
+    match_opt_u64("--epoch", fields.epoch, att.claim.epoch)?;
+    match_opt_u64(
+        "--l1-circulating",
+        fields.l1_circulating_atomic,
+        att.claim.l1_circulating_atomic,
+    )?;
+    match_opt_u64(
+        "--l2-shielded",
+        fields.l2_shielded_locked_atomic,
+        att.claim.l2_shielded_locked_atomic,
+    )?;
+    match_opt_u64(
+        "--offchain-reserves",
+        fields.offchain_reserves_atomic,
+        att.claim.offchain_reserves_atomic,
+    )?;
+    match_opt_hex32("--report-sha256", fields.report_sha256, att.claim.report_sha256)?;
+    match_opt_hex32(
+        "--attestation-uri-sha256",
+        fields.attestation_uri_sha256,
+        att.claim.attestation_uri_sha256,
+    )?;
+    match_opt_u64("--timestamp", fields.timestamp_unix, att.claim.timestamp_unix)?;
+    match_opt_u64("--expiry", fields.expiry_unix, att.claim.expiry_unix)?;
+    if let Some(sig) = fields.issuer_sig {
+        if sig != att.issuer_sig {
+            return Err("--issuer-sig does not match the attestation".to_string());
+        }
+    }
+    if let Some(sig) = fields.auditor_sig {
+        if sig != att.auditor_sig {
+            return Err("--auditor-sig does not match the attestation".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn match_opt_u32(flag: &str, given: Option<u32>, actual: u32) -> Result<(), String> {
+    if let Some(v) = given {
+        if v != actual {
+            return Err(format!("{flag} does not match the attestation"));
+        }
+    }
+    Ok(())
+}
+
+fn match_opt_u64(flag: &str, given: Option<u64>, actual: u64) -> Result<(), String> {
+    if let Some(v) = given {
+        if v != actual {
+            return Err(format!("{flag} does not match the attestation"));
+        }
+    }
+    Ok(())
+}
+
+fn match_opt_hex32(flag: &str, given: Option<[u8; 32]>, actual: [u8; 32]) -> Result<(), String> {
+    if let Some(v) = given {
+        if v != actual {
+            return Err(format!("{flag} does not match the attestation"));
+        }
+    }
+    Ok(())
 }
 
 /// Public verification: published signatures only, never private WIFs.
 pub fn verify_mcpr1_against_fields(fields: &PorCliFields) -> Result<String, String> {
     let att = load_attestation(fields)?;
     let now = verify_now(fields)?;
-    let raw_hex = match fields.mcpr1_hex.as_deref() {
-        Some(h) => h.to_string(),
-        None => hex::encode(&att.to_l1_anchor()?.encode()?),
+    let (raw_hex, anchor_source) = match fields.mcpr1_hex.as_deref() {
+        Some(h) => (h.to_string(), "external"),
+        None => (
+            hex::encode(&att.to_l1_anchor()?.encode()?),
+            "derived",
+        ),
     };
     let bytes = hex::decode(raw_hex.trim()).map_err(|_| "--mcpr1-hex is not valid hexadecimal")?;
     let anchor = ReserveL1Anchor::decode(&bytes)?;
     anchor.verify_matches_attestation(&att, now)?;
     Ok(format!(
-        "{{\"ok\":true,\"property_id\":{},\"epoch\":{},\"attestation_digest\":\"{}\",\"now_unix\":{}}}",
+        "{{\"ok\":true,\"property_id\":{},\"epoch\":{},\"attestation_digest\":\"{}\",\"now_unix\":{},\"issuer_pubkey\":\"{}\",\"auditor_pubkey\":\"{}\",\"network_tag\":\"{}\",\"anchor_source\":\"{}\"}}",
         anchor.property_id,
         anchor.epoch,
         hex::encode(&anchor.attestation_digest),
-        now
+        now,
+        hex::encode(&att.claim.issuer_pubkey),
+        hex::encode(&att.claim.auditor_pubkey),
+        att.claim.network_tag,
+        anchor_source
     ))
 }
 
@@ -521,6 +625,51 @@ mod tests {
         verify.mcpr1_hex = Some(hex_anchor);
         let verified = verify_mcpr1_against_fields(&verify).unwrap();
         assert!(verified.contains("\"ok\":true"));
+        assert!(verified.contains("\"anchor_source\":\"external\""));
+        assert!(verified.contains(&hex::encode(&att.claim.issuer_pubkey)));
+        assert!(verified.contains("\"network_tag\":\"regtest\""));
+    }
+
+    #[test]
+    fn por_cli_file_verify_pins_keys_network_and_extra_flags() {
+        let json = por_sign_json(&sample_fields()).unwrap();
+        let att = attestation_from_json(&json).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "mcpr1-attest-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, &json).unwrap();
+
+        let mut pinned = PorCliFields::default();
+        pinned.attestation_file = Some(path.to_string_lossy().into_owned());
+        pinned.issuer_pubkey = Some(att.claim.issuer_pubkey);
+        pinned.auditor_pubkey = Some(att.claim.auditor_pubkey);
+        pinned.network_tag = Some("regtest".into());
+        pinned.now_unix = Some(1_767_000_030);
+        let ok = verify_mcpr1_against_fields(&pinned).unwrap();
+        assert!(ok.contains("\"anchor_source\":\"derived\""));
+
+        let mut other = sample_fields();
+        other.issuer_wif = Some(wif(21));
+        other.auditor_wif = Some(wif(22));
+        let attacker = por_sign_json(&other).unwrap();
+        std::fs::write(&path, attacker).unwrap();
+        assert!(verify_mcpr1_against_fields(&pinned).is_err());
+
+        std::fs::write(&path, &json).unwrap();
+        let mut missing = pinned.clone();
+        missing.issuer_pubkey = None;
+        assert!(verify_mcpr1_against_fields(&missing).is_err());
+
+        let mut wrong_net = pinned.clone();
+        wrong_net.network_tag = Some("mainnet".into());
+        assert!(verify_mcpr1_against_fields(&wrong_net).is_err());
+
+        let mut extra = pinned.clone();
+        extra.property_id = Some(99);
+        assert!(verify_mcpr1_against_fields(&extra).is_err());
+
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

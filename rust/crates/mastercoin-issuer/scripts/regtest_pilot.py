@@ -463,6 +463,12 @@ def main() -> int:
                 "por-verify",
                 "--attestation-file",
                 str(att_path),
+                "--issuer-pubkey",
+                att["issuer_pubkey"],
+                "--auditor-pubkey",
+                att["auditor_pubkey"],
+                "--network-tag",
+                "regtest",
                 "--mcpr1-hex",
                 att["mcpr1_anchor_hex"],
                 "--now",
@@ -470,9 +476,23 @@ def main() -> int:
             ]
         )
         check(verified.get("ok") is True, f"por-verify failed: {verified}")
+        check(verified.get("anchor_source") == "external", f"expected external anchor: {verified}")
+        check(verified.get("issuer_pubkey") == att["issuer_pubkey"], f"issuer pin missing: {verified}")
 
         utxo, por_tx = issuer_cmd(
-            ["anchor-por", "--attestation-file", str(att_path), "--now", str(now)],
+            [
+                "anchor-por",
+                "--attestation-file",
+                str(att_path),
+                "--issuer-pubkey",
+                att["issuer_pubkey"],
+                "--auditor-pubkey",
+                att["auditor_pubkey"],
+                "--network-tag",
+                "regtest",
+                "--now",
+                str(now),
+            ],
             utxo,
         )
         # omni_gettransaction requires a wallet loader on ENABLE_WALLET builds,
