@@ -171,6 +171,18 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
         )
     }
 
+    /// Release a consumed-burn marker only when `claim_id` is the recorded owner.
+    fn release_consumed_burn_if_owner(&mut self, burn_txid: [u8; 32], claim_id: ClaimId) {
+        if self
+            .consumed_burns
+            .get(&burn_txid)
+            .map(|rec| rec.claim_id == claim_id)
+            .unwrap_or(false)
+        {
+            self.consumed_burns.remove(&burn_txid);
+        }
+    }
+
     fn peg_out_slice(&self) -> Vec<PegOutRecord> {
         self.peg_outs.values().cloned().collect()
     }
@@ -215,6 +227,8 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
                 || existing.property_id != record.property_id
                 || existing.amount_sats != record.amount_sats
                 || existing.btc_destination != record.btc_destination
+                || existing.l1_height != record.l1_height
+                || record.confirmations < existing.confirmations
             {
                 return Err(WatcherError::InvalidInput(
                     "conflicting peg-out record for the same burn_txid".into(),
@@ -222,9 +236,6 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
             }
             if record.confirmations > existing.confirmations {
                 existing.confirmations = record.confirmations;
-            }
-            if record.l1_height < existing.l1_height {
-                existing.l1_height = record.l1_height;
             }
             return Ok(());
         }
@@ -256,7 +267,7 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
                 self.scheduler.remove_claim(id);
                 self.exit_mgr.mark_tail_claim_resolved(id);
                 if Self::claim_consumes_burn(&claim.state) {
-                    self.consumed_burns.remove(&claim.parsed.asserted_burn_txid);
+                    self.release_consumed_burn_if_owner(claim.parsed.asserted_burn_txid, id);
                 }
                 if matches!(claim.state, ClaimState::VerifiedClean { .. }) {
                     self.verified_clean_count = self.verified_clean_count.saturating_sub(1);
@@ -267,9 +278,9 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
             }
         }
         self.peg_outs.retain(|_, p| p.l1_height <= new_tip);
-        // Keep a consumed marker when the consuming claim survives, or when
-        // the claim map is empty after a restart and the recorded height still
-        // sits at or below the new tip.
+        // Keep a consumed marker when the owning claim survives, or when
+        // the claim map has no owner (snapshot loaded by the caller) and the
+        // recorded height still sits at or below the new tip.
         self.consumed_burns.retain(|_, rec| {
             if rec.confirmed_height > new_tip {
                 return false;
@@ -308,7 +319,7 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
                     c.pinned_bundle,
                 )
             };
-            self.consumed_burns.remove(&burn);
+            self.release_consumed_burn_if_owner(burn, id);
             self.verified_clean_count = self.verified_clean_count.saturating_sub(1);
             if let Some(c) = self.claims.get_mut(&id) {
                 c.state = match pinned {
@@ -323,8 +334,9 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
                 self.scheduler
                     .track_claim(id, confirmed_ts, self.adapter.challenge_window_secs());
         }
-        // Keep consumed markers for withdrawals that still stand on surviving claims
-        // or that were restored from a snapshot after restart.
+        // `new_tip` here is a burn-height cutoff, not a claim-height cutoff.
+        // Keep a marker when its burn record survives, when the owning claim
+        // still stands, or when a caller restored the marker from a snapshot.
         self.consumed_burns.retain(|burn, rec| {
             if surviving_burns.contains(burn) {
                 return true;
@@ -802,7 +814,10 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
         Ok(())
     }
 
-    /// Write the consumed-burn set so a restart cannot replay a stood withdrawal.
+    /// Snapshot API for callers. A fresh engine starts with an empty consumed
+    /// set; the shipped drill binary does not save or load this file. A caller
+    /// that wants replay protection after its own process restart must save
+    /// after consumption and load before verifying.
     pub fn save_consumed_burns(&self, path: impl AsRef<Path>) -> Result<(), WatcherError> {
         let bytes = self.encode_consumed_burns()?;
         let path = path.as_ref();
@@ -821,6 +836,7 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
     }
 
     /// Restore consumed burns from a snapshot written by [`Self::save_consumed_burns`].
+    /// Callers must invoke this; constructing a new engine does not load anything.
     pub fn load_consumed_burns(&mut self, path: impl AsRef<Path>) -> Result<usize, WatcherError> {
         let path = path.as_ref();
         let meta = fs::metadata(path).map_err(|e| {

@@ -880,7 +880,7 @@ impl mastercoin_bitvm_watcher::NonStandardRelay for OkRelay {
 }
 
 #[test]
-fn expired_unchallenged_claim_consumes_burn_across_restart() {
+fn expired_unchallenged_claim_consumes_burn_when_caller_reloads_snapshot() {
     let mut engine = engine();
     let instance = BridgeInstanceId([0xA1; 32]);
     let burn = [0xC3; 32];
@@ -906,13 +906,17 @@ fn expired_unchallenged_claim_consumes_burn_across_restart() {
     ));
     engine.save_consumed_burns(&path).unwrap();
 
-    let mut restarted = self::engine();
-    restarted.load_consumed_burns(&path).unwrap();
-    record_burn(&mut restarted, burn);
-    let v = drive_verify(&mut restarted, ClaimId([0xA2; 32]), &claim, &bundle);
+    let mut fresh = self::engine();
+    assert!(
+        fresh.consumed_burn(&burn).is_none(),
+        "a new engine starts empty; snapshot load is the caller's job"
+    );
+    fresh.load_consumed_burns(&path).unwrap();
+    record_burn(&mut fresh, burn);
+    let v = drive_verify(&mut fresh, ClaimId([0xA2; 32]), &claim, &bundle);
     assert!(
         matches!(v, ClaimVerdict::Fraudulent { .. }),
-        "restarted watcher must reject a second claim of an expired burn, got {v:?}"
+        "caller that reloads the snapshot must reject a second claim of an expired burn, got {v:?}"
     );
     let _ = std::fs::remove_file(&path);
 }
@@ -947,7 +951,7 @@ fn lost_dispute_consumes_burn_and_won_dispute_does_not() {
     let v2 = drive_verify(&mut restarted, ClaimId([0xB2; 32]), &honest_claim, &honest);
     assert!(
         matches!(v2, ClaimVerdict::Fraudulent { .. }),
-        "lost dispute must keep the burn consumed after restart, got {v2:?}"
+        "caller that reloads the snapshot must keep a lost-dispute burn consumed, got {v2:?}"
     );
     let _ = std::fs::remove_file(&path);
 
@@ -1006,6 +1010,165 @@ fn peg_out_conflicts_and_wrong_instance_are_rejected() {
     assert!(
         matches!(v, ClaimVerdict::Fraudulent { .. }),
         "burn bound to another instance must not clean-verify, got {v:?}"
+    );
+}
+
+#[test]
+fn rollback_of_nonowner_must_not_free_consumed_burn() {
+    let mut engine = engine();
+    let instance = BridgeInstanceId([0xA1; 32]);
+    let burn = [0xC3; 32];
+    record_burn(&mut engine, burn);
+    let bundle = honest_bundle(instance, burn);
+    let claim = claim_payload(instance, burn, bundle.compute_assert_root());
+    let owner = ClaimId([0xD1; 32]);
+    let v = drive_verify(&mut engine, owner, &claim, &bundle);
+    assert!(matches!(v, ClaimVerdict::Clean { .. }));
+    assert_eq!(engine.consumed_burn(&burn), Some(owner));
+
+    let later = ClaimId([0xD2; 32]);
+    engine
+        .observe_claim(later, &claim.encode().unwrap(), 300, 1_700_010_000)
+        .unwrap();
+    let after_window = 1_700_010_000 + CLEMENTINE_CHALLENGE_WINDOW_SECS + 1;
+    engine.expire_closed_windows(after_window);
+    assert!(matches!(
+        engine.claim(later).unwrap().state,
+        ClaimState::WindowExpiredUnchallenged
+    ));
+    assert_eq!(
+        engine.consumed_burn(&burn),
+        Some(owner),
+        "expiry of a later claim must not steal the owner's marker"
+    );
+
+    engine.rollback_to_height(250);
+    assert!(engine.claim(later).is_none(), "later claim must be dropped");
+    assert!(
+        matches!(
+            engine.claim(owner).unwrap().state,
+            ClaimState::VerifiedClean { .. }
+        ),
+        "owner claim must survive the partial rollback"
+    );
+    assert_eq!(
+        engine.consumed_burn(&burn),
+        Some(owner),
+        "rollback of a non-owner must not free the owner's burn"
+    );
+
+    let third = drive_verify(&mut engine, ClaimId([0xD3; 32]), &claim, &bundle);
+    assert!(
+        matches!(third, ClaimVerdict::Fraudulent { .. }),
+        "third claim of the still-consumed burn must stay fraudulent, got {third:?}"
+    );
+}
+
+#[test]
+fn reorg_drop_of_nonowner_must_not_free_consumed_burn() {
+    let mut engine = engine();
+    let instance = BridgeInstanceId([0xA1; 32]);
+    let burn = [0xC3; 32];
+    record_burn(&mut engine, burn);
+    let bundle = honest_bundle(instance, burn);
+    let claim = claim_payload(instance, burn, bundle.compute_assert_root());
+    let owner = ClaimId([0xE1; 32]);
+    assert!(matches!(
+        drive_verify(&mut engine, owner, &claim, &bundle),
+        ClaimVerdict::Clean { .. }
+    ));
+
+    let later = ClaimId([0xE2; 32]);
+    engine
+        .observe_claim(later, &claim.encode().unwrap(), 300, 1_700_010_000)
+        .unwrap();
+    engine.expire_closed_windows(1_700_010_000 + CLEMENTINE_CHALLENGE_WINDOW_SECS + 1);
+    assert_eq!(engine.consumed_burn(&burn), Some(owner));
+
+    // Burn stays; dropping unrelated later state must not release the owner.
+    engine.reorg_drop_burns_above(150);
+    assert_eq!(
+        engine.consumed_burn(&burn),
+        Some(owner),
+        "reorg_drop must not free a burn whose owner still stands"
+    );
+
+    // If the burn record itself is reorged away, only the owning VerifiedClean
+    // claim may release the marker.
+    engine.reorg_drop_burns_above(50);
+    assert!(
+        engine.consumed_burn(&burn).is_none(),
+        "owner VerifiedClean release after its burn disappears"
+    );
+    assert!(!matches!(
+        engine.claim(owner).unwrap().state,
+        ClaimState::VerifiedClean { .. }
+    ));
+}
+
+#[test]
+fn conflicting_l1_height_and_confirmations_must_be_rejected() {
+    let mut engine = engine();
+    let instance = BridgeInstanceId([0xA1; 32]);
+    let burn = [0xC3; 32];
+    engine
+        .record_l1_peg_out(PegOutRecord {
+            burn_txid: burn,
+            instance_id: instance,
+            property_id: 100,
+            amount_sats: CLEMENTINE_DEFAULT_TRANCHE_SATS,
+            btc_destination: DEST.into(),
+            l1_height: 500,
+            confirmations: 6,
+        })
+        .unwrap();
+
+    let lowered = engine.record_l1_peg_out(PegOutRecord {
+        burn_txid: burn,
+        instance_id: instance,
+        property_id: 100,
+        amount_sats: CLEMENTINE_DEFAULT_TRANCHE_SATS,
+        btc_destination: DEST.into(),
+        l1_height: 100,
+        confirmations: 6,
+    });
+    assert!(
+        lowered.is_err(),
+        "conflicting l1_height for same burn was accepted: {lowered:?}"
+    );
+
+    let fewer_confs = engine.record_l1_peg_out(PegOutRecord {
+        burn_txid: burn,
+        instance_id: instance,
+        property_id: 100,
+        amount_sats: CLEMENTINE_DEFAULT_TRANCHE_SATS,
+        btc_destination: DEST.into(),
+        l1_height: 500,
+        confirmations: 3,
+    });
+    assert!(
+        fewer_confs.is_err(),
+        "lower confirmation count must be rejected: {fewer_confs:?}"
+    );
+
+    engine
+        .record_l1_peg_out(PegOutRecord {
+            burn_txid: burn,
+            instance_id: instance,
+            property_id: 100,
+            amount_sats: CLEMENTINE_DEFAULT_TRANCHE_SATS,
+            btc_destination: DEST.into(),
+            l1_height: 500,
+            confirmations: 8,
+        })
+        .expect("identical record with more confirmations is chain progress");
+
+    let bundle = honest_bundle(instance, burn);
+    let claim = claim_payload(instance, burn, bundle.compute_assert_root());
+    let v = drive_verify(&mut engine, ClaimId([0xF1; 32]), &claim, &bundle);
+    assert!(
+        matches!(v, ClaimVerdict::Fraudulent { .. }),
+        "burn confirmed after the claim must stay unmatched, got {v:?}"
     );
 }
 

@@ -16,6 +16,10 @@
 //! ADD. The Clementine adapter still cannot produce an on-chain disproof for a
 //! claim whose chunks are honest and whose L1 burn is missing. That gap is
 //! unsolved here and is not wired to a real node.
+//!
+//! Consumed-burn snapshots are a caller API (`save_consumed_burns` /
+//! `load_consumed_burns`). A new `WatcherEngine` starts empty; the drill
+//! binary does not persist that set across process restarts.
 
 #![forbid(unsafe_code)]
 
