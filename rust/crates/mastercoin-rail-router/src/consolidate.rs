@@ -265,10 +265,12 @@ pub struct PlanRequest<'a> {
 /// The tracker never invents this.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LegEvidence {
-    /// Convert leg: settlement must be [`SettlementState::Finalized`].
+    /// Convert leg: settlement must be [`SettlementState::Finalized`] and the
+    /// preimage must open the intent delivery hash.
     Settlement {
         intent: Box<SettlementIntent>,
         delivered_amount: u128,
+        preimage: Vec<u8>,
     },
     /// Same-rail move: caller-observed delivery to the bound destination.
     SameRailTransfer {
@@ -305,6 +307,7 @@ pub struct PartialResult {
 pub struct PlanExecution {
     plan_hash: [u8; 32],
     states: Vec<LegExecState>,
+    used_txids: BTreeSet<[u8; 32]>,
 }
 
 /// Build a deterministic consolidation plan. Fail closed on security faults.
@@ -328,9 +331,17 @@ pub fn plan_consolidation(req: &PlanRequest<'_>) -> Result<ConsolidationPlan, Ro
         });
     }
 
-    let mut seen_holdings = BTreeSet::new();
+    let mut normalized_holdings = Vec::with_capacity(req.holdings.len());
     for holding in req.holdings {
-        validate_holding(holding, req.target, req.trustless_only)?;
+        normalized_holdings.push(normalize_holding(holding)?);
+    }
+    let mut normalized_target = req.target.clone();
+    normalized_target.property_id =
+        canonical_property_id(&normalized_target.asset, normalized_target.property_id)?;
+
+    let mut seen_holdings = BTreeSet::new();
+    for holding in &normalized_holdings {
+        validate_holding(holding, &normalized_target, req.trustless_only)?;
         let key = holding_key(holding);
         if !seen_holdings.insert(key) {
             return Err(RouterError::ReplayDetected {
@@ -342,7 +353,7 @@ pub fn plan_consolidation(req: &PlanRequest<'_>) -> Result<ConsolidationPlan, Ro
     let mut seen_quotes = BTreeSet::new();
     let mut seen_nonces = BTreeSet::new();
     for quote in req.quotes {
-        validate_consolidation_quote(quote, req.target, req.limits, req.trustless_only)?;
+        validate_consolidation_quote(quote, &normalized_target, req.limits, req.trustless_only)?;
         if !seen_quotes.insert(quote.quote.quote_id) {
             return Err(RouterError::ReplayDetected {
                 kind: "duplicate quote".to_string(),
@@ -355,8 +366,18 @@ pub fn plan_consolidation(req: &PlanRequest<'_>) -> Result<ConsolidationPlan, Ro
         }
     }
 
+    let norm_req = PlanRequest {
+        holdings: &normalized_holdings,
+        target: &normalized_target,
+        quotes: req.quotes,
+        limits: req.limits,
+        binding: req.binding,
+        policy: req.policy,
+        trustless_only: req.trustless_only,
+    };
+
     let mut order: Vec<usize> = (0..req.holdings.len()).collect();
-    order.sort_by(|&a, &b| holding_order(&req.holdings[a], &req.holdings[b]));
+    order.sort_by(|&a, &b| holding_order(&normalized_holdings[a], &normalized_holdings[b]));
 
     let mut used_quotes = BTreeSet::new();
     let mut used_sources = BTreeSet::new();
@@ -365,7 +386,7 @@ pub fn plan_consolidation(req: &PlanRequest<'_>) -> Result<ConsolidationPlan, Ro
     let mut total_expected = 0u128;
 
     for (leg_index, holding_idx) in order.into_iter().enumerate() {
-        let holding = &req.holdings[holding_idx];
+        let holding = &normalized_holdings[holding_idx];
         let source_key = holding_key(holding);
         if !used_sources.insert(source_key) {
             return Err(RouterError::ReplayDetected {
@@ -373,7 +394,7 @@ pub fn plan_consolidation(req: &PlanRequest<'_>) -> Result<ConsolidationPlan, Ro
             });
         }
 
-        let mut action = classify_holding(holding, req, &used_quotes)?;
+        let mut action = classify_holding(holding, &norm_req, &used_quotes)?;
         if let Some(quote_id) = convert_quote_id(&action) {
             if !used_quotes.insert(quote_id) {
                 return Err(RouterError::ReplayDetected {
@@ -434,8 +455,8 @@ pub fn plan_consolidation(req: &PlanRequest<'_>) -> Result<ConsolidationPlan, Ro
 
     let mut plan = ConsolidationPlan {
         plan_hash: [0u8; 32],
-        owner_id: req.target.owner_id,
-        target: req.target.clone(),
+        owner_id: normalized_target.owner_id,
+        target: normalized_target,
         limits: req.limits.clone(),
         legs,
         total_expected_received: total_expected,
@@ -469,15 +490,19 @@ impl PlanExecution {
         Ok(Self {
             plan_hash: plan.plan_hash,
             states,
+            used_txids: BTreeSet::new(),
         })
     }
 
     /// Restore a tracker from a previously recorded snapshot.
+    /// `Done` is accepted only when the matching evidence re-verifies.
     pub fn resume(
         plan: &ConsolidationPlan,
         states: Vec<LegExecState>,
+        evidence: &[(u32, LegEvidence)],
+        now_unix: u64,
     ) -> Result<Self, RouterError> {
-        let started = Self::start(plan)?;
+        let mut started = Self::start(plan)?;
         if states.len() != started.states.len() {
             return Err(RouterError::BoundsViolation {
                 reason: "resume state length mismatch".to_string(),
@@ -497,13 +522,27 @@ impl PlanExecution {
                         reason: "action leg cannot be marked keep/skip".to_string(),
                     });
                 }
-                _ => {}
+                (_, LegExecState::Done { evidence_hash }) => {
+                    let found = evidence.iter().find(|(idx, _)| *idx == plan.legs[i].index);
+                    let Some((_, ev)) = found else {
+                        return Err(RouterError::PolicyRejected {
+                            reason: "resume Done requires verified evidence".to_string(),
+                        });
+                    };
+                    started.record_evidence(plan, plan.legs[i].index, ev, now_unix)?;
+                    match &started.states[i] {
+                        LegExecState::Done {
+                            evidence_hash: got, ..
+                        } if ct_eq_32(got, evidence_hash) => {}
+                        _ => return Err(RouterError::ProofMismatch),
+                    }
+                }
+                (_, LegExecState::Pending | LegExecState::Failed { .. }) => {
+                    started.states[i] = state.clone();
+                }
             }
         }
-        Ok(Self {
-            plan_hash: plan.plan_hash,
-            states,
-        })
+        Ok(started)
     }
 
     pub fn plan_hash(&self) -> [u8; 32] {
@@ -562,6 +601,13 @@ impl PlanExecution {
         }
 
         verify_evidence(plan, leg, evidence)?;
+        if let Some(txid) = evidence_txid(evidence) {
+            if !self.used_txids.insert(txid) {
+                return Err(RouterError::ReplayDetected {
+                    kind: "txid already completed another leg".to_string(),
+                });
+            }
+        }
         self.states[idx] = LegExecState::Done { evidence_hash };
         Ok(())
     }
@@ -692,9 +738,14 @@ fn classify_holding(
                     reason: SkipReason::FeeExceedsValue,
                 });
             }
+            let net = quote
+                .quote
+                .output_amount
+                .checked_sub(quote.fee_target_units)
+                .ok_or(RouterError::Overflow)?;
             Ok(LegAction::Convert {
                 quote_id: quote.quote.quote_id,
-                expected_received: quote.quote.output_amount,
+                expected_received: net,
                 fee: quote.fee_target_units,
                 settlement_mode: quote.quote.settlement_mode,
             })
@@ -924,6 +975,32 @@ fn validate_holding(
     Ok(())
 }
 
+fn canonical_property_id(
+    asset: &AssetId,
+    property_id: Option<u32>,
+) -> Result<Option<u32>, RouterError> {
+    if asset.symbol == "MSC" {
+        return match property_id {
+            None | Some(MSC_PROPERTY_ID) => Ok(Some(MSC_PROPERTY_ID)),
+            Some(_) => Err(RouterError::InvalidAsset {
+                reason: "property ID 1 is MSC".to_string(),
+            }),
+        };
+    }
+    if property_id == Some(MSC_PROPERTY_ID) {
+        return Err(RouterError::InvalidAsset {
+            reason: "property ID 1 is MSC".to_string(),
+        });
+    }
+    Ok(property_id)
+}
+
+fn normalize_holding(holding: &Holding) -> Result<Holding, RouterError> {
+    let mut out = holding.clone();
+    out.property_id = canonical_property_id(&out.asset, out.property_id)?;
+    Ok(out)
+}
+
 fn validate_property_binding(property_id: Option<u32>, asset: &AssetId) -> Result<(), RouterError> {
     match property_id {
         None => Ok(()),
@@ -1010,6 +1087,11 @@ fn validate_consolidation_quote(
     }
     if !quote.source_wallet_id.is_empty() {
         validate_wallet_id(&quote.source_wallet_id)?;
+    }
+    if quote.quote.fee_bps > 0 && quote.fee_target_units == 0 {
+        return Err(RouterError::PolicyRejected {
+            reason: "fee_target_units must declare a non-zero quote fee".to_string(),
+        });
     }
     let _ = slippage_bps(quote)?;
     Ok(())
@@ -1176,10 +1258,14 @@ fn hash_evidence(plan_hash: [u8; 32], leg_index: u32, evidence: &LegEvidence) ->
         LegEvidence::Settlement {
             intent,
             delivered_amount,
+            preimage,
         } => {
             pre.push(1);
             pre.extend_from_slice(&intent.intent_id);
             pre.extend_from_slice(&intent.quote.quote_id);
+            pre.extend_from_slice(&intent.expected_proof_hash);
+            pre.extend_from_slice(&(preimage.len() as u32).to_be_bytes());
+            pre.extend_from_slice(preimage);
             pre.push(match intent.state {
                 SettlementState::Quoted => 1,
                 SettlementState::InputLocked => 2,
@@ -1224,13 +1310,16 @@ fn verify_evidence(
             LegEvidence::Settlement {
                 intent,
                 delivered_amount,
+                preimage,
             },
         ) => verify_convert(
             plan,
+            leg,
             quote_id,
             *expected_received,
             intent,
             *delivered_amount,
+            preimage,
         ),
         (
             LegAction::Move {
@@ -1269,20 +1358,38 @@ fn verify_evidence(
 
 fn verify_convert(
     plan: &ConsolidationPlan,
+    leg: &ConsolidationLeg,
     quote_id: &[u8; 32],
     expected_received: u128,
     intent: &SettlementIntent,
     delivered_amount: u128,
+    preimage: &[u8],
 ) -> Result<(), RouterError> {
-    if intent.state != SettlementState::Finalized {
-        return Err(RouterError::PolicyRejected {
-            reason: "settlement is not finalized".to_string(),
-        });
-    }
+    intent.verify_finalized_path(preimage)?;
     if intent.quote.quote_id != *quote_id {
         return Err(RouterError::PolicyRejected {
             reason: "settlement quote_id mismatch".to_string(),
         });
+    }
+    if intent.source_asset != leg.asset {
+        return Err(RouterError::PolicyRejected {
+            reason: "settlement source asset mismatch".to_string(),
+        });
+    }
+    if intent.quote.input_amount != leg.amount {
+        return Err(RouterError::PolicyRejected {
+            reason: "settlement input_amount mismatch".to_string(),
+        });
+    }
+    if let LegAction::Convert {
+        settlement_mode, ..
+    } = &leg.action
+    {
+        if intent.quote.settlement_mode != *settlement_mode {
+            return Err(RouterError::PolicyRejected {
+                reason: "settlement mode mismatch".to_string(),
+            });
+        }
     }
     if intent.destination != plan.target.destination {
         return Err(RouterError::PolicyRejected {
@@ -1294,7 +1401,13 @@ fn verify_convert(
             reason: "settlement target asset mismatch".to_string(),
         });
     }
-    if delivered_amount != intent.quote.output_amount || delivered_amount != expected_received {
+    let fee = leg.action.fee();
+    let net = intent
+        .quote
+        .output_amount
+        .checked_sub(fee)
+        .ok_or(RouterError::Overflow)?;
+    if delivered_amount != net || delivered_amount != expected_received {
         return Err(RouterError::OutputMismatch {
             expected: expected_received,
             provided: delivered_amount,
@@ -1306,6 +1419,13 @@ fn verify_convert(
         });
     }
     Ok(())
+}
+
+fn evidence_txid(evidence: &LegEvidence) -> Option<[u8; 32]> {
+    match evidence {
+        LegEvidence::SameRailTransfer { txid, .. } => Some(*txid),
+        LegEvidence::Settlement { .. } => None,
+    }
 }
 
 fn verify_move(
@@ -1658,7 +1778,8 @@ mod tests {
         .unwrap();
         let unfinished = LegEvidence::Settlement {
             intent: Box::new(intent.clone()),
-            delivered_amount: 40_000,
+            delivered_amount: 39_995,
+            preimage: b"btc-to-susd".to_vec(),
         };
         assert!(exec
             .record_evidence(&planned, 0, &unfinished, 1_010)
@@ -1669,7 +1790,8 @@ mod tests {
         intent.finalize().unwrap();
         let done = LegEvidence::Settlement {
             intent: Box::new(intent),
-            delivered_amount: 40_000,
+            delivered_amount: 39_995,
+            preimage: b"btc-to-susd".to_vec(),
         };
         exec.record_evidence(&planned, 0, &done, 1_012).unwrap();
         exec.record_evidence(&planned, 0, &done, 1_013).unwrap();
@@ -1724,7 +1846,8 @@ mod tests {
             xmr_idx,
             &LegEvidence::Settlement {
                 intent: Box::new(intent),
-                delivered_amount: 8_000,
+                delivered_amount: 7_995,
+                preimage: b"xmr-to-susd".to_vec(),
             },
             1_012,
         )
