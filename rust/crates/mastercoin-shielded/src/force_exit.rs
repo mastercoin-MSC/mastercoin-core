@@ -414,7 +414,7 @@ impl VaultDescriptor {
             .checked_add(CLTV_INITIAL_DELAY)
             .and_then(|v| v.checked_sub(ladder_drop))
             .ok_or(ForceExitError::Overflow)?;
-        if self.cltv_height != expected {
+        if self.cltv_height != expected || self.cltv_height <= 16 || self.cltv_height >= 500_000_000 {
             return Err(ForceExitError::ScriptMismatch);
         }
         Ok(())
@@ -1201,6 +1201,9 @@ impl BindingRegistry {
         if self.leaves.len() >= MAX_BINDING_COUNT {
             return Err(ForceExitError::CountTooLarge);
         }
+        if !DENOMINATIONS_SATS.contains(&denomination_sats) {
+            return Err(ForceExitError::InvalidDenomination);
+        }
         let key = (vault_outpoint.tx_hash, vault_outpoint.vout);
         if self.by_vault.contains_key(&key) {
             return Err(ForceExitError::DoubleClaim);
@@ -1301,10 +1304,18 @@ impl BindingRegistry {
         // validation guarantees the holder is not an operator, so
         // an operator key can never satisfy this equality.
         old_vault.validate()?;
-        if let Some(expected_digest) = self.vault_digests.get(idx as usize).copied().flatten() {
-            if vault_binding_digest(old_vault)? != expected_digest {
-                return Err(ForceExitError::BindingMismatch);
-            }
+        // Fail closed if the binding was created via unpinned `bind()` rather
+        // than `bind_vault()`: without a pinned vault digest, a caller could
+        // supply a fabricated `old_vault` naming their own holder pubkey and
+        // hijack the binding.
+        let expected_digest = self
+            .vault_digests
+            .get(idx as usize)
+            .copied()
+            .flatten()
+            .ok_or(ForceExitError::BindingMismatch)?;
+        if vault_binding_digest(old_vault)? != expected_digest {
+            return Err(ForceExitError::BindingMismatch);
         }
         if authorizing_holder_pubkey != &old_vault.holder_pubkey {
             return Err(ForceExitError::MissingHolderSig);
