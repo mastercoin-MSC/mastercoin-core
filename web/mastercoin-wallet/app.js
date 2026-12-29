@@ -347,6 +347,34 @@ function groupAddress(addr) {
   return addr.replace(/(.{8})/g, "$1 ").trim();
 }
 
+function shortenAddress(addr) {
+  if (typeof addr !== "string" || addr.length < 28) return addr || "—";
+  return `${addr.slice(0, 14)}…${addr.slice(-10)}`;
+}
+
+let addressExpanded = false;
+
+function renderHomeAddress(addr) {
+  const el = $("home-addr");
+  const toggle = $("btn-toggle-addr");
+  if (!el) return;
+  if (!addr) {
+    el.textContent = "—";
+    el.classList.remove("expanded");
+    if (toggle) toggle.textContent = "Show full address";
+    return;
+  }
+  if (addressExpanded) {
+    el.textContent = groupAddress(addr);
+    el.classList.add("expanded");
+    if (toggle) toggle.textContent = "Hide full address";
+  } else {
+    el.textContent = shortenAddress(addr);
+    el.classList.remove("expanded");
+    if (toggle) toggle.textContent = "Show full address";
+  }
+}
+
 function markCopied(btn) {
   if (!btn) return;
   const original = btn.dataset.label || btn.textContent;
@@ -479,7 +507,8 @@ function showUnlocked(sess, mnemonicOnce = null) {
   showWalletShell();
   $("vault-fp").textContent = sess.seed_fingerprint;
   $("primary-addr").value = sess.address;
-  if ($("home-addr")) $("home-addr").textContent = groupAddress(sess.address);
+  addressExpanded = false;
+  renderHomeAddress(sess.address);
   $("subaddr-list").replaceChildren();
   if ($("subaddr-empty")) $("subaddr-empty").classList.remove("hidden");
   $("uri-output").textContent = "";
@@ -505,7 +534,8 @@ function scrubUnlockedDomAndLock() {
   $("backup-mnemonic").textContent = "";
   setHidden("view-backup", true);
   $("primary-addr").value = "";
-  if ($("home-addr")) $("home-addr").textContent = "—";
+  addressExpanded = false;
+  renderHomeAddress("");
   if ($("btn-lock")) $("btn-lock").hidden = true;
   $("subaddr-list").replaceChildren();
   if ($("subaddr-empty")) $("subaddr-empty").classList.remove("hidden");
@@ -916,6 +946,13 @@ async function boot() {
     markCopied($("btn-copy-addr"));
     showBanner("Address copied.");
   });
+  const toggleAddr = $("btn-toggle-addr");
+  if (toggleAddr) {
+    toggleAddr.addEventListener("click", () => {
+      addressExpanded = !addressExpanded;
+      renderHomeAddress($("primary-addr").value);
+    });
+  }
 
   $("btn-derive-sub").addEventListener("click", () => {
     if (!session) return;
