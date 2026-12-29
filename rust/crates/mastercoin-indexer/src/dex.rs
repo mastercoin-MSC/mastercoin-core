@@ -21,6 +21,8 @@ const MAINNET_GENESIS: u32 = 249_498;
 const MAINNET_LAST_EXODUS: u32 = 255_365;
 const MAINNET_DEXMATH: u32 = 395_000;
 const MAINNET_DEX_BLOCK: u32 = 290_630;
+const TESTNET_GENESIS: u32 = 263_000;
+const MAX_INT_8_BYTES: u64 = i64::MAX as u64;
 
 const EXODUS_MAINNET: &str = "1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P";
 const EXODUS_TESTNET: &str = "mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv";
@@ -69,7 +71,15 @@ pub fn crowdsale_address(network: Network, height: u32) -> &'static str {
     }
 }
 
-pub fn dex_allowed(network: Network, height: u32) -> bool {
+pub fn is_test_ecosystem_property(property_id: u32) -> bool {
+    property_id == PROPERTY_TMSC || property_id >= 2_147_483_648
+}
+
+pub fn dex_allowed(network: Network, height: u32, property_id: u32) -> bool {
+    // `IsTransactionTypeAllowed` exempts the test ecosystem (`rules.cpp`).
+    if is_test_ecosystem_property(property_id) {
+        return true;
+    }
     match network {
         Network::Mainnet => height >= MAINNET_DEX_BLOCK,
         Network::Testnet | Network::Regtest => true,
@@ -93,7 +103,8 @@ pub fn calculate_devmsc(n_time: u64) -> u64 {
 fn exodus_window_open(network: Network, height: u32) -> bool {
     match network {
         Network::Mainnet => height >= MAINNET_GENESIS && height <= MAINNET_LAST_EXODUS,
-        Network::Testnet | Network::Regtest => height >= 1,
+        Network::Testnet => height >= TESTNET_GENESIS,
+        Network::Regtest => height >= MONEYMAN_REGTEST,
     }
 }
 
@@ -107,11 +118,15 @@ fn exodus_bonus(network: Network, block_time: u64) -> f64 {
 
 impl OmniState {
     pub fn feature_active(&self, feature_id: u16, height: u32) -> bool {
+        if self.deactivated_features.contains(&feature_id) {
+            return false;
+        }
         if self.activated_features.contains(&feature_id) {
             return true;
         }
         match (self.network, feature_id) {
             (Network::Mainnet, FEATURE_DEXMATH) => height >= MAINNET_DEXMATH,
+            (Network::Testnet, FEATURE_DEXMATH | FEATURE_FREEDEX) => true,
             _ => false,
         }
     }
@@ -124,6 +139,7 @@ impl OmniState {
             .collect();
         for feat in due {
             self.pending_activations.remove(&feat);
+            self.deactivated_features.remove(&feat);
             self.activated_features.insert(feat);
         }
     }
@@ -321,8 +337,11 @@ impl OmniState {
         sub_action: u8,
         version: u16,
     ) -> Result<(), String> {
-        if !dex_allowed(self.network, height) {
+        if !dex_allowed(self.network, height, property_id) {
             return Err("DEx not active at this height".to_string());
+        }
+        if amount_for_sale > MAX_INT_8_BYTES {
+            return Err("DEx sell amount out of range".to_string());
         }
         if self.is_frozen(sender, property_id) {
             return Err("DEx seller is frozen".to_string());
@@ -494,7 +513,7 @@ impl OmniState {
         amount: u64,
         fee_paid: u64,
     ) -> Result<(), String> {
-        if !dex_allowed(self.network, height) {
+        if !dex_allowed(self.network, height, property_id) {
             return Err("DEx not active at this height".to_string());
         }
         if seller.is_empty() {
@@ -503,8 +522,8 @@ impl OmniState {
         if self.is_frozen(buyer, property_id) {
             return Err("DEx buyer is frozen".to_string());
         }
-        if amount == 0 {
-            return Err("DEx accept amount is zero".to_string());
+        if amount == 0 || amount > MAX_INT_8_BYTES {
+            return Err("DEx accept amount is zero or out of range".to_string());
         }
         let offer = self
             .dex_offers
@@ -605,7 +624,11 @@ impl OmniState {
         let mut purchased = if self.feature_active(FEATURE_DEXMATH, height) {
             let num = (amount_paid as u128) * (accept.offer_amount_original as u128);
             let den = accept.btc_desired_original as u128;
-            num.div_ceil(den) as u64
+            let raw = num.div_ceil(den);
+            if raw > MAX_INT_8_BYTES as u128 {
+                return false;
+            }
+            raw as u64
         } else {
             let perc = amount_paid as f64 / accept.btc_desired_original as f64;
             round_u64(accept.offer_amount_original as f64 * perc)
@@ -664,5 +687,60 @@ mod tests {
         st.credit_exodus_purchase("buyer", 100_000_000, 111, 1_700_000_000);
         assert_eq!(st.balance_of("buyer", PROPERTY_MSC), 10_000_000_000);
         assert_eq!(st.balance_of("buyer", PROPERTY_TMSC), 10_000_000_000);
+    }
+
+    #[test]
+    fn version_zero_dex_sell_creates_updates_and_cancels() {
+        let mut st = OmniState::new(Network::Regtest);
+        st.credit_exodus_purchase("seller", 100_000_000, 111, 1_700_000_000);
+        st.apply_dex_sell("t1", "seller", 120, PROPERTY_MSC, 1_000_000_000, 50_000_000, 25, 1_000, 0, 0)
+            .expect("v0 create");
+        assert!(st.dex_offers.contains_key(&("seller".to_string(), PROPERTY_MSC)));
+        st.apply_dex_sell("t2", "seller", 121, PROPERTY_MSC, 500_000_000, 25_000_000, 20, 1_000, 0, 0)
+            .expect("v0 update");
+        assert_eq!(
+            st.dex_offers[&("seller".to_string(), PROPERTY_MSC)].amount_original,
+            500_000_000
+        );
+        st.apply_dex_sell("t3", "seller", 122, PROPERTY_MSC, 0, 0, 0, 0, 0, 0)
+            .expect("v0 cancel");
+        assert!(!st.dex_offers.contains_key(&("seller".to_string(), PROPERTY_MSC)));
+        assert_eq!(st.balance_of("seller", PROPERTY_MSC), 10_000_000_000);
+    }
+
+    #[test]
+    fn failed_v1_update_leaves_offer_destroyed() {
+        let mut st = OmniState::new(Network::Regtest);
+        st.credit_exodus_purchase("seller", 100_000_000, 111, 1_700_000_000);
+        st.apply_dex_sell("t1", "seller", 120, PROPERTY_MSC, 1_000_000_000, 50_000_000, 25, 1_000, 1, 1)
+            .expect("v1 create");
+        let err = st
+            .apply_dex_sell("t2", "seller", 121, PROPERTY_MSC, 500_000_000, 0, 20, 1_000, 2, 1)
+            .expect_err("update with zero desired must fail");
+        assert!(err.contains("payment window") || err.contains("desired"));
+        assert!(!st.dex_offers.contains_key(&("seller".to_string(), PROPERTY_MSC)));
+        assert_eq!(st.balance_of("seller", PROPERTY_MSC), 10_000_000_000);
+    }
+
+    #[test]
+    fn testnet_dexmath_and_freedex_default_on() {
+        let st = OmniState::new(Network::Testnet);
+        assert!(st.feature_active(FEATURE_DEXMATH, 0));
+        assert!(st.feature_active(FEATURE_FREEDEX, 0));
+        let main = OmniState::new(Network::Mainnet);
+        assert!(!main.feature_active(FEATURE_DEXMATH, 394_999));
+        assert!(main.feature_active(FEATURE_DEXMATH, 395_000));
+    }
+
+    #[test]
+    fn accept_rejects_amount_above_max_int() {
+        let mut st = OmniState::new(Network::Regtest);
+        st.credit_exodus_purchase("seller", 100_000_000, 111, 1_700_000_000);
+        st.apply_dex_sell("t1", "seller", 120, PROPERTY_MSC, 1_000_000_000, 50_000_000, 25, 1_000, 1, 1)
+            .unwrap();
+        let err = st
+            .apply_dex_accept("buyer", "seller", 121, PROPERTY_MSC, (i64::MAX as u64) + 1, 10_000)
+            .expect_err("oversized accept");
+        assert!(err.contains("out of range"));
     }
 }

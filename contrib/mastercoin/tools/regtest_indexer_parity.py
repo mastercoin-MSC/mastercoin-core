@@ -494,6 +494,13 @@ def main() -> int:
         compare_indexer_vs_omnicored(
             node_url, node_auth, idx_url, idx_auth, [1, 2], all_addrs, "msc-dex-pay"
         )
+        pay_height = int(rpc_call(node_url, node_auth, "getblockcount"))
+        node_pay_txs = rpc_call(node_url, node_auth, "omni_listblocktransactions", [pay_height])
+        idx_pay_txs = rpc_call(idx_url, idx_auth, "omni_listblocktransactions", [pay_height])
+        check(
+            pay_txid in node_pay_txs and node_pay_txs == idx_pay_txs,
+            f"DEx payment listblocktransactions mismatch: node={node_pay_txs} idx={idx_pay_txs} pay={pay_txid}",
+        )
         bob_msc = rpc_call(node_url, node_auth, "omni_getbalance", [bob["p2pkh_address"], 1])
         check(bob_msc["balance"] == "10.00000000", f"expected Bob MSC 10 after DEx pay, got {bob_msc}")
         _ = acc_txid

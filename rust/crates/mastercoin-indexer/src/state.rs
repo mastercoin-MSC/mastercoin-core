@@ -242,6 +242,8 @@ pub struct OmniState {
     pub exodus_prev: u64,
     /// Features activated by Type 65534.
     pub activated_features: BTreeSet<u16>,
+    /// Features cleared by Type 65533, overriding network default activation heights.
+    pub deactivated_features: BTreeSet<u16>,
     /// Pending Type 65534 activations: feature_id -> activation height.
     pub pending_activations: BTreeMap<u16, u32>,
     /// Fee of the transaction currently being applied (DEx accept minimum fee).
@@ -272,6 +274,7 @@ impl PartialEq for OmniState {
             && self.dex_accept_reserve == other.dex_accept_reserve
             && self.exodus_prev == other.exodus_prev
             && self.activated_features == other.activated_features
+            && self.deactivated_features == other.deactivated_features
             && self.pending_activations == other.pending_activations
     }
 }
@@ -349,8 +352,69 @@ impl OmniState {
             dex_accept_reserve: BTreeMap::new(),
             exodus_prev: 0,
             activated_features: BTreeSet::new(),
+            deactivated_features: BTreeSet::new(),
             pending_activations: BTreeMap::new(),
             current_tx_fee: 0,
+        }
+    }
+
+    fn record_state_deltas(
+        &mut self,
+        height: u32,
+        prev_properties: &BTreeMap<u32, PropertyInfo>,
+        prev_balances: &BTreeMap<(String, u32), u64>,
+        prev_reserved: &BTreeMap<(String, u32), u64>,
+    ) {
+        let mut voting = std::mem::take(&mut self.voting);
+        voting.record_tx_deltas(
+            height,
+            prev_properties,
+            &self.properties,
+            prev_balances,
+            &self.balances,
+            prev_reserved,
+            &self.reserved,
+            &self.frozen,
+            &self.frozen,
+        );
+        self.voting = voting;
+    }
+
+    fn record_dex_payment(&mut self, txid: &str, buyer: &str, seller: &str, height: u32) {
+        let block_list = self.block_txs.entry(height).or_default();
+        if block_list.iter().any(|t| t == txid) {
+            return;
+        }
+        let position_in_block = block_list.len();
+        block_list.push(txid.to_string());
+        self.tx_history.insert(
+            txid.to_string(),
+            IndexedTxRecord {
+                txid: txid.to_string(),
+                sending_address: buyer.to_string(),
+                reference_address: Some(seller.to_string()),
+                version: 0,
+                type_int: 0,
+                type_name: "DEx Payment".to_string(),
+                property_id: None,
+                divisible: None,
+                amount_willets: None,
+                valid: true,
+                invalid_reason: None,
+                block_height: height,
+                position_in_block,
+                payload_hex: String::new(),
+            },
+        );
+        self.address_txs
+            .entry(buyer.to_string())
+            .or_default()
+            .push(txid.to_string());
+        if seller != buyer {
+            self.address_txs
+                .entry(seller.to_string())
+                .or_default()
+                .push(txid.to_string());
         }
     }
 
@@ -654,8 +718,13 @@ impl OmniState {
             buf.extend_from_slice(seller.as_bytes());
             buf.push(0);
             buf.extend_from_slice(&pid.to_be_bytes());
+            buf.extend_from_slice(&offer.block_height.to_be_bytes());
             buf.extend_from_slice(&offer.amount_original.to_be_bytes());
             buf.extend_from_slice(&offer.btc_desired_original.to_be_bytes());
+            buf.extend_from_slice(&offer.min_fee.to_be_bytes());
+            buf.push(offer.payment_window);
+            buf.extend_from_slice(offer.txid.as_bytes());
+            buf.push(0);
         }
         for ((seller, buyer, pid), acc) in &self.dex_accepts {
             buf.push(b'Y');
@@ -665,6 +734,39 @@ impl OmniState {
             buf.push(0);
             buf.extend_from_slice(&pid.to_be_bytes());
             buf.extend_from_slice(&acc.remaining.to_be_bytes());
+            buf.extend_from_slice(&acc.accept_block.to_be_bytes());
+            buf.push(acc.payment_window);
+            buf.extend_from_slice(&acc.offer_amount_original.to_be_bytes());
+            buf.extend_from_slice(&acc.btc_desired_original.to_be_bytes());
+            buf.extend_from_slice(acc.offer_txid.as_bytes());
+            buf.push(0);
+        }
+        for ((addr, pid), amt) in &self.dex_sell_reserve {
+            buf.push(b'S');
+            buf.extend_from_slice(addr.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(&pid.to_be_bytes());
+            buf.extend_from_slice(&amt.to_be_bytes());
+        }
+        for ((addr, pid), amt) in &self.dex_accept_reserve {
+            buf.push(b'A');
+            buf.extend_from_slice(addr.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(&pid.to_be_bytes());
+            buf.extend_from_slice(&amt.to_be_bytes());
+        }
+        for feat in &self.activated_features {
+            buf.push(b'T');
+            buf.extend_from_slice(&feat.to_be_bytes());
+        }
+        for feat in &self.deactivated_features {
+            buf.push(b'D');
+            buf.extend_from_slice(&feat.to_be_bytes());
+        }
+        for (&feat, &h) in &self.pending_activations {
+            buf.push(b'U');
+            buf.extend_from_slice(&feat.to_be_bytes());
+            buf.extend_from_slice(&h.to_be_bytes());
         }
         for (pid, peg) in &self.pegs {
             buf.push(b'P');
@@ -701,6 +803,53 @@ impl OmniState {
         hex::encode(&self.state_hash())
     }
 
+    fn apply_activate_feature(
+        &mut self,
+        sender: &str,
+        block_height: u32,
+        feature_id: u16,
+        activation_block: u32,
+    ) -> Result<(), String> {
+        if !activation_authorized(self.network, sender, block_height, false) {
+            return Err("feature activation sender is not authorized".to_string());
+        }
+        if self.network == Network::Mainnet && (feature_id == 3 || feature_id == 9) {
+            return Err("feature is retired on mainnet".to_string());
+        }
+        if !known_feature_id(feature_id) {
+            return Err("unknown feature id".to_string());
+        }
+        let (min_notice, max_notice) = activation_notice_window(self.network);
+        if activation_block < block_height.saturating_add(min_notice)
+            || activation_block > block_height.saturating_add(max_notice)
+        {
+            return Err("feature activation notice window rejected".to_string());
+        }
+        if self.feature_active(feature_id, block_height) {
+            return Err("feature is already live".to_string());
+        }
+        self.pending_activations.insert(feature_id, activation_block);
+        Ok(())
+    }
+
+    fn apply_deactivate_feature(
+        &mut self,
+        sender: &str,
+        block_height: u32,
+        feature_id: u16,
+    ) -> Result<(), String> {
+        if !activation_authorized(self.network, sender, block_height, true) {
+            return Err("feature deactivation sender is not authorized".to_string());
+        }
+        if !self.feature_active(feature_id, block_height) {
+            return Err("feature is not yet live".to_string());
+        }
+        self.activated_features.remove(&feature_id);
+        self.pending_activations.remove(&feature_id);
+        self.deactivated_features.insert(feature_id);
+        Ok(())
+    }
+
     /// Apply a single parsed Omni Class C transaction at `block_height`.
     /// Invalid transactions are recorded as invalid without mutating balances/properties.
     pub fn apply_tx(&mut self, tx: &ParsedOmniTx, block_height: u32) -> IndexedTxResult {
@@ -729,6 +878,7 @@ impl OmniState {
         let prev_test_id = self.next_test_property_id;
 
         let snapshot = self.clone();
+        let dex_update = dex_sell_is_update(self, tx);
         let (valid, reason, prev_snapshot) =
             match self.apply_tx_inner(tx, block_height, block_time) {
             Ok(()) => {
@@ -736,13 +886,22 @@ impl OmniState {
                 (true, None, Some(snapshot))
             }
             Err(r) => {
-                *self = snapshot;
-                (false, Some(r), None)
+                // `DEx_offerUpdate` destroys the old offer before create. A failed
+                // create leaves the offer gone (`dex.cpp`); do not roll that back.
+                if dex_update {
+                    (false, Some(r), Some(snapshot))
+                } else {
+                    *self = snapshot;
+                    (false, Some(r), None)
+                }
             }
         };
 
-        let (version, type_int, type_name, mut property_id, amount_willets) =
+        let (mut version, type_int, type_name, mut property_id, amount_willets) =
             describe_payload(&tx.payload);
+        if matches!(tx.payload, OmniPayload::DexSell { .. }) {
+            version = payload_version(tx);
+        }
         if valid && property_id.is_none() {
             if self.next_main_property_id > prev_main_id {
                 property_id = Some(prev_main_id);
@@ -1337,7 +1496,7 @@ impl OmniState {
                 *time_limit,
                 *min_fee,
                 *sub_action,
-                describe_payload(&tx.payload).0,
+                payload_version(tx),
             ),
             OmniPayload::DexAccept { property_id, amount } => {
                 let seller = tx.reference.clone().unwrap_or_default();
@@ -2096,16 +2255,9 @@ impl OmniState {
                 feature_id,
                 activation_block,
                 ..
-            } => {
-                if *activation_block > block_height {
-                    self.pending_activations.insert(*feature_id, *activation_block);
-                }
-                Ok(())
-            }
+            } => self.apply_activate_feature(&tx.sender, block_height, *feature_id, *activation_block),
             OmniPayload::DeactivateFeature { feature_id } => {
-                self.activated_features.remove(feature_id);
-                self.pending_activations.remove(feature_id);
-                Ok(())
+                self.apply_deactivate_feature(&tx.sender, block_height, *feature_id)
             }
             // Alerts / AnyData do not directly mutate token balances
             OmniPayload::OmniCoreAlert { .. } | OmniPayload::AnyData { .. } => Ok(()),
@@ -2465,6 +2617,10 @@ impl OmniState {
             buf.extend_from_slice(&feat.to_le_bytes());
             buf.extend_from_slice(&h.to_le_bytes());
         }
+        buf.extend_from_slice(&(self.deactivated_features.len() as u32).to_le_bytes());
+        for feat in &self.deactivated_features {
+            buf.extend_from_slice(&feat.to_le_bytes());
+        }
 
         let digest = sha256(&buf);
         buf.extend_from_slice(&digest);
@@ -2640,6 +2796,18 @@ impl OmniState {
                 .is_some()
             {
                 return Err(format!("duplicate property #{} in snapshot", pid));
+            }
+        }
+        if version < 5 {
+            let genesis = OmniState::new(network);
+            for pid in [1u32, 2] {
+                if let (Some(loaded), Some(canon)) =
+                    (properties.get_mut(&pid), genesis.properties.get(&pid))
+                {
+                    let total_tokens = loaded.total_tokens;
+                    *loaded = canon.clone();
+                    loaded.total_tokens = total_tokens;
+                }
             }
         }
 
@@ -2997,6 +3165,7 @@ impl OmniState {
             dex_accept_reserve,
             activated_features,
             pending_activations,
+            deactivated_features,
         ) = if version >= 5 {
             let exodus_prev = r.read_u64()?;
             let offer_count = r.read_count(32)?;
@@ -3014,7 +3183,20 @@ impl OmniState {
                     payment_window: r.read_u8()?,
                     txid: r.read_str()?,
                 };
-                dex_offers.insert((seller, pid), offer);
+                if offer.amount_original == 0
+                    || offer.amount_original > MAX_INT_8_BYTES
+                    || offer.btc_desired_original == 0
+                    || offer.btc_desired_original > MAX_INT_8_BYTES
+                    || offer.min_fee > MAX_INT_8_BYTES
+                    || offer.payment_window == 0
+                    || offer.seller != seller
+                    || offer.property_id != pid
+                {
+                    return Err("invalid DEx offer invariants in snapshot".to_string());
+                }
+                if dex_offers.insert((seller, pid), offer).is_some() {
+                    return Err("duplicate DEx offer in snapshot".to_string());
+                }
             }
             let accept_count = r.read_count(32)?;
             let mut dex_accepts = BTreeMap::new();
@@ -3033,31 +3215,90 @@ impl OmniState {
                     btc_desired_original: r.read_u64()?,
                     offer_txid: r.read_str()?,
                 };
-                dex_accepts.insert((seller, buyer, pid), acc);
+                if acc.remaining == 0
+                    || acc.remaining > MAX_INT_8_BYTES
+                    || acc.offer_amount_original == 0
+                    || acc.offer_amount_original > MAX_INT_8_BYTES
+                    || acc.btc_desired_original == 0
+                    || acc.btc_desired_original > MAX_INT_8_BYTES
+                    || acc.payment_window == 0
+                    || acc.seller != seller
+                    || acc.buyer != buyer
+                    || acc.property_id != pid
+                {
+                    return Err("invalid DEx accept invariants in snapshot".to_string());
+                }
+                if dex_accepts.insert((seller, buyer, pid), acc).is_some() {
+                    return Err("duplicate DEx accept in snapshot".to_string());
+                }
             }
             let sell_count = r.read_count(16)?;
             let mut dex_sell_reserve = BTreeMap::new();
             for _ in 0..sell_count {
                 let addr = r.read_str()?;
                 let pid = r.read_u32()?;
-                dex_sell_reserve.insert((addr, pid), r.read_u64()?);
+                let amt = r.read_u64()?;
+                if amt == 0 || amt > MAX_INT_8_BYTES {
+                    return Err("DEx sell reserve out of range in snapshot".to_string());
+                }
+                if dex_sell_reserve.insert((addr, pid), amt).is_some() {
+                    return Err("duplicate DEx sell reserve in snapshot".to_string());
+                }
             }
             let acc_res_count = r.read_count(16)?;
             let mut dex_accept_reserve = BTreeMap::new();
             for _ in 0..acc_res_count {
                 let addr = r.read_str()?;
                 let pid = r.read_u32()?;
-                dex_accept_reserve.insert((addr, pid), r.read_u64()?);
+                let amt = r.read_u64()?;
+                if amt == 0 || amt > MAX_INT_8_BYTES {
+                    return Err("DEx accept reserve out of range in snapshot".to_string());
+                }
+                if dex_accept_reserve.insert((addr, pid), amt).is_some() {
+                    return Err("duplicate DEx accept reserve in snapshot".to_string());
+                }
             }
             let feat_count = r.read_count(2)?;
             let mut activated_features = BTreeSet::new();
             for _ in 0..feat_count {
-                activated_features.insert(r.read_u16()?);
+                if !activated_features.insert(r.read_u16()?) {
+                    return Err("duplicate activated feature in snapshot".to_string());
+                }
             }
             let pend_count = r.read_count(6)?;
             let mut pending_activations = BTreeMap::new();
             for _ in 0..pend_count {
-                pending_activations.insert(r.read_u16()?, r.read_u32()?);
+                let feat = r.read_u16()?;
+                let height = r.read_u32()?;
+                if pending_activations.insert(feat, height).is_some() {
+                    return Err("duplicate pending activation in snapshot".to_string());
+                }
+            }
+            let deact_count = r.read_count(2)?;
+            let mut deactivated_features = BTreeSet::new();
+            for _ in 0..deact_count {
+                if !deactivated_features.insert(r.read_u16()?) {
+                    return Err("duplicate deactivated feature in snapshot".to_string());
+                }
+            }
+            for ((addr, pid), sell) in &dex_sell_reserve {
+                let accept = dex_accept_reserve
+                    .get(&(addr.clone(), *pid))
+                    .copied()
+                    .unwrap_or(0);
+                let reserved_amt = reserved.get(&(addr.clone(), *pid)).copied().unwrap_or(0);
+                if sell.saturating_add(accept) > reserved_amt {
+                    return Err("DEx reserves exceed reserved balance in snapshot".to_string());
+                }
+            }
+            for ((addr, pid), accept) in &dex_accept_reserve {
+                if dex_sell_reserve.contains_key(&(addr.clone(), *pid)) {
+                    continue;
+                }
+                let reserved_amt = reserved.get(&(addr.clone(), *pid)).copied().unwrap_or(0);
+                if *accept > reserved_amt {
+                    return Err("DEx accept reserve exceeds reserved balance in snapshot".to_string());
+                }
             }
             (
                 exodus_prev,
@@ -3067,6 +3308,7 @@ impl OmniState {
                 dex_accept_reserve,
                 activated_features,
                 pending_activations,
+                deactivated_features,
             )
         } else {
             (
@@ -3077,6 +3319,7 @@ impl OmniState {
                 BTreeMap::new(),
                 BTreeSet::new(),
                 BTreeMap::new(),
+                BTreeSet::new(),
             )
         };
 
@@ -3128,10 +3371,73 @@ impl OmniState {
             dex_accept_reserve,
             exodus_prev,
             activated_features,
+            deactivated_features,
             pending_activations,
             current_tx_fee: 0,
         })
     }
+}
+
+fn known_feature_id(feature_id: u16) -> bool {
+    matches!(
+        feature_id,
+        1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23
+    )
+}
+
+fn activation_notice_window(network: Network) -> (u32, u32) {
+    match network {
+        Network::Mainnet => (2048, 12288),
+        Network::Testnet => (0, 999_999),
+        Network::Regtest => (5, 10),
+    }
+}
+
+fn activation_authorized(network: Network, sender: &str, _height: u32, deactivate: bool) -> bool {
+    // Regtest harnesses run `omnicored` with `-omniactivationallowsender=any`.
+    if network == Network::Regtest {
+        return true;
+    }
+    let rotated = network != Network::Mainnet;
+    if deactivate {
+        if rotated {
+            sender == "3Gm8u5kUPSXNBmZitQXdYPFBL6fJh6HVGQ"
+        } else {
+            sender == "34kwkVRSvFVEoUwcQSgpQ4ZUasuZ54DJLD"
+        }
+    } else if rotated {
+        sender == "34jt4z7cCTNVGMRnFCWzubfJxLRojXyTS8"
+    } else {
+        sender == "3Fc5gWzEQh1YGeqVXH6E4GDEGgbZJREJQ3" || sender == "33jx18123xJS59hnHwCgsr6zvYPfiCussh"
+    }
+}
+
+fn payload_version(tx: &ParsedOmniTx) -> u16 {
+    if tx.raw_payload.len() >= 2 {
+        u16::from_be_bytes([tx.raw_payload[0], tx.raw_payload[1]])
+    } else {
+        describe_payload(&tx.payload).0
+    }
+}
+
+fn dex_sell_is_update(state: &OmniState, tx: &ParsedOmniTx) -> bool {
+    let OmniPayload::DexSell {
+        property_id,
+        amount_for_sale,
+        sub_action,
+        ..
+    } = &tx.payload
+    else {
+        return false;
+    };
+    if !state
+        .dex_offers
+        .contains_key(&(tx.sender.clone(), *property_id))
+    {
+        return false;
+    }
+    let version = payload_version(tx);
+    (version == 0 && *amount_for_sale != 0) || (version == 1 && *sub_action == 2)
 }
 
 /// Extract `(version, type_int, type_name, property_id, amount_willets)` from an `OmniPayload`.
@@ -3151,7 +3457,10 @@ fn describe_payload(payload: &OmniPayload) -> (u16, u16, &'static str, Option<u3
             let total = outputs.iter().fold(0u64, |acc, (_, amt)| acc.saturating_add(*amt));
             (0, 7, "Send To Many", Some(*property_id), Some(total))
         }
-        OmniPayload::DexSell { property_id, amount_for_sale, .. } => (1, 20, "DEx Sell Offer", Some(*property_id), Some(*amount_for_sale)),
+        OmniPayload::DexSell { property_id, amount_for_sale, sub_action, .. } => {
+            let ver = if *sub_action == 0 { 0 } else { 1 };
+            (ver, 20, "DEx Sell Offer", Some(*property_id), Some(*amount_for_sale))
+        }
         OmniPayload::DexAccept { property_id, amount } => (0, 22, "DEx Accept Offer", Some(*property_id), Some(*amount)),
         OmniPayload::MetaDexTrade { property_for_sale, amount_for_sale, .. } => (0, 25, "MetaDEx trade", Some(*property_for_sale), Some(*amount_for_sale)),
         OmniPayload::MetaDexCancelPrice { property_for_sale, amount_for_sale, .. } => (0, 26, "MetaDEx cancel-price", Some(*property_for_sale), Some(*amount_for_sale)),
@@ -3809,18 +4118,55 @@ impl ReorgSafeIndexer {
                     sender,
                     invested_sats,
                 } => {
+                    let prev_balances = self.state.balances.clone();
+                    let prev_reserved = self.state.reserved.clone();
+                    let prev_properties = self.state.properties.clone();
                     self.state
                         .credit_exodus_purchase(sender, *invested_sats, height, block_time);
+                    self.state.record_state_deltas(
+                        height,
+                        &prev_properties,
+                        &prev_balances,
+                        &prev_reserved,
+                    );
                 }
-                crate::parse::BlockEvent::DexPayment { sender, outputs } => {
+                crate::parse::BlockEvent::DexPayment {
+                    txid,
+                    sender,
+                    outputs,
+                } => {
+                    let prev_balances = self.state.balances.clone();
+                    let prev_reserved = self.state.reserved.clone();
+                    let prev_properties = self.state.properties.clone();
+                    let mut settled_seller = None;
                     for (seller, sats) in outputs {
-                        self.state.apply_dex_payment(sender, seller, *sats, height);
+                        if self.state.apply_dex_payment(sender, seller, *sats, height) {
+                            settled_seller = Some(seller.clone());
+                        }
                     }
+                    if let Some(seller) = settled_seller {
+                        self.state.record_dex_payment(txid, sender, &seller, height);
+                    }
+                    self.state.record_state_deltas(
+                        height,
+                        &prev_properties,
+                        &prev_balances,
+                        &prev_reserved,
+                    );
                 }
             }
         }
+        let prev_balances = self.state.balances.clone();
+        let prev_reserved = self.state.reserved.clone();
+        let prev_properties = self.state.properties.clone();
         self.state.expire_dex_accepts(height);
         self.state.update_devmsc(block_time);
+        self.state.record_state_deltas(
+            height,
+            &prev_properties,
+            &prev_balances,
+            &prev_reserved,
+        );
         self.state.tip_height = height;
         self.state.tip_hash = block_hash;
         results

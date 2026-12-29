@@ -4,6 +4,7 @@
 //! upstream `bitcoind`) so every transaction's raw hex AND `vin[0].prevout.scriptPubKey.hex`
 //! arrive in a single RPC roundtrip per block.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -387,21 +388,29 @@ pub fn parse_getblock_v3_block_events(
         let tx = Transaction::deserialize(&raw_tx)
             .map_err(|e| format!("Transaction::deserialize failed: {}", e))?;
 
-        let prevout_obj = extract_top_level_json_raw(vin0, "prevout")
-            .ok_or("missing vin[0].prevout (requires bitcoind/omnicored verbosity=3)")?;
-        let spk_obj = extract_top_level_json_raw(prevout_obj, "scriptPubKey")
-            .ok_or("missing vin[0].prevout.scriptPubKey")?;
-        let spk_hex = extract_top_level_json_str(spk_obj, "hex")
-            .ok_or("missing vin[0].prevout.scriptPubKey.hex")?;
-        let spk_bytes =
-            hex::decode(&spk_hex).map_err(|e| format!("invalid prevout spk hex: {}", e))?;
-        let Some(sender_addr) = script_pubkey_to_address(&spk_bytes, network) else {
-            continue;
+        let has_class_c = mastercoin_wire::script::extract_tx_omni_class_c_payload(&tx).is_some();
+        let sender = if has_class_c {
+            let prevout_obj = extract_top_level_json_raw(vin0, "prevout")
+                .ok_or("missing vin[0].prevout (requires bitcoind/omnicored verbosity=3)")?;
+            let spk_obj = extract_top_level_json_raw(prevout_obj, "scriptPubKey")
+                .ok_or("missing vin[0].prevout.scriptPubKey")?;
+            let spk_hex = extract_top_level_json_str(spk_obj, "hex")
+                .ok_or("missing vin[0].prevout.scriptPubKey.hex")?;
+            let spk_bytes =
+                hex::decode(&spk_hex).map_err(|e| format!("invalid prevout spk hex: {}", e))?;
+            let Some(sender_addr) = script_pubkey_to_address(&spk_bytes, network) else {
+                continue;
+            };
+            if !is_allowed_input_type(&sender_addr.kind, network, block_height) {
+                continue;
+            }
+            sender_addr.encode()
+        } else {
+            match class_ab_sender(&vin_objs, network, block_height)? {
+                Some(s) => s,
+                None => continue,
+            }
         };
-        if !is_allowed_input_type(&sender_addr.kind, network, block_height) {
-            continue;
-        }
-        let sender = sender_addr.encode();
 
         let mut fee_paid = 0u64;
         let mut in_sum = 0u64;
@@ -419,7 +428,6 @@ pub fn parse_getblock_v3_block_events(
             fee_paid = in_sum - out_sum;
         }
 
-        let has_class_c = mastercoin_wire::script::extract_tx_omni_class_c_payload(&tx).is_some();
         if has_class_c {
             if let Ok(Some(mut parsed)) =
                 parse_class_c_tx(&tx, sender.clone(), network, block_height)
@@ -433,8 +441,13 @@ pub fn parse_getblock_v3_block_events(
         let exo = exodus_address(network);
         let mut invested = 0u64;
         let mut payments = Vec::new();
-        let mut saw_class_a_marker = false;
+        let mut has_exodus = false;
+        let mut has_money = false;
+        let mut has_multisig = false;
         for outp in &tx.outputs {
+            if is_bare_multisig(&outp.script_pubkey) {
+                has_multisig = true;
+            }
             let Some(addr) = script_pubkey_to_address(&outp.script_pubkey, network) else {
                 continue;
             };
@@ -442,33 +455,176 @@ pub fn parse_getblock_v3_block_events(
                 continue;
             }
             let encoded = addr.encode();
-            if encoded == sale {
+            if encoded == sale && invested == 0 {
                 invested = outp.value;
-                saw_class_a_marker = true;
+                has_money = true;
             }
             if encoded == exo {
-                saw_class_a_marker = true;
+                has_exodus = true;
                 continue;
             }
             payments.push((encoded, outp.value));
         }
 
-        if invested > 0
-            && (network != Network::Mainnet
-                || (block_height >= 249_498 && block_height <= 255_365))
-        {
+        if invested > 0 {
             out.push(BlockEvent::ExodusPurchase {
                 sender: sender.clone(),
                 invested_sats: invested,
             });
         }
 
-        // Class A empty-payload transactions settle DEx payments (`parseTransaction` pop_ret > 0).
-        if !has_class_c && saw_class_a_marker && !payments.is_empty() {
-            out.push(BlockEvent::DexPayment { sender, outputs: payments });
+        // `parseTransaction` returns 1 only for Class A with an empty packet
+        // (`omnicore.cpp`). Class B and Class A data packets do not settle DEx.
+        let class_a = !has_class_c && (has_exodus || has_money) && !(has_exodus && has_multisig);
+        if class_a && !class_a_has_packet(&tx, network, block_height, exo) && !payments.is_empty() {
+            out.push(BlockEvent::DexPayment {
+                txid: tx.txid_hex(),
+                sender,
+                outputs: payments,
+            });
         }
     }
     Ok(out)
+}
+
+fn class_ab_sender(
+    vin_objs: &[&str],
+    network: Network,
+    block_height: u32,
+) -> Result<Option<String>, String> {
+    let mut sums: BTreeMap<String, u64> = BTreeMap::new();
+    for vin in vin_objs {
+        let prevout_obj = extract_top_level_json_raw(vin, "prevout")
+            .ok_or("missing vin.prevout (requires bitcoind/omnicored verbosity=3)")?;
+        let spk_obj = extract_top_level_json_raw(prevout_obj, "scriptPubKey")
+            .ok_or("missing vin.prevout.scriptPubKey")?;
+        let spk_hex = extract_top_level_json_str(spk_obj, "hex")
+            .ok_or("missing vin.prevout.scriptPubKey.hex")?;
+        let spk_bytes =
+            hex::decode(&spk_hex).map_err(|e| format!("invalid prevout spk hex: {}", e))?;
+        let Some(addr) = script_pubkey_to_address(&spk_bytes, network) else {
+            return Ok(None);
+        };
+        if !is_allowed_input_type(&addr.kind, network, block_height) {
+            return Ok(None);
+        }
+        let sats = extract_top_level_json_raw(prevout_obj, "value")
+            .and_then(|v| json_btc_to_sats(v.trim()))
+            .unwrap_or(0);
+        *sums.entry(addr.encode()).or_insert(0) += sats;
+    }
+    let mut best: Option<(String, u64)> = None;
+    for (addr, sum) in sums {
+        match &best {
+            Some((_, best_sum)) if sum <= *best_sum => {}
+            _ => best = Some((addr, sum)),
+        }
+    }
+    Ok(best.map(|(addr, _)| addr))
+}
+
+fn is_bare_multisig(spk: &[u8]) -> bool {
+    spk.len() >= 4 && spk[spk.len() - 1] == 0xae
+}
+
+fn class_a_script_hex(spk: &[u8]) -> Option<String> {
+    if spk.len() == 25 && spk[0] == 0x76 && spk[1] == 0xa9 && spk[2] == 20 {
+        return Some(hex::encode(&spk[3..23]));
+    }
+    if spk.len() == 23 && spk[0] == 0xa9 && spk[1] == 20 {
+        return Some(hex::encode(&spk[2..22]));
+    }
+    if spk.len() == 22 && spk[0] == 0x00 && spk[1] == 20 {
+        return Some(hex::encode(&spk[2..22]));
+    }
+    if spk.len() == 34 && (spk[0] == 0x00 || spk[0] == 0x51) && spk[1] == 32 {
+        return Some(hex::encode(&spk[2..34]));
+    }
+    None
+}
+
+fn class_a_has_packet(
+    tx: &Transaction,
+    network: Network,
+    block_height: u32,
+    exo: &str,
+) -> bool {
+    let mut address_data = Vec::new();
+    let mut script_data = Vec::new();
+    let mut value_data = Vec::new();
+    let mut exodus_values = Vec::new();
+    for outp in &tx.outputs {
+        if let Some(addr) = script_pubkey_to_address(&outp.script_pubkey, network) {
+            if addr.encode() == exo {
+                exodus_values.push(outp.value);
+                continue;
+            }
+            if !is_allowed_output_type(&addr.kind, network, block_height) {
+                continue;
+            }
+            let Some(script_hex) = class_a_script_hex(&outp.script_pubkey) else {
+                continue;
+            };
+            address_data.push(addr.encode());
+            script_data.push(script_hex);
+            value_data.push(outp.value);
+        }
+    }
+    let mut data_address = String::new();
+    let mut data_seq = 0u8;
+    let mut data_value = 0u64;
+    for k in 0..script_data.len() {
+        if script_data[k].len() < 18 {
+            continue;
+        }
+        let seq = u8::from_str_radix(&script_data[k][0..2], 16).unwrap_or(0);
+        let peek = &script_data[k][2..18];
+        if peek == "0000000000000001" || peek == "0000000000000002" {
+            if data_address.is_empty() {
+                data_address = address_data[k].clone();
+                data_seq = seq;
+                data_value = value_data[k];
+            } else {
+                return false;
+            }
+        }
+    }
+    if data_address.is_empty() {
+        return false;
+    }
+    let mut ref_address = String::new();
+    let expected = data_seq.wrapping_add(1);
+    for k in 0..script_data.len() {
+        if script_data[k].len() < 2 {
+            continue;
+        }
+        let seq = u8::from_str_radix(&script_data[k][0..2], 16).unwrap_or(0);
+        if address_data[k] != data_address && address_data[k] != exo && seq == expected {
+            if ref_address.is_empty() {
+                ref_address = address_data[k].clone();
+            } else {
+                ref_address.clear();
+                break;
+            }
+        }
+    }
+    if ref_address.is_empty() {
+        for k in 0..value_data.len() {
+            if address_data[k] != data_address
+                && address_data[k] != exo
+                && value_data[k] == data_value
+                && exodus_values.iter().any(|v| *v == value_data[k])
+            {
+                if ref_address.is_empty() {
+                    ref_address = address_data[k].clone();
+                } else {
+                    ref_address.clear();
+                    break;
+                }
+            }
+        }
+    }
+    !ref_address.is_empty()
 }
 
 fn iter_json_array_objects<'a>(arr_after_bracket: &'a str) -> Result<Vec<&'a str>, String> {

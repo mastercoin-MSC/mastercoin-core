@@ -1409,21 +1409,47 @@ mod tests {
 
         // Verify MSCSNAP3 and MSCSNAP1 backwards compatibility (empty state with v3/v1 magic + valid SHA-256)
         let empty_v4 = OmniState::new(Network::Regtest).to_snapshot_bytes();
-        // Strip the 8-byte v4 trailing section (4B pq min_indexed_height=0 + 4B pq addrs len=0) and 32B checksum
-        let mut v3_body = empty_v4[..empty_v4.len() - 72].to_vec();
+        // Strip the 8-byte v4 trailing section (4B pq min_indexed_height=0 + 4B pq addrs len=0),
+        // the 36-byte empty MSCSNAP5 section, and 32B checksum.
+        let mut v3_body = empty_v4[..empty_v4.len() - 76].to_vec();
         v3_body[7] = b'3';
         let v3_digest = mastercoin_wire::hash::sha256(&v3_body);
         v3_body.extend_from_slice(&v3_digest);
         let restored_v3 = OmniState::from_snapshot_bytes(&v3_body).expect("restore MSCSNAP3");
         assert_eq!(restored_v3, OmniState::new(Network::Regtest));
 
-        // Strip the 8-byte v2 trailing section (4B nft_ranges len=0 + 4B pegs len=0), 8-byte v4 section, and 32B checksum
-        let mut v1_body = empty_v4[..empty_v4.len() - 80].to_vec();
+        // Strip the 8-byte v2 trailing section (4B nft_ranges len=0 + 4B pegs len=0), 8-byte v4 section,
+        // 36-byte empty MSCSNAP5 section, and 32B checksum.
+        let mut v1_body = empty_v4[..empty_v4.len() - 84].to_vec();
         v1_body[7] = b'1';
         let v1_digest = mastercoin_wire::hash::sha256(&v1_body);
         v1_body.extend_from_slice(&v1_digest);
         let restored_v1 = OmniState::from_snapshot_bytes(&v1_body).expect("restore MSCSNAP1");
         assert_eq!(restored_v1, OmniState::new(Network::Regtest));
+
+        // Loading a pre-MSCSNAP5 snapshot must normalize MSC (#1) / TMSC (#2) metadata
+        // to the `omnicored` genesis values while preserving vested totals.
+        let mut stale = OmniState::new(Network::Regtest);
+        {
+            let p1 = stale.properties.get_mut(&1).unwrap();
+            p1.name = "Omni".to_string();
+            p1.issuer = String::new();
+            p1.url = "https://www.omnilayer.org".to_string();
+            p1.total_tokens = 42;
+        }
+        let stale_v5 = stale.to_snapshot_bytes();
+        let mut v4_body = stale_v5[..stale_v5.len() - 68].to_vec();
+        v4_body[7] = b'4';
+        let v4_digest = mastercoin_wire::hash::sha256(&v4_body);
+        v4_body.extend_from_slice(&v4_digest);
+        let restored_v4 = OmniState::from_snapshot_bytes(&v4_body).expect("restore MSCSNAP4");
+        assert_eq!(restored_v4.properties[&1].name, "Omni tokens");
+        assert_eq!(
+            restored_v4.properties[&1].issuer,
+            crate::dex::exodus_address(Network::Regtest)
+        );
+        assert_eq!(restored_v4.properties[&1].url, "http://www.omnilayer.org");
+        assert_eq!(restored_v4.properties[&1].total_tokens, 42);
 
         // Corrupted overlapping NFT range in a validly-checksummed MSCSNAP2 snapshot must be rejected
         let mut bad_nft_state = idx.state.clone();

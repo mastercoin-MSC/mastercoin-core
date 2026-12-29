@@ -197,6 +197,7 @@ pub enum BlockEvent {
     ExodusPurchase { sender: String, invested_sats: u64 },
     /// Class A BTC payment that may settle a pending DEx accept.
     DexPayment {
+        txid: String,
         sender: String,
         outputs: Vec<(String, u64)>,
     },
