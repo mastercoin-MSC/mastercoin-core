@@ -238,8 +238,15 @@ function looksLikeSecret(raw) {
   const lower = trimmed.toLowerCase();
   if (lower.startsWith("mscseed1")) return true;
   if (/^(xprv|yprv|zprv|tprv|uprv|vprv)/i.test(trimmed)) return true;
-  if (/^[0-9a-fA-F]{64}$/.test(trimmed)) return true;
-  const words = trimmed.split(/\s+/).filter(Boolean);
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) return true;
+  if (/mcw[_-]?base64|mcw1|"mnemonic"\s*:|"passphrase"\s*:/i.test(trimmed)) return true;
+  if (/^6P[1-9A-HJ-NP-Za-km-z]{56}$/.test(trimmed)) return true;
+  const hexCompact = trimmed.replace(/^0x/i, "").replace(/[\s:_-]+/g, "");
+  if (/^[0-9a-fA-F]{64}$/.test(hexCompact)) return true;
+  const words = trimmed
+    .split(/[\s,;|/]+/)
+    .map((part) => part.replace(/^\d+[\.\)\:\-]*/, "").replace(/^[^A-Za-z]+|[^A-Za-z]+$/g, ""))
+    .filter(Boolean);
   if (words.length >= 12 && words.every((w) => /^[A-Za-z]+$/.test(w))) return true;
   if (/^[5KL][1-9A-HJ-NP-Za-km-z]{50,51}$/.test(trimmed) && base58CheckPayload(trimmed)) return true;
   return false;
@@ -442,7 +449,7 @@ export function parseEsploraAddress(payload, expectedAddress) {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
     return unavailable("mempool.space");
   }
-  if (typeof payload.address === "string" && expectedAddress && payload.address !== expectedAddress) {
+  if (typeof payload.address !== "string" || !expectedAddress || payload.address !== expectedAddress) {
     return unavailable("mempool.space");
   }
   const chain = payload.chain_stats;
@@ -632,10 +639,26 @@ function renderResults(address, result) {
   box.appendChild(btcLine);
 }
 
+export function createLookupSession() {
+  let seq = 0;
+  return {
+    start() {
+      seq += 1;
+      return seq;
+    },
+    isCurrent(id) {
+      return id === seq;
+    },
+  };
+}
+
+const lookupSession = createLookupSession();
+
 async function runLookup() {
   const input = $("lookup-addr");
   const banner = $("lookup-banner");
   if (!input || !banner) return;
+  const seq = lookupSession.start();
   const inspected = inspectLookupInput(input.value);
   banner.classList.remove("hidden", "error");
   clearResults();
@@ -648,6 +671,7 @@ async function runLookup() {
   banner.textContent = "Looking up the address…";
   const provider = createPublicBalanceProvider();
   const result = await provider.lookup(inspected.address);
+  if (!lookupSession.isCurrent(seq)) return;
   if (result.refused) {
     banner.textContent = result.refused.message;
     banner.classList.add("error");

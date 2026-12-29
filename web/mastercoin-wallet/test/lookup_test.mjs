@@ -13,6 +13,7 @@ import {
   parseOmniExplorerBalance,
   parseEsploraAddress,
   createPublicBalanceProvider,
+  createLookupSession,
 } from "../lookup.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -61,6 +62,40 @@ test("secrets, recovery material, and private addresses are refused before any r
 
   const hexKey = inspectLookupInput("11".repeat(32));
   assert.equal(hexKey.reason, "secret");
+  assert.equal(hexKey.clear, true);
+
+  const commaPhrase = inspectLookupInput(
+    "abandon, abandon, abandon, abandon, abandon, abandon, abandon, abandon, abandon, abandon, abandon, about"
+  );
+  assert.equal(commaPhrase.reason, "secret");
+  assert.equal(commaPhrase.clear, true);
+
+  const numbered = inspectLookupInput(
+    "1. abandon 2. abandon 3. abandon 4. abandon 5. abandon 6. abandon 7. abandon 8. abandon 9. abandon 10. abandon 11. abandon 12. about"
+  );
+  assert.equal(numbered.reason, "secret");
+  assert.equal(numbered.clear, true);
+
+  const punctuated = inspectLookupInput(
+    "abandon; abandon; abandon; abandon; abandon; abandon; abandon; abandon; abandon; abandon; abandon; about"
+  );
+  assert.equal(punctuated.reason, "secret");
+
+  const oxHex = inspectLookupInput("0x" + "11".repeat(32));
+  assert.equal(oxHex.reason, "secret");
+  assert.equal(oxHex.clear, true);
+
+  const spacedHex = inspectLookupInput(("11 ".repeat(32)).trim());
+  assert.equal(spacedHex.reason, "secret");
+  assert.equal(spacedHex.clear, true);
+
+  const vaultJson = inspectLookupInput('{"mcw_base64":"AAAA","v":1}');
+  assert.equal(vaultJson.reason, "secret");
+  assert.equal(vaultJson.clear, true);
+
+  const bip38 = inspectLookupInput("6PRVWUbkzzsbcVac2qwfssoUJAN1Xhrg6bNk8J7Nzm5H7kxEbn2Nh2ZoGg");
+  assert.equal(bip38.reason, "secret");
+  assert.equal(bip38.clear, true);
 
   const priv = inspectLookupInput("msc1qqqqexample");
   assert.equal(priv.reason, "private");
@@ -166,6 +201,24 @@ test("Esplora parser uses integer sats and rejects malformed stats", () => {
   assert.equal(ok.confirmedFormatted, "2.16467774");
 
   assert.equal(parseEsploraAddress({ chain_stats: {} }, EXODUS).status, "unavailable");
+  assert.equal(
+    parseEsploraAddress(
+      { chain_stats: { funded_txo_sum: 10, spent_txo_sum: 1 }, mempool_stats: { funded_txo_sum: 0, spent_txo_sum: 0 } },
+      EXODUS
+    ).status,
+    "unavailable"
+  );
+  assert.equal(
+    parseEsploraAddress(
+      {
+        address: "",
+        chain_stats: { funded_txo_sum: 10, spent_txo_sum: 1 },
+        mempool_stats: { funded_txo_sum: 0, spent_txo_sum: 0 },
+      },
+      EXODUS
+    ).status,
+    "unavailable"
+  );
   assert.equal(
     parseEsploraAddress(
       { address: EXODUS, chain_stats: { funded_txo_sum: 1, spent_txo_sum: 2 } },
@@ -286,4 +339,33 @@ test("lookup page is isolated from the key-handling wallet page", () => {
   assert.ok(buildSh.includes("lookup.js"));
   assert.ok(headers.includes("/lookup.html"));
   assert.ok(headers.includes("https://api.omniexplorer.info"));
+});
+
+test("stale lookup generations cannot overwrite a later lookup", () => {
+  const session = createLookupSession();
+  const first = session.start();
+  const second = session.start();
+  assert.equal(session.isCurrent(first), false);
+  assert.equal(session.isCurrent(second), true);
+  const third = session.start();
+  assert.equal(session.isCurrent(second), false);
+  assert.equal(session.isCurrent(third), true);
+});
+
+test("_headers gives every path the wallet CSP and lookup paths only the lookup CSP", () => {
+  const headers = fs.readFileSync(path.join(webDir, "_headers"), "utf8");
+  const star = headers.split("/lookup")[0];
+  assert.match(star, /^\/\*/m);
+  assert.ok(star.includes("connect-src 'self'"));
+  assert.ok(star.includes("wasm-unsafe-eval"));
+  assert.ok(!star.includes("api.omniexplorer.info"));
+  for (const pathRule of ["/lookup\n", "/lookup.html\n", "/lookup/\n"]) {
+    const idx = headers.indexOf(pathRule);
+    assert.ok(idx !== -1, `_headers missing ${pathRule.trim()} rule`);
+    const block = headers.slice(idx, idx + 500);
+    assert.ok(block.includes("! Content-Security-Policy"), `${pathRule.trim()} must detach the default CSP`);
+    assert.ok(block.includes("connect-src https://api.omniexplorer.info https://mempool.space"));
+    assert.ok(!block.includes("connect-src 'self'"));
+    assert.ok(!block.includes("wasm-unsafe-eval"));
+  }
 });
