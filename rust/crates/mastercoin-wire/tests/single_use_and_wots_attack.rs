@@ -418,3 +418,21 @@ fn alexis7_stale_lockfile_does_not_block_and_hardlinked_alias_shares_one_lock() 
     }
     let _ = std::fs::remove_file(&path);
 }
+
+#[cfg(unix)]
+#[test]
+fn symlink_store_path_is_refused_on_open() {
+    let real = temp_store_path("nofollow-real");
+    let link = temp_store_path("nofollow-link");
+    SingleUseStore::create(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert!(
+        SingleUseStore::open(&link).is_err(),
+        "SingleUseStore::open must refuse a symlink path (O_NOFOLLOW)"
+    );
+    // The real store remains usable.
+    let store = SingleUseStore::open(&real).unwrap();
+    assert!(store.claim_burn_once(nonce(0x91)).is_ok());
+    let _ = std::fs::remove_file(&link);
+    let _ = std::fs::remove_file(&real);
+}
