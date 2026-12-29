@@ -4,7 +4,9 @@ Zero-install, non-custodial browser wallet running the audited `std`-only Rust c
 
 Works on **macOS, Linux, Windows, Android, and iOS** browsers and deploys directly to **Cloudflare Workers Static Assets**.
 
-Unlocked wallets show a canonical Signet `smsc1` receive address derived from the wallet secret, can import `mastercoin-private-sender` note packets, and compute the unspent private balance in the browser. Live Signet pool sync is not exposed by the public Signet API and this page keeps `connect-src 'self'`, so spent status is checked by importing the same private-pool WAL file the CLI uses. Until that file is imported, any shown private balance is labeled unverified.
+Unlocked wallets show a canonical Signet `smsc1` receive address derived from the wallet secret, can import `mastercoin-private-sender` note packets, and compute the unspent private balance in the browser. Live Signet pool sync is not exposed by the public Signet API and this page keeps `connect-src 'self'`, so spent status is checked only against a private-pool WAL file the user imports. Until that file is imported, the shown amounts come only from the imported note packets.
+
+`lookup.html` is a separate read-only page. It checks a pasted mainnet Bitcoin address locally, then asks OmniExplorer for Mastercoin-layer tokens and mempool.space for bitcoin. It does not load the wallet vault or WASM key module. The wallet page keeps `connect-src 'self'`.
 
 ## Build & Test Locally
 
@@ -18,6 +20,7 @@ bash web/mastercoin-wallet/build.sh
 
 # 3. Run live Node.js WebAssembly smoke test against compiled .wasm
 node web/mastercoin-wallet/test/wasm_smoke.mjs
+node --test web/mastercoin-wallet/test/lookup_test.mjs
 ```
 
 ## Deploy to GitHub Pages (`wallet.mastercoin.org`)

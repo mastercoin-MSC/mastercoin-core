@@ -27,7 +27,7 @@ pub use lamport::{find_equivocation, LamportPublic, LamportSecret, LamportSignat
 pub use machine::{DisputeEvent, DisputeMachine, DisputeState, Settlement};
 pub use network::{require_local_rpc, require_test_network};
 pub use script::script_op_count;
-pub use setup::SetupAuth;
+pub use setup::{SetupCommittee, MAX_SETUP_COMMITTEE, SETUP_N};
 pub use txgraph::{
     build_assert_tx, build_disprove_tx, build_operator_bypass_tx, build_payout_tx, build_recover_tx,
     open_claim, RoleKeys, VaultGraph, FEE_SATS, T_CHALLENGE, T_RECOVER, VAULT_VALUE_SATS,

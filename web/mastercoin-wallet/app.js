@@ -545,11 +545,11 @@ function renderPrivateBalance(balance) {
     return;
   }
   if (!balance.wal_checked) {
-    status.textContent = "Unverified private balance. These notes have not been checked against chain sync data.";
-    status.className = "quiet-note balance-unverified";
+    status.textContent = "These amounts come only from the note packets you imported. Spent status has not been checked against a WAL file.";
+    status.className = "quiet-note balance-notes-only";
   } else {
-    status.textContent = "Private balance checked against the imported chain sync file.";
-    status.className = "quiet-note balance-verified";
+    status.textContent = "Spent status was checked against the private-pool WAL file you imported. This page did not fetch chain data.";
+    status.className = "quiet-note balance-imported-wal";
   }
   const assets = Array.isArray(balance.assets) ? balance.assets : [];
   if (assets.length === 0) {
@@ -565,8 +565,10 @@ function renderPrivateBalance(balance) {
     const name = document.createElement("span");
     name.textContent = row.asset === 1 ? "MSC" : row.name || `property ${row.asset}`;
     const amt = document.createElement("strong");
-    const verified = balance.wal_checked ? "verified" : "unverified";
-    amt.textContent = `${formatAtomicMsc(row.unspent_atomic)} (${verified})`;
+    const source = balance.wal_checked
+      ? "checked against your imported WAL"
+      : "from imported notes only";
+    amt.textContent = `${formatAtomicMsc(row.unspent_atomic)} (${source})`;
     el.append(name, amt);
     list.append(el);
   }
@@ -1295,7 +1297,7 @@ async function boot() {
         wasm.privateImportNote(session.handle, packet);
         await persistPrivateNotes();
         renderPrivateBalance(wasm.privateBalance(session.handle));
-        showBanner("Note packet imported. Balance is unverified until a chain sync file is imported.");
+        showBanner("Note packet imported. Amounts come from that packet until you import a WAL file.");
       } catch (e) {
         showBanner(e.message, true);
       } finally {
@@ -1312,7 +1314,7 @@ async function boot() {
         wasm.privateSyncWal(session.handle, walHex);
         await persistPrivateNotes();
         renderPrivateBalance(wasm.privateBalance(session.handle));
-        showBanner("Chain sync file imported. Private balance is now checked against that data.");
+        showBanner("Imported WAL file checked. Spent status comes from that file, not from a live chain lookup.");
       } catch (e) {
         showBanner(e.message, true);
       } finally {

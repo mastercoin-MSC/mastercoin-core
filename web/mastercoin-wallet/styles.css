@@ -154,8 +154,8 @@ h2 { margin: 0.15rem 0 0.55rem; font-size: clamp(1.55rem, 3vw, 2.05rem); letter-
 .quiet-note.on-brand { color: #ffd2b3; }
 .private-balance-card { background: var(--sheet); }
 .balance-row { display: flex; justify-content: space-between; gap: 1rem; }
-.balance-unverified { color: var(--copper); font-weight: 700; }
-.balance-verified { color: var(--brand); font-weight: 700; }
+.balance-notes-only { color: var(--copper); font-weight: 700; }
+.balance-imported-wal { color: var(--brand); font-weight: 700; }
 
 .welcome-sheet {
   background: linear-gradient(160deg, var(--brand-2), var(--brand) 58%);
@@ -169,6 +169,13 @@ h2 { margin: 0.15rem 0 0.55rem; font-size: clamp(1.55rem, 3vw, 2.05rem); letter-
 .welcome-sheet .btn.secondary {
   color: var(--brand-ink);
   box-shadow: inset 0 0 0 1.5px rgba(244, 239, 230, 0.4);
+}
+a.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-decoration: none;
+  text-align: center;
 }
 .welcome-sheet .btn.danger {
   color: #ffd2b3;
@@ -510,3 +517,18 @@ input:focus, textarea:focus, select:focus, button:focus-visible, a:focus-visible
   .sheet { max-width: none; }
   .wallet-card, .settings-card { padding: 22px; }
 }
+
+.lookup-sheet { max-width: 640px; }
+.lookup-sheet .lede + .lede { margin-top: 0.7rem; }
+.lookup-sheet .banner { width: auto; margin: 1rem 0 0; }
+.lookup-results { display: grid; gap: 0.7rem; margin-top: 1rem; }
+.lookup-results h3 { margin: 0.4rem 0 0; font-size: 1.05rem; }
+.lookup-list { display: grid; border: 1px solid var(--line); border-radius: 1rem; overflow: hidden; }
+.lookup-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.8rem 0.95rem;
+  border-bottom: 1px solid var(--line);
+}
+.lookup-row:last-child { border-bottom: 0; }

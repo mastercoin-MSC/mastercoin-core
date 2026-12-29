@@ -359,3 +359,5 @@ assert.equal(restored.address, created.address);
 readAndFree(e.wasm_wallet_lock(restored.handle));
 
 console.log(`PASS: Mastercoin WASM live Node.js smoke test (${(bytes.length / 1024).toFixed(1)} KiB .wasm)`);
+
+await import("./lookup_test.mjs");

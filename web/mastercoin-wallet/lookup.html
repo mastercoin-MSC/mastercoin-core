@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <meta name="theme-color" content="#0c3b44" />
+  <meta name="referrer" content="no-referrer" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src https://api.omniexplorer.info https://mempool.space; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'" />
+  <title>Look up a balance · Mastercoin</title>
+  <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="app" id="app-lookup">
+    <header class="topbar">
+      <div class="brand">
+        <span class="logo-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" width="32" height="32"><rect width="32" height="32" rx="10" fill="currentColor"/><path d="M8 22V10h3.2l4.8 7.2L20.8 10H24v12h-2.7v-7.1L16.8 22h-1.6l-4.5-7.1V22H8z" fill="#f4efe6"/></svg>
+        </span>
+        <div>
+          <h1>Mastercoin</h1>
+          <p class="brand-sub">Read-only balance lookup</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <a class="text-btn" href="./index.html">Back to wallet</a>
+      </div>
+    </header>
+
+    <main class="shell">
+      <section class="sheet lookup-sheet">
+        <p class="kicker">Read-only</p>
+        <h2>Look up a balance</h2>
+        <p class="lede">Paste any regular mainnet Bitcoin address. No wallet, keys, or passphrase are needed. This page cannot open a saved wallet or move funds.</p>
+        <p class="lede">The address is sent to OmniExplorer for Mastercoin-layer tokens and to mempool.space for bitcoin. Amounts below are reported by those services.</p>
+        <p class="lede">Prototype private addresses have no public balance to look up.</p>
+        <form id="lookup-form" class="stack" autocomplete="off">
+          <label>Bitcoin address
+            <input type="text" id="lookup-addr" placeholder="1…, 3…, or bc1…" spellcheck="false" autocomplete="off" autocapitalize="off" />
+          </label>
+          <button type="submit" class="btn primary wide" id="btn-lookup">Look up balance</button>
+        </form>
+        <div id="lookup-banner" class="banner hidden" role="status"></div>
+        <div id="lookup-results" class="lookup-results hidden"></div>
+      </section>
+    </main>
+  </div>
+  <script type="module" src="./lookup.js"></script>
+</body>
+</html>

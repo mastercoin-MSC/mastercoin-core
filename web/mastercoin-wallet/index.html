@@ -62,6 +62,7 @@
             <button type="button" class="btn primary wide" data-auth-tab="create" id="btn-start-create">Create wallet</button>
             <button type="button" class="btn secondary wide" data-auth-tab="restore" id="btn-start-restore">Restore wallet</button>
             <button type="button" class="btn secondary wide hidden" data-auth-tab="unlock" id="tab-unlock">Open saved wallet</button>
+            <a class="btn secondary wide" href="./lookup.html">Look up a balance</a>
           </div>
         </div>
 
@@ -87,6 +88,7 @@
             <input type="password" id="unlock-pass" required autocomplete="current-password" spellcheck="false" autocapitalize="off" />
           </label>
           <button type="submit" class="btn primary wide">Open wallet</button>
+          <a class="btn secondary wide" href="./lookup.html">Look up a balance</a>
           <button type="button" class="btn secondary wide" data-auth-tab="remove-saved" id="btn-start-remove-saved">Remove saved wallet</button>
         </form>
 
@@ -149,7 +151,8 @@
               <span class="chip">Test preview</span>
               <h2>Your wallet</h2>
             </div>
-            <p class="preview-line">Signet private receive uses a canonical smsc1 address. Sending is not available in this wallet yet.</p>
+            <p class="preview-line">Signet private receive uses a canonical smsc1 address. Sending is not available in this wallet yet. You can look up a public address on a separate read-only page.</p>
+            <a class="btn secondary" href="./lookup.html">Look up a balance</a>
             <p class="quiet-note on-brand">Signet smsc1 receive address</p>
             <label class="sr-only" for="primary-addr">Signet smsc1 receive address</label>
             <textarea id="primary-addr" class="sr-only" readonly tabindex="-1"></textarea>
@@ -169,7 +172,7 @@
             <label>Import chain sync file
               <input type="file" id="wal-sync-file" accept=".dat,.txt,.hex,text/plain" />
             </label>
-            <p class="quiet-note">Live Signet sync is not available from this page. Import the same private-pool WAL file the CLI uses. Until that file is checked, any shown amount is unverified.</p>
+            <p class="quiet-note">Live Signet sync is not available from this page. Import the same private-pool WAL file the CLI uses. Until you import that file, the amounts below come only from the note packets you imported.</p>
           </div>
           <div class="action-tiles">
             <article class="action-tile">
@@ -266,7 +269,7 @@
     </header>
     <article class="dev-doc">
       <h2>About this wallet</h2>
-      <p>This is a browser wallet. Keys are created here and sealed with your passphrase. The site does not look up balances or send payments.</p>
+      <p>This is a browser wallet. Keys are created here and sealed with your passphrase. The wallet itself does not send payments. A separate read-only page can look up a public Bitcoin address. That page never opens the saved wallet.</p>
       <p id="about-engine">Starting…</p>
       <p>The Signet receive address is a canonical smsc1 address derived from this wallet. The prototype pool address stays available so existing saved wallets keep opening. Extra v2 addresses are signet-only until an outside audit.</p>
       <p>After the first visit, the wallet can open offline.</p>
