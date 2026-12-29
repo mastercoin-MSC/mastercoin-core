@@ -235,7 +235,7 @@ Normative specifications: [BITVM-BRIDGE.md](BITVM-BRIDGE.md), [BITVM-WATCHER-DES
 
 ### 5.7 Zero-Dependency (`std`-Only) Rust Workspace & Standalone L1 Indexer (`rust/`)
 
-To eliminate external `crates.io` supply-chain attacks and ensure reproducible offline/sandboxed builds everywhere, the entire modern Mastercoin stack is implemented across **18 pure-Rust (`std`-only) workspace crates** (`rust/Cargo.toml`):
+To eliminate external `crates.io` supply-chain attacks and ensure reproducible offline/sandboxed builds everywhere, the entire modern Mastercoin stack is implemented across **19 pure-Rust (`std`-only) workspace crates** (`rust/Cargo.toml`):
 
 | Crate | Role |
 |---|---|

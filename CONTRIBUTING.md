@@ -93,16 +93,18 @@ You do **not** need to build the full C++ daemon if you are working purely on
 the Rust workspace, tooling, or documentation:
 
 - **`rust/crates/` (23-crate Rust workspace — fastest newcomer entry):**
-  18 pure-`std` crates with **zero external `crates.io` dependencies**
+  19 pure-`std` crates with **zero external `crates.io` dependencies**
   (`mastercoin-wire`, `mastercoin-tx`, `mastercoin-proxy`,
-  `mastercoin-indexer`, `mastercoin-escrow`, `mastercoin-sponsor`,
-  `mastercoin-issuer`, `mastercoin-shielded`, `mastercoin-swap`,
-  `mastercoin-desktop`, `mastercoin-mcp`, `mastercoin-mobile-ffi`,
-  `mastercoin-pqsb`, `mastercoin-wasm`, `mastercoin-hyperliquid`,
-  `mastercoin-perps`, `mastercoin-badge`, `mastercoin-record-vault`) plus 5 isolated Plonky3 STARK
-  boundary crates (`mastercoin-stark`, `mastercoin-ledger-core`,
-  `mastercoin-consensus-ffi`, `mastercoin-private-sender`,
-  `mastercoin-batcher`, pinned in `rust/Cargo.lock` and enforced by
+  `mastercoin-indexer`, `mastercoin-escrow`, `mastercoin-channel-escrow`,
+  `mastercoin-sponsor`, `mastercoin-issuer`, `mastercoin-shielded`,
+  `mastercoin-swap`, `mastercoin-desktop`, `mastercoin-mcp`,
+  `mastercoin-mobile-ffi`, `mastercoin-pqsb`, `mastercoin-wasm`,
+  `mastercoin-hyperliquid`, `mastercoin-perps`, `mastercoin-badge`,
+  `mastercoin-record-vault`) plus
+  5 isolated Plonky3 STARK boundary crates (`mastercoin-stark`,
+  `mastercoin-ledger-core`, `mastercoin-consensus-ffi`,
+  `mastercoin-private-sender`, `mastercoin-batcher`, pinned in
+  `rust/Cargo.lock` and enforced by
   `contrib/mastercoin/tools/audit_codebase_cohesion.py`).
 - **`contrib/mastercoin/`:** Hybrid-PQ shielded proof-of-concept (`poc/`,
   `poc-rs/`), QSB GPU grinders (`qsb/`), Web UI assets (`ui/`), and
