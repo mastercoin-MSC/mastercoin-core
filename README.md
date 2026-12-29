@@ -169,7 +169,7 @@ python3 test/functional/test_runner.py \
   omni_nonfungibletokens.py omni_peg_phase_b.py omni_peg_reorg.py \
   omni_qsb_address.py omni_qsb_roundtrip.py omni_referenceamount.py \
   omni_reorg.py omni_rest.py omni_rpclogging.py omni_safeaddress.py \
-  omni_sendtomany_limit.py omni_signet.py omni_stov1.py
+  omni_sendtomany_limit.py omni_signet.py omni_freeze_class_b_signet.py omni_stov1.py
 ```
 
 *(Note: `omni_freedexspec.py` skips automatically when compiled without BDB.

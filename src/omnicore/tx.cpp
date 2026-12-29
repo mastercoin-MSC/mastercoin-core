@@ -1145,8 +1145,12 @@ bool TrailingBytesAreZero(const unsigned char* packet, unsigned int packet_size,
 /**
  * Decode the virtual-reference address used by freeze and unfreeze.
  *
- * The pre-set receiver is the Class B/C reference address. It is never a
- * valid fallback: every failing path clears it and returns false.
+ * The pre-set receiver is the Class B/C reference address. Packets of at
+ * least 37 bytes that fail to decode clear it and return false. Packets
+ * shorter than 37 bytes are rejected by interpret_FreezeTokens and
+ * interpret_UnfreezeTokens before this decoder runs, matching v0.12.0.1,
+ * which also leaves the pre-set receiver in place. Callers ignore the
+ * receiver when interpret_Transaction returns false.
  *
  * Where witness is inactive, v0.12.0.1 accepts any payload of at least 37
  * bytes and decodes the legacy hash160 at offset 16. Trailing bytes are

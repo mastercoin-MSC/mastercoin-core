@@ -379,6 +379,7 @@ BASE_SCRIPTS = [
     'omni_rpclogging.py',
     'omni_funded_send.py',
     'omni_signet.py',
+    'omni_freeze_class_b_signet.py',
     'omni_qsb_address.py',
     'omni_qsb_roundtrip.py',
     'omni_crowdsale.py',
