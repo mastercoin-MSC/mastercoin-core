@@ -273,8 +273,16 @@
     return value;
   }
 
+  function utf8ByteLength(value) {
+    return te.encode(value).length;
+  }
+
   function requireAttrToken(value, label, max) {
-    if (typeof value !== "string" || value.length < 1 || value.length > max) {
+    if (typeof value !== "string") {
+      throw new Error(label + " must be 1..=" + max + " bytes");
+    }
+    const nbytes = utf8ByteLength(value);
+    if (nbytes < 1 || nbytes > max) {
       throw new Error(label + " must be 1..=" + max + " bytes");
     }
     for (let i = 0; i < value.length; i++) {
@@ -479,7 +487,13 @@
       if (bytesToHex(computed) !== rootHex) {
         return fail("TAMPERED", "RFC 9162 Merkle root mismatch", { domain, root_hex: rootHex });
       }
-      if (bundle.legal_hold) {
+      if (
+        Object.prototype.hasOwnProperty.call(bundle, "legal_hold") &&
+        typeof bundle.legal_hold !== "boolean"
+      ) {
+        return fail("TAMPERED", "legal_hold must be a JSON boolean", { domain, root_hex: rootHex });
+      }
+      if (bundle.legal_hold === true) {
         return {
           state: "LEGAL-HOLD",
           valid: true,

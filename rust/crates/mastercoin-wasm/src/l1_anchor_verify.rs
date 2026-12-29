@@ -12,7 +12,10 @@ use mastercoin_wire::ductor_anchor::{
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::hex;
 
-use crate::{json_escape, json_opt_object, json_opt_str, json_opt_str_array, json_opt_u64};
+use crate::{
+    find_json_key_value_checked, is_json_null, json_escape, json_opt_bool, json_opt_object,
+    json_opt_str, json_opt_str_array, json_opt_u64,
+};
 
 /// Canonical Sovereign Vault witnessing profile hashed into `DCAN` `profile_digest`.
 pub const SOVEREIGN_VAULT_DOMAIN: &str = "mastercoin-sovereign-vault/v1";
@@ -170,6 +173,25 @@ fn first_u64(sources: &[&str], key: &str) -> Result<Option<u64>, String> {
     Ok(None)
 }
 
+fn require_boolean_legal_hold(json: &str) -> Result<(), String> {
+    let Some(val) = find_json_key_value_checked(json, "legal_hold")? else {
+        return Ok(());
+    };
+    if is_json_null(val) {
+        return Err("'legal_hold' must be a JSON boolean".to_string());
+    }
+    json_opt_bool(json, "legal_hold")?;
+    Ok(())
+}
+
+fn check_legal_hold_fields(params_json: &str) -> Result<(), String> {
+    require_boolean_legal_hold(params_json)?;
+    if let Some(proof) = json_opt_object(params_json, "proof")? {
+        require_boolean_legal_hold(proof)?;
+    }
+    Ok(())
+}
+
 fn load_request(params_json: &str) -> Result<VerifyRequest, String> {
     let nested_proof = json_opt_object(params_json, "proof")?;
     let nested_disclosed = match nested_proof {
@@ -279,6 +301,9 @@ pub fn verify_l1_anchor_impl(params_json: &str) -> Result<String, String> {
     let trimmed = params_json.trim();
     if !trimmed.starts_with('{') {
         return Ok(fail_json("", "", "params_json must be a JSON object"));
+    }
+    if let Err(e) = check_legal_hold_fields(trimmed) {
+        return Ok(fail_json("", "", &e));
     }
     match load_request(trimmed) {
         Ok(req) => match verify_request(&req) {
@@ -543,7 +568,7 @@ mod tests {
             seen += 1;
             rest = &rest[id_end..];
         }
-        assert!(seen >= 11, "expected shared negative vectors, got {seen}");
+        assert!(seen >= 14, "expected shared negative vectors, got {seen}");
     }
 
     #[test]

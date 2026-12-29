@@ -98,6 +98,18 @@ for (const negative of vectors.negatives) {
   assert.equal(result.valid, false, negative.id);
   assert.equal(result.state, "TAMPERED", negative.id);
 }
+assert.ok(
+  vectors.negatives.some((n) => n.id === "utf8_oversized_name"),
+  "missing utf8_oversized_name regression"
+);
+assert.ok(
+  vectors.negatives.some((n) => n.id === "utf8_oversized_value"),
+  "missing utf8_oversized_value regression"
+);
+assert.ok(
+  vectors.negatives.some((n) => n.id === "legal_hold_string_false"),
+  "missing legal_hold_string_false regression"
+);
 
 console.log("sovereign-vault-demo smoke: PASS");
 console.log("  create -> anchor -> selective-proof -> verify: PASS");

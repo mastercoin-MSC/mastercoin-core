@@ -76,6 +76,8 @@ Canonical encodings accepted by both the JS fallback and the Rust verifier:
 
 - `index` and `count` are JSON integers
 - `salt_hex` is 64 lowercase hex characters
+- attribute `name` / `value` and `domain` are capped by UTF-8 byte length (64 / 256 / 128)
+- `legal_hold`, when present, is a JSON boolean
 - Class C scripts are the canonical 75-byte direct-push form (`6a49…`)
 
 Shared negative vectors live in `test/canonical_vectors.json`.
