@@ -411,8 +411,43 @@ pub fn open_record_bundle(owner_sk: &SecretKey, bundle: &RecordBundle) -> Result
     decode_records(&pt)
 }
 
-pub fn place_legal_hold(bundle: &mut RecordBundle, hold: LegalHoldAttestation) -> Result<()> {
+fn require_trusted_authority(authority: &[u8; 33], trusted: &[[u8; 33]]) -> Result<()> {
+    if trusted.is_empty() {
+        return Err(RecordVaultError::InvalidInput(
+            "trusted_hold_authorities must be supplied and non-empty".into(),
+        ));
+    }
+    if !trusted.iter().any(|pk| pk == authority) {
+        return Err(RecordVaultError::InvalidSignature(
+            "hold authority is not in the trusted authority set".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn hold_chain_event(hold: &LegalHoldAttestation) -> Vec<u8> {
+    let mut event = Vec::new();
+    push_lp_str(&mut event, "legal-hold");
+    event.extend_from_slice(&hold.canonical_payload());
+    event.extend_from_slice(&hold.signature_der);
+    event
+}
+
+fn release_chain_event(release: &LegalHoldRelease) -> Vec<u8> {
+    let mut event = Vec::new();
+    push_lp_str(&mut event, "legal-release");
+    event.extend_from_slice(&release.canonical_payload());
+    event.extend_from_slice(&release.signature_der);
+    event
+}
+
+pub fn place_legal_hold(
+    bundle: &mut RecordBundle,
+    hold: LegalHoldAttestation,
+    trusted_hold_authorities: &[[u8; 33]],
+) -> Result<()> {
     hold.verify()?;
+    require_trusted_authority(&hold.authority_pubkey, trusted_hold_authorities)?;
     if hold.bundle_id != bundle.bundle_id {
         return Err(RecordVaultError::InvalidInput(
             "legal hold bundle_id mismatch".into(),
@@ -423,6 +458,7 @@ pub fn place_legal_hold(bundle: &mut RecordBundle, hold: LegalHoldAttestation) -
             "bundle already has an active legal hold".into(),
         ));
     }
+    append_chain(bundle, &hold_chain_event(&hold))?;
     bundle.legal_hold = Some(hold);
     Ok(())
 }
@@ -431,11 +467,16 @@ fn enforce_legal_hold(
     bundle: &RecordBundle,
     release: Option<&LegalHoldRelease>,
     now_unix: u64,
+    trusted_hold_authorities: &[[u8; 33]],
 ) -> Result<()> {
     if let Some(hold) = &bundle.legal_hold {
         hold.verify()?;
+        require_trusted_authority(&hold.authority_pubkey, trusted_hold_authorities)?;
         match release {
-            Some(rel) => rel.verify(hold, now_unix),
+            Some(rel) => {
+                require_trusted_authority(&rel.authority_pubkey, trusted_hold_authorities)?;
+                rel.verify(hold, now_unix)
+            }
             None => Err(RecordVaultError::LegalHoldActive {
                 hold_id: hold.hold_id.clone(),
             }),
@@ -484,6 +525,7 @@ pub fn transfer_record_bundle(
     now_unix: u64,
     entropy: &[u8; 32],
     release: Option<&LegalHoldRelease>,
+    trusted_hold_authorities: &[[u8; 33]],
 ) -> Result<TransferProof> {
     if now_unix == 0 {
         return Err(RecordVaultError::InvalidInput(
@@ -496,7 +538,7 @@ pub fn transfer_record_bundle(
             "unsupported bundle version".into(),
         ));
     }
-    enforce_legal_hold(bundle, release, now_unix)?;
+    enforce_legal_hold(bundle, release, now_unix, trusted_hold_authorities)?;
     let seller_pk = seller_sk.compressed_pubkey();
     let buyer_pk = buyer_sk.compressed_pubkey();
     if seller_pk != bundle.owner_pubkey {
@@ -548,7 +590,8 @@ pub fn transfer_record_bundle(
     next.data_nonce = new_nonce;
     next.data_tag = new_tag;
     next.wrapped_dek = new_wrap;
-    if release.is_some() {
+    if let Some(rel) = release {
+        append_chain(&mut next, &release_chain_event(rel))?;
         next.legal_hold = None;
     }
     let mut event = Vec::new();
@@ -577,7 +620,38 @@ pub fn verify_record_bundle_transfer(
     previous: &RecordBundle,
     proof: &TransferProof,
     buyer_sk: Option<&SecretKey>,
+    now_unix: u64,
+    trusted_hold_authorities: &[[u8; 33]],
+    release: Option<&LegalHoldRelease>,
 ) -> Result<()> {
+    if now_unix == 0 {
+        return Err(RecordVaultError::InvalidInput(
+            "now_unix must be >= 1".into(),
+        ));
+    }
+    enforce_legal_hold(previous, release, now_unix, trusted_hold_authorities)?;
+    if previous.legal_hold.is_some() {
+        if proof.bundle.legal_hold.is_some() {
+            return Err(RecordVaultError::LegalHoldActive {
+                hold_id: previous
+                    .legal_hold
+                    .as_ref()
+                    .map(|h| h.hold_id.clone())
+                    .unwrap_or_default(),
+            });
+        }
+    } else if proof.bundle.legal_hold.is_some() {
+        return Err(RecordVaultError::InvalidInput(
+            "transfer proof must not invent a legal hold".into(),
+        ));
+    }
+    if proof.bundle.chain_hashes.len() < previous.chain_hashes.len()
+        || proof.bundle.chain_hashes[..previous.chain_hashes.len()] != previous.chain_hashes[..]
+    {
+        return Err(RecordVaultError::Replay(
+            "transfer proof provenance chain does not extend the previous bundle".into(),
+        ));
+    }
     if proof.bundle.bundle_id != previous.bundle_id {
         return Err(RecordVaultError::Replay(
             "transfer proof bundle_id does not match previous bundle".into(),
@@ -666,6 +740,7 @@ fn delete_or_burn(
     owner_sk: &SecretKey,
     now_unix: u64,
     release: Option<&LegalHoldRelease>,
+    trusted_hold_authorities: &[[u8; 33]],
     action: &str,
 ) -> Result<RecordBundle> {
     if now_unix == 0 {
@@ -673,7 +748,7 @@ fn delete_or_burn(
             "now_unix must be >= 1".into(),
         ));
     }
-    enforce_legal_hold(bundle, release, now_unix)?;
+    enforce_legal_hold(bundle, release, now_unix, trusted_hold_authorities)?;
     if owner_sk.compressed_pubkey() != bundle.owner_pubkey {
         return Err(RecordVaultError::InvalidSignature(
             "only the current owner may delete or burn the bundle".into(),
@@ -688,7 +763,8 @@ fn delete_or_burn(
     next.ciphertext.clear();
     next.records_commit.clear();
     next.wrapped_dek.ciphertext.clear();
-    if release.is_some() {
+    if let Some(rel) = release {
+        append_chain(&mut next, &release_chain_event(rel))?;
         next.legal_hold = None;
     }
     let mut event = Vec::new();
@@ -703,8 +779,16 @@ pub fn delete_record_bundle(
     owner_sk: &SecretKey,
     now_unix: u64,
     release: Option<&LegalHoldRelease>,
+    trusted_hold_authorities: &[[u8; 33]],
 ) -> Result<RecordBundle> {
-    delete_or_burn(bundle, owner_sk, now_unix, release, "delete")
+    delete_or_burn(
+        bundle,
+        owner_sk,
+        now_unix,
+        release,
+        trusted_hold_authorities,
+        "delete",
+    )
 }
 
 pub fn burn_record_bundle(
@@ -712,8 +796,16 @@ pub fn burn_record_bundle(
     owner_sk: &SecretKey,
     now_unix: u64,
     release: Option<&LegalHoldRelease>,
+    trusted_hold_authorities: &[[u8; 33]],
 ) -> Result<RecordBundle> {
-    delete_or_burn(bundle, owner_sk, now_unix, release, "burn")
+    delete_or_burn(
+        bundle,
+        owner_sk,
+        now_unix,
+        release,
+        trusted_hold_authorities,
+        "burn",
+    )
 }
 
 pub fn lookup_commitment<'a>(

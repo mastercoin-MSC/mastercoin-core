@@ -144,6 +144,13 @@ chain from Seller to Buyer.
 
 ### 4.2 Fail-closed legal-hold fence
 
+Hold placement and any held-bundle operation MUST receive a non-empty
+`trusted_hold_authorities` set. A self-asserted authority that is not in
+that set MUST fail closed. Placing a hold appends a `legal-hold` leaf to
+the DCAN provenance chain; a release appends a `legal-release` leaf.
+`verify_record_bundle_transfer` MUST enforce the previous bundle's hold
+and MUST reject a hold-stripped proof against a held previous bundle.
+
 If `legal_hold` is present and active:
 
 - `transfer_record_bundle` MUST reject
@@ -233,7 +240,11 @@ records. Grants that list `*` or empty scopes fail closed.
 ### 5.2 `verify_agent_claim`
 
 Inputs: token, requested `record_id`, requested `claim_field`, presented
-field value, `now_unix`, current `epoch`, revocation list.
+field value, `now_unix`, verifier-supplied `trusted_epoch`, and a list of
+owner-signed revocation objects. Missing `trusted_epoch` or missing
+revocation list MUST fail closed. Each revocation signature MUST verify.
+The epoch MUST NOT default from the possibly stale bundle, and the
+revocation list MUST NOT default to empty.
 
 Fail closed if:
 
@@ -289,7 +300,9 @@ nullifier = tagged_hash(".../perk-redeem",
     pass_id || perk_id || holder_address || redemption_index_be32)
 ```
 
-The caller supplies the set of previously accepted nullifiers.
+The issuer ledger is the only spent-nullifier source. A redeemer-supplied
+`spent_nullifiers` set MUST be refused. Verification and redemption MUST
+pin `issuer_pubkey`; a self-issued pass MUST fail closed.
 Reject if:
 
 - Pass fails verification

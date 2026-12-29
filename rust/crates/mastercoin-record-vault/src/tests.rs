@@ -12,7 +12,7 @@ use crate::bundle::{
 };
 use crate::crypto::hex_encode;
 use crate::error::RecordVaultError;
-use crate::loyalty::{issue_loyalty_pass, redeem_perk, verify_loyalty_pass};
+use crate::loyalty::{issue_loyalty_pass, redeem_perk, verify_loyalty_pass, PerkLedger};
 
 fn sk(byte: u8) -> SecretKey {
     SecretKey::from_bytes([byte; 32], Network::Mainnet).expect("sk")
@@ -72,9 +72,18 @@ fn create_open_and_transfer_round_trip() {
     let opened = open_record_bundle(&seller, &bundle).expect("open");
     assert_eq!(opened.len(), 3);
     let buyer = sk(0x44);
-    let proof = transfer_record_bundle(&bundle, &seller, &buyer, 1_700_000_100, &[0x55; 32], None)
-        .expect("transfer");
-    verify_record_bundle_transfer(&bundle, &proof, Some(&buyer)).expect("verify");
+    let proof = transfer_record_bundle(
+        &bundle,
+        &seller,
+        &buyer,
+        1_700_000_100,
+        &[0x55; 32],
+        None,
+        &[],
+    )
+    .expect("transfer");
+    verify_record_bundle_transfer(&bundle, &proof, Some(&buyer), 1_700_000_100, &[], None)
+        .expect("verify");
     let buyer_opened = open_record_bundle(&buyer, &proof.bundle).expect("buyer open");
     assert_eq!(buyer_opened[1].fields[0].value, "2027-12-31");
     assert_eq!(proof.dcan_payload.len(), 65);
@@ -95,17 +104,26 @@ fn legal_hold_blocks_transfer_delete_and_burn() {
     }
     .sign(&authority)
     .unwrap();
-    place_legal_hold(&mut bundle, hold).unwrap();
+    let trusted = [authority.compressed_pubkey()];
+    place_legal_hold(&mut bundle, hold, &trusted).unwrap();
 
     let buyer = sk(0x44);
-    let err = transfer_record_bundle(&bundle, &owner, &buyer, 1_700_000_100, &[0x55; 32], None)
-        .unwrap_err();
+    let err = transfer_record_bundle(
+        &bundle,
+        &owner,
+        &buyer,
+        1_700_000_100,
+        &[0x55; 32],
+        None,
+        &trusted,
+    )
+    .unwrap_err();
     assert!(matches!(err, RecordVaultError::LegalHoldActive { .. }));
 
-    let err = delete_record_bundle(&bundle, &owner, 1_700_000_100, None).unwrap_err();
+    let err = delete_record_bundle(&bundle, &owner, 1_700_000_100, None, &trusted).unwrap_err();
     assert!(matches!(err, RecordVaultError::LegalHoldActive { .. }));
 
-    let err = burn_record_bundle(&bundle, &owner, 1_700_000_100, None).unwrap_err();
+    let err = burn_record_bundle(&bundle, &owner, 1_700_000_100, None, &trusted).unwrap_err();
     assert!(matches!(err, RecordVaultError::LegalHoldActive { .. }));
 }
 
@@ -124,7 +142,8 @@ fn forged_or_mismatched_release_cannot_bypass_hold() {
     }
     .sign(&authority)
     .unwrap();
-    place_legal_hold(&mut bundle, hold.clone()).unwrap();
+    let trusted = [authority.compressed_pubkey()];
+    place_legal_hold(&mut bundle, hold.clone(), &trusted).unwrap();
 
     let forged = LegalHoldRelease {
         hold_id: hold.hold_id.clone(),
@@ -142,7 +161,8 @@ fn forged_or_mismatched_release_cannot_bypass_hold() {
         &buyer,
         1_700_000_100,
         &[0x55; 32],
-        Some(&forged)
+        Some(&forged),
+        &trusted,
     )
     .is_err());
 
@@ -156,7 +176,9 @@ fn forged_or_mismatched_release_cannot_bypass_hold() {
     .sign(&authority)
     .unwrap();
     tampered.signature_der[4] ^= 0xff;
-    assert!(delete_record_bundle(&bundle, &owner, 1_700_000_100, Some(&tampered)).is_err());
+    assert!(
+        delete_record_bundle(&bundle, &owner, 1_700_000_100, Some(&tampered), &trusted).is_err()
+    );
 
     let good = LegalHoldRelease {
         hold_id: hold.hold_id,
@@ -174,6 +196,7 @@ fn forged_or_mismatched_release_cannot_bypass_hold() {
         1_700_000_100,
         &[0x55; 32],
         Some(&good),
+        &trusted,
     )
     .expect("authorized release");
 }
@@ -182,16 +205,40 @@ fn forged_or_mismatched_release_cannot_bypass_hold() {
 fn replay_tamper_cross_bundle_and_wrong_buyer_fail() {
     let (seller, bundle) = fresh_bundle();
     let buyer = sk(0x44);
-    let proof =
-        transfer_record_bundle(&bundle, &seller, &buyer, 1_700_000_100, &[0x55; 32], None).unwrap();
+    let proof = transfer_record_bundle(
+        &bundle,
+        &seller,
+        &buyer,
+        1_700_000_100,
+        &[0x55; 32],
+        None,
+        &[],
+    )
+    .unwrap();
 
     // Replay against the already-transferred bundle (seq mismatch).
-    assert!(verify_record_bundle_transfer(&proof.bundle, &proof, Some(&buyer)).is_err());
+    assert!(verify_record_bundle_transfer(
+        &proof.bundle,
+        &proof,
+        Some(&buyer),
+        1_700_000_100,
+        &[],
+        None
+    )
+    .is_err());
 
     // Tampered seller signature.
     let mut tampered = proof.clone();
     tampered.seller_sig[5] ^= 0x01;
-    assert!(verify_record_bundle_transfer(&bundle, &tampered, Some(&buyer)).is_err());
+    assert!(verify_record_bundle_transfer(
+        &bundle,
+        &tampered,
+        Some(&buyer),
+        1_700_000_100,
+        &[],
+        None
+    )
+    .is_err());
 
     // Cross-bundle: different create entropy -> different bundle_id.
     let other = create_record_bundle(
@@ -202,12 +249,23 @@ fn replay_tamper_cross_bundle_and_wrong_buyer_fail() {
         &[0x33; 32],
     )
     .unwrap();
-    assert!(verify_record_bundle_transfer(&other, &proof, Some(&buyer)).is_err());
+    assert!(
+        verify_record_bundle_transfer(&other, &proof, Some(&buyer), 1_700_000_100, &[], None)
+            .is_err()
+    );
 
     // Wrong buyer key cannot decrypt.
     let stranger = sk(0x88);
     assert!(open_record_bundle(&stranger, &proof.bundle).is_err());
-    assert!(verify_record_bundle_transfer(&bundle, &proof, Some(&stranger)).is_err());
+    assert!(verify_record_bundle_transfer(
+        &bundle,
+        &proof,
+        Some(&stranger),
+        1_700_000_100,
+        &[],
+        None
+    )
+    .is_err());
 }
 
 #[test]
@@ -238,6 +296,19 @@ fn agent_grant_verify_and_adversarial_tokens() {
     )
     .unwrap();
     assert_eq!(value, "2027-12-31");
+
+    // Missing trusted epoch fails closed.
+    assert!(verify_agent_claim(
+        &bundle,
+        &cap,
+        "ins-1",
+        "insurance.active_through",
+        "2027-12-31",
+        1_700_000_200,
+        0,
+        &[],
+    )
+    .is_err());
 
     // Expired
     assert!(matches!(
@@ -299,7 +370,9 @@ fn agent_grant_verify_and_adversarial_tokens() {
     )
     .is_err());
 
-    // Revocation list
+    // Signed revocation list
+    let listed =
+        revoke_agent_read(&mut bundle.clone(), &owner, cap.token_id, 1_700_000_210).unwrap();
     assert!(matches!(
         verify_agent_claim(
             &bundle,
@@ -309,14 +382,30 @@ fn agent_grant_verify_and_adversarial_tokens() {
             "2027-12-31",
             1_700_000_200,
             bundle.epoch,
-            &[cap.token_id],
+            &[listed],
         )
         .unwrap_err(),
         RecordVaultError::Revoked(_)
     ));
 
+    // Forged revocation signature is rejected.
+    let mut forged_rev =
+        revoke_agent_read(&mut bundle.clone(), &owner, cap.token_id, 1_700_000_250).unwrap();
+    forged_rev.signature_der[4] ^= 0x11;
+    assert!(verify_agent_claim(
+        &bundle,
+        &cap,
+        "ins-1",
+        "insurance.active_through",
+        "2027-12-31",
+        1_700_000_260,
+        bundle.epoch,
+        &[forged_rev],
+    )
+    .is_err());
+
     // Epoch bump
-    revoke_agent_read(&mut bundle, &owner, cap.token_id, 1_700_000_300).unwrap();
+    let rev = revoke_agent_read(&mut bundle, &owner, cap.token_id, 1_700_000_300).unwrap();
     assert!(matches!(
         verify_agent_claim(
             &bundle,
@@ -326,7 +415,7 @@ fn agent_grant_verify_and_adversarial_tokens() {
             "2027-12-31",
             1_700_000_400,
             bundle.epoch,
-            &[],
+            &[rev],
         )
         .unwrap_err(),
         RecordVaultError::Revoked(_)
@@ -350,37 +439,58 @@ fn loyalty_issue_verify_redeem_and_adversarial() {
         None,
     )
     .unwrap();
-    verify_loyalty_pass(
-        &pass,
-        Some(&issuer.compressed_pubkey()),
-        Some(holder),
-        1_700_000_100,
-    )
-    .unwrap();
+    let issuer_pk = issuer.compressed_pubkey();
+    verify_loyalty_pass(&pass, &issuer_pk, Some(holder), 1_700_000_100).unwrap();
 
-    let r0 = redeem_perk(&pass, holder, 0, 1_700_000_100, &[]).unwrap();
-    // Double redemption
+    let mut ledger = PerkLedger::new();
+    let r0 = redeem_perk(&pass, holder, 0, 1_700_000_100, &issuer_pk, &mut ledger).unwrap();
+    assert!(ledger.contains(&r0.nullifier));
+    // Double redemption against the issuer ledger
     assert!(matches!(
-        redeem_perk(&pass, holder, 0, 1_700_000_100, &[r0.nullifier]).unwrap_err(),
+        redeem_perk(&pass, holder, 0, 1_700_000_100, &issuer_pk, &mut ledger).unwrap_err(),
         RecordVaultError::Replay(_)
     ));
     // Second quota slot works
-    redeem_perk(&pass, holder, 1, 1_700_000_100, &[r0.nullifier]).unwrap();
+    redeem_perk(&pass, holder, 1, 1_700_000_100, &issuer_pk, &mut ledger).unwrap();
     // Over quota
     assert!(matches!(
-        redeem_perk(&pass, holder, 2, 1_700_000_100, &[]).unwrap_err(),
+        redeem_perk(&pass, holder, 2, 1_700_000_100, &issuer_pk, &mut ledger).unwrap_err(),
         RecordVaultError::QuotaExceeded { .. }
     ));
 
+    // Self-issued / unpinned issuer fails closed
+    let attacker = sk(0x52);
+    let self_issued = issue_loyalty_pass(
+        &attacker,
+        holder,
+        vault,
+        "oil-change",
+        1,
+        1_700_000_000,
+        1_800_000_000,
+        &[0x72; 32],
+        None,
+    )
+    .unwrap();
+    let mut attacker_ledger = PerkLedger::new();
+    assert!(redeem_perk(
+        &self_issued,
+        holder,
+        0,
+        1_700_000_100,
+        &issuer_pk,
+        &mut attacker_ledger
+    )
+    .is_err());
+
     // Forged issuer
     let mut forged = pass.clone();
-    let attacker = sk(0x52);
     forged.issuer_pubkey = attacker.compressed_pubkey();
-    assert!(verify_loyalty_pass(&forged, None, Some(holder), 1_700_000_100).is_err());
+    assert!(verify_loyalty_pass(&forged, &issuer_pk, Some(holder), 1_700_000_100).is_err());
 
     let mut tampered = pass.clone();
     tampered.signature_der[3] ^= 0x11;
-    assert!(verify_loyalty_pass(&tampered, None, Some(holder), 1_700_000_100).is_err());
+    assert!(verify_loyalty_pass(&tampered, &issuer_pk, Some(holder), 1_700_000_100).is_err());
 }
 
 #[test]
@@ -397,6 +507,106 @@ fn json_dispatch_happy_path_and_duplicate_key_reject() {
     let dup = r#"{"owner_sk_hex":"aa","owner_sk_hex":"bb"}"#;
     let rejected = dispatch_json("create_record_bundle", dup);
     assert!(rejected.contains("\"ok\":false"), "{rejected}");
+}
+
+#[test]
+fn regression_hold_stripped_transfer_verify_fails() {
+    let (owner, mut held) = fresh_bundle();
+    let authority = sk(0x66);
+    let trusted = [authority.compressed_pubkey()];
+    let hold = LegalHoldAttestation {
+        hold_id: "hold-9".into(),
+        bundle_id: held.bundle_id,
+        authority_pubkey: authority.compressed_pubkey(),
+        placed_unix: 1_700_000_050,
+        reason: "court-order".into(),
+        signature_der: Vec::new(),
+    }
+    .sign(&authority)
+    .unwrap();
+    place_legal_hold(&mut held, hold, &trusted).unwrap();
+
+    // Attacker strips the hold locally and transfers the stripped copy.
+    let mut stripped = held.clone();
+    stripped.legal_hold = None;
+    let buyer = sk(0x44);
+    let proof = transfer_record_bundle(
+        &stripped,
+        &owner,
+        &buyer,
+        1_700_000_100,
+        &[0x55; 32],
+        None,
+        &[],
+    )
+    .expect("stripped local copy can still be signed by the owner");
+    let err =
+        verify_record_bundle_transfer(&held, &proof, Some(&buyer), 1_700_000_100, &trusted, None)
+            .unwrap_err();
+    assert!(matches!(err, RecordVaultError::LegalHoldActive { .. }));
+}
+
+#[test]
+fn regression_self_asserted_hold_authority_is_rejected() {
+    let (_owner, mut bundle) = fresh_bundle();
+    let attacker = sk(0x77);
+    let trusted_authority = sk(0x66);
+    let hold = LegalHoldAttestation {
+        hold_id: "hold-x".into(),
+        bundle_id: bundle.bundle_id,
+        authority_pubkey: attacker.compressed_pubkey(),
+        placed_unix: 1_700_000_050,
+        reason: "self-asserted".into(),
+        signature_der: Vec::new(),
+    }
+    .sign(&attacker)
+    .unwrap();
+    assert!(place_legal_hold(&mut bundle, hold, &[trusted_authority.compressed_pubkey()]).is_err());
+    let hold_y = LegalHoldAttestation {
+        hold_id: "hold-y".into(),
+        bundle_id: bundle.bundle_id,
+        authority_pubkey: attacker.compressed_pubkey(),
+        placed_unix: 1_700_000_050,
+        reason: "self-asserted".into(),
+        signature_der: Vec::new(),
+    }
+    .sign(&attacker)
+    .unwrap();
+    assert!(place_legal_hold(&mut bundle, hold_y, &[]).is_err());
+}
+
+#[test]
+fn regression_claimant_asserted_revocation_defaults_fail_closed() {
+    let missing_epoch = dispatch_json(
+        "verify_agent_claim",
+        r#"{"bundle":{},"capability":{},"record_id":"ins-1","claim_field":"insurance.active_through","value":"2027-12-31","now_unix":1700000200}"#,
+    );
+    assert!(missing_epoch.contains("\"ok\":false"), "{missing_epoch}");
+
+    let missing_revocations = dispatch_json(
+        "verify_agent_claim",
+        r#"{"bundle":{},"capability":{},"record_id":"ins-1","claim_field":"insurance.active_through","value":"2027-12-31","now_unix":1700000200,"trusted_epoch":1}"#,
+    );
+    assert!(
+        missing_revocations.contains("\"ok\":false"),
+        "{missing_revocations}"
+    );
+}
+
+#[test]
+fn regression_loyalty_redeemer_nullifiers_and_unpinned_issuer_fail() {
+    let missing_issuer = dispatch_json(
+        "redeem_perk",
+        r#"{"pass":{},"holder_address":"bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4","redemption_index":0,"now_unix":1700000100}"#,
+    );
+    assert!(missing_issuer.contains("\"ok\":false"), "{missing_issuer}");
+
+    let redeemer_set = dispatch_json(
+        "redeem_perk",
+        r#"{"pass":{},"holder_address":"bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4","redemption_index":0,"now_unix":1700000100,"issuer_pubkey":"00","spent_nullifiers":[]}"#,
+    );
+    assert!(redeemer_set.contains("\"ok\":false"), "{redeemer_set}");
+    assert!(redeemer_set.contains("spent_nullifiers"), "{redeemer_set}");
 }
 
 #[test]

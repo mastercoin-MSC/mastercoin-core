@@ -1,8 +1,8 @@
 //! JSON-in / JSON-out dispatch used by `mastercoin-wasm`.
 
 use crate::agent::{
-    capability_from_json, capability_to_json, grant_agent_read, revoke_agent_read,
-    verify_agent_claim,
+    capability_from_json, capability_to_json, grant_agent_read, revocation_from_json,
+    revoke_agent_read, verify_agent_claim, AgentRevocation,
 };
 use crate::bundle::{
     bundle_from_json, bundle_to_json, burn_record_bundle, create_record_bundle,
@@ -14,8 +14,8 @@ use crate::crypto::{hex_decode, parse_hex_fixed, secret_from_hex};
 use crate::error::{RecordVaultError, Result};
 use crate::json::{err_json, ok_json, parse_json, Json};
 use crate::loyalty::{
-    issue_loyalty_pass, pass_from_json, pass_to_json, redeem_perk, redemption_to_json,
-    verify_loyalty_pass,
+    issue_loyalty_pass, pass_from_json, pass_to_json, redeem_perk_process_ledger,
+    redemption_to_json, verify_loyalty_pass,
 };
 
 fn parse_obj(input: &str) -> Result<Json> {
@@ -29,17 +29,27 @@ fn opt_release(obj: &Json) -> Result<Option<LegalHoldRelease>> {
     }
 }
 
-fn hex32_array(obj: &Json, key: &str) -> Result<Vec<[u8; 32]>> {
+fn require_trusted_authorities(obj: &Json) -> Result<Vec<[u8; 33]>> {
+    let arr = obj.get("trusted_hold_authorities")?;
     let mut out = Vec::new();
-    match obj.get_opt(key)? {
-        None | Some(Json::Null) => Ok(out),
-        Some(v) => {
-            for item in v.as_array()? {
-                out.push(parse_hex_fixed(item.as_str()?, key)?);
-            }
-            Ok(out)
-        }
+    for item in arr.as_array()? {
+        out.push(parse_hex_fixed(item.as_str()?, "trusted_hold_authorities")?);
     }
+    if out.is_empty() {
+        return Err(RecordVaultError::InvalidInput(
+            "trusted_hold_authorities must be supplied and non-empty".into(),
+        ));
+    }
+    Ok(out)
+}
+
+fn require_revocations(obj: &Json) -> Result<Vec<AgentRevocation>> {
+    let arr = obj.get("revocations")?;
+    let mut out = Vec::new();
+    for item in arr.as_array()? {
+        out.push(revocation_from_json(item)?);
+    }
+    Ok(out)
 }
 
 pub fn create_bundle_json(input: &str) -> Result<String> {
@@ -61,7 +71,24 @@ pub fn transfer_bundle_json(input: &str) -> Result<String> {
     let now = obj.get("now_unix")?.as_u64()?;
     let entropy = parse_hex_fixed::<32>(obj.get("entropy_hex")?.as_str()?, "entropy_hex")?;
     let release = opt_release(&obj)?;
-    let proof = transfer_record_bundle(&bundle, &seller, &buyer, now, &entropy, release.as_ref())?;
+    let trusted = match obj.get_opt("trusted_hold_authorities")? {
+        Some(_) => require_trusted_authorities(&obj)?,
+        None if bundle.legal_hold.is_some() || release.is_some() => {
+            return Err(RecordVaultError::InvalidInput(
+                "trusted_hold_authorities must be supplied when a legal hold is active".into(),
+            ))
+        }
+        None => Vec::new(),
+    };
+    let proof = transfer_record_bundle(
+        &bundle,
+        &seller,
+        &buyer,
+        now,
+        &entropy,
+        release.as_ref(),
+        &trusted,
+    )?;
     Ok(ok_json(&format!(r#""proof":{}"#, proof_to_json(&proof))))
 }
 
@@ -73,7 +100,25 @@ pub fn verify_transfer_json(input: &str) -> Result<String> {
         None | Some(Json::Null) => None,
         Some(v) => Some(secret_from_hex(v.as_str()?)?),
     };
-    verify_record_bundle_transfer(&previous, &proof, buyer.as_ref())?;
+    let now = obj.get("now_unix")?.as_u64()?;
+    let release = opt_release(&obj)?;
+    let trusted = match obj.get_opt("trusted_hold_authorities")? {
+        Some(_) => require_trusted_authorities(&obj)?,
+        None if previous.legal_hold.is_some() || release.is_some() => {
+            return Err(RecordVaultError::InvalidInput(
+                "trusted_hold_authorities must be supplied when a legal hold is active".into(),
+            ))
+        }
+        None => Vec::new(),
+    };
+    verify_record_bundle_transfer(
+        &previous,
+        &proof,
+        buyer.as_ref(),
+        now,
+        &trusted,
+        release.as_ref(),
+    )?;
     Ok(ok_json(r#""valid":true"#))
 }
 
@@ -83,11 +128,20 @@ pub fn delete_bundle_json(input: &str) -> Result<String> {
     let owner = secret_from_hex(obj.get("owner_sk_hex")?.as_str()?)?;
     let now = obj.get("now_unix")?.as_u64()?;
     let release = opt_release(&obj)?;
+    let trusted = match obj.get_opt("trusted_hold_authorities")? {
+        Some(_) => require_trusted_authorities(&obj)?,
+        None if bundle.legal_hold.is_some() || release.is_some() => {
+            return Err(RecordVaultError::InvalidInput(
+                "trusted_hold_authorities must be supplied when a legal hold is active".into(),
+            ))
+        }
+        None => Vec::new(),
+    };
     let burn = matches!(obj.get_opt("burn")?, Some(Json::Bool(true)));
     let next = if burn {
-        burn_record_bundle(&bundle, &owner, now, release.as_ref())?
+        burn_record_bundle(&bundle, &owner, now, release.as_ref(), &trusted)?
     } else {
-        delete_record_bundle(&bundle, &owner, now, release.as_ref())?
+        delete_record_bundle(&bundle, &owner, now, release.as_ref(), &trusted)?
     };
     Ok(ok_json(&format!(r#""bundle":{}"#, bundle_to_json(&next))))
 }
@@ -105,7 +159,8 @@ pub fn place_hold_json(input: &str) -> Result<String> {
         signature_der: Vec::new(),
     }
     .sign(&authority)?;
-    place_legal_hold(&mut bundle, hold.clone())?;
+    let trusted = require_trusted_authorities(&obj)?;
+    place_legal_hold(&mut bundle, hold.clone(), &trusted)?;
     Ok(ok_json(&format!(
         r#""bundle":{},"hold":{}"#,
         bundle_to_json(&bundle),
@@ -171,11 +226,8 @@ pub fn verify_claim_json(input: &str) -> Result<String> {
     let claim_field = obj.get("claim_field")?.as_str()?;
     let value = obj.get("value")?.as_str()?;
     let now = obj.get("now_unix")?.as_u64()?;
-    let epoch = match obj.get_opt("current_epoch")? {
-        Some(v) => v.as_u64()?,
-        None => bundle.epoch,
-    };
-    let revoked = hex32_array(&obj, "revoked_token_ids")?;
+    let epoch = obj.get("trusted_epoch")?.as_u64()?;
+    let revocations = require_revocations(&obj)?;
     let disclosed = verify_agent_claim(
         &bundle,
         &cap,
@@ -184,7 +236,7 @@ pub fn verify_claim_json(input: &str) -> Result<String> {
         value,
         now,
         epoch,
-        &revoked,
+        &revocations,
     )?;
     Ok(ok_json(&format!(
         r#""record_id":"{}","claim_field":"{}","value":"{}""#,
@@ -234,27 +286,29 @@ pub fn issue_loyalty_json(input: &str) -> Result<String> {
 pub fn verify_loyalty_json(input: &str) -> Result<String> {
     let obj = parse_obj(input)?;
     let pass = pass_from_json(obj.get("pass")?)?;
-    let issuer = match obj.get_opt("issuer_pubkey")? {
-        None | Some(Json::Null) => None,
-        Some(v) => Some(parse_hex_fixed::<33>(v.as_str()?, "issuer_pubkey")?),
-    };
+    let issuer = parse_hex_fixed::<33>(obj.get("issuer_pubkey")?.as_str()?, "issuer_pubkey")?;
     let holder = match obj.get_opt("holder_address")? {
         None | Some(Json::Null) => None,
         Some(v) => Some(v.as_str()?.to_string()),
     };
     let now = obj.get("now_unix")?.as_u64()?;
-    verify_loyalty_pass(&pass, issuer.as_ref(), holder.as_deref(), now)?;
+    verify_loyalty_pass(&pass, &issuer, holder.as_deref(), now)?;
     Ok(ok_json(r#""valid":true"#))
 }
 
 pub fn redeem_perk_json(input: &str) -> Result<String> {
     let obj = parse_obj(input)?;
+    if obj.get_opt("spent_nullifiers")?.is_some() {
+        return Err(RecordVaultError::InvalidInput(
+            "spent_nullifiers from the redeemer are refused; issuer ledger is authoritative".into(),
+        ));
+    }
     let pass = pass_from_json(obj.get("pass")?)?;
     let holder = obj.get("holder_address")?.as_str()?;
     let index = obj.get("redemption_index")?.as_u64()? as u32;
     let now = obj.get("now_unix")?.as_u64()?;
-    let spent = hex32_array(&obj, "spent_nullifiers")?;
-    let red = redeem_perk(&pass, holder, index, now, &spent)?;
+    let issuer = parse_hex_fixed::<33>(obj.get("issuer_pubkey")?.as_str()?, "issuer_pubkey")?;
+    let red = redeem_perk_process_ledger(&pass, holder, index, now, &issuer)?;
     Ok(ok_json(&format!(
         r#""redemption":{}"#,
         redemption_to_json(&red)

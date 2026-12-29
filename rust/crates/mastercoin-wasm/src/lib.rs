@@ -1456,43 +1456,46 @@ mod tests {
         let owner = "11".repeat(32);
         let buyer = "44".repeat(32);
         let authority = "66".repeat(32);
-        let create = CString::new(format!(
+        let create = format!(
             r#"{{"owner_sk_hex":"{owner}","created_unix":1700000000,"entropy_hex":"{}","dek_hex":"{}","records":[{{"record_id":"ins-1","kind":"insurance","fields":{{"insurance.active_through":"2027-12-31"}}}}]}}"#,
             "22".repeat(32),
             "33".repeat(32)
-        ))
-        .unwrap();
-        let created = take(wasm_record_vault_create_bundle(create.as_ptr()));
+        );
+        let created = call_wasm_str(&create, wasm_record_vault_create_bundle);
         assert!(created.contains("\"ok\":true"), "created: {created}");
         assert!(!created.contains("master_vault_key"));
         let bundle = extract_json_object_after(&created, "bundle").to_string();
 
-        let transfer = CString::new(format!(
+        let transfer = format!(
             r#"{{"bundle":{bundle},"seller_sk_hex":"{owner}","buyer_sk_hex":"{buyer}","now_unix":1700000100,"entropy_hex":"{}"}}"#,
             "55".repeat(32)
-        ))
-        .unwrap();
-        let transferred = take(wasm_transfer_record_bundle(transfer.as_ptr()));
+        );
+        let transferred = call_wasm_str(&transfer, wasm_transfer_record_bundle);
         assert!(transferred.contains("\"ok\":true"), "transferred: {transferred}");
 
-        let hold_req = CString::new(format!(
-            r#"{{"bundle":{bundle},"authority_sk_hex":"{authority}","hold_id":"hold-9","placed_unix":1700000050,"reason":"court-order"}}"#
-        ))
-        .unwrap();
-        let held = take(wasm_place_legal_hold(hold_req.as_ptr()));
+        let authority_pk = {
+            let sk = mastercoin_tx::SecretKey::from_bytes([0x66; 32], mastercoin_wire::Network::Mainnet)
+                .unwrap();
+            mastercoin_wire::hex::encode(&sk.compressed_pubkey())
+        };
+        let hold_req = format!(
+            r#"{{"bundle":{bundle},"authority_sk_hex":"{authority}","hold_id":"hold-9","placed_unix":1700000050,"reason":"court-order","trusted_hold_authorities":["{authority_pk}"]}}"#
+        );
+        let held = call_wasm_str(&hold_req, wasm_place_legal_hold);
         assert!(held.contains("\"ok\":true"), "held: {held}");
         let held_bundle = extract_json_object_after(&held, "bundle").to_string();
-        let blocked = CString::new(format!(
-            r#"{{"bundle":{held_bundle},"seller_sk_hex":"{owner}","buyer_sk_hex":"{buyer}","now_unix":1700000100,"entropy_hex":"{}"}}"#,
+        let blocked = format!(
+            r#"{{"bundle":{held_bundle},"seller_sk_hex":"{owner}","buyer_sk_hex":"{buyer}","now_unix":1700000100,"entropy_hex":"{}","trusted_hold_authorities":["{authority_pk}"]}}"#,
             "55".repeat(32)
-        ))
-        .unwrap();
-        let denied = take(wasm_transfer_record_bundle(blocked.as_ptr()));
+        );
+        let denied = call_wasm_str(&blocked, wasm_transfer_record_bundle);
         assert!(denied.contains("\"ok\":false"), "denied: {denied}");
         assert!(denied.contains("legal_hold"), "denied: {denied}");
 
-        let dup = CString::new(r#"{"owner_sk_hex":"aa","owner_sk_hex":"bb"}"#).unwrap();
-        let rejected = take(wasm_record_vault_create_bundle(dup.as_ptr()));
+        let rejected = call_wasm_str(
+            r#"{"owner_sk_hex":"aa","owner_sk_hex":"bb"}"#,
+            wasm_record_vault_create_bundle,
+        );
         assert!(rejected.contains("\"ok\":false"), "rejected: {rejected}");
     }
 }

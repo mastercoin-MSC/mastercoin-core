@@ -1,5 +1,8 @@
 //! Non-security brand loyalty / perks pass.
 
+use std::collections::BTreeSet;
+use std::sync::{Mutex, OnceLock};
+
 use mastercoin_tx::SecretKey;
 use mastercoin_wire::ductor_anchor::{ductor_profile_digest, DuctorL1Anchor};
 
@@ -137,10 +140,11 @@ pub fn issue_loyalty_pass(
 
 pub fn verify_loyalty_pass(
     pass: &LoyaltyPass,
-    expected_issuer: Option<&[u8; 33]>,
+    expected_issuer: &[u8; 33],
     expected_holder: Option<&str>,
     now_unix: u64,
 ) -> Result<()> {
+    validate_pubkey(expected_issuer, "expected_issuer")?;
     validate_holder_address(&pass.holder_address)?;
     validate_id("perk_id", &pass.perk_id, 64)?;
     validate_pubkey(&pass.issuer_pubkey, "issuer_pubkey")?;
@@ -149,12 +153,10 @@ pub fn verify_loyalty_pass(
             "invalid loyalty quota".into(),
         ));
     }
-    if let Some(iss) = expected_issuer {
-        if iss != &pass.issuer_pubkey {
-            return Err(RecordVaultError::InvalidSignature(
-                "loyalty pass issuer_pubkey mismatch".into(),
-            ));
-        }
+    if expected_issuer != &pass.issuer_pubkey {
+        return Err(RecordVaultError::InvalidSignature(
+            "loyalty pass issuer_pubkey mismatch".into(),
+        ));
     }
     if let Some(holder) = expected_holder {
         if holder != pass.holder_address {
@@ -201,14 +203,37 @@ pub fn perk_nullifier(
     vault_tagged_hash(TAG_PERK_REDEEM, &b)
 }
 
+#[derive(Debug, Default, Clone)]
+pub struct PerkLedger {
+    spent: BTreeSet<[u8; 32]>,
+}
+
+impl PerkLedger {
+    pub fn new() -> Self {
+        Self {
+            spent: BTreeSet::new(),
+        }
+    }
+
+    pub fn contains(&self, nullifier: &[u8; 32]) -> bool {
+        self.spent.contains(nullifier)
+    }
+}
+
+fn process_perk_ledger() -> &'static Mutex<PerkLedger> {
+    static LEDGER: OnceLock<Mutex<PerkLedger>> = OnceLock::new();
+    LEDGER.get_or_init(|| Mutex::new(PerkLedger::new()))
+}
+
 pub fn redeem_perk(
     pass: &LoyaltyPass,
     holder_address: &str,
     redemption_index: u32,
     now_unix: u64,
-    spent_nullifiers: &[[u8; 32]],
+    expected_issuer: &[u8; 33],
+    ledger: &mut PerkLedger,
 ) -> Result<PerkRedemption> {
-    verify_loyalty_pass(pass, None, Some(holder_address), now_unix)?;
+    verify_loyalty_pass(pass, expected_issuer, Some(holder_address), now_unix)?;
     if redemption_index >= pass.quota {
         return Err(RecordVaultError::QuotaExceeded {
             quota: pass.quota,
@@ -221,7 +246,7 @@ pub fn redeem_perk(
         holder_address,
         redemption_index,
     );
-    if spent_nullifiers.iter().any(|n| n == &nullifier) {
+    if !ledger.spent.insert(nullifier) {
         return Err(RecordVaultError::Replay(
             "perk nullifier already redeemed".into(),
         ));
@@ -233,6 +258,26 @@ pub fn redeem_perk(
         redemption_index,
         nullifier,
     })
+}
+
+pub fn redeem_perk_process_ledger(
+    pass: &LoyaltyPass,
+    holder_address: &str,
+    redemption_index: u32,
+    now_unix: u64,
+    expected_issuer: &[u8; 33],
+) -> Result<PerkRedemption> {
+    let mut ledger = process_perk_ledger()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    redeem_perk(
+        pass,
+        holder_address,
+        redemption_index,
+        now_unix,
+        expected_issuer,
+        &mut ledger,
+    )
 }
 
 pub fn pass_to_json(p: &LoyaltyPass) -> String {

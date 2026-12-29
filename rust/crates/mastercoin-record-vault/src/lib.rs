@@ -28,7 +28,7 @@ pub use bundle::{
 pub use crypto::DCAN_PROFILE;
 pub use error::RecordVaultError;
 pub use loyalty::{
-    issue_loyalty_pass, redeem_perk, verify_loyalty_pass, LoyaltyPass, PerkRedemption,
+    issue_loyalty_pass, redeem_perk, verify_loyalty_pass, LoyaltyPass, PerkLedger, PerkRedemption,
 };
 
 #[cfg(test)]

@@ -180,12 +180,17 @@ pub fn verify_agent_claim(
     claim_field: &str,
     presented_value: &str,
     now_unix: u64,
-    current_epoch: u64,
-    revoked_token_ids: &[[u8; 32]],
+    trusted_epoch: u64,
+    revocations: &[AgentRevocation],
 ) -> Result<String> {
     if now_unix == 0 {
         return Err(RecordVaultError::InvalidInput(
             "now_unix must be >= 1".into(),
+        ));
+    }
+    if trusted_epoch == 0 {
+        return Err(RecordVaultError::InvalidInput(
+            "trusted_epoch must be supplied and >= 1".into(),
         ));
     }
     if cap.bundle_id != bundle.bundle_id {
@@ -210,16 +215,19 @@ pub fn verify_agent_claim(
             expires_at_unix: cap.expires_at_unix,
         });
     }
-    if cap.epoch != current_epoch {
+    if cap.epoch != trusted_epoch {
         return Err(RecordVaultError::Revoked(format!(
-            "capability epoch {} != current epoch {current_epoch}",
+            "capability epoch {} != trusted epoch {trusted_epoch}",
             cap.epoch
         )));
     }
-    if revoked_token_ids.iter().any(|id| id == &cap.token_id) {
-        return Err(RecordVaultError::Revoked(
-            "capability token_id is on the revocation list".into(),
-        ));
+    for rev in revocations {
+        verify_agent_revocation(bundle, rev)?;
+        if rev.token_id == cap.token_id || rev.new_epoch > cap.epoch {
+            return Err(RecordVaultError::Revoked(
+                "capability token_id is revoked by a signed owner revocation".into(),
+            ));
+        }
     }
     if !cap.record_ids.iter().any(|id| id == record_id) {
         return Err(RecordVaultError::OutOfScope(format!(
@@ -288,6 +296,41 @@ pub fn capability_from_json(v: &Json) -> Result<AgentCapability> {
         issued_at_unix: v.get("issued_at_unix")?.as_u64()?,
         expires_at_unix: v.get("expires_at_unix")?.as_u64()?,
         epoch: v.get("epoch")?.as_u64()?,
+        signature_der: hex_decode(v.get("signature_hex")?.as_str()?)?,
+    })
+}
+
+pub fn verify_agent_revocation(bundle: &RecordBundle, rev: &AgentRevocation) -> Result<()> {
+    if rev.bundle_id != bundle.bundle_id {
+        return Err(RecordVaultError::InvalidInput(
+            "revocation bundle_id does not match vault bundle".into(),
+        ));
+    }
+    if rev.owner_pubkey != bundle.owner_pubkey {
+        return Err(RecordVaultError::InvalidSignature(
+            "revocation owner is not the current bundle owner".into(),
+        ));
+    }
+    if rev.signature_der.is_empty() {
+        return Err(RecordVaultError::InvalidSignature(
+            "revocation signature is missing".into(),
+        ));
+    }
+    verify_digest(
+        &rev.owner_pubkey,
+        TAG_AGENT_REVOKE,
+        &rev.canonical_payload(),
+        &rev.signature_der,
+    )
+}
+
+pub fn revocation_from_json(v: &Json) -> Result<AgentRevocation> {
+    Ok(AgentRevocation {
+        token_id: parse_hex_fixed(v.get("token_id")?.as_str()?, "token_id")?,
+        bundle_id: parse_hex_fixed(v.get("bundle_id")?.as_str()?, "bundle_id")?,
+        owner_pubkey: parse_hex_fixed(v.get("owner_pubkey")?.as_str()?, "owner_pubkey")?,
+        revoked_unix: v.get("revoked_unix")?.as_u64()?,
+        new_epoch: v.get("new_epoch")?.as_u64()?,
         signature_der: hex_decode(v.get("signature_hex")?.as_str()?)?,
     })
 }
