@@ -197,10 +197,18 @@ fn swap_c2_and_h2_btc_msc_preflight_requires_cross_leg_binding_and_subtracts_btc
     let ok = verify_btc_msc_preflight_with_local_secret(&base, &mut secret);
     assert_eq!(secret, [0u8; 32]);
     assert!(
-        ok.verdict_safe_to_sign,
-        "valid BtcLocksFirst input must pass:\n{}",
+        !ok.verdict_safe_to_sign,
+        "P_maker+T custody must refuse SAFE_TO_SIGN:\n{}",
         ok.render_human()
     );
+    assert!(ok
+        .failed_checks()
+        .iter()
+        .any(|c| c.id == "btc_adaptor_custody"));
+    assert!(ok
+        .checks
+        .iter()
+        .any(|c| c.id == "cross_leg_th_correspondence" && c.passed));
 
     // 1b. Counterparty cannot establish sha256(t)==H -> distinct UNSAFE refuse
     let mut counterparty = base.clone();

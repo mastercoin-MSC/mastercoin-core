@@ -121,9 +121,10 @@ class VerifySwapSafetyTests(unittest.TestCase):
                 text=True,
                 check=False,
             )
-            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
             out = json.loads(proc.stdout)
-            self.assertTrue(out["safe_to_sign"])
+            self.assertFalse(out["safe_to_sign"])
+            self.assertTrue(any("th_correspondence" in e for e in out["errors"]))
 
             utxo["protocol_fee_bps"] = 5
             p.write_text(json.dumps(utxo), encoding="utf-8")

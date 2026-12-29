@@ -226,7 +226,12 @@ def verify_swap_sheet(sheet: Dict[str, Any]) -> SwapSafetyReport:
                     f"timelock_margin: UTXO swap requires >= {MIN_TIMELOCK_MARGIN_SECS}s safety buffer, got {margin}s"
                 )
         _normalize_hex32(sheet.get("secret_hash_sha256"), "secret_hash_sha256", errors)
+        if sheet.get("adaptor_point_t") and sheet.get("secret_hash_sha256"):
+            errors.append(
+                "th_correspondence: adaptor point T and SHA-256 hash H are both present, but public sheet fields cannot prove sha256(t)==H; refusing SAFE_TO_SIGN"
+            )
         checked.append("utxo_hashlock_and_timelock_margin")
+        checked.append("th_correspondence")
 
     return SwapSafetyReport(
         safe_to_sign=(len(errors) == 0),

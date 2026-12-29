@@ -222,6 +222,10 @@ pub struct SafetyReceipt {
     pub unilateral_exit_summary: String,
     pub checks: Vec<SafetyCheck>,
     pub external_risks: Vec<String>,
+    /// Role that requested this receipt, when the flow is role-sensitive.
+    pub checker_role: Option<&'static str>,
+    /// Public swap id bound into this receipt, when the flow has one.
+    pub swap_id_hex: Option<String>,
 }
 
 impl SafetyReceipt {
@@ -242,6 +246,8 @@ impl SafetyReceipt {
             unilateral_exit_summary,
             checks,
             external_risks,
+            checker_role: None,
+            swap_id_hex: None,
         }
     }
 
@@ -271,6 +277,12 @@ impl SafetyReceipt {
     pub fn render_human(&self) -> String {
         let mut out = String::new();
         out.push_str(&format!("=== Mastercoin Pre-Flight Safety Receipt ({}) ===\n", self.flow));
+        if let Some(role) = self.checker_role {
+            out.push_str(&format!("Checker role:     {role}\n"));
+        }
+        if let Some(ref id) = self.swap_id_hex {
+            out.push_str(&format!("Swap id:          {id}\n"));
+        }
         out.push_str(&format!("Network:          {}\n", self.network_summary));
         out.push_str(&format!("Lock / Target:    {}\n", self.lock_address_or_id));
         out.push_str(&format!("Unilateral Exit:  {}\n\n", self.unilateral_exit_summary));
@@ -296,6 +308,12 @@ impl SafetyReceipt {
     pub fn render_json(&self) -> String {
         let mut out = String::from("{\n");
         out.push_str(&format!("  \"flow\": \"{}\",\n", json_escape(self.flow)));
+        if let Some(role) = self.checker_role {
+            out.push_str(&format!("  \"checker_role\": \"{}\",\n", json_escape(role)));
+        }
+        if let Some(ref id) = self.swap_id_hex {
+            out.push_str(&format!("  \"swap_id\": \"{}\",\n", json_escape(id)));
+        }
         out.push_str(&format!(
             "  \"verdict_safe_to_sign\": {},\n",
             self.verdict_safe_to_sign
@@ -443,14 +461,16 @@ pub enum BtcMscFundingOrder {
 
 /// Who is running BTC<->MSC preflight.
 ///
-/// The secret holder generates `t`, locks BTC as Taproot maker, and claims MSC as Omni
-/// taker. The counterparty locks MSC as Omni maker and later claims BTC. Only the secret
-/// holder may ever see `t`. The counterparty loses MSC if `T` and `H` do not share `t`.
+/// `t` is revealed when the Omni taker claims MSC. The BTC claimant then needs `t`
+/// to complete the adaptor. The current BTC lock uses `P_agg = P_maker + T`, so a
+/// party that knows both the maker key and `t` can spend the key path alone.
+/// Only the secret holder may ever see `t`. The counterparty loses MSC if `T` and
+/// `H` do not share `t`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BtcMscCheckerRole {
-    /// BTC maker / Omni taker. May verify `T == t*G` and `H == sha256(t)` locally.
+    /// Party that generated `t`. May verify `T == t*G` and `H == sha256(t)` locally.
     SecretHolder,
-    /// Omni maker / BTC claimant. Cannot establish `sha256(t) == H` and must fail closed.
+    /// Party that cannot know `t`. Cannot establish `sha256(t) == H` and must fail closed.
     Counterparty,
 }
 
@@ -894,7 +914,7 @@ fn verify_btc_msc_preflight_inner(
         BtcMscCheckerRole::Counterparty => {
             checks.push(SafetyCheck::fail(
                 "cross_leg_th_correspondence",
-                "UNSAFE: counterparty (Omni maker / BTC claimant) cannot establish sha256(t)==H for adaptor point T; locking MSC can lose funds if T and H do not share t. DLEQ is not a substitute. Fail closed.",
+                "UNSAFE: counterparty cannot establish sha256(t)==H for adaptor point T; funds can be lost if T and H do not share t. DLEQ is not a substitute. Fail closed.",
             ));
         }
         BtcMscCheckerRole::SecretHolder => match local_secret {
@@ -946,16 +966,12 @@ fn verify_btc_msc_preflight_inner(
         ));
     } else {
         let omni_remaining = input.omni_refund_locktime - input.current_btc_height;
-        let ok = match input.funding_order {
-            BtcMscFundingOrder::BtcLocksFirst => {
-                btc_csv_remaining >= omni_remaining.saturating_add(margin_blocks)
-                    && omni_remaining >= min_csv
-            }
-            BtcMscFundingOrder::OmniLocksFirst => {
-                omni_remaining >= btc_csv_remaining.saturating_add(margin_blocks)
-                    && btc_csv_remaining >= min_csv
-            }
-        };
+        // `t` is revealed by the Omni claim. BTC must stay unrefundable until that
+        // claim deadline plus margin, for both lock orders. Elapsed BTC confirmations
+        // shrink `btc_csv_remaining` and can only make this check stricter.
+        let ok = btc_csv_remaining >= omni_remaining.saturating_add(margin_blocks)
+            && omni_remaining >= min_csv
+            && btc_csv_remaining >= min_csv;
         if ok {
             checks.push(SafetyCheck::pass(
                 "timelock_ordering_safety_margin",
@@ -1142,7 +1158,12 @@ fn verify_btc_msc_preflight_inner(
         "Audit Status: do not commit high-value mainnet funds until pending swap hardening PRs (#873/#810) merge and an independent external security audit completes.".into(),
     ];
 
-    SafetyReceipt::from_parts(
+    checks.push(SafetyCheck::fail(
+        "btc_adaptor_custody",
+        "UNSAFE: BTC-MSC Taproot internal key is P_maker+T. The Omni claimant must know t to claim MSC, and that knowledge lets the BTC maker complete the key path without the CSV delay. The BTC claimant knowing t can take BTC before Omni settlement. Fail closed until the BTC leg is 2-of-2 MuSig2.",
+    ));
+
+    let mut receipt = SafetyReceipt::from_parts(
         "btc-msc-atomic-swap",
         format!("BTC {:?} <-> Omni {:?}", input.btc_network, input.omni_network),
         format!("BTC P2TR={btc_addr} | Omni P2SH={omni_p2sh_addr_str}"),
@@ -1154,7 +1175,13 @@ fn verify_btc_msc_preflight_inner(
         ),
         checks,
         external_risks,
-    )
+    );
+    receipt.checker_role = Some(match input.checker_role {
+        BtcMscCheckerRole::SecretHolder => "secret-holder",
+        BtcMscCheckerRole::Counterparty => "counterparty",
+    });
+    receipt.swap_id_hex = Some(hex::encode(&input.swap_id));
+    receipt
 }
 
 // ===========================================================================

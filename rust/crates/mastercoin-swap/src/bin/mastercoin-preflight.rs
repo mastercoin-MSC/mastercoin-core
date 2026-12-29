@@ -56,17 +56,93 @@ EXIT CODES:\n\
 }
 
 fn flag_value(args: &[String], name: &str) -> Option<String> {
-    args.windows(2)
-        .find(|w| w[0] == name)
-        .map(|w| w[1].clone())
+    let mut found = None;
+    let eq = format!("{name}=");
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == name {
+            if i + 1 >= args.len() {
+                return None;
+            }
+            if found.is_some() {
+                return None;
+            }
+            found = Some(args[i + 1].clone());
+            i += 2;
+            continue;
+        }
+        if let Some(v) = args[i].strip_prefix(&eq) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(v.to_string());
+        }
+        i += 1;
+    }
+    found
 }
 
 fn has_flag(args: &[String], name: &str) -> bool {
-    args.iter().any(|a| a == name)
+    let eq = format!("{name}=");
+    args.iter().any(|a| a == name || a.starts_with(&eq))
 }
 
 fn req_flag(args: &[String], name: &str) -> Result<String, String> {
     flag_value(args, name).ok_or_else(|| format!("missing required flag {name}"))
+}
+
+fn normalize_cli_args(args: &[String], allowed: &[&str], switches: &[&str]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut i = 0;
+    while i < args.len() {
+        let raw = &args[i];
+        if raw == "--json" {
+            if !seen.insert("--json".to_string()) {
+                return Err("duplicate flag --json".into());
+            }
+            out.push(raw.clone());
+            i += 1;
+            continue;
+        }
+        let (name, inline) = if let Some((k, v)) = raw.split_once('=') {
+            if !k.starts_with("--") {
+                return Err(format!("unexpected argument '{raw}'"));
+            }
+            (k.to_string(), Some(v.to_string()))
+        } else {
+            (raw.clone(), None)
+        };
+        if !name.starts_with("--") {
+            return Err(format!("unexpected argument '{raw}'"));
+        }
+        if !allowed.contains(&name.as_str()) && !switches.contains(&name.as_str()) {
+            return Err(format!("unknown flag {name}"));
+        }
+        if !seen.insert(name.clone()) {
+            return Err(format!("duplicate flag {name}"));
+        }
+        if switches.contains(&name.as_str()) {
+            if inline.is_some() {
+                return Err(format!("{name} does not take a value"));
+            }
+            out.push(name);
+            i += 1;
+            continue;
+        }
+        let value = if let Some(v) = inline {
+            v
+        } else {
+            i += 1;
+            args.get(i)
+                .cloned()
+                .ok_or_else(|| format!("missing value for {name}"))?
+        };
+        out.push(name);
+        out.push(value);
+        i += 1;
+    }
+    Ok(out)
 }
 
 fn parse_hex_fixed<const N: usize>(s: &str, name: &str) -> Result<[u8; N], String> {
@@ -170,19 +246,8 @@ fn read_secret_holder_t(args: &[String], role: BtcMscCheckerRole) -> Result<Opti
     if file.is_some() && fd.is_some() {
         return Err("pass only one of --adaptor-secret-file or --adaptor-secret-fd".into());
     }
-    let raw = if let Some(path) = file {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let meta = std::fs::metadata(&path).map_err(|e| format!("stat --adaptor-secret-file: {e}"))?;
-            let mode = meta.permissions().mode() & 0o777;
-            if mode != 0o600 {
-                return Err(format!(
-                    "--adaptor-secret-file must be mode 0600, got {mode:04o}"
-                ));
-            }
-        }
-        std::fs::read(&path).map_err(|e| format!("read --adaptor-secret-file: {e}"))?
+    let mut raw = if let Some(path) = file {
+        read_secret_file(&path)?
     } else {
         let n: i32 = fd
             .unwrap()
@@ -191,14 +256,95 @@ fn read_secret_holder_t(args: &[String], role: BtcMscCheckerRole) -> Result<Opti
         if n < 0 {
             return Err("invalid --adaptor-secret-fd".into());
         }
-        std::fs::read(format!("/dev/fd/{n}")).map_err(|e| format!("read --adaptor-secret-fd: {e}"))?
+        read_secret_fd(n)?
     };
-    parse_secret_bytes(&raw)
+    let parsed = parse_secret_bytes(&raw);
+    zeroize_vec(&mut raw);
+    parsed
+}
+
+fn zeroize_vec(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+}
+
+fn read_bounded(mut file: std::fs::File) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut raw = Vec::new();
+    file.by_ref()
+        .take(129)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("read adaptor secret: {e}"))?;
+    if raw.len() > 128 {
+        zeroize_vec(&mut raw);
+        return Err("adaptor secret input exceeds 128 bytes".into());
+    }
+    Ok(raw)
+}
+
+fn read_secret_file(path: &str) -> Result<Vec<u8>, String> {
+    let link_meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("stat --adaptor-secret-file: {e}"))?;
+    if link_meta.file_type().is_symlink() {
+        return Err("--adaptor-secret-file must not be a symlink".into());
+    }
+    let file = std::fs::File::open(path).map_err(|e| format!("open --adaptor-secret-file: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("fstat --adaptor-secret-file: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err("--adaptor-secret-file must be a regular file".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode != 0o600 {
+            return Err(format!(
+                "--adaptor-secret-file must be mode 0600, got {mode:04o}"
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        return Err("--adaptor-secret-file permission checks require Unix".into());
+    }
+    read_bounded(file)
+}
+
+fn read_secret_fd(n: i32) -> Result<Vec<u8>, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::FromRawFd;
+        // Duplicate so dropping the File does not close the caller's fd.
+        let dup = libc_dup(n)?;
+        let file = unsafe { std::fs::File::from_raw_fd(dup) };
+        read_bounded(file)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = n;
+        Err("--adaptor-secret-fd requires Unix".into())
+    }
+}
+
+#[cfg(unix)]
+fn libc_dup(fd: i32) -> Result<i32, String> {
+    extern "C" {
+        fn dup(fd: i32) -> i32;
+    }
+    let d = unsafe { dup(fd) };
+    if d < 0 {
+        Err("dup --adaptor-secret-fd failed".into())
+    } else {
+        Ok(d)
+    }
 }
 
 fn parse_secret_bytes(raw: &[u8]) -> Result<Option<[u8; 32]>, String> {
     let trimmed = std::str::from_utf8(raw).ok().map(str::trim);
-    let bytes = if raw.len() == 32 {
+    let mut bytes = if raw.len() == 32 {
         raw.to_vec()
     } else if let Some(hex_str) = trimmed {
         hex::decode(hex_str.strip_prefix("0x").unwrap_or(hex_str))
@@ -207,10 +353,12 @@ fn parse_secret_bytes(raw: &[u8]) -> Result<Option<[u8; 32]>, String> {
         return Err("adaptor secret must be 32 raw bytes or 64 hex chars".into());
     };
     if bytes.len() != 32 {
+        zeroize_vec(&mut bytes);
         return Err("adaptor secret must be 32 bytes".into());
     }
     let mut out = [0u8; 32];
     out.copy_from_slice(&bytes);
+    zeroize_vec(&mut bytes);
     Ok(Some(out))
 }
 
@@ -221,7 +369,11 @@ fn reject_raw_secret_flags(args: &[String]) -> Result<(), String> {
         "--htlc-preimage",
         "--raw-secret",
     ] {
-        if has_flag(args, forbidden) || flag_value(args, forbidden).is_some() {
+        let eq = format!("{forbidden}=");
+        if has_flag(args, forbidden)
+            || flag_value(args, forbidden).is_some()
+            || args.iter().any(|a| a.starts_with(&eq))
+        {
             return Err(format!(
                 "{forbidden} is not accepted: preflight never takes a raw adaptor secret"
             ));
@@ -277,6 +429,47 @@ fn parse_dleq_proof(path_or_hex: &str) -> Result<CrossCurveDLEQProof, String> {
 
 fn run_btc_msc(args: &[String]) -> Result<SafetyReceipt, String> {
     reject_raw_secret_flags(args)?;
+    let args = normalize_cli_args(
+        args,
+        &[
+            "--btc-network",
+            "--omni-network",
+            "--role",
+            "--funding-order",
+            "--current-btc-height",
+            "--btc-sats",
+            "--btc-fee-sats",
+            "--btc-csv-blocks",
+            "--btc-maker-internal-xonly",
+            "--btc-maker-refund-xonly",
+            "--adaptor-point",
+            "--btc-refund-dest",
+            "--expected-btc-p2tr",
+            "--omni-property-id",
+            "--omni-amount",
+            "--omni-carrier-sats",
+            "--omni-fee-sats",
+            "--omni-taker-pubkey",
+            "--omni-maker-pubkey",
+            "--omni-preimage-hash",
+            "--omni-refund-locktime",
+            "--omni-claim-dest",
+            "--omni-refund-dest",
+            "--expected-omni-p2sh",
+            "--btc-funding-confirmations",
+            "--adaptor-presig-r",
+            "--adaptor-presig-s",
+            "--adaptor-negated-t",
+            "--btc-claim-sighash",
+            "--adaptor-point-ed",
+            "--dleq-proof",
+            "--swap-id",
+            "--adaptor-secret-file",
+            "--adaptor-secret-fd",
+        ],
+        &["--json"],
+    )?;
+    let args = args.as_slice();
     let btc_network = parse_btc_network(
         &flag_value(args, "--btc-network").unwrap_or_else(|| "mainnet".to_string()),
     )?;
@@ -446,6 +639,41 @@ fn run_btc_msc(args: &[String]) -> Result<SafetyReceipt, String> {
 
 fn run_btc_usdt_arb(args: &[String]) -> Result<SafetyReceipt, String> {
     reject_raw_secret_flags(args)?;
+    let args = normalize_cli_args(
+        args,
+        &[
+            "--btc-network",
+            "--chain-id",
+            "--escrow",
+            "--asset",
+            "--btc-sats",
+            "--btc-fee-sats",
+            "--evm-amount",
+            "--approve-amount",
+            "--csv-blocks",
+            "--depositor",
+            "--recipient",
+            "--btc-locker-pubkey",
+            "--evm-depositor-btc-pubkey",
+            "--btc-refund-xonly",
+            "--btc-refund-dest",
+            "--expected-btc-p2tr",
+            "--adaptor-point",
+            "--evm-refund-point",
+            "--now-unix",
+            "--t0-unix",
+            "--t1-unix",
+            "--escrow-nonce",
+            "--expected-code-hash",
+            "--evm-rpc",
+            "--socks5",
+            "--observed-stage",
+            "--observed-timestamp",
+            "--observed-code-hash",
+        ],
+        &["--json", "--allow-custom-erc20", "--observed-empty-code"],
+    )?;
+    let args = args.as_slice();
     let btc_network = parse_btc_network(
         &flag_value(args, "--btc-network").unwrap_or_else(|| "mainnet".to_string()),
     )?;
@@ -605,6 +833,26 @@ fn run_btc_usdt_arb(args: &[String]) -> Result<SafetyReceipt, String> {
 }
 
 fn run_shielded_vault(args: &[String]) -> Result<SafetyReceipt, String> {
+    let args = normalize_cli_args(
+        args,
+        &[
+            "--denomination-sats",
+            "--holder-pubkey",
+            "--op1-pubkey",
+            "--op2-pubkey",
+            "--op3-pubkey",
+            "--funding-height",
+            "--vault-txid",
+            "--vault-vout",
+            "--note-commitment",
+            "--exit-preimage",
+            "--script-pubkey",
+            "--witness-script",
+            "--exit-fee-rate",
+        ],
+        &["--json"],
+    )?;
+    let args = args.as_slice();
     let denomination_sats: u64 = req_flag(args, "--denomination-sats")?
         .parse()
         .map_err(|_| "invalid --denomination-sats")?;

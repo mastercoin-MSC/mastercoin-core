@@ -226,12 +226,16 @@ fn test_btc_msc_preflight_happy_and_adversarial_matrix() {
     let receipt = verify_btc_msc_preflight_with_local_secret(&good, &mut secret);
     assert_eq!(secret, [0u8; 32], "local secret must be zeroized");
     assert!(
-        receipt.verdict_safe_to_sign,
-        "valid BTC<->MSC swap must pass:\n{}",
+        !receipt.verdict_safe_to_sign,
+        "BTC-MSC P_maker+T custody must fail closed:\n{}",
         receipt.render_human()
     );
-    assert!(receipt.render_human().contains("VERDICT: SAFE TO SIGN"));
-    assert!(receipt.render_json().contains(r#""verdict": "SAFE_TO_SIGN""#));
+    assert!(receipt
+        .failed_checks()
+        .iter()
+        .any(|c| c.id == "btc_adaptor_custody"));
+    assert!(receipt.render_json().contains(r#""checker_role": "secret-holder""#));
+    assert!(receipt.render_json().contains(r#""verdict": "REFUSE_TO_SIGN""#));
 
     // 2. Cross-network mixing (Mainnet BTC + Testnet Omni) -> REFUSE
     let mut mixed = good.clone();
@@ -299,9 +303,9 @@ fn test_btc_msc_preflight_happy_and_adversarial_matrix() {
     assert!(!r.verdict_safe_to_sign);
     assert!(r.failed_checks().iter().any(|c| c.id == "omni_p2sh_htlc_absolute_cltv"));
 
-    // 8. Inverted timelocks (OmniLocksFirst with omni_remaining <= btc_csv) -> REFUSE
+    // 8. BTC CSV must outlast the Omni claim window (t is revealed on Omni) -> REFUSE
     let mut inv_tl = good.clone();
-    inv_tl.omni_refund_locktime = good.current_btc_height + 60; // < 72 + 12
+    inv_tl.omni_refund_locktime = good.current_btc_height + 96; // csv 72 < 96 + 12
     let r = verify_btc_msc_preflight(&inv_tl);
     assert!(!r.verdict_safe_to_sign);
     assert!(r.failed_checks().iter().any(|c| c.id == "timelock_ordering_safety_margin"));
@@ -879,12 +883,13 @@ fn test_mastercoin_preflight_cli_live_rpc_and_exit_codes() {
         .expect("run mastercoin-preflight btc-msc");
     assert_eq!(
         msc_ok.status.code(),
-        Some(0),
+        Some(2),
         "stdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&msc_ok.stdout),
         String::from_utf8_lossy(&msc_ok.stderr)
     );
-    assert!(String::from_utf8_lossy(&msc_ok.stdout).contains("VERDICT: SAFE TO SIGN"));
+    assert!(String::from_utf8_lossy(&msc_ok.stdout).contains("btc_adaptor_custody"));
+    let _ = std::fs::remove_file(&secret_path);
 
     // 3b. CLI refuses raw adaptor secrets, missing confirmations, mismatched swap_id
     let secret_rejected = Command::new(bin)
