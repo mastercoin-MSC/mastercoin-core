@@ -2056,4 +2056,17 @@ mod tests {
             .expect_err("token amount that does not match params must be refused");
         assert!(err.to_string().contains("do not match"), "got: {err}");
     }
+
+    #[test]
+    fn verified_lock_is_not_clone() {
+        trait AmbiguousIfClone<A> {
+            fn check() {}
+        }
+        impl<T: ?Sized> AmbiguousIfClone<()> for T {}
+        impl<T: Clone> AmbiguousIfClone<u8> for T {}
+        fn assert_not_clone<T: AmbiguousIfClone<()>>() {
+            <T as AmbiguousIfClone<()>>::check();
+        }
+        assert_not_clone::<VerifiedLock>();
+    }
 }
