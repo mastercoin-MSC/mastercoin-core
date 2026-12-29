@@ -23,6 +23,7 @@ members = [
     "crates/mastercoin-perps",
     "crates/mastercoin-badge",
     "crates/mastercoin-batcher",
+    "crates/mastercoin-bitvm",
     "crates/mastercoin-bitvm-watcher",
 ]
 exclude = [
