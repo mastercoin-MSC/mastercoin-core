@@ -1646,6 +1646,7 @@ mod tests {
         let mut intent = SettlementIntent::open(crate::settlement::SettlementOpen {
             direction: crate::settlement::IntentDirection::Outbound,
             quote: quotes[0].quote.clone(),
+            request: quotes[0].request.clone(),
             source_asset: holdings[0].asset.clone(),
             target_asset: planned.target.asset.clone(),
             destination: planned.target.destination.clone(),
@@ -1705,6 +1706,7 @@ mod tests {
         let mut intent = SettlementIntent::open(crate::settlement::SettlementOpen {
             direction: crate::settlement::IntentDirection::Outbound,
             quote: xmr_quote.quote.clone(),
+            request: xmr_quote.request.clone(),
             source_asset: AssetId::new(Rail::Monero, "XMR", false).unwrap(),
             target_asset: planned.target.asset.clone(),
             destination: planned.target.destination.clone(),

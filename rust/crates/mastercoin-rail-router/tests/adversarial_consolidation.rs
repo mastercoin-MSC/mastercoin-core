@@ -186,7 +186,7 @@ fn plan_susd(
 }
 
 fn finalized_intent(
-    quote: &SolverQuote,
+    quote: &ConsolidationQuote,
     source: AssetId,
     target: AssetId,
     dest: RailAddress,
@@ -194,7 +194,8 @@ fn finalized_intent(
 ) -> SettlementIntent {
     let mut intent = SettlementIntent::open(SettlementOpen {
         direction: IntentDirection::Outbound,
-        quote: quote.clone(),
+        quote: quote.quote.clone(),
+        request: quote.request.clone(),
         source_asset: source,
         target_asset: target,
         destination: dest,
@@ -446,6 +447,7 @@ fn tracker_rejects_unfinalized_wrong_dest_and_tampered_plan_hash() {
     let mut quoted = SettlementIntent::open(SettlementOpen {
         direction: IntentDirection::Outbound,
         quote: quotes[0].quote.clone(),
+        request: quotes[0].request.clone(),
         source_asset: holdings[0].asset.clone(),
         target_asset: planned.target.asset.clone(),
         destination: planned.target.destination.clone(),
@@ -486,7 +488,7 @@ fn tracker_rejects_unfinalized_wrong_dest_and_tampered_plan_hash() {
     assert!(PlanExecution::start(&wrong_dest).is_err());
 
     let intent = finalized_intent(
-        &quotes[0].quote,
+        &quotes[0],
         holdings[0].asset.clone(),
         planned.target.asset.clone(),
         planned.target.destination.clone(),
@@ -542,7 +544,7 @@ fn resume_and_partial_failure_keep_completed_work() {
         .find(|q| q.source_wallet_id == "w-usdt")
         .unwrap();
     let intent = finalized_intent(
-        &usdt_quote.quote,
+        usdt_quote,
         AssetId::new(Rail::EthereumErc20, "USDT", false).unwrap(),
         planned.target.asset.clone(),
         planned.target.destination.clone(),
