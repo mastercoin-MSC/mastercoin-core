@@ -305,13 +305,20 @@ impl Wallet {
                     let mut salt_arr = arr?;
                     let salt = StarkDigest::from_bytes(&salt_arr).map_err(|_| "non-canonical salt");
                     zeroize_bytes(&mut salt_arr);
+                    // Legacy 5-field notes predate the confirmed bit; treat them as
+                    // previously observed so a vanished confirmed note still fails closed.
+                    // A present confirmed field must be exactly 0 or 1.
+                    let confirmed = match p.get(5) {
+                        None => true,
+                        Some(&"0") => false,
+                        Some(&"1") => true,
+                        Some(_) => return Err("bad note confirmed flag".into()),
+                    };
                     notes.push(Note { asset: p[0].parse().map_err(|_| "bad note")?,
                         amount: p[1].parse().map_err(|_| "bad note")?,
                         salt: salt?,
                         leaf: p[3].parse().map_err(|_| "bad note")?, spent: p[4] == "1",
-                        // Legacy 5-field notes predate the confirmed bit; treat them as
-                        // previously observed so a vanished confirmed note still fails closed.
-                        confirmed: p.get(5).map(|v| *v == "1").unwrap_or(true) });
+                        confirmed });
                 }
                 _ => return Err(format!("unknown wallet key {k}")),
             }
@@ -535,6 +542,7 @@ pub fn carrier_commit(wire: &[u8], key: &SecretKey) -> SResult<(Vec<u8>, Vec<u8>
     Ok((p2tr_script_pubkey(&output_key), leaf, control))
 }
 
+#[derive(Clone)]
 pub struct Prepared {
     pub pt: PrivateTransfer,
     spent: Vec<usize>,
@@ -891,7 +899,10 @@ impl Wallet {
             return Err("packet note tree does not extend this wallet's tree".into());
         }
         self.leaves = leaves;
-        self.notes.push(Note { asset, amount, salt, leaf, spent: false, confirmed: true });
+        // Packets are built from the sender's predicted tree before the
+        // transfer lands. Record the note unconfirmed so a later sync can
+        // mark it spent while absent and restore it once it is canonical.
+        self.notes.push(Note { asset, amount, salt, leaf, spent: false, confirmed: false });
         Ok(())
     }
 }
@@ -1511,6 +1522,7 @@ mod tests {
         assert_eq!(bob.notes[0].amount, 30_000_000);
         assert_eq!(bob.notes[0].leaf, 1);
         assert!(!bob.notes[0].spent);
+        assert!(!bob.notes[0].confirmed);
 
         // Second import of the exact same packet is idempotent (no duplicate note).
         bob.import_packet(&pkt).expect("duplicate import must be idempotent");
@@ -1553,6 +1565,97 @@ mod tests {
                 "error for missing '{field}' should name the field, got: {err}"
             );
         }
+    }
+
+    fn wallet_plaintext_with_note(confirmed_field: Option<&str>) -> String {
+        let w = Wallet::from_seed(LedgerNetwork::Regtest, [0x5au8; 32]);
+        let salt = hex::encode(&[0u8; 32]);
+        let mut s = w.serialize_plaintext();
+        match confirmed_field {
+            Some(flag) => s.push_str(&format!("note=1,10,{salt},0,0,{flag}\n")),
+            None => s.push_str(&format!("note=1,10,{salt},0,0\n")),
+        }
+        s
+    }
+
+    #[test]
+    fn wallet_confirmed_flag_parses_strictly_as_zero_or_one() {
+        let legacy = Wallet::parse_plaintext(&wallet_plaintext_with_note(None))
+            .expect("legacy 5-field note");
+        assert!(legacy.notes[0].confirmed, "legacy notes stay confirmed");
+
+        let confirmed = Wallet::parse_plaintext(&wallet_plaintext_with_note(Some("1")))
+            .expect("confirmed=1");
+        assert!(confirmed.notes[0].confirmed);
+
+        let unconfirmed = Wallet::parse_plaintext(&wallet_plaintext_with_note(Some("0")))
+            .expect("confirmed=0");
+        assert!(!unconfirmed.notes[0].confirmed);
+
+        for garbage in ["x", "true", "2", ""] {
+            let err = Wallet::parse_plaintext(&wallet_plaintext_with_note(Some(garbage)))
+                .expect_err("garbage confirmed flag must be refused");
+            assert!(
+                err.contains("confirmed"),
+                "garbage confirmed flag {garbage:?} should name the field, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn imported_unlanded_note_does_not_wedge_sync_and_is_usable_before_sync() {
+        let net = LedgerNetwork::Regtest;
+        let mut pool = mastercoin_consensus_ffi::Pool::new(net);
+        let mut alice = Wallet::generate(net);
+        let mut bob = Wallet::generate(net);
+
+        let shield = alice.prepare_shield(ASSET_MSC, 40, None).expect("alice shield");
+        assert_eq!(pool.apply_wire(&wire_of(net, &shield.pt), Some([0x61u8; 36])), 0);
+        alice.apply_prepared(&shield);
+        alice.sync_from_wal(&pool.snapshot()).expect("alice sync after shield");
+
+        let xfer = alice
+            .prepare_transfer(ASSET_MSC, 15, bob.stark_keypair().1)
+            .expect("alice transfer to bob");
+        let packet = alice.packet(&xfer).expect("export packet");
+        alice.apply_prepared(&xfer);
+
+        bob.import_packet(&packet).expect("bob import");
+        assert_eq!(bob.notes.len(), 1);
+        assert!(!bob.notes[0].spent);
+        assert!(
+            !bob.notes[0].confirmed,
+            "imported packet notes must start unconfirmed"
+        );
+        assert_eq!(bob.unspent_balance(ASSET_MSC), 15);
+        let bob_spend = bob
+            .prepare_transfer(ASSET_MSC, 15, bob.stark_keypair().1)
+            .expect("freshly imported note must be locally spendable before sync");
+        assert_eq!(bob_spend.pt.statement.delta_amount, 0);
+
+        let pre_land = bob
+            .sync_from_wal(&pool.snapshot())
+            .expect("unlanded imported note must not wedge sync");
+        assert_eq!(pre_land.unspent_notes, 0);
+        assert!(
+            bob.notes[0].spent,
+            "absent unconfirmed import stays spent until it lands"
+        );
+        assert!(!bob.notes[0].confirmed);
+
+        assert_eq!(pool.apply_wire(&wire_of(net, &xfer.pt), None), 0);
+        let landed = bob
+            .sync_from_wal(&pool.snapshot())
+            .expect("landed import must sync");
+        assert_eq!(landed.unspent_notes, 1);
+        assert!(!bob.notes[0].spent);
+        assert!(bob.notes[0].confirmed);
+        assert_eq!(bob.unspent_balance(ASSET_MSC), 15);
+
+        let exit = bob
+            .prepare_unshield(ASSET_MSC, 15, bob.btc_key().unwrap().compressed_pubkey())
+            .expect("confirmed imported note must unshield");
+        assert_eq!(pool.apply_wire(&wire_of(net, &exit.pt), None), 0);
     }
 
     #[test]
