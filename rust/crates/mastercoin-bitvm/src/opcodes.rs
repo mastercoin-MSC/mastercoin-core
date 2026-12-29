@@ -37,6 +37,9 @@ pub const OP_HASH160: u8 = 0xa9;
 pub const OP_HASH256: u8 = 0xaa;
 pub const OP_CHECKSIG: u8 = 0xac;
 pub const OP_CHECKSIGVERIFY: u8 = 0xad;
+pub const OP_CHECKMULTISIG: u8 = 0xae;
+pub const OP_CHECKMULTISIGVERIFY: u8 = 0xaf;
+pub const MAX_PUBKEYS_PER_MULTISIG: i64 = 20;
 pub const OP_CHECKLOCKTIMEVERIFY: u8 = 0xb1;
 pub const OP_CHECKSEQUENCEVERIFY: u8 = 0xb2;
 

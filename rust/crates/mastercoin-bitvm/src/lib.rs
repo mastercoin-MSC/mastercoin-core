@@ -14,6 +14,7 @@ pub mod machine;
 pub mod network;
 pub mod opcodes;
 pub mod script;
+pub mod setup;
 pub mod txgraph;
 pub mod verify;
 
@@ -25,9 +26,10 @@ pub use hashchain::{
 pub use lamport::{find_equivocation, LamportPublic, LamportSecret, LamportSignature};
 pub use machine::{DisputeEvent, DisputeMachine, DisputeState, Settlement};
 pub use network::{require_local_rpc, require_test_network};
+pub use setup::{SetupCommittee, SETUP_N};
 pub use txgraph::{
-    build_assert_tx, build_challenge_timeout_tx, build_challenge_tx, build_disprove_tx,
-    build_payout_tx, build_recover_tx, RoleKeys, VaultGraph, FEE_SATS, T_CHALLENGE, T_RECOVER,
-    T_RESPONSE, VAULT_VALUE_SATS,
+    build_assert_tx, build_challenge_timeout_tx, build_challenge_tx,
+    build_challenge_tx_missing_participant, build_disprove_tx, build_payout_tx, build_recover_tx,
+    RoleKeys, VaultGraph, FEE_SATS, T_CHALLENGE, T_RECOVER, T_RESPONSE, VAULT_VALUE_SATS,
 };
 pub use verify::verify_p2wsh_spend;

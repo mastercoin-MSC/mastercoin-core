@@ -70,13 +70,32 @@ pub fn vault_script(
     Ok(s)
 }
 
+fn append_setup_multisig(script: &mut Vec<u8>, setup_pks: &[[u8; 33]], verify: bool) -> Result<(), BitvmError> {
+    if setup_pks.len() < 2 || setup_pks.len() > 16 {
+        return Err(BitvmError::InvalidInput(
+            "setup committee size must be 2..=16".into(),
+        ));
+    }
+    push_script_num(script, setup_pks.len() as i64)?;
+    for pk in setup_pks {
+        push(script, pk)?;
+    }
+    push_script_num(script, setup_pks.len() as i64)?;
+    script.push(if verify {
+        OP_CHECKMULTISIGVERIFY
+    } else {
+        OP_CHECKMULTISIG
+    });
+    Ok(())
+}
+
 /// Assert output.
 ///
 /// Stack selectors on top: first `OP_IF` is payout. Else second `OP_IF` is
 /// disprove. Else challenge.
 pub fn assert_script(
     operator_pk: &[u8; 33],
-    setup_pk: &[u8; 33],
+    setup_pks: &[[u8; 33]],
     t_challenge: u32,
     expected_s0: &[u8; 32],
     claimed_sn: &[u8; 32],
@@ -92,12 +111,10 @@ pub fn assert_script(
     s.push(OP_CHECKSIG);
     s.push(OP_ELSE);
     s.push(OP_IF);
-    push(&mut s, setup_pk)?;
-    s.push(OP_CHECKSIGVERIFY);
+    append_setup_multisig(&mut s, setup_pks, true)?;
     s.extend_from_slice(&frag);
     s.push(OP_ELSE);
-    push(&mut s, setup_pk)?;
-    s.push(OP_CHECKSIG);
+    append_setup_multisig(&mut s, setup_pks, false)?;
     s.push(OP_ENDIF);
     s.push(OP_ENDIF);
     cap_script(s, "assert")
@@ -106,7 +123,7 @@ pub fn assert_script(
 /// Challenge output: operator response timeout, disprove, or unanswered slash.
 pub fn challenge_script(
     operator_pk: &[u8; 33],
-    setup_pk: &[u8; 33],
+    setup_pks: &[[u8; 33]],
     recovery_pk: &[u8; 33],
     t_response: u32,
     expected_s0: &[u8; 32],
@@ -123,8 +140,7 @@ pub fn challenge_script(
     s.push(OP_CHECKSIG);
     s.push(OP_ELSE);
     s.push(OP_IF);
-    push(&mut s, setup_pk)?;
-    s.push(OP_CHECKSIGVERIFY);
+    append_setup_multisig(&mut s, setup_pks, true)?;
     s.extend_from_slice(&frag);
     s.push(OP_ELSE);
     push_script_num(&mut s, t_response as i64)?;
@@ -219,15 +235,27 @@ pub fn p2wsh_spk(witness_script: &[u8]) -> Vec<u8> {
 /// The vault itself stays P2WSH. This leaf exists so the slice can build a
 /// BIP-341 tree over the identical predicate.
 pub fn taproot_disprove_leaf(
-    setup_xonly: &[u8; 32],
+    setup_xonly: &[[u8; 32]],
     expected_s0: &[u8; 32],
     claimed_sn: &[u8; 32],
     commits: &[[u8; 32]; STATE_COUNT],
 ) -> Result<Vec<u8>, BitvmError> {
+    if setup_xonly.len() < 2 {
+        return Err(BitvmError::InvalidInput(
+            "taproot setup leaf needs at least 2 keys".into(),
+        ));
+    }
     let frag = hashchain_disprove_fragment(expected_s0, claimed_sn, commits)?;
     let mut s = Vec::new();
-    push(&mut s, setup_xonly)?;
-    s.push(OP_CHECKSIGVERIFY);
+    // Tapscript disables CHECKMULTISIG. CHECKSIGADD is the N-of-N form.
+    push(&mut s, &setup_xonly[0])?;
+    s.push(OP_CHECKSIG);
+    for pk in &setup_xonly[1..] {
+        push(&mut s, pk)?;
+        s.push(0xba); // OP_CHECKSIGADD
+    }
+    push_script_num(&mut s, setup_xonly.len() as i64)?;
+    s.push(OP_NUMEQUALVERIFY);
     s.extend_from_slice(&frag);
     Ok(s)
 }

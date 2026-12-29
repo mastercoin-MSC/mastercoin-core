@@ -10,6 +10,7 @@ use crate::error::BitvmError;
 use crate::hashchain::{chain_input, commitments, evaluate_chain, MscClaim, STATE_COUNT};
 use crate::network::require_test_network;
 use crate::script::{assert_script, challenge_script, encode_script_num, p2wsh_spk, vault_script};
+use crate::setup::SetupCommittee;
 
 pub const VAULT_VALUE_SATS: u64 = 100_000;
 pub const FEE_SATS: u64 = 1_000;
@@ -17,10 +18,9 @@ pub const T_CHALLENGE: u32 = 3;
 pub const T_RESPONSE: u32 = 2;
 pub const T_RECOVER: u32 = 20;
 
-#[derive(Clone)]
 pub struct RoleKeys {
     pub operator: SecretKey,
-    pub setup: SecretKey,
+    pub setup: SetupCommittee,
     pub recovery: SecretKey,
 }
 
@@ -29,7 +29,7 @@ impl RoleKeys {
         require_test_network(network)?;
         Ok(Self {
             operator: SecretKey::from_bytes([0x11; 32], network).map_err(BitvmError::Crypto)?,
-            setup: SecretKey::from_bytes([0x22; 32], network).map_err(BitvmError::Crypto)?,
+            setup: SetupCommittee::ephemeral(network)?,
             recovery: SecretKey::from_bytes([0x33; 32], network).map_err(BitvmError::Crypto)?,
         })
     }
@@ -55,13 +55,13 @@ impl VaultGraph {
         let commits = commitments(&states);
         let claimed_sn = states[STATE_COUNT - 1];
         let op = keys.operator.compressed_pubkey();
-        let setup = keys.setup.compressed_pubkey();
+        let setup = keys.setup.pubkeys();
         let rec = keys.recovery.compressed_pubkey();
         let vault_script = vault_script(&op, &rec, T_RECOVER)?;
-        let assert_script = assert_script(&op, &setup, T_CHALLENGE, &expected_s0, &claimed_sn, &commits)?;
+        let assert_script = assert_script(&op, setup, T_CHALLENGE, &expected_s0, &claimed_sn, &commits)?;
         let challenge_script = challenge_script(
             &op,
-            &setup,
+            setup,
             &rec,
             T_RESPONSE,
             &expected_s0,
@@ -99,6 +99,20 @@ fn sign_p2wsh(
     let mut sig = key.sign_ecdsa_der(&sighash);
     sig.push(0x01);
     Ok(sig)
+}
+
+fn setup_sighash(
+    tx: &Transaction,
+    script: &[u8],
+    amount: u64,
+) -> Result<[u8; 32], BitvmError> {
+    bip143_p2wsh_sighash(tx, 0, script, amount).map_err(BitvmError::Sighash)
+}
+
+fn setup_witness_prefix(sigs: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let mut items = vec![Vec::new()];
+    items.extend(sigs);
+    items
 }
 
 fn spend(
@@ -183,8 +197,37 @@ pub fn build_challenge_tx(
         value - FEE_SATS,
         graph.challenge_spk.clone(),
     );
-    let sig = sign_p2wsh(&mut tx, 0, &graph.assert_script, value, &keys.setup)?;
-    tx.inputs[0].witness = vec![sig, Vec::new(), Vec::new(), graph.assert_script.clone()];
+    let sighash = setup_sighash(&tx, &graph.assert_script, value)?;
+    let sigs = keys.setup.sign_all(&sighash)?;
+    let mut witness = setup_witness_prefix(sigs);
+    witness.push(Vec::new());
+    witness.push(Vec::new());
+    witness.push(graph.assert_script.clone());
+    tx.inputs[0].witness = witness;
+    Ok(tx)
+}
+
+/// Challenge witness that omits one setup participant. Used by the refusal test.
+pub fn build_challenge_tx_missing_participant(
+    keys: &RoleKeys,
+    graph: &VaultGraph,
+    assert_out: OutPoint,
+    value: u64,
+    missing: usize,
+) -> Result<Transaction, BitvmError> {
+    let mut tx = spend(
+        assert_out,
+        DEFAULT_SEQUENCE,
+        value - FEE_SATS,
+        graph.challenge_spk.clone(),
+    );
+    let sighash = setup_sighash(&tx, &graph.assert_script, value)?;
+    let sigs = keys.setup.sign_without(missing, &sighash)?;
+    let mut witness = setup_witness_prefix(sigs);
+    witness.push(Vec::new());
+    witness.push(Vec::new());
+    witness.push(graph.assert_script.clone());
+    tx.inputs[0].witness = witness;
     Ok(tx)
 }
 
@@ -204,16 +247,18 @@ pub fn build_disprove_tx(
         &graph.assert_script
     };
     let mut tx = spend(prev, DEFAULT_SEQUENCE, value - FEE_SATS, recovery_spk(keys));
-    let sig = sign_p2wsh(&mut tx, 0, script, value, &keys.setup)?;
-    tx.inputs[0].witness = vec![
+    let sighash = setup_sighash(&tx, script, value)?;
+    let sigs = keys.setup.sign_all(&sighash)?;
+    let mut witness = vec![
         s_i.to_vec(),
         s_j.to_vec(),
         encode_script_num(index as i64),
-        sig,
-        vec![0x01],
-        Vec::new(),
-        script.clone(),
     ];
+    witness.extend(setup_witness_prefix(sigs));
+    witness.push(vec![0x01]);
+    witness.push(Vec::new());
+    witness.push(script.clone());
+    tx.inputs[0].witness = witness;
     Ok(tx)
 }
 

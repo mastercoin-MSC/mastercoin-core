@@ -9,6 +9,7 @@ use mastercoin_wire::tx::Transaction;
 
 use crate::error::BitvmError;
 use crate::opcodes::*;
+use crate::opcodes::MAX_PUBKEYS_PER_MULTISIG;
 
 pub struct TxContext<'a> {
     pub tx: &'a Transaction,
@@ -165,6 +166,18 @@ pub fn execute(script: &[u8], stack: &mut Vec<Vec<u8>>, ctx: &TxContext<'_>) -> 
                 let a = pop(stack)?;
                 stack.push(hash160(&a).to_vec());
             }
+            OP_CHECKMULTISIG | OP_CHECKMULTISIGVERIFY => {
+                let ok = eval_checkmultisig(stack, ctx)?;
+                if op == OP_CHECKMULTISIGVERIFY {
+                    if !ok {
+                        return Err(BitvmError::Script(
+                            "OP_CHECKMULTISIGVERIFY failed".into(),
+                        ));
+                    }
+                } else {
+                    stack.push(if ok { vec![1] } else { Vec::new() });
+                }
+            }
             OP_CHECKSIG | OP_CHECKSIGVERIFY => {
                 let pk = pop(stack)?;
                 let sig = pop(stack)?;
@@ -232,6 +245,51 @@ pub fn execute(script: &[u8], stack: &mut Vec<Vec<u8>>, ctx: &TxContext<'_>) -> 
 
 pub fn script_success(stack: &[Vec<u8>]) -> bool {
     stack.last().map(|v| cast_bool(v)).unwrap_or(false)
+}
+
+fn eval_checkmultisig(stack: &mut Vec<Vec<u8>>, ctx: &TxContext<'_>) -> Result<bool, BitvmError> {
+    let n = script_num(&pop(stack)?)?;
+    if n < 0 || n > MAX_PUBKEYS_PER_MULTISIG {
+        return Err(BitvmError::Script("CHECKMULTISIG pubkey count".into()));
+    }
+    let n = n as usize;
+    let mut keys = Vec::with_capacity(n);
+    for _ in 0..n {
+        keys.push(pop(stack)?);
+    }
+    keys.reverse();
+    let m = script_num(&pop(stack)?)?;
+    if m < 0 || m as usize > n {
+        return Err(BitvmError::Script("CHECKMULTISIG signature count".into()));
+    }
+    let m = m as usize;
+    let mut sigs = Vec::with_capacity(m);
+    for _ in 0..m {
+        sigs.push(pop(stack)?);
+    }
+    sigs.reverse();
+    let dummy = pop(stack)?;
+    if !dummy.is_empty() {
+        return Err(BitvmError::Script("CHECKMULTISIG dummy must be empty".into()));
+    }
+    let mut ikey = 0usize;
+    let mut isig = 0usize;
+    while isig < m {
+        if ikey >= n {
+            return Ok(false);
+        }
+        let sig = &sigs[isig];
+        let key = &keys[ikey];
+        let matched = !sig.is_empty() && (ctx.verify_sig)(key, sig, &ctx.sighash);
+        if matched {
+            isig += 1;
+        }
+        ikey += 1;
+        if m - isig > n - ikey {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn check_csv(ctx: &TxContext<'_>, arg: i64) -> Result<(), BitvmError> {

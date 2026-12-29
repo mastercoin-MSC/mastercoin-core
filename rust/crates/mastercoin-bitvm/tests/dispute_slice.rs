@@ -3,10 +3,11 @@
 
 use mastercoin_bitvm::{
     build_assert_tx, build_challenge_timeout_tx, build_challenge_tx, build_disprove_tx,
-    build_payout_tx, build_recover_tx, chain_input, evaluate_chain, find_equivocation,
-    first_false_step, require_local_rpc, require_test_network, verify_p2wsh_spend, DisputeEvent,
-    DisputeMachine, DisputeState, LamportSecret, MscClaim, RoleKeys, Settlement, VaultGraph,
-    FEE_SATS, T_CHALLENGE, T_RECOVER, T_RESPONSE, VAULT_VALUE_SATS,
+    build_challenge_tx_missing_participant, build_payout_tx, build_recover_tx, chain_input,
+    evaluate_chain, find_equivocation, first_false_step, require_local_rpc, require_test_network,
+    verify_p2wsh_spend, DisputeEvent, DisputeMachine, DisputeState, LamportSecret, MscClaim,
+    RoleKeys, Settlement, VaultGraph, FEE_SATS, T_CHALLENGE, T_RECOVER, T_RESPONSE,
+    VAULT_VALUE_SATS,
 };
 use mastercoin_wire::tx::OutPoint;
 use mastercoin_wire::Network;
@@ -273,8 +274,18 @@ fn machine_happy_and_disprove_paths() {
 fn taproot_disprove_leaf_builds_a_bip341_output() {
     let keys = keys();
     let graph = VaultGraph::honest(&keys, &claim()).unwrap();
+    let xonly: Vec<[u8; 32]> = keys
+        .setup
+        .pubkeys()
+        .iter()
+        .map(|pk| {
+            let mut x = [0u8; 32];
+            x.copy_from_slice(&pk[1..]);
+            x
+        })
+        .collect();
     let leaf = mastercoin_bitvm::script::taproot_disprove_leaf(
-        &keys.setup.xonly_pubkey(),
+        &xonly,
         &graph.expected_s0,
         &graph.claimed_sn,
         &graph.commits,
@@ -282,11 +293,38 @@ fn taproot_disprove_leaf_builds_a_bip341_output() {
     .unwrap();
     let leaf_hash = mastercoin_tx::sighash::tapleaf_hash(&leaf);
     let (output_key, _) =
-        mastercoin_tx::crypto::taproot_output_key(&keys.setup.xonly_pubkey(), Some(&leaf_hash))
+        mastercoin_tx::crypto::taproot_output_key(&keys.operator.xonly_pubkey(), Some(&leaf_hash))
             .unwrap();
     let spk = mastercoin_wire::script::p2tr_script_pubkey(&output_key);
     assert_eq!(spk[0], 0x51);
     assert_eq!(spk.len(), 34);
+}
+
+#[test]
+fn missing_setup_participant_cannot_open_challenge() {
+    let keys = keys();
+    let graph = VaultGraph::honest(&keys, &claim()).unwrap();
+    let assert_tx = build_assert_tx(&keys, &graph, vault_op(), VAULT_VALUE_SATS).unwrap();
+    let value = VAULT_VALUE_SATS - FEE_SATS;
+    let prev = OutPoint {
+        txid: assert_tx.txid_bytes(),
+        vout: 0,
+    };
+    let full = build_challenge_tx(&keys, &graph, prev.clone(), value).unwrap();
+    verify_p2wsh_spend(&full, 0, value, &graph.assert_spk).unwrap();
+
+    let incomplete =
+        build_challenge_tx_missing_participant(&keys, &graph, prev, value, 1).unwrap();
+    assert!(verify_p2wsh_spend(&incomplete, 0, value, &graph.assert_spk).is_err());
+}
+
+#[test]
+fn deleted_setup_secrets_cannot_sign() {
+    let mut keys = keys();
+    assert!(keys.setup.secrets_present());
+    keys.setup.delete_secrets();
+    assert!(!keys.setup.secrets_present());
+    assert!(keys.setup.sign_all(&[0x11; 32]).is_err());
 }
 
 #[test]
