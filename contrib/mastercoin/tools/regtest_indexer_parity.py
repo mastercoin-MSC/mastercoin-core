@@ -120,6 +120,83 @@ def sats_to_btc_str(sats: int) -> str:
     return f"{Decimal(sats) / Decimal('100000000'):.8f}"
 
 
+def _varint(n: int) -> bytes:
+    if n < 0xFD:
+        return bytes([n])
+    if n <= 0xFFFF:
+        return b"\xfd" + struct.pack("<H", n)
+    raise RuntimeError(f"varint too large: {n}")
+
+
+def p2pkh_script(hash160: bytes) -> bytes:
+    return bytes([0x76, 0xA9, 20]) + hash160 + bytes([0x88, 0xAC])
+
+
+def class_a_header_script(seq: int) -> bytes:
+    payload = bytes([seq]) + bytes.fromhex("0000000000000001") + bytes([0x11] * 11)
+    return p2pkh_script(payload)
+
+
+def candidate_script(tag: int) -> bytes:
+    return p2pkh_script(bytes([9]) + bytes([tag] * 19))
+
+
+def synthetic_qsb_script(tag: int = 1) -> bytes:
+    script = bytearray()
+    script.append(71)
+    script.extend(bytes(71))
+    script.extend(bytes([0x78, 0xAD, 0xA6, 0x7C, 0xAD]))
+    for i in range(40):
+        script.append(20)
+        for j in range(20):
+            script.append((i * 20 + j) & 0xFF)
+    while len(script) < 6000:
+        script.append(64)
+        script.extend(bytes([0x01] * 64))
+    script[-1] = tag
+    return bytes(script)
+
+
+def build_signed_payment(
+    url: str,
+    auth: str,
+    utxo: tuple[str, int, int],
+    wif: str,
+    outputs: list[tuple[int, bytes]],
+    change_addr: str,
+    fee_sats: int,
+) -> tuple[str, tuple[str, int, int]]:
+    txid_in, vout_in, sats_in = utxo
+    spent = sum(v for v, _ in outputs) + fee_sats
+    change = sats_in - spent
+    check(change >= 5_000, f"payment change too small: {change}")
+    change_spk = bytes.fromhex(
+        rpc_call(url, auth, "validateaddress", [change_addr])["scriptPubKey"]
+    )
+    raw = bytearray()
+    raw += struct.pack("<i", 2)
+    raw += _varint(1)
+    raw += bytes.fromhex(txid_in)[::-1]
+    raw += struct.pack("<I", vout_in)
+    raw += _varint(0)
+    raw += struct.pack("<I", 0xFFFFFFFE)
+    raw += _varint(len(outputs) + 1)
+    for value, script in outputs:
+        raw += struct.pack("<q", value)
+        raw += _varint(len(script))
+        raw += script
+    raw += struct.pack("<q", change)
+    raw += _varint(len(change_spk))
+    raw += change_spk
+    raw += struct.pack("<I", 0)
+    signed = rpc_call(url, auth, "signrawtransactionwithkey", [raw.hex(), [wif]])
+    check(signed.get("complete") is True, f"crafted payment signing incomplete: {signed}")
+    txid = rpc_call(url, auth, "sendrawtransaction", [signed["hex"]])
+    decoded = rpc_call(url, auth, "decoderawtransaction", [signed["hex"]])
+    chg = next(v for v in decoded["vout"] if v["scriptPubKey"].get("address") == change_addr)
+    return txid, (txid, int(chg["n"]), btc_to_sats(chg["value"]))
+
+
 def find_vout_for_addr(raw_decoded: dict, target_addr: str) -> tuple[int, int]:
     for vout in raw_decoded["vout"]:
         spk = vout.get("scriptPubKey", {})
@@ -561,6 +638,81 @@ def main() -> int:
         bob_msc = rpc_call(node_url, node_auth, "omni_getbalance", [bob["p2pkh_address"], 1])
         check(bob_msc["balance"] == "10.00000000", f"expected Bob MSC 10 after DEx pay, got {bob_msc}")
         _ = acc_txid
+
+        # DR2: Class A Step 3 follows parseTransaction's nested ExodusValues loop.
+        # Three equal-value candidates keep the packet; two equal Exodus outputs
+        # make a single candidate collide with itself and settle the DEx payment.
+        print("      Class A Step 3 DR2 cases against omnicored...")
+        exo_spk = bytes.fromhex(rpc_call(node_url, node_auth, "validateaddress", [exodus_addr])["scriptPubKey"])
+        seller_spk = bytes.fromhex(
+            rpc_call(node_url, node_auth, "validateaddress", [dana["p2pkh_address"]])["scriptPubKey"]
+        )
+        # QSB_BARE outputs are large, so the dust floor is well above 10_000 sats.
+        dust = 1_000_000
+        pay_sats = 50_000_000
+
+        def open_accept() -> None:
+            nonlocal dana_utxo, bob_utxo
+            p_sell2 = rpc_call(
+                node_url, node_auth, "omni_createpayload_dexsell",
+                [1, "10.00000000", "0.50000000", 25, "0.00001000", 1],
+            )
+            _, dana_utxo = send_class_c_payload(
+                node_url, node_auth, dana_utxo, dana["wif"], dana["p2pkh_address"], p_sell2,
+                miner["p2pkh_address"],
+            )
+            p_acc2 = rpc_call(node_url, node_auth, "omni_createpayload_dexaccept", [1, "10.00000000"])
+            _, bob_utxo = send_class_c_payload(
+                node_url, node_auth, bob_utxo, bob["wif"], bob["p2pkh_address"], p_acc2,
+                miner["p2pkh_address"], reference_addr=dana["p2pkh_address"],
+            )
+
+        open_accept()
+        _, bob_utxo = build_signed_payment(
+            node_url, node_auth, bob_utxo, bob["wif"],
+            [
+                (dust, exo_spk),
+                (dust, class_a_header_script(1)),
+                (dust, candidate_script(0x44)),
+                (dust, synthetic_qsb_script(1)),
+                (dust, synthetic_qsb_script(2)),
+                (pay_sats, seller_spk),
+            ],
+            bob["p2pkh_address"],
+            50_000,
+        )
+        rpc_call(node_url, node_auth, "generatetoaddress", [1, miner["p2pkh_address"]])
+        compare_indexer_vs_omnicored(
+            node_url, node_auth, idx_url, idx_auth, [1, 2], all_addrs, "class-a-step3-three-candidates"
+        )
+        seller_reserved = rpc_call(node_url, node_auth, "omni_getbalance", [dana["p2pkh_address"], 1])
+        check(
+            seller_reserved["reserved"] == "10.00000000",
+            f"three Step 3 candidates must keep the Class A packet and leave the accept reserved, got {seller_reserved}",
+        )
+
+        open_accept()
+        _, bob_utxo = build_signed_payment(
+            node_url, node_auth, bob_utxo, bob["wif"],
+            [
+                (dust, exo_spk),
+                (dust, exo_spk),
+                (dust, class_a_header_script(1)),
+                (dust, synthetic_qsb_script(3)),
+                (pay_sats, seller_spk),
+            ],
+            bob["p2pkh_address"],
+            50_000,
+        )
+        rpc_call(node_url, node_auth, "generatetoaddress", [1, miner["p2pkh_address"]])
+        compare_indexer_vs_omnicored(
+            node_url, node_auth, idx_url, idx_auth, [1, 2], all_addrs, "class-a-step3-duplicate-exodus"
+        )
+        seller_after = rpc_call(node_url, node_auth, "omni_getbalance", [dana["p2pkh_address"], 1])
+        check(
+            seller_after["reserved"] == "0.00000000",
+            f"duplicate Exodus values must drop the Class A packet and settle the payment, got {seller_after}",
+        )
 
         # ------------------------------------------------------------------
         # Stage 3: Managed (Type 54) + Grant (55) + Revoke (56) + Fixed (50)

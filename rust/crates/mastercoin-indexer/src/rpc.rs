@@ -687,103 +687,169 @@ fn is_multisig_script(spk: &[u8]) -> bool {
         && m - 0x50 <= keys
 }
 
-fn class_a_script_hex(spk: &[u8]) -> Option<String> {
-    if spk.len() == 25 && spk[0] == 0x76 && spk[1] == 0xa9 && spk[2] == 20 {
-        return Some(hex::encode(&spk[3..23]));
+/// `GetScriptPushes` (`script.cpp:69-98`) with `fSkipFirst = false`.
+/// Witness programs contribute the program bytes; other scripts contribute
+/// each pushed data element as hex.
+fn get_script_pushes(spk: &[u8]) -> Vec<String> {
+    if let Some(program) = witness_program(spk) {
+        return vec![hex::encode(program)];
     }
-    if spk.len() == 23 && spk[0] == 0xa9 && spk[1] == 20 {
-        return Some(hex::encode(&spk[2..22]));
+    let mut pushes = Vec::new();
+    let mut pc = 0usize;
+    while pc < spk.len() {
+        let op = spk[pc];
+        pc += 1;
+        let data: &[u8] = if op == 0x00 {
+            &[]
+        } else if (0x01..=0x4b).contains(&op) {
+            let len = op as usize;
+            if pc + len > spk.len() {
+                break;
+            }
+            let data = &spk[pc..pc + len];
+            pc += len;
+            data
+        } else if op == 0x4c {
+            if pc >= spk.len() {
+                break;
+            }
+            let len = spk[pc] as usize;
+            pc += 1;
+            if pc + len > spk.len() {
+                break;
+            }
+            let data = &spk[pc..pc + len];
+            pc += len;
+            data
+        } else if op == 0x4d {
+            if pc + 2 > spk.len() {
+                break;
+            }
+            let len = u16::from_le_bytes([spk[pc], spk[pc + 1]]) as usize;
+            pc += 2;
+            if pc + len > spk.len() {
+                break;
+            }
+            let data = &spk[pc..pc + len];
+            pc += len;
+            data
+        } else if op == 0x4e {
+            if pc + 4 > spk.len() {
+                break;
+            }
+            let len = u32::from_le_bytes([spk[pc], spk[pc + 1], spk[pc + 2], spk[pc + 3]]) as usize;
+            pc += 4;
+            if pc + len > spk.len() {
+                break;
+            }
+            let data = &spk[pc..pc + len];
+            pc += len;
+            data
+        } else {
+            continue;
+        };
+        pushes.push(hex::encode(data));
     }
-    if spk.len() == 22 && spk[0] == 0x00 && spk[1] == 20 {
-        return Some(hex::encode(&spk[2..22]));
-    }
-    if spk.len() == 34 && (spk[0] == 0x00 || spk[0] == 0x51) && spk[1] == 32 {
-        return Some(hex::encode(&spk[2..34]));
-    }
-    None
+    pushes
 }
 
+fn witness_program(spk: &[u8]) -> Option<&[u8]> {
+    if spk.len() < 4 || spk.len() > 42 {
+        return None;
+    }
+    let version_ok = spk[0] == 0x00 || (0x51..=0x60).contains(&spk[0]);
+    if !version_ok {
+        return None;
+    }
+    let len = spk[1] as usize;
+    if !(2..=40).contains(&len) || spk.len() != len + 2 {
+        return None;
+    }
+    let program = &spk[2..];
+    let version = if spk[0] == 0x00 { 0 } else { spk[0] - 0x50 };
+    if (version == 0 && (program.len() == 20 || program.len() == 32))
+        || (version == 1 && program.len() == 32)
+    {
+        Some(program)
+    } else {
+        None
+    }
+}
+
+fn script_push_seq(script_hex: &str) -> u8 {
+    if script_hex.len() < 2 {
+        return 0;
+    }
+    u8::from_str_radix(&script_hex[0..2], 16).unwrap_or(0)
+}
+
+/// Class A packet detection ported from `parseTransaction`
+/// (`omnicore.cpp:1010-1133`). `parseTransaction` returns 1 only when this
+/// sequence leaves `packet_size == 0` (`omnicore.cpp:1328-1330`).
 fn class_a_has_packet(
     tx: &Transaction,
     network: Network,
     block_height: u32,
     exo: &str,
 ) -> bool {
-    let mut address_data = Vec::new();
     let mut script_data = Vec::new();
+    let mut address_data = Vec::new();
     let mut value_data = Vec::new();
-    let mut exodus_values = Vec::new();
+
     for outp in &tx.outputs {
-        if let Some(addr) = script_pubkey_to_address(&outp.script_pubkey, network) {
-            if addr.encode() == exo {
-                exodus_values.push(outp.value);
-                continue;
-            }
-        }
-        // Mirror `parseTransaction` address collection (`omnicore.cpp:1017-1042`):
-        // every allowed `ExtractOmniDestination` output except Exodus, including
-        // `QSB_BARE` where allowed. QSB pushes an empty `script_data` placeholder
-        // so Step 1/2 skip it and Step 3 still sees the address and value.
         let Some(encoded) = omni_output_address(&outp.script_pubkey, network, block_height) else {
             continue;
         };
-        let script_hex = if script_pubkey_to_address(&outp.script_pubkey, network).is_some() {
-            let Some(script_hex) = class_a_script_hex(&outp.script_pubkey) else {
-                continue;
-            };
-            script_hex
+        if encoded == exo {
+            continue;
+        }
+        if script_pubkey_to_address(&outp.script_pubkey, network).is_none() {
+            // QSB_BARE: empty placeholder keeps the three vectors aligned.
+            script_data.push(String::new());
         } else {
-            String::new()
-        };
+            script_data.extend(get_script_pushes(&outp.script_pubkey));
+        }
         address_data.push(encoded);
-        script_data.push(script_hex);
         value_data.push(outp.value);
     }
+
     let mut data_address = String::new();
-    let mut data_seq = 0u8;
+    let mut data_seq = 0xffu8;
     let mut data_value = 0u64;
-    for k in 0..script_data.len() {
+    let class_a_count = script_data
+        .len()
+        .min(address_data.len())
+        .min(value_data.len());
+
+    // Step 1: locate the data packet.
+    for k in 0..class_a_count {
         if script_data[k].len() < 18 {
             continue;
         }
-        let seq = u8::from_str_radix(&script_data[k][0..2], 16).unwrap_or(0);
         let peek = &script_data[k][2..18];
+        let seq = script_push_seq(&script_data[k]);
         if peek == "0000000000000001" || peek == "0000000000000002" {
             if data_address.is_empty() {
                 data_address = address_data[k].clone();
                 data_seq = seq;
                 data_value = value_data[k];
             } else {
-                return false;
-            }
-        }
-    }
-    if data_address.is_empty() {
-        return false;
-    }
-    let mut ref_address = String::new();
-    let expected = data_seq.wrapping_add(1);
-    for k in 0..script_data.len() {
-        if script_data[k].len() < 2 {
-            continue;
-        }
-        let seq = u8::from_str_radix(&script_data[k][0..2], 16).unwrap_or(0);
-        if address_data[k] != data_address && address_data[k] != exo && seq == expected {
-            if ref_address.is_empty() {
-                ref_address = address_data[k].clone();
-            } else {
-                ref_address.clear();
+                data_address.clear();
                 break;
             }
         }
     }
-    if ref_address.is_empty() {
-        for k in 0..value_data.len() {
-            if address_data[k] != data_address
-                && address_data[k] != exo
-                && value_data[k] == data_value
-                && exodus_values.iter().any(|v| *v == value_data[k])
-            {
+
+    let mut ref_address = String::new();
+    if !data_address.is_empty() {
+        // Step 2: reference whose sequence number is data seq + 1.
+        let expected = data_seq.wrapping_add(1);
+        for k in 0..class_a_count {
+            if script_data[k].len() < 2 {
+                continue;
+            }
+            let seq = script_push_seq(&script_data[k]);
+            if address_data[k] != data_address && address_data[k] != exo && seq == expected {
                 if ref_address.is_empty() {
                     ref_address = address_data[k].clone();
                 } else {
@@ -792,8 +858,43 @@ fn class_a_has_packet(
                 }
             }
         }
+
+        let mut exodus_values = Vec::new();
+        for outp in &tx.outputs {
+            if let Some(addr) = script_pubkey_to_address(&outp.script_pubkey, network) {
+                if addr.encode() == exo {
+                    exodus_values.push(outp.value);
+                }
+            }
+        }
+
+        // Step 3: matching output amounts. The inner `break` leaves only the
+        // ExodusValues loop (`omnicore.cpp:1098-1114`).
+        if ref_address.is_empty() {
+            for k in 0..class_a_count {
+                if address_data[k] != data_address
+                    && address_data[k] != exo
+                    && data_value == value_data[k]
+                {
+                    for exodus_val in &exodus_values {
+                        if value_data[k] == *exodus_val {
+                            if ref_address.is_empty() {
+                                ref_address = address_data[k].clone();
+                            } else {
+                                ref_address.clear();
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
-    !ref_address.is_empty()
+
+    if ref_address.is_empty() {
+        data_address.clear();
+    }
+    !data_address.is_empty()
 }
 
 fn iter_json_array_objects<'a>(arr_after_bracket: &'a str) -> Result<Vec<&'a str>, String> {
@@ -1316,6 +1417,145 @@ mod tests {
             mastercoin_wire::TxOut {
                 value: dust,
                 script_pubkey: synthetic_qsb_script(),
+            },
+        ]);
+        assert!(!class_a_has_packet(
+            &main_tx,
+            Network::Mainnet,
+            500_000,
+            main_exo
+        ));
+    }
+
+    fn synthetic_qsb_script_tagged(tag: u8) -> Vec<u8> {
+        let mut s = synthetic_qsb_script();
+        // Flip one commitment byte so the full-script QSB id differs.
+        if let Some(b) = s.last_mut() {
+            *b = tag;
+        }
+        s
+    }
+
+    fn step3_candidate_hash(tag: u8) -> [u8; 20] {
+        let mut h = [tag; 20];
+        h[0] = 9;
+        h
+    }
+
+    #[test]
+    fn class_a_step3_three_candidates_keep_packet_after_inner_break() {
+        let dust = 10_000u64;
+        // Regtest: one P2PKH candidate plus two QSB candidates. C++ Step 3
+        // clears on the second match, then the third match sets the reference
+        // again because `break` leaves only the inner ExodusValues loop.
+        let exo = exodus_address(Network::Regtest);
+        let exo_spk = mastercoin_wire::Address::parse(exo).unwrap().script_pubkey();
+        let tx = tx_with_outputs(vec![
+            mastercoin_wire::TxOut {
+                value: dust,
+                script_pubkey: exo_spk,
+            },
+            mastercoin_wire::TxOut {
+                value: dust,
+                script_pubkey: p2pkh_from_hash(class_a_header_hash(1)),
+            },
+            mastercoin_wire::TxOut {
+                value: dust,
+                script_pubkey: p2pkh_from_hash(step3_candidate_hash(0x44)),
+            },
+            mastercoin_wire::TxOut {
+                value: dust,
+                script_pubkey: synthetic_qsb_script(),
+            },
+            mastercoin_wire::TxOut {
+                value: dust,
+                script_pubkey: synthetic_qsb_script_tagged(0x02),
+            },
+        ]);
+        assert!(class_a_has_packet(&tx, Network::Regtest, 200, exo));
+
+        // Same three-candidate shape with P2PKH only, including mainnet.
+        let main_exo = exodus_address(Network::Mainnet);
+        let main_exo_spk = mastercoin_wire::Address::parse(main_exo)
+            .unwrap()
+            .script_pubkey();
+        let main_tx = tx_with_outputs(vec![
+            mastercoin_wire::TxOut {
+                value: dust,
+                script_pubkey: main_exo_spk,
+            },
+            mastercoin_wire::TxOut {
+                value: dust,
+                script_pubkey: p2pkh_from_hash(class_a_header_hash(1)),
+            },
+            mastercoin_wire::TxOut {
+                value: dust,
+                script_pubkey: p2pkh_from_hash(step3_candidate_hash(0x51)),
+            },
+            mastercoin_wire::TxOut {
+                value: dust,
+                script_pubkey: p2pkh_from_hash(step3_candidate_hash(0x52)),
+            },
+            mastercoin_wire::TxOut {
+                value: dust,
+                script_pubkey: p2pkh_from_hash(step3_candidate_hash(0x53)),
+            },
+        ]);
+        assert!(class_a_has_packet(
+            &main_tx,
+            Network::Mainnet,
+            500_000,
+            main_exo
+        ));
+    }
+
+    #[test]
+    fn class_a_step3_duplicate_exodus_values_clear_single_candidate() {
+        let dust = 10_000u64;
+        let exo = exodus_address(Network::Regtest);
+        let exo_spk = mastercoin_wire::Address::parse(exo).unwrap().script_pubkey();
+        let tx = tx_with_outputs(vec![
+            mastercoin_wire::TxOut {
+                value: dust,
+                script_pubkey: exo_spk.clone(),
+            },
+            mastercoin_wire::TxOut {
+                value: dust,
+                script_pubkey: exo_spk,
+            },
+            mastercoin_wire::TxOut {
+                value: dust,
+                script_pubkey: p2pkh_from_hash(class_a_header_hash(1)),
+            },
+            mastercoin_wire::TxOut {
+                value: dust,
+                script_pubkey: synthetic_qsb_script(),
+            },
+        ]);
+        // Two equal Exodus values make the single QSB candidate collide with
+        // itself on the second inner-loop hit, so the packet is dropped.
+        assert!(!class_a_has_packet(&tx, Network::Regtest, 200, exo));
+
+        let main_exo = exodus_address(Network::Mainnet);
+        let main_exo_spk = mastercoin_wire::Address::parse(main_exo)
+            .unwrap()
+            .script_pubkey();
+        let main_tx = tx_with_outputs(vec![
+            mastercoin_wire::TxOut {
+                value: dust,
+                script_pubkey: main_exo_spk.clone(),
+            },
+            mastercoin_wire::TxOut {
+                value: dust,
+                script_pubkey: main_exo_spk,
+            },
+            mastercoin_wire::TxOut {
+                value: dust,
+                script_pubkey: p2pkh_from_hash(class_a_header_hash(1)),
+            },
+            mastercoin_wire::TxOut {
+                value: dust,
+                script_pubkey: p2pkh_from_hash(step3_candidate_hash(0x61)),
             },
         ]);
         assert!(!class_a_has_packet(
