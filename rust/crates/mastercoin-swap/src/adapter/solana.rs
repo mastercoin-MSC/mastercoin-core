@@ -446,6 +446,36 @@ impl SolanaAdapter {
         self
     }
 
+    fn require_verified_lock_binding(
+        &self,
+        lock: &VerifiedLock,
+        p: &SolanaLockParams,
+        h: &SolanaLockHandle,
+        purpose: LockPurpose,
+    ) -> Result<(), SwapError> {
+        lock.require_adapter(SOLANA_ADAPTER_ID)?;
+        lock.require_purpose(purpose)?;
+        let expected_swap_id = compute_solana_swap_id(p);
+        if h.swap_id != expected_swap_id || lock.swap_id() != &expected_swap_id {
+            return Err(SwapError::InvalidProof(
+                "VerifiedLock swap_id does not match params-derived Solana swap_id".into(),
+            ));
+        }
+        let expected_asset = mastercoin_wire::base58::encode(&p.mint);
+        if lock.chain_domain_id() != self.cluster.domain_id()
+            || lock.asset_id() != expected_asset
+            || lock.amount_atomic() != p.amount_atomic as u128
+            || lock.t0_unix_or_height() != p.t0
+            || lock.t1_unix_or_height() != p.t1
+            || lock.lock_tx_id() != h.lock_signature
+        {
+            return Err(SwapError::InvalidProof(
+                "VerifiedLock fields do not match the release params and handle".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn rpc(&self) -> SolanaRpcClient {
         let mut c = SolanaRpcClient::new(self.rpc_url.clone());
         if let Some(ref p) = self.socks5_proxy {
@@ -781,13 +811,7 @@ impl CounterpartySettlementAdapter for SolanaAdapter {
         h: &SolanaLockHandle,
     ) -> Result<Option<String>, SwapError> {
         self.validate_params(p)?;
-        lock.require_adapter(SOLANA_ADAPTER_ID)?;
-        lock.require_purpose(LockPurpose::Claim)?;
-        if lock.swap_id() != &h.swap_id {
-            return Err(SwapError::InvalidProof(
-                "VerifiedLock swap_id does not match Solana handle".into(),
-            ));
-        }
+        self.require_verified_lock_binding(lock, p, h, LockPurpose::Claim)?;
         let rpc = self.rpc();
         let bh = rpc.get_latest_blockhash()?;
         let wire_tx = Self::build_instruction_envelope(0x02, &bh, &h.swap_id, &h.escrow_pda, &[]);
@@ -804,13 +828,7 @@ impl CounterpartySettlementAdapter for SolanaAdapter {
         payout_override: Option<&str>,
     ) -> Result<String, SwapError> {
         self.validate_params(p)?;
-        lock.require_adapter(SOLANA_ADAPTER_ID)?;
-        lock.require_purpose(LockPurpose::Claim)?;
-        if lock.swap_id() != &h.swap_id {
-            return Err(SwapError::InvalidProof(
-                "VerifiedLock swap_id does not match Solana handle".into(),
-            ));
-        }
+        self.require_verified_lock_binding(lock, p, h, LockPurpose::Claim)?;
         verify_ed25519_secret_matches_pk(s_b, &p.claim_pk_ed)?;
         self.preflight_solana_secret_release(p, h, true)?;
         let rpc = self.rpc();
@@ -832,13 +850,7 @@ impl CounterpartySettlementAdapter for SolanaAdapter {
         payout_override: Option<&str>,
     ) -> Result<String, SwapError> {
         self.validate_params(p)?;
-        lock.require_adapter(SOLANA_ADAPTER_ID)?;
-        lock.require_purpose(LockPurpose::Refund)?;
-        if lock.swap_id() != &h.swap_id {
-            return Err(SwapError::InvalidProof(
-                "VerifiedLock swap_id does not match Solana handle".into(),
-            ));
-        }
+        self.require_verified_lock_binding(lock, p, h, LockPurpose::Refund)?;
         verify_ed25519_secret_matches_pk(s_a, &p.refund_pk_ed)?;
         self.preflight_solana_secret_release(p, h, false)?;
         let rpc = self.rpc();
