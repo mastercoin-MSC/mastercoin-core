@@ -305,12 +305,14 @@ fn test_l1_bridge_watcher_pegin_reorg_and_freeze_safe_pegout() {
         amount_atomic: 10 * 100_000_000,
         exit_address: "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx".to_string(),
         release_after_epoch: 0,
+        canonical_split_done: false,
     }).unwrap();
     watcher.queue_pegout(PendingPegout {
         asset_id: 1,
         amount_atomic: 5 * 100_000_000,
         exit_address: "tb1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq0l98cr".to_string(),
         release_after_epoch: 0,
+        canonical_split_done: false,
     }).unwrap();
     let (sent, blocked) = watcher.flush_pegouts().unwrap();
     assert_eq!(sent, vec!["tx_pegout_clean".to_string()]);

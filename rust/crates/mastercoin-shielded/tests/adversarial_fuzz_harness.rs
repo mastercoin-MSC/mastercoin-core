@@ -148,13 +148,47 @@ fn test_canonical_denomination_split_and_delayed_shuffled_pegouts() {
     watcher.canonical_split_enabled = true;
 
     // Queue at epoch 1 -> matures at epoch 3
-    watcher.queue_pegout_at_epoch(1, 25_0000_0000, "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx", 1).unwrap(); // 25 MSC -> [10, 10, 1, 1, 1, 2]
+    watcher
+        .queue_pegout_at_epoch(
+            1,
+            25_0000_0000,
+            "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+            1,
+        )
+        .unwrap(); // 25 MSC -> [10, 10, 1, 1, 1, 2]
     let (sent_e2, _) = watcher.flush_pegouts_for_epoch(2).unwrap();
     assert!(sent_e2.is_empty(), "must NOT release before delay expires");
     assert_eq!(watcher.pending_pegouts.len(), 1);
 
     let (sent_e3, _) = watcher.flush_pegouts_for_epoch(3).unwrap();
-    assert_eq!(sent_e3.len(), 6, "25 MSC splits into 6 canonical chunks");
+    assert_eq!(
+        sent_e3.len(),
+        1,
+        "PRIV-H5: 25 MSC splits into 6 canonical chunks, but only one chunk is released per epoch"
+    );
+    assert_eq!(watcher.pending_pegouts.len(), 5);
+    assert!(watcher
+        .pending_pegouts
+        .iter()
+        .all(|p| p.canonical_split_done));
+    let pending_sum: u64 = watcher
+        .pending_pegouts
+        .iter()
+        .map(|p| p.amount_atomic)
+        .sum();
+    assert_eq!(pending_sum + 1_000_000_000, 25_0000_0000);
+
+    let mut released = 1usize;
+    for epoch in 4..=8 {
+        let (sent, _) = watcher.flush_pegouts_for_epoch(epoch).unwrap();
+        assert_eq!(
+            sent.len(),
+            1,
+            "epoch {epoch} must release exactly one deferred chunk"
+        );
+        released += 1;
+    }
+    assert_eq!(released, 6);
     assert!(watcher.pending_pegouts.is_empty());
 
     stop.store(true, Ordering::Relaxed);

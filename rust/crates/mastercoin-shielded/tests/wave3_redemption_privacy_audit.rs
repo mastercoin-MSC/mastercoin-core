@@ -777,6 +777,7 @@ fn exit_h4_l1_bridge_rejects_dust_btc_pegout_and_preserves_blocked_exits_on_flus
             amount_atomic: 0,
             exit_address: "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx".to_string(),
             release_after_epoch: 0,
+            canonical_split_done: false,
         })
         .is_err());
     assert!(w
@@ -785,6 +786,7 @@ fn exit_h4_l1_bridge_rejects_dust_btc_pegout_and_preserves_blocked_exits_on_flus
             amount_atomic: 545,
             exit_address: "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx".to_string(),
             release_after_epoch: 0,
+            canonical_split_done: false,
         })
         .is_err());
 
@@ -796,6 +798,7 @@ fn exit_h4_l1_bridge_rejects_dust_btc_pegout_and_preserves_blocked_exits_on_flus
         amount_atomic: 2_000,
         exit_address: frozen_addr.to_string(),
         release_after_epoch: 0,
+        canonical_split_done: false,
     })
     .unwrap();
     w.queue_pegout(PendingPegout {
@@ -803,6 +806,7 @@ fn exit_h4_l1_bridge_rejects_dust_btc_pegout_and_preserves_blocked_exits_on_flus
         amount_atomic: 3_000,
         exit_address: "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx".to_string(),
         release_after_epoch: 0,
+        canonical_split_done: false,
     })
     .unwrap();
 
@@ -854,6 +858,7 @@ fn exit_h4_save_state_failure_keeps_pegout_queued_then_broadcasts_once() {
         amount_atomic: 2_000,
         exit_address: "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx".to_string(),
         release_after_epoch: 0,
+        canonical_split_done: false,
     })
     .unwrap();
     assert_eq!(w.pending_pegouts.len(), 1);

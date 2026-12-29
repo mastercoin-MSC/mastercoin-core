@@ -174,6 +174,7 @@ fn watcher_with_state(
             amount_atomic: 70_000,
             exit_address: exit_addr.to_string(),
             release_after_epoch: 0,
+            canonical_split_done: false,
         })
         .unwrap();
     }

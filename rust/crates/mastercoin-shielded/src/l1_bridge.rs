@@ -492,6 +492,8 @@ pub struct PendingPegout {
     pub exit_address: String,
     /// Earliest pool epoch at which this peg-out may be broadcast on L1 (timing decorrelation).
     pub release_after_epoch: u32,
+    /// When true, this entry is already a canonical-split chunk and must never be split again.
+    pub canonical_split_done: bool,
 }
 
 /// Durable settlement record for a threshold-signed BTC peg-out (EXIT-M6).
@@ -757,11 +759,12 @@ impl L1BridgeWatcher {
                 out.push(',');
             }
             out.push_str(&format!(
-                "{{\"asset_id\":{},\"amount_atomic\":{},\"exit_address\":\"{}\",\"release_after_epoch\":{}}}",
+                "{{\"asset_id\":{},\"amount_atomic\":{},\"exit_address\":\"{}\",\"release_after_epoch\":{},\"canonical_split_done\":{}}}",
                 p.asset_id,
                 p.amount_atomic,
                 escape_json_str(&p.exit_address),
-                p.release_after_epoch
+                p.release_after_epoch,
+                if p.canonical_split_done { "true" } else { "false" }
             ));
         }
         out.push_str("],\"threshold_pegout_settlements\":[");
@@ -1059,6 +1062,7 @@ impl L1BridgeWatcher {
             amount_atomic,
             exit_address: exit_address.into(),
             release_after_epoch: current_epoch.saturating_add(self.pegout_delay_epochs),
+            canonical_split_done: false,
         })
     }
 
@@ -1109,6 +1113,9 @@ impl L1BridgeWatcher {
                 // without head-of-line blocking mature Omni/MSC peg-outs.
                 deferred_threshold_btc += 1;
                 self.pending_pegouts.push(exit);
+            } else if exit.canonical_split_done {
+                // PRIV-H5: already-split chunks are never re-split.
+                mature.push(exit);
             } else if self.canonical_split_enabled {
                 let mut chunks = split_canonical_denominations(exit.amount_atomic, 6);
                 // Fold any sub-dust remainder into the preceding chunk for native BTC
@@ -1123,17 +1130,56 @@ impl L1BridgeWatcher {
                         }
                     }
                 }
-                for chunk in chunks {
+                if chunks.len() <= 1 {
+                    let amount = chunks.first().copied().unwrap_or(exit.amount_atomic);
                     mature.push(PendingPegout {
                         asset_id: exit.asset_id,
-                        amount_atomic: chunk,
+                        amount_atomic: amount,
                         exit_address: exit.exit_address.clone(),
                         release_after_epoch: exit.release_after_epoch,
+                        canonical_split_done: true,
                     });
+                } else {
+                    // Spread chunks over successive epochs: release only the first chunk
+                    // now and durably retain the rest for later epochs.
+                    for (i, chunk) in chunks.into_iter().enumerate() {
+                        let piece = PendingPegout {
+                            asset_id: exit.asset_id,
+                            amount_atomic: chunk,
+                            exit_address: exit.exit_address.clone(),
+                            release_after_epoch: if i == 0 {
+                                exit.release_after_epoch
+                            } else {
+                                current_epoch.saturating_add(i as u32)
+                            },
+                            canonical_split_done: true,
+                        };
+                        if i == 0 {
+                            mature.push(piece);
+                        } else {
+                            self.pending_pegouts.push(piece);
+                        }
+                    }
                 }
             } else {
                 mature.push(exit);
             }
+        }
+
+        // PRIV-H5: even if later epochs were skipped, release at most one mature chunk
+        // per (asset, exit address) in a single flush so split pieces stay decorrelated.
+        if self.canonical_split_enabled && mature.len() > 1 {
+            let mut seen = BTreeSet::new();
+            let mut kept = Vec::new();
+            for exit in mature {
+                let key = (exit.asset_id, exit.exit_address.clone());
+                if seen.insert(key) {
+                    kept.push(exit);
+                } else {
+                    self.pending_pegouts.push(exit);
+                }
+            }
+            mature = kept;
         }
 
         if mature.is_empty() && deferred_threshold_btc > 0 {
@@ -1245,6 +1291,10 @@ impl L1BridgeWatcher {
     }
 
     /// Convenience wrapper flushing all peg-outs immediately (`current_epoch = u32::MAX`).
+    ///
+    /// When `canonical_split_enabled` is set, this still releases at most one chunk per
+    /// exit and durably retains the remaining already-split chunks. Callers drain those
+    /// chunks with later flushes; they are never re-split and value is conserved.
     pub fn flush_pegouts(&mut self) -> Result<(Vec<String>, Vec<PendingPegout>), String> {
         self.flush_pegouts_for_epoch(u32::MAX)
     }
@@ -1816,6 +1866,7 @@ fn parse_pending_pegout(item_json: &str) -> Result<PendingPegout, String> {
     let mut amount_atomic: Option<u64> = None;
     let mut exit_address: Option<String> = None;
     let mut release_after_epoch: Option<u32> = None;
+    let mut canonical_split_done = false;
     loop {
         cur.skip_ws();
         if cur.consume(b'}') {
@@ -1853,6 +1904,14 @@ fn parse_pending_pegout(item_json: &str) -> Result<PendingPegout, String> {
                         "invalid release_after_epoch in pending_pegout".to_string()
                     })?);
             }
+            "canonical_split_done" => {
+                let v = cur.capture_value(0)?.trim().to_string();
+                canonical_split_done = match v.as_str() {
+                    "true" => true,
+                    "false" => false,
+                    _ => return Err("invalid canonical_split_done in pending_pegout".to_string()),
+                };
+            }
             _ => {
                 cur.skip_value(0)?;
             }
@@ -1873,6 +1932,7 @@ fn parse_pending_pegout(item_json: &str) -> Result<PendingPegout, String> {
         exit_address: exit_address
             .ok_or_else(|| "missing exit_address in pending_pegout".to_string())?,
         release_after_epoch: release_after_epoch.unwrap_or(0),
+        canonical_split_done,
     })
 }
 
@@ -3174,6 +3234,7 @@ mod exit_address_tests {
             amount_atomic: amount,
             exit_address: "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx".to_string(),
             release_after_epoch: 0,
+            canonical_split_done: false,
         }
     }
 
@@ -3423,6 +3484,7 @@ mod exit_address_tests {
             amount_atomic: 70_000,
             exit_address: exit_addr,
             release_after_epoch: 0,
+            canonical_split_done: false,
         })
         .expect("queue btc pegout");
         let err = w.flush_pegouts_for_epoch(0).unwrap_err();
@@ -3562,6 +3624,7 @@ mod exit_address_tests {
                 amount_atomic: 50_000,
                 exit_address: exit_upper.clone(), // frozen via uppercase Bech32 -> blocked
                 release_after_epoch: 0,
+                canonical_split_done: false,
             })
             .unwrap();
         let other_btc_addr =
@@ -3572,6 +3635,7 @@ mod exit_address_tests {
                 amount_atomic: 60_000,
                 exit_address: other_btc_addr.clone(), // kept queued for threshold broadcast
                 release_after_epoch: 0,
+                canonical_split_done: false,
             })
             .unwrap();
         // Queue an Omni exit that will attempt RPC (proving it wasn't head-of-line blocked by BTC);
@@ -3583,6 +3647,7 @@ mod exit_address_tests {
                 amount_atomic: 100_000_000,
                 exit_address: other_btc_addr.clone(),
                 release_after_epoch: 0,
+                canonical_split_done: false,
             })
             .unwrap();
         let mix_err = w_mix.flush_pegouts_for_epoch(0).unwrap_err();

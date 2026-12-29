@@ -229,12 +229,14 @@ fn qsb_sbtc_l1_pegin_private_mscs1_transfer_and_native_btc_pegout_e2e() {
         amount_atomic: 60_000,
         exit_address: "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx".to_string(),
         release_after_epoch: 0,
+        canonical_split_done: false,
     }).unwrap();
     watcher.queue_pegout(PendingPegout {
         asset_id: BTC_ASSET_ID,
         amount_atomic: 10_000,
         exit_address: "tb1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq0l98cr".to_string(),
         release_after_epoch: 0,
+        canonical_split_done: false,
     }).unwrap();
     let (sent, blocked) = watcher.flush_pegouts().unwrap();
     assert_eq!(sent.len(), 1);
