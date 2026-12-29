@@ -327,6 +327,11 @@ impl<'a> ChannelCoordinator<'a> {
                         event: "milestone",
                     });
                 }
+                if *milestone_id != 0 {
+                    return Err(ChannelEscrowError::Policy(
+                        "only milestone index 0 exists in this crate".into(),
+                    ));
+                }
                 Ok(CoordinatorPayload {
                     status: format!(
                         "unsigned milestone {} intent for escrow {}; state remains Funded",

@@ -751,6 +751,26 @@ fn blocker4_coordinator_fund_does_not_claim_transition() {
 }
 
 #[test]
+fn coordinator_rejects_nonzero_milestone_id() {
+    let mut fx = fixture();
+    let mut escrow = propose(&mut fx);
+    fund(&mut escrow, &mut fx);
+    let coordinator = ChannelCoordinator {
+        registry: &fx.registry,
+        now_unix: NOW,
+    };
+    let cmd = format!(
+        "/escrow milestone {} 7",
+        mastercoin_channel_escrow::codec::hex_encode(&escrow.terms.escrow_id()),
+    );
+    let err = coordinator
+        .handle(&parse_command(&cmd).unwrap(), Some(&escrow))
+        .unwrap_err();
+    assert!(matches!(err, ChannelEscrowError::Policy(_)));
+    assert_eq!(escrow.state, ChannelEscrowState::Funded);
+}
+
+#[test]
 fn aggregate_exposure_rejects_second_full_ceiling_escrow() {
     let mut fx = fixture_with(Network::Regtest, 1, AMOUNT, NOW - 10, NOW + 10_000);
     let mut first = ChannelEscrow::propose(fx.terms.clone(), &mut fx.registry, NOW).unwrap();

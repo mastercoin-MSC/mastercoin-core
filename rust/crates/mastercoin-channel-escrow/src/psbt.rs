@@ -40,7 +40,8 @@ fn serialize_witness_utxo(value_sats: u64, script_pubkey: &[u8]) -> Vec<u8> {
 }
 
 /// Build an unsigned spend of a Taproot escrow outpoint to `outputs`.
-pub fn build_unsigned_escrow_psbt(
+/// Crate-private: public settlement PSBTs go through the gated escrow methods.
+pub(crate) fn build_unsigned_escrow_psbt(
     lock: &TaprootEscrowLock,
     funding: OutPoint,
     funding_value_sats: u64,
@@ -56,6 +57,22 @@ pub fn build_unsigned_escrow_psbt(
     if outputs.is_empty() {
         return Err(ChannelEscrowError::InvalidPsbt(
             "unsigned spend must have at least one output".into(),
+        ));
+    }
+    let mut output_sum = 0u64;
+    for out in &outputs {
+        if out.script_pubkey == lock.script_pubkey {
+            return Err(ChannelEscrowError::InvalidPsbt(
+                "settlement must not pay the escrow lock".into(),
+            ));
+        }
+        output_sum = output_sum
+            .checked_add(out.value)
+            .ok_or_else(|| ChannelEscrowError::InvalidPsbt("output value sum overflow".into()))?;
+    }
+    if output_sum > funding_value_sats {
+        return Err(ChannelEscrowError::InvalidPsbt(
+            "output values exceed funding_value_sats".into(),
         ));
     }
     let unsigned_tx = Transaction {
@@ -131,4 +148,69 @@ pub fn psbt_is_unsigned_and_secret_free(bytes: &[u8]) -> bool {
     bytes.starts_with(PSBT_MAGIC)
         && !bytes.windows(4).any(|w| w == b"xprv")
         && !bytes.windows(3).any(|w| w == b"wif")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mastercoin_tx::crypto::SecretKey;
+    use mastercoin_wire::address::Network;
+
+    fn sk(seed: u8) -> SecretKey {
+        let mut bytes = [0u8; 32];
+        bytes[31] = seed;
+        SecretKey::from_bytes(bytes, Network::Regtest).expect("valid key")
+    }
+
+    fn sample_lock() -> TaprootEscrowLock {
+        TaprootEscrowLock::build(
+            sk(11).compressed_pubkey(),
+            sk(22).compressed_pubkey(),
+            sk(33).compressed_pubkey(),
+        )
+        .expect("lock")
+    }
+
+    fn funding() -> OutPoint {
+        OutPoint {
+            txid: [0xab; 32],
+            vout: 1,
+        }
+    }
+
+    #[test]
+    fn builder_rejects_output_paying_lock_script() {
+        let lock = sample_lock();
+        let err = build_unsigned_escrow_psbt(
+            &lock,
+            funding(),
+            25_000,
+            vec![TxOut {
+                value: 24_500,
+                script_pubkey: lock.script_pubkey.clone(),
+            }],
+            TapLeafKind::HappyPath,
+            0,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ChannelEscrowError::InvalidPsbt(_)));
+    }
+
+    #[test]
+    fn builder_rejects_outputs_exceeding_funding() {
+        let lock = sample_lock();
+        let err = build_unsigned_escrow_psbt(
+            &lock,
+            funding(),
+            25_000,
+            vec![TxOut {
+                value: 25_001,
+                script_pubkey: vec![0x51, 0x20],
+            }],
+            TapLeafKind::HappyPath,
+            0,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ChannelEscrowError::InvalidPsbt(_)));
+    }
 }

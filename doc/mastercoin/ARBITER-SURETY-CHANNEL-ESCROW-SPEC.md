@@ -352,7 +352,7 @@ The reference tests cover at least:
 2. Under-bonded arbiter (`bond_ceiling < escrow value`).
 3. Aggregate exposure above the ceiling.
 4. Expired surety window.
-5. Revoked arbiter, plus re-admission after a fresh attestation.
+5. Revoked arbiter; re-admission is not implemented and re-registration fails closed.
 6. Double-release replay.
 7. Arbiter ruling without an open dispute.
 8. Buyer-only refund from `Disputed`.
