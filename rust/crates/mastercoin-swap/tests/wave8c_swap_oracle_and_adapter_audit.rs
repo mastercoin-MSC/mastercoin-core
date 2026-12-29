@@ -44,6 +44,7 @@ use mastercoin_swap::monero_leg::{monero_public_from_secret_le, MoneroNetwork};
 use mastercoin_swap::secp340::{mul_g_ct, Scalar};
 use mastercoin_swap::taproot_leg::TaprootNetwork;
 use mastercoin_wire::hash::sha256;
+use mastercoin_wire::hex;
 
 fn maker_config() -> MakerConfig {
     let internal_sk = Scalar::from_be_bytes_mod_n(&sha256(b"wave8c-maker-internal-sk"));
@@ -242,7 +243,10 @@ fn wave8c_f04_evm_mainnet_claim_window_and_proxy_bytecode_rejection() {
         lock_tx_hash: "0x01".into(),
         lock_block: 100,
     };
-    let live_evm = EvmAdapter::new(42161, format!("http://{addr}"), [0xEE; 20]).unwrap();
+    let proxy_code = hex::decode("363d3d373d3d3d363d73bebebebebebebebebebebebebebebebebebebebe5af43d82803e903d91602b57fd5bf3").unwrap();
+    let live_evm = EvmAdapter::new(42161, format!("http://{addr}"), [0xEE; 20])
+        .unwrap()
+        .with_expected_escrow_code_hash(mastercoin_swap::monero_leg::keccak256(&proxy_code));
     let proxy_err = live_evm
         .verify_lock_finalized(&good_params, &handle, Some(&sa_secp), &sa_ed, Some(&sb_secp), &sb_ed)
         .unwrap_err()

@@ -658,6 +658,14 @@ impl EvmRpcClient {
         hex::decode(stripped).map_err(|e| SwapError::Rpc(format!("invalid eth_call hex: {e}")))
     }
 
+    pub fn eth_get_balance(&self, addr: &[u8; 20], block_tag: &str) -> Result<u128, SwapError> {
+        let params = format!(r#"["0x{}","{block_tag}"]"#, hex::encode(addr));
+        let resp = self.call_raw("eth_getBalance", &params)?;
+        let hex_str = extract_json_str(&resp, "result")
+            .ok_or_else(|| SwapError::Rpc(format!("missing result in eth_getBalance: {resp}")))?;
+        parse_hex_u128(&hex_str)
+    }
+
     pub fn eth_get_transaction_count(&self, addr: &[u8; 20]) -> Result<u64, SwapError> {
         let params = format!(r#"["0x{}","pending"]"#, hex::encode(addr));
         let resp = self.call_raw("eth_getTransactionCount", &params)?;

@@ -733,8 +733,19 @@ pub fn evm_depositor_mark_ready(
     bundle: &BtcEvmLockBundle,
     evm_handle: &EvmLockHandle,
 ) -> Result<String, SwapError> {
+    let adaptor_point_t = parse_bundle_point(&bundle.adaptor_point_compressed)?;
+    let evm_refund_point_r = parse_bundle_point(&bundle.evm_refund_point_compressed)?;
+    let verified = evm_adapter
+        .verify_lock_finalized_same_curve(
+            &bundle.evm_params,
+            evm_handle,
+            adaptor_point_t,
+            evm_refund_point_r,
+            0,
+        )
+        .or_else(|_| evm_adapter.verify_refund_ready(&bundle.evm_params, evm_handle))?;
     evm_adapter
-        .signal_xmr_locked_ready(&bundle.evm_params, evm_handle)?
+        .signal_xmr_locked_ready(&verified, &bundle.evm_params, evm_handle)?
         .ok_or_else(|| SwapError::InvalidState("EVM setReady returned no tx hash".into()))
 }
 
@@ -1122,7 +1133,16 @@ pub fn btc_locker_extract_and_claim_evm(
         poll_interval,
         timeout,
     )?;
+    let evm_refund_point_r = parse_bundle_point(&bundle.evm_refund_point_compressed)?;
+    let verified = evm_adapter.verify_lock_finalized_same_curve(
+        &bundle.evm_params,
+        evm_handle,
+        expected_t_pt,
+        evm_refund_point_r,
+        0,
+    )?;
     let evm_claim_tx_hash = evm_adapter.claim_with_secret_s_b(
+        &verified,
         &bundle.evm_params,
         evm_handle,
         &secret.0,
@@ -1156,5 +1176,23 @@ pub fn evm_depositor_refund_asset(
     refund_secret_be: &[u8; 32],
     payout_to: Option<&str>,
 ) -> Result<String, SwapError> {
-    evm_adapter.refund_with_secret_s_a(&bundle.evm_params, evm_handle, refund_secret_be, payout_to)
+    let verified = evm_adapter.verify_refund_ready(&bundle.evm_params, evm_handle)?;
+    evm_adapter.refund_with_secret_s_a(
+        &verified,
+        &bundle.evm_params,
+        evm_handle,
+        refund_secret_be,
+        payout_to,
+    )
+}
+
+fn parse_bundle_point(compressed: &[u8; 33]) -> Result<AffinePoint, SwapError> {
+    let rx: [u8; 32] = compressed[1..33].try_into().unwrap();
+    let pt = AffinePoint::lift_x(&rx)
+        .ok_or_else(|| SwapError::InvalidProof("invalid compressed bundle point".into()))?;
+    match compressed[0] {
+        0x02 => Ok(pt),
+        0x03 => Ok(pt.neg()),
+        _ => Err(SwapError::InvalidProof("invalid compressed point prefix".into())),
+    }
 }

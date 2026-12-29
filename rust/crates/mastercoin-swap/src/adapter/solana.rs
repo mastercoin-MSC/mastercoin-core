@@ -13,7 +13,7 @@ use mastercoin_wire::hex;
 
 use super::{
     CounterpartyCurve, CounterpartyJournalEnvelope, CounterpartySettlementAdapter,
-    CounterpartySettlementStatus, VerifiedCounterpartyLock,
+    CounterpartySettlementStatus, VerifiedLock,
 };
 use crate::btc_rpc::connect_tcp_or_socks5_isolated;
 use crate::dleq::{ed_mul_g_ct, ed_point_to_bytes, U256};
@@ -509,6 +509,47 @@ impl SolanaAdapter {
         tx.extend_from_slice(payload);
         tx
     }
+
+    fn preflight_solana_secret_release(
+        &self,
+        p: &SolanaLockParams,
+        h: &SolanaLockHandle,
+        claiming: bool,
+    ) -> Result<(), SwapError> {
+        let rpc = self.rpc();
+        let slot = rpc.get_slot_finalized()?;
+        let block_time = rpc.get_block_time(slot)?;
+        let pda_b58 = mastercoin_wire::base58::encode(&h.escrow_pda);
+        let expected_owner_b58 = mastercoin_wire::base58::encode(&self.program_id);
+        let info = rpc.get_account_info_verified(&pda_b58)?;
+        if info.owner != expected_owner_b58 {
+            return Err(SwapError::InvalidProof(
+                "Solana secret release refused: escrow owner mismatch".into(),
+            ));
+        }
+        let acc = SolanaEscrowAccount::decode(&info.data)?;
+        if claiming {
+            let claimable = matches!(acc.stage, SolanaEscrowStage::Ready)
+                || (matches!(acc.stage, SolanaEscrowStage::Pending) && block_time >= p.t0);
+            if !claimable {
+                return Err(SwapError::InvalidState(
+                    "Solana claim refused: stage/time would revert and leak s_b".into(),
+                ));
+            }
+        } else {
+            let early = matches!(acc.stage, SolanaEscrowStage::Pending) && block_time < p.t0;
+            let timed_out = matches!(
+                acc.stage,
+                SolanaEscrowStage::Pending | SolanaEscrowStage::Ready
+            ) && block_time >= p.t1;
+            if !early && !timed_out {
+                return Err(SwapError::InvalidState(
+                    "Solana refund refused: stage/time would revert and leak s_a".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl CounterpartySettlementAdapter for SolanaAdapter {
@@ -554,7 +595,7 @@ impl CounterpartySettlementAdapter for SolanaAdapter {
         sa_ed: &[u8; 32],
         _sb_secp: Option<&[u8; 33]>,
         sb_ed: &[u8; 32],
-    ) -> Result<VerifiedCounterpartyLock, SwapError> {
+    ) -> Result<VerifiedLock, SwapError> {
         self.validate_params(p)?;
         if p.refund_pk_ed != *sa_ed || p.claim_pk_ed != *sb_ed {
             return Err(SwapError::InvalidProof(
@@ -602,12 +643,20 @@ impl CounterpartySettlementAdapter for SolanaAdapter {
                 info.owner, expected_owner_b58
             )));
         }
-        // For native SOL swaps (`mint == [0; 32]`), verify actual on-chain lamports.
-        if p.mint == [0u8; 32] && info.lamports < p.amount_atomic {
-            return Err(SwapError::InvalidState(format!(
-                "Solana native escrow lamports ({}) < required amount ({})",
-                info.lamports, p.amount_atomic
-            )));
+        // Native SOL: lamports must cover the locked amount. SPL: the
+        // program-owned escrow account must still be rent-funded; a
+        // 0-lamport stub is not a live lock.
+        if p.mint == [0u8; 32] {
+            if info.lamports < p.amount_atomic {
+                return Err(SwapError::InvalidState(format!(
+                    "Solana native escrow lamports ({}) < required amount ({})",
+                    info.lamports, p.amount_atomic
+                )));
+            }
+        } else if info.lamports == 0 {
+            return Err(SwapError::InvalidState(
+                "Solana SPL escrow account has 0 lamports (closed or forged stub)".into(),
+            ));
         }
 
         let acc = SolanaEscrowAccount::decode(&info.data)?;
@@ -632,16 +681,58 @@ impl CounterpartySettlementAdapter for SolanaAdapter {
             ));
         }
 
-        Ok(VerifiedCounterpartyLock {
-            adapter_id: SOLANA_ADAPTER_ID,
-            chain_domain_id: self.cluster.domain_id().to_string(),
-            lock_tx_id: h.lock_signature.clone(),
-            asset_id: mastercoin_wire::base58::encode(&p.mint),
-            amount_atomic: acc.amount_atomic as u128,
-            finalized_at_height_or_slot: finalized_slot,
-            t0_unix_or_height: p.t0,
-            t1_unix_or_height: p.t1,
-        })
+        Ok(VerifiedLock::mint(
+            SOLANA_ADAPTER_ID,
+            self.cluster.domain_id().to_string(),
+            h.lock_signature.clone(),
+            mastercoin_wire::base58::encode(&p.mint),
+            acc.amount_atomic as u128,
+            finalized_slot,
+            p.t0,
+            p.t1,
+            h.swap_id,
+        ))
+    }
+
+    fn verify_refund_ready(
+        &self,
+        p: &SolanaLockParams,
+        h: &SolanaLockHandle,
+    ) -> Result<VerifiedLock, SwapError> {
+        self.validate_params(p)?;
+        let rpc = self.rpc();
+        let finalized_slot = rpc.get_slot_finalized()?;
+        let block_time = rpc.get_block_time(finalized_slot)?;
+        let pda_b58 = mastercoin_wire::base58::encode(&h.escrow_pda);
+        let expected_owner_b58 = mastercoin_wire::base58::encode(&self.program_id);
+        let info = rpc.get_account_info_verified(&pda_b58)?;
+        if info.owner != expected_owner_b58 {
+            return Err(SwapError::InvalidProof(format!(
+                "Solana escrow account owner '{}' != expected program_id '{}'",
+                info.owner, expected_owner_b58
+            )));
+        }
+        let acc = SolanaEscrowAccount::decode(&info.data)?;
+        let early = matches!(acc.stage, SolanaEscrowStage::Pending) && block_time < p.t0;
+        let timed_out = matches!(acc.stage, SolanaEscrowStage::Pending | SolanaEscrowStage::Ready)
+            && block_time >= p.t1;
+        if !early && !timed_out {
+            return Err(SwapError::InvalidState(format!(
+                "Solana refund not currently valid (stage={:?}, blockTime={}, t0={}, t1={})",
+                acc.stage, block_time, p.t0, p.t1
+            )));
+        }
+        Ok(VerifiedLock::mint(
+            SOLANA_ADAPTER_ID,
+            self.cluster.domain_id().to_string(),
+            h.lock_signature.clone(),
+            mastercoin_wire::base58::encode(&p.mint),
+            acc.amount_atomic as u128,
+            finalized_slot,
+            p.t0,
+            p.t1,
+            h.swap_id,
+        ))
     }
 
     fn fund_counterparty_lock(
@@ -683,10 +774,17 @@ impl CounterpartySettlementAdapter for SolanaAdapter {
 
     fn signal_xmr_locked_ready(
         &self,
+        lock: &VerifiedLock,
         p: &SolanaLockParams,
         h: &SolanaLockHandle,
     ) -> Result<Option<String>, SwapError> {
         self.validate_params(p)?;
+        lock.require_adapter(SOLANA_ADAPTER_ID)?;
+        if lock.swap_id() != &h.swap_id {
+            return Err(SwapError::InvalidProof(
+                "VerifiedLock swap_id does not match Solana handle".into(),
+            ));
+        }
         let rpc = self.rpc();
         let bh = rpc.get_latest_blockhash()?;
         let wire_tx = Self::build_instruction_envelope(0x02, &bh, &h.swap_id, &h.escrow_pda, &[]);
@@ -696,13 +794,21 @@ impl CounterpartySettlementAdapter for SolanaAdapter {
 
     fn claim_with_secret_s_b(
         &self,
+        lock: &VerifiedLock,
         p: &SolanaLockParams,
         h: &SolanaLockHandle,
         s_b: &[u8; 32],
         payout_override: Option<&str>,
     ) -> Result<String, SwapError> {
         self.validate_params(p)?;
+        lock.require_adapter(SOLANA_ADAPTER_ID)?;
+        if lock.swap_id() != &h.swap_id {
+            return Err(SwapError::InvalidProof(
+                "VerifiedLock swap_id does not match Solana handle".into(),
+            ));
+        }
         verify_ed25519_secret_matches_pk(s_b, &p.claim_pk_ed)?;
+        self.preflight_solana_secret_release(p, h, true)?;
         let rpc = self.rpc();
         let bh = rpc.get_latest_blockhash()?;
         let mut payload = s_b.to_vec();
@@ -715,13 +821,21 @@ impl CounterpartySettlementAdapter for SolanaAdapter {
 
     fn refund_with_secret_s_a(
         &self,
+        lock: &VerifiedLock,
         p: &SolanaLockParams,
         h: &SolanaLockHandle,
         s_a: &[u8; 32],
         payout_override: Option<&str>,
     ) -> Result<String, SwapError> {
         self.validate_params(p)?;
+        lock.require_adapter(SOLANA_ADAPTER_ID)?;
+        if lock.swap_id() != &h.swap_id {
+            return Err(SwapError::InvalidProof(
+                "VerifiedLock swap_id does not match Solana handle".into(),
+            ));
+        }
         verify_ed25519_secret_matches_pk(s_a, &p.refund_pk_ed)?;
+        self.preflight_solana_secret_release(p, h, false)?;
         let rpc = self.rpc();
         let bh = rpc.get_latest_blockhash()?;
         let mut payload = s_a.to_vec();

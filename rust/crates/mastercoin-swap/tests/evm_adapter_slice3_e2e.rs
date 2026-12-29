@@ -134,6 +134,9 @@ fn handle_evm_rpc(body: &str, state: &Arc<Mutex<MockEvmState>>) -> String {
     if body.contains(r#""method":"eth_getCode""#) {
         return r#"{"jsonrpc":"2.0","id":1,"result":"0x6080604052"}"#.to_string();
     }
+    if body.contains(r#""method":"eth_getBalance""#) {
+        return r#"{"jsonrpc":"2.0","id":1,"result":"0xde0b6b3a7640000"}"#.to_string();
+    }
     if body.contains(r#""method":"eth_getTransactionCount""#) {
         return format!(
             r#"{{"jsonrpc":"2.0","id":1,"result":"0x{:x}"}}"#,
@@ -266,12 +269,15 @@ fn test_evm_adapter_slice3_full_arbitrum_xmr_lifecycle_and_adversarial_guards() 
     }));
     let srv = MockEvmServer::start(st.clone());
 
+    let pin = mastercoin_swap::monero_leg::keccak256(&hex::decode("6080604052").unwrap());
     let alice = EvmAdapter::new(42161, srv.url.clone(), escrow)
         .unwrap()
-        .with_signer_sk(depositor_sk);
+        .with_signer_sk(depositor_sk)
+        .with_expected_escrow_code_hash(pin);
     let bob = EvmAdapter::new(42161, srv.url.clone(), escrow)
         .unwrap()
-        .with_signer_sk(recipient_sk);
+        .with_signer_sk(recipient_sk)
+        .with_expected_escrow_code_hash(pin);
 
     // 1. Alice locks USDT on Arbitrum
     let (handle, env) = alice.fund_counterparty_lock(&params).expect("fund lock");
@@ -298,8 +304,8 @@ fn test_evm_adapter_slice3_full_arbitrum_xmr_lifecycle_and_adversarial_guards() 
     let verified = bob
         .verify_lock_finalized(&params, &handle, Some(&sa_secp), &sa_ed, Some(&sb_secp), &sb_ed)
         .expect("verify lock finalized");
-    assert_eq!(verified.chain_domain_id, "eip155:42161");
-    assert_eq!(verified.amount_atomic, 1_000_000_000);
+    assert_eq!(verified.chain_domain_id(), "eip155:42161");
+    assert_eq!(verified.amount_atomic(), 1_000_000_000);
 
     // Adversarial: insufficient lead time before t0 MUST be rejected
     st.lock().unwrap().block_timestamp = t0 - 1_000;
@@ -315,7 +321,9 @@ fn test_evm_adapter_slice3_full_arbitrum_xmr_lifecycle_and_adversarial_guards() 
     ));
 
     // 3. Alice signals fast-path ready after 10 XMR confs
-    let ready_tx = alice.signal_xmr_locked_ready(&params, &handle).expect("setReady");
+    let ready_tx = alice
+        .signal_xmr_locked_ready(&verified, &params, &handle)
+        .expect("setReady");
     assert!(ready_tx.is_some());
     st.lock().unwrap().stage = 2; // Ready
     assert!(matches!(
@@ -327,13 +335,13 @@ fn test_evm_adapter_slice3_full_arbitrum_xmr_lifecycle_and_adversarial_guards() 
     let mut bad_sb = sb_be;
     bad_sb[31] ^= 1;
     assert!(matches!(
-        bob.claim_with_secret_s_b(&params, &handle, &bad_sb, None),
+        bob.claim_with_secret_s_b(&verified, &params, &handle, &bad_sb, None),
         Err(SwapError::InvalidProof(_))
     ));
 
     // 5. Bob claims USDT by revealing s_b on-chain
     let _claim_tx = bob
-        .claim_with_secret_s_b(&params, &handle, &sb_be, None)
+        .claim_with_secret_s_b(&verified, &params, &handle, &sb_be, None)
         .expect("claim");
     {
         let mut s = st.lock().unwrap();
@@ -357,8 +365,19 @@ fn test_evm_adapter_slice3_full_arbitrum_xmr_lifecycle_and_adversarial_guards() 
     assert_ne!(monero_public_from_secret_le(&combined_xmr_sk), [0u8; 32]);
 
     // 7. Refund path: Alice reveals s_a, Bob inspects and recovers s_a
+    {
+        let mut s = st.lock().unwrap();
+        s.stage = 1; // Pending early-abort window
+        s.block_timestamp = lock_unix + 60;
+    }
     let _refund_tx = alice
-        .refund_with_secret_s_a(&params, &handle, &sa_be, None)
+        .refund_with_secret_s_a(
+            &alice.verify_refund_ready(&params, &handle).expect("refund ready"),
+            &params,
+            &handle,
+            &sa_be,
+            None,
+        )
         .expect("refund");
     {
         let mut s = st.lock().unwrap();
@@ -469,17 +488,17 @@ fn test_evm_adapter_live_anvil_real_solidity_escrow() {
         .expect("live anvil verify_lock_finalized");
     println!(
         "[LIVE-ANVIL-EVM] Swap 1 verified finalized at block={}",
-        verified.finalized_at_height_or_slot
+        verified.finalized_at_height_or_slot()
     );
 
     let ready_tx = alice
-        .signal_xmr_locked_ready(&params, &handle)
+        .signal_xmr_locked_ready(&verified, &params, &handle)
         .expect("live anvil setReady()")
         .unwrap();
     println!("[LIVE-ANVIL-EVM] Swap 1 setReady tx={ready_tx}");
 
     let claim_tx = bob
-        .claim_with_secret_s_b(&params, &handle, &sb_be, None)
+        .claim_with_secret_s_b(&verified, &params, &handle, &sb_be, None)
         .expect("live anvil claim() with real EVM ecrecover!");
     println!("[LIVE-ANVIL-EVM] Swap 1 claim tx={claim_tx}");
     let _ = rpc.call_raw("anvil_mine", "[32]");
@@ -507,7 +526,13 @@ fn test_evm_adapter_live_anvil_real_solidity_escrow() {
         .fund_counterparty_lock(&params2)
         .expect("live anvil lock() swap 2");
     let refund_tx = alice
-        .refund_with_secret_s_a(&params2, &handle2, &sa_be, None)
+        .refund_with_secret_s_a(
+            &alice.verify_refund_ready(&params2, &handle2).expect("live refund ready"),
+            &params2,
+            &handle2,
+            &sa_be,
+            None,
+        )
         .expect("live anvil refund() with real EVM ecrecover!");
     println!("[LIVE-ANVIL-EVM] Swap 2 early-abort refund tx={refund_tx}");
     let _ = rpc.call_raw("anvil_mine", "[32]");

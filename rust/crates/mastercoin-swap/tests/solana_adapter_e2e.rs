@@ -173,8 +173,8 @@ fn test_solana_adapter_full_usdc_xmr_lifecycle_and_adversarial() {
     let verified = adapter
         .verify_lock_finalized(&params, &handle, None, &sa_ed, None, &sb_ed)
         .expect("verify finalized");
-    assert_eq!(verified.chain_domain_id, "solana:mainnet-beta");
-    assert_eq!(verified.amount_atomic, 500_000_000);
+    assert_eq!(verified.chain_domain_id(), "solana:mainnet-beta");
+    assert_eq!(verified.amount_atomic(), 500_000_000);
 
     // Adversarial: wrong Ed25519 key rejected
     assert!(matches!(
@@ -190,14 +190,20 @@ fn test_solana_adapter_full_usdc_xmr_lifecycle_and_adversarial() {
     st.lock().unwrap().block_time = now + 120;
 
     // 3. Ready fast-path + Claim with s_b
-    assert!(adapter.signal_xmr_locked_ready(&params, &handle).unwrap().is_some());
+    assert!(adapter
+        .signal_xmr_locked_ready(&verified, &params, &handle)
+        .unwrap()
+        .is_some());
+    st.lock().unwrap().account.stage = SolanaEscrowStage::Ready;
     let mut bad_sb = sb_be;
     bad_sb[31] ^= 1;
     assert!(matches!(
-        adapter.claim_with_secret_s_b(&params, &handle, &bad_sb, None),
+        adapter.claim_with_secret_s_b(&verified, &params, &handle, &bad_sb, None),
         Err(SwapError::InvalidProof(_))
     ));
-    let _sig = adapter.claim_with_secret_s_b(&params, &handle, &sb_be, None).expect("claim");
+    let _sig = adapter
+        .claim_with_secret_s_b(&verified, &params, &handle, &sb_be, None)
+        .expect("claim");
     {
         let mut s = st.lock().unwrap();
         s.account.stage = SolanaEscrowStage::Claimed;
@@ -215,7 +221,17 @@ fn test_solana_adapter_full_usdc_xmr_lifecycle_and_adversarial() {
     assert_ne!(monero_public_from_secret_le(&combined), [0u8; 32]);
 
     // 5. Refund path with s_a
-    let _rsig = adapter.refund_with_secret_s_a(&params, &handle, &sa_be, None).expect("refund");
+    {
+        let mut s = st.lock().unwrap();
+        s.account.stage = SolanaEscrowStage::Pending;
+        s.block_time = now + 120;
+    }
+    let refund_lock = adapter
+        .verify_refund_ready(&params, &handle)
+        .expect("refund ready");
+    let _rsig = adapter
+        .refund_with_secret_s_a(&refund_lock, &params, &handle, &sa_be, None)
+        .expect("refund");
     {
         let mut s = st.lock().unwrap();
         s.account.stage = SolanaEscrowStage::Refunded;
