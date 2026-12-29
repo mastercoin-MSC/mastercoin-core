@@ -1070,9 +1070,9 @@ pub fn evm_depositor_verify_and_claim_btc(
             txout.script_pubkey_hex, expected_spk_hex
         )));
     }
-    if txout.value_sats < leg.funding_amount_sats {
+    if txout.value_sats != leg.funding_amount_sats {
         return Err(SwapError::InvalidProof(format!(
-            "BTC funding UTXO value {} sats < expected {} sats",
+            "BTC funding UTXO value {} sats != expected {} sats (exact BIP-341 sighash match required)",
             txout.value_sats, leg.funding_amount_sats
         )));
     }

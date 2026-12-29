@@ -1274,3 +1274,71 @@ fn swap_h1_musig2_generate_nonce_mixes_os_csprng_on_repeated_seed() {
     );
 }
 
+#[test]
+fn swap_m1_evm_depositor_claim_rejects_overfunded_taproot_utxo_before_broadcast() {
+    let now = 1_800_000_000u64;
+    let (_, _, bob_btc_sk, alice_btc_sk, _, t_sk, terms) =
+        make_btc_evm_fixture(42161, ARBITRUM_ONE_USDT, now);
+    let t_pt = mul_g_ct(t_sk);
+    let r_pt = mul_g_ct(Scalar::from_u64(2222));
+    let bundle = derive_btc_evm_lock_bundle(&terms, t_pt, r_pt, now).unwrap();
+    let spk_hex = hex::encode(&bundle.taproot_descriptor.script_pubkey);
+    let funding_txid = hex::encode(&sha256(b"swap-m1-funding"));
+    let broadcast_count = Arc::new(Mutex::new(0usize));
+    let broadcast_bg = broadcast_count.clone();
+    let spk_bg = spk_hex.clone();
+
+    let btc_srv = MockRpcServer::start(move |body| {
+        if body.contains(r#""method":"gettxout""#) {
+            return format!(
+                r#"{{"result":{{"confirmations":6,"value":0.00151000,"scriptPubKey":{{"hex":"{spk_bg}"}}}},"error":null,"id":"m"}}"#
+            );
+        }
+        if body.contains(r#""method":"sendrawtransaction""#) {
+            *broadcast_bg.lock().unwrap() += 1;
+            return format!(r#"{{"result":"{}","error":null,"id":"m"}}"#, hex::encode(&[0xaa; 32]));
+        }
+        r#"{"result":null,"error":null,"id":"m"}"#.to_string()
+    });
+    let btc_rpc = BitcoinRpcClient::new(btc_srv.addr.clone());
+    let claim_dest = Address {
+        network: WireNetwork::Mainnet,
+        kind: AddressKind::P2tr(mul_g_ct(alice_btc_sk).x_only_bytes()),
+    }
+    .script_pubkey();
+    let leg = BitcoinTaprootLeg {
+        descriptor: bundle.taproot_descriptor.clone(),
+        funding_outpoint: OutPoint::from_display_hex(&funding_txid, 0).unwrap(),
+        funding_amount_sats: terms.btc_amount_sats,
+        funding_confirmations: 6,
+        min_confs: 1,
+        claim_dest_script_pubkey: claim_dest,
+        refund_dest_script_pubkey: Vec::new(),
+        fee_sats: 1_000,
+        adaptor_point: t_pt,
+        adaptor_presig: mastercoin_swap::secp340::Bip340AdaptorPreSig {
+            r_compressed: [0x02; 33],
+            s_hat: [0u8; 32],
+            negated_t: false,
+        },
+        maker_refund_sk: None,
+        agg_internal_claim: false,
+    };
+    let claim_sighash = leg.claim_sighash().unwrap();
+    let _bob_nonce = musig2_generate_nonce(
+        bob_btc_sk,
+        &leg.descriptor.output_xonly,
+        &claim_sighash,
+        t_pt,
+        &sha256(b"swap-m1-bob-n"),
+    )
+    .unwrap();
+    let err = evm_depositor_verify_and_claim_btc(&btc_rpc, &leg, &t_sk.to_be_bytes(), 12)
+        .expect_err("overfunded Taproot UTXO must be rejected before broadcast");
+    assert!(
+        err.to_string().contains("151000") && err.to_string().contains("150000"),
+        "got: {err}"
+    );
+    assert_eq!(*broadcast_count.lock().unwrap(), 0);
+}
+
