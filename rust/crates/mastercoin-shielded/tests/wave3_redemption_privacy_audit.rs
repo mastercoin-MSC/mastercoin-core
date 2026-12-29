@@ -854,10 +854,13 @@ fn unique_dir(tag: &str) -> std::path::PathBuf {
     dir
 }
 
-#[cfg(unix)]
-fn set_mode(path: &std::path::Path, mode: u32) {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod");
+fn block_state_writes(path: &std::path::Path) {
+    let _ = fs::remove_file(path);
+    fs::create_dir(path).expect("replace state file with a directory so rename fails");
+}
+
+fn unblock_state_writes(path: &std::path::Path) {
+    let _ = fs::remove_dir(path);
 }
 
 #[test]
@@ -885,8 +888,7 @@ fn exit_h4_save_state_failure_keeps_pegout_queued_then_broadcasts_once() {
     .unwrap();
     assert_eq!(w.pending_pegouts.len(), 1);
 
-    #[cfg(unix)]
-    set_mode(&dir, 0o555);
+    block_state_writes(&path);
     let flush_err = w.flush_pegouts_for_epoch(0);
     assert!(
         flush_err.is_err(),
@@ -899,8 +901,7 @@ fn exit_h4_save_state_failure_keeps_pegout_queued_then_broadcasts_once() {
     );
     assert_eq!(w.pending_pegouts[0].amount_atomic, 2_000);
 
-    #[cfg(unix)]
-    set_mode(&dir, 0o755);
+    unblock_state_writes(&path);
     w.save_state().expect("next save after restoring write access");
     drop(w);
 
@@ -1009,8 +1010,7 @@ fn exit_h4_final_save_state_failure_keeps_blocked_frozen_exits() {
     .unwrap();
     assert_eq!(w.pending_pegouts.len(), 1);
 
-    #[cfg(unix)]
-    set_mode(&dir, 0o555);
+    block_state_writes(&path);
     let flush_err = w.flush_pegouts_for_epoch(0);
     assert!(
         flush_err.is_err(),
@@ -1023,8 +1023,7 @@ fn exit_h4_final_save_state_failure_keeps_blocked_frozen_exits() {
     );
     assert_eq!(w.pending_pegouts[0].exit_address, frozen_addr);
 
-    #[cfg(unix)]
-    set_mode(&dir, 0o755);
+    unblock_state_writes(&path);
     w.save_state().expect("next save after restoring write access");
     drop(w);
 
