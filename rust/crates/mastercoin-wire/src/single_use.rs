@@ -700,6 +700,51 @@ impl SingleUseStore {
             .join(format!("nonce-registry-{}.wal", hex::encode(issuer_pubkey)))
     }
 
+    /// Canonical WOTS+ leaf registry path for `pq_root` under `dir`. Derived from the
+    /// root only — never from a seed file's name — so a copied/renamed seed file in
+    /// the same directory resolves to the same registry and cannot resurrect a
+    /// spent leaf (#482 SR-2).
+    pub fn wots_leaf_registry_path(dir: impl AsRef<Path>, pq_root: &[u8; 32]) -> PathBuf {
+        dir.as_ref()
+            .join(format!("wots-leaf-registry-{}.wal", hex::encode(pq_root)))
+    }
+
+    /// Encode a WOTS+ Merkle root as a 33-byte store binding identity
+    /// (`0x02 || root`), stored in the same bind record as an issuer pubkey.
+    pub fn pq_root_binding(pq_root: &[u8; 32]) -> [u8; 33] {
+        let mut id = [0u8; 33];
+        id[0] = 0x02;
+        id[1..].copy_from_slice(pq_root);
+        id
+    }
+
+    /// Explicitly create a new leaf registry bound to `pq_root`. Refuses if it exists.
+    pub fn create_for_pq_root(
+        path: impl AsRef<Path>,
+        pq_root: [u8; 32],
+    ) -> Result<Self, WireError> {
+        Self::create_for_issuer(path, Self::pq_root_binding(&pq_root))
+    }
+
+    /// Open an existing leaf registry that must be bound to `pq_root`. A missing
+    /// registry is an error (never recreated empty); an unbound or differently
+    /// bound registry is refused.
+    pub fn open_for_pq_root(
+        path: impl AsRef<Path>,
+        pq_root: [u8; 32],
+    ) -> Result<Self, WireError> {
+        let store = Self::open(path)?;
+        match store.issuer {
+            Some(pk) if pk == Self::pq_root_binding(&pq_root) => Ok(store),
+            Some(_) => Err(err(
+                "SingleUseStore: leaf registry is bound to a different PQ root",
+            )),
+            None => Err(err(
+                "SingleUseStore: leaf registry is not bound to any PQ root",
+            )),
+        }
+    }
+
     /// Explicitly create a new, empty store. Refuses if the file already exists.
     pub fn create(path: impl AsRef<Path>) -> Result<Self, WireError> {
         Self::create_inner(path.as_ref(), None)
@@ -916,6 +961,17 @@ impl SingleUseStore {
     /// Pin `leaf` to `digest`. Idempotent if `(leaf, digest)` is already recorded;
     /// refuses if `leaf` is pinned to any other digest. Synced under the lock before `Ok`.
     pub fn claim_pin_digest(&self, leaf: WotsLeafKey, digest: [u8; 32]) -> Result<(), WireError> {
+        // A bound store may only pin leaves of the PQ root it is bound to; pinning
+        // another key's leaf into this registry would leave that leaf spendable
+        // through its own registry (#932 B-4). Unbound stores stay generic here;
+        // guarded signing APIs additionally require a bound store.
+        if let Some(bound) = self.issuer {
+            if bound != Self::pq_root_binding(&leaf.pq_root) {
+                return Err(err(
+                    "SingleUseStore: leaf registry is bound to a different PQ root",
+                ));
+            }
+        }
         let mut f = self.lock_store_file()?;
         let (records, bytes) = self.read_and_verify_locked(&mut f)?;
         for r in &records {
