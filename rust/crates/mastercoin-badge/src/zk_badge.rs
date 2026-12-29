@@ -21,6 +21,7 @@ use mastercoin_shielded::secp256k1::{
     pedersen_commit_asset, point_add_ct, point_sub, random_scalar_from_urandom, scalar_mul_ct,
     zeroize_u64s, AffinePoint, Scalar,
 };
+use mastercoin_shielded::zeroize::ct_eq_bytes;
 
 #[inline(always)]
 fn ct_eq_usize(a: usize, b: usize) -> u64 {
@@ -329,13 +330,23 @@ pub fn prove_zk_msc_badge(
 
     // Check secret matches public ring[secret_index] without a direct
     // secret-indexed read: scan every ring entry in fixed order and
-    // branchlessly latch whether the selected entry matches.
+    // branchlessly latch whether the selected entry matches. B-2:
+    // both 33-byte fields of EVERY entry are loaded and compared with
+    // `ct_eq_bytes` (fixed-iteration XOR-fold, `#[inline(never)]`)
+    // joined by bitwise AND into separate bindings evaluated before
+    // the AND, so no iteration short-circuits: the compiled loop
+    // contains no variable-time `memcmp`, no secret-dependent branch,
+    // and no entry field is touched only at the secret index.
     let expected_pub = secret.to_public()?;
     let mut selected_matches = 0u64;
     for (i, entry) in ring.iter().enumerate() {
         let sel = ct_eq_usize(i, secret_index);
-        let eq = u64::from(expected_pub.note_pk == entry.note_pk
-            && expected_pub.value_commitment == entry.value_commitment);
+        let pk_eq = u64::from(ct_eq_bytes(&expected_pub.note_pk, &entry.note_pk));
+        let vc_eq = u64::from(ct_eq_bytes(
+            &expected_pub.value_commitment,
+            &entry.value_commitment,
+        ));
+        let eq = pk_eq & vc_eq;
         selected_matches |= sel & eq;
     }
     if core::hint::black_box(selected_matches) != 1 {
@@ -843,6 +854,84 @@ mod priv_m8_tests {
                 "secret at wrong index {other} must fail"
             );
         }
+    }
+
+    #[test]
+    fn priv_m8_witness_match_is_constant_time_source() {
+        // B-2 regression: the witness-match loop in `prove_zk_msc_badge`
+        // must compare BOTH 33-byte fields of every ring entry with
+        // branchless `ct_eq_bytes` joined by bitwise `&`. Short-circuit
+        // `==` lowers to variable-time `memcmp`, and `&&` makes the
+        // `value_commitment` load/compare happen only at the secret
+        // index (verified in release asm on the pinned head). This
+        // source scan fails if either is reintroduced.
+        let src = include_str!("zk_badge.rs");
+        let start = src
+            .find("Check secret matches public")
+            .expect("witness-match loop marker");
+        let end = src[start..]
+            .find("selected_matches) != 1")
+            .expect("witness-match loop end")
+            + start;
+        let region = &src[start..end];
+        assert!(
+            !region.contains("== entry.note_pk") && !region.contains("== entry.value_commitment"),
+            "B-2: witness match must not use short-circuiting `==` (memcmp) on ring entries:\n{region}"
+        );
+        assert!(
+            !region.contains("&&"),
+            "B-2: witness match must not use short-circuiting `&&`:\n{region}"
+        );
+        assert!(
+            region.matches("ct_eq_bytes").count() >= 2,
+            "B-2: both note_pk and value_commitment must be compared with ct_eq_bytes:\n{region}"
+        );
+    }
+
+    #[test]
+    fn priv_m8_witness_match_rejects_commitment_mismatch_with_matching_pk() {
+        // B-2 functional companion: a secret whose note_pk matches the
+        // ring entry but whose value_commitment differs (different
+        // blinding) must be refused by the witness pre-check. This is
+        // the comparison the old `&&` skipped for every decoy entry.
+        let holder = ShieldedMscNoteSecret {
+            note_sk: random_scalar_from_urandom(),
+            value_willets: 250_000_000,
+            blinding: random_scalar_from_urandom(),
+        };
+        let decoy = ShieldedMscNoteSecret {
+            note_sk: random_scalar_from_urandom(),
+            value_willets: 50_000_000,
+            blinding: random_scalar_from_urandom(),
+        };
+        let ring = vec![
+            decoy.to_public().expect("decoy public"),
+            holder.to_public().expect("holder public"),
+        ];
+        // Same note_sk (so note_pk matches ring[1]) but a different
+        // blinding (so value_commitment differs).
+        let impostor = ShieldedMscNoteSecret {
+            note_sk: holder.note_sk,
+            value_willets: holder.value_willets,
+            blinding: random_scalar_from_urandom(),
+        };
+        let impostor_pub = impostor.to_public().expect("impostor public");
+        assert_eq!(impostor_pub.note_pk, ring[1].note_pk);
+        assert_ne!(impostor_pub.value_commitment, ring[1].value_commitment);
+        let err = prove_zk_msc_badge(&ring, 1, &impostor, scope())
+            .expect_err("commitment mismatch with matching note_pk must be refused");
+        assert!(err.contains("does not match"), "{err}");
+        // The genuine holder at the same index still proves + verifies.
+        let proof = prove_zk_msc_badge(&ring, 1, &holder, scope()).expect("holder proves");
+        verify_zk_msc_badge(
+            &ring,
+            &proof,
+            Network::Mainnet,
+            "forum:priv-m8",
+            7,
+            MscTier::Holder,
+        )
+        .expect("holder verifies");
     }
 }
 

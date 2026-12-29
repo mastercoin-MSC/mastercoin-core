@@ -929,22 +929,38 @@ impl ShieldedWallet {
     }
 
     /// Scan `pool_notes` starting at global index `0` and mark any spent nullifiers.
+    ///
+    /// PRIV-H4 (B-1): this entry point carries no freshly observed pool
+    /// epoch, so newly found notes fail closed with
+    /// `received_epoch == None` (refused by the fresh-note exit guard
+    /// until a later epoch-bearing sync backfills them). It must never
+    /// stamp the possibly stale `self.current_pool_epoch`.
     pub fn scan_notes(
         &mut self,
         pool_notes: &[PoolNoteRecord],
         spent_nullifiers: &BTreeSet<[u8; 33]>,
     ) -> usize {
-        self.scan_notes_from(0, pool_notes, spent_nullifiers)
+        self.scan_notes_from(0, pool_notes, spent_nullifiers, None)
     }
 
     /// Scan an incremental slice of `pool_notes` beginning at global pool index `start_index`,
     /// decrypting both Envelope v3 (PQ subaddress) and Envelope v2 (Hybrid PQ primary) notes
     /// locally and updating spent flags across all owned notes.
+    ///
+    /// PRIV-H4 (B-1): `observed_epoch` is the pool epoch freshly
+    /// observed by *this* scan's caller (already folded through the
+    /// monotonic `observe_pool_epoch`), or `None` when this scan could
+    /// not learn the current epoch. Newly found notes are stamped with
+    /// exactly this value — never with a pre-existing
+    /// `self.current_pool_epoch`, which may be stale and would fail
+    /// open (a stale `Some(old)` stamp is never corrected because
+    /// backfill only overwrites `None`).
     pub fn scan_notes_from(
         &mut self,
         start_index: usize,
         pool_notes: &[PoolNoteRecord],
         spent_nullifiers: &BTreeSet<[u8; 33]>,
+        observed_epoch: Option<u64>,
     ) -> usize {
         let mut known_indices: BTreeSet<usize> =
             self.owned_notes.iter().map(|n| n.pool_index).collect();
@@ -957,9 +973,11 @@ impl ShieldedWallet {
             if known_indices.contains(&idx) {
                 // PRIV-H4 recovery: a note first scanned before any pool
                 // epoch was known (`None`) gets conservatively backfilled
-                // with the now-known epoch on rescan, so it matures
-                // instead of being permanently bricked.
-                if let Some(epoch) = self.current_pool_epoch {
+                // with this scan's freshly observed epoch on rescan, so
+                // it matures instead of being permanently bricked. B-1:
+                // never backfill from a stale `current_pool_epoch` when
+                // this scan observed no epoch.
+                if let Some(epoch) = observed_epoch {
                     if let Some(existing) =
                         self.owned_notes.iter_mut().find(|n| n.pool_index == idx)
                     {
@@ -981,7 +999,7 @@ impl ShieldedWallet {
                     ) {
                         self.owned_notes.push(OwnedNote {
                             pool_index: owned_sub.pool_index,
-                            received_epoch: self.current_pool_epoch,
+                            received_epoch: observed_epoch,
                             subaddress: Some(owned_sub.subaddress),
                             asset_id: owned_sub.asset_id,
                             amount: owned_sub.amount,
@@ -1011,7 +1029,7 @@ impl ShieldedWallet {
                         let nf = compute_triptych_nullifier(note_sk).to_bytes();
                         self.owned_notes.push(OwnedNote {
                             pool_index: idx,
-                            received_epoch: self.current_pool_epoch,
+                            received_epoch: observed_epoch,
                             subaddress: None,
                             asset_id: dec.asset_id,
                             amount: dec.amount,
@@ -1112,6 +1130,15 @@ impl ShieldedWallet {
                 notes_epoch = extract_json_u64(&status_body, "epoch");
             }
         }
+        // PRIV-H4 (B-1): fail closed when the guard is enabled and this
+        // sync could not learn the current epoch from either
+        // `/v2/notes` or the `/v2/status` fallback (503, timeout, Tor
+        // drop, missing field). Returning `Err` here — before scanning
+        // or advancing `synced_note_count` — means no note is stamped
+        // and the same range is retried on the next sync. Silently
+        // proceeding previously stamped brand-new notes with the stale
+        // `current_pool_epoch` and failed open.
+        self.require_epoch_field(notes_epoch, "/v2/notes (and /v2/status fallback)")?;
         if let Some(epoch) = notes_epoch {
             // Conservative recovery for notes scanned earlier with an
             // unknown epoch: stamp them with the monotonic observed epoch
@@ -1119,6 +1146,11 @@ impl ShieldedWallet {
             // maturity, even when this sync reports a lower epoch.
             self.backfill_unknown_received_epochs(epoch);
         }
+        // B-1: newly found notes get only the epoch freshly observed
+        // by THIS sync (monotonic-adjusted by the backfill above), or
+        // `None` when this sync learned no epoch (guard-disabled sync
+        // against an older pool). Never a stale pre-existing epoch.
+        let observed_for_scan = notes_epoch.and_then(|_| self.current_pool_epoch);
         let (indexed_notes, nfs) = parse_pool_notes_json_indexed(&body)?;
         let start_index = self.synced_note_count;
         if let Some(total) = total_notes {
@@ -1146,7 +1178,7 @@ impl ShieldedWallet {
             notes.push(n);
         }
         let fetched_count = notes.len();
-        let newly_found = self.scan_notes_from(start_index, &notes, &nfs);
+        let newly_found = self.scan_notes_from(start_index, &notes, &nfs, observed_for_scan);
         self.cached_ring_points.extend(new_pts);
         self.synced_note_count = start_index
             .checked_add(fetched_count)
@@ -4551,6 +4583,59 @@ mod socks5_isolation_tests {
             Some(3),
             "already-known received_epoch must be preserved"
         );
+    }
+
+    #[test]
+    fn priv_h4_scan_without_observed_epoch_never_stamps_stale_epoch() {
+        // B-1 attack/regression: wallet observed epoch 5 earlier; a fresh
+        // note is then scanned by a sync that could not learn the current
+        // epoch (`/v2/notes` lacked `epoch` and the `/v2/status` fallback
+        // failed). The note must fail closed with `received_epoch == None`
+        // (refused on immediate exit), never stamped with stale `Some(5)`
+        // which would let an age-0 note exit at epoch 10 under
+        // `--min-exit-epochs 3` (10 - 5 = 5 >= 3).
+        let mut w = ShieldedWallet::from_seed(&[0x4Eu8; 32], "127.0.0.1:18700")
+            .with_min_exit_epochs(3);
+        w.observe_pool_epoch(5);
+        let addr = w.address();
+        let (commitment, note_pk, envelope_bytes) =
+            build_hybrid_pegin_note(&addr, 1, 100, b"stale-epoch").expect("build note");
+        let rec = PoolNoteRecord {
+            commitment,
+            note_pk,
+            envelope_bytes,
+        };
+        // `observed_epoch: None` is what `sync_from_pool_with_count`
+        // passes when neither `/v2/notes` nor the `/v2/status`
+        // fallback yielded an epoch for this sync.
+        assert_eq!(
+            w.scan_notes_from(0, std::slice::from_ref(&rec), &BTreeSet::new(), None),
+            1
+        );
+        assert_eq!(
+            w.owned_notes[0].received_epoch, None,
+            "B-1: note scanned without a freshly observed epoch must fail closed as None, not stale Some(5)"
+        );
+        let err = w
+            .enforce_fresh_note_exit_guard(0, Some(10))
+            .expect_err("unknown-epoch note must be refused on immediate exit");
+        assert!(err.contains("unknown received epoch"), "{err}");
+        // A later rescan that still observes no epoch must not backfill
+        // the stale epoch either.
+        assert_eq!(
+            w.scan_notes_from(0, std::slice::from_ref(&rec), &BTreeSet::new(), None),
+            0
+        );
+        assert_eq!(w.owned_notes[0].received_epoch, None);
+        // A rescan with a freshly observed epoch conservatively
+        // backfills with that epoch (delays maturity, never fails open).
+        assert_eq!(
+            w.scan_notes_from(0, &[rec], &BTreeSet::new(), Some(10)),
+            0
+        );
+        assert_eq!(w.owned_notes[0].received_epoch, Some(10));
+        assert!(w.enforce_fresh_note_exit_guard(0, Some(12)).is_err());
+        assert!(w.enforce_fresh_note_exit_guard(0, Some(13)).is_ok());
     }
 
     #[test]

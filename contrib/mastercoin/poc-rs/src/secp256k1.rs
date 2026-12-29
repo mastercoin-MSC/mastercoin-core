@@ -41,7 +41,10 @@
 //!     sequential traversal buffers, a branchless CT gather over every ring
 //!     entry at each step (reads touch all entries in fixed order, never
 //!     `array[secret]` directly), CT curve arithmetic (`*_ct`) inside the
-//!     AOS loop, and a branchless CT scatter (PRIV-M8).
+//!     AOS loop, and a branchless CT scatter (PRIV-M8). The badge prover's
+//!     witness pre-check likewise reads and `ct_eq_bytes`-compares both
+//!     33-byte fields of every ring entry in fixed order, joined by
+//!     bitwise AND with no short-circuit (PRIV-M8 B-2).
 //!   - The Python PoC (`contrib/mastercoin/poc/crypto.py`) has no constant-time
 //!     guarantees at all (CPython big-ints are inherently variable-time) and is
 //!     retired from live signing paths.
