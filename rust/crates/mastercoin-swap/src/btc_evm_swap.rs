@@ -57,6 +57,7 @@ use crate::adapter::evm::{
     EvmLockHandle, EvmLockParams, MAINNET_CLAIM_WINDOW_SECS, MAX_EVM_SEQUENCER_STALL_SECS,
     TESTNET_CLAIM_WINDOW_SECS, T0_OFFSET_SECS,
 };
+use crate::adapter::evm_rpc::{compute_evm_swap_id, EvmSwapTuple};
 use crate::adapter::{CounterpartyJournalEnvelope, CounterpartySettlementAdapter};
 use crate::btc_rpc::BitcoinRpcClient;
 use crate::journal::zeroize_slice;
@@ -657,6 +658,57 @@ pub fn evm_depositor_lock_asset(
     })
 }
 
+/// Cross-check `swap_id` against adaptor point `T` and, when a Taproot leg is supplied,
+/// require `leg.adaptor_point == T` and `leg.descriptor == bundle.taproot_descriptor`.
+pub fn check_btc_evm_preflight_leg_binding(
+    bundle: &BtcEvmLockBundle,
+    adaptor_point_t: AffinePoint,
+    evm_refund_point_r: AffinePoint,
+    evm_handle: &EvmLockHandle,
+    leg: Option<&BitcoinTaprootLeg>,
+) -> Result<(), SwapError> {
+    if adaptor_point_t.to_compressed_bytes() != bundle.adaptor_point_compressed {
+        return Err(SwapError::InvalidProof(
+            "adaptor_point_t does not match bundle.adaptor_point_compressed".into(),
+        ));
+    }
+    if let Some(leg) = leg {
+        if leg.adaptor_point != adaptor_point_t {
+            return Err(SwapError::InvalidProof(
+                "leg.adaptor_point does not match adaptor_point_t".into(),
+            ));
+        }
+        if leg.descriptor != bundle.taproot_descriptor {
+            return Err(SwapError::InvalidProof(
+                "leg.descriptor does not match bundle.taproot_descriptor".into(),
+            ));
+        }
+    }
+    let claim_commitment = commitment_from_secp_point(adaptor_point_t)?;
+    let refund_commitment = commitment_from_secp_point(evm_refund_point_r)?;
+    let expected_swap_id = compute_evm_swap_id(
+        bundle.evm_params.chain_id,
+        &bundle.evm_params.escrow,
+        &EvmSwapTuple {
+            depositor: bundle.evm_params.depositor,
+            recipient: bundle.evm_params.recipient,
+            asset: bundle.evm_params.asset,
+            amount: bundle.evm_params.amount_atomic,
+            claim_commitment,
+            refund_commitment,
+            t0: bundle.evm_params.t0,
+            t1: bundle.evm_params.t1,
+            nonce: evm_handle.nonce,
+        },
+    );
+    if expected_swap_id != evm_handle.swap_id {
+        return Err(SwapError::InvalidProof(
+            "evm_handle.swap_id does not match swap_id recomputed from adaptor point T".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Run the mandatory `mastercoin-preflight` (#891) fail-closed safety gate for a live
 /// `BTC Taproot <-> EVM (Arbitrum/Base/Ethereum USDT/USDC/ETH)` swap before funding BTC.
 #[allow(clippy::too_many_arguments)]
@@ -693,6 +745,7 @@ pub fn run_btc_evm_mandatory_preflight(
     let expected_code_hash = evm_adapter
         .expected_escrow_code_hash
         .or_else(|| (!evm_adapter.chain.mainnet).then_some(obs.escrow_runtime_code_hash));
+    check_btc_evm_preflight_leg_binding(bundle, adaptor_point_t, evm_refund_point_r, evm_handle, None)?;
     let receipt = verify_btc_usdt_arb_preflight(&BtcUsdtArbPreflightInput {
         btc_network: bundle.taproot_descriptor.network,
         evm_chain_id: bundle.evm_params.chain_id,
