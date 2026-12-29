@@ -67,7 +67,7 @@ Properties:
 | `rails[]` | Active receive rails: rail id, native address, `ReceivePolicy` |
 | `trustless_only` | Custody flag. When true, only native base assets are accepted: `MSC`, `BTC`, `XMR`, `ETH`, `ALEO`, `SOL`. Issuer-backed stables (`USDC`, `USDT`, `USDCx`, `DAI`) and invented tickers are rejected. |
 
-Canonical encoding is deterministic JSON: UTF-8, lexicographically sorted object keys, integer amounts as decimal strings, no floating point. A bech32-friendly compact form prefixes the SHA-256 of the canonical JSON with `mscprofile1`.
+Canonical encoding is deterministic JSON: UTF-8, lexicographically sorted object keys, integer amounts as decimal strings, no floating point. `AutoConvert` policies include `target_rail_id` when the target is `Rail::Custom(id)`, so distinct custom rails cannot share a digest. A bech32-friendly compact form prefixes the SHA-256 of the canonical JSON with `mscprofile1`. Aleo destinations must use HRP exactly `aleo` (Bech32m, 32-byte payload).
 
 ---
 

@@ -220,7 +220,7 @@ fn entry_json(entry: &ProfileRailEntry) -> String {
     out.push_str("\",\"descriptor\":\"");
     out.push_str(&json_escape(&entry.descriptor_hex));
     out.push_str("\",\"policy\":");
-    out.push_str(&entry.policy.to_canonical_json_with_rail_id());
+    out.push_str(&entry.policy.to_canonical_json());
     out.push_str(",\"rail\":\"");
     out.push_str(entry.address.rail.as_str());
     if let Rail::Custom(id) = entry.address.rail {

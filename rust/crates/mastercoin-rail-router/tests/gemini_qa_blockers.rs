@@ -276,13 +276,37 @@ fn trustless_addresses_are_not_rejected_for_wxmr_substrings() {
         target_rail: Rail::Custom(1),
         target_asset: AssetId::new(Rail::Custom(1), "BBB", false).unwrap(),
     }
-    .to_canonical_json_with_rail_id();
+    .to_canonical_json();
     let json_b = ReceivePolicy::AutoConvert {
         target_rail: Rail::Custom(2),
         target_asset: AssetId::new(Rail::Custom(2), "BBB", false).unwrap(),
     }
-    .to_canonical_json_with_rail_id();
+    .to_canonical_json();
     assert_ne!(json_a, json_b);
     assert!(json_a.contains("\"target_rail_id\":1"));
     assert!(json_b.contains("\"target_rail_id\":2"));
+    assert_eq!(
+        json_a,
+        ReceivePolicy::AutoConvert {
+            target_rail: Rail::Custom(1),
+            target_asset: AssetId::new(Rail::Custom(1), "BBB", false).unwrap(),
+        }
+        .to_canonical_json_with_rail_id()
+    );
+}
+
+#[test]
+fn aleo_hrp_must_be_exactly_aleo() {
+    let good = encode_bech32m("aleo", &[0x42; 32]);
+    validate_aleo(&good).expect("canonical aleo");
+    validate_aleo(&good.to_ascii_uppercase()).expect("uppercase aleo");
+
+    let garbage_hrp = encode_bech32m("aleo1garbage", &[0x42; 32]);
+    assert!(garbage_hrp.to_ascii_lowercase().starts_with("aleo1"));
+    assert!(validate_aleo(&garbage_hrp).is_err());
+    assert!(RailAddress::parse(Rail::Aleo, &garbage_hrp, true).is_err());
+
+    let embedded_sep = encode_bech32m("aleo1", &[0x42; 32]);
+    assert!(validate_aleo(&embedded_sep).is_err());
+    assert!(RailAddress::parse(Rail::Aleo, embedded_sep.to_ascii_uppercase(), true).is_err());
 }

@@ -357,13 +357,13 @@ pub fn validate_solana(value: &str) -> Result<(), RouterError> {
 pub fn validate_aleo(value: &str) -> Result<(), RouterError> {
     let rail = Rail::Aleo;
     let lower = value.to_ascii_lowercase();
-    if !lower.starts_with("aleo1") {
-        return Err(invalid(&rail, "expected aleo1 prefix"));
-    }
-    verify_bech32(value, Some(true)).map_err(|e| invalid(&rail, e))?;
     let sep = lower
         .rfind('1')
         .ok_or_else(|| invalid(&rail, "aleo1 separator missing"))?;
+    if &lower[..sep] != "aleo" {
+        return Err(invalid(&rail, "expected aleo HRP"));
+    }
+    verify_bech32(value, Some(true)).map_err(|e| invalid(&rail, e))?;
     let words = decode_bech32_data(&lower[sep + 1..])
         .ok_or_else(|| invalid(&rail, "aleo1 payload is not Bech32 charset"))?;
     if words.len() < 6 {
