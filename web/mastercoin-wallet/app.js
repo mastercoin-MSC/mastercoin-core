@@ -350,10 +350,10 @@ export function wholeUnitsToAtomic(raw, decimals = MSC_DECIMALS) {
     throw new Error("Amount must be a decimal string");
   }
   const text = raw.trim();
-  if (!/^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(text)) {
+  if (!/^(?:(?:0|[1-9]\d*)(?:\.\d+)?|\.\d+)$/.test(text)) {
     throw new Error("Enter an amount in whole units, such as 1 or 1.5");
   }
-  const [whole, frac = ""] = text.split(".");
+  const [whole, frac = ""] = text.startsWith(".") ? ["0", text.slice(1)] : text.split(".");
   if (frac.length > decimals) {
     throw new Error(`Amount cannot have more than ${decimals} decimal places`);
   }
@@ -369,21 +369,18 @@ export function wholeUnitsToAtomic(raw, decimals = MSC_DECIMALS) {
 
 export function paymentRailsCsv(selected) {
   const set = new Set(selected);
-  return PAYMENT_RAIL_ORDER.filter((rail) => set.has(rail)).join(",");
+  const rails = PAYMENT_RAIL_ORDER.filter((rail) => set.has(rail)).join(",");
+  if (!rails) {
+    throw new Error("Choose at least one payment method");
+  }
+  return rails;
 }
 
-export function resolvePaymentAssetId(selectValue, customValue) {
-  const custom = typeof customValue === "string" ? customValue.trim() : "";
-  if (custom) {
-    if (!/^[1-9]\d*$/.test(custom)) {
-      throw new Error("Custom asset ID must be a positive whole number");
-    }
-    return custom;
-  }
-  if (selectValue !== "1") {
-    throw new Error("Choose MSC or enter a custom asset ID");
-  }
-  return "1";
+function clearPaymentLink() {
+  const out = $("uri-output");
+  if (!out) return;
+  out.textContent = "";
+  out.classList.add("hidden");
 }
 
 function groupAddress(addr) {
@@ -918,7 +915,7 @@ async function boot() {
     if (p1 !== p2) return showBanner("Passphrases do not match.", true);
     try {
       if (await idbGet(MCW_KEY)) {
-        return showBanner("A wallet is already saved in this browser. Remove it from Settings before creating another.", true);
+        return showBanner("A wallet was just saved in another tab. Reload this page to unlock it.", true);
       }
       const created = wasm.createWallet(p1);
       await idbSet(MCW_KEY, created.mcw_base64);
@@ -955,7 +952,7 @@ async function boot() {
     $("restore-pass").value = "";
     try {
       if (await idbGet(MCW_KEY)) {
-        return showBanner("A wallet is already saved in this browser. Remove it from Settings before restoring another.", true);
+        return showBanner("A wallet was just saved in another tab. Reload this page to unlock it.", true);
       }
       const restored = wasm.restoreWallet(secret, pass);
       await idbSet(MCW_KEY, restored.mcw_base64);
@@ -1017,23 +1014,20 @@ async function boot() {
   $("btn-build-uri").addEventListener("click", () => {
     if (!session) return;
     try {
-      const assetId = resolvePaymentAssetId(
-        $("uri-asset-select").value,
-        $("uri-asset-custom").value
-      );
       const amountAtomic = wholeUnitsToAtomic($("uri-amount").value, MSC_DECIMALS);
       const rails = paymentRailsCsv(
         [...document.querySelectorAll('input[name="uri-rail"]:checked')].map((el) => el.value)
       );
       const res = wasm.buildPaymentUri({
         recipient: session.address,
-        asset_id: Number(assetId),
+        asset_id: 1,
         amount_atomic: Number(amountAtomic),
         rails,
       });
       $("uri-output").textContent = res.uri;
       $("uri-output").classList.remove("hidden");
     } catch (e) {
+      clearPaymentLink();
       showBanner(e.message, true);
     }
   });

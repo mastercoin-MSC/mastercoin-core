@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { paymentRailsCsv, wholeUnitsToAtomic } from "../app.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const wasmPath = path.resolve(
@@ -96,6 +97,59 @@ const uriRes = callStr(
   })
 );
 assert.ok(uriRes.uri.startsWith("mastercoin:msc1"));
+
+// 4b. Payment-request helpers: MSC units, rails, URI identity, overwrite guard
+assert.equal(wholeUnitsToAtomic("1"), "100000000");
+assert.equal(wholeUnitsToAtomic("1.5"), "150000000");
+assert.equal(wholeUnitsToAtomic("0.00000001"), "1");
+assert.equal(wholeUnitsToAtomic(".5"), "50000000");
+assert.throws(() => wholeUnitsToAtomic("0"), /greater than zero/);
+assert.throws(() => wholeUnitsToAtomic(".0"), /greater than zero/);
+assert.throws(() => wholeUnitsToAtomic("1.123456789"), /decimal places/);
+assert.throws(() => wholeUnitsToAtomic("01"), /whole units/);
+assert.throws(() => wholeUnitsToAtomic("1e8"), /whole units/);
+assert.throws(() => wholeUnitsToAtomic("-1"), /whole units/);
+assert.equal(paymentRailsCsv(["sol", "btc", "arb-usdt", "xmr"]), "btc,xmr,arb-usdt,sol");
+assert.throws(() => paymentRailsCsv([]), /at least one payment method/);
+
+const previousUri = callStr(
+  e.wasm_build_payment_uri,
+  JSON.stringify({
+    recipient: created.address,
+    asset_id: 1,
+    amount_atomic: 100000000,
+    rails: "btc,xmr,arb-usdt,sol",
+  })
+);
+const nextUri = callStr(
+  e.wasm_build_payment_uri,
+  JSON.stringify({
+    recipient: created.address,
+    asset_id: 1,
+    amount_atomic: Number(wholeUnitsToAtomic("1")),
+    rails: paymentRailsCsv(["btc", "xmr", "arb-usdt", "sol"]),
+  })
+);
+assert.equal(nextUri.uri, previousUri.uri);
+
+const appJs = fs.readFileSync(path.join(__dirname, "../app.js"), "utf8");
+const html = fs.readFileSync(path.join(__dirname, "../index.html"), "utf8");
+assert.match(html, /Amount \(MSC\)/);
+assert.equal(html.includes("uri-asset-select"), false);
+assert.equal(html.includes("uri-asset-custom"), false);
+assert.equal(appJs.includes("resolvePaymentAssetId"), false);
+assert.match(appJs, /A wallet was just saved in another tab\. Reload this page to unlock it\./);
+assert.match(appJs, /clearPaymentLink\(\)/);
+const createIdx = appJs.indexOf('form-create").addEventListener("submit"');
+const restoreIdx = appJs.indexOf('form-restore").addEventListener("submit"');
+const createBlock = appJs.slice(createIdx, restoreIdx);
+const restoreBlock = appJs.slice(restoreIdx, restoreIdx + 900);
+assert.ok(createBlock.includes("idbGet(MCW_KEY)"));
+assert.ok(restoreBlock.includes("idbGet(MCW_KEY)"));
+assert.ok(createBlock.indexOf("idbGet(MCW_KEY)") < createBlock.indexOf("idbSet(MCW_KEY"));
+assert.ok(restoreBlock.indexOf("idbGet(MCW_KEY)") < restoreBlock.indexOf("idbSet(MCW_KEY"));
+assert.ok(createBlock.includes("A wallet was just saved in another tab. Reload this page to unlock it."));
+assert.ok(restoreBlock.includes("A wallet was just saved in another tab. Reload this page to unlock it."));
 
 // 5. Lock, unlock from MCW1, and restore from 24-word BIP-39 mnemonic
 const locked = readAndFree(e.wasm_wallet_lock(created.handle));

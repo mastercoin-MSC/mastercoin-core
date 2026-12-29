@@ -162,12 +162,7 @@
               </span>
               <h3>Request a payment</h3>
               <p>Builds a payment link for this address. It does not send funds.</p>
-              <label>Asset
-                <select id="uri-asset-select">
-                  <option value="1" selected>MSC</option>
-                </select>
-              </label>
-              <label>Amount
+              <label>Amount (MSC)
                 <input type="text" id="uri-amount" value="1" inputmode="decimal" autocomplete="off" spellcheck="false" />
               </label>
               <fieldset class="rail-set">
@@ -177,13 +172,6 @@
                 <label class="checkbox"><input type="checkbox" name="uri-rail" value="arb-usdt" checked /> USDT on Arbitrum</label>
                 <label class="checkbox"><input type="checkbox" name="uri-rail" value="sol" checked /> Solana</label>
               </fieldset>
-              <details class="plain-details">
-                <summary>Advanced</summary>
-                <label>Custom asset ID
-                  <input type="text" id="uri-asset-custom" inputmode="numeric" autocomplete="off" spellcheck="false" placeholder="Leave blank to use MSC" />
-                </label>
-                <p class="quiet-note">Custom amounts still use 8 decimal places, the same as MSC.</p>
-              </details>
               <button type="button" id="btn-build-uri" class="btn secondary">Create link</button>
               <pre id="uri-output" class="mono-box hidden"></pre>
             </article>
