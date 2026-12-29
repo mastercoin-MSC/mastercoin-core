@@ -442,10 +442,22 @@ def main() -> int:
             "--now",
             str(now),
         ]
-        att = run_json([str(issuer_bin), "por-sign", *por_flags])
+        por_proc = subprocess.run(
+            [str(issuer_bin), "por-sign", *por_flags],
+            capture_output=True,
+            text=True,
+            timeout=30.0,
+        )
+        if por_proc.returncode != 0:
+            raise RuntimeError(
+                f"por-sign failed ({por_proc.returncode}): {redact_cmd(['por-sign', *por_flags])}\n"
+                f"stdout: {por_proc.stdout}\nstderr: {por_proc.stderr}"
+            )
+        att_raw = por_proc.stdout.strip()
+        att = json.loads(att_raw)
         check("mcpr1_anchor_hex" in att, f"por-sign missing anchor: {att}")
         att_path = tmpdir / "por-attestation.json"
-        att_path.write_text(json.dumps(att, separators=(",", ":")), encoding="utf-8")
+        att_path.write_text(att_raw, encoding="utf-8")
         decoded = run_json(
             [
                 str(issuer_bin),

@@ -21,7 +21,7 @@ use mastercoin_wire::pq_hash::McqrScheme;
 use mastercoin_wire::{hex, Address, BondWithdrawAction, OutPoint, PegConfig, PegMode};
 use por_cli::{
     attestation_for_anchor, decode_mcpr1_json, parse_hex32, parse_hex64, por_sign_json,
-    verify_mcpr1_against_fields, verify_now, PorCliFields,
+    reject_inapplicable_por_flags, verify_mcpr1_against_fields, verify_now, PorCliFields,
 };
 
 fn usage() {
@@ -673,6 +673,13 @@ fn parse_common_and_build(
         ));
     }
 
+    if matches!(cmd, "por-sign" | "por-decode" | "por-verify" | "anchor-por") {
+        por.property_id = property_id;
+        reject_inapplicable_por_flags(cmd, &por)?;
+    } else {
+        reject_inapplicable_por_flags(cmd, &por)?;
+    }
+
     if cmd == "report" {
         let addr = proxy.ok_or("--proxy is required")?;
         let key = api_key.ok_or("--api-key is required")?;
@@ -684,7 +691,6 @@ fn parse_common_and_build(
     }
 
     if cmd == "por-sign" {
-        por.property_id = property_id;
         println!("{}", por_sign_json(&por)?);
         return Ok(None);
     }
@@ -694,7 +700,6 @@ fn parse_common_and_build(
         return Ok(None);
     }
     if cmd == "por-verify" {
-        por.property_id = property_id;
         println!("{}", verify_mcpr1_against_fields(&por)?);
         return Ok(None);
     }
@@ -715,7 +720,6 @@ fn parse_common_and_build(
 
     let built = match cmd {
         "anchor-por" => {
-            por.property_id = property_id;
             let att = attestation_for_anchor(&por)?;
             let now = verify_now(&por)?;
             anchor_reserve_attestation(&att, now, &common.funding)?

@@ -8,7 +8,9 @@ use mastercoin_tx::SecretKey;
 use mastercoin_wire::hex;
 use mastercoin_wire::Network;
 
-use mastercoin_issuer::proof_of_reserve::{ReserveAttestation, ReserveClaim, ReserveL1Anchor};
+use mastercoin_issuer::proof_of_reserve::{
+    ReserveAttestation, ReserveClaim, ReserveL1Anchor, ISSUER_POR_DIGEST_TAG,
+};
 
 const MAX_ATTESTATION_FILE_BYTES: usize = 16 * 1024;
 const MAX_WIF_FILE_BYTES: usize = 128;
@@ -114,6 +116,16 @@ fn parse_hex_n<const N: usize>(flag: &str, raw: &str) -> Result<[u8; N], String>
     Ok(arr)
 }
 
+fn parse_canonical_hex_n<const N: usize>(flag: &str, raw: &str) -> Result<[u8; N], String> {
+    if raw.len() != N * 2 || !raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(format!(
+            "{flag} must be exactly {} lowercase hex characters",
+            N * 2
+        ));
+    }
+    parse_hex_n::<N>(flag, raw)
+}
+
 pub fn wif_network_for_tag(tag: &str) -> Result<Network, String> {
     match tag {
         "mainnet" | "main" => Ok(Network::Mainnet),
@@ -204,6 +216,7 @@ pub fn verify_now(fields: &PorCliFields) -> Result<u64, String> {
 /// Sign as issuer, auditor, or both. Dual-WIF remains available for local rehearsal;
 /// production co-signing uses one WIF plus the counterparty pubkey / detached signature.
 pub fn por_sign_json(fields: &PorCliFields) -> Result<String, String> {
+    reject_inapplicable_por_flags("por-sign", fields)?;
     let tag = fields
         .network_tag
         .as_deref()
@@ -249,9 +262,16 @@ pub fn por_sign_json(fields: &PorCliFields) -> Result<String, String> {
             if let Some(now) = fields.now_unix {
                 att.verify_at_unix(now)?;
             }
+            check_optional_produced_sigs(fields, &att)?;
             att.to_json()
         }
         (Some(issuer_sk), None) => {
+            if fields.issuer_sig.is_some() {
+                return Err("issuer-only por-sign refuses --issuer-sig".to_string());
+            }
+            if fields.auditor_sig.is_some() {
+                return Err("issuer-only por-sign refuses --auditor-sig".to_string());
+            }
             let auditor_pubkey = fields
                 .auditor_pubkey
                 .ok_or("--auditor-pubkey is required for issuer-only por-sign")?;
@@ -272,6 +292,7 @@ pub fn por_sign_json(fields: &PorCliFields) -> Result<String, String> {
             let claim = claim_from_fields(fields, issuer_pubkey, auditor_sk.xonly_pubkey())?;
             let auditor_sig = claim.sign_party(&auditor_sk, claim.auditor_pubkey)?;
             let att = ReserveAttestation::from_signed_parts(claim, issuer_sig, auditor_sig)?;
+            check_optional_produced_sigs(fields, &att)?;
             if let Some(now) = fields.now_unix {
                 att.verify_at_unix(now)?;
             }
@@ -282,6 +303,23 @@ pub fn por_sign_json(fields: &PorCliFields) -> Result<String, String> {
                 .to_string(),
         ),
     }
+}
+
+fn check_optional_produced_sigs(
+    fields: &PorCliFields,
+    att: &ReserveAttestation,
+) -> Result<(), String> {
+    if let Some(sig) = fields.issuer_sig {
+        if sig != att.issuer_sig {
+            return Err("--issuer-sig does not match the signed attestation".to_string());
+        }
+    }
+    if let Some(sig) = fields.auditor_sig {
+        if sig != att.auditor_sig {
+            return Err("--auditor-sig does not match the signed attestation".to_string());
+        }
+    }
+    Ok(())
 }
 
 fn check_optional_sign_pins(
@@ -353,115 +391,359 @@ pub fn decode_mcpr1_json(raw_hex: &str, now_unix: Option<u64>) -> Result<String,
     ))
 }
 
-fn count_json_key(body: &str, key: &str) -> usize {
-    let needle = format!("\"{key}\":");
-    body.match_indices(&needle).count()
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FlatJsonVal {
+    Str(String),
+    UInt(u64),
+    Null,
 }
 
-fn require_unique_json_key(body: &str, key: &str) -> Result<(), String> {
-    match count_json_key(body, key) {
-        1 => Ok(()),
-        0 => Err(format!("attestation JSON missing {key}")),
-        _ => Err(format!("attestation JSON field {key} is duplicated")),
-    }
-}
+const ATTESTATION_JSON_KEYS: &[&str] = &[
+    "tag",
+    "network_tag",
+    "property_id",
+    "epoch",
+    "l1_circulating_atomic",
+    "l2_shielded_locked_atomic",
+    "offchain_reserves_atomic",
+    "reserve_ratio_bps",
+    "issuer_pubkey",
+    "auditor_pubkey",
+    "report_sha256",
+    "attestation_uri_sha256",
+    "timestamp_unix",
+    "expiry_unix",
+    "attestation_digest",
+    "issuer_sig",
+    "auditor_sig",
+    "mcpr1_anchor_hex",
+];
 
-fn json_str_field(body: &str, key: &str) -> Result<String, String> {
-    require_unique_json_key(body, key)?;
-    let needle = format!("\"{key}\":\"");
-    let start = body
-        .find(&needle)
-        .ok_or_else(|| format!("attestation JSON missing {key}"))?
-        + needle.len();
-    let rest = &body[start..];
-    let end = rest
-        .find('"')
-        .ok_or_else(|| format!("attestation JSON truncated at {key}"))?;
-    Ok(rest[..end].to_string())
-}
-
-fn json_u64_field(body: &str, key: &str) -> Result<u64, String> {
-    require_unique_json_key(body, key)?;
-    let needle = format!("\"{key}\":");
-    let start = body
-        .find(&needle)
-        .ok_or_else(|| format!("attestation JSON missing {key}"))?
-        + needle.len();
-    let rest = body[start..].trim_start();
-    let digit_len = rest.chars().take_while(|c| c.is_ascii_digit()).count();
-    if digit_len == 0 {
-        return Err(format!("attestation JSON field {key} is not an integer"));
-    }
-    if digit_len > 1 && rest.starts_with('0') {
-        return Err(format!(
-            "attestation JSON field {key} has a leading zero"
-        ));
-    }
-    let after = rest[digit_len..].trim_start();
-    match after.chars().next() {
-        None | Some(',') | Some('}') | Some(']') => {}
-        Some(_) => {
-            return Err(format!(
-                "attestation JSON field {key} has trailing characters"
-            ));
+fn skip_json_ws(bytes: &[u8], i: &mut usize) {
+    while let Some(&b) = bytes.get(*i) {
+        if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+            *i += 1;
+        } else {
+            break;
         }
     }
-    rest[..digit_len]
-        .parse()
-        .map_err(|_| format!("attestation JSON field {key} is not an integer"))
+}
+
+fn parse_unescaped_json_string(bytes: &[u8], i: &mut usize) -> Result<String, String> {
+    if bytes.get(*i) != Some(&b'"') {
+        return Err("attestation JSON expected a string".to_string());
+    }
+    *i += 1;
+    let start = *i;
+    while let Some(&b) = bytes.get(*i) {
+        if b == b'"' {
+            let s = std::str::from_utf8(&bytes[start..*i])
+                .map_err(|_| "attestation JSON string is not valid UTF-8".to_string())?
+                .to_string();
+            *i += 1;
+            return Ok(s);
+        }
+        if b == b'\\' {
+            return Err("attestation JSON rejects escaped keys and values".to_string());
+        }
+        if b < 0x20 {
+            return Err("attestation JSON rejects control characters in strings".to_string());
+        }
+        *i += 1;
+    }
+    Err("attestation JSON string is truncated".to_string())
+}
+
+fn parse_canonical_json_uint(bytes: &[u8], i: &mut usize) -> Result<u64, String> {
+    let start = *i;
+    let Some(&first) = bytes.get(*i) else {
+        return Err("attestation JSON expected an integer".to_string());
+    };
+    if first == b'+' || first == b'-' {
+        return Err("attestation JSON rejects signed numbers".to_string());
+    }
+    if !first.is_ascii_digit() {
+        return Err("attestation JSON expected an integer".to_string());
+    }
+    *i += 1;
+    while bytes.get(*i).is_some_and(|b| b.is_ascii_digit()) {
+        *i += 1;
+    }
+    let raw = std::str::from_utf8(&bytes[start..*i])
+        .map_err(|_| "attestation JSON integer is not valid UTF-8".to_string())?;
+    if raw.len() > 1 && raw.starts_with('0') {
+        return Err("attestation JSON rejects leading zeros".to_string());
+    }
+    if matches!(bytes.get(*i), Some(b'.' | b'e' | b'E')) {
+        return Err("attestation JSON rejects fractional or exponent numbers".to_string());
+    }
+    raw.parse::<u64>()
+        .map_err(|_| "attestation JSON integer exceeds u64".to_string())
+}
+
+fn parse_flat_json_value(bytes: &[u8], i: &mut usize) -> Result<FlatJsonVal, String> {
+    skip_json_ws(bytes, i);
+    match bytes.get(*i) {
+        Some(b'"') => Ok(FlatJsonVal::Str(parse_unescaped_json_string(bytes, i)?)),
+        Some(b'n') => {
+            if bytes.get(*i..*i + 4) == Some(b"null") {
+                *i += 4;
+                Ok(FlatJsonVal::Null)
+            } else {
+                Err("attestation JSON has an invalid literal".to_string())
+            }
+        }
+        Some(b'{') | Some(b'[') => Err("attestation JSON rejects nested objects and arrays".to_string()),
+        Some(b't') | Some(b'f') => Err("attestation JSON rejects boolean values".to_string()),
+        Some(_) => Ok(FlatJsonVal::UInt(parse_canonical_json_uint(bytes, i)?)),
+        None => Err("attestation JSON value is truncated".to_string()),
+    }
+}
+
+/// Strict parser for one flat JSON object. Rejects escapes, nesting, duplicates,
+/// unknown structure, and trailing data.
+fn parse_flat_json_object(body: &str) -> Result<Vec<(String, FlatJsonVal)>, String> {
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    skip_json_ws(bytes, &mut i);
+    if bytes.get(i) != Some(&b'{') {
+        return Err("attestation JSON must be a single object".to_string());
+    }
+    i += 1;
+    let mut fields = Vec::new();
+    skip_json_ws(bytes, &mut i);
+    if bytes.get(i) == Some(&b'}') {
+        i += 1;
+    } else {
+        loop {
+            skip_json_ws(bytes, &mut i);
+            let key = parse_unescaped_json_string(bytes, &mut i)?;
+            if fields.iter().any(|(k, _)| k == &key) {
+                return Err(format!("attestation JSON field {key} is duplicated"));
+            }
+            skip_json_ws(bytes, &mut i);
+            if bytes.get(i) != Some(&b':') {
+                return Err("attestation JSON expected ':' after a key".to_string());
+            }
+            i += 1;
+            let val = parse_flat_json_value(bytes, &mut i)?;
+            fields.push((key, val));
+            skip_json_ws(bytes, &mut i);
+            match bytes.get(i) {
+                Some(b',') => {
+                    i += 1;
+                    skip_json_ws(bytes, &mut i);
+                    if bytes.get(i) == Some(&b'}') {
+                        return Err("attestation JSON rejects a trailing comma".to_string());
+                    }
+                }
+                Some(b'}') => {
+                    i += 1;
+                    break;
+                }
+                _ => return Err("attestation JSON expected ',' or '}'".to_string()),
+            }
+        }
+    }
+    skip_json_ws(bytes, &mut i);
+    if i != bytes.len() {
+        return Err("attestation JSON has trailing data".to_string());
+    }
+    Ok(fields)
+}
+
+fn compact_json_ws(body: &str) -> Result<String, String> {
+    let bytes = body.as_bytes();
+    let mut out = Vec::with_capacity(body.len());
+    let mut i = 0;
+    let mut in_string = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            out.push(b);
+            if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+        }
+        out.push(b);
+        i += 1;
+    }
+    if in_string {
+        return Err("attestation JSON string is truncated".to_string());
+    }
+    String::from_utf8(out).map_err(|_| "attestation JSON is not valid UTF-8".to_string())
+}
+
+fn flat_str<'a>(fields: &'a [(String, FlatJsonVal)], key: &str) -> Result<&'a str, String> {
+    match fields.iter().find(|(k, _)| k == key) {
+        Some((_, FlatJsonVal::Str(s))) => Ok(s.as_str()),
+        Some(_) => Err(format!("attestation JSON field {key} must be a string")),
+        None => Err(format!("attestation JSON missing {key}")),
+    }
+}
+
+fn flat_u64(fields: &[(String, FlatJsonVal)], key: &str) -> Result<u64, String> {
+    match fields.iter().find(|(k, _)| k == key) {
+        Some((_, FlatJsonVal::UInt(n))) => Ok(*n),
+        Some(_) => Err(format!("attestation JSON field {key} must be an integer")),
+        None => Err(format!("attestation JSON missing {key}")),
+    }
 }
 
 pub fn attestation_from_json(body: &str) -> Result<ReserveAttestation, String> {
     if body.len() > MAX_ATTESTATION_FILE_BYTES {
         return Err("attestation JSON exceeds size limit".to_string());
     }
+    let fields = parse_flat_json_object(body)?;
+    for (key, _) in &fields {
+        if !ATTESTATION_JSON_KEYS.contains(&key.as_str()) {
+            return Err(format!("attestation JSON has unknown key {key}"));
+        }
+    }
+    for key in ATTESTATION_JSON_KEYS {
+        if !fields.iter().any(|(k, _)| k == key) {
+            return Err(format!("attestation JSON missing {key}"));
+        }
+    }
+    if flat_str(&fields, "tag")? != ISSUER_POR_DIGEST_TAG {
+        return Err("attestation JSON tag is not MC_ISSUER_POR_V1".to_string());
+    }
     let claim = ReserveClaim {
-        network_tag: json_str_field(body, "network_tag")?,
-        property_id: u32::try_from(json_u64_field(body, "property_id")?)
+        network_tag: flat_str(&fields, "network_tag")?.to_string(),
+        property_id: u32::try_from(flat_u64(&fields, "property_id")?)
             .map_err(|_| "attestation JSON property_id exceeds u32".to_string())?,
-        epoch: json_u64_field(body, "epoch")?,
-        l1_circulating_atomic: json_u64_field(body, "l1_circulating_atomic")?,
-        l2_shielded_locked_atomic: json_u64_field(body, "l2_shielded_locked_atomic")?,
-        offchain_reserves_atomic: json_u64_field(body, "offchain_reserves_atomic")?,
-        issuer_pubkey: parse_hex32("issuer_pubkey", &json_str_field(body, "issuer_pubkey")?)?,
-        auditor_pubkey: parse_hex32("auditor_pubkey", &json_str_field(body, "auditor_pubkey")?)?,
-        report_sha256: parse_hex32("report_sha256", &json_str_field(body, "report_sha256")?)?,
-        attestation_uri_sha256: parse_hex32(
-            "attestation_uri_sha256",
-            &json_str_field(body, "attestation_uri_sha256")?,
+        epoch: flat_u64(&fields, "epoch")?,
+        l1_circulating_atomic: flat_u64(&fields, "l1_circulating_atomic")?,
+        l2_shielded_locked_atomic: flat_u64(&fields, "l2_shielded_locked_atomic")?,
+        offchain_reserves_atomic: flat_u64(&fields, "offchain_reserves_atomic")?,
+        issuer_pubkey: parse_canonical_hex_n::<32>("issuer_pubkey", flat_str(&fields, "issuer_pubkey")?)?,
+        auditor_pubkey: parse_canonical_hex_n::<32>(
+            "auditor_pubkey",
+            flat_str(&fields, "auditor_pubkey")?,
         )?,
-        timestamp_unix: json_u64_field(body, "timestamp_unix")?,
-        expiry_unix: json_u64_field(body, "expiry_unix")?,
+        report_sha256: parse_canonical_hex_n::<32>("report_sha256", flat_str(&fields, "report_sha256")?)?,
+        attestation_uri_sha256: parse_canonical_hex_n::<32>(
+            "attestation_uri_sha256",
+            flat_str(&fields, "attestation_uri_sha256")?,
+        )?,
+        timestamp_unix: flat_u64(&fields, "timestamp_unix")?,
+        expiry_unix: flat_u64(&fields, "expiry_unix")?,
     };
-    let issuer_sig = parse_hex64("issuer_sig", &json_str_field(body, "issuer_sig")?)?;
-    let auditor_sig = parse_hex64("auditor_sig", &json_str_field(body, "auditor_sig")?)?;
+    let issuer_sig = parse_canonical_hex_n::<64>("issuer_sig", flat_str(&fields, "issuer_sig")?)?;
+    let auditor_sig = parse_canonical_hex_n::<64>("auditor_sig", flat_str(&fields, "auditor_sig")?)?;
     let att = ReserveAttestation::from_signed_parts(claim, issuer_sig, auditor_sig)?;
-    check_derived_attestation_fields(body, &att)?;
+    if flat_u64(&fields, "reserve_ratio_bps")? != att.reserve_ratio_bps() {
+        return Err("attestation reserve_ratio_bps does not match the signed claim".to_string());
+    }
+    let digest = att.verify_signatures()?;
+    if flat_str(&fields, "attestation_digest")? != hex::encode(&digest) {
+        return Err("attestation_digest does not match the signed claim".to_string());
+    }
+    if flat_str(&fields, "mcpr1_anchor_hex")? != hex::encode(&att.to_l1_anchor()?.encode()?) {
+        return Err("mcpr1_anchor_hex does not match the signed claim".to_string());
+    }
+    let canonical = att.to_json()?;
+    if compact_json_ws(body)? != compact_json_ws(&canonical)? {
+        return Err("attestation JSON is not in canonical form".to_string());
+    }
     Ok(att)
 }
 
-fn check_derived_attestation_fields(body: &str, att: &ReserveAttestation) -> Result<(), String> {
-    if count_json_key(body, "reserve_ratio_bps") > 0 {
-        let got = json_u64_field(body, "reserve_ratio_bps")?;
-        if got != att.reserve_ratio_bps() {
-            return Err("attestation reserve_ratio_bps does not match the signed claim".to_string());
+pub fn por_fields_are_set(fields: &PorCliFields) -> bool {
+    fields.network_tag.is_some()
+        || fields.property_id.is_some()
+        || fields.epoch.is_some()
+        || fields.l1_circulating_atomic.is_some()
+        || fields.l2_shielded_locked_atomic.is_some()
+        || fields.offchain_reserves_atomic.is_some()
+        || fields.issuer_wif.is_some()
+        || fields.auditor_wif.is_some()
+        || fields.issuer_wif_file.is_some()
+        || fields.auditor_wif_file.is_some()
+        || fields.issuer_pubkey.is_some()
+        || fields.auditor_pubkey.is_some()
+        || fields.issuer_sig.is_some()
+        || fields.auditor_sig.is_some()
+        || fields.attestation_file.is_some()
+        || fields.report_sha256.is_some()
+        || fields.attestation_uri_sha256.is_some()
+        || fields.timestamp_unix.is_some()
+        || fields.expiry_unix.is_some()
+        || fields.now_unix.is_some()
+        || fields.mcpr1_hex.is_some()
+}
+
+fn refuse_set(flag: &str, set: bool, cmd: &str) -> Result<(), String> {
+    if set {
+        Err(format!("{cmd} refuses {flag}"))
+    } else {
+        Ok(())
+    }
+}
+
+/// Any supplied pin or claim flag must be checked by the command or refused.
+pub fn reject_inapplicable_por_flags(cmd: &str, fields: &PorCliFields) -> Result<(), String> {
+    match cmd {
+        "por-decode" => {
+            refuse_set("--network-tag", fields.network_tag.is_some(), cmd)?;
+            refuse_set("--property", fields.property_id.is_some(), cmd)?;
+            refuse_set("--epoch", fields.epoch.is_some(), cmd)?;
+            refuse_set("--l1-circulating", fields.l1_circulating_atomic.is_some(), cmd)?;
+            refuse_set("--l2-shielded", fields.l2_shielded_locked_atomic.is_some(), cmd)?;
+            refuse_set(
+                "--offchain-reserves",
+                fields.offchain_reserves_atomic.is_some(),
+                cmd,
+            )?;
+            refuse_set("--issuer-wif", fields.issuer_wif.is_some(), cmd)?;
+            refuse_set("--auditor-wif", fields.auditor_wif.is_some(), cmd)?;
+            refuse_set("--issuer-wif-file", fields.issuer_wif_file.is_some(), cmd)?;
+            refuse_set("--auditor-wif-file", fields.auditor_wif_file.is_some(), cmd)?;
+            refuse_set("--issuer-pubkey", fields.issuer_pubkey.is_some(), cmd)?;
+            refuse_set("--auditor-pubkey", fields.auditor_pubkey.is_some(), cmd)?;
+            refuse_set("--issuer-sig", fields.issuer_sig.is_some(), cmd)?;
+            refuse_set("--auditor-sig", fields.auditor_sig.is_some(), cmd)?;
+            refuse_set("--attestation-file", fields.attestation_file.is_some(), cmd)?;
+            refuse_set("--report-sha256", fields.report_sha256.is_some(), cmd)?;
+            refuse_set(
+                "--attestation-uri-sha256",
+                fields.attestation_uri_sha256.is_some(),
+                cmd,
+            )?;
+            refuse_set("--timestamp", fields.timestamp_unix.is_some(), cmd)?;
+            refuse_set("--expiry", fields.expiry_unix.is_some(), cmd)?;
+            Ok(())
+        }
+        "por-sign" => {
+            refuse_set("--attestation-file", fields.attestation_file.is_some(), cmd)?;
+            refuse_set("--mcpr1-hex", fields.mcpr1_hex.is_some(), cmd)?;
+            Ok(())
+        }
+        "por-verify" => {
+            refuse_set("--issuer-wif", fields.issuer_wif.is_some(), cmd)?;
+            refuse_set("--auditor-wif", fields.auditor_wif.is_some(), cmd)?;
+            refuse_set("--issuer-wif-file", fields.issuer_wif_file.is_some(), cmd)?;
+            refuse_set("--auditor-wif-file", fields.auditor_wif_file.is_some(), cmd)?;
+            Ok(())
+        }
+        "anchor-por" => Ok(()),
+        _ => {
+            if por_fields_are_set(fields) {
+                Err(format!("{cmd} refuses Proof-of-Reserve flags"))
+            } else {
+                Ok(())
+            }
         }
     }
-    if count_json_key(body, "attestation_digest") > 0 {
-        let got = json_str_field(body, "attestation_digest")?;
-        let digest = att.verify_signatures()?;
-        if got != hex::encode(&digest) {
-            return Err("attestation_digest does not match the signed claim".to_string());
-        }
-    }
-    if count_json_key(body, "mcpr1_anchor_hex") > 0 {
-        let got = json_str_field(body, "mcpr1_anchor_hex")?;
-        let expect = hex::encode(&att.to_l1_anchor()?.encode()?);
-        if got != expect {
-            return Err("mcpr1_anchor_hex does not match the signed claim".to_string());
-        }
-    }
-    Ok(())
 }
 
 pub fn load_attestation(fields: &PorCliFields) -> Result<ReserveAttestation, String> {
@@ -586,6 +868,7 @@ fn match_opt_hex32(flag: &str, given: Option<[u8; 32]>, actual: [u8; 32]) -> Res
 
 /// Public verification: published signatures only, never private WIFs.
 pub fn verify_mcpr1_against_fields(fields: &PorCliFields) -> Result<String, String> {
+    reject_inapplicable_por_flags("por-verify", fields)?;
     let att = load_attestation(fields)?;
     let now = verify_now(fields)?;
     let (raw_hex, anchor_source) = match fields.mcpr1_hex.as_deref() {
@@ -611,11 +894,29 @@ pub fn verify_mcpr1_against_fields(fields: &PorCliFields) -> Result<String, Stri
     ))
 }
 
+fn check_optional_mcpr1_hex(fields: &PorCliFields, att: &ReserveAttestation) -> Result<(), String> {
+    if let Some(raw) = fields.mcpr1_hex.as_deref() {
+        let expect = hex::encode(&att.to_l1_anchor()?.encode()?);
+        if raw.trim() != expect {
+            return Err("--mcpr1-hex does not match the signed attestation".to_string());
+        }
+    }
+    Ok(())
+}
+
 pub fn attestation_for_anchor(fields: &PorCliFields) -> Result<ReserveAttestation, String> {
+    reject_inapplicable_por_flags("anchor-por", fields)?;
+    if fields.issuer_sig.is_some() != fields.auditor_sig.is_some()
+        && fields.attestation_file.is_none()
+    {
+        return Err("anchor-por requires both --issuer-sig and --auditor-sig, or neither".to_string());
+    }
     if fields.attestation_file.is_some()
         || (fields.issuer_sig.is_some() && fields.auditor_sig.is_some())
     {
-        return load_attestation(fields);
+        let att = load_attestation(fields)?;
+        check_optional_mcpr1_hex(fields, &att)?;
+        return Ok(att);
     }
     // Local dual-WIF path remains for rehearsal; still network-binds both keys.
     let tag = fields
@@ -641,6 +942,7 @@ pub fn attestation_for_anchor(fields: &PorCliFields) -> Result<ReserveAttestatio
     )?;
     let att = claim.sign_dual(&issuer_sk, &auditor_sk)?;
     pin_attestation_to_caller(fields, &att)?;
+    check_optional_mcpr1_hex(fields, &att)?;
     Ok(att)
 }
 
@@ -881,7 +1183,9 @@ mod tests {
         issuer_fields.auditor_wif = None;
         issuer_fields.auditor_pubkey = Some(auditor.xonly_pubkey());
         let partial = por_sign_json(&issuer_fields).unwrap();
-        let issuer_sig = parse_hex64("issuer_sig", &json_str_field(&partial, "issuer_sig").unwrap()).unwrap();
+        let partial_fields = parse_flat_json_object(&partial).unwrap();
+        let issuer_sig =
+            parse_hex64("issuer_sig", flat_str(&partial_fields, "issuer_sig").unwrap()).unwrap();
 
         let mut auditor_fields = sample_fields();
         auditor_fields.issuer_wif = None;
@@ -890,5 +1194,139 @@ mod tests {
         let full = por_sign_json(&auditor_fields).unwrap();
         let att = attestation_from_json(&full).unwrap();
         att.verify_signatures().unwrap();
+    }
+
+    #[test]
+    fn por_cli_strict_json_and_flag_audit_table() {
+        let json = por_sign_json(&sample_fields()).unwrap();
+        let att = attestation_from_json(&json).unwrap();
+        let pretty = json.replace(',', ",\n");
+        attestation_from_json(&pretty).expect("insignificant whitespace is allowed");
+
+        let cases: &[(&str, String)] = &[
+            (
+                "escaped key",
+                json.replacen("\"property_id\"", "\"property\\u005fid\"", 1),
+            ),
+            (
+                "escaped value",
+                json.replacen("\"network_tag\":\"regtest\"", "\"network_tag\":\"reg\\u0074est\"", 1),
+            ),
+            (
+                "nested object",
+                json.replacen("\"property_id\":3", "\"property_id\":{\"n\":3}", 1),
+            ),
+            ("trailing garbage", format!("{json}{{}}")),
+            (
+                "unknown key",
+                json.replacen('{', "{\"extra\":1,", 1),
+            ),
+            (
+                "duplicate property_id",
+                json.replacen("\"property_id\":3", "\"property_id\":3,\"property_id\":99", 1),
+            ),
+            (
+                "duplicate reserves",
+                json.replacen(
+                    "\"offchain_reserves_atomic\":1050000000",
+                    "\"offchain_reserves_atomic\":1050000000,\"offchain_reserves_atomic\":1",
+                    1,
+                ),
+            ),
+            (
+                "leading zero",
+                json.replacen("\"property_id\":3", "\"property_id\":003", 1),
+            ),
+            (
+                "fraction",
+                json.replacen("\"property_id\":3", "\"property_id\":1.9", 1),
+            ),
+            (
+                "exponent",
+                json.replacen("\"property_id\":3", "\"property_id\":1e3", 1),
+            ),
+            (
+                "wrapped property_id",
+                json.replacen("\"property_id\":3", "\"property_id\":4294967303", 1),
+            ),
+            (
+                "uppercase hex",
+                json.replacen(
+                    &hex::encode(&att.claim.issuer_pubkey),
+                    &hex::encode(&att.claim.issuer_pubkey).to_uppercase(),
+                    1,
+                ),
+            ),
+            (
+                "tampered ratio",
+                json.replacen(
+                    &format!("\"reserve_ratio_bps\":{}", att.reserve_ratio_bps()),
+                    "\"reserve_ratio_bps\":1",
+                    1,
+                ),
+            ),
+            (
+                "tampered digest",
+                json.replacen(
+                    &hex::encode(&att.verify_signatures().unwrap()),
+                    &"ab".repeat(32),
+                    1,
+                ),
+            ),
+            (
+                "tampered anchor",
+                json.replacen(
+                    &hex::encode(&att.to_l1_anchor().unwrap().encode().unwrap()),
+                    &"00".repeat(72),
+                    1,
+                ),
+            ),
+            (
+                "reordered keys",
+                json.replacen(
+                    "\"tag\":\"MC_ISSUER_POR_V1\",\"network_tag\":\"regtest\"",
+                    "\"network_tag\":\"regtest\",\"tag\":\"MC_ISSUER_POR_V1\"",
+                    1,
+                ),
+            ),
+        ];
+        for (name, body) in cases {
+            assert_ne!(body, &json, "{name} fixture did not change the document");
+            assert!(
+                attestation_from_json(body).is_err(),
+                "{name} must be refused"
+            );
+        }
+
+        let mut decode_flags = PorCliFields::default();
+        decode_flags.mcpr1_hex = Some("00".into());
+        decode_flags.issuer_pubkey = Some(att.claim.issuer_pubkey);
+        assert!(reject_inapplicable_por_flags("por-decode", &decode_flags).is_err());
+
+        let mut sign_file = sample_fields();
+        sign_file.attestation_file = Some("attest.json".into());
+        assert!(por_sign_json(&sign_file).is_err());
+
+        let mut sign_anchor = sample_fields();
+        sign_anchor.mcpr1_hex = Some(hex::encode(&att.to_l1_anchor().unwrap().encode().unwrap()));
+        assert!(por_sign_json(&sign_anchor).is_err());
+
+        let mut verify_wif = PorCliFields::default();
+        verify_wif.issuer_wif = sample_fields().issuer_wif.clone();
+        assert!(reject_inapplicable_por_flags("por-verify", &verify_wif).is_err());
+
+        let mut mint_flags = PorCliFields::default();
+        mint_flags.issuer_pubkey = Some(att.claim.issuer_pubkey);
+        assert!(reject_inapplicable_por_flags("mint", &mint_flags).is_err());
+
+        let mut wrong_sig = sample_fields();
+        wrong_sig.issuer_sig = Some([0u8; 64]);
+        assert!(por_sign_json(&wrong_sig).is_err());
+
+        let mut anchor_hex = sample_fields();
+        anchor_hex.issuer_pubkey = Some(att.claim.issuer_pubkey);
+        anchor_hex.auditor_pubkey = Some(att.claim.auditor_pubkey);
+        anchor_hex.mcpr1_hex = Some("00".repeat(72));
+        assert!(attestation_for_anchor(&anchor_hex).is_err());
     }
 }
