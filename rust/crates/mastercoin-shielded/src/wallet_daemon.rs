@@ -36,9 +36,12 @@ use crate::shielded_m2::{
     prove_transfer_m2, BlindedOutputSpecM2, DecoyInputWitnessM2,
 };
 use crate::subaddress::{
-    encrypt_subaddress_note_envelope, ShieldedNetwork, ShieldedSubaddress, SubaddressIndex,
-    SubaddressViewKey, SubaddressWallet, ENV_VERSION_SUBADDR_V3,
+    encrypt_subaddress_note_envelope, encrypt_subaddress_note_envelope_padded,
+    uniform_subaddress_padded_len, ShieldedNetwork,
+    ShieldedSubaddress, SubaddressIndex, SubaddressViewKey, SubaddressWallet,
+    ENV_VERSION_SUBADDR_V3,
 };
+use crate::wallet_store::WalletSubaddressState;
 use crate::timing::{
     drain_and_shed_overload, read_http_request_with_deadline, write_http_json_graceful,
     ConcurrencyCap, HttpReadOutcome, ResponsePacer, WalletTimingPolicy, WorkerTracker,
@@ -367,6 +370,20 @@ fn envelope_mac(key: &[u8; 32], eph_pk: &[u8; 32], mlkem_ct: &[u8], ct: &[u8]) -
     sha3_256(&buf)
 }
 
+/// Padded plaintext length for an Envelope v2 note carrying `memo_len` memo bytes.
+pub fn hybrid_envelope_padded_len(memo_len: usize) -> usize {
+    (46 + memo_len).div_ceil(ENVELOPE_BLOCK_SIZE) * ENVELOPE_BLOCK_SIZE
+}
+
+/// Uniform Envelope v2 padded length covering every memo in `memo_lens`.
+pub fn uniform_hybrid_padded_len(memo_lens: &[usize]) -> usize {
+    memo_lens
+        .iter()
+        .map(|&n| hybrid_envelope_padded_len(n))
+        .max()
+        .unwrap_or(ENVELOPE_BLOCK_SIZE)
+}
+
 /// Encrypt a shielded note `(asset_id, amount, total_blinding, memo)` to `recipient`
 /// using Hybrid ML-KEM-768 + X25519, returning `(one_time_note_pk, envelope_bytes)`.
 pub fn encrypt_hybrid_note_envelope(
@@ -376,8 +393,27 @@ pub fn encrypt_hybrid_note_envelope(
     total_blinding: Scalar,
     memo: &[u8],
 ) -> Result<([u8; 33], Vec<u8>), String> {
+    encrypt_hybrid_note_envelope_padded(recipient, asset_id, amount, total_blinding, memo, 0)
+}
+
+/// Like [`encrypt_hybrid_note_envelope`] but zero-pads the plaintext to at
+/// least `min_padded_len` bytes (a multiple of the 80-byte block size), so
+/// payment and change outputs serialize to identical envelope lengths.
+pub fn encrypt_hybrid_note_envelope_padded(
+    recipient: &HybridShieldedAddress,
+    asset_id: u32,
+    amount: u64,
+    total_blinding: Scalar,
+    memo: &[u8],
+    min_padded_len: usize,
+) -> Result<([u8; 33], Vec<u8>), String> {
     if memo.len() > 65_000 {
         return Err("memo exceeds max length".to_string());
+    }
+    if min_padded_len % ENVELOPE_BLOCK_SIZE != 0
+        || min_padded_len > hybrid_envelope_padded_len(65_000)
+    {
+        return Err("invalid min_padded_len for hybrid envelope".to_string());
     }
     let eph_sk = read_urandom_32();
     let mlkem_msg = read_urandom_32();
@@ -394,7 +430,8 @@ pub fn encrypt_hybrid_note_envelope(
 
     // Plaintext: asset_id(4) || amount(8) || total_blinding(32) || memo_len(2) || memo || zero-pad to 80B multiple
     let raw_len = 4 + 8 + 32 + 2 + memo.len();
-    let padded_len = raw_len.div_ceil(ENVELOPE_BLOCK_SIZE) * ENVELOPE_BLOCK_SIZE;
+    let padded_len = (raw_len.div_ceil(ENVELOPE_BLOCK_SIZE) * ENVELOPE_BLOCK_SIZE)
+        .max(min_padded_len);
     let mut pt = vec![0u8; padded_len];
     pt[0..4].copy_from_slice(&asset_id.to_be_bytes());
     pt[4..12].copy_from_slice(&amount.to_be_bytes());
@@ -511,6 +548,9 @@ pub struct ShieldedWallet {
     pub network: ShieldedNetwork,
     /// Optional path to the encrypted `MCW1` wallet file backing this daemon (None = ephemeral).
     persistent_path: Option<std::path::PathBuf>,
+    /// Passphrase for `persistent_path`, held (zeroized on drop) alongside the
+    /// spend keys so newly issued subaddresses can be persisted immediately.
+    persistent_passphrase: Option<Vec<u8>>,
     /// Optional RFC 1928 SOCKS5 proxy (e.g. `"127.0.0.1:9050"` for Tor `.onion` privacy transport).
     pub socks5_proxy: Option<String>,
     /// Per-session Tor stream-isolation token (RFC 1929 password), if any.
@@ -533,6 +573,9 @@ impl Drop for ShieldedWallet {
     fn drop(&mut self) {
         zeroize_bytes(&mut self.pq_kp.x25519_sk);
         zeroize_bytes(&mut self.pq_kp.mlkem768_dk);
+        if let Some(pass) = self.persistent_passphrase.as_mut() {
+            zeroize_bytes(pass);
+        }
     }
 }
 
@@ -559,6 +602,7 @@ impl ShieldedWallet {
             pool_addr: pool_addr.into(),
             network: ShieldedNetwork::Mainnet,
             persistent_path: None,
+            persistent_passphrase: None,
             socks5_proxy: None,
             isolation_token: None,
             max_jitter_ms: 0,
@@ -572,6 +616,120 @@ impl ShieldedWallet {
     pub fn with_wallet_file(mut self, path: std::path::PathBuf) -> Self {
         self.persistent_path = Some(path);
         self
+    }
+
+    /// Bind to `path` and retain its passphrase (zeroized on drop) so newly
+    /// issued subaddresses are written back to the encrypted file at once.
+    pub fn with_wallet_file_and_passphrase(
+        mut self,
+        path: std::path::PathBuf,
+        passphrase: &str,
+    ) -> Self {
+        self.persistent_path = Some(path);
+        self.set_persistent_passphrase(passphrase);
+        self
+    }
+
+    pub fn set_persistent_passphrase(&mut self, passphrase: &str) {
+        if let Some(old) = self.persistent_passphrase.as_mut() {
+            zeroize_bytes(old);
+        }
+        self.persistent_passphrase = Some(passphrase.as_bytes().to_vec());
+    }
+
+    /// Build a wallet from a decrypted [`crate::wallet_store::StoredWalletSeed`],
+    /// restoring the full issued-subaddress range and next indices.
+    pub fn from_stored_wallet(
+        stored: &crate::wallet_store::StoredWalletSeed,
+        pool_addr: impl Into<String>,
+    ) -> Result<Self, String> {
+        let mut wallet = Self::from_seed(stored.seed.as_bytes(), pool_addr);
+        wallet.restore_subaddress_persistence(&stored.subaddress_state)?;
+        Ok(wallet)
+    }
+
+    /// Snapshot the issued-subaddress state for encrypted persistence.
+    pub fn subaddress_persistence_state(&self) -> WalletSubaddressState {
+        WalletSubaddressState {
+            next_minor_by_account: self
+                .subaddresses
+                .as_ref()
+                .map(|s| s.next_minor_by_account())
+                .unwrap_or_default(),
+            issued: self
+                .issued_subaddresses
+                .iter()
+                .map(|(idx, _)| (idx.major, idx.minor))
+                .collect(),
+        }
+    }
+
+    /// Restore persisted subaddress state: register the full scan range and
+    /// next indices, and re-derive the issued address list.
+    pub fn restore_subaddress_persistence(
+        &mut self,
+        state: &WalletSubaddressState,
+    ) -> Result<(), String> {
+        if state.next_minor_by_account.is_empty() && state.issued.is_empty() {
+            return Ok(());
+        }
+        let issued: Vec<SubaddressIndex> = state
+            .issued
+            .iter()
+            .map(|&(major, minor)| SubaddressIndex::new(major, minor))
+            .collect();
+        let net = self.network;
+        let mut encoded_issued: Vec<(SubaddressIndex, String)> = Vec::with_capacity(issued.len());
+        {
+            let sub_w = self
+                .subaddresses
+                .as_mut()
+                .ok_or_else(|| "subaddress wallet unavailable".to_string())?;
+            sub_w.restore_persisted_state(&state.next_minor_by_account, &issued)?;
+            for idx in &issued {
+                let addr = sub_w.subaddress(*idx)?;
+                encoded_issued.push((*idx, addr.encode_unified_for_network(net)?));
+            }
+        }
+        for (idx, encoded) in encoded_issued {
+            self.record_issued_subaddress(idx, encoded);
+        }
+        Ok(())
+    }
+
+    /// Write seed, pool and issued-subaddress state to the bound wallet file
+    /// when both a path and passphrase are known; ephemeral wallets no-op.
+    fn persist_to_wallet_file(&self) -> Result<(), String> {
+        let (Some(path), Some(pass_bytes)) = (&self.persistent_path, &self.persistent_passphrase)
+        else {
+            return Ok(());
+        };
+        let pass = std::str::from_utf8(pass_bytes)
+            .map_err(|_| "persistent passphrase is not valid UTF-8".to_string())?;
+        crate::wallet_store::save_encrypted_wallet_with_state(
+            path,
+            self.root_seed.as_bytes(),
+            &self.pool_addr,
+            pass,
+            crate::wallet_store::DEFAULT_KDF_ROUNDS,
+            &self.subaddress_persistence_state(),
+        )
+    }
+
+    /// Explicitly save this wallet (including subaddress state) to `path`.
+    pub fn save_to_wallet_file(
+        &self,
+        path: &std::path::Path,
+        passphrase: &str,
+    ) -> Result<(), String> {
+        crate::wallet_store::save_encrypted_wallet_with_state(
+            path,
+            self.root_seed.as_bytes(),
+            &self.pool_addr,
+            passphrase,
+            crate::wallet_store::DEFAULT_KDF_ROUNDS,
+            &self.subaddress_persistence_state(),
+        )
     }
 
     pub fn with_network(mut self, network: ShieldedNetwork) -> Self {
@@ -611,11 +769,12 @@ impl ShieldedWallet {
                 crate::wallet_store::MIN_BACKUP_PASSPHRASE_LEN
             ));
         }
-        crate::wallet_store::encrypt_wallet_bytes(
+        crate::wallet_store::encrypt_wallet_bytes_with_state(
             self.root_seed.as_bytes(),
             &self.pool_addr,
             passphrase,
             crate::wallet_store::DEFAULT_KDF_ROUNDS,
+            &self.subaddress_persistence_state(),
         )
     }
 
@@ -644,6 +803,12 @@ impl ShieldedWallet {
         // receiving on (or scanning for) the previous wallet's subaddresses.
         self.subaddresses = SubaddressWallet::from_seed(seed).ok();
         self.issued_subaddresses.clear();
+        // The old passphrase sealed the previous seed; forget it so the new
+        // seed is never auto-persisted under stale credentials.
+        if let Some(pass) = self.persistent_passphrase.as_mut() {
+            zeroize_bytes(pass);
+        }
+        self.persistent_passphrase = None;
     }
 
     pub fn with_socks5_proxy(mut self, proxy: impl Into<String>) -> Self {
@@ -687,6 +852,7 @@ impl ShieldedWallet {
         let addr = sub_w.subaddress(index)?;
         let encoded = addr.encode_unified_for_network(net)?;
         self.record_issued_subaddress(index, encoded);
+        self.persist_to_wallet_file()?;
         Ok(addr)
     }
 
@@ -704,6 +870,7 @@ impl ShieldedWallet {
         let (idx, addr) = sub_w.next_receiving_subaddress(account)?;
         let encoded = addr.encode_unified_for_network(net)?;
         self.record_issued_subaddress(idx, encoded);
+        self.persist_to_wallet_file()?;
         Ok((idx, addr))
     }
 
@@ -799,6 +966,8 @@ impl ShieldedWallet {
     ) -> usize {
         let mut known_indices: BTreeSet<usize> =
             self.owned_notes.iter().map(|n| n.pool_index).collect();
+        let mut known_nullifiers: BTreeSet<[u8; 33]> =
+            self.owned_notes.iter().map(|n| n.nullifier).collect();
         let mut newly_found = 0usize;
 
         for (offset, rec) in pool_notes.iter().enumerate() {
@@ -817,6 +986,9 @@ impl ShieldedWallet {
                         &rec.envelope_bytes,
                         spent_nullifiers,
                     ) {
+                        if !known_nullifiers.insert(owned_sub.nullifier) {
+                            continue;
+                        }
                         self.owned_notes.push(OwnedNote {
                             pool_index: owned_sub.pool_index,
                             subaddress: Some(owned_sub.subaddress),
@@ -846,6 +1018,11 @@ impl ShieldedWallet {
                     if expected_c == rec.commitment && dec.amount > 0 {
                         let mut note_sk = self.spend_sk.expose_ref().add(tweak);
                         let nf = compute_triptych_nullifier(note_sk).to_bytes();
+                        if !known_nullifiers.insert(nf) {
+                            zeroize_u64s(&mut note_sk.0);
+                            zeroize_u64s(&mut bl.0);
+                            continue;
+                        }
                         self.owned_notes.push(OwnedNote {
                             pool_index: idx,
                             subaddress: None,
@@ -1112,6 +1289,12 @@ impl ShieldedWallet {
         // with uniform envelope version across both outputs so neither output count nor envelope
         // version leaks which output is payment vs. change.
         let mut out_specs = Vec::with_capacity(2);
+        let uniform_pad = match recipient {
+            ShieldedRecipient::Primary(_) => uniform_hybrid_padded_len(&[memo.len(), 0]),
+            ShieldedRecipient::Subaddress(_) => {
+                uniform_subaddress_padded_len(&[memo.len(), 0])
+            }
+        };
         let build_out = |target: &ShieldedRecipient,
                          val: u64,
                          m: &[u8]|
@@ -1120,12 +1303,12 @@ impl ShieldedWallet {
             let r_v = random_scalar_from_urandom();
             let total_bl = Scalar::from_u64(val).mul(r_a).add(r_v);
             let (note_pk, env) = match target {
-                ShieldedRecipient::Primary(addr) => {
-                    encrypt_hybrid_note_envelope(addr, asset_id, val, total_bl, m)?
-                }
-                ShieldedRecipient::Subaddress(sub) => {
-                    encrypt_subaddress_note_envelope(sub, asset_id, val, total_bl, m)?
-                }
+                ShieldedRecipient::Primary(addr) => encrypt_hybrid_note_envelope_padded(
+                    addr, asset_id, val, total_bl, m, uniform_pad,
+                )?,
+                ShieldedRecipient::Subaddress(sub) => encrypt_subaddress_note_envelope_padded(
+                    sub, asset_id, val, total_bl, m, uniform_pad,
+                )?,
             };
             Ok(BlindedOutputSpecM2 {
                 amount: val,
@@ -1150,7 +1333,7 @@ impl ShieldedWallet {
                 ShieldedRecipient::Subaddress(change_sub)
             }
         };
-        out_specs.push(build_out(&change_target, change, b"change")?);
+        out_specs.push(build_out(&change_target, change, b"")?);
 
         let mut witnesses = [DecoyInputWitnessM2 {
             ring_indices,

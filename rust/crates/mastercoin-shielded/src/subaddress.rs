@@ -526,6 +526,53 @@ pub fn encrypt_subaddress_note_envelope(
     res
 }
 
+/// Padded plaintext length for an Envelope v3 note carrying `memo_len` memo bytes.
+pub fn subaddress_envelope_padded_len(memo_len: usize) -> usize {
+    (78 + memo_len).div_ceil(ENVELOPE_BLOCK_SIZE) * ENVELOPE_BLOCK_SIZE
+}
+
+/// Uniform padded length covering every memo in `memo_lens` — pass the result
+/// as `min_padded_len` for both outputs of a transfer so payment and change
+/// envelopes serialize to identical lengths regardless of memo content.
+pub fn uniform_subaddress_padded_len(memo_lens: &[usize]) -> usize {
+    memo_lens
+        .iter()
+        .map(|&n| subaddress_envelope_padded_len(n))
+        .max()
+        .unwrap_or(ENVELOPE_BLOCK_SIZE)
+}
+
+/// Like [`encrypt_subaddress_note_envelope`] but zero-pads the plaintext to at
+/// least `min_padded_len` bytes (a multiple of [`ENVELOPE_BLOCK_SIZE`]).
+pub fn encrypt_subaddress_note_envelope_padded(
+    recipient: &ShieldedSubaddress,
+    asset_id: u32,
+    amount: u64,
+    total_blinding: Scalar,
+    memo: &[u8],
+    min_padded_len: usize,
+) -> Result<([u8; 33], Vec<u8>), String> {
+    let mut r = random_scalar_from_urandom();
+    if r == Scalar::ZERO {
+        r = Scalar::ONE;
+    }
+    let mut mlkem_msg = [0u8; 32];
+    fill_os_random(&mut mlkem_msg);
+    let res = encrypt_subaddress_note_envelope_deterministic_inner(
+        recipient,
+        asset_id,
+        amount,
+        total_blinding,
+        memo,
+        r,
+        &mlkem_msg,
+        min_padded_len,
+    );
+    zeroize_u64s(&mut r.0);
+    zeroize_bytes(&mut mlkem_msg);
+    res
+}
+
 /// Deterministic variant of [`encrypt_subaddress_note_envelope`] for reproducible cryptographic
 /// test vectors (callers in production MUST use [`encrypt_subaddress_note_envelope`]).
 pub fn encrypt_subaddress_note_envelope_deterministic(
@@ -536,6 +583,29 @@ pub fn encrypt_subaddress_note_envelope_deterministic(
     memo: &[u8],
     ephemeral_r: Scalar,
     mlkem_msg: &[u8; 32],
+) -> Result<([u8; 33], Vec<u8>), String> {
+    encrypt_subaddress_note_envelope_deterministic_inner(
+        recipient,
+        asset_id,
+        amount,
+        total_blinding,
+        memo,
+        ephemeral_r,
+        mlkem_msg,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encrypt_subaddress_note_envelope_deterministic_inner(
+    recipient: &ShieldedSubaddress,
+    asset_id: u32,
+    amount: u64,
+    total_blinding: Scalar,
+    memo: &[u8],
+    ephemeral_r: Scalar,
+    mlkem_msg: &[u8; 32],
+    min_padded_len: usize,
 ) -> Result<([u8; 33], Vec<u8>), String> {
     if memo.len() > MAX_MEMO_BYTES {
         return Err(format!("memo exceeds max length ({MAX_MEMO_BYTES} bytes)"));
@@ -593,8 +663,14 @@ pub fn encrypt_subaddress_note_envelope_deterministic(
     // verify `ephemeral_r * D_i == R` (eliminating the active Janus cross-subaddress linking
     // oracle) while preserving full hybrid classical+PQ secrecy (breaking ML-KEM alone cannot
     // decrypt `pt` to recover `ephemeral_r`, and breaking secp256k1 alone cannot decrypt `pt`).
+    if min_padded_len % ENVELOPE_BLOCK_SIZE != 0
+        || SUBADDR_ENVELOPE_HEADER_BYTES + min_padded_len > MAX_SUBADDR_ENVELOPE_BYTES
+    {
+        return Err("invalid min_padded_len for subaddress envelope".into());
+    }
     let raw_len = 4 + 8 + 32 + 32 + 2 + memo.len();
-    let padded_len = raw_len.div_ceil(ENVELOPE_BLOCK_SIZE) * ENVELOPE_BLOCK_SIZE;
+    let padded_len = (raw_len.div_ceil(ENVELOPE_BLOCK_SIZE) * ENVELOPE_BLOCK_SIZE)
+        .max(min_padded_len);
     let mut pt = vec![0u8; padded_len];
     pt[0..4].copy_from_slice(&asset_id.to_be_bytes());
     pt[4..12].copy_from_slice(&amount.to_be_bytes());
@@ -769,6 +845,57 @@ impl SubaddressViewKey {
 
     pub fn lookup_table_bucket_count(&self) -> usize {
         self.key_id_index.len()
+    }
+
+    /// Contiguous registered prefix per account as `(major, watermark)`.
+    pub fn account_watermarks(&self) -> Vec<(u32, u32)> {
+        self.account_watermarks.iter().map(|(k, v)| (*k, *v)).collect()
+    }
+
+    /// Every registered `(major, minor)` index, sorted.
+    pub fn registered_indices(&self) -> Vec<SubaddressIndex> {
+        let mut out: Vec<SubaddressIndex> =
+            self.key_id_index.values().flat_map(|v| v.iter().copied()).collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Restore a persisted scan range: register the contiguous prefix
+    /// `0..next_minor` for each account plus every sparse issued index, so
+    /// payments to subaddresses past the default lookahead stay visible
+    /// after a restart. Bounded by [`MAX_LOOKAHEAD_ENTRIES`].
+    pub fn restore_registered_range(
+        &mut self,
+        next_minor_by_account: &[(u32, u32)],
+        issued: &[SubaddressIndex],
+    ) -> Result<(), String> {
+        let mut wanted: u64 = 0;
+        for &(_, next) in next_minor_by_account {
+            wanted = wanted.saturating_add(next as u64);
+        }
+        for idx in issued {
+            let covered = next_minor_by_account
+                .iter()
+                .any(|&(major, next)| major == idx.major && idx.minor < next);
+            if !covered {
+                wanted = wanted.saturating_add(1);
+            }
+        }
+        if wanted > MAX_LOOKAHEAD_ENTRIES as u64 {
+            return Err(format!(
+                "persisted subaddress range {wanted} exceeds MAX_LOOKAHEAD_ENTRIES ({MAX_LOOKAHEAD_ENTRIES})"
+            ));
+        }
+        for &(major, next_minor) in next_minor_by_account {
+            for minor in 0..next_minor {
+                self.register_index(SubaddressIndex::new(major, minor))?;
+            }
+        }
+        for &idx in issued {
+            self.register_index(idx)?;
+        }
+        Ok(())
     }
 
     /// Derive `(m_i, D_i, C_i)` for `index` without generating ML-KEM-768 keys (fast path for
@@ -1175,9 +1302,51 @@ impl SubaddressWallet {
     }
 
     /// Derive the PQ-safe subaddress at `(major, minor)` and ensure it is registered for scanning.
+    /// Advances the account's next-issue counter past `index` so an explicitly
+    /// derived subaddress is never handed out again by
+    /// [`Self::next_receiving_subaddress`].
     pub fn subaddress(&mut self, index: SubaddressIndex) -> Result<ShieldedSubaddress, String> {
         self.view.register_index(index)?;
+        if index.minor > 0 {
+            let after = index
+                .minor
+                .checked_add(1)
+                .ok_or_else(|| format!("subaddress index overflow on account {}", index.major))?;
+            let entry = self.next_minor_by_account.entry(index.major).or_insert(1);
+            *entry = (*entry).max(after);
+        }
         self.view.derive_subaddress(index)
+    }
+
+    /// Next minor to issue per account as `(major, next_minor)` entries.
+    pub fn next_minor_by_account(&self) -> Vec<(u32, u32)> {
+        self.next_minor_by_account.iter().map(|(k, v)| (*k, *v)).collect()
+    }
+
+    /// Restore persisted next-issue counters and the full registered scan
+    /// range (contiguous prefixes plus sparse issued indices).
+    pub fn restore_persisted_state(
+        &mut self,
+        next_minor_by_account: &[(u32, u32)],
+        issued: &[SubaddressIndex],
+    ) -> Result<(), String> {
+        self.view.restore_registered_range(next_minor_by_account, issued)?;
+        for &(major, next) in next_minor_by_account {
+            if next == 0 {
+                return Err("persisted next minor must be >= 1".to_string());
+            }
+            let entry = self.next_minor_by_account.entry(major).or_insert(1);
+            *entry = (*entry).max(next);
+        }
+        for idx in issued {
+            if idx.minor > 0 {
+                if let Some(after) = idx.minor.checked_add(1) {
+                    let entry = self.next_minor_by_account.entry(idx.major).or_insert(1);
+                    *entry = (*entry).max(after);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Issue the next fresh external receiving subaddress for `account` (`minor = 1, 2, 3, ...`),
@@ -1210,12 +1379,19 @@ impl SubaddressWallet {
     }
 
     /// Export a read-only [`SubaddressViewKey`] (auditor / watch-only; never exposes `spend_sk`).
+    /// Preserves the full registered scan range, including subaddresses past
+    /// the default lookahead.
     pub fn export_view_key(&self) -> Result<SubaddressViewKey, String> {
-        SubaddressViewKey::from_secret_parts(
+        let mut vk = SubaddressViewKey::from_secret_parts(
             self.view.spend_pk,
             self.view.view_sk.clone(),
             self.view.view_prf_key.clone(),
-        )
+        )?;
+        vk.restore_registered_range(
+            &self.view.account_watermarks(),
+            &self.view.registered_indices(),
+        )?;
+        Ok(vk)
     }
 
     pub fn registered_subaddress_count(&self) -> usize {

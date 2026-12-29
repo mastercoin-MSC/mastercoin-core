@@ -1,7 +1,10 @@
 //! Encrypted on-disk shielded wallet persistence & deterministic recovery (`wallet_store.rs`).
 //!
 //! File format (`MCW1`):
-//!   `magic ("MCW1", 4 B) || version (1 B = 1) || kdf_rounds (u32 BE, 4 B) || salt (16 B) || mac (32 B) || ciphertext`
+//!   `magic ("MCW1", 4 B) || version (1 B) || kdf_rounds (u32 BE, 4 B) || salt (16 B) || mac (32 B) || ciphertext`
+//!   Version 2 plaintext additionally carries the issued subaddress range and
+//!   per-account next minor index so subaddresses past the default lookahead
+//!   survive a restart; version 1 files remain decryptable (empty state).
 //!
 //! - Key derivation: iterated domain-separated SHA3-256 (`kdf_rounds`, default 100,000)
 //!   deriving independent 32-byte encryption and MAC keys.
@@ -20,7 +23,11 @@ use crate::secp256k1::fill_os_random;
 use crate::zeroize::{ct_eq_bytes, zeroize_bytes, SecretBytes};
 
 pub const WALLET_FILE_MAGIC: [u8; 4] = *b"MCW1";
-pub const WALLET_FILE_VERSION: u8 = 1;
+pub const WALLET_FILE_VERSION: u8 = 2;
+pub const WALLET_FILE_VERSION_V1: u8 = 1;
+/// Upper bounds on persisted subaddress metadata (DoS guards on untrusted files).
+pub const MAX_PERSISTED_SUBADDRESS_ACCOUNTS: usize = 1_024;
+pub const MAX_PERSISTED_ISSUED_SUBADDRESSES: usize = 4_096;
 pub const DEFAULT_KDF_ROUNDS: u32 = 100_000;
 /// Upper bound on KDF iterations accepted when decrypting untrusted `.mcw` files (CPU DoS guard).
 pub const MAX_KDF_ROUNDS: u32 = 5_000_000;
@@ -35,10 +42,57 @@ const RECOVERY_CODE_VERSION: u8 = 1;
 const RECOVERY_CODE_DOMAIN: &[u8] = b"Mastercoin:ShieldedSeed:v1:";
 const SEED_FP_DOMAIN: &[u8] = b"Mastercoin:ShieldedSeedFP:v1:";
 
+/// Issued-subaddress state persisted inside version-2 wallet files so a
+/// restart restores the full scanned range and never reissues an index.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WalletSubaddressState {
+    /// `(major account, next minor to issue)` entries.
+    pub next_minor_by_account: Vec<(u32, u32)>,
+    /// Explicitly issued `(major, minor)` subaddresses (including sparse
+    /// indices outside the contiguous `0..next_minor` range).
+    pub issued: Vec<(u32, u32)>,
+}
+
+fn normalize_subaddress_state(
+    state: &WalletSubaddressState,
+) -> Result<WalletSubaddressState, String> {
+    if state.next_minor_by_account.len() > MAX_PERSISTED_SUBADDRESS_ACCOUNTS {
+        return Err("too many persisted subaddress accounts".to_string());
+    }
+    if state.issued.len() > MAX_PERSISTED_ISSUED_SUBADDRESSES {
+        return Err("too many persisted issued subaddresses".to_string());
+    }
+    let mut next = state.next_minor_by_account.clone();
+    for &(_, minor) in &next {
+        if minor == 0 {
+            return Err("persisted next minor must be >= 1".to_string());
+        }
+    }
+    next.sort_unstable();
+    let mut merged_next: Vec<(u32, u32)> = Vec::with_capacity(next.len());
+    for (major, minor) in next {
+        if let Some(last) = merged_next.last_mut() {
+            if last.0 == major {
+                last.1 = last.1.max(minor);
+                continue;
+            }
+        }
+        merged_next.push((major, minor));
+    }
+    let mut issued = state.issued.clone();
+    issued.sort_unstable();
+    issued.dedup();
+    Ok(WalletSubaddressState {
+        next_minor_by_account: merged_next,
+        issued,
+    })
+}
+
 /// Decrypted wallet seed + configuration loaded from an encrypted wallet file.
 pub struct StoredWalletSeed {
     pub seed: SecretBytes<32>,
     pub pool_addr: String,
+    pub subaddress_state: WalletSubaddressState,
 }
 
 impl std::fmt::Debug for StoredWalletSeed {
@@ -120,6 +174,26 @@ pub fn encrypt_wallet_bytes(
     encrypt_wallet_bytes_with_salt(seed, pool_addr, passphrase, kdf_rounds, salt)
 }
 
+/// Encrypt `(seed, pool_addr, subaddress_state)` — use this so issued
+/// subaddresses past the default lookahead survive a restart.
+pub fn encrypt_wallet_bytes_with_state(
+    seed: &[u8; 32],
+    pool_addr: &str,
+    passphrase: &str,
+    kdf_rounds: u32,
+    subaddress_state: &WalletSubaddressState,
+) -> Result<Vec<u8>, String> {
+    let salt = read_os_random_16();
+    encrypt_wallet_bytes_with_salt_and_state(
+        seed,
+        pool_addr,
+        passphrase,
+        kdf_rounds,
+        salt,
+        subaddress_state,
+    )
+}
+
 /// Encrypt `(seed, pool_addr)` with caller-supplied 16-byte CSPRNG `salt` (for browser WASM `crypto.getRandomValues`).
 pub fn encrypt_wallet_bytes_with_salt(
     seed: &[u8; 32],
@@ -128,8 +202,29 @@ pub fn encrypt_wallet_bytes_with_salt(
     kdf_rounds: u32,
     salt: [u8; 16],
 ) -> Result<Vec<u8>, String> {
-    if passphrase.is_empty() {
-        return Err("passphrase must be non-empty".to_string());
+    encrypt_wallet_bytes_with_salt_and_state(
+        seed,
+        pool_addr,
+        passphrase,
+        kdf_rounds,
+        salt,
+        &WalletSubaddressState::default(),
+    )
+}
+
+/// Core encryption with caller-supplied salt and persisted subaddress state.
+pub fn encrypt_wallet_bytes_with_salt_and_state(
+    seed: &[u8; 32],
+    pool_addr: &str,
+    passphrase: &str,
+    kdf_rounds: u32,
+    salt: [u8; 16],
+    subaddress_state: &WalletSubaddressState,
+) -> Result<Vec<u8>, String> {
+    if passphrase.len() < MIN_BACKUP_PASSPHRASE_LEN {
+        return Err(format!(
+            "passphrase must be at least {MIN_BACKUP_PASSPHRASE_LEN} characters"
+        ));
     }
     if kdf_rounds == 0 || kdf_rounds > MAX_KDF_ROUNDS {
         return Err(format!(
@@ -140,13 +235,30 @@ pub fn encrypt_wallet_bytes_with_salt(
     if addr_bytes.len() > 4096 {
         return Err("pool_addr too long".to_string());
     }
+    let state = normalize_subaddress_state(subaddress_state)?;
 
     let (mut enc_key, mut mac_key) = derive_keys(passphrase.as_bytes(), &salt, kdf_rounds);
 
-    let mut pt = Vec::with_capacity(32 + 2 + addr_bytes.len());
+    // v2 plaintext: seed(32) || pool_len(u16) || pool ||
+    //   next_count(u16) || (major u32, next_minor u32)*count ||
+    //   issued_count(u16) || (major u32, minor u32)*count
+    let mut pt = Vec::with_capacity(
+        32 + 2 + addr_bytes.len() + 2 + state.next_minor_by_account.len() * 8 + 2
+            + state.issued.len() * 8,
+    );
     pt.extend_from_slice(seed);
     pt.extend_from_slice(&(addr_bytes.len() as u16).to_be_bytes());
     pt.extend_from_slice(addr_bytes);
+    pt.extend_from_slice(&(state.next_minor_by_account.len() as u16).to_be_bytes());
+    for (major, next_minor) in &state.next_minor_by_account {
+        pt.extend_from_slice(&major.to_be_bytes());
+        pt.extend_from_slice(&next_minor.to_be_bytes());
+    }
+    pt.extend_from_slice(&(state.issued.len() as u16).to_be_bytes());
+    for (major, minor) in &state.issued {
+        pt.extend_from_slice(&major.to_be_bytes());
+        pt.extend_from_slice(&minor.to_be_bytes());
+    }
 
     let mut ks_in = [0u8; 32 + 16];
     ks_in[0..32].copy_from_slice(&enc_key);
@@ -189,7 +301,7 @@ pub fn decrypt_wallet_bytes(data: &[u8], passphrase: &str) -> Result<StoredWalle
         return Err("invalid wallet file magic (expected MCW1)".to_string());
     }
     let version = data[4];
-    if version != WALLET_FILE_VERSION {
+    if version != WALLET_FILE_VERSION && version != WALLET_FILE_VERSION_V1 {
         return Err(format!("unsupported wallet file version {version}"));
     }
     let rounds = u32::from_be_bytes(data[5..9].try_into().unwrap());
@@ -231,12 +343,13 @@ pub fn decrypt_wallet_bytes(data: &[u8], passphrase: &str) -> Result<StoredWalle
     let mut seed_arr = [0u8; 32];
     seed_arr.copy_from_slice(&pt[0..32]);
     let addr_len = u16::from_be_bytes(pt[32..34].try_into().unwrap()) as usize;
-    if 34 + addr_len != pt.len() {
+    let pool_end = 34 + addr_len;
+    if pool_end > pt.len() || (version == WALLET_FILE_VERSION_V1 && pool_end != pt.len()) {
         zeroize_bytes(&mut seed_arr);
         zeroize_bytes(&mut pt);
         return Err("corrupted wallet pool_addr length".to_string());
     }
-    let pool_addr = match String::from_utf8(pt[34..34 + addr_len].to_vec()) {
+    let pool_addr = match String::from_utf8(pt[34..pool_end].to_vec()) {
         Ok(s) => s,
         Err(_) => {
             zeroize_bytes(&mut seed_arr);
@@ -244,6 +357,81 @@ pub fn decrypt_wallet_bytes(data: &[u8], passphrase: &str) -> Result<StoredWalle
             return Err("invalid utf8 pool_addr".to_string());
         }
     };
+    // Version 2: strict exact-length subaddress-state trailer.
+    let mut subaddress_state = WalletSubaddressState::default();
+    if version == WALLET_FILE_VERSION {
+        let parse_res = (|| -> Result<WalletSubaddressState, String> {
+            let mut off = pool_end;
+            let take = |pt: &[u8], off: &mut usize, n: usize| -> Result<Vec<u8>, String> {
+                let end = off
+                    .checked_add(n)
+                    .ok_or_else(|| "corrupted wallet subaddress state".to_string())?;
+                if end > pt.len() {
+                    return Err("corrupted wallet subaddress state".to_string());
+                }
+                let out = pt[*off..end].to_vec();
+                *off = end;
+                Ok(out)
+            };
+            let read_u16 = |pt: &[u8], off: &mut usize| -> Result<u16, String> {
+                let b = take(pt, off, 2)?;
+                Ok(u16::from_be_bytes(b.try_into().unwrap()))
+            };
+            let read_u32 = |pt: &[u8], off: &mut usize| -> Result<u32, String> {
+                let b = take(pt, off, 4)?;
+                Ok(u32::from_be_bytes(b.try_into().unwrap()))
+            };
+            let next_count = read_u16(&pt, &mut off)? as usize;
+            if next_count > MAX_PERSISTED_SUBADDRESS_ACCOUNTS {
+                return Err("corrupted wallet subaddress state".to_string());
+            }
+            let mut next = Vec::with_capacity(next_count);
+            for _ in 0..next_count {
+                let major = read_u32(&pt, &mut off)?;
+                let minor = read_u32(&pt, &mut off)?;
+                if minor == 0 {
+                    return Err("corrupted wallet subaddress state".to_string());
+                }
+                next.push((major, minor));
+            }
+            let issued_count = read_u16(&pt, &mut off)? as usize;
+            if issued_count > MAX_PERSISTED_ISSUED_SUBADDRESSES {
+                return Err("corrupted wallet subaddress state".to_string());
+            }
+            let mut issued = Vec::with_capacity(issued_count);
+            for _ in 0..issued_count {
+                let major = read_u32(&pt, &mut off)?;
+                let minor = read_u32(&pt, &mut off)?;
+                issued.push((major, minor));
+            }
+            if off != pt.len() {
+                return Err("corrupted wallet subaddress state".to_string());
+            }
+            // Reject duplicate majors / duplicate issued indices outright.
+            let mut sorted_next = next.clone();
+            sorted_next.sort_unstable();
+            if sorted_next.windows(2).any(|w| w[0].0 == w[1].0) {
+                return Err("corrupted wallet subaddress state".to_string());
+            }
+            let mut sorted_issued = issued.clone();
+            sorted_issued.sort_unstable();
+            if sorted_issued.windows(2).any(|w| w[0] == w[1]) {
+                return Err("corrupted wallet subaddress state".to_string());
+            }
+            Ok(WalletSubaddressState {
+                next_minor_by_account: next,
+                issued,
+            })
+        })();
+        match parse_res {
+            Ok(s) => subaddress_state = s,
+            Err(e) => {
+                zeroize_bytes(&mut seed_arr);
+                zeroize_bytes(&mut pt);
+                return Err(e);
+            }
+        }
+    }
     zeroize_bytes(&mut pt);
     let secret_seed = SecretBytes::new(seed_arr);
     zeroize_bytes(&mut seed_arr);
@@ -251,6 +439,7 @@ pub fn decrypt_wallet_bytes(data: &[u8], passphrase: &str) -> Result<StoredWalle
     Ok(StoredWalletSeed {
         seed: secret_seed,
         pool_addr,
+        subaddress_state,
     })
 }
 
@@ -281,7 +470,27 @@ pub fn save_encrypted_wallet(
     passphrase: &str,
     kdf_rounds: u32,
 ) -> Result<(), String> {
-    let file_bytes = encrypt_wallet_bytes(seed, pool_addr, passphrase, kdf_rounds)?;
+    save_encrypted_wallet_with_state(
+        path,
+        seed,
+        pool_addr,
+        passphrase,
+        kdf_rounds,
+        &WalletSubaddressState::default(),
+    )
+}
+
+/// Like [`save_encrypted_wallet`] but persists issued-subaddress state.
+pub fn save_encrypted_wallet_with_state(
+    path: &Path,
+    seed: &[u8; 32],
+    pool_addr: &str,
+    passphrase: &str,
+    kdf_rounds: u32,
+    subaddress_state: &WalletSubaddressState,
+) -> Result<(), String> {
+    let file_bytes =
+        encrypt_wallet_bytes_with_state(seed, pool_addr, passphrase, kdf_rounds, subaddress_state)?;
 
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -625,6 +834,61 @@ mod tests {
         assert!(decode_base64("abc", 1024).is_err());
         assert!(decode_base64("!!!!", 1024).is_err());
         assert!(decode_base64("QUFB", 2).is_err());
+    }
+
+    #[test]
+    fn mcw_v2_roundtrips_subaddress_state_and_rejects_short_passphrase() {
+        let seed = [0x42u8; 32];
+        assert!(encrypt_wallet_bytes(&seed, "127.0.0.1:18700", "short", 100).is_err());
+        assert!(encrypt_wallet_bytes(&seed, "127.0.0.1:18700", "", 100).is_err());
+        let state = WalletSubaddressState {
+            next_minor_by_account: vec![(0, 61), (2, 3)],
+            issued: vec![(0, 60), (0, 1), (2, 2), (0, 60)],
+        };
+        let raw = encrypt_wallet_bytes_with_state(
+            &seed,
+            "127.0.0.1:18700",
+            "correct-horse-battery",
+            100,
+            &state,
+        )
+        .unwrap();
+        assert_eq!(raw[4], WALLET_FILE_VERSION);
+        let loaded = decrypt_wallet_bytes(&raw, "correct-horse-battery").unwrap();
+        assert_eq!(loaded.subaddress_state.next_minor_by_account, vec![(0, 61), (2, 3)]);
+        assert_eq!(loaded.subaddress_state.issued, vec![(0, 1), (0, 60), (2, 2)]);
+    }
+
+    #[test]
+    fn mcw_v1_files_still_decrypt_with_empty_subaddress_state() {
+        // Hand-build a legacy v1 file exactly as the pre-v2 encoder did.
+        let seed = [0x7u8; 32];
+        let pool = "127.0.0.1:18700";
+        let salt = [3u8; 16];
+        let (mut enc_key, mut mac_key) = derive_keys(b"legacy-v1-pass", &salt, 100);
+        let mut pt = Vec::new();
+        pt.extend_from_slice(&seed);
+        pt.extend_from_slice(&(pool.len() as u16).to_be_bytes());
+        pt.extend_from_slice(pool.as_bytes());
+        let mut ks_in = [0u8; 48];
+        ks_in[0..32].copy_from_slice(&enc_key);
+        ks_in[32..48].copy_from_slice(&salt);
+        let ks = shake256(&ks_in, pt.len());
+        let ct: Vec<u8> = pt.iter().zip(&ks).map(|(a, b)| a ^ b).collect();
+        let mac = compute_wallet_mac(&mac_key, WALLET_FILE_VERSION_V1, 100, &salt, &ct);
+        zeroize_bytes(&mut enc_key);
+        zeroize_bytes(&mut mac_key);
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&WALLET_FILE_MAGIC);
+        raw.push(WALLET_FILE_VERSION_V1);
+        raw.extend_from_slice(&100u32.to_be_bytes());
+        raw.extend_from_slice(&salt);
+        raw.extend_from_slice(&mac);
+        raw.extend_from_slice(&ct);
+        let loaded = decrypt_wallet_bytes(&raw, "legacy-v1-pass").unwrap();
+        assert_eq!(loaded.seed.as_bytes(), &seed);
+        assert_eq!(loaded.pool_addr, pool);
+        assert_eq!(loaded.subaddress_state, WalletSubaddressState::default());
     }
 
     #[test]
