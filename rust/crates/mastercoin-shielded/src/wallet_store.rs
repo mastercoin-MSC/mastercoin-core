@@ -272,6 +272,11 @@ fn encrypt_wallet_bytes_with_salt_and_state_inner(
     subaddress_state: &WalletSubaddressState,
     enforce_min_passphrase: bool,
 ) -> Result<Vec<u8>, String> {
+    // Unconditional: no valid legacy file was ever encrypted under "", so
+    // the incumbent-passphrase path must not accept it either.
+    if passphrase.is_empty() {
+        return Err("passphrase must be non-empty".to_string());
+    }
     if enforce_min_passphrase && passphrase.len() < MIN_BACKUP_PASSPHRASE_LEN {
         return Err(format!(
             "passphrase must be at least {MIN_BACKUP_PASSPHRASE_LEN} characters"
@@ -849,6 +854,22 @@ pub fn decode_base64(input: &str, max_decoded_bytes: usize) -> Result<Vec<u8>, S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incumbent_save_rejects_empty_passphrase_but_keeps_legacy_short() {
+        let seed = [0x43u8; 32];
+        let state = WalletSubaddressState::default();
+        assert!(
+            encrypt_wallet_bytes_with_state_incumbent(&seed, "127.0.0.1:18700", "", 100, &state)
+                .is_err(),
+            "incumbent path must reject empty passphrase"
+        );
+        assert!(
+            encrypt_wallet_bytes_with_state_incumbent(&seed, "127.0.0.1:18700", "short", 100, &state)
+                .is_ok(),
+            "legacy short incumbent passphrase must keep re-saving"
+        );
+    }
 
     #[test]
     fn mcw1_bytes_roundtrip_and_rejects_wrong_passphrase_tamper_and_dos_rounds() {

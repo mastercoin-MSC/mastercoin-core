@@ -181,7 +181,12 @@ pub const MAX_LOOKAHEAD_ENTRIES: usize = 100_000;
 /// restore. Explicitly issued (possibly sparse) indices are registered first and
 /// are not charged against this budget, so a sparse or hostile `next_minor`
 /// counter can neither brick startup nor force O(minor) curve derivations.
-pub const MAX_RESTORE_PREFIX_ENTRIES: usize = 4_096;
+/// Sized at twice the persisted issued-index cap (4,096) so wallet files
+/// written before issuance failed closed at that cap — whose persisted
+/// list may hold only the most recent sequential indices — still recover
+/// their full sequential prefix with no blind gap, while total startup
+/// derivations stay bounded in the low five figures.
+pub const MAX_RESTORE_PREFIX_ENTRIES: usize = 8_192;
 
 /// Monero-style `(major, minor)` subaddress coordinate (`major` = account, `minor` = address).
 /// `(0, 0)` is the default primary/change subaddress; `(account, 1..)` are external receiving
@@ -887,18 +892,57 @@ impl SubaddressViewKey {
             }
             self.register_index(idx)?;
         }
-        let mut prefix_budget = MAX_RESTORE_PREFIX_ENTRIES;
+        // Prefix backfill, shared fairly across accounts: each round
+        // advances every account by one unregistered minor, so one
+        // high-counter account cannot starve the others. Minors that are
+        // already registered (default lookahead or the `issued` loop
+        // above, e.g. sequential indices on accounts past the default
+        // major lookahead whose watermark is still 0) are skipped
+        // without spending budget or re-deriving curve keys.
+        let mut registered: std::collections::HashSet<SubaddressIndex> =
+            self.registered_indices().into_iter().collect();
+        let mut next_by_major: std::collections::BTreeMap<u32, u32> =
+            std::collections::BTreeMap::new();
         for &(major, next_minor) in next_minor_by_account {
-            if prefix_budget == 0 {
-                break;
-            }
-            let start = self.account_watermarks.get(&major).copied().unwrap_or(0);
-            for minor in start..next_minor {
+            let entry = next_by_major.entry(major).or_insert(0);
+            *entry = (*entry).max(next_minor);
+        }
+        // (major, cursor minor, next_minor) per account.
+        let mut cursors: Vec<(u32, u32, u32)> = next_by_major
+            .into_iter()
+            .map(|(major, next)| {
+                (
+                    major,
+                    self.account_watermarks.get(&major).copied().unwrap_or(0),
+                    next,
+                )
+            })
+            .collect();
+        let mut prefix_budget = MAX_RESTORE_PREFIX_ENTRIES;
+        loop {
+            let mut progressed = false;
+            for (major, minor, next) in cursors.iter_mut() {
+                while *minor < *next
+                    && registered.contains(&SubaddressIndex::new(*major, *minor))
+                {
+                    *minor += 1;
+                    progressed = true;
+                }
+                if *minor >= *next {
+                    continue;
+                }
                 if prefix_budget == 0 || self.registered_count >= MAX_LOOKAHEAD_ENTRIES {
                     return Ok(());
                 }
                 prefix_budget -= 1;
-                self.register_index(SubaddressIndex::new(major, minor))?;
+                let idx = SubaddressIndex::new(*major, *minor);
+                self.register_index(idx)?;
+                registered.insert(idx);
+                *minor += 1;
+                progressed = true;
+            }
+            if !progressed {
+                break;
             }
         }
         Ok(())
@@ -1332,7 +1376,10 @@ impl SubaddressWallet {
         }
         // Resolve the counter advance before mutating anything, so an
         // overflowing sequential index fails without side effects.
-        let advance_to = if index.minor > 0
+        // Re-deriving an already-issued index never advances the counter
+        // (in particular `(major, u32::MAX)` already issued at a counter
+        // of `u32::MAX` is idempotent, not an overflow).
+        let advance_to = if !self.issued_indices.contains(&index) && index.minor > 0
             && index.minor
                 == self
                     .next_minor_by_account
@@ -1362,6 +1409,11 @@ impl SubaddressWallet {
         index: SubaddressIndex,
     ) -> Result<ShieldedSubaddress, String> {
         self.view.derive_subaddress(index)
+    }
+
+    /// Whether `index` has already been explicitly issued.
+    pub fn is_issued_index(&self, index: SubaddressIndex) -> bool {
+        self.issued_indices.contains(&index)
     }
 
     /// Every explicitly issued `(major, minor)` index, sorted.
