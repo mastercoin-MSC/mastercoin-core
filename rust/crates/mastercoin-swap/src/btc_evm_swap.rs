@@ -53,9 +53,9 @@ use mastercoin_wire::hex;
 use mastercoin_wire::tx::Transaction;
 
 use crate::adapter::evm::{
-    canonical_evm_asset, chain_by_id, commitment_from_secp_point, EvmAdapter, EvmChain,
-    EvmLockHandle, EvmLockParams, MAINNET_CLAIM_WINDOW_SECS, MAX_EVM_SEQUENCER_STALL_SECS,
-    TESTNET_CLAIM_WINDOW_SECS, T0_OFFSET_SECS,
+    canonical_evm_asset, chain_by_id, commitment_from_secp_point, require_local_now_unix,
+    EvmAdapter, EvmChain, EvmLockHandle, EvmLockParams, MAINNET_CLAIM_WINDOW_SECS,
+    MAX_EVM_SEQUENCER_STALL_SECS, TESTNET_CLAIM_WINDOW_SECS, T0_OFFSET_SECS,
 };
 use crate::adapter::evm_rpc::{compute_evm_swap_id, EvmSwapTuple};
 use crate::adapter::{CounterpartyJournalEnvelope, CounterpartySettlementAdapter};
@@ -726,6 +726,9 @@ pub fn check_btc_evm_preflight_leg_binding(
 
 /// Run the mandatory `mastercoin-preflight` (#891) fail-closed safety gate for a live
 /// `BTC Taproot <-> EVM (Arbitrum/Base/Ethereum USDT/USDC/ETH)` swap before funding BTC.
+/// `local_now_unix` is mandatory (`None` is refused before any RPC) so the
+/// sequencer-freshness and remaining-window checks use local time, never
+/// the RPC-supplied finalized timestamp.
 #[allow(clippy::too_many_arguments)]
 pub fn run_btc_evm_mandatory_preflight(
     evm_adapter: &EvmAdapter,
@@ -736,6 +739,7 @@ pub fn run_btc_evm_mandatory_preflight(
     btc_amount_sats: u64,
     local_now_unix: Option<u64>,
 ) -> Result<SafetyReceipt, SwapError> {
+    let now_unix = require_local_now_unix(local_now_unix)?;
     let obs = fetch_live_evm_escrow_state_for_swap(
         &evm_adapter.rpc_url,
         evm_adapter.socks5_proxy.as_deref(),
@@ -746,7 +750,6 @@ pub fn run_btc_evm_mandatory_preflight(
         &bundle.evm_params.recipient,
         &evm_handle.swap_id,
     )?;
-    let now_unix = local_now_unix.unwrap_or(obs.finalized_block_timestamp);
     let wire_net = match bundle.taproot_descriptor.network {
         TaprootNetwork::Mainnet => WireNetwork::Mainnet,
         TaprootNetwork::Testnet | TaprootNetwork::Signet => WireNetwork::Testnet,
@@ -810,7 +813,8 @@ pub fn evm_depositor_mark_ready(
 /// `mastercoin-preflight` (#891) fail-closed safety gate (pinned immutable bytecode,
 /// non-proxy scan, canonical asset + decimals, blacklist/pause, balanceOf, L2 sequencer
 /// freshness, and `>= 26h` post-BTC-CSV margin) BEFORE funding Bitcoin into the 2-of-2
-/// MuSig2 Taproot lock.
+/// MuSig2 Taproot lock. `local_now_unix` is mandatory (`None` is refused
+/// before any RPC or BTC funding).
 #[allow(clippy::too_many_arguments)]
 pub fn btc_locker_verify_evm_and_fund_btc_at_time(
     evm_adapter: &EvmAdapter,
@@ -822,6 +826,7 @@ pub fn btc_locker_verify_evm_and_fund_btc_at_time(
     btc_amount_sats: u64,
     local_now_unix: Option<u64>,
 ) -> Result<BtcFundingInfo, SwapError> {
+    let local_now_unix = Some(require_local_now_unix(local_now_unix)?);
     let _verified = evm_adapter.verify_lock_finalized_same_curve_at_time(
         &bundle.evm_params,
         evm_handle,
@@ -842,7 +847,11 @@ pub fn btc_locker_verify_evm_and_fund_btc_at_time(
     fund_taproot_lock(btc_rpc, &bundle.taproot_descriptor, btc_amount_sats)
 }
 
-/// Step 2 (BTC Locker / Bob): convenience wrapper for [`btc_locker_verify_evm_and_fund_btc_at_time`].
+/// Step 2 (BTC Locker / Bob): clockless wrapper kept for API compatibility.
+/// The local clock is mandatory on the funding path, so this always fails
+/// closed; callers must use [`btc_locker_verify_evm_and_fund_btc_at_time`]
+/// with `Some(local_now_unix)`.
+#[deprecated(note = "local clock is mandatory: use btc_locker_verify_evm_and_fund_btc_at_time with Some(local_now_unix)")]
 #[allow(clippy::too_many_arguments)]
 pub fn btc_locker_verify_evm_and_fund_btc(
     evm_adapter: &EvmAdapter,

@@ -28,7 +28,7 @@ use mastercoin_swap::adapter::evm_rpc::{
 };
 use mastercoin_swap::btc_evm_swap::{
     btc_evm_timelocks_for, btc_locker_extract_and_claim_evm, btc_locker_refund_btc,
-    btc_locker_verify_and_presign_claim, btc_locker_verify_evm_and_fund_btc,
+    btc_locker_verify_and_presign_claim, btc_locker_verify_evm_and_fund_btc_at_time,
     derive_btc_evm_lock_bundle, ensure_safe_btc_claim_window, evm_depositor_lock_asset,
     evm_depositor_mark_ready, evm_depositor_partial_sign_claim, evm_depositor_refund_asset,
     evm_depositor_verify_and_claim_btc, musig2_generate_nonce, validate_btc_evm_timelocks,
@@ -586,7 +586,7 @@ fn test_direct_btc_taproot_to_arbitrum_one_usdt_atomic_swap_e2e() {
 
     // CRITICAL security invariant: while Arbitrum escrow is still Stage.Pending and timestamp < t0,
     // Alice could early-abort `refund()` on Arbitrum while sweeping Bob's BTC. Bob MUST fail closed!
-    let pending_err = btc_locker_verify_evm_and_fund_btc(
+    let pending_err = btc_locker_verify_evm_and_fund_btc_at_time(
         &bob_arb,
         &btc_rpc,
         &bundle,
@@ -594,6 +594,7 @@ fn test_direct_btc_taproot_to_arbitrum_one_usdt_atomic_swap_e2e() {
         t_pt,
         r_pt,
         btc_amount_sats,
+        Some(now_unix),
     )
     .expect_err("Bob MUST refuse to lock BTC while EVM escrow is Pending before t0");
     assert!(
@@ -614,7 +615,7 @@ fn test_direct_btc_taproot_to_arbitrum_one_usdt_atomic_swap_e2e() {
     assert_eq!(arb_state.lock().unwrap().stage, 2);
 
     // Step 2: Bob verifies Alice's irrevocable Arbitrum USDT lock at `safe` finality tag and locks BTC Taproot
-    let btc_fund = btc_locker_verify_evm_and_fund_btc(
+    let btc_fund = btc_locker_verify_evm_and_fund_btc_at_time(
         &bob_arb,
         &btc_rpc,
         &bundle,
@@ -622,6 +623,7 @@ fn test_direct_btc_taproot_to_arbitrum_one_usdt_atomic_swap_e2e() {
         t_pt,
         r_pt,
         btc_amount_sats,
+        Some(now_unix),
     )
     .expect("Bob verifies Arbitrum USDT lock & funds BTC");
 
@@ -969,7 +971,7 @@ fn test_btc_arbitrum_usdt_adversarial_guards_and_abort_refunds() {
     // Advance finalized Arbitrum block timestamp to t0 so Stage.Pending is now irrevocable
     // (early-abort refund window closed on-chain) and Bob may safely lock BTC.
     arb_state.lock().unwrap().block_timestamp = t0;
-    let btc_fund = btc_locker_verify_evm_and_fund_btc(
+    let btc_fund = btc_locker_verify_evm_and_fund_btc_at_time(
         &alice_arb,
         &btc_rpc,
         &bundle,
@@ -977,6 +979,7 @@ fn test_btc_arbitrum_usdt_adversarial_guards_and_abort_refunds() {
         t_pt,
         r_pt,
         100_000,
+        Some(t0),
     )
     .unwrap();
 
@@ -1142,7 +1145,7 @@ fn test_btc_arbitrum_usdt_bytecode_pin_and_receipt_nonce_recovery() {
     let bob_wrong_pin = EvmAdapter::new(42161, format!("http://{}", arb_mock.addr), escrow)
         .unwrap()
         .with_expected_escrow_code_hash(wrong_pin);
-    let pin_err = btc_locker_verify_evm_and_fund_btc(
+    let pin_err = btc_locker_verify_evm_and_fund_btc_at_time(
         &bob_wrong_pin,
         &btc_rpc,
         &bundle,
@@ -1150,6 +1153,7 @@ fn test_btc_arbitrum_usdt_bytecode_pin_and_receipt_nonce_recovery() {
         t_pt,
         r_pt,
         100_000,
+        Some(now_unix),
     )
     .expect_err("mismatched escrow runtime bytecode hash must refuse to fund BTC");
     assert!(pin_err.to_string().contains("bytecode hash"), "got: {pin_err}");
@@ -1159,7 +1163,7 @@ fn test_btc_arbitrum_usdt_bytecode_pin_and_receipt_nonce_recovery() {
     let saved_code = arb_state.lock().unwrap().escrow_code.clone();
     arb_state.lock().unwrap().escrow_code.clear();
     let bob_unpinned = EvmAdapter::new(42161, format!("http://{}", arb_mock.addr), escrow).unwrap();
-    let empty_err = btc_locker_verify_evm_and_fund_btc(
+    let empty_err = btc_locker_verify_evm_and_fund_btc_at_time(
         &bob_unpinned,
         &btc_rpc,
         &bundle,
@@ -1167,6 +1171,7 @@ fn test_btc_arbitrum_usdt_bytecode_pin_and_receipt_nonce_recovery() {
         t_pt,
         r_pt,
         100_000,
+        Some(now_unix),
     )
     .expect_err("empty eth_getCode at escrow must refuse to fund BTC");
     assert!(empty_err.to_string().contains("empty runtime bytecode"), "got: {empty_err}");

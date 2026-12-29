@@ -30,13 +30,15 @@ use mastercoin_swap::adapter::evm::{
 use mastercoin_swap::adapter::evm_rpc::{
     abi_encode_erc20_transfer, abi_selector, decode_safe_erc20_return, EvmSwapStage,
 };
+#[allow(deprecated)] // tests deliberately exercise the clockless wrapper
 use mastercoin_swap::btc_evm_swap::{
     btc_evm_timelocks_for, btc_locker_extract_and_claim_evm, btc_locker_verify_and_presign_claim,
     btc_locker_verify_evm_and_fund_btc, btc_locker_verify_evm_and_fund_btc_at_time,
     derive_btc_evm_lock_bundle, ensure_evm_sequencer_fresh, ensure_safe_btc_claim_window,
     ensure_safe_cltv_claim_window, evm_depositor_lock_asset, evm_depositor_mark_ready,
     evm_depositor_partial_sign_claim, evm_depositor_verify_and_claim_btc, musig2_generate_nonce,
-    validate_btc_evm_timelocks, BtcEvmSwapTerms, DEFAULT_BTC_CLAIM_SAFETY_BLOCKS,
+    run_btc_evm_mandatory_preflight, validate_btc_evm_timelocks, BtcEvmSwapTerms,
+    DEFAULT_BTC_CLAIM_SAFETY_BLOCKS,
     DEFAULT_BTC_EVM_CSV_BLOCKS, MAINNET_POST_BTC_EVM_MARGIN_SECS,
 };
 use mastercoin_swap::btc_rpc::BitcoinRpcClient;
@@ -600,7 +602,7 @@ fn test_usdt_missing_bool_return_and_fee_on_transfer_short_deposit() {
         lock_block: 21_000_000,
     };
     evm_state.lock().unwrap().stage = 2; // Ready, but escrow_token_balance == 99_000_000 < 100_000_000!
-    let bob_err = btc_locker_verify_evm_and_fund_btc(
+    let bob_err = btc_locker_verify_evm_and_fund_btc_at_time(
         &adapter,
         &btc_rpc,
         &bundle,
@@ -608,6 +610,7 @@ fn test_usdt_missing_bool_return_and_fee_on_transfer_short_deposit() {
         t_pt,
         r_pt,
         terms.btc_amount_sats,
+        Some(now),
     )
     .expect_err("Bob must refuse to fund BTC against short-deposited escrow");
     assert!(bob_err.to_string().contains("balanceOf"), "got: {bob_err}");
@@ -673,7 +676,7 @@ fn test_blacklisted_recipient_escrow_depositor_and_paused_token_refused() {
         .unwrap()
         .usdt_blacklisted
         .insert(hex::encode(&terms.evm_recipient));
-    let err = btc_locker_verify_evm_and_fund_btc(
+    let err = btc_locker_verify_evm_and_fund_btc_at_time(
         &adapter,
         &btc_rpc,
         &bundle,
@@ -681,6 +684,7 @@ fn test_blacklisted_recipient_escrow_depositor_and_paused_token_refused() {
         t_pt,
         r_pt,
         terms.btc_amount_sats,
+        Some(now),
     )
     .expect_err("blacklisted recipient must refuse BTC funding");
     assert!(err.to_string().contains("BLACKLISTED recipient"), "got: {err}");
@@ -892,6 +896,251 @@ fn test_l2_sequencer_stall_and_timelock_asymmetry_refused() {
     });
     assert!(!receipt.verdict_safe_to_sign);
     assert!(receipt.failed_checks().iter().any(|c| c.id == "l2_sequencer_freshness"));
+}
+
+#[test]
+#[allow(deprecated)] // deliberately exercises the clockless wrappers
+fn test_btc_evm_funding_refuses_missing_local_clock_without_rpc() {
+    // Socket-free attack test for the `None` clock: the mandatory-clock
+    // refusal must fire before any EVM/BTC RPC, so this uses deliberately
+    // unreachable RPC endpoints. Before the fix every call below proceeds
+    // into RPC (and fails there / funds when RPC is live) instead of
+    // refusing for the missing local clock.
+    let now = 1_800_000_000u64;
+    let (alice_sk, _, _, _, _, t_sk, terms) = make_btc_evm_fixture(42161, ARBITRUM_ONE_USDT, now);
+    let t_pt = mul_g_ct(t_sk);
+    let r_pt = mul_g_ct(Scalar::from_u64(6666));
+    let bundle = derive_btc_evm_lock_bundle(&terms, t_pt, r_pt, now).unwrap();
+    let adapter = EvmAdapter::new(42161, "http://127.0.0.1:9".to_string(), [0xEE; 20])
+        .unwrap()
+        .with_signer_sk(alice_sk);
+    let btc_rpc = BitcoinRpcClient::new("127.0.0.1:9".to_string());
+    let handle = mastercoin_swap::adapter::evm::EvmLockHandle {
+        swap_id: mastercoin_swap::adapter::evm_rpc::compute_evm_swap_id(
+            42161,
+            &[0xEE; 20],
+            &mastercoin_swap::adapter::evm_rpc::EvmSwapTuple {
+                depositor: bundle.evm_params.depositor,
+                recipient: bundle.evm_params.recipient,
+                asset: bundle.evm_params.asset,
+                amount: bundle.evm_params.amount_atomic,
+                claim_commitment: bundle.evm_params.claim_commitment,
+                refund_commitment: bundle.evm_params.refund_commitment,
+                t0: bundle.evm_params.t0,
+                t1: bundle.evm_params.t1,
+                nonce: 1,
+            },
+        ),
+        nonce: 1,
+        lock_tx_hash: format!("0x{}", hex::encode(&[0x55; 32])),
+        lock_block: 290_000_000,
+    };
+
+    for (label, err) in [
+        (
+            "fund_at_time(None)",
+            btc_locker_verify_evm_and_fund_btc_at_time(
+                &adapter, &btc_rpc, &bundle, &handle, t_pt, r_pt, terms.btc_amount_sats, None,
+            )
+            .expect_err("missing local clock must refuse BTC funding")
+            .to_string(),
+        ),
+        (
+            "fund default wrapper",
+            btc_locker_verify_evm_and_fund_btc(
+                &adapter, &btc_rpc, &bundle, &handle, t_pt, r_pt, terms.btc_amount_sats,
+            )
+            .expect_err("clockless default wrapper must refuse BTC funding")
+            .to_string(),
+        ),
+        (
+            "mandatory_preflight(None)",
+            run_btc_evm_mandatory_preflight(
+                &adapter, &bundle, &handle, t_pt, r_pt, terms.btc_amount_sats, None,
+            )
+            .expect_err("mandatory preflight must refuse a missing local clock")
+            .to_string(),
+        ),
+        (
+            "verify_lock_at_time(None)",
+            adapter
+                .verify_lock_finalized_same_curve_at_time(
+                    &bundle.evm_params,
+                    &handle,
+                    t_pt,
+                    r_pt,
+                    bundle.min_remaining_to_t1_secs,
+                    None,
+                )
+                .expect_err("EVM lock verification must refuse a missing local clock")
+                .to_string(),
+        ),
+        (
+            "verify_lock default wrapper",
+            adapter
+                .verify_lock_finalized_same_curve(
+                    &bundle.evm_params,
+                    &handle,
+                    t_pt,
+                    r_pt,
+                    bundle.min_remaining_to_t1_secs,
+                )
+                .expect_err("clockless verify wrapper must refuse a missing local clock")
+                .to_string(),
+        ),
+    ] {
+        assert!(
+            err.contains("local") && err.contains("mandatory"),
+            "{label}: expected mandatory local-clock refusal, got: {err}"
+        );
+    }
+}
+
+#[test]
+#[allow(deprecated)] // deliberately exercises the clockless wrapper
+fn test_btc_evm_funding_refuses_missing_local_clock_stalled_and_short_window() {
+    // Attack: a stale/lying EVM RPC head hides (a) a sequencer stall and
+    // (b) that the remaining claim window to t1 has already shrunk below
+    // the required minimum. If the funding path runs without a local
+    // wall-clock (`local_now_unix = None`, formerly the default wrapper),
+    // both checks are skipped or evaluated at the RPC-supplied finalized
+    // timestamp and Bob funds BTC into a swap he may be unable to claim.
+    // The local clock must therefore be mandatory: `None`, a stalled
+    // sequencer, and a too-short remaining window must each be refused
+    // with zero BTC RPC calls.
+    let now = 1_800_000_000u64;
+    let evm_state = Arc::new(Mutex::new(AdversarialEvmState {
+        chain_id: 42161,
+        block_number: 290_000_000,
+        block_timestamp: now,
+        escrow_code: b"\x60\x80\x60\x40\x52MastercoinXmrEvmSwap:v1:immutable".to_vec(),
+        stage: 2, // Ready (irrevocable)
+        token_decimals: 6,
+        escrow_token_balance: 100_000_000,
+        allowance: 100_000_000,
+        ..Default::default()
+    }));
+    let evm_srv = spawn_adversarial_evm(evm_state.clone());
+    let (alice_sk, _, _, _, _, t_sk, terms) = make_btc_evm_fixture(42161, ARBITRUM_ONE_USDT, now);
+    let t_pt = mul_g_ct(t_sk);
+    let r_pt = mul_g_ct(Scalar::from_u64(5555));
+    let bundle = derive_btc_evm_lock_bundle(&terms, t_pt, r_pt, now).unwrap();
+    let code_hash = keccak256(&evm_state.lock().unwrap().escrow_code);
+    let adapter = EvmAdapter::new(42161, format!("http://{}", evm_srv.addr), [0xEE; 20])
+        .unwrap()
+        .with_signer_sk(alice_sk)
+        .with_expected_escrow_code_hash(code_hash);
+    let btc_sends = Arc::new(Mutex::new(0usize));
+    let btc_sends_bg = btc_sends.clone();
+    let btc_srv = MockRpcServer::start(move |_| {
+        *btc_sends_bg.lock().unwrap() += 1;
+        r#"{"result":null,"error":null,"id":"mc"}"#.to_string()
+    });
+    let btc_rpc = BitcoinRpcClient::new(btc_srv.addr.clone());
+    let handle = mastercoin_swap::adapter::evm::EvmLockHandle {
+        swap_id: mastercoin_swap::adapter::evm_rpc::compute_evm_swap_id(
+            42161,
+            &[0xEE; 20],
+            &mastercoin_swap::adapter::evm_rpc::EvmSwapTuple {
+                depositor: bundle.evm_params.depositor,
+                recipient: bundle.evm_params.recipient,
+                asset: bundle.evm_params.asset,
+                amount: bundle.evm_params.amount_atomic,
+                claim_commitment: bundle.evm_params.claim_commitment,
+                refund_commitment: bundle.evm_params.refund_commitment,
+                t0: bundle.evm_params.t0,
+                t1: bundle.evm_params.t1,
+                nonce: 1,
+            },
+        ),
+        nonce: 1,
+        lock_tx_hash: format!("0x{}", hex::encode(&[0x44; 32])),
+        lock_block: 290_000_000,
+    };
+
+    // 1. None local clock on every funding entry point -> REFUSE, 0 BTC sent.
+    //    (Otherwise-clean Ready/fresh escrow: only the missing clock is wrong.)
+    let none_err = btc_locker_verify_evm_and_fund_btc_at_time(
+        &adapter, &btc_rpc, &bundle, &handle, t_pt, r_pt, terms.btc_amount_sats, None,
+    )
+    .expect_err("missing local clock must refuse BTC funding");
+    assert!(
+        none_err.to_string().contains("local") && none_err.to_string().contains("mandatory"),
+        "got: {none_err}"
+    );
+    assert_eq!(*btc_sends.lock().unwrap(), 0, "0 BTC RPC calls allowed without a local clock");
+
+    let default_err = btc_locker_verify_evm_and_fund_btc(
+        &adapter, &btc_rpc, &bundle, &handle, t_pt, r_pt, terms.btc_amount_sats,
+    )
+    .expect_err("default (clockless) funding wrapper must refuse BTC funding");
+    assert!(
+        default_err.to_string().contains("local") && default_err.to_string().contains("mandatory"),
+        "got: {default_err}"
+    );
+    assert_eq!(*btc_sends.lock().unwrap(), 0);
+
+    let preflight_err = run_btc_evm_mandatory_preflight(
+        &adapter, &bundle, &handle, t_pt, r_pt, terms.btc_amount_sats, None,
+    )
+    .expect_err("mandatory preflight must refuse a missing local clock");
+    assert!(
+        preflight_err.to_string().contains("local")
+            && preflight_err.to_string().contains("mandatory"),
+        "got: {preflight_err}"
+    );
+
+    // 2. Stalled sequencer hidden behind the clockless default -> REFUSE.
+    //    Finalized head lags real time by > MAX_EVM_SEQUENCER_STALL_SECS;
+    //    with `None` the old code evaluated freshness at the stale head.
+    evm_state.lock().unwrap().block_timestamp = now - (MAX_EVM_SEQUENCER_STALL_SECS + 60);
+    let stalled_default_err = btc_locker_verify_evm_and_fund_btc(
+        &adapter, &btc_rpc, &bundle, &handle, t_pt, r_pt, terms.btc_amount_sats,
+    )
+    .expect_err("stalled sequencer must refuse BTC funding via the default wrapper");
+    assert!(
+        stalled_default_err.to_string().contains("mandatory")
+            || stalled_default_err.to_string().contains("sequencer stall"),
+        "got: {stalled_default_err}"
+    );
+    assert_eq!(*btc_sends.lock().unwrap(), 0, "0 BTC RPC calls allowed on sequencer stall");
+
+    let stalled_err = btc_locker_verify_evm_and_fund_btc_at_time(
+        &adapter, &btc_rpc, &bundle, &handle, t_pt, r_pt, terms.btc_amount_sats, Some(now),
+    )
+    .expect_err("stalled sequencer must refuse BTC funding");
+    assert!(stalled_err.to_string().contains("sequencer stall"), "got: {stalled_err}");
+    assert_eq!(*btc_sends.lock().unwrap(), 0);
+
+    // 3. Short remaining window hidden behind a fresher-looking RPC head.
+    //    Fixture slack is t0-now = 2700s beyond min_remaining_to_t1_secs.
+    //    RPC head at now+1000 still looks fundable, but the real local
+    //    clock at now+2800 (lag exactly at the stall bound, so the stall
+    //    check itself passes) leaves too little window before t1.
+    evm_state.lock().unwrap().block_timestamp = now + 1_000;
+    let local_now = now + 1_000 + MAX_EVM_SEQUENCER_STALL_SECS; // now+2800
+    let short_err = btc_locker_verify_evm_and_fund_btc_at_time(
+        &adapter, &btc_rpc, &bundle, &handle, t_pt, r_pt, terms.btc_amount_sats, Some(local_now),
+    )
+    .expect_err("too-short remaining claim window must refuse BTC funding");
+    assert!(
+        short_err.to_string().contains("insufficient EVM claim window"),
+        "got: {short_err}"
+    );
+    assert_eq!(*btc_sends.lock().unwrap(), 0, "0 BTC RPC calls allowed on short window");
+
+    //    ...and the same head via the clockless default must also refuse,
+    //    instead of evaluating the window at the RPC-supplied timestamp.
+    let short_default_err = btc_locker_verify_evm_and_fund_btc(
+        &adapter, &btc_rpc, &bundle, &handle, t_pt, r_pt, terms.btc_amount_sats,
+    )
+    .expect_err("short window must refuse BTC funding via the default wrapper");
+    assert!(
+        short_default_err.to_string().contains("mandatory")
+            || short_default_err.to_string().contains("insufficient EVM claim window"),
+        "got: {short_default_err}"
+    );
+    assert_eq!(*btc_sends.lock().unwrap(), 0);
 }
 
 #[test]
@@ -1122,7 +1371,7 @@ fn test_rogue_key_and_mempool_rbf_theft_refused_plus_preflight_gate() {
     );
 
     // 4. Mandatory mastercoin-preflight gate blocks unpinned mainnet escrow bytecode in
-    //    `btc_locker_verify_evm_and_fund_btc` (0 BTC sent!)
+    //    `btc_locker_verify_evm_and_fund_btc_at_time` (0 BTC sent!)
     let evm_state = Arc::new(Mutex::new(AdversarialEvmState {
         chain_id: 42161,
         block_number: 290_000_000,
@@ -1164,7 +1413,7 @@ fn test_rogue_key_and_mempool_rbf_theft_refused_plus_preflight_gate() {
         lock_tx_hash: format!("0x{}", hex::encode(&[0x44; 32])),
         lock_block: 290_000_000,
     };
-    let gate_err = btc_locker_verify_evm_and_fund_btc(
+    let gate_err = btc_locker_verify_evm_and_fund_btc_at_time(
         &unpinned_adapter,
         &btc_rpc,
         &bundle,
@@ -1172,6 +1421,7 @@ fn test_rogue_key_and_mempool_rbf_theft_refused_plus_preflight_gate() {
         t_pt,
         r_pt,
         terms.btc_amount_sats,
+        Some(now),
     )
     .expect_err("mandatory preflight gate must refuse unpinned mainnet escrow bytecode");
     assert!(

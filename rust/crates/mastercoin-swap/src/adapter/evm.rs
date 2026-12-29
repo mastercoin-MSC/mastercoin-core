@@ -273,6 +273,20 @@ pub struct EvmTokenHealth {
 /// before failing closed on a suspected L2 sequencer outage / stall.
 pub const MAX_EVM_SEQUENCER_STALL_SECS: u64 = 1_800;
 
+/// Fail closed when a BTC-EVM funding check is run without a local
+/// wall-clock. Without `local_now_unix` the sequencer-stall and
+/// remaining-claim-window checks would be skipped or evaluated at the
+/// RPC-supplied finalized timestamp, which a stale or lying RPC can use
+/// to hide a stall or an already-too-short window before `t1`.
+pub(crate) fn require_local_now_unix(local_now_unix: Option<u64>) -> Result<u64, SwapError> {
+    local_now_unix.ok_or_else(|| {
+        SwapError::InvalidState(
+            "local wall-clock is mandatory for BTC-EVM funding checks: local_now_unix must be Some(..); refusing to fund BTC without sequencer-stall and remaining-window checks against local time"
+                .into(),
+        )
+    })
+}
+
 pub fn chain_by_id(chain_id: u64) -> Option<EvmChain> {
     SUPPORTED_CHAINS.iter().copied().find(|c| c.chain_id == chain_id)
 }
@@ -931,7 +945,8 @@ impl EvmAdapter {
     /// - ERC-20 not paused, depositor/recipient/escrow not blacklisted, pinned decimals match,
     ///   and escrow `balanceOf >= p.amount_atomic` (blocks fee-on-transfer/rebasing short deposits)
     /// - finalized (`safe` / `finalized`) block inclusion
-    /// - optional L2 sequencer freshness check when `local_now_unix` is supplied
+    /// - mandatory L2 sequencer freshness check against `local_now_unix`
+    ///   (`None` is refused before any RPC: the local clock is mandatory)
     /// - **irrevocable claim window (closes `Stage.Pending && now < t0` early-abort theft)**:
     ///   requires `stage == Ready` OR (`stage == Pending && finalized_blk.timestamp >= p.t0`)
     /// - remaining claim window before `t1` is at least `min_remaining_to_t1_secs`
@@ -944,6 +959,7 @@ impl EvmAdapter {
         min_remaining_to_t1_secs: u64,
         local_now_unix: Option<u64>,
     ) -> Result<VerifiedCounterpartyLock, SwapError> {
+        let local_now_unix = require_local_now_unix(local_now_unix)?;
         self.validate_params(p)?;
         let expected_claim = commitment_from_secp_point(expected_claim_pt)?;
         let expected_refund = commitment_from_secp_point(expected_refund_pt)?;
@@ -989,14 +1005,12 @@ impl EvmAdapter {
                 need: h.lock_block,
             });
         }
-        if let Some(now_unix) = local_now_unix {
-            let stall_age = now_unix.saturating_sub(finalized_blk.timestamp);
-            if stall_age > MAX_EVM_SEQUENCER_STALL_SECS {
-                return Err(SwapError::InvalidState(format!(
-                    "EVM L2 sequencer stall detected: finalized '{tag}' block timestamp {} lags local wall-clock {} by {stall_age}s (> max {}s); refusing to lock BTC",
-                    finalized_blk.timestamp, now_unix, MAX_EVM_SEQUENCER_STALL_SECS
-                )));
-            }
+        let stall_age = local_now_unix.saturating_sub(finalized_blk.timestamp);
+        if stall_age > MAX_EVM_SEQUENCER_STALL_SECS {
+            return Err(SwapError::InvalidState(format!(
+                "EVM L2 sequencer stall detected: finalized '{tag}' block timestamp {} lags local wall-clock {} by {stall_age}s (> max {}s); refusing to lock BTC",
+                finalized_blk.timestamp, local_now_unix, MAX_EVM_SEQUENCER_STALL_SECS
+            )));
         }
         let stage_raw = rpc.eth_call(&self.escrow, &abi_encode_swaps_query(&h.swap_id), tag)?;
         let stage = EvmSwapStage::from_abi_word(&stage_raw)?;
@@ -1011,9 +1025,7 @@ impl EvmAdapter {
                 finalized_blk.timestamp, p.t0
             )));
         }
-        let effective_now = local_now_unix
-            .map(|n| n.max(finalized_blk.timestamp))
-            .unwrap_or(finalized_blk.timestamp);
+        let effective_now = local_now_unix.max(finalized_blk.timestamp);
         if effective_now.saturating_add(min_remaining_to_t1_secs) > p.t1 {
             return Err(SwapError::InvalidState(format!(
                 "insufficient EVM claim window before t1={} at effective timestamp {} (need {}s)",
@@ -1033,8 +1045,11 @@ impl EvmAdapter {
         })
     }
 
-    /// Convenience wrapper for [`Self::verify_lock_finalized_same_curve_at_time`] without a
-    /// local wall-clock sequencer stall bound.
+    /// Clockless wrapper kept for API compatibility. The local clock is
+    /// mandatory on the funding path, so this always fails closed;
+    /// callers must use [`Self::verify_lock_finalized_same_curve_at_time`]
+    /// with `Some(local_now_unix)`.
+    #[deprecated(note = "local clock is mandatory: use verify_lock_finalized_same_curve_at_time with Some(local_now_unix)")]
     pub fn verify_lock_finalized_same_curve(
         &self,
         p: &EvmLockParams,
