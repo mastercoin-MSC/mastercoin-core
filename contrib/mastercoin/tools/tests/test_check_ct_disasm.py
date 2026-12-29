@@ -288,12 +288,33 @@ fn main() {
                 f"expected forced inlined division in shielded_m2::prove_transfer_m2 to be caught, got {violations}",
             )
 
-    def test_live_poc_rs_release_binary_disassembly(self) -> None:
-        in_linux_ci = sys.platform.startswith("linux") and (
-            os.environ.get("CI") == "true"
-            or os.environ.get("GITHUB_ACTIONS") == "true"
-            or os.environ.get("MASTERCOIN_REQUIRE_CT_DISASM") == "1"
+    def test_shielded_ci_requires_ct_disasm_gate(self) -> None:
+        shielded_ci = REPO_ROOT / ".github" / "workflows" / "shielded-ci.yml"
+        self.assertTrue(shielded_ci.is_file(), f"missing {shielded_ci}")
+        text = shielded_ci.read_text(encoding="utf-8")
+        # The step that runs the contrib tools tests must opt into the
+        # mandatory gate, otherwise the live gate could be silently dropped.
+        marker = "contrib/mastercoin/tools/tests"
+        idx = text.find(marker)
+        self.assertNotEqual(idx, -1, "shielded-ci.yml does not run contrib tools tests")
+        # Step block: from the preceding "- name:" to the next "- name:" (or EOF).
+        step_start = text.rfind("- name:", 0, idx)
+        self.assertNotEqual(step_start, -1, "contrib tools test step not found in shielded-ci.yml")
+        step_end = text.find("\n      - name:", idx)
+        step_block = text[step_start:step_end if step_end != -1 else len(text)]
+        self.assertIn(
+            "MASTERCOIN_REQUIRE_CT_DISASM",
+            step_block,
+            "shielded-ci.yml contrib tools test step must set MASTERCOIN_REQUIRE_CT_DISASM",
         )
+        self.assertRegex(
+            step_block,
+            r"(?m)MASTERCOIN_REQUIRE_CT_DISASM\s*:\s*[\"']?1[\"']?\s*$",
+            "shielded-ci.yml must set MASTERCOIN_REQUIRE_CT_DISASM=1 on the contrib tools test step",
+        )
+
+    def test_live_poc_rs_release_binary_disassembly(self) -> None:
+        require_gate = os.environ.get("MASTERCOIN_REQUIRE_CT_DISASM") == "1"
         has_objdump = shutil.which("objdump") is not None
         has_bin = POC_RS_RELEASE_BIN.is_file()
 
@@ -305,7 +326,7 @@ fn main() {
                 f"CT disassembly gate prerequisites missing on Linux "
                 f"(objdump={has_objdump}, binary={POC_RS_RELEASE_BIN} exists={has_bin})"
             )
-            if in_linux_ci:
+            if require_gate:
                 self.fail(msg)
             self.skipTest(msg)
 
