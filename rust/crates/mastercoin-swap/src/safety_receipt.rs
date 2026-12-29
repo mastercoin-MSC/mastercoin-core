@@ -35,8 +35,10 @@ use mastercoin_wire::tx::OutPoint;
 
 use crate::adapter::evm::{
     canonical_evm_asset, chain_by_id, commitment_from_secp_point, detect_proxy_or_mutable_opcodes,
+    ensure_finalized_timestamp_fresh, system_local_now_unix, validate_local_now_unix,
     EvmAdapter, EvmFinalityTag, ARBITRUM_ONE_USDC, ARBITRUM_ONE_USDT, BASE_USDC, BASE_USDT,
-    ETHEREUM_USDC, ETHEREUM_USDT, MAINNET_CLAIM_WINDOW_SECS, MAX_EVM_SEQUENCER_STALL_SECS,
+    ETHEREUM_USDC, ETHEREUM_USDT, MAINNET_CLAIM_WINDOW_SECS, MAX_EVM_RPC_TIMESTAMP_AHEAD_SECS,
+    MAX_EVM_SEQUENCER_STALL_SECS,
 };
 use crate::adapter::evm_rpc::{
     abi_encode_swaps_query, compute_evm_swap_id, EvmRpcClient, EvmSwapStage, EvmSwapTuple,
@@ -1190,7 +1192,6 @@ pub struct BtcUsdtArbPreflightInput {
     pub expected_btc_p2tr_address: Option<String>,
     pub adaptor_point_t: AffinePoint,
     pub evm_refund_point_r: AffinePoint,
-    pub now_unix: u64,
     pub t0_unix: u64,
     pub t1_unix: u64,
     pub escrow_nonce: u64,
@@ -1328,8 +1329,53 @@ fn canonical_asset_label(chain_id: u64, asset: &[u8; 20]) -> Option<&'static str
 }
 
 /// Run all pre-flight safety checks for a **BTC Taproot <-> Arbitrum One USDT / EVM** swap.
+///
+/// Production entry: samples this node's own `SystemTime`; no caller
+/// clock can be supplied, so an RPC-copied timestamp cannot stand in
+/// for local time. Fails closed when the local clock is unavailable
+/// or implausible.
 pub fn verify_btc_usdt_arb_preflight(input: &BtcUsdtArbPreflightInput) -> SafetyReceipt {
+    match system_local_now_unix() {
+        Ok(local_now_unix) => verify_btc_usdt_arb_preflight_with_local_clock(input, local_now_unix),
+        Err(e) => SafetyReceipt::from_parts(
+            "btc-usdt-arbitrum-atomic-swap",
+            format!("BTC {:?} <-> chain_id={}", input.btc_network, input.evm_chain_id),
+            format!("EVM escrow 0x{}", hex::encode(&input.escrow)),
+            "local wall-clock unavailable; refusing to judge EVM timelocks".into(),
+            vec![SafetyCheck::fail("local_clock_plausible", e.to_string())],
+            Vec::new(),
+        ),
+    }
+}
+
+/// Test-only seam: same as [`verify_btc_usdt_arb_preflight`] but with
+/// an injected local clock. Exists only under the non-default
+/// `test-clock` feature, which production builds never enable; the
+/// injected value must still be a plausible unix-seconds reading and
+/// all freshness rules still apply.
+#[cfg(feature = "test-clock")]
+pub fn verify_btc_usdt_arb_preflight_at_time(
+    input: &BtcUsdtArbPreflightInput,
+    local_now_unix: u64,
+) -> SafetyReceipt {
+    verify_btc_usdt_arb_preflight_with_local_clock(input, local_now_unix)
+}
+
+/// Crate-internal implementation threading a single sampled local
+/// clock snapshot from internal production callers.
+pub(crate) fn verify_btc_usdt_arb_preflight_with_local_clock(
+    input: &BtcUsdtArbPreflightInput,
+    local_now_unix: u64,
+) -> SafetyReceipt {
     let mut checks = Vec::new();
+    let now_unix = local_now_unix;
+    match validate_local_now_unix(local_now_unix) {
+        Ok(validated) => checks.push(SafetyCheck::pass(
+            "local_clock_plausible",
+            format!("local wall-clock {validated} is a plausible unix-seconds reading"),
+        )),
+        Err(e) => checks.push(SafetyCheck::fail("local_clock_plausible", e.to_string())),
+    }
     let btc_is_mainnet = input.btc_network == TaprootNetwork::Mainnet;
 
     // 1. Chain support & strict cross-network parity (Mainnet BTC <-> Mainnet EVM only!)
@@ -1513,7 +1559,7 @@ pub fn verify_btc_usdt_arb_preflight(input: &BtcUsdtArbPreflightInput) -> Safety
     let required_remaining = (input.csv_btc_blocks as u64)
         .saturating_mul(PREFLIGHT_BTC_BLOCK_SECS)
         .saturating_add(post_btc_margin);
-    let remaining_now = input.t1_unix.saturating_sub(input.now_unix);
+    let remaining_now = input.t1_unix.saturating_sub(now_unix);
     let mut tl_errs = Vec::new();
     if input.csv_btc_blocks < min_csv {
         tl_errs.push(format!("csv_btc_blocks={} < min {}", input.csv_btc_blocks, min_csv));
@@ -1671,39 +1717,41 @@ pub fn verify_btc_usdt_arb_preflight(input: &BtcUsdtArbPreflightInput) -> Safety
             }
         }
 
-        // 6b3. L2 sequencer freshness check (refuse stale finalized head during sequencer outage)
-        let stall_age = input.now_unix.saturating_sub(obs.finalized_block_timestamp);
-        if stall_age > MAX_EVM_SEQUENCER_STALL_SECS {
-            checks.push(SafetyCheck::fail(
-                "l2_sequencer_freshness",
-                format!(
-                    "L2 sequencer stall detected: finalized block timestamp {} lags local wall-clock {} by {stall_age}s (> max {}s)",
-                    obs.finalized_block_timestamp, input.now_unix, MAX_EVM_SEQUENCER_STALL_SECS
-                ),
-            ));
-        } else {
-            checks.push(SafetyCheck::pass(
-                "l2_sequencer_freshness",
-                format!(
-                    "finalized block timestamp {} is fresh relative to local wall-clock {} (lag {stall_age}s <= {}s)",
-                    obs.finalized_block_timestamp, input.now_unix, MAX_EVM_SEQUENCER_STALL_SECS
-                ),
-            ));
+        // 6b3. L2 sequencer freshness: one shared rule (lag <= 1800s,
+        // lead <= 300s) via the same helper the funding paths use.
+        match ensure_finalized_timestamp_fresh(obs.finalized_block_timestamp, now_unix) {
+            Ok(()) => {
+                let stall_age = now_unix.saturating_sub(obs.finalized_block_timestamp);
+                checks.push(SafetyCheck::pass(
+                    "l2_sequencer_freshness",
+                    format!(
+                        "finalized block timestamp {} is fresh relative to local wall-clock {} (lag {stall_age}s <= {}s, lead <= {}s)",
+                        obs.finalized_block_timestamp,
+                        now_unix,
+                        MAX_EVM_SEQUENCER_STALL_SECS,
+                        MAX_EVM_RPC_TIMESTAMP_AHEAD_SECS
+                    ),
+                ));
+            }
+            Err(e) => checks.push(SafetyCheck::fail("l2_sequencer_freshness", e.to_string())),
         }
 
-        // 6c. Early-abort `Stage.Pending && finalized_timestamp < t0` closure!
+        // 6c. Early-abort closure: Pending needs BOTH finalized_ts >= t0
+        // and local_now >= t0, so a future-dated RPC ts cannot close it.
         let irrevocable = match obs.stage {
             EvmSwapStage::Ready => true,
-            EvmSwapStage::Pending => obs.finalized_block_timestamp >= input.t0_unix,
+            EvmSwapStage::Pending => {
+                obs.finalized_block_timestamp >= input.t0_unix && now_unix >= input.t0_unix
+            }
             _ => false,
         };
-        let effective_now = input.now_unix.max(obs.finalized_block_timestamp);
+        let effective_now = now_unix.max(obs.finalized_block_timestamp);
         let remaining_at_finalized = input.t1_unix.saturating_sub(effective_now);
         if !irrevocable {
             checks.push(SafetyCheck::fail(
                 "early_abort_pending_closure",
                 format!(
-                    "CRITICAL: EVM escrow stage={:?} at finalized_ts={} < t0={} allows depositor early-abort refund! Require Stage::Ready or finalized_ts >= t0 before funding BTC",
+                    "CRITICAL: EVM escrow stage={:?} at finalized_ts={} with local_now={now_unix} vs t0={} allows depositor early-abort refund! Require Stage::Ready or (finalized_ts >= t0 and local_now >= t0) before funding BTC",
                     obs.stage, obs.finalized_block_timestamp, input.t0_unix
                 ),
             ));

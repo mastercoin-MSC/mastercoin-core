@@ -1007,7 +1007,8 @@ impl EvmAdapter {
     ///   production API), also refusing an RPC timestamp implausibly
     ///   ahead of local time
     /// - **irrevocable claim window (closes `Stage.Pending && now < t0` early-abort theft)**:
-    ///   requires `stage == Ready` OR (`stage == Pending && finalized_blk.timestamp >= p.t0`)
+    ///   requires `stage == Ready` OR (`stage == Pending && finalized_blk.timestamp >= p.t0
+    ///   && local_now >= p.t0`, so a future-dated RPC timestamp alone cannot close it)
     /// - remaining claim window before `t1` is at least `min_remaining_to_t1_secs`
     pub fn verify_lock_finalized_same_curve(
         &self,
@@ -1113,12 +1114,14 @@ impl EvmAdapter {
         let stage = EvmSwapStage::from_abi_word(&stage_raw)?;
         let early_refund_closed = match stage {
             EvmSwapStage::Ready => true,
-            EvmSwapStage::Pending => finalized_blk.timestamp >= p.t0,
+            EvmSwapStage::Pending => {
+                finalized_blk.timestamp >= p.t0 && local_now_unix >= p.t0
+            }
             _ => false,
         };
         if !early_refund_closed {
             return Err(SwapError::InvalidState(format!(
-                "EVM swap at '{tag}' block is not irrevocably claimable (stage={stage:?}, finalized_timestamp={}, t0={}); require Stage::Ready or timestamp >= t0 before funding BTC",
+                "EVM swap at '{tag}' block is not irrevocably claimable (stage={stage:?}, finalized_timestamp={}, local_now={local_now_unix}, t0={}); require Stage::Ready or (finalized_timestamp >= t0 and local_now >= t0) before funding BTC",
                 finalized_blk.timestamp, p.t0
             )));
         }

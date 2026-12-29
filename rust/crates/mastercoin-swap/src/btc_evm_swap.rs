@@ -68,8 +68,8 @@ use crate::live::{
 };
 use crate::monero_leg::MoneroNetwork;
 use crate::safety_receipt::{
-    fetch_live_evm_escrow_state_for_swap, verify_btc_usdt_arb_preflight, BtcUsdtArbPreflightInput,
-    SafetyReceipt,
+    fetch_live_evm_escrow_state_for_swap, verify_btc_usdt_arb_preflight_with_local_clock,
+    BtcUsdtArbPreflightInput, SafetyReceipt,
 };
 use crate::secp340::{
     bip340_adaptor_extract, bip340_adaptor_preverify, bip340_verify, mul_g_ct, point_add,
@@ -814,7 +814,7 @@ fn run_btc_evm_mandatory_preflight_with_local_clock(
         .expected_escrow_code_hash
         .or_else(|| (!evm_adapter.chain.mainnet).then_some(obs.escrow_runtime_code_hash));
     check_btc_evm_preflight_leg_binding(bundle, adaptor_point_t, evm_refund_point_r, evm_handle, None)?;
-    let receipt = verify_btc_usdt_arb_preflight(&BtcUsdtArbPreflightInput {
+    let receipt = verify_btc_usdt_arb_preflight_with_local_clock(&BtcUsdtArbPreflightInput {
         btc_network: bundle.taproot_descriptor.network,
         evm_chain_id: bundle.evm_params.chain_id,
         escrow: bundle.evm_params.escrow,
@@ -834,13 +834,12 @@ fn run_btc_evm_mandatory_preflight_with_local_clock(
         expected_btc_p2tr_address: Some(bundle.taproot_descriptor.address.clone()),
         adaptor_point_t,
         evm_refund_point_r,
-        now_unix,
         t0_unix: bundle.evm_params.t0,
         t1_unix: bundle.evm_params.t1,
         escrow_nonce: evm_handle.nonce,
         expected_escrow_code_hash: expected_code_hash,
         observed_evm_state: Some(obs),
-    });
+    }, now_unix);
     receipt.enforce_safe_to_sign()?;
     Ok(receipt)
 }

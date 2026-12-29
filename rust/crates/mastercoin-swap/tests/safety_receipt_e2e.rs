@@ -19,7 +19,7 @@ use mastercoin_swap::monero_leg::keccak256;
 use mastercoin_swap::omni_p2sh_spend::EXODUS_ADDRESS;
 use mastercoin_swap::safety_receipt::{
     compute_btc_msc_swap_id, fetch_live_evm_escrow_state, verify_btc_msc_preflight,
-    verify_btc_usdt_arb_preflight, verify_shielded_vault_preflight, BtcMscFundingOrder,
+    verify_btc_usdt_arb_preflight, verify_btc_usdt_arb_preflight_at_time, verify_shielded_vault_preflight, BtcMscFundingOrder,
     BtcMscPreflightInput, BtcUsdtArbPreflightInput,
     ObservedEvmEscrowState, ShieldedVaultPreflightInput, CANONICAL_ARBITRUM_ONE_USDT,
 };
@@ -163,7 +163,6 @@ fn valid_btc_usdt_arb_input(code_hash: [u8; 32]) -> BtcUsdtArbPreflightInput {
         expected_btc_p2tr_address: None,
         adaptor_point_t: t_pt,
         evm_refund_point_r: r_pt,
-        now_unix,
         t0_unix,
         t1_unix,
         escrow_nonce: 7,
@@ -317,7 +316,7 @@ fn test_btc_usdt_arbitrum_preflight_happy_and_adversarial_matrix() {
     let good = valid_btc_usdt_arb_input(code_hash);
 
     // 1. Happy path
-    let receipt = verify_btc_usdt_arb_preflight(&good);
+    let receipt = verify_btc_usdt_arb_preflight_at_time(&good, 1_800_000_000);
     assert!(
         receipt.verdict_safe_to_sign,
         "valid BTC<->Arbitrum USDT swap must pass:\n{}",
@@ -330,7 +329,7 @@ fn test_btc_usdt_arbitrum_preflight_happy_and_adversarial_matrix() {
     let mut early_abort = good.clone();
     early_abort.observed_evm_state.as_mut().unwrap().stage = EvmSwapStage::Pending;
     early_abort.observed_evm_state.as_mut().unwrap().finalized_block_timestamp = good.t0_unix - 1;
-    let r = verify_btc_usdt_arb_preflight(&early_abort);
+    let r = verify_btc_usdt_arb_preflight_at_time(&early_abort, 1_800_000_000);
     assert!(!r.verdict_safe_to_sign);
     assert!(r.failed_checks().iter().any(|c| c.id == "early_abort_pending_closure"));
 
@@ -338,26 +337,26 @@ fn test_btc_usdt_arbitrum_preflight_happy_and_adversarial_matrix() {
     let mut after_t0 = good.clone();
     after_t0.observed_evm_state.as_mut().unwrap().stage = EvmSwapStage::Pending;
     after_t0.observed_evm_state.as_mut().unwrap().finalized_block_timestamp = good.t0_unix;
-    assert!(verify_btc_usdt_arb_preflight(&after_t0).verdict_safe_to_sign);
+    assert!(verify_btc_usdt_arb_preflight_at_time(&after_t0, good.t0_unix).verdict_safe_to_sign);
 
     // 3. Unlimited ERC-20 approve (u128::MAX) -> REFUSE
     let mut unlim = good.clone();
     unlim.planned_erc20_approve_amount = u128::MAX;
-    let r = verify_btc_usdt_arb_preflight(&unlim);
+    let r = verify_btc_usdt_arb_preflight_at_time(&unlim, 1_800_000_000);
     assert!(!r.verdict_safe_to_sign);
     assert!(r.failed_checks().iter().any(|c| c.id == "amounts_and_exact_approve_cap"));
 
     // 4. Cross-network mixing (Mainnet BTC + Arbitrum Sepolia 421614) -> REFUSE
     let mut mixed = good.clone();
     mixed.evm_chain_id = 421614;
-    let r = verify_btc_usdt_arb_preflight(&mixed);
+    let r = verify_btc_usdt_arb_preflight_at_time(&mixed, 1_800_000_000);
     assert!(!r.verdict_safe_to_sign);
     assert!(r.failed_checks().iter().any(|c| c.id == "network_parity"));
 
     // 5. Insufficient Arbitrum 24h L1 force-inclusion margin (26h window for 72-block BTC CSV) -> REFUSE
     let mut short_t1 = good.clone();
     short_t1.t1_unix = good.t0_unix + 93_600; // only 26h total instead of 38h
-    let r = verify_btc_usdt_arb_preflight(&short_t1);
+    let r = verify_btc_usdt_arb_preflight_at_time(&short_t1, 1_800_000_000);
     assert!(!r.verdict_safe_to_sign);
     assert!(r
         .failed_checks()
@@ -367,28 +366,28 @@ fn test_btc_usdt_arbitrum_preflight_happy_and_adversarial_matrix() {
     // 6. Mismatched proxy/fake escrow bytecode hash -> REFUSE
     let mut proxy_code = good.clone();
     proxy_code.observed_evm_state.as_mut().unwrap().escrow_runtime_code_hash = [0x99; 32];
-    let r = verify_btc_usdt_arb_preflight(&proxy_code);
+    let r = verify_btc_usdt_arb_preflight_at_time(&proxy_code, 1_800_000_000);
     assert!(!r.verdict_safe_to_sign);
     assert!(r.failed_checks().iter().any(|c| c.id == "immutable_escrow_bytecode_pin"));
 
     // 7. Empty escrow bytecode (EOA / undeployed) -> REFUSE
     let mut empty_code = good.clone();
     empty_code.observed_evm_state.as_mut().unwrap().escrow_code_non_empty = false;
-    let r = verify_btc_usdt_arb_preflight(&empty_code);
+    let r = verify_btc_usdt_arb_preflight_at_time(&empty_code, 1_800_000_000);
     assert!(!r.verdict_safe_to_sign);
     assert!(r.failed_checks().iter().any(|c| c.id == "immutable_escrow_bytecode_pin"));
 
     // 8. Unpinned unknown mainnet ERC-20 token -> REFUSE
     let mut fake_token = good.clone();
     fake_token.evm_asset = [0x42; 20];
-    let r = verify_btc_usdt_arb_preflight(&fake_token);
+    let r = verify_btc_usdt_arb_preflight_at_time(&fake_token, 1_800_000_000);
     assert!(!r.verdict_safe_to_sign);
     assert!(r.failed_checks().iter().any(|c| c.id == "canonical_asset_and_addresses"));
 
     // 9. P1: Missing observed on-chain EVM state -> REFUSE_TO_SIGN (never silent SAFE_TO_SIGN!)
     let mut no_obs = good.clone();
     no_obs.observed_evm_state = None;
-    let r = verify_btc_usdt_arb_preflight(&no_obs);
+    let r = verify_btc_usdt_arb_preflight_at_time(&no_obs, 1_800_000_000);
     assert!(!r.verdict_safe_to_sign);
     assert!(r.failed_checks().iter().any(|c| c.id == "observed_evm_escrow_required"));
 
@@ -396,7 +395,7 @@ fn test_btc_usdt_arbitrum_preflight_happy_and_adversarial_matrix() {
     let mut doubled = good.clone();
     let bob_x: [u8; 32] = good.btc_locker_pubkey[1..33].try_into().unwrap();
     doubled.adaptor_point_t = AffinePoint::lift_x(&bob_x).unwrap();
-    let r = verify_btc_usdt_arb_preflight(&doubled);
+    let r = verify_btc_usdt_arb_preflight_at_time(&doubled, 1_800_000_000);
     assert!(!r.verdict_safe_to_sign);
     assert!(r.failed_checks().iter().any(|c| c.id == "commitments_and_rogue_key_guard"));
 }
@@ -449,7 +448,7 @@ fn test_shielded_vault_preflight_happy_and_adversarial_matrix() {
 fn test_mastercoin_preflight_cli_live_rpc_and_exit_codes() {
     let code = b"\x60\x80\x60\x40\x52MastercoinXmrEvmSwap:v1:live-mock";
     let code_hash = keccak256(code);
-    let now_unix = 1_800_000_000u64;
+    let now_unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     let t0_unix = now_unix + 2_700;
     let t1_unix = t0_unix + 72 * 600 + 93_600;
 
@@ -605,8 +604,6 @@ fn test_mastercoin_preflight_cli_live_rpc_and_exit_codes() {
             &hex::encode(&t_pt.to_compressed_bytes()),
             "--evm-refund-point",
             &hex::encode(&r_pt.to_compressed_bytes()),
-            "--now-unix",
-            &now_unix.to_string(),
             "--t0-unix",
             &t0_unix.to_string(),
             "--t1-unix",
@@ -665,8 +662,6 @@ fn test_mastercoin_preflight_cli_live_rpc_and_exit_codes() {
             &hex::encode(&t_pt.to_compressed_bytes()),
             "--evm-refund-point",
             &hex::encode(&r_pt.to_compressed_bytes()),
-            "--now-unix",
-            &now_unix.to_string(),
             "--t0-unix",
             &t0_unix.to_string(),
             "--t1-unix",
@@ -724,8 +719,6 @@ fn test_mastercoin_preflight_cli_live_rpc_and_exit_codes() {
             &hex::encode(&t_pt.to_compressed_bytes()),
             "--evm-refund-point",
             &hex::encode(&r_pt.to_compressed_bytes()),
-            "--now-unix",
-            &now_unix.to_string(),
             "--t0-unix",
             &t0_unix.to_string(),
             "--t1-unix",
@@ -783,8 +776,6 @@ fn test_mastercoin_preflight_cli_live_rpc_and_exit_codes() {
             &hex::encode(&t_pt.to_compressed_bytes()),
             "--evm-refund-point",
             &hex::encode(&r_pt.to_compressed_bytes()),
-            "--now-unix",
-            &now_unix.to_string(),
             "--t0-unix",
             &t0_unix.to_string(),
             "--t1-unix",
@@ -1109,4 +1100,128 @@ fn test_preflight_cli_rejects_malformed_flags_without_echoing_secrets() {
     let stderr = String::from_utf8_lossy(&pre.stderr);
     assert!(stderr.contains("raw adaptor secret"), "{stderr}");
     assert!(!stderr.contains(&secret), "pre-subcommand secret leaked: {stderr}");
+}
+
+// Regression tests for PR #1049 Grok FAIL 1-3 (BTC-EVM receipt / preflight clock).
+#[test]
+fn test_btc_usdt_arb_preflight_rejects_fake_rpc_and_future_clocks() {
+    let code_hash = keccak256(b"\x60\x80\x60\x40\x52MastercoinXmrEvmSwap:v1:clock");
+    let good = valid_btc_usdt_arb_input(code_hash);
+    let base_now = 1_800_000_000u64;
+    let stalled_ts = base_now - 1_860;
+
+    // RPC-copied clock: caller sets now_unix == stalled finalized ts so stall age is 0.
+    let mut rpc_copied = good.clone();
+    rpc_copied.observed_evm_state.as_mut().unwrap().finalized_block_timestamp = stalled_ts;
+    rpc_copied.observed_evm_state.as_mut().unwrap().stage = EvmSwapStage::Ready;
+    let r = verify_btc_usdt_arb_preflight_at_time(&rpc_copied, base_now);
+    assert!(!r.verdict_safe_to_sign, "RPC-copied clock must not hide stall:\n{}", r.render_human());
+    assert!(r.failed_checks().iter().any(|c| c.id == "l2_sequencer_freshness" || c.id == "local_clock_plausible"), "{}", r.render_human());
+
+    // Zero clock.
+    let mut zero = good.clone();
+    zero.observed_evm_state.as_mut().unwrap().finalized_block_timestamp = stalled_ts;
+    zero.observed_evm_state.as_mut().unwrap().stage = EvmSwapStage::Ready;
+    let r = verify_btc_usdt_arb_preflight_at_time(&zero, 0);
+    assert!(!r.verdict_safe_to_sign, "now_unix=0 must refuse:\n{}", r.render_human());
+    assert!(r.failed_checks().iter().any(|c| c.id == "l2_sequencer_freshness" || c.id == "local_clock_plausible"), "{}", r.render_human());
+
+    // Honest local now, stalled Ready head (lag 1860 > 1800).
+    let mut stalled = good.clone();
+    stalled.observed_evm_state.as_mut().unwrap().finalized_block_timestamp = stalled_ts;
+    stalled.observed_evm_state.as_mut().unwrap().stage = EvmSwapStage::Ready;
+    let r = verify_btc_usdt_arb_preflight_at_time(&stalled, base_now);
+    assert!(!r.verdict_safe_to_sign);
+    assert!(r.failed_checks().iter().any(|c| c.id == "l2_sequencer_freshness"), "{}", r.render_human());
+
+    // Future RPC timestamp: Pending, finalized = now+10000, t0 = now+2700, t1 leaves 38h after finalized.
+    let mut future = good.clone();
+    future.t0_unix = base_now + 2_700;
+    future.t1_unix = base_now + 10_000 + 72 * 600 + 93_600;
+    future.observed_evm_state.as_mut().unwrap().stage = EvmSwapStage::Pending;
+    future.observed_evm_state.as_mut().unwrap().finalized_block_timestamp = base_now + 10_000;
+    let r = verify_btc_usdt_arb_preflight_at_time(&future, base_now);
+    assert!(!r.verdict_safe_to_sign, "future RPC ts must refuse:\n{}", r.render_human());
+    assert!(r.failed_checks().iter().any(|c| c.id == "l2_sequencer_freshness" || c.id == "early_abort_pending_closure"), "{}", r.render_human());
+
+    // Pending within lead bound but local_now < t0: finalized == t0, local == t0-100.
+    let mut pending_early = good.clone();
+    pending_early.t0_unix = base_now + 2_700;
+    pending_early.t1_unix = pending_early.t0_unix + 72 * 600 + 93_600;
+    pending_early.observed_evm_state.as_mut().unwrap().stage = EvmSwapStage::Pending;
+    pending_early.observed_evm_state.as_mut().unwrap().finalized_block_timestamp = pending_early.t0_unix;
+    let pending_now = pending_early.t0_unix - 100; let r = verify_btc_usdt_arb_preflight_at_time(&pending_early, pending_now);
+    assert!(!r.verdict_safe_to_sign, "Pending with local_now < t0 must refuse:\n{}", r.render_human());
+    assert!(r.failed_checks().iter().any(|c| c.id == "early_abort_pending_closure"), "{}", r.render_human());
+
+    // Production entry samples SystemTime: stalled/future heads vs real clock refuse, fresh Ready passes.
+    let real_now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let mut prod = good.clone(); prod.t0_unix = real_now + 2_700; prod.t1_unix = prod.t0_unix + 72*600 + 93_600;
+    prod.observed_evm_state.as_mut().unwrap().stage = EvmSwapStage::Ready;
+    prod.observed_evm_state.as_mut().unwrap().finalized_block_timestamp = real_now - 1_860;
+    let r = verify_btc_usdt_arb_preflight(&prod); assert!(!r.verdict_safe_to_sign, "{}", r.render_human());
+    assert!(r.failed_checks().iter().any(|c| c.id == "l2_sequencer_freshness"));
+    prod.observed_evm_state.as_mut().unwrap().finalized_block_timestamp = real_now;
+    let r = verify_btc_usdt_arb_preflight(&prod); assert!(r.verdict_safe_to_sign, "{}", r.render_human());
+}
+
+fn btc_usdt_cli_args(now_flag: Option<String>, stage: &str, observed_ts: u64, t0: u64, t1: u64, code_hash: [u8; 32]) -> Vec<String> {
+    let bob_internal_pk = mul_g_ct(Scalar::from_u64(0x1111)).to_compressed_bytes();
+    let alice_btc_pk = mul_g_ct(Scalar::from_u64(0x1112)).to_compressed_bytes();
+    let bob_refund_x = mul_g_ct(Scalar::from_u64(0x2222)).x_only_bytes();
+    let btc_refund_addr = Address { network: WireNetwork::Mainnet, kind: AddressKind::P2tr(bob_refund_x) }.encode();
+    let t_pt = mul_g_ct(Scalar::from_u64(0x3333));
+    let r_pt = mul_g_ct(Scalar::from_u64(0x4444));
+    let depositor = commitment_from_secp_point(mul_g_ct(Scalar::from_u64(0x5555))).unwrap();
+    let recipient = commitment_from_secp_point(mul_g_ct(Scalar::from_u64(0x6666))).unwrap();
+    let mut a: Vec<String> = vec![
+        "btc-usdt-arb".into(), "--btc-network".into(), "mainnet".into(), "--chain-id".into(), "42161".into(),
+        "--asset".into(), "usdt".into(), "--escrow".into(), "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".into(),
+        "--btc-sats".into(), "150000".into(), "--evm-amount".into(), "150000000".into(),
+        "--approve-amount".into(), "150000000".into(), "--csv-blocks".into(), "72".into(),
+        "--depositor".into(), format!("0x{}", hex::encode(&depositor)),
+        "--recipient".into(), format!("0x{}", hex::encode(&recipient)),
+        "--btc-locker-pubkey".into(), hex::encode(&bob_internal_pk),
+        "--evm-depositor-btc-pubkey".into(), hex::encode(&alice_btc_pk),
+        "--btc-refund-xonly".into(), hex::encode(&bob_refund_x),
+        "--btc-refund-dest".into(), btc_refund_addr,
+        "--adaptor-point".into(), hex::encode(&t_pt.to_compressed_bytes()),
+        "--evm-refund-point".into(), hex::encode(&r_pt.to_compressed_bytes()),
+    ];
+    if let Some(n) = now_flag { a.push("--now-unix".into()); a.push(n); }
+    a.extend([
+        "--t0-unix".into(), t0.to_string(), "--t1-unix".into(), t1.to_string(),
+        "--expected-code-hash".into(), hex::encode(&code_hash),
+        "--observed-stage".into(), stage.into(),
+        "--observed-timestamp".into(), observed_ts.to_string(),
+        "--observed-code-hash".into(), hex::encode(&code_hash),
+        "--json".into(),
+    ]);
+    a
+}
+
+#[test]
+fn test_preflight_cli_btc_usdt_arb_clock_bypasses_refused() {
+    let bin = env!("CARGO_BIN_EXE_mastercoin-preflight");
+    let code_hash = keccak256(b"\x60\x80\x60\x40\x52MastercoinXmrEvmSwap:v1:cli-clock");
+    let base_now = 1_800_000_000u64;
+    let stalled_ts = base_now - 1_860;
+    let t0 = base_now + 2_700;
+    let t1 = t0 + 72 * 600 + 93_600;
+    // --now-unix 0 and --now-unix <RPC ts> must never exit 0 / SAFE_TO_SIGN.
+    for now_flag in ["0".to_string(), stalled_ts.to_string()] {
+        let out = Command::new(bin).args(btc_usdt_cli_args(Some(now_flag.clone()), "ready", stalled_ts, t0, t1, code_hash)).output().expect("run preflight cli");
+        assert_ne!(out.status.code(), Some(0), "--now-unix {now_flag} must not SAFE, stdout={}, stderr={}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(r#""verdict": "SAFE_TO_SIGN""#));
+    }
+    // Default CLI (no --now-unix) with future RPC Pending must exit 2.
+    let real_now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let fut_ts = real_now + 10_000;
+    let ft0 = real_now + 2_700;
+    let ft1 = fut_ts + 72 * 600 + 93_600;
+    let out = Command::new(bin).args(btc_usdt_cli_args(None, "pending", fut_ts, ft0, ft1, code_hash)).output().expect("run preflight cli future");
+    assert_eq!(out.status.code(), Some(2), "future RPC Pending must exit 2, stdout={}, stderr={}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("REFUSE_TO_SIGN"), "{stdout}");
+    assert!(stdout.contains("l2_sequencer_freshness") || stdout.contains("early_abort_pending_closure"), "{stdout}");
 }

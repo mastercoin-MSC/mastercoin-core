@@ -43,7 +43,7 @@ use mastercoin_swap::btc_evm_swap::{
 use mastercoin_swap::btc_rpc::BitcoinRpcClient;
 use mastercoin_swap::monero_leg::{keccak256, MoneroNetwork};
 use mastercoin_swap::safety_receipt::{
-    fetch_live_evm_escrow_state_for_swap, verify_btc_usdt_arb_preflight, verify_btc_xmr_preflight,
+    fetch_live_evm_escrow_state_for_swap, verify_btc_usdt_arb_preflight_at_time, verify_btc_xmr_preflight,
     BtcUsdtArbPreflightInput, ObservedEvmEscrowState,
 };
 use mastercoin_swap::secp340::{
@@ -470,7 +470,7 @@ fn test_fake_and_upgradeable_proxy_escrow_bytecode_refused_fail_closed() {
         kind: AddressKind::P2tr(terms.btc_locker_refund_xonly),
     }
     .encode();
-    let receipt = verify_btc_usdt_arb_preflight(&BtcUsdtArbPreflightInput {
+    let receipt = verify_btc_usdt_arb_preflight_at_time(&BtcUsdtArbPreflightInput {
         btc_network: TaprootNetwork::Mainnet,
         evm_chain_id: 42161,
         escrow: [0xEE; 20],
@@ -490,13 +490,12 @@ fn test_fake_and_upgradeable_proxy_escrow_bytecode_refused_fail_closed() {
         expected_btc_p2tr_address: None,
         adaptor_point_t: t_pt,
         evm_refund_point_r: r_pt,
-        now_unix: now,
         t0_unix: terms.t0_unix,
         t1_unix: terms.t1_unix,
         escrow_nonce: 1,
         expected_escrow_code_hash: Some(proxy_hash),
         observed_evm_state: Some(obs),
-    });
+    }, now);
     assert!(!receipt.verdict_safe_to_sign);
     assert!(receipt.failed_checks().iter().any(|c| c.id == "immutable_escrow_bytecode_pin"));
 }
@@ -741,8 +740,6 @@ fn test_blacklisted_recipient_escrow_depositor_and_paused_token_refused() {
             &hex::encode(&t_pt.to_compressed_bytes()),
             "--evm-refund-point",
             &hex::encode(&r_pt.to_compressed_bytes()),
-            "--now-unix",
-            &now.to_string(),
             "--t0-unix",
             &terms.t0_unix.to_string(),
             "--t1-unix",
@@ -852,6 +849,15 @@ fn test_l2_sequencer_stall_and_timelock_asymmetry_refused() {
     assert!(stall_err.to_string().contains("sequencer stall"), "got: {stall_err}");
     assert_eq!(*btc_sends.lock().unwrap(), 0);
 
+    // Pending lock check: finalized == t0 but local_now < t0 must refuse (PR #1049).
+    evm_state.lock().unwrap().stage = 1;
+    evm_state.lock().unwrap().block_timestamp = terms.t0_unix;
+    let pending_lock_err = btc_locker_verify_evm_and_fund_btc_at_time(&adapter, &btc_rpc, &bundle, &handle, t_pt, r_pt, terms.btc_amount_sats, terms.t0_unix - 100).expect_err("Pending with local_now < t0 must refuse");
+    assert!(pending_lock_err.to_string().contains("not irrevocably"), "got: {pending_lock_err}");
+    assert_eq!(*btc_sends.lock().unwrap(), 0);
+    evm_state.lock().unwrap().stage = 2;
+    evm_state.lock().unwrap().block_timestamp = stale_ts;
+
     // Preflight receipt also flags `l2_sequencer_freshness` FAIL
     let btc_refund_addr = Address {
         network: WireNetwork::Mainnet,
@@ -866,7 +872,7 @@ fn test_l2_sequencer_stall_and_timelock_asymmetry_refused() {
         code_hash,
         true,
     );
-    let receipt = verify_btc_usdt_arb_preflight(&BtcUsdtArbPreflightInput {
+    let receipt = verify_btc_usdt_arb_preflight_at_time(&BtcUsdtArbPreflightInput {
         btc_network: TaprootNetwork::Mainnet,
         evm_chain_id: 42161,
         escrow: [0xEE; 20],
@@ -886,13 +892,12 @@ fn test_l2_sequencer_stall_and_timelock_asymmetry_refused() {
         expected_btc_p2tr_address: None,
         adaptor_point_t: t_pt,
         evm_refund_point_r: r_pt,
-        now_unix: now,
         t0_unix: terms.t0_unix,
         t1_unix: terms.t1_unix,
         escrow_nonce: 1,
         expected_escrow_code_hash: Some(code_hash),
         observed_evm_state: Some(obs),
-    });
+    }, now);
     assert!(!receipt.verdict_safe_to_sign);
     assert!(receipt.failed_checks().iter().any(|c| c.id == "l2_sequencer_freshness"));
 }

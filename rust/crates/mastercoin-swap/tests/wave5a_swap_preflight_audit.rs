@@ -8,7 +8,7 @@ use mastercoin_swap::btc_evm_swap::{
     musig2_key_agg, BtcEvmSwapTerms,
 };
 use mastercoin_swap::safety_receipt::{
-    compute_btc_msc_swap_id, verify_btc_msc_preflight, verify_btc_usdt_arb_preflight,
+    compute_btc_msc_swap_id, verify_btc_msc_preflight, verify_btc_usdt_arb_preflight_at_time,
     BtcMscFundingOrder, BtcMscPreflightInput,
     BtcUsdtArbPreflightInput, ObservedEvmEscrowState, CANONICAL_ARBITRUM_ONE_USDT,
 };
@@ -79,7 +79,6 @@ fn swap_c1_preflight_enforces_bip327_musig2_and_rejects_unweighted_p_plus_t_addr
         expected_btc_p2tr_address: Some(musig2_desc.address.clone()),
         adaptor_point_t: t_pt,
         evm_refund_point_r: r_pt,
-        now_unix: now,
         t0_unix: t0,
         t1_unix: t1,
         escrow_nonce: 1,
@@ -95,7 +94,7 @@ fn swap_c1_preflight_enforces_bip327_musig2_and_rejects_unweighted_p_plus_t_addr
     };
 
     // 1. Honest BIP-327 MuSig2 address -> SAFE_TO_SIGN
-    let ok = verify_btc_usdt_arb_preflight(&base);
+    let ok = verify_btc_usdt_arb_preflight_at_time(&base, now);
     assert!(
         ok.verdict_safe_to_sign,
         "honest BIP-327 MuSig2 input must pass:\n{}",
@@ -105,7 +104,7 @@ fn swap_c1_preflight_enforces_bip327_musig2_and_rejects_unweighted_p_plus_t_addr
     // 2. Presenting the legacy unweighted (P_bob + T) address -> REFUSE_TO_SIGN
     let mut bad_legacy = base.clone();
     bad_legacy.expected_btc_p2tr_address = Some(legacy_desc.address);
-    let r = verify_btc_usdt_arb_preflight(&bad_legacy);
+    let r = verify_btc_usdt_arb_preflight_at_time(&bad_legacy, now);
     assert!(!r.verdict_safe_to_sign);
     assert!(r
         .failed_checks()
@@ -115,7 +114,7 @@ fn swap_c1_preflight_enforces_bip327_musig2_and_rejects_unweighted_p_plus_t_addr
     // 3. Single-party key collapse (P_bob == P_alice) -> REFUSE_TO_SIGN
     let mut same_key = base;
     same_key.evm_depositor_btc_pubkey = bob_pk;
-    let r = verify_btc_usdt_arb_preflight(&same_key);
+    let r = verify_btc_usdt_arb_preflight_at_time(&same_key, now);
     assert!(!r.verdict_safe_to_sign);
     assert!(r
         .failed_checks()
@@ -457,7 +456,6 @@ fn swap_c1_refund_key_and_bip327_encoding_fail_closed() {
         expected_btc_p2tr_address: Some(desc.address.clone()),
         adaptor_point_t: t_pt,
         evm_refund_point_r: r_pt,
-        now_unix: now,
         t0_unix: now + 2_700,
         t1_unix: now + 2_700 + 72 * 600 + 93_600,
         escrow_nonce: 1,
@@ -471,11 +469,11 @@ fn swap_c1_refund_key_and_bip327_encoding_fail_closed() {
             true,
         )),
     };
-    let ok = verify_btc_usdt_arb_preflight(&input);
+    let ok = verify_btc_usdt_arb_preflight_at_time(&input, now);
     assert!(ok.verdict_safe_to_sign, "{}", ok.render_human());
 
     input.btc_locker_refund_xonly = alice_x;
-    let r = verify_btc_usdt_arb_preflight(&input);
+    let r = verify_btc_usdt_arb_preflight_at_time(&input, now);
     assert!(!r.verdict_safe_to_sign);
     assert!(r
         .failed_checks()
