@@ -45,6 +45,10 @@ pub const MAX_CATALOG_FILE_BYTES: usize = 1024 * 1024;
 pub const MAX_CATALOG_ENTRIES: usize = 256;
 pub const MAX_LABEL_BYTES: usize = 64;
 pub const MAX_IMPORT_BYTES: usize = 256 * 1024;
+pub const MAX_ADDRESS_BYTES: usize = 4096;
+pub const MAX_DUMPWALLET_KEYS: usize = 4096;
+pub const MAX_BIP39_PASSPHRASE_BYTES: usize = 1024;
+pub const MAX_POOL_ADDR_BYTES: usize = 256;
 pub const MIN_CATALOG_PASSPHRASE_LEN: usize = 8;
 pub const WALLET_ID_LEN: usize = 16;
 
@@ -572,13 +576,20 @@ fn take<'a>(data: &'a [u8], off: &mut usize, n: usize) -> Result<&'a [u8], Strin
     Ok(s)
 }
 
-fn encode_secret(secret: &SecretPayload) -> Vec<u8> {
+fn checked_u16(n: usize, what: &str) -> Result<u16, String> {
+    u16::try_from(n).map_err(|_| format!("{what} exceeds u16 length"))
+}
+
+fn encode_secret(secret: &SecretPayload) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     match secret {
         SecretPayload::NativeSeed { seed, pool_addr } => {
+            if pool_addr.len() > MAX_POOL_ADDR_BYTES {
+                return Err("pool_addr too long".to_string());
+            }
             out.push(1);
             out.extend_from_slice(seed);
-            put_u16(&mut out, pool_addr.len() as u16);
+            put_u16(&mut out, checked_u16(pool_addr.len(), "pool_addr")?);
             out.extend_from_slice(pool_addr.as_bytes());
         }
         SecretPayload::Bip39 {
@@ -586,10 +597,16 @@ fn encode_secret(secret: &SecretPayload) -> Vec<u8> {
             passphrase,
             seed64,
         } => {
+            if passphrase.len() > MAX_BIP39_PASSPHRASE_BYTES {
+                return Err("bip39 passphrase too long".to_string());
+            }
             out.push(2);
-            put_u16(&mut out, phrase.len() as u16);
+            put_u16(&mut out, checked_u16(phrase.len(), "bip39 phrase")?);
             out.extend_from_slice(phrase.as_bytes());
-            put_u16(&mut out, passphrase.len() as u16);
+            put_u16(
+                &mut out,
+                checked_u16(passphrase.len(), "bip39 passphrase")?,
+            );
             out.extend_from_slice(passphrase.as_bytes());
             out.extend_from_slice(seed64);
         }
@@ -611,15 +628,24 @@ fn encode_secret(secret: &SecretPayload) -> Vec<u8> {
                 }
                 None => out.push(0),
             }
-            put_u16(&mut out, keys.len() as u16);
+            if keys.len() > MAX_DUMPWALLET_KEYS {
+                return Err("dumpwallet key count too large".to_string());
+            }
+            put_u16(&mut out, checked_u16(keys.len(), "dumpwallet key count")?);
             for (k, comp) in keys {
                 out.extend_from_slice(k);
                 out.push(u8::from(*comp));
             }
         }
         SecretPayload::WatchOnly { descriptor_or_xpub } => {
+            if descriptor_or_xpub.len() > MAX_ADDRESS_BYTES {
+                return Err("watch-only descriptor too long".to_string());
+            }
             out.push(6);
-            put_u16(&mut out, descriptor_or_xpub.len() as u16);
+            put_u16(
+                &mut out,
+                checked_u16(descriptor_or_xpub.len(), "watch-only descriptor")?,
+            );
             out.extend_from_slice(descriptor_or_xpub.as_bytes());
         }
         SecretPayload::Monero {
@@ -633,7 +659,7 @@ fn encode_secret(secret: &SecretPayload) -> Vec<u8> {
             put_u64(&mut out, *restore_height);
         }
     }
-    out
+    Ok(out)
 }
 
 fn decode_secret(kind: WalletKind, data: &[u8]) -> Result<SecretPayload, String> {
@@ -719,7 +745,7 @@ fn decode_secret(kind: WalletKind, data: &[u8]) -> Result<SecretPayload, String>
                 return Err("invalid dumpwallet master flag".to_string());
             };
             let n = u16::from_be_bytes(take(data, &mut off, 2)?.try_into().unwrap()) as usize;
-            if n > 4096 {
+            if n > MAX_DUMPWALLET_KEYS {
                 return Err("dumpwallet key count too large".to_string());
             }
             let mut keys = Vec::with_capacity(n);
@@ -785,13 +811,16 @@ fn serialize_plain(catalog: &WalletCatalog, key: &[u8; 32]) -> Result<Vec<u8>, S
         out.push(e.kind.tag());
         out.push(e.network.tag());
         out.push(e.rail.tag());
-        put_u16(&mut out, e.label.len() as u16);
+        put_u16(&mut out, checked_u16(e.label.len(), "label")?);
         out.extend_from_slice(e.label.as_bytes());
-        put_u16(&mut out, e.address.len() as u16);
+        if e.address.len() > MAX_ADDRESS_BYTES {
+            return Err("address too long".to_string());
+        }
+        put_u16(&mut out, checked_u16(e.address.len(), "address")?);
         out.extend_from_slice(e.address.as_bytes());
         let mut nonce = [0u8; 12];
         read_os_random(&mut nonce);
-        let mut pt = encode_secret(&e.secret);
+        let mut pt = encode_secret(&e.secret)?;
         let aad = inner_aad(&e.id, e.kind, e.network, e.rail);
         let (ct, tag) = aead_seal(key, &nonce, &aad, &pt)?;
         zeroize_bytes(&mut pt);
@@ -838,7 +867,7 @@ fn deserialize_plain(
             .map_err(|_| "invalid label utf8".to_string())?
             .to_string();
         let alen = u16::from_be_bytes(take(data, &mut off, 2)?.try_into().unwrap()) as usize;
-        if alen > 256 {
+        if alen > MAX_ADDRESS_BYTES {
             return Err("address too long".to_string());
         }
         let address = std::str::from_utf8(take(data, &mut off, alen)?)
@@ -1217,7 +1246,7 @@ fn parse_dumpwallet_keys(
     raw: &str,
 ) -> Result<(Option<[u8; 78]>, Vec<([u8; 32], bool)>, Network), String> {
     let mut hd_master = None;
-    let mut keys = Vec::new();
+    let mut keys: Vec<([u8; 32], bool)> = Vec::new();
     let mut network: Option<Network> = None;
     let mut saw = false;
     for line in raw.lines() {
@@ -1270,6 +1299,16 @@ fn parse_dumpwallet_keys(
             let mut key = [0u8; 32];
             key.copy_from_slice(&payload[1..33]);
             zeroize_bytes(&mut payload);
+            if keys.len() >= MAX_DUMPWALLET_KEYS {
+                zeroize_bytes(&mut key);
+                for (k, _) in keys.iter_mut() {
+                    zeroize_bytes(k.as_mut());
+                }
+                if let Some(ext) = hd_master.as_mut() {
+                    zeroize_bytes(ext.as_mut());
+                }
+                return Err("dumpwallet key count too large".to_string());
+            }
             keys.push((key, sk.compressed));
         }
     }
@@ -1373,6 +1412,11 @@ impl WalletCatalog {
             return Err(format!(
                 "import payload exceeds maximum size ({MAX_IMPORT_BYTES} bytes)"
             ));
+        }
+        if let Some(pass) = req.bip39_passphrase {
+            if pass.len() > MAX_BIP39_PASSPHRASE_BYTES {
+                return Err("bip39 passphrase too long".to_string());
+            }
         }
         let label = validate_label(req.label)?;
         if self.entries.iter().any(|e| e.label == label) {
@@ -1948,6 +1992,12 @@ fn migrate_mcw1_seed(
     label: &str,
     network: BoundNetwork,
 ) -> Result<WalletPublicMeta, String> {
+    if catalog.entries.len() >= MAX_CATALOG_ENTRIES {
+        return Err("catalog is full".to_string());
+    }
+    if pool_addr.len() > MAX_POOL_ADDR_BYTES {
+        return Err("pool_addr too long".to_string());
+    }
     let label = validate_label(label)?;
     if catalog.entries.iter().any(|e| e.label == label) {
         return Err("label already exists; refusing to overwrite".to_string());
@@ -2033,7 +2083,7 @@ pub(crate) fn catalog_bytes_with_swapped_entries(
         plain.extend_from_slice(e.address.as_bytes());
         let mut inner_nonce = [0u8; 12];
         read_os_random(&mut inner_nonce);
-        let mut pt = encode_secret(&src.secret);
+        let mut pt = encode_secret(&src.secret)?;
         let aad = inner_aad(&e.id, e.kind, e.network, e.rail);
         let (ct, tag) = aead_seal(&key, &inner_nonce, &aad, &pt)?;
         zeroize_bytes(&mut pt);
@@ -2397,6 +2447,75 @@ mod tests {
         // before spending memory.
         raw[6..10].copy_from_slice(&(MAX_ARGON2_M_COST_KIB + 1).to_be_bytes());
         assert!(decrypt_catalog_bytes(&raw, PASS).is_err());
+    }
+
+    #[test]
+    fn persist_bounds_refuse_unloadable_catalogs() {
+        let xpub = "xpub661MyMwAqRbcFtXgS5sYJABqqG9YLmC4Q1Rdap9gSE8NqtwybGhePY2gZ29ESFjqJoCu1Rupje8YtGqsefD265TMg7usUDFdp6W1EGMcet8";
+        let desc = format!("wsh(sortedmulti(2,{xpub},{xpub},{xpub}))");
+        assert!(desc.len() > 256, "fixture must exceed the old 256-byte read cap");
+        let mut cat = WalletCatalog::new_for_test();
+        let meta = cat
+            .add(add_req("msig", BoundNetwork::BitcoinMainnet, &desc))
+            .unwrap();
+        let loaded = decrypt_catalog_bytes(&encrypt_catalog_bytes(&cat, PASS).unwrap(), PASS).unwrap();
+        assert_eq!(loaded.list()[0].id, meta.id);
+        assert_eq!(loaded.list()[0].address, desc);
+
+        let long_pass = "p".repeat(MAX_BIP39_PASSPHRASE_BYTES + 1);
+        let mut req = add_req("hd", BoundNetwork::BitcoinMainnet, ABANDON);
+        req.bip39_passphrase = Some(&long_pass);
+        assert!(cat.add(req).unwrap_err().contains("too long"));
+
+        let mut dump = String::from("# Wallet dump created by Mastercoin Core v24.1\n");
+        for i in 1..=(MAX_DUMPWALLET_KEYS + 1) {
+            let mut payload = vec![0x80u8];
+            let mut key = [0u8; 32];
+            key[28..].copy_from_slice(&(i as u32).to_be_bytes());
+            if key.iter().all(|&b| b == 0) {
+                key[31] = 1;
+            }
+            payload.extend_from_slice(&key);
+            payload.push(0x01);
+            dump.push_str(&mastercoin_wire::base58::encode_check(&payload));
+            dump.push('\n');
+        }
+        assert!(cat
+            .add(add_req("dump", BoundNetwork::BitcoinMainnet, &dump))
+            .unwrap_err()
+            .contains("too large"));
+
+        let mut full = WalletCatalog::new_for_test();
+        for i in 0..MAX_CATALOG_ENTRIES {
+            let secret = format!("{:064x}", i + 1);
+            full.add(AddWalletRequest {
+                label: &format!("n{i}"),
+                network: BoundNetwork::BitcoinRegtest,
+                secret: &secret,
+                bip39_passphrase: None,
+                explicit_chain: Some("mastercoin"),
+                restore_height: None,
+                monero_view_hex: None,
+            })
+            .unwrap();
+        }
+        let dir = tmp_dir();
+        let mcw = dir.join("legacy.mcw");
+        fs::write(
+            &mcw,
+            encrypt_wallet_bytes(&[0x42u8; 32], "127.0.0.1:18700", PASS, 1_000).unwrap(),
+        )
+        .unwrap();
+        assert!(migrate_mcw1(
+            &mut full,
+            &mcw,
+            PASS,
+            "overflow",
+            BoundNetwork::BitcoinRegtest
+        )
+        .unwrap_err()
+        .contains("full"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
