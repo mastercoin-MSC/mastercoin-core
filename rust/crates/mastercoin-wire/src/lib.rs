@@ -6,6 +6,7 @@
 pub mod address;
 pub mod base58;
 pub mod bip39;
+pub mod bonsai_sig;
 pub mod ductor_anchor;
 pub mod dust;
 pub mod error;
@@ -26,6 +27,14 @@ pub mod vsize;
 pub mod wallet_import;
 
 pub use address::{Address, AddressKind, Network};
+pub use bonsai_sig::{
+    bonsai_hqk_auth_digest, bonsai_param_hash, verify_bonsai_signature, BonsaiKeypair,
+    BonsaiProfile, BonsaiPublicKey, BonsaiSignature, BONSAI_AUTH_PATH_BYTES, BONSAI_FORS_A,
+    BONSAI_FORS_BITS, BONSAI_FORS_K, BONSAI_FORS_SIG_BYTES, BONSAI_HT_LAYERS,
+    BONSAI_HT_TOTAL_HEIGHT, BONSAI_LAYER_HEIGHTS, BONSAI_MAX_CTX_LEN, BONSAI_N, BONSAI_PK_BYTES,
+    BONSAI_REGULAR_LIVE_HEIGHTS, BONSAI_SIG_BYTES, BONSAI_WOTS_CHAINS, BONSAI_WOTS_LAYER_BYTES,
+    BONSAI_WOTS_TARGET_SUM, BONSAI_WOTS_W,
+};
 pub use ductor_anchor::{
     ductor_merkle_leaf, ductor_merkle_node, ductor_merkle_path, ductor_merkle_path_root,
     ductor_merkle_root, ductor_merkle_split, ductor_profile_digest, is_canonical_chain_hash,
