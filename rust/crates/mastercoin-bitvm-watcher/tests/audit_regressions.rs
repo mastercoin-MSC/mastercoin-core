@@ -104,9 +104,18 @@ fn claim_payload(
 }
 
 fn record_burn(engine: &mut WatcherEngine<ClementineBitVm2Adapter>, burn: [u8; 32]) {
+    record_burn_for(engine, burn, BridgeInstanceId([0xA1; 32]));
+}
+
+fn record_burn_for(
+    engine: &mut WatcherEngine<ClementineBitVm2Adapter>,
+    burn: [u8; 32],
+    instance_id: BridgeInstanceId,
+) {
     engine
         .record_l1_peg_out(PegOutRecord {
             burn_txid: burn,
+            instance_id,
             property_id: 100,
             amount_sats: CLEMENTINE_DEFAULT_TRANCHE_SATS,
             btc_destination: DEST.into(),
@@ -176,6 +185,7 @@ fn c1_self_attested_equal_states_are_not_clean() {
         .unwrap();
     let pegs = [PegOutRecord {
         burn_txid: burn,
+        instance_id: instance,
         property_id: 100,
         amount_sats: CLEMENTINE_DEFAULT_TRANCHE_SATS,
         btc_destination: DEST.into(),
@@ -368,6 +378,7 @@ fn h2_recheck_refuses_clean_chunk_zero_and_corrupt_index() {
         .unwrap();
     let pegs = [PegOutRecord {
         burn_txid: burn,
+        instance_id: instance,
         property_id: 100,
         amount_sats: CLEMENTINE_DEFAULT_TRANCHE_SATS,
         btc_destination: DEST.into(),
@@ -510,7 +521,7 @@ fn h6_state_machine_and_settle_overflow_keep_reservation() {
     let mut engine = engine();
     let instance = BridgeInstanceId([0x21; 32]);
     let burn = [0x23; 32];
-    record_burn(&mut engine, burn);
+    record_burn_for(&mut engine, burn, instance);
     let mut bad = honest_bundle(instance, burn);
     bad.chunks[1].output_state = [0xEE; 32];
     let claim = claim_payload(instance, burn, bad.compute_assert_root());
@@ -650,6 +661,7 @@ fn m1_bech32_case_does_not_false_flag_honest_claim() {
         .unwrap();
     let pegs = [PegOutRecord {
         burn_txid: burn,
+        instance_id: instance,
         property_id: 100,
         amount_sats: CLEMENTINE_DEFAULT_TRANCHE_SATS,
         btc_destination: DEST.into(),
@@ -739,6 +751,25 @@ fn qa_honest_chunks_missing_burn_are_not_broadcastable_disproofs() {
             &BTreeSet::new()
         )
         .is_err());
+
+    // Unsolved on-chain: window expiry must not relabel this as a handled claim,
+    // and broadcast must stay refused because there is no chunk disproof.
+    let after_window = 1_700_000_000 + CLEMENTINE_CHALLENGE_WINDOW_SECS + 1;
+    engine.expire_closed_windows(after_window);
+    assert!(matches!(
+        engine.claim(id).unwrap().state,
+        ClaimState::ClaimFraudNoChunkDisproof { .. }
+    ));
+    struct DeadRelay;
+    impl mastercoin_bitvm_watcher::NonStandardRelay for DeadRelay {
+        fn submit(&mut self, _path: &MinerRelayPath, _raw_tx: &[u8]) -> Result<[u8; 32], String> {
+            panic!("missing-burn fraud must not be broadcast");
+        }
+    }
+    let mut relay = DeadRelay;
+    assert!(engine
+        .broadcast_disproof(id, true, 0, &mut relay, after_window)
+        .is_err());
 }
 
 #[test]
@@ -755,14 +786,29 @@ fn qa_reorg_cannot_clean_verify_the_same_burn_twice() {
 
     // Drop the burn record while the clean claim survives, then reconfirm the burn.
     engine.reorg_drop_burns_above(50);
-    assert_eq!(engine.consumed_burn(&burn), Some(first));
+    assert!(
+        engine.consumed_burn(&burn).is_none(),
+        "dropping the burn must free a VerifiedClean consumption"
+    );
+    assert!(
+        !matches!(
+            engine.claim(first).unwrap().state,
+            ClaimState::VerifiedClean { .. }
+        ),
+        "VerifiedClean must not stand after its burn is reorged away"
+    );
     record_burn(&mut engine, burn);
+    let v_again = engine
+        .verify_and_prepare_disproof(first, 1_700_000_300)
+        .unwrap()
+        .0;
+    assert!(matches!(v_again, ClaimVerdict::Clean { .. }));
 
     let second = ClaimId([0x82; 32]);
     let v2 = drive_verify(&mut engine, second, &claim, &bundle);
     assert!(
         matches!(v2, ClaimVerdict::Fraudulent { .. }),
-        "reconfirmed burn must stay consumed by the surviving clean claim, got {v2:?}"
+        "reconfirmed burn must stay consumed by the re-verified clean claim, got {v2:?}"
     );
 }
 
@@ -774,6 +820,7 @@ fn qa_burn_confirmed_after_claim_cannot_verify_clean() {
     engine
         .record_l1_peg_out(PegOutRecord {
             burn_txid: burn,
+            instance_id: instance,
             property_id: 100,
             amount_sats: CLEMENTINE_DEFAULT_TRANCHE_SATS,
             btc_destination: DEST.into(),
@@ -792,7 +839,7 @@ fn qa_window_expiry_does_not_relabel_broadcast_disputes() {
     let mut engine = engine();
     let instance = BridgeInstanceId([0x21; 32]);
     let burn = [0x23; 32];
-    record_burn(&mut engine, burn);
+    record_burn_for(&mut engine, burn, instance);
     let mut bad = honest_bundle(instance, burn);
     bad.chunks[1].output_state = [0xEE; 32];
     let claim = claim_payload(instance, burn, bad.compute_assert_root());
@@ -823,6 +870,152 @@ fn qa_window_expiry_does_not_relabel_broadcast_disputes() {
         .resolve_dispute(id, true, 1_000_000, 0, after_window + 1)
         .unwrap();
     assert_eq!(engine.capital().snapshot().reserved_dispute_sats, 0);
+}
+
+struct OkRelay;
+impl mastercoin_bitvm_watcher::NonStandardRelay for OkRelay {
+    fn submit(&mut self, _path: &MinerRelayPath, raw_tx: &[u8]) -> Result<[u8; 32], String> {
+        Ok(mastercoin_wire::hash::sha256(raw_tx))
+    }
+}
+
+#[test]
+fn expired_unchallenged_claim_consumes_burn_across_restart() {
+    let mut engine = engine();
+    let instance = BridgeInstanceId([0xA1; 32]);
+    let burn = [0xC3; 32];
+    record_burn(&mut engine, burn);
+    let bundle = honest_bundle(instance, burn);
+    let claim = claim_payload(instance, burn, bundle.compute_assert_root());
+    let first = ClaimId([0xA1; 32]);
+    engine
+        .observe_claim(first, &claim.encode().unwrap(), 200, 1_700_000_000)
+        .unwrap();
+    let after_window = 1_700_000_000 + CLEMENTINE_CHALLENGE_WINDOW_SECS + 1;
+    engine.expire_closed_windows(after_window);
+    assert!(matches!(
+        engine.claim(first).unwrap().state,
+        ClaimState::WindowExpiredUnchallenged
+    ));
+    assert_eq!(engine.consumed_burn(&burn), Some(first));
+
+    let path = std::env::temp_dir().join(format!(
+        "mcbc-expire-{}-{}.bin",
+        std::process::id(),
+        after_window
+    ));
+    engine.save_consumed_burns(&path).unwrap();
+
+    let mut restarted = self::engine();
+    restarted.load_consumed_burns(&path).unwrap();
+    record_burn(&mut restarted, burn);
+    let v = drive_verify(&mut restarted, ClaimId([0xA2; 32]), &claim, &bundle);
+    assert!(
+        matches!(v, ClaimVerdict::Fraudulent { .. }),
+        "restarted watcher must reject a second claim of an expired burn, got {v:?}"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn lost_dispute_consumes_burn_and_won_dispute_does_not() {
+    let instance = BridgeInstanceId([0xA1; 32]);
+    let burn = [0xC3; 32];
+    let mut bad = honest_bundle(instance, burn);
+    bad.chunks[1].output_state = [0xEE; 32];
+    let bad_claim = claim_payload(instance, burn, bad.compute_assert_root());
+
+    let mut lost = engine();
+    record_burn(&mut lost, burn);
+    let lost_id = ClaimId([0xB1; 32]);
+    let v = drive_verify(&mut lost, lost_id, &bad_claim, &bad);
+    assert!(matches!(v, ClaimVerdict::Fraudulent { .. }));
+    let mut relay = OkRelay;
+    lost.broadcast_disproof(lost_id, true, 0, &mut relay, 1_700_000_400)
+        .unwrap();
+    lost.resolve_dispute(lost_id, false, 1_000_000, 0, 1_700_000_500)
+        .unwrap();
+    assert_eq!(lost.consumed_burn(&burn), Some(lost_id));
+
+    let path = std::env::temp_dir().join(format!("mcbc-lost-{}-{}.bin", std::process::id(), 1));
+    lost.save_consumed_burns(&path).unwrap();
+    let mut restarted = self::engine();
+    restarted.load_consumed_burns(&path).unwrap();
+    record_burn(&mut restarted, burn);
+    let honest = honest_bundle(instance, burn);
+    let honest_claim = claim_payload(instance, burn, honest.compute_assert_root());
+    let v2 = drive_verify(&mut restarted, ClaimId([0xB2; 32]), &honest_claim, &honest);
+    assert!(
+        matches!(v2, ClaimVerdict::Fraudulent { .. }),
+        "lost dispute must keep the burn consumed after restart, got {v2:?}"
+    );
+    let _ = std::fs::remove_file(&path);
+
+    let mut won = engine();
+    record_burn(&mut won, burn);
+    let won_id = ClaimId([0xB3; 32]);
+    let v = drive_verify(&mut won, won_id, &bad_claim, &bad);
+    assert!(matches!(v, ClaimVerdict::Fraudulent { .. }));
+    let mut relay = OkRelay;
+    won.broadcast_disproof(won_id, true, 0, &mut relay, 1_700_000_400)
+        .unwrap();
+    won.resolve_dispute(won_id, true, 1_000_000, 0, 1_700_000_500)
+        .unwrap();
+    assert!(
+        won.consumed_burn(&burn).is_none(),
+        "won dispute must leave the burn available"
+    );
+    let v_clean = drive_verify(&mut won, ClaimId([0xB4; 32]), &honest_claim, &honest);
+    assert!(matches!(v_clean, ClaimVerdict::Clean { .. }));
+}
+
+#[test]
+fn peg_out_conflicts_and_wrong_instance_are_rejected() {
+    let mut engine = engine();
+    let instance = BridgeInstanceId([0xA1; 32]);
+    let other = BridgeInstanceId([0xA2; 32]);
+    let burn = [0xC3; 32];
+    record_burn(&mut engine, burn);
+    let conflict = engine.record_l1_peg_out(PegOutRecord {
+        burn_txid: burn,
+        instance_id: instance,
+        property_id: 100,
+        amount_sats: CLEMENTINE_DEFAULT_TRANCHE_SATS + 1,
+        btc_destination: DEST.into(),
+        l1_height: 100,
+        confirmations: 7,
+    });
+    assert!(conflict.is_err(), "conflicting amount must be rejected");
+    let dest_conflict = engine.record_l1_peg_out(PegOutRecord {
+        burn_txid: burn,
+        instance_id: instance,
+        property_id: 100,
+        amount_sats: CLEMENTINE_DEFAULT_TRANCHE_SATS,
+        btc_destination: "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn".into(),
+        l1_height: 100,
+        confirmations: 7,
+    });
+    assert!(
+        dest_conflict.is_err(),
+        "conflicting destination must be rejected"
+    );
+
+    let bundle = honest_bundle(other, burn);
+    let claim = claim_payload(other, burn, bundle.compute_assert_root());
+    let v = drive_verify(&mut engine, ClaimId([0xC1; 32]), &claim, &bundle);
+    assert!(
+        matches!(v, ClaimVerdict::Fraudulent { .. }),
+        "burn bound to another instance must not clean-verify, got {v:?}"
+    );
+}
+
+#[test]
+fn corrupt_consumed_burn_snapshot_is_refused() {
+    let mut engine = engine();
+    let path = std::env::temp_dir().join(format!("mcbc-bad-{}.bin", std::process::id()));
+    std::fs::write(&path, b"not-a-snapshot").unwrap();
+    assert!(engine.load_consumed_burns(&path).is_err());
+    let _ = std::fs::remove_file(&path);
 }
 
 // Silence unused import if PublicStatusPayload is only used through engine.

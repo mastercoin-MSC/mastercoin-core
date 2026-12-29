@@ -10,6 +10,12 @@
 //! 1-of-n honesty assumption** — never "trustless." A Federation `m-of-n`
 //! bridge is **custodial on the `m-of-n` signer quorum**. Both disclosures are
 //! emitted explicitly in every public status report and verification receipt.
+//!
+//! The live regtest path is `dispute_slice`: observe a confirmed Assert from
+//! the `mastercoin-bitvm` pre-signed graph and broadcast Disprove for a false
+//! ADD. The Clementine adapter still cannot produce an on-chain disproof for a
+//! claim whose chunks are honest and whose L1 burn is missing. That gap is
+//! unsolved here and is not wired to a real node.
 
 #![forbid(unsafe_code)]
 
@@ -18,8 +24,10 @@ pub mod budget;
 pub mod bundle;
 pub mod capital;
 pub mod claim_format;
+pub mod dispute_slice;
 pub mod ledger;
 pub mod mbtc_bridge;
+pub mod rpc;
 pub mod types;
 pub mod watcher;
 
@@ -51,6 +59,10 @@ pub use claim_format::{
     CLEMENTINE_DEFAULT_TRANCHE_SATS, CLEMENTINE_DISPROOF_MAGIC, CLEMENTINE_FIXED_CHUNK_COUNT,
     MAX_ASSERT_CHUNKS,
 };
+pub use dispute_slice::{
+    decode_asserted_claim, prepare_disprove_tx, ChallengeOutcome, DisputeSliceWatcher,
+    ObservedAssertion, MAX_ASSERTION_SCAN_BLOCKS,
+};
 pub use ledger::{
     escape_json, ClaimLedger, DataUnavailableFlag, GracefulExitManager, GracefulExitNotice,
     LedgerEntry, LedgerEvent, PublicStatusPayload, SignedStatusReport, DEAD_MAN_SILENCE_SECS,
@@ -62,11 +74,12 @@ pub use mbtc_bridge::{
     MbtcPropertyProfile, MbtcVerificationReceipt, FULL_BACKING_BPS, MAX_FEDERATION_SIGNERS,
     MIN_FEDERATION_THRESHOLD,
 };
+pub use rpc::LoopbackRpc;
 pub use types::{
     BridgeInstanceId, BundleHash, BundleProvenance, ClaimId, ClaimState, ClaimVerdict,
     DataEscalationStage, KeyDomainConfig, OperatorId, PegOutRecord, TrustDisclosure, WatcherError,
 };
 pub use watcher::{
-    TrackedClaim, WatcherEngine, MAX_MISSING_DETAIL_BYTES, MAX_PEG_OUT_RECORDS,
-    MIN_OBSERVE_CONFIRMATIONS,
+    TrackedClaim, WatcherEngine, CONSUMED_BURN_SNAPSHOT_MAGIC, CONSUMED_BURN_SNAPSHOT_VERSION,
+    MAX_MISSING_DETAIL_BYTES, MAX_PEG_OUT_RECORDS, MIN_OBSERVE_CONFIRMATIONS,
 };

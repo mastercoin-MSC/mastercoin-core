@@ -212,6 +212,7 @@ fn run_drill() -> Result<(), String> {
     engine
         .record_l1_peg_out(PegOutRecord {
             burn_txid,
+            instance_id,
             property_id: 100,
             amount_sats: CLEMENTINE_DEFAULT_TRANCHE_SATS,
             btc_destination: dest.into(),

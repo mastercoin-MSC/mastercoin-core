@@ -9,3 +9,4 @@ description = "Zero-dependency BitVM2/BitVM3 bridge-agnostic watcher/challenger 
 [dependencies]
 mastercoin-wire = { path = "../mastercoin-wire" }
 mastercoin-tx = { path = "../mastercoin-tx" }
+mastercoin-bitvm = { path = "../mastercoin-bitvm" }

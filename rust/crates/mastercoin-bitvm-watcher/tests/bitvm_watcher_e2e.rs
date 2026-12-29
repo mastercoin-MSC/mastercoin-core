@@ -141,6 +141,7 @@ fn honest_and_fraudulent_bitvm2_claims_full_lifecycle_with_signed_status_and_anc
     engine
         .record_l1_peg_out(PegOutRecord {
             burn_txid,
+            instance_id,
             property_id: 100,
             amount_sats: CLEMENTINE_DEFAULT_TRANCHE_SATS,
             btc_destination: DEST.into(),
@@ -151,6 +152,7 @@ fn honest_and_fraudulent_bitvm2_claims_full_lifecycle_with_signed_status_and_anc
     engine
         .record_l1_peg_out(PegOutRecord {
             burn_txid: fraud_burn,
+            instance_id,
             property_id: 100,
             amount_sats: CLEMENTINE_DEFAULT_TRANCHE_SATS,
             btc_destination: DEST.into(),
@@ -432,6 +434,7 @@ fn key_separation_float_alert_all_relay_failure_and_graceful_exit_rules() {
     engine
         .record_l1_peg_out(PegOutRecord {
             burn_txid: burn,
+            instance_id,
             property_id: 100,
             amount_sats: CLEMENTINE_DEFAULT_TRANCHE_SATS,
             btc_destination: DEST.into(),
@@ -587,6 +590,7 @@ fn false_positive_disproof_recheck_refuses_clean_chunk() {
         .unwrap();
     let pegs = [PegOutRecord {
         burn_txid: burn,
+        instance_id,
         property_id: 100,
         amount_sats: CLEMENTINE_DEFAULT_TRANCHE_SATS,
         btc_destination: DEST.into(),

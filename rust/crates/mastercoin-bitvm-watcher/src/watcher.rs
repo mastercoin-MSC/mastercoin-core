@@ -1,6 +1,7 @@
 //! Bridge-agnostic `WatcherEngine<A: ClaimFormatAdapter>` implementing the full
 //! BitVM watcher/challenger lifecycle (BITVM-WATCHER-DESIGN.md §§1–8).
 
+use crate::addr::network_byte;
 use crate::budget::{
     broadcast_parallel, BudgetAlert, DeadlineScheduler, FeeRelayPolicy, NonStandardRelay,
     ParallelRelayReport, PipelineStep,
@@ -17,7 +18,10 @@ use crate::types::{
     KeyDomainConfig, PegOutRecord, WatcherError,
 };
 use mastercoin_tx::crypto::SecretKey;
+use mastercoin_wire::hash::sha256;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
 
 /// Cap on independently recorded L1 peg-out burns (M-3).
 pub const MAX_PEG_OUT_RECORDS: usize = 100_000;
@@ -25,6 +29,19 @@ pub const MAX_PEG_OUT_RECORDS: usize = 100_000;
 pub const MAX_MISSING_DETAIL_BYTES: usize = 512;
 /// Minimum confirmations before a claim or burn is treated as observed (M-2).
 pub const MIN_OBSERVE_CONFIRMATIONS: u64 = 1;
+/// Magic for the durable consumed-burn snapshot (`"MCBC"`).
+pub const CONSUMED_BURN_SNAPSHOT_MAGIC: &[u8; 4] = b"MCBC";
+/// Snapshot format version.
+pub const CONSUMED_BURN_SNAPSHOT_VERSION: u8 = 1;
+const CONSUMED_BURN_ENTRY_LEN: usize = 32 + 32 + 8;
+const MAX_CONSUMED_BURN_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Burn consumed because the operator withdrawal stood.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ConsumedBurn {
+    claim_id: ClaimId,
+    confirmed_height: u64,
+}
 
 /// Tracked claim record held by `WatcherEngine`.
 #[derive(Clone, Debug)]
@@ -48,7 +65,7 @@ pub struct WatcherEngine<A: ClaimFormatAdapter> {
     exit_mgr: GracefulExitManager,
     claims: BTreeMap<ClaimId, TrackedClaim>,
     peg_outs: BTreeMap<[u8; 32], PegOutRecord>,
-    consumed_burns: BTreeMap<[u8; 32], ClaimId>,
+    consumed_burns: BTreeMap<[u8; 32], ConsumedBurn>,
     /// v1 human-confirmation gate for disproof broadcast (§8.1).
     require_human_broadcast_confirm: bool,
     verification_fee_per_claim_sats: u64,
@@ -131,7 +148,27 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
     }
 
     pub fn consumed_burn(&self, burn_txid: &[u8; 32]) -> Option<ClaimId> {
-        self.consumed_burns.get(burn_txid).copied()
+        self.consumed_burns.get(burn_txid).map(|c| c.claim_id)
+    }
+
+    /// Mark a burn consumed because the operator withdrawal stands.
+    /// The first consuming claim is kept if the burn is already recorded.
+    fn consume_burn(&mut self, burn_txid: [u8; 32], claim_id: ClaimId, confirmed_height: u64) {
+        self.consumed_burns
+            .entry(burn_txid)
+            .or_insert(ConsumedBurn {
+                claim_id,
+                confirmed_height,
+            });
+    }
+
+    fn claim_consumes_burn(state: &ClaimState) -> bool {
+        matches!(
+            state,
+            ClaimState::VerifiedClean { .. }
+                | ClaimState::WindowExpiredUnchallenged
+                | ClaimState::DisputeResolved { won: false, .. }
+        )
     }
 
     fn peg_out_slice(&self) -> Vec<PegOutRecord> {
@@ -157,6 +194,11 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
                 "peg-out burn_txid must be non-zero".into(),
             ));
         }
+        if record.instance_id.0 == [0u8; 32] {
+            return Err(WatcherError::InvalidInput(
+                "peg-out instance_id must be non-zero".into(),
+            ));
+        }
         if record.amount_sats == 0 {
             return Err(WatcherError::InvalidInput(
                 "peg-out amount_sats must be > 0".into(),
@@ -169,6 +211,15 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
         }
         crate::addr::reject_forbidden_destination(&record.btc_destination, self.keys.network)?;
         if let Some(existing) = self.peg_outs.get_mut(&record.burn_txid) {
+            if existing.instance_id != record.instance_id
+                || existing.property_id != record.property_id
+                || existing.amount_sats != record.amount_sats
+                || existing.btc_destination != record.btc_destination
+            {
+                return Err(WatcherError::InvalidInput(
+                    "conflicting peg-out record for the same burn_txid".into(),
+                ));
+            }
             if record.confirmations > existing.confirmations {
                 existing.confirmations = record.confirmations;
             }
@@ -204,8 +255,10 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
             if let Some(claim) = self.claims.remove(&id) {
                 self.scheduler.remove_claim(id);
                 self.exit_mgr.mark_tail_claim_resolved(id);
-                if matches!(claim.state, ClaimState::VerifiedClean { .. }) {
+                if Self::claim_consumes_burn(&claim.state) {
                     self.consumed_burns.remove(&claim.parsed.asserted_burn_txid);
+                }
+                if matches!(claim.state, ClaimState::VerifiedClean { .. }) {
                     self.verified_clean_count = self.verified_clean_count.saturating_sub(1);
                 }
                 if matches!(claim.state, ClaimState::DisputeBroadcast { .. }) {
@@ -214,28 +267,72 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
             }
         }
         self.peg_outs.retain(|_, p| p.l1_height <= new_tip);
-        // Keep the consumed marker while the claim that spent the burn survives.
-        // Drop it only when that consuming claim is gone.
-        self.consumed_burns.retain(|_, claim_id| {
-            self.claims
-                .get(claim_id)
-                .map(|c| matches!(c.state, ClaimState::VerifiedClean { .. }))
-                .unwrap_or(false)
+        // Keep a consumed marker when the consuming claim survives, or when
+        // the claim map is empty after a restart and the recorded height still
+        // sits at or below the new tip.
+        self.consumed_burns.retain(|_, rec| {
+            if rec.confirmed_height > new_tip {
+                return false;
+            }
+            match self.claims.get(&rec.claim_id) {
+                Some(c) => Self::claim_consumes_burn(&c.state),
+                None => true,
+            }
         });
         if new_tip < self.btc_height {
             self.btc_height = new_tip;
         }
     }
 
-    /// Drop burn records above `new_tip` without dropping claims.
-    /// Used when a reorg removes a burn while an earlier claim survives.
+    /// Drop burn records above `new_tip`. A `VerifiedClean` claim whose burn
+    /// disappeared is no longer clean: revert it, free the burn, and put the
+    /// claim back on the deadline clock so it can be verified again.
     pub fn reorg_drop_burns_above(&mut self, new_tip: u64) {
         self.peg_outs.retain(|_, p| p.l1_height <= new_tip);
-        self.consumed_burns.retain(|_, claim_id| {
-            self.claims
-                .get(claim_id)
-                .map(|c| matches!(c.state, ClaimState::VerifiedClean { .. }))
-                .unwrap_or(false)
+        let surviving_burns: BTreeSet<[u8; 32]> = self.peg_outs.keys().copied().collect();
+        let reverted: Vec<ClaimId> = self
+            .claims
+            .iter()
+            .filter(|(_, c)| {
+                matches!(c.state, ClaimState::VerifiedClean { .. })
+                    && !surviving_burns.contains(&c.parsed.asserted_burn_txid)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in reverted {
+            let (burn, confirmed_ts, pinned) = {
+                let c = self.claims.get(&id).unwrap();
+                (
+                    c.parsed.asserted_burn_txid,
+                    c.parsed.confirmed_ts,
+                    c.pinned_bundle,
+                )
+            };
+            self.consumed_burns.remove(&burn);
+            self.verified_clean_count = self.verified_clean_count.saturating_sub(1);
+            if let Some(c) = self.claims.get_mut(&id) {
+                c.state = match pinned {
+                    Some(bundle_hash) => ClaimState::DataPinned {
+                        bundle_hash,
+                        provenance: BundleProvenance::IndependentSource,
+                    },
+                    None => ClaimState::Observed,
+                };
+            }
+            let _ =
+                self.scheduler
+                    .track_claim(id, confirmed_ts, self.adapter.challenge_window_secs());
+        }
+        // Keep consumed markers for withdrawals that still stand on surviving claims
+        // or that were restored from a snapshot after restart.
+        self.consumed_burns.retain(|burn, rec| {
+            if surviving_burns.contains(burn) {
+                return true;
+            }
+            match self.claims.get(&rec.claim_id) {
+                Some(c) => Self::claim_consumes_burn(&c.state),
+                None => rec.confirmed_height > 0,
+            }
         });
     }
 
@@ -252,8 +349,11 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
             self.scheduler.remove_claim(id);
             self.exit_mgr.mark_tail_claim_resolved(id);
             if let Some(c) = self.claims.get_mut(&id) {
+                let burn = c.parsed.asserted_burn_txid;
+                let height = c.parsed.confirmed_height;
                 c.state = ClaimState::WindowExpiredUnchallenged;
                 c.disproof = None;
+                self.consume_burn(burn, id, height);
             }
             self.ledger
                 .append(now_ts, LedgerEvent::ClaimWindowExpired { claim_id: id });
@@ -489,8 +589,7 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
                 self.scheduler.remove_claim(claim_id);
                 self.exit_mgr.mark_tail_claim_resolved(claim_id);
                 self.verified_clean_count += 1;
-                self.consumed_burns
-                    .insert(parsed.asserted_burn_txid, claim_id);
+                self.consume_burn(parsed.asserted_burn_txid, claim_id, parsed.confirmed_height);
                 self.capital
                     .credit_verification_fee(self.verification_fee_per_claim_sats)?;
                 self.ledger.append(
@@ -686,13 +785,144 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
                 slash_recovered_sats,
             },
         );
+        let (burn, height) = {
+            let c = self.claims.get(&claim_id).unwrap();
+            (c.parsed.asserted_burn_txid, c.parsed.confirmed_height)
+        };
         let c = self.claims.get_mut(&claim_id).unwrap();
         c.state = ClaimState::DisputeResolved {
             won,
             slash_recovered_sats,
         };
         c.disproof = None;
+        if !won {
+            // Dispute lost: the operator withdrawal stands, so the burn is spent.
+            self.consume_burn(burn, claim_id, height);
+        }
         Ok(())
+    }
+
+    /// Write the consumed-burn set so a restart cannot replay a stood withdrawal.
+    pub fn save_consumed_burns(&self, path: impl AsRef<Path>) -> Result<(), WatcherError> {
+        let bytes = self.encode_consumed_burns()?;
+        let path = path.as_ref();
+        let tmp = {
+            let mut raw = path.as_os_str().to_os_string();
+            raw.push(".tmp");
+            std::path::PathBuf::from(raw)
+        };
+        fs::write(&tmp, &bytes).map_err(|e| {
+            WatcherError::InvalidInput(format!("consumed-burn snapshot write failed: {e}"))
+        })?;
+        fs::rename(&tmp, path).map_err(|e| {
+            WatcherError::InvalidInput(format!("consumed-burn snapshot rename failed: {e}"))
+        })?;
+        Ok(())
+    }
+
+    /// Restore consumed burns from a snapshot written by [`Self::save_consumed_burns`].
+    pub fn load_consumed_burns(&mut self, path: impl AsRef<Path>) -> Result<usize, WatcherError> {
+        let path = path.as_ref();
+        let meta = fs::metadata(path).map_err(|e| {
+            WatcherError::InvalidInput(format!("consumed-burn snapshot missing: {e}"))
+        })?;
+        if meta.len() as usize > MAX_CONSUMED_BURN_SNAPSHOT_BYTES {
+            return Err(WatcherError::InvalidInput(
+                "consumed-burn snapshot exceeds size cap".into(),
+            ));
+        }
+        let bytes = fs::read(path).map_err(|e| {
+            WatcherError::InvalidInput(format!("consumed-burn snapshot read failed: {e}"))
+        })?;
+        self.decode_consumed_burns(&bytes)
+    }
+
+    fn encode_consumed_burns(&self) -> Result<Vec<u8>, WatcherError> {
+        let count = u32::try_from(self.consumed_burns.len())
+            .map_err(|_| WatcherError::InvalidInput("consumed-burn count exceeds u32".into()))?;
+        let mut out =
+            Vec::with_capacity(10 + self.consumed_burns.len() * CONSUMED_BURN_ENTRY_LEN + 32);
+        out.extend_from_slice(CONSUMED_BURN_SNAPSHOT_MAGIC);
+        out.push(CONSUMED_BURN_SNAPSHOT_VERSION);
+        out.push(network_byte(self.keys.network));
+        out.extend_from_slice(&count.to_be_bytes());
+        for (burn, rec) in &self.consumed_burns {
+            out.extend_from_slice(burn);
+            out.extend_from_slice(&rec.claim_id.0);
+            out.extend_from_slice(&rec.confirmed_height.to_be_bytes());
+        }
+        let digest = sha256(&out);
+        out.extend_from_slice(&digest);
+        Ok(out)
+    }
+
+    fn decode_consumed_burns(&mut self, bytes: &[u8]) -> Result<usize, WatcherError> {
+        if bytes.len() < 10 + 32 {
+            return Err(WatcherError::InvalidInput(
+                "consumed-burn snapshot truncated".into(),
+            ));
+        }
+        let (body, digest) = bytes.split_at(bytes.len() - 32);
+        if sha256(body) != digest {
+            return Err(WatcherError::InvalidInput(
+                "consumed-burn snapshot checksum mismatch".into(),
+            ));
+        }
+        if &body[0..4] != CONSUMED_BURN_SNAPSHOT_MAGIC {
+            return Err(WatcherError::InvalidInput(
+                "consumed-burn snapshot magic mismatch".into(),
+            ));
+        }
+        if body[4] != CONSUMED_BURN_SNAPSHOT_VERSION {
+            return Err(WatcherError::InvalidInput(
+                "consumed-burn snapshot version mismatch".into(),
+            ));
+        }
+        if body[5] != network_byte(self.keys.network) {
+            return Err(WatcherError::InvalidInput(
+                "consumed-burn snapshot network mismatch".into(),
+            ));
+        }
+        let count = u32::from_be_bytes(body[6..10].try_into().unwrap()) as usize;
+        let expected = 10 + count.saturating_mul(CONSUMED_BURN_ENTRY_LEN);
+        if body.len() != expected {
+            return Err(WatcherError::InvalidInput(
+                "consumed-burn snapshot length mismatch".into(),
+            ));
+        }
+        let mut loaded = BTreeMap::new();
+        for i in 0..count {
+            let off = 10 + i * CONSUMED_BURN_ENTRY_LEN;
+            let mut burn = [0u8; 32];
+            burn.copy_from_slice(&body[off..off + 32]);
+            let mut claim = [0u8; 32];
+            claim.copy_from_slice(&body[off + 32..off + 64]);
+            let height = u64::from_be_bytes(body[off + 64..off + 72].try_into().unwrap());
+            if burn == [0u8; 32] || claim == [0u8; 32] || height == 0 {
+                return Err(WatcherError::InvalidInput(
+                    "consumed-burn snapshot has a zero burn, claim, or height".into(),
+                ));
+            }
+            if loaded
+                .insert(
+                    burn,
+                    ConsumedBurn {
+                        claim_id: ClaimId(claim),
+                        confirmed_height: height,
+                    },
+                )
+                .is_some()
+            {
+                return Err(WatcherError::InvalidInput(
+                    "consumed-burn snapshot repeats a burn".into(),
+                ));
+            }
+        }
+        let n = loaded.len();
+        for (burn, rec) in loaded {
+            self.consumed_burns.entry(burn).or_insert(rec);
+        }
+        Ok(n)
     }
 
     pub fn replenish_float(&mut self, amount_sats: u64) -> Result<(), WatcherError> {
@@ -812,9 +1042,6 @@ fn claim_is_closed(state: &ClaimState) -> bool {
 fn claim_is_expirable(state: &ClaimState) -> bool {
     matches!(
         state,
-        ClaimState::Observed
-            | ClaimState::DataPinned { .. }
-            | ClaimState::DataUnavailable { .. }
-            | ClaimState::ClaimFraudNoChunkDisproof { .. }
+        ClaimState::Observed | ClaimState::DataPinned { .. } | ClaimState::DataUnavailable { .. }
     )
 }

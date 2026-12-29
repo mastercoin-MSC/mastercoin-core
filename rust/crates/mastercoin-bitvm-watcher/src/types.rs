@@ -157,9 +157,13 @@ pub enum ClaimVerdict {
 }
 
 /// Independent peg-out burn record observed on Mastercoin/Bitcoin L1 (§1.1 step 3).
+///
+/// `instance_id` binds the burn to one pre-signed bridge vault graph. A burn
+/// recorded for another instance cannot clean-verify a claim.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PegOutRecord {
     pub burn_txid: [u8; 32],
+    pub instance_id: BridgeInstanceId,
     pub property_id: u32,
     pub amount_sats: u64,
     pub btc_destination: String,

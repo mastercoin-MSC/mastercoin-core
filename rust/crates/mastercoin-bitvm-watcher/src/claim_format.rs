@@ -9,6 +9,13 @@
 //! It independently recomputes every chunk's expected output from public inputs
 //! (`network`, `property_id`, `instance_id`, `burn_txid`, `amount_sats`,
 //! destination scriptPubKey). The operator cannot supply `expected_output_state`.
+//!
+//! Unsolved, and kept off the live dispute-slice path: a claim whose Groth16
+//! chunks are honest relative to the claimed public inputs, but whose L1 burn
+//! is missing or mismatched, is `Fraudulent` with no chunk disproof. This
+//! adapter cannot broadcast a Clementine challenge that defeats that claim.
+//! The watcher records `ClaimFraudNoChunkDisproof` and does not treat window
+//! expiry as a successful challenge.
 
 use crate::addr::{
     destination_script, network_byte, network_from_byte, reject_forbidden_destination,
@@ -611,7 +618,8 @@ impl ClaimFormatAdapter for ClementineBitVm2Adapter {
         }
 
         let matching_burn = peg_outs.iter().find(|p| {
-            p.property_id == self.property_id
+            p.instance_id == claim.instance_id
+                && p.property_id == self.property_id
                 && p.burn_txid == claim.asserted_burn_txid
                 && p.amount_sats == claim.amount_sats
                 && self.destinations_match(&p.btc_destination, &claim.asserted_btc_destination)
@@ -619,6 +627,9 @@ impl ClaimFormatAdapter for ClementineBitVm2Adapter {
                 && p.l1_height <= claim.confirmed_height
         });
         if matching_burn.is_none() {
+            // Off-chain fraud only. Honest Groth16 chunks can still commit to a
+            // nonexistent or mismatched burn, so chunk 0 is not independently
+            // false and this adapter has no broadcastable Clementine disproof.
             return Ok(ClaimVerdict::Fraudulent {
                 reason: "no matching confirmed L1 peg-out burn for claimed withdrawal".into(),
                 first_false_chunk: 0,
