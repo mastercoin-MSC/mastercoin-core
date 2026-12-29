@@ -1,0 +1,15 @@
+[package]
+name = "mastercoin-bitvm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "BitVM-style MSC dispute slice: P2WSH/Taproot graphs, Lamport commitments, Script-enforced hash-chain disproof (regtest/signet only)"
+
+[dependencies]
+mastercoin-wire = { path = "../mastercoin-wire" }
+mastercoin-tx = { path = "../mastercoin-tx" }
+
+[[bin]]
+name = "mastercoin-bitvm"
+path = "src/bin/mastercoin-bitvm.rs"
