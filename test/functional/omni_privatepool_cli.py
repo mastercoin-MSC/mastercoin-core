@@ -29,16 +29,14 @@ class OmniPrivatePoolCliTest(BitcoinTestFramework):
         self.setup_clean_chain = True
 
     def skip_test_if_missing_module(self):
-        self.skip_if_no_wallet()
         self.skip_if_no_cli()
 
     def run_test(self):
         node = self.nodes[0]
 
-        # A wallet is needed only to mine a few blocks so the Omni
-        # layer is fully initialised before the calls under test.
-        node.createwallet(wallet_name="w0", descriptors=True)
-        self.generatetoaddress(node, 5, node.getnewaddress())
+        # Mine a few blocks so the Omni layer is fully initialised
+        # before the calls under test.
+        self.generatetoaddress(node, 5, 'mneYUmWYsuk7kySiURxCi3AGxrAqZxLgPZ')
 
         self.log.info("Python proxy baseline (empty pool)")
         info_proxy = node.omni_getprivatepoolinfo(1)
