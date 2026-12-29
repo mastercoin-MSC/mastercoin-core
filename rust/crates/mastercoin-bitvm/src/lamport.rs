@@ -2,8 +2,8 @@
 //!
 //! A public key is 256 pairs of 32-byte hashes (16,384 bytes). Signing reveals
 //! one preimage per message bit. Reusing a key to sign two distinct messages
-//! leaks both preimages of every differing bit, which is the equivocation
-//! predicate the Taproot disprove/equivocation leaves check.
+//! leaks both preimages of every differing bit. Equivocation is checked
+//! off-chain by `find_equivocation`. No Script leaf verifies Lamport signatures.
 
 use mastercoin_wire::hash::{sha256, Sha256};
 

@@ -5,7 +5,8 @@ use mastercoin_wire::Network;
 use crate::error::BitvmError;
 
 /// `mastercoin-wire` maps the name `signet` onto [`Network::Testnet`].
-/// Mainnet is refused. Testnet and regtest are the only allowed networks.
+/// This function refuses mainnet. It does not, by itself, stop a caller who
+/// builds keys without going through `RoleKeys::from_seeds`.
 pub fn require_test_network(network: Network) -> Result<(), BitvmError> {
     match network {
         Network::Regtest | Network::Testnet => Ok(()),

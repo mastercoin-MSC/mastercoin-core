@@ -1,11 +1,12 @@
-//! Live Bitcoin Core regtest proof. Skips only when no local node is configured.
+//! Live Bitcoin Core regtest proof. Ignored unless explicitly run.
+//! Running this test without a local node fails. It does not skip.
 
 use std::process::Command;
 
 use mastercoin_bitvm::{
-    build_assert_tx, build_disprove_tx, build_payout_tx, chain_input, evaluate_chain,
-    first_false_step, require_local_rpc, verify_p2wsh_spend, MscClaim, RoleKeys, VaultGraph,
-    FEE_SATS, T_CHALLENGE, VAULT_VALUE_SATS,
+    build_assert_tx, build_disprove_tx, build_operator_bypass_tx, build_payout_tx, build_recover_tx,
+    chain_input, evaluate_chain, first_false_step, verify_p2wsh_spend, MscClaim, RoleKeys,
+    VaultGraph, FEE_SATS, T_CHALLENGE, T_RECOVER,
 };
 use mastercoin_wire::address::{Address, AddressKind};
 use mastercoin_wire::hash::sha256;
@@ -13,16 +14,11 @@ use mastercoin_wire::hex;
 use mastercoin_wire::tx::OutPoint;
 use mastercoin_wire::Network;
 
-fn cli_bin() -> Option<String> {
+fn cli_bin() -> String {
     if let Ok(p) = std::env::var("BITCOIN_CLI") {
-        return Some(p);
+        return p;
     }
-    let candidate = "/tmp/bitcoin-core/bitcoin-24.1/bin/bitcoin-cli";
-    if std::path::Path::new(candidate).exists() {
-        Some(candidate.to_string())
-    } else {
-        None
-    }
+    "/tmp/bitcoin-core/bitcoin-24.1/bin/bitcoin-cli".into()
 }
 
 fn datadir() -> String {
@@ -30,8 +26,7 @@ fn datadir() -> String {
 }
 
 fn cli(args: &[&str]) -> Result<String, String> {
-    let bin = cli_bin().ok_or("bitcoin-cli not found")?;
-    let mut cmd = Command::new(bin);
+    let mut cmd = Command::new(cli_bin());
     cmd.arg("-regtest").arg(format!("-datadir={}", datadir()));
     cmd.args(args);
     let out = cmd.output().map_err(|e| e.to_string())?;
@@ -45,9 +40,10 @@ fn cli(args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-fn node_ready() -> bool {
-    require_local_rpc("http://127.0.0.1:18443").is_ok()
-        && cli(&["getblockchaininfo"]).is_ok()
+fn require_node() {
+    cli(&["getblockchaininfo"]).unwrap_or_else(|e| {
+        panic!("regtest bitcoind is required for this ignored test: {e}");
+    });
 }
 
 fn p2wsh_addr(script: &[u8]) -> String {
@@ -60,14 +56,8 @@ fn p2wsh_addr(script: &[u8]) -> String {
 
 fn fund_vault(script: &[u8]) -> (OutPoint, u64) {
     let addr = p2wsh_addr(script);
-    let txid_hex = cli(&[
-        "-rpcwallet=bitvm",
-        "sendtoaddress",
-        &addr,
-        "0.001",
-    ])
-    .expect("fund vault");
-    cli(&["-rpcwallet=bitvm", "generatetoaddress", "1", &cli(&["-rpcwallet=bitvm", "getnewaddress"]).unwrap()]).unwrap();
+    let txid_hex = cli(&["-rpcwallet=bitvm", "sendtoaddress", &addr, "0.001"]).expect("fund vault");
+    mine(1);
     let raw = cli(&["getrawtransaction", &txid_hex, "true"]).unwrap();
     let vout = find_vout(&raw, &hex::encode(&mastercoin_bitvm::script::p2wsh_spk(script)));
     let mut txid = hex::decode(&txid_hex).unwrap();
@@ -94,15 +84,18 @@ fn send(tx_hex: &str) -> Result<String, String> {
     cli(&["sendrawtransaction", tx_hex])
 }
 
+fn reject_reason(tx_hex: &str) -> String {
+    let raw = cli(&["testmempoolaccept", &format!("[\"{tx_hex}\"]")]).expect("testmempoolaccept");
+    assert!(
+        raw.contains("\"allowed\": false") || raw.contains("\"allowed\":false"),
+        "expected rejection, got {raw}"
+    );
+    raw
+}
+
 fn mine(n: u32) {
     let addr = cli(&["-rpcwallet=bitvm", "getnewaddress"]).unwrap();
-    cli(&[
-        "-rpcwallet=bitvm",
-        "generatetoaddress",
-        &n.to_string(),
-        &addr,
-    ])
-    .unwrap();
+    cli(&["-rpcwallet=bitvm", "generatetoaddress", &n.to_string(), &addr]).unwrap();
 }
 
 fn claim() -> MscClaim {
@@ -114,65 +107,121 @@ fn claim() -> MscClaim {
     }
 }
 
-#[test]
-fn regtest_honest_payout_and_false_claim_disprove() {
-    if !node_ready() {
-        eprintln!("skipping regtest e2e: local bitcoind is not running");
-        return;
-    }
-    let keys = RoleKeys::from_seeds(Network::Regtest).unwrap();
-    let graph = VaultGraph::honest(&keys, &claim()).unwrap();
+fn assert_graph(keys: &RoleKeys, graph: &VaultGraph) -> (OutPoint, u64) {
     let (vault, value) = fund_vault(&graph.vault_script);
-    assert_eq!(value, VAULT_VALUE_SATS);
-
-    let assert_tx = build_assert_tx(&keys, &graph, vault, value).unwrap();
+    let assert_tx = build_assert_tx(keys, graph, vault, value).unwrap();
     verify_p2wsh_spend(&assert_tx, 0, value, &graph.vault_spk).unwrap();
     send(&hex::encode(&assert_tx.serialize())).expect("assert accepted");
     mine(1);
+    (
+        OutPoint {
+            txid: assert_tx.txid_bytes(),
+            vout: 0,
+        },
+        value - FEE_SATS,
+    )
+}
 
-    let assert_out = OutPoint {
-        txid: assert_tx.txid_bytes(),
-        vout: 0,
-    };
-    let v1 = value - FEE_SATS;
-    let payout = build_payout_tx(&keys, &graph, assert_out.clone(), v1, false).unwrap();
-    let early = send(&hex::encode(&payout.serialize()));
-    assert!(early.is_err(), "payout must fail before CSV: {early:?}");
+#[test]
+#[ignore = "requires a local regtest bitcoind"]
+fn regtest_branch_table_and_qa_attacks() {
+    require_node();
+    let keys = RoleKeys::from_seeds(Network::Regtest).unwrap();
+
+    // Vault recovery timeout.
+    let honest = VaultGraph::honest(&keys, &claim()).unwrap();
+    let (vault, value) = fund_vault(&honest.vault_script);
+    let mut recover = build_recover_tx(&keys, &honest, vault.clone(), value).unwrap();
+    recover.inputs[0].sequence = 1;
+    let reason = reject_reason(&hex::encode(&recover.serialize()));
+    assert!(
+        reason.contains("non-BIP68-final") || reason.contains("Locktime requirement not satisfied"),
+        "{reason}"
+    );
+    mine(T_RECOVER);
+    let recover = build_recover_tx(&keys, &honest, vault, value).unwrap();
+    send(&hex::encode(&recover.serialize())).expect("recovery after CSV");
+    mine(1);
+
+    // Operator cannot bypass Assert.
+    let (vault, value) = fund_vault(&honest.vault_script);
+    let bypass = build_operator_bypass_tx(&keys, &honest, vault, value).unwrap();
+    let reason = reject_reason(&hex::encode(&bypass.serialize()));
+    assert!(
+        reason.contains("Script")
+            || reason.contains("mandatory-script-verify-flag-failed")
+            || reason.contains("non-mandatory-script-verify-flag"),
+        "{reason}"
+    );
+
+    // Honest assert, early payout rejected, later payout accepted.
+    let (assert_out, v1) = assert_graph(&keys, &honest);
+    let payout = build_payout_tx(&keys, &honest, assert_out.clone(), v1).unwrap();
+    let reason = reject_reason(&hex::encode(&payout.serialize()));
+    assert!(reason.contains("non-BIP68-final"), "{reason}");
+
+    // Honest claim cannot be disproved at any step.
+    for index in 0..mastercoin_bitvm::CHAIN_LEN {
+        let disprove = build_disprove_tx(
+            &keys,
+            &honest,
+            assert_out.clone(),
+            v1,
+            honest.states[index],
+            honest.states[index + 1],
+            index as u32,
+        )
+        .unwrap();
+        let reason = reject_reason(&hex::encode(&disprove.serialize()));
+        assert!(
+            reason.contains("Script")
+            || reason.contains("mandatory-script-verify-flag-failed")
+            || reason.contains("non-mandatory-script-verify-flag"),
+            "index {index}: {reason}"
+        );
+    }
+    // Unbound fake state cannot disprove the honest claim.
+    let mut fake = honest.states[0];
+    fake[0] ^= 1;
+    let unbound = build_disprove_tx(&keys, &honest, assert_out.clone(), v1, fake, honest.states[1], 0)
+        .unwrap();
+    let reason = reject_reason(&hex::encode(&unbound.serialize()));
+    assert!(
+        reason.contains("Script")
+            || reason.contains("mandatory-script-verify-flag-failed")
+            || reason.contains("non-mandatory-script-verify-flag"),
+        "{reason}"
+    );
 
     mine(T_CHALLENGE);
     send(&hex::encode(&payout.serialize())).expect("honest payout after CSV");
     mine(1);
 
+    // False claim: payout rejected even after the delay; disprove accepted.
     let mut states = evaluate_chain(chain_input(&claim()));
     states[2][0] ^= 1;
     let bad = VaultGraph::build(&keys, &claim(), states).unwrap();
-    let (vault2, value2) = fund_vault(&bad.vault_script);
-    let assert2 = build_assert_tx(&keys, &bad, vault2, value2).unwrap();
-    send(&hex::encode(&assert2.serialize())).expect("false assert accepted");
-    mine(1);
+    let (bad_out, vbad) = assert_graph(&keys, &bad);
+    mine(T_CHALLENGE);
+    let bad_payout = build_payout_tx(&keys, &bad, bad_out.clone(), vbad).unwrap();
+    let reason = reject_reason(&hex::encode(&bad_payout.serialize()));
+    assert!(
+        reason.contains("Script")
+            || reason.contains("mandatory-script-verify-flag-failed")
+            || reason.contains("non-mandatory-script-verify-flag"),
+        "{reason}"
+    );
     let idx = first_false_step(&states).unwrap();
     let disprove = build_disprove_tx(
         &keys,
         &bad,
-        OutPoint {
-            txid: assert2.txid_bytes(),
-            vout: 0,
-        },
-        value2 - FEE_SATS,
-        false,
+        bad_out,
+        vbad,
         states[idx],
         states[idx + 1],
         idx as u32,
     )
     .unwrap();
-    verify_p2wsh_spend(&disprove, 0, value2 - FEE_SATS, &bad.assert_spk).unwrap();
-    send(&hex::encode(&disprove.serialize())).expect("disprove accepted by bitcoind");
+    send(&hex::encode(&disprove.serialize())).expect("false claim disproved");
     mine(1);
-    let got = cli(&[
-        "gettxout",
-        &disprove.txid_hex(),
-        "0",
-    ])
-    .unwrap();
-    assert!(got.contains("\"value\""), "recovery output missing: {got}");
 }

@@ -24,7 +24,7 @@ pub fn execute(script: &[u8], stack: &mut Vec<Vec<u8>>, ctx: &TxContext<'_>) -> 
         return Err(BitvmError::Script("script too large".into()));
     }
     let mut pc = 0usize;
-    let mut exec = Vec::new();
+    let mut exec: Vec<bool> = Vec::new();
     let mut alt: Vec<Vec<u8>> = Vec::new();
     while pc < script.len() {
         let op = script[pc];

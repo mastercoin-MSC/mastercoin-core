@@ -2,71 +2,50 @@
 
 Status: regtest slice. Not a bridge. Not mainnet.
 
-This note records what `rust/crates/mastercoin-bitvm` actually runs. Design
-background stays in `BITVM-BRIDGE.md`, `BITVM-WATCHER-DESIGN.md`,
-`design/PQ-HYBRID-BITVM-VAULT.md`, and
-`design/FRONTIER-2026-PLONKY3-RECURSION-AND-BITVM3.md`.
+This note records what `rust/crates/mastercoin-bitvm` actually runs.
 
-## What works
+## Graph
 
-The crate builds a P2WSH dispute graph for one MSC claim:
+CSV is a lower bound. No branch stops being valid because a later delay expires. Payout and disprove are exclusive because payout must open a correct committed chain, and disprove must open a committed false step.
 
-1. Vault funds.
-2. Operator posts an Assert that commits SHA-256 hashes of a length-4 hash chain.
-3. After `T_CHALLENGE` blocks with no valid disproof, the operator can take payout.
-4. Anyone can open a Challenge with the setup signature.
-5. A false step, or a wrong `s0`, is disproved in Script. The spend pays recovery, not the challenger.
-6. An unanswered challenge times out to recovery.
-7. An unused vault can be recovered after `T_RECOVER`.
+The challenge round is gone. A direct disprove on the Assert output does the same job, and it avoids a second output whose payout and slash could both be valid.
 
-`DisputeMachine` is the state table for those transitions.
+Setup vets `s0` against the MSC claim before the graph is built. `claimed_sn` is `states[N]`. Once every opened state is checked against its commitment, a separate endpoint inequality adds nothing.
 
-Lamport one-time signatures bind off-chain state publications. Equivocation of two signed states is detected in Rust.
-
-A Taproot leaf carries the same hash-chain disprove predicate. The vault output itself stays P2WSH.
-
-Mainnet construction is refused. RPC helpers accept loopback only.
+| Output | Branch | Who must sign | Delay | Funds go to |
+| --- | --- | --- | --- | --- |
+| Vault | Assert | operator and setup | none | Assert output |
+| Vault | Recovery | recovery | `T_RECOVER` CSV | recovery |
+| Assert | Payout | operator and setup, plus a correct opened chain | `T_CHALLENGE` CSV | operator |
+| Assert | Disprove | setup, plus a committed false step | none | recovery |
 
 ## What Script enforces
 
-On each disprove spend, Bitcoin Script checks:
+Disprove checks `SHA256(s_i)` and `SHA256(s_j)` against the operator commitments, then checks `SHA256(s_i) != s_j`.
 
-- the setup ECDSA signature
-- `SHA256(s_i)` equals the committed hash
-- `SHA256(s_j)` equals the next committed hash
-- `SHA256(s_i) != s_j` for a step index, or `s0` / `sN` mismatch for the endpoint index
-
-CSV enforces the challenge and recovery delays.
+Payout checks every opened state against its commitment and every step `SHA256(s_i) == s_{i+1}`.
 
 ## What is assumed
 
-- One setup key pre-signs Challenge, Disprove, and output binding. After setup that key must be deleted. This slice keeps it in the test process.
-- A challenger must see the committed states. Withheld data is not solved here.
-- The MSC claim hash is bound as `s0`. Whether that claim matches a Mastercoin L1 burn is a watcher check, not a Script check.
-- Lamport verification is off-chain. Bitcoin Script has no `OP_SPLIT` or `OP_CAT`, so a 32-byte Lamport message cannot be rebound to the `OP_SHA256` input on-chain.
+- One setup key pre-signs Assert, payout, and disprove through `SetupAuth`. After setup that key must be deleted. Tests keep it in process. Setup alone can broadcast a pre-signed disprove only when the fraud predicate holds. Setup alone cannot take the operator payout.
+- The local interpreter is looser than Bitcoin Core. It does not enforce CLEANSTACK, MINIMALIF, or NULLFAIL. A local pass is not evidence that Core will accept the transaction.
+- Mainnet refusal is exact: `RoleKeys::from_seeds` and `require_test_network` refuse mainnet. Builders do not take a network.
+- A challenger must see the committed states.
+- Lamport checks are off-chain.
 
 ## What this is not
 
-- Not a Groth16, STARK, BABE, or garbled-circuit verifier.
-- Not the BitVM2 watcher in open PR 925. That PR does not build these transactions.
-- Not a covenant. Output binding uses the setup signature and `SIGHASH_ALL`.
-
-## Next steps
-
-1. Replace the single setup key with an N-of-N deleted-key ceremony.
-2. Have the watcher pin assert data before the challenge window.
-3. Add a Script-checkable one-time signature only if a future opcode can bind bits to the hashed state.
-4. Keep SNARK verification out of this crate until a real verifier exists.
+- Not a SNARK or STARK verifier.
+- Not a covenant. Output binding uses setup signatures and `SIGHASH_ALL`.
 
 ## How to rerun
 
 ```
-cargo test --release --manifest-path rust/Cargo.toml -p mastercoin-bitvm
+cargo test --release --locked --manifest-path rust/Cargo.toml -p mastercoin-bitvm
 ```
 
-Live node proof needs a local regtest `bitcoind` and:
+The live node test is ignored by default. Run it only with a local regtest node:
 
 ```
-BITCOIN_CLI=/path/to/bitcoin-cli BITCOIN_DATADIR=/path/to/regtest \
-  cargo test --release --manifest-path rust/Cargo.toml -p mastercoin-bitvm --test regtest_e2e -- --nocapture
+cargo test --release --locked --manifest-path rust/Cargo.toml -p mastercoin-bitvm --test regtest_e2e -- --ignored --nocapture
 ```
