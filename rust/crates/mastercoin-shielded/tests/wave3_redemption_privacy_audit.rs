@@ -24,8 +24,7 @@ use std::thread;
 use std::time::Duration;
 
 use mastercoin_shielded::force_exit::{
-    derive_nullifier, ConfirmedExitEvidence, Outpoint, VaultDescriptor, VaultOuterForm,
-    EXIT_MARKER,
+    derive_nullifier, ConfirmedExitEvidence, Outpoint, VaultDescriptor, VaultOuterForm, EXIT_MARKER,
 };
 use mastercoin_shielded::l1_bridge::{L1BridgeWatcher, OmniRpcClient, PendingPegout};
 use mastercoin_shielded::pool_server::{EpochFlushPolicy, ShieldedPoolServer, ShieldedPoolState};
@@ -38,8 +37,8 @@ use mastercoin_shielded::shielded_m2::{
     prove_transfer_m2, BlindedOutputSpecM2, DecoyInputWitnessM2,
 };
 use mastercoin_shielded::subaddress::{
-    encrypt_subaddress_note_envelope, SubaddressIndex, SubaddressWallet, ENV_VERSION_SUBADDR_V3,
-    ENVELOPE_BLOCK_SIZE, SUBADDR_KEY_ID_BYTES,
+    encrypt_subaddress_note_envelope, SubaddressIndex, SubaddressWallet, ENVELOPE_BLOCK_SIZE,
+    ENV_VERSION_SUBADDR_V3, SUBADDR_KEY_ID_BYTES,
 };
 use mastercoin_shielded::swap_lock::{
     prove_transfer_m2_adaptor, verify_shielded_adaptor_lock, ShieldedAdaptorLockM2,
@@ -50,7 +49,10 @@ use mastercoin_wire::hex;
 
 fn pedersen_commit_asset(amount: u64, blinding: Scalar, asset_id: u32) -> AffinePoint {
     let h_a = asset_generator(asset_id);
-    point_add(scalar_mul_ct(Scalar::from_u64(amount), h_a), mul_g_ct(blinding))
+    point_add(
+        scalar_mul_ct(Scalar::from_u64(amount), h_a),
+        mul_g_ct(blinding),
+    )
 }
 
 fn pubkey_for(seed: u8) -> [u8; 33] {
@@ -302,8 +304,9 @@ fn exit_c2_http_swap_lock_rejects_l1_exited_ring() {
         &[],
     )
     .expect("prove refund");
-    let lock = ShieldedAdaptorLockM2::new(&ring_pts, t_pt.to_bytes(), 5, presig, claim_tx, refund_tx)
-        .unwrap();
+    let lock =
+        ShieldedAdaptorLockM2::new(&ring_pts, t_pt.to_bytes(), 5, presig, claim_tx, refund_tx)
+            .unwrap();
     let lock_hex = hex::encode(&lock.serialize());
 
     let nf0 = derive_nullifier(&notes[0].commitment, &outpoints[0]);
@@ -417,8 +420,9 @@ fn exit_h3_evicting_locked_swap_on_decoy_l1_exit_releases_innocent_maker_nullifi
         &[],
     )
     .unwrap();
-    let lock = ShieldedAdaptorLockM2::new(&ring_pts, t_pt.to_bytes(), 5, presig, claim_tx, refund_tx)
-        .unwrap();
+    let lock =
+        ShieldedAdaptorLockM2::new(&ring_pts, t_pt.to_bytes(), 5, presig, claim_tx, refund_tx)
+            .unwrap();
     let swap_id = pool.lock_adaptor_swap(&lock.serialize()).unwrap();
     assert!(pool.swaps.contains_key(&swap_id));
 
@@ -498,11 +502,8 @@ fn exit_h3_evicting_locked_swap_on_decoy_l1_exit_releases_innocent_maker_nullifi
     );
 }
 
-#[test]
-fn exit_h3_wallet_scan_unmarks_spent_after_pool_nullifier_release() {
-    let mut wallet = ShieldedWallet::from_seed(&[0x33u8; 32], "127.0.0.1:1");
-    let nf = [0xABu8; 33];
-    wallet.owned_notes.push(OwnedNote {
+fn owned_note(nf: [u8; 33], spent: bool) -> OwnedNote {
+    OwnedNote {
         pool_index: 0,
         subaddress: None,
         asset_id: 1,
@@ -510,22 +511,55 @@ fn exit_h3_wallet_scan_unmarks_spent_after_pool_nullifier_release() {
         total_blinding: SecretScalar::new(Scalar::from_u64(1)),
         note_sk: SecretScalar::new(Scalar::from_u64(2)),
         nullifier: nf,
-        spent: true,
+        spent,
         memo: Vec::new(),
-    });
+    }
+}
 
-    let mut reserved = BTreeSet::new();
-    reserved.insert(nf);
-    wallet.scan_notes(&[], &reserved);
-    assert!(
-        wallet.owned_notes[0].spent,
-        "reserved swap nullifier must keep the maker note marked spent"
-    );
+#[test]
+fn exit_h3_scan_notes_keeps_queued_dropped_and_l1_exited_notes_spent() {
+    // /v2/notes cannot positively say a missing nullifier is neither queued,
+    // dropped, nor L1-exited. Keep main's mark-only behavior for those paths.
+    let mut wallet = ShieldedWallet::from_seed(&[0x33u8; 32], "127.0.0.1:1");
+    let queued = [0xA1u8; 33];
+    let dropped = [0xA2u8; 33];
+    let l1_exited = [0xA3u8; 33];
+    wallet.owned_notes.push(owned_note(queued, true));
+    wallet.owned_notes.push(owned_note(dropped, true));
+    wallet.owned_notes.push(owned_note(l1_exited, true));
 
     wallet.scan_notes(&[], &BTreeSet::new());
+    assert!(wallet.owned_notes.iter().all(|n| n.spent));
+
+    let mut published = BTreeSet::new();
+    published.insert(queued);
+    wallet.scan_notes(&[], &published);
+    assert!(wallet.owned_notes[0].spent);
+    wallet.scan_notes(&[], &BTreeSet::new());
     assert!(
-        !wallet.owned_notes[0].spent,
-        "pool eviction that releases the reserved nullifier must un-mark spent"
+        wallet.owned_notes.iter().all(|n| n.spent),
+        "queued, dropped, and L1-exited local reservations must stay spent"
+    );
+}
+
+#[test]
+fn exit_h3_scan_notes_marks_published_spend_and_leaves_unspent_notes_alone() {
+    let mut wallet = ShieldedWallet::from_seed(&[0x35u8; 32], "127.0.0.1:1");
+    let spent_nf = [0xB1u8; 33];
+    let open_nf = [0xB2u8; 33];
+    wallet.owned_notes.push(owned_note(spent_nf, false));
+    wallet.owned_notes.push(owned_note(open_nf, false));
+
+    let mut published = BTreeSet::new();
+    published.insert(spent_nf);
+    wallet.scan_notes(&[], &published);
+    assert!(
+        wallet.owned_notes[0].spent,
+        "published nullifier must mark spent"
+    );
+    assert!(
+        !wallet.owned_notes[1].spent,
+        "unpublished unspent note must stay spendable"
     );
 }
 
@@ -629,9 +663,15 @@ fn priv_c1_verify_shielded_adaptor_lock_rejects_mismatched_claim_and_refund_deco
         &[],
     )
     .unwrap();
-    let good_lock =
-        ShieldedAdaptorLockM2::new(&ring_pts, t_pt.to_bytes(), 10, presig, claim_tx, refund_tx_good)
-            .unwrap();
+    let good_lock = ShieldedAdaptorLockM2::new(
+        &ring_pts,
+        t_pt.to_bytes(),
+        10,
+        presig,
+        claim_tx,
+        refund_tx_good,
+    )
+    .unwrap();
     verify_shielded_adaptor_lock(&ring_pts, &pool_id, &allowed, 4, &good_lock)
         .expect("identical claim/refund decoy rings must verify");
 }
@@ -716,7 +756,11 @@ fn priv_c2_subaddress_envelope_v3_rejects_active_janus_linking_attack() {
         &[b"Mastercoin:SubaddrEnvEnc:v3".as_slice(), &ss_hybrid].concat(),
         pt.len(),
     );
-    let ct: Vec<u8> = pt.iter().zip(keystream.iter()).map(|(a, b)| a ^ b).collect();
+    let ct: Vec<u8> = pt
+        .iter()
+        .zip(keystream.iter())
+        .map(|(a, b)| a ^ b)
+        .collect();
 
     let mac_key = mastercoin_shielded::keccak::sha3_256(
         &[b"Mastercoin:SubaddrEnvMacKey:v3".as_slice(), &ss_hybrid].concat(),
@@ -812,7 +856,7 @@ fn exit_h4_l1_bridge_rejects_dust_btc_pegout_and_preserves_blocked_exits_on_flus
 
     assert!(w.flush_pegouts_for_epoch(0).is_err());
     assert_eq!(
-        w.pending_pegouts.len(),
+        w.pending_pegouts.len() + usize::from(w.in_flight_pegout.is_some()),
         2,
         "both the failed normal exit and the frozen (blocked) exit must remain queued after RPC error"
     );
@@ -823,18 +867,18 @@ fn unique_dir(tag: &str) -> std::path::PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "mc-wave3-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("mc-wave3-{tag}-{}-{nanos}", std::process::id()));
     fs::create_dir_all(&dir).expect("create temp dir");
     dir
 }
 
-#[cfg(unix)]
-fn set_mode(path: &std::path::Path, mode: u32) {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod");
+fn block_state_writes(path: &std::path::Path) {
+    let _ = fs::remove_file(path);
+    fs::create_dir(path).expect("replace state file with a directory so rename fails");
+}
+
+fn unblock_state_writes(path: &std::path::Path) {
+    let _ = fs::remove_dir(path);
 }
 
 #[test]
@@ -863,8 +907,7 @@ fn exit_h4_save_state_failure_keeps_pegout_queued_then_broadcasts_once() {
     .unwrap();
     assert_eq!(w.pending_pegouts.len(), 1);
 
-    #[cfg(unix)]
-    set_mode(&dir, 0o555);
+    block_state_writes(&path);
     let flush_err = w.flush_pegouts_for_epoch(0);
     assert!(
         flush_err.is_err(),
@@ -877,9 +920,9 @@ fn exit_h4_save_state_failure_keeps_pegout_queued_then_broadcasts_once() {
     );
     assert_eq!(w.pending_pegouts[0].amount_atomic, 2_000);
 
-    #[cfg(unix)]
-    set_mode(&dir, 0o755);
-    w.save_state().expect("next save after restoring write access");
+    unblock_state_writes(&path);
+    w.save_state()
+        .expect("next save after restoring write access");
     drop(w);
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -957,6 +1000,70 @@ fn exit_h4_save_state_failure_keeps_pegout_queued_then_broadcasts_once() {
 
     stop.store(true, Ordering::Relaxed);
     let _ = rpc_thread.join();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn exit_h4_final_save_state_failure_keeps_blocked_frozen_exits() {
+    let dir = unique_dir("h4-blocked-save-fail");
+    let path = dir.join("bridge-state.json");
+    let mut w = L1BridgeWatcher::new(
+        OmniRpcClient::new("127.0.0.1:1"),
+        "127.0.0.1:1",
+        "00",
+        "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+        &[0, 1],
+        1,
+    )
+    .with_state_file(&path)
+    .expect("attach durable state file");
+    w.require_threshold_for_btc_pegouts = false;
+
+    let frozen_addr = "tb1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq0l98cr";
+    w.frozen_exit_addresses.insert(frozen_addr.to_string());
+    w.queue_pegout(PendingPegout {
+        asset_id: 0,
+        amount_atomic: 2_000,
+        exit_address: frozen_addr.to_string(),
+        release_after_epoch: 0,
+        canonical_split_done: false,
+    })
+    .unwrap();
+    assert_eq!(w.pending_pegouts.len(), 1);
+
+    block_state_writes(&path);
+    let flush_err = w.flush_pegouts_for_epoch(0);
+    assert!(
+        flush_err.is_err(),
+        "flush of only frozen exits must fail closed when the final save_state cannot persist"
+    );
+    assert_eq!(
+        w.pending_pegouts.len(),
+        1,
+        "final save_state failure must keep blocked frozen exits queued in memory"
+    );
+    assert_eq!(w.pending_pegouts[0].exit_address, frozen_addr);
+
+    unblock_state_writes(&path);
+    w.save_state()
+        .expect("next save after restoring write access");
+    drop(w);
+
+    let w2 = L1BridgeWatcher::new(
+        OmniRpcClient::new("127.0.0.1:1"),
+        "127.0.0.1:1",
+        "00",
+        "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+        &[0, 1],
+        1,
+    )
+    .with_state_file(&path)
+    .expect("restart watcher from persisted state");
+    assert_eq!(
+        w2.pending_pegouts.len(),
+        1,
+        "blocked frozen exit must survive restart after the failed final save"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 

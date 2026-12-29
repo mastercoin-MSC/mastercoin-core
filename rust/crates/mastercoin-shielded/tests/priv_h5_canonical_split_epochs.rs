@@ -279,7 +279,11 @@ fn priv_h5_frozen_exit_is_not_split_and_partial_failure_conserves_value() {
     w_fail.canonical_split_enabled = true;
     queue_25(&mut w_fail);
     assert!(w_fail.flush_pegouts_for_epoch(0).is_err());
-    let total: u64 = w_fail.pending_pegouts.iter().map(|p| p.amount_atomic).sum();
+    let mut total: u64 = w_fail.pending_pegouts.iter().map(|p| p.amount_atomic).sum();
+    if let Some(flight) = &w_fail.in_flight_pegout {
+        total += flight.pegout.amount_atomic;
+        assert!(flight.pegout.canonical_split_done);
+    }
     assert_eq!(total, AMT_25_MSC, "failed split flush must conserve value");
     assert!(
         w_fail

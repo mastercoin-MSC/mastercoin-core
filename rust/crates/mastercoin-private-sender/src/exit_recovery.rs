@@ -306,16 +306,18 @@ pub fn note_nullifier(wallet: &Wallet, note: &Note) -> [u8; 32] {
 /// from a canonical L1 `privatepool-*.dat` WAL snapshot.
 ///
 /// Leaf positions and spent flags are reconciled from canonical WAL history
-/// regardless of the wallet's previous `spent` bit. An unspent note whose
-/// commitment is absent from the canonical tree fails closed. A locally spent
-/// note whose commitment and nullifier are both absent (create+spend reorged
-/// away) stays spent so a phantom unspent note cannot reappear.
+/// regardless of the wallet's previous `spent` bit. Presence is decided by
+/// whether the note commitment exists in the canonical tree, not by the
+/// locally predicted leaf. An unconfirmed locally prepared output whose
+/// commitment is absent stays spent. A confirmed unspent note whose
+/// commitment vanishes fails closed.
 pub fn sync_wallet_from_wal(wallet: &mut Wallet, wal_bytes: &[u8]) -> SResult<WalSyncSummary> {
     let sync = extract_private_pool_sync_from_wal(wal_bytes)
         .map_err(|e| format!("invalid private-pool WAL: {e:?}"))?;
 
     let (_, my_pk) = wallet.stark_keypair();
     let mut relocated_leaves: Vec<(usize, usize)> = Vec::new();
+    let mut newly_confirmed: Vec<usize> = Vec::new();
     let mut absent_spent_notes: Vec<usize> = Vec::new();
     for (idx, n) in wallet.notes.iter().enumerate() {
         if n.amount == 0 {
@@ -330,37 +332,36 @@ pub fn sync_wallet_from_wal(wallet: &mut Wallet, wal_bytes: &[u8]) -> SResult<Wa
         .to_bytes();
         let nf = note_nullifier(wallet, n);
         let canonical_spent = sync.spent_nullifiers.contains(&nf);
-        match sync.leaves.get(n.leaf) {
-            Some(cm) if *cm == expected_cm => {}
-            _ => {
-                // Mempool/block reordering can shift a confirmed note's leaf index
-                // relative to an earlier local estimate. Relocate by exact commitment
-                // match even when the wallet still has a local spent mark from an
-                // orphaned spend.
-                if let Some(new_leaf) = sync.leaves.iter().position(|cm| *cm == expected_cm) {
-                    relocated_leaves.push((idx, new_leaf));
-                } else if canonical_spent {
-                    return Err(format!(
-                        "WAL reorg/divergence: spent nullifier for note at leaf {} is missing its canonical commitment",
-                        n.leaf
-                    ));
-                } else if !n.spent {
-                    return Err(format!(
-                        "WAL reorg/divergence: unspent note at leaf {} is missing from canonical WAL",
-                        n.leaf
-                    ));
-                } else {
-                    // Locally spent, commitment gone, nullifier not in canonical
-                    // history: the create and spend were both reorged. Keep the
-                    // note spent so it cannot resurrect as a phantom unspent note.
-                    absent_spent_notes.push(idx);
-                }
+        if let Some(new_leaf) = sync.leaves.iter().position(|cm| *cm == expected_cm) {
+            if n.leaf != new_leaf {
+                relocated_leaves.push((idx, new_leaf));
             }
+            if !n.confirmed {
+                newly_confirmed.push(idx);
+            }
+        } else if canonical_spent {
+            return Err(format!(
+                "WAL reorg/divergence: spent nullifier for note at leaf {} is missing its canonical commitment",
+                n.leaf
+            ));
+        } else if !n.confirmed || n.spent {
+            // Locally prepared output that never landed, or a confirmed note
+            // whose create+spend both left canonical history. Keep it spent so
+            // it cannot resurrect as a phantom unspent note.
+            absent_spent_notes.push(idx);
+        } else {
+            return Err(format!(
+                "WAL reorg/divergence: confirmed unspent note at leaf {} is missing from canonical WAL",
+                n.leaf
+            ));
         }
     }
 
     for (idx, new_leaf) in relocated_leaves {
         wallet.notes[idx].leaf = new_leaf;
+    }
+    for idx in newly_confirmed {
+        wallet.notes[idx].confirmed = true;
     }
 
     wallet.leaves = sync.leaves;
@@ -483,6 +484,7 @@ pub fn recover_wallet_from_seed_and_wires(
                                     salt: rec.salt,
                                     leaf,
                                     spent: spent_nullifiers.contains(&nf),
+                                    confirmed: true,
                                 });
                             }
                         }

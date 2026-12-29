@@ -35,7 +35,7 @@ fn usage() {
            --qsb-rpc-user <user>             RPC username (or env MASTERCOIN_RPC_USER; kept server-side)\n\
            --qsb-rpc-pass <pass>             RPC password (or env MASTERCOIN_RPC_PASS; kept server-side)\n\
            --swap-journal-dir <dir>          Optional atomic-swap journal dir for GET /api/v1/swap/list (or env MASTERCOIN_SWAP_JOURNAL_DIR)\n\
-           --managed                         Auto-start local sibling daemons with an auto-generated loopback token\n\
+           --managed                         Prepare loopback token; start the encrypted wallet only after UI setup/unlock (or when MASTERCOIN_SHIELDED_PASSPHRASE is set)\n\
            --open                            Open the desktop UI in the default browser\n\
            --app-window                      Open the desktop UI in a sleek chromeless native app window (Edge/Chrome/Brave/Chromium, falls back to browser)\n\
            --uri <mastercoin://...|bitcoin:> Pass an incoming OS payment or action URI to load on startup\n\

@@ -867,9 +867,13 @@ impl ShieldedWallet {
         }
 
         for n in &mut self.owned_notes {
-            // Canonical pool truth: mark spent when the nullifier is reserved or
-            // confirmed, and un-mark when a Locked swap eviction releases it.
-            n.spent = spent_nullifiers.contains(&n.nullifier);
+            // GET /v2/notes publishes confirmed/reserved nullifiers only. It
+            // does not say whether an absent nullifier is queued, dropped, or
+            // L1-exited, so a locally reserved note stays spent until a later
+            // authoritative release path exists. Keep main's mark-only behavior.
+            if spent_nullifiers.contains(&n.nullifier) {
+                n.spent = true;
+            }
         }
         newly_found
     }

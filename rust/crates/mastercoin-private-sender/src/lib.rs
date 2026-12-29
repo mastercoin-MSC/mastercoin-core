@@ -113,7 +113,16 @@ fn bech32_v0_address(network: LedgerNetwork, program: &[u8]) -> String {
 pub mod hardening;
 
 #[derive(Clone)]
-pub struct Note { pub asset: u32, pub amount: u64, pub salt: StarkDigest, pub leaf: usize, pub spent: bool }
+pub struct Note {
+    pub asset: u32,
+    pub amount: u64,
+    pub salt: StarkDigest,
+    pub leaf: usize,
+    pub spent: bool,
+    /// True once this note's commitment has been observed in a canonical WAL tree.
+    /// Locally prepared outputs start unconfirmed until that observation.
+    pub confirmed: bool,
+}
 
 impl std::fmt::Debug for Note {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -123,6 +132,7 @@ impl std::fmt::Debug for Note {
             .field("salt", &"[redacted]")
             .field("leaf", &self.leaf)
             .field("spent", &self.spent)
+            .field("confirmed", &self.confirmed)
             .finish()
     }
 }
@@ -265,7 +275,7 @@ impl Wallet {
         for l in &self.leaves { s.push_str(&format!("leaf={}\n", hex::encode(l))); }
         for n in &self.notes {
             let mut sb = n.salt.to_bytes();
-            s.push_str(&format!("note={},{},{},{},{}\n", n.asset, n.amount, hex::encode(&sb), n.leaf, n.spent as u8));
+            s.push_str(&format!("note={},{},{},{},{},{}\n", n.asset, n.amount, hex::encode(&sb), n.leaf, n.spent as u8, n.confirmed as u8));
             zeroize_bytes(&mut sb);
         }
         s
@@ -288,7 +298,7 @@ impl Wallet {
                 "leaf" => { let b = hex::decode(v).map_err(|_| "bad leaf")?; leaves.push(<[u8; 32]>::try_from(&b[..]).map_err(|_| "bad leaf")?); }
                 "note" => {
                     let p: Vec<&str> = v.split(',').collect();
-                    if p.len() != 5 { return Err("bad note".into()); }
+                    if p.len() != 5 && p.len() != 6 { return Err("bad note".into()); }
                     let mut sb = hex::decode(p[2]).map_err(|_| "bad salt")?;
                     let arr = <[u8; 32]>::try_from(&sb[..]).map_err(|_| "bad salt");
                     zeroize_bytes(&mut sb);
@@ -298,7 +308,10 @@ impl Wallet {
                     notes.push(Note { asset: p[0].parse().map_err(|_| "bad note")?,
                         amount: p[1].parse().map_err(|_| "bad note")?,
                         salt: salt?,
-                        leaf: p[3].parse().map_err(|_| "bad note")?, spent: p[4] == "1" });
+                        leaf: p[3].parse().map_err(|_| "bad note")?, spent: p[4] == "1",
+                        // Legacy 5-field notes predate the confirmed bit; treat them as
+                        // previously observed so a vanished confirmed note still fails closed.
+                        confirmed: p.get(5).map(|v| *v == "1").unwrap_or(true) });
                 }
                 _ => return Err(format!("unknown wallet key {k}")),
             }
@@ -782,7 +795,7 @@ impl Wallet {
                 if tree_note(self, cm) { if let Some((amt, salt)) = own_iter.next() {
                     let asset = p.pt.statement.asset;
                     // Amount/salt order follows own_notes construction above.
-                    self.notes.push(Note { asset, amount: *amt, salt: *salt, leaf: first_leaf + j, spent: false });
+                    self.notes.push(Note { asset, amount: *amt, salt: *salt, leaf: first_leaf + j, spent: false, confirmed: false });
                 } }
             }
             if (self.leaves.len() as u64) > NOTE_TREE_CAPACITY - 2 {
@@ -878,7 +891,7 @@ impl Wallet {
             return Err("packet note tree does not extend this wallet's tree".into());
         }
         self.leaves = leaves;
-        self.notes.push(Note { asset, amount, salt, leaf, spent: false });
+        self.notes.push(Note { asset, amount, salt, leaf, spent: false, confirmed: true });
         Ok(())
     }
 }
