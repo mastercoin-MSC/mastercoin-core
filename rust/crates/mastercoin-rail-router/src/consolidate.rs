@@ -1,8 +1,10 @@
 //! Deterministic multi-wallet consolidation planner and execution tracker.
 //!
 //! This module **plans and tracks**. It does not sign, broadcast, wrap, or
-//! custody funds. Callers supply holdings, quotes, and later settlement
-//! evidence; a leg is marked done only after that evidence verifies.
+//! custody funds. Callers supply holdings and quotes. A same-rail move is
+//! marked done only on confirmed transfer evidence. A convert leg cannot be
+//! marked done: this crate has no real settlement proof, and a caller-assembled
+//! intent checked against itself is not verification.
 //!
 //! Same-rail Mastercoin properties are ordered ahead of the BTC that pays
 //! their fees, matching the Send-All-before-BTC-sweep rule used by wallet
@@ -134,8 +136,32 @@ pub struct ConsolidationQuote {
     pub source_wallet_id: String,
     /// Mid / reference output used for slippage. Must be >= quoted output.
     pub reference_output: u128,
-    /// Fee in target-asset units, counted against `max_total_fee`.
-    pub fee_target_units: u128,
+}
+
+/// Target-unit fee derived from the quote, not declared by the caller.
+///
+/// The source fee is [`crate::rail::fee_amount`] (`ceil(input * fee_bps / 10_000)`).
+/// It is converted at the quote rate `output / input` and rounded up.
+/// `fee_bps == 0` yields `0`.
+pub fn quote_target_fee(quote: &SolverQuote) -> Result<u128, RouterError> {
+    if quote.input_amount == 0 {
+        return Err(RouterError::InvalidAmount {
+            reason: "input_amount must be > 0".to_string(),
+        });
+    }
+    let source_fee = crate::rail::fee_amount(quote.input_amount, quote.fee_bps)?;
+    if source_fee == 0 {
+        return Ok(0);
+    }
+    let scaled = source_fee
+        .checked_mul(quote.output_amount)
+        .ok_or(RouterError::Overflow)?;
+    let whole = scaled / quote.input_amount;
+    if scaled % quote.input_amount == 0 {
+        Ok(whole)
+    } else {
+        whole.checked_add(1).ok_or(RouterError::Overflow)
+    }
 }
 
 /// Why a holding was left in place.
@@ -265,8 +291,8 @@ pub struct PlanRequest<'a> {
 /// The tracker never invents this.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LegEvidence {
-    /// Convert leg: settlement must be [`SettlementState::Finalized`] and the
-    /// preimage must open the intent delivery hash.
+    /// Convert evidence. This crate has no real settlement proof, so a
+    /// caller-assembled intent cannot mark a convert leg done.
     Settlement {
         intent: Box<SettlementIntent>,
         delivered_amount: u128,
@@ -733,7 +759,8 @@ fn classify_holding(
 
     match select_route(holding, req, used_quotes)? {
         Some(quote) => {
-            if quote.fee_target_units >= quote.quote.output_amount {
+            let fee = quote_target_fee(&quote.quote)?;
+            if fee >= quote.quote.output_amount {
                 return Ok(LegAction::Skip {
                     reason: SkipReason::FeeExceedsValue,
                 });
@@ -741,12 +768,12 @@ fn classify_holding(
             let net = quote
                 .quote
                 .output_amount
-                .checked_sub(quote.fee_target_units)
+                .checked_sub(fee)
                 .ok_or(RouterError::Overflow)?;
             Ok(LegAction::Convert {
                 quote_id: quote.quote.quote_id,
                 expected_received: net,
-                fee: quote.fee_target_units,
+                fee,
                 settlement_mode: quote.quote.settlement_mode,
             })
         }
@@ -843,7 +870,10 @@ fn better_consolidation_quote<'a>(
     match a.quote.output_amount.cmp(&b.quote.output_amount) {
         core::cmp::Ordering::Greater => a,
         core::cmp::Ordering::Less => b,
-        core::cmp::Ordering::Equal => match a.fee_target_units.cmp(&b.fee_target_units) {
+        core::cmp::Ordering::Equal => match quote_target_fee(&a.quote)
+            .unwrap_or(u128::MAX)
+            .cmp(&quote_target_fee(&b.quote).unwrap_or(u128::MAX))
+        {
             core::cmp::Ordering::Less => a,
             core::cmp::Ordering::Greater => b,
             core::cmp::Ordering::Equal => match a.quote.input_amount.cmp(&b.quote.input_amount) {
@@ -1088,11 +1118,7 @@ fn validate_consolidation_quote(
     if !quote.source_wallet_id.is_empty() {
         validate_wallet_id(&quote.source_wallet_id)?;
     }
-    if quote.quote.fee_bps > 0 && quote.fee_target_units == 0 {
-        return Err(RouterError::PolicyRejected {
-            reason: "fee_target_units must declare a non-zero quote fee".to_string(),
-        });
-    }
+    let _ = quote_target_fee(&quote.quote)?;
     let _ = slippage_bps(quote)?;
     Ok(())
 }
@@ -1312,15 +1338,22 @@ fn verify_evidence(
                 delivered_amount,
                 preimage,
             },
-        ) => verify_convert(
-            plan,
-            leg,
-            quote_id,
-            *expected_received,
-            intent,
-            *delivered_amount,
-            preimage,
-        ),
+        ) => {
+            let _ = (
+                plan,
+                leg,
+                quote_id,
+                expected_received,
+                intent,
+                delivered_amount,
+                preimage,
+            );
+            Err(RouterError::PolicyRejected {
+                reason:
+                    "convert legs cannot be marked done: this crate has no real settlement proof"
+                        .to_string(),
+            })
+        }
         (
             LegAction::Move {
                 expected_received, ..
@@ -1354,71 +1387,6 @@ fn verify_evidence(
             reason: "leg does not accept settlement evidence".to_string(),
         }),
     }
-}
-
-fn verify_convert(
-    plan: &ConsolidationPlan,
-    leg: &ConsolidationLeg,
-    quote_id: &[u8; 32],
-    expected_received: u128,
-    intent: &SettlementIntent,
-    delivered_amount: u128,
-    preimage: &[u8],
-) -> Result<(), RouterError> {
-    intent.verify_finalized_path(preimage)?;
-    if intent.quote.quote_id != *quote_id {
-        return Err(RouterError::PolicyRejected {
-            reason: "settlement quote_id mismatch".to_string(),
-        });
-    }
-    if intent.source_asset != leg.asset {
-        return Err(RouterError::PolicyRejected {
-            reason: "settlement source asset mismatch".to_string(),
-        });
-    }
-    if intent.quote.input_amount != leg.amount {
-        return Err(RouterError::PolicyRejected {
-            reason: "settlement input_amount mismatch".to_string(),
-        });
-    }
-    if let LegAction::Convert {
-        settlement_mode, ..
-    } = &leg.action
-    {
-        if intent.quote.settlement_mode != *settlement_mode {
-            return Err(RouterError::PolicyRejected {
-                reason: "settlement mode mismatch".to_string(),
-            });
-        }
-    }
-    if intent.destination != plan.target.destination {
-        return Err(RouterError::PolicyRejected {
-            reason: "settlement destination mismatch".to_string(),
-        });
-    }
-    if intent.target_asset != plan.target.asset {
-        return Err(RouterError::PolicyRejected {
-            reason: "settlement target asset mismatch".to_string(),
-        });
-    }
-    let fee = leg.action.fee();
-    let net = intent
-        .quote
-        .output_amount
-        .checked_sub(fee)
-        .ok_or(RouterError::Overflow)?;
-    if delivered_amount != net || delivered_amount != expected_received {
-        return Err(RouterError::OutputMismatch {
-            expected: expected_received,
-            provided: delivered_amount,
-        });
-    }
-    if delivered_amount < plan.limits.min_received {
-        return Err(RouterError::BoundsViolation {
-            reason: "delivered amount below min_received".to_string(),
-        });
-    }
-    Ok(())
 }
 
 fn evidence_txid(evidence: &LegEvidence) -> Option<[u8; 32]> {
@@ -1587,7 +1555,6 @@ mod tests {
             network: Network::Regtest,
             source_wallet_id: wallet.to_string(),
             reference_output: output,
-            fee_target_units: 5,
         }
     }
 
@@ -1793,73 +1760,52 @@ mod tests {
             delivered_amount: 39_995,
             preimage: b"btc-to-susd".to_vec(),
         };
-        exec.record_evidence(&planned, 0, &done, 1_012).unwrap();
-        exec.record_evidence(&planned, 0, &done, 1_013).unwrap();
-        assert!(matches!(exec.states()[0], LegExecState::Done { .. }));
+        assert!(exec.record_evidence(&planned, 0, &done, 1_012).is_err());
+        assert!(matches!(exec.states()[0], LegExecState::Pending));
     }
 
     #[test]
     fn failed_leg_leaves_completed_legs_intact() {
         let holdings = vec![
-            holding("wallet-btc", Rail::BitcoinL1, "BTC", 100_000, None),
-            holding("wallet-xmr", Rail::Monero, "XMR", 2_000_000, None),
+            holding(
+                "wallet-a",
+                Rail::MastercoinShielded,
+                "SUSD",
+                5_000,
+                Some(9001),
+            ),
+            holding(
+                "wallet-b",
+                Rail::MastercoinShielded,
+                "SUSD",
+                6_000,
+                Some(9001),
+            ),
         ];
-        let quotes = vec![
-            quote_for(Rail::BitcoinL1, "BTC", 100_000, 40_000, 1, "wallet-btc"),
-            quote_for(Rail::Monero, "XMR", 2_000_000, 8_000, 2, "wallet-xmr"),
-        ];
-        let planned = plan(&holdings, &quotes, &susd_target()).unwrap();
+        let planned = plan(&holdings, &[], &susd_target()).unwrap();
         let mut exec = PlanExecution::start(&planned).unwrap();
-        let xmr_idx = planned
-            .legs
-            .iter()
-            .position(|l| l.asset.symbol == "XMR")
-            .unwrap() as u32;
-        let btc_idx = planned
-            .legs
-            .iter()
-            .position(|l| l.asset.symbol == "BTC")
-            .unwrap() as u32;
-
-        let xmr_quote = quotes
-            .iter()
-            .find(|q| q.source_wallet_id == "wallet-xmr")
-            .unwrap();
-        let mut intent = SettlementIntent::open(crate::settlement::SettlementOpen {
-            direction: crate::settlement::IntentDirection::Outbound,
-            quote: xmr_quote.quote.clone(),
-            request: xmr_quote.request.clone(),
-            source_asset: AssetId::new(Rail::Monero, "XMR", false).unwrap(),
-            target_asset: planned.target.asset.clone(),
-            destination: planned.target.destination.clone(),
-            preimage: b"xmr-to-susd".to_vec(),
-            delivery_timeout_secs: 60,
-            trustless_only: false,
-            now_unix: 1_010,
-        })
-        .unwrap();
-        intent.lock_input(1_010).unwrap();
-        intent.deliver_output(b"xmr-to-susd", 1_011).unwrap();
-        intent.finalize().unwrap();
+        let done_idx = planned.legs[0].index;
+        let fail_idx = planned.legs[1].index;
         exec.record_evidence(
             &planned,
-            xmr_idx,
-            &LegEvidence::Settlement {
-                intent: Box::new(intent),
-                delivered_amount: 7_995,
-                preimage: b"xmr-to-susd".to_vec(),
+            done_idx,
+            &LegEvidence::SameRailTransfer {
+                txid: [4u8; 32],
+                delivered_amount: planned.legs[0].amount,
+                destination: planned.target.destination.clone(),
+                confirmations: 1,
             },
             1_012,
         )
         .unwrap();
 
         let partial = exec
-            .fail_leg(&planned, btc_idx, "solver defaulted")
+            .fail_leg(&planned, fail_idx, "solver defaulted")
             .unwrap();
-        assert!(partial.completed.contains(&xmr_idx));
-        assert!(partial.failed.contains(&btc_idx));
+        assert!(partial.completed.contains(&done_idx));
+        assert!(partial.failed.contains(&fail_idx));
         assert!(matches!(
-            exec.states()[xmr_idx as usize],
+            exec.states()[done_idx as usize],
             LegExecState::Done { .. }
         ));
     }

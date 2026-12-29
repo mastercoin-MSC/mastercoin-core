@@ -22,7 +22,7 @@ pub mod rfq;
 pub mod settlement;
 
 pub use consolidate::{
-    plan_consolidation, ConsolidationLeg, ConsolidationLimits, ConsolidationPlan,
+    plan_consolidation, quote_target_fee, ConsolidationLeg, ConsolidationLimits, ConsolidationPlan,
     ConsolidationQuote, ConsolidationTarget, DestinationBinding, Holding, HoldingAccess, LegAction,
     LegEvidence, LegExecState, Network, PartialResult, PlanExecution, PlanRequest, SkipReason,
     MAX_HOLDINGS, MAX_QUOTES, MAX_WALLET_ID_LEN, MSC_PROPERTY_ID,

@@ -166,7 +166,6 @@ fn quote_from(spec: QuoteSpec<'_>) -> ConsolidationQuote {
         network: Network::Regtest,
         source_wallet_id: spec.wallet.into(),
         reference_output: spec.output,
-        fee_target_units: 3,
     }
 }
 
@@ -245,7 +244,7 @@ fn mixed_example_btc_msc_usdt_xmr_to_caller_supplied_susd() {
         .iter()
         .all(|l| matches!(l.action, LegAction::Convert { .. })));
     assert_eq!(planned.target.property_id, Some(9001));
-    assert_eq!(planned.total_fee, 12);
+    assert_eq!(planned.total_fee, 187);
 }
 
 #[test]
@@ -373,7 +372,6 @@ fn adversarial_slippage_fee_cap_overflow_and_wrapped_asset() {
     .is_err());
 
     let huge_out = u128::MAX / 2 + 100;
-    let huge_fee = u128::MAX / 2 + 1;
     let h1 = holding("w-btc", Rail::BitcoinL1, "BTC", 250_000, None);
     let h2 = holding("w-xmr", Rail::Monero, "XMR", 3_000_000, None);
     let mut q1 = quote_to_susd(Rail::BitcoinL1, "BTC", 250_000, 90_000, 21, "w-btc");
@@ -385,7 +383,6 @@ fn adversarial_slippage_fee_cap_overflow_and_wrapped_asset() {
     q1.quote.settlement_mode = SettlementMode::DirectAtomic;
     q1.quote.solver_bond_amount = 0;
     q1.quote.quote_id = q1.quote.compute_quote_id();
-    q1.fee_target_units = huge_fee;
     q1.reference_output = huge_out;
     let mut q2 = quote_to_susd(Rail::Monero, "XMR", 3_000_000, 90_000, 22, "w-xmr");
     q2.request.output_amount = huge_out;
@@ -396,7 +393,6 @@ fn adversarial_slippage_fee_cap_overflow_and_wrapped_asset() {
     q2.quote.settlement_mode = SettlementMode::DirectAtomic;
     q2.quote.solver_bond_amount = 0;
     q2.quote.quote_id = q2.quote.compute_quote_id();
-    q2.fee_target_units = huge_fee;
     q2.reference_output = huge_out;
     let mut wide = limits();
     wide.max_total_fee = u128::MAX;
@@ -496,94 +492,47 @@ fn tracker_rejects_unfinalized_wrong_dest_and_tampered_plan_hash() {
         planned.target.destination.clone(),
         b"p",
     );
-    exec.record_evidence(
-        &planned,
-        0,
-        &LegEvidence::Settlement {
-            intent: Box::new(intent.clone()),
-            delivered_amount: 89_997,
-            preimage: b"p".to_vec(),
-        },
-        1_013,
-    )
-    .unwrap();
-    exec.record_evidence(
-        &planned,
-        0,
-        &LegEvidence::Settlement {
-            intent: Box::new(intent),
-            delivered_amount: 89_997,
-            preimage: b"p".to_vec(),
-        },
-        1_014,
-    )
-    .unwrap();
-    assert!(matches!(exec.states()[0], LegExecState::Done { .. }));
+    assert!(exec
+        .record_evidence(
+            &planned,
+            0,
+            &LegEvidence::Settlement {
+                intent: Box::new(intent.clone()),
+                delivered_amount: 89_997,
+                preimage: b"p".to_vec(),
+            },
+            1_013,
+        )
+        .is_err());
+    assert!(matches!(exec.states()[0], LegExecState::Pending));
 }
 
 #[test]
 fn resume_and_partial_failure_keep_completed_work() {
     let holdings = vec![
-        holding("w-usdt", Rail::EthereumErc20, "USDT", 5_000_000, None),
-        holding("w-xmr", Rail::Monero, "XMR", 3_000_000, None),
+        holding("w-a", Rail::MastercoinShielded, "SUSD", 5_000, Some(9001)),
+        holding("w-b", Rail::MastercoinShielded, "SUSD", 6_000, Some(9001)),
     ];
-    let quotes = vec![
-        quote_to_susd(Rail::EthereumErc20, "USDT", 5_000_000, 50_000, 3, "w-usdt"),
-        quote_to_susd(Rail::Monero, "XMR", 3_000_000, 40_000, 4, "w-xmr"),
-    ];
-    let planned = plan_susd(&holdings, &quotes).unwrap();
+    let planned = plan_susd(&holdings, &[]).unwrap();
     let mut exec = PlanExecution::start(&planned).unwrap();
-    let usdt_idx = planned
-        .legs
-        .iter()
-        .position(|l| l.asset.symbol == "USDT")
-        .unwrap() as u32;
-    let xmr_idx = planned
-        .legs
-        .iter()
-        .position(|l| l.asset.symbol == "XMR")
-        .unwrap() as u32;
-    let usdt_quote = quotes
-        .iter()
-        .find(|q| q.source_wallet_id == "w-usdt")
-        .unwrap();
-    let intent = finalized_intent(
-        usdt_quote,
-        AssetId::new(Rail::EthereumErc20, "USDT", false).unwrap(),
-        planned.target.asset.clone(),
-        planned.target.destination.clone(),
-        b"usdt",
-    );
-    exec.record_evidence(
-        &planned,
-        usdt_idx,
-        &LegEvidence::Settlement {
-            intent: Box::new(intent),
-            delivered_amount: 49_997,
-            preimage: b"usdt".to_vec(),
-        },
-        1_020,
-    )
-    .unwrap();
-    let snapshot = exec.states().to_vec();
-    let resume_evidence = LegEvidence::Settlement {
-        intent: Box::new(finalized_intent(
-            usdt_quote,
-            AssetId::new(Rail::EthereumErc20, "USDT", false).unwrap(),
-            planned.target.asset.clone(),
-            planned.target.destination.clone(),
-            b"usdt",
-        )),
-        delivered_amount: 49_997,
-        preimage: b"usdt".to_vec(),
+    let done_idx = planned.legs[0].index;
+    let fail_idx = planned.legs[1].index;
+    let evidence = LegEvidence::SameRailTransfer {
+        txid: [3u8; 32],
+        delivered_amount: planned.legs[0].amount - 1,
+        destination: msc1(),
+        confirmations: 1,
     };
-    let mut resumed =
-        PlanExecution::resume(&planned, snapshot, &[(usdt_idx, resume_evidence)], 1_020).unwrap();
-    let partial = resumed
-        .fail_leg(&planned, xmr_idx, "no delivery proof")
+    exec.record_evidence(&planned, done_idx, &evidence, 1_020)
         .unwrap();
-    assert_eq!(partial.completed, vec![usdt_idx]);
-    assert_eq!(partial.failed, vec![xmr_idx]);
+    let snapshot = exec.states().to_vec();
+    let mut resumed =
+        PlanExecution::resume(&planned, snapshot, &[(done_idx, evidence)], 1_020).unwrap();
+    let partial = resumed
+        .fail_leg(&planned, fail_idx, "no delivery proof")
+        .unwrap();
+    assert_eq!(partial.completed, vec![done_idx]);
+    assert_eq!(partial.failed, vec![fail_idx]);
     assert!(partial.pending.is_empty());
 }
 
@@ -810,10 +759,10 @@ fn one_txid_cannot_complete_two_move_legs() {
 #[test]
 fn min_received_uses_net_of_target_fee() {
     let holdings = vec![holding("w-btc", Rail::BitcoinL1, "BTC", 250_000, None)];
-    let mut quote = quote_to_susd(Rail::BitcoinL1, "BTC", 250_000, 90_000, 5, "w-btc");
-    quote.fee_target_units = 100;
+    let quote = quote_to_susd(Rail::BitcoinL1, "BTC", 250_000, 90_000, 5, "w-btc");
     let mut lim = limits();
-    lim.min_received = 89_950;
+    // 10 bps on 250_000 input is 250 source units; at 90_000/250_000 that is 90 target units.
+    lim.min_received = 89_911;
     assert!(plan_consolidation(&PlanRequest {
         holdings: &holdings,
         target: &susd_target(),
@@ -830,11 +779,85 @@ fn min_received_uses_net_of_target_fee() {
 fn zero_fee_target_units_cannot_hide_quote_fee_bps() {
     let holdings = vec![holding("w-btc", Rail::BitcoinL1, "BTC", 250_000, None)];
     let mut quote = quote_to_susd(Rail::BitcoinL1, "BTC", 250_000, 90_000, 5, "w-btc");
-    quote.fee_target_units = 0;
     quote.quote.fee_bps = 75;
     quote.quote.quote_id = quote.quote.compute_quote_id();
     let mut lim = limits();
     lim.max_total_fee = 0;
+    assert!(plan_consolidation(&PlanRequest {
+        holdings: &holdings,
+        target: &susd_target(),
+        quotes: &[quote],
+        limits: &lim,
+        binding: &binding(),
+        policy: None,
+        trustless_only: false,
+    })
+    .is_err());
+}
+
+#[test]
+fn self_consistent_forged_finalized_intent_cannot_complete_convert() {
+    let holdings = vec![holding("w-btc", Rail::BitcoinL1, "BTC", 250_000, None)];
+    let quotes = vec![quote_to_susd(
+        Rail::BitcoinL1,
+        "BTC",
+        250_000,
+        90_000,
+        5,
+        "w-btc",
+    )];
+    let planned = plan_susd(&holdings, &quotes).unwrap();
+    let mut exec = PlanExecution::start(&planned).unwrap();
+
+    // Open a real intent, then mark it Finalized without lock/deliver/finalize.
+    let mut forged = SettlementIntent::open(SettlementOpen {
+        direction: IntentDirection::Outbound,
+        quote: quotes[0].quote.clone(),
+        request: quotes[0].request.clone(),
+        source_asset: holdings[0].asset.clone(),
+        target_asset: planned.target.asset.clone(),
+        destination: planned.target.destination.clone(),
+        preimage: b"forged-preimage".to_vec(),
+        delivery_timeout_secs: 30,
+        trustless_only: false,
+        now_unix: 1_010,
+    })
+    .unwrap();
+    forged.state = mastercoin_rail_router::SettlementState::Finalized;
+    forged.input_locked_at = Some(1_010);
+    let net = match planned.legs[0].action {
+        LegAction::Convert {
+            expected_received, ..
+        } => expected_received,
+        _ => panic!("expected convert"),
+    };
+    assert!(exec
+        .record_evidence(
+            &planned,
+            0,
+            &LegEvidence::Settlement {
+                intent: Box::new(forged),
+                delivered_amount: net,
+                preimage: b"forged-preimage".to_vec(),
+            },
+            1_011,
+        )
+        .is_err());
+    assert!(matches!(exec.states()[0], LegExecState::Pending));
+}
+
+#[test]
+fn under_declared_nonzero_fee_cannot_bypass_fee_cap() {
+    let holdings = vec![holding("w-btc", Rail::BitcoinL1, "BTC", 250_000, None)];
+    let mut quote = quote_to_susd(Rail::BitcoinL1, "BTC", 250_000, 90_000, 5, "w-btc");
+    quote.quote.fee_bps = 75;
+    quote.quote.quote_id = quote.quote.compute_quote_id();
+    assert_eq!(
+        mastercoin_rail_router::quote_target_fee(&quote.quote).unwrap(),
+        675
+    );
+    let mut lim = limits();
+    lim.max_total_fee = 10;
     assert!(plan_consolidation(&PlanRequest {
         holdings: &holdings,
         target: &susd_target(),
