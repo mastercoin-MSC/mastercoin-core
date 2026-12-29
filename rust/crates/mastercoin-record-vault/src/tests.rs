@@ -7,10 +7,11 @@ use crate::agent::{grant_agent_read, revoke_agent_read, verify_agent_claim};
 use crate::api::dispatch_json;
 use crate::bundle::{
     burn_record_bundle, create_record_bundle, delete_record_bundle, open_record_bundle,
-    place_legal_hold, transfer_record_bundle, verify_record_bundle_transfer, LegalHoldAttestation,
-    LegalHoldRelease, RecordField, VaultRecord,
+    place_legal_hold, seal_dcan, sign_bundle_header, transfer_record_bundle,
+    verify_record_bundle_transfer, LegalHoldAttestation, LegalHoldRelease, RecordField,
+    VaultRecord,
 };
-use crate::crypto::hex_encode;
+use crate::crypto::{dcan_leaf_hex, hex_encode};
 use crate::error::RecordVaultError;
 use crate::loyalty::{issue_loyalty_pass, redeem_perk, verify_loyalty_pass, PerkLedger};
 
@@ -105,7 +106,7 @@ fn legal_hold_blocks_transfer_delete_and_burn() {
     .sign(&authority)
     .unwrap();
     let trusted = [authority.compressed_pubkey()];
-    place_legal_hold(&mut bundle, hold, &trusted, &owner).unwrap();
+    place_legal_hold(&mut bundle, hold, &trusted).unwrap();
 
     let buyer = sk(0x44);
     let err = transfer_record_bundle(
@@ -143,7 +144,7 @@ fn forged_or_mismatched_release_cannot_bypass_hold() {
     .sign(&authority)
     .unwrap();
     let trusted = [authority.compressed_pubkey()];
-    place_legal_hold(&mut bundle, hold.clone(), &trusted, &owner).unwrap();
+    place_legal_hold(&mut bundle, hold.clone(), &trusted).unwrap();
 
     let forged = LegalHoldRelease {
         hold_id: hold.hold_id.clone(),
@@ -292,6 +293,8 @@ fn agent_grant_verify_and_adversarial_tokens() {
         "2027-12-31",
         1_700_000_200,
         bundle.epoch,
+        &bundle.owner_pubkey,
+        &bundle.bundle_id,
         &[],
     )
     .unwrap();
@@ -306,6 +309,8 @@ fn agent_grant_verify_and_adversarial_tokens() {
         "2027-12-31",
         1_700_000_200,
         0,
+        &bundle.owner_pubkey,
+        &bundle.bundle_id,
         &[],
     )
     .is_err());
@@ -320,6 +325,8 @@ fn agent_grant_verify_and_adversarial_tokens() {
             "2027-12-31",
             1_900_000_000,
             bundle.epoch,
+            &bundle.owner_pubkey,
+            &bundle.bundle_id,
             &[],
         )
         .unwrap_err(),
@@ -336,6 +343,8 @@ fn agent_grant_verify_and_adversarial_tokens() {
             "local-mutual",
             1_700_000_200,
             bundle.epoch,
+            &bundle.owner_pubkey,
+            &bundle.bundle_id,
             &[],
         )
         .unwrap_err(),
@@ -351,6 +360,8 @@ fn agent_grant_verify_and_adversarial_tokens() {
         "lot-42",
         1_700_000_200,
         bundle.epoch,
+        &bundle.owner_pubkey,
+        &bundle.bundle_id,
         &[],
     )
     .is_err());
@@ -366,6 +377,8 @@ fn agent_grant_verify_and_adversarial_tokens() {
         "2027-12-31",
         1_700_000_200,
         bundle.epoch,
+        &bundle.owner_pubkey,
+        &bundle.bundle_id,
         &[],
     )
     .is_err());
@@ -382,6 +395,8 @@ fn agent_grant_verify_and_adversarial_tokens() {
             "2027-12-31",
             1_700_000_200,
             bundle.epoch,
+            &bundle.owner_pubkey,
+            &bundle.bundle_id,
             &[listed],
         )
         .unwrap_err(),
@@ -400,6 +415,8 @@ fn agent_grant_verify_and_adversarial_tokens() {
         "2027-12-31",
         1_700_000_260,
         bundle.epoch,
+        &bundle.owner_pubkey,
+        &bundle.bundle_id,
         &[forged_rev],
     )
     .is_err());
@@ -415,6 +432,8 @@ fn agent_grant_verify_and_adversarial_tokens() {
             "2027-12-31",
             1_700_000_400,
             bundle.epoch,
+            &bundle.owner_pubkey,
+            &bundle.bundle_id,
             &[rev],
         )
         .unwrap_err(),
@@ -524,7 +543,7 @@ fn regression_hold_stripped_transfer_verify_fails() {
     }
     .sign(&authority)
     .unwrap();
-    place_legal_hold(&mut held, hold, &trusted, &owner).unwrap();
+    place_legal_hold(&mut held, hold, &trusted).unwrap();
 
     // Attacker strips the hold locally. Header authentication now rejects the copy.
     let mut stripped = held.clone();
@@ -557,14 +576,9 @@ fn regression_self_asserted_hold_authority_is_rejected() {
     }
     .sign(&attacker)
     .unwrap();
-    let owner = sk(0x11);
-    assert!(place_legal_hold(
-        &mut bundle,
-        hold,
-        &[trusted_authority.compressed_pubkey()],
-        &owner
-    )
-    .is_err());
+    assert!(
+        place_legal_hold(&mut bundle, hold, &[trusted_authority.compressed_pubkey()],).is_err()
+    );
     let hold_y = LegalHoldAttestation {
         hold_id: "hold-y".into(),
         bundle_id: bundle.bundle_id,
@@ -575,7 +589,7 @@ fn regression_self_asserted_hold_authority_is_rejected() {
     }
     .sign(&attacker)
     .unwrap();
-    assert!(place_legal_hold(&mut bundle, hold_y, &[], &owner).is_err());
+    assert!(place_legal_hold(&mut bundle, hold_y, &[]).is_err());
 }
 
 #[test]
@@ -610,6 +624,13 @@ fn regression_loyalty_redeemer_nullifiers_and_unpinned_issuer_fail() {
     );
     assert!(redeemer_set.contains("\"ok\":false"), "{redeemer_set}");
     assert!(redeemer_set.contains("spent_nullifiers"), "{redeemer_set}");
+
+    let issuer_ledger = dispatch_json(
+        "redeem_perk",
+        r#"{"pass":{},"holder_address":"bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4","redemption_index":0,"now_unix":1700000100,"issuer_pubkey":"00","issuer_ledger":[]}"#,
+    );
+    assert!(issuer_ledger.contains("\"ok\":false"), "{issuer_ledger}");
+    assert!(issuer_ledger.contains("issuer_ledger"), "{issuer_ledger}");
 }
 
 #[test]
@@ -640,6 +661,8 @@ fn regression_substituted_records_commit_fails_agent_claim() {
         "2099-01-01",
         1_700_000_200,
         bundle.epoch,
+        &bundle.owner_pubkey,
+        &bundle.bundle_id,
         &[],
     )
     .is_err());
@@ -698,12 +721,38 @@ fn regression_third_party_transfer_verify_reports_undecrypted() {
 }
 
 #[test]
-fn regression_json_redeem_requires_host_issuer_ledger() {
-    let missing = dispatch_json(
-        "redeem_perk",
-        r#"{"pass":{},"holder_address":"bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4","redemption_index":0,"now_unix":1700000100,"issuer_pubkey":"02"}"#,
+fn regression_json_redeem_is_stateless_and_returns_nullifier() {
+    let issuer = sk(0x51);
+    let holder = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+    let pass = issue_loyalty_pass(
+        &issuer,
+        holder,
+        [0x61; 32],
+        "oil-change",
+        1,
+        1_700_000_000,
+        1_800_000_000,
+        &[0x71; 32],
+        None,
+    )
+    .unwrap();
+    let req = format!(
+        r#"{{"pass":{},"holder_address":"{holder}","redemption_index":0,"now_unix":1700000100,"issuer_pubkey":"{}"}}"#,
+        crate::loyalty::pass_to_json(&pass),
+        hex_encode(&issuer.compressed_pubkey())
     );
-    assert!(missing.contains("\"ok\":false"), "{missing}");
+    let out = dispatch_json("redeem_perk", &req);
+    assert!(out.contains("\"ok\":true"), "{out}");
+    assert!(
+        out.contains("host_must_atomically_record_nullifier"),
+        "{out}"
+    );
+    assert!(
+        out.contains("host must atomically check and record the nullifier"),
+        "{out}"
+    );
+    assert!(!out.contains("issuer_ledger"), "{out}");
+    assert!(!out.contains("spent_nullifiers"), "{out}");
 }
 
 #[test]
@@ -721,4 +770,237 @@ fn wildcard_agent_scope_is_rejected() {
         &[0x31; 32],
     )
     .is_err());
+}
+
+#[test]
+fn regression_legal_hold_places_without_owner_key() {
+    let (_owner, mut bundle) = fresh_bundle();
+    let signed_header = bundle.header_sig.clone();
+    let prefix_len = bundle.chain_hashes.len();
+    let authority = sk(0x66);
+    let trusted = [authority.compressed_pubkey()];
+    let hold = LegalHoldAttestation {
+        hold_id: "hold-9".into(),
+        bundle_id: bundle.bundle_id,
+        authority_pubkey: authority.compressed_pubkey(),
+        placed_unix: 1_700_000_050,
+        reason: "court-order".into(),
+        signature_der: Vec::new(),
+    }
+    .sign(&authority)
+    .unwrap();
+    place_legal_hold(&mut bundle, hold, &trusted).unwrap();
+    assert_eq!(bundle.header_sig, signed_header);
+    assert_eq!(bundle.chain_hashes.len(), prefix_len + 1);
+    crate::bundle::verify_bundle_header(&bundle).unwrap();
+
+    let json_hold = dispatch_json(
+        "place_legal_hold",
+        &format!(
+            r#"{{"bundle":{},"authority_sk_hex":"{}","hold_id":"hold-json","placed_unix":1700000050,"reason":"court-order","trusted_hold_authorities":["{}"]}}"#,
+            crate::bundle::bundle_to_json(&fresh_bundle().1),
+            hex_encode(&[0x66; 32]),
+            hex_encode(&authority.compressed_pubkey())
+        ),
+    );
+    assert!(json_hold.contains("\"ok\":true"), "{json_hold}");
+}
+
+#[test]
+fn regression_self_signed_agent_claim_without_trust_anchor_fails() {
+    let attacker = sk(0x88);
+    let forged = create_record_bundle(
+        &attacker,
+        &sample_records(),
+        1_700_000_000,
+        &[0x22; 32],
+        &[0x33; 32],
+    )
+    .unwrap();
+    let agent = sk(0x21);
+    let cap = grant_agent_read(
+        &forged,
+        &attacker,
+        agent.compressed_pubkey(),
+        vec!["ins-1".into()],
+        vec!["insurance.active_through".into()],
+        1_700_000_000,
+        1_800_000_000,
+        &[0x31; 32],
+    )
+    .unwrap();
+    let (_owner, real) = fresh_bundle();
+    assert!(verify_agent_claim(
+        &forged,
+        &cap,
+        "ins-1",
+        "insurance.active_through",
+        "2027-12-31",
+        1_700_000_200,
+        forged.epoch,
+        &real.owner_pubkey,
+        &real.bundle_id,
+        &[],
+    )
+    .is_err());
+
+    let missing_anchor = dispatch_json(
+        "verify_agent_claim",
+        r#"{"bundle":{},"capability":{},"record_id":"ins-1","claim_field":"insurance.active_through","value":"2027-12-31","now_unix":1700000200,"trusted_epoch":1,"revocations":[]}"#,
+    );
+    assert!(missing_anchor.contains("\"ok\":false"), "{missing_anchor}");
+}
+
+#[test]
+fn regression_agent_claim_requires_bundle_epoch_match() {
+    let (owner, bundle) = fresh_bundle();
+    let agent = sk(0x21);
+    let cap = grant_agent_read(
+        &bundle,
+        &owner,
+        agent.compressed_pubkey(),
+        vec!["ins-1".into()],
+        vec!["insurance.active_through".into()],
+        1_700_000_000,
+        1_800_000_000,
+        &[0x31; 32],
+    )
+    .unwrap();
+    assert!(verify_agent_claim(
+        &bundle,
+        &cap,
+        "ins-1",
+        "insurance.active_through",
+        "2027-12-31",
+        1_700_000_200,
+        bundle.epoch + 1,
+        &bundle.owner_pubkey,
+        &bundle.bundle_id,
+        &[],
+    )
+    .is_err());
+}
+
+#[test]
+fn regression_grant_rejects_unauthenticated_header() {
+    let (owner, mut bundle) = fresh_bundle();
+    bundle.records_commit[0].fields[0].commit_hex = "11".repeat(32);
+    let agent = sk(0x21);
+    assert!(grant_agent_read(
+        &bundle,
+        &owner,
+        agent.compressed_pubkey(),
+        vec!["deed-1".into()],
+        vec!["parcel".into()],
+        1_700_000_000,
+        1_800_000_000,
+        &[0x31; 32],
+    )
+    .is_err());
+}
+
+#[test]
+fn regression_transfer_verify_rejects_resigned_broken_nonce_or_tag() {
+    let (seller, bundle) = fresh_bundle();
+    let buyer = sk(0x44);
+    let mut proof = transfer_record_bundle(
+        &bundle,
+        &seller,
+        &buyer,
+        1_700_000_100,
+        &[0x55; 32],
+        None,
+        &[],
+    )
+    .unwrap();
+    proof.bundle.data_tag[0] ^= 0xff;
+    sign_bundle_header(&mut proof.bundle, &buyer).unwrap();
+    assert!(
+        verify_record_bundle_transfer(&bundle, &proof, None, 1_700_000_100, &[], None).is_err()
+    );
+
+    let mut proof = transfer_record_bundle(
+        &bundle,
+        &seller,
+        &buyer,
+        1_700_000_100,
+        &[0x55; 32],
+        None,
+        &[],
+    )
+    .unwrap();
+    proof.bundle.data_nonce[0] ^= 0xff;
+    sign_bundle_header(&mut proof.bundle, &buyer).unwrap();
+    assert!(
+        verify_record_bundle_transfer(&bundle, &proof, None, 1_700_000_100, &[], None).is_err()
+    );
+}
+
+#[test]
+fn regression_transfer_verify_rejects_created_unix_or_extra_chain_leaf() {
+    let (seller, bundle) = fresh_bundle();
+    let buyer = sk(0x44);
+    let mut proof = transfer_record_bundle(
+        &bundle,
+        &seller,
+        &buyer,
+        1_700_000_100,
+        &[0x55; 32],
+        None,
+        &[],
+    )
+    .unwrap();
+    proof.bundle.created_unix = proof.bundle.created_unix.saturating_add(1);
+    sign_bundle_header(&mut proof.bundle, &buyer).unwrap();
+    assert!(
+        verify_record_bundle_transfer(&bundle, &proof, None, 1_700_000_100, &[], None).is_err()
+    );
+
+    let mut proof = transfer_record_bundle(
+        &bundle,
+        &seller,
+        &buyer,
+        1_700_000_100,
+        &[0x55; 32],
+        None,
+        &[],
+    )
+    .unwrap();
+    proof.bundle.chain_hashes.push(dcan_leaf_hex(b"extra-leaf"));
+    let anchor = seal_dcan(
+        &proof.bundle.chain_hashes,
+        proof.bundle.transfer_seq.saturating_add(1).max(1),
+    )
+    .unwrap();
+    proof.bundle.prev_anchor_digest = anchor.merkle_root;
+    proof.dcan_payload = anchor.encode().unwrap();
+    sign_bundle_header(&mut proof.bundle, &buyer).unwrap();
+    assert!(
+        verify_record_bundle_transfer(&bundle, &proof, None, 1_700_000_100, &[], None).is_err()
+    );
+}
+
+#[test]
+fn regression_quota_and_redemption_index_reject_u32_overflow() {
+    let overflow_quota = dispatch_json(
+        "issue_loyalty_pass",
+        &format!(
+            r#"{{"issuer_sk_hex":"{}","holder_address":"bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4","vault_commitment":"{}","perk_id":"oil-change","quota":4294967296,"issued_at_unix":1700000000,"expires_at_unix":1800000000,"entropy_hex":"{}"}}"#,
+            hex_encode(&[0x51; 32]),
+            hex_encode(&[0x61; 32]),
+            hex_encode(&[0x71; 32])
+        ),
+    );
+    assert!(overflow_quota.contains("\"ok\":false"), "{overflow_quota}");
+    assert!(overflow_quota.contains("quota"), "{overflow_quota}");
+
+    let overflow_index = dispatch_json(
+        "redeem_perk",
+        r#"{"pass":{},"holder_address":"bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4","redemption_index":4294967296,"now_unix":1700000100,"issuer_pubkey":"02"}"#,
+    );
+    assert!(overflow_index.contains("\"ok\":false"), "{overflow_index}");
+    assert!(
+        overflow_index.contains("redemption_index") || overflow_index.contains("u32"),
+        "{overflow_index}"
+    );
 }

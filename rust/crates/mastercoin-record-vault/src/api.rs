@@ -10,12 +10,12 @@ use crate::bundle::{
     proof_to_json, records_from_json, release_from_json, release_to_json, transfer_record_bundle,
     verify_record_bundle_transfer, LegalHoldAttestation, LegalHoldRelease,
 };
-use crate::crypto::{hex_decode, hex_encode, parse_hex_fixed, secret_from_hex};
+use crate::crypto::{checked_u32, hex_decode, hex_encode, parse_hex_fixed, secret_from_hex};
 use crate::error::{RecordVaultError, Result};
 use crate::json::{err_json, ok_json, parse_json, Json};
 use crate::loyalty::{
-    issue_loyalty_pass, pass_from_json, pass_to_json, redeem_perk, redemption_to_json,
-    verify_loyalty_pass, PerkLedger,
+    issue_loyalty_pass, pass_from_json, pass_to_json, prepare_perk_redemption, redemption_to_json,
+    verify_loyalty_pass,
 };
 
 fn parse_obj(input: &str) -> Result<Json> {
@@ -163,8 +163,7 @@ pub fn place_hold_json(input: &str) -> Result<String> {
     }
     .sign(&authority)?;
     let trusted = require_trusted_authorities(&obj)?;
-    let owner = secret_from_hex(obj.get("owner_sk_hex")?.as_str()?)?;
-    place_legal_hold(&mut bundle, hold.clone(), &trusted, &owner)?;
+    place_legal_hold(&mut bundle, hold.clone(), &trusted)?;
     Ok(ok_json(&format!(
         r#""bundle":{},"hold":{}"#,
         bundle_to_json(&bundle),
@@ -231,6 +230,14 @@ pub fn verify_claim_json(input: &str) -> Result<String> {
     let value = obj.get("value")?.as_str()?;
     let now = obj.get("now_unix")?.as_u64()?;
     let epoch = obj.get("trusted_epoch")?.as_u64()?;
+    let expected_owner = parse_hex_fixed::<33>(
+        obj.get("expected_owner_pubkey")?.as_str()?,
+        "expected_owner_pubkey",
+    )?;
+    let expected_bundle_id = parse_hex_fixed::<32>(
+        obj.get("expected_bundle_id")?.as_str()?,
+        "expected_bundle_id",
+    )?;
     let revocations = require_revocations(&obj)?;
     let disclosed = verify_agent_claim(
         &bundle,
@@ -240,6 +247,8 @@ pub fn verify_claim_json(input: &str) -> Result<String> {
         value,
         now,
         epoch,
+        &expected_owner,
+        &expected_bundle_id,
         &revocations,
     )?;
     Ok(ok_json(&format!(
@@ -270,7 +279,7 @@ pub fn issue_loyalty_json(input: &str) -> Result<String> {
     let holder = obj.get("holder_address")?.as_str()?;
     let vault = parse_hex_fixed::<32>(obj.get("vault_commitment")?.as_str()?, "vault_commitment")?;
     let perk = obj.get("perk_id")?.as_str()?;
-    let quota = obj.get("quota")?.as_u64()? as u32;
+    let quota = checked_u32(obj.get("quota")?.as_u64()?, "quota")?;
     let issued = obj.get("issued_at_unix")?.as_u64()?;
     let expires = match obj.get_opt("expires_at_unix")? {
         Some(v) => v.as_u64()?,
@@ -302,32 +311,21 @@ pub fn verify_loyalty_json(input: &str) -> Result<String> {
 
 pub fn redeem_perk_json(input: &str) -> Result<String> {
     let obj = parse_obj(input)?;
-    if obj.get_opt("spent_nullifiers")?.is_some() {
+    if obj.get_opt("spent_nullifiers")?.is_some() || obj.get_opt("issuer_ledger")?.is_some() {
         return Err(RecordVaultError::InvalidInput(
-            "spent_nullifiers from the redeemer are refused; issuer ledger is authoritative".into(),
+            "JSON redeem_perk is stateless; spent_nullifiers and issuer_ledger are refused".into(),
         ));
     }
+    let index = checked_u32(obj.get("redemption_index")?.as_u64()?, "redemption_index")?;
     let pass = pass_from_json(obj.get("pass")?)?;
     let holder = obj.get("holder_address")?.as_str()?;
-    let index = obj.get("redemption_index")?.as_u64()? as u32;
     let now = obj.get("now_unix")?.as_u64()?;
     let issuer = parse_hex_fixed::<33>(obj.get("issuer_pubkey")?.as_str()?, "issuer_pubkey")?;
-    let mut ledger_nulls = Vec::new();
-    for item in obj.get("issuer_ledger")?.as_array()? {
-        ledger_nulls.push(parse_hex_fixed(item.as_str()?, "issuer_ledger")?);
-    }
-    let mut ledger = PerkLedger::from_nullifiers(&ledger_nulls);
-    let red = redeem_perk(&pass, holder, index, now, &issuer, &mut ledger)?;
-    let updated = ledger
-        .spent_nullifiers()
-        .iter()
-        .map(|n| format!("\"{}\"", hex_encode(n)))
-        .collect::<Vec<_>>()
-        .join(",");
+    let red = prepare_perk_redemption(&pass, holder, index, now, &issuer)?;
     Ok(ok_json(&format!(
-        r#""redemption":{},"issuer_ledger":[{}],"single_redemption_enforced_by_json_api":false"#,
+        r#""redemption":{},"nullifier":"{}","host_must_atomically_record_nullifier":true,"note":"host must atomically check and record the nullifier in its own ledger""#,
         redemption_to_json(&red),
-        updated
+        hex_encode(&red.nullifier)
     )))
 }
 

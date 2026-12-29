@@ -102,6 +102,7 @@ pub fn grant_agent_read(
     expires_at_unix: u64,
     token_entropy: &[u8; 32],
 ) -> Result<AgentCapability> {
+    crate::bundle::verify_bundle_header(bundle)?;
     if owner_sk.compressed_pubkey() != bundle.owner_pubkey {
         return Err(RecordVaultError::InvalidSignature(
             "only the current owner may grant agent read".into(),
@@ -183,6 +184,8 @@ pub fn verify_agent_claim(
     presented_value: &str,
     now_unix: u64,
     trusted_epoch: u64,
+    expected_owner_pubkey: &[u8; 33],
+    expected_bundle_id: &[u8; 32],
     revocations: &[AgentRevocation],
 ) -> Result<String> {
     if now_unix == 0 {
@@ -196,6 +199,22 @@ pub fn verify_agent_claim(
         ));
     }
     crate::bundle::verify_bundle_header(bundle)?;
+    if &bundle.owner_pubkey != expected_owner_pubkey {
+        return Err(RecordVaultError::InvalidSignature(
+            "bundle owner_pubkey does not match the verifier-supplied expected owner".into(),
+        ));
+    }
+    if &bundle.bundle_id != expected_bundle_id {
+        return Err(RecordVaultError::OutOfScope(
+            "bundle_id does not match the verifier-supplied expected bundle_id".into(),
+        ));
+    }
+    if bundle.epoch != trusted_epoch {
+        return Err(RecordVaultError::Revoked(format!(
+            "bundle epoch {} != trusted epoch {trusted_epoch}",
+            bundle.epoch
+        )));
+    }
     if cap.bundle_id != bundle.bundle_id {
         return Err(RecordVaultError::OutOfScope(
             "capability bundle_id does not match vault bundle".into(),

@@ -234,13 +234,12 @@ impl PerkLedger {
     }
 }
 
-pub fn redeem_perk(
+pub fn prepare_perk_redemption(
     pass: &LoyaltyPass,
     holder_address: &str,
     redemption_index: u32,
     now_unix: u64,
     expected_issuer: &[u8; 33],
-    ledger: &mut PerkLedger,
 ) -> Result<PerkRedemption> {
     if now_unix == 0 {
         return Err(RecordVaultError::InvalidInput(
@@ -260,11 +259,6 @@ pub fn redeem_perk(
         holder_address,
         redemption_index,
     );
-    if !ledger.spent.insert(nullifier) {
-        return Err(RecordVaultError::Replay(
-            "perk nullifier already redeemed".into(),
-        ));
-    }
     Ok(PerkRedemption {
         pass_id: pass.pass_id,
         perk_id: pass.perk_id.clone(),
@@ -272,6 +266,29 @@ pub fn redeem_perk(
         redemption_index,
         nullifier,
     })
+}
+
+pub fn redeem_perk(
+    pass: &LoyaltyPass,
+    holder_address: &str,
+    redemption_index: u32,
+    now_unix: u64,
+    expected_issuer: &[u8; 33],
+    ledger: &mut PerkLedger,
+) -> Result<PerkRedemption> {
+    let redemption = prepare_perk_redemption(
+        pass,
+        holder_address,
+        redemption_index,
+        now_unix,
+        expected_issuer,
+    )?;
+    if !ledger.spent.insert(redemption.nullifier) {
+        return Err(RecordVaultError::Replay(
+            "perk nullifier already redeemed".into(),
+        ));
+    }
+    Ok(redemption)
 }
 
 pub fn pass_to_json(p: &LoyaltyPass) -> String {
@@ -312,7 +329,7 @@ pub fn pass_from_json(v: &Json) -> Result<LoyaltyPass> {
             "vault_commitment",
         )?,
         perk_id: v.get("perk_id")?.as_str()?.to_string(),
-        quota: quota_u64 as u32,
+        quota: crate::crypto::checked_u32(quota_u64, "quota")?,
         issued_at_unix: v.get("issued_at_unix")?.as_u64()?,
         expires_at_unix: v.get("expires_at_unix")?.as_u64()?,
         anchor_payload: anchor,

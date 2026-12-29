@@ -1479,7 +1479,7 @@ mod tests {
             mastercoin_wire::hex::encode(&sk.compressed_pubkey())
         };
         let hold_req = format!(
-            r#"{{"bundle":{bundle},"owner_sk_hex":"{owner}","authority_sk_hex":"{authority}","hold_id":"hold-9","placed_unix":1700000050,"reason":"court-order","trusted_hold_authorities":["{authority_pk}"]}}"#
+            r#"{{"bundle":{bundle},"authority_sk_hex":"{authority}","hold_id":"hold-9","placed_unix":1700000050,"reason":"court-order","trusted_hold_authorities":["{authority_pk}"]}}"#
         );
         let held = call_wasm_str(&hold_req, wasm_place_legal_hold);
         assert!(held.contains("\"ok\":true"), "held: {held}");

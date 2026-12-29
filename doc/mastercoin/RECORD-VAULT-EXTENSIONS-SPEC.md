@@ -49,6 +49,7 @@ tagged_hash(tag, data) = SHA-256(SHA-256(tag) || SHA-256(tag) || data)
 | `mastercoin-record-vault/v1/loyalty-pass` | Loyalty pass digest |
 | `mastercoin-record-vault/v1/perk-redeem` | Perk redemption nullifier |
 | `mastercoin-record-vault/v1/dcan-leaf` | DCAN provenance leaf / chain hash |
+| `mastercoin-record-vault/v1/bundle-header` | Owner-signed bundle header digest |
 
 Length-prefixed encoding (`u32` BE length || bytes) is used for every
 variable-length field so concatenations cannot collide.
@@ -169,11 +170,16 @@ closed. Absence of a hold is the only other success path.
 
 ### 4.3 Transfer transcript
 
+`transfer_payload` is one shared function. Call sites MUST NOT append
+extra fields after it. The payload covers every new-bundle field that
+the Buyer could otherwise rewrite after signing:
+
 ```text
 transfer_digest = tagged_hash(".../transfer",
-    bundle_id || transfer_seq || seller_pk || buyer_pk ||
-    SHA-256(new_ciphertext) || SHA-256(new_wrapped_dek) ||
-    prev_anchor_digest || now_unix)
+    version || created_unix || bundle_id || transfer_seq ||
+    seller_pk || buyer_pk || SHA-256(new_ciphertext) ||
+    data_nonce || data_tag || SHA-256(new_wrapped_dek) ||
+    prev_anchor_digest || now_unix || epoch || records_commit)
 
 accept_digest = tagged_hash(".../accept", transfer_digest || buyer_pk)
 ```
@@ -182,16 +188,26 @@ The Seller signs `transfer_digest`. The Buyer signs `accept_digest`.
 Both signatures are required. The DEK is re-wrapped to the Buyer.
 `owner_pubkey` becomes the Buyer. `transfer_seq` increments.
 `prev_anchor_digest` is updated to the new DCAN merkle root.
+`version` and `created_unix` MUST remain unchanged. The new chain MUST
+be exactly the previous chain, plus a `legal-release` leaf when a hold
+was active, plus the `transfer` leaf.
 
 ### 4.4 DCAN v1 provenance chain
 
 The owner signs one canonical header digest covering `bundle_id`,
-ciphertext hash, wrap hash, `records_commit`, `epoch`, legal-hold state,
-and the provenance chain. Create and transfer MUST refresh that
-signature. `verify_agent_claim`, `open_record_bundle`, and
-`verify_record_bundle_transfer` MUST verify it. When the DEK is
-available, `records_commit` MUST be recomputed from the decrypted
-records.
+ciphertext hash, data nonce and tag, wrap hash, `records_commit`,
+`epoch`, and the **owner-controlled prefix** of the provenance chain.
+Legal-hold state and any hold-appended leaf are **not** part of that
+signature, so `place_legal_hold` MUST succeed without the owner's key.
+Create, transfer, revoke, and delete MUST refresh the owner signature.
+`verify_bundle_header` accepts at most one extra trailing leaf, and only
+when that leaf equals the leaf for the attached, validly signed hold and
+`prev_anchor_digest` recomputes to the full chain root. Stripping the
+hold while leaving the hold leaf, or attaching a hold whose leaf is
+absent, MUST fail closed. `verify_agent_claim`, `open_record_bundle`,
+`grant_agent_read`, and `verify_record_bundle_transfer` MUST verify the
+header. When the DEK is available, `records_commit` MUST be recomputed
+from the decrypted records.
 
 Each successful create/transfer/delete-denied-or-accepted event appends a
 canonical chain hash:
@@ -253,14 +269,21 @@ records. Grants that list `*` or empty scopes fail closed.
 ### 5.2 `verify_agent_claim`
 
 Inputs: token, requested `record_id`, requested `claim_field`, presented
-field value, `now_unix`, verifier-supplied `trusted_epoch`, and a list of
-owner-signed revocation objects. Missing `trusted_epoch` or missing
-revocation list MUST fail closed. Each revocation signature MUST verify.
+field value, `now_unix`, verifier-supplied `trusted_epoch`,
+verifier-supplied `expected_owner_pubkey`, verifier-supplied
+`expected_bundle_id`, and a list of owner-signed revocation objects.
+Missing `trusted_epoch`, missing trust anchors, or missing revocation
+list MUST fail closed. Each revocation signature MUST verify.
 The epoch MUST NOT default from the possibly stale bundle, and the
-revocation list MUST NOT default to empty.
+revocation list MUST NOT default to empty. A self-signed bundle and
+capability MUST fail unless they match the verifier's expected owner
+and bundle id.
 
 Fail closed if:
 
+- Header signature invalid
+- Bundle `owner_pubkey` or `bundle_id` does not match the verifier anchors
+- `bundle.epoch != trusted_epoch`
 - Signature invalid or owner mismatch
 - `now_unix > expires_at_unix`
 - `token.epoch != current_epoch` or `token_id` is on the revocation list
@@ -313,13 +336,14 @@ nullifier = tagged_hash(".../perk-redeem",
     pass_id || perk_id || holder_address || redemption_index_be32)
 ```
 
-The host-held issuer ledger is the only spent-nullifier source. The JSON
-API does **not** persist that ledger and does **not** by itself enforce
-single redemption across process restarts. Callers MUST supply
-`issuer_ledger` and persist the returned updated ledger. A
-redeemer-supplied `spent_nullifiers` set MUST be refused. Verification
-and redemption MUST pin `issuer_pubkey`; a self-issued pass MUST fail
-closed. `now_unix == 0` MUST fail closed.
+The native Rust API records spent nullifiers in `PerkLedger`. The
+JSON/WASM `redeem_perk` call is honestly stateless: it verifies the
+pass, computes the nullifier, and returns it. It MUST NOT accept
+`spent_nullifiers` or `issuer_ledger`. The host MUST atomically check
+and record the returned nullifier in its own ledger. Verification and
+redemption MUST pin `issuer_pubkey`; a self-issued pass MUST fail
+closed. `now_unix == 0` MUST fail closed. `quota` and
+`redemption_index` MUST be converted with checked `u32` bounds.
 Reject if:
 
 - Pass fails verification

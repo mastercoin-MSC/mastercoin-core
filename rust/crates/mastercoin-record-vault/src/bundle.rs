@@ -320,7 +320,65 @@ fn wrap_hash(wrapped: &WrappedDek) -> [u8; 32] {
     sha256_bytes(&wrap_bytes)
 }
 
-pub fn bundle_header_payload(bundle: &RecordBundle) -> Vec<u8> {
+fn chain_merkle_root(chain_hashes: &[String]) -> Result<[u8; 32]> {
+    if chain_hashes.is_empty() || chain_hashes.len() > MAX_CHAIN {
+        return Err(RecordVaultError::InvalidInput(
+            "DCAN chain must contain 1..=4096 leaves".into(),
+        ));
+    }
+    let refs: Vec<&str> = chain_hashes.iter().map(|s| s.as_str()).collect();
+    ductor_merkle_root(&refs).map_err(|e| RecordVaultError::InvalidInput(e.to_string()))
+}
+
+/// Owner-controlled chain prefix and the merkle root the owner signed.
+/// A legal hold may append exactly one trailing leaf that the owner does
+/// not sign; the current `prev_anchor_digest` then covers the full chain.
+fn owner_signed_chain_view(bundle: &RecordBundle) -> Result<(&[String], [u8; 32])> {
+    if let Some(hold) = &bundle.legal_hold {
+        hold.verify()?;
+        if hold.bundle_id != bundle.bundle_id {
+            return Err(RecordVaultError::InvalidInput(
+                "legal hold bundle_id mismatch".into(),
+            ));
+        }
+        if bundle.chain_hashes.len() < 2 {
+            return Err(RecordVaultError::InvalidInput(
+                "legal hold requires an owner-signed chain prefix and one hold leaf".into(),
+            ));
+        }
+        let expected_leaf = dcan_leaf_hex(&hold_chain_event(hold));
+        if bundle.chain_hashes.last().map(String::as_str) != Some(expected_leaf.as_str()) {
+            return Err(RecordVaultError::InvalidInput(
+                "trailing chain leaf does not match the attached legal hold".into(),
+            ));
+        }
+        let prefix = &bundle.chain_hashes[..bundle.chain_hashes.len() - 1];
+        let prefix_root = chain_merkle_root(prefix)?;
+        let full_root = chain_merkle_root(&bundle.chain_hashes)?;
+        if bundle.prev_anchor_digest != full_root {
+            return Err(RecordVaultError::InvalidInput(
+                "prev_anchor_digest does not match the hold-appended chain".into(),
+            ));
+        }
+        Ok((prefix, prefix_root))
+    } else {
+        if bundle.chain_hashes.is_empty() {
+            return Err(RecordVaultError::InvalidInput(
+                "DCAN chain must contain 1..=4096 leaves".into(),
+            ));
+        }
+        let full_root = chain_merkle_root(&bundle.chain_hashes)?;
+        if bundle.prev_anchor_digest != full_root {
+            return Err(RecordVaultError::InvalidInput(
+                "prev_anchor_digest does not match the owner-signed chain".into(),
+            ));
+        }
+        Ok((&bundle.chain_hashes, bundle.prev_anchor_digest))
+    }
+}
+
+pub fn bundle_header_payload(bundle: &RecordBundle) -> Result<Vec<u8>> {
+    let (chain_prefix, signed_anchor) = owner_signed_chain_view(bundle)?;
     let mut b = Vec::new();
     b.push(bundle.version);
     b.extend_from_slice(&bundle.bundle_id);
@@ -331,22 +389,16 @@ pub fn bundle_header_payload(bundle: &RecordBundle) -> Vec<u8> {
     b.extend_from_slice(&bundle.data_nonce);
     b.extend_from_slice(&bundle.data_tag);
     b.extend_from_slice(&wrap_hash(&bundle.wrapped_dek));
-    b.extend_from_slice(&bundle.prev_anchor_digest);
+    b.extend_from_slice(&signed_anchor);
     b.extend_from_slice(&bundle.epoch.to_be_bytes());
     push_lp(&mut b, &records_commit_bytes(&bundle.records_commit));
-    match &bundle.legal_hold {
-        Some(hold) => {
-            b.push(1);
-            push_lp(&mut b, &hold.canonical_payload());
-            push_lp(&mut b, &hold.signature_der);
-        }
-        None => b.push(0),
-    }
-    b.extend_from_slice(&(bundle.chain_hashes.len() as u32).to_be_bytes());
-    for hash in &bundle.chain_hashes {
+    let chain_len = u32::try_from(chain_prefix.len())
+        .map_err(|_| RecordVaultError::InvalidInput("chain prefix length exceeds u32".into()))?;
+    b.extend_from_slice(&chain_len.to_be_bytes());
+    for hash in chain_prefix {
         push_lp_str(&mut b, hash);
     }
-    b
+    Ok(b)
 }
 
 pub fn sign_bundle_header(bundle: &mut RecordBundle, owner_sk: &SecretKey) -> Result<()> {
@@ -355,7 +407,8 @@ pub fn sign_bundle_header(bundle: &mut RecordBundle, owner_sk: &SecretKey) -> Re
             "header signer is not the current bundle owner".into(),
         ));
     }
-    bundle.header_sig = sign_digest(owner_sk, TAG_BUNDLE_HEADER, &bundle_header_payload(bundle));
+    let payload = bundle_header_payload(bundle)?;
+    bundle.header_sig = sign_digest(owner_sk, TAG_BUNDLE_HEADER, &payload);
     Ok(())
 }
 
@@ -365,10 +418,11 @@ pub fn verify_bundle_header(bundle: &RecordBundle) -> Result<()> {
             "bundle header signature is missing".into(),
         ));
     }
+    let payload = bundle_header_payload(bundle)?;
     verify_digest(
         &bundle.owner_pubkey,
         TAG_BUNDLE_HEADER,
-        &bundle_header_payload(bundle),
+        &payload,
         &bundle.header_sig,
     )
 }
@@ -402,7 +456,8 @@ pub fn seal_dcan(chain_hashes: &[String], epoch_seq: u64) -> Result<DuctorL1Anch
         ductor_merkle_root(&refs).map_err(|e| RecordVaultError::InvalidInput(e.to_string()))?;
     let anchor = DuctorL1Anchor {
         epoch_seq,
-        entry_count: chain_hashes.len() as u32,
+        entry_count: u32::try_from(chain_hashes.len())
+            .map_err(|_| RecordVaultError::InvalidInput("DCAN entry_count exceeds u32".into()))?,
         merkle_root: root,
         profile_digest: ductor_profile_digest(DCAN_PROFILE),
     };
@@ -541,14 +596,8 @@ pub fn place_legal_hold(
     bundle: &mut RecordBundle,
     hold: LegalHoldAttestation,
     trusted_hold_authorities: &[[u8; 33]],
-    owner_sk: &SecretKey,
 ) -> Result<()> {
     verify_bundle_header(bundle)?;
-    if owner_sk.compressed_pubkey() != bundle.owner_pubkey {
-        return Err(RecordVaultError::InvalidSignature(
-            "only the current owner may record a legal hold on the bundle header".into(),
-        ));
-    }
     hold.verify()?;
     require_trusted_authority(&hold.authority_pubkey, trusted_hold_authorities)?;
     if hold.bundle_id != bundle.bundle_id {
@@ -563,7 +612,7 @@ pub fn place_legal_hold(
     }
     append_chain(bundle, &hold_chain_event(&hold))?;
     bundle.legal_hold = Some(hold);
-    sign_bundle_header(bundle, owner_sk)?;
+    verify_bundle_header(bundle)?;
     Ok(())
 }
 
@@ -595,30 +644,37 @@ fn enforce_legal_hold(
 }
 
 fn transfer_payload(
-    bundle_id: &[u8; 32],
-    transfer_seq: u64,
+    next: &RecordBundle,
     seller: &[u8; 33],
     buyer: &[u8; 33],
-    ciphertext: &[u8],
-    wrapped: &WrappedDek,
     prev_anchor: &[u8; 32],
     now_unix: u64,
 ) -> Vec<u8> {
     let mut b = Vec::new();
-    b.extend_from_slice(bundle_id);
-    b.extend_from_slice(&transfer_seq.to_be_bytes());
+    b.push(next.version);
+    b.extend_from_slice(&next.created_unix.to_be_bytes());
+    b.extend_from_slice(&next.bundle_id);
+    b.extend_from_slice(&next.transfer_seq.to_be_bytes());
     b.extend_from_slice(seller);
     b.extend_from_slice(buyer);
-    b.extend_from_slice(&sha256_bytes(ciphertext));
-    let mut wrap_bytes = Vec::new();
-    wrap_bytes.extend_from_slice(&wrapped.ephemeral_pubkey);
-    wrap_bytes.extend_from_slice(&wrapped.nonce);
-    wrap_bytes.extend_from_slice(&wrapped.tag);
-    push_lp(&mut wrap_bytes, &wrapped.ciphertext);
-    b.extend_from_slice(&sha256_bytes(&wrap_bytes));
+    b.extend_from_slice(&sha256_bytes(&next.ciphertext));
+    b.extend_from_slice(&next.data_nonce);
+    b.extend_from_slice(&next.data_tag);
+    b.extend_from_slice(&wrap_hash(&next.wrapped_dek));
     b.extend_from_slice(prev_anchor);
     b.extend_from_slice(&now_unix.to_be_bytes());
+    b.extend_from_slice(&next.epoch.to_be_bytes());
+    push_lp(&mut b, &records_commit_bytes(&next.records_commit));
     b
+}
+
+fn transfer_chain_event(payload: &[u8], seller_sig: &[u8], buyer_sig: &[u8]) -> Vec<u8> {
+    let mut event = Vec::new();
+    push_lp_str(&mut event, "transfer");
+    event.extend_from_slice(payload);
+    event.extend_from_slice(seller_sig);
+    event.extend_from_slice(buyer_sig);
+    event
 }
 
 /// Transfer an encrypted record bundle from Seller to Buyer.
@@ -678,24 +734,6 @@ pub fn transfer_record_bundle(
 
     let next_seq = bundle.transfer_seq.saturating_add(1);
     let prev = bundle.prev_anchor_digest;
-    let mut payload = transfer_payload(
-        &bundle.bundle_id,
-        next_seq,
-        &seller_pk,
-        &buyer_pk,
-        &new_ct,
-        &new_wrap,
-        &prev,
-        now_unix,
-    );
-    payload.extend_from_slice(&bundle.epoch.to_be_bytes());
-    push_lp(&mut payload, &records_commit_bytes(&bundle.records_commit));
-    let seller_sig = sign_digest(seller_sk, TAG_TRANSFER, &payload);
-    let mut accept = Vec::new();
-    accept.extend_from_slice(&crate::crypto::vault_tagged_hash(TAG_TRANSFER, &payload));
-    accept.extend_from_slice(&buyer_pk);
-    let buyer_sig = sign_digest(buyer_sk, TAG_ACCEPT, &accept);
-
     let mut next = bundle.clone();
     next.owner_pubkey = buyer_pk;
     next.transfer_seq = next_seq;
@@ -703,15 +741,18 @@ pub fn transfer_record_bundle(
     next.data_nonce = new_nonce;
     next.data_tag = new_tag;
     next.wrapped_dek = new_wrap;
+    let payload = transfer_payload(&next, &seller_pk, &buyer_pk, &prev, now_unix);
+    let seller_sig = sign_digest(seller_sk, TAG_TRANSFER, &payload);
+    let mut accept = Vec::new();
+    accept.extend_from_slice(&crate::crypto::vault_tagged_hash(TAG_TRANSFER, &payload));
+    accept.extend_from_slice(&buyer_pk);
+    let buyer_sig = sign_digest(buyer_sk, TAG_ACCEPT, &accept);
+
     if let Some(rel) = release {
         append_chain(&mut next, &release_chain_event(rel))?;
         next.legal_hold = None;
     }
-    let mut event = Vec::new();
-    push_lp_str(&mut event, "transfer");
-    event.extend_from_slice(&payload);
-    event.extend_from_slice(&seller_sig);
-    event.extend_from_slice(&buyer_sig);
+    let event = transfer_chain_event(&payload, &seller_sig, &buyer_sig);
     let anchor = append_chain(&mut next, &event)?;
     sign_bundle_header(&mut next, buyer_sk)?;
     let dcan_payload = anchor
@@ -761,11 +802,14 @@ pub fn verify_record_bundle_transfer(
             "transfer proof must not invent a legal hold".into(),
         ));
     }
-    if proof.bundle.chain_hashes.len() < previous.chain_hashes.len()
-        || proof.bundle.chain_hashes[..previous.chain_hashes.len()] != previous.chain_hashes[..]
-    {
-        return Err(RecordVaultError::Replay(
-            "transfer proof provenance chain does not extend the previous bundle".into(),
+    if proof.bundle.version != previous.version {
+        return Err(RecordVaultError::InvalidInput(
+            "transfer must not change bundle version".into(),
+        ));
+    }
+    if proof.bundle.created_unix != previous.created_unix {
+        return Err(RecordVaultError::InvalidInput(
+            "transfer must not change created_unix".into(),
         ));
     }
     if proof.bundle.bundle_id != previous.bundle_id {
@@ -798,24 +842,21 @@ pub fn verify_record_bundle_transfer(
             "transferred_unix must be >= 1".into(),
         ));
     }
-    let mut payload = transfer_payload(
-        &proof.bundle.bundle_id,
-        proof.bundle.transfer_seq,
+    let payload = transfer_payload(
+        &proof.bundle,
         &proof.seller_pubkey,
         &proof.buyer_pubkey,
-        &proof.bundle.ciphertext,
-        &proof.bundle.wrapped_dek,
         &proof.prev_anchor_digest,
         proof.transferred_unix,
-    );
-    payload.extend_from_slice(&proof.bundle.epoch.to_be_bytes());
-    push_lp(
-        &mut payload,
-        &records_commit_bytes(&proof.bundle.records_commit),
     );
     if proof.bundle.records_commit != previous.records_commit {
         return Err(RecordVaultError::InvalidInput(
             "records_commit changed without a matching decrypted recomputation".into(),
+        ));
+    }
+    if proof.bundle.epoch != previous.epoch {
+        return Err(RecordVaultError::InvalidInput(
+            "transfer must not change epoch".into(),
         ));
     }
     verify_digest(
@@ -853,6 +894,37 @@ pub fn verify_record_bundle_transfer(
     if proof.bundle.prev_anchor_digest != anchor.merkle_root {
         return Err(RecordVaultError::InvalidInput(
             "bundle prev_anchor_digest does not match DCAN root".into(),
+        ));
+    }
+    let mut expected_chain = previous.chain_hashes.clone();
+    if previous.legal_hold.is_some() {
+        let rel = release.ok_or_else(|| RecordVaultError::LegalHoldActive {
+            hold_id: previous
+                .legal_hold
+                .as_ref()
+                .map(|h| h.hold_id.clone())
+                .unwrap_or_default(),
+        })?;
+        expected_chain.push(dcan_leaf_hex(&release_chain_event(rel)));
+    } else if release.is_some() {
+        return Err(RecordVaultError::InvalidInput(
+            "release supplied for a bundle with no active legal hold".into(),
+        ));
+    }
+    expected_chain.push(dcan_leaf_hex(&transfer_chain_event(
+        &payload,
+        &proof.seller_sig,
+        &proof.buyer_accept_sig,
+    )));
+    if proof.bundle.chain_hashes != expected_chain {
+        return Err(RecordVaultError::Replay(
+            "transfer chain must be exactly the previous chain plus the expected release and transfer leaves".into(),
+        ));
+    }
+    let expected_root = chain_merkle_root(&expected_chain)?;
+    if proof.bundle.prev_anchor_digest != expected_root {
+        return Err(RecordVaultError::InvalidInput(
+            "new prev_anchor_digest does not match the expected transfer chain".into(),
         ));
     }
     let buyer_decryption_verified = if let Some(sk) = buyer_sk {
@@ -1084,7 +1156,7 @@ pub fn bundle_to_json(bundle: &RecordBundle) -> String {
 }
 
 pub fn bundle_from_json(v: &Json) -> Result<RecordBundle> {
-    let version = req_u64(v, "version")? as u8;
+    let version = crate::crypto::checked_u8(req_u64(v, "version")?, "version")?;
     if version != 1 {
         return Err(RecordVaultError::InvalidInput(
             "bundle version must be 1".into(),

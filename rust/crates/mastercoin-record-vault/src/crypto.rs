@@ -32,8 +32,19 @@ pub const MAX_SCOPE_ITEMS: usize = 32;
 pub const MAX_CHAIN: usize = 4_096;
 pub const MAX_LOYALTY_QUOTA: u32 = 10_000;
 
+pub fn checked_u32(value: u64, name: &str) -> Result<u32> {
+    u32::try_from(value)
+        .map_err(|_| RecordVaultError::InvalidInput(format!("{name} exceeds u32 range")))
+}
+
+pub fn checked_u8(value: u64, name: &str) -> Result<u8> {
+    u8::try_from(value)
+        .map_err(|_| RecordVaultError::InvalidInput(format!("{name} exceeds u8 range")))
+}
+
 pub fn push_lp(buf: &mut Vec<u8>, data: &[u8]) {
-    buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let len = u32::try_from(data.len()).expect("length-prefixed field exceeds u32");
+    buf.extend_from_slice(&len.to_be_bytes());
     buf.extend_from_slice(data);
 }
 
