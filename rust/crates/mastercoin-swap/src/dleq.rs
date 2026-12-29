@@ -844,6 +844,8 @@ pub fn map_secp_adaptor_secret_to_ed_scalar(adaptor_secret_be: &[u8; 32]) -> Opt
             }
             ed_neg
         } else {
+            // Wave 8C: fail closed rather than silently reducing an out-of-range
+            // secp256k1 scalar mod ED_L (which would yield an unrelated Ed25519 key).
             return None;
         }
     };
@@ -1012,7 +1014,7 @@ pub fn verify_cross_curve_dleq(
 
     for i in 0..REQUIRED_DLEQ_ROUNDS as usize {
         let s_i = proof.responses[i];
-        if s_i >= max_s {
+        if s_i.is_zero() || s_i >= max_s {
             return false;
         }
         let rs = match secp_from_compressed(&proof.r_secp[i]) {

@@ -538,7 +538,7 @@ fn evm_adapter_rejects_zero_escrow_and_equal_commitments() {
         claim_commitment: [0x33; 20],
         refund_commitment: [0x33; 20],
         t0: 1_000,
-        t1: 2_000,
+        t1: 1_000 + mastercoin_swap::adapter::evm::MAINNET_CLAIM_WINDOW_SECS,
         quote_nonce: [7u8; 32],
     };
     assert!(

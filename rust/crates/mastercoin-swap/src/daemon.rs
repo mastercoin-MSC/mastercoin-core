@@ -901,6 +901,13 @@ pub struct MakerSwapState {
     /// journaled `(t_secp, t_ed, claim_sighash)` triples). Bounded by the
     /// same cap as `used_maker_xmr_spend_pks`.
     used_proposal_commitments: HashSet<[u8; 32]>,
+    /// Wave 8C F-01: global single-use taker adaptor point registries
+    /// (`t_secp` and `t_ed`). Prevents an attacker from proposing a second
+    /// swap with the same `(t_secp, t_ed)` and a different `claim_sighash`
+    /// to obtain a second BIP-340 adaptor signature for the same Taproot
+    /// output `Q(P_maker + T_secp, merkle_root)`.
+    used_t_secp: HashSet<[u8; 33]>,
+    used_t_ed: HashSet<[u8; 32]>,
 }
 
 impl MakerSwapState {
@@ -916,6 +923,8 @@ impl MakerSwapState {
             records: HashMap::new(),
             used_maker_xmr_spend_pks: HashMap::new(),
             used_proposal_commitments: HashSet::new(),
+            used_t_secp: HashSet::new(),
+            used_t_ed: HashSet::new(),
         }
     }
 
@@ -931,6 +940,8 @@ impl MakerSwapState {
             records: HashMap::new(),
             used_maker_xmr_spend_pks: HashMap::new(),
             used_proposal_commitments: HashSet::new(),
+            used_t_secp: HashSet::new(),
+            used_t_ed: HashSet::new(),
         };
         // 712-F5: the used-spend-share registry must survive restarts. The
         // journal is the durable boundary: every proposal is journaled
@@ -970,6 +981,9 @@ impl MakerSwapState {
             // reuse); an over-cap registry simply refuses new proposals.
             self.used_proposal_commitments
                 .insert(compute_swap_id(&rec.t_secp, &rec.t_ed, &rec.claim_sighash));
+            // Wave 8C F-01: persist single-use adaptor points across restarts.
+            self.used_t_secp.insert(rec.t_secp);
+            self.used_t_ed.insert(rec.t_ed);
             loaded += 1;
         }
         loaded
@@ -1017,6 +1031,8 @@ impl MakerSwapState {
     pub fn used_spend_pk_registry_full(&self) -> bool {
         self.used_maker_xmr_spend_pks.len() >= MAX_USED_MAKER_SPEND_PKS
             || self.used_proposal_commitments.len() >= MAX_USED_MAKER_SPEND_PKS
+            || self.used_t_secp.len() >= MAX_USED_MAKER_SPEND_PKS
+            || self.used_t_ed.len() >= MAX_USED_MAKER_SPEND_PKS
     }
 
     pub fn with_asset_mode(mut self, mode: SwapAssetMode) -> Self {
@@ -1562,7 +1578,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         };
 
         // Snapshot context and check duplicate BEFORE releasing lock for heavy DLEQ verification
-        let (context_bytes, maker_xmr_spend_pk, mut maker_share_le) = {
+        let (context_bytes, maker_xmr_spend_pk, mut maker_share_le, live_btc_enabled) = {
             let st = state.lock().unwrap_or_else(|e| e.into_inner());
             if st.records.contains_key(&swap_id)
                 || st.used_proposal_commitments.contains(&proposal_commitment)
@@ -1570,16 +1586,50 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 write_error(stream, "409 Conflict", "duplicate swap_id");
                 return;
             }
+            if st.used_t_secp.contains(&t_secp) || st.used_t_ed.contains(&t_ed) {
+                write_error(
+                    stream,
+                    "409 Conflict",
+                    "adaptor point (t_secp/t_ed) already used by another swap",
+                );
+                return;
+            }
             if st.used_spend_pk_registry_full() {
                 write_error(stream, "503 Service Unavailable", "maker spend-share registry capacity reached");
                 return;
             }
+            let live_btc = st.live.as_ref().is_some_and(|l| l.btc_rpc.is_some());
             (
                 st.config.context.as_bytes().to_vec(),
                 st.config.xmr_spend_pk_for_swap(&swap_id),
                 st.config.xmr_spend_share_le_for_swap(&swap_id),
+                live_btc,
             )
         };
+
+        // Wave 8C CRITICAL F-01: when the daemon has a live BTC-funding backend,
+        // `POST /swap/propose` MUST NEVER act as a BIP-340 signing oracle over an
+        // arbitrary caller-chosen `claim_sighash` (which could be a real BIP-341
+        // sighash spending a funded Taproot UTXO before XMR is locked). Require the
+        // domain-separated non-BIP-341 placeholder hash `SHA256("Mastercoin:LivePropose:v1" || t_secp || t_ed)`.
+        // Real BIP-341 claim pre-signatures are issued exclusively by `POST /swap/claim_presig`
+        // after BTC funding, refund_presig registration, and confirmed XMR lock verification.
+        if live_btc_enabled {
+            let mut placeholder_preimage = Vec::with_capacity(91);
+            placeholder_preimage.extend_from_slice(b"Mastercoin:LivePropose:v1");
+            placeholder_preimage.extend_from_slice(&t_secp);
+            placeholder_preimage.extend_from_slice(&t_ed);
+            let expected_placeholder = sha256(&placeholder_preimage);
+            if claim_sighash != expected_placeholder {
+                zeroize_bytes(&mut maker_share_le);
+                write_error(
+                    stream,
+                    "400 Bad Request",
+                    "live BTC daemon requires Mastercoin:LivePropose:v1 placeholder claim_sighash on /swap/propose",
+                );
+                return;
+            }
+        }
 
         // Verify 128-round Mastercoin:CrossCurveDLEQ:v2 proof OUTSIDE the state mutex!
         if !verify_cross_curve_dleq(&t_secp, &t_ed, &proof, &context_bytes) {
@@ -1639,6 +1689,15 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             write_error(stream, "409 Conflict", "duplicate swap_id");
             return;
         }
+        if st.used_t_secp.contains(&t_secp) || st.used_t_ed.contains(&t_ed) {
+            zeroize_bytes(&mut maker_share_le);
+            write_error(
+                stream,
+                "409 Conflict",
+                "adaptor point (t_secp/t_ed) already used by another swap",
+            );
+            return;
+        }
         if st.used_spend_pk_registry_full() {
             zeroize_bytes(&mut maker_share_le);
             write_error(stream, "503 Service Unavailable", "maker spend-share registry capacity reached");
@@ -1685,6 +1744,8 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             return;
         }
         st.used_proposal_commitments.insert(proposal_commitment);
+        st.used_t_secp.insert(t_secp);
+        st.used_t_ed.insert(t_ed);
 
         // 712-F2: the Taproot internal key is the aggregate
         // `lift_x(P_maker) + T_secp`. There is no maker-only key path on

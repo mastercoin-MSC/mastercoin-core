@@ -16,7 +16,7 @@ use super::{
     CounterpartySettlementStatus, VerifiedCounterpartyLock,
 };
 use crate::btc_rpc::connect_tcp_or_socks5_isolated;
-use crate::dleq::{ed_mul_g_ct, ed_point_to_bytes, ed_reduce_mod_l, U256};
+use crate::dleq::{ed_mul_g_ct, ed_point_to_bytes, U256};
 use crate::monero_leg::MoneroNetwork;
 use crate::swap_leg::SwapError;
 
@@ -227,23 +227,33 @@ pub fn derive_solana_escrow_pda(program_id: &[u8; 32], swap_id: &[u8; 32]) -> [u
     sha256(&pre)
 }
 
-/// Verify that a 32-byte big-endian scalar `secret_be` maps to `expected_pk_ed` on Ed25519
-/// (`(secret mod ED_L) * G_ed == expected_pk_ed`).
+///// Verify that a canonical 32-byte big-endian scalar `secret_be` (`0 < s < ED_L`)
+/// maps to `expected_pk_ed` on Ed25519 (`s * G_ed == expected_pk_ed`).
 pub fn verify_ed25519_secret_matches_pk(
     secret_be: &[u8; 32],
     expected_pk_ed: &[u8; 32],
 ) -> Result<(), SwapError> {
-    let s = ed_reduce_mod_l(U256::from_be_bytes(secret_be));
-    if s.is_zero() {
-        return Err(SwapError::Crypto("Ed25519 reveal secret reduces to zero".into()));
+    let raw = U256::from_be_bytes(secret_be);
+    if raw.is_zero() || raw >= crate::dleq::ED_L {
+        return Err(SwapError::Crypto(
+            "Ed25519 reveal secret must be canonical (0 < s < ED_L)".into(),
+        ));
     }
-    let pk = ed_point_to_bytes(ed_mul_g_ct(s));
+    let pk = ed_point_to_bytes(ed_mul_g_ct(raw));
     if pk != *expected_pk_ed {
         return Err(SwapError::InvalidProof(
             "Ed25519 reveal secret does not match expected public key".into(),
         ));
     }
     Ok(())
+}
+
+/// Verified metadata + bytes returned by Solana `getAccountInfo`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SolanaAccountInfo {
+    pub owner: String,
+    pub lamports: u64,
+    pub data: Vec<u8>,
 }
 
 // ---------------------------------------------------------------------------
@@ -371,14 +381,27 @@ impl SolanaRpcClient {
             .ok_or_else(|| SwapError::Rpc(format!("missing blockhash: {resp}")))
     }
 
-    pub fn get_account_data_hex(&self, pda_base58: &str) -> Result<Vec<u8>, SwapError> {
+    pub fn get_account_info_verified(&self, pda_base58: &str) -> Result<SolanaAccountInfo, SwapError> {
         let params = format!(
             r#"["{pda_base58}",{{"commitment":"finalized","encoding":"base64"}}]"#
         );
         let resp = self.call_raw("getAccountInfo", &params)?;
+        let owner = extract_json_str(&resp, "owner")
+            .ok_or_else(|| SwapError::Rpc(format!("missing account owner: {resp}")))?;
+        let lamports = extract_json_u64(&resp, "lamports")
+            .ok_or_else(|| SwapError::Rpc(format!("missing account lamports: {resp}")))?;
         let b64 = extract_first_array_str(&resp, "data")
             .ok_or_else(|| SwapError::Rpc(format!("missing account data: {resp}")))?;
-        base64_decode(&b64)
+        let data = base64_decode(&b64)?;
+        Ok(SolanaAccountInfo {
+            owner,
+            lamports,
+            data,
+        })
+    }
+
+    pub fn get_account_data_hex(&self, pda_base58: &str) -> Result<Vec<u8>, SwapError> {
+        Ok(self.get_account_info_verified(pda_base58)?.data)
     }
 
     pub fn send_transaction(&self, wire_tx: &[u8]) -> Result<String, SwapError> {
@@ -425,8 +448,8 @@ impl SolanaAdapter {
 
     fn rpc(&self) -> SolanaRpcClient {
         let mut c = SolanaRpcClient::new(self.rpc_url.clone());
-        if let Some(ref px) = self.socks5_proxy {
-            c = c.with_socks5_proxy(px.clone());
+        if let Some(ref p) = self.socks5_proxy {
+            c = c.with_socks5_proxy(p.clone());
         }
         if let Some(ref tok) = self.isolation_token {
             c = c.with_isolation_token(tok.clone());
@@ -451,6 +474,18 @@ impl SolanaAdapter {
         {
             return Err(SwapError::InvalidState("Solana pubkeys must be non-zero".into()));
         }
+        if p.claim_pk_ed == p.refund_pk_ed {
+            return Err(SwapError::InvalidState(
+                "Solana claim_pk_ed and refund_pk_ed must differ".into(),
+            ));
+        }
+        // Wave 8C CRITICAL F-05: reject low-order / torsion / non-canonical Ed25519 points.
+        crate::dleq::ed_bytes_to_point(&p.claim_pk_ed).map_err(|e| {
+            SwapError::InvalidProof(format!("Solana claim_pk_ed invalid/torsion point: {e}"))
+        })?;
+        crate::dleq::ed_bytes_to_point(&p.refund_pk_ed).map_err(|e| {
+            SwapError::InvalidProof(format!("Solana refund_pk_ed invalid/torsion point: {e}"))
+        })?;
         if p.t1 < p.t0.saturating_add(SOLANA_MIN_TIMEOUT_DELTA_SECS) {
             return Err(SwapError::InvalidState(
                 "Solana t1 must be >= t0 + 300 seconds".into(),
@@ -549,10 +584,33 @@ impl CounterpartySettlementAdapter for SolanaAdapter {
                 p.t0, block_time
             )));
         }
+        if block_time.saturating_add(SOLANA_MIN_TIMEOUT_DELTA_SECS) > p.t1 {
+            return Err(SwapError::InvalidState(format!(
+                "insufficient claim window before t1={} at finalized blockTime {}",
+                p.t1, block_time
+            )));
+        }
 
         let pda_b58 = mastercoin_wire::base58::encode(&h.escrow_pda);
-        let raw_acc = rpc.get_account_data_hex(&pda_b58)?;
-        let acc = SolanaEscrowAccount::decode(&raw_acc)?;
+        let expected_owner_b58 = mastercoin_wire::base58::encode(&self.program_id);
+        let info = rpc.get_account_info_verified(&pda_b58)?;
+        // Wave 8C CRITICAL F-05: verify the on-chain account is genuinely owned by
+        // `self.program_id` (prevents System-Program / attacker-owned account spoofing).
+        if info.owner != expected_owner_b58 {
+            return Err(SwapError::InvalidProof(format!(
+                "Solana escrow account owner '{}' != expected program_id '{}'",
+                info.owner, expected_owner_b58
+            )));
+        }
+        // For native SOL swaps (`mint == [0; 32]`), verify actual on-chain lamports.
+        if p.mint == [0u8; 32] && info.lamports < p.amount_atomic {
+            return Err(SwapError::InvalidState(format!(
+                "Solana native escrow lamports ({}) < required amount ({})",
+                info.lamports, p.amount_atomic
+            )));
+        }
+
+        let acc = SolanaEscrowAccount::decode(&info.data)?;
         if !matches!(acc.stage, SolanaEscrowStage::Pending | SolanaEscrowStage::Ready) {
             return Err(SwapError::InvalidState(format!(
                 "Solana escrow not active (stage={:?})",
