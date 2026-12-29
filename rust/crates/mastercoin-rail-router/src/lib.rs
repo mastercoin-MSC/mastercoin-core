@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 pub mod addr;
+pub mod consolidate;
 pub mod error;
 pub mod hash;
 pub mod identity;
@@ -20,6 +21,12 @@ pub mod rail;
 pub mod rfq;
 pub mod settlement;
 
+pub use consolidate::{
+    plan_consolidation, quote_target_fee, ConsolidationLeg, ConsolidationLimits, ConsolidationPlan,
+    ConsolidationQuote, ConsolidationTarget, DestinationBinding, Holding, HoldingAccess, LegAction,
+    LegEvidence, LegExecState, Network, PartialResult, PlanExecution, PlanRequest, SkipReason,
+    MAX_HOLDINGS, MAX_QUOTES, MAX_WALLET_ID_LEN, MSC_PROPERTY_ID,
+};
 pub use error::RouterError;
 pub use identity::{
     descriptor_receive_address, MultiRailKeyDeriver, ProfileRailEntry, RailKeyMaterial,
