@@ -42,12 +42,11 @@ fn main() {
         target_batch_size: target_batch,
         ..BatcherConfig::default()
     };
+    // Fail closed when the state file is missing but an interrupted
+    // snapshot temp exists: recover a valid temp snapshot into place, and
+    // refuse to boot empty over an unreadable one.
     let mut seq = if let Some(ref p) = state_file {
-        if p.exists() {
-            ZeroFeeSequencer::load_snapshot(p, cfg).expect("reload batcher snapshot")
-        } else {
-            ZeroFeeSequencer::new(cfg).expect("valid batcher config")
-        }
+        ZeroFeeSequencer::load_snapshot_or_new(p, cfg).expect("reload batcher snapshot")
     } else {
         ZeroFeeSequencer::new(cfg).expect("valid batcher config")
     };

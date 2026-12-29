@@ -64,6 +64,16 @@ const SNAPSHOT_VERSION_V2: u8 = 2;
 /// and settled escape carriers, which v2 dropped on restart.
 const SNAPSHOT_VERSION: u8 = 3;
 
+/// Temp path used by [`ZeroFeeSequencer::save_snapshot_atomic`]: the suffix
+/// is appended to the full file name (`snap.bin` -> `snap.bin.tmp`,
+/// `state.tmp` -> `state.tmp.tmp`) so the temp path can never equal the
+/// state path itself and clobber/delete the live snapshot.
+pub fn snapshot_tmp_path(path: &Path) -> PathBuf {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    PathBuf::from(tmp)
+}
+
 /// Confirmed L1 Shield funding authorization bound to exact L1 output metadata
 /// (Issue #483 / Settlement R2).
 ///
@@ -209,6 +219,15 @@ pub struct PreVerifiedSubmission {
     pub transfer_digest: [u8; 32],
     pub wire_bytes: Vec<u8>,
     pub pt: PrivateTransfer,
+}
+
+/// Entries removed by `enforce_memory_bounds`, kept so a persistence-failure
+/// rollback can restore them instead of silently dropping settled escape
+/// carriers and receipts that were only evicted speculatively.
+#[derive(Default)]
+struct EvictedEntries {
+    receipts: Vec<([u8; 32], ZeroFeeReceipt)>,
+    escape_carriers: Vec<([u8; 32], Vec<u8>)>,
 }
 
 struct PendingZeroFeeTx {
@@ -553,7 +572,9 @@ impl ZeroFeeSequencer {
         self.escape_carriers.insert(transfer_digest, wire_bytes);
         self.receipts.insert(transfer_digest, receipt.clone());
         self.total_zero_fee_txs = self.total_zero_fee_txs.saturating_add(1);
-        self.enforce_memory_bounds();
+        let settled_receipt_order_backup = self.settled_receipt_order.clone();
+        let settled_escape_order_backup = self.settled_escape_order.clone();
+        let evicted = self.enforce_memory_bounds();
         // Fsync the accepted submit before issuing the receipt; on failure
         // roll the in-memory transition back so no receipt escapes undurably.
         if let Err(e) = self.persist_state_if_configured() {
@@ -562,6 +583,9 @@ impl ZeroFeeSequencer {
             self.receipts.remove(&transfer_digest);
             self.escape_carriers.remove(&transfer_digest);
             self.total_zero_fee_txs = self.total_zero_fee_txs.saturating_sub(1);
+            self.restore_evicted(evicted);
+            self.settled_receipt_order = settled_receipt_order_backup;
+            self.settled_escape_order = settled_escape_order_backup;
             if let Some((dep_id, dep)) = consumed_backup {
                 self.approved_shield_deposits.insert(dep_id, dep);
             }
@@ -601,18 +625,36 @@ impl ZeroFeeSequencer {
         self.commit_preverified_zero_fee(preverified, funding_deposit_id, now_secs)
     }
 
-    fn enforce_memory_bounds(&mut self) {
+    fn enforce_memory_bounds(&mut self) -> EvictedEntries {
+        let mut evicted = EvictedEntries::default();
         while self.receipts.len() > MAX_RETAINED_RECEIPTS {
             let Some(oldest) = self.settled_receipt_order.pop_front() else {
                 break;
             };
-            self.receipts.remove(&oldest);
+            if let Some(rec) = self.receipts.remove(&oldest) {
+                evicted.receipts.push((oldest, rec));
+            }
         }
         while self.escape_carriers.len() > MAX_RETAINED_ESCAPE_CARRIERS {
             let Some(oldest) = self.settled_escape_order.pop_front() else {
                 break;
             };
-            self.escape_carriers.remove(&oldest);
+            if let Some(wire_bytes) = self.escape_carriers.remove(&oldest) {
+                evicted.escape_carriers.push((oldest, wire_bytes));
+            }
+        }
+        evicted
+    }
+
+    /// Re-insert entries evicted by [`Self::enforce_memory_bounds`]. Callers
+    /// must also restore the settled FIFO order queues they backed up before
+    /// evicting, so a persistence-failure rollback is lossless.
+    fn restore_evicted(&mut self, evicted: EvictedEntries) {
+        for (digest, rec) in evicted.receipts {
+            self.receipts.entry(digest).or_insert(rec);
+        }
+        for (digest, wire_bytes) in evicted.escape_carriers {
+            self.escape_carriers.entry(digest).or_insert(wire_bytes);
         }
     }
 
@@ -762,7 +804,7 @@ impl ZeroFeeSequencer {
                 .push_back(pending_tx.transfer_digest);
             let _ = pending_tx.wire_bytes;
         }
-        self.enforce_memory_bounds();
+        let evicted = self.enforce_memory_bounds();
 
         let settled = SettledBatch {
             batch_id: snap.batch_id,
@@ -788,6 +830,7 @@ impl ZeroFeeSequencer {
             self.settled_batches = settled_batches_backup;
             self.settled_receipt_order = settled_receipt_order_backup;
             self.settled_escape_order = settled_escape_order_backup;
+            self.restore_evicted(evicted);
             for (digest, rec) in receipts_backup {
                 match rec {
                     Some(r) => {
@@ -990,7 +1033,7 @@ impl ZeroFeeSequencer {
                     .map_err(|e| format!("failed to create snapshot dir: {e}"))?;
             }
         }
-        let tmp_path = path.with_extension("tmp");
+        let tmp_path = snapshot_tmp_path(path);
         {
             let mut file = fs::File::create(&tmp_path)
                 .map_err(|e| format!("failed to create temp snapshot: {e}"))?;
@@ -999,10 +1042,10 @@ impl ZeroFeeSequencer {
             file.sync_all()
                 .map_err(|e| format!("failed to fsync temp snapshot: {e}"))?;
         }
-        #[cfg(windows)]
-        if path.exists() {
-            let _ = fs::remove_file(path);
-        }
+        // A single rename replaces the destination atomically on Unix and
+        // on Windows (MoveFileEx with REPLACE_EXISTING). Never unlink the
+        // destination first: that opens a window where no state file exists
+        // and a crash/restart would silently boot an empty sequencer.
         fs::rename(&tmp_path, path).map_err(|e| format!("failed to commit snapshot: {e}"))?;
         // Fsync the parent directory so the rename itself survives a crash.
         #[cfg(unix)]
@@ -1265,5 +1308,271 @@ impl ZeroFeeSequencer {
         }
         seq.state_path = Some(path.to_path_buf());
         Ok(seq)
+    }
+
+    /// Boot helper for the daemon: load the snapshot at `path` when it
+    /// exists, recover a fully-written temp snapshot left by an interrupted
+    /// save when only the temp file exists, and otherwise start empty.
+    /// Fails closed when the state file is missing but an unreadable temp
+    /// snapshot exists, instead of silently booting an empty sequencer
+    /// over state whose outcome is uncertain.
+    pub fn load_snapshot_or_new(path: &Path, config: BatcherConfig) -> Result<Self, String> {
+        if path.exists() {
+            return Self::load_snapshot(path, config);
+        }
+        let tmp_path = snapshot_tmp_path(path);
+        if tmp_path.exists() {
+            let mut seq = Self::load_snapshot(&tmp_path, config).map_err(|e| {
+                format!(
+                    "state file {} is missing but interrupted snapshot temp {} \
+                     cannot be loaded; refusing to boot an empty sequencer: {e}",
+                    path.display(),
+                    tmp_path.display()
+                )
+            })?;
+            fs::rename(&tmp_path, path).map_err(|e| {
+                format!("failed to recover interrupted snapshot temp into place: {e}")
+            })?;
+            seq.state_path = Some(path.to_path_buf());
+            return Ok(seq);
+        }
+        let mut seq = Self::new(config)?;
+        seq.state_path = Some(path.to_path_buf());
+        Ok(seq)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mastercoin_private_sender::{Wallet, ASSET_MSC};
+
+    fn test_cfg() -> BatcherConfig {
+        BatcherConfig {
+            network: LedgerNetwork::Regtest,
+            pow_difficulty_bits: 0,
+            rate_limit_window_secs: 60,
+            max_txs_per_window: 10,
+            target_batch_size: 1,
+            max_pending_batch: 32,
+            target_l1_fee_sats: 500,
+        }
+    }
+
+    fn fake_digest(i: u64) -> [u8; 32] {
+        let mut d = [0u8; 32];
+        d[..8].copy_from_slice(&i.to_le_bytes());
+        d[31] = 0xA5;
+        d
+    }
+
+    fn fill_settled_to_caps(seq: &mut ZeroFeeSequencer) -> [u8; 32] {
+        let oldest = fake_digest(0);
+        for i in 0..MAX_RETAINED_RECEIPTS as u64 {
+            let d = fake_digest(i);
+            seq.receipts.insert(
+                d,
+                ZeroFeeReceipt {
+                    transfer_digest: d,
+                    batch_id: 1,
+                    seq_index: i as usize,
+                    asset: 1,
+                    new_commitments: [[0u8; 32]; 2],
+                    user_fee_sats: 0,
+                    sequenced_at_secs: 1,
+                    status: ReceiptStatus::SequencedOffChain,
+                    inclusion_proof: None,
+                },
+            );
+            seq.settled_receipt_order.push_back(d);
+        }
+        for i in 0..MAX_RETAINED_ESCAPE_CARRIERS as u64 {
+            let d = fake_digest(i);
+            seq.escape_carriers.insert(d, vec![0xEE; 8]);
+            seq.settled_escape_order.push_back(d);
+        }
+        oldest
+    }
+
+    fn bad_state_path(name: &str) -> (PathBuf, PathBuf) {
+        let blocker = std::env::temp_dir().join(format!(
+            "mastercoin_batcher_unit_{}_{}",
+            name,
+            std::process::id()
+        ));
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        (blocker.join("sub").join("snap.bin"), blocker)
+    }
+
+    fn shield_fixture(
+        seq: &mut ZeroFeeSequencer,
+        dep: [u8; 36],
+    ) -> (Vec<u8>, [u8; 32]) {
+        let alice = Wallet::generate(LedgerNetwork::Regtest);
+        let shield = alice.prepare_shield(ASSET_MSC, 25_000_000, None).unwrap();
+        let wire_bytes = wire::encode(LedgerNetwork::Regtest, &shield.pt);
+        let digest = sha256(&wire_bytes);
+        seq.approve_l1_shield_deposit(
+            dep,
+            ApprovedL1Deposit {
+                account: shield.pt.statement.bound_account.unwrap(),
+                asset: shield.pt.statement.asset,
+                amount: shield.pt.statement.delta_amount,
+            },
+        )
+        .unwrap();
+        (wire_bytes, digest)
+    }
+
+    #[test]
+    fn persistence_failure_on_submit_restores_evicted_settled_entries() {
+        let mut seq = ZeroFeeSequencer::new(test_cfg()).unwrap();
+        let (wire_bytes, digest) = shield_fixture(&mut seq, [0x11; 36]);
+        let oldest = fill_settled_to_caps(&mut seq);
+        let (bad_path, blocker) = bad_state_path("submit_blocker");
+        seq.set_state_path(Some(bad_path));
+
+        let err = seq
+            .submit_zero_fee(&wire_bytes, Some([0x11; 36]), "127.0.0.1", 0, 4_000)
+            .unwrap_err();
+        assert!(err.contains("failed to persist accepted submit"), "{err}");
+
+        assert!(
+            seq.receipt(&oldest).is_some(),
+            "evicted settled receipt must be restored when persistence fails"
+        );
+        assert_eq!(
+            seq.export_unilateral_escape_carrier(&oldest),
+            Some(&[0xEE; 8][..]),
+            "evicted settled escape carrier must be restored when persistence fails"
+        );
+        assert_eq!(seq.settled_receipt_order.front(), Some(&oldest));
+        assert_eq!(seq.settled_escape_order.front(), Some(&oldest));
+        assert!(seq.receipt(&digest).is_none());
+        let _ = std::fs::remove_file(&blocker);
+    }
+
+    #[test]
+    fn persistence_failure_on_settlement_restores_evicted_settled_entries() {
+        let mut seq = ZeroFeeSequencer::new(test_cfg()).unwrap();
+        seq.fund_sponsor_pot(5_000).unwrap();
+        let (wire_bytes, digest) = shield_fixture(&mut seq, [0x22; 36]);
+        seq.submit_zero_fee(&wire_bytes, Some([0x22; 36]), "127.0.0.1", 0, 5_000)
+            .unwrap();
+        let oldest = fill_settled_to_caps(&mut seq);
+        let (bad_path, blocker) = bad_state_path("settle_blocker");
+        seq.set_state_path(Some(bad_path));
+
+        let sponsor_utxo = OutPoint::from_display_hex(&"aa".repeat(32), 0).unwrap();
+        let err = seq
+            .settle_batch(
+                &crate::aggregator::Plonky3IndividualBackend,
+                sponsor_utxo,
+                50_000,
+                vec![0x51, 0x20, 0x01],
+                500,
+                5_010,
+            )
+            .unwrap_err();
+        assert!(err.contains("failed to persist settlement"), "{err}");
+
+        assert!(
+            seq.receipt(&oldest).is_some(),
+            "evicted settled receipt must be restored when settlement persistence fails"
+        );
+        assert_eq!(
+            seq.export_unilateral_escape_carrier(&oldest),
+            Some(&[0xEE; 8][..]),
+            "evicted settled escape carrier must be restored when settlement persistence fails"
+        );
+        assert_eq!(seq.settled_receipt_order.front(), Some(&oldest));
+        assert_eq!(seq.settled_escape_order.front(), Some(&oldest));
+        assert_eq!(seq.status().pending_count, 1);
+        assert_eq!(seq.status().sponsor_pot_sats, 5_000);
+        assert!(matches!(
+            seq.receipt(&digest).map(|r| &r.status),
+            Some(ReceiptStatus::SequencedOffChain)
+        ));
+        let _ = std::fs::remove_file(&blocker);
+    }
+
+    #[test]
+    fn save_snapshot_atomic_works_for_tmp_extension_state_path() {
+        let path = std::env::temp_dir().join(format!(
+            "mastercoin_batcher_unit_state_{}.tmp",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut seq = ZeroFeeSequencer::new(test_cfg()).unwrap();
+        seq.fund_sponsor_pot(7_777).unwrap();
+        seq.save_snapshot_atomic(&path)
+            .expect("first save to a .tmp state path must succeed");
+        assert!(path.exists(), ".tmp state file must not delete itself");
+        seq.fund_sponsor_pot(1).unwrap();
+        seq.save_snapshot_atomic(&path)
+            .expect("second save must atomically replace the .tmp state file");
+        let reloaded = ZeroFeeSequencer::load_snapshot(&path, test_cfg()).unwrap();
+        assert_eq!(reloaded.status().sponsor_pot_sats, 7_778);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn snapshot_tmp_path_never_equals_state_path() {
+        for name in ["state.tmp", "snap.bin", "snap", ".tmp"] {
+            let path = PathBuf::from(name);
+            let tmp = snapshot_tmp_path(&path);
+            assert_ne!(tmp, path);
+            assert!(
+                tmp.to_string_lossy().ends_with(".tmp"),
+                "{}",
+                tmp.display()
+            );
+            assert!(
+                tmp.to_string_lossy().starts_with(name),
+                "{}",
+                tmp.display()
+            );
+        }
+    }
+
+    #[test]
+    fn load_snapshot_or_new_recovers_orphaned_tmp_and_refuses_corrupt_tmp() {
+        let path = std::env::temp_dir().join(format!(
+            "mastercoin_batcher_unit_orphan_{}.bin",
+            std::process::id()
+        ));
+        let tmp = snapshot_tmp_path(&path);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&tmp);
+
+        // No state and no temp: a genuinely fresh boot starts empty.
+        let fresh = ZeroFeeSequencer::load_snapshot_or_new(&path, test_cfg()).unwrap();
+        assert_eq!(fresh.status().sponsor_pot_sats, 0);
+        drop(fresh);
+
+        // Interrupted save: a valid snapshot exists only at the temp path.
+        // Boot must recover it, not silently start empty.
+        let mut seq = ZeroFeeSequencer::new(test_cfg()).unwrap();
+        seq.fund_sponsor_pot(9_001).unwrap();
+        seq.save_snapshot_atomic(&path).unwrap();
+        std::fs::rename(&path, &tmp).unwrap();
+        let recovered = ZeroFeeSequencer::load_snapshot_or_new(&path, test_cfg()).unwrap();
+        assert_eq!(recovered.status().sponsor_pot_sats, 9_001);
+        assert!(path.exists(), "recovered snapshot must be moved into place");
+        assert_eq!(recovered.state_path(), Some(path.as_path()));
+        drop(recovered);
+
+        // Missing state with a corrupt temp snapshot: fail closed.
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&tmp, b"torn write").unwrap();
+        let err = match ZeroFeeSequencer::load_snapshot_or_new(&path, test_cfg()) {
+            Ok(_) => panic!("corrupt orphaned temp snapshot must fail closed"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("refusing to boot an empty sequencer"),
+            "{err}"
+        );
+        let _ = std::fs::remove_file(&tmp);
     }
 }
