@@ -263,4 +263,35 @@ BOOST_AUTO_TEST_CASE(unrelated_tapscript_leaf_not_a_carrier)
     BOOST_CHECK(!HasPrivateTransferCarrier(view, tx));
 }
 
+BOOST_AUTO_TEST_CASE(private_pool_read_only_queries_and_bounds)
+{
+    ResetPrivatePool();
+
+    PrivatePoolInfo info;
+    BOOST_REQUIRE(GetPrivatePoolInfo(info));
+    BOOST_CHECK_EQUAL(info.note_count, 0U);
+    BOOST_CHECK_EQUAL(info.entry_cap, 349524U);
+    BOOST_CHECK_EQUAL(info.tree_capacity, 1048576U);
+    BOOST_CHECK_EQUAL(info.remaining_entry_slots, 349524U / 2U);
+    BOOST_CHECK(!info.exit_only_mode);
+    BOOST_CHECK(!info.terminal_drain_mode);
+    BOOST_CHECK(!info.has_root);
+    BOOST_CHECK(info.current_note_root_hex.empty());
+
+    std::vector<std::string> leaves;
+    uint64_t total = 99;
+    BOOST_REQUIRE(GetPrivatePoolLeaves(0, 16, leaves, total));
+    BOOST_CHECK_EQUAL(total, 0U);
+    BOOST_CHECK(leaves.empty());
+
+    // Oversized page request (> MAX_PRIVATE_POOL_LEAVES_PAGE) must fail closed.
+    BOOST_CHECK(!GetPrivatePoolLeaves(0, MAX_PRIVATE_POOL_LEAVES_PAGE + 1, leaves, total));
+
+    // Nullifier query: fresh nullifier is unspent; null pointer fails closed as spent.
+    const unsigned char nf[32] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    BOOST_CHECK(!IsPrivateNullifierSpent(nf));
+    BOOST_CHECK(IsPrivateNullifierSpent(nullptr));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

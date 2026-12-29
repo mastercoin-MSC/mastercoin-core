@@ -12,12 +12,12 @@ CSV is a lower bound. After `T_CHALLENGE`, a false claim can be paid out if nobo
 
 | Output | Branch | Who must sign | Delay | Funds go to |
 | --- | --- | --- | --- | --- |
-| Vault | Assert | operator and setup, plus Lamport openings | none | Assert output |
+| Vault | Assert | operator and every setup committee member, plus Lamport openings | none | Assert output |
 | Vault | Recovery | recovery | `T_RECOVER` CSV | recovery |
-| Assert | Payout | operator and setup | `T_CHALLENGE` CSV | operator |
-| Assert | Disprove | setup, plus the same Lamport openings and `a + b != c` | none | recovery |
+| Assert | Payout | operator and every setup committee member | `T_CHALLENGE` CSV | operator |
+| Assert | Disprove | every setup committee member, plus the same Lamport openings and `a + b != c` | none | recovery |
 
-Vault script: 1085 bytes, 140 opcodes. Assert script: 1134 bytes, 191 opcodes. Both branches of each script count toward the 201 opcode limit.
+The supported committee size is 2 through 6. Size 6 is the largest Assert script that stays within 201 opcodes, because both the payout branch and the disprove branch count. A 3-member committee, the size used by the tests, builds a vault script of 1155 bytes and 142 opcodes and an Assert script of 1274 bytes and 195 opcodes. A 6-member committee builds a vault script of 1260 bytes and 145 opcodes and an Assert script of 1484 bytes and 201 opcodes.
 
 ## What Script enforces
 
@@ -29,7 +29,7 @@ Payout does not inspect the claim.
 
 ## What is assumed
 
-- One setup key pre-signs the graph through `SetupAuth`. After setup that key must be deleted. Tests keep it in process.
+- An N-of-N setup committee pre-signs the graph. Every member must sign vault Assert, Assert payout, and Assert disprove. After setup those keys must be deleted. Tests keep them in process. This is not a multi-machine ceremony.
 - The operator holds the Lamport secret and must not sign two claims under it.
 - A Lamport public key is accepted only when all of its hashes are unique, within a bit and across bits.
 - This slice does not enforce any link to an L1 MSC burn. `property_id` is not bound in Script. A watcher can only detect a mismatch off-chain. An arithmetically true but unrelated claim pays out.

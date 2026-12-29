@@ -4,8 +4,8 @@ use mastercoin_bitvm::{
     build_assert_tx, build_disprove_tx, build_operator_bypass_tx, build_payout_tx, build_recover_tx,
     find_equivocation, open_claim, require_local_rpc, require_test_network, verify_p2wsh_spend,
     AddClaim, DisputeEvent, DisputeMachine, DisputeState, LamportPublic, LamportSecret, RoleKeys,
-    SetupAuth, Settlement, VaultGraph, CLAIM_BITS, FEE_SATS, T_CHALLENGE, T_RECOVER,
-    VAULT_VALUE_SATS,
+    SetupCommittee, Settlement, VaultGraph, CLAIM_BITS, FEE_SATS, MAX_SETUP_COMMITTEE, T_CHALLENGE,
+    T_RECOVER, VAULT_VALUE_SATS,
 };
 use mastercoin_wire::tx::OutPoint;
 use mastercoin_wire::Network;
@@ -48,8 +48,8 @@ fn seed_constructor_refuses_mainnet_builders_do_not_take_a_network() {
     assert!(require_test_network(Network::Regtest).is_ok());
     assert!(require_test_network(Network::Testnet).is_ok());
     assert!(RoleKeys::from_seeds(Network::Mainnet).is_err());
-    assert!(SetupAuth::from_seed(Network::Mainnet).is_err());
-    assert!(SetupAuth::from_seed(Network::Regtest).is_ok());
+    assert!(SetupCommittee::ephemeral(Network::Mainnet).is_err());
+    assert!(SetupCommittee::ephemeral(Network::Regtest).is_ok());
     assert!(require_local_rpc("http://127.0.0.1:18443").is_ok());
     assert!(require_local_rpc("https://mempool.space").is_err());
     assert!(require_local_rpc("http://127.0.0.1:pass@evil.example:18443").is_err());
@@ -177,23 +177,22 @@ fn cheat_disprove_uses_setup_sigs_created_before_the_claim() {
         VAULT_VALUE_SATS,
     )
     .unwrap();
-    let presigned_assert = graph.setup_assert_sig.clone();
-    let presigned_disprove = graph.setup_disprove_sig.clone();
-    let presigned_payout = graph.setup_payout_sig.clone();
+    let presigned_assert = graph.setup_assert_sigs.clone();
+    let presigned_disprove = graph.setup_disprove_sigs.clone();
+    let presigned_payout = graph.setup_payout_sigs.clone();
 
     let claim = cheat_claim();
     assert!(!claim.is_correct_add());
     let openings = open_claim(&secret, &claim).unwrap();
-    assert_eq!(graph.setup_assert_sig, presigned_assert);
-    assert_eq!(graph.setup_disprove_sig, presigned_disprove);
-    assert_eq!(graph.setup_payout_sig, presigned_payout);
+    assert_eq!(graph.setup_assert_sigs, presigned_assert);
+    assert_eq!(graph.setup_disprove_sigs, presigned_disprove);
+    assert_eq!(graph.setup_payout_sigs, presigned_payout);
 
     let assert_tx = build_assert_tx(&keys, &graph, &openings).unwrap();
     verify_p2wsh_spend(&assert_tx, 0, VAULT_VALUE_SATS, &graph.vault_spk).unwrap();
-    assert!(assert_tx.inputs[0]
-        .witness
-        .iter()
-        .any(|item| item == &presigned_assert));
+    for sig in &presigned_assert {
+        assert!(assert_tx.inputs[0].witness.iter().any(|item| item == sig));
+    }
 
     let value = VAULT_VALUE_SATS - FEE_SATS;
     let prev = OutPoint {
@@ -201,10 +200,9 @@ fn cheat_disprove_uses_setup_sigs_created_before_the_claim() {
         vout: 0,
     };
     let disprove = build_disprove_tx(&keys, &graph, prev.clone(), value, &openings).unwrap();
-    assert!(disprove.inputs[0]
-        .witness
-        .iter()
-        .any(|item| item == &presigned_disprove));
+    for sig in &presigned_disprove {
+        assert!(disprove.inputs[0].witness.iter().any(|item| item == sig));
+    }
     verify_p2wsh_spend(&disprove, 0, value, &graph.assert_spk).unwrap();
 
     let payout = build_payout_tx(&keys, &graph, prev, value).unwrap();
@@ -322,7 +320,7 @@ fn repeated_lamport_hashes_are_rejected_before_script_build() {
     assert!(VaultGraph::presign(&keys, pk.clone(), vault_op(), VAULT_VALUE_SATS).is_ok());
     let vault = mastercoin_bitvm::script::vault_script(
         &keys.operator.compressed_pubkey(),
-        &keys.setup.compressed_pubkey(),
+        keys.setup.pubkeys(),
         &keys.recovery.compressed_pubkey(),
         T_RECOVER,
         &pk,
@@ -340,4 +338,96 @@ fn recovery_rejects_time_typed_csv_sequence() {
     assert!(err.to_string().contains("CSV"), "{err}");
     let recover = build_recover_tx(&keys, &graph, vault_op(), VAULT_VALUE_SATS).unwrap();
     verify_p2wsh_spend(&recover, 0, VAULT_VALUE_SATS, &graph.vault_spk).unwrap();
+}
+
+fn committee_key(seed: u8) -> mastercoin_tx::crypto::SecretKey {
+    mastercoin_tx::crypto::SecretKey::from_bytes([seed; 32], Network::Regtest).unwrap()
+}
+
+#[test]
+fn committee_rejects_empty_duplicate_and_oversize_sets() {
+    assert!(SetupCommittee::from_keys(Vec::new()).is_err());
+    assert!(SetupCommittee::from_keys(vec![committee_key(0x22)]).is_err());
+    let dup = committee_key(0x22);
+    assert!(SetupCommittee::from_keys(vec![dup.clone(), dup]).is_err());
+    let too_many: Vec<_> = (0x30..0x37).map(committee_key).collect();
+    assert_eq!(too_many.len(), MAX_SETUP_COMMITTEE + 1);
+    assert!(SetupCommittee::from_keys(too_many).is_err());
+
+    let keys = keys();
+    let pk = lamport().public_key();
+    assert!(mastercoin_bitvm::script::vault_script(
+        &keys.operator.compressed_pubkey(),
+        &[],
+        &keys.recovery.compressed_pubkey(),
+        T_RECOVER,
+        &pk,
+    )
+    .is_err());
+}
+
+#[test]
+fn six_member_committee_stays_within_opcode_limit() {
+    let mut keys = keys();
+    let members: Vec<_> = (0x40..0x46).map(committee_key).collect();
+    keys.setup = SetupCommittee::from_keys(members).unwrap();
+    let graph = VaultGraph::presign(&keys, lamport().public_key(), vault_op(), VAULT_VALUE_SATS).unwrap();
+    let vault_ops = mastercoin_bitvm::script::script_op_count(&graph.vault_script).unwrap();
+    let assert_ops = mastercoin_bitvm::script::script_op_count(&graph.assert_script).unwrap();
+    assert!(vault_ops <= 201, "vault ops {vault_ops}");
+    assert!(assert_ops <= 201, "assert ops {assert_ops}");
+    assert!(graph.vault_script.len() <= 3_600);
+    assert!(graph.assert_script.len() <= 3_600);
+}
+
+#[test]
+fn missing_or_wrong_committee_signature_cannot_spend_setup_branches() {
+    let keys = keys();
+    let graph = presign(&keys);
+    let openings = open_claim(&lamport(), &honest_claim()).unwrap();
+
+    let mut missing_assert = graph.clone();
+    missing_assert.setup_assert_sigs.pop();
+    let assert_tx = build_assert_tx(&keys, &missing_assert, &openings).unwrap();
+    assert!(verify_p2wsh_spend(&assert_tx, 0, VAULT_VALUE_SATS, &graph.vault_spk).is_err());
+    let good_assert = build_assert_tx(&keys, &graph, &openings).unwrap();
+    verify_p2wsh_spend(&good_assert, 0, VAULT_VALUE_SATS, &graph.vault_spk).unwrap();
+
+    let value = VAULT_VALUE_SATS - FEE_SATS;
+    let prev = OutPoint {
+        txid: good_assert.txid_bytes(),
+        vout: 0,
+    };
+    let mut missing_payout = graph.clone();
+    missing_payout.setup_payout_sigs.pop();
+    let payout = build_payout_tx(&keys, &missing_payout, prev.clone(), value).unwrap();
+    assert!(verify_p2wsh_spend(&payout, 0, value, &graph.assert_spk).is_err());
+    let good_payout = build_payout_tx(&keys, &graph, prev.clone(), value).unwrap();
+    verify_p2wsh_spend(&good_payout, 0, value, &graph.assert_spk).unwrap();
+
+    let cheat = open_claim(&lamport(), &cheat_claim()).unwrap();
+    let cheat_assert = build_assert_tx(&keys, &graph, &cheat).unwrap();
+    let cheat_prev = OutPoint {
+        txid: cheat_assert.txid_bytes(),
+        vout: 0,
+    };
+    let mut missing_disprove = graph.clone();
+    missing_disprove.setup_disprove_sigs.pop();
+    let disprove = build_disprove_tx(&keys, &missing_disprove, cheat_prev.clone(), value, &cheat).unwrap();
+    assert!(verify_p2wsh_spend(&disprove, 0, value, &graph.assert_spk).is_err());
+
+    let mut wrong = graph.clone();
+    wrong.setup_disprove_sigs[0][0] ^= 0x01;
+    let disprove = build_disprove_tx(&keys, &wrong, cheat_prev.clone(), value, &cheat).unwrap();
+    assert!(verify_p2wsh_spend(&disprove, 0, value, &graph.assert_spk).is_err());
+    let good = build_disprove_tx(&keys, &graph, cheat_prev, value, &cheat).unwrap();
+    verify_p2wsh_spend(&good, 0, value, &graph.assert_spk).unwrap();
+}
+
+#[test]
+fn deleted_committee_secrets_cannot_sign() {
+    let mut keys = keys();
+    keys.setup.delete_secrets();
+    assert!(!keys.setup.secrets_present());
+    assert!(VaultGraph::presign(&keys, lamport().public_key(), vault_op(), VAULT_VALUE_SATS).is_err());
 }

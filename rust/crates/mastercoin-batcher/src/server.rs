@@ -1129,9 +1129,10 @@ mod tests {
             work_pad_ms: 40,
             tick_ms: 0,
         };
+        let seq = test_seq();
         let mut srv = spawn_batcher_server_with_timing(
             "127.0.0.1:0",
-            test_seq(),
+            seq.clone(),
             Some("timing-admin".to_string()),
             timing,
         )
@@ -1177,33 +1178,115 @@ mod tests {
         assert!(unauth.contains("401 Unauthorized"), "got: {unauth}");
         assert!(t_401.elapsed() >= Duration::from_millis(38));
 
-        // Concurrent padded requests must overlap: two 40ms slots in parallel finish
-        // well under two serial pads, proving one waiter does not stall the other.
-        let addr = srv.addr;
-        let t_conc = Instant::now();
-        let h1 = thread::spawn(move || {
-            http_call(
-                addr,
-                "GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        srv.stop();
+
+        // Concurrent padded requests must overlap. A wall-clock bound on two
+        // 40ms pads flakes on loaded CI runners (macOS observed 107ms against
+        // a 75ms limit), so prove overlap by event ordering instead, on a
+        // second server whose pad is long enough to stage the proof:
+        //
+        // 1. Peer A funds the sponsor pot by 11. Dispatch mutates the pot
+        //    before the response pads, so observing baseline+11 proves A has
+        //    dispatched and is now inside its pad with its response pending.
+        // 2. Only then launch peer B (funds 7 more) and peer C (404). If B's
+        //    dispatch (baseline+18) is observed while A's response is still
+        //    pending, B dispatched during A's pad: the pads overlap. A
+        //    serialized server cannot dispatch B until A's full pad expires,
+        //    so also requiring B's dispatch within half the pad of its launch
+        //    cleanly separates the two cases with seconds of slack, instead
+        //    of racing scheduler jitter against a 75ms total bound.
+        const SLOW_PAD_MS: u64 = 2_000;
+        let slow_timing = BatcherHttpTiming {
+            fast_pad_ms: SLOW_PAD_MS,
+            work_pad_ms: SLOW_PAD_MS,
+            tick_ms: 0,
+        };
+        let mut slow_srv = spawn_batcher_server_with_timing(
+            "127.0.0.1:0",
+            seq.clone(),
+            Some("timing-admin".to_string()),
+            slow_timing,
+        )
+        .expect("spawn slow");
+        let addr = slow_srv.addr;
+
+        let pot = |seq: &Arc<Mutex<ZeroFeeSequencer>>| {
+            seq.lock().expect("sequencer lock").status().sponsor_pot_sats
+        };
+        let fund_req = |sats: u64| {
+            let body = format!("{{\"sats\":{sats}}}");
+            format!(
+                "POST /v1/sponsor/fund HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Batcher-Admin: timing-admin\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
             )
+        };
+        let baseline = pot(&seq);
+
+        let a_done = Arc::new(AtomicBool::new(false));
+        let a_done_c = a_done.clone();
+        let req_a = fund_req(11);
+        let ha = thread::spawn(move || {
+            let resp = http_call(addr, &req_a);
+            a_done_c.store(true, Ordering::SeqCst);
+            resp
         });
-        let h2 = thread::spawn(move || {
+
+        // Stage 1: wait until A's dispatch is visible (A is padding now).
+        // The 10s bound is only a hang guard, not the overlap assertion.
+        let stage1_deadline = Instant::now() + Duration::from_secs(10);
+        while pot(&seq) != baseline + 11 {
+            assert!(
+                Instant::now() < stage1_deadline,
+                "first padded request was never dispatched (pot {}, want {})",
+                pot(&seq),
+                baseline + 11
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            !a_done.load(Ordering::SeqCst),
+            "first padded response returned before its pad could stage the proof"
+        );
+
+        // Stage 2: B and C launch while A is provably inside its pad.
+        let req_b = fund_req(7);
+        let hb = thread::spawn(move || http_call(addr, &req_b));
+        let hc = thread::spawn(move || {
             http_call(
                 addr,
                 "GET /v1/nope HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
             )
         });
-        let r1 = h1.join().expect("status thread");
-        let r2 = h2.join().expect("404 thread");
-        let conc_elapsed = t_conc.elapsed();
-        assert!(r1.contains("200 OK"), "got: {r1}");
-        assert!(r2.contains("404 Not Found"), "got: {r2}");
+        let b_deadline = Instant::now() + Duration::from_millis(SLOW_PAD_MS / 2);
+        let mut b_dispatched_while_a_padding = false;
+        while Instant::now() < b_deadline {
+            if pot(&seq) == baseline + 18 {
+                b_dispatched_while_a_padding = !a_done.load(Ordering::SeqCst);
+                break;
+            }
+            if a_done.load(Ordering::SeqCst) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
         assert!(
-            conc_elapsed < Duration::from_millis(75),
-            "padded requests must not serialize, got {conc_elapsed:?}"
+            b_dispatched_while_a_padding,
+            "padded requests must not serialize: peer B was not dispatched \
+             while peer A was still padding (pot {}, want {}, a_done {})",
+            pot(&seq),
+            baseline + 18,
+            a_done.load(Ordering::SeqCst)
         );
 
-        srv.stop();
+        let ra = ha.join().expect("fund A thread");
+        let rb = hb.join().expect("fund B thread");
+        let rc = hc.join().expect("404 thread");
+        assert!(ra.contains("200 OK"), "got: {ra}");
+        assert!(rb.contains("200 OK"), "got: {rb}");
+        assert!(rc.contains("404 Not Found"), "got: {rc}");
+
+        slow_srv.stop();
     }
 
     #[test]
