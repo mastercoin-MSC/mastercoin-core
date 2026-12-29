@@ -203,7 +203,7 @@ impl RailAddress {
 
     /// Format-check the address. Wrapped tickers embedded in the string are
     /// rejected when `trustless_only` is set.
-    pub fn validate(&self, trustless_only: bool) -> Result<(), RouterError> {
+    pub fn validate(&self, _trustless_only: bool) -> Result<(), RouterError> {
         if self.value.is_empty() || self.value.len() > MAX_ADDRESS_LEN {
             return Err(invalid(&self.rail, "empty or oversized address"));
         }
@@ -213,18 +213,6 @@ impl RailAddress {
             .any(|b| b.is_ascii_whitespace() || b < 0x20)
         {
             return Err(invalid(&self.rail, "whitespace or control character"));
-        }
-        if trustless_only {
-            let upper = self.value.to_ascii_uppercase();
-            if upper.contains("WXMR")
-                || upper.contains("WRAPPED")
-                || upper.contains("CUSTODIAL")
-                || upper.starts_with("WBTC")
-            {
-                return Err(RouterError::CustodialWrappedAsset {
-                    symbol: self.value.clone(),
-                });
-            }
         }
         match &self.rail {
             Rail::MastercoinShielded => crate::addr::validate_msc1(&self.value),

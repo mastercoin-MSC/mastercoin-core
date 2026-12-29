@@ -86,13 +86,12 @@ fn convert_bits_8_to_5(data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Encode a Bech32m string. Used to build checksum-valid Aleo fixtures.
-pub fn encode_bech32m(hrp: &str, payload: &[u8]) -> String {
+fn encode_bech32_const(hrp: &str, payload: &[u8], constant: u32) -> String {
     let data = convert_bits_8_to_5(payload);
     let mut values = hrp_expand(hrp);
     values.extend_from_slice(&data);
     values.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
-    let poly = bech32_polymod(&values) ^ BECH32M_CONST;
+    let poly = bech32_polymod(&values) ^ constant;
     let mut out = String::from(hrp);
     out.push('1');
     for w in data {
@@ -103,6 +102,16 @@ pub fn encode_bech32m(hrp: &str, payload: &[u8]) -> String {
         out.push(BECH32_CHARSET[idx] as char);
     }
     out
+}
+
+/// Encode a Bech32 string. Used to build checksum-valid Lightning fixtures.
+pub fn encode_bech32(hrp: &str, payload: &[u8]) -> String {
+    encode_bech32_const(hrp, payload, BECH32_CONST)
+}
+
+/// Encode a Bech32m string. Used to build checksum-valid Aleo fixtures.
+pub fn encode_bech32m(hrp: &str, payload: &[u8]) -> String {
+    encode_bech32_const(hrp, payload, BECH32M_CONST)
 }
 
 /// Verify a Bech32 or Bech32m string (checksum included).
@@ -121,6 +130,9 @@ pub fn verify_bech32(addr: &str, expect_bech32m: Option<bool>) -> Result<(), &'s
     }
     let hrp = &lower[..sep];
     let data = decode_bech32_data(&lower[sep + 1..]).ok_or("invalid bech32 charset")?;
+    if data.len() <= 6 {
+        return Err("empty bech32 payload");
+    }
     let mut values = hrp_expand(hrp);
     values.extend_from_slice(&data);
     let poly = bech32_polymod(&values);
@@ -154,20 +166,58 @@ pub fn validate_btc(value: &str) -> Result<(), RouterError> {
     }
 }
 
+fn lightning_hrp_ok(hrp: &str) -> bool {
+    if hrp == "lnurl" || hrp == "lnbc" {
+        return true;
+    }
+    let Some(rest) = hrp.strip_prefix("lnbc") else {
+        return false;
+    };
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 {
+        return false;
+    }
+    i == bytes.len() || (i + 1 == bytes.len() && matches!(bytes[i], b'm' | b'u' | b'n' | b'p'))
+}
+
 pub fn validate_lightning(value: &str) -> Result<(), RouterError> {
     let rail = Rail::BitcoinLightning;
     let lower = value.to_ascii_lowercase();
-    if !(lower.starts_with("lnbc")
-        || lower.starts_with("lntb")
-        || lower.starts_with("lnbcrt")
-        || lower.starts_with("lnurl"))
-    {
+    let sep = lower
+        .rfind('1')
+        .ok_or_else(|| invalid(&rail, "Lightning Bech32 separator missing"))?;
+    if !lightning_hrp_ok(&lower[..sep]) {
         return Err(invalid(
             &rail,
-            "expected BOLT11 (lnbc/lntb/lnbcrt) or lnurl",
+            "expected mainnet BOLT11 lnbc or lnurl HRP",
         ));
     }
     verify_bech32(value, Some(false)).map_err(|e| invalid(&rail, e))
+}
+
+fn convert_bits_5_to_8(data: &[u8]) -> Option<Vec<u8>> {
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    let mut out = Vec::new();
+    for &v in data {
+        if v > 31 {
+            return None;
+        }
+        acc = (acc << 5) | u32::from(v);
+        bits += 5;
+        while bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xff) as u8);
+        }
+    }
+    if bits >= 5 || ((acc << (8 - bits)) & 0xff) != 0 {
+        return None;
+    }
+    Some(out)
 }
 
 fn monero_b58_index(c: u8) -> Option<u8> {
@@ -306,9 +356,23 @@ pub fn validate_solana(value: &str) -> Result<(), RouterError> {
 
 pub fn validate_aleo(value: &str) -> Result<(), RouterError> {
     let rail = Rail::Aleo;
-    if !value.starts_with("aleo1") {
-        return Err(invalid(&rail, "expected aleo1 prefix"));
+    let lower = value.to_ascii_lowercase();
+    let sep = lower
+        .rfind('1')
+        .ok_or_else(|| invalid(&rail, "aleo1 separator missing"))?;
+    if &lower[..sep] != "aleo" {
+        return Err(invalid(&rail, "expected aleo HRP"));
     }
-    // Aleo uses Bech32m. No workspace codec exists; verify charset + checksum.
-    verify_bech32(value, Some(true)).map_err(|e| invalid(&rail, e))
+    verify_bech32(value, Some(true)).map_err(|e| invalid(&rail, e))?;
+    let words = decode_bech32_data(&lower[sep + 1..])
+        .ok_or_else(|| invalid(&rail, "aleo1 payload is not Bech32 charset"))?;
+    if words.len() < 6 {
+        return Err(invalid(&rail, "aleo1 payload missing checksum"));
+    }
+    let payload = convert_bits_5_to_8(&words[..words.len() - 6])
+        .ok_or_else(|| invalid(&rail, "aleo1 payload padding is invalid"))?;
+    if payload.len() != 32 {
+        return Err(invalid(&rail, "aleo1 payload must decode to 32 bytes"));
+    }
+    Ok(())
 }

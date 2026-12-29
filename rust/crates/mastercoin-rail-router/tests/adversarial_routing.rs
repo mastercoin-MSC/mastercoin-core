@@ -130,21 +130,19 @@ fn make_quote(
 fn settle(
     direction: IntentDirection,
     quote: SolverQuote,
-    source: AssetId,
-    target: AssetId,
-    dest: RailAddress,
+    request: QuoteRequest,
     preimage: &[u8],
 ) -> SettlementIntent {
-    let trustless_only = source.validate(true).is_ok() && target.validate(true).is_ok();
     SettlementIntent::open(SettlementOpen {
         direction,
         quote,
-        source_asset: source,
-        target_asset: target,
-        destination: dest,
+        source_asset: request.source_asset.clone(),
+        target_asset: request.target_asset.clone(),
+        destination: request.destination.clone(),
+        request: request.clone(),
         preimage: preimage.to_vec(),
         delivery_timeout_secs: 60,
-        trustless_only,
+        trustless_only: request.trustless_only,
         now_unix: 1_010,
     })
     .expect("open")
@@ -222,9 +220,7 @@ fn scenario_xmr_to_msc1_three_receive_modes() {
     let mut intent = settle(
         IntentDirection::Inbound,
         best,
-        req.source_asset.clone(),
-        req.target_asset.clone(),
-        req.destination.clone(),
+        req.clone(),
         b"xmr-to-msc",
     );
     intent.lock_input(1_010).unwrap();
@@ -294,9 +290,7 @@ fn scenario_aleo_usdcx_to_native_xmr() {
     let mut intent = settle(
         IntentDirection::Inbound,
         best,
-        req.source_asset.clone(),
-        req.target_asset.clone(),
-        dest,
+        req.clone(),
         b"usdcx-to-xmr",
     );
     intent.lock_input(1_005).unwrap();
@@ -351,9 +345,7 @@ fn scenario_outbound_xmr_to_btc_direct_and_xmr_to_usdt() {
     let mut intent = settle(
         IntentDirection::Outbound,
         best,
-        req_btc.source_asset.clone(),
-        req_btc.target_asset.clone(),
-        req_btc.destination.clone(),
+        req_btc.clone(),
         b"xmr-btc-adaptor",
     );
     intent.lock_input(1_010).unwrap();
@@ -405,9 +397,7 @@ fn scenario_outbound_xmr_to_btc_direct_and_xmr_to_usdt() {
     let mut intent2 = settle(
         IntentDirection::Outbound,
         q2,
-        req_two.source_asset.clone(),
-        req_two.target_asset.clone(),
-        req_two.destination.clone(),
+        req_two.clone(),
         b"xmr-usdt-2hop",
     );
     intent2.lock_input(1_010).unwrap();
@@ -439,9 +429,7 @@ fn scenario_outbound_xmr_to_btc_direct_and_xmr_to_usdt() {
     let mut intent3 = settle(
         IntentDirection::Outbound,
         q3,
-        req_rfq.source_asset.clone(),
-        req_rfq.target_asset.clone(),
-        req_rfq.destination.clone(),
+        req_rfq.clone(),
         b"xmr-usdt-rfq",
     );
     intent3.lock_input(1_010).unwrap();
@@ -469,9 +457,7 @@ fn adversarial_expired_underbond_replay_overflow_addresses_proof_state_unlinkabi
     let mut intent = settle(
         IntentDirection::Inbound,
         live.clone(),
-        req.source_asset.clone(),
-        req.target_asset.clone(),
-        req.destination.clone(),
+        req.clone(),
         b"p",
     );
     assert!(intent.lock_input(1_120).is_err());
@@ -501,9 +487,7 @@ fn adversarial_expired_underbond_replay_overflow_addresses_proof_state_unlinkabi
     let intent_ok = settle(
         IntentDirection::Inbound,
         live.clone(),
-        req.source_asset.clone(),
-        req.target_asset.clone(),
-        req.destination.clone(),
+        req.clone(),
         b"p",
     );
     let id = sbook.insert(intent_ok.clone()).unwrap();
@@ -542,9 +526,7 @@ fn adversarial_expired_underbond_replay_overflow_addresses_proof_state_unlinkabi
     let mut bad_proof = settle(
         IntentDirection::Inbound,
         live.clone(),
-        req.source_asset.clone(),
-        req.target_asset.clone(),
-        req.destination.clone(),
+        req.clone(),
         b"correct",
     );
     bad_proof.lock_input(1_010).unwrap();
@@ -555,9 +537,7 @@ fn adversarial_expired_underbond_replay_overflow_addresses_proof_state_unlinkabi
     let mut skip = settle(
         IntentDirection::Inbound,
         live.clone(),
-        req.source_asset.clone(),
-        req.target_asset.clone(),
-        req.destination.clone(),
+        req.clone(),
         b"correct",
     );
     assert!(skip.deliver_output(b"correct", 1_011).is_err());
@@ -577,9 +557,7 @@ fn adversarial_expired_underbond_replay_overflow_addresses_proof_state_unlinkabi
     let mut slash = settle(
         IntentDirection::Inbound,
         slash_quote,
-        req.source_asset.clone(),
-        req.target_asset.clone(),
-        req.destination.clone(),
+        req.clone(),
         b"correct",
     );
     slash.lock_input(1_010).unwrap();
@@ -644,9 +622,7 @@ fn qa_blockers_placeholder_refund_single_use_allowlist_checksums() {
     let intent_a = settle(
         IntentDirection::Inbound,
         live.clone(),
-        req.source_asset.clone(),
-        req.target_asset.clone(),
-        req.destination.clone(),
+        req.clone(),
         b"p",
     );
     let mut intent_b = intent_a.clone();
@@ -684,9 +660,7 @@ fn qa_blockers_placeholder_refund_single_use_allowlist_checksums() {
     let mut atomic = settle(
         IntentDirection::Outbound,
         q,
-        req_btc.source_asset.clone(),
-        req_btc.target_asset.clone(),
-        req_btc.destination.clone(),
+        req_btc.clone(),
         b"atomic",
     );
     atomic.lock_input(1_010).unwrap();

@@ -58,6 +58,14 @@ impl ReceivePolicy {
             Self::HoldNative => "{\"mode\":\"hold-native\"}".to_string(),
             Self::OnDemand => "{\"mode\":\"on-demand\"}".to_string(),
             Self::AutoConvert {
+                target_rail: Rail::Custom(id),
+                target_asset,
+            } => format!(
+                "{{\"mode\":\"auto-convert\",\"target_asset\":\"{}\",\"target_rail\":\"custom\",\"target_rail_id\":{}}}",
+                json_escape(&target_asset.symbol),
+                id
+            ),
+            Self::AutoConvert {
                 target_rail,
                 target_asset,
             } => format!(
@@ -66,6 +74,11 @@ impl ReceivePolicy {
                 target_rail.as_str()
             ),
         }
+    }
+
+    /// Canonical JSON including custom rail ids so `Custom(1)` and `Custom(2)` cannot collide.
+    pub fn to_canonical_json_with_rail_id(&self) -> String {
+        self.to_canonical_json()
     }
 }
 

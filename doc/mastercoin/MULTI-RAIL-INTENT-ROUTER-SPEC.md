@@ -67,7 +67,7 @@ Properties:
 | `rails[]` | Active receive rails: rail id, native address, `ReceivePolicy` |
 | `trustless_only` | Custody flag. When true, only native base assets are accepted: `MSC`, `BTC`, `XMR`, `ETH`, `ALEO`, `SOL`. Issuer-backed stables (`USDC`, `USDT`, `USDCx`, `DAI`) and invented tickers are rejected. |
 
-Canonical encoding is deterministic JSON: UTF-8, lexicographically sorted object keys, integer amounts as decimal strings, no floating point. A bech32-friendly compact form prefixes the SHA-256 of the canonical JSON with `mscprofile1`.
+Canonical encoding is deterministic JSON: UTF-8, lexicographically sorted object keys, integer amounts as decimal strings, no floating point. `AutoConvert` policies include `target_rail_id` when the target is `Rail::Custom(id)`, so distinct custom rails cannot share a digest. A bech32-friendly compact form prefixes the SHA-256 of the canonical JSON with `mscprofile1`. Aleo destinations must use HRP exactly `aleo` (Bech32m, 32-byte payload).
 
 ---
 
@@ -178,7 +178,10 @@ Rules:
 - `OutputDelivered` requires a hash-lock / delivery proof: `SHA-256(preimage) == expected_proof_hash`, and for bonded RFQ a delivery receipt binding `intent_id`, `output_amount`, and destination.
 - `Expired` is reachable only from `Quoted` (quote died before input lock). After `InputLocked`, a timeout is `Defaulted`, not `Expired`.
 - After `Defaulted`, atomic modes refund the locked input. Bonded RFQ slashes once, then refunds the locked input.
-- `SettlementIntent::open` checks quote expiry against `now_unix`, recomputes `quote_id` over the canonical terms, and requires `destination.rail == target_asset.rail`.
+- `quote_id` commits to `created_at` as well as the other canonical quote terms. `QuoteBook::insert`, `validate_against`, and `select_best_quote` reject a non-canonical `quote_id` or `request_id`.
+- `request_id` commits to source/target symbols, rail tags, custom rail ids, length-prefixed destination, policy bounds (`max_fee_bps`, `max_quote_ttl_secs`, `allowed_modes`), and `trustless_only`. Distinct `Custom` rail ids cannot collide.
+- `SettlementIntent::open` requires the originating `QuoteRequest`, re-validates the quote against that request (assets, destination, fee cap, TTL, allowed modes, expiry), and requires `destination.rail == target_asset.rail`.
+- After `Defaulted`, atomic modes may refund directly. Bonded RFQ must slash once before refund; `Defaulted -> Refunded` is rejected for `BondedSolverRfq`.
 - `lock_input` rejects `now < created_at` and `now >= expires_at`.
 - A `quote_id` and solver `nonce` may be filled only once, even if the destination string changes.
 - Intent ids and quote ids are single-use (no double-fill).

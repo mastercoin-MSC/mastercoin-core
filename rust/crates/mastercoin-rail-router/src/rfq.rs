@@ -46,6 +46,11 @@ impl QuoteRequest {
         if self.allowed_modes.is_empty() {
             return Err(RouterError::SettlementModeNotAllowed);
         }
+        if self.request_id != self.compute_request_id() {
+            return Err(RouterError::PolicyRejected {
+                reason: "request_id does not match canonical request terms".to_string(),
+            });
+        }
         Ok(())
     }
 
@@ -53,15 +58,31 @@ impl QuoteRequest {
     pub fn compute_request_id(&self) -> [u8; 32] {
         let mut pre = Vec::new();
         pre.extend_from_slice(b"Mastercoin:RailRouter:rfq-req:v1");
-        pre.extend_from_slice(self.source_asset.symbol.as_bytes());
+        push_lp(&mut pre, self.source_asset.symbol.as_bytes());
         pre.push(self.source_asset.rail.tag());
-        pre.extend_from_slice(self.target_asset.symbol.as_bytes());
+        pre.extend_from_slice(&self.source_asset.rail.custom_id().to_be_bytes());
+        push_lp(&mut pre, self.target_asset.symbol.as_bytes());
         pre.push(self.target_asset.rail.tag());
+        pre.extend_from_slice(&self.target_asset.rail.custom_id().to_be_bytes());
         pre.extend_from_slice(&self.output_amount.to_be_bytes());
-        pre.extend_from_slice(self.destination.value.as_bytes());
+        pre.push(self.destination.rail.tag());
+        pre.extend_from_slice(&self.destination.rail.custom_id().to_be_bytes());
+        push_lp(&mut pre, self.destination.value.as_bytes());
         pre.extend_from_slice(&self.created_at.to_be_bytes());
+        pre.extend_from_slice(&self.max_fee_bps.to_be_bytes());
+        pre.extend_from_slice(&self.max_quote_ttl_secs.to_be_bytes());
+        pre.push(self.allowed_modes.len() as u8);
+        for mode in &self.allowed_modes {
+            pre.push(mode_tag(*mode));
+        }
+        pre.push(u8::from(self.trustless_only));
         sha256(&pre)
     }
+}
+
+fn push_lp(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    out.extend_from_slice(bytes);
 }
 
 /// Competing solver bid.
@@ -89,6 +110,7 @@ impl SolverQuote {
         pre.extend_from_slice(&self.input_amount.to_be_bytes());
         pre.extend_from_slice(&self.output_amount.to_be_bytes());
         pre.extend_from_slice(&self.fee_bps.to_be_bytes());
+        pre.extend_from_slice(&self.created_at.to_be_bytes());
         pre.extend_from_slice(&self.expires_at.to_be_bytes());
         pre.push(mode_tag(self.settlement_mode));
         pre.extend_from_slice(&self.solver_bond_amount.to_be_bytes());
@@ -99,6 +121,11 @@ impl SolverQuote {
     /// Validate a quote against a request and the current clock.
     pub fn validate_against(&self, req: &QuoteRequest, now_unix: u64) -> Result<(), RouterError> {
         req.validate()?;
+        if self.quote_id != self.compute_quote_id() {
+            return Err(RouterError::PolicyRejected {
+                reason: "quote_id does not match canonical quote terms".to_string(),
+            });
+        }
         if self.solver_id.is_empty() || self.solver_id.len() > 128 {
             return Err(RouterError::PolicyRejected {
                 reason: "solver_id length out of range".to_string(),
@@ -182,6 +209,11 @@ impl QuoteBook {
 
     /// Insert a quote. Duplicate quote_id or nonce is a replay.
     pub fn insert(&mut self, quote: SolverQuote) -> Result<(), RouterError> {
+        if quote.quote_id != quote.compute_quote_id() {
+            return Err(RouterError::PolicyRejected {
+                reason: "quote_id does not match canonical quote terms".to_string(),
+            });
+        }
         if self.spent_quote_ids.contains(&quote.quote_id)
             || self.quotes.iter().any(|q| q.quote_id == quote.quote_id)
         {
