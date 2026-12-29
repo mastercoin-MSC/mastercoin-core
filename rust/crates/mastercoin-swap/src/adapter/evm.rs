@@ -591,6 +591,38 @@ impl EvmAdapter {
         }
     }
 
+    fn require_verified_lock_binding(
+        &self,
+        lock: &VerifiedLock,
+        p: &EvmLockParams,
+        h: &EvmLockHandle,
+        purpose: LockPurpose,
+    ) -> Result<(), SwapError> {
+        lock.require_adapter(EVM_ADAPTER_ID)?;
+        lock.require_purpose(purpose)?;
+        let tuple = Self::swap_tuple(p, h.nonce);
+        let expected_swap_id = compute_evm_swap_id(self.chain.chain_id, &self.escrow, &tuple);
+        if h.swap_id != expected_swap_id || lock.swap_id() != &expected_swap_id {
+            return Err(SwapError::InvalidProof(
+                "VerifiedLock swap_id does not match params-derived EVM swap_id".into(),
+            ));
+        }
+        let expected_asset = format!("0x{}", hex::encode(&p.asset));
+        let expected_domain = format!("eip155:{}", self.chain.chain_id);
+        if lock.chain_domain_id() != expected_domain
+            || lock.asset_id() != expected_asset
+            || lock.amount_atomic() != p.amount_atomic
+            || lock.t0_unix_or_height() != p.t0
+            || lock.t1_unix_or_height() != p.t1
+            || lock.lock_tx_id() != h.lock_tx_hash
+        {
+            return Err(SwapError::InvalidProof(
+                "VerifiedLock fields do not match the release params and handle".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn signer_address(&self) -> Result<[u8; 20], SwapError> {
         self.require_signer().map(|(_, addr)| addr)
     }
@@ -1554,13 +1586,7 @@ impl CounterpartySettlementAdapter for EvmAdapter {
         h: &EvmLockHandle,
     ) -> Result<Option<String>, SwapError> {
         self.validate_params(p)?;
-        lock.require_adapter(EVM_ADAPTER_ID)?;
-        lock.require_purpose(LockPurpose::Claim)?;
-        if lock.swap_id() != &h.swap_id {
-            return Err(SwapError::InvalidProof(
-                "VerifiedLock swap_id does not match EVM handle".into(),
-            ));
-        }
+        self.require_verified_lock_binding(lock, p, h, LockPurpose::Claim)?;
         self.require_pinned_escrow()?;
         self.verify_escrow_bytecode("latest")?;
         let tuple = Self::swap_tuple(p, h.nonce);
@@ -1577,13 +1603,7 @@ impl CounterpartySettlementAdapter for EvmAdapter {
         to: Option<&str>,
     ) -> Result<String, SwapError> {
         self.validate_params(p)?;
-        lock.require_adapter(EVM_ADAPTER_ID)?;
-        lock.require_purpose(LockPurpose::Claim)?;
-        if lock.swap_id() != &h.swap_id {
-            return Err(SwapError::InvalidProof(
-                "VerifiedLock swap_id does not match EVM handle".into(),
-            ));
-        }
+        self.require_verified_lock_binding(lock, p, h, LockPurpose::Claim)?;
         verify_secret_matches_commitment(s_b, &p.claim_commitment)?;
         self.preflight_secret_release(p, h, SecretRelease::Claim)?;
         let payout_to = match to {
@@ -1603,13 +1623,7 @@ impl CounterpartySettlementAdapter for EvmAdapter {
         to: Option<&str>,
     ) -> Result<String, SwapError> {
         self.validate_params(p)?;
-        lock.require_adapter(EVM_ADAPTER_ID)?;
-        lock.require_purpose(LockPurpose::Refund)?;
-        if lock.swap_id() != &h.swap_id {
-            return Err(SwapError::InvalidProof(
-                "VerifiedLock swap_id does not match EVM handle".into(),
-            ));
-        }
+        self.require_verified_lock_binding(lock, p, h, LockPurpose::Refund)?;
         verify_secret_matches_commitment(s_a, &p.refund_commitment)?;
         self.preflight_secret_release(p, h, SecretRelease::Refund)?;
         let payout_to = match to {
@@ -1988,5 +2002,58 @@ mod tests {
             err.to_string().contains("purpose"),
             "got: {err}"
         );
+    }
+
+    #[test]
+    fn release_refuses_verified_lock_whose_fields_do_not_match_params() {
+        let a = EvmAdapter::new(42161, "http://127.0.0.1:1".into(), [0xEE; 20]).unwrap();
+        let p = params(42161);
+        let nonce = 0u64;
+        let tuple = EvmAdapter::swap_tuple(&p, nonce);
+        let swap_id = compute_evm_swap_id(42161, &[0xEE; 20], &tuple);
+        let h = EvmLockHandle {
+            swap_id,
+            nonce,
+            lock_tx_hash: "0xabc".into(),
+            lock_block: 5,
+        };
+        let mut mismatched = p.clone();
+        mismatched.amount_atomic = p.amount_atomic + 1;
+        let token = VerifiedLock::mint(
+            "evm-escrow-v1",
+            "eip155:42161".into(),
+            h.lock_tx_hash.clone(),
+            format!("0x{}", hex::encode(&p.asset)),
+            p.amount_atomic,
+            h.lock_block,
+            p.t0,
+            p.t1,
+            swap_id,
+            LockPurpose::Claim,
+        );
+        let err = a
+            .claim_with_secret_s_b(&token, &mismatched, &h, &[1u8; 32], None)
+            .expect_err("substituted amount must be refused before secret release");
+        assert!(
+            err.to_string().contains("swap_id") || err.to_string().contains("do not match"),
+            "got: {err}"
+        );
+
+        let token_wrong_amount = VerifiedLock::mint(
+            "evm-escrow-v1",
+            "eip155:42161".into(),
+            h.lock_tx_hash.clone(),
+            format!("0x{}", hex::encode(&p.asset)),
+            p.amount_atomic + 7,
+            h.lock_block,
+            p.t0,
+            p.t1,
+            swap_id,
+            LockPurpose::Claim,
+        );
+        let err = a
+            .claim_with_secret_s_b(&token_wrong_amount, &p, &h, &[1u8; 32], None)
+            .expect_err("token amount that does not match params must be refused");
+        assert!(err.to_string().contains("do not match"), "got: {err}");
     }
 }
