@@ -465,6 +465,7 @@ fn test_live_btc_xmr_swap_end_to_end_and_claim_presig_immutability() {
         maker_refund_fee_sats: 500,
         poll_interval: Duration::from_millis(20),
         timeout: Duration::from_secs(10),
+        hold_before_claim: false,
     };
 
     let outcome = client
