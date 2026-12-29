@@ -52,6 +52,7 @@ pub enum IntentDirection {
 pub struct SettlementOpen {
     pub direction: IntentDirection,
     pub quote: SolverQuote,
+    pub request: crate::rfq::QuoteRequest,
     pub source_asset: AssetId,
     pub target_asset: AssetId,
     pub destination: RailAddress,
@@ -80,6 +81,22 @@ pub struct SettlementIntent {
 impl SettlementIntent {
     /// Open an intent from an accepted quote. Bond coverage is re-checked.
     pub fn open(params: SettlementOpen) -> Result<Self, RouterError> {
+        params
+            .quote
+            .validate_against(&params.request, params.now_unix)?;
+        if params.source_asset != params.request.source_asset
+            || params.target_asset != params.request.target_asset
+            || params.destination != params.request.destination
+        {
+            return Err(RouterError::PolicyRejected {
+                reason: "settlement assets and destination must match the quote request".to_string(),
+            });
+        }
+        if params.trustless_only != params.request.trustless_only {
+            return Err(RouterError::PolicyRejected {
+                reason: "settlement trustless_only must match the quote request".to_string(),
+            });
+        }
         params.source_asset.validate(params.trustless_only)?;
         params.target_asset.validate(params.trustless_only)?;
         params.destination.validate(params.trustless_only)?;
@@ -235,7 +252,15 @@ impl SettlementIntent {
     }
 
     /// Refund the user's input after expiry or a post-lock timeout.
+    /// Bonded RFQ defaults must slash before refund.
     pub fn refund(&mut self) -> Result<(), RouterError> {
+        if self.state == SettlementState::Defaulted
+            && self.quote.settlement_mode == SettlementMode::BondedSolverRfq
+        {
+            return Err(RouterError::PolicyRejected {
+                reason: "bonded RFQ default must slash the solver bond before refund".to_string(),
+            });
+        }
         self.transition(SettlementState::Refunded)
     }
 
@@ -280,6 +305,9 @@ fn compute_intent_id(
     let mut pre = Vec::new();
     pre.extend_from_slice(b"Mastercoin:RailRouter:intent:v1");
     pre.extend_from_slice(&quote.quote_id);
+    pre.push(destination.rail.tag());
+    pre.extend_from_slice(&destination.rail.custom_id().to_be_bytes());
+    pre.extend_from_slice(&(destination.value.len() as u32).to_be_bytes());
     pre.extend_from_slice(destination.value.as_bytes());
     pre.push(match direction {
         IntentDirection::Inbound => 1,
@@ -368,10 +396,33 @@ mod tests {
         .unwrap()
     }
 
-    fn quote(mode: SettlementMode, bond: u128) -> SolverQuote {
+    fn request(
+        source: AssetId,
+        target: AssetId,
+        dest: RailAddress,
+        mode: SettlementMode,
+        trustless_only: bool,
+    ) -> crate::rfq::QuoteRequest {
+        let mut req = crate::rfq::QuoteRequest {
+            request_id: [0u8; 32],
+            source_asset: source,
+            target_asset: target,
+            output_amount: 100,
+            destination: dest,
+            max_fee_bps: 50,
+            max_quote_ttl_secs: 120,
+            allowed_modes: vec![mode],
+            created_at: 10,
+            trustless_only,
+        };
+        req.request_id = req.compute_request_id();
+        req
+    }
+
+    fn quote(req: &crate::rfq::QuoteRequest, mode: SettlementMode, bond: u128) -> SolverQuote {
         let mut q = SolverQuote {
             quote_id: [0u8; 32],
-            request_id: [8u8; 32],
+            request_id: req.request_id,
             solver_id: "solver-a".to_string(),
             input_amount: 200,
             output_amount: 100,
@@ -386,26 +437,39 @@ mod tests {
         q
     }
 
-    #[test]
-    fn happy_path_and_illegal_skip() {
-        let q = quote(SettlementMode::DirectAtomic, 0);
-        let mut intent = SettlementIntent::open(SettlementOpen {
+    fn btc_dest() -> RailAddress {
+        RailAddress::parse(
+            Rail::BitcoinL1,
+            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+            true,
+        )
+        .unwrap()
+    }
+
+    fn open_xmr_btc(mode: SettlementMode, bond: u128, preimage: &[u8], timeout: u64) -> SettlementIntent {
+        let source = AssetId::new(Rail::Monero, "XMR", true).unwrap();
+        let target = AssetId::new(Rail::BitcoinL1, "BTC", true).unwrap();
+        let dest = btc_dest();
+        let req = request(source.clone(), target.clone(), dest.clone(), mode, true);
+        let q = quote(&req, mode, bond);
+        SettlementIntent::open(SettlementOpen {
             direction: IntentDirection::Outbound,
             quote: q,
-            source_asset: AssetId::new(Rail::Monero, "XMR", true).unwrap(),
-            target_asset: AssetId::new(Rail::BitcoinL1, "BTC", true).unwrap(),
-            destination: RailAddress::parse(
-                Rail::BitcoinL1,
-                "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
-                true,
-            )
-            .unwrap(),
-            preimage: b"preimage-1".to_vec(),
-            delivery_timeout_secs: 30,
+            request: req,
+            source_asset: source,
+            target_asset: target,
+            destination: dest,
+            preimage: preimage.to_vec(),
+            delivery_timeout_secs: timeout,
             trustless_only: true,
             now_unix: 20,
         })
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn happy_path_and_illegal_skip() {
+        let mut intent = open_xmr_btc(SettlementMode::DirectAtomic, 0, b"preimage-1", 30);
         assert!(intent.finalize().is_err());
         intent.lock_input(20).unwrap();
         assert!(intent.deliver_output(b"wrong", 21).is_err());
@@ -417,13 +481,24 @@ mod tests {
     #[test]
     fn bonded_default_slash_once() {
         let need = required_bond(100).unwrap();
-        let q = quote(SettlementMode::BondedSolverRfq, need);
+        let source = AssetId::new(Rail::Aleo, "USDCx", false).unwrap();
+        let target = AssetId::new(Rail::Monero, "XMR", true).unwrap();
+        let dest = dest_xmr();
+        let req = request(
+            source.clone(),
+            target.clone(),
+            dest.clone(),
+            SettlementMode::BondedSolverRfq,
+            false,
+        );
+        let q = quote(&req, SettlementMode::BondedSolverRfq, need);
         let mut intent = SettlementIntent::open(SettlementOpen {
             direction: IntentDirection::Inbound,
             quote: q,
-            source_asset: AssetId::new(Rail::Aleo, "USDCx", false).unwrap(),
-            target_asset: AssetId::new(Rail::Monero, "XMR", true).unwrap(),
-            destination: dest_xmr(),
+            request: req,
+            source_asset: source,
+            target_asset: target,
+            destination: dest,
             preimage: b"preimage-2".to_vec(),
             delivery_timeout_secs: 10,
             trustless_only: false,
@@ -433,6 +508,7 @@ mod tests {
         intent.lock_input(20).unwrap();
         assert!(intent.mark_default(25).is_err());
         intent.mark_default(30).unwrap();
+        assert!(intent.refund().is_err());
         assert_eq!(intent.slash_solver().unwrap(), need);
         assert!(intent.slash_solver().is_err());
         intent.refund().unwrap();
@@ -441,24 +517,7 @@ mod tests {
 
     #[test]
     fn atomic_timeout_refunds_locked_input() {
-        let q = quote(SettlementMode::DirectAtomic, 0);
-        let mut intent = SettlementIntent::open(SettlementOpen {
-            direction: IntentDirection::Outbound,
-            quote: q,
-            source_asset: AssetId::new(Rail::Monero, "XMR", true).unwrap(),
-            target_asset: AssetId::new(Rail::BitcoinL1, "BTC", true).unwrap(),
-            destination: RailAddress::parse(
-                Rail::BitcoinL1,
-                "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
-                true,
-            )
-            .unwrap(),
-            preimage: b"preimage-atomic".to_vec(),
-            delivery_timeout_secs: 10,
-            trustless_only: true,
-            now_unix: 20,
-        })
-        .unwrap();
+        let mut intent = open_xmr_btc(SettlementMode::DirectAtomic, 0, b"preimage-atomic", 10);
         assert!(intent.lock_input(9).is_err());
         intent.lock_input(20).unwrap();
         intent.mark_default(30).unwrap();
@@ -469,18 +528,23 @@ mod tests {
 
     #[test]
     fn open_rejects_expired_tampered_terms_and_rail_mismatch() {
-        let q = quote(SettlementMode::DirectAtomic, 0);
-        let dest = RailAddress::parse(
-            Rail::BitcoinL1,
-            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+        let source = AssetId::new(Rail::Monero, "XMR", true).unwrap();
+        let target = AssetId::new(Rail::BitcoinL1, "BTC", true).unwrap();
+        let dest = btc_dest();
+        let req = request(
+            source.clone(),
+            target.clone(),
+            dest.clone(),
+            SettlementMode::DirectAtomic,
             true,
-        )
-        .unwrap();
+        );
+        let q = quote(&req, SettlementMode::DirectAtomic, 0);
         let base = SettlementOpen {
             direction: IntentDirection::Outbound,
             quote: q.clone(),
-            source_asset: AssetId::new(Rail::Monero, "XMR", true).unwrap(),
-            target_asset: AssetId::new(Rail::BitcoinL1, "BTC", true).unwrap(),
+            request: req,
+            source_asset: source,
+            target_asset: target,
             destination: dest.clone(),
             preimage: b"preimage-open".to_vec(),
             delivery_timeout_secs: 10,

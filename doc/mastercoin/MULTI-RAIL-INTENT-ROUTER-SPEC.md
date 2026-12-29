@@ -178,7 +178,10 @@ Rules:
 - `OutputDelivered` requires a hash-lock / delivery proof: `SHA-256(preimage) == expected_proof_hash`, and for bonded RFQ a delivery receipt binding `intent_id`, `output_amount`, and destination.
 - `Expired` is reachable only from `Quoted` (quote died before input lock). After `InputLocked`, a timeout is `Defaulted`, not `Expired`.
 - After `Defaulted`, atomic modes refund the locked input. Bonded RFQ slashes once, then refunds the locked input.
-- `SettlementIntent::open` checks quote expiry against `now_unix`, recomputes `quote_id` over the canonical terms, and requires `destination.rail == target_asset.rail`.
+- `quote_id` commits to `created_at` as well as the other canonical quote terms. `QuoteBook::insert`, `validate_against`, and `select_best_quote` reject a non-canonical `quote_id` or `request_id`.
+- `request_id` commits to source/target symbols, rail tags, custom rail ids, length-prefixed destination, policy bounds (`max_fee_bps`, `max_quote_ttl_secs`, `allowed_modes`), and `trustless_only`. Distinct `Custom` rail ids cannot collide.
+- `SettlementIntent::open` requires the originating `QuoteRequest`, re-validates the quote against that request (assets, destination, fee cap, TTL, allowed modes, expiry), and requires `destination.rail == target_asset.rail`.
+- After `Defaulted`, atomic modes may refund directly. Bonded RFQ must slash once before refund; `Defaulted -> Refunded` is rejected for `BondedSolverRfq`.
 - `lock_input` rejects `now < created_at` and `now >= expires_at`.
 - A `quote_id` and solver `nonce` may be filled only once, even if the destination string changes.
 - Intent ids and quote ids are single-use (no double-fill).

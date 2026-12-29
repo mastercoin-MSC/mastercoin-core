@@ -463,8 +463,8 @@ const KECCAK_RC: [u64; 24] = [
     0x8000_0000_0000_008b,
     0x8000_0000_0000_8089,
     0x8000_0000_0000_8003,
-    0x0000_0000_0000_8002,
-    0x0000_0000_0000_0080,
+    0x8000_0000_0000_8002,
+    0x8000_0000_0000_0080,
     0x0000_0000_0000_800a,
     0x8000_0000_8000_000a,
     0x8000_0000_8000_8081,
@@ -636,6 +636,18 @@ mod tests {
         assert_eq!(
             hex_encode(&blake3(b"")),
             "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+        );
+    }
+
+    #[test]
+    fn keccak256_matches_standard_vectors() {
+        assert_eq!(
+            hex_encode(&keccak256(b"")),
+            "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+        );
+        assert_eq!(
+            hex_encode(&keccak256(b"abc")),
+            "4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45"
         );
     }
 

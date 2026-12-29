@@ -67,6 +67,21 @@ impl ReceivePolicy {
             ),
         }
     }
+
+    /// Canonical JSON including custom rail ids so `Custom(1)` and `Custom(2)` cannot collide.
+    pub fn to_canonical_json_with_rail_id(&self) -> String {
+        match self {
+            Self::AutoConvert {
+                target_rail: Rail::Custom(id),
+                target_asset,
+            } => format!(
+                "{{\"mode\":\"auto-convert\",\"target_asset\":\"{}\",\"target_rail\":\"custom\",\"target_rail_id\":{}}}",
+                json_escape(&target_asset.symbol),
+                id
+            ),
+            other => other.to_canonical_json(),
+        }
+    }
 }
 
 fn json_escape(s: &str) -> String {
