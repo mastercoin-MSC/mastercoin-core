@@ -356,7 +356,7 @@ fn spawn_mock_btc_and_xmr(
                 .iter()
                 .map(|(txid, addr, amt)| {
                     format!(
-                        r#"{{"txid":"{txid}","amount":{amt},"confirmations":{},"address":"{addr}"}}"#,
+                        r#"{{"txid":"{txid}","amount":{amt},"confirmations":{},"address":"{addr}","unlock_time":0,"locked":false,"double_spend_seen":false}}"#,
                         st.xmr_confs
                     )
                 })

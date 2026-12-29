@@ -95,6 +95,7 @@ fn spawn_mock_monero_rpc(
     Arc<AtomicBool>,
     Arc<Mutex<Vec<String>>>,
     thread::JoinHandle<()>,
+    Arc<Mutex<String>>,
 ) {
     spawn_mock_monero_rpc_with_confs(expected_piconero, 12)
 }
@@ -107,6 +108,7 @@ fn spawn_mock_monero_rpc_with_confs(
     Arc<AtomicBool>,
     Arc<Mutex<Vec<String>>>,
     thread::JoinHandle<()>,
+    Arc<Mutex<String>>,
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
@@ -116,6 +118,8 @@ fn spawn_mock_monero_rpc_with_confs(
     let calls = Arc::new(Mutex::new(Vec::new()));
     let calls_bg = calls.clone();
 
+    let funded_addr = Arc::new(Mutex::new(String::new()));
+    let funded_addr_bg = funded_addr.clone();
     let handle = thread::spawn(move || {
         while !stop_bg.load(Ordering::Relaxed) {
             match listener.accept() {
@@ -132,6 +136,12 @@ fn spawn_mock_monero_rpc_with_confs(
                     } else if req.contains(r#""method":"refresh""#) {
                         r#"{"jsonrpc":"2.0","id":"0","result":{"blocks_fetched":10}}"#.to_string()
                     } else if req.contains(r#""method":"transfer""#) {
+                        if let Some(pos) = req.find(r#""address":""#) {
+                            let rest = &req[pos + 11..];
+                            if let Some(end) = rest.find('"') {
+                                *funded_addr_bg.lock().unwrap() = rest[..end].to_string();
+                            }
+                        }
                         format!(
                             r#"{{"jsonrpc":"2.0","id":"0","result":{{"tx_hash":"{}"}}}}"#,
                             "d".repeat(64)
@@ -142,8 +152,9 @@ fn spawn_mock_monero_rpc_with_confs(
                             "e".repeat(64)
                         )
                     } else if req.contains(r#""method":"get_transfers""#) {
+                        let addr = funded_addr_bg.lock().unwrap().clone();
                         format!(
-                            r#"{{"jsonrpc":"2.0","id":"0","result":{{"in":[{{"txid":"{}","amount":{},"confirmations":{}}}]}}}}"#,
+                            r#"{{"jsonrpc":"2.0","id":"0","result":{{"in":[{{"txid":"{}","amount":{},"confirmations":{},"address":"{addr}","unlock_time":0,"locked":false,"double_spend_seen":false}}]}}}}"#,
                             "c".repeat(64),
                             expected_piconero,
                             confs
@@ -165,7 +176,7 @@ fn spawn_mock_monero_rpc_with_confs(
             }
         }
     });
-    (addr, stop, calls, handle)
+    (addr, stop, calls, handle, funded_addr)
 }
 
 #[test]
@@ -192,7 +203,8 @@ fn test_use_case_1_shielded_bitcoin_sbtc_to_monero_xmr_full_daemon_and_subaddres
 
     // Mock Monero Stagenet RPC so Taker funds XMR, Maker verifies >=10 confs BEFORE locking sBTC,
     // and Maker automatically sweeps the 2-of-2 XMR lock once Taker claims sBTC!
-    let (xmr_rpc_addr, stop_xmr, xmr_calls, xmr_handle) = spawn_mock_monero_rpc(750_000_000_000);
+    let (xmr_rpc_addr, stop_xmr, xmr_calls, xmr_handle, _xmr_lock_addr) =
+        spawn_mock_monero_rpc(750_000_000_000);
 
     let internal_sk = Scalar::from_be_bytes_mod_n(&sha256(b"maker-int-sk"));
     let refund_sk = Scalar::from_be_bytes_mod_n(&sha256(b"maker-ref-sk"));
@@ -318,7 +330,7 @@ fn test_use_case_2_shielded_msc_usdt_and_smart_property_to_xmr_swap_session_e2e(
     seed_pegin(&pool, &d1, BTC_ASSET_ID, 80_000, b"sbtc-decoy");
     seed_pegin(&pool, &d2, 1, 10_000, b"smsc-decoy");
 
-    let (xmr_rpc_addr, stop_xmr, _xmr_calls, xmr_handle) =
+    let (xmr_rpc_addr, stop_xmr, _xmr_calls, xmr_handle, xmr_lock_addr) =
         spawn_mock_monero_rpc(300_000_000_000);
     let taker_arc = Arc::new(Mutex::new(taker));
 
@@ -349,6 +361,11 @@ fn test_use_case_2_shielded_msc_usdt_and_smart_property_to_xmr_swap_session_e2e(
                 .unwrap();
         let lock_spend_pk = monero_public_from_secret_le(&combined_expected_le);
         let lock_view_pk = [0x44u8; 32];
+        *xmr_lock_addr.lock().unwrap() = encode_monero_standard_address(
+            MoneroNetwork::Stagenet,
+            &lock_spend_pk,
+            &lock_view_pk,
+        );
         let dest_addr =
             encode_monero_standard_address(MoneroNetwork::Stagenet, &[0x55u8; 32], &lock_view_pk);
 
@@ -1045,7 +1062,7 @@ fn test_use_case_8_adversarial_qa_regressions_e2e() {
     seed_pegin(&pool, &d3, 1, 10_000, b"d3");
 
     // Mock XMR RPC with only 2 confirmations (below xmr_min_confs = 10)
-    let (underconf_xmr_addr, stop_under, _under_calls, under_handle) =
+    let (underconf_xmr_addr, stop_under, _under_calls, under_handle, under_lock) =
         spawn_mock_monero_rpc_with_confs(500_000_000_000, 2);
 
     let internal_sk = Scalar::from_be_bytes_mod_n(&sha256(b"qa-int-sk"));
@@ -1114,6 +1131,7 @@ fn test_use_case_8_adversarial_qa_regressions_e2e() {
     );
     assert_ne!(prop.xmr_lock_address, unsafe_1of1_xmr_addr);
     assert_eq!(prop.xmr_lock_address, expected_2of2_xmr_addr);
+    *under_lock.lock().unwrap() = prop.xmr_lock_address.clone();
 
     // [BLOCKING-2] Zero shielded notes locked on `propose_shielded`!
     assert!(pool.state.lock().unwrap().swaps.is_empty());
@@ -1455,7 +1473,7 @@ fn test_use_case_8_adversarial_qa_regressions_e2e() {
     // 5b. [RE-AUDIT-BLOCKING-1 & 2b] Concurrent `POST /swap/lock_shielded` Multi-Lock Race
     //     Prevention + Cross-Proposal `xmr_lock_txid` Reuse Rejection
     // -------------------------------------------------------------------------
-    let (conf_xmr_addr, stop_conf_xmr, _conf_calls, conf_xmr_handle) =
+    let (conf_xmr_addr, stop_conf_xmr, _conf_calls, conf_xmr_handle, conf_lock_addr) =
         spawn_mock_monero_rpc_with_confs(500_000_000_000, 12);
     // Seed Maker with 3 distinct sBTC notes so an unguarded race could lock multiple notes!
     let race_maker_w = ShieldedWallet::from_seed(&sha256(b"race-maker"), pool.bind_addr.clone());
@@ -1502,6 +1520,7 @@ fn test_use_case_8_adversarial_qa_regressions_e2e() {
     let prop_r2 = race_client
         .propose_shielded_swap(&ts_r2, &te_r2, &dleq_r2, &taker_addr_str)
         .unwrap();
+    *conf_lock_addr.lock().unwrap() = prop_r1.xmr_lock_address.clone();
 
     let swaps_before_race = pool.state.lock().unwrap().swaps.len();
     let mut race_threads = Vec::new();
@@ -1530,6 +1549,7 @@ fn test_use_case_8_adversarial_qa_regressions_e2e() {
     );
 
     // Cross-proposal reuse of the exact same Monero txid ("c".repeat(64)) MUST fail with 409 Conflict!
+    *conf_lock_addr.lock().unwrap() = prop_r2.xmr_lock_address.clone();
     let cross_reuse_err = race_client
         .lock_shielded_swap(&prop_r2.proposal_id, Some(0))
         .unwrap_err();
