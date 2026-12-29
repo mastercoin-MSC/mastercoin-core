@@ -12,6 +12,7 @@ members = [
     "crates/mastercoin-desktop",
     "crates/mastercoin-mcp",
     "crates/mastercoin-indexer",
+    "crates/mastercoin-channel-escrow",
     "crates/mastercoin-mobile-ffi",
     "crates/mastercoin-pqsb",
     "crates/mastercoin-ledger-core",
@@ -25,6 +26,7 @@ members = [
     "crates/mastercoin-batcher",
     "crates/mastercoin-bitvm",
     "crates/mastercoin-bitvm-watcher",
+    "crates/mastercoin-rail-router",
 ]
 exclude = [
     "crates/mastercoin-shielded/fuzz",

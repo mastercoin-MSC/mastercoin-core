@@ -116,7 +116,7 @@ fn prepare(
     let vault_script =
         mastercoin_bitvm::script::vault_script(
             &keys.operator.compressed_pubkey(),
-            &keys.setup.compressed_pubkey(),
+            keys.setup.pubkeys(),
             &keys.recovery.compressed_pubkey(),
             T_RECOVER,
             &claim_pk,
