@@ -1252,3 +1252,25 @@ fn test_rogue_key_and_mempool_rbf_theft_refused_plus_preflight_gate() {
     // Keep unused import warning away while exercising evm_depositor_mark_ready signature
     let _ = evm_depositor_mark_ready;
 }
+
+#[test]
+fn swap_h1_musig2_generate_nonce_mixes_os_csprng_on_repeated_seed() {
+    let sk = Scalar::from_be_bytes_mod_n(&sha256(b"swap-h1-sk"));
+    let output_xonly = sha256(b"swap-h1-xonly");
+    let msg = sha256(b"swap-h1-msg");
+    let t_pt = mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"swap-h1-t")));
+    let fixed_seed = sha256(b"reused-deterministic-nonce-seed");
+
+    let n1 = musig2_generate_nonce(sk, &output_xonly, &msg, t_pt, &fixed_seed).expect("nonce 1");
+    let n2 = musig2_generate_nonce(sk, &output_xonly, &msg, t_pt, &fixed_seed).expect("nonce 2");
+
+    assert_ne!(
+        n1.public.r1, n2.public.r1,
+        "reusing nonce_seed MUST NOT produce identical R1"
+    );
+    assert_ne!(
+        n1.public.r2, n2.public.r2,
+        "reusing nonce_seed MUST NOT produce identical R2"
+    );
+}
+
