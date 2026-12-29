@@ -156,17 +156,38 @@ pub struct Wallet {
     /// (`NOTE_TREE_CAPACITY`): only zero-change `Unshield` drains are valid
     /// and new commitments are not inserted into `leaves`.
     pub terminal_drain_mode: bool,
-    /// Nullifiers from every transfer this wallet has accepted locally
-    /// (scanned, prepared, WAL-synced, or reconciled). Scanning refuses any
-    /// later transfer that reuses one, so a double-spend replay against a
-    /// historical root cannot credit a second note. This is a local view
-    /// only: a standalone scanned transfer cannot prove a nullifier is
-    /// globally unspent, which is why scanned notes stay unconfirmed until
-    /// canonical WAL sync.
-    pub seen_nullifiers: Vec<[u8; 32]>,
-    /// `(from, nonce)` pairs from every `Shield` authorization accepted
-    /// locally, used to refuse replayed shield nonces while scanning.
-    pub seen_shield_auths: Vec<([u8; 33], u64)>,
+    /// Nullifiers spent in canonical chain state (WAL sync, chain
+    /// reconciliation, or seed recovery over accepted wires). Canonical
+    /// sync **replaces** this set, so reorged-out spends stop blocking
+    /// legitimate replacement transfers. Not persisted in the wallet
+    /// file: it is rebuilt from the canonical WAL, and standalone scans
+    /// only ever reach the quarantine (`pending_*`) without it.
+    pub canonical_nullifiers: std::collections::BTreeSet<[u8; 32]>,
+    /// Nullifiers from speculative local acceptances only (standalone
+    /// scans and locally prepared, not yet canonical transfers).
+    /// Cleared whenever canonical sync replaces chain state, for the
+    /// same reorg reason as above.
+    pub speculative_nullifiers: std::collections::BTreeSet<[u8; 32]>,
+    /// Canonical per-account next shield nonce from WAL `next_nonces`.
+    /// Scanning refuses any `Shield` with `nonce < next[from]`, even if
+    /// this wallet never scanned the shield that consumed the nonce.
+    pub canonical_next_shield_nonces: std::collections::BTreeMap<[u8; 33], u64>,
+    /// `(from, nonce)` pairs from speculative local acceptances only.
+    pub speculative_shield_auths: std::collections::BTreeSet<([u8; 33], u64)>,
+    /// Commitments from standalone scanned transfers that have not been
+    /// observed in canonical chain state yet, in scan order. Quarantined
+    /// outside `leaves` so an unauthenticated (e.g. unfunded or
+    /// consensus-rejected) transfer can never change the canonical tree
+    /// root that `prepare_*` proves against. The virtual scan tree is
+    /// `leaves ++ pending_leaves`.
+    pub pending_leaves: Vec<[u8; 32]>,
+    /// Notes discovered by standalone scanning, quarantined outside the
+    /// spendable `notes`: excluded from `unspent_balance`, selection and
+    /// every `prepare_*` path until canonical sync promotes them.
+    /// `leaf` indexes the virtual tree `leaves ++ pending_leaves`.
+    pub pending_notes: Vec<Note>,
+    /// Incremental prefix-root cache for scanning (rebuilt lazily).
+    pub(crate) scan_root_cache: Option<hardening::ScanRootCache>,
 }
 
 impl std::fmt::Debug for Wallet {
@@ -196,6 +217,9 @@ impl Drop for Wallet {
 impl Wallet {
     #[cfg(test)]
     pub(crate) fn from_seed_for_test(network: LedgerNetwork, seed: [u8; 32]) -> Wallet {
+        Wallet::blank(network, seed)
+    }
+    fn blank(network: LedgerNetwork, seed: [u8; 32]) -> Wallet {
         Wallet {
             network,
             seed,
@@ -203,57 +227,66 @@ impl Wallet {
             leaves: Vec::new(),
             notes: Vec::new(),
             terminal_drain_mode: false,
-            seen_nullifiers: Vec::new(),
-            seen_shield_auths: Vec::new(),
+            canonical_nullifiers: Default::default(),
+            speculative_nullifiers: Default::default(),
+            canonical_next_shield_nonces: Default::default(),
+            speculative_shield_auths: Default::default(),
+            pending_leaves: Vec::new(),
+            pending_notes: Vec::new(),
+            scan_root_cache: None,
         }
     }
     pub fn generate(network: LedgerNetwork) -> Wallet {
         let mut seed = [0u8; 32]; fill_os_random(&mut seed);
-        let w = Wallet {
-            network,
-            seed,
-            shield_nonce: 0,
-            leaves: Vec::new(),
-            notes: Vec::new(),
-            terminal_drain_mode: false,
-            seen_nullifiers: Vec::new(),
-            seen_shield_auths: Vec::new(),
-        };
+        let w = Wallet::blank(network, seed);
         zeroize_bytes(&mut seed);
         w
     }
     /// Construct a fresh wallet from an existing 32-byte master seed (used by
     /// seed-only chain recovery in [`exit_recovery::recover_wallet_from_seed_and_wires`]).
     pub fn from_seed(network: LedgerNetwork, mut seed: [u8; 32]) -> Wallet {
-        let w = Wallet {
-            network,
-            seed,
-            shield_nonce: 0,
-            leaves: Vec::new(),
-            notes: Vec::new(),
-            terminal_drain_mode: false,
-            seen_nullifiers: Vec::new(),
-            seen_shield_auths: Vec::new(),
-        };
+        let w = Wallet::blank(network, seed);
         zeroize_bytes(&mut seed);
         w
     }
     /// Record a transfer's nullifiers (and shield authorization, if any)
-    /// as locally seen, without duplicates. Used by every local acceptance
-    /// path so scanning can refuse nullifier/shield-nonce replays.
+    /// as *speculatively* seen. Used by standalone scanning and locally
+    /// prepared transfers; canonical sync replaces this state wholesale
+    /// so a reorged or never-confirmed transfer cannot blackhole a
+    /// legitimate replacement spend.
     pub(crate) fn record_seen_transfer(&mut self, pt: &PrivateTransfer) {
         for nf in &pt.statement.nullifiers {
-            if !self.seen_nullifiers.contains(nf) { self.seen_nullifiers.push(*nf); }
+            self.speculative_nullifiers.insert(*nf);
         }
         if let Some(auth) = &pt.shield_auth {
-            let entry = (auth.from, auth.nonce);
-            if !self.seen_shield_auths.contains(&entry) { self.seen_shield_auths.push(entry); }
+            self.speculative_shield_auths.insert((auth.from, auth.nonce));
+        }
+    }
+    pub(crate) fn nullifier_seen(&self, nf: &[u8; 32]) -> bool {
+        self.canonical_nullifiers.contains(nf) || self.speculative_nullifiers.contains(nf)
+    }
+    /// Length of the virtual scan tree `leaves ++ pending_leaves`.
+    pub(crate) fn virtual_leaf_len(&self) -> usize {
+        self.leaves.len() + self.pending_leaves.len()
+    }
+    pub(crate) fn virtual_leaf_at(&self, i: usize) -> Option<&[u8; 32]> {
+        if i < self.leaves.len() { self.leaves.get(i) } else { self.pending_leaves.get(i - self.leaves.len()) }
+    }
+    /// Position of `cm` in the virtual tree, and whether it sits in the
+    /// canonical `leaves` (vs the speculative `pending_leaves`).
+    pub(crate) fn virtual_position(&self, cm: &[u8; 32]) -> Option<(usize, bool)> {
+        if let Some(p) = self.leaves.iter().position(|l| l == cm) {
+            Some((p, true))
+        } else {
+            self.pending_leaves.iter().position(|l| l == cm).map(|p| (self.leaves.len() + p, false))
         }
     }
     pub fn is_terminal_drain_mode(&self) -> bool {
         self.terminal_drain_mode || (self.leaves.len() as u64) > NOTE_TREE_CAPACITY - 2
     }
     pub fn seed_bytes(&self) -> &[u8; 32] { &self.seed }
+    /// Spendable balance over canonical/locally prepared `notes` only.
+    /// Quarantined `pending_notes` from standalone scans never count.
     pub fn unspent_balance(&self, asset: u32) -> u64 {
         self.notes.iter().filter(|n| !n.spent && n.asset == asset).fold(0u64, |acc, n| acc.saturating_add(n.amount))
     }
@@ -298,27 +331,60 @@ impl Wallet {
         t
     }
     pub(crate) fn serialize_plaintext(&self) -> String {
-        let mut s = String::new();
-        s.push_str("version=1\n");
-        s.push_str(&format!("network={}\nseed={}\nshield_nonce={}\n", self.network.tag_byte(), hex::encode(&self.seed), self.shield_nonce));
-        for l in &self.leaves { s.push_str(&format!("leaf={}\n", hex::encode(l))); }
-        for n in &self.notes {
+        fn note_line(s: &mut String, key: &str, n: &Note) {
             let mut sb = n.salt.to_bytes();
-            s.push_str(&format!("note={},{},{},{},{},{}\n", n.asset, n.amount, hex::encode(&sb), n.leaf, n.spent as u8, n.confirmed as u8));
+            s.push_str(&format!("{key}={},{},{},{},{},{}\n", n.asset, n.amount, hex::encode(&sb), n.leaf, n.spent as u8, n.confirmed as u8));
             zeroize_bytes(&mut sb);
         }
-        for nf in &self.seen_nullifiers { s.push_str(&format!("seen_nullifier={}\n", hex::encode(nf))); }
-        for (from, nonce) in &self.seen_shield_auths { s.push_str(&format!("seen_shield={},{}\n", hex::encode(from), nonce)); }
+        let mut s = String::new();
+        // v2 splits canonical replay state (rebuilt from the WAL, never
+        // persisted per-nullifier) from speculative state (persisted), and
+        // adds the pending quarantine. v1 files stay loadable below.
+        s.push_str("version=2\n");
+        s.push_str(&format!("network={}\nseed={}\nshield_nonce={}\n", self.network.tag_byte(), hex::encode(&self.seed), self.shield_nonce));
+        for l in &self.leaves { s.push_str(&format!("leaf={}\n", hex::encode(l))); }
+        for n in &self.notes { note_line(&mut s, "note", n); }
+        for l in &self.pending_leaves { s.push_str(&format!("pending_leaf={}\n", hex::encode(l))); }
+        for n in &self.pending_notes { note_line(&mut s, "pending_note", n); }
+        for nf in &self.speculative_nullifiers { s.push_str(&format!("spec_nullifier={}\n", hex::encode(nf))); }
+        for (from, nonce) in &self.speculative_shield_auths { s.push_str(&format!("spec_shield={},{}\n", hex::encode(from), nonce)); }
+        for (from, next) in &self.canonical_next_shield_nonces { s.push_str(&format!("next_shield_nonce={},{}\n", hex::encode(from), next)); }
         s
     }
     pub(crate) fn parse_plaintext(text: &str) -> SResult<Wallet> {
+        fn parse_note(v: &str) -> SResult<Note> {
+            let p: Vec<&str> = v.split(',').collect();
+            if p.len() != 5 && p.len() != 6 { return Err("bad note".into()); }
+            let mut sb = hex::decode(p[2]).map_err(|_| "bad salt")?;
+            let arr = <[u8; 32]>::try_from(&sb[..]).map_err(|_| "bad salt");
+            zeroize_bytes(&mut sb);
+            let mut salt_arr = arr?;
+            let salt = StarkDigest::from_bytes(&salt_arr).map_err(|_| "non-canonical salt");
+            zeroize_bytes(&mut salt_arr);
+            Ok(Note { asset: p[0].parse().map_err(|_| "bad note")?,
+                amount: p[1].parse().map_err(|_| "bad note")?,
+                salt: salt?,
+                leaf: p[3].parse().map_err(|_| "bad note")?, spent: p[4] == "1",
+                // Legacy 5-field notes predate the confirmed bit; treat them as
+                // previously observed so a vanished confirmed note still fails closed.
+                confirmed: p.get(5).map(|v| *v == "1").unwrap_or(true) })
+        }
+        fn parse_acct_nonce(v: &str, what: &str) -> SResult<([u8; 33], u64)> {
+            let (acct, n) = v.split_once(',').ok_or_else(|| format!("bad {what}"))?;
+            let b = hex::decode(acct).map_err(|_| format!("bad {what}"))?;
+            Ok((<[u8; 33]>::try_from(&b[..]).map_err(|_| format!("bad {what}"))?,
+                n.parse().map_err(|_| format!("bad {what}"))?))
+        }
         let (mut network, mut seed, mut nonce) = (None, None, 0u64);
         let (mut leaves, mut notes) = (Vec::new(), Vec::new());
-        let (mut seen_nullifiers, mut seen_shield_auths) = (Vec::new(), Vec::new());
+        let (mut pending_leaves, mut pending_notes) = (Vec::new(), Vec::new());
+        let mut speculative_nullifiers = std::collections::BTreeSet::new();
+        let mut speculative_shield_auths = std::collections::BTreeSet::new();
+        let mut canonical_next_shield_nonces = std::collections::BTreeMap::new();
         for line in text.lines() {
             let (k, v) = line.split_once('=').ok_or("corrupt wallet line")?;
             match k {
-                "version" => if v != "1" { return Err("unsupported wallet version".into()); },
+                "version" => if v != "1" && v != "2" { return Err("unsupported wallet version".into()); },
                 "network" => network = LedgerNetwork::from_tag_byte(v.parse().map_err(|_| "bad network")?),
                 "seed" => {
                     let mut b = hex::decode(v).map_err(|_| "bad seed")?;
@@ -328,29 +394,15 @@ impl Wallet {
                 }
                 "shield_nonce" => nonce = v.parse().map_err(|_| "bad nonce")?,
                 "leaf" => { let b = hex::decode(v).map_err(|_| "bad leaf")?; leaves.push(<[u8; 32]>::try_from(&b[..]).map_err(|_| "bad leaf")?); }
-                "note" => {
-                    let p: Vec<&str> = v.split(',').collect();
-                    if p.len() != 5 && p.len() != 6 { return Err("bad note".into()); }
-                    let mut sb = hex::decode(p[2]).map_err(|_| "bad salt")?;
-                    let arr = <[u8; 32]>::try_from(&sb[..]).map_err(|_| "bad salt");
-                    zeroize_bytes(&mut sb);
-                    let mut salt_arr = arr?;
-                    let salt = StarkDigest::from_bytes(&salt_arr).map_err(|_| "non-canonical salt");
-                    zeroize_bytes(&mut salt_arr);
-                    notes.push(Note { asset: p[0].parse().map_err(|_| "bad note")?,
-                        amount: p[1].parse().map_err(|_| "bad note")?,
-                        salt: salt?,
-                        leaf: p[3].parse().map_err(|_| "bad note")?, spent: p[4] == "1",
-                        // Legacy 5-field notes predate the confirmed bit; treat them as
-                        // previously observed so a vanished confirmed note still fails closed.
-                        confirmed: p.get(5).map(|v| *v == "1").unwrap_or(true) });
-                }
-                "seen_nullifier" => { let b = hex::decode(v).map_err(|_| "bad seen nullifier")?; seen_nullifiers.push(<[u8; 32]>::try_from(&b[..]).map_err(|_| "bad seen nullifier")?); }
-                "seen_shield" => {
-                    let (acct, n) = v.split_once(',').ok_or("bad seen shield")?;
-                    let b = hex::decode(acct).map_err(|_| "bad seen shield")?;
-                    seen_shield_auths.push((<[u8; 33]>::try_from(&b[..]).map_err(|_| "bad seen shield")?, n.parse().map_err(|_| "bad seen shield")?));
-                }
+                "pending_leaf" => { let b = hex::decode(v).map_err(|_| "bad pending leaf")?; pending_leaves.push(<[u8; 32]>::try_from(&b[..]).map_err(|_| "bad pending leaf")?); }
+                "note" => notes.push(parse_note(v)?),
+                "pending_note" => pending_notes.push(parse_note(v)?),
+                // v1 mixed canonical and speculative entries in one list;
+                // load them as speculative (still replay-blocking, and
+                // replaced by the next canonical sync).
+                "seen_nullifier" | "spec_nullifier" => { let b = hex::decode(v).map_err(|_| "bad seen nullifier")?; speculative_nullifiers.insert(<[u8; 32]>::try_from(&b[..]).map_err(|_| "bad seen nullifier")?); }
+                "seen_shield" | "spec_shield" => { speculative_shield_auths.insert(parse_acct_nonce(v, "seen shield")?); }
+                "next_shield_nonce" => { let (acct, next) = parse_acct_nonce(v, "next shield nonce")?; canonical_next_shield_nonces.insert(acct, next); }
                 _ => return Err(format!("unknown wallet key {k}")),
             }
         }
@@ -363,8 +415,13 @@ impl Wallet {
             leaves,
             notes,
             terminal_drain_mode,
-            seen_nullifiers,
-            seen_shield_auths,
+            canonical_nullifiers: Default::default(),
+            speculative_nullifiers,
+            canonical_next_shield_nonces,
+            speculative_shield_auths,
+            pending_leaves,
+            pending_notes,
+            scan_root_cache: None,
         };
         zeroize_bytes(&mut seed_val);
         Ok(w)

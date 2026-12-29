@@ -316,6 +316,10 @@ pub fn sync_wallet_from_wal(wallet: &mut Wallet, wal_bytes: &[u8]) -> SResult<Wa
     let sync = extract_private_pool_sync_from_wal(wal_bytes)
         .map_err(|e| format!("invalid private-pool WAL: {e:?}"))?;
 
+    // Quarantined scanned notes are promoted only after the validation
+    // loop below succeeds, so a WAL divergence error leaves the wallet
+    // (including the quarantine) untouched.
+
     let (_, my_pk) = wallet.stark_keypair();
     let mut relocated_leaves: Vec<(usize, usize)> = Vec::new();
     let mut newly_confirmed: Vec<usize> = Vec::new();
@@ -365,12 +369,36 @@ pub fn sync_wallet_from_wal(wallet: &mut Wallet, wal_bytes: &[u8]) -> SResult<Wa
         wallet.notes[idx].confirmed = true;
     }
 
-    wallet.leaves = sync.leaves;
-    for nf in &sync.spent_nullifiers {
-        if !wallet.seen_nullifiers.contains(nf) {
-            wallet.seen_nullifiers.push(*nf);
+    wallet.leaves = sync.leaves.clone();
+    // Promote quarantined scanned notes against canonical evidence:
+    // present in the WAL tree they become confirmed spendable notes at
+    // their canonical leaf; absent they are kept marked spent. A
+    // quarantined note can never fail this sync closed.
+    wallet.pending_leaves.clear();
+    for mut pn in std::mem::take(&mut wallet.pending_notes) {
+        if wallet.notes.iter().any(|n| n.asset == pn.asset && n.amount == pn.amount && n.salt == pn.salt) {
+            continue;
         }
+        let cm = OutputNoteWitness { amount: pn.amount, pk_hash: my_pk, salt: pn.salt }
+            .commitment(wallet.network, pn.asset)
+            .to_bytes();
+        if let Some(new_leaf) = wallet.leaves.iter().position(|l| l == &cm) {
+            pn.leaf = new_leaf;
+            pn.confirmed = true;
+        } else {
+            absent_spent_notes.push(wallet.notes.len());
+        }
+        wallet.notes.push(pn);
     }
+    // Canonical replay state is replaced, never unioned: nullifiers or
+    // shield nonces from reorged/rejected speculative scans must not
+    // blackhole legitimate replacement transfers, and shield nonces
+    // consumed on chain must block replays even if this wallet never
+    // scanned the originals.
+    wallet.canonical_nullifiers = sync.spent_nullifiers.clone();
+    wallet.speculative_nullifiers.clear();
+    wallet.speculative_shield_auths.clear();
+    wallet.canonical_next_shield_nonces = sync.next_nonces.clone();
     wallet.terminal_drain_mode = sync.terminal_drain_mode;
     if let Ok(btc_key) = wallet.btc_key() {
         let acct = btc_key.compressed_pubkey();
@@ -450,15 +478,19 @@ pub fn recover_wallet_from_seed_and_wires(
         {
             return Err("duplicate note commitment in on-chain wire stream".into());
         }
-        wallet.record_seen_transfer(&pt);
-
+        // The wire stream is accepted on-chain history, i.e. canonical:
+        // track every shielder's next nonce (not just our own) so replay
+        // refusal after recovery matches WAL sync. Nullifiers land in
+        // `canonical_nullifiers` once, at the end.
         if st.mode == PrivateDeltaMode::Shield {
             if let Some(auth) = &pt.shield_auth {
-                if auth.from == my_acct {
-                    let next = auth.nonce.saturating_add(1);
-                    if next > wallet.shield_nonce {
-                        wallet.shield_nonce = next;
-                    }
+                let next = auth.nonce.saturating_add(1);
+                let entry = wallet.canonical_next_shield_nonces.entry(auth.from).or_insert(0);
+                if next > *entry {
+                    *entry = next;
+                }
+                if auth.from == my_acct && next > wallet.shield_nonce {
+                    wallet.shield_nonce = next;
                 }
             }
         }
@@ -548,11 +580,7 @@ pub fn recover_wallet_from_seed_and_wires(
     }
 
     wallet.terminal_drain_mode = (wallet.leaves.len() as u64) > NOTE_TREE_CAPACITY - 2;
-    for nf in &spent_nullifiers {
-        if !wallet.seen_nullifiers.contains(nf) {
-            wallet.seen_nullifiers.push(*nf);
-        }
-    }
+    wallet.canonical_nullifiers = spent_nullifiers.clone();
 
     // Re-pass spent nullifiers in case a recovered note was spent in a later tx.
     let flags: Vec<bool> = wallet

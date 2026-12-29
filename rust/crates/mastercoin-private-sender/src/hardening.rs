@@ -21,14 +21,15 @@ use std::path::Path;
 use mastercoin_ledger_core::{
     shield_signing_bytes, validate_canonical_digest, LedgerNetwork, PrivateDeltaMode,
     PrivateProofVerifier, PrivateTransfer, EMPTY_LEAF, MAX_ENCRYPTED_MEMO_BYTES,
-    MAX_HISTORICAL_MERKLE_ROOTS, MAX_STARK_PROOF_BYTES, NOTE_TREE_CAPACITY, NOTE_TREE_ENTRY_CAP,
+    MAX_HISTORICAL_MERKLE_ROOTS, MAX_STARK_PROOF_BYTES, NOTE_TREE_CAPACITY, NOTE_TREE_DEPTH,
+    NOTE_TREE_ENTRY_CAP,
 };
 use mastercoin_shielded::keccak::{sha3_256, shake256};
 use mastercoin_shielded::pq_kem::{x25519, x25519_base};
 use mastercoin_shielded::zeroize::{ct_eq_bytes, zeroize_bytes, SecretBytes};
-use mastercoin_stark::poseidon2::hash_nullifier;
+use mastercoin_stark::poseidon2::{empty_subtree_hashes, hash_merkle_digest, hash_nullifier};
 use mastercoin_stark::sha256::sha256;
-use mastercoin_stark::{NoteTree, OutputNoteWitness, Plonky3PrivateVerifier, StarkDigest};
+use mastercoin_stark::{OutputNoteWitness, Plonky3PrivateVerifier, StarkDigest};
 
 use crate::exit_recovery::{SELF_RECOVERY_MEMO_LEN, SELF_RECOVERY_MEMO_MAGIC};
 use crate::{fill_os_random, Note, Prepared, SResult, Wallet};
@@ -39,8 +40,12 @@ pub const WALLET_ENC_VERSION: u8 = 1;
 pub const DEFAULT_KDF_ROUNDS: u32 = 100_000;
 /// Upper bound on KDF rounds accepted when decrypting untrusted files (CPU DoS guard).
 pub const MAX_KDF_ROUNDS: u32 = 5_000_000;
-/// Upper bound on encrypted wallet file size (8 MiB, plenty for depth-20 note history).
-pub const MAX_WALLET_ENC_BYTES: usize = 8 * 1024 * 1024;
+/// Upper bound on encrypted wallet payload. Sized for a full depth-20
+/// note tree in the text format: `NOTE_TREE_CAPACITY` leaves x 70 B
+/// (`leaf=` + 64 hex + newline) is ~73.4 MB, plus notes/headroom.
+/// (The previous 8 MiB cap made saves fail at ~114k leaves, and at
+/// ~55k once per-nullifier lines were also persisted.)
+pub const MAX_WALLET_ENC_BYTES: usize = 96 * 1024 * 1024;
 pub const MIN_PASSPHRASE_LEN: usize = 8;
 
 /// Magic prefix for one on-chain encrypted note memo (`MCPM1`, 117 bytes).
@@ -486,14 +491,99 @@ fn verify_shield_auth(network: LedgerNetwork, pt: &PrivateTransfer) -> bool {
     mastercoin_tx::verify_ecdsa_der(&auth.from, &sha256(&message), &der).unwrap_or(false)
 }
 
-/// Merkle root of the first `count` wallet leaves, or `None` on a
-/// non-canonical leaf.
-fn prefix_root(network: LedgerNetwork, leaves: &[[u8; 32]], count: usize) -> Option<[u8; 32]> {
-    let mut tree = NoteTree::new(network);
-    for leaf in &leaves[..count] {
-        tree.push(StarkDigest::from_bytes(leaf).ok()?);
+/// Incremental sparse-Merkle frontier + every even-count prefix root of
+/// the virtual scan tree (`leaves ++ pending_leaves`).
+///
+/// Appending a leaf costs `NOTE_TREE_DEPTH` Poseidon2 hashes and a
+/// historical-root lookup is O(1), replacing the previous
+/// `128 x O(N)` full `NoteTree` rebuilds per scanned transfer (a
+/// zero-cost CPU/memory DoS). `built_for` snapshots the exact leaf
+/// sequence the roots describe so any mutation of the wallet's leaf
+/// vectors (canonical sync, reconcile, or direct field writes) is
+/// detected by prefix comparison and extends or rebuilds the cache.
+#[derive(Clone)]
+pub(crate) struct ScanRootCache {
+    built_for: Vec<[u8; 32]>,
+    frontier: [StarkDigest; NOTE_TREE_DEPTH],
+    empties: [StarkDigest; NOTE_TREE_DEPTH + 1],
+    /// `roots[k]` is the root of the first `2k` leaves; `roots[0]` is
+    /// the empty root.
+    roots: Vec<[u8; 32]>,
+}
+
+impl ScanRootCache {
+    fn new(network: LedgerNetwork) -> ScanRootCache {
+        let empties = empty_subtree_hashes(network);
+        ScanRootCache {
+            built_for: Vec::new(),
+            frontier: [StarkDigest::zero(); NOTE_TREE_DEPTH],
+            empties,
+            roots: vec![empties[NOTE_TREE_DEPTH].to_bytes()],
+        }
     }
-    Some(tree.root().to_bytes())
+
+    /// Append one leaf; records the prefix root at even counts.
+    fn push(&mut self, network: LedgerNetwork, leaf: StarkDigest) {
+        let empties = self.empties;
+        let mut cur = leaf;
+        let mut idx = self.built_for.len();
+        for lvl in 0..NOTE_TREE_DEPTH {
+            if idx % 2 == 0 {
+                self.frontier[lvl] = cur;
+                cur = hash_merkle_digest(network, lvl as u8, &cur, &empties[lvl]);
+            } else {
+                cur = hash_merkle_digest(network, lvl as u8, &self.frontier[lvl], &cur);
+            }
+            idx >>= 1;
+        }
+        self.built_for.push(leaf.to_bytes());
+        if self.built_for.len() % 2 == 0 {
+            self.roots.push(cur.to_bytes());
+        }
+    }
+
+    fn root_at(&self, count: usize) -> Option<[u8; 32]> {
+        if count % 2 != 0 || count > self.built_for.len() {
+            return None;
+        }
+        self.roots.get(count / 2).copied()
+    }
+}
+
+impl Wallet {
+    /// Bring the prefix-root cache in line with the current virtual
+    /// tree. Returns `false` if a leaf is not a canonical digest (the
+    /// cache then holds the longest valid prefix, so a retry fails
+    /// fast at the same leaf instead of rebuilding).
+    fn ensure_scan_root_cache(&mut self) -> bool {
+        let vlen = self.virtual_leaf_len();
+        let matches_prefix = |w: &Wallet, built: &[[u8; 32]]| -> bool {
+            built.len() <= vlen
+                && built.iter().enumerate().all(|(i, l)| w.virtual_leaf_at(i) == Some(l))
+        };
+        let reusable = self
+            .scan_root_cache
+            .as_ref()
+            .is_some_and(|c| matches_prefix(self, &c.built_for));
+        if !reusable {
+            self.scan_root_cache = Some(ScanRootCache::new(self.network));
+        }
+        let network = self.network;
+        let mut cache = self.scan_root_cache.take().expect("cache present");
+        let mut ok = true;
+        while cache.built_for.len() < vlen {
+            let leaf = *self.virtual_leaf_at(cache.built_for.len()).expect("in range");
+            match StarkDigest::from_bytes(&leaf) {
+                Ok(d) => cache.push(network, d),
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        self.scan_root_cache = Some(cache);
+        ok && self.scan_root_cache.as_ref().is_some_and(|c| c.built_for.len() == vlen)
+    }
 }
 
 /// Cheap, locally checkable consensus-shape gate for a scanned transfer:
@@ -515,7 +605,11 @@ fn scanned_transfer_shape_ok(
     pt: &PrivateTransfer,
 ) -> Option<bool> {
     let st = &pt.statement;
-    if pt.stark_proof.len() > MAX_STARK_PROOF_BYTES
+    // Reject empty proofs here, before any root or proof work: a valid
+    // Plonky3 proof is never empty, and a 200-byte forgery must not be
+    // able to force Merkle work (see `ScanRootCache`).
+    if pt.stark_proof.is_empty()
+        || pt.stark_proof.len() > MAX_STARK_PROOF_BYTES
         || pt.encrypted_memos.len() > MAX_ENCRYPTED_MEMO_BYTES
     {
         return None;
@@ -546,7 +640,9 @@ fn scanned_transfer_shape_ok(
             st.delta_amount > 0
                 && st.delta_amount <= i64::MAX as u64
                 && pt.shield_auth.as_ref().is_some_and(|auth| {
-                    mastercoin_tx::validate_compressed_pubkey(&auth.from).is_ok()
+                    // Consensus rejects nonce == u64::MAX (NonceExhausted).
+                    auth.nonce != u64::MAX
+                        && mastercoin_tx::validate_compressed_pubkey(&auth.from).is_ok()
                 })
                 && verify_shield_auth(network, pt)
         }
@@ -598,31 +694,32 @@ fn scanned_transfer_shape_ok(
 /// well-formed against a known root; it does not prove consensus accepted
 /// the transfer (L1 funding and global nullifier freshness are not
 /// observable from a standalone transfer).
-fn scanned_transfer_verified(
-    network: LedgerNetwork,
-    leaves: &[[u8; 32]],
-    first_leaf: usize,
-    pt: &PrivateTransfer,
-) -> bool {
-    let st = &pt.statement;
-    let mut count = first_leaf;
-    let mut known_root = false;
-    for _ in 0..MAX_HISTORICAL_MERKLE_ROOTS {
-        if prefix_root(network, leaves, count) == Some(st.merkle_root) {
-            known_root = true;
-            break;
+impl Wallet {
+    fn scanned_transfer_verified(&mut self, first_leaf: usize, pt: &PrivateTransfer) -> bool {
+        if !self.ensure_scan_root_cache() {
+            return false;
         }
-        if count < 2 {
-            break;
+        let st = &pt.statement;
+        let cache = self.scan_root_cache.as_ref().expect("cache built");
+        let mut count = first_leaf;
+        let mut known_root = false;
+        for _ in 0..MAX_HISTORICAL_MERKLE_ROOTS {
+            if cache.root_at(count) == Some(st.merkle_root) {
+                known_root = true;
+                break;
+            }
+            if count < 2 {
+                break;
+            }
+            count -= 2;
         }
-        count -= 2;
+        if !known_root {
+            return false;
+        }
+        Plonky3PrivateVerifier
+            .verify_private_transfer(self.network, st, &pt.stark_proof)
+            .is_ok()
     }
-    if !known_root {
-        return false;
-    }
-    Plonky3PrivateVerifier
-        .verify_private_transfer(network, st, &pt.stark_proof)
-        .is_ok()
 }
 
 impl Wallet {
@@ -725,57 +822,70 @@ impl Wallet {
         Ok(prepared)
     }
 
-    /// Scan an on-chain `PrivateTransfer`, append its commitments to `self.leaves`
-    /// (idempotently), decrypt any `MCPM1` memos addressed to this wallet, verify
-    /// each decrypted note hashes to one of `new_commitments`, and record discovered notes.
-    /// Returns the number of newly discovered notes.
+    /// Scan an on-chain `PrivateTransfer` against the virtual scan tree
+    /// (`leaves ++ pending_leaves`), decrypt any `MCPM1` memos addressed to
+    /// this wallet, and verify each decrypted note hashes to one of
+    /// `new_commitments`. Returns the number of newly discovered notes.
+    ///
+    /// A standalone transfer cannot prove consensus accepted it (L1
+    /// `Shield` funding and global nullifier freshness need canonical
+    /// chain state), so a *new* scanned pair and its notes are quarantined
+    /// in `pending_leaves` / `pending_notes`: they never enter the
+    /// canonical tree, `unspent_balance`, note selection, or any
+    /// `prepare_*` root. Only a pair already present in canonical
+    /// `leaves` (WAL/reconcile evidence) credits a `confirmed` spendable
+    /// note directly, with `spent` taken from `canonical_nullifiers`.
+    /// Canonical sync promotes or drops quarantined notes and replaces
+    /// all speculative replay state, so reorged scans cannot blackhole
+    /// replacement transfers.
     ///
     /// Untrusted input never makes this return `Err`: every refusal below
-    /// is `Ok(0)` with no mutation, so a forged transfer can neither credit
-    /// a note nor DoS a scanner loop that propagates errors. Refusals, in
-    /// order: a commitment collision that is not the exact even-aligned
-    /// pair already in `leaves`; an odd local leaf count (a canonical tree
-    /// only grows in pairs); any locally checkable consensus-shape
-    /// violation (`scanned_transfer_shape_ok`); a nullifier or shield
-    /// authorization already seen locally (double-spend / shield-nonce
-    /// replay); or a failed known-root + STARK proof check
-    /// (`scanned_transfer_verified`).
-    ///
-    /// A standalone transfer cannot prove that consensus accepted it: L1
-    /// funding for a `Shield` and global nullifier freshness are only
-    /// observable from canonical chain state. Discovered notes are
-    /// therefore recorded with `confirmed: false` (exactly like locally
-    /// prepared outputs) and only `sync_from_wal` against a canonical WAL
-    /// may confirm them; a consensus-rejected scanned transfer can then
-    /// never wedge that sync.
+    /// is `Ok(0)`, so a forged transfer can neither credit a note nor DoS
+    /// a scanner loop that propagates errors. Refusals, in order: a
+    /// commitment collision that is not the exact even-aligned pair
+    /// already in the virtual tree; an odd virtual leaf count; any
+    /// locally checkable consensus-shape violation
+    /// (`scanned_transfer_shape_ok`, including an empty proof); a
+    /// nullifier seen canonically or speculatively, a shield nonce below
+    /// the canonical next nonce, or a speculatively seen shield
+    /// authorization; or a failed known-root + STARK proof check
+    /// (prefix roots are served O(1) from the incremental
+    /// `ScanRootCache`).
     pub fn scan_transfer(&mut self, pt: &PrivateTransfer) -> SResult<usize> {
         let cms = pt.statement.new_commitments;
-        let pos0 = self.leaves.iter().position(|l| l == &cms[0]);
-        let pos1 = self.leaves.iter().position(|l| l == &cms[1]);
-        let (first_leaf, already_in_tree) = match (pos0, pos1) {
-            (Some(p), Some(q)) if p % 2 == 0 && q == p + 1 => (p, true),
-            (None, None) => (self.leaves.len(), false),
+        let pos0 = self.virtual_position(&cms[0]);
+        let pos1 = self.virtual_position(&cms[1]);
+        let (first_leaf, already_in_tree, canonical_pair) = match (pos0, pos1) {
+            (Some((p, _)), Some((q, _))) if p % 2 == 0 && q == p + 1 => {
+                (p, true, q < self.leaves.len())
+            }
+            (None, None) => (self.virtual_leaf_len(), false, false),
             _ => return Ok(0),
         };
-        if !already_in_tree && self.leaves.len() % 2 != 0 {
+        if !already_in_tree && self.virtual_leaf_len() % 2 != 0 {
             return Ok(0);
         }
-        let Some(terminal_drain) =
-            scanned_transfer_shape_ok(self.network, self.leaves.len(), already_in_tree, pt)
-        else {
+        let Some(terminal_drain) = scanned_transfer_shape_ok(
+            self.network,
+            self.virtual_leaf_len(),
+            already_in_tree,
+            pt,
+        ) else {
             return Ok(0);
         };
         if !already_in_tree {
-            if pt
-                .statement
-                .nullifiers
-                .iter()
-                .any(|nf| self.seen_nullifiers.contains(nf))
-            {
+            if pt.statement.nullifiers.iter().any(|nf| self.nullifier_seen(nf)) {
                 return Ok(0);
             }
             if let Some(auth) = &pt.shield_auth {
-                if self.seen_shield_auths.contains(&(auth.from, auth.nonce)) {
+                let canonical_next = self
+                    .canonical_next_shield_nonces
+                    .get(&auth.from)
+                    .copied()
+                    .unwrap_or(0);
+                if auth.nonce < canonical_next
+                    || self.speculative_shield_auths.contains(&(auth.from, auth.nonce))
+                {
                     return Ok(0);
                 }
                 if let Ok(own) = self.btc_key() {
@@ -786,17 +896,21 @@ impl Wallet {
             }
         }
 
-        if !scanned_transfer_verified(self.network, &self.leaves, first_leaf, pt) {
+        if !self.scanned_transfer_verified(first_leaf, pt) {
             return Ok(0);
         }
         self.record_seen_transfer(pt);
         if terminal_drain {
-            self.terminal_drain_mode = true;
+            // Only canonical state may flip the wallet into drain mode;
+            // a speculative scan records its nullifiers and stops.
+            if (self.leaves.len() as u64) > NOTE_TREE_CAPACITY - 2 {
+                self.terminal_drain_mode = true;
+            }
             return Ok(0);
         }
         if !already_in_tree {
-            self.leaves.push(cms[0]);
-            self.leaves.push(cms[1]);
+            self.pending_leaves.push(cms[0]);
+            self.pending_leaves.push(cms[1]);
         }
 
         // `encrypted_memos` is untrusted opaque on-chain bytes (L1 consensus does not require
@@ -812,7 +926,7 @@ impl Wallet {
         let (mut raw_view_sk, _) = self.viewing_keypair();
         let view_sk = SecretBytes::new(raw_view_sk);
         zeroize_bytes(&mut raw_view_sk);
-        let (_, my_pk_hash) = self.stark_keypair();
+        let (my_sk, my_pk_hash) = self.stark_keypair();
         let mut discovered = 0usize;
 
         for rec in records {
@@ -823,34 +937,49 @@ impl Wallet {
             if memo.network != self.network || memo.asset != pt.statement.asset || memo.amount == 0 {
                 continue;
             }
-            let expected_cm = OutputNoteWitness {
+            let expected_digest = OutputNoteWitness {
                 amount: memo.amount,
                 pk_hash: my_pk_hash,
                 salt: memo.salt,
             }
-            .commitment(self.network, memo.asset)
-            .to_bytes();
+            .commitment(self.network, memo.asset);
+            let expected_cm = expected_digest.to_bytes();
 
             let Some(slot) = cms.iter().position(|c| c == &expected_cm) else {
                 // Reject spoofed memos that do not open an actual on-chain commitment!
                 continue;
             };
             let leaf = first_leaf + slot;
-            let already = self.notes.iter().any(|n| {
+            let already = self.notes.iter().chain(self.pending_notes.iter()).any(|n| {
                 n.leaf == leaf
                     && n.asset == memo.asset
                     && n.amount == memo.amount
                     && n.salt == memo.salt
             });
             if !already {
-                self.notes.push(Note {
-                    asset: memo.asset,
-                    amount: memo.amount,
-                    salt: memo.salt,
-                    leaf,
-                    spent: false,
-                    confirmed: false,
-                });
+                if canonical_pair {
+                    // Canonical WAL/reconcile evidence: credit directly,
+                    // spent exactly when the canonical set spends it.
+                    let nf = hash_nullifier(self.network, &my_sk, &expected_digest).to_bytes();
+                    let spent = self.canonical_nullifiers.contains(&nf);
+                    self.notes.push(Note {
+                        asset: memo.asset,
+                        amount: memo.amount,
+                        salt: memo.salt,
+                        leaf,
+                        spent,
+                        confirmed: true,
+                    });
+                } else {
+                    self.pending_notes.push(Note {
+                        asset: memo.asset,
+                        amount: memo.amount,
+                        salt: memo.salt,
+                        leaf,
+                        spent: false,
+                        confirmed: false,
+                    });
+                }
                 discovered += 1;
             }
         }
@@ -859,15 +988,26 @@ impl Wallet {
 
     /// Reconcile local wallet state against authoritative on-chain `chain_leaves`
     /// and `spent_nullifiers` (safe across reorgs and failed reveal broadcasts).
+    /// Canonical replay state is **replaced** (never unioned) and every
+    /// speculative scan artifact is dropped, so a reorged-out scanned
+    /// transfer cannot blackhole its legitimate replacement. Kept notes
+    /// are marked `confirmed` (canonical evidence), including notes
+    /// promoted out of the pending quarantine.
     /// Returns `(pruned_orphans, newly_marked_spent, unmarked_after_reorg)`.
     pub fn reconcile_chain_leaves(
         &mut self,
         chain_leaves: &[[u8; 32]],
         spent_nullifiers: &[[u8; 32]],
     ) -> (usize, usize, usize) {
-        for nf in spent_nullifiers {
-            if !self.seen_nullifiers.contains(nf) {
-                self.seen_nullifiers.push(*nf);
+        let spent_set: std::collections::BTreeSet<[u8; 32]> =
+            spent_nullifiers.iter().copied().collect();
+        self.canonical_nullifiers = spent_set.clone();
+        self.speculative_nullifiers.clear();
+        self.speculative_shield_auths.clear();
+        self.pending_leaves.clear();
+        for pn in std::mem::take(&mut self.pending_notes) {
+            if !self.notes.iter().any(|n| n.asset == pn.asset && n.amount == pn.amount && n.salt == pn.salt) {
+                self.notes.push(pn);
             }
         }
         self.leaves = chain_leaves.to_vec();
@@ -890,8 +1030,9 @@ impl Wallet {
                 continue;
             };
             note.leaf = actual_leaf;
+            note.confirmed = true;
             let nf = hash_nullifier(self.network, &sk, &cm).to_bytes();
-            let is_spent_on_chain = spent_nullifiers.iter().any(|s| s == &nf);
+            let is_spent_on_chain = spent_set.contains(&nf);
             if is_spent_on_chain && !note.spent {
                 newly_spent += 1;
             } else if !is_spent_on_chain && note.spent {
@@ -921,8 +1062,11 @@ mod tests {
     #[test]
     fn encrypted_wallet_roundtrip_and_tamper_refusal() {
         let mut w = Wallet::generate(LedgerNetwork::Signet);
-        w.seen_nullifiers.push([0xabu8; 32]);
-        w.seen_shield_auths.push(([0x02u8; 33], 7));
+        w.speculative_nullifiers.insert([0xabu8; 32]);
+        w.speculative_shield_auths.insert(([0x02u8; 33], 7));
+        w.canonical_next_shield_nonces.insert([0x03u8; 33], 9);
+        w.canonical_nullifiers.insert([0xcdu8; 32]);
+        w.pending_leaves.push([0x11u8; 32]);
         let dir = std::env::temp_dir().join(format!("mcpt-enc-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("wallet.mcw");
@@ -944,10 +1088,16 @@ mod tests {
         let loaded = Wallet::load_encrypted(&path, "correct-horse-battery").expect("load");
         assert_eq!(loaded.private_address(), w.private_address());
         assert_eq!(loaded.viewing_pubkey(), w.viewing_pubkey());
-        // Replay-tracking state must survive persistence, or a restart
-        // would reopen the double-spend replay window.
-        assert_eq!(loaded.seen_nullifiers, w.seen_nullifiers);
-        assert_eq!(loaded.seen_shield_auths, w.seen_shield_auths);
+        // Speculative replay state, canonical next-nonces and the pending
+        // quarantine must survive persistence, or a restart would reopen
+        // the double-spend replay window. The canonical nullifier *set*
+        // is deliberately not persisted (rebuilt from the WAL; scans only
+        // reach the quarantine without it).
+        assert_eq!(loaded.speculative_nullifiers, w.speculative_nullifiers);
+        assert_eq!(loaded.speculative_shield_auths, w.speculative_shield_auths);
+        assert_eq!(loaded.canonical_next_shield_nonces, w.canonical_next_shield_nonces);
+        assert_eq!(loaded.pending_leaves, w.pending_leaves);
+        assert!(loaded.canonical_nullifiers.is_empty(), "canonical nullifiers are rebuilt from WAL, not persisted");
 
         // Tampered ciphertext bit fails MAC check
         let mut raw = fs::read(&path).unwrap();
@@ -1016,12 +1166,18 @@ mod tests {
         // 3. Bob scans ONLY the on-chain PrivateTransfers (ZERO out-of-band packet!)
         assert_eq!(bob.scan_transfer(&shield.pt).expect("scan shield"), 0);
         assert_eq!(bob.scan_transfer(&transfer.pt).expect("scan transfer"), 1);
-        assert_eq!(bob.notes.len(), 1);
-        assert_eq!(bob.notes[0].amount, 40_000_000);
-        assert!(!bob.notes[0].spent);
+        // Standalone scans are quarantined: discovered, but not spendable
+        // and not in the canonical tree until canonical sync promotes them.
+        assert_eq!(bob.pending_notes.len(), 1);
+        assert_eq!(bob.pending_notes[0].amount, 40_000_000);
+        assert!(!bob.pending_notes[0].spent && !bob.pending_notes[0].confirmed);
+        assert!(bob.notes.is_empty(), "scanned notes must not enter spendable notes");
+        assert_eq!(bob.unspent_balance(ASSET_MSC), 0);
+        assert_eq!(bob.leaves.len(), 0);
+        assert_eq!(bob.pending_leaves.len(), 4);
         // Scanning again is idempotent
         assert_eq!(bob.scan_transfer(&transfer.pt).expect("rescan"), 0);
-        assert_eq!(bob.notes.len(), 1);
+        assert_eq!(bob.pending_notes.len(), 1);
 
         // 4. Spoofed memo (encrypted to Bob with wrong amount) must be ignored
         let mut spoofed_pt = transfer.pt.clone();
@@ -1033,7 +1189,7 @@ mod tests {
         let mut bob_fresh = Wallet::from_seed_for_test(LedgerNetwork::Regtest, *bob.seed_bytes());
         assert_eq!(bob_fresh.scan_transfer(&shield.pt).unwrap(), 0);
         assert_eq!(bob_fresh.scan_transfer(&spoofed_pt).unwrap(), 0);
-        assert!(bob_fresh.notes.is_empty(), "spoofed memo must never credit wallet");
+        assert!(bob_fresh.notes.is_empty() && bob_fresh.pending_notes.is_empty(), "spoofed memo must never credit wallet");
 
         // 4b. Untrusted arbitrary non-MCPM1 on-chain memo bytes must return Ok(0) (no scan DoS),
         //     and a malformed first record in a bundle must not prevent discovering a valid second record.
@@ -1047,7 +1203,8 @@ mod tests {
             0,
             "non-MCPM1 on-chain memo bytes must be skipped cleanly without error"
         );
-        assert_eq!(bob_untrusted.leaves.len(), 4);
+        assert_eq!(bob_untrusted.pending_leaves.len(), 4);
+        assert_eq!(bob_untrusted.leaves.len(), 0);
 
         let mut mixed_pt = transfer.pt.clone();
         let mut bad_rec = [0u8; MEMO_RECORD_LEN];
@@ -1064,8 +1221,9 @@ mod tests {
             1,
             "malformed memo record must be skipped so valid sibling memo is still discovered"
         );
-        assert_eq!(bob_mixed.notes.len(), 1);
-        assert_eq!(bob_mixed.notes[0].amount, 40_000_000);
+        assert_eq!(bob_mixed.pending_notes.len(), 1);
+        assert_eq!(bob_mixed.pending_notes[0].amount, 40_000_000);
+        assert!(bob_mixed.notes.is_empty());
 
         // 5. Reorg reconciliation: simulate the transfer tx being reorged out!
         // Only shield's 2 leaves survive on chain, with no spent nullifiers.
@@ -1180,20 +1338,26 @@ mod tests {
             0,
             "forged/unverified transfer must not be credited"
         );
-        assert!(bob.notes.is_empty(), "forged transfer must never credit a note");
+        assert!(bob.notes.is_empty() && bob.pending_notes.is_empty(), "forged transfer must never credit a note");
         assert_eq!(bob.unspent_balance(ASSET_MSC), 0);
-        assert_eq!(bob.leaves.len(), 2, "forged transfer must not append leaves");
+        assert_eq!(bob.pending_leaves.len(), 2, "forged transfer must not append leaves");
+        assert_eq!(bob.leaves.len(), 0);
 
-        // The genuine, verified transfer still credits exactly one note.
-        // A standalone scan cannot prove consensus acceptance, so the note
-        // stays unconfirmed until canonical WAL sync confirms it.
+        // The genuine, verified transfer still discovers exactly one note.
+        // A standalone scan cannot prove consensus acceptance, so it stays
+        // quarantined until canonical WAL sync promotes it.
         assert_eq!(bob.scan_transfer(&transfer.pt).expect("scan genuine transfer"), 1);
-        assert_eq!(bob.notes.len(), 1);
-        assert_eq!(bob.notes[0].amount, 40);
-        assert!(!bob.notes[0].confirmed, "scanned note is unconfirmed before WAL sync");
-        assert_eq!(bob.leaves.len(), 4);
+        assert_eq!(bob.pending_notes.len(), 1);
+        assert_eq!(bob.pending_notes[0].amount, 40);
+        assert!(!bob.pending_notes[0].confirmed, "scanned note is unconfirmed before WAL sync");
+        assert!(bob.notes.is_empty());
+        assert_eq!(bob.pending_leaves.len(), 4);
         bob.sync_from_wal(&pool.snapshot()).expect("wal sync");
-        assert!(bob.notes[0].confirmed, "WAL sync confirms the scanned note");
+        assert_eq!(bob.notes.len(), 1);
+        assert!(bob.notes[0].confirmed, "WAL sync promotes and confirms the scanned note");
+        assert_eq!(bob.leaves.len(), 4);
+        assert!(bob.pending_notes.is_empty() && bob.pending_leaves.is_empty());
+        assert_eq!(bob.unspent_balance(ASSET_MSC), 40);
     }
 
     /// Attack (B-1a): an unfunded `Shield` from a throwaway wallet has a
@@ -1239,11 +1403,15 @@ mod tests {
         );
 
         let discovered = bob.scan_transfer(&forged.pt).expect("scan unfunded shield");
+        assert_eq!(discovered, 1, "memo is discovered into quarantine only");
+        assert!(bob.notes.is_empty(), "unfunded shield must not enter spendable notes");
         assert!(
-            bob.notes.iter().all(|n| !n.confirmed),
-            "a scanned shield can never be confirmed without canonical WAL evidence \
-             (discovered {discovered})"
+            bob.pending_notes.iter().all(|n| !n.confirmed),
+            "a scanned shield can never be confirmed without canonical WAL evidence"
         );
+        assert_eq!(bob.unspent_balance(ASSET_MSC), 0);
+        assert_eq!(bob.leaves.len(), 0, "unfunded shield must not pollute canonical leaves");
+        assert_eq!(bob.pending_leaves.len(), 4);
         // WAL sync against the canonical pool must succeed and must leave
         // the forged note unspendable with the canonical leaf count.
         bob.sync_from_wal(&pool.snapshot())
@@ -1327,8 +1495,9 @@ mod tests {
                 "replay of an already-scanned nullifier must be refused"
             );
         }
-        assert!(bob.notes.is_empty(), "double-spend replays must credit nothing");
-        assert_eq!(bob.leaves.len(), 4);
+        assert!(bob.notes.is_empty() && bob.pending_notes.is_empty(), "double-spend replays must credit nothing");
+        assert_eq!(bob.pending_leaves.len(), 4);
+        assert_eq!(bob.leaves.len(), 0);
 
         // Bob who missed the genuine spend may discover at most one
         // unconfirmed note from the replays, never a second replay credit,
@@ -1338,9 +1507,10 @@ mod tests {
         let first = bob2.scan_transfer(&replays[0].pt).expect("scan replay 1");
         let second = bob2.scan_transfer(&replays[1].pt).expect("scan replay 2");
         assert!(first <= 1 && second == 0, "second replay must be refused ({first}, {second})");
-        assert!(bob2.notes.len() <= 1, "replays must not stack credits");
+        assert!(bob2.pending_notes.len() <= 1, "replays must not stack credits");
+        assert!(bob2.notes.is_empty(), "replays must not enter spendable notes");
         assert!(
-            bob2.notes.iter().all(|n| !n.confirmed),
+            bob2.pending_notes.iter().all(|n| !n.confirmed),
             "replay-discovered notes must stay unconfirmed until WAL sync"
         );
         bob2.sync_from_wal(&pool.snapshot())
@@ -1398,8 +1568,9 @@ mod tests {
             bob.scan_transfer(&collision).expect("collision must not error (scanner DoS)"),
             0
         );
-        assert_eq!(bob.leaves.len(), 2, "collision must not mutate leaves");
-        assert!(bob.notes.is_empty());
+        assert_eq!(bob.pending_leaves.len(), 2, "collision must not mutate leaves");
+        assert_eq!(bob.leaves.len(), 0);
+        assert!(bob.notes.is_empty() && bob.pending_notes.is_empty());
 
         // 513-byte memo blob (consensus cap is 512): proof still verifies
         // because memos are outside the statement, so only the explicit
@@ -1407,15 +1578,16 @@ mod tests {
         let mut oversized = transfer.pt.clone();
         oversized.encrypted_memos = vec![0u8; 513];
         assert_eq!(bob.scan_transfer(&oversized).expect("scan oversized"), 0);
-        assert_eq!(bob.leaves.len(), 2, "oversized-memo transfer must not append leaves");
-        assert!(bob.notes.is_empty());
+        assert_eq!(bob.pending_leaves.len(), 2, "oversized-memo transfer must not append leaves");
+        assert!(bob.notes.is_empty() && bob.pending_notes.is_empty());
 
         // The genuine transfer still scans and discovers Bob's note.
         assert_eq!(bob.scan_transfer(&transfer.pt).expect("scan genuine"), 1);
-        assert_eq!(bob.leaves.len(), 4);
-        assert_eq!(bob.notes.len(), 1);
-        assert!(!bob.notes[0].confirmed, "scanned notes stay unconfirmed until WAL sync");
+        assert_eq!(bob.pending_leaves.len(), 4);
+        assert_eq!(bob.pending_notes.len(), 1);
+        assert!(!bob.pending_notes[0].confirmed, "scanned notes stay quarantined until WAL sync");
         bob.sync_from_wal(&pool.snapshot()).expect("wal sync");
+        assert_eq!(bob.leaves.len(), 4);
         assert!(bob.notes[0].confirmed, "WAL sync confirms the genuine note");
     }
 
@@ -1458,8 +1630,9 @@ mod tests {
 
         assert_eq!(bob.scan_transfer(&shield.pt).expect("scan shield"), 0);
         assert_eq!(bob.scan_transfer(&bad_unshield.pt).expect("scan bad unshield"), 0);
-        assert_eq!(bob.leaves.len(), 2, "off-curve unshield must not append leaves");
-        assert!(bob.notes.is_empty());
+        assert_eq!(bob.pending_leaves.len(), 2, "off-curve unshield must not append leaves");
+        assert_eq!(bob.leaves.len(), 0);
+        assert!(bob.notes.is_empty() && bob.pending_notes.is_empty());
     }
 
     /// Capacity gates (B-2b): in exit-only mode a scanned `Transfer` must
@@ -1500,7 +1673,8 @@ mod tests {
         bob_full.leaves = vec![filler; 349_524];
         assert_eq!(bob_full.scan_transfer(&transfer.pt).expect("scan at entry cap"), 0);
         assert_eq!(bob_full.leaves.len(), 349_524, "entry-cap scan must not append leaves");
-        assert!(bob_full.notes.is_empty());
+        assert!(bob_full.pending_leaves.is_empty());
+        assert!(bob_full.notes.is_empty() && bob_full.pending_notes.is_empty());
 
         // Terminal drain (past 1_048_574 leaves): Unshield must carry the
         // canonical zero commitments and inserts nothing. A transfer-shaped
@@ -1514,6 +1688,210 @@ mod tests {
         bob_drain.leaves = vec![filler; 1_048_576];
         assert_eq!(bob_drain.scan_transfer(&drain_pt).expect("scan terminal drain"), 0);
         assert_eq!(bob_drain.leaves.len(), 1_048_576, "terminal drain must not append leaves");
-        assert!(bob_drain.notes.is_empty());
+        assert!(bob_drain.pending_leaves.is_empty());
+        assert!(bob_drain.notes.is_empty() && bob_drain.pending_notes.is_empty());
+    }
+
+    /// Regression (Gemini B-1): a scanned transfer that is reorged out must
+    /// not blackhole the legitimate replacement spend of the same note.
+    #[test]
+    fn regression_b1_reorg_clears_speculative_nullifier_blackhole() {
+        let net = LedgerNetwork::Regtest;
+        let mut alice = Wallet::generate(net);
+        let mut bob = Wallet::generate(net);
+        let mut pool = Pool::new(net);
+        let shield = alice
+            .prepare_with_memos(PrivateDeltaMode::Shield, ASSET_MSC, 100, None, None, None)
+            .expect("shield");
+        assert_eq!(pool.apply_wire(&wire::encode(net, &shield.pt), Some([0x91u8; 36])), MCPT_OK);
+        alice.apply_prepared(&shield);
+        let alice_pre_transfer = alice.clone();
+        let bob_addr = bob.private_address();
+        let bob_vpk = bob.viewing_pubkey();
+        let t1 = alice
+            .prepare_with_memos(PrivateDeltaMode::Transfer, ASSET_MSC, 40, Some(&bob_addr), Some(&bob_vpk), None)
+            .expect("t1");
+        assert_eq!(bob.scan_transfer(&shield.pt).unwrap(), 0);
+        assert_eq!(bob.scan_transfer(&t1.pt).unwrap(), 1);
+        // T1 is reorged out: canonical chain keeps only the shield pair.
+        let surviving = shield.pt.statement.new_commitments.to_vec();
+        bob.reconcile_chain_leaves(&surviving, &[]);
+        // Alice re-spends the same (never canonically spent) note to Bob.
+        let t2 = alice_pre_transfer
+            .prepare_with_memos(PrivateDeltaMode::Transfer, ASSET_MSC, 40, Some(&bob_addr), Some(&bob_vpk), None)
+            .expect("t2 replacement");
+        assert_eq!(t2.pt.statement.nullifiers[0], t1.pt.statement.nullifiers[0]);
+        assert_eq!(
+            bob.scan_transfer(&t2.pt).unwrap(),
+            1,
+            "reorged speculative nullifier must not blackhole the replacement transfer"
+        );
+    }
+
+    /// Regression (Gemini B-1): a reorged Shield nonce may be retried, but a
+    /// Shield nonce already consumed canonically (per WAL next_nonces) must
+    /// be refused even by a wallet that never scanned the original.
+    #[test]
+    fn regression_b1_shield_nonce_reorg_retry_and_canonical_replay() {
+        let net = LedgerNetwork::Regtest;
+        let alice = Wallet::generate(net);
+        let mut bob = Wallet::generate(net);
+        let bob_addr = bob.private_address();
+        let bob_vpk = bob.viewing_pubkey();
+        // S1 at nonce 0 is scanned by Bob, then reorged away (empty WAL).
+        let s1 = alice
+            .prepare_with_memos(PrivateDeltaMode::Shield, ASSET_MSC, 50, Some(&bob_addr), Some(&bob_vpk), None)
+            .expect("s1");
+        assert_eq!(bob.scan_transfer(&s1.pt).unwrap(), 1);
+        let empty_pool = Pool::new(net);
+        bob.sync_from_wal(&empty_pool.snapshot()).expect("sync empty wal");
+        let s2 = alice
+            .prepare_with_memos(PrivateDeltaMode::Shield, ASSET_MSC, 50, Some(&bob_addr), Some(&bob_vpk), None)
+            .expect("s2 retry at nonce 0");
+        assert_eq!(s2.pt.shield_auth.as_ref().unwrap().nonce, 0);
+        assert_eq!(
+            bob.scan_transfer(&s2.pt).unwrap(),
+            1,
+            "reorged shield nonce must not blackhole the legitimate retry"
+        );
+        // Canonical replay: WAL says Alice's next nonce is 1, so a fresh
+        // nonce-0 Shield (fresh dummy nullifiers) must be refused.
+        let mut alice2 = Wallet::generate(net);
+        let mut pool = Pool::new(net);
+        let funded = alice2
+            .prepare_with_memos(PrivateDeltaMode::Shield, ASSET_MSC, 100, None, None, None)
+            .expect("funded shield");
+        assert_eq!(pool.apply_wire(&wire::encode(net, &funded.pt), Some([0xa1u8; 36])), MCPT_OK);
+        alice2.apply_prepared(&funded);
+        let mut bob2 = Wallet::from_seed_for_test(net, *bob.seed_bytes());
+        bob2.sync_from_wal(&pool.snapshot()).expect("bob2 wal sync");
+        let mut alice_replay = Wallet::from_seed_for_test(net, *alice2.seed_bytes());
+        alice_replay.leaves = funded.pt.statement.new_commitments.to_vec();
+        let replay = alice_replay
+            .prepare_with_memos(PrivateDeltaMode::Shield, ASSET_MSC, 50, Some(&bob_addr), Some(&bob_vpk), None)
+            .expect("replay shield at nonce 0");
+        assert_eq!(replay.pt.shield_auth.as_ref().unwrap().nonce, 0);
+        assert_eq!(
+            bob2.scan_transfer(&replay.pt).unwrap(),
+            0,
+            "canonically consumed shield nonce must be refused after WAL sync"
+        );
+        assert_eq!(bob2.unspent_balance(ASSET_MSC), 0);
+    }
+
+    /// Regression (Gemini B-3): an unfunded scanned Shield must stay out of
+    /// the canonical leaf tree, the spendable notes and the balance.
+    #[test]
+    fn regression_b3_unfunded_shield_quarantined_from_balance_and_tree() {
+        let net = LedgerNetwork::Regtest;
+        let mut alice = Wallet::generate(net);
+        let mut bob = Wallet::generate(net);
+        let mut pool = Pool::new(net);
+        let shield = alice
+            .prepare_with_memos(PrivateDeltaMode::Shield, ASSET_MSC, 100, None, None, None)
+            .expect("genuine shield");
+        assert_eq!(pool.apply_wire(&wire::encode(net, &shield.pt), Some([0xb1u8; 36])), MCPT_OK);
+        alice.apply_prepared(&shield);
+        bob.sync_from_wal(&pool.snapshot()).expect("bob canonical sync");
+        assert_eq!(bob.leaves.len(), 2);
+        let root_before = bob.tree().root().to_bytes();
+        let mut attacker = Wallet::generate(net);
+        attacker.leaves = shield.pt.statement.new_commitments.to_vec();
+        let bob_addr = bob.private_address();
+        let bob_vpk = bob.viewing_pubkey();
+        let forged = attacker
+            .prepare_with_memos(PrivateDeltaMode::Shield, ASSET_MSC, 1_000_000_000, Some(&bob_addr), Some(&bob_vpk), None)
+            .expect("unfunded shield");
+        assert_ne!(pool.apply_wire(&wire::encode(net, &forged.pt), None), MCPT_OK);
+        let _ = bob.scan_transfer(&forged.pt).unwrap();
+        assert_eq!(bob.unspent_balance(ASSET_MSC), 0, "unfunded shield must not inflate balance");
+        assert!(bob.notes.is_empty(), "unfunded shield must not enter spendable notes");
+        assert_eq!(bob.leaves.len(), 2, "unfunded shield must not pollute canonical leaves");
+        assert_eq!(bob.tree().root().to_bytes(), root_before, "canonical tree root must be unchanged");
+    }
+
+    /// Regression (Gemini B-2): an empty STARK proof must be refused by the
+    /// cheap shape gate, before any Merkle-root or proof work.
+    #[test]
+    fn regression_b2_empty_proof_refused_by_shape() {
+        let net = LedgerNetwork::Regtest;
+        let mut alice = Wallet::generate(net);
+        let shield = alice
+            .prepare_with_memos(PrivateDeltaMode::Shield, ASSET_MSC, 100, None, None, None)
+            .expect("shield");
+        alice.apply_prepared(&shield);
+        let bob = Wallet::generate(net);
+        let bob_addr = bob.private_address();
+        let mut forged = alice
+            .prepare_with_memos(PrivateDeltaMode::Transfer, ASSET_MSC, 40, Some(&bob_addr), None, None)
+            .expect("transfer")
+            .pt;
+        forged.stark_proof = Vec::new();
+        assert_eq!(
+            scanned_transfer_shape_ok(net, 2, false, &forged),
+            None,
+            "empty stark_proof must fail the shape gate before any root work"
+        );
+    }
+
+    /// The incremental frontier cache must reproduce `NoteTree` prefix
+    /// roots exactly (the pre-existing, independent implementation),
+    /// across extension by pending leaves and across a full rebuild.
+    #[test]
+    fn scan_root_cache_matches_note_tree_prefix_roots() {
+        use mastercoin_stark::NoteTree;
+        let net = LedgerNetwork::Regtest;
+        let leaf = |i: u32| StarkDigest([i + 1, 2, 3, 4, 5, 6, 7, 8]).to_bytes();
+        let mut w = Wallet::from_seed_for_test(net, [0x5au8; 32]);
+        w.leaves = (0..10u32).map(&leaf).collect();
+        let check = |w: &mut Wallet, total: usize| {
+            assert!(w.ensure_scan_root_cache());
+            let cache = w.scan_root_cache.as_ref().unwrap().clone();
+            assert_eq!(cache.root_at(0), Some(NoteTree::new(net).root().to_bytes()));
+            for count in (2..=total).step_by(2) {
+                let mut oracle = NoteTree::new(net);
+                for i in 0..count {
+                    oracle.push(StarkDigest::from_bytes(w.virtual_leaf_at(i).unwrap()).unwrap());
+                }
+                assert_eq!(cache.root_at(count), Some(oracle.root().to_bytes()), "prefix {count}");
+            }
+        };
+        check(&mut w, 10);
+        // Extend through pending leaves (prefix reuse path).
+        w.pending_leaves = (10..14u32).map(&leaf).collect();
+        check(&mut w, 14);
+        // Replace leaves wholesale (rebuild path).
+        w.pending_leaves.clear();
+        w.leaves = (100..106u32).map(&leaf).collect();
+        assert!(w.ensure_scan_root_cache());
+        let mut oracle2 = NoteTree::new(net);
+        for i in 100..106u32 {
+            oracle2.push(StarkDigest::from_bytes(&leaf(i)).unwrap());
+        }
+        let cache = w.scan_root_cache.as_ref().unwrap();
+        assert_eq!(cache.root_at(6), Some(oracle2.root().to_bytes()));
+        assert_eq!(cache.root_at(5), None, "odd counts have no recorded root");
+        assert_eq!(cache.root_at(8), None, "counts past the built prefix are unknown");
+    }
+
+    /// Regression (Gemini B-4): canonical (WAL-synced) nullifiers must not be
+    /// persisted as one text line each inside the encrypted wallet payload.
+    #[test]
+    fn regression_b4_canonical_nullifiers_not_persisted_as_text_lines() {
+        let net = LedgerNetwork::Regtest;
+        let mut alice = Wallet::generate(net);
+        let mut bob = Wallet::generate(net);
+        let mut pool = Pool::new(net);
+        let shield = alice
+            .prepare_with_memos(PrivateDeltaMode::Shield, ASSET_MSC, 100, None, None, None)
+            .expect("shield");
+        assert_eq!(pool.apply_wire(&wire::encode(net, &shield.pt), Some([0xc1u8; 36])), MCPT_OK);
+        alice.apply_prepared(&shield);
+        bob.sync_from_wal(&pool.snapshot()).expect("bob wal sync");
+        let text = bob.serialize_plaintext();
+        assert!(
+            !text.contains("seen_nullifier="),
+            "canonical WAL nullifiers are rebuilt from the WAL, not persisted per-line"
+        );
     }
 }
