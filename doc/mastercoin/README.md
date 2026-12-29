@@ -50,6 +50,7 @@ All new L1 consensus features ship parked at `NEVER_ACTIVATED_BLOCK` on mainnet 
 - **[HASH-ONLY-CRYPTO-RESILIENCE.md](HASH-ONLY-CRYPTO-RESILIENCE.md)** — Post-algebraic / hash-only survival architecture (Tier 0–3 threat model assuming ECC, RSA, *and* structured lattices could fail), `WOTS+-SHA256` / `HashMerkle` signatures, `MCQR` L1 emergency recovery bindings, PSK-mixed envelopes, and `mastercoin-tx` quantum-hygiene guardrails.
 - **[DESKTOP-AND-QUANTUM-GUIDE.md](DESKTOP-AND-QUANTUM-GUIDE.md)** — User & operator guide for **Mastercoin-Qt** (Quantum, Shielded, Commerce, and 0-Download Light Mode) and `mastercoin-desktop`.
 - **[MOBILE-WALLET-DESIGN.md](MOBILE-WALLET-DESIGN.md)** — First-party iOS/Android mobile wallet design (Flutter + Rust FFI, hybrid-PQ shielded and QSB support, zero-sync light mode).
+- **[WALLET-KEY-ROLLOVER-SPEC.md](WALLET-KEY-ROLLOVER-SPEC.md)** — Roll / Upgrade Old Wallet: read-only exposure inspect, Send All then BTC sweep, unsigned BIP-174 PSBT, zero-retention wipe.
 - **Early L2 exploration notes:** [DESIGN.md](DESIGN.md), [LAYER-NOTE.md](LAYER-NOTE.md), [FEES.md](FEES.md) (`contrib/mastercoin/size.py`), and [POC-MEASUREMENTS.md](POC-MEASUREMENTS.md).
 
 ## 4. Non-Custodial Commerce, Conditional Contracts, Swaps & Bridges

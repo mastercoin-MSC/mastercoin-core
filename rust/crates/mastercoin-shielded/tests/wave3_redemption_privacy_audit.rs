@@ -505,6 +505,7 @@ fn exit_h3_evicting_locked_swap_on_decoy_l1_exit_releases_innocent_maker_nullifi
 fn owned_note(nf: [u8; 33], spent: bool) -> OwnedNote {
     OwnedNote {
         pool_index: 0,
+        received_epoch: None,
         subaddress: None,
         asset_id: 1,
         amount: 10_000,
