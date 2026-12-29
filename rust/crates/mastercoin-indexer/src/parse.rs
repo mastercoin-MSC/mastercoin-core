@@ -213,6 +213,10 @@ pub struct ParsedBlockTx {
     /// True when the transaction carries an `"omni"` OP_RETURN, even if Class C is
     /// currently inactive. While Class C is live this suppresses Class A/B handling.
     pub has_class_c_marker: bool,
+    /// Class C `vin[0]` sender when that input type is allowed. `parseTransaction`
+    /// succeeds (`pop_ret >= 0`) whenever this is set and the marker is present,
+    /// even if the payload itself fails to decode.
+    pub class_c_sender: Option<String>,
     pub class_c: Option<ParsedOmniTx>,
     pub class_ab_sender: Option<String>,
     pub invested_sats: u64,

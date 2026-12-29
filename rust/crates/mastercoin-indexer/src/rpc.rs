@@ -493,6 +493,7 @@ pub fn parse_getblock_v3_block_events(
             class_a && !class_a_has_packet(&tx, network, block_height, exo) && !payments.is_empty();
         out.push(BlockEvent::Candidate(crate::parse::ParsedBlockTx {
             has_class_c_marker,
+            class_c_sender,
             class_c,
             class_ab_sender,
             invested_sats: invested,

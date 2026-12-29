@@ -2243,4 +2243,280 @@ mod tests {
             "voting/MCQR historical balance must record missed-issuer-bonus on crowdsale expiry"
         );
     }
+
+    fn addr(tag: u8, network: Network) -> String {
+        Address::p2pkh_from_pubkey(&[tag; 33], network).encode()
+    }
+
+    fn omni_tx(
+        txid_byte: u8,
+        sender: &str,
+        reference: Option<&str>,
+        payload: OmniPayload,
+    ) -> ParsedOmniTx {
+        ParsedOmniTx {
+            txid: format!("{:02x}", txid_byte).repeat(32),
+            sender: sender.to_string(),
+            reference: reference.map(str::to_string),
+            stm_outputs: BTreeMap::new(),
+            raw_payload: payload.encode(),
+            payload,
+            fee_paid: 0,
+        }
+    }
+
+    fn class_c_candidate(
+        parsed: Option<ParsedOmniTx>,
+        class_c_sender: Option<String>,
+        invested_sats: u64,
+    ) -> BlockEvent {
+        BlockEvent::Candidate(ParsedBlockTx {
+            has_class_c_marker: true,
+            class_c_sender,
+            class_c: parsed,
+            class_ab_sender: None,
+            invested_sats,
+            dex_payment_txid: String::new(),
+            dex_outputs: Vec::new(),
+            class_a_empty_packet: false,
+        })
+    }
+
+    fn seed_msc(idx: &mut ReorgSafeIndexer, address: &str, amount: u64) {
+        idx.state.balances.insert((address.to_string(), 1), amount);
+    }
+
+    #[test]
+    fn same_block_class_c_deactivation_hides_later_send() {
+        let sender = addr(1, Network::Regtest);
+        let recip = addr(2, Network::Regtest);
+        let mut idx = ReorgSafeIndexer::new(Network::Regtest, 16);
+        seed_msc(&mut idx, &sender, 1_000_000_000);
+
+        let deact = omni_tx(
+            0xd1,
+            &sender,
+            None,
+            OmniPayload::DeactivateFeature { feature_id: 1 },
+        );
+        let send = omni_tx(
+            0xa1,
+            &sender,
+            Some(&recip),
+            OmniPayload::SimpleSend {
+                property_id: 1,
+                amount: 100_000_000,
+            },
+        );
+        idx.connect_block_events(
+            200,
+            "hash200".into(),
+            0,
+            &[
+                class_c_candidate(Some(deact), Some(sender.clone()), 0),
+                class_c_candidate(Some(send), Some(sender.clone()), 0),
+            ],
+        );
+        assert_eq!(idx.state.balance_of(&recip, 1), 0);
+        assert_eq!(idx.state.balance_of(&sender, 1), 1_000_000_000);
+    }
+
+    #[test]
+    fn same_block_class_c_send_before_deactivation_applies() {
+        let sender = addr(3, Network::Regtest);
+        let recip = addr(4, Network::Regtest);
+        let mut idx = ReorgSafeIndexer::new(Network::Regtest, 16);
+        seed_msc(&mut idx, &sender, 1_000_000_000);
+
+        let send = omni_tx(
+            0xa2,
+            &sender,
+            Some(&recip),
+            OmniPayload::SimpleSend {
+                property_id: 1,
+                amount: 100_000_000,
+            },
+        );
+        let deact = omni_tx(
+            0xd2,
+            &sender,
+            None,
+            OmniPayload::DeactivateFeature { feature_id: 1 },
+        );
+        idx.connect_block_events(
+            200,
+            "hash200".into(),
+            0,
+            &[
+                class_c_candidate(Some(send), Some(sender.clone()), 0),
+                class_c_candidate(Some(deact), Some(sender.clone()), 0),
+            ],
+        );
+        assert_eq!(idx.state.balance_of(&recip, 1), 100_000_000);
+        assert_eq!(idx.state.balance_of(&sender, 1), 900_000_000);
+    }
+
+    #[test]
+    fn scheduled_class_c_activation_applies_from_activation_height() {
+        let sender = addr(5, Network::Regtest);
+        let recip = addr(6, Network::Regtest);
+        let mut idx = ReorgSafeIndexer::new(Network::Regtest, 16);
+        seed_msc(&mut idx, &sender, 1_000_000_000);
+
+        // Class C cannot be re-enabled by a Class C ActivateFeature while the
+        // feature is off: both engines ignore that marker. Seed the scheduled
+        // activation the way `ActivateFeature` records it, then check the
+        // height boundary that `apply_pending_activations` applies at block start.
+        idx.state.deactivated_features.insert(1);
+        idx.state.pending_activations.insert(1, 206);
+
+        let send_before = omni_tx(
+            0xb1,
+            &sender,
+            Some(&recip),
+            OmniPayload::SimpleSend {
+                property_id: 1,
+                amount: 100_000_000,
+            },
+        );
+        idx.connect_block_events(
+            205,
+            "hash205".into(),
+            0,
+            &[class_c_candidate(
+                Some(send_before),
+                Some(sender.clone()),
+                0,
+            )],
+        );
+        assert_eq!(idx.state.balance_of(&recip, 1), 0);
+        assert!(!idx.state.feature_active(1, 205));
+
+        let send_at = omni_tx(
+            0xb2,
+            &sender,
+            Some(&recip),
+            OmniPayload::SimpleSend {
+                property_id: 1,
+                amount: 100_000_000,
+            },
+        );
+        idx.connect_block_events(
+            206,
+            "hash206".into(),
+            0,
+            &[class_c_candidate(Some(send_at), Some(sender.clone()), 0)],
+        );
+        assert!(idx.state.feature_active(1, 206));
+        assert_eq!(idx.state.balance_of(&recip, 1), 100_000_000);
+        assert_eq!(idx.state.balance_of(&sender, 1), 900_000_000);
+    }
+
+    #[test]
+    fn same_block_immediate_activation_is_live_for_later_transactions() {
+        let steward_off = "3Gm8u5kUPSXNBmZitQXdYPFBL6fJh6HVGQ";
+        let steward_on = "34jt4z7cCTNVGMRnFCWzubfJxLRojXyTS8";
+        let mut idx = ReorgSafeIndexer::new(Network::Testnet, 16);
+
+        idx.connect_block_events(
+            300_000,
+            "hash300000".into(),
+            0,
+            &[class_c_candidate(
+                Some(omni_tx(
+                    0xd4,
+                    steward_off,
+                    None,
+                    OmniPayload::DeactivateFeature { feature_id: 4 },
+                )),
+                Some(steward_off.to_string()),
+                0,
+            )],
+        );
+        assert!(!idx.state.feature_active(4, 300_000));
+
+        // Testnet notice window starts at 0, so ActivateFeature can take effect
+        // in the same block. A later candidate in that block must see it live.
+        let sender = addr(7, Network::Testnet);
+        let recip = addr(8, Network::Testnet);
+        seed_msc(&mut idx, &sender, 1_000_000_000);
+        let send = omni_tx(
+            0xb3,
+            &sender,
+            Some(&recip),
+            OmniPayload::SimpleSend {
+                property_id: 1,
+                amount: 100_000_000,
+            },
+        );
+        idx.connect_block_events(
+            300_001,
+            "hash300001".into(),
+            0,
+            &[
+                class_c_candidate(
+                    Some(omni_tx(
+                        0xa4,
+                        steward_on,
+                        None,
+                        OmniPayload::ActivateFeature {
+                            feature_id: 4,
+                            activation_block: 300_001,
+                            min_client_version: 0,
+                        },
+                    )),
+                    Some(steward_on.to_string()),
+                    0,
+                ),
+                class_c_candidate(Some(send), Some(sender.clone()), 0),
+            ],
+        );
+        assert!(idx.state.feature_active(4, 300_001));
+        assert_eq!(idx.state.balance_of(&recip, 1), 100_000_000);
+    }
+
+    #[test]
+    fn dual_class_c_send_and_exodus_purchase_credits_exodus_first() {
+        let sender = addr(9, Network::Regtest);
+        let recip = addr(10, Network::Regtest);
+        let mut idx = ReorgSafeIndexer::new(Network::Regtest, 16);
+
+        // Sender starts with no MSC. 100_000 sats at the non-mainnet reward of
+        // 100 MSC per BTC-satoshi credits 10_000_000 willets, which the Class C
+        // send then spends. omnicored credits the Exodus purchase before
+        // interpretPacket, so the send succeeds only if that order is kept.
+        let send = omni_tx(
+            0xa5,
+            &sender,
+            Some(&recip),
+            OmniPayload::SimpleSend {
+                property_id: 1,
+                amount: 10_000_000,
+            },
+        );
+        idx.connect_block_events(
+            200,
+            "hash200".into(),
+            1_700_000_000,
+            &[class_c_candidate(Some(send), Some(sender.clone()), 100_000)],
+        );
+        assert_eq!(idx.state.balance_of(&sender, 1), 0);
+        assert_eq!(idx.state.balance_of(&recip, 1), 10_000_000);
+        assert_eq!(idx.state.balance_of(&sender, 2), 10_000_000);
+    }
+
+    #[test]
+    fn unparseable_class_c_payload_still_credits_exodus_purchase() {
+        let sender = addr(11, Network::Regtest);
+        let mut idx = ReorgSafeIndexer::new(Network::Regtest, 16);
+
+        idx.connect_block_events(
+            200,
+            "hash200".into(),
+            1_700_000_000,
+            &[class_c_candidate(None, Some(sender.clone()), 100_000)],
+        );
+        assert_eq!(idx.state.balance_of(&sender, 1), 10_000_000);
+        assert_eq!(idx.state.balance_of(&sender, 2), 10_000_000);
+    }
 }

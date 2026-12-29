@@ -4134,12 +4134,29 @@ impl ReorgSafeIndexer {
             .state
             .feature_active(crate::dex::FEATURE_CLASS_C, height);
         if class_c_live && tx.has_class_c_marker {
-            return tx
-                .class_c
+            // `ProcessTransaction` (`omnicore.cpp`) runs `HandleExodusPurchase`
+            // for every `parseTransaction` success (`pop_ret >= 0`), then
+            // `interpretPacket`. A Class C marker with an identified sender is
+            // that success even when the payload fails to decode, so the Exodus
+            // credit still applies and Class A/B handling stays suppressed.
+            let Some(sender) = tx
+                .class_c_sender
                 .clone()
-                .map(crate::parse::BlockEvent::Omni)
-                .into_iter()
-                .collect();
+                .or_else(|| tx.class_c.as_ref().map(|parsed| parsed.sender.clone()))
+            else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            if tx.invested_sats > 0 {
+                out.push(crate::parse::BlockEvent::ExodusPurchase {
+                    sender,
+                    invested_sats: tx.invested_sats,
+                });
+            }
+            if let Some(parsed) = tx.class_c.clone() {
+                out.push(crate::parse::BlockEvent::Omni(parsed));
+            }
+            return out;
         }
         let Some(sender) = tx.class_ab_sender.clone() else {
             return Vec::new();
