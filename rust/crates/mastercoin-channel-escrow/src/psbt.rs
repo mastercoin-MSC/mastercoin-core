@@ -121,9 +121,7 @@ pub(crate) fn build_unsigned_escrow_psbt(
     write_kv(&mut bytes, &leaf_key, &leaf_val);
     bytes.push(0x00); // input map terminator
 
-    for _ in &unsigned_tx.outputs {
-        bytes.push(0x00); // empty output map
-    }
+    bytes.extend(std::iter::repeat_n(0x00, unsigned_tx.outputs.len()));
 
     if bytes.len() > MAX_PSBT_BYTES {
         return Err(ChannelEscrowError::InvalidPsbt(

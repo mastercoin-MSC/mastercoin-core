@@ -10,9 +10,10 @@ use crate::action::{
     ACTION_RULE,
 };
 use crate::arbiter::{verify_arbiter_eligible, ArbiterRegistry, ArbiterSuretyProfile};
-use crate::codec::sha256_domain;
+use crate::codec::{same_key_identity, sha256_domain};
 use crate::error::{ChannelEscrowError, Result};
 use crate::psbt::{build_unsigned_escrow_psbt, UnsignedEscrowPsbt};
+use crate::taproot::distinct_role_keys;
 use crate::taproot::{TapLeafKind, TaprootEscrowLock};
 
 pub const ESCROW_TERMS_DOMAIN: &[u8] = b"mastercoin-channel-escrow-terms-v1\0";
@@ -153,6 +154,15 @@ impl ChannelEscrowTerms {
     }
 }
 
+/// Coordinator/API propose intent fields.
+pub struct ProposeIntent<'a> {
+    pub escrow_id: [u8; 32],
+    pub amount: u64,
+    pub buyer_pubkey: &'a [u8; 33],
+    pub seller_pubkey: &'a [u8; 33],
+    pub arbiter_pubkey: &'a [u8; 33],
+}
+
 /// Live escrow instance. Holds no private keys.
 #[derive(Debug, Clone)]
 pub struct ChannelEscrow {
@@ -172,6 +182,18 @@ impl ChannelEscrow {
         now_unix: u64,
     ) -> Result<Self> {
         let lock = terms.validate()?;
+        Self::check_propose_intent(
+            registry,
+            now_unix,
+            ProposeIntent {
+                escrow_id: terms.escrow_id(),
+                amount: terms.amount_atomic,
+                buyer_pubkey: &terms.buyer_pubkey,
+                seller_pubkey: &terms.seller_pubkey,
+                arbiter_pubkey: &terms.arbiter_pubkey,
+            },
+            None,
+        )?;
         if terms.timeout_unix <= now_unix {
             return Err(ChannelEscrowError::TimeoutNotInFuture {
                 now_unix,
@@ -185,11 +207,6 @@ impl ChannelEscrow {
                 "payout script must not be the escrow lock".into(),
             ));
         }
-        registry.verify_registered_eligible(
-            &terms.arbiter_pubkey,
-            terms.amount_atomic,
-            now_unix,
-        )?;
         registry.register_escrow_id(terms.escrow_id())?;
         Ok(Self {
             terms,
@@ -228,10 +245,142 @@ impl ChannelEscrow {
                 "signed action code mismatch".into(),
             ));
         }
-        if &signed.signer_pubkey != expected {
+        if !same_key_identity(&signed.signer_pubkey, expected)? {
             return Err(ChannelEscrowError::UnauthorizedParty);
         }
         Ok(())
+    }
+
+    pub fn ensure_nonce_available(&self, nonce: &[u8; 32]) -> Result<()> {
+        if nonce == &[0u8; 32] {
+            return Err(ChannelEscrowError::Policy(
+                "action nonce must be non-zero".into(),
+            ));
+        }
+        if self.used_nonces.contains(nonce) {
+            return Err(ChannelEscrowError::ReplayNonce);
+        }
+        Ok(())
+    }
+
+    pub fn check_propose_intent(
+        registry: &ArbiterRegistry,
+        now_unix: u64,
+        intent: ProposeIntent<'_>,
+        existing: Option<&ChannelEscrow>,
+    ) -> Result<()> {
+        let escrow_id = intent.escrow_id;
+        let amount = intent.amount;
+        let buyer_pubkey = intent.buyer_pubkey;
+        let seller_pubkey = intent.seller_pubkey;
+        let arbiter_pubkey = intent.arbiter_pubkey;
+        if existing.is_some() {
+            return Err(ChannelEscrowError::DuplicateEscrowId);
+        }
+        if registry.has_escrow_id(&escrow_id) {
+            return Err(ChannelEscrowError::DuplicateEscrowId);
+        }
+        if amount == 0 || amount > MAX_INT_8_BYTES {
+            return Err(ChannelEscrowError::InvalidAmount);
+        }
+        distinct_role_keys(buyer_pubkey, seller_pubkey, arbiter_pubkey)?;
+        registry.verify_registered_eligible(arbiter_pubkey, amount, now_unix)?;
+        Ok(())
+    }
+
+    pub fn check_fund_intent(&self, registry: &ArbiterRegistry, now_unix: u64) -> Result<()> {
+        self.reject_if_terminal()?;
+        if self.state != ChannelEscrowState::Proposed {
+            return Err(ChannelEscrowError::InvalidStateTransition {
+                from: self.state.as_str(),
+                event: "fund",
+            });
+        }
+        self.ensure_funding_script_allowed()?;
+        registry.check_remaining_capacity(
+            &self.terms.arbiter_pubkey,
+            self.terms.amount_atomic,
+            now_unix,
+        )?;
+        Ok(())
+    }
+
+    pub fn check_milestone_intent(&self, milestone_id: u32) -> Result<()> {
+        self.reject_if_terminal()?;
+        if self.state != ChannelEscrowState::Funded {
+            return Err(ChannelEscrowError::InvalidStateTransition {
+                from: self.state.as_str(),
+                event: "milestone",
+            });
+        }
+        if milestone_id != 0 {
+            return Err(ChannelEscrowError::Policy(
+                "only milestone index 0 exists in this crate".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn check_release_intent(&self, nonce: &[u8; 32]) -> Result<()> {
+        self.reject_if_terminal()?;
+        if self.state != ChannelEscrowState::MilestonePending {
+            return Err(ChannelEscrowError::InvalidStateTransition {
+                from: self.state.as_str(),
+                event: "release",
+            });
+        }
+        self.ensure_nonce_available(nonce)
+    }
+
+    pub fn check_dispute_intent(&self, party_pubkey: &[u8; 33]) -> Result<()> {
+        self.reject_if_terminal()?;
+        if self.state != ChannelEscrowState::Funded
+            && self.state != ChannelEscrowState::MilestonePending
+        {
+            return Err(ChannelEscrowError::InvalidStateTransition {
+                from: self.state.as_str(),
+                event: "dispute",
+            });
+        }
+        if !same_key_identity(party_pubkey, &self.terms.buyer_pubkey)?
+            && !same_key_identity(party_pubkey, &self.terms.seller_pubkey)?
+        {
+            return Err(ChannelEscrowError::UnauthorizedParty);
+        }
+        Ok(())
+    }
+
+    pub fn check_rule_intent(
+        &self,
+        registry: &ArbiterRegistry,
+        now_unix: u64,
+        nonce: &[u8; 32],
+    ) -> Result<()> {
+        if self.state != ChannelEscrowState::Disputed {
+            if self.state.is_terminal() {
+                return Err(ChannelEscrowError::DoubleSettlementReplay);
+            }
+            return Err(ChannelEscrowError::UnauthorizedArbiterRuling);
+        }
+        self.recheck_arbiter(registry, now_unix)?;
+        self.ensure_nonce_available(nonce)
+    }
+
+    pub fn check_refund_intent(&self, nonce: &[u8; 32]) -> Result<()> {
+        self.reject_if_terminal()?;
+        if !matches!(
+            self.state,
+            ChannelEscrowState::Proposed
+                | ChannelEscrowState::Funded
+                | ChannelEscrowState::MilestonePending
+                | ChannelEscrowState::Disputed
+        ) {
+            return Err(ChannelEscrowError::InvalidStateTransition {
+                from: self.state.as_str(),
+                event: "refund",
+            });
+        }
+        self.ensure_nonce_available(nonce)
     }
 
     fn require_matching_cosigners(
@@ -287,15 +436,7 @@ impl ChannelEscrow {
         funding_value_sats: u64,
         buyer_auth: &SignedAction,
     ) -> Result<()> {
-        self.reject_if_terminal()?;
-        if self.state != ChannelEscrowState::Proposed {
-            return Err(ChannelEscrowError::InvalidStateTransition {
-                from: self.state.as_str(),
-                event: "fund",
-            });
-        }
-        self.ensure_funding_script_allowed()?;
-        self.recheck_arbiter(registry, now_unix)?;
+        self.check_fund_intent(registry, now_unix)?;
         self.require_signer(buyer_auth, &self.terms.buyer_pubkey, ACTION_FUND)?;
         if funding_value_sats <= self.terms.fee_sats {
             return Err(ChannelEscrowError::InvalidPsbt(
@@ -325,18 +466,7 @@ impl ChannelEscrow {
         seller_auth: &SignedAction,
         milestone_index: usize,
     ) -> Result<()> {
-        self.reject_if_terminal()?;
-        if self.state != ChannelEscrowState::Funded {
-            return Err(ChannelEscrowError::InvalidStateTransition {
-                from: self.state.as_str(),
-                event: "milestone",
-            });
-        }
-        if milestone_index != 0 {
-            return Err(ChannelEscrowError::Policy(
-                "only milestone index 0 exists in this crate".into(),
-            ));
-        }
+        self.check_milestone_intent(milestone_index as u32)?;
         self.require_signer(seller_auth, &self.terms.seller_pubkey, ACTION_MILESTONE)?;
         self.consume_nonce(seller_auth.nonce)?;
         self.state = ChannelEscrowState::MilestonePending;
@@ -349,13 +479,7 @@ impl ChannelEscrow {
         buyer_auth: &SignedAction,
         seller_auth: &SignedAction,
     ) -> Result<()> {
-        self.reject_if_terminal()?;
-        if self.state != ChannelEscrowState::MilestonePending {
-            return Err(ChannelEscrowError::InvalidStateTransition {
-                from: self.state.as_str(),
-                event: "release",
-            });
-        }
+        self.check_release_intent(&buyer_auth.nonce)?;
         self.require_signer(buyer_auth, &self.terms.buyer_pubkey, ACTION_RELEASE)?;
         self.require_signer(seller_auth, &self.terms.seller_pubkey, ACTION_RELEASE)?;
         self.require_matching_cosigners(buyer_auth, seller_auth, ACTION_RELEASE)?;
@@ -365,15 +489,7 @@ impl ChannelEscrow {
     }
 
     pub fn open_dispute(&mut self, party_auth: &SignedAction, dispute_id: [u8; 32]) -> Result<()> {
-        self.reject_if_terminal()?;
-        if self.state != ChannelEscrowState::Funded
-            && self.state != ChannelEscrowState::MilestonePending
-        {
-            return Err(ChannelEscrowError::InvalidStateTransition {
-                from: self.state.as_str(),
-                event: "dispute",
-            });
-        }
+        self.check_dispute_intent(&party_auth.signer_pubkey)?;
         if dispute_id == [0u8; 32] {
             return Err(ChannelEscrowError::Policy(
                 "dispute_id must be non-zero".into(),
@@ -384,11 +500,6 @@ impl ChannelEscrow {
             return Err(ChannelEscrowError::Policy(
                 "dispute authorization mismatch".into(),
             ));
-        }
-        if party_auth.signer_pubkey != self.terms.buyer_pubkey
-            && party_auth.signer_pubkey != self.terms.seller_pubkey
-        {
-            return Err(ChannelEscrowError::UnauthorizedParty);
         }
         self.consume_nonce(party_auth.nonce)?;
         self.dispute_id = Some(dispute_id);
@@ -403,13 +514,7 @@ impl ChannelEscrow {
         arbiter_auth: &SignedAction,
         outcome: RulingOutcome,
     ) -> Result<()> {
-        if self.state != ChannelEscrowState::Disputed {
-            if self.state.is_terminal() {
-                return Err(ChannelEscrowError::DoubleSettlementReplay);
-            }
-            return Err(ChannelEscrowError::UnauthorizedArbiterRuling);
-        }
-        self.recheck_arbiter(registry, now_unix)?;
+        self.check_rule_intent(registry, now_unix, &arbiter_auth.nonce)?;
         self.require_signer(arbiter_auth, &self.terms.arbiter_pubkey, ACTION_RULE)?;
         let expected_payload = sha256_domain(b"ruling-outcome\0", &[outcome.as_byte()]);
         if arbiter_auth.payload_hash != expected_payload {
@@ -433,7 +538,11 @@ impl ChannelEscrow {
         buyer_auth: Option<&SignedAction>,
         seller_auth: Option<&SignedAction>,
     ) -> Result<()> {
-        self.reject_if_terminal()?;
+        let nonce = buyer_auth
+            .map(|a| a.nonce)
+            .or_else(|| seller_auth.map(|a| a.nonce))
+            .unwrap_or([0u8; 32]);
+        self.check_refund_intent(&nonce)?;
         match self.state {
             ChannelEscrowState::Proposed => {
                 let buyer = buyer_auth.ok_or(ChannelEscrowError::UnauthorizedParty)?;

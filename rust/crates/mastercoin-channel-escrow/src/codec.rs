@@ -1,5 +1,6 @@
 //! Small std-only helpers: hex, tagged digests, base64.
 
+use mastercoin_tx::crypto::validate_compressed_pubkey;
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::hex;
 
@@ -34,7 +35,7 @@ pub fn hex_decode_exact<const N: usize>(label: &str, s: &str) -> Result<[u8; N]>
 const B64_STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 pub fn encode_b64_standard(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(((bytes.len() + 2) / 3) * 4);
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
@@ -60,4 +61,15 @@ pub fn compressed_to_xonly(pk: &[u8; 33]) -> [u8; 32] {
     let mut x = [0u8; 32];
     x.copy_from_slice(&pk[1..]);
     x
+}
+
+/// Canonical key-holder identity: the 32-byte x-only key.
+/// `0x02||X` and `0x03||X` are the same holder.
+pub fn canonical_key_id(pk: &[u8; 33]) -> Result<[u8; 32]> {
+    validate_compressed_pubkey(pk).map_err(ChannelEscrowError::InvalidPubkey)?;
+    Ok(compressed_to_xonly(pk))
+}
+
+pub fn same_key_identity(a: &[u8; 33], b: &[u8; 33]) -> Result<bool> {
+    Ok(canonical_key_id(a)? == canonical_key_id(b)?)
 }

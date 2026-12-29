@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use mastercoin_tx::crypto::{validate_compressed_pubkey, verify_ecdsa_der, SecretKey};
 
 use crate::action::{SignedAction, ACTION_RULE};
-use crate::codec::sha256_domain;
+use crate::codec::{canonical_key_id, same_key_identity, sha256_domain};
 use crate::error::{ChannelEscrowError, Result};
 
 pub const SURETY_ATTESTATION_DOMAIN: &[u8] = b"mastercoin-surety-attestation-v1\0";
@@ -72,7 +72,7 @@ impl SuretyAttestation {
             .map_err(ChannelEscrowError::InvalidPubkey)?;
         validate_compressed_pubkey(&self.insurer_pubkey)
             .map_err(ChannelEscrowError::InvalidPubkey)?;
-        if self.arbiter_pubkey == self.insurer_pubkey {
+        if same_key_identity(&self.arbiter_pubkey, &self.insurer_pubkey)? {
             return Err(ChannelEscrowError::RoleCollision(
                 "insurer_pubkey must differ from arbiter_pubkey",
             ));
@@ -171,7 +171,7 @@ impl ArbiterSuretyProfile {
                 ));
             }
         }
-        if self.arbiter_pubkey != self.attestation.arbiter_pubkey {
+        if !same_key_identity(&self.arbiter_pubkey, &self.attestation.arbiter_pubkey)? {
             return Err(ChannelEscrowError::InvalidAttestation(
                 "profile arbiter_pubkey does not match attestation".into(),
             ));
@@ -263,13 +263,13 @@ impl ArbiterRevocation {
     }
 
     pub fn verify(&self, profile: &ArbiterSuretyProfile) -> Result<()> {
-        if self.arbiter_pubkey != profile.arbiter_pubkey {
+        if !same_key_identity(&self.arbiter_pubkey, &profile.arbiter_pubkey)? {
             return Err(ChannelEscrowError::Policy(
                 "revocation arbiter_pubkey mismatch".into(),
             ));
         }
-        if self.signer_pubkey != profile.arbiter_pubkey
-            && self.signer_pubkey != profile.attestation.insurer_pubkey
+        if !same_key_identity(&self.signer_pubkey, &profile.arbiter_pubkey)?
+            && !same_key_identity(&self.signer_pubkey, &profile.attestation.insurer_pubkey)?
         {
             return Err(ChannelEscrowError::UnauthorizedParty);
         }
@@ -376,7 +376,9 @@ fn verify_equivocation(claim: &BondClaim) -> Result<()> {
     let b = &claim.evidence.ruling_b;
     a.verify()?;
     b.verify()?;
-    if a.signer_pubkey != claim.arbiter_pubkey || b.signer_pubkey != claim.arbiter_pubkey {
+    if !same_key_identity(&a.signer_pubkey, &claim.arbiter_pubkey)?
+        || !same_key_identity(&b.signer_pubkey, &claim.arbiter_pubkey)?
+    {
         return Err(ChannelEscrowError::InvalidSignature(
             "equivocation evidence must be signed by the claimed arbiter".into(),
         ));
@@ -418,11 +420,17 @@ fn is_valid_ruling_payload(payload_hash: &[u8; 32]) -> bool {
 /// In-memory certified arbiter registry.
 #[derive(Debug, Default, Clone)]
 pub struct ArbiterRegistry {
-    profiles: HashMap<[u8; 33], ArbiterSuretyProfile>,
-    revoked_at: HashMap<[u8; 33], u64>,
-    reservations: HashMap<[u8; 33], HashMap<[u8; 32], u64>>,
-    trusted_insurers: HashSet<[u8; 33]>,
+    profiles: HashMap<[u8; 32], ArbiterSuretyProfile>,
+    revoked_at: HashMap<[u8; 32], u64>,
+    reservations: HashMap<[u8; 32], HashMap<[u8; 32], u64>>,
+    trusted_insurers: HashSet<[u8; 32]>,
     known_escrows: HashSet<[u8; 32]>,
+}
+
+impl ArbiterRegistry {
+    fn arbiter_id(arbiter_pubkey: &[u8; 33]) -> Result<[u8; 32]> {
+        canonical_key_id(arbiter_pubkey)
+    }
 }
 
 impl ArbiterRegistry {
@@ -431,13 +439,19 @@ impl ArbiterRegistry {
     }
 
     pub fn trust_insurer(&mut self, insurer_pubkey: [u8; 33]) -> Result<()> {
-        validate_compressed_pubkey(&insurer_pubkey).map_err(ChannelEscrowError::InvalidPubkey)?;
-        self.trusted_insurers.insert(insurer_pubkey);
+        self.trusted_insurers
+            .insert(canonical_key_id(&insurer_pubkey)?);
         Ok(())
     }
 
     pub fn is_trusted_insurer(&self, insurer_pubkey: &[u8; 33]) -> bool {
-        self.trusted_insurers.contains(insurer_pubkey)
+        canonical_key_id(insurer_pubkey)
+            .map(|id| self.trusted_insurers.contains(&id))
+            .unwrap_or(false)
+    }
+
+    pub fn has_escrow_id(&self, escrow_id: &[u8; 32]) -> bool {
+        self.known_escrows.contains(escrow_id)
     }
 
     pub fn register_escrow_id(&mut self, escrow_id: [u8; 32]) -> Result<()> {
@@ -448,17 +462,16 @@ impl ArbiterRegistry {
     }
 
     pub fn register(&mut self, profile: ArbiterSuretyProfile, now_unix: u64) -> Result<()> {
-        if !self
-            .trusted_insurers
-            .contains(&profile.attestation.insurer_pubkey)
-        {
+        let insurer_id = canonical_key_id(&profile.attestation.insurer_pubkey)?;
+        if !self.trusted_insurers.contains(&insurer_id) {
             return Err(ChannelEscrowError::UntrustedInsurer);
         }
         verify_arbiter_eligible(&profile, 1, now_unix)?;
-        if self.revoked_at.contains_key(&profile.arbiter_pubkey) {
+        let arbiter_id = Self::arbiter_id(&profile.arbiter_pubkey)?;
+        if self.revoked_at.contains_key(&arbiter_id) {
             return Err(ChannelEscrowError::ArbiterRevoked);
         }
-        if let Some(existing) = self.profiles.get(&profile.arbiter_pubkey) {
+        if let Some(existing) = self.profiles.get(&arbiter_id) {
             if existing.revoked {
                 return Err(ChannelEscrowError::ArbiterRevoked);
             }
@@ -466,13 +479,24 @@ impl ArbiterRegistry {
                 return Err(ChannelEscrowError::OlderAttestationRejected);
             }
         }
-        self.profiles.insert(profile.arbiter_pubkey, profile);
+        let reserved = self.reserved_exposure(&profile.arbiter_pubkey);
+        if reserved > profile.bond_ceiling_atomic {
+            return Err(ChannelEscrowError::AggregateExposureExceeded {
+                requested: 0,
+                reserved,
+                bond_ceiling: profile.bond_ceiling_atomic,
+            });
+        }
+        self.profiles.insert(arbiter_id, profile);
         Ok(())
     }
 
     pub fn reserved_exposure(&self, arbiter_pubkey: &[u8; 33]) -> u64 {
+        let Ok(arbiter_id) = Self::arbiter_id(arbiter_pubkey) else {
+            return 0;
+        };
         self.reservations
-            .get(arbiter_pubkey)
+            .get(&arbiter_id)
             .map(|m| m.values().copied().sum())
             .unwrap_or(0)
     }
@@ -485,9 +509,10 @@ impl ArbiterRegistry {
         now_unix: u64,
     ) -> Result<()> {
         self.verify_registered_eligible(arbiter_pubkey, amount, now_unix)?;
+        let arbiter_id = Self::arbiter_id(arbiter_pubkey)?;
         if self
             .reservations
-            .get(arbiter_pubkey)
+            .get(&arbiter_id)
             .and_then(|m| m.get(&escrow_id))
             .is_some()
         {
@@ -495,7 +520,7 @@ impl ArbiterRegistry {
         }
         let ceiling = self
             .profiles
-            .get(arbiter_pubkey)
+            .get(&arbiter_id)
             .map(|p| p.bond_ceiling_atomic)
             .unwrap_or(0);
         let reserved = self.reserved_exposure(arbiter_pubkey);
@@ -510,20 +535,48 @@ impl ArbiterRegistry {
             });
         }
         self.reservations
-            .entry(*arbiter_pubkey)
+            .entry(arbiter_id)
             .or_default()
             .insert(escrow_id, amount);
         Ok(())
     }
 
+    pub fn check_remaining_capacity(
+        &self,
+        arbiter_pubkey: &[u8; 33],
+        amount: u64,
+        now_unix: u64,
+    ) -> Result<()> {
+        self.verify_registered_eligible(arbiter_pubkey, amount, now_unix)?;
+        let reserved = self.reserved_exposure(arbiter_pubkey);
+        let ceiling = self
+            .get(arbiter_pubkey)
+            .map(|p| p.bond_ceiling_atomic)
+            .unwrap_or(0);
+        let next = reserved
+            .checked_add(amount)
+            .ok_or(ChannelEscrowError::InvalidAmount)?;
+        if next > ceiling {
+            return Err(ChannelEscrowError::AggregateExposureExceeded {
+                requested: amount,
+                reserved,
+                bond_ceiling: ceiling,
+            });
+        }
+        Ok(())
+    }
+
     pub fn release_exposure(&mut self, arbiter_pubkey: &[u8; 33], escrow_id: &[u8; 32]) {
-        if let Some(map) = self.reservations.get_mut(arbiter_pubkey) {
-            map.remove(escrow_id);
+        if let Ok(arbiter_id) = Self::arbiter_id(arbiter_pubkey) {
+            if let Some(map) = self.reservations.get_mut(&arbiter_id) {
+                map.remove(escrow_id);
+            }
         }
     }
 
     pub fn get(&self, arbiter_pubkey: &[u8; 33]) -> Option<&ArbiterSuretyProfile> {
-        self.profiles.get(arbiter_pubkey)
+        let arbiter_id = Self::arbiter_id(arbiter_pubkey).ok()?;
+        self.profiles.get(&arbiter_id)
     }
 
     pub fn require_eligible(
@@ -532,46 +585,51 @@ impl ArbiterRegistry {
         escrow_value: u64,
         now_unix: u64,
     ) -> Result<&ArbiterSuretyProfile> {
+        let arbiter_id = Self::arbiter_id(arbiter_pubkey)?;
         let profile = self
             .profiles
-            .get(arbiter_pubkey)
+            .get(&arbiter_id)
             .ok_or_else(|| ChannelEscrowError::Policy("arbiter is not registered".into()))?;
         verify_arbiter_eligible(profile, escrow_value, now_unix)?;
         Ok(profile)
     }
 
     pub fn apply_revocation(&mut self, revocation: &ArbiterRevocation) -> Result<()> {
+        let arbiter_id = Self::arbiter_id(&revocation.arbiter_pubkey)?;
         let profile = self
             .profiles
-            .get(&revocation.arbiter_pubkey)
+            .get(&arbiter_id)
             .ok_or_else(|| ChannelEscrowError::Policy("arbiter is not registered".into()))?
             .clone();
-        if revocation.signer_pubkey == profile.attestation.insurer_pubkey
-            && !self.trusted_insurers.contains(&revocation.signer_pubkey)
+        if same_key_identity(
+            &revocation.signer_pubkey,
+            &profile.attestation.insurer_pubkey,
+        )? && !self.is_trusted_insurer(&revocation.signer_pubkey)
         {
             return Err(ChannelEscrowError::UntrustedInsurer);
         }
         revocation.verify(&profile)?;
         self.revoked_at
-            .insert(revocation.arbiter_pubkey, revocation.revoked_at_unix);
-        if let Some(stored) = self.profiles.get_mut(&revocation.arbiter_pubkey) {
+            .insert(arbiter_id, revocation.revoked_at_unix);
+        if let Some(stored) = self.profiles.get_mut(&arbiter_id) {
             stored.revoked = true;
         }
         Ok(())
     }
 
     pub fn apply_bond_claim(&mut self, claim: &BondClaim, now_unix: u64) -> Result<()> {
-        if !self.profiles.contains_key(&claim.arbiter_pubkey) {
+        let arbiter_id = Self::arbiter_id(&claim.arbiter_pubkey)?;
+        if !self.profiles.contains_key(&arbiter_id) {
             return Err(ChannelEscrowError::Policy(
                 "arbiter is not registered".into(),
             ));
         }
-        if self.revoked_at.contains_key(&claim.arbiter_pubkey) {
+        if self.revoked_at.contains_key(&arbiter_id) {
             return Err(ChannelEscrowError::ArbiterRevoked);
         }
         claim.verify()?;
-        self.revoked_at.insert(claim.arbiter_pubkey, now_unix);
-        if let Some(stored) = self.profiles.get_mut(&claim.arbiter_pubkey) {
+        self.revoked_at.insert(arbiter_id, now_unix);
+        if let Some(stored) = self.profiles.get_mut(&arbiter_id) {
             stored.revoked = true;
         }
         Ok(())
@@ -585,15 +643,25 @@ impl ArbiterRegistry {
         escrow_value: u64,
         now_unix: u64,
     ) -> Result<()> {
-        if self.revoked_at.contains_key(arbiter_pubkey) {
+        let arbiter_id = Self::arbiter_id(arbiter_pubkey)?;
+        if self.revoked_at.contains_key(&arbiter_id) {
             return Err(ChannelEscrowError::ArbiterRevoked);
         }
-        self.require_eligible(arbiter_pubkey, escrow_value, now_unix)?;
+        let profile = self.require_eligible(arbiter_pubkey, escrow_value, now_unix)?;
+        let reserved = self.reserved_exposure(arbiter_pubkey);
+        if reserved > profile.bond_ceiling_atomic {
+            return Err(ChannelEscrowError::AggregateExposureExceeded {
+                requested: escrow_value,
+                reserved,
+                bond_ceiling: profile.bond_ceiling_atomic,
+            });
+        }
         Ok(())
     }
 }
 
 /// Helper used by tests and the coordinator to mint a signed profile.
+#[allow(clippy::too_many_arguments)]
 pub fn issue_profile(
     arbiter: &SecretKey,
     insurer: &SecretKey,

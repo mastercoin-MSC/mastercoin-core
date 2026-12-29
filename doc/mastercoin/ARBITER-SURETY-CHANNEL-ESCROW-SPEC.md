@@ -53,7 +53,10 @@ the trade; this crate does not build Omni Class C token spends.
 
 An arbiter is identified by a compressed secp256k1 public key
 `arbiter_pubkey` (33 bytes). The matching secret never leaves the arbiter's
-own signer.
+own signer. Canonical identity is the 32-byte x-only key: `0x02||X` and
+`0x03||X` are the same key holder. Every comparison, map key, lookup,
+revocation, reservation, and distinctness check uses that x-only identity.
+The 33-byte encoding is kept only where a signature scheme needs it.
 
 ### 2.2 Surety / bond ceiling
 
@@ -114,10 +117,11 @@ ArbiterSuretyProfile {
 }
 ```
 
-The registry is an in-memory map keyed by `arbiter_pubkey`. Registration
-of a live profile may replace it only when the new profile verifies and
-its attestation `valid_from_unix` is not older than the stored one.
-A revoked arbiter cannot be re-registered.
+The registry is an in-memory map keyed by the arbiter's x-only identity.
+Registration of a live profile may replace it only when the new profile
+verifies, its attestation `valid_from_unix` is not older than the stored
+one, and the new `bond_ceiling_atomic` is at least the currently reserved
+exposure. A revoked arbiter cannot be re-registered.
 
 ### 2.5 Fail-closed eligibility
 
@@ -127,7 +131,7 @@ when **all** of the following hold:
 1. `arbiter_pubkey` is a valid compressed curve point, and it equals
    `attestation.arbiter_pubkey`.
 2. `insurer_pubkey` is a valid compressed curve point and is **distinct**
-   from `arbiter_pubkey`.
+   from `arbiter_pubkey` as an x-only identity.
 3. Profile, arbiter, and insurer signatures all verify.
 4. `revoked == false`.
 5. `attestation_ref` is non-zero.
@@ -139,7 +143,8 @@ when **all** of the following hold:
 `propose` records the `escrow_id` and does **not** reserve exposure.
 `mark_funded` reserves exposure and requires
 `reserved_exposure + amount <= ceiling`. A duplicate `escrow_id` is
-rejected rather than overwritten.
+rejected rather than overwritten. Eligibility fails closed whenever
+reserved exposure exceeds the active ceiling.
 
 Any other case is an error. Callers must not treat a verification error as
 "uninsured but usable".
@@ -198,8 +203,9 @@ and never verifies the address balance.
 - **Channel coordinator** parses commands, checks policy, and emits
   **unsigned** PSBTs plus attestation payloads. It never signs.
 
-Keys are pairwise distinct. Buyer, seller, or arbiter colliding with another
-role is rejected.
+Keys are pairwise distinct as x-only identities. Buyer, seller, or arbiter
+colliding with another role, including the opposite-parity encoding of the
+same X coordinate, is rejected. A 2-of-2 leaf refuses equal x-only keys.
 
 ### 3.2 Taproot lock
 
@@ -327,8 +333,11 @@ an unsigned PSBT, not a state transition. Wallets are the final check.
 ```
 
 Unknown verbs, truncated arguments, oversized lines (`> 4096` bytes), and
-non-hex fields fail closed. Every command is gated on the current escrow
-state. `fund`, `milestone`, and `dispute` replies must not claim that a
+non-hex fields fail closed. Every command is gated by the same validation
+functions the escrow API uses. `propose` checks curve validity, x-only
+distinctness, amount bounds, and that the escrow does not already exist.
+`fund` re-checks arbiter eligibility and remaining aggregate capacity.
+`fund`, `milestone`, and `dispute` replies must not claim that a
 transition already happened.
 
 ### 4.2 Outputs

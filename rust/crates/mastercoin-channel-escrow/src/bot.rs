@@ -254,6 +254,7 @@ impl<'a> ChannelCoordinator<'a> {
     ) -> Result<CoordinatorPayload> {
         match command {
             ChannelCommand::ArbiterStatus { arbiter_pubkey } => {
+                crate::codec::canonical_key_id(arbiter_pubkey)?;
                 self.registry
                     .verify_registered_eligible(arbiter_pubkey, 1, self.now_unix)?;
                 Ok(CoordinatorPayload {
@@ -272,16 +273,18 @@ impl<'a> ChannelCoordinator<'a> {
                 seller_pubkey,
                 arbiter_pubkey,
             } => {
-                self.registry
-                    .verify_registered_eligible(arbiter_pubkey, *amount, self.now_unix)?;
-                if buyer_pubkey == seller_pubkey
-                    || buyer_pubkey == arbiter_pubkey
-                    || seller_pubkey == arbiter_pubkey
-                {
-                    return Err(ChannelEscrowError::RoleCollision(
-                        "propose keys must be pairwise distinct",
-                    ));
-                }
+                ChannelEscrow::check_propose_intent(
+                    self.registry,
+                    self.now_unix,
+                    crate::escrow::ProposeIntent {
+                        escrow_id: *escrow_id,
+                        amount: *amount,
+                        buyer_pubkey,
+                        seller_pubkey,
+                        arbiter_pubkey,
+                    },
+                    escrow,
+                )?;
                 Ok(CoordinatorPayload {
                     status: format!(
                         "unsigned propose intent for escrow {} amount {}; coordinator did not open escrow",
@@ -298,13 +301,7 @@ impl<'a> ChannelCoordinator<'a> {
                 vout,
             } => {
                 let escrow = require_escrow(escrow, escrow_id)?;
-                if escrow.state != ChannelEscrowState::Proposed {
-                    return Err(ChannelEscrowError::InvalidStateTransition {
-                        from: escrow.state.as_str(),
-                        event: "fund",
-                    });
-                }
-                escrow.ensure_funding_script_allowed()?;
+                escrow.check_fund_intent(self.registry, self.now_unix)?;
                 Ok(CoordinatorPayload {
                     status: format!(
                         "unsigned fund intent for escrow {} outpoint {}: {}; state remains Proposed",
@@ -321,17 +318,7 @@ impl<'a> ChannelCoordinator<'a> {
                 milestone_id,
             } => {
                 let escrow = require_escrow(escrow, escrow_id)?;
-                if escrow.state != ChannelEscrowState::Funded {
-                    return Err(ChannelEscrowError::InvalidStateTransition {
-                        from: escrow.state.as_str(),
-                        event: "milestone",
-                    });
-                }
-                if *milestone_id != 0 {
-                    return Err(ChannelEscrowError::Policy(
-                        "only milestone index 0 exists in this crate".into(),
-                    ));
-                }
+                escrow.check_milestone_intent(*milestone_id)?;
                 Ok(CoordinatorPayload {
                     status: format!(
                         "unsigned milestone {} intent for escrow {}; state remains Funded",
@@ -344,12 +331,7 @@ impl<'a> ChannelCoordinator<'a> {
             }
             ChannelCommand::Release { escrow_id, nonce } => {
                 let escrow = require_escrow(escrow, escrow_id)?;
-                if escrow.state != ChannelEscrowState::MilestonePending {
-                    return Err(ChannelEscrowError::InvalidStateTransition {
-                        from: escrow.state.as_str(),
-                        event: "release",
-                    });
-                }
+                escrow.check_release_intent(nonce)?;
                 let psbt = escrow.release_psbt()?;
                 if psbt.unsigned_tx.outputs[0].script_pubkey != escrow.terms.seller_payout_spk {
                     return Err(ChannelEscrowError::InvalidPsbt(
@@ -376,19 +358,7 @@ impl<'a> ChannelCoordinator<'a> {
                 party_pubkey,
             } => {
                 let escrow = require_escrow(escrow, escrow_id)?;
-                if escrow.state != ChannelEscrowState::Funded
-                    && escrow.state != ChannelEscrowState::MilestonePending
-                {
-                    return Err(ChannelEscrowError::InvalidStateTransition {
-                        from: escrow.state.as_str(),
-                        event: "dispute",
-                    });
-                }
-                if party_pubkey != &escrow.terms.buyer_pubkey
-                    && party_pubkey != &escrow.terms.seller_pubkey
-                {
-                    return Err(ChannelEscrowError::UnauthorizedParty);
-                }
+                escrow.check_dispute_intent(party_pubkey)?;
                 Ok(CoordinatorPayload {
                     status: format!(
                         "unsigned dispute intent for escrow {} by {}; state remains {}",
@@ -406,14 +376,7 @@ impl<'a> ChannelCoordinator<'a> {
                 nonce,
             } => {
                 let escrow = require_escrow(escrow, escrow_id)?;
-                if escrow.state != ChannelEscrowState::Disputed {
-                    return Err(ChannelEscrowError::UnauthorizedArbiterRuling);
-                }
-                self.registry.verify_registered_eligible(
-                    &escrow.terms.arbiter_pubkey,
-                    escrow.terms.amount_atomic,
-                    self.now_unix,
-                )?;
+                escrow.check_rule_intent(self.registry, self.now_unix, nonce)?;
                 let psbt = escrow.ruling_psbt(*outcome)?;
                 let expected = match outcome {
                     RulingOutcome::ReleaseToSeller => &escrow.terms.seller_payout_spk,
@@ -436,18 +399,7 @@ impl<'a> ChannelCoordinator<'a> {
             }
             ChannelCommand::Refund { escrow_id, nonce } => {
                 let escrow = require_escrow(escrow, escrow_id)?;
-                if !matches!(
-                    escrow.state,
-                    ChannelEscrowState::Proposed
-                        | ChannelEscrowState::Funded
-                        | ChannelEscrowState::MilestonePending
-                        | ChannelEscrowState::Disputed
-                ) {
-                    return Err(ChannelEscrowError::InvalidStateTransition {
-                        from: escrow.state.as_str(),
-                        event: "refund",
-                    });
-                }
+                escrow.check_refund_intent(nonce)?;
                 if escrow.state == ChannelEscrowState::Proposed {
                     return Ok(CoordinatorPayload {
                         status: format!(

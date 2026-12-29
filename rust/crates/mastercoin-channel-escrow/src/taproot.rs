@@ -1,10 +1,10 @@
 //! 2-of-3 Taproot milestone lock: NUMS internal key, three 2-of-2 leaves.
 
-use mastercoin_tx::crypto::{tagged_hash, taproot_output_key, validate_compressed_pubkey};
+use mastercoin_tx::crypto::{tagged_hash, taproot_output_key};
 use mastercoin_tx::sighash::tapleaf_hash;
 use mastercoin_wire::script::p2tr_script_pubkey;
 
-use crate::codec::compressed_to_xonly;
+use crate::codec::canonical_key_id;
 use crate::error::{ChannelEscrowError, Result};
 
 /// BIP-341 NUMS x-only internal key (`lift_x` of the standard unspendable point).
@@ -52,9 +52,14 @@ fn tapbranch(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
     tagged_hash("TapBranch", &pre)
 }
 
-fn two_of_two_leaf(pk_a: &[u8; 33], pk_b: &[u8; 33]) -> Vec<u8> {
-    let mut xa = compressed_to_xonly(pk_a);
-    let mut xb = compressed_to_xonly(pk_b);
+fn two_of_two_leaf(pk_a: &[u8; 33], pk_b: &[u8; 33]) -> Result<Vec<u8>> {
+    let mut xa = canonical_key_id(pk_a)?;
+    let mut xb = canonical_key_id(pk_b)?;
+    if xa == xb {
+        return Err(ChannelEscrowError::RoleCollision(
+            "2-of-2 leaf keys must be distinct x-only identities",
+        ));
+    }
     if xa > xb {
         std::mem::swap(&mut xa, &mut xb);
     }
@@ -65,20 +70,20 @@ fn two_of_two_leaf(pk_a: &[u8; 33], pk_b: &[u8; 33]) -> Vec<u8> {
     script.push(32);
     script.extend_from_slice(&xb);
     script.push(OP_CHECKSIG);
-    script
+    Ok(script)
 }
 
-fn distinct_role_keys(buyer: &[u8; 33], seller: &[u8; 33], arbiter: &[u8; 33]) -> Result<()> {
-    validate_compressed_pubkey(buyer).map_err(ChannelEscrowError::InvalidPubkey)?;
-    validate_compressed_pubkey(seller).map_err(ChannelEscrowError::InvalidPubkey)?;
-    validate_compressed_pubkey(arbiter).map_err(ChannelEscrowError::InvalidPubkey)?;
-    if buyer == seller {
+pub fn distinct_role_keys(buyer: &[u8; 33], seller: &[u8; 33], arbiter: &[u8; 33]) -> Result<()> {
+    let buyer_id = canonical_key_id(buyer)?;
+    let seller_id = canonical_key_id(seller)?;
+    let arbiter_id = canonical_key_id(arbiter)?;
+    if buyer_id == seller_id {
         return Err(ChannelEscrowError::RoleCollision("buyer == seller"));
     }
-    if buyer == arbiter {
+    if buyer_id == arbiter_id {
         return Err(ChannelEscrowError::RoleCollision("buyer == arbiter"));
     }
-    if seller == arbiter {
+    if seller_id == arbiter_id {
         return Err(ChannelEscrowError::RoleCollision("seller == arbiter"));
     }
     Ok(())
@@ -91,9 +96,9 @@ impl TaprootEscrowLock {
         arbiter_pubkey: [u8; 33],
     ) -> Result<Self> {
         distinct_role_keys(&buyer_pubkey, &seller_pubkey, &arbiter_pubkey)?;
-        let happy_leaf = two_of_two_leaf(&buyer_pubkey, &seller_pubkey);
-        let buyer_arbiter_leaf = two_of_two_leaf(&buyer_pubkey, &arbiter_pubkey);
-        let seller_arbiter_leaf = two_of_two_leaf(&seller_pubkey, &arbiter_pubkey);
+        let happy_leaf = two_of_two_leaf(&buyer_pubkey, &seller_pubkey)?;
+        let buyer_arbiter_leaf = two_of_two_leaf(&buyer_pubkey, &arbiter_pubkey)?;
+        let seller_arbiter_leaf = two_of_two_leaf(&seller_pubkey, &arbiter_pubkey)?;
 
         let h_happy = tapleaf_hash(&happy_leaf);
         let h_ba = tapleaf_hash(&buyer_arbiter_leaf);

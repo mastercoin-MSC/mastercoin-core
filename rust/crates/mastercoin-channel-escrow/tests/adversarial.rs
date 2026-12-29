@@ -34,6 +34,12 @@ fn p2pkh(sk: &SecretKey) -> Vec<u8> {
     Address::p2pkh_from_pubkey(&sk.compressed_pubkey(), Network::Regtest).script_pubkey()
 }
 
+fn negate_parity(pk: [u8; 33]) -> [u8; 33] {
+    let mut out = pk;
+    out[0] = if pk[0] == 0x02 { 0x03 } else { 0x02 };
+    out
+}
+
 struct Fixture {
     buyer: SecretKey,
     seller: SecretKey,
@@ -1024,4 +1030,135 @@ fn oversized_payout_script_rejected_before_u16_prefix() {
     fx.terms.buyer_payout_spk = vec![0x51; 10_001];
     let err = fx.terms.validate().unwrap_err();
     assert!(matches!(err, ChannelEscrowError::Policy(_)));
+}
+
+#[test]
+fn finding1_parity_negated_role_keys_cannot_collapse_2of2_leaf() {
+    let mut fx = fixture();
+    fx.terms.seller_pubkey = negate_parity(fx.buyer.compressed_pubkey());
+    let err = fx.terms.validate().unwrap_err();
+    assert!(matches!(err, ChannelEscrowError::RoleCollision(_)));
+}
+
+#[test]
+fn finding2_parity_negation_cannot_self_certify_or_bypass_revocation() {
+    let mut fx = fixture();
+    let negated_insurer = negate_parity(fx.arbiter.compressed_pubkey());
+    let self_profile = issue_profile(
+        &fx.arbiter,
+        &fx.insurer,
+        50,
+        CEILING,
+        None,
+        [0x81; 32],
+        NOW - 1,
+        NOW + 100,
+    )
+    .unwrap();
+    let mut forged = self_profile.clone();
+    forged.attestation.insurer_pubkey = negated_insurer;
+    let err = forged.attestation.verify_signatures().unwrap_err();
+    assert!(matches!(
+        err,
+        ChannelEscrowError::RoleCollision(_) | ChannelEscrowError::InvalidSignature(_)
+    ));
+
+    let mut revocation = ArbiterRevocation {
+        arbiter_pubkey: fx.arbiter.compressed_pubkey(),
+        revoked_at_unix: NOW,
+        reason_code: 1,
+        signer_pubkey: fx.insurer.compressed_pubkey(),
+        signature: Vec::new(),
+    };
+    revocation.sign(&fx.insurer).unwrap();
+    fx.registry.apply_revocation(&revocation).unwrap();
+    let mut readmit = issue_profile(
+        &fx.arbiter,
+        &fx.insurer,
+        50,
+        CEILING,
+        None,
+        [0x82; 32],
+        NOW,
+        NOW + 10_000,
+    )
+    .unwrap();
+    readmit.arbiter_pubkey = negate_parity(fx.arbiter.compressed_pubkey());
+    readmit.attestation.arbiter_pubkey = readmit.arbiter_pubkey;
+    let err = fx.registry.register(readmit, NOW).unwrap_err();
+    assert!(matches!(
+        err,
+        ChannelEscrowError::ArbiterRevoked
+            | ChannelEscrowError::InvalidSignature(_)
+            | ChannelEscrowError::InvalidAttestation(_)
+    ));
+}
+
+#[test]
+fn finding3_replacement_cannot_drop_ceiling_below_reserved_exposure() {
+    let mut fx = fixture_with(Network::Regtest, 1, AMOUNT, NOW - 10, NOW + 10_000);
+    let mut escrow = propose(&mut fx);
+    fund(&mut escrow, &mut fx);
+    let lowered = issue_profile(
+        &fx.arbiter,
+        &fx.insurer,
+        50,
+        AMOUNT - 1,
+        None,
+        [0x91; 32],
+        NOW,
+        NOW + 10_000,
+    )
+    .unwrap();
+    let err = fx.registry.register(lowered, NOW).unwrap_err();
+    assert!(matches!(
+        err,
+        ChannelEscrowError::AggregateExposureExceeded { .. }
+            | ChannelEscrowError::UnderBonded { .. }
+    ));
+    fx.registry
+        .verify_registered_eligible(&fx.arbiter.compressed_pubkey(), AMOUNT, NOW)
+        .expect("live ceiling still covers reserved exposure");
+}
+
+#[test]
+fn finding4_coordinator_propose_and_fund_use_escrow_gates() {
+    let mut fx = fixture();
+    let coordinator = ChannelCoordinator {
+        registry: &fx.registry,
+        now_unix: NOW,
+    };
+    let mut off_curve = [0u8; 33];
+    off_curve[0] = 0x02;
+    let propose_cmd = mastercoin_channel_escrow::ChannelCommand::Propose {
+        escrow_id: [0x11; 32],
+        amount: AMOUNT,
+        buyer_pubkey: off_curve,
+        seller_pubkey: fx.seller.compressed_pubkey(),
+        arbiter_pubkey: fx.arbiter.compressed_pubkey(),
+    };
+    let err = coordinator.handle(&propose_cmd, None).unwrap_err();
+    assert!(matches!(err, ChannelEscrowError::InvalidPubkey(_)));
+
+    let escrow = propose(&mut fx);
+    let fund = mastercoin_channel_escrow::ChannelCommand::Fund {
+        escrow_id: escrow.terms.escrow_id(),
+        txid: [0xab; 32],
+        vout: 1,
+    };
+    let mut revocation = ArbiterRevocation {
+        arbiter_pubkey: fx.arbiter.compressed_pubkey(),
+        revoked_at_unix: NOW,
+        reason_code: 1,
+        signer_pubkey: fx.insurer.compressed_pubkey(),
+        signature: Vec::new(),
+    };
+    revocation.sign(&fx.insurer).unwrap();
+    fx.registry.apply_revocation(&revocation).unwrap();
+    let coordinator = ChannelCoordinator {
+        registry: &fx.registry,
+        now_unix: NOW,
+    };
+    let err = coordinator.handle(&fund, Some(&escrow)).unwrap_err();
+    assert_eq!(err, ChannelEscrowError::ArbiterRevoked);
 }
