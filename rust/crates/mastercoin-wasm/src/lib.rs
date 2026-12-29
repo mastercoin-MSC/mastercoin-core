@@ -1555,5 +1555,27 @@ mod tests {
         let frozen_out = call_wasm_str(&frozen, wasm_build_rollover_plan);
         assert!(frozen_out.contains("\"ok\":false"), "{frozen_out}");
         assert!(frozen_out.contains("frozen"), "{frozen_out}");
+
+        let wif = "KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn";
+        let spk = mastercoin_wire::hex::encode(&source.script_pubkey());
+        for (field, value) in [
+            ("script_hex", wif),
+            ("redeem_script_hex", wif),
+            ("prev_tx_hex", wif),
+            ("script_hex", &format!(" {spk} ")),
+            ("prev_tx_hex", &format!(" {prev_hex} ")),
+        ] {
+            let inspect_bad = format!(
+                r#"{{"address":"{src}","utxos":[{{"txid":"{prev_txid}","vout":0,"sats":500000,"{field}":"{value}"}}]}}"#
+            );
+            let inspect_out = call_wasm_str(&inspect_bad, wasm_assess_address_exposure);
+            assert!(inspect_out.contains("\"ok\":false"), "{field}={value}: {inspect_out}");
+
+            let plan_bad = format!(
+                r#"{{"address":"{src}","utxos":[{{"txid":"{prev_txid}","vout":0,"sats":500000,"prev_tx_hex":"{prev_hex}","{field}":"{value}"}}],"l1_destination":"{dst}"}}"#
+            );
+            let plan_out = call_wasm_str(&plan_bad, wasm_build_rollover_plan);
+            assert!(plan_out.contains("\"ok\":false"), "{field}={value}: {plan_out}");
+        }
     }
 }
