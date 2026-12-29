@@ -94,6 +94,11 @@ Both signatures cover the same domain-separated digest
 greater than `valid_from_unix`. A verifier evaluating at time `now` rejects
 the attestation unless `valid_from_unix <= now < valid_until_unix`.
 
+The registry holds an explicit set of trusted insurer public keys.
+Registration and insurer-signed revocation reject any `insurer_pubkey`
+that is not in that set. An arbiter cannot certify itself by minting a
+second key and calling it an insurer.
+
 ### 2.4 Registry record
 
 ```
@@ -110,7 +115,9 @@ ArbiterSuretyProfile {
 ```
 
 The registry is an in-memory map keyed by `arbiter_pubkey`. Registration
-replaces a prior profile only when the new profile verifies.
+of a live profile may replace it only when the new profile verifies and
+its attestation `valid_from_unix` is not older than the stored one.
+A revoked arbiter cannot be re-registered.
 
 ### 2.5 Fail-closed eligibility
 
@@ -129,12 +136,15 @@ when **all** of the following hold:
 8. `fee_bps <= 1000`.
 9. `bond_ceiling_atomic` on the profile equals the attestation ceiling.
 
-`propose` additionally requires `reserved_exposure + amount <= ceiling`.
+`propose` records the `escrow_id` and does **not** reserve exposure.
+`mark_funded` reserves exposure and requires
+`reserved_exposure + amount <= ceiling`. A duplicate `escrow_id` is
+rejected rather than overwritten.
 
 Any other case is an error. Callers must not treat a verification error as
 "uninsured but usable".
 
-### 2.6 Revocation and re-admission
+### 2.6 Revocation
 
 A revocation is a signed statement by the arbiter **or** the insurer:
 
@@ -148,11 +158,10 @@ ArbiterRevocation {
 }
 ```
 
-After a verified revocation is applied, eligibility fails closed even if the
-surety window has not expired. Re-admission requires a new signed profile
-whose attestation `valid_from_unix` is `>= revoked_at_unix`. On successful
-re-admission the registry clears the revocation record so
-`verify_registered_eligible` can succeed again.
+After a verified revocation or equivocation claim is applied, eligibility
+fails closed even if the surety window has not expired. Revocation is
+permanent in this crate: re-admission is not implemented. Replaying old
+equivocation evidence against an already-revoked arbiter fails closed.
 
 A failed claim or revocation must not mutate registry state.
 
@@ -162,8 +171,10 @@ These rules produce a `BondClaim` artifact. They do not move coins.
 
 **Enforced in this crate:** `Equivocation` only. The claim must carry two
 distinct arbiter-signed `ACTION_RULE` authorizations for the same
-`escrow_id` with conflicting `payload_hash` values. A claimant signature
-alone, or an arbitrary evidence hash, is not enough.
+`escrow_id` with conflicting `payload_hash` values. Each ruling must
+commit to a valid `RulingOutcome` payload (`ReleaseToSeller` or
+`RefundToBuyer`). A claimant signature alone, or an arbitrary evidence
+hash, is not enough.
 
 The following reasons are **not implemented** and are not accepted:
 
@@ -204,8 +215,8 @@ Three tapscript leaves, leaf version `0xc0`, each a 2-of-2:
 
 | Leaf | Signers | Use |
 |---|---|---|
-| `HappyPath` | buyer + seller | release to seller, or mutual refund to buyer |
-| `BuyerArbiter` | buyer + arbiter | dispute refund |
+| `HappyPath` | buyer + seller | release to seller, or mutual refund to buyer, including from `Disputed` |
+| `BuyerArbiter` | buyer + arbiter | arbiter-ruled dispute refund |
 | `SellerArbiter` | seller + arbiter | dispute release |
 
 There is **no timelock leaf**. A timeout is coordinator policy only. Recovering
@@ -249,8 +260,8 @@ Funded / MilestonePending / Disputed -> Refunded   (mutual buyer+seller)
 
 | From | Event | To | Guard |
 |---|---|---|---|
-| — | `propose` | `Proposed` | eligible arbiter; aggregate exposure; distinct keys; amount > 0; `timeout_unix > now` |
-| `Proposed` | `fund` | `Funded` | funding outpoint recorded; arbiter re-checked eligible |
+| — | `propose` | `Proposed` | eligible arbiter; distinct keys; amount > 0; `timeout_unix > now`; unique `escrow_id`; no exposure reserved |
+| `Proposed` | `fund` | `Funded` | funding outpoint recorded; arbiter re-checked eligible; exposure reserved; BTC (`property_id == 0`) requires `funding_value_sats >= amount_atomic` |
 | `Proposed` | `refund` | `Refunded` | buyer cancel; no funds moved |
 | `Funded` | `milestone` | `MilestonePending` | seller-authenticated milestone |
 | `Funded` | `dispute` | `Disputed` | buyer or seller |
@@ -280,6 +291,10 @@ unilateral refund.
   `(escrow_id, action, nonce, payload_hash)`. Forged signatures fail closed.
 - Funding on Omni mainnet with an MSC/property id refuses `P2TR`.
 - `unsigned_settlement_psbt` is gated on state, leaf, and recipient script.
+- Mutual refund PSBTs use the `HappyPath` leaf even while `Disputed`, so a
+  surety expiry cannot block the only remaining exit.
+- Payout scripts longer than 10,000 bytes are rejected before the `u16`
+  length prefix is written.
 
 ### 3.6 Milestone accounting
 

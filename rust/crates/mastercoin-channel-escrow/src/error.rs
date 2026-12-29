@@ -30,6 +30,9 @@ pub enum ChannelEscrowError {
         now_unix: u64,
         timeout_unix: u64,
     },
+    UntrustedInsurer,
+    DuplicateEscrowId,
+    OlderAttestationRejected,
     RoleCollision(&'static str),
     InvalidAmount,
     InvalidStateTransition {
@@ -91,6 +94,15 @@ impl fmt::Display for ChannelEscrowError {
                 f,
                 "timeout_unix {timeout_unix} must be strictly after now {now_unix}"
             ),
+            ChannelEscrowError::UntrustedInsurer => {
+                write!(f, "insurer pubkey is not in the registry trusted set")
+            }
+            ChannelEscrowError::DuplicateEscrowId => {
+                write!(f, "escrow_id is already registered")
+            }
+            ChannelEscrowError::OlderAttestationRejected => {
+                write!(f, "cannot replace a live profile with an older attestation")
+            }
             ChannelEscrowError::RoleCollision(role) => {
                 write!(f, "role key collision: {role}")
             }

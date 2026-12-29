@@ -19,6 +19,7 @@ pub const ESCROW_TERMS_DOMAIN: &[u8] = b"mastercoin-channel-escrow-terms-v1\0";
 pub const MAX_MILESTONES: usize = 1;
 pub const MAX_INT_8_BYTES: u64 = i64::MAX as u64;
 pub const DEFAULT_SETTLEMENT_FEE_SATS: u64 = 500;
+pub const MAX_PAYOUT_SCRIPT_LEN: usize = 10_000;
 
 /// Channel escrow lifecycle. Terminal states reject every further settlement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,6 +115,7 @@ impl ChannelEscrowTerms {
         payload.extend_from_slice(&self.buyer_payout_spk);
         payload.extend_from_slice(&(self.seller_payout_spk.len() as u16).to_be_bytes());
         payload.extend_from_slice(&self.seller_payout_spk);
+        // Callers must validate script lengths before hashing; see `validate`.
         payload.extend_from_slice(&self.timeout_unix.to_be_bytes());
         payload.extend_from_slice(&self.fee_sats.to_be_bytes());
         payload.push(self.milestone_amounts.len() as u8);
@@ -135,6 +137,13 @@ impl ChannelEscrowTerms {
         if self.buyer_payout_spk.is_empty() || self.seller_payout_spk.is_empty() {
             return Err(ChannelEscrowError::Policy(
                 "buyer and seller payout scripts must be non-empty".into(),
+            ));
+        }
+        if self.buyer_payout_spk.len() > MAX_PAYOUT_SCRIPT_LEN
+            || self.seller_payout_spk.len() > MAX_PAYOUT_SCRIPT_LEN
+        {
+            return Err(ChannelEscrowError::Policy(
+                "payout script exceeds MAX_PAYOUT_SCRIPT_LEN".into(),
             ));
         }
         if self.fee_sats == 0 {
@@ -176,13 +185,12 @@ impl ChannelEscrow {
                 "payout script must not be the escrow lock".into(),
             ));
         }
-        let escrow_id = terms.escrow_id();
-        registry.reserve_exposure(
+        registry.verify_registered_eligible(
             &terms.arbiter_pubkey,
-            escrow_id,
             terms.amount_atomic,
             now_unix,
         )?;
+        registry.register_escrow_id(terms.escrow_id())?;
         Ok(Self {
             terms,
             lock,
@@ -273,7 +281,7 @@ impl ChannelEscrow {
 
     pub fn mark_funded(
         &mut self,
-        registry: &ArbiterRegistry,
+        registry: &mut ArbiterRegistry,
         now_unix: u64,
         funding: OutPoint,
         funding_value_sats: u64,
@@ -294,6 +302,17 @@ impl ChannelEscrow {
                 "funding_value_sats must exceed fee_sats".into(),
             ));
         }
+        if self.terms.property_id == 0 && funding_value_sats < self.terms.amount_atomic {
+            return Err(ChannelEscrowError::InvalidPsbt(
+                "BTC escrow funding_value_sats must cover amount_atomic".into(),
+            ));
+        }
+        registry.reserve_exposure(
+            &self.terms.arbiter_pubkey,
+            self.terms.escrow_id(),
+            self.terms.amount_atomic,
+            now_unix,
+        )?;
         self.consume_nonce(buyer_auth.nonce)?;
         self.funding = Some(funding);
         self.funding_value_sats = funding_value_sats;
@@ -462,7 +481,9 @@ impl ChannelEscrow {
                 &self.terms.seller_payout_spk
             }
             (
-                ChannelEscrowState::Funded | ChannelEscrowState::MilestonePending,
+                ChannelEscrowState::Funded
+                | ChannelEscrowState::MilestonePending
+                | ChannelEscrowState::Disputed,
                 TapLeafKind::HappyPath,
             ) if recipient_script == self.terms.buyer_payout_spk => &self.terms.buyer_payout_spk,
             (ChannelEscrowState::Disputed, TapLeafKind::SellerArbiter) => {
@@ -521,15 +542,10 @@ impl ChannelEscrow {
     }
 
     pub fn refund_psbt(&self) -> Result<UnsignedEscrowPsbt> {
-        let leaf = if self.state == ChannelEscrowState::Disputed {
-            TapLeafKind::BuyerArbiter
-        } else {
-            TapLeafKind::HappyPath
-        };
         self.unsigned_settlement_psbt(
             self.terms.buyer_payout_spk.clone(),
             self.payout_value()?,
-            leaf,
+            TapLeafKind::HappyPath,
         )
     }
 

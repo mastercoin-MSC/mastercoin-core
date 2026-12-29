@@ -32,7 +32,7 @@ pub use bot::{
 pub use error::{ChannelEscrowError, Result};
 pub use escrow::{
     reject_ineligible_profile, ChannelEscrow, ChannelEscrowState, ChannelEscrowTerms,
-    RulingOutcome, DEFAULT_SETTLEMENT_FEE_SATS, MAX_MILESTONES,
+    RulingOutcome, DEFAULT_SETTLEMENT_FEE_SATS, MAX_MILESTONES, MAX_PAYOUT_SCRIPT_LEN,
 };
 pub use psbt::{build_unsigned_escrow_psbt, psbt_is_unsigned_and_secret_free, UnsignedEscrowPsbt};
 pub use taproot::{TapLeafKind, TaprootEscrowLock, TAPROOT_NUMS_INTERNAL_XONLY};
