@@ -1,12 +1,13 @@
 //! P2WSH scripts for a pre-signed optimistic dispute graph.
 //!
-//! Lamport public hashes are fixed at setup, before any claim exists.
-//! Payout is CSV plus signatures. Disprove opens the same bits and checks ADD.
+//! Lamport public hashes and the ADD operands are fixed at setup, before any
+//! claim exists. Payout is CSV plus signatures. Disprove opens the claimed sum
+//! and checks ADD against the committed operands.
 
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::script::{p2wsh_script_pubkey, push_data};
 
-use crate::addclaim::{A_BITS, B_BITS, C_BITS, CLAIM_BITS};
+use crate::addclaim::{BoundOperands, CLAIM_BITS, C_BITS};
 use crate::error::BitvmError;
 use crate::lamport::LamportPublic;
 use crate::opcodes::*;
@@ -55,14 +56,22 @@ pub fn vault_script(
     recovery_pk: &[u8; 33],
     t_recover: u32,
     claim_pk: &LamportPublic,
+    operands: BoundOperands,
 ) -> Result<Vec<u8>, BitvmError> {
     claim_pk.validate()?;
+    BoundOperands::new(operands.a, operands.b)?;
     let mut s = Vec::new();
     s.push(OP_IF);
     append_committee(&mut s, setup_pks)?;
     push(&mut s, operator_pk)?;
     s.push(OP_CHECKSIGVERIFY);
     append_verify_and_drop_bits(&mut s, claim_pk)?;
+    // The funded P2WSH address commits to these constants. The drops keep
+    // CLEANSTACK; the operator never supplies `a` or `b` in the witness.
+    push_script_num(&mut s, operands.a as i64)?;
+    s.push(OP_DROP);
+    push_script_num(&mut s, operands.b as i64)?;
+    s.push(OP_DROP);
     s.push(OP_1);
     s.push(OP_ELSE);
     push_script_num(&mut s, t_recover as i64)?;
@@ -79,8 +88,10 @@ pub fn assert_script(
     setup_pks: &[[u8; 33]],
     t_challenge: u32,
     claim_pk: &LamportPublic,
+    operands: BoundOperands,
 ) -> Result<Vec<u8>, BitvmError> {
     claim_pk.validate()?;
+    BoundOperands::new(operands.a, operands.b)?;
     let mut s = Vec::new();
     s.push(OP_IF);
     push_script_num(&mut s, t_challenge as i64)?;
@@ -91,7 +102,7 @@ pub fn assert_script(
     s.push(OP_CHECKSIG);
     s.push(OP_ELSE);
     append_committee(&mut s, setup_pks)?;
-    append_add_disprove(&mut s, claim_pk)?;
+    append_add_disprove(&mut s, claim_pk, operands)?;
     s.push(OP_ENDIF);
     cap_script(s, "assert")
 }
@@ -181,7 +192,10 @@ fn append_open_bit(s: &mut Vec<u8>, hash0: &[u8; 32], hash1: &[u8; 32]) -> Resul
     Ok(())
 }
 
-fn append_verify_and_drop_bits(s: &mut Vec<u8>, claim_pk: &LamportPublic) -> Result<(), BitvmError> {
+fn append_verify_and_drop_bits(
+    s: &mut Vec<u8>,
+    claim_pk: &LamportPublic,
+) -> Result<(), BitvmError> {
     for bit in 0..CLAIM_BITS {
         append_open_bit(s, claim_pk.hash(bit, 0), claim_pk.hash(bit, 1))?;
         s.push(OP_DROP);
@@ -189,7 +203,12 @@ fn append_verify_and_drop_bits(s: &mut Vec<u8>, claim_pk: &LamportPublic) -> Res
     Ok(())
 }
 
-fn append_recombine(s: &mut Vec<u8>, claim_pk: &LamportPublic, start: usize, nbits: usize) -> Result<(), BitvmError> {
+fn append_recombine(
+    s: &mut Vec<u8>,
+    claim_pk: &LamportPublic,
+    start: usize,
+    nbits: usize,
+) -> Result<(), BitvmError> {
     append_open_bit(s, claim_pk.hash(start, 0), claim_pk.hash(start, 1))?;
     for bit in 1..nbits {
         s.push(OP_TOALTSTACK);
@@ -205,14 +224,18 @@ fn append_recombine(s: &mut Vec<u8>, claim_pk: &LamportPublic, start: usize, nbi
     Ok(())
 }
 
-fn append_add_disprove(s: &mut Vec<u8>, claim_pk: &LamportPublic) -> Result<(), BitvmError> {
-    append_recombine(s, claim_pk, 0, A_BITS)?;
-    append_recombine(s, claim_pk, A_BITS, B_BITS)?;
-    append_recombine(s, claim_pk, A_BITS + B_BITS, C_BITS)?;
-    s.push(OP_FROMALTSTACK);
-    s.push(OP_FROMALTSTACK);
-    s.push(OP_FROMALTSTACK);
+fn append_add_disprove(
+    s: &mut Vec<u8>,
+    claim_pk: &LamportPublic,
+    operands: BoundOperands,
+) -> Result<(), BitvmError> {
+    // Preimages sit on the stack after the committee signatures are consumed.
+    // Open `c` first, then add the setup constants.
+    append_recombine(s, claim_pk, 0, C_BITS)?;
+    push_script_num(s, operands.a as i64)?;
+    push_script_num(s, operands.b as i64)?;
     s.push(OP_ADD);
+    s.push(OP_FROMALTSTACK);
     s.push(OP_NUMEQUAL);
     s.push(OP_NOT);
     Ok(())

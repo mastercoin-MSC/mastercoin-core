@@ -1,7 +1,8 @@
-//! Lamport bit commitments for the 12-bit ADD claim.
+//! Lamport bit commitments for the 5-bit claimed sum.
 //!
 //! Each bit has two SHA-256 hashes. Revealing one preimage opens that bit.
-//! Script verifies the same openings on Assert and on Disprove.
+//! Script verifies the same openings on Assert and on Disprove. Operands `a`
+//! and `b` are not Lamport-opened; they are constants committed at setup.
 
 use mastercoin_wire::hash::{sha256, Sha256};
 

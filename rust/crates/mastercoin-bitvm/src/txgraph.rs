@@ -9,7 +9,7 @@ use mastercoin_wire::script::p2wpkh_script_pubkey;
 use mastercoin_wire::tx::{OutPoint, Transaction, TxIn, TxOut, DEFAULT_SEQUENCE};
 use mastercoin_wire::Network;
 
-use crate::addclaim::{AddClaim, CLAIM_BITS};
+use crate::addclaim::{AddClaim, BoundOperands, CLAIM_BITS};
 use crate::error::BitvmError;
 use crate::lamport::{LamportPublic, LamportSignature};
 use crate::network::require_test_network;
@@ -45,6 +45,7 @@ pub struct VaultGraph {
     pub assert_script: Vec<u8>,
     pub assert_spk: Vec<u8>,
     pub claim_pk: LamportPublic,
+    pub operands: BoundOperands,
     pub vault: OutPoint,
     pub vault_value: u64,
     pub setup_assert_sigs: Vec<Vec<u8>>,
@@ -53,23 +54,26 @@ pub struct VaultGraph {
 }
 
 impl VaultGraph {
-    /// Build scripts from the Lamport public key and pre-sign Assert, payout,
-    /// and disprove. The operator claim is not an input.
+    /// Build scripts from the Lamport public key and the committed operands,
+    /// then pre-sign Assert, payout, and disprove. The claimed sum is not an
+    /// input; the operator opens it later.
     pub fn presign(
         keys: &RoleKeys,
         claim_pk: LamportPublic,
+        operands: BoundOperands,
         vault: OutPoint,
         vault_value: u64,
     ) -> Result<Self, BitvmError> {
         claim_pk.validate()?;
+        let operands = BoundOperands::new(operands.a, operands.b)?;
         if vault_value <= FEE_SATS * 2 {
             return Err(BitvmError::InvalidInput("vault value too small".into()));
         }
         let op = keys.operator.compressed_pubkey();
         let setup = keys.setup.pubkeys();
         let rec = keys.recovery.compressed_pubkey();
-        let vault_script = vault_script(&op, setup, &rec, T_RECOVER, &claim_pk)?;
-        let assert_script = assert_script(&op, setup, T_CHALLENGE, &claim_pk)?;
+        let vault_script = vault_script(&op, setup, &rec, T_RECOVER, &claim_pk, operands)?;
+        let assert_script = assert_script(&op, setup, T_CHALLENGE, &claim_pk, operands)?;
         let vault_spk = p2wsh_spk(&vault_script);
         let assert_spk = p2wsh_spk(&assert_script);
 
@@ -113,6 +117,7 @@ impl VaultGraph {
             assert_script,
             assert_spk,
             claim_pk,
+            operands,
             vault,
             vault_value,
             setup_assert_sigs,
@@ -188,12 +193,7 @@ pub fn build_assert_tx(
         graph.vault_value - FEE_SATS,
         graph.assert_spk.clone(),
     );
-    let op_sig = sign_operator(
-        &tx,
-        &graph.vault_script,
-        graph.vault_value,
-        &keys.operator,
-    )?;
+    let op_sig = sign_operator(&tx, &graph.vault_script, graph.vault_value, &keys.operator)?;
     let mut witness = claim_preimages_for_witness(openings);
     witness.push(op_sig);
     push_setup_sigs(&mut witness, &graph.setup_assert_sigs);
@@ -213,12 +213,7 @@ pub fn build_operator_bypass_tx(
         graph.vault_value - FEE_SATS,
         payout_spk(keys),
     );
-    let op_sig = sign_operator(
-        &tx,
-        &graph.vault_script,
-        graph.vault_value,
-        &keys.operator,
-    )?;
+    let op_sig = sign_operator(&tx, &graph.vault_script, graph.vault_value, &keys.operator)?;
     tx.inputs[0].witness = vec![op_sig, vec![0x01], graph.vault_script.clone()];
     Ok(tx)
 }
@@ -270,10 +265,16 @@ pub fn build_recover_tx(
 pub fn open_claim(
     secret: &crate::lamport::LamportSecret,
     claim: &AddClaim,
+    operands: BoundOperands,
 ) -> Result<LamportSignature, BitvmError> {
     if !claim.in_range() {
         return Err(BitvmError::InvalidInput(
-            "ADD claim operands exceed the 3/4/5-bit Script range".into(),
+            "ADD claim values exceed the 3/4/5-bit Script range".into(),
+        ));
+    }
+    if !claim.matches_operands(operands) {
+        return Err(BitvmError::InvalidInput(
+            "ADD claim operands do not match the values committed at setup".into(),
         ));
     }
     secret.sign_bits(&claim.bits())

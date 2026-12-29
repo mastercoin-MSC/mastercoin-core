@@ -4,9 +4,9 @@
 use std::process::Command;
 
 use mastercoin_bitvm::{
-    build_assert_tx, build_disprove_tx, build_operator_bypass_tx, build_payout_tx, build_recover_tx,
-    open_claim, verify_p2wsh_spend, AddClaim, LamportSecret, RoleKeys, VaultGraph, FEE_SATS,
-    T_CHALLENGE, T_RECOVER,
+    build_assert_tx, build_disprove_tx, build_operator_bypass_tx, build_payout_tx,
+    build_recover_tx, open_claim, verify_p2wsh_spend, AddClaim, BoundOperands, LamportSecret,
+    RoleKeys, VaultGraph, FEE_SATS, T_CHALLENGE, T_RECOVER,
 };
 use mastercoin_wire::address::{Address, AddressKind};
 use mastercoin_wire::hash::sha256;
@@ -59,7 +59,10 @@ fn fund_vault(script: &[u8]) -> (OutPoint, u64) {
     let txid_hex = cli(&["-rpcwallet=bitvm", "sendtoaddress", &addr, "0.001"]).expect("fund vault");
     mine(1);
     let raw = cli(&["getrawtransaction", &txid_hex, "true"]).unwrap();
-    let vout = find_vout(&raw, &hex::encode(&mastercoin_bitvm::script::p2wsh_spk(script)));
+    let vout = find_vout(
+        &raw,
+        &hex::encode(&mastercoin_bitvm::script::p2wsh_spk(script)),
+    );
     let mut txid = hex::decode(&txid_hex).unwrap();
     txid.reverse();
     let mut id = [0u8; 32];
@@ -99,7 +102,13 @@ fn reject_reason(tx_hex: &str) -> String {
 
 fn mine(n: u32) {
     let addr = cli(&["-rpcwallet=bitvm", "getnewaddress"]).unwrap();
-    cli(&["-rpcwallet=bitvm", "generatetoaddress", &n.to_string(), &addr]).unwrap();
+    cli(&[
+        "-rpcwallet=bitvm",
+        "generatetoaddress",
+        &n.to_string(),
+        &addr,
+    ])
+    .unwrap();
 }
 
 fn script_reject(reason: &str) -> bool {
@@ -108,22 +117,23 @@ fn script_reject(reason: &str) -> bool {
         || reason.contains("non-mandatory-script-verify-flag")
 }
 
-fn prepare(
-    keys: &RoleKeys,
-    secret: &LamportSecret,
-) -> (VaultGraph, OutPoint, u64) {
+fn operands() -> BoundOperands {
+    BoundOperands::new(5, 6).unwrap()
+}
+
+fn prepare(keys: &RoleKeys, secret: &LamportSecret) -> (VaultGraph, OutPoint, u64) {
     let claim_pk = secret.public_key();
-    let vault_script =
-        mastercoin_bitvm::script::vault_script(
-            &keys.operator.compressed_pubkey(),
-            keys.setup.pubkeys(),
-            &keys.recovery.compressed_pubkey(),
-            T_RECOVER,
-            &claim_pk,
-        )
-        .unwrap();
+    let vault_script = mastercoin_bitvm::script::vault_script(
+        &keys.operator.compressed_pubkey(),
+        keys.setup.pubkeys(),
+        &keys.recovery.compressed_pubkey(),
+        T_RECOVER,
+        &claim_pk,
+        operands(),
+    )
+    .unwrap();
     let (vault, value) = fund_vault(&vault_script);
-    let graph = VaultGraph::presign(keys, claim_pk, vault.clone(), value).unwrap();
+    let graph = VaultGraph::presign(keys, claim_pk, operands(), vault.clone(), value).unwrap();
     (graph, vault, value)
 }
 
@@ -171,7 +181,7 @@ fn regtest_branch_table_and_optimistic_dispute() {
     assert!(script_reject(&reason), "{reason}");
 
     let (honest_graph, _, _) = prepare(&keys, &secret);
-    let honest_open = open_claim(&secret, &AddClaim::honest(5, 6)).unwrap();
+    let honest_open = open_claim(&secret, &AddClaim::honest(operands()), operands()).unwrap();
     let (assert_out, v1) = assert_claim(&keys, &honest_graph, &honest_open);
     let payout = build_payout_tx(&keys, &honest_graph, assert_out.clone(), v1).unwrap();
     let reason = reject_reason(&hex::encode(&payout.serialize()));
@@ -193,14 +203,56 @@ fn regtest_branch_table_and_optimistic_dispute() {
         b: 6,
         c: 20,
     };
-    let cheat_open = open_claim(&secret, &cheat).unwrap();
+    let cheat_open = open_claim(&secret, &cheat, operands()).unwrap();
     let (cheat_out, vbad) = assert_claim(&keys, &cheat_graph, &cheat_open);
-    let early_cheat_payout =
-        build_payout_tx(&keys, &cheat_graph, cheat_out.clone(), vbad).unwrap();
+    let early_cheat_payout = build_payout_tx(&keys, &cheat_graph, cheat_out.clone(), vbad).unwrap();
     let reason = reject_reason(&hex::encode(&early_cheat_payout.serialize()));
     assert!(reason.contains("non-BIP68-final"), "{reason}");
-    let disprove =
-        build_disprove_tx(&keys, &cheat_graph, cheat_out, vbad, &cheat_open).unwrap();
+    let disprove = build_disprove_tx(&keys, &cheat_graph, cheat_out, vbad, &cheat_open).unwrap();
     send(&hex::encode(&disprove.serialize())).expect("false claim disproved");
     mine(1);
+
+    // Same claimed sum c = 11 is honest for 5+6 and false for 4+6. Script
+    // uses the operands committed at setup, not values chosen at Assert.
+    let other = BoundOperands::new(4, 6).unwrap();
+    let other_pk = secret.public_key();
+    let other_vault_script = mastercoin_bitvm::script::vault_script(
+        &keys.operator.compressed_pubkey(),
+        keys.setup.pubkeys(),
+        &keys.recovery.compressed_pubkey(),
+        T_RECOVER,
+        &other_pk,
+        other,
+    )
+    .unwrap();
+    let (other_vault, other_value) = fund_vault(&other_vault_script);
+    let other_graph =
+        VaultGraph::presign(&keys, other_pk, other, other_vault, other_value).unwrap();
+    let claim_11 = AddClaim {
+        property_id: 1,
+        a: 4,
+        b: 6,
+        c: 11,
+    };
+    assert!(!claim_11.is_correct_add());
+    let open_11 = open_claim(&secret, &claim_11, other).unwrap();
+    let (other_out, other_v) = assert_claim(&keys, &other_graph, &open_11);
+    let other_disprove =
+        build_disprove_tx(&keys, &other_graph, other_out, other_v, &open_11).unwrap();
+    send(&hex::encode(&other_disprove.serialize()))
+        .expect("c=11 disproved against setup operands 4+6");
+    mine(1);
+
+    let mismatch = AddClaim {
+        property_id: 1,
+        a: 5,
+        b: 6,
+        c: 11,
+    };
+    let err = open_claim(&secret, &mismatch, other).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("do not match the values committed at setup"),
+        "{err}"
+    );
 }
