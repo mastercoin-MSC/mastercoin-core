@@ -54,13 +54,18 @@ policy_commitment = SHA256(
 
 - `policy_document_hash` is `SHA256(policy document bytes)`.
 - The holder **never** sends the document to the verifier.
-- The underwriter copies the same `policy_commitment` into the signed
-  `CoverageAttestation`.
-- The verifier accepts only when the holder-presented commitment equals the
-  underwriter-signed commitment (constant-time equality).
+- The holder presents the opening `(holder_pubkey, policy_document_hash, salt)`.
+  The verifier recomputes `policy_commitment` and requires it to equal both
+  the presented commitment and the underwriter-signed commitment.
+- Copying the public commitment out of the attestation is not a holder proof.
 
-A mismatched holder commitment fails closed. Knowing `policy_commitment` does
-not recover the document or the salt.
+A mismatched holder commitment or opening fails closed. Knowing
+`policy_commitment` does not recover the document or the salt.
+
+The opening is a bearer secret: anyone who obtains
+`(holder_pubkey, policy_document_hash, salt)` plus a live attestation triple
+can present coverage until expiry or revocation. Salt MUST be 32 bytes of
+CSPRNG entropy.
 
 ### 2.2 Underwriter side — signed coverage, reserve, and revocation
 
@@ -134,6 +139,10 @@ Verifier rules (all fail-closed):
 The reserve evidence itself stays off-chain. Only `assets_commitment` and
 `reserve_floor` are verified.
 
+This is an attestation of a per-policy floor, not a solvency proof. One
+`ReserveProof` can be bound into many policies, each up to the full floor.
+`ReserveProof.epoch` MUST equal `CoverageAttestation.revocation_epoch`.
+
 ---
 
 ## 5. Instant revocation / lapse bitmap
@@ -161,9 +170,16 @@ corresponding bit is `1`. If `policy_index >= bit_len`, verification fails
 closed (unknown index is not treated as active).
 
 The underwriter publishes a new signed bitmap (higher `epoch`) to lapse a
-policy instantly. Verifiers MUST use the latest bitmap whose epoch is `>=`
-the attestation epoch; an attestation whose `revocation_epoch` is behind the
-registry epoch fails closed.
+policy instantly. Verifiers MUST pin freshness from a trusted channel:
+
+- `UnderwriterRegistry`: underwriter registered; presented epoch equals the
+  registered latest epoch; presented `merkle_root` equals the registered root.
+  `register` rejects a same-epoch root change.
+- Or a host-supplied `FreshnessAnchor` (`min_revocation_epoch` +
+  `expected_merkle_root`) that the presented bitmap MUST match exactly.
+
+A presenter-supplied triple with no host pin fails closed. Yesterday's
+epoch-matched bitmap cannot satisfy a pin taken from a newer publication.
 
 ---
 
@@ -177,10 +193,11 @@ registry epoch fails closed.
 4. Signed `RevocationBitmap` verifies; epochs match; `policy_index` is in range
    and the bit is clear.
 5. `coverage_ceiling >= requested_amount` (under-insured escrow / claim rejects).
-6. Holder `policy_commitment` equals the attestation commitment.
-7. `ReserveProof` recomputes, verifies, and matches `reserve_floor_commitment`.
-8. If an `UnderwriterRegistry` is supplied, the underwriter is registered and
-   the presented revocation epoch is not stale relative to the registry.
+6. Holder opening recomputes `policy_commitment` and matches the attestation.
+7. `ReserveProof` recomputes, verifies, matches `reserve_floor_commitment`,
+   and `ReserveProof.epoch == CoverageAttestation.revocation_epoch`.
+8. Freshness is mandatory: either a registered `UnderwriterRegistry` pin or a
+   host `FreshnessAnchor`. Missing, stale, or root-mismatched pins reject.
 
 Any error returns `Err`. There is no anonymous fallback and no "treat as
 uninsured but continue" path.
@@ -217,11 +234,12 @@ require coverage before releasing a tranche that depends on insured work or
 Certified & Insured Arbiter performance:
 
 1. Parties agree `requested_amount` = milestone or claim value.
-2. Holder presents `policy_commitment`.
+2. Holder presents the commitment opening (not the policy document).
 3. Underwriter (or the arbiter acting as surety) presents
    `CoverageAttestation` + `ReserveProof` + current `RevocationBitmap`.
-4. The escrow agent calls `verify_coverage_attestation`. Reject ⇒ the
-   insured-release path is unavailable; ordinary timeout refund still applies.
+4. The escrow agent supplies a freshness pin and calls
+   `verify_coverage_attestation`. Reject ⇒ the insured-release path is
+   unavailable; ordinary timeout refund still applies.
 5. Optional: require a confirmed `MCCV1` Class C output whose `state_root`
    matches the presented reserve + bitmap + attestation digest.
 
@@ -253,6 +271,11 @@ wasm_verify_coverage_attestation(params_json) -> {"ok":true,...} | {"ok":false,"
 
 The entrypoint uses the same fail-closed Rust verifier. JSON integers are
 parsed as `u64` (no IEEE-754 truncation). Hex fields are fixed-width.
+
+The host MUST supply `min_revocation_epoch` and
+`expected_revocation_merkle_root_hex` from a trusted channel, plus the holder
+opening (`holder_pubkey_hex`, `policy_document_hash_hex`, `holder_salt_hex`).
+The presenter-supplied triple alone is not sufficient.
 
 ---
 

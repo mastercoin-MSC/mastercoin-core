@@ -223,6 +223,11 @@ impl UnderwriterRegistry {
             if latest_revocation_epoch < prev.latest_revocation_epoch {
                 return Err("registry epoch must not move backwards".to_string());
             }
+            if latest_revocation_epoch == prev.latest_revocation_epoch
+                && latest_merkle_root != prev.latest_merkle_root
+            {
+                return Err("same-epoch registry merkle_root change rejected".to_string());
+            }
         }
         self.entries.insert(
             underwriter_pubkey,
@@ -234,13 +239,25 @@ impl UnderwriterRegistry {
         Ok(())
     }
 
-    pub fn check_attestation(&self, attestation: &CoverageAttestation) -> Result<(), String> {
+    pub fn check_bitmap(
+        &self,
+        attestation: &CoverageAttestation,
+        bitmap: &RevocationBitmap,
+    ) -> Result<(), String> {
         let rec = self
             .entries
             .get(&attestation.underwriter_pubkey)
             .ok_or_else(|| "underwriter is not registered".to_string())?;
-        if attestation.revocation_epoch < rec.latest_revocation_epoch {
+        if attestation.revocation_epoch < rec.latest_revocation_epoch
+            || bitmap.epoch < rec.latest_revocation_epoch
+        {
             return Err("stale revocation epoch".to_string());
+        }
+        if bitmap.epoch != rec.latest_revocation_epoch {
+            return Err("presented revocation epoch is not the registered latest".to_string());
+        }
+        if bitmap.merkle_root != rec.latest_merkle_root {
+            return Err("presented revocation merkle_root does not match registry".to_string());
         }
         Ok(())
     }

@@ -12,8 +12,8 @@ pub mod underwriter_registry;
 
 pub use coverage_attestation::{
     holder_policy_commitment, sign_coverage_attestation, verify_coverage_attestation,
-    verify_coverage_attestation_json, CoverageAttestation, CoverageVerifyRequest,
-    COVERAGE_ATTEST_TAG, COVERAGE_PROFILE_V1,
+    verify_coverage_attestation_json, CoverageAttestation, CoverageVerifyRequest, FreshnessAnchor,
+    HolderOpening, COVERAGE_ATTEST_TAG, COVERAGE_PROFILE_V1,
 };
 pub use l1_anchor::{
     coverage_state_root, decode_mccv1, encode_mccv1, CoverageL1Anchor, MCCV1_MAGIC, MCCV1_VERSION,

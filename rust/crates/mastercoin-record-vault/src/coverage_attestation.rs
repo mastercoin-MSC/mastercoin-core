@@ -30,6 +30,23 @@ pub struct CoverageAttestation {
     pub signature_der: Vec<u8>,
 }
 
+/// Holder opening of the hiding commitment. The policy document itself is
+/// never an input; possession of this opening is the holder-side proof.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HolderOpening {
+    pub holder_pubkey: [u8; 33],
+    pub policy_document_hash: [u8; 32],
+    pub salt: [u8; 32],
+}
+
+/// Host-supplied freshness pin from a trusted channel (not the presenter).
+/// The presented bitmap epoch and Merkle root MUST match this pin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FreshnessAnchor {
+    pub min_revocation_epoch: u64,
+    pub expected_merkle_root: [u8; 32],
+}
+
 /// Inputs required by the fail-closed verifier.
 #[derive(Debug, Clone)]
 pub struct CoverageVerifyRequest<'a> {
@@ -37,9 +54,11 @@ pub struct CoverageVerifyRequest<'a> {
     pub reserve_proof: &'a ReserveProof,
     pub revocation: &'a RevocationBitmap,
     pub holder_policy_commitment: [u8; 32],
+    pub holder_opening: &'a HolderOpening,
     pub requested_amount: u64,
     pub now_unix: u64,
     pub registry: Option<&'a UnderwriterRegistry>,
+    pub freshness: Option<&'a FreshnessAnchor>,
 }
 
 fn is_zero32(b: &[u8; 32]) -> bool {
@@ -173,6 +192,15 @@ pub fn verify_coverage_attestation(req: &CoverageVerifyRequest<'_>) -> Result<()
     if is_zero32(&req.holder_policy_commitment) {
         return Err("holder policy commitment must not be all-zero".to_string());
     }
+    let opened = holder_policy_commitment(
+        &req.holder_opening.holder_pubkey,
+        &att.policy_id,
+        &req.holder_opening.policy_document_hash,
+        &req.holder_opening.salt,
+    )?;
+    if !ct_eq32(&opened, &req.holder_policy_commitment) {
+        return Err("holder opening does not match presented commitment".to_string());
+    }
     if !ct_eq32(&req.holder_policy_commitment, &att.policy_commitment) {
         return Err("mismatched holder policy commitment".to_string());
     }
@@ -180,6 +208,9 @@ pub fn verify_coverage_attestation(req: &CoverageVerifyRequest<'_>) -> Result<()
     verify_reserve_proof(req.reserve_proof)?;
     if req.reserve_proof.underwriter_pubkey != att.underwriter_pubkey {
         return Err("reserve proof underwriter mismatch".to_string());
+    }
+    if req.reserve_proof.epoch != att.revocation_epoch {
+        return Err("reserve proof epoch mismatch".to_string());
     }
     if !ct_eq32(&req.reserve_proof.commitment, &att.reserve_floor_commitment) {
         return Err("tampered reserve commitment".to_string());
@@ -199,8 +230,31 @@ pub fn verify_coverage_attestation(req: &CoverageVerifyRequest<'_>) -> Result<()
         return Err("revoked or lapsed policy".to_string());
     }
 
-    if let Some(registry) = req.registry {
-        registry.check_attestation(att)?;
+    match (req.registry, req.freshness) {
+        (None, None) => {
+            return Err(
+                "freshness required: supply UnderwriterRegistry or FreshnessAnchor".to_string(),
+            );
+        }
+        (Some(registry), _) => registry.check_bitmap(att, req.revocation)?,
+        (None, Some(fresh)) => {
+            if fresh.min_revocation_epoch == 0 {
+                return Err("min_revocation_epoch must be >= 1".to_string());
+            }
+            if req.revocation.epoch < fresh.min_revocation_epoch
+                || att.revocation_epoch < fresh.min_revocation_epoch
+            {
+                return Err("stale revocation bitmap".to_string());
+            }
+            if req.revocation.epoch != fresh.min_revocation_epoch {
+                return Err("presented revocation epoch is not the pinned latest".to_string());
+            }
+            if !ct_eq32(&req.revocation.merkle_root, &fresh.expected_merkle_root) {
+                return Err(
+                    "presented revocation merkle_root does not match freshness pin".to_string(),
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -237,6 +291,27 @@ pub fn verify_coverage_attestation_json(params_json: &str) -> Result<String, Str
         &json_req_str(params_json, "holder_policy_commitment_hex")?,
         "holder_policy_commitment_hex",
     )?;
+    let holder_opening = HolderOpening {
+        holder_pubkey: parse_hex_fixed::<33>(
+            &json_req_str(params_json, "holder_pubkey_hex")?,
+            "holder_pubkey_hex",
+        )?,
+        policy_document_hash: parse_hex_fixed::<32>(
+            &json_req_str(params_json, "policy_document_hash_hex")?,
+            "policy_document_hash_hex",
+        )?,
+        salt: parse_hex_fixed::<32>(
+            &json_req_str(params_json, "holder_salt_hex")?,
+            "holder_salt_hex",
+        )?,
+    };
+    let freshness = FreshnessAnchor {
+        min_revocation_epoch: json_req_u64(params_json, "min_revocation_epoch")?,
+        expected_merkle_root: parse_hex_fixed::<32>(
+            &json_req_str(params_json, "expected_revocation_merkle_root_hex")?,
+            "expected_revocation_merkle_root_hex",
+        )?,
+    };
 
     let attestation = CoverageAttestation {
         underwriter_pubkey: parse_hex_fixed::<33>(
@@ -326,9 +401,11 @@ pub fn verify_coverage_attestation_json(params_json: &str) -> Result<String, Str
         reserve_proof: &reserve_proof,
         revocation: &revocation,
         holder_policy_commitment,
+        holder_opening: &holder_opening,
         requested_amount,
         now_unix,
         registry: None,
+        freshness: Some(&freshness),
     })?;
 
     Ok(format!(
