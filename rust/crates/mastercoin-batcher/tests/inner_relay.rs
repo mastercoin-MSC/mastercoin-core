@@ -27,12 +27,26 @@ fn digest_seed(tag: u32) -> StarkDigest {
     ])
 }
 
-fn sample_msc_shield(
+fn distinct_root(i: u32) -> [u8; 32] {
+    StarkDigest([
+        (i.wrapping_mul(17).wrapping_add(1)) % BABY_BEAR_P,
+        (i.wrapping_mul(31).wrapping_add(2)) % BABY_BEAR_P,
+        (i.wrapping_mul(47).wrapping_add(3)) % BABY_BEAR_P,
+        (i.wrapping_mul(61).wrapping_add(4)) % BABY_BEAR_P,
+        (i.wrapping_mul(73).wrapping_add(5)) % BABY_BEAR_P,
+        (i.wrapping_mul(89).wrapping_add(6)) % BABY_BEAR_P,
+        (i.wrapping_mul(101).wrapping_add(7)) % BABY_BEAR_P,
+        (i.wrapping_mul(113).wrapping_add(8)) % BABY_BEAR_P,
+    ])
+    .to_bytes()
+}
+
+fn sample_msc_shield_with_root(
     net: LedgerNetwork,
     seed: u8,
     amount: u64,
+    root: [u8; 32],
 ) -> (mastercoin_ledger_core::PrivateTransferStatement, Vec<u8>) {
-    let root = empty_root(net).to_bytes();
     let (_sk, pk) = keypair_from_seed(net, &[seed; 32]);
     let mut acct: AccountId = [0x02u8; 33];
     acct[1] = seed;
@@ -70,6 +84,37 @@ fn sample_msc_shield(
         &wit,
     )
     .expect("local P3I3 prove for MSC")
+}
+
+fn sample_msc_shield(
+    net: LedgerNetwork,
+    seed: u8,
+    amount: u64,
+) -> (mastercoin_ledger_core::PrivateTransferStatement, Vec<u8>) {
+    sample_msc_shield_with_root(net, seed, amount, empty_root(net).to_bytes())
+}
+
+fn relay_for_n(n: usize) -> InnerProofRelay {
+    InnerProofRelay::with_limits(
+        LedgerNetwork::Regtest,
+        60,
+        n.max(1) + 4,
+        n.max(1) + 4,
+        MAX_INNER_STARK_PROOF_BYTES * (n.max(1) + 4),
+    )
+    .unwrap()
+}
+
+fn enqueue_distinct_roots(relay: &mut InnerProofRelay, n: usize) {
+    let net = LedgerNetwork::Regtest;
+    for i in 0..n {
+        let seed = 0x70u8.wrapping_add(i as u8);
+        let (stmt, proof) =
+            sample_msc_shield_with_root(net, seed, 50_000 + i as u64, distinct_root(i as u32 + 1));
+        relay
+            .submit(stmt, proof, &format!("peer-{i}"), 300 + i as u64)
+            .unwrap_or_else(|e| panic!("enqueue distinct root {i}: {e}"));
+    }
 }
 
 fn dummy_statement() -> mastercoin_ledger_core::PrivateTransferStatement {
@@ -235,4 +280,70 @@ fn relay_handoff_to_existing_p3a3_aggregator() {
     // the proof bytes, but duplicate detection is by nullifier.
     let err = relay.submit(stmt1, proof1b, "alice", 202).unwrap_err();
     assert_eq!(err, InnerRelayError::Duplicate);
+}
+
+fn drain_until_empty(relay: &mut InnerProofRelay) -> usize {
+    let mut folds = 0usize;
+    while relay.queued_len() > 0 {
+        let before = relay.queued_len();
+        let agg = relay
+            .drain_and_aggregate()
+            .unwrap_or_else(|e| panic!("fold {folds} failed with {before} queued: {e}"));
+        assert_eq!(&agg[..4], &AGG_PROOF_MAGIC);
+        assert!(
+            relay.queued_len() < before,
+            "fold must drain at least one queued item"
+        );
+        folds += 1;
+        assert!(folds <= 4, "queue failed to drain");
+    }
+    folds
+}
+
+#[test]
+fn relay_drain_empty_queue_is_boundary_zero() {
+    let mut relay = InnerProofRelay::new(LedgerNetwork::Regtest).unwrap();
+    assert_eq!(relay.queued_len(), 0);
+    assert_eq!(
+        relay.drain_and_aggregate().unwrap_err(),
+        InnerRelayError::Invalid(LedgerError::InvalidPrivateStatement)
+    );
+    assert_eq!(relay.queued_len(), 0);
+}
+
+#[test]
+fn relay_drain_eight_distinct_roots_in_one_fold() {
+    let mut relay = relay_for_n(8);
+    enqueue_distinct_roots(&mut relay, 8);
+    assert_eq!(relay.queued_len(), 8);
+    let folds = drain_until_empty(&mut relay);
+    assert_eq!(folds, 1, "MAX_BATCH_ROOTS=8 must fold in one drain");
+    assert_eq!(relay.queued_bytes(), 0);
+}
+
+#[test]
+fn relay_drain_nine_distinct_roots_without_wedging() {
+    let mut relay = relay_for_n(9);
+    enqueue_distinct_roots(&mut relay, 9);
+    assert_eq!(relay.queued_len(), 9);
+    let first = relay
+        .drain_and_aggregate()
+        .expect("first fold of 8 roots must succeed");
+    assert_eq!(&first[..4], &AGG_PROOF_MAGIC);
+    assert_eq!(relay.queued_len(), 1, "9th root stays for the next fold");
+    let folds = 1 + drain_until_empty(&mut relay);
+    assert_eq!(folds, 2);
+    assert_eq!(relay.queued_len(), 0);
+    assert_eq!(relay.queued_bytes(), 0);
+}
+
+#[test]
+fn relay_drain_sixteen_distinct_roots_without_wedging() {
+    let mut relay = relay_for_n(16);
+    enqueue_distinct_roots(&mut relay, 16);
+    assert_eq!(relay.queued_len(), 16);
+    let folds = drain_until_empty(&mut relay);
+    assert_eq!(folds, 2, "16 distinct roots drain as two 8-root folds");
+    assert_eq!(relay.queued_len(), 0);
+    assert_eq!(relay.queued_bytes(), 0);
 }

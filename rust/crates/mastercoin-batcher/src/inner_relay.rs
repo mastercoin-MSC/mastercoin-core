@@ -16,7 +16,9 @@
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
 
-use mastercoin_ledger_core::{LedgerError, LedgerNetwork, PrivateTransferStatement, EMPTY_LEAF};
+use mastercoin_ledger_core::{
+    LedgerError, LedgerNetwork, PrivateTransferStatement, EMPTY_LEAF, MAX_BATCH_ROOTS,
+};
 use mastercoin_stark::inner_codec::INNER_PROOF_MAGIC;
 use mastercoin_stark::params::MAX_INNER_STARK_PROOF_BYTES;
 use mastercoin_stark::public_inputs::validate_statement_shape;
@@ -232,17 +234,24 @@ impl InnerProofRelay {
         Ok(())
     }
 
-    /// Drain up to [`MAX_RECURSIVE_AGG_BATCH`] verified items and fold
-    /// them with the existing `P3A3` aggregator. On aggregator failure
-    /// the items stay queued. Seen nullifiers/commitments are retained
-    /// after a successful handoff so the same spend cannot be replayed.
+    /// Drain a FIFO prefix that fits both [`MAX_RECURSIVE_AGG_BATCH`]
+    /// and [`MAX_BATCH_ROOTS`], then fold it with the existing `P3A3`
+    /// aggregator. A 9th distinct snapshot root starts the next fold
+    /// instead of wedging the queue. On aggregator failure the items
+    /// stay queued. Seen nullifiers/commitments are retained after a
+    /// successful handoff so the same spend cannot be replayed.
     pub fn drain_and_aggregate(&mut self) -> Result<Vec<u8>, InnerRelayError> {
         if self.queue.is_empty() {
             return Err(InnerRelayError::Invalid(
                 LedgerError::InvalidPrivateStatement,
             ));
         }
-        let n = self.queue.len().min(MAX_RECURSIVE_AGG_BATCH);
+        let n = self.next_fold_len();
+        if n == 0 {
+            return Err(InnerRelayError::Invalid(
+                LedgerError::InvalidPrivateStatement,
+            ));
+        }
         let entries: Vec<(PrivateTransferStatement, Vec<u8>)> = self
             .queue
             .iter()
@@ -263,6 +272,29 @@ impl InnerProofRelay {
             }
         }
         Ok(agg)
+    }
+
+    /// Longest FIFO prefix that the aggregator will accept: at most
+    /// [`MAX_RECURSIVE_AGG_BATCH`] items and [`MAX_BATCH_ROOTS`] distinct
+    /// snapshot roots. Always at least 1 when the queue is non-empty,
+    /// because each queued statement carries exactly one root.
+    fn next_fold_len(&self) -> usize {
+        let mut roots: HashSet<[u8; 32]> = HashSet::new();
+        let mut n = 0usize;
+        for item in &self.queue {
+            if n >= MAX_RECURSIVE_AGG_BATCH {
+                break;
+            }
+            let root = item.statement.merkle_root;
+            if !roots.contains(&root) {
+                if roots.len() >= MAX_BATCH_ROOTS {
+                    break;
+                }
+                roots.insert(root);
+            }
+            n += 1;
+        }
+        n
     }
 
     fn reject_duplicates(
