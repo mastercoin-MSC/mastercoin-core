@@ -328,7 +328,7 @@ impl SwapJournalRecord {
         // The record's own floor wins. A caller-supplied proof floor cannot
         // lower the scrub below the swap's configured confirmation requirement,
         // and never below the 6-confirmation settlement floor.
-        let floor = self.btc_min_confs.max(6);
+        let floor = crate::live::effective_btc_sweep_min_confs(self.btc_min_confs);
         if proof.confirmations < floor {
             return Err(SwapError::InsufficientConfirmations {
                 have: proof.confirmations,
@@ -1268,25 +1268,19 @@ mod tests {
                 .is_err(),
             "a proof for another outpoint must not scrub this record"
         );
-        let shallow = ConfirmedSpendProof::from_observed(
+        let proof5 = ConfirmedSpendProof::from_observed(
             "cc".repeat(32),
             5,
             1,
             vec![("aa".repeat(32), 1)],
-        );
-        assert!(shallow.is_err() || {
-            // from_observed still accepts the caller's floor; scrub enforces the record floor.
-            let proof5 = ConfirmedSpendProof::from_observed(
-                "cc".repeat(32),
-                5,
-                1,
-                vec![("aa".repeat(32), 1)],
-            )
-            .unwrap();
+        )
+        .expect("caller floor of 1 still mints a 5-conf proof");
+        assert!(
             journal
                 .scrub_secrets_after_confirmed_spend(&gated.swap_id, &proof5)
-                .is_err()
-        });
+                .is_err(),
+            "scrub must enforce the record confirmation floor, not the caller floor"
+        );
         journal
             .scrub_secrets_after_confirmed_spend(&gated.swap_id, &proof)
             .expect("confirmed scrub");

@@ -578,11 +578,6 @@ fn parse_id(hex_id: &str) -> [u8; 32] {
     raw.try_into().unwrap()
 }
 
-fn run_cli_allow_fail(args: &[&str]) -> String {
-    let out = Command::new(cli()).args(args).output().expect("cli");
-    String::from_utf8_lossy(&out.stdout).to_string()
-}
-
 fn confirm_received(wallet: &MoneroWalletRpcClient, filename: &str, txid: &str) -> (u64, u64) {
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {

@@ -25,15 +25,11 @@ export CARGO_PROFILE_RELEASE_LTO=off
 
 require_test_ran() {
   local log="$1" name="$2"
-  if grep -q "running 0 tests" "$log" || grep -q "0 passed" "$log" && ! grep -q "[1-9][0-9]* passed" "$log"; then
-    echo "$name did not run" >&2
-    exit 1
-  fi
-  if grep -Eq "test result:.*[1-9][0-9]* ignored" "$log" && ! grep -Eq "test .* ok" "$log"; then
+  if grep -q "SKIP:" "$log"; then
     echo "$name was skipped" >&2
     exit 1
   fi
-  grep -Eq "test result: ok\. [1-9][0-9]* passed" "$log" || { echo "$name did not report a passing test" >&2; exit 1; }
+  grep -Eq "test result: ok\. [1-9]" "$log" || { echo "$name did not report a passing test" >&2; exit 1; }
 }
 
 need() { command -v "$1" >/dev/null 2>&1 || { echo "missing $1" >&2; exit 1; }; }
@@ -161,7 +157,7 @@ echo "[live-slice] taker_unlocked=$TAKER_UNLOCKED taker=$TAKER_ADDR"
 if [[ "$ONLY" != "btc-xmr" ]]; then
   echo "[live-slice] forge escrow tests"
   ( cd "$ROOT/contracts/evm" && forge test ) | tee "$LOG_DIR/forge.log"
-  grep -q "12 tests passed\|passed" "$LOG_DIR/forge.log" || { echo "forge tests did not run" >&2; exit 1; }
+  grep -Eq "[1-9][0-9]* tests passed" "$LOG_DIR/forge.log" || { echo "forge tests did not run" >&2; exit 1; }
   echo "[live-slice] Anvil USDT/XMR rehearsal"
   cargo test --release --manifest-path "$ROOT/rust/Cargo.toml" -p mastercoin-swap \
     --test evm_anvil_usdt_xmr_rehearsal -- --nocapture | tee "$LOG_DIR/anvil.log"

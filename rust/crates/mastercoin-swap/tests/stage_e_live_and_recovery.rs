@@ -232,7 +232,10 @@ fn test_stage_e_crash_recovery_witness_extraction_xmr_sweep_and_csv_refund() {
             let start = body.find(r#"["#).unwrap() + 2;
             let end = body[start..].find('"').unwrap() + start;
             let raw_hex = body[start..end].to_string();
-            let txid = hex::encode(&sha256(raw_hex.as_bytes()));
+            let raw = hex::decode(&raw_hex).expect("broadcast hex");
+            let txid = mastercoin_wire::Transaction::deserialize(&raw)
+                .expect("broadcast tx")
+                .txid_hex();
             st.utxo_present = false;
             st.broadcast_txs.push((txid.clone(), raw_hex));
             return format!(r#"{{"result":"{txid}","error":null,"id":"mastercoin-swap"}}"#);

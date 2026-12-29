@@ -1,6 +1,5 @@
-//! Regression coverage for the #1031 follow-up fixes: proof-to-record binding,
-//! 65-byte claim signatures, preflight argv redaction, bounded DLEQ reads, and
-//! `--hold-before-claim` refused outside regtest.
+//! Regression coverage for the #1031 follow-up fixes: preflight argv redaction,
+//! bounded DLEQ reads, and `--hold-before-claim` refused outside regtest.
 
 use std::fs;
 use std::process::Command;
@@ -21,8 +20,44 @@ fn preflight_parse_errors_do_not_echo_raw_argv_and_dleq_files_are_bounded() {
     fs::create_dir_all(&dir).unwrap();
     let path = dir.join("proof.bin");
     fs::write(&path, vec![0u8; 20_000]).unwrap();
+    let z32 = "11".repeat(32);
+    let z33 = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798".to_string();
     let out = Command::new(bin)
-        .args(["btc-msc", "--dleq-proof", path.to_str().unwrap()])
+        .args([
+            "btc-msc",
+            "--current-btc-height",
+            "100",
+            "--btc-sats",
+            "100000",
+            "--btc-csv-blocks",
+            "144",
+            "--btc-maker-internal-xonly",
+            &z32,
+            "--btc-maker-refund-xonly",
+            &z32,
+            "--adaptor-point",
+            &z33,
+            "--btc-refund-dest",
+            "bc1qunused",
+            "--omni-amount",
+            "1",
+            "--omni-taker-pubkey",
+            &z33,
+            "--omni-maker-pubkey",
+            &z33,
+            "--omni-preimage-hash",
+            &z32,
+            "--omni-refund-locktime",
+            "500",
+            "--omni-claim-dest",
+            "1claim",
+            "--omni-refund-dest",
+            "1refund",
+            "--btc-funding-confirmations",
+            "1",
+            "--dleq-proof",
+            path.to_str().unwrap(),
+        ])
         .output()
         .expect("run preflight dleq");
     let err = String::from_utf8_lossy(&out.stderr);

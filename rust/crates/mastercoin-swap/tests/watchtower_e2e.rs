@@ -330,7 +330,9 @@ fn test_msc_high_01_maker_force_refund_falls_back_to_claim_sweep_and_msc_high_02
     // Real on-chain Taproot key-path claim tx (Taker claimed BTC)
     let claim_artifact = leg.claim_with_secret(&t_be).unwrap();
     let claim_tx_hex = claim_artifact.txid_or_hex;
-    let claim_txid = "22".repeat(32);
+    let claim_txid = mastercoin_wire::Transaction::deserialize(&hex::decode(&claim_tx_hex).unwrap())
+        .unwrap()
+        .txid_hex();
 
     // Real on-chain dual-key CSV Tapscript refund tx (Maker refunded BTC, revealing maker_share)
     let taker_completed_refund_sig = complete_refund_adaptor(
@@ -343,7 +345,9 @@ fn test_msc_high_01_maker_force_refund_falls_back_to_claim_sweep_and_msc_high_02
         .build_refund_dual(&taker_refund_xonly, &taker_completed_refund_sig)
         .unwrap();
     let refund_tx_hex = refund_artifact.txid_or_hex;
-    let refund_txid = "33".repeat(32);
+    let refund_txid = mastercoin_wire::Transaction::deserialize(&hex::decode(&refund_tx_hex).unwrap())
+        .unwrap()
+        .txid_hex();
 
     // Helper to spawn a minimal mock Bitcoin RPC serving a single confirmed spending tx
     let spawn_mock_btc = |spend_txid: String, spend_hex: String, tip_height: u64| {

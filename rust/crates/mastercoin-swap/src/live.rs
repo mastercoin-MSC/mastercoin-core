@@ -86,6 +86,12 @@ pub fn observe_confirmed_spend(
         .map_err(|e| SwapError::InvalidProof(format!("invalid spend tx hex: {e}")))?;
     let tx = Transaction::deserialize(&raw)
         .map_err(|e| SwapError::InvalidProof(format!("invalid spend tx: {e}")))?;
+    if tx.txid_hex() != txid {
+        return Err(SwapError::InvalidProof(format!(
+            "decoded spend transaction id {} does not match requested txid {txid}",
+            tx.txid_hex()
+        )));
+    }
     let spent_outpoints = tx
         .inputs
         .iter()
@@ -498,14 +504,14 @@ pub fn extract_secret_from_confirmed_taproot_tx_in_block(
         .ok_or_else(|| {
             SwapError::InvalidProof(format!("claim tx {claim_txid} missing Taproot witness"))
         })?;
-    if !is_taproot_schnorr_sig(sig_vec) {
+    if sig_vec.len() != 64 {
         return Err(SwapError::InvalidProof(format!(
-            "claim tx {claim_txid} witness item must be a 64-byte BIP-340 sig or 65-byte SIGHASH_ALL sig, got {} bytes",
+            "claim tx {claim_txid} witness item must be 64-byte BIP-340 sig, got {} bytes",
             sig_vec.len()
         )));
     }
     let mut sig64 = [0u8; 64];
-    sig64.copy_from_slice(&sig_vec[..64]);
+    sig64.copy_from_slice(sig_vec);
 
     if !bip340_verify(output_xonly, claim_sighash, &sig64) {
         return Err(SwapError::InvalidProof(format!(
@@ -1667,22 +1673,5 @@ pub fn extract_secret_from_shielded_pool_claim(
             return Err(SwapError::InsufficientConfirmations { have: 0, need: 1 });
         }
         thread::sleep(poll_interval);
-    }
-}
-
-#[cfg(test)]
-mod claim_witness_tests {
-    use super::is_taproot_schnorr_sig;
-
-    #[test]
-    fn accepts_64_byte_and_65_byte_sighash_all_claim_signatures() {
-        assert!(is_taproot_schnorr_sig(&[0x11; 64]));
-        let mut sighash_all = vec![0x11; 65];
-        sighash_all[64] = 0x01;
-        assert!(is_taproot_schnorr_sig(&sighash_all));
-        let mut other = vec![0x11; 65];
-        other[64] = 0x02;
-        assert!(!is_taproot_schnorr_sig(&other));
-        assert!(!is_taproot_schnorr_sig(&[0x11; 63]));
     }
 }

@@ -308,9 +308,6 @@ fn run_btc_msc(args: &[String]) -> Result<SafetyReceipt, String> {
         ],
         &["--json"],
     )?;
-    if let Some(p) = args.value("--dleq-proof") {
-        let _ = parse_dleq_proof(&p)?;
-    }
     let btc_network = parse_btc_network(
         &args.value("--btc-network").unwrap_or_else(|| "mainnet".to_string()),
     )?;
@@ -324,7 +321,7 @@ fn run_btc_msc(args: &[String]) -> Result<SafetyReceipt, String> {
     {
         "btc-first" => BtcMscFundingOrder::BtcLocksFirst,
         "omni-first" => BtcMscFundingOrder::OmniLocksFirst,
-        other => return Err(format!("invalid --funding-order '{other}' (expected btc-first|omni-first)")),
+        _ => return Err("invalid --funding-order (expected btc-first|omni-first)".into()),
     };
     let current_btc_height: u32 = args.req("--current-btc-height")?
         .parse()
