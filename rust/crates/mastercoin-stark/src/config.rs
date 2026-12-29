@@ -5,9 +5,10 @@
 //! wiring). The plain `TwoAdicFriPcs` is never constructed here.
 
 use crate::params::{
-    BATCH_FRI_LOG_BLOWUP, BATCH_FRI_LOG_FINAL_POLY_LEN, BATCH_FRI_MAX_LOG_ARITY,
-    BATCH_FRI_NUM_QUERIES, BATCH_FRI_QUERY_POW_BITS, FRI_LOG_BLOWUP, FRI_LOG_FINAL_POLY_LEN,
-    FRI_MAX_LOG_ARITY, FRI_NUM_QUERIES, FRI_QUERY_POW_BITS, NUM_RANDOM_CODEWORDS,
+    BATCH_FRI_BATCH_POW_BITS, BATCH_FRI_LOG_BLOWUP, BATCH_FRI_LOG_FINAL_POLY_LEN,
+    BATCH_FRI_MAX_LOG_ARITY, BATCH_FRI_NUM_QUERIES, BATCH_FRI_QUERY_POW_BITS, FRI_BATCH_POW_BITS,
+    FRI_LOG_BLOWUP, FRI_LOG_FINAL_POLY_LEN, FRI_MAX_LOG_ARITY, FRI_NUM_QUERIES, FRI_QUERY_POW_BITS,
+    NUM_RANDOM_CODEWORDS,
 };
 use p3_baby_bear::BabyBear;
 use p3_challenger::{HashChallenger, SerializingChallenger32};
@@ -42,6 +43,8 @@ fn build(rng: StdRng) -> Config {
         rng,
         FRI_LOG_BLOWUP,
         FRI_NUM_QUERIES,
+        // v1 batch PoW stays 0 (pre-#960) so existing v1 proofs still verify.
+        FRI_BATCH_POW_BITS,
         FRI_QUERY_POW_BITS,
         FRI_MAX_LOG_ARITY,
         FRI_LOG_FINAL_POLY_LEN,
@@ -53,6 +56,7 @@ fn build_with_fri(
     mut rng: StdRng,
     log_blowup: usize,
     num_queries: usize,
+    batch_pow_bits: usize,
     query_pow_bits: usize,
     max_log_arity: usize,
     log_final_poly_len: usize,
@@ -74,7 +78,7 @@ fn build_with_fri(
         log_final_poly_len,
         max_log_arity,
         num_queries,
-        batch_proof_of_work_bits: 0,
+        batch_proof_of_work_bits: batch_pow_bits,
         commit_proof_of_work_bits: 0,
         query_proof_of_work_bits: query_pow_bits,
         mmcs: challenge_mmcs,
@@ -100,13 +104,14 @@ pub fn verifier_config() -> Config {
 
 /// Batch (`MCPT` v2) prover config: identical PCS/challenger types
 /// as v1 — so the `StarkProof` type is shared — but the batch FRI
-/// parameters (`BATCH_FRI_*`: 32x blowup, 26 queries). A v1 proof
-/// does not verify under this config and vice versa.
+/// parameters (`BATCH_FRI_*`: 32x blowup, 26 queries, 16 batch-PoW bits, 16 query-PoW bits).
+/// A v1 proof does not verify under this config and vice versa.
 pub fn batch_prover_config() -> Config {
     build_with_fri(
         StdRng::try_from_rng(&mut SysRng).expect("OS CSPRNG unavailable"),
         BATCH_FRI_LOG_BLOWUP,
         BATCH_FRI_NUM_QUERIES,
+        BATCH_FRI_BATCH_POW_BITS,
         BATCH_FRI_QUERY_POW_BITS,
         BATCH_FRI_MAX_LOG_ARITY,
         BATCH_FRI_LOG_FINAL_POLY_LEN,
@@ -119,8 +124,41 @@ pub fn batch_verifier_config() -> Config {
         StdRng::seed_from_u64(0),
         BATCH_FRI_LOG_BLOWUP,
         BATCH_FRI_NUM_QUERIES,
+        BATCH_FRI_BATCH_POW_BITS,
         BATCH_FRI_QUERY_POW_BITS,
         BATCH_FRI_MAX_LOG_ARITY,
         BATCH_FRI_LOG_FINAL_POLY_LEN,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use p3_uni_stark::StarkGenericConfig;
+
+    /// Plonky3 0.8.0 has no getter for `FriParameters` inside `HidingFriPcs`.
+    /// Read the built value from `Debug`; a format change fails this pin.
+    fn built_batch_pow_bits(config: &Config) -> usize {
+        let debug = format!("{:?}", config.pcs());
+        let marker = "batch_proof_of_work_bits:";
+        let start = debug
+            .find(marker)
+            .expect("built PCS Debug must name batch_proof_of_work_bits")
+            + marker.len();
+        debug[start..]
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse()
+            .expect("batch_proof_of_work_bits digits")
+    }
+
+    #[test]
+    fn v1_fri_batch_pow_bits_zero_batch_sixteen() {
+        assert_eq!(built_batch_pow_bits(&verifier_config()), 0);
+        assert_eq!(built_batch_pow_bits(&prover_config()), 0);
+        assert_eq!(built_batch_pow_bits(&batch_verifier_config()), 16);
+        assert_eq!(built_batch_pow_bits(&batch_prover_config()), 16);
+    }
 }

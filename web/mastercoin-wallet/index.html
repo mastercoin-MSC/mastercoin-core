@@ -3,229 +3,290 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
-  <meta name="theme-color" content="#084987" />
+  <meta name="theme-color" content="#0c3b44" />
   <meta name="referrer" content="no-referrer" />
+  <meta name="mastercoin-wasm-sha256" content="__WASM_SHA256__" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'" />
-  <title>Mastercoin Web Wallet — Non-Custodial Post-Quantum PWA</title>
+  <title>Mastercoin Wallet</title>
+  <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
   <link rel="manifest" href="./manifest.webmanifest" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand">
-      <span class="logo-dot">M</span>
-      <div>
-        <h1>Mastercoin Web Wallet</h1>
-        <p class="subtitle">Zero-Custody Rust WASM · Hybrid-PQ Shielded (<code>msc1...</code>) · Offline PWA</p>
-      </div>
-    </div>
-    <div class="status-pill" id="wasm-status">Loading WASM…</div>
-  </header>
-
-  <main class="container">
-    <div id="banner" class="banner hidden"></div>
-
-    <!-- LOCKED / ONBOARDING VIEW -->
-    <section id="view-locked" class="card">
-      <h2 id="locked-title">Create or Unlock Encrypted MCW1 Vault</h2>
-      <p class="muted">
-        All cryptography runs locally in your browser via audited <code>std</code>-only Rust WebAssembly.
-        Only your passphrase-encrypted <code>MCW1</code> vault is stored in IndexedDB — never plaintext keys.
-      </p>
-
-      <div class="tabs" role="tablist">
-        <button class="tab active" data-auth-tab="create">Create New</button>
-        <button class="tab" data-auth-tab="unlock" id="tab-unlock">Unlock Saved</button>
-        <button class="tab" data-auth-tab="restore">Restore (24-Word / mscseed1)</button>
-      </div>
-
-      <form id="form-create" class="stack" autocomplete="off">
-        <label>Vault Passphrase (min 8 chars)
-          <input type="password" id="create-pass" minlength="8" required autocomplete="new-password" spellcheck="false" autocapitalize="off" placeholder="Strong passphrase to seal MCW1 vault" />
-        </label>
-        <label>Confirm Passphrase
-          <input type="password" id="create-pass2" minlength="8" required autocomplete="new-password" spellcheck="false" autocapitalize="off" placeholder="Re-enter passphrase" />
-        </label>
-        <button type="submit" class="btn primary">Generate Hybrid-PQ Vault (WASM)</button>
-      </form>
-
-      <form id="form-unlock" class="stack hidden" autocomplete="off">
-        <label>Vault Passphrase
-          <input type="password" id="unlock-pass" required autocomplete="current-password" spellcheck="false" autocapitalize="off" placeholder="Enter your MCW1 vault passphrase" />
-        </label>
-        <button type="submit" class="btn primary">Unlock Encrypted Vault</button>
-      </form>
-
-      <form id="form-restore" class="stack hidden" autocomplete="off">
-        <label>24-Word / 12-Word BIP-39 Phrase or <code>mscseed1...</code> Recovery Code
-          <textarea id="restore-secret" rows="3" required autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Paste your 24-word mnemonic or mscseed1... code"></textarea>
-        </label>
-        <label>New Local Vault Passphrase (min 8 chars)
-          <input type="password" id="restore-pass" minlength="8" required autocomplete="new-password" spellcheck="false" autocapitalize="off" placeholder="Passphrase to seal restored MCW1 vault" />
-        </label>
-        <button type="submit" class="btn primary">Restore &amp; Seal MCW1 Vault</button>
-      </form>
-    </section>
-
-    <!-- UNLOCKED WALLET SHELL -->
-    <section id="view-unlocked" class="hidden">
-      <div class="card hero">
-        <div class="row-between">
-          <div>
-            <span class="badge">SHIELDED HYBRID-PQ VAULT</span>
-            <h2 id="vault-fp">Fingerprint: —</h2>
-          </div>
-          <button id="btn-lock" class="btn danger">Lock &amp; Zeroize</button>
-        </div>
-        <div id="backup-box" class="alert hidden">
-          <strong>Back Up Your 24-Word Recovery Phrase Now (Shown Once):</strong>
-          <pre id="backup-mnemonic" class="mono-box"></pre>
-          <button id="btn-dismiss-backup" class="btn">I Saved It Offline</button>
+  <div class="app" id="app-wallet">
+    <header class="topbar">
+      <div class="brand">
+        <span class="logo-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" width="32" height="32"><rect width="32" height="32" rx="10" fill="currentColor"/><path d="M8 22V10h3.2l4.8 7.2L20.8 10H24v12h-2.7v-7.1L16.8 22h-1.6l-4.5-7.1V22H8z" fill="#f4efe6"/></svg>
+        </span>
+        <div>
+          <h1>Mastercoin</h1>
+          <p class="brand-sub">Browser wallet</p>
         </div>
       </div>
-
-      <div class="grid-2">
-        <section class="card">
-          <h3>Receive · Universal <code>msc1...</code> &amp; PQ Subaddresses</h3>
-          <label>Primary Shielded Address (ML-KEM-768 + X25519)
-            <textarea id="primary-addr" rows="3" readonly class="mono"></textarea>
-          </label>
-          <div class="row">
-            <button id="btn-copy-addr" class="btn">Copy Address</button>
-            <button id="btn-derive-sub" class="btn primary">+ Derive Unlinkable Subaddress</button>
-          </div>
-          <div id="subaddr-list" class="stack"></div>
-          <hr />
-          <h4>Universal <code>mastercoin:</code> Payment URI</h4>
-          <div class="row">
-            <input type="number" id="uri-asset" value="1" min="1" placeholder="Asset ID (1=MSC, 31=USDT)" />
-            <input type="number" id="uri-amount" value="100000000" min="1" placeholder="Atomic amount" />
-          </div>
-          <input type="text" id="uri-rails" value="btc,xmr,arb-usdt,sol" placeholder="Accepted swap rails" />
-          <button id="btn-build-uri" class="btn">Build Payment URI</button>
-          <pre id="uri-output" class="mono-box hidden"></pre>
-        </section>
-
-        <section class="card">
-          <h3>Send Studio · Address Classifier &amp; Guardrails</h3>
-          <label>Recipient Address (<code>msc1...</code>, <code>qs1...</code>, <code>bc1...</code>, <code>1...</code>)
-            <input type="text" id="send-addr" placeholder="Paste any Mastercoin or Bitcoin address" />
-          </label>
-          <div id="addr-classification" class="muted">Enter an address to classify rail, privacy, and quantum safety.</div>
-
-          <label>Rail
-            <select id="send-rail">
-              <option value="shielded_pq">Shielded Hybrid-PQ (Maximum Privacy · Quantum-Safe)</option>
-              <option value="qsb_l1">QSB Bitcoin L1 (Quantum-Safe · Public L1)</option>
-              <option value="gasless_sponsor">Gasless Sponsor (0 sat BTC · Public L1)</option>
-              <option value="public_l1">Public Bitcoin L1 Class C</option>
-            </select>
-          </label>
-          <label class="checkbox">
-            <input type="checkbox" id="req-qs" checked />
-            Require Quantum-Safe Rail (block classical ECDSA)
-          </label>
-          <pre id="send-estimate" class="mono-box"></pre>
-        </section>
+      <div class="topbar-actions">
+        <span class="status-pill" id="wasm-status">Starting…</span>
+        <button type="button" class="icon-btn" id="btn-theme" aria-label="Switch color theme">
+          <svg class="icon-sun" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 3v2.2M12 18.8V21M3 12h2.2M18.8 12H21M5.6 5.6l1.6 1.6M16.8 16.8l1.6 1.6M18.4 5.6l-1.6 1.6M7.2 16.8l-1.6 1.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M15.2 3.2A8.8 8.8 0 1 0 20.8 15 7 7 0 0 1 15.2 3.2z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+        </button>
+        <button type="button" class="icon-btn" id="btn-lock" hidden aria-label="Lock wallet">
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M8 11V8a4 4 0 0 1 8 0v3" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>
+        </button>
       </div>
+    </header>
 
-      <section class="card">
-        <h3>Encrypted <code>MCW1</code> Backup (Portable to Desktop &amp; Mobile)</h3>
-        <p class="muted">Download or copy your authenticated <code>MCW1</code> backup — byte-for-byte compatible with Mastercoin Desktop and Mastercoin Mobile (iOS/Android).</p>
-        <div class="row">
-          <button id="btn-download-mcw" class="btn primary">Download .mcw.b64 Backup</button>
-          <button id="btn-wipe-vault" class="btn danger">Wipe Browser Vault</button>
+    <div id="banner" class="banner hidden" role="status"></div>
+
+    <main class="shell">
+      <section id="view-loading" class="sheet center">
+        <div class="spinner" aria-hidden="true"></div>
+        <h2>Getting ready</h2>
+        <p class="lede">This only takes a moment.</p>
+      </section>
+
+      <section id="view-error" class="sheet center hidden">
+        <h2 id="error-title">Wallet could not start</h2>
+        <p class="lede" id="error-copy">Reload this page. If it still fails, do not use a saved or copied version of the site.</p>
+      </section>
+
+      <section id="view-locked" class="sheet welcome-sheet hidden">
+        <div id="step-welcome" class="welcome">
+          <span class="welcome-mark" aria-hidden="true">
+            <svg viewBox="0 0 64 64" width="64" height="64"><rect width="64" height="64" rx="20" fill="#f4efe6"/><path d="M16 44V20h6.4L32 34.4 41.6 20H48v24h-5.4V29.8L33.6 44h-3.2L21.4 29.8V44H16z" fill="#0c3b44"/></svg>
+          </span>
+          <p class="kicker on-brand">Welcome</p>
+          <h2 id="locked-title">Set up your wallet</h2>
+          <p class="lede">Create a new wallet, or restore one you already have. Your keys stay in this browser.</p>
+          <div class="welcome-actions">
+            <button type="button" class="btn primary wide" data-auth-tab="create" id="btn-start-create">Create wallet</button>
+            <button type="button" class="btn secondary wide" data-auth-tab="restore" id="btn-start-restore">Restore wallet</button>
+            <button type="button" class="btn secondary wide hidden" data-auth-tab="unlock" id="tab-unlock">Open saved wallet</button>
+          </div>
+        </div>
+
+        <form id="form-create" class="stack hidden" autocomplete="off">
+          <button type="button" class="text-btn back-btn" data-back-welcome>Back</button>
+          <p class="kicker">Step 1 of 2</p>
+          <h2>Choose a passphrase</h2>
+          <p class="lede">You will need this passphrase to open the wallet on this browser. It is not the recovery phrase.</p>
+          <label>Passphrase (at least 8 characters)
+            <input type="password" id="create-pass" minlength="8" required autocomplete="new-password" spellcheck="false" autocapitalize="off" />
+          </label>
+          <label>Confirm passphrase
+            <input type="password" id="create-pass2" minlength="8" required autocomplete="new-password" spellcheck="false" autocapitalize="off" />
+          </label>
+          <button type="submit" class="btn primary wide">Create wallet</button>
+        </form>
+
+        <form id="form-unlock" class="stack hidden" autocomplete="off">
+          <p class="kicker">Welcome back</p>
+          <h2>Open your wallet</h2>
+          <p class="lede">Enter the passphrase for the wallet saved in this browser.</p>
+          <label>Passphrase
+            <input type="password" id="unlock-pass" required autocomplete="current-password" spellcheck="false" autocapitalize="off" />
+          </label>
+          <button type="submit" class="btn primary wide">Open wallet</button>
+          <button type="button" class="btn secondary wide" data-auth-tab="remove-saved" id="btn-start-remove-saved">Remove saved wallet</button>
+        </form>
+
+        <form id="form-remove-saved" class="stack hidden" autocomplete="off">
+          <button type="button" class="text-btn back-btn" data-back-unlock>Back</button>
+          <p class="kicker">Remove saved wallet</p>
+          <h2>Remove this wallet from the browser</h2>
+          <p class="lede">Funds stay on the network and can only be recovered with the recovery phrase. Removing the saved wallet does not move or recover funds. Type remove to confirm.</p>
+          <label>Type remove
+            <input type="text" id="remove-saved-confirm" autocomplete="off" spellcheck="false" autocapitalize="off" />
+          </label>
+          <button type="submit" class="btn danger wide">Remove saved wallet</button>
+        </form>
+
+        <form id="form-restore" class="stack hidden" autocomplete="off">
+          <button type="button" class="text-btn back-btn" data-back-welcome>Back</button>
+          <p class="kicker">Restore</p>
+          <h2>Enter your recovery phrase</h2>
+          <p class="lede">Paste the 12 or 24 words, or a recovery code that starts with mscseed1.</p>
+          <label>Recovery phrase or code
+            <textarea id="restore-secret" rows="4" required autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
+          </label>
+          <label>New passphrase for this browser
+            <input type="password" id="restore-pass" minlength="8" required autocomplete="new-password" spellcheck="false" autocapitalize="off" />
+          </label>
+          <button type="submit" class="btn primary wide">Restore wallet</button>
+        </form>
+      </section>
+
+      <section id="view-backup" class="sheet hidden">
+        <p class="kicker">Step 2 of 2</p>
+        <h2>Write down these 24 words</h2>
+        <p class="lede">This is the only time they are shown. Anyone with these words can take the wallet. Store them offline.</p>
+        <div id="backup-box" class="phrase-sheet">
+          <pre id="backup-mnemonic" class="phrase-words"></pre>
+        </div>
+        <button type="button" id="btn-dismiss-backup" class="btn primary wide">I wrote them down</button>
+      </section>
+
+      <section id="view-unlocked" class="wallet-layout hidden">
+        <nav class="task-nav" aria-label="Wallet">
+          <button type="button" class="task-btn active" data-nav="home">
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M4 11.5 12 5l8 6.5V20a1 1 0 0 1-1 1h-5v-6H10v6H5a1 1 0 0 1-1-1z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+            Wallet
+          </button>
+          <button type="button" class="task-btn" data-nav="check">
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><circle cx="11" cy="11" r="6.2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M16 16.5 20 20.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+            <span class="nav-label-full">Check address</span>
+            <span class="nav-label-short">Check</span>
+          </button>
+          <button type="button" class="task-btn" data-nav="more">
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 4.5v1.6M12 17.9v1.6M4.5 12h1.6M17.9 12h1.6M6.4 6.4l1.1 1.1M16.5 16.5l1.1 1.1M17.6 6.4l-1.1 1.1M7.5 16.5l-1.1 1.1" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+            Settings
+          </button>
+        </nav>
+
+        <div id="panel-home" class="home-stack" data-panel="home">
+          <div class="wallet-card">
+            <div class="wallet-card-head">
+              <span class="chip">Test preview</span>
+              <h2>Your wallet</h2>
+            </div>
+            <p class="preview-line">For testing only. Don't use this for real funds. Balances and sending aren't available yet.</p>
+            <label class="sr-only" for="primary-addr">Primary receive address</label>
+            <textarea id="primary-addr" class="sr-only" readonly tabindex="-1"></textarea>
+            <p class="address-display mono" id="home-addr">—</p>
+            <button type="button" id="btn-toggle-addr" class="text-btn on-brand">Show full address</button>
+            <button type="button" id="btn-copy-addr" class="btn primary">Copy address</button>
+          </div>
+          <div class="action-tiles">
+            <article class="action-tile">
+              <span class="tile-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="22" height="22"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+              </span>
+              <h3>New one-time address</h3>
+              <p>Creates an extra v2 address so a payment is harder to link to this wallet. Signet-only until an outside audit.</p>
+              <button type="button" id="btn-derive-sub" class="btn secondary">Create address</button>
+              <p id="subaddr-empty" class="quiet-note">No extra addresses yet.</p>
+              <div id="subaddr-list" class="stack"></div>
+            </article>
+            <article class="action-tile">
+              <span class="tile-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="22" height="22"><path d="M7 7h10v10H7z" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M10 12h4M12 10v4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+              </span>
+              <h3>Request a payment</h3>
+              <p>Builds a payment link for this address. It does not send funds.</p>
+              <label>Amount (MSC)
+                <input type="text" id="uri-amount" value="1" inputmode="decimal" autocomplete="off" spellcheck="false" />
+              </label>
+              <fieldset class="rail-set">
+                <legend>Payment methods to list</legend>
+                <label class="checkbox"><input type="checkbox" name="uri-rail" value="btc" checked /> Bitcoin</label>
+                <label class="checkbox"><input type="checkbox" name="uri-rail" value="xmr" checked /> Monero</label>
+                <label class="checkbox"><input type="checkbox" name="uri-rail" value="arb-usdt" checked /> USDT on Arbitrum</label>
+                <label class="checkbox"><input type="checkbox" name="uri-rail" value="sol" checked /> Solana</label>
+              </fieldset>
+              <button type="button" id="btn-build-uri" class="btn secondary">Create link</button>
+              <pre id="uri-output" class="mono-box hidden"></pre>
+            </article>
+          </div>
+        </div>
+
+        <div id="panel-check" class="check-card hidden" data-panel="check">
+          <p class="kicker">Before you pay</p>
+          <h2>Check an address</h2>
+          <p class="lede">Paste an address to see what kind it is. This wallet cannot send a payment.</p>
+          <label>Address
+            <input type="text" id="send-addr" placeholder="Paste the address here" spellcheck="false" autocomplete="off" />
+          </label>
+          <p id="addr-classification" class="result-chip">Waiting for an address.</p>
+          <details class="plain-details">
+            <summary>Fee estimate options</summary>
+            <label>How the payment would travel
+              <select id="send-rail">
+                <option value="shielded_pq">Private and quantum-safe</option>
+                <option value="qsb_l1">Bitcoin, quantum-safe</option>
+                <option value="gasless_sponsor">Bitcoin, fee paid by a sponsor</option>
+                <option value="public_l1">Bitcoin, public</option>
+              </select>
+            </label>
+            <label class="checkbox">
+              <input type="checkbox" id="req-qs" checked />
+              Warn if the address is not quantum-safe
+            </label>
+            <pre id="send-estimate" class="estimate-plain">Estimates appear after you open the wallet.</pre>
+          </details>
+        </div>
+
+        <div id="panel-more" class="settings-stack hidden" data-panel="more">
+          <div class="settings-card">
+            <p class="kicker">Settings</p>
+            <h2>Backup and safety</h2>
+            <p class="lede">Download a backup file and keep the passphrase somewhere else.</p>
+            <button type="button" id="btn-download-mcw" class="btn primary">Download backup</button>
+            <div class="settings-list">
+              <div class="settings-row">
+                <span>Wallet ID</span>
+                <strong id="vault-fp">—</strong>
+              </div>
+              <button type="button" class="settings-row" id="btn-about">
+                <span>About this wallet</span>
+                <span aria-hidden="true">›</span>
+              </button>
+              <button type="button" class="settings-row" id="btn-dev">
+                <span>Developer tools</span>
+                <span aria-hidden="true">›</span>
+              </button>
+            </div>
+          </div>
+          <div class="settings-quiet">
+            <button type="button" id="btn-wipe-vault" class="btn danger">Remove wallet from this browser</button>
+          </div>
         </div>
       </section>
-    </section>
+    </main>
+  </div>
 
-    <!-- OFFLINE BITCOIN L1 ANCHOR VERIFIER (WORKS PRE-WASM / NO NETWORK) -->
-    <section id="view-l1-verifier" class="card">
-      <div class="row-between">
-        <div>
-          <span class="badge">OFFLINE VERIFIER · BITCOIN L1 OP_RETURN</span>
-          <h2 class="section-title">Bitcoin L1 Anchor Inspector (<code>MCPP1</code> · <code>MCPR1</code> · <code>DCAN</code>)</h2>
-        </div>
-      </div>
-      <p class="muted">
-        Paste any raw <code>MCPP1</code> (76B Private Perps solvency checkpoint), <code>MCPR1</code> (72B Issuer Proof-of-Reserve),
-        <code>DCAN</code> (65B Ductor STH witness), or full Bitcoin Class C <code>OP_RETURN</code> <code>scriptPubKey</code> hex to verify invariants locally offline.
-      </p>
-      <label>Anchor Payload or Class C <code>OP_RETURN</code> Script Hex
-        <textarea id="anchor-hex-input" rows="3" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" class="mono" placeholder="Paste hex (with or without 0x prefix)..."></textarea>
+  <div class="dev-shell hidden" id="view-about">
+    <header class="dev-top">
+      <p>Mastercoin Wallet · About</p>
+      <button type="button" class="text-btn" id="btn-close-about">Back to wallet</button>
+    </header>
+    <article class="dev-doc">
+      <h2>About this wallet</h2>
+      <p>This is a browser wallet. Keys are created here and sealed with your passphrase. The site does not look up balances or send payments.</p>
+      <p id="about-engine">Starting…</p>
+      <p>The receive address shown here is a prototype private address. Extra v2 addresses are signet-only until an outside audit.</p>
+      <p>After the first visit, the wallet can open offline.</p>
+      <h3>Other apps</h3>
+      <p>Desktop and phone apps use the same backup file. Ready-made installers are not published yet; those apps are built from source for now.</p>
+      <ul class="dev-links">
+        <li><a href="https://github.com/mastercoin-MSC/mastercoin-core#readme" target="_blank" rel="noopener noreferrer">Desktop build notes</a></li>
+        <li><a href="https://github.com/mastercoin-MSC/mastercoin-core/tree/main/mobile/mastercoin_wallet" target="_blank" rel="noopener noreferrer">Phone app source</a></li>
+        <li><a href="https://github.com/mastercoin-MSC/mastercoin-core/releases" target="_blank" rel="noopener noreferrer">Release page</a></li>
+      </ul>
+    </article>
+  </div>
+
+  <div class="dev-shell hidden" id="view-dev">
+    <header class="dev-top">
+      <p>Mastercoin Wallet · Developer tools</p>
+      <button type="button" class="text-btn" id="btn-close-dev">Back to wallet</button>
+    </header>
+    <article class="dev-doc">
+      <h2>File hashes</h2>
+      <p>Compare the live files with a local build if you want to verify this copy.</p>
+      <p><a href="./SHA256SUMS.txt" target="_blank" rel="noopener noreferrer">Open the hash list</a> · <a href="https://github.com/mastercoin-MSC/mastercoin-core/tree/main/web/mastercoin-wallet" target="_blank" rel="noopener noreferrer">Wallet source</a></p>
+
+      <h2>Offline record checker</h2>
+      <p>Paste a Bitcoin OP_RETURN record to check a solvency, reserve, or witness payload. This tool does not use the network.</p>
+      <label>Record hex
+        <textarea id="anchor-hex-input" rows="4" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" class="mono"></textarea>
       </label>
-      <div class="row">
-        <button id="btn-verify-anchor" type="button" class="btn primary">Verify L1 Anchor Offline</button>
-        <button id="btn-clear-anchor" type="button" class="btn">Clear</button>
+      <div class="dev-actions">
+        <button type="button" id="btn-verify-anchor" class="btn secondary">Check record</button>
+        <button type="button" id="btn-clear-anchor" class="btn secondary">Clear</button>
       </div>
       <pre id="anchor-verify-output" class="mono-box hidden"></pre>
-    </section>
-
-    <!-- NATIVE DESKTOP & MOBILE BUILD AVAILABILITY -->
-    <section id="view-downloads" class="card">
-      <div class="row-between">
-        <div>
-          <span class="badge">CROSS-PLATFORM · PORTABLE MCW1 VAULTS</span>
-          <h2 class="section-title">Mastercoin Desktop &amp; Mobile Availability</h2>
-        </div>
-        <a class="btn" href="https://github.com/mastercoin-MSC/mastercoin-core/releases" target="_blank" rel="noopener noreferrer">Upcoming Releases (24.1 Pending) ↗</a>
-      </div>
-      <p class="muted">
-        Use this Web PWA for fast onboarding, Signet/Testnet, and small balances. For serious holdings, build native apps from source (signed 24.1 release binaries pending #448) — all clients share the exact same encrypted <code>MCW1</code> vault format.
-      </p>
-
-      <div class="downloads-grid">
-        <article class="platform-card">
-          <div class="row-between">
-            <h3>Mastercoin Desktop</h3>
-            <span class="pill-soon">Source Build (24.1 Pending)</span>
-          </div>
-          <p class="muted">Full node + Qt GUI (<code>mastercoin-qt</code>, <code>mastercoind</code>, <code>mastercoin-cli</code>) and Rust desktop tools.</p>
-          <ul class="platform-list">
-            <li><strong>macOS (Apple Silicon)</strong> — <code>Mastercoin-Qt.app</code></li>
-            <li><strong>Linux (x86_64)</strong> — portable tarball</li>
-            <li><strong>Windows (x86_64)</strong> — portable <code>.zip</code></li>
-          </ul>
-          <div class="row">
-            <a class="btn primary" href="https://github.com/mastercoin-MSC/mastercoin-core#readme" target="_blank" rel="noopener noreferrer">Build from Source ↗</a>
-            <a class="btn" href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/RELEASE-READINESS.md" target="_blank" rel="noopener noreferrer">24.1 Release Status ↗</a>
-          </div>
-        </article>
-
-        <article class="platform-card">
-          <div class="row-between">
-            <h3>Mastercoin Mobile</h3>
-            <span class="pill-soon">Source Ready · Store Builds Soon</span>
-          </div>
-          <p class="muted">Flutter + zero-dep Rust FFI with hardware-backed vault storage on Android and iOS.</p>
-          <ul class="platform-list">
-            <li><strong>Android</strong> — AndroidKeyStore AES-256-GCM (<code>build_android_ffi.sh</code>)</li>
-            <li><strong>iOS</strong> — iOS Keychain + XCFramework (<code>build_ios_xcframework.sh</code>)</li>
-            <li><strong>Available today:</strong> Add this PWA to your Home Screen in iOS Safari or Android Chrome.</li>
-          </ul>
-          <div class="row">
-            <a class="btn" href="https://github.com/mastercoin-MSC/mastercoin-core/tree/main/mobile/mastercoin_wallet" target="_blank" rel="noopener noreferrer">Mobile Source &amp; Build ↗</a>
-          </div>
-        </article>
-
-        <article class="platform-card">
-          <div class="row-between">
-            <h3>Verifiable Web PWA</h3>
-            <span class="pill-live">Live · Pure-Rust WASM</span>
-          </div>
-          <p class="muted">Zero-npm, zero-<code>crates.io</code> pure-Rust WebAssembly compiled directly from <code>main</code> in GitHub Actions.</p>
-          <ul class="platform-list">
-            <li><strong>Offline-first:</strong> Service Worker caches the entire bundle locally.</li>
-            <li><strong>Reproducible:</strong> Compare live hashes against <code>bash web/mastercoin-wallet/build.sh</code>.</li>
-          </ul>
-          <div class="row">
-            <a class="btn" href="./SHA256SUMS.txt" target="_blank" rel="noopener noreferrer">SHA256SUMS.txt</a>
-            <a class="btn" href="https://github.com/mastercoin-MSC/mastercoin-core/tree/main/web/mastercoin-wallet" target="_blank" rel="noopener noreferrer">Audit Source ↗</a>
-          </div>
-        </article>
-      </div>
-    </section>
-  </main>
+    </article>
+  </div>
 
   <script type="module" src="./app.js"></script>
 </body>

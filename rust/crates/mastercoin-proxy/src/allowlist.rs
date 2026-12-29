@@ -5,7 +5,7 @@
 
 use crate::config::KeyClass;
 
-/// Exact-match read-only allowlist (43 methods).
+/// Exact-match read-only allowlist (42 methods).
 pub const READ_ALLOWLIST: &[&str] = &[
     // Bitcoin Core chain & fee reads
     "getblockchaininfo",
@@ -27,7 +27,6 @@ pub const READ_ALLOWLIST: &[&str] = &[
     "omni_getallbalancesforid",
     "omni_gettransaction",
     "omni_getpayload",
-    "omni_listtransactions",
     "omni_listblocktransactions",
     "omni_listblockstransactions",
     "omni_getactivations",
@@ -79,7 +78,7 @@ mod tests {
 
     #[test]
     fn test_exact_allowlist_and_wallet_exclusions() {
-        assert_eq!(READ_ALLOWLIST.len(), 43);
+        assert_eq!(READ_ALLOWLIST.len(), 42);
         assert_eq!(BROADCAST_ALLOWLIST.len(), 1);
 
         // Included reads (including estimatesmartfee, NFT/peg, MetaDEx/DEx, DAC voting, MCQR recovery, and crowdsale/grant reads)
@@ -132,6 +131,7 @@ mod tests {
             "omni_sendrawtx",
             "omni_getwalletbalances",
             "omni_getwalletaddressbalances",
+            "omni_listtransactions",
             "gettransaction",
             // Read-only, but they take the backend wallet (`ismine`, STO recipient filter)
             "omni_gettransactions",

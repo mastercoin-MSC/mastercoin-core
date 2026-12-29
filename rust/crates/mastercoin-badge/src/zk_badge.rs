@@ -509,3 +509,203 @@ pub fn verify_zk_msc_badge(
     }
     Ok(())
 }
+
+const ZK_PROOF_WIRE_MAGIC: &[u8; 4] = b"MBZK";
+const ZK_PROOF_WIRE_VERSION: u8 = 1;
+
+fn encode_net_byte(net: Network) -> u8 {
+    match net {
+        Network::Mainnet => 0,
+        Network::Testnet => 1,
+        Network::Regtest => 2,
+    }
+}
+
+fn decode_net_byte(b: u8) -> Result<Network, String> {
+    match b {
+        0 => Ok(Network::Mainnet),
+        1 => Ok(Network::Testnet),
+        2 => Ok(Network::Regtest),
+        other => Err(format!("invalid network byte {other}")),
+    }
+}
+
+/// Encode a public shielded `MSC` anonymity ring (`N * 66` bytes, bounded by `MAX_ZK_BADGE_RING_SIZE`).
+pub fn encode_zk_ring_bytes(ring: &[ShieldedMscNotePublic]) -> Result<Vec<u8>, String> {
+    if ring.len() < MIN_ZK_BADGE_RING_SIZE || ring.len() > MAX_ZK_BADGE_RING_SIZE {
+        return Err(format!(
+            "ring size must be in {MIN_ZK_BADGE_RING_SIZE}..={MAX_ZK_BADGE_RING_SIZE}, got {}",
+            ring.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(2 + ring.len() * 66);
+    out.extend_from_slice(&(ring.len() as u16).to_be_bytes());
+    for n in ring {
+        out.extend_from_slice(&n.note_pk);
+        out.extend_from_slice(&n.value_commitment);
+    }
+    Ok(out)
+}
+
+/// Decode a public shielded `MSC` anonymity ring with strict size bounds and no trailing bytes.
+pub fn decode_zk_ring_bytes(data: &[u8]) -> Result<Vec<ShieldedMscNotePublic>, String> {
+    if data.len() < 2 {
+        return Err("truncated ZK ring payload".to_string());
+    }
+    let count = u16::from_be_bytes([data[0], data[1]]) as usize;
+    if count < MIN_ZK_BADGE_RING_SIZE || count > MAX_ZK_BADGE_RING_SIZE {
+        return Err(format!(
+            "ring size must be in {MIN_ZK_BADGE_RING_SIZE}..={MAX_ZK_BADGE_RING_SIZE}, got {count}"
+        ));
+    }
+    let expected = 2 + count * 66;
+    if data.len() != expected {
+        return Err(format!(
+            "ZK ring payload length mismatch: expected {expected}, got {}",
+            data.len()
+        ));
+    }
+    let mut ring = Vec::with_capacity(count);
+    let mut pos = 2usize;
+    for _ in 0..count {
+        let mut note_pk = [0u8; 33];
+        note_pk.copy_from_slice(&data[pos..pos + 33]);
+        pos += 33;
+        let mut value_commitment = [0u8; 33];
+        value_commitment.copy_from_slice(&data[pos..pos + 33]);
+        pos += 33;
+        ring.push(ShieldedMscNotePublic {
+            note_pk,
+            value_commitment,
+        });
+    }
+    Ok(ring)
+}
+
+impl ZkMscBadgeProof {
+    /// Encode this ZK badge proof into a canonical length-prefixed binary representation.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
+        self.scope.validate()?;
+        if self.s1.len() != self.s2.len()
+            || self.s1.len() < MIN_ZK_BADGE_RING_SIZE
+            || self.s1.len() > MAX_ZK_BADGE_RING_SIZE
+        {
+            return Err("invalid ring response vector length".to_string());
+        }
+        let scope_b = self.scope.scope_id.as_bytes();
+        let handle_b = self.scope.handle.as_bytes();
+        let bp_bytes = self.range_proof.serialize();
+        let n = self.s1.len();
+        let mut out = Vec::with_capacity(
+            4 + 1 + 1 + 2 + scope_b.len() + 8 + 8 + 2 + handle_b.len() + 32 + 33 + 33
+                + bp_bytes.len()
+                + 32
+                + 2
+                + n * 64,
+        );
+        out.extend_from_slice(ZK_PROOF_WIRE_MAGIC);
+        out.push(ZK_PROOF_WIRE_VERSION);
+        out.push(encode_net_byte(self.scope.network));
+        out.extend_from_slice(&(scope_b.len() as u16).to_be_bytes());
+        out.extend_from_slice(scope_b);
+        out.extend_from_slice(&self.scope.epoch.to_be_bytes());
+        out.extend_from_slice(&self.scope.tier.min_willets().to_be_bytes());
+        out.extend_from_slice(&(handle_b.len() as u16).to_be_bytes());
+        out.extend_from_slice(handle_b);
+        out.extend_from_slice(&self.scope.posting_pubkey_xonly);
+        out.extend_from_slice(&self.scoped_nullifier);
+        out.extend_from_slice(&self.delta_commitment);
+        out.extend_from_slice(&bp_bytes);
+        out.extend_from_slice(&self.c0);
+        out.extend_from_slice(&(n as u16).to_be_bytes());
+        for i in 0..n {
+            out.extend_from_slice(&self.s1[i]);
+            out.extend_from_slice(&self.s2[i]);
+        }
+        Ok(out)
+    }
+
+    /// Decode and structurally validate a [`ZkMscBadgeProof`] rejecting truncation or trailing bytes.
+    pub fn from_bytes(data: &[u8]) -> Result<Self, String> {
+        let mut pos = 0usize;
+        let take = |pos: &mut usize, n: usize| -> Result<&[u8], String> {
+            let end = pos.checked_add(n).ok_or_else(|| "length overflow".to_string())?;
+            if end > data.len() {
+                return Err("truncated ZkMscBadgeProof wire payload".to_string());
+            }
+            let slice = &data[*pos..end];
+            *pos = end;
+            Ok(slice)
+        };
+
+        if take(&mut pos, 4)? != ZK_PROOF_WIRE_MAGIC {
+            return Err("invalid ZkMscBadgeProof magic".to_string());
+        }
+        let ver = take(&mut pos, 1)?[0];
+        if ver != ZK_PROOF_WIRE_VERSION {
+            return Err(format!("unsupported ZkMscBadgeProof version {ver}"));
+        }
+        let network = decode_net_byte(take(&mut pos, 1)?[0])?;
+        let scope_len = u16::from_be_bytes(take(&mut pos, 2)?.try_into().unwrap()) as usize;
+        let scope_id = std::str::from_utf8(take(&mut pos, scope_len)?)
+            .map_err(|_| "invalid UTF-8 in scope_id".to_string())?
+            .to_string();
+        let epoch = u64::from_be_bytes(take(&mut pos, 8)?.try_into().unwrap());
+        let tier_willets = u64::from_be_bytes(take(&mut pos, 8)?.try_into().unwrap());
+        let tier = MscTier::from_min_willets(tier_willets)?;
+        let handle_len = u16::from_be_bytes(take(&mut pos, 2)?.try_into().unwrap()) as usize;
+        let handle = std::str::from_utf8(take(&mut pos, handle_len)?)
+            .map_err(|_| "invalid UTF-8 in handle".to_string())?
+            .to_string();
+        let mut posting_pubkey_xonly = [0u8; 32];
+        posting_pubkey_xonly.copy_from_slice(take(&mut pos, 32)?);
+        let mut scoped_nullifier = [0u8; 33];
+        scoped_nullifier.copy_from_slice(take(&mut pos, 33)?);
+        let mut delta_commitment = [0u8; 33];
+        delta_commitment.copy_from_slice(take(&mut pos, 33)?);
+        let range_proof = BulletproofRangeProof::deserialize(take(
+            &mut pos,
+            BulletproofRangeProof::BYTE_LEN,
+        )?)?;
+        let mut c0 = [0u8; 32];
+        c0.copy_from_slice(take(&mut pos, 32)?);
+        let n = u16::from_be_bytes(take(&mut pos, 2)?.try_into().unwrap()) as usize;
+        if n < MIN_ZK_BADGE_RING_SIZE || n > MAX_ZK_BADGE_RING_SIZE {
+            return Err(format!(
+                "ZK proof ring size must be in {MIN_ZK_BADGE_RING_SIZE}..={MAX_ZK_BADGE_RING_SIZE}, got {n}"
+            ));
+        }
+        let mut s1 = Vec::with_capacity(n);
+        let mut s2 = Vec::with_capacity(n);
+        for _ in 0..n {
+            let mut a = [0u8; 32];
+            a.copy_from_slice(take(&mut pos, 32)?);
+            let mut b = [0u8; 32];
+            b.copy_from_slice(take(&mut pos, 32)?);
+            s1.push(a);
+            s2.push(b);
+        }
+        if pos != data.len() {
+            return Err("trailing bytes in ZkMscBadgeProof wire payload".to_string());
+        }
+        let scope = ZkBadgeScope {
+            network,
+            scope_id,
+            epoch,
+            tier,
+            handle,
+            posting_pubkey_xonly,
+        };
+        scope.validate()?;
+        Ok(Self {
+            scope,
+            scoped_nullifier,
+            delta_commitment,
+            range_proof,
+            c0,
+            s1,
+            s2,
+        })
+    }
+}
+

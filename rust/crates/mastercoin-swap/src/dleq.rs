@@ -844,7 +844,7 @@ pub fn map_secp_adaptor_secret_to_ed_scalar(adaptor_secret_be: &[u8; 32]) -> Opt
             }
             ed_neg
         } else {
-            ed_reduce_mod_l(t_u256)
+            return None;
         }
     };
     if ed_scalar.is_zero() {
@@ -855,11 +855,15 @@ pub fn map_secp_adaptor_secret_to_ed_scalar(adaptor_secret_be: &[u8; 32]) -> Opt
 
 fn random_nonce_250() -> U256 {
     let mut b = [0u8; 32];
-    fill_os_random(&mut b);
-    b[0] &= 0x03;
-    let out = U256::from_be_bytes(&b);
-    zeroize_bytes(&mut b);
-    out
+    loop {
+        fill_os_random(&mut b);
+        b[0] &= 0x03;
+        let out = U256::from_be_bytes(&b);
+        zeroize_bytes(&mut b);
+        if !out.is_zero() {
+            return out;
+        }
+    }
 }
 
 /// Generate a fresh 192-bit cross-curve adaptor secret `t` and `(T_secp_33B, T_ed_32B)`.

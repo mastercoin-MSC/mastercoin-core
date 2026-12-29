@@ -29,6 +29,10 @@ Guix reproducibility, and minimal supply-chain surface.
   - Per-key and per-IP token-bucket rate limits, global `max_inflight` cap, 1 MB req / 8 MB resp caps.
   - Local `sendrawtransaction` tx decode/size validation via `mastercoin-wire`, zero broadcast retries.
   - Read-only ZMQ `rawblock`/`rawtx` topic filter with rate cap and slow-consumer drop policy.
+- **`mastercoin-channel-escrow`** (`crates/mastercoin-channel-escrow`): Certified
+  insured arbiter registry, fail-closed surety eligibility, and non-custodial
+  chat-channel 2-of-3 Taproot/PSBT milestone escrow. The coordinator never holds
+  private keys (`doc/mastercoin/ARBITER-SURETY-CHANNEL-ESCROW-SPEC.md`).
 - **`mastercoin-issuer`** (`crates/mastercoin-issuer`): Phase 5 #11 managed-property &
   private stablecoin issuer operational layer.
   - Authenticated `mastercoin-proxy` JSON-RPC client and live compliance/reserve reporting

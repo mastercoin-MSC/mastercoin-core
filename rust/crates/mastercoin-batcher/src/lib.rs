@@ -35,9 +35,9 @@ pub use envelope::{
     ENVELOPE_V2_VERSION,
 };
 pub use sequencer::{
-    verify_zero_fee_submission_offlock, BatcherConfig, PendingSettlementSnapshot,
-    PreVerifiedSubmission, ReceiptStatus, SequencerStatus, SettledBatch, ZeroFeeReceipt,
-    ZeroFeeSequencer, MAX_APPROVED_SHIELD_DEPOSITS, MAX_PENDING_BATCH_SIZE,
+    verify_zero_fee_submission_offlock, ApprovedL1Deposit, BatcherConfig,
+    PendingSettlementSnapshot, PreVerifiedSubmission, ReceiptStatus, SequencerStatus, SettledBatch,
+    ZeroFeeReceipt, ZeroFeeSequencer, MAX_APPROVED_SHIELD_DEPOSITS, MAX_PENDING_BATCH_SIZE,
     MAX_RETAINED_ESCAPE_CARRIERS, MAX_RETAINED_RECEIPTS, MAX_SETTLED_BATCH_HISTORY,
 };
 pub use server::{spawn_batcher_server, RunningBatcherServer};

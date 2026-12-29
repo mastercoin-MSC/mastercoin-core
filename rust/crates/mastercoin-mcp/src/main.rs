@@ -64,6 +64,7 @@ fn usage() {
            --shielded-send-pad-ms <ms>         Min response duration for confirmed shielded_send_private (default: 1200)\n\
            --shielded-tick-ms <ms>             Optional fixed-tick release grid for shielded relay calls (default: 0)\n\
            --sponsor-addr <127.0.0.1:port>     Local mastercoin-sponsor relay (default: 127.0.0.1:8090)\n\
+           --perps-addr <127.0.0.1:port>       Local mastercoin-perps matching engine (default: 127.0.0.1:8890; or env MASTERCOIN_PERPS_ADDR)\n\
            --wot-store <path>                  Optional local Private WOT store JSON (or env MASTERCOIN_WOT_STORE)\n\
            --wot-mirrors <m1,m2,...>           Optional comma-separated WOT mirrors (or env MASTERCOIN_WOT_MIRRORS)\n\
            --socks5 <127.0.0.1:port>           Optional loopback Tor SOCKS5 proxy for .onion mirrors (or env MASTERCOIN_SOCKS5)\n\
@@ -195,6 +196,14 @@ where
                     .parse::<SocketAddr>()
                     .map_err(|e| format!("invalid --sponsor-addr '{}': {}", v, e))?;
             }
+            "--perps-addr" => {
+                let v = args
+                    .next()
+                    .ok_or_else(|| "missing value for --perps-addr".to_string())?;
+                cfg.perps_addr = v
+                    .parse::<SocketAddr>()
+                    .map_err(|e| format!("invalid --perps-addr '{}': {}", v, e))?;
+            }
             "--wot-store" => {
                 let v = args
                     .next()
@@ -306,6 +315,15 @@ fn main() {
         if !t.is_empty() {
             cfg.shielded_tick_ms = t.parse::<u64>().unwrap_or_else(|_| {
                 eprintln!("invalid MASTERCOIN_SHIELDED_TICK_MS '{}'", t);
+                std::process::exit(2);
+            });
+        }
+    }
+    if let Ok(raw_perps) = std::env::var("MASTERCOIN_PERPS_ADDR") {
+        let t = raw_perps.trim();
+        if !t.is_empty() {
+            cfg.perps_addr = t.parse::<SocketAddr>().unwrap_or_else(|e| {
+                eprintln!("invalid MASTERCOIN_PERPS_ADDR '{}': {}", t, e);
                 std::process::exit(2);
             });
         }
