@@ -37,8 +37,11 @@
 //!     only if 0 (probability < 2^-255).
 //!   - `prove_ring_spend` (legacy v1 linear ring, retired in v2/M2 Triptych)
 //!     still traverses from `(secret_index + 1) % n`. `prove_asset_surjection`
-//!     (`surjection.rs`) was fixed in Wave-4 (PRIV-M8): sequential traversal
-//!     buffers plus a branchless CT scatter, so access order is secret-independent.
+//!     (`surjection.rs`) and `prove_zk_msc_badge` (`zk_badge.rs`) use
+//!     sequential traversal buffers, a branchless CT gather over every ring
+//!     entry at each step (reads touch all entries in fixed order, never
+//!     `array[secret]` directly), CT curve arithmetic (`*_ct`) inside the
+//!     AOS loop, and a branchless CT scatter (PRIV-M8).
 //!   - The Python PoC (`contrib/mastercoin/poc/crypto.py`) has no constant-time
 //!     guarantees at all (CPython big-ints are inherently variable-time) and is
 //!     retired from live signing paths.
@@ -1068,6 +1071,36 @@ fn ct_select_fe(choice: u64, a: Fe, b: Fe) -> Fe {
         ct_select_u64(choice, a.0[2], b.0[2]),
         ct_select_u64(choice, a.0[3], b.0[3]),
     ])
+}
+
+/// Constant-time affine point select: returns `a` if `choice == 1`, else `b`.
+#[inline(always)]
+pub fn ct_select_point(choice: u64, a: AffinePoint, b: AffinePoint) -> AffinePoint {
+    AffinePoint {
+        x: ct_select_fe(choice, a.x, b.x),
+        y: ct_select_fe(choice, a.y, b.y),
+        infinity: core::hint::black_box(ct_select_u64(
+            choice,
+            a.infinity as u64,
+            b.infinity as u64,
+        )) == 1,
+    }
+}
+
+/// Constant-time `u32` select: returns `a` if `choice == 1`, else `b`.
+#[inline(always)]
+pub fn ct_select_u32(choice: u64, a: u32, b: u32) -> u32 {
+    ct_select_u64(choice, a as u64, b as u64) as u32
+}
+
+/// Hardened branchless affine point subtraction (`a - b`) via `point_add_ct`.
+pub fn point_sub_ct(a: AffinePoint, b: AffinePoint) -> AffinePoint {
+    let neg_b = AffinePoint {
+        x: b.x,
+        y: ct_select_fe(b.infinity as u64, b.y, b.y.neg()),
+        infinity: b.infinity,
+    };
+    point_add_ct(a, neg_b)
 }
 
 #[inline(always)]

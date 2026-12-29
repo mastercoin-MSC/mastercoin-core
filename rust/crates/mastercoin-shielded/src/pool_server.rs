@@ -1644,11 +1644,12 @@ fn handle_pool_http(
             .map(|nf| format!(r#""{}""#, hex::encode(nf)))
             .collect();
         let resp = format!(
-            r#"{{"notes":[{}],"nullifiers":[{}],"total_notes":{},"next_since":{}}}"#,
+            r#"{{"notes":[{}],"nullifiers":[{}],"total_notes":{},"next_since":{},"epoch":{}}}"#,
             items.join(","),
             nfs.join(","),
             total,
-            total
+            total,
+            st.epoch
         );
         write_json(stream, "200 OK", &resp);
         return;

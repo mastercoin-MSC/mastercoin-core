@@ -17,7 +17,7 @@ use mastercoin_shielded::bulletproofs::{
     prove_bulletproof_64_with_base, verify_bulletproof_64_with_base, BulletproofRangeProof,
 };
 use mastercoin_shielded::secp256k1::{
-    asset_generator, ct_select_scalar, hash_scalar, hash_to_curve, mul_g_ct,
+    asset_generator, ct_select_point, ct_select_scalar, hash_scalar, hash_to_curve, mul_g_ct,
     pedersen_commit_asset, point_add_ct, point_sub, random_scalar_from_urandom, scalar_mul_ct,
     zeroize_u64s, AffinePoint, Scalar,
 };
@@ -327,9 +327,18 @@ pub fn prove_zk_msc_badge(
         ));
     }
 
-    // Check secret matches public ring[secret_index]
+    // Check secret matches public ring[secret_index] without a direct
+    // secret-indexed read: scan every ring entry in fixed order and
+    // branchlessly latch whether the selected entry matches.
     let expected_pub = secret.to_public()?;
-    if expected_pub != ring[secret_index] {
+    let mut selected_matches = 0u64;
+    for (i, entry) in ring.iter().enumerate() {
+        let sel = ct_eq_usize(i, secret_index);
+        let eq = u64::from(expected_pub.note_pk == entry.note_pk
+            && expected_pub.value_commitment == entry.value_commitment);
+        selected_matches |= sel & eq;
+    }
+    if core::hint::black_box(selected_matches) != 1 {
         return Err("secret note witness does not match ring[secret_index]".to_string());
     }
 
@@ -381,8 +390,11 @@ pub fn prove_zk_msc_badge(
     let r1_start = scalar_mul_ct(alpha1, u_scope);
     let l2_start = mul_g_ct(alpha2);
 
-    // Wave-4 (PRIV-M8): sequential traversal buffers + CT scatter (as in
-    // surjection.rs) so memory-access order no longer starts at secret_index+1.
+    // PRIV-M8: sequential traversal buffers + CT scatter (as in
+    // surjection.rs). Each step CT-gathers `(pk_i, d_i)` by reading
+    // every `decoded` / `shifted_d` entry in fixed order, so the
+    // cache-line trace neither starts at `secret_index + 1` nor skips
+    // `secret_index`; all curve ops in the loop are `*_ct`.
     let mut seq_c: Vec<Scalar> = Vec::with_capacity(n);
     let mut seq_s1: Vec<Scalar> = Vec::with_capacity(n);
     let mut seq_s2: Vec<Scalar> = Vec::with_capacity(n);
@@ -394,8 +406,13 @@ pub fn prove_zk_msc_badge(
         let rs2 = random_scalar_from_urandom();
         seq_s1.push(rs1);
         seq_s2.push(rs2);
-        let (pk_i, _) = decoded[idx];
-        let d_i = shifted_d[idx];
+        let mut pk_i = AffinePoint::INFINITY;
+        let mut d_i = AffinePoint::INFINITY;
+        for j in 0..n {
+            let sel = ct_eq_usize(j, idx);
+            pk_i = ct_select_point(sel, decoded[j].0, pk_i);
+            d_i = ct_select_point(sel, shifted_d[j], d_i);
+        }
         let l1_i = point_add_ct(mul_g_ct(rs1), scalar_mul_ct(cur_c, pk_i));
         let r1_i = point_add_ct(scalar_mul_ct(rs1, u_scope), scalar_mul_ct(cur_c, key_image));
         let l2_i = point_add_ct(mul_g_ct(rs2), scalar_mul_ct(cur_c, d_i));
@@ -747,6 +764,85 @@ impl ZkMscBadgeProof {
             s1,
             s2,
         })
+    }
+}
+
+#[cfg(test)]
+mod priv_m8_tests {
+    use super::*;
+    use crate::tiers::MscTier;
+
+    #[test]
+    fn wrap_inc_ct_and_ct_eq_usize_edges() {
+        for len in 1..=16usize {
+            for idx in 0..len {
+                let expected = if idx + 1 == len { 0 } else { idx + 1 };
+                assert_eq!(wrap_inc_ct(idx, len), expected, "idx={idx} len={len}");
+                for other in 0..len {
+                    assert_eq!(ct_eq_usize(idx, other), u64::from(idx == other));
+                }
+            }
+        }
+    }
+
+    fn scope() -> ZkBadgeScope {
+        // x-only posting key: x-coordinate of 2*G (valid curve point).
+        let pk = mul_g_ct(Scalar::from_u64(2)).to_bytes();
+        let mut xonly = [0u8; 32];
+        xonly.copy_from_slice(&pk[1..33]);
+        ZkBadgeScope {
+            network: Network::Mainnet,
+            scope_id: "forum:priv-m8".to_string(),
+            epoch: 7,
+            tier: MscTier::Holder,
+            handle: "m8_tester".to_string(),
+            posting_pubkey_xonly: xonly,
+        }
+    }
+
+    #[test]
+    fn prove_verify_every_secret_index() {
+        // [B-4] Every secret index (0, middle, n-1) must prove + verify
+        // after the CT-gather rewrite; a wrong gather rotation breaks
+        // all but one position. Holder tier is 1 MSC = 100_000_000.
+        let n = 4usize;
+        for secret_index in 0..n {
+            let mut ring = Vec::with_capacity(n);
+            let mut holder = None;
+            for i in 0..n {
+                let sec = ShieldedMscNoteSecret {
+                    note_sk: random_scalar_from_urandom(),
+                    value_willets: if i == secret_index {
+                        250_000_000
+                    } else {
+                        50_000_000 * (i as u64 + 1)
+                    },
+                    blinding: random_scalar_from_urandom(),
+                };
+                ring.push(sec.to_public().expect("public"));
+                if i == secret_index {
+                    holder = Some(sec);
+                }
+            }
+            let holder = holder.expect("holder");
+            let proof = prove_zk_msc_badge(&ring, secret_index, &holder, scope())
+                .unwrap_or_else(|e| panic!("prove at {secret_index}: {e}"));
+            verify_zk_msc_badge(
+                &ring,
+                &proof,
+                Network::Mainnet,
+                "forum:priv-m8",
+                7,
+                MscTier::Holder,
+            )
+            .unwrap_or_else(|e| panic!("verify at {secret_index}: {e}"));
+            // A mismatched secret/index pair must be refused.
+            let other = wrap_inc_ct(secret_index, n);
+            assert!(
+                prove_zk_msc_badge(&ring, other, &holder, scope()).is_err(),
+                "secret at wrong index {other} must fail"
+            );
+        }
     }
 }
 
