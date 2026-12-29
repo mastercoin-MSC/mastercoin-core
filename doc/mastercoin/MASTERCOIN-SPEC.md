@@ -147,6 +147,12 @@ Every consensus constant and design reservation across `src/omnicore/rules.h`, `
 
 Every L1 Class C transaction builder, PSBT fee sponsor, escrow release, swap leg, and DLC CET **must** obey `omnicored`'s recipient selection rule: `omnicored` selects the **highest-`vout`** spendable non-`OP_RETURN` output as the token recipient and **explicitly skips `ExodusAddress`** (`1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P` / `mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv`). Any BTC fee change or multi-leg continuation output **must** be placed at a strictly lower `vout` than the intended recipient reference output.
 
+### 3.5 Confirmed-block input resolution (`src/omnicore/omnicore.cpp`)
+
+When Omni parses a confirmed block, each spent input is resolved from chain data only: the Omni coins cache (including the Bitcoin chainstate snapshot), Omni TXDB, optional `-txindex`, and — if those miss — the spending block's undo record (`CBlockUndo` / `UndoReadFromDisk`). The undo coin's script, value, and height are the values Bitcoin wrote when it connected the block. Lookup must not depend on `-txindex` or on whether the tip UTXO set still contains the prevout. This is required when Omni resumes parsing below the Bitcoin tip (restart catch-up, reorg reparse, and `-omnisnapshot` import whose cutover is behind the tip).
+
+If an input of a confirmed Omni transaction still cannot be resolved, Omni fails closed: it shuts down with a clear error and does not skip the transaction or advance Omni state. Mempool indexing and read-only RPC decode do not use that halt path. Unconfirmed mempool inputs remain unspent in the tip UTXO set and are not read from undo data.
+
 ---
 
 ## 4. Part I — The 2012/2013 Whitepaper Vision (10/10 Completed Across L1 & L2)

@@ -2,6 +2,7 @@
 #define BITCOIN_OMNICORE_OMNICORE_H
 
 class CTransaction;
+class CBlockIndex;
 
 #include <omnicore/log.h>
 #include <omnicore/tally.h>
@@ -195,6 +196,17 @@ bool ProcessTransaction(CCoinsViewCache& view, const CTransaction& tx, unsigned 
 
 /** Retrieve a coin for a giving input */
 bool GetCoin(const COutPoint& outpoint, Coin& coin);
+
+/**
+ * Load undo data for a confirmed block before Omni parses its transactions.
+ * Spent inputs can then be resolved from chain undo data when the Omni coins
+ * cache, Omni TXDB, and (optional) txindex cannot serve them.
+ */
+void BeginConfirmedBlockParse(const CBlockIndex* pindex);
+void EndConfirmedBlockParse();
+
+/** True after a confirmed Omni transaction's inputs could not be resolved. */
+bool OmniConfirmedInputLookupFailed();
 
 /** Retrieve a transaction (from memory pool, or from disk, if possible) */
 bool GetTransaction(const uint256& hash, CTransactionRef& tx, int& blockHeight);

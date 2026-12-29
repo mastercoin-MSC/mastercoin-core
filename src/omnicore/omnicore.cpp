@@ -47,6 +47,7 @@
 #include <omnicore/walletutils.h>
 
 #include <base58.h>
+#include <chain.h>
 #include <chainparams.h>
 #include <coins.h>
 #include <core_io.h>
@@ -62,7 +63,9 @@
 #include <shutdown.h>
 #include <sync.h>
 #include <tinyformat.h>
+#include <txmempool.h>
 #include <uint256.h>
+#include <undo.h>
 #include <node/blockstorage.h>
 #include <node/context.h>
 #include <node/interface_ui.h>
@@ -154,6 +157,99 @@ COmniCoinsCache* mastercore::pCoinsCache;
 //! Bitcoin Core txindex fallback to resolve a block hash to a block height.
 //! Not owned; the NodeContext outlives all Omni parsing.
 static ChainstateManager* g_omni_chainman = nullptr;
+
+//! Undo data for the confirmed block Omni is currently parsing. Spent inputs
+//! of that block are resolved from this undo record when the live coins
+//! sources miss, so catch-up does not depend on -txindex or on whether the
+//! tip UTXO set still contains the prevout.
+struct ConfirmedBlockUndoCache {
+    const CBlockIndex* pindex{nullptr};
+    const CTransaction* tx_for_lookup{nullptr};
+    unsigned int idx_for_lookup{0};
+    CBlockUndo undo;
+    bool loaded{false};
+    bool available{false};
+};
+static thread_local ConfirmedBlockUndoCache g_confirmed_block_undo;
+
+//! Sticky fail-closed flag: a confirmed Omni input could not be resolved.
+//! Block processing must not advance Omni state after this is set.
+static std::atomic_bool g_omni_confirmed_input_lookup_failed{false};
+
+bool OmniConfirmedInputLookupFailed()
+{
+    return g_omni_confirmed_input_lookup_failed.load(std::memory_order_acquire);
+}
+
+static bool LoadConfirmedBlockUndo(const CBlockIndex* pindex)
+{
+    if (pindex == nullptr || pindex->nHeight <= 0) {
+        return false;
+    }
+    if (g_confirmed_block_undo.loaded && g_confirmed_block_undo.pindex == pindex) {
+        return g_confirmed_block_undo.available;
+    }
+    g_confirmed_block_undo.pindex = pindex;
+    g_confirmed_block_undo.undo.vtxundo.clear();
+    g_confirmed_block_undo.available = node::UndoReadFromDisk(g_confirmed_block_undo.undo, pindex);
+    g_confirmed_block_undo.loaded = true;
+    return g_confirmed_block_undo.available;
+}
+
+void BeginConfirmedBlockParse(const CBlockIndex* pindex)
+{
+    g_confirmed_block_undo = ConfirmedBlockUndoCache{};
+    LoadConfirmedBlockUndo(pindex);
+}
+
+void EndConfirmedBlockParse()
+{
+    g_confirmed_block_undo = ConfirmedBlockUndoCache{};
+}
+
+/**
+ * Resolve a spent input from the undo data of the confirmed block currently
+ * being parsed. The returned script, value, and height are the chain undo
+ * record written when Bitcoin connected the block.
+ */
+static bool GetCoinFromConfirmedUndo(const CTransaction& tx, unsigned int idx, const COutPoint& outpoint, Coin& coin)
+{
+    if (tx.IsCoinBase() || idx == 0 || g_confirmed_block_undo.pindex == nullptr) {
+        return false;
+    }
+    if (!LoadConfirmedBlockUndo(g_confirmed_block_undo.pindex)) {
+        return false;
+    }
+    if (g_confirmed_block_undo.undo.vtxundo.size() + 1 <= idx) {
+        return false;
+    }
+    const CTxUndo& txundo = g_confirmed_block_undo.undo.vtxundo[idx - 1];
+    if (txundo.vprevout.size() != tx.vin.size()) {
+        return false;
+    }
+    for (unsigned int i = 0; i < tx.vin.size(); ++i) {
+        if (tx.vin[i].prevout == outpoint && !txundo.vprevout[i].IsSpent()) {
+            coin = txundo.vprevout[i];
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool FindConfirmedTxIndex(const CBlockIndex* pindex, const uint256& txid, unsigned int& idx)
+{
+    CBlock block;
+    if (pindex == nullptr || !node::ReadBlockFromDisk(block, pindex, Params().GetConsensus())) {
+        return false;
+    }
+    for (unsigned int i = 0; i < block.vtx.size(); ++i) {
+        if (block.vtx[i]->GetHash() == txid) {
+            idx = i;
+            return true;
+        }
+    }
+    return false;
+}
 
 //! In-memory collection of DEx offers
 OfferMap mastercore::my_offers;
@@ -838,7 +934,8 @@ int mastercore::GetEncodingClass(const CTransaction& tx, int nBlock)
  */
 bool FillTxInputCache(const CTransaction& tx, CCoinsViewCache& view)
 {
-    for (auto& txIn : tx.vin) {
+    for (unsigned int i = 0; i < tx.vin.size(); ++i) {
+        const CTxIn& txIn = tx.vin[i];
         const Coin& coin = view.AccessCoin(txIn.prevout);
 
         if (!coin.IsSpent()) {
@@ -1338,7 +1435,26 @@ static int parseTransaction(bool bRPConly, CCoinsViewCache& view, const CTransac
  */
 int ParseTransaction(CCoinsViewCache& view, const CTransaction& tx, int nBlock, unsigned int idx, CMPTransaction& mptx, unsigned int nTime)
 {
-    return parseTransaction(true, view, tx, nBlock, idx, mptx, nTime);
+    // Read-only RPC / activation reload of a confirmed transaction: bind the
+    // same undo record the block parser uses, so a spent prevout can still
+    // be resolved without -txindex. Unconfirmed lookups keep nBlock <= 0.
+    const bool bindUndo = nBlock > 0 && omniValidationInterface;
+    if (bindUndo) {
+        const CBlockIndex* pindex = GetActiveChain()[nBlock];
+        unsigned int confirmedIdx = idx;
+        if (pindex != nullptr) {
+            FindConfirmedTxIndex(pindex, tx.GetHash(), confirmedIdx);
+            BeginConfirmedBlockParse(pindex);
+            g_confirmed_block_undo.tx_for_lookup = &tx;
+            g_confirmed_block_undo.idx_for_lookup = confirmedIdx;
+            idx = confirmedIdx;
+        }
+    }
+    const int rc = parseTransaction(true, view, tx, nBlock, idx, mptx, nTime);
+    if (bindUndo) {
+        EndConfirmedBlockParse();
+    }
+    return rc;
 }
 
 /**
@@ -1895,6 +2011,14 @@ bool ProcessTransaction(CCoinsViewCache& view, const CTransaction& tx, unsigned 
     mp_obj.unlockLogic();
     bool fFoundTx = false;
 
+    // Bind this confirmed transaction so GetCoin can fall back to the
+    // block undo record for any caller (parser, private-transfer peek).
+    if (g_confirmed_block_undo.pindex != pBlockIndex) {
+        BeginConfirmedBlockParse(pBlockIndex);
+    }
+    g_confirmed_block_undo.tx_for_lookup = &tx;
+    g_confirmed_block_undo.idx_for_lookup = idx;
+
     // Plonky3 private transfers (issue #751) ride in one taproot
     // script-path envelope on input 0, outside the Omni marker
     // encodings. Handled first so a carrier tx never reaches Omni
@@ -1916,6 +2040,20 @@ bool ProcessTransaction(CCoinsViewCache& view, const CTransaction& tx, unsigned 
     }
 
     int pop_ret = parseTransaction(false, view, tx, nBlock, idx, mp_obj, nBlockTime);
+    if (pop_ret == -101) {
+        // A confirmed Omni transaction whose inputs cannot be resolved must
+        // not be skipped: advancing the waterline would drop a valid tx and
+        // diverge from a node that parsed the same block live.
+        const std::string msg = strprintf(
+            "Omni Core cannot resolve inputs for confirmed transaction %s in block %d. "
+            "Refusing to skip the transaction and advance Omni state. "
+            "Shutting down; check block undo data and disk health, then restart.",
+            tx.GetHash().GetHex(), nBlock);
+        PrintToLog("%s\n", msg);
+        g_omni_confirmed_input_lookup_failed.store(true, std::memory_order_release);
+        MayAbortNode(msg);
+        return false;
+    }
     if (pop_ret >= 0) {
         assert(mp_obj.getEncodingClass() != NO_MARKER);
         assert(mp_obj.getSender().empty() == false);
@@ -2095,7 +2233,16 @@ bool GetCoin(const COutPoint& outpoint, Coin& coin)
             }
         }
     }
-    PrintToLog("%s(): ERROR: failed to get input %s:%u - not in coins cache, Omni_TXDB or %s\n",
+    // Confirmed-block catch-up: the tip UTXO set has already spent this
+    // prevout, Omni never recorded the creating transaction, and -txindex
+    // is off. The undo data of the spending block still carries the coin.
+    if (g_confirmed_block_undo.tx_for_lookup != nullptr &&
+        GetCoinFromConfirmedUndo(*g_confirmed_block_undo.tx_for_lookup,
+                                 g_confirmed_block_undo.idx_for_lookup,
+                                 outpoint, coin)) {
+        return true;
+    }
+    PrintToLog("%s(): ERROR: failed to get input %s:%u - not in coins cache, Omni_TXDB, %s, or confirmed block undo data\n",
                __func__, outpoint.hash.ToString(), outpoint.n,
                g_txindex ? "the Bitcoin Core txindex" : "a Bitcoin Core txindex (txindex not enabled)");
     return false;

@@ -253,7 +253,7 @@ void COmniValidationInterface::SyncToTip(int loadedBlock)
 
     for (nBlock = nFirstBlock; nBlock <= nLastBlock; ++nBlock)
     {
-        if (ShutdownRequested()) {
+        if (ShutdownRequested() || OmniConfirmedInputLookupFailed()) {
             PrintToLog("Shutdown requested, stop scan at block %d of %d\n", nBlock, nLastBlock);
             break;
         }
@@ -274,15 +274,28 @@ void COmniValidationInterface::SyncToTip(int loadedBlock)
         unsigned int nTxNum = 0;
         unsigned int nTxsFoundInBlock = 0;
         BeginProcessTx(pblockindex);
+        BeginConfirmedBlockParse(pblockindex);
 
         if (!seedBlockFilterEnabled || !SkipBlock(nBlock)) {
             CBlock block;
-            if (!node::ReadBlockFromDisk(block, pblockindex, Params().GetConsensus())) break;
+            if (!node::ReadBlockFromDisk(block, pblockindex, Params().GetConsensus())) {
+                EndConfirmedBlockParse();
+                break;
+            }
 
             for(const auto& tx : block.vtx) {
                 if (ProcessTransaction(view, *tx, nTxNum, pblockindex)) ++nTxsFoundInBlock;
                 ++nTxNum;
+                if (ShutdownRequested() || OmniConfirmedInputLookupFailed()) {
+                    break;
+                }
             }
+        }
+
+        EndConfirmedBlockParse();
+        if (ShutdownRequested() || OmniConfirmedInputLookupFailed()) {
+            PrintToLog("Shutdown requested while parsing block %d; not advancing Omni state for this block\n", nBlock);
+            break;
         }
 
         nTxsFoundTotal += nTxsFoundInBlock;
@@ -443,6 +456,23 @@ void COmniValidationInterface::TransactionRemovedFromMempool(const CTransactionR
 
 void COmniValidationInterface::BlockConnected(const std::shared_ptr<const CBlock>& block, const CBlockIndex* pindex)
 {
+    // Regtest-only hook: leave Omni behind a confirmed Bitcoin block so
+    // catch-up after restart can be tested without gdb. Ignored on every
+    // other network. Startup SyncToTip still reparses the skipped height.
+    if (RegTest()) {
+        const int skipHeight = static_cast<int>(gArgs.GetIntArg("-omniunsafe_skipparseheight", -1));
+        if (skipHeight >= 0 && skipHeight == pindex->nHeight) {
+            PrintToLog("%s: skipping Omni parse of block %d (regtest hook)\n", __func__, skipHeight);
+            return;
+        }
+    }
+
+    if (OmniConfirmedInputLookupFailed()) {
+        PrintToLog("%s: refusing to parse block %d after an unresolved confirmed input\n",
+                   __func__, pindex->nHeight);
+        return;
+    }
+
     LOCK(cs_tally);
 
     processingBlock.store(true, std::memory_order_release);
@@ -458,6 +488,7 @@ void COmniValidationInterface::BlockConnected(const std::shared_ptr<const CBlock
     unsigned int nNumMetaTxs = 0;
 
     CCoinsViewCacheOnly view;
+    BeginConfirmedBlockParse(pindex);
     for (auto& tx : block->vtx) {
         //! Omni Core: new confirmed transaction notification
         if (ProcessTransaction(view, *tx, nTxIdx, pindex)) {
@@ -465,7 +496,15 @@ void COmniValidationInterface::BlockConnected(const std::shared_ptr<const CBlock
             ++nNumMetaTxs;
         }
         ++nTxIdx;
+        if (ShutdownRequested() || OmniConfirmedInputLookupFailed()) {
+            EndConfirmedBlockParse();
+            processingBlock.store(false, std::memory_order_release);
+            PrintToLog("%s: shutdown requested while parsing block %d; not advancing Omni state for this block\n",
+                       __func__, pindex->nHeight);
+            return;
+        }
     }
+    EndConfirmedBlockParse();
 
     //! Omni Core: end of block connect notification
     if (nNumMetaTxs)
