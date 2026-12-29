@@ -313,8 +313,7 @@ pub fn recover_wallet_from_seed_and_wires(
         wallet.leaves.push(st.new_commitments[0]);
         wallet.leaves.push(st.new_commitments[1]);
 
-        if !pt.encrypted_memos.is_empty()
-            && pt.encrypted_memos.len() % SELF_RECOVERY_MEMO_LEN == 0
+        if !pt.encrypted_memos.is_empty() && pt.encrypted_memos.len() % SELF_RECOVERY_MEMO_LEN == 0
         {
             for chunk in pt.encrypted_memos.chunks_exact(SELF_RECOVERY_MEMO_LEN) {
                 for slot in 0u8..=1u8 {
@@ -364,6 +363,136 @@ pub fn recover_wallet_from_seed_and_wires(
     Ok(wallet)
 }
 
+fn unspent_drain_indices(wallet: &Wallet, asset: u32) -> Vec<usize> {
+    wallet
+        .notes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| !n.spent && n.asset == asset && n.amount > 0)
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Replay `batches` against a clone of `wallet` and refuse any chain that
+/// does not spend every unspent note of `asset` exactly once, with each
+/// batch proving against the Merkle root produced by the previous batch.
+/// Never mutates `wallet`.
+pub(crate) fn verify_full_drain_chain(
+    wallet: &Wallet,
+    asset: u32,
+    batches: &[Prepared],
+) -> SResult<()> {
+    let expected = unspent_drain_indices(wallet, asset);
+    if expected.is_empty() {
+        return Err(format!("no unspent shielded notes for asset {asset}"));
+    }
+    if batches.is_empty() {
+        return Err("drain chain is empty".into());
+    }
+
+    let expected_nfs: BTreeSet<[u8; 32]> = expected
+        .iter()
+        .map(|&i| note_nullifier(wallet, &wallet.notes[i]))
+        .collect();
+    let start_balance = wallet.unspent_balance(asset);
+
+    let mut working = wallet.clone();
+    let mut seen_nullifiers: BTreeSet<[u8; 32]> = BTreeSet::new();
+    let mut spent_indices: BTreeSet<usize> = BTreeSet::new();
+    let mut drained = 0u64;
+
+    for (batch_idx, prep) in batches.iter().enumerate() {
+        let st = &prep.pt.statement;
+        if st.mode != PrivateDeltaMode::Unshield {
+            return Err(format!("drain batch {batch_idx} is not an Unshield"));
+        }
+        if st.asset != asset {
+            return Err(format!(
+                "drain batch {batch_idx} asset {} does not match {asset}",
+                st.asset
+            ));
+        }
+        let expected_root = working.tree().root().to_bytes();
+        if st.merkle_root != expected_root {
+            return Err(format!(
+                "drain batch {batch_idx} merkle root does not chain on previous note state"
+            ));
+        }
+        if st.nullifiers[0] == st.nullifiers[1]
+            || !seen_nullifiers.insert(st.nullifiers[0])
+            || !seen_nullifiers.insert(st.nullifiers[1])
+        {
+            return Err(format!("drain batch {batch_idx} repeated a nullifier"));
+        }
+        if prep.spent.is_empty() || prep.spent.len() > 2 {
+            return Err(format!(
+                "drain batch {batch_idx} must spend 1 or 2 notes, got {}",
+                prep.spent.len()
+            ));
+        }
+        let mut batch_total = 0u64;
+        for &idx in &prep.spent {
+            if !spent_indices.insert(idx) {
+                return Err(format!("drain batch {batch_idx} respent note {idx}"));
+            }
+            let note = working
+                .notes
+                .get(idx)
+                .ok_or_else(|| format!("drain batch {batch_idx} note index {idx} out of bounds"))?;
+            if note.spent || note.asset != asset || note.amount == 0 {
+                return Err(format!(
+                    "drain batch {batch_idx} note {idx} is not an unspent positive note for asset {asset}"
+                ));
+            }
+            let nf = note_nullifier(&working, note);
+            if nf != st.nullifiers[0] && nf != st.nullifiers[1] {
+                return Err(format!(
+                    "drain batch {batch_idx} omitted nullifier for note {idx}"
+                ));
+            }
+            batch_total = batch_total
+                .checked_add(note.amount)
+                .ok_or("unshield batch amount overflow")?;
+        }
+        if st.delta_amount != batch_total {
+            return Err(format!(
+                "drain batch {batch_idx} amount {} does not match selected notes {batch_total}",
+                st.delta_amount
+            ));
+        }
+        drained = drained
+            .checked_add(st.delta_amount)
+            .ok_or("drain chain amount overflow")?;
+        working.apply_prepared(prep);
+        for &idx in &prep.spent {
+            if !working.notes.get(idx).map(|n| n.spent).unwrap_or(false) {
+                return Err(format!(
+                    "drain batch {batch_idx} did not mark note {idx} spent"
+                ));
+            }
+        }
+    }
+
+    if spent_indices.len() != expected.len() || expected.iter().any(|i| !spent_indices.contains(i))
+    {
+        return Err("drain chain left a gap in unspent notes".into());
+    }
+    for nf in &expected_nfs {
+        if !seen_nullifiers.contains(nf) {
+            return Err("drain chain omitted a note nullifier".into());
+        }
+    }
+    if working.unspent_balance(asset) != 0 {
+        return Err("drain chain left unspent balance".into());
+    }
+    if drained != start_balance {
+        return Err(format!(
+            "drain chain amount {drained} does not match wallet balance {start_balance}"
+        ));
+    }
+    Ok(())
+}
+
 /// Plan and prove a complete sequence of 2-in, zero-change `Unshield`
 /// transactions that drains **100%** of all unspent shielded notes for
 /// `asset` to the on-curve L1 compressed public key `unshield_to`.
@@ -372,7 +501,8 @@ pub fn recover_wallet_from_seed_and_wires(
 /// `unshield_to` on secp256k1 before proving, and advances a cloned working
 /// copy of the wallet between batches so all generated proofs chain cleanly
 /// against the live consensus pool (without mutating `wallet` if any step
-/// fails).
+/// fails). Each batch is checked against the working root and spent-note
+/// state produced by the previous batch; an inconsistent chain is refused.
 pub fn prepare_full_drain_unshields(
     wallet: &Wallet,
     asset: u32,
@@ -381,13 +511,7 @@ pub fn prepare_full_drain_unshields(
     mastercoin_tx::validate_compressed_pubkey(&unshield_to)
         .map_err(|e| format!("invalid unshield destination pubkey: {e}"))?;
 
-    let unspent_indices: Vec<usize> = wallet
-        .notes
-        .iter()
-        .enumerate()
-        .filter(|(_, n)| !n.spent && n.asset == asset && n.amount > 0)
-        .map(|(i, _)| i)
-        .collect();
+    let unspent_indices = unspent_drain_indices(wallet, asset);
 
     if unspent_indices.is_empty() {
         return Err(format!("no unspent shielded notes for asset {asset}"));
@@ -395,16 +519,203 @@ pub fn prepare_full_drain_unshields(
 
     let mut working = wallet.clone();
     let mut batches = Vec::with_capacity(unspent_indices.len().div_ceil(2));
+    let mut seen_nullifiers: BTreeSet<[u8; 32]> = BTreeSet::new();
     for chunk in unspent_indices.chunks(2) {
+        let expected_root = working.tree().root().to_bytes();
         let mut batch_total = 0u64;
         for &idx in chunk {
+            let note = working
+                .notes
+                .get(idx)
+                .ok_or_else(|| format!("drain batch note index {idx} out of bounds"))?;
+            if note.spent || note.asset != asset || note.amount == 0 {
+                return Err(format!(
+                    "drain batch note {idx} is not an unspent positive note for asset {asset}"
+                ));
+            }
             batch_total = batch_total
-                .checked_add(working.notes[idx].amount)
+                .checked_add(note.amount)
                 .ok_or("unshield batch amount overflow")?;
         }
         let prep = working.prepare_unshield_exact_notes(asset, chunk, batch_total, unshield_to)?;
+        let st = &prep.pt.statement;
+        if st.merkle_root != expected_root {
+            return Err("drain batch merkle root does not match working wallet tree".into());
+        }
+        if st.delta_amount != batch_total {
+            return Err("drain batch amount does not match selected notes".into());
+        }
+        if prep.spent.as_slice() != chunk {
+            return Err("drain batch spent set does not match selected notes".into());
+        }
+        if st.nullifiers[0] == st.nullifiers[1]
+            || !seen_nullifiers.insert(st.nullifiers[0])
+            || !seen_nullifiers.insert(st.nullifiers[1])
+        {
+            return Err("drain batches repeated a nullifier".into());
+        }
         working.apply_prepared(&prep);
+        for &idx in chunk {
+            if !working.notes.get(idx).map(|n| n.spent).unwrap_or(false) {
+                return Err(format!("drain batch did not mark note {idx} spent"));
+            }
+        }
         batches.push(prep);
     }
+    if working.unspent_balance(asset) != 0 {
+        return Err("drain plan left unspent notes for asset".into());
+    }
+    verify_full_drain_chain(wallet, asset, &batches)?;
     Ok(batches)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{wire_of, Wallet, ASSET_MSC};
+    use mastercoin_consensus_ffi::Pool;
+    use mastercoin_ledger_core::LedgerNetwork;
+
+    fn wallet_view(w: &Wallet) -> (Vec<[u8; 32]>, Vec<(u32, u64, usize, bool)>, u64, bool) {
+        (
+            w.leaves.clone(),
+            w.notes
+                .iter()
+                .map(|n| (n.asset, n.amount, n.leaf, n.spent))
+                .collect(),
+            w.shield_nonce,
+            w.terminal_drain_mode,
+        )
+    }
+
+    fn shielded_wallet(note_count: usize) -> (Wallet, Pool, u64) {
+        let net = LedgerNetwork::Regtest;
+        let mut pool = Pool::new(net);
+        let mut wallet = Wallet::generate(net);
+        let mut total = 0u64;
+        for i in 0..note_count {
+            let amt = (i as u64 + 1) * 10;
+            total += amt;
+            let prep = wallet.prepare_shield(ASSET_MSC, amt, None).expect("shield");
+            let mut dep = [0u8; 36];
+            dep[0] = (i as u8).saturating_add(1);
+            assert_eq!(pool.apply_wire(&wire_of(net, &prep.pt), Some(dep)), 0);
+            wallet.apply_prepared(&prep);
+        }
+        (wallet, pool, total)
+    }
+
+    fn assert_drain_applies(note_count: usize) {
+        let (wallet, mut pool, total) = shielded_wallet(note_count);
+        let before = wallet_view(&wallet);
+        let exit_pk = wallet.btc_key().expect("btc key").compressed_pubkey();
+        let batches = wallet
+            .prepare_full_drain_unshields(ASSET_MSC, exit_pk)
+            .unwrap_or_else(|e| panic!("{note_count}-note drain plan failed: {e}"));
+        assert_eq!(
+            wallet_view(&wallet),
+            before,
+            "planning a drain must not mutate the wallet"
+        );
+        assert_eq!(batches.len(), note_count.div_ceil(2));
+        verify_full_drain_chain(&wallet, ASSET_MSC, &batches).expect("honest chain");
+
+        let mut seen = BTreeSet::new();
+        let mut drained = 0u64;
+        for (i, batch) in batches.iter().enumerate() {
+            assert_eq!(
+                Some(batch.pt.statement.merkle_root),
+                pool.current_note_root(),
+                "{note_count}-note batch {i} must prove against the live pool root"
+            );
+            for nf in &batch.pt.statement.nullifiers {
+                assert!(
+                    seen.insert(*nf),
+                    "{note_count}-note batch {i} repeated a nullifier"
+                );
+            }
+            assert_eq!(
+                pool.apply_wire(&wire_of(wallet.network, &batch.pt), None),
+                0,
+                "{note_count}-note batch {i} rejected by consensus pool"
+            );
+            drained += batch.pt.statement.delta_amount;
+        }
+        assert_eq!(drained, total);
+        assert_eq!(pool.shielded_supply(ASSET_MSC), 0);
+        assert_eq!(wallet_view(&wallet), before);
+    }
+
+    #[test]
+    fn full_drain_one_note_applies_to_consensus_pool() {
+        assert_drain_applies(1);
+    }
+
+    #[test]
+    fn full_drain_two_notes_applies_to_consensus_pool() {
+        assert_drain_applies(2);
+    }
+
+    #[test]
+    fn full_drain_three_notes_applies_to_consensus_pool() {
+        assert_drain_applies(3);
+    }
+
+    #[test]
+    fn full_drain_five_notes_applies_to_consensus_pool() {
+        assert_drain_applies(5);
+    }
+
+    #[test]
+    fn full_drain_rejects_inconsistent_chaining_without_mutating_wallet() {
+        let (wallet, mut pool, _) = shielded_wallet(3);
+        let before = wallet_view(&wallet);
+        let exit_pk = wallet.btc_key().expect("btc key").compressed_pubkey();
+        let batches = wallet
+            .prepare_full_drain_unshields(ASSET_MSC, exit_pk)
+            .expect("3-note drain");
+        assert_eq!(batches.len(), 2);
+
+        let mut stale_root = batches.clone();
+        stale_root[1].pt.statement.merkle_root = stale_root[0].pt.statement.merkle_root;
+        let stale_err = verify_full_drain_chain(&wallet, ASSET_MSC, &stale_root).unwrap_err();
+        assert!(
+            stale_err.contains("merkle root does not chain"),
+            "stale root must be refused, got {stale_err}"
+        );
+
+        let mut repeated = batches.clone();
+        repeated[1].pt.statement.nullifiers = repeated[0].pt.statement.nullifiers;
+        let repeated_err = verify_full_drain_chain(&wallet, ASSET_MSC, &repeated).unwrap_err();
+        assert!(
+            repeated_err.contains("repeated a nullifier")
+                || repeated_err.contains("omitted nullifier"),
+            "repeated nullifier must be refused, got {repeated_err}"
+        );
+
+        let gapped = vec![batches[0].clone()];
+        let gap_err = verify_full_drain_chain(&wallet, ASSET_MSC, &gapped).unwrap_err();
+        assert!(
+            gap_err.contains("gap") || gap_err.contains("omitted") || gap_err.contains("unspent"),
+            "gapped chain must be refused, got {gap_err}"
+        );
+
+        // Submitting the second batch first uses a root the pool has not
+        // produced yet, so consensus must refuse it and leave supply intact.
+        let supply_before = pool.shielded_supply(ASSET_MSC);
+        assert_ne!(
+            pool.apply_wire(&wire_of(wallet.network, &batches[1].pt), None),
+            0,
+            "out-of-order drain batch must be rejected by the consensus pool"
+        );
+        assert_eq!(pool.shielded_supply(ASSET_MSC), supply_before);
+        assert_eq!(wallet_view(&wallet), before);
+
+        let bad_pk = [0u8; 33];
+        match wallet.prepare_full_drain_unshields(ASSET_MSC, bad_pk) {
+            Ok(_) => panic!("invalid destination pubkey must be refused"),
+            Err(plan_err) => assert!(plan_err.contains("invalid unshield destination")),
+        }
+        assert_eq!(wallet_view(&wallet), before);
+    }
 }

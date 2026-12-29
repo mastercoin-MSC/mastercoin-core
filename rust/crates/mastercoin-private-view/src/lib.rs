@@ -459,13 +459,16 @@ pub fn import_note_packet(
         return Err("packet note tree does not extend this wallet's tree".into());
     }
     state.leaves = leaves;
+    // Packets are built from the sender's predicted tree before the
+    // transfer lands. Record the note unconfirmed so a later sync can
+    // mark it spent while absent and restore it once it is canonical.
     state.notes.push(PrivateNote {
         asset,
         amount,
         salt,
         leaf,
         spent: false,
-        confirmed: true,
+        confirmed: false,
     });
     // A newly imported note has not been checked against a later WAL.
     state.wal_checked = false;
@@ -632,6 +635,7 @@ mod tests {
         let out = view.import_packet(&packet, true).unwrap();
         assert!(out.imported);
         assert_eq!(view.unspent_balance(ASSET_MSC), 50_000_000);
+        assert!(!view.notes[0].confirmed);
         assert!(!view.wal_checked);
 
         assert_eq!(
