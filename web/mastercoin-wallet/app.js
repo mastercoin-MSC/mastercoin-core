@@ -53,6 +53,21 @@ function vaultChangedError() {
   return new Error("The saved wallet changed. Reload this page.");
 }
 
+function isVaultCiphertext(value) {
+  return typeof value === "string" && value.length > 0;
+}
+
+// Every read, unlock, export, rewrite, and delete of an existing vault
+// must see the same ciphertext this tab showed. shownVault changes only
+// at boot and after this tab's own successful write or delete.
+export async function readShownVault() {
+  const stored = await idbGet(MCW_KEY);
+  if (stored !== shownVault) {
+    throw vaultChangedError();
+  }
+  return stored;
+}
+
 // New vaults must use add() so a second writer cannot overwrite the first.
 // The write counts as saved only after the transaction completes.
 export async function idbAddNew(key, val) {
@@ -69,6 +84,9 @@ export async function idbAddNew(key, val) {
 }
 
 export async function idbReplaceIfMatch(key, expected, next) {
+  if (!isVaultCiphertext(expected) || !isVaultCiphertext(next)) {
+    throw vaultChangedError();
+  }
   const db = await openVaultDb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, "readwrite");
@@ -93,6 +111,9 @@ export async function idbReplaceIfMatch(key, expected, next) {
 }
 
 export async function idbDeleteIfMatch(key, expected) {
+  if (!isVaultCiphertext(expected)) {
+    throw vaultChangedError();
+  }
   const db = await openVaultDb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, "readwrite");
@@ -291,6 +312,11 @@ let vaultWriteInFlight = false;
 
 const WALLET_ALREADY_SAVED =
   "A wallet is already saved in this browser. Open it, or remove it first.";
+
+function showOpenSavedWallet() {
+  const tab = $("tab-unlock");
+  if (tab) tab.classList.remove("hidden");
+}
 
 // Service-worker update safety (see boot()): activating a new worker
 // reloads the page, and pagehide scrubs the DOM and locks the vault, so
@@ -953,10 +979,6 @@ async function boot() {
     return;
   }
 
-  setHidden("view-loading", true);
-  setHidden("view-error", true);
-  setHidden("view-locked", false);
-
   const saved = await idbGet(MCW_KEY);
   shownVault = saved;
   document.querySelectorAll("[data-auth-tab]").forEach((btn) => {
@@ -982,7 +1004,9 @@ async function boot() {
     vaultWriteInFlight = true;
     let created = null;
     try {
-      if (await idbGet(MCW_KEY)) {
+      const stored = await readShownVault();
+      if (stored) {
+        showOpenSavedWallet();
         return showBanner(WALLET_ALREADY_SAVED, true);
       }
       created = wasm.createWallet(p1);
@@ -997,6 +1021,9 @@ async function boot() {
           wasm.lockWallet(created.handle);
         } catch (_) {}
       }
+      if (e && e.message === "The saved wallet changed. Reload this page.") {
+        showOpenSavedWallet();
+      }
       showBanner(e.message, true);
     } finally {
       vaultWriteInFlight = false;
@@ -1010,9 +1037,8 @@ async function boot() {
     const pass = $("unlock-pass").value;
     $("unlock-pass").value = "";
     try {
-      const mcw = await idbGet(MCW_KEY);
-      if (!mcw) return showBanner("No wallet is saved in this browser.", true);
-      shownVault = mcw;
+      const mcw = await readShownVault();
+      if (!isVaultCiphertext(mcw)) return showBanner("No wallet is saved in this browser.", true);
       const unlocked = wasm.unlockMcw(mcw, pass);
       showBanner("Wallet opened.");
       showUnlocked(unlocked);
@@ -1031,7 +1057,9 @@ async function boot() {
     vaultWriteInFlight = true;
     let restored = null;
     try {
-      if (await idbGet(MCW_KEY)) {
+      const stored = await readShownVault();
+      if (stored) {
+        showOpenSavedWallet();
         return showBanner(WALLET_ALREADY_SAVED, true);
       }
       restored = wasm.restoreWallet(secret, pass);
@@ -1045,6 +1073,9 @@ async function boot() {
         try {
           wasm.lockWallet(restored.handle);
         } catch (_) {}
+      }
+      if (e && e.message === "The saved wallet changed. Reload this page.") {
+        showOpenSavedWallet();
       }
       showBanner(e.message, true);
     } finally {
@@ -1060,11 +1091,12 @@ async function boot() {
     if (typed !== "remove") {
       return showBanner("Type remove to confirm.", true);
     }
-    if (!shownVault) {
+    if (!isVaultCiphertext(shownVault)) {
       return showBanner("No wallet is saved in this browser.", true);
     }
     vaultWriteInFlight = true;
     try {
+      await readShownVault();
       await idbDeleteIfMatch(MCW_KEY, shownVault);
       shownVault = null;
       $("tab-unlock").classList.add("hidden");
@@ -1161,8 +1193,13 @@ async function boot() {
   $("req-qs").addEventListener("change", refreshEstimate);
 
   $("btn-download-mcw").addEventListener("click", async () => {
-    const mcw = await idbGet(MCW_KEY);
-    if (!mcw) return showBanner("No wallet is saved in this browser.", true);
+    let mcw;
+    try {
+      mcw = await readShownVault();
+    } catch (e) {
+      return showBanner(e.message, true);
+    }
+    if (!isVaultCiphertext(mcw)) return showBanner("No wallet is saved in this browser.", true);
     const blob = new Blob([mcw], { type: "text/plain" });
     const url = URL.createObjectURL(blob);
     try {
@@ -1177,9 +1214,10 @@ async function boot() {
 
   $("btn-wipe-vault").addEventListener("click", async () => {
     if (vaultWriteInFlight) return;
-    if (!shownVault) return showBanner("No wallet is saved in this browser.", true);
+    if (!isVaultCiphertext(shownVault)) return showBanner("No wallet is saved in this browser.", true);
     vaultWriteInFlight = true;
     try {
+      await readShownVault();
       await idbDeleteIfMatch(MCW_KEY, shownVault);
       shownVault = null;
       scrubUnlockedDomAndLock();
@@ -1195,6 +1233,10 @@ async function boot() {
       vaultWriteInFlight = false;
     }
   });
+
+  setHidden("view-loading", true);
+  setHidden("view-error", true);
+  setHidden("view-locked", false);
 }
 
 if (typeof document !== "undefined") {

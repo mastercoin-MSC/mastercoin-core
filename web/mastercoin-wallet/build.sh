@@ -74,9 +74,9 @@ PY
 (
   cd "$DIST"
   if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum mastercoin_wasm.wasm app.js index.html styles.css sw.js manifest.webmanifest > SHA256SUMS.txt
+    sha256sum mastercoin_wasm.wasm app.js index.html styles.css sw.js manifest.webmanifest favicon.svg > SHA256SUMS.txt
   else
-    shasum -a 256 mastercoin_wasm.wasm app.js index.html styles.css sw.js manifest.webmanifest > SHA256SUMS.txt
+    shasum -a 256 mastercoin_wasm.wasm app.js index.html styles.css sw.js manifest.webmanifest favicon.svg > SHA256SUMS.txt
   fi
 )
 

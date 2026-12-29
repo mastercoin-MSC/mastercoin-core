@@ -322,6 +322,18 @@ await idbDeleteIfMatch(vaultKey, "vault-updated");
 assert.equal(await idbGet(vaultKey), null);
 await idbAddNew(vaultKey, "vault-after-delete");
 assert.equal(await idbGet(vaultKey), "vault-after-delete");
+await idbDeleteIfMatch(vaultKey, "vault-after-delete");
+assert.equal(await idbGet(vaultKey), null);
+for (const bad of [null, undefined, ""]) {
+  await assert.rejects(() => idbReplaceIfMatch(vaultKey, bad, "V_NULL_RESURRECT"), /changed/);
+  await assert.rejects(() => idbDeleteIfMatch(vaultKey, bad), /changed/);
+  assert.equal(await idbGet(vaultKey), null);
+}
+await assert.rejects(() => idbReplaceIfMatch(vaultKey, "vault-after-delete", ""), /changed/);
+assert.equal(await idbGet(vaultKey), null);
+await idbAddNew(vaultKey, "vault-kept");
+await assert.rejects(() => idbReplaceIfMatch(vaultKey, null, "V_NULL_RESURRECT"), /changed/);
+assert.equal(await idbGet(vaultKey), "vault-kept");
 
 // 5. Lock, unlock from MCW1, and restore from 24-word BIP-39 mnemonic
 const locked = readAndFree(e.wasm_wallet_lock(created.handle));
