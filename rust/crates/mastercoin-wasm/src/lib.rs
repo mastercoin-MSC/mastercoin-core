@@ -1824,6 +1824,15 @@ mod tests {
             r#"{{"handle":{handle},"notes_base64":"{notes_b64}"}}"#
         ))
         .unwrap();
+        let restored = private_balance_impl(handle).unwrap();
+        assert!(
+            restored.contains("\"wal_checked\":false"),
+            "restored notes must not be trusted as WAL-checked: {restored}"
+        );
+        assert!(
+            restored.contains("\"status\":\"from_imported_notes_only\""),
+            "{restored}"
+        );
 
         let _ = wallet_lock_impl(handle);
         let _ = wallet_lock_impl(other_handle);

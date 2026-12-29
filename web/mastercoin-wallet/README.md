@@ -1,10 +1,10 @@
 # Mastercoin Standalone Web Wallet (Rust WASM + Offline PWA)
 
-Zero-install, non-custodial browser wallet running the audited `std`-only Rust cryptographic core (`rust/crates/mastercoin-wasm`) compiled to `wasm32-unknown-unknown` with **zero `crates.io` and zero `npm` dependencies**.
+Zero-install, non-custodial browser wallet running the Rust cryptographic core (`rust/crates/mastercoin-wasm`) compiled to `wasm32-unknown-unknown` with **zero `npm` dependencies**. The shielded prototype path stays `std`-only. The Signet `smsc1` private-note view reuses `mastercoin-stark` Poseidon2 and `mastercoin-ledger-core`, so `mastercoin-wasm` is a Plonky3 boundary crate.
 
 Works on **macOS, Linux, Windows, Android, and iOS** browsers and deploys directly to **Cloudflare Workers Static Assets**.
 
-Unlocked wallets show a canonical Signet `smsc1` receive address derived from the wallet secret, can import `mastercoin-private-sender` note packets, and compute the unspent private balance in the browser. Live Signet pool sync is not exposed by the public Signet API and this page keeps `connect-src 'self'`, so spent status is checked only against a private-pool WAL file the user imports. Until that file is imported, the shown amounts come only from the imported note packets.
+Unlocked wallets show a canonical Signet `smsc1` receive address derived from the wallet secret, can import `mastercoin-private-sender` note packets, and compute the unspent private balance in the browser. Live Signet pool sync is not exposed by the public Signet API and this page keeps `connect-src 'self'`, so spent status is checked only against a private-pool WAL file the user imports. Until that file is imported, the shown amounts come only from the imported note packets. Reopening a saved wallet restores the notes, then treats them as unchecked until a WAL file is imported again in that session.
 
 `lookup.html` is a separate read-only page. It checks a pasted mainnet Bitcoin address locally, then asks OmniExplorer for Mastercoin-layer tokens and mempool.space for bitcoin. It does not load the wallet vault or WASM key module. The wallet page keeps `connect-src 'self'`.
 

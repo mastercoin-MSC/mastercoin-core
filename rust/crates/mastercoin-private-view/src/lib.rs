@@ -189,9 +189,10 @@ impl PrivateViewState {
     pub fn restore_notes(&mut self, text: &str) -> VResult<()> {
         let mut leaves = Vec::new();
         let mut notes = Vec::new();
-        let mut wal_checked = false;
-        let mut terminal = false;
+        let mut saw_version = false;
         let mut saw_network = false;
+        let mut saw_wal_checked = false;
+        let mut saw_terminal = false;
         for line in text.lines() {
             if line.is_empty() {
                 continue;
@@ -199,11 +200,18 @@ impl PrivateViewState {
             let (k, v) = line.split_once('=').ok_or("corrupt notes record")?;
             match k {
                 "version" => {
+                    if saw_version {
+                        return Err("duplicate notes key version".into());
+                    }
                     if v != "1" {
                         return Err("unsupported notes version".into());
                     }
+                    saw_version = true;
                 }
                 "network" => {
+                    if saw_network {
+                        return Err("duplicate notes key network".into());
+                    }
                     let tag: u8 = v.parse().map_err(|_| "bad notes network")?;
                     let net = LedgerNetwork::from_tag_byte(tag).ok_or("bad notes network")?;
                     if net != self.network {
@@ -211,11 +219,29 @@ impl PrivateViewState {
                     }
                     saw_network = true;
                 }
-                "wal_checked" => wal_checked = v == "1",
-                "terminal_drain_mode" => terminal = v == "1",
+                "wal_checked" => {
+                    if saw_wal_checked {
+                        return Err("duplicate notes key wal_checked".into());
+                    }
+                    // Parse strictly, then discard. A saved claim is not a
+                    // live WAL check and must be re-earned in this session.
+                    let _ = parse_flag01(v, "wal_checked")?;
+                    saw_wal_checked = true;
+                }
+                "terminal_drain_mode" => {
+                    if saw_terminal {
+                        return Err("duplicate notes key terminal_drain_mode".into());
+                    }
+                    let _ = parse_flag01(v, "terminal_drain_mode")?;
+                    saw_terminal = true;
+                }
                 "leaf" => {
                     let b = hex::decode(v).map_err(|_| "bad leaf")?;
-                    leaves.push(<[u8; 32]>::try_from(&b[..]).map_err(|_| "bad leaf")?);
+                    let leaf = <[u8; 32]>::try_from(&b[..]).map_err(|_| "bad leaf")?;
+                    if leaves.iter().any(|existing| existing == &leaf) {
+                        return Err("duplicate saved leaf".into());
+                    }
+                    leaves.push(leaf);
                 }
                 "note" => {
                     let p: Vec<&str> = v.split(',').collect();
@@ -228,26 +254,73 @@ impl PrivateViewState {
                     let mut salt_arr = arr?;
                     let salt = StarkDigest::from_bytes(&salt_arr).map_err(|_| "non-canonical salt");
                     zeroize_bytes(&mut salt_arr);
+                    let spent = parse_flag01(p[4], "note spent")?;
+                    // A present confirmed field must be exactly 0 or 1, then
+                    // discarded. Confirmation is re-earned only by WAL sync.
+                    let _confirmed = parse_flag01(p[5], "note confirmed")?;
                     notes.push(PrivateNote {
                         asset: p[0].parse().map_err(|_| "bad note")?,
                         amount: p[1].parse().map_err(|_| "bad note")?,
                         salt: salt?,
                         leaf: p[3].parse().map_err(|_| "bad note")?,
-                        spent: p[4] == "1",
-                        confirmed: p[5] == "1",
+                        spent,
+                        confirmed: false,
                     });
                 }
                 _ => return Err(format!("unknown notes key {k}")),
             }
         }
+        if !saw_version {
+            return Err("saved notes missing version".into());
+        }
         if !saw_network {
             return Err("saved notes missing network".into());
         }
+        if !saw_wal_checked {
+            return Err("saved notes missing wal_checked".into());
+        }
+        if !saw_terminal {
+            return Err("saved notes missing terminal_drain_mode".into());
+        }
+        let pk = self.stark_keypair().1;
+        for (i, note) in notes.iter().enumerate() {
+            if note.leaf >= leaves.len() {
+                return Err("saved note leaf is outside the saved tree".into());
+            }
+            let check = OutputNoteWitness {
+                amount: note.amount,
+                pk_hash: pk,
+                salt: note.salt,
+            }
+            .commitment(self.network, note.asset)
+            .to_bytes();
+            if leaves[note.leaf] != check {
+                return Err("saved note does not open to this wallet's key".into());
+            }
+            if notes[..i].iter().any(|prev| {
+                prev.leaf == note.leaf
+                    && prev.salt == note.salt
+                    && prev.asset == note.asset
+                    && prev.amount == note.amount
+            }) {
+                return Err("duplicate saved note".into());
+            }
+        }
         self.leaves = leaves;
         self.notes = notes;
-        self.wal_checked = wal_checked;
-        self.terminal_drain_mode = terminal;
+        // Saved records never restore a WAL check or drain mode. Those
+        // flags are set again only by sync_from_wal_file in this session.
+        self.wal_checked = false;
+        self.terminal_drain_mode = false;
         Ok(())
+    }
+}
+
+fn parse_flag01(v: &str, what: &str) -> VResult<bool> {
+    match v {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err(format!("bad {what} flag")),
     }
 }
 
@@ -677,6 +750,126 @@ mod tests {
         assert_eq!(
             parse_network_for_view("regtest").unwrap(),
             LedgerNetwork::Regtest
+        );
+    }
+
+    fn view_with_imported_note() -> PrivateViewState {
+        let seed = [0x11u8; 32];
+        let mut view = PrivateViewState::from_seed(LedgerNetwork::Signet, seed).unwrap();
+        let pk = view.stark_keypair().1;
+        let salt = salt_from(7);
+        let packet = packet_for_note(LedgerNetwork::Signet, pk, ASSET_MSC, 50_000_000, salt, &[]);
+        view.import_packet(&packet, true).unwrap();
+        view
+    }
+
+    #[test]
+    fn restore_round_trip_keeps_the_note_and_drops_saved_check_claims() {
+        let mut view = view_with_imported_note();
+        view.wal_checked = true;
+        view.terminal_drain_mode = true;
+        view.notes[0].confirmed = true;
+        let saved = view.serialize_notes();
+        assert!(saved.contains("wal_checked=1"));
+        assert!(saved.contains(",0,1\n"));
+
+        let mut fresh = PrivateViewState::from_seed(LedgerNetwork::Signet, [0x11u8; 32]).unwrap();
+        fresh.restore_notes(&saved).unwrap();
+        assert_eq!(fresh.unspent_balance(ASSET_MSC), 50_000_000);
+        assert!(!fresh.wal_checked);
+        assert!(!fresh.terminal_drain_mode);
+        assert!(!fresh.notes[0].confirmed);
+        assert!(!fresh.notes[0].spent);
+    }
+
+    #[test]
+    fn restore_rejects_garbage_flags() {
+        let view = view_with_imported_note();
+        let saved = view.serialize_notes();
+        for tampered in [
+            saved.replace(",0,0\n", ",0,2\n"),
+            saved.replace(",0,0\n", ",x,0\n"),
+            saved.replace("wal_checked=0", "wal_checked=9"),
+            saved.replace("terminal_drain_mode=0", "terminal_drain_mode=yes"),
+        ] {
+            assert_ne!(tampered, saved);
+            let mut fresh = PrivateViewState::from_seed(LedgerNetwork::Signet, [0x11u8; 32]).unwrap();
+            assert!(
+                fresh.restore_notes(&tampered).is_err(),
+                "garbage 0/1 flag must be refused: {tampered}"
+            );
+            assert!(fresh.notes.is_empty());
+            assert!(!fresh.wal_checked);
+        }
+    }
+
+    #[test]
+    fn restore_cannot_fabricate_wal_checked_or_confirmed_balance() {
+        let view = view_with_imported_note();
+        let tampered = view
+            .serialize_notes()
+            .replace("wal_checked=0", "wal_checked=1")
+            .replace(",0,0\n", ",0,1\n");
+        let mut fresh = PrivateViewState::from_seed(LedgerNetwork::Signet, [0x11u8; 32]).unwrap();
+        fresh.restore_notes(&tampered).unwrap();
+        assert!(!fresh.wal_checked);
+        assert!(!fresh.notes[0].confirmed);
+        assert_eq!(fresh.unspent_balance(ASSET_MSC), 50_000_000);
+    }
+
+    #[test]
+    fn restore_rejects_duplicate_note_lines() {
+        let view = view_with_imported_note();
+        let saved = view.serialize_notes();
+        let note_line = saved
+            .lines()
+            .find(|l| l.starts_with("note="))
+            .unwrap()
+            .to_string();
+        let tampered = format!("{saved}{note_line}\n");
+        let mut fresh = PrivateViewState::from_seed(LedgerNetwork::Signet, [0x11u8; 32]).unwrap();
+        assert_eq!(
+            fresh.restore_notes(&tampered).unwrap_err(),
+            "duplicate saved note"
+        );
+        assert_eq!(fresh.unspent_balance(ASSET_MSC), 0);
+    }
+
+    #[test]
+    fn restore_rejects_notes_that_do_not_open_to_this_wallet() {
+        let view = view_with_imported_note();
+        let saved = view.serialize_notes();
+        let tampered = saved.replace("note=1,50000000,", "note=1,50000001,");
+        assert_ne!(tampered, saved);
+
+        let mut fresh = PrivateViewState::from_seed(LedgerNetwork::Signet, [0x11u8; 32]).unwrap();
+        assert_eq!(
+            fresh.restore_notes(&tampered).unwrap_err(),
+            "saved note does not open to this wallet's key"
+        );
+
+        let mut other = PrivateViewState::from_seed(LedgerNetwork::Signet, [0x22u8; 32]).unwrap();
+        assert_eq!(
+            other.restore_notes(&saved).unwrap_err(),
+            "saved note does not open to this wallet's key"
+        );
+    }
+
+    #[test]
+    fn restore_rejects_note_leaf_outside_saved_tree() {
+        let view = view_with_imported_note();
+        let saved = view.serialize_notes();
+        let note_line = saved.lines().find(|l| l.starts_with("note=")).unwrap();
+        let parts: Vec<&str> = note_line.trim_start_matches("note=").split(',').collect();
+        let bad_note = format!(
+            "note={},{},{},9,{},{}",
+            parts[0], parts[1], parts[2], parts[4], parts[5]
+        );
+        let tampered = saved.replace(note_line, &bad_note);
+        let mut fresh = PrivateViewState::from_seed(LedgerNetwork::Signet, [0x11u8; 32]).unwrap();
+        assert_eq!(
+            fresh.restore_notes(&tampered).unwrap_err(),
+            "saved note leaf is outside the saved tree"
         );
     }
 }
