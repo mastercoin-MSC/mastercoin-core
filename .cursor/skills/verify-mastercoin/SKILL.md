@@ -32,7 +32,7 @@ export VERIFY_MASTERCOIN_EVIDENCE="/tmp/verify-mastercoin-evidence/${VERIFY_MAST
 .cursor/skills/verify-mastercoin/scripts/verify-mastercoin launch --id default
 ```
 
-Ready means `getblockchaininfo.chain == "regtest"`, height ≥ 110, `omni_getinfo.block` equals that height, and a wallet is loaded. The helper writes `/tmp/verify-mastercoin/<id>/state.json`.
+Ready means `getblockchaininfo.chain == "regtest"`, height ≥ 110, `omni_getinfo.block` equals that height, and a wallet is loaded. The helper writes `/tmp/verify-mastercoin/<id>/state.json`. `--id` must be a single path segment matching `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`.
 
 Two instances side by side:
 
@@ -50,7 +50,7 @@ Teardown of one instance is `cleanup --id <id>`. Full teardown is `cleanup`. See
 .cursor/skills/verify-mastercoin/scripts/verify-mastercoin doctor --id default
 ```
 
-Read-only. Requires: launched pid alive, chain `regtest`, height ≥ 110, Omni height matches, RPC port owned by the launched pid (when `ss` can see it), `omni_getinfo` answers. Run doctor first whenever anything looks off. Refuse a shared or foreign node.
+Read-only. Requires: launched pid alive and still matching the recorded `/proc` identity (`-datadir` / `-rpcport`, plus starttime when recorded), chain `regtest`, height ≥ 110, Omni height matches, RPC port owned by the launched pid (when `ss` can see it), `omni_getinfo` answers. Run doctor first whenever anything looks off. Refuse a shared or foreign node.
 
 ## Drive
 
@@ -86,7 +86,7 @@ Standards:
 
 - Exercise the real user path: `omnicore-cli` / wallet HTTP / `mastercoin-swap`, not test-only setters.
 - Capture the action and the resulting state (`omni_gettransaction`, `omni_getbalance`, wallet `/wallet/balance`).
-- CLI proof keeps command, stdout, stderr, and exit code (`cli/*.json`).
+- CLI proof keeps command, stdout, stderr, and exit code (`cli/*.json`). The helper redacts `-rpcpassword=` and the per-run RPC password before writing those files.
 - Mutation proof includes a second read of the stored balance.
 - Record the journey id with every artifact.
 - Mocks only at a production boundary that already isolates an external system. This skill does not mock `omnicored`.
@@ -99,11 +99,11 @@ Standards:
 .cursor/skills/verify-mastercoin/scripts/verify-mastercoin cleanup
 ```
 
-Kills only pids recorded in that instance's `state.json` (node first-class children, then `omnicored`). Never `killall omnicored`. Removes `/tmp/verify-mastercoin/<id>/`. Leaves `$VERIFY_MASTERCOIN_EVIDENCE` in place. After cleanup, confirm the evidence files still exist.
+Kills only pids recorded in that instance's `state.json` (node first-class children, then `omnicored`) after re-checking `/proc` identity so a reused pid is left alone. Never `killall omnicored`. Removes `/tmp/verify-mastercoin/<id>/`. Leaves `$VERIFY_MASTERCOIN_EVIDENCE` in place. After cleanup, confirm the evidence files still exist.
 
 ## Helpers
 
-The helper is executable. Invocation is shown above. Subcommands: `launch`, `doctor`, `drive <journey>`, `run-all`, `dual`, `cleanup`.
+The helper is executable. Invocation is shown above. Subcommands: `launch`, `doctor`, `drive <journey>`, `run-all`, `dual`, `cleanup`. Stdlib regression tests: `python3 .cursor/skills/verify-mastercoin/scripts/test_verify_mastercoin.py`.
 
 If `omnicored` is missing, the helper prints the build line and exits. If a journey's precondition is missing, the journey fails; do not weaken it.
 
