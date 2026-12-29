@@ -104,7 +104,7 @@ impl WatchtowerActionBackend for MockWatchtowerBackend {
         } else {
             SwapPhase::XmrSwept
         };
-        rec.secrets.zeroize_all();
+        rec.secrets = SwapJournalSecrets::default();
         journal.save(&rec)?;
         Ok(rec.phase)
     }
@@ -194,6 +194,23 @@ fn test_msc_high_01_xmr_funded_and_unindexed_btc_funded_trigger_claim_sweep() {
         evaluate_record(&xmr_funded_maker, 200, &policy),
         WatchtowerDecision::AttemptClaimSweep {
             phase: SwapPhase::XmrFunded
+        }
+    );
+
+    // Broadcast-but-unconfirmed refunds stay non-terminal so the watchtower
+    // does not skip a 0-conf CSV refund that could still be evicted.
+    let refund_broadcast = sample_record(
+        b"swap-refund-broadcast",
+        SwapRole::Maker,
+        SwapPhase::BtcRefundBroadcast,
+        Some(100),
+        144,
+    );
+    assert_eq!(
+        evaluate_record(&refund_broadcast, 250, &policy),
+        WatchtowerDecision::TriggerTimeoutRefund {
+            current_height: 250,
+            refund_maturity_height: 244,
         }
     );
 
