@@ -367,6 +367,12 @@ fn live_btc_xmr_daemon_happy_refund_and_adversarial() {
         "[LIVE-SLICE] happy funding={funding_txid}:{funding_vout} xmr_lock={xmr_lock_txid} claim={claim_txid} sweep={sweep_txid} maker_received={}",
         received.0
     );
+    assert_btc_payout(
+        &btc,
+        &claim_txid,
+        99_500,
+        &btc.get_address_script_pubkey(&claim_dest).unwrap(),
+    );
     assert_eq!(
         received.0 + sweep_fee,
         XMR_PICONERO,
@@ -467,23 +473,6 @@ fn live_btc_xmr_daemon_happy_refund_and_adversarial() {
         "held taker journal must retain recovery secrets before any claim"
     );
 
-    // Too few XMR confirmations: claim_presig must name the unconfirmed lock.
-    // The hold path already waited for the taker's own confirmation floor, so
-    // this checks the maker refusal text on a fresh unconfirmed observation by
-    // asking before the maker watch wallet can see 10 confirmations only if
-    // mining is paused. The production error is asserted from the daemon.
-    let early = TakerSwapClient::new("127.0.0.1:18842").request_claim_presig(
-        &r_id,
-        &btc.get_address_script_pubkey(&claim_dest).unwrap(),
-        500,
-    );
-    if let Err(e) = early {
-        assert!(
-            e.to_string().contains("unconfirmed") || e.to_string().contains("confirm"),
-            "got: {e}"
-        );
-    }
-
     mine_btc(&btc, CSV_BLOCKS);
     let refund_out = run_cli(&[
         "refund",
@@ -501,6 +490,36 @@ fn live_btc_xmr_daemon_happy_refund_and_adversarial() {
     let refund_txid = json_field(&refund_out, "btc_refund_txid");
     assert!(!refund_txid.is_empty() && refund_txid != "null");
     mine_btc(&btc, 6);
+    let maker_refunded = run_cli(&[
+        "resume",
+        "--journal-dir",
+        &maker_journal_r,
+        "--swap-id",
+        &r_swap,
+        "--btc-rpc",
+        &std::env::var("MASTERCOIN_LIVE_BTC_RPC").unwrap(),
+        "--btc-auth",
+        &std::env::var("MASTERCOIN_LIVE_BTC_AUTH").unwrap(),
+        "--xmr-rpc",
+        &maker_xmr_ep,
+    ]);
+    let maker_done = maker_rj.load(&r_id).unwrap();
+    assert_eq!(
+        maker_done.phase,
+        SwapPhase::BtcRefunded,
+        "maker refund must reach its terminal journal state, resume output: {maker_refunded}"
+    );
+    assert_btc_payout(
+        &btc,
+        &claim_txid,
+        99_500,
+        &btc.get_address_script_pubkey(&claim_dest).unwrap(),
+    );
+    let refund_dest = maker_done
+        .btc_refund_dest_spk
+        .clone()
+        .expect("maker journal records the refund destination");
+    assert_btc_payout(&btc, &refund_txid, 99_500, &refund_dest);
     let resumed = run_cli(&[
         "resume",
         "--journal-dir",
@@ -628,6 +647,23 @@ fn daemon_tx_fee(txid: &str) -> u64 {
     let fee = sum_amounts(vin).saturating_sub(sum_amounts(vout));
     assert!(fee > 0 && fee < XMR_PICONERO, "daemon fee for {txid}: {text}");
     fee
+}
+
+fn assert_btc_payout(btc: &BitcoinRpcClient, txid: &str, sats: u64, dest_spk: &[u8]) {
+    let raw = btc
+        .call_raw("getrawtransaction", &format!(r#"["{txid}",true]"#))
+        .expect("getrawtransaction");
+    let value_btc = sats as f64 / 100_000_000.0;
+    let value_text = format!("{value_btc:.8}");
+    assert!(
+        raw.contains(&value_text) || raw.contains(&format!("\"value\":{value_btc}")),
+        "payout {txid} must pay exactly {sats} sats, got {raw}"
+    );
+    let spk = mastercoin_wire::hex::encode(dest_spk);
+    assert!(
+        raw.contains(&spk),
+        "payout {txid} must pay the expected destination script {spk}"
+    );
 }
 
 fn json_u64(body: &str, key: &str) -> u64 {

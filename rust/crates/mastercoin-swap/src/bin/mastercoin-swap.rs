@@ -1005,6 +1005,13 @@ fn run(args: &[String]) -> Result<(), String> {
                     timeout: Duration::from_secs(timeout_secs.max(1)),
                     hold_before_claim: rest.iter().any(|a| a == "--hold-before-claim"),
                 };
+                if params.hold_before_claim
+                    && !matches!(preview_quote.btc_network, TaprootNetwork::Regtest)
+                {
+                    return Err(
+                        "--hold-before-claim is refused outside regtest".to_string(),
+                    );
+                }
                 let outcome = client
                     .execute_live_btc_xmr_swap(&params)
                     .map_err(|e| e.to_string())?;

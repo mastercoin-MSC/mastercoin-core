@@ -4699,6 +4699,11 @@ impl TakerSwapClient {
         }
 
         let quote = self.fetch_quote()?;
+        if params.hold_before_claim && !matches!(quote.btc_network, TaprootNetwork::Regtest) {
+            return Err(SwapError::InvalidState(
+                "--hold-before-claim is refused outside regtest".to_string(),
+            ));
+        }
         if !matches!(quote.asset_mode, SwapAssetMode::L1Btc) {
             return Err(SwapError::InvalidState(
                 "maker quote is not in l1_btc swap mode".to_string(),

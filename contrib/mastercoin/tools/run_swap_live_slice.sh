@@ -5,18 +5,36 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
-WORKDIR="${MASTERCOIN_LIVE_SLICE_DIR:-/tmp/mastercoin-live-slice}"
+CALLER_DIR="${MASTERCOIN_LIVE_SLICE_DIR:-}"
+if [[ -n "$CALLER_DIR" ]]; then
+  mkdir -p "$CALLER_DIR"
+  WORKDIR="$(mktemp -d "$CALLER_DIR/run.XXXXXX")"
+else
+  WORKDIR="$(mktemp -d /tmp/mastercoin-live-slice.XXXXXX)"
+fi
 BTC_DIR="$WORKDIR/bitcoin"
 XMR_DIR="$WORKDIR/monero"
 MAKER_WALLET_DIR="$WORKDIR/xmr-maker"
 TAKER_WALLET_DIR="$WORKDIR/xmr-taker"
 LOG_DIR="$WORKDIR/logs"
 ONLY="${MASTERCOIN_LIVE_SLICE_ONLY:-all}"
-rm -rf "$WORKDIR"
 mkdir -p "$BTC_DIR" "$XMR_DIR" "$MAKER_WALLET_DIR" "$TAKER_WALLET_DIR" "$LOG_DIR"
 
-export PATH="${HOME}/.foundry/bin:/tmp/tools/bitcoin-24.1/bin:/tmp/tools/monero-extract/monero-x86_64-linux-gnu-v0.18.5.5:${PATH}"
+export PATH="${HOME}/.foundry/bin:${PATH}"
 export CARGO_PROFILE_RELEASE_LTO=off
+
+require_test_ran() {
+  local log="$1" name="$2"
+  if grep -q "running 0 tests" "$log" || grep -q "0 passed" "$log" && ! grep -q "[1-9][0-9]* passed" "$log"; then
+    echo "$name did not run" >&2
+    exit 1
+  fi
+  if grep -Eq "test result:.*[1-9][0-9]* ignored" "$log" && ! grep -Eq "test .* ok" "$log"; then
+    echo "$name was skipped" >&2
+    exit 1
+  fi
+  grep -Eq "test result: ok\. [1-9][0-9]* passed" "$log" || { echo "$name did not report a passing test" >&2; exit 1; }
+}
 
 need() { command -v "$1" >/dev/null 2>&1 || { echo "missing $1" >&2; exit 1; }; }
 need bitcoind
@@ -142,10 +160,12 @@ echo "[live-slice] taker_unlocked=$TAKER_UNLOCKED taker=$TAKER_ADDR"
 
 if [[ "$ONLY" != "btc-xmr" ]]; then
   echo "[live-slice] forge escrow tests"
-  ( cd "$ROOT/contracts/evm" && forge test )
+  ( cd "$ROOT/contracts/evm" && forge test ) | tee "$LOG_DIR/forge.log"
+  grep -q "12 tests passed\|passed" "$LOG_DIR/forge.log" || { echo "forge tests did not run" >&2; exit 1; }
   echo "[live-slice] Anvil USDT/XMR rehearsal"
   cargo test --release --manifest-path "$ROOT/rust/Cargo.toml" -p mastercoin-swap \
-    --test evm_anvil_usdt_xmr_rehearsal -- --nocapture
+    --test evm_anvil_usdt_xmr_rehearsal -- --nocapture | tee "$LOG_DIR/anvil.log"
+  require_test_ran "$LOG_DIR/anvil.log" "Anvil rehearsal"
 fi
 
 echo "[live-slice] live BTC/XMR daemon happy, refund, adversarial"
@@ -156,7 +176,8 @@ MASTERCOIN_LIVE_XMR_DAEMON="127.0.0.1:${XMR_RPC_PORT}" \
 MASTERCOIN_LIVE_XMR_MAKER_RPC="127.0.0.1:${MAKER_WALLET_PORT}" \
 MASTERCOIN_LIVE_XMR_TAKER_RPC="127.0.0.1:${TAKER_WALLET_PORT}" \
 cargo test --release --manifest-path "$ROOT/rust/Cargo.toml" -p mastercoin-swap \
-  --test live_btc_xmr_regtest_fakechain -- --ignored --nocapture
+  --test live_btc_xmr_regtest_fakechain -- --ignored --nocapture | tee "$LOG_DIR/live-btc-xmr.log"
+require_test_ran "$LOG_DIR/live-btc-xmr.log" "live BTC-XMR harness"
 
 if [[ "$ONLY" != "btc-xmr" ]]; then
   echo "[live-slice] mastercoin-swap suite"
