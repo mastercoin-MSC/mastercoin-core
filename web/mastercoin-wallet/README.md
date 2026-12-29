@@ -4,6 +4,8 @@ Zero-install, non-custodial browser wallet running the audited `std`-only Rust c
 
 Works on **macOS, Linux, Windows, Android, and iOS** browsers and deploys directly to **Cloudflare Workers Static Assets**.
 
+`lookup.html` is a separate read-only page. It checks a pasted mainnet Bitcoin address locally, then asks OmniExplorer for Mastercoin-layer tokens and mempool.space for bitcoin. It does not load the wallet vault or WASM key module. The wallet page keeps `connect-src 'self'`.
+
 ## Build & Test Locally
 
 ```sh
@@ -16,6 +18,7 @@ bash web/mastercoin-wallet/build.sh
 
 # 3. Run live Node.js WebAssembly smoke test against compiled .wasm
 node web/mastercoin-wallet/test/wasm_smoke.mjs
+node --test web/mastercoin-wallet/test/lookup_test.mjs
 ```
 
 ## Deploy to GitHub Pages (`wallet.mastercoin.org`)

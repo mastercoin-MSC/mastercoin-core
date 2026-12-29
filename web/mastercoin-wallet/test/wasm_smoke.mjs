@@ -395,3 +395,5 @@ assert.ok(String(rollPlan.steps[0].psbt_base64).startsWith("cHNidP8"));
 await import("./rollover_panel.mjs");
 
 console.log(`PASS: Mastercoin WASM live Node.js smoke test (${(bytes.length / 1024).toFixed(1)} KiB .wasm)`);
+
+await import("./lookup_test.mjs");

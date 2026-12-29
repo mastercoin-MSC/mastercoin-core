@@ -10,7 +10,7 @@ cargo build --release --locked --target wasm32-unknown-unknown -p mastercoin-was
 
 rm -rf "$DIST"
 mkdir -p "$DIST"
-cp "$WEB/index.html" "$WEB/styles.css" "$WEB/app.js" "$WEB/rollover.js" "$WEB/manifest.webmanifest" "$WEB/sw.js" "$WEB/_headers" "$WEB/favicon.svg" "$DIST/"
+cp "$WEB/index.html" "$WEB/lookup.html" "$WEB/404.html" "$WEB/styles.css" "$WEB/app.js" "$WEB/lookup.js" "$WEB/rollover.js" "$WEB/manifest.webmanifest" "$WEB/sw.js" "$WEB/_headers" "$WEB/favicon.svg" "$DIST/"
 cp "$ROOT/rust/target/wasm32-unknown-unknown/release/mastercoin_wasm.wasm" "$DIST/mastercoin_wasm.wasm"
 : > "$DIST/.nojekyll"
 
@@ -32,12 +32,14 @@ wasm_bytes = (dist / "mastercoin_wasm.wasm").read_bytes()
 styles_bytes = (dist / "styles.css").read_bytes()
 app_bytes = (dist / "app.js").read_bytes()
 rollover_bytes = (dist / "rollover.js").read_bytes()
+lookup_bytes = (dist / "lookup.js").read_bytes()
 favicon_bytes = (dist / "favicon.svg").read_bytes()
 
 wasm_sha256 = hashlib.sha256(wasm_bytes).hexdigest()
 styles_sri = "sha384-" + base64.b64encode(hashlib.sha384(styles_bytes).digest()).decode("ascii")
 app_sri = "sha384-" + base64.b64encode(hashlib.sha384(app_bytes).digest()).decode("ascii")
 rollover_sri = "sha384-" + base64.b64encode(hashlib.sha384(rollover_bytes).digest()).decode("ascii")
+lookup_sri = "sha384-" + base64.b64encode(hashlib.sha384(lookup_bytes).digest()).decode("ascii")
 
 html_path = dist / "index.html"
 html = html_path.read_text(encoding="utf-8")
@@ -63,7 +65,27 @@ html = html.replace(
 )
 html_path.write_text(html, encoding="utf-8")
 
-build_fp = hashlib.sha256(wasm_bytes + styles_bytes + app_bytes + rollover_bytes + html.encode("utf-8") + favicon_bytes).hexdigest()[:12]
+lookup_html_path = dist / "lookup.html"
+lookup_html = lookup_html_path.read_text(encoding="utf-8")
+assert '<link rel="stylesheet" href="./styles.css" />' in lookup_html, "lookup.html missing styles.css link"
+lookup_html = lookup_html.replace(
+    '<link rel="stylesheet" href="./styles.css" />',
+    f'<link rel="stylesheet" href="./styles.css" integrity="{styles_sri}" crossorigin="anonymous" />',
+    1,
+)
+assert '<script type="module" src="./lookup.js"></script>' in lookup_html, "lookup.html missing lookup.js script"
+lookup_html = lookup_html.replace(
+    '<script type="module" src="./lookup.js"></script>',
+    f'<script type="module" src="./lookup.js" integrity="{lookup_sri}" crossorigin="anonymous"></script>',
+    1,
+)
+lookup_html_path.write_text(lookup_html, encoding="utf-8")
+
+not_found = (dist / "404.html").read_text(encoding="utf-8")
+assert "Content-Security-Policy" in not_found, "404.html missing meta CSP"
+assert "./" not in not_found, "404.html must not use relative asset links"
+
+build_fp = hashlib.sha256(wasm_bytes + styles_bytes + app_bytes + rollover_bytes + lookup_bytes + html.encode("utf-8") + lookup_html.encode("utf-8") + not_found.encode("utf-8") + favicon_bytes).hexdigest()[:12]
 sw_path = dist / "sw.js"
 sw = sw_path.read_text(encoding="utf-8")
 # Match whatever CACHE name the source sw.js declares (v3 today) so a
@@ -82,9 +104,9 @@ PY
 (
   cd "$DIST"
   if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum mastercoin_wasm.wasm app.js rollover.js index.html styles.css sw.js manifest.webmanifest favicon.svg > SHA256SUMS.txt
+    sha256sum mastercoin_wasm.wasm app.js lookup.js rollover.js index.html lookup.html 404.html styles.css sw.js manifest.webmanifest favicon.svg > SHA256SUMS.txt
   else
-    shasum -a 256 mastercoin_wasm.wasm app.js rollover.js index.html styles.css sw.js manifest.webmanifest favicon.svg > SHA256SUMS.txt
+    shasum -a 256 mastercoin_wasm.wasm app.js lookup.js rollover.js index.html lookup.html 404.html styles.css sw.js manifest.webmanifest favicon.svg > SHA256SUMS.txt
   fi
 )
 
