@@ -1103,3 +1103,378 @@ fn slippage_ceiling_rejects_shortfall_inside_the_cap() {
     .unwrap();
     assert!(matches!(planned.legs[0].action, LegAction::Skip { .. }));
 }
+
+#[test]
+fn punctuated_symbols_cannot_bypass_duplicates_msc_id_or_btc_order() {
+    let (msc_target, msc_binding, _) = msc_mainnet_target();
+    let upper = holding("w-same", Rail::BitcoinL1, "BTC", 50_000, None);
+    let punctuated = holding("w-same", Rail::BitcoinL1, "BTC_", 50_000, None);
+    assert!(plan_consolidation(&PlanRequest {
+        holdings: &[upper, punctuated],
+        target: &msc_target,
+        quotes: &[],
+        limits: &limits(),
+        binding: &msc_binding,
+        policy: None,
+        trustless_only: true,
+    })
+    .is_err());
+
+    let bad_msc = holding("w-msc", Rail::MastercoinShielded, "MSC_", 1_000, Some(999));
+    assert!(plan_consolidation(&PlanRequest {
+        holdings: &[bad_msc],
+        target: &msc_target,
+        quotes: &[],
+        limits: &limits(),
+        binding: &msc_binding,
+        policy: None,
+        trustless_only: true,
+    })
+    .is_err());
+
+    let holdings = [
+        holding("z-xmr", Rail::Monero, "XMR", 1_000, None),
+        holding("w-btc", Rail::BitcoinL1, "BTC_", 50_000, None),
+    ];
+    let planned = plan_consolidation(&PlanRequest {
+        holdings: &holdings,
+        target: &msc_target,
+        quotes: &[],
+        limits: &limits(),
+        binding: &msc_binding,
+        policy: None,
+        trustless_only: true,
+    })
+    .unwrap();
+    let btc = planned
+        .legs
+        .iter()
+        .position(|leg| leg.asset.symbol == "BTC")
+        .unwrap();
+    let xmr = planned
+        .legs
+        .iter()
+        .position(|leg| leg.asset.symbol == "XMR")
+        .unwrap();
+    assert!(xmr < btc);
+
+    let mut missing = susd_target();
+    missing.property_id = None;
+    let dest_holding = holding("dest", Rail::MastercoinShielded, "SUSD", 5_000, Some(9001));
+    assert!(plan_consolidation(&PlanRequest {
+        holdings: &[dest_holding],
+        target: &missing,
+        quotes: &[],
+        limits: &limits(),
+        binding: &binding(),
+        policy: None,
+        trustless_only: false,
+    })
+    .is_err());
+}
+
+#[test]
+fn mixed_case_usdcx_quote_request_still_plans() {
+    let dest = xmr_addr();
+    let binding = DestinationBinding {
+        owner_id: owner(),
+        addresses: vec![dest.clone()],
+    };
+    let target = xmr_target();
+    let holding = Holding {
+        wallet_id: "w-aleo".into(),
+        rail: Rail::Aleo,
+        network: Network::Mainnet,
+        asset: AssetId::new(Rail::Aleo, "USDCx", false).unwrap(),
+        amount: 25_100_000,
+        access: HoldingAccess::Spendable,
+        frozen: false,
+        property_id: None,
+        move_fee: 0,
+    };
+    let mut req = QuoteRequest {
+        request_id: [0u8; 32],
+        source_asset: AssetId::new(Rail::Aleo, "USDCx", false).unwrap(),
+        target_asset: AssetId::new(Rail::Monero, "XMR", false).unwrap(),
+        output_amount: 10_000,
+        destination: dest,
+        max_fee_bps: 50,
+        max_quote_ttl_secs: 120,
+        allowed_modes: vec![SettlementMode::BondedSolverRfq],
+        created_at: 1_000,
+        trustless_only: false,
+    };
+    req.request_id = req.compute_request_id();
+    let mut quote = SolverQuote {
+        quote_id: [0u8; 32],
+        request_id: req.request_id,
+        solver_id: "solver-xmr".into(),
+        input_amount: 25_100_000,
+        output_amount: 10_000,
+        fee_bps: 10,
+        created_at: 1_000,
+        expires_at: 1_120,
+        settlement_mode: SettlementMode::BondedSolverRfq,
+        solver_bond_amount: required_bond(10_000).unwrap(),
+        nonce: [0x51; 32],
+    };
+    quote.quote_id = quote.compute_quote_id();
+    let cq = ConsolidationQuote {
+        request: req,
+        quote,
+        network: Network::Mainnet,
+        source_wallet_id: "w-aleo".into(),
+        source_property_id: None,
+        reference_output: 10_000,
+    };
+    let planned = plan_consolidation(&PlanRequest {
+        holdings: &[holding],
+        target: &target,
+        quotes: &[cq],
+        limits: &limits(),
+        binding: &binding,
+        policy: None,
+        trustless_only: false,
+    })
+    .unwrap();
+    assert!(matches!(planned.legs[0].action, LegAction::Convert { .. }));
+}
+
+fn msc_mainnet_target() -> (ConsolidationTarget, DestinationBinding, RailAddress) {
+    let dest = msc1();
+    let binding = DestinationBinding {
+        owner_id: owner(),
+        addresses: vec![dest.clone()],
+    };
+    let target = ConsolidationTarget {
+        rail: Rail::MastercoinShielded,
+        network: Network::Mainnet,
+        asset: AssetId::new(Rail::MastercoinShielded, "MSC", true).unwrap(),
+        destination: dest.clone(),
+        owner_id: owner(),
+        destination_wallet_id: None,
+        property_id: Some(MSC_PROPERTY_ID),
+    };
+    (target, binding, dest)
+}
+
+struct RouteQuote {
+    output: u128,
+    fee_bps: u32,
+    max_fee_bps: u32,
+    ttl_secs: u64,
+    mode: SettlementMode,
+    reference_output: u128,
+    nonce: u8,
+}
+
+fn route_quote(dest: &RailAddress, target_asset: &AssetId, spec: RouteQuote) -> ConsolidationQuote {
+    let RouteQuote {
+        output,
+        fee_bps,
+        max_fee_bps,
+        ttl_secs,
+        mode,
+        reference_output,
+        nonce,
+    } = spec;
+    let mut req = QuoteRequest {
+        request_id: [0u8; 32],
+        source_asset: AssetId::new(Rail::BitcoinL1, "BTC", true).unwrap(),
+        target_asset: target_asset.clone(),
+        output_amount: output,
+        destination: dest.clone(),
+        max_fee_bps,
+        max_quote_ttl_secs: ttl_secs.max(120),
+        allowed_modes: vec![mode],
+        created_at: 1_000,
+        trustless_only: true,
+    };
+    req.request_id = req.compute_request_id();
+    let bond = if mode == SettlementMode::BondedSolverRfq {
+        required_bond(output).unwrap()
+    } else {
+        0
+    };
+    let mut quote = SolverQuote {
+        quote_id: [0u8; 32],
+        request_id: req.request_id,
+        solver_id: format!("solver-{nonce}"),
+        input_amount: 250_000,
+        output_amount: output,
+        fee_bps,
+        created_at: 1_000,
+        expires_at: 1_000 + ttl_secs,
+        settlement_mode: mode,
+        solver_bond_amount: bond,
+        nonce: [nonce; 32],
+    };
+    quote.quote_id = quote.compute_quote_id();
+    ConsolidationQuote {
+        request: req,
+        quote,
+        network: Network::Mainnet,
+        source_wallet_id: "w-btc".into(),
+        source_property_id: None,
+        reference_output,
+    }
+}
+
+#[test]
+fn ineligible_quotes_cannot_poison_the_slippage_baseline() {
+    let (target, binding, dest) = msc_mainnet_target();
+    let btc = Holding {
+        wallet_id: "w-btc".into(),
+        rail: Rail::BitcoinL1,
+        network: Network::Mainnet,
+        asset: AssetId::new(Rail::BitcoinL1, "BTC", true).unwrap(),
+        amount: 250_000,
+        access: HoldingAccess::Spendable,
+        frozen: false,
+        property_id: None,
+        move_fee: 0,
+    };
+    let viable = route_quote(
+        &dest,
+        &target.asset,
+        RouteQuote {
+            output: 90_000,
+            fee_bps: 10,
+            max_fee_bps: 75,
+            ttl_secs: 30,
+            mode: SettlementMode::DirectAtomic,
+            reference_output: 90_000,
+            nonce: 1,
+        },
+    );
+    let mut lim = limits();
+    lim.max_slippage_bps = 150;
+    lim.max_total_fee = 100_000;
+
+    let consuming = route_quote(
+        &dest,
+        &target.asset,
+        RouteQuote {
+            output: 92_000,
+            fee_bps: 10_000,
+            max_fee_bps: 10_000,
+            ttl_secs: 30,
+            mode: SettlementMode::DirectAtomic,
+            reference_output: 92_000,
+            nonce: 2,
+        },
+    );
+    let planned = plan_consolidation(&PlanRequest {
+        holdings: std::slice::from_ref(&btc),
+        target: &target,
+        quotes: &[viable.clone(), consuming],
+        limits: &lim,
+        binding: &binding,
+        policy: None,
+        trustless_only: true,
+    })
+    .unwrap();
+    match &planned.legs[0].action {
+        LegAction::Convert { quote_id, .. } => assert_eq!(*quote_id, viable.quote.quote_id),
+        other => panic!("viable quote was masked: {other:?}"),
+    }
+
+    let mut min_lim = lim.clone();
+    min_lim.min_received = 80_000;
+    let sub_min = route_quote(
+        &dest,
+        &target.asset,
+        RouteQuote {
+            output: 92_000,
+            fee_bps: 5_000,
+            max_fee_bps: 5_000,
+            ttl_secs: 30,
+            mode: SettlementMode::DirectAtomic,
+            reference_output: 92_000,
+            nonce: 3,
+        },
+    );
+    let planned = plan_consolidation(&PlanRequest {
+        holdings: std::slice::from_ref(&btc),
+        target: &target,
+        quotes: &[viable.clone(), sub_min],
+        limits: &min_lim,
+        binding: &binding,
+        policy: None,
+        trustless_only: true,
+    })
+    .unwrap();
+    match &planned.legs[0].action {
+        LegAction::Convert { quote_id, .. } => assert_eq!(*quote_id, viable.quote.quote_id),
+        other => panic!("sub-min quote aborted the plan: {other:?}"),
+    }
+
+    let policy = PolicyEngine::new(
+        true,
+        vec![PolicyRule {
+            rail: Rail::BitcoinL1,
+            receive: ReceivePolicy::OnDemand,
+            min_amount: 1,
+            max_amount: 1_000_000_000,
+            max_fee_bps: 10,
+            max_quote_ttl_secs: 30,
+            allowed_modes: vec![SettlementMode::DirectAtomic],
+        }],
+    )
+    .unwrap();
+    let disallowed = route_quote(
+        &dest,
+        &target.asset,
+        RouteQuote {
+            output: 92_000,
+            fee_bps: 500,
+            max_fee_bps: 1_000,
+            ttl_secs: 3_600,
+            mode: SettlementMode::BondedSolverRfq,
+            reference_output: 92_000,
+            nonce: 4,
+        },
+    );
+    let planned = plan_consolidation(&PlanRequest {
+        holdings: std::slice::from_ref(&btc),
+        target: &target,
+        quotes: &[viable.clone(), disallowed],
+        limits: &lim,
+        binding: &binding,
+        policy: Some(&policy),
+        trustless_only: true,
+    })
+    .unwrap();
+    match &planned.legs[0].action {
+        LegAction::Convert { quote_id, .. } => assert_eq!(*quote_id, viable.quote.quote_id),
+        other => panic!("policy-disallowed quote censored the route: {other:?}"),
+    }
+
+    let bait = route_quote(
+        &dest,
+        &target.asset,
+        RouteQuote {
+            output: 1,
+            fee_bps: 0,
+            max_fee_bps: 10,
+            ttl_secs: 30,
+            mode: SettlementMode::DirectAtomic,
+            reference_output: 1_000_000,
+            nonce: 5,
+        },
+    );
+    let planned = plan_consolidation(&PlanRequest {
+        holdings: &[btc],
+        target: &target,
+        quotes: &[viable.clone(), bait],
+        limits: &lim,
+        binding: &binding,
+        policy: None,
+        trustless_only: true,
+    })
+    .unwrap();
+    match &planned.legs[0].action {
+        LegAction::Convert { quote_id, .. } => assert_eq!(*quote_id, viable.quote.quote_id),
+        other => panic!("self-slipped quote censored the route: {other:?}"),
+    }
+}

@@ -372,9 +372,14 @@ pub fn plan_consolidation(req: &PlanRequest<'_>) -> Result<ConsolidationPlan, Ro
         normalized_holdings.push(normalize_holding(holding)?);
     }
     let mut normalized_target = req.target.clone();
-    normalized_target.asset.symbol = canonical_symbol(&normalized_target.asset.symbol);
+    normalized_target.asset.symbol = canonical_symbol(&normalized_target.asset.symbol)?;
     normalized_target.property_id =
         canonical_property_id(&normalized_target.asset, normalized_target.property_id)?;
+    require_property_id(
+        &normalized_target.rail,
+        &normalized_target.asset,
+        normalized_target.property_id,
+    )?;
     validate_destination_network(&normalized_target.destination, normalized_target.network)?;
 
     let mut normalized_quotes = Vec::with_capacity(req.quotes.len());
@@ -852,65 +857,114 @@ fn select_route_filtered<'a>(
     max_quote_ttl_secs: Option<u64>,
     allowed_modes: Option<&[SettlementMode]>,
 ) -> Result<Option<&'a ConsolidationQuote>, RouterError> {
-    let mut baseline = 0u128;
+    let mut eligible = Vec::new();
+    let mut below_min: Option<&ConsolidationQuote> = None;
+    let mut fee_consumed: Option<&ConsolidationQuote> = None;
     for quote in req.quotes {
-        if quote_matches_holding(quote, holding, req.target)
-            && quote.quote.input_amount == holding.amount
-            && quote.reference_output > baseline
-        {
+        if !quote_passes_route_filters(
+            quote,
+            holding,
+            req,
+            used_quotes,
+            max_fee_bps,
+            max_quote_ttl_secs,
+            allowed_modes,
+        )? {
+            continue;
+        }
+        if slippage_bps(quote, quote.reference_output)? > req.limits.max_slippage_bps {
+            continue;
+        }
+        match quote_net_received(quote)? {
+            Some(net) if net >= req.limits.min_received => eligible.push(quote),
+            Some(_) => {
+                below_min = Some(match below_min {
+                    None => quote,
+                    Some(cur) => better_consolidation_quote(cur, quote)?,
+                });
+            }
+            None => {
+                fee_consumed = Some(quote);
+            }
+        }
+    }
+
+    if eligible.is_empty() {
+        // Preserve the existing single-quote outcomes: a shortfall still
+        // fails the plan, and a fee that consumes the output still skips.
+        // These quotes never set the slippage baseline for a viable quote.
+        if let Some(quote) = below_min {
+            return Ok(Some(quote));
+        }
+        return Ok(fee_consumed);
+    }
+
+    let mut baseline = 0u128;
+    for quote in &eligible {
+        if quote.reference_output > baseline {
             baseline = quote.reference_output;
         }
     }
 
     let mut best: Option<&ConsolidationQuote> = None;
-    for quote in req.quotes {
-        if used_quotes.contains(&quote.quote.quote_id) {
+    for quote in eligible {
+        if slippage_bps(quote, baseline)? > req.limits.max_slippage_bps {
             continue;
         }
-        if !quote_matches_holding(quote, holding, req.target) {
-            continue;
-        }
-        if quote.quote.input_amount != holding.amount {
-            continue;
-        }
-        if quote
-            .quote
-            .validate_against(&quote.request, req.limits.now_unix)
-            .is_err()
-        {
-            continue;
-        }
-        if let Some(max_fee) = max_fee_bps {
-            if quote.quote.fee_bps > max_fee {
-                continue;
-            }
-        }
-        if let Some(max_ttl) = max_quote_ttl_secs {
-            let ttl = quote
-                .quote
-                .expires_at
-                .checked_sub(quote.quote.created_at)
-                .ok_or(RouterError::Overflow)?;
-            if ttl > max_ttl {
-                continue;
-            }
-        }
-        if let Some(modes) = allowed_modes {
-            if !modes.contains(&quote.quote.settlement_mode) {
-                continue;
-            }
-        }
-        if slippage_bps(quote, baseline.max(quote.reference_output))? > req.limits.max_slippage_bps
-        {
-            continue;
-        }
-        let _ = quote_net_received(quote)?;
         best = Some(match best {
             None => quote,
             Some(cur) => better_consolidation_quote(cur, quote)?,
         });
     }
     Ok(best)
+}
+
+fn quote_passes_route_filters(
+    quote: &ConsolidationQuote,
+    holding: &Holding,
+    req: &PlanRequest<'_>,
+    used_quotes: &BTreeSet<[u8; 32]>,
+    max_fee_bps: Option<u32>,
+    max_quote_ttl_secs: Option<u64>,
+    allowed_modes: Option<&[SettlementMode]>,
+) -> Result<bool, RouterError> {
+    if used_quotes.contains(&quote.quote.quote_id) {
+        return Ok(false);
+    }
+    if !quote_matches_holding(quote, holding, req.target) {
+        return Ok(false);
+    }
+    if quote.quote.input_amount != holding.amount {
+        return Ok(false);
+    }
+    if quote
+        .quote
+        .validate_against(&quote.request, req.limits.now_unix)
+        .is_err()
+    {
+        return Ok(false);
+    }
+    if let Some(max_fee) = max_fee_bps {
+        if quote.quote.fee_bps > max_fee {
+            return Ok(false);
+        }
+    }
+    if let Some(max_ttl) = max_quote_ttl_secs {
+        let ttl = quote
+            .quote
+            .expires_at
+            .checked_sub(quote.quote.created_at)
+            .ok_or(RouterError::Overflow)?;
+        if ttl > max_ttl {
+            return Ok(false);
+        }
+    }
+    if let Some(modes) = allowed_modes {
+        if !modes.contains(&quote.quote.settlement_mode) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn convert_quote_id(action: &LegAction) -> Option<[u8; 32]> {
@@ -929,7 +983,9 @@ fn quote_matches_holding(
     if quote.network != holding.network || quote.network != target.network {
         return false;
     }
-    if quote.request.source_asset != holding.asset || quote.request.target_asset != target.asset {
+    if !same_canonical_asset(&quote.request.source_asset, &holding.asset)
+        || !same_canonical_asset(&quote.request.target_asset, &target.asset)
+    {
         return false;
     }
     if quote.source_property_id != holding.property_id {
@@ -1079,6 +1135,7 @@ fn validate_target(
         });
     }
     validate_property_binding(target.property_id, &target.asset)?;
+    require_property_id(&target.rail, &target.asset, target.property_id)?;
     if let Some(id) = &target.destination_wallet_id {
         validate_wallet_id(id)?;
     }
@@ -1118,7 +1175,7 @@ fn canonical_property_id(
     asset: &AssetId,
     property_id: Option<u32>,
 ) -> Result<Option<u32>, RouterError> {
-    if asset.symbol.eq_ignore_ascii_case("MSC") {
+    if crate::rail::normalize_symbol(&asset.symbol) == "MSC" {
         return match property_id {
             None | Some(MSC_PROPERTY_ID) => Ok(Some(MSC_PROPERTY_ID)),
             Some(_) => Err(RouterError::InvalidAsset {
@@ -1134,31 +1191,52 @@ fn canonical_property_id(
     Ok(property_id)
 }
 
-fn canonical_symbol(symbol: &str) -> String {
-    symbol.to_ascii_uppercase()
+fn canonical_symbol(symbol: &str) -> Result<String, RouterError> {
+    let norm = crate::rail::normalize_symbol(symbol);
+    if norm.is_empty() {
+        return Err(RouterError::InvalidAsset {
+            reason: "symbol has no alphanumeric characters".to_string(),
+        });
+    }
+    Ok(norm)
+}
+
+fn same_canonical_asset(a: &AssetId, b: &AssetId) -> bool {
+    a.rail == b.rail
+        && crate::rail::normalize_symbol(&a.symbol) == crate::rail::normalize_symbol(&b.symbol)
+}
+
+fn require_property_id(
+    rail: &Rail,
+    asset: &AssetId,
+    property_id: Option<u32>,
+) -> Result<(), RouterError> {
+    if *rail == Rail::MastercoinShielded
+        && crate::rail::normalize_symbol(&asset.symbol) != "MSC"
+        && property_id.is_none()
+    {
+        return Err(RouterError::InvalidAsset {
+            reason: "Mastercoin property requires a property_id".to_string(),
+        });
+    }
+    Ok(())
 }
 
 fn normalize_holding(holding: &Holding) -> Result<Holding, RouterError> {
     let mut out = holding.clone();
-    out.asset.symbol = canonical_symbol(&out.asset.symbol);
+    out.asset.symbol = canonical_symbol(&out.asset.symbol)?;
     out.property_id = canonical_property_id(&out.asset, out.property_id)?;
-    if out.rail == Rail::MastercoinShielded
-        && out.asset.symbol != "MSC"
-        && out.property_id.is_none()
-    {
-        return Err(RouterError::InvalidAsset {
-            reason: "Mastercoin property holding requires a property_id".to_string(),
-        });
-    }
+    require_property_id(&out.rail, &out.asset, out.property_id)?;
     Ok(out)
 }
 
 fn normalize_quote(quote: &ConsolidationQuote) -> Result<ConsolidationQuote, RouterError> {
+    // Leave QuoteRequest symbols untouched. request_id and quote_id commit to
+    // the original bytes, including mixed-case tickers such as USDCx.
     let mut out = quote.clone();
-    out.request.source_asset.symbol = canonical_symbol(&out.request.source_asset.symbol);
-    out.request.target_asset.symbol = canonical_symbol(&out.request.target_asset.symbol);
-    out.source_property_id =
-        canonical_property_id(&out.request.source_asset, out.source_property_id)?;
+    let mut source = out.request.source_asset.clone();
+    source.symbol = canonical_symbol(&source.symbol)?;
+    out.source_property_id = canonical_property_id(&source, out.source_property_id)?;
     Ok(out)
 }
 
@@ -1220,7 +1298,7 @@ fn validate_property_binding(property_id: Option<u32>, asset: &AssetId) -> Resul
             reason: "property_id must be >= 1 (1 = MSC)".to_string(),
         }),
         Some(MSC_PROPERTY_ID) => {
-            if !asset.symbol.eq_ignore_ascii_case("MSC") {
+            if crate::rail::normalize_symbol(&asset.symbol) != "MSC" {
                 return Err(RouterError::InvalidAsset {
                     reason: "property ID 1 is MSC".to_string(),
                 });
@@ -1272,12 +1350,16 @@ fn validate_consolidation_quote(
             reason: "cross-network quote rejected".to_string(),
         });
     }
-    if quote.request.target_asset != target.asset || quote.request.destination != target.destination
+    if !same_canonical_asset(&quote.request.target_asset, &target.asset)
+        || quote.request.destination != target.destination
     {
         return Err(RouterError::PolicyRejected {
             reason: "quote target or destination mismatch".to_string(),
         });
     }
+    let mut source = quote.request.source_asset.clone();
+    source.symbol = canonical_symbol(&source.symbol)?;
+    validate_property_binding(quote.source_property_id, &source)?;
     if quote.quote.request_id != quote.request.request_id {
         return Err(RouterError::PolicyRejected {
             reason: "quote request_id mismatch".to_string(),
