@@ -185,14 +185,14 @@ function collectUtxos() {
 
 function collectProperties() {
   const properties = [];
-  const msc = parseWhole("roll-msc", "the MSC balance", { allowZero: true });
+  const msc = parseWhole("roll-msc", "the MSC balance in base units", { allowZero: true });
   if (msc > 0) properties.push({ property_id: 1, balance: msc });
   const otherId = field("roll-other-id");
   const otherBal = field("roll-other-balance");
   if (otherId || otherBal) {
     properties.push({
-      property_id: parseWhole("roll-other-id", "the other token ID"),
-      balance: parseWhole("roll-other-balance", "the other token balance"),
+      property_id: parseWhole("roll-other-id", "the other property ID"),
+      balance: parseWhole("roll-other-balance", "the other property balance in base units"),
     });
   }
   return properties;
@@ -200,7 +200,7 @@ function collectProperties() {
 
 function inspectPayload() {
   const address = field("roll-address");
-  if (!address) throw new Error("Enter the old Bitcoin address.");
+  if (!address) throw new Error("Enter the source address.");
   return {
     address,
     spent_from: Boolean($("roll-spent") && $("roll-spent").checked),
@@ -212,11 +212,9 @@ function inspectPayload() {
 function planPayload() {
   const payload = inspectPayload();
   const l1 = field("roll-l1-dest");
-  if (!l1) throw new Error("Enter the new Bitcoin address.");
+  if (!l1) throw new Error("Enter the L1 destination.");
   payload.l1_destination = l1;
-  const shield = field("roll-shield-dest");
-  if (shield) payload.shield_destination = shield;
-  payload.fee_rate_sat_vb = parseWhole("roll-fee-rate", "the fee");
+  payload.fee_rate_sat_vb = parseWhole("roll-fee-rate", "the fee rate in sat/vB");
   payload.order = "send_all_then_btc";
   return payload;
 }
@@ -243,12 +241,9 @@ function clearPlanOutput() {
 function renderPlan(plan) {
   const preview = $("roll-plan-preview");
   const lines = [];
-  lines.push("This plan does not send anything. Sign the unsigned files offline.");
-  lines.push(`From: ${plan.source}`);
-  lines.push(`To: ${plan.l1_destination}`);
-  if (plan.shield_destination) {
-    lines.push(`Private address noted for later: ${plan.shield_destination}`);
-  }
+  lines.push("Unsigned PSBTs only. Sign offline; this page does not broadcast.");
+  lines.push(`source: ${plan.source}`);
+  lines.push(`l1_destination: ${plan.l1_destination}`);
   for (const step of plan.steps || []) {
     lines.push("");
     lines.push(`${step.step}. ${stepTitle(step)}`);
@@ -278,7 +273,6 @@ export function clearRolloverState() {
     "roll-sats-2",
     "roll-redeem",
     "roll-l1-dest",
-    "roll-shield-dest",
     "roll-psbt",
   ]) {
     if ($(id)) $(id).value = "";
@@ -296,7 +290,7 @@ export function clearRolloverState() {
 }
 
 async function bootRollover() {
-  if (!$("view-rollover")) return;
+  if (!$("btn-roll-plan")) return;
   let wasm;
   try {
     wasm = await RolloverWasm.load("./mastercoin_wasm.wasm");
@@ -315,7 +309,7 @@ async function bootRollover() {
         report.pubkey_exposed ? "The public key is already visible." : "The public key is still hidden.",
         report.legacy_p2pkh || report.legacy_p2sh ? "This is an older address type." : "This address type is newer.",
         `Bitcoin available: ${report.total_sats} sats.`,
-        `MSC: ${report.msc_balance}.`,
+        `MSC: ${report.msc_balance} base units.`,
       ];
       $("roll-inspect-out").textContent = bits.join(" ");
       $("roll-inspect-out").classList.remove("hidden");
@@ -336,10 +330,11 @@ async function bootRollover() {
     }
   });
 
-  document.querySelectorAll("#view-rollover input, #view-rollover textarea").forEach((el) => {
-    el.addEventListener("input", () => {
-      clearPlanOutput();
-    });
+  document.querySelectorAll("#view-dev input, #view-dev textarea").forEach((el) => {
+    if (!el.id || !el.id.startsWith("roll-")) return;
+    const clear = () => clearPlanOutput();
+    el.addEventListener("input", clear);
+    el.addEventListener("change", clear);
   });
 
   $("btn-roll-copy-psbt").addEventListener("click", async () => {

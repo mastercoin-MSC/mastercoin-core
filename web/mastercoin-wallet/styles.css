@@ -506,8 +506,7 @@ input:focus, textarea:focus, select:focus, button:focus-visible, a:focus-visible
   .wallet-card, .settings-card { padding: 22px; }
 }
 
-.roll-doc h3 { margin: 1.4rem 0 0.4rem; font-size: 1.15rem; }
-.roll-doc label { margin-top: 0.7rem; }
+#view-dev label { margin-top: 0.7rem; }
 .roll-badges { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-top: 0.7rem; }
 .risk-badge {
   display: inline-block;
@@ -519,4 +518,4 @@ input:focus, textarea:focus, select:focus, button:focus-visible, a:focus-visible
 }
 .risk-badge.warn { color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, var(--sheet)); }
 .risk-badge.ok { color: var(--brand); background: color-mix(in srgb, var(--brand) 12%, var(--sheet)); }
-#view-rollover .banner { width: auto; margin: 0.8rem 0 0; }
+#view-dev .banner { width: auto; margin: 0.8rem 0 0; }

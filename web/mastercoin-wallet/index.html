@@ -226,10 +226,6 @@
                 <span>Wallet ID</span>
                 <strong id="vault-fp">—</strong>
               </div>
-              <button type="button" class="settings-row" id="btn-rollover">
-                <span>Move funds from an old wallet</span>
-                <span aria-hidden="true">›</span>
-              </button>
               <button type="button" class="settings-row" id="btn-about">
                 <span>About this wallet</span>
                 <span aria-hidden="true">›</span>
@@ -289,91 +285,68 @@
         <button type="button" id="btn-clear-anchor" class="btn secondary">Clear</button>
       </div>
       <pre id="anchor-verify-output" class="mono-box hidden"></pre>
-    </article>
-  </div>
 
-  <div class="dev-shell hidden" id="view-rollover">
-    <header class="dev-top">
-      <p>Mastercoin Wallet · Old wallet</p>
-      <div class="dev-actions">
-        <button type="button" class="text-btn" id="btn-lock-rollover">Lock wallet</button>
-        <button type="button" class="text-btn" id="btn-close-rollover">Back to wallet</button>
-      </div>
-    </header>
-    <article class="dev-doc roll-doc">
-      <p class="kicker">Old wallet</p>
-      <h2>Plan a move to a new address</h2>
-      <p>This page only plans and builds unsigned transactions. It does not look up balances, sign, or send funds. It never asks for a recovery phrase, private key, or WIF.</p>
+      <h2>Rollover planner (unsigned PSBTs)</h2>
+      <p>This tool only plans and builds unsigned PSBTs. It does not look up balances, sign, or broadcast. It never asks for a recovery phrase, private key, or WIF.</p>
       <div id="roll-banner" class="banner hidden" role="status"></div>
 
-      <h3>1. Old address</h3>
-      <label>Bitcoin address that holds the funds
+      <label>Source address
         <input type="text" id="roll-address" autocomplete="off" spellcheck="false" placeholder="1... or 3..." />
       </label>
       <label class="checkbox">
         <input type="checkbox" id="roll-spent" />
-        <span>This address has already spent, so its public key is visible</span>
+        <span>spent_from: public key already exposed by a prior spend</span>
       </label>
-      <label>Bitcoin transaction ID
+      <label>UTXO txid
         <input type="text" id="roll-txid" autocomplete="off" spellcheck="false" class="mono" />
       </label>
-      <label>Output number
+      <label>UTXO vout
         <input type="text" id="roll-vout" value="0" inputmode="numeric" autocomplete="off" spellcheck="false" />
       </label>
-      <label>Bitcoin amount in sats
+      <label>UTXO value in sats
         <input type="text" id="roll-sats" inputmode="numeric" autocomplete="off" spellcheck="false" />
       </label>
-      <label>MSC balance
+      <label>MSC balance in base units, 100000000 = 1 MSC
         <input type="text" id="roll-msc" value="0" inputmode="numeric" autocomplete="off" spellcheck="false" />
       </label>
-      <details class="plain-details">
-        <summary>Other tokens or a second Bitcoin output</summary>
-        <label>Other token ID
-          <input type="text" id="roll-other-id" inputmode="numeric" autocomplete="off" spellcheck="false" />
-        </label>
-        <label>Other token balance
-          <input type="text" id="roll-other-balance" inputmode="numeric" autocomplete="off" spellcheck="false" />
-        </label>
-        <label>Second transaction ID
-          <input type="text" id="roll-txid-2" autocomplete="off" spellcheck="false" class="mono" />
-        </label>
-        <label>Second output number
-          <input type="text" id="roll-vout-2" inputmode="numeric" autocomplete="off" spellcheck="false" />
-        </label>
-        <label>Second Bitcoin amount in sats
-          <input type="text" id="roll-sats-2" inputmode="numeric" autocomplete="off" spellcheck="false" />
-        </label>
-        <label>Redeem script, only if the old address starts with 3
-          <input type="text" id="roll-redeem" autocomplete="off" spellcheck="false" class="mono" />
-        </label>
-      </details>
-      <button type="button" id="btn-roll-inspect" class="btn secondary">Check this address</button>
+      <label>Other property ID
+        <input type="text" id="roll-other-id" inputmode="numeric" autocomplete="off" spellcheck="false" />
+      </label>
+      <label>Other property balance in base units
+        <input type="text" id="roll-other-balance" inputmode="numeric" autocomplete="off" spellcheck="false" />
+      </label>
+      <label>Second UTXO txid
+        <input type="text" id="roll-txid-2" autocomplete="off" spellcheck="false" class="mono" />
+      </label>
+      <label>Second UTXO vout
+        <input type="text" id="roll-vout-2" inputmode="numeric" autocomplete="off" spellcheck="false" />
+      </label>
+      <label>Second UTXO value in sats
+        <input type="text" id="roll-sats-2" inputmode="numeric" autocomplete="off" spellcheck="false" />
+      </label>
+      <label>P2SH redeem script hex
+        <input type="text" id="roll-redeem" autocomplete="off" spellcheck="false" class="mono" />
+      </label>
+      <button type="button" id="btn-roll-inspect" class="btn secondary">Inspect address</button>
       <div id="roll-badges" class="roll-badges"></div>
       <p id="roll-inspect-out" class="result-chip hidden"></p>
 
-      <h3>2. New address</h3>
-      <p>MSC and other Mastercoin tokens must go to a Bitcoin address that starts with 1 or 3. A private msc1 address cannot receive those tokens directly.</p>
-      <label>New Bitcoin address
-        <input type="text" id="roll-l1-dest" autocomplete="off" spellcheck="false" placeholder="1... or 3..." />
+      <label>L1 destination (1... / 3...)
+        <input type="text" id="roll-l1-dest" autocomplete="off" spellcheck="false" />
       </label>
-      <label>Optional private msc1 address, for later
-        <input type="text" id="roll-shield-dest" autocomplete="off" spellcheck="false" />
-      </label>
-      <label>Fee in sats per byte
+      <label>Fee rate in sat/vB
         <input type="text" id="roll-fee-rate" value="5" inputmode="numeric" autocomplete="off" spellcheck="false" />
       </label>
-
-      <h3>3. Unsigned plan</h3>
-      <p>Mastercoin Send All is planned first. The leftover Bitcoin moves last. Sign the unsigned files offline.</p>
-      <button type="button" id="btn-roll-plan" class="btn primary">Build unsigned plan</button>
+      <p>Send All (type 4) is planned first. The BTC remainder sweep is last.</p>
+      <button type="button" id="btn-roll-plan" class="btn primary">Build unsigned PSBTs</button>
       <pre id="roll-plan-preview" class="mono-box hidden"></pre>
       <div id="roll-psbt-box" class="stack hidden">
-        <label>Unsigned transaction files
+        <label>Unsigned PSBT (base64)
           <textarea id="roll-psbt" rows="4" class="mono" readonly></textarea>
         </label>
         <div class="dev-actions">
-          <button type="button" id="btn-roll-copy-psbt" class="btn secondary">Copy</button>
-          <button type="button" id="btn-roll-download-psbt" class="btn primary">Download</button>
+          <button type="button" id="btn-roll-copy-psbt" class="btn secondary">Copy PSBT</button>
+          <button type="button" id="btn-roll-download-psbt" class="btn primary">Download PSBT</button>
         </div>
       </div>
     </article>

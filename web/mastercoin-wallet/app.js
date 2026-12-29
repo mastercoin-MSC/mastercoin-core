@@ -409,7 +409,6 @@ function showAppError(title, copy) {
   setHidden("view-backup", true);
   setHidden("view-about", true);
   setHidden("view-dev", true);
-  setHidden("view-rollover", true);
   setHidden("view-error", false);
   if ($("error-title")) $("error-title").textContent = title;
   if ($("error-copy")) $("error-copy").textContent = copy;
@@ -419,14 +418,12 @@ function showWalletShell() {
   setHidden("app-wallet", false);
   setHidden("view-about", true);
   setHidden("view-dev", true);
-  setHidden("view-rollover", true);
 }
 
 function showDocView(id) {
   setHidden("app-wallet", true);
   setHidden("view-about", id !== "view-about");
   setHidden("view-dev", id !== "view-dev");
-  setHidden("view-rollover", id !== "view-rollover");
 }
 
 const MSC_DECIMALS = 8;
@@ -590,10 +587,6 @@ function wireChrome() {
       themeBtn.setAttribute("aria-label", next === "dark" ? "Switch to light theme" : "Switch to dark theme");
     });
   }
-  const rolloverBtn = $("btn-rollover");
-  if (rolloverBtn) rolloverBtn.addEventListener("click", () => showDocView("view-rollover"));
-  const closeRollover = $("btn-close-rollover");
-  if (closeRollover) closeRollover.addEventListener("click", () => showWalletShell());
   const aboutBtn = $("btn-about");
   if (aboutBtn) aboutBtn.addEventListener("click", () => showAbout(true));
   const closeAbout = $("btn-close-about");
@@ -680,7 +673,6 @@ function scrubUnlockedDomAndLock() {
   $("uri-output").textContent = "";
   $("uri-output").classList.add("hidden");
   $("vault-fp").textContent = "—";
-  showWalletShell();
   window.dispatchEvent(new Event("mastercoin-wallet-locked"));
 }
 
@@ -1128,16 +1120,14 @@ async function boot() {
     maybeApplyPendingSwUpdate();
   });
 
-  const lockWalletUi = () => {
+  $("btn-lock").addEventListener("click", () => {
     scrubUnlockedDomAndLock();
     $("view-unlocked").classList.add("hidden");
     $("view-locked").classList.remove("hidden");
     showAuthForm("unlock");
     showBanner("Wallet locked.");
     maybeApplyPendingSwUpdate();
-  };
-  $("btn-lock").addEventListener("click", lockWalletUi);
-  if ($("btn-lock-rollover")) $("btn-lock-rollover").addEventListener("click", lockWalletUi);
+  });
 
   window.addEventListener("pagehide", () => {
     scrubUnlockedDomAndLock();
