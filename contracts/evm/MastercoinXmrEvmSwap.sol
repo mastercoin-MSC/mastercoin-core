@@ -81,6 +81,8 @@ contract MastercoinXmrEvmSwap {
     mapping(bytes32 => bytes32) public revealedSecret;
 
     error ZeroAddress();
+    error DuplicateCommitments();
+    error SelfSwapUnsupported();
     error ZeroAmount();
     error InvalidTimelocks();
     error InvalidStage();
@@ -198,6 +200,12 @@ contract MastercoinXmrEvmSwap {
         if (recipient == address(0) || claimCommitment == address(0) || refundCommitment == address(0)) {
             revert ZeroAddress();
         }
+        // One address controlling both reveals lets the same secret claim and
+        // refund, which breaks the 2-of-2 Monero spend split.
+        if (claimCommitment == refundCommitment) revert DuplicateCommitments();
+        // Depositor and recipient must be distinct parties; a self-swap
+        // collapses claim and refund authorization onto one key.
+        if (recipient == msg.sender) revert SelfSwapUnsupported();
         if (amount == 0) revert ZeroAmount();
         if (uint256(t0) < block.timestamp + MIN_TIMEOUT_DELTA || uint256(t1) < uint256(t0) + MIN_TIMEOUT_DELTA) {
             revert InvalidTimelocks();

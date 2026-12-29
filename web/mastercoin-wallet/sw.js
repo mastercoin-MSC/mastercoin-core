@@ -5,6 +5,7 @@ const ASSETS = [
   "./styles.css",
   "./app.js",
   "./manifest.webmanifest",
+  "./favicon.svg",
   "./mastercoin_wasm.wasm",
 ];
 
