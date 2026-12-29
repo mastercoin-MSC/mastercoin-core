@@ -16,19 +16,39 @@ use crate::swap_leg::SwapError;
 pub const MAX_EVM_RPC_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Read an EVM RPC HTTP response with a strict upper bound, failing closed if exceeded.
+/// Tolerates Windows `ConnectionReset`/`ConnectionAborted` after bytes have already arrived
+/// on `Connection: close` responses; `call_raw` still validates complete HTTP headers and
+/// `Content-Length` so genuinely truncated responses fail closed.
 pub fn read_bounded_evm_response<R: Read>(
-    reader: R,
+    mut reader: R,
     max_bytes: usize,
 ) -> Result<Vec<u8>, SwapError> {
     let mut resp = Vec::new();
-    reader
-        .take((max_bytes as u64).saturating_add(1))
-        .read_to_end(&mut resp)
-        .map_err(|e| SwapError::Rpc(format!("evm rpc read: {e}")))?;
-    if resp.len() > max_bytes {
-        return Err(SwapError::Rpc(format!(
-            "evm rpc response exceeded {max_bytes}-byte cap"
-        )));
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                resp.extend_from_slice(&chunk[..n]);
+                if resp.len() > max_bytes {
+                    return Err(SwapError::Rpc(format!(
+                        "evm rpc response exceeded {max_bytes}-byte cap"
+                    )));
+                }
+            }
+            Err(e)
+                if !resp.is_empty()
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                    ) =>
+            {
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(SwapError::Rpc(format!("evm rpc read: {e}"))),
+        }
     }
     Ok(resp)
 }
@@ -324,6 +344,85 @@ pub fn abi_encode_erc20_balance_of(owner: &[u8; 20]) -> Vec<u8> {
     out
 }
 
+/// ERC-20 `decimals()` calldata (`0x313ce567`).
+pub fn abi_encode_erc20_decimals() -> Vec<u8> {
+    abi_selector("decimals()").to_vec()
+}
+
+/// ERC-20 `transfer(address to, uint256 value)` calldata (`0xa9059cbb`).
+pub fn abi_encode_erc20_transfer(to: &[u8; 20], amount: u128) -> Vec<u8> {
+    let mut out = Vec::with_capacity(68);
+    out.extend_from_slice(&abi_selector("transfer(address,uint256)"));
+    out.extend_from_slice(&abi_word_address(to));
+    out.extend_from_slice(&abi_word_u128(amount));
+    out
+}
+
+/// ERC-20 `transferFrom(address from, address to, uint256 value)` calldata (`0x23b872dd`).
+pub fn abi_encode_erc20_transfer_from(
+    from: &[u8; 20],
+    to: &[u8; 20],
+    amount: u128,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(100);
+    out.extend_from_slice(&abi_selector("transferFrom(address,address,uint256)"));
+    out.extend_from_slice(&abi_word_address(from));
+    out.extend_from_slice(&abi_word_address(to));
+    out.extend_from_slice(&abi_word_u128(amount));
+    out
+}
+
+/// Tether USDT `isBlackListed(address)` calldata (`0xe47d6060`, capital `L`).
+pub fn abi_encode_is_blacklisted_usdt(addr: &[u8; 20]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(36);
+    out.extend_from_slice(&abi_selector("isBlackListed(address)"));
+    out.extend_from_slice(&abi_word_address(addr));
+    out
+}
+
+/// Circle USDC `isBlacklisted(address)` calldata (`0xfe575a87`, lowercase `l`).
+pub fn abi_encode_is_blacklisted_usdc(addr: &[u8; 20]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(36);
+    out.extend_from_slice(&abi_selector("isBlacklisted(address)"));
+    out.extend_from_slice(&abi_word_address(addr));
+    out
+}
+
+/// Pausable ERC-20 `paused()` calldata (`0x5c975abb`, shared by USDT & USDC).
+pub fn abi_encode_paused() -> Vec<u8> {
+    abi_selector("paused()").to_vec()
+}
+
+/// Strictly decode a 32-byte ABI `bool` word (fails closed on malformed length or non-0/1 values).
+pub fn decode_abi_bool(word: &[u8]) -> Result<bool, SwapError> {
+    if word.len() != 32 || !word[..31].iter().all(|&b| b == 0) {
+        return Err(SwapError::Rpc(
+            "invalid ABI bool word (expected 32 bytes with zero upper 31 bytes)".into(),
+        ));
+    }
+    match word[31] {
+        0 => Ok(false),
+        1 => Ok(true),
+        other => Err(SwapError::Rpc(format!("non-boolean ABI bool value {other}"))),
+    }
+}
+
+/// SafeERC20 return-value validator (OpenZeppelin v5 semantics):
+/// - Accepts empty return data (`[]`) for legacy non-standard USDT `approve`/`transfer`/`transferFrom`.
+/// - Accepts canonical 32-byte ABI `true`.
+/// - Fails closed on 32-byte `false`, truncated/oversized return data, or non-boolean words.
+pub fn decode_safe_erc20_return(raw: &[u8]) -> Result<(), SwapError> {
+    if raw.is_empty() {
+        return Ok(());
+    }
+    match decode_abi_bool(raw)? {
+        true => Ok(()),
+        false => Err(SwapError::InvalidState(
+            "ERC-20 operation returned false (SafeERC20 fail-closed)".into(),
+        )),
+    }
+}
+
 /// Decode a 32-byte big-endian ABI `uint256` into `u128` (fails closed on overflow).
 pub fn decode_abi_u128(word: &[u8]) -> Result<u128, SwapError> {
     if word.len() < 32 {
@@ -499,6 +598,21 @@ impl EvmRpcClient {
             return Err(SwapError::Rpc(
                 "EvmRpcClient refuses HTTP Transfer-Encoding: chunked responses".into(),
             ));
+        }
+        for line in headers.lines().skip(1) {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    if let Ok(expected_len) = v.trim().parse::<usize>() {
+                        if resp_body.len() < expected_len {
+                            return Err(SwapError::Rpc(format!(
+                                "truncated EVM HTTP response body ({} < Content-Length {})",
+                                resp_body.len(),
+                                expected_len
+                            )));
+                        }
+                    }
+                }
+            }
         }
         if resp_body.contains(r#""error""#) && !resp_body.contains(r#""error":null"#) {
             return Err(SwapError::Rpc(format!("evm JSON-RPC error: {resp_body}")));

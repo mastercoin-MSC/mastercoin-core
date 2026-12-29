@@ -582,9 +582,44 @@ function renderReceiveQr(text) {
     await navigator.clipboard.writeText(secret);
     lastCopiedSecret = secret;
     if (secretClipboardTimer !== null) clearTimeout(secretClipboardTimer);
+    startClipboardCountdown(Math.round(SECRET_CLIPBOARD_CLEAR_MS / 1000));
     secretClipboardTimer = setTimeout(() => {
       void clearSecretClipboardNow();
     }, SECRET_CLIPBOARD_CLEAR_MS);
+  }
+
+  let clipboardCountdownInterval = null;
+  function stopClipboardCountdown() {
+    if (clipboardCountdownInterval !== null) {
+      clearInterval(clipboardCountdownInterval);
+      clipboardCountdownInterval = null;
+    }
+    const pill = $("clipboard-countdown-pill");
+    if (pill) pill.style.display = "none";
+  }
+  function startClipboardCountdown(totalSeconds) {
+    stopClipboardCountdown();
+    const pill = $("clipboard-countdown-pill");
+    const txt = $("clipboard-countdown-text");
+    if (!pill || !txt) return;
+    let remaining = totalSeconds;
+    txt.textContent = "Clipboard clears in " + remaining + "s";
+    pill.style.display = "inline-flex";
+    clipboardCountdownInterval = setInterval(() => {
+      remaining -= 1;
+      if (remaining <= 0) {
+        stopClipboardCountdown();
+      } else {
+        txt.textContent = "Clipboard clears in " + remaining + "s";
+      }
+    }, 1000);
+  }
+  if ($("btn-clear-clipboard-now")) {
+    $("btn-clear-clipboard-now").addEventListener("click", () => {
+      void clearSecretClipboardNow();
+      stopClipboardCountdown();
+      showToast("Sensitive clipboard cleared");
+    });
   }
 
   function openBackupModal() {
@@ -638,6 +673,7 @@ function renderReceiveQr(text) {
       if ($(id)) $(id).value = "";
     });
     void clearSecretClipboardNow();
+    stopClipboardCountdown();
   }
 
   if ($("btn-hero-send")) $("btn-hero-send").addEventListener("click", () => switchView("send"));
@@ -2852,6 +2888,295 @@ function renderReceiveQr(text) {
     });
   }
 
+  // ---- Adaptive Dark / Light Theme + Balance Privacy Mask (pure UI prefs, zero secrets)
+  function applyTheme(theme) {
+    const t = theme === "light" ? "light" : "dark";
+    document.documentElement.setAttribute("data-theme", t);
+    try {
+      window.localStorage.setItem("mastercoin-desktop-theme", t);
+    } catch (_) {}
+    const btn = $("btn-theme-toggle");
+    if (btn) btn.textContent = t === "light" ? "Dark Mode" : "Light Mode";
+  }
+  function initTheme() {
+    let saved = "";
+    try {
+      saved = window.localStorage.getItem("mastercoin-desktop-theme") || "";
+    } catch (_) {}
+    if (saved === "light" || saved === "dark") {
+      applyTheme(saved);
+    } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) {
+      applyTheme("light");
+    } else {
+      applyTheme("dark");
+    }
+  }
+  if ($("btn-theme-toggle")) {
+    $("btn-theme-toggle").addEventListener("click", () => {
+      const cur = document.documentElement.getAttribute("data-theme") || "dark";
+      applyTheme(cur === "light" ? "dark" : "light");
+    });
+  }
+  initTheme();
+
+  function applyPrivacyMask(masked) {
+    document.body.classList.toggle("privacy-masked", !!masked);
+    try {
+      window.localStorage.setItem("mastercoin-desktop-privacy-mask", masked ? "1" : "0");
+    } catch (_) {}
+    const btn = $("btn-privacy-mask");
+    if (btn) {
+      btn.textContent = masked ? "Show Balances" : "Hide Balances";
+      btn.classList.toggle("active", !!masked);
+    }
+  }
+  function isPrivacyMasked() {
+    return document.body.classList.contains("privacy-masked");
+  }
+  try {
+    applyPrivacyMask(window.localStorage.getItem("mastercoin-desktop-privacy-mask") === "1");
+  } catch (_) {}
+  if ($("btn-privacy-mask")) {
+    $("btn-privacy-mask").addEventListener("click", () => applyPrivacyMask(!isPrivacyMasked()));
+  }
+
+  // ---- Native Platform Badge & Incoming OS Payment URI Handler (Windows/Linux/macOS)
+  async function refreshPlatformInfo() {
+    const badge = $("platform-badge");
+    const res = await api("GET", "/api/v1/platform");
+    if (!res.ok || !res.data || !res.data.ok) return;
+    const osMap = { windows: "Windows", linux: "Linux", macos: "macOS" };
+    const osLabel = osMap[res.data.os] || String(res.data.os || "Desktop");
+    const winTag = res.data.app_window_mode ? " · App Window" : "";
+    if (badge) badge.textContent = osLabel + " Native" + winTag + " · Loopback";
+  }
+
+  async function applyIncomingPaymentUri(rawUri, sourceLabel) {
+    const trimmed = String(rawUri || "").trim();
+    if (!trimmed) return false;
+    const low = trimmed.toLowerCase();
+    if (low === "mastercoin://action/receive") {
+      openReceiveModal();
+      showToast("Opened Receive & QR from " + sourceLabel);
+      return true;
+    }
+    if (low === "mastercoin://action/send") {
+      switchView("send");
+      showToast("Opened Send Studio from " + sourceLabel);
+      return true;
+    }
+    const res = await api("POST", "/api/v1/uri/parse", { uri: trimmed });
+    if (!res.ok || !res.data || !res.data.ok) {
+      const msg = (res.data && res.data.error) ? res.data.error : "Invalid or unsafe payment URI";
+      showToast("Rejected payment link: " + msg);
+      if ($("quick-uri-status")) $("quick-uri-status").textContent = msg;
+      return false;
+    }
+    const d = res.data;
+    if ($("send-dest") && d.recipient) {
+      $("send-dest").value = d.recipient;
+      updateSendRailBadge();
+    }
+    if ($("send-asset") && d.asset_id !== null && d.asset_id !== undefined) {
+      $("send-asset").value = String(d.asset_id);
+    }
+    if ($("send-amount") && d.amount_atomic !== null && d.amount_atomic !== undefined) {
+      $("send-amount").value = formatAtomicHuman(d.amount_atomic);
+    }
+    if ($("send-memo") && (d.memo || d.label)) {
+      $("send-memo").value = d.memo || d.label;
+    }
+    switchView("send");
+    refreshEstimate();
+    showToast("Loaded verified payment link (" + sourceLabel + ") into Send Studio");
+    return true;
+  }
+
+  async function consumePendingLaunchUri() {
+    const res = await api("GET", "/api/v1/ui/pending-uri");
+    if (res.ok && res.data && res.data.ok && res.data.uri) {
+      await applyIncomingPaymentUri(res.data.uri, "OS link");
+    }
+  }
+
+  function openUriModal() {
+    const modal = $("uri-modal");
+    if (!modal) return;
+    modal.style.display = "flex";
+    if ($("quick-uri-status")) $("quick-uri-status").textContent = "";
+    if ($("quick-uri-input")) {
+      $("quick-uri-input").value = "";
+      $("quick-uri-input").focus();
+    }
+  }
+  function closeUriModal() {
+    const modal = $("uri-modal");
+    if (modal) modal.style.display = "none";
+  }
+  if ($("btn-open-uri-modal")) $("btn-open-uri-modal").addEventListener("click", openUriModal);
+  if ($("btn-quick-uri-close")) $("btn-quick-uri-close").addEventListener("click", closeUriModal);
+  if ($("uri-modal")) $("uri-modal").addEventListener("click", (ev) => { if (ev.target === $("uri-modal")) closeUriModal(); });
+  if ($("btn-quick-uri-apply")) {
+    $("btn-quick-uri-apply").addEventListener("click", async () => {
+      const ok = await applyIncomingPaymentUri($("quick-uri-input") ? $("quick-uri-input").value : "", "pasted URI");
+      if (ok) closeUriModal();
+    });
+  }
+
+  // ---- Keyboard Shortcuts Modal
+  function openShortcutsModal() {
+    const modal = $("shortcuts-modal");
+    if (modal) modal.style.display = "flex";
+  }
+  function closeShortcutsModal() {
+    const modal = $("shortcuts-modal");
+    if (modal) modal.style.display = "none";
+  }
+  if ($("btn-shortcuts-help")) $("btn-shortcuts-help").addEventListener("click", openShortcutsModal);
+  if ($("btn-shortcuts-close")) $("btn-shortcuts-close").addEventListener("click", closeShortcutsModal);
+  if ($("shortcuts-modal")) $("shortcuts-modal").addEventListener("click", (ev) => { if (ev.target === $("shortcuts-modal")) closeShortcutsModal(); });
+
+  // ---- Command Palette (Ctrl+K) — pure DOM rendering, zero raw HTML injection
+  let cmdkActiveIdx = 0;
+  let cmdkFiltered = [];
+  function buildCommandItems() {
+    return [
+      { id: "v-home", title: "Go to Home", sub: "Balances, status & quick actions", hint: "Alt+1", run: () => switchView("overview") },
+      { id: "v-send", title: "Go to Send Studio", sub: "Shielded PQ, QSB, Gasless & L1 send", hint: "Alt+2", run: () => switchView("send") },
+      { id: "v-exchange", title: "Go to Easy Private Exchange", sub: "0% protocol fee cross-chain quotes", hint: "Alt+3", run: () => switchView("exchange") },
+      { id: "v-hw", title: "Go to Hardware & Signers", sub: "Trezor, Ledger, Coldcard & PSBT", hint: "Alt+4", run: () => switchView("hardware") },
+      { id: "v-contacts", title: "Go to Unified Contacts", sub: "L1, Shielded PQ & QSB address book", hint: "Alt+5", run: () => switchView("contacts") },
+      { id: "a-receive", title: "Receive & Show QR Code", sub: "Static or Animated Scannable QR", hint: "Alt+R", run: () => openReceiveModal() },
+      { id: "a-uri", title: "Open Payment Link (mastercoin://)", sub: "Verify & pre-fill Send Studio from URI", hint: "Alt+U", run: () => openUriModal() },
+      { id: "a-backup", title: "Back Up Wallet", sub: "24-word recovery phrase & .mcw export", hint: "Vault", run: () => openBackupModal() },
+      { id: "a-mask", title: isPrivacyMasked() ? "Show Balances" : "Hide Balances (Privacy Mask)", sub: "Blur portfolio balances on screen", hint: "Ctrl+H", run: () => applyPrivacyMask(!isPrivacyMasked()) },
+      { id: "a-theme", title: "Toggle Dark / Light Theme", sub: "Adaptive Mastercoin Sapphire palette", hint: "Alt+T", run: () => applyTheme((document.documentElement.getAttribute("data-theme") || "dark") === "light" ? "dark" : "light") },
+      { id: "a-mode", title: uiMode() === "advanced" ? "Switch to Simple Mode" : "Switch to Advanced Mode", sub: "Show or hide L1/Shielded/Commerce/QSB protocol tools", hint: "Mode", run: () => applyMode(uiMode() === "advanced" ? "simple" : "advanced") },
+      { id: "a-lock", title: "Lock Wallet & Zeroize Keys", sub: "Lock local wallet and scrub secrets", hint: "Alt+L", run: () => { if ($("btn-wallet-lock")) $("btn-wallet-lock").click(); } },
+      { id: "a-refresh", title: "Refresh Health & Balances", sub: "Re-poll local daemons and batcher", hint: "Sync", run: () => { if ($("btn-refresh-all")) $("btn-refresh-all").click(); } },
+      { id: "a-keys", title: "Show Keyboard Shortcuts", sub: "View all desktop hotkeys", hint: "?", run: () => openShortcutsModal() },
+    ];
+  }
+  function renderCommandList(query) {
+    const list = $("cmdk-list");
+    if (!list) return;
+    const q = String(query || "").trim().toLowerCase();
+    const all = buildCommandItems();
+    cmdkFiltered = q ? all.filter((it) => (it.title + " " + it.sub + " " + it.hint).toLowerCase().includes(q)) : all;
+    if (cmdkActiveIdx >= cmdkFiltered.length) cmdkActiveIdx = 0;
+    while (list.firstChild) list.removeChild(list.firstChild);
+    if (cmdkFiltered.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "muted";
+      empty.style.padding = "12px";
+      empty.textContent = "No matching commands.";
+      list.appendChild(empty);
+      return;
+    }
+    cmdkFiltered.forEach((it, idx) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "cmdk-item" + (idx === cmdkActiveIdx ? " active" : "");
+      const left = document.createElement("div");
+      const title = document.createElement("div");
+      title.style.fontWeight = "600";
+      title.textContent = it.title;
+      const sub = document.createElement("div");
+      sub.className = "cmdk-item-sub";
+      sub.textContent = it.sub;
+      left.appendChild(title);
+      left.appendChild(sub);
+      const hint = document.createElement("span");
+      hint.className = "kbd";
+      hint.textContent = it.hint;
+      btn.appendChild(left);
+      btn.appendChild(hint);
+      btn.addEventListener("click", () => {
+        closeCmdkModal();
+        it.run();
+      });
+      list.appendChild(btn);
+    });
+  }
+  function openCmdkModal() {
+    const modal = $("cmdk-modal");
+    if (!modal) return;
+    cmdkActiveIdx = 0;
+    modal.style.display = "flex";
+    const inp = $("cmdk-input");
+    if (inp) {
+      inp.value = "";
+      renderCommandList("");
+      inp.focus();
+    }
+  }
+  function closeCmdkModal() {
+    const modal = $("cmdk-modal");
+    if (modal) modal.style.display = "none";
+  }
+  if ($("btn-open-cmdk")) $("btn-open-cmdk").addEventListener("click", openCmdkModal);
+  if ($("btn-cmdk-close")) $("btn-cmdk-close").addEventListener("click", closeCmdkModal);
+  if ($("cmdk-modal")) $("cmdk-modal").addEventListener("click", (ev) => { if (ev.target === $("cmdk-modal")) closeCmdkModal(); });
+  if ($("cmdk-input")) {
+    $("cmdk-input").addEventListener("input", () => {
+      cmdkActiveIdx = 0;
+      renderCommandList($("cmdk-input").value);
+    });
+    $("cmdk-input").addEventListener("keydown", (ev) => {
+      if (ev.key === "ArrowDown" && cmdkFiltered.length > 0) {
+        ev.preventDefault();
+        cmdkActiveIdx = (cmdkActiveIdx + 1) % cmdkFiltered.length;
+        renderCommandList($("cmdk-input").value);
+      } else if (ev.key === "ArrowUp" && cmdkFiltered.length > 0) {
+        ev.preventDefault();
+        cmdkActiveIdx = (cmdkActiveIdx - 1 + cmdkFiltered.length) % cmdkFiltered.length;
+        renderCommandList($("cmdk-input").value);
+      } else if (ev.key === "Enter" && cmdkFiltered[cmdkActiveIdx]) {
+        ev.preventDefault();
+        const chosen = cmdkFiltered[cmdkActiveIdx];
+        closeCmdkModal();
+        chosen.run();
+      }
+    });
+  }
+
+  document.addEventListener("keydown", (ev) => {
+    const tag = ev.target && ev.target.tagName ? ev.target.tagName.toUpperCase() : "";
+    const inEditable = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "k") {
+      ev.preventDefault();
+      openCmdkModal();
+      return;
+    }
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "h") {
+      ev.preventDefault();
+      applyPrivacyMask(!isPrivacyMasked());
+      return;
+    }
+    if (ev.altKey && !ev.ctrlKey && !ev.metaKey) {
+      const k = ev.key.toLowerCase();
+      if (k === "1") { ev.preventDefault(); switchView("overview"); return; }
+      if (k === "2") { ev.preventDefault(); switchView("send"); return; }
+      if (k === "3") { ev.preventDefault(); switchView("exchange"); return; }
+      if (k === "4") { ev.preventDefault(); switchView("hardware"); return; }
+      if (k === "5") { ev.preventDefault(); switchView("contacts"); return; }
+      if (k === "r") { ev.preventDefault(); openReceiveModal(); return; }
+      if (k === "u") { ev.preventDefault(); openUriModal(); return; }
+      if (k === "t") { ev.preventDefault(); applyTheme((document.documentElement.getAttribute("data-theme") || "dark") === "light" ? "dark" : "light"); return; }
+      if (k === "l") { ev.preventDefault(); if ($("btn-wallet-lock")) $("btn-wallet-lock").click(); return; }
+    }
+    if (!inEditable && ev.key === "?") {
+      ev.preventDefault();
+      openShortcutsModal();
+      return;
+    }
+    if (ev.key === "Escape") {
+      closeCmdkModal();
+      closeUriModal();
+      closeShortcutsModal();
+    }
+  });
+
   $("btn-refresh-all").addEventListener("click", () => {
     refreshWalletSetup();
     refreshHealth();
@@ -2859,11 +3184,13 @@ function renderReceiveQr(text) {
     refreshBatcherStatus();
   });
   refreshWalletSetup().then(() => {
+    refreshPlatformInfo();
     refreshHealth();
     refreshShieldedStatus();
     refreshPortfolio();
     refreshHomeBackupBanner();
     refreshBatcherStatus();
+    consumePendingLaunchUri();
   });
   refreshContacts();
   refreshWatchOnlyWallets();

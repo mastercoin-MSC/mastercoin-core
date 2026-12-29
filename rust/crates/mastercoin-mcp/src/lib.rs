@@ -189,6 +189,7 @@ pub struct McpConfig {
     /// Optional fixed-tick release grid (ms) for shielded MCP relay calls (0 = fixed-minimum only).
     pub shielded_tick_ms: u64,
     pub sponsor_addr: SocketAddr,
+    pub perps_addr: SocketAddr,
     pub wot_store: Option<PathBuf>,
     pub socks5_proxy: Option<SocketAddr>,
     pub wot_mirrors: Vec<String>,
@@ -241,6 +242,7 @@ impl std::fmt::Debug for McpConfig {
             .field("shielded_send_pad_ms", &self.shielded_send_pad_ms)
             .field("shielded_tick_ms", &self.shielded_tick_ms)
             .field("sponsor_addr", &self.sponsor_addr)
+            .field("perps_addr", &self.perps_addr)
             .field("wot_store", &self.wot_store)
             .field("socks5_proxy", &self.socks5_proxy)
             .field("wot_mirrors", &self.wot_mirrors)
@@ -268,6 +270,7 @@ impl Default for McpConfig {
             shielded_send_pad_ms: DEFAULT_MCP_SHIELDED_SEND_PAD_MS,
             shielded_tick_ms: 0,
             sponsor_addr: "127.0.0.1:8090".parse().unwrap(),
+            perps_addr: "127.0.0.1:8890".parse().unwrap(),
             wot_store: None,
             socks5_proxy: None,
             wot_mirrors: Vec::new(),
@@ -302,6 +305,12 @@ impl McpConfig {
             return Err(format!(
                 "refusing non-loopback --sponsor-addr {}",
                 self.sponsor_addr
+            ));
+        }
+        if !is_loopback(&self.perps_addr) {
+            return Err(format!(
+                "refusing non-loopback --perps-addr {}",
+                self.perps_addr
             ));
         }
         if let Some(proxy) = self.socks5_proxy {
@@ -854,6 +863,45 @@ fn tool_definitions() -> Vec<Json> {
                 vec!["direction", "asset", "amount_usd"],
             ),
         ),
+        tool_def(
+            "perps_health",
+            "Read-only health check for the local loopback Mastercoin Private Perps matching engine (reports protocol_fee_bps == 0, market symbol, mark price, and oracle quorum status).",
+            schema_obj(vec![], vec![]),
+        ),
+        tool_def(
+            "perps_book",
+            "Read-only L2 orderbook snapshot (bids, asks, mark price) from the local loopback Mastercoin Private Perps matching engine.",
+            schema_obj(vec![], vec![]),
+        ),
+        tool_def(
+            "perps_solvency",
+            "Read-only zero-sum open-interest and vault-reserve solvency check from the local loopback Mastercoin Private Perps matching engine.",
+            schema_obj(vec![], vec![]),
+        ),
+        tool_def(
+            "perps_checkpoint",
+            "Read-only latest Maxwell Merkle-Sum solvency checkpoint and 76-byte MCPP1 Bitcoin Class C OP_RETURN anchor payload from the local loopback Mastercoin Private Perps engine.",
+            schema_obj(vec![], vec![]),
+        ),
+        tool_def(
+            "perps_build_order_intent",
+            "Build and risk-check a zero-tollman (protocol_fee_bps == 0) Mastercoin Private Perps order intent and canonical BIP-340 'mastercoin-perps-order-v1' signing digest for external trade-only session-key signing. Zero secrets in AI context; mainnet refused unless --allow-mainnet is set.",
+            schema_obj(
+                vec![
+                    ("network_tag", prop_str("Domain network tag (e.g. 'signet', 'regtest', 'mainnet'; default: active MCP network)")),
+                    ("market_symbol", prop_str("Perpetual market symbol (e.g. 'BTC-USD')")),
+                    ("account_hex", prop_str("32-byte x-only owner account pubkey (64 hex chars)")),
+                    ("side", prop_str("Order side: buy | sell")),
+                    ("price", prop_num("Limit price in integer atomic quote units (> 0)")),
+                    ("size", prop_num("Order size in integer atomic base units (> 0)")),
+                    ("tif", prop_str("Time-in-force: Gtc (default) | Ioc | Alo")),
+                    ("reduce_only", prop_bool("If true, order can only reduce an existing position (default: false)")),
+                    ("nonce", prop_num("Monotonic integer session nonce (> 0)")),
+                    ("is_mainnet", prop_bool("If true, target mainnet (refused unless --allow-mainnet is set; default: false)")),
+                ],
+                vec!["market_symbol", "account_hex", "side", "price", "size", "nonce"],
+            ),
+        ),
     ]
 }
 
@@ -890,6 +938,11 @@ fn dispatch_tool(name: &str, args: &Json, cfg: &McpConfig) -> (bool, String) {
         "wallet_plan_consolidation" => tool_wallet_plan_consolidation(args),
         "hl_build_order_intent" => tool_hl_build_order_intent(args, cfg),
         "hl_plan_private_funding" => tool_hl_plan_private_funding(args),
+        "perps_health" => tool_perps_get(args, cfg, "/health"),
+        "perps_book" => tool_perps_get(args, cfg, "/book"),
+        "perps_solvency" => tool_perps_get(args, cfg, "/solvency"),
+        "perps_checkpoint" => tool_perps_get(args, cfg, "/checkpoint"),
+        "perps_build_order_intent" => tool_perps_build_order_intent(args, cfg),
         other => (true, format!("Unknown MCP tool '{}'", other)),
     }
 }
@@ -923,6 +976,13 @@ fn tool_status(cfg: &McpConfig) -> (bool, String) {
                     obj(vec![
                         ("addr", Json::Str(cfg.sponsor_addr.to_string())),
                         ("reachable", Json::Bool(tcp_reachable(cfg.sponsor_addr))),
+                    ]),
+                ),
+                (
+                    "perps_engine",
+                    obj(vec![
+                        ("addr", Json::Str(cfg.perps_addr.to_string())),
+                        ("reachable", Json::Bool(tcp_reachable(cfg.perps_addr))),
                     ]),
                 ),
             ]),
@@ -2640,6 +2700,239 @@ fn tool_hl_plan_private_funding(args: &Json) -> (bool, String) {
             "hops",
             Json::Array(plan.hops.into_iter().map(Json::Str).collect()),
         ),
+    ]);
+    (false, out.to_json_string())
+}
+
+const PERPS_SESSION_ORDER_TAG: &str = "mastercoin-perps-order-v1";
+const MAX_PERPS_TAG_LEN: usize = 32;
+
+/// BIP-340 tagged hash `SHA256(SHA256(tag) || SHA256(tag) || msg)` matching `mastercoin-tx::crypto::tagged_hash`.
+fn perps_tagged_hash(tag: &str, msg: &[u8]) -> [u8; 32] {
+    let tag_hash = mastercoin_wire::hash::sha256(tag.as_bytes());
+    let mut pre = Vec::with_capacity(64 + msg.len());
+    pre.extend_from_slice(&tag_hash);
+    pre.extend_from_slice(&tag_hash);
+    pre.extend_from_slice(msg);
+    mastercoin_wire::hash::sha256(&pre)
+}
+
+fn validate_perps_identifier(val: &str, field: &str) -> Result<(), String> {
+    if val.is_empty() || val.len() > MAX_PERPS_TAG_LEN {
+        return Err(format!(
+            "'{field}' must be 1..={MAX_PERPS_TAG_LEN} ASCII identifier characters"
+        ));
+    }
+    if !val
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'/')
+    {
+        return Err(format!(
+            "'{field}' contains invalid characters (allowed: A-Z, a-z, 0-9, '-', '_', '/')"
+        ));
+    }
+    Ok(())
+}
+
+fn parse_strict_positive_u64(val: &Json, field: &str) -> Result<u64, String> {
+    match val {
+        Json::Number(n)
+            if n.is_finite()
+                && n.fract() == 0.0
+                && *n >= 1.0
+                && *n <= 9_007_199_254_740_991.0 =>
+        {
+            Ok(*n as u64)
+        }
+        _ => Err(format!(
+            "'{field}' must be a positive safe integer in 1..=9007199254740991"
+        )),
+    }
+}
+
+/// Canonical 32-byte BIP-340 digest matching `mastercoin_perps::server::session_order_digest`.
+pub fn perps_session_order_digest(
+    network_tag: &str,
+    market_symbol: &str,
+    account: &[u8; 32],
+    side_byte: u8,
+    price: u64,
+    size: u64,
+    tif_byte: u8,
+    reduce_only: bool,
+    nonce: u64,
+) -> [u8; 32] {
+    let mut pre = Vec::with_capacity(
+        4 + network_tag.len() + 4 + market_symbol.len() + 32 + 1 + 8 + 8 + 1 + 1 + 8,
+    );
+    pre.extend_from_slice(&(network_tag.len() as u32).to_be_bytes());
+    pre.extend_from_slice(network_tag.as_bytes());
+    pre.extend_from_slice(&(market_symbol.len() as u32).to_be_bytes());
+    pre.extend_from_slice(market_symbol.as_bytes());
+    pre.extend_from_slice(account);
+    pre.push(side_byte);
+    pre.extend_from_slice(&price.to_be_bytes());
+    pre.extend_from_slice(&size.to_be_bytes());
+    pre.push(tif_byte);
+    pre.push(u8::from(reduce_only));
+    pre.extend_from_slice(&nonce.to_be_bytes());
+    perps_tagged_hash(PERPS_SESSION_ORDER_TAG, &pre)
+}
+
+fn tool_perps_get(args: &Json, cfg: &McpConfig, path: &str) -> (bool, String) {
+    let (_scrubbed, had_secret_keys) = scrub_arguments_for_audit(args);
+    if had_secret_keys {
+        return (
+            true,
+            "REFUSED: forbidden secret-like field in tool arguments.".to_string(),
+        );
+    }
+    if !is_loopback(&cfg.perps_addr) {
+        return (
+            true,
+            format!("REFUSED: non-loopback perps_addr {}", cfg.perps_addr),
+        );
+    }
+    match http_request(cfg.perps_addr, "GET", path, &[], None) {
+        Ok((status, body)) if (200..=299).contains(&status) => (false, body),
+        Ok((status, body)) => (true, format!("perps HTTP {}: {}", status, body)),
+        Err(e) => (true, format!("perps request failed: {}", e)),
+    }
+}
+
+fn tool_perps_build_order_intent(args: &Json, cfg: &McpConfig) -> (bool, String) {
+    let (_scrubbed, had_secret_keys) = scrub_arguments_for_audit(args);
+    if had_secret_keys {
+        return (
+            true,
+            "REFUSED: forbidden secret-like field in tool arguments.".to_string(),
+        );
+    }
+    let is_mainnet = args
+        .get("is_mainnet")
+        .and_then(Json::as_bool)
+        .unwrap_or(false);
+    let network_tag = args
+        .get("network_tag")
+        .and_then(Json::as_str)
+        .unwrap_or(if is_mainnet { "mainnet" } else { cfg.network.as_str() });
+    if let Err(e) = validate_perps_identifier(network_tag, "network_tag") {
+        return (true, e);
+    }
+    let targets_mainnet = is_mainnet || network_tag.eq_ignore_ascii_case("mainnet");
+    if targets_mainnet && !cfg.allow_mainnet {
+        return (
+            true,
+            "REFUSED: mainnet Private Perps order intent requires --allow-mainnet.".to_string(),
+        );
+    }
+
+    let Some(market_symbol) = args.get("market_symbol").and_then(Json::as_str) else {
+        return (true, "missing required string 'market_symbol'".to_string());
+    };
+    if let Err(e) = validate_perps_identifier(market_symbol, "market_symbol") {
+        return (true, e);
+    }
+
+    let Some(account_hex) = args.get("account_hex").and_then(Json::as_str) else {
+        return (true, "missing required string 'account_hex'".to_string());
+    };
+    if account_hex.len() != 64 {
+        return (
+            true,
+            "'account_hex' must be exactly 64 hex characters (32-byte x-only pubkey)".to_string(),
+        );
+    }
+    let account_bytes = match hex::decode(account_hex) {
+        Ok(b) if b.len() == 32 => {
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&b);
+            arr
+        }
+        _ => return (true, "invalid hex in 'account_hex'".to_string()),
+    };
+    if account_bytes == [0u8; 32] {
+        return (
+            true,
+            "'account_hex' must not be the all-zero key".to_string(),
+        );
+    }
+
+    let Some(side_raw) = args.get("side").and_then(Json::as_str) else {
+        return (true, "missing required string 'side' (buy | sell)".to_string());
+    };
+    let (side_norm, side_byte) = match side_raw.to_ascii_lowercase().as_str() {
+        "buy" => ("buy", 1u8),
+        "sell" => ("sell", 2u8),
+        _ => return (true, "'side' must be 'buy' or 'sell'".to_string()),
+    };
+
+    let Some(price_v) = args.get("price") else {
+        return (true, "missing required integer 'price'".to_string());
+    };
+    let price = match parse_strict_positive_u64(price_v, "price") {
+        Ok(v) => v,
+        Err(e) => return (true, e),
+    };
+
+    let Some(size_v) = args.get("size") else {
+        return (true, "missing required integer 'size'".to_string());
+    };
+    let size = match parse_strict_positive_u64(size_v, "size") {
+        Ok(v) => v,
+        Err(e) => return (true, e),
+    };
+
+    let tif_raw = args.get("tif").and_then(Json::as_str).unwrap_or("Gtc");
+    let (tif_norm, tif_byte) = match tif_raw.to_ascii_lowercase().as_str() {
+        "gtc" => ("Gtc", 1u8),
+        "ioc" => ("Ioc", 2u8),
+        "alo" => ("Alo", 3u8),
+        _ => return (true, "'tif' must be 'Gtc', 'Ioc', or 'Alo'".to_string()),
+    };
+
+    let reduce_only = args
+        .get("reduce_only")
+        .and_then(Json::as_bool)
+        .unwrap_or(false);
+
+    let Some(nonce_v) = args.get("nonce") else {
+        return (true, "missing required integer 'nonce'".to_string());
+    };
+    let nonce = match parse_strict_positive_u64(nonce_v, "nonce") {
+        Ok(v) => v,
+        Err(e) => return (true, e),
+    };
+
+    let digest = perps_session_order_digest(
+        network_tag,
+        market_symbol,
+        &account_bytes,
+        side_byte,
+        price,
+        size,
+        tif_byte,
+        reduce_only,
+        nonce,
+    );
+
+    let out = obj(vec![
+        ("ok", Json::Bool(true)),
+        ("dry_run", Json::Bool(true)),
+        ("protocol_fee_bps", Json::Number(0.0)),
+        ("zero_tollman", Json::Bool(true)),
+        ("digest_tag", Json::Str(PERPS_SESSION_ORDER_TAG.to_string())),
+        ("network_tag", Json::Str(network_tag.to_string())),
+        ("is_mainnet", Json::Bool(targets_mainnet)),
+        ("market_symbol", Json::Str(market_symbol.to_string())),
+        ("account_hex", Json::Str(hex::encode(&account_bytes))),
+        ("side", Json::Str(side_norm.to_string())),
+        ("price", Json::Number(price as f64)),
+        ("size", Json::Number(size as f64)),
+        ("tif", Json::Str(tif_norm.to_string())),
+        ("reduce_only", Json::Bool(reduce_only)),
+        ("nonce", Json::Number(nonce as f64)),
+        ("signing_digest_hex", Json::Str(hex::encode(&digest))),
     ]);
     (false, out.to_json_string())
 }

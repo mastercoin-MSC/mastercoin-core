@@ -72,6 +72,11 @@ pub enum SwapPhase {
     BtcFunded,
     XmrFunded,
     BtcClaimed,
+    /// Bitcoin CSV refund is broadcast (mempool or shallow confirmations) but
+    /// has not yet reached the confirmation floor. Non-terminal: recovery
+    /// secrets stay on disk so an eviction or claim/refund race can still
+    /// recover funds.
+    BtcRefundBroadcast,
     XmrSwept,
     BtcRefunded,
     /// Taker swept its Monero refund after the maker's dual-key BTC refund
@@ -87,6 +92,7 @@ impl SwapPhase {
             SwapPhase::BtcFunded => "btc_funded",
             SwapPhase::XmrFunded => "xmr_funded",
             SwapPhase::BtcClaimed => "btc_claimed",
+            SwapPhase::BtcRefundBroadcast => "btc_refund_broadcast",
             SwapPhase::XmrSwept => "xmr_swept",
             SwapPhase::BtcRefunded => "btc_refunded",
             SwapPhase::XmrRefunded => "xmr_refunded",
@@ -100,6 +106,7 @@ impl SwapPhase {
             "btc_funded" => Ok(SwapPhase::BtcFunded),
             "xmr_funded" => Ok(SwapPhase::XmrFunded),
             "btc_claimed" => Ok(SwapPhase::BtcClaimed),
+            "btc_refund_broadcast" => Ok(SwapPhase::BtcRefundBroadcast),
             "xmr_swept" => Ok(SwapPhase::XmrSwept),
             "btc_refunded" => Ok(SwapPhase::BtcRefunded),
             "xmr_refunded" => Ok(SwapPhase::XmrRefunded),
@@ -135,8 +142,56 @@ pub struct SwapJournalSecrets {
     pub xmr_spend_share_le: Option<[u8; 32]>,
 }
 
+/// Unforgeable proof that a Bitcoin spend reached the confirmation floor.
+/// Constructed only by observing confirmations on-chain (see
+/// [`crate::live::observe_confirmed_spend`]). Disk scrub of recovery secrets
+/// requires this proof, or the explicit abort path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfirmedSpendProof {
+    txid: String,
+    confirmations: u64,
+    floor: u64,
+}
+
+impl ConfirmedSpendProof {
+    pub(crate) fn from_observed(
+        txid: String,
+        confirmations: u64,
+        floor: u64,
+    ) -> Result<Self, SwapError> {
+        if floor < 1 {
+            return Err(SwapError::InvalidState(
+                "confirmation floor must be >= 1".to_string(),
+            ));
+        }
+        if confirmations < floor {
+            return Err(SwapError::InsufficientConfirmations {
+                have: confirmations,
+                need: floor,
+            });
+        }
+        Ok(Self {
+            txid,
+            confirmations,
+            floor,
+        })
+    }
+
+    pub fn txid(&self) -> &str {
+        &self.txid
+    }
+
+    pub fn confirmations(&self) -> u64 {
+        self.confirmations
+    }
+
+    pub fn floor(&self) -> u64 {
+        self.floor
+    }
+}
+
 impl SwapJournalSecrets {
-    pub fn zeroize_all(&mut self) {
+    fn zeroize_all(&mut self) {
         zeroize_opt_32(&mut self.adaptor_secret_be);
         zeroize_opt_32(&mut self.btc_internal_sk_be);
         zeroize_opt_32(&mut self.btc_refund_sk_be);
@@ -254,6 +309,36 @@ pub struct SwapJournalRecord {
 }
 
 impl SwapJournalRecord {
+    /// Scrub recovery secrets only after a Bitcoin spend is proven confirmed
+    /// at the confirmation floor. This is the sole disk-scrub path for
+    /// completed claims, refunds, and XMR settlement.
+    pub fn scrub_after_confirmed_spend(
+        &mut self,
+        proof: &ConfirmedSpendProof,
+    ) -> Result<(), SwapError> {
+        if proof.confirmations < proof.floor || proof.floor < 1 {
+            return Err(SwapError::InsufficientConfirmations {
+                have: proof.confirmations,
+                need: proof.floor.max(1),
+            });
+        }
+        self.secrets.zeroize_all();
+        Ok(())
+    }
+
+    /// Explicit abort path: the swap is cancelled and recovery secrets are
+    /// destroyed. Distinct from confirmation-gated settlement.
+    pub fn scrub_on_abort(&mut self) {
+        self.phase = SwapPhase::Aborted;
+        self.secrets.zeroize_all();
+    }
+
+    /// Shielded-pool refunds settle off Bitcoin L1 CSV. Secrets are scrubbed
+    /// only after the pool reports the refund complete.
+    pub(crate) fn scrub_after_shielded_pool_settlement(&mut self) {
+        self.secrets.zeroize_all();
+    }
+
     /// Serialize to canonical JSON string (zero external dependencies).
     pub fn to_json(&self) -> String {
         let mut s = String::with_capacity(2048);
@@ -830,10 +915,22 @@ impl SwapJournal {
         Ok(out)
     }
 
-    /// Scrub all secret key material from a persisted swap record and rewrite it atomically.
-    pub fn scrub_secrets(&self, swap_id: &[u8; 32]) -> Result<(), SwapError> {
+    /// Scrub persisted recovery secrets after a confirmed Bitcoin spend at the floor.
+    pub fn scrub_secrets_after_confirmed_spend(
+        &self,
+        swap_id: &[u8; 32],
+        proof: &ConfirmedSpendProof,
+    ) -> Result<(), SwapError> {
         let mut rec = self.load(swap_id)?;
-        rec.secrets.zeroize_all();
+        rec.scrub_after_confirmed_spend(proof)?;
+        self.save(&rec)?;
+        Ok(())
+    }
+
+    /// Explicit abort scrub: cancel the swap and destroy recovery secrets.
+    pub fn scrub_secrets_on_abort(&self, swap_id: &[u8; 32]) -> Result<(), SwapError> {
+        let mut rec = self.load(swap_id)?;
+        rec.scrub_on_abort();
         self.save(&rec)?;
         Ok(())
     }
@@ -1147,11 +1244,24 @@ mod tests {
         assert!(!dbg.contains("99"));
         assert!(dbg.contains("[redacted]"));
 
-        // Scrubbing secrets removes all sensitive material from disk
-        journal.scrub_secrets(&rec.swap_id).expect("scrub");
+        // Abort scrubbing removes all sensitive material from disk
+        journal.scrub_secrets_on_abort(&rec.swap_id).expect("scrub");
         let scrubbed = journal.load(&rec.swap_id).expect("load scrubbed");
         assert!(scrubbed.secrets.is_empty());
-        assert_eq!(journal.list().unwrap().len(), 1);
+        assert_eq!(scrubbed.phase, SwapPhase::Aborted);
+
+        // Confirmation-gated scrub refuses a proof below the floor.
+        let below = ConfirmedSpendProof::from_observed("aa".repeat(32), 5, 6);
+        assert!(below.is_err());
+        let proof = ConfirmedSpendProof::from_observed("aa".repeat(32), 6, 6).expect("floor proof");
+        let mut gated = sample_record();
+        gated.swap_id = sha256(b"stage-e-journal-confirm-scrub");
+        journal.save(&gated).expect("save gated");
+        journal
+            .scrub_secrets_after_confirmed_spend(&gated.swap_id, &proof)
+            .expect("confirmed scrub");
+        assert!(journal.load(&gated.swap_id).unwrap().secrets.is_empty());
+        assert_eq!(journal.list().unwrap().len(), 2);
 
         let _ = fs::remove_dir_all(&dir);
     }

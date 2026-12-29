@@ -156,21 +156,38 @@ impl SecretPool {
         let mut index = 0u32;
         while accepted.len() < pool_size {
             if tried >= max_candidates {
+                let placed = accepted.len();
+                for s in &mut accepted {
+                    for b in s {
+                        // SAFETY: `b` is a valid, aligned mutable reference to `u8`.
+                        unsafe { std::ptr::write_volatile(b, 0) };
+                    }
+                }
+                std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
                 return Err(PqsbError::InvalidParams(format!(
-                    "bucketed keygen placed only {} of {pool_size} scalars in {max_candidates} candidates at this L",
-                    accepted.len()
+                    "bucketed keygen placed only {placed} of {pool_size} scalars in {max_candidates} candidates at this L",
                 )));
             }
-            let cand = derive_scalar(seed, index, 0);
+            let mut cand = derive_scalar(seed, index, 0);
             index += 1;
             tried += 1;
             if acceptable_scalar(&cand).is_none() || accepted.contains(&cand) {
+                for b in &mut cand {
+                    // SAFETY: `b` is a valid, aligned mutable reference to `u8`.
+                    unsafe { std::ptr::write_volatile(b, 0) };
+                }
+                std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
                 continue;
             }
-            let mut trial = accepted.clone();
-            trial.push(cand);
-            if intervals_disjoint(&trial, l) {
-                accepted = trial;
+            accepted.push(cand);
+            if !intervals_disjoint(&accepted, l) {
+                if let Some(mut rejected) = accepted.pop() {
+                    for b in &mut rejected {
+                        // SAFETY: `b` is a valid, aligned mutable reference to `u8`.
+                        unsafe { std::ptr::write_volatile(b, 0) };
+                    }
+                    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+                }
             }
         }
         Self::from_scalars(accepted)

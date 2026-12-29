@@ -223,19 +223,20 @@ fn parse_cli_args(args: &mut [String], allowed: &[&str], switches: &[&str]) -> P
                 &format!("duplicate flag '{key}'"),
             );
         }
-        let Some(val) = args.get(i + 1).cloned() else {
+        let Some(val_ref) = args.get(i + 1) else {
             die_scrubbing_seed(
                 args,
                 seed_hex_value_index,
                 &format!("dangling CLI argument '{key}' (expected --flag <value> pairs)"),
             );
         };
-        if val.starts_with("--") {
+        if val_ref.starts_with("--") {
+            let bad = val_ref.clone();
             die_scrubbing_seed(
                 args,
                 seed_hex_value_index,
                 &format!(
-                    "flag '{key}' must be followed by a value, not flag/switch '{val}'"
+                    "flag '{key}' must be followed by a value, not flag/switch '{bad}'"
                 ),
             );
         }
@@ -243,7 +244,7 @@ fn parse_cli_args(args: &mut [String], allowed: &[&str], switches: &[&str]) -> P
             seed_hex_value_index = Some(i + 1);
             flags.insert(key, String::new());
         } else {
-            flags.insert(key, val);
+            flags.insert(key, val_ref.clone());
         }
         i += 2;
     }
@@ -353,12 +354,18 @@ const MAX_PREV_TX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 fn try_extract_prev_tx_raw(
     flags: &BTreeMap<String, String>,
-) -> Result<Option<(Vec<u8>, Option<PathBuf>)>, String> {
+) -> Result<(Vec<u8>, Option<PathBuf>), String> {
     let hex_opt = opt_flag(flags, "--prev-tx-hex");
     let file_opt = opt_flag(flags, "--prev-tx-file");
     match (hex_opt, file_opt) {
         (Some(_), Some(_)) => Err("pass only one of --prev-tx-hex or --prev-tx-file".into()),
-        (None, None) => Ok(None),
+        (None, None) => Err(
+            "missing required --prev-tx-hex or --prev-tx-file: pass exactly one of \
+             --prev-tx-hex or --prev-tx-file (the raw funding transaction must be verified \
+             against --prev-txid/--prev-vout/--prev-sats and the derived lock scriptPubKey \
+             before the one-time lock is burned)"
+                .into(),
+        ),
         (Some(h), None) => {
             let trimmed = h.trim();
             if trimmed.is_empty() {
@@ -366,7 +373,7 @@ fn try_extract_prev_tx_raw(
             }
             let raw = hex::decode(trimmed)
                 .map_err(|e| format!("invalid --prev-tx-hex: {e}"))?;
-            Ok(Some((raw, None)))
+            Ok((raw, None))
         }
         (None, Some(path)) => {
             let file = File::open(path)
@@ -388,7 +395,7 @@ fn try_extract_prev_tx_raw(
             }
             let raw = hex::decode(trimmed)
                 .map_err(|e| format!("invalid hex in --prev-tx-file '{path}': {e}"))?;
-            Ok(Some((raw, Some(PathBuf::from(path)))))
+            Ok((raw, Some(PathBuf::from(path))))
         }
     }
 }
@@ -788,12 +795,9 @@ fn try_cmd_spend_class_c(args: &mut [String]) -> Result<(), String> {
     let prevout = OutPoint::from_display_hex(prev_txid, prev_vout)
         .map_err(|e| format!("invalid --prev-txid: {e}"))?;
 
-    let prev_tx_opt = try_extract_prev_tx_raw(flags)?;
-    let prev_tx_file_path = prev_tx_opt.as_ref().and_then(|(_, p)| p.clone());
-    if let Some((ref raw_prev_tx, _)) = prev_tx_opt {
-        validate_prevout_against_raw_tx(raw_prev_tx, &prevout, prev_sats, None)
-            .map_err(|e| format!("{e}"))?;
-    }
+    let (raw_prev_tx, prev_tx_file_path) = try_extract_prev_tx_raw(flags)?;
+    validate_prevout_against_raw_tx(&raw_prev_tx, &prevout, prev_sats, None)
+        .map_err(|e| format!("{e}"))?;
 
     let recipient_addr = try_req_flag(flags, "--recipient")?;
     let recipient_spk = try_validate_classical_addr_for_network(recipient_addr, net)?;
@@ -881,15 +885,13 @@ fn try_cmd_spend_class_c(args: &mut [String]) -> Result<(), String> {
     let preburn_pub_lock = keys
         .public_lock(schedule)
         .map_err(|e| format!("public lock failed: {e}"))?;
-    if let Some((ref raw_prev_tx, _)) = prev_tx_opt {
-        validate_prevout_against_raw_tx(
-            raw_prev_tx,
-            &prevout,
-            prev_sats,
-            Some(preburn_pub_lock.wrapper.script_pubkey.as_slice()),
-        )
-        .map_err(|e| format!("{e}"))?;
-    }
+    validate_prevout_against_raw_tx(
+        &raw_prev_tx,
+        &prevout,
+        prev_sats,
+        Some(preburn_pub_lock.wrapper.script_pubkey.as_slice()),
+    )
+    .map_err(|e| format!("{e}"))?;
     if net == Network::Mainnet {
         validate_mainnet_spend(
             &MainnetSpendRequest {
@@ -1022,10 +1024,7 @@ fn try_cmd_spend_class_c(args: &mut [String]) -> Result<(), String> {
         schedule.nominal_in_flight_bits()
     );
     println!("  \"p2sh_sender_address\": \"{}\",", pub_lock.p2sh_address);
-    println!(
-        "  \"prevout_verified_against_raw_tx\": {},",
-        prev_tx_opt.is_some()
-    );
+    println!("  \"prevout_verified_against_raw_tx\": true,");
     println!("  \"threads\": {threads},");
     println!("  \"txid\": \"{}\",", tx.txid_hex());
     println!("  \"wtxid\": \"{wtxid_hex}\",");
@@ -1281,12 +1280,9 @@ fn try_cmd_spend_btc(args: &mut [String]) -> Result<(), String> {
     let prevout = OutPoint::from_display_hex(prev_txid, prev_vout)
         .map_err(|e| format!("invalid --prev-txid: {e}"))?;
 
-    let prev_tx_opt = try_extract_prev_tx_raw(flags)?;
-    let prev_tx_file_path = prev_tx_opt.as_ref().and_then(|(_, p)| p.clone());
-    if let Some((ref raw_prev_tx, _)) = prev_tx_opt {
-        validate_prevout_against_raw_tx(raw_prev_tx, &prevout, prev_sats, None)
-            .map_err(|e| format!("{e}"))?;
-    }
+    let (raw_prev_tx, prev_tx_file_path) = try_extract_prev_tx_raw(flags)?;
+    validate_prevout_against_raw_tx(&raw_prev_tx, &prevout, prev_sats, None)
+        .map_err(|e| format!("{e}"))?;
 
     let recipient_addr = try_req_flag(flags, "--recipient")?;
     let recipient_spk = try_validate_btc_addr_for_network(recipient_addr, net)?;
@@ -1400,15 +1396,13 @@ fn try_cmd_spend_btc(args: &mut [String]) -> Result<(), String> {
     let preburn_pub_lock = keys
         .public_lock(schedule)
         .map_err(|e| format!("public lock failed: {e}"))?;
-    if let Some((ref raw_prev_tx, _)) = prev_tx_opt {
-        validate_prevout_against_raw_tx(
-            raw_prev_tx,
-            &prevout,
-            prev_sats,
-            Some(preburn_pub_lock.wrapper.script_pubkey.as_slice()),
-        )
-        .map_err(|e| format!("{e}"))?;
-    }
+    validate_prevout_against_raw_tx(
+        &raw_prev_tx,
+        &prevout,
+        prev_sats,
+        Some(preburn_pub_lock.wrapper.script_pubkey.as_slice()),
+    )
+    .map_err(|e| format!("{e}"))?;
     if net == Network::Mainnet {
         validate_mainnet_btc_spend(
             &MainnetSpendRequest {
@@ -1542,10 +1536,7 @@ fn try_cmd_spend_btc(args: &mut [String]) -> Result<(), String> {
         schedule.nominal_in_flight_bits()
     );
     println!("  \"p2sh_sender_address\": \"{}\",", pub_lock.p2sh_address);
-    println!(
-        "  \"prevout_verified_against_raw_tx\": {},",
-        prev_tx_opt.is_some()
-    );
+    println!("  \"prevout_verified_against_raw_tx\": true,");
     println!("  \"threads\": {threads},");
     println!("  \"txid\": \"{}\",", tx.txid_hex());
     println!("  \"wtxid\": \"{wtxid_hex}\",");
@@ -1653,6 +1644,34 @@ mod tests {
         let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
         assert_eq!(entries.len(), 1, "expected zero leftover .tmp files");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prev_tx_extraction_fails_closed_without_exactly_one_source() {
+        // Missing both sources must fail closed: reverting this to an
+        // optional guard would let a spend burn the one-time lock
+        // against an unverified --prev-sats.
+        let flags: BTreeMap<String, String> = BTreeMap::new();
+        let err = try_extract_prev_tx_raw(&flags).unwrap_err();
+        assert!(
+            err.contains("missing required --prev-tx-hex or --prev-tx-file"),
+            "{err}"
+        );
+
+        let mut flags: BTreeMap<String, String> = BTreeMap::new();
+        flags.insert("--prev-tx-hex".into(), "00".into());
+        flags.insert("--prev-tx-file".into(), "funding.hex".into());
+        let err = try_extract_prev_tx_raw(&flags).unwrap_err();
+        assert!(
+            err.contains("pass only one of --prev-tx-hex or --prev-tx-file"),
+            "{err}"
+        );
+
+        let mut flags: BTreeMap<String, String> = BTreeMap::new();
+        flags.insert("--prev-tx-hex".into(), "deadbeef".into());
+        let (raw, path) = try_extract_prev_tx_raw(&flags).unwrap();
+        assert_eq!(raw, vec![0xde, 0xad, 0xbe, 0xef]);
+        assert!(path.is_none());
     }
 
     #[test]

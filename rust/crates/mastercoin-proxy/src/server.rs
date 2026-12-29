@@ -188,15 +188,23 @@ fn parse_http_head(head_bytes: &[u8]) -> Result<ParsedHttpHead, HttpReadErr> {
     if req_line.contains('\r') || req_line.contains('\n') {
         return Err(HttpReadErr::BadRequest("bare CR/LF in request line"));
     }
-    let mut parts = req_line.split_whitespace();
+    let mut parts = req_line.split(' ');
     let method = parts
         .next()
+        .filter(|s| !s.is_empty())
         .ok_or(HttpReadErr::BadRequest("missing method"))?
         .to_string();
     let path = parts
         .next()
+        .filter(|s| !s.is_empty())
         .ok_or(HttpReadErr::BadRequest("missing path"))?
         .to_string();
+    let http_ver = parts
+        .next()
+        .ok_or(HttpReadErr::BadRequest("missing HTTP version"))?;
+    if (http_ver != "HTTP/1.1" && http_ver != "HTTP/1.0") || parts.next().is_some() {
+        return Err(HttpReadErr::BadRequest("invalid HTTP request line"));
+    }
 
     let mut content_len: Option<usize> = None;
     let mut api_key: Option<String> = None;
@@ -206,8 +214,21 @@ fn parse_http_head(head_bytes: &[u8]) -> Result<ParsedHttpHead, HttpReadErr> {
         if line.contains('\r') || line.contains('\n') {
             return Err(HttpReadErr::BadRequest("bare CR/LF in HTTP header"));
         }
-        if let Some((k, v)) = line.split_once(':') {
-            let k = k.trim();
+        if let Some((k_raw, v)) = line.split_once(':') {
+            // RFC 9112 §5.1: no whitespace allowed between header field-name and colon.
+            if k_raw.is_empty()
+                || !k_raw.bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(
+                            b,
+                            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-'
+                                | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+                        )
+                })
+            {
+                return Err(HttpReadErr::BadRequest("invalid HTTP header name"));
+            }
+            let k = k_raw;
             let v = v.trim();
             if k.eq_ignore_ascii_case("transfer-encoding") {
                 return Err(HttpReadErr::BadRequest(
@@ -216,6 +237,9 @@ fn parse_http_head(head_bytes: &[u8]) -> Result<ParsedHttpHead, HttpReadErr> {
             } else if k.eq_ignore_ascii_case("content-length") {
                 if content_len.is_some() {
                     return Err(HttpReadErr::BadRequest("duplicate content-length header"));
+                }
+                if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(HttpReadErr::BadRequest("invalid content-length"));
                 }
                 let parsed = v
                     .parse::<usize>()

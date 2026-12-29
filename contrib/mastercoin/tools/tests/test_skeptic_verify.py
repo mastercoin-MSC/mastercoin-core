@@ -255,7 +255,7 @@ class TestVerifiedTodayGating(unittest.TestCase):
     def test_zero_dep_claim_states_actual_crate_count(self) -> None:
         claim = next(c for c in sv.HONEST_STATUS["verified_today"] if "Zero external" in c)
         self.assertIn(f"all {len(sv.CORE_ZERO_DEP_CRATES)} core", claim)
-        self.assertEqual(len(sv.CORE_ZERO_DEP_CRATES), 14)
+        self.assertEqual(len(sv.CORE_ZERO_DEP_CRATES), 17)
 
 
 if __name__ == "__main__":

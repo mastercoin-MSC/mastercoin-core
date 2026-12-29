@@ -12,12 +12,14 @@ pub mod error;
 pub mod hash;
 pub mod hex;
 pub mod payload;
+pub mod payment_uri;
 pub mod peg;
 pub mod pq_hash;
 pub mod qsb;
 pub mod script;
 pub mod single_use;
 pub mod tx;
+pub mod unified_addr;
 pub mod uri;
 pub mod vote;
 pub mod vsize;
@@ -44,6 +46,7 @@ pub use dust::{
     DEFAULT_MIN_RELAY_TX_FEE_SAT_PER_KVB,
 };
 pub use error::WireError;
+pub use hash::sha3_256;
 pub use payload::OmniPayload;
 pub use peg::{BondWithdrawAction, PegConfig, PegMode, MAX_PEG_ORACLES, MIN_COVERAGE_BUFFER_BPS};
 pub use pq_hash::{
@@ -65,6 +68,15 @@ pub use single_use::{
     MAX_WOTS_LEAF_PINS,
 };
 pub use tx::{OutPoint, Transaction, TxIn, TxOut, DEFAULT_SEQUENCE, MAX_MONEY_SATS, MAX_SERIALIZED_SIZE};
+pub use payment_uri::{
+    encode_mastercoin_uri, parse_mastercoin_uri, parse_mastercoin_uri_for, Msc1UriError, PaymentUri,
+    MAX_MSC1_PAYMENT_URI_LEN, MAX_RFQ_HEX_LEN, MIN_RFQ_HEX_LEN,
+};
+pub use unified_addr::{
+    decode_unified_address, decode_unified_address_for, encode_unified_address,
+    validate_pool_prototype_address, PoolPrototypeAddress, PoolPrototypeKind, PoolPrototypeNetwork,
+    UnifiedAddress, UnifiedAddressError, UnifiedNetwork, UnifiedReceiver,
+};
 pub use vote::{
     network_tag, offchain_ballot_digest, proposal_id_from_hex, proposal_id_to_hex, McvtMessage,
     ProposalCreate, ProposalVote, FLAG_ALLOW_OFFCHAIN_BALLOTS, FLAG_INCLUDE_RESERVES,

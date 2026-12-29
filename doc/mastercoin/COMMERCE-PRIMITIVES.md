@@ -289,28 +289,85 @@ a captured directory can be routed around. These bounds
 reduce the risk; they do not eliminate it, and wallet UI must not claim
 otherwise (the §1.5 honesty rule applies here too).
 
+### 1.7.1 Escrow-optional commerce, reputation graduation, and escrow-as-insurance (27 Dec 2026)
+
+**Commerce on Mastercoin never requires an escrow.** Escrow is a
+strictly opt-in primitive for cold-start risk reduction or buyer-side
+underwriting, not a mandatory tollgate on trade. Vendors and buyers
+graduate cleanly across three settlement tiers without changing L1
+consensus:
+
+1. **Cold start (bootstrapping portable standing):** a new vendor with
+   no prior history can earn verifiable, portable good-trader feedback
+   through any of three paths — (a) starting with 2-of-3 escrowed
+   trades (`TradeReceipt`), (b) fulfilling free or micro-value samples
+   to established buyers (`DirectTradeReceipt` with
+   `TradeSettlementMode::FreeSample`, zero token transfer, bound to an
+   off-chain 32-byte `sample_reference` commitment), or (c) receiving
+   explicit Web-of-Trust vouches (`WotAttestation`) from already
+   trusted peers.
+2. **Direct commerce (graduated trust, zero escrow fee):** once a
+   vendor has earned enough portable verifiable reputation for buyers
+   to transact directly, buyer and seller settle with a single ordinary
+   payment (1 L1 transaction, 0% escrow fee, no third-party key) and
+   still countersign a portable `DirectTradeReceipt`
+   (`TradeSettlementMode::DirectPayment`, domain-separated via
+   `mastercoin-direct-receipt-v1\0`) so every clean direct trade
+   continues compounding portable standing across competing
+   marketplaces.
+3. **Escrow as optional buyer-protection insurance:** escrow agents do
+   not disappear when vendors earn reputation — they compete on value
+   as optional underwriting, dispute arbitration, and buyer-protection
+   insurance (`TradeSettlementMode::OptionalInsuredEscrow`, carrying an
+   explicit `insurance_cap_willets` coverage ceiling alongside the
+   §1.5 reputational bond). High-value orders, unfamiliar
+   counterparties, or institutional buyers opt into insured escrow
+   when coverage is worth the fee; routine repeat orders with
+   reputable vendors skip escrow completely.
+
+**Anti-Sybil rule for direct & free-sample receipts (load-bearing):**
+Because a `DirectPayment` or `FreeSample` receipt requires no third
+party (and a free sample has zero on-chain token transfer), a Sybil
+vendor could cheaply generate arbitrary self-countersigned receipts
+with fresh sockpuppet keys. Directories and wallets **must never rank
+vendors by raw direct or free-sample receipt count**. Every
+`DirectTradeReceipt` must be weighted by the *buyer's* independent
+Web-of-Trust standing — max-flow / seed distance from trusted roots,
+key age, opt-in MSC-owner badge standing, or prior independent trade
+history (`DirectTradeReceipt::effective_buyer_weight`) — so a
+zero-standing sockpuppet buyer contributes `0` reputation credit even
+when its signature is cryptographically valid.
+
 ### 1.8 Composition with listings: the decentralized marketplace
 
 The old spec's types 60–63 were List / Initiate Purchase / Respond /
-Release-and-Feedback (WHITEPAPER-AUDIT §9). Composed with escrow:
+Release-and-Feedback (WHITEPAPER-AUDIT §9). Composed with §1.2–§1.7.1:
 
 1. **Listing:** seller publishes a listing (in the convention variant:
    an off-chain or AnyData-carried advertisement naming property,
-   amount, price, and the seller's proposed agent or agent panel).
-2. **Purchase:** buyer accepts; the parties instantiate §1.2 — the
-   listing's terms become the escrow's terms. Funding the escrow
-   address *is* the purchase commitment; no separate purchase
-   transaction is strictly needed in the convention variant.
-3. **Settlement / dispute:** §1.2 / §1.3.
-4. **Feedback:** after release, either party may publish feedback bound
-   to the trade (in the convention variant, again a data publication,
-   with the same unverifiability caveats as §1.7).
+   amount, price, accepted settlement modes — direct payment, free
+   sample, and/or optional insured escrow — and any proposed agent or
+   agent panel).
+2. **Purchase:** buyer accepts and chooses whether to settle directly
+   (paying the seller in a single ordinary send when the vendor's
+   portable reputation is sufficient, per §1.7.1) or instantiate
+   optional escrow/insurance (§1.2, where funding the escrow address
+   *is* the purchase commitment and no separate purchase transaction is
+   strictly needed in the convention variant).
+3. **Settlement / dispute:** direct 2-party settlement (1 tx, 0%
+   escrow fee) or §1.2 / §1.3 when optional escrow/insurance was chosen.
+4. **Feedback:** after release or delivery, both parties may countersign
+   a portable receipt (`DirectTradeReceipt` for direct payments, free
+   samples, or optional insured escrows; `TradeReceipt` for legacy
+   2-of-3 escrow) and publish off-chain feedback bound to the trade
+   (with the same anti-Sybil buyer-weighting and unverifiability
+   caveats as §1.7–§1.7.1).
 
 The marketplace is thus, in the convention variant, listings +
-escrowed settlement with no new consensus at all; in the protocol
-variant, types 60–63 (or a smaller set) would make listings and the
-purchase handshake first-class, indexable protocol state instead of
-payload conventions.
+escrow-optional settlement (direct or insured) with no new consensus at
+all; in the protocol variant, types 60–63 (or a smaller set) would make
+listings and the purchase handshake first-class, indexable protocol
+state instead of payload conventions.
 
 ### 1.9 THE FORK — presented, not decided — **OPEN (Antony)**
 

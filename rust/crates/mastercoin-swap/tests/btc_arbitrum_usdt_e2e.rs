@@ -67,9 +67,35 @@ impl MockHttpServer {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                        let mut buf = vec![0u8; 65536];
-                        let n = stream.read(&mut buf).unwrap_or(0);
-                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        let mut data = Vec::with_capacity(1024);
+                        let mut buf = [0u8; 8192];
+                        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                        while std::time::Instant::now() < deadline {
+                            match stream.read(&mut buf) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    data.extend_from_slice(&buf[..n]);
+                                    if let Some(hdr_end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                                        let hdrs = String::from_utf8_lossy(&data[..hdr_end]);
+                                        let content_len = hdrs
+                                            .lines()
+                                            .find_map(|l| {
+                                                let (k, v) = l.split_once(':')?;
+                                                k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok())?
+                                            })
+                                            .unwrap_or(0);
+                                        if data.len() >= hdr_end + 4 + content_len {
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::Interrupted => {
+                                    thread::sleep(Duration::from_millis(1));
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let req = String::from_utf8_lossy(&data).to_string();
                         let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
                         let resp_body = handler(body);
                         let resp = format!(
@@ -78,6 +104,8 @@ impl MockHttpServer {
                             resp_body
                         );
                         let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(2));
@@ -149,6 +177,10 @@ struct MockArbitrumState {
     escrow_code: Vec<u8>,
     /// Optional canned receipt JSON for `eth_getTransactionReceipt`.
     canned_receipt_json: Option<String>,
+    /// Simulated ERC-20 balance held by the escrow contract (incremented on `lock()`).
+    escrow_token_balance: u128,
+    /// Simulated ERC-20 `decimals()` return value (default 6 for USDT/USDC).
+    token_decimals: u8,
 }
 
 /// Minimal EIP-1559 (type 0x02) RLP decoder extracting the 2nd list element (`nonce`).
@@ -222,12 +254,15 @@ fn spawn_mock_arbitrum_and_btc(
         next_nonce: 7,
         usdt_allowance: initial_usdt_allowance,
         escrow_code: b"\x60\x80\x60\x40\x52MastercoinXmrEvmSwap:v1:runtime".to_vec(),
+        token_decimals: 6,
         ..Default::default()
     }));
     let btc_state = Arc::new(Mutex::new(MockBtcState::default()));
 
     let sel_allowance = hex::encode(&abi_selector("allowance(address,address)"));
     let sel_approve = hex::encode(&abi_selector("approve(address,uint256)"));
+    let sel_balance_of = hex::encode(&abi_selector("balanceOf(address)"));
+    let sel_decimals = hex::encode(&abi_selector("decimals()"));
     let sel_next_nonce = hex::encode(&abi_selector("nextNonce()"));
     let sel_swaps = hex::encode(&abi_selector("swaps(bytes32)"));
     let sel_lock = hex::encode(&abi_selector(
@@ -282,6 +317,16 @@ fn spawn_mock_arbitrum_and_btc(
                 w[16..32].copy_from_slice(&st.usdt_allowance.to_be_bytes());
                 return format!(r#"{{"jsonrpc":"2.0","id":1,"result":"0x{}"}}"#, hex::encode(&w));
             }
+            if body.contains(&sel_balance_of) {
+                let mut w = [0u8; 32];
+                w[16..32].copy_from_slice(&st.escrow_token_balance.to_be_bytes());
+                return format!(r#"{{"jsonrpc":"2.0","id":1,"result":"0x{}"}}"#, hex::encode(&w));
+            }
+            if body.contains(&sel_decimals) {
+                let mut w = [0u8; 32];
+                w[31] = st.token_decimals;
+                return format!(r#"{{"jsonrpc":"2.0","id":1,"result":"0x{}"}}"#, hex::encode(&w));
+            }
             if body.contains(&sel_next_nonce) {
                 let mut w = [0u8; 32];
                 w[24..32].copy_from_slice(&st.next_nonce.to_be_bytes());
@@ -317,6 +362,18 @@ fn spawn_mock_arbitrum_and_btc(
                     st.usdt_allowance = amt;
                 }
             } else if raw_clean.contains(&sel_lock) {
+                if let Some(pos) = raw_clean.find(&sel_lock) {
+                    // lock(recipient, asset, amount, ...) -> amount is 3rd 32-byte word (offset 8 + 128..192)
+                    if pos + 8 + 192 <= raw_clean.len() {
+                        let amt_hex = &raw_clean[pos + 8 + 128..pos + 8 + 192];
+                        if let Ok(amt_bytes) = hex::decode(amt_hex) {
+                            if amt_bytes.len() == 32 {
+                                let amt = u128::from_be_bytes(amt_bytes[16..32].try_into().unwrap());
+                                st.escrow_token_balance = st.escrow_token_balance.saturating_add(amt);
+                            }
+                        }
+                    }
+                }
                 st.lock_tx_count += 1;
                 st.next_nonce += 1;
                 st.stage = 1; // Pending
@@ -901,9 +958,11 @@ fn test_btc_arbitrum_usdt_adversarial_guards_and_abort_refunds() {
         ..terms
     };
     let bundle = derive_btc_evm_lock_bundle(&abort_terms, t_pt, r_pt, now_unix).unwrap();
+    let expected_abort_code_hash = keccak256(&arb_state.lock().unwrap().escrow_code);
     let alice_arb = EvmAdapter::new(42161, format!("http://{}", arb_mock.addr), [0xEE; 20])
         .unwrap()
-        .with_signer_sk(alice_sk);
+        .with_signer_sk(alice_sk)
+        .with_expected_escrow_code_hash(expected_abort_code_hash);
     let btc_rpc = BitcoinRpcClient::new(btc_mock.addr.clone());
 
     let lock_rcpt = evm_depositor_lock_asset(&alice_arb, &bundle).unwrap();

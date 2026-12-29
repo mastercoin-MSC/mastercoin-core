@@ -2,7 +2,8 @@
 //! with encrypted on-disk seed persistence (`MCW1`) and optional SOCKS5/Tor pool routing.
 
 use std::env;
-use std::path::PathBuf;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
 use std::time::Duration;
@@ -13,6 +14,9 @@ use mastercoin_shielded::subaddress::{
 };
 use mastercoin_shielded::timing::WalletTimingPolicy;
 use mastercoin_shielded::wallet_daemon::{ShieldedWallet, ShieldedWalletServer};
+use mastercoin_shielded::wallet_catalog::{
+    load_catalog, migrate_mcw1, save_catalog, AddWalletRequest, BoundNetwork, WalletCatalog,
+};
 use mastercoin_shielded::wallet_store::{
     load_encrypted_wallet, save_encrypted_wallet, DEFAULT_KDF_ROUNDS,
 };
@@ -30,6 +34,8 @@ USAGE:\n\
   mastercoin-shielded-wallet subaddress (--seed-hex <64hex> | --wallet-file <path> --passphrase <str>)\n\
                              [--account <u32>] [--index <u32>] [--network <mainnet|signet|testnet|regtest>]\n\
   mastercoin-shielded-wallet subaddress-verify --address <msc1...|tmsc1...|rmsc1...> [--network <mainnet|signet|testnet|regtest>]\n\
+  mastercoin-shielded-wallet store --file <path> --passphrase-file <path> <add|list|rename|select|remove|export|migrate-mcw1> [...]\n\
+      Passphrase and wallet secrets are read from files or stdin, never argv.\n\
   mastercoin-shielded-wallet --help\n"
 }
 
@@ -273,6 +279,332 @@ fn cmd_subaddress_verify(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn read_secret_file(path: &str) -> Result<ZeroizingBuf, String> {
+    let mut data = Vec::new();
+    fs_read_capped(Path::new(path), 256 * 1024, &mut data)?;
+    while data.last() == Some(&b'\n') || data.last() == Some(&b'\r') {
+        data.pop();
+    }
+    Ok(ZeroizingBuf(data))
+}
+
+fn fs_read_capped(path: &Path, max: usize, out: &mut Vec<u8>) -> Result<(), String> {
+    let f = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    f.take(max as u64 + 1)
+        .read_to_end(out)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if out.len() > max {
+        return Err(format!("{} exceeds maximum size ({max} bytes)", path.display()));
+    }
+    Ok(())
+}
+
+fn read_stdin_secret() -> Result<ZeroizingBuf, String> {
+    let mut data = Vec::new();
+    io::stdin()
+        .take(256 * 1024 + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| format!("read stdin: {e}"))?;
+    if data.len() > 256 * 1024 {
+        return Err("stdin secret exceeds maximum size".to_string());
+    }
+    while data.last() == Some(&b'\n') || data.last() == Some(&b'\r') {
+        data.pop();
+    }
+    Ok(ZeroizingBuf(data))
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+const STORE_VALUE_FLAGS: &[&str] = &[
+    "--file",
+    "--passphrase-file",
+    "--label",
+    "--network",
+    "--secret-file",
+    "--bip39-passphrase-file",
+    "--chain",
+    "--restore-height",
+    "--id",
+    "--confirm-id",
+    "--out",
+    "--mcw",
+    "--mcw-passphrase-file",
+];
+
+const STORE_SECRET_FLAGS: &[&str] = &[
+    "--passphrase",
+    "--secret",
+    "--wif",
+    "--mnemonic",
+    "--bip39-passphrase",
+    "--mcw-passphrase",
+    "--seed-hex",
+    "--recovery-code",
+    "--recovery-phrase",
+];
+
+fn store_flag_name(arg: &str) -> &str {
+    arg.split_once('=').map(|(n, _)| n).unwrap_or(arg)
+}
+
+fn parse_store_args(args: &[String]) -> Result<(String, std::collections::BTreeMap<String, String>), String> {
+    let mut flags = std::collections::BTreeMap::new();
+    let mut cmd: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg.starts_with("--") {
+            let name = store_flag_name(arg);
+            if STORE_SECRET_FLAGS.contains(&name) || arg.contains('=') {
+                return Err(
+                    "store refuses secrets on argv and --flag=value forms; use --*-file or stdin"
+                        .to_string(),
+                );
+            }
+            if !STORE_VALUE_FLAGS.contains(&name) {
+                return Err(format!("unknown store flag '{name}'"));
+            }
+            if flags.contains_key(name) {
+                return Err(format!("duplicate store flag '{name}'"));
+            }
+            i += 1;
+            let val = args
+                .get(i)
+                .ok_or_else(|| format!("missing value for {name}"))?;
+            if val.starts_with("--") {
+                return Err(format!("missing value for {name}"));
+            }
+            flags.insert(name.to_string(), val.clone());
+        } else if matches!(
+            arg.as_str(),
+            "add" | "list" | "rename" | "select" | "remove" | "export" | "migrate-mcw1"
+        ) {
+            if cmd.is_some() {
+                return Err("store accepts exactly one subcommand".to_string());
+            }
+            cmd = Some(arg.clone());
+        } else {
+            return Err(format!("unexpected store argument '{arg}'"));
+        }
+        i += 1;
+    }
+    let cmd = cmd.ok_or_else(|| {
+        "store requires a subcommand: add|list|rename|select|remove|export|migrate-mcw1".to_string()
+    })?;
+    Ok((cmd, flags))
+}
+
+fn flag_get<'a>(flags: &'a std::collections::BTreeMap<String, String>, name: &str) -> Option<&'a str> {
+    flags.get(name).map(|s| s.as_str())
+}
+
+fn cmd_store(args: &[String]) -> Result<(), String> {
+    let (cmd, flags) = parse_store_args(args)?;
+    let file = flag_get(&flags, "--file").ok_or_else(|| "store requires --file <path>".to_string())?;
+    let pass_file = flag_get(&flags, "--passphrase-file")
+        .ok_or_else(|| "store requires --passphrase-file <path>".to_string())?;
+    let pass = read_secret_file(pass_file)?;
+    let passphrase = pass.as_str()?;
+    if passphrase.len() < 8 {
+        return Err("passphrase must be at least 8 characters".to_string());
+    }
+
+    let path = Path::new(file);
+    match cmd.as_str() {
+        "list" => {
+            let cat = load_catalog(path, passphrase)?;
+            print!("{{\"ok\":true,\"active\":");
+            match cat.active_id_hex() {
+                Some(id) => print!("\"{}\"", json_escape(&id)),
+                None => print!("null"),
+            }
+            print!(",\"wallets\":[");
+            for (i, w) in cat.list().iter().enumerate() {
+                if i > 0 {
+                    print!(",");
+                }
+                print!(
+                    "{{\"id\":\"{}\",\"label\":\"{}\",\"kind\":\"{}\",\"rail\":\"{}\",\"network\":\"{}\",\"address\":\"{}\",\"watch_only\":{}}}",
+                    json_escape(&w.id),
+                    json_escape(&w.label),
+                    w.kind.as_str(),
+                    w.rail.as_str(),
+                    w.network.as_str(),
+                    json_escape(&w.address),
+                    w.watch_only
+                );
+            }
+            println!("]}}");
+            Ok(())
+        }
+        "add" => {
+            let label = flag_get(&flags, "--label").ok_or_else(|| "add requires --label".to_string())?;
+            let network = BoundNetwork::parse(flag_get(&flags, "--network").unwrap_or("mainnet"))?;
+            let secret = if let Some(sf) = flag_get(&flags, "--secret-file") {
+                read_secret_file(sf)?
+            } else {
+                read_stdin_secret()?
+            };
+            let bip39_pass = flag_get(&flags, "--bip39-passphrase-file")
+                .map(read_secret_file)
+                .transpose()?;
+            let chain = flag_get(&flags, "--chain");
+            let restore = flag_get(&flags, "--restore-height")
+                .map(|s| {
+                    s.parse::<u64>()
+                        .map_err(|_| "invalid --restore-height".to_string())
+                })
+                .transpose()?;
+            let mut cat = if path.is_file() {
+                load_catalog(path, passphrase)?
+            } else {
+                WalletCatalog::new()?
+            };
+            let meta = cat.add(AddWalletRequest {
+                label,
+                network,
+                secret: secret.as_str()?,
+                bip39_passphrase: bip39_pass.as_ref().map(|b| b.as_str()).transpose()?,
+                explicit_chain: chain,
+                restore_height: restore,
+                monero_view_hex: None,
+            })?;
+            save_catalog(path, &cat, passphrase)?;
+            println!(
+                "{{\"ok\":true,\"id\":\"{}\",\"kind\":\"{}\",\"address\":\"{}\"}}",
+                json_escape(&meta.id),
+                meta.kind.as_str(),
+                json_escape(&meta.address)
+            );
+            Ok(())
+        }
+        "rename" => {
+            let id = flag_get(&flags, "--id").ok_or_else(|| "rename requires --id".to_string())?;
+            let label = flag_get(&flags, "--label").ok_or_else(|| "rename requires --label".to_string())?;
+            let mut cat = load_catalog(path, passphrase)?;
+            cat.rename(id, label)?;
+            save_catalog(path, &cat, passphrase)?;
+            println!("{{\"ok\":true}}");
+            Ok(())
+        }
+        "select" => {
+            let id = flag_get(&flags, "--id").ok_or_else(|| "select requires --id".to_string())?;
+            let mut cat = load_catalog(path, passphrase)?;
+            let meta = cat.select(id)?;
+            save_catalog(path, &cat, passphrase)?;
+            println!("{{\"ok\":true,\"id\":\"{}\"}}", json_escape(&meta.id));
+            Ok(())
+        }
+        "remove" => {
+            let id = flag_get(&flags, "--id").ok_or_else(|| "remove requires --id".to_string())?;
+            let confirm = flag_get(&flags, "--confirm-id")
+                .ok_or_else(|| "remove requires --confirm-id matching --id".to_string())?;
+            let mut cat = load_catalog(path, passphrase)?;
+            cat.remove(id, confirm)?;
+            save_catalog(path, &cat, passphrase)?;
+            println!("{{\"ok\":true}}");
+            Ok(())
+        }
+        "export" => {
+            let out = flag_get(&flags, "--out").ok_or_else(|| "export requires --out <path>".to_string())?;
+            let cat = load_catalog(path, passphrase)?;
+            save_catalog(Path::new(out), &cat, passphrase)?;
+            println!("{{\"ok\":true}}");
+            Ok(())
+        }
+        "migrate-mcw1" => {
+            let mcw = flag_get(&flags, "--mcw").ok_or_else(|| "migrate-mcw1 requires --mcw <path>".to_string())?;
+            let mcw_pass_file = flag_get(&flags, "--mcw-passphrase-file")
+                .ok_or_else(|| "migrate-mcw1 requires --mcw-passphrase-file <path>".to_string())?;
+            let label = flag_get(&flags, "--label").ok_or_else(|| "migrate-mcw1 requires --label".to_string())?;
+            let network = BoundNetwork::parse(flag_get(&flags, "--network").unwrap_or("mainnet"))?;
+            let mcw_pass = read_secret_file(mcw_pass_file)?;
+            let mut cat = if path.is_file() {
+                load_catalog(path, passphrase)?
+            } else {
+                WalletCatalog::new()?
+            };
+            let meta = migrate_mcw1(&mut cat, Path::new(mcw), mcw_pass.as_str()?, label, network)?;
+            save_catalog(path, &cat, passphrase)?;
+            println!("{{\"ok\":true,\"id\":\"{}\"}}", json_escape(&meta.id));
+            Ok(())
+        }
+        _ => Err("unknown store subcommand".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod store_cli_tests {
+    use super::*;
+
+    #[test]
+    fn store_parser_rejects_unknown_secret_and_equals_flags() {
+        let unknown = vec![
+            "--file".into(),
+            "list".into(),
+            "--passphrase-file".into(),
+            "pass".into(),
+            "--netwrk".into(),
+            "testnet".into(),
+            "add".into(),
+        ];
+        assert!(parse_store_args(&unknown).unwrap_err().contains("unknown"));
+
+        let secret = vec![
+            "--file".into(),
+            "wallets.mcws".into(),
+            "--passphrase-file".into(),
+            "pass".into(),
+            "--bip39-passphrase".into(),
+            "hidden".into(),
+            "add".into(),
+        ];
+        assert!(parse_store_args(&secret).unwrap_err().contains("argv"));
+
+        let equals = vec![
+            "--file=wallets.mcws".into(),
+            "--passphrase-file".into(),
+            "pass".into(),
+            "list".into(),
+        ];
+        assert!(parse_store_args(&equals).unwrap_err().contains("argv"));
+
+        let labeled = vec![
+            "--file".into(),
+            "wallets.mcws".into(),
+            "--passphrase-file".into(),
+            "pass".into(),
+            "--label".into(),
+            "list".into(),
+            "add".into(),
+        ];
+        let (cmd, flags) = parse_store_args(&labeled).unwrap();
+        assert_eq!(cmd, "add");
+        assert_eq!(flags.get("--label").map(String::as_str), Some("list"));
+    }
+
+    #[test]
+    fn json_escape_handles_backslash_and_quote() {
+        assert_eq!(json_escape(r#"desk\"#), r#"desk\\"#);
+        assert_eq!(json_escape("a\"b"), "a\\\"b");
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if args.len() <= 1 || args.iter().any(|a| a == "-h" || a == "--help") {
@@ -301,6 +633,15 @@ fn main() -> ExitCode {
         }
         Some("subaddress-verify") => {
             return match cmd_subaddress_verify(&args[2..]) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        Some("store") => {
+            return match cmd_store(&args[2..]) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("error: {e}");

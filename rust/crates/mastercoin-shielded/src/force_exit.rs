@@ -133,6 +133,13 @@ use crate::wal::{decode_checkpoint_opreturn, encode_checkpoint_opreturn};
 pub const FORCE_EXIT_ACTIVATION_BLOCK: i32 = i32::MAX;
 
 pub const DENOMINATIONS_SATS: [u64; 4] = [10_000, 100_000, 1_000_000, 10_000_000];
+/// Bitcoin `nLockTime` values strictly below this threshold are block heights;
+/// values at or above it are Unix timestamps. Vault CLTV must stay in the
+/// block-height domain (BIP-65) so a timestamp-mode lock cannot mature early.
+pub const CLTV_LOCKTIME_THRESHOLD: u32 = 500_000_000;
+/// BIP-65 / `OP_CHECKLOCKTIMEVERIFY` ignores locktimes `<= 16` as disabled
+/// in some historical paths; vault CLTV must be a usable future height.
+pub const CLTV_MIN_HEIGHT: u32 = 16;
 pub const CLTV_INITIAL_DELAY: u32 = 26_208;
 pub const CLTV_DECREMENT_STEP: u32 = 1_008;
 pub const CLTV_FLOOR_DELAY: u32 = 2_016;
@@ -414,7 +421,10 @@ impl VaultDescriptor {
             .checked_add(CLTV_INITIAL_DELAY)
             .and_then(|v| v.checked_sub(ladder_drop))
             .ok_or(ForceExitError::Overflow)?;
-        if self.cltv_height != expected {
+        if self.cltv_height != expected
+            || self.cltv_height <= CLTV_MIN_HEIGHT
+            || self.cltv_height >= CLTV_LOCKTIME_THRESHOLD
+        {
             return Err(ForceExitError::ScriptMismatch);
         }
         Ok(())
@@ -469,7 +479,10 @@ impl VaultDescriptor {
             holder_pubkey: new_holder,
             exit_preimage_hash: new_preimage_hash,
             cltv_height: next,
-            rebind_count: self.rebind_count + 1,
+            rebind_count: self
+                .rebind_count
+                .checked_add(1)
+                .ok_or(ForceExitError::Overflow)?,
             ..self.clone()
         };
         v.validate()?;
@@ -996,7 +1009,11 @@ pub fn verify_rotation_outputs(
     {
         return Err(ForceExitError::ScriptMismatch);
     }
-    if new_v.cltv_height as i64 != old.cltv_height as i64 - CLTV_DECREMENT_STEP as i64 {
+    let expected_cltv = old
+        .cltv_height
+        .checked_sub(CLTV_DECREMENT_STEP)
+        .ok_or(ForceExitError::Overflow)?;
+    if new_v.cltv_height != expected_cltv {
         return Err(ForceExitError::ScriptMismatch);
     }
     new_v.form.ensure_usable()?;
@@ -1054,7 +1071,22 @@ pub struct BindingRegistry {
     /// and a superseded vault may never be bound again (ss9.5: a
     /// spent/rotated vault backs nothing ever again).
     superseded: Vec<([u8; 33], Outpoint, u64)>,
+    /// Optional cryptographic digest of each live vault's
+    /// `(script_pubkey, holder_pubkey, denomination_sats)` pinned at
+    /// `bind_vault()` or `rotate()` time (MSC-MED-04), preventing a
+    /// caller from substituting a forged `old_vault` during `rotate()`.
+    vault_digests: Vec<Option<[u8; 32]>>,
     network_tag: u8,
+}
+
+fn vault_binding_digest(vault: &VaultDescriptor) -> FxResult<[u8; 32]> {
+    let spk = vault.script_pubkey()?;
+    let mut pre = Vec::with_capacity(24 + spk.len() + 33 + 8);
+    pre.extend_from_slice(b"MSC_FORCE_EXIT_V1_VAULT_");
+    pre.extend_from_slice(&spk);
+    pre.extend_from_slice(&vault.holder_pubkey);
+    pre.extend_from_slice(&vault.denomination_sats.to_le_bytes());
+    Ok(sha256(&pre))
 }
 
 impl BindingRegistry {
@@ -1065,6 +1097,7 @@ impl BindingRegistry {
             by_note: BTreeMap::new(),
             bindings: Vec::new(),
             superseded: Vec::new(),
+            vault_digests: Vec::new(),
             network_tag,
         }
     }
@@ -1099,6 +1132,12 @@ impl BindingRegistry {
         let idx = self.binding_index_for_note(note_commitment)? as usize;
         self.bindings.get(idx).map(|(_, vault, _)| *vault)
     }
+    /// Pinned vault descriptor digest for this note's live binding, if bound
+    /// via `bind_vault()` or already rotated (MSC-MED-04).
+    pub fn vault_digest_for_note(&self, note_commitment: &[u8; 33]) -> Option<[u8; 32]> {
+        let idx = self.binding_index_for_note(note_commitment)? as usize;
+        self.vault_digests.get(idx).copied().flatten()
+    }
     /// Read-only view of the binding leaves, in leaf-index order.
     pub fn leaves(&self) -> &[[u8; 32]] {
         &self.leaves
@@ -1118,6 +1157,7 @@ impl BindingRegistry {
         if self.by_vault.len() != self.leaves.len()
             || self.by_note.len() != self.leaves.len()
             || self.bindings.len() != self.leaves.len()
+            || self.vault_digests.len() != self.leaves.len()
         {
             return Err(ForceExitError::BindingMismatch);
         }
@@ -1153,6 +1193,22 @@ impl BindingRegistry {
         }
         Ok(())
     }
+    /// Bind a note to a validated [`VaultDescriptor`], pinning its
+    /// `(script_pubkey, holder_pubkey, denomination_sats)` digest so a
+    /// subsequent [`Self::rotate`] cannot substitute a forged `old_vault`
+    /// (MSC-MED-04).
+    pub fn bind_vault(
+        &mut self,
+        note_commitment: &[u8; 33],
+        vault_outpoint: &Outpoint,
+        vault: &VaultDescriptor,
+    ) -> FxResult<u64> {
+        vault.validate()?;
+        let digest = vault_binding_digest(vault)?;
+        let idx = self.bind(note_commitment, vault_outpoint, vault.denomination_sats)?;
+        self.vault_digests[idx as usize] = Some(digest);
+        Ok(idx)
+    }
     pub fn bind(
         &mut self,
         note_commitment: &[u8; 33],
@@ -1161,6 +1217,9 @@ impl BindingRegistry {
     ) -> FxResult<u64> {
         if self.leaves.len() >= MAX_BINDING_COUNT {
             return Err(ForceExitError::CountTooLarge);
+        }
+        if !DENOMINATIONS_SATS.contains(&denomination_sats) {
+            return Err(ForceExitError::InvalidDenomination);
         }
         let key = (vault_outpoint.tx_hash, vault_outpoint.vout);
         if self.by_vault.contains_key(&key) {
@@ -1185,6 +1244,7 @@ impl BindingRegistry {
         self.by_vault.insert(key, idx);
         self.by_note.insert(*note_commitment, idx);
         self.bindings.push((*note_commitment, *vault_outpoint, denomination_sats));
+        self.vault_digests.push(None);
         Ok(idx)
     }
     /// Move a note's LIVE binding from its current vault to the
@@ -1261,6 +1321,19 @@ impl BindingRegistry {
         // validation guarantees the holder is not an operator, so
         // an operator key can never satisfy this equality.
         old_vault.validate()?;
+        // Fail closed if the binding was created via unpinned `bind()` rather
+        // than `bind_vault()`: without a pinned vault digest, a caller could
+        // supply a fabricated `old_vault` naming their own holder pubkey and
+        // hijack the binding.
+        let expected_digest = self
+            .vault_digests
+            .get(idx as usize)
+            .copied()
+            .flatten()
+            .ok_or(ForceExitError::BindingMismatch)?;
+        if vault_binding_digest(old_vault)? != expected_digest {
+            return Err(ForceExitError::BindingMismatch);
+        }
         if authorizing_holder_pubkey != &old_vault.holder_pubkey {
             return Err(ForceExitError::MissingHolderSig);
         }
@@ -1276,6 +1349,7 @@ impl BindingRegistry {
         if new_vault.denomination_sats != bound_denom {
             return Err(ForceExitError::BindingMismatch);
         }
+        let new_vault_digest = vault_binding_digest(new_vault)?;
         // The destination must be a fresh vault: not the old
         // outpoint, not any live vault, not a retired one.
         if new_vault_outpoint == old_vault_outpoint {
@@ -1302,6 +1376,7 @@ impl BindingRegistry {
             .remove(&(old_vault_outpoint.tx_hash, old_vault_outpoint.vout));
         self.by_vault.insert(new_key, idx);
         self.bindings[idx as usize] = (*note_commitment, *new_vault_outpoint, bound_denom);
+        self.vault_digests[idx as usize] = Some(new_vault_digest);
         self.superseded.push((bound_note, bound_vault, bound_denom));
         Ok(idx)
     }
@@ -2279,6 +2354,26 @@ mod tests {
             }
         }
         assert_eq!(err, Some(ForceExitError::CltvScheduleExhausted));
+    }
+
+    #[test]
+    fn bind_and_cltv_boundary_values_fail_closed() {
+        let mut reg = BindingRegistry::new(0);
+        let mut note = [0u8; 33];
+        note[0] = 2;
+        note[1] = 11;
+        let vault = Outpoint { tx_hash: [4u8; 32], vout: 0 };
+        assert_eq!(reg.bind(&note, &vault, 0), Err(ForceExitError::InvalidDenomination));
+        assert_eq!(reg.bind(&note, &vault, u64::MAX), Err(ForceExitError::InvalidDenomination));
+        assert!(reg.bind(&note, &vault, 10_000).is_ok());
+
+        let ts_funding = CLTV_LOCKTIME_THRESHOLD - CLTV_INITIAL_DELAY;
+        assert_eq!(
+            VaultDescriptor::new(
+                VaultOuterForm::P2wsh, 10_000, holder(), ops(), ts_funding, sha256(&[1u8; 32]),
+            ).err(),
+            Some(ForceExitError::ScriptMismatch)
+        );
     }
 }
 

@@ -8,6 +8,7 @@
 //!    verifies on-curve distinct keys, symmetric rogue-key rejection, network parity,
 //!    absolute CLTV (never gameable CSV on Omni), no-Exodus / no-mainnet-witness
 //!    destinations, cross-chain timelock ordering, and both unilateral refund templates.
+//!    Public `T` and `H` cannot prove `sha256(t)==H`, so this flow always refuses.
 //! 2. **BTC Taproot <-> Arbitrum One USDT / EVM (`verify_btc_usdt_arb_preflight`)**:
 //!    verifies network parity, canonical Arbitrum One USDT/USDC/ETH asset, exact ERC-20
 //!    `approve` cap (refusing unlimited allowances), Arbitrum 24h L1 force-inclusion +
@@ -33,40 +34,39 @@ use mastercoin_wire::hex;
 use mastercoin_wire::tx::OutPoint;
 
 use crate::adapter::evm::{
-    chain_by_id, commitment_from_secp_point, EvmFinalityTag, MAINNET_CLAIM_WINDOW_SECS,
+    canonical_evm_asset, chain_by_id, commitment_from_secp_point, detect_proxy_or_mutable_opcodes,
+    EvmAdapter, EvmFinalityTag, ARBITRUM_ONE_USDC, ARBITRUM_ONE_USDT, BASE_USDC, BASE_USDT,
+    ETHEREUM_USDC, ETHEREUM_USDT, MAINNET_CLAIM_WINDOW_SECS, MAX_EVM_SEQUENCER_STALL_SECS,
 };
 use crate::adapter::evm_rpc::{
     abi_encode_swaps_query, compute_evm_swap_id, EvmRpcClient, EvmSwapStage, EvmSwapTuple,
 };
+use crate::btc_evm_swap::musig2_key_agg;
+use crate::dleq::{verify_cross_curve_dleq, CrossCurveDLEQProof};
 use crate::monero_leg::keccak256;
 use crate::omni_p2sh_spend::{
     OmniP2shSpend, OmniP2shSpendLockDescriptor, MAX_REFUND_LOCKTIME, MIN_REFUND_LOCKTIME,
     REFUND_SEQUENCE,
 };
-use crate::secp340::{agg_internal_xonly, AffinePoint, Bip340AdaptorPreSig};
+use crate::secp340::{
+    agg_internal_xonly, bip340_adaptor_preverify_agg_internal, point_add, scalar_mul_public,
+    tagged_hash, AffinePoint, Bip340AdaptorPreSig, Scalar,
+};
 use crate::swap_leg::SwapError;
 use crate::taproot_leg::{BitcoinTaprootLeg, TaprootLockDescriptor, TaprootNetwork};
 
 /// Canonical Tether USD (USDT0 / USDT, 6 decimals) on Arbitrum One (`0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9`).
-pub const CANONICAL_ARBITRUM_ONE_USDT: [u8; 20] = [
-    0xfd, 0x08, 0x6b, 0xc7, 0xcd, 0x5c, 0x48, 0x1d, 0xcc, 0x9c, 0x85, 0xeb, 0xe4, 0x78, 0xa1,
-    0xc0, 0xb6, 0x9f, 0xcb, 0xb9,
-];
+pub const CANONICAL_ARBITRUM_ONE_USDT: [u8; 20] = ARBITRUM_ONE_USDT;
 /// Canonical Native USDC (6 decimals) on Arbitrum One (`0xaf88d065e77c8cC2239327C5EDb3A432268e5831`).
-pub const CANONICAL_ARBITRUM_ONE_USDC: [u8; 20] = [
-    0xaf, 0x88, 0xd0, 0x65, 0xe7, 0x7c, 0x8c, 0xc2, 0x23, 0x93, 0x27, 0xc5, 0xed, 0xb3, 0xa4,
-    0x32, 0x26, 0x8e, 0x58, 0x31,
-];
-/// Canonical USDT on Ethereum Mainnet (`0xdAC17F958D2ee523a2206206994597C13D831ec7`).
-pub const CANONICAL_ETHEREUM_USDT: [u8; 20] = [
-    0xda, 0xc1, 0x7f, 0x95, 0x8d, 0x2e, 0xe5, 0x23, 0xa2, 0x20, 0x62, 0x06, 0x99, 0x45, 0x97,
-    0xc1, 0x3d, 0x83, 0x1e, 0xc7,
-];
-/// Canonical USDC on Ethereum Mainnet (`0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48`).
-pub const CANONICAL_ETHEREUM_USDC: [u8; 20] = [
-    0xa0, 0xb8, 0x69, 0x91, 0xc6, 0x21, 0x8b, 0x36, 0xc1, 0xd1, 0x9d, 0x4a, 0x2e, 0x9e, 0xb0,
-    0xce, 0x36, 0x06, 0xeb, 0x48,
-];
+pub const CANONICAL_ARBITRUM_ONE_USDC: [u8; 20] = ARBITRUM_ONE_USDC;
+/// Canonical L2 Standard Bridged USDT (6 decimals) on Base (`0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2`).
+pub const CANONICAL_BASE_USDT: [u8; 20] = BASE_USDT;
+/// Canonical Native USDC (6 decimals) on Base (`0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`).
+pub const CANONICAL_BASE_USDC: [u8; 20] = BASE_USDC;
+/// Canonical USDT (6 decimals) on Ethereum Mainnet (`0xdAC17F958D2ee523a2206206994597C13D831ec7`).
+pub const CANONICAL_ETHEREUM_USDT: [u8; 20] = ETHEREUM_USDT;
+/// Canonical USDC (6 decimals) on Ethereum Mainnet (`0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48`).
+pub const CANONICAL_ETHEREUM_USDC: [u8; 20] = ETHEREUM_USDC;
 
 /// Minimum Bitcoin dust payout threshold for unilateral refund outputs (sats).
 pub const MIN_REFUND_DUST_SATS: u64 = 546;
@@ -110,6 +110,108 @@ impl SafetyCheck {
     }
 }
 
+/// Mandatory fail-closed pre-flight gate for a live Taproot BTC <-> XMR swap daemon/CLI
+/// BEFORE funding or signing: enforces network parity (Mainnet BTC <-> Mainnet XMR only),
+/// non-dust claim output, minimum CSV refund blocks, on-curve distinct keys, and symmetric
+/// rogue-key collapse + key-doubling rejection.
+pub fn verify_btc_xmr_preflight(
+    btc_network: TaprootNetwork,
+    xmr_network: crate::monero_leg::MoneroNetwork,
+    btc_amount_sats: u64,
+    btc_fee_sats: u64,
+    csv_refund_blocks: u32,
+    maker_internal_xonly: &[u8; 32],
+    maker_refund_xonly: &[u8; 32],
+    adaptor_point_t: AffinePoint,
+) -> SafetyReceipt {
+    let mut checks = Vec::new();
+    let btc_is_mainnet = btc_network == TaprootNetwork::Mainnet;
+    let xmr_is_mainnet = xmr_network == crate::monero_leg::MoneroNetwork::Mainnet;
+    if btc_is_mainnet == xmr_is_mainnet {
+        checks.push(SafetyCheck::pass(
+            "network_parity",
+            format!("BTC {btc_network:?} <-> XMR {xmr_network:?} networks match"),
+        ));
+    } else {
+        checks.push(SafetyCheck::fail(
+            "network_parity",
+            format!("cross-network mismatch: BTC {btc_network:?} cannot pair with XMR {xmr_network:?}"),
+        ));
+    }
+
+    let net = btc_amount_sats.saturating_sub(btc_fee_sats);
+    if btc_amount_sats >= 1_000 && btc_fee_sats >= 141 && net >= MIN_REFUND_DUST_SATS {
+        checks.push(SafetyCheck::pass(
+            "amounts_and_fees",
+            format!("BTC {btc_amount_sats} sats (net {net} sats after {btc_fee_sats} sat fee)"),
+        ));
+    } else {
+        checks.push(SafetyCheck::fail(
+            "amounts_and_fees",
+            format!("invalid BTC amount/fee bounds: amount={btc_amount_sats}, fee={btc_fee_sats}"),
+        ));
+    }
+
+    let min_csv = if btc_is_mainnet {
+        PREFLIGHT_MAINNET_MIN_BTC_CSV_BLOCKS
+    } else {
+        PREFLIGHT_TESTNET_MIN_BTC_CSV_BLOCKS
+    };
+    if csv_refund_blocks >= min_csv {
+        checks.push(SafetyCheck::pass(
+            "csv_timelock_floor",
+            format!("csv_refund_blocks={csv_refund_blocks} >= min {min_csv}"),
+        ));
+    } else {
+        checks.push(SafetyCheck::fail(
+            "csv_timelock_floor",
+            format!("csv_refund_blocks={csv_refund_blocks} < min {min_csv} for {btc_network:?}"),
+        ));
+    }
+
+    let mut key_ok = AffinePoint::lift_x(maker_internal_xonly).is_some()
+        && AffinePoint::lift_x(maker_refund_xonly).is_some()
+        && adaptor_point_t.is_on_curve()
+        && !adaptor_point_t.infinity;
+    let t_x = adaptor_point_t.x_only_bytes();
+    if *maker_internal_xonly == t_x {
+        key_ok = false;
+    }
+    if key_ok {
+        match agg_internal_xonly(maker_internal_xonly, adaptor_point_t) {
+            Some(ax) if ax != *maker_internal_xonly && ax != t_x => {
+                checks.push(SafetyCheck::pass(
+                    "rogue_key_collapse_guard",
+                    format!(
+                        "aggregate Taproot key {}.. non-degenerate (distinct from P_maker, T, 2*P)",
+                        hex::encode(&ax[..8])
+                    ),
+                ));
+            }
+            _ => checks.push(SafetyCheck::fail(
+                "rogue_key_collapse_guard",
+                "aggregate Taproot key collapsed or doubled",
+            )),
+        }
+    } else {
+        checks.push(SafetyCheck::fail(
+            "rogue_key_collapse_guard",
+            "off-curve Taproot/adaptor key or single-party key doubling (P_maker == T)",
+        ));
+    }
+
+    SafetyReceipt::from_parts(
+        "btc-xmr-atomic-swap",
+        format!("BTC {btc_network:?} <-> XMR {xmr_network:?}"),
+        format!("P_maker={}..", hex::encode(&maker_internal_xonly[..8])),
+        format!("BTC CSV refund after {csv_refund_blocks} blocks"),
+        checks,
+        vec![
+            "Liveness / Watchtower: monitor the BTC Taproot lock before CSV expiry.".into(),
+        ],
+    )
+}
+
 /// Complete, self-contained pre-flight safety receipt produced BEFORE signing or funding.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SafetyReceipt {
@@ -120,6 +222,8 @@ pub struct SafetyReceipt {
     pub unilateral_exit_summary: String,
     pub checks: Vec<SafetyCheck>,
     pub external_risks: Vec<String>,
+    /// Public swap id bound into this receipt, when the flow has one.
+    pub swap_id_hex: Option<String>,
 }
 
 impl SafetyReceipt {
@@ -140,6 +244,7 @@ impl SafetyReceipt {
             unilateral_exit_summary,
             checks,
             external_risks,
+            swap_id_hex: None,
         }
     }
 
@@ -147,10 +252,31 @@ impl SafetyReceipt {
         self.checks.iter().filter(|c| !c.passed).collect()
     }
 
+    /// Fail-closed pre-flight gate: returns `Ok(())` ONLY when `verdict_safe_to_sign` is true,
+    /// otherwise returns `SwapError::InvalidState` enumerating every failed invariant.
+    pub fn enforce_safe_to_sign(&self) -> Result<(), SwapError> {
+        if self.verdict_safe_to_sign {
+            return Ok(());
+        }
+        let failed: Vec<String> = self
+            .failed_checks()
+            .into_iter()
+            .map(|c| format!("{}: {}", c.id, c.detail))
+            .collect();
+        Err(SwapError::InvalidState(format!(
+            "mastercoin-preflight REFUSE_TO_SIGN ({}): {}",
+            self.flow,
+            failed.join(" | ")
+        )))
+    }
+
     /// Render a human-readable terminal safety receipt.
     pub fn render_human(&self) -> String {
         let mut out = String::new();
         out.push_str(&format!("=== Mastercoin Pre-Flight Safety Receipt ({}) ===\n", self.flow));
+        if let Some(ref id) = self.swap_id_hex {
+            out.push_str(&format!("Swap id:          {id}\n"));
+        }
         out.push_str(&format!("Network:          {}\n", self.network_summary));
         out.push_str(&format!("Lock / Target:    {}\n", self.lock_address_or_id));
         out.push_str(&format!("Unilateral Exit:  {}\n\n", self.unilateral_exit_summary));
@@ -176,6 +302,9 @@ impl SafetyReceipt {
     pub fn render_json(&self) -> String {
         let mut out = String::from("{\n");
         out.push_str(&format!("  \"flow\": \"{}\",\n", json_escape(self.flow)));
+        if let Some(ref id) = self.swap_id_hex {
+            out.push_str(&format!("  \"swap_id\": \"{}\",\n", json_escape(id)));
+        }
         out.push_str(&format!(
             "  \"verdict_safe_to_sign\": {},\n",
             self.verdict_safe_to_sign
@@ -237,6 +366,54 @@ fn json_escape(s: &str) -> String {
     out
 }
 
+/// BIP-327 KeyAgg x-only internal key with the mandated `a_second = 1` coefficient.
+/// The in-tree [`musig2_key_agg`] hashes both coefficients; this helper exists only so
+/// preflight can fail closed when a presented encoding follows BIP-327 instead of the
+/// swap engine's wire format. It does not change aggregation.
+fn bip327_a_second_one_agg_xonly(bob_pubkey: [u8; 33], alice_pubkey: [u8; 33]) -> Option<[u8; 32]> {
+    if bob_pubkey == alice_pubkey {
+        return None;
+    }
+    let parse = |bytes: &[u8; 33]| -> Option<AffinePoint> {
+        if bytes[0] != 0x02 && bytes[0] != 0x03 {
+            return None;
+        }
+        let x: [u8; 32] = bytes[1..33].try_into().ok()?;
+        let even = AffinePoint::lift_x(&x)?;
+        Some(if bytes[0] == 0x03 { even.neg() } else { even })
+    };
+    let p_bob = parse(&bob_pubkey)?;
+    let p_alice = parse(&alice_pubkey)?;
+    let (k0, k1) = if bob_pubkey < alice_pubkey {
+        (&bob_pubkey, &alice_pubkey)
+    } else {
+        (&alice_pubkey, &bob_pubkey)
+    };
+    let l_hash = tagged_hash(b"KeyAgg list", &[k0, k1]);
+    // BIP-327: the second distinct key in list order has coefficient 1.
+    let second = *k1;
+    let coeff = |pk: &[u8; 33]| -> Scalar {
+        if pk == &second {
+            Scalar::ONE
+        } else {
+            Scalar::from_be_bytes_mod_n(&tagged_hash(b"KeyAgg coefficient", &[&l_hash, pk]))
+        }
+    };
+    let a_bob = coeff(&bob_pubkey);
+    let a_alice = coeff(&alice_pubkey);
+    if a_bob.is_zero() || a_alice.is_zero() {
+        return None;
+    }
+    let p_agg = point_add(
+        scalar_mul_public(a_bob, p_bob),
+        scalar_mul_public(a_alice, p_alice),
+    );
+    if p_agg.infinity || !p_agg.is_on_curve() {
+        return None;
+    }
+    Some(p_agg.x_only_bytes())
+}
+
 fn taproot_to_wire_network(net: TaprootNetwork) -> WireNetwork {
     match net {
         TaprootNetwork::Mainnet => WireNetwork::Mainnet,
@@ -280,12 +457,27 @@ pub struct BtcMscPreflightInput {
     pub omni_network: WireNetwork,
     pub funding_order: BtcMscFundingOrder,
     pub current_btc_height: u32,
+    /// Confirmations already accumulated on the BTC Taproot funding tx (`0` if not yet funded).
+    /// Under `BtcLocksFirst`, the remaining CSV window is `btc_csv_blocks - btc_funding_confirmations`.
+    pub btc_funding_confirmations: u32,
     pub btc_amount_sats: u64,
     pub btc_fee_sats: u64,
     pub btc_csv_blocks: u32,
     pub btc_maker_internal_xonly: [u8; 32],
     pub btc_maker_refund_xonly: [u8; 32],
     pub adaptor_point_t: AffinePoint,
+    /// Domain-separated swap id committing the public `(T, H)` pair and swap parameters.
+    /// Recomputed by [`compute_btc_msc_swap_id`]; a proof from another swap fails closed.
+    pub swap_id: [u8; 32],
+    /// Public BIP-340 adaptor pre-signature over [`Self::btc_claim_sighash`], bound to `T`.
+    /// Never a raw adaptor secret.
+    pub adaptor_presig: Option<Bip340AdaptorPreSig>,
+    /// Public claim sighash the adaptor pre-signature is bound to.
+    pub btc_claim_sighash: Option<[u8; 32]>,
+    /// Optional Ed25519 adaptor point. When set, [`Self::cross_curve_dleq`] is required.
+    pub adaptor_point_ed: Option<[u8; 32]>,
+    /// Optional `Mastercoin:CrossCurveDLEQ:v2` proof that `T_secp` and `T_ed` share a secret.
+    pub cross_curve_dleq: Option<CrossCurveDLEQProof>,
     pub btc_refund_dest_address: String,
     pub expected_btc_p2tr_address: Option<String>,
     pub omni_property_id: u32,
@@ -301,7 +493,51 @@ pub struct BtcMscPreflightInput {
     pub expected_omni_p2sh_address: Option<String>,
 }
 
+/// Domain-separated public swap id for a BTC Taproot <-> Omni/MSC HTLC pair.
+/// Binds adaptor point `T`, HTLC hash `H`, keys, amounts, and timelocks. Contains no secrets.
+pub fn compute_btc_msc_swap_id(input: &BtcMscPreflightInput) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(512);
+    buf.extend_from_slice(b"Mastercoin:BtcMscPreflightBinding:v1");
+    buf.push(match input.btc_network {
+        TaprootNetwork::Mainnet => 0,
+        TaprootNetwork::Testnet => 1,
+        TaprootNetwork::Signet => 2,
+        TaprootNetwork::Regtest => 3,
+    });
+    buf.push(match input.omni_network {
+        WireNetwork::Mainnet => 0,
+        WireNetwork::Testnet => 1,
+        WireNetwork::Regtest => 2,
+    });
+    buf.push(match input.funding_order {
+        BtcMscFundingOrder::BtcLocksFirst => 0,
+        BtcMscFundingOrder::OmniLocksFirst => 1,
+    });
+    buf.extend_from_slice(&input.adaptor_point_t.to_compressed_bytes());
+    buf.extend_from_slice(&input.omni_preimage_hash);
+    buf.extend_from_slice(&input.btc_maker_internal_xonly);
+    buf.extend_from_slice(&input.btc_maker_refund_xonly);
+    buf.extend_from_slice(&input.omni_taker_pubkey);
+    buf.extend_from_slice(&input.omni_maker_pubkey);
+    buf.extend_from_slice(&input.btc_amount_sats.to_be_bytes());
+    buf.extend_from_slice(&input.btc_fee_sats.to_be_bytes());
+    buf.extend_from_slice(&input.btc_csv_blocks.to_be_bytes());
+    buf.extend_from_slice(&input.omni_property_id.to_be_bytes());
+    buf.extend_from_slice(&input.omni_property_amount.to_be_bytes());
+    buf.extend_from_slice(&input.omni_funding_btc_sats.to_be_bytes());
+    buf.extend_from_slice(&input.omni_fee_sats.to_be_bytes());
+    buf.extend_from_slice(&input.omni_refund_locktime.to_be_bytes());
+    buf.extend_from_slice(input.btc_refund_dest_address.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(input.omni_claim_dest_address.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(input.omni_refund_dest_address.as_bytes());
+    sha256(&buf)
+}
+
 /// Run all pre-flight safety checks for a **BTC Taproot <-> Omni/MSC P2SH HTLC** atomic swap.
+/// This hybrid adaptor/`sha256(t)` pair cannot prove `T` and `H` share a secret from public
+/// data, so the receipt always fails `cross_leg_th_correspondence`.
 pub fn verify_btc_msc_preflight(input: &BtcMscPreflightInput) -> SafetyReceipt {
     let mut checks = Vec::new();
     let is_mainnet = input.btc_network == TaprootNetwork::Mainnet;
@@ -380,8 +616,25 @@ pub fn verify_btc_msc_preflight(input: &BtcMscPreflightInput) -> SafetyReceipt {
     if input.omni_taker_pubkey == input.omni_maker_pubkey {
         key_errs.push("omni_taker_pubkey and omni_maker_pubkey must be distinct".into());
     }
+    if input.btc_maker_refund_xonly == input.btc_maker_internal_xonly {
+        key_errs.push("btc_maker_refund_xonly must differ from btc_maker_internal_xonly".into());
+    }
+    if input.btc_maker_refund_xonly == input.adaptor_point_t.x_only_bytes() {
+        key_errs.push("btc_maker_refund_xonly must differ from adaptor point T".into());
+    }
     if input.omni_preimage_hash == [0u8; 32] {
         key_errs.push("omni_preimage_hash must not be all-zero".into());
+    }
+    let t_compressed = input.adaptor_point_t.to_compressed_bytes();
+    if input.omni_preimage_hash == sha256(&t_compressed)
+        || input.omni_preimage_hash == sha256(&input.adaptor_point_t.x_only_bytes())
+        || input.omni_preimage_hash == sha256(&input.btc_maker_internal_xonly)
+        || input.omni_preimage_hash == sha256(&input.btc_maker_refund_xonly)
+    {
+        key_errs.push(
+            "omni_preimage_hash equals sha256 of a public key/point; HTLC preimage would be public"
+                .into(),
+        );
     }
     if key_errs.is_empty() {
         checks.push(SafetyCheck::pass(
@@ -539,12 +792,94 @@ pub fn verify_btc_msc_preflight(input: &BtcMscPreflightInput) -> SafetyReceipt {
         }
     };
 
-    // 7. Strict cross-chain timelock ordering margin
+    // 6b. Cross-leg public binding (SWAP-C2): never accept a raw adaptor secret `t`.
+    // Bind T and H with public evidence only: swap_id, committed Omni hashlock,
+    // adaptor pre-signature against T, and optional cross-curve DLEQ.
+    let mut bind_errs: Vec<String> = Vec::new();
+    let expected_swap_id = compute_btc_msc_swap_id(input);
+    if input.swap_id != expected_swap_id {
+        bind_errs.push(
+            "swap_id does not match public (T, H, keys, amounts, timelocks) for this swap".into(),
+        );
+    }
+    if let Some(ref lock) = omni_lock {
+        if lock.preimage_hash != input.omni_preimage_hash {
+            bind_errs.push("Omni P2SH descriptor hashlock != omni_preimage_hash".into());
+        }
+    } else {
+        bind_errs.push("Omni P2SH lock unavailable to bind HTLC hash H".into());
+    }
+    match (input.adaptor_presig.as_ref(), input.btc_claim_sighash.as_ref(), taproot_desc.as_ref()) {
+        (Some(presig), Some(sighash), Some(desc)) => {
+            if !bip340_adaptor_preverify_agg_internal(
+                &desc.output_xonly,
+                input.adaptor_point_t,
+                sighash,
+                presig,
+            ) {
+                bind_errs.push(
+                    "adaptor pre-signature failed public verification against T and the Taproot output key"
+                        .into(),
+                );
+            }
+        }
+        (None, _, _) | (_, None, _) => {
+            bind_errs.push(
+                "missing public adaptor pre-signature or claim sighash bound to T (raw secret t is never accepted)"
+                    .into(),
+            );
+        }
+        (_, _, None) => {
+            bind_errs.push("Taproot descriptor unavailable to verify adaptor pre-signature".into());
+        }
+    }
+    match (input.adaptor_point_ed, input.cross_curve_dleq.as_ref()) {
+        (Some(t_ed), Some(proof)) => {
+            let t_secp = input.adaptor_point_t.to_compressed_bytes();
+            if !verify_cross_curve_dleq(&t_secp, &t_ed, proof, &input.swap_id) {
+                bind_errs.push(
+                    "cross-curve DLEQ proof missing, malformed, or bound to a different swap/T"
+                        .into(),
+                );
+            }
+        }
+        (Some(_), None) => {
+            bind_errs.push("adaptor_point_ed supplied without a cross-curve DLEQ proof".into());
+        }
+        (None, Some(_)) => {
+            bind_errs.push("cross-curve DLEQ proof supplied without adaptor_point_ed".into());
+        }
+        (None, None) => {}
+    }
+    if bind_errs.is_empty() {
+        checks.push(SafetyCheck::pass(
+            "cross_leg_secret_binding",
+            "public swap_id, committed Omni HTLC hash H, and adaptor pre-signature bind T to this swap; raw secret t is never required",
+        ));
+    } else {
+        checks.push(SafetyCheck::fail(
+            "cross_leg_secret_binding",
+            format!("CRITICAL: {}", bind_errs.join("; ")),
+        ));
+    }
+
+    // 6c. T/H correspondence (SWAP-C2). Public T and H cannot prove sha256(t)==H.
+    // DLEQ is secp256k1<->Ed25519 only and is never a substitute. Fail closed for
+    // every caller and funding order. Preflight never accepts the adaptor secret.
+    checks.push(SafetyCheck::fail(
+        "cross_leg_th_correspondence",
+        "UNSAFE: BTC adaptor point T and Omni SHA-256 hash H cannot be shown to share secret t from public evidence; DLEQ is not a substitute. Fail closed.",
+    ));
+
+    // 7. Strict cross-chain timelock ordering margin (SWAP-H2: subtract elapsed BTC funding confs)
     let margin_blocks = if is_mainnet {
         PREFLIGHT_MAINNET_TIMELOCK_MARGIN_BLOCKS
     } else {
         PREFLIGHT_TESTNET_TIMELOCK_MARGIN_BLOCKS
     };
+    let btc_csv_remaining = input
+        .btc_csv_blocks
+        .saturating_sub(input.btc_funding_confirmations);
     if input.omni_refund_locktime <= input.current_btc_height {
         checks.push(SafetyCheck::fail(
             "timelock_ordering_safety_margin",
@@ -555,29 +890,37 @@ pub fn verify_btc_msc_preflight(input: &BtcMscPreflightInput) -> SafetyReceipt {
         ));
     } else {
         let omni_remaining = input.omni_refund_locktime - input.current_btc_height;
-        let ok = match input.funding_order {
-            BtcMscFundingOrder::BtcLocksFirst => {
-                input.btc_csv_blocks >= omni_remaining.saturating_add(margin_blocks)
-                    && omni_remaining >= min_csv
-            }
-            BtcMscFundingOrder::OmniLocksFirst => {
-                omni_remaining >= input.btc_csv_blocks.saturating_add(margin_blocks)
-            }
-        };
+        // `t` is revealed by the Omni claim. BTC must stay unrefundable until that
+        // claim deadline plus margin, for both lock orders. Elapsed BTC confirmations
+        // shrink `btc_csv_remaining` and can only make this check stricter.
+        let ok = btc_csv_remaining >= omni_remaining.saturating_add(margin_blocks)
+            && omni_remaining >= min_csv
+            && btc_csv_remaining >= min_csv;
         if ok {
             checks.push(SafetyCheck::pass(
                 "timelock_ordering_safety_margin",
                 format!(
-                    "{:?}: btc_csv={} blocks, omni_remaining={} blocks (safety margin >= {} blocks)",
-                    input.funding_order, input.btc_csv_blocks, omni_remaining, margin_blocks
+                    "{:?}: btc_csv_remaining={} blocks (csv={} - confs={}), omni_remaining={} blocks (safety margin >= {} blocks)",
+                    input.funding_order,
+                    btc_csv_remaining,
+                    input.btc_csv_blocks,
+                    input.btc_funding_confirmations,
+                    omni_remaining,
+                    margin_blocks
                 ),
             ));
         } else {
             checks.push(SafetyCheck::fail(
                 "timelock_ordering_safety_margin",
                 format!(
-                    "unsafe timelock ordering for {:?}: btc_csv={} blocks vs omni_remaining={} blocks (need >= {} blocks separation)",
-                    input.funding_order, input.btc_csv_blocks, omni_remaining, margin_blocks
+                    "unsafe timelock ordering for {:?}: btc_csv_remaining={} blocks (csv={} - confs={}) vs omni_remaining={} blocks (need >= {} blocks separation and >= {} min remaining)",
+                    input.funding_order,
+                    btc_csv_remaining,
+                    input.btc_csv_blocks,
+                    input.btc_funding_confirmations,
+                    omni_remaining,
+                    margin_blocks,
+                    min_csv
                 ),
             ));
         }
@@ -739,7 +1082,12 @@ pub fn verify_btc_msc_preflight(input: &BtcMscPreflightInput) -> SafetyReceipt {
         "Audit Status: do not commit high-value mainnet funds until pending swap hardening PRs (#873/#810) merge and an independent external security audit completes.".into(),
     ];
 
-    SafetyReceipt::from_parts(
+    checks.push(SafetyCheck::fail(
+        "btc_adaptor_custody",
+        "UNSAFE: BTC-MSC Taproot internal key is P_maker+T. The Omni claimant must know t to claim MSC, and that knowledge lets the BTC maker complete the key path without the CSV delay. The BTC claimant knowing t can take BTC before Omni settlement. Fail closed until the BTC leg is 2-of-2 MuSig2.",
+    ));
+
+    let mut receipt = SafetyReceipt::from_parts(
         "btc-msc-atomic-swap",
         format!("BTC {:?} <-> Omni {:?}", input.btc_network, input.omni_network),
         format!("BTC P2TR={btc_addr} | Omni P2SH={omni_p2sh_addr_str}"),
@@ -751,7 +1099,9 @@ pub fn verify_btc_msc_preflight(input: &BtcMscPreflightInput) -> SafetyReceipt {
         ),
         checks,
         external_risks,
-    )
+    );
+    receipt.swap_id_hex = Some(hex::encode(&input.swap_id));
+    receipt
 }
 
 // ===========================================================================
@@ -767,6 +1117,49 @@ pub struct ObservedEvmEscrowState {
     pub stage: EvmSwapStage,
     pub escrow_runtime_code_hash: [u8; 32],
     pub escrow_code_non_empty: bool,
+    /// True if deployed escrow runtime bytecode contains EIP-1167 proxy prefix or
+    /// `DELEGATECALL`/`CALLCODE`/`SELFDESTRUCT` (upgradeable/mutable proxy trap).
+    pub escrow_has_proxy_or_mutable_opcodes: bool,
+    /// True if the ERC-20 stablecoin contract reports `paused() == true`.
+    pub token_paused: bool,
+    /// True if `evm_depositor` is blacklisted (`isBlackListed` / `isBlacklisted`).
+    pub depositor_blacklisted: bool,
+    /// True if `evm_recipient` is blacklisted (`isBlackListed` / `isBlacklisted`).
+    pub recipient_blacklisted: bool,
+    /// True if the escrow contract itself is blacklisted (`isBlackListed` / `isBlacklisted`).
+    pub escrow_blacklisted: bool,
+    /// Optional on-chain ERC-20 `decimals()` reading (verified against pinned decimals when present).
+    pub observed_token_decimals: Option<u8>,
+    /// Optional on-chain ERC-20 `balanceOf(escrow)` reading (verified `>= evm_amount_atomic` when present).
+    pub observed_escrow_token_balance: Option<u128>,
+}
+
+impl ObservedEvmEscrowState {
+    /// Construct a clean non-proxy, non-paused, non-blacklisted snapshot for offline verification/tests.
+    pub fn clean_immutable(
+        chain_id: u64,
+        finalized_block_number: u64,
+        finalized_block_timestamp: u64,
+        stage: EvmSwapStage,
+        escrow_runtime_code_hash: [u8; 32],
+        escrow_code_non_empty: bool,
+    ) -> Self {
+        Self {
+            chain_id,
+            finalized_block_number,
+            finalized_block_timestamp,
+            stage,
+            escrow_runtime_code_hash,
+            escrow_code_non_empty,
+            escrow_has_proxy_or_mutable_opcodes: false,
+            token_paused: false,
+            depositor_blacklisted: false,
+            recipient_blacklisted: false,
+            escrow_blacklisted: false,
+            observed_token_decimals: None,
+            observed_escrow_token_balance: None,
+        }
+    }
 }
 
 /// Complete pre-flight verification input for a **BTC Taproot <-> Arbitrum One USDT / EVM** swap.
@@ -787,9 +1180,14 @@ pub struct BtcUsdtArbPreflightInput {
     pub csv_btc_blocks: u32,
     pub evm_depositor: [u8; 20],
     pub evm_recipient: [u8; 20],
-    pub btc_locker_internal_xonly: [u8; 32],
+    /// Compressed secp256k1 pubkey of the BTC locker (Bob) for BIP-327 2-of-2 MuSig2 KeyAgg.
+    pub btc_locker_pubkey: [u8; 33],
+    /// Compressed secp256k1 pubkey of the EVM depositor (Alice) for BIP-327 2-of-2 MuSig2 KeyAgg.
+    pub evm_depositor_btc_pubkey: [u8; 33],
     pub btc_locker_refund_xonly: [u8; 32],
     pub btc_refund_dest_address: String,
+    /// Optional presented BTC P2TR address; when set, MUST match the BIP-327 MuSig2 derived descriptor.
+    pub expected_btc_p2tr_address: Option<String>,
     pub adaptor_point_t: AffinePoint,
     pub evm_refund_point_r: AffinePoint,
     pub now_unix: u64,
@@ -802,12 +1200,18 @@ pub struct BtcUsdtArbPreflightInput {
     pub observed_evm_state: Option<ObservedEvmEscrowState>,
 }
 
-/// Fetch [`ObservedEvmEscrowState`] live from an Arbitrum/EVM JSON-RPC endpoint (supports SOCKS5/Tor).
-pub fn fetch_live_evm_escrow_state(
+/// Fetch [`ObservedEvmEscrowState`] live from an Arbitrum/Base/Ethereum JSON-RPC endpoint
+/// (supports SOCKS5/Tor), including immutable bytecode proxy scan, stage, and optional
+/// ERC-20 freeze/blacklist/pause/decimals/balance checks when `asset != [0; 20]`.
+#[allow(clippy::too_many_arguments)]
+pub fn fetch_live_evm_escrow_state_for_swap(
     rpc_url: &str,
     socks5_proxy: Option<&str>,
     evm_chain_id: u64,
     escrow: &[u8; 20],
+    asset: &[u8; 20],
+    depositor: &[u8; 20],
+    recipient: &[u8; 20],
     swap_id: &[u8; 32],
 ) -> Result<ObservedEvmEscrowState, SwapError> {
     let chain = chain_by_id(evm_chain_id)
@@ -823,27 +1227,62 @@ pub fn fetch_live_evm_escrow_state(
     };
     let blk = rpc.eth_get_block_by_tag(tag)?;
 
-    // Fetch deployed runtime bytecode via `eth_getCode`
-    let code_params = format!(r#"["0x{}","{tag}"]"#, hex::encode(escrow));
-    let code_resp = rpc.call_raw("eth_getCode", &code_params)?;
-    if code_resp.contains(r#""error""#) && !code_resp.contains(r#""error":null"#) && !code_resp.contains(r#""error": null"#) {
-        return Err(SwapError::Rpc(format!("eth_getCode RPC error: {code_resp}")));
-    }
-    let code_hex = extract_json_str_local(&code_resp, "result")
-        .ok_or_else(|| SwapError::Rpc(format!("missing result in eth_getCode: {code_resp}")))?;
-    let stripped = code_hex
-        .strip_prefix("0x")
-        .or_else(|| code_hex.strip_prefix("0X"))
-        .unwrap_or(&code_hex);
-    let code_bytes = if stripped.is_empty() {
-        Vec::new()
-    } else {
-        hex::decode(stripped).map_err(|e| SwapError::Rpc(format!("invalid eth_getCode hex: {e}")))?
-    };
+    let code_bytes = rpc.eth_get_code(escrow, tag)?;
     let code_hash = keccak256(&code_bytes);
+    let escrow_has_proxy_or_mutable_opcodes =
+        !code_bytes.is_empty() && detect_proxy_or_mutable_opcodes(&code_bytes).is_err();
 
     let stage_raw = rpc.eth_call(escrow, &abi_encode_swaps_query(swap_id), tag)?;
     let stage = EvmSwapStage::from_abi_word(&stage_raw)?;
+
+    let mut token_paused = false;
+    let mut depositor_blacklisted = false;
+    let mut recipient_blacklisted = false;
+    let mut escrow_blacklisted = false;
+    let mut observed_token_decimals = None;
+    let mut observed_escrow_token_balance = None;
+
+    if *asset != [0u8; 20] {
+        let mut adapter = EvmAdapter::new(evm_chain_id, rpc_url.to_string(), *escrow)?;
+        if let Some(px) = socks5_proxy {
+            adapter = adapter.with_socks5_proxy(px.to_string());
+        }
+        match adapter.check_token_freeze_and_pause(asset, depositor, recipient, escrow, tag) {
+            Ok(health) => {
+                observed_token_decimals = health.decimals;
+            }
+            Err(SwapError::InvalidState(msg)) => {
+                if msg.contains("PAUSED") {
+                    token_paused = true;
+                } else if msg.contains("depositor") {
+                    depositor_blacklisted = true;
+                } else if msg.contains("recipient") {
+                    recipient_blacklisted = true;
+                } else if msg.contains("escrow") {
+                    escrow_blacklisted = true;
+                } else {
+                    return Err(SwapError::InvalidState(msg));
+                }
+            }
+            Err(SwapError::InvalidProof(msg)) if msg.contains("decimals()") => {
+                // Capture actual decimals so preflight emits a clean FAIL invariant rather than transport error.
+                if let Ok(raw) = rpc.eth_call(
+                    asset,
+                    &crate::adapter::evm_rpc::abi_encode_erc20_decimals(),
+                    tag,
+                ) {
+                    if let Ok(d) = crate::adapter::evm_rpc::decode_abi_u64(&raw) {
+                        observed_token_decimals = Some(d.min(u8::MAX as u64) as u8);
+                    }
+                }
+            }
+            Err(e) => return Err(e),
+        }
+        if let Ok(bal) = adapter.query_erc20_balance_at(asset, escrow, tag) {
+            observed_escrow_token_balance = Some(bal);
+        }
+    }
+
     Ok(ObservedEvmEscrowState {
         chain_id: observed_chain_id,
         finalized_block_number: blk.number,
@@ -851,46 +1290,41 @@ pub fn fetch_live_evm_escrow_state(
         stage,
         escrow_runtime_code_hash: code_hash,
         escrow_code_non_empty: !code_bytes.is_empty(),
+        escrow_has_proxy_or_mutable_opcodes,
+        token_paused,
+        depositor_blacklisted,
+        recipient_blacklisted,
+        escrow_blacklisted,
+        observed_token_decimals,
+        observed_escrow_token_balance,
     })
 }
 
-fn extract_json_str_local(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let pos = json.find(&needle)?;
-    let rest = &json[pos + needle.len()..];
-    let colon = rest.find(':')?;
-    let after = rest[colon + 1..].trim_start();
-    if !after.starts_with('"') {
-        return None;
-    }
-    let bytes = after.as_bytes();
-    let mut i = 1usize;
-    let mut out = String::new();
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            out.push(bytes[i + 1] as char);
-            i += 2;
-        } else if bytes[i] == b'"' {
-            return Some(out);
-        } else {
-            out.push(bytes[i] as char);
-            i += 1;
-        }
-    }
-    None
+/// Fetch [`ObservedEvmEscrowState`] live from an Arbitrum/EVM JSON-RPC endpoint (supports SOCKS5/Tor).
+pub fn fetch_live_evm_escrow_state(
+    rpc_url: &str,
+    socks5_proxy: Option<&str>,
+    evm_chain_id: u64,
+    escrow: &[u8; 20],
+    swap_id: &[u8; 32],
+) -> Result<ObservedEvmEscrowState, SwapError> {
+    fetch_live_evm_escrow_state_for_swap(
+        rpc_url,
+        socks5_proxy,
+        evm_chain_id,
+        escrow,
+        &[0u8; 20],
+        &[0u8; 20],
+        &[0u8; 20],
+        swap_id,
+    )
 }
 
 fn canonical_asset_label(chain_id: u64, asset: &[u8; 20]) -> Option<&'static str> {
     if *asset == [0u8; 20] {
         return Some("Native ETH");
     }
-    match (chain_id, *asset) {
-        (42161, CANONICAL_ARBITRUM_ONE_USDT) => Some("Canonical Arbitrum One USDT (USDT0)"),
-        (42161, CANONICAL_ARBITRUM_ONE_USDC) => Some("Canonical Arbitrum One USDC"),
-        (1, CANONICAL_ETHEREUM_USDT) => Some("Canonical Ethereum Mainnet USDT"),
-        (1, CANONICAL_ETHEREUM_USDC) => Some("Canonical Ethereum Mainnet USDC"),
-        _ => None,
-    }
+    canonical_evm_asset(chain_id, asset).map(|a| a.label)
 }
 
 /// Run all pre-flight safety checks for a **BTC Taproot <-> Arbitrum One USDT / EVM** swap.
@@ -999,11 +1433,8 @@ pub fn verify_btc_usdt_arb_preflight(input: &BtcUsdtArbPreflightInput) -> Safety
         ));
     }
 
-    // 4. Keys, secp256k1 commitments & symmetric rogue-key guard
+    // 4. Keys, secp256k1 commitments & BIP-327 MuSig2 KeyAgg anti-rogue-key guard (SWAP-C1)
     let mut crypto_errs: Vec<String> = Vec::new();
-    if AffinePoint::lift_x(&input.btc_locker_internal_xonly).is_none() {
-        crypto_errs.push("btc_locker_internal_xonly off-curve".into());
-    }
     if AffinePoint::lift_x(&input.btc_locker_refund_xonly).is_none() {
         crypto_errs.push("btc_locker_refund_xonly off-curve".into());
     }
@@ -1021,18 +1452,35 @@ pub fn verify_btc_usdt_arb_preflight(input: &BtcUsdtArbPreflightInput) -> Safety
         }
     }
     let t_xonly = input.adaptor_point_t.x_only_bytes();
-    let agg_x_opt = if input.btc_locker_internal_xonly == t_xonly {
-        None
-    } else {
-        agg_internal_xonly(&input.btc_locker_internal_xonly, input.adaptor_point_t)
-    };
-    let agg_x_ok = match agg_x_opt {
-        Some(ax) if ax != input.btc_locker_internal_xonly && ax != t_xonly => Some(ax),
-        _ => {
-            crypto_errs.push(
-                "Taproot aggregate internal key collapsed or doubled (P_locker == T, P_agg == P_locker, P_agg == T, or infinity)"
-                    .into(),
-            );
+    let agg_x_ok = match musig2_key_agg(input.btc_locker_pubkey, input.evm_depositor_btc_pubkey) {
+        Ok(key_agg) => {
+            let bob_x: [u8; 32] = key_agg.bob_pubkey[1..33].try_into().unwrap();
+            let alice_x: [u8; 32] = key_agg.alice_pubkey[1..33].try_into().unwrap();
+            if t_xonly == bob_x
+                || t_xonly == alice_x
+                || t_xonly == key_agg.agg_internal_xonly
+            {
+                crypto_errs.push(
+                    "adaptor_point_t collides with bob_pubkey, alice_pubkey, or MuSig2 agg_internal_xonly"
+                        .into(),
+                );
+                None
+            } else if input.btc_locker_refund_xonly == bob_x
+                || input.btc_locker_refund_xonly == alice_x
+                || input.btc_locker_refund_xonly == t_xonly
+                || input.btc_locker_refund_xonly == key_agg.agg_internal_xonly
+            {
+                crypto_errs.push(
+                    "btc_locker_refund_xonly must differ from alice_x, bob_x, adaptor T, and MuSig2 aggregate"
+                        .into(),
+                );
+                None
+            } else {
+                Some(key_agg.agg_internal_xonly)
+            }
+        }
+        Err(e) => {
+            crypto_errs.push(format!("BIP-327 MuSig2 KeyAgg failed: {e}"));
             None
         }
     };
@@ -1040,7 +1488,7 @@ pub fn verify_btc_usdt_arb_preflight(input: &BtcUsdtArbPreflightInput) -> Safety
         checks.push(SafetyCheck::pass(
             "commitments_and_rogue_key_guard",
             format!(
-                "distinct claim/refund secp256k1 commitments verified; aggregate P2TR key {}.. non-degenerate",
+                "distinct claim/refund secp256k1 commitments verified; BIP-327 MuSig2 P2TR internal key {}.. non-degenerate",
                 hex::encode(&agg_x_ok.unwrap()[..8])
             ),
         ));
@@ -1136,11 +1584,19 @@ pub fn verify_btc_usdt_arb_preflight(input: &BtcUsdtArbPreflightInput) -> Safety
             ));
         }
 
-        // 6b. Deployed escrow bytecode check (non-empty + pinned hash if provided)
+        // 6b. Deployed escrow bytecode check (non-empty + non-proxy + pinned hash)
         if !obs.escrow_code_non_empty {
             checks.push(SafetyCheck::fail(
                 "immutable_escrow_bytecode_pin",
                 format!("escrow 0x{} has empty runtime bytecode (EOA / undeployed)", hex::encode(&input.escrow)),
+            ));
+        } else if obs.escrow_has_proxy_or_mutable_opcodes {
+            checks.push(SafetyCheck::fail(
+                "immutable_escrow_bytecode_pin",
+                format!(
+                    "CRITICAL: escrow 0x{} contains upgradeable proxy or mutable opcodes (EIP-1167/DELEGATECALL/CALLCODE/SELFDESTRUCT); refusing proxy escrow fail-closed",
+                    hex::encode(&input.escrow)
+                ),
             ));
         } else if let Some(expected_hash) = input.expected_escrow_code_hash {
             if obs.escrow_runtime_code_hash != expected_hash {
@@ -1155,7 +1611,7 @@ pub fn verify_btc_usdt_arb_preflight(input: &BtcUsdtArbPreflightInput) -> Safety
             } else {
                 checks.push(SafetyCheck::pass(
                     "immutable_escrow_bytecode_pin",
-                    format!("on-chain escrow runtime bytecode hash matches pinned 0x{}", hex::encode(&expected_hash[..8])),
+                    format!("on-chain immutable escrow runtime bytecode hash matches pinned 0x{}", hex::encode(&expected_hash[..8])),
                 ));
             }
         } else {
@@ -1168,13 +1624,81 @@ pub fn verify_btc_usdt_arb_preflight(input: &BtcUsdtArbPreflightInput) -> Safety
             ));
         }
 
+        // 6b2. Stablecoin blacklist / pause / decimals / escrow balanceOf checks
+        if input.evm_asset != [0u8; 20] {
+            let mut token_errs = Vec::new();
+            if obs.token_paused {
+                token_errs.push("ERC-20 token contract is PAUSED".into());
+            }
+            if obs.depositor_blacklisted {
+                token_errs.push("evm_depositor is BLACKLISTED/frozen on token contract".into());
+            }
+            if obs.recipient_blacklisted {
+                token_errs.push("evm_recipient is BLACKLISTED/frozen on token contract".into());
+            }
+            if obs.escrow_blacklisted {
+                token_errs.push("escrow contract is BLACKLISTED/frozen on token contract".into());
+            }
+            if let (Some(pinned), Some(obs_dec)) = (
+                canonical_evm_asset(input.evm_chain_id, &input.evm_asset),
+                obs.observed_token_decimals,
+            ) {
+                if obs_dec != pinned.decimals {
+                    token_errs.push(format!(
+                        "on-chain decimals()={obs_dec} != pinned {} decimals={}",
+                        pinned.symbol, pinned.decimals
+                    ));
+                }
+            }
+            if let Some(escrow_bal) = obs.observed_escrow_token_balance {
+                if escrow_bal < input.evm_amount_atomic {
+                    token_errs.push(format!(
+                        "escrow balanceOf ({escrow_bal}) < swap amount ({}) — fee-on-transfer or rebasing short deposit",
+                        input.evm_amount_atomic
+                    ));
+                }
+            }
+            if token_errs.is_empty() {
+                checks.push(SafetyCheck::pass(
+                    "stablecoin_blacklist_pause_and_balance",
+                    "ERC-20 token not paused; depositor, recipient, and escrow not blacklisted; pinned decimals and escrow balance verified",
+                ));
+            } else {
+                checks.push(SafetyCheck::fail(
+                    "stablecoin_blacklist_pause_and_balance",
+                    token_errs.join("; "),
+                ));
+            }
+        }
+
+        // 6b3. L2 sequencer freshness check (refuse stale finalized head during sequencer outage)
+        let stall_age = input.now_unix.saturating_sub(obs.finalized_block_timestamp);
+        if stall_age > MAX_EVM_SEQUENCER_STALL_SECS {
+            checks.push(SafetyCheck::fail(
+                "l2_sequencer_freshness",
+                format!(
+                    "L2 sequencer stall detected: finalized block timestamp {} lags local wall-clock {} by {stall_age}s (> max {}s)",
+                    obs.finalized_block_timestamp, input.now_unix, MAX_EVM_SEQUENCER_STALL_SECS
+                ),
+            ));
+        } else {
+            checks.push(SafetyCheck::pass(
+                "l2_sequencer_freshness",
+                format!(
+                    "finalized block timestamp {} is fresh relative to local wall-clock {} (lag {stall_age}s <= {}s)",
+                    obs.finalized_block_timestamp, input.now_unix, MAX_EVM_SEQUENCER_STALL_SECS
+                ),
+            ));
+        }
+
         // 6c. Early-abort `Stage.Pending && finalized_timestamp < t0` closure!
         let irrevocable = match obs.stage {
             EvmSwapStage::Ready => true,
             EvmSwapStage::Pending => obs.finalized_block_timestamp >= input.t0_unix,
             _ => false,
         };
-        let remaining_at_finalized = input.t1_unix.saturating_sub(obs.finalized_block_timestamp);
+        let effective_now = input.now_unix.max(obs.finalized_block_timestamp);
+        let remaining_at_finalized = input.t1_unix.saturating_sub(effective_now);
         if !irrevocable {
             checks.push(SafetyCheck::fail(
                 "early_abort_pending_closure",
@@ -1222,6 +1746,36 @@ pub fn verify_btc_usdt_arb_preflight(input: &BtcUsdtArbPreflightInput) -> Safety
         )
         .map_err(|e| e.to_string())?;
         btc_addr = desc.address.clone();
+        if let Some(ref exp) = input.expected_btc_p2tr_address {
+            if exp.trim() != desc.address {
+                if let Some(bip327_x) = bip327_a_second_one_agg_xonly(
+                    input.btc_locker_pubkey,
+                    input.evm_depositor_btc_pubkey,
+                ) {
+                    if bip327_x != ax {
+                        if let Ok(bip327_desc) = TaprootLockDescriptor::derive(
+                            input.btc_network,
+                            bip327_x,
+                            input.btc_locker_refund_xonly,
+                            input.csv_btc_blocks,
+                        ) {
+                            if exp.trim() == bip327_desc.address {
+                                return Err(format!(
+                                    "presented BTC P2TR '{}' uses BIP-327 a_second=1 KeyAgg encoding, incompatible with this swap engine's MuSig2 wire format '{}'",
+                                    exp.trim(),
+                                    desc.address
+                                ));
+                            }
+                        }
+                    }
+                }
+                return Err(format!(
+                    "presented BTC P2TR address '{}' != MuSig2 derived '{}'",
+                    exp.trim(),
+                    desc.address
+                ));
+            }
+        }
         let dest = Address::parse(input.btc_refund_dest_address.trim())
             .map_err(|e| format!("invalid BTC refund dest: {e}"))?;
         let expected_wire = taproot_to_wire_network(input.btc_network);
@@ -1250,7 +1804,7 @@ pub fn verify_btc_usdt_arb_preflight(input: &BtcUsdtArbPreflightInput) -> Safety
                 negated_t: false,
             },
             maker_refund_sk: None,
-            agg_internal_claim: true,
+            agg_internal_claim: false,
         };
         let tx = leg.refund_tx_template().map_err(|e| e.to_string())?;
         let sh = leg.refund_sighash().map_err(|e| e.to_string())?;

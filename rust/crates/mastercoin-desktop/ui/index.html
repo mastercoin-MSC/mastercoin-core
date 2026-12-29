@@ -36,16 +36,43 @@
       </div>
 
       <nav class="nav" role="tablist">
-        <button class="nav-btn active" data-view="overview" type="button">Home</button>
-        <button class="nav-btn" data-view="send" type="button">Send</button>
-        <button class="nav-btn" data-view="exchange" type="button">Exchange</button>
-        <button class="nav-btn" data-view="hardware" type="button">Hardware &amp; Signers</button>
-        <button class="nav-btn nav-advanced" data-view="quantum-wizard" type="button">Quantum Wizard</button>
-        <button class="nav-btn" data-view="contacts" type="button">Contacts</button>
+        <button class="nav-btn active" data-view="overview" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M3 10.5L12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>
+          <span>Home</span>
+        </button>
+        <button class="nav-btn" data-view="send" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M22 2L11 13"/><path d="M22 2l-7 20-4-9-9-4z"/></svg>
+          <span>Send</span>
+        </button>
+        <button class="nav-btn" data-view="exchange" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M7 16V4m0 0L3 8m4-4l4 4"/><path d="M17 8v12m0 0l4-4m-4 4l-4-4"/></svg>
+          <span>Exchange</span>
+        </button>
+        <button class="nav-btn" data-view="hardware" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>
+          <span>Hardware &amp; Signers</span>
+        </button>
+        <button class="nav-btn nav-advanced" data-view="quantum-wizard" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 2l3 7h7l-5.5 4.5L18.5 21 12 16.5 5.5 21l2-7.5L2 9h7z"/></svg>
+          <span>Quantum Wizard</span>
+        </button>
+        <button class="nav-btn" data-view="contacts" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+          <span>Contacts</span>
+        </button>
         <div class="nav-section nav-advanced">Protocol Tools</div>
-        <button class="nav-btn nav-advanced" data-view="l1" type="button">L1 Mastercoin</button>
-        <button class="nav-btn nav-advanced" data-view="shielded" type="button">Shielded Layer</button>
-        <button class="nav-btn nav-advanced" data-view="commerce" type="button">Commerce &amp; Swap</button>
+        <button class="nav-btn nav-advanced" data-view="l1" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
+          <span>L1 Mastercoin</span>
+        </button>
+        <button class="nav-btn nav-advanced" data-view="shielded" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+          <span>Shielded Layer</span>
+        </button>
+        <button class="nav-btn nav-advanced" data-view="commerce" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="9" cy="21" r="1"/><circle cx="20" cy="21" r="1"/><path d="M1 1h4l2.68 13.39a2 2 0 0 0 2 1.61h9.72a2 2 0 0 0 2-1.61L23 6H6"/></svg>
+          <span>Commerce &amp; Swap</span>
+        </button>
       </nav>
 
       <div class="sidebar-footer">
@@ -57,6 +84,25 @@
     </aside>
 
     <main class="main">
+      <div class="top-utility-bar" role="toolbar" aria-label="Quick Wallet Controls">
+        <div class="top-utility-left">
+          <span class="badge cyan" id="platform-badge">Desktop · Loopback Only</span>
+          <button class="cmdk-trigger" id="btn-open-cmdk" type="button" title="Open Command Palette (Ctrl+K)">
+            <span>Quick Jump &amp; Actions…</span>
+            <span class="kbd">Ctrl+K</span>
+          </button>
+          <span class="clipboard-countdown-pill" id="clipboard-countdown-pill" style="display:none;">
+            <span id="clipboard-countdown-text">Clipboard clears in 60s</span>
+            <button id="btn-clear-clipboard-now" type="button">Clear Now</button>
+          </span>
+        </div>
+        <div class="top-utility-right">
+          <button class="icon-btn" id="btn-open-uri-modal" type="button" title="Paste a mastercoin:// or bitcoin: payment link">Pay Link</button>
+          <button class="icon-btn" id="btn-privacy-mask" type="button" title="Hide or show balances (Ctrl+H)">Hide Balances</button>
+          <button class="icon-btn" id="btn-theme-toggle" type="button" title="Switch Dark / Light theme">Light Mode</button>
+          <button class="icon-btn" id="btn-shortcuts-help" type="button" title="Keyboard shortcuts (?)">?</button>
+        </div>
+      </div>
       <!-- OVERVIEW -->
       <section class="view active" id="view-overview">
         <header class="view-header">
@@ -170,6 +216,7 @@
           </div>
 
           <p class="muted" id="onb-status" style="margin:4px 0 0;"></p>
+          <div class="experimental-foot">Experimental software — test on Signet/Stagenet first, verify checksums, and back up your 24-word recovery phrase offline.</div>
         </article>
 
         <article class="card portfolio-card">
@@ -1370,7 +1417,54 @@
           <p class="muted" id="bak-modal-status" style="margin:8px 0 0;"></p>
         </div>
       </div>
-      <div id="toast-root"></div>
+      <div class="modal-overlay" id="cmdk-modal" style="display:none;" role="dialog" aria-modal="true" aria-label="Command Palette">
+        <div class="modal-card cmdk-card">
+          <input class="cmdk-input" id="cmdk-input" type="text" autocomplete="off" spellcheck="false" placeholder="Jump to view or run action (e.g. send, receive, lock, theme, uri)…" />
+          <div class="cmdk-list" id="cmdk-list" role="listbox"></div>
+          <div class="row" style="justify-content:space-between; margin-top:10px;">
+            <span class="muted" style="font-size:11.5px;">Use <span class="kbd">↑</span> <span class="kbd">↓</span> and <span class="kbd">Enter</span> · <span class="kbd">Esc</span> to close</span>
+            <button class="btn secondary btn-compact" id="btn-cmdk-close" type="button">Close</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-overlay" id="uri-modal" style="display:none;" role="dialog" aria-modal="true" aria-label="Open Payment URI">
+        <div class="modal-card">
+          <h2 style="margin:0;">Open Payment Link</h2>
+          <p class="muted" style="margin:4px 0 12px;">Paste a <code>mastercoin:</code> or <code>bitcoin:</code> payment URI. Network match and safety rules are verified before loading Send Studio.</p>
+          <label class="field">
+            <span>Payment URI</span>
+            <input id="quick-uri-input" type="text" autocomplete="off" spellcheck="false" placeholder="mastercoin:msc1…?asset=1&amp;amount=100000000" />
+          </label>
+          <div class="row" style="margin-top:12px;">
+            <button class="btn" id="btn-quick-uri-apply" type="button">Verify &amp; Load in Send</button>
+            <button class="btn secondary" id="btn-quick-uri-close" type="button">Cancel</button>
+          </div>
+          <p class="muted" id="quick-uri-status" style="margin:8px 0 0;"></p>
+        </div>
+      </div>
+
+      <div class="modal-overlay" id="shortcuts-modal" style="display:none;" role="dialog" aria-modal="true" aria-label="Keyboard Shortcuts">
+        <div class="modal-card">
+          <h2 style="margin:0;">Keyboard Shortcuts</h2>
+          <p class="muted" style="margin:4px 0 12px;">Fast sovereign keyboard controls for Windows, Linux, and macOS Desktop.</p>
+          <div class="shortcut-grid">
+            <span>Command Palette (quick jump &amp; actions)</span><span class="kbd">Ctrl+K</span>
+            <span>Hide / Show Balances (privacy mask)</span><span class="kbd">Ctrl+H</span>
+            <span>Lock Wallet &amp; Zeroize Keys</span><span class="kbd">Alt+L</span>
+            <span>Switch Dark / Light Theme</span><span class="kbd">Alt+T</span>
+            <span>Open Receive &amp; QR Modal</span><span class="kbd">Alt+R</span>
+            <span>Paste Payment Link (mastercoin://)</span><span class="kbd">Alt+U</span>
+            <span>Jump to Home / Send / Exchange / Hardware / Contacts</span><span class="kbd">Alt+1 … 5</span>
+            <span>Show Keyboard Shortcuts</span><span class="kbd">?</span>
+            <span>Close Active Modal</span><span class="kbd">Esc</span>
+          </div>
+          <div class="row" style="margin-top:10px;">
+            <button class="btn secondary" id="btn-shortcuts-close" type="button">Close</button>
+          </div>
+        </div>
+      </div>
+      <div id="toast-root" aria-live="polite"></div>
     </main>
   </div>
   <script src="/app.js"></script>

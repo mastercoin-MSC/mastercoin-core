@@ -42,7 +42,8 @@ reviewed. You're welcome to say in the issue thread that you're working on
 something; it helps others coordinate, but it isn't a reservation — and the
 same goes for any maintainer or automated work you see on an issue: it stays
 open to everyone until a PR lands. Want to team up? Coordinate in the issue
-thread or Discussions before submitting.
+thread, in Discussions, or in `#contributors` on the official Mastercoin
+Discord (see *Where to ask* below) before submitting.
 
 Every PR gets CI on its exact head and an independent QA verdict with test
 counts, posted on the PR — the author doesn't grade their own work, and
@@ -91,12 +92,19 @@ Where to start & codebase layout
 You do **not** need to build the full C++ daemon if you are working purely on
 the Rust workspace, tooling, or documentation:
 
-- **`rust/crates/` (`std`-only Rust workspace — fastest newcomer entry):**
-  12 crates with **zero external `crates.io` dependencies** (`mastercoin-wire`,
-  `mastercoin-tx`, `mastercoin-proxy`, `mastercoin-indexer`,
-  `mastercoin-escrow`, `mastercoin-sponsor`, `mastercoin-issuer`,
-  `mastercoin-shielded`, `mastercoin-swap`, `mastercoin-desktop`,
-  `mastercoin-mcp`, `mastercoin-mobile-ffi`). Builds and tests offline in seconds with standard `cargo`.
+- **`rust/crates/` (23-crate Rust workspace — fastest newcomer entry):**
+  18 pure-`std` crates with **zero external `crates.io` dependencies**
+  (`mastercoin-wire`, `mastercoin-tx`, `mastercoin-proxy`,
+  `mastercoin-indexer`, `mastercoin-escrow`, `mastercoin-channel-escrow`,
+  `mastercoin-sponsor`, `mastercoin-issuer`, `mastercoin-shielded`,
+  `mastercoin-swap`, `mastercoin-desktop`, `mastercoin-mcp`,
+  `mastercoin-mobile-ffi`, `mastercoin-pqsb`, `mastercoin-wasm`,
+  `mastercoin-hyperliquid`, `mastercoin-perps`, `mastercoin-badge`) plus
+  5 isolated Plonky3 STARK boundary crates (`mastercoin-stark`,
+  `mastercoin-ledger-core`, `mastercoin-consensus-ffi`,
+  `mastercoin-private-sender`, `mastercoin-batcher`, pinned in
+  `rust/Cargo.lock` and enforced by
+  `contrib/mastercoin/tools/audit_codebase_cohesion.py`).
 - **`contrib/mastercoin/`:** Hybrid-PQ shielded proof-of-concept (`poc/`,
   `poc-rs/`), QSB GPU grinders (`qsb/`), Web UI assets (`ui/`), and
   verification tools (`tools/regtest_rust_e2e.py`,
@@ -239,14 +247,23 @@ Pull request flow & review classes
 4. **Focused commits with DCO sign-off:** Keep each PR scoped to one logical
    change, explain *why* in commit messages, and sign off every commit with
    `git commit -s`.
-5. **Two merge paths:**
-   - **Fast lane (`rust/`, `contrib/mastercoin/`, tests, docs):** Non-consensus
-     pull requests with green CI suites and independent adversarial QA follow a
-     faster review and merge path.
-   - **Consensus & core (`src/`, activation rules, `.github/workflows/`,
-     release config):** Always requires thorough peer review plus explicit
-     maintainer review and approval. Bug fixes should include a regression test
-     that fails before the fix and passes after it.
+5. **Tiered merge classes:**
+   - **Fast lane (docs, `contrib/`, `web/`, `mobile/`, `sdk/`, tests,
+     non-crypto `rust/`):** Auto-merges on **green CI + 1 independent
+     non-author QA PASS**.
+   - **2-of-2 distinct-lineage lane (crypto/fund-safety Rust, non-consensus
+     `src/` such as Qt UI / read-only RPCs / RPC bounds / snapshot parser,
+     `depends/`, and `.github/` CI):** Auto-merges on **green CI + 2-of-2
+     distinct-lineage QA PASS** (zero routine maintainer click required). Bug
+     fixes should include a regression test that fails before the fix and
+     passes after it.
+   - **Superseded / stale PR hygiene:** Provably superseded or stale PRs may
+     be closed automatically with the exact replacing PR/commit on `main`
+     cited.
+   - **Maintainer-only (`@voantony` alone):** L1 consensus parsing,
+     validation, or state rules; activation height changes
+     (`NEVER_ACTIVATED_BLOCK` → live height); GPG-signed `v*` tags and
+     GitHub Releases; mainnet funds/transactions; and direct `main` pushes.
 
 AI-assisted contributions
 -------------------------
@@ -326,14 +343,27 @@ Review club & dev calls
 - **Monthly PR review club:** a monthly thread in GitHub Discussions where
   contributors review open PRs together and learn the review process.
 - **Dev calls:** short developer calls will start once there are regular
-  outside contributors; they will be announced in Discussions.
+  outside contributors; they will be announced in Discussions and in
+  `#announcements` on the official Mastercoin Discord.
 
 Where to ask
 ------------
 
-All project communication happens in the open on GitHub so decisions and
-rationale stay searchable for future contributors (there is no separate IRC,
-Discord, or mailing list for this repository):
+Project decisions and rationale stay in the open on GitHub so they remain
+searchable for future contributors. The official Mastercoin Discord is the
+project's community and real-time coordination space; GitHub Issues and
+Discussions remain the searchable record for proposals, decisions, and
+rationale:
+
+- **Official Mastercoin Discord:**
+  [https://discord.gg/MDj3gHpMA9](https://discord.gg/MDj3gHpMA9) — a permanent
+  invite (never expires, unlimited uses) that lands in `#general`:
+  - **`#announcements`** — releases, live Signet/mainnet milestones,
+    security advisories (read-only)
+  - **`#general`** — introductions, protocol discussion, community Q&A
+  - **`#engineering`** — Mastercoin Core, Plonky3 STARK shielded transfers,
+    MCQR post-quantum signatures, trustless swaps, MCP & wallet tooling
+  - **`#contributors`** — onboarding, `good first issue` help, PR reviews
 
 - **Protocol review, v2 spec RFC critique, architecture Q&A & newcomer help:**
   [GitHub Discussions](https://github.com/mastercoin-MSC/mastercoin-core/discussions)

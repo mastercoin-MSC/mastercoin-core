@@ -576,16 +576,62 @@ impl ShieldedPoolState {
         lock_bytes: &[u8],
         write_wal: bool,
     ) -> Result<[u8; 32], String> {
-        const MAX_POOL_SWAP_RECORDS: usize = 1024;
-
         let lock = ShieldedAdaptorLockM2::deserialize(lock_bytes)?;
         if self.swaps.contains_key(&lock.swap_id) {
             return Err("swap_id already exists".into());
         }
+        if lock.refund_epoch <= self.epoch {
+            return Err(format!(
+                "refund_epoch ({}) must be strictly after current pool epoch ({})",
+                lock.refund_epoch, self.epoch
+            ));
+        }
+        for (i, inp) in lock.claim_tx_unsigned.inputs.iter().enumerate() {
+            if self.nullifiers.contains(&inp.nullifier)
+                || self.pending_nullifiers.contains(&inp.nullifier)
+            {
+                return Err(format!(
+                    "swap input {} nullifier already spent or queued",
+                    i
+                ));
+            }
+        }
+        let ring_pts = self.ring_points()?;
+        let (claim_digest, refund_digest, claim_balance_pt) = verify_shielded_adaptor_lock(
+            &ring_pts,
+            &self.pool_id,
+            &self.allowed_assets,
+            self.decoy_ring_size,
+            &lock,
+        )?;
+
+        self.commit_verified_swap_lock(
+            lock_bytes,
+            lock,
+            claim_digest,
+            refund_digest,
+            claim_balance_pt,
+            write_wal,
+        )
+    }
+
+    /// Re-check mutable pool invariants under lock and commit a swap lock whose
+    /// expensive ZK proof was already verified off-lock (MSC-MED-03).
+    fn commit_verified_swap_lock(
+        &mut self,
+        lock_bytes: &[u8],
+        lock: ShieldedAdaptorLockM2,
+        claim_digest: [u8; 32],
+        refund_digest: [u8; 32],
+        claim_balance_pt: AffinePoint,
+        write_wal: bool,
+    ) -> Result<[u8; 32], String> {
+        const MAX_POOL_SWAP_RECORDS: usize = 1024;
+
+        if self.swaps.contains_key(&lock.swap_id) {
+            return Err("swap_id already exists".into());
+        }
         let evict_key = if self.swaps.len() >= MAX_POOL_SWAP_RECORDS {
-            // Deterministically select one settled swap record (preferring Refunded, then Claimed)
-            // in canonical BTreeMap key order, but do NOT mutate `self.swaps` until all ZK checks
-            // and WAL persistence succeed so invalid requests never mutate live `state_root()`.
             let candidate = self
                 .swaps
                 .iter()
@@ -623,14 +669,6 @@ impl ShieldedPoolState {
         for (i, inp) in lock.refund_tx.inputs.iter().enumerate() {
             self.ensure_ring_not_exited(i, &inp.ring_indices)?;
         }
-        let ring_pts = self.ring_points()?;
-        let (claim_digest, refund_digest, claim_balance_pt) = verify_shielded_adaptor_lock(
-            &ring_pts,
-            &self.pool_id,
-            &self.allowed_assets,
-            self.decoy_ring_size,
-            &lock,
-        )?;
 
         if write_wal {
             if let Some(ref path) = self.wal_path {
@@ -866,7 +904,7 @@ impl ShieldedPoolState {
             self.exit_registry.clone()
         };
         let bind_idx = staged_reg
-            .bind(&commitment, &vault_outpoint, vault.denomination_sats())
+            .bind_vault(&commitment, &vault_outpoint, &vault)
             .map_err(|e| format!("vault bind refused: {e}"))?;
 
         if write_wal {
@@ -1098,7 +1136,15 @@ impl ShieldedPoolState {
                 }
             }
             for swap_id in doomed_swaps {
-                self.swaps.remove(&swap_id);
+                if let Some(rec) = self.swaps.remove(&swap_id) {
+                    // Release the unsettled Locked swap's reserved input nullifiers so an
+                    // innocent Maker whose note merely used the L1-exited vault as a decoy
+                    // can re-spend with a fresh ring. Any real L1-exited note itself remains
+                    // permanently blocked by `self.l1_exited_note_indices` / `ensure_ring_not_exited`.
+                    for inp in &rec.lock.claim_tx_unsigned.inputs {
+                        self.nullifiers.remove(&inp.nullifier);
+                    }
+                }
             }
         }
 
@@ -1691,27 +1737,46 @@ fn handle_pool_http(
     }
 
     if req_line.starts_with("POST /v2/swap/lock ") {
+        let Some(_permit) = conn_cap.try_acquire_for_peer(peer_ip) else {
+            transfer_pacer.wait_from_until_stopped(started_at, Duration::ZERO, stop);
+            write_pool_503(stream);
+            return;
+        };
         let (status, resp) = process_swap_lock(&body, state);
-        transfer_pacer.wait_from(started_at);
+        transfer_pacer.wait_from_until_stopped(started_at, Duration::ZERO, stop);
         write_json(stream, status, &resp);
         return;
     }
 
     if req_line.starts_with("POST /v2/swap/claim ") {
+        let Some(_permit) = conn_cap.try_acquire_for_peer(peer_ip) else {
+            transfer_pacer.wait_from_until_stopped(started_at, Duration::ZERO, stop);
+            write_pool_503(stream);
+            return;
+        };
         let (status, resp) = process_swap_claim(&body, state);
-        transfer_pacer.wait_from(started_at);
+        transfer_pacer.wait_from_until_stopped(started_at, Duration::ZERO, stop);
         write_json(stream, status, &resp);
         return;
     }
 
     if req_line.starts_with("POST /v2/swap/refund ") {
+        let Some(_permit) = conn_cap.try_acquire_for_peer(peer_ip) else {
+            transfer_pacer.wait_from_until_stopped(started_at, Duration::ZERO, stop);
+            write_pool_503(stream);
+            return;
+        };
         let (status, resp) = process_swap_refund(&body, state);
-        transfer_pacer.wait_from(started_at);
+        transfer_pacer.wait_from_until_stopped(started_at, Duration::ZERO, stop);
         write_json(stream, status, &resp);
         return;
     }
 
     if req_line.starts_with("GET /v2/swap/") {
+        let Some(_permit) = conn_cap.try_acquire_for_peer(peer_ip) else {
+            write_pool_503(stream);
+            return;
+        };
         let target = req_line.split_whitespace().nth(1).unwrap_or("");
         let id_hex = target.strip_prefix("/v2/swap/").unwrap_or("");
         let (status, resp) = process_swap_get(id_hex, state);
@@ -1748,8 +1813,110 @@ fn process_swap_lock(
     let Ok(lock_bytes) = hex::decode(&lock_hex) else {
         return ("400 Bad Request", r#"{"error":"invalid lock_hex"}"#.to_string());
     };
-    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-    match st.lock_adaptor_swap(&lock_bytes) {
+    let lock = match ShieldedAdaptorLockM2::deserialize(&lock_bytes) {
+        Ok(l) => l,
+        Err(e) => {
+            return (
+                "400 Bad Request",
+                format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
+            );
+        }
+    };
+
+    // Phase 1 (brief lock): pre-check invariants and snapshot ring points so expensive
+    // ZK verification (`verify_shielded_adaptor_lock`, ~160ms+ CPU) runs off-lock (MSC-MED-03).
+    let (ring_pts, pool_id, allowed_assets, decoy_ring_size) = {
+        let Ok(st) = state.lock() else {
+            return ("500 Internal Server Error", POISONED_STATE_JSON.to_string());
+        };
+        if st.swaps.contains_key(&lock.swap_id) {
+            return (
+                "400 Bad Request",
+                r#"{"error":"swap_id already exists"}"#.to_string(),
+            );
+        }
+        if lock.refund_epoch <= st.epoch {
+            return (
+                "400 Bad Request",
+                format!(
+                    r#"{{"error":"refund_epoch ({}) must be strictly after current pool epoch ({})"}}"#,
+                    lock.refund_epoch, st.epoch
+                ),
+            );
+        }
+        for (i, inp) in lock.claim_tx_unsigned.inputs.iter().enumerate() {
+            if let Err(e) = st.ensure_ring_not_exited(i, &inp.ring_indices) {
+                return (
+                    "400 Bad Request",
+                    format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
+                );
+            }
+            if st.nullifiers.contains(&inp.nullifier)
+                || st.pending_nullifiers.contains(&inp.nullifier)
+            {
+                return (
+                    "400 Bad Request",
+                    format!(
+                        r#"{{"error":"swap input {} nullifier already spent or queued"}}"#,
+                        i
+                    ),
+                );
+            }
+        }
+        for (i, inp) in lock.refund_tx.inputs.iter().enumerate() {
+            if let Err(e) = st.ensure_ring_not_exited(i, &inp.ring_indices) {
+                return (
+                    "400 Bad Request",
+                    format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
+                );
+            }
+        }
+        let ring_pts = match st.ring_points() {
+            Ok(pts) => pts,
+            Err(e) => {
+                return (
+                    "400 Bad Request",
+                    format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
+                );
+            }
+        };
+        (
+            ring_pts,
+            st.pool_id,
+            st.allowed_assets.clone(),
+            st.decoy_ring_size,
+        )
+    };
+
+    // Phase 2 (off-lock): verify Triptych, Bulletproofs+, surjection, and adaptor presig.
+    let (claim_digest, refund_digest, claim_balance_pt) = match verify_shielded_adaptor_lock(
+        &ring_pts,
+        &pool_id,
+        &allowed_assets,
+        decoy_ring_size,
+        &lock,
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                "400 Bad Request",
+                format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
+            );
+        }
+    };
+
+    // Phase 3 (brief re-lock): re-check mutable invariants (TOCTOU guard) and commit.
+    let Ok(mut st) = state.lock() else {
+        return ("500 Internal Server Error", POISONED_STATE_JSON.to_string());
+    };
+    match st.commit_verified_swap_lock(
+        &lock_bytes,
+        lock,
+        claim_digest,
+        refund_digest,
+        claim_balance_pt,
+        true,
+    ) {
         Ok(swap_id) => {
             let resp = format!(
                 r#"{{"ok":true,"swap_id":"{}","epoch":{},"state_root":"{}"}}"#,
@@ -1799,7 +1966,9 @@ fn process_swap_claim(
     let Some(s) = Scalar::from_be_bytes_exact(&s_arr) else {
         return ("400 Bad Request", r#"{"error":"s >= secp256k1 order N"}"#.to_string());
     };
-    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(mut st) = state.lock() else {
+        return ("500 Internal Server Error", POISONED_STATE_JSON.to_string());
+    };
     match st.claim_adaptor_swap(&swap_id, SchnorrProof { r_point, s }) {
         Ok(digest) => {
             let resp = format!(
@@ -1832,7 +2001,9 @@ fn process_swap_refund(
         return ("400 Bad Request", r#"{"error":"swap_id must be 32 bytes"}"#.to_string());
     }
     let swap_id: [u8; 32] = id_v.try_into().unwrap();
-    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(mut st) = state.lock() else {
+        return ("500 Internal Server Error", POISONED_STATE_JSON.to_string());
+    };
     match st.refund_adaptor_swap(&swap_id) {
         Ok(digest) => {
             let resp = format!(
@@ -1862,7 +2033,9 @@ fn process_swap_get(
         return ("400 Bad Request", r#"{"error":"swap_id must be 32 bytes"}"#.to_string());
     }
     let swap_id: [u8; 32] = id_v.try_into().unwrap();
-    let st = state.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(st) = state.lock() else {
+        return ("500 Internal Server Error", POISONED_STATE_JSON.to_string());
+    };
     let Some(rec) = st.swaps.get(&swap_id) else {
         return ("404 Not Found", r#"{"error":"unknown swap_id"}"#.to_string());
     };
@@ -1980,6 +2153,12 @@ fn process_transfer(
                     ),
                 );
             }
+            if let Err(e) = st.ensure_ring_not_exited(i, &inp.ring_indices) {
+                return (
+                    "400 Bad Request",
+                    format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
+                );
+            }
             if st.nullifiers.contains(&inp.nullifier)
                 || st.pending_nullifiers.contains(&inp.nullifier)
             {
@@ -2002,11 +2181,17 @@ fn process_transfer(
         Err(e) => return ("400 Bad Request", format!(r#"{{"error":"{e}"}}"#)),
     };
 
-    // Re-acquire lock briefly to atomically re-check nullifiers (TOCTOU guard) and commit WAL/state.
+    // Re-acquire lock briefly to atomically re-check nullifiers & L1-exited rings (TOCTOU guard) and commit WAL/state.
     let Ok(mut st) = state.lock() else {
         return ("500 Internal Server Error", POISONED_STATE_JSON.to_string());
     };
     for (i, inp) in tx.inputs.iter().enumerate() {
+        if let Err(e) = st.ensure_ring_not_exited(i, &inp.ring_indices) {
+            return (
+                "400 Bad Request",
+                format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
+            );
+        }
         if st.nullifiers.contains(&inp.nullifier)
             || st.pending_nullifiers.contains(&inp.nullifier)
         {
@@ -2055,7 +2240,7 @@ fn process_epoch_submit(
     let Ok(tx_bytes) = hex::decode(&tx_hex) else {
         return ("400 Bad Request", r#"{"error":"invalid tx_hex"}"#.to_string());
     };
-    // Verify heavy M2 proofs OUTSIDE `state.lock()`, then re-check nullifiers atomically on commit.
+    // Verify heavy M2 proofs OUTSIDE `state.lock()`, then re-check nullifiers & L1-exited rings atomically on commit.
     let tx = match ShieldedTransferM2::deserialize(&tx_bytes) {
         Ok(t) => t,
         Err(e) => return ("400 Bad Request", format!(r#"{{"error":"{e}"}}"#)),
@@ -2074,6 +2259,12 @@ fn process_epoch_submit(
                         inp.ring_indices.len(),
                         st.decoy_ring_size
                     ),
+                );
+            }
+            if let Err(e) = st.ensure_ring_not_exited(i, &inp.ring_indices) {
+                return (
+                    "400 Bad Request",
+                    format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
                 );
             }
             if st.nullifiers.contains(&inp.nullifier)
@@ -2102,6 +2293,12 @@ fn process_epoch_submit(
         return ("500 Internal Server Error", POISONED_STATE_JSON.to_string());
     };
     for (i, inp) in tx.inputs.iter().enumerate() {
+        if let Err(e) = st.ensure_ring_not_exited(i, &inp.ring_indices) {
+            return (
+                "400 Bad Request",
+                format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
+            );
+        }
         if st.nullifiers.contains(&inp.nullifier)
             || st.pending_nullifiers.contains(&inp.nullifier)
         {

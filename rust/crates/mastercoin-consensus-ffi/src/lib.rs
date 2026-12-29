@@ -229,9 +229,9 @@ impl Pool {
     /// and full read-only pre-validation (proof included, B-12) run
     /// before any state clone, so a rejected carrier costs no
     /// whole-state/WAL copy; only a pre-validated transfer pays for
-    /// the rollback clone, and any later refusal restores it — an
-    /// infallible assignment, never a whole-WAL replay, and its
-    /// (non-)error is never ignored because there is none.
+    /// the rollback state clone (WAL rollback is O(1) length
+    /// truncation — MSC-MED-01), and an RAII Drop guard restores
+    /// both state and WAL on any error OR panic unwind (MSC-MED-02).
     pub fn apply_wire(
         &mut self,
         wire_bytes: &[u8],
@@ -248,20 +248,26 @@ impl Pool {
         if pre != MCPT_OK {
             return pre;
         }
+        let proof_hash = sha256(&pt.stark_proof);
         let pre_state = self.state.clone();
         let pre_wal_len = self.wal.bytes.len();
         let pre_leaves_len = self.note_leaves.len();
         let is_terminal = pt.statement.mode == PrivateDeltaMode::Unshield
             && self.state.is_terminal_drain_mode();
         let new_cms = pt.statement.new_commitments;
-        let code = self.apply_validated(pt, funding_deposit_id);
-        if code != MCPT_OK {
-            self.state = pre_state;
-            self.wal.bytes.truncate(pre_wal_len);
-            self.note_leaves.truncate(pre_leaves_len);
-        } else if !is_terminal {
-            self.note_leaves.push(new_cms[0]);
-            self.note_leaves.push(new_cms[1]);
+        let guard = RollbackGuard {
+            pool: self,
+            pre_state: Some(pre_state),
+            pre_wal_len,
+            pre_leaves_len,
+        };
+        let code = guard.pool.apply_validated(pt, funding_deposit_id, proof_hash);
+        if code == MCPT_OK {
+            if !is_terminal {
+                guard.pool.note_leaves.push(new_cms[0]);
+                guard.pool.note_leaves.push(new_cms[1]);
+            }
+            guard.commit();
         }
         code
     }
@@ -327,10 +333,13 @@ impl Pool {
                 }
                 // Post-credit balance covers the debit by construction
                 // (the funding credit is exactly delta_amount), and the
-                // supply addition must not overflow.
-                if state.shielded_supply(st.asset).checked_add(st.delta_amount).is_none()
-                    || state.reserve(st.asset).checked_add(st.delta_amount).is_none()
-                    || state.balance_of(&auth.from, st.asset).checked_add(st.delta_amount).is_none()
+                // cumulative supply/reserve must fit within Omni L1's signed `int64_t` ceiling.
+                let next_supply = state.shielded_supply(st.asset).checked_add(st.delta_amount);
+                let next_reserve = state.reserve(st.asset).checked_add(st.delta_amount);
+                let next_balance = state.balance_of(&auth.from, st.asset).checked_add(st.delta_amount);
+                if next_supply.map_or(true, |v| v > i64::MAX as u64)
+                    || next_reserve.map_or(true, |v| v > i64::MAX as u64)
+                    || next_balance.map_or(true, |v| v > i64::MAX as u64)
                 {
                     return map_error(&LedgerError::AmountOverflow);
                 }
@@ -414,14 +423,95 @@ impl Pool {
         }
         MCPT_OK
     }
+}
 
-    /// Apply a transfer that `pre_validate` already accepted. The
-    /// ledger re-validates inside `apply_transition_with_private`;
-    /// any residual refusal is rolled back by `apply_wire`.
+/// Single-use proof verifier binding a `PrivateTransfer` whose Plonky3
+/// STARK proof was already verified in `Pool::pre_validate` (MSC-MED-01).
+/// Avoids running Plonky3 verification twice per transfer while still
+/// failing closed on any network, statement, or proof-hash mismatch.
+struct PreVerifiedProof<'a> {
+    network: LedgerNetwork,
+    statement: &'a mastercoin_ledger_core::PrivateTransferStatement,
+    proof_hash: [u8; 32],
+}
+
+impl PrivateProofVerifier for PreVerifiedProof<'_> {
+    fn empty_merkle_root(&self, network: LedgerNetwork) -> [u8; 32] {
+        Plonky3PrivateVerifier.empty_merkle_root(network)
+    }
+
+    fn hash_merkle_node(
+        &self,
+        network: LedgerNetwork,
+        level: u8,
+        left: &[u8; 32],
+        right: &[u8; 32],
+    ) -> Result<[u8; 32], LedgerError> {
+        Plonky3PrivateVerifier.hash_merkle_node(network, level, left, right)
+    }
+
+    fn verify_private_transfer(
+        &self,
+        network: LedgerNetwork,
+        statement: &mastercoin_ledger_core::PrivateTransferStatement,
+        stark_proof: &[u8],
+    ) -> Result<(), LedgerError> {
+        if network == self.network
+            && statement == self.statement
+            && sha256(stark_proof) == self.proof_hash
+        {
+            Ok(())
+        } else {
+            Err(LedgerError::InvalidStarkProof)
+        }
+    }
+
+    fn terminal_drain_zero_commitment(
+        &self,
+        network: LedgerNetwork,
+        asset: mastercoin_ledger_core::AssetId,
+        nullifier: &[u8; 32],
+    ) -> Result<[u8; 32], LedgerError> {
+        Plonky3PrivateVerifier.terminal_drain_zero_commitment(network, asset, nullifier)
+    }
+}
+
+/// RAII rollback guard (MSC-MED-02): restores `Pool.state` and truncates
+/// `Pool.wal.bytes` back to `pre_wal_len` (O(1)) on any non-OK return OR
+/// panic unwind before `commit()`.
+struct RollbackGuard<'a> {
+    pool: &'a mut Pool,
+    pre_state: Option<LedgerState>,
+    pre_wal_len: usize,
+    pre_leaves_len: usize,
+}
+
+impl RollbackGuard<'_> {
+    fn commit(mut self) {
+        self.pre_state = None;
+    }
+}
+
+impl Drop for RollbackGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(prev) = self.pre_state.take() {
+            self.pool.state = prev;
+            self.pool.wal.bytes.truncate(self.pre_wal_len);
+            self.pool.note_leaves.truncate(self.pre_leaves_len);
+        }
+    }
+}
+
+impl Pool {
+    /// Apply a transfer that `pre_validate` already accepted (including
+    /// Plonky3 verification). Uses [`PreVerifiedProof`] so the STARK proof
+    /// is verified once rather than twice; any residual refusal or panic
+    /// is rolled back by [`RollbackGuard`] in `apply_wire`.
     fn apply_validated(
         &mut self,
         pt: PrivateTransfer,
         funding_deposit_id: Option<[u8; 36]>,
+        proof_hash: [u8; 32],
     ) -> i32 {
         let settle = match pt.statement.mode {
             PrivateDeltaMode::Unshield => Some(pt.statement.clone()),
@@ -449,6 +539,11 @@ impl Pool {
                 _ => None,
             },
         };
+        let pre_verified = PreVerifiedProof {
+            network: self.state.network(),
+            statement: &pt.statement,
+            proof_hash,
+        };
         if let Some(proof) = &deposits.expected {
             let credit = Transition::PegInCredit {
                 proof: proof.clone(),
@@ -459,7 +554,7 @@ impl Pool {
                 &EcdsaVerifier,
                 &deposits,
                 &RejectL1Exits,
-                &Plonky3PrivateVerifier,
+                &pre_verified,
                 &mut self.wal,
             ) {
                 // No tolerated re-funding: pre-validation already
@@ -468,12 +563,18 @@ impl Pool {
                 return map_error(&e);
             }
         }
+        let statement_snapshot = pt.statement.clone();
+        let pre_verified_pt = PreVerifiedProof {
+            network: self.state.network(),
+            statement: &statement_snapshot,
+            proof_hash,
+        };
         if let Err(e) = self.state.apply_transition_with_private(
             &Transition::PrivateTransfer(pt),
             &EcdsaVerifier,
             &deposits,
             &RejectL1Exits,
-            &Plonky3PrivateVerifier,
+            &pre_verified_pt,
             &mut self.wal,
         ) {
             return map_error(&e);
@@ -511,7 +612,9 @@ pub extern "C" fn mcpt_init(network_tag: u8) -> i32 {
         let Some(network) = LedgerNetwork::from_tag_byte(network_tag) else {
             return ERR_DECODE;
         };
-        *pool().lock().unwrap_or_else(|p| p.into_inner()) = Some(Pool::new(network));
+        let mut guard = pool().lock().unwrap_or_else(|p| p.into_inner());
+        *guard = Some(Pool::new(network));
+        pool().clear_poison();
         MCPT_OK
     })
 }
@@ -535,9 +638,22 @@ pub extern "C" fn mcpt_apply_private_transfer(
             let s = unsafe { std::slice::from_raw_parts(funding_deposit_id, 36) };
             Some(<[u8; 36]>::try_from(s).unwrap())
         };
-        let mut guard = pool().lock().unwrap_or_else(|p| p.into_inner());
+        // MSC-MED-02: fail closed if the global pool mutex was poisoned by a prior panic.
+        let Ok(mut guard) = pool().lock() else {
+            return ERR_INTERNAL;
+        };
         match guard.as_mut() {
-            Some(p) => p.apply_wire(wire_bytes, funding),
+            Some(p) => {
+                // Run `catch_unwind` INSIDE the lock guard so any unexpected panic inside
+                // `apply_wire` is cleanly rolled back by `RollbackGuard` without poisoning
+                // the global pool mutex and permanently halting consensus processing.
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    p.apply_wire(wire_bytes, funding)
+                })) {
+                    Ok(code) => code,
+                    Err(_) => ERR_INTERNAL,
+                }
+            }
             None => ERR_NOT_INITIALIZED,
         }
     })
@@ -546,7 +662,7 @@ pub extern "C" fn mcpt_apply_private_transfer(
 #[no_mangle]
 pub extern "C" fn mcpt_snapshot(out: *mut u8, out_cap: usize) -> i64 {
     ffi_or(-1, || {
-        let guard = pool().lock().unwrap_or_else(|p| p.into_inner());
+        let Ok(guard) = pool().lock() else { return -1 };
         let Some(p) = guard.as_ref() else { return -1 };
         // Copy straight out of the WAL buffer: no intermediate clone
         // of the whole WAL per snapshot call.
@@ -577,7 +693,9 @@ pub extern "C" fn mcpt_restore(snapshot: *const u8, snapshot_len: usize) -> i32 
             // SAFETY: caller guarantees snapshot_len readable bytes.
             unsafe { std::slice::from_raw_parts(snapshot, snapshot_len) }
         };
-        let mut guard = pool().lock().unwrap_or_else(|p| p.into_inner());
+        let Ok(mut guard) = pool().lock() else {
+            return ERR_INTERNAL;
+        };
         match guard.as_mut() {
             Some(p) => match p.restore(bytes) {
                 Ok(()) => MCPT_OK,
@@ -594,7 +712,7 @@ pub extern "C" fn mcpt_checkpoint() -> i64 {
     // and rolling back to genesis on an error would silently
     // empty a live pool.
     ffi_or(-1, || {
-        let guard = pool().lock().unwrap_or_else(|p| p.into_inner());
+        let Ok(guard) = pool().lock() else { return -1 };
         match guard.as_ref() {
             Some(p) => i64::try_from(p.checkpoint()).unwrap_or(-1),
             None => -1,
@@ -605,7 +723,9 @@ pub extern "C" fn mcpt_checkpoint() -> i64 {
 #[no_mangle]
 pub extern "C" fn mcpt_rollback(checkpoint: u64) -> i32 {
     ffi_or(ERR_INTERNAL, || {
-        let mut guard = pool().lock().unwrap_or_else(|p| p.into_inner());
+        let Ok(mut guard) = pool().lock() else {
+            return ERR_INTERNAL;
+        };
         match guard.as_mut() {
             Some(p) => match p.rollback(checkpoint) {
                 Ok(()) => MCPT_OK,
@@ -621,24 +741,25 @@ pub extern "C" fn mcpt_pool_supply(asset: u32) -> u64 {
     // Fail closed as an empty pool: callers refuse Unshields above
     // the reported supply, so 0 can only refuse, never release.
     ffi_or(0, || {
-        let guard = pool().lock().unwrap_or_else(|p| p.into_inner());
+        let Ok(guard) = pool().lock() else { return 0 };
         guard.as_ref().map_or(0, |p| p.state.shielded_supply(asset))
     })
 }
 
 #[no_mangle]
 pub extern "C" fn mcpt_nullifier_spent(nullifier: *const u8) -> i32 {
-    // Fail closed as "spent": a caller acting on this refuses the
-    // spend instead of admitting a possible replay.
+    // Fail closed as "spent" (1): a caller acting on this refuses the
+    // spend instead of admitting a possible replay when given a null
+    // pointer, uninitialized pool, or poisoned mutex.
     ffi_or(1, || {
         if nullifier.is_null() {
-            return 0;
+            return 1;
         }
         // SAFETY: caller guarantees 32 readable bytes.
         let s = unsafe { std::slice::from_raw_parts(nullifier, 32) };
         let nf: [u8; 32] = s.try_into().unwrap();
-        let guard = pool().lock().unwrap_or_else(|p| p.into_inner());
-        i32::from(guard.as_ref().map_or(false, |p| p.state.nullifier_spent(&nf)))
+        let Ok(guard) = pool().lock() else { return 1 };
+        i32::from(guard.as_ref().map_or(true, |p| p.state.nullifier_spent(&nf)))
     })
 }
 
@@ -661,6 +782,41 @@ mod tests {
         assert_ne!(apply_code, MCPT_OK, "a panic must never read as acceptance");
         assert_eq!(snap_code, -1, "a panic must never read as a 0-byte snapshot");
         assert_eq!(spent_code, 1, "a panic must read as spent (refuse), not unspent");
+    }
+
+    #[test]
+    fn wave8b_nullifier_spent_fails_closed_and_supply_cap_enforces_i64_max() {
+        // Null pointer MUST fail closed as spent (1), never unspent (0).
+        assert_eq!(mcpt_nullifier_spent(std::ptr::null()), 1);
+
+        // Shield delta pushing cumulative supply past Omni i64::MAX must be refused.
+        use mastercoin_ledger_core::PrivateTransferStatement;
+        let p = Pool::new(LedgerNetwork::Regtest);
+        let mut on_curve = [0u8; 33];
+        on_curve[0] = 0x02;
+        on_curve[1..].copy_from_slice(&[
+            0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce, 0x87,
+            0x0b, 0x07, 0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81, 0x5b,
+            0x16, 0xf8, 0x17, 0x98,
+        ]);
+        let shield = PrivateTransfer {
+            statement: PrivateTransferStatement {
+                asset: 1,
+                mode: PrivateDeltaMode::Shield,
+                delta_amount: (i64::MAX as u64) + 1,
+                bound_account: Some(on_curve),
+                merkle_root: [0u8; 32],
+                nullifiers: [[3u8; 32], [4u8; 32]],
+                new_commitments: [[5u8; 32], [6u8; 32]],
+            },
+            shield_auth: None,
+            stark_proof: Vec::new(),
+            encrypted_memos: Vec::new(),
+        };
+        assert_eq!(
+            p.pre_validate(&shield, None),
+            map_error(&LedgerError::InvalidPrivateStatement),
+        );
     }
 
     #[test]
@@ -780,5 +936,78 @@ mod tests {
         // Rolling back to genesis restores note_leaves cleanly.
         assert!(pool.rollback(0).is_ok());
         assert!(pool.note_leaves().is_empty());
+    }
+
+    #[test]
+    fn test_msc_med_01_pre_verified_proof_rejects_mismatch() {
+        let st = mastercoin_ledger_core::PrivateTransferStatement {
+            mode: PrivateDeltaMode::Transfer,
+            asset: 1,
+            delta_amount: 0,
+            merkle_root: [1u8; 32],
+            nullifiers: [[2u8; 32], [3u8; 32]],
+            new_commitments: [[4u8; 32], [5u8; 32]],
+            bound_account: None,
+        };
+        let proof = b"fake-stark-proof-bytes";
+        let pv = PreVerifiedProof {
+            network: LedgerNetwork::Regtest,
+            statement: &st,
+            proof_hash: sha256(proof),
+        };
+        assert!(pv
+            .verify_private_transfer(LedgerNetwork::Regtest, &st, proof)
+            .is_ok());
+        assert_eq!(
+            pv.verify_private_transfer(LedgerNetwork::Mainnet, &st, proof),
+            Err(LedgerError::InvalidStarkProof)
+        );
+        assert_eq!(
+            pv.verify_private_transfer(LedgerNetwork::Regtest, &st, b"tampered-proof"),
+            Err(LedgerError::InvalidStarkProof)
+        );
+        // EXIT-C1 regression: PreVerifiedProof MUST delegate terminal_drain_zero_commitment
+        // to Plonky3PrivateVerifier rather than inheriting the fail-closed trait default,
+        // otherwise full-tree terminal-drain Unshield exits fail in Pool::apply_wire.
+        let nf = [0x42u8; 32];
+        let expected = Plonky3PrivateVerifier
+            .terminal_drain_zero_commitment(LedgerNetwork::Regtest, 1, &nf)
+            .expect("Plonky3PrivateVerifier terminal drain commitment");
+        let got = pv
+            .terminal_drain_zero_commitment(LedgerNetwork::Regtest, 1, &nf)
+            .expect("PreVerifiedProof must delegate terminal_drain_zero_commitment");
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn test_msc_med_02_rollback_guard_restores_state_and_wal_on_panic() {
+        let mut pool = Pool::new(LedgerNetwork::Regtest);
+        assert_eq!(pool.checkpoint(), 0);
+        let pre_state = pool.state.clone();
+        let pre_wal_len = pool.wal.bytes.len();
+        let pre_leaves_len = pool.note_leaves.len();
+
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            let guard = RollbackGuard {
+                pool: &mut pool,
+                pre_state: Some(pre_state),
+                pre_wal_len,
+                pre_leaves_len,
+            };
+            // Simulate partial WAL + leaf append mid-apply followed by an unexpected panic.
+            guard.pool.wal.bytes.extend_from_slice(b"corrupted-partial-wal");
+            guard.pool.note_leaves.push([0xee; 32]);
+            panic!("simulated mid-apply panic");
+        }));
+        assert!(res.is_err(), "simulated panic must unwind");
+        assert!(
+            pool.snapshot().is_empty(),
+            "RAII RollbackGuard must truncate partial WAL bytes on panic unwind"
+        );
+        assert!(
+            pool.note_leaves().is_empty(),
+            "RAII RollbackGuard must truncate partial note_leaves on panic unwind"
+        );
+        assert_eq!(pool.checkpoint(), 0);
     }
 }

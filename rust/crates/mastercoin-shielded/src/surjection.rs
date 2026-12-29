@@ -14,6 +14,34 @@ use crate::secp256k1::{
     asset_generator, hash_scalar, mul_g, mul_g_ct, point_add, point_add_ct, point_sub,
     random_scalar_from_urandom, scalar_mul, zeroize_u64s, AffinePoint, Scalar,
 };
+use crate::sha256::Sha256;
+
+/// Domain tag for Asset Surjection AOS ring challenges (v3 binds the ordered
+/// `allowed_asset_ids` set digest and the step index `i`, preventing cyclic-shift
+/// and duplicate-asset Frozen Heart forgeries).
+pub const SURJECTION_CHALLENGE_DOMAIN: &[u8] = b"Mastercoin:AssetSurjection:v3";
+
+/// Domain-separated commitment to the full `allowed_asset_ids` vector.
+pub fn surjection_assets_digest(allowed_asset_ids: &[u32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"Mastercoin:AssetSurjection:Assets:v3");
+    h.update(&(allowed_asset_ids.len() as u16).to_be_bytes());
+    for &aid in allowed_asset_ids {
+        h.update(&aid.to_be_bytes());
+    }
+    h.finalize()
+}
+
+fn has_duplicate_asset_ids(allowed_asset_ids: &[u32]) -> bool {
+    for i in 0..allowed_asset_ids.len() {
+        for j in (i + 1)..allowed_asset_ids.len() {
+            if allowed_asset_ids[i] == allowed_asset_ids[j] {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 /// Division-free, branchless `(idx + 1) % len` for `0 <= idx < len`.
 #[inline(always)]
@@ -89,10 +117,15 @@ pub fn prove_asset_surjection(
     context: &[u8],
 ) -> Result<AssetSurjectionProof, String> {
     let k = allowed_asset_ids.len();
-    if k == 0 || secret_pos >= k {
+    if k == 0 || k > u16::MAX as usize || secret_pos >= k {
         zeroize_u64s(&mut r_a.0);
         return Err("invalid allowed_asset_ids or secret_pos".to_string());
     }
+    if has_duplicate_asset_ids(allowed_asset_ids) {
+        zeroize_u64s(&mut r_a.0);
+        return Err("duplicate asset_id in allowed_asset_ids".to_string());
+    }
+    let assets_digest = surjection_assets_digest(allowed_asset_ids);
     let tag_bytes = blinded_tag.to_bytes();
     let mut challenges = vec![Scalar::ZERO; k];
     let mut responses = vec![Scalar::ZERO; k];
@@ -101,8 +134,14 @@ pub fn prove_asset_surjection(
     let l_k = mul_g_ct(alpha);
     let next_idx = wrap_inc_ct(secret_pos, k);
     challenges[next_idx] = hash_scalar(
-        b"Mastercoin:AssetSurjection:v2",
-        &[context, &tag_bytes, &l_k.to_bytes()],
+        SURJECTION_CHALLENGE_DOMAIN,
+        &[
+            context,
+            &assets_digest,
+            &(secret_pos as u16).to_be_bytes(),
+            &tag_bytes,
+            &l_k.to_bytes(),
+        ],
     );
 
     let mut idx = next_idx;
@@ -113,8 +152,14 @@ pub fn prove_asset_surjection(
         let l_i = point_add(mul_g(s_i), scalar_mul(challenges[idx], diff_i));
         let next_i = wrap_inc_ct(idx, k);
         challenges[next_i] = hash_scalar(
-            b"Mastercoin:AssetSurjection:v2",
-            &[context, &tag_bytes, &l_i.to_bytes()],
+            SURJECTION_CHALLENGE_DOMAIN,
+            &[
+                context,
+                &assets_digest,
+                &(idx as u16).to_be_bytes(),
+                &tag_bytes,
+                &l_i.to_bytes(),
+            ],
         );
         idx = next_i;
     }
@@ -136,20 +181,35 @@ pub fn verify_asset_surjection(
     proof: &AssetSurjectionProof,
 ) -> bool {
     let k = allowed_asset_ids.len();
-    if k == 0 || proof.responses.len() != k || !blinded_tag.is_on_curve() || proof.c0.is_zero() {
+    if k == 0
+        || k > u16::MAX as usize
+        || proof.responses.len() != k
+        || !blinded_tag.is_on_curve()
+        || proof.c0.is_zero()
+    {
+        return false;
+    }
+    if has_duplicate_asset_ids(allowed_asset_ids) {
         return false;
     }
     if !proof.c0.is_canonical() || proof.responses.iter().any(|s| !s.is_canonical()) {
         return false;
     }
+    let assets_digest = surjection_assets_digest(allowed_asset_ids);
     let tag_bytes = blinded_tag.to_bytes();
     let mut c = proof.c0;
     for (i, &aid) in allowed_asset_ids.iter().enumerate() {
         let diff_i = point_sub(blinded_tag, asset_generator(aid));
         let l_i = point_add(mul_g(proof.responses[i]), scalar_mul(c, diff_i));
         c = hash_scalar(
-            b"Mastercoin:AssetSurjection:v2",
-            &[context, &tag_bytes, &l_i.to_bytes()],
+            SURJECTION_CHALLENGE_DOMAIN,
+            &[
+                context,
+                &assets_digest,
+                &(i as u16).to_be_bytes(),
+                &tag_bytes,
+                &l_i.to_bytes(),
+            ],
         );
     }
     c == proof.c0

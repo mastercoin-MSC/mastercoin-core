@@ -70,6 +70,32 @@
         <div id="subaddr-list" class="stack"></div>
       </section>
 
+      <section id="freebay-section" class="card hidden">
+        <h2>Freebay 1-Tap Checkout</h2>
+        <div class="stack">
+          <span id="freebay-trust-label" class="badge">Pay Direct · 0% Fee</span>
+          <span id="freebay-adaptor-badge" class="badge hidden"></span>
+          <label class="muted" for="freebay-protection-toggle">Buyer protection for unknown / high-ticket sellers</label>
+          <input type="checkbox" id="freebay-protection-toggle" />
+          <span class="muted">Add Buyer Protection · +0.5% · 7d Auto-Refund</span>
+          <label class="muted" for="freebay-rail">Payment rail</label>
+          <select id="freebay-rail">
+            <option value="btc">BTC</option>
+            <option value="msc">MSC</option>
+            <option value="xmr">XMR</option>
+            <option value="usdt">USDT</option>
+            <option value="usdc">USDC</option>
+            <option value="ltc">LTC</option>
+          </select>
+          <span id="freebay-gas-label" class="muted">Pay in Anything · $0.00 BTC Sponsored Gas</span>
+          <label class="muted" for="freebay-undo-toggle">Undo Window hold (45 min)</label>
+          <input type="checkbox" id="freebay-undo-toggle" />
+          <span id="freebay-undo-status" class="muted">Final immediately on confirmation</span>
+          <span class="muted">Enabling the hold shows: Pending · Final in 45 min</span>
+          <div id="freebay-pending-list" class="stack"></div>
+        </div>
+      </section>
+
       <section class="card">
         <h2>Connected Sites (<code>window.mastercoin</code>)</h2>
         <div id="connected-list" class="stack"></div>

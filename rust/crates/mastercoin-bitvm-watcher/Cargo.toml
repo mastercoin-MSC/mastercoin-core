@@ -1,0 +1,11 @@
+[package]
+name = "mastercoin-bitvm-watcher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-dependency BitVM2/BitVM3 bridge-agnostic watcher/challenger core, Clementine claim-format adapter, and Federation/BitVM2 mBTC wrapped-BTC backing verifier"
+
+[dependencies]
+mastercoin-wire = { path = "../mastercoin-wire" }
+mastercoin-tx = { path = "../mastercoin-tx" }

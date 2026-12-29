@@ -43,8 +43,33 @@ use mastercoin_wire::address::{Address as WireAddress, Network as WireNetwork};
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::hex;
 
+const EXPERIMENTAL_DISCLAIMER: &str =
+    "EXPERIMENTAL / UNAUDITED SOFTWARE: Atomic swaps have NOT undergone an external third-party\n\
+     security audit yet. Test on Signet/Stagenet/Sepolia/Devnet first, never risk funds you cannot\n\
+     afford to lose, and please report test results or bugs at:\n\
+     https://github.com/mastercoin-MSC/mastercoin-core/issues";
+
+fn print_experimental_swap_notice(cmd: &str) {
+    if matches!(
+        cmd,
+        "maker-serve"
+            | "taker-swap"
+            | "shielded-dex-swap"
+            | "resume"
+            | "refund"
+            | "watchtower"
+            | "btc-evm-plan"
+    ) {
+        eprintln!("warning: {}", EXPERIMENTAL_DISCLAIMER.replace('\n', " "));
+    }
+}
+
 fn usage() -> &'static str {
     "mastercoin-swap — Pair-agnostic Atomic Swap CLI (L1 BTC, L1 Omni/MSC, Shielded sBTC/sMSC/sUSDT <-> XMR & Shielded DEX)\n\n\
+WARNING (EXPERIMENTAL / UNAUDITED — TESTERS WANTED):\n\
+  Atomic swaps are experimental and have NOT received an external third-party audit yet.\n\
+  Test on Signet / Stagenet / Arbitrum Sepolia / Devnet first and never risk funds you cannot\n\
+  afford to lose. Please report test runs & bugs at https://github.com/mastercoin-MSC/mastercoin-core/issues\n\n\
 USAGE:\n\
   mastercoin-swap privacy-check --socks5 <host:port>\n\
       Probe a SOCKS5 proxy for NO-AUTH + RFC 1929 (Tor stream isolation) support and verify\n\
@@ -231,6 +256,7 @@ fn run(args: &[String]) -> Result<(), String> {
         return Ok(());
     };
     let rest = &args[2..];
+    print_experimental_swap_notice(cmd);
 
     match cmd {
         "-h" | "--help" | "help" => {
@@ -485,8 +511,46 @@ fn run(args: &[String]) -> Result<(), String> {
                 t1_unix,
                 quote_nonce: q_nonce,
             };
+            let allow_custom_erc20 = rest.iter().any(|a| a == "--allow-custom-erc20");
+            if chain.mainnet
+                && evm_asset != [0u8; 20]
+                && mastercoin_swap::adapter::evm::canonical_evm_asset(chain_id, &evm_asset).is_none()
+                && !allow_custom_erc20
+            {
+                return Err(format!(
+                    "mastercoin-preflight REFUSE_TO_SIGN: asset 0x{} is not a pinned canonical mainnet USDT/USDC/ETH on chain_id {chain_id} (pass --allow-custom-erc20 only after manual contract audit)",
+                    hex::encode(&evm_asset)
+                ));
+            }
             let bundle = derive_btc_evm_lock_bundle(&terms, t_pt, r_pt, now_unix)
                 .map_err(|e| e.to_string())?;
+            if let Some(evm_rpc_url) = flag_value(rest, "--evm-rpc") {
+                let socks5 = flag_value(rest, "--socks5");
+                let mut adapter = mastercoin_swap::adapter::evm::EvmAdapter::new(
+                    chain_id,
+                    evm_rpc_url,
+                    escrow,
+                )
+                .map_err(|e| e.to_string())?;
+                if let Some(px) = socks5 {
+                    adapter = adapter.with_socks5_proxy(px);
+                }
+                if let Some(pin_hex) = flag_value(rest, "--expected-code-hash") {
+                    let pin = parse_hex32(
+                        pin_hex.strip_prefix("0x").unwrap_or(&pin_hex),
+                        "--expected-code-hash",
+                    )?;
+                    adapter = adapter.with_expected_escrow_code_hash(pin);
+                }
+                adapter.verify_escrow_bytecode("latest").map_err(|e| e.to_string())?;
+                if evm_asset != [0u8; 20] {
+                    adapter
+                        .check_token_freeze_and_pause(
+                            &evm_asset, &depositor, &recipient, &escrow, "latest",
+                        )
+                        .map_err(|e| e.to_string())?;
+                }
+            }
             println!(
                 "{{\n  \"mode\": \"direct_1hop_secp256k1_musig2\",\n  \"dry_run_ephemeral_secrets_discarded\": true,\n  \"evm_chain_id\": {chain_id},\n  \"evm_chain_name\": \"{}\",\n  \"evm_asset\": \"0x{}\",\n  \"escrow\": \"0x{}\",\n  \"btc_amount_sats\": {btc_amount_sats},\n  \"evm_amount_atomic\": \"{evm_amount_atomic}\",\n  \"csv_btc_blocks\": {csv_btc_blocks},\n  \"evm_t0_unix\": {t0_unix},\n  \"evm_t1_unix\": {t1_unix},\n  \"min_remaining_to_t1_secs\": {},\n  \"btc_p2tr_address\": \"{}\",\n  \"btc_output_xonly\": \"{}\",\n  \"claim_commitment\": \"0x{}\",\n  \"refund_commitment\": \"0x{}\",\n  \"protocol_fee_msc\": 0\n}}",
                 chain.name,
