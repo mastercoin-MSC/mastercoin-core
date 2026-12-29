@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Property Dossier &amp; Open MLS</title><link rel="stylesheet" href="styles.css"></head>
+<body><header><h1>Property Dossier &amp; Decentralized Open MLS</h1><p>PropertyVault · OpenMlsRegistry · PropertyHealthReport</p></header>
+<main>
+<section id="vault"><h2>Property &amp; Personal Dossier Vault</h2><p>PersonalRecord and PropertyAsset records are hard-partitioned. Property assets carry a 65-byte Bitcoin L1 DCAN anchor badge.</p><ul id="assets"></ul></section>
+<section id="health"><h2>Property Health Scorecard</h2><p id="score">Score: —</p><p id="discount">Insurer discount: —</p></section>
+<section id="disaster"><h2>Disaster Recovery &amp; Home Sale Handoff</h2><p>Pre-loss verified contents manifest, guardian recovery, and a privacy-clean transfer preview: 100% PropertyAsset history, 0% PersonalRecords.</p><button id="transferBtn" type="button">Preview transfer</button><pre id="transferOut"></pre></section>
+<section id="mls"><h2>Post-NAR Open MLS &amp; Closing</h2><p>Dual-signed broker agreement capped at 500 bps, four signed contingencies, exact closing split, 0% MLS cut.</p><pre id="closingOut"></pre></section>
+</main><script type="module" src="app.js"></script></body></html>
