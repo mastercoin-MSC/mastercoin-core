@@ -112,7 +112,7 @@ impl PolicyRule {
     }
 
     pub fn allows_mode(&self, mode: SettlementMode) -> bool {
-        self.allowed_modes.iter().any(|m| *m == mode)
+        self.allowed_modes.contains(&mode)
     }
 }
 

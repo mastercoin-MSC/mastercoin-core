@@ -141,7 +141,7 @@ impl SolverQuote {
                 reason: "quote TTL exceeds policy max_quote_ttl_secs".to_string(),
             });
         }
-        if !req.allowed_modes.iter().any(|m| *m == self.settlement_mode) {
+        if !req.allowed_modes.contains(&self.settlement_mode) {
             return Err(RouterError::SettlementModeNotAllowed);
         }
         if self.settlement_mode == SettlementMode::BondedSolverRfq {
