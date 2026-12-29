@@ -19,6 +19,7 @@ fn make_anydata_tx(txid: &str, sender: &str, data: Vec<u8>) -> ParsedOmniTx {
         stm_outputs: BTreeMap::new(),
         payload,
         raw_payload: data,
+        fee_paid: 0,
     }
 }
 
@@ -58,13 +59,16 @@ fn mcpp1_checkpoint_indexing_halt_arming_equivocation_and_reorg_e2e() {
 
     // Zero L1 consensus impact check: perps_checkpoints is excluded from consensus state_hash.
     assert_ne!(idx.read().unwrap().state.state_hash(), baseline_state_hash);
-    let mut control = OmniState::new(Network::Regtest);
-    control.tip_height = 100;
-    control.tip_hash = "blk100".to_string();
-    control.apply_tx(&make_anydata_tx("tx_cp1", op, b"non-mcpp1-data".to_vec()), 100);
+    let mut control = ReorgSafeIndexer::new(Network::Regtest, 32);
+    control.connect_block_with_time(
+        100,
+        "blk100".to_string(),
+        1_700_000_000,
+        &[make_anydata_tx("tx_cp1", op, b"non-mcpp1-data".to_vec())],
+    );
     assert_eq!(
         idx.read().unwrap().state.state_hash(),
-        control.state_hash(),
+        control.state.state_hash(),
         "MCPP1 indexing must never alter L1 Omni consensus state_hash"
     );
 

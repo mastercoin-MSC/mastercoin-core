@@ -162,6 +162,17 @@ pub struct IndexedTxRecord {
     /// Raw on-chain Omni payload bytes as lowercase hex for `omni_getpayload`
     /// (without the 4-byte `"omni"` Class C marker), matching `omnicored`.
     pub payload_hex: String,
+    /// Settled classic DEx purchases carried by a Class A BTC payment.
+    pub dex_purchases: Vec<DexPurchaseRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DexPurchaseRecord {
+    pub vout: u32,
+    pub amount_paid: u64,
+    pub seller: String,
+    pub property_id: u32,
+    pub amount_bought: u64,
 }
 
 impl IndexedTxRecord {
@@ -230,6 +241,24 @@ pub struct OmniState {
     pub ductor_witness: DuctorWitnessState,
     /// L1 `MCPP1` v1 Private Perps solvency checkpoint query index (excluded from consensus `state_hash`).
     pub perps_checkpoints: PerpsCheckpointState,
+    /// Classic DEx sell offers keyed by `(seller, property_id)`.
+    pub dex_offers: BTreeMap<(String, u32), crate::dex::DexOffer>,
+    /// Classic DEx accepts keyed by `(seller, buyer, property_id)`.
+    pub dex_accepts: BTreeMap<(String, String, u32), crate::dex::DexAccept>,
+    /// Remaining DEx sell-offer reserve (subset of `reserved`).
+    pub dex_sell_reserve: BTreeMap<(String, u32), u64>,
+    /// Remaining DEx accept reserve (subset of `reserved`).
+    pub dex_accept_reserve: BTreeMap<(String, u32), u64>,
+    /// Last vested Dev MSC amount (`exodus_prev` in `omnicore.cpp`).
+    pub exodus_prev: u64,
+    /// Features activated by Type 65534.
+    pub activated_features: BTreeSet<u16>,
+    /// Features cleared by Type 65533, overriding network default activation heights.
+    pub deactivated_features: BTreeSet<u16>,
+    /// Pending Type 65534 activations: feature_id -> activation height.
+    pub pending_activations: BTreeMap<u16, u32>,
+    /// Fee of the transaction currently being applied (DEx accept minimum fee).
+    pub current_tx_fee: u64,
 }
 
 impl PartialEq for OmniState {
@@ -250,6 +279,14 @@ impl PartialEq for OmniState {
             && self.next_order_seq == other.next_order_seq
             && self.tx_count == other.tx_count
             && self.valid_tx_count == other.valid_tx_count
+            && self.dex_offers == other.dex_offers
+            && self.dex_accepts == other.dex_accepts
+            && self.dex_sell_reserve == other.dex_sell_reserve
+            && self.dex_accept_reserve == other.dex_accept_reserve
+            && self.exodus_prev == other.exodus_prev
+            && self.activated_features == other.activated_features
+            && self.deactivated_features == other.deactivated_features
+            && self.pending_activations == other.pending_activations
     }
 }
 
@@ -265,12 +302,12 @@ impl OmniState {
                 ecosystem: 1,
                 property_type: 2,
                 managed: false,
-                name: "Omni".to_string(),
-                category: String::new(),
-                subcategory: String::new(),
-                url: "https://www.omnilayer.org".to_string(),
-                data: "Omni serve as the binding between Bitcoin, smart properties and contracts created on the Omni Layer.".to_string(),
-                issuer: String::new(),
+                name: "Omni tokens".to_string(),
+                category: "N/A".to_string(),
+                subcategory: "N/A".to_string(),
+                url: "http://www.omnilayer.org".to_string(),
+                data: "Omni tokens serve as the binding between Bitcoin, smart properties and contracts created on the Omni Layer.".to_string(),
+                issuer: crate::dex::exodus_address(network).to_string(),
                 delegate: None,
                 freezing_enabled: false,
                 total_tokens: 0,
@@ -283,12 +320,12 @@ impl OmniState {
                 ecosystem: 2,
                 property_type: 2,
                 managed: false,
-                name: "Test Omni".to_string(),
-                category: String::new(),
-                subcategory: String::new(),
-                url: "https://www.omnilayer.org".to_string(),
-                data: "Test Omni serve as the binding between Bitcoin, smart properties and contracts created on the Omni Layer.".to_string(),
-                issuer: String::new(),
+                name: "Test Omni tokens".to_string(),
+                category: "N/A".to_string(),
+                subcategory: "N/A".to_string(),
+                url: "http://www.omnilayer.org".to_string(),
+                data: "Test Omni tokens serve as the binding between Bitcoin, smart properties and contracts created on the Omni Layer.".to_string(),
+                issuer: crate::dex::exodus_address(network).to_string(),
                 delegate: None,
                 freezing_enabled: false,
                 total_tokens: 0,
@@ -320,6 +357,85 @@ impl OmniState {
             pq_recovery: PqRecoveryState::new(),
             ductor_witness: DuctorWitnessState::new(),
             perps_checkpoints: PerpsCheckpointState::new(),
+            dex_offers: BTreeMap::new(),
+            dex_accepts: BTreeMap::new(),
+            dex_sell_reserve: BTreeMap::new(),
+            dex_accept_reserve: BTreeMap::new(),
+            exodus_prev: 0,
+            activated_features: BTreeSet::new(),
+            deactivated_features: BTreeSet::new(),
+            pending_activations: BTreeMap::new(),
+            current_tx_fee: 0,
+        }
+    }
+
+    fn record_state_deltas(
+        &mut self,
+        height: u32,
+        prev_properties: &BTreeMap<u32, PropertyInfo>,
+        prev_balances: &BTreeMap<(String, u32), u64>,
+        prev_reserved: &BTreeMap<(String, u32), u64>,
+    ) {
+        let mut voting = std::mem::take(&mut self.voting);
+        voting.record_tx_deltas(
+            height,
+            prev_properties,
+            &self.properties,
+            prev_balances,
+            &self.balances,
+            prev_reserved,
+            &self.reserved,
+            &self.frozen,
+            &self.frozen,
+        );
+        self.voting = voting;
+    }
+
+    fn record_dex_payment(
+        &mut self,
+        txid: &str,
+        buyer: &str,
+        height: u32,
+        purchases: Vec<DexPurchaseRecord>,
+    ) {
+        let block_list = self.block_txs.entry(height).or_default();
+        if block_list.iter().any(|t| t == txid) {
+            return;
+        }
+        let position_in_block = block_list.len();
+        block_list.push(txid.to_string());
+        let first_seller = purchases.first().map(|p| p.seller.clone());
+        self.tx_history.insert(
+            txid.to_string(),
+            IndexedTxRecord {
+                txid: txid.to_string(),
+                sending_address: buyer.to_string(),
+                reference_address: first_seller,
+                version: 0,
+                type_int: 0,
+                type_name: "DEx Purchase".to_string(),
+                property_id: None,
+                divisible: None,
+                amount_willets: None,
+                valid: true,
+                invalid_reason: None,
+                block_height: height,
+                position_in_block,
+                payload_hex: String::new(),
+                dex_purchases: purchases.clone(),
+            },
+        );
+        self.address_txs
+            .entry(buyer.to_string())
+            .or_default()
+            .push(txid.to_string());
+        for purchase in purchases {
+            if purchase.seller != buyer {
+                let list = self.address_txs.entry(purchase.seller).or_default();
+                if list.last() != Some(&txid.to_string()) {
+                    list.push(txid.to_string());
+                }
+            }
         }
     }
 
@@ -617,6 +733,62 @@ impl OmniState {
             buf.extend_from_slice(o.txid.as_bytes());
             buf.push(0);
         }
+        buf.extend_from_slice(&self.exodus_prev.to_be_bytes());
+        for ((seller, pid), offer) in &self.dex_offers {
+            buf.push(b'X');
+            buf.extend_from_slice(seller.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(&pid.to_be_bytes());
+            buf.extend_from_slice(&offer.block_height.to_be_bytes());
+            buf.extend_from_slice(&offer.amount_original.to_be_bytes());
+            buf.extend_from_slice(&offer.btc_desired_original.to_be_bytes());
+            buf.extend_from_slice(&offer.min_fee.to_be_bytes());
+            buf.push(offer.payment_window);
+            buf.extend_from_slice(offer.txid.as_bytes());
+            buf.push(0);
+        }
+        for ((seller, buyer, pid), acc) in &self.dex_accepts {
+            buf.push(b'Y');
+            buf.extend_from_slice(seller.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(buyer.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(&pid.to_be_bytes());
+            buf.extend_from_slice(&acc.remaining.to_be_bytes());
+            buf.extend_from_slice(&acc.accept_block.to_be_bytes());
+            buf.push(acc.payment_window);
+            buf.extend_from_slice(&acc.offer_amount_original.to_be_bytes());
+            buf.extend_from_slice(&acc.btc_desired_original.to_be_bytes());
+            buf.extend_from_slice(acc.offer_txid.as_bytes());
+            buf.push(0);
+        }
+        for ((addr, pid), amt) in &self.dex_sell_reserve {
+            buf.push(b'S');
+            buf.extend_from_slice(addr.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(&pid.to_be_bytes());
+            buf.extend_from_slice(&amt.to_be_bytes());
+        }
+        for ((addr, pid), amt) in &self.dex_accept_reserve {
+            buf.push(b'A');
+            buf.extend_from_slice(addr.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(&pid.to_be_bytes());
+            buf.extend_from_slice(&amt.to_be_bytes());
+        }
+        for feat in &self.activated_features {
+            buf.push(b'T');
+            buf.extend_from_slice(&feat.to_be_bytes());
+        }
+        for feat in &self.deactivated_features {
+            buf.push(b'D');
+            buf.extend_from_slice(&feat.to_be_bytes());
+        }
+        for (&feat, &h) in &self.pending_activations {
+            buf.push(b'U');
+            buf.extend_from_slice(&feat.to_be_bytes());
+            buf.extend_from_slice(&h.to_be_bytes());
+        }
         for (pid, peg) in &self.pegs {
             buf.push(b'P');
             buf.extend_from_slice(&pid.to_be_bytes());
@@ -652,6 +824,82 @@ impl OmniState {
         hex::encode(&self.state_hash())
     }
 
+    fn apply_activate_feature(
+        &mut self,
+        sender: &str,
+        block_height: u32,
+        feature_id: u16,
+        activation_block: u32,
+    ) -> Result<(), String> {
+        if !activation_authorized(self.network, sender, block_height, false) {
+            return Err("feature activation sender is not authorized".to_string());
+        }
+        if self.network == Network::Mainnet && (feature_id == 3 || feature_id == 9) {
+            return Err("feature is retired on mainnet".to_string());
+        }
+        if !known_feature_id(feature_id) {
+            return Err("unknown feature id".to_string());
+        }
+        let (min_notice, max_notice) = activation_notice_window(self.network);
+        if activation_block < block_height.saturating_add(min_notice)
+            || activation_block > block_height.saturating_add(max_notice)
+        {
+            return Err("feature activation notice window rejected".to_string());
+        }
+        if self.feature_active(feature_id, block_height) {
+            return Err("feature is already live".to_string());
+        }
+        if activation_block <= block_height {
+            self.pending_activations.remove(&feature_id);
+            self.deactivated_features.remove(&feature_id);
+            self.activated_features.insert(feature_id);
+        } else {
+            self.pending_activations.insert(feature_id, activation_block);
+        }
+        Ok(())
+    }
+
+    fn apply_deactivate_feature(
+        &mut self,
+        sender: &str,
+        block_height: u32,
+        feature_id: u16,
+    ) -> Result<(), String> {
+        if !activation_authorized(self.network, sender, block_height, true) {
+            return Err("feature deactivation sender is not authorized".to_string());
+        }
+        if !self.feature_active(feature_id, block_height) {
+            return Err("feature is not yet live".to_string());
+        }
+        self.activated_features.remove(&feature_id);
+        self.pending_activations.remove(&feature_id);
+        self.deactivated_features.insert(feature_id);
+        if feature_id == crate::dex::FEATURE_METADEX {
+            self.shutdown_metadex(false);
+        } else if feature_id == crate::dex::FEATURE_TRADEALLPAIRS {
+            self.shutdown_metadex(true);
+        }
+        Ok(())
+    }
+
+    fn shutdown_metadex(&mut self, all_pairs_only: bool) {
+        let seqs: Vec<u64> = self
+            .metadex_orders
+            .iter()
+            .filter(|(_, o)| {
+                !all_pairs_only
+                    || (o.property_for_sale > 2 && o.property_desired > 2)
+            })
+            .map(|(&seq, _)| seq)
+            .collect();
+        for seq in seqs {
+            if let Some(o) = self.metadex_orders.remove(&seq) {
+                let _ = self.reserve_sub(&o.seller, o.property_for_sale, o.remaining_for_sale);
+                let _ = self.credit(&o.seller, o.property_for_sale, o.remaining_for_sale);
+            }
+        }
+    }
+
     /// Apply a single parsed Omni Class C transaction at `block_height`.
     /// Invalid transactions are recorded as invalid without mutating balances/properties.
     pub fn apply_tx(&mut self, tx: &ParsedOmniTx, block_height: u32) -> IndexedTxResult {
@@ -680,6 +928,7 @@ impl OmniState {
         let prev_test_id = self.next_test_property_id;
 
         let snapshot = self.clone();
+        let dex_update = dex_sell_is_update(self, tx);
         let (valid, reason, prev_snapshot) =
             match self.apply_tx_inner(tx, block_height, block_time) {
             Ok(()) => {
@@ -687,13 +936,22 @@ impl OmniState {
                 (true, None, Some(snapshot))
             }
             Err(r) => {
-                *self = snapshot;
-                (false, Some(r), None)
+                // `DEx_offerUpdate` destroys the old offer before create. A failed
+                // create leaves the offer gone (`dex.cpp`); do not roll that back.
+                if dex_update {
+                    (false, Some(r), Some(snapshot))
+                } else {
+                    *self = snapshot;
+                    (false, Some(r), None)
+                }
             }
         };
 
-        let (version, type_int, type_name, mut property_id, amount_willets) =
+        let (mut version, type_int, type_name, mut property_id, amount_willets) =
             describe_payload(&tx.payload);
+        if matches!(tx.payload, OmniPayload::DexSell { .. }) {
+            version = payload_version(tx);
+        }
         if valid && property_id.is_none() {
             if self.next_main_property_id > prev_main_id {
                 property_id = Some(prev_main_id);
@@ -772,6 +1030,7 @@ impl OmniState {
                 block_height,
                 position_in_block,
                 payload_hex,
+                dex_purchases: Vec::new(),
             },
         );
         // Secondary address index for `omni_getaddresstxhistory`: sender plus
@@ -1081,11 +1340,8 @@ impl OmniState {
                 // `src/omnicore/tx.cpp:2533-2536` + `rules.cpp:266,322,433`:
                 // While `FEATURE_GRANTEFFECTS` is not activated, Grant triggers passive crowdsale
                 // participation (`GRANTEFFECTS_FEATURE_BLOCK`: mainnet 394500, testnet 0, regtest never).
-                let grant_effects_disabled = match self.network {
-                    Network::Mainnet => block_height >= 394_500,
-                    Network::Testnet => true,
-                    Network::Regtest => false,
-                };
+                let grant_effects_disabled =
+                    self.feature_active(crate::dex::FEATURE_GRANTEFFECTS, block_height);
                 if !grant_effects_disabled && !is_nft {
                     self.apply_crowdsale_participation(
                         &tx.sender,
@@ -1271,6 +1527,36 @@ impl OmniState {
                 }
                 Ok(())
             }
+            OmniPayload::DexSell {
+                property_id,
+                amount_for_sale,
+                amount_desired,
+                time_limit,
+                min_fee,
+                sub_action,
+            } => self.apply_dex_sell(
+                &tx.txid,
+                &tx.sender,
+                block_height,
+                *property_id,
+                *amount_for_sale,
+                *amount_desired,
+                *time_limit,
+                *min_fee,
+                *sub_action,
+                payload_version(tx),
+            ),
+            OmniPayload::DexAccept { property_id, amount } => {
+                let seller = tx.reference.clone().unwrap_or_default();
+                self.apply_dex_accept(
+                    &tx.sender,
+                    &seller,
+                    block_height,
+                    *property_id,
+                    *amount,
+                    self.current_tx_fee,
+                )
+            }
             OmniPayload::MetaDexTrade {
                 property_for_sale,
                 amount_for_sale,
@@ -1288,6 +1574,11 @@ impl OmniState {
                 property_for_sale,
                 property_desired,
             } => {
+                if !self.feature_active(crate::dex::FEATURE_METADEX, block_height)
+                    && !crate::dex::is_test_ecosystem_property(*property_for_sale)
+                {
+                    return Err("MetaDEx is not active at this height".to_string());
+                }
                 let to_cancel: Vec<u64> = self
                     .metadex_orders
                     .iter()
@@ -1411,6 +1702,11 @@ impl OmniState {
                 property_desired,
                 amount_desired,
             } => {
+                if !self.feature_active(crate::dex::FEATURE_METADEX, block_height)
+                    && !crate::dex::is_test_ecosystem_property(*property_for_sale)
+                {
+                    return Err("MetaDEx is not active at this height".to_string());
+                }
                 if *property_for_sale == 0
                     || *property_desired == 0
                     || *amount_for_sale == 0
@@ -1444,6 +1740,9 @@ impl OmniState {
                 Ok(())
             }
             OmniPayload::MetaDexCancelEcosystem { ecosystem } => {
+                if !self.feature_active(crate::dex::FEATURE_METADEX, block_height) && *ecosystem != 2 {
+                    return Err("MetaDEx is not active at this height".to_string());
+                }
                 if *ecosystem != 1 && *ecosystem != 2 {
                     return Err("MetaDexCancelEcosystem invalid ecosystem".to_string());
                 }
@@ -2013,11 +2312,16 @@ impl OmniState {
                     .retain(|o, _| peg.config.oracles.contains(o));
                 Ok(())
             }
-            // Feature activations / alerts / AnyData do not directly mutate token balances
-            OmniPayload::ActivateFeature { .. }
-            | OmniPayload::DeactivateFeature { .. }
-            | OmniPayload::OmniCoreAlert { .. }
-            | OmniPayload::AnyData { .. } => Ok(()),
+            OmniPayload::ActivateFeature {
+                feature_id,
+                activation_block,
+                ..
+            } => self.apply_activate_feature(&tx.sender, block_height, *feature_id, *activation_block),
+            OmniPayload::DeactivateFeature { feature_id } => {
+                self.apply_deactivate_feature(&tx.sender, block_height, *feature_id)
+            }
+            // Alerts / AnyData do not directly mutate token balances
+            OmniPayload::OmniCoreAlert { .. } | OmniPayload::AnyData { .. } => Ok(()),
             other => Err(format!("tx type {:?} not yet indexed", other)),
         }
     }
@@ -2031,6 +2335,11 @@ impl OmniState {
         prop_desired: u32,
         amt_desired: u64,
     ) -> Result<(), String> {
+        if !self.feature_active(crate::dex::FEATURE_METADEX, block_height)
+            && !crate::dex::is_test_ecosystem_property(prop_sale)
+        {
+            return Err("MetaDEx is not active at this height".to_string());
+        }
         if prop_sale == 0 || prop_desired == 0 || prop_sale == prop_desired {
             return Err("MetaDexTrade requires distinct non-zero properties".to_string());
         }
@@ -2058,16 +2367,14 @@ impl OmniState {
         }
         // Mainnet consensus parity (`src/omnicore/rules.cpp:269`, `tx.cpp` `logicMath_MetaDExTrade`):
         // trading non-OMNI/TOMNI pairs on mainnet requires `TRADEALLPAIRS_FEATURE_BLOCK = 438500`.
-        if self.network == Network::Mainnet
-            && block_height < 438_500
+        if !self.feature_active(crate::dex::FEATURE_TRADEALLPAIRS, block_height)
             && prop_sale != 1
             && prop_desired != 1
             && prop_sale != 2
             && prop_desired != 2
         {
             return Err(
-                "non-OMNI MetaDexTrade pair rejected on mainnet before TRADEALLPAIRS (438500)"
-                    .to_string(),
+                "non-OMNI MetaDexTrade pair rejected before TRADEALLPAIRS".to_string(),
             );
         }
 
@@ -2176,7 +2483,7 @@ impl OmniState {
         }
 
         let mut buf = Vec::new();
-        buf.extend_from_slice(b"MSCSNAP4");
+        buf.extend_from_slice(b"MSCSNAP5");
         buf.push(match self.network {
             Network::Mainnet => 0,
             Network::Testnet => 1,
@@ -2328,6 +2635,57 @@ impl OmniState {
             }
         }
 
+        // MSCSNAP5: Exodus Dev MSC watermark, DEx offers/accepts, feature activations
+        buf.extend_from_slice(&self.exodus_prev.to_le_bytes());
+        buf.extend_from_slice(&(self.dex_offers.len() as u32).to_le_bytes());
+        for ((seller, pid), offer) in &self.dex_offers {
+            write_str(&mut buf, seller);
+            buf.extend_from_slice(&pid.to_le_bytes());
+            buf.extend_from_slice(&offer.block_height.to_le_bytes());
+            buf.extend_from_slice(&offer.amount_original.to_le_bytes());
+            buf.extend_from_slice(&offer.btc_desired_original.to_le_bytes());
+            buf.extend_from_slice(&offer.min_fee.to_le_bytes());
+            buf.push(offer.payment_window);
+            write_str(&mut buf, &offer.txid);
+        }
+        buf.extend_from_slice(&(self.dex_accepts.len() as u32).to_le_bytes());
+        for ((seller, buyer, pid), acc) in &self.dex_accepts {
+            write_str(&mut buf, seller);
+            write_str(&mut buf, buyer);
+            buf.extend_from_slice(&pid.to_le_bytes());
+            buf.extend_from_slice(&acc.remaining.to_le_bytes());
+            buf.extend_from_slice(&acc.accept_block.to_le_bytes());
+            buf.push(acc.payment_window);
+            buf.extend_from_slice(&acc.offer_amount_original.to_le_bytes());
+            buf.extend_from_slice(&acc.btc_desired_original.to_le_bytes());
+            write_str(&mut buf, &acc.offer_txid);
+        }
+        buf.extend_from_slice(&(self.dex_sell_reserve.len() as u32).to_le_bytes());
+        for ((addr, pid), &amt) in &self.dex_sell_reserve {
+            write_str(&mut buf, addr);
+            buf.extend_from_slice(&pid.to_le_bytes());
+            buf.extend_from_slice(&amt.to_le_bytes());
+        }
+        buf.extend_from_slice(&(self.dex_accept_reserve.len() as u32).to_le_bytes());
+        for ((addr, pid), &amt) in &self.dex_accept_reserve {
+            write_str(&mut buf, addr);
+            buf.extend_from_slice(&pid.to_le_bytes());
+            buf.extend_from_slice(&amt.to_le_bytes());
+        }
+        buf.extend_from_slice(&(self.activated_features.len() as u32).to_le_bytes());
+        for feat in &self.activated_features {
+            buf.extend_from_slice(&feat.to_le_bytes());
+        }
+        buf.extend_from_slice(&(self.pending_activations.len() as u32).to_le_bytes());
+        for (&feat, &h) in &self.pending_activations {
+            buf.extend_from_slice(&feat.to_le_bytes());
+            buf.extend_from_slice(&h.to_le_bytes());
+        }
+        buf.extend_from_slice(&(self.deactivated_features.len() as u32).to_le_bytes());
+        for feat in &self.deactivated_features {
+            buf.extend_from_slice(&feat.to_le_bytes());
+        }
+
         let digest = sha256(&buf);
         buf.extend_from_slice(&digest);
         buf
@@ -2339,6 +2697,7 @@ impl OmniState {
         const MAGIC_V2: &[u8; 8] = b"MSCSNAP2";
         const MAGIC_V3: &[u8; 8] = b"MSCSNAP3";
         const MAGIC_V4: &[u8; 8] = b"MSCSNAP4";
+        const MAGIC_V5: &[u8; 8] = b"MSCSNAP5";
         const MAX_STR_LEN: usize = 65_536;
 
         if raw.len() < 8 + 32 {
@@ -2352,10 +2711,11 @@ impl OmniState {
             3
         } else if &raw[..8] == MAGIC_V4 {
             4
+        } else if &raw[..8] == MAGIC_V5 {
+            5
         } else {
             return Err(
-                "invalid snapshot magic (expected MSCSNAP1, MSCSNAP2, MSCSNAP3, or MSCSNAP4)"
-                    .to_string(),
+                "invalid snapshot magic (expected MSCSNAP1..MSCSNAP5)".to_string(),
             );
         };
         let body = &raw[..raw.len() - 32];
@@ -2500,6 +2860,18 @@ impl OmniState {
                 .is_some()
             {
                 return Err(format!("duplicate property #{} in snapshot", pid));
+            }
+        }
+        if version < 5 {
+            let genesis = OmniState::new(network);
+            for pid in [1u32, 2] {
+                if let (Some(loaded), Some(canon)) =
+                    (properties.get_mut(&pid), genesis.properties.get(&pid))
+                {
+                    let total_tokens = loaded.total_tokens;
+                    *loaded = canon.clone();
+                    loaded.total_tokens = total_tokens;
+                }
             }
         }
 
@@ -2849,6 +3221,167 @@ impl OmniState {
             PqRecoveryState::seed_from_snapshot(tip_height)
         };
 
+        let (
+            exodus_prev,
+            dex_offers,
+            dex_accepts,
+            dex_sell_reserve,
+            dex_accept_reserve,
+            activated_features,
+            pending_activations,
+            deactivated_features,
+        ) = if version >= 5 {
+            let exodus_prev = r.read_u64()?;
+            let offer_count = r.read_count(32)?;
+            let mut dex_offers = BTreeMap::new();
+            for _ in 0..offer_count {
+                let seller = r.read_str()?;
+                let pid = r.read_u32()?;
+                let offer = crate::dex::DexOffer {
+                    seller: seller.clone(),
+                    property_id: pid,
+                    block_height: r.read_u32()?,
+                    amount_original: r.read_u64()?,
+                    btc_desired_original: r.read_u64()?,
+                    min_fee: r.read_u64()?,
+                    payment_window: r.read_u8()?,
+                    txid: r.read_str()?,
+                };
+                if offer.amount_original == 0
+                    || offer.amount_original > MAX_INT_8_BYTES
+                    || offer.payment_window == 0
+                    || offer.seller != seller
+                    || offer.property_id != pid
+                {
+                    return Err("invalid DEx offer invariants in snapshot".to_string());
+                }
+                if dex_offers.insert((seller, pid), offer).is_some() {
+                    return Err("duplicate DEx offer in snapshot".to_string());
+                }
+            }
+            let accept_count = r.read_count(32)?;
+            let mut dex_accepts = BTreeMap::new();
+            for _ in 0..accept_count {
+                let seller = r.read_str()?;
+                let buyer = r.read_str()?;
+                let pid = r.read_u32()?;
+                let acc = crate::dex::DexAccept {
+                    seller: seller.clone(),
+                    buyer: buyer.clone(),
+                    property_id: pid,
+                    remaining: r.read_u64()?,
+                    accept_block: r.read_u32()?,
+                    payment_window: r.read_u8()?,
+                    offer_amount_original: r.read_u64()?,
+                    btc_desired_original: r.read_u64()?,
+                    offer_txid: r.read_str()?,
+                };
+                if acc.remaining == 0
+                    || acc.remaining > MAX_INT_8_BYTES
+                    || acc.offer_amount_original == 0
+                    || acc.offer_amount_original > MAX_INT_8_BYTES
+                    || acc.payment_window == 0
+                    || acc.seller != seller
+                    || acc.buyer != buyer
+                    || acc.property_id != pid
+                {
+                    return Err("invalid DEx accept invariants in snapshot".to_string());
+                }
+                if dex_accepts.insert((seller, buyer, pid), acc).is_some() {
+                    return Err("duplicate DEx accept in snapshot".to_string());
+                }
+            }
+            let sell_count = r.read_count(16)?;
+            let mut dex_sell_reserve = BTreeMap::new();
+            for _ in 0..sell_count {
+                let addr = r.read_str()?;
+                let pid = r.read_u32()?;
+                let amt = r.read_u64()?;
+                if amt == 0 || amt > MAX_INT_8_BYTES {
+                    return Err("DEx sell reserve out of range in snapshot".to_string());
+                }
+                if dex_sell_reserve.insert((addr, pid), amt).is_some() {
+                    return Err("duplicate DEx sell reserve in snapshot".to_string());
+                }
+            }
+            let acc_res_count = r.read_count(16)?;
+            let mut dex_accept_reserve = BTreeMap::new();
+            for _ in 0..acc_res_count {
+                let addr = r.read_str()?;
+                let pid = r.read_u32()?;
+                let amt = r.read_u64()?;
+                if amt == 0 || amt > MAX_INT_8_BYTES {
+                    return Err("DEx accept reserve out of range in snapshot".to_string());
+                }
+                if dex_accept_reserve.insert((addr, pid), amt).is_some() {
+                    return Err("duplicate DEx accept reserve in snapshot".to_string());
+                }
+            }
+            let feat_count = r.read_count(2)?;
+            let mut activated_features = BTreeSet::new();
+            for _ in 0..feat_count {
+                if !activated_features.insert(r.read_u16()?) {
+                    return Err("duplicate activated feature in snapshot".to_string());
+                }
+            }
+            let pend_count = r.read_count(6)?;
+            let mut pending_activations = BTreeMap::new();
+            for _ in 0..pend_count {
+                let feat = r.read_u16()?;
+                let height = r.read_u32()?;
+                if pending_activations.insert(feat, height).is_some() {
+                    return Err("duplicate pending activation in snapshot".to_string());
+                }
+            }
+            let deact_count = r.read_count(2)?;
+            let mut deactivated_features = BTreeSet::new();
+            for _ in 0..deact_count {
+                if !deactivated_features.insert(r.read_u16()?) {
+                    return Err("duplicate deactivated feature in snapshot".to_string());
+                }
+            }
+            for ((addr, pid), sell) in &dex_sell_reserve {
+                let accept = dex_accept_reserve
+                    .get(&(addr.clone(), *pid))
+                    .copied()
+                    .unwrap_or(0);
+                let reserved_amt = reserved.get(&(addr.clone(), *pid)).copied().unwrap_or(0);
+                if sell.saturating_add(accept) > reserved_amt {
+                    return Err("DEx reserves exceed reserved balance in snapshot".to_string());
+                }
+            }
+            for ((addr, pid), accept) in &dex_accept_reserve {
+                if dex_sell_reserve.contains_key(&(addr.clone(), *pid)) {
+                    continue;
+                }
+                let reserved_amt = reserved.get(&(addr.clone(), *pid)).copied().unwrap_or(0);
+                if *accept > reserved_amt {
+                    return Err("DEx accept reserve exceeds reserved balance in snapshot".to_string());
+                }
+            }
+            (
+                exodus_prev,
+                dex_offers,
+                dex_accepts,
+                dex_sell_reserve,
+                dex_accept_reserve,
+                activated_features,
+                pending_activations,
+                deactivated_features,
+            )
+        } else {
+            (
+                0,
+                BTreeMap::new(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+                BTreeSet::new(),
+                BTreeMap::new(),
+                BTreeSet::new(),
+            )
+        };
+
         if r.remaining() != 0 {
             return Err(format!(
                 "snapshot has {} unexpected trailing bytes",
@@ -2891,8 +3424,79 @@ impl OmniState {
             pq_recovery,
             ductor_witness: DuctorWitnessState::seed_from_snapshot(tip_height),
             perps_checkpoints: PerpsCheckpointState::seed_from_snapshot(tip_height),
+            dex_offers,
+            dex_accepts,
+            dex_sell_reserve,
+            dex_accept_reserve,
+            exodus_prev,
+            activated_features,
+            deactivated_features,
+            pending_activations,
+            current_tx_fee: 0,
         })
     }
+}
+
+fn known_feature_id(feature_id: u16) -> bool {
+    matches!(
+        feature_id,
+        1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 26
+    )
+}
+
+fn activation_notice_window(network: Network) -> (u32, u32) {
+    match network {
+        Network::Mainnet => (2048, 12288),
+        Network::Testnet => (0, 999_999),
+        Network::Regtest => (5, 10),
+    }
+}
+
+fn activation_authorized(network: Network, sender: &str, _height: u32, deactivate: bool) -> bool {
+    // Regtest harnesses run `omnicored` with `-omniactivationallowsender=any`.
+    if network == Network::Regtest {
+        return true;
+    }
+    let rotated = network != Network::Mainnet;
+    if deactivate {
+        if rotated {
+            sender == "3Gm8u5kUPSXNBmZitQXdYPFBL6fJh6HVGQ"
+        } else {
+            sender == "34kwkVRSvFVEoUwcQSgpQ4ZUasuZ54DJLD"
+        }
+    } else if rotated {
+        sender == "34jt4z7cCTNVGMRnFCWzubfJxLRojXyTS8"
+    } else {
+        sender == "3Fc5gWzEQh1YGeqVXH6E4GDEGgbZJREJQ3" || sender == "33jx18123xJS59hnHwCgsr6zvYPfiCussh"
+    }
+}
+
+fn payload_version(tx: &ParsedOmniTx) -> u16 {
+    if tx.raw_payload.len() >= 2 {
+        u16::from_be_bytes([tx.raw_payload[0], tx.raw_payload[1]])
+    } else {
+        describe_payload(&tx.payload).0
+    }
+}
+
+fn dex_sell_is_update(state: &OmniState, tx: &ParsedOmniTx) -> bool {
+    let OmniPayload::DexSell {
+        property_id,
+        amount_for_sale,
+        sub_action,
+        ..
+    } = &tx.payload
+    else {
+        return false;
+    };
+    if !state
+        .dex_offers
+        .contains_key(&(tx.sender.clone(), *property_id))
+    {
+        return false;
+    }
+    let version = payload_version(tx);
+    (version == 0 && *amount_for_sale != 0) || (version == 1 && *sub_action == 2)
 }
 
 /// Extract `(version, type_int, type_name, property_id, amount_willets)` from an `OmniPayload`.
@@ -2912,7 +3516,10 @@ fn describe_payload(payload: &OmniPayload) -> (u16, u16, &'static str, Option<u3
             let total = outputs.iter().fold(0u64, |acc, (_, amt)| acc.saturating_add(*amt));
             (0, 7, "Send To Many", Some(*property_id), Some(total))
         }
-        OmniPayload::DexSell { property_id, amount_for_sale, .. } => (1, 20, "DEx Sell Offer", Some(*property_id), Some(*amount_for_sale)),
+        OmniPayload::DexSell { property_id, amount_for_sale, sub_action, .. } => {
+            let ver = if *sub_action == 0 { 0 } else { 1 };
+            (ver, 20, "DEx Sell Offer", Some(*property_id), Some(*amount_for_sale))
+        }
         OmniPayload::DexAccept { property_id, amount } => (0, 22, "DEx Accept Offer", Some(*property_id), Some(*amount)),
         OmniPayload::MetaDexTrade { property_for_sale, amount_for_sale, .. } => (0, 25, "MetaDEx trade", Some(*property_for_sale), Some(*amount_for_sale)),
         OmniPayload::MetaDexCancelPrice { property_for_sale, amount_for_sale, .. } => (0, 26, "MetaDEx cancel-price", Some(*property_for_sale), Some(*amount_for_sale)),
@@ -3504,6 +4111,81 @@ impl ReorgSafeIndexer {
         block_time: u64,
         txs: &[ParsedOmniTx],
     ) -> Vec<IndexedTxResult> {
+        let events: Vec<crate::parse::BlockEvent> = txs
+            .iter()
+            .cloned()
+            .map(crate::parse::BlockEvent::Omni)
+            .collect();
+        self.connect_block_events(height, block_hash, block_time, &events)
+    }
+
+    /// Resolve a parsed candidate with live `FEATURE_CLASS_C` at this point in the block.
+    /// Other features affect validation after a payload is decoded, and `apply_tx_at`
+    /// already reads those flags per transaction.
+    fn resolve_block_event(
+        &self,
+        event: &crate::parse::BlockEvent,
+        height: u32,
+    ) -> Vec<crate::parse::BlockEvent> {
+        let crate::parse::BlockEvent::Candidate(tx) = event else {
+            return vec![event.clone()];
+        };
+        let class_c_live = self
+            .state
+            .feature_active(crate::dex::FEATURE_CLASS_C, height);
+        if class_c_live && tx.has_class_c_marker {
+            // `ProcessTransaction` (`omnicore.cpp`) runs `HandleExodusPurchase`
+            // only when `parseTransaction` succeeds (`pop_ret >= 0`). A Class C
+            // marker whose `vin[0]` sender cannot be identified, or whose input
+            // type is disallowed, returns -108/-109/-110 and credits nobody
+            // (`omnicore.cpp:982-993`). Do not fall back to `class_c.sender`.
+            // A successful parse still credits Exodus when the payload later
+            // fails to decode, and Class A/B handling stays suppressed.
+            let Some(sender) = tx.class_c_sender.clone() else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            if tx.invested_sats > 0 {
+                out.push(crate::parse::BlockEvent::ExodusPurchase {
+                    sender: sender.clone(),
+                    invested_sats: tx.invested_sats,
+                });
+            }
+            if let Some(parsed) = tx.class_c.clone() {
+                if parsed.sender == sender {
+                    out.push(crate::parse::BlockEvent::Omni(parsed));
+                }
+            }
+            return out;
+        }
+        let Some(sender) = tx.class_ab_sender.clone() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if tx.invested_sats > 0 {
+            out.push(crate::parse::BlockEvent::ExodusPurchase {
+                sender: sender.clone(),
+                invested_sats: tx.invested_sats,
+            });
+        }
+        if tx.class_a_empty_packet {
+            out.push(crate::parse::BlockEvent::DexPayment {
+                txid: tx.dex_payment_txid.clone(),
+                sender,
+                outputs: tx.dex_outputs.clone(),
+            });
+        }
+        out
+    }
+
+    /// Connect a block of Class C, Exodus, and DEx-payment events.
+    pub fn connect_block_events(
+        &mut self,
+        height: u32,
+        block_hash: String,
+        block_time: u64,
+        events: &[crate::parse::BlockEvent],
+    ) -> Vec<IndexedTxResult> {
         self.snapshots.insert(height, self.state.clone());
         while self.snapshots.len() > self.max_reorg_depth {
             if let Some(&oldest) = self.snapshots.keys().next() {
@@ -3524,6 +4206,7 @@ impl ReorgSafeIndexer {
         } else {
             None
         };
+        self.state.apply_pending_activations(height);
         self.state.expire_crowdsales(block_time);
         if let Some(prev_balances) = pre_expiry_balances {
             let mut voting = std::mem::take(&mut self.state.voting);
@@ -3541,10 +4224,80 @@ impl ReorgSafeIndexer {
             self.state.voting = voting;
         }
 
-        let mut results = Vec::with_capacity(txs.len());
-        for tx in txs {
-            results.push(self.state.apply_tx_at(tx, height, block_time));
+        let mut results = Vec::new();
+        for event in events {
+            let resolved = self.resolve_block_event(event, height);
+            for resolved_event in resolved {
+                match resolved_event {
+                    crate::parse::BlockEvent::Omni(tx) => {
+                        self.state.current_tx_fee = tx.fee_paid;
+                        results.push(self.state.apply_tx_at(&tx, height, block_time));
+                        self.state.current_tx_fee = 0;
+                    }
+                    crate::parse::BlockEvent::ExodusPurchase {
+                        sender,
+                        invested_sats,
+                    } => {
+                        let prev_balances = self.state.balances.clone();
+                        let prev_reserved = self.state.reserved.clone();
+                        let prev_properties = self.state.properties.clone();
+                        self.state
+                            .credit_exodus_purchase(&sender, invested_sats, height, block_time);
+                        self.state.record_state_deltas(
+                            height,
+                            &prev_properties,
+                            &prev_balances,
+                            &prev_reserved,
+                        );
+                    }
+                    crate::parse::BlockEvent::DexPayment {
+                        txid,
+                        sender,
+                        outputs,
+                    } => {
+                        let prev_balances = self.state.balances.clone();
+                        let prev_reserved = self.state.reserved.clone();
+                        let prev_properties = self.state.properties.clone();
+                        let mut purchases = Vec::new();
+                        for (vout, seller, sats) in outputs {
+                            if let Some((property_id, amount_bought)) =
+                                self.state.apply_dex_payment(&sender, &seller, sats, height)
+                            {
+                                purchases.push(DexPurchaseRecord {
+                                    vout,
+                                    amount_paid: sats,
+                                    seller,
+                                    property_id,
+                                    amount_bought,
+                                });
+                            }
+                        }
+                        if !purchases.is_empty() {
+                            self.state
+                                .record_dex_payment(&txid, &sender, height, purchases);
+                        }
+                        self.state.record_state_deltas(
+                            height,
+                            &prev_properties,
+                            &prev_balances,
+                            &prev_reserved,
+                        );
+                    }
+                    crate::parse::BlockEvent::Candidate(_) => {}
+                }
+            }
         }
+        let prev_balances = self.state.balances.clone();
+        let prev_reserved = self.state.reserved.clone();
+        let prev_properties = self.state.properties.clone();
+        self.state.expire_dex_accepts(height);
+        self.state.update_devmsc(block_time);
+        self.state.record_state_deltas(
+            height,
+            &prev_properties,
+            &prev_balances,
+            &prev_reserved,
+        );
         self.state.tip_height = height;
         self.state.tip_hash = block_hash;
         results
