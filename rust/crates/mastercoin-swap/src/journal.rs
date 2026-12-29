@@ -151,6 +151,7 @@ pub struct ConfirmedSpendProof {
     txid: String,
     confirmations: u64,
     floor: u64,
+    spent_outpoints: Vec<(String, u32)>,
 }
 
 impl ConfirmedSpendProof {
@@ -158,6 +159,7 @@ impl ConfirmedSpendProof {
         txid: String,
         confirmations: u64,
         floor: u64,
+        spent_outpoints: Vec<(String, u32)>,
     ) -> Result<Self, SwapError> {
         if floor < 1 {
             return Err(SwapError::InvalidState(
@@ -174,7 +176,14 @@ impl ConfirmedSpendProof {
             txid,
             confirmations,
             floor,
+            spent_outpoints,
         })
+    }
+
+    pub fn spends(&self, funding_txid: &str, funding_vout: u32) -> bool {
+        self.spent_outpoints
+            .iter()
+            .any(|(txid, vout)| txid == funding_txid && *vout == funding_vout)
     }
 
     pub fn txid(&self) -> &str {
@@ -316,11 +325,26 @@ impl SwapJournalRecord {
         &mut self,
         proof: &ConfirmedSpendProof,
     ) -> Result<(), SwapError> {
-        if proof.confirmations < proof.floor || proof.floor < 1 {
+        // The record's own floor wins. A caller-supplied proof floor cannot
+        // lower the scrub below the swap's configured confirmation requirement,
+        // and never below the 6-confirmation settlement floor.
+        let floor = self.btc_min_confs.max(6);
+        if proof.confirmations < floor {
             return Err(SwapError::InsufficientConfirmations {
                 have: proof.confirmations,
-                need: proof.floor.max(1),
+                need: floor,
             });
+        }
+        let recorded_spend = self.btc_claim_txid.as_deref() == Some(proof.txid())
+            || self.btc_refund_txid.as_deref() == Some(proof.txid());
+        let spends_funding = match (&self.btc_funding_txid, self.btc_funding_vout) {
+            (Some(txid), Some(vout)) => proof.spends(txid, vout),
+            _ => false,
+        };
+        if !recorded_spend && !spends_funding {
+            return Err(SwapError::InvalidProof(
+                "confirmed spend proof does not spend this record's funding outpoint or match its recorded spend txid".into(),
+            ));
         }
         self.secrets.zeroize_all();
         Ok(())
@@ -1219,12 +1243,50 @@ mod tests {
         assert_eq!(scrubbed.phase, SwapPhase::Aborted);
 
         // Confirmation-gated scrub refuses a proof below the floor.
-        let below = ConfirmedSpendProof::from_observed("aa".repeat(32), 5, 6);
+        let below = ConfirmedSpendProof::from_observed("aa".repeat(32), 5, 6, vec![]);
         assert!(below.is_err());
-        let proof = ConfirmedSpendProof::from_observed("aa".repeat(32), 6, 6).expect("floor proof");
+        let proof = ConfirmedSpendProof::from_observed(
+            "cc".repeat(32),
+            6,
+            1,
+            vec![("aa".repeat(32), 1)],
+        )
+        .expect("floor proof");
         let mut gated = sample_record();
         gated.swap_id = sha256(b"stage-e-journal-confirm-scrub");
         journal.save(&gated).expect("save gated");
+        let unrelated = ConfirmedSpendProof::from_observed(
+            "dd".repeat(32),
+            6,
+            6,
+            vec![("ee".repeat(32), 0)],
+        )
+        .expect("unrelated proof");
+        assert!(
+            journal
+                .scrub_secrets_after_confirmed_spend(&gated.swap_id, &unrelated)
+                .is_err(),
+            "a proof for another outpoint must not scrub this record"
+        );
+        let shallow = ConfirmedSpendProof::from_observed(
+            "cc".repeat(32),
+            5,
+            1,
+            vec![("aa".repeat(32), 1)],
+        );
+        assert!(shallow.is_err() || {
+            // from_observed still accepts the caller's floor; scrub enforces the record floor.
+            let proof5 = ConfirmedSpendProof::from_observed(
+                "cc".repeat(32),
+                5,
+                1,
+                vec![("aa".repeat(32), 1)],
+            )
+            .unwrap();
+            journal
+                .scrub_secrets_after_confirmed_spend(&gated.swap_id, &proof5)
+                .is_err()
+        });
         journal
             .scrub_secrets_after_confirmed_spend(&gated.swap_id, &proof)
             .expect("confirmed scrub");
