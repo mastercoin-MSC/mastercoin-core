@@ -791,15 +791,12 @@ pub fn evm_depositor_mark_ready(
 ) -> Result<String, SwapError> {
     let adaptor_point_t = parse_bundle_point(&bundle.adaptor_point_compressed)?;
     let evm_refund_point_r = parse_bundle_point(&bundle.evm_refund_point_compressed)?;
-    let verified = evm_adapter
-        .verify_lock_finalized_same_curve(
-            &bundle.evm_params,
-            evm_handle,
-            adaptor_point_t,
-            evm_refund_point_r,
-            0,
-        )
-        ?;
+    let verified = evm_adapter.verify_lock_funded_for_ready(
+        &bundle.evm_params,
+        evm_handle,
+        adaptor_point_t,
+        evm_refund_point_r,
+    )?;
     evm_adapter
         .signal_xmr_locked_ready(&verified, &bundle.evm_params, evm_handle)?
         .ok_or_else(|| SwapError::InvalidState("EVM setReady returned no tx hash".into()))
