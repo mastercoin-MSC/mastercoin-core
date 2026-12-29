@@ -584,6 +584,21 @@ pub fn derive_btc_evm_lock_bundle(
             "adaptor point T must be cryptographically independent of Taproot MuSig2 signing keys (prevents mempool RBF key-path theft)".into(),
         ));
     }
+    let bob_x: [u8; 32] = terms.btc_locker_internal_pubkey[1..33]
+        .try_into()
+        .map_err(|_| SwapError::Crypto("btc_locker_internal_pubkey x-only slice".into()))?;
+    let alice_x: [u8; 32] = terms.btc_taker_claim_pubkey[1..33]
+        .try_into()
+        .map_err(|_| SwapError::Crypto("btc_taker_claim_pubkey x-only slice".into()))?;
+    if terms.btc_locker_refund_xonly == bob_x
+        || terms.btc_locker_refund_xonly == alice_x
+        || terms.btc_locker_refund_xonly == t_x
+        || terms.btc_locker_refund_xonly == musig2_key_agg.agg_internal_xonly
+    {
+        return Err(SwapError::Crypto(
+            "btc_locker_refund_xonly must differ from alice_x, bob_x, adaptor T, and MuSig2 aggregate".into(),
+        ));
+    }
 
     let agg_x = musig2_key_agg.agg_internal_xonly;
     let taproot_descriptor = TaprootLockDescriptor::derive(

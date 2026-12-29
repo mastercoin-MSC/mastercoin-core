@@ -70,10 +70,33 @@ def _check_xonly_pubkey(val: Any, field: str, errors: List[str]) -> Optional[str
     h = _normalize_hex32(val, field, errors)
     if h is None:
         return None
-    if int(h, 16) >= SECP256K1_P:
+    x = int(h, 16)
+    if x >= SECP256K1_P:
         errors.append(f"{field}: x-only pubkey is not a canonical secp256k1 field element (< p)")
         return None
+    rhs = (pow(x, 3, SECP256K1_P) + 7) % SECP256K1_P
+    if rhs != 0 and pow(rhs, (SECP256K1_P - 1) // 2, SECP256K1_P) != 1:
+        errors.append(f"{field}: x-only pubkey is not on the secp256k1 curve")
+        return None
     return h
+
+
+def _require_bool(val: Any, field: str, errors: List[str], default: bool) -> Optional[bool]:
+    if val is None:
+        return default
+    if not isinstance(val, bool):
+        errors.append(f"{field}: must be a JSON boolean")
+        return None
+    return val
+
+
+def _reject_duplicate_keys(pairs: List[tuple]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key {key}")
+        out[key] = value
+    return out
 
 
 def _require_pos_int(val: Any, field: str, errors: List[str]) -> Optional[int]:
@@ -185,8 +208,8 @@ def verify_swap_sheet(sheet: Dict[str, Any]) -> SwapSafetyReport:
         checked.append("evm_escrow_bytecode_pin")
 
         evm_lock_secs = _require_pos_int(sheet.get("evm_timelock_secs"), "evm_timelock_secs", errors)
-        btc_locks_first = bool(sheet.get("btc_locks_first", True))
-        if btc_lock_blocks is not None and evm_lock_secs is not None:
+        btc_locks_first = _require_bool(sheet.get("btc_locks_first"), "btc_locks_first", errors, True)
+        if btc_lock_blocks is not None and evm_lock_secs is not None and btc_locks_first is not None:
             btc_lock_secs = btc_lock_blocks * BTC_BLOCK_SECS
             if btc_locks_first:
                 margin = btc_lock_secs - evm_lock_secs
@@ -212,11 +235,12 @@ def verify_swap_sheet(sheet: Dict[str, Any]) -> SwapSafetyReport:
         counter_block_secs = _require_pos_int(
             sheet.get("counter_block_secs"), "counter_block_secs", errors
         )
-        btc_locks_first = bool(sheet.get("btc_locks_first", True))
+        btc_locks_first = _require_bool(sheet.get("btc_locks_first"), "btc_locks_first", errors, True)
         if (
             btc_lock_blocks is not None
             and counter_lock_blocks is not None
             and counter_block_secs is not None
+            and btc_locks_first is not None
         ):
             btc_secs = btc_lock_blocks * BTC_BLOCK_SECS
             counter_secs = counter_lock_blocks * counter_block_secs
@@ -253,7 +277,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     try:
         raw = sys.stdin.read() if str(args.sheet_path) == "-" else args.sheet_path.read_text(encoding="utf-8")
-        data = json.loads(raw)
+        data = json.loads(raw, object_pairs_hook=_reject_duplicate_keys)
     except Exception as exc:
         err = {"safe_to_sign": False, "errors": [f"failed to parse JSON sheet: {exc}"]}
         print(json.dumps(err, indent=2) if args.json else f"UNSAFE_TO_SIGN: {exc}")

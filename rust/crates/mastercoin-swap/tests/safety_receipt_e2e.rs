@@ -1061,4 +1061,30 @@ fn test_preflight_cli_rejects_malformed_flags_without_echoing_secrets() {
         assert!(!stderr.contains(&secret), "secret value leaked: {stderr}");
         assert!(!String::from_utf8_lossy(&out.stdout).contains(&secret));
     }
+
+    let swallowed = Command::new(bin)
+        .args([
+            "btc-usdt-arb",
+            "--expected-btc-p2tr",
+            "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0",
+            "--socks5",
+            "--expected-btc-p2tr",
+            "--json",
+        ])
+        .output()
+        .expect("swallowed security pin");
+    assert_eq!(swallowed.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&swallowed.stderr);
+    assert!(stderr.contains("missing value for --socks5"), "{stderr}");
+    assert!(!String::from_utf8_lossy(&swallowed.stdout).contains("SAFE_TO_SIGN"));
+
+    let positional = "deadbeefcafebabe0123456789abcdefdeadbeefcafebabe0123456789abcdef";
+    let echoed = Command::new(bin)
+        .args(["btc-msc", positional])
+        .output()
+        .expect("positional secret");
+    assert_eq!(echoed.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&echoed.stderr);
+    assert!(stderr.contains("unexpected positional argument"), "{stderr}");
+    assert!(!stderr.contains(positional), "positional value leaked: {stderr}");
 }

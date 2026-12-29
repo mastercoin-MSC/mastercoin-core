@@ -53,92 +53,64 @@ EXIT CODES:\n\
   2  REFUSE TO SIGN (one or more safety invariants FAILED)\n"
 }
 
-fn flag_value(args: &[String], name: &str) -> Option<String> {
-    let mut found = None;
-    let eq = format!("{name}=");
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == name {
-            if i + 1 >= args.len() {
-                return None;
+struct CliArgs {
+    values: std::collections::BTreeMap<String, String>,
+    switches: std::collections::BTreeSet<String>,
+}
+
+impl CliArgs {
+    fn parse(args: &[String], allowed: &[&str], switches: &[&str]) -> Result<Self, String> {
+        let mut values = std::collections::BTreeMap::new();
+        let mut seen_switches = std::collections::BTreeSet::new();
+        let mut i = 0;
+        while i < args.len() {
+            let raw = &args[i];
+            if raw.contains('=') {
+                let name = raw.split_once('=').map(|(k, _)| k).unwrap_or("--flag");
+                return Err(format!("unsupported --flag=value form for {name}"));
             }
-            if found.is_some() {
-                return None;
+            if !raw.starts_with("--") {
+                return Err("unexpected positional argument".into());
             }
-            found = Some(args[i + 1].clone());
-            i += 2;
-            continue;
+            if !allowed.contains(&raw.as_str()) && !switches.contains(&raw.as_str()) {
+                return Err(format!("unknown flag {raw}"));
+            }
+            if values.contains_key(raw) || seen_switches.contains(raw) {
+                return Err(format!("duplicate flag {raw}"));
+            }
+            if switches.contains(&raw.as_str()) {
+                seen_switches.insert(raw.clone());
+                i += 1;
+                continue;
+            }
+            i += 1;
+            let value = args
+                .get(i)
+                .ok_or_else(|| format!("missing value for {raw}"))?;
+            if value.starts_with("--") {
+                return Err(format!("missing value for {raw}"));
+            }
+            values.insert(raw.clone(), value.clone());
+            i += 1;
         }
-        if let Some(v) = args[i].strip_prefix(&eq) {
-            if found.is_some() {
-                return None;
-            }
-            found = Some(v.to_string());
-        }
-        i += 1;
+        Ok(Self {
+            values,
+            switches: seen_switches,
+        })
     }
-    found
-}
 
-fn has_flag(args: &[String], name: &str) -> bool {
-    let eq = format!("{name}=");
-    args.iter().any(|a| a == name || a.starts_with(&eq))
-}
-
-fn req_flag(args: &[String], name: &str) -> Result<String, String> {
-    flag_value(args, name).ok_or_else(|| format!("missing required flag {name}"))
-}
-
-fn normalize_cli_args(args: &[String], allowed: &[&str], switches: &[&str]) -> Result<Vec<String>, String> {
-    let mut out = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-    let mut i = 0;
-    while i < args.len() {
-        let raw = &args[i];
-        if raw == "--json" {
-            if !seen.insert("--json".to_string()) {
-                return Err("duplicate flag --json".into());
-            }
-            out.push(raw.clone());
-            i += 1;
-            continue;
-        }
-        if raw.contains('=') {
-            let name = raw.split_once('=').map(|(k, _)| k).unwrap_or(raw);
-            return Err(format!("unsupported --flag=value form for {name}"));
-        }
-        let name = raw.clone();
-        let inline: Option<String> = None;
-        if !name.starts_with("--") {
-            return Err(format!("unexpected argument '{raw}'"));
-        }
-        if !allowed.contains(&name.as_str()) && !switches.contains(&name.as_str()) {
-            return Err(format!("unknown flag {name}"));
-        }
-        if !seen.insert(name.clone()) {
-            return Err(format!("duplicate flag {name}"));
-        }
-        if switches.contains(&name.as_str()) {
-            if inline.is_some() {
-                return Err(format!("{name} does not take a value"));
-            }
-            out.push(name);
-            i += 1;
-            continue;
-        }
-        let value = if let Some(v) = inline {
-            v
-        } else {
-            i += 1;
-            args.get(i)
-                .cloned()
-                .ok_or_else(|| format!("missing value for {name}"))?
-        };
-        out.push(name);
-        out.push(value);
-        i += 1;
+    fn value(&self, name: &str) -> Option<String> {
+        self.values.get(name).cloned()
     }
-    Ok(out)
+
+    fn has(&self, name: &str) -> bool {
+        self.switches.contains(name) || self.values.contains_key(name)
+    }
+
+    fn req(&self, name: &str) -> Result<String, String> {
+        self.value(name)
+            .ok_or_else(|| format!("missing required flag {name}"))
+    }
 }
 
 fn parse_hex_fixed<const N: usize>(s: &str, name: &str) -> Result<[u8; N], String> {
@@ -235,10 +207,7 @@ fn reject_raw_secret_flags(args: &[String]) -> Result<(), String> {
         "--raw-secret",
     ] {
         let eq = format!("{forbidden}=");
-        if has_flag(args, forbidden)
-            || flag_value(args, forbidden).is_some()
-            || args.iter().any(|a| a.starts_with(&eq))
-        {
+        if args.iter().any(|a| a == forbidden || a.starts_with(&eq)) {
             return Err(format!(
                 "{forbidden} is not accepted: preflight never takes a raw adaptor secret"
             ));
@@ -294,7 +263,7 @@ fn parse_dleq_proof(path_or_hex: &str) -> Result<CrossCurveDLEQProof, String> {
 
 fn run_btc_msc(args: &[String]) -> Result<SafetyReceipt, String> {
     reject_raw_secret_flags(args)?;
-    let args = normalize_cli_args(
+    let args = CliArgs::parse(
         args,
         &[
             "--btc-network",
@@ -331,14 +300,13 @@ fn run_btc_msc(args: &[String]) -> Result<SafetyReceipt, String> {
         ],
         &["--json"],
     )?;
-    let args = args.as_slice();
     let btc_network = parse_btc_network(
-        &flag_value(args, "--btc-network").unwrap_or_else(|| "mainnet".to_string()),
+        &args.value("--btc-network").unwrap_or_else(|| "mainnet".to_string()),
     )?;
     let omni_network = parse_wire_network(
-        &flag_value(args, "--omni-network").unwrap_or_else(|| "mainnet".to_string()),
+        &args.value("--omni-network").unwrap_or_else(|| "mainnet".to_string()),
     )?;
-    let funding_order = match flag_value(args, "--funding-order")
+    let funding_order = match args.value("--funding-order")
         .unwrap_or_else(|| "omni-first".to_string())
         .to_ascii_lowercase()
         .as_str()
@@ -347,65 +315,65 @@ fn run_btc_msc(args: &[String]) -> Result<SafetyReceipt, String> {
         "omni-first" => BtcMscFundingOrder::OmniLocksFirst,
         other => return Err(format!("invalid --funding-order '{other}' (expected btc-first|omni-first)")),
     };
-    let current_btc_height: u32 = req_flag(args, "--current-btc-height")?
+    let current_btc_height: u32 = args.req("--current-btc-height")?
         .parse()
         .map_err(|_| "invalid --current-btc-height")?;
-    let btc_amount_sats: u64 = req_flag(args, "--btc-sats")?
+    let btc_amount_sats: u64 = args.req("--btc-sats")?
         .parse()
         .map_err(|_| "invalid --btc-sats")?;
-    let btc_fee_sats: u64 = flag_value(args, "--btc-fee-sats")
+    let btc_fee_sats: u64 = args.value("--btc-fee-sats")
         .unwrap_or_else(|| "1000".to_string())
         .parse()
         .map_err(|_| "invalid --btc-fee-sats")?;
-    let btc_csv_blocks: u32 = req_flag(args, "--btc-csv-blocks")?
+    let btc_csv_blocks: u32 = args.req("--btc-csv-blocks")?
         .parse()
         .map_err(|_| "invalid --btc-csv-blocks")?;
     let btc_maker_internal_xonly =
-        parse_hex_fixed::<32>(&req_flag(args, "--btc-maker-internal-xonly")?, "--btc-maker-internal-xonly")?;
+        parse_hex_fixed::<32>(&args.req("--btc-maker-internal-xonly")?, "--btc-maker-internal-xonly")?;
     let btc_maker_refund_xonly =
-        parse_hex_fixed::<32>(&req_flag(args, "--btc-maker-refund-xonly")?, "--btc-maker-refund-xonly")?;
-    let adaptor_point_t = parse_compressed_point(&req_flag(args, "--adaptor-point")?, "--adaptor-point")?;
-    let btc_refund_dest_address = req_flag(args, "--btc-refund-dest")?;
-    let expected_btc_p2tr_address = flag_value(args, "--expected-btc-p2tr");
+        parse_hex_fixed::<32>(&args.req("--btc-maker-refund-xonly")?, "--btc-maker-refund-xonly")?;
+    let adaptor_point_t = parse_compressed_point(&args.req("--adaptor-point")?, "--adaptor-point")?;
+    let btc_refund_dest_address = args.req("--btc-refund-dest")?;
+    let expected_btc_p2tr_address = args.value("--expected-btc-p2tr");
 
-    let omni_property_id: u32 = flag_value(args, "--omni-property-id")
+    let omni_property_id: u32 = args.value("--omni-property-id")
         .unwrap_or_else(|| "1".to_string())
         .parse()
         .map_err(|_| "invalid --omni-property-id")?;
-    let omni_property_amount: u64 = req_flag(args, "--omni-amount")?
+    let omni_property_amount: u64 = args.req("--omni-amount")?
         .parse()
         .map_err(|_| "invalid --omni-amount")?;
-    let omni_funding_btc_sats: u64 = flag_value(args, "--omni-carrier-sats")
+    let omni_funding_btc_sats: u64 = args.value("--omni-carrier-sats")
         .unwrap_or_else(|| "10000".to_string())
         .parse()
         .map_err(|_| "invalid --omni-carrier-sats")?;
-    let omni_fee_sats: u64 = flag_value(args, "--omni-fee-sats")
+    let omni_fee_sats: u64 = args.value("--omni-fee-sats")
         .unwrap_or_else(|| "1000".to_string())
         .parse()
         .map_err(|_| "invalid --omni-fee-sats")?;
     let omni_taker_pubkey =
-        parse_hex_fixed::<33>(&req_flag(args, "--omni-taker-pubkey")?, "--omni-taker-pubkey")?;
+        parse_hex_fixed::<33>(&args.req("--omni-taker-pubkey")?, "--omni-taker-pubkey")?;
     let omni_maker_pubkey =
-        parse_hex_fixed::<33>(&req_flag(args, "--omni-maker-pubkey")?, "--omni-maker-pubkey")?;
+        parse_hex_fixed::<33>(&args.req("--omni-maker-pubkey")?, "--omni-maker-pubkey")?;
     let omni_preimage_hash =
-        parse_hex_fixed::<32>(&req_flag(args, "--omni-preimage-hash")?, "--omni-preimage-hash")?;
-    let omni_refund_locktime: u32 = req_flag(args, "--omni-refund-locktime")?
+        parse_hex_fixed::<32>(&args.req("--omni-preimage-hash")?, "--omni-preimage-hash")?;
+    let omni_refund_locktime: u32 = args.req("--omni-refund-locktime")?
         .parse()
         .map_err(|_| "invalid --omni-refund-locktime")?;
-    let omni_claim_dest_address = req_flag(args, "--omni-claim-dest")?;
-    let omni_refund_dest_address = req_flag(args, "--omni-refund-dest")?;
-    let expected_omni_p2sh_address = flag_value(args, "--expected-omni-p2sh");
-    let btc_funding_confirmations: u32 = req_flag(args, "--btc-funding-confirmations")?
+    let omni_claim_dest_address = args.req("--omni-claim-dest")?;
+    let omni_refund_dest_address = args.req("--omni-refund-dest")?;
+    let expected_omni_p2sh_address = args.value("--expected-omni-p2sh");
+    let btc_funding_confirmations: u32 = args.req("--btc-funding-confirmations")?
         .parse()
         .map_err(|_| "invalid --btc-funding-confirmations")?;
     let adaptor_presig = match (
-        flag_value(args, "--adaptor-presig-r"),
-        flag_value(args, "--adaptor-presig-s"),
+        args.value("--adaptor-presig-r"),
+        args.value("--adaptor-presig-s"),
     ) {
         (Some(r), Some(s)) => {
             let r_compressed = parse_hex_fixed::<33>(&r, "--adaptor-presig-r")?;
             let s_hat = parse_hex_fixed::<32>(&s, "--adaptor-presig-s")?;
-            let negated_t = match flag_value(args, "--adaptor-negated-t")
+            let negated_t = match args.value("--adaptor-negated-t")
                 .unwrap_or_else(|| "0".to_string())
                 .as_str()
             {
@@ -431,15 +399,15 @@ fn run_btc_msc(args: &[String]) -> Result<SafetyReceipt, String> {
             )
         }
     };
-    let btc_claim_sighash = match flag_value(args, "--btc-claim-sighash") {
+    let btc_claim_sighash = match args.value("--btc-claim-sighash") {
         Some(h) => Some(parse_hex_fixed::<32>(&h, "--btc-claim-sighash")?),
         None => None,
     };
-    let adaptor_point_ed = match flag_value(args, "--adaptor-point-ed") {
+    let adaptor_point_ed = match args.value("--adaptor-point-ed") {
         Some(h) => Some(parse_hex_fixed::<32>(&h, "--adaptor-point-ed")?),
         None => None,
     };
-    let cross_curve_dleq = match flag_value(args, "--dleq-proof") {
+    let cross_curve_dleq = match args.value("--dleq-proof") {
         Some(p) => Some(parse_dleq_proof(&p)?),
         None => None,
     };
@@ -475,14 +443,14 @@ fn run_btc_msc(args: &[String]) -> Result<SafetyReceipt, String> {
         omni_refund_dest_address,
         expected_omni_p2sh_address,
     };
-    input.swap_id = parse_hex_fixed::<32>(&req_flag(args, "--swap-id")?, "--swap-id")?;
+    input.swap_id = parse_hex_fixed::<32>(&args.req("--swap-id")?, "--swap-id")?;
 
     Ok(verify_btc_msc_preflight(&input))
 }
 
 fn run_btc_usdt_arb(args: &[String]) -> Result<SafetyReceipt, String> {
     reject_raw_secret_flags(args)?;
-    let args = normalize_cli_args(
+    let args = CliArgs::parse(
         args,
         &[
             "--btc-network",
@@ -516,79 +484,95 @@ fn run_btc_usdt_arb(args: &[String]) -> Result<SafetyReceipt, String> {
         ],
         &["--json", "--allow-custom-erc20", "--observed-empty-code"],
     )?;
-    let args = args.as_slice();
+    let observed_flags = [
+        "--observed-stage",
+        "--observed-timestamp",
+        "--observed-code-hash",
+        "--observed-empty-code",
+    ];
+    if args.value("--evm-rpc").is_some() && observed_flags.iter().any(|f| args.has(f)) {
+        return Err("--evm-rpc cannot be combined with --observed-* flags".into());
+    }
+    if args.value("--socks5").is_some() && args.value("--evm-rpc").is_none() {
+        return Err("--socks5 requires --evm-rpc".into());
+    }
+    if observed_flags.iter().any(|f| *f != "--observed-stage" && args.has(f))
+        && args.value("--observed-stage").is_none()
+    {
+        return Err("--observed-timestamp, --observed-code-hash, and --observed-empty-code require --observed-stage".into());
+    }
     let btc_network = parse_btc_network(
-        &flag_value(args, "--btc-network").unwrap_or_else(|| "mainnet".to_string()),
+        &args.value("--btc-network").unwrap_or_else(|| "mainnet".to_string()),
     )?;
-    let evm_chain_id: u64 = flag_value(args, "--chain-id")
+    let evm_chain_id: u64 = args.value("--chain-id")
         .unwrap_or_else(|| "42161".to_string())
         .parse()
         .map_err(|_| "invalid --chain-id")?;
-    let escrow = parse_eth_address(&req_flag(args, "--escrow")?).map_err(|e| e.to_string())?;
+    let escrow = parse_eth_address(&args.req("--escrow")?).map_err(|e| e.to_string())?;
     let evm_asset = resolve_asset_cli(
         evm_chain_id,
-        &flag_value(args, "--asset").unwrap_or_else(|| "usdt".to_string()),
+        &args.value("--asset").unwrap_or_else(|| "usdt".to_string()),
     )?;
-    let allow_custom_erc20 = has_flag(args, "--allow-custom-erc20");
-    let btc_amount_sats: u64 = req_flag(args, "--btc-sats")?
+    let allow_custom_erc20 = args.has("--allow-custom-erc20");
+    let btc_amount_sats: u64 = args.req("--btc-sats")?
         .parse()
         .map_err(|_| "invalid --btc-sats")?;
-    let btc_fee_sats: u64 = flag_value(args, "--btc-fee-sats")
+    let btc_fee_sats: u64 = args.value("--btc-fee-sats")
         .unwrap_or_else(|| "1000".to_string())
         .parse()
         .map_err(|_| "invalid --btc-fee-sats")?;
-    let evm_amount_atomic: u128 = req_flag(args, "--evm-amount")?
+    let evm_amount_atomic: u128 = args.req("--evm-amount")?
         .parse()
         .map_err(|_| "invalid --evm-amount")?;
-    let planned_erc20_approve_amount: u128 = match flag_value(args, "--approve-amount") {
+    let planned_erc20_approve_amount: u128 = match args.value("--approve-amount") {
         Some(s) => s.parse().map_err(|_| "invalid --approve-amount")?,
         None => evm_amount_atomic,
     };
-    let csv_btc_blocks: u32 = flag_value(args, "--csv-blocks")
+    let csv_btc_blocks: u32 = args.value("--csv-blocks")
         .unwrap_or_else(|| "72".to_string())
         .parse()
         .map_err(|_| "invalid --csv-blocks")?;
     let evm_depositor =
-        parse_eth_address(&req_flag(args, "--depositor")?).map_err(|e| e.to_string())?;
+        parse_eth_address(&args.req("--depositor")?).map_err(|e| e.to_string())?;
     let evm_recipient =
-        parse_eth_address(&req_flag(args, "--recipient")?).map_err(|e| e.to_string())?;
+        parse_eth_address(&args.req("--recipient")?).map_err(|e| e.to_string())?;
     let btc_locker_pubkey =
-        parse_hex_fixed::<33>(&req_flag(args, "--btc-locker-pubkey")?, "--btc-locker-pubkey")?;
+        parse_hex_fixed::<33>(&args.req("--btc-locker-pubkey")?, "--btc-locker-pubkey")?;
     let evm_depositor_btc_pubkey = parse_hex_fixed::<33>(
-        &req_flag(args, "--evm-depositor-btc-pubkey")?,
+        &args.req("--evm-depositor-btc-pubkey")?,
         "--evm-depositor-btc-pubkey",
     )?;
     let btc_locker_refund_xonly =
-        parse_hex_fixed::<32>(&req_flag(args, "--btc-refund-xonly")?, "--btc-refund-xonly")?;
-    let btc_refund_dest_address = req_flag(args, "--btc-refund-dest")?;
-    let expected_btc_p2tr_address = flag_value(args, "--expected-btc-p2tr");
-    let adaptor_point_t = parse_compressed_point(&req_flag(args, "--adaptor-point")?, "--adaptor-point")?;
+        parse_hex_fixed::<32>(&args.req("--btc-refund-xonly")?, "--btc-refund-xonly")?;
+    let btc_refund_dest_address = args.req("--btc-refund-dest")?;
+    let expected_btc_p2tr_address = args.value("--expected-btc-p2tr");
+    let adaptor_point_t = parse_compressed_point(&args.req("--adaptor-point")?, "--adaptor-point")?;
     let evm_refund_point_r =
-        parse_compressed_point(&req_flag(args, "--evm-refund-point")?, "--evm-refund-point")?;
-    let now_unix: u64 = match flag_value(args, "--now-unix") {
+        parse_compressed_point(&args.req("--evm-refund-point")?, "--evm-refund-point")?;
+    let now_unix: u64 = match args.value("--now-unix") {
         Some(s) => s.parse().map_err(|_| "invalid --now-unix")?,
         None => std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(1_800_000_000),
     };
-    let t0_unix: u64 = req_flag(args, "--t0-unix")?
+    let t0_unix: u64 = args.req("--t0-unix")?
         .parse()
         .map_err(|_| "invalid --t0-unix")?;
-    let t1_unix: u64 = req_flag(args, "--t1-unix")?
+    let t1_unix: u64 = args.req("--t1-unix")?
         .parse()
         .map_err(|_| "invalid --t1-unix")?;
-    let escrow_nonce: u64 = flag_value(args, "--escrow-nonce")
+    let escrow_nonce: u64 = args.value("--escrow-nonce")
         .unwrap_or_else(|| "0".to_string())
         .parse()
         .map_err(|_| "invalid --escrow-nonce")?;
-    let expected_escrow_code_hash = match flag_value(args, "--expected-code-hash") {
+    let expected_escrow_code_hash = match args.value("--expected-code-hash") {
         Some(h) => Some(parse_hex_fixed::<32>(&h, "--expected-code-hash")?),
         None => None,
     };
 
-    let observed_evm_state = if let Some(rpc_url) = flag_value(args, "--evm-rpc") {
-        let socks5 = flag_value(args, "--socks5");
+    let observed_evm_state = if let Some(rpc_url) = args.value("--evm-rpc") {
+        let socks5 = args.value("--socks5");
         let claim_commitment = commitment_from_secp_point(adaptor_point_t).map_err(|e| e.to_string())?;
         let refund_commitment =
             commitment_from_secp_point(evm_refund_point_r).map_err(|e| e.to_string())?;
@@ -617,14 +601,14 @@ fn run_btc_usdt_arb(args: &[String]) -> Result<SafetyReceipt, String> {
             )
             .map_err(|e| e.to_string())?,
         )
-    } else if let Some(stage_str) = flag_value(args, "--observed-stage") {
+    } else if let Some(stage_str) = args.value("--observed-stage") {
         let stage = parse_evm_stage(&stage_str)?;
-        let ts: u64 = flag_value(args, "--observed-timestamp")
+        let ts: u64 = args.value("--observed-timestamp")
             .unwrap_or_else(|| now_unix.to_string())
             .parse()
             .map_err(|_| "invalid --observed-timestamp")?;
-        let empty_code = has_flag(args, "--observed-empty-code");
-        let code_hash = match flag_value(args, "--observed-code-hash") {
+        let empty_code = args.has("--observed-empty-code");
+        let code_hash = match args.value("--observed-code-hash") {
             Some(h) => parse_hex_fixed::<32>(&h, "--observed-code-hash")?,
             None if empty_code => [0u8; 32],
             None => {
@@ -677,7 +661,7 @@ fn run_btc_usdt_arb(args: &[String]) -> Result<SafetyReceipt, String> {
 
 fn run_shielded_vault(args: &[String]) -> Result<SafetyReceipt, String> {
     reject_raw_secret_flags(args)?;
-    let args = normalize_cli_args(
+    let args = CliArgs::parse(
         args,
         &[
             "--denomination-sats",
@@ -696,38 +680,37 @@ fn run_shielded_vault(args: &[String]) -> Result<SafetyReceipt, String> {
         ],
         &["--json"],
     )?;
-    let args = args.as_slice();
-    let denomination_sats: u64 = req_flag(args, "--denomination-sats")?
+    let denomination_sats: u64 = args.req("--denomination-sats")?
         .parse()
         .map_err(|_| "invalid --denomination-sats")?;
     let holder_pubkey =
-        parse_hex_fixed::<33>(&req_flag(args, "--holder-pubkey")?, "--holder-pubkey")?;
-    let op1 = parse_hex_fixed::<33>(&req_flag(args, "--op1-pubkey")?, "--op1-pubkey")?;
-    let op2 = parse_hex_fixed::<33>(&req_flag(args, "--op2-pubkey")?, "--op2-pubkey")?;
-    let op3 = parse_hex_fixed::<33>(&req_flag(args, "--op3-pubkey")?, "--op3-pubkey")?;
-    let funding_height: u32 = req_flag(args, "--funding-height")?
+        parse_hex_fixed::<33>(&args.req("--holder-pubkey")?, "--holder-pubkey")?;
+    let op1 = parse_hex_fixed::<33>(&args.req("--op1-pubkey")?, "--op1-pubkey")?;
+    let op2 = parse_hex_fixed::<33>(&args.req("--op2-pubkey")?, "--op2-pubkey")?;
+    let op3 = parse_hex_fixed::<33>(&args.req("--op3-pubkey")?, "--op3-pubkey")?;
+    let funding_height: u32 = args.req("--funding-height")?
         .parse()
         .map_err(|_| "invalid --funding-height")?;
-    let tx_hash = parse_hex_fixed::<32>(&req_flag(args, "--vault-txid")?, "--vault-txid")?;
-    let vout: u32 = flag_value(args, "--vault-vout")
+    let tx_hash = parse_hex_fixed::<32>(&args.req("--vault-txid")?, "--vault-txid")?;
+    let vout: u32 = args.value("--vault-vout")
         .unwrap_or_else(|| "0".to_string())
         .parse()
         .map_err(|_| "invalid --vault-vout")?;
     let note_commitment =
-        parse_hex_fixed::<33>(&req_flag(args, "--note-commitment")?, "--note-commitment")?;
+        parse_hex_fixed::<33>(&args.req("--note-commitment")?, "--note-commitment")?;
     let exit_preimage =
-        parse_hex_fixed::<32>(&req_flag(args, "--exit-preimage")?, "--exit-preimage")?;
-    let spk_hex = req_flag(args, "--script-pubkey")?;
+        parse_hex_fixed::<32>(&args.req("--exit-preimage")?, "--exit-preimage")?;
+    let spk_hex = args.req("--script-pubkey")?;
     let presented_script_pubkey = hex::decode(
         spk_hex.strip_prefix("0x").unwrap_or(&spk_hex),
     )
     .map_err(|e| format!("invalid --script-pubkey hex: {e}"))?;
-    let ws_hex = req_flag(args, "--witness-script")?;
+    let ws_hex = args.req("--witness-script")?;
     let revealed_witness_script = hex::decode(
         ws_hex.strip_prefix("0x").unwrap_or(&ws_hex),
     )
     .map_err(|e| format!("invalid --witness-script hex: {e}"))?;
-    let exit_fee_rate_sat_per_vb: u64 = flag_value(args, "--exit-fee-rate")
+    let exit_fee_rate_sat_per_vb: u64 = args.value("--exit-fee-rate")
         .unwrap_or_else(|| "10".to_string())
         .parse()
         .map_err(|_| "invalid --exit-fee-rate")?;
@@ -754,7 +737,7 @@ fn main() -> ExitCode {
     }
     let cmd = args[1].as_str();
     let rest = &args[2..];
-    let json = has_flag(rest, "--json");
+    let json = rest.iter().any(|a| a == "--json");
 
     let res = match cmd {
         "btc-msc" => run_btc_msc(rest),

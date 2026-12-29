@@ -94,6 +94,37 @@ class VerifySwapSafetyTests(unittest.TestCase):
         self.assertFalse(r2.safe_to_sign)
         self.assertTrue(any("timelock_margin" in e for e in r2.errors))
 
+    def test_btc_locks_first_string_false_fails_closed(self) -> None:
+        sheet = valid_btc_evm_mainnet()
+        sheet["btc_locks_first"] = "false"
+        sheet["btc_timelock_blocks"] = 36
+        sheet["evm_timelock_secs"] = 10_800
+        r = vss.verify_swap_sheet(sheet)
+        self.assertFalse(r.safe_to_sign, r.errors)
+        self.assertTrue(any("btc_locks_first" in e for e in r.errors))
+
+    def test_off_curve_xonly_pubkey_fails_closed(self) -> None:
+        sheet = valid_btc_evm_mainnet()
+        sheet["maker_xonly_pubkey"] = "00" * 31 + "05"
+        r = vss.verify_swap_sheet(sheet)
+        self.assertFalse(r.safe_to_sign, r.errors)
+        self.assertTrue(any("not on the secp256k1 curve" in e for e in r.errors))
+
+    def test_duplicate_json_key_fails_closed(self) -> None:
+        raw = '{"rail":"btc_evm","rail":"btc_utxo"}'
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "dup.json"
+            p.write_text(raw, encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, str(TOOLS_DIR / "verify_swap_safety.py"), str(p), "--json"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            out = json.loads(proc.stdout)
+            self.assertFalse(out["safe_to_sign"])
+
     def test_btc_utxo_unproven_th_pairing_fails_closed(self) -> None:
         sheet = {
             "rail": "btc_utxo",

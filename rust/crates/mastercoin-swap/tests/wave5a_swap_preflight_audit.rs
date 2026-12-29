@@ -484,6 +484,35 @@ fn swap_c1_refund_key_and_bip327_encoding_fail_closed() {
 }
 
 #[test]
+fn derive_btc_evm_lock_bundle_rejects_refund_key_colliding_with_alice() {
+    let now = 1_800_000_000u64;
+    let bob_sk = Scalar::from_be_bytes_mod_n(&sha256(b"w5a-refund-bob"));
+    let alice_sk = Scalar::from_be_bytes_mod_n(&sha256(b"w5a-refund-alice"));
+    let t_pt = mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"w5a-refund-t")));
+    let r_pt = mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"w5a-refund-r")));
+    let terms = BtcEvmSwapTerms {
+        btc_network: TaprootNetwork::Mainnet,
+        evm_chain_id: 42161,
+        escrow: [0xEE; 20],
+        evm_asset: CANONICAL_ARBITRUM_ONE_USDT,
+        btc_amount_sats: 150_000,
+        evm_amount_atomic: 150_000_000,
+        csv_btc_blocks: 72,
+        evm_depositor: [0x11; 20],
+        evm_recipient: [0x22; 20],
+        btc_locker_internal_pubkey: mul_g_ct(bob_sk).to_compressed_bytes(),
+        btc_taker_claim_pubkey: mul_g_ct(alice_sk).to_compressed_bytes(),
+        btc_locker_refund_xonly: mul_g_ct(alice_sk).x_only_bytes(),
+        t0_unix: now + 2_700,
+        t1_unix: now + 2_700 + 72 * 600 + 93_600,
+        quote_nonce: sha256(b"w5a-refund-nonce"),
+    };
+    let err = derive_btc_evm_lock_bundle(&terms, t_pt, r_pt, now)
+        .expect_err("refund key equal to Alice must fail before lock");
+    assert!(err.to_string().contains("btc_locker_refund_xonly"), "{err}");
+}
+
+#[test]
 fn mandatory_preflight_binding_rejects_mismatched_swap_id_and_leg_adaptor() {
     let now = 1_800_000_000u64;
     let bob_sk = Scalar::from_be_bytes_mod_n(&sha256(b"w5a-bind-bob"));
