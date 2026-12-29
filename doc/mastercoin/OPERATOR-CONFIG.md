@@ -172,26 +172,26 @@ Collects and verifies M-of-N checkpoint signatures from isolated Rust operator d
 | `timeout_ms` | `u64` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/operator.rs:1178` |
 | `socks5_proxy` | `Option<String>` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/operator.rs:1179` |
 
-### `mastercoin-shielded` — `OmniRpcClient` (`rust/crates/mastercoin-shielded/src/l1_bridge.rs:88`)
+### `mastercoin-shielded` — `OmniRpcClient` (`rust/crates/mastercoin-shielded/src/l1_bridge.rs:99`)
 
 Zero-dependency HTTP/1.1 JSON-RPC client for `omnicored` (with optional SOCKS5/Tor).
 
 | Field | Type | Default | Lifecycle Scope | Sensitivity | MCP Redaction Guard | Description | Source |
 |---|---|---|---|---|---|---|---|
-| `endpoint` | `String` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:89` |
-| `basic_auth` | `Option<(String, String)>` | — (required; **SECRET**) | `static/startup/restart-required` | **SECRET** | COVERED (`basic_auth`) | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:90` |
-| `socks5_proxy` | `Option<String>` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:91` |
-| `timeout_secs` | `u64` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:92` |
+| `endpoint` | `String` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:100` |
+| `basic_auth` | `Option<(String, String)>` | — (required; **SECRET**) | `static/startup/restart-required` | **SECRET** | COVERED (`basic_auth`) | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:101` |
+| `socks5_proxy` | `Option<String>` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:102` |
+| `timeout_secs` | `u64` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:103` |
 
-### `mastercoin-shielded` — `BtcMultisigVaultConfig` (`rust/crates/mastercoin-shielded/src/l1_bridge.rs:2286`)
+### `mastercoin-shielded` — `BtcMultisigVaultConfig` (`rust/crates/mastercoin-shielded/src/l1_bridge.rs:2466`)
 
 Canonical BIP-67 `m-of-n` (`2 <= m <= n <= 15`) P2WSH multisig vault holding native Bitcoin (`BTC_ASSET_ID = 0`) L2 reserves on L1.
 
 | Field | Type | Default | Lifecycle Scope | Sensitivity | MCP Redaction Guard | Description | Source |
 |---|---|---|---|---|---|---|---|
-| `threshold` | `u8` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:2287` |
-| `pubkeys` | `Vec<[u8; 33]>` | — (required) | `static/startup/restart-required` | public | — | Lexicographically sorted (BIP-67), deduplicated 33-byte compressed SEC1 pubkeys. | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:2289` |
-| `network` | `Network` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:2290` |
+| `threshold` | `u8` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:2467` |
+| `pubkeys` | `Vec<[u8; 33]>` | — (required) | `static/startup/restart-required` | public | — | Lexicographically sorted (BIP-67), deduplicated 33-byte compressed SEC1 pubkeys. | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:2469` |
+| `network` | `Network` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:2470` |
 
 ### `mastercoin-indexer` — `ServerConfig` (`rust/crates/mastercoin-indexer/src/server.rs:51`)
 
