@@ -18,8 +18,16 @@ The skip hook is what makes the case deterministic; the test does not use
 gdb.
 """
 
+import os
+import shutil
+
+from test_framework.blocktools import create_block, create_coinbase
+from test_framework.messages import CTxOut
+from test_framework.script import CScript, OP_RETURN
 from test_framework.test_framework import BitcoinTestFramework
+from test_framework.test_node import ErrorMatch
 from test_framework.util import assert_equal
+from test_framework.wallet import address_to_scriptpubkey
 
 EXODUS = "moneyqMan7uh8FqdCA2BV5yZ8qVrc9ikLP"
 
@@ -41,6 +49,26 @@ class OmniGetCoinUndoTest(BitcoinTestFramework):
 
     def mine(self, node, nblocks, address):
         node.generatetoaddress(nblocks, address, invalid_call=False)
+
+    def spend_amount(self, node, plain, receiver, holder, amount, fee):
+        payload = node.omni_createpayload_simplesend(1, amount)
+        raw = node.omni_createrawtx_input("", plain["txid"], plain["vout"])
+        raw = node.omni_createrawtx_opreturn(raw, payload)
+        raw = node.omni_createrawtx_reference(raw, receiver, "0.00000546")
+        raw = node.omni_createrawtx_change(
+            raw,
+            [{
+                "txid": plain["txid"],
+                "vout": plain["vout"],
+                "scriptPubKey": plain["scriptPubKey"],
+                "value": plain["amount"],
+            }],
+            holder,
+            fee,
+        )
+        signed = node.signrawtransactionwithwallet(raw)
+        assert_equal(signed["complete"], True)
+        return node.sendrawtransaction(signed["hex"])
 
     def spend_plain_input(self, node, plain, receiver, holder):
         payload = node.omni_createpayload_simplesend(1, "1")
@@ -133,6 +161,8 @@ class OmniGetCoinUndoTest(BitcoinTestFramework):
         assert_equal(node.omni_getbalance(receiver, 1)["balance"], "1.00000000")
         assert_equal(node.omni_gettransaction(txid)["valid"], True)
 
+        node0_miner = miner
+
         self.log.info("Snapshot import behind the tip must resolve the same spent input")
         snap_node = self.nodes[1]
         miner, holder, receiver, plain = self.prepare_plain_funding(snap_node)
@@ -163,6 +193,114 @@ class OmniGetCoinUndoTest(BitcoinTestFramework):
         assert_equal(parsed["valid"], True)
         assert_equal(snap_node.omni_getbalance(receiver, 1)["balance"], "1.00000000")
 
+        self.log.info("A coinbase with an Omni marker is not an Omni transaction and must not halt the node")
+        node = self.nodes[0]
+        tip_hash = int(node.getbestblockhash(), 16)
+        tip_time = node.getblockheader(node.getbestblockhash())["time"]
+        height = node.getblockcount() + 1
+        omni_cb_script = CScript([OP_RETURN, b"omni" + bytes.fromhex("00000000000000010000000005f5e100")])
+        coinbase = create_coinbase(height=height, extra_output_script=omni_cb_script)
+        coinbase.vout[0].nValue -= 5460
+        coinbase.vout.append(CTxOut(5460, address_to_scriptpubkey(EXODUS)))
+        coinbase.rehash()
+        block = create_block(hashprev=tip_hash, coinbase=coinbase, ntime=tip_time + 1)
+        block.solve()
+        assert_equal(node.submitblock(block.serialize().hex()), None)
+        node.syncwithvalidationinterfacequeue()
+        assert_equal(node.getblockcount(), height)
+        assert_equal(node.omni_getinfo()["block"], height)
+        self.restart_node(0, extra_args=["-omniactivationallowsender=any"])
+        node = self.nodes[0]
+        node.loadwallet("w0")
+        node.syncwithvalidationinterfacequeue()
+        assert_equal(node.getblockcount(), height)
+        assert_equal(node.omni_getinfo()["block"], height)
+
+        self.log.info("A mid-block unresolved input must not persist partial state, even with -overrideforcedshutdown")
+        miner = node.getnewaddress(address_type="legacy")
+        holder_plain = node.getnewaddress(address_type="legacy")
+        holder_cached = node.getnewaddress(address_type="legacy")
+        recv_cached = node.getnewaddress(address_type="legacy")
+        recv_plain = node.getnewaddress(address_type="legacy")
+        node.sendtoaddress(holder_plain, 2.0)
+        node.sendtoaddress(holder_cached, 2.0)
+        self.mine(node, 1, miner)
+        node.syncwithvalidationinterfacequeue()
+        node.omni_send(node0_miner, holder_cached, 1, "5")
+        node.omni_send(node0_miner, holder_plain, 1, "5")
+        self.mine(node, 1, miner)
+        node.syncwithvalidationinterfacequeue()
+        cached_utxo = None
+        plain_utxo = None
+        for utxo in node.listunspent(1, 9999999, [holder_cached]):
+            if float(utxo["amount"]) > 1.5:
+                cached_utxo = utxo
+                break
+        for utxo in node.listunspent(1, 9999999, [holder_plain]):
+            if abs(float(utxo["amount"]) - 2.0) < 1e-8:
+                plain_utxo = utxo
+                break
+        assert cached_utxo is not None and plain_utxo is not None
+        # Spend the cached holder's Omni-bearing output once so the later
+        # send's input is present in Omni's coins cache.
+        self.spend_plain_input(node, cached_utxo, miner, holder_cached)
+        self.mine(node, 1, miner)
+        node.syncwithvalidationinterfacequeue()
+        cached_utxo = None
+        for utxo in node.listunspent(1, 9999999, [holder_cached]):
+            if float(utxo["amount"]) > 1.5:
+                cached_utxo = utxo
+                break
+        assert cached_utxo is not None
+
+        skip_height = node.getblockcount() + 1
+        self.restart_node(0, extra_args=[
+            "-omniactivationallowsender=any",
+            "-omniunsafe_skipparseheight=%d" % skip_height,
+        ])
+        node = self.nodes[0]
+        node.loadwallet("w0")
+        tx_cached = self.spend_amount(node, cached_utxo, recv_cached, holder_cached, "2", "0.0005")
+        tx_plain = self.spend_amount(node, plain_utxo, recv_plain, holder_plain, "1", "0.0001")
+        block_hash = node.generatetoaddress(1, miner, invalid_call=False)[0]
+        block_txs = node.getblock(block_hash)["tx"]
+        assert block_txs.index(tx_cached) < block_txs.index(tx_plain)
+        node.syncwithvalidationinterfacequeue()
+        assert_equal(node.omni_getinfo()["block"], skip_height - 1)
+        self.stop_node(0)
+
+        rev_file = os.path.join(str(node.chain_path), "blocks", "rev00000.dat")
+        rev_backup = os.path.join(self.options.tmpdir, "rev00000.dat.bak")
+        shutil.copy2(rev_file, rev_backup)
+        with open(rev_file, "r+b") as rev:
+            data = rev.read()
+            magic = data[:4]
+            pos = data.rfind(magic)
+            assert pos >= 0
+            rev.seek(pos + 8)
+            rev.write(bytes([data[pos + 8] ^ 0xFF]))
+
+        node.assert_start_raises_init_error(
+            extra_args=[
+                "-omniactivationallowsender=any",
+                "-overrideforcedshutdown=1",
+                "-checklevel=0",
+            ],
+            expected_msg="Error: Omni Core initialization stopped before confirmed-block catch-up finished",
+            match=ErrorMatch.PARTIAL_REGEX,
+        )
+        shutil.copy2(rev_backup, rev_file)
+        self.start_node(0, extra_args=["-omniactivationallowsender=any"])
+        node = self.nodes[0]
+        node.loadwallet("w0")
+        node.syncwithvalidationinterfacequeue()
+        assert_equal(node.omni_getinfo()["block"], skip_height)
+        assert_equal(node.omni_getbalance(recv_cached, 1)["balance"], "2.00000000")
+        assert_equal(node.omni_getbalance(recv_plain, 1)["balance"], "1.00000000")
+        assert_equal(node.omni_gettransaction(tx_cached)["valid"], True)
+        assert_equal(node.omni_gettransaction(tx_plain)["valid"], True)
+
 
 if __name__ == "__main__":
     OmniGetCoinUndoTest().main()
+

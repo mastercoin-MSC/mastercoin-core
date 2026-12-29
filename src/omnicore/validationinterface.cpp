@@ -220,6 +220,11 @@ void COmniValidationInterface::RewindDBsState(const CBlockIndex* pindex)
     global_wallet_property_list.clear();
     CheckWalletUpdate();
     uiInterface.OmniStateInvalidated();
+    if (best_state_block >= 0) {
+        SetOmniLastFullyParsedBlock(chain[best_state_block]);
+    } else {
+        SetOmniLastFullyParsedBlock(nullptr);
+    }
     SyncToTip(best_state_block);
 }
 
@@ -274,6 +279,7 @@ void COmniValidationInterface::SyncToTip(int loadedBlock)
         unsigned int nTxNum = 0;
         unsigned int nTxsFoundInBlock = 0;
         BeginProcessTx(pblockindex);
+        MarkOmniBlockParseStarted();
         BeginConfirmedBlockParse(pblockindex);
 
         if (!seedBlockFilterEnabled || !SkipBlock(nBlock)) {
@@ -286,21 +292,26 @@ void COmniValidationInterface::SyncToTip(int loadedBlock)
             for(const auto& tx : block.vtx) {
                 if (ProcessTransaction(view, *tx, nTxNum, pblockindex)) ++nTxsFoundInBlock;
                 ++nTxNum;
-                if (ShutdownRequested() || OmniConfirmedInputLookupFailed()) {
+                // Finish the current block on ordinary shutdown, matching
+                // historical catch-up. Stop only when a confirmed input
+                // could not be resolved: earlier transactions in this block
+                // have already mutated state, so EndProcessTx must not run.
+                if (OmniConfirmedInputLookupFailed()) {
                     break;
                 }
             }
         }
 
         EndConfirmedBlockParse();
-        if (ShutdownRequested() || OmniConfirmedInputLookupFailed()) {
-            PrintToLog("Shutdown requested while parsing block %d; not advancing Omni state for this block\n", nBlock);
+        if (OmniConfirmedInputLookupFailed()) {
+            PrintToLog("Unresolved confirmed input while parsing block %d; not advancing Omni state for this block\n", nBlock);
             break;
         }
 
         nTxsFoundTotal += nTxsFoundInBlock;
         nTxsTotal += nTxNum;
         EndProcessTx(pblockindex, nTxsFoundInBlock);
+        MarkOmniBlockParseFinished(pblockindex);
     }
 
     if (nBlock < nLastBlock) {
@@ -335,6 +346,11 @@ void COmniValidationInterface::Init(const CBlockIndex* pindex, int loadedBlock)
     chain.SetTip(pindex);
     disconnectInitiated = false;
     UpdatedBlockTip(pindex, nullptr, true);
+    if (loadedBlock >= 0) {
+        SetOmniLastFullyParsedBlock(chain[loadedBlock]);
+    } else {
+        SetOmniLastFullyParsedBlock(nullptr);
+    }
     SyncToTip(loadedBlock);
 }
 
@@ -478,6 +494,7 @@ void COmniValidationInterface::BlockConnected(const std::shared_ptr<const CBlock
     processingBlock.store(true, std::memory_order_release);
 
     BeginProcessTx(pindex);
+    MarkOmniBlockParseStarted();
 
     chain.SetTip(pindex);
 
@@ -496,10 +513,15 @@ void COmniValidationInterface::BlockConnected(const std::shared_ptr<const CBlock
             ++nNumMetaTxs;
         }
         ++nTxIdx;
-        if (ShutdownRequested() || OmniConfirmedInputLookupFailed()) {
+        // Ordinary shutdown finishes this block. An unresolved confirmed
+        // input stops here so EndProcessTx cannot advance Omni state.
+        if (OmniConfirmedInputLookupFailed()) {
             EndConfirmedBlockParse();
+            if (pindex->pprev) {
+                chain.SetTip(pindex->pprev);
+            }
             processingBlock.store(false, std::memory_order_release);
-            PrintToLog("%s: shutdown requested while parsing block %d; not advancing Omni state for this block\n",
+            PrintToLog("%s: unresolved confirmed input while parsing block %d; not advancing Omni state for this block\n",
                        __func__, pindex->nHeight);
             return;
         }
@@ -511,6 +533,7 @@ void COmniValidationInterface::BlockConnected(const std::shared_ptr<const CBlock
         PrintToLog("%s: block connect end [new height: %d, found: %u txs]\n", __func__, pindex->nHeight, nNumMetaTxs);
 
     EndProcessTx(pindex, nNumMetaTxs);
+    MarkOmniBlockParseFinished(pindex);
 
     if (fAddressIndex) {
         std::vector<std::pair<CAddressIndexKey, CAmount>> addressIndex;
@@ -608,6 +631,7 @@ void COmniValidationInterface::BlockDisconnected(const std::shared_ptr<const CBl
     }
 
     disconnectInitiated = true;
+    SetOmniLastFullyParsedBlock(pindex->pprev);
 
     if (!fAddressIndex) {
         return;

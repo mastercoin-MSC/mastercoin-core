@@ -151,7 +151,9 @@ Every L1 Class C transaction builder, PSBT fee sponsor, escrow release, swap leg
 
 When Omni parses a confirmed block, each spent input is resolved from chain data only: the Omni coins cache (including the Bitcoin chainstate snapshot), Omni TXDB, optional `-txindex`, and — if those miss — the spending block's undo record (`CBlockUndo` / `UndoReadFromDisk`). The undo coin's script, value, and height are the values Bitcoin wrote when it connected the block. Lookup must not depend on `-txindex` or on whether the tip UTXO set still contains the prevout. This is required when Omni resumes parsing below the Bitcoin tip (restart catch-up, reorg reparse, and `-omnisnapshot` import whose cutover is behind the tip).
 
-If an input of a confirmed Omni transaction still cannot be resolved, Omni fails closed: it shuts down with a clear error and does not skip the transaction or advance Omni state. Mempool indexing and read-only RPC decode do not use that halt path. Unconfirmed mempool inputs remain unspent in the tip UTXO set and are not read from undo data.
+A coinbase has no sender input and is not an Omni transaction, even if its outputs carry an Omni marker. Omni skips it and still caches its outputs.
+
+If an input of a confirmed non-coinbase Omni transaction still cannot be resolved, Omni fails closed: it shuts down with a clear error, does not skip the transaction, and does not persist or advance Omni state for that block. `-overrideforcedshutdown` does not keep the node running after that failure. An ordinary shutdown finishes the block currently being parsed. Mempool indexing and read-only RPC decode do not use that halt path. Undo lookup is bound only to the confirmed transaction actually present in the block. Unconfirmed mempool inputs remain unspent in the tip UTXO set and are not read from undo data.
 
 ---
 

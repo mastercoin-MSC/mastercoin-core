@@ -208,6 +208,25 @@ void EndConfirmedBlockParse();
 /** True after a confirmed Omni transaction's inputs could not be resolved. */
 bool OmniConfirmedInputLookupFailed();
 
+/**
+ * True while a confirmed block has started Omni processing and has not
+ * finished EndProcessTx, or after a confirmed input lookup failure.
+ * Incomplete state must not be persisted.
+ */
+bool OmniStateIncomplete();
+
+/** Record that Omni has begun mutating state for this confirmed block. */
+void MarkOmniBlockParseStarted();
+
+/** Record that this confirmed block finished Omni processing. */
+void MarkOmniBlockParseFinished(const CBlockIndex* pindex);
+
+/** Last block whose Omni processing completed, or nullptr before any block. */
+const CBlockIndex* OmniLastFullyParsedBlock();
+
+/** Set the last fully parsed block without marking the current parse complete. */
+void SetOmniLastFullyParsedBlock(const CBlockIndex* pindex);
+
 /** Retrieve a transaction (from memory pool, or from disk, if possible) */
 bool GetTransaction(const uint256& hash, CTransactionRef& tx, int& blockHeight);
 
