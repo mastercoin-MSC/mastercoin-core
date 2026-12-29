@@ -1021,9 +1021,7 @@ fn sweep_btc(
     }
     let sats = btc_sats(&node.wallet_rpc, &handle.address)?;
     if sats > 2000 {
-        let send = units_to_amount(sats - 1000, true);
-        node.wallet_rpc
-            .call("sendtoaddress", &[s(dest), Json::Str(send)])?;
+        node.send_from(&handle.address, dest, sats - 2000)?;
     }
     Ok(())
 }
