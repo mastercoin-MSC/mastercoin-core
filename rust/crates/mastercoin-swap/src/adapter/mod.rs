@@ -38,6 +38,8 @@ pub enum SwapDirection {
 pub enum LockPurpose {
     Claim,
     Refund,
+    /// Funded escrow that may call `setReady`, but may not claim or refund.
+    Ready,
 }
 
 /// Capability token proving the counterparty lock was verified on-chain at

@@ -321,11 +321,24 @@ fn test_evm_adapter_slice3_full_arbitrum_xmr_lifecycle_and_adversarial_guards() 
     ));
 
     // 3. Alice signals fast-path ready after 10 XMR confs
+    let ready = alice
+        .verify_lock_funded_for_ready(
+            &params,
+            &handle,
+            mastercoin_swap::secp340::mul_g_ct(secret_b.to_secp_scalar()),
+            mastercoin_swap::secp340::mul_g_ct(secret_a.to_secp_scalar()),
+            300,
+            None,
+        )
+        .expect("funded lock for setReady");
     let ready_tx = alice
-        .signal_xmr_locked_ready(&verified, &params, &handle)
+        .signal_xmr_locked_ready(&ready, &params, &handle)
         .expect("setReady");
     assert!(ready_tx.is_some());
     st.lock().unwrap().stage = 2; // Ready
+    let verified = bob
+        .verify_lock_finalized(&params, &handle, Some(&sa_secp), &sa_ed, Some(&sb_secp), &sb_ed)
+        .expect("claim token after setReady");
     assert!(matches!(
         alice.inspect_settlement(&params, &handle).unwrap(),
         CounterpartySettlementStatus::ClaimWindowOpen { .. }
@@ -483,6 +496,23 @@ fn test_evm_adapter_live_anvil_real_solidity_escrow() {
     // Advance Anvil blocks so the "safe" finality head includes lock_block
     let _ = rpc.call_raw("anvil_mine", "[32]");
 
+    let ready = alice
+        .verify_lock_funded_for_ready(
+            &params,
+            &handle,
+            mastercoin_swap::secp340::mul_g_ct(secret_b.to_secp_scalar()),
+            mastercoin_swap::secp340::mul_g_ct(secret_a.to_secp_scalar()),
+            300,
+            None,
+        )
+        .expect("live anvil funded lock for setReady");
+
+    let ready_tx = alice
+        .signal_xmr_locked_ready(&ready, &params, &handle)
+        .expect("live anvil setReady()")
+        .unwrap();
+    println!("[LIVE-ANVIL-EVM] Swap 1 setReady tx={ready_tx}");
+
     let verified = bob
         .verify_lock_finalized(&params, &handle, Some(&sa_secp), &sa_ed, Some(&sb_secp), &sb_ed)
         .expect("live anvil verify_lock_finalized");
@@ -490,12 +520,6 @@ fn test_evm_adapter_live_anvil_real_solidity_escrow() {
         "[LIVE-ANVIL-EVM] Swap 1 verified finalized at block={}",
         verified.finalized_at_height_or_slot()
     );
-
-    let ready_tx = alice
-        .signal_xmr_locked_ready(&verified, &params, &handle)
-        .expect("live anvil setReady()")
-        .unwrap();
-    println!("[LIVE-ANVIL-EVM] Swap 1 setReady tx={ready_tx}");
 
     let claim_tx = bob
         .claim_with_secret_s_b(&verified, &params, &handle, &sb_be, None)
