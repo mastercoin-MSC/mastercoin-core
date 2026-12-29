@@ -392,6 +392,8 @@ fn live_btc_xmr_daemon_happy_refund_and_adversarial() {
 
     let _ = maker.kill();
     let _ = maker.wait();
+    // Confirm the maker wallet's change before the second funding spend.
+    mine_btc(&btc, 1);
 
     // ----- Refund path -----
     let maker_journal_r = tempfile_dir("maker-refund");
