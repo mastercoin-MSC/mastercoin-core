@@ -46,7 +46,9 @@ pub enum LockPurpose {
 /// `verify_refund_ready`) can mint one, and every path that signals ready,
 /// claims, or refunds must present that token.
 ///
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Intentionally not `Clone`: this is a capability for one verified
+/// observation. Replaying the same proof requires a fresh rail verification.
+#[derive(Debug, PartialEq, Eq)]
 pub struct VerifiedLock {
     adapter_id: &'static str,
     chain_domain_id: String,
