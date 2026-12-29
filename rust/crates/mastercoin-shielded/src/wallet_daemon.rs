@@ -700,20 +700,58 @@ impl ShieldedWallet {
     /// Write seed, pool and issued-subaddress state to the bound wallet file
     /// when both a path and passphrase are known; ephemeral wallets no-op.
     fn persist_to_wallet_file(&self) -> Result<(), String> {
+        self.persist_state_to_wallet_file(&self.subaddress_persistence_state())
+    }
+
+    /// Persist an explicit (possibly not-yet-applied) subaddress state.
+    /// Issuance persists its candidate state *before* mutating in-memory
+    /// counters, so a failed write consumes no index and records nothing.
+    /// Uses the incumbent-passphrase path: the file already exists under
+    /// this passphrase (possibly a legacy short one predating the backup
+    /// minimum), and refusing to re-save would brick state updates without
+    /// improving the protection the file already has.
+    fn persist_state_to_wallet_file(
+        &self,
+        state: &WalletSubaddressState,
+    ) -> Result<(), String> {
         let (Some(path), Some(pass_bytes)) = (&self.persistent_path, &self.persistent_passphrase)
         else {
             return Ok(());
         };
         let pass = std::str::from_utf8(pass_bytes)
             .map_err(|_| "persistent passphrase is not valid UTF-8".to_string())?;
-        crate::wallet_store::save_encrypted_wallet_with_state(
+        crate::wallet_store::save_encrypted_wallet_with_state_incumbent(
             path,
             self.root_seed.as_bytes(),
             &self.pool_addr,
             pass,
             crate::wallet_store::DEFAULT_KDF_ROUNDS,
-            &self.subaddress_persistence_state(),
+            state,
         )
+    }
+
+    /// Current persistence state plus one newly issued index (and its
+    /// sequential counter advance, when `next_after` is set).
+    fn candidate_state_with_issued(
+        &self,
+        idx: SubaddressIndex,
+        next_after: Option<u32>,
+    ) -> WalletSubaddressState {
+        let mut state = self.subaddress_persistence_state();
+        if !state.issued.contains(&(idx.major, idx.minor)) {
+            state.issued.push((idx.major, idx.minor));
+        }
+        if let Some(next) = next_after {
+            match state
+                .next_minor_by_account
+                .iter_mut()
+                .find(|(major, _)| *major == idx.major)
+            {
+                Some(entry) => entry.1 = entry.1.max(next),
+                None => state.next_minor_by_account.push((idx.major, next)),
+            }
+        }
+        state
     }
 
     /// Explicitly save this wallet (including subaddress state) to `path`.
@@ -734,6 +772,25 @@ impl ShieldedWallet {
 
     pub fn with_network(mut self, network: ShieldedNetwork) -> Self {
         self.network = network;
+        // Issued subaddresses are stored pre-encoded; re-encode them for the
+        // new network so a wallet restored before `--network` was parsed
+        // never displays mainnet `msc1...` strings on testnet/signet/regtest.
+        // Entries that cannot be re-derived are dropped rather than shown
+        // with a wrong-network encoding.
+        if let Some(sub_w) = self.subaddresses.as_ref() {
+            let mut reencoded: Vec<(SubaddressIndex, String)> =
+                Vec::with_capacity(self.issued_subaddresses.len());
+            for (idx, _) in self.issued_subaddresses.drain(..) {
+                if let Ok(addr) = sub_w.derive_subaddress(idx) {
+                    if let Ok(encoded) = addr.encode_unified_for_network(network) {
+                        reencoded.push((idx, encoded));
+                    }
+                }
+            }
+            self.issued_subaddresses = reencoded;
+        } else {
+            self.issued_subaddresses.clear();
+        }
         self
     }
 
@@ -843,8 +900,34 @@ impl ShieldedWallet {
     }
 
     /// Derive and register a specific PQ-safe Monero-style subaddress `(major, minor)`.
+    ///
+    /// The candidate persisted state is written to disk *before* any
+    /// in-memory mutation, so a persistence failure (unwritable file,
+    /// state-cap overflow) leaves counters, the scan table and the issued
+    /// list exactly as they were — no index is consumed or leaked.
     pub fn subaddress(&mut self, index: SubaddressIndex) -> Result<ShieldedSubaddress, String> {
         let net = self.network;
+        let next_after = {
+            let sub_w = self
+                .subaddresses
+                .as_ref()
+                .ok_or_else(|| "subaddress wallet unavailable".to_string())?;
+            let current = sub_w
+                .next_minor_by_account()
+                .into_iter()
+                .find(|(major, _)| *major == index.major)
+                .map(|(_, next)| next)
+                .unwrap_or(1);
+            if index.minor > 0 && index.minor == current {
+                Some(index.minor.checked_add(1).ok_or_else(|| {
+                    format!("subaddress index overflow on account {}", index.major)
+                })?)
+            } else {
+                None
+            }
+        };
+        let candidate = self.candidate_state_with_issued(index, next_after);
+        self.persist_state_to_wallet_file(&candidate)?;
         let sub_w = self
             .subaddresses
             .as_mut()
@@ -852,26 +935,43 @@ impl ShieldedWallet {
         let addr = sub_w.subaddress(index)?;
         let encoded = addr.encode_unified_for_network(net)?;
         self.record_issued_subaddress(index, encoded);
-        self.persist_to_wallet_file()?;
         Ok(addr)
     }
 
     /// Issue the next fresh external receiving subaddress for `account` (`minor = 1, 2, 3, ...`),
-    /// registering it in the O(1) scan table.
+    /// registering it in the O(1) scan table. Persists the candidate state
+    /// before mutating in-memory state (see [`Self::subaddress`]).
     pub fn next_receiving_subaddress(
         &mut self,
         account: u32,
     ) -> Result<(SubaddressIndex, ShieldedSubaddress), String> {
         let net = self.network;
+        let idx = {
+            let sub_w = self
+                .subaddresses
+                .as_ref()
+                .ok_or_else(|| "subaddress wallet unavailable".to_string())?;
+            sub_w.peek_next_receiving_index(account)?
+        };
+        let next_after = idx
+            .minor
+            .checked_add(1)
+            .ok_or_else(|| format!("subaddress index overflow on account {account}"))?;
+        let candidate = self.candidate_state_with_issued(idx, Some(next_after));
+        self.persist_state_to_wallet_file(&candidate)?;
         let sub_w = self
             .subaddresses
             .as_mut()
             .ok_or_else(|| "subaddress wallet unavailable".to_string())?;
-        let (idx, addr) = sub_w.next_receiving_subaddress(account)?;
+        let (issued_idx, addr) = sub_w.next_receiving_subaddress(account)?;
         let encoded = addr.encode_unified_for_network(net)?;
-        self.record_issued_subaddress(idx, encoded);
-        self.persist_to_wallet_file()?;
-        Ok((idx, addr))
+        self.record_issued_subaddress(issued_idx, encoded);
+        if issued_idx != idx {
+            // Unreachable while peek and issue share one locked wallet, but
+            // keep the file in sync if issuance logic ever diverges.
+            self.persist_to_wallet_file()?;
+        }
+        Ok((issued_idx, addr))
     }
 
     fn record_issued_subaddress(&mut self, index: SubaddressIndex, encoded: String) {
@@ -3052,7 +3152,7 @@ fn dispatch_wallet_http_inner(
             );
         }
 
-        let (restored_seed, restored_pool) = if let Some(b64) = mcw_b64 {
+        let (restored_seed, restored_pool, restored_subaddress_state) = if let Some(b64) = mcw_b64 {
             let Some(ref pass) = passphrase_opt else {
                 return (
                     "400 Bad Request",
@@ -3069,7 +3169,11 @@ fn dispatch_wallet_http_inner(
                 Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
             };
             match crate::wallet_store::decrypt_wallet_bytes(&raw, pass) {
-                Ok(stored) => (stored.seed, Some(stored.pool_addr)),
+                Ok(stored) => (
+                    stored.seed,
+                    Some(stored.pool_addr),
+                    stored.subaddress_state,
+                ),
                 Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
             }
         } else if let Some(phrase) = recovery_phrase {
@@ -3080,7 +3184,7 @@ fn dispatch_wallet_http_inner(
                 Ok(mut arr) => {
                     let s = SecretBytes::new(arr);
                     zeroize_bytes(&mut arr);
-                    (s, None)
+                    (s, None, WalletSubaddressState::default())
                 }
                 Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
             }
@@ -3089,7 +3193,7 @@ fn dispatch_wallet_http_inner(
             let mut cb = code.into_bytes();
             zeroize_bytes(&mut cb);
             match res {
-                Ok(s) => (s, None),
+                Ok(s) => (s, None, WalletSubaddressState::default()),
                 Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
             }
         } else {
@@ -3116,7 +3220,7 @@ fn dispatch_wallet_http_inner(
             zeroize_bytes(&mut v);
             let s = SecretBytes::new(arr);
             zeroize_bytes(&mut arr);
-            (s, None)
+            (s, None, WalletSubaddressState::default())
         };
 
         let save_pass = save_passphrase_opt
@@ -3145,17 +3249,37 @@ fn dispatch_wallet_http_inner(
         };
         let next_pool = if preserve_pool { None } else { restored_pool };
         w.restore_from_seed(restored_seed.as_bytes(), next_pool);
+        // Re-apply the backup's issued-subaddress range/counters; without
+        // this, payments to subaddresses past the default lookahead are
+        // invisible after an MCW restore.
+        if let Err(e) = w.restore_subaddress_persistence(&restored_subaddress_state) {
+            return (
+                "500 Internal Server Error",
+                wallet_error_json(&format!(
+                    "restored seed, but failed to restore subaddress state: {e}"
+                )),
+                false,
+                0,
+            );
+        }
 
         let mut persisted_to_disk = false;
         if let (Some(path), Some(pass)) = (w.persistent_path().map(|p| p.to_path_buf()), save_pass)
         {
-            let save_res = crate::wallet_store::save_encrypted_wallet(
+            // Save WITH subaddress state (never overwrite the file with an
+            // empty state) and retain the passphrase so subaddresses issued
+            // after the restore keep auto-persisting.
+            let save_res = crate::wallet_store::save_encrypted_wallet_with_state(
                 &path,
                 restored_seed.as_bytes(),
                 &w.pool_addr,
                 &pass,
                 crate::wallet_store::DEFAULT_KDF_ROUNDS,
+                &w.subaddress_persistence_state(),
             );
+            if save_res.is_ok() {
+                w.set_persistent_passphrase(&pass);
+            }
             let mut pb = pass.into_bytes();
             zeroize_bytes(&mut pb);
             if let Err(e) = save_res {
@@ -4473,5 +4597,107 @@ mod audit_wave1b_wallet_tests {
             "subaddress after restore must derive from the NEW seed"
         );
         assert_ne!(before, after, "old-seed subaddress must not survive restore");
+    }
+
+    #[test]
+    fn legacy_short_passphrase_wallet_keeps_persisting_subaddresses() {
+        // B-5: a legacy v1 file created before the 8-char backup minimum
+        // must keep working: auto-persist re-saves under the incumbent
+        // passphrase instead of failing every issuance after mutating state.
+        let seed = [0x5cu8; 32];
+        let path = std::env::temp_dir()
+            .join(format!("mc_legacy_short_{}.mcw", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        crate::wallet_store::save_encrypted_wallet_with_state_incumbent(
+            &path,
+            &seed,
+            "127.0.0.1:18700",
+            "short",
+            100,
+            &crate::wallet_store::WalletSubaddressState::default(),
+        )
+        .unwrap();
+
+        let stored = crate::wallet_store::load_encrypted_wallet(&path, "short").unwrap();
+        let mut w = ShieldedWallet::from_stored_wallet(&stored, stored.pool_addr.clone())
+            .unwrap()
+            .with_wallet_file_and_passphrase(path.clone(), "short");
+        let (idx, _) = w
+            .next_receiving_subaddress(0)
+            .expect("legacy short-passphrase wallet must still issue and persist");
+        assert_eq!(idx, SubaddressIndex::new(0, 1));
+        drop(w);
+
+        let reloaded = crate::wallet_store::load_encrypted_wallet(&path, "short").unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(reloaded.subaddress_state.next_minor_by_account, vec![(0, 2)]);
+        assert_eq!(reloaded.subaddress_state.issued, vec![(0, 1)]);
+    }
+
+    #[test]
+    fn restore_dispatch_preserves_subaddress_state_and_keeps_persisting() {
+        // B-3: the /wallet/restore handler must apply the backup's
+        // subaddress state, write it back to disk, and retain the save
+        // passphrase for later auto-persist (socket-free dispatch level;
+        // the end-to-end HTTP variant lives in
+        // tests/shielded_wallet_redteam_1048.rs).
+        use std::sync::{Arc, Mutex};
+        let seed = [0x6bu8; 32];
+        let mut src = ShieldedWallet::from_seed(&seed, "127.0.0.1:18700");
+        for _ in 0..60 {
+            src.next_receiving_subaddress(0).unwrap();
+        }
+        let backup_b64 = crate::wallet_store::encode_base64(
+            &src.export_encrypted_backup_bytes("backup-pass-1").unwrap(),
+        );
+        let bl = crate::secp256k1::Scalar::from_be_bytes_exact(&[0x33; 32]).unwrap();
+        let addr60 = src.subaddress(SubaddressIndex::new(0, 60)).unwrap();
+        let (note_pk, env) =
+            encrypt_subaddress_note_envelope(&addr60, 3, 900, bl, b"pay").unwrap();
+        let rec = crate::pool_server::PoolNoteRecord {
+            commitment: crate::secp256k1::pedersen_commit_asset(900, bl, 3).to_bytes(),
+            note_pk,
+            envelope_bytes: env,
+        };
+        drop(src);
+
+        let path = std::env::temp_dir()
+            .join(format!("mc_restore_dispatch_{}.mcw", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let wallet = Arc::new(Mutex::new(
+            ShieldedWallet::from_seed(&[0x99u8; 32], "127.0.0.1:18700")
+                .with_wallet_file(path.clone()),
+        ));
+        let token = SecretBytes::new([0x67u8; 32]);
+        let headers = format!(
+            "POST /wallet/restore HTTP/1.1\r\nAuthorization: Bearer {}\r\n",
+            hex::encode(token.as_bytes())
+        );
+        let body = format!(
+            r#"{{"mcw_base64":"{backup_b64}","passphrase":"backup-pass-1","save_passphrase":"saved-pass-2","confirm_overwrite":true}}"#
+        );
+        let (status, resp, _, _) = dispatch_wallet_http_inner(
+            "POST /wallet/restore HTTP/1.1",
+            &headers,
+            &body,
+            &wallet,
+            &token,
+        );
+        assert_eq!(status, "200 OK", "got: {resp}");
+        assert!(resp.contains("\"persisted_to_disk\":true"), "got: {resp}");
+
+        {
+            let mut w = wallet.lock().unwrap();
+            assert_eq!(w.scan_notes(&[rec], &std::collections::BTreeSet::new()), 1);
+            assert_eq!(w.balances().get(&3), Some(&900));
+            // Post-restore issuance continues at 61 and auto-persists.
+            let (idx, _) = w.next_receiving_subaddress(0).unwrap();
+            assert_eq!(idx, SubaddressIndex::new(0, 61));
+        }
+        let on_disk = crate::wallet_store::load_encrypted_wallet(&path, "saved-pass-2").unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(on_disk.subaddress_state.issued.contains(&(0, 60)));
+        assert!(on_disk.subaddress_state.issued.contains(&(0, 61)));
+        assert_eq!(on_disk.subaddress_state.next_minor_by_account, vec![(0, 62)]);
     }
 }

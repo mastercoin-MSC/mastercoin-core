@@ -22,8 +22,8 @@ use mastercoin_shielded::wallet_daemon::{
 };
 use mastercoin_shielded::wallet_store::{
     decode_base64, decode_recovery_code, decrypt_wallet_bytes, encode_base64, encode_recovery_code,
-    encrypt_wallet_bytes, seed_fingerprint_hex, DEFAULT_KDF_ROUNDS, MAX_WALLET_FILE_BYTES,
-    MIN_BACKUP_PASSPHRASE_LEN,
+    encrypt_wallet_bytes, encrypt_wallet_bytes_with_state, seed_fingerprint_hex,
+    WalletSubaddressState, DEFAULT_KDF_ROUNDS, MAX_WALLET_FILE_BYTES, MIN_BACKUP_PASSPHRASE_LEN,
 };
 use mastercoin_shielded::zeroize::{zeroize_bytes, SecretBytes};
 use mastercoin_tx::{
@@ -384,20 +384,20 @@ pub fn wallet_unlock_impl(params_json: &str) -> Result<String, String> {
         );
     }
 
-    let (root_seed, stored_pool) = if let Some(b64) = mcw_b64 {
+    let (root_seed, stored_pool, subaddress_state) = if let Some(b64) = mcw_b64 {
         let pass = json_str(params_json, "passphrase")
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "unlocking mcw_base64 requires 'passphrase'".to_string())?;
         let raw = decode_base64(&b64, MAX_WALLET_FILE_BYTES)?;
         let stored = decrypt_wallet_bytes(&raw, &pass)?;
-        (stored.seed, Some(stored.pool_addr))
+        (stored.seed, Some(stored.pool_addr), stored.subaddress_state)
     } else if let Some(phrase) = rec_phrase {
         let mut arr = mastercoin_wire::bip39::mnemonic_to_seed32(&phrase)?;
         let secret = SecretBytes::new(arr);
         zeroize_bytes(&mut arr);
-        (secret, None)
+        (secret, None, WalletSubaddressState::default())
     } else if let Some(code) = rec_code {
-        (decode_recovery_code(&code)?, None)
+        (decode_recovery_code(&code)?, None, WalletSubaddressState::default())
     } else {
         let sh = seed_hex.unwrap();
         let trimmed = sh.trim();
@@ -410,7 +410,7 @@ pub fn wallet_unlock_impl(params_json: &str) -> Result<String, String> {
         zeroize_bytes(&mut raw);
         let secret = SecretBytes::new(arr);
         zeroize_bytes(&mut arr);
-        (secret, None)
+        (secret, None, WalletSubaddressState::default())
     };
 
     let pool_raw = json_str(params_json, "pool_addr")
@@ -427,6 +427,9 @@ pub fn wallet_unlock_impl(params_json: &str) -> Result<String, String> {
     }
 
     let mut wallet = ShieldedWallet::from_seed(root_seed.as_bytes(), pool_addr.clone());
+    // Restore the MCW backup's issued-subaddress range so payments past
+    // the default lookahead remain visible in this session.
+    wallet.restore_subaddress_persistence(&subaddress_state)?;
     if let Some(ref s5) = socks5_opt {
         wallet = wallet.with_socks5_proxy(s5.clone());
         let iso = json_str(params_json, "isolation_token")
@@ -1382,6 +1385,7 @@ pub fn wallet_import_impl(params_json: &str) -> Result<String, String> {
                 socks5_opt,
                 isolation_token,
                 Some(mcw_base64.clone()),
+                stored.subaddress_state,
             )
         }
         mastercoin_wire::NormalizedWalletImport::MastercoinRecovery {
@@ -1405,6 +1409,7 @@ pub fn wallet_import_impl(params_json: &str) -> Result<String, String> {
                 socks5_opt,
                 isolation_token,
                 None,
+                WalletSubaddressState::default(),
             )
         }
         mastercoin_wire::NormalizedWalletImport::Spendable {
@@ -1446,6 +1451,7 @@ pub fn wallet_import_impl(params_json: &str) -> Result<String, String> {
                 socks5_opt,
                 isolation_token,
                 None,
+                WalletSubaddressState::default(),
             )
         }
     }
@@ -1459,6 +1465,7 @@ fn seal_imported_seed(
     socks5_opt: Option<String>,
     isolation_token: Option<String>,
     existing_mcw_b64: Option<String>,
+    subaddress_state: WalletSubaddressState,
 ) -> Result<String, String> {
     if vault_passphrase.len() < MIN_BACKUP_PASSPHRASE_LEN || vault_passphrase.len() > 512 {
         return Err(format!(
@@ -1474,11 +1481,12 @@ fn seal_imported_seed(
             (b64, sha, raw.len())
         }
         None => {
-            let mcw_bytes = encrypt_wallet_bytes(
+            let mcw_bytes = encrypt_wallet_bytes_with_state(
                 root_seed.as_bytes(),
                 &pool_addr,
                 vault_passphrase,
                 DEFAULT_KDF_ROUNDS,
+                &subaddress_state,
             )?;
             let b64 = encode_base64(&mcw_bytes);
             let sha = hex::encode(&sha256(&mcw_bytes));
@@ -1488,6 +1496,7 @@ fn seal_imported_seed(
 
     let fp = seed_fingerprint_hex(root_seed.as_bytes());
     let mut wallet = ShieldedWallet::from_seed(root_seed.as_bytes(), pool_addr.clone());
+    wallet.restore_subaddress_persistence(&subaddress_state)?;
     if let Some(ref s5) = socks5_opt {
         wallet = wallet.with_socks5_proxy(s5.clone());
         let iso = isolation_token.unwrap_or_else(|| {

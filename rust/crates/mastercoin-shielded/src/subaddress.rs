@@ -177,6 +177,11 @@ pub const DEFAULT_MINOR_LOOKAHEAD: u32 = 50;
 pub const DEFAULT_SUBADDR_GAP_LIMIT: u32 = 20;
 /// Hard ceiling on total precomputed lookahead table entries to prevent memory exhaustion.
 pub const MAX_LOOKAHEAD_ENTRIES: usize = 100_000;
+/// Ceiling on contiguous-prefix entries re-registered by a single persisted-state
+/// restore. Explicitly issued (possibly sparse) indices are registered first and
+/// are not charged against this budget, so a sparse or hostile `next_minor`
+/// counter can neither brick startup nor force O(minor) curve derivations.
+pub const MAX_RESTORE_PREFIX_ENTRIES: usize = 4_096;
 
 /// Monero-style `(major, minor)` subaddress coordinate (`major` = account, `minor` = address).
 /// `(0, 0)` is the default primary/change subaddress; `(account, 1..)` are external receiving
@@ -861,39 +866,40 @@ impl SubaddressViewKey {
         out
     }
 
-    /// Restore a persisted scan range: register the contiguous prefix
-    /// `0..next_minor` for each account plus every sparse issued index, so
-    /// payments to subaddresses past the default lookahead stay visible
-    /// after a restart. Bounded by [`MAX_LOOKAHEAD_ENTRIES`].
+    /// Restore a persisted scan range so payments to subaddresses past the
+    /// default lookahead stay visible after a restart.
+    ///
+    /// Explicitly issued indices (including sparse far-ahead ones) are
+    /// registered first — they are the addresses that may actually hold
+    /// funds. Contiguous `0..next_minor` prefixes are then backfilled only
+    /// up to [`MAX_RESTORE_PREFIX_ENTRIES`] total derivations. A persisted
+    /// `next_minor` of any size (sparse issuance, legacy or hostile files)
+    /// therefore never fails the restore and never forces O(minor) startup
+    /// work; the caller keeps the raw counter for future issuance.
     pub fn restore_registered_range(
         &mut self,
         next_minor_by_account: &[(u32, u32)],
         issued: &[SubaddressIndex],
     ) -> Result<(), String> {
-        let mut wanted: u64 = 0;
-        for &(_, next) in next_minor_by_account {
-            wanted = wanted.saturating_add(next as u64);
-        }
-        for idx in issued {
-            let covered = next_minor_by_account
-                .iter()
-                .any(|&(major, next)| major == idx.major && idx.minor < next);
-            if !covered {
-                wanted = wanted.saturating_add(1);
+        for &idx in issued {
+            if self.registered_count >= MAX_LOOKAHEAD_ENTRIES {
+                return Ok(());
             }
+            self.register_index(idx)?;
         }
-        if wanted > MAX_LOOKAHEAD_ENTRIES as u64 {
-            return Err(format!(
-                "persisted subaddress range {wanted} exceeds MAX_LOOKAHEAD_ENTRIES ({MAX_LOOKAHEAD_ENTRIES})"
-            ));
-        }
+        let mut prefix_budget = MAX_RESTORE_PREFIX_ENTRIES;
         for &(major, next_minor) in next_minor_by_account {
-            for minor in 0..next_minor {
+            if prefix_budget == 0 {
+                break;
+            }
+            let start = self.account_watermarks.get(&major).copied().unwrap_or(0);
+            for minor in start..next_minor {
+                if prefix_budget == 0 || self.registered_count >= MAX_LOOKAHEAD_ENTRIES {
+                    return Ok(());
+                }
+                prefix_budget -= 1;
                 self.register_index(SubaddressIndex::new(major, minor))?;
             }
-        }
-        for &idx in issued {
-            self.register_index(idx)?;
         }
         Ok(())
     }
@@ -1207,6 +1213,12 @@ pub struct SubaddressWallet {
     view: SubaddressViewKey,
     /// Next external `minor` index to issue per `major` account (starts at `1`; `0` is primary/change).
     next_minor_by_account: BTreeMap<u32, u32>,
+    /// Every index explicitly handed out via [`Self::subaddress`] or
+    /// [`Self::next_receiving_subaddress`], including sparse far-ahead ones.
+    /// Sequential issuance skips these so a sparse index is never reissued,
+    /// without forcing the contiguous counter (and its persisted scan
+    /// prefix) to jump to the sparse index.
+    issued_indices: BTreeSet<SubaddressIndex>,
 }
 
 impl fmt::Debug for SubaddressWallet {
@@ -1284,6 +1296,7 @@ impl SubaddressWallet {
             spend_sk: spend_secret,
             view,
             next_minor_by_account: BTreeMap::new(),
+            issued_indices: BTreeSet::new(),
         })
     }
 
@@ -1302,20 +1315,80 @@ impl SubaddressWallet {
     }
 
     /// Derive the PQ-safe subaddress at `(major, minor)` and ensure it is registered for scanning.
-    /// Advances the account's next-issue counter past `index` so an explicitly
-    /// derived subaddress is never handed out again by
-    /// [`Self::next_receiving_subaddress`].
+    ///
+    /// The index is recorded as issued so [`Self::next_receiving_subaddress`]
+    /// never hands it out again. The contiguous next-issue counter advances
+    /// only when `index` is exactly the next sequential minor: a sparse
+    /// far-ahead index must not drag the counter (and the persisted scan
+    /// prefix derived from it) to `minor + 1`, which previously forced
+    /// O(minor) re-registration on restart and could brick the wallet file.
     pub fn subaddress(&mut self, index: SubaddressIndex) -> Result<ShieldedSubaddress, String> {
+        if !self.issued_indices.contains(&index)
+            && self.issued_indices.len() >= MAX_LOOKAHEAD_ENTRIES
+        {
+            return Err(format!(
+                "issued subaddress table reached max cap ({MAX_LOOKAHEAD_ENTRIES})"
+            ));
+        }
+        // Resolve the counter advance before mutating anything, so an
+        // overflowing sequential index fails without side effects.
+        let advance_to = if index.minor > 0
+            && index.minor
+                == self
+                    .next_minor_by_account
+                    .get(&index.major)
+                    .copied()
+                    .unwrap_or(1)
+        {
+            Some(index.minor.checked_add(1).ok_or_else(|| {
+                format!("subaddress index overflow on account {}", index.major)
+            })?)
+        } else {
+            None
+        };
         self.view.register_index(index)?;
-        if index.minor > 0 {
-            let after = index
-                .minor
-                .checked_add(1)
-                .ok_or_else(|| format!("subaddress index overflow on account {}", index.major))?;
-            let entry = self.next_minor_by_account.entry(index.major).or_insert(1);
-            *entry = (*entry).max(after);
+        self.issued_indices.insert(index);
+        if let Some(after) = advance_to {
+            self.next_minor_by_account.insert(index.major, after);
         }
         self.view.derive_subaddress(index)
+    }
+
+    /// Read-only derivation of the subaddress at `index` (no registration,
+    /// no issuance bookkeeping), e.g. to re-encode an already-issued
+    /// address for a different network.
+    pub fn derive_subaddress(
+        &self,
+        index: SubaddressIndex,
+    ) -> Result<ShieldedSubaddress, String> {
+        self.view.derive_subaddress(index)
+    }
+
+    /// Every explicitly issued `(major, minor)` index, sorted.
+    pub fn issued_indices(&self) -> Vec<SubaddressIndex> {
+        self.issued_indices.iter().copied().collect()
+    }
+
+    /// The index [`Self::next_receiving_subaddress`] would issue next for
+    /// `account`, without mutating any state.
+    pub fn peek_next_receiving_index(
+        &self,
+        account: u32,
+    ) -> Result<SubaddressIndex, String> {
+        let mut minor = self
+            .next_minor_by_account
+            .get(&account)
+            .copied()
+            .unwrap_or(1);
+        loop {
+            let idx = SubaddressIndex::new(account, minor);
+            if !self.issued_indices.contains(&idx) {
+                return Ok(idx);
+            }
+            minor = minor
+                .checked_add(1)
+                .ok_or_else(|| format!("subaddress index overflow on account {account}"))?;
+        }
     }
 
     /// Next minor to issue per account as `(major, next_minor)` entries.
@@ -1323,28 +1396,28 @@ impl SubaddressWallet {
         self.next_minor_by_account.iter().map(|(k, v)| (*k, *v)).collect()
     }
 
-    /// Restore persisted next-issue counters and the full registered scan
-    /// range (contiguous prefixes plus sparse issued indices).
+    /// Restore persisted next-issue counters and the registered scan range
+    /// (sparse issued indices first, then bounded contiguous prefixes).
+    /// Sparse issued indices are remembered in the issued set — sequential
+    /// issuance skips them — instead of dragging the next-issue counter to
+    /// `minor + 1`.
     pub fn restore_persisted_state(
         &mut self,
         next_minor_by_account: &[(u32, u32)],
         issued: &[SubaddressIndex],
     ) -> Result<(), String> {
-        self.view.restore_registered_range(next_minor_by_account, issued)?;
-        for &(major, next) in next_minor_by_account {
+        for &(_, next) in next_minor_by_account {
             if next == 0 {
                 return Err("persisted next minor must be >= 1".to_string());
             }
+        }
+        self.view.restore_registered_range(next_minor_by_account, issued)?;
+        for &(major, next) in next_minor_by_account {
             let entry = self.next_minor_by_account.entry(major).or_insert(1);
             *entry = (*entry).max(next);
         }
-        for idx in issued {
-            if idx.minor > 0 {
-                if let Some(after) = idx.minor.checked_add(1) {
-                    let entry = self.next_minor_by_account.entry(idx.major).or_insert(1);
-                    *entry = (*entry).max(after);
-                }
-            }
+        for &idx in issued {
+            self.issued_indices.insert(idx);
         }
         Ok(())
     }
@@ -1355,15 +1428,12 @@ impl SubaddressWallet {
         &mut self,
         account: u32,
     ) -> Result<(SubaddressIndex, ShieldedSubaddress), String> {
-        let next_minor = self
-            .next_minor_by_account
-            .get(&account)
-            .copied()
-            .unwrap_or(1);
-        let bumped = next_minor
+        // Skips any explicitly issued sparse indices at/after the counter.
+        let idx = self.peek_next_receiving_index(account)?;
+        let bumped = idx
+            .minor
             .checked_add(1)
             .ok_or_else(|| format!("subaddress index overflow on account {account}"))?;
-        let idx = SubaddressIndex::new(account, next_minor);
         let addr = self.subaddress(idx)?;
         self.next_minor_by_account.insert(account, bumped);
         Ok((idx, addr))

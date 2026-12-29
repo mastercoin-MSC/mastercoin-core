@@ -5,6 +5,10 @@
 //!   Version 2 plaintext additionally carries the issued subaddress range and
 //!   per-account next minor index so subaddresses past the default lookahead
 //!   survive a restart; version 1 files remain decryptable (empty state).
+//!   Wallets with no subaddress state to persist are still written as
+//!   version 1, so older importers keep accepting ordinary new backups;
+//!   version 2 is emitted only when there is state that version 1 cannot
+//!   represent.
 //!
 //! - Key derivation: iterated domain-separated SHA3-256 (`kdf_rounds`, default 100,000)
 //!   deriving independent 32-byte encryption and MAC keys.
@@ -212,6 +216,32 @@ pub fn encrypt_wallet_bytes_with_salt(
     )
 }
 
+/// Like [`encrypt_wallet_bytes_with_state`] but without the new-backup
+/// passphrase minimum, for re-saving a wallet file that already exists
+/// under its incumbent passphrase (e.g. a legacy version-1 file created
+/// before the minimum existed). Refusing would brick such wallets on
+/// every state update; re-encrypting under the same passphrase does not
+/// weaken protection below what the file already has. Never use this to
+/// create a new backup or to set a new passphrase.
+pub(crate) fn encrypt_wallet_bytes_with_state_incumbent(
+    seed: &[u8; 32],
+    pool_addr: &str,
+    passphrase: &str,
+    kdf_rounds: u32,
+    subaddress_state: &WalletSubaddressState,
+) -> Result<Vec<u8>, String> {
+    let salt = read_os_random_16();
+    encrypt_wallet_bytes_with_salt_and_state_inner(
+        seed,
+        pool_addr,
+        passphrase,
+        kdf_rounds,
+        salt,
+        subaddress_state,
+        false,
+    )
+}
+
 /// Core encryption with caller-supplied salt and persisted subaddress state.
 pub fn encrypt_wallet_bytes_with_salt_and_state(
     seed: &[u8; 32],
@@ -221,7 +251,28 @@ pub fn encrypt_wallet_bytes_with_salt_and_state(
     salt: [u8; 16],
     subaddress_state: &WalletSubaddressState,
 ) -> Result<Vec<u8>, String> {
-    if passphrase.len() < MIN_BACKUP_PASSPHRASE_LEN {
+    encrypt_wallet_bytes_with_salt_and_state_inner(
+        seed,
+        pool_addr,
+        passphrase,
+        kdf_rounds,
+        salt,
+        subaddress_state,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encrypt_wallet_bytes_with_salt_and_state_inner(
+    seed: &[u8; 32],
+    pool_addr: &str,
+    passphrase: &str,
+    kdf_rounds: u32,
+    salt: [u8; 16],
+    subaddress_state: &WalletSubaddressState,
+    enforce_min_passphrase: bool,
+) -> Result<Vec<u8>, String> {
+    if enforce_min_passphrase && passphrase.len() < MIN_BACKUP_PASSPHRASE_LEN {
         return Err(format!(
             "passphrase must be at least {MIN_BACKUP_PASSPHRASE_LEN} characters"
         ));
@@ -239,9 +290,18 @@ pub fn encrypt_wallet_bytes_with_salt_and_state(
 
     let (mut enc_key, mut mac_key) = derive_keys(passphrase.as_bytes(), &salt, kdf_rounds);
 
-    // v2 plaintext: seed(32) || pool_len(u16) || pool ||
-    //   next_count(u16) || (major u32, next_minor u32)*count ||
-    //   issued_count(u16) || (major u32, minor u32)*count
+    // Emit version 2 only when there is subaddress state that version 1
+    // cannot represent; empty-state wallets stay byte-compatible with
+    // version-1 importers. v1 plaintext: seed(32) || pool_len(u16) || pool.
+    // v2 additionally appends: next_count(u16) ||
+    //   (major u32, next_minor u32)*count || issued_count(u16) ||
+    //   (major u32, minor u32)*count.
+    let has_state = !state.next_minor_by_account.is_empty() || !state.issued.is_empty();
+    let version = if has_state {
+        WALLET_FILE_VERSION
+    } else {
+        WALLET_FILE_VERSION_V1
+    };
     let mut pt = Vec::with_capacity(
         32 + 2 + addr_bytes.len() + 2 + state.next_minor_by_account.len() * 8 + 2
             + state.issued.len() * 8,
@@ -249,15 +309,17 @@ pub fn encrypt_wallet_bytes_with_salt_and_state(
     pt.extend_from_slice(seed);
     pt.extend_from_slice(&(addr_bytes.len() as u16).to_be_bytes());
     pt.extend_from_slice(addr_bytes);
-    pt.extend_from_slice(&(state.next_minor_by_account.len() as u16).to_be_bytes());
-    for (major, next_minor) in &state.next_minor_by_account {
-        pt.extend_from_slice(&major.to_be_bytes());
-        pt.extend_from_slice(&next_minor.to_be_bytes());
-    }
-    pt.extend_from_slice(&(state.issued.len() as u16).to_be_bytes());
-    for (major, minor) in &state.issued {
-        pt.extend_from_slice(&major.to_be_bytes());
-        pt.extend_from_slice(&minor.to_be_bytes());
+    if has_state {
+        pt.extend_from_slice(&(state.next_minor_by_account.len() as u16).to_be_bytes());
+        for (major, next_minor) in &state.next_minor_by_account {
+            pt.extend_from_slice(&major.to_be_bytes());
+            pt.extend_from_slice(&next_minor.to_be_bytes());
+        }
+        pt.extend_from_slice(&(state.issued.len() as u16).to_be_bytes());
+        for (major, minor) in &state.issued {
+            pt.extend_from_slice(&major.to_be_bytes());
+            pt.extend_from_slice(&minor.to_be_bytes());
+        }
     }
 
     let mut ks_in = [0u8; 32 + 16];
@@ -269,7 +331,7 @@ pub fn encrypt_wallet_bytes_with_salt_and_state(
         ct[i] = pt[i] ^ keystream[i];
     }
 
-    let mac = compute_wallet_mac(&mac_key, WALLET_FILE_VERSION, kdf_rounds, &salt, &ct);
+    let mac = compute_wallet_mac(&mac_key, version, kdf_rounds, &salt, &ct);
 
     zeroize_bytes(&mut enc_key);
     zeroize_bytes(&mut mac_key);
@@ -279,7 +341,7 @@ pub fn encrypt_wallet_bytes_with_salt_and_state(
 
     let mut file_bytes = Vec::with_capacity(4 + 1 + 4 + 16 + 32 + ct.len());
     file_bytes.extend_from_slice(&WALLET_FILE_MAGIC);
-    file_bytes.push(WALLET_FILE_VERSION);
+    file_bytes.push(version);
     file_bytes.extend_from_slice(&kdf_rounds.to_be_bytes());
     file_bytes.extend_from_slice(&salt);
     file_bytes.extend_from_slice(&mac);
@@ -480,6 +542,28 @@ pub fn save_encrypted_wallet(
     )
 }
 
+/// Like [`save_encrypted_wallet_with_state`] but preserves the incumbent
+/// passphrase of an already-existing wallet file (see
+/// [`encrypt_wallet_bytes_with_state_incumbent`]). Crate-internal: used by
+/// the daemon's auto-persist of newly issued subaddresses.
+pub(crate) fn save_encrypted_wallet_with_state_incumbent(
+    path: &Path,
+    seed: &[u8; 32],
+    pool_addr: &str,
+    passphrase: &str,
+    kdf_rounds: u32,
+    subaddress_state: &WalletSubaddressState,
+) -> Result<(), String> {
+    let file_bytes = encrypt_wallet_bytes_with_state_incumbent(
+        seed,
+        pool_addr,
+        passphrase,
+        kdf_rounds,
+        subaddress_state,
+    )?;
+    write_wallet_file_atomic(path, &file_bytes)
+}
+
 /// Like [`save_encrypted_wallet`] but persists issued-subaddress state.
 pub fn save_encrypted_wallet_with_state(
     path: &Path,
@@ -491,6 +575,10 @@ pub fn save_encrypted_wallet_with_state(
 ) -> Result<(), String> {
     let file_bytes =
         encrypt_wallet_bytes_with_state(seed, pool_addr, passphrase, kdf_rounds, subaddress_state)?;
+    write_wallet_file_atomic(path, &file_bytes)
+}
+
+fn write_wallet_file_atomic(path: &Path, file_bytes: &[u8]) -> Result<(), String> {
 
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
