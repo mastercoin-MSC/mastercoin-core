@@ -19,8 +19,7 @@ use mastercoin_swap::monero_leg::keccak256;
 use mastercoin_swap::omni_p2sh_spend::EXODUS_ADDRESS;
 use mastercoin_swap::safety_receipt::{
     compute_btc_msc_swap_id, fetch_live_evm_escrow_state, verify_btc_msc_preflight,
-    verify_btc_msc_preflight_with_local_secret, verify_btc_usdt_arb_preflight,
-    verify_shielded_vault_preflight, BtcMscCheckerRole, BtcMscFundingOrder,
+    verify_btc_usdt_arb_preflight, verify_shielded_vault_preflight, BtcMscFundingOrder,
     BtcMscPreflightInput, BtcUsdtArbPreflightInput,
     ObservedEvmEscrowState, ShieldedVaultPreflightInput, CANONICAL_ARBITRUM_ONE_USDT,
 };
@@ -97,7 +96,6 @@ fn valid_btc_msc_input() -> BtcMscPreflightInput {
         btc_network: TaprootNetwork::Mainnet,
         omni_network: WireNetwork::Mainnet,
         funding_order: BtcMscFundingOrder::OmniLocksFirst,
-        checker_role: BtcMscCheckerRole::SecretHolder,
         current_btc_height: 890_000,
         btc_funding_confirmations: 0,
         btc_amount_sats: 200_000,
@@ -221,29 +219,23 @@ fn valid_shielded_vault_input() -> ShieldedVaultPreflightInput {
 fn test_btc_msc_preflight_happy_and_adversarial_matrix() {
     // 1. Happy path
     let good = valid_btc_msc_input();
-    let mut secret = mastercoin_swap::secp340::Scalar::from_be_bytes_mod_n(&sha256(b"pf-adaptor-t"))
-        .to_be_bytes();
-    let receipt = verify_btc_msc_preflight_with_local_secret(&good, &mut secret);
-    assert_eq!(secret, [0u8; 32], "local secret must be zeroized");
+    let receipt = verify_btc_msc_preflight(&good);
     assert!(
         !receipt.verdict_safe_to_sign,
-        "BTC-MSC P_maker+T custody must fail closed:\n{}",
+        "hybrid BTC-MSC T/H binding must fail closed:\n{}",
         receipt.render_human()
     );
     assert!(receipt
         .failed_checks()
         .iter()
-        .any(|c| c.id == "btc_adaptor_custody"));
-    assert!(receipt.render_json().contains(r#""checker_role": "secret-holder""#));
+        .any(|c| c.id == "cross_leg_th_correspondence"));
     assert!(receipt.render_json().contains(r#""verdict": "REFUSE_TO_SIGN""#));
 
     // 2. Cross-network mixing (Mainnet BTC + Testnet Omni) -> REFUSE
     let mut mixed = good.clone();
     mixed.omni_network = WireNetwork::Testnet;
     mixed.swap_id = mastercoin_swap::safety_receipt::compute_btc_msc_swap_id(&mixed);
-    let mut mixed_secret =
-        mastercoin_swap::secp340::Scalar::from_be_bytes_mod_n(&sha256(b"pf-adaptor-t")).to_be_bytes();
-    let r = verify_btc_msc_preflight_with_local_secret(&mixed, &mut mixed_secret);
+    let r = verify_btc_msc_preflight(&mixed);
     assert!(!r.verdict_safe_to_sign);
     assert!(r.failed_checks().iter().any(|c| c.id == "network_parity"));
 
@@ -806,28 +798,11 @@ fn test_mastercoin_preflight_cli_live_rpc_and_exit_codes() {
     assert_eq!(no_rpc_out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&no_rpc_out.stdout).contains("observed_evm_escrow_required"));
 
-    // 3. CLI `btc-msc` happy path (EXIT 0) and Exodus trap (EXIT 2)
+    // 3. CLI `btc-msc` always refuses unproven T/H (EXIT 2)
     let msc = valid_btc_msc_input();
-    let secret_path = std::env::temp_dir().join(format!(
-        "msc-preflight-t-{}.hex",
-        std::process::id()
-    ));
-    let adaptor_t = mastercoin_swap::secp340::Scalar::from_be_bytes_mod_n(&sha256(b"pf-adaptor-t"))
-        .to_be_bytes();
-    std::fs::write(&secret_path, hex::encode(&adaptor_t)).expect("write secret");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o600))
-            .expect("chmod 0600");
-    }
     let msc_ok = Command::new(bin)
         .args([
             "btc-msc",
-            "--role",
-            "secret-holder",
-            "--adaptor-secret-file",
-            secret_path.to_str().unwrap(),
             "--current-btc-height",
             &msc.current_btc_height.to_string(),
             "--btc-sats",
@@ -888,8 +863,7 @@ fn test_mastercoin_preflight_cli_live_rpc_and_exit_codes() {
         String::from_utf8_lossy(&msc_ok.stdout),
         String::from_utf8_lossy(&msc_ok.stderr)
     );
-    assert!(String::from_utf8_lossy(&msc_ok.stdout).contains("btc_adaptor_custody"));
-    let _ = std::fs::remove_file(&secret_path);
+    assert!(String::from_utf8_lossy(&msc_ok.stdout).contains("cross_leg_th_correspondence"));
 
     // 3b. CLI refuses raw adaptor secrets, missing confirmations, mismatched swap_id
     let secret_rejected = Command::new(bin)
@@ -906,8 +880,6 @@ fn test_mastercoin_preflight_cli_live_rpc_and_exit_codes() {
     let missing_confs = Command::new(bin)
         .args([
             "btc-msc",
-            "--role",
-            "secret-holder",
             "--current-btc-height",
             &msc.current_btc_height.to_string(),
             "--btc-sats",
@@ -948,8 +920,6 @@ fn test_mastercoin_preflight_cli_live_rpc_and_exit_codes() {
     let mismatch = Command::new(bin)
         .args([
             "btc-msc",
-            "--role",
-            "counterparty",
             "--current-btc-height",
             &bad_id.current_btc_height.to_string(),
             "--btc-sats",
@@ -1042,4 +1012,53 @@ fn test_mastercoin_preflight_cli_live_rpc_and_exit_codes() {
 
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
+}
+
+#[test]
+fn test_preflight_cli_rejects_malformed_flags_without_echoing_secrets() {
+    let bin = env!("CARGO_BIN_EXE_mastercoin-preflight");
+    let secret = "aa".repeat(32);
+
+    let cases: &[(&str, &[&str], &str)] = &[
+        ("btc-msc", &["btc-msc", "--not-a-flag", "1"], "unknown flag"),
+        (
+            "btc-usdt-arb",
+            &["btc-usdt-arb", "--btc-sats", "1", "--btc-sats", "2"],
+            "duplicate flag",
+        ),
+        (
+            "shielded-vault",
+            &["shielded-vault", "--denomination-sats"],
+            "missing value",
+        ),
+        (
+            "btc-msc",
+            &["btc-msc", "--btc-sats=1000"],
+            "unsupported --flag=value",
+        ),
+    ];
+    for (label, args, needle) in cases {
+        let out = Command::new(bin).args(*args).output().expect(label);
+        assert_ne!(out.status.code(), Some(0), "{label} must fail: {:?}", out);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(needle), "{label} stderr={stderr}");
+    }
+
+    for flag in [
+        "--adaptor-htlc-witness",
+        "--adaptor-secret",
+        "--htlc-preimage",
+        "--raw-secret",
+    ] {
+        let eq = format!("{flag}={secret}");
+        let out = Command::new(bin)
+            .args(["btc-msc", &eq])
+            .output()
+            .expect("secret equals form");
+        assert_eq!(out.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("raw adaptor secret"), "{stderr}");
+        assert!(!stderr.contains(&secret), "secret value leaked: {stderr}");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(&secret));
+    }
 }

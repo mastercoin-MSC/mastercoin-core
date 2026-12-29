@@ -16,8 +16,7 @@ use mastercoin_swap::adapter::evm_rpc::{
 use mastercoin_swap::dleq::CrossCurveDLEQProof;
 use mastercoin_swap::safety_receipt::{
     fetch_live_evm_escrow_state_for_swap, verify_btc_msc_preflight,
-    verify_btc_msc_preflight_with_local_secret, verify_btc_usdt_arb_preflight,
-    verify_shielded_vault_preflight, BtcMscCheckerRole, BtcMscFundingOrder,
+    verify_btc_usdt_arb_preflight, verify_shielded_vault_preflight, BtcMscFundingOrder,
     BtcMscPreflightInput, BtcUsdtArbPreflightInput, ObservedEvmEscrowState, SafetyReceipt,
     ShieldedVaultPreflightInput, CANONICAL_ARBITRUM_ONE_USDC, CANONICAL_ARBITRUM_ONE_USDT,
     CANONICAL_BASE_USDC, CANONICAL_BASE_USDT, CANONICAL_ETHEREUM_USDC, CANONICAL_ETHEREUM_USDT,
@@ -34,11 +33,10 @@ USAGE:\n\
       Verify BTC Taproot <-> Omni/MSC P2SH HTLC keys, rogue-key guard, absolute CLTV,\n\
       no-Exodus/no-mainnet-witness destinations, timelocks, and both unilateral refunds.\n\
       Public binding: --swap-id, --adaptor-presig-r/--adaptor-presig-s,\n\
-      --btc-claim-sighash, committed --omni-preimage-hash. Requires --role\n\
-      secret-holder|counterparty and explicit --btc-funding-confirmations.\n\
-      Counterparty always REFUSE: it cannot prove sha256(t)==H. Secret holder\n\
-      may pass t only via --adaptor-secret-file (mode 0600) or --adaptor-secret-fd.\n\
-      Never argv. DLEQ is not a T/H substitute.\n\n\
+      --btc-claim-sighash, committed --omni-preimage-hash. Requires explicit\n\
+      --btc-funding-confirmations. Always REFUSE: public T and H cannot prove\n\
+      sha256(t)==H. Never accepts an adaptor secret. DLEQ is not a substitute.\n\
+      Flags must be `--name value`; `--name=value` is rejected.\n\n
   mastercoin-preflight btc-usdt-arb [FLAGS] [--evm-rpc <url>] [--json]\n\
       Verify BTC Taproot <-> Arbitrum One USDT (or EVM ERC-20/ETH) network parity,\n\
       canonical asset, exact ERC-20 approve cap, 26h Arbitrum force-inclusion margin,\n\
@@ -105,14 +103,12 @@ fn normalize_cli_args(args: &[String], allowed: &[&str], switches: &[&str]) -> R
             i += 1;
             continue;
         }
-        let (name, inline) = if let Some((k, v)) = raw.split_once('=') {
-            if !k.starts_with("--") {
-                return Err(format!("unexpected argument '{raw}'"));
-            }
-            (k.to_string(), Some(v.to_string()))
-        } else {
-            (raw.clone(), None)
-        };
+        if raw.contains('=') {
+            let name = raw.split_once('=').map(|(k, _)| k).unwrap_or(raw);
+            return Err(format!("unsupported --flag=value form for {name}"));
+        }
+        let name = raw.clone();
+        let inline: Option<String> = None;
         if !name.starts_with("--") {
             return Err(format!("unexpected argument '{raw}'"));
         }
@@ -231,137 +227,6 @@ fn emit_receipt(receipt: &SafetyReceipt, json: bool) -> ExitCode {
     }
 }
 
-fn read_secret_holder_t(args: &[String], role: BtcMscCheckerRole) -> Result<Option<[u8; 32]>, String> {
-    let file = flag_value(args, "--adaptor-secret-file");
-    let fd = flag_value(args, "--adaptor-secret-fd");
-    if file.is_none() && fd.is_none() {
-        return Ok(None);
-    }
-    if role != BtcMscCheckerRole::SecretHolder {
-        return Err(
-            "adaptor secret may be supplied only by --role secret-holder (the party that generated t)"
-                .into(),
-        );
-    }
-    if file.is_some() && fd.is_some() {
-        return Err("pass only one of --adaptor-secret-file or --adaptor-secret-fd".into());
-    }
-    let mut raw = if let Some(path) = file {
-        read_secret_file(&path)?
-    } else {
-        let n: i32 = fd
-            .unwrap()
-            .parse()
-            .map_err(|_| "invalid --adaptor-secret-fd")?;
-        if n < 0 {
-            return Err("invalid --adaptor-secret-fd".into());
-        }
-        read_secret_fd(n)?
-    };
-    let parsed = parse_secret_bytes(&raw);
-    zeroize_vec(&mut raw);
-    parsed
-}
-
-fn zeroize_vec(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        unsafe { std::ptr::write_volatile(b, 0) };
-    }
-}
-
-fn read_bounded(mut file: std::fs::File) -> Result<Vec<u8>, String> {
-    use std::io::Read;
-    let mut raw = Vec::new();
-    file.by_ref()
-        .take(129)
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("read adaptor secret: {e}"))?;
-    if raw.len() > 128 {
-        zeroize_vec(&mut raw);
-        return Err("adaptor secret input exceeds 128 bytes".into());
-    }
-    Ok(raw)
-}
-
-fn read_secret_file(path: &str) -> Result<Vec<u8>, String> {
-    let link_meta = std::fs::symlink_metadata(path)
-        .map_err(|e| format!("stat --adaptor-secret-file: {e}"))?;
-    if link_meta.file_type().is_symlink() {
-        return Err("--adaptor-secret-file must not be a symlink".into());
-    }
-    let file = std::fs::File::open(path).map_err(|e| format!("open --adaptor-secret-file: {e}"))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("fstat --adaptor-secret-file: {e}"))?;
-    if !meta.file_type().is_file() {
-        return Err("--adaptor-secret-file must be a regular file".into());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = meta.permissions().mode() & 0o777;
-        if mode != 0o600 {
-            return Err(format!(
-                "--adaptor-secret-file must be mode 0600, got {mode:04o}"
-            ));
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        return Err("--adaptor-secret-file permission checks require Unix".into());
-    }
-    read_bounded(file)
-}
-
-fn read_secret_fd(n: i32) -> Result<Vec<u8>, String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::FromRawFd;
-        // Duplicate so dropping the File does not close the caller's fd.
-        let dup = libc_dup(n)?;
-        let file = unsafe { std::fs::File::from_raw_fd(dup) };
-        read_bounded(file)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = n;
-        Err("--adaptor-secret-fd requires Unix".into())
-    }
-}
-
-#[cfg(unix)]
-fn libc_dup(fd: i32) -> Result<i32, String> {
-    extern "C" {
-        fn dup(fd: i32) -> i32;
-    }
-    let d = unsafe { dup(fd) };
-    if d < 0 {
-        Err("dup --adaptor-secret-fd failed".into())
-    } else {
-        Ok(d)
-    }
-}
-
-fn parse_secret_bytes(raw: &[u8]) -> Result<Option<[u8; 32]>, String> {
-    let trimmed = std::str::from_utf8(raw).ok().map(str::trim);
-    let mut bytes = if raw.len() == 32 {
-        raw.to_vec()
-    } else if let Some(hex_str) = trimmed {
-        hex::decode(hex_str.strip_prefix("0x").unwrap_or(hex_str))
-            .map_err(|e| format!("invalid adaptor secret hex: {e}"))?
-    } else {
-        return Err("adaptor secret must be 32 raw bytes or 64 hex chars".into());
-    };
-    if bytes.len() != 32 {
-        zeroize_vec(&mut bytes);
-        return Err("adaptor secret must be 32 bytes".into());
-    }
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&bytes);
-    zeroize_vec(&mut bytes);
-    Ok(Some(out))
-}
-
 fn reject_raw_secret_flags(args: &[String]) -> Result<(), String> {
     for forbidden in [
         "--adaptor-htlc-witness",
@@ -434,7 +299,6 @@ fn run_btc_msc(args: &[String]) -> Result<SafetyReceipt, String> {
         &[
             "--btc-network",
             "--omni-network",
-            "--role",
             "--funding-order",
             "--current-btc-height",
             "--btc-sats",
@@ -464,8 +328,6 @@ fn run_btc_msc(args: &[String]) -> Result<SafetyReceipt, String> {
             "--adaptor-point-ed",
             "--dleq-proof",
             "--swap-id",
-            "--adaptor-secret-file",
-            "--adaptor-secret-fd",
         ],
         &["--json"],
     )?;
@@ -476,18 +338,6 @@ fn run_btc_msc(args: &[String]) -> Result<SafetyReceipt, String> {
     let omni_network = parse_wire_network(
         &flag_value(args, "--omni-network").unwrap_or_else(|| "mainnet".to_string()),
     )?;
-    let checker_role = match req_flag(args, "--role")?
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "secret-holder" | "btc-maker" | "omni-taker" => BtcMscCheckerRole::SecretHolder,
-        "counterparty" | "omni-maker" | "btc-claimant" => BtcMscCheckerRole::Counterparty,
-        other => {
-            return Err(format!(
-                "invalid --role '{other}' (expected secret-holder|counterparty)"
-            ))
-        }
-    };
     let funding_order = match flag_value(args, "--funding-order")
         .unwrap_or_else(|| "omni-first".to_string())
         .to_ascii_lowercase()
@@ -598,7 +448,6 @@ fn run_btc_msc(args: &[String]) -> Result<SafetyReceipt, String> {
         btc_network,
         omni_network,
         funding_order,
-        checker_role,
         current_btc_height,
         btc_funding_confirmations,
         btc_amount_sats,
@@ -628,13 +477,7 @@ fn run_btc_msc(args: &[String]) -> Result<SafetyReceipt, String> {
     };
     input.swap_id = parse_hex_fixed::<32>(&req_flag(args, "--swap-id")?, "--swap-id")?;
 
-    match read_secret_holder_t(args, checker_role)? {
-        Some(mut secret) => {
-            let receipt = verify_btc_msc_preflight_with_local_secret(&input, &mut secret);
-            Ok(receipt)
-        }
-        None => Ok(verify_btc_msc_preflight(&input)),
-    }
+    Ok(verify_btc_msc_preflight(&input))
 }
 
 fn run_btc_usdt_arb(args: &[String]) -> Result<SafetyReceipt, String> {
@@ -833,6 +676,7 @@ fn run_btc_usdt_arb(args: &[String]) -> Result<SafetyReceipt, String> {
 }
 
 fn run_shielded_vault(args: &[String]) -> Result<SafetyReceipt, String> {
+    reject_raw_secret_flags(args)?;
     let args = normalize_cli_args(
         args,
         &[
