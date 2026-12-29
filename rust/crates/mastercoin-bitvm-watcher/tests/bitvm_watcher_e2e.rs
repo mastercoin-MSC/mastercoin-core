@@ -3,21 +3,23 @@
 //! 1-of-N watcher/challenger and Federation m-of-n `mBTC` backing).
 
 use mastercoin_bitvm_watcher::{
-    evaluate_step_budget, BitVm2AssertChunk, BridgeInstanceId, BudgetAlert, BundleHash,
-    BundleProvenance, BundleStore, CapitalLedger, ClaimFormatAdapter, ClaimId, ClaimLedger,
-    ClaimState, ClaimVerdict, ClementineAssertBundle, ClementineBitVm2Adapter,
-    ClementineClaimPayload, DataEscalationStage, DeadlineScheduler, FeeRelayPolicy,
-    FederationMbtcController, KeyDomainConfig, MbtcBackingMode, MbtcPropertyProfile,
-    MinerRelayPath, NonStandardRelay, OperatorId, PegOutRecord, PipelineStep,
-    WatcherEngine, WatcherError, BUMP_INTERVAL_BLOCKS, CLEMENTINE_CHALLENGE_WINDOW_SECS,
-    CLEMENTINE_DEFAULT_TRANCHE_SATS, DEAD_MAN_SILENCE_SECS, DEFAULT_DISPUTE_BUDGET_SATS,
+    destination_script, evaluate_step_budget, honest_assert_bundle, BridgeInstanceId, BudgetAlert,
+    BundleHash, BundleProvenance, BundleStore, CapitalLedger, ClaimFormatAdapter, ClaimId,
+    ClaimLedger, ClaimPublicInputs, ClaimState, ClaimVerdict, ClementineBitVm2Adapter,
+    ClementineClaimPayload, DataEscalationStage, DeadlineScheduler, FederationMbtcController,
+    FeeRelayPolicy, KeyDomainConfig, MbtcBackingMode, MbtcPropertyProfile, MinerRelayPath,
+    NonStandardRelay, OperatorId, PegOutRecord, PipelineStep, WatcherEngine, WatcherError,
+    BUMP_INTERVAL_BLOCKS, CLEMENTINE_CHALLENGE_WINDOW_SECS, CLEMENTINE_DEFAULT_TRANCHE_SATS,
+    CLEMENTINE_FIXED_CHUNK_COUNT, DEAD_MAN_SILENCE_SECS, DEFAULT_DISPUTE_BUDGET_SATS,
     GRACEFUL_EXIT_MIN_WINDOWS, MAX_BUNDLE_BYTES, RETENTION_VERIFIED_EXTRA_SECS,
     TOTAL_WORST_CASE_BUDGET_SECS,
 };
 use mastercoin_tx::crypto::SecretKey;
-use mastercoin_wire::address::AddressKind;
+use mastercoin_wire::address::{Address, AddressKind};
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::Network;
+
+const DEST: &str = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
 
 struct MockRelay {
     fail_names: Vec<&'static str>,
@@ -71,36 +73,63 @@ fn distinct_keys() -> (SecretKey, SecretKey, SecretKey, KeyDomainConfig) {
     (dispute_sk, attest_sk, issuer_sk, cfg)
 }
 
-fn sample_clean_bundle(instance_id: BridgeInstanceId) -> ClementineAssertBundle {
-    ClementineAssertBundle {
+fn public_inputs(instance_id: BridgeInstanceId, burn_txid: [u8; 32]) -> ClaimPublicInputs {
+    ClaimPublicInputs {
+        network: Network::Regtest,
+        property_id: 100,
         instance_id,
-        chunks: vec![
-            BitVm2AssertChunk {
-                chunk_index: 0,
-                input_state: [0x01; 32],
-                output_state: [0x02; 32],
-                expected_output_state: [0x02; 32],
-            },
-            BitVm2AssertChunk {
-                chunk_index: 1,
-                input_state: [0x02; 32],
-                output_state: [0x03; 32],
-                expected_output_state: [0x03; 32],
-            },
-        ],
+        burn_txid,
+        amount_sats: CLEMENTINE_DEFAULT_TRANCHE_SATS,
+        dest_script: destination_script(DEST, Network::Regtest).unwrap(),
     }
+}
+
+fn sample_clean_bundle(
+    instance_id: BridgeInstanceId,
+    burn_txid: [u8; 32],
+) -> mastercoin_bitvm_watcher::ClementineAssertBundle {
+    honest_assert_bundle(
+        &public_inputs(instance_id, burn_txid),
+        CLEMENTINE_FIXED_CHUNK_COUNT,
+    )
+    .unwrap()
+}
+
+fn sample_claim(
+    instance_id: BridgeInstanceId,
+    operator: OperatorId,
+    burn_txid: [u8; 32],
+    assert_root: [u8; 32],
+) -> ClementineClaimPayload {
+    ClementineClaimPayload {
+        network: Network::Regtest,
+        instance_id,
+        operator,
+        amount_sats: CLEMENTINE_DEFAULT_TRANCHE_SATS,
+        asserted_burn_txid: burn_txid,
+        asserted_btc_destination: DEST.into(),
+        assert_root,
+    }
+}
+
+fn vault_p2wsh(network: Network, script_hash: [u8; 32]) -> String {
+    Address {
+        network,
+        kind: AddressKind::P2wsh(script_hash),
+    }
+    .encode()
 }
 
 #[test]
 fn honest_and_fraudulent_bitvm2_claims_full_lifecycle_with_signed_status_and_anchor() {
     let (_, attest_sk, _, keys) = distinct_keys();
-    let adapter = ClementineBitVm2Adapter::clementine_reference(100);
+    let adapter = ClementineBitVm2Adapter::clementine_reference(Network::Regtest, 100);
     let mut engine = WatcherEngine::new(
         adapter,
         keys,
         default_policy(),
         CapitalLedger::bitvm2_default(50_000_000),
-        true, // v1 requires human broadcast confirmation (§8.1)
+        true,
         10_000,
     )
     .expect("engine init");
@@ -108,29 +137,43 @@ fn honest_and_fraudulent_bitvm2_claims_full_lifecycle_with_signed_status_and_anc
     let instance_id = BridgeInstanceId([0xA1; 32]);
     let operator = OperatorId([0xB2; 32]);
     let burn_txid = [0xC3; 32];
-    let dest = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
-    engine.record_l1_peg_out(PegOutRecord {
-        burn_txid,
-        property_id: 100,
-        amount_sats: CLEMENTINE_DEFAULT_TRANCHE_SATS,
-        btc_destination: dest.into(),
-        l1_height: 880_000,
-        confirmations: 6,
-    });
+    let fraud_burn = [0xC4; 32];
+    engine
+        .record_l1_peg_out(PegOutRecord {
+            burn_txid,
+            property_id: 100,
+            amount_sats: CLEMENTINE_DEFAULT_TRANCHE_SATS,
+            btc_destination: DEST.into(),
+            l1_height: 880_000,
+            confirmations: 6,
+        })
+        .unwrap();
+    engine
+        .record_l1_peg_out(PegOutRecord {
+            burn_txid: fraud_burn,
+            property_id: 100,
+            amount_sats: CLEMENTINE_DEFAULT_TRANCHE_SATS,
+            btc_destination: DEST.into(),
+            l1_height: 880_001,
+            confirmations: 6,
+        })
+        .unwrap();
 
-    // 1. Clean claim passes verification, earns verification fee, and clears scheduler.
-    let clean_bundle = sample_clean_bundle(instance_id);
-    let clean_claim = ClementineClaimPayload {
+    let clean_bundle = sample_clean_bundle(instance_id, burn_txid);
+    let clean_claim = sample_claim(
         instance_id,
         operator,
-        amount_sats: CLEMENTINE_DEFAULT_TRANCHE_SATS,
-        asserted_burn_txid: burn_txid,
-        asserted_btc_destination: dest.into(),
-        assert_root: clean_bundle.compute_assert_root(),
-    };
+        burn_txid,
+        clean_bundle.compute_assert_root(),
+    );
     let clean_id = ClaimId([0x01; 32]);
     engine
-        .observe_claim(clean_id, &clean_claim.encode(), 880_010, 1_700_000_000)
+        .observe_claim(
+            clean_id,
+            &clean_claim.encode().unwrap(),
+            880_010,
+            1_700_000_000,
+        )
         .unwrap();
     engine
         .pin_claim_bundle(
@@ -152,21 +195,17 @@ fn honest_and_fraudulent_bitvm2_claims_full_lifecycle_with_signed_status_and_anc
         ClaimState::VerifiedClean { .. }
     ));
 
-    // 2. Fraudulent claim (forged chunk #1) -> caught, re-checked, gated on human confirm,
-    //    broadcast across 3 parallel relay paths even when 2 fail, resolved with slash recovery.
-    let mut bad_bundle = sample_clean_bundle(instance_id);
+    let mut bad_bundle = sample_clean_bundle(instance_id, fraud_burn);
     bad_bundle.chunks[1].output_state = [0xEE; 32];
-    let bad_claim = ClementineClaimPayload {
+    let bad_claim = sample_claim(
         instance_id,
         operator,
-        amount_sats: CLEMENTINE_DEFAULT_TRANCHE_SATS,
-        asserted_burn_txid: burn_txid,
-        asserted_btc_destination: dest.into(),
-        assert_root: bad_bundle.compute_assert_root(),
-    };
+        fraud_burn,
+        bad_bundle.compute_assert_root(),
+    );
     let bad_id = ClaimId([0x02; 32]);
     engine
-        .observe_claim(bad_id, &bad_claim.encode(), 880_020, 1_700_010_000)
+        .observe_claim(bad_id, &bad_claim.encode().unwrap(), 880_020, 1_700_010_000)
         .unwrap();
     let (bad_bh, _) = engine
         .pin_claim_bundle(
@@ -189,13 +228,14 @@ fn honest_and_fraudulent_bitvm2_claims_full_lifecycle_with_signed_status_and_anc
         }
     ));
 
-    // Disputed bundle MUST now be locked against premature deletion (§3.3).
     assert!(matches!(
-        engine.bundles().clone().delete_if_expired(bad_bh, u64::MAX - 1),
+        engine
+            .bundles()
+            .clone()
+            .delete_if_expired(bad_bh, u64::MAX - 1),
         Err(WatcherError::RetentionLockActive { .. })
     ));
 
-    // v1 human-confirmation gate MUST block unconfirmed broadcast (§8.1).
     let mut relay = MockRelay {
         fail_names: vec!["antpool", "f2pool"],
         submitted_to: Vec::new(),
@@ -205,7 +245,6 @@ fn honest_and_fraudulent_bitvm2_claims_full_lifecycle_with_signed_status_and_anc
         Err(WatcherError::HumanConfirmationRequired(_))
     ));
 
-    // Confirmed broadcast succeeds even when 2/3 paths fail, trying all 3 in parallel!
     let report = engine
         .broadcast_disproof(bad_id, true, 12, &mut relay, 1_700_012_000)
         .expect("3rd independent relay path succeeds");
@@ -213,15 +252,16 @@ fn honest_and_fraudulent_bitvm2_claims_full_lifecycle_with_signed_status_and_anc
     assert_eq!(report.accepted_paths, vec!["spiderpool".to_string()]);
     assert_eq!(report.failed_paths.len(), 2);
 
-    // Resolve dispute: spent 14.9M sats, recovered 100M sats from slashed operator bond.
     engine
         .resolve_dispute(bad_id, true, 14_900_000, 100_000_000, 1_700_030_000)
         .unwrap();
     let cap = engine.capital().snapshot();
-    assert_eq!(cap.float_balance_sats, 100_000_000 - 14_900_000 + 100_000_000);
+    assert_eq!(
+        cap.float_balance_sats,
+        100_000_000 - 14_900_000 + 100_000_000
+    );
     assert_eq!(cap.total_verification_fees_sats, 20_000);
 
-    // Signed public status verifies cryptographically + includes Security Council disclosure (§2.1, §7.4).
     let status = engine
         .sign_epoch_status(&attest_sk, 1_700_031_000)
         .expect("sign status");
@@ -233,14 +273,18 @@ fn honest_and_fraudulent_bitvm2_claims_full_lifecycle_with_signed_status_and_anc
     assert!(!status.is_dead_man_triggered(1_700_031_000 + DEAD_MAN_SILENCE_SECS));
     assert!(status.is_dead_man_triggered(1_700_031_000 + DEAD_MAN_SILENCE_SECS + 1));
 
-    // Tampered status fails BIP-340 verification.
     let mut tampered = status.clone();
     tampered.payload.disputes_won_count = 999;
     assert!(tampered.verify().is_err());
 
-    // Daily L1 MCBW anchor roundtrip matches ledger head.
+    let mut tampered_alert = status.clone();
+    tampered_alert.payload.capital.low_float_alert_active =
+        !tampered_alert.payload.capital.low_float_alert_active;
+    assert!(tampered_alert.verify().is_err());
+
     let anchor = engine.ledger().encode_l1_anchor(880_020);
-    let (h, seq, head) = ClaimLedger::decode_l1_anchor(&anchor).unwrap();
+    let (net, h, seq, head) = ClaimLedger::decode_l1_anchor(&anchor).unwrap();
+    assert_eq!(net, Network::Regtest);
     assert_eq!(h, 880_020);
     assert_eq!(seq, engine.ledger().len() as u64);
     assert_eq!(head, engine.ledger().head_hash());
@@ -249,7 +293,7 @@ fn honest_and_fraudulent_bitvm2_claims_full_lifecycle_with_signed_status_and_anc
 #[test]
 fn withheld_data_never_treated_as_verified_and_emits_public_flag() {
     let (_, attest_sk, _, keys) = distinct_keys();
-    let adapter = ClementineBitVm2Adapter::clementine_reference(100);
+    let adapter = ClementineBitVm2Adapter::clementine_reference(Network::Regtest, 100);
     let mut engine = WatcherEngine::new(
         adapter,
         keys,
@@ -261,27 +305,22 @@ fn withheld_data_never_treated_as_verified_and_emits_public_flag() {
     .unwrap();
 
     let instance_id = BridgeInstanceId([0x55; 32]);
-    let claim = ClementineClaimPayload {
-        instance_id,
-        operator: OperatorId([0x66; 32]),
-        amount_sats: CLEMENTINE_DEFAULT_TRANCHE_SATS,
-        asserted_burn_txid: [0x77; 32],
-        asserted_btc_destination: "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4".into(),
-        assert_root: [0x88; 32],
-    };
+    let claim = sample_claim(instance_id, OperatorId([0x66; 32]), [0x77; 32], [0x88; 32]);
     let cid = ClaimId([0xDD; 32]);
     engine
-        .observe_claim(cid, &claim.encode(), 900_000, 1_700_000_000)
+        .observe_claim(cid, &claim.encode().unwrap(), 900_000, 1_700_000_000)
         .unwrap();
 
-    // Verifying without pinned data returns explicit Unverifiable verdict (NEVER Clean!).
     let (verdict, alert) = engine
         .verify_and_prepare_disproof(cid, 1_700_014_400)
         .unwrap();
     assert!(matches!(verdict, ClaimVerdict::Unverifiable { .. }));
     assert_eq!(alert, BudgetAlert::FullBudgetExceeded);
+    assert!(matches!(
+        engine.claim(cid).unwrap().state,
+        ClaimState::DataUnavailable { .. }
+    ));
 
-    // Escalate to bridge-staleness alert while challenge window is still open (§3.4).
     engine
         .escalate_missing_data(
             cid,
@@ -291,9 +330,7 @@ fn withheld_data_never_treated_as_verified_and_emits_public_flag() {
         )
         .unwrap();
 
-    let status = engine
-        .sign_epoch_status(&attest_sk, 1_700_015_100)
-        .unwrap();
+    let status = engine.sign_epoch_status(&attest_sk, 1_700_015_100).unwrap();
     assert_eq!(status.payload.data_unavailable_flags.len(), 1);
     assert_eq!(
         status.payload.data_unavailable_flags[0].stage,
@@ -324,10 +361,7 @@ fn deadline_scheduler_prioritizes_earliest_window_close_and_enforces_21h_36h_bud
     let mut sched = DeadlineScheduler::new();
     let later = ClaimId([0x01; 32]);
     let earlier = ClaimId([0x02; 32]);
-    // Track later-closing claim first, earlier-closing claim second -> earlier MUST come first!
-    sched
-        .track_claim(later, 1_000_000, 14 * 86_400)
-        .unwrap();
+    sched.track_claim(later, 1_000_000, 14 * 86_400).unwrap();
     sched
         .track_claim(earlier, 1_000_500, CLEMENTINE_CHALLENGE_WINDOW_SECS)
         .unwrap();
@@ -338,13 +372,13 @@ fn deadline_scheduler_prioritizes_earliest_window_close_and_enforces_21h_36h_bud
         .collect();
     assert_eq!(order, vec![earlier, later]);
 
-    // Refuses a challenge window smaller than 21h worst-case pipeline budget.
-    assert!(sched.track_claim(ClaimId([0x03; 32]), 1_000_000, 20 * 3600).is_err());
+    assert!(sched
+        .track_claim(ClaimId([0x03; 32]), 1_000_000, 20 * 3600)
+        .is_err());
 }
 
 #[test]
 fn key_separation_float_alert_all_relay_failure_and_graceful_exit_rules() {
-    // 1. Key separation (§6): watcher attestation key == issuer-of-record key MUST fail closed.
     let (dispute_sk, attest_sk, _, mut bad_keys) = distinct_keys();
     bad_keys.issuer_of_record_pubkey = bad_keys.attestation_pubkey;
     assert!(matches!(
@@ -353,35 +387,37 @@ fn key_separation_float_alert_all_relay_failure_and_graceful_exit_rules() {
     ));
     let _ = dispute_sk;
 
-    // 2. Relay policy requires >=3 distinct independent paths (§4.3).
     let mut bad_policy = default_policy();
     bad_policy.relay_paths.pop();
     assert!(matches!(
         bad_policy.validate(),
-        Err(WatcherError::InsufficientRelayPaths { have: 2, required: 3 })
+        Err(WatcherError::InsufficientRelayPaths {
+            have: 2,
+            required: 3
+        })
     ));
 
-    // 3. Fee bump schedule caps strictly at per_dispute_fee_ceiling_sats.
     let pol = default_policy();
     assert_eq!(pol.fee_for_unconfirmed_blocks(0), (5_000_000, 0));
     assert_eq!(pol.fee_for_unconfirmed_blocks(6), (8_000_000, 1));
-    assert_eq!(pol.fee_for_unconfirmed_blocks(600), (DEFAULT_DISPUTE_BUDGET_SATS, 100));
+    assert_eq!(
+        pol.fee_for_unconfirmed_blocks(600),
+        (DEFAULT_DISPUTE_BUDGET_SATS, 100)
+    );
 
-    // 4. Capital float alert triggers below 0.40 BTC and refuses over-budget dispute.
     let mut cap = CapitalLedger::bitvm2_default(50_000_000);
     for i in 0..4u8 {
         cap.reserve_for_dispute(ClaimId([i; 32])).unwrap();
     }
-    assert!(cap.is_low_float_alert()); // 0.20 BTC left < 0.40 BTC floor
-    cap.reserve_for_dispute(ClaimId([4; 32])).unwrap(); // 0 left
+    assert!(cap.is_low_float_alert());
+    cap.reserve_for_dispute(ClaimId([4; 32])).unwrap();
     assert!(matches!(
         cap.reserve_for_dispute(ClaimId([5; 32])),
         Err(WatcherError::InsufficientFloat { .. })
     ));
 
-    // 5. All relay paths failing emits immediate censorship error.
     let (_, _, _, good_keys) = distinct_keys();
-    let adapter = ClementineBitVm2Adapter::clementine_reference(100);
+    let adapter = ClementineBitVm2Adapter::clementine_reference(Network::Regtest, 100);
     let mut engine = WatcherEngine::new(
         adapter,
         good_keys,
@@ -392,19 +428,28 @@ fn key_separation_float_alert_all_relay_failure_and_graceful_exit_rules() {
     )
     .unwrap();
     let instance_id = BridgeInstanceId([0x21; 32]);
-    let mut bad_bundle = sample_clean_bundle(instance_id);
+    let burn = [0x23; 32];
+    engine
+        .record_l1_peg_out(PegOutRecord {
+            burn_txid: burn,
+            property_id: 100,
+            amount_sats: CLEMENTINE_DEFAULT_TRANCHE_SATS,
+            btc_destination: DEST.into(),
+            l1_height: 900_000,
+            confirmations: 6,
+        })
+        .unwrap();
+    let mut bad_bundle = sample_clean_bundle(instance_id, burn);
     bad_bundle.chunks[0].output_state = [0xFA; 32];
-    let bad_claim = ClementineClaimPayload {
+    let bad_claim = sample_claim(
         instance_id,
-        operator: OperatorId([0x22; 32]),
-        amount_sats: CLEMENTINE_DEFAULT_TRANCHE_SATS,
-        asserted_burn_txid: [0x23; 32],
-        asserted_btc_destination: "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4".into(),
-        assert_root: bad_bundle.compute_assert_root(),
-    };
+        OperatorId([0x22; 32]),
+        burn,
+        bad_bundle.compute_assert_root(),
+    );
     let cid = ClaimId([0x24; 32]);
     engine
-        .observe_claim(cid, &bad_claim.encode(), 900_000, 1_700_000_000)
+        .observe_claim(cid, &bad_claim.encode().unwrap(), 900_000, 1_700_000_000)
         .unwrap();
     engine
         .pin_claim_bundle(
@@ -429,14 +474,13 @@ fn key_separation_float_alert_all_relay_failure_and_graceful_exit_rules() {
         Err(WatcherError::AllRelayPathsFailed(_))
     ));
 
-    // 6. Graceful exit (§7.6): must refuse completion while tail claim is open OR before 2 windows!
     engine.announce_graceful_exit(1_700_000_400).unwrap();
+    // Claim window still open: bond stays locked even after the notice clock.
     assert!(matches!(
-        engine.complete_graceful_exit(1_700_000_400 + GRACEFUL_EXIT_MIN_WINDOWS * CLEMENTINE_CHALLENGE_WINDOW_SECS + 10),
+        engine.complete_graceful_exit(1_700_000_400 + 3600),
         Err(WatcherError::GracefulExitViolation(_))
     ));
 
-    // Resolve the open tail claim, then verify notice-period enforcement & final release.
     let mut ok_relay = MockRelay {
         fail_names: vec![],
         submitted_to: Vec::new(),
@@ -447,12 +491,10 @@ fn key_separation_float_alert_all_relay_failure_and_graceful_exit_rules() {
     engine
         .resolve_dispute(cid, true, 10_000_000, 10_000_000, 1_700_005_000)
         .unwrap();
-    // Still before 2 full windows without successor -> refused!
     assert!(matches!(
         engine.complete_graceful_exit(1_700_005_100),
         Err(WatcherError::GracefulExitViolation(_))
     ));
-    // After 2 full windows (or successor heartbeat) -> completes cleanly & releases full bond!
     let released = engine
         .complete_graceful_exit(
             1_700_000_400 + GRACEFUL_EXIT_MIN_WINDOWS * CLEMENTINE_CHALLENGE_WINDOW_SECS,
@@ -472,14 +514,19 @@ fn key_separation_float_alert_all_relay_failure_and_graceful_exit_rules() {
 #[test]
 fn bundle_store_bounds_retention_and_peer_sharing() {
     let mut store = BundleStore::new();
-    // Rejects oversized bundle (> 16 MiB OOM DoS cap).
     let oversized = vec![0u8; MAX_BUNDLE_BYTES + 1];
     assert!(matches!(
-        store.pin_bundle(oversized, None, BundleProvenance::ClaimantOnly, 100, 1000, false),
+        store.pin_bundle(
+            oversized,
+            None,
+            BundleProvenance::ClaimantOnly,
+            100,
+            1000,
+            false
+        ),
         Err(WatcherError::BundleTooLarge { .. })
     ));
 
-    // Rejects hash mismatch at pin time.
     let data = b"assert-bundle-payload".to_vec();
     assert!(matches!(
         store.pin_bundle(
@@ -494,12 +541,18 @@ fn bundle_store_bounds_retention_and_peer_sharing() {
     ));
 
     let bh = store
-        .pin_bundle(data.clone(), None, BundleProvenance::IndependentSource, 100, 1000, true)
+        .pin_bundle(
+            data.clone(),
+            None,
+            BundleProvenance::IndependentSource,
+            100,
+            1000,
+            true,
+        )
         .unwrap();
     assert!(store.has_dual_store_redundancy(bh));
     assert_eq!(store.serve_to_peer_watcher(bh).unwrap(), data);
 
-    // Retention floor: refuses deletion before window_close + 1 year; succeeds after.
     assert!(matches!(
         store.delete_if_expired(bh, 1000 + RETENTION_VERIFIED_EXTRA_SECS - 1),
         Err(WatcherError::RetentionLockActive { .. })
@@ -512,52 +565,79 @@ fn bundle_store_bounds_retention_and_peer_sharing() {
 
 #[test]
 fn false_positive_disproof_recheck_refuses_clean_chunk() {
-    let adapter = ClementineBitVm2Adapter::clementine_reference(100);
+    let adapter = ClementineBitVm2Adapter::clementine_reference(Network::Regtest, 100);
     let instance_id = BridgeInstanceId([0x41; 32]);
-    let bundle = sample_clean_bundle(instance_id);
+    let burn = [0x44; 32];
+    let bundle = sample_clean_bundle(instance_id, burn);
     let bundle_bytes = bundle.encode().unwrap();
     let claim = adapter
         .parse_claim(
             ClaimId([0x42; 32]),
-            &ClementineClaimPayload {
+            &sample_claim(
                 instance_id,
-                operator: OperatorId([0x43; 32]),
-                amount_sats: CLEMENTINE_DEFAULT_TRANCHE_SATS,
-                asserted_burn_txid: [0x44; 32],
-                asserted_btc_destination: "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4".into(),
-                assert_root: bundle.compute_assert_root(),
-            }
-            .encode(),
+                OperatorId([0x43; 32]),
+                burn,
+                bundle.compute_assert_root(),
+            )
+            .encode()
+            .unwrap(),
             900_000,
             1_700_000_000,
         )
         .unwrap();
+    let pegs = [PegOutRecord {
+        burn_txid: burn,
+        property_id: 100,
+        amount_sats: CLEMENTINE_DEFAULT_TRANCHE_SATS,
+        btc_destination: DEST.into(),
+        l1_height: 900_000,
+        confirmations: 6,
+    }];
 
-    // Trying to construct a disproof against clean chunk #1 MUST fail independent re-check (§7.2).
-    let bogus_disproof = adapter.construct_disproof(&claim, &bundle_bytes, 1).unwrap();
+    let bogus_disproof = adapter
+        .construct_disproof(&claim, &bundle_bytes, 1)
+        .unwrap();
     assert!(matches!(
-        adapter.recheck_disproof(&claim, &bundle_bytes, &bogus_disproof),
+        adapter.recheck_disproof(
+            &claim,
+            &bundle_bytes,
+            &bogus_disproof,
+            &pegs,
+            &Default::default()
+        ),
+        Err(WatcherError::DisproofRecheckFailed(_))
+    ));
+    let bogus_chunk0 = adapter
+        .construct_disproof(&claim, &bundle_bytes, 0)
+        .unwrap();
+    assert!(matches!(
+        adapter.recheck_disproof(
+            &claim,
+            &bundle_bytes,
+            &bogus_chunk0,
+            &pegs,
+            &Default::default()
+        ),
         Err(WatcherError::DisproofRecheckFailed(_))
     ));
 }
 
 #[test]
 fn mbtc_federation_and_bitvm2_eligibility_solvency_and_all_btc_exit_address_types() {
-    // 1. Federation mBTC controller: peg-in -> Grant -> burn -> exits to P2PKH, P2SH, P2WPKH, P2TR!
-    let vault_addr = "bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3";
+    let script_hash = [0x88; 32];
+    let vault_addr = vault_p2wsh(Network::Mainnet, script_hash);
     let mut fed = FederationMbtcController::new(
         Network::Mainnet,
         200,
         "Mastercoin-Fed-mBTC",
         2,
         3,
-        [0x88; 32],
+        script_hash,
         vault_addr,
         6,
     )
     .unwrap();
 
-    // Rejects SegWit recipient for Omni Class C Grant (Omni v0.12.0.1 requires P2PKH/P2SH).
     assert!(fed
         .register_pegin_deposit(
             [0x01; 32],
@@ -568,7 +648,6 @@ fn mbtc_federation_and_bitvm2_eligibility_solvency_and_all_btc_exit_address_type
         )
         .is_err());
 
-    // Rejects under-confirmed deposit (< 6 confs).
     assert!(fed
         .register_pegin_deposit(
             [0x01; 32],
@@ -579,7 +658,6 @@ fn mbtc_federation_and_bitvm2_eligibility_solvency_and_all_btc_exit_address_type
         )
         .is_err());
 
-    // Accepts confirmed deposit and rejects duplicate replay.
     let grant = fed
         .register_pegin_deposit(
             [0x01; 32],
@@ -601,18 +679,13 @@ fn mbtc_federation_and_bitvm2_eligibility_solvency_and_all_btc_exit_address_type
         Err(WatcherError::DuplicateReplay(_))
     ));
 
-    // Peg-out burns succeed to ALL 4 standard Bitcoin address types (P2PKH, P2SH, P2WPKH, P2TR).
     let exits: [([u8; 32], &str, fn(&AddressKind) -> bool); 4] = [
-        (
-            [0xA1; 32],
-            "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa",
-            |k| matches!(k, AddressKind::P2pkh(_)),
-        ),
-        (
-            [0xA2; 32],
-            "3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy",
-            |k| matches!(k, AddressKind::P2sh(_)),
-        ),
+        ([0xA1; 32], "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", |k| {
+            matches!(k, AddressKind::P2pkh(_))
+        }),
+        ([0xA2; 32], "3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy", |k| {
+            matches!(k, AddressKind::P2sh(_))
+        }),
         (
             [0xA3; 32],
             "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
@@ -625,10 +698,11 @@ fn mbtc_federation_and_bitvm2_eligibility_solvency_and_all_btc_exit_address_type
         ),
     ];
     for (burn_id, addr, check_kind) in exits {
-        let order = fed.register_pegout_burn(burn_id, 20_000_000, addr, 6).unwrap();
+        let order = fed
+            .register_pegout_burn(burn_id, 20_000_000, addr, 6)
+            .unwrap();
         assert!(check_kind(&order.exit_address_kind));
     }
-    // Refuses over-debiting vault below remaining supply + pending peg-outs!
     assert!(matches!(
         fed.mark_pegout_broadcast([0xA1; 32], [0xF1; 32], 20_000_001),
         Err(WatcherError::SolvencyViolation { .. })
@@ -636,34 +710,33 @@ fn mbtc_federation_and_bitvm2_eligibility_solvency_and_all_btc_exit_address_type
     fed.mark_pegout_broadcast([0xA1; 32], [0xF1; 32], 20_000_000)
         .unwrap();
 
-    // Proof-of-Reserve snapshot reflects exact 100% (10,000 bps) backing across supply + pending peg-outs.
     let por = fed.export_por_snapshot(910_000);
     assert_eq!(por.vault_btc_sats, 80_000_000);
     assert_eq!(por.circulating_supply_sats, 20_000_000);
     assert_eq!(por.pending_pegouts_sats, 60_000_000);
     assert_eq!(por.reserve_ratio_bps, 10_000);
 
-    // 2. Profile eligibility checks for mscp1... (both Federation & BitVM2):
     let mut profile = fed.to_property_profile([0x11; 32], [0x22; 32], 2, 12);
     assert!(profile.verify().safe_for_mscp1);
+    assert_eq!(profile.pending_pegouts_sats, 60_000_000);
 
-    // Freezing enabled MUST fail closed (would allow blocking mscp1... Unshield!).
     profile.freezing_enabled = true;
     let r_freeze = profile.verify();
     assert!(!r_freeze.safe_for_mscp1);
-    assert!(r_freeze.failure_reasons.iter().any(|s| s.contains("freezing_enabled")));
+    assert!(r_freeze
+        .failure_reasons
+        .iter()
+        .any(|s| s.contains("freezing_enabled")));
     profile.freezing_enabled = false;
 
-    // 1-sat undercollateralization MUST fail closed.
+    let saved_supply = profile.total_mbtc_supply_sats;
     profile.total_mbtc_supply_sats = profile.verified_vault_btc_sats + 1;
     assert!(!profile.verify().safe_for_mscp1);
-    profile.total_mbtc_supply_sats = profile.verified_vault_btc_sats;
+    profile.total_mbtc_supply_sats = saved_supply;
 
-    // Stale Proof-of-Reserve MUST fail closed.
     profile.blocks_since_last_attestation = 13;
     assert!(!profile.verify().safe_for_mscp1);
 
-    // BitVM2 profile passes with >=2 signers & >=1 active watcher, refuses 0 active watchers!
     let mut bitvm_profile = MbtcPropertyProfile {
         network: Network::Mainnet,
         property_id: 201,
@@ -674,6 +747,7 @@ fn mbtc_federation_and_bitvm2_eligibility_solvency_and_all_btc_exit_address_type
         watcher_attestation_pubkey: [0x22; 32],
         verified_vault_btc_sats: 2_000_000_000,
         total_mbtc_supply_sats: 2_000_000_000,
+        pending_pegouts_sats: 0,
         blocks_since_last_attestation: 1,
         backing: MbtcBackingMode::BitVm2 {
             bridge_name: "Clementine-BitVM2".into(),
@@ -688,7 +762,10 @@ fn mbtc_federation_and_bitvm2_eligibility_solvency_and_all_btc_exit_address_type
     };
     let ok_rec = bitvm_profile.verify();
     assert!(ok_rec.safe_for_mscp1);
-    assert!(ok_rec.trust_disclosure.summary_line().contains("trust-minimized 1-of-N"));
+    assert!(ok_rec
+        .trust_disclosure
+        .summary_line()
+        .contains("trust-minimized 1-of-N"));
 
     if let MbtcBackingMode::BitVm2 {
         ref mut active_watcher_count,

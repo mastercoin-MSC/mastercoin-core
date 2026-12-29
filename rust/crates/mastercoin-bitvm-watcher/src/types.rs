@@ -31,23 +31,47 @@ pub enum WatcherError {
     KeySeparationViolation(&'static str),
     DuplicateClaim(ClaimId),
     UnknownClaim(ClaimId),
-    BundleTooLarge { size: usize, max: usize },
-    BundleHashMismatch { expected: [u8; 32], actual: [u8; 32] },
+    BundleTooLarge {
+        size: usize,
+        max: usize,
+    },
+    BundleHashMismatch {
+        expected: [u8; 32],
+        actual: [u8; 32],
+    },
     BundleNotFound(BundleHash),
-    RetentionLockActive { hash: BundleHash, retain_until_ts: u64 },
-    BudgetExceeded { step: &'static str, elapsed_secs: u64, budget_secs: u64 },
-    InsufficientRelayPaths { have: usize, required: usize },
+    RetentionLockActive {
+        hash: BundleHash,
+        retain_until_ts: u64,
+    },
+    BudgetExceeded {
+        step: &'static str,
+        elapsed_secs: u64,
+        budget_secs: u64,
+    },
+    InsufficientRelayPaths {
+        have: usize,
+        required: usize,
+    },
     AllRelayPathsFailed(String),
-    InsufficientFloat { available_sats: u64, needed_sats: u64 },
+    InsufficientFloat {
+        available_sats: u64,
+        needed_sats: u64,
+    },
     ArithmeticOverflow(&'static str),
     DisproofRecheckFailed(String),
     HumanConfirmationRequired(ClaimId),
     SignatureError(String),
-    ChainTampered { seq: u64 },
+    ChainTampered {
+        seq: u64,
+    },
     GracefulExitViolation(String),
     MbtcEligibilityFailed(Vec<String>),
     DuplicateReplay(String),
-    SolvencyViolation { vault_sats: u64, supply_sats: u64 },
+    SolvencyViolation {
+        vault_sats: u64,
+        supply_sats: u64,
+    },
 }
 
 impl fmt::Display for WatcherError {
@@ -114,10 +138,17 @@ pub enum ClaimState {
 /// Final verification verdict for a claim (§1.1, §3.4).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClaimVerdict {
-    Clean { basis_hash: [u8; 32] },
-    Fraudulent { reason: String, first_false_chunk: u32 },
+    Clean {
+        basis_hash: [u8; 32],
+    },
+    Fraudulent {
+        reason: String,
+        first_false_chunk: u32,
+    },
     /// Unverifiable is an explicit public verdict — never silently treated as Clean.
-    Unverifiable { reason: String },
+    Unverifiable {
+        reason: String,
+    },
 }
 
 /// Independent peg-out burn record observed on Mastercoin/Bitcoin L1 (§1.1 step 3).

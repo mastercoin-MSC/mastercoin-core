@@ -2,6 +2,7 @@
 //! BIP-340 signed public status output, and graceful exit manager
 //! (BITVM-WATCHER-DESIGN.md §§3.3, 7.1–7.6).
 
+use crate::addr::network_byte;
 use crate::capital::CapitalAccountingSnapshot;
 use crate::types::{
     BundleHash, BundleProvenance, ClaimId, DataEscalationStage, OperatorId, TrustDisclosure,
@@ -10,14 +11,15 @@ use crate::types::{
 use mastercoin_tx::crypto::{tagged_hash, verify_bip340_schnorr, SecretKey};
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::hex::encode as hex_encode;
+use mastercoin_wire::Network;
 use std::collections::BTreeSet;
 
 /// Magic header for daily Bitcoin L1 watcher ledger anchor OP_RETURN payloads (§7.5).
-/// Layout (49 bytes total, <= 80 byte standard OP_RETURN):
-/// `"MCBW" (4) || version (1) || btc_height (4 BE) || ledger_seq (8 BE) || head_hash (32)`
+/// Layout (50 bytes total, <= 80 byte standard OP_RETURN):
+/// `"MCBW" (4) || version (1) || network (1) || btc_height (4 BE) || ledger_seq (8 BE) || head_hash (32)`
 pub const MCBW_ANCHOR_MAGIC: &[u8; 4] = b"MCBW";
-pub const MCBW_ANCHOR_VERSION: u8 = 1;
-pub const MCBW_ANCHOR_LEN: usize = 49;
+pub const MCBW_ANCHOR_VERSION: u8 = 2;
+pub const MCBW_ANCHOR_LEN: usize = 50;
 
 /// BIP-340 domain separation tag for signed public watcher status reports (§7.4).
 pub const STATUS_SIG_TAG: &str = "MastercoinBitvmWatcherStatus/v1";
@@ -121,8 +123,11 @@ impl LedgerEvent {
                 out.extend_from_slice(&operator.0);
                 out.push(*stage as u8);
                 let b = missing_detail.as_bytes();
-                out.extend_from_slice(&(b.len() as u32).to_be_bytes());
-                out.extend_from_slice(b);
+                let len = u32::try_from(b.len()).unwrap_or(u32::MAX);
+                out.extend_from_slice(&len.to_be_bytes());
+                if b.len() <= u32::MAX as usize {
+                    out.extend_from_slice(b);
+                }
             }
             LedgerEvent::ClaimVerifiedClean {
                 claim_id,
@@ -200,15 +205,38 @@ pub struct LedgerEntry {
 }
 
 /// Append-only SHA-256 hash-chained claim ledger (§3.3, §7.3, §7.5).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ClaimLedger {
+    network: Network,
     entries: Vec<LedgerEntry>,
     head_hash: [u8; 32],
+}
+
+impl Default for ClaimLedger {
+    fn default() -> Self {
+        Self {
+            network: Network::Mainnet,
+            entries: Vec::new(),
+            head_hash: [0u8; 32],
+        }
+    }
 }
 
 impl ClaimLedger {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_network(network: Network) -> Self {
+        Self {
+            network,
+            entries: Vec::new(),
+            head_hash: [0u8; 32],
+        }
+    }
+
+    pub fn network(&self) -> Network {
+        self.network
     }
 
     pub fn head_hash(&self) -> [u8; 32] {
@@ -227,14 +255,16 @@ impl ClaimLedger {
         &self.entries
     }
 
-    fn compute_entry_hash(
+    fn compute_entry_hash_with_network(
+        network: Network,
         seq: u64,
         timestamp: u64,
         prev_hash: &[u8; 32],
         event: &LedgerEvent,
     ) -> [u8; 32] {
-        let mut buf = Vec::with_capacity(192);
-        buf.extend_from_slice(b"MCBW-LEDGER-V1");
+        let mut buf = Vec::with_capacity(196);
+        buf.extend_from_slice(b"MCBW-LEDGER-V2");
+        buf.push(network_byte(network));
         buf.extend_from_slice(&seq.to_be_bytes());
         buf.extend_from_slice(&timestamp.to_be_bytes());
         buf.extend_from_slice(prev_hash);
@@ -245,7 +275,8 @@ impl ClaimLedger {
     pub fn append(&mut self, timestamp: u64, event: LedgerEvent) -> [u8; 32] {
         let seq = self.entries.len() as u64;
         let prev_hash = self.head_hash;
-        let entry_hash = Self::compute_entry_hash(seq, timestamp, &prev_hash, &event);
+        let entry_hash =
+            Self::compute_entry_hash_with_network(self.network, seq, timestamp, &prev_hash, &event);
         self.entries.push(LedgerEntry {
             seq,
             timestamp,
@@ -265,8 +296,13 @@ impl ClaimLedger {
             if entry.seq != seq || entry.prev_hash != expected_prev {
                 return Err(WatcherError::ChainTampered { seq });
             }
-            let recomputed =
-                Self::compute_entry_hash(seq, entry.timestamp, &expected_prev, &entry.event);
+            let recomputed = Self::compute_entry_hash_with_network(
+                self.network,
+                seq,
+                entry.timestamp,
+                &expected_prev,
+                &entry.event,
+            );
             if recomputed != entry.entry_hash {
                 return Err(WatcherError::ChainTampered { seq });
             }
@@ -285,14 +321,15 @@ impl ClaimLedger {
         let mut out = [0u8; MCBW_ANCHOR_LEN];
         out[0..4].copy_from_slice(MCBW_ANCHOR_MAGIC);
         out[4] = MCBW_ANCHOR_VERSION;
-        out[5..9].copy_from_slice(&btc_height.to_be_bytes());
-        out[9..17].copy_from_slice(&(self.entries.len() as u64).to_be_bytes());
-        out[17..49].copy_from_slice(&self.head_hash);
+        out[5] = network_byte(self.network);
+        out[6..10].copy_from_slice(&btc_height.to_be_bytes());
+        out[10..18].copy_from_slice(&(self.entries.len() as u64).to_be_bytes());
+        out[18..50].copy_from_slice(&self.head_hash);
         out
     }
 
-    /// Decode and validate a 49-byte `MCBW` L1 anchor payload.
-    pub fn decode_l1_anchor(raw: &[u8]) -> Result<(u32, u64, [u8; 32]), WatcherError> {
+    /// Decode and validate a 50-byte `MCBW` L1 anchor payload.
+    pub fn decode_l1_anchor(raw: &[u8]) -> Result<(Network, u32, u64, [u8; 32]), WatcherError> {
         if raw.len() != MCBW_ANCHOR_LEN {
             return Err(WatcherError::InvalidInput(format!(
                 "MCBW anchor must be {MCBW_ANCHOR_LEN} bytes, got {}",
@@ -308,11 +345,12 @@ impl ClaimLedger {
                 raw[4]
             )));
         }
-        let btc_height = u32::from_be_bytes(raw[5..9].try_into().unwrap());
-        let seq = u64::from_be_bytes(raw[9..17].try_into().unwrap());
+        let network = crate::addr::network_from_byte(raw[5])?;
+        let btc_height = u32::from_be_bytes(raw[6..10].try_into().unwrap());
+        let seq = u64::from_be_bytes(raw[10..18].try_into().unwrap());
         let mut head = [0u8; 32];
-        head.copy_from_slice(&raw[17..49]);
-        Ok((btc_height, seq, head))
+        head.copy_from_slice(&raw[18..50]);
+        Ok((network, btc_height, seq, head))
     }
 
     #[cfg(test)]
@@ -395,6 +433,14 @@ impl GracefulExitManager {
         }
     }
 
+    pub fn add_tail_claim(&mut self, claim_id: ClaimId) {
+        if let Some(n) = &mut self.notice {
+            if !n.completed {
+                n.tail_claims.insert(claim_id);
+            }
+        }
+    }
+
     pub fn record_successor_heartbeat(&mut self) {
         if let Some(n) = &mut self.notice {
             n.successor_heartbeat_seen = true;
@@ -432,6 +478,7 @@ impl GracefulExitManager {
 /// Public, BIP-340-signed epoch status output (§7.1, §7.4).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublicStatusPayload {
+    pub network: Network,
     pub epoch: u64,
     pub timestamp: u64,
     pub btc_height: u64,
@@ -451,7 +498,9 @@ pub struct PublicStatusPayload {
 
 impl PublicStatusPayload {
     pub fn digest(&self) -> [u8; 32] {
-        let mut buf = Vec::with_capacity(512);
+        let mut buf = Vec::with_capacity(768);
+        buf.extend_from_slice(b"MCBW-STATUS-V2");
+        buf.push(network_byte(self.network));
         buf.extend_from_slice(&self.epoch.to_be_bytes());
         buf.extend_from_slice(&self.timestamp.to_be_bytes());
         buf.extend_from_slice(&self.btc_height.to_be_bytes());
@@ -468,12 +517,34 @@ impl PublicStatusPayload {
             buf.extend_from_slice(&f.operator.0);
             buf.push(f.stage as u8);
             buf.extend_from_slice(&f.window_close_ts.to_be_bytes());
-            buf.extend_from_slice(f.missing_detail.as_bytes());
+            push_len_prefixed(&mut buf, f.missing_detail.as_bytes());
         }
         buf.extend_from_slice(&self.capital.float_balance_sats.to_be_bytes());
         buf.extend_from_slice(&self.capital.reserved_dispute_sats.to_be_bytes());
+        buf.extend_from_slice(&self.capital.available_float_sats.to_be_bytes());
         buf.extend_from_slice(&self.capital.watcher_bond_sats.to_be_bytes());
-        buf.extend_from_slice(self.trust_disclosure.summary_line().as_bytes());
+        buf.extend_from_slice(&self.capital.per_dispute_budget_sats.to_be_bytes());
+        buf.extend_from_slice(&self.capital.low_float_alert_sats.to_be_bytes());
+        buf.push(u8::from(self.capital.low_float_alert_active));
+        buf.extend_from_slice(&self.capital.total_dispute_spend_sats.to_be_bytes());
+        buf.extend_from_slice(&self.capital.total_slash_recovered_sats.to_be_bytes());
+        buf.extend_from_slice(&self.capital.total_replenished_sats.to_be_bytes());
+        buf.extend_from_slice(&self.capital.total_verification_fees_sats.to_be_bytes());
+        push_len_prefixed(&mut buf, self.trust_disclosure.summary_line().as_bytes());
+        match &self.exit_notice {
+            None => buf.push(0),
+            Some(n) => {
+                buf.push(1);
+                buf.extend_from_slice(&n.announced_ts.to_be_bytes());
+                buf.extend_from_slice(&n.earliest_exit_ts.to_be_bytes());
+                buf.push(u8::from(n.successor_heartbeat_seen));
+                buf.push(u8::from(n.completed));
+                buf.extend_from_slice(&(n.tail_claims.len() as u64).to_be_bytes());
+                for id in &n.tail_claims {
+                    buf.extend_from_slice(&id.0);
+                }
+            }
+        }
         buf.push(u8::from(self.is_final_status));
         tagged_hash(STATUS_SIG_TAG, &buf)
     }
@@ -547,7 +618,10 @@ pub struct SignedStatusReport {
 }
 
 impl SignedStatusReport {
-    pub fn sign(payload: PublicStatusPayload, attestation_sk: &SecretKey) -> Result<Self, WatcherError> {
+    pub fn sign(
+        payload: PublicStatusPayload,
+        attestation_sk: &SecretKey,
+    ) -> Result<Self, WatcherError> {
         let digest = payload.digest();
         let signature = attestation_sk
             .sign_bip340(&digest)
@@ -577,7 +651,12 @@ impl SignedStatusReport {
     }
 }
 
-fn escape_json(s: &str) -> String {
+fn push_len_prefixed(buf: &mut Vec<u8>, bytes: &[u8]) {
+    buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    buf.extend_from_slice(bytes);
+}
+
+pub fn escape_json(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {

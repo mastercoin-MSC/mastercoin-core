@@ -14,8 +14,11 @@
 //! 2. **BitVM2 / BitVM3 (long-term 1-of-N trust-minimized):** Fixed-tranche pre-signed
 //!    vault graph monitored by `WatcherEngine` with live watcher health + council disclosure.
 
+use crate::addr::{
+    network_byte, reject_forbidden_destination, vault_address_commits_to_script_hash,
+};
 use crate::types::{BridgeInstanceId, TrustDisclosure, WatcherError};
-use mastercoin_wire::address::{Address, AddressKind, Network};
+use mastercoin_wire::address::{AddressKind, Network};
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::hex::encode as hex_encode;
 use std::collections::{BTreeMap, BTreeSet};
@@ -101,6 +104,8 @@ pub struct MbtcPropertyProfile {
     pub verified_vault_btc_sats: u64,
     /// Circulating total supply of `mBTC` on Mastercoin L1.
     pub total_mbtc_supply_sats: u64,
+    /// Confirmed burns whose BTC payout has not yet left the vault.
+    pub pending_pegouts_sats: u64,
     /// Blocks elapsed since last verified Proof-of-Reserve (`MCPR1`) or Watcher heartbeat.
     pub blocks_since_last_attestation: u64,
     pub backing: MbtcBackingMode,
@@ -117,6 +122,78 @@ pub struct MbtcVerificationReceipt {
 }
 
 impl MbtcPropertyProfile {
+    /// Canonical digest of every field `verify-mbtc` must authenticate (H-8).
+    pub fn canonical_digest(&self) -> [u8; 32] {
+        let mut buf = Vec::with_capacity(256);
+        buf.extend_from_slice(b"MBTC-PROFILE-V2");
+        buf.push(network_byte(self.network));
+        buf.extend_from_slice(&self.property_id.to_be_bytes());
+        buf.push(u8::from(self.divisible));
+        buf.push(u8::from(self.freezing_enabled));
+        buf.extend_from_slice(&self.issuer_of_record_pubkey);
+        match self.peg_issuer_pubkey {
+            None => buf.push(0),
+            Some(pk) => {
+                buf.push(1);
+                buf.extend_from_slice(&pk);
+            }
+        }
+        buf.extend_from_slice(&self.watcher_attestation_pubkey);
+        buf.extend_from_slice(&self.verified_vault_btc_sats.to_be_bytes());
+        buf.extend_from_slice(&self.total_mbtc_supply_sats.to_be_bytes());
+        buf.extend_from_slice(&self.pending_pegouts_sats.to_be_bytes());
+        buf.extend_from_slice(&self.blocks_since_last_attestation.to_be_bytes());
+        match &self.backing {
+            MbtcBackingMode::FederationMultisig {
+                bridge_name,
+                threshold_m,
+                total_n,
+                bip67_vault_script_hash,
+                vault_address,
+                por_max_stale_blocks,
+            } => {
+                buf.push(1);
+                buf.extend_from_slice(&(bridge_name.len() as u32).to_be_bytes());
+                buf.extend_from_slice(bridge_name.as_bytes());
+                buf.extend_from_slice(&threshold_m.to_be_bytes());
+                buf.extend_from_slice(&total_n.to_be_bytes());
+                buf.extend_from_slice(bip67_vault_script_hash);
+                buf.extend_from_slice(&(vault_address.len() as u32).to_be_bytes());
+                buf.extend_from_slice(vault_address.as_bytes());
+                buf.extend_from_slice(&por_max_stale_blocks.to_be_bytes());
+            }
+            MbtcBackingMode::BitVm2 {
+                bridge_name,
+                instance_id,
+                setup_signer_count,
+                tranche_sats,
+                challenge_window_secs,
+                active_watcher_count,
+                security_council_note,
+                watcher_max_stale_blocks,
+            } => {
+                buf.push(2);
+                buf.extend_from_slice(&(bridge_name.len() as u32).to_be_bytes());
+                buf.extend_from_slice(bridge_name.as_bytes());
+                buf.extend_from_slice(&instance_id.0);
+                buf.extend_from_slice(&setup_signer_count.to_be_bytes());
+                buf.extend_from_slice(&tranche_sats.to_be_bytes());
+                buf.extend_from_slice(&challenge_window_secs.to_be_bytes());
+                buf.extend_from_slice(&active_watcher_count.to_be_bytes());
+                match security_council_note {
+                    None => buf.push(0),
+                    Some(n) => {
+                        buf.push(1);
+                        buf.extend_from_slice(&(n.len() as u32).to_be_bytes());
+                        buf.extend_from_slice(n.as_bytes());
+                    }
+                }
+                buf.extend_from_slice(&watcher_max_stale_blocks.to_be_bytes());
+            }
+        }
+        sha256(&buf)
+    }
+
     /// Enforce ALL BITVM-BRIDGE.md §3–§4 and `mscp1...` exit-safety invariants (fail-closed).
     pub fn verify(&self) -> MbtcVerificationReceipt {
         let mut reasons = Vec::new();
@@ -147,16 +224,37 @@ impl MbtcPropertyProfile {
             );
         }
         if let Some(peg_pk) = self.peg_issuer_pubkey {
+            if peg_pk == zero {
+                reasons.push("peg_issuer_pubkey must be non-zero when present".into());
+            }
             if peg_pk == self.issuer_of_record_pubkey {
                 reasons.push(
                     "issuer_of_record_pubkey must be independent of peg issuer (§4 rule 3)".into(),
                 );
             }
+            if peg_pk == self.watcher_attestation_pubkey {
+                reasons.push(
+                    "peg_issuer_pubkey must be independent of watcher_attestation_pubkey".into(),
+                );
+            }
         }
-        if self.verified_vault_btc_sats < self.total_mbtc_supply_sats {
+        let liabilities = match self
+            .total_mbtc_supply_sats
+            .checked_add(self.pending_pegouts_sats)
+        {
+            Some(v) => v,
+            None => {
+                reasons.push("mBTC supply + pending peg-out liabilities overflow".into());
+                u64::MAX
+            }
+        };
+        if self.verified_vault_btc_sats < liabilities {
             reasons.push(format!(
-                "UNDERCOLLATERALIZED: vault holds {} sats < circulating mBTC supply {} sats",
-                self.verified_vault_btc_sats, self.total_mbtc_supply_sats
+                "UNDERCOLLATERALIZED: vault holds {} sats < circulating {} + pending peg-outs {} = {} sats",
+                self.verified_vault_btc_sats,
+                self.total_mbtc_supply_sats,
+                self.pending_pegouts_sats,
+                liabilities
             ));
         }
 
@@ -180,25 +278,12 @@ impl MbtcPropertyProfile {
                 if *bip67_vault_script_hash == zero {
                     reasons.push("bip67_vault_script_hash must be non-zero".into());
                 }
-                match Address::parse(vault_address) {
-                    Ok(addr) => {
-                        if addr.network != self.network {
-                            reasons.push(format!(
-                                "vault_address network {:?} does not match profile network {:?}",
-                                addr.network, self.network
-                            ));
-                        }
-                        if !matches!(
-                            addr.kind,
-                            AddressKind::P2wsh(_) | AddressKind::P2tr(_) | AddressKind::P2sh(_)
-                        ) {
-                            reasons.push(format!(
-                                "federation vault_address must be P2WSH/P2TR/P2SH, got {:?}",
-                                addr.kind
-                            ));
-                        }
-                    }
-                    Err(e) => reasons.push(format!("invalid federation vault_address: {e}")),
+                if let Err(e) = vault_address_commits_to_script_hash(
+                    vault_address,
+                    self.network,
+                    bip67_vault_script_hash,
+                ) {
+                    reasons.push(format!("vault address/script hash mismatch: {e}"));
                 }
                 if *por_max_stale_blocks == 0 {
                     reasons.push("por_max_stale_blocks must be > 0".into());
@@ -222,7 +307,8 @@ impl MbtcPropertyProfile {
                     reasons.push("BitVM2 instance_id must be non-zero".into());
                 }
                 if *setup_signer_count < 2 {
-                    reasons.push("BitVM2 setup_signer_count must be >= 2 for 1-of-N honesty".into());
+                    reasons
+                        .push("BitVM2 setup_signer_count must be >= 2 for 1-of-N honesty".into());
                 }
                 if *tranche_sats == 0 {
                     reasons.push("BitVM2 tranche_sats must be > 0".into());
@@ -233,7 +319,9 @@ impl MbtcPropertyProfile {
                     ));
                 }
                 if *active_watcher_count == 0 {
-                    reasons.push("BitVM2 active_watcher_count is 0 (1-of-N safety unmonitored)".into());
+                    reasons.push(
+                        "BitVM2 active_watcher_count is 0 (1-of-N safety unmonitored)".into(),
+                    );
                 }
                 if *watcher_max_stale_blocks == 0 {
                     reasons.push("watcher_max_stale_blocks must be > 0".into());
@@ -246,11 +334,14 @@ impl MbtcPropertyProfile {
             }
         }
 
-        let reserve_ratio_bps = if self.total_mbtc_supply_sats == 0 {
+        let liabilities = self
+            .total_mbtc_supply_sats
+            .saturating_add(self.pending_pegouts_sats);
+        let reserve_ratio_bps = if liabilities == 0 {
             FULL_BACKING_BPS
         } else {
             ((u128::from(self.verified_vault_btc_sats) * u128::from(FULL_BACKING_BPS))
-                / u128::from(self.total_mbtc_supply_sats))
+                / u128::from(liabilities))
             .min(u128::from(u64::MAX)) as u64
         };
 
@@ -354,22 +445,7 @@ impl FederationMbtcController {
             ));
         }
         let vault_address = vault_address.into();
-        let parsed_vault = Address::parse(&vault_address)
-            .map_err(|e| WatcherError::InvalidInput(format!("invalid vault_address: {e}")))?;
-        if parsed_vault.network != network {
-            return Err(WatcherError::InvalidInput(format!(
-                "vault_address network {:?} != controller network {:?}",
-                parsed_vault.network, network
-            )));
-        }
-        if !matches!(
-            parsed_vault.kind,
-            AddressKind::P2wsh(_) | AddressKind::P2tr(_) | AddressKind::P2sh(_)
-        ) {
-            return Err(WatcherError::InvalidInput(
-                "federation vault_address must be P2WSH/P2TR/P2SH".into(),
-            ));
-        }
+        vault_address_commits_to_script_hash(&vault_address, network, &bip67_vault_script_hash)?;
         Ok(Self {
             network,
             property_id,
@@ -395,6 +471,13 @@ impl FederationMbtcController {
         self.circulating_supply_sats
     }
 
+    pub fn pending_pegouts_sats(&self) -> u64 {
+        self.pegouts
+            .values()
+            .filter(|o| o.broadcast_txid.is_none())
+            .fold(0u64, |acc, o| acc.saturating_add(o.amount_sats))
+    }
+
     pub fn grants(&self) -> &[MbtcGrantOrder] {
         &self.grants
     }
@@ -414,7 +497,9 @@ impl FederationMbtcController {
         confirmations: u64,
     ) -> Result<MbtcGrantOrder, WatcherError> {
         if amount_sats == 0 {
-            return Err(WatcherError::InvalidInput("deposit amount must be > 0".into()));
+            return Err(WatcherError::InvalidInput(
+                "deposit amount must be > 0".into(),
+            ));
         }
         if confirmations < self.min_confirmations {
             return Err(WatcherError::InvalidInput(format!(
@@ -431,15 +516,7 @@ impl FederationMbtcController {
             )));
         }
         // Omni Class C v0.12.0.1 requires P2PKH/P2SH recipient outputs on L1 (rejects SegWit/Taproot).
-        let parsed = Address::parse(recipient_l1_address).map_err(|e| {
-            WatcherError::InvalidInput(format!("invalid recipient_l1_address: {e}"))
-        })?;
-        if parsed.network != self.network {
-            return Err(WatcherError::InvalidInput(format!(
-                "recipient_l1_address network {:?} != controller network {:?}",
-                parsed.network, self.network
-            )));
-        }
+        let parsed = reject_forbidden_destination(recipient_l1_address, self.network)?;
         if !matches!(parsed.kind, AddressKind::P2pkh(_) | AddressKind::P2sh(_)) {
             return Err(WatcherError::InvalidInput(format!(
                 "Omni Class C mBTC Grant recipient must be classical P2PKH/P2SH (got {:?})",
@@ -494,14 +571,7 @@ impl FederationMbtcController {
                 hex_encode(&burn_txid)
             )));
         }
-        let parsed = Address::parse(btc_exit_address)
-            .map_err(|e| WatcherError::InvalidInput(format!("invalid btc_exit_address: {e}")))?;
-        if parsed.network != self.network {
-            return Err(WatcherError::InvalidInput(format!(
-                "btc_exit_address network {:?} != controller network {:?}",
-                parsed.network, self.network
-            )));
-        }
+        let parsed = reject_forbidden_destination(btc_exit_address, self.network)?;
         if amount_sats > self.circulating_supply_sats {
             return Err(WatcherError::SolvencyViolation {
                 vault_sats: self.vault_btc_sats,
@@ -542,13 +612,23 @@ impl FederationMbtcController {
                 hex_encode(&burn_txid)
             )));
         }
-        let new_vault = self
-            .vault_btc_sats
-            .checked_sub(vault_debit_sats)
-            .ok_or(WatcherError::SolvencyViolation {
+        if payout_txid == [0u8; 32] {
+            return Err(WatcherError::InvalidInput(
+                "payout_txid must be non-zero".into(),
+            ));
+        }
+        let order_amount = self.pegouts.get(&burn_txid).unwrap().amount_sats;
+        if vault_debit_sats == 0 || vault_debit_sats < order_amount {
+            return Err(WatcherError::InvalidInput(format!(
+                "vault_debit_sats ({vault_debit_sats}) must be >= peg-out amount ({order_amount})"
+            )));
+        }
+        let new_vault = self.vault_btc_sats.checked_sub(vault_debit_sats).ok_or(
+            WatcherError::SolvencyViolation {
                 vault_sats: self.vault_btc_sats,
                 supply_sats: self.circulating_supply_sats,
-            })?;
+            },
+        )?;
         // Strict solvency invariant: remaining vault BTC must cover all circulating supply + all other pending peg-outs.
         let other_pending: u64 = self
             .pegouts
@@ -567,6 +647,56 @@ impl FederationMbtcController {
         }
         self.vault_btc_sats = new_vault;
         self.pegouts.get_mut(&burn_txid).unwrap().broadcast_txid = Some(payout_txid);
+        Ok(())
+    }
+
+    /// Reverse a peg-in whose deposit was reorged out (M-2). Fails if already rolled back.
+    pub fn rollback_pegin_deposit(
+        &mut self,
+        deposit_txid: [u8; 32],
+        deposit_vout: u32,
+    ) -> Result<(), WatcherError> {
+        let key = (deposit_txid, deposit_vout);
+        if !self.processed_deposits.remove(&key) {
+            return Err(WatcherError::InvalidInput(
+                "unknown deposit for rollback".into(),
+            ));
+        }
+        let idx = self
+            .grants
+            .iter()
+            .position(|g| g.deposit_txid == deposit_txid && g.deposit_vout == deposit_vout)
+            .ok_or_else(|| WatcherError::InvalidInput("grant missing for rollback".into()))?;
+        let amount = self.grants[idx].amount_sats;
+        self.grants.remove(idx);
+        self.vault_btc_sats = self
+            .vault_btc_sats
+            .checked_sub(amount)
+            .ok_or(WatcherError::ArithmeticOverflow("vault rollback"))?;
+        self.circulating_supply_sats = self
+            .circulating_supply_sats
+            .checked_sub(amount)
+            .ok_or(WatcherError::ArithmeticOverflow("supply rollback"))?;
+        Ok(())
+    }
+
+    /// Reverse an unpaid peg-out burn that was reorged out (M-2).
+    pub fn rollback_pegout_burn(&mut self, burn_txid: [u8; 32]) -> Result<(), WatcherError> {
+        let order = self
+            .pegouts
+            .get(&burn_txid)
+            .ok_or_else(|| WatcherError::InvalidInput("unknown burn for rollback".into()))?;
+        if order.broadcast_txid.is_some() {
+            return Err(WatcherError::InvalidInput(
+                "cannot roll back a peg-out whose payout already broadcast".into(),
+            ));
+        }
+        let amount = order.amount_sats;
+        self.pegouts.remove(&burn_txid);
+        self.circulating_supply_sats = self
+            .circulating_supply_sats
+            .checked_add(amount)
+            .ok_or(WatcherError::ArithmeticOverflow("supply restore"))?;
         Ok(())
     }
 
@@ -589,7 +719,8 @@ impl FederationMbtcController {
             .min(u128::from(u64::MAX)) as u64
         };
         let mut buf = Vec::with_capacity(128);
-        buf.extend_from_slice(b"MBTC-POR-V1");
+        buf.extend_from_slice(b"MBTC-POR-V2");
+        buf.push(network_byte(self.network));
         buf.extend_from_slice(&self.property_id.to_be_bytes());
         buf.extend_from_slice(&block_height.to_be_bytes());
         buf.extend_from_slice(&self.bip67_vault_script_hash);
@@ -635,6 +766,7 @@ impl FederationMbtcController {
             watcher_attestation_pubkey,
             verified_vault_btc_sats: self.vault_btc_sats,
             total_mbtc_supply_sats: self.circulating_supply_sats,
+            pending_pegouts_sats: self.pending_pegouts_sats(),
             blocks_since_last_attestation,
             backing: MbtcBackingMode::FederationMultisig {
                 bridge_name: self.bridge_name.clone(),

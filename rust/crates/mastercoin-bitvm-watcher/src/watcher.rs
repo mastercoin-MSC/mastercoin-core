@@ -19,6 +19,13 @@ use crate::types::{
 use mastercoin_tx::crypto::SecretKey;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Cap on independently recorded L1 peg-out burns (M-3).
+pub const MAX_PEG_OUT_RECORDS: usize = 100_000;
+/// Cap on `missing_detail` strings stored on a claim (M-3).
+pub const MAX_MISSING_DETAIL_BYTES: usize = 512;
+/// Minimum confirmations before a claim or burn is treated as observed (M-2).
+pub const MIN_OBSERVE_CONFIRMATIONS: u64 = 1;
+
 /// Tracked claim record held by `WatcherEngine`.
 #[derive(Clone, Debug)]
 pub struct TrackedClaim {
@@ -40,7 +47,8 @@ pub struct WatcherEngine<A: ClaimFormatAdapter> {
     ledger: ClaimLedger,
     exit_mgr: GracefulExitManager,
     claims: BTreeMap<ClaimId, TrackedClaim>,
-    peg_outs: Vec<PegOutRecord>,
+    peg_outs: BTreeMap<[u8; 32], PegOutRecord>,
+    consumed_burns: BTreeMap<[u8; 32], ClaimId>,
     /// v1 human-confirmation gate for disproof broadcast (§8.1).
     require_human_broadcast_confirm: bool,
     verification_fee_per_claim_sats: u64,
@@ -63,12 +71,18 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
     ) -> Result<Self, WatcherError> {
         keys.validate()?;
         relay_policy.validate()?;
+        if adapter.network() != keys.network {
+            return Err(WatcherError::InvalidInput(
+                "adapter network must match KeyDomainConfig.network".into(),
+            ));
+        }
         if relay_policy.per_dispute_fee_ceiling_sats > capital.per_dispute_budget_sats() {
             return Err(WatcherError::InvalidInput(
                 "relay per_dispute_fee_ceiling_sats exceeds capital per_dispute_budget_sats (§5)"
                     .into(),
             ));
         }
+        let network = keys.network;
         Ok(Self {
             adapter,
             keys,
@@ -76,10 +90,11 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
             scheduler: DeadlineScheduler::new(),
             bundles: BundleStore::new(),
             capital,
-            ledger: ClaimLedger::new(),
+            ledger: ClaimLedger::with_network(network),
             exit_mgr: GracefulExitManager::new(),
             claims: BTreeMap::new(),
-            peg_outs: Vec::new(),
+            peg_outs: BTreeMap::new(),
+            consumed_burns: BTreeMap::new(),
             require_human_broadcast_confirm,
             verification_fee_per_claim_sats,
             epoch: 0,
@@ -115,14 +130,105 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
         self.claims.get(&id)
     }
 
+    pub fn consumed_burn(&self, burn_txid: &[u8; 32]) -> Option<ClaimId> {
+        self.consumed_burns.get(burn_txid).copied()
+    }
+
+    fn peg_out_slice(&self) -> Vec<PegOutRecord> {
+        self.peg_outs.values().cloned().collect()
+    }
+
+    fn consumed_set(&self) -> BTreeSet<[u8; 32]> {
+        self.consumed_burns.keys().copied().collect()
+    }
+
+    fn open_claim_ids(&self) -> BTreeSet<ClaimId> {
+        self.claims
+            .iter()
+            .filter(|(_, c)| !claim_is_closed(&c.state))
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
     /// Record an independently observed Mastercoin/Bitcoin L1 peg-out burn (§1.1 #3).
-    pub fn record_l1_peg_out(&mut self, record: PegOutRecord) {
-        self.peg_outs.push(record);
+    pub fn record_l1_peg_out(&mut self, record: PegOutRecord) -> Result<(), WatcherError> {
+        if record.burn_txid == [0u8; 32] {
+            return Err(WatcherError::InvalidInput(
+                "peg-out burn_txid must be non-zero".into(),
+            ));
+        }
+        if record.amount_sats == 0 {
+            return Err(WatcherError::InvalidInput(
+                "peg-out amount_sats must be > 0".into(),
+            ));
+        }
+        if record.confirmations < MIN_OBSERVE_CONFIRMATIONS {
+            return Err(WatcherError::InvalidInput(
+                "peg-out burn is unconfirmed".into(),
+            ));
+        }
+        crate::addr::reject_forbidden_destination(&record.btc_destination, self.keys.network)?;
+        if self.peg_outs.contains_key(&record.burn_txid) {
+            return Err(WatcherError::DuplicateReplay(
+                "peg-out burn_txid already recorded".into(),
+            ));
+        }
+        if self.peg_outs.len() >= MAX_PEG_OUT_RECORDS {
+            return Err(WatcherError::InvalidInput(
+                "peg-out record cap reached".into(),
+            ));
+        }
+        self.peg_outs.insert(record.burn_txid, record);
+        Ok(())
     }
 
     pub fn update_chain_tip(&mut self, btc_height: u64) {
         if btc_height > self.btc_height {
             self.btc_height = btc_height;
+        }
+    }
+
+    /// Drop claims and burns confirmed above `new_tip` after a reorg (M-2).
+    pub fn rollback_to_height(&mut self, new_tip: u64) {
+        let dropped_claims: Vec<ClaimId> = self
+            .claims
+            .iter()
+            .filter(|(_, c)| c.parsed.confirmed_height > new_tip)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in dropped_claims {
+            if let Some(claim) = self.claims.remove(&id) {
+                self.scheduler.remove_claim(id);
+                self.exit_mgr.mark_tail_claim_resolved(id);
+                if matches!(claim.state, ClaimState::VerifiedClean { .. }) {
+                    self.consumed_burns.remove(&claim.parsed.asserted_burn_txid);
+                    self.verified_clean_count = self.verified_clean_count.saturating_sub(1);
+                }
+            }
+        }
+        self.peg_outs.retain(|_, p| p.l1_height <= new_tip);
+        self.consumed_burns
+            .retain(|burn, _| self.peg_outs.contains_key(burn));
+        if new_tip < self.btc_height {
+            self.btc_height = new_tip;
+        }
+    }
+
+    /// Expire claims whose challenge window has closed without resolution (H-4).
+    pub fn expire_closed_windows(&mut self, now_ts: u64) {
+        let expired: Vec<ClaimId> = self
+            .claims
+            .iter()
+            .filter(|(_, c)| now_ts >= c.window_close_ts && !claim_is_closed(&c.state))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in expired {
+            self.scheduler.remove_claim(id);
+            self.exit_mgr.mark_tail_claim_resolved(id);
+            if let Some(c) = self.claims.get_mut(&id) {
+                c.state = ClaimState::WindowExpiredUnchallenged;
+                c.disproof = None;
+            }
         }
     }
 
@@ -139,18 +245,27 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
                 "watcher has completed graceful exit and no longer accepts claims".into(),
             ));
         }
+        if confirmed_height == 0 {
+            return Err(WatcherError::InvalidInput(
+                "claim confirmed_height must be > 0".into(),
+            ));
+        }
         if self.claims.contains_key(&claim_id) {
             return Err(WatcherError::DuplicateClaim(claim_id));
         }
-        let parsed = self
-            .adapter
-            .parse_claim(claim_id, raw_claim, confirmed_height, confirmed_ts)?;
+        let parsed =
+            self.adapter
+                .parse_claim(claim_id, raw_claim, confirmed_height, confirmed_ts)?;
         let window_secs = self.adapter.challenge_window_secs();
         let window_close_ts = confirmed_ts
             .checked_add(window_secs)
             .ok_or(WatcherError::ArithmeticOverflow("window_close_ts"))?;
         self.scheduler
             .track_claim(claim_id, confirmed_ts, window_secs)?;
+        // Detection completed by observation; remaining fetch/pin time is DataFetchPin (H-6).
+        let _ = self
+            .scheduler
+            .advance_step(claim_id, PipelineStep::DataFetchPin, confirmed_ts)?;
         self.update_chain_tip(confirmed_height);
         self.ledger.append(
             confirmed_ts,
@@ -162,6 +277,9 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
                 window_close_ts,
             },
         );
+        if self.exit_mgr.is_exiting_or_completed() {
+            self.exit_mgr.add_tail_claim(claim_id);
+        }
         self.claims.insert(
             claim_id,
             TrackedClaim {
@@ -185,11 +303,21 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
         now_ts: u64,
         independent_mirror_pinned: bool,
     ) -> Result<(BundleHash, BudgetAlert), WatcherError> {
-        let window_close_ts = self
-            .claims
-            .get(&claim_id)
-            .ok_or(WatcherError::UnknownClaim(claim_id))?
-            .window_close_ts;
+        let (window_close_ts, state) = {
+            let c = self
+                .claims
+                .get(&claim_id)
+                .ok_or(WatcherError::UnknownClaim(claim_id))?;
+            (c.window_close_ts, c.state.clone())
+        };
+        if !matches!(
+            state,
+            ClaimState::Observed | ClaimState::DataUnavailable { .. }
+        ) {
+            return Err(WatcherError::InvalidInput(format!(
+                "pin_claim_bundle refused in state {state:?}"
+            )));
+        }
         let bundle_hash = self.bundles.pin_bundle(
             bundle_bytes,
             expected_hash,
@@ -231,13 +359,28 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
                 "cannot escalate missing data to Healthy stage".into(),
             ));
         }
-        let detail = missing_detail.into();
-        let operator = self
-            .claims
-            .get(&claim_id)
-            .ok_or(WatcherError::UnknownClaim(claim_id))?
-            .parsed
-            .operator;
+        let mut detail = missing_detail.into();
+        if detail.len() > MAX_MISSING_DETAIL_BYTES {
+            detail.truncate(MAX_MISSING_DETAIL_BYTES);
+        }
+        let (operator, state) = {
+            let c = self
+                .claims
+                .get(&claim_id)
+                .ok_or(WatcherError::UnknownClaim(claim_id))?;
+            (c.parsed.operator, c.state.clone())
+        };
+        if claim_is_closed(&state)
+            || matches!(
+                state,
+                ClaimState::DisputeBroadcast { .. }
+                    | ClaimState::DisproofReadyAwaitingHumanConfirm { .. }
+            )
+        {
+            return Err(WatcherError::InvalidInput(format!(
+                "escalate_missing_data refused in state {state:?}"
+            )));
+        }
         self.ledger.append(
             now_ts,
             LedgerEvent::DataUnavailableEscalated {
@@ -262,38 +405,64 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
         claim_id: ClaimId,
         now_ts: u64,
     ) -> Result<(ClaimVerdict, BudgetAlert), WatcherError> {
-        let (parsed, bundle_hash) = {
+        self.expire_closed_windows(now_ts);
+        let (parsed, bundle_hash, state) = {
             let c = self
                 .claims
                 .get(&claim_id)
                 .ok_or(WatcherError::UnknownClaim(claim_id))?;
-            let bh = match c.pinned_bundle {
-                Some(h) => h,
-                None => {
-                    return Ok((
-                        ClaimVerdict::Unverifiable {
-                            reason: "assert bundle missing / withheld (§3.4)".into(),
-                        },
-                        BudgetAlert::FullBudgetExceeded,
-                    ));
-                }
-            };
-            (c.parsed.clone(), bh)
+            (c.parsed.clone(), c.pinned_bundle, c.state.clone())
         };
+        if !matches!(
+            state,
+            ClaimState::Observed
+                | ClaimState::DataPinned { .. }
+                | ClaimState::DataUnavailable { .. }
+        ) {
+            return Err(WatcherError::InvalidInput(format!(
+                "verify_and_prepare_disproof refused in state {state:?}"
+            )));
+        }
+        let bundle_hash = match bundle_hash {
+            Some(h) => h,
+            None => {
+                self.escalate_missing_data(
+                    claim_id,
+                    DataEscalationStage::PublicDataUnavailable,
+                    "assert bundle missing / withheld (§3.4)",
+                    now_ts,
+                )?;
+                return Ok((
+                    ClaimVerdict::Unverifiable {
+                        reason: "assert bundle missing / withheld (§3.4)".into(),
+                    },
+                    BudgetAlert::FullBudgetExceeded,
+                ));
+            }
+        };
+        if !matches!(state, ClaimState::DataPinned { .. }) {
+            return Err(WatcherError::InvalidInput(format!(
+                "verify_and_prepare_disproof requires DataPinned, got {state:?}"
+            )));
+        }
         // Re-verify SHA-256 hash on every read (§3.3).
         let bundle_bytes = self.bundles.read_verified(bundle_hash)?.bytes.clone();
+        let peg_outs = self.peg_out_slice();
+        let consumed = self.consumed_set();
         let verdict = self
             .adapter
-            .verify_claim(&parsed, &bundle_bytes, &self.peg_outs)?;
+            .verify_claim(&parsed, &bundle_bytes, &peg_outs, &consumed)?;
 
         match &verdict {
             ClaimVerdict::Clean { basis_hash } => {
-                let alert = self
-                    .scheduler
-                    .advance_step(claim_id, PipelineStep::Verification, now_ts)?;
+                let alert =
+                    self.scheduler
+                        .advance_step(claim_id, PipelineStep::Verification, now_ts)?;
                 self.scheduler.remove_claim(claim_id);
                 self.exit_mgr.mark_tail_claim_resolved(claim_id);
                 self.verified_clean_count += 1;
+                self.consumed_burns
+                    .insert(parsed.asserted_burn_txid, claim_id);
                 self.capital
                     .credit_verification_fee(self.verification_fee_per_claim_sats)?;
                 self.ledger.append(
@@ -317,14 +486,17 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
                     PipelineStep::DisproofConstruction,
                     now_ts,
                 )?;
-                let disproof = self.adapter.construct_disproof(
+                let disproof =
+                    self.adapter
+                        .construct_disproof(&parsed, &bundle_bytes, *first_false_chunk)?;
+                // Mandatory independent re-check (§4 & §7.2): never skipped to save time.
+                self.adapter.recheck_disproof(
                     &parsed,
                     &bundle_bytes,
-                    *first_false_chunk,
+                    &disproof,
+                    &peg_outs,
+                    &consumed,
                 )?;
-                // Mandatory independent re-check (§4 & §7.2): never skipped to save time.
-                self.adapter
-                    .recheck_disproof(&parsed, &bundle_bytes, &disproof)?;
                 self.bundles.lock_for_dispute(bundle_hash)?;
                 self.capital
                     .credit_verification_fee(self.verification_fee_per_claim_sats)?;
@@ -369,7 +541,7 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
         if self.require_human_broadcast_confirm && !human_confirmed {
             return Err(WatcherError::HumanConfirmationRequired(claim_id));
         }
-        let (window_close_ts, disproof_bytes) = {
+        let (window_close_ts, disproof_bytes, state) = {
             let c = self
                 .claims
                 .get(&claim_id)
@@ -377,8 +549,17 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
             let dp = c.disproof.as_ref().ok_or_else(|| {
                 WatcherError::InvalidInput("no re-checked disproof prepared for claim".into())
             })?;
-            (c.window_close_ts, dp.disproof_bytes.clone())
+            (
+                c.window_close_ts,
+                dp.disproof_bytes.clone(),
+                c.state.clone(),
+            )
         };
+        if !matches!(state, ClaimState::DisproofReadyAwaitingHumanConfirm { .. }) {
+            return Err(WatcherError::InvalidInput(format!(
+                "broadcast_disproof refused in state {state:?}"
+            )));
+        }
         if now_ts >= window_close_ts {
             return Err(WatcherError::BudgetExceeded {
                 step: "broadcast_confirmation",
@@ -390,12 +571,17 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
             .relay_policy
             .fee_for_unconfirmed_blocks(unconfirmed_blocks);
         self.capital.reserve_for_dispute(claim_id)?;
-        let report = broadcast_parallel(&self.relay_policy, relay, &disproof_bytes)?;
-        let _ = self.scheduler.advance_step(
-            claim_id,
-            PipelineStep::BroadcastConfirmation,
-            now_ts,
-        );
+        let report = match broadcast_parallel(&self.relay_policy, relay, &disproof_bytes) {
+            Ok(r) => r,
+            Err(e) => {
+                // Reservation stays until settle or explicit release on failed broadcast.
+                let _ = self.capital.release_reservation(claim_id);
+                return Err(e);
+            }
+        };
+        let _ = self
+            .scheduler
+            .advance_step(claim_id, PipelineStep::BroadcastConfirmation, now_ts);
         self.disputes_filed_count += 1;
         self.ledger.append(
             now_ts,
@@ -422,8 +608,16 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
         slash_recovered_sats: u64,
         now_ts: u64,
     ) -> Result<(), WatcherError> {
-        if !self.claims.contains_key(&claim_id) {
-            return Err(WatcherError::UnknownClaim(claim_id));
+        let state = self
+            .claims
+            .get(&claim_id)
+            .ok_or(WatcherError::UnknownClaim(claim_id))?
+            .state
+            .clone();
+        if !matches!(state, ClaimState::DisputeBroadcast { .. }) {
+            return Err(WatcherError::InvalidInput(format!(
+                "resolve_dispute refused in state {state:?}"
+            )));
         }
         self.capital
             .settle_dispute(claim_id, actual_fee_spent_sats, slash_recovered_sats)?;
@@ -443,10 +637,12 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
                 slash_recovered_sats,
             },
         );
-        self.claims.get_mut(&claim_id).unwrap().state = ClaimState::DisputeResolved {
+        let c = self.claims.get_mut(&claim_id).unwrap();
+        c.state = ClaimState::DisputeResolved {
             won,
             slash_recovered_sats,
         };
+        c.disproof = None;
         Ok(())
     }
 
@@ -456,17 +652,11 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
 
     /// Initiate announced graceful exit >=2 full challenge windows ahead (§7.6).
     pub fn announce_graceful_exit(&mut self, now_ts: u64) -> Result<(), WatcherError> {
-        let in_flight: BTreeSet<ClaimId> = self
-            .scheduler
-            .prioritized_claims()
-            .into_iter()
-            .map(|e| e.claim_id)
-            .collect();
-        let notice = self.exit_mgr.announce(
-            now_ts,
-            self.adapter.challenge_window_secs(),
-            in_flight,
-        )?;
+        self.expire_closed_windows(now_ts);
+        let in_flight = self.open_claim_ids();
+        let notice =
+            self.exit_mgr
+                .announce(now_ts, self.adapter.challenge_window_secs(), in_flight)?;
         self.ledger.append(
             now_ts,
             LedgerEvent::GracefulExitAnnounced {
@@ -484,6 +674,14 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
 
     /// Complete graceful exit once notice elapsed (or successor alive) AND all tail claims closed (§7.6).
     pub fn complete_graceful_exit(&mut self, now_ts: u64) -> Result<u64, WatcherError> {
+        self.expire_closed_windows(now_ts);
+        let still_open = self.open_claim_ids();
+        if !still_open.is_empty() {
+            return Err(WatcherError::GracefulExitViolation(format!(
+                "{} open claim(s) remain; watcher bond stays locked (§7.6)",
+                still_open.len()
+            )));
+        }
         self.exit_mgr.complete(now_ts)?;
         let released = self.capital.release_bond_on_exit()?;
         let final_head = self.ledger.head_hash();
@@ -510,6 +708,7 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
                 "signing key does not match configured attestation_pubkey (§6)",
             ));
         }
+        self.expire_closed_windows(now_ts);
         self.ledger.verify_integrity()?;
         self.epoch = self.epoch.saturating_add(1);
         let data_unavailable_flags: Vec<DataUnavailableFlag> = self
@@ -531,6 +730,7 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
             .collect();
         let is_final = self.exit_mgr.notice().map(|n| n.completed).unwrap_or(false);
         let payload = PublicStatusPayload {
+            network: self.keys.network,
             epoch: self.epoch,
             timestamp: now_ts,
             btc_height: self.btc_height,
@@ -549,4 +749,13 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
         };
         SignedStatusReport::sign(payload, attestation_sk)
     }
+}
+
+fn claim_is_closed(state: &ClaimState) -> bool {
+    matches!(
+        state,
+        ClaimState::VerifiedClean { .. }
+            | ClaimState::DisputeResolved { .. }
+            | ClaimState::WindowExpiredUnchallenged
+    )
 }

@@ -113,6 +113,9 @@ impl DeadlineScheduler {
         let window_close_ts = confirmed_ts
             .checked_add(window_secs)
             .ok_or(WatcherError::ArithmeticOverflow("window_close_ts"))?;
+        if self.entries.contains_key(&claim_id) {
+            return Err(WatcherError::DuplicateClaim(claim_id));
+        }
         self.entries.insert(
             claim_id,
             ClaimScheduleEntry {
@@ -136,7 +139,12 @@ impl DeadlineScheduler {
             .entries
             .get_mut(&claim_id)
             .ok_or(WatcherError::UnknownClaim(claim_id))?;
-        let elapsed = now_ts.saturating_sub(entry.step_started_ts);
+        if now_ts < entry.step_started_ts {
+            return Err(WatcherError::InvalidInput(
+                "scheduler clock moved backwards".into(),
+            ));
+        }
+        let elapsed = now_ts - entry.step_started_ts;
         let alert = evaluate_step_budget(entry.current_step, elapsed);
         entry.current_step = next_step;
         entry.step_started_ts = now_ts;
@@ -220,8 +228,9 @@ impl FeeRelayPolicy {
     /// Computes the deterministic fee target after `unconfirmed_blocks` on the fixed 6-block schedule,
     /// strictly capped at `per_dispute_fee_ceiling_sats` (never improvised mid-dispute).
     pub fn fee_for_unconfirmed_blocks(&self, unconfirmed_blocks: u64) -> (u64, u32) {
-        let bumps = (unconfirmed_blocks / self.bump_interval_blocks) as u32;
-        let bump_total = self.bump_step_sats.saturating_mul(u64::from(bumps));
+        let bumps_u64 = unconfirmed_blocks / self.bump_interval_blocks;
+        let bumps = u32::try_from(bumps_u64).unwrap_or(u32::MAX);
+        let bump_total = self.bump_step_sats.saturating_mul(bumps_u64);
         let fee = self
             .initial_fee_sats
             .saturating_add(bump_total)
@@ -253,7 +262,9 @@ pub fn broadcast_parallel(
 ) -> Result<ParallelRelayReport, WatcherError> {
     policy.validate()?;
     if raw_tx.is_empty() {
-        return Err(WatcherError::InvalidInput("empty disproof transaction".into()));
+        return Err(WatcherError::InvalidInput(
+            "empty disproof transaction".into(),
+        ));
     }
     let mut accepted = Vec::new();
     let mut failed = Vec::new();

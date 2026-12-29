@@ -13,6 +13,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod addr;
 pub mod budget;
 pub mod bundle;
 pub mod capital;
@@ -22,6 +23,10 @@ pub mod mbtc_bridge;
 pub mod types;
 pub mod watcher;
 
+pub use addr::{
+    destination_script, parse_address_for_network, reject_forbidden_destination,
+    vault_address_commits_to_script_hash,
+};
 pub use budget::{
     broadcast_parallel, evaluate_step_budget, BudgetAlert, ClaimScheduleEntry, DeadlineScheduler,
     FeeRelayPolicy, MinerRelayPath, NonStandardRelay, ParallelRelayReport, PipelineStep,
@@ -31,21 +36,23 @@ pub use budget::{
     VERIFY_BUDGET_SECS,
 };
 pub use bundle::{
-    BundleStore, PinnedBundle, RetentionPolicy, MAX_BUNDLE_BYTES, RETENTION_VERIFIED_EXTRA_SECS,
+    BundleStore, PinnedBundle, RetentionPolicy, MAX_BUNDLE_BYTES, MAX_BUNDLE_COUNT,
+    MAX_BUNDLE_STORE_BYTES, RETENTION_VERIFIED_EXTRA_SECS,
 };
 pub use capital::{
     CapitalAccountingSnapshot, CapitalLedger, DEFAULT_CONCURRENCY, DEFAULT_DISPUTE_BUDGET_SATS,
     DEFAULT_OPERATING_FLOAT_SATS, LOW_FLOAT_ALERT_SATS,
 };
 pub use claim_format::{
-    BitVm2AssertChunk, ClaimFormatAdapter, ClementineAssertBundle, ClementineBitVm2Adapter,
+    honest_assert_bundle, seed_input_state, step_output_state, BitVm2AssertChunk,
+    ClaimFormatAdapter, ClaimPublicInputs, ClementineAssertBundle, ClementineBitVm2Adapter,
     ClementineClaimPayload, DisproofArtifact, ParsedBridgeClaim, CLEMENTINE_ASSERT_MAGIC,
     CLEMENTINE_CLAIM_MAGIC, CLEMENTINE_DEFAULT_TRANCHE_SATS, CLEMENTINE_DISPROOF_MAGIC,
-    MAX_ASSERT_CHUNKS,
+    CLEMENTINE_FIXED_CHUNK_COUNT, MAX_ASSERT_CHUNKS,
 };
 pub use ledger::{
-    ClaimLedger, DataUnavailableFlag, GracefulExitManager, GracefulExitNotice, LedgerEntry,
-    LedgerEvent, PublicStatusPayload, SignedStatusReport, DEAD_MAN_SILENCE_SECS,
+    escape_json, ClaimLedger, DataUnavailableFlag, GracefulExitManager, GracefulExitNotice,
+    LedgerEntry, LedgerEvent, PublicStatusPayload, SignedStatusReport, DEAD_MAN_SILENCE_SECS,
     GRACEFUL_EXIT_MIN_WINDOWS, MCBW_ANCHOR_LEN, MCBW_ANCHOR_MAGIC, MCBW_ANCHOR_VERSION,
     STATUS_SIG_TAG,
 };
@@ -58,4 +65,7 @@ pub use types::{
     BridgeInstanceId, BundleHash, BundleProvenance, ClaimId, ClaimState, ClaimVerdict,
     DataEscalationStage, KeyDomainConfig, OperatorId, PegOutRecord, TrustDisclosure, WatcherError,
 };
-pub use watcher::{TrackedClaim, WatcherEngine};
+pub use watcher::{
+    TrackedClaim, WatcherEngine, MAX_MISSING_DETAIL_BYTES, MAX_PEG_OUT_RECORDS,
+    MIN_OBSERVE_CONFIRMATIONS,
+};

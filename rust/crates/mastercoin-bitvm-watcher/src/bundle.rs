@@ -7,6 +7,10 @@ use std::collections::BTreeMap;
 
 /// Hard per-bundle cap (16 MiB) preventing OOM DoS from untrusted operator channels.
 pub const MAX_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
+/// Cap on distinct pinned bundles held at once (M-3).
+pub const MAX_BUNDLE_COUNT: usize = 4_096;
+/// Cap on total pinned bytes across the store (M-3).
+pub const MAX_BUNDLE_STORE_BYTES: usize = 256 * 1024 * 1024;
 /// Minimum retention floor for verified claims: challenge window + 1 year (§3.3).
 pub const RETENTION_VERIFIED_EXTRA_SECS: u64 = 365 * 86_400;
 
@@ -71,10 +75,23 @@ impl BundleStore {
                 });
             }
         }
+        let hash = BundleHash(digest);
+        if !self.bundles.contains_key(&hash) {
+            if self.bundles.len() >= MAX_BUNDLE_COUNT {
+                return Err(WatcherError::InvalidInput(
+                    "bundle store count cap reached".into(),
+                ));
+            }
+            let stored: usize = self.bundles.values().map(|b| b.bytes.len()).sum();
+            if stored.saturating_add(bytes.len()) > MAX_BUNDLE_STORE_BYTES {
+                return Err(WatcherError::InvalidInput(
+                    "bundle store byte cap reached".into(),
+                ));
+            }
+        }
         let retain_until = window_close_ts
             .checked_add(RETENTION_VERIFIED_EXTRA_SECS)
             .ok_or(WatcherError::ArithmeticOverflow("retention timestamp"))?;
-        let hash = BundleHash(digest);
         self.bundles
             .entry(hash)
             .and_modify(|existing| {

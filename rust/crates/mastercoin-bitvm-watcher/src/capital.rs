@@ -125,13 +125,11 @@ impl CapitalLedger {
         actual_fee_spent_sats: u64,
         slash_recovered_sats: u64,
     ) -> Result<(), WatcherError> {
-        let reserved = self
+        let reserved = *self
             .reserved_by_claim
-            .remove(&claim_id)
+            .get(&claim_id)
             .ok_or(WatcherError::UnknownClaim(claim_id))?;
         if actual_fee_spent_sats > reserved {
-            // Re-insert reservation on error so state remains intact.
-            self.reserved_by_claim.insert(claim_id, reserved);
             return Err(WatcherError::InvalidInput(format!(
                 "actual_fee_spent_sats ({actual_fee_spent_sats}) exceeds reserved dispute ceiling ({reserved})"
             )));
@@ -143,15 +141,28 @@ impl CapitalLedger {
         let after_recover = after_spend
             .checked_add(slash_recovered_sats)
             .ok_or(WatcherError::ArithmeticOverflow("slash recovery overflow"))?;
-        self.total_dispute_spend_sats = self
+        let total_spend = self
             .total_dispute_spend_sats
             .checked_add(actual_fee_spent_sats)
             .ok_or(WatcherError::ArithmeticOverflow("total spend overflow"))?;
-        self.total_slash_recovered_sats = self
+        let total_slash = self
             .total_slash_recovered_sats
             .checked_add(slash_recovered_sats)
             .ok_or(WatcherError::ArithmeticOverflow("total slash overflow"))?;
+        // Commit only after every checked add/sub succeeds so a failed settle
+        // cannot drop the reservation (H-6).
+        self.reserved_by_claim.remove(&claim_id);
+        self.total_dispute_spend_sats = total_spend;
+        self.total_slash_recovered_sats = total_slash;
         self.float_balance_sats = after_recover;
+        Ok(())
+    }
+
+    /// Drop a reservation that never became a broadcast dispute.
+    pub fn release_reservation(&mut self, claim_id: ClaimId) -> Result<(), WatcherError> {
+        self.reserved_by_claim
+            .remove(&claim_id)
+            .ok_or(WatcherError::UnknownClaim(claim_id))?;
         Ok(())
     }
 
@@ -173,7 +184,9 @@ impl CapitalLedger {
         self.total_verification_fees_sats = self
             .total_verification_fees_sats
             .checked_add(fee_sats)
-            .ok_or(WatcherError::ArithmeticOverflow("verification fee overflow"))?;
+            .ok_or(WatcherError::ArithmeticOverflow(
+                "verification fee overflow",
+            ))?;
         Ok(())
     }
 
