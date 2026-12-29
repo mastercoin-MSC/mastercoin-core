@@ -116,13 +116,30 @@ pub fn create_lock_registry_in(
     dir: &Path,
     cosigner_pubkey: [u8; 33],
 ) -> Result<SingleUseStore, PqsbError> {
-    std::fs::create_dir_all(dir)
-        .map_err(|e| PqsbError::InvalidParams(format!("create lock registry dir: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| PqsbError::InvalidParams(format!("create lock registry dir: {e}")))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| PqsbError::InvalidParams(format!("create lock registry dir: {e}")))?;
+    }
     let path = lock_registry_path_in(dir, &cosigner_pubkey);
-    if path.exists() {
-        SingleUseStore::open_for_issuer(&path, cosigner_pubkey).map_err(store_err)
-    } else {
-        SingleUseStore::create_for_issuer(&path, cosigner_pubkey).map_err(store_err)
+    match SingleUseStore::create_for_issuer(&path, cosigner_pubkey) {
+        Ok(store) => Ok(store),
+        Err(create_err) => {
+            if path.symlink_metadata().is_ok() {
+                SingleUseStore::open_for_issuer(&path, cosigner_pubkey).map_err(store_err)
+            } else {
+                Err(store_err(create_err))
+            }
+        }
     }
 }
 

@@ -373,3 +373,88 @@ test("mastercoin_verifyL1Anchor decodes MCPP1, MCPR1, and DCAN anchors and rejec
   );
 });
 
+test("Wave 6: verifyWasmSha256 rejects tampered WASM bytes and malformed digests before instantiation", async () => {
+  const { verifyWasmSha256 } = await import("../wasm_client.js");
+  const { createHash } = await import("node:crypto");
+
+  const payload = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+  const validHex = createHash("sha256").update(payload).digest("hex");
+
+  // Exact match passes
+  await verifyWasmSha256(payload, validHex);
+
+  // Flip 1 bit -> must fail closed BEFORE WebAssembly.instantiate
+  const tampered = new Uint8Array(payload);
+  tampered[7] ^= 0x01;
+  await assert.rejects(
+    () => MastercoinWasm.loadFromBytes(tampered, validHex),
+    /WASM binary integrity mismatch/
+  );
+
+  // Malformed pinned digest -> must fail closed
+  await assert.rejects(
+    () => verifyWasmSha256(payload, "not-a-valid-sha256-hex"),
+    /Invalid pinned WASM SHA-256 digest/
+  );
+
+  // If dist/ was built, verify dist/wasm_client.js pinned EXPECTED_WASM_SHA256 matches dist/mastercoin_wasm.wasm
+  const distClientPath = path.join(DIST_DIR, "wasm_client.js");
+  const distWasmPath = path.join(DIST_DIR, "mastercoin_wasm.wasm");
+  if (fs.existsSync(distClientPath) && fs.existsSync(distWasmPath)) {
+    const distClientSrc = fs.readFileSync(distClientPath, "utf8");
+    const distWasmHex = createHash("sha256")
+      .update(fs.readFileSync(distWasmPath))
+      .digest("hex");
+    assert.ok(
+      distClientSrc.includes(`export const EXPECTED_WASM_SHA256 = "${distWasmHex}";`),
+      "dist/wasm_client.js must pin exact SHA-256 of dist/mastercoin_wasm.wasm"
+    );
+  }
+});
+
+test("Wave 6: MastercoinWasm zeroizes WASM linear memory input and output buffers before free", () => {
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  const view = new Uint8Array(memory.buffer);
+  const enc = new TextEncoder();
+  const outBytes = enc.encode(JSON.stringify({ ok: true, secret: "mnemonic-xyz" }));
+  const OUT_PTR = 256;
+  const IN_PTR = 64;
+
+  let freedInWasZero = false;
+  let freedOutWasZero = false;
+
+  const fakeInstance = {
+    exports: {
+      memory,
+      wasm_alloc: () => IN_PTR,
+      wasm_free: (ptr, len) => {
+        const slice = new Uint8Array(memory.buffer, ptr, len);
+        freedInWasZero = slice.every((b) => b === 0);
+      },
+      wasm_free_string: (ptr) => {
+        const slice = new Uint8Array(memory.buffer, ptr, outBytes.length);
+        freedOutWasZero = slice.every((b) => b === 0);
+      },
+      wasm_version: () => OUT_PTR,
+      wasm_wallet_create: () => {
+        view.set(outBytes, OUT_PTR);
+        view[OUT_PTR + outBytes.length] = 0;
+        return OUT_PTR;
+      },
+      wasm_wallet_unlock_mcw: () => OUT_PTR,
+      wasm_wallet_restore: () => OUT_PTR,
+      wasm_wallet_lock: () => OUT_PTR,
+      wasm_wallet_subaddress: () => OUT_PTR,
+      wasm_validate_address: () => OUT_PTR,
+      wasm_build_payment_uri: () => OUT_PTR,
+    },
+  };
+
+  const client = new MastercoinWasm(fakeInstance);
+  const res = client.createWallet("super-secret-passphrase");
+  assert.equal(res.ok, true);
+  assert.equal(freedInWasZero, true, "input WASM buffer must be zeroized before wasm_free");
+  assert.equal(freedOutWasZero, true, "output WASM buffer must be zeroized before wasm_free_string");
+});
+
+

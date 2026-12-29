@@ -60,6 +60,16 @@ assert.ok(swJs.includes('addEventListener("activate"'));
 assert.ok(swJs.includes("caches.delete"));
 assert.ok(swJs.includes('ev.request.method !== "GET"'));
 assert.ok(swJs.includes("reqUrl.origin !== self.location.origin"));
+// Atomic per-build cache: precache bypasses HTTP cache, and the fetch
+// handler never mutates a build cache with live network responses
+// (a 404/5xx error page must not overwrite SRI/WASM-pinned assets).
+assert.ok(swJs.includes('cache: "reload"'), "sw.js precache must bypass HTTP cache (one generation = one deploy)");
+assert.ok(!swJs.includes(".put("), "sw.js must never put network responses into the per-build cache");
+assert.ok(
+  appJs.indexOf("hadController") !== -1 && appJs.indexOf("hadController") < appJs.indexOf(".register("),
+  "app.js must capture hadController before register() (no first-visit reload)"
+);
+assert.ok(appJs.includes("pendingUpdate"), "app.js must defer SW updates while the vault is unlocked");
 
 // 5. Android Manifest & Keystore native security invariants
 const manifest = fs.readFileSync(
@@ -93,5 +103,63 @@ assert.ok(appDelegate.includes("SecItemUpdate"));
 assert.ok(appDelegate.includes("errSecItemNotFound"));
 assert.ok(appDelegate.includes("applicationWillResignActive"));
 assert.ok(appDelegate.includes("privacyCurtain"));
+
+// 7. Wave 6 DPRK supply-chain & memory-safety invariants:
+//    WASM SHA-256 pinning, SHA-384 SRI stamping, atomic SW cache version, and WASM zeroization.
+assert.ok(
+  html.includes('name="mastercoin-wasm-sha256"'),
+  "index.html must carry mastercoin-wasm-sha256 integrity meta tag"
+);
+assert.ok(buildSh.includes("sha384-"), "build.sh must stamp SHA-384 SRI into dist/index.html");
+assert.ok(buildSh.includes("__WASM_SHA256__"), "build.sh must stamp pinned WASM SHA-256");
+assert.ok(appJs.includes("verifyWasmIntegrity"), "app.js must verify WASM SHA-256 before instantiate");
+assert.ok(appJs.includes("REQUIRED_WASM_EXPORTS"), "app.js must validate required WASM exports");
+assert.ok(appJs.includes("encoded.fill(0)"), "app.js must zeroize JS secret input buffer");
+assert.ok(appJs.includes("memNow.fill(0, ptr, ptr + total)"), "app.js must zeroize WASM input memory");
+assert.ok(
+  !appJs.includes("memNow.fill(0, ptr, end)"),
+  "app.js must NOT zeroize WASM output memory before wasm_free_string (strlen-based free panics); Rust zeroizes on free"
+);
+assert.ok(appJs.includes("this.e.wasm_free_string(ptr)"), "app.js must free WASM output via wasm_free_string");
+
+const distDir = path.join(webDir, "dist");
+if (fs.existsSync(path.join(distDir, "index.html")) && fs.existsSync(path.join(distDir, "mastercoin_wasm.wasm"))) {
+  const { createHash } = await import("node:crypto");
+  const distHtml = fs.readFileSync(path.join(distDir, "index.html"), "utf8");
+  const distWasm = fs.readFileSync(path.join(distDir, "mastercoin_wasm.wasm"));
+  const distCss = fs.readFileSync(path.join(distDir, "styles.css"));
+  const distApp = fs.readFileSync(path.join(distDir, "app.js"));
+  const distSw = fs.readFileSync(path.join(distDir, "sw.js"), "utf8");
+
+  const expectedWasmHex = createHash("sha256").update(distWasm).digest("hex");
+  const expectedCssSri = "sha384-" + createHash("sha384").update(distCss).digest("base64");
+  const expectedAppSri = "sha384-" + createHash("sha384").update(distApp).digest("base64");
+
+  assert.ok(!distHtml.includes("__WASM_SHA256__"), "dist/index.html must replace __WASM_SHA256__");
+  assert.ok(
+    distHtml.includes(`name="mastercoin-wasm-sha256" content="${expectedWasmHex}"`),
+    "dist/index.html pinned WASM SHA-256 must match dist/mastercoin_wasm.wasm"
+  );
+  assert.ok(
+    distHtml.includes(`integrity="${expectedCssSri}"`),
+    "dist/index.html styles.css SRI must match dist/styles.css"
+  );
+  assert.ok(
+    distHtml.includes(`integrity="${expectedAppSri}"`),
+    "dist/index.html app.js SRI must match dist/app.js"
+  );
+  // Non-vacuous: dist must carry the per-build content-addressed name
+  // and must not keep whatever CACHE name the source sw.js declares.
+  const sourceCache = swJs.match(/const CACHE = "([^"]+)";/)?.[1];
+  assert.ok(sourceCache, "sw.js must declare const CACHE");
+  assert.ok(
+    /const CACHE = "mastercoin-pwa-[0-9a-f]{12}";/.test(distSw),
+    "dist/sw.js must stamp per-build atomic cache name mastercoin-pwa-<12 hex>"
+  );
+  assert.ok(
+    !distSw.includes(`"${sourceCache}"`),
+    "dist/sw.js must not keep the unstamped source CACHE name"
+  );
+}
 
 console.log("PASS: Mobile (Android/iOS) & Cloudflare PWA security hardening audit checks passed.");

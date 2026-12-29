@@ -35,8 +35,10 @@ fn usage() {
            --qsb-rpc-user <user>             RPC username (or env MASTERCOIN_RPC_USER; kept server-side)\n\
            --qsb-rpc-pass <pass>             RPC password (or env MASTERCOIN_RPC_PASS; kept server-side)\n\
            --swap-journal-dir <dir>          Optional atomic-swap journal dir for GET /api/v1/swap/list (or env MASTERCOIN_SWAP_JOURNAL_DIR)\n\
-           --managed                         Auto-start local sibling daemons with an auto-generated loopback token\n\
+           --managed                         Prepare loopback token; start the encrypted wallet only after UI setup/unlock (or when MASTERCOIN_SHIELDED_PASSPHRASE is set)\n\
            --open                            Open the desktop UI in the default browser\n\
+           --app-window                      Open the desktop UI in a sleek chromeless native app window (Edge/Chrome/Brave/Chromium, falls back to browser)\n\
+           --uri <mastercoin://...|bitcoin:> Pass an incoming OS payment or action URI to load on startup\n\
            -h, --help                        Show this help message"
     );
 }
@@ -53,7 +55,89 @@ fn parse_csv_mirrors(csv: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-fn open_browser(url: &str) {
+fn try_open_app_window(url: &str) -> bool {
+    let app_arg = format!("--app={}", url);
+    #[cfg(target_os = "windows")]
+    {
+        let mut candidates: Vec<std::path::PathBuf> = vec![
+            std::path::PathBuf::from(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+            std::path::PathBuf::from(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
+            std::path::PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            std::path::PathBuf::from(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+            std::path::PathBuf::from(r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe"),
+        ];
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let base = std::path::PathBuf::from(local);
+            candidates.push(base.join(r"Microsoft\Edge\Application\msedge.exe"));
+            candidates.push(base.join(r"Google\Chrome\Application\chrome.exe"));
+            candidates.push(base.join(r"BraveSoftware\Brave-Browser\Application\brave.exe"));
+        }
+        for bin in candidates {
+            if bin.is_file()
+                && Command::new(&bin)
+                    .args([app_arg.as_str(), "--new-window"])
+                    .spawn()
+                    .is_ok()
+            {
+                return true;
+            }
+        }
+        for name in ["msedge", "chrome", "brave"] {
+            if Command::new(name)
+                .args([app_arg.as_str(), "--new-window"])
+                .spawn()
+                .is_ok()
+            {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        for bin in [
+            "chromium",
+            "chromium-browser",
+            "google-chrome",
+            "google-chrome-stable",
+            "brave-browser",
+            "microsoft-edge",
+            "vivaldi",
+        ] {
+            if Command::new(bin)
+                .args([app_arg.as_str(), "--class=Mastercoin Desktop"])
+                .spawn()
+                .is_ok()
+            {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for app in [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        ] {
+            if std::path::Path::new(app).is_file()
+                && Command::new(app)
+                    .args([app_arg.as_str(), "--new-window"])
+                    .spawn()
+                    .is_ok()
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn open_browser(url: &str, app_window: bool) {
+    if app_window && try_open_app_window(url) {
+        return;
+    }
     #[cfg(target_os = "macos")]
     let _ = Command::new("open").arg(url).spawn();
     #[cfg(target_os = "windows")]
@@ -119,6 +203,7 @@ fn main() {
     let mut pool_addr = "127.0.0.1:18700".to_string();
     let mut managed = false;
     let mut should_open = false;
+    let mut app_window = false;
     let mut auto_tor = true;
 
     let mut args = std::env::args().skip(1);
@@ -130,6 +215,22 @@ fn main() {
             }
             "--managed" => managed = true,
             "--open" => should_open = true,
+            "--app-window" => {
+                should_open = true;
+                app_window = true;
+                cfg.app_window_mode = true;
+            }
+            "--uri" => {
+                let v = args.next().unwrap_or_else(|| {
+                    eprintln!("missing value for --uri");
+                    std::process::exit(2);
+                });
+                let validated = mastercoin_desktop::validate_launch_uri(&v).unwrap_or_else(|e| {
+                    eprintln!("invalid --uri: {}", e);
+                    std::process::exit(2);
+                });
+                cfg.initial_uri = Some(validated);
+            }
             "--no-auto-tor" => auto_tor = false,
             "--listen" => {
                 let v = args.next().unwrap_or_else(|| {
@@ -401,7 +502,7 @@ fn main() {
     println!("Press Ctrl+C to stop.");
 
     if should_open {
-        open_browser(&bootstrap_url);
+        open_browser(&bootstrap_url, app_window);
     }
 
     loop {

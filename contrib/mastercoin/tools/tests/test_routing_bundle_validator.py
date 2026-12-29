@@ -780,6 +780,100 @@ rules:
             with self.assertRaises(rbv.BundleValidationError):
                 rbv.validate_bundle(rbv.parse_literal_json(json.dumps(nl_raw)))
 
+    def test_ductor_310_static_cel_and_pattern_cost_limiter(self) -> None:
+        # Normal rule expressions stay well under MAX_CEL_EXPR_COST (256)
+        ok_ast = rbv.parse_cel_expression(
+            "routable.kind == 'qsb_grind' && recipient.cuda == true && recipient.cpu_pct <= 85"
+        )
+        self.assertLessEqual(rbv.estimate_cel_expression_cost(ok_ast), rbv.MAX_CEL_EXPR_COST)
+
+        # Oversized string literal rejected statically before evaluation
+        huge_str = "routable.kind == '" + ("a" * (rbv.MAX_CEL_STRING_LITERAL_LEN + 1)) + "'"
+        with self.assertRaisesRegex(rbv.CelValidationError, r"string literal length"):
+            rbv.parse_cel_expression(huge_str)
+
+        # High-cost conjunction chain (exceeds MAX_CEL_EXPR_COST while under token cap) rejected
+        heavy_expr = " && ".join(f"routable.a.b.c == {i}" for i in range(40))
+        with self.assertRaisesRegex(rbv.CelValidationError, r"static cost"):
+            rbv.parse_cel_expression(heavy_expr)
+
+        # Pathological nested-quantifier regex patterns score strictly above MAX_PATTERN_COST
+        # and fail closed with CelValidationError via validate_text_pattern.
+        redos_patterns = [
+            "(a+)+",
+            "([a-z]+)*$",
+            "(a*)*",
+            "(a?)+",
+            "(a+){2,5}",
+            "(a{1,5})+",
+            "((a+)b)+",
+            "(?:a+)+",
+            "(a+)+?",
+            "(a|aa)+",
+            "(a|a)*",
+            "a++",
+            "((a+)+)+((b*)*)*((c+)+)+",
+        ]
+        for pat in redos_patterns:
+            with self.subTest(redos_pattern=pat):
+                self.assertGreater(
+                    rbv.estimate_text_pattern_cost(pat), rbv.MAX_PATTERN_COST
+                )
+                with self.assertRaisesRegex(rbv.CelValidationError, r"static cost"):
+                    rbv.validate_text_pattern(pat)
+
+        # Benign real-world patterns stay within MAX_PATTERN_COST and pass validation.
+        benign_patterns = [
+            "eu-west-1",
+            "^[a-z0-9._-]+$",
+            "^(us|eu|ap)-(east|west)-[0-9]{1,3}$",
+            "([a-z]+)?",
+            r"(\+)+",
+            r"([a+])+",
+            "foo.*?bar",
+            "(a+)(b+)",
+        ]
+        for pat in benign_patterns:
+            with self.subTest(benign_pattern=pat):
+                cost = rbv.validate_text_pattern(pat)
+                self.assertLessEqual(cost, rbv.MAX_PATTERN_COST)
+
+    def test_ductor_310_regex_comment_verbose_and_brace_redos_fail_closed(self) -> None:
+        # Regex comment groups `(?#...)`, inline verbose `x` flags, and
+        # malformed `{` fallthrough before groups must fail closed (> MAX_PATTERN_COST).
+        bypass_payloads = [
+            "(?#[)((a+)+)+$",
+            "(?x)#[\n((a+)+)+$",
+            "(a+)(?#)+$",
+            "(a|aa)(?#)+$",
+            "(?x)(a+) +$",
+            "(?imx:(a+) +)$",
+            "(?ix-m:(a+) +)$",
+            "a{(a+)+$",
+            "{(a+)+$",
+            "a{1,(a+)+$",
+        ]
+        for pat in bypass_payloads:
+            with self.subTest(bypass_payload=pat):
+                self.assertGreater(
+                    rbv.estimate_text_pattern_cost(pat), rbv.MAX_PATTERN_COST
+                )
+                with self.assertRaisesRegex(rbv.CelValidationError, r"static cost"):
+                    rbv.validate_text_pattern(pat)
+
+        # Benign inline flags without enabled `x` (including disabled `-x`) still pass.
+        benign_inline_flags = [
+            "(?i)^[a-z]+$",
+            "(?i-x:^[a-z]+$)",
+            "(?-x:^[a-z]+$)",
+            "(?m)^foo$",
+            "[(?#]+",
+        ]
+        for pat in benign_inline_flags:
+            with self.subTest(benign_inline_flag=pat):
+                cost = rbv.validate_text_pattern(pat)
+                self.assertLessEqual(cost, rbv.MAX_PATTERN_COST)
+
 
 if __name__ == "__main__":
     unittest.main()

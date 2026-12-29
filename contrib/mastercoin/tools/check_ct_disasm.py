@@ -120,8 +120,20 @@ _V0_INHERENT_RE = re.compile(r"^<([^<>]+)>::")
 _RUST_HASH_SUFFIX_RE = re.compile(r"::h[0-9a-f]{16}$")
 _CLONE_SUFFIX_RE = re.compile(r"\.(?:cold|constprop|isra|part)(?:\.[0-9]+)*$")
 
-# x86_64 division mnemonics & aarch64 udiv/sdiv
-_DIV_MNEMONIC_RE = re.compile(r"^(?:i?div[bwlq]?|[us]div)$")
+# x86_64 integer division mnemonics & aarch64 udiv/sdiv
+_INT_DIV_MNEMONIC_RE = re.compile(r"^(?:i?div[bwlq]?|[us]div)$")
+
+# SIMD / scalar floating-point division mnemonics (x86_64 + aarch64); enforced
+# across all non-benchmark crypto symbols (benchmark timing helpers legitimately
+# compute `elapsed.as_secs_f64()`).
+_FP_DIV_MNEMONIC_RE = re.compile(r"^(?:v?div[ps][sd]|fdiv)$")
+_BENCH_SYMBOL_SUBSTRINGS = ("::build_bench_",)
+
+# Software compiler-rt / libgcc division/modulo helpers (e.g. u128 `/` or `%`
+# lowering to `__udivti3` / `__umodti3` which bypass hardware `div` scans).
+_SW_DIV_CALLEE_RE = re.compile(
+    r"(?:^|::|@)(?:__u?(?:div|mod)(?:ti3|modti4|di3|si3)|__aeabi_u?ldivmod)(?:@|$)"
+)
 
 # Conditional branch mnemonics (x86_64 j* excluding unconditional jmp*, plus aarch64)
 _X86_COND_JMP_RE = re.compile(r"^j(?!mp)[a-z]+$")
@@ -221,7 +233,12 @@ def parse_objdump(disasm_text: str) -> Dict[str, SymbolAudit]:
         mnemonic, target, callee = _extract_mnemonic_and_target(insn_text)
         if callee is not None:
             cur_callees.append(callee)
-        if _DIV_MNEMONIC_RE.match(mnemonic):
+            if _SW_DIV_CALLEE_RE.search(callee):
+                cur_divs.append(f"{addr:x}: {insn_text}")
+        if _INT_DIV_MNEMONIC_RE.match(mnemonic) or (
+            _FP_DIV_MNEMONIC_RE.match(mnemonic)
+            and not any(sub in cur_name for sub in _BENCH_SYMBOL_SUBSTRINGS)
+        ):
             cur_divs.append(f"{addr:x}: {insn_text}")
         elif _X86_COND_JMP_RE.match(mnemonic) or _ARM_COND_JMP_RE.match(mnemonic):
             entry = f"{addr:x}: {insn_text}"

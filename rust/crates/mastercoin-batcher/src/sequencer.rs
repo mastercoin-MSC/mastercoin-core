@@ -17,14 +17,16 @@
 //!   `sponsor_pot_sats`, approved deposits, and pending escape carriers via temp-file +
 //!   atomic rename so restarts never lose escape hatches or reuse `batch_id`.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 
 use mastercoin_consensus_ffi::{wire, Pool, MCPT_OK};
 use mastercoin_ledger_core::{
     LedgerNetwork, PrivateDeltaMode, PrivateProofVerifier, PrivateTransfer,
 };
+use mastercoin_shielded::secp256k1::AffinePoint;
 use mastercoin_stark::Plonky3PrivateVerifier;
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::tx::OutPoint;
@@ -52,7 +54,47 @@ pub const MAX_RETAINED_ESCAPE_CARRIERS: usize = 1_024;
 pub const MAX_APPROVED_SHIELD_DEPOSITS: usize = 4_096;
 
 const SNAPSHOT_MAGIC: [u8; 4] = *b"MCBJ";
-const SNAPSHOT_VERSION: u8 = 1;
+/// Version 2 binds every approved L1 Shield `deposit_id` to its exact confirmed
+/// `(account, asset, amount)` tuple (Issue #483 / Settlement R2).
+const SNAPSHOT_VERSION: u8 = 2;
+
+/// Confirmed L1 Shield funding authorization bound to exact L1 output metadata
+/// (Issue #483 / Settlement R2).
+///
+/// A `PrivateDeltaMode::Shield` transfer referencing a pre-approved `deposit_id`
+/// is accepted ONLY if its `bound_account` (and `shield_auth.from`), `asset`, and
+/// `delta_amount` match this confirmed L1 deposit verbatim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ApprovedL1Deposit {
+    /// Confirmed L1 depositor's 33-byte compressed secp256k1 public key.
+    pub account: [u8; 33],
+    /// Confirmed Omni property / asset ID (must be non-zero).
+    pub asset: u32,
+    /// Confirmed L1 deposit amount (must be `1..=i64::MAX`, matching Omni `int64_t` tallies).
+    pub amount: u64,
+}
+
+impl ApprovedL1Deposit {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.asset == 0 {
+            return Err("approved L1 shield deposit asset must be non-zero".into());
+        }
+        if self.amount == 0 || self.amount > i64::MAX as u64 {
+            return Err(format!(
+                "approved L1 shield deposit amount ({}) must be in 1..={}",
+                self.amount,
+                i64::MAX
+            ));
+        }
+        match AffinePoint::from_bytes(&self.account) {
+            Ok(pt) if pt.is_on_curve() => Ok(()),
+            _ => Err(
+                "approved L1 shield deposit account must be a valid on-curve compressed secp256k1 pubkey"
+                    .into(),
+            ),
+        }
+    }
+}
 
 /// Policy configuration for [`ZeroFeeSequencer`].
 #[derive(Clone, Debug)]
@@ -230,9 +272,10 @@ pub struct ZeroFeeSequencer {
     settled_escape_order: VecDeque<[u8; 32]>,
     settled_batches: BTreeMap<u64, SettledBatch>,
     /// Fail-closed Shield funding allowlist: only L1-verified deposit IDs pre-approved
-    /// by the trusted L1 watcher/admin may mint shielded supply via `Shield` mode.
+    /// with their exact confirmed `(account, asset, amount)` tuple by the trusted L1
+    /// watcher/admin may mint shielded supply via `Shield` mode (Issue #483 / Settlement R2).
     require_approved_shield_deposits: bool,
-    approved_shield_deposits: BTreeSet<[u8; 36]>,
+    approved_shield_deposits: BTreeMap<[u8; 36], ApprovedL1Deposit>,
     sponsor_pot_sats: u64,
     next_batch_id: u64,
     total_zero_fee_txs: u64,
@@ -265,7 +308,7 @@ impl ZeroFeeSequencer {
             settled_escape_order: VecDeque::new(),
             settled_batches: BTreeMap::new(),
             require_approved_shield_deposits: true,
-            approved_shield_deposits: BTreeSet::new(),
+            approved_shield_deposits: BTreeMap::new(),
             sponsor_pot_sats: 0,
             next_batch_id: 1,
             total_zero_fee_txs: 0,
@@ -280,18 +323,38 @@ impl ZeroFeeSequencer {
         &self.pool
     }
 
-    /// Pre-approve a confirmed L1 Shield funding deposit ID (`txid || vout_le`) verified by
-    /// the trusted L1 watcher/node so a matching `Shield` transfer can enter the sequencer.
-    pub fn approve_l1_shield_deposit(&mut self, deposit_id: [u8; 36]) -> Result<(), String> {
-        if self.approved_shield_deposits.len() >= MAX_APPROVED_SHIELD_DEPOSITS
-            && !self.approved_shield_deposits.contains(&deposit_id)
-        {
+    /// Pre-approve a confirmed L1 Shield funding deposit (`txid || vout_le`) bound to the
+    /// exact confirmed L1 depositor pubkey, Omni asset ID, and amount (Issue #483 / Settlement R2).
+    ///
+    /// Re-approving the same `deposit_id` with identical `(account, asset, amount)` is idempotent;
+    /// attempting to rebind an existing `deposit_id` to different metadata fails closed.
+    pub fn approve_l1_shield_deposit(
+        &mut self,
+        deposit_id: [u8; 36],
+        deposit: ApprovedL1Deposit,
+    ) -> Result<(), String> {
+        deposit.validate()?;
+        if let Some(existing) = self.approved_shield_deposits.get(&deposit_id) {
+            if *existing != deposit {
+                return Err(
+                    "L1 shield deposit_id already approved with different (account, asset, amount) binding"
+                        .into(),
+                );
+            }
+            return Ok(());
+        }
+        if self.approved_shield_deposits.len() >= MAX_APPROVED_SHIELD_DEPOSITS {
             return Err(format!(
                 "approved shield deposit registry full ({MAX_APPROVED_SHIELD_DEPOSITS})"
             ));
         }
-        self.approved_shield_deposits.insert(deposit_id);
+        self.approved_shield_deposits.insert(deposit_id, deposit);
         Ok(())
+    }
+
+    /// Inspect the currently pre-approved L1 deposit binding for `deposit_id`, if any.
+    pub fn approved_l1_shield_deposit(&self, deposit_id: &[u8; 36]) -> Option<ApprovedL1Deposit> {
+        self.approved_shield_deposits.get(deposit_id).copied()
     }
 
     /// Configure whether `Shield` transfers require prior L1 deposit approval (defaults to `true`).
@@ -378,15 +441,41 @@ impl ZeroFeeSequencer {
             return Err("duplicate transfer already sequenced".into());
         }
 
-        // Fail-closed Shield funding authorization: prevent unbacked off-chain shielded minting.
+        // Fail-closed Shield funding authorization (Issue #483 / Settlement R2):
+        // bind the Shield transfer's exact (account, asset, delta_amount) to the
+        // confirmed L1 deposit record so a small L1 deposit can NEVER mint an inflated
+        // amount, substitute assets, or hijack another depositor's credit.
         let mut consumed_deposit: Option<[u8; 36]> = None;
         if pt.statement.mode == PrivateDeltaMode::Shield && self.require_approved_shield_deposits {
             let dep_id = funding_deposit_id.ok_or_else(|| {
                 "Shield transfer requires an L1-approved funding_deposit_id".to_string()
             })?;
-            if !self.approved_shield_deposits.contains(&dep_id) {
+            let approved = self.approved_shield_deposits.get(&dep_id).ok_or_else(|| {
+                "unverified Shield funding_deposit_id rejected: deposit must be pre-approved from confirmed L1 carrier"
+                    .to_string()
+            })?;
+            if pt.statement.asset != approved.asset {
+                return Err(format!(
+                    "Shield L1 deposit asset mismatch: transfer claims asset {}, L1 deposit approved asset {}",
+                    pt.statement.asset, approved.asset
+                ));
+            }
+            if pt.statement.delta_amount != approved.amount {
+                return Err(format!(
+                    "Shield L1 deposit value mismatch: transfer claims delta_amount {}, L1 deposit approved amount {}",
+                    pt.statement.delta_amount, approved.amount
+                ));
+            }
+            if pt.statement.bound_account != Some(approved.account) {
                 return Err(
-                    "unverified Shield funding_deposit_id rejected: deposit must be pre-approved from confirmed L1 carrier"
+                    "Shield L1 deposit account mismatch: transfer bound_account does not match approved L1 depositor"
+                        .to_string(),
+                );
+            }
+            let auth_from = pt.shield_auth.as_ref().map(|a| a.from);
+            if auth_from != Some(approved.account) {
+                return Err(
+                    "Shield L1 deposit signer mismatch: shield_auth.from does not match approved L1 depositor"
                         .to_string(),
                 );
             }
@@ -667,8 +756,11 @@ impl ZeroFeeSequencer {
         let dep_count = u32::try_from(self.approved_shield_deposits.len())
             .map_err(|_| "approved deposits exceed u32::MAX".to_string())?;
         buf.extend_from_slice(&dep_count.to_le_bytes());
-        for dep in &self.approved_shield_deposits {
-            buf.extend_from_slice(dep);
+        for (dep_id, approved) in &self.approved_shield_deposits {
+            buf.extend_from_slice(dep_id);
+            buf.extend_from_slice(&approved.account);
+            buf.extend_from_slice(&approved.asset.to_le_bytes());
+            buf.extend_from_slice(&approved.amount.to_le_bytes());
         }
 
         let pend_count = u32::try_from(self.pending.len())
@@ -697,8 +789,15 @@ impl ZeroFeeSequencer {
             }
         }
         let tmp_path = path.with_extension("tmp");
-        fs::write(&tmp_path, &buf).map_err(|e| format!("failed to write temp snapshot: {e}"))?;
-        // Windows fs::rename fails if target exists; remove old snapshot after tmp is flushed.
+        {
+            let mut file = fs::File::create(&tmp_path)
+                .map_err(|e| format!("failed to create temp snapshot: {e}"))?;
+            file.write_all(&buf)
+                .map_err(|e| format!("failed to write temp snapshot: {e}"))?;
+            file.sync_all()
+                .map_err(|e| format!("failed to fsync temp snapshot: {e}"))?;
+        }
+        #[cfg(windows)]
         if path.exists() {
             let _ = fs::remove_file(path);
         }
@@ -762,8 +861,16 @@ impl ZeroFeeSequencer {
             return Err("snapshot approved_shield_deposits exceeds cap".into());
         }
         for _ in 0..dep_count {
-            let dep: [u8; 36] = take(body, &mut pos, 36)?.try_into().unwrap();
-            seq.approved_shield_deposits.insert(dep);
+            let dep_id: [u8; 36] = take(body, &mut pos, 36)?.try_into().unwrap();
+            let account: [u8; 33] = take(body, &mut pos, 33)?.try_into().unwrap();
+            let asset = u32::from_le_bytes(take(body, &mut pos, 4)?.try_into().unwrap());
+            let amount = u64::from_le_bytes(take(body, &mut pos, 8)?.try_into().unwrap());
+            let approved = ApprovedL1Deposit {
+                account,
+                asset,
+                amount,
+            };
+            seq.approve_l1_shield_deposit(dep_id, approved)?;
         }
 
         let pend_count = u32::from_le_bytes(take(body, &mut pos, 4)?.try_into().unwrap()) as usize;

@@ -25,7 +25,7 @@ use crate::sha256::sha256;
 use crate::timing::{BridgeTimingPolicy, ResponsePacer};
 use crate::wal::decode_checkpoint_opreturn;
 use crate::wallet_daemon::{
-    build_hybrid_pegin_note, connect_tcp_or_socks5, http_request, HybridShieldedAddress,
+    build_hybrid_pegin_note, connect_tcp_or_socks5, http_request_via, HybridShieldedAddress,
 };
 use crate::zeroize::ct_eq_bytes;
 
@@ -878,8 +878,9 @@ impl L1BridgeWatcher {
                         hex::encode(&p),
                         hex::encode(&env)
                     );
-                    let _ = http_request(
+                    let _ = http_request_via(
                         &self.pool_addr,
+                        self.rpc.socks5_proxy.as_deref(),
                         "POST",
                         "/v2/pegin",
                         Some(&self.pool_admin_token_hex),
@@ -920,8 +921,9 @@ impl L1BridgeWatcher {
                         hex::encode(&p),
                         hex::encode(&env)
                     );
-                    let _ = http_request(
+                    let _ = http_request_via(
                         &self.pool_addr,
+                        self.rpc.socks5_proxy.as_deref(),
                         "POST",
                         "/v2/pegin",
                         Some(&self.pool_admin_token_hex),
@@ -945,8 +947,10 @@ impl L1BridgeWatcher {
 
     /// Queue a verified peg-out exit for batched L1 dispatch (persisted if `state_path` is
     /// set). FAIL-CLOSED: rejected with `Err` if the exit address is not a fully valid
-    /// bech32/bech32m or base58check L1 address (see `validate_exit_address`).
+    /// bech32/bech32m or base58check L1 address (see `validate_exit_address`), or if
+    /// `amount_atomic == 0`, or if a BTC peg-out is below Bitcoin Core dust (`546` sats).
     pub fn queue_pegout(&mut self, exit: PendingPegout) -> Result<(), String> {
+        const BTC_DUST_LIMIT_SATS: u64 = 546;
         // PR #398 finding 2 (PR #410): validate the destination at queue time,
         // so a malformed address is never persisted as a pending exit and the
         // rejection is logged.
@@ -954,13 +958,23 @@ impl L1BridgeWatcher {
             eprintln!("l1_bridge: peg-out rejected at queue time: {e}");
             return Err(e);
         }
+        if exit.amount_atomic == 0 {
+            return Err("peg-out amount_atomic must be > 0".to_string());
+        }
+        if exit.asset_id == BTC_ASSET_ID && exit.amount_atomic < BTC_DUST_LIMIT_SATS {
+            return Err(format!(
+                "BTC peg-out amount {} sats is below L1 dust threshold ({} sats)",
+                exit.amount_atomic, BTC_DUST_LIMIT_SATS
+            ));
+        }
         self.pending_pegouts.push(exit);
         self.save_state()?;
         Ok(())
     }
 
     /// Queue a peg-out exit at `current_epoch`, applying `self.pegout_delay_epochs`.
-    /// FAIL-CLOSED: rejected with `Err` on an invalid exit address (see `queue_pegout`).
+    /// FAIL-CLOSED: rejected with `Err` on an invalid exit address or zero/dust amount
+    /// (see `queue_pegout`).
     pub fn queue_pegout_at_epoch(
         &mut self,
         asset_id: u32,
@@ -968,19 +982,12 @@ impl L1BridgeWatcher {
         exit_address: impl Into<String>,
         current_epoch: u32,
     ) -> Result<(), String> {
-        let exit_address = exit_address.into();
-        if let Err(e) = validate_exit_address(&exit_address) {
-            eprintln!("l1_bridge: peg-out rejected at queue time: {e}");
-            return Err(e);
-        }
-        self.pending_pegouts.push(PendingPegout {
+        self.queue_pegout(PendingPegout {
             asset_id,
             amount_atomic,
-            exit_address,
+            exit_address: exit_address.into(),
             release_after_epoch: current_epoch.saturating_add(self.pegout_delay_epochs),
-        });
-        self.save_state()?;
-        Ok(())
+        })
     }
 
     /// Dispatch all mature (`release_after_epoch <= current_epoch`), non-frozen peg-outs on L1
@@ -1014,6 +1021,7 @@ impl L1BridgeWatcher {
         &mut self,
         current_epoch: u32,
     ) -> Result<(Vec<String>, Vec<PendingPegout>), String> {
+        const BTC_DUST_LIMIT_SATS: u64 = 546;
         let queued = std::mem::take(&mut self.pending_pegouts);
         let mut mature = Vec::new();
         let mut blocked = Vec::new();
@@ -1030,7 +1038,20 @@ impl L1BridgeWatcher {
                 deferred_threshold_btc += 1;
                 self.pending_pegouts.push(exit);
             } else if self.canonical_split_enabled {
-                for chunk in split_canonical_denominations(exit.amount_atomic, 6) {
+                let mut chunks = split_canonical_denominations(exit.amount_atomic, 6);
+                // Fold any sub-dust remainder into the preceding chunk for native BTC
+                // peg-outs so Bitcoin Core never rejects a dust chunk and HoL-blocks the queue.
+                if exit.asset_id == BTC_ASSET_ID
+                    && chunks.len() >= 2
+                    && *chunks.last().unwrap_or(&0) < BTC_DUST_LIMIT_SATS
+                {
+                    if let Some(dust_rem) = chunks.pop() {
+                        if let Some(last) = chunks.last_mut() {
+                            *last = last.saturating_add(dust_rem);
+                        }
+                    }
+                }
+                for chunk in chunks {
                     mature.push(PendingPegout {
                         asset_id: exit.asset_id,
                         amount_atomic: chunk,
@@ -1044,12 +1065,10 @@ impl L1BridgeWatcher {
         }
 
         if mature.is_empty() && deferred_threshold_btc > 0 {
+            self.pending_pegouts.extend(blocked);
             let _ = self.save_state();
             return Err("BTC peg-outs require threshold multisig signing (single-wallet sendtoaddress disabled); use broadcast_btc_threshold_pegout".to_string());
         }
-
-        // Persist dequeued state BEFORE broadcasting on L1 so a crash mid-flush cannot double-pay.
-        self.save_state()?;
 
         // Fisher-Yates shuffle mature peg-outs using the OS CSPRNG
         // (`BCryptGenRandom` on Windows, `/dev/urandom` on Unix).
@@ -1069,7 +1088,29 @@ impl L1BridgeWatcher {
         );
         let mut sent = Vec::with_capacity(mature.len());
         let mut queue: std::collections::VecDeque<PendingPegout> = mature.into();
-        while let Some(exit) = queue.pop_front() {
+        let deferred_base_len = self.pending_pegouts.len();
+        while let Some(exit) = queue.front().cloned() {
+            // Crash-safe per-item persistence (EXIT-H4): persist ALL deferred, blocked,
+            // and remaining unsent peg-outs BEFORE broadcasting ONLY this single `exit`.
+            // A SIGKILL mid-broadcast can neither double-pay `exit` nor lose any unsent
+            // peg-outs queued behind it (nor drop `blocked` frozen exits).
+            //
+            // Persistence is transactional: `exit` stays in `queue` until `save_state`
+            // succeeds. A transient save failure restores both the in-memory queue and
+            // `pending_pegouts` and never broadcasts an unrecorded peg-out.
+            let pending_before = self.pending_pegouts.clone();
+            self.pending_pegouts.truncate(deferred_base_len);
+            self.pending_pegouts.extend(blocked.iter().cloned());
+            self.pending_pegouts.extend(queue.iter().skip(1).cloned());
+            if let Err(e) = self.save_state() {
+                self.pending_pegouts = pending_before;
+                self.pending_pegouts.truncate(deferred_base_len);
+                self.pending_pegouts.extend(blocked.iter().cloned());
+                self.pending_pegouts.extend(queue.iter().cloned());
+                return Err(e);
+            }
+            queue.pop_front();
+
             let broadcast_start = Instant::now();
             let result = if exit.asset_id == BTC_ASSET_ID {
                 self.rpc
@@ -1088,10 +1129,10 @@ impl L1BridgeWatcher {
                     pegout_pacer.wait_from(broadcast_start);
                 }
                 Err(e) => {
-                    // Partial-flush safety: the dequeued state was already persisted
-                    // above, so re-queue the failed peg-out and every unsent one
-                    // behind it, and persist again BEFORE returning the error —
-                    // otherwise a mid-flush RPC failure would silently drop them.
+                    // Re-queue the failed peg-out together with all remaining unsent
+                    // peg-outs AND blocked frozen exits before persisting and returning.
+                    self.pending_pegouts.truncate(deferred_base_len);
+                    self.pending_pegouts.extend(blocked);
                     self.pending_pegouts.push(exit);
                     self.pending_pegouts.extend(queue.into_iter());
                     let _ = self.save_state();
@@ -1099,6 +1140,13 @@ impl L1BridgeWatcher {
                 }
             }
         }
+        // Final state after all mature peg-outs succeeded: keep deferred
+        // (future-epoch / threshold-gated) items and frozen `blocked` exits.
+        // `blocked` is also returned to the caller. A save_state() failure here
+        // must not drop frozen exits from memory or the next disk write.
+        self.pending_pegouts.truncate(deferred_base_len);
+        self.pending_pegouts.extend(blocked.iter().cloned());
+        self.save_state()?;
         Ok((sent, blocked))
     }
 
@@ -2810,7 +2858,7 @@ mod exit_address_tests {
         let mut w = watcher()
             .with_state_file(&path)
             .expect("attach durable state file");
-        for amt in [100u64, 200, 300] {
+        for amt in [1000u64, 2000, 3000] {
             w.queue_pegout(exit(0, amt)).expect("queue peg-out");
         }
         assert_eq!(w.pending_pegouts.len(), 3);
@@ -2823,7 +2871,7 @@ mod exit_address_tests {
             "unsent peg-outs must be re-queued after a failed flush"
         );
         let total: u64 = w.pending_pegouts.iter().map(|p| p.amount_atomic).sum();
-        assert_eq!(total, 600, "no peg-out amount may be lost in a failed flush");
+        assert_eq!(total, 6000, "no peg-out amount may be lost in a failed flush");
 
         // Persisted: a fresh watcher loading the same state file sees all three.
         let w2 = watcher()

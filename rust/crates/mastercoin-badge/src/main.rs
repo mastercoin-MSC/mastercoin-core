@@ -1,12 +1,17 @@
 //! `mastercoin-badge` CLI — inspect opt-in `MSC` tiers and run live ZK badge + E2EE forum demos.
 
 use std::env;
+use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::thread;
+use std::time::Duration;
 
 use mastercoin_badge::{
     open_and_verify_forum_post, prove_zk_msc_badge, seal_forum_post, verify_zk_msc_badge,
-    ForumRoomKey, ForumRoomLog, MscTier, ShieldedMscNotePublic, ShieldedMscNoteSecret,
-    ZkBadgeScope, WILLETS_PER_MSC,
+    ForumRelayConfig, ForumRelayServer, ForumRoomKey, ForumRoomLog, MscTier,
+    ShieldedMscNotePublic, ShieldedMscNoteSecret, ZkBadgeScope, DEFAULT_MAX_ROOMS,
+    WILLETS_PER_MSC,
 };
 use mastercoin_shielded::secp256k1::random_scalar_from_urandom;
 use mastercoin_tx::SecretKey;
@@ -21,6 +26,9 @@ Usage:
   mastercoin-badge demo-zk-badge [--tier <spark|1msc|10msc|100msc|1000msc|willets:N>]
                                  [--balance-msc <u64>] [--ring-size <2..64>]
                                  [--forum <scope_id>] [--handle <name>]
+  mastercoin-badge serve-forum   [--listen 127.0.0.1:18950] [--data-dir <path>]
+                                 [--admin-token-env MASTERCOIN_FORUM_ADMIN_TOKEN]
+                                 [--min-l1-age-blocks 0] [--allow-non-loopback]
 "
     );
 }
@@ -149,6 +157,67 @@ fn cmd_demo_zk_badge(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_serve_forum(args: &[String]) -> Result<(), String> {
+    let mut bind_addr: SocketAddr = "127.0.0.1:18950".parse().expect("valid default addr");
+    let mut allow_non_loopback = false;
+    let mut data_dir: Option<PathBuf> = None;
+    let mut admin_token_env = "MASTERCOIN_FORUM_ADMIN_TOKEN".to_string();
+    let mut min_l1_age_blocks: u32 = 0;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--listen" => {
+                i += 1;
+                bind_addr = args
+                    .get(i)
+                    .ok_or("missing --listen <host:port>")?
+                    .parse()
+                    .map_err(|_| "invalid --listen socket address")?;
+            }
+            "--data-dir" => {
+                i += 1;
+                data_dir = Some(PathBuf::from(args.get(i).ok_or("missing --data-dir <path>")?));
+            }
+            "--admin-token-env" => {
+                i += 1;
+                admin_token_env = args.get(i).ok_or("missing --admin-token-env <VAR>")?.clone();
+            }
+            "--min-l1-age-blocks" => {
+                i += 1;
+                min_l1_age_blocks = args
+                    .get(i)
+                    .ok_or("missing --min-l1-age-blocks <u32>")?
+                    .parse()
+                    .map_err(|_| "invalid --min-l1-age-blocks u32")?;
+            }
+            "--allow-non-loopback" => {
+                allow_non_loopback = true;
+            }
+            other => return Err(format!("unknown flag '{other}'")),
+        }
+        i += 1;
+    }
+
+    let admin_token = env::var(&admin_token_env).ok().filter(|s| !s.is_empty());
+    let cfg = ForumRelayConfig {
+        bind_addr,
+        allow_non_loopback,
+        data_dir,
+        admin_token,
+        max_rooms: DEFAULT_MAX_ROOMS,
+        min_l1_age_blocks,
+    };
+    let server = ForumRelayServer::spawn(cfg)?;
+    println!(
+        "mastercoin-badge blind E2EE forum relay listening on http://{}",
+        server.addr()
+    );
+    loop {
+        thread::sleep(Duration::from_secs(3600));
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -161,6 +230,7 @@ fn main() -> ExitCode {
             Ok(())
         }
         "demo-zk-badge" => cmd_demo_zk_badge(&args[2..]),
+        "serve-forum" => cmd_serve_forum(&args[2..]),
         "-h" | "--help" | "help" => {
             usage();
             Ok(())
