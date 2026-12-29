@@ -237,6 +237,8 @@ fn maker_refund_fixture(confirmations: u64, discover: bool) -> RefundFixture {
         btc_funding_height: Some(100),
         btc_claim_txid: None,
         btc_refund_txid: None,
+        btc_claim_block_hash: None,
+        btc_refund_block_hash: None,
         btc_claim_dest_spk: Some(dest_spk.clone()),
         btc_refund_dest_spk: Some(dest_spk),
         xmr_lock_address: "55".repeat(47),

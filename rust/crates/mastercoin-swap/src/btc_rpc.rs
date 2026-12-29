@@ -13,6 +13,12 @@ use crate::swap_leg::SwapError;
 /// exhaust memory with an unbounded response body.
 pub const MAX_RPC_RESPONSE_BYTES: u64 = 32 * 1024 * 1024;
 
+/// Hard cap on raw-transaction fetches in one funding-spend scan.
+/// Bounds watchtower recovery work per tick regardless of mempool
+/// or block size; a spend beyond the budget stays undiscovered
+/// (fail closed) until a later tick or a journaled block hash.
+pub const MAX_SPEND_SCAN_TX_FETCHES: usize = 512;
+
 /// Connect with an explicit timeout: bare `TcpStream::connect` can block
 /// for the OS SYN timeout (minutes) on a filtered host, long past the
 /// caller's read/write timeout budget.
@@ -482,8 +488,29 @@ impl BitcoinRpcClient {
     }
 
     /// Query UTXO set (`gettxout <txid> <vout> true`). Returns `None` if spent or unknown.
+    /// With `include_mempool=true` a mempool spend also reports `None`.
     pub fn get_tx_out(&self, txid: &str, vout: u32) -> Result<Option<BitcoinTxOutInfo>, SwapError> {
-        let params = format!(r#"["{}",{},true]"#, json_escape(txid), vout);
+        self.get_tx_out_with_mempool(txid, vout, true)
+    }
+
+    /// Query the confirmed UTXO set only (`gettxout <txid> <vout> false`).
+    /// `Ok(None)` proves the output is spent in a confirmed block (or
+    /// unknown); a mempool-only spend still reports `Ok(Some(_))`.
+    pub fn get_tx_out_confirmed(
+        &self,
+        txid: &str,
+        vout: u32,
+    ) -> Result<Option<BitcoinTxOutInfo>, SwapError> {
+        self.get_tx_out_with_mempool(txid, vout, false)
+    }
+
+    fn get_tx_out_with_mempool(
+        &self,
+        txid: &str,
+        vout: u32,
+        include_mempool: bool,
+    ) -> Result<Option<BitcoinTxOutInfo>, SwapError> {
+        let params = format!(r#"["{}",{},{}]"#, json_escape(txid), vout, include_mempool);
         let resp = self.call_raw("gettxout", &params)?;
         if resp.contains(r#""result":null"#) {
             return Ok(None);
@@ -686,6 +713,24 @@ impl BitcoinRpcClient {
         Ok(extract_json_string_array(&resp, "tx"))
     }
 
+    /// Whether `txid` is currently in the mempool (`getmempoolentry`,
+    /// 1 RPC). Any error (not in mempool is RPC -5) reports `false`:
+    /// callers use this only to skip scans, and a false negative just
+    /// falls back to their other bounded checks.
+    pub fn is_in_mempool(&self, txid: &str) -> bool {
+        if txid.is_empty() {
+            return false;
+        }
+        let params = format!(r#"["{}"]"#, json_escape(txid));
+        // Require a real entry shape, not just transport success:
+        // a node (or test double) that answers unknown methods
+        // with a success-shaped envelope must not fake presence.
+        matches!(
+            self.call_raw("getmempoolentry", &params),
+            Ok(ref resp) if resp.contains(r#""vsize""#) && !resp.contains(r#""result":null"#)
+        )
+    }
+
     /// Return current mempool txids (`getrawmempool false`).
     pub fn get_raw_mempool(&self) -> Result<Vec<String>, SwapError> {
         let resp = self.call_raw("getrawmempool", "[false]")?;
@@ -700,6 +745,33 @@ impl BitcoinRpcClient {
         funding_txid: &str,
         funding_vout: u32,
         start_height: u64,
+    ) -> Result<Option<(String, Option<String>)>, SwapError> {
+        self.find_spending_txid_with_block_bounded(
+            funding_txid,
+            funding_vout,
+            start_height,
+            true,
+            MAX_SPEND_SCAN_TX_FETCHES,
+        )
+    }
+
+    /// Bounded variant of [`Self::find_spending_txid_with_block`]:
+    /// at most `max_tx_fetches` raw-transaction fetches total across
+    /// the mempool and block scans (blocks scanned tip-backwards,
+    /// so a recent spend is found first). With `include_mempool`
+    /// the mempool is scanned first; without it (caller already
+    /// proved a confirmed spend) blocks are scanned first and
+    /// `getrawmempool` runs only as a bounded fallback when the
+    /// block scan finds nothing or cannot run. Exhausting the
+    /// budget returns `Ok(None)` (fail closed: callers keep
+    /// waiting instead of starving co-hosted work).
+    pub fn find_spending_txid_with_block_bounded(
+        &self,
+        funding_txid: &str,
+        funding_vout: u32,
+        start_height: u64,
+        include_mempool: bool,
+        max_tx_fetches: usize,
     ) -> Result<Option<(String, Option<String>)>, SwapError> {
         let target_outpoint = mastercoin_wire::tx::OutPoint::from_display_hex(funding_txid, funding_vout)
             .map_err(|e| SwapError::InvalidProof(format!("invalid funding_txid: {e}")))?;
@@ -718,22 +790,60 @@ impl BitcoinRpcClient {
                 .any(|inp| inp.previous_output == target_outpoint)
         };
 
-        if let Ok(mempool) = self.get_raw_mempool() {
-            for txid in mempool {
-                if check_txid(&txid, None) {
-                    return Ok(Some((txid, None)));                }
+        let mut fetches = 0usize;
+        let mut scan_mempool = |fetches: &mut usize| -> Option<String> {
+            if let Ok(mempool) = self.get_raw_mempool() {
+                for txid in mempool {
+                    if *fetches >= max_tx_fetches {
+                        return None;
+                    }
+                    *fetches += 1;
+                    if check_txid(&txid, None) {
+                        return Some(txid);
+                    }
+                }
             }
-        }
-        let tip = self.get_block_count()?;
-        let from = start_height.min(tip);
-        for h in (from..=tip).rev() {
-            let bhash = self.get_block_hash(h)?;
-            for txid in self.get_block_txids(&bhash)? {
-                if check_txid(&txid, Some(&bhash)) {
-                    return Ok(Some((txid, Some(bhash))));                }
+            None
+        };
+        let mut scan_blocks =
+            |fetches: &mut usize| -> Result<Option<(String, String)>, SwapError> {
+                let tip = self.get_block_count()?;
+                let from = start_height.min(tip);
+                for h in (from..=tip).rev() {
+                    let bhash = self.get_block_hash(h)?;
+                    for txid in self.get_block_txids(&bhash)? {
+                        if *fetches >= max_tx_fetches {
+                            return Ok(None);
+                        }
+                        *fetches += 1;
+                        if check_txid(&txid, Some(&bhash)) {
+                            return Ok(Some((txid, bhash)));
+                        }
+                    }
+                }
+                Ok(None)
+            };
+
+        if include_mempool {
+            if let Some(txid) = scan_mempool(&mut fetches) {
+                return Ok(Some((txid, None)));
             }
+            return Ok(scan_blocks(&mut fetches)?.map(|(t, b)| (t, Some(b))));
         }
-        Ok(None)
+        // Confirmed-spend mode: blocks first, so the common case
+        // never touches `getrawmempool`. Only when the block scan
+        // finds nothing (or cannot run) fall back to a bounded
+        // mempool scan under the same fetch budget — the spend may
+        // have been reorged back into the mempool between the
+        // caller's `gettxout` proof and this scan.
+        match scan_blocks(&mut fetches) {
+            Ok(Some((txid, bhash))) => Ok(Some((txid, Some(bhash)))),
+            Ok(None) => Ok(scan_mempool(&mut fetches).map(|t| (t, None))),
+            Err(block_err) => match scan_mempool(&mut fetches) {
+                Some(txid) => Ok(Some((txid, None))),
+                None => Err(block_err),
+            },
+        }
     }
 
     /// Scan mempool and blocks from `start_height..=tip` for a transaction spending `(funding_txid, funding_vout)`.

@@ -148,6 +148,8 @@ fn test_desktop_swap_bridge_live_quotes_exchange_ranking_tor_fail_closed_and_jou
         btc_refund_dest_spk: None,
         btc_claim_txid: None,
         btc_refund_txid: None,
+        btc_claim_block_hash: None,
+        btc_refund_block_hash: None,
         xmr_lock_txid: Some("bb".repeat(32)),
         xmr_restore_height: Some(1_500_000),
         xmr_claim_dest_address: None,

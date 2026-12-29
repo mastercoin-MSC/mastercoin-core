@@ -408,6 +408,8 @@ fn sample_journal_record(swap_id: [u8; 32]) -> SwapJournalRecord {
         btc_refund_dest_spk: None,
         btc_claim_txid: None,
         btc_refund_txid: None,
+        btc_claim_block_hash: None,
+        btc_refund_block_hash: None,
         xmr_lock_txid: None,
         xmr_restore_height: None,
         xmr_claim_dest_address: None,

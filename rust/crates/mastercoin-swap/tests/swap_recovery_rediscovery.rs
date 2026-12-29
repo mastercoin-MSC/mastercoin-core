@@ -199,6 +199,13 @@ struct MockNode {
     gettxout_calls: usize,
     mempool_calls: usize,
     getblock_calls: usize,
+    /// Faithful `-txindex=0`: confirmed txs need the block hash.
+    txindex_disabled: bool,
+    /// Faithful `gettxout include_mempool=true`: a mempool spend of
+    /// the funding UTXO makes it report null (blockchain.cpp).
+    utxo_mempool_spent: bool,
+    mempoolentry_calls: usize,
+    raw_fetch_calls: usize,
 }
 
 fn spawn_mock_node(node: MockNode) -> (MockHttpServer, Arc<Mutex<MockNode>>) {
@@ -206,9 +213,22 @@ fn spawn_mock_node(node: MockNode) -> (MockHttpServer, Arc<Mutex<MockNode>>) {
     let bg = state.clone();
     let server = MockHttpServer::start(move |body| {
         let mut st = bg.lock().unwrap();
+        if body.contains(r#""method":"getmempoolentry""#) {
+            st.mempoolentry_calls += 1;
+            let txid = json_str_arg(body, 0).unwrap_or_default();
+            if st.mempool.contains(&txid) {
+                return r#"{"result":{"vsize":150,"weight":600,"time":1,"height":500,"descendantcount":1},"error":null,"id":"m"}"#
+                    .to_string();
+            }
+            return r#"{"result":null,"error":{"code":-5,"message":"Transaction not in mempool"},"id":"m"}"#
+                .to_string();
+        }
         if body.contains(r#""method":"gettxout""#) {
             st.gettxout_calls += 1;
-            if st.utxo_present {
+            let include_mempool = body.contains(",true]");
+            let present = st.utxo_present
+                && !(st.utxo_mempool_spent && include_mempool);
+            if present {
                 return format!(
                     r#"{{"result":{{"confirmations":6,"value":0.00100000,"scriptPubKey":{{"hex":"{}"}}}},"error":null,"id":"m"}}"#,
                     st.utxo_spk_hex
@@ -217,8 +237,20 @@ fn spawn_mock_node(node: MockNode) -> (MockHttpServer, Arc<Mutex<MockNode>>) {
             return r#"{"result":null,"error":null,"id":"m"}"#.to_string();
         }
         if body.contains(r#""method":"getrawtransaction""#) {
+            if body.contains(",false") {
+                st.raw_fetch_calls += 1;
+            }
             let txid = json_str_arg(body, 0).unwrap_or_default();
             if let Some((raw_hex, confs)) = st.txs.get(&txid).cloned() {
+                // `-txindex=0` (rawtransaction.cpp): a confirmed tx
+                // is only served with its confirming block hash.
+                if st.txindex_disabled && confs >= 1 {
+                    let bhash = json_str_arg(body, 1);
+                    if bhash.as_deref() != Some(st.block_hash.as_str()) {
+                        return r#"{"result":null,"error":{"code":-5,"message":"No such mempool or blockchain transaction. Use -txindex or provide a block hash to enable blockchain transaction queries"},"id":"m"}"#
+                            .to_string();
+                    }
+                }
                 if body.contains(",true") {
                     return format!(
                         r#"{{"result":{{"txid":"{txid}","confirmations":{confs}}},"error":null,"id":"m"}}"#
@@ -500,6 +532,8 @@ fn build_fixture(tag: &str, role: SwapRole, phase: SwapPhase) -> Fixture {
         btc_funding_height: Some(500),
         btc_claim_txid: None,
         btc_refund_txid: None,
+        btc_claim_block_hash: None,
+        btc_refund_block_hash: None,
         btc_claim_dest_spk: Some(dest_spk.clone()),
         btc_refund_dest_spk: Some(dest_spk),
         xmr_lock_address: "55".repeat(47),
@@ -1084,13 +1118,16 @@ fn taker_evicted_claim_with_empty_dest_is_not_rebroadcast() {
     cleanup(&fx);
 }
 
-/// Crash window: presig + adaptor secret journaled and phase
-/// `BtcClaimed`, but the crash hit before `btc_claim_txid` was
-/// persisted. With the UTXO provably unspent, recovery must
+/// Crash window: presig + adaptor secret journaled, but the crash
+/// hit before `btc_claim_txid` was persisted. The daemon saves the
+/// verified presig while the phase is still `XmrFunded`
+/// (`daemon.rs` sets `BtcClaimed` only on the same save that
+/// persists the claim txid), so the fixture must start from
+/// `XmrFunded`. With the UTXO provably unspent, recovery must
 /// broadcast the deterministic claim instead of erroring forever.
 #[test]
 fn taker_crash_before_claim_txid_persisted_broadcasts_claim() {
-    let mut fx = build_fixture("taker-crash-window", SwapRole::Taker, SwapPhase::BtcClaimed);
+    let mut fx = build_fixture("taker-crash-window", SwapRole::Taker, SwapPhase::XmrFunded);
     fx.record.btc_claim_txid = None;
     let mut node = node_for(&fx);
     node.utxo_present = true;
@@ -1201,6 +1238,287 @@ fn maker_claim_0conf_unspent_utxo_does_not_rescan() {
     assert_eq!(st.mempool_calls, 0, "no mempool scan while UTXO unspent");
     assert_eq!(st.getblock_calls, 0, "no block scan while UTXO unspent");
     assert!(st.gettxout_calls > 0, "the gettxout precheck must run");
+    drop(st);
+    cleanup(&fx);
+}
+
+/// Attack/recovery: the recorded 0-conf refund was evicted and
+/// never mined, so `getrawtransaction` returns RPC -5 (`Err`) on
+/// BOTH `-txindex=0` and `-txindex=1`, while a replacement refund
+/// confirmed. With `force_refund=false` recovery must rediscover
+/// and settle on the replacement refund, not feed its CSV witness
+/// into claim secret extraction (`InvalidProof`).
+#[test]
+fn maker_evicted_refund_replaced_by_confirmed_refund_settles_without_force() {
+    let mut fx = build_fixture(
+        "refund-evicted-err",
+        SwapRole::Maker,
+        SwapPhase::BtcRefundBroadcast,
+    );
+    fx.record.btc_refund_txid = Some(fx.refund_a_txid.clone());
+    let mut node = node_for(&fx);
+    // refund_a absent: never mined, unknown to any node.
+    node.txs
+        .insert(fx.refund_b_txid.clone(), (fx.refund_b_hex.clone(), 6));
+    node.block_txids = vec![fx.refund_b_txid.clone()];
+    node.utxo_present = false;
+    let (server, _state) = spawn_mock_node(node);
+
+    let after = save_and_resume(&fx, &server.addr, Duration::from_secs(5))
+        .expect("evicted recorded refund (Err) must rediscover the confirmed refund");
+    assert_eq!(after.phase, SwapPhase::BtcRefunded);
+    assert_eq!(
+        after.btc_refund_txid.as_deref(),
+        Some(fx.refund_b_txid.as_str())
+    );
+    assert!(after.secrets.is_empty(), "floor reached: secrets scrubbed");
+    cleanup(&fx);
+}
+
+/// Attack/recovery (`-txindex=0`): the maker's own recorded refund
+/// confirmed, so lookup without a block hash returns RPC -5.
+/// With `force_refund=false` recovery must rediscover the SAME
+/// txid together with its block hash and settle as a refund.
+#[test]
+fn maker_confirmed_recorded_refund_on_txindex0_settles_without_force() {
+    let mut fx = build_fixture(
+        "refund-txindex0-err",
+        SwapRole::Maker,
+        SwapPhase::BtcRefundBroadcast,
+    );
+    fx.record.btc_refund_txid = Some(fx.refund_b_txid.clone());
+    let mut node = node_for(&fx);
+    node.txindex_disabled = true;
+    node.txs
+        .insert(fx.refund_b_txid.clone(), (fx.refund_b_hex.clone(), 6));
+    node.block_txids = vec![fx.refund_b_txid.clone()];
+    node.utxo_present = false;
+    let (server, _state) = spawn_mock_node(node);
+
+    let after = save_and_resume(&fx, &server.addr, Duration::from_secs(5))
+        .expect("confirmed recorded refund on -txindex=0 must settle via block hash");
+    assert_eq!(after.phase, SwapPhase::BtcRefunded);
+    assert_eq!(
+        after.btc_refund_block_hash.as_deref(),
+        Some(fx.block_hash.as_str()),
+        "the rediscovered confirming block hash must be journaled"
+    );
+    assert_eq!(
+        after.btc_refund_txid.as_deref(),
+        Some(fx.refund_b_txid.as_str())
+    );
+    assert!(after.secrets.is_empty(), "floor reached: secrets scrubbed");
+    cleanup(&fx);
+}
+
+/// Crash before `BtcRefundBroadcast` was journaled: maker record
+/// is still `XmrFunded` with no claim/refund txid, but its CSV
+/// refund already confirmed. General maker discovery must
+/// classify the spend as a refund and settle, not feed the CSV
+/// witness into claim extraction.
+#[test]
+fn maker_general_discovery_of_confirmed_refund_settles_as_refund() {
+    let mut fx = build_fixture("maker-general-refund", SwapRole::Maker, SwapPhase::XmrFunded);
+    fx.record.btc_claim_txid = None;
+    fx.record.btc_refund_txid = None;
+    let mut node = node_for(&fx);
+    node.txs
+        .insert(fx.refund_b_txid.clone(), (fx.refund_b_hex.clone(), 6));
+    node.block_txids = vec![fx.refund_b_txid.clone()];
+    node.utxo_present = false;
+    let (server, _state) = spawn_mock_node(node);
+
+    let after = save_and_resume(&fx, &server.addr, Duration::from_secs(5))
+        .expect("discovered confirmed refund must settle as BtcRefunded");
+    assert_eq!(after.phase, SwapPhase::BtcRefunded);
+    assert_eq!(
+        after.btc_refund_txid.as_deref(),
+        Some(fx.refund_b_txid.as_str())
+    );
+    assert!(after.secrets.is_empty(), "floor reached: secrets scrubbed");
+    cleanup(&fx);
+}
+
+/// Attack: a confirmed spend of the funding outpoint whose
+/// witness is neither a key-path claim nor this swap's bound
+/// dual-key refund must fail closed in maker general discovery:
+/// no settlement and no secret scrubbing.
+#[test]
+fn maker_general_discovery_of_unknown_spend_fails_closed() {
+    let mut fx = build_fixture("maker-general-other", SwapRole::Maker, SwapPhase::XmrFunded);
+    fx.record.btc_claim_txid = None;
+    fx.record.btc_refund_txid = None;
+    // Malformed 2-element witness spend of the funding outpoint.
+    let funding = OutPoint::from_display_hex(
+        fx.record.btc_funding_txid.as_ref().unwrap(),
+        fx.record.btc_funding_vout.unwrap(),
+    )
+    .unwrap();
+    let evil_tx = Transaction {
+        version: 2,
+        inputs: vec![TxIn {
+            previous_output: funding,
+            script_sig: Vec::new(),
+            sequence: 2,
+            witness: vec![vec![0xEEu8; 64], vec![0xEEu8; 64]],
+        }],
+        outputs: vec![TxOut {
+            value: 99_000,
+            script_pubkey: vec![0x51, 0x20]
+                .into_iter()
+                .chain([0xEEu8; 32])
+                .collect(),
+        }],
+        lock_time: 0,
+    };
+    let evil_txid = evil_tx.txid_hex();
+    let evil_hex = hex::encode(&evil_tx.serialize());
+    let mut node = node_for(&fx);
+    node.txs.insert(evil_txid.clone(), (evil_hex, 6));
+    node.block_txids = vec![evil_txid];
+    node.utxo_present = false;
+    let (server, _state) = spawn_mock_node(node);
+
+    let res = save_and_resume(&fx, &server.addr, Duration::from_millis(500));
+    assert!(res.is_err(), "unknown spend must fail closed, got {res:?}");
+    let saved = fx.journal.load(&fx.swap_id).unwrap();
+    assert_ne!(saved.phase, SwapPhase::BtcRefunded);
+    assert_ne!(saved.phase, SwapPhase::BtcClaimed);
+    assert!(
+        !saved.secrets.is_empty(),
+        "secrets must be retained on an unknown spend"
+    );
+    cleanup(&fx);
+}
+
+/// Bounded recovery: a normal 0-conf claim sitting in the mempool
+/// makes `gettxout include_mempool=true` report the funding UTXO
+/// spent. Maker recovery must NOT run a full-mempool/block scan
+/// on every tick while simply waiting for confirmations.
+#[test]
+fn maker_claim_0conf_in_mempool_does_not_scan() {
+    let mut fx = build_fixture("claim-mempool-noscan", SwapRole::Maker, SwapPhase::XmrFunded);
+    fx.record.btc_claim_txid = Some(fx.claim_txid.clone());
+    let mut node = node_for(&fx);
+    node.txs
+        .insert(fx.claim_txid.clone(), (fx.claim_hex.clone(), 0));
+    node.mempool = vec![fx.claim_txid.clone()];
+    node.utxo_present = true;
+    node.utxo_mempool_spent = true;
+    let (server, state) = spawn_mock_node(node);
+
+    let res = save_and_resume(&fx, &server.addr, Duration::from_millis(300));
+    assert!(
+        matches!(
+            res,
+            Err(mastercoin_swap::swap_leg::SwapError::InsufficientConfirmations { .. })
+        ),
+        "0-conf mempool claim must keep waiting, got {res:?}"
+    );
+    let st = state.lock().unwrap();
+    assert_eq!(st.mempool_calls, 0, "no full-mempool scan for a live mempool claim");
+    assert_eq!(st.getblock_calls, 0, "no block scan for a live mempool claim");
+    drop(st);
+    cleanup(&fx);
+}
+
+/// Bounded recovery (taker): the taker's own 0-conf claim in the
+/// mempool must not trigger a full-mempool scan on every poll
+/// iteration of the confirmation loop.
+#[test]
+fn taker_claim_0conf_in_mempool_does_not_scan() {
+    let mut fx = build_fixture("taker-mempool-noscan", SwapRole::Taker, SwapPhase::BtcClaimed);
+    fx.record.btc_claim_txid = Some(fx.claim_txid.clone());
+    let mut node = node_for(&fx);
+    node.txs
+        .insert(fx.claim_txid.clone(), (fx.claim_hex.clone(), 0));
+    node.mempool = vec![fx.claim_txid.clone()];
+    node.utxo_present = true;
+    node.utxo_mempool_spent = true;
+    let (server, state) = spawn_mock_node(node);
+
+    let res = save_and_resume(&fx, &server.addr, Duration::from_millis(300));
+    assert!(
+        matches!(
+            res,
+            Err(mastercoin_swap::swap_leg::SwapError::InsufficientConfirmations { .. })
+        ),
+        "0-conf mempool claim must keep waiting, got {res:?}"
+    );
+    let st = state.lock().unwrap();
+    assert_eq!(st.mempool_calls, 0, "no full-mempool scan on taker poll");
+    assert_eq!(st.getblock_calls, 0, "no block scan on taker poll");
+    drop(st);
+    cleanup(&fx);
+}
+
+/// Bounded recovery (watchtower race): `BtcRefundBroadcast`
+/// rediscovers a confirmed counterparty claim, then the
+/// `force_refund` section must not repeat the whole scan in the
+/// same call; and a confirmed (chain) spend must skip the
+/// mempool entirely.
+#[test]
+fn watchtower_refund_race_claim_scan_runs_once_without_mempool() {
+    let mut fx = build_fixture(
+        "wt-race-once",
+        SwapRole::Maker,
+        SwapPhase::BtcRefundBroadcast,
+    );
+    fx.record.btc_refund_txid = Some(fx.refund_a_txid.clone());
+    let mut node = node_for(&fx);
+    node.txs
+        .insert(fx.refund_a_txid.clone(), (fx.refund_a_hex.clone(), 0));
+    node.txs
+        .insert(fx.claim_txid.clone(), (fx.claim_hex.clone(), 6));
+    node.block_txids = vec![fx.claim_txid.clone()];
+    node.utxo_present = false;
+    let (server, state) = spawn_mock_node(node);
+
+    let after = save_and_resume_with(&fx, &server.addr, true, Duration::from_secs(5))
+        .expect("confirmed claim must win the refund race");
+    assert_eq!(after.phase, SwapPhase::BtcClaimed);
+    assert_eq!(after.secrets.adaptor_secret_be, Some(fx.t_be));
+    let st = state.lock().unwrap();
+    assert_eq!(
+        st.mempool_calls, 0,
+        "a confirmed spend must skip the full-mempool scan"
+    );
+    assert_eq!(
+        st.getblock_calls, 1,
+        "the rediscovered claim must not be scanned for twice in one call"
+    );
+    drop(st);
+    cleanup(&fx);
+}
+
+/// Bounded recovery (`-txindex=0`, 1..=5 confs): with the
+/// confirming block hash journaled, a shallow claim is a 1-RPC
+/// lookup per tick — no mempool scan, no block scan — while the
+/// maker keeps waiting for the sweep floor.
+#[test]
+fn maker_claim_shallow_on_txindex0_with_journaled_bhash_does_not_scan() {
+    let mut fx = build_fixture("claim-txindex0-bhash", SwapRole::Maker, SwapPhase::XmrFunded);
+    fx.record.btc_claim_txid = Some(fx.claim_txid.clone());
+    fx.record.btc_claim_block_hash = Some(fx.block_hash.clone());
+    let mut node = node_for(&fx);
+    node.txindex_disabled = true;
+    node.txs
+        .insert(fx.claim_txid.clone(), (fx.claim_hex.clone(), 3));
+    node.block_txids = vec![fx.claim_txid.clone()];
+    node.utxo_present = false;
+    let (server, state) = spawn_mock_node(node);
+
+    let res = save_and_resume(&fx, &server.addr, Duration::from_millis(300));
+    assert!(
+        matches!(
+            res,
+            Err(mastercoin_swap::swap_leg::SwapError::InsufficientConfirmations { .. })
+        ),
+        "3-conf claim is below the 6-conf sweep floor, got {res:?}"
+    );
+    let st = state.lock().unwrap();
+    assert_eq!(st.mempool_calls, 0, "no mempool scan with a journaled block hash");
+    assert_eq!(st.getblock_calls, 0, "no block scan with a journaled block hash");
     drop(st);
     cleanup(&fx);
 }

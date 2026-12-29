@@ -279,6 +279,13 @@ pub struct SwapJournalRecord {
     pub btc_refund_dest_spk: Option<Vec<u8>>,
     pub btc_claim_txid: Option<String>,
     pub btc_refund_txid: Option<String>,
+    /// Confirming block hash of `btc_claim_txid`, once discovered.
+    /// Lets `-txindex=0` nodes answer claim lookups in 1 RPC
+    /// instead of a spend scan on every recovery tick. Additive
+    /// optional field: older journals simply lack it.
+    pub btc_claim_block_hash: Option<String>,
+    /// Confirming block hash of `btc_refund_txid`, once discovered.
+    pub btc_refund_block_hash: Option<String>,
     pub xmr_lock_txid: Option<String>,
     pub xmr_restore_height: Option<u64>,
     pub xmr_claim_dest_address: Option<String>,
@@ -394,6 +401,12 @@ impl SwapJournalRecord {
         }
         if let Some(v) = &self.btc_refund_txid {
             push_kv_str(&mut s, "btc_refund_txid", v, true);
+        }
+        if let Some(v) = &self.btc_claim_block_hash {
+            push_kv_str(&mut s, "btc_claim_block_hash", v, true);
+        }
+        if let Some(v) = &self.btc_refund_block_hash {
+            push_kv_str(&mut s, "btc_refund_block_hash", v, true);
         }
         if let Some(v) = &self.xmr_lock_txid {
             push_kv_str(&mut s, "xmr_lock_txid", v, true);
@@ -639,6 +652,8 @@ impl SwapJournalRecord {
             btc_refund_dest_spk,
             btc_claim_txid: extract_str(json, "btc_claim_txid"),
             btc_refund_txid: extract_str(json, "btc_refund_txid"),
+            btc_claim_block_hash: extract_str(json, "btc_claim_block_hash"),
+            btc_refund_block_hash: extract_str(json, "btc_refund_block_hash"),
             xmr_lock_txid: extract_str(json, "xmr_lock_txid"),
             xmr_restore_height: extract_u64(json, "xmr_restore_height"),
             xmr_claim_dest_address: extract_str(json, "xmr_claim_dest_address"),
@@ -1140,6 +1155,8 @@ mod tests {
             btc_refund_dest_spk: Some(vec![0x51, 0x20, 0xbb]),
             btc_claim_txid: None,
             btc_refund_txid: None,
+            btc_claim_block_hash: Some("cd".repeat(32)),
+            btc_refund_block_hash: None,
             xmr_lock_txid: Some("bb".repeat(32)),
             xmr_restore_height: Some(2_271_341),
             xmr_claim_dest_address: Some("5dest".to_string()),
@@ -1236,6 +1253,8 @@ mod tests {
         assert_eq!(loaded.maker_share_secp, rec.maker_share_secp);
         assert_eq!(loaded.maker_xmr_spend_pk, rec.maker_xmr_spend_pk);
         assert_eq!(loaded.agg_internal_claim, rec.agg_internal_claim);
+        assert_eq!(loaded.btc_claim_block_hash, rec.btc_claim_block_hash);
+        assert_eq!(loaded.btc_refund_block_hash, rec.btc_refund_block_hash);
         assert_eq!(loaded.xmr_refund_sweep_txid, rec.xmr_refund_sweep_txid);
         assert_eq!(loaded.xmr_refund_dest_address, rec.xmr_refund_dest_address);
 
