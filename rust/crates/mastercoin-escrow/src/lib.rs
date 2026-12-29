@@ -19,9 +19,12 @@ pub mod digital_goods;
 pub mod dispute;
 pub mod dlc;
 pub mod flow;
+pub mod freebay;
+pub mod fulfillment_routing;
 pub mod funding_policy;
 pub mod multisig;
 pub mod privacy;
+pub mod property_mls;
 pub mod receipt_merkle;
 pub mod record_contract;
 pub mod reputation;
@@ -72,6 +75,38 @@ pub use flow::{
     sign_escrow_input, txid_of, EscrowFundingResult, EscrowSpendDraft, EscrowTerms, SettlementLeg,
     LOCKTIME_ENABLED_SEQUENCE,
 };
+pub use freebay::{
+    AuctionBook, AuctionResolution, BidOrOfferKind, BidSubmitOutcome, FreebayCategory,
+    FreebayDirectory, FreebayListingKind, FreebaySearchQuery, ItemCondition, ListingLifecycleState,
+    RankedFreebayListing, SignedBidOrOffer, SignedFreebayListing, SignedListingStateUpdate,
+    SignedOfferAcceptance, StateUpdateOutcome, BADGE_ATOMIC_DIGITAL_ZERO_FEE,
+    BADGE_ESCROW_RECOMMENDED, BADGE_TRUSTED_DIRECT_ZERO_FEE, FREEBAY_ACCEPT_DOMAIN,
+    FREEBAY_BID_DOMAIN, FREEBAY_CHECKOUT_MEMO_DOMAIN, FREEBAY_LISTING_DOMAIN,
+    FREEBAY_LISTING_UPDATE_DOMAIN, FREEBAY_VERSION_V1, MAX_ACCEPTED_RAILS,
+    MAX_ANTI_SNIPE_EXTEND_SECS, MAX_ANTI_SNIPE_WINDOW_SECS, MAX_ARBITER_FEE_BPS,
+    MAX_AUCTION_EXTENSIONS, MAX_AUCTION_INCREMENT_BPS, MAX_BIDS_PER_AUCTION, MAX_BID_TTL_SECS,
+    MAX_CLOCK_SKEW_SECS, MAX_DIRECTORY_LISTINGS, MAX_LISTING_MEDIA_HASHES,
+    MAX_LISTING_SUMMARY_CHARS, MAX_LISTING_TITLE_CHARS, MAX_LISTING_TTL_SECS,
+    MAX_RAIL_TOKEN_LEN, MAX_SEARCH_KEYWORD_LEN, MAX_SETTLE_ASSET_LEN,
+    MAX_SHIPS_FROM_REGION_CHARS, MAX_TRUSTED_LISTINGS_PER_SELLER,
+    MAX_UNVERIFIED_LISTINGS_PER_SELLER, MIN_AUCTION_INCREMENT_BPS,
+    MIN_AUCTION_SETTLEMENT_GRACE_SECS,
+};
+pub use fulfillment_routing::{
+    compute_return_weight_tolerance_grams, CarrierEventKind, CarrierEventOutcome,
+    CuratorGuildStats, CuratorPayoutAuthorization, DeliveryRoutePlanner, DeliveryTier,
+    FulfillmentHubRegistry, HubKind, HubServiceSpec, HubSlaScorecard, PlannedDeliveryRoute,
+    RegionalStockAttestation, RegisteredHub, RouteFilterPolicy, ShipmentRecord,
+    ShipmentRegistration, ShipmentSlaLedger, ShipmentStatus, SignedCarrierOracleEvent,
+    SignedCuratorEndorsement, SignedFulfillmentHubProfile, CARRIER_ORACLE_EVENT_DOMAIN,
+    CURATOR_ENDORSEMENT_DOMAIN, FULFILLMENT_HUB_PROFILE_DOMAIN, FULFILLMENT_ROUTING_VERSION,
+    MAX_CURATOR_ENDORSEMENTS, MAX_CURATOR_FEE_BPS, MAX_ENDORSEMENT_TTL_SECS, MAX_FULFILLMENT_HUBS,
+    MAX_HUB_CLOCK_SKEW_SECS, MAX_HUB_SERVICES, MAX_HUB_ZONE_PREFIXES, MAX_PROCESSED_ORACLE_EVENTS,
+    MAX_RETURN_WINDOW_DAYS, MAX_STOCK_ATTESTATIONS, MAX_STOCK_ATTESTATION_TTL_SECS,
+    MAX_TRACKED_SHIPMENTS, MIN_RETURN_WEIGHT_TOLERANCE_GRAMS, PRIME_FAST_VERIFIED_MAX_ETA_HOURS,
+    PRIME_MAX_OMNI_ATOMIC, PRIME_MAX_UNIT_WEIGHT_GRAMS, PRIME_MIN_SLA_BPS,
+    REGIONAL_STOCK_ATTESTATION_DOMAIN, RETURN_WEIGHT_TOLERANCE_BPS,
+};
 pub use funding_policy::{
     classify_address, classify_script_pubkey, ensure_long_lived_funding_address_allowed,
     ensure_long_lived_funding_script_allowed, is_hash_locked, FundingScriptClass,
@@ -87,6 +122,27 @@ pub use privacy::{
     derive_trade_tweak, encrypt_commerce_memo, private_receipt_commitment, random_envelope_nonce,
     random_trade_nonce, EscrowRole, PrivateCommerceEnvelope, PrivateEscrowSession,
     MAX_COMMERCE_MEMO_BYTES,
+};
+pub use property_mls::{
+    compute_property_health_report, decode_mls_dcan_anchor, decode_property_dossier_dcan_anchor,
+    export_underwriting_packet, is_actor_revoked as is_property_mls_actor_revoked,
+    transfer_property_dossier, verify_underwriting_packet, ContingencyKind,
+    DisasterRecoveryManifest, DisclosedDossierEvent, DossierEventKind, DossierRecordScope,
+    DossierVerifierRole, MlsClosingEngine, MlsClosingPayouts, MlsClosingSettlement,
+    MlsContractStatus, MlsEscrowContract, MlsListingRecord, MlsListingStatus, OpenMlsRegistry,
+    PropertyDossier, PropertyHealthReport, SignedBrokerAgreement, SignedContingencySignoff,
+    SignedDossierEvent, SignedMlsListing, SignedMlsListingStatusUpdate, SignedMlsOffer,
+    SignedShowingPass, UnderwritingDisclosurePacket, MAX_BROKER_FEE_BPS,
+    MAX_DOSSIER_DISCLOSED_EVENTS, MAX_DOSSIER_EVENTS_PER_VAULT, MAX_MLS_CONTRACTS,
+    MAX_MLS_LISTINGS, MAX_MLS_LISTING_TTL_SECS, MAX_MLS_OFFERS_PER_LISTING,
+    MAX_MLS_SHOWING_PASSES, MAX_PROPERTY_MLS_CLOCK_SKEW_SECS, MAX_SHOWING_PASS_TTL_SECS,
+    MAX_TITLE_FEE_BPS, MAX_UNDERWRITING_PACKET_TTL_SECS, MLS_BROKER_AGREEMENT_DOMAIN,
+    MLS_CLOSING_DIGEST_DOMAIN, MLS_CONTINGENCY_SIGNOFF_DOMAIN, MLS_DCAN_PROFILE,
+    MLS_LISTING_DOMAIN, MLS_LISTING_STATUS_DOMAIN, MLS_OFFER_DOMAIN, MLS_REGISTRY_LEAF_DOMAIN,
+    MLS_SHOWING_PASS_DOMAIN, PROPERTY_DISASTER_MANIFEST_DOMAIN, PROPERTY_DOSSIER_DCAN_PROFILE,
+    PROPERTY_DOSSIER_EVENT_CHAIN_DOMAIN, PROPERTY_DOSSIER_EVENT_DOMAIN,
+    PROPERTY_DOSSIER_GENESIS_CHAIN_HASH, PROPERTY_DOSSIER_VERIFIER_ATTEST_DOMAIN,
+    PROPERTY_DOSSIER_VERSION, PROPERTY_MLS_MAX_OMNI_ATOMIC, PROPERTY_UNDERWRITING_DOMAIN,
 };
 pub use receipt_merkle::{
     compute_journal_chain_hash, export_selective_receipt_proof, leaf_hash, leaf_hash_bytes,
