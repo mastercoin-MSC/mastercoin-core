@@ -123,6 +123,11 @@ pub enum ClaimState {
         reason: String,
         disproof_hash: [u8; 32],
     },
+    /// Claim is fraudulent for a reason that is not a false Groth16 chunk
+    /// (missing/replayed burn, root mismatch, and similar). Not broadcastable.
+    ClaimFraudNoChunkDisproof {
+        reason: String,
+    },
     DisputeBroadcast {
         disproof_txid: [u8; 32],
         fee_sats: u64,

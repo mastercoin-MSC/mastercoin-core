@@ -44,11 +44,12 @@ pub use capital::{
     DEFAULT_OPERATING_FLOAT_SATS, LOW_FLOAT_ALERT_SATS,
 };
 pub use claim_format::{
-    honest_assert_bundle, seed_input_state, step_output_state, BitVm2AssertChunk,
-    ClaimFormatAdapter, ClaimPublicInputs, ClementineAssertBundle, ClementineBitVm2Adapter,
-    ClementineClaimPayload, DisproofArtifact, ParsedBridgeClaim, CLEMENTINE_ASSERT_MAGIC,
-    CLEMENTINE_CLAIM_MAGIC, CLEMENTINE_DEFAULT_TRANCHE_SATS, CLEMENTINE_DISPROOF_MAGIC,
-    CLEMENTINE_FIXED_CHUNK_COUNT, MAX_ASSERT_CHUNKS,
+    chunk_is_independently_false, honest_assert_bundle, required_chunk_input, seed_input_state,
+    step_output_state, BitVm2AssertChunk, ClaimFormatAdapter, ClaimPublicInputs,
+    ClementineAssertBundle, ClementineBitVm2Adapter, ClementineClaimPayload, DisproofArtifact,
+    ParsedBridgeClaim, CLEMENTINE_ASSERT_MAGIC, CLEMENTINE_CLAIM_MAGIC,
+    CLEMENTINE_DEFAULT_TRANCHE_SATS, CLEMENTINE_DISPROOF_MAGIC, CLEMENTINE_FIXED_CHUNK_COUNT,
+    MAX_ASSERT_CHUNKS,
 };
 pub use ledger::{
     escape_json, ClaimLedger, DataUnavailableFlag, GracefulExitManager, GracefulExitNotice,

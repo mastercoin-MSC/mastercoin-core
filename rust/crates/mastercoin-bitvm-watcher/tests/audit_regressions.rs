@@ -707,6 +707,124 @@ fn honest_claim_still_verifies_clean() {
     assert!(matches!(v, ClaimVerdict::Clean { .. }));
 }
 
+#[test]
+fn qa_honest_chunks_missing_burn_are_not_broadcastable_disproofs() {
+    let mut engine = engine();
+    let instance = BridgeInstanceId([0xA1; 32]);
+    let burn = [0xC3; 32];
+    let bundle = honest_bundle(instance, burn);
+    let claim = claim_payload(instance, burn, bundle.compute_assert_root());
+    let id = ClaimId([0x71; 32]);
+    let v = drive_verify(&mut engine, id, &claim, &bundle);
+    assert!(matches!(v, ClaimVerdict::Fraudulent { .. }));
+    assert!(matches!(
+        engine.claim(id).unwrap().state,
+        ClaimState::ClaimFraudNoChunkDisproof { .. }
+    ));
+    assert!(engine.claim(id).unwrap().disproof.is_none());
+
+    let adapter = ClementineBitVm2Adapter::clementine_reference(Network::Regtest, 100);
+    let parsed = adapter
+        .parse_claim(id, &claim.encode().unwrap(), 200, 1_700_000_000)
+        .unwrap();
+    let disproof = adapter
+        .construct_disproof(&parsed, &bundle.encode().unwrap(), 0)
+        .unwrap();
+    assert!(adapter
+        .recheck_disproof(
+            &parsed,
+            &bundle.encode().unwrap(),
+            &disproof,
+            &[],
+            &BTreeSet::new()
+        )
+        .is_err());
+}
+
+#[test]
+fn qa_reorg_cannot_clean_verify_the_same_burn_twice() {
+    let mut engine = engine();
+    let instance = BridgeInstanceId([0xA1; 32]);
+    let burn = [0xC3; 32];
+    record_burn(&mut engine, burn);
+    let bundle = honest_bundle(instance, burn);
+    let claim = claim_payload(instance, burn, bundle.compute_assert_root());
+    let first = ClaimId([0x81; 32]);
+    let v1 = drive_verify(&mut engine, first, &claim, &bundle);
+    assert!(matches!(v1, ClaimVerdict::Clean { .. }));
+
+    // Drop the burn record while the clean claim survives, then reconfirm the burn.
+    engine.reorg_drop_burns_above(50);
+    assert_eq!(engine.consumed_burn(&burn), Some(first));
+    record_burn(&mut engine, burn);
+
+    let second = ClaimId([0x82; 32]);
+    let v2 = drive_verify(&mut engine, second, &claim, &bundle);
+    assert!(
+        matches!(v2, ClaimVerdict::Fraudulent { .. }),
+        "reconfirmed burn must stay consumed by the surviving clean claim, got {v2:?}"
+    );
+}
+
+#[test]
+fn qa_burn_confirmed_after_claim_cannot_verify_clean() {
+    let mut engine = engine();
+    let instance = BridgeInstanceId([0xA1; 32]);
+    let burn = [0xC3; 32];
+    engine
+        .record_l1_peg_out(PegOutRecord {
+            burn_txid: burn,
+            property_id: 100,
+            amount_sats: CLEMENTINE_DEFAULT_TRANCHE_SATS,
+            btc_destination: DEST.into(),
+            l1_height: 250,
+            confirmations: 6,
+        })
+        .unwrap();
+    let bundle = honest_bundle(instance, burn);
+    let claim = claim_payload(instance, burn, bundle.compute_assert_root());
+    let v = drive_verify(&mut engine, ClaimId([0x85; 32]), &claim, &bundle);
+    assert!(matches!(v, ClaimVerdict::Fraudulent { .. }));
+}
+
+#[test]
+fn qa_window_expiry_does_not_relabel_broadcast_disputes() {
+    let mut engine = engine();
+    let instance = BridgeInstanceId([0x21; 32]);
+    let burn = [0x23; 32];
+    record_burn(&mut engine, burn);
+    let mut bad = honest_bundle(instance, burn);
+    bad.chunks[1].output_state = [0xEE; 32];
+    let claim = claim_payload(instance, burn, bad.compute_assert_root());
+    let id = ClaimId([0x91; 32]);
+    let v = drive_verify(&mut engine, id, &claim, &bad);
+    assert!(matches!(v, ClaimVerdict::Fraudulent { .. }));
+
+    struct OkRelay;
+    impl mastercoin_bitvm_watcher::NonStandardRelay for OkRelay {
+        fn submit(&mut self, _path: &MinerRelayPath, raw_tx: &[u8]) -> Result<[u8; 32], String> {
+            Ok(mastercoin_wire::hash::sha256(raw_tx))
+        }
+    }
+    let mut relay = OkRelay;
+    engine
+        .broadcast_disproof(id, true, 0, &mut relay, 1_700_000_400)
+        .unwrap();
+    let reserved = engine.capital().snapshot().reserved_dispute_sats;
+    assert!(reserved > 0);
+
+    let after_window = 1_700_000_000 + CLEMENTINE_CHALLENGE_WINDOW_SECS + 10;
+    engine.expire_closed_windows(after_window);
+    assert!(matches!(
+        engine.claim(id).unwrap().state,
+        ClaimState::DisputeBroadcast { .. }
+    ));
+    engine
+        .resolve_dispute(id, true, 1_000_000, 0, after_window + 1)
+        .unwrap();
+    assert_eq!(engine.capital().snapshot().reserved_dispute_sats, 0);
+}
+
 // Silence unused import if PublicStatusPayload is only used through engine.
 #[allow(dead_code)]
 fn _payload_ty(_: PublicStatusPayload) {}

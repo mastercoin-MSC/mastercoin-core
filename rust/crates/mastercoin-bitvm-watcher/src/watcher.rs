@@ -168,10 +168,14 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
             ));
         }
         crate::addr::reject_forbidden_destination(&record.btc_destination, self.keys.network)?;
-        if self.peg_outs.contains_key(&record.burn_txid) {
-            return Err(WatcherError::DuplicateReplay(
-                "peg-out burn_txid already recorded".into(),
-            ));
+        if let Some(existing) = self.peg_outs.get_mut(&record.burn_txid) {
+            if record.confirmations > existing.confirmations {
+                existing.confirmations = record.confirmations;
+            }
+            if record.l1_height < existing.l1_height {
+                existing.l1_height = record.l1_height;
+            }
+            return Ok(());
         }
         if self.peg_outs.len() >= MAX_PEG_OUT_RECORDS {
             return Err(WatcherError::InvalidInput(
@@ -204,22 +208,44 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
                     self.consumed_burns.remove(&claim.parsed.asserted_burn_txid);
                     self.verified_clean_count = self.verified_clean_count.saturating_sub(1);
                 }
+                if matches!(claim.state, ClaimState::DisputeBroadcast { .. }) {
+                    let _ = self.capital.release_reservation(id);
+                }
             }
         }
         self.peg_outs.retain(|_, p| p.l1_height <= new_tip);
-        self.consumed_burns
-            .retain(|burn, _| self.peg_outs.contains_key(burn));
+        // Keep the consumed marker while the claim that spent the burn survives.
+        // Drop it only when that consuming claim is gone.
+        self.consumed_burns.retain(|_, claim_id| {
+            self.claims
+                .get(claim_id)
+                .map(|c| matches!(c.state, ClaimState::VerifiedClean { .. }))
+                .unwrap_or(false)
+        });
         if new_tip < self.btc_height {
             self.btc_height = new_tip;
         }
     }
 
-    /// Expire claims whose challenge window has closed without resolution (H-4).
+    /// Drop burn records above `new_tip` without dropping claims.
+    /// Used when a reorg removes a burn while an earlier claim survives.
+    pub fn reorg_drop_burns_above(&mut self, new_tip: u64) {
+        self.peg_outs.retain(|_, p| p.l1_height <= new_tip);
+        self.consumed_burns.retain(|_, claim_id| {
+            self.claims
+                .get(claim_id)
+                .map(|c| matches!(c.state, ClaimState::VerifiedClean { .. }))
+                .unwrap_or(false)
+        });
+    }
+
+    /// Expire claims whose challenge window has closed without a dispute in flight (H-4).
+    /// Broadcast disputes and prepared disproofs stay resolvable after the window.
     pub fn expire_closed_windows(&mut self, now_ts: u64) {
         let expired: Vec<ClaimId> = self
             .claims
             .iter()
-            .filter(|(_, c)| now_ts >= c.window_close_ts && !claim_is_closed(&c.state))
+            .filter(|(_, c)| now_ts >= c.window_close_ts && claim_is_expirable(&c.state))
             .map(|(id, _)| *id)
             .collect();
         for id in expired {
@@ -229,6 +255,8 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
                 c.state = ClaimState::WindowExpiredUnchallenged;
                 c.disproof = None;
             }
+            self.ledger
+                .append(now_ts, LedgerEvent::ClaimWindowExpired { claim_id: id });
         }
     }
 
@@ -481,6 +509,27 @@ impl<A: ClaimFormatAdapter> WatcherEngine<A> {
                 reason,
                 first_false_chunk,
             } => {
+                let chunk_false = self
+                    .adapter
+                    .chunk_disproof_applies(&parsed, &bundle_bytes, *first_false_chunk)
+                    .unwrap_or(false);
+                if !chunk_false {
+                    self.capital
+                        .credit_verification_fee(self.verification_fee_per_claim_sats)?;
+                    self.ledger.append(
+                        now_ts,
+                        LedgerEvent::ClaimLevelFraud {
+                            claim_id,
+                            reason: reason.clone(),
+                        },
+                    );
+                    let c = self.claims.get_mut(&claim_id).unwrap();
+                    c.state = ClaimState::ClaimFraudNoChunkDisproof {
+                        reason: reason.clone(),
+                    };
+                    c.disproof = None;
+                    return Ok((verdict, BudgetAlert::WithinBudget));
+                }
                 let alert = self.scheduler.advance_step(
                     claim_id,
                     PipelineStep::DisproofConstruction,
@@ -757,5 +806,15 @@ fn claim_is_closed(state: &ClaimState) -> bool {
         ClaimState::VerifiedClean { .. }
             | ClaimState::DisputeResolved { .. }
             | ClaimState::WindowExpiredUnchallenged
+    )
+}
+
+fn claim_is_expirable(state: &ClaimState) -> bool {
+    matches!(
+        state,
+        ClaimState::Observed
+            | ClaimState::DataPinned { .. }
+            | ClaimState::DataUnavailable { .. }
+            | ClaimState::ClaimFraudNoChunkDisproof { .. }
     )
 }

@@ -103,6 +103,14 @@ pub trait ClaimFormatAdapter {
         peg_outs: &[PegOutRecord],
         consumed_burns: &BTreeSet<[u8; 32]>,
     ) -> Result<(), WatcherError>;
+
+    /// True when `first_false_chunk` is independently false and a chunk disproof can win.
+    fn chunk_disproof_applies(
+        &self,
+        claim: &ParsedBridgeClaim,
+        bundle: &[u8],
+        first_false_chunk: u32,
+    ) -> Result<bool, WatcherError>;
 }
 
 /// One committed intermediate-state chunk. Expected output is never carried on the wire.
@@ -415,6 +423,38 @@ fn is_zero32(b: &[u8; 32]) -> bool {
     *b == [0u8; 32]
 }
 
+/// Required input for chunk `index`: public-input seed at 0, otherwise the
+/// previous chunk's independently expected output (not the operator's claimed input).
+pub fn required_chunk_input(
+    public: &ClaimPublicInputs,
+    bundle: &ClementineAssertBundle,
+    index: u32,
+) -> Result<[u8; 32], WatcherError> {
+    if index == 0 {
+        return Ok(seed_input_state(public));
+    }
+    let prev = bundle.chunks.get((index - 1) as usize).ok_or_else(|| {
+        WatcherError::InvalidInput(format!("missing predecessor of chunk {index}"))
+    })?;
+    let prev_required = required_chunk_input(public, bundle, index - 1)?;
+    Ok(step_output_state(public, prev.chunk_index, &prev_required))
+}
+
+/// True when this chunk's witnessed output or input disagrees with independent recomputation.
+pub fn chunk_is_independently_false(
+    public: &ClaimPublicInputs,
+    bundle: &ClementineAssertBundle,
+    index: u32,
+) -> Result<bool, WatcherError> {
+    let chunk = bundle
+        .chunks
+        .get(index as usize)
+        .ok_or_else(|| WatcherError::InvalidInput(format!("chunk {index} out of range")))?;
+    let required_input = required_chunk_input(public, bundle, index)?;
+    let expected = step_output_state(public, chunk.chunk_index, &required_input);
+    Ok(chunk.input_state != required_input || chunk.output_state != expected)
+}
+
 impl ClaimFormatAdapter for ClementineBitVm2Adapter {
     fn format_name(&self) -> &'static str {
         "clementine-bitvm2-v1"
@@ -576,6 +616,7 @@ impl ClaimFormatAdapter for ClementineBitVm2Adapter {
                 && p.amount_sats == claim.amount_sats
                 && self.destinations_match(&p.btc_destination, &claim.asserted_btc_destination)
                 && p.confirmations >= self.min_l1_burn_confirmations
+                && p.l1_height <= claim.confirmed_height
         });
         if matching_burn.is_none() {
             return Ok(ClaimVerdict::Fraudulent {
@@ -613,7 +654,8 @@ impl ClaimFormatAdapter for ClementineBitVm2Adapter {
                 ))
             })?;
         let public = self.public_inputs_for_claim(claim)?;
-        let expected = step_output_state(&public, chunk.chunk_index, &chunk.input_state);
+        let required_input = required_chunk_input(&public, &parsed, first_false_chunk)?;
+        let expected = step_output_state(&public, chunk.chunk_index, &required_input);
         let mut disproof_bytes = Vec::with_capacity(136);
         disproof_bytes.extend_from_slice(CLEMENTINE_DISPROOF_MAGIC);
         disproof_bytes.extend_from_slice(&claim.claim_id.0);
@@ -679,7 +721,15 @@ impl ClaimFormatAdapter for ClementineBitVm2Adapter {
         let public = self.public_inputs_for_claim(claim).map_err(|e| {
             WatcherError::DisproofRecheckFailed(format!("public inputs rejected: {e}"))
         })?;
-        let expected = step_output_state(&public, chunk.chunk_index, &chunk.input_state);
+        let required_input = required_chunk_input(&public, &parsed, disproof.first_false_chunk)
+            .map_err(|e| WatcherError::DisproofRecheckFailed(e.to_string()))?;
+        let expected = step_output_state(&public, chunk.chunk_index, &required_input);
+        if chunk.output_state == expected && chunk.input_state == required_input {
+            return Err(WatcherError::DisproofRecheckFailed(
+                "witnessed chunk output equals independently expected output; disproof proves nothing"
+                    .into(),
+            ));
+        }
         if &disproof.disproof_bytes[4..36] != claim.claim_id.0.as_slice()
             || &disproof.disproof_bytes[40..72] != chunk.input_state.as_slice()
             || &disproof.disproof_bytes[72..104] != chunk.output_state.as_slice()
@@ -704,5 +754,16 @@ impl ClaimFormatAdapter for ClementineBitVm2Adapter {
                 format!("cannot re-check disproof of unverifiable claim: {reason}"),
             )),
         }
+    }
+
+    fn chunk_disproof_applies(
+        &self,
+        claim: &ParsedBridgeClaim,
+        bundle: &[u8],
+        first_false_chunk: u32,
+    ) -> Result<bool, WatcherError> {
+        let parsed = ClementineAssertBundle::decode(bundle)?;
+        let public = self.public_inputs_for_claim(claim)?;
+        chunk_is_independently_false(&public, &parsed, first_false_chunk)
     }
 }

@@ -79,6 +79,13 @@ pub enum LedgerEvent {
         released_bond_sats: u64,
         final_head_hash: [u8; 32],
     },
+    ClaimWindowExpired {
+        claim_id: ClaimId,
+    },
+    ClaimLevelFraud {
+        claim_id: ClaimId,
+        reason: String,
+    },
 }
 
 impl LedgerEvent {
@@ -188,6 +195,20 @@ impl LedgerEvent {
                 out.extend_from_slice(&completed_ts.to_be_bytes());
                 out.extend_from_slice(&released_bond_sats.to_be_bytes());
                 out.extend_from_slice(final_head_hash);
+            }
+            LedgerEvent::ClaimWindowExpired { claim_id } => {
+                out.push(0x0a);
+                out.extend_from_slice(&claim_id.0);
+            }
+            LedgerEvent::ClaimLevelFraud { claim_id, reason } => {
+                out.push(0x0b);
+                out.extend_from_slice(&claim_id.0);
+                let b = reason.as_bytes();
+                let len = u32::try_from(b.len()).unwrap_or(u32::MAX);
+                out.extend_from_slice(&len.to_be_bytes());
+                if b.len() <= u32::MAX as usize {
+                    out.extend_from_slice(b);
+                }
             }
         }
         out
