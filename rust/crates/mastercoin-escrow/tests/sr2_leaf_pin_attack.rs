@@ -361,3 +361,53 @@ fn dlc_sign_guarded_typo_outcome_does_not_burn_nonce() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn dlc_sign_guarded_refuses_nonce_reuse_after_live_handle_rollback_or_symlink() {
+    use mastercoin_escrow::dlc::{OracleAnnouncement, OracleAttestation};
+    use mastercoin_tx::crypto::{secp_point_from_scalar, SecretKey};
+    use mastercoin_wire::single_use::SingleUseStore;
+    use mastercoin_wire::Network;
+
+    let dir = temp_dir("nonce-rollback");
+    let mut kb = [0u8; 32];
+    kb[31] = 51;
+    let oracle_sk = SecretKey::from_bytes(kb, Network::Regtest).unwrap();
+    let mut rb = [0u8; 32];
+    rb[0] = 0x55;
+    rb[31] = 52;
+    let ann = OracleAnnouncement {
+        oracle_pubkey: oracle_sk.compressed_pubkey(),
+        nonce_pubkey: secp_point_from_scalar(&rb).unwrap(),
+        event_id: "ev-rollback".to_string(),
+        outcomes: vec!["ALICE".to_string(), "BOB".to_string()],
+        maturity_height: 500,
+    };
+    let path = dir.join("oracle.wal");
+    let store = SingleUseStore::create_for_issuer(&path, ann.oracle_pubkey).unwrap();
+    let rollback = fs::read(&path).unwrap();
+    assert!(OracleAttestation::sign_guarded(&store, &ann, &rb, &oracle_sk, "ALICE").is_ok());
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, &rollback).unwrap();
+    let e = OracleAttestation::sign_guarded(&store, &ann, &rb, &oracle_sk, "BOB").unwrap_err();
+    assert!(
+        !e.is_empty(),
+        "live oracle handle must refuse signing after snapshot rollback"
+    );
+
+    let path2 = dir.join("oracle2.wal");
+    let store2 = SingleUseStore::create_for_issuer(&path2, ann.oracle_pubkey).unwrap();
+    assert!(OracleAttestation::sign_guarded(&store2, &ann, &rb, &oracle_sk, "ALICE").is_ok());
+    drop(store2);
+    let store2 = SingleUseStore::open_for_issuer(&path2, ann.oracle_pubkey).unwrap();
+    let e = OracleAttestation::sign_guarded(&store2, &ann, &rb, &oracle_sk, "BOB").unwrap_err();
+    assert!(e.contains("already burned"), "restart err: {e}");
+
+    let real = dir.join("oracle2.real");
+    fs::rename(&path2, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &path2).unwrap();
+    let e = OracleAttestation::sign_guarded(&store2, &ann, &rb, &oracle_sk, "BOB").unwrap_err();
+    assert!(!e.is_empty(), "symlink replacement must refuse: {e}");
+    let _ = fs::remove_dir_all(&dir);
+}

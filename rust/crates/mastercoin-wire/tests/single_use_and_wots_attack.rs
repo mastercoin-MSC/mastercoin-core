@@ -596,3 +596,68 @@ fn gate1_bypass5_old_unchained_v1_wal_fails_closed() {
     assert!(SingleUseStore::open(&path).is_err());
     let _ = std::fs::remove_file(&path);
 }
+
+// --- B-2 / B-3: live-handle fd pin, replacement, symlink, rollback ----------
+
+#[cfg(unix)]
+#[test]
+fn live_handle_refuses_snapshot_rollback_after_unlink_recreate() {
+    // A live signer handle must not accept a pre-burn snapshot written back
+    // onto the store path, even if the filesystem reused the inode number.
+    let path = temp_store_path("b2-rollback");
+    let store = SingleUseStore::create(&path).unwrap();
+    let rollback = std::fs::read(&path).unwrap();
+    assert!(store.claim_burn_once(nonce(0x91)).is_ok());
+    assert!(store
+        .claim_pin_digest(WotsLeafKey::new([0x42; 32], 7), sha256(b"pin-a"))
+        .is_ok());
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, &rollback).unwrap();
+    assert!(
+        store.claim_burn_once(nonce(0x91)).is_err(),
+        "ECDSA nonce resurrected by snapshot rollback must stay burned"
+    );
+    assert!(
+        store
+            .claim_pin_digest(WotsLeafKey::new([0x42; 32], 7), sha256(b"pin-b"))
+            .is_err(),
+        "WOTS+ leaf resurrected by snapshot rollback must stay pinned"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[cfg(unix)]
+#[test]
+fn live_handle_refuses_symlink_replacement_of_the_store_path() {
+    let path = temp_store_path("b2-symlink");
+    let store = SingleUseStore::create(&path).unwrap();
+    assert!(store.claim_burn_once(nonce(0x95)).is_ok());
+    let real = temp_store_path("b2-symlink-real");
+    std::fs::rename(&path, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &path).unwrap();
+    assert!(
+        store.claim_burn_once(nonce(0x96)).is_err(),
+        "symlink replacement of the store path must fail closed"
+    );
+    assert!(SingleUseStore::open(&path).is_err());
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&real);
+}
+
+#[test]
+fn restart_after_honest_close_still_refuses_spent_nonce_and_leaf() {
+    let path = temp_store_path("b2-restart");
+    {
+        let store = SingleUseStore::create(&path).unwrap();
+        assert!(store.claim_burn_once(nonce(0x97)).is_ok());
+        assert!(store
+            .claim_pin_digest(WotsLeafKey::new([0x43; 32], 1), sha256(b"restart-a"))
+            .is_ok());
+    }
+    let store = SingleUseStore::open(&path).unwrap();
+    assert!(store.claim_burn_once(nonce(0x97)).is_err());
+    assert!(store
+        .claim_pin_digest(WotsLeafKey::new([0x43; 32], 1), sha256(b"restart-b"))
+        .is_err());
+    let _ = std::fs::remove_file(&path);
+}

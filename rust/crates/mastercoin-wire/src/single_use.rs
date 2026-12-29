@@ -14,8 +14,11 @@
 //! a regular file with exactly one hard link, and the path must still name the locked
 //! inode after the lock is taken — so renaming or symlink-retargeting the path onto a
 //! snapshot copy cannot split the lock or roll the registry back under a live handle.
-//! WAL frames (format v2) are hash-chained (`SHA256(prev_chain || seq_be || body)`),
-//! so excising or reordering a middle frame is detected on the next open; the old
+//! The creating/opening handle **keeps the pinned file descriptor open** for its
+//! lifetime: dropping it would let Unix ext4/FFS reuse `(st_dev, st_ino)` after
+//! unlink+recreate, so a live handle could accept a snapshot rollback. WAL frames
+//! (format v2) are hash-chained (`SHA256(prev_chain || seq_be || body)`), so
+//! excising or reordering a middle frame is detected on the next open; the old
 //! unchained v1 format is refused, never silently accepted.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -651,8 +654,34 @@ struct FileId {
     is_file: bool,
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const O_NOFOLLOW_FLAG: i32 = 0o400_000;
+// O_NOFOLLOW is not one numeric value. Compatible with PR #997:
+//   * Linux/Android aarch64 / arm / powerpc / powerpc64: 0o100_000
+//     (0o400_000 is O_LARGEFILE on those arches — a silent no-op on 64-bit —
+//     and O_DIRECT on powerpc, which breaks unaligned WAL writes with EINVAL)
+//   * other Linux/Android (asm-generic, x86, x86_64, riscv, s390, mips,
+//     sparc, loongarch): 0o400_000
+//   * macOS / iOS / FreeBSD / NetBSD / OpenBSD / DragonFly: 0x0100
+// Unknown Unix has no portable value without libc: open fails closed.
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+pub(crate) const O_NOFOLLOW_FLAG: i32 = 0o100_000;
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    ))
+))]
+pub(crate) const O_NOFOLLOW_FLAG: i32 = 0o400_000;
 #[cfg(any(
     target_os = "macos",
     target_os = "ios",
@@ -661,7 +690,7 @@ const O_NOFOLLOW_FLAG: i32 = 0o400_000;
     target_os = "openbsd",
     target_os = "dragonfly"
 ))]
-const O_NOFOLLOW_FLAG: i32 = 0x0100;
+pub(crate) const O_NOFOLLOW_FLAG: i32 = 0x0100;
 #[cfg(all(
     unix,
     not(any(
@@ -675,10 +704,7 @@ const O_NOFOLLOW_FLAG: i32 = 0x0100;
         target_os = "dragonfly"
     ))
 ))]
-// Unknown Unix: no portable O_NOFOLLOW value without libc. The mandatory
-// post-lock symlink_metadata + dev/ino equality checks still refuse a
-// followed symlink; the flag is defense in depth, never the only check.
-const O_NOFOLLOW_FLAG: i32 = 0;
+pub(crate) const O_NOFOLLOW_FLAG: i32 = 0;
 
 #[cfg(windows)]
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
@@ -691,11 +717,18 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
 /// `OpenOptions` that never follows a final-component symlink: `O_NOFOLLOW`
 /// on Unix, `FILE_FLAG_OPEN_REPARSE_POINT` (plus an explicit reparse-point
-/// refusal after open) on Windows.
-fn open_options_no_follow() -> OpenOptions {
+/// refusal after open) on Windows. Unknown Unix (`O_NOFOLLOW_FLAG == 0`)
+/// fails closed instead of opening without symlink refusal.
+fn open_options_no_follow() -> Result<OpenOptions, WireError> {
     let mut opts = OpenOptions::new();
     #[cfg(unix)]
     {
+        if O_NOFOLLOW_FLAG == 0 {
+            return Err(err(
+                "SingleUseStore: O_NOFOLLOW is unavailable on this Unix target; \
+                 refusing to open a store path that could follow a symlink (fail closed)",
+            ));
+        }
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(O_NOFOLLOW_FLAG);
     }
@@ -704,7 +737,7 @@ fn open_options_no_follow() -> OpenOptions {
         use std::os::windows::fs::OpenOptionsExt;
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    opts
+    Ok(opts)
 }
 
 /// Refuse Windows device names (`NUL`, `CON`, `COM1`, ...): opening one as
@@ -718,9 +751,30 @@ fn refuse_windows_device_path(path: &Path) -> Result<(), WireError> {
             let stem = stem.split('.').next().unwrap_or(stem);
             if matches!(
                 stem.to_ascii_uppercase().as_str(),
-                "NUL" | "CON" | "PRN" | "AUX" | "CONIN$" | "CONOUT$" | "COM1" | "COM2"
-                    | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9" | "LPT1"
-                    | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+                "NUL"
+                    | "CON"
+                    | "PRN"
+                    | "AUX"
+                    | "CONIN$"
+                    | "CONOUT$"
+                    | "COM1"
+                    | "COM2"
+                    | "COM3"
+                    | "COM4"
+                    | "COM5"
+                    | "COM6"
+                    | "COM7"
+                    | "COM8"
+                    | "COM9"
+                    | "LPT1"
+                    | "LPT2"
+                    | "LPT3"
+                    | "LPT4"
+                    | "LPT5"
+                    | "LPT6"
+                    | "LPT7"
+                    | "LPT8"
+                    | "LPT9"
             ) {
                 return Err(err(format!(
                     "SingleUseStore: {} is a Windows device name, not a regular file",
@@ -838,7 +892,7 @@ fn file_id_of_path(path: &Path) -> Result<FileId, WireError> {
             path.display()
         )));
     }
-    let f = open_options_no_follow()
+    let f = open_options_no_follow()?
         .read(true)
         .open(path)
         .map_err(|e| io_err("open store path for identity check", e))?;
@@ -948,8 +1002,7 @@ fn sync_parent_dir(path: &Path) -> Result<(), WireError> {
     #[cfg(unix)]
     {
         let dir = File::open(parent).map_err(|e| io_err("open parent dir for sync", e))?;
-        dir.sync_all()
-            .map_err(|e| io_err("sync parent dir", e))?;
+        dir.sync_all().map_err(|e| io_err("sync parent dir", e))?;
         Ok(())
     }
     #[cfg(windows)]
@@ -961,8 +1014,7 @@ fn sync_parent_dir(path: &Path) -> Result<(), WireError> {
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(parent)
             .map_err(|e| io_err("open parent dir for sync", e))?;
-        dir.sync_all()
-            .map_err(|e| io_err("sync parent dir", e))?;
+        dir.sync_all().map_err(|e| io_err("sync parent dir", e))?;
         Ok(())
     }
     #[cfg(not(any(unix, windows)))]
@@ -994,11 +1046,66 @@ struct Seen {
 /// path-named `.lock` file, so a stale lockfile cannot block claims. Symlink
 /// and hard-link aliases are refused rather than followed/shared, and the
 /// pinned `(dev, ino)` is re-verified under the lock on every claim, so two
-/// names or a replaced path cannot take two different locks.
+/// names or a replaced path cannot take two different locks. The handle keeps
+/// the open file descriptor so unlink+recreate cannot reuse the pinned inode
+/// number under a live signer.
 pub struct SingleUseStore {
     path: PathBuf,
     issuer: Option<[u8; 33]>,
     seen: Mutex<Seen>,
+    file: Mutex<File>,
+}
+
+/// Holds the in-process mutex and the OS lock on the pinned store fd.
+/// Dropping the guard releases the OS lock but leaves the fd open.
+struct StoreLock<'a> {
+    guard: std::sync::MutexGuard<'a, File>,
+}
+
+impl Drop for StoreLock<'_> {
+    fn drop(&mut self) {
+        let _ = self.guard.unlock();
+    }
+}
+
+impl StoreLock<'_> {
+    fn file_mut(&mut self) -> &mut File {
+        &mut *self.guard
+    }
+}
+
+/// Test-only pause after `create_inner` takes the OS lock, so a child
+/// process can prove the lock is held before the magic/bind write.
+#[cfg(test)]
+mod create_lock_probe {
+    use std::sync::{Condvar, Mutex};
+
+    pub struct Probe {
+        pub armed: bool,
+        pub reached: bool,
+        pub release: bool,
+        pub path: Option<std::path::PathBuf>,
+    }
+
+    pub static GATE: Mutex<Probe> = Mutex::new(Probe {
+        armed: false,
+        reached: false,
+        release: false,
+        path: None,
+    });
+    pub static CV: Condvar = Condvar::new();
+
+    pub fn after_lock(path: &std::path::Path) {
+        let mut g = GATE.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.armed || g.path.as_deref() != Some(path) {
+            return;
+        }
+        g.reached = true;
+        CV.notify_all();
+        while !g.release {
+            g = CV.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
 }
 
 impl SingleUseStore {
@@ -1039,10 +1146,7 @@ impl SingleUseStore {
     /// Open an existing leaf registry that must be bound to `pq_root`. A missing
     /// registry is an error (never recreated empty); an unbound or differently
     /// bound registry is refused.
-    pub fn open_for_pq_root(
-        path: impl AsRef<Path>,
-        pq_root: [u8; 32],
-    ) -> Result<Self, WireError> {
+    pub fn open_for_pq_root(path: impl AsRef<Path>, pq_root: [u8; 32]) -> Result<Self, WireError> {
         let store = Self::open(path)?;
         match store.issuer {
             Some(pk) if pk == Self::pq_root_binding(&pq_root) => Ok(store),
@@ -1067,7 +1171,9 @@ impl SingleUseStore {
         issuer_pubkey: [u8; 33],
     ) -> Result<Self, WireError> {
         if issuer_pubkey[0] != 0x02 && issuer_pubkey[0] != 0x03 {
-            return Err(err("SingleUseStore: issuer pubkey prefix must be 0x02/0x03"));
+            return Err(err(
+                "SingleUseStore: issuer pubkey prefix must be 0x02/0x03",
+            ));
         }
         Self::create_inner(path.as_ref(), Some(issuer_pubkey))
     }
@@ -1082,7 +1188,7 @@ impl SingleUseStore {
             bytes.extend_from_slice(&frame);
             chain = new_chain;
         }
-        let mut opts = open_options_no_follow();
+        let mut opts = open_options_no_follow()?;
         opts.read(true).write(true).create_new(true);
         #[cfg(unix)]
         {
@@ -1103,12 +1209,14 @@ impl SingleUseStore {
             )));
         }
         try_lock_retry(&f)?;
+        #[cfg(test)]
+        create_lock_probe::after_lock(path);
         let pin = verify_store_identity(path, &f, Some(fresh.dev_ino))?;
         f.write_all(&bytes).map_err(|e| io_err("init", e))?;
         f.sync_all().map_err(|e| io_err("init sync", e))?;
         sync_parent_dir(path)?;
         verify_store_identity(path, &f, Some(pin))?;
-        drop(f);
+        f.unlock().map_err(|e| io_err("unlock after create", e))?;
         Ok(Self {
             path: path.to_path_buf(),
             issuer,
@@ -1118,6 +1226,7 @@ impl SingleUseStore {
                 dev_ino: Some(pin),
                 chain,
             }),
+            file: Mutex::new(f),
         })
     }
 
@@ -1126,19 +1235,65 @@ impl SingleUseStore {
     /// burned nonce (two signatures under one `k` leak the issuer key). Creation
     /// requires the explicit [`Self::create`] / [`Self::create_for_issuer`].
     pub fn open(path: impl AsRef<Path>) -> Result<Self, WireError> {
+        let path = path.as_ref();
+        refuse_windows_device_path(path)?;
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(err(format!(
+                    "SingleUseStore: {} is a symlink; refusing to follow it",
+                    path.display()
+                )));
+            }
+            Ok(meta) if !meta.is_file() => {
+                return Err(err(format!(
+                    "SingleUseStore: {} is not a regular file \
+                     (FIFO/device/directory refused)",
+                    path.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(err(format!(
+                    "SingleUseStore: registry {} is missing; refusing to recreate it \
+                     empty (explicit create required)",
+                    path.display()
+                )));
+            }
+            Err(e) => return Err(io_err("stat store path", e)),
+        }
+        let f = open_options_no_follow()?
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    err(format!(
+                        "SingleUseStore: registry {} is missing; refusing to recreate it \
+                         empty (explicit create required)",
+                        path.display()
+                    ))
+                } else {
+                    io_err("open", e)
+                }
+            })?;
+        try_lock_retry(&f)?;
+        let pin = verify_store_identity(path, &f, None)?;
         let store = Self {
-            path: path.as_ref().to_path_buf(),
+            path: path.to_path_buf(),
             issuer: None,
             seen: Mutex::new(Seen {
                 len: 0,
                 prefix_hash: sha256_of(&[]),
-                dev_ino: None,
+                dev_ino: Some(pin),
                 chain: genesis_chain(),
             }),
+            file: Mutex::new(f),
         };
-        let mut f = store.lock_store_file()?;
-        let (records, _bytes, _chain) = store.read_and_verify_locked(&mut f)?;
-        drop(f);
+        let records = {
+            let mut locked = store.lock_pinned_file()?;
+            let (records, _bytes, _chain) = store.read_and_verify_locked(locked.file_mut())?;
+            records
+        };
         Ok(Self {
             issuer: bound_issuer(&records),
             ..store
@@ -1179,15 +1334,11 @@ impl SingleUseStore {
             .dev_ino)
     }
 
-    /// Open the store file (existing only, read+write, never following a
-    /// symlink) and take the OS lock on it. The path type is checked before
-    /// open (so a FIFO/device is never opened or read), and the pinned
-    /// `(dev, ino)` is verified immediately after the lock is acquired:
-    /// if the path was renamed onto a different inode while this handle
-    /// waited for the lock, the lock it holds is on the wrong file and the
-    /// claim fails closed instead of approving a burn another process —
-    /// locked on the original inode — could approve a second time.
-    fn lock_store_file(&self) -> Result<File, WireError> {
+    /// Lock the **pinned** store fd retained since create/open. The path is
+    /// never re-opened here: re-opening would drop the original inode and
+    /// let Unix reuse `(st_dev, st_ino)` after unlink+recreate. After the
+    /// OS lock is taken, the path must still name this fd's inode.
+    fn lock_pinned_file(&self) -> Result<StoreLock<'_>, WireError> {
         refuse_windows_device_path(&self.path)?;
         match std::fs::symlink_metadata(&self.path) {
             Ok(meta) if meta.file_type().is_symlink() => {
@@ -1213,29 +1364,21 @@ impl SingleUseStore {
             }
             Err(e) => return Err(io_err("stat store path", e)),
         }
-        let f = open_options_no_follow()
-            .read(true)
-            .write(true)
-            .open(&self.path)
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    err(format!(
-                        "SingleUseStore: registry {} is missing; refusing to recreate it \
-                         empty (explicit create required)",
-                        self.path.display()
-                    ))
-                } else {
-                    io_err("open", e)
-                }
-            })?;
-        try_lock_retry(&f)?;
-        verify_store_identity(&self.path, &f, self.expected_dev_ino()?)?;
-        Ok(f)
+        let guard = self
+            .file
+            .lock()
+            .map_err(|_| err("SingleUseStore: file mutex poisoned"))?;
+        try_lock_retry(&guard)?;
+        if let Err(e) = verify_store_identity(&self.path, &guard, self.expected_dev_ino()?) {
+            let _ = guard.unlock();
+            return Err(e);
+        }
+        Ok(StoreLock { guard })
     }
 
     /// Read + verify under the held OS lock, and check the file still extends what
     /// this handle last verified. Updates `seen` to the full verified contents.
-    /// Identity is re-verified here (not only in `lock_store_file`) so the
+    /// Identity is re-verified here (not only in `lock_pinned_file`) so the
     /// bytes read are proven to come from the pinned inode named by the path.
     fn read_and_verify_locked(
         &self,
@@ -1273,7 +1416,10 @@ impl SingleUseStore {
                 "SingleUseStore: registry issuer binding changed (fail closed)",
             ));
         }
-        let mut seen = self.seen.lock().map_err(|_| err("SingleUseStore: seen poisoned"))?;
+        let mut seen = self
+            .seen
+            .lock()
+            .map_err(|_| err("SingleUseStore: seen poisoned"))?;
         if let Some(pin) = seen.dev_ino {
             if pin != actual {
                 return Err(err(
@@ -1334,7 +1480,10 @@ impl SingleUseStore {
         h.update(prior);
         h.update(frame);
         let prefix_hash = h.finalize();
-        let mut seen = self.seen.lock().map_err(|_| err("SingleUseStore: seen poisoned"))?;
+        let mut seen = self
+            .seen
+            .lock()
+            .map_err(|_| err("SingleUseStore: seen poisoned"))?;
         *seen = Seen {
             len: prior.len() + frame.len(),
             prefix_hash,
@@ -1348,8 +1497,8 @@ impl SingleUseStore {
     /// Returns `Ok(())` only after the burn record is appended and synced under the
     /// OS lock; a nonce already present (by any handle, path alias, or process) refuses.
     pub fn claim_burn_once(&self, nonce: NoncePoint33) -> Result<(), WireError> {
-        let mut f = self.lock_store_file()?;
-        let (records, bytes, chain) = self.read_and_verify_locked(&mut f)?;
+        let mut locked = self.lock_pinned_file()?;
+        let (records, bytes, chain) = self.read_and_verify_locked(locked.file_mut())?;
         if records
             .iter()
             .any(|r| matches!(r, Record::BurnNonce(n) if *n == nonce))
@@ -1363,7 +1512,7 @@ impl SingleUseStore {
             nonce.as_bytes(),
             &[0u8; 32],
         );
-        self.append_and_sync_locked(&mut f, &bytes, &frame, new_chain)
+        self.append_and_sync_locked(locked.file_mut(), &bytes, &frame, new_chain)
     }
 
     /// Pin `leaf` to `digest`. Idempotent if `(leaf, digest)` is already recorded;
@@ -1380,8 +1529,8 @@ impl SingleUseStore {
                 ));
             }
         }
-        let mut f = self.lock_store_file()?;
-        let (records, bytes, chain) = self.read_and_verify_locked(&mut f)?;
+        let mut locked = self.lock_pinned_file()?;
+        let (records, bytes, chain) = self.read_and_verify_locked(locked.file_mut())?;
         for r in &records {
             if let Record::PinDigest(k, d) = r {
                 if *k == leaf {
@@ -1402,7 +1551,7 @@ impl SingleUseStore {
             &leaf.to_bytes(),
             &digest,
         );
-        self.append_and_sync_locked(&mut f, &bytes, &frame, new_chain)
+        self.append_and_sync_locked(locked.file_mut(), &bytes, &frame, new_chain)
     }
 }
 
@@ -1459,14 +1608,20 @@ mod audit_tests {
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "SingleUseStore WAL must be created with 0600 permissions");
+            assert_eq!(
+                mode, 0o600,
+                "SingleUseStore WAL must be created with 0600 permissions"
+            );
         }
         let mut pt = [0u8; 33];
         pt[0] = 0x02;
         pt[32] = 0x42;
         let nonce = NoncePoint33::from_array(pt).unwrap();
         store.claim_burn_once(nonce).expect("first burn");
-        assert!(store.claim_burn_once(nonce).is_err(), "second burn must fail");
+        assert!(
+            store.claim_burn_once(nonce).is_err(),
+            "second burn must fail"
+        );
         let _ = std::fs::remove_file(&path);
     }
 
@@ -1474,10 +1629,8 @@ mod audit_tests {
     fn gate1_sync_parent_dir_propagates_errors_and_syncs_real_dir() {
         // A parent "directory" that is a regular file must surface an
         // error (create_inner fails closed on it), never a silent skip.
-        let dir = std::env::temp_dir().join(format!(
-            "mc_single_use_dirsync_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("mc_single_use_dirsync_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let not_a_dir = dir.join("plain-file");
         std::fs::write(&not_a_dir, b"x").unwrap();
@@ -1516,7 +1669,10 @@ mod audit_tests {
     #[test]
     fn snapshot_digest_bitflip_is_refused() {
         let mut set = WotsLeafPinSet::new();
-        let key = WotsLeafKey { pq_root: [0x11; 32], leaf_index: 3 };
+        let key = WotsLeafKey {
+            pq_root: [0x11; 32],
+            leaf_index: 3,
+        };
         set.pin_or_verify(key, [0x22; 32]).unwrap();
         let mut bytes = set.to_snapshot_bytes();
         assert_eq!(WotsLeafPinSet::from_snapshot_bytes(&bytes).unwrap(), set);
@@ -1525,6 +1681,292 @@ mod audit_tests {
         assert!(
             WotsLeafPinSet::from_snapshot_bytes(&bytes).is_err(),
             "a same-length digest bitflip must not load as a poisoned pin"
+        );
+    }
+
+    fn audit_temp_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "mc_single_use_{}_{}_{}.wal",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    #[test]
+    fn linux_o_nofollow_matches_architecture_fcntl_constant() {
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64"
+            )
+        ))]
+        {
+            assert_eq!(
+                O_NOFOLLOW_FLAG, 0o100_000,
+                "ARM/PPC Linux O_NOFOLLOW is 0o100_000; 0o400_000 is O_LARGEFILE"
+            );
+            assert_ne!(
+                O_NOFOLLOW_FLAG, 0o400_000,
+                "must never reuse the x86_64 O_NOFOLLOW / ARM O_LARGEFILE bit"
+            );
+        }
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            not(any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64"
+            ))
+        ))]
+        {
+            assert_eq!(
+                O_NOFOLLOW_FLAG, 0o400_000,
+                "asm-generic / x86_64 Linux O_NOFOLLOW is 0o400_000"
+            );
+        }
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ))]
+        {
+            assert_eq!(O_NOFOLLOW_FLAG, 0x0100);
+        }
+        #[cfg(unix)]
+        {
+            assert_ne!(
+                O_NOFOLLOW_FLAG, 0,
+                "known Unix targets must not silently drop O_NOFOLLOW"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nofollow_open_options_refuse_a_symlink_without_the_lstat_precheck() {
+        // Directly exercises the open flags. `file_id_of_path` also refuses
+        // symlinks via lstat, so a public `open(symlink)` test still passes
+        // if O_NOFOLLOW is deleted. This test fails if the flag is 0.
+        let target = audit_temp_path("nofollow-target");
+        let link = audit_temp_path("nofollow-link");
+        std::fs::write(&target, b"store").unwrap();
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let opened = open_options_no_follow().unwrap().read(true).open(&link);
+        assert!(
+            opened.is_err(),
+            "O_NOFOLLOW open of a symlink must fail; following it would hide a retarget"
+        );
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_file(&target);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_handle_refuses_rename_replace_even_though_held_fd_keeps_its_inode() {
+        // With the fd retained, pin == fid after the path is renamed onto a
+        // new inode. Only `pid.dev_ino != fid.dev_ino` catches the swap.
+        // Deleting that check lets the live handle keep signing on the
+        // renamed-away inode while the path names a snapshot.
+        use std::os::unix::fs::MetadataExt;
+        let path = audit_temp_path("pid-fid");
+        let store = SingleUseStore::create(&path).unwrap();
+        let mut pt = [0u8; 33];
+        pt[0] = 0x02;
+        pt[32] = 0x91;
+        let burned = NoncePoint33::from_array(pt).unwrap();
+        store.claim_burn_once(burned).unwrap();
+        let snapshot = std::fs::read(&path).unwrap();
+        let held_ino = std::fs::metadata(&path).unwrap().ino();
+        let renamed = audit_temp_path("pid-fid-renamed");
+        let sibling = audit_temp_path("pid-fid-sib");
+        std::fs::write(&sibling, &snapshot).unwrap();
+        // Rename, do not unlink: the held inode keeps nlink == 1, so only
+        // the path-vs-fd identity check can refuse the replacement.
+        std::fs::rename(&path, &renamed).unwrap();
+        std::fs::rename(&sibling, &path).unwrap();
+        let path_ino = std::fs::metadata(&path).unwrap().ino();
+        assert_ne!(held_ino, path_ino, "replacement must land on a new inode");
+        let mut fresh = [0u8; 33];
+        fresh[0] = 0x02;
+        fresh[32] = 0x92;
+        assert!(
+            store
+                .claim_burn_once(NoncePoint33::from_array(fresh).unwrap())
+                .is_err(),
+            "claim after path/inode detachment must fail closed"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), snapshot);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&renamed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_handle_refuses_unlink_recreate_snapshot_rollback_including_inode_reuse() {
+        // Dropping the pinned fd lets ext4/tmpfs reuse (st_dev, st_ino).
+        // Recreating a pre-burn snapshot at the same inode number would
+        // then pass a numeric identity check and resurrect the nonce.
+        use std::os::unix::fs::MetadataExt;
+        let path = audit_temp_path("ino-reuse");
+        let store = SingleUseStore::create(&path).unwrap();
+        let rollback = std::fs::read(&path).unwrap();
+        let mut pt = [0u8; 33];
+        pt[0] = 0x02;
+        pt[32] = 0x93;
+        let burned = NoncePoint33::from_array(pt).unwrap();
+        store.claim_burn_once(burned).unwrap();
+        // Prefix-identical replacement of the *current* bytes: Seen cannot
+        // catch this (same length and hash). Only the retained fd + nlink /
+        // path-identity checks refuse it when the inode number is reused.
+        let current = std::fs::read(&path).unwrap();
+        let ino_before = {
+            let meta = store.file.lock().unwrap().metadata().unwrap();
+            meta.ino()
+        };
+        let mut reused = false;
+        for _ in 0..512 {
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(&path, &current).unwrap();
+            if std::fs::metadata(&path).unwrap().ino() == ino_before {
+                reused = true;
+                break;
+            }
+        }
+        let mut fresh_after_reuse = [0u8; 33];
+        fresh_after_reuse[0] = 0x02;
+        fresh_after_reuse[32] = 0x9a;
+        // Holding the pinned fd prevents inode reuse; dropping it would allow
+        // reuse and is exactly the B-2 bypass this assertion catches.
+        let _ = reused;
+        assert!(
+            store
+                .claim_burn_once(NoncePoint33::from_array(fresh_after_reuse).unwrap())
+                .is_err(),
+            "live handle must refuse a prefix-identical replacement (inode reused={reused})"
+        );
+        // Older, shorter snapshot rollback must also stay refused.
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, &rollback).unwrap();
+        assert!(
+            store.claim_burn_once(burned).is_err(),
+            "live handle must refuse a snapshot rollback (inode reused={reused})"
+        );
+        let mut fresh = [0u8; 33];
+        fresh[0] = 0x02;
+        fresh[32] = 0x94;
+        assert!(store
+            .claim_burn_once(NoncePoint33::from_array(fresh).unwrap())
+            .is_err());
+        let _ = reused;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_inner_holds_the_os_lock_across_initial_write() {
+        // flock is per-process, so the probe must run in a child. If
+        // try_lock_retry is removed from create_inner, the child can lock
+        // the half-created file and this test fails.
+        let path = audit_temp_path("create-lock");
+        {
+            let mut g = create_lock_probe::GATE.lock().unwrap();
+            g.armed = true;
+            g.reached = false;
+            g.release = false;
+            g.path = Some(path.clone());
+        }
+        let creator_path = path.clone();
+        let creator = std::thread::spawn(move || SingleUseStore::create(&creator_path));
+        {
+            let mut g = create_lock_probe::GATE.lock().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !g.reached {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    g.release = true;
+                    g.armed = false;
+                    g.path = None;
+                    create_lock_probe::CV.notify_all();
+                    panic!("create_inner never reached the post-lock probe");
+                }
+                let (gg, _) = create_lock_probe::CV
+                    .wait_timeout(g, deadline.saturating_duration_since(now))
+                    .unwrap();
+                g = gg;
+            }
+        }
+        let probe_py = audit_temp_path("create-lock-probe").with_extension("py");
+        std::fs::write(
+            &probe_py,
+            "import fcntl, os, sys\n\
+             fd = os.open(sys.argv[1], os.O_RDWR)\n\
+             try:\n\
+             \x20   fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n\
+             except BlockingIOError:\n\
+             \x20   sys.exit(2)\n\
+             sys.exit(0)\n",
+        )
+        .unwrap();
+        let probe = std::process::Command::new("python3")
+            .arg(&probe_py)
+            .arg(path.to_str().unwrap())
+            .status()
+            .expect("python3 flock probe");
+        let _ = std::fs::remove_file(&probe_py);
+        {
+            let mut g = create_lock_probe::GATE.lock().unwrap();
+            g.release = true;
+            g.armed = false;
+            g.path = None;
+            create_lock_probe::CV.notify_all();
+        }
+        let created = creator.join().unwrap();
+        assert_eq!(
+            probe.code(),
+            Some(2),
+            "another process must not lock the store while create_inner holds flock"
+        );
+        created.expect("create must finish after the probe releases the hook");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_fails_closed_when_parent_directory_cannot_be_synced() {
+        // Directory write+execute without read lets create_new succeed but
+        // makes File::open(parent) for fsync fail. Deleting sync_parent_dir
+        // from create_inner makes create return Ok and this test fail.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "mc_single_use_nosync_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let path = dir.join("store.wal");
+        let created = SingleUseStore::create(&path);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+        assert!(
+            created.is_err(),
+            "create must fail closed when the parent directory cannot be synced"
         );
     }
 }

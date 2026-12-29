@@ -144,3 +144,45 @@ fn pq_sign_refuses_a_spent_leaf_from_a_copied_seed_file() {
     assert!(!ok && err.contains("--leaf-registry"), "stderr: {err}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn pq_sign_refuses_after_restart_and_symlink_or_file_replacement() {
+    let dir = temp_dir("replace");
+    let seed = dir.join("pq.seed");
+    fs::write(&seed, [0x42u8; 32]).unwrap();
+    let root = pq_root_of(&seed);
+    let registry = dir.join(format!("wots-leaf-registry-{root}.wal"));
+    let a = "aa".repeat(32);
+    let b = "bb".repeat(32);
+    assert!(sign(&seed, "0", &a).0, "first pq-sign must succeed");
+    // Restart: a fresh process still sees the pin.
+    let (ok, err) = sign(&seed, "0", &b);
+    assert!(!ok, "restart must refuse a second digest at leaf 0");
+    assert!(err.contains("already pinned"), "stderr: {err}");
+
+    // File replacement with a truncated/unbound WAL must not resurrect the leaf.
+    let saved = fs::read(&registry).unwrap();
+    fs::remove_file(&registry).unwrap();
+    fs::write(&registry, b"MCSU2\0").unwrap();
+    let (ok, err) = sign(&seed, "0", &b);
+    assert!(!ok, "replaced registry must refuse signing, stderr: {err}");
+
+    // Restoring the honest bytes (new inode) still refuses the spent leaf.
+    fs::write(&registry, &saved).unwrap();
+    let (ok, err) = sign(&seed, "0", &b);
+    assert!(!ok, "restored registry must still refuse leaf 0, stderr: {err}");
+    assert!(err.contains("already pinned"), "stderr: {err}");
+
+    // Symlink replacement of the registry path is never followed.
+    #[cfg(unix)]
+    {
+        let real = dir.join("registry.real");
+        fs::rename(&registry, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &registry).unwrap();
+        let (ok, err) = sign(&seed, "1", &a);
+        assert!(!ok, "symlink registry must refuse pq-sign, stderr: {err}");
+        let _ = fs::remove_file(&registry);
+        fs::rename(&real, &registry).unwrap();
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
