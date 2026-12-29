@@ -53,9 +53,10 @@ use mastercoin_wire::hex;
 use mastercoin_wire::tx::Transaction;
 
 use crate::adapter::evm::{
-    canonical_evm_asset, chain_by_id, commitment_from_secp_point, require_local_now_unix,
+    canonical_evm_asset, chain_by_id, commitment_from_secp_point,
+    ensure_finalized_timestamp_fresh, system_local_now_unix, validate_local_now_unix,
     EvmAdapter, EvmChain, EvmLockHandle, EvmLockParams, MAINNET_CLAIM_WINDOW_SECS,
-    MAX_EVM_SEQUENCER_STALL_SECS, TESTNET_CLAIM_WINDOW_SECS, T0_OFFSET_SECS,
+    TESTNET_CLAIM_WINDOW_SECS, T0_OFFSET_SECS,
 };
 use crate::adapter::evm_rpc::{compute_evm_swap_id, EvmSwapTuple};
 use crate::adapter::{CounterpartyJournalEnvelope, CounterpartySettlementAdapter};
@@ -491,18 +492,16 @@ pub fn ensure_safe_cltv_claim_window(
 }
 
 /// Fail closed if an L2 finalized/safe block header lags local wall-clock time by more than
-/// `MAX_EVM_SEQUENCER_STALL_SECS` (30 minutes), indicating an L2 sequencer outage or stale RPC.
+/// `MAX_EVM_SEQUENCER_STALL_SECS` (30 minutes), indicating an L2 sequencer outage or stale RPC,
+/// or runs implausibly ahead of the local clock (lying RPC). `local_now_unix`
+/// must be a plausible unix-seconds wall-clock reading; a constant or
+/// millisecond-mixed-up value is refused rather than passing vacuously.
 pub fn ensure_evm_sequencer_fresh(
     finalized_block_timestamp: u64,
     local_now_unix: u64,
 ) -> Result<(), SwapError> {
-    let lag = local_now_unix.saturating_sub(finalized_block_timestamp);
-    if lag > MAX_EVM_SEQUENCER_STALL_SECS {
-        return Err(SwapError::InvalidState(format!(
-            "L2 sequencer stall detected: finalized block timestamp {finalized_block_timestamp} lags local wall-clock {local_now_unix} by {lag}s (> max {MAX_EVM_SEQUENCER_STALL_SECS}s)"
-        )));
-    }
-    Ok(())
+    let local_now_unix = validate_local_now_unix(local_now_unix)?;
+    ensure_finalized_timestamp_fresh(finalized_block_timestamp, local_now_unix)
 }
 
 /// Derive the paired Bitcoin Taproot 2-of-2 MuSig2 lock descriptor and Arbitrum/EVM
@@ -726,7 +725,8 @@ pub fn check_btc_evm_preflight_leg_binding(
 
 /// Run the mandatory `mastercoin-preflight` (#891) fail-closed safety gate for a live
 /// `BTC Taproot <-> EVM (Arbitrum/Base/Ethereum USDT/USDC/ETH)` swap before funding BTC.
-/// `local_now_unix` is mandatory (`None` is refused before any RPC) so the
+/// The local wall-clock is sampled here from this node's own `SystemTime`
+/// (no caller-supplied clock exists on the production API) so the
 /// sequencer-freshness and remaining-window checks use local time, never
 /// the RPC-supplied finalized timestamp.
 #[allow(clippy::too_many_arguments)]
@@ -737,9 +737,54 @@ pub fn run_btc_evm_mandatory_preflight(
     adaptor_point_t: AffinePoint,
     evm_refund_point_r: AffinePoint,
     btc_amount_sats: u64,
-    local_now_unix: Option<u64>,
 ) -> Result<SafetyReceipt, SwapError> {
-    let now_unix = require_local_now_unix(local_now_unix)?;
+    run_btc_evm_mandatory_preflight_with_local_clock(
+        evm_adapter,
+        bundle,
+        evm_handle,
+        adaptor_point_t,
+        evm_refund_point_r,
+        btc_amount_sats,
+        system_local_now_unix()?,
+    )
+}
+
+/// Test-only seam: same as [`run_btc_evm_mandatory_preflight`] but with an
+/// injected local clock. Exists only under the non-default `test-clock`
+/// feature, which production builds never enable.
+#[cfg(feature = "test-clock")]
+#[allow(clippy::too_many_arguments)]
+pub fn run_btc_evm_mandatory_preflight_at_time(
+    evm_adapter: &EvmAdapter,
+    bundle: &BtcEvmLockBundle,
+    evm_handle: &EvmLockHandle,
+    adaptor_point_t: AffinePoint,
+    evm_refund_point_r: AffinePoint,
+    btc_amount_sats: u64,
+    local_now_unix: u64,
+) -> Result<SafetyReceipt, SwapError> {
+    run_btc_evm_mandatory_preflight_with_local_clock(
+        evm_adapter,
+        bundle,
+        evm_handle,
+        adaptor_point_t,
+        evm_refund_point_r,
+        btc_amount_sats,
+        local_now_unix,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_btc_evm_mandatory_preflight_with_local_clock(
+    evm_adapter: &EvmAdapter,
+    bundle: &BtcEvmLockBundle,
+    evm_handle: &EvmLockHandle,
+    adaptor_point_t: AffinePoint,
+    evm_refund_point_r: AffinePoint,
+    btc_amount_sats: u64,
+    local_now_unix: u64,
+) -> Result<SafetyReceipt, SwapError> {
+    let now_unix = validate_local_now_unix(local_now_unix)?;
     let obs = fetch_live_evm_escrow_state_for_swap(
         &evm_adapter.rpc_url,
         evm_adapter.socks5_proxy.as_deref(),
@@ -750,6 +795,11 @@ pub fn run_btc_evm_mandatory_preflight(
         &bundle.evm_params.recipient,
         &evm_handle.swap_id,
     )?;
+    // Refuse a stalled or implausibly-future RPC head against the local
+    // clock before the receipt is built, so this gate fails closed with
+    // the specific freshness error even where the receipt's own check
+    // would only mark a failed sub-check.
+    ensure_finalized_timestamp_fresh(obs.finalized_block_timestamp, now_unix)?;
     let wire_net = match bundle.taproot_descriptor.network {
         TaprootNetwork::Mainnet => WireNetwork::Mainnet,
         TaprootNetwork::Testnet | TaprootNetwork::Signet => WireNetwork::Testnet,
@@ -813,45 +863,10 @@ pub fn evm_depositor_mark_ready(
 /// `mastercoin-preflight` (#891) fail-closed safety gate (pinned immutable bytecode,
 /// non-proxy scan, canonical asset + decimals, blacklist/pause, balanceOf, L2 sequencer
 /// freshness, and `>= 26h` post-BTC-CSV margin) BEFORE funding Bitcoin into the 2-of-2
-/// MuSig2 Taproot lock. `local_now_unix` is mandatory (`None` is refused
-/// before any RPC or BTC funding).
-#[allow(clippy::too_many_arguments)]
-pub fn btc_locker_verify_evm_and_fund_btc_at_time(
-    evm_adapter: &EvmAdapter,
-    btc_rpc: &BitcoinRpcClient,
-    bundle: &BtcEvmLockBundle,
-    evm_handle: &EvmLockHandle,
-    adaptor_point_t: AffinePoint,
-    evm_refund_point_r: AffinePoint,
-    btc_amount_sats: u64,
-    local_now_unix: Option<u64>,
-) -> Result<BtcFundingInfo, SwapError> {
-    let local_now_unix = Some(require_local_now_unix(local_now_unix)?);
-    let _verified = evm_adapter.verify_lock_finalized_same_curve_at_time(
-        &bundle.evm_params,
-        evm_handle,
-        adaptor_point_t,
-        evm_refund_point_r,
-        bundle.min_remaining_to_t1_secs,
-        local_now_unix,
-    )?;
-    let _preflight_receipt = run_btc_evm_mandatory_preflight(
-        evm_adapter,
-        bundle,
-        evm_handle,
-        adaptor_point_t,
-        evm_refund_point_r,
-        btc_amount_sats,
-        local_now_unix,
-    )?;
-    fund_taproot_lock(btc_rpc, &bundle.taproot_descriptor, btc_amount_sats)
-}
-
-/// Step 2 (BTC Locker / Bob): clockless wrapper kept for API compatibility.
-/// The local clock is mandatory on the funding path, so this always fails
-/// closed; callers must use [`btc_locker_verify_evm_and_fund_btc_at_time`]
-/// with `Some(local_now_unix)`.
-#[deprecated(note = "local clock is mandatory: use btc_locker_verify_evm_and_fund_btc_at_time with Some(local_now_unix)")]
+/// MuSig2 Taproot lock. The local wall-clock is sampled here from this
+/// node's own `SystemTime` (no caller-supplied clock exists on the
+/// production API) and is sampled once, so lock verification and the
+/// mandatory preflight judge freshness against the same local reading.
 #[allow(clippy::too_many_arguments)]
 pub fn btc_locker_verify_evm_and_fund_btc(
     evm_adapter: &EvmAdapter,
@@ -862,7 +877,8 @@ pub fn btc_locker_verify_evm_and_fund_btc(
     evm_refund_point_r: AffinePoint,
     btc_amount_sats: u64,
 ) -> Result<BtcFundingInfo, SwapError> {
-    btc_locker_verify_evm_and_fund_btc_at_time(
+    let local_now_unix = system_local_now_unix()?;
+    btc_locker_verify_evm_and_fund_btc_with_local_clock(
         evm_adapter,
         btc_rpc,
         bundle,
@@ -870,8 +886,67 @@ pub fn btc_locker_verify_evm_and_fund_btc(
         adaptor_point_t,
         evm_refund_point_r,
         btc_amount_sats,
-        None,
+        local_now_unix,
     )
+}
+
+/// Test-only seam: same as [`btc_locker_verify_evm_and_fund_btc`] but
+/// with an injected local clock. Exists only under the non-default
+/// `test-clock` feature, which production builds never enable.
+#[cfg(feature = "test-clock")]
+#[allow(clippy::too_many_arguments)]
+pub fn btc_locker_verify_evm_and_fund_btc_at_time(
+    evm_adapter: &EvmAdapter,
+    btc_rpc: &BitcoinRpcClient,
+    bundle: &BtcEvmLockBundle,
+    evm_handle: &EvmLockHandle,
+    adaptor_point_t: AffinePoint,
+    evm_refund_point_r: AffinePoint,
+    btc_amount_sats: u64,
+    local_now_unix: u64,
+) -> Result<BtcFundingInfo, SwapError> {
+    btc_locker_verify_evm_and_fund_btc_with_local_clock(
+        evm_adapter,
+        btc_rpc,
+        bundle,
+        evm_handle,
+        adaptor_point_t,
+        evm_refund_point_r,
+        btc_amount_sats,
+        local_now_unix,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn btc_locker_verify_evm_and_fund_btc_with_local_clock(
+    evm_adapter: &EvmAdapter,
+    btc_rpc: &BitcoinRpcClient,
+    bundle: &BtcEvmLockBundle,
+    evm_handle: &EvmLockHandle,
+    adaptor_point_t: AffinePoint,
+    evm_refund_point_r: AffinePoint,
+    btc_amount_sats: u64,
+    local_now_unix: u64,
+) -> Result<BtcFundingInfo, SwapError> {
+    let local_now_unix = validate_local_now_unix(local_now_unix)?;
+    let _verified = evm_adapter.verify_lock_finalized_same_curve_with_local_clock(
+        &bundle.evm_params,
+        evm_handle,
+        adaptor_point_t,
+        evm_refund_point_r,
+        bundle.min_remaining_to_t1_secs,
+        local_now_unix,
+    )?;
+    let _preflight_receipt = run_btc_evm_mandatory_preflight_with_local_clock(
+        evm_adapter,
+        bundle,
+        evm_handle,
+        adaptor_point_t,
+        evm_refund_point_r,
+        btc_amount_sats,
+        local_now_unix,
+    )?;
+    fund_taproot_lock(btc_rpc, &bundle.taproot_descriptor, btc_amount_sats)
 }
 
 /// Step 2a (EVM Depositor / Alice — MuSig2 Round 2): compute Alice's partial BIP-327 Schnorr

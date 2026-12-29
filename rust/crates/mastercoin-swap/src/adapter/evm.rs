@@ -273,18 +273,75 @@ pub struct EvmTokenHealth {
 /// before failing closed on a suspected L2 sequencer outage / stall.
 pub const MAX_EVM_SEQUENCER_STALL_SECS: u64 = 1_800;
 
-/// Fail closed when a BTC-EVM funding check is run without a local
-/// wall-clock. Without `local_now_unix` the sequencer-stall and
-/// remaining-claim-window checks would be skipped or evaluated at the
-/// RPC-supplied finalized timestamp, which a stale or lying RPC can use
-/// to hide a stall or an already-too-short window before `t1`.
-pub(crate) fn require_local_now_unix(local_now_unix: Option<u64>) -> Result<u64, SwapError> {
-    local_now_unix.ok_or_else(|| {
-        SwapError::InvalidState(
-            "local wall-clock is mandatory for BTC-EVM funding checks: local_now_unix must be Some(..); refusing to fund BTC without sequencer-stall and remaining-window checks against local time"
-                .into(),
-        )
-    })
+/// Maximum amount an RPC-supplied finalized block timestamp may run ahead
+/// of the local wall-clock (5 minutes of tolerated clock skew). A farther
+/// future timestamp is a lying or misconfigured RPC: it could, for
+/// example, fake `finalized_ts >= t0` for a still-`Pending` escrow, so it
+/// must fail closed.
+pub const MAX_EVM_RPC_TIMESTAMP_AHEAD_SECS: u64 = 300;
+
+/// Plausible unix-seconds wall-clock range: 2001-09-09 (`1_000_000_000`,
+/// the first 10-digit second) through 2100-01-01. Values outside it are
+/// not wall-clock seconds readings at all — constants such as `0`/`1`,
+/// a seconds value divided by 1000, or a millisecond timestamp passed as
+/// seconds — and accepting one would let the stall check
+/// (`local.saturating_sub(finalized_ts) == 0`) pass against any head.
+pub const MIN_PLAUSIBLE_LOCAL_NOW_UNIX: u64 = 1_000_000_000;
+pub const MAX_PLAUSIBLE_LOCAL_NOW_UNIX: u64 = 4_102_444_800;
+
+/// Fail closed on any value that is not a plausible local unix-seconds
+/// wall-clock reading. Production entry points never take this value from
+/// a caller (they sample [`system_local_now_unix`]); this validation also
+/// guards the test-only injected clock and a broken local system clock.
+pub(crate) fn validate_local_now_unix(local_now_unix: u64) -> Result<u64, SwapError> {
+    if !(MIN_PLAUSIBLE_LOCAL_NOW_UNIX..=MAX_PLAUSIBLE_LOCAL_NOW_UNIX).contains(&local_now_unix) {
+        return Err(SwapError::InvalidState(format!(
+            "local wall-clock {local_now_unix} is not a plausible unix-seconds wall-clock reading (expected seconds in [{MIN_PLAUSIBLE_LOCAL_NOW_UNIX}, {MAX_PLAUSIBLE_LOCAL_NOW_UNIX}]); refusing BTC-EVM funding checks against a constant, zero, or millisecond-mixed-up clock"
+        )));
+    }
+    Ok(local_now_unix)
+}
+
+/// Sample this node's own wall-clock (unix seconds), failing closed when
+/// the clock is unavailable or implausible. This is the ONLY clock source
+/// for production BTC-EVM funding checks: a caller-, counterparty-, or
+/// RPC-supplied timestamp must never stand in for local time, because a
+/// value at or behind a stalled RPC head makes the sequencer-stall and
+/// remaining-window checks pass vacuously.
+pub(crate) fn system_local_now_unix() -> Result<u64, SwapError> {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| {
+            SwapError::InvalidState(format!(
+                "local wall-clock is mandatory for BTC-EVM funding checks but SystemTime is unavailable ({e}); refusing to fund BTC"
+            ))
+        })?
+        .as_secs();
+    validate_local_now_unix(secs)
+}
+
+/// Fail closed when a finalized block timestamp lags the local clock by
+/// more than [`MAX_EVM_SEQUENCER_STALL_SECS`] (sequencer stall / stale
+/// RPC) or runs ahead of it by more than
+/// [`MAX_EVM_RPC_TIMESTAMP_AHEAD_SECS`] (lying RPC).
+pub(crate) fn ensure_finalized_timestamp_fresh(
+    finalized_block_timestamp: u64,
+    local_now_unix: u64,
+) -> Result<(), SwapError> {
+    if finalized_block_timestamp
+        > local_now_unix.saturating_add(MAX_EVM_RPC_TIMESTAMP_AHEAD_SECS)
+    {
+        return Err(SwapError::InvalidState(format!(
+            "EVM finalized block timestamp {finalized_block_timestamp} is implausibly ahead of local wall-clock {local_now_unix} (> max {MAX_EVM_RPC_TIMESTAMP_AHEAD_SECS}s ahead); refusing to lock BTC against a lying RPC clock"
+        )));
+    }
+    let stall_age = local_now_unix.saturating_sub(finalized_block_timestamp);
+    if stall_age > MAX_EVM_SEQUENCER_STALL_SECS {
+        return Err(SwapError::InvalidState(format!(
+            "EVM L2 sequencer stall detected: finalized block timestamp {finalized_block_timestamp} lags local wall-clock {local_now_unix} by {stall_age}s (> max {MAX_EVM_SEQUENCER_STALL_SECS}s); refusing to lock BTC"
+        )));
+    }
+    Ok(())
 }
 
 pub fn chain_by_id(chain_id: u64) -> Option<EvmChain> {
@@ -945,11 +1002,38 @@ impl EvmAdapter {
     /// - ERC-20 not paused, depositor/recipient/escrow not blacklisted, pinned decimals match,
     ///   and escrow `balanceOf >= p.amount_atomic` (blocks fee-on-transfer/rebasing short deposits)
     /// - finalized (`safe` / `finalized`) block inclusion
-    /// - mandatory L2 sequencer freshness check against `local_now_unix`
-    ///   (`None` is refused before any RPC: the local clock is mandatory)
+    /// - mandatory L2 sequencer freshness check against this node's own
+    ///   wall-clock (sampled here; no caller-supplied clock exists on the
+    ///   production API), also refusing an RPC timestamp implausibly
+    ///   ahead of local time
     /// - **irrevocable claim window (closes `Stage.Pending && now < t0` early-abort theft)**:
     ///   requires `stage == Ready` OR (`stage == Pending && finalized_blk.timestamp >= p.t0`)
     /// - remaining claim window before `t1` is at least `min_remaining_to_t1_secs`
+    pub fn verify_lock_finalized_same_curve(
+        &self,
+        p: &EvmLockParams,
+        h: &EvmLockHandle,
+        expected_claim_pt: AffinePoint,
+        expected_refund_pt: AffinePoint,
+        min_remaining_to_t1_secs: u64,
+    ) -> Result<VerifiedCounterpartyLock, SwapError> {
+        let local_now_unix = system_local_now_unix()?;
+        self.verify_lock_finalized_same_curve_with_local_clock(
+            p,
+            h,
+            expected_claim_pt,
+            expected_refund_pt,
+            min_remaining_to_t1_secs,
+            local_now_unix,
+        )
+    }
+
+    /// Test-only seam: same as [`Self::verify_lock_finalized_same_curve`]
+    /// but with an injected local clock. Exists only under the
+    /// non-default `test-clock` feature, which production builds never
+    /// enable; the injected value must still be a plausible
+    /// unix-seconds wall-clock reading.
+    #[cfg(feature = "test-clock")]
     pub fn verify_lock_finalized_same_curve_at_time(
         &self,
         p: &EvmLockParams,
@@ -957,9 +1041,28 @@ impl EvmAdapter {
         expected_claim_pt: AffinePoint,
         expected_refund_pt: AffinePoint,
         min_remaining_to_t1_secs: u64,
-        local_now_unix: Option<u64>,
+        local_now_unix: u64,
     ) -> Result<VerifiedCounterpartyLock, SwapError> {
-        let local_now_unix = require_local_now_unix(local_now_unix)?;
+        self.verify_lock_finalized_same_curve_with_local_clock(
+            p,
+            h,
+            expected_claim_pt,
+            expected_refund_pt,
+            min_remaining_to_t1_secs,
+            local_now_unix,
+        )
+    }
+
+    pub(crate) fn verify_lock_finalized_same_curve_with_local_clock(
+        &self,
+        p: &EvmLockParams,
+        h: &EvmLockHandle,
+        expected_claim_pt: AffinePoint,
+        expected_refund_pt: AffinePoint,
+        min_remaining_to_t1_secs: u64,
+        local_now_unix: u64,
+    ) -> Result<VerifiedCounterpartyLock, SwapError> {
+        let local_now_unix = validate_local_now_unix(local_now_unix)?;
         self.validate_params(p)?;
         let expected_claim = commitment_from_secp_point(expected_claim_pt)?;
         let expected_refund = commitment_from_secp_point(expected_refund_pt)?;
@@ -1005,13 +1108,7 @@ impl EvmAdapter {
                 need: h.lock_block,
             });
         }
-        let stall_age = local_now_unix.saturating_sub(finalized_blk.timestamp);
-        if stall_age > MAX_EVM_SEQUENCER_STALL_SECS {
-            return Err(SwapError::InvalidState(format!(
-                "EVM L2 sequencer stall detected: finalized '{tag}' block timestamp {} lags local wall-clock {} by {stall_age}s (> max {}s); refusing to lock BTC",
-                finalized_blk.timestamp, local_now_unix, MAX_EVM_SEQUENCER_STALL_SECS
-            )));
-        }
+        ensure_finalized_timestamp_fresh(finalized_blk.timestamp, local_now_unix)?;
         let stage_raw = rpc.eth_call(&self.escrow, &abi_encode_swaps_query(&h.swap_id), tag)?;
         let stage = EvmSwapStage::from_abi_word(&stage_raw)?;
         let early_refund_closed = match stage {
@@ -1043,29 +1140,6 @@ impl EvmAdapter {
             t0_unix_or_height: p.t0,
             t1_unix_or_height: p.t1,
         })
-    }
-
-    /// Clockless wrapper kept for API compatibility. The local clock is
-    /// mandatory on the funding path, so this always fails closed;
-    /// callers must use [`Self::verify_lock_finalized_same_curve_at_time`]
-    /// with `Some(local_now_unix)`.
-    #[deprecated(note = "local clock is mandatory: use verify_lock_finalized_same_curve_at_time with Some(local_now_unix)")]
-    pub fn verify_lock_finalized_same_curve(
-        &self,
-        p: &EvmLockParams,
-        h: &EvmLockHandle,
-        expected_claim_pt: AffinePoint,
-        expected_refund_pt: AffinePoint,
-        min_remaining_to_t1_secs: u64,
-    ) -> Result<VerifiedCounterpartyLock, SwapError> {
-        self.verify_lock_finalized_same_curve_at_time(
-            p,
-            h,
-            expected_claim_pt,
-            expected_refund_pt,
-            min_remaining_to_t1_secs,
-            None,
-        )
     }
 
     /// Reject lock params that do not match this adapter or carry zero /
@@ -1392,6 +1466,43 @@ mod tests {
     use super::*;
     use crate::secp340::{mul_g_ct, Scalar};
     use mastercoin_wire::hex;
+
+    #[test]
+    fn local_clock_validation_rejects_constants_and_millisecond_mixups() {
+        let now = 1_800_000_000u64;
+        assert_eq!(validate_local_now_unix(now).unwrap(), now);
+        for fake in [0u64, 1, now / 1000, now * 1000, u64::MAX] {
+            let err = validate_local_now_unix(fake)
+                .expect_err("non-wall-clock value must refuse")
+                .to_string();
+            assert!(
+                err.contains("not a plausible unix-seconds wall-clock"),
+                "fake={fake}: got: {err}"
+            );
+        }
+        // The production sampler must yield a plausible reading.
+        assert!(system_local_now_unix().is_ok());
+    }
+
+    #[test]
+    fn finalized_freshness_rejects_stalled_and_future_rpc_timestamps() {
+        let now = 1_800_000_000u64;
+        assert!(ensure_finalized_timestamp_fresh(now, now).is_ok());
+        assert!(ensure_finalized_timestamp_fresh(now - MAX_EVM_SEQUENCER_STALL_SECS, now).is_ok());
+        let stall = ensure_finalized_timestamp_fresh(now - MAX_EVM_SEQUENCER_STALL_SECS - 1, now)
+            .expect_err("stalled head must refuse")
+            .to_string();
+        assert!(stall.contains("sequencer stall"), "got: {stall}");
+        assert!(
+            ensure_finalized_timestamp_fresh(now + MAX_EVM_RPC_TIMESTAMP_AHEAD_SECS, now).is_ok()
+        );
+        for future in [now + MAX_EVM_RPC_TIMESTAMP_AHEAD_SECS + 1, now * 1000] {
+            let err = ensure_finalized_timestamp_fresh(future, now)
+                .expect_err("future RPC timestamp must refuse")
+                .to_string();
+            assert!(err.contains("implausibly ahead"), "future={future}: got: {err}");
+        }
+    }
 
     fn params(chain_id: u64) -> EvmLockParams {
         EvmLockParams {

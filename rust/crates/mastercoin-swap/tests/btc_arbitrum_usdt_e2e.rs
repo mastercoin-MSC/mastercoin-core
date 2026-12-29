@@ -594,7 +594,7 @@ fn test_direct_btc_taproot_to_arbitrum_one_usdt_atomic_swap_e2e() {
         t_pt,
         r_pt,
         btc_amount_sats,
-        Some(now_unix),
+        now_unix,
     )
     .expect_err("Bob MUST refuse to lock BTC while EVM escrow is Pending before t0");
     assert!(
@@ -623,7 +623,7 @@ fn test_direct_btc_taproot_to_arbitrum_one_usdt_atomic_swap_e2e() {
         t_pt,
         r_pt,
         btc_amount_sats,
-        Some(now_unix),
+        now_unix,
     )
     .expect("Bob verifies Arbitrum USDT lock & funds BTC");
 
@@ -979,7 +979,7 @@ fn test_btc_arbitrum_usdt_adversarial_guards_and_abort_refunds() {
         t_pt,
         r_pt,
         100_000,
-        Some(t0),
+        t0,
     )
     .unwrap();
 
@@ -1153,7 +1153,7 @@ fn test_btc_arbitrum_usdt_bytecode_pin_and_receipt_nonce_recovery() {
         t_pt,
         r_pt,
         100_000,
-        Some(now_unix),
+        now_unix,
     )
     .expect_err("mismatched escrow runtime bytecode hash must refuse to fund BTC");
     assert!(pin_err.to_string().contains("bytecode hash"), "got: {pin_err}");
@@ -1171,7 +1171,7 @@ fn test_btc_arbitrum_usdt_bytecode_pin_and_receipt_nonce_recovery() {
         t_pt,
         r_pt,
         100_000,
-        Some(now_unix),
+        now_unix,
     )
     .expect_err("empty eth_getCode at escrow must refuse to fund BTC");
     assert!(empty_err.to_string().contains("empty runtime bytecode"), "got: {empty_err}");
