@@ -20,6 +20,9 @@ use mastercoin_shielded::sha256::sha256;
 use mastercoin_shielded::shielded_m2::{
     prove_transfer_m2, BlindedOutputSpecM2, DecoyInputWitnessM2,
 };
+use mastercoin_shielded::spent_registry::{
+    prove_canonical_nullifier, CanonicalNullifierProof,
+};
 use mastercoin_shielded::swap_lock::{
     complete_adaptor_balance_sig, prove_transfer_m2_adaptor, ShieldedAdaptorLockM2,
 };
@@ -65,6 +68,10 @@ struct TestNote {
     note_sk: Scalar,
     amount: u64,
     asset_id: u32,
+}
+
+fn canonical_pin(note: &TestNote) -> ([u8; 33], CanonicalNullifierProof) {
+    prove_canonical_nullifier(note.note_sk, &note.commitment)
 }
 
 fn make_m2_note(asset_id: u32, amount: u64, seed_tag: u8) -> TestNote {
@@ -303,6 +310,7 @@ fn unified_pool_closes_l1_exit_plus_inpool_double_spend_in_both_race_directions_
             pre_hash,
         )
         .expect("canonical vault");
+        let (pin_j, pin_proof) = canonical_pin(&note);
         let (note_idx, bind_idx) = pool
             .peg_in_vault_backed(
                 note.commitment,
@@ -311,6 +319,8 @@ fn unified_pool_closes_l1_exit_plus_inpool_double_spend_in_both_race_directions_
                 op,
                 vault.clone(),
                 2, // signet
+                pin_j,
+                &pin_proof,
             )
             .expect("vault-backed pegin");
         assert_eq!(note_idx, i);
@@ -323,6 +333,7 @@ fn unified_pool_closes_l1_exit_plus_inpool_double_spend_in_both_race_directions_
     // Duplicate vault binding must be refused without mutating state.
     let dup_note = make_m2_note(0, 10_000, 88);
     let root_before_dup = pool.state_root();
+    let (dup_pin_j, dup_pin_proof) = canonical_pin(&dup_note);
     assert!(pool
         .peg_in_vault_backed(
             dup_note.commitment,
@@ -331,6 +342,8 @@ fn unified_pool_closes_l1_exit_plus_inpool_double_spend_in_both_race_directions_
             outpoints[0], // already bound!
             vaults[0].clone(),
             2,
+            dup_pin_j,
+            &dup_pin_proof,
         )
         .is_err());
     assert_eq!(pool.state_root(), root_before_dup);
@@ -444,6 +457,7 @@ fn unified_pool_closes_l1_exit_plus_inpool_double_spend_in_both_race_directions_
         sha256(b"preimage-4"),
     )
     .unwrap();
+    let (pin4_j, pin4_proof) = canonical_pin(&note4);
     pool.peg_in_vault_backed(
         note4.commitment,
         note4.note_pk,
@@ -451,6 +465,8 @@ fn unified_pool_closes_l1_exit_plus_inpool_double_spend_in_both_race_directions_
         op4,
         vault4,
         2,
+        pin4_j,
+        &pin4_proof,
     )
     .unwrap();
 
@@ -562,6 +578,7 @@ fn l1_force_exit_voids_locked_adaptor_swap_and_blocks_claim_and_refund_double_sp
             tagged_hash(b"swap-vault-pre", i as u8),
         )
         .unwrap();
+        let (pin_j, pin_proof) = canonical_pin(&note);
         pool.peg_in_vault_backed(
             note.commitment,
             note.note_pk,
@@ -569,6 +586,8 @@ fn l1_force_exit_voids_locked_adaptor_swap_and_blocks_claim_and_refund_double_sp
             op,
             vault.clone(),
             2,
+            pin_j,
+            &pin_proof,
         )
         .unwrap();
         notes.push(note);
@@ -685,6 +704,7 @@ fn l1_force_exit_voids_locked_adaptor_swap_and_blocks_claim_and_refund_double_sp
     // BOTH `claim_adaptor_swap` and `refund_adaptor_swap` MUST independently reject it.
     let mut defense_pool = ShieldedPoolState::new(pool_id, allowed_assets, 4, None).unwrap();
     for i in 0..4usize {
+        let (pin_j, pin_proof) = canonical_pin(&notes[i]);
         defense_pool
             .peg_in_vault_backed(
                 notes[i].commitment,
@@ -693,6 +713,8 @@ fn l1_force_exit_voids_locked_adaptor_swap_and_blocks_claim_and_refund_double_sp
                 outpoints[i],
                 vaults[i].clone(),
                 2,
+                pin_j,
+                &pin_proof,
             )
             .unwrap();
     }
@@ -742,8 +764,18 @@ fn vault_pegin_rejects_rebound_vault_and_vault_tx_rejects_u64_max_overflow_witho
         vout: 0,
     };
     let root_before = pool.state_root();
+    let (pin_j, pin_proof) = canonical_pin(&note);
     let err = pool
-        .peg_in_vault_backed(note.commitment, note.note_pk, vec![0x55; 8], op, rebound_vault, 2)
+        .peg_in_vault_backed(
+            note.commitment,
+            note.note_pk,
+            vec![0x55; 8],
+            op,
+            rebound_vault,
+            2,
+            pin_j,
+            &pin_proof,
+        )
         .expect_err("initial vault peg-in must reject rebind_count != 0");
     assert!(err.contains("rebind_count"), "got: {err}");
     assert_eq!(pool.state_root(), root_before);

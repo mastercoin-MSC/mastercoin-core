@@ -184,7 +184,7 @@ fn test_socks5_tor_routing_and_shuffled_epoch_batching() {
     .unwrap();
     assert!(flush.contains(r#""epoch":1"#));
     assert_eq!(pool.state.lock().unwrap().notes.len(), 8); // 4 initial + 4 new outputs
-    assert_eq!(pool.state.lock().unwrap().nullifiers.len(), 2);
+    assert_eq!(pool.state.lock().unwrap().nullifiers().len(), 2);
 
     pool.stop();
 }

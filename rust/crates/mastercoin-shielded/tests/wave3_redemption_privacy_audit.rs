@@ -37,6 +37,7 @@ use mastercoin_shielded::sha256::sha256;
 use mastercoin_shielded::shielded_m2::{
     prove_transfer_m2, BlindedOutputSpecM2, DecoyInputWitnessM2,
 };
+use mastercoin_shielded::spent_registry::prove_canonical_nullifier;
 use mastercoin_shielded::subaddress::{
     encrypt_subaddress_note_envelope, SubaddressIndex, SubaddressWallet, ENV_VERSION_SUBADDR_V3,
     ENVELOPE_BLOCK_SIZE, SUBADDR_KEY_ID_BYTES,
@@ -141,7 +142,8 @@ fn exit_c2_http_transfer_and_epoch_submit_reject_l1_exited_ring() {
             tagged_hash_byte(b"c2-pre:", i),
         )
         .unwrap();
-        pool.peg_in_vault_backed(note.commitment, note.note_pk, vec![0xAA; 16], op, vault, 2)
+        let (pin_j, pin_proof) = prove_canonical_nullifier(note.note_sk, &note.commitment);
+        pool.peg_in_vault_backed(note.commitment, note.note_pk, vec![0xAA; 16], op, vault, 2, pin_j, &pin_proof)
             .unwrap();
         notes.push(note);
         outpoints.push(op);
@@ -253,7 +255,8 @@ fn exit_c2_http_swap_lock_rejects_l1_exited_ring() {
             tagged_hash_byte(b"c2-swap-pre:", i),
         )
         .unwrap();
-        pool.peg_in_vault_backed(note.commitment, note.note_pk, vec![0xAA; 16], op, vault, 2)
+        let (pin_j, pin_proof) = prove_canonical_nullifier(note.note_sk, &note.commitment);
+        pool.peg_in_vault_backed(note.commitment, note.note_pk, vec![0xAA; 16], op, vault, 2, pin_j, &pin_proof)
             .unwrap();
         notes.push(note);
         outpoints.push(op);
@@ -367,7 +370,8 @@ fn exit_h3_evicting_locked_swap_on_decoy_l1_exit_releases_innocent_maker_nullifi
             tagged_hash_byte(b"h3-pre:", i),
         )
         .unwrap();
-        pool.peg_in_vault_backed(note.commitment, note.note_pk, vec![0xCC; 16], op, vault, 2)
+        let (pin_j, pin_proof) = prove_canonical_nullifier(note.note_sk, &note.commitment);
+        pool.peg_in_vault_backed(note.commitment, note.note_pk, vec![0xCC; 16], op, vault, 2, pin_j, &pin_proof)
             .unwrap();
         notes.push(note);
         outpoints.push(op);
