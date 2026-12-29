@@ -277,6 +277,44 @@ fn is_hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn parse_hex_bytes(label: &str, value: &str) -> Result<Vec<u8>, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.len() % 2 != 0 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("{label} must be even-length hex"));
+    }
+    hex::decode(trimmed).map_err(|e| format!("bad {label}: {e}"))
+}
+
+fn parse_prev_tx(value: &str) -> Result<Transaction, String> {
+    let bytes = parse_hex_bytes("prev_tx_hex", value)?;
+    Transaction::deserialize(&bytes).map_err(|e| format!("prev_tx_hex must be a transaction: {e}"))
+}
+
+fn validate_optional_hex_script(label: &str, value: &Option<String>) -> Result<(), String> {
+    if let Some(raw) = value {
+        let _ = parse_hex_bytes(label, raw)?;
+    }
+    Ok(())
+}
+
+fn validate_optional_prev_tx(u: &RolloverUtxo, source: &Address) -> Result<(), String> {
+    let Some(raw) = u.prev_tx_hex.as_ref() else {
+        return Ok(());
+    };
+    let prev = parse_prev_tx(raw)?;
+    if prev.txid_hex() != u.txid.to_ascii_lowercase() {
+        return Err("prev_tx_hex txid does not match the UTXO txid".to_string());
+    }
+    let out = prev
+        .outputs
+        .get(u.vout as usize)
+        .ok_or_else(|| "prev_tx_hex has no output at the UTXO vout".to_string())?;
+    if out.value != u.sats || out.script_pubkey != source.script_pubkey() {
+        return Err("prev_tx_hex output does not match the UTXO value and source script".to_string());
+    }
+    Ok(())
+}
+
 fn is_nested_p2wpkh_redeem(redeem: &[u8]) -> bool {
     redeem.len() == 22 && redeem[0] == 0x00 && redeem[1] == 0x14
 }
@@ -557,12 +595,22 @@ pub fn assess_address_exposure(req: &ExposureRequest) -> Result<ExposureReport, 
     let mut seen = BTreeSet::new();
     for u in &req.utxos {
         validate_utxo_shape(u)?;
+        validate_optional_hex_script("script_hex", &u.script_hex)?;
+        validate_optional_hex_script("redeem_script_hex", &u.redeem_script_hex)?;
         if let Some(ref h) = u.script_hex {
-            let spk = hex::decode(h).map_err(|e| format!("bad script_hex: {e}"))?;
+            let spk = parse_hex_bytes("script_hex", h)?;
             if spk != addr.script_pubkey() {
                 return Err("script_hex does not match the source address".to_string());
             }
         }
+        if u.redeem_script_hex.is_some() {
+            if matches!(addr.kind, AddressKind::P2sh(_)) {
+                let _ = spending_kind_for_source(&addr, std::slice::from_ref(u))?;
+            } else {
+                return Err("redeem_script_hex is only valid for a P2SH source".to_string());
+            }
+        }
+        validate_optional_prev_tx(u, &addr)?;
         let key = format!("{}:{}", u.txid.to_ascii_lowercase(), u.vout);
         if !seen.insert(key) {
             return Err(format!("duplicate UTXO {}:{}", u.txid, u.vout));
@@ -1631,15 +1679,27 @@ fn parse_utxo(v: &Json) -> Result<RolloverUtxo, String> {
     let sats = as_u64(obj_get(o, "sats").ok_or("utxo missing sats")?, "sats")?;
     let script_hex = match obj_get(o, "script_hex") {
         Some(Json::Null) | None => None,
-        Some(v) => Some(as_str(v, "script_hex")?.to_string()),
+        Some(v) => {
+            let raw = as_str(v, "script_hex")?;
+            let _ = parse_hex_bytes("script_hex", raw)?;
+            Some(raw.to_string())
+        }
     };
     let redeem_script_hex = match obj_get(o, "redeem_script_hex") {
         Some(Json::Null) | None => None,
-        Some(v) => Some(as_str(v, "redeem_script_hex")?.to_string()),
+        Some(v) => {
+            let raw = as_str(v, "redeem_script_hex")?;
+            let _ = parse_hex_bytes("redeem_script_hex", raw)?;
+            Some(raw.to_string())
+        }
     };
     let prev_tx_hex = match obj_get(o, "prev_tx_hex") {
         Some(Json::Null) | None => None,
-        Some(v) => Some(as_str(v, "prev_tx_hex")?.to_string()),
+        Some(v) => {
+            let raw = as_str(v, "prev_tx_hex")?;
+            let _ = parse_prev_tx(raw)?;
+            Some(raw.to_string())
+        }
     };
     Ok(RolloverUtxo {
         txid,
@@ -2688,5 +2748,40 @@ mod tests {
         );
         let err = build_rollover_plan_json(&conflict).unwrap_err();
         assert!(err.contains("alias") || err.contains("conflict"), "{err}");
+    }
+
+    #[test]
+    fn utxo_hex_fields_must_parse_as_their_own_types() {
+        let src = p2pkh(0x42);
+        let wit = p2wpkh(0x42);
+        let secrets = [
+            "KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn",
+            "xprv9s21ZrQH143K3QTDL4LXw2F7HEK3wJUD2nW2nRk4stbPy6cq3jPPqjiChkVvvNKmPGJxWUtg6LnF5kejMRNNU3TGtRBeJgk33yuGBxrMPHi",
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+            "1111111111111111111111111111111111111111111111111111111111111111",
+        ];
+        for secret in secrets {
+            for field in ["redeem_script_hex", "prev_tx_hex", "script_hex"] {
+                let inspect = format!(
+                    r#"{{"address":"{src}","utxos":[{{"txid":"{}","vout":0,"sats":500000,"{field}":"{secret}"}}]}}"#,
+                    "11".repeat(32)
+                );
+                let err = assess_address_exposure_json(&inspect).unwrap_err();
+                assert!(
+                    err.contains("hex") || err.contains("transaction") || err.contains("redeem") || err.contains("script"),
+                    "{field} accepted {secret}: {err}"
+                );
+            }
+            let plan = format!(
+                r#"{{"address":"{wit}","utxos":[{{"txid":"{}","vout":0,"sats":500000,"prev_tx_hex":"{secret}"}}],"l1_destination":"{}"}}"#,
+                "11".repeat(32),
+                p2pkh(0x43)
+            );
+            let err = build_rollover_plan_json(&plan).unwrap_err();
+            assert!(
+                err.contains("hex") || err.contains("transaction") || err.contains("prev_tx"),
+                "p2wpkh plan accepted secret in prev_tx_hex: {err}"
+            );
+        }
     }
 }
