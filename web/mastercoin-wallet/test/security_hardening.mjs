@@ -14,9 +14,13 @@ for (const required of [
   "Content-Security-Policy:",
   "default-src 'self'",
   "script-src 'self' 'wasm-unsafe-eval'",
+  "connect-src 'self'",
   "object-src 'none'",
   "base-uri 'none'",
   "frame-ancestors 'none'",
+  "/lookup.html",
+  "https://api.omniexplorer.info",
+  "https://mempool.space",
   "X-Frame-Options: DENY",
   "X-Content-Type-Options: nosniff",
   "Referrer-Policy: no-referrer",
@@ -33,6 +37,8 @@ assert.ok(buildSh.includes("_headers"), "build.sh must copy _headers into dist/"
 // 2. PWA index.html CSP, referrer, and secret input hygiene
 const html = fs.readFileSync(path.join(webDir, "index.html"), "utf8");
 assert.ok(html.includes('http-equiv="Content-Security-Policy"'));
+assert.ok(html.includes("connect-src 'self'"), "index.html CSP must keep connect-src 'self'");
+assert.ok(!html.includes("api.omniexplorer.info"), "index.html must not allow OmniExplorer");
 assert.ok(html.includes('name="referrer" content="no-referrer"'));
 assert.ok(html.includes('id="restore-secret"') && html.includes('spellcheck="false"'));
 assert.ok(!/<script(?![^>]*src=)/i.test(html), "index.html must not contain inline scripts");
