@@ -8,7 +8,6 @@
 //! or the AIR trace-mutation harnesses.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bincode::Options;
 use mastercoin_ledger_core::{
@@ -30,12 +29,6 @@ use p3_field::PrimeField32;
 
 const NET: LedgerNetwork = LedgerNetwork::Signet;
 const ASSET: u32 = 31;
-
-static MUTATION_CASES: AtomicUsize = AtomicUsize::new(0);
-
-fn bump() {
-    MUTATION_CASES.fetch_add(1, Ordering::Relaxed);
-}
 
 fn digest_seed(tag: u32) -> StarkDigest {
     StarkDigest([
@@ -72,11 +65,11 @@ fn shield_witness(network: LedgerNetwork, tag: u32) -> TransferWitness {
     }
 }
 
-fn assert_err_no_panic<F>(label: &str, f: F)
+fn assert_err_no_panic<F>(cases: &mut usize, label: &str, f: F)
 where
     F: FnOnce() -> Result<(), LedgerError>,
 {
-    bump();
+    *cases += 1;
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(Ok(())) => panic!("{label}: mutated proof verified"),
         Ok(Err(_)) => {}
@@ -190,28 +183,28 @@ fn inner_fixture() -> InnerFixture {
 #[test]
 fn v1_verifier_rejects_decode_mutations_without_panic() {
     let fx = v1_fixture();
-    let before = MUTATION_CASES.load(Ordering::Relaxed);
+    let mut cases = 0usize;
 
     for cut in truncation_cuts(fx.proof.len()) {
         let truncated = &fx.proof[..cut];
-        assert_err_no_panic(&format!("v1 truncate @{cut}"), || {
+        assert_err_no_panic(&mut cases, &format!("v1 truncate @{cut}"), || {
             verify_stark_proof(NET, &fx.stmt, truncated)
         });
     }
 
     let mut trailing = fx.proof.clone();
     trailing.push(0x00);
-    assert_err_no_panic("v1 trailing 1 byte", || {
+    assert_err_no_panic(&mut cases, "v1 trailing 1 byte", || {
         verify_stark_proof(NET, &fx.stmt, &trailing)
     });
     let mut trailing32 = fx.proof.clone();
     trailing32.extend_from_slice(&[0xA5; 32]);
-    assert_err_no_panic("v1 trailing 32 bytes", || {
+    assert_err_no_panic(&mut cases, "v1 trailing 32 bytes", || {
         verify_stark_proof(NET, &fx.stmt, &trailing32)
     });
 
     let oversized = vec![0u8; MAX_STARK_PROOF_BYTES + 1];
-    assert_err_no_panic("v1 oversized cap+1", || {
+    assert_err_no_panic(&mut cases, "v1 oversized cap+1", || {
         verify_stark_proof(NET, &fx.stmt, &oversized)
     });
 
@@ -221,17 +214,17 @@ fn v1_verifier_rejects_decode_mutations_without_panic() {
     let mut wrong_magic = fx.proof.clone();
     wrong_magic.splice(0..0, BATCH_PROOF_MAGIC.iter().copied());
     if wrong_magic.len() <= MAX_STARK_PROOF_BYTES {
-        assert_err_no_panic("v1 prefixed with P3B2 magic", || {
+        assert_err_no_panic(&mut cases, "v1 prefixed with P3B2 magic", || {
             verify_stark_proof(NET, &fx.stmt, &wrong_magic)
         });
     }
     let zeros = vec![0u8; 64];
-    assert_err_no_panic("v1 zero blob", || {
+    assert_err_no_panic(&mut cases, "v1 zero blob", || {
         verify_stark_proof(NET, &fx.stmt, &zeros)
     });
     let mut flipped_degree = fx.proof.clone();
     flipped_degree[0] ^= 0xFF;
-    assert_err_no_panic("v1 flipped degree word", || {
+    assert_err_no_panic(&mut cases, "v1 flipped degree word", || {
         verify_stark_proof(NET, &fx.stmt, &flipped_degree)
     });
 
@@ -244,7 +237,7 @@ fn v1_verifier_rejects_decode_mutations_without_panic() {
         if word < BABY_BEAR_P {
             let mut mutated = fx.proof.clone();
             poison_noncanonical_word(&mut mutated, offset);
-            assert_err_no_panic(&format!("v1 noncanonical @{offset}"), || {
+            assert_err_no_panic(&mut cases, &format!("v1 noncanonical @{offset}"), || {
                 verify_stark_proof(NET, &fx.stmt, &mutated)
             });
             scanned += 1;
@@ -259,18 +252,18 @@ fn v1_verifier_rejects_decode_mutations_without_panic() {
     flip_val(&mut decoded.opening_proof.1.input_openings[0].opened_values[0][0][0]);
     let flipped = serialize_v1(&decoded);
     assert_ne!(flipped, fx.proof, "FRI query opening flip must change bytes");
-    assert_err_no_panic("v1 flipped FRI query opening", || {
+    assert_err_no_panic(&mut cases, "v1 flipped FRI query opening", || {
         verify_stark_proof(NET, &fx.stmt, &flipped)
     });
 
     let mut decoded = deserialize_v1(&fx.proof);
     flip_val(&mut decoded.opening_proof.1.input_openings[0].opened_values[1][0][0]);
     let flipped_q1 = serialize_v1(&decoded);
-    assert_err_no_panic("v1 flipped FRI query 1 opening", || {
+    assert_err_no_panic(&mut cases, "v1 flipped FRI query 1 opening", || {
         verify_stark_proof(NET, &fx.stmt, &flipped_q1)
     });
 
-    let ran = MUTATION_CASES.load(Ordering::Relaxed) - before;
+    let ran = cases;
     eprintln!("v1 verifier mutation cases: {ran}");
     assert!(ran >= 20, "v1 suite too small: {ran}");
 }
@@ -278,28 +271,28 @@ fn v1_verifier_rejects_decode_mutations_without_panic() {
 #[test]
 fn batch_verifier_rejects_decode_mutations_without_panic() {
     let fx = batch_fixture();
-    let before = MUTATION_CASES.load(Ordering::Relaxed);
+    let mut cases = 0usize;
 
     for cut in truncation_cuts(fx.proof.len()) {
         let truncated = &fx.proof[..cut];
-        assert_err_no_panic(&format!("batch truncate @{cut}"), || {
+        assert_err_no_panic(&mut cases, &format!("batch truncate @{cut}"), || {
             verify_batch_stark_proof(NET, &fx.roots, &fx.stmts, truncated)
         });
     }
 
     let mut trailing = fx.proof.clone();
     trailing.push(0x00);
-    assert_err_no_panic("batch trailing 1 byte", || {
+    assert_err_no_panic(&mut cases, "batch trailing 1 byte", || {
         verify_batch_stark_proof(NET, &fx.roots, &fx.stmts, &trailing)
     });
     let mut trailing32 = fx.proof.clone();
     trailing32.extend_from_slice(&[0xA5; 32]);
-    assert_err_no_panic("batch trailing 32 bytes", || {
+    assert_err_no_panic(&mut cases, "batch trailing 32 bytes", || {
         verify_batch_stark_proof(NET, &fx.roots, &fx.stmts, &trailing32)
     });
 
     let oversized = vec![0u8; MAX_STARK_BATCH_PROOF_BYTES + 1];
-    assert_err_no_panic("batch oversized cap+1", || {
+    assert_err_no_panic(&mut cases, "batch oversized cap+1", || {
         verify_batch_stark_proof(NET, &fx.roots, &fx.stmts, &oversized)
     });
 
@@ -311,7 +304,7 @@ fn batch_verifier_rejects_decode_mutations_without_panic() {
     ] {
         let mut wrong = fx.proof.clone();
         wrong[0..4].copy_from_slice(&magic);
-        assert_err_no_panic(label, || {
+        assert_err_no_panic(&mut cases, label, || {
             verify_batch_stark_proof(NET, &fx.roots, &fx.stmts, &wrong)
         });
     }
@@ -319,19 +312,19 @@ fn batch_verifier_rejects_decode_mutations_without_panic() {
     // degree_bits sits immediately after the 4-byte magic.
     let mut wrong_degree = fx.proof.clone();
     wrong_degree[4] = wrong_degree[4].wrapping_add(1);
-    assert_err_no_panic("batch wrong degree/version byte", || {
+    assert_err_no_panic(&mut cases, "batch wrong degree/version byte", || {
         verify_batch_stark_proof(NET, &fx.roots, &fx.stmts, &wrong_degree)
     });
 
     // ood_pow_witness is the first BabyBear word after magic+degree.
     let mut noncanon_ood = fx.proof.clone();
     poison_noncanonical_word(&mut noncanon_ood, 5);
-    assert_err_no_panic("batch noncanonical ood_pow_witness", || {
+    assert_err_no_panic(&mut cases, "batch noncanonical ood_pow_witness", || {
         verify_batch_stark_proof(NET, &fx.roots, &fx.stmts, &noncanon_ood)
     });
     let mut noncanon_max = fx.proof.clone();
     noncanon_max[5..9].copy_from_slice(&u32::MAX.to_le_bytes());
-    assert_err_no_panic("batch u32::MAX ood_pow_witness", || {
+    assert_err_no_panic(&mut cases, "batch u32::MAX ood_pow_witness", || {
         verify_batch_stark_proof(NET, &fx.roots, &fx.stmts, &noncanon_max)
     });
 
@@ -339,7 +332,7 @@ fn batch_verifier_rejects_decode_mutations_without_panic() {
     // magic(4)+degree(1)+ood(4)+caps(96) = 105.
     let mut noncanon_opened = fx.proof.clone();
     poison_noncanonical_word(&mut noncanon_opened, 105);
-    assert_err_no_panic("batch noncanonical opened challenge limb", || {
+    assert_err_no_panic(&mut cases, "batch noncanonical opened challenge limb", || {
         verify_batch_stark_proof(NET, &fx.roots, &fx.stmts, &noncanon_opened)
     });
 
@@ -347,18 +340,18 @@ fn batch_verifier_rejects_decode_mutations_without_panic() {
     flip_val(&mut decoded.opening_proof.1.input_openings[0].opened_values[0][0][0]);
     let flipped = encode_batch_proof(&decoded).expect("canonical re-encode after FRI flip");
     assert_ne!(flipped, fx.proof);
-    assert_err_no_panic("batch flipped FRI query opening", || {
+    assert_err_no_panic(&mut cases, "batch flipped FRI query opening", || {
         verify_batch_stark_proof(NET, &fx.roots, &fx.stmts, &flipped)
     });
 
     let mut decoded = decode_batch_proof(&fx.proof).expect("honest P3B2 decodes");
     flip_val(&mut decoded.opening_proof.1.input_openings[0].opened_values[1][0][0]);
     let flipped_q1 = encode_batch_proof(&decoded).expect("re-encode second query flip");
-    assert_err_no_panic("batch flipped FRI query 1 opening", || {
+    assert_err_no_panic(&mut cases, "batch flipped FRI query 1 opening", || {
         verify_batch_stark_proof(NET, &fx.roots, &fx.stmts, &flipped_q1)
     });
 
-    let ran = MUTATION_CASES.load(Ordering::Relaxed) - before;
+    let ran = cases;
     eprintln!("batch verifier mutation cases: {ran}");
     assert!(ran >= 20, "batch suite too small: {ran}");
 }
@@ -366,23 +359,23 @@ fn batch_verifier_rejects_decode_mutations_without_panic() {
 #[test]
 fn inner_verifier_rejects_decode_mutations_without_panic() {
     let fx = inner_fixture();
-    let before = MUTATION_CASES.load(Ordering::Relaxed);
+    let mut cases = 0usize;
 
     for cut in truncation_cuts(fx.proof.len()) {
         let truncated = &fx.proof[..cut];
-        assert_err_no_panic(&format!("inner truncate @{cut}"), || {
+        assert_err_no_panic(&mut cases, &format!("inner truncate @{cut}"), || {
             verify_inner_private_transfer(NET, &fx.stmt, truncated)
         });
     }
 
     let mut trailing = fx.proof.clone();
     trailing.push(0x00);
-    assert_err_no_panic("inner trailing 1 byte", || {
+    assert_err_no_panic(&mut cases, "inner trailing 1 byte", || {
         verify_inner_private_transfer(NET, &fx.stmt, &trailing)
     });
 
     let oversized = vec![0u8; MAX_INNER_STARK_PROOF_BYTES + 1];
-    assert_err_no_panic("inner oversized cap+1", || {
+    assert_err_no_panic(&mut cases, "inner oversized cap+1", || {
         verify_inner_private_transfer(NET, &fx.stmt, &oversized)
     });
 
@@ -393,20 +386,20 @@ fn inner_verifier_rejects_decode_mutations_without_panic() {
     ] {
         let mut wrong = fx.proof.clone();
         wrong[0..4].copy_from_slice(&magic);
-        assert_err_no_panic(label, || {
+        assert_err_no_panic(&mut cases, label, || {
             verify_inner_private_transfer(NET, &fx.stmt, &wrong)
         });
     }
 
     let mut noncanon_ood = fx.proof.clone();
     poison_noncanonical_word(&mut noncanon_ood, 5);
-    assert_err_no_panic("inner noncanonical ood_pow_witness", || {
+    assert_err_no_panic(&mut cases, "inner noncanonical ood_pow_witness", || {
         verify_inner_private_transfer(NET, &fx.stmt, &noncanon_ood)
     });
     // First Poseidon2 cap lane after magic+degree+ood = 9.
     let mut noncanon_cap = fx.proof.clone();
     poison_noncanonical_word(&mut noncanon_cap, 9);
-    assert_err_no_panic("inner noncanonical cap lane", || {
+    assert_err_no_panic(&mut cases, "inner noncanonical cap lane", || {
         verify_inner_private_transfer(NET, &fx.stmt, &noncanon_cap)
     });
 
@@ -414,11 +407,11 @@ fn inner_verifier_rejects_decode_mutations_without_panic() {
     flip_val(&mut decoded.opening_proof.1.input_openings[0].opened_values[0][0][0]);
     let flipped = encode_inner_proof(&decoded).expect("canonical re-encode after FRI flip");
     assert_ne!(flipped, fx.proof);
-    assert_err_no_panic("inner flipped FRI query opening", || {
+    assert_err_no_panic(&mut cases, "inner flipped FRI query opening", || {
         verify_inner_private_transfer(NET, &fx.stmt, &flipped)
     });
 
-    let ran = MUTATION_CASES.load(Ordering::Relaxed) - before;
+    let ran = cases;
     eprintln!("inner verifier mutation cases: {ran}");
     assert!(ran >= 16, "inner suite too small: {ran}");
 }
@@ -428,28 +421,28 @@ fn cross_version_proofs_rejected_by_foreign_verifiers_without_panic() {
     let v1 = v1_fixture();
     let batch = batch_fixture();
     let inner = inner_fixture();
-    let before = MUTATION_CASES.load(Ordering::Relaxed);
+    let mut cases = 0usize;
 
-    assert_err_no_panic("v1 verifier given P3B2", || {
+    assert_err_no_panic(&mut cases, "v1 verifier given P3B2", || {
         verify_stark_proof(NET, &v1.stmt, &batch.proof)
     });
-    assert_err_no_panic("v1 verifier given P3I3", || {
+    assert_err_no_panic(&mut cases, "v1 verifier given P3I3", || {
         verify_stark_proof(NET, &v1.stmt, &inner.proof)
     });
-    assert_err_no_panic("batch verifier given v1", || {
+    assert_err_no_panic(&mut cases, "batch verifier given v1", || {
         verify_batch_stark_proof(NET, &batch.roots, &batch.stmts, &v1.proof)
     });
-    assert_err_no_panic("batch verifier given P3I3", || {
+    assert_err_no_panic(&mut cases, "batch verifier given P3I3", || {
         verify_batch_stark_proof(NET, &batch.roots, &batch.stmts, &inner.proof)
     });
-    assert_err_no_panic("inner verifier given v1", || {
+    assert_err_no_panic(&mut cases, "inner verifier given v1", || {
         verify_inner_private_transfer(NET, &inner.stmt, &v1.proof)
     });
-    assert_err_no_panic("inner verifier given P3B2", || {
+    assert_err_no_panic(&mut cases, "inner verifier given P3B2", || {
         verify_inner_private_transfer(NET, &inner.stmt, &batch.proof)
     });
 
-    let ran = MUTATION_CASES.load(Ordering::Relaxed) - before;
+    let ran = cases;
     eprintln!("cross-version mutation cases: {ran}");
     assert_eq!(ran, 6);
 }
