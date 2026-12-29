@@ -84,17 +84,19 @@ fn make_request(
     dest: RailAddress,
     modes: Vec<SettlementMode>,
 ) -> QuoteRequest {
+    let trustless_only = AssetId::new(source_rail.clone(), source_sym, true).is_ok()
+        && AssetId::new(target_rail.clone(), target_sym, true).is_ok();
     let mut req = QuoteRequest {
         request_id: [0u8; 32],
-        source_asset: AssetId::new(source_rail, source_sym, true).expect("src"),
-        target_asset: AssetId::new(target_rail, target_sym, true).expect("dst"),
+        source_asset: AssetId::new(source_rail, source_sym, trustless_only).expect("src"),
+        target_asset: AssetId::new(target_rail, target_sym, trustless_only).expect("dst"),
         output_amount: output,
         destination: dest,
         max_fee_bps: 75,
         max_quote_ttl_secs: 180,
         allowed_modes: modes,
         created_at: 1_000,
-        trustless_only: true,
+        trustless_only,
     };
     req.request_id = req.compute_request_id();
     req
@@ -133,6 +135,7 @@ fn settle(
     dest: RailAddress,
     preimage: &[u8],
 ) -> SettlementIntent {
+    let trustless_only = source.validate(true).is_ok() && target.validate(true).is_ok();
     SettlementIntent::open(SettlementOpen {
         direction,
         quote,
@@ -141,7 +144,8 @@ fn settle(
         destination: dest,
         preimage: preimage.to_vec(),
         delivery_timeout_secs: 60,
-        trustless_only: true,
+        trustless_only,
+        now_unix: 1_010,
     })
     .expect("open")
 }
@@ -242,7 +246,7 @@ fn scenario_aleo_usdcx_to_native_xmr() {
     assert!(dest.value.starts_with('8'));
 
     let engine = PolicyEngine::new(
-        true,
+        false,
         vec![rule(
             Rail::Aleo,
             ReceivePolicy::AutoConvert {
@@ -254,7 +258,7 @@ fn scenario_aleo_usdcx_to_native_xmr() {
     .unwrap();
     let inbound = InboundEvent {
         rail: Rail::Aleo,
-        asset: AssetId::new(Rail::Aleo, "USDCx", true).unwrap(),
+        asset: AssetId::new(Rail::Aleo, "USDCx", false).unwrap(),
         amount: 25_000_000,
         now_unix: 1_000,
     };
@@ -361,13 +365,19 @@ fn scenario_outbound_xmr_to_btc_direct_and_xmr_to_usdt() {
         source_asset: AssetId::new(Rail::Monero, "XMR", true).unwrap(),
         source_amount: 3_000,
         target_rail: Rail::EthereumErc20,
-        target_asset: AssetId::new(Rail::EthereumErc20, "USDT", true).unwrap(),
+        target_asset: AssetId::new(Rail::EthereumErc20, "USDT", false).unwrap(),
         exact_output: 400_000_000,
         preferred_mode: None,
         now_unix: 1_000,
     };
     assert!(matches!(
         engine.evaluate_outbound(&out_usdt),
+        RoutingDecision::Reject { .. }
+    ));
+    let issuer_engine =
+        PolicyEngine::new(false, vec![rule(Rail::Monero, ReceivePolicy::OnDemand)]).unwrap();
+    assert!(matches!(
+        issuer_engine.evaluate_outbound(&out_usdt),
         RoutingDecision::RequestQuotes { .. }
     ));
 

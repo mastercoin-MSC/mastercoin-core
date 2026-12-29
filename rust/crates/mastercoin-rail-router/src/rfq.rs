@@ -287,7 +287,7 @@ mod tests {
     fn request() -> QuoteRequest {
         let mut req = QuoteRequest {
             request_id: [0u8; 32],
-            source_asset: AssetId::new(Rail::Aleo, "USDCx", true).unwrap(),
+            source_asset: AssetId::new(Rail::Aleo, "USDCx", false).unwrap(),
             target_asset: AssetId::new(Rail::Monero, "XMR", true).unwrap(),
             output_amount: 1_000,
             destination: dest(),
@@ -298,7 +298,7 @@ mod tests {
                 SettlementMode::TwoHopAtomic,
             ],
             created_at: 100,
-            trustless_only: true,
+            trustless_only: false,
         };
         req.request_id = req.compute_request_id();
         req

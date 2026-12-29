@@ -164,17 +164,18 @@ pub fn is_custodial_wrapped_symbol(symbol: &str) -> bool {
     false
 }
 
+/// Native base assets only. Issuer-backed stables (`USDC`, `USDT`, `USDCx`,
+/// `DAI`) and invented tickers (`SUSD`) are not trustless.
 fn rail_allows_symbol(rail: &Rail, symbol: &str) -> bool {
     let norm = normalize_symbol(symbol);
     match rail {
-        // Property tickers are open; reject only wrapped IOUs (handled above).
-        Rail::MastercoinShielded => !norm.is_empty(),
+        Rail::MastercoinShielded => norm == "MSC",
         Rail::BitcoinL1 | Rail::BitcoinLightning => norm == "BTC",
         Rail::Monero => norm == "XMR",
-        Rail::EthereumErc20 => matches!(norm.as_str(), "ETH" | "USDT" | "USDC" | "DAI"),
-        Rail::Aleo => matches!(norm.as_str(), "ALEO" | "USDCX" | "USDC"),
-        Rail::Solana => matches!(norm.as_str(), "SOL" | "USDC" | "USDT"),
-        Rail::Custom(_) => !is_custodial_wrapped_symbol(symbol),
+        Rail::EthereumErc20 => norm == "ETH",
+        Rail::Aleo => norm == "ALEO",
+        Rail::Solana => norm == "SOL",
+        Rail::Custom(_) => false,
     }
 }
 
@@ -370,8 +371,14 @@ mod tests {
         assert!(AssetId::new(Rail::Monero, "wXMR", false).is_ok());
         assert!(AssetId::new(Rail::EthereumErc20, "wUSDC", true).is_err());
         assert!(AssetId::new(Rail::EthereumErc20, "W-USDC", true).is_err());
-        assert!(AssetId::new(Rail::EthereumErc20, "USDC", true).is_ok());
-        assert!(AssetId::new(Rail::MastercoinShielded, "SUSD", true).is_ok());
+        assert!(AssetId::new(Rail::EthereumErc20, "USDC", true).is_err());
+        assert!(AssetId::new(Rail::EthereumErc20, "USDT", true).is_err());
+        assert!(AssetId::new(Rail::Aleo, "USDCx", true).is_err());
+        assert!(AssetId::new(Rail::MastercoinShielded, "SUSD", true).is_err());
+        assert!(AssetId::new(Rail::MastercoinShielded, "MSC", true).is_ok());
+        assert!(AssetId::new(Rail::EthereumErc20, "ETH", true).is_ok());
+        assert!(AssetId::new(Rail::Aleo, "USDCx", false).is_ok());
+        assert!(AssetId::new(Rail::MastercoinShielded, "SUSD", false).is_ok());
     }
 
     #[test]
