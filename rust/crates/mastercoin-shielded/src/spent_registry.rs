@@ -16,8 +16,10 @@
 //!   Chaum-Pedersen DLEQ proof that `log_G(note_pk) == log_J(U)`
 //!   (same `note_sk`), so a holder cannot pin a decoy nullifier and
 //!   later pool-spend under the real one. The L1 exit path marks
-//!   the pinned `J` spent; a pool spend of a pinned `J` marks the
-//!   bound note exit-spent. The pair-derived 32-byte `MCEX`
+//!   the pinned `J` spent and ring-bans the note; a pool spend of
+//!   a pinned `J` marks the bound note pool-spent (exit-refusing,
+//!   but still a valid decoy — the two note sets are separate).
+//!   The pair-derived 32-byte `MCEX`
 //!   nullifier remains the L1 evidence identifier, stored here as
 //!   part of the same registry — it is not a second spent registry.
 //!
@@ -34,12 +36,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::secp256k1::{
-    hash_scalar, mul_g, mul_g_ct, point_add, random_scalar_from_urandom, scalar_mul,
-    scalar_mul_ct, AffinePoint, Scalar,
+    asset_generator, hash_scalar, mul_g, mul_g_ct, point_add, point_sub,
+    random_scalar_from_urandom, scalar_mul, scalar_mul_ct, AffinePoint, Scalar,
 };
+use crate::shielded::{prove_schnorr, verify_schnorr, SchnorrProof};
 use crate::triptych::{compute_triptych_nullifier, generator_u};
 
 const DLEQ_DOMAIN: &[u8] = b"Mastercoin:CanonicalNullifier:DLEQ:v1";
+const VALUE_PROOF_DOMAIN: &[u8] = b"Mastercoin:VaultValueOpening:v1";
+/// Omni asset id of BTC itself; vault denominations are BTC sats.
+const BTC_ASSET_ID: u32 = 0;
 
 /// Why the canonical registry refused a spend, exit, or pin.
 /// Callers assert on the exact variant: a refusal for a proof or
@@ -63,6 +69,13 @@ pub enum SpentError {
     /// The DLEQ proof does not bind the pinned nullifier to the
     /// note public key under the note secret key.
     InvalidCanonicalProof,
+    /// The Schnorr proof does not show the note commitment opens
+    /// to the vault denomination (`C - denom*H_BTC = r*G`).
+    InvalidValueProof,
+    /// The canonical nullifier was retired for pool spends by a
+    /// vault rotation: the note is exit-only via the rotated
+    /// vault, so the old holder's bearer key cannot pool-spend.
+    NullifierRetiredByRotation,
 }
 
 impl std::fmt::Display for SpentError {
@@ -164,12 +177,73 @@ pub fn verify_canonical_nullifier(
         && point_add(scalar_mul(proof.s, j), scalar_mul(e, generator_u())) == r_j
 }
 
+/// Fiat-Shamir context for the vault value-opening proof, bound to
+/// the pool, network, vault outpoint, denomination, note and pin
+/// so a proof made for one vault/note cannot be replayed for
+/// another. The DLEQ pin proof alone proves nothing about the
+/// Pedersen opening of `note_commitment`; this context is what
+/// the value proof below is checked against.
+#[allow(clippy::too_many_arguments)]
+pub fn vault_value_proof_context(
+    pool_id: &[u8; 32],
+    network_tag: u8,
+    vault_tx_hash: &[u8; 32],
+    vault_vout: u32,
+    denomination_sats: u64,
+    note_commitment: &[u8; 33],
+    note_pk: &[u8; 33],
+    nullifier_j: &[u8; 33],
+) -> Vec<u8> {
+    let mut ctx = Vec::with_capacity(VALUE_PROOF_DOMAIN.len() + 32 + 1 + 32 + 4 + 8 + 33 + 33 + 33);
+    ctx.extend_from_slice(VALUE_PROOF_DOMAIN);
+    ctx.extend_from_slice(pool_id);
+    ctx.push(network_tag);
+    ctx.extend_from_slice(vault_tx_hash);
+    ctx.extend_from_slice(&vault_vout.to_be_bytes());
+    ctx.extend_from_slice(&denomination_sats.to_be_bytes());
+    ctx.extend_from_slice(note_commitment);
+    ctx.extend_from_slice(note_pk);
+    ctx.extend_from_slice(nullifier_j);
+    ctx
+}
+
+/// Holder side: prove knowledge of the blinding `r` with
+/// `note_commitment - denomination*H_BTC = r*G`, i.e. the
+/// commitment really commits to the vault denomination of BTC.
+pub fn prove_vault_value_opening(blinding: Scalar, context: &[u8]) -> SchnorrProof {
+    prove_schnorr(blinding, context)
+}
+
+/// Verifier side for [`prove_vault_value_opening`].
+pub fn verify_vault_value_opening(
+    note_commitment: &[u8; 33],
+    denomination_sats: u64,
+    proof: &SchnorrProof,
+    context: &[u8],
+) -> bool {
+    let Ok(cm) = AffinePoint::from_bytes(note_commitment) else {
+        return false;
+    };
+    if !cm.is_on_curve() || cm.infinity {
+        return false;
+    }
+    let denom_pt = scalar_mul(Scalar::from_u64(denomination_sats), asset_generator(BTC_ASSET_ID));
+    let excess = point_sub(cm, denom_pt);
+    if excess.infinity || !excess.is_on_curve() {
+        return false;
+    }
+    verify_schnorr(excess, proof, context)
+}
+
 /// The sole owner of the spent-fact. Every pool spend, swap
 /// lock/settle, epoch queue reservation, and L1 exit import reads
 /// or writes through this type; no other spent set exists in the
-/// pool or the exit ledger. All state is private: the only writers
-/// are the `record_*` / reservation methods below, each of which
-/// runs its refusal checks before any mutation.
+/// pool or the exit ledger. All state is private and every writer
+/// is `pub(crate)`: external holders of `&mut SpentRegistry` (or
+/// of the `ExitLedger` embedding it) cannot pin, spend, or burn
+/// anything directly — pins enter only under a verified DLEQ
+/// proof and exit spends only through the evidence-verified
+/// ledger import.
 #[derive(Clone, Debug, Default)]
 pub struct SpentRegistry {
     /// Spent canonical nullifiers `J` (pool spends, settled swaps,
@@ -177,19 +251,37 @@ pub struct SpentRegistry {
     canonical: BTreeSet<[u8; 33]>,
     /// Spent pair-derived L1 `MCEX` exit nullifiers (evidence ids).
     exit_nullifiers: BTreeSet<[u8; 32]>,
-    /// Notes known spent on either path, by commitment. The exit
-    /// path always knows its note; the pool path learns it only
-    /// through a vault pin (reverse lookup of the spent `J`).
-    spent_notes: BTreeSet<[u8; 33]>,
+    /// Notes force-exited on L1, by commitment. ONLY these notes
+    /// are banned from Triptych decoy rings: the pool never
+    /// learned an unpinned exited note's `J`, so ring exclusion
+    /// is the only thing stopping its in-pool double-spend.
+    l1_exited_notes: BTreeSet<[u8; 33]>,
+    /// Pinned notes spent IN-POOL (settled transfer or swap), by
+    /// commitment. Kept strictly separate from `l1_exited_notes`:
+    /// a pool-spent note's `J` is already in `canonical`, which
+    /// alone refuses both its re-spend and its L1 exit, so it
+    /// must remain a valid Triptych decoy — banning it from
+    /// rings would deanonymize its spend and brick unrelated
+    /// queued transfers and locked swaps whose rings contain it.
+    pool_spent_notes: BTreeSet<[u8; 33]>,
     /// Audit record: exit nullifier -> first spending vault.
     first_spent_by: BTreeMap<[u8; 32], ([u8; 32], u32)>,
     /// Vault-bound note commitment -> its pinned canonical `J`.
     pins: BTreeMap<[u8; 33], [u8; 33]>,
+    /// Reverse pin index (pinned `J` -> note commitment), kept in
+    /// lockstep with `pins` so the bijection is structural.
+    note_by_nullifier: BTreeMap<[u8; 33], [u8; 33]>,
     /// Canonical nullifiers reserved by queued epoch transfers.
     pending: BTreeSet<[u8; 33]>,
     /// Subset of `canonical` inserted by unsettled swap locks;
     /// releasable only while present here (see `release_swap_lock`).
     swap_reservations: BTreeSet<[u8; 33]>,
+    /// Pinned nullifiers retired for pool spends by vault
+    /// rotation. The note keeps its commitment and pin, but only
+    /// the L1 exit path (via the rotated vault) remains: the
+    /// previous holder's bearer `note_sk`/`J` can no longer
+    /// pool-spend behind the new holder.
+    rotation_retired: BTreeSet<[u8; 33]>,
 }
 
 impl SpentRegistry {
@@ -204,8 +296,24 @@ impl SpentRegistry {
     pub fn exit_nullifiers(&self) -> &BTreeSet<[u8; 32]> {
         &self.exit_nullifiers
     }
+    /// L1-exited notes only — the ring-banned set. In-pool-spent
+    /// pinned notes are NOT here (see `pool_spent_notes`); they
+    /// stay valid Triptych decoys.
     pub fn spent_notes(&self) -> &BTreeSet<[u8; 33]> {
-        &self.spent_notes
+        &self.l1_exited_notes
+    }
+    /// Pinned notes spent in-pool, by commitment. Exit-refusal
+    /// and audit only; never a decoy-ring exclusion input.
+    pub fn pool_spent_notes(&self) -> &BTreeSet<[u8; 33]> {
+        &self.pool_spent_notes
+    }
+    /// All canonical pins (note commitment -> pinned `J`).
+    pub fn pins(&self) -> &BTreeMap<[u8; 33], [u8; 33]> {
+        &self.pins
+    }
+    /// Pinned nullifiers retired for pool spends by rotation.
+    pub fn rotation_retired_nullifiers(&self) -> &BTreeSet<[u8; 33]> {
+        &self.rotation_retired
     }
     pub fn first_spent_by(&self) -> &BTreeMap<[u8; 32], ([u8; 32], u32)> {
         &self.first_spent_by
@@ -222,23 +330,33 @@ impl SpentRegistry {
     pub fn is_exit_nullifier_spent(&self, exit_nullifier: &[u8; 32]) -> bool {
         self.exit_nullifiers.contains(exit_nullifier)
     }
+    /// Spent on EITHER path (L1 exit, or in-pool spend of a
+    /// pinned note). This is the exit/rotation/pin refusal
+    /// predicate; decoy-ring exclusion uses `spent_notes()`
+    /// (L1-exited only) instead.
     pub fn is_note_spent(&self, note_commitment: &[u8; 33]) -> bool {
-        self.spent_notes.contains(note_commitment)
+        self.l1_exited_notes.contains(note_commitment)
+            || self.pool_spent_notes.contains(note_commitment)
     }
     pub fn is_pending(&self, nullifier_j: &[u8; 33]) -> bool {
         self.pending.contains(nullifier_j)
     }
-    /// Spent or queued: the pre-existing pool admission predicate,
-    /// now answered by the one registry.
+    pub fn is_rotation_retired(&self, nullifier_j: &[u8; 33]) -> bool {
+        self.rotation_retired.contains(nullifier_j)
+    }
+    /// Spent, queued, or rotation-retired: the pool admission
+    /// predicate, answered by the one registry. A retired
+    /// nullifier is not "spent" for exit purposes — the L1 exit
+    /// via the rotated vault stays open (`check_exit`) — but no
+    /// pool path may spend it again.
     pub fn is_spent_or_queued(&self, nullifier_j: &[u8; 33]) -> bool {
-        self.is_canonical_spent(nullifier_j) || self.is_pending(nullifier_j)
+        self.is_canonical_spent(nullifier_j)
+            || self.is_pending(nullifier_j)
+            || self.is_rotation_retired(nullifier_j)
     }
 
     fn note_for_pinned(&self, nullifier_j: &[u8; 33]) -> Option<[u8; 33]> {
-        self.pins
-            .iter()
-            .find(|(_, j)| *j == nullifier_j)
-            .map(|(cm, _)| *cm)
+        self.note_by_nullifier.get(nullifier_j).copied()
     }
 
     // --- consult-before-apply checks (typed registry reasons) ---
@@ -247,6 +365,9 @@ impl SpentRegistry {
     pub fn check_pool_nullifier(&self, nullifier_j: &[u8; 33]) -> SpentResult<()> {
         if self.is_canonical_spent(nullifier_j) {
             return Err(SpentError::CanonicalNullifierSpent);
+        }
+        if self.is_rotation_retired(nullifier_j) {
+            return Err(SpentError::NullifierRetiredByRotation);
         }
         if self.is_pending(nullifier_j) {
             return Err(SpentError::NullifierReserved);
@@ -310,83 +431,117 @@ impl SpentRegistry {
         Ok(())
     }
 
-    // --- sole writers ---
+    // --- sole writers (crate-internal only) ---
 
-    /// Record a validated pin. `validate_pin` must have passed
-    /// against this registry state; re-checked cheaply here for
-    /// the conflict half so no caller can insert blindly.
-    pub fn pin_canonical_nullifier(
+    /// Record a pin, verifying the DLEQ proof unconditionally:
+    /// no caller, internal or external, can insert an unverified
+    /// pin. (`validate_pin` remains available for staged,
+    /// no-mutation admission before WAL writes.)
+    pub(crate) fn pin_canonical_nullifier(
         &mut self,
         note_commitment: &[u8; 33],
+        note_pk: &[u8; 33],
         nullifier_j: &[u8; 33],
+        proof: &CanonicalNullifierProof,
     ) -> SpentResult<()> {
-        if let Some(existing) = self.pins.get(note_commitment) {
-            if existing != nullifier_j {
-                return Err(SpentError::ConflictingPin);
-            }
-            return Ok(());
-        }
-        if self.note_for_pinned(nullifier_j).is_some() {
-            return Err(SpentError::ConflictingPin);
+        self.validate_pin(note_commitment, note_pk, nullifier_j, proof)?;
+        if self.pins.contains_key(note_commitment) {
+            return Ok(()); // identical re-pin, validated above
         }
         self.pins.insert(*note_commitment, *nullifier_j);
+        self.note_by_nullifier.insert(*nullifier_j, *note_commitment);
         Ok(())
     }
 
     /// Record a settled pool spend. If the nullifier is pinned to
-    /// a vault-bound note, that note becomes exit-spent in the
-    /// same write — this is what refuses a later L1 exit.
-    pub fn record_pool_spend(&mut self, nullifier_j: [u8; 33]) -> SpentResult<()> {
+    /// a vault-bound note, that note becomes pool-spent in the
+    /// same write — which (with `J` in `canonical`) refuses a
+    /// later L1 exit, WITHOUT banning the note from decoy rings.
+    pub(crate) fn record_pool_spend(&mut self, nullifier_j: [u8; 33]) -> SpentResult<()> {
         if self.is_canonical_spent(&nullifier_j) {
             return Err(SpentError::CanonicalNullifierSpent);
+        }
+        if self.is_rotation_retired(&nullifier_j) {
+            return Err(SpentError::NullifierRetiredByRotation);
         }
         self.canonical.insert(nullifier_j);
         self.pending.remove(&nullifier_j);
         if let Some(cm) = self.note_for_pinned(&nullifier_j) {
-            self.spent_notes.insert(cm);
+            self.pool_spent_notes.insert(cm);
         }
         Ok(())
     }
 
-    /// Record a verified L1 exit. Marks the note, the exit
-    /// nullifier, and (when pinned) the canonical nullifier spent
-    /// in one write — this is what refuses a later pool spend.
-    pub fn record_exit_spend(
+    /// Record a verified L1 exit. Marks the note L1-exited
+    /// (ring-banned), the exit nullifier, and (when pinned) the
+    /// canonical nullifier spent in one write — this is what
+    /// refuses a later pool spend.
+    pub(crate) fn record_exit_spend(
         &mut self,
         note_commitment: &[u8; 33],
         exit_nullifier: [u8; 32],
         first_vault: ([u8; 32], u32),
     ) -> SpentResult<()> {
         self.check_exit(note_commitment, &exit_nullifier)?;
-        self.spent_notes.insert(*note_commitment);
+        self.l1_exited_notes.insert(*note_commitment);
         self.exit_nullifiers.insert(exit_nullifier);
         self.first_spent_by.insert(exit_nullifier, first_vault);
         if let Some(j) = self.pinned_nullifier(note_commitment) {
             self.canonical.insert(j);
             self.pending.remove(&j);
             self.swap_reservations.remove(&j);
+            self.rotation_retired.remove(&j);
         }
         Ok(())
     }
 
     /// Reserve a nullifier for a queued epoch transfer.
-    pub fn reserve_pending(&mut self, nullifier_j: [u8; 33]) {
+    pub(crate) fn reserve_pending(&mut self, nullifier_j: [u8; 33]) {
         self.pending.insert(nullifier_j);
     }
-    pub fn clear_pending(&mut self) {
+    pub(crate) fn clear_pending(&mut self) {
         self.pending.clear();
     }
     /// Replace the pending set wholesale (post-exit queue purge).
-    pub fn rebuild_pending(&mut self, pending: BTreeSet<[u8; 33]>) {
+    pub(crate) fn rebuild_pending(&mut self, pending: BTreeSet<[u8; 33]>) {
         self.pending = pending;
+    }
+
+    /// Retire a pinned note's canonical nullifier for pool
+    /// spends after its vault rotates to a new holder. The pin
+    /// and commitment stay; only the L1 exit via the rotated
+    /// vault remains spendable. Refuses if the nullifier is
+    /// already spent or queued (rotation must refuse first);
+    /// a note with no pin (legacy unpinned bind) is a no-op.
+    pub(crate) fn retire_pinned_for_rotation(
+        &mut self,
+        note_commitment: &[u8; 33],
+    ) -> SpentResult<()> {
+        let Some(j) = self.pinned_nullifier(note_commitment) else {
+            return Ok(());
+        };
+        if self.is_canonical_spent(&j) {
+            return Err(SpentError::CanonicalNullifierSpent);
+        }
+        if self.is_pending(&j) {
+            return Err(SpentError::NullifierReserved);
+        }
+        if self.is_note_spent(note_commitment) {
+            return Err(SpentError::NoteSpent);
+        }
+        self.rotation_retired.insert(j);
+        Ok(())
     }
 
     /// Record an adaptor-swap lock: the nullifier blocks other
     /// spends immediately, but the pinned note is NOT exit-spent
     /// until the swap settles.
-    pub fn record_swap_lock(&mut self, nullifier_j: [u8; 33]) -> SpentResult<()> {
+    pub(crate) fn record_swap_lock(&mut self, nullifier_j: [u8; 33]) -> SpentResult<()> {
         if self.is_canonical_spent(&nullifier_j) {
             return Err(SpentError::CanonicalNullifierSpent);
+        }
+        if self.is_rotation_retired(&nullifier_j) {
+            return Err(SpentError::NullifierRetiredByRotation);
         }
         self.canonical.insert(nullifier_j);
         self.swap_reservations.insert(nullifier_j);
@@ -394,11 +549,12 @@ impl SpentRegistry {
     }
 
     /// Settle a swap (claim or refund): the spend becomes
-    /// permanent, including the pinned note's exit-spent mark.
-    pub fn settle_swap_lock(&mut self, nullifier_j: &[u8; 33]) {
+    /// permanent, including the pinned note's pool-spent mark
+    /// (exit-refusing, but never ring-banning).
+    pub(crate) fn settle_swap_lock(&mut self, nullifier_j: &[u8; 33]) {
         self.swap_reservations.remove(nullifier_j);
         if let Some(cm) = self.note_for_pinned(nullifier_j) {
-            self.spent_notes.insert(cm);
+            self.pool_spent_notes.insert(cm);
         }
     }
 
@@ -406,7 +562,7 @@ impl SpentRegistry {
     /// without settlement (the pre-existing doomed-swap purge).
     /// A settled spend is no longer in `swap_reservations`, so a
     /// confirmed spend can never be released through this path.
-    pub fn release_swap_lock(&mut self, nullifier_j: &[u8; 33]) -> bool {
+    pub(crate) fn release_swap_lock(&mut self, nullifier_j: &[u8; 33]) -> bool {
         if self.swap_reservations.remove(nullifier_j) {
             self.canonical.remove(nullifier_j);
             true

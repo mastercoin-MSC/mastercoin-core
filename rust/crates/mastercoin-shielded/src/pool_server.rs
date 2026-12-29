@@ -29,7 +29,10 @@ use crate::sha256::Sha256;
 use crate::shielded::SchnorrProof;
 use crate::shielded_m2::{verify_transfer_m2, ShieldedTransferM2};
 use crate::shielded_v2::triptych_depth;
-use crate::spent_registry::{CanonicalNullifierProof, SpentRegistry};
+use crate::spent_registry::{
+    vault_value_proof_context, verify_vault_value_opening, CanonicalNullifierProof, SpentError,
+    SpentRegistry,
+};
 use crate::swap_lock::{
     extract_adaptor_balance_secret, verify_shielded_adaptor_lock, ShieldedAdaptorLockM2,
     ShieldedPoolSwapRecord, ShieldedSwapStatus,
@@ -269,6 +272,48 @@ impl ShieldedPoolState {
         self.spent_registry().canonical_nullifiers()
     }
 
+    /// Note-admission uniqueness: a 33-byte commitment keys the
+    /// spent registry's pins and spent-note sets, so it must name
+    /// exactly ONE pool note — admitting a second note with an
+    /// existing commitment would let its presenter alias (and
+    /// burn) the first note. Peg-in paths additionally require a
+    /// fresh `note_pk` (no proof yet ties the pair together);
+    /// transfer/swap outputs may reuse a recipient `note_pk`
+    /// because their commitments are fresh and create no pin.
+    fn check_note_admission(
+        &self,
+        commitment: &[u8; 33],
+        note_pk: &[u8; 33],
+        unique_note_pk: bool,
+    ) -> Result<(), String> {
+        if self.notes.iter().any(|n| &n.commitment == commitment) {
+            return Err("duplicate note commitment refused: commitment already in pool".to_string());
+        }
+        if unique_note_pk && self.notes.iter().any(|n| &n.note_pk == note_pk) {
+            return Err("duplicate note_pk refused: note_pk already in pool".to_string());
+        }
+        Ok(())
+    }
+
+    /// Output-batch admission for transfers and swap branches:
+    /// every output commitment must be fresh against the pool
+    /// and within the batch itself.
+    fn check_output_commitments(
+        &self,
+        commitments: impl Iterator<Item = [u8; 33]>,
+    ) -> Result<(), String> {
+        let mut batch: BTreeSet<[u8; 33]> = BTreeSet::new();
+        for cm in commitments {
+            if !batch.insert(cm) || self.notes.iter().any(|n| n.commitment == cm) {
+                return Err(
+                    "duplicate note commitment refused: output commitment already in pool"
+                        .to_string(),
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Compute the deterministic pool state root committing to `pool_id`,
     /// incremental note Merkle root, sorted nullifier set, active/settled
     /// zero-knowledge swap locks, and (when vault-backed notes or exits exist)
@@ -320,14 +365,32 @@ impl ShieldedPoolState {
             for note_cm in self.exit_ledger.spent_notes() {
                 h.update(note_cm);
             }
+            // Commit to the canonical pin table and rotation
+            // retirements too: they change future spend/exit
+            // transitions, so a pinned and an unpinned replay of
+            // the same WAL must not share a state root.
+            let registry = self.spent_registry();
+            h.update(&(registry.pins().len() as u64).to_be_bytes());
+            for (cm, j) in registry.pins() {
+                h.update(cm);
+                h.update(j);
+            }
+            h.update(&(registry.rotation_retired_nullifiers().len() as u64).to_be_bytes());
+            for j in registry.rotation_retired_nullifiers() {
+                h.update(j);
+            }
         }
         h.finalize()
     }
 
-    /// Canonical #306 spent-note exclusion check: refuse any Triptych input
+    /// Canonical #306 L1-exit exclusion check: refuse any Triptych input
     /// whose decoy ring includes a note already confirmed force-exited on L1.
     /// Because Triptych soundness requires the real spent note to appear in
     /// `ring_indices`, an L1-exited note can NEVER be double-spent in-pool.
+    /// Notes merely spent IN-POOL are deliberately NOT excluded here:
+    /// their canonical nullifier already refuses any re-spend, and they
+    /// must remain usable decoys for unrelated spends, queued batches,
+    /// and locked-swap settlement.
     fn ensure_ring_not_exited(
         &self,
         input_idx: usize,
@@ -343,7 +406,7 @@ impl ShieldedPoolState {
             })?;
             if self.exit_ledger.spent_notes().contains(&note.commitment) {
                 return Err(format!(
-                    "input {input_idx} ring member {idx} is spent in the canonical spent registry (force-exited on L1 or pool-spent; double-spend rejected)"
+                    "input {input_idx} ring member {idx} was force-exited on L1 (canonical spent registry; double-spend rejected)"
                 ));
             }
         }
@@ -393,6 +456,7 @@ impl ShieldedPoolState {
         if !c.is_on_curve() || !p.is_on_curve() {
             return Err("pegin points must be on secp256k1".to_string());
         }
+        self.check_note_admission(&commitment, &note_pk, true)?;
         if write_wal {
             if let Some(ref path) = self.wal_path {
                 let mut rec = Vec::with_capacity(1 + 33 + 33 + 4 + envelope_bytes.len());
@@ -435,7 +499,7 @@ impl ShieldedPoolState {
             }
             self.ensure_ring_not_exited(i, &inp.ring_indices)?;
             if self.spent_registry().is_spent_or_queued(&inp.nullifier) {
-                return Err(format!("input {} nullifier already spent or queued", i));
+                return Err(format!("input {} nullifier already spent or queued (double-spend rejected)", i));
             }
         }
         let ring_pts = self.ring_points()?;
@@ -470,6 +534,7 @@ impl ShieldedPoolState {
         }
         let ring_pts = self.ring_points()?;
         verify_transfer_m2(&ring_pts, &self.pool_id, &self.allowed_assets, &tx)?;
+        self.check_output_commitments(tx.outputs.iter().map(|o| o.commitment))?;
 
         if write_wal {
             if let Some(ref path) = self.wal_path {
@@ -679,6 +744,10 @@ impl ShieldedPoolState {
         for (i, inp) in lock.refund_tx.inputs.iter().enumerate() {
             self.ensure_ring_not_exited(i, &inp.ring_indices)?;
         }
+        // Both settlement branches must mint fresh commitments;
+        // refuse the lock now rather than bricking claim/refund.
+        self.check_output_commitments(lock.claim_tx_unsigned.outputs.iter().map(|o| o.commitment))?;
+        self.check_output_commitments(lock.refund_tx.outputs.iter().map(|o| o.commitment))?;
 
         if write_wal {
             if let Some(ref path) = self.wal_path {
@@ -764,6 +833,7 @@ impl ShieldedPoolState {
             .map(|inp| inp.nullifier)
             .collect();
         let outputs = rec.lock.claim_tx_unsigned.outputs.clone();
+        self.check_output_commitments(outputs.iter().map(|o| o.commitment))?;
 
         if write_wal {
             if let Some(ref path) = self.wal_path {
@@ -837,6 +907,7 @@ impl ShieldedPoolState {
             .map(|inp| inp.nullifier)
             .collect();
         let outputs = rec.lock.refund_tx.outputs.clone();
+        self.check_output_commitments(outputs.iter().map(|o| o.commitment))?;
 
         if write_wal {
             if let Some(ref path) = self.wal_path {
@@ -880,6 +951,10 @@ impl ShieldedPoolState {
     /// - #306 Gate 1: the note's canonical Triptych nullifier is pinned in the
     ///   ONE [`SpentRegistry`] under a DLEQ proof binding it to `note_pk`, so a
     ///   later pool spend of this note refuses its L1 exit (and vice versa).
+    /// - The commitment must be fresh (no aliasing an existing pool note) and
+    ///   `value_proof` must show it opens to exactly the vault denomination
+    ///   (`C - denom*H_BTC = r*G`, bound to pool/network/vault/note/pin), so a
+    ///   small vault can never back an arbitrary-value or victim commitment.
     #[allow(clippy::too_many_arguments)]
     pub fn peg_in_vault_backed(
         &mut self,
@@ -891,6 +966,7 @@ impl ShieldedPoolState {
         network_tag: u8,
         canonical_nullifier: [u8; 33],
         canonical_proof: &CanonicalNullifierProof,
+        value_proof: &SchnorrProof,
     ) -> Result<(usize, u64), String> {
         self.apply_vault_pegin_inner(
             commitment,
@@ -899,7 +975,7 @@ impl ShieldedPoolState {
             vault_outpoint,
             vault,
             network_tag,
-            Some((canonical_nullifier, canonical_proof.clone())),
+            Some((canonical_nullifier, canonical_proof.clone(), Some(value_proof.clone()))),
             true,
         )
     }
@@ -913,7 +989,7 @@ impl ShieldedPoolState {
         vault_outpoint: Outpoint,
         vault: VaultDescriptor,
         network_tag: u8,
-        canonical_pin: Option<([u8; 33], CanonicalNullifierProof)>,
+        canonical_pin: Option<([u8; 33], CanonicalNullifierProof, Option<SchnorrProof>)>,
         write_wal: bool,
     ) -> Result<(usize, u64), String> {
         let c = AffinePoint::from_bytes(&commitment).map_err(|e| format!("pegin commitment: {e}"))?;
@@ -930,6 +1006,11 @@ impl ShieldedPoolState {
         let ws = vault.witness_script();
         wallet_verify_vault(&vault, &spk, &ws).map_err(|e| format!("vault verify: {e}"))?;
 
+        // Fresh-note admission first: binding a vault to an
+        // already-pooled commitment/note_pk would alias that note
+        // (the binding registry alone cannot see unpinned notes).
+        self.check_note_admission(&commitment, &note_pk, true)?;
+
         // Pre-validate binding on a staged copy before touching WAL or live state.
         let mut staged_reg = if self.exit_registry.leaf_count() == 0 {
             BindingRegistry::new(network_tag)
@@ -945,14 +1026,46 @@ impl ShieldedPoolState {
         let bind_idx = staged_reg
             .bind_vault(&commitment, &vault_outpoint, &vault)
             .map_err(|e| format!("vault bind refused: {e}"))?;
-        // Canonical-pin admission (DLEQ + conflicts) also staged
-        // before WAL. `None` occurs only when replaying a pre-Gate-1
-        // WAL vault-bind record; such legacy notes stay unpinned
-        // and keep only the spent-note (exit-first) protection.
-        if let Some((j, proof)) = &canonical_pin {
+        // Canonical-pin admission (DLEQ + conflicts) and the
+        // denomination value-opening proof, also staged before
+        // WAL. Outer `None` occurs only when replaying a
+        // pre-Gate-1 WAL vault-bind record; such legacy notes stay
+        // unpinned and keep only the spent-note (exit-first)
+        // protection. Inner value-proof `None` occurs only when
+        // replaying a WAL written before value proofs existed;
+        // live admission (`write_wal`) always carries one.
+        if let Some((j, proof, value_proof)) = &canonical_pin {
             self.spent_registry()
                 .validate_pin(&commitment, &note_pk, j, proof)
                 .map_err(|e| format!("canonical nullifier pin refused: {e}"))?;
+            match value_proof {
+                Some(vp) => {
+                    let ctx = vault_value_proof_context(
+                        &self.pool_id,
+                        network_tag,
+                        &vault_outpoint.tx_hash,
+                        vault_outpoint.vout,
+                        vault.denomination_sats(),
+                        &commitment,
+                        &note_pk,
+                        j,
+                    );
+                    if !verify_vault_value_opening(&commitment, vault.denomination_sats(), vp, &ctx)
+                    {
+                        return Err(format!(
+                            "vault value opening proof refused: {}",
+                            SpentError::InvalidValueProof
+                        ));
+                    }
+                }
+                None if write_wal => {
+                    return Err(format!(
+                        "vault value opening proof refused: {}",
+                        SpentError::InvalidValueProof
+                    ));
+                }
+                None => {}
+            }
         }
 
         if write_wal {
@@ -977,11 +1090,20 @@ impl ShieldedPoolState {
                 rec.extend_from_slice(vault.exit_preimage_hash());
                 rec.extend_from_slice(&ev_len.to_be_bytes());
                 rec.extend_from_slice(&envelope_bytes);
-                if let Some((j, proof)) = &canonical_pin {
+                if let Some((j, proof, value_proof)) = &canonical_pin {
                     rec.extend_from_slice(j);
                     rec.extend_from_slice(&proof.r_g);
                     rec.extend_from_slice(&proof.r_j);
                     rec.extend_from_slice(&proof.s.to_be_bytes());
+                    // Live writes always carry the value proof
+                    // (checked above); `expect` documents that
+                    // invariant rather than silently shortening
+                    // the trailer.
+                    let vp = value_proof
+                        .as_ref()
+                        .expect("live vault bind carries a value proof");
+                    rec.extend_from_slice(&vp.r_point);
+                    rec.extend_from_slice(&vp.s.to_be_bytes());
                 }
                 append_wal_record(path, &rec)?;
             }
@@ -995,12 +1117,13 @@ impl ShieldedPoolState {
             envelope_bytes,
         });
         self.exit_registry = staged_reg;
-        if let Some((j, _)) = &canonical_pin {
+        if let Some((j, proof, _)) = &canonical_pin {
             // Validated above against the pre-bind registry state;
+            // the writer re-verifies the DLEQ proof itself, and
             // nothing since then writes pins, so this cannot refuse
             // — propagate rather than unwrap to stay fail-closed.
             self.registry_mut()
-                .pin_canonical_nullifier(&commitment, j)
+                .pin_canonical_nullifier(&commitment, &note_pk, j, proof)
                 .map_err(|e| format!("canonical nullifier pin refused: {e}"))?;
         }
         self.vault_descriptors
@@ -1011,7 +1134,11 @@ impl ShieldedPoolState {
     /// Atomically rotate a bound note from `old_outpoint` to `new_outpoint`
     /// under `new_holder_pubkey` + `new_preimage_hash`, verifying against the
     /// pinned `old_vault` descriptor and refusing if the note was already
-    /// force-exited on L1 (`exit_ledger`).
+    /// force-exited on L1 (`exit_ledger`), pool-spent, or merely queued
+    /// (pending epoch transfer / swap lock). A pinned note's canonical
+    /// nullifier is retired for pool spends by the rotation, so the old
+    /// holder's bearer key cannot pool-spend it afterwards; the note
+    /// remains exitable exactly once via the rotated vault.
     #[allow(clippy::too_many_arguments)]
     pub fn rotate_bound_vault(
         &mut self,
@@ -1071,6 +1198,19 @@ impl ShieldedPoolState {
                 &self.exit_ledger,
             )
             .map_err(|e| format!("vault rotate refused: {e}"))?;
+        // Retire the note's pinned canonical nullifier for pool
+        // spends in the same staged step: rotation hands the
+        // vault to a new holder, but the old holder still knows
+        // the bearer `note_sk`/`J` for the unchanged commitment.
+        // After this, only the L1 exit via the rotated vault can
+        // spend the note. (A fresh-note rotation protocol that
+        // re-mints under a transferee-only key is a spec decision
+        // beyond this state machine; exit-only is fail-closed.)
+        let mut staged_ledger = self.exit_ledger.clone();
+        staged_ledger
+            .spent_registry_mut()
+            .retire_pinned_for_rotation(&note_commitment)
+            .map_err(|e| format!("vault rotate refused: {e}"))?;
 
         if write_wal {
             if let Some(ref path) = self.wal_path {
@@ -1089,6 +1229,7 @@ impl ShieldedPoolState {
         }
 
         self.exit_registry = staged_reg;
+        self.exit_ledger = staged_ledger;
         self.vault_descriptors.remove(&old_key);
         self.vault_descriptors
             .insert((new_outpoint.tx_hash, new_outpoint.vout), new_vault);
@@ -1288,15 +1429,19 @@ impl ShieldedPoolState {
                     let funding_height = u32::from_be_bytes(rec[244..248].try_into().unwrap());
                     let preimage_hash: [u8; 32] = rec[248..280].try_into().unwrap();
                     let ev_len = u32::from_be_bytes(rec[280..284].try_into().unwrap()) as usize;
-                    // Optional Gate-1 trailer: canonical pin
-                    // (J 33 + DLEQ r_g 33 + r_j 33 + s 32 = 131 bytes)
-                    // appended after the envelope. Absent only in
-                    // pre-Gate-1 WALs (legacy unpinned bind).
+                    // Optional Gate-1 trailer appended after the
+                    // envelope: canonical pin (J 33 + DLEQ r_g 33 +
+                    // r_j 33 + s 32 = 131 bytes), optionally followed
+                    // by the value-opening Schnorr proof (r 33 +
+                    // s 32 = 65 bytes; 196 total). Absent only in
+                    // pre-Gate-1 WALs (legacy unpinned bind); the
+                    // 131-byte form predates value proofs.
                     const PIN_TRAILER: usize = 33 + 33 + 33 + 32;
+                    const VALUE_TRAILER: usize = PIN_TRAILER + 33 + 32;
                     let base_len = HDR.checked_add(ev_len);
                     let canonical_pin = match base_len {
                         Some(n) if n == rec.len() => None,
-                        Some(n) if n + PIN_TRAILER == rec.len() => {
+                        Some(n) if n + PIN_TRAILER == rec.len() || n + VALUE_TRAILER == rec.len() => {
                             let t = &rec[n..];
                             let j: [u8; 33] = t[0..33].try_into().unwrap();
                             let r_g: [u8; 33] = t[33..66].try_into().unwrap();
@@ -1305,7 +1450,17 @@ impl ShieldedPoolState {
                             let s = Scalar::from_be_bytes_exact(&s_bytes).ok_or_else(|| {
                                 "WAL canonical pin scalar >= N".to_string()
                             })?;
-                            Some((j, CanonicalNullifierProof { r_g, r_j, s }))
+                            let value_proof = if t.len() == VALUE_TRAILER {
+                                let r_point: [u8; 33] = t[131..164].try_into().unwrap();
+                                let vs_bytes: [u8; 32] = t[164..196].try_into().unwrap();
+                                let vs = Scalar::from_be_bytes_exact(&vs_bytes).ok_or_else(|| {
+                                    "WAL value proof scalar >= N".to_string()
+                                })?;
+                                Some(SchnorrProof { r_point, s: vs })
+                            } else {
+                                None
+                            };
+                            Some((j, CanonicalNullifierProof { r_g, r_j, s }, value_proof))
                         }
                         _ => {
                             return Err("WAL vault bind length mismatch".to_string());
@@ -2282,6 +2437,9 @@ fn process_transfer(
                 format!(r#"{{"error":"input {} nullifier already spent or queued"}}"#, i),
             );
         }
+    }
+    if let Err(e) = st.check_output_commitments(tx.outputs.iter().map(|o| o.commitment)) {
+        return ("400 Bad Request", format!(r#"{{"error":"{e}"}}"#));
     }
     if let Some(ref path) = st.wal_path {
         let mut rec = Vec::with_capacity(1 + tx_bytes.len());
