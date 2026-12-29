@@ -11,7 +11,7 @@ use std::net::TcpStream;
 use mastercoin_swap::btc_rpc::BitcoinRpcClient;
 use mastercoin_swap::daemon::{
     compute_swap_id, MakerConfig, MakerLiveBackend, MakerSwapServer, MakerSwapState,
-    TakerSwapClient,
+    SwapAssetMode, TakerSwapClient,
 };
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
@@ -567,6 +567,206 @@ fn attack_refund_presig_must_not_promote_unverified_funding_in_journal() {
         rec.phase,
         SwapPhase::Proposed,
         "refund_presig must not promote unverified funding to BtcFunded"
+    );
+
+    // Attack (B-3 follow-on): skip fund_btc entirely (zero BTC was
+    // ever broadcast) and register an XMR lock txid. Registration is
+    // allowed, but the journal must still not promote the swap to
+    // XmrFunded while its BTC funding is unverified/unbroadcast.
+    let xmr_txid = "a9".repeat(32);
+    let xmr_resp = post_raw(
+        &maker.bind_addr,
+        "/swap/fund",
+        &format!(
+            r#"{{"swap_id":"{}","xmr_lock_txid":"{xmr_txid}"}}"#,
+            hex::encode(&proposal.swap_id)
+        ),
+        Some(proposal.participant_token.as_str()),
+    );
+    assert!(
+        xmr_resp.starts_with("HTTP/1.1 200"),
+        "registering an xmr_lock_txid is allowed, got: {xmr_resp}"
+    );
+    assert!(
+        xmr_resp.contains(r#""phase":"proposed""#),
+        "unbroadcast BTC funding must not become xmr_funded, got: {xmr_resp}"
+    );
+    let rec = journal.load(&proposal.swap_id).expect("journal record exists");
+    assert_eq!(
+        rec.phase,
+        SwapPhase::Proposed,
+        "fund with xmr_lock_txid must not promote unverified BTC funding to XmrFunded"
+    );
+    assert_eq!(
+        rec.xmr_lock_txid.as_deref(),
+        Some(xmr_txid.as_str()),
+        "the xmr_lock_txid registration itself is still recorded"
+    );
+    maker.stop();
+    let _ = std::fs::remove_dir_all(&journal_dir);
+}
+
+/// Attack (B-1): an operator configures a bearer token that cannot
+/// ever be presented — a trailing newline from reading a secret file,
+/// a space, a quote, non-ASCII bytes, or an empty string. The daemon
+/// must fail closed at startup on loopback too (the standard bind
+/// behind Tor / a reverse proxy); it must never start with all API
+/// authentication silently disabled.
+#[test]
+fn attack_invalid_operator_token_must_not_silently_disable_auth() {
+    for bad in ["operator-secret\n", "operator-secret\r\n", "bad token", "bad\"token", "tökén", ""] {
+        let res = MakerSwapServer::start_with_mode_and_token(
+            "127.0.0.1:0",
+            test_maker_config(),
+            SwapAssetMode::L1Btc,
+            None,
+            None,
+            Some(bad.to_string()),
+        );
+        assert!(
+            res.is_err(),
+            "invalid operator token {bad:?} on loopback must refuse startup, not disable auth"
+        );
+    }
+    // The builder path is checked too: an invalid token must not be
+    // silently coerced to "no token configured".
+    let state = MakerSwapState::new(test_maker_config())
+        .with_api_bearer_token("operator-secret\n");
+    let res = MakerSwapServer::start_from_state("127.0.0.1:0", state);
+    assert!(
+        res.is_err(),
+        "builder-set invalid token must refuse loopback startup"
+    );
+    // And direct assignment to the pub field, loopback and not.
+    for bind in ["127.0.0.1:0", "0.0.0.0:0"] {
+        let mut state = MakerSwapState::new(test_maker_config());
+        state.api_bearer_token = Some("bad token".to_string());
+        let res = MakerSwapServer::start_from_state(bind, state);
+        assert!(
+            res.is_err(),
+            "directly assigned invalid token must refuse startup on {bind}"
+        );
+    }
+    // Positive control: a valid token starts and actually gates POSTs.
+    let mut maker = MakerSwapServer::start_with_mode_and_token(
+        "127.0.0.1:0",
+        test_maker_config(),
+        SwapAssetMode::L1Btc,
+        None,
+        None,
+        Some("operator-secret".to_string()),
+    )
+    .expect("valid operator token must start");
+    let body = format!(
+        r#"{{"swap_id":"{}","btc_funding_txid":"{}","btc_funding_vout":0}}"#,
+        "00".repeat(32),
+        "ab".repeat(32)
+    );
+    let no_auth = post_raw(&maker.bind_addr, "/swap/fund", &body, None);
+    assert!(
+        no_auth.starts_with("HTTP/1.1 401"),
+        "unauthenticated fund must be 401 with a valid token configured, got: {no_auth}"
+    );
+    let ok = post_raw(&maker.bind_addr, "/swap/fund", &body, Some("operator-secret"));
+    assert!(
+        !ok.starts_with("HTTP/1.1 401"),
+        "fund with the operator token must pass auth, got: {ok}"
+    );
+    maker.stop();
+}
+
+/// Attack (B-2): swap 1 claims BTC funding outpoint U, the daemon
+/// restarts (in-memory records are gone), and swap 2 tries to claim
+/// the same outpoint U. The journaled claim must survive the restart
+/// and the second claim must be 409; a different vout stays distinct.
+#[test]
+fn attack_btc_outpoint_reuse_after_restart_must_be_refused() {
+    use mastercoin_swap::journal::{SwapJournal, SwapPhase};
+
+    let journal_dir = std::env::temp_dir().join(format!(
+        "mc-auth-attack-restart-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let live = |dir: &std::path::Path| MakerLiveBackend {
+        journal: Some(SwapJournal::open(dir).expect("open journal")),
+        btc_rpc: None,
+        xmr_rpc: None,
+        refund_sk: None,
+        xmr_view_sk_le: Some(test_view_sk_le()),
+        xmr_claim_dest_address: None,
+        btc_min_confs: 1,
+        xmr_min_confs: 10,
+        btc_fee_sats: 500,
+    };
+    let txid = "cd".repeat(32);
+
+    // First daemon lifetime: swap 1 claims (txid, 0).
+    let first_id = {
+        let mut maker = MakerSwapServer::start_with_live(
+            "127.0.0.1:0",
+            test_maker_config(),
+            live(&journal_dir),
+        )
+        .expect("start first maker");
+        let client = TakerSwapClient::new(maker.bind_addr.clone());
+        let first = propose_one(&client, b"outpoint-restart-first-sighash");
+        let r1 = post_raw(
+            &maker.bind_addr,
+            "/swap/fund",
+            &format!(
+                r#"{{"swap_id":"{}","btc_funding_txid":"{txid}","btc_funding_vout":0}}"#,
+                hex::encode(&first.swap_id)
+            ),
+            Some(first.participant_token.as_str()),
+        );
+        assert!(r1.starts_with("HTTP/1.1 200"), "first outpoint claim must succeed, got: {r1}");
+        maker.stop();
+        first.swap_id
+    };
+
+    // Restart: same journal directory, empty in-memory records.
+    let mut maker = MakerSwapServer::start_with_live(
+        "127.0.0.1:0",
+        test_maker_config(),
+        live(&journal_dir),
+    )
+    .expect("start restarted maker");
+    let client = TakerSwapClient::new(maker.bind_addr.clone());
+    let second = propose_one(&client, b"outpoint-restart-second-sighash");
+    assert_ne!(second.swap_id, first_id);
+    let fund_second = |vout: u32| {
+        post_raw(
+            &maker.bind_addr,
+            "/swap/fund",
+            &format!(
+                r#"{{"swap_id":"{}","btc_funding_txid":"{txid}","btc_funding_vout":{vout}}}"#,
+                hex::encode(&second.swap_id)
+            ),
+            Some(second.participant_token.as_str()),
+        )
+    };
+    let reuse = fund_second(0);
+    assert!(
+        reuse.starts_with("HTTP/1.1 409") && reuse.contains("already claimed by another swap"),
+        "reusing swap 1's journaled outpoint after restart must be 409, got: {reuse}"
+    );
+    // The refused claim must not be journaled for swap 2 either.
+    let journal = SwapJournal::open(&journal_dir).expect("reopen journal");
+    let second_rec = journal.load(&second.swap_id).expect("second journal record");
+    assert_eq!(second_rec.phase, SwapPhase::Proposed);
+    assert_ne!(
+        second_rec.btc_funding_vout,
+        Some(0),
+        "refused outpoint reuse must not pin vout 0 on swap 2"
+    );
+    let distinct = fund_second(1);
+    assert!(
+        distinct.starts_with("HTTP/1.1 200"),
+        "a different vout is a distinct outpoint after restart too, got: {distinct}"
     );
     maker.stop();
     let _ = std::fs::remove_dir_all(&journal_dir);
