@@ -8,7 +8,7 @@ Anyone hearing the Mainnet **#65** (QSB) announcement can use this guide to test
 
 | Rail | Role | Speed / Cost | Status Today |
 | --- | --- | --- | --- |
-| **Native Mastercoin-Layer PQ** (`MCQR` hash-only L1 recovery + Plonky3 STARK shielded pool `smscp1...` / Hybrid-PQ `tmsc1...`) | **Everyday workhorse** — private, post-quantum transfers inside the Mastercoin layer | Seconds on CPU (sub-second in `--release`), **zero GPU grinding**, ordinary transaction cost | **Live on public Bitcoin Signet** ([signet.mastercoin.org](https://signet.mastercoin.org/)); **OFF on Mainnet** (`NEVER_ACTIVATED_BLOCK`) |
+| **Native Mastercoin-Layer PQ** (`MCQR` hash-only L1 recovery + Plonky3 STARK shielded pool `smsc1...` / Hybrid-PQ `tmsc1...`) | **Everyday workhorse** — private, post-quantum transfers inside the Mastercoin layer | Seconds on CPU (sub-second in `--release`), **zero GPU grinding**, ordinary transaction cost | **Live on public Bitcoin Signet** ([signet.mastercoin.org](https://signet.mastercoin.org/)); **OFF on Mainnet** (`NEVER_ACTIVATED_BLOCK`) |
 | **QSB / PQSB-SegWit (#65)** (`3...` / `2...` P2SH-P2WSH) | **Narrower Bitcoin L1 cold-vault complement** — protects raw L1 UTXOs behind a hash-based Bitcoin Script | GPU hash-grinding applies only at this L1 vault boundary | Public Signet proof confirmed (block `336,575`); mainnet ceremony tracked in #65 |
 
 > **Mainnet Activation Gate (#751 / #306):** Mainnet shielded activation (**#751**) remains **parked at `NEVER_ACTIVATED_BLOCK`** and strictly gated on **#306** (independent adversarial audit, canonical spent-registry repair, and guaranteed unilateral exit bar). Running this Signet rehearsal verifies the machinery live on Signet — it does **not** pass #751 and does **not** pre-authorize mainnet activation.
@@ -20,7 +20,7 @@ Anyone hearing the Mainnet **#65** (QSB) announcement can use this guide to test
 Mastercoin currently has two shielded address formats on Signet (see [ADDRESS-FORMATS.md](ADDRESS-FORMATS.md) for the full matrix):
 
 - **`tmsc1...`** (~2,050 chars, `mastercoin-shielded-wallet`): Signet/Testnet pool-based Hybrid-PQ (`ML-KEM-768 + X25519 + secp256k1`) shielded address used by `mastercoin-desktop` and the 2-of-3 federation pool (`mastercoin-shielded-pool`). Mainnet uses `msc1...`.
-- **`smscp1...`** (65 chars, `mastercoin-private-sender`): Signet **pool-less** on-chain Plonky3 STARK private transfer address verified natively by `omnicored` (#767) via standard Taproot commit/reveal — no central pool server needed. Mainnet uses `mscp1...` (refused by CLI until activated).
+- **`smsc1...`** (64 chars `v0` / 117 chars `v1`, `mastercoin-private-sender`): Signet **pool-less** on-chain Plonky3 STARK private transfer address verified natively by `omnicored` (#767) via standard Taproot commit/reveal — no central pool server needed. Mainnet uses `msc1...` (63 chars `v0` / 116 chars `v1`, refused by CLI until activated).
 - **`tb1...` / `m...` / `n...` / `2...`**: Public Bitcoin Signet L1 addresses used for faucet claims, Taproot carrier funding, and #65 PQSB vaults.
 
 ---
@@ -96,12 +96,12 @@ cargo build --manifest-path rust/Cargo.toml -p mastercoin-private-sender --bin m
 SENDER=./rust/target/debug/mastercoin-private-sender
 ```
 
-1. **Generate two Signet `smscp1...` wallets (Alice & Bob):**
+1. **Generate two Signet `smsc1...` wallets (Alice & Bob):**
    ```sh
    "$SENDER" pq-shielded-keygen --network signet --wallet alice.wallet
    "$SENDER" pq-shielded-keygen --network signet --wallet bob.wallet
    ```
-   Each prints `private_address=smscp1...`, `shield_address=m...` (P2PKH for MSC tally), and `carrier_address=tb1q...` (P2WPKH for Taproot carrier fees).
+   Each prints `private_address=smsc1...`, `shield_address=m...` (P2PKH for MSC tally), and `carrier_address=tb1q...` (P2WPKH for Taproot carrier fees).
 
 2. **Shield 1.0 MSC (`asset=1`, `100000000` base units):**
    ```sh
@@ -115,7 +115,7 @@ SENDER=./rust/target/debug/mastercoin-private-sender
 3. **Everyday PQ Shielded Transfer (Alice -> Bob, 0.6 MSC, zero grinding):**
    ```sh
    "$SENDER" pq-shielded-send --wallet alice.wallet --network signet \
-     --asset 1 --amount 60000000 --to "<BOB_SMSCP1_ADDRESS>" \
+     --asset 1 --amount 60000000 --to "<BOB_SMSC1_ADDRESS>" \
      --utxos alice.utxos --fee-rate 1 --out bob_note.pctx --out-tx transfer.tx
 
    # Bob imports the private note packet and confirms receipt
@@ -150,7 +150,7 @@ SENDER=./rust/target/debug/mastercoin-private-sender
 
 ## Related Docs & Verifiers
 
-- [ADDRESS-FORMATS.md](ADDRESS-FORMATS.md) — Complete prefix matrix (`1...`/`3...`, `qs1...`, `smscp1...`/`mscp1...`, `tmsc1...`/`msc1...`)
+- [ADDRESS-FORMATS.md](ADDRESS-FORMATS.md) — Complete prefix matrix (`1...`/`3...`, `qs1...`, `smsc1...`/`msc1...`, `tmsc1...`)
 - [SIGNET-QSB-PRIVACY-PLAYBOOK.md](SIGNET-QSB-PRIVACY-PLAYBOOK.md) — Two-person light-mode GUI & GPU QSB playbook
 - [STARK-PRIVATE-TRANSFER-SPEC.md](STARK-PRIVATE-TRANSFER-SPEC.md) — Frozen Plonky3 STARK private transfer specification
 - [HASH-ONLY-CRYPTO-RESILIENCE.md](HASH-ONLY-CRYPTO-RESILIENCE.md) — `MCQR` hash-only L1 emergency recovery binding & Tier 0–3 threat model

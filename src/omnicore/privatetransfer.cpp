@@ -37,6 +37,7 @@
 #include <primitives/transaction.h>
 #include <pubkey.h>
 #include <script/script.h>
+#include <span.h>
 #include <util/strencodings.h>
 
 #include <mastercoin_consensus_ffi.h>
@@ -236,6 +237,60 @@ uint64_t PrivatePoolSupply(uint32_t propertyId)
 {
     EnsurePool();
     return mcpt_pool_supply(propertyId);
+}
+
+bool GetPrivatePoolInfo(PrivatePoolInfo& out)
+{
+    out = PrivatePoolInfo{};
+    EnsurePool();
+    uint8_t exit_only = 0;
+    uint8_t terminal_drain = 0;
+    uint8_t has_root = 0;
+    unsigned char root[32] = {0};
+    const int32_t rc = mcpt_pool_info(&out.note_count,
+                                      &out.entry_cap,
+                                      &out.tree_capacity,
+                                      &out.remaining_entry_slots,
+                                      &exit_only,
+                                      &terminal_drain,
+                                      &has_root,
+                                      root);
+    if (rc != MCPT_OK) return false;
+    out.exit_only_mode = (exit_only != 0);
+    out.terminal_drain_mode = (terminal_drain != 0);
+    out.has_root = (has_root != 0);
+    out.current_note_root_hex = out.has_root ? HexStr(Span<const unsigned char>(root, 32)) : "";
+    return true;
+}
+
+bool GetPrivatePoolLeaves(uint64_t start_index,
+                          uint64_t max_count,
+                          std::vector<std::string>& leaves_out,
+                          uint64_t& total_out)
+{
+    leaves_out.clear();
+    total_out = 0;
+    if (max_count > MAX_PRIVATE_POOL_LEAVES_PAGE) return false;
+    EnsurePool();
+    std::vector<unsigned char> buf(static_cast<size_t>(max_count) * 32);
+    const int64_t copied = mcpt_note_leaves(start_index,
+                                            max_count,
+                                            buf.empty() ? nullptr : buf.data(),
+                                            buf.size(),
+                                            &total_out);
+    if (copied < 0) return false;
+    leaves_out.reserve(static_cast<size_t>(copied));
+    for (int64_t i = 0; i < copied; ++i) {
+        leaves_out.push_back(HexStr(Span<const unsigned char>(buf.data() + static_cast<size_t>(i) * 32, 32)));
+    }
+    return true;
+}
+
+bool IsPrivateNullifierSpent(const unsigned char nullifier[32])
+{
+    if (nullifier == nullptr) return true; // fail closed
+    EnsurePool();
+    return mcpt_nullifier_spent(nullifier) != 0;
 }
 
 bool ExtractPrivateTransferWire(const std::vector<unsigned char>& leaf,
