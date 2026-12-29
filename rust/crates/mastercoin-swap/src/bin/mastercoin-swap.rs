@@ -701,6 +701,12 @@ fn run(args: &[String]) -> Result<(), String> {
             };
 
             let live_opt = if journal_dir.is_some() || btc_rpc_ep.is_some() || xmr_rpc_ep.is_some() {
+                if journal_dir.is_none() {
+                    return Err(
+                        "live maker-serve requires --journal-dir (refusing to run without durable swap state)"
+                            .into(),
+                    );
+                }
                 let journal = match journal_dir {
                     Some(dir) => Some(SwapJournal::open(&dir).map_err(|e| e.to_string())?),
                     None => None,

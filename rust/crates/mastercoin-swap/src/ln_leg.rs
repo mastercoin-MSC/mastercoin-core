@@ -841,16 +841,17 @@ fn min_htlc_expiry_height(invoice_obj: &Json) -> Result<Option<u64>, SwapError> 
         // Wave 8C: ignore explicitly canceled/failed/rejected probe HTLCs so a
         // malicious peer cannot DoS verify_lock by probing with a 1-block CLTV
         // HTLC that LND/CLN already canceled.
-        if let Some(state_val) = h.get("state") {
-            let Json::Str(s) = state_val else {
-                return Err(SwapError::Rpc("LN RPC HTLC 'state' is not a string".into()));
-            };
-            if matches!(
-                s.to_ascii_uppercase().as_str(),
-                "CANCELED" | "CANCELLED" | "FAILED" | "REJECTED"
-            ) {
-                continue;
-            }
+        let state_val = h.get("state").ok_or_else(|| {
+            SwapError::Rpc("LN RPC HTLC missing required 'state' field".into())
+        })?;
+        let Json::Str(s) = state_val else {
+            return Err(SwapError::Rpc("LN RPC HTLC 'state' is not a string".into()));
+        };
+        if matches!(
+            s.to_ascii_uppercase().as_str(),
+            "CANCELED" | "CANCELLED" | "FAILED" | "REJECTED"
+        ) {
+            continue;
         }
         let exp = json_strict_u64(required_field(h, "expiry_height")?, "expiry_height")?;
         min = Some(min.map_or(exp, |m: u64| m.min(exp)));

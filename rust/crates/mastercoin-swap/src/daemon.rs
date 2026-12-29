@@ -962,6 +962,12 @@ impl MakerSwapState {
             return 0;
         };
         let Ok(records) = journal.list() else {
+            // Fail closed: a journal list error must not look like an empty
+            // registry (that would re-admit previously used spend shares).
+            self.used_maker_xmr_spend_pks.clear();
+            self.used_proposal_commitments.clear();
+            self.used_t_secp.clear();
+            self.used_t_ed.clear();
             return 0;
         };
         let mut loaded = 0usize;
@@ -1598,7 +1604,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 write_error(stream, "503 Service Unavailable", "maker spend-share registry capacity reached");
                 return;
             }
-            let live_btc = st.live.as_ref().is_some_and(|l| l.btc_rpc.is_some());
+            let live_btc = st.live.is_some();
             (
                 st.config.context.as_bytes().to_vec(),
                 st.config.xmr_spend_pk_for_swap(&swap_id),
@@ -3141,8 +3147,33 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             return;
         }
 
-        // Optional Stage E live on-chain witness verification (supports `-txindex=0` via blockhash).
+        // Live BTC backends must observe a confirmed on-chain claim. A
+        // completed placeholder pre-sig is not settlement.
         if let Some(live) = &live_snapshot {
+            if live.btc_rpc.is_some() {
+                let mut placeholder_preimage = Vec::with_capacity(91);
+                placeholder_preimage.extend_from_slice(b"Mastercoin:LivePropose:v1");
+                placeholder_preimage.extend_from_slice(&rec_snapshot.t_secp);
+                placeholder_preimage.extend_from_slice(&rec_snapshot.t_ed);
+                if rec_snapshot.claim_sighash == sha256(&placeholder_preimage) {
+                    zeroize_bytes(&mut maker_xmr_share_le);
+                    write_error(
+                        stream,
+                        "400 Bad Request",
+                        "refusing to settle a Mastercoin:LivePropose:v1 placeholder claim",
+                    );
+                    return;
+                }
+                if claim_txid_opt.is_none() {
+                    zeroize_bytes(&mut maker_xmr_share_le);
+                    write_error(
+                        stream,
+                        "400 Bad Request",
+                        "live BTC settle requires claim_txid and an on-chain confirmation check",
+                    );
+                    return;
+                }
+            }
             if let (Some(claim_txid), Some(btc_rpc)) = (&claim_txid_opt, &live.btc_rpc) {
                 let mut resolved_bhash = claim_bhash_opt;
                 if resolved_bhash.is_none()
@@ -5296,6 +5327,12 @@ impl TakerSwapClient {
         assert_eq!(p_secp, t_secp);
         assert_eq!(p_ed, t_ed);
 
+        let _ = claim_sighash;
+        let mut placeholder_preimage = Vec::with_capacity(91);
+        placeholder_preimage.extend_from_slice(b"Mastercoin:LivePropose:v1");
+        placeholder_preimage.extend_from_slice(&t_secp);
+        placeholder_preimage.extend_from_slice(&t_ed);
+        let claim_sighash = sha256(&placeholder_preimage);
         let swap_id = compute_swap_id(&t_secp, &t_ed, &claim_sighash);
         // 737-F2: this convenience flow settles by claim immediately, so
         // it binds a fresh ephemeral taker refund key into the dual-key

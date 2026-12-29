@@ -379,7 +379,7 @@ fn test_cln_verify_lock_rejects_underpayment_despite_face_amount() {
     // only 50_000 sats were received. Old code read the face as sats and
     // verified; verify_lock must fail closed on the received amount.
     let (leg, _srv) = cln_leg_with_raw(
-        r#"{"invoices":[{"payment_hash":"{HASH}","bolt11":"{INV}","amount_msat":100000000,"amount_received_msat":50000000,"status":"accepted","htlcs":[{"expiry_height":800100}]}]}"#.to_string(),
+        r#"{"invoices":[{"payment_hash":"{HASH}","bolt11":"{INV}","amount_msat":100000000,"amount_received_msat":50000000,"status":"accepted","htlcs":[{"state":"ACCEPTED","expiry_height":800100}]}]}"#.to_string(),
         b"cln-underpayment-secret",
     );
     assert!(
@@ -391,7 +391,7 @@ fn test_cln_verify_lock_rejects_underpayment_despite_face_amount() {
 #[test]
 fn test_cln_verify_lock_full_payment_receipt_is_received_sats() {
     let (leg, _srv) = cln_leg_with_raw(
-        r#"{"invoices":[{"payment_hash":"{HASH}","bolt11":"{INV}","amount_msat":100000000,"amount_received_msat":100000000,"status":"accepted","htlcs":[{"expiry_height":800100}]}]}"#.to_string(),
+        r#"{"invoices":[{"payment_hash":"{HASH}","bolt11":"{INV}","amount_msat":100000000,"amount_received_msat":100000000,"status":"accepted","htlcs":[{"state":"ACCEPTED","expiry_height":800100}]}]}"#.to_string(),
         b"cln-full-payment-secret",
     );
     let receipt = leg.verify_lock(100_000).expect("verify CLN accepted hold invoice");
@@ -537,7 +537,7 @@ fn test_cln_verify_lock_confusion_attack_end_to_end() {
     // 1 sat received, expires_at would inflate it to 1_750_003 sats
     // under substring parsing. verify_lock must refuse the lock.
     let (leg, _srv) = cln_leg_with_raw(
-        r#"{"invoices":[{"payment_hash":"{HASH}","bolt11":"{INV}","label":"swap-1","status":"accepted","description":"amount_received_msat","expires_at":1750003600,"amount_msat":100000000,"amount_received_msat":1000,"htlcs":[{"expiry_height":800100}]}]}"#.to_string(),
+        r#"{"invoices":[{"payment_hash":"{HASH}","bolt11":"{INV}","label":"swap-1","status":"accepted","description":"amount_received_msat","expires_at":1750003600,"amount_msat":100000000,"amount_received_msat":1000,"htlcs":[{"state":"ACCEPTED","expiry_height":800100}]}]}"#.to_string(),
         b"cln-confusion-attack-secret",
     );
     assert!(
