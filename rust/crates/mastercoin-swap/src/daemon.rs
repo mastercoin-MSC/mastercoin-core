@@ -296,6 +296,33 @@ fn journal_phase_for_funding(btc_funding_broadcast: bool, has_xmr_lock: bool) ->
     }
 }
 
+/// Whether the adaptor secret has been extracted for this swap, i.e.
+/// it is in claim settlement (`BtcClaimed` journaled, XMR sweep may
+/// still be pending). Funding state is frozen from this point: a
+/// funding endpoint must never persist a funding phase over it.
+fn in_claim_settlement(rec: &MakerSwapRecord) -> bool {
+    rec.extracted_ed_verified || rec.adaptor_secret_be.is_some()
+}
+
+/// State conflicts that make `POST /swap/fund` unsafe for a record:
+/// shielded-pool swaps have no L1 funding leg (their journal phase
+/// is owned by `lock_shielded`), a swap in claim settlement must
+/// not have its journal phase recomputed from funding flags, and a
+/// swap whose BTC funding preparation/broadcast is in flight must
+/// not have its pinned outpoint raced by a concurrent registration.
+fn fund_state_conflict(is_shielded_pool: bool, rec: &MakerSwapRecord) -> Option<&'static str> {
+    if is_shielded_pool || rec.shielded_swap_id.is_some() {
+        return Some("swap is a shielded-pool swap; L1 funding updates are refused");
+    }
+    if in_claim_settlement(rec) {
+        return Some("swap already in claim settlement; funding state is frozen");
+    }
+    if rec.btc_fund_in_progress {
+        return Some("BTC lock funding already in progress for swap_id");
+    }
+    None
+}
+
 #[inline(never)]
 fn zeroize_bytes(buf: &mut [u8]) {
     for b in buf.iter_mut() {
@@ -1063,6 +1090,12 @@ struct MakerSwapRecord {
     /// Taker refund adaptor pre-signature registered via
     /// `/swap/refund_presig`; XMR funding is refused until present (712-F2).
     refund_presig: Option<Bip340AdaptorPreSig>,
+    /// `(btc_funding_txid, btc_funding_vout)` the registered
+    /// `refund_presig` was cryptographically verified against.
+    /// `POST /swap/fund_btc` refuses to broadcast unless this
+    /// equals the staged outpoint, so a presig can never arm a
+    /// funding transaction it does not commit to.
+    refund_presig_btc_outpoint: Option<(String, u32)>,
     taker_msc1_address: Option<String>,
     shielded_lock_in_progress: bool,
     shielded_swap_id: Option<[u8; 32]>,
@@ -2246,6 +2279,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             presig,
             taker_refund_xonly: Some(taker_refund_xonly),
             refund_presig: None,
+            refund_presig_btc_outpoint: None,
             taker_msc1_address: None,
             shielded_lock_in_progress: false,
             shielded_swap_id: None,
@@ -2341,6 +2375,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         enum PresigGate {
             UnknownSwap,
             AlreadySettled,
+            InClaimSettlement,
             NoTaprootRefundLeg,
             KeyMismatch,
             AlreadyRegistered,
@@ -2368,6 +2403,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             match st.records.get(&swap_id) {
                 None => PresigGate::UnknownSwap,
                 Some(rec) if rec.claimed => PresigGate::AlreadySettled,
+                Some(rec) if in_claim_settlement(rec) => PresigGate::InClaimSettlement,
                 Some(rec) if !rec.agg_internal_claim => PresigGate::NoTaprootRefundLeg,
                 Some(rec) if rec.taker_refund_xonly != Some(taker_refund_xonly) => {
                     PresigGate::KeyMismatch
@@ -2403,6 +2439,17 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 },
             }
         };
+        // The outpoint this pre-signature is about to be verified
+        // against; re-checked and recorded at store time so the
+        // stored presig stays bound to exactly this outpoint.
+        let verified_outpoint: Option<(String, u32)> = match &gate {
+            PresigGate::Verify {
+                btc_funding_txid,
+                btc_funding_vout,
+                ..
+            } => Some((btc_funding_txid.clone(), *btc_funding_vout)),
+            _ => None,
+        };
         let mut gate = gate;
         match &mut gate {
             PresigGate::UnknownSwap => {
@@ -2411,6 +2458,10 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             }
             PresigGate::AlreadySettled => {
                 write_error(stream, "409 Conflict", "swap already settled; cannot register refund presig");
+                return;
+            }
+            PresigGate::InClaimSettlement => {
+                write_error(stream, "409 Conflict", "swap already in claim settlement; cannot register refund presig");
                 return;
             }
             PresigGate::NoTaprootRefundLeg => {
@@ -2509,16 +2560,35 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             write_error(stream, "409 Conflict", "swap state changed during refund presig verification");
             return;
         }
+        if in_claim_settlement(rec) {
+            write_error(stream, "409 Conflict", "swap already in claim settlement; cannot register refund presig");
+            return;
+        }
+        // The verified sighash commits to the snapshot outpoint: if
+        // funding moved while verification ran unlocked, storing
+        // this presig would arm the wrong outpoint.
+        if let Some((v_txid, v_vout)) = &verified_outpoint {
+            if rec.btc_funding_txid.as_deref() != Some(v_txid.as_str())
+                || rec.btc_funding_vout != Some(*v_vout)
+            {
+                write_error(stream, "409 Conflict", "swap funding outpoint changed during refund presig verification");
+                return;
+            }
+        }
         if let Some(existing) = &rec.refund_presig {
             if *existing != refund_presig {
                 write_error(stream, "409 Conflict", "a different refund presig is already registered for this swap");
                 return;
+            }
+            if rec.refund_presig_btc_outpoint.is_none() {
+                rec.refund_presig_btc_outpoint = verified_outpoint.clone();
             }
             let resp = format!(r#"{{"ok":true,"swap_id":"{}","refund_presig_registered":true}}"#, hex::encode(&swap_id));
             write_json(stream, "200 OK", &resp);
             return;
         }
         rec.refund_presig = Some(refund_presig);
+        rec.refund_presig_btc_outpoint = verified_outpoint.clone();
         let rec_clone = rec.clone();
         // Only verified/broadcast BTC funding advances the phase; a
         // merely registered (unverified or staged-unbroadcast)
@@ -2700,6 +2770,34 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         };
 
         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        // Re-check the record before claiming or recording anything:
+        // funding, a refund presig, or settlement may have landed
+        // while the funding tx was built outside the state lock.
+        // Overwriting a pinned outpoint here would orphan the
+        // outpoint the refund presig commits to and burn the staged
+        // BTC once broadcast, so abort instead (the guard clears
+        // `btc_fund_in_progress` on the way out).
+        let state_changed = match st.records.get(&swap_id) {
+            None => {
+                write_error(stream, "404 Not Found", "unknown swap_id");
+                return;
+            }
+            Some(rec) => {
+                rec.claimed
+                    || in_claim_settlement(rec)
+                    || rec.btc_funding_txid.is_some()
+                    || rec.refund_presig.is_some()
+                    || rec.staged_btc_funding_raw_hex.is_some()
+            }
+        };
+        if state_changed {
+            write_error(
+                stream,
+                "409 Conflict",
+                "swap funding state changed during BTC funding preparation; staged funding discarded",
+            );
+            return;
+        }
         // The staged outpoint is bound to this swap the moment it is
         // handed out (the refund presig sighash commits to it), so
         // claim it in the ever-used registry before recording it.
@@ -2836,6 +2934,29 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                     stream,
                     "409 Conflict",
                     "refund_presig must be registered (POST /swap/refund_presig) before broadcasting BTC lock funding",
+                );
+                return;
+            }
+            // The presig must be the one verified against the staged
+            // outpoint: a presig committing to any other outpoint
+            // (or none recorded) leaves the broadcast BTC with a
+            // consensus-invalid refund witness, i.e. burned if the
+            // taker ghosts. Fail closed before any broadcast.
+            let presig_bound = match (
+                &rec.refund_presig_btc_outpoint,
+                &rec.btc_funding_txid,
+                rec.btc_funding_vout,
+            ) {
+                (Some((p_txid, p_vout)), Some(s_txid), Some(s_vout)) => {
+                    p_txid == s_txid && *p_vout == s_vout
+                }
+                _ => false,
+            };
+            if !presig_bound {
+                write_error(
+                    stream,
+                    "409 Conflict",
+                    "refund_presig is not bound to the staged BTC funding outpoint; refusing to broadcast",
                 );
                 return;
             }
@@ -3344,7 +3465,14 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             None => None,
         };
         let xmr_height = extract_json_u64(&body, "xmr_restore_height");
-        let btc_height = extract_json_u64(&body, "btc_funding_height");
+        // A caller-supplied `btc_funding_height` is never trusted:
+        // it drives CSV refund maturity and the funding-spend scan
+        // start, so pinning an attacker-chosen value (e.g. u64::MAX)
+        // would permanently suppress refunds and claim discovery.
+        // The height is derived from the chain below when funding
+        // verifies, and left unset otherwise (recovery backfills it
+        // from `gettxout`); any value sent here is ignored.
+        let _caller_btc_height = extract_json_u64(&body, "btc_funding_height");
 
         if btc_txid.is_none() && xmr_txid.is_none() {
             write_error(
@@ -3353,6 +3481,21 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 "at least one of btc_funding_txid or xmr_lock_txid is required",
             );
             return;
+        }
+        // Fail fast on records this endpoint must never mutate
+        // (shielded-pool, claim-settling, or funding in flight)
+        // before spending an on-chain verification RPC; the same
+        // check runs again under the lock before any mutation.
+        {
+            let st = state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(rec) = st.records.get(&swap_id) {
+                let is_shielded_pool =
+                    matches!(st.asset_mode, SwapAssetMode::ShieldedPool { .. });
+                if let Some(msg) = fund_state_conflict(is_shielded_pool, rec) {
+                    write_error(stream, "409 Conflict", msg);
+                    return;
+                }
+            }
         }
         // Verify claimed BTC funding on chain before it may mark the
         // swap funded. With a live bitcoind backend this is a hard
@@ -3363,6 +3506,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         // sighash binds to it) but never marked broadcast/funded, so
         // the claim_presig gate stays closed.
         let mut btc_funding_verified = false;
+        let mut verified_btc_height: Option<u64> = None;
         if let Some(txid) = &btc_txid {
             let snap = {
                 let st = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -3387,18 +3531,43 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                         );
                         return;
                     };
-                    let check = match btc_rpc.get_tx_out(txid, vout) {
-                        Ok(info) => check_btc_funding_txout(
-                            info.as_ref(),
-                            &expected_spk,
-                            expected_sats,
-                            min_confs,
-                        ),
-                        Err(e) => Err(format!("btc funding verification failed: {e}")),
+                    let txout = match btc_rpc.get_tx_out(txid, vout) {
+                        Ok(info) => info,
+                        Err(e) => {
+                            write_error(
+                                stream,
+                                "400 Bad Request",
+                                &format!("btc funding verification failed: {e}"),
+                            );
+                            return;
+                        }
                     };
-                    if let Err(msg) = check {
+                    if let Err(msg) = check_btc_funding_txout(
+                        txout.as_ref(),
+                        &expected_spk,
+                        expected_sats,
+                        min_confs,
+                    ) {
                         write_error(stream, "400 Bad Request", &msg);
                         return;
+                    }
+                    // Derive the authoritative funding height from
+                    // the chain (tip minus confirmations-1, matching
+                    // recovery's backfill) — never the caller's.
+                    let confirmations = txout.map(|i| i.confirmations).unwrap_or(0);
+                    match btc_rpc.get_block_count() {
+                        Ok(tip) => {
+                            verified_btc_height =
+                                Some(tip.saturating_sub(confirmations.saturating_sub(1)));
+                        }
+                        Err(e) => {
+                            write_error(
+                                stream,
+                                "400 Bad Request",
+                                &format!("btc funding verification failed: {e}"),
+                            );
+                            return;
+                        }
                     }
                     btc_funding_verified = true;
                 }
@@ -3453,6 +3622,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 return;
             }
         }
+        let is_shielded_pool = matches!(st.asset_mode, SwapAssetMode::ShieldedPool { .. });
         // Split-borrow the record map and the outpoint registry so
         // the claim below can run while the record is borrowed.
         let MakerSwapState {
@@ -3470,6 +3640,13 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 "409 Conflict",
                 "swap already settled; cannot update funding",
             );
+            return;
+        }
+        // Re-check under the lock: the record may have become a
+        // locked shielded swap, entered claim settlement, or
+        // started funding preparation while verification ran.
+        if let Some(msg) = fund_state_conflict(is_shielded_pool, rec) {
+            write_error(stream, "409 Conflict", msg);
             return;
         }
         // 712-F2: never accept XMR funding for an aggregate-internal swap
@@ -3522,12 +3699,9 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 return;
             }
         }
-        if let (Some(existing), Some(new_h)) = (rec.btc_funding_height, btc_height) {
-            if existing != new_h {
-                write_error(stream, "409 Conflict", "btc_funding_height already recorded for swap");
-                return;
-            }
-        }
+        // No caller-height pin check for BTC: the caller's height
+        // is ignored entirely (see above); the recorded height
+        // only ever comes from chain verification or preparation.
         // All pin checks passed: bind the outpoint to this swap in
         // the ever-used registry before mutating the record, so the
         // binding survives restarts (via the journal) and eviction.
@@ -3563,8 +3737,10 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         if let Some(h) = xmr_height {
             rec.xmr_restore_height = Some(h);
         }
-        if let Some(bh) = btc_height {
-            rec.btc_funding_height = Some(bh);
+        if rec.btc_funding_height.is_none() {
+            if let Some(bh) = verified_btc_height {
+                rec.btc_funding_height = Some(bh);
+            }
         }
         let phase =
             journal_phase_for_funding(rec.btc_funding_broadcast, rec.xmr_lock_txid.is_some());
@@ -4080,6 +4256,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             agg_internal_claim: false,
             taker_refund_xonly: None,
             refund_presig: None,
+            refund_presig_btc_outpoint: None,
             presig: Bip340AdaptorPreSig {
                 r_compressed: [0x02; 33],
                 s_hat: [0u8; 32],
@@ -6287,6 +6464,7 @@ mod auth_and_funding_tests {
             },
             taker_refund_xonly: None,
             refund_presig: None,
+            refund_presig_btc_outpoint: None,
             taker_msc1_address: None,
             shielded_lock_in_progress: false,
             shielded_swap_id: None,
@@ -6584,6 +6762,562 @@ mod auth_and_funding_tests {
             &txid,
             Some(1)
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- Regression tests: journal-downgrade / funding-race / height ---
+    // Each test below drives the live HTTP surface with a concrete
+    // attack and asserts the refusal plus unchanged durable state.
+
+    fn unit_post_raw(bind: &str, path: &str, body: &str) -> String {
+        let mut s = TcpStream::connect(bind).expect("connect maker");
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).expect("write request");
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).expect("read response");
+        raw
+    }
+
+    fn unit_temp_dir(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "mc-daemon-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ))
+    }
+
+    fn unit_live(dir: &std::path::Path, btc_rpc: Option<BitcoinRpcClient>) -> MakerLiveBackend {
+        MakerLiveBackend {
+            journal: Some(SwapJournal::open(dir).expect("open journal")),
+            btc_rpc,
+            xmr_rpc: None,
+            refund_sk: None,
+            xmr_view_sk_le: None,
+            xmr_claim_dest_address: None,
+            btc_min_confs: 1,
+            xmr_min_confs: 10,
+            btc_fee_sats: 500,
+        }
+    }
+
+    fn unit_journal_load(dir: &std::path::Path, id: &[u8; 32]) -> SwapJournalRecord {
+        SwapJournal::open(dir).expect("reopen journal").load(id).expect("load journal record")
+    }
+
+    /// Concurrent mock bitcoind: one thread per connection so a
+    /// handler that blocks (funding-preparation gate) cannot starve
+    /// concurrent RPCs from other daemon workers.
+    fn unit_mock_rpc<F>(handler: F) -> String
+    where
+        F: Fn(&str) -> String + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock rpc");
+        let addr = listener.local_addr().unwrap().to_string();
+        let handler = Arc::new(handler);
+        thread::spawn(move || loop {
+            let Ok((mut stream, _)) = listener.accept() else { break };
+            let h = handler.clone();
+            thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
+                let mut raw: Vec<u8> = Vec::new();
+                let mut buf = [0u8; 8192];
+                loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            raw.extend_from_slice(&buf[..n]);
+                            let text = String::from_utf8_lossy(&raw);
+                            if let Some(pos) = text.find("\r\n\r\n") {
+                                let cl: usize = text[..pos]
+                                    .lines()
+                                    .find_map(|l| {
+                                        l.to_ascii_lowercase()
+                                            .strip_prefix("content-length:")
+                                            .and_then(|v| v.trim().parse().ok())
+                                    })
+                                    .unwrap_or(0);
+                                if raw.len() >= pos + 4 + cl {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let req = String::from_utf8_lossy(&raw).to_string();
+                let body = h(&req);
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(http.as_bytes());
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            });
+        });
+        addr
+    }
+
+    #[test]
+    fn attack_fund_must_not_downgrade_locked_shielded_swap_in_journal() {
+        let dir = unit_temp_dir("shielded-downgrade");
+        let mut st = MakerSwapState::new_with_live(test_cfg(), unit_live(&dir, None));
+        st.asset_mode = SwapAssetMode::ShieldedPool {
+            pool_addr: "127.0.0.1:9".to_string(),
+            asset_id: 0,
+            shielded_amount: 1_000,
+            refund_epoch_delta: 10,
+        };
+        let id = [0x51u8; 32];
+        let sh_id = [0x52u8; 32];
+        let xmr_txid = "aa".repeat(32);
+        let mut rec = dummy_record("token-shielded");
+        rec.agg_internal_claim = false;
+        rec.shielded_swap_id = Some(sh_id);
+        rec.btc_funding_txid = Some(hex::encode(&sh_id));
+        rec.btc_funding_vout = Some(0);
+        rec.btc_funding_broadcast = false;
+        rec.xmr_lock_txid = Some(xmr_txid.clone());
+        st.persist_record(&id, &rec, SwapPhase::XmrFunded).expect("persist locked shielded swap");
+        st.records.insert(id, rec);
+        let mut maker = MakerSwapServer::start_from_state("127.0.0.1:0", st).expect("start maker");
+
+        // Attack: the L1 funding endpoint must not touch a shielded
+        // swap whose notes are already locked on the pool.
+        let resp = unit_post_raw(
+            &maker.bind_addr,
+            "/swap/fund",
+            &format!(r#"{{"swap_id":"{}","xmr_lock_txid":"{xmr_txid}"}}"#, hex::encode(&id)),
+        );
+        assert!(
+            resp.starts_with("HTTP/1.1 409") && resp.contains("shielded"),
+            "fund on a locked shielded swap must be 409, got: {resp}"
+        );
+        maker.stop();
+        assert_eq!(
+            unit_journal_load(&dir, &id).phase,
+            SwapPhase::XmrFunded,
+            "journal phase of a locked shielded swap must not be downgraded"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attack_fund_and_refund_presig_must_not_downgrade_btc_claimed_swap() {
+        let dir = unit_temp_dir("btcclaimed-downgrade");
+        let st = MakerSwapState::new_with_live(test_cfg(), unit_live(&dir, None));
+        let id = [0x61u8; 32];
+        let taker_refund_xonly =
+            mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"unit-claimed-taker-refund"))).x_only_bytes();
+        let mut rec = dummy_record("token-claimed");
+        rec.extracted_ed_verified = true;
+        rec.adaptor_secret_be = Some([9u8; 32]);
+        rec.claimed = false; // mid-sweep window: BtcClaimed journaled, sweep pending
+        rec.btc_funding_broadcast = true;
+        rec.btc_funding_txid = Some("bb".repeat(32));
+        rec.btc_funding_vout = Some(0);
+        rec.xmr_lock_txid = Some("cc".repeat(32));
+        rec.taker_refund_xonly = Some(taker_refund_xonly);
+        st.persist_record(&id, &rec, SwapPhase::BtcClaimed).expect("persist claimed swap");
+        let mut st = st;
+        st.records.insert(id, rec);
+        let mut maker = MakerSwapServer::start_from_state("127.0.0.1:0", st).expect("start maker");
+
+        let fund = unit_post_raw(
+            &maker.bind_addr,
+            "/swap/fund",
+            &format!(
+                r#"{{"swap_id":"{}","xmr_lock_txid":"{}"}}"#,
+                hex::encode(&id),
+                "cc".repeat(32)
+            ),
+        );
+        assert!(
+            fund.starts_with("HTTP/1.1 409") && fund.contains("claim settlement"),
+            "fund on a swap in claim settlement must be 409, got: {fund}"
+        );
+        let presig = unit_post_raw(
+            &maker.bind_addr,
+            "/swap/refund_presig",
+            &format!(
+                r#"{{"swap_id":"{}","taker_refund_xonly":"{}","refund_presig_r":"{}","refund_presig_s_hat":"{}","refund_presig_negated_t":false}}"#,
+                hex::encode(&id),
+                hex::encode(&taker_refund_xonly),
+                hex::encode(&[2u8; 33]),
+                hex::encode(&[1u8; 32])
+            ),
+        );
+        assert!(
+            presig.starts_with("HTTP/1.1 409") && presig.contains("claim settlement"),
+            "refund_presig on a swap in claim settlement must be 409, got: {presig}"
+        );
+        maker.stop();
+        assert_eq!(
+            unit_journal_load(&dir, &id).phase,
+            SwapPhase::BtcClaimed,
+            "journal phase of a BtcClaimed swap must not be downgraded"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attack_fund_must_be_refused_while_btc_funding_in_progress() {
+        let dir = unit_temp_dir("fund-in-progress");
+        let mut st = MakerSwapState::new_with_live(test_cfg(), unit_live(&dir, None));
+        let id = [0x71u8; 32];
+        let mut rec = dummy_record("token-progress");
+        rec.btc_fund_in_progress = true; // prepare_btc_funding is in flight
+        st.records.insert(id, rec);
+        let mut maker = MakerSwapServer::start_from_state("127.0.0.1:0", st).expect("start maker");
+
+        let resp = unit_post_raw(
+            &maker.bind_addr,
+            "/swap/fund",
+            &format!(
+                r#"{{"swap_id":"{}","btc_funding_txid":"{}","btc_funding_vout":0}}"#,
+                hex::encode(&id),
+                "dd".repeat(32)
+            ),
+        );
+        assert!(
+            resp.starts_with("HTTP/1.1 409") && resp.contains("in progress"),
+            "fund during funding preparation must be 409, got: {resp}"
+        );
+        {
+            let st = maker.state.lock().unwrap();
+            let rec = st.records.get(&id).expect("record");
+            assert!(rec.btc_funding_txid.is_none(), "refused fund must pin no txid");
+            assert!(st.used_btc_funding_outpoints.is_empty(), "refused fund must claim no outpoint");
+        }
+        maker.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attack_prepare_must_not_overwrite_funding_registered_in_flight() {
+        use mastercoin_wire::tx::{Transaction, TxIn, TxOut};
+        let mut cfg = test_cfg();
+        cfg.refund_xonly =
+            mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"unit-race-maker-refund"))).x_only_bytes();
+        let internal_x =
+            mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"unit-race-internal"))).x_only_bytes();
+        let taker_x =
+            mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"unit-race-taker-refund"))).x_only_bytes();
+        let desc = TaprootLockDescriptor::derive_dual_refund(
+            TaprootNetwork::Signet,
+            internal_x,
+            cfg.refund_xonly,
+            taker_x,
+            144,
+        )
+        .expect("derive descriptor");
+        let spk_hex = hex::encode(&desc.script_pubkey);
+        let tx_a = "a1".repeat(32);
+
+        let entered_sign = Arc::new(AtomicBool::new(false));
+        let release_sign = Arc::new(AtomicBool::new(false));
+        let send_count = Arc::new(AtomicUsize::new(0));
+        let prepared_txids = Arc::new(Mutex::new(Vec::<String>::new()));
+        let unsigned_hex = Arc::new(Mutex::new(String::new()));
+        let mock_addr = {
+            let entered = entered_sign.clone();
+            let release = release_sign.clone();
+            let sends = send_count.clone();
+            let prepared = prepared_txids.clone();
+            let unsigned = unsigned_hex.clone();
+            let spk = desc.script_pubkey;
+            let spk_hex = spk_hex.clone();
+            let tx_a = tx_a.clone();
+            unit_mock_rpc(move |req| {
+                if req.contains("getblockcount") {
+                    return r#"{"result":850000,"error":null,"id":"x"}"#.to_string();
+                }
+                if req.contains("createrawtransaction") {
+                    let tx = Transaction {
+                        version: 2,
+                        inputs: vec![TxIn {
+                            previous_output: OutPoint { txid: sha256(b"unit-race-prev"), vout: 0 },
+                            script_sig: Vec::new(),
+                            sequence: 0xffff_fffe,
+                            witness: Vec::new(),
+                        }],
+                        outputs: vec![TxOut { value: 100_000, script_pubkey: spk.to_vec() }],
+                        lock_time: 0,
+                    };
+                    let raw = hex::encode(&tx.serialize_legacy());
+                    *unsigned.lock().unwrap() = raw.clone();
+                    return format!(r#"{{"result":"{raw}","error":null,"id":"x"}}"#);
+                }
+                if req.contains("fundrawtransaction") {
+                    let raw = unsigned.lock().unwrap().clone();
+                    return format!(
+                        r#"{{"result":{{"hex":"{raw}","fee":0.00000500,"changepos":-1}},"error":null,"id":"x"}}"#
+                    );
+                }
+                if req.contains("signrawtransactionwithwallet") {
+                    // Hold preparation in flight until the test has
+                    // run the concurrent fund attack.
+                    entered.store(true, Ordering::SeqCst);
+                    for _ in 0..2000 {
+                        if release.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    let raw = unsigned.lock().unwrap().clone();
+                    let bytes = hex::decode(&raw).expect("unsigned hex");
+                    let mut tx = Transaction::deserialize(&bytes).expect("unsigned tx");
+                    for inp in &mut tx.inputs {
+                        inp.witness = vec![vec![0x30u8; 64]];
+                    }
+                    prepared.lock().unwrap().push(tx.txid_hex());
+                    let signed = hex::encode(&tx.serialize());
+                    return format!(
+                        r#"{{"result":{{"hex":"{signed}","complete":true}},"error":null,"id":"x"}}"#
+                    );
+                }
+                if req.contains("gettxout") && req.contains(&tx_a) {
+                    return format!(
+                        r#"{{"result":{{"confirmations":2,"value":0.00100000,"scriptPubKey":{{"hex":"{spk_hex}"}}}},"error":null,"id":"x"}}"#
+                    );
+                }
+                if req.contains("sendrawtransaction") {
+                    sends.fetch_add(1, Ordering::SeqCst);
+                    let txid = prepared.lock().unwrap().first().cloned().unwrap_or_default();
+                    return format!(r#"{{"result":"{txid}","error":null,"id":"x"}}"#);
+                }
+                r#"{"result":null,"error":null,"id":"x"}"#.to_string()
+            })
+        };
+
+        let dir = unit_temp_dir("prepare-race");
+        let live = unit_live(&dir, Some(BitcoinRpcClient::new(mock_addr)));
+        let mut st = MakerSwapState::new_with_live(cfg, live);
+        let id = [0x81u8; 32];
+        let mut rec = dummy_record("token-race");
+        rec.btc_internal_xonly = internal_x;
+        rec.btc_output_xonly = desc.output_xonly;
+        rec.btc_p2tr_address = desc.address.clone();
+        rec.taker_refund_xonly = Some(taker_x);
+        st.records.insert(id, rec);
+        let mut maker = MakerSwapServer::start_from_state("127.0.0.1:0", st).expect("start maker");
+        let bind = maker.bind_addr.clone();
+        let id_hex = hex::encode(&id);
+
+        let prep = thread::spawn(move || {
+            unit_post_raw(&bind, "/swap/prepare_btc_funding", &format!(r#"{{"swap_id":"{id_hex}"}}"#))
+        });
+        for _ in 0..2000 {
+            if entered_sign.load(Ordering::SeqCst) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(entered_sign.load(Ordering::SeqCst), "prepare must reach the signing RPC");
+
+        // Attack: register a different confirmed funding outpoint
+        // while preparation is in flight.
+        let fund = unit_post_raw(
+            &maker.bind_addr,
+            "/swap/fund",
+            &format!(r#"{{"swap_id":"{}","btc_funding_txid":"{tx_a}","btc_funding_vout":0}}"#, hex::encode(&id)),
+        );
+        // Simulate the refund presig for TX_A landing in the same window.
+        {
+            let mut st = maker.state.lock().unwrap();
+            let rec = st.records.get_mut(&id).expect("record");
+            rec.btc_funding_txid = Some(tx_a.clone());
+            rec.btc_funding_vout = Some(0);
+            rec.btc_funding_broadcast = true;
+            rec.refund_presig = Some(Bip340AdaptorPreSig {
+                r_compressed: [2u8; 33],
+                s_hat: [1u8; 32],
+                negated_t: false,
+            });
+        }
+        release_sign.store(true, Ordering::SeqCst);
+        let prep_resp = prep.join().expect("prepare thread");
+
+        assert!(
+            fund.starts_with("HTTP/1.1 409") && fund.contains("in progress"),
+            "concurrent fund must be 409, got: {fund}"
+        );
+        assert!(
+            prep_resp.starts_with("HTTP/1.1 409") && prep_resp.contains("state changed"),
+            "prepare must abort when funding state changed in flight, got: {prep_resp}"
+        );
+        {
+            let st = maker.state.lock().unwrap();
+            let rec = st.records.get(&id).expect("record");
+            assert_eq!(rec.btc_funding_txid.as_deref(), Some(tx_a.as_str()), "funding txid must not be overwritten");
+            assert!(rec.staged_btc_funding_raw_hex.is_none(), "aborted prepare must stage nothing");
+            assert!(rec.btc_funding_broadcast, "broadcast flag must not be reset");
+            for tx_b in prepared_txids.lock().unwrap().iter() {
+                assert!(
+                    !st.used_btc_funding_outpoints.contains_key(&(tx_b.clone(), Some(0))),
+                    "aborted prepare must not claim its staged outpoint"
+                );
+            }
+        }
+        // And no broadcast may follow from the mismatched state.
+        let fund_btc = unit_post_raw(
+            &maker.bind_addr,
+            "/swap/fund_btc",
+            &format!(r#"{{"swap_id":"{}"}}"#, hex::encode(&id)),
+        );
+        // TX_A is already broadcast, so fund_btc short-circuits
+        // without broadcasting anything new.
+        assert!(
+            fund_btc.starts_with("HTTP/1.1 200"),
+            "fund_btc on already-broadcast TX_A must short-circuit, got: {fund_btc}"
+        );
+        assert_eq!(send_count.load(Ordering::SeqCst), 0, "no BTC may be broadcast for the mismatched presig");
+        maker.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attack_fund_btc_must_not_broadcast_with_unbound_refund_presig() {
+        let tx_b = "b1".repeat(32);
+        let send_count = Arc::new(AtomicUsize::new(0));
+        let mock_addr = {
+            let sends = send_count.clone();
+            let tx_b = tx_b.clone();
+            unit_mock_rpc(move |req| {
+                if req.contains("sendrawtransaction") {
+                    sends.fetch_add(1, Ordering::SeqCst);
+                    return format!(r#"{{"result":"{tx_b}","error":null,"id":"x"}}"#);
+                }
+                r#"{"result":null,"error":null,"id":"x"}"#.to_string()
+            })
+        };
+        let dir = unit_temp_dir("fund-btc-unbound");
+        let live = unit_live(&dir, Some(BitcoinRpcClient::new(mock_addr)));
+        let mut st = MakerSwapState::new_with_live(test_cfg(), live);
+        let id = [0x91u8; 32];
+        let mut rec = dummy_record("token-unbound");
+        // A presig is present, but it was never verified against the
+        // staged outpoint through the refund_presig handler.
+        rec.refund_presig = Some(Bip340AdaptorPreSig {
+            r_compressed: [2u8; 33],
+            s_hat: [1u8; 32],
+            negated_t: false,
+        });
+        rec.staged_btc_funding_raw_hex = Some("00".to_string());
+        rec.btc_funding_txid = Some(tx_b.clone());
+        rec.btc_funding_vout = Some(0);
+        rec.btc_funding_broadcast = false;
+        st.records.insert(id, rec);
+        let mut maker = MakerSwapServer::start_from_state("127.0.0.1:0", st).expect("start maker");
+
+        let resp = unit_post_raw(
+            &maker.bind_addr,
+            "/swap/fund_btc",
+            &format!(r#"{{"swap_id":"{}"}}"#, hex::encode(&id)),
+        );
+        assert!(
+            resp.starts_with("HTTP/1.1 409") && resp.contains("not bound"),
+            "fund_btc with an unbound refund presig must be 409, got: {resp}"
+        );
+        assert_eq!(send_count.load(Ordering::SeqCst), 0, "unbound presig must never broadcast");
+        {
+            let st = maker.state.lock().unwrap();
+            assert!(!st.records.get(&id).expect("record").btc_funding_broadcast);
+        }
+        maker.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attack_verified_fund_must_pin_chain_derived_height_not_caller_height() {
+        let spk_hex = hex::encode(&p2tr_spk_from_xonly(&[5u8; 32]));
+        let good_txid = "a1".repeat(32);
+        let mock_addr = {
+            let spk_hex = spk_hex.clone();
+            let good_txid = good_txid.clone();
+            unit_mock_rpc(move |req| {
+                if req.contains("getblockcount") {
+                    return r#"{"result":500,"error":null,"id":"x"}"#.to_string();
+                }
+                if req.contains("gettxout") && req.contains(&good_txid) {
+                    return format!(
+                        r#"{{"result":{{"confirmations":2,"value":0.00100000,"scriptPubKey":{{"hex":"{spk_hex}"}}}},"error":null,"id":"x"}}"#
+                    );
+                }
+                r#"{"result":null,"error":null,"id":"x"}"#.to_string()
+            })
+        };
+        let dir = unit_temp_dir("derived-height");
+        let live = unit_live(&dir, Some(BitcoinRpcClient::new(mock_addr)));
+        let mut st = MakerSwapState::new_with_live(test_cfg(), live);
+        let id = [0xA1u8; 32];
+        st.records.insert(id, dummy_record("token-height"));
+        let mut maker = MakerSwapServer::start_from_state("127.0.0.1:0", st).expect("start maker");
+
+        // Attack: pin btc_funding_height = 18446744073709551615 so
+        // CSV refunds never mature and claim scans start past the claim.
+        let resp = unit_post_raw(
+            &maker.bind_addr,
+            "/swap/fund",
+            &format!(
+                r#"{{"swap_id":"{}","btc_funding_txid":"{good_txid}","btc_funding_vout":0,"btc_funding_height":18446744073709551615}}"#,
+                hex::encode(&id)
+            ),
+        );
+        assert!(
+            resp.starts_with("HTTP/1.1 200") && resp.contains(r#""phase":"btc_funded""#),
+            "verified funding must succeed, got: {resp}"
+        );
+        // Authoritative height: tip 500 with 2 confirmations -> 499.
+        assert_eq!(unit_journal_load(&dir, &id).btc_funding_height, Some(499));
+        // A later caller height must not move the pinned height.
+        let again = unit_post_raw(
+            &maker.bind_addr,
+            "/swap/fund",
+            &format!(
+                r#"{{"swap_id":"{}","btc_funding_txid":"{good_txid}","btc_funding_vout":0,"btc_funding_height":123}}"#,
+                hex::encode(&id)
+            ),
+        );
+        assert!(again.starts_with("HTTP/1.1 200"), "re-funding with a stray height must stay harmless, got: {again}");
+        assert_eq!(unit_journal_load(&dir, &id).btc_funding_height, Some(499));
+        maker.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attack_unverified_fund_must_not_pin_caller_height() {
+        let dir = unit_temp_dir("unverified-height");
+        let mut st = MakerSwapState::new_with_live(test_cfg(), unit_live(&dir, None));
+        let id = [0xB1u8; 32];
+        st.records.insert(id, dummy_record("token-unverified-height"));
+        let mut maker = MakerSwapServer::start_from_state("127.0.0.1:0", st).expect("start maker");
+
+        let resp = unit_post_raw(
+            &maker.bind_addr,
+            "/swap/fund",
+            &format!(
+                r#"{{"swap_id":"{}","btc_funding_txid":"{}","btc_funding_vout":0,"btc_funding_height":18446744073709551615}}"#,
+                hex::encode(&id),
+                "e1".repeat(32)
+            ),
+        );
+        assert!(
+            resp.starts_with("HTTP/1.1 200") && resp.contains(r#""phase":"proposed""#),
+            "unverified registration stays proposed, got: {resp}"
+        );
+        assert_eq!(
+            unit_journal_load(&dir, &id).btc_funding_height, None,
+            "an unverified caller height must never be journaled"
+        );
+        maker.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

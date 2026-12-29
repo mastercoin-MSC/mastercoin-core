@@ -275,7 +275,9 @@ fn attack_wrong_or_unconfirmed_btc_funding_refused_on_chain() {
         let unconf_txid = "c3".repeat(32);
         let over_txid = "e5".repeat(32);
         let spk = mock_spk.lock().unwrap().clone();
-        let body = if req.contains(&good_txid) {
+        let body = if req.contains("getblockcount") {
+            r#"{"result":500,"error":null,"id":"x"}"#.to_string()
+        } else if req.contains(&good_txid) {
             format!(r#"{{"result":{{"confirmations":2,"value":0.00100000,"scriptPubKey":{{"hex":"{spk}"}}}} ,"error":null,"id":"x"}}"#)
         } else if req.contains(&wrong_txid) {
             format!(r#"{{"result":{{"confirmations":2,"value":0.00100000,"scriptPubKey":{{"hex":"{}"}}}} ,"error":null,"id":"x"}}"#, "51".to_string() + &"20" .to_string() + &"00".repeat(32))
