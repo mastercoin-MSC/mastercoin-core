@@ -120,4 +120,35 @@ const restored = callStr(
 assert.equal(restored.address, created.address);
 readAndFree(e.wasm_wallet_lock(restored.handle));
 
+// 6. Rollover inspect + unsigned plan (new exports; no key material)
+assert.equal(typeof e.wasm_assess_address_exposure, "function");
+assert.equal(typeof e.wasm_build_rollover_plan, "function");
+const rollInspect = callStr(
+  e.wasm_assess_address_exposure,
+  JSON.stringify({
+    address: "1BoatSLRHtKNngkdXEeobR76b53LETtpyT",
+    spent_from: true,
+    utxos: [{ txid: "11".repeat(32), vout: 0, sats: 500000 }],
+    properties: [{ property_id: 1, balance: 1000 }],
+  })
+);
+assert.equal(rollInspect.pubkey_exposed, true);
+assert.equal(rollInspect.legacy_p2pkh, true);
+const rollPlan = callStr(
+  e.wasm_build_rollover_plan,
+  JSON.stringify({
+    address: "1BoatSLRHtKNngkdXEeobR76b53LETtpyT",
+    spent_from: true,
+    utxos: [{ txid: "11".repeat(32), vout: 0, sats: 500000 }],
+    properties: [
+      { property_id: 1, balance: 1000 },
+      { property_id: 31, balance: 5 },
+    ],
+    l1_destination: "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa",
+    order: "send_all_then_btc",
+  })
+);
+assert.deepEqual(rollPlan.order, ["send_all_ecosystem_1", "btc_sweep"]);
+assert.ok(String(rollPlan.steps[0].psbt_base64).startsWith("cHNidP8"));
+
 console.log(`PASS: Mastercoin WASM live Node.js smoke test (${(bytes.length / 1024).toFixed(1)} KiB .wasm)`);
