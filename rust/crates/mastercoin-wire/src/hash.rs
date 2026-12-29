@@ -1,4 +1,4 @@
-//! Pure-Rust SHA-256, double-SHA-256, HMAC-SHA256, RIPEMD-160, and HASH160.
+//! Pure-Rust SHA-256, double-SHA-256, HMAC-SHA256, SHA3-256, RIPEMD-160, and HASH160.
 
 const SHA256_K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -422,6 +422,16 @@ mod tests {
         assert_eq!(
             hex::encode(&sha3_256(&[b'a'; 136])),
             "3fc5559f14db8e453a0a3091edbd2bc25e11528d81c66fa570a4efdcc2695ee1"
+        );
+        // NIST FIPS 202 / CAVP 1600-bit (200-byte, multi-rate-block > 136B) vector: 200 * 0xa3
+        assert_eq!(
+            hex::encode(&sha3_256(&[0xa3u8; 200])),
+            "79f38adec5c20307a98ef76e8324afbfd46cfd81b22e3973c65fa1bd9de31787"
+        );
+        // Multi-block (>7 rate blocks) vector: 1000 * 'a'
+        assert_eq!(
+            hex::encode(&sha3_256(&[b'a'; 1000])),
+            "8f3934e6f7a15698fe0f396b95d8c4440929a8fa6eae140171c068b4549fbf81"
         );
     }
 

@@ -50,7 +50,7 @@ jobs:
       CCACHE_MAXSIZE: 1G
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ inputs.ref || github.ref }}
 
@@ -78,7 +78,7 @@ jobs:
 
       # Issue #751: the C++ build links the Rust consensus FFI staticlib.
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       # Issue #751/#767: omni_privatetransfer.py drives its taproot
       # carrier scenarios through the mcpt-gen helper. Build it and
@@ -92,7 +92,7 @@ jobs:
           echo "MCPT_GEN=${CARGO_TARGET_DIR:-$GITHUB_WORKSPACE/rust/target}/release/mcpt-gen" >> "$GITHUB_ENV"
 
       - name: Restore ccache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: .ccache
           key: ccache-${{ runner.os }}-${{ github.run_id }}

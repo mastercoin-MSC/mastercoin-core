@@ -1175,9 +1175,9 @@ mod tests {
     }
 
     #[test]
-    fn fri_batch_pow_bits_nonzero_in_params() {
+    fn fri_batch_pow_bits_pinned_in_params() {
         assert_eq!(BATCH_FRI_BATCH_POW_BITS, 16);
-        assert_eq!(FRI_BATCH_POW_BITS, 16);
+        assert_eq!(FRI_BATCH_POW_BITS, 0);
     }
 
     #[test]

@@ -471,7 +471,11 @@ pub fn verify_range(commitment: AffinePoint, proof: &RangeProof, context: &[u8])
     let h_pt = generator_h();
     let mut acc = JacPoint::INFINITY;
     for (i, bp) in proof.bits.iter().enumerate() {
-        if bp.c0.is_zero() {
+        if bp.c0.is_zero()
+            || !bp.c0.is_canonical()
+            || !bp.s0.is_canonical()
+            || !bp.s1.is_canonical()
+        {
             return false;
         }
         let c_i = match AffinePoint::from_bytes(&bp.c_bit) {
@@ -615,13 +619,20 @@ pub fn verify_ring_spend(
     c == proof.c0
 }
 
-pub fn prove_schnorr(secret: Scalar, context: &[u8]) -> SchnorrProof {
-    let k = random_scalar_from_urandom();
+pub fn prove_schnorr(mut secret: Scalar, context: &[u8]) -> SchnorrProof {
+    let mut k = random_scalar_from_urandom();
     let r_pt = mul_g_ct(k);
     let r_bytes = r_pt.to_bytes();
     let pub_bytes = mul_g_ct(secret).to_bytes();
     let e = hash_scalar(b"Mastercoin:Balance:v1", &[context, &pub_bytes, &r_bytes]);
     let s = k.sub(e.mul(secret));
+    // Volatile-zeroize ephemeral nonce `k` and secret scalar so stack residue
+    // cannot leak federation/operator signing keys.
+    unsafe {
+        core::ptr::write_volatile(&mut k, Scalar::ZERO);
+        core::ptr::write_volatile(&mut secret, Scalar::ZERO);
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     SchnorrProof {
         r_point: r_bytes,
         s,

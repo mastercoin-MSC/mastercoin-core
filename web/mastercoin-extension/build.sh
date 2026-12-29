@@ -15,6 +15,9 @@ mkdir -p "$DIST"
 
 cp "$EXT/manifest.json" \
    "$EXT/wasm_client.js" \
+   "$EXT/origin_utils.js" \
+   "$EXT/crypto_secp256k1.js" \
+   "$EXT/uri_parser.js" \
    "$EXT/inpage.js" \
    "$EXT/content.js" \
    "$EXT/background.js" \
@@ -43,9 +46,9 @@ PY
 (
   cd "$DIST"
   if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum manifest.json mastercoin_wasm.wasm wasm_client.js inpage.js content.js background.js popup.html popup.css popup.js > SHA256SUMS.txt
+    sha256sum manifest.json mastercoin_wasm.wasm wasm_client.js origin_utils.js crypto_secp256k1.js uri_parser.js inpage.js content.js background.js popup.html popup.css popup.js > SHA256SUMS.txt
   else
-    shasum -a 256 manifest.json mastercoin_wasm.wasm wasm_client.js inpage.js content.js background.js popup.html popup.css popup.js > SHA256SUMS.txt
+    shasum -a 256 manifest.json mastercoin_wasm.wasm wasm_client.js origin_utils.js crypto_secp256k1.js uri_parser.js inpage.js content.js background.js popup.html popup.css popup.js > SHA256SUMS.txt
   fi
 )
 
