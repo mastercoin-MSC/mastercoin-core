@@ -694,6 +694,15 @@ pub(crate) const O_NOFOLLOW_FLAG: i32 = 0x0100;
 // refuse a followed symlink via `symlink_metadata` before open.
 pub(crate) const O_NOFOLLOW_FLAG: i32 = 0;
 
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+#[cfg(windows)]
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
 /// `OpenOptions` that never follows a final-component symlink: `O_NOFOLLOW`
 /// on Unix, `FILE_FLAG_OPEN_REPARSE_POINT` (plus an explicit reparse-point
 /// refusal after open) on Windows. Unknown Unix (`O_NOFOLLOW_FLAG == 0`)
