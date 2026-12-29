@@ -1412,6 +1412,23 @@ pub fn wallet_import_impl(params_json: &str) -> Result<String, String> {
             root_seed_32,
             ..
         } => {
+            // Stop-loss: WIF / xprv / dumpwallet / private descriptors currently
+            // normalize to a domain-hash substitute. Sealing that hash would
+            // report success without taking custody of the imported keys.
+            match &inspection.format {
+                mastercoin_wire::ImportedWalletFormat::WifPrivateKey { .. }
+                | mastercoin_wire::ImportedWalletFormat::ExtendedPrivateKey { .. }
+                | mastercoin_wire::ImportedWalletFormat::BitcoinCoreDumpWallet { .. }
+                | mastercoin_wire::ImportedWalletFormat::OutputDescriptor {
+                    watch_only: false, ..
+                } => {
+                    return Err(
+                        "format detected but BTC custody not yet supported; your keys were NOT imported"
+                            .to_string(),
+                    );
+                }
+                _ => {}
+            }
             let vault_pass = ZeroizingString(
                 json_str(params_json, "vault_passphrase")
                     .or_else(|| json_str(params_json, "passphrase"))
@@ -1916,11 +1933,25 @@ mod tests {
         ))
         .unwrap();
         let wif_imp_resp = take_c_str(mastercoin_mobile_wallet_import(wif_desc_with_pass.as_ptr()));
-        assert!(wif_imp_resp.contains("\"ok\":true"), "wif_imp: {wif_imp_resp}");
-        assert!(wif_imp_resp.contains("\"watch_only\":false"), "wif_imp: {wif_imp_resp}");
+        assert!(
+            wif_imp_resp.contains("\"ok\":false"),
+            "private WIF descriptor must be refused until real custody lands: {wif_imp_resp}"
+        );
+        assert!(
+            wif_imp_resp.contains("keys were NOT imported"),
+            "refusal must say keys were not imported: {wif_imp_resp}"
+        );
         assert!(!wif_imp_resp.contains(&wif), "vault response must never echo raw WIF");
-        let wif_handle = json_u64(&wif_imp_resp, "handle").unwrap();
-        let _ = take_c_str(mastercoin_mobile_wallet_lock(wif_handle));
+
+        // Bare WIF import must also refuse rather than seal a hash substitute.
+        let wif_req = CString::new(format!(
+            r#"{{"input":"{wif}","vault_passphrase":"strong-vault-pass"}}"#
+        ))
+        .unwrap();
+        let wif_bare = take_c_str(mastercoin_mobile_wallet_import(wif_req.as_ptr()));
+        assert!(wif_bare.contains("\"ok\":false"), "wif bare: {wif_bare}");
+        assert!(wif_bare.contains("keys were NOT imported"), "wif bare: {wif_bare}");
+        assert!(!wif_bare.contains(&wif), "error must never echo WIF: {wif_bare}");
 
         // Invalid input fails closed
         let bad_req = CString::new(r#"{"input":"not-a-wallet"}"#).unwrap();

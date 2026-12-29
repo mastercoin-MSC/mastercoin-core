@@ -582,6 +582,7 @@ impl Wallet {
                     salt: memo.salt,
                     leaf,
                     spent: false,
+                    confirmed: true,
                 });
                 discovered += 1;
             }
