@@ -166,8 +166,28 @@ fn attack_fake_btc_funding_must_not_mark_funded_without_chain_check() {
         None,
     );
     assert!(
-        !resp.contains(r#""phase":"btc_funded""#),
-        "unverified BTC funding must not be reported as btc_funded, got: {resp}"
+        resp.starts_with("HTTP/1.1 200"),
+        "registering an outpoint for the refund sighash is allowed, got: {resp}"
+    );
+    assert!(
+        resp.contains(r#""phase":"proposed""#),
+        "unverified BTC funding must stay proposed, got: {resp}"
+    );
+    // And the claim gate stays closed for unverified funding.
+    let mut dest_spk = vec![0x51u8, 0x20];
+    dest_spk.extend_from_slice(&[0xCDu8; 32]);
+    let claim = post_raw(
+        &maker.bind_addr,
+        "/swap/claim_presig",
+        &format!(
+            r#"{{"swap_id":"{id_hex}","btc_claim_dest_spk":"{}","btc_fee_sats":500}}"#,
+            hex::encode(&dest_spk)
+        ),
+        Some(proposal.participant_token.as_str()),
+    );
+    assert!(
+        claim.starts_with("HTTP/1.1 409"),
+        "claim_presig must stay closed until funding is broadcast/verified, got: {claim}"
     );
     maker.stop();
 }
@@ -221,12 +241,39 @@ fn attack_wrong_or_unconfirmed_btc_funding_refused_on_chain() {
     let mock_addr = listener.local_addr().unwrap().to_string();
     thread::spawn(move || loop {
         let Ok((mut stream, _)) = listener.accept() else { break };
-        let mut buf = vec![0u8; 8192];
-        let n = stream.read(&mut buf).unwrap_or(0);
-        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+        // Drain the full request (headers + Content-Length body)
+        // before replying, then flush and half-close: dropping the
+        // socket with unread data aborts the peer on Windows.
+        let mut raw: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    raw.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&raw);
+                    if let Some(pos) = text.find("\r\n\r\n") {
+                        let cl: usize = text[..pos]
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse().ok())
+                            })
+                            .unwrap_or(0);
+                        if raw.len() >= pos + 4 + cl {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let req = String::from_utf8_lossy(&raw).to_string();
         let good_txid = "a1".repeat(32);
         let wrong_txid = "b2".repeat(32);
         let unconf_txid = "c3".repeat(32);
+        let over_txid = "e5".repeat(32);
         let spk = mock_spk.lock().unwrap().clone();
         let body = if req.contains(&good_txid) {
             format!(r#"{{"result":{{"confirmations":2,"value":0.00100000,"scriptPubKey":{{"hex":"{spk}"}}}} ,"error":null,"id":"x"}}"#)
@@ -234,11 +281,15 @@ fn attack_wrong_or_unconfirmed_btc_funding_refused_on_chain() {
             format!(r#"{{"result":{{"confirmations":2,"value":0.00100000,"scriptPubKey":{{"hex":"{}"}}}} ,"error":null,"id":"x"}}"#, "51".to_string() + &"20" .to_string() + &"00".repeat(32))
         } else if req.contains(&unconf_txid) {
             format!(r#"{{"result":{{"confirmations":0,"value":0.00100000,"scriptPubKey":{{"hex":"{spk}"}}}} ,"error":null,"id":"x"}}"#)
+        } else if req.contains(&over_txid) {
+            format!(r#"{{"result":{{"confirmations":2,"value":0.00100001,"scriptPubKey":{{"hex":"{spk}"}}}} ,"error":null,"id":"x"}}"#)
         } else {
             r#"{"result":null,"error":null,"id":"x"}"#.to_string()
         };
         let http = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
         let _ = stream.write_all(http.as_bytes());
+        let _ = stream.flush();
+        let _ = stream.shutdown(std::net::Shutdown::Write);
     });
 
     let live = MakerLiveBackend {
@@ -266,14 +317,257 @@ fn attack_wrong_or_unconfirmed_btc_funding_refused_on_chain() {
             Some(proposal.participant_token.as_str()),
         )
     };
+    // Assert the refusal reason, not just 400: a transport failure
+    // must never vacuously satisfy these checks.
     let wrong = fund(&"b2".repeat(32));
-    assert!(wrong.starts_with("HTTP/1.1 400"), "wrong-script funding must be refused, got: {wrong}");
+    assert!(wrong.starts_with("HTTP/1.1 400") && wrong.contains("wrong script"), "wrong-script funding must be refused for its script, got: {wrong}");
     let unconf = fund(&"c3".repeat(32));
-    assert!(unconf.starts_with("HTTP/1.1 400"), "unconfirmed funding must be refused, got: {unconf}");
+    assert!(unconf.starts_with("HTTP/1.1 400") && unconf.contains("unconfirmed"), "unconfirmed funding must be refused for confirmations, got: {unconf}");
     let missing = fund(&"d4".repeat(32));
-    assert!(missing.starts_with("HTTP/1.1 400"), "nonexistent funding must be refused, got: {missing}");
+    assert!(missing.starts_with("HTTP/1.1 400") && missing.contains("not found on chain"), "nonexistent funding must be refused as unknown, got: {missing}");
+    let over = fund(&"e5".repeat(32));
+    assert!(over.starts_with("HTTP/1.1 400") && over.contains("amount mismatch"), "overfunded-by-1-sat funding must be refused (BIP-341 amount), got: {over}");
     let good = fund(&"a1".repeat(32));
     assert!(good.starts_with("HTTP/1.1 200"), "verified funding must succeed, got: {good}");
     assert!(good.contains(r#""phase":"btc_funded""#), "verified funding must mark funded, got: {good}");
     maker.stop();
+}
+
+/// Attack (B-1): holder of swap A's participant token mutates victim
+/// swap B by naming both ids (`swap_id`=victim, `proposal_id`=own),
+/// and escalates A's token to create new swaps via `/swap/propose`.
+/// Both must be 401; the victim's own token and the operator (for
+/// propose) must still work.
+#[test]
+fn attack_cross_swap_participant_token_confusion_refused() {
+    let state = MakerSwapState::new(test_maker_config()).with_api_bearer_token("operator-secret");
+    let mut maker = MakerSwapServer::start_from_state("127.0.0.1:0", state).expect("start maker");
+    let client = TakerSwapClient::new(maker.bind_addr.clone()).with_bearer_token("operator-secret");
+    let attacker = propose_one(&client, b"cross-swap-attacker-sighash");
+    let victim = propose_one(&client, b"cross-swap-victim-sighash");
+    let a_hex = hex::encode(&attacker.swap_id);
+    let v_hex = hex::encode(&victim.swap_id);
+    let txid = "ab".repeat(32);
+
+    let confused = post_raw(
+        &maker.bind_addr,
+        "/swap/fund",
+        &format!(r#"{{"swap_id":"{v_hex}","proposal_id":"{a_hex}","btc_funding_txid":"{txid}","btc_funding_vout":0}}"#),
+        Some(attacker.participant_token.as_str()),
+    );
+    assert!(
+        confused.starts_with("HTTP/1.1 401"),
+        "cross-swap fund with attacker's token must be 401, got: {confused}"
+    );
+    // Same attack without the smuggled second id.
+    let direct = post_raw(
+        &maker.bind_addr,
+        "/swap/fund",
+        &format!(r#"{{"swap_id":"{v_hex}","btc_funding_txid":"{txid}","btc_funding_vout":0}}"#),
+        Some(attacker.participant_token.as_str()),
+    );
+    assert!(
+        direct.starts_with("HTTP/1.1 401"),
+        "foreign fund with another swap's token must be 401, got: {direct}"
+    );
+    // Participant token must never authorize creating a new swap.
+    let escalate = post_raw(
+        &maker.bind_addr,
+        "/swap/propose",
+        &format!(r#"{{"proposal_id":"{a_hex}"}}"#),
+        Some(attacker.participant_token.as_str()),
+    );
+    assert!(
+        escalate.starts_with("HTTP/1.1 401"),
+        "propose with a participant token must be 401, got: {escalate}"
+    );
+    // Operator token alone must not pin a claim destination.
+    let mut dest_spk = vec![0x51u8, 0x20];
+    dest_spk.extend_from_slice(&[0xABu8; 32]);
+    let op_claim = post_raw(
+        &maker.bind_addr,
+        "/swap/claim_presig",
+        &format!(r#"{{"swap_id":"{v_hex}","btc_claim_dest_spk":"{}","btc_fee_sats":500}}"#, hex::encode(&dest_spk)),
+        Some("operator-secret"),
+    );
+    assert!(
+        op_claim.starts_with("HTTP/1.1 401"),
+        "claim_presig with only the operator token must be 401, got: {op_claim}"
+    );
+    // Positive controls: victim's own token funds victim; operator
+    // passes the propose auth gate (then fails field validation).
+    let own = post_raw(
+        &maker.bind_addr,
+        "/swap/fund",
+        &format!(r#"{{"swap_id":"{v_hex}","btc_funding_txid":"{txid}","btc_funding_vout":0}}"#),
+        Some(victim.participant_token.as_str()),
+    );
+    assert!(own.starts_with("HTTP/1.1 200"), "victim's own fund must succeed, got: {own}");
+    let op_propose = post_raw(&maker.bind_addr, "/swap/propose", "{}", Some("operator-secret"));
+    assert!(
+        !op_propose.starts_with("HTTP/1.1 401"),
+        "propose with operator token must pass auth, got: {op_propose}"
+    );
+    maker.stop();
+}
+
+/// Attack (B-2): non-ASCII bytes straddling byte 7 of the
+/// Authorization header must not panic the worker; the request is
+/// handled normally (quote needs no auth) and later requests work.
+#[test]
+fn attack_nonascii_authorization_header_must_not_panic_daemon() {
+    let mut maker = MakerSwapServer::start("127.0.0.1:0", test_maker_config()).expect("start maker");
+    let mut req: Vec<u8> = Vec::new();
+    req.extend_from_slice(b"GET /swap/quote HTTP/1.1\r\nHost: x\r\nAuthorization: aaaaaa");
+    req.extend_from_slice(&[0xC3, 0xA9]); // 'é', straddles byte 7
+    req.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
+    let mut s = TcpStream::connect(&maker.bind_addr).expect("connect maker");
+    s.write_all(&req).expect("write raw request");
+    let mut raw = String::new();
+    s.read_to_string(&mut raw).expect("read response");
+    assert!(
+        raw.starts_with("HTTP/1.1 200"),
+        "garbage Authorization must not kill the request, got: {raw:?}"
+    );
+    let client = TakerSwapClient::new(maker.bind_addr.clone());
+    client.fetch_quote().expect("daemon must still serve after garbage header");
+    maker.stop();
+}
+
+/// Attack (B-5): the same BTC funding outpoint must not fund two
+/// swaps. The second claim is 409; a different vout is distinct.
+#[test]
+fn attack_same_btc_outpoint_must_not_fund_two_swaps() {
+    let mut maker = MakerSwapServer::start("127.0.0.1:0", test_maker_config()).expect("start maker");
+    let client = TakerSwapClient::new(maker.bind_addr.clone());
+    let first = propose_one(&client, b"outpoint-reuse-first-sighash");
+    let second = propose_one(&client, b"outpoint-reuse-second-sighash");
+    let txid = "cd".repeat(32);
+    let fund = |p: &mastercoin_swap::daemon::SwapProposalResponse, vout: u32| {
+        post_raw(
+            &maker.bind_addr,
+            "/swap/fund",
+            &format!(r#"{{"swap_id":"{}","btc_funding_txid":"{txid}","btc_funding_vout":{vout}}}"#, hex::encode(&p.swap_id)),
+            Some(p.participant_token.as_str()),
+        )
+    };
+    let r1 = fund(&first, 0);
+    assert!(r1.starts_with("HTTP/1.1 200"), "first outpoint claim must succeed, got: {r1}");
+    let r2 = fund(&second, 0);
+    assert!(
+        r2.starts_with("HTTP/1.1 409") && r2.contains("already claimed by another swap"),
+        "same (txid, vout) for a second swap must be 409, got: {r2}"
+    );
+    let r3 = fund(&second, 1);
+    assert!(r3.starts_with("HTTP/1.1 200"), "a different vout is a distinct outpoint, got: {r3}");
+    maker.stop();
+}
+
+/// Attack (B-4): with no BTC backend, register a fake funding
+/// outpoint, then register a valid refund presig over it. The
+/// journal phase must stay Proposed (funding was never verified or
+/// broadcast), not BtcFunded.
+#[test]
+fn attack_refund_presig_must_not_promote_unverified_funding_in_journal() {
+    use mastercoin_swap::daemon::verify_maker_share_conveyance;
+    use mastercoin_swap::journal::{SwapJournal, SwapPhase};
+    use mastercoin_swap::secp340::agg_internal_xonly;
+    use mastercoin_swap::taproot_leg::{
+        presign_refund_adaptor, BitcoinTaprootLeg, TaprootLockDescriptor,
+    };
+    use mastercoin_wire::tx::OutPoint;
+
+    let journal_dir = std::env::temp_dir().join(format!(
+        "mc-auth-attack-journal-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let live = MakerLiveBackend {
+        journal: Some(SwapJournal::open(&journal_dir).expect("open journal")),
+        btc_rpc: None,
+        xmr_rpc: None,
+        refund_sk: None,
+        xmr_view_sk_le: Some(test_view_sk_le()),
+        xmr_claim_dest_address: None,
+        btc_min_confs: 1,
+        xmr_min_confs: 10,
+        btc_fee_sats: 500,
+    };
+    let mut maker =
+        MakerSwapServer::start_with_live("127.0.0.1:0", test_maker_config(), live).expect("start maker");
+    let client = TakerSwapClient::new(maker.bind_addr.clone());
+    let quote = client.fetch_quote().expect("quote");
+    let (secret, t_secp, t_ed) = generate_adaptor_secret();
+    let (_, _, proof) =
+        prove_cross_curve_dleq(&secret, quote.context.as_bytes(), DEFAULT_DLEQ_ROUNDS)
+            .expect("prove dleq");
+    let sighash = sha256(b"refund-journal-phase-sighash");
+    let commitment = compute_swap_id(&t_secp, &t_ed, &sighash);
+    let taker_refund_sk = Scalar::from_be_bytes_mod_n(&sha256(b"auth-attack-taker-refund"));
+    let taker_refund_xonly = mul_g_ct(taker_refund_sk).x_only_bytes();
+    let proposal = client
+        .propose_swap(&commitment, &t_secp, &t_ed, &proof, &sighash, &taker_refund_xonly)
+        .expect("valid proposal");
+
+    let fake_txid = "f0".repeat(32);
+    let fund_resp = post_raw(
+        &maker.bind_addr,
+        "/swap/fund",
+        &format!(r#"{{"swap_id":"{}","btc_funding_txid":"{fake_txid}","btc_funding_vout":0}}"#, hex::encode(&proposal.swap_id)),
+        Some(proposal.participant_token.as_str()),
+    );
+    assert!(fund_resp.contains(r#""phase":"proposed""#), "unverified funding stays proposed, got: {fund_resp}");
+
+    let t_pt = mul_g_ct(secret.to_secp_scalar());
+    let agg_x = agg_internal_xonly(&quote.maker_internal_xonly, t_pt).expect("agg xonly");
+    let desc = TaprootLockDescriptor::derive_dual_refund(
+        quote.btc_network,
+        agg_x,
+        quote.maker_refund_xonly,
+        taker_refund_xonly,
+        quote.csv_refund_blocks,
+    )
+    .expect("derive descriptor");
+    let mut maker_refund_spk = vec![0x51u8, 0x20];
+    maker_refund_spk.extend_from_slice(&quote.maker_refund_xonly);
+    let leg = BitcoinTaprootLeg {
+        descriptor: desc,
+        funding_outpoint: OutPoint::from_display_hex(&fake_txid, 0).expect("outpoint"),
+        funding_amount_sats: quote.btc_amount_sats,
+        funding_confirmations: 0,
+        min_confs: 1,
+        claim_dest_script_pubkey: maker_refund_spk.clone(),
+        refund_dest_script_pubkey: maker_refund_spk,
+        fee_sats: 500,
+        adaptor_point: t_pt,
+        adaptor_presig: proposal.presig.clone(),
+        maker_refund_sk: None,
+        agg_internal_claim: true,
+    };
+    let refund_sighash = leg.refund_sighash().expect("refund sighash");
+    let maker_share =
+        verify_maker_share_conveyance(&proposal, quote.context.as_bytes()).expect("maker share");
+    let refund_presig = presign_refund_adaptor(
+        taker_refund_sk,
+        maker_share,
+        &refund_sighash,
+        &sha256(b"refund-journal-phase-nonce"),
+    )
+    .expect("presign refund");
+    client
+        .submit_refund_presig(&proposal.swap_id, &taker_refund_xonly, &refund_presig)
+        .expect("valid refund presig must register");
+
+    let journal = SwapJournal::open(&journal_dir).expect("reopen journal");
+    let rec = journal.load(&proposal.swap_id).expect("journal record exists");
+    assert_eq!(
+        rec.phase,
+        SwapPhase::Proposed,
+        "refund_presig must not promote unverified funding to BtcFunded"
+    );
+    maker.stop();
+    let _ = std::fs::remove_dir_all(&journal_dir);
 }

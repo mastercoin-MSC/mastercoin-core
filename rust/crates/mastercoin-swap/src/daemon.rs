@@ -93,7 +93,15 @@ const REQUEST_DEADLINE: Duration = Duration::from_secs(15);
 /// maker daemon refuses to listen there without an API bearer token.
 pub fn is_loopback_bind(bind_addr: &str) -> bool {
     let host = if let Some(rest) = bind_addr.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
+        // Bracketed form must be exactly `[host]` or `[host]:port`;
+        // trailing junk after `]` is not loopback.
+        let Some((h, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if !(tail.is_empty() || tail.starts_with(':')) {
+            return false;
+        }
+        h
     } else {
         bind_addr.rsplit_once(':').map(|(h, _)| h).unwrap_or(bind_addr)
     };
@@ -103,6 +111,15 @@ pub fn is_loopback_bind(bind_addr: &str) -> bool {
     host.parse::<std::net::IpAddr>()
         .map(|ip| ip.is_loopback())
         .unwrap_or(false)
+}
+
+/// A bearer/participant token must be a single header-safe word: no
+/// whitespace, control characters (CR/LF header injection), or
+/// non-ASCII bytes. Tokens failing this are treated as unset.
+fn valid_bearer_token(t: &str) -> bool {
+    !t.is_empty()
+        && t.bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'"')
 }
 
 fn ct_bytes_eq(a: &[u8], b: &[u8]) -> bool {
@@ -131,9 +148,13 @@ fn extract_bearer_token(headers: &str) -> Option<String> {
         };
         if name.trim().eq_ignore_ascii_case("authorization") {
             let v = value.trim();
-            if v.len() > 7 && v[..7].eq_ignore_ascii_case("bearer ") {
+            // Compare bytes, never slice `&str` at byte 7: `headers` is
+            // `from_utf8_lossy`, so a multi-byte char straddling byte 7
+            // would panic. Once the first 7 bytes are ASCII "bearer ",
+            // offset 7 is a char boundary.
+            if v.as_bytes().len() > 7 && v.as_bytes()[..7].eq_ignore_ascii_case(b"bearer ") {
                 let token = v[7..].trim();
-                if !token.is_empty() && !token.contains(char::is_whitespace) {
+                if valid_bearer_token(token) {
                     return Some(token.to_string());
                 }
             }
@@ -156,8 +177,10 @@ fn participant_matches(provided: Option<&str>, expected_hash: &[u8; 32]) -> bool
 
 /// Verify an observed `gettxout` result against the expected BTC lock
 /// terms before a swap may be marked funded: the UTXO exists (unspent),
-/// pays exactly the expected lock script, carries at least the quoted
-/// amount, and has at least `min_confs` (floor 1) confirmations.
+/// pays exactly the expected lock script, carries exactly the quoted
+/// amount (BIP-341 sighashes commit to the prevout amount, so an
+/// overfunded UTXO would make claim/refund signatures invalid), and
+/// has at least `min_confs` (floor 1) confirmations.
 fn check_btc_funding_txout(
     info: Option<&BitcoinTxOutInfo>,
     expected_spk: &[u8],
@@ -175,9 +198,9 @@ fn check_btc_funding_txout(
             info.script_pubkey_hex
         ));
     }
-    if info.value_sats < expected_sats {
+    if info.value_sats != expected_sats {
         return Err(format!(
-            "btc funding output underfunded: {} < {expected_sats} sats",
+            "btc funding output amount mismatch: {} != {expected_sats} sats (exact amount required)",
             info.value_sats
         ));
     }
@@ -1150,40 +1173,96 @@ impl MakerSwapState {
     /// endpoint (empty tokens are ignored, leaving auth unset).
     pub fn with_api_bearer_token(mut self, token: impl Into<String>) -> Self {
         let t = token.into();
-        self.api_bearer_token = if t.is_empty() { None } else { Some(t) };
+        // Whitespace/control/non-ASCII tokens can never be presented
+        // (extract_bearer_token rejects them), so treat them as unset
+        // rather than locking the operator out permanently.
+        self.api_bearer_token = if valid_bearer_token(&t) { Some(t) } else { None };
         self
     }
 
-    /// Whether a mutating request carrying `bearer` may proceed: with
-    /// no operator token configured the daemon is loopback-only (see
-    /// `start_inner`) and local callers are trusted; with a token, the
-    /// operator token or the named swap's participant token must match.
-    fn mutating_authorized(&self, bearer: Option<&str>, body: &str) -> bool {
+    /// Operator-only authorization (propose endpoints create new
+    /// swaps, so a participant token must never authorize them).
+    fn operator_authorized(&self, bearer: Option<&str>) -> bool {
         let Some(expected) = self.api_bearer_token.as_deref() else {
             return true;
+        };
+        bearer_matches(bearer, expected)
+    }
+
+    /// Whether `bearer` may mutate exactly record `target`: with no
+    /// operator token configured the daemon is loopback-only (see
+    /// `start_inner`) and local callers are trusted; with a token,
+    /// the operator token or `target`'s own participant token must
+    /// match. Never consults any other record.
+    fn swap_authorized(&self, bearer: Option<&str>, target: &[u8; 32]) -> bool {
+        let Some(expected) = self.api_bearer_token.as_deref() else {
+            return true; // loopback-trusted mode, no operator token set
         };
         if bearer_matches(bearer, expected) {
             return true;
         }
-        for key in ["swap_id", "proposal_id"] {
-            if let Some(id_hex) = extract_json_str(body, key) {
-                if let Ok(id_v) = hex::decode(&id_hex) {
-                    if id_v.len() == 32 {
-                        let id: [u8; 32] = id_v.try_into().unwrap();
-                        if let Some(hash) = self
-                            .records
-                            .get(&id)
-                            .and_then(|r| r.participant_token_hash)
-                        {
-                            if participant_matches(bearer, &hash) {
-                                return true;
-                            }
-                        }
-                    }
-                }
+        match self.records.get(target).and_then(|r| r.participant_token_hash) {
+            Some(hash) => participant_matches(bearer, &hash),
+            None => false,
+        }
+    }
+
+    /// Route-bound authorization for a mutating POST. `req_line`
+    /// selects exactly one target key — the same field the handler
+    /// itself extracts and mutates — so a second, attacker-chosen
+    /// id field naming a different swap can never authorize the
+    /// call. Conflicting `swap_id`/`proposal_id` values fail closed.
+    fn mutating_authorized(&self, bearer: Option<&str>, req_line: &str, body: &str) -> bool {
+        if self.operator_authorized(bearer) {
+            return true;
+        }
+        // Creation endpoints: operator token only (checked above).
+        if req_line.starts_with("POST /swap/propose ")
+            || req_line.starts_with("POST /swap/propose_shielded ")
+        {
+            return false;
+        }
+        let swap_id = extract_json_str(body, "swap_id")
+            .and_then(|h| hex::decode(&h).ok())
+            .and_then(|v| <[u8; 32]>::try_from(v.as_slice()).ok());
+        let proposal_id = extract_json_str(body, "proposal_id")
+            .and_then(|h| hex::decode(&h).ok())
+            .and_then(|v| <[u8; 32]>::try_from(v.as_slice()).ok());
+        if let (Some(a), Some(b)) = (swap_id, proposal_id) {
+            if a != b {
+                return false;
             }
         }
-        false
+        // settle_shielded resolves proposal_id, else swap_id, else a
+        // record whose shielded_swap_id matches; authorize the same
+        // resolved record the handler will mutate.
+        if req_line.starts_with("POST /swap/settle_shielded ") {
+            let Some(query) = proposal_id.or(swap_id) else {
+                return false;
+            };
+            let target = if self.records.contains_key(&query) {
+                query
+            } else if let Some((k, _)) = self
+                .records
+                .iter()
+                .find(|(_, r)| r.shielded_swap_id == Some(query))
+            {
+                *k
+            } else {
+                return false;
+            };
+            return self.swap_authorized(bearer, &target);
+        }
+        let target = if req_line.starts_with("POST /swap/lock_shielded ") {
+            proposal_id
+        } else {
+            // Every other mutating route is keyed by swap_id.
+            swap_id
+        };
+        match target {
+            Some(id) => self.swap_authorized(bearer, &id),
+            None => false,
+        }
     }
 
     pub fn with_asset_mode(mut self, mode: SwapAssetMode) -> Self {
@@ -1506,10 +1585,23 @@ impl MakerSwapServer {
         }
         let listener = TcpListener::bind(bind_addr)
             .map_err(|e| SwapError::Rpc(format!("bind {bind_addr}: {e}")))?;
-        let actual_addr = listener
+        let local = listener
             .local_addr()
-            .map_err(|e| SwapError::Rpc(format!("local_addr: {e}")))?
-            .to_string();
+            .map_err(|e| SwapError::Rpc(format!("local_addr: {e}")))?;
+        // Re-check the bound address: `localhost` is trusted by name
+        // above, but name resolution could land on a non-loopback IP.
+        if !local.ip().is_loopback()
+            && initial_state
+                .api_bearer_token
+                .as_deref()
+                .map(|t| t.is_empty())
+                .unwrap_or(true)
+        {
+            return Err(SwapError::Rpc(format!(
+                "refusing non-loopback bind {bind_addr} (resolved {local}) without an API bearer token"
+            )));
+        }
+        let actual_addr = local.to_string();
         listener
             .set_nonblocking(true)
             .map_err(|e| SwapError::Rpc(format!("set_nonblocking: {e}")))?;
@@ -1678,7 +1770,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
     if req_line.starts_with("POST ") && !req_line.starts_with("POST /swap/claim_presig ") {
         let authorized = {
             let st = state.lock().unwrap_or_else(|e| e.into_inner());
-            st.mutating_authorized(bearer.as_deref(), &body)
+            st.mutating_authorized(bearer.as_deref(), req_line, &body)
         };
         if !authorized {
             write_error(stream, "401 Unauthorized", "bearer token required");
@@ -2306,9 +2398,12 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         }
         rec.refund_presig = Some(refund_presig);
         let rec_clone = rec.clone();
+        // Only verified/broadcast BTC funding is BtcFunded; a merely
+        // registered (unverified or staged-unbroadcast) outpoint
+        // stays Proposed, matching POST /swap/fund.
         let phase = if rec_clone.xmr_lock_txid.is_some() {
             SwapPhase::XmrFunded
-        } else if rec_clone.btc_funding_txid.is_some() {
+        } else if rec_clone.btc_funding_broadcast {
             SwapPhase::BtcFunded
         } else {
             SwapPhase::Proposed
@@ -2721,19 +2816,22 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         // pins nothing.
         {
             let st = state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(rec) = st.records.get(&swap_id) {
-                let ok = match rec.participant_token_hash {
+            // Unknown swap: fail closed with 401 (never 404/400
+            // before auth), so existence/mode does not leak.
+            let ok = match st.records.get(&swap_id) {
+                Some(rec) => match rec.participant_token_hash {
                     Some(hash) => participant_matches(bearer.as_deref(), &hash),
-                    None => st.mutating_authorized(bearer.as_deref(), &body),
-                };
-                if !ok {
-                    write_error(
-                        stream,
-                        "401 Unauthorized",
-                        "swap participant token required for claim_presig",
-                    );
-                    return;
-                }
+                    None => st.swap_authorized(bearer.as_deref(), &swap_id),
+                },
+                None => false,
+            };
+            if !ok {
+                write_error(
+                    stream,
+                    "401 Unauthorized",
+                    "swap participant token required for claim_presig",
+                );
+                return;
             }
         }
         let req_fee_opt = extract_json_u64(&body, "btc_fee_sats");
@@ -3111,8 +3209,8 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         }
         // Verify claimed BTC funding on chain before it may mark the
         // swap funded. With a live bitcoind backend this is a hard
-        // check (UTXO exists, pays the expected lock script and at
-        // least the quoted amount, enough confirmations); failure
+        // check (UTXO exists, pays the expected lock script and
+        // exactly the quoted amount, enough confirmations); failure
         // rejects the call without recording anything. Without a
         // backend the outpoint is still recorded (the refund-presig
         // sighash binds to it) but never marked broadcast/funded, so
@@ -3174,6 +3272,32 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 return;
             }
         }
+        // One BTC funding outpoint funds exactly one swap: two
+        // proposals can share a lock script, so the same confirmed
+        // UTXO must never mark a second swap funded.
+        if let Some(ref new_btc_txid) = btc_txid {
+            let effective_vout = btc_vout.or_else(|| {
+                st.records.get(&swap_id).and_then(|r| r.btc_funding_vout)
+            });
+            let claimed = st.records.iter().any(|(k, r)| {
+                k != &swap_id
+                    && r.btc_funding_txid.as_deref() == Some(new_btc_txid.as_str())
+                    && match (r.btc_funding_vout, effective_vout) {
+                        (Some(a), Some(b)) => a == b,
+                        // Unknown vout on either side: same txid is
+                        // not provably a distinct outpoint.
+                        _ => true,
+                    }
+            });
+            if claimed {
+                write_error(
+                    stream,
+                    "409 Conflict",
+                    "btc funding outpoint already claimed by another swap",
+                );
+                return;
+            }
+        }
         let Some(rec) = st.records.get_mut(&swap_id) else {
             write_error(stream, "404 Not Found", "unknown swap_id");
             return;
@@ -3224,6 +3348,21 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                     "409 Conflict",
                     "xmr_lock_txid already recorded for swap",
                 );
+                return;
+            }
+        }
+        // Heights are pinned once recorded (checked before any
+        // mutation below): overwriting them would break Monero
+        // scanning or trick CSV/refund timing.
+        if let (Some(existing), Some(new_h)) = (rec.xmr_restore_height, xmr_height) {
+            if existing != new_h {
+                write_error(stream, "409 Conflict", "xmr_restore_height already recorded for swap");
+                return;
+            }
+        }
+        if let (Some(existing), Some(new_h)) = (rec.btc_funding_height, btc_height) {
+            if existing != new_h {
+                write_error(stream, "409 Conflict", "btc_funding_height already recorded for swap");
                 return;
             }
         }
@@ -4444,7 +4583,7 @@ impl TakerSwapClient {
     /// swap's participant token when one is known.
     pub fn with_bearer_token(mut self, token: impl Into<String>) -> Self {
         let t = token.into();
-        self.bearer_token = if t.is_empty() { None } else { Some(t) };
+        self.bearer_token = if valid_bearer_token(&t) { Some(t) } else { None };
         self
     }
 
@@ -4452,8 +4591,11 @@ impl TakerSwapClient {
     /// earlier propose response) for `swap_id`, e.g. on a fresh client
     /// that did not itself call `propose_swap`.
     pub fn with_participant_token(self, swap_id: &[u8; 32], token: impl Into<String>) -> Self {
-        if let Ok(mut m) = self.participant_tokens.lock() {
-            m.insert(*swap_id, token.into());
+        let t = token.into();
+        if valid_bearer_token(&t) {
+            if let Ok(mut m) = self.participant_tokens.lock() {
+                m.insert(*swap_id, t);
+            }
         }
         self
     }
@@ -4483,6 +4625,16 @@ impl TakerSwapClient {
     }
 
     fn http_call_with_token(&self, method: &str, path: &str, body: Option<&str>, token: Option<&str>) -> Result<(u16, String), SwapError> {
+        // Never interpolate an unvalidated token into a header line:
+        // a maker-supplied participant_token with CR/LF would inject
+        // arbitrary headers into every later taker request.
+        if let Some(t) = token {
+            if !t.is_empty() && !valid_bearer_token(t) {
+                return Err(SwapError::Rpc(
+                    "refusing to send bearer token with whitespace/control/non-ASCII characters".to_string(),
+                ));
+            }
+        }
         let mut stream =
             connect_tcp_or_socks5(&self.maker_addr, self.socks5_proxy.as_deref(), 60_000)?;
         let payload = body.unwrap_or("");
@@ -4735,6 +4887,11 @@ impl TakerSwapClient {
             zeroize_bytes(body.as_bytes_mut());
         }
         if let Ok(resp) = &parsed {
+            if !valid_bearer_token(&resp.participant_token) {
+                return Err(SwapError::Rpc(
+                    "maker conveyed participant_token with whitespace/control/non-ASCII characters".to_string(),
+                ));
+            }
             if let Ok(mut m) = self.participant_tokens.lock() {
                 m.insert(resp.swap_id, resp.participant_token.clone());
             }
@@ -5863,6 +6020,9 @@ mod auth_and_funding_tests {
         for a in ["0.0.0.0:18800", "[::]:18800", "192.168.1.5:18800", "example.com:18800"] {
             assert!(!is_loopback_bind(a), "{a} must not be loopback");
         }
+        // Attack: bracketed loopback with trailing junk.
+        assert!(!is_loopback_bind("[::1]junk:18800"));
+        assert!(!is_loopback_bind("[127.0.0.1]@evil:18800"));
     }
 
     #[test]
@@ -5880,6 +6040,15 @@ mod auth_and_funding_tests {
         let lower = "POST /x HTTP/1.1\r\nauthorization: bearer tok-abc";
         assert_eq!(extract_bearer_token(lower).as_deref(), Some("tok-abc"));
         assert_eq!(extract_bearer_token("POST /x HTTP/1.1\r\nHost: x"), None);
+        // Attack: multi-byte UTF-8 straddling byte 7 must not panic.
+        let mb = "GET /swap/quote HTTP/1.1\r\nAuthorization: aaaaaa\u{00e9}\r\nHost: x";
+        assert_eq!(extract_bearer_token(mb), None);
+        let repl = "GET /swap/quote HTTP/1.1\r\nAuthorization: \u{fffd}\u{fffd}\u{fffd}\r\nHost: x";
+        assert_eq!(extract_bearer_token(repl), None);
+        // Whitespace/control tokens are never valid credentials.
+        assert!(!valid_bearer_token("   "));
+        assert!(!valid_bearer_token("a\r\nInjected: 1"));
+        assert!(valid_bearer_token("tok-abc_123"));
     }
 
     #[test]
@@ -5902,10 +6071,106 @@ mod auth_and_funding_tests {
         // Attack: underfunded output.
         let short = BitcoinTxOutInfo { value_sats: 99_999, ..good.clone() };
         assert!(check_btc_funding_txout(Some(&short), &spk, 100_000, 1).is_err());
+        // Attack: overfunded by 1 sat (BIP-341 amount commitment).
+        let over = BitcoinTxOutInfo { value_sats: 100_001, ..good.clone() };
+        assert!(check_btc_funding_txout(Some(&over), &spk, 100_000, 1).is_err());
         // Attack: unconfirmed (mempool) output.
         let unconf = BitcoinTxOutInfo { confirmations: 0, ..good.clone() };
         assert!(check_btc_funding_txout(Some(&unconf), &spk, 100_000, 1).is_err());
         // Below the configured confirmation floor.
         assert!(check_btc_funding_txout(Some(&good), &spk, 100_000, 6).is_err());
+    }
+
+    fn dummy_record(token: &str) -> MakerSwapRecord {
+        MakerSwapRecord {
+            created_seq: 0,
+            created_at: Instant::now(),
+            t_secp: [2u8; 33],
+            t_ed: [3u8; 32],
+            claim_sighash: [4u8; 32],
+            btc_p2tr_address: String::new(),
+            btc_output_xonly: [5u8; 32],
+            xmr_lock_spend_pk: [6u8; 32],
+            maker_xmr_spend_pk: [7u8; 32],
+            maker_xmr_spend_share_le: [8u8; 32],
+            xmr_lock_address: String::new(),
+            xmr_lock_view_pk: [9u8; 32],
+            btc_internal_xonly: [10u8; 32],
+            agg_internal_claim: true,
+            presig: Bip340AdaptorPreSig {
+                r_compressed: [2u8; 33],
+                s_hat: [1u8; 32],
+                negated_t: false,
+            },
+            taker_refund_xonly: None,
+            refund_presig: None,
+            taker_msc1_address: None,
+            shielded_lock_in_progress: false,
+            shielded_swap_id: None,
+            shielded_expected_pool_id: None,
+            shielded_refund_epoch: None,
+            participant_token_hash: Some(participant_token_hash(token)),
+            claimed: false,
+            extracted_ed_verified: false,
+            btc_fund_in_progress: false,
+            live_claim_presig_issued: false,
+            btc_claim_dest_spk: None,
+            btc_claim_fee_sats: None,
+            staged_btc_funding_raw_hex: None,
+            btc_funding_broadcast: false,
+            btc_funding_txid: None,
+            btc_funding_vout: None,
+            btc_funding_height: None,
+            btc_claim_txid: None,
+            xmr_lock_txid: None,
+            xmr_restore_height: None,
+            xmr_sweep_txid: None,
+            adaptor_secret_be: None,
+        }
+    }
+
+    #[test]
+    fn cross_swap_authorization_is_route_bound() {
+        let cfg = MakerConfig {
+            internal_sk: Scalar::from_be_bytes_mod_n(&sha256(b"unit-auth-internal")),
+            refund_xonly: [7u8; 32],
+            xmr_view_pk: [8u8; 32],
+            xmr_lock_view_sk_le: None,
+            btc_network: TaprootNetwork::Signet,
+            xmr_network: crate::monero_leg::MoneroNetwork::Stagenet,
+            btc_amount_sats: 100_000,
+            xmr_amount_piconero: 500_000_000_000,
+            csv_refund_blocks: 144,
+            context: "unit-auth".to_string(),
+        };
+        let mut st = MakerSwapState::new(cfg).with_api_bearer_token("operator-secret");
+        let a_id = [0xAAu8; 32];
+        let v_id = [0xBBu8; 32];
+        st.records.insert(a_id, dummy_record("token-a"));
+        st.records.insert(v_id, dummy_record("token-v"));
+        let a_hex = hex::encode(&a_id);
+        let v_hex = hex::encode(&v_id);
+
+        // Attack: A's token + victim swap_id + own proposal_id.
+        let confused = format!(r#"{{"swap_id":"{v_hex}","proposal_id":"{a_hex}"}}"#);
+        assert!(!st.mutating_authorized(Some("token-a"), "POST /swap/fund HTTP/1.1", &confused));
+        // Attack: A's token directly on victim.
+        let direct = format!(r#"{{"swap_id":"{v_hex}"}}"#);
+        assert!(!st.mutating_authorized(Some("token-a"), "POST /swap/fund HTTP/1.1", &direct));
+        // Attack: participant token escalates to propose.
+        let propose = format!(r#"{{"proposal_id":"{a_hex}"}}"#);
+        assert!(!st.mutating_authorized(Some("token-a"), "POST /swap/propose HTTP/1.1", &propose));
+        assert!(!st.mutating_authorized(Some("token-a"), "POST /swap/propose_shielded HTTP/1.1", &propose));
+        // Legitimate: own token on own swap; operator anywhere.
+        let own = format!(r#"{{"swap_id":"{a_hex}"}}"#);
+        assert!(st.mutating_authorized(Some("token-a"), "POST /swap/fund HTTP/1.1", &own));
+        assert!(st.mutating_authorized(Some("operator-secret"), "POST /swap/propose HTTP/1.1", "{}"));
+        assert!(st.mutating_authorized(Some("operator-secret"), "POST /swap/fund HTTP/1.1", &direct));
+        // lock_shielded is proposal_id-bound: A's token must not
+        // authorize the victim via a smuggled swap_id.
+        let shielded_confused = format!(r#"{{"swap_id":"{a_hex}","proposal_id":"{v_hex}"}}"#);
+        assert!(!st.mutating_authorized(Some("token-a"), "POST /swap/lock_shielded HTTP/1.1", &shielded_confused));
+        let shielded_own = format!(r#"{{"proposal_id":"{a_hex}"}}"#);
+        assert!(st.mutating_authorized(Some("token-a"), "POST /swap/lock_shielded HTTP/1.1", &shielded_own));
     }
 }
