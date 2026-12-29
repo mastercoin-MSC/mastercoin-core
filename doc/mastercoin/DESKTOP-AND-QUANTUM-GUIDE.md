@@ -113,7 +113,9 @@ Even before `QSB_BLOCK` activates on mainnet — and even under a conservative p
 2. **Pre-Bind a Pure-SHA256 `HashMerkle` Recovery Root on L1 (`MCQR` v1):**
    - Generate a `100%` hash-based `WOTS+-SHA256` Merkle keypair (zero ECC, zero RSA, zero lattice assumptions) and bind your L1 address (`vin[0]`) to its 32-byte public root via mainnet-live Type 200 `AnyData`:
      ```sh
-     mastercoin-tx pq-keygen --seed-file /path/to/pq_master_seed.key --height 6
+     mastercoin-tx pq-keygen --seed-file /path/to/pq_master_seed.key --height 6 --create-leaf-registry
+     # Re-running keygen without --create-leaf-registry only prints the root.
+     # Creating a registry for a key that has already signed resurrects its leaves.
      mastercoin-tx build-pq-recovery-bind \
        --pq-root <64_HEX_MERKLE_ROOT> \
        --utxo <TXID:VOUT:SATS:KIND:WIF> \

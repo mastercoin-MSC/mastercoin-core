@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{compiler_fence, Ordering};
 
 use mastercoin_escrow::privacy::fill_os_random;
@@ -21,6 +21,7 @@ use mastercoin_escrow::{
 use mastercoin_tx::crypto::{secp_point_from_scalar, SecretKey};
 use mastercoin_wire::address::{Address, Network};
 use mastercoin_wire::hex;
+use mastercoin_wire::single_use::SingleUseStore;
 use mastercoin_wire::tx::{OutPoint, Transaction, MAX_MONEY_SATS};
 
 const MAX_SECRET_FILE_BYTES: usize = 4096;
@@ -130,6 +131,7 @@ fn print_usage() {
          \x20 oracle-attest (--wif <wif> | --wif-file <path>)\n\
          \x20               (--nonce-hex <64hex> | --nonce-file <path>)\n\
          \x20               --announcement-file <path> --outcome <str>\n\
+         \x20               [--nonce-registry <path>] [--create-nonce-registry]\n\
          \x20 oracle-verify --announcement-file <path> --attestation-file <path>\n\
          \x20 oracle-quorum-point --threshold <t> --announcements <f1,f2,...>\n\
          \x20                     --indices <i1,i2,...> --outcome <str>\n\
@@ -544,26 +546,57 @@ fn cmd_oracle_announce(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_oracle_attest(args: &[String]) -> Result<(), String> {
+    // `--create-nonce-registry` is a valueless explicit-create switch (mirrors
+    // mastercoin-wot blind-sign); strip it before the value-taking parser runs.
+    let create_registry = args.iter().any(|a| a == "--create-nonce-registry");
+    let filtered: Vec<String> = args
+        .iter()
+        .filter(|a| a.as_str() != "--create-nonce-registry")
+        .cloned()
+        .collect();
     let flags = parse_flags(
-        args,
+        &filtered,
         &[
             "--wif",
             "--wif-file",
             "--nonce-hex",
             "--nonce-file",
+            "--nonce-registry",
             "--announcement-file",
             "--outcome",
         ],
     )?;
     let sk = load_wif(&flags)?;
     let nonce_sk = load_nonce_scalar(&flags)?.ok_or("missing --nonce-hex or --nonce-file")?;
+    // Persistent nonce-burn registry, bound to the oracle pubkey: explicit
+    // --nonce-registry, else canonical (by oracle pubkey) in the nonce file's
+    // directory. Inline --nonce-hex requires the explicit path. A missing
+    // registry refuses unless --create-nonce-registry was given (#482 SR-2).
+    let oracle_pk = sk.compressed_pubkey();
+    let registry_path = if let Some(p) = flags.get("--nonce-registry") {
+        PathBuf::from(p)
+    } else if let Some(nonce_file) = flags.get("--nonce-file") {
+        let dir = Path::new(nonce_file)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        SingleUseStore::issuer_registry_path(dir, &oracle_pk)
+    } else {
+        return Err("--nonce-registry <path> is required when --nonce-hex is inline (oracle nonce burn must persist across restarts)".to_string());
+    };
+    let store = if create_registry && !registry_path.exists() {
+        SingleUseStore::create_for_issuer(&registry_path, oracle_pk)
+    } else {
+        SingleUseStore::open_for_issuer(&registry_path, oracle_pk)
+    }
+    .map_err(|e| e.to_string())?;
     let ann_txt = read_bounded_utf8(
         Path::new(req(&flags, "--announcement-file")?),
         MAX_DLC_JSON_BYTES,
     )?;
     let ann = OracleAnnouncement::from_json(&ann_txt)?;
     let outcome = req(&flags, "--outcome")?;
-    let att = OracleAttestation::sign(&ann, nonce_sk.as_bytes(), &sk, outcome)?;
+    let att = OracleAttestation::sign_guarded(&store, &ann, nonce_sk.as_bytes(), &sk, outcome)?;
     println!("{}", att.to_json());
     Ok(())
 }

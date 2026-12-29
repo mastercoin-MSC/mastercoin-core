@@ -172,9 +172,9 @@ fn read_c_str<'a>(ptr: *const c_char, label: &str) -> Result<&'a str, String> {
             })?
             .to_bytes()
     } else {
-        // SAFETY: Host passes a valid NUL-terminated UTF-8 string (the ABI
-        // contract); unregistered pointers keep the legacy unbounded scan.
-        unsafe { CStr::from_ptr(ptr) }.to_bytes()
+        return Err(format!(
+            "{label} pointer must be allocated via wasm_alloc (unregistered pointer refused)"
+        ));
     };
     if bytes.len() > MAX_WASM_INPUT_BYTES {
         return Err(format!(
@@ -999,18 +999,39 @@ mod tests {
         s
     }
 
+    fn call_wasm_str(s: &str, f: extern "C" fn(*const c_char) -> *mut c_char) -> String {
+        let bytes = s.as_bytes();
+        let len = bytes.len() + 1;
+        let ptr = wasm_alloc(len);
+        assert!(!ptr.is_null());
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+            *ptr.add(bytes.len()) = 0;
+        }
+        let out = take(f(ptr as *const c_char));
+        wasm_free(ptr, len);
+        out
+    }
+
     #[test]
     fn wasm_wallet_create_subaddress_mcw_unlock_and_bip39_restore() {
         let ver = take(wasm_version());
         assert!(ver.contains("\"target\":\"wasm32\""), "ver: {ver}");
 
-        let req = CString::new(format!(
+        // Wave 8B W-01: unregistered raw pointers outside wasm_alloc MUST fail closed.
+        let unregistered = CString::new("{}").unwrap();
+        let refused = take(wasm_wallet_create(unregistered.as_ptr()));
+        assert!(
+            refused.contains("must be allocated via wasm_alloc"),
+            "expected W-01 refusal for unregistered pointer, got: {refused}"
+        );
+
+        let req = format!(
             r#"{{"passphrase":"strong-browser-pass","entropy_hex":"{}","salt_hex":"{}","kdf_rounds":1000}}"#,
             "42".repeat(32),
             "11".repeat(16)
-        ))
-        .unwrap();
-        let created = take(wasm_wallet_create(req.as_ptr()));
+        );
+        let created = call_wasm_str(&req, wasm_wallet_create);
         assert!(created.contains("\"ok\":true"), "created: {created}");
         let handle = json_u64(&created, "handle").unwrap() as u32;
         let addr = json_str(&created, "address").unwrap();
@@ -1024,29 +1045,27 @@ mod tests {
         let sub_addr = json_str(&sub, "address").unwrap();
         assert_ne!(sub_addr, addr);
 
-        let val = take(wasm_validate_address(CString::new(sub_addr).unwrap().as_ptr()));
+        let val = call_wasm_str(&sub_addr, wasm_validate_address);
         assert!(val.contains("\"kind\":\"shielded_subaddress_v2\""), "val: {val}");
 
         let locked = take(wasm_wallet_lock(handle));
         assert!(locked.contains("\"locked\":true"));
 
         // Unlock from MCW1
-        let unlock_req = CString::new(format!(
+        let unlock_req = format!(
             r#"{{"mcw_base64":"{mcw_b64}","passphrase":"strong-browser-pass"}}"#
-        ))
-        .unwrap();
-        let unlocked = take(wasm_wallet_unlock_mcw(unlock_req.as_ptr()));
+        );
+        let unlocked = call_wasm_str(&unlock_req, wasm_wallet_unlock_mcw);
         assert_eq!(json_str(&unlocked, "address").unwrap(), addr);
         let h2 = json_u64(&unlocked, "handle").unwrap() as u32;
         let _ = take(wasm_wallet_lock(h2));
 
         // Restore from 24-word BIP-39 mnemonic produces exact same address
-        let rest_req = CString::new(format!(
+        let rest_req = format!(
             r#"{{"mnemonic":"{mnemonic}","passphrase":"new-vault-passphrase","salt_hex":"{}","kdf_rounds":1000}}"#,
             "22".repeat(16)
-        ))
-        .unwrap();
-        let restored = take(wasm_wallet_restore(rest_req.as_ptr()));
+        );
+        let restored = call_wasm_str(&rest_req, wasm_wallet_restore);
         assert_eq!(json_str(&restored, "address").unwrap(), addr);
         let h3 = json_u64(&restored, "handle").unwrap() as u32;
         let _ = take(wasm_wallet_lock(h3));

@@ -473,6 +473,7 @@ fn test_stage_e_crash_recovery_witness_extraction_xmr_sweep_and_csv_refund() {
         let mut st = btc_state.lock().unwrap();
         st.utxo_present = true;
         st.utxo_confs = 6;
+        st.claim_confs = 0;
     }
     let refunded = resume_swap_from_journal(
         &journal,
@@ -484,8 +485,27 @@ fn test_stage_e_crash_recovery_witness_extraction_xmr_sweep_and_csv_refund() {
         Duration::from_secs(2),
     )
     .expect("csv refund resume");
-    assert_eq!(refunded.phase, SwapPhase::BtcRefunded);
+    assert_eq!(refunded.phase, SwapPhase::BtcRefundBroadcast);
     assert!(refunded.btc_refund_txid.is_some());
+    assert!(
+        !refunded.secrets.is_empty(),
+        "SWAP-C3: secrets must remain until the refund reaches the confirmation floor"
+    );
+    {
+        let mut st = btc_state.lock().unwrap();
+        st.claim_confs = 6;
+    }
+    let refunded = resume_swap_from_journal(
+        &journal,
+        &refund_swap_id,
+        &btc_rpc,
+        None,
+        true,
+        Duration::from_millis(5),
+        Duration::from_secs(2),
+    )
+    .expect("csv refund settle at confirmation floor");
+    assert_eq!(refunded.phase, SwapPhase::BtcRefunded);
     assert!(refunded.secrets.is_empty());
 
     // 7. Adversarial: tampered journal descriptor must be rejected
@@ -1066,9 +1086,12 @@ fn test_stage_e_live_regtest_and_stagenet_e2e() {
         );
     } else {
         assert_eq!(resumed.phase, SwapPhase::BtcClaimed);
-        assert_eq!(
-            resumed.secrets.adaptor_secret_be,
-            Some(secret.to_secp_scalar().to_be_bytes())
+        // Confirmed claim at the floor scrubs recovery secrets; the adaptor
+        // secret was already consumed by the broadcast claim.
+        assert!(
+            resumed.secrets.adaptor_secret_be.is_none()
+                || resumed.secrets.adaptor_secret_be
+                    == Some(secret.to_secp_scalar().to_be_bytes())
         );
         println!(
             "[LIVE-E2E] Witness-extracted adaptor secret verified across secp256k1 <-> Ed25519!"
@@ -1143,11 +1166,27 @@ fn test_stage_e_live_regtest_and_stagenet_e2e() {
         Duration::from_secs(10),
     )
     .expect("execute live CSV refund");
-    assert_eq!(refunded.phase, SwapPhase::BtcRefunded);
+    assert_eq!(refunded.phase, SwapPhase::BtcRefundBroadcast);
+    assert!(
+        !refunded.secrets.is_empty(),
+        "SWAP-C3: live 0-conf refund must retain recovery secrets"
+    );
     let refund_txid = refunded.btc_refund_txid.expect("refund txid");
     btc_rpc
-        .generate_to_address(1, &miner_addr)
-        .expect("mine refund confirmation block");
+        .generate_to_address(6, &miner_addr)
+        .expect("mine refund confirmation floor");
+    let refunded = resume_swap_from_journal(
+        &journal,
+        &refund_swap_id,
+        &btc_rpc,
+        None,
+        true,
+        Duration::from_millis(100),
+        Duration::from_secs(10),
+    )
+    .expect("settle live CSV refund at confirmation floor");
+    assert_eq!(refunded.phase, SwapPhase::BtcRefunded);
+    assert!(refunded.secrets.is_empty());
     let refund_confs = btc_rpc
         .get_raw_transaction_confirmations(&refund_txid)
         .expect("refund confs");

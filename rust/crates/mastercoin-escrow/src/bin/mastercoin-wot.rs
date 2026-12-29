@@ -107,26 +107,26 @@ fn print_usage() {
          \x20 mirror-sync --store <path> (--mirror <host:port> | --mirrors <m1,m2,...>)\n\
          \x20             [--socks5 <127.0.0.1:9050>] [--since <u64> | --cursors <path>] [--min-mirrors <N>]\n\
          \x20 pq-bind (--wif <wif> | --wif-file <path>) (--pq-seed-file <path> | --pq-seed-hex <64hex>)\n\
-         \x20         [--pq-height <1..10>] [--pq-leaf <u32>] --role <role> [--timestamp <u64>]\n\
+         \x20         [--pq-height <1..10>] [--pq-leaf <u32>] [--pq-registry <path>] [--create-pq-registry] --role <role> [--timestamp <u64>]\n\
          \x20 pq-rotate [--wif <wif> | --wif-file <path> | --pubkey <66hex>]\n\
-         \x20           (--prev-pq-seed-file <path> | --prev-pq-seed-hex <64hex>) [--prev-pq-height <1..10>] --prev-pq-leaf <u32>\n\
-         \x20           (--new-pq-seed-file <path> | --new-pq-seed-hex <64hex>) [--new-pq-height <1..10>] [--new-pq-leaf <u32>]\n\
-         \x20           --role <role> [--timestamp <u64>]\n\
+         \x20           (--prev-pq-seed-file <path> | --prev-pq-seed-hex <64hex>) [--prev-pq-height <1..10>] --prev-pq-leaf <u32> [--prev-pq-registry <path>]\n\
+         \x20           (--new-pq-seed-file <path> | --new-pq-seed-hex <64hex>) [--new-pq-height <1..10>] [--new-pq-leaf <u32>] [--new-pq-registry <path>]\n\
+         \x20           [--create-new-pq-registry] --role <role> [--timestamp <u64>]\n\
          \x20 pq-vouch [--wif <wif> | --wif-file <path> | --issuer <66hex>]\n\
-         \x20          (--pq-seed-file <path> | --pq-seed-hex <64hex>) [--pq-height <1..10>] --pq-leaf <u32>\n\
+         \x20          (--pq-seed-file <path> | --pq-seed-hex <64hex>) [--pq-height <1..10>] --pq-leaf <u32> [--pq-registry <path>] [--create-pq-registry]\n\
          \x20          --subject <66hex> [--subject-pq-root <64hex>] --role <role> --weight <1..100>\n\
          \x20          [--note <str> | --note-hash <64hex>] [--timestamp <u64>]\n\
          \x20 pq-revoke [--wif <wif> | --wif-file <path> | --issuer <66hex>]\n\
-         \x20           (--pq-seed-file <path> | --pq-seed-hex <64hex>) [--pq-height <1..10>] --pq-leaf <u32>\n\
+         \x20           (--pq-seed-file <path> | --pq-seed-hex <64hex>) [--pq-height <1..10>] --pq-leaf <u32> [--pq-registry <path>] [--create-pq-registry]\n\
          \x20           --subject <66hex> [--subject-pq-root <64hex>] --role <role>\n\
          \x20           [--reason <str> | --reason-hash <64hex>] [--timestamp <u64>]\n\
          \x20 bond-delegate (--wif <wif> | --wif-file <path>)\n\
-         \x20               [--pq-seed-file <path> | --pq-seed-hex <64hex>] [--pq-height <1..10>] [--pq-leaf <u32>]\n\
+         \x20               [--pq-seed-file <path> | --pq-seed-hex <64hex>] [--pq-height <1..10>] [--pq-leaf <u32>] [--pq-registry <path>] [--create-pq-registry]\n\
          \x20               --network <mainnet|testnet|signet|regtest> --bond-address <addr>\n\
          \x20               --operator <66hex> --role <role> --share-bps <1..10000>\n\
          \x20               [--timestamp <u64>] [--expires-at <u64>]\n\
          \x20 bond-revoke [--wif <wif> | --wif-file <path> | --bond-pubkey <66hex>]\n\
-         \x20             [--pq-seed-file <path> | --pq-seed-hex <64hex>] [--pq-height <1..10>] [--pq-leaf <u32>]\n\
+         \x20             [--pq-seed-file <path> | --pq-seed-hex <64hex>] [--pq-height <1..10>] [--pq-leaf <u32>] [--pq-registry <path>] [--create-pq-registry]\n\
          \x20             --network <mainnet|testnet|signet|regtest> --bond-address <addr>\n\
          \x20             --operator <66hex> --role <role> [--timestamp <u64>]\n\
          \x20 bond-credit --file <delegation.json> [--revocation-file <revocation.json>]\n\
@@ -1026,9 +1026,60 @@ fn load_optional_sk_or_pubkey(
     }
 }
 
+/// Open the WOTS+ leaf registry for `kp`: explicit registry flag, else the canonical
+/// `wots-leaf-registry-<pq_root>.wal` in the seed file's directory (derived from the
+/// root, never the seed filename, so a copied seed in that same directory cannot
+/// bypass a spent leaf. A copy in another directory is a different registry path.
+/// Creation happens only with `--create-pq-registry`; a missing registry otherwise
+/// refuses instead of being silently recreated empty (#482 SR-2).
+fn open_pq_leaf_store(
+    flags: &BTreeMap<String, String>,
+    registry_flag: &str,
+    seed_file_flag: &str,
+    kp: &HashMerkleKeypair,
+    create: bool,
+) -> Result<SingleUseStore, String> {
+    let path = if let Some(p) = flags.get(registry_flag) {
+        PathBuf::from(p)
+    } else if let Some(seed_file) = flags.get(seed_file_flag) {
+        let dir = Path::new(seed_file)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        SingleUseStore::wots_leaf_registry_path(dir, &kp.root())
+    } else {
+        return Err(format!(
+            "{} <path> is required with an inline PQ seed (WOTS+ leaf pin must persist across restarts)",
+            registry_flag
+        ));
+    };
+    let root = kp.root();
+    if create && !path.exists() {
+        SingleUseStore::create_for_pq_root(&path, root)
+    } else {
+        SingleUseStore::open_for_pq_root(&path, root)
+    }
+    .map_err(|e| e.to_string())
+}
+
+fn strip_create_pq_registry(args: &[String]) -> (bool, Vec<String>) {
+    // `--create-new-pq-registry` is the pq-rotate spelling: creation applies
+    // only to the NEW key's registry, never the previous key's (#932 B-2).
+    let create = args
+        .iter()
+        .any(|a| a == "--create-pq-registry" || a == "--create-new-pq-registry");
+    let filtered = args
+        .iter()
+        .filter(|a| a.as_str() != "--create-pq-registry" && a.as_str() != "--create-new-pq-registry")
+        .cloned()
+        .collect();
+    (create, filtered)
+}
+
 fn cmd_pq_bind(args: &[String]) -> Result<(), String> {
+    let (create_registry, filtered) = strip_create_pq_registry(args);
     let flags = parse_flags(
-        args,
+        &filtered,
         &[
             "--wif",
             "--wif-file",
@@ -1036,6 +1087,7 @@ fn cmd_pq_bind(args: &[String]) -> Result<(), String> {
             "--pq-seed-hex",
             "--pq-height",
             "--pq-leaf",
+            "--pq-registry",
             "--role",
             "--timestamp",
         ],
@@ -1055,14 +1107,17 @@ fn cmd_pq_bind(args: &[String]) -> Result<(), String> {
     };
     let role = WotRole::parse(req_flag(&flags, "--role")?)?;
     let bound_at = parse_timestamp(&flags)?;
-    let binding = PqIdentityBinding::create_initial_at_leaf(&sk, &kp, pq_leaf, role, bound_at)?;
+    let store = open_pq_leaf_store(&flags, "--pq-registry", "--pq-seed-file", &kp, create_registry)?;
+    let binding =
+        PqIdentityBinding::create_initial_at_leaf_guarded(&store, &sk, &kp, pq_leaf, role, bound_at)?;
     println!("{}", binding.to_json());
     Ok(())
 }
 
 fn cmd_pq_rotate(args: &[String]) -> Result<(), String> {
+    let (create_registry, filtered) = strip_create_pq_registry(args);
     let flags = parse_flags(
-        args,
+        &filtered,
         &[
             "--wif",
             "--wif-file",
@@ -1071,10 +1126,12 @@ fn cmd_pq_rotate(args: &[String]) -> Result<(), String> {
             "--prev-pq-seed-hex",
             "--prev-pq-height",
             "--prev-pq-leaf",
+            "--prev-pq-registry",
             "--new-pq-seed-file",
             "--new-pq-seed-hex",
             "--new-pq-height",
             "--new-pq-leaf",
+            "--new-pq-registry",
             "--role",
             "--timestamp",
         ],
@@ -1104,7 +1161,28 @@ fn cmd_pq_rotate(args: &[String]) -> Result<(), String> {
     };
     let role = WotRole::parse(req_flag(&flags, "--role")?)?;
     let bound_at = parse_timestamp(&flags)?;
-    let binding = PqIdentityBinding::create_rotation_at_leaves(
+    // Each leaf is pinned in its own key's registry (#482 SR-2): the new leaf must
+    // not stay spendable through the new key's still-empty registry. The prev key
+    // is an existing live key, so its registry must already exist: creation is
+    // allowed only for the new key's registry, or a lost prev WAL would be
+    // silently recreated empty and resurrect spent leaves (#932 B-2).
+    let prev_store = open_pq_leaf_store(
+        &flags,
+        "--prev-pq-registry",
+        "--prev-pq-seed-file",
+        &prev_kp,
+        false,
+    )?;
+    let new_store = open_pq_leaf_store(
+        &flags,
+        "--new-pq-registry",
+        "--new-pq-seed-file",
+        &new_kp,
+        create_registry,
+    )?;
+    let binding = PqIdentityBinding::create_rotation_at_leaves_guarded_two_stores(
+        &prev_store,
+        &new_store,
         pk,
         opt_sk.as_ref(),
         &prev_kp,
@@ -1119,8 +1197,9 @@ fn cmd_pq_rotate(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_pq_vouch(args: &[String]) -> Result<(), String> {
+    let (create_registry, filtered) = strip_create_pq_registry(args);
     let flags = parse_flags(
-        args,
+        &filtered,
         &[
             "--wif",
             "--wif-file",
@@ -1129,6 +1208,7 @@ fn cmd_pq_vouch(args: &[String]) -> Result<(), String> {
             "--pq-seed-hex",
             "--pq-height",
             "--pq-leaf",
+            "--pq-registry",
             "--subject",
             "--subject-pq-root",
             "--role",
@@ -1164,7 +1244,9 @@ fn cmd_pq_vouch(args: &[String]) -> Result<(), String> {
         .map_err(|_| "invalid --weight (u8 overflow)".to_string())?;
     let note_hash = parse_hash_or_text(&flags, "--note", "--note-hash")?;
     let issued_at = parse_timestamp(&flags)?;
-    let att = PqWotAttestation::create_signed_at_leaf(
+    let store = open_pq_leaf_store(&flags, "--pq-registry", "--pq-seed-file", &kp, create_registry)?;
+    let att = PqWotAttestation::create_signed_at_leaf_guarded(
+        &store,
         issuer_pk,
         opt_sk.as_ref(),
         &kp,
@@ -1181,8 +1263,9 @@ fn cmd_pq_vouch(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_pq_revoke(args: &[String]) -> Result<(), String> {
+    let (create_registry, filtered) = strip_create_pq_registry(args);
     let flags = parse_flags(
-        args,
+        &filtered,
         &[
             "--wif",
             "--wif-file",
@@ -1191,6 +1274,7 @@ fn cmd_pq_revoke(args: &[String]) -> Result<(), String> {
             "--pq-seed-hex",
             "--pq-height",
             "--pq-leaf",
+            "--pq-registry",
             "--subject",
             "--subject-pq-root",
             "--role",
@@ -1218,7 +1302,9 @@ fn cmd_pq_revoke(args: &[String]) -> Result<(), String> {
     let role = WotRole::parse(req_flag(&flags, "--role")?)?;
     let reason_hash = parse_hash_or_text(&flags, "--reason", "--reason-hash")?;
     let issued_at = parse_timestamp(&flags)?;
-    let att = PqWotAttestation::create_signed_at_leaf(
+    let store = open_pq_leaf_store(&flags, "--pq-registry", "--pq-seed-file", &kp, create_registry)?;
+    let att = PqWotAttestation::create_signed_at_leaf_guarded(
+        &store,
         issuer_pk,
         opt_sk.as_ref(),
         &kp,
@@ -1235,8 +1321,9 @@ fn cmd_pq_revoke(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_bond_delegate(args: &[String]) -> Result<(), String> {
+    let (create_registry, filtered) = strip_create_pq_registry(args);
     let flags = parse_flags(
-        args,
+        &filtered,
         &[
             "--wif",
             "--wif-file",
@@ -1244,6 +1331,7 @@ fn cmd_bond_delegate(args: &[String]) -> Result<(), String> {
             "--pq-seed-hex",
             "--pq-height",
             "--pq-leaf",
+            "--pq-registry",
             "--network",
             "--bond-address",
             "--operator",
@@ -1263,6 +1351,9 @@ fn cmd_bond_delegate(args: &[String]) -> Result<(), String> {
     )?;
     if opt_kp.is_none() && flags.contains_key("--pq-leaf") {
         return Err("'--pq-leaf' requires '--pq-seed-file' or '--pq-seed-hex'".to_string());
+    }
+    if opt_kp.is_none() && (flags.contains_key("--pq-registry") || create_registry) {
+        return Err("'--pq-registry'/'--create-pq-registry' requires '--pq-seed-file' or '--pq-seed-hex'".to_string());
     }
     let pq_leaf = match flags.get("--pq-leaf") {
         Some(s) => parse_strict_cli_u32(s, "--pq-leaf")?,
@@ -1284,7 +1375,20 @@ fn cmd_bond_delegate(args: &[String]) -> Result<(), String> {
         Some(s) => Some(parse_strict_cli_u64(s, "--expires-at")?),
         None => None,
     };
-    let proof = BondDelegationProof::create_signed_at_leaf(
+    // A PQ-signed delegation must pin its leaf first (#932 B-1); ECDSA-only
+    // delegations have no WOTS+ leaf and stay store-free.
+    let store = match opt_kp.as_ref() {
+        Some(kp) => Some(open_pq_leaf_store(
+            &flags,
+            "--pq-registry",
+            "--pq-seed-file",
+            kp,
+            create_registry,
+        )?),
+        None => None,
+    };
+    let proof = BondDelegationProof::create_signed_at_leaf_guarded(
+        store.as_ref(),
         network,
         bond_addr,
         &sk,
@@ -1300,8 +1404,9 @@ fn cmd_bond_delegate(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_bond_revoke(args: &[String]) -> Result<(), String> {
+    let (create_registry, filtered) = strip_create_pq_registry(args);
     let flags = parse_flags(
-        args,
+        &filtered,
         &[
             "--wif",
             "--wif-file",
@@ -1310,6 +1415,7 @@ fn cmd_bond_revoke(args: &[String]) -> Result<(), String> {
             "--pq-seed-hex",
             "--pq-height",
             "--pq-leaf",
+            "--pq-registry",
             "--network",
             "--bond-address",
             "--operator",
@@ -1329,6 +1435,9 @@ fn cmd_bond_revoke(args: &[String]) -> Result<(), String> {
     if opt_kp.is_none() && flags.contains_key("--pq-leaf") {
         return Err("'--pq-leaf' requires '--pq-seed-file' or '--pq-seed-hex'".to_string());
     }
+    if opt_kp.is_none() && (flags.contains_key("--pq-registry") || create_registry) {
+        return Err("'--pq-registry'/'--create-pq-registry' requires '--pq-seed-file' or '--pq-seed-hex'".to_string());
+    }
     let pq_leaf = match flags.get("--pq-leaf") {
         Some(s) => parse_strict_cli_u32(s, "--pq-leaf")?,
         None => 0,
@@ -1338,7 +1447,18 @@ fn cmd_bond_revoke(args: &[String]) -> Result<(), String> {
     let operator_pk = parse_pubkey_33(req_flag(&flags, "--operator")?, "--operator")?;
     let role = WotRole::parse(req_flag(&flags, "--role")?)?;
     let revoked_at = parse_timestamp(&flags)?;
-    let rev = BondRevocationProof::create_signed_at_leaf(
+    let store = match opt_kp.as_ref() {
+        Some(kp) => Some(open_pq_leaf_store(
+            &flags,
+            "--pq-registry",
+            "--pq-seed-file",
+            kp,
+            create_registry,
+        )?),
+        None => None,
+    };
+    let rev = BondRevocationProof::create_signed_at_leaf_guarded(
+        store.as_ref(),
         network,
         bond_addr,
         opt_sk.as_ref(),
