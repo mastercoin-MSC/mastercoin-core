@@ -270,7 +270,7 @@ fn test_clearinghouse_security_bounds_ticket_expiry_json_overflow_and_tor_isolat
         1,
         1,
         100,
-        1_900_000_000,
+        1_800_001_800,
     )
     .unwrap();
     let overflow_fee_json = q
@@ -291,7 +291,7 @@ fn test_clearinghouse_security_bounds_ticket_expiry_json_overflow_and_tor_isolat
     book.insert_verified_ticket(&routes[0], ts, te, 1_800_000_000)
         .unwrap();
     assert_eq!(book.ticket_count(), 1);
-    assert_eq!(book.prune_expired_tickets(1_900_000_001), 1);
+    assert_eq!(book.prune_expired_tickets(1_800_001_801), 1);
     assert_eq!(book.ticket_count(), 0);
 
     // 4. MEDIUM: unique per-session Tor stream isolation tokens + override
