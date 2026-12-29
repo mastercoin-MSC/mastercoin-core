@@ -2,8 +2,10 @@ const CACHE = "mastercoin-pwa-v3";
 const ASSETS = [
   "./",
   "./index.html",
+  "./lookup.html",
   "./styles.css",
   "./app.js",
+  "./lookup.js",
   "./manifest.webmanifest",
   "./favicon.svg",
   "./mastercoin_wasm.wasm",
@@ -68,6 +70,11 @@ self.addEventListener("fetch", (ev) => {
         return await fetch(ev.request);
       } catch (_) {
         if (ev.request.mode === "navigate") {
+          const path = reqUrl.pathname.replace(/\/+$/, "");
+          if (path.endsWith("/lookup.html") || path.endsWith("/lookup")) {
+            const lookup = await cache.match(new Request("./lookup.html"));
+            if (lookup) return lookup;
+          }
           const index = await cache.match(new Request("./index.html"));
           if (index) return index;
         }

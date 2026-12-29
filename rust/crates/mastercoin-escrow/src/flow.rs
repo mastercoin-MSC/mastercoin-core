@@ -37,6 +37,7 @@ use crate::multisig::{
     assemble_p2sh_multisig_script_sig, estimate_p2sh_multisig_input_bytes, sign_p2sh_multisig_input,
     EscrowScript, EscrowTopology, PartialSig,
 };
+use crate::subscriptions::validate_class_c_recipient_address;
 
 /// Non-final sequence number required by Bitcoin consensus so `nLockTime` is enforced.
 pub const LOCKTIME_ENABLED_SEQUENCE: u32 = 0xFFFF_FFFE;
@@ -89,17 +90,35 @@ impl EscrowTerms {
         if self.agent_fee_amount > 0 && self.agent_fee_address.is_none() {
             return Err("agent_fee_address is required when agent_fee_amount > 0".to_string());
         }
-        if !networks_compatible(self.buyer_address.network, self.network)
-            || !networks_compatible(self.seller_address.network, self.network)
-        {
-            return Err("buyer_address and seller_address must match escrow network".to_string());
+        if self.refund_locktime == 0 {
+            return Err(
+                "refund_locktime must be non-zero so the pre-signed nLockTime refund is not immediately valid"
+                    .to_string(),
+            );
         }
+        let escrow_script = self.topology.to_escrow_script(self.network)?;
+        let escrow_spk = &escrow_script.script_pubkey;
+        validate_class_c_recipient_address(
+            &self.buyer_address,
+            self.network,
+            Some(escrow_spk),
+            "buyer_address",
+        )?;
+        validate_class_c_recipient_address(
+            &self.seller_address,
+            self.network,
+            Some(escrow_spk),
+            "seller_address",
+        )?;
         if let Some(ref fee_addr) = self.agent_fee_address {
-            if !networks_compatible(fee_addr.network, self.network) {
-                return Err("agent_fee_address must match escrow network".to_string());
-            }
+            validate_class_c_recipient_address(
+                fee_addr,
+                self.network,
+                Some(escrow_spk),
+                "agent_fee_address",
+            )?;
         }
-        self.topology.to_escrow_script(self.network)
+        Ok(escrow_script)
     }
 }
 
@@ -316,9 +335,12 @@ fn build_escrow_simple_send(
     if amount == 0 || amount > MAX_INT_8_BYTES {
         return Err("settlement leg amount must be in 1..=MAX_INT_8_BYTES".to_string());
     }
-    if !networks_compatible(recipient.network, escrow_script.address.network) {
-        return Err("recipient address network must match escrow network".to_string());
-    }
+    validate_class_c_recipient_address(
+        recipient,
+        escrow_script.address.network,
+        Some(&escrow_script.script_pubkey),
+        "recipient",
+    )?;
     if !networks_compatible(change_address.network, escrow_script.address.network) {
         return Err("change_address network must match escrow network".to_string());
     }
