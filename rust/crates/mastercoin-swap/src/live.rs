@@ -113,6 +113,82 @@ fn settle_refund_at_confirmation_floor(
     }
 }
 
+/// Which kind of spend of the funding outpoint a witness represents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpendKind {
+    /// 1-element Taproot key-path claim witness.
+    Claim,
+    /// 4-element dual-key CSV Tapscript refund witness bound to this
+    /// swap's exact refund script and control block.
+    Refund,
+    /// Anything else; never settle on it.
+    Other,
+}
+
+fn classify_spend_witness(
+    witness: &[Vec<u8>],
+    refund_script: &[u8],
+    control_block: &[u8],
+) -> SpendKind {
+    if witness.len() == 1 && is_taproot_schnorr_sig(&witness[0]) {
+        SpendKind::Claim
+    } else if witness.len() == 4
+        && is_taproot_schnorr_sig(&witness[0])
+        && is_taproot_schnorr_sig(&witness[1])
+        && witness[2] == refund_script
+        && witness[3] == control_block
+    {
+        SpendKind::Refund
+    } else {
+        SpendKind::Other
+    }
+}
+
+/// Fetch `spend_txid` and classify its funding-outpoint input witness.
+/// `None` on any lookup/parse/rebuild failure: callers must fail
+/// closed (keep waiting) rather than settle on an unknown spend.
+fn classify_spending_tx(
+    rec: &SwapJournalRecord,
+    btc_rpc: &BitcoinRpcClient,
+    spend_txid: &str,
+    block_hash: Option<&str>,
+) -> Option<SpendKind> {
+    let leg = rebuild_taproot_leg_from_journal(rec).ok()?;
+    let raw_hex = btc_rpc
+        .get_raw_transaction_hex_in_block(spend_txid, block_hash)
+        .ok()?;
+    let raw = hex::decode(&raw_hex).ok()?;
+    let tx = Transaction::deserialize(&raw).ok()?;
+    let inp = tx
+        .inputs
+        .iter()
+        .find(|i| i.previous_output == leg.funding_outpoint)
+        .or_else(|| tx.inputs.first())?;
+    Some(classify_spend_witness(
+        &inp.witness,
+        &leg.descriptor.refund_script,
+        leg.descriptor.control_block.as_slice(),
+    ))
+}
+
+/// Rediscover the transaction that actually spends the funding
+/// outpoint when it differs from a recorded (e.g. still 0-conf)
+/// `recorded_txid`. `None` when no different spend is found or the
+/// scan fails, so callers keep their previous waiting behaviour.
+fn rediscover_funding_spend(
+    rec: &SwapJournalRecord,
+    btc_rpc: &BitcoinRpcClient,
+    recorded_txid: &str,
+) -> Option<(String, Option<String>)> {
+    let funding_txid = rec.btc_funding_txid.as_deref().filter(|s| !s.is_empty())?;
+    let funding_vout = rec.btc_funding_vout.unwrap_or(0);
+    let start_h = rec.btc_funding_height.unwrap_or(0);
+    match btc_rpc.find_spending_txid_with_block(funding_txid, funding_vout, start_h) {
+        Ok(Some((txid, bhash))) if txid != recorded_txid => Some((txid, bhash)),
+        _ => None,
+    }
+}
+
 fn scrub_after_observed_spend(
     rec: &mut SwapJournalRecord,
     btc_rpc: &BitcoinRpcClient,
@@ -1004,8 +1080,51 @@ pub fn resume_swap_from_journal(
                     return Ok(rec);
                 }
                 Ok(None) => {
-                    journal.save(&rec)?;
-                    return Ok(rec);
+                    // The recorded refund is still below the floor
+                    // (incl. 0-conf). It may never confirm because a
+                    // different transaction actually spent the funding
+                    // outpoint (a replaced refund, or the counterparty's
+                    // claim winning the race). Rediscover the real
+                    // spend before waiting on the stale txid again.
+                    match rediscover_funding_spend(&rec, btc_rpc, &refund_txid) {
+                        Some((found_txid, found_bhash)) => match classify_spending_tx(
+                            &rec,
+                            btc_rpc,
+                            &found_txid,
+                            found_bhash.as_deref(),
+                        ) {
+                            Some(SpendKind::Refund) => {
+                                settle_refund_at_confirmation_floor(
+                                    &mut rec,
+                                    btc_rpc,
+                                    &found_txid,
+                                    found_bhash.as_deref(),
+                                )?;
+                                journal.save(&rec)?;
+                                return Ok(rec);
+                            }
+                            Some(SpendKind::Claim) => {
+                                // Counterparty claim, not our refund:
+                                // adopt it and fall through to the claim
+                                // recovery below. Never settle/scrub as
+                                // a refund on a claim spend.
+                                rec.btc_claim_txid = Some(found_txid);
+                                rec.btc_refund_txid = None;
+                                journal.save(&rec)?;
+                            }
+                            _ => {
+                                // Unknown/unclassifiable spend: fail
+                                // closed and keep waiting on the
+                                // recorded refund.
+                                journal.save(&rec)?;
+                                return Ok(rec);
+                            }
+                        },
+                        None => {
+                            journal.save(&rec)?;
+                            return Ok(rec);
+                        }
+                    }
                 }
                 Err(_) => {
                     // SWAP-H4 / eviction: lookup failed, fall through to
@@ -1054,6 +1173,40 @@ pub fn resume_swap_from_journal(
                 }
             }
         };
+
+        // Evicted taker claim rebroadcast: the recorded claim txid is
+        // unknown to the node (evicted from the mempool before it
+        // confirmed) while the funding UTXO is still unspent. The
+        // claim is deterministic from journaled state (funding
+        // outpoint, claim destination, fee, presig, adaptor secret),
+        // so rebuild and rebroadcast it instead of polling the missing
+        // txid until timeout. Never rebroadcast when the UTXO is
+        // already spent (the confirmation loop below rediscovers that
+        // spend), and never without a journaled presig: the rebuilt
+        // leg falls back to a dummy presig then, which must fail
+        // closed rather than broadcast a bogus claim.
+        if rec.btc_refund_txid.is_none() && spend_bhash.is_none() {
+            if let Some(claim_txid) = rec.btc_claim_txid.clone() {
+                let claim_unknown = claim_txid == spend_txid
+                    && btc_rpc
+                        .get_raw_transaction_confirmations_in_block(&claim_txid, None)
+                        .is_err();
+                if claim_unknown {
+                    let funding_txid = rec.btc_funding_txid.as_deref().unwrap_or_default();
+                    let funding_vout = rec.btc_funding_vout.unwrap_or(0);
+                    let still_unspent =
+                        matches!(btc_rpc.get_tx_out(funding_txid, funding_vout), Ok(Some(_)));
+                    if still_unspent && rec.presig.is_some() {
+                        if let Some(t_be) = rec.secrets.adaptor_secret_be {
+                            let rebroadcast = broadcast_taproot_claim(btc_rpc, &leg, &t_be)?;
+                            rec.btc_claim_txid = Some(rebroadcast.txid.clone());
+                            spend_txid = rebroadcast.txid;
+                            journal.save(&rec)?;
+                        }
+                    }
+                }
+            }
+        }
 
         let min_confs = effective_btc_sweep_min_confs(rec.btc_min_confs);
         let deadline = Instant::now() + timeout;
@@ -1363,10 +1516,14 @@ pub fn resume_swap_from_journal(
                 Some(txid) => {
                     // SWAP-H4: recorded claim txid lookup without block_hash
                     // fails on `-txindex=0`; fall back to a funding-height scan.
-                    if btc_rpc
-                        .get_raw_transaction_confirmations_in_block(txid, None)
-                        .is_ok()
-                    {
+                    // A recorded claim still at 0 confirmations gets the
+                    // same scan: it may be stale/replaced while a
+                    // different transaction actually spent the funding
+                    // outpoint and confirmed.
+                    if matches!(
+                        btc_rpc.get_raw_transaction_confirmations_in_block(txid, None),
+                        Ok(confs) if confs > 0
+                    ) {
                         (Some(txid.clone()), None)
                     } else {
                         let funding_txid = rec.btc_funding_txid.as_deref().unwrap_or_default();
@@ -1656,5 +1813,74 @@ pub fn extract_secret_from_shielded_pool_claim(
             return Err(SwapError::InsufficientConfirmations { have: 0, need: 1 });
         }
         thread::sleep(poll_interval);
+    }
+}
+
+#[cfg(test)]
+mod spend_classification_tests {
+    use super::{classify_spend_witness, SpendKind};
+
+    const SCRIPT: &[u8] = b"expected-refund-script";
+    const CB: &[u8] = b"expected-control-block";
+
+    #[test]
+    fn key_path_witness_classifies_as_claim() {
+        assert_eq!(
+            classify_spend_witness(&[vec![0xAA; 64]], SCRIPT, CB),
+            SpendKind::Claim
+        );
+        // 65-byte form is claim only with the SIGHASH_DEFAULT annex byte.
+        let mut sig65 = vec![0xAA; 65];
+        sig65[64] = 0x01;
+        assert_eq!(
+            classify_spend_witness(&[sig65], SCRIPT, CB),
+            SpendKind::Claim
+        );
+    }
+
+    #[test]
+    fn dual_key_refund_witness_classifies_as_refund_only_when_bound() {
+        let good = vec![
+            vec![0x11; 64],
+            vec![0x22; 64],
+            SCRIPT.to_vec(),
+            CB.to_vec(),
+        ];
+        assert_eq!(classify_spend_witness(&good, SCRIPT, CB), SpendKind::Refund);
+        // Attack: a 4-element witness carrying a DIFFERENT script or
+        // control block must never settle as this swap's refund.
+        let wrong_script = vec![
+            vec![0x11; 64],
+            vec![0x22; 64],
+            b"attacker-script".to_vec(),
+            CB.to_vec(),
+        ];
+        assert_eq!(
+            classify_spend_witness(&wrong_script, SCRIPT, CB),
+            SpendKind::Other
+        );
+        let wrong_cb = vec![
+            vec![0x11; 64],
+            vec![0x22; 64],
+            SCRIPT.to_vec(),
+            b"attacker-cb".to_vec(),
+        ];
+        assert_eq!(
+            classify_spend_witness(&wrong_cb, SCRIPT, CB),
+            SpendKind::Other
+        );
+    }
+
+    #[test]
+    fn malformed_witnesses_classify_as_other() {
+        assert_eq!(classify_spend_witness(&[], SCRIPT, CB), SpendKind::Other);
+        assert_eq!(
+            classify_spend_witness(&[vec![0xAA; 63]], SCRIPT, CB),
+            SpendKind::Other
+        );
+        assert_eq!(
+            classify_spend_witness(&[vec![0xAA; 64], vec![0xBB; 64]], SCRIPT, CB),
+            SpendKind::Other
+        );
     }
 }

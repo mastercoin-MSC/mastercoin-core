@@ -1,0 +1,810 @@
+//! Regression tests for swap crash-recovery rediscovery.
+//!
+//! NOTE: these tests use a faithful in-process Bitcoin JSON-RPC double
+//! (a real HTTP/1.1 JSON-RPC server speaking `gettxout`,
+//! `getrawtransaction`, `getrawmempool`, `getblock*` and
+//! `sendrawtransaction` against an explicit tx/UTXO model), NOT a real
+//! regtest `bitcoind`. No regtest node is available in the CI sandbox
+//! for this suite, so chain behaviour is modelled, not mined.
+//!
+//! Bugs covered:
+//! 1. A recorded refund/claim that is still 0-conf made recovery wait on
+//!    that txid forever instead of rediscovering the transaction that
+//!    actually spent the funding outpoint.
+//! 2. An evicted taker claim was never rebroadcast; recovery polled the
+//!    missing txid until timeout even though the funding UTXO was
+//!    still unspent and the claim could be rebuilt deterministically.
+//! 3. `POST /swap/refund_presig` journaled `BtcFunded` as soon as a
+//!    staged (signed but UNBROADCAST) funding txid existed.
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use mastercoin_swap::btc_rpc::BitcoinRpcClient;
+use mastercoin_swap::dleq::generate_adaptor_secret;
+use mastercoin_swap::journal::{
+    SwapJournal, SwapJournalRecord, SwapJournalSecrets, SwapPhase, SwapRole,
+    JOURNAL_SCHEMA_VERSION,
+};
+use mastercoin_swap::live::resume_swap_from_journal;
+use mastercoin_swap::monero_leg::MoneroNetwork;
+use mastercoin_swap::secp340::{bip340_adaptor_presign, mul_g_ct, taproot_tweak_seckey, Scalar};
+use mastercoin_swap::swap_leg::SwapLeg;
+use mastercoin_swap::taproot_leg::{
+    presign_refund_adaptor, BitcoinTaprootLeg, TaprootLockDescriptor, TaprootNetwork,
+};
+use mastercoin_wire::hash::sha256;
+use mastercoin_wire::{hex, OutPoint, Transaction, TxIn, TxOut};
+
+fn unique_temp_dir(tag: &str) -> std::path::PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("mc-{tag}-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+struct MockHttpServer {
+    addr: String,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockHttpServer {
+    fn start<F>(handler: F) -> Self
+    where
+        F: Fn(&str) -> String + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock rpc");
+        let addr = listener.local_addr().unwrap().to_string();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let handler = Arc::new(handler);
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = vec![0u8; 65536];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                        let resp_body = handler(body);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            addr,
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for MockHttpServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn json_str_arg(body: &str, idx: usize) -> Option<String> {
+    let p = body.find(r#""params":["#)?;
+    let slice = &body[p + 10..];
+    let mut cur = 0usize;
+    let mut i = 0usize;
+    let bytes = slice.as_bytes();
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end] != b'"' {
+                end += 1;
+            }
+            if cur == idx {
+                return Some(slice[start..end].to_string());
+            }
+            cur += 1;
+            i = end + 1;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Faithful-enough `bitcoind` RPC double: explicit tx table keyed by
+/// real computed txids, a mempool list, one tip block, and a funding
+/// UTXO that `sendrawtransaction` spends. A txid absent from the table
+/// behaves like an evicted/unknown tx on a `-txindex=0` node (RPC -5).
+#[derive(Default)]
+struct MockNode {
+    /// txid -> (raw_hex, confirmations)
+    txs: HashMap<String, (String, u64)>,
+    mempool: Vec<String>,
+    block_txids: Vec<String>,
+    block_hash: String,
+    height: u64,
+    utxo_present: bool,
+    utxo_spk_hex: String,
+    sendraw_count: usize,
+    sendraw_confs: u64,
+}
+
+fn spawn_mock_node(node: MockNode) -> (MockHttpServer, Arc<Mutex<MockNode>>) {
+    let state = Arc::new(Mutex::new(node));
+    let bg = state.clone();
+    let server = MockHttpServer::start(move |body| {
+        let mut st = bg.lock().unwrap();
+        if body.contains(r#""method":"gettxout""#) {
+            if st.utxo_present {
+                return format!(
+                    r#"{{"result":{{"confirmations":6,"value":0.00100000,"scriptPubKey":{{"hex":"{}"}}}},"error":null,"id":"m"}}"#,
+                    st.utxo_spk_hex
+                );
+            }
+            return r#"{"result":null,"error":null,"id":"m"}"#.to_string();
+        }
+        if body.contains(r#""method":"getrawtransaction""#) {
+            let txid = json_str_arg(body, 0).unwrap_or_default();
+            if let Some((raw_hex, confs)) = st.txs.get(&txid).cloned() {
+                if body.contains(",true") {
+                    return format!(
+                        r#"{{"result":{{"txid":"{txid}","confirmations":{confs}}},"error":null,"id":"m"}}"#
+                    );
+                }
+                return format!(r#"{{"result":"{raw_hex}","error":null,"id":"m"}}"#);
+            }
+            return r#"{"result":null,"error":{"code":-5,"message":"No such mempool or blockchain transaction"},"id":"m"}"#
+                .to_string();
+        }
+        if body.contains(r#""method":"getrawmempool""#) {
+            let ids: Vec<String> = st.mempool.iter().map(|id| format!(r#""{id}""#)).collect();
+            return format!(r#"{{"result":[{}],"error":null,"id":"m"}}"#, ids.join(","));
+        }
+        if body.contains(r#""method":"getblockcount""#) {
+            return format!(r#"{{"result":{},"error":null,"id":"m"}}"#, st.height);
+        }
+        if body.contains(r#""method":"getblockhash""#) {
+            return format!(r#"{{"result":"{}","error":null,"id":"m"}}"#, st.block_hash);
+        }
+        if body.contains(r#""method":"getblock""#) {
+            let ids: Vec<String> =
+                st.block_txids.iter().map(|id| format!(r#""{id}""#)).collect();
+            return format!(
+                r#"{{"result":{{"tx":[{}]}},"error":null,"id":"m"}}"#,
+                ids.join(",")
+            );
+        }
+        if body.contains(r#""method":"sendrawtransaction""#) {
+            let raw_hex = json_str_arg(body, 0).expect("raw tx hex");
+            let raw = hex::decode(&raw_hex).expect("valid raw tx hex");
+            let tx = Transaction::deserialize(&raw).expect("valid serialized tx");
+            let txid = tx.txid_hex();
+            let confs = st.sendraw_confs;
+            st.txs.insert(txid.clone(), (raw_hex, confs));
+            st.utxo_present = false;
+            st.sendraw_count += 1;
+            return format!(r#"{{"result":"{txid}","error":null,"id":"m"}}"#);
+        }
+        r#"{"result":null,"error":{"code":-32601,"message":"unknown"},"id":"m"}"#.to_string()
+    });
+    (server, state)
+}
+
+struct Fixture {
+    journal: SwapJournal,
+    journal_dir: std::path::PathBuf,
+    swap_id: [u8; 32],
+    record: SwapJournalRecord,
+    t_be: [u8; 32],
+    claim_txid: String,
+    claim_hex: String,
+    refund_a_txid: String,
+    refund_a_hex: String,
+    refund_b_txid: String,
+    refund_b_hex: String,
+    spk_hex: String,
+    block_hash: String,
+}
+
+fn refund_tx_hex_and_txid(
+    desc: &TaprootLockDescriptor,
+    funding: &OutPoint,
+    dest_spk: &[u8],
+    value: u64,
+) -> (String, String) {
+    let tx = Transaction {
+        version: 2,
+        inputs: vec![TxIn {
+            previous_output: funding.clone(),
+            script_sig: Vec::new(),
+            sequence: 2,
+            witness: vec![
+                vec![0x11u8; 64],
+                vec![0x22u8; 64],
+                desc.refund_script.clone(),
+                desc.control_block.to_vec(),
+            ],
+        }],
+        outputs: vec![TxOut {
+            value,
+            script_pubkey: dest_spk.to_vec(),
+        }],
+        lock_time: 0,
+    };
+    (tx.txid_hex(), hex::encode(&tx.serialize()))
+}
+
+fn build_fixture(tag: &str, role: SwapRole, phase: SwapPhase) -> Fixture {
+    let internal_sk = Scalar::from_be_bytes_mod_n(&sha256(b"redisc-internal"));
+    let maker_refund_sk = Scalar::from_be_bytes_mod_n(&sha256(b"redisc-maker-refund"));
+    let taker_refund_sk = Scalar::from_be_bytes_mod_n(&sha256(b"redisc-taker-refund"));
+    let maker_share_sk = Scalar::from_be_bytes_mod_n(&sha256(b"redisc-maker-share"));
+    let (secret, t_secp, t_ed) = generate_adaptor_secret();
+    let t_scalar = secret.to_secp_scalar();
+    let t_be = t_scalar.to_be_bytes();
+    let t_pt = mul_g_ct(t_scalar);
+
+    let desc = TaprootLockDescriptor::derive_dual_refund(
+        TaprootNetwork::Regtest,
+        mul_g_ct(internal_sk).x_only_bytes(),
+        mul_g_ct(maker_refund_sk).x_only_bytes(),
+        mul_g_ct(taker_refund_sk).x_only_bytes(),
+        2,
+    )
+    .expect("descriptor");
+
+    let funding_outpoint = OutPoint {
+        txid: sha256(b"redisc-funding"),
+        vout: 0,
+    };
+    let dest_spk: Vec<u8> = vec![0x51, 0x20].into_iter().chain([0xDDu8; 32]).collect();
+    let mut leg = BitcoinTaprootLeg {
+        descriptor: desc.clone(),
+        funding_outpoint: funding_outpoint.clone(),
+        funding_amount_sats: 100_000,
+        funding_confirmations: 6,
+        claim_dest_script_pubkey: dest_spk.clone(),
+        refund_dest_script_pubkey: dest_spk.clone(),
+        fee_sats: 500,
+        min_confs: 1,
+        adaptor_point: t_pt,
+        adaptor_presig: mastercoin_swap::secp340::Bip340AdaptorPreSig {
+            r_compressed: [0x02u8; 33],
+            s_hat: [0u8; 32],
+            negated_t: false,
+        },
+        maker_refund_sk: Some(maker_refund_sk),
+        agg_internal_claim: false,
+    };
+    let claim_sighash = leg.claim_sighash().unwrap();
+    let (tweaked_sk, _) = taproot_tweak_seckey(internal_sk, Some(&desc.merkle_root)).unwrap();
+    let presig =
+        bip340_adaptor_presign(tweaked_sk, t_pt, &claim_sighash, &sha256(b"redisc-nonce"))
+            .unwrap();
+    leg.adaptor_presig = presig.clone();
+
+    let maker_share_pt = mul_g_ct(maker_share_sk);
+    let refund_presig = presign_refund_adaptor(
+        taker_refund_sk,
+        maker_share_pt,
+        &leg.refund_sighash().unwrap(),
+        &sha256(b"redisc-refund-nonce"),
+    )
+    .unwrap();
+
+    let claim_art = leg.claim_with_secret(&t_be).expect("claim artifact");
+    let claim_hex = claim_art.txid_or_hex.clone();
+    let claim_tx =
+        Transaction::deserialize(&hex::decode(&claim_hex).unwrap()).expect("claim tx");
+    let claim_txid = claim_tx.txid_hex();
+
+    let (refund_a_txid, refund_a_hex) =
+        refund_tx_hex_and_txid(&desc, &funding_outpoint, &dest_spk, 99_500);
+    let (refund_b_txid, refund_b_hex) =
+        refund_tx_hex_and_txid(&desc, &funding_outpoint, &dest_spk, 99_400);
+
+    let journal_dir = unique_temp_dir(tag);
+    let journal = SwapJournal::open(&journal_dir).unwrap();
+    let swap_id = sha256(format!("redisc-{tag}").as_bytes());
+    let mut share_le = maker_share_sk.to_be_bytes();
+    share_le.reverse();
+    // Taker records carry `t` from inception and no maker spend share;
+    // maker records carry the share and learn `t` only from the claim.
+    let (adaptor_secret_be, xmr_spend_share_le) = match role {
+        SwapRole::Taker => (Some(t_be), None),
+        SwapRole::Maker => (None, Some(share_le)),
+    };
+    let record = SwapJournalRecord {
+        version: JOURNAL_SCHEMA_VERSION,
+        swap_id,
+        role,
+        phase,
+        btc_network: TaprootNetwork::Regtest,
+        xmr_network: MoneroNetwork::Stagenet,
+        btc_amount_sats: 100_000,
+        btc_fee_sats: 500,
+        btc_min_confs: 1,
+        csv_refund_blocks: 2,
+        xmr_amount_piconero: 1_000_000_000,
+        xmr_min_confs: 1,
+        btc_internal_xonly: mul_g_ct(internal_sk).x_only_bytes(),
+        btc_refund_xonly: mul_g_ct(maker_refund_sk).x_only_bytes(),
+        taker_refund_xonly: Some(mul_g_ct(taker_refund_sk).x_only_bytes()),
+        btc_p2tr_address: desc.address.clone(),
+        btc_output_xonly: desc.output_xonly,
+        t_secp,
+        t_ed,
+        claim_sighash,
+        presig: Some(presig),
+        refund_presig: Some(refund_presig),
+        maker_share_secp: Some(maker_share_pt.to_compressed_bytes()),
+        maker_xmr_spend_pk: None,
+        agg_internal_claim: false,
+        btc_funding_txid: Some(funding_outpoint.display_txid()),
+        btc_funding_vout: Some(0),
+        btc_funding_sats: Some(100_000),
+        btc_funding_height: Some(500),
+        btc_claim_txid: None,
+        btc_refund_txid: None,
+        btc_claim_dest_spk: Some(dest_spk.clone()),
+        btc_refund_dest_spk: Some(dest_spk),
+        xmr_lock_address: "55".repeat(47),
+        xmr_lock_spend_pk: [0x33u8; 32],
+        xmr_lock_view_pk: [0x11u8; 32],
+        xmr_lock_txid: Some("22".repeat(32)),
+        xmr_restore_height: Some(1),
+        xmr_claim_dest_address: None,
+        xmr_refund_dest_address: None,
+        xmr_sweep_txid: None,
+        xmr_refund_sweep_txid: None,
+        omni_property: None,
+        shielded_swap: None,
+        secrets: SwapJournalSecrets {
+            adaptor_secret_be,
+            xmr_view_sk_le: Some([0x22u8; 32]),
+            xmr_spend_share_le,
+            btc_internal_sk_be: Some(internal_sk.to_be_bytes()),
+            btc_refund_sk_be: Some(maker_refund_sk.to_be_bytes()),
+        },
+    };
+
+    Fixture {
+        journal,
+        journal_dir,
+        swap_id,
+        record,
+        t_be,
+        claim_txid,
+        claim_hex,
+        refund_a_txid,
+        refund_a_hex,
+        refund_b_txid,
+        refund_b_hex,
+        spk_hex: hex::encode(&desc.script_pubkey),
+        block_hash: "ab".repeat(32),
+    }
+}
+
+fn save_and_resume(
+    fx: &Fixture,
+    rpc_url: &str,
+    timeout: Duration,
+) -> Result<SwapJournalRecord, mastercoin_swap::swap_leg::SwapError> {
+    fx.journal.save(&fx.record).unwrap();
+    let btc_rpc = BitcoinRpcClient::new(rpc_url.to_string());
+    resume_swap_from_journal(
+        &fx.journal,
+        &fx.swap_id,
+        &btc_rpc,
+        None,
+        false,
+        Duration::from_millis(5),
+        timeout,
+    )
+}
+
+fn cleanup(fx: &Fixture) {
+    let _ = std::fs::remove_dir_all(&fx.journal_dir);
+}
+
+fn node_for(fx: &Fixture) -> MockNode {
+    MockNode {
+        block_hash: fx.block_hash.clone(),
+        height: 500,
+        utxo_spk_hex: fx.spk_hex.clone(),
+        ..Default::default()
+    }
+}
+
+/// Bug 1a: phase `BtcRefundBroadcast` with a recorded refund stuck at
+/// 0-conf must rediscover the refund that actually confirmed (a
+/// different txid spending the same funding outpoint, e.g. after the
+/// first broadcast was replaced), settle on THAT txid, and only then
+/// scrub secrets.
+#[test]
+fn maker_recorded_refund_0conf_rediscovers_confirmed_refund() {
+    let mut fx = build_fixture(
+        "refund-redisc",
+        SwapRole::Maker,
+        SwapPhase::BtcRefundBroadcast,
+    );
+    fx.record.btc_refund_txid = Some(fx.refund_a_txid.clone());
+    let mut node = node_for(&fx);
+    node.txs
+        .insert(fx.refund_a_txid.clone(), (fx.refund_a_hex.clone(), 0));
+    node.txs
+        .insert(fx.refund_b_txid.clone(), (fx.refund_b_hex.clone(), 6));
+    node.block_txids = vec![fx.refund_b_txid.clone()];
+    // Funding UTXO spent (by refund B); refund A is no longer in the
+    // mempool but a wallet/txindex lookup still reports it at 0 confs.
+    node.utxo_present = false;
+    let (server, _state) = spawn_mock_node(node);
+
+    let after = save_and_resume(&fx, &server.addr, Duration::from_secs(5))
+        .expect("resume must rediscover the confirmed refund spend");
+    assert_eq!(after.phase, SwapPhase::BtcRefunded);
+    assert_eq!(
+        after.btc_refund_txid.as_deref(),
+        Some(fx.refund_b_txid.as_str()),
+        "recovery must adopt the rediscovered spending txid, not the stale 0-conf one"
+    );
+    assert!(after.secrets.is_empty(), "floor reached: secrets scrubbed");
+    cleanup(&fx);
+}
+
+/// Bug 1a (adversarial): the rediscovered spend is the counterparty's
+/// confirmed key-path CLAIM racing our 0-conf refund. Recovery must
+/// NOT settle as `BtcRefunded` (that would scrub the maker's sweep
+/// secrets and lose the XMR); it must treat the spend as a claim and
+/// extract the adaptor secret.
+#[test]
+fn maker_recorded_refund_0conf_rediscovers_counterparty_claim_not_refund() {
+    let mut fx = build_fixture(
+        "refund-vs-claim",
+        SwapRole::Maker,
+        SwapPhase::BtcRefundBroadcast,
+    );
+    fx.record.btc_refund_txid = Some(fx.refund_a_txid.clone());
+    let mut node = node_for(&fx);
+    node.txs
+        .insert(fx.refund_a_txid.clone(), (fx.refund_a_hex.clone(), 0));
+    node.txs
+        .insert(fx.claim_txid.clone(), (fx.claim_hex.clone(), 6));
+    node.block_txids = vec![fx.claim_txid.clone()];
+    node.utxo_present = false;
+    let (server, _state) = spawn_mock_node(node);
+
+    let after = save_and_resume(&fx, &server.addr, Duration::from_secs(5))
+        .expect("resume must rediscover the claim spend");
+    assert_ne!(after.phase, SwapPhase::BtcRefunded);
+    assert_eq!(after.phase, SwapPhase::BtcClaimed);
+    assert_eq!(
+        after.btc_claim_txid.as_deref(),
+        Some(fx.claim_txid.as_str())
+    );
+    assert_eq!(
+        after.secrets.adaptor_secret_be,
+        Some(fx.t_be),
+        "adaptor secret must be extracted from the rediscovered claim"
+    );
+    cleanup(&fx);
+}
+
+/// Bug 1b: maker recovery with a recorded claim txid that is still
+/// 0-conf must rediscover the actual confirmed claim spend instead
+/// of polling the stale txid until timeout.
+#[test]
+fn maker_recorded_claim_0conf_rediscovers_confirmed_claim() {
+    let mut fx = build_fixture("claim-redisc", SwapRole::Maker, SwapPhase::XmrFunded);
+    // Stale recorded "claim": visible at 0 confs, never confirms.
+    fx.record.btc_claim_txid = Some(fx.refund_a_txid.clone());
+    let mut node = node_for(&fx);
+    node.txs
+        .insert(fx.refund_a_txid.clone(), (fx.refund_a_hex.clone(), 0));
+    node.txs
+        .insert(fx.claim_txid.clone(), (fx.claim_hex.clone(), 6));
+    node.block_txids = vec![fx.claim_txid.clone()];
+    node.utxo_present = false;
+    let (server, _state) = spawn_mock_node(node);
+
+    let after = save_and_resume(&fx, &server.addr, Duration::from_millis(1500))
+        .expect("resume must rediscover the confirmed claim, not time out on the stale one");
+    assert_eq!(after.phase, SwapPhase::BtcClaimed);
+    assert_eq!(
+        after.btc_claim_txid.as_deref(),
+        Some(fx.claim_txid.as_str())
+    );
+    assert_eq!(after.secrets.adaptor_secret_be, Some(fx.t_be));
+    cleanup(&fx);
+}
+
+/// Bug 2: the taker's own claim was broadcast before a crash and then
+/// evicted from the mempool (unknown to the node, funding UTXO still
+/// unspent). Recovery must rebroadcast the deterministically rebuilt
+/// claim instead of polling the missing txid until timeout.
+#[test]
+fn taker_evicted_claim_is_rebroadcast() {
+    let mut fx = build_fixture("taker-rebroadcast", SwapRole::Taker, SwapPhase::BtcClaimed);
+    fx.record.btc_claim_txid = Some(fx.claim_txid.clone());
+    let mut node = node_for(&fx);
+    // Claim absent from `txs`: getrawtransaction errors like an evicted
+    // tx on a `-txindex=0` node. Funding UTXO is still unspent.
+    node.utxo_present = true;
+    node.sendraw_confs = 6;
+    let (server, state) = spawn_mock_node(node);
+
+    let after = save_and_resume(&fx, &server.addr, Duration::from_millis(1500))
+        .expect("resume must rebroadcast the evicted taker claim");
+    assert_eq!(
+        state.lock().unwrap().sendraw_count,
+        1,
+        "exactly one claim rebroadcast expected"
+    );
+    assert_eq!(after.phase, SwapPhase::BtcClaimed);
+    assert_eq!(
+        after.btc_claim_txid.as_deref(),
+        Some(fx.claim_txid.as_str()),
+        "deterministic rebuild must reproduce the original claim txid"
+    );
+    cleanup(&fx);
+}
+
+/// Bug 2 guard: with no journaled claim presig the rebuilt leg would
+/// carry a dummy presig, so recovery must refuse to broadcast
+/// anything (fail closed) rather than send a bogus claim.
+#[test]
+fn taker_evicted_claim_without_presig_is_not_rebroadcast() {
+    let mut fx = build_fixture("taker-no-presig", SwapRole::Taker, SwapPhase::BtcClaimed);
+    fx.record.btc_claim_txid = Some(fx.claim_txid.clone());
+    fx.record.presig = None;
+    let mut node = node_for(&fx);
+    node.utxo_present = true;
+    node.sendraw_confs = 6;
+    let (server, state) = spawn_mock_node(node);
+
+    let res = save_and_resume(&fx, &server.addr, Duration::from_millis(300));
+    assert!(res.is_err(), "missing presig must fail closed, got {res:?}");
+    assert_eq!(
+        state.lock().unwrap().sendraw_count,
+        0,
+        "no transaction may be broadcast without a journaled presig"
+    );
+    cleanup(&fx);
+}
+
+/// Minimal BTC RPC double for the daemon's staged-funding flow:
+/// supports `create_and_sign_funding_tx` (create/fund/sign) plus
+/// `sendrawtransaction` of the prepared tx. Mirrors the double in
+/// `live_btc_xmr_swap_e2e.rs`, trimmed to this flow.
+fn spawn_daemon_btc_mock(
+    btc_amount_sats: u64,
+) -> (MockHttpServer, Arc<Mutex<(usize, usize, HashMap<String, String>)>>) {
+    use mastercoin_wire::address::Address;
+    // state: (prepare_count, send_count, prepared txid -> raw_hex)
+    let state = Arc::new(Mutex::new((0usize, 0usize, HashMap::<String, String>::new())));
+    let bg = state.clone();
+    let server = MockHttpServer::start(move |body| {
+        let mut st = bg.lock().unwrap();
+        if body.contains(r#""method":"getblockcount""#) {
+            return r#"{"result":850000,"error":null,"id":"m"}"#.to_string();
+        }
+        if body.contains(r#""method":"createrawtransaction""#) {
+            let addr_str = json_str_arg(body, 0).expect("createrawtransaction addr");
+            let spk = Address::parse(&addr_str).expect("valid lock addr").script_pubkey();
+            st.0 += 1;
+            let mut prev_txid = sha256(format!("daemon-prep-{}-{addr_str}", st.0).as_bytes());
+            prev_txid[0] ^= st.0 as u8;
+            let unsigned_tx = Transaction {
+                version: 2,
+                inputs: vec![TxIn {
+                    previous_output: OutPoint { txid: prev_txid, vout: 0 },
+                    script_sig: Vec::new(),
+                    sequence: 0xffff_fffe,
+                    witness: Vec::new(),
+                }],
+                outputs: vec![TxOut { value: btc_amount_sats, script_pubkey: spk }],
+                lock_time: 0,
+            };
+            let raw_hex = hex::encode(&unsigned_tx.serialize_legacy());
+            return format!(r#"{{"result":"{raw_hex}","error":null,"id":"m"}}"#);
+        }
+        if body.contains(r#""method":"fundrawtransaction""#) {
+            let unsigned_hex = json_str_arg(body, 0).expect("fundrawtransaction hex");
+            return format!(
+                r#"{{"result":{{"hex":"{unsigned_hex}","fee":0.00000500,"changepos":-1}},"error":null,"id":"m"}}"#
+            );
+        }
+        if body.contains(r#""method":"signrawtransactionwithwallet""#) {
+            let funded_hex = json_str_arg(body, 0).expect("signraw hex");
+            let raw_bytes = hex::decode(&funded_hex).expect("valid funded hex");
+            let mut tx = Transaction::deserialize(&raw_bytes).expect("valid tx");
+            for inp in &mut tx.inputs {
+                inp.witness = vec![vec![0x30u8; 64]];
+            }
+            let signed_hex = hex::encode(&tx.serialize());
+            st.2.insert(tx.txid_hex(), signed_hex.clone());
+            return format!(
+                r#"{{"result":{{"hex":"{signed_hex}","complete":true}},"error":null,"id":"m"}}"#
+            );
+        }
+        if body.contains(r#""method":"sendrawtransaction""#) {
+            let raw_hex = json_str_arg(body, 0).expect("raw tx hex");
+            let raw = hex::decode(&raw_hex).expect("valid raw tx hex");
+            let tx = Transaction::deserialize(&raw).expect("valid serialized tx");
+            let txid = tx.txid_hex();
+            if st.2.remove(&txid).is_some() {
+                st.1 += 1;
+            }
+            return format!(r#"{{"result":"{txid}","error":null,"id":"m"}}"#);
+        }
+        r#"{"result":null,"error":null,"id":"m"}"#.to_string()
+    });
+    (server, state)
+}
+
+/// Bug 3: after `prepare_btc_funding` the maker record carries the
+/// staged funding txid, but nothing has been broadcast.
+/// `POST /swap/refund_presig` in that state must NOT journal
+/// `BtcFunded`; the phase may only become `BtcFunded` once
+/// `POST /swap/fund_btc` actually broadcasts.
+#[test]
+fn refund_presig_before_broadcast_does_not_journal_btc_funded() {
+    use mastercoin_swap::daemon::{
+        compute_swap_id, verify_maker_share_conveyance, MakerConfig, MakerLiveBackend,
+        MakerSwapServer, TakerSwapClient,
+    };
+    use mastercoin_swap::dleq::{
+        ed_mul_g_ct, ed_point_to_bytes, ed_reduce_mod_l, prove_cross_curve_dleq,
+        DEFAULT_DLEQ_ROUNDS, U256,
+    };
+    use mastercoin_swap::secp340::agg_internal_xonly;
+    use mastercoin_wire::address::{Address, AddressKind, Network};
+
+    let btc_amount_sats = 100_000u64;
+    let (btc_mock, btc_state) = spawn_daemon_btc_mock(btc_amount_sats);
+    let maker_journal_dir = unique_temp_dir("redisc-daemon-maker");
+    let maker_journal = SwapJournal::open(&maker_journal_dir).unwrap();
+
+    let internal_sk = Scalar::from_be_bytes_mod_n(&sha256(b"redisc-daemon-internal"));
+    let refund_sk = Scalar::from_be_bytes_mod_n(&sha256(b"redisc-daemon-refund"));
+    let view_sk_scalar = ed_reduce_mod_l(U256::from_be_bytes(&sha256(b"redisc-daemon-view")));
+    let cfg = MakerConfig {
+        internal_sk,
+        refund_xonly: mul_g_ct(refund_sk).x_only_bytes(),
+        xmr_view_pk: ed_point_to_bytes(ed_mul_g_ct(view_sk_scalar)),
+        xmr_lock_view_sk_le: Some(view_sk_scalar.to_le_bytes()),
+        btc_network: TaprootNetwork::Regtest,
+        xmr_network: MoneroNetwork::Stagenet,
+        btc_amount_sats,
+        xmr_amount_piconero: 500_000_000_000,
+        csv_refund_blocks: 144,
+        context: "mastercoin-swap:redisc-daemon:v1".to_string(),
+    };
+    let live_backend = MakerLiveBackend {
+        journal: Some(maker_journal),
+        btc_rpc: Some(BitcoinRpcClient::new(btc_mock.addr.clone())),
+        xmr_rpc: None,
+        refund_sk: Some(refund_sk),
+        xmr_view_sk_le: Some(view_sk_scalar.to_le_bytes()),
+        xmr_claim_dest_address: None,
+        btc_min_confs: 6,
+        xmr_min_confs: 10,
+        btc_fee_sats: 500,
+    };
+    let server = MakerSwapServer::start_with_live("127.0.0.1:0", cfg, live_backend).unwrap();
+    let client = TakerSwapClient::new(server.bind_addr.clone());
+
+    let quote = client.fetch_quote().unwrap();
+    let (secret, t_secp, t_ed) = generate_adaptor_secret();
+    let (_p_secp, _p_ed, proof) =
+        prove_cross_curve_dleq(&secret, quote.context.as_bytes(), DEFAULT_DLEQ_ROUNDS).unwrap();
+    let placeholder_sighash = sha256(b"redisc-daemon-placeholder-sighash");
+    let commitment = compute_swap_id(&t_secp, &t_ed, &placeholder_sighash);
+    let taker_refund_sk = Scalar::from_be_bytes_mod_n(&sha256(b"redisc-daemon-taker-refund"));
+    let taker_refund_xonly = mul_g_ct(taker_refund_sk).x_only_bytes();
+    let proposal = client
+        .propose_swap(
+            &commitment,
+            &t_secp,
+            &t_ed,
+            &proof,
+            &placeholder_sighash,
+            &taker_refund_xonly,
+        )
+        .unwrap();
+
+    // Stage the funding tx WITHOUT broadcasting (send_count stays 0).
+    let staged = client.prepare_btc_funding(&proposal.swap_id).unwrap();
+    assert_eq!(btc_state.lock().unwrap().1, 0, "prepare must not broadcast");
+
+    // Register the refund presig over the staged (txid, vout).
+    let t_pt = mul_g_ct(secret.to_secp_scalar());
+    let agg_x = agg_internal_xonly(&quote.maker_internal_xonly, t_pt).unwrap();
+    let desc = TaprootLockDescriptor::derive_dual_refund(
+        quote.btc_network,
+        agg_x,
+        quote.maker_refund_xonly,
+        taker_refund_xonly,
+        quote.csv_refund_blocks,
+    )
+    .unwrap();
+    let maker_refund_spk = Address {
+        network: Network::Regtest,
+        kind: AddressKind::P2tr(quote.maker_refund_xonly),
+    }
+    .script_pubkey();
+    let leg = BitcoinTaprootLeg {
+        descriptor: desc,
+        funding_outpoint: OutPoint::from_display_hex(&staged.txid, staged.vout).unwrap(),
+        funding_amount_sats: quote.btc_amount_sats,
+        funding_confirmations: 0,
+        min_confs: 1,
+        claim_dest_script_pubkey: maker_refund_spk.clone(),
+        refund_dest_script_pubkey: maker_refund_spk,
+        fee_sats: 500,
+        adaptor_point: t_pt,
+        adaptor_presig: proposal.presig.clone(),
+        maker_refund_sk: None,
+        agg_internal_claim: true,
+    };
+    let verified_maker_share =
+        verify_maker_share_conveyance(&proposal, quote.context.as_bytes()).unwrap();
+    let refund_presig = presign_refund_adaptor(
+        taker_refund_sk,
+        verified_maker_share,
+        &leg.refund_sighash().unwrap(),
+        &sha256(b"redisc-daemon-refund-nonce"),
+    )
+    .unwrap();
+    client
+        .submit_refund_presig(&proposal.swap_id, &taker_refund_xonly, &refund_presig)
+        .unwrap();
+
+    // Nothing has been broadcast yet: the journaled phase must still
+    // be `Proposed`, not `BtcFunded`.
+    assert_eq!(btc_state.lock().unwrap().1, 0, "still nothing broadcast");
+    let journal_now = SwapJournal::open(&maker_journal_dir).unwrap();
+    let rec = journal_now.load(&proposal.swap_id).unwrap();
+    assert_eq!(
+        rec.phase,
+        SwapPhase::Proposed,
+        "refund_presig with only a staged funding tx must not journal BtcFunded"
+    );
+
+    // After the real broadcast the phase legitimately becomes BtcFunded.
+    let funded = client.request_btc_funding(&proposal.swap_id).unwrap();
+    assert_eq!(funded.txid, staged.txid);
+    assert_eq!(btc_state.lock().unwrap().1, 1);
+    let rec = journal_now.load(&proposal.swap_id).unwrap();
+    assert_eq!(rec.phase, SwapPhase::BtcFunded);
+
+    let _ = std::fs::remove_dir_all(&maker_journal_dir);
+}
+
+
+
+
+
+
