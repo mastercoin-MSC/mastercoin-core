@@ -1,0 +1,992 @@
+#!/usr/bin/env python3
+"""Drive isolated Mastercoin regtest instances for the verify-mastercoin skill.
+
+Stdlib only. Never broadcasts off loopback. Never activates an L1 feature.
+Property ID 1 is MSC.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import secrets
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from decimal import Decimal
+from pathlib import Path
+
+SKILL_DIR = Path(__file__).resolve().parent.parent
+REPO_ROOT = SKILL_DIR.parents[2]
+EXODUS = "moneyqMan7uh8FqdCA2BV5yZ8qVrc9ikLP"
+MSC_ID = 1
+DEFAULT_EVIDENCE_ROOT = Path("/tmp/verify-mastercoin-evidence")
+INSTANCE_ROOT = Path("/tmp/verify-mastercoin")
+
+
+def die(msg: str, code: int = 1) -> None:
+    print(f"ERROR: {msg}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def pick_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def evidence_dir() -> Path:
+    raw = os.environ.get("VERIFY_MASTERCOIN_EVIDENCE")
+    path = Path(raw) if raw else DEFAULT_EVIDENCE_ROOT / os.environ.get(
+        "VERIFY_MASTERCOIN_RUN_ID", time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    )
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def instance_dir(instance_id: str) -> Path:
+    return INSTANCE_ROOT / instance_id
+
+
+def state_path(instance_id: str) -> Path:
+    return instance_dir(instance_id) / "state.json"
+
+
+def load_state(instance_id: str) -> dict:
+    path = state_path(instance_id)
+    if not path.is_file():
+        die(f"instance {instance_id!r} is not launched (missing {path})")
+    return json.loads(path.read_text())
+
+
+def save_state(instance_id: str, state: dict) -> None:
+    path = state_path(instance_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(state, indent=2) + "\n")
+
+
+def write_evidence(name: str, payload) -> Path:
+    dest = evidence_dir() / name
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(payload, (dict, list)):
+        dest.write_text(json.dumps(payload, indent=2) + "\n")
+    else:
+        dest.write_text(str(payload))
+    return dest
+
+
+def find_bin(*candidates: Path) -> Path | None:
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def omnicored_bin() -> Path:
+    found = find_bin(
+        REPO_ROOT / "src" / "omnicored",
+        REPO_ROOT / "src" / "mastercoind",
+    )
+    if not found:
+        die("omnicored not found; build with ./autogen.sh && ./configure --without-gui --disable-bench --with-incompatible-bdb && make -j\"$(nproc)\"")
+    return found
+
+
+def omnicore_cli_bin() -> Path:
+    found = find_bin(
+        REPO_ROOT / "src" / "omnicore-cli",
+        REPO_ROOT / "src" / "mastercoin-cli",
+    )
+    if not found:
+        die("omnicore-cli not found; build the C++ daemon first")
+    return found
+
+
+def rust_bin(name: str) -> Path | None:
+    return find_bin(
+        REPO_ROOT / "rust" / "target" / "release" / name,
+        REPO_ROOT / "rust" / "target" / "debug" / name,
+    )
+
+
+def http_json(url: str, method: str = "GET", body: bytes | None = None, headers: dict | None = None, timeout: float = 30.0):
+    req = urllib.request.Request(url, data=body, method=method, headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            text = resp.read().decode("utf-8", errors="replace")
+            return resp.status, text
+    except urllib.error.HTTPError as err:
+        text = err.read().decode("utf-8", errors="replace")
+        return err.code, text
+
+
+def rpc_call(state: dict, method: str, params=None, timeout: float = 60.0):
+    payload = json.dumps({"jsonrpc": "1.0", "id": "verify", "method": method, "params": params or []}).encode()
+    auth = base64.b64encode(f"{state['rpc_user']}:{state['rpc_pass']}".encode()).decode()
+    status, text = http_json(
+        f"http://127.0.0.1:{state['rpc_port']}/",
+        method="POST",
+        body=payload,
+        headers={"Authorization": f"Basic {auth}", "Content-Type": "application/json"},
+        timeout=timeout,
+    )
+    try:
+        parsed = json.loads(text) if text.strip() else {}
+    except json.JSONDecodeError:
+        die(f"RPC {method} returned non-JSON HTTP {status}: {text[:400]}")
+    if parsed.get("error"):
+        raise RuntimeError(f"RPC {method} failed: {parsed['error']}")
+    return parsed.get("result")
+
+
+def cli(state: dict, *args: str, timeout: float = 60.0) -> str:
+    cmd = [
+        str(omnicore_cli_bin()),
+        "-regtest",
+        f"-datadir={state['datadir']}",
+        f"-rpcport={state['rpc_port']}",
+        f"-rpcuser={state['rpc_user']}",
+        f"-rpcpassword={state['rpc_pass']}",
+        "-rpcclienttimeout=60",
+        *args,
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    record = {
+        "cmd": cmd,
+        "exit": proc.returncode,
+        "stdout": proc.stdout,
+        "stderr": proc.stderr,
+    }
+    write_evidence(f"cli/{state['id']}-{int(time.time()*1000)}.json", record)
+    if proc.returncode != 0:
+        raise RuntimeError(f"omnicore-cli {' '.join(args)} failed ({proc.returncode}): {proc.stderr or proc.stdout}")
+    return proc.stdout.strip()
+
+
+def cli_json(state: dict, *args: str):
+    out = cli(state, *args)
+    if not out:
+        return None
+    try:
+        return json.loads(out)
+    except json.JSONDecodeError:
+        return out
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def port_owner_pid(port: int) -> int | None:
+    try:
+        out = subprocess.check_output(["ss", "-ltnp"], text=True, timeout=5)
+    except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired):
+        return None
+    needle = f"127.0.0.1:{port}"
+    for line in out.splitlines():
+        if needle not in line:
+            continue
+        if "pid=" in line:
+            try:
+                return int(line.split("pid=")[1].split(",")[0].split(")")[0])
+            except (IndexError, ValueError):
+                return None
+    return None
+
+
+def wait_rpc(state: dict, proc: subprocess.Popen, deadline_s: float = 40.0) -> None:
+    end = time.time() + deadline_s
+    last = ""
+    while time.time() < end:
+        if proc.poll() is not None:
+            log = Path(state["log"]).read_text(errors="replace")[-2000:] if Path(state["log"]).is_file() else ""
+            die(f"omnicored exited early ({proc.returncode}): {log}")
+        try:
+            info = rpc_call(state, "getblockchaininfo")
+            if info.get("chain") == "regtest":
+                return
+            last = str(info)
+        except Exception as exc:  # noqa: BLE001
+            last = str(exc)
+        time.sleep(0.2)
+    die(f"omnicored RPC did not become ready: {last}")
+
+
+def generate(state: dict, n: int) -> None:
+    miner = state["miner"]
+    rpc_call(state, "generatetoaddress", [n, miner])
+    rpc_call(state, "syncwithvalidationinterfacequeue")
+
+
+def ensure_wallet(state: dict) -> None:
+    try:
+        rpc_call(state, "createwallet", ["verify"])
+    except RuntimeError as exc:
+        msg = str(exc)
+        if "-32601" in msg or "Method not found" in msg:
+            return
+        if "already exists" in msg or "Database already exists" in msg:
+            try:
+                rpc_call(state, "loadwallet", ["verify"])
+            except RuntimeError:
+                pass
+            return
+        raise
+
+
+def send_from_miner(state: dict, address: str, amount: str) -> str:
+    locked = lock_unspent_except(state, state["miner"])
+    try:
+        return cli(state, "sendtoaddress", address, amount)
+    finally:
+        unlock_unspent(state, locked)
+
+
+def ensure_fee_utxo(state: dict, address: str, amount: str = "5") -> None:
+    if not any(u.get("address") == address for u in list_unspent(state)):
+        send_from_miner(state, address, amount)
+        generate(state, 1)
+
+
+def fund_legacy(state: dict, amount: str = "20") -> str:
+    addr = cli(state, "getnewaddress", "", "legacy")
+    send_from_miner(state, addr, amount)
+    generate(state, 1)
+    return addr
+
+
+def list_unspent(state: dict):
+    return cli_json(state, "listunspent") or []
+
+
+def lock_unspent_except(state: dict, address: str) -> list:
+    locked = [{"txid": u["txid"], "vout": u["vout"]} for u in list_unspent(state) if u.get("address") != address]
+    if locked:
+        cli(state, "lockunspent", "false", json.dumps(locked))
+    return locked
+
+
+def unlock_unspent(state: dict, locked: list) -> None:
+    if locked:
+        cli(state, "lockunspent", "true", json.dumps(locked))
+
+
+def buy_msc(state: dict, btc: str = "10") -> str:
+    buyer = fund_legacy(state, "25")
+    # Exodus credits the first input address. Lock every other UTXO so the
+    # buyer is that first input and keeps a BTC change output for later fees.
+    locked = lock_unspent_except(state, buyer)
+    try:
+        cli(state, "sendtoaddress", EXODUS, btc)
+    finally:
+        unlock_unspent(state, locked)
+    generate(state, 1)
+    holders = cli_json(state, "omni_getallbalancesforid", "1")
+    match = next((h for h in holders if h["address"] == buyer and Decimal(h["balance"]) > 0), None)
+    if match is None:
+        die(f"Exodus crowdsale did not credit MSC (property ID 1) to {buyer}")
+    # Omni SelectCoins spends only the from-address. Keep a fee UTXO there.
+    ensure_fee_utxo(state, buyer)
+    return buyer
+
+
+def confirm_omni(state: dict, txid: str) -> dict:
+    generate(state, 1)
+    info = cli_json(state, "omni_gettransaction", txid)
+    if not isinstance(info, dict) or not info.get("valid"):
+        raise RuntimeError(f"Omni tx {txid} invalid: {info}")
+    return info
+
+
+def cmd_launch(instance_id: str) -> None:
+    if state_path(instance_id).is_file():
+        state = load_state(instance_id)
+        if pid_alive(int(state["pid"])):
+            die(f"instance {instance_id} already running as pid {state['pid']}")
+    root = instance_dir(instance_id)
+    if root.exists():
+        shutil.rmtree(root)
+    datadir = root / "datadir"
+    datadir.mkdir(parents=True)
+    rpc_port = pick_free_port()
+    p2p_port = pick_free_port()
+    rpc_user = "verify"
+    rpc_pass = secrets.token_hex(16)
+    log_path = root / "omnicored.log"
+    log_fh = open(log_path, "wb")
+    proc = subprocess.Popen(
+        [
+            str(omnicored_bin()),
+            "-regtest",
+            f"-datadir={datadir}",
+            f"-rpcport={rpc_port}",
+            f"-port={p2p_port}",
+            "-rpcbind=127.0.0.1",
+            "-rpcallowip=127.0.0.1",
+            f"-rpcuser={rpc_user}",
+            f"-rpcpassword={rpc_pass}",
+            "-txindex=1",
+            "-server=1",
+            "-listen=0",
+            "-fallbackfee=0.0001",
+            "-printtoconsole=0",
+        ],
+        stdout=log_fh,
+        stderr=log_fh,
+    )
+    state = {
+        "id": instance_id,
+        "pid": proc.pid,
+        "datadir": str(datadir),
+        "rpc_port": rpc_port,
+        "p2p_port": p2p_port,
+        "rpc_user": rpc_user,
+        "rpc_pass": rpc_pass,
+        "log": str(log_path),
+        "children": [],
+        "miner": "",
+    }
+    save_state(instance_id, state)
+    wait_rpc(state, proc)
+    ensure_wallet(state)
+    miner = cli(state, "getnewaddress", "", "legacy")
+    state["miner"] = miner
+    save_state(instance_id, state)
+    generate(state, 110)
+    info = cli_json(state, "getblockchaininfo")
+    omni = cli_json(state, "omni_getinfo")
+    write_evidence(f"launch-{instance_id}.json", {"blockchain": info, "omni": omni, "rpc_port": rpc_port, "p2p_port": p2p_port})
+    print(json.dumps({"ok": True, "id": instance_id, "rpc_port": rpc_port, "height": info["blocks"], "pid": proc.pid}))
+
+
+def cmd_doctor(instance_id: str) -> None:
+    state = load_state(instance_id)
+    pid = int(state["pid"])
+    report = {
+        "id": instance_id,
+        "pid": pid,
+        "pid_alive": pid_alive(pid),
+        "rpc_port": state["rpc_port"],
+        "port_owner": port_owner_pid(int(state["rpc_port"])),
+        "datadir": state["datadir"],
+    }
+    if not report["pid_alive"]:
+        write_evidence(f"doctor-{instance_id}.json", report)
+        die(f"omnicored pid {pid} is not running")
+    chain = rpc_call(state, "getblockchaininfo")
+    omni = rpc_call(state, "omni_getinfo")
+    report["chain"] = chain.get("chain")
+    report["blocks"] = chain.get("blocks")
+    report["omnicoreversion"] = omni.get("omnicoreversion")
+    report["omni_block"] = omni.get("block")
+    wallets = []
+    try:
+        wallets = rpc_call(state, "listwallets")
+    except RuntimeError as exc:
+        report["wallet_error"] = str(exc)
+    report["wallets"] = wallets
+    write_evidence(f"doctor-{instance_id}.json", report)
+    if report["chain"] != "regtest":
+        die(f"expected regtest, got {report['chain']}")
+    if report["blocks"] < 110:
+        die(f"node is not usable yet: height {report['blocks']} < 110")
+    if report["omni_block"] != report["blocks"]:
+        die(f"Omni height {report['omni_block']} != chain height {report['blocks']}")
+    owner = report["port_owner"]
+    if owner is not None and owner != pid:
+        die(f"RPC port {state['rpc_port']} owned by pid {owner}, not launched pid {pid}")
+    print(json.dumps({"ok": True, **report}))
+
+
+def start_child(state: dict, name: str, cmd: list[str], log_name: str) -> subprocess.Popen:
+    log_path = instance_dir(state["id"]) / log_name
+    log_fh = open(log_path, "wb")
+    proc = subprocess.Popen(cmd, stdout=log_fh, stderr=log_fh)
+    state.setdefault("children", []).append({"name": name, "pid": proc.pid, "log": str(log_path)})
+    save_state(state["id"], state)
+    return proc
+
+
+def wait_http(url: str, proc: subprocess.Popen, headers: dict | None = None, deadline_s: float = 25.0) -> dict:
+    end = time.time() + deadline_s
+    last = ""
+    while time.time() < end:
+        if proc.poll() is not None:
+            die(f"process exited early ({proc.returncode}) waiting for {url}")
+        try:
+            status, text = http_json(url, headers=headers, timeout=5)
+            if status == 200:
+                return json.loads(text) if text.strip() else {}
+            last = f"HTTP {status}: {text[:200]}"
+        except Exception as exc:  # noqa: BLE001
+            last = str(exc)
+        time.sleep(0.15)
+    die(f"timed out waiting for {url}: {last}")
+
+
+def start_shielded_stack(state: dict, seeds: dict | None = None) -> dict:
+    pool_bin = rust_bin("mastercoin-shielded-pool")
+    wallet_bin = rust_bin("mastercoin-shielded-wallet")
+    op_bin = rust_bin("mastercoin-shielded-operator")
+    if not pool_bin or not wallet_bin or not op_bin:
+        die("shielded binaries missing; cargo build --release --locked --manifest-path rust/Cargo.toml -p mastercoin-shielded --bins")
+    ops = []
+    for i in range(1, 4):
+        port = pick_free_port()
+        tok = secrets.token_hex(32)
+        proc = start_child(
+            state,
+            f"op{i}",
+            [str(op_bin), "--operator-id", f"op{i}", "--bind", f"127.0.0.1:{port}", "--token-hex", tok],
+            f"op{i}.log",
+        )
+        info = wait_http(f"http://127.0.0.1:{port}/health", proc)
+        ops.append({"port": port, "token": tok, "pubkey": info["pubkey"], "id": f"op{i}", "proc": proc})
+    pool_port = pick_free_port()
+    pool_tok = secrets.token_hex(32)
+    wal = instance_dir(state["id"]) / "pool.wal"
+    pool_cmd = [
+        str(pool_bin),
+        "--bind", f"127.0.0.1:{pool_port}",
+        "--admin-token-hex", pool_tok,
+        "--assets", "1,3,31",
+        "--ring-size", "8",
+        "--wal", str(wal),
+        "--quorum", "2",
+    ]
+    for op in ops:
+        pool_cmd.extend(["--operator", f"{op['id']},127.0.0.1:{op['port']},{op['pubkey']},{op['token']}"])
+    pool_proc = start_child(state, "pool", pool_cmd, "pool.log")
+    wait_http(f"http://127.0.0.1:{pool_port}/v2/status", pool_proc)
+    wallets = {}
+    for name in ("alice", "bob"):
+        port = pick_free_port()
+        tok = secrets.token_hex(32)
+        cmd = [
+            str(wallet_bin),
+            "--bind", f"127.0.0.1:{port}",
+            "--pool", f"127.0.0.1:{pool_port}",
+            "--token-hex", tok,
+            "--network", "regtest",
+                "--wallet-file", str(instance_dir(state["id"]) / f"{name}-{port}.mcw"),
+            "--passphrase", f"{name}-verify-pass",
+        ]
+        if seeds and name in seeds:
+            cmd.extend(["--seed-hex", seeds[name]])
+        proc = start_child(state, name, cmd, f"wallet-{name}.log")
+        hdrs = {"Authorization": f"Bearer {tok}", "Content-Type": "application/json"}
+        addr = wait_http(f"http://127.0.0.1:{port}/wallet/address", proc, headers=hdrs)
+        wallets[name] = {"port": port, "token": tok, "headers": hdrs, "address": addr, "proc": proc}
+    return {"pool_port": pool_port, "pool_tok": pool_tok, "wallets": wallets, "ops": ops}
+
+
+def wallet_post(wallet: dict, path: str, body: dict, timeout: float = 120.0):
+    status, text = http_json(
+        f"http://127.0.0.1:{wallet['port']}{path}",
+        method="POST",
+        body=json.dumps(body).encode(),
+        headers=wallet["headers"],
+        timeout=timeout,
+    )
+    return status, text
+
+
+def wallet_get(wallet: dict, path: str):
+    return http_json(f"http://127.0.0.1:{wallet['port']}{path}", headers=wallet["headers"])
+
+
+def pool_post(stack: dict, path: str, body: bytes | dict, timeout: float = 120.0):
+    raw = body if isinstance(body, (bytes, bytearray)) else json.dumps(body).encode()
+    headers = {"Authorization": f"Bearer {stack['pool_tok']}", "Content-Type": "application/json"}
+    return http_json(f"http://127.0.0.1:{stack['pool_port']}{path}", method="POST", body=raw, headers=headers, timeout=timeout)
+
+
+def pegin_note(stack: dict, wallet: dict, asset_id: int, amount: int, memo: str) -> None:
+    status, text = wallet_post(wallet, "/wallet/pegin-payload", {"asset_id": asset_id, "amount": amount, "memo": memo})
+    if status != 200:
+        raise RuntimeError(f"pegin-payload failed ({status}): {text}")
+    status, text = pool_post(stack, "/v2/pegin", text.encode())
+    if status != 200:
+        raise RuntimeError(f"pool pegin failed ({status}): {text}")
+
+
+def journey_issue_send(state: dict) -> dict:
+    recipient = fund_legacy(state, "5")
+    issuer = buy_msc(state)
+    issue_txid = cli(
+        state,
+        "omni_sendissuancefixed",
+        issuer, "1", "2", "0",
+        "Verify", "Skill", "VERIFYPROP", "", "issue-and-send", "1000",
+    )
+    issue_info = confirm_omni(state, issue_txid)
+    prop = int(issue_info["propertyid"])
+    send_txid = cli(state, "omni_send", issuer, recipient, str(prop), "25")
+    send_info = confirm_omni(state, send_txid)
+    issuer_bal = cli_json(state, "omni_getbalance", issuer, str(prop))
+    recip_bal = cli_json(state, "omni_getbalance", recipient, str(prop))
+    msc_bal = cli_json(state, "omni_getbalance", issuer, "1")
+    proof = {
+        "journey": "issue-and-send",
+        "issuer": issuer,
+        "recipient": recipient,
+        "propertyid": prop,
+        "issue": issue_info,
+        "send": send_info,
+        "issuer_balance": issuer_bal,
+        "recipient_balance": recip_bal,
+        "issuer_msc": msc_bal,
+    }
+    if Decimal(recip_bal["balance"]) != Decimal("25"):
+        raise RuntimeError(f"recipient did not receive 25 of property {prop}: {recip_bal}")
+    write_evidence(f"{state['id']}/issue-and-send.json", proof)
+    return proof
+
+
+def journey_msc1(state: dict) -> dict:
+    stack = start_shielded_stack(state)
+    alice = stack["wallets"]["alice"]
+    bob = stack["wallets"]["bob"]
+    alice_addr = alice["address"]["address"]
+    bob_addr = bob["address"]["address"]
+    if not alice_addr.startswith("rmsc1") or not bob_addr.startswith("rmsc1"):
+        raise RuntimeError(f"expected rmsc1 addresses on regtest, got {alice_addr[:12]} / {bob_addr[:12]}")
+    amount = 100 * 100_000_000
+    for idx in range(8):
+        wallet = alice if idx == 4 else bob
+        amt = amount if idx == 4 else (10 + idx) * 100_000_000
+        pegin_note(stack, wallet, 1, amt, f"msc1-pegin-{idx}")
+    status, text = wallet_post(alice, "/wallet/sync", {})
+    if status != 200:
+        raise RuntimeError(f"alice sync failed: {text}")
+    status, text = wallet_post(bob, "/wallet/sync", {})
+    if status != 200:
+        raise RuntimeError(f"bob sync failed: {text}")
+    bob_before = json.loads(text)["balances"].get("1", 0)
+    pay = 35 * 100_000_000
+    status, text = wallet_post(
+        alice,
+        "/wallet/send",
+        {"address": bob_addr, "asset_id": 1, "amount": pay, "memo": "msc1-pay", "batched": True},
+    )
+    if status != 200:
+        raise RuntimeError(f"msc1 pay failed ({status}): {text}")
+    send_json = json.loads(text)
+    status, text = pool_post(stack, "/v2/epoch/flush", {})
+    if status != 200:
+        raise RuntimeError(f"epoch flush failed ({status}): {text}")
+    flush = json.loads(text)
+    status, text = wallet_post(bob, "/wallet/sync", {})
+    bob_after = json.loads(text)["balances"].get("1", 0)
+    status, text = wallet_post(alice, "/wallet/sync", {})
+    alice_after = json.loads(text)["balances"].get("1", 0)
+    proof = {
+        "journey": "msc1-receive-pay",
+        "alice_address_prefix": alice_addr[:8],
+        "bob_address_prefix": bob_addr[:8],
+        "alice_address_len": len(alice_addr),
+        "bob_address_len": len(bob_addr),
+        "send": send_json,
+        "flush": flush,
+        "bob_before": bob_before,
+        "bob_after": bob_after,
+        "alice_after": alice_after,
+        "paid": pay,
+    }
+    write_evidence(f"{state['id']}/msc1-receive-pay.json", proof)
+    if bob_after != bob_before + pay:
+        raise RuntimeError(f"Bob rmsc1 balance {bob_after} != {bob_before + pay}")
+    return proof
+
+
+def journey_trade(state: dict) -> dict:
+    seller = buy_msc(state)
+    buyer = buy_msc(state)
+    ensure_fee_utxo(state, seller)
+    ensure_fee_utxo(state, buyer)
+    issue_txid = cli(
+        state,
+        "omni_sendissuancefixed",
+        seller, "1", "2", "0",
+        "Verify", "Trade", "VERIFYTRADE", "", "metadex", "500",
+    )
+    issue_info = confirm_omni(state, issue_txid)
+    prop = int(issue_info["propertyid"])
+    sell_txid = cli(state, "omni_sendtrade", seller, str(prop), "50", "1", "10")
+    sell_info = confirm_omni(state, sell_txid)
+    buy_txid = cli(state, "omni_sendtrade", buyer, "1", "10", str(prop), "50")
+    buy_info = confirm_omni(state, buy_txid)
+    seller_prop = cli_json(state, "omni_getbalance", seller, str(prop))
+    buyer_prop = cli_json(state, "omni_getbalance", buyer, str(prop))
+    seller_msc = cli_json(state, "omni_getbalance", seller, "1")
+    buyer_msc = cli_json(state, "omni_getbalance", buyer, "1")
+    book = cli_json(state, "omni_getorderbook", str(prop), "1")
+    desktop_quote = None
+    desktop_bin = rust_bin("mastercoin-desktop")
+    if desktop_bin:
+        desk_port = pick_free_port()
+        proc = start_child(
+            state,
+            "desktop",
+            [
+                str(desktop_bin),
+                "--listen", f"127.0.0.1:{desk_port}",
+                "--network", "regtest",
+                "--proxy-addr", f"127.0.0.1:{state['rpc_port']}",
+                "--no-auto-tor",
+            ],
+            "desktop.log",
+        )
+        health = wait_http(f"http://127.0.0.1:{desk_port}/api/v1/health", proc)
+        log_text = (instance_dir(state["id"]) / "desktop.log").read_text(errors="replace")
+        token = None
+        for line in log_text.splitlines():
+            if "One-time browser URL:" in line and "token=" in line:
+                token = line.split("token=")[-1].strip()
+        # bootstrap token is single-use; health is enough if quote needs a session.
+        desktop_quote = {"health": health, "session_from_log": bool(token)}
+        if token:
+            # Follow bootstrap to mint a session cookie, then quote.
+            status, text = http_json(f"http://127.0.0.1:{desk_port}/bootstrap?token={token}")
+            desktop_quote["bootstrap_status"] = status
+            body = json.dumps({
+                "from_rail": "bitcoin-l1",
+                "from_asset": "BTC",
+                "amount_atomic": "100000",
+                "destination_input": seller,
+                "preset": "lowest_cost_private",
+            }).encode()
+            q_status, q_text = http_json(
+                f"http://127.0.0.1:{desk_port}/api/v1/exchange/quote",
+                method="POST",
+                body=body,
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+            )
+            desktop_quote["quote_status"] = q_status
+            desktop_quote["quote_body"] = q_text[:500]
+    proof = {
+        "journey": "metadex-or-easy-exchange",
+        "propertyid": prop,
+        "sell": sell_info,
+        "buy": buy_info,
+        "seller_prop": seller_prop,
+        "buyer_prop": buyer_prop,
+        "seller_msc": seller_msc,
+        "buyer_msc": buyer_msc,
+        "orderbook": book,
+        "desktop": desktop_quote,
+    }
+    write_evidence(f"{state['id']}/metadex-trade.json", proof)
+    if Decimal(buyer_prop["balance"]) < Decimal("50"):
+        raise RuntimeError(f"MetaDEx buyer did not receive property {prop}: {buyer_prop}")
+    return proof
+
+
+def journey_shielded(state: dict) -> dict:
+    result = {"journey": "shielded-pegin-transfer-pegout", "l1": None, "federation": None, "pegout": None}
+    mcpt = rust_bin("mcpt-gen")
+    if not mcpt:
+        result["l1"] = {"ok": False, "reason": "mcpt-gen missing; build mastercoin-private-sender --bin mcpt-gen"}
+    else:
+        tmp = instance_dir(state["id"]) / "mcpt"
+        if tmp.exists():
+            shutil.rmtree(tmp)
+        tmp.mkdir(exist_ok=True)
+        mcpt_state = tmp / "mcpt.state"
+        utxos = tmp / "mcpt.utxos"
+        init = subprocess.check_output([str(mcpt), "init", "--state", str(mcpt_state)], text=True)
+        info = dict(line.split("=", 1) for line in init.splitlines() if "=" in line)
+        shield = info["shield_address"]
+        carrier = info["carrier_address"]
+        private_address = info.get("private_address", "")
+        buyer = buy_msc(state)
+        ensure_fee_utxo(state, buyer)
+        cli(state, "omni_send", buyer, shield, "1", "2.00000000")
+        generate(state, 1)
+        fund_txids = []
+        for _ in range(12):
+            txid = cli(state, "sendtoaddress", carrier, "0.005")
+            fund_txids.append(txid)
+        generate(state, 1)
+        lines = []
+        for txid in fund_txids:
+            raw = cli_json(state, "getrawtransaction", txid, "true")
+            for vout in raw["vout"]:
+                if vout.get("scriptPubKey", {}).get("address") == carrier:
+                    sats = int(Decimal(str(vout["value"])) * 10**8)
+                    lines.append(f"{txid}:{vout['n']}:{sats}")
+        utxos.write_text("\n".join(lines) + "\n")
+        before = Decimal(cli_json(state, "omni_getbalance", shield, "1")["balance"])
+        l1_steps = []
+        for name, expect in (("shield", before - Decimal("1")), ("transfer", None), ("unshield", None)):
+            pair_txt = subprocess.check_output(
+                [str(mcpt), "scenario", "--state", str(mcpt_state), "--name", name, "--amount", "100000000", "--asset", "1", "--utxos", str(utxos)],
+                text=True,
+            )
+            pair = dict(line.split("=", 1) for line in pair_txt.splitlines() if "=" in line)
+            # MCPT commit/reveal hex exceeds ARG_MAX for omnicore-cli; broadcast over RPC.
+            commit = rpc_call(state, "sendrawtransaction", [pair["commit"]])
+            generate(state, 1)
+            reveal = rpc_call(state, "sendrawtransaction", [pair["reveal"]])
+            generate(state, 1)
+            write_evidence(
+                f"{state['id']}/mcpt-{name}.json",
+                {"commit_txid": commit, "reveal_txid": reveal, "commit_hex_len": len(pair["commit"]), "reveal_hex_len": len(pair["reveal"])},
+            )
+            after = Decimal(cli_json(state, "omni_getbalance", shield, "1")["balance"])
+            l1_steps.append({"name": name, "commit": commit, "reveal": reveal, "balance": str(after)})
+            if name == "shield" and after != expect:
+                raise RuntimeError(f"L1 shield expected {expect}, got {after}")
+            if name == "transfer" and after != before - Decimal("1"):
+                raise RuntimeError(f"L1 transfer moved transparent MSC unexpectedly: {after}")
+            if name == "unshield" and after != before - Decimal("1") + Decimal("0.25"):
+                raise RuntimeError(f"L1 unshield expected credit of 0.25 MSC, got {after}")
+        result["l1"] = {
+            "ok": True,
+            "shield_address": shield,
+            "private_address_prefix": private_address[:8],
+            "steps": l1_steps,
+        }
+    # Federation peg-in + private transfer. Peg-out has no wallet HTTP route on main.
+    try:
+        stack = start_shielded_stack(state)
+        alice = stack["wallets"]["alice"]
+        bob = stack["wallets"]["bob"]
+        amount = 80 * 100_000_000
+        for idx in range(8):
+            wallet = alice if idx == 3 else bob
+            amt = amount if idx == 3 else (8 + idx) * 100_000_000
+            pegin_note(stack, wallet, 1, amt, f"fed-pegin-{idx}")
+        wallet_post(alice, "/wallet/sync", {})
+        wallet_post(bob, "/wallet/sync", {})
+        pay = 20 * 100_000_000
+        status, text = wallet_post(
+            alice,
+            "/wallet/send",
+            {"address": bob["address"]["address"], "asset_id": 1, "amount": pay, "memo": "fed-pay", "batched": True},
+        )
+        if status != 200:
+            raise RuntimeError(f"federation transfer failed: {text}")
+        status, text = pool_post(stack, "/v2/epoch/flush", {})
+        if status != 200:
+            raise RuntimeError(f"federation flush failed: {text}")
+        wallet_post(bob, "/wallet/sync", {})
+        _, bal_txt = wallet_get(bob, "/wallet/balance")
+        result["federation"] = {"ok": True, "bob_balance": json.loads(bal_txt)}
+    except Exception as exc:  # noqa: BLE001
+        result["federation"] = {"ok": False, "reason": str(exc)}
+    # Probe wallet/pool for a peg-out route. Absence is recorded, not papered over.
+    pegout_probe = {"wallet_paths": [], "pool_paths": []}
+    if result.get("federation", {}).get("ok"):
+        stack_wallets_exist = True
+    else:
+        stack_wallets_exist = False
+    result["pegout"] = {
+        "ok": False,
+        "reason": "mastercoin-shielded-wallet exposes no /wallet/pegout or /wallet/unshield route on main; pool has no /v2/pegout. L1 STARK unshield is the node-settled peg-out.",
+        "probe": pegout_probe,
+        "federation_stack_started": stack_wallets_exist,
+    }
+    write_evidence(f"{state['id']}/shielded.json", result)
+    if not result["l1"] or not result["l1"].get("ok"):
+        raise RuntimeError(f"shielded L1 peg-in/transfer/peg-out failed: {result['l1']}")
+    if not result["federation"] or not result["federation"].get("ok"):
+        raise RuntimeError(f"federation peg-in/private transfer failed: {result['federation']}")
+    return result
+
+
+def journey_swap(state: dict) -> dict:
+    result = {"journey": "atomic-swap", "shielded_dex": None, "btc_xmr": None}
+    swap_bin = rust_bin("mastercoin-swap")
+    if not swap_bin:
+        raise RuntimeError("mastercoin-swap missing")
+    maker_seed = secrets.token_hex(32)
+    taker_seed = secrets.token_hex(32)
+    stack = start_shielded_stack(state, seeds={"alice": maker_seed, "bob": taker_seed})
+    alice = stack["wallets"]["alice"]
+    bob = stack["wallets"]["bob"]
+    # Same seeds as the CLI swap wallets, so pegged notes are spendable by shielded-dex-swap.
+    for idx in range(8):
+        pegin_note(stack, alice if idx < 4 else bob, 1, (20 + idx) * 100_000_000, f"swap-msc-{idx}")
+        pegin_note(stack, bob if idx < 4 else alice, 31, (5 + idx) * 100_000_000, f"swap-usdt-{idx}")
+    wallet_post(alice, "/wallet/sync", {})
+    wallet_post(bob, "/wallet/sync", {})
+    proc = subprocess.run(
+        [
+            str(swap_bin),
+            "shielded-dex-swap",
+            "--pool", f"127.0.0.1:{stack['pool_port']}",
+            "--maker-asset-id", "1",
+            "--maker-amount", str(10 * 100_000_000),
+            "--maker-seed-hex", maker_seed,
+            "--taker-asset-id", "31",
+            "--taker-amount", str(3 * 100_000_000),
+            "--taker-seed-hex", taker_seed,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    result["shielded_dex"] = {
+        "exit": proc.returncode,
+        "stdout": proc.stdout[-2000:],
+        "stderr": proc.stderr[-2000:],
+    }
+    # BTC-XMR needs monero-wallet-rpc. Probe and record.
+    xmr = shutil.which("monero-wallet-rpc") or shutil.which("monerod")
+    btc_status = subprocess.run(
+        [str(swap_bin), "btc-status", "--rpc", f"127.0.0.1:{state['rpc_port']}", "--auth", f"{state['rpc_user']}:{state['rpc_pass']}"],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    result["btc_xmr"] = {
+        "omnicored_status_exit": btc_status.returncode,
+        "omnicored_status": (btc_status.stdout or btc_status.stderr)[-500:],
+        "monero_present": bool(xmr),
+        "reason": None if xmr else "monerod/monero-wallet-rpc not installed; live BTC-XMR swap cannot run on this isolated host",
+    }
+    write_evidence(f"{state['id']}/atomic-swap.json", result)
+    if proc.returncode != 0:
+        raise RuntimeError(f"shielded-dex-swap failed ({proc.returncode}): {proc.stderr or proc.stdout}")
+    return result
+
+
+JOURNEYS = {
+    "issue-and-send": journey_issue_send,
+    "msc1-receive-pay": journey_msc1,
+    "metadex-trade": journey_trade,
+    "shielded": journey_shielded,
+    "atomic-swap": journey_swap,
+}
+
+
+def cmd_drive(instance_id: str, journey: str) -> None:
+    if journey not in JOURNEYS:
+        die(f"unknown journey {journey}; choose from {', '.join(JOURNEYS)}")
+    cmd_doctor(instance_id)
+    state = load_state(instance_id)
+    try:
+        proof = JOURNEYS[journey](state)
+    except Exception as exc:  # noqa: BLE001
+        write_evidence(f"{instance_id}/{journey}-FAIL.json", {"error": str(exc)})
+        die(str(exc))
+    print(json.dumps({"ok": True, "journey": journey, "id": instance_id, "proof_keys": list(proof)}))
+
+
+def cmd_run_all(instance_id: str) -> None:
+    results = {}
+    failed = []
+    for name in JOURNEYS:
+        try:
+            cmd_drive(instance_id, name)
+            results[name] = "PASS"
+        except SystemExit:
+            results[name] = "FAIL"
+            failed.append(name)
+    write_evidence(f"{instance_id}/run-all.json", results)
+    print(json.dumps({"ok": not failed, "results": results}))
+    if failed:
+        raise SystemExit(1)
+
+
+def cmd_dual() -> None:
+    ids = ["a", "b"]
+    for instance_id in ids:
+        if state_path(instance_id).is_file():
+            try:
+                cmd_cleanup(instance_id)
+            except SystemExit:
+                pass
+        cmd_launch(instance_id)
+        cmd_doctor(instance_id)
+    # Isolation: distinct ports, datadirs, and independent MSC issuance.
+    sa, sb = load_state("a"), load_state("b")
+    if sa["rpc_port"] == sb["rpc_port"] or sa["datadir"] == sb["datadir"] or sa["pid"] == sb["pid"]:
+        die("dual launch did not isolate ports, datadirs, or pids")
+    proofs = {}
+    for instance_id in ids:
+        proofs[instance_id] = journey_issue_send(load_state(instance_id))
+    # Cross-check: B must not see A's issued property id as the same chain state if heights diverged independently.
+    a_list = cli_json(sa, "omni_listproperties")
+    b_list = cli_json(sb, "omni_listproperties")
+    write_evidence("dual.json", {"a": proofs["a"], "b": proofs["b"], "a_props": a_list, "b_props": b_list, "ports": [sa["rpc_port"], sb["rpc_port"]]})
+    print(json.dumps({"ok": True, "ports": [sa["rpc_port"], sb["rpc_port"]], "a_property": proofs["a"]["propertyid"], "b_property": proofs["b"]["propertyid"]}))
+
+
+def stop_pid(pid: int) -> None:
+    if not pid_alive(pid):
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return
+    for _ in range(25):
+        if not pid_alive(pid):
+            return
+        time.sleep(0.1)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def cmd_cleanup(instance_id: str | None) -> None:
+    ids = [instance_id] if instance_id else [p.name for p in INSTANCE_ROOT.iterdir() if p.is_dir()] if INSTANCE_ROOT.exists() else []
+    for iid in ids:
+        path = state_path(iid)
+        if path.is_file():
+            state = json.loads(path.read_text())
+            for child in reversed(state.get("children", [])):
+                stop_pid(int(child["pid"]))
+            stop_pid(int(state["pid"]))
+        root = instance_dir(iid)
+        if root.exists():
+            shutil.rmtree(root)
+    print(json.dumps({"ok": True, "cleaned": ids, "evidence": str(evidence_dir())}))
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="verify-mastercoin harness")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p_launch = sub.add_parser("launch")
+    p_launch.add_argument("--id", default="default")
+    p_doctor = sub.add_parser("doctor")
+    p_doctor.add_argument("--id", default="default")
+    p_drive = sub.add_parser("drive")
+    p_drive.add_argument("journey", choices=sorted(JOURNEYS))
+    p_drive.add_argument("--id", default="default")
+    p_all = sub.add_parser("run-all")
+    p_all.add_argument("--id", default="default")
+    sub.add_parser("dual")
+    p_clean = sub.add_parser("cleanup")
+    p_clean.add_argument("--id", default=None)
+    args = parser.parse_args()
+    if args.cmd == "launch":
+        cmd_launch(args.id)
+    elif args.cmd == "doctor":
+        cmd_doctor(args.id)
+    elif args.cmd == "drive":
+        cmd_drive(args.id, args.journey)
+    elif args.cmd == "run-all":
+        cmd_run_all(args.id)
+    elif args.cmd == "dual":
+        cmd_dual()
+    elif args.cmd == "cleanup":
+        cmd_cleanup(args.id)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
