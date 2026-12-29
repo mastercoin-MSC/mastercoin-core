@@ -437,7 +437,7 @@ fn exit_h3_evicting_locked_swap_on_decoy_l1_exit_releases_innocent_maker_nullifi
         "swap referencing decoy 1 must be purged"
     );
 
-    // Innocent Maker (note 0) MUST be able to spend note 0 cleanly using fresh ring [0, 2, 3, 4]!
+    // Innocent Maker (note 0) builds a clean-ring [0, 2, 3, 4] recovery spend.
     let witness_0234 = DecoyInputWitnessM2 {
         ring_indices: vec![0, 2, 3, 4],
         secret_pos_in_ring: 0,
@@ -462,10 +462,30 @@ fn exit_h3_evicting_locked_swap_on_decoy_l1_exit_releases_innocent_maker_nullifi
         &[],
     )
     .unwrap();
-    pool.queue_transfer_m2(&recovery_tx.serialize())
-        .expect("innocent Maker's nullifier must be released after decoy L1 exit eviction");
-    let _ = pool.flush_epoch(None).expect("flush recovery transfer");
-    assert_eq!(pool.notes.len(), 6);
+    // Fail-closed: note 0 is vault-bound, so its in-pool recovery spend is
+    // refused until successor vault rotation exists. The Maker's nullifier
+    // must still have been released by the swap eviction (asserted directly,
+    // since the vault-bound refusal precedes the nullifier check), and the
+    // Maker's normal L1 force-exit remains available.
+    assert!(
+        !pool.nullifiers.contains(&recovery_tx.inputs[0].nullifier),
+        "innocent Maker's nullifier must be released after decoy L1 exit eviction"
+    );
+    let err_recovery = pool
+        .queue_transfer_m2(&recovery_tx.serialize())
+        .expect_err("vault-bound recovery spend must be refused");
+    assert!(err_recovery.contains("vault-bound"), "got: {err_recovery}");
+    assert_eq!(pool.notes.len(), 5);
+    let nf0 = derive_nullifier(&notes[0].commitment, &outpoints[0]);
+    let mut opret0 = Vec::from(EXIT_MARKER.as_slice());
+    opret0.extend_from_slice(&nf0);
+    let ev0 = ConfirmedExitEvidence {
+        vault_outpoint: outpoints[0],
+        nullifier: nf0,
+        nullifier_opreturn: opret0,
+    };
+    assert!(pool.import_confirmed_l1_exit(&ev0).unwrap());
+    assert_eq!(pool.unexited_note_indices(), vec![2, 3, 4]);
 
     // Meanwhile, the actually L1-exited note 1 MUST STILL be permanently blocked!
     let witness_exited = DecoyInputWitnessM2 {

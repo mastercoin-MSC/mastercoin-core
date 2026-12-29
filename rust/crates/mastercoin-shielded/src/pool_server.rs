@@ -69,6 +69,20 @@ fn validate_wal_operator_id(op_id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Fail closed on M2 public exits: committing a transfer with non-empty
+/// `exits` burns the exited amount in-pool, but the pool creates no L1
+/// payout. Until payout exists, such transfers are refused.
+fn ensure_no_public_exits(tx: &ShieldedTransferM2) -> Result<(), String> {
+    if tx.exits.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "M2 public exits are disabled until L1 payout exists ({} unpaid public exit(s) refused)",
+            tx.exits.len()
+        ))
+    }
+}
+
 /// Encode an entire flushed epoch (shuffled M2 transfer batch + quorum checkpoint)
 /// into a single checksummed WAL frame so crash/I/O failures cannot split transfers
 /// from their epoch checkpoint.
@@ -336,6 +350,37 @@ impl ShieldedPoolState {
         Ok(())
     }
 
+    /// Fail closed on in-pool spends that could consume a vault-bound note:
+    /// Triptych hides which ring member is real, and a committed spend would
+    /// mint an unbound successor that stays live after the original vault is
+    /// force-exited on L1. Until successor vault rotation exists, any ring
+    /// containing a vault-bound note is refused.
+    fn ensure_ring_not_vault_bound(
+        &self,
+        input_idx: usize,
+        ring_indices: &[u32],
+    ) -> Result<(), String> {
+        if self.exit_registry.leaf_count() == 0 {
+            return Ok(());
+        }
+        for &idx_u32 in ring_indices {
+            let idx = idx_u32 as usize;
+            let note = self.notes.get(idx).ok_or_else(|| {
+                format!("input {input_idx} ring index {idx} out of bounds")
+            })?;
+            if self
+                .exit_registry
+                .bound_vault_for_note(&note.commitment)
+                .is_some()
+            {
+                return Err(format!(
+                    "input {input_idx} ring member {idx} is vault-bound; in-pool spends of vault-bound notes are disabled until successor vault rotation exists"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Return all pool note indices not marked force-exited on L1 (for decoy selection).
     pub fn unexited_note_indices(&self) -> Vec<usize> {
         self.notes
@@ -410,6 +455,7 @@ impl ShieldedPoolState {
     /// `/v2/notes` until `flush_epoch` shuffles and commits the batch, breaking timing correlation).
     pub fn queue_transfer_m2(&mut self, tx_bytes: &[u8]) -> Result<[u8; 32], String> {
         let tx = ShieldedTransferM2::deserialize(tx_bytes)?;
+        ensure_no_public_exits(&tx)?;
         for (i, inp) in tx.inputs.iter().enumerate() {
             if inp.ring_indices.len() != self.decoy_ring_size {
                 return Err(format!(
@@ -420,6 +466,7 @@ impl ShieldedPoolState {
                 ));
             }
             self.ensure_ring_not_exited(i, &inp.ring_indices)?;
+            self.ensure_ring_not_vault_bound(i, &inp.ring_indices)?;
             if self.nullifiers.contains(&inp.nullifier)
                 || self.pending_nullifiers.contains(&inp.nullifier)
             {
@@ -442,6 +489,7 @@ impl ShieldedPoolState {
         write_wal: bool,
     ) -> Result<[u8; 32], String> {
         let tx = ShieldedTransferM2::deserialize(tx_bytes)?;
+        ensure_no_public_exits(&tx)?;
         for (i, inp) in tx.inputs.iter().enumerate() {
             if inp.ring_indices.len() != self.decoy_ring_size {
                 return Err(format!(
@@ -452,6 +500,7 @@ impl ShieldedPoolState {
                 ));
             }
             self.ensure_ring_not_exited(i, &inp.ring_indices)?;
+            self.ensure_ring_not_vault_bound(i, &inp.ring_indices)?;
             if self.nullifiers.contains(&inp.nullifier)
                 || self.pending_nullifiers.contains(&inp.nullifier)
             {
@@ -2137,6 +2186,12 @@ fn process_transfer(
         Ok(t) => t,
         Err(e) => return ("400 Bad Request", format!(r#"{{"error":"{e}"}}"#)),
     };
+    if let Err(e) = ensure_no_public_exits(&tx) {
+        return (
+            "400 Bad Request",
+            format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
+        );
+    }
     let (pool_id, allowed_assets, ring_pts) = {
         let Ok(st) = state.lock() else {
             return ("500 Internal Server Error", POISONED_STATE_JSON.to_string());
@@ -2154,6 +2209,12 @@ fn process_transfer(
                 );
             }
             if let Err(e) = st.ensure_ring_not_exited(i, &inp.ring_indices) {
+                return (
+                    "400 Bad Request",
+                    format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
+                );
+            }
+            if let Err(e) = st.ensure_ring_not_vault_bound(i, &inp.ring_indices) {
                 return (
                     "400 Bad Request",
                     format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
@@ -2187,6 +2248,12 @@ fn process_transfer(
     };
     for (i, inp) in tx.inputs.iter().enumerate() {
         if let Err(e) = st.ensure_ring_not_exited(i, &inp.ring_indices) {
+            return (
+                "400 Bad Request",
+                format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
+            );
+        }
+        if let Err(e) = st.ensure_ring_not_vault_bound(i, &inp.ring_indices) {
             return (
                 "400 Bad Request",
                 format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
@@ -2245,6 +2312,12 @@ fn process_epoch_submit(
         Ok(t) => t,
         Err(e) => return ("400 Bad Request", format!(r#"{{"error":"{e}"}}"#)),
     };
+    if let Err(e) = ensure_no_public_exits(&tx) {
+        return (
+            "400 Bad Request",
+            format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
+        );
+    }
     let (pool_id, allowed_assets, ring_pts) = {
         let Ok(st) = state.lock() else {
             return ("500 Internal Server Error", POISONED_STATE_JSON.to_string());
@@ -2262,6 +2335,12 @@ fn process_epoch_submit(
                 );
             }
             if let Err(e) = st.ensure_ring_not_exited(i, &inp.ring_indices) {
+                return (
+                    "400 Bad Request",
+                    format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
+                );
+            }
+            if let Err(e) = st.ensure_ring_not_vault_bound(i, &inp.ring_indices) {
                 return (
                     "400 Bad Request",
                     format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
@@ -2294,6 +2373,12 @@ fn process_epoch_submit(
     };
     for (i, inp) in tx.inputs.iter().enumerate() {
         if let Err(e) = st.ensure_ring_not_exited(i, &inp.ring_indices) {
+            return (
+                "400 Bad Request",
+                format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
+            );
+        }
+        if let Err(e) = st.ensure_ring_not_vault_bound(i, &inp.ring_indices) {
             return (
                 "400 Bad Request",
                 format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),

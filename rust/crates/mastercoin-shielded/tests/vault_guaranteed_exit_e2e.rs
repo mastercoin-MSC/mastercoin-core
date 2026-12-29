@@ -428,7 +428,7 @@ fn unified_pool_closes_l1_exit_plus_inpool_double_spend_in_both_race_directions_
         )
         .is_err());
 
-    // --- RACE DIRECTION 2: Queue in-pool transfer FIRST, THEN L1 exit confirms before flush ---
+    // --- RACE DIRECTION 2: in-pool spend of a vault-bound note is refused before any L1 exit ---
     // Add one more vault-backed note (index 4) so unexited ring of size 4 is [1, 2, 3, 4].
     let note4 = make_m2_note(0, 10_000, 74);
     let op4 = Outpoint {
@@ -478,11 +478,16 @@ fn unified_pool_closes_l1_exit_plus_inpool_double_spend_in_both_race_directions_
         &[],
     )
     .expect("build racing transfer for note 1");
-    pool.queue_transfer_m2(&racing_tx.serialize())
-        .expect("note 1 is unexited so queueing initially succeeds");
-    assert_eq!(pool.pending_epoch_txs.len(), 1);
+    // Fail-closed: a ring containing vault-bound notes is refused at queue
+    // time until successor vault rotation exists, even though note 1 has
+    // not yet exited on L1.
+    let err_queue = pool
+        .queue_transfer_m2(&racing_tx.serialize())
+        .expect_err("vault-bound ring must be refused at queue time");
+    assert!(err_queue.contains("vault-bound"), "got: {err_queue}");
+    assert_eq!(pool.pending_epoch_txs.len(), 0);
 
-    // Before epoch flushes, note 1's L1 unilateral force-exit confirms!
+    // Note 1's L1 unilateral force-exit still confirms normally.
     let note1_cm = notes[1].commitment;
     let nf1 = derive_nullifier(&note1_cm, &outpoints[1]);
     let mut opret1 = Vec::from(EXIT_MARKER.as_slice());
@@ -496,12 +501,12 @@ fn unified_pool_closes_l1_exit_plus_inpool_double_spend_in_both_race_directions_
     assert_eq!(
         pool.pending_epoch_txs.len(),
         0,
-        "confirming L1 exit MUST immediately purge conflicting queued transfer"
+        "refused racing transfer must never enter the pending queue"
     );
 
     // Flushing the epoch commits cleanly with zero double-spend.
-    let (_cp, _opret) = pool.flush_epoch(None).expect("flush epoch after purge");
-    assert_eq!(pool.notes.len(), 5, "purged racing transfer must not mint output notes");
+    let (_cp, _opret) = pool.flush_epoch(None).expect("flush epoch after refusal");
+    assert_eq!(pool.notes.len(), 5, "refused racing transfer must not mint output notes");
 
     // --- WAL CRASH RECOVERY: replaying the WAL reproduces exact unified state ---
     let (replayed, torn) =
