@@ -2,7 +2,8 @@
 //! with encrypted on-disk seed persistence (`MCW1`) and optional SOCKS5/Tor pool routing.
 
 use std::env;
-use std::path::PathBuf;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
 use std::time::Duration;
@@ -13,6 +14,9 @@ use mastercoin_shielded::subaddress::{
 };
 use mastercoin_shielded::timing::WalletTimingPolicy;
 use mastercoin_shielded::wallet_daemon::{ShieldedWallet, ShieldedWalletServer};
+use mastercoin_shielded::wallet_catalog::{
+    load_catalog, migrate_mcw1, save_catalog, AddWalletRequest, BoundNetwork, WalletCatalog,
+};
 use mastercoin_shielded::wallet_store::{
     load_encrypted_wallet, save_encrypted_wallet, DEFAULT_KDF_ROUNDS,
 };
@@ -30,6 +34,8 @@ USAGE:\n\
   mastercoin-shielded-wallet subaddress (--seed-hex <64hex> | --wallet-file <path> --passphrase <str>)\n\
                              [--account <u32>] [--index <u32>] [--network <mainnet|signet|testnet|regtest>]\n\
   mastercoin-shielded-wallet subaddress-verify --address <msc1...|tmsc1...|rmsc1...> [--network <mainnet|signet|testnet|regtest>]\n\
+  mastercoin-shielded-wallet store --file <path> --passphrase-file <path> <add|list|rename|select|remove|export|migrate-mcw1> [...]\n\
+      Passphrase and wallet secrets are read from files or stdin, never argv.\n\
   mastercoin-shielded-wallet --help\n"
 }
 
@@ -273,6 +279,197 @@ fn cmd_subaddress_verify(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn read_secret_file(path: &str) -> Result<ZeroizingBuf, String> {
+    let mut data = Vec::new();
+    fs_read_capped(Path::new(path), 256 * 1024, &mut data)?;
+    while data.last() == Some(&b'\n') || data.last() == Some(&b'\r') {
+        data.pop();
+    }
+    Ok(ZeroizingBuf(data))
+}
+
+fn fs_read_capped(path: &Path, max: usize, out: &mut Vec<u8>) -> Result<(), String> {
+    let f = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    f.take(max as u64 + 1)
+        .read_to_end(out)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if out.len() > max {
+        return Err(format!("{} exceeds maximum size ({max} bytes)", path.display()));
+    }
+    Ok(())
+}
+
+fn read_stdin_secret() -> Result<ZeroizingBuf, String> {
+    let mut data = Vec::new();
+    io::stdin()
+        .take(256 * 1024 + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| format!("read stdin: {e}"))?;
+    if data.len() > 256 * 1024 {
+        return Err("stdin secret exceeds maximum size".to_string());
+    }
+    while data.last() == Some(&b'\n') || data.last() == Some(&b'\r') {
+        data.pop();
+    }
+    Ok(ZeroizingBuf(data))
+}
+
+fn cmd_store(args: &[String]) -> Result<(), String> {
+    if args.iter().any(|a| a == "--passphrase" || a == "--secret" || a == "--wif" || a == "--mnemonic")
+    {
+        return Err(
+            "store refuses secrets on argv; use --passphrase-file / --secret-file or stdin"
+                .to_string(),
+        );
+    }
+    let file = flag_val(args, "--file").ok_or_else(|| "store requires --file <path>".to_string())?;
+    let pass_file = flag_val(args, "--passphrase-file")
+        .ok_or_else(|| "store requires --passphrase-file <path>".to_string())?;
+    let pass = read_secret_file(&pass_file)?;
+    let passphrase = pass.as_str()?.to_string();
+    if passphrase.len() < 8 {
+        return Err("passphrase must be at least 8 characters".to_string());
+    }
+
+    let cmd = args
+        .iter()
+        .find(|a| {
+            matches!(
+                a.as_str(),
+                "add" | "list" | "rename" | "select" | "remove" | "export" | "migrate-mcw1"
+            )
+        })
+        .map(|s| s.as_str())
+        .ok_or_else(|| "store requires a subcommand: add|list|rename|select|remove|export|migrate-mcw1".to_string())?;
+
+    let path = Path::new(&file);
+    match cmd {
+        "list" => {
+            let cat = load_catalog(path, &passphrase)?;
+            print!("{{\"ok\":true,\"active\":");
+            match cat.active_id_hex() {
+                Some(id) => print!("\"{id}\""),
+                None => print!("null"),
+            }
+            print!(",\"wallets\":[");
+            for (i, w) in cat.list().iter().enumerate() {
+                if i > 0 {
+                    print!(",");
+                }
+                print!(
+                    "{{\"id\":\"{}\",\"label\":\"{}\",\"kind\":\"{}\",\"rail\":\"{}\",\"network\":\"{}\",\"address\":\"{}\",\"watch_only\":{}}}",
+                    w.id,
+                    w.label.replace('"', ""),
+                    w.kind.as_str(),
+                    w.rail.as_str(),
+                    w.network.as_str(),
+                    w.address.replace('"', ""),
+                    w.watch_only
+                );
+            }
+            println!("]}}");
+            Ok(())
+        }
+        "add" => {
+            let label = flag_val(args, "--label").ok_or_else(|| "add requires --label".to_string())?;
+            let network = BoundNetwork::parse(
+                &flag_val(args, "--network").unwrap_or_else(|| "mainnet".to_string()),
+            )?;
+            let secret = if let Some(sf) = flag_val(args, "--secret-file") {
+                read_secret_file(&sf)?
+            } else {
+                read_stdin_secret()?
+            };
+            let bip39_pass = flag_val(args, "--bip39-passphrase-file")
+                .map(|p| read_secret_file(&p))
+                .transpose()?;
+            let chain = flag_val(args, "--chain");
+            let restore = flag_val(args, "--restore-height")
+                .map(|s| {
+                    s.parse::<u64>()
+                        .map_err(|_| "invalid --restore-height".to_string())
+                })
+                .transpose()?;
+            let mut cat = if path.is_file() {
+                load_catalog(path, &passphrase)?
+            } else {
+                WalletCatalog::new()?
+            };
+            let meta = cat.add(AddWalletRequest {
+                label: &label,
+                network,
+                secret: secret.as_str()?,
+                bip39_passphrase: bip39_pass.as_ref().map(|b| b.as_str()).transpose()?,
+                explicit_chain: chain.as_deref(),
+                restore_height: restore,
+                monero_view_hex: None,
+            })?;
+            save_catalog(path, &cat, &passphrase)?;
+            println!(
+                "{{\"ok\":true,\"id\":\"{}\",\"kind\":\"{}\",\"address\":\"{}\"}}",
+                meta.id,
+                meta.kind.as_str(),
+                meta.address.replace('"', "")
+            );
+            Ok(())
+        }
+        "rename" => {
+            let id = flag_val(args, "--id").ok_or_else(|| "rename requires --id".to_string())?;
+            let label = flag_val(args, "--label").ok_or_else(|| "rename requires --label".to_string())?;
+            let mut cat = load_catalog(path, &passphrase)?;
+            cat.rename(&id, &label)?;
+            save_catalog(path, &cat, &passphrase)?;
+            println!("{{\"ok\":true}}");
+            Ok(())
+        }
+        "select" => {
+            let id = flag_val(args, "--id").ok_or_else(|| "select requires --id".to_string())?;
+            let mut cat = load_catalog(path, &passphrase)?;
+            let meta = cat.select(&id)?;
+            save_catalog(path, &cat, &passphrase)?;
+            println!("{{\"ok\":true,\"id\":\"{}\"}}", meta.id);
+            Ok(())
+        }
+        "remove" => {
+            let id = flag_val(args, "--id").ok_or_else(|| "remove requires --id".to_string())?;
+            let confirm = flag_val(args, "--confirm-id")
+                .ok_or_else(|| "remove requires --confirm-id matching --id".to_string())?;
+            let mut cat = load_catalog(path, &passphrase)?;
+            cat.remove(&id, &confirm)?;
+            save_catalog(path, &cat, &passphrase)?;
+            println!("{{\"ok\":true}}");
+            Ok(())
+        }
+        "export" => {
+            let out = flag_val(args, "--out").ok_or_else(|| "export requires --out <path>".to_string())?;
+            let cat = load_catalog(path, &passphrase)?;
+            save_catalog(Path::new(&out), &cat, &passphrase)?;
+            println!("{{\"ok\":true}}");
+            Ok(())
+        }
+        "migrate-mcw1" => {
+            let mcw = flag_val(args, "--mcw").ok_or_else(|| "migrate-mcw1 requires --mcw <path>".to_string())?;
+            let mcw_pass_file = flag_val(args, "--mcw-passphrase-file")
+                .ok_or_else(|| "migrate-mcw1 requires --mcw-passphrase-file <path>".to_string())?;
+            let label = flag_val(args, "--label").ok_or_else(|| "migrate-mcw1 requires --label".to_string())?;
+            let network = BoundNetwork::parse(
+                &flag_val(args, "--network").unwrap_or_else(|| "mainnet".to_string()),
+            )?;
+            let mcw_pass = read_secret_file(&mcw_pass_file)?;
+            let mut cat = if path.is_file() {
+                load_catalog(path, &passphrase)?
+            } else {
+                WalletCatalog::new()?
+            };
+            let meta = migrate_mcw1(&mut cat, Path::new(&mcw), mcw_pass.as_str()?, &label, network)?;
+            save_catalog(path, &cat, &passphrase)?;
+            println!("{{\"ok\":true,\"id\":\"{}\"}}", meta.id);
+            Ok(())
+        }
+        _ => Err("unknown store subcommand".to_string()),
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if args.len() <= 1 || args.iter().any(|a| a == "-h" || a == "--help") {
@@ -301,6 +498,15 @@ fn main() -> ExitCode {
         }
         Some("subaddress-verify") => {
             return match cmd_subaddress_verify(&args[2..]) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        Some("store") => {
+            return match cmd_store(&args[2..]) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("error: {e}");
