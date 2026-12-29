@@ -20,14 +20,11 @@
 use std::collections::BTreeSet;
 
 use mastercoin_consensus_ffi::wire;
-use mastercoin_ledger_core::{
-    extract_private_pool_sync_from_wal, LedgerNetwork, PrivateDeltaMode, NOTE_TREE_CAPACITY,
-};
+use mastercoin_ledger_core::{LedgerNetwork, PrivateDeltaMode, NOTE_TREE_CAPACITY};
 use mastercoin_shielded::zeroize::{ct_eq_bytes, zeroize_bytes};
 use mastercoin_stark::poseidon2::hash_nullifier;
 use mastercoin_stark::sha256::sha256;
 use mastercoin_stark::{OutputNoteWitness, StarkDigest};
-use mastercoin_wire::hex;
 
 use crate::{fill_os_random, Note, Prepared, SResult, Wallet};
 
@@ -202,82 +199,7 @@ pub fn decrypt_self_recovery_memo(
 /// 2. Plain hex-encoded WAL line or `"-"` marker.
 /// 3. Raw binary WAL bytes (e.g. direct `Pool::snapshot()` dump).
 pub fn parse_private_pool_wal_input(raw: &[u8]) -> SResult<Vec<u8>> {
-    if raw.is_empty() {
-        return Ok(Vec::new());
-    }
-    // Any non-empty binary WAL record begins with a 4-byte big-endian length
-    // (< 16 MiB) and therefore contains NUL bytes; text files never do.
-    if !raw.contains(&0u8) {
-        if let Ok(text) = std::str::from_utf8(raw) {
-            let mut data_lines: Vec<&str> = Vec::new();
-            let mut hash_lines: Vec<&str> = Vec::new();
-            let mut saw_comment = false;
-            for raw_line in text.split('\n') {
-                let line = raw_line.trim_end_matches('\r');
-                if line.is_empty() {
-                    continue;
-                }
-                if line.starts_with('#') {
-                    saw_comment = true;
-                    continue;
-                }
-                if let Some(h) = line.strip_prefix('!') {
-                    hash_lines.push(h);
-                    continue;
-                }
-                data_lines.push(line);
-            }
-            if !hash_lines.is_empty() || saw_comment {
-                if hash_lines.len() != 1 {
-                    return Err(format!(
-                        "privatepool.dat must contain exactly 1 checksum line, found {}",
-                        hash_lines.len()
-                    ));
-                }
-                if data_lines.len() != 1 {
-                    return Err(format!(
-                        "privatepool.dat must contain exactly 1 data line, found {}",
-                        data_lines.len()
-                    ));
-                }
-                let data_line = data_lines[0];
-                let expected_hex = hash_lines[0];
-                if expected_hex.len() != 64 || !expected_hex.bytes().all(|b| b.is_ascii_hexdigit())
-                {
-                    return Err("privatepool.dat checksum line is not 64 hex chars".into());
-                }
-                let expected_bytes =
-                    hex::decode(expected_hex).map_err(|_| "bad privatepool.dat checksum hex")?;
-                // Match src/omnicore/persistence.cpp: CHash256(data_line) formatted
-                // via uint256::ToString() (reversed / display byte order).
-                let mut computed = sha256(&sha256(data_line.as_bytes()));
-                computed.reverse();
-                if !ct_eq_bytes(&computed, &expected_bytes) {
-                    return Err("privatepool.dat checksum mismatch".into());
-                }
-                if data_line == "-" {
-                    return Ok(Vec::new());
-                }
-                if data_line.len() % 2 != 0 || !data_line.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return Err("privatepool.dat payload is not valid hex".into());
-                }
-                return hex::decode(data_line).map_err(|_| "bad WAL hex".into());
-            }
-            if data_lines.is_empty() {
-                return Ok(Vec::new());
-            }
-            if data_lines.len() == 1 {
-                let trimmed = data_lines[0].trim();
-                if trimmed == "-" || trimmed.is_empty() {
-                    return Ok(Vec::new());
-                }
-                if trimmed.len() % 2 == 0 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return hex::decode(trimmed).map_err(|_| "bad WAL hex".into());
-                }
-            }
-        }
-    }
-    Ok(raw.to_vec())
+    mastercoin_private_view::parse_private_pool_wal_input(raw)
 }
 
 /// Summary returned by [`Wallet::sync_from_wal`].
@@ -292,14 +214,18 @@ pub struct WalSyncSummary {
 
 /// Derive the canonical consensus nullifier for one owned `Note`.
 pub fn note_nullifier(wallet: &Wallet, note: &Note) -> [u8; 32] {
-    let (sk, pk_hash) = wallet.stark_keypair();
-    let cm = OutputNoteWitness {
-        amount: note.amount,
-        pk_hash,
-        salt: note.salt,
-    }
-    .commitment(wallet.network, note.asset);
-    hash_nullifier(wallet.network, &sk, &cm).to_bytes()
+    mastercoin_private_view::note_nullifier(
+        wallet.network,
+        wallet.seed_bytes(),
+        &mastercoin_private_view::PrivateNote {
+            asset: note.asset,
+            amount: note.amount,
+            salt: note.salt,
+            leaf: note.leaf,
+            spent: note.spent,
+            confirmed: note.confirmed,
+        },
+    )
 }
 
 /// Synchronize a wallet's Merkle leaves, spent-note flags, and `shield_nonce`
@@ -312,95 +238,21 @@ pub fn note_nullifier(wallet: &Wallet, note: &Note) -> [u8; 32] {
 /// commitment is absent stays spent. A confirmed unspent note whose
 /// commitment vanishes fails closed.
 pub fn sync_wallet_from_wal(wallet: &mut Wallet, wal_bytes: &[u8]) -> SResult<WalSyncSummary> {
-    let sync = extract_private_pool_sync_from_wal(wal_bytes)
-        .map_err(|e| format!("invalid private-pool WAL: {e:?}"))?;
-
-    let (_, my_pk) = wallet.stark_keypair();
-    let mut relocated_leaves: Vec<(usize, usize)> = Vec::new();
-    let mut newly_confirmed: Vec<usize> = Vec::new();
-    let mut absent_spent_notes: Vec<usize> = Vec::new();
-    for (idx, n) in wallet.notes.iter().enumerate() {
-        if n.amount == 0 {
-            continue;
-        }
-        let expected_cm = OutputNoteWitness {
-            amount: n.amount,
-            pk_hash: my_pk,
-            salt: n.salt,
-        }
-        .commitment(wallet.network, n.asset)
-        .to_bytes();
-        let nf = note_nullifier(wallet, n);
-        let canonical_spent = sync.spent_nullifiers.contains(&nf);
-        if let Some(new_leaf) = sync.leaves.iter().position(|cm| *cm == expected_cm) {
-            if n.leaf != new_leaf {
-                relocated_leaves.push((idx, new_leaf));
-            }
-            if !n.confirmed {
-                newly_confirmed.push(idx);
-            }
-        } else if canonical_spent {
-            return Err(format!(
-                "WAL reorg/divergence: spent nullifier for note at leaf {} is missing its canonical commitment",
-                n.leaf
-            ));
-        } else if !n.confirmed || n.spent {
-            // Locally prepared output that never landed, or a confirmed note
-            // whose create+spend both left canonical history. Keep it spent so
-            // it cannot resurrect as a phantom unspent note.
-            absent_spent_notes.push(idx);
-        } else {
-            return Err(format!(
-                "WAL reorg/divergence: confirmed unspent note at leaf {} is missing from canonical WAL",
-                n.leaf
-            ));
-        }
-    }
-
-    for (idx, new_leaf) in relocated_leaves {
-        wallet.notes[idx].leaf = new_leaf;
-    }
-    for idx in newly_confirmed {
-        wallet.notes[idx].confirmed = true;
-    }
-
-    wallet.leaves = sync.leaves;
-    wallet.terminal_drain_mode = sync.terminal_drain_mode;
-    if let Ok(btc_key) = wallet.btc_key() {
-        let acct = btc_key.compressed_pubkey();
-        if let Some(&wal_nonce) = sync.next_nonces.get(&acct) {
-            if wal_nonce > wallet.shield_nonce {
-                wallet.shield_nonce = wal_nonce;
-            }
-        }
-    }
-
-    let mut newly_marked_spent = 0usize;
-    let mut unspent_notes = 0usize;
-    let mut spent_flags = Vec::with_capacity(wallet.notes.len());
-    for (idx, n) in wallet.notes.iter().enumerate() {
-        let nf = note_nullifier(wallet, n);
-        // Canonical WAL truth, except a reorged-away locally spent note stays
-        // spent until its commitment reappears in canonical history.
-        let is_spent = absent_spent_notes.contains(&idx) || sync.spent_nullifiers.contains(&nf);
-        if is_spent && !n.spent {
-            newly_marked_spent += 1;
-        }
-        if !is_spent && n.amount > 0 {
-            unspent_notes += 1;
-        }
-        spent_flags.push(is_spent);
-    }
-    for (n, flag) in wallet.notes.iter_mut().zip(spent_flags) {
-        n.spent = flag;
-    }
-
+    let mut view = wallet.to_view_state()?;
+    let acct = wallet.btc_key().ok().map(|k| k.compressed_pubkey());
+    let summary = mastercoin_private_view::sync_view_from_wal(
+        &mut view,
+        wal_bytes,
+        acct,
+        Some(&mut wallet.shield_nonce),
+    )?;
+    wallet.apply_view_state(&view);
     Ok(WalSyncSummary {
-        leaf_count: wallet.leaves.len(),
-        unspent_notes,
-        newly_marked_spent,
-        exit_only_mode: sync.exit_only_mode,
-        terminal_drain_mode: sync.terminal_drain_mode,
+        leaf_count: summary.leaf_count,
+        unspent_notes: summary.unspent_notes,
+        newly_marked_spent: summary.newly_marked_spent,
+        exit_only_mode: summary.exit_only_mode,
+        terminal_drain_mode: summary.terminal_drain_mode,
     })
 }
 

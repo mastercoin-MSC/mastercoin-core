@@ -151,6 +151,11 @@ h2 { margin: 0.15rem 0 0.55rem; font-size: clamp(1.55rem, 3vw, 2.05rem); letter-
 }
 .kicker.on-brand { color: #ffd2b3; }
 .lede, .quiet-note { color: var(--muted); margin: 0; }
+.quiet-note.on-brand { color: #ffd2b3; }
+.private-balance-card { background: var(--sheet); }
+.balance-row { display: flex; justify-content: space-between; gap: 1rem; }
+.balance-unverified { color: var(--copper); font-weight: 700; }
+.balance-verified { color: var(--brand); font-weight: 700; }
 
 .welcome-sheet {
   background: linear-gradient(160deg, var(--brand-2), var(--brand) 58%);

@@ -4,6 +4,8 @@ Zero-install, non-custodial browser wallet running the audited `std`-only Rust c
 
 Works on **macOS, Linux, Windows, Android, and iOS** browsers and deploys directly to **Cloudflare Workers Static Assets**.
 
+Unlocked wallets show a canonical Signet `smsc1` receive address derived from the wallet secret, can import `mastercoin-private-sender` note packets, and compute the unspent private balance in the browser. Live Signet pool sync is not exposed by the public Signet API and this page keeps `connect-src 'self'`, so spent status is checked by importing the same private-pool WAL file the CLI uses. Until that file is imported, any shown private balance is labeled unverified.
+
 ## Build & Test Locally
 
 ```sh

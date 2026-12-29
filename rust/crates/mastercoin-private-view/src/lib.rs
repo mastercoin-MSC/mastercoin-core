@@ -1,0 +1,678 @@
+//! Shared private-note view used by `mastercoin-private-sender` and the
+//! browser WASM wallet. Key, address, commitment, packet, and WAL logic
+//! are the same functions the CLI uses; this crate does not prove or
+//! verify STARKs.
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+
+use mastercoin_ledger_core::{extract_private_pool_sync_from_wal, LedgerNetwork};
+use mastercoin_shielded::zeroize::{ct_eq_bytes, zeroize_bytes};
+use mastercoin_stark::poseidon2::hash_nullifier;
+use mastercoin_stark::sha256::sha256;
+use mastercoin_stark::{
+    decode_private_address, encode_private_address, keypair_from_seed, OutputNoteWitness,
+    StarkDigest,
+};
+use mastercoin_wire::hex;
+use mastercoin_wire::unified_addr::{decode_unified_address, UnifiedReceiver};
+
+pub type VResult<T> = Result<T, String>;
+
+/// Property ID 1 is MSC.
+pub const ASSET_MSC: u32 = 1;
+
+#[derive(Clone)]
+pub struct PrivateNote {
+    pub asset: u32,
+    pub amount: u64,
+    pub salt: StarkDigest,
+    pub leaf: usize,
+    pub spent: bool,
+    pub confirmed: bool,
+}
+
+impl std::fmt::Debug for PrivateNote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PrivateNote")
+            .field("asset", &self.asset)
+            .field("amount", &self.amount)
+            .field("salt", &"[redacted]")
+            .field("leaf", &self.leaf)
+            .field("spent", &self.spent)
+            .field("confirmed", &self.confirmed)
+            .finish()
+    }
+}
+
+impl Drop for PrivateNote {
+    fn drop(&mut self) {
+        self.salt.0.fill(0);
+        std::hint::black_box(&self.salt.0);
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WalSyncSummary {
+    pub leaf_count: usize,
+    pub unspent_notes: usize,
+    pub newly_marked_spent: usize,
+    pub exit_only_mode: bool,
+    pub terminal_drain_mode: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportOutcome {
+    pub imported: bool,
+    pub asset: u32,
+    pub amount: u64,
+    pub leaf: usize,
+}
+
+pub struct PrivateViewState {
+    pub network: LedgerNetwork,
+    seed: [u8; 32],
+    pub leaves: Vec<[u8; 32]>,
+    pub notes: Vec<PrivateNote>,
+    pub terminal_drain_mode: bool,
+    pub wal_checked: bool,
+}
+
+impl Drop for PrivateViewState {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.seed);
+        for n in &mut self.notes {
+            n.salt.0.fill(0);
+        }
+    }
+}
+
+impl PrivateViewState {
+    pub fn from_seed(network: LedgerNetwork, mut seed: [u8; 32]) -> VResult<Self> {
+        if matches!(network, LedgerNetwork::Mainnet) {
+            zeroize_bytes(&mut seed);
+            return Err("mainnet refused: PRIVATE_TRANSFER is off on mainnet".into());
+        }
+        if !matches!(
+            network,
+            LedgerNetwork::Signet | LedgerNetwork::Regtest | LedgerNetwork::Testnet
+        ) {
+            zeroize_bytes(&mut seed);
+            return Err("unsupported private-view network".into());
+        }
+        let state = Self {
+            network,
+            seed,
+            leaves: Vec::new(),
+            notes: Vec::new(),
+            terminal_drain_mode: false,
+            wal_checked: false,
+        };
+        zeroize_bytes(&mut seed);
+        Ok(state)
+    }
+
+    pub fn seed_bytes(&self) -> &[u8; 32] {
+        &self.seed
+    }
+
+    pub fn stark_keypair(&self) -> (StarkDigest, StarkDigest) {
+        keypair_from_seed(self.network, &self.seed)
+    }
+
+    pub fn private_address(&self) -> String {
+        encode_private_address(self.network, &self.stark_keypair().1)
+    }
+
+    pub fn unspent_balance(&self, asset: u32) -> u64 {
+        self.notes
+            .iter()
+            .filter(|n| !n.spent && n.asset == asset)
+            .fold(0u64, |acc, n| acc.saturating_add(n.amount))
+    }
+
+    pub fn unspent_by_asset(&self) -> BTreeMap<u32, u64> {
+        let mut out = BTreeMap::new();
+        for n in &self.notes {
+            if !n.spent && n.amount > 0 {
+                let entry = out.entry(n.asset).or_insert(0u64);
+                *entry = entry.saturating_add(n.amount);
+            }
+        }
+        out
+    }
+
+    /// Import a `mastercoin-private-sender` note packet. When
+    /// `reject_duplicate` is true (browser wallet), a packet already in
+    /// this view is refused. The CLI keeps the historical idempotent path.
+    pub fn import_packet(&mut self, text: &str, reject_duplicate: bool) -> VResult<ImportOutcome> {
+        import_note_packet(self, text, reject_duplicate)
+    }
+
+    pub fn sync_from_wal_file(&mut self, raw: &[u8]) -> VResult<WalSyncSummary> {
+        let wal_bytes = parse_private_pool_wal_input(raw)?;
+        let summary = sync_view_from_wal(self, &wal_bytes, None, None)?;
+        self.wal_checked = true;
+        Ok(summary)
+    }
+
+    pub fn serialize_notes(&self) -> String {
+        let mut s = String::new();
+        s.push_str("version=1\n");
+        s.push_str(&format!(
+            "network={}\nwal_checked={}\nterminal_drain_mode={}\n",
+            self.network.tag_byte(),
+            self.wal_checked as u8,
+            self.terminal_drain_mode as u8
+        ));
+        for l in &self.leaves {
+            s.push_str(&format!("leaf={}\n", hex::encode(l)));
+        }
+        for n in &self.notes {
+            let mut sb = n.salt.to_bytes();
+            s.push_str(&format!(
+                "note={},{},{},{},{},{}\n",
+                n.asset,
+                n.amount,
+                hex::encode(&sb),
+                n.leaf,
+                n.spent as u8,
+                n.confirmed as u8
+            ));
+            zeroize_bytes(&mut sb);
+        }
+        s
+    }
+
+    pub fn restore_notes(&mut self, text: &str) -> VResult<()> {
+        let mut leaves = Vec::new();
+        let mut notes = Vec::new();
+        let mut wal_checked = false;
+        let mut terminal = false;
+        let mut saw_network = false;
+        for line in text.lines() {
+            if line.is_empty() {
+                continue;
+            }
+            let (k, v) = line.split_once('=').ok_or("corrupt notes record")?;
+            match k {
+                "version" => {
+                    if v != "1" {
+                        return Err("unsupported notes version".into());
+                    }
+                }
+                "network" => {
+                    let tag: u8 = v.parse().map_err(|_| "bad notes network")?;
+                    let net = LedgerNetwork::from_tag_byte(tag).ok_or("bad notes network")?;
+                    if net != self.network {
+                        return Err("saved notes are for another network".into());
+                    }
+                    saw_network = true;
+                }
+                "wal_checked" => wal_checked = v == "1",
+                "terminal_drain_mode" => terminal = v == "1",
+                "leaf" => {
+                    let b = hex::decode(v).map_err(|_| "bad leaf")?;
+                    leaves.push(<[u8; 32]>::try_from(&b[..]).map_err(|_| "bad leaf")?);
+                }
+                "note" => {
+                    let p: Vec<&str> = v.split(',').collect();
+                    if p.len() != 6 {
+                        return Err("bad note".into());
+                    }
+                    let mut sb = hex::decode(p[2]).map_err(|_| "bad salt")?;
+                    let arr = <[u8; 32]>::try_from(&sb[..]).map_err(|_| "bad salt");
+                    zeroize_bytes(&mut sb);
+                    let mut salt_arr = arr?;
+                    let salt = StarkDigest::from_bytes(&salt_arr).map_err(|_| "non-canonical salt");
+                    zeroize_bytes(&mut salt_arr);
+                    notes.push(PrivateNote {
+                        asset: p[0].parse().map_err(|_| "bad note")?,
+                        amount: p[1].parse().map_err(|_| "bad note")?,
+                        salt: salt?,
+                        leaf: p[3].parse().map_err(|_| "bad note")?,
+                        spent: p[4] == "1",
+                        confirmed: p[5] == "1",
+                    });
+                }
+                _ => return Err(format!("unknown notes key {k}")),
+            }
+        }
+        if !saw_network {
+            return Err("saved notes missing network".into());
+        }
+        self.leaves = leaves;
+        self.notes = notes;
+        self.wal_checked = wal_checked;
+        self.terminal_drain_mode = terminal;
+        Ok(())
+    }
+}
+
+pub fn parse_network_for_view(s: &str) -> VResult<LedgerNetwork> {
+    match s.to_ascii_lowercase().as_str() {
+        "signet" => Ok(LedgerNetwork::Signet),
+        "regtest" => Ok(LedgerNetwork::Regtest),
+        "main" | "mainnet" => Err("mainnet refused: PRIVATE_TRANSFER is off on mainnet".into()),
+        "test" | "testnet" => {
+            Err("private view is Signet-only (regtest allowed in tests)".into())
+        }
+        other => Err(format!("unknown network {other}")),
+    }
+}
+
+pub fn classify_unified_address(addr: &str) -> Option<(LedgerNetwork, bool)> {
+    let decoded = decode_unified_address(addr).ok()?;
+    let network = match decoded.network {
+        mastercoin_wire::unified_addr::UnifiedNetwork::Mainnet => LedgerNetwork::Mainnet,
+        mastercoin_wire::unified_addr::UnifiedNetwork::Signet => LedgerNetwork::Signet,
+        mastercoin_wire::unified_addr::UnifiedNetwork::Testnet => LedgerNetwork::Testnet,
+        mastercoin_wire::unified_addr::UnifiedNetwork::Regtest => LedgerNetwork::Regtest,
+    };
+    let v1 = matches!(decoded.receiver, UnifiedReceiver::ShieldedMcqrV1 { .. });
+    Some((network, v1))
+}
+
+pub fn decode_view_address(addr: &str) -> VResult<(LedgerNetwork, StarkDigest)> {
+    decode_private_address(addr).map_err(|e| format!("bad private address: {e}"))
+}
+
+/// Parse a private-pool WAL input file from any supported source:
+/// 1. `omnicored` `privatepool-<blockhash>.dat`
+/// 2. Plain hex-encoded WAL line or `"-"` marker
+/// 3. Raw binary WAL bytes (`Pool::snapshot()`)
+pub fn parse_private_pool_wal_input(raw: &[u8]) -> VResult<Vec<u8>> {
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !raw.contains(&0u8) {
+        if let Ok(text) = std::str::from_utf8(raw) {
+            let mut data_lines: Vec<&str> = Vec::new();
+            let mut hash_lines: Vec<&str> = Vec::new();
+            let mut saw_comment = false;
+            for raw_line in text.split('\n') {
+                let line = raw_line.trim_end_matches('\r');
+                if line.is_empty() {
+                    continue;
+                }
+                if line.starts_with('#') {
+                    saw_comment = true;
+                    continue;
+                }
+                if let Some(h) = line.strip_prefix('!') {
+                    hash_lines.push(h);
+                    continue;
+                }
+                data_lines.push(line);
+            }
+            if !hash_lines.is_empty() || saw_comment {
+                if hash_lines.len() != 1 {
+                    return Err(format!(
+                        "privatepool.dat must contain exactly 1 checksum line, found {}",
+                        hash_lines.len()
+                    ));
+                }
+                if data_lines.len() != 1 {
+                    return Err(format!(
+                        "privatepool.dat must contain exactly 1 data line, found {}",
+                        data_lines.len()
+                    ));
+                }
+                let data_line = data_lines[0];
+                let expected_hex = hash_lines[0];
+                if expected_hex.len() != 64 || !expected_hex.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return Err("privatepool.dat checksum line is not 64 hex chars".into());
+                }
+                let expected_bytes =
+                    hex::decode(expected_hex).map_err(|_| "bad privatepool.dat checksum hex")?;
+                let mut computed = sha256(&sha256(data_line.as_bytes()));
+                computed.reverse();
+                if !ct_eq_bytes(&computed, &expected_bytes) {
+                    return Err("privatepool.dat checksum mismatch".into());
+                }
+                if data_line == "-" {
+                    return Ok(Vec::new());
+                }
+                if data_line.len() % 2 != 0 || !data_line.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err("privatepool.dat payload is not valid hex".into());
+                }
+                return hex::decode(data_line).map_err(|_| "bad WAL hex".into());
+            }
+            if data_lines.is_empty() {
+                return Ok(Vec::new());
+            }
+            if data_lines.len() == 1 {
+                let trimmed = data_lines[0].trim();
+                if trimmed == "-" || trimmed.is_empty() {
+                    return Ok(Vec::new());
+                }
+                if trimmed.len() % 2 == 0 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return hex::decode(trimmed).map_err(|_| "bad WAL hex".into());
+                }
+            }
+        }
+    }
+    Ok(raw.to_vec())
+}
+
+pub fn note_nullifier(network: LedgerNetwork, seed: &[u8; 32], note: &PrivateNote) -> [u8; 32] {
+    let (sk, pk_hash) = keypair_from_seed(network, seed);
+    let cm = OutputNoteWitness {
+        amount: note.amount,
+        pk_hash,
+        salt: note.salt,
+    }
+    .commitment(network, note.asset);
+    hash_nullifier(network, &sk, &cm).to_bytes()
+}
+
+pub fn import_note_packet(
+    state: &mut PrivateViewState,
+    text: &str,
+    reject_duplicate: bool,
+) -> VResult<ImportOutcome> {
+    let (mut network, mut asset, mut amount, mut salt_cm) = (None, None, None, None);
+    let mut leaves: Vec<[u8; 32]> = Vec::new();
+    let mut salt = None;
+    for line in text.lines() {
+        let (k, v) = line.split_once('=').ok_or("corrupt packet")?;
+        match k {
+            "network" => {
+                let net = v.parse::<u8>().map_err(|_| "packet has invalid network")?;
+                if net != state.network.tag_byte() {
+                    return Err("packet is for another network".into());
+                }
+                network = Some(net);
+            }
+            "asset" => asset = Some(v.parse().map_err(|_| "packet has invalid asset")?),
+            "amount" => amount = Some(v.parse().map_err(|_| "packet has invalid amount")?),
+            "salt" => {
+                let b = hex::decode(v).map_err(|_| "packet has invalid salt")?;
+                let arr = <[u8; 32]>::try_from(&b[..]).map_err(|_| "packet has invalid salt")?;
+                salt = Some(StarkDigest::from_bytes(&arr).map_err(|_| "non-canonical salt")?);
+            }
+            "commitment" => {
+                let b = hex::decode(v).map_err(|_| "packet has invalid commitment")?;
+                salt_cm = Some(
+                    <[u8; 32]>::try_from(&b[..]).map_err(|_| "packet has invalid commitment")?,
+                );
+            }
+            "leaf" => {
+                let b = hex::decode(v).map_err(|_| "packet has invalid leaf")?;
+                leaves.push(<[u8; 32]>::try_from(&b[..]).map_err(|_| "packet has invalid leaf")?);
+            }
+            "version" => {}
+            _ => return Err(format!("unknown packet key: {k}")),
+        }
+    }
+    let _network = network.ok_or("packet missing required field: network")?;
+    let asset = asset.ok_or("packet missing required field: asset")?;
+    let amount = amount.ok_or("packet missing required field: amount")?;
+    let salt = salt.ok_or("packet missing required field: salt")?;
+    let cm = salt_cm.ok_or("packet missing required field: commitment")?;
+    if leaves.is_empty() {
+        return Err("packet missing required field: leaf".into());
+    }
+    let check = OutputNoteWitness {
+        amount,
+        pk_hash: state.stark_keypair().1,
+        salt,
+    }
+    .commitment(state.network, asset)
+    .to_bytes();
+    if check != cm {
+        return Err("packet does not open to this wallet's key".into());
+    }
+    let leaf = leaves
+        .iter()
+        .position(|l| l == &cm)
+        .ok_or("commitment not in packet tree")?;
+    let already_imported = state.notes.iter().any(|n| {
+        n.leaf == leaf && n.salt == salt && n.asset == asset && n.amount == amount
+    });
+    if already_imported {
+        if reject_duplicate {
+            return Err("duplicate note packet".into());
+        }
+        let trees_consistent = if leaves.len() >= state.leaves.len() {
+            leaves[..state.leaves.len()] == state.leaves[..]
+        } else {
+            state.leaves[..leaves.len()] == leaves[..]
+        };
+        if !trees_consistent {
+            return Err("packet note tree does not extend this wallet's tree".into());
+        }
+        if leaves.len() > state.leaves.len() {
+            state.leaves = leaves;
+        }
+        return Ok(ImportOutcome {
+            imported: false,
+            asset,
+            amount,
+            leaf,
+        });
+    }
+    if leaves.len() < state.leaves.len() || leaves[..state.leaves.len()] != state.leaves[..] {
+        return Err("packet note tree does not extend this wallet's tree".into());
+    }
+    state.leaves = leaves;
+    state.notes.push(PrivateNote {
+        asset,
+        amount,
+        salt,
+        leaf,
+        spent: false,
+        confirmed: true,
+    });
+    // A newly imported note has not been checked against a later WAL.
+    state.wal_checked = false;
+    Ok(ImportOutcome {
+        imported: true,
+        asset,
+        amount,
+        leaf,
+    })
+}
+
+pub fn sync_view_from_wal(
+    state: &mut PrivateViewState,
+    wal_bytes: &[u8],
+    shield_account: Option<[u8; 33]>,
+    shield_nonce: Option<&mut u64>,
+) -> VResult<WalSyncSummary> {
+    let sync = extract_private_pool_sync_from_wal(wal_bytes)
+        .map_err(|e| format!("invalid private-pool WAL: {e:?}"))?;
+
+    let (_, my_pk) = state.stark_keypair();
+    let mut relocated_leaves: Vec<(usize, usize)> = Vec::new();
+    let mut newly_confirmed: Vec<usize> = Vec::new();
+    let mut absent_spent_notes: Vec<usize> = Vec::new();
+    for (idx, n) in state.notes.iter().enumerate() {
+        if n.amount == 0 {
+            continue;
+        }
+        let expected_cm = OutputNoteWitness {
+            amount: n.amount,
+            pk_hash: my_pk,
+            salt: n.salt,
+        }
+        .commitment(state.network, n.asset)
+        .to_bytes();
+        let nf = note_nullifier(state.network, &state.seed, n);
+        let canonical_spent = sync.spent_nullifiers.contains(&nf);
+        if let Some(new_leaf) = sync.leaves.iter().position(|cm| *cm == expected_cm) {
+            if n.leaf != new_leaf {
+                relocated_leaves.push((idx, new_leaf));
+            }
+            if !n.confirmed {
+                newly_confirmed.push(idx);
+            }
+        } else if canonical_spent {
+            return Err(format!(
+                "WAL reorg/divergence: spent nullifier for note at leaf {} is missing its canonical commitment",
+                n.leaf
+            ));
+        } else if !n.confirmed || n.spent {
+            absent_spent_notes.push(idx);
+        } else {
+            return Err(format!(
+                "WAL reorg/divergence: confirmed unspent note at leaf {} is missing from canonical WAL",
+                n.leaf
+            ));
+        }
+    }
+
+    for (idx, new_leaf) in relocated_leaves {
+        state.notes[idx].leaf = new_leaf;
+    }
+    for idx in newly_confirmed {
+        state.notes[idx].confirmed = true;
+    }
+
+    state.leaves = sync.leaves;
+    state.terminal_drain_mode = sync.terminal_drain_mode;
+    if let (Some(acct), Some(nonce_slot)) = (shield_account, shield_nonce) {
+        if let Some(&wal_nonce) = sync.next_nonces.get(&acct) {
+            if wal_nonce > *nonce_slot {
+                *nonce_slot = wal_nonce;
+            }
+        }
+    }
+
+    let mut newly_marked_spent = 0usize;
+    let mut unspent_notes = 0usize;
+    let mut spent_flags = Vec::with_capacity(state.notes.len());
+    for (idx, n) in state.notes.iter().enumerate() {
+        let nf = note_nullifier(state.network, &state.seed, n);
+        let is_spent = absent_spent_notes.contains(&idx) || sync.spent_nullifiers.contains(&nf);
+        if is_spent && !n.spent {
+            newly_marked_spent += 1;
+        }
+        if !is_spent && n.amount > 0 {
+            unspent_notes += 1;
+        }
+        spent_flags.push(is_spent);
+    }
+    for (n, flag) in state.notes.iter_mut().zip(spent_flags) {
+        n.spent = flag;
+    }
+
+    Ok(WalSyncSummary {
+        leaf_count: state.leaves.len(),
+        unspent_notes,
+        newly_marked_spent,
+        exit_only_mode: sync.exit_only_mode,
+        terminal_drain_mode: sync.terminal_drain_mode,
+    })
+}
+
+/// Build a packet for tests using the real commitment function.
+pub fn packet_for_note(
+    network: LedgerNetwork,
+    pk_hash: StarkDigest,
+    asset: u32,
+    amount: u64,
+    salt: StarkDigest,
+    prior_leaves: &[[u8; 32]],
+) -> String {
+    let cm = OutputNoteWitness {
+        amount,
+        pk_hash,
+        salt,
+    }
+    .commitment(network, asset)
+    .to_bytes();
+    let mut s = String::new();
+    s.push_str("version=1\n");
+    s.push_str(&format!(
+        "network={}\nasset={}\namount={}\nsalt={}\ncommitment={}\n",
+        network.tag_byte(),
+        asset,
+        amount,
+        hex::encode(&salt.to_bytes()),
+        hex::encode(&cm)
+    ));
+    for l in prior_leaves {
+        s.push_str(&format!("leaf={}\n", hex::encode(l)));
+    }
+    s.push_str(&format!("leaf={}\n", hex::encode(&cm)));
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mastercoin_stark::poseidon2::derive_secret_key;
+
+    fn salt_from(tag: u8) -> StarkDigest {
+        derive_secret_key(LedgerNetwork::Signet, &[tag; 32])
+    }
+
+    #[test]
+    fn signet_address_matches_stark_encoder() {
+        let seed = [0x42u8; 32];
+        let view = PrivateViewState::from_seed(LedgerNetwork::Signet, seed).unwrap();
+        let (_sk, pk) = keypair_from_seed(LedgerNetwork::Signet, &seed);
+        let addr = view.private_address();
+        assert!(addr.starts_with("smsc1"), "{addr}");
+        assert_eq!(addr.len(), 64);
+        assert_eq!(addr, encode_private_address(LedgerNetwork::Signet, &pk));
+    }
+
+    #[test]
+    fn import_accepts_own_note_and_rejects_negatives() {
+        let seed = [0x11u8; 32];
+        let mut view = PrivateViewState::from_seed(LedgerNetwork::Signet, seed).unwrap();
+        let pk = view.stark_keypair().1;
+        let salt = salt_from(7);
+        let packet = packet_for_note(LedgerNetwork::Signet, pk, ASSET_MSC, 50_000_000, salt, &[]);
+        let out = view.import_packet(&packet, true).unwrap();
+        assert!(out.imported);
+        assert_eq!(view.unspent_balance(ASSET_MSC), 50_000_000);
+        assert!(!view.wal_checked);
+
+        assert_eq!(
+            view.import_packet(&packet, true).unwrap_err(),
+            "duplicate note packet"
+        );
+
+        let mut other = PrivateViewState::from_seed(LedgerNetwork::Signet, [0x22u8; 32]).unwrap();
+        assert_eq!(
+            other.import_packet(&packet, true).unwrap_err(),
+            "packet does not open to this wallet's key"
+        );
+
+        let mut regen =
+            PrivateViewState::from_seed(LedgerNetwork::Regtest, seed).unwrap();
+        assert_eq!(
+            regen.import_packet(&packet, true).unwrap_err(),
+            "packet is for another network"
+        );
+
+        let mut tampered = packet.clone();
+        tampered = tampered.replace("amount=50000000", "amount=50000001");
+        let mut fresh = PrivateViewState::from_seed(LedgerNetwork::Signet, seed).unwrap();
+        assert_eq!(
+            fresh.import_packet(&tampered, true).unwrap_err(),
+            "packet does not open to this wallet's key"
+        );
+    }
+
+    #[test]
+    fn mainnet_view_is_refused() {
+        assert!(PrivateViewState::from_seed(LedgerNetwork::Mainnet, [1u8; 32]).is_err());
+        assert!(parse_network_for_view("mainnet").is_err());
+        assert!(parse_network_for_view("testnet").is_err());
+        assert_eq!(
+            parse_network_for_view("signet").unwrap(),
+            LedgerNetwork::Signet
+        );
+        assert_eq!(
+            parse_network_for_view("regtest").unwrap(),
+            LedgerNetwork::Regtest
+        );
+    }
+}

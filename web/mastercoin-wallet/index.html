@@ -149,12 +149,27 @@
               <span class="chip">Test preview</span>
               <h2>Your wallet</h2>
             </div>
-            <p class="preview-line">For testing only. Don't use this for real funds. Balances and sending aren't available yet.</p>
-            <label class="sr-only" for="primary-addr">Primary receive address</label>
+            <p class="preview-line">Signet private receive uses a canonical smsc1 address. Sending is not available in this wallet yet.</p>
+            <p class="quiet-note on-brand">Signet smsc1 receive address</p>
+            <label class="sr-only" for="primary-addr">Signet smsc1 receive address</label>
             <textarea id="primary-addr" class="sr-only" readonly tabindex="-1"></textarea>
             <p class="address-display mono" id="home-addr">—</p>
             <button type="button" id="btn-toggle-addr" class="text-btn on-brand">Show full address</button>
             <button type="button" id="btn-copy-addr" class="btn primary">Copy address</button>
+            <p class="quiet-note on-brand">Prototype pool address (saved wallets still open)</p>
+            <p class="address-display mono" id="proto-addr">—</p>
+          </div>
+          <div class="action-tile private-balance-card">
+            <h3>Private balance</h3>
+            <p id="private-balance-status" class="quiet-note">Unlock the wallet to see imported notes.</p>
+            <div id="private-balance-list" class="stack"></div>
+            <label>Import note packet
+              <input type="file" id="note-packet-file" accept=".pctx,.txt,text/plain" />
+            </label>
+            <label>Import chain sync file
+              <input type="file" id="wal-sync-file" accept=".dat,.txt,.hex,text/plain" />
+            </label>
+            <p class="quiet-note">Live Signet sync is not available from this page. Import the same private-pool WAL file the CLI uses. Until that file is checked, any shown amount is unverified.</p>
           </div>
           <div class="action-tiles">
             <article class="action-tile">
@@ -253,7 +268,7 @@
       <h2>About this wallet</h2>
       <p>This is a browser wallet. Keys are created here and sealed with your passphrase. The site does not look up balances or send payments.</p>
       <p id="about-engine">Starting…</p>
-      <p>The receive address shown here is a prototype private address. Extra v2 addresses are signet-only until an outside audit.</p>
+      <p>The Signet receive address is a canonical smsc1 address derived from this wallet. The prototype pool address stays available so existing saved wallets keep opening. Extra v2 addresses are signet-only until an outside audit.</p>
       <p>After the first visit, the wallet can open offline.</p>
       <h3>Other apps</h3>
       <p>Desktop and phone apps use the same backup file. Ready-made installers are not published yet; those apps are built from source for now.</p>
