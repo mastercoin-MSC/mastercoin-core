@@ -423,12 +423,23 @@ def main() -> int:
         check(verified.get("ok") is True, f"por-verify failed: {verified}")
 
         utxo, por_tx = issuer_cmd(["anchor-por", *por_flags], utxo)
-        omni_por = rpc_call(node_url, node_auth, "omni_gettransaction", [por_tx["txid"]])
-        check(omni_por.get("valid") is True, f"MCPR1 tx invalid: {omni_por}")
-        check(omni_por.get("type_int") == 200, f"MCPR1 not AnyData type 200: {omni_por}")
-        onchain = omni_por.get("data", "")
+        # omni_gettransaction requires a wallet loader on ENABLE_WALLET builds,
+        # even when the node is started with -disablewallet. Confirm the mined
+        # Type 200 payload through wallet-independent RPCs instead.
+        raw_por = rpc_call(node_url, node_auth, "getrawtransaction", [por_tx["txid"], True])
         check(
-            onchain.lower() == att["mcpr1_anchor_hex"].lower(),
+            int(raw_por.get("confirmations") or 0) >= 1,
+            f"MCPR1 tx not confirmed: {raw_por}",
+        )
+        payload_obj = rpc_call(node_url, node_auth, "omni_getpayload", [por_tx["txid"]])
+        payload_hex = str(payload_obj.get("payload") or "").lower()
+        check(
+            payload_hex.startswith("000000c8"),
+            f"MCPR1 not AnyData type 200: {payload_obj}",
+        )
+        onchain = payload_hex[8:]
+        check(
+            onchain == att["mcpr1_anchor_hex"].lower(),
             f"on-chain MCPR1 {onchain} != signed {att['mcpr1_anchor_hex']}",
         )
         print(f"      MCPR1 anchored tx={por_tx['txid']}")
