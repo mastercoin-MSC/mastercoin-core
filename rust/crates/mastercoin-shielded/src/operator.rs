@@ -75,6 +75,9 @@ impl QuorumCheckpoint {
             let Ok(pk) = AffinePoint::from_bytes(pk_bytes) else {
                 continue;
             };
+            if !pk.is_on_curve() {
+                continue;
+            }
             let Ok(proof) = SchnorrProof::deserialize(sig_bytes) else {
                 continue;
             };
@@ -163,6 +166,9 @@ impl BlockQuorumCheckpoint {
             let Ok(pk) = AffinePoint::from_bytes(pk_bytes) else {
                 continue;
             };
+            if !pk.is_on_curve() {
+                continue;
+            }
             let Ok(proof) = SchnorrProof::deserialize(sig_bytes) else {
                 continue;
             };

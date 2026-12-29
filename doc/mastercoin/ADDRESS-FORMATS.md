@@ -44,6 +44,19 @@ For the normative Bech32m wire format, payload versions (`v0` / `v1`), and test 
 
 ---
 
+## Cross-Rail Auto-Shield Routing into `msc1...`
+
+> **Proposed design only.** The URI codec in `mastercoin-wire` (`parse_mastercoin_uri` / `encode_mastercoin_uri`) exists. `wallet.mastercoin.org`, `Mastercoin-Qt`, and `mastercoin-tx` do **not** implement the routing paths below. Treat this section as a design target, not current wallet behaviour.
+
+The design goal is for `msc1...` (Signet: `smsc1...`, Testnet: `tmsc1...`, Regtest: `rmsc1...`) to become the **single universal destination** across rails. Normative routing, URI grammar, and fail-closed invariants live in **[CROSS-RAIL-MSC1-ROUTING-SPEC.md](CROSS-RAIL-MSC1-ROUTING-SPEC.md)**.
+
+- **Intended Mastercoin-aware wallet flow** (not implemented): a future wallet would accept a pasted `msc1...`.
+  - From L1 BTC/MSC: a direct shield deposit into the recipient's `msc1...` note.
+  - From cross-chain rails such as XMR, EVM/USDT, or Lightning: an RFQ maker would settle into the recipient's `msc1...` note. This spec does **not** define an atomic lock-to-note mechanism, so that path is not trustless.
+- **Intended legacy fallback** (not implemented in wallets): publish `mastercoin:msc1...?fallback=<3.../1...>`. Outside wallets that reject `msc1...` would pay a classical P2PKH/P2SH L1 address. Native witness fallbacks (`bc1...` / `tb1...` / `bcrt1...`) are forbidden because Mainnet Omni `v0.12.0.1` ignores SegWit/Taproot reference outputs. The codec checks network match and address type only; it does **not** bind the fallback address to the `msc1...` recipient.
+
+---
+
 ## Internal / Deferred Phase-2 Pool Prototype (Not for Everyday Users)
 
 | Internal Prototype Format | Prefixes | Length | Status |
@@ -55,6 +68,7 @@ For the normative Bech32m wire format, payload versions (`v0` / `v1`), and test 
 ## Related Specifications
 
 - [UNIFIED-MSC1-ADDRESS-SPEC.md](UNIFIED-MSC1-ADDRESS-SPEC.md) — Normative `msc1` / `smsc1` / `tmsc1` / `rmsc1` Bech32m spec, payload registry, deprecation plan & 41 verified test vectors
+- [CROSS-RAIL-MSC1-ROUTING-SPEC.md](CROSS-RAIL-MSC1-ROUTING-SPEC.md) — Cross-rail auto-shield routing into `msc1...`, unified `mastercoin:` payment URI grammar, and fail-closed network matching
 - [PQSB-SIGNET-REHEARSAL-65.md](PQSB-SIGNET-REHEARSAL-65.md) — #65 PQSB-SegWit L1 vault (`3...` / `2...`) & mainnet guardrails
 - [STARK-PRIVATE-TRANSFER-SPEC.md](STARK-PRIVATE-TRANSFER-SPEC.md) — #751 pool-less Plonky3 STARK private transfer protocol
 - [PRIVACY-FOUNDATION.md](PRIVACY-FOUNDATION.md) — Deferred Phase-2 `mastercoin-shielded` pool architecture
