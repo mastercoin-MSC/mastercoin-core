@@ -26,7 +26,7 @@ use mastercoin_ledger_core::{
     DepositProof, DepositVerifier, L1ExitProof, L1ExitVerifier, LedgerError, LedgerNetwork,
     LedgerState, PrivateDeltaMode, PrivateProofVerifier, PrivateTransfer, Signature,
     SignatureVerifier, Transition, WalSink, EMPTY_LEAF, MAX_ENCRYPTED_MEMO_BYTES,
-    MAX_STARK_PROOF_BYTES, MIN_L1_CONFIRMATIONS,
+    MAX_STARK_PROOF_BYTES, MIN_L1_CONFIRMATIONS, NOTE_TREE_CAPACITY, NOTE_TREE_ENTRY_CAP,
 };
 use mastercoin_stark::sha256::sha256;
 use mastercoin_stark::Plonky3PrivateVerifier;
@@ -763,6 +763,103 @@ pub extern "C" fn mcpt_nullifier_spent(nullifier: *const u8) -> i32 {
     })
 }
 
+/// Hard DoS cap on leaves copied per `mcpt_note_leaves` call.
+pub const MCPT_MAX_LEAVES_PAGE: u64 = 4096;
+
+#[no_mangle]
+pub extern "C" fn mcpt_pool_info(
+    note_count_out: *mut u64,
+    entry_cap_out: *mut u64,
+    tree_capacity_out: *mut u64,
+    remaining_entry_slots_out: *mut u64,
+    exit_only_out: *mut u8,
+    terminal_drain_out: *mut u8,
+    has_root_out: *mut u8,
+    root_out_32: *mut u8,
+) -> i32 {
+    ffi_or(ERR_INTERNAL, || {
+        if note_count_out.is_null()
+            || entry_cap_out.is_null()
+            || tree_capacity_out.is_null()
+            || remaining_entry_slots_out.is_null()
+            || exit_only_out.is_null()
+            || terminal_drain_out.is_null()
+            || has_root_out.is_null()
+            || root_out_32.is_null()
+        {
+            return ERR_DECODE;
+        }
+        let Ok(guard) = pool().lock() else {
+            return ERR_INTERNAL;
+        };
+        let Some(p) = guard.as_ref() else {
+            return ERR_NOT_INITIALIZED;
+        };
+        let (has_root, root) = match p.state.current_note_root() {
+            Some(r) => (1u8, r),
+            None => (0u8, [0u8; 32]),
+        };
+        // SAFETY: all pointers verified non-null above; caller guarantees valid
+        // writable storage matching header signature.
+        unsafe {
+            *note_count_out = p.state.note_count();
+            *entry_cap_out = NOTE_TREE_ENTRY_CAP;
+            *tree_capacity_out = NOTE_TREE_CAPACITY;
+            *remaining_entry_slots_out = p.state.remaining_entry_slots();
+            *exit_only_out = u8::from(p.state.is_exit_only_mode());
+            *terminal_drain_out = u8::from(p.state.is_terminal_drain_mode());
+            *has_root_out = has_root;
+            std::ptr::copy_nonoverlapping(root.as_ptr(), root_out_32, 32);
+        }
+        MCPT_OK
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn mcpt_note_leaves(
+    start_index: u64,
+    max_count: u64,
+    out_buf: *mut u8,
+    out_cap: usize,
+    total_out: *mut u64,
+) -> i64 {
+    ffi_or(-1, || {
+        if total_out.is_null() || max_count > MCPT_MAX_LEAVES_PAGE {
+            return -1;
+        }
+        let Ok(guard) = pool().lock() else {
+            return -1;
+        };
+        let Some(p) = guard.as_ref() else {
+            return -1;
+        };
+        let leaves = p.note_leaves();
+        let total = leaves.len() as u64;
+        // SAFETY: total_out verified non-null above.
+        unsafe { *total_out = total };
+        if start_index >= total || max_count == 0 {
+            return 0;
+        }
+        let start = usize::try_from(start_index).unwrap_or(leaves.len());
+        let want = usize::try_from(max_count).unwrap_or(0);
+        let avail = (leaves.len() - start).min(want);
+        let need_bytes = match avail.checked_mul(32) {
+            Some(n) => n,
+            None => return -1,
+        };
+        if need_bytes > out_cap || (avail > 0 && out_buf.is_null()) {
+            return -1;
+        }
+        for (i, leaf) in leaves[start..start + avail].iter().enumerate() {
+            // SAFETY: out_buf verified non-null and out_cap >= avail * 32.
+            unsafe {
+                std::ptr::copy_nonoverlapping(leaf.as_ptr(), out_buf.add(i * 32), 32);
+            }
+        }
+        avail as i64
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1009,5 +1106,74 @@ mod tests {
             "RAII RollbackGuard must truncate partial note_leaves on panic unwind"
         );
         assert_eq!(pool.checkpoint(), 0);
+    }
+
+    #[test]
+    fn pool_info_and_note_leaves_ffi_roundtrip_and_bounds_checks() {
+        // Initialize global pool on Regtest.
+        assert_eq!(mcpt_init(LedgerNetwork::Regtest.tag_byte()), MCPT_OK);
+
+        let mut note_count = 99u64;
+        let mut entry_cap = 0u64;
+        let mut tree_cap = 0u64;
+        let mut rem_slots = 0u64;
+        let mut exit_only = 1u8;
+        let mut terminal = 1u8;
+        let mut has_root = 1u8;
+        let mut root = [0xffu8; 32];
+
+        // Null pointer must fail closed with ERR_DECODE.
+        assert_eq!(
+            mcpt_pool_info(
+                std::ptr::null_mut(),
+                &mut entry_cap,
+                &mut tree_cap,
+                &mut rem_slots,
+                &mut exit_only,
+                &mut terminal,
+                &mut has_root,
+                root.as_mut_ptr(),
+            ),
+            ERR_DECODE
+        );
+
+        // Fresh pool reports 0 notes, full entry slots, no root yet.
+        assert_eq!(
+            mcpt_pool_info(
+                &mut note_count,
+                &mut entry_cap,
+                &mut tree_cap,
+                &mut rem_slots,
+                &mut exit_only,
+                &mut terminal,
+                &mut has_root,
+                root.as_mut_ptr(),
+            ),
+            MCPT_OK
+        );
+        assert_eq!(note_count, 0);
+        assert_eq!(entry_cap, NOTE_TREE_ENTRY_CAP);
+        assert_eq!(tree_cap, NOTE_TREE_CAPACITY);
+        assert_eq!(rem_slots, NOTE_TREE_ENTRY_CAP / 2);
+        assert_eq!(exit_only, 0);
+        assert_eq!(terminal, 0);
+        assert_eq!(has_root, 0);
+        assert_eq!(root, [0u8; 32]);
+
+        // Oversized page request (> MCPT_MAX_LEAVES_PAGE) or NULL total_out must fail closed.
+        let mut total = 99u64;
+        let mut buf = [0u8; 64];
+        assert_eq!(
+            mcpt_note_leaves(0, MCPT_MAX_LEAVES_PAGE + 1, buf.as_mut_ptr(), buf.len(), &mut total),
+            -1
+        );
+        assert_eq!(
+            mcpt_note_leaves(0, 1, buf.as_mut_ptr(), buf.len(), std::ptr::null_mut()),
+            -1
+        );
+
+        // Empty pool returns 0 leaves with total == 0.
+        assert_eq!(mcpt_note_leaves(0, 10, buf.as_mut_ptr(), buf.len(), &mut total), 0);
+        assert_eq!(total, 0);
     }
 }
