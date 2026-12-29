@@ -939,6 +939,37 @@ impl SwapJournal {
         Ok(out)
     }
 
+    /// Load every well-named record, keeping corrupt siblings separate so a
+    /// watchtower pass can still act on the healthy swaps.
+    pub fn list_partial(&self) -> Result<(Vec<SwapJournalRecord>, Vec<String>), SwapError> {
+        let mut records = Vec::new();
+        let mut corrupt = Vec::new();
+        let entries = fs::read_dir(&self.dir)
+            .map_err(|e| SwapError::InvalidState(format!("read journal dir: {e}")))?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') || !name.ends_with(".json") {
+                continue;
+            }
+            let stem = &name[..name.len() - 5];
+            let Ok(id_bytes) = hex::decode(stem) else {
+                continue;
+            };
+            if id_bytes.len() != 32 {
+                continue;
+            }
+            let swap_id: [u8; 32] = id_bytes.try_into().unwrap();
+            match self.load(&swap_id) {
+                Ok(record) => records.push(record),
+                Err(_) => corrupt.push(stem.to_string()),
+            }
+        }
+        Ok((records, corrupt))
+    }
+
     /// Scrub persisted recovery secrets after a confirmed Bitcoin spend at the floor.
     pub fn scrub_secrets_after_confirmed_spend(
         &self,

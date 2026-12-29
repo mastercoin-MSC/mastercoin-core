@@ -630,3 +630,49 @@ fn test_msc_high_01_maker_force_refund_falls_back_to_claim_sweep_and_msc_high_02
     let _ = std::fs::remove_dir_all(&dir_b);
 }
 
+#[test]
+fn corrupt_sibling_record_does_not_block_a_due_refund() {
+    let dir = std::env::temp_dir().join(format!("mc_watchtower_corrupt_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let journal = SwapJournal::open(&dir).expect("open journal");
+    let expired = sample_record(
+        b"swap-expired-with-corrupt-sibling",
+        SwapRole::Maker,
+        SwapPhase::BtcFunded,
+        Some(100),
+        144,
+    );
+    journal.save(&expired).unwrap();
+    let corrupt_id = sha256(b"corrupt-sibling");
+    std::fs::write(journal.record_path(&corrupt_id), b"{not-json").unwrap();
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let backend = MockWatchtowerBackend {
+        height: Arc::new(AtomicU64::new(250)),
+        fail_swap_id: [0u8; 32],
+        calls: calls.clone(),
+    };
+    let tower = SwapWatchtower::new(
+        SwapJournal::open(&dir).unwrap(),
+        backend,
+        WatchtowerPolicy::default(),
+    );
+    let report = tower
+        .sweep_once()
+        .expect("a corrupt sibling must not abort the sweep");
+    assert_eq!(report.refunds_triggered, 1, "events: {:?}", report.events);
+    assert!(
+        report
+            .events
+            .iter()
+            .any(|event| event.error.as_deref() == Some("corrupt journal record skipped")),
+        "corrupt sibling must be reported: {:?}",
+        report.events
+    );
+    assert_eq!(
+        journal.load(&expired.swap_id).unwrap().phase,
+        SwapPhase::BtcRefunded
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

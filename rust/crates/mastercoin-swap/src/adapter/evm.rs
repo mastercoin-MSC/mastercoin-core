@@ -263,13 +263,59 @@ pub fn detect_proxy_or_mutable_opcodes(runtime_code: &[u8]) -> Result<(), SwapEr
     Ok(())
 }
 
-/// Return the exclusive end offset of executable runtime. Only a strictly
-/// validated solc CBOR trailer (`cbor || u16be(len)`) is excluded.
+/// Return the exclusive end offset of executable runtime. A strictly
+/// validated solc CBOR trailer (`cbor || u16be(len)`) is excluded only when
+/// it cannot be reached: `scan_end` is an instruction boundary, the preceding
+/// instruction halts, and the trailer contains no valid JUMPDEST.
 fn executable_scan_end(runtime_code: &[u8]) -> usize {
     match trailing_solc_cbor_metadata_len(runtime_code) {
-        Some(meta_len) => runtime_code.len() - meta_len,
+        Some(meta_len) => {
+            let scan_end = runtime_code.len() - meta_len;
+            if metadata_trailer_unreachable(runtime_code, scan_end) {
+                scan_end
+            } else {
+                runtime_code.len()
+            }
+        }
         None => runtime_code.len(),
     }
+}
+
+fn metadata_trailer_unreachable(code: &[u8], scan_end: usize) -> bool {
+    if scan_end == 0 || scan_end >= code.len() {
+        return false;
+    }
+    let mut starts = vec![false; code.len() + 1];
+    let mut prev_start = None;
+    let mut pc = 0usize;
+    while pc < code.len() {
+        starts[pc] = true;
+        if pc < scan_end {
+            prev_start = Some(pc);
+        }
+        let op = code[pc];
+        if (0x60..=0x7f).contains(&op) {
+            let imm = (op - 0x5f) as usize;
+            pc = pc.saturating_add(1 + imm);
+        } else {
+            pc += 1;
+        }
+    }
+    if !starts[scan_end] {
+        return false;
+    }
+    let Some(prev) = prev_start else {
+        return false;
+    };
+    if !matches!(code[prev], 0x00 | 0xf3 | 0xfd | 0xfe) {
+        return false;
+    }
+    for (offset, op) in code.iter().enumerate().skip(scan_end) {
+        if starts[offset] && *op == 0x5b {
+            return false;
+        }
+    }
+    true
 }
 
 fn trailing_solc_cbor_metadata_len(runtime_code: &[u8]) -> Option<usize> {

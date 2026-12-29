@@ -468,6 +468,43 @@ fn test_fake_and_upgradeable_proxy_escrow_bytecode_refused_fail_closed() {
         .expect_err("CALLCODE disguised as metadata must be refused");
     assert!(err.to_string().contains("CALLCODE"), "got: {err}");
 
+    // Reachable trailer bytes are not skipped. A JUMPDEST inside the solc
+    // version field, the ipfs digest, or a fall-through bzzr0 trailer must
+    // still expose SELFDESTRUCT / DELEGATECALL.
+    let jump_dest = 0x5bu8;
+    let mut solc_jump = vec![0xa2, 0x64, b'i', b'p', b'f', b's', 0x58, 0x22, 0x12, 0x20];
+    solc_jump.extend_from_slice(&[0x11; 32]);
+    solc_jump.extend_from_slice(&[0x64, b's', b'o', b'l', b'c', 0x43, jump_dest, 0xff, 0x00]);
+    let solc_len = (solc_jump.len() as u16).to_be_bytes();
+    let mut jump_into_solc = vec![0x60, 0x00, 0x56, 0x00]; // PUSH1 0; JUMP; STOP
+    jump_into_solc.extend_from_slice(&solc_jump);
+    jump_into_solc.extend_from_slice(&solc_len);
+    let err = detect_proxy_or_mutable_opcodes(&jump_into_solc)
+        .expect_err("JUMPDEST hidden in solc version bytes must not skip SELFDESTRUCT");
+    assert!(err.to_string().contains("SELFDESTRUCT"), "got: {err}");
+
+    let mut ipfs_jump = vec![0xa2, 0x64, b'i', b'p', b'f', b's', 0x58, 0x22, 0x12, 0x20, jump_dest, 0xf4];
+    ipfs_jump.extend_from_slice(&[0x11; 30]);
+    ipfs_jump.extend_from_slice(&[0x64, b's', b'o', b'l', b'c', 0x43, 0x00, 0x08, 0x18]);
+    let ipfs_len = (ipfs_jump.len() as u16).to_be_bytes();
+    let mut jump_into_ipfs = vec![0x60, 0x00, 0x56, 0x00];
+    jump_into_ipfs.extend_from_slice(&ipfs_jump);
+    jump_into_ipfs.extend_from_slice(&ipfs_len);
+    let err = detect_proxy_or_mutable_opcodes(&jump_into_ipfs)
+        .expect_err("JUMPDEST hidden in the ipfs digest must not skip DELEGATECALL");
+    assert!(err.to_string().contains("DELEGATECALL"), "got: {err}");
+
+    let mut bzzr = vec![0xa2, 0x65, b'b', b'z', b'z', b'r', b'0', 0x58, 0x20, 0xff];
+    bzzr.extend_from_slice(&[0x11; 31]);
+    bzzr.extend_from_slice(&[0x64, b's', b'o', b'l', b'c', 0x43, 0x00, 0x08, 0x18]);
+    let bzzr_len = (bzzr.len() as u16).to_be_bytes();
+    let mut fallthrough = vec![0x60, 0x00]; // PUSH1 0, no halt before metadata
+    fallthrough.extend_from_slice(&bzzr);
+    fallthrough.extend_from_slice(&bzzr_len);
+    let err = detect_proxy_or_mutable_opcodes(&fallthrough)
+        .expect_err("fall-through into a bzzr0 trailer must not hide SELFDESTRUCT");
+    assert!(err.to_string().contains("SELFDESTRUCT"), "got: {err}");
+
     // Truncated / length-mismatched trailer is scanned as code.
     let mut truncated = vec![0x00];
     truncated.extend_from_slice(&cbor);
