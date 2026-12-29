@@ -100,16 +100,43 @@ pub fn sovereign_vault_salted_chain_hash(
     hex::encode(&sha256(&pre))
 }
 
+/// Canonical Class C `OP_RETURN` for a 65-byte DCAN body:
+/// `6a 49 omni 000000c8 <65-byte DCAN>` (75 bytes). PUSHDATA1 and other
+/// re-encodings are rejected so JS and Rust accept the same scripts.
+const CANONICAL_DCAN_OP_RETURN_LEN: usize = 75;
+const CANONICAL_DCAN_PUSH_LEN: u8 = 73;
+
+fn decode_canonical_class_c_dcan(script: &[u8]) -> Result<DuctorL1Anchor, String> {
+    if script.len() != CANONICAL_DCAN_OP_RETURN_LEN {
+        return Err(format!(
+            "Class C DCAN OP_RETURN must be exactly {CANONICAL_DCAN_OP_RETURN_LEN} bytes, got {}",
+            script.len()
+        ));
+    }
+    if script[0] != 0x6a || script[1] != CANONICAL_DCAN_PUSH_LEN {
+        return Err(
+            "Class C DCAN OP_RETURN must use the canonical direct push opcode 0x49".to_string(),
+        );
+    }
+    if script[2..6] != *b"omni" {
+        return Err("OP_RETURN push missing 'omni' Class C prefix".to_string());
+    }
+    if script[6..10] != [0x00, 0x00, 0x00, 0xc8] {
+        return Err("expected Omni AnyData header (ver=0, type=200)".to_string());
+    }
+    DuctorL1Anchor::decode(&script[10..]).map_err(|e| e.to_string())
+}
+
 fn decode_anchor(anchor_hex: &str) -> Result<DuctorL1Anchor, String> {
     let bytes = parse_hex_bytes(anchor_hex, "anchor_hex")?;
     if bytes.len() == DUCTOR_ANCHOR_LEN {
         return DuctorL1Anchor::decode(&bytes).map_err(|e| e.to_string());
     }
     if bytes.first() == Some(&0x6a) {
-        return DuctorL1Anchor::from_op_return_script(&bytes).map_err(|e| e.to_string());
+        return decode_canonical_class_c_dcan(&bytes);
     }
     Err(format!(
-        "anchor_hex must be a 65-byte DCAN v1 payload or a Class C OP_RETURN script, got {} bytes",
+        "anchor_hex must be a 65-byte DCAN v1 payload or a canonical 75-byte Class C OP_RETURN script, got {} bytes",
         bytes.len()
     ))
 }
@@ -446,5 +473,103 @@ mod tests {
             assert!(out.contains("\"valid\":false"), "bad={bad} out={out}");
             assert!(out.contains("\"error\":"), "bad={bad} out={out}");
         }
+    }
+
+    fn json_object_after<'a>(raw: &'a str, marker: &str) -> &'a str {
+        let start = raw
+            .find(marker)
+            .unwrap_or_else(|| panic!("missing {marker}"))
+            + marker.len();
+        let rest = raw[start..].trim_start();
+        assert!(rest.starts_with('{'), "expected object after {marker}");
+        let bytes = rest.as_bytes();
+        let mut depth = 0i32;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'"' => {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' {
+                            i += 2;
+                            continue;
+                        }
+                        if bytes[i] == b'"' {
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &rest[..=i];
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        panic!("unterminated object after {marker}");
+    }
+
+    #[test]
+    fn shared_canonical_vectors_match_js_verifier() {
+        let raw = include_str!(
+            "../../../../web/sovereign-vault-demo/test/canonical_vectors.json"
+        );
+        let valid = json_object_after(raw, "\"valid\":");
+        let valid_bundle = json_object_after(valid, "\"bundle\":");
+        let valid_out = verify_l1_anchor_impl(valid_bundle).expect("valid");
+        assert!(
+            valid_out.contains("\"valid\":true"),
+            "shared valid vector must pass: {valid_out}"
+        );
+
+        let mut rest = raw;
+        let mut seen = 0usize;
+        while let Some(idx) = rest.find("\"id\":") {
+            rest = &rest[idx + 5..];
+            let id_start = rest.find('"').expect("id quote") + 1;
+            let id_end = rest[id_start..].find('"').expect("id end") + id_start;
+            let id = &rest[id_start..id_end];
+            let bundle = json_object_after(rest, "\"bundle\":");
+            let out = verify_l1_anchor_impl(bundle).expect("impl");
+            assert!(
+                out.contains("\"valid\":false"),
+                "shared negative vector {id} must fail: {out}"
+            );
+            seen += 1;
+            rest = &rest[id_end..];
+        }
+        assert!(seen >= 11, "expected shared negative vectors, got {seen}");
+    }
+
+    #[test]
+    fn pushdata1_class_c_reencoding_is_rejected() {
+        let (anchor_hex, anchor, path, salt) = fixture(4, 1);
+        let script = anchor.to_op_return_script().expect("script");
+        assert_eq!(script.len(), 75);
+        assert_eq!(script[1], 0x49);
+        let mut pushdata1 = Vec::with_capacity(76);
+        pushdata1.push(0x6a);
+        pushdata1.push(0x4c);
+        pushdata1.push(script[1]);
+        pushdata1.extend_from_slice(&script[2..]);
+        assert_eq!(pushdata1.len(), 76);
+        let json = proof_json(
+            &hex::encode(&pushdata1),
+            SOVEREIGN_VAULT_DOMAIN,
+            1,
+            4,
+            "policy_active",
+            "true",
+            &salt,
+            &path,
+        );
+        let out = verify_l1_anchor_impl(&json).expect("impl");
+        assert!(out.contains("\"valid\":false"), "out: {out}");
+        let _ = anchor_hex;
     }
 }

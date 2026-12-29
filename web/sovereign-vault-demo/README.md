@@ -71,3 +71,11 @@ RFC 9162 leaf / node hashing matches `mastercoin-wire` Ductor `DCAN` v1:
 - node: `SHA-256(0x01 || left[32] || right[32])`
 
 `wasm_verify_l1_anchor` returns JSON `{valid, domain, root_hex, error}`.
+
+Canonical encodings accepted by both the JS fallback and the Rust verifier:
+
+- `index` and `count` are JSON integers
+- `salt_hex` is 64 lowercase hex characters
+- Class C scripts are the canonical 75-byte direct-push form (`6a49…`)
+
+Shared negative vectors live in `test/canonical_vectors.json`.

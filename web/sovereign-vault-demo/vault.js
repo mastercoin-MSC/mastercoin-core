@@ -259,22 +259,51 @@
     return script;
   }
 
+  function requireCanonicalHex64(value, label) {
+    if (typeof value !== "string" || !/^[0-9a-f]{64}$/.test(value)) {
+      throw new Error(label + " must be 64 lowercase hex characters");
+    }
+    return value;
+  }
+
+  function requireUint(value, label) {
+    if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+      throw new Error(label + " must be a non-negative JSON integer");
+    }
+    return value;
+  }
+
+  function requireAttrToken(value, label, max) {
+    if (typeof value !== "string" || value.length < 1 || value.length > max) {
+      throw new Error(label + " must be 1..=" + max + " bytes");
+    }
+    for (let i = 0; i < value.length; i++) {
+      const c = value.charCodeAt(i);
+      if (c < 0x20 || c === 0x7f) {
+        throw new Error(label + " must not contain control characters");
+      }
+    }
+    return value;
+  }
+
   function unwrapAnchorHex(anchorHex) {
     let bytes = hexToBytes(anchorHex);
-    if (bytes.length >= 10 && bytes[0] === 0x6a) {
-      if (bytes.length > 83) throw new Error("OP_RETURN exceeds 83-byte relay limit");
-      const pushLen = bytes[1];
-      if (2 + pushLen !== bytes.length) throw new Error("OP_RETURN push length mismatch");
-      const pushed = bytes.subarray(2);
-      if (pushed.length < 8 || pushed[0] !== 0x6f || pushed[1] !== 0x6d || pushed[2] !== 0x6e || pushed[3] !== 0x69) {
-        throw new Error("OP_RETURN missing omni Class C prefix");
+    if (bytes.length === 65) {
+      return decodeDcan(bytes);
+    }
+    if (bytes[0] === 0x6a) {
+      if (bytes.length !== 75 || bytes[1] !== 0x49) {
+        throw new Error("Class C DCAN OP_RETURN must be the canonical 75-byte direct-push script");
       }
-      if (pushed[4] !== 0 || pushed[5] !== 0 || pushed[6] !== 0 || pushed[7] !== 0xc8) {
+      if (bytes[2] !== 0x6f || bytes[3] !== 0x6d || bytes[4] !== 0x6e || bytes[5] !== 0x69) {
+        throw new Error("OP_RETURN push missing omni Class C prefix");
+      }
+      if (bytes[6] !== 0 || bytes[7] !== 0 || bytes[8] !== 0 || bytes[9] !== 0xc8) {
         throw new Error("expected Omni AnyData header");
       }
-      bytes = pushed.subarray(8);
+      return decodeDcan(bytes.subarray(10));
     }
-    return decodeDcan(bytes);
+    throw new Error("anchor_hex must be a 65-byte DCAN v1 payload or a canonical 75-byte Class C OP_RETURN script");
   }
 
   function randomBytes(n) {
@@ -424,7 +453,7 @@
       if (!bundle || typeof bundle !== "object") {
         return fail("TAMPERED", "proof bundle must be a JSON object");
       }
-      const domain = bundle.domain || DOMAIN;
+      const domain = requireAttrToken(bundle.domain || DOMAIN, "domain", 128);
       const decoded = unwrapAnchorHex(bundle.anchor_hex || bundle.op_return_hex);
       const rootHex = bytesToHex(decoded.merkleRoot);
       const expected = profileDigest(domain);
@@ -432,16 +461,19 @@
         return fail("TAMPERED", "wrong domain: DCAN profile_digest mismatch", { domain, root_hex: rootHex });
       }
       const disclosed = bundle.disclosed || {};
-      const index = Number(disclosed.index);
-      const count = Number(bundle.count);
+      const index = requireUint(disclosed.index, "index");
+      const count = requireUint(bundle.count, "count");
       if (count !== decoded.entryCount) {
         return fail("TAMPERED", "proof count does not match DCAN entry_count", { domain, root_hex: rootHex });
       }
-      const salt = hexToBytes(disclosed.salt_hex);
+      const saltHex = requireCanonicalHex64(disclosed.salt_hex, "salt_hex");
+      const salt = hexToBytes(saltHex);
       if (salt.length !== 32 || salt.every((b) => b === 0)) {
         return fail("TAMPERED", "salt_hex must be 32 non-zero bytes", { domain, root_hex: rootHex });
       }
-      const chain = saltedChainHash(index, salt, String(disclosed.name), String(disclosed.value));
+      const name = requireAttrToken(disclosed.name, "attribute_name", 64);
+      const value = requireAttrToken(disclosed.value, "attribute_value", 256);
+      const chain = saltedChainHash(index, salt, name, value);
       const leaf = ductorMerkleLeaf(chain);
       const computed = merklePathRoot(index, count, leaf, bundle.path || []);
       if (bytesToHex(computed) !== rootHex) {

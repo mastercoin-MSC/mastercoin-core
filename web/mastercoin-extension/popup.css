@@ -72,3 +72,9 @@ input, textarea {
 .alert { margin-top: 0.55rem; padding: 0.65rem; border-radius: 8px; background: rgba(245, 158, 11, 0.14); border: 1px solid #f59e0b; font-size: 0.76rem; word-break: break-word; }
 .muted { color: var(--muted); font-size: 0.8rem; }
 .hidden { display: none !important; }
+.freebay-row { border-top: 1px solid var(--border); padding-top: 0.5rem; }
+select {
+  width: 100%; padding: 0.55rem 0.65rem; border-radius: 7px;
+  border: 1px solid var(--border); background: #07162a; color: var(--text); font-size: 0.84rem;
+}
+input[type="checkbox"] { width: auto; }

@@ -87,7 +87,20 @@ const holdResult = V.verifyProofBundle(held);
 assert.equal(holdResult.state, "LEGAL-HOLD");
 assert.equal(holdResult.valid, true);
 
+const vectors = JSON.parse(
+  readFileSync(join(here, "canonical_vectors.json"), "utf8")
+);
+const sharedPass = V.verifyProofBundle(vectors.valid.bundle);
+assert.equal(sharedPass.state, "PASS");
+assert.equal(sharedPass.valid, true);
+for (const negative of vectors.negatives) {
+  const result = V.verifyProofBundle(negative.bundle);
+  assert.equal(result.valid, false, negative.id);
+  assert.equal(result.state, "TAMPERED", negative.id);
+}
+
 console.log("sovereign-vault-demo smoke: PASS");
 console.log("  create -> anchor -> selective-proof -> verify: PASS");
 console.log("  tamper / truncated / wrong-domain: TAMPERED");
 console.log("  legal-hold fence: LEGAL-HOLD");
+console.log("  shared canonical negatives: " + vectors.negatives.length + " rejected");

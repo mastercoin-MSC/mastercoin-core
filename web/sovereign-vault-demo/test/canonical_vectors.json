@@ -1,0 +1,291 @@
+{
+  "schema": "mastercoin-sovereign-vault-canonical-vectors/v1",
+  "valid": {
+    "expect_valid": true,
+    "bundle": {
+      "schema": "mastercoin-sovereign-vault-proof/v1",
+      "domain": "mastercoin-sovereign-vault/v1",
+      "anchor_hex": "4443414e01000000000000000100000004dee04d6712ad2eb0e015715c4466f29eb142b13d3ef6be5a37cafa338c48ff419015cc7cb3549fa25ea45b50e76a2bcb",
+      "op_return_hex": "6a496f6d6e69000000c84443414e01000000000000000100000004dee04d6712ad2eb0e015715c4466f29eb142b13d3ef6be5a37cafa338c48ff419015cc7cb3549fa25ea45b50e76a2bcb",
+      "count": 4,
+      "path": [
+        "6002c2e06c93f91d1e6e663cbc549b9656be792da953d20281c5b6e4441d06d1",
+        "18bc96dc72ad333b99125b531f8e07ddce82a1a4de91ae710eb5a90d701278c1"
+      ],
+      "legal_hold": false,
+      "hold_id": "",
+      "vault_status": "active",
+      "disclosed": {
+        "index": 1,
+        "name": "policy_active",
+        "value": "true",
+        "salt_hex": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+      }
+    }
+  },
+  "negatives": [
+    {
+      "id": "float_index",
+      "expect_valid": false,
+      "bundle": {
+        "schema": "mastercoin-sovereign-vault-proof/v1",
+        "domain": "mastercoin-sovereign-vault/v1",
+        "anchor_hex": "4443414e01000000000000000100000004dee04d6712ad2eb0e015715c4466f29eb142b13d3ef6be5a37cafa338c48ff419015cc7cb3549fa25ea45b50e76a2bcb",
+        "op_return_hex": "6a496f6d6e69000000c84443414e01000000000000000100000004dee04d6712ad2eb0e015715c4466f29eb142b13d3ef6be5a37cafa338c48ff419015cc7cb3549fa25ea45b50e76a2bcb",
+        "count": 4,
+        "path": [
+          "6002c2e06c93f91d1e6e663cbc549b9656be792da953d20281c5b6e4441d06d1",
+          "18bc96dc72ad333b99125b531f8e07ddce82a1a4de91ae710eb5a90d701278c1"
+        ],
+        "legal_hold": false,
+        "hold_id": "",
+        "vault_status": "active",
+        "disclosed": {
+          "index": 1.5,
+          "name": "policy_active",
+          "value": "true",
+          "salt_hex": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        }
+      }
+    },
+    {
+      "id": "string_count",
+      "expect_valid": false,
+      "bundle": {
+        "schema": "mastercoin-sovereign-vault-proof/v1",
+        "domain": "mastercoin-sovereign-vault/v1",
+        "anchor_hex": "4443414e01000000000000000100000004dee04d6712ad2eb0e015715c4466f29eb142b13d3ef6be5a37cafa338c48ff419015cc7cb3549fa25ea45b50e76a2bcb",
+        "op_return_hex": "6a496f6d6e69000000c84443414e01000000000000000100000004dee04d6712ad2eb0e015715c4466f29eb142b13d3ef6be5a37cafa338c48ff419015cc7cb3549fa25ea45b50e76a2bcb",
+        "count": "4",
+        "path": [
+          "6002c2e06c93f91d1e6e663cbc549b9656be792da953d20281c5b6e4441d06d1",
+          "18bc96dc72ad333b99125b531f8e07ddce82a1a4de91ae710eb5a90d701278c1"
+        ],
+        "legal_hold": false,
+        "hold_id": "",
+        "vault_status": "active",
+        "disclosed": {
+          "index": 1,
+          "name": "policy_active",
+          "value": "true",
+          "salt_hex": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        }
+      }
+    },
+    {
+      "id": "string_index",
+      "expect_valid": false,
+      "bundle": {
+        "schema": "mastercoin-sovereign-vault-proof/v1",
+        "domain": "mastercoin-sovereign-vault/v1",
+        "anchor_hex": "4443414e01000000000000000100000004dee04d6712ad2eb0e015715c4466f29eb142b13d3ef6be5a37cafa338c48ff419015cc7cb3549fa25ea45b50e76a2bcb",
+        "op_return_hex": "6a496f6d6e69000000c84443414e01000000000000000100000004dee04d6712ad2eb0e015715c4466f29eb142b13d3ef6be5a37cafa338c48ff419015cc7cb3549fa25ea45b50e76a2bcb",
+        "count": 4,
+        "path": [
+          "6002c2e06c93f91d1e6e663cbc549b9656be792da953d20281c5b6e4441d06d1",
+          "18bc96dc72ad333b99125b531f8e07ddce82a1a4de91ae710eb5a90d701278c1"
+        ],
+        "legal_hold": false,
+        "hold_id": "",
+        "vault_status": "active",
+        "disclosed": {
+          "index": "1",
+          "name": "policy_active",
+          "value": "true",
+          "salt_hex": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        }
+      }
+    },
+    {
+      "id": "uppercase_salt",
+      "expect_valid": false,
+      "bundle": {
+        "schema": "mastercoin-sovereign-vault-proof/v1",
+        "domain": "mastercoin-sovereign-vault/v1",
+        "anchor_hex": "4443414e01000000000000000100000004dee04d6712ad2eb0e015715c4466f29eb142b13d3ef6be5a37cafa338c48ff419015cc7cb3549fa25ea45b50e76a2bcb",
+        "op_return_hex": "6a496f6d6e69000000c84443414e01000000000000000100000004dee04d6712ad2eb0e015715c4466f29eb142b13d3ef6be5a37cafa338c48ff419015cc7cb3549fa25ea45b50e76a2bcb",
+        "count": 4,
+        "path": [
+          "6002c2e06c93f91d1e6e663cbc549b9656be792da953d20281c5b6e4441d06d1",
+          "18bc96dc72ad333b99125b531f8e07ddce82a1a4de91ae710eb5a90d701278c1"
+        ],
+        "legal_hold": false,
+        "hold_id": "",
+        "vault_status": "active",
+        "disclosed": {
+          "index": 1,
+          "name": "policy_active",
+          "value": "true",
+          "salt_hex": "A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1"
+        }
+      }
+    },
+    {
+      "id": "uppercase_path",
+      "expect_valid": false,
+      "bundle": {
+        "schema": "mastercoin-sovereign-vault-proof/v1",
+        "domain": "mastercoin-sovereign-vault/v1",
+        "anchor_hex": "4443414e01000000000000000100000004dee04d6712ad2eb0e015715c4466f29eb142b13d3ef6be5a37cafa338c48ff419015cc7cb3549fa25ea45b50e76a2bcb",
+        "op_return_hex": "6a496f6d6e69000000c84443414e01000000000000000100000004dee04d6712ad2eb0e015715c4466f29eb142b13d3ef6be5a37cafa338c48ff419015cc7cb3549fa25ea45b50e76a2bcb",
+        "count": 4,
+        "path": [
+          "6002C2E06C93F91D1E6E663CBC549B9656BE792DA953D20281C5B6E4441D06D1",
+          "18bc96dc72ad333b99125b531f8e07ddce82a1a4de91ae710eb5a90d701278c1"
+        ],
+        "legal_hold": false,
+        "hold_id": "",
+        "vault_status": "active",
+        "disclosed": {
+          "index": 1,
+          "name": "policy_active",
+          "value": "true",
+          "salt_hex": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        }
+      }
+    },
+    {
+      "id": "oversized_name",
+      "expect_valid": false,
+      "bundle": {
+        "schema": "mastercoin-sovereign-vault-proof/v1",
+        "domain": "mastercoin-sovereign-vault/v1",
+        "anchor_hex": "4443414e01000000000000000100000004dee04d6712ad2eb0e015715c4466f29eb142b13d3ef6be5a37cafa338c48ff419015cc7cb3549fa25ea45b50e76a2bcb",
+        "op_return_hex": "6a496f6d6e69000000c84443414e01000000000000000100000004dee04d6712ad2eb0e015715c4466f29eb142b13d3ef6be5a37cafa338c48ff419015cc7cb3549fa25ea45b50e76a2bcb",
+        "count": 4,
+        "path": [
+          "6002c2e06c93f91d1e6e663cbc549b9656be792da953d20281c5b6e4441d06d1",
+          "18bc96dc72ad333b99125b531f8e07ddce82a1a4de91ae710eb5a90d701278c1"
+        ],
+        "legal_hold": false,
+        "hold_id": "",
+        "vault_status": "active",
+        "disclosed": {
+          "index": 1,
+          "name": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+          "value": "true",
+          "salt_hex": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        }
+      }
+    },
+    {
+      "id": "oversized_value",
+      "expect_valid": false,
+      "bundle": {
+        "schema": "mastercoin-sovereign-vault-proof/v1",
+        "domain": "mastercoin-sovereign-vault/v1",
+        "anchor_hex": "4443414e01000000000000000100000004dee04d6712ad2eb0e015715c4466f29eb142b13d3ef6be5a37cafa338c48ff419015cc7cb3549fa25ea45b50e76a2bcb",
+        "op_return_hex": "6a496f6d6e69000000c84443414e01000000000000000100000004dee04d6712ad2eb0e015715c4466f29eb142b13d3ef6be5a37cafa338c48ff419015cc7cb3549fa25ea45b50e76a2bcb",
+        "count": 4,
+        "path": [
+          "6002c2e06c93f91d1e6e663cbc549b9656be792da953d20281c5b6e4441d06d1",
+          "18bc96dc72ad333b99125b531f8e07ddce82a1a4de91ae710eb5a90d701278c1"
+        ],
+        "legal_hold": false,
+        "hold_id": "",
+        "vault_status": "active",
+        "disclosed": {
+          "index": 1,
+          "name": "policy_active",
+          "value": "vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv",
+          "salt_hex": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        }
+      }
+    },
+    {
+      "id": "pushdata1_script",
+      "expect_valid": false,
+      "bundle": {
+        "schema": "mastercoin-sovereign-vault-proof/v1",
+        "domain": "mastercoin-sovereign-vault/v1",
+        "anchor_hex": "6a4c496f6d6e69000000c84443414e01000000000000000100000004dee04d6712ad2eb0e015715c4466f29eb142b13d3ef6be5a37cafa338c48ff419015cc7cb3549fa25ea45b50e76a2bcb",
+        "op_return_hex": "6a496f6d6e69000000c84443414e01000000000000000100000004dee04d6712ad2eb0e015715c4466f29eb142b13d3ef6be5a37cafa338c48ff419015cc7cb3549fa25ea45b50e76a2bcb",
+        "count": 4,
+        "path": [
+          "6002c2e06c93f91d1e6e663cbc549b9656be792da953d20281c5b6e4441d06d1",
+          "18bc96dc72ad333b99125b531f8e07ddce82a1a4de91ae710eb5a90d701278c1"
+        ],
+        "legal_hold": false,
+        "hold_id": "",
+        "vault_status": "active",
+        "disclosed": {
+          "index": 1,
+          "name": "policy_active",
+          "value": "true",
+          "salt_hex": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        }
+      }
+    },
+    {
+      "id": "truncated_path",
+      "expect_valid": false,
+      "bundle": {
+        "schema": "mastercoin-sovereign-vault-proof/v1",
+        "domain": "mastercoin-sovereign-vault/v1",
+        "anchor_hex": "4443414e01000000000000000100000004dee04d6712ad2eb0e015715c4466f29eb142b13d3ef6be5a37cafa338c48ff419015cc7cb3549fa25ea45b50e76a2bcb",
+        "op_return_hex": "6a496f6d6e69000000c84443414e01000000000000000100000004dee04d6712ad2eb0e015715c4466f29eb142b13d3ef6be5a37cafa338c48ff419015cc7cb3549fa25ea45b50e76a2bcb",
+        "count": 4,
+        "path": [
+          "6002c2e06c93f91d1e6e663cbc549b9656be792da953d20281c5b6e4441d06d1"
+        ],
+        "legal_hold": false,
+        "hold_id": "",
+        "vault_status": "active",
+        "disclosed": {
+          "index": 1,
+          "name": "policy_active",
+          "value": "true",
+          "salt_hex": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        }
+      }
+    },
+    {
+      "id": "wrong_domain",
+      "expect_valid": false,
+      "bundle": {
+        "schema": "mastercoin-sovereign-vault-proof/v1",
+        "domain": "mastercoin-record-contract/v1",
+        "anchor_hex": "4443414e01000000000000000100000004dee04d6712ad2eb0e015715c4466f29eb142b13d3ef6be5a37cafa338c48ff419015cc7cb3549fa25ea45b50e76a2bcb",
+        "op_return_hex": "6a496f6d6e69000000c84443414e01000000000000000100000004dee04d6712ad2eb0e015715c4466f29eb142b13d3ef6be5a37cafa338c48ff419015cc7cb3549fa25ea45b50e76a2bcb",
+        "count": 4,
+        "path": [
+          "6002c2e06c93f91d1e6e663cbc549b9656be792da953d20281c5b6e4441d06d1",
+          "18bc96dc72ad333b99125b531f8e07ddce82a1a4de91ae710eb5a90d701278c1"
+        ],
+        "legal_hold": false,
+        "hold_id": "",
+        "vault_status": "active",
+        "disclosed": {
+          "index": 1,
+          "name": "policy_active",
+          "value": "true",
+          "salt_hex": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        }
+      }
+    },
+    {
+      "id": "tampered_value",
+      "expect_valid": false,
+      "bundle": {
+        "schema": "mastercoin-sovereign-vault-proof/v1",
+        "domain": "mastercoin-sovereign-vault/v1",
+        "anchor_hex": "4443414e01000000000000000100000004dee04d6712ad2eb0e015715c4466f29eb142b13d3ef6be5a37cafa338c48ff419015cc7cb3549fa25ea45b50e76a2bcb",
+        "op_return_hex": "6a496f6d6e69000000c84443414e01000000000000000100000004dee04d6712ad2eb0e015715c4466f29eb142b13d3ef6be5a37cafa338c48ff419015cc7cb3549fa25ea45b50e76a2bcb",
+        "count": 4,
+        "path": [
+          "6002c2e06c93f91d1e6e663cbc549b9656be792da953d20281c5b6e4441d06d1",
+          "18bc96dc72ad333b99125b531f8e07ddce82a1a4de91ae710eb5a90d701278c1"
+        ],
+        "legal_hold": false,
+        "hold_id": "",
+        "vault_status": "active",
+        "disclosed": {
+          "index": 1,
+          "name": "policy_active",
+          "value": "false",
+          "salt_hex": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        }
+      }
+    }
+  ]
+}

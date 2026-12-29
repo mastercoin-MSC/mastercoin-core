@@ -14,7 +14,7 @@
 //!   syscall is ever invoked inside the browser WASM sandbox.
 
 use std::collections::BTreeMap;
-use std::ffi::{CStr, CString};
+use std::ffi::CStr;
 use std::os::raw::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Mutex, OnceLock};
@@ -96,13 +96,13 @@ impl Drop for SensitiveString {
 // (which is heap corruption), and that bound `read_c_str` scans for buffers
 // the host really allocated with `wasm_alloc`.
 static ALLOCATIONS: OnceLock<Mutex<BTreeMap<usize, usize>>> = OnceLock::new();
-static RETURNED_STRINGS: OnceLock<Mutex<BTreeMap<usize, ()>>> = OnceLock::new();
+static RETURNED_STRINGS: OnceLock<Mutex<BTreeMap<usize, (usize, usize)>>> = OnceLock::new();
 
 fn allocations() -> &'static Mutex<BTreeMap<usize, usize>> {
     ALLOCATIONS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-fn returned_strings() -> &'static Mutex<BTreeMap<usize, ()>> {
+fn returned_strings() -> &'static Mutex<BTreeMap<usize, (usize, usize)>> {
     RETURNED_STRINGS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
@@ -127,20 +127,29 @@ fn err_json(msg: &str) -> String {
 }
 
 fn to_c_string(mut s: String) -> *mut c_char {
-    // Copy into the `CString` first, then volatile-wipe the source buffer:
-    // wallet results can carry a mnemonic/recovery code and a plain drop
-    // would leave that copy in freed heap memory.
-    let ptr = match CString::new(s.as_str()) {
-        Ok(cs) => cs.into_raw(),
-        Err(_) => CString::new(r#"{"ok":false,"error":"internal CString error"}"#)
-            .unwrap()
-            .into_raw(),
-    };
+    // Wallet results can carry a mnemonic/recovery code, so the source
+    // buffer is volatile-wiped once its bytes are copied out.
+    if s.as_bytes().contains(&0) {
+        s = r#"{"ok":false,"error":"internal CString error"}"#.to_string();
+    }
+    let mut bytes = Vec::with_capacity(s.len() + 1);
+    bytes.extend_from_slice(s.as_bytes());
+    bytes.push(0);
     wipe_string(&mut s);
+    // Record the exact (length, capacity) of the leaked allocation so
+    // `wasm_free_string` can reconstruct it WITHOUT calling strlen on the
+    // buffer: a host that zeroes the string before freeing it (the old
+    // web wallet `_readAndFree` did exactly that) must not change the
+    // deallocation size -- strlen on a zeroed buffer returns 0 and the
+    // allocator aborts on the size mismatch.
+    let len = bytes.len();
+    let cap = bytes.capacity();
+    let ptr = bytes.as_mut_ptr() as *mut c_char;
+    std::mem::forget(bytes);
     returned_strings()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(ptr as usize, ());
+        .insert(ptr as usize, (len, cap));
     ptr
 }
 
@@ -165,9 +174,9 @@ fn read_c_str<'a>(ptr: *const c_char, label: &str) -> Result<&'a str, String> {
             })?
             .to_bytes()
     } else {
-        // SAFETY: Host passes a valid NUL-terminated UTF-8 string (the ABI
-        // contract); unregistered pointers keep the legacy unbounded scan.
-        unsafe { CStr::from_ptr(ptr) }.to_bytes()
+        return Err(format!(
+            "{label} pointer must be allocated via wasm_alloc (unregistered pointer refused)"
+        ));
     };
     if bytes.len() > MAX_WASM_INPUT_BYTES {
         return Err(format!(
@@ -1010,18 +1019,21 @@ pub extern "C" fn wasm_free_string(ptr: *mut c_char) {
     }
     // Only free strings this module handed out, and only once: a foreign or
     // already-freed pointer is refused instead of being double-freed.
-    let registered = returned_strings()
+    let alloc = returned_strings()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .remove(&(ptr as usize))
-        .is_some();
-    if !registered {
+        .remove(&(ptr as usize));
+    let Some((len, cap)) = alloc else {
         return;
-    }
-    // SAFETY: `ptr` came from `to_c_string`'s `CString::into_raw` (checked
-    // above) and has been removed from the registry, so this is its only free.
-    let mut bytes = unsafe { CString::from_raw(ptr) }.into_bytes_with_nul();
+    };
+    // SAFETY: `ptr` came from `to_c_string`'s leaked `Vec<u8>` with exactly
+    // this (len, cap) (checked above) and has been removed from the
+    // registry, so this is its only free. The reconstruction never reads
+    // the buffer contents, so a host that already zeroed the string cannot
+    // corrupt the deallocation size.
+    let mut bytes = unsafe { Vec::from_raw_parts(ptr as *mut u8, len, cap) };
     zeroize_bytes(&mut bytes);
+    drop(bytes);
 }
 
 #[no_mangle]
@@ -1077,6 +1089,7 @@ pub extern "C" fn wasm_verify_l1_anchor(params_json: *const c_char) -> *mut c_ch
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::CString;
 
     fn take(ptr: *mut c_char) -> String {
         assert!(!ptr.is_null());
@@ -1085,18 +1098,39 @@ mod tests {
         s
     }
 
+    fn call_wasm_str(s: &str, f: extern "C" fn(*const c_char) -> *mut c_char) -> String {
+        let bytes = s.as_bytes();
+        let len = bytes.len() + 1;
+        let ptr = wasm_alloc(len);
+        assert!(!ptr.is_null());
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+            *ptr.add(bytes.len()) = 0;
+        }
+        let out = take(f(ptr as *const c_char));
+        wasm_free(ptr, len);
+        out
+    }
+
     #[test]
     fn wasm_wallet_create_subaddress_mcw_unlock_and_bip39_restore() {
         let ver = take(wasm_version());
         assert!(ver.contains("\"target\":\"wasm32\""), "ver: {ver}");
 
-        let req = CString::new(format!(
+        // Wave 8B W-01: unregistered raw pointers outside wasm_alloc MUST fail closed.
+        let unregistered = CString::new("{}").unwrap();
+        let refused = take(wasm_wallet_create(unregistered.as_ptr()));
+        assert!(
+            refused.contains("must be allocated via wasm_alloc"),
+            "expected W-01 refusal for unregistered pointer, got: {refused}"
+        );
+
+        let req = format!(
             r#"{{"passphrase":"strong-browser-pass","entropy_hex":"{}","salt_hex":"{}","kdf_rounds":1000}}"#,
             "42".repeat(32),
             "11".repeat(16)
-        ))
-        .unwrap();
-        let created = take(wasm_wallet_create(req.as_ptr()));
+        );
+        let created = call_wasm_str(&req, wasm_wallet_create);
         assert!(created.contains("\"ok\":true"), "created: {created}");
         let handle = json_u64(&created, "handle").unwrap() as u32;
         let addr = json_str(&created, "address").unwrap();
@@ -1110,29 +1144,27 @@ mod tests {
         let sub_addr = json_str(&sub, "address").unwrap();
         assert_ne!(sub_addr, addr);
 
-        let val = take(wasm_validate_address(CString::new(sub_addr).unwrap().as_ptr()));
+        let val = call_wasm_str(&sub_addr, wasm_validate_address);
         assert!(val.contains("\"kind\":\"shielded_subaddress_v2\""), "val: {val}");
 
         let locked = take(wasm_wallet_lock(handle));
         assert!(locked.contains("\"locked\":true"));
 
         // Unlock from MCW1
-        let unlock_req = CString::new(format!(
+        let unlock_req = format!(
             r#"{{"mcw_base64":"{mcw_b64}","passphrase":"strong-browser-pass"}}"#
-        ))
-        .unwrap();
-        let unlocked = take(wasm_wallet_unlock_mcw(unlock_req.as_ptr()));
+        );
+        let unlocked = call_wasm_str(&unlock_req, wasm_wallet_unlock_mcw);
         assert_eq!(json_str(&unlocked, "address").unwrap(), addr);
         let h2 = json_u64(&unlocked, "handle").unwrap() as u32;
         let _ = take(wasm_wallet_lock(h2));
 
         // Restore from 24-word BIP-39 mnemonic produces exact same address
-        let rest_req = CString::new(format!(
+        let rest_req = format!(
             r#"{{"mnemonic":"{mnemonic}","passphrase":"new-vault-passphrase","salt_hex":"{}","kdf_rounds":1000}}"#,
             "22".repeat(16)
-        ))
-        .unwrap();
-        let restored = take(wasm_wallet_restore(rest_req.as_ptr()));
+        );
+        let restored = call_wasm_str(&rest_req, wasm_wallet_restore);
         assert_eq!(json_str(&restored, "address").unwrap(), addr);
         let h3 = json_u64(&restored, "handle").unwrap() as u32;
         let _ = take(wasm_wallet_lock(h3));
@@ -1319,12 +1351,29 @@ mod tests {
 
     #[test]
     fn wasm_verify_l1_anchor_c_abi_roundtrip_and_free() {
-        let bad = CString::new("{").unwrap();
-        let out = take(wasm_verify_l1_anchor(bad.as_ptr()));
+        let out = call_wasm_str("{", wasm_verify_l1_anchor);
         assert!(out.contains("\"valid\":false"), "out: {out}");
         assert!(out.contains("\"error\":"), "out: {out}");
         let ver = take(wasm_version());
         assert!(ver.contains("l1_dcan_salted_inclusion"), "ver: {ver}");
+    }
+
+    #[test]
+    fn free_string_survives_host_zeroing_buffer_first() {
+        // Regression for the live wallet.mastercoin.org panic: the old JS
+        // `_readAndFree` zeroed the returned string in linear memory BEFORE
+        // calling `wasm_free_string`, so a strlen-based reconstruction saw
+        // length 0 and the allocator aborted on the size mismatch.
+        let ptr = wasm_version();
+        assert!(!ptr.is_null());
+        let len = unsafe { CStr::from_ptr(ptr) }.to_bytes_with_nul().len();
+        // SAFETY: `ptr` is a live string this module handed out; simulate
+        // the hostile/buggy host wiping every byte before the free.
+        unsafe { std::ptr::write_bytes(ptr as *mut u8, 0, len) };
+        wasm_free_string(ptr);
+        // The allocator must still be healthy afterwards.
+        let text = take(wasm_version());
+        assert!(text.contains("\"ok\":true"), "text: {text}");
     }
 
     #[test]
