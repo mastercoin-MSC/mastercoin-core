@@ -1,4 +1,5 @@
-//! Network gate: this crate hard-refuses mainnet.
+//! Mainnet refusal is exact: `RoleKeys::from_seeds` and `require_test_network`
+//! refuse `Network::Mainnet`. Transaction builders do not take a network.
 
 use mastercoin_wire::Network;
 

@@ -31,7 +31,7 @@ Payout does not inspect the claim.
 
 - One setup key pre-signs the graph through `SetupAuth`. After setup that key must be deleted. Tests keep it in process.
 - The operator holds the Lamport secret and must not sign two claims under it.
-- Matching `a`, `b`, and `c` to a Mastercoin L1 MSC burn is a watcher duty.
+- This slice does not enforce any link to an L1 MSC burn. `property_id` is not bound in Script. A watcher can only detect a mismatch off-chain. An arithmetically true but unrelated claim pays out.
 - The local interpreter enforces P2WSH opcode count, CLEANSTACK, MINIMALIF, and the standard 3600-byte, 100-item, and 80-byte witness limits. It does not enforce NULLFAIL.
 - Mainnet refusal is exact: `RoleKeys::from_seeds` and `require_test_network` refuse mainnet. Builders do not take a network.
 

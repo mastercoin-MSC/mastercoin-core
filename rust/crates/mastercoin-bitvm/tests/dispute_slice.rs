@@ -3,8 +3,8 @@
 use mastercoin_bitvm::{
     build_assert_tx, build_disprove_tx, build_operator_bypass_tx, build_payout_tx, build_recover_tx,
     find_equivocation, open_claim, require_local_rpc, require_test_network, verify_p2wsh_spend,
-    AddClaim, DisputeEvent, DisputeMachine, DisputeState, LamportSecret, RoleKeys, Settlement,
-    VaultGraph, FEE_SATS, T_CHALLENGE, T_RECOVER, VAULT_VALUE_SATS,
+    AddClaim, DisputeEvent, DisputeMachine, DisputeState, LamportSecret, RoleKeys, SetupAuth,
+    Settlement, VaultGraph, FEE_SATS, T_CHALLENGE, T_RECOVER, VAULT_VALUE_SATS,
 };
 use mastercoin_wire::tx::OutPoint;
 use mastercoin_wire::Network;
@@ -47,6 +47,8 @@ fn seed_constructor_refuses_mainnet_builders_do_not_take_a_network() {
     assert!(require_test_network(Network::Regtest).is_ok());
     assert!(require_test_network(Network::Testnet).is_ok());
     assert!(RoleKeys::from_seeds(Network::Mainnet).is_err());
+    assert!(SetupAuth::from_seed(Network::Mainnet).is_err());
+    assert!(SetupAuth::from_seed(Network::Regtest).is_ok());
     assert!(require_local_rpc("http://127.0.0.1:18443").is_ok());
     assert!(require_local_rpc("https://mempool.space").is_err());
 }
@@ -112,6 +114,16 @@ fn honest_assert_and_delayed_payout_verify() {
     .unwrap();
     assert_eq!(payout.inputs[0].sequence, T_CHALLENGE);
     verify_p2wsh_spend(&payout, 0, value, &graph.assert_spk).unwrap();
+
+    let mut bad_sighash = payout.clone();
+    let sig = &mut bad_sighash.inputs[0].witness[0];
+    assert_eq!(sig.last().copied(), Some(0x01));
+    *sig.last_mut().unwrap() = 0x02;
+    let err = verify_p2wsh_spend(&bad_sighash, 0, value, &graph.assert_spk).unwrap_err();
+    assert!(
+        err.to_string().contains("CHECKSIG") || err.to_string().contains("script"),
+        "{err}"
+    );
 }
 
 #[test]

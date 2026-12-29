@@ -7,6 +7,7 @@ use mastercoin_wire::tx::Transaction;
 use mastercoin_wire::Network;
 
 use crate::error::BitvmError;
+use crate::network::require_test_network;
 
 pub struct SetupAuth {
     key: SecretKey,
@@ -14,6 +15,7 @@ pub struct SetupAuth {
 
 impl SetupAuth {
     pub fn from_seed(network: Network) -> Result<Self, BitvmError> {
+        require_test_network(network)?;
         Ok(Self {
             key: SecretKey::from_bytes([0x22; 32], network).map_err(BitvmError::Crypto)?,
         })

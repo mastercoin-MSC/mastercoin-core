@@ -52,6 +52,9 @@ pub fn verify_p2wsh_spend(
         if pk.len() != 33 || sig.len() < 2 {
             return false;
         }
+        if sig[sig.len() - 1] != 0x01 {
+            return false;
+        }
         let mut pk33 = [0u8; 33];
         pk33.copy_from_slice(pk);
         let der = &sig[..sig.len() - 1];

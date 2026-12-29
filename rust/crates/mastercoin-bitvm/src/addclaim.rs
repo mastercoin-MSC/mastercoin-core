@@ -1,7 +1,9 @@
 //! Disputed computation: one ADD of small integers for MSC claims.
 //!
 //! Script recombines Lamport-opened bits and checks `a + b != c`.
-//! Matching the claim to a Mastercoin L1 burn remains a watcher duty.
+//! This slice does not enforce any link to an L1 MSC burn. `property_id` is not
+//! bound in Script. A watcher can only detect a mismatch off-chain. An
+//! arithmetically true but unrelated claim pays out.
 
 pub const MSC_PROPERTY_ID: u32 = 1;
 pub const A_BITS: usize = 4;
