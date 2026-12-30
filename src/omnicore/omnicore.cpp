@@ -2351,8 +2351,21 @@ bool GetTransaction(const uint256& hash, CTransactionRef& txOut, int& blockHeigh
     return txOut || pDbTransaction->GetTransaction(hash, txOut, blockHeight);
 }
 
+const CBlockIndex* OmniBlockIndex(const uint256& hash)
+{
+    if (g_omni_chainman == nullptr) {
+        return nullptr;
+    }
+    LOCK(cs_main);
+    return g_omni_chainman->m_blockman.LookupBlockIndex(hash);
+}
+
 bool GetCoin(const COutPoint& outpoint, Coin& coin)
 {
+    // Unbound lookups (mempool, raw decode) keep the historical order:
+    // Omni coins cache, including the flushed chainstate snapshot, then
+    // the mempool / Omni TXDB fallback in GetTransaction, then txindex.
+    // Undo data is consulted only while a confirmed block is bound.
     if (WITH_LOCK(cs_tally, return pCoinsCache->GetCoin(outpoint, coin))) {
         return true;
     }

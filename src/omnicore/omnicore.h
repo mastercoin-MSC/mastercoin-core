@@ -197,6 +197,9 @@ bool ProcessTransaction(CCoinsViewCache& view, const CTransaction& tx, unsigned 
 /** Retrieve a coin for a giving input */
 bool GetCoin(const COutPoint& outpoint, Coin& coin);
 
+/** Block index for hash, or nullptr if the chain manager is not ready. */
+const CBlockIndex* OmniBlockIndex(const uint256& hash);
+
 /**
  * Load undo data for a confirmed block before Omni parses its transactions.
  * Spent inputs can then be resolved from chain undo data when the Omni coins

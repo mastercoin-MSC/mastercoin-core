@@ -2,6 +2,7 @@
 #include <chain.h>
 #include <primitives/transaction.h>
 #include <txdb.h>
+#include <uint256.h>
 #include <util/system.h>
 
 #include <omnicore/coinscache.h>
@@ -127,7 +128,22 @@ void COmniCoinsCache::BlockCached(const CBlockIndex* pindex)
 
 void COmniCoinsCache::BoundCacheBelowTip(const CBlockIndex* pindex)
 {
-    if (pindex == nullptr || pindex->GetBlockHash() == coinsDB.GetBestBlock()) {
+    if (pindex == nullptr) {
+        return;
+    }
+    // coinsDB.GetBestBlock() is the flushed LevelDB watermark, which can lag
+    // the in-memory chainstate tip. Evict only when this block is a strict
+    // ancestor of that flushed block. Otherwise an unspent output may exist
+    // only in cacheCoins, and mempool or raw decode cannot read undo data.
+    const uint256 flushed_hash = coinsDB.GetBestBlock();
+    if (flushed_hash.IsNull() || pindex->GetBlockHash() == flushed_hash) {
+        return;
+    }
+    const CBlockIndex* pflushed = OmniBlockIndex(flushed_hash);
+    if (pflushed == nullptr || pindex->nHeight >= pflushed->nHeight) {
+        return;
+    }
+    if (pflushed->GetAncestor(pindex->nHeight) != pindex) {
         return;
     }
     const size_t limit = OmniCoinsCacheLimit();
@@ -137,7 +153,7 @@ void COmniCoinsCache::BoundCacheBelowTip(const CBlockIndex* pindex)
     while (cacheCoins.size() > limit) {
         cacheCoins.erase(cacheCoins.begin());
     }
-    PrintToLog("Omni coins cache trimmed to %u entries below the chainstate tip\n",
+    PrintToLog("Omni coins cache trimmed to %u entries below the flushed chainstate best block\n",
                static_cast<unsigned>(limit));
 }
 

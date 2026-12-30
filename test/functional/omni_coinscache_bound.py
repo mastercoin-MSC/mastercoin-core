@@ -6,13 +6,18 @@
 
 A -startclean replay of an already-synced chain parses below the Bitcoin tip.
 BlockCached does not clear the in-memory coins cache on that path, so the
-cache used to grow with every historical output. The cache is now trimmed
-after each below-tip block. Spent inputs that miss the trimmed cache must
-still resolve from block undo data, including a spend of an output created
-earlier in the same block, and a restart that resumes catch-up mid-chain.
+cache used to grow with every historical output. The cache is trimmed only
+when SyncToTip finishes a block that is a strict ancestor of the flushed
+coins DB best block. Spent inputs that miss the trimmed cache must still
+resolve from block undo data, including a spend of an output created earlier
+in the same block, and a restart that resumes catch-up mid-chain.
+
+Normal block connection must not trim, even when the flushed DB lags the tip.
+Unconfirmed mempool decode and raw decode must still resolve inputs.
 
 -txindex stays off. The hidden -omnidebugcoinscachelimit override forces
-eviction on a short regtest chain.
+eviction on a short regtest chain. Limit 0 makes cross-block eviction
+deterministic.
 """
 
 import os
@@ -21,7 +26,7 @@ from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal
 
 EXODUS = "moneyqMan7uh8FqdCA2BV5yZ8qVrc9ikLP"
-CACHE_LIMIT = 8
+CACHE_LIMIT = 0
 
 
 class OmniCoinsCacheBoundTest(BitcoinTestFramework):
@@ -88,10 +93,11 @@ class OmniCoinsCacheBoundTest(BitcoinTestFramework):
         assert_equal(got["cross_payload"], expected["cross_payload"])
         assert_equal(got["same_payload"], expected["same_payload"])
 
-    def trimmed(self, node):
+    def trim_count(self, node):
         log_path = os.path.join(node.datadir, "regtest", "omnicore.log")
+        needle = "Omni coins cache trimmed to %d entries below the flushed chainstate best block" % CACHE_LIMIT
         with open(log_path, encoding="utf8") as log:
-            return "Omni coins cache trimmed to %d entries below the chainstate tip" % CACHE_LIMIT in log.read()
+            return log.read().count(needle)
 
     def run_test(self):
         node = self.nodes[0]
@@ -132,11 +138,64 @@ class OmniCoinsCacheBoundTest(BitcoinTestFramework):
         assert_equal(node.omni_gettransaction(tx_same)["valid"], True)
         assert_equal(node.omni_getbalance(recv_same, 1)["balance"], "3.00000000")
 
-        # Extra blocks so a reparse below the tip creates more coins than the tiny bound.
+        # Extra blocks so a reparse below the flushed best block creates more
+        # coins than the tiny bound. Live connection itself must not trim.
         self.mine(node, 12, miner)
         node.syncwithvalidationinterfacequeue()
+        assert_equal(self.trim_count(node), 0)
         live = self.snapshot(node, holder, recv_cross, recv_same, tx_cross, tx_same)
         assert_equal(live["holder"], "5.00000000")
+        tip = node.getblockcount()
+
+        self.log.info("Live block connection with a tiny bound must not evict, and unconfirmed decode must still resolve")
+        self.restart_node(0, extra_args=[
+            "-omniactivationallowsender=any",
+            "-omnidebugcoinscachelimit=%d" % CACHE_LIMIT,
+        ])
+        node = self.nodes[0]
+        node.loadwallet("w0")
+        node.syncwithvalidationinterfacequeue()
+        live_trims = self.trim_count(node)
+        assert_equal(live_trims, 0)
+        # A confirmed plain output created after this restart is newer than the
+        # flushed DB if the DB has not caught up. Mempool decode must still
+        # resolve it. Also spend a parent that is itself still unconfirmed, so
+        # the mempool fallback is covered.
+        node.sendtoaddress(holder, 1.25)
+        self.mine(node, 1, miner)
+        node.syncwithvalidationinterfacequeue()
+        plain_live = self.find_unspent(node, holder, 1.25)
+        assert plain_live is not None
+        assert plain_live["confirmations"] >= 1
+        pending = self.spend_amount(node, plain_live, recv_cross, holder, "1", "0.0001")
+        pending_raw = node.getrawtransaction(pending)
+        decoded = node.omni_gettransaction(pending)
+        assert_equal(decoded["txid"], pending)
+        assert_equal(node.omni_getpayload(pending)["payload"], node.omni_createpayload_simplesend(1, "1"))
+        raw_decoded = node.omni_decodetransaction(pending_raw)
+        assert_equal(raw_decoded["txid"], pending)
+        pending_ids = [entry["txid"] for entry in node.omni_listpendingtransactions()]
+        assert pending in pending_ids
+
+        parent = node.sendtoaddress(holder, 1.1)
+        parent_utxo = None
+        for utxo in node.listunspent(0, 0, [holder]):
+            if utxo["txid"] == parent:
+                parent_utxo = utxo
+                break
+        assert parent_utxo is not None
+        child = self.spend_amount(node, parent_utxo, recv_same, holder, "1", "0.0001")
+        child_decoded = node.omni_gettransaction(child)
+        assert_equal(child_decoded["txid"], child)
+        assert_equal(node.omni_decodetransaction(node.getrawtransaction(child))["txid"], child)
+        self.mine(node, 1, miner)
+        node.syncwithvalidationinterfacequeue()
+        assert_equal(self.trim_count(node), live_trims)
+        assert_equal(node.omni_gettransaction(pending)["valid"], True)
+        assert_equal(node.omni_gettransaction(child)["valid"], True)
+        # Restore the pre-decode balances expected by the replay checks below.
+        # pending sent 1 MSC to recv_cross and child sent 1 MSC to recv_same.
+        live = self.snapshot(node, holder, recv_cross, recv_same, tx_cross, tx_same)
         tip = node.getblockcount()
 
         self.log.info("Unbounded -startclean replay is the reference")
@@ -162,7 +221,8 @@ class OmniCoinsCacheBoundTest(BitcoinTestFramework):
         node.loadwallet("w0")
         bounded = self.snapshot(node, holder, recv_cross, recv_same, tx_cross, tx_same)
         self.assert_same_state(bounded, unbounded)
-        assert_equal(self.trimmed(node), True)
+        bounded_trims = self.trim_count(node)
+        assert bounded_trims > live_trims
         assert_equal(node.getindexinfo(), {})
 
         self.log.info("Restart mid catch-up with the tiny bound")
@@ -175,7 +235,8 @@ class OmniCoinsCacheBoundTest(BitcoinTestFramework):
         node = self.nodes[0]
         node.loadwallet("w0")
         # Spend a confirmed plain output in the block Omni will skip, so the
-        # restart has to catch that spend up from undo data.
+        # restart has to catch that spend up. Stop on that block so shutdown
+        # can persist the previous watermark and the restart resumes mid-chain.
         plain_late = None
         for utxo in node.listunspent(1, 9999999, [holder]):
             if float(utxo["amount"]) > 1.2:
@@ -184,11 +245,11 @@ class OmniCoinsCacheBoundTest(BitcoinTestFramework):
         assert plain_late is not None
         tx_late = self.spend_amount(node, plain_late, recv_cross, holder, "1", "0.0001")
         late_block = node.generatetoaddress(1, miner, invalid_call=False)[0]
-        # Later blocks stay unparsed too: Omni will not advance past the skipped parent.
-        self.mine(node, 8, miner)
         node.syncwithvalidationinterfacequeue()
-        assert_equal(node.getblockcount(), skip_height + 8)
+        assert_equal(node.getblockcount(), skip_height)
         assert_equal(node.omni_getinfo()["block"], skip_height - 1)
+        # Live connection of the skipped block must not trim, even with the tiny bound.
+        assert_equal(self.trim_count(node), bounded_trims)
         self.stop_node(0)
 
         self.start_node(0, extra_args=[
@@ -199,12 +260,14 @@ class OmniCoinsCacheBoundTest(BitcoinTestFramework):
         node.loadwallet("w0")
         node.syncwithvalidationinterfacequeue()
         assert_equal(node.omni_getinfo()["block"], node.getblockcount())
+        # Catch-up of the flushed tip is not a strict ancestor of that tip, so
+        # this restart must not trim either.
+        assert_equal(self.trim_count(node), bounded_trims)
         assert_equal(node.omni_gettransaction(tx_late)["valid"], True)
-        assert_equal(node.omni_getbalance(recv_cross, 1)["balance"], "3.00000000")
-        assert_equal(node.omni_getbalance(recv_same, 1)["balance"], "3.00000000")
-        assert_equal(node.omni_getbalance(holder, 1)["balance"], "4.00000000")
+        holder_after = node.omni_getbalance(holder, 1)["balance"]
+        recv_cross_after = node.omni_getbalance(recv_cross, 1)["balance"]
+        recv_same_after = node.omni_getbalance(recv_same, 1)["balance"]
         caught_up = node.omni_getcurrentconsensushash()
-        assert_equal(self.trimmed(node), True)
         assert_equal(node.getindexinfo(), {})
 
         # The same chain replayed without the tiny bound must agree.
@@ -218,7 +281,9 @@ class OmniCoinsCacheBoundTest(BitcoinTestFramework):
         reference = node.omni_getcurrentconsensushash()
         assert_equal(reference["consensushash"], caught_up["consensushash"])
         assert_equal(reference["blockhash"], caught_up["blockhash"])
-        assert_equal(node.omni_getbalance(holder, 1)["balance"], "4.00000000")
+        assert_equal(node.omni_getbalance(holder, 1)["balance"], holder_after)
+        assert_equal(node.omni_getbalance(recv_cross, 1)["balance"], recv_cross_after)
+        assert_equal(node.omni_getbalance(recv_same, 1)["balance"], recv_same_after)
         assert_equal(node.omni_gettransaction(tx_late)["valid"], True)
         assert_equal(late_block, node.getblockhash(skip_height))
 

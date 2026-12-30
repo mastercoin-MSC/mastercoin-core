@@ -50,9 +50,10 @@ public:
     void BlockCached(const CBlockIndex* pindex);
 
     /**
-     * Drop in-memory coins when catch-up is below the chainstate tip and the
-     * cache is over its bound. Misses are resolved again from Omni TXDB, the
-     * chainstate snapshot, or the spending block's undo data.
+     * Drop in-memory coins only when pindex is a strict ancestor of the
+     * flushed coins DB best block. A coin evicted then is either still
+     * unspent in that flushed DB, or spent by a later block whose undo
+     * data confirmed parsing can read. Any other case leaves the cache alone.
      */
     void BoundCacheBelowTip(const CBlockIndex* pindex);
 };
