@@ -400,6 +400,7 @@ fn sample_journal_record(swap_id: [u8; 32]) -> SwapJournalRecord {
         claim_sighash: [0x77; 32],
         presig: None,
         btc_funding_txid: None,
+        btc_funding_raw_hex: None,
         btc_funding_vout: None,
         btc_funding_sats: None,
         btc_funding_height: None,

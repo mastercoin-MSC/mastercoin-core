@@ -69,6 +69,13 @@ impl SwapRole {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SwapPhase {
     Proposed,
+    /// Write-ahead broadcast intent: the signed BTC funding transaction
+    /// and its txid are durably journaled (`btc_funding_raw_hex`) before
+    /// `sendrawtransaction` runs, so a crash or RPC timeout after the
+    /// broadcast can never strand live BTC in `Proposed`. Recovery
+    /// probes the journaled txid on chain and either promotes the swap
+    /// to `BtcFunded` / `XmrFunded` or keeps watching it.
+    BtcBroadcastPending,
     BtcFunded,
     XmrFunded,
     BtcClaimed,
@@ -89,6 +96,7 @@ impl SwapPhase {
     pub fn as_str(&self) -> &'static str {
         match self {
             SwapPhase::Proposed => "proposed",
+            SwapPhase::BtcBroadcastPending => "btc_broadcast_pending",
             SwapPhase::BtcFunded => "btc_funded",
             SwapPhase::XmrFunded => "xmr_funded",
             SwapPhase::BtcClaimed => "btc_claimed",
@@ -103,6 +111,7 @@ impl SwapPhase {
     pub fn parse(s: &str) -> Result<Self, SwapError> {
         match s {
             "proposed" => Ok(SwapPhase::Proposed),
+            "btc_broadcast_pending" => Ok(SwapPhase::BtcBroadcastPending),
             "btc_funded" => Ok(SwapPhase::BtcFunded),
             "xmr_funded" => Ok(SwapPhase::XmrFunded),
             "btc_claimed" => Ok(SwapPhase::BtcClaimed),
@@ -123,6 +132,120 @@ impl SwapPhase {
                 | SwapPhase::XmrRefunded
                 | SwapPhase::Aborted
         )
+    }
+
+    /// Every phase, for exhaustive transition-table tests.
+    pub const ALL: [SwapPhase; 10] = [
+        SwapPhase::Proposed,
+        SwapPhase::BtcBroadcastPending,
+        SwapPhase::BtcFunded,
+        SwapPhase::XmrFunded,
+        SwapPhase::BtcClaimed,
+        SwapPhase::BtcRefundBroadcast,
+        SwapPhase::XmrSwept,
+        SwapPhase::BtcRefunded,
+        SwapPhase::XmrRefunded,
+        SwapPhase::Aborted,
+    ];
+
+    /// Forward-progress rank along the swap lifecycle; a phase may
+    /// only move to the same rank or forward (see
+    /// [`swap_phase_transition`]). `Aborted` ranks with the terminals
+    /// but stays reachable from every non-terminal phase as the
+    /// explicit operator abort path.
+    fn rank(&self) -> u8 {
+        match self {
+            SwapPhase::Proposed => 0,
+            SwapPhase::BtcBroadcastPending => 1,
+            SwapPhase::BtcFunded => 2,
+            SwapPhase::XmrFunded => 3,
+            SwapPhase::BtcClaimed => 4,
+            SwapPhase::BtcRefundBroadcast => 4,
+            SwapPhase::XmrSwept => 5,
+            SwapPhase::BtcRefunded => 5,
+            SwapPhase::XmrRefunded => 5,
+            SwapPhase::Aborted => 5,
+        }
+    }
+
+    /// Whether the journal may move from `self` to `to`. Same-phase
+    /// re-persistence (metadata updates, idempotent retries) is
+    /// always allowed; every other move must be an allowed forward
+    /// edge in [`swap_phase_transition`].
+    pub fn can_transition_to(&self, to: SwapPhase) -> bool {
+        swap_phase_transition(*self, to).is_ok()
+    }
+}
+
+/// The one central, exhaustive swap-journal transition function.
+///
+/// Every code path that changes a journaled swap's phase — daemon
+/// handlers, crash recovery (`resume_swap_from_journal`), the
+/// watchtower (via recovery), and the taker client — goes through
+/// this table (directly, through
+/// [`SwapJournalRecord::apply_transition`], or through the daemon's
+/// `persist_record`). Phases only move forward along the listed
+/// edges; there is no downgrade path, so a funding endpoint can
+/// never recompute an earlier phase over a live or settling swap.
+/// The match on `from` is exhaustive with no wildcard arm: adding a
+/// `SwapPhase` variant breaks the build here until its outgoing
+/// edges are declared.
+pub fn swap_phase_transition(from: SwapPhase, to: SwapPhase) -> Result<SwapPhase, SwapError> {
+    if from == to {
+        return Ok(to);
+    }
+    use SwapPhase::*;
+    let allowed: &[SwapPhase] = match from {
+        // Broadcast write-ahead, externally verified funding (BTC
+        // only or BTC+XMR in one step), shielded-pool lock, offline
+        // settlement of a never-funded swap, or abort.
+        Proposed => &[BtcBroadcastPending, BtcFunded, XmrFunded, BtcClaimed, Aborted],
+        // Chain probe confirms the broadcast landed, or the funding
+        // output is later observed spent by a confirmed refund.
+        BtcBroadcastPending => &[
+            BtcFunded,
+            XmrFunded,
+            BtcRefundBroadcast,
+            BtcRefunded,
+            Aborted,
+        ],
+        BtcFunded => &[
+            XmrFunded,
+            BtcClaimed,
+            BtcRefundBroadcast,
+            BtcRefunded,
+            XmrSwept,
+            XmrRefunded,
+            Aborted,
+        ],
+        XmrFunded => &[
+            BtcClaimed,
+            BtcRefundBroadcast,
+            BtcRefunded,
+            XmrSwept,
+            XmrRefunded,
+            Aborted,
+        ],
+        // Claim settlement completes, or the CSV refund still guards
+        // a funded output with no confirmed claim spend.
+        BtcClaimed => &[XmrSwept, BtcRefundBroadcast, BtcRefunded, Aborted],
+        // The refund confirms, or a winning claim spends the output
+        // first and settlement proceeds from there.
+        BtcRefundBroadcast => &[BtcRefunded, BtcClaimed, XmrSwept, XmrRefunded, Aborted],
+        // Terminal phases have no outgoing edges.
+        XmrSwept => &[],
+        BtcRefunded => &[],
+        XmrRefunded => &[],
+        Aborted => &[],
+    };
+    if allowed.contains(&to) && to.rank() >= from.rank() {
+        Ok(to)
+    } else {
+        Err(SwapError::InvalidState(format!(
+            "illegal swap phase transition {} -> {}",
+            from.as_str(),
+            to.as_str()
+        )))
     }
 }
 
@@ -271,6 +394,12 @@ pub struct SwapJournalRecord {
     pub claim_sighash: [u8; 32],
     pub presig: Option<Bip340AdaptorPreSig>,
     pub btc_funding_txid: Option<String>,
+    /// Signed BTC funding transaction hex, journaled write-ahead in
+    /// `BtcBroadcastPending` before any broadcast so recovery can
+    /// identify (and, via the daemon, rebroadcast) exactly the
+    /// transaction whose txid is `btc_funding_txid`. Cleared once the
+    /// broadcast is confirmed recorded in `BtcFunded` / `XmrFunded`.
+    pub btc_funding_raw_hex: Option<String>,
     pub btc_funding_vout: Option<u32>,
     pub btc_funding_sats: Option<u64>,
     pub btc_funding_height: Option<u64>,
@@ -309,6 +438,15 @@ pub struct SwapJournalRecord {
 }
 
 impl SwapJournalRecord {
+    /// Move this record's phase through the one central transition
+    /// table ([`swap_phase_transition`]). Every journal phase change
+    /// in recovery, watchtower, and client paths goes through here;
+    /// a rejected transition leaves the phase untouched.
+    pub fn apply_transition(&mut self, to: SwapPhase) -> Result<(), SwapError> {
+        self.phase = swap_phase_transition(self.phase, to)?;
+        Ok(())
+    }
+
     /// Scrub recovery secrets only after a Bitcoin spend is proven confirmed
     /// at the confirmation floor. This is the sole disk-scrub path for
     /// completed claims, refunds, and XMR settlement.
@@ -329,7 +467,10 @@ impl SwapJournalRecord {
     /// Explicit abort path: the swap is cancelled and recovery secrets are
     /// destroyed. Distinct from confirmation-gated settlement.
     pub fn scrub_on_abort(&mut self) {
-        self.phase = SwapPhase::Aborted;
+        // Route the abort through the central transition table; a
+        // record already in a terminal phase keeps that phase (its
+        // settlement is a fact) and only its secrets are destroyed.
+        let _ = self.apply_transition(SwapPhase::Aborted);
         self.secrets.zeroize_all();
     }
 
@@ -372,6 +513,9 @@ impl SwapJournalRecord {
         }
         if let Some(v) = &self.btc_funding_txid {
             push_kv_str(&mut s, "btc_funding_txid", v, true);
+        }
+        if let Some(v) = &self.btc_funding_raw_hex {
+            push_kv_str(&mut s, "btc_funding_raw_hex", v, true);
         }
         if let Some(v) = self.btc_funding_vout {
             push_kv_u64(&mut s, "btc_funding_vout", v as u64, true);
@@ -625,6 +769,7 @@ impl SwapJournalRecord {
             claim_sighash: parse_req_hex32(json, "claim_sighash")?,
             presig,
             btc_funding_txid: extract_str(json, "btc_funding_txid"),
+            btc_funding_raw_hex: extract_str(json, "btc_funding_raw_hex"),
             btc_funding_vout: match extract_u64(json, "btc_funding_vout") {
                 Some(v) => Some(
                     u32::try_from(v)
@@ -1132,6 +1277,7 @@ mod tests {
                 negated_t: true,
             }),
             btc_funding_txid: Some("aa".repeat(32)),
+            btc_funding_raw_hex: None,
             btc_funding_vout: Some(1),
             btc_funding_sats: Some(100_000),
             btc_funding_height: Some(150),

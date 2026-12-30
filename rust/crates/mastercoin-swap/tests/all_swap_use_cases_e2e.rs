@@ -1273,6 +1273,7 @@ fn test_use_case_8_adversarial_qa_regressions_e2e() {
         claim_sighash: [0x44u8; 32],
         presig: None,
         btc_funding_txid: None,
+        btc_funding_raw_hex: None,
         btc_funding_vout: None,
         btc_funding_sats: None,
         btc_funding_height: None,

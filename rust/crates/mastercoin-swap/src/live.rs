@@ -102,12 +102,12 @@ fn settle_refund_at_confirmation_floor(
     let floor = effective_btc_sweep_min_confs(rec.btc_min_confs);
     match observe_confirmed_spend(btc_rpc, refund_txid, block_hash, floor) {
         Ok(Some(proof)) => {
-            rec.phase = SwapPhase::BtcRefunded;
+            rec.apply_transition(SwapPhase::BtcRefunded)?;
             rec.scrub_after_confirmed_spend(&proof)?;
             Ok(true)
         }
         Ok(None) | Err(_) => {
-            rec.phase = SwapPhase::BtcRefundBroadcast;
+            rec.apply_transition(SwapPhase::BtcRefundBroadcast)?;
             Ok(false)
         }
     }
@@ -946,14 +946,14 @@ pub fn resume_swap_from_journal(
         if force_refund {
             let refund_art = leg.build_refund()?;
             rec.btc_refund_txid = Some(refund_art.txid_or_hex);
-            rec.phase = SwapPhase::BtcRefunded;
+            rec.apply_transition(SwapPhase::BtcRefunded)?;
             rec.scrub_after_shielded_pool_settlement();
             journal.save(&rec)?;
             return Ok(rec);
         }
         let secret = extract_secret_from_shielded_pool_claim(&leg, poll_interval, timeout)?;
         rec.btc_claim_txid = Some(hex::encode(&sh.shielded_swap_id));
-        rec.phase = SwapPhase::BtcClaimed;
+        rec.apply_transition(SwapPhase::BtcClaimed)?;
         rec.secrets.adaptor_secret_be = Some(secret.0);
         journal.save(&rec)?;
 
@@ -980,7 +980,7 @@ pub fn resume_swap_from_journal(
                 timeout,
             )?;
             rec.xmr_sweep_txid = Some(sweep_txid);
-            rec.phase = SwapPhase::XmrSwept;
+            rec.apply_transition(SwapPhase::XmrSwept)?;
             rec.scrub_after_shielded_pool_settlement();
             journal.save(&rec)?;
         }
@@ -998,7 +998,7 @@ pub fn resume_swap_from_journal(
                 effective_btc_sweep_min_confs(rec.btc_min_confs),
             ) {
                 Ok(Some(proof)) => {
-                    rec.phase = SwapPhase::BtcRefunded;
+                    rec.apply_transition(SwapPhase::BtcRefunded)?;
                     rec.scrub_after_confirmed_spend(&proof)?;
                     journal.save(&rec)?;
                     return Ok(rec);
@@ -1013,6 +1013,53 @@ pub fn resume_swap_from_journal(
                 }
             }
         }
+    }
+
+    // Write-ahead broadcast recovery: the daemon journaled
+    // `BtcBroadcastPending` (intent + signed tx + txid) before
+    // `sendrawtransaction`, then crashed, hit a disk error, or
+    // timed out before recording the result. The journaled txid
+    // decides what happened: if the transaction is known on chain
+    // the swap is promoted through the central transition table to
+    // its funded phase and recovery continues below; if it never
+    // landed, no BTC left the wallet and the pending record is
+    // left untouched for the daemon's idempotent rebroadcast.
+    if rec.phase == SwapPhase::BtcBroadcastPending {
+        let funding_txid = rec.btc_funding_txid.clone().unwrap_or_default();
+        let funding_vout = rec.btc_funding_vout.unwrap_or(0);
+        let utxo = if funding_txid.is_empty() {
+            None
+        } else {
+            btc_rpc.get_tx_out(&funding_txid, funding_vout)?
+        };
+        let landed = utxo.is_some()
+            || (!funding_txid.is_empty()
+                && btc_rpc
+                    .get_raw_transaction_confirmations(&funding_txid)
+                    .is_ok());
+        if !landed {
+            return Err(SwapError::InvalidState(format!(
+                "btc funding broadcast pending but funding tx {funding_txid} not found on chain"
+            )));
+        }
+        if rec.btc_funding_height.is_none() {
+            if let Some(utxo) = utxo {
+                if utxo.confirmations > 0 {
+                    if let Ok(tip) = btc_rpc.get_block_count() {
+                        rec.btc_funding_height =
+                            Some(tip.saturating_sub(utxo.confirmations.saturating_sub(1)));
+                    }
+                }
+            }
+        }
+        rec.btc_funding_raw_hex = None;
+        let funded_phase = if rec.xmr_lock_txid.is_some() {
+            SwapPhase::XmrFunded
+        } else {
+            SwapPhase::BtcFunded
+        };
+        rec.apply_transition(funded_phase)?;
+        journal.save(&rec)?;
     }
 
     // 2. L1 Omni / L1 BTC Taproot crash recovery — Taker role (MSC-HIGH-02):
@@ -1107,7 +1154,7 @@ pub fn resume_swap_from_journal(
 
         if spend_input.witness.len() == 1 && is_taproot_schnorr_sig(&spend_input.witness[0]) {
             rec.btc_claim_txid = Some(spend_txid.clone());
-            rec.phase = SwapPhase::BtcClaimed;
+            rec.apply_transition(SwapPhase::BtcClaimed)?;
             // Claim is confirmed at the floor; taker recovery secrets may be scrubbed.
             scrub_after_observed_spend(&mut rec, btc_rpc, &spend_txid, spend_bhash.as_deref())?;
             journal.save(&rec)?;
@@ -1225,7 +1272,7 @@ pub fn resume_swap_from_journal(
             zeroize_slice(&mut maker_share_ed_le);
             let sweep_txid = sweep_res?;
             rec.xmr_refund_sweep_txid = Some(sweep_txid);
-            rec.phase = SwapPhase::XmrRefunded;
+            rec.apply_transition(SwapPhase::XmrRefunded)?;
             scrub_after_observed_spend(&mut rec, btc_rpc, &spend_txid, spend_bhash.as_deref())?;
             journal.save(&rec)?;
         } else {
@@ -1440,7 +1487,7 @@ pub fn resume_swap_from_journal(
             timeout,
         )?;
         rec.btc_claim_txid = Some(claim_txid);
-        rec.phase = SwapPhase::BtcClaimed;
+        rec.apply_transition(SwapPhase::BtcClaimed)?;
         rec.secrets.adaptor_secret_be = Some(extracted.0);
         journal.save(&rec)?;
         extracted
@@ -1469,7 +1516,7 @@ pub fn resume_swap_from_journal(
             timeout,
         )?;
         rec.xmr_sweep_txid = Some(sweep_txid);
-        rec.phase = SwapPhase::XmrSwept;
+        rec.apply_transition(SwapPhase::XmrSwept)?;
         let claim_txid = rec.btc_claim_txid.clone().ok_or_else(|| {
             SwapError::InvalidState(
                 "maker journal missing btc_claim_txid required to scrub after XMR sweep"

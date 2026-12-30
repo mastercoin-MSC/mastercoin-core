@@ -48,6 +48,7 @@ fn sample_record(
         claim_sighash: [7u8; 32],
         presig: None,
         btc_funding_txid: Some("aa".repeat(32)),
+        btc_funding_raw_hex: None,
         btc_funding_vout: Some(0),
         btc_funding_sats: Some(100_000),
         btc_funding_height: funding_height,
@@ -479,6 +480,7 @@ fn test_msc_high_01_maker_force_refund_falls_back_to_claim_sweep_and_msc_high_02
         claim_sighash,
         presig: Some(claim_presig),
         btc_funding_txid: Some(funding_txid.clone()),
+        btc_funding_raw_hex: None,
         btc_funding_vout: Some(0),
         btc_funding_sats: Some(100_000),
         btc_funding_height: Some(100), // maturity = 244, tip = 260 (post-maturity!)
@@ -568,6 +570,7 @@ fn test_msc_high_01_maker_force_refund_falls_back_to_claim_sweep_and_msc_high_02
         claim_sighash,
         presig: None,
         btc_funding_txid: Some(funding_txid),
+        btc_funding_raw_hex: None,
         btc_funding_vout: Some(0),
         btc_funding_sats: Some(100_000),
         btc_funding_height: Some(100),
