@@ -11,9 +11,10 @@ const html = fs.readFileSync(path.join(pub, "index.html"), "utf8");
 const css = fs.readFileSync(path.join(pub, "styles.css"), "utf8");
 const js = fs.readFileSync(path.join(pub, "app.js"), "utf8");
 
-// 1. Sapphire Teal palette & brand harmonization
-assert.match(css, /--brand:\s*#063b52/i, "Missing Sapphire Teal --brand token");
-assert.match(css, /--brand-2:\s*#0066ac/i, "Missing Sapphire Teal --brand-2 token");
+// 1. Enterprise Obsidian & Sapphire palette & brand harmonization
+assert.match(css, /--brand:\s*#005b99/i, "Missing Enterprise Sapphire --brand token");
+assert.match(css, /--brand-2:\s*#0a78c4/i, "Missing Enterprise Sapphire --brand-2 token");
+assert.match(css, /--radius-sm:\s*4px/i, "Missing sharp architectural --radius-sm token");
 assert.match(css, /\[data-theme="dark"\]/, "Missing dark mode token block");
 assert.ok(fs.existsSync(path.join(pub, "logo.svg")), "Missing logo.svg");
 assert.ok(fs.existsSync(path.join(pub, "favicon.svg")), "Missing favicon.svg");
