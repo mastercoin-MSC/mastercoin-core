@@ -1564,10 +1564,15 @@ pub(crate) fn verify_btc_usdt_arb_preflight_with_local_clock(
     if input.csv_btc_blocks < min_csv {
         tl_errs.push(format!("csv_btc_blocks={} < min {}", input.csv_btc_blocks, min_csv));
     }
-    if input.t1_unix < input.t0_unix.saturating_add(300) {
+    // Subtraction form (not `t1 < t0.saturating_add(delta)`), so a
+    // zero-length window at `t0 == t1 == u64::MAX` is still refused.
+    if input.t1_unix < input.t0_unix || input.t1_unix - input.t0_unix < 300 {
         tl_errs.push("t1_unix < t0_unix + 300s".into());
     }
-    if evm_is_mainnet && input.t1_unix < input.t0_unix.saturating_add(MAINNET_CLAIM_WINDOW_SECS) {
+    if evm_is_mainnet
+        && (input.t1_unix < input.t0_unix
+            || input.t1_unix - input.t0_unix < MAINNET_CLAIM_WINDOW_SECS)
+    {
         tl_errs.push(format!(
             "mainnet EVM claim window t1-t0={}s < required 26h ({MAINNET_CLAIM_WINDOW_SECS}s)",
             input.t1_unix.saturating_sub(input.t0_unix)

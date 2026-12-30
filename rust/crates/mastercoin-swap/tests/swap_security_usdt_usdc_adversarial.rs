@@ -31,13 +31,13 @@ use mastercoin_swap::adapter::evm_rpc::{
     abi_encode_erc20_transfer, abi_selector, decode_safe_erc20_return, EvmSwapStage,
 };
 use mastercoin_swap::btc_evm_swap::{
-    btc_evm_timelocks_for, btc_locker_extract_and_claim_evm, btc_locker_verify_and_presign_claim,
+    btc_evm_timelocks_for, btc_locker_extract_and_claim_evm, btc_locker_verify_and_presign_claim_at_time,
     btc_locker_verify_evm_and_fund_btc, btc_locker_verify_evm_and_fund_btc_at_time,
-    derive_btc_evm_lock_bundle, ensure_evm_sequencer_fresh, ensure_safe_btc_claim_window,
-    ensure_safe_cltv_claim_window, evm_depositor_lock_asset, evm_depositor_mark_ready,
+    derive_btc_evm_lock_bundle_at_time, ensure_evm_sequencer_fresh_at_time, ensure_safe_btc_claim_window,
+    ensure_safe_cltv_claim_window, evm_depositor_lock_asset_at_time, evm_depositor_mark_ready,
     evm_depositor_partial_sign_claim, evm_depositor_verify_and_claim_btc, musig2_generate_nonce,
     run_btc_evm_mandatory_preflight, run_btc_evm_mandatory_preflight_at_time,
-    validate_btc_evm_timelocks, BtcEvmSwapTerms, DEFAULT_BTC_CLAIM_SAFETY_BLOCKS,
+    validate_btc_evm_timelocks_at_time, BtcEvmSwapTerms, DEFAULT_BTC_CLAIM_SAFETY_BLOCKS,
     DEFAULT_BTC_EVM_CSV_BLOCKS, MAINNET_POST_BTC_EVM_MARGIN_SECS,
 };
 use mastercoin_swap::btc_rpc::BitcoinRpcClient;
@@ -371,13 +371,13 @@ fn test_canonical_usdt_usdc_pinning_and_decimals_across_arbitrum_base_ethereum()
     let (alice_sk, _, _, _, _, t_sk, terms) = make_btc_evm_fixture(8453, BASE_USDC, now);
     let t_pt = mul_g_ct(t_sk);
     let r_pt = mul_g_ct(Scalar::from_u64(9999));
-    let bundle = derive_btc_evm_lock_bundle(&terms, t_pt, r_pt, now).unwrap();
+    let bundle = derive_btc_evm_lock_bundle_at_time(&terms, t_pt, r_pt, now).unwrap();
     let code_hash = keccak256(&evm_state.lock().unwrap().escrow_code);
     let adapter = EvmAdapter::new(8453, format!("http://{}", evm_srv.addr), [0xEE; 20])
         .unwrap()
         .with_signer_sk(alice_sk)
         .with_expected_escrow_code_hash(code_hash);
-    let err = evm_depositor_lock_asset(&adapter, &bundle)
+    let err = evm_depositor_lock_asset_at_time(&adapter, &bundle, now)
         .expect_err("wrong on-chain decimals() must fail closed");
     assert!(err.to_string().contains("decimals()"), "got: {err}");
     assert_eq!(evm_state.lock().unwrap().raw_txs_sent, 0);
@@ -385,8 +385,8 @@ fn test_canonical_usdt_usdc_pinning_and_decimals_across_arbitrum_base_ethereum()
     // Unpinned non-canonical mainnet ERC-20 must fail closed on Alice lock
     let mut bad_terms = terms.clone();
     bad_terms.evm_asset = [0x42; 20];
-    let bad_bundle = derive_btc_evm_lock_bundle(&bad_terms, t_pt, r_pt, now).unwrap();
-    let err2 = evm_depositor_lock_asset(&adapter, &bad_bundle)
+    let bad_bundle = derive_btc_evm_lock_bundle_at_time(&bad_terms, t_pt, r_pt, now).unwrap();
+    let err2 = evm_depositor_lock_asset_at_time(&adapter, &bad_bundle, now)
         .expect_err("unpinned mainnet ERC-20 must fail closed");
     assert!(err2.to_string().contains("non-canonical"), "got: {err2}");
 }
@@ -441,13 +441,13 @@ fn test_fake_and_upgradeable_proxy_escrow_bytecode_refused_fail_closed() {
     let (alice_sk, _, _, _, _, t_sk, terms) = make_btc_evm_fixture(42161, ARBITRUM_ONE_USDT, now);
     let t_pt = mul_g_ct(t_sk);
     let r_pt = mul_g_ct(Scalar::from_u64(8888));
-    let bundle = derive_btc_evm_lock_bundle(&terms, t_pt, r_pt, now).unwrap();
+    let bundle = derive_btc_evm_lock_bundle_at_time(&terms, t_pt, r_pt, now).unwrap();
     let proxy_hash = keccak256(&eip1167_proxy);
     let adapter = EvmAdapter::new(42161, format!("http://{}", evm_srv.addr), [0xEE; 20])
         .unwrap()
         .with_signer_sk(alice_sk)
         .with_expected_escrow_code_hash(proxy_hash);
-    let lock_err = evm_depositor_lock_asset(&adapter, &bundle)
+    let lock_err = evm_depositor_lock_asset_at_time(&adapter, &bundle, now)
         .expect_err("proxy escrow must be refused even when code hash matches");
     assert!(lock_err.to_string().contains("proxy"), "got: {lock_err}");
     assert_eq!(evm_state.lock().unwrap().raw_txs_sent, 0);
@@ -536,7 +536,7 @@ fn test_usdt_missing_bool_return_and_fee_on_transfer_short_deposit() {
     let (alice_sk, _, _, _, _, t_sk, terms) = make_btc_evm_fixture(1, ETHEREUM_USDT, now);
     let t_pt = mul_g_ct(t_sk);
     let r_pt = mul_g_ct(Scalar::from_u64(5555));
-    let bundle = derive_btc_evm_lock_bundle(&terms, t_pt, r_pt, now).unwrap();
+    let bundle = derive_btc_evm_lock_bundle_at_time(&terms, t_pt, r_pt, now).unwrap();
     let code_hash = keccak256(&evm_state.lock().unwrap().escrow_code);
     let adapter = EvmAdapter::new(1, format!("http://{}", evm_srv.addr), [0xEE; 20])
         .unwrap()
@@ -564,7 +564,7 @@ fn test_usdt_missing_bool_return_and_fee_on_transfer_short_deposit() {
 
     // 3. Fee-on-transfer short deposit: lock() deposits 99_000_000 instead of 100_000_000 ->
     //    exact post-transfer balanceOf delta check MUST fail closed!
-    let fot_err = evm_depositor_lock_asset(&adapter, &bundle)
+    let fot_err = evm_depositor_lock_asset_at_time(&adapter, &bundle, now)
         .expect_err("1% fee-on-transfer short deposit must fail balanceOf delta check");
     assert!(
         fot_err.to_string().contains("fee-on-transfer") || fot_err.to_string().contains("balanceOf"),
@@ -633,7 +633,7 @@ fn test_blacklisted_recipient_escrow_depositor_and_paused_token_refused() {
     let (alice_sk, _, _, _, _, t_sk, terms) = make_btc_evm_fixture(42161, ARBITRUM_ONE_USDT, now);
     let t_pt = mul_g_ct(t_sk);
     let r_pt = mul_g_ct(Scalar::from_u64(4444));
-    let bundle = derive_btc_evm_lock_bundle(&terms, t_pt, r_pt, now).unwrap();
+    let bundle = derive_btc_evm_lock_bundle_at_time(&terms, t_pt, r_pt, now).unwrap();
     let code_hash = keccak256(&evm_state.lock().unwrap().escrow_code);
     let adapter = EvmAdapter::new(42161, format!("http://{}", evm_srv.addr), [0xEE; 20])
         .unwrap()
@@ -695,7 +695,7 @@ fn test_blacklisted_recipient_escrow_depositor_and_paused_token_refused() {
         .unwrap()
         .usdc_blacklisted
         .insert(hex::encode(&[0xEE; 20]));
-    let err = evm_depositor_lock_asset(&adapter, &bundle)
+    let err = evm_depositor_lock_asset_at_time(&adapter, &bundle, now)
         .expect_err("blacklisted escrow must refuse EVM lock");
     assert!(err.to_string().contains("BLACKLISTED escrow"), "got: {err}");
     assert_eq!(evm_state.lock().unwrap().raw_txs_sent, 0);
@@ -762,7 +762,7 @@ fn test_blacklisted_recipient_escrow_depositor_and_paused_token_refused() {
 
     // 3. paused() == true -> REFUSE
     evm_state.lock().unwrap().token_paused = true;
-    let err = evm_depositor_lock_asset(&adapter, &bundle)
+    let err = evm_depositor_lock_asset_at_time(&adapter, &bundle, now)
         .expect_err("paused ERC-20 must refuse EVM lock");
     assert!(err.to_string().contains("PAUSED"), "got: {err}");
     assert_eq!(evm_state.lock().unwrap().raw_txs_sent, 0);
@@ -778,12 +778,12 @@ fn test_l2_sequencer_stall_and_timelock_asymmetry_refused() {
     let t0 = now + 2_700;
     let short_t1 = t0 + 72 * 600 + 25 * 3600; // 25h margin (< 26h required) -> REFUSE
     assert!(
-        validate_btc_evm_timelocks(TaprootNetwork::Mainnet, arb, 72, now, t0, short_t1).is_err()
+        validate_btc_evm_timelocks_at_time(TaprootNetwork::Mainnet, arb, 72, now, t0, short_t1).is_err()
     );
 
     // 2. L2 sequencer stall: finalized block timestamp lags wall-clock by 31 minutes (> 30 min max)
     let stale_ts = now - (MAX_EVM_SEQUENCER_STALL_SECS + 60);
-    assert!(ensure_evm_sequencer_fresh(stale_ts, now).is_err());
+    assert!(ensure_evm_sequencer_fresh_at_time(stale_ts, now).is_err());
 
     let evm_state = Arc::new(Mutex::new(AdversarialEvmState {
         chain_id: 42161,
@@ -800,7 +800,7 @@ fn test_l2_sequencer_stall_and_timelock_asymmetry_refused() {
     let (alice_sk, _, _, _, _, t_sk, terms) = make_btc_evm_fixture(42161, ARBITRUM_ONE_USDT, now);
     let t_pt = mul_g_ct(t_sk);
     let r_pt = mul_g_ct(Scalar::from_u64(3333));
-    let bundle = derive_btc_evm_lock_bundle(&terms, t_pt, r_pt, now).unwrap();
+    let bundle = derive_btc_evm_lock_bundle_at_time(&terms, t_pt, r_pt, now).unwrap();
     let code_hash = keccak256(&evm_state.lock().unwrap().escrow_code);
     let adapter = EvmAdapter::new(42161, format!("http://{}", evm_srv.addr), [0xEE; 20])
         .unwrap()
@@ -917,7 +917,7 @@ fn test_btc_evm_fake_injected_clocks_refuse_before_any_rpc() {
     let (alice_sk, _, _, _, _, t_sk, terms) = make_btc_evm_fixture(42161, ARBITRUM_ONE_USDT, now);
     let t_pt = mul_g_ct(t_sk);
     let r_pt = mul_g_ct(Scalar::from_u64(6666));
-    let bundle = derive_btc_evm_lock_bundle(&terms, t_pt, r_pt, now).unwrap();
+    let bundle = derive_btc_evm_lock_bundle_at_time(&terms, t_pt, r_pt, now).unwrap();
     let adapter = EvmAdapter::new(42161, "http://127.0.0.1:9".to_string(), [0xEE; 20])
         .unwrap()
         .with_signer_sk(alice_sk);
@@ -1012,7 +1012,7 @@ fn test_btc_evm_funding_refuses_fake_clock_stalled_short_window_and_future_rpc()
     let (alice_sk, _, _, _, _, t_sk, terms) = make_btc_evm_fixture(42161, ARBITRUM_ONE_USDT, now);
     let t_pt = mul_g_ct(t_sk);
     let r_pt = mul_g_ct(Scalar::from_u64(5555));
-    let bundle = derive_btc_evm_lock_bundle(&terms, t_pt, r_pt, now).unwrap();
+    let bundle = derive_btc_evm_lock_bundle_at_time(&terms, t_pt, r_pt, now).unwrap();
     let code_hash = keccak256(&evm_state.lock().unwrap().escrow_code);
     let adapter = EvmAdapter::new(42161, format!("http://{}", evm_srv.addr), [0xEE; 20])
         .unwrap()
@@ -1148,7 +1148,7 @@ fn test_btc_reorg_near_claim_window_and_cltv_csv_guards() {
         make_btc_evm_fixture(42161, ARBITRUM_ONE_USDT, now);
     let t_pt = mul_g_ct(t_sk);
     let r_pt = mul_g_ct(Scalar::from_u64(2222));
-    let bundle = derive_btc_evm_lock_bundle(&terms, t_pt, r_pt, now).unwrap();
+    let bundle = derive_btc_evm_lock_bundle_at_time(&terms, t_pt, r_pt, now).unwrap();
 
     let spk_hex = hex::encode(&bundle.taproot_descriptor.script_pubkey);
     let funding_txid = hex::encode(&sha256(b"reorg-funding-tx"));
@@ -1226,7 +1226,7 @@ fn test_btc_reorg_near_claim_window_and_cltv_csv_guards() {
     let (_, s_alice) =
         evm_depositor_partial_sign_claim(alice_btc_sk, &bundle, &leg, t_pt, alice_nonce, bob_nonce.public)
             .unwrap();
-    let (_, presig) = btc_locker_verify_and_presign_claim(
+    let (_, presig) = btc_locker_verify_and_presign_claim_at_time(
         bob_btc_sk,
         &bundle,
         &leg,
@@ -1234,6 +1234,7 @@ fn test_btc_reorg_near_claim_window_and_cltv_csv_guards() {
         bob_nonce,
         alice_pub_n,
         s_alice,
+        now,
     )
     .unwrap();
     leg.adaptor_presig = presig.clone();
@@ -1311,13 +1312,13 @@ fn test_rogue_key_and_mempool_rbf_theft_refused_plus_preflight_gate() {
     // 1. Rogue-key attempt: reuse adaptor point T as Alice's Taproot key -> REFUSED
     let mut rogue_terms = terms.clone();
     rogue_terms.btc_taker_claim_pubkey = t_pt.to_compressed_bytes();
-    assert!(derive_btc_evm_lock_bundle(&rogue_terms, t_pt, r_pt, now).is_err());
+    assert!(derive_btc_evm_lock_bundle_at_time(&rogue_terms, t_pt, r_pt, now).is_err());
 
     // 2. Mempool RBF key-path double-spend theft attempt:
     //    Suppose Bob observes `t` in the mempool and knows BOTH `bob_btc_sk` and `t_sk`,
     //    but NOT `alice_btc_sk`. Any single-party or (bob + t) signature against a conflicting
     //    RBF sighash MUST FAIL BIP-340 verification against the 2-of-2 MuSig2 Taproot output!
-    let bundle = derive_btc_evm_lock_bundle(&terms, t_pt, r_pt, now).unwrap();
+    let bundle = derive_btc_evm_lock_bundle_at_time(&terms, t_pt, r_pt, now).unwrap();
     let rbf_sighash = sha256(b"bob-conflicting-rbf-theft-tx-paying-bob");
     let (_, tweak, _) = mastercoin_swap::secp340::taproot_tweak_pubkey(
         &bundle.agg_internal_xonly,
@@ -1472,7 +1473,7 @@ fn test_btc_evm_default_entry_refuses_stalled_head_with_zero_btc_funding() {
         make_btc_evm_fixture(42161, ARBITRUM_ONE_USDT, fixture_now);
     let t_pt = mul_g_ct(t_sk);
     let r_pt = mul_g_ct(Scalar::from_u64(7777));
-    let bundle = derive_btc_evm_lock_bundle(&terms, t_pt, r_pt, fixture_now).unwrap();
+    let bundle = derive_btc_evm_lock_bundle_at_time(&terms, t_pt, r_pt, fixture_now).unwrap();
     let code_hash = keccak256(&evm_state.lock().unwrap().escrow_code);
     let adapter = EvmAdapter::new(42161, format!("http://{}", evm_srv.addr), [0xEE; 20])
         .unwrap()

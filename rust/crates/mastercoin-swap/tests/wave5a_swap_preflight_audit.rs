@@ -3,8 +3,8 @@
 
 use mastercoin_swap::adapter::evm_rpc::EvmSwapStage;
 use mastercoin_swap::btc_evm_swap::{
-    btc_locker_verify_and_presign_claim, check_btc_evm_preflight_leg_binding,
-    derive_btc_evm_lock_bundle, evm_depositor_partial_sign_claim, musig2_generate_nonce,
+    btc_locker_verify_and_presign_claim_at_time, check_btc_evm_preflight_leg_binding,
+    derive_btc_evm_lock_bundle_at_time, evm_depositor_partial_sign_claim, musig2_generate_nonce,
     musig2_key_agg, BtcEvmSwapTerms,
 };
 use mastercoin_swap::safety_receipt::{
@@ -317,7 +317,7 @@ fn swap_m3_musig2_partial_signers_reject_mismatched_adaptor_point_and_descriptor
         t1_unix: t1,
         quote_nonce: sha256(b"w5a-m3-nonce"),
     };
-    let bundle = derive_btc_evm_lock_bundle(&terms, t_pt, r_pt, now).expect("bundle");
+    let bundle = derive_btc_evm_lock_bundle_at_time(&terms, t_pt, r_pt, now).expect("bundle");
     let claim_spk = Address {
         network: WireNetwork::Mainnet,
         kind: AddressKind::P2tr(mul_g_ct(alice_sk).x_only_bytes()),
@@ -388,7 +388,7 @@ fn swap_m3_musig2_partial_signers_reject_mismatched_adaptor_point_and_descriptor
         144, // altered CSV!
     )
     .expect("wrong desc");
-    let err = btc_locker_verify_and_presign_claim(
+    let err = btc_locker_verify_and_presign_claim_at_time(
         bob_sk,
         &bundle,
         &wrong_leg,
@@ -404,6 +404,7 @@ fn swap_m3_musig2_partial_signers_reject_mismatched_adaptor_point_and_descriptor
         .unwrap()
         .public,
         Scalar::ONE,
+        now,
     )
     .expect_err("wrong leg.descriptor must fail");
     assert!(err.to_string().contains("leg.descriptor"));
@@ -505,7 +506,7 @@ fn derive_btc_evm_lock_bundle_rejects_refund_key_colliding_with_alice() {
         t1_unix: now + 2_700 + 72 * 600 + 93_600,
         quote_nonce: sha256(b"w5a-refund-nonce"),
     };
-    let err = derive_btc_evm_lock_bundle(&terms, t_pt, r_pt, now)
+    let err = derive_btc_evm_lock_bundle_at_time(&terms, t_pt, r_pt, now)
         .expect_err("refund key equal to Alice must fail before lock");
     assert!(err.to_string().contains("btc_locker_refund_xonly"), "{err}");
 }
@@ -536,7 +537,7 @@ fn mandatory_preflight_binding_rejects_mismatched_swap_id_and_leg_adaptor() {
         t1_unix: now + 2_700 + 72 * 600 + 93_600,
         quote_nonce: sha256(b"w5a-bind-nonce"),
     };
-    let bundle = derive_btc_evm_lock_bundle(&terms, t_pt, r_pt, now).expect("bundle");
+    let bundle = derive_btc_evm_lock_bundle_at_time(&terms, t_pt, r_pt, now).expect("bundle");
     let handle = mastercoin_swap::adapter::evm::EvmLockHandle {
         swap_id: [0xAB; 32],
         nonce: 1,

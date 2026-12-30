@@ -501,6 +501,15 @@ impl EvmAdapter {
         }
     }
 
+    /// Timestamp of this chain's finality-tag (`safe`/`finalized`) block
+    /// header, for the BTC-EVM funding paths' sequencer-freshness gate.
+    pub(crate) fn finalized_block_timestamp(&self) -> Result<u64, SwapError> {
+        Ok(self
+            .rpc_client()
+            .eth_get_block_by_tag(self.finality_tag())?
+            .timestamp)
+    }
+
     fn require_signer(&self) -> Result<(Scalar, [u8; 20]), SwapError> {
         let sk = self.signer_sk.ok_or_else(|| {
             SwapError::InvalidState("EvmAdapter signer_sk not configured for transaction broadcast".into())
@@ -1182,7 +1191,9 @@ impl EvmAdapter {
                 "EVM claim_commitment and refund_commitment must differ (one commitment controlling both reveals breaks atomicity)".into(),
             ));
         }
-        if p.t1 < p.t0.saturating_add(300) {
+        // Subtraction form (not `p.t1 < p.t0.saturating_add(300)`), so a
+        // zero-length window at `t0 == t1 == u64::MAX` is still refused.
+        if p.t1 < p.t0 || p.t1 - p.t0 < 300 {
             return Err(SwapError::InvalidState(
                 "EVM t1 must be >= t0 + 300 seconds".into(),
             ));
@@ -1491,6 +1502,15 @@ mod tests {
     fn finalized_freshness_rejects_stalled_and_future_rpc_timestamps() {
         let now = 1_800_000_000u64;
         assert!(ensure_finalized_timestamp_fresh(now, now).is_ok());
+        // Literal pins (not the constants under test): the stall bound is
+        // 1_800s and the ahead bound is 300s, so weakening either
+        // constant fails here.
+        assert_eq!(MAX_EVM_SEQUENCER_STALL_SECS, 1_800);
+        assert_eq!(MAX_EVM_RPC_TIMESTAMP_AHEAD_SECS, 300);
+        assert!(ensure_finalized_timestamp_fresh(now - 1_800, now).is_ok());
+        assert!(ensure_finalized_timestamp_fresh(now - 1_801, now).is_err());
+        assert!(ensure_finalized_timestamp_fresh(now + 300, now).is_ok());
+        assert!(ensure_finalized_timestamp_fresh(now + 301, now).is_err());
         assert!(ensure_finalized_timestamp_fresh(now - MAX_EVM_SEQUENCER_STALL_SECS, now).is_ok());
         let stall = ensure_finalized_timestamp_fresh(now - MAX_EVM_SEQUENCER_STALL_SECS - 1, now)
             .expect_err("stalled head must refuse")
