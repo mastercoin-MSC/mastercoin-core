@@ -376,9 +376,27 @@ fn test_canonical_usdt_usdc_pinning_and_decimals_across_arbitrum_base_ethereum()
         .unwrap()
         .with_signer_sk(alice_sk)
         .with_expected_escrow_code_hash(code_hash);
-    let err = evm_depositor_lock_asset(&adapter, &bundle)
+    // The read-only token-health probe still refuses the spoofed
+    // decimals() directly; the fund-moving lock on this mainnet
+    // fixture is refused even earlier, because new mainnet swaps are
+    // refused until external audit. Zero transactions either way.
+    let dec_err = adapter
+        .check_token_freeze_and_pause(
+            &terms.evm_asset,
+            &terms.evm_depositor,
+            &terms.evm_recipient,
+            &[0xEE; 20],
+            "latest",
+        )
         .expect_err("wrong on-chain decimals() must fail closed");
-    assert!(err.to_string().contains("decimals()"), "got: {err}");
+    assert!(dec_err.to_string().contains("decimals()"), "got: {dec_err}");
+    let err = evm_depositor_lock_asset(&adapter, &bundle)
+        .expect_err("mainnet lock must refuse before any broadcast");
+    assert!(
+        err.to_string()
+            .contains("refuse new mainnet swaps until external audit"),
+        "got: {err}"
+    );
     assert_eq!(evm_state.lock().unwrap().raw_txs_sent, 0);
 
     // Unpinned non-canonical mainnet ERC-20 must fail closed on Alice lock
@@ -446,9 +464,22 @@ fn test_fake_and_upgradeable_proxy_escrow_bytecode_refused_fail_closed() {
         .unwrap()
         .with_signer_sk(alice_sk)
         .with_expected_escrow_code_hash(proxy_hash);
-    let lock_err = evm_depositor_lock_asset(&adapter, &bundle)
+    // The read-only bytecode probe still refuses the proxy escrow
+    // directly, even though its hash matches the pin; the fund-moving
+    // lock on this mainnet fixture is refused even earlier, because
+    // new mainnet swaps are refused until external audit.
+    let code_err = adapter
+        .verify_escrow_bytecode("latest")
         .expect_err("proxy escrow must be refused even when code hash matches");
-    assert!(lock_err.to_string().contains("proxy"), "got: {lock_err}");
+    assert!(code_err.to_string().contains("proxy"), "got: {code_err}");
+    let lock_err = evm_depositor_lock_asset(&adapter, &bundle)
+        .expect_err("mainnet lock must refuse before any broadcast");
+    assert!(
+        lock_err
+            .to_string()
+            .contains("refuse new mainnet swaps until external audit"),
+        "got: {lock_err}"
+    );
     assert_eq!(evm_state.lock().unwrap().raw_txs_sent, 0);
 
     // Preflight receipt also fails closed on proxy bytecode
@@ -701,9 +732,27 @@ fn test_blacklisted_recipient_escrow_depositor_and_paused_token_refused() {
         .unwrap()
         .usdc_blacklisted
         .insert(hex::encode(&[0xEE; 20]));
-    let err = evm_depositor_lock_asset(&adapter, &bundle)
+    // The read-only token-health probe still refuses the blacklisted
+    // escrow directly; the fund-moving lock on this mainnet fixture
+    // is refused even earlier, because new mainnet swaps are refused
+    // until external audit. Zero transactions either way.
+    let bl_err = adapter
+        .check_token_freeze_and_pause(
+            &terms.evm_asset,
+            &terms.evm_depositor,
+            &terms.evm_recipient,
+            &[0xEE; 20],
+            "latest",
+        )
         .expect_err("blacklisted escrow must refuse EVM lock");
-    assert!(err.to_string().contains("BLACKLISTED escrow"), "got: {err}");
+    assert!(bl_err.to_string().contains("BLACKLISTED escrow"), "got: {bl_err}");
+    let err = evm_depositor_lock_asset(&adapter, &bundle)
+        .expect_err("mainnet lock must refuse before any broadcast");
+    assert!(
+        err.to_string()
+            .contains("refuse new mainnet swaps until external audit"),
+        "got: {err}"
+    );
     assert_eq!(evm_state.lock().unwrap().raw_txs_sent, 0);
 
     // 2b. mastercoin-preflight CLI exits with code 2 (REFUSE_TO_SIGN) against blacklisted escrow!
@@ -770,9 +819,25 @@ fn test_blacklisted_recipient_escrow_depositor_and_paused_token_refused() {
 
     // 3. paused() == true -> REFUSE
     evm_state.lock().unwrap().token_paused = true;
-    let err = evm_depositor_lock_asset(&adapter, &bundle)
+    // As above: the read-only probe refuses the paused token
+    // directly, and the mainnet lock refuses even earlier.
+    let paused_err = adapter
+        .check_token_freeze_and_pause(
+            &terms.evm_asset,
+            &terms.evm_depositor,
+            &terms.evm_recipient,
+            &[0xEE; 20],
+            "latest",
+        )
         .expect_err("paused ERC-20 must refuse EVM lock");
-    assert!(err.to_string().contains("PAUSED"), "got: {err}");
+    assert!(paused_err.to_string().contains("PAUSED"), "got: {paused_err}");
+    let err = evm_depositor_lock_asset(&adapter, &bundle)
+        .expect_err("mainnet lock must refuse before any broadcast");
+    assert!(
+        err.to_string()
+            .contains("refuse new mainnet swaps until external audit"),
+        "got: {err}"
+    );
     assert_eq!(evm_state.lock().unwrap().raw_txs_sent, 0);
 }
 
