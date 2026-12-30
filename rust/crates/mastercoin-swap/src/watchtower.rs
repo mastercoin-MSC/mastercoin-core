@@ -102,11 +102,24 @@ pub fn evaluate_record(
             }
         }
         SwapPhase::BtcClaimed => {
-            // A funded output with no confirmed spend stays guarded:
-            // past CSV maturity the maker's timeout refund runs.
-            // Recovery checks the outpoint first, so a genuinely
-            // claimed (spent) output falls through to the sweep
-            // instead of a doomed refund.
+            // A journaled claim txid is this record's evidence of a
+            // real on-chain claim: daemon settlement and crash
+            // recovery only write `btc_claim_txid` after observing
+            // the spending claim, and recovery re-verifies the
+            // confirmation floor before sweeping or scrubbing
+            // secrets, so such a swap keeps sweeping its XMR even
+            // past CSV maturity (the funding output is spent; a
+            // refund could never land). With no claim txid, no
+            // confirmed spend is recorded, so the funded output
+            // stays guarded: past CSV maturity the maker's timeout
+            // refund runs, and recovery checks the outpoint first
+            // so a claim it discovers there still falls through to
+            // the sweep instead of a doomed refund. Both outcomes
+            // are forward edges of `swap_phase_transition`
+            // (`BtcClaimed -> XmrSwept` / `BtcClaimed ->
+            // BtcRefundBroadcast`/`BtcRefunded`); the journaled
+            // spend evidence, not the phase alone, picks between
+            // them.
             let maturity_opt = rec
                 .btc_funding_height
                 .map(|h| h.saturating_add(rec.csv_refund_blocks as u64));
@@ -114,6 +127,7 @@ pub fn evaluate_record(
                 if current_btc_height >= maturity
                     && rec.role == SwapRole::Maker
                     && policy.auto_refund_on_expiry
+                    && rec.btc_claim_txid.is_none()
                 {
                     return WatchtowerDecision::TriggerTimeoutRefund {
                         current_height: current_btc_height,

@@ -1386,6 +1386,36 @@ pub fn resume_swap_from_journal(
         }
     }
 
+    // A spend discovered by the `force_refund` outpoint check above
+    // that is not our own CSV refund is the counterparty's on-chain
+    // claim. On the persisted-secret fast path below, journal its
+    // txid so the post-sweep scrub can observe its confirmation
+    // proof: without it that path sweeps the XMR and then fails
+    // for a missing claim txid, so a genuinely claimed swap past
+    // CSV maturity (watchtower `force_refund`) could never settle
+    // or scrub its secrets. A just-discovered spend may still be
+    // in the mempool, so require the sweep confirmation floor
+    // here before journaling or sweeping anything (the extraction
+    // path below enforces the same floor itself); journaling the
+    // txid alone wipes nothing.
+    if rec.btc_claim_txid.is_none() && rec.secrets.adaptor_secret_be.is_some() {
+        if let Some((spend_txid, spend_bhash)) = &prediscovered_spend {
+            let floor = effective_btc_sweep_min_confs(rec.btc_min_confs);
+            match observe_confirmed_spend(btc_rpc, spend_txid, spend_bhash.as_deref(), floor)? {
+                Some(_proof) => {
+                    rec.btc_claim_txid = Some(spend_txid.clone());
+                    journal.save(&rec)?;
+                }
+                None => {
+                    return Err(SwapError::InsufficientConfirmations {
+                        have: 0,
+                        need: floor,
+                    });
+                }
+            }
+        }
+    }
+
     // Fast path (Maker only): if the verified adaptor secret `t` was already persisted prior to
     // an XMR RPC outage or process crash, validate cross-curve parity and resume directly to the
     // XMR sweep.

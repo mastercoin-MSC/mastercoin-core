@@ -100,11 +100,13 @@ impl WatchtowerActionBackend for MockWatchtowerBackend {
             return Err(SwapError::Rpc("simulated transient RPC timeout".into()));
         }
         let mut rec = journal.load(swap_id)?;
-        rec.phase = if force_refund {
+        // Route the mock's phase change through the one central
+        // transition table, exactly as real recovery must.
+        rec.apply_transition(if force_refund {
             SwapPhase::BtcRefunded
         } else {
             SwapPhase::XmrSwept
-        };
+        })?;
         rec.secrets = SwapJournalSecrets::default();
         journal.save(&rec)?;
         Ok(rec.phase)
@@ -119,8 +121,13 @@ fn test_watchtower_decision_matrix_auto_claim_auto_refund_warning_and_fault_isol
 
     // 1. Terminal swap (must be skipped cleanly)
     let terminal = sample_record(b"swap-terminal", SwapRole::Maker, SwapPhase::XmrSwept, Some(100), 144);
-    // 2. Claimed BTC swap awaiting automatic XMR sweep
-    let claim_ready = sample_record(b"swap-claim", SwapRole::Maker, SwapPhase::BtcClaimed, Some(100), 144);
+    // 2. Claimed BTC swap awaiting automatic XMR sweep. The journaled
+    //    claim txid is the record's evidence of a real on-chain claim
+    //    (only written after the spend is observed), so this swap
+    //    keeps sweeping at height 250 even though CSV maturity (244)
+    //    has passed; the funding output is already spent.
+    let mut claim_ready = sample_record(b"swap-claim", SwapRole::Maker, SwapPhase::BtcClaimed, Some(100), 144);
+    claim_ready.btc_claim_txid = Some("22".repeat(32));
     // 3. Expired Maker lock (funding_height=100, csv=144 -> matured at height 244; current height 250)
     let expired_maker = sample_record(b"swap-expired", SwapRole::Maker, SwapPhase::BtcFunded, Some(100), 144);
     // 4. Warning-zone Maker lock (funding_height=115, csv=144 -> matures at 259; 9 blocks left <= 12)
@@ -181,6 +188,52 @@ fn test_watchtower_decision_matrix_auto_claim_auto_refund_warning_and_fault_isol
     drop(handle);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_btc_claimed_past_csv_maturity_journaled_claim_decides_sweep_vs_refund_guard() {
+    let policy = WatchtowerPolicy::default();
+    // Funding height 100 + CSV 144 matures at 244; evaluate at 250.
+
+    // No journaled claim txid: no confirmed spend is recorded, so
+    // the funded output stays guarded by the timeout refund.
+    let unspent_claimed =
+        sample_record(b"claimed-no-spend", SwapRole::Maker, SwapPhase::BtcClaimed, Some(100), 144);
+    assert_eq!(unspent_claimed.btc_claim_txid, None);
+    assert_eq!(
+        evaluate_record(&unspent_claimed, 250, &policy),
+        WatchtowerDecision::TriggerTimeoutRefund {
+            current_height: 250,
+            refund_maturity_height: 244,
+        }
+    );
+    // The same record before maturity still attempts the sweep.
+    assert_eq!(
+        evaluate_record(&unspent_claimed, 200, &policy),
+        WatchtowerDecision::AttemptClaimSweep {
+            phase: SwapPhase::BtcClaimed
+        }
+    );
+
+    // Journaled claim txid: a real on-chain claim was observed, so
+    // the swap keeps sweeping its XMR past maturity instead of
+    // attempting a refund of an already-spent output.
+    let mut real_claim =
+        sample_record(b"claimed-real-spend", SwapRole::Maker, SwapPhase::BtcClaimed, Some(100), 144);
+    real_claim.btc_claim_txid = Some("22".repeat(32));
+    assert_eq!(
+        evaluate_record(&real_claim, 250, &policy),
+        WatchtowerDecision::AttemptClaimSweep {
+            phase: SwapPhase::BtcClaimed
+        }
+    );
+
+    // Both outcomes are legal forward edges from BtcClaimed in the
+    // central transition table; the spend evidence picks between
+    // them, never a downgrade.
+    assert!(SwapPhase::BtcClaimed.can_transition_to(SwapPhase::XmrSwept));
+    assert!(SwapPhase::BtcClaimed.can_transition_to(SwapPhase::BtcRefunded));
+    assert!(!SwapPhase::BtcClaimed.can_transition_to(SwapPhase::BtcFunded));
 }
 
 #[test]
@@ -536,6 +589,228 @@ fn test_msc_high_01_maker_force_refund_falls_back_to_claim_sweep_and_msc_high_02
     let _ = btc_claim_h.join();
     let _ = xmr_h_a.join();
     let _ = std::fs::remove_dir_all(&dir_a);
+
+    // --- PART C: BtcClaimed Maker past CSV maturity, no claim txid
+    // journaled yet, but the funding output was really spent by the
+    // Taker's claim. The watchtower decision guards the output with
+    // the timeout refund; real recovery checks the outpoint first,
+    // recognizes the claim, journals its txid, and sweeps the XMR
+    // through the persisted-secret fast path instead of refunding.
+    let claim_tx_hex_c = leg.claim_with_secret(&t_be).unwrap().txid_or_hex;
+    let (btc_ep_c, btc_stop_c, btc_h_c) = spawn_mock_btc(claim_txid.clone(), claim_tx_hex_c, 260);
+    let (xmr_ep_c, xmr_reqs_c, xmr_stop_c, xmr_h_c) = spawn_mock_xmr();
+
+    let dir_c = std::env::temp_dir().join(format!("mc_wave1a_claimed_claim_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir_c);
+    let journal_c = SwapJournal::open(&dir_c).unwrap();
+    let claimed_swap_id = sha256(b"wave1a-btcclaimed-post-maturity-real-claim");
+    let claimed_rec = SwapJournalRecord {
+        version: JOURNAL_SCHEMA_VERSION,
+        role: SwapRole::Maker,
+        swap_id: claimed_swap_id,
+        phase: SwapPhase::BtcClaimed,
+        btc_network: TaprootNetwork::Signet,
+        xmr_network: MoneroNetwork::Stagenet,
+        btc_amount_sats: 100_000,
+        xmr_amount_piconero: 500_000_000_000,
+        csv_refund_blocks: 144,
+        btc_min_confs: 6,
+        xmr_min_confs: 10,
+        btc_internal_xonly: internal_xonly,
+        btc_refund_xonly: maker_refund_xonly,
+        btc_p2tr_address: desc.address.clone(),
+        btc_output_xonly: desc.output_xonly,
+        xmr_lock_spend_pk: lock_spend_pk,
+        xmr_lock_view_pk: view_pk,
+        xmr_lock_address: lock_addr.clone(),
+        t_secp,
+        t_ed,
+        claim_sighash,
+        presig: Some(leg.adaptor_presig.clone()),
+        btc_funding_txid: Some(funding_txid.clone()),
+        btc_funding_raw_hex: None,
+        btc_funding_vout: Some(0),
+        btc_funding_sats: Some(100_000),
+        btc_funding_height: Some(100), // maturity = 244, tip = 260 (post-maturity!)
+        btc_fee_sats: 500,
+        btc_claim_dest_spk: Some(claim_dest_spk.clone()),
+        btc_refund_dest_spk: Some(refund_dest_spk.clone()),
+        btc_claim_txid: None, // not journaled yet; recovery must discover it
+        btc_refund_txid: None,
+        xmr_lock_txid: Some("44".repeat(32)),
+        xmr_restore_height: Some(1000),
+        xmr_claim_dest_address: Some("5MakerClaimDestAddress".into()),
+        xmr_sweep_txid: None,
+        taker_refund_xonly: Some(taker_refund_xonly),
+        refund_presig: Some(refund_presig.clone()),
+        maker_share_secp: Some(maker_share_secp),
+        maker_xmr_spend_pk: Some(maker_share_ed),
+        agg_internal_claim: false,
+        xmr_refund_sweep_txid: None,
+        xmr_refund_dest_address: None,
+        omni_property: None,
+        shielded_swap: None,
+        secrets: SwapJournalSecrets {
+            // Extracted `t` was durably journaled with BtcClaimed
+            // before the sweep (the persisted-secret fast path).
+            adaptor_secret_be: Some(t_be),
+            xmr_spend_share_le: Some(maker_share_le),
+            xmr_view_sk_le: Some(view_sk_le),
+            btc_refund_sk_be: Some(maker_refund_sk.to_be_bytes()),
+            ..Default::default()
+        },
+    };
+    journal_c.save(&claimed_rec).unwrap();
+    assert_eq!(
+        evaluate_record(&claimed_rec, 260, &WatchtowerPolicy::default()),
+        WatchtowerDecision::TriggerTimeoutRefund {
+            current_height: 260,
+            refund_maturity_height: 244,
+        },
+        "no journaled claim txid past maturity must guard the funded output"
+    );
+
+    let tower_c = SwapWatchtower::new(
+        SwapJournal::open(&dir_c).unwrap(),
+        LiveWatchtowerBackend {
+            btc_rpc: BitcoinRpcClient::new(&btc_ep_c),
+            xmr_rpc: Some(MoneroWalletRpcClient::new(&xmr_ep_c)),
+        },
+        WatchtowerPolicy::default(),
+    );
+    let rep_c = tower_c.sweep_once().expect("btcclaimed real-claim sweep");
+    assert_eq!(rep_c.errors, 0, "events: {:?}", rep_c.events);
+    assert_eq!(rep_c.refunds_triggered, 1); // guard decision...
+    assert_eq!(
+        rep_c.events[0].resulting_phase,
+        Some(SwapPhase::XmrSwept),
+        "...but recovery recognized the on-chain claim and swept"
+    );
+    let claimed_after = journal_c.load(&claimed_swap_id).unwrap();
+    assert_eq!(claimed_after.phase, SwapPhase::XmrSwept);
+    assert_eq!(claimed_after.btc_claim_txid.as_deref(), Some(claim_txid.as_str()));
+    assert!(claimed_after.xmr_sweep_txid.is_some());
+    assert!(claimed_after.secrets.is_empty(), "secrets scrubbed only after the confirmed claim");
+    let xmr_log_c = xmr_reqs_c.lock().unwrap().join("\n");
+    assert!(xmr_log_c.contains(&hex::encode(&expected_combined_sk_le)));
+    assert!(xmr_log_c.contains("5MakerClaimDestAddress"));
+
+    btc_stop_c.store(true, Ordering::Relaxed);
+    xmr_stop_c.store(true, Ordering::Relaxed);
+    let _ = btc_h_c.join();
+    let _ = xmr_h_c.join();
+    let _ = std::fs::remove_dir_all(&dir_c);
+
+    // --- PART D: BtcClaimed Maker past CSV maturity with NO
+    // confirmed spend (funding UTXO still unspent). The watchtower
+    // guards it, real recovery broadcasts the dual-key CSV refund,
+    // and only its confirmation at the floor settles BtcRefunded
+    // and scrubs the recovery secrets.
+    let refund_broadcast_txid = "66".repeat(32);
+    let (btc_ep_d, btc_reqs_d, btc_stop_d, btc_h_d) = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let reqs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let reqs_bg = reqs.clone();
+        let spk_hex = hex::encode(&desc.script_pubkey);
+        let refund_txid_bg = refund_broadcast_txid.clone();
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 16384];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        reqs_bg.lock().unwrap().push(req.clone());
+                        let body = if req.contains(r#""getblockcount""#) {
+                            r#"{"result":260,"error":null,"id":"1"}"#.to_string()
+                        } else if req.contains(r#""gettxout""#) {
+                            // Funding UTXO still unspent, well past CSV maturity.
+                            format!(
+                                r#"{{"result":{{"confirmations":160,"value":0.00100000,"scriptPubKey":{{"hex":"{spk_hex}"}}}},"error":null,"id":"1"}}"#
+                            )
+                        } else if req.contains(r#""sendrawtransaction""#) {
+                            format!(r#"{{"result":"{refund_txid_bg}","error":null,"id":"1"}}"#)
+                        } else if req.contains(r#""getrawtransaction""#)
+                            && req.contains(&refund_txid_bg)
+                        {
+                            format!(
+                                r#"{{"result":{{"txid":"{refund_txid_bg}","hex":"00","confirmations":6}},"error":null,"id":"1"}}"#
+                            )
+                        } else {
+                            r#"{"result":null,"error":{"code":-32601,"message":"unexpected method"},"id":"1"}"#.to_string()
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (endpoint, reqs, stop, handle)
+    };
+
+    let dir_d = std::env::temp_dir().join(format!("mc_wave1a_claimed_refund_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir_d);
+    let journal_d = SwapJournal::open(&dir_d).unwrap();
+    let unspent_swap_id = sha256(b"wave1a-btcclaimed-post-maturity-no-spend");
+    let unspent_rec = SwapJournalRecord {
+        swap_id: unspent_swap_id,
+        btc_claim_txid: None,
+        xmr_claim_dest_address: None,
+        secrets: SwapJournalSecrets {
+            xmr_spend_share_le: Some(maker_share_le),
+            xmr_view_sk_le: Some(view_sk_le),
+            btc_refund_sk_be: Some(maker_refund_sk.to_be_bytes()),
+            ..Default::default()
+        },
+        ..claimed_rec.clone()
+    };
+    journal_d.save(&unspent_rec).unwrap();
+    assert_eq!(
+        evaluate_record(&unspent_rec, 260, &WatchtowerPolicy::default()),
+        WatchtowerDecision::TriggerTimeoutRefund {
+            current_height: 260,
+            refund_maturity_height: 244,
+        }
+    );
+
+    let tower_d = SwapWatchtower::new(
+        SwapJournal::open(&dir_d).unwrap(),
+        LiveWatchtowerBackend {
+            btc_rpc: BitcoinRpcClient::new(&btc_ep_d),
+            xmr_rpc: None,
+        },
+        WatchtowerPolicy::default(),
+    );
+    let rep_d = tower_d.sweep_once().expect("btcclaimed no-spend sweep");
+    assert_eq!(rep_d.errors, 0, "events: {:?}", rep_d.events);
+    assert_eq!(rep_d.refunds_triggered, 1);
+    assert_eq!(rep_d.claims_attempted, 0);
+    let unspent_after = journal_d.load(&unspent_swap_id).unwrap();
+    assert_eq!(unspent_after.phase, SwapPhase::BtcRefunded);
+    assert_eq!(
+        unspent_after.btc_refund_txid.as_deref(),
+        Some(refund_broadcast_txid.as_str())
+    );
+    assert!(unspent_after.secrets.is_empty(), "secrets scrubbed only after the confirmed refund");
+    let btc_log_d = btc_reqs_d.lock().unwrap().join("\n");
+    assert!(btc_log_d.contains("sendrawtransaction"), "real CSV refund must be broadcast");
+
+    btc_stop_d.store(true, Ordering::Relaxed);
+    let _ = btc_h_d.join();
+    let _ = std::fs::remove_dir_all(&dir_d);
 
     // --- PART B (MSC-HIGH-02): Taker recovers XMR via Watchtower after Maker's CSV refund ---
     let (btc_ref_ep, btc_ref_stop, btc_ref_h) =
