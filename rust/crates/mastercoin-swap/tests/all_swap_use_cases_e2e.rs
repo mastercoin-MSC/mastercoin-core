@@ -1197,7 +1197,11 @@ fn test_use_case_8_adversarial_qa_regressions_e2e() {
         .lock()
         .unwrap()
         .lock_adaptor_swap(
-            &ShieldedRecipient::decode_unified(&taker_addr_str).unwrap(),
+            &ShieldedRecipient::decode_unified_for_network(
+                &taker_addr_str,
+                ShieldedNetwork::Signet,
+            )
+            .unwrap(),
             BTC_ASSET_ID,
             50_000,
             &t_secp,
