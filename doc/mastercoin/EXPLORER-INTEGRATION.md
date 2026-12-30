@@ -110,7 +110,8 @@ The two RPCs explorers already know are:
 An offline decoder for the payloads is provided at
 `contrib/mastercoin/tools/decode_mastercoin_tx.py` (stdlib Python 3.9+, no
 dependencies). It decodes raw payloads, `OP_RETURN` `scriptPubKey`s, and full
-serialized transactions, and it computes the recipient reference output.
+serialized transactions, and it computes a recipient reference output using
+the simplified rule noted under "Class C recipient reference rule" below.
 
 ### Class C recipient reference rule
 
@@ -222,8 +223,12 @@ Verified in `rust/crates/mastercoin-consensus-ffi/src/lib.rs`
 
 ## 6. Public vs private
 
-Everything in the wire is **public on chain** — it sits in the witness. It is
-not encrypted.
+Almost everything in the wire is **public on chain** — it sits in the
+witness in plain form. The one exception is the memo: the wire carries
+encrypted memo bytes (`encrypted_memos`, capped at
+`MAX_ENCRYPTED_MEMO_BYTES` = 512 in
+`rust/crates/mastercoin-ledger-core/src/types.rs:66`), so the memo field is
+on chain but its contents are ciphertext, opaque to an explorer.
 
 | Public in the witness | Private (not on chain) |
 | --- | --- |
@@ -262,8 +267,15 @@ Both behaviours were also observed live against the public Signet #767 node on
 **30 Dec 2026** (this is a dated observation, not a claim about every future
 node).
 
-The only verdicts the node currently writes are log lines in `omnicore.log`,
-written from `ProcessPrivateTransfer` in `src/omnicore/privatetransfer.cpp`:
+The only verdicts an explorer can read today are the log lines in
+`omnicore.log`, written from `ProcessPrivateTransfer` in
+`src/omnicore/privatetransfer.cpp`. Internally the node also records the
+processing result for a diverted carrier in its transaction database
+(`pDbTransaction->RecordTransaction(tx, nBlock, idx, pt_ret)` in
+`src/omnicore/omnicore.cpp:1911`, stored by `COmniTransactionDB` in
+`src/omnicore/dbtransaction.cpp:110`), but no RPC surfaces that record for a
+shielded carrier, because `omni_gettransaction` fails at the parse step
+above. The log lines are:
 
 - Applied: `MCPT: applied mode <m> delta <d> property <p> in tx <txid>`
 - Refused lines (from the same file):
@@ -421,9 +433,13 @@ Saying plainly what an explorer cannot do today:
 
 - **No public RPC endpoint for shielded data.** The pool RPCs in §8 are
   node-local JSON-RPC; there is no hosted public endpoint to point a UI at.
-- **No RPC or index listing shielded transfers.** `omni_listblocktransactions`
-  covers Class C only (§7). An explorer must scan Taproot witnesses for the
-  carrier shape in §4.
+- **No RPC or index listing shielded transfers.** The
+  `omni_listblocktransactions` help says it "Lists all Omni transactions in
+  a block" (`src/omnicore/rpc.cpp:2385`), but its loop only returns txids in
+  the MPTX list (`pDbTransactionList->existsMPTX`,
+  `src/omnicore/rpc.cpp:2441`), and shielded carriers are diverted before
+  any `recordTX` into that list (§7), so they are never listed. An explorer
+  must scan Taproot witnesses for the carrier shape in §4.
 - **No decoded nullifiers/commitments in the verifier API.** The verifier's
   JSON API does not return the decoded §6 public fields (nullifiers,
   commitments, Merkle root) — an explorer must decode the wire itself (§5).
