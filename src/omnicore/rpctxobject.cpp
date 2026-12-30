@@ -18,6 +18,7 @@
 #include <omnicore/omnicore.h>
 #include <omnicore/parsing.h>
 #include <omnicore/pending.h>
+#include <omnicore/privatetransfer.h>
 #include <omnicore/script.h>
 #include <omnicore/sp.h>
 #include <omnicore/sto.h>
@@ -25,7 +26,10 @@
 #include <omnicore/utilsbitcoin.h>
 #include <omnicore/walletutils.h>
 
+#include <omnicore/validationinterface.h>
+
 #include <chainparams.h>
+#include <util/strencodings.h>
 #include <validation.h>
 #include <primitives/transaction.h>
 #include <sync.h>
@@ -78,6 +82,110 @@ int populateRPCTransactionObject(const uint256& txid, UniValue& txobj, const std
     }
 
     return populateRPCTransactionObject(*tx, {}, txobj, filterAddress, extendedDetails, extendedDetailsFilter, blockHeight, iWallet);
+}
+
+namespace {
+
+const char* ShieldedNetworkName(uint8_t network)
+{
+    switch (network) {
+        case 0: return "mainnet";
+        case 1: return "testnet";
+        case 2: return "signet";
+        case 3: return "regtest";
+    }
+    return "unknown";
+}
+
+const char* ShieldedModeName(uint8_t mode)
+{
+    switch (mode) {
+        case 0: return "transfer";
+        case 1: return "shield";
+        case 2: return "unshield";
+    }
+    return "unknown";
+}
+
+} // namespace
+
+bool populateRPCShieldedTransferObject(const CTransaction& tx, int blockHeight, int confirmations, bool valid, UniValue& txobj)
+{
+    PrivateTransferPublicInfo info;
+    if (!DecodePrivateTransferPublicInfo(tx, info)) {
+        return false;
+    }
+    txobj.pushKV("txid", tx.GetHash().GetHex());
+    txobj.pushKV("block", (int64_t)blockHeight);
+    txobj.pushKV("confirmations", (int64_t)confirmations);
+    txobj.pushKV("type", "Shielded Transfer (MCPT)");
+    txobj.pushKV("valid", valid);
+    txobj.pushKV("network", ShieldedNetworkName(info.network));
+    txobj.pushKV("network_id", (uint64_t)info.network);
+    txobj.pushKV("mode", ShieldedModeName(info.mode));
+    txobj.pushKV("mode_int", (uint64_t)info.mode);
+    txobj.pushKV("propertyid", (uint64_t)info.property_id);
+    txobj.pushKV("property", (uint64_t)info.property_id);
+    txobj.pushKV("delta", (uint64_t)info.delta);
+    txobj.pushKV("delta_amount", (uint64_t)info.delta);
+    if (info.has_bound_account) {
+        txobj.pushKV("bound_account", HexStr(info.bound_account));
+    } else {
+        txobj.pushKV("bound_account", UniValue());
+    }
+    txobj.pushKV("merkle_root", HexStr(info.merkle_root));
+    UniValue nullifiers(UniValue::VARR);
+    for (const auto& nf : info.nullifiers) nullifiers.push_back(HexStr(nf));
+    txobj.pushKV("nullifiers", nullifiers);
+    UniValue commitments(UniValue::VARR);
+    for (const auto& cm : info.new_commitments) commitments.push_back(HexStr(cm));
+    txobj.pushKV("new_commitments", commitments);
+    if (info.has_shield_auth) {
+        txobj.pushKV("shield_auth_pubkey", HexStr(info.shield_auth_pubkey));
+        txobj.pushKV("shield_authorization_pubkey", HexStr(info.shield_auth_pubkey));
+        txobj.pushKV("shield_auth_nonce", (uint64_t)info.shield_auth_nonce);
+        txobj.pushKV("shield_authorization_nonce", (uint64_t)info.shield_auth_nonce);
+    } else {
+        txobj.pushKV("shield_auth_pubkey", UniValue());
+        txobj.pushKV("shield_auth_nonce", UniValue());
+    }
+    txobj.pushKV("memo_len", (uint64_t)info.memo_len);
+    txobj.pushKV("memo_length", (uint64_t)info.memo_len);
+    txobj.pushKV("proof_len", (uint64_t)info.proof_len);
+    txobj.pushKV("proof_length", (uint64_t)info.proof_len);
+    return true;
+}
+
+int populateRPCShieldedTransferObject(const uint256& txid, UniValue& txobj)
+{
+    if (pDbTransaction == nullptr) {
+        return MP_TX_IS_NOT_OMNI_PROTOCOL;
+    }
+    CTransactionRef tx;
+    int blockHeight = 0;
+    if (!pDbTransaction->GetTransaction(txid, tx, blockHeight) || tx == nullptr) {
+        return MP_TX_IS_NOT_OMNI_PROTOCOL;
+    }
+    int recordedBlock = 0;
+    uint32_t posInBlock = 0;
+    bool valid = false;
+    if (!pDbTransaction->FetchTransactionRecord(txid, recordedBlock, posInBlock, valid)) {
+        return MP_TX_IS_NOT_OMNI_PROTOCOL;
+    }
+    blockHeight = recordedBlock;
+    int confirmations = 0;
+    if (omniValidationInterface) {
+        const bool fBlockInActiveChain = blockHeight > 0 && GetActiveChain()[blockHeight] != nullptr;
+        confirmations = GetTxConfirmations(blockHeight, GetHeight(), fBlockInActiveChain);
+    }
+    if (!populateRPCShieldedTransferObject(*tx, blockHeight, confirmations, valid, txobj)) {
+        return MP_TX_IS_NOT_OMNI_PROTOCOL;
+    }
+    txobj.pushKV("positioninblock", (uint64_t)posInBlock);
+    if (!valid) {
+        txobj.pushKV("invalidreason", pDbTransaction->FetchInvalidReason(txid));
+    }
+    return 0;
 }
 
 int populateRPCTransactionObject(const CTransaction& tx, std::vector<PrevTxsEntry> inputs, UniValue& txobj, const std::string& filterAddress, bool extendedDetails, const std::string& extendedDetailsFilter, int blockHeight, interfaces::Wallet* iWallet)

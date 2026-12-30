@@ -65,6 +65,35 @@ bool ExtractPrivateTransferWire(const std::vector<unsigned char>& leaf,
  *  with "MCPT"). Later inputs are never inspected, and a P2WSH
  *  input is never a carrier. */
 bool HasPrivateTransferCarrier(CCoinsViewCache& view, const CTransaction& tx);
+/** Public (non-proof) fields decoded from an MCPT wire, for RPC
+ *  display only. Proof and memo bytes are never retained: only
+ *  their lengths are reported. */
+struct PrivateTransferPublicInfo {
+    uint8_t network{0};
+    uint8_t mode{0};
+    uint32_t property_id{0};
+    uint64_t delta{0};
+    bool has_bound_account{false};
+    std::vector<unsigned char> bound_account; //!< 33 bytes when present
+    std::vector<unsigned char> merkle_root; //!< 32 bytes
+    std::vector<std::vector<unsigned char>> nullifiers; //!< 2 x 32 bytes
+    std::vector<std::vector<unsigned char>> new_commitments; //!< 2 x 32 bytes
+    bool has_shield_auth{false};
+    std::vector<unsigned char> shield_auth_pubkey; //!< 33 bytes when present
+    uint64_t shield_auth_nonce{0};
+    size_t memo_len{0};
+    size_t proof_len{0};
+};
+/** Witness-only classification of a stored carrier tx: true when
+ *  input 0's script-path leaf is an MCPT candidate. Unlike
+ *  HasPrivateTransferCarrier this needs no coins view, so it can
+ *  classify transactions read back from COmniTransactionDB (which
+ *  persists the witness). It performs no validation or pool work. */
+bool IsPrivateTransferCarrier(const CTransaction& tx);
+/** Decode the public fields of a carrier tx into `out`. Returns
+ *  false when the tx is not a carrier or its wire is malformed;
+ *  proof bytes are skipped, never copied into `out`. */
+bool DecodePrivateTransferPublicInfo(const CTransaction& tx, PrivateTransferPublicInfo& out);
 /** Extract, verify and apply one carrier. Returns 0 when accepted,
  *  a negative code when the carrier is present but refused (bad
  *  proof, spent nullifier, over-reserve unshield, malformed or

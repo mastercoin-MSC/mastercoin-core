@@ -337,6 +337,75 @@ bool HasPrivateTransferCarrier(CCoinsViewCache& view, const CTransaction& tx)
     return leaf != nullptr && LeafStartsWithMCPT(*leaf);
 }
 
+bool IsPrivateTransferCarrier(const CTransaction& tx)
+{
+    const std::vector<unsigned char>* leaf = CandidateLeaf(tx);
+    return leaf != nullptr && LeafStartsWithMCPT(*leaf);
+}
+
+bool DecodePrivateTransferPublicInfo(const CTransaction& tx, PrivateTransferPublicInfo& out)
+{
+    out = PrivateTransferPublicInfo{};
+    const std::vector<unsigned char>* leaf = CandidateLeaf(tx);
+    if (leaf == nullptr || !LeafStartsWithMCPT(*leaf)) return false;
+    std::vector<unsigned char> wire;
+    std::vector<unsigned char> xonly;
+    if (!ExtractPrivateTransferWire(*leaf, wire, xonly)) return false;
+    const size_t expected = ExpectedWireLen(wire);
+    if (expected == SIZE_MAX || expected == 0 || wire.size() != expected) return false;
+    if (wire.size() < 20 || wire[5] > 3 || wire[10] > MODE_UNSHIELD) return false;
+
+    size_t pos = 0;
+    auto take = [&](size_t n, std::vector<unsigned char>& dst) {
+        if (pos > wire.size() || n > wire.size() - pos) return false;
+        dst.assign(wire.begin() + pos, wire.begin() + pos + n);
+        pos += n;
+        return true;
+    };
+    std::vector<unsigned char> tmp;
+    if (!take(4, tmp) || std::memcmp(tmp.data(), "MCPT", 4) != 0) return false;
+    if (!take(1, tmp) || tmp[0] != 1) return false; // version
+    out.network = wire[5];
+    out.property_id = ReadBE32(&wire[6]);
+    out.mode = wire[10];
+    out.delta = ReadBE64(&wire[11]);
+    pos = 19;
+    if (!take(1, tmp) || tmp[0] > 1) return false;
+    out.has_bound_account = tmp[0] == 1;
+    if (out.has_bound_account && !take(33, out.bound_account)) return false;
+    if (!take(32, out.merkle_root)) return false;
+    for (int i = 0; i < 2; ++i) {
+        std::vector<unsigned char> nf;
+        if (!take(32, nf)) return false;
+        out.nullifiers.push_back(std::move(nf));
+    }
+    for (int i = 0; i < 2; ++i) {
+        std::vector<unsigned char> cm;
+        if (!take(32, cm)) return false;
+        out.new_commitments.push_back(std::move(cm));
+    }
+    if (!take(1, tmp) || tmp[0] > 1) return false;
+    out.has_shield_auth = tmp[0] == 1;
+    if (out.has_shield_auth) {
+        if (!take(33, out.shield_auth_pubkey)) return false;
+        if (pos > wire.size() || 8 > wire.size() - pos) return false;
+        out.shield_auth_nonce = ReadBE64(&wire[pos]);
+        pos += 8;
+        if (!take(64, tmp)) return false; // signature: public, but not reported
+    }
+    if (pos > wire.size() || 2 > wire.size() - pos) return false;
+    out.memo_len = ReadBE16(&wire[pos]);
+    pos += 2;
+    if (!take(out.memo_len, tmp)) return false; // memo bytes are not reported
+    if (pos > wire.size() || 4 > wire.size() - pos) return false;
+    out.proof_len = ReadBE32(&wire[pos]);
+    pos += 4;
+    // Proof bytes are deliberately not copied; only the length is public.
+    if (out.proof_len > wire.size() - pos) return false;
+    pos += out.proof_len;
+    return pos == wire.size();
+}
+
 int ProcessPrivateTransfer(CCoinsViewCache& view, const CTransaction& tx, int nBlock)
 {
     if (!IsFeatureActivated(FEATURE_PRIVATE_TRANSFER, nBlock)) return 1;

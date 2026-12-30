@@ -18,6 +18,12 @@ class PrevTxsEntry;
 int GetTxConfirmations(int blockHeight, int chainHeight, bool fBlockInActiveChain);
 
 int populateRPCTransactionObject(const uint256& txid, UniValue& txobj, const std::string& filterAddress = {}, bool extendedDetails = false, const std::string& extendedDetailsFilter = {}, interfaces::Wallet* iWallet = nullptr);
+/** Builds the RPC object for a recorded MCPT shielded carrier (issue
+ *  #751). Returns 0 on success, or MP_TX_IS_NOT_OMNI_PROTOCOL when the
+ *  txid was not recorded as a carrier, so callers keep the usual -5. */
+int populateRPCShieldedTransferObject(const uint256& txid, UniValue& txobj);
+/** Pure builder used by the recorded lookup above; false if not a carrier. */
+bool populateRPCShieldedTransferObject(const CTransaction& tx, int blockHeight, int confirmations, bool valid, UniValue& txobj);
 int populateRPCTransactionObject(const CTransaction& tx, std::vector<PrevTxsEntry> inputs, UniValue& txobj, const std::string& filterAddress = {}, bool extendedDetails = false, const std::string& extendedDetailsFilter = {}, int blockHeight = 0, interfaces::Wallet* iWallet = nullptr);
 
 void populateRPCTypeInfo(CMPTransaction& mp_obj, UniValue& txobj, uint32_t txType, bool extendedDetails, std::string extendedDetailsFilter, int confirmations, interfaces::Wallet* iWallet = nullptr);
