@@ -6,11 +6,13 @@ browser with pure-JS SHA-256 and secp256k1 ECDSA before rendering anything.
 
 It demonstrates the rogue-indexer case on purpose: `rogue-indexer-c` serves a
 bike listing with its price tampered to `1`, `stale` copies of a sold listing
-lose to the highest-revision `SoldOut` tombstone, and both are quarantined in
-the federation bar. Private `TrustedCircle` listings stay hidden until the
-demo unlock toggle is on, and no listing carries an email, phone, street
-address, or member list — only ZIP-3 / geohash, a photo hash, and a seller
-pubkey.
+lose to irrevocable seller-signed `SoldOut` tombstones, and both are quarantined
+in the federation bar. Private `TrustedCircle` listings travel as SHA-256 CTR +
+HMAC-SHA256 sealed envelopes with zero plaintext fields until decrypted with the
+matching circle key (and undecrypted entries are never counted in public status),
+Web-of-Trust scores come strictly from local buyer data, and no listing carries
+an email, phone, street address, or member list — only ZIP-3 / geohash, a photo
+hash, and a seller pubkey.
 
 ## Run it
 
