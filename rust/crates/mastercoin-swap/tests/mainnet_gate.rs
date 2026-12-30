@@ -580,12 +580,12 @@ fn mainnet_journal_record() -> SwapJournalRecord {
         )))),
         claim_sighash: [0x77; 32],
         presig: Some(Bip340AdaptorPreSig {
-        live_claim_presig_issued: false,
-        btc_claim_fee_sats: None,
             r_compressed: valid_compressed(b"mainnet-gate-presig-r"),
             s_hat: Scalar::from_be_bytes_mod_n(&sha256(b"mainnet-gate-presig-s")).to_be_bytes(),
             negated_t: false,
         }),
+        live_claim_presig_issued: false,
+        btc_claim_fee_sats: None,
         btc_funding_txid: Some("aa".repeat(32)),
         btc_funding_vout: Some(0),
         btc_funding_sats: Some(100_000),
@@ -1059,7 +1059,7 @@ fn cli_maker_serve_recovery_only_requires_a_journal_with_existing_swaps() {
     );
     assert!(!success, "recovery-only with an empty journal must fail: {text}");
     assert!(
-        text.contains("no maker swap with persisted recovery secrets"),
+        text.contains("no funded maker swap with persisted recovery secrets"),
         "output: {text}"
     );
     let _ = std::fs::remove_dir_all(&dir);
