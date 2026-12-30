@@ -1,0 +1,72 @@
+name: TRUC rescue proof
+
+on:
+  pull_request:
+    paths:
+      - contrib/mastercoin/truc-rescue-proof/**
+      - .github/workflows/truc-rescue-proof.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Download stock Bitcoin Core v32.2
+        run: |
+          curl -fsSLO https://bitcoincore.org/bin/bitcoin-core-32.2/bitcoin-32.2-x86_64-linux-gnu.tar.gz
+          echo "e0e6c28d2e692fc1ba9f8c2878bf34af58fbbef675c6b5f5eec144ff6b3a1294  bitcoin-32.2-x86_64-linux-gnu.tar.gz" | sha256sum -c -
+          tar xzf bitcoin-32.2-x86_64-linux-gnu.tar.gz
+          mv bitcoin-32.2 stock
+          stock/bin/bitcoind --version
+
+      - name: Install build deps + ccache
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake pkg-config ccache \
+            libevent-dev libboost-dev libsqlite3-dev libzmq3-dev systemtap-sdt-dev
+
+      - name: Build patched variants (3000 and 4000 vB)
+        run: |
+          git clone --depth 1 --branch v32.2 https://github.com/bitcoin/bitcoin.git src32
+          grep -n "TRUC_CHILD_MAX_VSIZE\|DEFAULT_CLUSTER_SIZE_LIMIT_KVB\|static_assert" src32/src/policy/truc_policy.h src32/src/policy/*.h | head -30
+          for LIM in 3000 4000; do
+            cp -a src32 build-$LIM
+            sed -i "s/TRUC_CHILD_MAX_VSIZE{1000}/TRUC_CHILD_MAX_VSIZE{$LIM}/" build-$LIM/src/policy/truc_policy.h
+            echo "--- diff for $LIM (must be one line) ---"
+            diff -u src32/src/policy/truc_policy.h build-$LIM/src/policy/truc_policy.h || true
+            test "$(diff src32/src/policy/truc_policy.h build-$LIM/src/policy/truc_policy.h | grep -c '^[<>]')" = "2"
+            export PATH="/usr/lib/ccache:$PATH"
+            cmake -S build-$LIM -B build-$LIM/build -DBUILD_GUI=OFF -DBUILD_TESTS=OFF \
+              -DBUILD_BENCH=OFF -DBUILD_FUZZ_BINARY=OFF -DENABLE_WALLET=ON -DWITH_SQLITE=ON
+            cmake --build build-$LIM/build -j"$(nproc)" --target bitcoind bitcoin-cli
+            mkdir -p patched$LIM/bin
+            cp "$(find build-$LIM/build -name bitcoind -type f | head -1)" \
+               "$(find build-$LIM/build -name bitcoin-cli -type f | head -1)" patched$LIM/bin/
+            patched$LIM/bin/bitcoind --version
+          done
+          ccache -s || true
+
+      - name: Run proof
+        run: |
+          python3 contrib/mastercoin/truc-rescue-proof/truc_rescue_proof.py \
+            --stock "$PWD/stock/bin/bitcoind" \
+            --patched3000 "$PWD/patched3000/bin/bitcoind" \
+            --patched4000 "$PWD/patched4000/bin/bitcoind" \
+            --workdir "$PWD/truc-proof-work" --out truc-rescue-summary.json \
+            2>&1 | tee proof.log
+
+      - name: Upload logs + JSON
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: truc-rescue-proof
+          path: |
+            truc-rescue-summary.json
+            proof.log
+            truc-proof-work/**/stdout.log

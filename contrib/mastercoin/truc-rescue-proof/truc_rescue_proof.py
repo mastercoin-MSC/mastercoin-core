@@ -1,0 +1,468 @@
+#!/usr/bin/env python3
+"""Reproducible regtest proof of the BIP-431 TRUC child-size limit.
+
+Relay-policy test only. The "post-quantum-sized" witness is a stand-in:
+a taproot script-path spend whose tapscript pushes exactly 5,777 bytes of
+data (in <=520-byte pushes inside the script) and OP_SHA256-checks each
+chunk. It is NOT a real post-quantum signature and tests no SHRINCS,
+P2MR, or consensus behaviour. See README.md.
+
+Nodes under test (all Bitcoin Core v32.2, regtest):
+  stock        TRUC_CHILD_MAX_VSIZE = 1000 vB  (4,000 WU)
+  patched3000  TRUC_CHILD_MAX_VSIZE = 3000 vB (12,000 WU)
+  patched4000  TRUC_CHILD_MAX_VSIZE = 4000 vB (16,000 WU)
+
+Python 3 standard library only. Talks JSON-RPC over HTTP to bitcoind
+processes it starts itself; no pip dependencies.
+"""
+import argparse, hashlib, json, os, struct, subprocess, sys, time
+import urllib.request, urllib.error
+
+SIG_BYTES = 5777                      # stateless SHRINCS sig size in the post
+P2A_SCRIPT = bytes.fromhex("51024e73")  # OP_1 <0x4e73> (BIP-433 anchor)
+DUST = 546
+STANDARD_TX_MAX_WEIGHT = 400_000
+
+# ---------------------------------------------------------------- secp256k1
+P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
+N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+G = (0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798,
+     0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8)
+
+def _add(a, b):
+    if a is None: return b
+    if b is None: return a
+    if a[0] == b[0] and a[1] != b[1]: return None
+    m = ((3 * a[0] * a[0]) * pow(2 * a[1], P - 2, P) if a == b
+         else (b[1] - a[1]) * pow(b[0] - a[0], P - 2, P)) % P
+    x = (m * m - a[0] - b[0]) % P
+    return (x, (m * (a[0] - x) - a[1]) % P)
+
+def _mul(k, pt=G):
+    r, add = None, pt
+    while k:
+        if k & 1: r = _add(r, add)
+        add = _add(add, add); k >>= 1
+    return r
+
+def tagged_hash(tag, msg):
+    t = hashlib.sha256(tag.encode()).digest()
+    return hashlib.sha256(t + t + msg).digest()
+
+def xonly_pub(priv):
+    return _mul(priv)[0].to_bytes(32, "big")
+
+# ---------------------------------------------------------------- bech32m
+_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+def _polymod(vals):
+    chk, gen = 1, [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3]
+    for v in vals:
+        top = chk >> 25; chk = ((chk & 0x1ffffff) << 5) ^ v
+        for i in range(5):
+            if (top >> i) & 1: chk ^= gen[i]
+    return chk
+def _convertbits(data, frm, to, pad=True):
+    acc = bits = 0; ret = []; maxv = (1 << to) - 1
+    for v in data:
+        acc = (acc << frm) | v; bits += frm
+        while bits >= to:
+            bits -= to; ret.append((acc >> bits) & maxv)
+    if pad and bits: ret.append((acc << (to - bits)) & maxv)
+    return ret
+def bech32m_encode(hrp, witver, witprog):
+    data = [witver] + _convertbits(witprog, 8, 5)
+    vals = [ord(x) >> 5 for x in hrp] + [0] + [ord(x) & 31 for x in hrp] + data
+    pm = _polymod(vals + [0] * 6) ^ 0x2bc830a3
+    cs = [(pm >> 5 * (5 - i)) & 31 for i in range(6)]
+    return hrp + "1" + "".join(_CHARSET[d] for d in data + cs)
+
+# ---------------------------------------------------------------- taproot stand-in
+def push_data(data):
+    n = len(data)
+    if n < 76: return bytes([n]) + data
+    if n <= 0xff: return b"\x4c" + bytes([n]) + data
+    return b"\x4d" + struct.pack("<H", n) + data
+
+def build_tapscript(total_sig_bytes):
+    """Tapscript that hash-checks `total_sig_bytes` of pushed data."""
+    chunks, left = [], total_sig_bytes
+    while left > 0:
+        n = min(520, left); chunks.append(bytes([len(chunks) % 251]) * n); left -= n
+    script = b""
+    for c in chunks:
+        script += push_data(c) + b"\xa8" + push_data(hashlib.sha256(c).digest()) + b"\x88"
+    return script + b"\x51", chunks  # ... OP_EQUALVERIFY, OP_1
+
+def taproot_output(script):
+    """Return (scriptPubKey, control_block, tapscript) for a 1-leaf tree."""
+    leaf = b"\xc0" + varint(len(script)) + script
+    leaf_hash = tagged_hash("TapLeaf", leaf)
+    internal = xonly_pub(2)  # fixed test key (bytes); key path never used
+    tweak = tagged_hash("TapTweak", internal + leaf_hash)
+    base = _lift_x(internal)
+    out_pt = _add(base, _mul(int.from_bytes(tweak, "big")))
+    out_x = out_pt[0].to_bytes(32, "big")
+    control = bytes([0xc0 | (out_pt[1] & 1)]) + internal
+    return b"\x51\x20" + out_x, control
+
+def _lift_x(x_bytes):
+    x = int.from_bytes(x_bytes, "big")
+    y_sq = (pow(x, 3, P) + 7) % P
+    y = pow(y_sq, (P + 1) // 4, P)
+    return (x, y if y % 2 == 0 else P - y)
+
+def varint(n):
+    if n < 0xfd: return bytes([n])
+    if n <= 0xffff: return b"\xfd" + struct.pack("<H", n)
+    if n <= 0xffffffff: return b"\xfe" + struct.pack("<I", n)
+    return b"\xff" + struct.pack("<Q", n)
+
+# ---------------------------------------------------------------- transactions
+def ser_tx(version, inputs, outputs, witnesses=None):
+    """inputs:[(txid_hex,vout)] outputs:[(value,script_bytes)] -> (hex,weight,vsize)"""
+    raw = struct.pack("<i", version)
+    segwit = witnesses is not None
+    if segwit: raw += b"\x00\x01"
+    raw += varint(len(inputs))
+    for txid, vout in inputs:
+        raw += bytes.fromhex(txid)[::-1] + struct.pack("<I", vout) + b"\x00" + struct.pack("<I", 0xffffffff)
+    raw += varint(len(outputs))
+    for val, spk in outputs:
+        raw += struct.pack("<q", val) + varint(len(spk)) + spk
+    if segwit:
+        for w in witnesses:
+            raw += varint(len(w))
+            for item in w: raw += varint(len(item)) + item
+    raw += struct.pack("<I", 0)
+    stripped = struct.pack("<i", version) + varint(len(inputs))
+    for txid, vout in inputs:
+        stripped += bytes.fromhex(txid)[::-1] + struct.pack("<I", vout) + b"\x00" + struct.pack("<I", 0xffffffff)
+    stripped += varint(len(outputs))
+    for val, spk in outputs:
+        stripped += struct.pack("<q", val) + varint(len(spk)) + spk
+    stripped += struct.pack("<I", 0)
+    weight = 4 * len(stripped) + (len(raw) - len(stripped))
+    return raw.hex(), weight, (weight + 3) // 4
+
+def txid_of(hex_tx):
+    raw = bytes.fromhex(hex_tx)
+    # strip witness if present for txid
+    return hashlib.sha256(hashlib.sha256(_stripped(raw)).digest()).digest()[::-1].hex()
+
+def _stripped(raw):
+    ver, off = raw[:4], 4
+    if raw[4:6] == b"\x00\x01": seg, off = True, 6
+    else: seg = False
+    def vi(b, o):
+        f = b[o]
+        if f < 0xfd: return f, o + 1
+        if f == 0xfd: return struct.unpack("<H", b[o+1:o+3])[0], o + 3
+        if f == 0xfe: return struct.unpack("<I", b[o+1:o+5])[0], o + 5
+        return struct.unpack("<Q", b[o+1:o+9])[0], o + 9
+    nin, off = vi(raw, off); ins = b""
+    for _ in range(nin):
+        segm = raw[off:off+36]; off += 36
+        sl, off = vi(raw, off); segm += varint(sl) + raw[off:off+sl]; off += sl
+        segm += raw[off:off+4]; off += 4; ins += segm
+    nout, off = vi(raw, off); outs = b""
+    for _ in range(nout):
+        segm = raw[off:off+8]; off += 8
+        sl, off = vi(raw, off); segm += varint(sl) + raw[off:off+sl]; off += sl; outs += segm
+    return ver + varint(nin) + ins + varint(nout) + outs + raw[-4:]
+
+def make_child(parent_txid, fee_utxos, dest_spk, fee_sats):
+    """fee_utxos:[(txid,vout,value,script,control)] version-3 child."""
+    inputs = [(parent_txid, 1)] + [(t, v) for t, v, _, _, _ in fee_utxos]
+    total = sum(v for _, _, v, _, _ in fee_utxos)
+    witnesses = [[]] + [[s, c] for _, _, _, s, c in fee_utxos]
+    return ser_tx(3, inputs, [(total - fee_sats, dest_spk)], witnesses)
+
+def sized_standin(target_vsize, dest_spk, n_fee=1):
+    """Find per-input sig-byte total whose child vsize lands near target."""
+    total = 4000
+    for _ in range(60):
+        script, _ = build_tapscript(total)
+        spk, ctrl = taproot_output(script)
+        fake = [("00" * 32, 0, 200000, script, ctrl)] * n_fee
+        _, w, vs = make_child("11" * 32, fake, dest_spk, 10000)
+        if abs(vs - target_vsize) <= 2: return total, script, spk, ctrl, vs, w
+        total += (target_vsize - vs) * 4 // max(n_fee, 1)
+        if total < 100: total = 100
+    raise RuntimeError(f"cannot size stand-in to {target_vsize} vB (got {vs})")
+
+# ---------------------------------------------------------------- JSON-RPC
+class RPC:
+    def __init__(self, port):
+        self.url = f"http://127.0.0.1:{port}/"
+        self.auth = ("proof", "proof")
+        self._id = 0
+    def call(self, method, *params, wallet=None):
+        self._id += 1
+        url = self.url + (f"wallet/{wallet}" if wallet else "")
+        body = json.dumps({"jsonrpc": "1.0", "id": self._id, "method": method,
+                           "params": list(params)}).encode()
+        req = urllib.request.Request(url, body, {"Content-Type": "application/json"})
+        import base64
+        req.add_header("Authorization", "Basic " + base64.b64encode(b"proof:proof").decode())
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return json.loads(r.read())["result"]
+        except urllib.error.HTTPError as e:
+            data = json.loads(e.read() or b"{}")
+            err = (data.get("error") or {}).get("message", str(e))
+            raise RuntimeError(f"{method}: {err}") from None
+
+def rpc_try(rpc, method, *params, wallet=None):
+    try: return True, rpc.call(method, *params, wallet=wallet)
+    except Exception as e: return False, str(e)
+
+def submit_package(rpc, hexes):
+    """submitpackage reports some failures in-band, not as RPC errors."""
+    try:
+        res = rpc.call("submitpackage", hexes)
+    except Exception as e:
+        return False, str(e)
+    if isinstance(res, dict):
+        msg = str(res.get("package_msg", ""))
+        txr = res.get("tx-results", {}) or {}
+        errs = [str(v.get("error", "")) for v in txr.values() if isinstance(v, dict)]
+        accepted = msg == "success" and not any(errs)
+        return accepted, json.dumps(res)[:1200]
+    return bool(res), str(res)
+
+# ---------------------------------------------------------------- node driver
+class Node:
+    def __init__(self, label, bitcoind, workdir, port, limit_vb):
+        self.label, self.bitcoind, self.port, self.limit_vb = label, bitcoind, port, limit_vb
+        self.dir = os.path.join(workdir, label)
+        os.makedirs(self.dir, exist_ok=True)
+        self.rpc = RPC(port)
+        self.proc = None
+    def start(self):
+        self.proc = subprocess.Popen(
+            [self.bitcoind, "-regtest", f"-datadir={self.dir}", "-server",
+             "-rpcuser=proof", "-rpcpassword=proof", f"-rpcport={self.port}",
+             "-fallbackfee=0.0002", "-txindex=0", "-listen=0"],
+            stdout=open(os.path.join(self.dir, "stdout.log"), "w"),
+            stderr=subprocess.STDOUT)
+        for _ in range(120):
+            try:
+                self.rpc.call("getblockchaininfo"); return
+            except Exception: time.sleep(0.5)
+        raise RuntimeError(f"{self.label}: bitcoind did not start")
+    def stop(self):
+        try: self.rpc.call("stop")
+        except Exception: pass
+        if self.proc:
+            try: self.proc.wait(timeout=30)
+            except Exception: self.proc.kill()
+    def mine(self, addr, n=1):
+        self.rpc.call("generatetoaddress", n, addr)
+        try: self.rpc.call("syncwithvalidationinterfacequeue")
+        except Exception: pass
+
+def fund_standin(node, script, amount=200_000):
+    """Mine a confirmed UTXO paying `amount` to the stand-in P2TR output."""
+    spk, ctrl = taproot_output(script)
+    addr = bech32m_encode("bcrt", 1, spk[2:])
+    txid = node.rpc.call("sendtoaddress", addr, amount / 1e8, "", "", False, None, None, "unset", wallet="proof")
+    dec = node.rpc.call("decoderawtransaction", node.rpc.call("getrawtransaction", txid))
+    vout = next(o["n"] for o in dec["vout"] if o["scriptPubKey"]["hex"] == spk.hex())
+    node.mine(node.addr)
+    return (txid, vout, amount, script, ctrl)
+
+def build_parent(node):
+    """Version-3, 0-fee parent: wallet input -> [normal, 0-sat P2A]."""
+    utxos = node.rpc.call("listunspent", 1, 9999999, [], False, {}, wallet="proof")
+    utxos = [u for u in utxos if u["amount"] > 0.01]
+    if not utxos: raise RuntimeError("no wallet UTXO for parent")
+    u = utxos[0]
+    dest = node.rpc.call("getaddressinfo", node.rpc.call("getnewaddress", "", wallet="proof"), wallet="proof")
+    dest_spk = bytes.fromhex(dest["scriptPubKey"])
+    value = round(u["amount"] * 1e8)
+    unsigned, w, vs = ser_tx(3, [(u["txid"], u["vout"])],
+                             [(value, dest_spk), (0, P2A_SCRIPT)])
+    signed = node.rpc.call("signrawtransactionwithwallet", unsigned, None, wallet="proof")
+    if not signed.get("complete"): raise RuntimeError(f"parent signing failed: {signed}")
+    dec = node.rpc.call("decoderawtransaction", signed["hex"])
+    return signed["hex"], dec, dest_spk
+
+def run_node(label, bitcoind, workdir, port, limit_vb):
+    node = Node(label, bitcoind, workdir, port, limit_vb)
+    out = {"node": label, "limit_vbytes": limit_vb, "limit_wu": limit_vb * 4,
+           "checks": [], "scenarios": {}}
+    def check(name, ok, detail=""):
+        out["checks"].append({"name": name, "ok": bool(ok), "detail": str(detail)})
+        print(f"[{label}] {'PASS' if ok else 'FAIL'} {name}: {detail}", flush=True)
+    try:
+        node.start()
+        out["version"] = node.rpc.call("getnetworkinfo")["subversion"]
+        node.rpc.call("createwallet", "proof")
+        node.addr = node.rpc.call("getnewaddress", "", wallet="proof")
+        node.mine(node.addr, 101)
+        dest_info = node.rpc.call("getaddressinfo",
+                                  node.rpc.call("getnewaddress", "", wallet="proof"), wallet="proof")
+        dest_spk = bytes.fromhex(dest_info["scriptPubKey"])
+
+        # main stand-in: exactly 5,777 B of hash-checked data
+        script, chunks = build_tapscript(SIG_BYTES)
+        out["tapscript_size"] = len(script)
+        out["chunks"] = [len(c) for c in chunks]
+        fee1 = fund_standin(node, script)
+        fee2 = fund_standin(node, script)
+
+        parent_hex, parent_dec, _ = build_parent(node)
+        out["parent"] = {"weight": parent_dec["weight"], "vsize": parent_dec["vsize"],
+                         "post_weight_wu": 501}
+        ok, res = rpc_try(node.rpc, "sendrawtransaction", parent_hex)
+        out["parent_alone"] = {"accepted": ok, "result": str(res)}
+        check("parent alone rejected (0-fee)", not ok, res)
+
+        for name, fees in (("child_1fee", [fee1]), ("child_2fee", [fee1, fee2])):
+            child_hex, w, vs = make_child(parent_dec["txid"], fees, dest_spk, 20_000)
+            dec = node.rpc.call("decoderawtransaction", child_hex)
+            entry_vsize = dec["vsize"]
+            expect_ok = entry_vsize <= limit_vb
+            ok, res = submit_package(node.rpc, [parent_hex, child_hex])
+            sc = {"weight": dec["weight"], "vsize": dec["vsize"], "fee_sats": 20_000,
+                  "witness_bytes_fee_input": len(script) + len(fees[0][4]) + 4,
+                  "expected_accept": expect_ok, "accepted": ok, "result": str(res)[:800]}
+            if ok:
+                mem = node.rpc.call("getrawmempool")
+                sc["in_mempool"] = parent_dec["txid"] in mem and dec["txid"] in mem
+                try:
+                    e = node.rpc.call("getmempoolentry", dec["txid"])
+                    sc["mempool_vsize"] = e["vsize"]; sc["mempool_weight"] = e.get("weight")
+                except Exception as ex: sc["mempool_entry_error"] = str(ex)
+                if name == "child_1fee" and expect_ok:
+                    node.mine(node.addr); sc["mined"] = True
+                else:
+                    # clear mempool for the next scenario by mining
+                    node.mine(node.addr); sc["mined"] = True
+            out["scenarios"][name] = sc
+            check(f"{name} package {'accepted' if expect_ok else 'rejected'} "
+                  f"(vsize {entry_vsize} vs limit {limit_vb})", ok == expect_ok, str(res)[:300])
+            # fresh parent for the next scenario (previous one is mined/spent)
+            if name == "child_1fee":
+                parent_hex, parent_dec, _ = build_parent(node)
+                fee1 = fund_standin(node, script); fee2 = fund_standin(node, script)
+
+        # boundary controls: just under / just over this node's limit
+        for tag, target in (("just_under", limit_vb - 10), ("just_over", limit_vb + 10)):
+            p_hex, p_dec, _ = build_parent(node)
+            tot, bscript, _, bctrl, bvs, _ = sized_standin(target, dest_spk)
+            bfee = fund_standin(node, bscript)
+            child_hex, w, vs = make_child(p_dec["txid"], [bfee], dest_spk, 20_000)
+            ok, res = submit_package(node.rpc, [p_hex, child_hex])
+            want = tag == "just_under"
+            out["scenarios"][tag] = {"target_vsize": target, "actual_vsize": vs,
+                                     "sig_bytes": tot, "accepted": ok, "result": str(res)[:500]}
+            is_truc = ("truc" in str(res).lower() or "child" in str(res).lower()
+                       or ok == want)
+            check(f"{tag} ({vs} vB)", ok == want and (want or is_truc), str(res)[:300])
+            if ok: node.mine(node.addr)
+
+        out.update(measure_cost(node, dest_spk, build_parent, fund_standin,
+                                parent_dec, out))
+    finally:
+        node.stop()
+    out["ok"] = all(c["ok"] for c in out["checks"])
+    return out
+
+def measure_cost(node, dest_spk, build_parent_fn, fund_fn, _pdec, out):
+    """Largest accepted child + a pinning/replacement attempt (measured, not asserted)."""
+    limit = node.limit_vb
+    tot, script, _, ctrl, vs, w = sized_standin(limit - 5, dest_spk)
+    fee = fund_fn(node, script)
+    p_hex, p_dec, _ = build_parent_fn(node)
+    low_fee = max(vs, 1000)  # ~1 sat/vB: cheapest max-size child
+    big_hex, bw, bvs = make_child(p_dec["txid"], [fee], dest_spk, low_fee)
+    ok, res = submit_package(node.rpc, [p_hex, big_hex])
+    m = {"largest_child_target_vsize": limit - 5, "largest_child_vsize": bvs,
+         "largest_child_weight": bw, "largest_accepted": ok,
+         "largest_result": str(res)[:400], "big_child_fee_sats": low_fee,
+         "worst_case_share_of_400k_wu_pct": round(100.0 * bw / STANDARD_TX_MAX_WEIGHT, 2),
+         "ratio_vs_stock_4000wu": round(bw / 4000.0, 2)}
+    if ok:
+        node.rpc.call("getrawmempool")  # keep big child in mempool for the attempt
+        fee2 = fund_fn(node, build_tapscript(600)[0])
+        small_hex, sw, svs = make_child(p_dec["txid"], [fee2], dest_spk, 2000)
+        ok2, res2 = rpc_try(node.rpc, "sendrawtransaction", small_hex)
+        # BIP-125: replacement must beat replaced fees + 1 sat/vB of its own size
+        required = low_fee + svs
+        m.update({"small_replacement_fee_sats": 2000, "small_replacement_accepted": ok2,
+                  "small_replacement_result": str(res2)[:400],
+                  "bip125_min_replacement_fee_sats": required})
+        fee3 = fund_fn(node, build_tapscript(600)[0])
+        big_pay_hex, _, _ = make_child(p_dec["txid"], [fee3], dest_spk, required + 1000)
+        ok3, res3 = rpc_try(node.rpc, "sendrawtransaction", big_pay_hex)
+        m.update({"adequate_replacement_fee_sats": required + 1000,
+                  "adequate_replacement_accepted": ok3,
+                  "adequate_replacement_result": str(res3)[:400]})
+        node.mine(node.addr)
+    print(f"[{node.label}] cost: {json.dumps(m)}", flush=True)
+    return {"cost": m}
+
+POST = {"parent_weight_wu": 501, "child_1fee_weight_wu": 6378,
+        "child_2fee_weight_wu": 12377, "sig_bytes": SIG_BYTES}
+
+def selftest():
+    """Offline size arithmetic only; no node. Exits 0 if builder is sane."""
+    script, chunks = build_tapscript(SIG_BYTES)
+    assert sum(len(c) for c in chunks) == SIG_BYTES, chunks
+    assert all(len(c) <= 520 for c in chunks)
+    spk, ctrl = taproot_output(script)
+    dest = bytes.fromhex("0014" + "00" * 20)
+    fee = [("00" * 32, 0, 200000, script, ctrl)]
+    _, w1, v1 = make_child("11" * 32, fee, dest, 20000)
+    _, w2, v2 = make_child("11" * 32, fee * 2, dest, 20000)
+    print(json.dumps({"tapscript_size": len(script), "chunks": [len(c) for c in chunks],
+                      "child_1fee_weight": w1, "child_1fee_vsize": v1,
+                      "child_2fee_weight": w2, "child_2fee_vsize": v2,
+                      "post": POST}, indent=2))
+    assert v1 > 1000 and v1 <= 3000, v1
+    return 0
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--stock"); ap.add_argument("--patched3000"); ap.add_argument("--patched4000")
+    ap.add_argument("--workdir", default="truc-proof-work")
+    ap.add_argument("--out", default="truc-rescue-summary.json")
+    ap.add_argument("--selftest", action="store_true")
+    a = ap.parse_args()
+    if a.selftest: return selftest()
+    if not (a.stock and a.patched3000 and a.patched4000):
+        ap.error("--stock, --patched3000 and --patched4000 are required")
+    specs = [("stock", a.stock, 1000), ("patched3000", a.patched3000, 3000),
+             ("patched4000", a.patched4000, 4000)]
+    results, port = [], 28741
+    for label, binary, limit in specs:
+        results.append(run_node(label, os.path.abspath(binary), a.workdir, port, limit))
+        port += 1
+    summary = {"post_claims": POST,
+               "post_comparison": {
+                   "child_1fee_measured_wu_stock_run": results[0]["scenarios"]["child_1fee"]["weight"],
+                   "child_2fee_measured_wu_stock_run": results[0]["scenarios"]["child_2fee"]["weight"],
+                   "parent_measured_wu_stock_run": results[0]["parent"]["weight"]},
+               "nodes": results,
+               "framing_note": ("Raising the child cap raises worst-case pinned-child "
+                                "weight linearly; share of the 400,000 WU standardness "
+                                "cap is in each node's cost block. See README.")}
+    with open(a.out, "w") as f: json.dump(summary, f, indent=2)
+    print("\n| node | limit (vB) | 1-fee child | 2-fee child | just under | just over | worst pinned (WU) | % of 400k WU |")
+    print("|---|---|---|---|---|---|---|---|")
+    for r in results:
+        s = r["scenarios"]
+        print(f"| {r['node']} | {r['limit_vbytes']} | "
+              f"{s['child_1fee']['weight']} WU {'OK' if s['child_1fee']['accepted'] else 'REJ'} | "
+              f"{s['child_2fee']['weight']} WU {'OK' if s['child_2fee']['accepted'] else 'REJ'} | "
+              f"{'OK' if s['just_under']['accepted'] else 'REJ'} | "
+              f"{'OK' if s['just_over']['accepted'] else 'REJ'} | "
+              f"{r['cost']['largest_child_weight']} | {r['cost']['worst_case_share_of_400k_wu_pct']} |")
+    print(f"\nJSON summary written to {a.out}")
+    return 0 if all(r["ok"] for r in results) else 1
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+
