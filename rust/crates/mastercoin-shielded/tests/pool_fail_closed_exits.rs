@@ -108,9 +108,22 @@ fn add_vault_note(pool: &mut ShieldedPoolState, note: &TestNote, tag: u8) -> Out
         secret_bytes(tag.wrapping_add(2)),
     )
     .unwrap();
-    pool.peg_in_vault_backed(note.commitment, note.note_pk, vec![0xAB; 16], op, vault, 2)
+    let (pin_j, pin_proof, vproof) = vault_pin(&pool.pool_id, &op, note);
+    pool.peg_in_vault_backed(note.commitment, note.note_pk, vec![0xAB; 16], op, vault, 2, pin_j, &pin_proof, &vproof)
         .unwrap();
     op
+}
+
+
+use mastercoin_shielded::spent_registry::{prove_canonical_nullifier, prove_vault_value_opening, vault_value_proof_context, CanonicalNullifierProof};
+fn vault_pin(
+    pool_id: &[u8; 32],
+    op: &Outpoint,
+    note: &TestNote,
+) -> ([u8; 33], CanonicalNullifierProof, mastercoin_shielded::shielded::SchnorrProof) {
+    let (j, proof) = prove_canonical_nullifier(note.note_sk, &note.commitment);
+    let ctx = vault_value_proof_context(pool_id, 2, &op.tx_hash, op.vout, 10_000, &note.commitment, &note.note_pk, &j);
+    (j, proof, prove_vault_value_opening(note.blinding, &ctx))
 }
 
 fn exit_evidence(note: &TestNote, op: &Outpoint) -> ConfirmedExitEvidence {
@@ -169,7 +182,8 @@ fn vault_bound_inpool_spend_refused_and_normal_l1_exit_still_works() {
             secret_bytes(190 + i),
         )
         .unwrap();
-        pool.peg_in_vault_backed(note.commitment, note.note_pk, vec![0xAB; 32], op, vault, 2)
+        let (pin_j, pin_proof, vproof) = vault_pin(&pool.pool_id, &op, &note);
+        pool.peg_in_vault_backed(note.commitment, note.note_pk, vec![0xAB; 32], op, vault, 2, pin_j, &pin_proof, &vproof)
             .unwrap();
         notes.push(note);
         outpoints.push(op);
@@ -354,8 +368,9 @@ fn http_transfer_and_epoch_submit_refuse_public_exit_and_vault_bound_ring() {
             secret_bytes(210 + i),
         )
         .unwrap();
+        let (pin_j, pin_proof, vproof) = vault_pin(&pool2.pool_id, &op, &note);
         pool2
-            .peg_in_vault_backed(note.commitment, note.note_pk, vec![0xAB; 16], op, vault, 2)
+            .peg_in_vault_backed(note.commitment, note.note_pk, vec![0xAB; 16], op, vault, 2, pin_j, &pin_proof, &vproof)
             .unwrap();
         vnotes.push(note);
     }
@@ -613,6 +628,7 @@ fn duplicate_commitment_cannot_retroactively_freeze_plain_note_or_wedge_flush() 
         secret_bytes(190),
     )
     .unwrap();
+    let (pin_j, pin_proof, vproof) = vault_pin(&pool_id, &Outpoint { tx_hash: secret_bytes(191), vout: 0 }, &notes[0]);
     let err = pool
         .peg_in_vault_backed(
             notes[1].commitment,
@@ -624,6 +640,9 @@ fn duplicate_commitment_cannot_retroactively_freeze_plain_note_or_wedge_flush() 
             },
             vault,
             2,
+            pin_j,
+            &pin_proof,
+            &vproof,
         )
         .expect_err("colliding vault peg-in must be refused");
     assert!(err.contains("duplicate note commitment"), "got: {err}");
@@ -1012,6 +1031,7 @@ fn pending_epoch_output_cannot_be_poisoned_by_immediate_queued_or_pegin_mints() 
         secret_bytes(161),
     )
     .unwrap();
+    let (pin_j, pin_proof, vproof) = vault_pin(&pool_id, &Outpoint { tx_hash: secret_bytes(162), vout: 0 }, &notes[0]);
     let err = pool
         .peg_in_vault_backed(
             c_poison,
@@ -1020,6 +1040,9 @@ fn pending_epoch_output_cannot_be_poisoned_by_immediate_queued_or_pegin_mints() 
             Outpoint { tx_hash: secret_bytes(162), vout: 0 },
             vault,
             2,
+            pin_j,
+            &pin_proof,
+            &vproof,
         )
         .expect_err("vault peg-in of a pending commitment must be refused");
     assert!(err.contains("duplicate note commitment"), "got: {err}");
@@ -1115,10 +1138,11 @@ fn locked_swap_outputs_are_reserved_against_maker_poisoning_and_cross_swap_colli
         secret_bytes(183),
     )
     .unwrap();
+    let (pin_j, pin_proof, vproof) = vault_pin(&pool_id, &Outpoint { tx_hash: secret_bytes(184), vout: 0 }, &notes[0]);
     let err = pool
         .peg_in_vault_backed(
             c_refund, pubkey_for(176), vec![0xAB; 16],
-            Outpoint { tx_hash: secret_bytes(184), vout: 0 }, vault, 2,
+            Outpoint { tx_hash: secret_bytes(184), vout: 0 }, vault, 2, pin_j, &pin_proof, &vproof,
         )
         .expect_err("vault peg-in of a locked swap refund commitment must be refused");
     assert!(err.contains("duplicate note commitment"), "got: {err}");

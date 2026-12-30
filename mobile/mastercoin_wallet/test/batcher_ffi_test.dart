@@ -47,6 +47,7 @@ void main() {
     final bobScan = ffi.mcpm2Scan(
       viewSkHex: bobVsk,
       recipientVpkHex: bobVpk,
+      recipientPkHashHex: bobPkHashHex,
       commitmentHex: cmHex,
       envelopeHex: envHex,
     );
@@ -57,6 +58,7 @@ void main() {
     final carolScan = ffi.mcpm2Scan(
       viewSkHex: carolVsk,
       recipientVpkHex: carolVpk,
+      recipientPkHashHex: bobPkHashHex,
       commitmentHex: cmHex,
       envelopeHex: envHex,
     );
@@ -66,10 +68,22 @@ void main() {
     final janusScan = ffi.mcpm2Scan(
       viewSkHex: bobVsk,
       recipientVpkHex: carolVpk,
+      recipientPkHashHex: bobPkHashHex,
       commitmentHex: cmHex,
       envelopeHex: envHex,
     );
     expect(janusScan['matched'], isFalse);
+
+    // Wrong recipient pk_hash must not credit the envelope: the plaintext
+    // does not open the commitment under a different pk_hash.
+    final wrongPkHashScan = ffi.mcpm2Scan(
+      viewSkHex: bobVsk,
+      recipientVpkHex: bobVpk,
+      recipientPkHashHex: wrongPkHashHex,
+      commitmentHex: cmHex,
+      envelopeHex: envHex,
+    );
+    expect(wrongPkHashScan['matched'], isFalse);
 
     // Auditor verifies per-tx TxViewKey without Bob's account view key
     final verified = ffi.mcpm2VerifyTvk(

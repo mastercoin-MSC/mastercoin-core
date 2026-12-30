@@ -10,6 +10,10 @@ description = "Zero-dependency operational layer for Mastercoin managed-property
 name = "mastercoin-issuer"
 path = "src/main.rs"
 
+[[bin]]
+name = "mastercoin-peg-oracle"
+path = "src/bin/mastercoin-peg-oracle.rs"
+
 [dependencies]
 mastercoin-wire = { path = "../mastercoin-wire" }
 mastercoin-tx = { path = "../mastercoin-tx" }

@@ -1,5 +1,16 @@
 # Adopting Ductor Mechanisms into Mastercoin: Architecture Fit, Built Tooling, and Verification Checklists
 
+> **TL;DR — Spec at a Glance**
+>
+> | Field | Summary |
+> |---|---|
+> | **Purpose** | Maps seven Ductor operational, clearing, routing, dispute, and offline-audit mechanisms onto Mastercoin's `std`-only Rust L2 crates and `stdlib`-only Python CI drift tools. |
+> | **Status** | Active and implemented (`D-0` through `D-5` shipped across `contrib/mastercoin/tools/` and `rust/crates/{mastercoin-mcp,mastercoin-sponsor,mastercoin-escrow}`). |
+> | **Activation / Gate** | Zero L1 consensus changes; observes existing `src/omnicore/rules.cpp` feature gates and enforces off-chain policy, audit, and CI drift checks. |
+> | **Wire / Surface** | Signed JSON cancellation/dispute receipts, RFC 9162 §2.1 selective-disclosure Merkle proofs, `DCAN` (`MSC_TYPE_ANYDATA = 200`) L1 anchors, and YAML/CEL routing bundles. |
+> | **Code Entrypoints** | [`rust/crates/mastercoin-mcp/src/approval_audit.rs`](../../rust/crates/mastercoin-mcp/src/approval_audit.rs), [`rust/crates/mastercoin-sponsor/src/receipt.rs`](../../rust/crates/mastercoin-sponsor/src/receipt.rs), [`rust/crates/mastercoin-escrow/src/receipt_merkle.rs`](../../rust/crates/mastercoin-escrow/src/receipt_merkle.rs), [`contrib/mastercoin/tools/operator_config_inventory.py`](../../contrib/mastercoin/tools/operator_config_inventory.py) |
+> | **Read Next** | [OPERATOR-CONFIG.md](OPERATOR-CONFIG.md), [FEATURE-GATES.md](FEATURE-GATES.md) |
+
 Status: active & implemented (`D-0` through `D-5` shipped across
 `contrib/mastercoin/tools/` and `rust/crates/{mastercoin-mcp,mastercoin-sponsor,mastercoin-escrow}`).
 Initial adoption PR: `mastercoin-MSC/mastercoin-core#47` (merged 2026-12-12);

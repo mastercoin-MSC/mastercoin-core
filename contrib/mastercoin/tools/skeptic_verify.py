@@ -56,7 +56,6 @@ CORE_ZERO_DEP_CRATES = (
     "mastercoin-tx",
     "mastercoin-shielded",
     "mastercoin-mobile-ffi",
-    "mastercoin-wasm",
     "mastercoin-hyperliquid",
     "mastercoin-mcp",
     "mastercoin-desktop",
@@ -576,7 +575,7 @@ HONEST_STATUS = {
         "#751 Public Signet Plonky3 STARK Shield/Private Transfer/Unshield confirmed on signet.mastercoin.org (mainnet activation stays NEVER_ACTIVATED_BLOCK)",
         "Guix 13/13 reproducible build match across 5 targets (8daa6a7c695d)",
         "Stage 0 mainnet replay to tip completed with 0 mismatches against embedded checkpoints",
-        f"Zero external crates.io dependencies across all {len(CORE_ZERO_DEP_CRATES)} core wallet/protocol crates (external crates isolated to the 5 Plonky3 STARK boundary crates)",
+        f"Zero external crates.io dependencies across all {len(CORE_ZERO_DEP_CRATES)} core wallet/protocol crates (external crates isolated to the 7 Plonky3 STARK boundary crates)",
     ],
     "pending_or_experimental": [
         "#448 First GPG-signed 24.1 release tag (pending Wave A security convergence + maintainer GPG signing)",

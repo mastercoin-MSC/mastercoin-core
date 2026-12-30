@@ -3,6 +3,7 @@
 pub mod builder;
 pub mod crypto;
 pub mod quantum_hygiene;
+pub mod rollover;
 pub mod wallet_quantum;
 pub mod sighash;
 
@@ -29,6 +30,11 @@ pub use quantum_hygiene::{
     audit_tx_quantum_exposure, classify_address_quantum_posture, classify_script_quantum_posture,
     enforce_builder_quantum_hygiene, QuantumHygienePolicy, ScriptQuantumPosture,
     TxQuantumAuditReport,
+};
+pub use rollover::{
+    assess_address_exposure, assess_address_exposure_json, build_rollover_plan,
+    build_rollover_plan_json, wipe_secret_bytes, ExposureReport, ExposureRequest, PlannedTx,
+    RolloverPlan, RolloverPlanRequest, RolloverProperty, RolloverUtxo, SweepOrder,
 };
 pub use sighash::{
     bip143_p2wpkh_sighash, bip143_p2wsh_sighash, bip341_keypath_sighash, bip341_scriptpath_sighash,

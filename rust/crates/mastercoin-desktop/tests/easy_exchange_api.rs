@@ -13,7 +13,7 @@ fn test_desktop_easy_exchange_quote_api_and_adversarial_guards() {
         "from_rail": "evm",
         "from_asset": "USDT",
         "amount_atomic": "100000000",
-        "destination_input": "mscp1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+        "destination_input": "msc1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9srhmfr6",
         "preset": "lowest_cost_private",
         "user_has_zero_native_gas": true,
         "l1_fee_rate_sat_vb": 10,

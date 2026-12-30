@@ -140,15 +140,15 @@ Security and budget rules enforced by the gasless fee-sponsor relay.
 | `read_per_min` | `u32` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-proxy/src/config.rs:21` |
 | `broadcast_per_min` | `u32` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-proxy/src/config.rs:22` |
 
-### `mastercoin-shielded` — `EpochFlushPolicy` (`rust/crates/mastercoin-shielded/src/pool_server.rs:1465`)
+### `mastercoin-shielded` — `EpochFlushPolicy` (`rust/crates/mastercoin-shielded/src/pool_server.rs:1740`)
 
 Privacy-hardening policy governing shuffled epoch batching on [`ShieldedPoolServer`].
 
 | Field | Type | Default | Lifecycle Scope | Sensitivity | MCP Redaction Guard | Description | Source |
 |---|---|---|---|---|---|---|---|
-| `min_batch_size` | `usize` | `0` | `static/startup/restart-required` | public | — | Minimum number of queued transfers required before an epoch flush proceeds (unless `{"force":true}` is explicitly passed by the admin). `0` disables the floor. | `rust/crates/mastercoin-shielded/src/pool_server.rs:1468` |
-| `flush_interval_secs` | `u64` | `0` | `static/startup/restart-required` | public | — | If `> 0`, automatically flush the epoch every `flush_interval_secs` seconds whenever at least `min_batch_size.max(1)` transfers are queued. `0` disables auto-flushing. | `rust/crates/mastercoin-shielded/src/pool_server.rs:1471` |
-| `batch_only` | `bool` | `false` | `static/startup/restart-required` | public | — | When `true`, `POST /v2/transfer` (immediate unbatched transfers) is rejected with HTTP 403 so every transfer must enter the shuffled epoch anonymity set via `POST /v2/epoch/submit`. | `rust/crates/mastercoin-shielded/src/pool_server.rs:1474` |
+| `min_batch_size` | `usize` | `0` | `static/startup/restart-required` | public | — | Minimum number of queued transfers required before an epoch flush proceeds (unless `{"force":true}` is explicitly passed by the admin). `0` disables the floor. | `rust/crates/mastercoin-shielded/src/pool_server.rs:1743` |
+| `flush_interval_secs` | `u64` | `0` | `static/startup/restart-required` | public | — | If `> 0`, automatically flush the epoch every `flush_interval_secs` seconds whenever at least `min_batch_size.max(1)` transfers are queued. `0` disables auto-flushing. | `rust/crates/mastercoin-shielded/src/pool_server.rs:1746` |
+| `batch_only` | `bool` | `false` | `static/startup/restart-required` | public | — | When `true`, `POST /v2/transfer` (immediate unbatched transfers) is rejected with HTTP 403 so every transfer must enter the shuffled epoch anonymity set via `POST /v2/epoch/submit`. | `rust/crates/mastercoin-shielded/src/pool_server.rs:1749` |
 
 ### `mastercoin-shielded` — `OperatorEndpoint` (`rust/crates/mastercoin-shielded/src/operator.rs:1166`)
 
@@ -183,15 +183,15 @@ Zero-dependency HTTP/1.1 JSON-RPC client for `omnicored` (with optional SOCKS5/T
 | `socks5_proxy` | `Option<String>` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:91` |
 | `timeout_secs` | `u64` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:92` |
 
-### `mastercoin-shielded` — `BtcMultisigVaultConfig` (`rust/crates/mastercoin-shielded/src/l1_bridge.rs:2286`)
+### `mastercoin-shielded` — `BtcMultisigVaultConfig` (`rust/crates/mastercoin-shielded/src/l1_bridge.rs:3679`)
 
 Canonical BIP-67 `m-of-n` (`2 <= m <= n <= 15`) P2WSH multisig vault holding native Bitcoin (`BTC_ASSET_ID = 0`) L2 reserves on L1.
 
 | Field | Type | Default | Lifecycle Scope | Sensitivity | MCP Redaction Guard | Description | Source |
 |---|---|---|---|---|---|---|---|
-| `threshold` | `u8` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:2287` |
-| `pubkeys` | `Vec<[u8; 33]>` | — (required) | `static/startup/restart-required` | public | — | Lexicographically sorted (BIP-67), deduplicated 33-byte compressed SEC1 pubkeys. | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:2289` |
-| `network` | `Network` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:2290` |
+| `threshold` | `u8` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:3680` |
+| `pubkeys` | `Vec<[u8; 33]>` | — (required) | `static/startup/restart-required` | public | — | Lexicographically sorted (BIP-67), deduplicated 33-byte compressed SEC1 pubkeys. | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:3682` |
+| `network` | `Network` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-shielded/src/l1_bridge.rs:3683` |
 
 ### `mastercoin-indexer` — `ServerConfig` (`rust/crates/mastercoin-indexer/src/server.rs:51`)
 

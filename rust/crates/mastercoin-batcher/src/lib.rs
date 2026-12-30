@@ -12,6 +12,7 @@ pub mod aggregator;
 pub mod antispam;
 pub mod clearing;
 pub mod envelope;
+pub mod inner_relay;
 pub mod sequencer;
 pub mod server;
 
@@ -34,8 +35,13 @@ pub use envelope::{
     DisclosedPayment, TxViewKey, ENVELOPE_V2_LEN, ENVELOPE_V2_MAGIC, ENVELOPE_V2_PLAINTEXT_LEN,
     ENVELOPE_V2_VERSION,
 };
+pub use inner_relay::{
+    InnerProofRelay, InnerRelayError, DEFAULT_RELAY_MAX_SUBMITS_PER_WINDOW,
+    DEFAULT_RELAY_RATE_WINDOW_SECS, MAX_RELAY_QUEUE_BYTES, MAX_RELAY_QUEUE_ITEMS,
+    MAX_RELAY_SEEN_DIGESTS,
+};
 pub use sequencer::{
-    verify_zero_fee_submission_offlock, ApprovedL1Deposit, BatcherConfig,
+    snapshot_tmp_path, verify_zero_fee_submission_offlock, ApprovedL1Deposit, BatcherConfig,
     PendingSettlementSnapshot, PreVerifiedSubmission, ReceiptStatus, SequencerStatus, SettledBatch,
     ZeroFeeReceipt, ZeroFeeSequencer, MAX_APPROVED_SHIELD_DEPOSITS, MAX_PENDING_BATCH_SIZE,
     MAX_RETAINED_ESCAPE_CARRIERS, MAX_RETAINED_RECEIPTS, MAX_SETTLED_BATCH_HISTORY,

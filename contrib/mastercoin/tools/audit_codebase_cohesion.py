@@ -53,7 +53,9 @@ PLONKY3_BOUNDARY_CRATES: Set[str] = {
     "mastercoin-ledger-core",
     "mastercoin-consensus-ffi",
     "mastercoin-private-sender",
+    "mastercoin-private-view",
     "mastercoin-batcher",
+    "mastercoin-wasm",
 }
 
 # PR #1026 review: wallet catalog custody may use these audited RustCrypto crates.

@@ -21,3 +21,4 @@ mastercoin-consensus-ffi = { path = "../mastercoin-consensus-ffi" }
 mastercoin-tx = { path = "../mastercoin-tx" }
 mastercoin-wire = { path = "../mastercoin-wire" }
 mastercoin-shielded = { path = "../mastercoin-shielded" }
+mastercoin-private-view = { path = "../mastercoin-private-view" }

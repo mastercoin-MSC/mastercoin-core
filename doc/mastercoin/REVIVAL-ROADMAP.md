@@ -71,8 +71,9 @@ static view keys; `PRIVACY-FOUNDATION.md` §2.4, issue #307) and anchor
 solvency, Guix-backed operator attestation receipts, and bonded-redemption
 reserves on Bitcoin L1. MSC itself is strictly **opt-in, like any other Mastercoin-layer asset**,
 and is never a toll on any of this: nobody needs MSC to send, issue, run
-a crowdsale, trade on the MetaDEx, shield, or swap Mastercoin assets, and
-every transaction pays ordinary Bitcoin miner fees. As an undilutable
+a crowdsale, trade on the MetaDEx, shield, or swap Mastercoin assets, with one
+legacy exception still live (the Send-To-Owners per-recipient MSC/TMSC fee,
+described below), and every transaction pays ordinary Bitcoin miner fees. As an undilutable
 fixed-supply asset (~619k units), MSC is not meant to be burned — if
 finer denominations are ever needed, they come from decimal divisibility,
 never supply changes. MSC's optional roles (and the one legacy burn
@@ -94,13 +95,19 @@ being retired) are stated plainly:
    in `mastercoin-escrow` and `mastercoin-sponsor`; there is no on-chain
    slashing yet; bonds for the Phase 4 shielded-pool operators are
    documented design only.
-3. **Deprecated legacy rule — Send-To-Owners anti-spam moves to BTC
-   miner fees.** Under Discussion #315 (maintainer ruling, 18 Dec 2026),
-   Send-To-Owners anti-spam is handled by a **Bitcoin miner-fee floor**
-   shipping with `STOV1` activation, retiring the legacy `v0`
-   `0.00000001 MSC` per-recipient burn (live since block 342650 solely
-   for `v0.12.0.1` mainnet consensus compatibility until `STOV1`
-   activates) so the protocol never burns an undilutable currency.
+3. **Deprecated legacy rule — Send-To-Owners fee planned for removal.**
+   Discussion #315 (18 Dec 2026) first considered replacing the legacy
+   `v0` `0.00000001 MSC` per-recipient burn (live since block 342650
+   solely for `v0.12.0.1` mainnet consensus compatibility) with a
+   Bitcoin miner-fee floor at `STOV1` activation. The current code does
+   not do that: `v1` still charges a per-recipient MSC/TMSC fee, and no
+   such floor exists in the code. On 30 Dec 2026 the maintainer decided
+   to remove the Send-To-Owners per-recipient MSC/TMSC fee outright
+   (both `v0` and `v1`), leaving only the normal Bitcoin transaction
+   fee paid to miners, with no additional STO-specific fee floor. The
+   live rule stays in effect until the removal consensus change is
+   activated (see "Planned removal of the Send-To-Owners MSC fee"
+   below).
 The legacy BTC-for-asset DEx (Type 20) is not an MSC use: any
 Mastercoin asset can be offered for BTC on it. `FEATURE_FREEDEX` (15) was
 activated on mainnet by an on-chain feature activation and has been
@@ -111,7 +118,7 @@ pre-activation default. The MetaDEx also trades any pair (since block
 
 MSC's fixed supply (~619k units, concentrated among 2013–2015 early
 holders) is what makes it a natural bond asset (use 1) and gives the
-operator bonds in use 3 a curated anti-Sybil bootstrap: early operators
+operator bonds in use 2 a curated anti-Sybil bootstrap: early operators
 either acquire MSC OTC from existing holders or are co-bonded /
 underwritten by an existing holder who locks MSC at a dedicated (or
 explicitly share-capped) `bond_address` with a cryptographic bond-key delegation
@@ -130,13 +137,13 @@ permissioned gate. Liquidity for MSC is thin. The status is stated plainly: the 
 and the legacy DEx pair run today; the peg bond option is built and
 gated; operator bonds are opt-in, with no on-chain slashing yet.
 Optionality is the maintainer's stated policy direction going
-forward (Discussion #315; the burn's removal decided 18 Dec 2026,
-shipping with the STOV1 activation): no new MSC use
-should be a requirement the protocol imposes. That is a forward
-policy, not a description of the live rules today — the
-Send-To-Owners burn (use 2) remains a live MSC requirement until
-the Discussion #315 consensus change ships and activates. Beyond
-the options the protocol offers no functional reason to buy MSC.
+forward (Discussion #315; the Send-To-Owners fee's removal decided
+30 Dec 2026): no new MSC use should be a requirement the protocol
+imposes. That is a forward policy, not a description of the live
+rules today — the Send-To-Owners fee (use 3) remains a live MSC
+requirement until the removal consensus change ships and activates
+(no activation date or block height yet). Beyond the options the
+protocol offers no functional reason to buy MSC.
 
 On distribution: the protocol takes no position on MSC's price and
 promises nothing to holders. If MSC is to matter beyond provenance,
@@ -160,6 +167,54 @@ An economy starts with one issuer, one real asset, one community —
 then the second. No airdrops, no listing chase, no price talk. The full
 argument, and the standing invitation to push back on it, lives in
 issue #70.
+
+### Planned removal of the Send-To-Owners MSC fee
+
+On 30 Dec 2026 the maintainer decided that the Send-To-Owners (STO)
+per-recipient MSC fee serves no useful function and will be removed
+as soon as the maintainer has the authority to activate the change.
+This section states the current rule, the plan, and what stays
+unchanged until activation.
+
+**The rule today.** STO (transaction type 3, `MSC_TYPE_SEND_TO_OWNERS`)
+charges a per-recipient fee in MSC or TMSC, computed in
+`logicMath_SendToOwners()` (`src/omnicore/tx.cpp:1733-1774`). The fee
+property is `OMNI_PROPERTY_TMSC` (property 2,
+`src/omnicore/omnicore.h:129-130`) for test-ecosystem properties,
+otherwise `OMNI_PROPERTY_MSC` (property 1); the total fee is the fee
+per owner times the number of receivers, and the transaction is
+rejected if the sender cannot pay it. The fee constants are
+`TRANSFER_FEE_PER_OWNER = 1` (willet) and
+`TRANSFER_FEE_PER_OWNER_V1 = 1000` (`src/omnicore/sto.h:17-19`); the
+fee is formatted with eight decimal places
+(`src/omnicore/omnicore.cpp:219-230`). So:
+
+- **STO v0** deducts 1 base unit (`0.00000001` MSC, property 1) per
+  recipient — or `0.00000001` TMSC (property 2) per recipient for
+  test-ecosystem properties — and burns it (credits no tally).
+  Mainnet v0 has been active since block 342650
+  (`src/omnicore/rules.cpp:68,262`).
+- **STO v1**, where enabled (testnet and Signet by default, where
+  `MSC_STOV1_BLOCK = 0`; `src/omnicore/rules.cpp:324,382`), charges
+  1000 base units (`0.00001000` MSC or TMSC) per recipient into the
+  fee cache. On mainnet `MSC_STOV1_BLOCK` is
+  `NEVER_ACTIVATED_BLOCK` (`src/omnicore/rules.cpp:266`), with v1
+  registered at `src/omnicore/rules.cpp:69`.
+
+Historical blocks and past state are preserved: the removal would
+apply only from activation onward.
+
+**Why remove it.** The original anti-spam effect is negligible at
+that amount, the Bitcoin miner fee already prices spam, and in
+practice the rule only forces users to hold MSC. After removal, the
+only fee will be the normal Bitcoin transaction fee paid to miners,
+with no additional STO-specific fee floor.
+
+**When.** Removal is a consensus change that requires activation.
+There is no activation date or block height yet. It will be removed
+as soon as the maintainer has the authority to activate the change.
+Until then the current rule remains in effect. The planned removal
+covers the STO per-recipient fee in both versions (`v0` and `v1`).
 
 ## Phase 0 — Credible 24.1 base & consensus oracle (in progress)
 

@@ -15,7 +15,8 @@ use mastercoin_wire::tx::OutPoint;
 const NOW: u64 = 1_800_000_000;
 const CEILING: u64 = 50_000_000;
 const AMOUNT: u64 = 10_000_000;
-const FUNDING_SATS: u64 = 25_000;
+// BTC locks (property_id 0) require funding to cover amount_atomic sats.
+const FUNDING_SATS: u64 = AMOUNT + 25_000;
 
 fn sk(seed: u8) -> SecretKey {
     let mut bytes = [0u8; 32];
@@ -50,7 +51,7 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
-    fixture_with(Network::Regtest, 1, CEILING, NOW - 10, NOW + 10_000)
+    fixture_with(Network::Regtest, 0, CEILING, NOW - 10, NOW + 10_000)
 }
 
 fn fixture_with(
@@ -238,7 +239,7 @@ fn fund_twice_is_invalid_transition() {
 
 #[test]
 fn under_bonded_arbiter_rejected() {
-    let mut fx = fixture_with(Network::Regtest, 1, AMOUNT - 1, NOW - 10, NOW + 10_000);
+    let mut fx = fixture_with(Network::Regtest, 0, AMOUNT - 1, NOW - 10, NOW + 10_000);
     let err = ChannelEscrow::propose(fx.terms.clone(), &mut fx.registry, NOW).unwrap_err();
     assert!(matches!(err, ChannelEscrowError::UnderBonded { .. }));
 }
@@ -395,28 +396,11 @@ fn seller_cannot_be_arbiter() {
 
 #[test]
 fn omni_mainnet_token_p2tr_funding_refused() {
+    // Token locks are now refused on every network at validate/propose
+    // time, which subsumes the former mainnet-only funding refusal.
     let mut fx = fixture_with(Network::Mainnet, 1, CEILING, NOW - 10, NOW + 10_000);
-    let mut escrow = propose(&mut fx);
-    let auth = SignedAction::sign(
-        escrow.terms.escrow_id(),
-        ACTION_FUND,
-        nonce(1),
-        [0x21; 32],
-        &fx.buyer,
-    );
-    let err = escrow
-        .mark_funded(
-            &mut fx.registry,
-            NOW,
-            OutPoint {
-                txid: [0xab; 32],
-                vout: 1,
-            },
-            FUNDING_SATS,
-            &auth,
-        )
-        .unwrap_err();
-    assert_eq!(err, ChannelEscrowError::OmniMainnetTaprootRefused);
+    let err = ChannelEscrow::propose(fx.terms.clone(), &mut fx.registry, NOW).unwrap_err();
+    assert!(matches!(err, ChannelEscrowError::Policy(_)), "got: {err:?}");
 }
 
 #[test]
@@ -778,7 +762,7 @@ fn coordinator_rejects_nonzero_milestone_id() {
 
 #[test]
 fn aggregate_exposure_rejects_second_full_ceiling_escrow() {
-    let mut fx = fixture_with(Network::Regtest, 1, AMOUNT, NOW - 10, NOW + 10_000);
+    let mut fx = fixture_with(Network::Regtest, 0, AMOUNT, NOW - 10, NOW + 10_000);
     let mut first = ChannelEscrow::propose(fx.terms.clone(), &mut fx.registry, NOW).unwrap();
     fund(&mut first, &mut fx);
     let mut second_terms = fx.terms.clone();
@@ -845,7 +829,7 @@ fn propose_rejects_past_timeout() {
 
 #[test]
 fn surety_expiry_mid_dispute_allows_mutual_refund_not_buyer_only() {
-    let mut fx = fixture_with(Network::Regtest, 1, CEILING, NOW - 10, NOW + 50);
+    let mut fx = fixture_with(Network::Regtest, 0, CEILING, NOW - 10, NOW + 50);
     let mut escrow = propose(&mut fx);
     fund(&mut escrow, &mut fx);
     let dispute = SignedAction::sign(
@@ -943,7 +927,7 @@ fn older_attestation_cannot_replace_live_profile() {
 
 #[test]
 fn propose_does_not_reserve_and_duplicate_escrow_id_rejected() {
-    let mut fx = fixture_with(Network::Regtest, 1, AMOUNT, NOW - 10, NOW + 10_000);
+    let mut fx = fixture_with(Network::Regtest, 0, AMOUNT, NOW - 10, NOW + 10_000);
     let first = ChannelEscrow::propose(fx.terms.clone(), &mut fx.registry, NOW).unwrap();
     assert_eq!(
         fx.registry
@@ -1096,7 +1080,7 @@ fn finding2_parity_negation_cannot_self_certify_or_bypass_revocation() {
 
 #[test]
 fn finding3_replacement_cannot_drop_ceiling_below_reserved_exposure() {
-    let mut fx = fixture_with(Network::Regtest, 1, AMOUNT, NOW - 10, NOW + 10_000);
+    let mut fx = fixture_with(Network::Regtest, 0, AMOUNT, NOW - 10, NOW + 10_000);
     let mut escrow = propose(&mut fx);
     fund(&mut escrow, &mut fx);
     let lowered = issue_profile(
@@ -1161,4 +1145,69 @@ fn finding4_coordinator_propose_and_fund_use_escrow_gates() {
     };
     let err = coordinator.handle(&fund, Some(&escrow)).unwrap_err();
     assert_eq!(err, ChannelEscrowError::ArbiterRevoked);
+}
+
+#[test]
+fn token_locks_refused_on_every_network_until_supported() {
+    // Settlement builds a BTC-only PSBT, so a token lock (property_id != 0)
+    // must be refused everywhere, not only on mainnet.
+    for network in [Network::Regtest, Network::Testnet, Network::Mainnet] {
+        let mut fx = fixture_with(network, 1, CEILING, NOW - 10, NOW + 10_000);
+        let err = fx.terms.validate().unwrap_err();
+        assert!(
+            matches!(err, ChannelEscrowError::Policy(_)),
+            "network {network:?} got: {err:?}"
+        );
+        let err = ChannelEscrow::propose(fx.terms.clone(), &mut fx.registry, NOW).unwrap_err();
+        assert!(
+            matches!(err, ChannelEscrowError::Policy(_)),
+            "network {network:?} got: {err:?}"
+        );
+    }
+
+    // A token lock smuggled in by mutating the public terms after a BTC
+    // propose must still be refused at funding time.
+    let mut fx = fixture_with(Network::Regtest, 0, CEILING, NOW - 10, NOW + 10_000);
+    let mut escrow = propose(&mut fx);
+    escrow.terms.property_id = 31;
+    let err = escrow.ensure_funding_script_allowed().unwrap_err();
+    assert!(matches!(err, ChannelEscrowError::Policy(_)), "got: {err:?}");
+    let auth = SignedAction::sign(
+        escrow.terms.escrow_id(),
+        ACTION_FUND,
+        nonce(1),
+        [0x21; 32],
+        &fx.buyer,
+    );
+    let err = escrow
+        .mark_funded(
+            &mut fx.registry,
+            NOW,
+            OutPoint {
+                txid: [0xab; 32],
+                vout: 1,
+            },
+            FUNDING_SATS,
+            &auth,
+        )
+        .unwrap_err();
+    assert!(matches!(err, ChannelEscrowError::Policy(_)), "got: {err:?}");
+    assert_eq!(escrow.state, ChannelEscrowState::Proposed);
+
+    // Positive control: a BTC lock (property_id 0) still proposes.
+    let mut fx = fixture_with(Network::Regtest, 0, CEILING, NOW - 10, NOW + 10_000);
+    assert!(ChannelEscrow::propose(fx.terms.clone(), &mut fx.registry, NOW).is_ok());
+}
+
+#[test]
+fn token_lock_smuggled_after_funding_cannot_settle() {
+    let mut fx = fixture();
+    let mut escrow = propose(&mut fx);
+    fund(&mut escrow, &mut fx);
+    milestone(&mut escrow, &fx);
+    escrow.terms.property_id = 31;
+    let err = escrow.release_psbt().unwrap_err();
+    assert!(matches!(err, ChannelEscrowError::Policy(_)), "got: {err:?}");
+    let err = escrow.refund_psbt().unwrap_err();
+    assert!(matches!(err, ChannelEscrowError::Policy(_)), "got: {err:?}");
 }

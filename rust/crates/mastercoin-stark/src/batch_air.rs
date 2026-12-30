@@ -417,6 +417,9 @@ pub fn build_periodic_columns(
 ) -> Result<Vec<Vec<Val>>, LedgerError> {
     let n = statements.len();
     let height = batch_trace_height(n).ok_or(LedgerError::InvalidPrivateStatement)?;
+    for stmt in statements {
+        crate::public_inputs::validate_statement_shape(stmt)?;
+    }
     let schedule = build_schedule(n);
     let dummies = dummy_roles(n, height);
     let mut cols = vec![vec![Val::ZERO; height]; NUM_PERIODIC];
@@ -1572,5 +1575,145 @@ mod segment_tests {
             }));
             assert!(res.is_err(), "corrupted Merkle sibling must fail AIR constraints");
         }
+    }
+
+    #[test]
+    fn wave8a_batch_transfer_air_exhaustive_trace_mutation_audit() {
+        let net = LedgerNetwork::Regtest;
+        let (sk_a, pk_a) = keypair_from_seed(net, &[0x21; 32]);
+        let (_sk_b, pk_b) = keypair_from_seed(net, &[0x32; 32]);
+        let acct_a = [0x02; 33];
+        let acct_b = [0x03; 33];
+
+        let salt0 = StarkDigest([10, 20, 30, 40, 50, 60, 70, 80]);
+        let mut tree = NoteTree::new(net);
+        // 0x1_0000_0005 forces multi-limb borrow/carry across limbs 0..2!
+        let seed_note = OutputNoteWitness {
+            amount: 0x0001_0000_0005,
+            pk_hash: pk_a,
+            salt: salt0,
+        };
+        let idx0 = tree.push(seed_note.commitment(net, 1));
+        let root = tree.root().to_bytes();
+        let (pb0, sib0) = tree.path(idx0);
+
+        // Tx 0: Shield 500
+        let w0 = TransferWitness {
+            inputs: [
+                InputNoteWitness::dummy(StarkDigest([101; 8]), StarkDigest([102; 8])),
+                InputNoteWitness::dummy(StarkDigest([103; 8]), StarkDigest([104; 8])),
+            ],
+            outputs: [
+                OutputNoteWitness { amount: 500, pk_hash: pk_a, salt: StarkDigest([105; 8]) },
+                OutputNoteWitness { amount: 0, pk_hash: pk_b, salt: StarkDigest([106; 8]) },
+            ],
+        };
+        let s0 = statement_for_witness(
+            net, 1, PrivateDeltaMode::Shield, 500, Some(acct_a), root, &w0,
+        )
+        .unwrap();
+
+        // Tx 1: Real Transfer + Unshield with multi-limb borrow (0x1_0000_0005 -> 0xFFFF_FFFF + 2 + unshield 4)
+        let w1 = TransferWitness {
+            inputs: [
+                InputNoteWitness {
+                    is_dummy: false,
+                    amount: 0x0001_0000_0005,
+                    secret_key: sk_a,
+                    salt: salt0,
+                    path_bits: pb0,
+                    siblings: sib0,
+                },
+                InputNoteWitness::dummy(StarkDigest([201; 8]), StarkDigest([202; 8])),
+            ],
+            outputs: [
+                OutputNoteWitness { amount: 0x0000_FFFF_FFFF, pk_hash: pk_b, salt: StarkDigest([203; 8]) },
+                OutputNoteWitness { amount: 2, pk_hash: pk_a, salt: StarkDigest([204; 8]) },
+            ],
+        };
+        let s1 = statement_for_witness(
+            net, 1, PrivateDeltaMode::Unshield, 4, Some(acct_b), root, &w1,
+        )
+        .unwrap();
+
+        // 0. Invalid statement shape (Transfer with non-zero delta) must fail closed in build_periodic_columns.
+        let mut bad_stmt = s0.clone();
+        bad_stmt.mode = PrivateDeltaMode::Transfer;
+        bad_stmt.delta_amount = 1;
+        bad_stmt.bound_account = None;
+        assert!(build_periodic_columns(net, &[bad_stmt]).is_err());
+
+        let stmts = [s0, s1];
+        let wits = [w0, w1];
+        let air = BatchTransferAir::new(net, &stmts).unwrap();
+        let pi_u32 = build_batch_public_inputs(net, &[root], &stmts).unwrap();
+        let pi: Vec<Val> = pi_u32.iter().map(|&x| Val::new(x)).collect();
+        let trace = build_batch_trace(net, &stmts, &wits).unwrap();
+        p3_air::check_constraints(&air, &trace, &pi);
+
+        let assert_mutation_rejected = |label: &str, mutator: &dyn Fn(&mut RowMajorMatrix<Val>)| {
+            let mut bad = trace.clone();
+            mutator(&mut bad);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                p3_air::check_constraints(&air, &bad, &pi);
+            }));
+            assert!(res.is_err(), "UNDER-CONSTRAINED AIR CELL FOUND: {label}");
+        };
+
+        let t1 = BATCH_ROWS_PER_TRANSFER;
+        let cons_row = t1 + BATCH_ROWS_PER_TRANSFER - 1;
+
+        // 1. Poseidon2 5-row engine: full-round S-box, partial rounds, and inter-phase chaining.
+        assert_mutation_rejected("Poseidon2 phase 0 C_AX3[0]", &|m| m.values[(t1 + 4) * WIDTH + C_AX3] += Val::ONE);
+        assert_mutation_rejected("Poseidon2 phase 0 C_AP[0]", &|m| m.values[(t1 + 4) * WIDTH + C_AP] += Val::ONE);
+        assert_mutation_rejected("Poseidon2 phase 1 C_BX3[0]", &|m| m.values[(t1 + 5) * WIDTH + C_BX3] += Val::ONE);
+        assert_mutation_rejected("Poseidon2 phase 1 C_BX6[0]", &|m| m.values[(t1 + 5) * WIDTH + C_BX6] += Val::ONE);
+        assert_mutation_rejected("Poseidon2 phase 2 partial_x3[0]", &|m| m.values[(t1 + 6) * WIDTH + partial_x3_col(0)] += Val::ONE);
+        assert_mutation_rejected("Poseidon2 phase 2 partial_x3[10]", &|m| m.values[(t1 + 6) * WIDTH + partial_x3_col(10)] += Val::ONE);
+        assert_mutation_rejected("Poseidon2 phase 2 partial_post[20]", &|m| m.values[(t1 + 6) * WIDTH + partial_post_col(20)] += Val::ONE);
+        assert_mutation_rejected("Poseidon2 phase 3 C_ST[0] inter-phase chain", &|m| m.values[(t1 + 7) * WIDTH + C_ST] += Val::ONE);
+        assert_mutation_rejected("Poseidon2 phase 4 C_ST[0] inter-phase chain", &|m| m.values[(t1 + 8) * WIDTH + C_ST] += Val::ONE);
+
+        // 2. Range decomposition & limb P_KEEP_B continuity.
+        assert_mutation_rejected("Range bit = p - 1", &|m| m.values[t1 * WIDTH + C_ST] = Val::new(BABY_BEAR_P - 1));
+        assert_mutation_rejected("P_KEEP_B input limb swap at Pk phase 4", &|m| m.values[(t1 + 8) * WIDTH + C_B] += Val::ONE);
+        assert_mutation_rejected("P_KEEP_B output limb swap at Range{2,3}", &|m| m.values[(t1 + 251) * WIDTH + C_B] += Val::ONE);
+
+        // 3. Key & nullifier P_KEEP_A / cm_in continuity.
+        assert_mutation_rejected("P_KEEP_A sk swap at Note2In phase 4", &|m| m.values[(t1 + 18) * WIDTH + C_A] += Val::ONE);
+        assert_mutation_rejected("cm_in swap at Nf phase 0", &|m| m.values[(t1 + 19) * WIDTH + C_B] += Val::ONE);
+        assert_mutation_rejected("cm_in swap at Nf phase 4", &|m| m.values[(t1 + 23) * WIDTH + C_B] += Val::ONE);
+
+        // 4. Dummy flag booleanity, continuity, & valued-dummy rejection across t=0 and t=1.
+        assert_mutation_rejected("dummy = 2 non-boolean on t1", &|m| m.values[(t1 + 8) * WIDTH + C_C] = Val::new(2));
+        assert_mutation_rejected("dummy = 1 across entire real input span", &|m| {
+            for r in (t1 + 1)..=(t1 + INPUT_SEGMENT_ROWS) {
+                m.values[r * WIDTH + C_C] = Val::ONE;
+            }
+        });
+        assert_mutation_rejected("t0 dummy flag tampered to 0 at rootcheck", &|m| {
+            m.values[INPUT_SEGMENT_ROWS * WIDTH + C_C] = Val::ZERO;
+        });
+
+        // 5. Merkle path bit booleanity, flip, & intermediate level state.
+        assert_mutation_rejected("Merkle pb = 2 at lvl 0", &|m| m.values[(t1 + 24) * WIDTH + C_C + 1] = Val::new(2));
+        assert_mutation_rejected("Merkle pb flipped at lvl 10", &|m| {
+            let row = t1 + 24 + 10 * 5;
+            let cur = m.values[row * WIDTH + C_C + 1];
+            m.values[row * WIDTH + C_C + 1] = Val::ONE - cur;
+        });
+        assert_mutation_rejected("Merkle C_A tampered at lvl 10", &|m| m.values[(t1 + 24 + 10 * 5) * WIDTH + C_A] += Val::ONE);
+        assert_mutation_rejected("Merkle rootcheck C_A tampered", &|m| m.values[(t1 + INPUT_SEGMENT_ROWS) * WIDTH + C_A] += Val::ONE);
+
+        // 6. Conservation accumulator, carry bits, & output pk binding.
+        assert_mutation_rejected("P_EV_SEED C_ACC[0] tampered on t0", &|m| m.values[0 * WIDTH + C_ACC] += Val::ONE);
+        assert_mutation_rejected("P_EV_SEED C_ACC[0] tampered on t1", &|m| m.values[t1 * WIDTH + C_ACC] += Val::ONE);
+        assert_mutation_rejected("P_KEEP_ACC tampered mid-transfer", &|m| m.values[(t1 + 50) * WIDTH + C_ACC] += Val::ONE);
+        assert_mutation_rejected("CARRY_BIT non-boolean = 2", &|m| m.values[cons_row * WIDTH + CARRY_BIT_COLS[0][0]] = Val::new(2));
+        assert_mutation_rejected("Forged carry + C_ACC wrap attempt", &|m| {
+            m.values[cons_row * WIDTH + CARRY_BIT_COLS[0][0]] = Val::ONE;
+            m.values[cons_row * WIDTH + C_ACC] += Val::new(1 << 16);
+        });
+        assert_mutation_rejected("P_EV_BIND_OUT pk_out tampered at Range{2,3}", &|m| m.values[(t1 + 251) * WIDTH + C_A] += Val::ONE);
     }
 }

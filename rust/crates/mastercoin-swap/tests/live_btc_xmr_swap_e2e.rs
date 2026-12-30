@@ -17,8 +17,12 @@ use std::time::Duration;
 
 use mastercoin_swap::btc_rpc::BitcoinRpcClient;
 use mastercoin_swap::daemon::{
-    LiveBtcXmrTakerParams, MakerConfig, MakerLiveBackend, MakerSwapServer, TakerSwapClient,
+    maker_operator_token_hash, LiveBtcXmrTakerParams, MakerConfig, MakerLiveBackend,
+    MakerSwapServer, TakerSwapClient,
 };
+
+const TEST_OPERATOR_TOKEN: &str =
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 use mastercoin_swap::dleq::{ed_mul_g_ct, ed_point_to_bytes, ed_reduce_mod_l, U256};
 use mastercoin_swap::journal::{SwapJournal, SwapPhase};
 use mastercoin_swap::monero_leg::{MoneroNetwork, MoneroWalletRpcClient};
@@ -430,6 +434,7 @@ fn test_live_btc_xmr_swap_end_to_end_and_claim_presig_immutability() {
         xmr_amount_piconero,
         csv_refund_blocks: SAFE_CSV_BLOCKS,
         context: "mastercoin-swap:live-e2e:v1".to_string(),
+        operator_token_hash: maker_operator_token_hash(TEST_OPERATOR_TOKEN).ok(),
     };
     let live_backend = MakerLiveBackend {
         journal: Some(maker_journal.clone()),
@@ -444,7 +449,8 @@ fn test_live_btc_xmr_swap_end_to_end_and_claim_presig_immutability() {
     };
 
     let server = MakerSwapServer::start_with_live("127.0.0.1:0", cfg, live_backend).unwrap();
-    let client = TakerSwapClient::new(server.bind_addr.clone());
+    let client = TakerSwapClient::new(server.bind_addr.clone())
+        .with_operator_token(TEST_OPERATOR_TOKEN);
 
     let taker_dest_x = mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"taker-dest"))).x_only_bytes();
     let taker_dest_addr = Address {
@@ -549,6 +555,7 @@ fn test_mastercoin_swap_cli_quote_live_taker_fail_closed_and_watchtower() {
         xmr_amount_piconero,
         csv_refund_blocks: SAFE_CSV_BLOCKS,
         context: "mastercoin-swap:cli-e2e:v1".to_string(),
+        operator_token_hash: maker_operator_token_hash(TEST_OPERATOR_TOKEN).ok(),
     };
     let live_backend = MakerLiveBackend {
         journal: Some(maker_journal),
@@ -630,7 +637,10 @@ fn test_mastercoin_swap_cli_quote_live_taker_fail_closed_and_watchtower() {
             "1",
             "--timeout-secs",
             "15",
+            "--operator-token-env",
+            "MASTERCOIN_SWAP_OPERATOR_TOKEN",
         ])
+        .env("MASTERCOIN_SWAP_OPERATOR_TOKEN", TEST_OPERATOR_TOKEN)
         .output()
         .expect("run live taker-swap");
     assert!(
@@ -713,6 +723,7 @@ fn test_fund_btc_refused_before_refund_presig_and_claim_presig_requires_xmr_rpc(
         xmr_amount_piconero,
         csv_refund_blocks: SAFE_CSV_BLOCKS,
         context: "mastercoin-swap:adv-e2e:v1".to_string(),
+        operator_token_hash: maker_operator_token_hash(TEST_OPERATOR_TOKEN).ok(),
     };
     // Configure live btc_rpc WITHOUT xmr_rpc to test BOTH critical invariants:
     // 1. POST /swap/fund_btc MUST fail closed (409) before refund_presig is registered (0 BTC broadcast!).
@@ -729,7 +740,8 @@ fn test_fund_btc_refused_before_refund_presig_and_claim_presig_requires_xmr_rpc(
         btc_fee_sats: 500,
     };
     let server = MakerSwapServer::start_with_live("127.0.0.1:0", cfg, live_backend).unwrap();
-    let client = TakerSwapClient::new(server.bind_addr.clone());
+    let client = TakerSwapClient::new(server.bind_addr.clone())
+        .with_operator_token(TEST_OPERATOR_TOKEN);
 
     let quote = client.fetch_quote().unwrap();
     let (secret, t_secp, t_ed) = generate_adaptor_secret();
