@@ -985,6 +985,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             except OSError:
                 ui = UI_HTML
             return self._send(200, ui, "text/html; charset=utf-8")
+        if p == "/summary":
+            return self._send(200, summary())
         if p == "/health":
             return self._send(200, {"ok": True})
         return self._send(404, "not found", "text/plain")
