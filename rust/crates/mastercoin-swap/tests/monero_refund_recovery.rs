@@ -44,6 +44,49 @@ use mastercoin_swap::taproot_leg::{
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::tx::{OutPoint, Transaction};
 
+/// Read a whole HTTP/1.1 request (headers + Content-Length body)
+/// before answering. A single short read can leave unread request
+/// bytes in the socket when it closes, which Winsock turns into an
+/// RST (os error 10053 WSAECONNABORTED) inside the client's later
+/// reads — deterministic under Windows debug runs.
+fn read_framed_http_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
+    let mut raw: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut want_total: Option<usize> = None;
+    while want_total.map(|w| raw.len() < w).unwrap_or(true) {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&chunk[..n]);
+                if want_total.is_none() {
+                    if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let mut body_len = 0usize;
+                        for line in String::from_utf8_lossy(&raw[..hdr_end]).lines() {
+                            if let Some(v) =
+                                line.to_ascii_lowercase().strip_prefix("content-length:")
+                            {
+                                body_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        want_total = Some(hdr_end + 4 + body_len);
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    raw
+}
+
+/// Half-close after responding and drain, so the client sees a
+/// clean FIN after the response, never an RST.
+fn finish_mock_response(stream: &mut std::net::TcpStream) {
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let mut sink = [0u8; 1024];
+    while matches!(stream.read(&mut sink), Ok(n) if n > 0) {}
+}
+
 struct MockMoneroRpc {
     endpoint: String,
     requests: Arc<Mutex<Vec<String>>>,
@@ -65,9 +108,9 @@ impl MockMoneroRpc {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
-                        let mut buf = [0u8; 8192];
-                        let n = stream.read(&mut buf).unwrap_or(0);
-                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let raw = read_framed_http_request(&mut stream);
+                        let req = String::from_utf8_lossy(&raw).to_string();
                         reqs_bg.lock().unwrap().push(req.clone());
                         let body = if req.contains(r#""get_height""#) {
                             r#"{"id":"0","jsonrpc":"2.0","result":{"height":1543210}}"#.to_string()
@@ -99,6 +142,8 @@ impl MockMoneroRpc {
                             body
                         );
                         let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                        finish_mock_response(&mut stream);
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));

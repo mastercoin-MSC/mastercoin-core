@@ -3115,6 +3115,13 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 );
                 return;
             };
+            // Per-swap gate: a restored unfunded record carrying a
+            // mainnet leg must not be newly signed for, even when this
+            // daemon is configured for test networks.
+            let funding_refusal = st
+                .records
+                .get(&swap_id)
+                .and_then(|rec| st.new_funding_refusal_for(rec));
             let Some(rec) = st.records.get_mut(&swap_id) else {
                 write_error(stream, "404 Not Found", "unknown swap_id");
                 return;
@@ -3134,6 +3141,10 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             let btc_amount_sats = rec.btc_amount_sats;
             if rec.claimed {
                 write_error(stream, "409 Conflict", "swap already settled");
+                return;
+            }
+            if let Some(msg) = funding_refusal {
+                write_error(stream, "403 Forbidden", &msg);
                 return;
             }
             if let (Some(txid), Some(vout)) = (&rec.btc_funding_txid, rec.btc_funding_vout) {
@@ -3304,6 +3315,13 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 );
                 return;
             };
+            // Per-swap gate: a restored unfunded record carrying a
+            // mainnet leg must not be newly broadcast for, even when
+            // this daemon is configured for test networks.
+            let funding_refusal = st
+                .records
+                .get(&swap_id)
+                .and_then(|rec| st.new_funding_refusal_for(rec));
             let Some(rec) = st.records.get_mut(&swap_id) else {
                 write_error(stream, "404 Not Found", "unknown swap_id");
                 return;
@@ -3338,6 +3356,12 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                     write_json(stream, "200 OK", &resp);
                     return;
                 }
+            }
+            // Already-broadcast funding above is an idempotent replay,
+            // not new funding; anything not yet broadcast is gated.
+            if let Some(msg) = funding_refusal {
+                write_error(stream, "403 Forbidden", &msg);
+                return;
             }
             if rec.btc_fund_in_progress {
                 write_error(
@@ -4677,10 +4701,22 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             let live_snapshot = st.live.clone();
             let xmr_rpc_mutex = st.xmr_rpc_mutex.clone();
 
+            // Per-swap gate: a restored unfunded record carrying a
+            // mainnet leg must not be newly locked for, even when this
+            // daemon is configured for test networks. Checked before
+            // any watch-wallet provisioning below.
+            let funding_refusal = st
+                .records
+                .get(&proposal_id)
+                .and_then(|rec| st.new_funding_refusal_for(rec));
             let Some(rec) = st.records.get_mut(&proposal_id) else {
                 write_error(stream, "404 Not Found", "unknown proposal_id");
                 return;
             };
+            if let Some(msg) = funding_refusal {
+                write_error(stream, "403 Forbidden", &msg);
+                return;
+            }
             // Idempotent short-circuit if already locked (before marking lock_in_progress!)
             if let (Some(sh_id), Some(exp_pool_id), Some(ref_ep)) = (
                 rec.shielded_swap_id,

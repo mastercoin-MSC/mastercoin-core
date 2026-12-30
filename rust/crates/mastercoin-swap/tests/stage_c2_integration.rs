@@ -35,6 +35,49 @@ use mastercoin_wire::payload::OmniPayload;
 use mastercoin_wire::script::parse_omni_class_c_script;
 use mastercoin_wire::tx::{OutPoint, Transaction};
 
+/// Read a whole HTTP/1.1 request (headers + Content-Length body)
+/// before answering. A single short read can leave unread request
+/// bytes in the socket when it closes, which Winsock turns into an
+/// RST (os error 10053 WSAECONNABORTED) inside the client's later
+/// reads — deterministic under Windows debug runs.
+fn read_framed_http_request(stream: &mut TcpStream) -> Vec<u8> {
+    let mut raw: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut want_total: Option<usize> = None;
+    while want_total.map(|w| raw.len() < w).unwrap_or(true) {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&chunk[..n]);
+                if want_total.is_none() {
+                    if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let mut body_len = 0usize;
+                        for line in String::from_utf8_lossy(&raw[..hdr_end]).lines() {
+                            if let Some(v) =
+                                line.to_ascii_lowercase().strip_prefix("content-length:")
+                            {
+                                body_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        want_total = Some(hdr_end + 4 + body_len);
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    raw
+}
+
+/// Half-close after responding and drain, so the client sees a
+/// clean FIN after the response, never an RST.
+fn finish_mock_response(stream: &mut TcpStream) {
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+    let mut sink = [0u8; 1024];
+    while matches!(stream.read(&mut sink), Ok(n) if n > 0) {}
+}
+
 struct MockServer {
     endpoint: String,
     stop: Arc<AtomicBool>,
@@ -62,9 +105,9 @@ fn start_mock_bitcoind() -> MockServer {
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     let _ = stream.set_nonblocking(false);
-                    let mut buf = [0u8; 4096];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    let raw = read_framed_http_request(&mut stream);
+                    let req = String::from_utf8_lossy(&raw);
                     let body = if req.contains(r#""getblockcount""#) {
                         r#"{"result":245678,"error":null,"id":"mastercoin-swap"}"#
                     } else if req.contains(r#""gettxout""#) {
@@ -80,6 +123,8 @@ fn start_mock_bitcoind() -> MockServer {
                         body
                     );
                     let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                    finish_mock_response(&mut stream);
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(std::time::Duration::from_millis(5));
@@ -108,6 +153,7 @@ fn start_mock_socks5_forwarder(upstream: String) -> MockServer {
             match listener.accept() {
                 Ok((mut client, _)) => {
                     let _ = client.set_nonblocking(false);
+                    let _ = client.set_read_timeout(Some(std::time::Duration::from_secs(2)));
                     let mut greet = [0u8; 3];
                     if client.read_exact(&mut greet).is_err() {
                         continue;
@@ -135,12 +181,18 @@ fn start_mock_socks5_forwarder(upstream: String) -> MockServer {
                     // Reply success (0x00), IPv4 127.0.0.1:0
                     let _ = client.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]);
                     if let Ok(mut up) = TcpStream::connect(&upstream) {
-                        let mut req = [0u8; 4096];
-                        if let Ok(n) = client.read(&mut req) {
-                            let _ = up.write_all(&req[..n]);
+                        // Forward the WHOLE framed request, never a
+                        // single short read: a truncated body would
+                        // hang or corrupt the upstream mock's read.
+                        let req = read_framed_http_request(&mut client);
+                        if !req.is_empty() {
+                            let _ = up.write_all(&req);
+                            let _ = up.flush();
                             let mut resp = Vec::new();
                             let _ = up.read_to_end(&mut resp);
                             let _ = client.write_all(&resp);
+                            let _ = client.flush();
+                            finish_mock_response(&mut client);
                         }
                     }
                 }
@@ -171,9 +223,9 @@ fn start_mock_monero_rpc(lock_addr: String, amount_piconero: u64, confirmations:
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     let _ = stream.set_nonblocking(false);
-                    let mut buf = [0u8; 4096];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    let raw = read_framed_http_request(&mut stream);
+                    let req = String::from_utf8_lossy(&raw);
                     let body = if req.contains(r#""get_address""#) {
                         // Lock-opening verification reads the connected
                         // wallet's own network from its primary address.
@@ -195,6 +247,8 @@ fn start_mock_monero_rpc(lock_addr: String, amount_piconero: u64, confirmations:
                         body
                     );
                     let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                    finish_mock_response(&mut stream);
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(std::time::Duration::from_millis(5));

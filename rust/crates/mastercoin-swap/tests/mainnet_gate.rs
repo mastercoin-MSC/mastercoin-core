@@ -1759,3 +1759,268 @@ fn monero_leg_lock_opening_refuses_mainnet_before_any_rpc() {
         .to_string();
     assert!(!err.contains(REFUSAL), "existing-swap XMR refund must stay open: {err}");
 }
+
+// ---------------------------------------------------------------------------
+// Attack tests: restored unfunded records carrying a mainnet leg must
+// not be newly funded through BTC funding or shielded locking routes
+// on a normal-mode test-network daemon. The daemon-wide gate only
+// sees the configured test networks, so these routes must also apply
+// the per-swap check over the networks stored with the record.
+// ---------------------------------------------------------------------------
+
+/// Journaled maker swap with no funds locked on any leg, on the given
+/// networks, ready to be restored by a restarted daemon.
+fn unfunded_journal_record(
+    swap_id: [u8; 32],
+    btc_network: TaprootNetwork,
+    xmr_network: MoneroNetwork,
+) -> SwapJournalRecord {
+    let desc = TaprootLockDescriptor::derive_dual_refund(
+        btc_network,
+        valid_xonly(b"mainnet-gate-internal-xonly"),
+        valid_xonly(b"mainnet-gate-refund-xonly"),
+        valid_xonly(b"mainnet-gate-taker-refund-xonly"),
+        144,
+    )
+    .expect("derive unfunded fixture descriptor");
+    let mut rec = mainnet_journal_record();
+    rec.swap_id = swap_id;
+    rec.phase = SwapPhase::Proposed;
+    rec.btc_network = btc_network;
+    rec.xmr_network = xmr_network;
+    rec.btc_p2tr_address = desc.address.clone();
+    rec.btc_output_xonly = desc.output_xonly;
+    rec.btc_funding_txid = None;
+    rec.btc_funding_vout = None;
+    rec.btc_funding_sats = None;
+    rec.btc_funding_height = None;
+    rec.btc_refund_txid = None;
+    rec.xmr_lock_txid = None;
+    // A registered refund presig, so only the per-swap network gate
+    // (not the refund-presig safety gate) can stop fund_btc.
+    rec.refund_presig = Some(Bip340AdaptorPreSig {
+        r_compressed: valid_compressed(b"mainnet-gate-refund-presig-r"),
+        s_hat: Scalar::from_be_bytes_mod_n(&sha256(b"mainnet-gate-refund-presig-s")).to_be_bytes(),
+        negated_t: false,
+    });
+    rec.secrets.btc_internal_sk_be =
+        Some(Scalar::from_be_bytes_mod_n(&sha256(b"mainnet-gate-maker-internal")).to_be_bytes());
+    rec
+}
+
+#[test]
+fn normal_mode_testnet_daemon_refuses_btc_funding_of_restored_unfunded_mainnet_swap() {
+    // Attack: a normal signet/stagenet daemon restarts over a journal
+    // holding an unfunded mainnet swap. prepare_btc_funding must not
+    // sign a funding transaction and fund_btc must not broadcast one
+    // for that record; the same routes stay open for a test-network
+    // record in the same journal.
+    let sign_calls = Arc::new(AtomicU64::new(0));
+    let sign_calls_bg = sign_calls.clone();
+    let btc_mock = MockHttpServer::start(move |req| {
+        for method in [
+            "createrawtransaction",
+            "fundrawtransaction",
+            "signrawtransactionwithwallet",
+            "sendrawtransaction",
+            "sendtoaddress",
+        ] {
+            if req.contains(method) {
+                sign_calls_bg.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        if req.contains(r#""method":"getblockchaininfo""#) {
+            return r#"{"result":{"chain":"signet","blocks":100},"error":null,"id":"mastercoin-swap"}"#
+                .to_string();
+        }
+        if req.contains(r#""method":"getblockcount""#) {
+            return r#"{"result":100,"error":null,"id":"mastercoin-swap"}"#.to_string();
+        }
+        r#"{"result":null,"error":null,"id":"mastercoin-swap"}"#.to_string()
+    });
+    let xmr_mock = mock_xmr_node(MoneroNetwork::Stagenet);
+    let journal =
+        SwapJournal::open(unique_temp_dir("mc-mainnet-gate-restored-btc-funding")).expect("journal");
+    let mainnet_id = sha256(b"restored-unfunded-mainnet-btc-swap");
+    let signet_id = sha256(b"restored-unfunded-signet-btc-swap");
+    journal
+        .save(&unfunded_journal_record(
+            mainnet_id,
+            TaprootNetwork::Mainnet,
+            MoneroNetwork::Mainnet,
+        ))
+        .expect("save unfunded mainnet swap");
+    journal
+        .save(&unfunded_journal_record(
+            signet_id,
+            TaprootNetwork::Signet,
+            MoneroNetwork::Stagenet,
+        ))
+        .expect("save unfunded signet swap");
+    let mut backend = live_backend(
+        Some(BitcoinRpcClient::new(btc_mock.addr.clone())),
+        Some(MoneroWalletRpcClient::new(xmr_mock.addr.clone())),
+    );
+    backend.journal = Some(journal);
+    let mut server = MakerSwapServer::start_with_live(
+        "127.0.0.1:0",
+        maker_config(TaprootNetwork::Signet, MoneroNetwork::Stagenet),
+        backend,
+    )
+    .expect("signet/stagenet maker must start over a mixed journal");
+    assert_eq!(server.state.lock().unwrap().active_swap_count(), 2);
+
+    for path in ["/swap/prepare_btc_funding", "/swap/fund_btc"] {
+        let resp = post_operator(
+            &server.bind_addr,
+            path,
+            &format!(r#"{{"swap_id":"{}"}}"#, hex::encode(&mainnet_id)),
+        );
+        assert!(
+            resp.contains("403") && resp.contains(REFUSAL),
+            "POST {path} for a restored unfunded mainnet swap must 403, got: {resp}"
+        );
+    }
+    assert_eq!(
+        sign_calls.load(Ordering::SeqCst),
+        0,
+        "no funding transaction may be created, signed, or broadcast for the mainnet swap"
+    );
+
+    // Positive control: the signet record in the same journal is not
+    // refused by the gate. It reaches the BTC RPC signing attempt
+    // (and fails there on the mock's empty result), never with 403.
+    let resp = post_operator(
+        &server.bind_addr,
+        "/swap/prepare_btc_funding",
+        &format!(r#"{{"swap_id":"{}"}}"#, hex::encode(&signet_id)),
+    );
+    assert!(
+        !resp.contains("403") && !resp.contains(REFUSAL),
+        "signet swap funding must pass the per-swap gate, got: {resp}"
+    );
+    assert!(
+        sign_calls.load(Ordering::SeqCst) > 0,
+        "signet swap funding must reach the BTC RPC"
+    );
+    server.stop();
+}
+
+#[test]
+fn normal_mode_testnet_daemon_refuses_shielded_lock_of_restored_unfunded_mainnet_swap() {
+    use mastercoin_shielded::subaddress::ShieldedNetwork;
+    use mastercoin_shielded::wallet_daemon::ShieldedWallet;
+
+    // Attack: as above, but through the shielded route. lock_shielded
+    // must refuse before provisioning a Monero watch-wallet
+    // (generate_from_keys) for the mainnet-leg record.
+    let watch_calls = Arc::new(AtomicU64::new(0));
+    let watch_calls_bg = watch_calls.clone();
+    let stagenet_addr =
+        encode_monero_standard_address(MoneroNetwork::Stagenet, &[0x11; 32], &[0x22; 32]);
+    let xmr_mock = MockHttpServer::start(move |req| {
+        if req.contains(r#""generate_from_keys""#) {
+            watch_calls_bg.fetch_add(1, Ordering::SeqCst);
+        }
+        if req.contains(r#""get_address""#) {
+            return format!(
+                r#"{{"id":"0","jsonrpc":"2.0","result":{{"address":"{stagenet_addr}"}}}}"#
+            );
+        }
+        r#"{"id":"0","jsonrpc":"2.0","result":{}}"#.to_string()
+    });
+    let journal = SwapJournal::open(unique_temp_dir("mc-mainnet-gate-restored-shielded-lock"))
+        .expect("journal");
+    let mainnet_id = sha256(b"restored-unfunded-mainnet-shielded-swap");
+    let mut rec = unfunded_journal_record(
+        mainnet_id,
+        TaprootNetwork::Mainnet,
+        MoneroNetwork::Mainnet,
+    );
+    rec.refund_presig = None;
+    journal.save(&rec).expect("save unfunded mainnet swap");
+    let mut backend = live_backend(
+        None,
+        Some(MoneroWalletRpcClient::new(xmr_mock.addr.clone())),
+    );
+    backend.journal = Some(journal);
+    let wallet = ShieldedWallet::from_seed(&[7u8; 32], "127.0.0.1:1")
+        .with_network(ShieldedNetwork::Signet);
+    let mut server = MakerSwapServer::start_with_mode(
+        "127.0.0.1:0",
+        maker_config(TaprootNetwork::Signet, MoneroNetwork::Stagenet),
+        SwapAssetMode::ShieldedPool {
+            pool_addr: "127.0.0.1:1".to_string(),
+            asset_id: 31,
+            shielded_amount: 123_456,
+            refund_epoch_delta: 4,
+        },
+        Some(backend),
+        Some(Arc::new(std::sync::Mutex::new(wallet))),
+    )
+    .expect("signet/stagenet shielded maker must start over a mixed journal");
+    assert_eq!(server.state.lock().unwrap().active_swap_count(), 1);
+
+    let resp = post_operator(
+        &server.bind_addr,
+        "/swap/lock_shielded",
+        &format!(r#"{{"proposal_id":"{}"}}"#, hex::encode(&mainnet_id)),
+    );
+    assert!(
+        resp.contains("403") && resp.contains(REFUSAL),
+        "lock_shielded for a restored unfunded mainnet swap must 403, got: {resp}"
+    );
+    assert_eq!(
+        watch_calls.load(Ordering::SeqCst),
+        0,
+        "no Monero watch-wallet may be provisioned for the mainnet swap"
+    );
+    server.stop();
+}
+
+#[test]
+fn shielded_wallet_prepare_dex_swap_refuses_mainnet_before_pool_traffic() {
+    use mastercoin_shielded::subaddress::ShieldedNetwork;
+    use mastercoin_shielded::wallet_daemon::{ShieldedRecipient, ShieldedWallet};
+
+    // Attack: the public 2-party DEX preparation helpers must refuse
+    // on a mainnet-bound wallet (the from_seed default) before any
+    // pool request, exactly like lock_adaptor_swap does.
+    let mut maker_w = ShieldedWallet::from_seed(&[1u8; 32], "127.0.0.1:1");
+    let mut taker_w = ShieldedWallet::from_seed(&[2u8; 32], "127.0.0.1:1");
+    let (_, taker_sub) = taker_w.next_receiving_subaddress(0).expect("taker subaddress");
+    let counterparty = ShieldedRecipient::Subaddress(taker_sub);
+
+    let err = maker_w
+        .prepare_dex_swap_inputs_and_outputs(&counterparty, 0, 100_000, b"dex:test")
+        .expect_err("mainnet DEX swap preparation must refuse")
+        .to_string();
+    assert!(err.contains(REFUSAL), "unexpected error: {err}");
+    assert!(err.contains("shielded wallet network is mainnet"), "unexpected error: {err}");
+
+    let err = maker_w
+        .prepare_dex_swap_on_snapshot(
+            [0u8; 32],
+            &[0],
+            1,
+            &[],
+            &counterparty,
+            0,
+            100_000,
+            b"dex:test",
+        )
+        .expect_err("mainnet DEX snapshot preparation must refuse")
+        .to_string();
+    assert!(err.contains(REFUSAL), "unexpected error: {err}");
+    assert!(err.contains("shielded wallet network is mainnet"), "unexpected error: {err}");
+
+    // Positive control: a signet wallet passes the gate and fails
+    // only on the unreachable pool.
+    let mut signet_w = ShieldedWallet::from_seed(&[1u8; 32], "127.0.0.1:1")
+        .with_network(ShieldedNetwork::Signet);
+    let err = signet_w
+        .prepare_dex_swap_inputs_and_outputs(&counterparty, 0, 100_000, b"dex:test")
+        .expect_err("unreachable pool must refuse")
+        .to_string();
+    assert!(!err.contains(REFUSAL), "signet DEX preparation must pass the gate: {err}");
+}

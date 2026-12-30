@@ -1435,8 +1435,10 @@ fn test_use_case_8_adversarial_qa_regressions_e2e() {
     // -------------------------------------------------------------------------
     // 5. [BLOCKING-5] 2-Party DEX MuSig2 + Schnorr PoK + Incoming Payout Verification
     // -------------------------------------------------------------------------
-    let mut alice = ShieldedWallet::from_seed(&sha256(b"qa-dex-a"), pool.bind_addr.clone());
-    let mut bob = ShieldedWallet::from_seed(&sha256(b"qa-dex-b"), pool.bind_addr.clone());
+    let mut alice = ShieldedWallet::from_seed(&sha256(b"qa-dex-a"), pool.bind_addr.clone())
+        .with_network(ShieldedNetwork::Signet);
+    let mut bob = ShieldedWallet::from_seed(&sha256(b"qa-dex-b"), pool.bind_addr.clone())
+        .with_network(ShieldedNetwork::Signet);
     seed_pegin(&pool, &alice, BTC_ASSET_ID, 100_000, b"a-sbtc");
     seed_pegin(&pool, &bob, 31, 500_000_000, b"b-susdt");
     alice.sync_from_pool().unwrap();

@@ -1806,6 +1806,7 @@ impl ShieldedWallet {
         ),
         String,
     > {
+        self.ensure_new_swap_allowed()?;
         let iso = self.scan_token();
         let status_body = http_request_via_isolated(
             &self.pool_addr,
@@ -1871,6 +1872,7 @@ impl ShieldedWallet {
         send_amount: u64,
         memo: &[u8],
     ) -> Result<(usize, [u8; 33], DecoyInputWitnessM2, Vec<BlindedOutputSpecM2>), String> {
+        self.ensure_new_swap_allowed()?;
         if send_amount == 0 {
             return Err("send_amount must be > 0".into());
         }

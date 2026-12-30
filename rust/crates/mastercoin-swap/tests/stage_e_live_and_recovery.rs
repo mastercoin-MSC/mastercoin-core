@@ -696,6 +696,7 @@ fn test_stage_e_daemon_security_guards_txid_validation_and_idempotent_settle() {
         while !stop_xmr_bg.load(Ordering::Relaxed) {
             match xmr_listener.accept() {
                 Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                     let raw = read_framed_http_request(&mut stream);
                     let req = String::from_utf8_lossy(&raw);
