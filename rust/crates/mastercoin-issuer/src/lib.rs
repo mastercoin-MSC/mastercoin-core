@@ -1,6 +1,8 @@
 //! Mastercoin Managed-Property & Private Stablecoin Issuer Operational Layer (Phase 5 #11).
 
 pub mod ops;
+pub mod peg_math;
+pub mod peg_oracle;
 pub mod proof_of_reserve;
 pub mod report;
 pub mod rpc_client;
