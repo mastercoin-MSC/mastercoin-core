@@ -40,6 +40,7 @@ pub mod recursive_fri_air;
 pub mod recursive_ood_air;
 pub mod recursive_sponge_air;
 pub mod sha256;
+pub mod unified_recursive_air;
 pub mod verifier;
 pub mod witness;
 
@@ -101,6 +102,17 @@ pub use recursive_ood_air::{
 pub use recursive_sponge_air::{
     execute_duplex_sponge_native, prove_duplex_sponge_batch, record_inner_proof_sponge_transcript,
     verify_duplex_sponge_batch, DuplexSpongeAir, DuplexSpongeStep, DuplexSpongeTranscript,
+};
+pub use unified_recursive_air::{
+    build_unified_periodic_columns, build_unified_public_inputs, build_unified_trace,
+    compute_unified_binding_digest, decode_unified_outer_proof, decode_unified_recursive_proof,
+    encode_unified_outer_proof, encode_unified_recursive_proof, parse_unified_outer_degree_bits,
+    prove_unified_recursive_batch, unified_expected_degree_bits, unified_log_num_quotient_chunks,
+    unified_num_quotient_chunks, unified_trace_height, unified_used_rows,
+    verify_unified_recursive_batch, with_unified_outer_degree_bits, UnifiedRecursiveAir,
+    UnifiedRecursiveProof, BITCOIN_TAPROOT_STANDARDNESS_CAP_BYTES, MAX_UNIFIED_BATCH,
+    MAX_UNIFIED_PROOF_BYTES, P3U3_MAGIC, UNIFIED_AIR_WIDTH, UNIFIED_NUM_PERIODIC,
+    UNIFIED_PROOF_MAGIC, UNIFIED_PROOF_VERSION, UNIFIED_PUBLIC_INPUTS_LEN,
 };
 pub use verifier::{verify_stark_proof, Plonky3PrivateVerifier};
 pub use witness::{
