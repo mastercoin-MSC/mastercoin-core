@@ -78,7 +78,11 @@ Bitcoin Core 24.1 running Omni Core v0.12.0.1 consensus rules.
      validation, or state rules; activation height changes
      (`NEVER_ACTIVATED_BLOCK` → live height); GPG-signed `v*` tags and
      GitHub Releases; mainnet funds/transactions; and direct pushes to
-     `main`.
+     `main`. This includes the consensus bug-fix exception in
+     `CONTRIBUTING.md` (*Consensus review rule*): only the Lead
+     Maintainer may approve a live consensus bug fix without an outside
+     human, after a full mainnet replay and its other conditions. Agents
+     must not approve or merge such a change themselves.
    *(If `main` advanced in the same crate or directory while a PR was open,
    rebase onto `origin/main` and re-verify before merging so semantic merge
    breaks never land.)*

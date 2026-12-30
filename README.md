@@ -191,7 +191,11 @@ For C++ parser libFuzzer harnesses, see [doc/mastercoin/fuzzing-omni.md](doc/mas
 - **Mainnet needs outside review.** Nothing new is activated on mainnet without
   outside human review and an audit. Until then, QSB and the Mastercoin v2
   features stay signet-only. Consensus changes are held to the review rule in
-  [CONTRIBUTING.md](CONTRIBUTING.md#consensus-review-rule).
+  [CONTRIBUTING.md](CONTRIBUTING.md#consensus-review-rule). One narrow
+  exception: a consensus bug fix that restores the intended behaviour may
+  be approved by the Lead Maintainer without an outside human after a full
+  mainnet replay and the other conditions in that rule. New rules and
+  activations still always need the outside human.
 
 ---
 

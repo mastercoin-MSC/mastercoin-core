@@ -310,10 +310,28 @@ before it is merged:
 activation remains parked (activation height at `NEVER_ACTIVATED_BLOCK`,
 fail-closed defaults) may merge on maintainer approval without the
 outside-human approval in item 4, provided the PR states on its face that
-the exception was used and why no outside reviewer was available. The
-exception never applies to an activation, a change to live consensus
-rules, or a change to the activation mechanism itself — those always
-require the outside human, with no exception and no time limit.
+the exception was used and why no outside reviewer was available. This
+exception stays narrow: it never applies to an activation, a change to
+the activation mechanism itself, or any other change to live consensus
+rules.
+
+**Exception — consensus bug fixes after a mainnet replay.** A consensus
+bug fix that only restores the intended behaviour may merge on Lead
+Maintainer approval without the outside-human approval in item 4. For
+example, restoring parity with Omni Core v0.12.0.1, or making every node
+compute the same state from the same chain. All of these are required:
+
+- Items 1–3 above (spec section, spec-derived tests, and signet run)
+  still apply.
+- Two independent QA passes from different lineages (see *Two verdicts
+  for consensus and crypto* below) on the exact head.
+- A full mainnet replay of the change, compared against the reference,
+  with the results in the PR and no unexpected divergence. Any
+  divergence must be the one the fix intends and must be explained.
+- The PR states that this exception is used and why the change qualifies.
+
+New consensus rules, activations, and changes to the activation
+mechanism itself still always need the outside human. This bug-fix exception is the only way to merge a live consensus change without an outside human.
 
 **Two verdicts for consensus and crypto.** A change that touches
 consensus (parsing, validation, balances, or activation) or
