@@ -49,7 +49,7 @@ that follows Mainnet only will never see shielded activity.
 
 ## 2. Running your own Signet node
 
-Build per [`doc/build-unix.md`](../../build-unix.md) (autotools) at the repo root:
+Build per [`doc/build-unix.md`](../build-unix.md) (autotools):
 
 ```sh
 ./autogen.sh
@@ -114,17 +114,25 @@ serialized transactions, and it computes the recipient reference output.
 
 ### Class C recipient reference rule
 
-`omnicored` picks the **highest-`vout`** spendable output as the Class C
-recipient reference and **skips `ExodusAddress`**
-(`1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P` on mainnet,
-`mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv` on testnet/Signet). The rule is visible in
-`src/omnicore/omnicore.cpp` around line 1166 (`strReference = addr; // this may
-be set several times, but last time will be highest vout`) with the
-`addr != exodus_address` guard in the same loop. Placing BTC change after the
-recipient output, or using the Exodus address as a placeholder recipient,
-silently misroutes tokens to the change address. Explorer code that re-implements
-this selection must copy the rule exactly (see also
-`decode_mastercoin_tx.py`).
+`omnicored` picks the Class C recipient reference from the spendable outputs,
+**skipping `ExodusAddress`** (`1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P` on mainnet,
+`mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv` on testnet/Signet), in
+`src/omnicore/omnicore.cpp:1140-1171`. With exactly one potential reference
+output, that output is the reference. With multiple potential reference
+outputs, the code first ignores the **first output paying the sender** as
+change (`addr == strSender && !changeRemoved`,
+`src/omnicore/omnicore.cpp:1162-1163`), then picks the **highest-`vout`**
+remaining output (`strReference = addr; // this may be set several times, but
+last time will be highest vout`, `src/omnicore/omnicore.cpp:1166`). So placing
+BTC change after the recipient output does not by itself misroute tokens:
+that change is ignored when it is the first sender-paying output. Using the
+Exodus address as a placeholder recipient still misroutes, because Exodus
+outputs are never the reference. Explorer code that re-implements this
+selection must copy the multi-candidate sender-change rule exactly.
+`contrib/mastercoin/tools/decode_mastercoin_tx.py` only implements the
+simpler highest-`vout` non-Exodus rule (`decode_mastercoin_tx.py:402-404`);
+it does not implement the first-sender-output change ignore, so do not rely
+on it for the multi-candidate case.
 
 ## 4. Shielded transfers (#751): how to recognise the carrier
 
@@ -240,9 +248,13 @@ Plainly: today there is **no RPC that returns the consensus verdict for one
 shielded tx**.
 
 - `omni_gettransaction` returns **`No Omni Layer Protocol transaction`** for a
-  shielded carrier. The code throws this from `PopulateFailure`
-  (`src/omnicore/rpc.cpp`) when `pDbTransactionList->existsMPTX` has no record;
-  shielded carriers live in the pool, not the MPTX list.
+  shielded carrier. `omni_gettransaction` calls
+  `populateRPCTransactionObject` (`src/omnicore/rpc.cpp:2535-2536`), which
+  calls `ParseTransaction` (`src/omnicore/rpctxobject.cpp:92`). A negative
+  parse result other than `-101` becomes `MP_TX_IS_NOT_OMNI_PROTOCOL`
+  (`src/omnicore/rpctxobject.cpp:93-98`), because a Taproot MCPT carrier has
+  no Omni Class A/B/C marker; `PopulateFailure` then throws the error
+  (`src/omnicore/rpc.cpp:104-105`).
 - `omni_listblocktransactions` **does not list** shielded carriers. Its loop in
   `src/omnicore/rpc.cpp` only appends txids with `pDbTransactionList->existsMPTX(tx->GetHash())`.
 
