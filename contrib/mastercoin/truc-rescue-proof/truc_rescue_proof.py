@@ -196,7 +196,7 @@ def _weight_for_totals(totals, dest_spk):
 
 def sized_standin(target_vsize, dest_spk, n_fee=1):
     """Find per-input sig-byte total whose child vsize lands near target."""
-    lo, hi = 100, 12000
+    lo, hi = 100, 20000  # 12000 capped the search near 3,361 vB, below the 4,000 vB boundary
     best = None
     while lo <= hi:
         total = (lo + hi) // 2
@@ -213,7 +213,7 @@ def sized_standin(target_vsize, dest_spk, n_fee=1):
         raise RuntimeError(f"cannot size stand-in to {target_vsize} vB (got {vs})")
     script, _ = build_tapscript(total)
     spk, ctrl = taproot_output(script)
-    _, w, vs = _weight_for_totals([total] * n_fee, dest_spk)
+    w, vs = _weight_for_totals([total] * n_fee, dest_spk)
     return total, script, spk, ctrl, vs, w
 
 def scripts_for_exact_weight(target_wu, dest_spk, n_fee=1):
