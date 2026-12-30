@@ -632,6 +632,8 @@ fn test_stage_e_daemon_security_guards_txid_validation_and_idempotent_settle() {
     // Mock Monero RPC that counts how many times `sweep_all` is invoked.
     let sweep_calls = Arc::new(AtomicUsize::new(0));
     let sweep_calls_bg = sweep_calls.clone();
+    let xmr_primary_addr =
+        encode_monero_standard_address(MoneroNetwork::Stagenet, &[0x11; 32], &[0x22; 32]);
     let xmr_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let xmr_addr = xmr_listener.local_addr().unwrap().to_string();
     xmr_listener.set_nonblocking(true).unwrap();
@@ -645,11 +647,15 @@ fn test_stage_e_daemon_security_guards_txid_validation_and_idempotent_settle() {
                     let mut buf = vec![0u8; 8192];
                     let n = stream.read(&mut buf).unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]);
-                    let resp_body = if req.contains("\"sweep_all\"") {
+                    let resp_body: String = if req.contains("\"get_address\"") {
+                        format!(
+                            r#"{{"id":"0","jsonrpc":"2.0","result":{{"address":"{xmr_primary_addr}"}}}}"#
+                        )
+                    } else if req.contains("\"sweep_all\"") {
                         sweep_calls_bg.fetch_add(1, Ordering::SeqCst);
-                        r#"{"id":"0","jsonrpc":"2.0","result":{"tx_hash_list":["1111111111111111111111111111111111111111111111111111111111111111"]}}"#
+                        r#"{"id":"0","jsonrpc":"2.0","result":{"tx_hash_list":["1111111111111111111111111111111111111111111111111111111111111111"]}}"#.to_string()
                     } else {
-                        r#"{"id":"0","jsonrpc":"2.0","result":{}}"#
+                        r#"{"id":"0","jsonrpc":"2.0","result":{}}"#.to_string()
                     };
                     let http = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
@@ -1221,7 +1227,12 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
     let sweep_bg = sweep_calls.clone();
 
     let xmr_mock = MockHttpServer::start(move |body| {
-        if body.contains("\"generate_from_keys\"") {
+        if body.contains("\"get_address\"") {
+            format!(
+                r#"{{"id":"0","jsonrpc":"2.0","result":{{"address":"{}"}}}}"#,
+                encode_monero_standard_address(MoneroNetwork::Stagenet, &[0x11; 32], &[0x22; 32])
+            )
+        } else if body.contains("\"generate_from_keys\"") {
             let n = gen_bg.fetch_add(1, Ordering::SeqCst);
             if n == 0 {
                 r#"{"id":"0","jsonrpc":"2.0","result":{"address":"5lock","info":"ok"}}"#.to_string()

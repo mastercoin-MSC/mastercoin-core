@@ -171,6 +171,31 @@ pub fn encode_monero_standard_address(
     monero_base58_encode(&payload)
 }
 
+/// Network of a Monero address from the prefix byte of its first
+/// Base58 block (standard, integrated, and subaddress prefixes).
+/// Returns `None` for undecodable input or an unknown prefix.
+pub fn monero_network_from_address(address: &str) -> Option<MoneroNetwork> {
+    let bytes = address.as_bytes();
+    if bytes.len() < ENCODED_BLOCK_SIZES[8] {
+        return None;
+    }
+    let mut num: u128 = 0;
+    for &c in &bytes[..ENCODED_BLOCK_SIZES[8]] {
+        let digit = MONERO_B58_ALPHABET.iter().position(|&a| a == c)? as u128;
+        num = num * 58 + digit;
+    }
+    if num > u64::MAX as u128 {
+        return None;
+    }
+    match (num >> 56) as u8 {
+        // Standard, integrated, and subaddress prefixes per network.
+        0x12 | 0x13 | 0x2a => Some(MoneroNetwork::Mainnet),
+        0x18 | 0x19 | 0x24 => Some(MoneroNetwork::Stagenet),
+        0x35 | 0x36 | 0x3f => Some(MoneroNetwork::Testnet),
+        _ => None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Zero-Dependency HTTP/1.1 JSON-RPC 2.0 Client for `monero-wallet-rpc`
 // ---------------------------------------------------------------------------

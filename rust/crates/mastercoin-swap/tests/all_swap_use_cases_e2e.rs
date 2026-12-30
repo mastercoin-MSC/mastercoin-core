@@ -126,7 +126,16 @@ fn spawn_mock_monero_rpc_with_confs(
                     let n = s.read(&mut buf).unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]).to_string();
                     calls_bg.lock().unwrap().push(req.clone());
-                    let body = if req.contains(r#""method":"generate_from_keys""#) {
+                    let body = if req.contains(r#""method":"get_address""#) {
+                        format!(
+                            r#"{{"jsonrpc":"2.0","id":"0","result":{{"address":"{}"}}}}"#,
+                            encode_monero_standard_address(
+                                MoneroNetwork::Stagenet,
+                                &[0x11u8; 32],
+                                &[0x22u8; 32]
+                            )
+                        )
+                    } else if req.contains(r#""method":"generate_from_keys""#) {
                         r#"{"jsonrpc":"2.0","id":"0","result":{"address":"5mock","info":"ok"}}"#
                             .to_string()
                     } else if req.contains(r#""method":"refresh""#) {

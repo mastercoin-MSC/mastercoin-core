@@ -21,7 +21,9 @@ use mastercoin_swap::daemon::{
 };
 use mastercoin_swap::dleq::{ed_mul_g_ct, ed_point_to_bytes, ed_reduce_mod_l, U256};
 use mastercoin_swap::journal::{SwapJournal, SwapPhase};
-use mastercoin_swap::monero_leg::{MoneroNetwork, MoneroWalletRpcClient};
+use mastercoin_swap::monero_leg::{
+    encode_monero_standard_address, MoneroNetwork, MoneroWalletRpcClient,
+};
 use mastercoin_swap::secp340::{mul_g_ct, Scalar};
 use mastercoin_swap::taproot_leg::TaprootNetwork;
 use mastercoin_wire::address::{Address, AddressKind, Network};
@@ -160,6 +162,9 @@ fn spawn_mock_btc_and_xmr(
     let btc_bg = btc_state.clone();
     let btc_server = MockHttpServer::start(move |body| {
         let mut st = btc_bg.lock().unwrap();
+        if body.contains(r#""method":"getblockchaininfo""#) {
+            return r#"{"result":{"chain":"regtest","blocks":850000},"error":null,"id":"mastercoin-swap"}"#.to_string();
+        }
         if body.contains(r#""method":"getblockcount""#) {
             return format!(r#"{{"result":{},"error":null,"id":"mastercoin-swap"}}"#, st.height);
         }
@@ -316,6 +321,12 @@ fn spawn_mock_btc_and_xmr(
     let btc_check = btc_state.clone();
     let xmr_server = MockHttpServer::start(move |body| {
         let mut st = xmr_bg.lock().unwrap();
+        if body.contains(r#""get_address""#) {
+            return format!(
+                r#"{{"id":"0","jsonrpc":"2.0","result":{{"address":"{}"}}}}"#,
+                encode_monero_standard_address(MoneroNetwork::Stagenet, &[0x11; 32], &[0x22; 32])
+            );
+        }
         if body.contains(r#""get_height""#) {
             return format!(
                 r#"{{"id":"0","jsonrpc":"2.0","result":{{"height":{}}}}}"#,

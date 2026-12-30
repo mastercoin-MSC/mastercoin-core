@@ -67,6 +67,10 @@ use crate::monero_leg::{
     encode_monero_standard_address, monero_public_from_secret_le, MoneroNetwork,
     MoneroWalletRpcClient,
 };
+use crate::network_gate::{
+    ensure_new_swap_networks_allowed, verify_new_live_swap_nodes, verify_xmr_rpc_network,
+    NEW_MAINNET_SWAP_REFUSAL,
+};
 use crate::omni_leg::{validate_omni_lock_form, validate_timeout_ordering, OmniPropertyLeg};
 use crate::secp340::{
     agg_internal_xonly, bip340_adaptor_complete_agg_internal, bip340_adaptor_extract,
@@ -882,6 +886,10 @@ pub struct MakerSwapState {
     pub live: Option<MakerLiveBackend>,
     pub maker_shielded_wallet: Option<Arc<Mutex<ShieldedWallet>>>,
     shielded_socks5_proxy: Option<String>,
+    /// Recovery-only mode: the daemon may run (including on mainnet) to
+    /// complete or refund swaps that already exist, but it cannot open,
+    /// propose, or newly fund a swap.
+    pub recovery_only: bool,
     /// Serializes multi-step `monero-wallet-rpc` active-wallet sessions (`generate_from_keys` +
     /// `get_transfers` / `sweep_all`) across concurrent HTTP worker threads because a
     /// `monero-wallet-rpc` daemon has only one globally open active wallet at a time.
@@ -909,6 +917,7 @@ impl MakerSwapState {
             config,
             asset_mode: SwapAssetMode::L1Btc,
             live: None,
+            recovery_only: false,
             maker_shielded_wallet: None,
             shielded_socks5_proxy: None,
             xmr_rpc_mutex: Arc::new(Mutex::new(())),
@@ -924,6 +933,7 @@ impl MakerSwapState {
             config,
             asset_mode: SwapAssetMode::L1Btc,
             live: Some(live),
+            recovery_only: false,
             maker_shielded_wallet: None,
             shielded_socks5_proxy: None,
             xmr_rpc_mutex: Arc::new(Mutex::new(())),
@@ -1017,6 +1027,28 @@ impl MakerSwapState {
     pub fn used_spend_pk_registry_full(&self) -> bool {
         self.used_maker_xmr_spend_pks.len() >= MAX_USED_MAKER_SPEND_PKS
             || self.used_proposal_commitments.len() >= MAX_USED_MAKER_SPEND_PKS
+    }
+
+    /// Put this state into recovery-only mode (see
+    /// [`MakerSwapState::recovery_only`]).
+    pub fn with_recovery_only(mut self, recovery_only: bool) -> Self {
+        self.recovery_only = recovery_only;
+        self
+    }
+
+    /// Refusal message when this daemon must not open a new swap:
+    /// recovery-only mode, or a configured mainnet network (refuse new
+    /// mainnet swaps until external audit). `None` when new test-network
+    /// swaps may open.
+    fn new_swap_refusal(&self) -> Option<String> {
+        if self.recovery_only {
+            return Some(format!(
+                "{NEW_MAINNET_SWAP_REFUSAL}: maker is in recovery-only mode"
+            ));
+        }
+        ensure_new_swap_networks_allowed(self.config.btc_network, self.config.xmr_network)
+            .err()
+            .map(|e| e.to_string())
     }
 
     pub fn with_asset_mode(mut self, mode: SwapAssetMode) -> Self {
@@ -1291,7 +1323,49 @@ impl MakerSwapServer {
         Self::start_inner(bind_addr, st)
     }
 
+    /// Start a recovery-only Maker daemon: it may run on any network
+    /// (including mainnet) so existing swaps can complete or refund,
+    /// but it cannot open, propose, or newly fund a swap. Mirrors
+    /// [`MakerSwapServer::start_with_mode`].
+    pub fn start_recovery_only(
+        bind_addr: &str,
+        config: MakerConfig,
+        asset_mode: SwapAssetMode,
+        live: Option<MakerLiveBackend>,
+        maker_shielded_wallet: Option<Arc<Mutex<ShieldedWallet>>>,
+    ) -> Result<Self, SwapError> {
+        let mut st = match live {
+            Some(l) => MakerSwapState::new_with_live(config, l),
+            None => MakerSwapState::new(config),
+        };
+        st.asset_mode = asset_mode;
+        st.recovery_only = true;
+        if let Some(w) = maker_shielded_wallet {
+            st = st.with_shielded_wallet(w);
+        }
+        Self::start_inner(bind_addr, st)
+    }
+
     fn start_inner(bind_addr: &str, initial_state: MakerSwapState) -> Result<Self, SwapError> {
+        // Refuse new mainnet swaps until external audit: a normal
+        // (non-recovery-only) daemon must not start on a configured
+        // mainnet network, and every connected node supplied for live
+        // swaps must verify as the configured test network. Checked
+        // before binding so refusal never leaves a listening daemon.
+        if !initial_state.recovery_only {
+            ensure_new_swap_networks_allowed(
+                initial_state.config.btc_network,
+                initial_state.config.xmr_network,
+            )?;
+            if let Some(live) = &initial_state.live {
+                verify_new_live_swap_nodes(
+                    live.btc_rpc.as_ref(),
+                    initial_state.config.btc_network,
+                    live.xmr_rpc.as_ref(),
+                    initial_state.config.xmr_network,
+                )?;
+            }
+        }
         let listener = TcpListener::bind(bind_addr)
             .map_err(|e| SwapError::Rpc(format!("bind {bind_addr}: {e}")))?;
         let actual_addr = listener
@@ -1458,6 +1532,28 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
     }
     let body = String::from_utf8_lossy(&raw[body_start..body_start + content_len]).to_string();
     let req_line = headers.lines().next().unwrap_or("");
+
+    // Refuse new mainnet swaps until external audit: endpoints that
+    // would open, propose, or newly fund a swap (and the quote that
+    // advertises one) are refused in recovery-only mode or on a
+    // configured mainnet network. Endpoints that complete or refund an
+    // existing swap stay available.
+    let opens_new_swap = req_line.starts_with("GET /swap/quote ")
+        || req_line.starts_with("POST /swap/propose ")
+        || req_line.starts_with("POST /swap/propose_shielded ")
+        || req_line.starts_with("POST /swap/prepare_btc_funding ")
+        || req_line.starts_with("POST /swap/fund_btc ")
+        || req_line.starts_with("POST /swap/lock_shielded ");
+    if opens_new_swap {
+        let refusal = {
+            let st = state.lock().unwrap_or_else(|e| e.into_inner());
+            st.new_swap_refusal()
+        };
+        if let Some(msg) = refusal {
+            write_error(stream, "403 Forbidden", &msg);
+            return;
+        }
+    }
 
     if req_line.starts_with("GET /swap/quote ") {
         let st = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -4216,6 +4312,17 @@ impl TakerSwapClient {
         })
     }
 
+    /// Fetch the maker quote and refuse when it would open a new
+    /// mainnet swap (refuse new mainnet swaps until external audit).
+    /// Every client path that opens or newly funds a swap goes through
+    /// this check before sending its request; read-only and
+    /// completion/refund paths use [`Self::fetch_quote`] directly.
+    fn fetch_quote_for_new_swap(&self) -> Result<MakerQuote, SwapError> {
+        let quote = self.fetch_quote()?;
+        ensure_new_swap_networks_allowed(quote.btc_network, quote.xmr_network)?;
+        Ok(quote)
+    }
+
     /// Submit `(T_secp, T_ed, dleq_proof, claim_sighash, taker_refund_xonly)`
     /// to `POST /swap/propose`. `swap_id` here is the taker proposal
     /// commitment ([`compute_swap_id`]); the response carries the
@@ -4234,6 +4341,7 @@ impl TakerSwapClient {
         claim_sighash: &[u8; 32],
         taker_refund_xonly: &[u8; 32],
     ) -> Result<SwapProposalResponse, SwapError> {
+        let _ = self.fetch_quote_for_new_swap()?;
         let dleq_bytes = encode_dleq_proof(proof)?;
         let req_body = format!(
             r#"{{"swap_id":"{}","t_secp":"{}","t_ed":"{}","dleq_hex":"{}","claim_sighash":"{}","taker_refund_xonly":"{}"}}"#,
@@ -4379,6 +4487,7 @@ impl TakerSwapClient {
     /// Ask Maker to prepare (build, fund with lockUnspents, and sign WITHOUT broadcasting)
     /// a non-malleable SegWit BTC funding transaction via `POST /swap/prepare_btc_funding`.
     pub fn prepare_btc_funding(&self, swap_id: &[u8; 32]) -> Result<BtcFundingReceipt, SwapError> {
+        let _ = self.fetch_quote_for_new_swap()?;
         let req_body = format!(r#"{{"swap_id":"{}"}}"#, hex::encode(swap_id));
         let (code, body) = self.http_call("POST", "/swap/prepare_btc_funding", Some(&req_body))?;
         if code != 200 {
@@ -4407,6 +4516,7 @@ impl TakerSwapClient {
     /// Request Maker to broadcast the prepared Taproot P2TR funding tx via `POST /swap/fund_btc`
     /// (succeeds only after `POST /swap/refund_presig` has verified Taker's refund adaptor).
     pub fn request_btc_funding(&self, swap_id: &[u8; 32]) -> Result<BtcFundingReceipt, SwapError> {
+        let _ = self.fetch_quote_for_new_swap()?;
         let req_body = format!(r#"{{"swap_id":"{}"}}"#, hex::encode(swap_id));
         let (code, body) = self.http_call("POST", "/swap/fund_btc", Some(&req_body))?;
         if code != 200 {
@@ -4580,6 +4690,15 @@ impl TakerSwapClient {
                 "maker quote is not in l1_btc swap mode".to_string(),
             ));
         }
+        // Refuse new mainnet swaps until external audit, checking the
+        // connected nodes' actual chains (fail-closed when unverifiable).
+        ensure_new_swap_networks_allowed(quote.btc_network, quote.xmr_network)?;
+        verify_new_live_swap_nodes(
+            Some(&params.btc_rpc),
+            quote.btc_network,
+            Some(&params.xmr_rpc),
+            quote.xmr_network,
+        )?;
         validate_timeout_ordering(quote.csv_refund_blocks, params.xmr_min_confs)?;
         if params.btc_fee_sats < 141
             || quote.btc_amount_sats.saturating_sub(params.btc_fee_sats) < 546
@@ -4944,6 +5063,7 @@ impl TakerSwapClient {
         proof: &CrossCurveDLEQProof,
         taker_msc1_address: &str,
     ) -> Result<ShieldedSwapProposalResponse, SwapError> {
+        let _ = self.fetch_quote_for_new_swap()?;
         let dleq_bytes = encode_dleq_proof(proof)?;
         let req_body = format!(
             r#"{{"t_secp":"{}","t_ed":"{}","dleq_hex":"{}","taker_msc1_address":"{}"}}"#,
@@ -5010,6 +5130,7 @@ impl TakerSwapClient {
         proposal_id: &[u8; 32],
         xmr_restore_height: Option<u64>,
     ) -> Result<ShieldedSwapLockResponse, SwapError> {
+        let _ = self.fetch_quote_for_new_swap()?;
         let height_field = match xmr_restore_height {
             Some(h) => format!(r#","xmr_restore_height":{h}"#),
             None => String::new(),
@@ -5100,6 +5221,12 @@ impl TakerSwapClient {
             ));
         };
 
+        // Refuse new mainnet swaps until external audit, checking the
+        // connected XMR node's actual network when one is supplied.
+        ensure_new_swap_networks_allowed(quote.btc_network, quote.xmr_network)?;
+        if let Some(xmr_rpc) = taker_xmr_rpc {
+            verify_xmr_rpc_network(xmr_rpc, quote.xmr_network)?;
+        }
         let (trusted_pool_addr, trusted_socks5, taker_msc1) = {
             let mut w = taker_wallet.lock().unwrap_or_else(|e| e.into_inner());
             if &w.pool_addr != pool_addr {
@@ -5244,6 +5371,9 @@ impl TakerSwapClient {
         assert_eq!(p_secp, t_secp);
         assert_eq!(p_ed, t_ed);
 
+        // Refuse new mainnet swaps until external audit (the propose
+        // below re-checks against a fresh quote as well).
+        ensure_new_swap_networks_allowed(quote.btc_network, quote.xmr_network)?;
         let swap_id = compute_swap_id(&t_secp, &t_ed, &claim_sighash);
         // 737-F2: this convenience flow settles by claim immediately, so
         // it binds a fresh ephemeral taker refund key into the dual-key

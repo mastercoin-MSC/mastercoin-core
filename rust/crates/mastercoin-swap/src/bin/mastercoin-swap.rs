@@ -31,6 +31,10 @@ use mastercoin_swap::live::{resume_swap_from_journal, DEFAULT_BTC_SWEEP_MIN_CONF
 use mastercoin_swap::monero_leg::{
     encode_monero_standard_address, MoneroNetwork, MoneroWalletRpcClient,
 };
+use mastercoin_swap::network_gate::{
+    ensure_new_swap_networks_allowed, parse_btc_network, parse_xmr_network,
+    NEW_MAINNET_SWAP_REFUSAL,
+};
 use mastercoin_swap::private_link::{
     load_or_create_identity_key, xonly_pubkey_from_scalar, MastercoinConnectLink,
     PrivacyTransportPolicy, PrivateLinkClient, PrivateLinkServer,
@@ -102,9 +106,10 @@ USAGE:\n\
                               [--csv-blocks 144] [--network signet|mainnet|regtest] [--xmr-network stagenet|mainnet|testnet]\n\
                               [--journal-dir <dir>] [--btc-rpc <host:port>] [--btc-auth <u:p>]\n\
                               [--xmr-rpc <host:port>] [--xmr-auth <u:p>] [--xmr-claim-dest <addr>]\n\
-                              [--btc-min-confs 6] [--xmr-min-confs 10] [--socks5 <host:port>]\n\
+                              [--btc-min-confs 6] [--xmr-min-confs 10] [--socks5 <host:port>] [--recovery-only]\n\
       Start an interactive Maker coordination daemon for L1 BTC <-> XMR, L1 Omni/MSC <-> XMR, or\n\
-      Shielded Asset (0=sBTC, 1=sMSC, 31=sUSDT, #N=Smart Property) <-> XMR.\n\n\
+      Shielded Asset (0=sBTC, 1=sMSC, 31=sUSDT, #N=Smart Property) <-> XMR. New mainnet swaps are\n\
+      refused until external audit; --recovery-only runs only to complete or refund existing swaps.\n\n\
   mastercoin-swap quote --maker <host:port> [--socks5 <127.0.0.1:9050>]\n\
       Fetch and display a Maker's live BTC/Omni/Shielded <-> XMR quote (protocol_fee_msc: 0).\n\n\
   mastercoin-swap taker-swap --maker <host:port> [--socks5 <127.0.0.1:9050>] [--journal-dir <dir>]\n\
@@ -204,21 +209,16 @@ fn load_seed_from_flags(
     res
 }
 
-fn parse_btc_net(s: Option<&str>) -> TaprootNetwork {
-    match s.unwrap_or("signet") {
-        "mainnet" | "main" => TaprootNetwork::Mainnet,
-        "testnet" | "test" => TaprootNetwork::Testnet,
-        "regtest" => TaprootNetwork::Regtest,
-        _ => TaprootNetwork::Signet,
-    }
+fn parse_btc_net(s: Option<&str>) -> Result<TaprootNetwork, String> {
+    // Strict parsing: unknown --network values are an error, never a
+    // silent fallback to signet.
+    parse_btc_network(s.unwrap_or("signet")).map_err(|e| e.to_string())
 }
 
-fn parse_xmr_net(s: Option<&str>) -> MoneroNetwork {
-    match s.unwrap_or("stagenet") {
-        "mainnet" | "main" => MoneroNetwork::Mainnet,
-        "testnet" | "test" => MoneroNetwork::Testnet,
-        _ => MoneroNetwork::Stagenet,
-    }
+fn parse_xmr_net(s: Option<&str>) -> Result<MoneroNetwork, String> {
+    // Strict parsing: unknown --xmr-network values are an error, never
+    // a silent fallback to stagenet.
+    parse_xmr_network(s.unwrap_or("stagenet")).map_err(|e| e.to_string())
 }
 
 fn parse_hex32(s: &str, label: &str) -> Result<[u8; 32], String> {
@@ -264,8 +264,8 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "keygen" => {
-            let btc_net = parse_btc_net(flag_value(rest, "--network").as_deref());
-            let xmr_net = parse_xmr_net(flag_value(rest, "--xmr-network").as_deref());
+            let btc_net = parse_btc_net(flag_value(rest, "--network").as_deref())?;
+            let xmr_net = parse_xmr_net(flag_value(rest, "--xmr-network").as_deref())?;
             let ctx = flag_value(rest, "--context")
                 .unwrap_or_else(|| "mastercoin-swap:stage-d:signet-stagenet".to_string());
 
@@ -311,7 +311,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 .ok_or("missing --csv-blocks <u32>")?
                 .parse()
                 .map_err(|_| "invalid --csv-blocks integer")?;
-            let net = parse_btc_net(flag_value(rest, "--network").as_deref());
+            let net = parse_btc_net(flag_value(rest, "--network").as_deref())?;
 
             let internal_x = parse_hex32(&internal_hex, "--internal-xonly")?;
             let refund_x = parse_hex32(&refund_hex, "--refund-xonly")?;
@@ -453,7 +453,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 Some(s) => s.parse().map_err(|_| "invalid --csv-blocks integer")?,
                 None => DEFAULT_BTC_EVM_CSV_BLOCKS,
             };
-            let btc_network = parse_btc_net(flag_value(rest, "--network").as_deref());
+            let btc_network = parse_btc_net(flag_value(rest, "--network").as_deref())?;
             let now_unix = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
@@ -578,8 +578,16 @@ fn run(args: &[String]) -> Result<(), String> {
                 Some(s) => s.parse().map_err(|_| "invalid --csv-blocks integer")?,
                 None => 144,
             };
-            let btc_network = parse_btc_net(flag_value(rest, "--network").as_deref());
-            let xmr_network = parse_xmr_net(flag_value(rest, "--xmr-network").as_deref());
+            let btc_network = parse_btc_net(flag_value(rest, "--network").as_deref())?;
+            let xmr_network = parse_xmr_net(flag_value(rest, "--xmr-network").as_deref())?;
+            // Refuse new mainnet swaps until external audit. With
+            // --recovery-only the daemon runs only to complete or
+            // refund existing swaps and cannot open new ones.
+            let recovery_only = rest.iter().any(|a| a == "--recovery-only");
+            if !recovery_only {
+                ensure_new_swap_networks_allowed(btc_network, xmr_network)
+                    .map_err(|e| e.to_string())?;
+            }
             let context = flag_value(rest, "--context")
                 .unwrap_or_else(|| "mastercoin-swap:stage-d:v1".to_string());
 
@@ -745,13 +753,23 @@ fn run(args: &[String]) -> Result<(), String> {
                 None
             };
 
-            let server = MakerSwapServer::start_with_mode(
-                &bind,
-                cfg,
-                asset_mode,
-                live_opt,
-                maker_shielded_wallet,
-            )
+            let server = if recovery_only {
+                MakerSwapServer::start_recovery_only(
+                    &bind,
+                    cfg,
+                    asset_mode,
+                    live_opt,
+                    maker_shielded_wallet,
+                )
+            } else {
+                MakerSwapServer::start_with_mode(
+                    &bind,
+                    cfg,
+                    asset_mode,
+                    live_opt,
+                    maker_shielded_wallet,
+                )
+            }
             .map_err(|e| e.to_string())?;            println!(
                 "{{\"status\":\"listening\",\"bind\":\"{}\",\"protocol_fee_msc\":0}}",
                 cli_json_escape(&server.bind_addr)
@@ -817,6 +835,12 @@ fn run(args: &[String]) -> Result<(), String> {
                 client = client.with_socks5_proxy(proxy.clone());
             }
             let preview_quote = client.fetch_quote().map_err(|e| e.to_string())?;
+            // Refuse new mainnet swaps until external audit.
+            ensure_new_swap_networks_allowed(
+                preview_quote.btc_network,
+                preview_quote.xmr_network,
+            )
+            .map_err(|e| e.to_string())?;
             if let SwapAssetMode::ShieldedPool { .. } = preview_quote.asset_mode {
                 // Fail closed unless Taker explicitly pins their trusted `--shielded-pool` + `--expected-pool-id`
                 // AND supplies a persistent wallet seed (never generating an unsaved ephemeral seed!).
@@ -1048,6 +1072,18 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "shielded-dex-swap" => {
+            // Refuse new mainnet swaps until external audit. This
+            // command opens a new live swap and the connected chain
+            // cannot be verified from its arguments, so it fails
+            // closed like the other new-swap commands.
+            // Kept as a named gate so the command body below stays
+            // compiled and can be re-enabled after the audit.
+            const REFUSE_NEW_SHIELDED_DEX_SWAP: bool = true;
+            if REFUSE_NEW_SHIELDED_DEX_SWAP {
+                return Err(format!(
+                    "{NEW_MAINNET_SWAP_REFUSAL}: shielded-dex-swap opens a new live swap"
+                ));
+            }
             let pool = flag_value(rest, "--pool").ok_or("missing --pool <host:port>")?;
             let maker_asset_id: u32 = flag_value(rest, "--maker-asset-id")
                 .ok_or("missing --maker-asset-id <u32>")?
