@@ -324,8 +324,9 @@ bool COmniValidationInterface::SyncToTip(int loadedBlock)
         nTxsFoundTotal += nTxsFoundInBlock;
         nTxsTotal += nTxNum;
         EndProcessTx(pblockindex, nTxsFoundInBlock);
-        // SyncToTip does not call BlockCached. Trim only when this block is a
-        // strict ancestor of the flushed coins DB best block.
+        // SyncToTip does not call BlockCached. BoundCacheBelowTip trims only
+        // when the cache was built from the snapshot GetCoin reads, that
+        // snapshot's best block is active, and this block is a strict ancestor.
         pCoinsCache->BoundCacheBelowTip(pblockindex);
     }
 
@@ -643,6 +644,11 @@ void COmniValidationInterface::BlockDisconnected(const std::shared_ptr<const CBl
     PrintToLog("%s Omni Core handler: height: %d\n", __func__, pindex->nHeight);
 
     LOCK(cs_tally);
+
+    // Disconnect restores spent coins into cacheCoins. Those coins may be
+    // absent from the snapshot, so the cache is no longer a forward build
+    // from that snapshot and must not be trimmed until it is rebuilt.
+    pCoinsCache->MarkCacheInconsistent();
 
     for (auto i = 0u; i < block->vtx.size(); ++i) {
         auto& tx = block->vtx[i];

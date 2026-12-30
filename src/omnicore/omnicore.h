@@ -197,8 +197,8 @@ bool ProcessTransaction(CCoinsViewCache& view, const CTransaction& tx, unsigned 
 /** Retrieve a coin for a giving input */
 bool GetCoin(const COutPoint& outpoint, Coin& coin);
 
-/** Block index for hash, or nullptr if the chain manager is not ready. */
-const CBlockIndex* OmniBlockIndex(const uint256& hash);
+/** Active-chain block index for hash, or nullptr if missing or not active. */
+const CBlockIndex* OmniActiveChainBlockIndex(const uint256& hash);
 
 /**
  * Load undo data for a confirmed block before Omni parses its transactions.

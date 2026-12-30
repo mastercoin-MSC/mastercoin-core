@@ -7,13 +7,18 @@
 A -startclean replay of an already-synced chain parses below the Bitcoin tip.
 BlockCached does not clear the in-memory coins cache on that path, so the
 cache used to grow with every historical output. The cache is trimmed only
-when SyncToTip finishes a block that is a strict ancestor of the flushed
-coins DB best block. Spent inputs that miss the trimmed cache must still
-resolve from block undo data, including a spend of an output created earlier
-in the same block, and a restart that resumes catch-up mid-chain.
+when SyncToTip finishes a block, the cache was built from the snapshot
+GetCoin reads, that snapshot's best block is on the active chain, and the
+finished block is a strict ancestor of that snapshot best block. Spent
+inputs that miss the trimmed cache must still resolve from block undo data,
+including a spend of an output created earlier in the same block, and a
+restart that resumes catch-up mid-chain.
 
 Normal block connection must not trim, even when the flushed DB lags the tip.
 Unconfirmed mempool decode and raw decode must still resolve inputs.
+A reorg that leaves coinsDB naming an orphaned block must not trim during
+the rewind replay, and an unconfirmed spend of a restored plain output must
+still decode.
 
 -txindex stays off. The hidden -omnidebugcoinscachelimit override forces
 eviction on a short regtest chain. Limit 0 makes cross-block eviction
@@ -31,10 +36,13 @@ CACHE_LIMIT = 0
 
 class OmniCoinsCacheBoundTest(BitcoinTestFramework):
     def set_test_params(self):
-        self.num_nodes = 1
+        self.num_nodes = 2
         self.setup_clean_chain = True
         # Default -txindex is off. Do not enable it.
-        self.extra_args = [["-omniactivationallowsender=any"]]
+        self.extra_args = [
+            ["-omniactivationallowsender=any"],
+            ["-omniactivationallowsender=any"],
+        ]
 
     def mine(self, node, nblocks, address):
         node.generatetoaddress(nblocks, address, invalid_call=False)
@@ -286,6 +294,93 @@ class OmniCoinsCacheBoundTest(BitcoinTestFramework):
         assert_equal(node.omni_getbalance(recv_same, 1)["balance"], recv_same_after)
         assert_equal(node.omni_gettransaction(tx_late)["valid"], True)
         assert_equal(late_block, node.getblockhash(skip_height))
+
+        self.log.info("Reorg after a flushed spend must not evict the restored plain output")
+        # 21836f88 trimmed whenever the parsed block was a strict ancestor of
+        # coinsDB.GetBestBlock(), including an orphaned flushed block. That
+        # replay emptied the cache and unbound decode of the restored output
+        # failed. The snapshot best block must be active, so this replay must
+        # not trim and the restored output must still decode.
+        self.connect_nodes(0, 1)
+        self.sync_all()
+        self.restart_node(0, extra_args=[
+            "-omniactivationallowsender=any",
+            "-omnidebugcoinscachelimit=%d" % CACHE_LIMIT,
+        ])
+        node = self.nodes[0]
+        peer = self.nodes[1]
+        node.loadwallet("w0")
+        if "w1" not in peer.listwallets():
+            peer.createwallet(wallet_name="w1", descriptors=True)
+        self.connect_nodes(0, 1)
+        self.sync_all()
+        node.syncwithvalidationinterfacequeue()
+        node.sendtoaddress(holder, 1.75)
+        self.mine(node, 1, miner)
+        self.sync_all()
+        node.syncwithvalidationinterfacequeue()
+        plain_reorg = self.find_unspent(node, holder, 1.75)
+        assert plain_reorg is not None
+        # Leave the peer on the chain where the plain output is still unspent.
+        self.disconnect_nodes(0, 1)
+        spend_raw = node.createrawtransaction(
+            [{"txid": plain_reorg["txid"], "vout": plain_reorg["vout"]}],
+            {miner: float(plain_reorg["amount"]) - 0.0001},
+        )
+        spend_signed = node.signrawtransactionwithwallet(spend_raw)
+        assert_equal(spend_signed["complete"], True)
+        node.sendrawtransaction(spend_signed["hex"])
+        spent_block = node.generatetoaddress(1, miner, invalid_call=False)[0]
+        node.syncwithvalidationinterfacequeue()
+        assert self.find_unspent(node, holder, 1.75) is None
+        # Shutdown flushes coinsDB at the spending tip, which erases the output.
+        self.restart_node(0, extra_args=[
+            "-omniactivationallowsender=any",
+            "-omnidebugcoinscachelimit=%d" % CACHE_LIMIT,
+        ])
+        node = self.nodes[0]
+        node.loadwallet("w0")
+        node.syncwithvalidationinterfacequeue()
+        reorg_trims = self.trim_count(node)
+        peer_miner = peer.getnewaddress(address_type="legacy")
+        peer.generatetoaddress(2, peer_miner, invalid_call=False)
+        self.connect_nodes(0, 1)
+        # The orphaned plain spend returns to node 0's mempool and is absent
+        # on the peer, so sync blocks only.
+        self.sync_blocks()
+        node.syncwithvalidationinterfacequeue()
+        assert node.getbestblockhash() != spent_block
+        assert_equal(node.getbestblockhash(), peer.getbestblockhash())
+        # The flushed spending block is orphaned. Under 21836f88 every common
+        # ancestor was still a strict ancestor of that flushed block, so the
+        # limit-0 replay trimmed the restored output out of the cache.
+        assert_equal(node.getblock(spent_block)["confirmations"], -1)
+        # The orphaned plain spend is back in the mempool, so listunspent hides
+        # the restored output. The chainstate coin itself must still be unspent.
+        chain_coin = node.gettxout(plain_reorg["txid"], plain_reorg["vout"], False)
+        assert chain_coin is not None
+        restored = {
+            "txid": plain_reorg["txid"],
+            "vout": plain_reorg["vout"],
+            "scriptPubKey": chain_coin["scriptPubKey"]["hex"],
+            "amount": chain_coin["value"],
+        }
+        # Replace the orphaned plain spend so the Omni transaction can enter
+        # the mempool. A higher fee is required for BIP125 replacement.
+        pending_reorg = self.spend_amount(node, restored, recv_cross, holder, "1", "0.0005")
+        pending_reorg_raw = node.getrawtransaction(pending_reorg)
+        assert_equal(node.omni_gettransaction(pending_reorg)["txid"], pending_reorg)
+        assert_equal(node.omni_getpayload(pending_reorg)["payload"], node.omni_createpayload_simplesend(1, "1"))
+        assert_equal(node.omni_decodetransaction(pending_reorg_raw)["txid"], pending_reorg)
+        pending_ids = [entry["txid"] for entry in node.omni_listpendingtransactions()]
+        assert pending_reorg in pending_ids
+        # The rewind replay must not trim: the flushed best block is orphaned,
+        # and the disconnect marked the cache inconsistent with the snapshot.
+        assert_equal(self.trim_count(node), reorg_trims)
+        self.mine(node, 1, miner)
+        node.syncwithvalidationinterfacequeue()
+        assert_equal(node.omni_gettransaction(pending_reorg)["valid"], True)
+        assert_equal(node.getindexinfo(), {})
 
 
 if __name__ == "__main__":

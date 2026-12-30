@@ -27,9 +27,15 @@ size_t OmniCoinsCacheLimit()
 }
 } // namespace
 
+namespace {
+//! Chainstate DB key for the flushed best block. Must match src/txdb.cpp.
+constexpr uint8_t DB_BEST_BLOCK{'B'};
+} // namespace
+
 COmniCoinsCache::COmniCoinsCache(CCoinsViewDB& db, const fs::path& path, bool fWipe) : coinsDB(db)
 {
     UpdateSnapshot();
+    cacheBuiltFromSnapshot = true;
     leveldb::Status status = Open(path, fWipe);
     PrintToConsole("Loading coins cache database: %s\n", status.ToString());
 }
@@ -40,6 +46,12 @@ void COmniCoinsCache::UpdateSnapshot()
         coinsDB.m_db->pdb->ReleaseSnapshot(snapshot);
     }
     snapshot = coinsDB.m_db->pdb->GetSnapshot();
+    snapshotBestBlock.SetNull();
+    if (snapshot != nullptr) {
+        // Read through this snapshot so the watermark matches the coins
+        // GetCoin will see, even if the live DB has flushed further.
+        coinsDB.m_db->Read(DB_BEST_BLOCK, snapshotBestBlock, snapshot);
+    }
 }
 
 COmniCoinsCache::~COmniCoinsCache()
@@ -123,27 +135,30 @@ void COmniCoinsCache::BlockCached(const CBlockIndex* pindex)
     if (pindex->GetBlockHash() == coinsDB.GetBestBlock()) {
         UpdateSnapshot();
         cacheCoins.clear();
+        cacheBuiltFromSnapshot = snapshotBestBlock == pindex->GetBlockHash();
     }
+}
+
+void COmniCoinsCache::MarkCacheInconsistent()
+{
+    cacheBuiltFromSnapshot = false;
 }
 
 void COmniCoinsCache::BoundCacheBelowTip(const CBlockIndex* pindex)
 {
-    if (pindex == nullptr) {
+    if (pindex == nullptr || !cacheBuiltFromSnapshot || snapshotBestBlock.IsNull()) {
         return;
     }
-    // coinsDB.GetBestBlock() is the flushed LevelDB watermark, which can lag
-    // the in-memory chainstate tip. Evict only when this block is a strict
-    // ancestor of that flushed block. Otherwise an unspent output may exist
-    // only in cacheCoins, and mempool or raw decode cannot read undo data.
-    const uint256 flushed_hash = coinsDB.GetBestBlock();
-    if (flushed_hash.IsNull() || pindex->GetBlockHash() == flushed_hash) {
+    if (pindex->GetBlockHash() == snapshotBestBlock) {
         return;
     }
-    const CBlockIndex* pflushed = OmniBlockIndex(flushed_hash);
-    if (pflushed == nullptr || pindex->nHeight >= pflushed->nHeight) {
+    // The snapshot best block must still be on the active chain. After a
+    // reorg the live DB, and a snapshot taken from it, can name an orphan.
+    const CBlockIndex* psnapshot = OmniActiveChainBlockIndex(snapshotBestBlock);
+    if (psnapshot == nullptr || pindex->nHeight >= psnapshot->nHeight) {
         return;
     }
-    if (pflushed->GetAncestor(pindex->nHeight) != pindex) {
+    if (psnapshot->GetAncestor(pindex->nHeight) != pindex) {
         return;
     }
     const size_t limit = OmniCoinsCacheLimit();
@@ -163,4 +178,5 @@ void COmniCoinsCache::Clear()
     CDBBase::Clear();
     UpdateSnapshot();
     cacheCoins.clear();
+    cacheBuiltFromSnapshot = true;
 }

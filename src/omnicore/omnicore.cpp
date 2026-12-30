@@ -2351,13 +2351,17 @@ bool GetTransaction(const uint256& hash, CTransactionRef& txOut, int& blockHeigh
     return txOut || pDbTransaction->GetTransaction(hash, txOut, blockHeight);
 }
 
-const CBlockIndex* OmniBlockIndex(const uint256& hash)
+const CBlockIndex* OmniActiveChainBlockIndex(const uint256& hash)
 {
-    if (g_omni_chainman == nullptr) {
+    if (g_omni_chainman == nullptr || hash.IsNull()) {
         return nullptr;
     }
     LOCK(cs_main);
-    return g_omni_chainman->m_blockman.LookupBlockIndex(hash);
+    const CBlockIndex* pindex = g_omni_chainman->m_blockman.LookupBlockIndex(hash);
+    if (pindex == nullptr || !g_omni_chainman->ActiveChain().Contains(pindex)) {
+        return nullptr;
+    }
+    return pindex;
 }
 
 bool GetCoin(const COutPoint& outpoint, Coin& coin)
