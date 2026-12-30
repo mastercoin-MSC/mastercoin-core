@@ -3906,8 +3906,29 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 write_error(stream, "503 Service Unavailable", "maker shielded wallet not attached");
                 return;
             }
-            if st.records.contains_key(&proposal_id) || st.records.values().any(|r| r.t_secp == t_secp) {
-                write_error(stream, "409 Conflict", "duplicate t_secp adaptor proposal");
+            if st.records.contains_key(&proposal_id)
+                || st.used_proposal_commitments.contains(&proposal_id)
+            {
+                write_error(stream, "409 Conflict", "duplicate swap_id");
+                return;
+            }
+            if st.used_t_secp.contains(&t_secp)
+                || st.used_t_ed.contains(&t_ed)
+                || st.records.values().any(|r| r.t_secp == t_secp || r.t_ed == t_ed)
+            {
+                write_error(
+                    stream,
+                    "409 Conflict",
+                    "adaptor point (t_secp/t_ed) already used by another swap",
+                );
+                return;
+            }
+            if st.used_spend_pk_registry_full() {
+                write_error(
+                    stream,
+                    "503 Service Unavailable",
+                    "maker spend-share registry capacity reached",
+                );
                 return;
             }
             (
@@ -3944,8 +3965,29 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         //    Maker only locks shielded funds on `POST /swap/lock_shielded` AFTER verifying
         //    confirmed Monero funding at `xmr_lock_addr` via `monero-wallet-rpc`.
         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.records.contains_key(&proposal_id) || st.records.values().any(|r| r.t_secp == t_secp) {
-            write_error(stream, "409 Conflict", "duplicate t_secp adaptor proposal");
+        if st.records.contains_key(&proposal_id)
+            || st.used_proposal_commitments.contains(&proposal_id)
+        {
+            write_error(stream, "409 Conflict", "duplicate swap_id");
+            return;
+        }
+        if st.used_t_secp.contains(&t_secp)
+            || st.used_t_ed.contains(&t_ed)
+            || st.records.values().any(|r| r.t_secp == t_secp || r.t_ed == t_ed)
+        {
+            write_error(
+                stream,
+                "409 Conflict",
+                "adaptor point (t_secp/t_ed) already used by another swap",
+            );
+            return;
+        }
+        if st.used_spend_pk_registry_full() {
+            write_error(
+                stream,
+                "503 Service Unavailable",
+                "maker spend-share registry capacity reached",
+            );
             return;
         }
         if !st.ensure_capacity() {
@@ -4035,6 +4077,9 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             );
             return;
         }
+        st.used_proposal_commitments.insert(proposal_id);
+        st.used_t_secp.insert(t_secp);
+        st.used_t_ed.insert(t_ed);
         st.records.insert(proposal_id, rec);
 
         let mut resp = format!(

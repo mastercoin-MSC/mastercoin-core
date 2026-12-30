@@ -1344,7 +1344,7 @@ impl CounterpartySettlementAdapter for EvmAdapter {
                 "EVM swap is not active at '{tag}' block (stage={stage:?})"
             )));
         }
-        if finalized_blk.timestamp.saturating_add(MIN_XMR_LOCK_LEAD_SECS) > p.t0 {
+        if p.t0 < finalized_blk.timestamp || p.t0 - finalized_blk.timestamp < MIN_XMR_LOCK_LEAD_SECS {
             return Err(SwapError::InvalidState(format!(
                 "insufficient lead time before t0={} at finalized timestamp {}",
                 p.t0, finalized_blk.timestamp
@@ -1355,7 +1355,7 @@ impl CounterpartySettlementAdapter for EvmAdapter {
         } else {
             300
         };
-        if finalized_blk.timestamp.saturating_add(min_claim_window) > p.t1 {
+        if p.t1 < finalized_blk.timestamp || p.t1 - finalized_blk.timestamp < min_claim_window {
             return Err(SwapError::InvalidState(format!(
                 "insufficient claim window before t1={} at finalized timestamp {} (need {min_claim_window}s)",
                 p.t1, finalized_blk.timestamp

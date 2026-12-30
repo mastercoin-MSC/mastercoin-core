@@ -400,10 +400,6 @@ impl SolanaRpcClient {
         })
     }
 
-    pub fn get_account_data_hex(&self, pda_base58: &str) -> Result<Vec<u8>, SwapError> {
-        Ok(self.get_account_info_verified(pda_base58)?.data)
-    }
-
     pub fn send_transaction(&self, wire_tx: &[u8]) -> Result<String, SwapError> {
         let b64 = base64_encode(wire_tx);
         let params = format!(r#"["{b64}",{{"encoding":"base64"}}]"#);
@@ -486,7 +482,10 @@ impl SolanaAdapter {
         crate::dleq::ed_bytes_to_point(&p.refund_pk_ed).map_err(|e| {
             SwapError::InvalidProof(format!("Solana refund_pk_ed invalid/torsion point: {e}"))
         })?;
-        if p.t1 < p.t0.saturating_add(SOLANA_MIN_TIMEOUT_DELTA_SECS) {
+        // Subtraction form (matching EvmAdapter::validate_params), so a
+        // zero-length claim window at `t0 >= u64::MAX - 299, t1 == u64::MAX`
+        // is refused instead of saturating to `u64::MAX`.
+        if p.t1 < p.t0 || p.t1 - p.t0 < SOLANA_MIN_TIMEOUT_DELTA_SECS {
             return Err(SwapError::InvalidState(
                 "Solana t1 must be >= t0 + 300 seconds".into(),
             ));
@@ -578,13 +577,13 @@ impl CounterpartySettlementAdapter for SolanaAdapter {
             });
         }
         let block_time = rpc.get_block_time(finalized_slot)?;
-        if block_time.saturating_add(SOLANA_MIN_XMR_LOCK_LEAD_SECS) > p.t0 {
+        if p.t0 < block_time || p.t0 - block_time < SOLANA_MIN_XMR_LOCK_LEAD_SECS {
             return Err(SwapError::InvalidState(format!(
                 "insufficient lead time before t0={} at finalized blockTime {}",
                 p.t0, block_time
             )));
         }
-        if block_time.saturating_add(SOLANA_MIN_TIMEOUT_DELTA_SECS) > p.t1 {
+        if p.t1 < block_time || p.t1 - block_time < SOLANA_MIN_TIMEOUT_DELTA_SECS {
             return Err(SwapError::InvalidState(format!(
                 "insufficient claim window before t1={} at finalized blockTime {}",
                 p.t1, block_time
@@ -738,12 +737,40 @@ impl CounterpartySettlementAdapter for SolanaAdapter {
         h: &SolanaLockHandle,
     ) -> Result<CounterpartySettlementStatus, SwapError> {
         self.validate_params(p)?;
+        let expected_id = compute_solana_swap_id(p);
+        let expected_pda = derive_solana_escrow_pda(&self.program_id, &expected_id);
+        if h.swap_id != expected_id || h.escrow_pda != expected_pda {
+            return Err(SwapError::InvalidProof(
+                "Solana handle swap_id or escrow_pda mismatch".into(),
+            ));
+        }
         let rpc = self.rpc();
         let finalized_slot = rpc.get_slot_finalized()?;
         let block_time = rpc.get_block_time(finalized_slot)?;
         let pda_b58 = mastercoin_wire::base58::encode(&h.escrow_pda);
-        let raw_acc = rpc.get_account_data_hex(&pda_b58)?;
-        let acc = SolanaEscrowAccount::decode(&raw_acc)?;
+        let expected_owner_b58 = mastercoin_wire::base58::encode(&self.program_id);
+        let info = rpc.get_account_info_verified(&pda_b58)?;
+        if info.owner != expected_owner_b58 {
+            return Err(SwapError::InvalidProof(format!(
+                "Solana escrow account owner '{}' != expected program_id '{}'",
+                info.owner, expected_owner_b58
+            )));
+        }
+        let acc = SolanaEscrowAccount::decode(&info.data)?;
+        if acc.swap_id != expected_id
+            || acc.depositor != p.depositor
+            || acc.recipient != p.recipient
+            || acc.mint != p.mint
+            || acc.amount_atomic < p.amount_atomic
+            || acc.claim_pk_ed != p.claim_pk_ed
+            || acc.refund_pk_ed != p.refund_pk_ed
+            || acc.t0 != p.t0
+            || acc.t1 != p.t1
+        {
+            return Err(SwapError::InvalidProof(
+                "on-chain Solana escrow PDA fields do not match lock params".into(),
+            ));
+        }
         let confs = finalized_slot.saturating_sub(h.lock_slot).saturating_add(1);
 
         match acc.stage {
