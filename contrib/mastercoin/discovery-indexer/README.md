@@ -10,9 +10,9 @@ client verifies signatures, GTIN routing and Merkle roots locally.
 
 | File | Role |
 |---|---|
-| `catalog_crawler.py` | Parses/validates `.well-known/mastercoin-catalog.json` manifests and item feeds: strict SSRF guard, canonical bounds, GTIN-14 shard bucket, ZIP-3/geohash validation, Merkle-root verification, monotonic revision per `merchant_pubkey`. |
+| `catalog_crawler.py` | Parses/validates `.well-known/mastercoin-catalog.json` manifests and item feeds: strict SSRF guard (no HTTP redirects, DNS resolution & IP pinning, strict lowercase public DNS labels, no userinfo/path traversal, explicit `.onion:port`), canonical bounds, GS1 Mod-10 GTIN-14 shard bucket, ZIP-3/geohash validation, RFC 9162 domain-separated Merkle verification, origin-bound monotonic revision tracking. |
 | `indexer_node.py` | `DiscoveryIndexerServer(ThreadingHTTPServer)`: `GET /api/v1/announce`, `POST /api/v1/ingest`, `POST /api/v1/query`. |
-| `test_discovery_indexer.py` | `unittest` suite (SSRF, manifest, sharding, tombstones, quota/PoW, HTTP framing/CSRF/auth/concurrency, teardown). |
+| `test_discovery_indexer.py` | `unittest` suite (SSRF/redirects/DNS pinning, GS1 GTIN-14, RFC 9162 Merkle, origin hijack, cross-seller isolation, PoW anti-replay, atomic manifest rollback, HTTP/1.1 anti-smuggling, saturation 503, CSRF/auth, teardown). |
 
 ## Running
 
@@ -21,8 +21,8 @@ client verifies signatures, GTIN routing and Merkle roots locally.
 python3 contrib/mastercoin/discovery-indexer/indexer_node.py --host 127.0.0.1 --port 8765
 
 # Public / regional deployment — ALWAYS set an admin token. A
-# non-loopback bind without --admin-token is fail-closed read-only
-# (announce + query only, ingest returns 403):
+# non-loopback bind (including "" or 0.0.0.0) without --admin-token is
+# fail-closed read-only (announce + query only, ingest returns 403):
 python3 contrib/mastercoin/discovery-indexer/indexer_node.py \
   --host 0.0.0.0 --port 8765 --admin-token "$DISCOVERY_ADMIN_TOKEN"
 ```
@@ -42,20 +42,26 @@ paid ad slots (`paid_ad_slots: 0`). Ranking is never for sale.
 ### `POST /api/v1/ingest` (admin-token required when set)
 Body shapes (any combination): `{"manifest": {...}}`,
 `{"listings": [...]}`, `{"listing": {...}}`,
-`{"tombstones": [{"type":"SoldOut"|"Delisted","listing_id":"...","revision":N}]}`.
-Rules: manifests need `version == 1`, monotonic `revision` per
-`merchant_pubkey`, `1 <= item_count <= 10000`, valid Merkle root.
-Unverified sellers are capped at `MAX_UNVERIFIED_PER_SELLER = 3`
-active listings and must present a proof-of-work `pow_nonce`
-(admission check in `indexer_node.verify_pow`); sellers in the
-server-bound trusted set are exempt. Tombstones converge by highest
-revision and suppress listings at or below that revision.
+`{"tombstones": [{"type":"SoldOut"|"Delisted","seller":"...","listing_id":"...","revision":N}]}`.
+Rules:
+- Manifests require `version == 1`, monotonic `revision` per
+  `merchant_pubkey`, origin-to-merchant binding (preventing cross-merchant
+  origin hijacks), `1 <= item_count <= 10000`, valid RFC 9162 Merkle root,
+  and two-phase atomic ingestion (all items validated before any state mutates).
+- Listings and tombstones are keyed by composite `(seller, listing_id)`.
+- Unverified sellers are capped at `MAX_UNVERIFIED_PER_SELLER = 3` active
+  listings and must present a fresh, unconsumed domain-separated PoW stamp
+  (`Mastercoin/DiscoveryPoW/v1\0`) on both creates and updates; sellers in
+  the server-bound trusted set are exempt.
+- Tombstones require valid `seller`, `listing_id`, and monotonic `revision`
+  (`>=` any active listing revision), and suppress resurrection at `<=`
+  the tombstone revision.
 
 ### `POST /api/v1/query`
-Filters: `keyword`, `category`, `zip3` (strict `\A[0-9]{3}\Z`),
-`geohash` (lowercase base32, 3–6 chars, prefix match), `gtin14`,
+Filters: `keyword`, `category`, `seller`, `zip3` (strict `\A[0-9]{3}\Z`),
+`geohash` (lowercase base32, 3–6 chars, prefix match), `gtin14` (GS1 Mod-10),
 `max_price_atomic` (exact integer `1..=9223372036854775807`),
-`limit` (clamped to ≤ 100). Response:
+`limit` (clamped to ≤ 100). Response returns deep copies:
 `{"results": [raw signed listings], "tombstones": [...], "count": N}`.
 
 ## Sharding
@@ -63,24 +69,34 @@ Filters: `keyword`, `category`, `zip3` (strict `\A[0-9]{3}\Z`),
 GTIN-14 shard bucket (0–255), identical everywhere:
 
 ```
-SHA256(b"Mastercoin/GtinShard/v1\0" + gtin14.encode())[0]
+SHA256(b"Mastercoin/GtinShard/v1\0" + gtin14.encode("ascii"))[0]
 ```
 
 ## Security model
 
-- **Crawler/SSRF:** only `https://` clearnet FQDNs (raw IP literals —
-  RFC1918, loopback, link-local, CGNAT, IPv6 ULA — rejected) or
-  56-char lowercase base32 Tor v3 `.onion[:port]`. Loopback IPs only
-  with explicit `allow_loopback_for_tests=True`. Manifests capped at
-  `MAX_MANIFEST_BYTES = 262144`, `allow_nan=False`, no bool/non-finite
-  numbers, no control characters.
-- **HTTP:** negative/signed/duplicate `Content-Length` rejected,
-  missing → `411`, `Transfer-Encoding` rejected, body cap
-  `MAX_BODY_BYTES = 65536` → `413`, 5 s socket timeout, 
-  `BoundedSemaphore(32)` → `503`, `RLock` on all state, exact
-  `Content-Type: application/json` → `415`, same-origin
-  `Origin`/`Sec-Fetch-Site` CSRF checks on mutating endpoints, and
-  `--admin-token` compared with `hmac.compare_digest`.
+- **Crawler/SSRF:** HTTP redirects completely disabled (`SsrfError` on any
+  3xx); all DNS results from `socket.getaddrinfo` validated against
+  private/RFC1918, loopback, link-local, CGNAT (`100.64.0.0/10`), IPv6 ULA,
+  IPv4-mapped IPv6, multicast, reserved, and unspecified ranges with pinned
+  socket connections; only `https://` strict lowercase public DNS FQDNs
+  (alphabetic TLD blocking hex/octal/decimal/short IPv4 literals and local
+  suffixes) or 56-char lowercase base32 Tor v3 `.onion:<port>` (explicit
+  canonical port required); no userinfo (`@`), no traversal, path restricted
+  to `/.well-known/mastercoin-catalog.json` or
+  `/.well-known/mastercoin-catalog/<name>.json`. Manifests capped at
+  `MAX_MANIFEST_BYTES = 262144`, `MAX_JSON_DEPTH = 16`, `allow_nan=False`,
+  no control characters, strict non-bool integer validation.
+- **HTTP:** `BoundedSemaphore(32)` acquired in `process_request` before
+  thread creation (raw `503 Service Unavailable` + `Connection: close` on
+  saturation), 5 s socket timeout, `Connection: close` + `close_connection = True`
+  on every error response (blocking HTTP/1.1 keep-alive smuggling), security
+  headers (`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+  `Referrer-Policy: no-referrer`), negative/signed/duplicate `Content-Length`
+  rejected, missing → `411`, `Transfer-Encoding` rejected, `MAX_BODY_BYTES = 65536`
+  → `413`, `application/json` (optional `charset=utf-8`) → `415`, strict
+  same-origin `Host`/`Origin`/`Sec-Fetch-Site` CSRF checks, UTF-8 bytes
+  `hmac.compare_digest` for `--admin-token`, and bounded state collections
+  protected by `RLock`.
 
 ## Tests
 
