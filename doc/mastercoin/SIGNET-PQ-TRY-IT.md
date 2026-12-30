@@ -8,7 +8,7 @@ Anyone hearing the Mainnet **#65** (QSB) announcement can use this guide to test
 
 | Rail | Role | Speed / Cost | Status Today |
 | --- | --- | --- | --- |
-| **Native Mastercoin-Layer PQ** (`MCQR` hash-only L1 recovery + Plonky3 STARK shielded pool `smsc1...` / Hybrid-PQ `tmsc1...`) | **Everyday workhorse** — private, post-quantum transfers inside the Mastercoin layer | Seconds on CPU (sub-second in `--release`), **zero GPU grinding**, ordinary transaction cost | **Live on public Bitcoin Signet** ([signet.mastercoin.org](https://signet.mastercoin.org/)); **OFF on Mainnet** (`NEVER_ACTIVATED_BLOCK`) |
+| **Native Mastercoin-Layer PQ** (`MCQR` hash-only L1 recovery + Plonky3 STARK pool-less `smsc1...` (deferred pool prototype `smscpool1...`)) | **Everyday workhorse** — private, post-quantum transfers inside the Mastercoin layer | Seconds on CPU (sub-second in `--release`), **zero GPU grinding**, ordinary transaction cost | **Live on public Bitcoin Signet** ([signet.mastercoin.org](https://signet.mastercoin.org/)); **OFF on Mainnet** (`NEVER_ACTIVATED_BLOCK`) |
 | **QSB / PQSB-SegWit (#65)** (`3...` / `2...` P2SH-P2WSH) | **Narrower Bitcoin L1 cold-vault complement** — protects raw L1 UTXOs behind a hash-based Bitcoin Script | GPU hash-grinding applies only at this L1 vault boundary | Public Signet proof confirmed (block `336,575`); mainnet ceremony tracked in #65 |
 
 > **Mainnet Activation Gate (#751 / #306):** Mainnet shielded activation (**#751**) remains **parked at `NEVER_ACTIVATED_BLOCK`** and strictly gated on **#306** (independent adversarial audit, canonical spent-registry repair, and guaranteed unilateral exit bar). Running this Signet rehearsal verifies the machinery live on Signet — it does **not** pass #751 and does **not** pre-authorize mainnet activation.
@@ -19,8 +19,8 @@ Anyone hearing the Mainnet **#65** (QSB) announcement can use this guide to test
 
 Mastercoin currently has two shielded address formats on Signet (see [ADDRESS-FORMATS.md](ADDRESS-FORMATS.md) for the full matrix):
 
-- **`tmsc1...`** (~2,050 chars, `mastercoin-shielded-wallet`): Signet/Testnet pool-based Hybrid-PQ (`ML-KEM-768 + X25519 + secp256k1`) shielded address used by `mastercoin-desktop` and the 2-of-3 federation pool (`mastercoin-shielded-pool`). Mainnet uses `msc1...`.
-- **`smsc1...`** (64 chars `v0` / 117 chars `v1`, `mastercoin-private-sender`): Signet **pool-less** on-chain Plonky3 STARK private transfer address verified natively by `omnicored` (#767) via standard Taproot commit/reveal — no central pool server needed. Mainnet uses `msc1...` (63 chars `v0` / 116 chars `v1`, refused by CLI until activated).
+- **`smscpool1...`** (~2,015–2,017 chars, `mastercoin-shielded-wallet`): Signet **internal / deferred Phase-2 pool prototype** Hybrid-PQ (`ML-KEM-768 + X25519 + secp256k1`) address used by `mastercoin-desktop` and the 2-of-3 federation pool (`mastercoin-shielded-pool`); Testnet is `tmscpool1...`. Not for everyday use — see [ADDRESS-FORMATS.md](ADDRESS-FORMATS.md).
+- **`smsc1...`** (64 chars `v0` / 117 chars `v1`, `mastercoin-private-sender`): Signet **pool-less** on-chain Plonky3 STARK private transfer address verified natively by `omnicored` (#767) via standard Taproot commit/reveal — no central pool server needed (`tmsc1...` is the Testnet twin; Mainnet is `msc1...`, 63 chars `v0` / 116 chars `v1`, refused by CLI until activated).
 - **`tb1...` / `m...` / `n...` / `2...`**: Public Bitcoin Signet L1 addresses used for faucet claims, Taproot carrier funding, and #65 PQSB vaults.
 
 ---

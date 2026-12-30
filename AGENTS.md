@@ -92,6 +92,18 @@ Bitcoin Core 24.1 running Omni Core v0.12.0.1 consensus rules.
    what it is waiting for and on whom. A PR open more than 48 hours
    without a named blocker is flagged by the daily sweep. There is no
    legitimate state called "just sitting there."
+7. **QA routing, fast-track & 2-hour SLA (keep green PRs moving):**
+   - **Fast-track `doc/` and `web/` PRs:** Any available non-author
+     lineage (cloud or devbox) may post the 1-of-1 QA verdict once CI
+     and inventory/link checks are green — do not queue pure docs or web
+     PRs behind heavy C++/replay hosts.
+   - **2-hour pickup SLA & auto-reroute:** If a dispatched QA job
+     (`to-muse`, `to-grok`, etc.) is not picked up within 2 hours,
+     reroute it to another available distinct non-author lineage so
+     green PRs never silently stall.
+   - **Decouple routine QA from mainnet replay hosts:** Keep mainnet
+     replay machines dedicated to Phase 0 / Core 32.1 replays; run
+     routine Rust, `doc/`, and `web/` QA on cloud/devbox workers.
 
 ## Build and test — `main` (Core 24.1 line, autotools)
 

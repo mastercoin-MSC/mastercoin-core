@@ -15,7 +15,7 @@ Please report bugs or security issues via:
 
 - **Absolute Omni Core `v0.12.0.1` L1 consensus compatibility:** `v24.1.0` preserves all mainnet `v0.12.0.1` parsing, validation, and balance/DEX/MetaDEx state rules.
 - **No accidental block-999,999 activations:** Legacy `999999` activation sentinels have been replaced with `NEVER_ACTIVATED_BLOCK` (`INT_MAX`) (#13). All new consensus features remain gated at `NEVER_ACTIVATED_BLOCK` on `main`.
-- **Optional MSC usage / zero protocol tolling:** Mastercoin (MSC, Property #1) is opt-in like any Mastercoin asset; there is no mandatory MSC fee tolling.
+- **Optional MSC usage / protocol fees:** Mastercoin (MSC, Property #1) is optional for most transactions. One legacy exception remains: Send-To-Owners (STO) charges a per-recipient fee in MSC (or TMSC for test-ecosystem properties). This fee is planned for removal in a future consensus change; after activation, STO will pay only the normal Bitcoin transaction fee. See [MASTERCOIN-SPEC.md](../mastercoin/MASTERCOIN-SPEC.md) section 2.1.
 
 ---
 
