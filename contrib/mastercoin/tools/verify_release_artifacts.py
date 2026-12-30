@@ -16,7 +16,7 @@ ceremony (checklist Step 5 in `doc/mastercoin/release/24.1-RELEASE-CHECKLIST.md`
    `.sha256` files, when present, must agree with `SHA256SUMS`.
 3. Version consistency: every bundle embeds the same version label, the
    label matches the workflow tag pattern
-   `^v[0-9]+\\.[0-9]+\\.[0-9]+([.-][0-9A-Za-z.-]+)?$` (or `--tag`), and
+   `^v[0-9]+\\.[0-9]+\\.[0-9]+(rc[0-9]+|([.-][0-9A-Za-z.-]+))?$` (or `--tag`), and
    `dev-<short-sha>` dry-run labels are rejected unless `--allow-dev`.
 4. Bundle contents: each archive contains the expected C++ binaries
    (`omnicored`, `omnicore-cli`, `bitcoin-tx`, `bitcoin-wallet`,
