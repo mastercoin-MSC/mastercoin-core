@@ -479,15 +479,19 @@ BOOST_AUTO_TEST_CASE(persist_privatepool_write_failure_keeps_prior_checkpoint)
     const CBlockIndex* tip = GetActiveChain().Tip();
     BOOST_REQUIRE(prev != nullptr && tip != nullptr && prev != tip);
 
-    BOOST_REQUIRE_EQUAL(PersistInMemoryState(prev), 0);
+    // In-memory state is the fully parsed tip. A different block must not
+    // receive that state or move the watermark.
+    BOOST_CHECK_EQUAL(PersistInMemoryState(prev), -1);
+
+    BOOST_REQUIRE_EQUAL(PersistInMemoryState(tip), 0);
     uint256 watermark;
     int watermarkBlock = -1;
     BOOST_REQUIRE(pDbSpInfo->getWatermark(watermark, watermarkBlock));
-    BOOST_CHECK(watermark == prev->GetBlockHash());
-    BOOST_CHECK_EQUAL(watermarkBlock, prev->nHeight);
-    const fs::path prevBalances = pathStateFiles /
-            fs::u8path(strprintf("balances-%s.dat", prev->GetBlockHash().ToString()));
-    BOOST_REQUIRE(fs::exists(prevBalances));
+    BOOST_CHECK(watermark == tip->GetBlockHash());
+    BOOST_CHECK_EQUAL(watermarkBlock, tip->nHeight);
+    const fs::path tipBalances = pathStateFiles /
+            fs::u8path(strprintf("balances-%s.dat", tip->GetBlockHash().ToString()));
+    BOOST_REQUIRE(fs::exists(tipBalances));
 
     const fs::path blocker = pathStateFiles /
             fs::u8path(strprintf("privatepool-%s.dat", tip->GetBlockHash().ToString()));
@@ -496,11 +500,11 @@ BOOST_AUTO_TEST_CASE(persist_privatepool_write_failure_keeps_prior_checkpoint)
     BOOST_CHECK_EQUAL(PersistInMemoryState(tip), -1);
     fs::remove_all(blocker);
 
-    // Prior checkpoint survives and the watermark stayed behind.
-    BOOST_CHECK(fs::exists(prevBalances));
+    // Prior checkpoint survives and the watermark stayed on the tip.
+    BOOST_CHECK(fs::exists(tipBalances));
     BOOST_REQUIRE(pDbSpInfo->getWatermark(watermark, watermarkBlock));
-    BOOST_CHECK(watermark == prev->GetBlockHash());
-    BOOST_CHECK_EQUAL(watermarkBlock, prev->nHeight);
+    BOOST_CHECK(watermark == tip->GetBlockHash());
+    BOOST_CHECK_EQUAL(watermarkBlock, tip->nHeight);
 }
 
 // Forged manifest state_hash label refused at the anchor: the oracle

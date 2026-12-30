@@ -3548,8 +3548,15 @@ static UniValue omni_exportsnapshot(const JSONRPCRequest& request)
     EnsureNotProcessingBlock();
 
     const std::string dir = request.params[0].get_str();
+    LOCK(cs_tally);
+    if (OmniStateIncomplete()) {
+        throw JSONRPCError(RPC_INTERNAL_ERROR, "Omni state is incomplete; refusing snapshot export");
+    }
     auto* pblockindex = GetActiveChain().Tip();
     if (pblockindex == nullptr) throw JSONRPCError(RPC_INTERNAL_ERROR, "No active chain tip");
+    if (OmniLastFullyParsedBlock() != pblockindex) {
+        throw JSONRPCError(RPC_INTERNAL_ERROR, "Omni has not finished parsing the active chain tip");
+    }
     std::string error;
     if (!ExportSnapshot(fs::u8path(dir), pblockindex, error)) {
         throw JSONRPCError(RPC_INTERNAL_ERROR, "Snapshot export failed: " + error);

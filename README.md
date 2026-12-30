@@ -170,7 +170,7 @@ python3 test/functional/test_runner.py \
   omni_deactivation.py omni_delegation.py omni_dexversionsspec.py \
   omni_exoduscrowdsale.py omni_feecache.py omni_forceexit_drill.py \
   omni_freedexspec.py omni_freeze.py omni_funded_send.py \
-  omni_getcoin_txindex.py omni_metadexphase3.py omni_metadexprices.py \
+  omni_getcoin_txindex.py omni_getcoin_undo.py omni_metadexphase3.py omni_metadexprices.py \
   omni_nonfungibletokens.py omni_peg_phase_b.py omni_peg_reorg.py \
   omni_qsb_address.py omni_qsb_roundtrip.py omni_referenceamount.py \
   omni_reorg.py omni_rest.py omni_rpclogging.py omni_safeaddress.py \

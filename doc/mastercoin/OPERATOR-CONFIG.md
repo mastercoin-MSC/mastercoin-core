@@ -9,7 +9,7 @@ by hand: regenerate with `--markdown`, and verify with
 >
 > Architecture reference: `doc/mastercoin/DUCTOR-ADOPTION.md` §1.4.
 
-Inventory summary: **17** C++ `-omni*` daemon flags (4 consensus-authority overrides, 13 general daemon flags) and **76** public fields across **13** Rust service configuration structs (**7** `SECRET`, **86** `public`).
+Inventory summary: **19** C++ `-omni*` daemon flags (4 consensus-authority overrides, 15 general daemon flags) and **76** public fields across **13** Rust service configuration structs (**7** `SECRET`, **88** `public`).
 
 ## 1. C++ Consensus-Authority Override Flags (`-omni*`)
 
@@ -21,8 +21,8 @@ production mainnet nodes outside explicitly coordinated emergency or test runs.
 
 | Flag | Kind | Default | Lifecycle Scope | Sensitivity | Authority Override | Description | Source(s) |
 |---|---|---|---|---|---|---|---|
-| `-omniactivationallowsender` | `multi_string` | `[]` | `static/startup/restart-required` | public | **YES** | Whitelist senders of activations | `src/init.cpp:623`, `src/omnicore/activation.cpp:211`, `src/omnicore/activation.cpp:212`, `src/omnicore/activation.cpp:272`, `src/omnicore/activation.cpp:273`, `src/omnicore/omnicore.cpp:1509` |
-| `-omniactivationignoresender` | `multi_string` | `[]` | `static/startup/restart-required` | public | **YES** | Ignore senders of activations | `src/init.cpp:622`, `src/omnicore/activation.cpp:220`, `src/omnicore/activation.cpp:221`, `src/omnicore/activation.cpp:281`, `src/omnicore/activation.cpp:282`, `src/omnicore/omnicore.cpp:1509` |
+| `-omniactivationallowsender` | `multi_string` | `[]` | `static/startup/restart-required` | public | **YES** | Whitelist senders of activations | `src/init.cpp:623`, `src/omnicore/activation.cpp:211`, `src/omnicore/activation.cpp:212`, `src/omnicore/activation.cpp:272`, `src/omnicore/activation.cpp:273`, `src/omnicore/omnicore.cpp:1760` |
+| `-omniactivationignoresender` | `multi_string` | `[]` | `static/startup/restart-required` | public | **YES** | Ignore senders of activations | `src/init.cpp:622`, `src/omnicore/activation.cpp:220`, `src/omnicore/activation.cpp:221`, `src/omnicore/activation.cpp:281`, `src/omnicore/activation.cpp:282`, `src/omnicore/omnicore.cpp:1760` |
 | `-omnialertallowsender` | `multi_string` | `[]` | `static/startup/restart-required` | public | **YES** | Whitelist senders of alerts, can be "any") | `src/init.cpp:620`, `src/omnicore/notifications.cpp:111`, `src/omnicore/notifications.cpp:112` |
 | `-omnialertignoresender` | `multi_string` | `[]` | `static/startup/restart-required` | public | **YES** | Ignore senders of alerts | `src/init.cpp:621`, `src/omnicore/notifications.cpp:120`, `src/omnicore/notifications.cpp:121` |
 
@@ -31,18 +31,20 @@ production mainnet nodes outside explicitly coordinated emergency or test runs.
 | Flag | Kind | Default | Lifecycle Scope | Sensitivity | Description | Source(s) |
 |---|---|---|---|---|---|---|
 | `-omnidebug=<category>` | `multi_string` | `[]` | `static/startup/restart-required` | public | Enable an Omni log category in addition to the compiled defaults, or "all" / "none" to set every category. Repeatable; values are applied in order (see src/omnicore/doc/debug.md) | `src/init.cpp:617`, `src/omnicore/log.cpp:230`, `src/omnicore/log.cpp:234` |
-| `-omniforcefullreplay` | `boolean` | `false` | `static/startup/restart-required` | public | Force a full replay of Omni transactions from genesis, ignoring -omnisnapshot and local persisted state (default: 0) | `src/init.cpp:612`, `src/omnicore/omnicore.cpp:1636` |
+| `-omnidebugcoinscachelimit=<n>` | `integer` | `-1` | `static/startup/restart-required` | public | Maximum in-memory Omni coins kept while parsing below the chainstate tip (default: 65536). Debug only; negative uses the default | `src/init.cpp:630`, `src/omnicore/coinscache.cpp:22` |
+| `-omniforcefullreplay` | `boolean` | `false` | `static/startup/restart-required` | public | Force a full replay of Omni transactions from genesis, ignoring -omnisnapshot and local persisted state (default: 0) | `src/init.cpp:612`, `src/omnicore/omnicore.cpp:1888` |
 | `-omnilogfile` | `string` | `omnicore.log` | `static/startup/restart-required` | public | The path of the log file (default: omnicore.log) | `src/init.cpp:616`, `src/omnicore/log.cpp:104` |
-| `-omniprogressfrequency` | `integer` | `30` | `static/startup/restart-required` | public | Time in seconds after which the initial scanning progress is reported (default: 30) | `src/init.cpp:613`, `src/omnicore/validationinterface.cpp:228` |
-| `-omnisafeaddresses` | `boolean` | `1 (mainnet), 0 (other)` | `static/startup/restart-required` | public | Enforce using of Omni safe address over segwit and taproot (default: 1) | `src/init.cpp:628`, `src/omnicore/omnicore.cpp:1787` |
-| `-omniseedblockfilter` | `boolean` | `1 (mainnet), 0 (other)` | `static/startup/restart-required` | public | Set skipping of blocks without Omni transactions during initial scan (default: 1) | `src/init.cpp:614`, `src/omnicore/validationinterface.cpp:252` |
+| `-omniprogressfrequency` | `integer` | `30` | `static/startup/restart-required` | public | Time in seconds after which the initial scanning progress is reported (default: 30) | `src/init.cpp:613`, `src/omnicore/validationinterface.cpp:236` |
+| `-omnisafeaddresses` | `boolean` | `1 (mainnet), 0 (other)` | `static/startup/restart-required` | public | Enforce using of Omni safe address over segwit and taproot (default: 1) | `src/init.cpp:628`, `src/omnicore/omnicore.cpp:2050` |
+| `-omniseedblockfilter` | `boolean` | `1 (mainnet), 0 (other)` | `static/startup/restart-required` | public | Set skipping of blocks without Omni transactions during initial scan (default: 1) | `src/init.cpp:614`, `src/omnicore/validationinterface.cpp:262` |
 | `-omnishowblockconsensushash` | `multi_string` | `[]` | `static/startup/restart-required` | public | Calculate and log the consensus hash for the specified block | `src/init.cpp:626`, `src/omnicore/consensushash.cpp:42` |
-| `-omniskipstoringstate` | `integer` | `770000 (mainnet), 0 (other)` | `static/startup/restart-required` | public | Don't store state during initial synchronization until block n (faster, but may have to restart syncing after a shutdown)(default: 770000) | `src/init.cpp:615`, `src/omnicore/persistence.cpp:656` |
-| `-omnisnapshot=<dir>` | `string` | `` | `static/startup/restart-required` | public | Import a verified Omni state snapshot from <dir> at startup instead of reparsing (rejected snapshots fall back to a full reparse) | `src/init.cpp:609`, `src/omnicore/omnicore.cpp:1637` |
-| `-omnisnapshotcutover=<n>` | `integer` | `-1` | `static/startup/restart-required` | public | Expected cutover height of the -omnisnapshot snapshot; a snapshot at any other height is rejected (default: -1, any height with a trust anchor) | `src/init.cpp:610`, `src/omnicore/omnicore.cpp:1646` |
-| `-omnisnapshotoraclehash=<hash>` | `string` | `` | `static/startup/restart-required` | public | Replay-oracle snapshot state hash at the snapshot cutover height (the statehash omni_exportsnapshot reports on a fully replayed node); the snapshot is rejected unless its state hash matches | `src/init.cpp:611`, `src/omnicore/omnicore.cpp:1644`, `src/omnicore/omnicore.cpp:1645` |
+| `-omniskipstoringstate` | `integer` | `770000 (mainnet), 0 (other)` | `static/startup/restart-required` | public | Don't store state during initial synchronization until block n (faster, but may have to restart syncing after a shutdown)(default: 770000) | `src/init.cpp:615`, `src/omnicore/persistence.cpp:658` |
+| `-omnisnapshot=<dir>` | `string` | `` | `static/startup/restart-required` | public | Import a verified Omni state snapshot from <dir> at startup instead of reparsing (rejected snapshots fall back to a full reparse) | `src/init.cpp:609`, `src/omnicore/omnicore.cpp:1889` |
+| `-omnisnapshotcutover=<n>` | `integer` | `-1` | `static/startup/restart-required` | public | Expected cutover height of the -omnisnapshot snapshot; a snapshot at any other height is rejected (default: -1, any height with a trust anchor) | `src/init.cpp:610`, `src/omnicore/omnicore.cpp:1898` |
+| `-omnisnapshotoraclehash=<hash>` | `string` | `` | `static/startup/restart-required` | public | Replay-oracle snapshot state hash at the snapshot cutover height (the statehash omni_exportsnapshot reports on a fully replayed node); the snapshot is rejected unless its state hash matches | `src/init.cpp:611`, `src/omnicore/omnicore.cpp:1896`, `src/omnicore/omnicore.cpp:1897` |
 | `-omniuiwalletscope` | `integer` | `65535` | `static/startup/restart-required` | public | Max. transactions to show in trade and transaction history (default: 65535) | `src/init.cpp:625`, `src/qt/tradehistorydialog.cpp:300`, `src/qt/txhistorydialog.cpp:198` |
-| `-omniuseragent` | `boolean` | `true` | `static/startup/restart-required` | public | Show Omni and Omni version in user agent string (default: 1) | `src/init.cpp:627`, `src/init.cpp:1302` |
+| `-omniunsafe_skipparseheight=<n>` | `integer` | `-1` | `static/startup/restart-required` | public | Regtest only: skip Omni parsing of the given confirmed block height so catch-up can be tested (default: -1, disabled) | `src/init.cpp:629`, `src/omnicore/validationinterface.cpp:504` |
+| `-omniuseragent` | `boolean` | `true` | `static/startup/restart-required` | public | Show Omni and Omni version in user agent string (default: 1) | `src/init.cpp:627`, `src/init.cpp:1304` |
 
 ## 3. Rust Service Configuration Structs
 
