@@ -561,9 +561,95 @@ def _decode_peg_trailing(buf, pos, divisible=True):
         "oracles": oracles,
     }
 
-def decode_class_c(payload_hex):
-    """Decode Class C Omni payloads locally, including Pegged Currencies (Types 54-pegged, 57-62)
-    and 72-byte MCPR1 Dual-Signed Proof-of-Reserve anchors (Type 200 AnyData)."""
+ECO_NAMES = {1: "main", 2: "test"}
+DEX_ACTION_NAMES = {1: "new", 2: "update", 3: "cancel"}
+
+def _omni_valid(o):
+    """Return transaction validity from omni_gettransaction, deriving from purchases[*].valid for DEx Purchase."""
+    v = o.get("valid")
+    if v is not None:
+        return v
+    purchases = o.get("purchases")
+    if isinstance(purchases, list) and purchases:
+        p_valids = [p.get("valid") for p in purchases if isinstance(p, dict) and isinstance(p.get("valid"), bool)]
+        if p_valids:
+            return all(p_valids)
+    return None
+
+def _format_omni_summary(o):
+    """Format a concise summary from omni_gettransaction without printing literal None fields."""
+    tname = o.get("type") or "Transaction"
+    parts = ["Mastercoin %s" % tname]
+    pid = o.get("propertyid")
+    amt = o.get("amount")
+    if pid is not None:
+        parts.append("property %s" % pid)
+    if amt is not None:
+        parts.append("amount %s" % amt)
+    elif o.get("totalamount") is not None:
+        rc = len(o["receivers"]) if isinstance(o.get("receivers"), list) else None
+        if rc is not None:
+            parts.append("total %s (%d receivers)" % (o["totalamount"], rc))
+        else:
+            parts.append("total %s" % o["totalamount"])
+    elif o.get("propertyidforsale") is not None and o.get("propertyiddesired") is not None:
+        if o.get("amountforsale") is not None and o.get("amountdesired") is not None:
+            parts.append("sell %s #%s for %s #%s" % (
+                o["amountforsale"], o["propertyidforsale"], o["amountdesired"], o["propertyiddesired"]))
+        else:
+            parts.append("pair #%s/#%s" % (o["propertyidforsale"], o["propertyiddesired"]))
+    elif o.get("ecosystem") is not None and pid is None:
+        parts.append("ecosystem %s" % o["ecosystem"])
+        if isinstance(o.get("subsends"), list):
+            n = len(o["subsends"])
+            parts.append("%d %s" % (n, "subsend" if n == 1 else "subsends"))
+    elif isinstance(o.get("purchases"), list) and o["purchases"]:
+        if len(o["purchases"]) == 1 and isinstance(o["purchases"][0], dict):
+            p0 = o["purchases"][0]
+            if p0.get("propertyid") is not None:
+                parts.append("property %s" % p0["propertyid"])
+            if p0.get("amountbought") is not None:
+                parts.append("bought %s" % p0["amountbought"])
+        else:
+            parts.append("%d purchases" % len(o["purchases"]))
+    valid = _omni_valid(o)
+    if valid is not None:
+        parts.append("valid=%s" % valid)
+    return ", ".join(parts)
+
+def _format_decoded_payload_summary(dp, consensus_valid=None):
+    """Format a concise summary from decode_class_c() output when omni_gettransaction is unavailable."""
+    if dp.get("peg"):
+        pg = dp["peg"]
+        s = "Mastercoin %s '%s' (bond property #%s)" % (
+            dp.get("type"), dp.get("name", ""), pg.get("bond_property"))
+    elif dp.get("tx_type") == 61 and "price_usd" in dp:
+        s = "Mastercoin Peg Price Attestation, property #%s, price $%s, backed_supply %s" % (
+            dp.get("property"), dp.get("price_usd"), dp.get("backed_supply"))
+    else:
+        parts = ["Mastercoin %s (Class C OP_RETURN)" % dp.get("type")]
+        if "property" in dp:
+            parts.append("property %s" % dp["property"])
+        if "amount" in dp:
+            parts.append("amount %s" % dp["amount"])
+        elif "total_amount" in dp:
+            parts.append("total %s (%d outputs)" % (dp["total_amount"], len(dp.get("outputs") or [])))
+        elif "property_for_sale" in dp and "property_desired" in dp:
+            if "amount_for_sale" in dp and "amount_desired" in dp:
+                parts.append("sell %s #%s for %s #%s" % (
+                    dp["amount_for_sale"], dp["property_for_sale"], dp["amount_desired"], dp["property_desired"]))
+            else:
+                parts.append("pair #%s/#%s" % (dp["property_for_sale"], dp["property_desired"]))
+        elif "ecosystem_name" in dp and "property" not in dp:
+            parts.append("ecosystem %s" % dp["ecosystem_name"])
+        s = ", ".join(parts)
+    if consensus_valid is not None:
+        s += ", valid=%s (Mastercoin Core #767 consensus)" % consensus_valid
+    return s
+
+def decode_class_c(payload_hex, divisible=None, omni_tx=None):
+    """Decode Class C Omni payloads locally, covering active Omni/Mastercoin types,
+    Pegged Currencies (Types 54-pegged, 57-62), and 72-byte MCPR1 Proof-of-Reserve anchors (Type 200)."""
     try:
         p = bytes.fromhex(payload_hex)
     except ValueError:
@@ -572,13 +658,28 @@ def decode_class_c(payload_hex):
         return {}
     ver = int.from_bytes(p[0:2], "big")
     typ = int.from_bytes(p[2:4], "big")
+    if divisible is None and isinstance(omni_tx, dict):
+        if isinstance(omni_tx.get("divisible"), bool):
+            divisible = omni_tx["divisible"]
+        elif "tokenstart" in omni_tx or "tokenend" in omni_tx:
+            divisible = False
+    is_div = True if divisible is None else bool(divisible)
+
     names = {
         0: "Simple Send",
-        4: "Send to Owners",
+        3: "Send to Owners",
+        4: "Send All",
+        5: "Send Non-Fungible",
+        7: "Send To Many",
         20: "DEx Sell Offer",
         22: "DEx Accept Offer",
+        25: "MetaDEx Trade",
+        26: "MetaDEx Cancel by Price",
+        27: "MetaDEx Cancel by Pair",
+        28: "MetaDEx Cancel by Ecosystem",
         50: "Create Property - Fixed",
         51: "Create Property - Variable",
+        53: "Close Crowdsale",
         54: "Create Property - Manual",
         55: "Grant Tokens",
         56: "Revoke Tokens",
@@ -588,7 +689,15 @@ def decode_class_c(payload_hex):
         60: "Peg Bond Withdraw",
         61: "Peg Price Attestation",
         62: "Peg Oracle Set Update",
+        70: "Change Issuer Address",
+        71: "Enable Freezing",
+        72: "Disable Freezing",
+        73: "Add Delegate",
+        74: "Remove Delegate",
+        185: "Freeze Property Tokens",
+        186: "Unfreeze Property Tokens",
         200: "Any Data",
+        201: "Set Non-Fungible Token Data",
     }
     dec = {"tx_version": ver, "tx_type": typ, "type": names.get(typ, "type %d" % typ)}
 
@@ -597,7 +706,97 @@ def decode_class_c(payload_hex):
         amt = int.from_bytes(p[8:16], "big")
         dec["property"] = prop
         dec["amount_raw"] = amt
-        dec["amount"] = "%.8f" % (amt / 1e8)
+        dec["amount"] = _fmt_willets(amt, is_div)
+    elif typ == 3 and ver in (0, 1) and len(p) >= (16 if ver == 0 else 20):
+        prop = int.from_bytes(p[4:8], "big")
+        amt = int.from_bytes(p[8:16], "big")
+        dec["property"] = prop
+        dec["amount_raw"] = amt
+        dec["amount"] = _fmt_willets(amt, is_div)
+        if ver >= 1:
+            dec["distribution_property"] = int.from_bytes(p[16:20], "big")
+    elif typ == 4 and ver == 0 and len(p) >= 5:
+        eco = p[4]
+        dec["ecosystem"] = eco
+        dec["ecosystem_name"] = ECO_NAMES.get(eco, str(eco))
+    elif typ == 5 and ver == 0 and len(p) >= 24:
+        dec["property"] = int.from_bytes(p[4:8], "big")
+        dec["token_start"] = int.from_bytes(p[8:16], "big")
+        dec["token_end"] = int.from_bytes(p[16:24], "big")
+    elif typ == 7 and ver == 0 and len(p) >= 9:
+        prop = int.from_bytes(p[4:8], "big")
+        cnt = p[8]
+        if len(p) >= 9 + cnt * 9:
+            outputs = []
+            total = 0
+            for i in range(cnt):
+                off = 9 + i * 9
+                vout = p[off]
+                amt = int.from_bytes(p[off + 1:off + 9], "big")
+                total += amt
+                outputs.append({
+                    "output": vout,
+                    "amount_raw": amt,
+                    "amount": _fmt_willets(amt, is_div),
+                })
+            dec["property"] = prop
+            dec["outputs"] = outputs
+            dec["total_amount_raw"] = total
+            dec["total_amount"] = _fmt_willets(total, is_div)
+    elif typ == 20 and ver in (0, 1) and len(p) >= (33 if ver == 0 else 34):
+        prop = int.from_bytes(p[4:8], "big")
+        amt = int.from_bytes(p[8:16], "big")
+        amt_des = int.from_bytes(p[16:24], "big")
+        pay_win = p[24]
+        min_fee = int.from_bytes(p[25:33], "big")
+        dec["property"] = prop
+        dec["amount_raw"] = amt
+        dec["amount"] = _fmt_willets(amt, is_div)
+        dec["amount_desired_raw"] = amt_des
+        dec["amount_desired"] = "%.8f" % (amt_des / 1e8)
+        dec["payment_window"] = pay_win
+        dec["min_accept_fee_raw"] = min_fee
+        dec["min_accept_fee"] = "%.8f" % (min_fee / 1e8)
+        if ver >= 1:
+            act_code = p[33]
+            dec["action_code"] = act_code
+            dec["action"] = DEX_ACTION_NAMES.get(act_code, "unknown(%d)" % act_code)
+    elif typ == 22 and ver == 0 and len(p) >= 16:
+        prop = int.from_bytes(p[4:8], "big")
+        amt = int.from_bytes(p[8:16], "big")
+        dec["property"] = prop
+        dec["amount_raw"] = amt
+        dec["amount"] = _fmt_willets(amt, is_div)
+    elif typ in (25, 26) and ver == 0 and len(p) >= 28:
+        p_sale = int.from_bytes(p[4:8], "big")
+        a_sale = int.from_bytes(p[8:16], "big")
+        p_des = int.from_bytes(p[16:20], "big")
+        a_des = int.from_bytes(p[20:28], "big")
+        sale_div = (
+            omni_tx["propertyidforsaleisdivisible"]
+            if isinstance(omni_tx, dict) and isinstance(omni_tx.get("propertyidforsaleisdivisible"), bool)
+            else is_div
+        )
+        des_div = (
+            omni_tx["propertyiddesiredisdivisible"]
+            if isinstance(omni_tx, dict) and isinstance(omni_tx.get("propertyiddesiredisdivisible"), bool)
+            else is_div
+        )
+        dec["property_for_sale"] = p_sale
+        dec["amount_for_sale_raw"] = a_sale
+        dec["amount_for_sale"] = _fmt_willets(a_sale, sale_div)
+        dec["property_desired"] = p_des
+        dec["amount_desired_raw"] = a_des
+        dec["amount_desired"] = _fmt_willets(a_des, des_div)
+    elif typ == 27 and ver == 0 and len(p) >= 12:
+        dec["property_for_sale"] = int.from_bytes(p[4:8], "big")
+        dec["property_desired"] = int.from_bytes(p[8:12], "big")
+    elif typ == 28 and ver == 0 and len(p) >= 5:
+        eco = p[4]
+        dec["ecosystem"] = eco
+        dec["ecosystem_name"] = ECO_NAMES.get(eco, str(eco))
+    elif typ in (53, 70, 71, 72, 73, 74) and ver == 0 and len(p) >= 8:
+        dec["property"] = int.from_bytes(p[4:8], "big")
     elif typ in (57, 58, 59) and len(p) == 16 and ver == 0:
         prop = int.from_bytes(p[4:8], "big")
         amt = int.from_bytes(p[8:16], "big")
@@ -614,7 +813,7 @@ def decode_class_c(payload_hex):
         amt = int.from_bytes(p[8:16], "big")
         dec["property"] = prop
         dec["amount_raw"] = amt
-        dec["amount"] = "%.8f" % (amt / 1e8)
+        dec["amount"] = _fmt_willets(amt, is_div)
         if len(p) > 16:
             memo, _ = _read_cstr(p, 16, max_len=256)
             if memo:
@@ -659,11 +858,11 @@ def decode_class_c(payload_hex):
             dec["oracle_count"] = cnt
             dec["oracles"] = oracles
             dec["peg_operation"] = "Peg Oracle Set Update"
-    elif typ in (50, 54) and len(p) >= 16 and ver == 0:
+    elif typ in (50, 51, 54) and len(p) >= 16 and ver == 0:
         eco = p[4]
         ptype = int.from_bytes(p[5:7], "big")
         prev_id = int.from_bytes(p[7:11], "big")
-        divisible = ptype == 2
+        divisible_prop = ptype == 2
         cur = 11
         strs = []
         for _ in range(5):
@@ -676,7 +875,7 @@ def decode_class_c(payload_hex):
             dec.update({
                 "ecosystem": eco,
                 "property_type": ptype,
-                "divisible": divisible,
+                "divisible": divisible_prop,
                 "previous_property_id": prev_id,
                 "category": strs[0],
                 "subcategory": strs[1],
@@ -687,43 +886,90 @@ def decode_class_c(payload_hex):
             if typ == 50 and cur + 8 == len(p):
                 amt = int.from_bytes(p[cur:cur + 8], "big")
                 dec["amount_raw"] = amt
-                dec["amount"] = _fmt_willets(amt, divisible)
+                dec["amount"] = _fmt_willets(amt, divisible_prop)
+            elif typ == 51 and cur + 22 <= len(p):
+                des_prop = int.from_bytes(p[cur:cur + 4], "big")
+                tpu = int.from_bytes(p[cur + 4:cur + 12], "big")
+                deadline = int.from_bytes(p[cur + 12:cur + 20], "big")
+                early_bonus = p[cur + 20]
+                issuer_pct = p[cur + 21]
+                dec.update({
+                    "desired_property": des_prop,
+                    "tokens_per_unit_raw": tpu,
+                    "tokens_per_unit": _fmt_willets(tpu, divisible_prop),
+                    "deadline": deadline,
+                    "early_bonus": early_bonus,
+                    "issuer_percentage": issuer_pct,
+                })
             elif typ == 54 and cur < len(p):
-                peg_info = _decode_peg_trailing(p, cur, divisible)
+                peg_info = _decode_peg_trailing(p, cur, divisible_prop)
                 if peg_info is not None:
                     dec["type"] = "Create Pegged Property (%s)" % (
                         "Phase A In-Kind" if peg_info["mode"] == "phase_a" else "Phase B USD Parity"
                     )
                     dec["peg"] = peg_info
-    elif typ == 200 and len(p) == 76 and ver == 0 and p[4:9] == b"MCPR1" and p[9] == 1:
-        anchor = p[4:76]
-        prop = int.from_bytes(anchor[6:10], "big")
-        epoch = int.from_bytes(anchor[10:18], "big")
-        l1_circ = int.from_bytes(anchor[18:26], "big")
-        reserves = int.from_bytes(anchor[26:34], "big")
-        expiry = int.from_bytes(b"\x00\x00" + anchor[34:40], "big")
-        digest = anchor[40:72].hex()
-        if prop > 0 and epoch > 0 and reserves >= l1_circ and expiry > 0 and digest != ("00" * 32):
-            ratio_bps = 10000 if l1_circ == 0 else min((reserves * 10000) // l1_circ, (1 << 64) - 1)
-            dec["type"] = "Proof-of-Reserve Anchor (MCPR1)"
-            dec["property"] = prop
-            dec["mcpr1"] = {
-                "magic": "MCPR1",
-                "version": 1,
-                "property": prop,
-                "epoch": epoch,
-                "l1_circulating_raw": l1_circ,
-                "l1_circulating": "%.8f" % (l1_circ / 1e8),
-                "offchain_reserves_raw": reserves,
-                "offchain_reserves": "%.8f" % (reserves / 1e8),
-                "reserve_ratio_bps": ratio_bps,
-                "solvency_verified": reserves >= l1_circ,
-                "expiry_unix": expiry,
-                "attestation_digest": digest,
-            }
-    elif typ not in (50, 51, 54, 57, 58, 59, 60, 61, 62, 200) and len(p) >= 16:
-        dec["property"] = int.from_bytes(p[4:8], "big")
-        dec["amount"] = "%.8f" % (int.from_bytes(p[8:16], "big") / 1e8)
+    elif typ in (185, 186) and ver == 0 and len(p) >= 37:
+        prop = int.from_bytes(p[4:8], "big")
+        amt = int.from_bytes(p[8:16], "big")
+        addr_ver = p[16]
+        addr_hash = p[17:49] if len(p) == 49 else p[17:37]
+        dec["property"] = prop
+        dec["amount_raw"] = amt
+        dec["amount"] = _fmt_willets(amt, is_div)
+        dec["address_version"] = addr_ver
+        dec["address_hash"] = addr_hash.hex()
+    elif typ == 200 and ver == 0:
+        decoded_mcpr1 = False
+        if len(p) == 76 and p[4:9] == b"MCPR1" and p[9] == 1:
+            anchor = p[4:76]
+            prop = int.from_bytes(anchor[6:10], "big")
+            epoch = int.from_bytes(anchor[10:18], "big")
+            l1_circ = int.from_bytes(anchor[18:26], "big")
+            reserves = int.from_bytes(anchor[26:34], "big")
+            expiry = int.from_bytes(b"\x00\x00" + anchor[34:40], "big")
+            digest = anchor[40:72].hex()
+            if prop > 0 and epoch > 0 and reserves >= l1_circ and expiry > 0 and digest != ("00" * 32):
+                ratio_bps = 10000 if l1_circ == 0 else min((reserves * 10000) // l1_circ, (1 << 64) - 1)
+                dec["type"] = "Proof-of-Reserve Anchor (MCPR1)"
+                dec["property"] = prop
+                dec["mcpr1"] = {
+                    "magic": "MCPR1",
+                    "version": 1,
+                    "property": prop,
+                    "epoch": epoch,
+                    "l1_circulating_raw": l1_circ,
+                    "l1_circulating": "%.8f" % (l1_circ / 1e8),
+                    "offchain_reserves_raw": reserves,
+                    "offchain_reserves": "%.8f" % (reserves / 1e8),
+                    "reserve_ratio_bps": ratio_bps,
+                    "solvency_verified": reserves >= l1_circ,
+                    "expiry_unix": expiry,
+                    "attestation_digest": digest,
+                }
+                decoded_mcpr1 = True
+        if not decoded_mcpr1:
+            raw = p[4:]
+            dec["data_bytes"] = len(raw)
+            dec["data_hex"] = raw[:256].hex() + ("..." if len(raw) > 256 else "")
+            if raw:
+                try:
+                    txt = raw[:256].decode("utf-8")
+                    if txt and all(ch.isprintable() or ch in "\t\n\r" for ch in txt):
+                        dec["data_utf8"] = txt
+                except UnicodeDecodeError:
+                    pass
+    elif typ == 201 and ver == 0 and len(p) >= 26:
+        prop = int.from_bytes(p[4:8], "big")
+        tok_start = int.from_bytes(p[8:16], "big")
+        tok_end = int.from_bytes(p[16:24], "big")
+        issuer = bool(p[24])
+        data_str, _ = _read_cstr(p, 25, max_len=256)
+        dec["property"] = prop
+        dec["token_start"] = tok_start
+        dec["token_end"] = tok_end
+        dec["issuer"] = issuer
+        if data_str is not None:
+            dec["data"] = data_str
 
     return {"decoded_payload": dec}
 
@@ -871,7 +1117,10 @@ def tx_report(txid):
         mc["shielded_mcpt_carrier"] = c
     decoded = mc_decode(txid)
     if mc["omni_class_c_payloads"]:
-        decoded.update(decode_class_c(mc["omni_class_c_payloads"][0]["payload"]))
+        decoded.update(decode_class_c(
+            mc["omni_class_c_payloads"][0]["payload"],
+            omni_tx=decoded.get("omni_gettransaction"),
+        ))
     mc.update(decoded)
     ms = mc_status()
     mc["mastercoin_core_status"] = ms
@@ -891,22 +1140,9 @@ def tx_report(txid):
         mc["summary"] = "Mastercoin Proof-of-Reserve Anchor (MCPR1), property #%s, epoch %s, reserves %s >= circulating %s (%s bps)" % (
             por["property"], por["epoch"], por["offchain_reserves"], por["l1_circulating"], por["reserve_ratio_bps"])
     elif "omni_gettransaction" in mc:
-        o = mc["omni_gettransaction"]
-        mc["summary"] = "Mastercoin %s, property %s, amount %s, valid=%s" % (
-            o.get("type"), o.get("propertyid"), o.get("amount"), o.get("valid"))
+        mc["summary"] = _format_omni_summary(mc["omni_gettransaction"])
     elif dp:
-        if dp.get("peg"):
-            pg = dp["peg"]
-            mc["summary"] = "Mastercoin %s '%s' (bond property #%s)" % (
-                dp.get("type"), dp.get("name", ""), pg.get("bond_property"))
-        elif dp.get("tx_type") == 61 and "price_usd" in dp:
-            mc["summary"] = "Mastercoin Peg Price Attestation, property #%s, price $%s, backed_supply %s" % (
-                dp.get("property"), dp.get("price_usd"), dp.get("backed_supply"))
-        else:
-            mc["summary"] = "Mastercoin %s (Class C OP_RETURN), property %s, amount %s" % (
-                dp.get("type"), dp.get("property", "n/a"), dp.get("amount", "n/a"))
-        if "consensus_valid" in mc:
-            mc["summary"] += ", valid=%s (Mastercoin Core #767 consensus)" % mc["consensus_valid"]
+        mc["summary"] = _format_decoded_payload_summary(dp, consensus_valid=mc.get("consensus_valid"))
     else:
         mc["summary"] = "Mastercoin OP_RETURN payload present"
     rep["mastercoin"] = mc
@@ -1025,7 +1261,12 @@ def verify_report(txid):
         v["shielded"] = {k: c.get(k) for k in ("mode_name", "property", "delta", "network", "canonical", "consensus_verdict")}
     if "omni_gettransaction" in rep["mastercoin"]:
         o = rep["mastercoin"]["omni_gettransaction"]
-        v["mastercoin_tx"] = {k: o.get(k) for k in ("type", "propertyid", "amount", "valid", "sendingaddress", "referenceaddress")}
+        mt = {k: o.get(k) for k in ("type", "propertyid", "amount", "valid", "sendingaddress", "referenceaddress")}
+        if mt.get("valid") is None:
+            derived = _omni_valid(o)
+            if derived is not None:
+                mt["valid"] = derived
+        v["mastercoin_tx"] = mt
     dp = rep["mastercoin"].get("decoded_payload") or {}
     if dp.get("mcpr1"):
         v["proof_of_reserve_mcpr1"] = dp["mcpr1"]
