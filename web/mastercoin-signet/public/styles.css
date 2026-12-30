@@ -940,6 +940,54 @@ details.json-box summary::-webkit-details-marker {
   }
 }
 
+/* mUSD Peg Simulator */
+.peg-intro {
+  margin: 0 0 14px;
+  color: var(--muted);
+  font-size: 0.9rem;
+  line-height: 1.55;
+}
+
+.peg-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+.peg-sim-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.peg-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--sheet-2);
+  border: 1px solid var(--line);
+}
+
+.peg-input {
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--sheet);
+  color: var(--ink);
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+
+.peg-input:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
 /* Footer */
 .footer {
   border-top: 1px solid var(--line);
@@ -973,7 +1021,8 @@ details.json-box summary::-webkit-details-marker {
 
 /* Responsive */
 @media (max-width: 980px) {
-  .stats-grid {
+  .stats-grid,
+  .peg-sim-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .featured-grid,
@@ -1000,6 +1049,7 @@ details.json-box summary::-webkit-details-marker {
     width: 100%;
   }
   .stats-grid,
+  .peg-sim-grid,
   .kv-grid {
     grid-template-columns: 1fr;
   }

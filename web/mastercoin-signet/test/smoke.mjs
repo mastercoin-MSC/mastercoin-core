@@ -24,7 +24,22 @@ assert.match(html, /connect-src 'self' https:\/\/signet-api\.mastercoin\.org/, "
 assert.doesNotMatch(html, /fonts\.googleapis|unpkg\.com|jsdelivr\.net|cdnjs/, "Must have zero external CDN dependencies");
 
 // 3. Required interactive elements & API endpoints
-for (const id of ["search-form", "q", "q-kind", "stats", "out", "featured-grid", "btn-theme"]) {
+for (const id of [
+  "search-form",
+  "q",
+  "q-kind",
+  "stats",
+  "out",
+  "featured-grid",
+  "btn-theme",
+  "musd-sandbox",
+  "peg-regime-badge",
+  "peg-presets",
+  "peg-sim-results",
+  "peg-bond-btc",
+  "peg-price-usd",
+  "peg-supply-usd",
+]) {
   assert.ok(html.includes(`id="${id}"`), `Missing #${id} in index.html`);
 }
 assert.match(js, /https:\/\/signet-api\.mastercoin\.org/, "Missing signet-api base URL");
@@ -32,6 +47,9 @@ assert.match(js, /\/summary/, "Missing /summary endpoint");
 assert.match(js, /\/tx\//, "Missing /tx/ endpoint");
 assert.match(js, /\/address\//, "Missing /address/ endpoint");
 assert.match(js, /escapeHtml/, "Missing XSS escape helper");
+assert.match(js, /initPegSimulator/, "Missing mUSD Phase B peg simulator in app.js");
+assert.match(js, /renderMcpr1Card/, "Missing MCPR1 Proof-of-Reserve card renderer in app.js");
+assert.match(js, /renderPegCard/, "Missing Pegged Currency card renderer in app.js");
 
 // 4. Featured GitHub documentation references
 assert.match(
@@ -45,9 +63,12 @@ for (const doc of [
   "CRYPTOGRAPHER-REVIEW-PACKET-299.md",
   "PQSB-SIGNET-REHEARSAL-65.md",
   "QSB-ADOPTION.md",
+  "PEG-DESIGN.md",
+  "SIGNET-MUSD-DEMO.md",
 ]) {
-  assert.ok(js.includes(doc), `Missing featured doc reference ${doc} in app.js`);
+  assert.ok(js.includes(doc) || html.includes(doc), `Missing featured doc reference ${doc}`);
 }
 assert.ok(html.includes("VERIFY-MILESTONES.md"), "Missing VERIFY-MILESTONES.md link in index.html");
+assert.ok(html.includes("SIGNET-MUSD-DEMO.md"), "Missing SIGNET-MUSD-DEMO.md link in index.html");
 
 console.log("mastercoin-signet smoke test: PASS");
