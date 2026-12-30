@@ -276,6 +276,48 @@ def submit_package(rpc, hexes):
         return accepted, json.dumps(res)[:1200]
     return bool(res), str(res)
 
+def is_truc_size_reject(res, limit_vb):
+    """True only when `res` rejects for the TRUC child-size limit itself.
+
+    Run 52790381017 counted rejections as passes when the child actually
+    failed with bad-txns-inputs-missingorspent, so a bare rejection is no
+    longer enough: the package message must carry Core's size wording
+    ('is too big: <vsize> > <limit> virtual bytes') for this node."""
+    s = str(res)
+    return "is too big" in s and f"> {limit_vb} virtual bytes" in s
+
+def preflight_child(node, parent_hex, parent_dec, child_hex, fees):
+    """Diagnose a package before submitting it (returns (ok, detail)).
+
+    Checks the anchor really is parent vout 1 (0-sat P2A), that every fee
+    input is a confirmed, unspent UTXO, and that each fee witness is
+    [tapscript, control_block] in that order. A failure here names the
+    broken input instead of surfacing as a bare 'transaction failed'."""
+    probs = []
+    pdec = node.rpc.call("decoderawtransaction", parent_hex)
+    if len(pdec["vout"]) < 2 or pdec["vout"][1]["scriptPubKey"]["hex"] != P2A_SCRIPT.hex():
+        probs.append("parent vout 1 is not the 0-sat P2A anchor")
+    cdec = node.rpc.call("decoderawtransaction", child_hex)
+    vin = cdec["vin"]
+    if not vin or vin[0]["txid"] != parent_dec["txid"] or vin[0]["vout"] != 1:
+        probs.append("child input 0 does not spend parent vout 1 (anchor)")
+    if vin and vin[0].get("txinwitness"):
+        probs.append("anchor input witness is not empty")
+    for i, (txid, vout, _amt, script, ctrl) in enumerate(fees):
+        v = vin[i + 1] if i + 1 < len(vin) else {}
+        if v.get("txid") != txid or v.get("vout") != vout:
+            probs.append(f"fee input {i} prevout mismatch: {v.get('txid')}:{v.get('vout')}")
+            continue
+        utxo = node.rpc.call("gettxout", txid, vout, True)
+        if utxo is None:
+            probs.append(f"fee input {i} {txid}:{vout} missing or spent (gettxout null)")
+        elif utxo.get("confirmations", 0) < 1:
+            probs.append(f"fee input {i} {txid}:{vout} unconfirmed")
+        wit = v.get("txinwitness") or []
+        if len(wit) != 2 or wit[0] != script.hex() or wit[1] != ctrl.hex():
+            probs.append(f"fee input {i} witness is not [tapscript, control_block]")
+    return not probs, "; ".join(probs) if probs else "anchor, fee UTXOs and witnesses ok"
+
 # ---------------------------------------------------------------- node driver
 class Node:
     def __init__(self, label, bitcoind, workdir, port, limit_vb):
@@ -370,15 +412,20 @@ def run_node(label, bitcoind, workdir, port, limit_vb):
                                         "address, coinbase-funded UTXO")}
         ok, res = rpc_try(node.rpc, "sendrawtransaction", parent_hex)
         out["parent_alone"] = {"accepted": ok, "result": str(res)}
-        check("parent alone rejected (0-fee)", not ok, res)
+        # This scenario is specifically about the min-relay-fee rule, so it
+        # is the one rejection that must NOT be a TRUC size rejection.
+        check("parent alone rejected (0-fee)",
+              not ok and "min relay fee" in str(res), res)
 
         for name, fees in (("child_1fee", [fee1]), ("child_2fee", [fee1, fee2])):
             child_hex, w, vs = make_child(parent_dec["txid"], fees, dest_spk, 20_000)
             dec = node.rpc.call("decoderawtransaction", child_hex)
             entry_vsize = dec["vsize"]
             expect_ok = entry_vsize <= limit_vb
+            pf_ok, pf = preflight_child(node, parent_hex, parent_dec, child_hex, fees)
             ok, res = submit_package(node.rpc, [parent_hex, child_hex])
             sc = {"weight": dec["weight"], "vsize": dec["vsize"], "fee_sats": 20_000,
+                  "preflight": pf,
                   "witness_bytes_fee_input": len(script) + len(fees[0][4]) + 4,
                   "expected_accept": expect_ok, "accepted": ok, "result": str(res)[:800]}
             if ok:
@@ -394,28 +441,38 @@ def run_node(label, bitcoind, workdir, port, limit_vb):
                     # clear mempool for the next scenario by mining
                     node.mine(node.addr); sc["mined"] = True
             out["scenarios"][name] = sc
+            # A rejection only counts when it is the TRUC size limit (see
+            # is_truc_size_reject); any other reason is a FAIL.
+            good = pf_ok and ok == expect_ok and (expect_ok or is_truc_size_reject(res, limit_vb))
+            if ok: good = good and sc.get("in_mempool", False)
             check(f"{name} package {'accepted' if expect_ok else 'rejected'} "
-                  f"(vsize {entry_vsize} vs limit {limit_vb})", ok == expect_ok, str(res)[:300])
-            # fresh parent for the next scenario (previous one is mined/spent)
+                  f"(vsize {entry_vsize} vs limit {limit_vb})", good,
+                  f"preflight: {pf} | {str(res)[:300]}")
+            # Fresh parent + fee inputs for the next scenario. Fund FIRST:
+            # build_parent only signs (never broadcasts), so funding after
+            # it lets the wallet spend the parent's own input in a funding
+            # tx, confirming a spend of the coin the parent needs. That is
+            # what failed child_2fee in run 52790381017 with
+            # bad-txns-inputs-missingorspent on every node.
             if name == "child_1fee":
-                parent_hex, parent_dec, _ = build_parent(node)
                 fee1 = fund_standin(node, script); fee2 = fund_standin(node, script)
+                parent_hex, parent_dec, _ = build_parent(node)
 
         # boundary controls: just under / just over this node's limit
         for tag, target in (("just_under", limit_vb - 10), ("just_over", limit_vb + 10)):
-            p_hex, p_dec, _ = build_parent(node)
             tot, bscript, _, bctrl, bvs, _ = sized_standin(target, dest_spk)
-            bfee = fund_standin(node, bscript)
+            bfee = fund_standin(node, bscript)  # fund before build_parent (above)
+            p_hex, p_dec, _ = build_parent(node)
             child_hex, w, vs = make_child(p_dec["txid"], [bfee], dest_spk, 20_000)
+            pf_ok, pf = preflight_child(node, p_hex, p_dec, child_hex, [bfee])
             ok, res = submit_package(node.rpc, [p_hex, child_hex])
             # Expectation follows the measured vsize vs the limit (chunk
             # overhead can shift the attainable size a few vB off target).
             want = vs <= limit_vb
             out["scenarios"][tag] = {"target_vsize": target, "actual_vsize": vs,
                                      "sig_bytes": tot, "accepted": ok, "result": str(res)[:500]}
-            is_truc = ("truc" in str(res).lower() or "child" in str(res).lower()
-                       or ok == want)
-            check(f"{tag} ({vs} vB)", ok == want and (want or is_truc), str(res)[:300])
+            good = pf_ok and ok == want and (want or is_truc_size_reject(res, limit_vb))
+            check(f"{tag} ({vs} vB)", good, f"preflight: {pf} | {str(res)[:300]}")
             if ok: node.mine(node.addr)
 
         # exact post weights: stand-in padded so the whole child weighs
@@ -428,18 +485,30 @@ def run_node(label, bitcoind, workdir, port, limit_vb):
             child_hex, w, vs = make_child(p_dec["txid"], fees, dest_spk, 20_000)
             dec = node.rpc.call("decoderawtransaction", child_hex)
             expect_ok = dec["vsize"] <= limit_vb
+            pf_ok, pf = preflight_child(node, p_hex, p_dec, child_hex, fees)
             ok, res = submit_package(node.rpc, [p_hex, child_hex])
             out["scenarios"][name] = {
                 "target_weight_wu": target_wu, "weight": dec["weight"],
                 "vsize": dec["vsize"], "sig_bytes_per_input": totals,
+                "preflight": pf,
                 "expected_accept": expect_ok, "accepted": ok,
                 "result": str(res)[:800]}
+            good = (pf_ok and dec["weight"] == target_wu and ok == expect_ok
+                    and (expect_ok or is_truc_size_reject(res, limit_vb)))
             check(f"{name} exact {target_wu} WU ({dec['vsize']} vB vs limit {limit_vb})",
-                  dec["weight"] == target_wu and ok == expect_ok, str(res)[:300])
+                  good, f"preflight: {pf} | {str(res)[:300]}")
             if ok: node.mine(node.addr)
 
         out.update(measure_cost(node, dest_spk, build_parent, fund_standin,
                                 parent_dec, out))
+        cost = out["cost"]
+        check("largest pinned child accepted "
+              f"({cost['largest_child_weight']} WU, "
+              f"{cost['worst_case_share_of_400k_wu_pct']}% of 400,000 WU)",
+              cost["largest_accepted"], cost["largest_result"])
+        check("replacement of pinned child succeeded (lowest fee recorded)",
+              cost.get("replacement_fee_sats") is not None,
+              json.dumps(cost.get("replacement_attempts", []))[:400])
     finally:
         node.stop()
     out["ok"] = all(c["ok"] for c in out["checks"])
@@ -450,11 +519,13 @@ def measure_cost(node, dest_spk, build_parent_fn, fund_fn, _pdec, out):
     limit = node.limit_vb
     tot, script, _, ctrl, vs, w = sized_standin(limit - 5, dest_spk)
     fee = fund_fn(node, script)
-    # Pre-fund both replacement fee inputs BEFORE the big child enters the
+    # Pre-fund the replacement fee inputs BEFORE the big child enters the
     # mempool: fund_fn mines a block, which would mine (and un-pin) the big
-    # child and spend the anchor it is supposed to conflict on.
-    fee2 = fund_fn(node, build_tapscript(600)[0])
-    fee3 = fund_fn(node, build_tapscript(600)[0])
+    # child and spend the anchor the replacement must conflict on. Run
+    # 52790381017 funded them afterwards, so both replacements failed with
+    # bad-txns-inputs-missingorspent and no fee was ever measured.
+    small_script = build_tapscript(600)[0]
+    repl_fees = [fund_fn(node, small_script) for _ in range(5)]
     p_hex, p_dec, _ = build_parent_fn(node)
     low_fee = max(vs, 1000)  # ~1 sat/vB: cheapest max-size child
     big_hex, bw, bvs = make_child(p_dec["txid"], [fee], dest_spk, low_fee)
@@ -465,26 +536,34 @@ def measure_cost(node, dest_spk, build_parent_fn, fund_fn, _pdec, out):
          "worst_case_share_of_400k_wu_pct": round(100.0 * bw / STANDARD_TX_MAX_WEIGHT, 2),
          "ratio_vs_stock_4000wu": round(bw / 4000.0, 2)}
     if ok:
-        # Both replacements spend the same parent anchor (vout 1) as the big
-        # child, so they genuinely conflict on it; no mining happens between
-        # the big child entering the mempool and these attempts.
+        # Every replacement spends the same parent anchor (vout 1) as the
+        # big child, so it genuinely conflicts on it, and the big child is
+        # still sitting in the mempool: nothing is mined between its
+        # acceptance above and the attempts below. The parent is already
+        # in the mempool, so a single sendrawtransaction can carry the
+        # replacement; submitpackage is not needed.
+        mem = node.rpc.call("getrawmempool")
+        big_txid = node.rpc.call("decoderawtransaction", big_hex)["txid"]
         m["replacement_conflict"] = "all children spend parent vout 1 (0-sat P2A anchor)"
-        small_hex, sw, svs = make_child(p_dec["txid"], [fee2], dest_spk, 2000)
-        ok2, res2 = rpc_try(node.rpc, "sendrawtransaction", small_hex)
-        # BIP-125: replacement must beat replaced fees + 1 sat/vB of its own size
+        m["pinned_child_in_mempool"] = big_txid in mem
+        _, _, svs = make_child(p_dec["txid"], [repl_fees[0]], dest_spk, 0)
+        # BIP-125: a replacement must beat the replaced fee plus 1 sat/vB
+        # of its own vsize. Try fees in increasing order and record the
+        # lowest one the node accepts.
         required = low_fee + svs
-        m.update({"small_replacement_fee_sats": 2000, "small_replacement_accepted": ok2,
-                  "small_replacement_result": str(res2)[:400],
-                  "bip125_min_replacement_fee_sats": required})
-        _, _, avs = make_child(p_dec["txid"], [fee3], dest_spk, 0)
-        # If the small replacement landed, the adequate one must beat it too.
-        replaced_fee = 2000 if ok2 else low_fee
-        adeq_fee = replaced_fee + avs + 1000
-        big_pay_hex, _, _ = make_child(p_dec["txid"], [fee3], dest_spk, adeq_fee)
-        ok3, res3 = rpc_try(node.rpc, "sendrawtransaction", big_pay_hex)
-        m.update({"adequate_replacement_fee_sats": adeq_fee,
-                  "adequate_replacement_accepted": ok3,
-                  "adequate_replacement_result": str(res3)[:400]})
+        ladder = sorted({500, 1500, required, required + 1000, required + 10_000})
+        attempts, lowest = [], None
+        for i, fee_sats in enumerate(ladder):
+            r_hex, _, _ = make_child(p_dec["txid"], [repl_fees[i]], dest_spk, fee_sats)
+            ok_r, res_r = rpc_try(node.rpc, "sendrawtransaction", r_hex)
+            attempts.append({"fee_sats": fee_sats, "accepted": ok_r,
+                             "result": str(res_r)[:300]})
+            if ok_r:
+                lowest = fee_sats
+                break
+        m.update({"bip125_min_replacement_fee_sats": required,
+                  "replacement_attempts": attempts,
+                  "replacement_fee_sats": lowest})
         node.mine(node.addr)
     print(f"[{node.label}] cost: {json.dumps(m)}", flush=True)
     return {"cost": m}
@@ -514,6 +593,14 @@ def selftest():
                       "exact_post_weights": exact,
                       "post": POST}, indent=2))
     assert v1 > 1000 and v1 <= 3000, v1
+    # Rejection-reason gate: only Core's TRUC size wording counts.
+    good = ('{"package_msg": "TRUC-violation, version=3 child tx ab is too big: '
+            '1692 > 1000 virtual bytes"}')
+    wrong = '{"package_msg": "transaction failed", "error": "bad-txns-inputs-missingorspent"}'
+    assert is_truc_size_reject(good, 1000)
+    assert not is_truc_size_reject(good, 3000)
+    assert not is_truc_size_reject(wrong, 1000)
+    print(json.dumps({"rejection_gate_selftest": "ok"}))
     return 0
 
 def main():

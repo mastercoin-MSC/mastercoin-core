@@ -67,9 +67,19 @@ Per node it checks: the 0-fee parent alone is rejected; the 1-fee-input and
 2-fee-input packages are accepted exactly when their vsize is within the
 node's limit; a child just under the limit is accepted and one just over is
 rejected (showing the boundary is the TRUC limit); accepted packages enter
-the mempool and mine. It also measures the largest pinnable child and a
-BIP-125 replacement attempt (fee the replacement must pay), reported — not
-asserted — in the JSON `cost` block. The replacement fee inputs are funded
+the mempool and mine. Every rejection is asserted on its reason: it only
+counts when the package message says `is too big: <vsize> > <limit>
+virtual bytes` for that node's limit (the parent-alone check is the one
+exception — it must say `min relay fee not met`). Before each package is
+submitted the script preflights it: the anchor must be parent vout 1,
+every fee input must be a confirmed unspent UTXO (`gettxout`), and each
+fee witness must be `[tapscript, control_block]`. Fee inputs are always
+funded **before** the parent is built — building only signs, so funding
+afterwards let the wallet spend the parent's own input and killed the
+2-fee child with `bad-txns-inputs-missingorspent` (see below). It also
+measures the largest pinnable child and a BIP-125 replacement ladder
+(increasing fees, lowest accepted fee recorded), asserted in the JSON
+`cost` block. The replacement fee inputs are funded
 before the large child enters the mempool (funding mines a block, which
 would otherwise mine the pinned child and spend the anchor the replacement
 must conflict on), and both replacements spend the same parent anchor
@@ -106,8 +116,36 @@ Actions run: the first run
 failed in "Build patched variants" with `Cap'n Proto is required but was
 not found` from `src/ipc/libmultiprocess/CMakeLists.txt` — the
 `-DENABLE_IPC=OFF` fix above addresses that. _Green-run link and the table
-above to be filled only from that green run; no node results are claimed
-until then._
+above to be filled only from a run on the final head where the script
+itself exits 0 (no `FAIL` lines); no node results are claimed until then._
+
+### What run 52790381017 showed (not a green result)
+
+Run [52790381017](https://github.com/mastercoin-MSC/mastercoin-core/actions/runs/52790381017)
+looked green only because `tee` hid the script's nonzero exit; the log
+contains `FAIL` lines, so **nothing in this subsection is a proof
+result** — it is the diagnostic record the fixes above come from:
+
+- Stock rejected the 1-fee child (measured 6,765 WU, 1,692 vB) with
+  `TRUC-violation, version=3 child tx 60083fe2... is too big: 1692 > 1000
+  virtual bytes`; patched3000 and patched4000 accepted it (both txs in
+  mempool, then mined). Boundary just-under/just-over behaved at all
+  three limits.
+- Parent alone rejected with `min relay fee not met, 0 < 13`; parent
+  measured 489 WU, 123 vB (P2WPKH wallet input — see below).
+- `child_2fee` (13,199 WU, 3,300 vB) failed on **all** nodes with
+  `transaction failed` / `bad-txns-inputs-missingorspent` — never a TRUC
+  size rejection — so its stock/patched3000 "passes" were meaningless.
+  Root cause fixed above: the refresh path built the (signed, unbroadcast)
+  parent before funding the fee inputs, and the funding transactions
+  could spend the parent's own input.
+- Both replacement attempts failed with `bad-txns-inputs-missingorspent`
+  because the fee inputs were funded after the pinned child entered the
+  mempool (funding mines, un-pinning it). No replacement fee was measured.
+- Largest accepted child (limit − 5 vB target): 3,978 WU (stock, 0.99%
+  of the 400,000 WU cap), 11,979 WU (patched3000, 2.99%), 15,978 WU
+  (patched4000, 3.99%) — i.e. 4,000 / 12,000 / 16,000 WU limits pin at
+  ~1% / 3% / 4% of the standardness cap.
 
 Offline self-test (byte arithmetic only, run locally before the first CI run)
 measured: stand-in tapscript 6,232 bytes; 1-fee child 6,765 WU (1,692 vB);
@@ -126,13 +164,16 @@ From the offline self-test (to be confirmed or corrected by the Actions run):
   exceeds even the proposed 3,000 vB (12,000 WU) limit and needs the
   4,000 vB variant — the 12,000 WU proposal has less headroom for multi-input
   children than the post's 12,377 WU figure suggests.
-- Parent weight (post: 501 WU) is measured per node from
-  `decoderawtransaction` and recorded in the JSON. The parent here spends a
-  wallet P2WPKH UTXO (`getnewaddress` default bech32 address, coinbase-funded),
-  so its measured weight reflects a P2WPKH input plus the 0-sat P2A output;
-  a post figure built on a different input type (e.g. a taproot input) is
-  not directly comparable, and any gap from 501 WU is explained by that
-  input-type choice unless the Actions measurement shows otherwise.
+- Parent weight: post 501 WU vs 489 WU measured in run 52790381017. The
+  parent here spends a P2WPKH wallet input and pays a plain output, not a
+  P2MR `OP_TEMPLATEHASH` parent, which accounts for the 12 WU gap. It
+  does not affect the claim: the TRUC limit applies to the child, not
+  the parent.
+- Exact-weight confirmation (offline arithmetic, `--selftest`): a child
+  of exactly 12,377 WU is 3,095 vB, so it must be rejected at the
+  12,000 WU (3,000 vB) limit and accepted at 16,000 WU (4,000 vB); the
+  exact-weight scenarios assert exactly that on the node, with the
+  rejection required to carry the `is too big` wording.
 - Exact-weight check: at the post's own 12,377 WU the 2-fee child is
   3,095 vB, which is itself over a 3,000 vB limit — so on the post's own
   numbers a 3,000 vB raise does not cover the 2-fee-input case, separate
