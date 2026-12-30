@@ -539,7 +539,8 @@ fn evm_adapter_rejects_zero_escrow_and_equal_commitments() {
         claim_commitment: [0x33; 20],
         refund_commitment: [0x33; 20],
         t0: 1_000,
-        t1: 2_000,
+        // 1_000 + 93_600: satisfies the mainnet minimum claim window.
+        t1: 94_600,
         quote_nonce: [7u8; 32],
     };
     assert!(

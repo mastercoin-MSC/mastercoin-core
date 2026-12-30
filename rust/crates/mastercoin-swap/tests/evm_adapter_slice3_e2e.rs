@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use mastercoin_swap::adapter::evm::{
     commitment_from_secp_point, timelocks_for, chain_by_id, EvmAdapter, EvmLockParams,
+    MAINNET_CLAIM_WINDOW_SECS, TESTNET_CLAIM_WINDOW_SECS,
 };
 use mastercoin_swap::adapter::evm_rpc::{
     abi_selector, compute_evm_swap_id, read_bounded_evm_response, Eip1559Tx, EvmRpcClient,
@@ -32,6 +33,7 @@ struct MockEvmState {
     block_timestamp: u64,
     escrow_next_nonce: u64,
     stage: u8, // 0=Invalid, 1=Pending, 2=Ready, 3=Claimed, 4=Refunded
+    escrow_code_hex: String,
     revealed_secret: [u8; 32],
     sent_txs: Vec<String>,
 }
@@ -132,7 +134,10 @@ fn handle_evm_rpc(body: &str, state: &Arc<Mutex<MockEvmState>>) -> String {
         );
     }
     if body.contains(r#""method":"eth_getCode""#) {
-        return r#"{"jsonrpc":"2.0","id":1,"result":"0x6080604052"}"#.to_string();
+        return format!(
+            r#"{{"jsonrpc":"2.0","id":1,"result":"{}"}}"#,
+            st.escrow_code_hex
+        );
     }
     if body.contains(r#""method":"eth_getTransactionCount""#) {
         return format!(
@@ -244,6 +249,7 @@ fn test_evm_adapter_slice3_full_arbitrum_xmr_lifecycle_and_adversarial_guards() 
         block_timestamp: lock_unix + 60,
         escrow_next_nonce: 42,
         stage: 1, // Pending
+        escrow_code_hex: "0x6080604052".to_string(),
         revealed_secret: [0u8; 32],
         sent_txs: Vec::new(),
     }));
@@ -556,4 +562,162 @@ fn test_evm_rpc_security_bounds_abi_strictness_chunked_reject_and_tor_isolation(
     assert_ne!(c1.isolation_token, c2.isolation_token);
     let c3 = c1.with_isolation_token("custom-swap-42");
     assert_eq!(c3.isolation_token, "custom-swap-42");
+}
+
+/// RT-C3 attack: a fake escrow / EOA that answers `swaps()` with
+/// `Stage::Ready` (and holds zero USDT) must never trick Bob into
+/// locking real XMR. `verify_lock_finalized` (and `inspect_settlement`)
+/// must pin the escrow runtime bytecode at the finalized tag, and a
+/// mainnet `t1` shorter than the 26 h claim window must fail closed.
+#[test]
+fn attack_rt_c3_verify_lock_refuses_empty_or_unpinned_bytecode_and_short_mainnet_t1() {
+    // Literal pins (not the constants under test), so weakening either
+    // window constant fails here.
+    assert_eq!(MAINNET_CLAIM_WINDOW_SECS, 93_600);
+    assert_eq!(TESTNET_CLAIM_WINDOW_SECS, 3_600);
+
+    let depositor_sk = Scalar::from_be_bytes_mod_n(&sha256(b"alice-rt-c3-sk"));
+    let depositor_addr = commitment_from_secp_point(mul_g_ct(depositor_sk)).unwrap();
+    let recipient_sk = Scalar::from_be_bytes_mod_n(&sha256(b"bob-rt-c3-sk"));
+    let recipient_addr = commitment_from_secp_point(mul_g_ct(recipient_sk)).unwrap();
+    let escrow = [0xEE; 20];
+    let usdt = [0xFD; 20];
+
+    let (secret_a, sa_secp, sa_ed) = generate_adaptor_secret();
+    let (secret_b, sb_secp, sb_ed) = generate_adaptor_secret();
+    let refund_commitment =
+        commitment_from_secp_point(mul_g_ct(secret_a.to_secp_scalar())).unwrap();
+    let claim_commitment =
+        commitment_from_secp_point(mul_g_ct(secret_b.to_secp_scalar())).unwrap();
+
+    let arb = chain_by_id(42161).unwrap();
+    let lock_unix = 1_750_000_000u64;
+    let (t0, t1) = timelocks_for(arb, lock_unix);
+    let params = EvmLockParams {
+        chain_id: 42161,
+        escrow,
+        asset: usdt,
+        amount_atomic: 1_000_000_000,
+        monero_network: MoneroNetwork::Stagenet,
+        xmr_amount_piconero: 500_000_000_000,
+        depositor: depositor_addr,
+        recipient: recipient_addr,
+        claim_commitment,
+        refund_commitment,
+        t0,
+        t1,
+        quote_nonce: sha256(b"rt-c3-quote"),
+    };
+
+    let st = Arc::new(Mutex::new(MockEvmState {
+        chain_id: 42161,
+        block_number: 300_000_000,
+        block_timestamp: lock_unix + 60,
+        escrow_next_nonce: 7,
+        stage: 2, // Ready, as a fake escrow would report
+        escrow_code_hex: "0x6080604052".to_string(),
+        revealed_secret: [0u8; 32],
+        sent_txs: Vec::new(),
+    }));
+    let srv = MockEvmServer::start(st.clone());
+    let alice = EvmAdapter::new(42161, srv.url.clone(), escrow)
+        .unwrap()
+        .with_signer_sk(depositor_sk);
+    let bob = EvmAdapter::new(42161, srv.url.clone(), escrow)
+        .unwrap()
+        .with_signer_sk(recipient_sk);
+    let (handle, _env) = alice.fund_counterparty_lock(&params).expect("fund lock");
+
+    // Positive control: the same lock verifies when the bytecode pin
+    // matches the deployed code, so the refusals below are caused by
+    // the bytecode/window guards and not by a broken mock.
+    let code_hash = bob.verify_escrow_bytecode("safe").expect("code hash");
+    let bob_pinned = EvmAdapter::new(42161, srv.url.clone(), escrow)
+        .unwrap()
+        .with_signer_sk(recipient_sk)
+        .with_expected_escrow_code_hash(code_hash);
+    assert!(
+        bob_pinned
+            .verify_lock_finalized(&params, &handle, Some(&sa_secp), &sa_ed, Some(&sb_secp), &sb_ed)
+            .is_ok(),
+        "honest escrow with matching pinned bytecode must verify"
+    );
+
+    // Attack 1: EOA / undeployed escrow (`eth_getCode == "0x"`) that
+    // still answers Stage::Ready must fail closed before any XMR lock.
+    st.lock().unwrap().escrow_code_hex = "0x".to_string();
+    let err = bob
+        .verify_lock_finalized(&params, &handle, Some(&sa_secp), &sa_ed, Some(&sb_secp), &sb_ed)
+        .expect_err("empty escrow bytecode must refuse")
+        .to_string();
+    assert!(err.contains("empty runtime bytecode"), "got: {err}");
+    let err = bob
+        .inspect_settlement(&params, &handle)
+        .expect_err("inspect_settlement must also pin bytecode")
+        .to_string();
+    assert!(err.contains("empty runtime bytecode"), "got: {err}");
+    st.lock().unwrap().escrow_code_hex = "0x6080604052".to_string();
+
+    // Attack 2: deployed bytecode whose hash differs from Bob's pin
+    // (fake escrow contract) must fail closed.
+    let bob_wrong_pin = EvmAdapter::new(42161, srv.url.clone(), escrow)
+        .unwrap()
+        .with_signer_sk(recipient_sk)
+        .with_expected_escrow_code_hash([0xFF; 32]);
+    let err = bob_wrong_pin
+        .verify_lock_finalized(&params, &handle, Some(&sa_secp), &sa_ed, Some(&sb_secp), &sb_ed)
+        .expect_err("unpinned escrow bytecode must refuse")
+        .to_string();
+    assert!(err.contains("pinned expected"), "got: {err}");
+
+    // Attack 3: counterparty-shortened mainnet t1 (t0 + 300 s) on
+    // Arbitrum One must fail closed, at params validation and so
+    // before Bob locks XMR.
+    let mut short = params.clone();
+    short.t1 = short.t0 + 300;
+    let err = bob
+        .verify_lock_finalized(&short, &handle, Some(&sa_secp), &sa_ed, Some(&sb_secp), &sb_ed)
+        .expect_err("t1 = t0 + 300 on mainnet must refuse")
+        .to_string();
+    assert!(err.contains("t1 must be >= t0 + 93600"), "got: {err}");
+
+    // Claim-window boundaries: min - 1 refused, min accepted, on both
+    // Arbitrum One (42161, 93_600 s) and Arbitrum Sepolia (421614, 3_600 s).
+    let mut edge = params.clone();
+    edge.t1 = edge.t0 + 93_599;
+    assert!(bob.validate_params(&edge).is_err(), "mainnet window 93599 must refuse");
+    edge.t1 = edge.t0 + 93_600;
+    assert!(bob.validate_params(&edge).is_ok(), "mainnet window 93600 must pass");
+    let bob_sep = EvmAdapter::new(421614, srv.url.clone(), escrow).unwrap();
+    let mut sep = params.clone();
+    sep.chain_id = 421614;
+    sep.t1 = sep.t0 + 3_599;
+    assert!(bob_sep.validate_params(&sep).is_err(), "testnet window 3599 must refuse");
+    sep.t1 = sep.t0 + 3_600;
+    assert!(bob_sep.validate_params(&sep).is_ok(), "testnet window 3600 must pass");
+
+    // A Ready swap whose remaining window at the finalized head is
+    // already below the chain minimum must refuse, even though the
+    // overall t1 - t0 window was valid when the swap was created.
+    st.lock().unwrap().block_timestamp = t0 + 1;
+    let err = bob
+        .verify_lock_finalized(&params, &handle, Some(&sa_secp), &sa_ed, Some(&sb_secp), &sb_ed)
+        .expect_err("Ready swap with < min window left must refuse")
+        .to_string();
+    assert!(err.contains("claim window"), "got: {err}");
+    st.lock().unwrap().block_timestamp = lock_unix + 120;
+
+    // inspect_settlement must not report a confirmation for a lock
+    // block the finalized head has not reached yet.
+    st.lock().unwrap().block_number = handle.lock_block - 1;
+    assert!(matches!(
+        bob.inspect_settlement(&params, &handle),
+        Err(SwapError::InsufficientConfirmations { have, need })
+            if have == handle.lock_block - 1 && need == handle.lock_block
+    ));
+    st.lock().unwrap().block_number = handle.lock_block;
+    assert!(matches!(
+        bob.inspect_settlement(&params, &handle).unwrap(),
+        CounterpartySettlementStatus::ClaimWindowOpen { confirmations: 1 }
+    ));
 }

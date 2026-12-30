@@ -348,11 +348,16 @@ pub fn chain_by_id(chain_id: u64) -> Option<EvmChain> {
     SUPPORTED_CHAINS.iter().copied().find(|c| c.chain_id == chain_id)
 }
 
+/// Minimum irrevocable claim window (`t1 - t0`) for `chain`: 26 h on
+/// mainnet (> Arbitrum's 24 h L1 force-inclusion delay), 60 min on testnet.
+pub fn min_claim_window_secs(chain: EvmChain) -> u64 {
+    if chain.mainnet { MAINNET_CLAIM_WINDOW_SECS } else { TESTNET_CLAIM_WINDOW_SECS }
+}
+
 /// `(t0, t1)` for a lock broadcast at `lock_unix` on `chain` (spec §3).
 pub fn timelocks_for(chain: EvmChain, lock_unix: u64) -> (u64, u64) {
     let t0 = lock_unix + T0_OFFSET_SECS;
-    let window = if chain.mainnet { MAINNET_CLAIM_WINDOW_SECS } else { TESTNET_CLAIM_WINDOW_SECS };
-    (t0, t0 + window)
+    (t0, t0 + min_claim_window_secs(chain))
 }
 
 /// `claimCommitment`/`refundCommitment`: ethAddr of the DLEQ-verified
@@ -1191,12 +1196,17 @@ impl EvmAdapter {
                 "EVM claim_commitment and refund_commitment must differ (one commitment controlling both reveals breaks atomicity)".into(),
             ));
         }
-        // Subtraction form (not `p.t1 < p.t0.saturating_add(300)`), so a
+        // Subtraction form (not `p.t1 < p.t0.saturating_add(window)`), so a
         // zero-length window at `t0 == t1 == u64::MAX` is still refused.
-        if p.t1 < p.t0 || p.t1 - p.t0 < 300 {
-            return Err(SwapError::InvalidState(
-                "EVM t1 must be >= t0 + 300 seconds".into(),
-            ));
+        // The floor is the chain's minimum claim window, not a bare 300 s:
+        // a counterparty-shortened mainnet t1 could otherwise expire inside
+        // Arbitrum's 24 h force-inclusion delay (RT-C3).
+        let min_window = min_claim_window_secs(self.chain);
+        if p.t1 < p.t0 || p.t1 - p.t0 < min_window {
+            return Err(SwapError::InvalidState(format!(
+                "EVM t1 must be >= t0 + {min_window} seconds (minimum claim window for chain_id {})",
+                self.chain.chain_id
+            )));
         }
         Ok(())
     }
@@ -1311,6 +1321,10 @@ impl CounterpartySettlementAdapter for EvmAdapter {
         }
 
         let tag = self.finality_tag();
+        // Pin the escrow runtime bytecode at the finalized tag before
+        // trusting any stage read from it: a fake escrow / EOA answering
+        // Stage::Ready must not trick Bob into locking real XMR (RT-C3).
+        self.verify_escrow_bytecode(tag)?;
         let finalized_blk = rpc.eth_get_block_by_tag(tag)?;
         if finalized_blk.number < h.lock_block {
             return Err(SwapError::InsufficientConfirmations {
@@ -1324,6 +1338,18 @@ impl CounterpartySettlementAdapter for EvmAdapter {
             return Err(SwapError::InvalidState(format!(
                 "EVM swap is not active at '{tag}' block (stage={stage:?})"
             )));
+        }
+        if matches!(stage, EvmSwapStage::Ready) {
+            // Subtraction form, so `t1 < finalized` cannot wrap: a Ready
+            // swap must still leave the full minimum claim window after
+            // the finalized head before Bob locks XMR.
+            let min_window = min_claim_window_secs(self.chain);
+            if p.t1 < finalized_blk.timestamp || p.t1 - finalized_blk.timestamp < min_window {
+                return Err(SwapError::InvalidState(format!(
+                    "insufficient EVM claim window before t1={} at finalized timestamp {} (need {}s)",
+                    p.t1, finalized_blk.timestamp, min_window
+                )));
+            }
         }
         if finalized_blk.timestamp.saturating_add(MIN_XMR_LOCK_LEAD_SECS) > p.t0 {
             return Err(SwapError::InvalidState(format!(
@@ -1404,10 +1430,14 @@ impl CounterpartySettlementAdapter for EvmAdapter {
         self.validate_params(p)?;
         let rpc = self.rpc_client();
         let tag = self.finality_tag();
+        self.verify_escrow_bytecode(tag)?;
         let blk = rpc.eth_get_block_by_tag(tag)?;
         let stage_raw = rpc.eth_call(&self.escrow, &abi_encode_swaps_query(&h.swap_id), tag)?;
         let stage = EvmSwapStage::from_abi_word(&stage_raw)?;
-        let confs = blk.number.saturating_sub(h.lock_block).saturating_add(1);
+        let confs = if blk.number >= h.lock_block { blk.number - h.lock_block + 1 } else { 0 };
+        if confs == 0 {
+            return Err(SwapError::InsufficientConfirmations { have: blk.number, need: h.lock_block });
+        }
 
         match stage {
             EvmSwapStage::Invalid => Err(SwapError::InvalidState(
@@ -1540,7 +1570,8 @@ mod tests {
             claim_commitment: [0x33; 20],
             refund_commitment: [0x44; 20],
             t0: 1_000,
-            t1: 2_000,
+            // 1_000 + 93_600: satisfies the mainnet minimum claim window.
+            t1: 94_600,
             quote_nonce: [7u8; 32],
         }
     }
@@ -1683,13 +1714,29 @@ mod tests {
         bad.refund_commitment = [0u8; 20];
         assert!(a.validate_params(&bad).is_err(), "zero refund_commitment must be rejected");
 
+        // Literal claim-window boundaries (RT-C3): mainnet min - 1
+        // refused (a bare t0 + 300 included), min accepted; same for
+        // testnet. Literal values, so weakening a window constant fails.
         let mut bad = ok.clone();
-        bad.t1 = bad.t0 + 299;
-        assert!(a.validate_params(&bad).is_err(), "t1 < t0 + 300 must be rejected");
+        bad.t1 = bad.t0 + 300;
+        assert!(a.validate_params(&bad).is_err(), "mainnet t1 == t0 + 300 must be rejected");
+
+        let mut bad = ok.clone();
+        bad.t1 = bad.t0 + 93_599;
+        assert!(a.validate_params(&bad).is_err(), "mainnet t1 < t0 + 93600 must be rejected");
 
         let mut edge = ok.clone();
-        edge.t1 = edge.t0 + 300;
-        assert!(a.validate_params(&edge).is_ok(), "t1 == t0 + 300 is the minimum allowed");
+        edge.t1 = edge.t0 + 93_600;
+        assert!(a.validate_params(&edge).is_ok(), "mainnet t1 == t0 + 93600 is the minimum allowed");
+
+        let a_sep = EvmAdapter::new(421614, "http://localhost".into(), [0xEE; 20]).unwrap();
+        let mut bad_sep = params(421614);
+        bad_sep.t1 = bad_sep.t0 + 3_599;
+        assert!(a_sep.validate_params(&bad_sep).is_err(), "testnet t1 < t0 + 3600 must be rejected");
+
+        let mut edge_sep = params(421614);
+        edge_sep.t1 = edge_sep.t0 + 3_600;
+        assert!(a_sep.validate_params(&edge_sep).is_ok(), "testnet t1 == t0 + 3600 is the minimum allowed");
     }
 
     #[test]
