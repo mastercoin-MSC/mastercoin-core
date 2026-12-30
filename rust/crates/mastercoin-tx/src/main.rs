@@ -26,6 +26,7 @@ use mastercoin_wire::vote::{
     offchain_ballot_digest, proposal_id_from_hex, McvtMessage, ProposalCreate, ProposalVote,
     FLAG_ALLOW_OFFCHAIN_BALLOTS, FLAG_INCLUDE_RESERVES,
 };
+use mastercoin_wire::payload::{txid_from_display_hex, SavingsMarkSubaction};
 use mastercoin_wire::{hex, Address, AddressKind, Network, OmniPayload, OutPoint, Transaction};
 
 fn usage() {
@@ -60,6 +61,20 @@ Usage:
   mastercoin-tx payload revoke --property <id> --amount <willets> [--memo <str>]
   mastercoin-tx payload freeze|unfreeze --property <id> --amount <willets> --address <address>
   mastercoin-tx payload close-crowdsale --property <id>
+  mastercoin-tx payload savings-mark --subaction <set|request-change|cancel> [--window-blocks <u32>] [--guardian <address>]
+  mastercoin-tx payload savings-clawback --target-txid <64hex>
+  mastercoin-tx payload savings-sweep --target-address <address> [--recovery <address>]
+  mastercoin-tx payload savings-finalize --target-txid <64hex>
+  mastercoin-tx payload reversible-send --property-id <id> --amount <willets> --window-blocks <u32> [--to <address>]
+  mastercoin-tx payload rate-limit-mark --property-id <id> --cap <willets> --window-blocks <u32> --removal-delay <u32>
+  mastercoin-tx payload rate-limit-remove --property-id <id>
+  mastercoin-tx build-savings-mark --subaction <set|request-change|cancel> [--window-blocks <u32>] [--guardian <address>] --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
+  mastercoin-tx build-savings-clawback --target-txid <64hex> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
+  mastercoin-tx build-savings-sweep --target-address <address> [--recovery <address>] --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
+  mastercoin-tx build-savings-finalize --target-txid <64hex> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
+  mastercoin-tx build-reversible-send --to <address> --property-id <id> --amount <willets> --window-blocks <u32> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
+  mastercoin-tx build-rate-limit-mark --property-id <id> --cap <willets> --window-blocks <u32> --removal-delay <u32> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
+  mastercoin-tx build-rate-limit-remove --property-id <id> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
   mastercoin-tx build-send-nft --property <id> --start <u64> --end <u64> --to <address> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
   mastercoin-tx build-set-nft-data --property <id> --start <u64> --end <u64> --issuer-data <true|false> --data <str> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
   mastercoin-tx build-swap ...
@@ -121,6 +136,16 @@ fn cmd_payload(args: &[String]) -> Result<(), String> {
         | Some("close-crowdsale") => {
             let sub = args[0].clone();
             cmd_payload_managed(&sub, &args[1..])
+        }
+        Some("savings-mark")
+        | Some("savings-clawback")
+        | Some("savings-sweep")
+        | Some("savings-finalize")
+        | Some("reversible-send")
+        | Some("rate-limit-mark")
+        | Some("rate-limit-remove") => {
+            let sub = args[0].clone();
+            cmd_payload_savings_ratelimit(&sub, &args[1..])
         }
         Some("simple-send") => {
             let mut prop: Option<u32> = None;
@@ -1356,6 +1381,344 @@ fn build_managed_tx(sub: &str, args: &[String]) -> Result<BuiltTransaction, Stri
 
 fn cmd_build_managed(sub: &str, args: &[String]) -> Result<(), String> {
     let built = build_managed_tx(sub, args)?;
+    let raw_hex = hex::encode(&built.tx.serialize());
+    println!(
+        "{{\"txid\":\"{}\",\"signed\":{},\"payload_hex\":\"{}\",\"reference_sats\":{},\"fee_sats\":{},\"change_sats\":{},\"vsize\":{},\"raw_tx_hex\":\"{}\"}}",
+        built.tx.txid_hex(),
+        built.signed,
+        built.payload_hex,
+        built.reference_sats,
+        built.fee_sats,
+        built.change_sats,
+        built.actual_vsize,
+        raw_hex
+    );
+    Ok(())
+}
+
+struct SavingsRateLimitOpArgs {
+    payload: OmniPayload,
+    recipient: Option<Address>,
+    sender_inputs: Vec<UtxoInput>,
+    fee_inputs: Vec<UtxoInput>,
+    change_addr: Option<Address>,
+    fee_rate: u64,
+    min_relay_kvb: u64,
+    ref_sats: Option<u64>,
+}
+
+fn parse_savings_subaction(s: &str) -> Result<SavingsMarkSubaction, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "set" | "set-or-tighten" | "1" => Ok(SavingsMarkSubaction::SetOrTighten),
+        "request-change" | "request-change-or-remove" | "2" => {
+            Ok(SavingsMarkSubaction::RequestChangeOrRemove)
+        }
+        "cancel" | "cancel-pending-change" | "3" => Ok(SavingsMarkSubaction::CancelPendingChange),
+        other => Err(format!(
+            "invalid --subaction '{}' (expected set|request-change|cancel)",
+            other
+        )),
+    }
+}
+
+fn parse_savings_ratelimit_op(
+    sub: &str,
+    args: &[String],
+    for_build: bool,
+) -> Result<SavingsRateLimitOpArgs, String> {
+    let mut subaction: Option<SavingsMarkSubaction> = None;
+    let mut window_blocks: Option<u32> = None;
+    let mut removal_delay: Option<u32> = None;
+    let mut property_id: Option<u32> = None;
+    let mut amount: Option<u64> = None;
+    let mut cap: Option<u64> = None;
+    let mut target_txid: Option<[u8; 32]> = None;
+    let mut target_address: Option<String> = None;
+    let mut guardian: Option<Address> = None;
+    let mut recovery: Option<Address> = None;
+    let mut to: Option<Address> = None;
+    let mut sender_inputs: Vec<UtxoInput> = Vec::new();
+    let mut fee_inputs: Vec<UtxoInput> = Vec::new();
+    let mut change_addr: Option<Address> = None;
+    let mut fee_rate: u64 = 10;
+    let mut min_relay_kvb: u64 = DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB;
+    let mut ref_sats: Option<u64> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--subaction" => {
+                i += 1;
+                subaction = Some(parse_savings_subaction(
+                    args.get(i).ok_or("missing --subaction")?,
+                )?);
+            }
+            "--window-blocks" => {
+                i += 1;
+                window_blocks = Some(
+                    args.get(i)
+                        .ok_or("missing --window-blocks")?
+                        .parse()
+                        .map_err(|_| "invalid --window-blocks u32")?,
+                );
+            }
+            "--removal-delay" => {
+                i += 1;
+                removal_delay = Some(
+                    args.get(i)
+                        .ok_or("missing --removal-delay")?
+                        .parse()
+                        .map_err(|_| "invalid --removal-delay u32")?,
+                );
+            }
+            "--property-id" | "--property" => {
+                i += 1;
+                property_id = Some(
+                    args.get(i)
+                        .ok_or("missing --property-id")?
+                        .parse()
+                        .map_err(|_| "invalid --property-id u32")?,
+                );
+            }
+            "--amount" => {
+                i += 1;
+                amount = Some(
+                    args.get(i)
+                        .ok_or("missing --amount")?
+                        .parse()
+                        .map_err(|_| "invalid --amount u64")?,
+                );
+            }
+            "--cap" => {
+                i += 1;
+                cap = Some(
+                    args.get(i)
+                        .ok_or("missing --cap")?
+                        .parse()
+                        .map_err(|_| "invalid --cap u64")?,
+                );
+            }
+            "--target-txid" => {
+                i += 1;
+                let hex_str = args.get(i).ok_or("missing --target-txid")?;
+                target_txid = Some(txid_from_display_hex(hex_str).map_err(|e| e.to_string())?);
+            }
+            "--target-address" => {
+                i += 1;
+                let addr_str = args.get(i).ok_or("missing --target-address")?;
+                let parsed = Address::parse(addr_str).map_err(|e| e.to_string())?;
+                target_address = Some(parsed.encode());
+            }
+            "--guardian" => {
+                i += 1;
+                guardian = Some(
+                    Address::parse(args.get(i).ok_or("missing --guardian")?)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            "--recovery" => {
+                i += 1;
+                recovery = Some(
+                    Address::parse(args.get(i).ok_or("missing --recovery")?)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            "--to" => {
+                i += 1;
+                to = Some(
+                    Address::parse(args.get(i).ok_or("missing --to")?)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            "--utxo" => {
+                i += 1;
+                sender_inputs.push(parse_utxo_spec(args.get(i).ok_or("missing --utxo")?)?);
+            }
+            "--fee-utxo" => {
+                i += 1;
+                fee_inputs.push(parse_utxo_spec(args.get(i).ok_or("missing --fee-utxo")?)?);
+            }
+            "--change" => {
+                i += 1;
+                change_addr = Some(
+                    Address::parse(args.get(i).ok_or("missing --change")?)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            "--rate" => {
+                i += 1;
+                fee_rate = args
+                    .get(i)
+                    .ok_or("missing --rate")?
+                    .parse()
+                    .map_err(|_| "invalid --rate u64")?;
+            }
+            "--min-relay-kvb" => {
+                i += 1;
+                min_relay_kvb = args
+                    .get(i)
+                    .ok_or("missing --min-relay-kvb")?
+                    .parse()
+                    .map_err(|_| "invalid --min-relay-kvb u64")?;
+            }
+            "--ref-sats" => {
+                i += 1;
+                ref_sats = Some(
+                    args.get(i)
+                        .ok_or("missing --ref-sats")?
+                        .parse()
+                        .map_err(|_| "invalid --ref-sats u64")?,
+                );
+            }
+            other => return Err(format!("unknown flag '{}'", other)),
+        }
+        i += 1;
+    }
+
+    let (payload, recipient) = match sub {
+        "savings-mark" => {
+            let sa = subaction.ok_or("--subaction is required (set|request-change|cancel)")?;
+            let wb = match sa {
+                SavingsMarkSubaction::CancelPendingChange => window_blocks.unwrap_or(0),
+                _ => window_blocks.ok_or("--window-blocks is required")?,
+            };
+            (
+                OmniPayload::SavingsMark {
+                    subaction: sa,
+                    window_blocks: wb,
+                },
+                guardian,
+            )
+        }
+        "savings-clawback" => (
+            OmniPayload::SavingsClawbackSend {
+                target_txid: target_txid.ok_or("--target-txid is required")?,
+            },
+            None,
+        ),
+        "savings-sweep" => {
+            let addr = target_address.ok_or("--target-address is required")?;
+            let p = OmniPayload::savings_compromised_sweep_for_address(&addr)
+                .map_err(|e| e.to_string())?;
+            (p, recovery)
+        }
+        "savings-finalize" => (
+            OmniPayload::SavingsEarlyFinalize {
+                target_txid: target_txid.ok_or("--target-txid is required")?,
+            },
+            None,
+        ),
+        "reversible-send" => {
+            if for_build && to.is_none() {
+                return Err("--to is required for build-reversible-send".to_string());
+            }
+            (
+                OmniPayload::SimpleSendReversible {
+                    property_id: property_id.ok_or("--property-id is required")?,
+                    amount: amount.ok_or("--amount is required")?,
+                    window_blocks: window_blocks.ok_or("--window-blocks is required")?,
+                },
+                to,
+            )
+        }
+        "rate-limit-mark" => (
+            OmniPayload::RateLimitMark {
+                property_id: property_id.ok_or("--property-id is required")?,
+                cap: cap.ok_or("--cap is required")?,
+                window_blocks: window_blocks.ok_or("--window-blocks is required")?,
+                removal_delay: removal_delay.ok_or("--removal-delay is required")?,
+            },
+            None,
+        ),
+        "rate-limit-remove" => (
+            OmniPayload::RateLimitRemove {
+                property_id: property_id.ok_or("--property-id is required")?,
+            },
+            None,
+        ),
+        other => return Err(format!("unknown savings/rate-limit op '{}'", other)),
+    };
+
+    // Fail closed on any invalid payload fields by round-tripping through canonical wire decode.
+    let encoded = payload.encode();
+    let decoded = OmniPayload::decode(&encoded).map_err(|e| e.to_string())?;
+    if decoded != payload {
+        return Err("payload failed canonical round-trip validation".to_string());
+    }
+
+    Ok(SavingsRateLimitOpArgs {
+        payload,
+        recipient,
+        sender_inputs,
+        fee_inputs,
+        change_addr,
+        fee_rate,
+        min_relay_kvb,
+        ref_sats,
+    })
+}
+
+fn cmd_payload_savings_ratelimit(sub: &str, args: &[String]) -> Result<(), String> {
+    let parsed = parse_savings_ratelimit_op(sub, args, false)?;
+    let raw = parsed.payload.encode();
+    let spk = omni_class_c_script(&raw, true).map_err(|e| e.to_string())?;
+    println!(
+        "{{\"payload_hex\":\"{}\",\"op_return_script_hex\":\"{}\",\"script_bytes\":{}}}",
+        hex::encode(&raw),
+        hex::encode(&spk),
+        spk.len()
+    );
+    Ok(())
+}
+
+fn build_savings_ratelimit_tx(sub: &str, args: &[String]) -> Result<BuiltTransaction, String> {
+    let parsed = parse_savings_ratelimit_op(sub, args, true)?;
+    let change = parsed.change_addr.clone().ok_or("--change is required")?;
+    let sender = sender_address_from_inputs(&parsed.sender_inputs);
+    if let Some(ref rec) = parsed.recipient {
+        if rec.network == Network::Mainnet && rec.is_witness() {
+            return Err(format!(
+                "refusing {}: witness reference output {} is ignored by Class C parser on mainnet",
+                sub,
+                rec.encode()
+            ));
+        }
+    }
+    let intended = parsed.recipient.clone();
+    let built = build_class_c_tx(&BuildClassCRequest {
+        payload: parsed.payload,
+        recipient: parsed.recipient,
+        sender_inputs: parsed.sender_inputs,
+        fee_inputs: parsed.fee_inputs,
+        change_address: change,
+        fee_rate_sat_vb: parsed.fee_rate,
+        min_relay_fee_sat_kvb: parsed.min_relay_kvb,
+        reference_amount_sats: parsed.ref_sats,
+    })?;
+    if let Some(intended_addr) = &intended {
+        let sender_spk = sender.as_ref().map(|a| a.script_pubkey());
+        let parsed_ref =
+            parser_reference_address(&built.tx, sender_spk.as_deref(), intended_addr.network);
+        let matches = parsed_ref.as_ref().map(|a| a.script_pubkey())
+            == Some(intended_addr.script_pubkey());
+        if !matches {
+            let got = parsed_ref
+                .as_ref()
+                .map(|a| a.encode())
+                .unwrap_or_else(|| "<none>".to_string());
+            return Err(format!(
+                "refusing {}: parser reference output is {} instead of intended {}",
+                sub,
+                got,
+                intended_addr.encode()
+            ));
+        }
+    }
+    Ok(built)
+}
+
+fn cmd_build_savings_ratelimit(sub: &str, args: &[String]) -> Result<(), String> {
+    let built = build_savings_ratelimit_tx(sub, args)?;
     let raw_hex = hex::encode(&built.tx.serialize());
     println!(
         "{{\"txid\":\"{}\",\"signed\":{},\"payload_hex\":\"{}\",\"reference_sats\":{},\"fee_sats\":{},\"change_sats\":{},\"vsize\":{},\"raw_tx_hex\":\"{}\"}}",
@@ -3174,6 +3537,13 @@ fn main() -> ExitCode {
         "build-freeze" => cmd_build_managed("freeze", &args[2..]),
         "build-unfreeze" => cmd_build_managed("unfreeze", &args[2..]),
         "build-close-crowdsale" => cmd_build_managed("close-crowdsale", &args[2..]),
+        "build-savings-mark" => cmd_build_savings_ratelimit("savings-mark", &args[2..]),
+        "build-savings-clawback" => cmd_build_savings_ratelimit("savings-clawback", &args[2..]),
+        "build-savings-sweep" => cmd_build_savings_ratelimit("savings-sweep", &args[2..]),
+        "build-savings-finalize" => cmd_build_savings_ratelimit("savings-finalize", &args[2..]),
+        "build-reversible-send" => cmd_build_savings_ratelimit("reversible-send", &args[2..]),
+        "build-rate-limit-mark" => cmd_build_savings_ratelimit("rate-limit-mark", &args[2..]),
+        "build-rate-limit-remove" => cmd_build_savings_ratelimit("rate-limit-remove", &args[2..]),
         "build-send-nft" => cmd_build_send_nft(&args[2..]),
         "build-set-nft-data" => cmd_build_set_nft_data(&args[2..]),
         "build-swap" => cmd_build_swap(&args[2..]),
@@ -4019,6 +4389,348 @@ mod tests {
             "--rate".into(),
             "5".into(),
         ])
+        .is_err());
+    }
+
+    #[test]
+    fn phase3_savings_and_ratelimit_cli_payload_and_tx_roundtrip() {
+        let sender_sk = SecretKey::from_bytes([0x31; 32], Network::Regtest).unwrap();
+        let guardian_sk = SecretKey::from_bytes([0x32; 32], Network::Regtest).unwrap();
+        let recipient_sk = SecretKey::from_bytes([0x33; 32], Network::Regtest).unwrap();
+        let recovery_sk = SecretKey::from_bytes([0x34; 32], Network::Regtest).unwrap();
+
+        let sender_addr =
+            Address::p2wpkh_from_pubkey(&sender_sk.compressed_pubkey(), Network::Regtest);
+        let guardian_addr =
+            Address::p2wpkh_from_pubkey(&guardian_sk.compressed_pubkey(), Network::Regtest);
+        let recipient_addr =
+            Address::p2wpkh_from_pubkey(&recipient_sk.compressed_pubkey(), Network::Regtest);
+        let recovery_addr =
+            Address::p2wpkh_from_pubkey(&recovery_sk.compressed_pubkey(), Network::Regtest);
+
+        let utxo = format!(
+            "{}:0:100000:p2wpkh:{}",
+            "aa".repeat(32),
+            sender_sk.to_wif()
+        );
+        let sample_txid_display =
+            "1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100";
+        let expected_internal = txid_from_display_hex(sample_txid_display).unwrap();
+
+        // 1. savings-mark (set with guardian, request-change remove, cancel)
+        let mark_built = build_savings_ratelimit_tx(
+            "savings-mark",
+            &[
+                "--subaction".into(),
+                "set".into(),
+                "--window-blocks".into(),
+                "1008".into(),
+                "--guardian".into(),
+                guardian_addr.encode(),
+                "--utxo".into(),
+                utxo.clone(),
+                "--change".into(),
+                sender_addr.encode(),
+                "--rate".into(),
+                "5".into(),
+            ],
+        )
+        .expect("build-savings-mark set");
+        assert!(mark_built.signed);
+        let decoded = OmniPayload::decode(&hex::decode(&mark_built.payload_hex).unwrap()).unwrap();
+        assert_eq!(
+            decoded,
+            OmniPayload::SavingsMark {
+                subaction: SavingsMarkSubaction::SetOrTighten,
+                window_blocks: 1008,
+            }
+        );
+        let (_, extracted) = extract_tx_omni_class_c_payload(&mark_built.tx).unwrap();
+        assert_eq!(OmniPayload::decode(&extracted).unwrap(), decoded);
+        assert_eq!(
+            parser_reference_address(
+                &mark_built.tx,
+                Some(&sender_addr.script_pubkey()),
+                Network::Regtest
+            )
+            .map(|a| a.script_pubkey()),
+            Some(guardian_addr.script_pubkey())
+        );
+
+        let req_remove = parse_savings_ratelimit_op(
+            "savings-mark",
+            &[
+                "--subaction".into(),
+                "request-change".into(),
+                "--window-blocks".into(),
+                "0".into(),
+            ],
+            false,
+        )
+        .expect("savings-mark request-change remove");
+        assert_eq!(
+            req_remove.payload,
+            OmniPayload::SavingsMark {
+                subaction: SavingsMarkSubaction::RequestChangeOrRemove,
+                window_blocks: 0,
+            }
+        );
+
+        let cancel_op = parse_savings_ratelimit_op(
+            "savings-mark",
+            &["--subaction".into(), "cancel".into()],
+            false,
+        )
+        .expect("savings-mark cancel defaults window_blocks=0");
+        assert_eq!(
+            cancel_op.payload,
+            OmniPayload::SavingsMark {
+                subaction: SavingsMarkSubaction::CancelPendingChange,
+                window_blocks: 0,
+            }
+        );
+
+        // 2. savings-clawback
+        let clawback_built = build_savings_ratelimit_tx(
+            "savings-clawback",
+            &[
+                "--target-txid".into(),
+                sample_txid_display.into(),
+                "--utxo".into(),
+                utxo.clone(),
+                "--change".into(),
+                sender_addr.encode(),
+                "--rate".into(),
+                "5".into(),
+            ],
+        )
+        .expect("build-savings-clawback");
+        assert_eq!(
+            OmniPayload::decode(&hex::decode(&clawback_built.payload_hex).unwrap()).unwrap(),
+            OmniPayload::SavingsClawbackSend {
+                target_txid: expected_internal,
+            }
+        );
+
+        // 3. savings-sweep with explicit recovery reference output
+        let sweep_built = build_savings_ratelimit_tx(
+            "savings-sweep",
+            &[
+                "--target-address".into(),
+                sender_addr.encode(),
+                "--recovery".into(),
+                recovery_addr.encode(),
+                "--utxo".into(),
+                format!("{}:0:100000:p2wpkh:{}", "bb".repeat(32), guardian_sk.to_wif()),
+                "--change".into(),
+                guardian_addr.encode(),
+                "--rate".into(),
+                "5".into(),
+            ],
+        )
+        .expect("build-savings-sweep");
+        assert_eq!(
+            OmniPayload::decode(&hex::decode(&sweep_built.payload_hex).unwrap()).unwrap(),
+            OmniPayload::savings_compromised_sweep_for_address(&sender_addr.encode()).unwrap()
+        );
+        assert_eq!(
+            parser_reference_address(
+                &sweep_built.tx,
+                Some(&guardian_addr.script_pubkey()),
+                Network::Regtest
+            )
+            .map(|a| a.script_pubkey()),
+            Some(recovery_addr.script_pubkey())
+        );
+
+        // 4. savings-finalize
+        let fin_built = build_savings_ratelimit_tx(
+            "savings-finalize",
+            &[
+                "--target-txid".into(),
+                sample_txid_display.into(),
+                "--utxo".into(),
+                utxo.clone(),
+                "--change".into(),
+                sender_addr.encode(),
+                "--rate".into(),
+                "5".into(),
+            ],
+        )
+        .expect("build-savings-finalize");
+        assert_eq!(
+            OmniPayload::decode(&hex::decode(&fin_built.payload_hex).unwrap()).unwrap(),
+            OmniPayload::SavingsEarlyFinalize {
+                target_txid: expected_internal,
+            }
+        );
+
+        // 5. reversible-send (Type 0 v1)
+        let rev_built = build_savings_ratelimit_tx(
+            "reversible-send",
+            &[
+                "--to".into(),
+                recipient_addr.encode(),
+                "--property-id".into(),
+                "1".into(),
+                "--amount".into(),
+                "50000000".into(),
+                "--window-blocks".into(),
+                "6".into(),
+                "--utxo".into(),
+                utxo.clone(),
+                "--change".into(),
+                sender_addr.encode(),
+                "--rate".into(),
+                "5".into(),
+            ],
+        )
+        .expect("build-reversible-send");
+        assert_eq!(
+            OmniPayload::decode(&hex::decode(&rev_built.payload_hex).unwrap()).unwrap(),
+            OmniPayload::SimpleSendReversible {
+                property_id: 1,
+                amount: 50_000_000,
+                window_blocks: 6,
+            }
+        );
+        assert_eq!(
+            parser_reference_address(
+                &rev_built.tx,
+                Some(&sender_addr.script_pubkey()),
+                Network::Regtest
+            )
+            .map(|a| a.script_pubkey()),
+            Some(recipient_addr.script_pubkey())
+        );
+
+        // 6. rate-limit-mark (Type 12)
+        let rl_mark_built = build_savings_ratelimit_tx(
+            "rate-limit-mark",
+            &[
+                "--property-id".into(),
+                "31".into(),
+                "--cap".into(),
+                "100000000".into(),
+                "--window-blocks".into(),
+                "144".into(),
+                "--removal-delay".into(),
+                "1008".into(),
+                "--utxo".into(),
+                utxo.clone(),
+                "--change".into(),
+                sender_addr.encode(),
+                "--rate".into(),
+                "5".into(),
+            ],
+        )
+        .expect("build-rate-limit-mark");
+        assert_eq!(
+            OmniPayload::decode(&hex::decode(&rl_mark_built.payload_hex).unwrap()).unwrap(),
+            OmniPayload::RateLimitMark {
+                property_id: 31,
+                cap: 100_000_000,
+                window_blocks: 144,
+                removal_delay: 1008,
+            }
+        );
+
+        // 7. rate-limit-remove (Type 14)
+        let rl_rem_built = build_savings_ratelimit_tx(
+            "rate-limit-remove",
+            &[
+                "--property-id".into(),
+                "31".into(),
+                "--utxo".into(),
+                utxo.clone(),
+                "--change".into(),
+                sender_addr.encode(),
+                "--rate".into(),
+                "5".into(),
+            ],
+        )
+        .expect("build-rate-limit-remove");
+        assert_eq!(
+            OmniPayload::decode(&hex::decode(&rl_rem_built.payload_hex).unwrap()).unwrap(),
+            OmniPayload::RateLimitRemove { property_id: 31 }
+        );
+
+        // Negative cases: fail closed on invalid wire parameters
+        assert!(parse_savings_ratelimit_op(
+            "savings-mark",
+            &[
+                "--subaction".into(),
+                "set".into(),
+                "--window-blocks".into(),
+                "0".into(),
+            ],
+            false,
+        )
+        .is_err());
+        assert!(parse_savings_ratelimit_op(
+            "savings-mark",
+            &[
+                "--subaction".into(),
+                "cancel".into(),
+                "--window-blocks".into(),
+                "6".into(),
+            ],
+            false,
+        )
+        .is_err());
+        assert!(parse_savings_ratelimit_op(
+            "rate-limit-mark",
+            &[
+                "--property-id".into(),
+                "0".into(),
+                "--cap".into(),
+                "100".into(),
+                "--window-blocks".into(),
+                "6".into(),
+                "--removal-delay".into(),
+                "144".into(),
+            ],
+            false,
+        )
+        .is_err());
+        assert!(parse_savings_ratelimit_op(
+            "rate-limit-mark",
+            &[
+                "--property-id".into(),
+                "1".into(),
+                "--cap".into(),
+                "0".into(),
+                "--window-blocks".into(),
+                "6".into(),
+                "--removal-delay".into(),
+                "144".into(),
+            ],
+            false,
+        )
+        .is_err());
+        assert!(parse_savings_ratelimit_op(
+            "savings-clawback",
+            &["--target-txid".into(), "deadbeef".into()],
+            false,
+        )
+        .is_err());
+        assert!(build_savings_ratelimit_tx(
+            "reversible-send",
+            &[
+                "--property-id".into(),
+                "1".into(),
+                "--amount".into(),
+                "100".into(),
+                "--window-blocks".into(),
+                "6".into(),
+                "--utxo".into(),
+                utxo,
+                "--change".into(),
+                sender_addr.encode(),
+                "--rate".into(),
+                "5".into(),
+            ],
+        )
         .is_err());
     }
 }

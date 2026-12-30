@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
 use mastercoin_indexer::{
-    dispatch_jsonrpc, DecodedMcpp1Checkpoint, OmniState, ParsedOmniTx, ReorgSafeIndexer,
+    dispatch_jsonrpc, DecodedMcpp1Checkpoint, ParsedOmniTx, ReorgSafeIndexer,
     DEFAULT_PERPS_HALT_BLOCKS, MCPP1_WIRE_BYTES,
 };
 use mastercoin_wire::{Network, OmniPayload};

@@ -16,6 +16,8 @@ pub const FEATURE_DEXMATH: u16 = 5;
 pub const FEATURE_TRADEALLPAIRS: u16 = 8;
 pub const FEATURE_FREEDEX: u16 = 15;
 pub const FEATURE_AMOUNTBOUNDS: u16 = 21;
+pub const FEATURE_SAVINGS: u16 = 23;
+pub const FEATURE_RATELIMIT: u16 = 24;
 
 const EXODUS_END_SECS: u64 = 1_377_993_874;
 const SECONDS_IN_ONE_YEAR: f64 = 31_556_926.0;
@@ -388,6 +390,9 @@ impl OmniState {
         } else {
             sub_action == 1 || sub_action == 2
         };
+        if creates_or_updates {
+            self.check_savings_outbound_allowed(sender, height, "DexSell")?;
+        }
         if creates_or_updates
             && self.feature_active(FEATURE_AMOUNTBOUNDS, height)
             && (amount_desired > MAX_INT_8_BYTES || min_fee > MAX_INT_8_BYTES)
@@ -400,9 +405,21 @@ impl OmniState {
             .contains_key(&Self::offer_key(sender, property_id));
         if version == 0 {
             if amount_for_sale != 0 {
-                if exists {
+                let update_delta = if exists {
+                    let delta = self.dex_update_rate_limit_delta(
+                        sender,
+                        property_id,
+                        amount_for_sale,
+                        height,
+                    );
+                    if delta > 0 {
+                        self.check_rate_limit(sender, property_id, delta, height)?;
+                    }
                     self.destroy_dex_offer(sender, property_id)?;
-                }
+                    Some(delta)
+                } else {
+                    None
+                };
                 self.create_dex_offer(
                     txid,
                     sender,
@@ -412,6 +429,7 @@ impl OmniState {
                     amount_desired,
                     time_limit,
                     min_fee,
+                    update_delta,
                 )
             } else if exists {
                 self.destroy_dex_offer(sender, property_id)
@@ -433,11 +451,21 @@ impl OmniState {
                         amount_desired,
                         time_limit,
                         min_fee,
+                        None,
                     )
                 }
                 2 => {
                     if !exists {
                         return Err("no active sell offer to update".to_string());
+                    }
+                    let delta = self.dex_update_rate_limit_delta(
+                        sender,
+                        property_id,
+                        amount_for_sale,
+                        height,
+                    );
+                    if delta > 0 {
+                        self.check_rate_limit(sender, property_id, delta, height)?;
                     }
                     self.destroy_dex_offer(sender, property_id)?;
                     self.create_dex_offer(
@@ -449,6 +477,7 @@ impl OmniState {
                         amount_desired,
                         time_limit,
                         min_fee,
+                        Some(delta),
                     )
                 }
                 3 => {
@@ -464,6 +493,26 @@ impl OmniState {
         }
     }
 
+    fn dex_update_rate_limit_delta(
+        &self,
+        seller: &str,
+        property_id: u32,
+        amount_offered: u64,
+        height: u32,
+    ) -> u64 {
+        let old_reserved = self.reserved_for_offer(seller, property_id);
+        let avail_after_destroy = self
+            .balance_of(seller, property_id)
+            .saturating_add(old_reserved);
+        let effective_new = if self.feature_active(FEATURE_DEXMATH, height) {
+            amount_offered
+        } else {
+            amount_offered.min(avail_after_destroy)
+        };
+        effective_new.saturating_sub(old_reserved)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn create_dex_offer(
         &mut self,
         txid: &str,
@@ -474,6 +523,7 @@ impl OmniState {
         mut amount_desired: u64,
         payment_window: u8,
         min_fee: u64,
+        update_delta: Option<u64>,
     ) -> Result<(), String> {
         if payment_window == 0 || amount_desired == 0 {
             return Err("DEx offer missing payment window or desired amount".to_string());
@@ -503,6 +553,13 @@ impl OmniState {
         if amount_offered == 0 {
             return Err("DEx offer amount is zero".to_string());
         }
+        let rate_limit_debit = match update_delta {
+            Some(delta) => delta,
+            None => {
+                self.check_rate_limit(seller, property_id, amount_offered, height)?;
+                amount_offered
+            }
+        };
         self.debit_balance(seller, property_id, amount_offered)?;
         self.add_sell_reserve(seller, property_id, amount_offered);
         self.dex_offers.insert(
@@ -518,6 +575,7 @@ impl OmniState {
                 txid: txid.to_string(),
             },
         );
+        self.record_rate_limit_spend(seller, property_id, rate_limit_debit, height);
         Ok(())
     }
 

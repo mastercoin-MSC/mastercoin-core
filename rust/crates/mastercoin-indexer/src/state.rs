@@ -13,6 +13,14 @@ use crate::parse::{decode_omni_address_bytes, ParsedOmniTx};
 use crate::ductor_witness::DuctorWitnessState;
 use crate::perps_checkpoint::PerpsCheckpointState;
 use crate::pq_recovery::PqRecoveryState;
+use crate::rate_limit::{
+    ratelimit_max_removal_delay, ratelimit_max_window, ratelimit_min_removal_delay,
+    ratelimit_min_window, window_spent, PendingRateLimitChange, RateLimitMark,
+};
+use crate::savings::{
+    savings_max_window, savings_min_window, PendingReversibleSend, PendingSavingsChange,
+    SavingsMark, MAX_PENDING_SENDS_PER_ADDRESS,
+};
 use crate::voting::VotingState;
 
 const MAX_INT_8_BYTES: u64 = i64::MAX as u64;
@@ -259,6 +267,14 @@ pub struct OmniState {
     pub pending_activations: BTreeMap<u16, u32>,
     /// Fee of the transaction currently being applied (DEx accept minimum fee).
     pub current_tx_fee: u64,
+    /// Guardian-reversible savings marks keyed by address (`FEATURE_SAVINGS = 23`).
+    pub savings_marks: BTreeMap<String, SavingsMark>,
+    /// Active pending reversible sends keyed by canonical lowercase display txid.
+    pub pending_reversible_sends: BTreeMap<String, PendingReversibleSend>,
+    /// Remaining savings reserve per `(address, property_id)` (subset of `reserved`).
+    pub savings_reserve: BTreeMap<(String, u32), u64>,
+    /// Per-`(address, property_id)` rolling-window rate limits (`FEATURE_RATELIMIT = 24`).
+    pub rate_limits: BTreeMap<(String, u32), RateLimitMark>,
 }
 
 impl PartialEq for OmniState {
@@ -287,6 +303,10 @@ impl PartialEq for OmniState {
             && self.activated_features == other.activated_features
             && self.deactivated_features == other.deactivated_features
             && self.pending_activations == other.pending_activations
+            && self.savings_marks == other.savings_marks
+            && self.pending_reversible_sends == other.pending_reversible_sends
+            && self.savings_reserve == other.savings_reserve
+            && self.rate_limits == other.rate_limits
     }
 }
 
@@ -366,6 +386,10 @@ impl OmniState {
             deactivated_features: BTreeSet::new(),
             pending_activations: BTreeMap::new(),
             current_tx_fee: 0,
+            savings_marks: BTreeMap::new(),
+            pending_reversible_sends: BTreeMap::new(),
+            savings_reserve: BTreeMap::new(),
+            rate_limits: BTreeMap::new(),
         }
     }
 
@@ -548,7 +572,7 @@ impl OmniState {
         })
     }
 
-    fn credit(&mut self, address: &str, property_id: u32, amount: u64) -> Result<(), String> {
+    pub(crate) fn credit(&mut self, address: &str, property_id: u32, amount: u64) -> Result<(), String> {
         if amount == 0 {
             return Ok(());
         }
@@ -562,7 +586,7 @@ impl OmniState {
         Ok(())
     }
 
-    fn debit(&mut self, address: &str, property_id: u32, amount: u64) -> Result<(), String> {
+    pub(crate) fn debit(&mut self, address: &str, property_id: u32, amount: u64) -> Result<(), String> {
         if amount == 0 {
             return Ok(());
         }
@@ -583,7 +607,7 @@ impl OmniState {
         Ok(())
     }
 
-    fn reserve_add(&mut self, address: &str, property_id: u32, amount: u64) -> Result<(), String> {
+    pub(crate) fn reserve_add(&mut self, address: &str, property_id: u32, amount: u64) -> Result<(), String> {
         if amount == 0 {
             return Ok(());
         }
@@ -597,7 +621,7 @@ impl OmniState {
         Ok(())
     }
 
-    fn reserve_sub(&mut self, address: &str, property_id: u32, amount: u64) -> Result<(), String> {
+    pub(crate) fn reserve_sub(&mut self, address: &str, property_id: u32, amount: u64) -> Result<(), String> {
         if amount == 0 {
             return Ok(());
         }
@@ -817,6 +841,76 @@ impl OmniState {
                 buf.extend_from_slice(&att.height.to_be_bytes());
             }
         }
+        // Zero-byte inactivity guarantee: when savings & rate-limit state are all empty,
+        // append zero bytes so existing mainnet/testnet/regtest state hashes are bit-exact.
+        if !self.savings_marks.is_empty()
+            || !self.pending_reversible_sends.is_empty()
+            || !self.rate_limits.is_empty()
+        {
+            for (addr, m) in &self.savings_marks {
+                buf.push(b'V');
+                buf.extend_from_slice(addr.as_bytes());
+                buf.push(0);
+                buf.extend_from_slice(m.guardian.as_bytes());
+                buf.push(0);
+                buf.extend_from_slice(&m.window_blocks.to_be_bytes());
+                buf.extend_from_slice(&m.marked_block.to_be_bytes());
+                buf.push(u8::from(m.compromised));
+                if let Some(ref c) = m.pending_change {
+                    buf.push(1);
+                    buf.push(u8::from(c.is_removal));
+                    buf.extend_from_slice(c.new_guardian.as_bytes());
+                    buf.push(0);
+                    buf.extend_from_slice(&c.new_window.to_be_bytes());
+                    buf.extend_from_slice(&c.announced_block.to_be_bytes());
+                    buf.extend_from_slice(&c.effective_block.to_be_bytes());
+                } else {
+                    buf.push(0);
+                }
+            }
+            for (txid, p) in &self.pending_reversible_sends {
+                buf.push(b'W');
+                buf.extend_from_slice(txid.as_bytes());
+                buf.push(0);
+                buf.extend_from_slice(p.sender.as_bytes());
+                buf.push(0);
+                buf.extend_from_slice(p.receiver.as_bytes());
+                buf.push(0);
+                buf.extend_from_slice(p.guardian.as_bytes());
+                buf.push(0);
+                buf.extend_from_slice(&p.property_id.to_be_bytes());
+                buf.extend_from_slice(&p.amount.to_be_bytes());
+                buf.extend_from_slice(&p.created_block.to_be_bytes());
+                buf.extend_from_slice(&p.created_tx_idx.to_be_bytes());
+                buf.extend_from_slice(&p.expiry_block.to_be_bytes());
+            }
+            for ((addr, pid), rl) in &self.rate_limits {
+                buf.push(b'L');
+                buf.extend_from_slice(addr.as_bytes());
+                buf.push(0);
+                buf.extend_from_slice(&pid.to_be_bytes());
+                buf.extend_from_slice(&rl.cap.to_be_bytes());
+                buf.extend_from_slice(&rl.window_blocks.to_be_bytes());
+                buf.extend_from_slice(&rl.removal_delay.to_be_bytes());
+                buf.extend_from_slice(&rl.marked_block.to_be_bytes());
+                if let Some(ref c) = rl.pending_change {
+                    buf.push(1);
+                    buf.push(u8::from(c.is_removal));
+                    buf.extend_from_slice(&c.new_cap.to_be_bytes());
+                    buf.extend_from_slice(&c.new_window.to_be_bytes());
+                    buf.extend_from_slice(&c.new_removal_delay.to_be_bytes());
+                    buf.extend_from_slice(&c.announced_block.to_be_bytes());
+                    buf.extend_from_slice(&c.effective_block.to_be_bytes());
+                } else {
+                    buf.push(0);
+                }
+                buf.extend_from_slice(&(rl.spent_by_block.len() as u32).to_be_bytes());
+                for (&b, &amt) in &rl.spent_by_block {
+                    buf.extend_from_slice(&b.to_be_bytes());
+                    buf.extend_from_slice(&amt.to_be_bytes());
+                }
+            }
+        }
         sha256(&buf)
     }
 
@@ -878,6 +972,10 @@ impl OmniState {
             self.shutdown_metadex(false);
         } else if feature_id == crate::dex::FEATURE_TRADEALLPAIRS {
             self.shutdown_metadex(true);
+        } else if feature_id == crate::dex::FEATURE_SAVINGS {
+            self.shutdown_savings();
+        } else if feature_id == crate::dex::FEATURE_RATELIMIT {
+            self.shutdown_rate_limits();
         }
         Ok(())
     }
@@ -929,8 +1027,12 @@ impl OmniState {
 
         let snapshot = self.clone();
         let dex_update = dex_sell_is_update(self, tx);
+        let current_tx_idx = block_txs
+            .get(&block_height)
+            .map(|v| v.len() as u32)
+            .unwrap_or(0);
         let (valid, reason, prev_snapshot) =
-            match self.apply_tx_inner(tx, block_height, block_time) {
+            match self.apply_tx_inner(tx, block_height, block_time, current_tx_idx) {
             Ok(()) => {
                 self.valid_tx_count += 1;
                 (true, None, Some(snapshot))
@@ -1087,12 +1189,25 @@ impl OmniState {
         tx: &ParsedOmniTx,
         block_height: u32,
         block_time: u64,
+        tx_idx: u32,
     ) -> Result<(), String> {
         match &tx.payload {
             OmniPayload::SimpleSend {
                 property_id,
                 amount,
             } => {
+                if self.feature_active(crate::dex::FEATURE_SAVINGS, block_height)
+                    && self.is_savings_marked(&tx.sender)
+                {
+                    return self.apply_reversible_send_inner(
+                        tx,
+                        block_height,
+                        tx_idx,
+                        *property_id,
+                        *amount,
+                        None,
+                    );
+                }
                 let prop = self
                     .properties
                     .get(property_id)
@@ -1106,12 +1221,23 @@ impl OmniState {
                 if self.is_frozen(&tx.sender, *property_id) {
                     return Err("sender is frozen".to_string());
                 }
+                if self.balance_of(&tx.sender, *property_id) < *amount {
+                    return Err(format!(
+                        "insufficient balance for {} on #{}: have {}, need {}",
+                        tx.sender,
+                        property_id,
+                        self.balance_of(&tx.sender, *property_id),
+                        amount
+                    ));
+                }
+                self.check_rate_limit(&tx.sender, *property_id, *amount, block_height)?;
                 let recip = tx
                     .reference
                     .as_deref()
                     .unwrap_or(tx.sender.as_str());
                 self.debit(&tx.sender, *property_id, *amount)?;
                 self.credit(recip, *property_id, *amount)?;
+                self.record_rate_limit_spend(&tx.sender, *property_id, *amount, block_height);
                 // Passive crowdsale participation (`logicHelper_CrowdsaleParticipation` in tx.cpp):
                 // if recipient runs an active crowdsale accepting `property_id`, mint investor + issuer tokens.
                 self.apply_crowdsale_participation(
@@ -1123,7 +1249,49 @@ impl OmniState {
                 );
                 Ok(())
             }
+            OmniPayload::SimpleSendReversible {
+                property_id,
+                amount,
+                window_blocks,
+            } => self.apply_simple_send_reversible(
+                tx,
+                block_height,
+                tx_idx,
+                *property_id,
+                *amount,
+                *window_blocks,
+            ),
+            OmniPayload::SavingsMark {
+                subaction,
+                window_blocks,
+            } => self.apply_savings_mark(tx, block_height, *subaction, *window_blocks),
+            OmniPayload::SavingsClawbackSend { target_txid } => {
+                self.apply_savings_clawback(tx, block_height, target_txid)
+            }
+            OmniPayload::SavingsCompromisedSweep { address_bytes } => {
+                self.apply_savings_compromised_sweep(tx, block_height, address_bytes)
+            }
+            OmniPayload::SavingsEarlyFinalize { target_txid } => {
+                self.apply_savings_early_finalize(tx, block_height, target_txid)
+            }
+            OmniPayload::RateLimitMark {
+                property_id,
+                cap,
+                window_blocks,
+                removal_delay,
+            } => self.apply_rate_limit_mark(
+                tx,
+                block_height,
+                *property_id,
+                *cap,
+                *window_blocks,
+                *removal_delay,
+            ),
+            OmniPayload::RateLimitRemove { property_id } => {
+                self.apply_rate_limit_remove(tx, block_height, *property_id)
+            }
             OmniPayload::SendAll { ecosystem } => {
+                self.check_savings_outbound_allowed(&tx.sender, block_height, "SendAll")?;
                 if *ecosystem != 1 && *ecosystem != 2 {
                     return Err("SendAll invalid ecosystem".to_string());
                 }
@@ -1152,9 +1320,14 @@ impl OmniState {
                 if to_move.is_empty() {
                     return Err("SendAll sender has no transferable balances".to_string());
                 }
+                // Atomic all-or-nothing pre-pass (`RATE-LIMITED-ADDRESSES.md` §7.2):
+                for &(pid, bal) in &to_move {
+                    self.check_rate_limit(&tx.sender, pid, bal, block_height)?;
+                }
                 for (pid, bal) in to_move {
                     self.debit(&tx.sender, pid, bal)?;
                     self.credit(recip, pid, bal)?;
+                    self.record_rate_limit_spend(&tx.sender, pid, bal, block_height);
                 }
                 Ok(())
             }
@@ -1162,6 +1335,7 @@ impl OmniState {
                 property_id,
                 outputs,
             } => {
+                self.check_savings_outbound_allowed(&tx.sender, block_height, "SendToMany")?;
                 let prop = self
                     .properties
                     .get(property_id)
@@ -1190,10 +1364,12 @@ impl OmniState {
                     })?;
                     resolved.push((addr.clone(), amt));
                 }
+                self.check_rate_limit(&tx.sender, *property_id, total, block_height)?;
                 self.debit(&tx.sender, *property_id, total)?;
                 for (addr, amt) in resolved {
                     self.credit(&addr, *property_id, amt)?;
                 }
+                self.record_rate_limit_spend(&tx.sender, *property_id, total, block_height);
                 Ok(())
             }
             OmniPayload::IssuanceFixed {
@@ -1358,6 +1534,7 @@ impl OmniState {
                 amount,
                 ..
             } => {
+                self.check_savings_outbound_allowed(&tx.sender, block_height, "Revoke")?;
                 if *amount == 0 || *amount > MAX_INT_8_BYTES {
                     return Err("Revoke amount out of range".to_string());
                 }
@@ -1380,12 +1557,15 @@ impl OmniState {
                 if self.pegs.contains_key(property_id) && prop.issuer != tx.sender {
                     return Err("Revoke on pegged property requires issuer sender".to_string());
                 }
+                self.check_rate_limit(&tx.sender, *property_id, *amount, block_height)?;
                 self.debit(&tx.sender, *property_id, *amount)?;
+                self.record_rate_limit_spend(&tx.sender, *property_id, *amount, block_height);
                 let prop = self.properties.get_mut(property_id).unwrap();
                 prop.total_tokens = prop.total_tokens.saturating_sub(*amount);
                 Ok(())
             }
             OmniPayload::ChangeIssuer { property_id } => {
+                self.check_savings_outbound_allowed(&tx.sender, block_height, "ChangeIssuer")?;
                 if self.pegs.contains_key(property_id) {
                     return Err("ChangeIssuer is prohibited on pegged properties".to_string());
                 }
@@ -1433,6 +1613,7 @@ impl OmniState {
                 Ok(())
             }
             OmniPayload::AddDelegate { property_id } => {
+                self.check_savings_outbound_allowed(&tx.sender, block_height, "AddDelegate")?;
                 if self.pegs.contains_key(property_id) {
                     return Err("AddDelegate is prohibited on pegged properties".to_string());
                 }
@@ -1605,6 +1786,7 @@ impl OmniState {
                 amount,
                 distribution_property,
             } => {
+                self.check_savings_outbound_allowed(&tx.sender, block_height, "SendToOwners")?;
                 if *amount == 0 || *amount > MAX_INT_8_BYTES {
                     return Err("SendToOwners amount out of range".to_string());
                 }
@@ -1630,8 +1812,8 @@ impl OmniState {
                 if self.is_frozen(&tx.sender, *property_id) {
                     return Err("SendToOwners sender is frozen".to_string());
                 }
-                // Aggregate eligible holdings (available + MetaDEx reserved, excluding sender;
-                // matches src/omnicore/sto.cpp:50-66).
+                // Aggregate eligible holdings (available + MetaDEx/DEx/Savings reserved, excluding sender;
+                // matches src/omnicore/sto.cpp:50-66 and REVERSIBLE-SENDS.md §5.1).
                 let mut eligible_map: BTreeMap<String, u64> = BTreeMap::new();
                 for ((addr, pid), &bal) in &self.balances {
                     if pid == distribution_property && bal > 0 && addr != &tx.sender {
@@ -1689,10 +1871,32 @@ impl OmniState {
                     .checked_mul(receivers.len() as u64)
                     .ok_or("SendToOwners fee overflow")?;
 
+                // Rate-limit check includes STO transferFee per A12 OPEN-4.
+                if *property_id == fee_property {
+                    let combined = sent_so_far
+                        .checked_add(transfer_fee)
+                        .ok_or("SendToOwners total debit overflow")?;
+                    self.check_rate_limit(&tx.sender, *property_id, combined, block_height)?;
+                } else {
+                    self.check_rate_limit(&tx.sender, *property_id, sent_so_far, block_height)?;
+                    self.check_rate_limit(&tx.sender, fee_property, transfer_fee, block_height)?;
+                }
+
                 self.debit(&tx.sender, fee_property, transfer_fee)?;
                 self.debit(&tx.sender, *property_id, sent_so_far)?;
                 for (addr, share) in receivers {
                     self.credit(&addr, *property_id, share)?;
+                }
+                if *property_id == fee_property {
+                    self.record_rate_limit_spend(
+                        &tx.sender,
+                        *property_id,
+                        sent_so_far.saturating_add(transfer_fee),
+                        block_height,
+                    );
+                } else {
+                    self.record_rate_limit_spend(&tx.sender, *property_id, sent_so_far, block_height);
+                    self.record_rate_limit_spend(&tx.sender, fee_property, transfer_fee, block_height);
                 }
                 Ok(())
             }
@@ -1895,6 +2099,7 @@ impl OmniState {
                 token_start,
                 token_end,
             } => {
+                self.check_savings_outbound_allowed(&tx.sender, block_height, "SendNonFungible")?;
                 if *token_start == 0 || *token_start > *token_end || *token_end > MAX_INT_8_BYTES {
                     return Err("SendNonFungible invalid token range".to_string());
                 }
@@ -1917,6 +2122,7 @@ impl OmniState {
                     .checked_add(1)
                     .filter(|&c| c <= MAX_INT_8_BYTES)
                     .ok_or("SendNonFungible range count overflow")?;
+                self.check_rate_limit(&tx.sender, *property_id, count, block_height)?;
                 let ranges = self
                     .nft_ranges
                     .get_mut(property_id)
@@ -1930,6 +2136,7 @@ impl OmniState {
                 )?;
                 self.debit(&tx.sender, *property_id, count)?;
                 self.credit(&recip, *property_id, count)?;
+                self.record_rate_limit_spend(&tx.sender, *property_id, count, block_height);
                 Ok(())
             }
             OmniPayload::SetNonFungibleData {
@@ -2064,6 +2271,7 @@ impl OmniState {
                 property_id,
                 amount,
             } => {
+                self.check_savings_outbound_allowed(&tx.sender, block_height, "BondDeposit")?;
                 if *amount == 0 || *amount > MAX_INT_8_BYTES {
                     return Err("BondDeposit amount out of range".to_string());
                 }
@@ -2083,7 +2291,9 @@ impl OmniState {
                 if self.is_frozen(&tx.sender, bond_prop) {
                     return Err("BondDeposit sender is frozen on bond_property".to_string());
                 }
+                self.check_rate_limit(&tx.sender, bond_prop, *amount, block_height)?;
                 self.debit(&tx.sender, bond_prop, *amount)?;
+                self.record_rate_limit_spend(&tx.sender, bond_prop, *amount, block_height);
                 let peg = self.pegs.get_mut(property_id).unwrap();
                 peg.bond_reserve = peg
                     .bond_reserve
@@ -2149,6 +2359,7 @@ impl OmniState {
                     self.credit(&tx.sender, *property_id, prev)?;
                     return Ok(());
                 }
+                self.check_savings_outbound_allowed(&tx.sender, block_height, "RedeemRequest")?;
                 let min_redeem = self.pegs[property_id].config.min_redeem;
                 if *amount < min_redeem {
                     return Err(format!(
@@ -2156,6 +2367,7 @@ impl OmniState {
                         amount, min_redeem
                     ));
                 }
+                self.check_rate_limit(&tx.sender, *property_id, *amount, block_height)?;
                 self.debit(&tx.sender, *property_id, *amount)?;
                 self.reserve_add(&tx.sender, *property_id, *amount)?;
                 let entry = self
@@ -2169,6 +2381,7 @@ impl OmniState {
                     .checked_add(*amount)
                     .filter(|&v| v <= MAX_INT_8_BYTES)
                     .ok_or("RedeemRequest pending sum overflow")?;
+                self.record_rate_limit_spend(&tx.sender, *property_id, *amount, block_height);
                 Ok(())
             }
             OmniPayload::BondWithdraw {
@@ -2335,6 +2548,7 @@ impl OmniState {
         prop_desired: u32,
         amt_desired: u64,
     ) -> Result<(), String> {
+        self.check_savings_outbound_allowed(&tx.sender, block_height, "MetaDexTrade")?;
         if !self.feature_active(crate::dex::FEATURE_METADEX, block_height)
             && !crate::dex::is_test_ecosystem_property(prop_sale)
         {
@@ -2377,6 +2591,18 @@ impl OmniState {
                 "non-OMNI MetaDexTrade pair rejected before TRADEALLPAIRS".to_string(),
             );
         }
+        // Upfront rate-limit check for full `amt_sale` before debit or partial matching
+        // (`RATE-LIMITED-ADDRESSES.md` §7.4).
+        if self.balance_of(&tx.sender, prop_sale) < amt_sale {
+            return Err(format!(
+                "insufficient balance for {} on #{}: have {}, need {}",
+                tx.sender,
+                prop_sale,
+                self.balance_of(&tx.sender, prop_sale),
+                amt_sale
+            ));
+        }
+        self.check_rate_limit(&tx.sender, prop_sale, amt_sale, block_height)?;
 
         // Move taker's offered tokens into MetaDEx reserve
         self.debit(&tx.sender, prop_sale, amt_sale)?;
@@ -2470,6 +2696,7 @@ impl OmniState {
             );
         }
 
+        self.record_rate_limit_spend(&tx.sender, prop_sale, amt_sale, block_height);
         Ok(())
     }
 
@@ -2482,8 +2709,12 @@ impl OmniState {
             out.extend_from_slice(bytes);
         }
 
+        let has_v6_state = !self.savings_marks.is_empty()
+            || !self.pending_reversible_sends.is_empty()
+            || !self.savings_reserve.is_empty()
+            || !self.rate_limits.is_empty();
         let mut buf = Vec::new();
-        buf.extend_from_slice(b"MSCSNAP5");
+        buf.extend_from_slice(if has_v6_state { b"MSCSNAP6" } else { b"MSCSNAP5" });
         buf.push(match self.network {
             Network::Mainnet => 0,
             Network::Testnet => 1,
@@ -2686,18 +2917,89 @@ impl OmniState {
             buf.extend_from_slice(&feat.to_le_bytes());
         }
 
+        if has_v6_state {
+            // MSCSNAP6: Savings marks, pending reversible sends, savings reserve, rate limits
+            buf.extend_from_slice(&(self.savings_marks.len() as u32).to_le_bytes());
+            for (addr, m) in &self.savings_marks {
+                write_str(&mut buf, addr);
+                write_str(&mut buf, &m.guardian);
+                buf.extend_from_slice(&m.window_blocks.to_le_bytes());
+                buf.extend_from_slice(&m.marked_block.to_le_bytes());
+                buf.push(u8::from(m.compromised));
+                match &m.pending_change {
+                    Some(c) => {
+                        buf.push(1);
+                        buf.push(u8::from(c.is_removal));
+                        write_str(&mut buf, &c.new_guardian);
+                        buf.extend_from_slice(&c.new_window.to_le_bytes());
+                        buf.extend_from_slice(&c.announced_block.to_le_bytes());
+                        buf.extend_from_slice(&c.effective_block.to_le_bytes());
+                    }
+                    None => buf.push(0),
+                }
+            }
+
+            buf.extend_from_slice(&(self.pending_reversible_sends.len() as u32).to_le_bytes());
+            for (txid, p) in &self.pending_reversible_sends {
+                write_str(&mut buf, txid);
+                write_str(&mut buf, &p.sender);
+                write_str(&mut buf, &p.receiver);
+                write_str(&mut buf, &p.guardian);
+                buf.extend_from_slice(&p.property_id.to_le_bytes());
+                buf.extend_from_slice(&p.amount.to_le_bytes());
+                buf.extend_from_slice(&p.created_block.to_le_bytes());
+                buf.extend_from_slice(&p.created_tx_idx.to_le_bytes());
+                buf.extend_from_slice(&p.expiry_block.to_le_bytes());
+            }
+
+            buf.extend_from_slice(&(self.savings_reserve.len() as u32).to_le_bytes());
+            for ((addr, pid), &amt) in &self.savings_reserve {
+                write_str(&mut buf, addr);
+                buf.extend_from_slice(&pid.to_le_bytes());
+                buf.extend_from_slice(&amt.to_le_bytes());
+            }
+
+            buf.extend_from_slice(&(self.rate_limits.len() as u32).to_le_bytes());
+            for ((addr, pid), rl) in &self.rate_limits {
+                write_str(&mut buf, addr);
+                buf.extend_from_slice(&pid.to_le_bytes());
+                buf.extend_from_slice(&rl.cap.to_le_bytes());
+                buf.extend_from_slice(&rl.window_blocks.to_le_bytes());
+                buf.extend_from_slice(&rl.removal_delay.to_le_bytes());
+                buf.extend_from_slice(&rl.marked_block.to_le_bytes());
+                match &rl.pending_change {
+                    Some(c) => {
+                        buf.push(1);
+                        buf.push(u8::from(c.is_removal));
+                        buf.extend_from_slice(&c.new_cap.to_le_bytes());
+                        buf.extend_from_slice(&c.new_window.to_le_bytes());
+                        buf.extend_from_slice(&c.new_removal_delay.to_le_bytes());
+                        buf.extend_from_slice(&c.announced_block.to_le_bytes());
+                        buf.extend_from_slice(&c.effective_block.to_le_bytes());
+                    }
+                    None => buf.push(0),
+                }
+                buf.extend_from_slice(&(rl.spent_by_block.len() as u32).to_le_bytes());
+                for (&b, &amt) in &rl.spent_by_block {
+                    buf.extend_from_slice(&b.to_le_bytes());
+                    buf.extend_from_slice(&amt.to_le_bytes());
+                }
+            }
+        }
+
         let digest = sha256(&buf);
         buf.extend_from_slice(&digest);
         buf
     }
 
-    /// Deserialize and SHA-256-verify a binary `MSCSNAP1`, `MSCSNAP2`, `MSCSNAP3`, or `MSCSNAP4` snapshot.
+    /// Deserialize and SHA-256-verify a binary `MSCSNAP1`..`MSCSNAP6` snapshot.
     pub fn from_snapshot_bytes(raw: &[u8]) -> Result<Self, String> {
         const MAGIC_V1: &[u8; 8] = b"MSCSNAP1";
         const MAGIC_V2: &[u8; 8] = b"MSCSNAP2";
         const MAGIC_V3: &[u8; 8] = b"MSCSNAP3";
         const MAGIC_V4: &[u8; 8] = b"MSCSNAP4";
         const MAGIC_V5: &[u8; 8] = b"MSCSNAP5";
+        const MAGIC_V6: &[u8; 8] = b"MSCSNAP6";
         const MAX_STR_LEN: usize = 65_536;
 
         if raw.len() < 8 + 32 {
@@ -2713,9 +3015,11 @@ impl OmniState {
             4
         } else if &raw[..8] == MAGIC_V5 {
             5
+        } else if &raw[..8] == MAGIC_V6 {
+            6
         } else {
             return Err(
-                "invalid snapshot magic (expected MSCSNAP1..MSCSNAP5)".to_string(),
+                "invalid snapshot magic (expected MSCSNAP1..MSCSNAP6)".to_string(),
             );
         };
         let body = &raw[..raw.len() - 32];
@@ -3382,6 +3686,310 @@ impl OmniState {
             )
         };
 
+        let (savings_marks, pending_reversible_sends, savings_reserve, rate_limits) =
+            if version >= 6 {
+                let sav_min_w = savings_min_window(network);
+                let sav_max_w = savings_max_window(network);
+                let mark_count = r.read_count(18)?;
+                let mut savings_marks = BTreeMap::new();
+                for _ in 0..mark_count {
+                    let addr = r.read_str()?;
+                    let guardian = r.read_str()?;
+                    let window_blocks = r.read_u32()?;
+                    let marked_block = r.read_u32()?;
+                    let compromised = r.read_bool()?;
+                    let pending_change = match r.read_u8()? {
+                        0 => None,
+                        1 => {
+                            let is_removal = r.read_bool()?;
+                            let new_guardian = r.read_str()?;
+                            let new_window = r.read_u32()?;
+                            let announced_block = r.read_u32()?;
+                            let effective_block = r.read_u32()?;
+                            if effective_block < announced_block {
+                                return Err(
+                                    "invalid savings pending_change effective_block in snapshot"
+                                        .to_string(),
+                                );
+                            }
+                            if is_removal {
+                                if new_window != 0 {
+                                    return Err(
+                                        "invalid savings removal pending_change window in snapshot"
+                                            .to_string(),
+                                    );
+                                }
+                            } else if new_guardian.is_empty()
+                                || new_window < sav_min_w
+                                || new_window > sav_max_w
+                            {
+                                return Err(
+                                    "invalid savings pending_change params in snapshot".to_string(),
+                                );
+                            }
+                            Some(PendingSavingsChange {
+                                is_removal,
+                                new_guardian,
+                                new_window,
+                                announced_block,
+                                effective_block,
+                            })
+                        }
+                        other => {
+                            return Err(format!(
+                                "invalid savings pending_change tag {} in snapshot",
+                                other
+                            ));
+                        }
+                    };
+                    if addr.is_empty()
+                        || guardian.is_empty()
+                        || window_blocks < sav_min_w
+                        || window_blocks > sav_max_w
+                    {
+                        return Err("invalid savings mark invariants in snapshot".to_string());
+                    }
+                    if savings_marks
+                        .insert(
+                            addr,
+                            SavingsMark {
+                                guardian,
+                                window_blocks,
+                                marked_block,
+                                compromised,
+                                pending_change,
+                            },
+                        )
+                        .is_some()
+                    {
+                        return Err("duplicate savings mark in snapshot".to_string());
+                    }
+                }
+
+                let pend_send_count = r.read_count(40)?;
+                let mut pending_reversible_sends = BTreeMap::new();
+                let mut per_sender_count: BTreeMap<String, usize> = BTreeMap::new();
+                let mut expected_savings_reserve: BTreeMap<(String, u32), u64> = BTreeMap::new();
+                for _ in 0..pend_send_count {
+                    let txid = r.read_str()?;
+                    let sender = r.read_str()?;
+                    let receiver = r.read_str()?;
+                    let guardian = r.read_str()?;
+                    let property_id = r.read_u32()?;
+                    let amount = r.read_u64()?;
+                    let created_block = r.read_u32()?;
+                    let created_tx_idx = r.read_u32()?;
+                    let expiry_block = r.read_u32()?;
+                    if txid.is_empty()
+                        || sender.is_empty()
+                        || receiver.is_empty()
+                        || guardian.is_empty()
+                        || sender == receiver
+                        || property_id == 0
+                        || amount == 0
+                        || amount > MAX_INT_8_BYTES
+                        || expiry_block <= created_block
+                    {
+                        return Err(
+                            "invalid pending reversible send invariants in snapshot".to_string()
+                        );
+                    }
+                    let sc = per_sender_count.entry(sender.clone()).or_insert(0);
+                    *sc += 1;
+                    if *sc > MAX_PENDING_SENDS_PER_ADDRESS {
+                        return Err(
+                            "pending reversible sends exceed per-address cap in snapshot"
+                                .to_string(),
+                        );
+                    }
+                    let sum = expected_savings_reserve
+                        .entry((sender.clone(), property_id))
+                        .or_insert(0);
+                    *sum = sum
+                        .checked_add(amount)
+                        .filter(|&v| v <= MAX_INT_8_BYTES)
+                        .ok_or("savings_reserve sum overflow in snapshot")?;
+                    if pending_reversible_sends
+                        .insert(
+                            txid.clone(),
+                            PendingReversibleSend {
+                                txid,
+                                sender,
+                                receiver,
+                                guardian,
+                                property_id,
+                                amount,
+                                created_block,
+                                created_tx_idx,
+                                expiry_block,
+                            },
+                        )
+                        .is_some()
+                    {
+                        return Err("duplicate pending reversible send in snapshot".to_string());
+                    }
+                }
+
+                let sav_res_count = r.read_count(16)?;
+                let mut savings_reserve = BTreeMap::new();
+                for _ in 0..sav_res_count {
+                    let addr = r.read_str()?;
+                    let pid = r.read_u32()?;
+                    let amt = r.read_u64()?;
+                    if addr.is_empty() || pid == 0 || amt == 0 || amt > MAX_INT_8_BYTES {
+                        return Err("savings reserve out of range in snapshot".to_string());
+                    }
+                    if savings_reserve.insert((addr, pid), amt).is_some() {
+                        return Err("duplicate savings reserve in snapshot".to_string());
+                    }
+                }
+                if savings_reserve != expected_savings_reserve {
+                    return Err(
+                        "savings_reserve sum invariant mismatch with pending_reversible_sends in snapshot"
+                            .to_string(),
+                    );
+                }
+                // Enforce dex_sell_reserve + dex_accept_reserve + savings_reserve <= reserved.
+                for ((addr, pid), &sav) in &savings_reserve {
+                    let sell = dex_sell_reserve
+                        .get(&(addr.clone(), *pid))
+                        .copied()
+                        .unwrap_or(0);
+                    let accept = dex_accept_reserve
+                        .get(&(addr.clone(), *pid))
+                        .copied()
+                        .unwrap_or(0);
+                    let reserved_amt = reserved.get(&(addr.clone(), *pid)).copied().unwrap_or(0);
+                    if sell
+                        .saturating_add(accept)
+                        .saturating_add(sav)
+                        > reserved_amt
+                    {
+                        return Err(
+                            "savings_reserve plus DEx reserves exceed reserved balance in snapshot"
+                                .to_string(),
+                        );
+                    }
+                }
+
+                let rl_min_w = ratelimit_min_window(network);
+                let rl_max_w = ratelimit_max_window(network);
+                let rl_min_d = ratelimit_min_removal_delay(network);
+                let rl_max_d = ratelimit_max_removal_delay(network);
+                let rl_count = r.read_count(33)?;
+                let mut rate_limits = BTreeMap::new();
+                for _ in 0..rl_count {
+                    let addr = r.read_str()?;
+                    let pid = r.read_u32()?;
+                    let cap = r.read_u64()?;
+                    let window_blocks = r.read_u32()?;
+                    let removal_delay = r.read_u32()?;
+                    let marked_block = r.read_u32()?;
+                    let pending_change = match r.read_u8()? {
+                        0 => None,
+                        1 => {
+                            let is_removal = r.read_bool()?;
+                            let new_cap = r.read_u64()?;
+                            let new_window = r.read_u32()?;
+                            let new_removal_delay = r.read_u32()?;
+                            let announced_block = r.read_u32()?;
+                            let effective_block = r.read_u32()?;
+                            if effective_block < announced_block {
+                                return Err(
+                                    "invalid rate-limit pending_change effective_block in snapshot"
+                                        .to_string(),
+                                );
+                            }
+                            if !is_removal
+                                && (new_cap == 0
+                                    || new_cap > MAX_INT_8_BYTES
+                                    || new_window < rl_min_w
+                                    || new_window > rl_max_w
+                                    || new_removal_delay < rl_min_d
+                                    || new_removal_delay > rl_max_d)
+                            {
+                                return Err(
+                                    "invalid rate-limit pending_change params in snapshot"
+                                        .to_string(),
+                                );
+                            }
+                            Some(PendingRateLimitChange {
+                                is_removal,
+                                new_cap,
+                                new_window,
+                                new_removal_delay,
+                                announced_block,
+                                effective_block,
+                            })
+                        }
+                        other => {
+                            return Err(format!(
+                                "invalid rate-limit pending_change tag {} in snapshot",
+                                other
+                            ));
+                        }
+                    };
+                    let spent_count = r.read_count(12)?;
+                    let mut spent_by_block = BTreeMap::new();
+                    for _ in 0..spent_count {
+                        let b = r.read_u32()?;
+                        let amt = r.read_u64()?;
+                        if amt == 0 || amt > cap {
+                            return Err(
+                                "rate-limit spent_by_block entry out of bounds in snapshot"
+                                    .to_string(),
+                            );
+                        }
+                        if spent_by_block.insert(b, amt).is_some() {
+                            return Err(
+                                "duplicate rate-limit spent_by_block entry in snapshot".to_string(),
+                            );
+                        }
+                    }
+                    if addr.is_empty()
+                        || pid == 0
+                        || cap == 0
+                        || cap > MAX_INT_8_BYTES
+                        || window_blocks < rl_min_w
+                        || window_blocks > rl_max_w
+                        || removal_delay < rl_min_d
+                        || removal_delay > rl_max_d
+                    {
+                        return Err("invalid rate-limit mark invariants in snapshot".to_string());
+                    }
+                    let mark = RateLimitMark {
+                        cap,
+                        window_blocks,
+                        removal_delay,
+                        marked_block,
+                        pending_change,
+                        spent_by_block,
+                    };
+                    if window_spent(&mark, tip_height) > mark.cap {
+                        return Err(
+                            "rate-limit rolling spend exceeds cap in snapshot".to_string()
+                        );
+                    }
+                    if rate_limits.insert((addr, pid), mark).is_some() {
+                        return Err("duplicate rate-limit mark in snapshot".to_string());
+                    }
+                }
+
+                (
+                    savings_marks,
+                    pending_reversible_sends,
+                    savings_reserve,
+                    rate_limits,
+                )
+            } else {
+                (
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                )
+            };
+
         if r.remaining() != 0 {
             return Err(format!(
                 "snapshot has {} unexpected trailing bytes",
@@ -3433,6 +4041,10 @@ impl OmniState {
             deactivated_features,
             pending_activations,
             current_tx_fee: 0,
+            savings_marks,
+            pending_reversible_sends,
+            savings_reserve,
+            rate_limits,
         })
     }
 }
@@ -3440,7 +4052,27 @@ impl OmniState {
 fn known_feature_id(feature_id: u16) -> bool {
     matches!(
         feature_id,
-        1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 26
+        1 | 2
+            | 3
+            | 4
+            | 5
+            | 6
+            | 7
+            | 8
+            | 9
+            | 10
+            | 14
+            | 15
+            | 16
+            | 17
+            | 18
+            | 19
+            | 20
+            | 21
+            | 22
+            | 23
+            | 24
+            | 26
     )
 }
 
@@ -4193,22 +4825,30 @@ impl ReorgSafeIndexer {
             }
         }
 
-        // Expire any crowdsales whose deadline has elapsed prior to processing block transactions,
-        // and record any missed-issuer-bonus balance deltas into voting/MCQR history at `height`.
-        let pre_expiry_balances = if block_time > 0
+        // Expire any crowdsales whose deadline has elapsed and process block-begin
+        // savings/rate-limit hooks prior to processing block transactions, recording any
+        // balance/reserve deltas into voting history at `height`.
+        let has_crowdsale_expiry = block_time > 0
             && self
                 .state
                 .crowdsales
                 .values()
-                .any(|cs| cs.active && block_time > cs.deadline)
-        {
-            Some(self.state.balances.clone())
+                .any(|cs| cs.active && block_time > cs.deadline);
+        let has_savings_expiry = self
+            .state
+            .pending_reversible_sends
+            .values()
+            .any(|p| p.expiry_block <= height);
+        let pre_expiry = if has_crowdsale_expiry || has_savings_expiry {
+            Some((self.state.balances.clone(), self.state.reserved.clone()))
         } else {
             None
         };
         self.state.apply_pending_activations(height);
         self.state.expire_crowdsales(block_time);
-        if let Some(prev_balances) = pre_expiry_balances {
+        self.state.process_savings_block_begin(height);
+        self.state.process_rate_limit_block_begin(height);
+        if let Some((prev_balances, prev_reserved)) = pre_expiry {
             let mut voting = std::mem::take(&mut self.state.voting);
             voting.record_tx_deltas(
                 height,
@@ -4216,7 +4856,7 @@ impl ReorgSafeIndexer {
                 &self.state.properties,
                 &prev_balances,
                 &self.state.balances,
-                &self.state.reserved,
+                &prev_reserved,
                 &self.state.reserved,
                 &self.state.frozen,
                 &self.state.frozen,
