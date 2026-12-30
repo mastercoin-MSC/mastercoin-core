@@ -42,7 +42,7 @@ MIN_RESERVE_SATS = 10000
 TXID_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 ADDR_RE = re.compile(r"^[a-zA-Z0-9]{14,100}$")
 # Mastercoin private receive addresses (Bech32m). They never appear on chain, so they have no public history.
-PRIVATE_ADDR_RE = re.compile(r"^(smsc1|tmsc1|rmsc1|msc1|smscpool1|tmscpool1|rmscpool1|mscpool1)[02-9ac-hj-np-z]{20,200}$", re.I)
+PRIVATE_ADDR_RE = re.compile(r"^(?:(?:smsc1|tmsc1|rmsc1|msc1)[02-9ac-hj-np-z]{20,200}|(?:smscpool1|tmscpool1|rmscpool1|mscpool1)[02-9ac-hj-np-z]{20,2100})$", re.I)
 
 def private_address_response(addr):
     a = addr.lower()
@@ -129,7 +129,7 @@ def mempool_get(path, ttl=20, raw=False):
         with urllib.request.urlopen(req, timeout=15) as r:
             data = r.read().decode()
     except urllib.error.HTTPError as e:
-        if e.code == 404:
+        if e.code in (400, 404):
             data = None
         else:
             raise
@@ -216,7 +216,10 @@ def mcpt_events():
                 e["property"] = int(am.group(3))
             else:
                 e["applied"] = False
-            ev.setdefault(txid, []).append(e)
+            bucket = ev.setdefault(txid, [])
+            if any(prev["message"] == msg for prev in bucket):
+                continue  # same record read from both the snapshot and the live log
+            bucket.append(e)
     _mcpt_cache["mtime"] = key
     _mcpt_cache["events"] = ev
     return ev
@@ -901,9 +904,12 @@ class ApiHandler(BaseHTTPRequestHandler):
         self._send(204, b"", extra={"Access-Control-Allow-Methods": "GET, POST, OPTIONS", "Access-Control-Allow-Headers": "Content-Type"})
 
     def do_POST(self):
-        if self.role == "faucet":
-            return self.faucet_post()
-        self._send(405, {"error": "read-only API"})
+        try:
+            if self.role == "faucet":
+                return self.faucet_post()
+            self._send(405, {"error": "read-only API"})
+        except Exception:
+            self._send(500, {"ok": False, "error": "internal error"})
 
     def do_GET(self):
         u = urlparse(self.path)
@@ -973,7 +979,12 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     def ui_get(self, p, u):
         if p == "/" or p.startswith("/tx/") or p.startswith("/address/") or p in ("/index.html",):
-            return self._send(200, UI_HTML, "text/html; charset=utf-8")
+            try:
+                with open(STATE_DIR + "/index.html", encoding="utf-8") as f:
+                    ui = f.read()
+            except OSError:
+                ui = UI_HTML
+            return self._send(200, ui, "text/html; charset=utf-8")
         if p == "/health":
             return self._send(200, {"ok": True})
         return self._send(404, "not found", "text/plain")
@@ -994,7 +1005,12 @@ class ApiHandler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         if u.path.rstrip("/") not in ("/claim", ""):
             return self._send(404, {"error": "not found"})
-        n = int(self.headers.get("Content-Length") or 0)
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self._send(400, {"ok": False, "error": "invalid Content-Length"})
+        if n < 0:
+            return self._send(400, {"ok": False, "error": "invalid Content-Length"})
         if n > 4096:
             return self._send(413, {"ok": False, "error": "request too large"})
         raw = self.rfile.read(n).decode(errors="replace") if n else ""
