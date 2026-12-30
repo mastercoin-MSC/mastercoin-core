@@ -1,86 +1,123 @@
 # Mastercoin Protocol & Architecture Documentation
 
-Start here: **[MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md)** — the canonical end-to-end **Mastercoin v2 Protocol Specification** (L1/L2/Dual layer placement matrix, `MSC` `#1` economic model, canonical feature-gate & transaction-type registries, 10/10 completion of J.R. Willett's 2012/2013 whitepaper, and the modern post-whitepaper stack).
+> **60-Second Front Door:** Start with **[MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md)** (canonical v2 architecture) and **[REVIVAL-ROADMAP.md](REVIVAL-ROADMAP.md)** (Phase 0–5 live status & gates). All L1 consensus extensions stay parked at `NEVER_ACTIVATED_BLOCK` on mainnet until verified against the Stage 0 replay oracle and explicitly activated.
 
 ---
 
-## 1. Overview, Roadmap & Registries
+## 1. Start Here (Users & New Contributors)
 
-- **[MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md)** — Canonical Mastercoin v2 Protocol Specification, including the §1.3 terminology block (`MSC` = property `#1`; "Mastercoin-layer asset" = any property issued on the layer).
-- **[ADDRESS-FORMATS.md](ADDRESS-FORMATS.md)** — Quick-reference guide to every Mastercoin address prefix (`1...`/`3...` L1 & PQSB vaults, `qs1...` Config A QSB, `mscp1...`/`smscp1...` pool-less Plonky3 private transfers, and `msc1...`/`tmsc1...` pool-based hybrid-PQ shielded wallets).
-- **[DISCUSSIONS-RFC-V2-SPEC.md](DISCUSSIONS-RFC-V2-SPEC.md)** — Pinned GitHub Discussions "Start Here / RFC on the v2 Spec" overview and review prompts.
-- **[REVIVAL-ROADMAP.md](REVIVAL-ROADMAP.md)** — Sequenced Phase 0–5 execution plan, `MSC` value-proposition thesis, and standing merge/activation gates.
-- **[WHITEPAPER-AUDIT.md](WHITEPAPER-AUDIT.md)** — Source audit of all 10 capabilities promised in *The Second Bitcoin Whitepaper* against `src/omnicore/`, with links to every shipped or specified completion.
-- **[COHESION-AUDIT.md](COHESION-AUDIT.md)** — Codebase consistency and cohesion audit (issue #384): seven-dimension review with reproducible checks, file/line evidence and severity ratings.
-- **[FEATURE-GATES.md](FEATURE-GATES.md)** — Machine-verified inventory of all 35 `src/omnicore/rules.{h,cpp}` activation gates (20 active on mainnet, 13 planned, 2 retired, including brace-initialized `PEGGED_FEATURE_BLOCK` and `PRIVATE_TRANSFER_FEATURE_BLOCK`), failing closed if any `FEATURE_*` constant has no parsed gate row (`python3 contrib/mastercoin/tools/feature_gate_inventory.py --check doc/mastercoin/FEATURE-GATES.md`).
-- **[FEATURE-GATE-PARSER-FIX-SPEC.md](FEATURE-GATE-PARSER-FIX-SPEC.md)** — F-1 fix specification for the feature-gate inventory parser (parse brace-initialized gate fields, add missing rows, fail closed on any `FEATURE_*` constant with no parsed gate). **Implemented.**
-- **[OPERATOR-CONFIG.md](OPERATOR-CONFIG.md)** — Machine-verified inventory of all 13 C++ `-omni*` daemon flags and 72 Rust service configuration fields with `secret`/`public` sensitivity and MCP redaction parity (`python3 contrib/mastercoin/tools/operator_config_inventory.py --check doc/mastercoin/OPERATOR-CONFIG.md --require-mcp-redaction`).
-- **[authority-rotation.md](authority-rotation.md)** — Height-gated steward key rotation (`AUTHORITY_ROTATION_BLOCK`) for feature activations, deactivations, and alerts.
-- **[COST-MODEL.md](COST-MODEL.md)** — What a transfer costs and why (one compact Bitcoin fee vs. Ethereum L1 gas-metered execution), plus why Bitcoin — not Ethereum — serves as the global settlement clock, with congestion, L2, and no-general-computation caveats attached. Sizes from [FEES.md](FEES.md).
-- **[ISSUER-QUICKSTART.md](ISSUER-QUICKSTART.md)** — Short issuer quick-start: get test coins, issue a token, send it, and check balances on signet (or regtest).
+| Doc | Purpose | Status |
+|---|---|---|
+| [MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md) | Canonical v2 protocol spec: L1/L2/Dual placement, `MSC` `#1` economics, feature-gate & tx-type registries. | Canonical |
+| [REVIVAL-ROADMAP.md](REVIVAL-ROADMAP.md) | Phase 0–5 execution roadmap, Executive Status Matrix, and standing merge/activation gates. | Live |
+| [ADDRESS-FORMATS.md](ADDRESS-FORMATS.md) | Quick reference for every prefix (`1...`/`3...`, `qs1...`, `msc1...`/`smsc1...`, `mscp1...`). | Canonical |
+| [DESKTOP-AND-QUANTUM-GUIDE.md](DESKTOP-AND-QUANTUM-GUIDE.md) | User guide for `Mastercoin-Qt` (Quantum, Shielded, Commerce, 0-download Light Mode) & `mastercoin-desktop`. | Active |
+| [ISSUER-QUICKSTART.md](ISSUER-QUICKSTART.md) | Issue a token, send it, and verify balances on Signet or Regtest. | Active |
+| [SIGNET-PQ-TRY-IT.md](SIGNET-PQ-TRY-IT.md) | 2-minute Signet try-it (`signet_pq_try_it.py`) for PQ shielded transfers (`smsc1...` / `smscp1...`, #751). | Active |
+| [COST-MODEL.md](COST-MODEL.md) | Transfer cost model vs. Ethereum L1 gas, anchored to Bitcoin as settlement clock (sizes in [FEES.md](FEES.md)). | Active |
+| [MOBILE-WALLET-DESIGN.md](MOBILE-WALLET-DESIGN.md) | iOS/Android wallet architecture (Flutter + `mastercoin-mobile-ffi`, hybrid-PQ shielded & QSB). | Active |
+| [WALLET-KEY-ROLLOVER-SPEC.md](WALLET-KEY-ROLLOVER-SPEC.md) | Key rollover / wallet migration spec: exposure inspect, Send All + BTC sweep, unsigned PSBT, wipe. | Active |
+| [FIRST-PR.md](FIRST-PR.md) | Contributor quickstart: ship a first PR in 30 minutes in the `std`-only Rust workspace. | Active |
+| [DISCUSSIONS-RFC-V2-SPEC.md](DISCUSSIONS-RFC-V2-SPEC.md) | Pinned GitHub Discussions "Start Here / RFC on the v2 Spec" prompt pack. | Reference |
+| [assets/README.md](assets/README.md) | Official Mastercoin brand and SVG/PNG logo assets. | Active |
 
-## 2. L1 Protocol Extensions & Whitepaper Completions
+---
 
-All new L1 consensus features ship parked at `NEVER_ACTIVATED_BLOCK` on mainnet until Stage 0 replay verification and an explicit activation height decision:
+## 2. Node Operators & Fast Sync
 
-- **[PEG-DESIGN.md](PEG-DESIGN.md)** — Protocol-level pegged currencies (`FEATURE_PEGGED = 22`, Types `57–62`): bonded redemption fund with pro-rata failure rule (Phase A in-kind, Phase B oracle-priced). Companion reviews: [PEG-REDTEAM.md](PEG-REDTEAM.md), [PEG-PRIOR-ART.md](PEG-PRIOR-ART.md).
-- **[design/REVERSIBLE-SENDS.md](design/REVERSIBLE-SENDS.md)** — Consensus Savings Addresses & Guardian-Reversible Sends (`FEATURE_SAVINGS = 23`, Types `10`, `11`, and `0 v1`).
-- **[design/RATE-LIMITED-ADDRESSES.md](design/RATE-LIMITED-ADDRESSES.md)** — Rolling-window Rate-Limited Addresses (`FEATURE_RATELIMIT = 24`, Types `12` and `14`; supersedes initial sketch [RATE-LIMITED-ADDRESSES.md](RATE-LIMITED-ADDRESSES.md)).
-- **[DAC-VOTING-DESIGN.md](DAC-VOTING-DESIGN.md)** — DAC / token-holder voting: Tier 1 zero-consensus `AnyData` (`MCVT` v1) + gasless signed ballots + L2 ZK-nullifier path, and optional Tier 2 binding execution (`FEATURE_VOTING = 25`, Types `80–82`).
+| Doc | Purpose | Status |
+|---|---|---|
+| [OPERATOR-CONFIG.md](OPERATOR-CONFIG.md) | Machine-verified inventory of all 17 C++ `-omni*` flags & 76 Rust config fields with MCP redaction parity. | CI-checked |
+| [FEATURE-GATES.md](FEATURE-GATES.md) | Machine-verified inventory of all 35 `src/omnicore/rules.{h,cpp}` gates (20 active, 13 planned, 2 retired). | CI-checked |
+| [INDEXER-WITH-ELECTRS.md](INDEXER-WITH-ELECTRS.md) | Run `mastercoin-indexer` alongside `electrs` off one Bitcoin node for wallet queries & reorg safety. | Active |
+| [design/FAST-SYNC-STATE-SNAPSHOT.md](design/FAST-SYNC-STATE-SNAPSHOT.md) | Verified state snapshot & fast fresh sync design (#425); Phase 2 notes in [design/FAST-SYNC-PHASE2-NOTES.md](design/FAST-SYNC-PHASE2-NOTES.md). | Design |
+| [state-backup.md](state-backup.md) | Backing up and restoring the Omni LevelDB state database safely. | Active |
+| [reproducible-build.md](reproducible-build.md) | Guix deterministic multi-target build guide (`guix-8daa6a7c695d-SHA256SUMS` 13/13 verified). | Active |
+| [RELEASE-READINESS.md](RELEASE-READINESS.md) | First 24.1 release readiness checklist; see also [release/24.1-RELEASE-CHECKLIST.md](release/24.1-RELEASE-CHECKLIST.md), [release/24.1-ORACLE-VERIFICATION.md](release/24.1-ORACLE-VERIFICATION.md), [release/24.1-CHANGELOG-DRAFT.md](release/24.1-CHANGELOG-DRAFT.md). | Prep |
+| [QT5-HOMEBREW-PLAN.md](QT5-HOMEBREW-PLAN.md) | Plan to clear the 19 May 2027 Homebrew `qt@5` removal deadline via `depends/` Qt 5.15.5. | Planned |
+| [BDK-INTEGRATION.md](BDK-INTEGRATION.md) | Building Class C Mastercoin transactions with `bdk_wallet` (`TxOrdering::Custom`) & sender/STM caveats. | Active |
+| [DUCTOR-ADOPTION.md](DUCTOR-ADOPTION.md) | Adopted Ductor RFC 9162 log proofs, `DCAN` L1 anchors, and config/gate inventory parity tooling. | Active |
+| [L1-ANCHOR-SPEC.md](L1-ANCHOR-SPEC.md) | Bitcoin L1 `OP_RETURN` anchor formats (`MCPP1` perps solvency, `MCPR1` PoR, `DCAN` witness batches). | Active |
+| [fuzzing-omni.md](fuzzing-omni.md) | C++ libFuzzer (`omni_{payload,script,parse_tx}`) and differential fuzzing guide. | Active |
 
-## 3. L2 Privacy, Post-Quantum & Desktop UX
+---
 
-- **[PRIVACY-FOUNDATION.md](PRIVACY-FOUNDATION.md)** — Hybrid Post-Quantum Shielded Layer (`mastercoin-shielded`: `ML-KEM-768 + X25519`, 64-bit Bulletproofs, Triptych rings, `msc1...` PQ subaddresses, programmable time-boxed disclosure rules, and 48-byte `"MSC1"` L1 anchors).
-- **[PRIVACY-HARDENING-AUDIT.md](PRIVACY-HARDENING-AUDIT.md)** — Adversarial cryptography and operator-quorum audit checklist for `mastercoin-shielded`.
-- **[PRIVACY-OPERATOR-VISIBILITY.md](PRIVACY-OPERATOR-VISIBILITY.md)** — Audit of what shielded-pool, checkpoint-signer and bridge-operator roles learn, with a minimisation design.
-- **[PRIVACY-EDGE-CORRELATION.md](PRIVACY-EDGE-CORRELATION.md)** — Draft spec for mitigations to peg-in/peg-out amount and timing edge correlation (denomination buckets, withdrawal queueing, decoys).
-- **[MEMBERSHIP-PROOF-UPGRADE-SPEC.md](MEMBERSHIP-PROOF-UPGRADE-SPEC.md)** — Draft spec moving shielded membership proofs from Triptych sampled rings to full-set membership.
-- **[design/SHIELDED-CONSENSUS-POOL.md](design/SHIELDED-CONSENSUS-POOL.md)** — Design only, not built: consensus-enforced shielded pool for Mastercoin-native assets (shield, transfer and unshield verified by every node, per-property turnstile, per-block verification cap), off until an approved activation height. Marks the 2-of-3 federation pool signet/prototype-only.
-- **[design/FORCE-EXIT.md](design/FORCE-EXIT.md)** — Design only, not built: complete design for the shielded BTC / federation pool force-exit (issue #306), including the pre-signed-exit family evaluation and BitVM claim-track assessment. Evidence report: [evidence/306-SUPERSESSION-DRILL.md](evidence/306-SUPERSESSION-DRILL.md) (drill written; not run live in that session).
-- **[SIGNET-PQ-TRY-IT.md](SIGNET-PQ-TRY-IT.md)** — 2-minute Signet try-it guide & script (`contrib/mastercoin/tools/signet_pq_try_it.py`) for everyday Mastercoin-layer PQ shielded transfers (`tmsc1...` & `smscp1...`, faucet + live verifier, zero grinding; #751 rehearsal).
-- **[VERIFY-MILESTONES.md](VERIFY-MILESTONES.md)** — Unified 2-minute zero-dependency verification pack (`contrib/mastercoin/tools/verify_milestones.py`) covering #30 (BTC ↔ XMR Signet/Stagenet swap), #65 (Mainnet & Signet BTC-only QSB spends), and #751 (Signet shielded PQ rehearsal).
-- **[QSB-ADOPTION.md](QSB-ADOPTION.md)** — Quantum-Safe Bitcoin (`QSB_BLOCK`, `QSB_ID_V2_BLOCK`) bare-script spend authorization, `qs1`/`qsb1` addressing, and multi-GPU grinding. Runbooks: [QSB-SIGNET-MILESTONE-65.md](QSB-SIGNET-MILESTONE-65.md), [SIGNET-QSB-PRIVACY-PLAYBOOK.md](SIGNET-QSB-PRIVACY-PLAYBOOK.md).
-- **[QSB-MAINNET-RUN.md](QSB-MAINNET-RUN.md)** — QSB mainnet run plan (#65): preparation only, no spend, gated on the signet rehearsal and maintainer go.
-- **[QSB-V2-GRIND-REDUCTION.md](QSB-V2-GRIND-REDUCTION.md)** — QSB grind-cost reduction and v2 profile fit analysis (Fireblocks PQB and Espresso PQSB).
-- **[BDK-INTEGRATION.md](BDK-INTEGRATION.md)** — Building L1 Class C Mastercoin transactions with BDK (`bdk_wallet`) using `TxOrdering::Custom`, with caveats for sender selection and Send-To-Many.
-- **[PQB-USE-CASE.md](PQB-USE-CASE.md)** — PQB (David Johnston; implemented by Bernardo Johnston) as a business use-case of the QSB quantum-safe layer: outsourced GPU grinding for quantum-safe vault spends, paid in Grind Credits, a Mastercoin-layer asset.
-- **[PQB-PROVIDER-GUIDE.md](PQB-PROVIDER-GUIDE.md)** — PQB provider guide: receiving grind packets, running the search, returning verifiable hits.
-- **[PQB-VAULT-OWNER-GUIDE.md](PQB-VAULT-OWNER-GUIDE.md)** — PQB vault-owner guide: creating and funding a vault, exporting packets, verifying hits, assembling the witness and broadcasting.
-- **[REMOTE-PROVING-AND-GRINDING.md](REMOTE-PROVING-AND-GRINDING.md)** — design notes (issue #287): remote proving for light clients, shield-then-grind, and the Grind Credits decision record; two safety guardrails recorded, nothing built yet.
-- **[HASH-ONLY-CRYPTO-RESILIENCE.md](HASH-ONLY-CRYPTO-RESILIENCE.md)** — Post-algebraic / hash-only survival architecture (Tier 0–3 threat model assuming ECC, RSA, *and* structured lattices could fail), `WOTS+-SHA256` / `HashMerkle` signatures, `MCQR` L1 emergency recovery bindings, PSK-mixed envelopes, and `mastercoin-tx` quantum-hygiene guardrails.
-- **[DESKTOP-AND-QUANTUM-GUIDE.md](DESKTOP-AND-QUANTUM-GUIDE.md)** — User & operator guide for **Mastercoin-Qt** (Quantum, Shielded, Commerce, and 0-Download Light Mode) and `mastercoin-desktop`.
-- **[MOBILE-WALLET-DESIGN.md](MOBILE-WALLET-DESIGN.md)** — First-party iOS/Android mobile wallet design (Flutter + Rust FFI, hybrid-PQ shielded and QSB support, zero-sync light mode).
-- **[WALLET-KEY-ROLLOVER-SPEC.md](WALLET-KEY-ROLLOVER-SPEC.md)** — Roll / Upgrade Old Wallet: read-only exposure inspect, Send All then BTC sweep, unsigned BIP-174 PSBT, zero-retention wipe.
-- **Early L2 exploration notes:** [DESIGN.md](DESIGN.md), [LAYER-NOTE.md](LAYER-NOTE.md), [FEES.md](FEES.md) (`contrib/mastercoin/size.py`), and [POC-MEASUREMENTS.md](POC-MEASUREMENTS.md).
+## 3. L1 Protocol Specs & Whitepaper Completions (Phase 3)
 
-## 4. Non-Custodial Commerce, Conditional Contracts, Swaps & Bridges
+| Doc | Purpose | Status |
+|---|---|---|
+| [WHITEPAPER-AUDIT.md](WHITEPAPER-AUDIT.md) | Source-level audit of all 10 capabilities in *The Second Bitcoin Whitepaper* against `src/omnicore/`. | Canonical |
+| [authority-rotation.md](authority-rotation.md) | Height-gated steward key rotation (`AUTHORITY_ROTATION_BLOCK`) for activations, deactivations, and alerts. | Planned (Gated) |
+| [design/DUST-MULTIPLIER-AND-FEE-FRICTION.md](design/DUST-MULTIPLIER-AND-FEE-FRICTION.md) | Phase 3 Item 10 spec: `3×` vs. `1×` dust lockup, `WITNESS_V0`/`V1` & Type 7 SendToMany fee friction, migration path. | Spec |
+| [PEG-DESIGN.md](PEG-DESIGN.md) | Protocol pegged currencies (`FEATURE_PEGGED = 22`, Types `57–62`, bonded redemption); see [PEG-REDTEAM.md](PEG-REDTEAM.md), [PEG-PRIOR-ART.md](PEG-PRIOR-ART.md). | Built (Gated) |
+| [design/REVERSIBLE-SENDS.md](design/REVERSIBLE-SENDS.md) | A12-decided Savings Addresses & Guardian-Reversible Sends (`FEATURE_SAVINGS = 23`, Types `10`, `11`, `0 v1`). | Spec (Decided) |
+| [design/RATE-LIMITED-ADDRESSES.md](design/RATE-LIMITED-ADDRESSES.md) | A12-decided Rolling-Window Rate-Limited Addresses (`FEATURE_RATELIMIT = 24`, Types `12`, `14`; redirect stub at [RATE-LIMITED-ADDRESSES.md](RATE-LIMITED-ADDRESSES.md)). | Spec (Decided) |
+| [DAC-VOTING-DESIGN.md](DAC-VOTING-DESIGN.md) | Token-holder voting: Tier 1 `AnyData` (`MCVT` v1) + gasless/ZK ballots, optional Tier 2 (`FEATURE_VOTING = 25`, Types `80–82`). | Spec |
+| [FEES.md](FEES.md) | Modeled BIP-141 vsize & miner-fee tables generated by `contrib/mastercoin/size.py`. | Reference |
+| [FEATURE-GATE-PARSER-FIX-SPEC.md](FEATURE-GATE-PARSER-FIX-SPEC.md) | F-1 fix spec for brace-initialized gate parsing in `feature_gate_inventory.py`. | Implemented |
 
-- **[COMMERCE-PRIMITIVES.md](COMMERCE-PRIMITIVES.md)** — Non-custodial 2-of-3 / 3-of-5 BIP-67 multisig escrow (`mastercoin-escrow`), partial-split rulings, `nLockTime` refunds, Private Web-of-Trust (`wot.rs`), gasless sponsorship (`mastercoin-sponsor`), and `MSC` (`#1`) operator bonds.
-- **[ARBITER-SURETY-CHANNEL-ESCROW-SPEC.md](ARBITER-SURETY-CHANNEL-ESCROW-SPEC.md)** — Certified & insured arbiter registry, fail-closed surety checks, and non-custodial chat-channel 2-of-3 Taproot/PSBT milestone escrow (`mastercoin-channel-escrow`).
-- **[L2-CONDITIONAL-CONTRACTS.md](L2-CONDITIONAL-CONTRACTS.md)** — Oracle-blind L2 Adaptor-Signature Discreet Log Contracts (DLCs) & shielded conditional settlement superseding retired L1 Type 40 (`FEATURE_BETTING`). Historical L1 evaluation: [BETS-CFDS.md](BETS-CFDS.md).
-- **[CLEARINGHOUSE-AND-PRIVATE-LINK.md](CLEARINGHOUSE-AND-PRIVATE-LINK.md)** — Operator & user guide for the zero-custodian cross-chain clearinghouse, multi-rail atomic swaps (`BTC`/`MSC`/`Shielded`/`XMR`/`EVM`/`Solana`/`Lightning`/`DOGE`/`BCH`/`DASH`/`ZEC-t`), fail-closed Tor + `mastercoin://link` E2EE private linking, CLI quickstart, and live public testnet proofs (Signet ↔ Stagenet & Sepolia ↔ Stagenet).
-- **[MULTICHAIN-XMR-SWAP-SPEC.md](MULTICHAIN-XMR-SWAP-SPEC.md)** — Universal 3-adapter (`BitcoinAdapter`, `EvmAdapter`, `SolanaAdapter`) trustless XMR swap specification (`MastercoinXmrEvmSwap.sol` `ecrecover` reveal and Solana `Ed25519SigVerify` PDA escrow).
-- **[M8-SECURITY-AUDIT.md](M8-SECURITY-AUDIT.md)** — Cryptographic security audit of `mastercoin-swap` (`SwapLeg` pair-agnostic atomic swaps, BIP-340 Schnorr adaptors, and 128-round `secp256k1 ↔ ed25519` cross-curve DLEQ proofs for `BTC/MSC ↔ XMR` and additional chains).
-- **[BITVM-BRIDGE.md](BITVM-BRIDGE.md)** & **[BITVM-WATCHER-DESIGN.md](BITVM-WATCHER-DESIGN.md)** — `1-of-N` trust-minimized BitVM bridge verification and bonded challenger watcher economics.
-- **[BITVM-IMPLEMENTATION-STATUS.md](BITVM-IMPLEMENTATION-STATUS.md)** — What the `mastercoin-bitvm` regtest dispute slice enforces in Script, and what it still assumes.
-- **[design/BATCHED-SETTLEMENT.md](design/BATCHED-SETTLEMENT.md)** — Design only, not built: batched settlement on Bitcoin (issue #381), L1 footprint, correctness mechanisms, and composition with the shielded pool, sponsor model and BitVM watcher.
+---
 
-## 5. Ecosystem Evaluations, Operations & Build Verification
+## 4. Privacy, Shielded Pool & Post-Quantum (`msc1...`, Plonky3, QSB, Bonsai)
 
-- **Prior-art evaluations:** [OMNILAB-EVAL.md](OMNILAB-EVAL.md) (OmniLab / OmniBOLT evaluation), [TRADELAYER-EVAL.md](TRADELAYER-EVAL.md), [DUCTOR-ADOPTION.md](DUCTOR-ADOPTION.md).
-- **[INDEXER-WITH-ELECTRS.md](INDEXER-WITH-ELECTRS.md)** — Wallet developer guide: running `mastercoin-indexer` as a companion server next to electrs (one Bitcoin node feeds both; the wallet queries electrs for BTC data and the indexer for Mastercoin balances and transaction details), with setup flags, RPC calls, reorg behaviour and current gaps.
-- **Operations, fuzzing & releases:** [reproducible-build.md](reproducible-build.md) (Guix deterministic builds), [RELEASE-READINESS.md](RELEASE-READINESS.md) (first-release checklist and doc gaps; releases and tags need maintainer approval), [QT5-HOMEBREW-PLAN.md](QT5-HOMEBREW-PLAN.md) (Qt 5/Homebrew transition plan), [design/FAST-SYNC-STATE-SNAPSHOT.md](design/FAST-SYNC-STATE-SNAPSHOT.md) (fast fresh sync and verified state snapshot design, issue #425), [fuzzing-omni.md](fuzzing-omni.md) (C++ libFuzzer & differential fuzzing), [state-backup.md](state-backup.md) (Omni state DB backup/restore), and [assets/README.md](assets/README.md) (official brand assets).
-- **[FIRST-PR.md](FIRST-PR.md)** — Contributor quickstart: open a first PR in 30 minutes using the `std`-only Rust workspace.
-- **[SECURITY-REVIEW-CHECKLIST.md](SECURITY-REVIEW-CHECKLIST.md)** — Contributor security review checklist: attack tests, the 12 Omni pitfalls, and PR-description rules.
+| Doc | Purpose | Status |
+|---|---|---|
+| [UNIFIED-MSC1-ADDRESS-SPEC.md](UNIFIED-MSC1-ADDRESS-SPEC.md) | Canonical unified `msc1...` / `smsc1...` Bech32m address format across shielded and private-transfer rails. | Shipped |
+| [CROSS-RAIL-MSC1-ROUTING-SPEC.md](CROSS-RAIL-MSC1-ROUTING-SPEC.md) | Auto-shield routing into unified `msc1...` destinations across wallet/swap rails. | Spec |
+| [STARK-PRIVATE-TRANSFER-SPEC.md](STARK-PRIVATE-TRANSFER-SPEC.md) | Frozen Slice A Plonky3 STARK private transfer spec (`FEATURE_PRIVATE_TRANSFER = 26`, Signet active / Mainnet parked). | Built (Signet) |
+| [STARK-BATCHING-DESIGN.md](STARK-BATCHING-DESIGN.md) | Recursive Plonky3 STARK proof batching & `mastercoin-batcher` permissionless relay design. | Built (Signet) |
+| [design/LEDGER-CORE-SPEC.md](design/LEDGER-CORE-SPEC.md) | Frozen Slice A v2 frictionless transfer ledger spec ([design/LEDGER-SLICE-B-NOTES.md](design/LEDGER-SLICE-B-NOTES.md)). | Built (Signet) |
+| [design/SHIELDED-CONSENSUS-POOL.md](design/SHIELDED-CONSENSUS-POOL.md) | Consensus-enforced shielded pool for Mastercoin-native assets (replaces federation for mainnet path). | Design |
+| [design/FRONTIER-2026-PLONKY3-RECURSION-AND-BITVM3.md](design/FRONTIER-2026-PLONKY3-RECURSION-AND-BITVM3.md) | ADR evaluating Plonky3 recursion, BitVM3/PQ-hybrid vaults, BIP-360/361, and Zcash Hinoki / `ZIP 274` Bonsai (#1055/#1056). | Active ADR |
+| [PRIVACY-FOUNDATION.md](PRIVACY-FOUNDATION.md) | Hybrid-PQ shielded architecture (`ML-KEM-768 + X25519`, Bulletproofs, Triptych, programmable disclosure; federation is Signet/prototype-only). | Built (Signet) |
+| [PRIVACY-OPERATOR-VISIBILITY.md](PRIVACY-OPERATOR-VISIBILITY.md) | Audit of shielded-pool, checkpoint-signer, and bridge-operator visibility with minimisation design. | Active |
+| [PRIVACY-EDGE-CORRELATION.md](PRIVACY-EDGE-CORRELATION.md) | Peg-in / peg-out amount and timing edge-correlation mitigations (buckets, queues, decoys). | Draft |
+| [MEMBERSHIP-PROOF-UPGRADE-SPEC.md](MEMBERSHIP-PROOF-UPGRADE-SPEC.md) | Upgrade path from sampled Triptych rings to full-set membership proofs. | Draft |
+| [design/FORCE-EXIT.md](design/FORCE-EXIT.md) | Unilateral force-exit design for shielded BTC / federation pool (#306); evidence in [evidence/306-HOLDER-HARM-INVENTORY.md](evidence/306-HOLDER-HARM-INVENTORY.md), [evidence/306-SUPERSESSION-DRILL.md](evidence/306-SUPERSESSION-DRILL.md). | Open Gate |
+| [QSB-ADOPTION.md](QSB-ADOPTION.md) | Quantum-Safe Bitcoin (`QSB_BLOCK`, `QSB_ID_V2_BLOCK`) bare-script spend authorization & `qs1...` addressing. | Built (Gated) |
+| [PQSB-SEGWIT-DESIGN.md](PQSB-SEGWIT-DESIGN.md) | PQSB-SegWit (`mastercoin-pqsb`) clean-room design & Gate 2 profile; see [PQSB-PROTOTYPE-MILESTONE.md](PQSB-PROTOTYPE-MILESTONE.md), [PQSB-SIGNET-REHEARSAL-65.md](PQSB-SIGNET-REHEARSAL-65.md). | Shipped (#65) |
+| [QSB-SIGNET-MILESTONE-65.md](QSB-SIGNET-MILESTONE-65.md) | #65 QSB Signet execution & verification runbook; companion guides [QSB-MAINNET-RUN.md](QSB-MAINNET-RUN.md), [SIGNET-QSB-PRIVACY-PLAYBOOK.md](SIGNET-QSB-PRIVACY-PLAYBOOK.md). | Verified (#65) |
+| [QSB-V2-GRIND-REDUCTION.md](QSB-V2-GRIND-REDUCTION.md) | QSB grind-cost reduction & v2 profile analysis (PQB & PQSB). | Analysis |
+| [PQB-USE-CASE.md](PQB-USE-CASE.md) | Outsourced GPU grinding paid in Grind Credits; operator guides [PQB-PROVIDER-GUIDE.md](PQB-PROVIDER-GUIDE.md), [PQB-VAULT-OWNER-GUIDE.md](PQB-VAULT-OWNER-GUIDE.md). | Active |
+| [REMOTE-PROVING-AND-GRINDING.md](REMOTE-PROVING-AND-GRINDING.md) | Light-client remote proving & shield-then-grind design notes with safety guardrails (#287). | Design |
+| [HASH-ONLY-CRYPTO-RESILIENCE.md](HASH-ONLY-CRYPTO-RESILIENCE.md) | Post-algebraic hash-only survival architecture (`WOTS+-SHA256`, `HashMerkle`, `MCQR` recovery, quantum hygiene). | Active |
+| [DESIGN.md](DESIGN.md) | Early L2 shielded design notes; companions [LAYER-NOTE.md](LAYER-NOTE.md), [POC-MEASUREMENTS.md](POC-MEASUREMENTS.md). | Background |
 
-## 6. Review, QA & Retrospective Records
+---
 
-- **[rereview/516-QA-PACK.md](rereview/516-QA-PACK.md)** — QA evidence pack for PR #516 (main Linux CI failure diagnosis/fix).
-- **[rereview/CODE-WAVE-20261214.md](rereview/CODE-WAVE-20261214.md)** — Independent re-review of ordinary-code PRs merged 14–17 Dec 2026.
-- **[rereview/DOCS-WAVE-20261214.md](rereview/DOCS-WAVE-20261214.md)** — Independent re-review of documentation-heavy PRs merged 14–18 Dec 2026.
-- **[rereview/RETRO-AUDIT-20261218-MERGES.md](rereview/RETRO-AUDIT-20261218-MERGES.md)** — Retro-audit of PRs merged after the 18 Dec 2026 code-wave close.
-- **[rereview/RETRO-AUDIT-20261219-MERGES.md](rereview/RETRO-AUDIT-20261219-MERGES.md)** — Retro-audit of PRs merged into `main` on 19 Dec 2026.
-- **[rereview/SETTLEMENT-340-FIX-AUDIT.md](rereview/SETTLEMENT-340-FIX-AUDIT.md)** — Independent audit of the PR #340 shielded-v3 settlement fix.
-- **[rereview/VERDICT-446.md](rereview/VERDICT-446.md)**, **[rereview/VERDICT-447.md](rereview/VERDICT-447.md)**, **[rereview/VERDICT-459.md](rereview/VERDICT-459.md)** — Independent verdicts on PRs #446, #447, and #459.
-- **[rereview/REVERDICT-446-447.md](rereview/REVERDICT-446-447.md)**, **[rereview/REVERDICT2-446-447.md](rereview/REVERDICT2-446-447.md)** — Delta re-verdicts on corrected PR #446 / #447 heads.
-- **[rereview/REVERDICT-459.md](rereview/REVERDICT-459.md)** — Delta re-verdict on PR #459.
+## 5. Commerce, Atomic Swaps & Bridges
+
+| Doc | Purpose | Status |
+|---|---|---|
+| [COMMERCE-PRIMITIVES.md](COMMERCE-PRIMITIVES.md) | Non-custodial 2-of-3/3-of-5 BIP-67 escrow (`mastercoin-escrow`), WoT, gasless sponsor, opt-in `MSC` bonds. | Shipped |
+| [ARBITER-SURETY-CHANNEL-ESCROW-SPEC.md](ARBITER-SURETY-CHANNEL-ESCROW-SPEC.md) | Certified/insured arbiter surety checks & Taproot/PSBT milestone channel escrow (`mastercoin-channel-escrow`). | Shipped |
+| [FREEBAY-MARKETPLACE-SPEC.md](FREEBAY-MARKETPLACE-SPEC.md) | Decentralized P2P marketplace protocol specification built on escrow & WoT primitives. | Spec |
+| [MSC-BADGES-AND-FORUMS.md](MSC-BADGES-AND-FORUMS.md) | Opt-in tiered `MSC` ownership badges & blind E2EE L2 discussion forums (`mastercoin-badge`). | Shipped |
+| [CLEARINGHOUSE-AND-PRIVATE-LINK.md](CLEARINGHOUSE-AND-PRIVATE-LINK.md) | Zero-custodian multi-rail swap clearinghouse & Tor `mastercoin://link` E2EE private linking (`mastercoin-swap`). | Shipped |
+| [MULTICHAIN-XMR-SWAP-SPEC.md](MULTICHAIN-XMR-SWAP-SPEC.md) | Universal 3-adapter (`Bitcoin`, `EVM`, `Solana`) trustless Monero atomic swap spec. | Shipped |
+| [MULTI-RAIL-INTENT-ROUTER-SPEC.md](MULTI-RAIL-INTENT-ROUTER-SPEC.md) | Trustless multi-rail wallet & any-to-any intent router (`mastercoin-rail-router`). | Shipped |
+| [SWAP-PREFLIGHT-SPEC.md](SWAP-PREFLIGHT-SPEC.md) | Cross-chain atomic swap pre-flight safety checks and invariant matrix. | Active |
+| [PRIVATE-PERPS-DESIGN.md](PRIVATE-PERPS-DESIGN.md) | Zero-tollman perpetuals (`mastercoin-perps` & `mastercoin-hyperliquid`, `protocol_fee_bps == 0`, `MCPP1` solvency). | Built |
+| [L2-CONDITIONAL-CONTRACTS.md](L2-CONDITIONAL-CONTRACTS.md) | Oracle-blind L2 Adaptor-Signature DLCs superseding retired L1 Type 40 (historical sketch: [BETS-CFDS.md](BETS-CFDS.md)). | Spec |
+| [BITVM-BRIDGE.md](BITVM-BRIDGE.md) | `1-of-N` trust-minimized BitVM bridge design; companions [BITVM-WATCHER-DESIGN.md](BITVM-WATCHER-DESIGN.md), [BITVM-IMPLEMENTATION-STATUS.md](BITVM-IMPLEMENTATION-STATUS.md), [design/PQ-HYBRID-BITVM-VAULT.md](design/PQ-HYBRID-BITVM-VAULT.md). | Prototype |
+| [design/BATCHED-SETTLEMENT.md](design/BATCHED-SETTLEMENT.md) | Batched Bitcoin L1 settlement architecture & composition with shielded pool, sponsors, and BitVM (#381). | Design |
+
+---
+
+## 6. Security Audits, Verifications & Archive
+
+| Doc | Purpose | Status |
+|---|---|---|
+| [VERIFY-MILESTONES.md](VERIFY-MILESTONES.md) | 2-minute zero-dep verification pack (`verify_milestones.py`) for #30 (swap), #65 (QSB), and #751 (Signet STARK). | Active |
+| [COHESION-AUDIT.md](COHESION-AUDIT.md) | Seven-dimension codebase consistency & zero-dep boundary audit (#384, enforced by `audit_codebase_cohesion.py`). | CI-checked |
+| [SECURITY-REVIEW-CHECKLIST.md](SECURITY-REVIEW-CHECKLIST.md) | Contributor adversarial QA checklist, 12 Omni pitfalls, and negative-test rules. | Active |
+| [CRYPTOGRAPHER-REVIEW-PACKET-299.md](CRYPTOGRAPHER-REVIEW-PACKET-299.md) | Independent external cryptographer review packet for Plonky3 STARK / shielded pool (#299). | In Review |
+| [PRIVACY-HARDENING-AUDIT.md](PRIVACY-HARDENING-AUDIT.md) | Adversarial cryptography and operator-quorum audit checklist for `mastercoin-shielded`. | Active |
+| [M8-SECURITY-AUDIT.md](M8-SECURITY-AUDIT.md) | Cryptographic audit of `mastercoin-swap` Schnorr adaptors and 128-round cross-curve DLEQ proofs. | Completed |
+| [OMNILAB-EVAL.md](OMNILAB-EVAL.md) | OmniLab / OmniBOLT evaluation & proxy/tx-builder requirements (retained at canonical path for code/config refs). | Reference |
+| [archive/README.md](archive/README.md) | Archived point-in-time external evaluations (including [archive/TRADELAYER-EVAL.md](archive/TRADELAYER-EVAL.md)). | Archive |
+
+**Independent QA & Retrospective Records (`rereview/` & `reports/`):**
+- Wave audits: [CODE-WAVE-20261214.md](rereview/CODE-WAVE-20261214.md), [DOCS-WAVE-20261214.md](rereview/DOCS-WAVE-20261214.md), [RETRO-AUDIT-20261218-MERGES.md](rereview/RETRO-AUDIT-20261218-MERGES.md), [RETRO-AUDIT-20261219-MERGES.md](rereview/RETRO-AUDIT-20261219-MERGES.md)
+- PR verdicts & packs: [516-QA-PACK.md](rereview/516-QA-PACK.md), [SETTLEMENT-340-FIX-AUDIT.md](rereview/SETTLEMENT-340-FIX-AUDIT.md), [VERDICT-446.md](rereview/VERDICT-446.md), [VERDICT-447.md](rereview/VERDICT-447.md), [VERDICT-459.md](rereview/VERDICT-459.md), [REVERDICT-446-447.md](rereview/REVERDICT-446-447.md), [REVERDICT2-446-447.md](rereview/REVERDICT2-446-447.md), [REVERDICT-459.md](rereview/REVERDICT-459.md), [shielded-tests-rootcause-345-391-413.md](rereview/shielded-tests-rootcause-345-391-413.md)
+- Triage & drafts: [reports/PR-TRIAGE-2026-12-26.md](reports/PR-TRIAGE-2026-12-26.md), [drafts/COVENANTS-PQ-VAULT-CASE-STUDY.md](drafts/COVENANTS-PQ-VAULT-CASE-STUDY.md), [drafts/issue-299-refresh.md](drafts/issue-299-refresh.md), [drafts/issue-38-bvbfan-reply.md](drafts/issue-38-bvbfan-reply.md)

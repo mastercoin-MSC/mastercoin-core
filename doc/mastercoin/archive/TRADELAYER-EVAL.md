@@ -1,8 +1,8 @@
 # TradeLayer evaluation for the Mastercoin revival
 
 Evaluation for the Mastercoin layer work, December 2026. Companion to
-[OMNILAB-EVAL.md](OMNILAB-EVAL.md) and
-[REVIVAL-ROADMAP.md](REVIVAL-ROADMAP.md). Evaluation only: no TradeLayer
+[OMNILAB-EVAL.md](../OMNILAB-EVAL.md) and
+[REVIVAL-ROADMAP.md](../REVIVAL-ROADMAP.md). Evaluation only: no TradeLayer
 code is copied into this tree by this document, and nothing here is a
 merge or activation decision.
 
