@@ -35,15 +35,17 @@ impl AttributionKeyVerifier for FakeVerifier {
     }
 }
 
+pub const G:[u8;33]=[0x02,0x79,0xbe,0x66,0x7e,0xf9,0xdc,0xbb,0xac,0x55,0xa0,0x62,0x95,0xce,0x87,0x0b,0x07,0x02,0x9b,0xfc,0xdb,0x2d,0xce,0x28,0xd9,0x59,0xf2,0x81,0x5b,0x16,0xf8,0x17,0x98];
+pub const G2:[u8;33]=[0x02,0xc6,0x04,0x7f,0x94,0x41,0xed,0x7d,0x6d,0x30,0x45,0x40,0x6e,0x95,0xc0,0x7c,0xd8,0x5c,0x77,0x8e,0x4b,0x8c,0xef,0x3c,0xa7,0xab,0xac,0x09,0xb9,0x5c,0x70,0x9e,0xe5];
 const FUNDER: [u8; 36] = [0xF0; 36];
 const HOLDER: [u8; 36] = [0xAA; 36];
 
 fn valid(root: &[u8; 32]) -> SponsorAttributionV1 {
-    let funding_pubkey = [0x02; 33];
-    let brand_pubkey = [0x03; 33];
+    let funding_pubkey = G;
+    let brand_pubkey = G2;
     let dedication_hash = sha256(b"dedicated to the night bus drivers");
     let funding_signature =
-        fake_sign(&funding_pubkey, &funding_message(&FUNDER, root, 500, 2, 0, &[0x03;33], &dedication_hash, &[0x02;33]));
+        fake_sign(&funding_pubkey, &funding_message(&FUNDER, root, 500, 2, 0, &G2, &dedication_hash, &G));
     let brand_signature = fake_sign(
         &brand_pubkey,
         &brand_message(root, &funding_signature, &dedication_hash, 2, 0, &brand_pubkey, &funding_pubkey, &FUNDER, 500),
@@ -61,7 +63,7 @@ fn valid(root: &[u8; 32]) -> SponsorAttributionV1 {
     }
 }
 
-fn ev() -> Vec<FunderEvidence> { vec![FunderEvidence{ prevout: FUNDER, pubkey: [0x02;33], fee_contribution_sats: 500 }] }
+fn ev() -> Vec<FunderEvidence> { vec![FunderEvidence{ prevout: FUNDER, pubkey: G, fee_contribution_sats: 500 }] }
 fn verify(a: &SponsorAttributionV1, root: &[u8; 32]) -> Result<[u8; 32], Mode2Error> {
     verify_sponsored_batch(a, root, &[FUNDER], &[HOLDER], 900, 400, &FakeVerifier, 2, 0, &ev())
 }
@@ -91,7 +93,7 @@ fn sponsor_attribution_forgery_wrong_brand_key_refused() {
     let mut forged = valid(&root);
     // Attacker keeps the genuine funding proof but stamps their
     // own brand key on it (signing with the wrong brand key).
-    forged.brand_pubkey = [0x02; 33]; forged.brand_pubkey[1]=0x07;
+    forged.brand_pubkey = G;
     assert_eq!(verify(&forged, &root), Err(Mode2Error::BadFundingSignature));
 }
 

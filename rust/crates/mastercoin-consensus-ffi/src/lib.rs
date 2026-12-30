@@ -888,11 +888,14 @@ pub extern "C" fn mcpt_note_leaves(
 
 /* --- Slice C: read-only ledger query surface -------------------
  * The daemon exposes these as read-only `omni_*`-style reads over
- * the ledger state it maintains alongside the Omni tallies (state
- * loads at startup through mcpt_restore / WAL replay, crash-safe
- * per mastercoin_ledger_core::daemon::recover_wal_bytes). All
- * queries fail closed exactly like the pool queries above: an
- * uninitialized pool reads as empty/inactive, never as funded. */
+ * the ledger state in the shared pool. NOTE (B-6 doc fix):
+ * `mcpt_restore` restores the pool snapshot/WAL through the
+ * pool's own restore path; it does NOT run
+ * `mastercoin_ledger_core::daemon::recover_wal_bytes`, and
+ * `LedgerDaemon` is NOT wired through this FFI — crash-safe
+ * daemon startup is `load_daemon_from_file` in ledger-core.
+ * All queries fail closed exactly like the pool queries above:
+ * an uninitialized pool reads as empty/inactive, never funded. */
 
 fn account_arg(ptr: *const u8) -> Option<AccountId> {
     if ptr.is_null() {
@@ -1294,13 +1297,36 @@ mod tests {
     }
 
     #[test]
-    fn mcl_ffi_exports_fail_closed_uninitialized_and_pinned_178() {
-        // B-6/M5: mutation mcl_ledger_active->1 on Mainnet would fail here (uninitialized pool reads inactive).
-        assert_eq!(mcl_ledger_active(900_000), 0);
-        assert_eq!(mcl_anchor_carrier_vbytes(), 178);
+    fn mcl_ffi_exports_fail_closed_and_pinned_vbytes() {
+        // Pool-independent assertions only: the process-global
+        // POOL may already hold a Regtest pool from another test
+        // in this binary (B-6 race), so global-active/epoch
+        // values are asserted at the Pool layer below, never via
+        // the global here.
+        assert_eq!(mcl_anchor_carrier_vbytes(), mastercoin_ledger_core::ANCHOR_CARRIER_PINNED_VBYTES);
+        assert_eq!(mcl_anchor_carrier_vbytes(), 196);
         assert_eq!(mcl_balance_of(std::ptr::null(), 31), 0);
         assert_eq!(mcl_nonce_of(std::ptr::null()), 0);
-        assert_eq!(mcl_current_epoch(), 0);
         assert_ne!(mcl_state_commitment(std::ptr::null_mut()), 0);
+    }
+
+    #[test]
+    fn m5_pool_mainnet_never_active_and_getters_consistent() {
+        // B-6/M5 mutation-killer: forcing ledger_active_at to
+        // `true`, or zeroing/failing the getters, fails here —
+        // directly on Pool (no global state, no init race).
+        let mainnet = Pool::new(LedgerNetwork::Mainnet);
+        assert!(!mainnet.ledger_active_at(0));
+        assert!(!mainnet.ledger_active_at(900_000));
+        assert!(!mainnet.ledger_active_at(i64::from(i32::MAX) - 1));
+        assert!(!mainnet.ledger_active_at(i64::MAX - 1));
+        let regtest = Pool::new(LedgerNetwork::Regtest);
+        assert!(regtest.ledger_active_at(0));
+        assert!(regtest.ledger_active_at(900_000));
+        let acct = [0x02u8; 33];
+        assert_eq!(mainnet.balance_of(&acct, 31), 0);
+        assert_eq!(mainnet.nonce_of(&acct), 0);
+        assert_eq!(mainnet.current_epoch(), 0);
+        assert!(mainnet.state_commitment().is_ok(), "fresh pool commitment computes, not ERR");
     }
 }

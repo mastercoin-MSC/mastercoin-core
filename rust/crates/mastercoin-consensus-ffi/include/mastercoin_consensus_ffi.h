@@ -139,8 +139,11 @@ int32_t mcl_state_commitment(uint8_t *out_32);
  * Slice C did not exist. */
 int32_t mcl_ledger_active(int64_t height);
 
-/* Pinned epoch-anchor carrier size, vbytes (merged-root form,
- * 178). The anchor tx builder must assert equality pre-broadcast. */
+/* Pinned epoch-anchor carrier size, vbytes (merged-root form).
+ * Returns the pinned maximum (196); honest carriers measure 195
+ * or 196 vB depending on the DER signature length (70-72 bytes).
+ * The anchor tx builder must assert the measured size is in
+ * {195, 196} pre-broadcast, never a floating size. */
 uint64_t mcl_anchor_carrier_vbytes(void);
 
 #ifdef __cplusplus

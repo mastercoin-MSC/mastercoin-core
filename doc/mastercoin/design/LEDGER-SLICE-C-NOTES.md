@@ -12,12 +12,18 @@ amended only with dated Slice C paragraphs in §8/§10).
    maintained alongside Omni state), startup load via
    `load_daemon_from_file` / `load_daemon_from_wal_bytes`,
    `FileWalSink` (append + `sync_all` per record, before in-memory
-   mutation). Crash-safety: sequential fsync'd appends mean a kill
-   mid-write tears only the tail; `recover_wal_bytes` replays to
-   the last committed record, reports `discarded_bytes`, and the
-   file path truncates the torn tail on open. Unknown WAL tags
-   still fail closed (I10), and core `replay*` still refuses a torn
-   WAL (I11) — recovery is an explicit daemon-layer decision.
+   mutation). Crash-safety (red-team round 2, B-1): sequential
+   fsync'd appends mean a kill mid-write tears only the tail.
+   `recover_wal_bytes` truncates ONLY an incomplete final frame
+   (or zero tail) with no valid record chain after it; any
+   complete frame failing tag/checksum — final-record bit-rot on
+   a clean WAL included — fails closed and nothing is truncated.
+   `FileWalSink` also persists an fsync'd `<wal>.ckpt` committed
+   length after every append; a valid checkpoint is
+   authoritative (its prefix must decode cleanly or startup
+   refuses, file untouched; only bytes past it are torn tail).
+   Unknown WAL tags on complete frames fail closed (I10), and
+   core `replay*` still refuses a torn WAL (I11).
    Read-only queries `balance_of` / `nonce_of` / `state_commitment`
    / `current_epoch` are exposed to the C++ daemon through the
    established `mastercoin-consensus-ffi` path as `mcl_balance_of`,
@@ -27,34 +33,49 @@ amended only with dated Slice C paragraphs in §8/§10).
    sync. No `src/omnicore` change was needed: the daemon already
    loads ledger state through this FFI (`mcpt_restore`/snapshot; `mcpt_restore` does not use `recover_wal_bytes` and `LedgerDaemon` is not wired through the FFI),
    so no C++ unit-suite run applies to this slice.
-2. **Pinned anchor** — merged-root carrier is exactly **178 vB**
-   (inside the fixed 168–201 band): 44-byte fixed-width
+2. **Pinned anchor** — merged-root carrier measures in the
+   pinned set **{195, 196} vB** (inside the fixed 168–201 band;
+   196 is the pinned maximum): 44-byte fixed-width
    `"MCLA"||epoch||merged_root` OP_RETURN payload,
    `merged_root = SHA256("MCLA"||state||payload)`, template
-   1×P2WPKH in + OP_RETURN + P2WPKH change + P2A out.
-   `anchor_carrier_vbytes()` recomputes from BIP-141 weights;
-   `build_epoch_anchor` refuses on any drift. Pinned in spec §8.
+   1×P2WPKH in + OP_RETURN + P2WPKH change + a **funded** P2WPKH
+   CPFP output (330 sats). Round-2 B-5: a zero-value BIP-433 P2A
+   output is dust-rejected by `mastercoind` (Core 24.1, no
+   BIP-431/433), and 70–72-byte DER sigs make an exact single
+   vsize unattainable, hence the pair. `anchor_carrier_vbytes()`
+   recomputes from BIP-141 weights; `build_epoch_anchor` refuses
+   outside the set. Pinned in spec §8.
 3. **Anyone-can-relay** — (a) `RelayEnvelope` requires
-   `SIGHASH_ALL|ANYONECANPAY` (0x81); fee attachment
-   (`FeeAttachment`, incl. the P2A/CPFP branch via the carrier's
-   zero-value P2A output) is verified against
-   `SHA256(signing_bytes||signature)` so attaching fees cannot
-   alter the transfer; FP-1 bars the holder's prevout from the
-   funder set. (b) FP-4: `AnchorTracker::winner` = first confirmed
-   valid anchor by `(block_height, tx_index)` (txid total-order
-   tiebreak); losers get `AnchorNotWinner`. (c) Mempool anchors are
-   observed, never applied (`AnchorNotConfirmed`); RBF-replaced
-   carriers are forgotten with state untouched; a reorged
-   confirmed anchor demotes and pairs with frozen `UnwindEpoch`.
+   `SIGHASH_ALL|ANYONECANPAY` (0x81) and a **holder signature**
+   over `"MCL1RELAY1"||signing_bytes||signature||holder_prevout
+   ||sighash_type` binding the prevout (round-2 B-4: the unkeyed
+   `SHA256(signing_bytes||signature||holder_prevout||sighash_type
+   ||holder_authorization)` digest is only a malleation
+   tripwire); daemon acceptance runs
+   `verify_relay_package_authorized`. FP-1 bars the holder's
+   prevout from the funder set. (b) FP-4: first confirmed anchor
+   committing the daemon's current state by
+   `(block_height, tx_index)`, across payloads — a later anchor
+   with a different payload loses (`AnchorNotWinner`); merged-
+   root-only anchors additionally need a payload the daemon
+   verified and registered. (c) Mempool anchors are observed,
+   never applied (`AnchorNotConfirmed`); RBF-replaced carriers
+   are forgotten with state untouched; a reorged confirmed
+   anchor demotes and pairs with frozen `UnwindEpoch`, and
+   restart rehydration honours `EpochUnwound` (unwound anchors
+   stay dead, B-2).
 4. **Sponsor absorption** — `mastercoin-sponsor::mode2`:
    `verify_sponsored_batch` enforces FP-1 (exclusive, duplicate-
    free funder inputs; attribution prevout must be a real funder),
    FP-2 (CPFP child fee stripped; attribution must claim exactly
    the stripped fee), FP-3 (`MIN_REAL_SUBSIDY_SATS = 150`), and
-   returns the two-branch
-   `SHA256("MCL1PAY1"||transitions_root||sponsor_commitment)`
+   returns the two-branch, single-encoding
+   `SHA256("MCL1PAY1"||network(1)||epoch(8 BE)||transitions_root||sponsor_commitment)`
    (unsponsored branch = zero commitment, checked never to alias a
-   real attribution hash). `SponsorAttributionV1` is dual-key:
+   real attribution hash; `verify_payload_commitment` checks both
+   branches through this same encoding, and funder evidence must
+   be 1-to-1 with the funder set with the sponsor key's
+   contributions summing to the stripped fee — round-2 B-3). `SponsorAttributionV1` is dual-key:
    funding signature over a prevout+root+fee-bound message, brand
    signature by a separate offline key over root+funding-sig+
    dedication-hash. Dedication is a 32-byte hash field only — no

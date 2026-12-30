@@ -48,10 +48,11 @@ fn b4_sighash_82_and_holder_overwrite_and_empty_funders_refused() {
     let transfer=Transfer{from:alice,to:bob,asset:31,amount:10,nonce:0};
     let sig=fake_sign(&alice,&transfer.signing_bytes(LedgerNetwork::Signet));
     let signed=SignedTransfer{transfer,signature:sig};
-    assert!(RelayEnvelope::new(signed.clone(),0x82,[0xAA;36]).is_err());
-    assert!(RelayEnvelope::new(signed.clone(),0x80,[0xAA;36]).is_err());
-    assert!(RelayEnvelope::new(signed.clone(),u32::MAX,[0xAA;36]).is_err());
-    let env=RelayEnvelope::new(signed,SIGHASH_ALL_ANYONECANPAY,[0xAA;36]).unwrap();
+    assert!(RelayEnvelope::new(signed.clone(),0x82,[0xAA;36],[0u8;64]).is_err());
+    assert!(RelayEnvelope::new(signed.clone(),0x80,[0xAA;36],[0u8;64]).is_err());
+    assert!(RelayEnvelope::new(signed.clone(),u32::MAX,[0xAA;36],[0u8;64]).is_err());
+    let auth=fake_sign(&alice,&relay_holder_authorization_message(&signed,SIGHASH_ALL_ANYONECANPAY,&[0xAA;36],LedgerNetwork::Signet));
+    let env=RelayEnvelope::new(signed,SIGHASH_ALL_ANYONECANPAY,[0xAA;36],auth).unwrap();
     let pkg=attach_fees(env,FeeAttachment{funder_prevouts:vec![[0xF0;36]],fee_sats:500,via_p2a:false},LedgerNetwork::Signet).unwrap();
     let mut forged=pkg.clone(); forged.envelope.holder_prevout=[0x99;36];
     assert!(verify_relay_package(&forged,LedgerNetwork::Signet).is_err(), "holder_prevout is digest-bound");
@@ -63,8 +64,16 @@ fn b4_sighash_82_and_holder_overwrite_and_empty_funders_refused() {
     assert!(verify_relay_package(&p2a_mix,LedgerNetwork::Signet).is_err());
 }
 #[test]
-fn b5_real_bip433_p2a_and_178_vbytes() {
+fn b5_funded_cpfp_carrier_and_der_vbyte_pair() {
+    // Superseded by red-team round 2 B-5: the carrier's third
+    // output is a funded P2WPKH CPFP output (a 0-sat P2A output is
+    // dust-rejected on Core 24.1), and honest 70-72B DER sigs
+    // measure in the pinned {195,196} set. P2A_SCRIPT remains only
+    // as the relay CPFP marker constant.
     assert_eq!(P2A_SCRIPT,[0x51,0x02,0x4e,0x73]);
-    assert_eq!(anchor_carrier_vbytes(),178);
-    assert_eq!(ANCHOR_CARRIER_PINNED_VBYTES,178);
+    assert!(ANCHOR_CPFP_VALUE_SATS >= 294);
+    assert_eq!(anchor_carrier_vbytes(),196);
+    assert_eq!(ANCHOR_CARRIER_PINNED_VBYTES,196);
+    for n in 70..=72 { assert!(is_pinned_carrier_vbytes(anchor_carrier_vbytes_for_sig_len(n)), "sig len {n}"); }
+    assert!(!is_pinned_carrier_vbytes(178));
 }

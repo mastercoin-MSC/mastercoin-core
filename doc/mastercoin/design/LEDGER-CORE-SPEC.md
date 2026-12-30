@@ -443,15 +443,19 @@ anchors are the cross-check against rewritten history).
 
 Each active epoch settles behind ONE L1 anchor committing
 `(epoch, state_commitment, payload_commitment)`. **Slice C pinning
-(29 Dec 2026): the carrier is exactly 178 vB, merged-root form —
-no floating size.** The OP_RETURN payload is fixed-width
-`"MCLA" || epoch(u64 BE) || merged_root(32)` (44 bytes) with
-`merged_root = SHA256("MCLA" || state_commitment ||
-payload_commitment)`; the carrier template is 1× P2WPKH input +
-OP_RETURN + P2WPKH change + zero-value P2A ephemeral anchor
+(29 Dec 2026; size amended 30 Dec 2026 per red-team B-5): the
+carrier measures in the pinned set {195, 196} vB (196 = pinned
+maximum), merged-root form — no floating size outside the pair,
+which is exactly the 70–72-byte DER witness variance.** The
+OP_RETURN payload is fixed-width `"MCLA" || epoch(u64 BE) ||
+merged_root(32)` (44 bytes) with `merged_root = SHA256("MCLA" ||
+state_commitment || payload_commitment)`; the carrier template
+is 1× P2WPKH input + OP_RETURN + P2WPKH change + a funded
+P2WPKH CPFP output (330 sats; a zero-value BIP-433 P2A output is
+dust-rejected on the Core 24.1 daemon)
 (`mastercoin_ledger_core::daemon::{anchor_carrier_vbytes,
-ANCHOR_CARRIER_PINNED_VBYTES}`, recomputed from BIP-141 weight
-arithmetic and pinned by test). The anchor commits hashes
+ANCHOR_CARRIER_PINNED_VBYTES, ANCHOR_CARRIER_VBYTES_ALLOWED}`,
+recomputed from BIP-141 weight arithmetic and pinned by test). The anchor commits hashes
 only; the epoch's ordered transition payloads are published off-chain,
 batched per epoch, under `payload_commitment`. If payloads are observed
 withheld, `payload_status` reports `WithheldEscalated` — the escalation path
@@ -498,18 +502,24 @@ derives only from *confirmed* epoch anchors; competing anchors
 resolve first-valid by `(block_height, tx_index)` (FP-4), and a
 pre-confirmation RBF/reorg of a carrier never touches ledger state
 (a confirmed-anchor reorg pairs with the frozen `UnwindEpoch`).
-Anyone-can-relay uses `SIGHASH_ALL|ANYONECANPAY` envelopes plus the
-P2A output on the pinned 178 vB carrier; fee attachment is verified
-against the signed payload's content digest. Sponsor Mode 2
-attribution (`mastercoin-sponsor::mode2`) feeds the epoch
-`payload_commitment` through the two-branch
-`SHA256("MCL1PAY1" || transitions_root || sponsor_commitment)`
-(unsponsored branch: zero sponsor commitment), honouring FP-1/FP-2/
-FP-3 with a dual-key `SponsorAttributionV1`; dedications appear
-on-ledger only, as a hash. WAL handling at the daemon layer is
-crash-safe (sequential fsync'd appends; recovery replays to the
-last committed record and truncates a torn tail) — the frozen core
-`replay*` semantics (I11) are unchanged.
+Anyone-can-relay uses `SIGHASH_ALL|ANYONECANPAY` envelopes whose
+holder prevout binding is authorized by a holder signature over
+`"MCL1RELAY1" || signing_bytes || signature || holder_prevout ||
+sighash_type` (30 Dec 2026, B-4; the signed-payload content
+digest alone is unkeyed and authenticates nothing). Sponsor
+Mode 2 attribution (`mastercoin-sponsor::mode2`) feeds the epoch
+`payload_commitment` through the two-branch single encoding
+`SHA256("MCL1PAY1" || network(1) || epoch(8 BE) ||
+transitions_root || sponsor_commitment)` (unsponsored branch:
+zero sponsor commitment), honouring FP-1/FP-2/FP-3 with a
+dual-key `SponsorAttributionV1`; dedications appear on-ledger
+only, as a hash. WAL handling at the daemon layer is crash-safe
+(sequential fsync'd appends plus an fsync'd `<wal>.ckpt`
+committed-length checkpoint; recovery truncates only an
+incomplete torn tail past the checkpoint and fails closed —
+truncating nothing — on any corrupted committed frame, 30 Dec
+2026, B-1) — the frozen core `replay*` semantics (I11) are
+unchanged.
 
 ## 11. Slice A acceptance contract
 

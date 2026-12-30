@@ -42,11 +42,14 @@ pub use types::{
     NOTE_TREE_CAPACITY, NOTE_TREE_DEPTH, NOTE_TREE_ENTRY_CAP,
 };
 pub use daemon::{
-    anchor_carrier_vbytes, anchor_payload, attach_fees, build_epoch_anchor, load_daemon_from_file,
-    load_daemon_from_wal_bytes, merged_anchor_root, parse_anchor_payload, recover_wal_bytes,
-    replay_crash_safe, verify_relay_package, AnchorTracker, DaemonError, EpochAnchorCarrier,
-    FeeAttachment, FileWalSink, LedgerActivation, LedgerDaemon, ObservedAnchor, RelayEnvelope,
-    RelayPackage, VecWalSink as DaemonVecWalSink, WalRecovery, ANCHOR_CARRIER_PINNED_VBYTES,
+    anchor_carrier_vbytes, anchor_carrier_vbytes_for_sig_len, anchor_payload, attach_fees,
+    build_epoch_anchor, is_pinned_carrier_vbytes, load_daemon_from_file, load_daemon_from_wal_bytes,
+    merged_anchor_root, parse_anchor_payload, recover_wal_bytes,
+    relay_holder_authorization_message, replay_crash_safe, replay_crash_safe_with_private,
+    verify_relay_package, verify_relay_package_authorized, AnchorTracker, DaemonError,
+    EpochAnchorCarrier, FeeAttachment, FileWalSink, LedgerActivation, LedgerDaemon,
+    ObservedAnchor, RelayEnvelope, RelayPackage, VecWalSink as DaemonVecWalSink, WalRecovery,
+    ANCHOR_CARRIER_PINNED_VBYTES, ANCHOR_CARRIER_VBYTES_ALLOWED, ANCHOR_CPFP_VALUE_SATS,
     ANCHOR_MAGIC, ANCHOR_PAYLOAD_LEN, P2A_SCRIPT, SIGHASH_ALL_ANYONECANPAY,
 };
 pub use wal::{WalBatchEntry, WalRecord};

@@ -291,15 +291,7 @@ fn anchor_transition(daemon: &LedgerDaemon<DaemonVecWalSink>, txid: [u8; 32]) ->
 }
 
 fn observed(daemon: &LedgerDaemon<DaemonVecWalSink>, txid: [u8; 32]) -> ObservedAnchor {
-    ObservedAnchor {
-        txid,
-        epoch: daemon.current_epoch(),
-        state_commitment: daemon.state_commitment().unwrap(),
-        payload_commitment: [0xC0; 32],
-        merged_root: mastercoin_ledger_core::merged_anchor_root(&daemon.state_commitment().unwrap(), &[0xC0; 32]),
-        block_height: None,
-        tx_index: None,
-    }
+    ObservedAnchor::new(txid, daemon.current_epoch(), daemon.state_commitment().unwrap(), [0xC0; 32], None, None)
 }
 
 #[test]
@@ -422,12 +414,20 @@ fn fee_attachment_cannot_malleate_signed_payload() {
 
     // Without ANYONECANPAY the envelope cannot be relay-built.
     assert_eq!(
-        RelayEnvelope::new(signed.clone(), 0x01, holder_prevout),
+        RelayEnvelope::new(signed.clone(), 0x01, holder_prevout, [0u8; 64]),
         Err(DaemonError::MissingAnyoneCanPay)
     );
 
+    // Holder authorizes the (prevout, sighash) binding with their
+    // key (B-4); a relayer cannot forge this.
+    let auth = fake_sign(
+        &alice,
+        &mastercoin_ledger_core::relay_holder_authorization_message(
+            &signed, SIGHASH_ALL_ANYONECANPAY, &holder_prevout, LedgerNetwork::Regtest,
+        ),
+    );
     let envelope =
-        RelayEnvelope::new(signed, SIGHASH_ALL_ANYONECANPAY, holder_prevout).unwrap();
+        RelayEnvelope::new(signed, SIGHASH_ALL_ANYONECANPAY, holder_prevout, auth).unwrap();
     // FP-1: funder may not "attach" the holder's own prevout.
     assert_eq!(
         attach_fees(
