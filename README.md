@@ -191,7 +191,11 @@ For C++ parser libFuzzer harnesses, see [doc/mastercoin/fuzzing-omni.md](doc/mas
 - **Mainnet needs outside review.** Nothing new is activated on mainnet without
   outside human review and an audit. Until then, QSB and the Mastercoin v2
   features stay signet-only. Consensus changes are held to the review rule in
-  [CONTRIBUTING.md](CONTRIBUTING.md#consensus-review-rule).
+  [CONTRIBUTING.md](CONTRIBUTING.md#consensus-review-rule). One narrow
+  exception: a consensus bug fix that restores the intended behaviour may
+  be approved by the Lead Maintainer without an outside human after a full
+  mainnet replay and the other conditions in that rule. New rules and
+  activations still always need the outside human.
 
 ---
 
@@ -203,8 +207,9 @@ improvements, Core 32.1 CMake port), **cryptography & security review**
 (`mastercoin-shielded`, `mastercoin-swap`, `PEG-DESIGN.md`, `QSB`, BitVM),
 **QA / fuzzing / Guix verification**, and **documentation**.
 
-Read **[CONTRIBUTING.md](CONTRIBUTING.md)** for full details. You do not need
-permission to start:
+Read **[CONTRIBUTING.md](CONTRIBUTING.md)** for full details. See
+[Why C++ and Rust](CONTRIBUTING.md#why-c-and-rust) for the reason the
+project uses both languages. You do not need permission to start:
 
 **Join the official Mastercoin Discord:**
 [https://discord.gg/MDj3gHpMA9](https://discord.gg/MDj3gHpMA9) — a permanent
