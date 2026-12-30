@@ -101,11 +101,11 @@ jobs:
       - name: Run OmniJ regtest suite against omnicored
         run: test/pull-tester/omnij-pinned-regtest.sh
 
-      - name: Upload logs and test reports on failure
-        if: failure()
+      - name: Upload logs and test reports
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: omnij-ci-failure-${{ github.run_id }}
+          name: omnij-ci-${{ github.run_id }}
           path: |
             omnij-datadir/regtest/debug.log
             omnij-datadir/regtest/omnicore.log
