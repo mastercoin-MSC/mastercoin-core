@@ -417,7 +417,12 @@ def run_node(label, bitcoind, workdir, port, limit_vb):
         check("parent alone rejected (0-fee)",
               not ok and "min relay fee" in str(res), res)
 
-        for name, fees in (("child_1fee", [fee1]), ("child_2fee", [fee1, fee2])):
+        for name, n_fee in (("child_1fee", 1), ("child_2fee", 2)):
+            # Build the fee list inside the loop: a list built in the for
+            # statement is evaluated once, before the refresh below, so in run
+            # 52799786760 child_2fee reused the fee1 that an accepted and mined
+            # child_1fee had already spent (gettxout null on both patched nodes).
+            fees = [fee1] if n_fee == 1 else [fee1, fee2]
             child_hex, w, vs = make_child(parent_dec["txid"], fees, dest_spk, 20_000)
             dec = node.rpc.call("decoderawtransaction", child_hex)
             entry_vsize = dec["vsize"]
