@@ -221,3 +221,46 @@ Behind `QSB_BLOCK` (`NEVER_ACTIVATED_BLOCK` on mainnet; `0` on signet, testnet, 
 - If a PR's head moves during QA, QA restarts on the new head — verdicts
   name the exact head SHA they cover.
 - **Post-algebraic / hash-only companion architecture:** QSB's pure-hash (`HORS` + `RIPEMD-160`/`SHA-256`) spend authorization is complemented on mainnet today (prior to `QSB_BLOCK` activation) by strict at-rest key-hygiene guardrails (`mastercoin-tx --quantum-safe-hygiene`) and `MCQR` v1 Type 200 `AnyData` `WOTS+-SHA256` Merkle recovery bindings — see [HASH-ONLY-CRYPTO-RESILIENCE.md](HASH-ONLY-CRYPTO-RESILIENCE.md).
+
+## 6. WOTS+ one-time-leaf enforcement is signer-side only (issue #482)
+
+A WOTS+ leaf key must sign exactly one digest: signing two different
+digests at one leaf leaks enough chain values for an observer to forge
+further signatures under that leaf. The obvious-looking fix — a node-level
+burned-leaf set checked during bundle acceptance — is **prohibited**
+(maintainer ruling, 20 Dec 2026), because it breaks reorg determinism:
+
+- Bundle acceptance must be a pure function of the surviving chain and
+  journal, so every honest node replaying the same history reaches the same
+  verdict. A burned-leaf set that persists across a reorg makes acceptance
+  depend on orphaned history and on when each node happened to see it, so
+  two honest nodes can diverge on the same bundle.
+- A burned-leaf set that rolls back with the reorg is equally useless: the
+  rollback resurrects the leaf, which is exactly the failure it was meant
+  to prevent.
+
+Enforcement therefore lives strictly on the signer/wallet side. Every
+shipped WOTS+ signer pins `leaf -> digest` in an OS-locked, hash-chained
+`SingleUseStore`
+(`rust/crates/mastercoin-wire/src/single_use.rs:claim_pin_digest`) **before**
+it calls `sign_at_leaf`, and the pin survives process restarts and chain
+reorgs because the signer's WAL is never rolled back with the chain. The
+supporting rules (SR-2, issues #482/#714):
+
+- The canonical leaf registry path is derived from the key's `pq_root`
+  (`SingleUseStore::wots_leaf_registry_path`, `open_for_pq_root`), never
+  from the seed file's name, so copying or renaming a seed file cannot
+  resurrect a spent leaf; `pq-sign`, `pq-sign-claim`, `pq-bind`, `pq-vouch`,
+  `pq-revoke`, the bond commands and `pq-rotate` all share that registry,
+  and `pq-rotate` pins each key's leaf in that key's own registry
+  (`create_rotation_at_leaves_guarded_two_stores`). DLC oracle nonces get
+  the same treatment (`sign_guarded` burns `R_O` before attesting).
+- A missing registry is an error, never silently recreated empty; creating
+  one requires an explicit flag (`--create-leaf-registry`,
+  `--create-pq-registry`, `--create-nonce-registry`), because an empty
+  registry for a key that has already signed resurrects every spent leaf.
+- A signer that bypasses its own store is equivocating against itself:
+  the two signatures are public evidence (and, for DLC oracles, extract the
+  secret key for slashing). No node-level state can prevent that without
+  the determinism break above, so none is added; settlement-side
+  `used_leaves` remains journal-scoped by design.

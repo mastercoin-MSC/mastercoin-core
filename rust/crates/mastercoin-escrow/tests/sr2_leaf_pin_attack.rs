@@ -1,5 +1,7 @@
 //! SR-2 (#482, #714): `pq-bind` refuses when its WOTS+ leaf registry has gone
 //! missing, and `pq-rotate` spends the new key's leaf in the NEW key's registry.
+//! The `bypass714_*` cases revive the remaining #714 CLI tests not already on
+//! `main` (second-role bind at one leaf, same-outcome oracle replay).
 //! #932 B-1..B-4: every WOTS+ signing command pins its leaf, `pq-rotate` never
 //! recreates a missing prev registry, a DLC outcome typo does not burn `R_O`,
 //! and guarded APIs refuse stores bound to a different key.
@@ -409,5 +411,123 @@ fn dlc_sign_guarded_refuses_nonce_reuse_after_live_handle_rollback_or_symlink() 
     std::os::unix::fs::symlink(&real, &path2).unwrap();
     let e = OracleAttestation::sign_guarded(&store2, &ann, &rb, &oracle_sk, "BOB").unwrap_err();
     assert!(!e.is_empty(), "symlink replacement must refuse: {e}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// #714 case 6: pq-bind twice at one leaf with different roles (different
+// digests) must refuse the second across separate process runs; the second
+// role at a fresh leaf is the control.
+#[test]
+fn bypass714_pq_bind_second_role_same_leaf_refused_across_runs() {
+    let fx = fixture("b714-bind-role");
+    let seed = fx.dir.join("pq.seed");
+    fs::write(&seed, format!("{}\n", "77".repeat(32))).unwrap();
+    let bind_role = |leaf: &str, role: &str, create: bool| {
+        let mut args = vec!["pq-bind"];
+        if create {
+            args.push("--create-pq-registry");
+        }
+        args.extend([
+            "--wif-file",
+            fx.wif_file.to_str().unwrap(),
+            "--pq-seed-file",
+            seed.to_str().unwrap(),
+            "--pq-height",
+            "2",
+            "--pq-leaf",
+            leaf,
+            "--role",
+            role,
+            "--timestamp",
+            "1700000100",
+        ]);
+        run(&args)
+    };
+    let (ok, _, err) = bind_role("0", "arbiter", true);
+    assert!(ok, "first pq-bind must succeed: {err}");
+    let (ok, _, err) = bind_role("0", "seller", false);
+    assert!(
+        !ok && err.contains("already pinned"),
+        "second role at leaf 0 must be refused in a fresh process: {err}"
+    );
+    let (ok, _, err) = bind_role("1", "seller", false);
+    assert!(ok, "control: second role at a fresh leaf must bind: {err}");
+    let _ = fs::remove_dir_all(&fx.dir);
+}
+
+fn run_dlc(args: &[&str]) -> (bool, String, String) {
+    let o = Command::new(env!("CARGO_BIN_EXE_mastercoin-dlc"))
+        .args(args)
+        .output()
+        .unwrap();
+    (
+        o.status.success(),
+        String::from_utf8_lossy(&o.stdout).into_owned(),
+        String::from_utf8_lossy(&o.stderr).into_owned(),
+    )
+}
+
+// #714 bypass: replaying the *same* oracle outcome is still a second
+// issuance under one nonce, and a bit-flipped burn registry must fail closed
+// rather than let an attestation slip out unburned (CLI, across runs).
+#[test]
+fn bypass714_oracle_same_outcome_replay_and_corrupt_registry_refused() {
+    let dir = temp_dir("b714-oracle");
+    let (ok, kg, err) = run_dlc(&["keygen", "--network", "regtest"]);
+    assert!(ok, "keygen: {err}");
+    let wif = field(&kg, "wif");
+    let pubkey = field(&kg, "pubkey");
+    let nonce = dir.join("n.nonce");
+    let (ok, ann, err) = run_dlc(&[
+        "oracle-announce",
+        "--wif",
+        &wif,
+        "--nonce-out",
+        nonce.to_str().unwrap(),
+        "--event-id",
+        "SR2-714",
+        "--outcomes",
+        "YES,NO",
+        "--maturity-height",
+        "100",
+    ]);
+    assert!(ok, "announce: {err}");
+    let ann_p = dir.join("ann.json");
+    fs::write(&ann_p, &ann).unwrap();
+    let attest = |outcome: &str, create: bool| {
+        let mut args = vec!["oracle-attest"];
+        if create {
+            args.push("--create-nonce-registry");
+        }
+        args.extend([
+            "--wif",
+            &wif,
+            "--nonce-file",
+            nonce.to_str().unwrap(),
+            "--announcement-file",
+            ann_p.to_str().unwrap(),
+            "--outcome",
+            outcome,
+        ]);
+        run_dlc(&args)
+    };
+    let (ok, _, err) = attest("YES", true);
+    assert!(ok, "first attest must succeed: {err}");
+    let (ok, _, err) = attest("YES", false);
+    assert!(
+        !ok && err.contains("already burned"),
+        "same-outcome replay at one nonce must be refused: {err}"
+    );
+    // Corrupt one byte of the canonical burn registry: the next run must
+    // fail closed, never sign past an unverifiable WAL.
+    let registry = dir.join(format!("nonce-registry-{pubkey}.wal"));
+    assert!(registry.exists(), "attest must create the canonical nonce registry");
+    let mut bytes = fs::read(&registry).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0x01;
+    fs::write(&registry, &bytes).unwrap();
+    let (ok, _, err) = attest("YES", false);
+    assert!(!ok, "corrupt registry must refuse, stderr: {err}");
+    assert!(!err.is_empty(), "corrupt registry refusal must explain itself");
     let _ = fs::remove_dir_all(&dir);
 }

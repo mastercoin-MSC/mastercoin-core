@@ -264,6 +264,21 @@ only" rule is documented but unenforced
 (`shielded_v3_settlement.rs:41-43`). One-time key collapse lets an observer
 forge further signatures under L0. Mitigation: **open** on `main`. Gate: **#482**.
 
+**Update — 30 Dec 2026 (post-snapshot, gate #482 / SR-2).** The signer-side
+half of this gate has landed: every shipped WOTS+ signer now pins
+`leaf -> digest` in an OS-locked `SingleUseStore` before signing (canonical
+registry derived from `pq_root`, explicit `--create-*-registry` flags, a
+missing registry refuses), and that WAL is never rolled back with the
+chain, so an honest signer can no longer produce B1′ under L0 after a
+rollback (merged in PR #1033; remaining #714 bypass cases and this note
+close #482). The settlement registry's own `used_leaves` rebuild stays
+journal-scoped **by design**: node-level burned-leaf tracking in bundle
+acceptance would break reorg determinism (maintainer ruling, 20 Dec 2026;
+see `doc/mastercoin/QSB-ADOPTION.md` §6). The residue is therefore a signer
+that bypasses its own store — self-equivocation with publicly extractable
+evidence — not an honest-signer path. This row's snapshot rating above is
+unchanged; re-rate on the next inventory pass.
+
 ### V24. Deposit value not bound to the L1 output (unbounded mint) — Open — gate #483
 Scenario: `L1DepositId` is only `(txid, vout)`
 (`shielded_v3.rs:285-289` per the merged audit
