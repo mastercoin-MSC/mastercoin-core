@@ -158,10 +158,13 @@ dependency default-on, the 24.1 line does not have it.
 
 - `src/omnicore/` — the L1 protocol: parsing, validation, state, RPCs
   (plus libFuzzer targets in `src/test/fuzz/omni_*.cpp`).
-- `rust/` — the `std`-only Rust workspace (`mastercoin-wire`,
-  `mastercoin-tx`, `mastercoin-proxy`, `mastercoin-issuer`,
-  `mastercoin-escrow`, `mastercoin-sponsor`, `mastercoin-shielded`,
-  `mastercoin-swap`, `mastercoin-desktop`).
+- `rust/` — the Rust workspace. Most crates are `std`-only. The Plonky3
+  boundary, enforced by `contrib/mastercoin/tools/audit_codebase_cohesion.py`,
+  is `mastercoin-stark`, `mastercoin-ledger-core`, `mastercoin-consensus-ffi`,
+  `mastercoin-private-sender`, `mastercoin-private-view`, `mastercoin-batcher`,
+  and `mastercoin-wasm`. `mastercoin-private-view` and `mastercoin-wasm`
+  reuse the stark hash crates and ledger-core WAL parser for the Signet
+  `smsc1` view.
 - `contrib/mastercoin/` — proofs of concept (`poc/`, `poc-rs/`), Web UI
   assets (`ui/`), and verification/fuzz tooling (`tools/regtest_rust_e2e.py`,
   `tools/gen_omni_fuzz_corpus.py`, `tools/feature_gate_inventory.py`).

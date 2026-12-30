@@ -1,6 +1,6 @@
 # Mastercoin Browser Extension (Chrome · Brave · Edge — Manifest V3)
 
-Zero-`npm`, zero-`crates.io` Manifest V3 browser wallet extension powered by Mastercoin's `std`-only Rust WebAssembly core (`rust/crates/mastercoin-wasm`).
+Zero-`npm` Manifest V3 browser wallet extension powered by Mastercoin's Rust WebAssembly core (`rust/crates/mastercoin-wasm`). The shielded prototype path stays `std`-only; the Signet `smsc1` view reuses the Plonky3 boundary crates `mastercoin-stark` and `mastercoin-ledger-core`.
 
 ## Features
 - **Encrypted `MCW1` Vault:** Passphrase-encrypted vault stored locally in `chrome.storage.local` — byte-for-byte portable with **Mastercoin Desktop**, **Mastercoin Mobile**, and **Mastercoin Web PWA**.

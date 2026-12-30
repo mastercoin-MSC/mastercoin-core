@@ -92,19 +92,24 @@ Where to start & codebase layout
 You do **not** need to build the full C++ daemon if you are working purely on
 the Rust workspace, tooling, or documentation:
 
-- **`rust/crates/` (23-crate Rust workspace — fastest newcomer entry):**
-  18 pure-`std` crates with **zero external `crates.io` dependencies**
+- **`rust/crates/` (27-crate Rust workspace — fastest newcomer entry):**
+  20 pure-`std` crates with **zero external `crates.io` dependencies**
   (`mastercoin-wire`, `mastercoin-tx`, `mastercoin-proxy`,
   `mastercoin-indexer`, `mastercoin-escrow`, `mastercoin-channel-escrow`,
   `mastercoin-sponsor`, `mastercoin-issuer`, `mastercoin-shielded`,
   `mastercoin-swap`, `mastercoin-desktop`, `mastercoin-mcp`,
-  `mastercoin-mobile-ffi`, `mastercoin-pqsb`, `mastercoin-wasm`,
-  `mastercoin-hyperliquid`, `mastercoin-perps`, `mastercoin-badge`) plus
-  5 isolated Plonky3 STARK boundary crates (`mastercoin-stark`,
+  `mastercoin-mobile-ffi`, `mastercoin-pqsb`, `mastercoin-hyperliquid`,
+  `mastercoin-perps`, `mastercoin-badge`, `mastercoin-bitvm`,
+  `mastercoin-bitvm-watcher`, `mastercoin-rail-router`) plus
+  7 isolated Plonky3 STARK boundary crates (`mastercoin-stark`,
   `mastercoin-ledger-core`, `mastercoin-consensus-ffi`,
-  `mastercoin-private-sender`, `mastercoin-batcher`, pinned in
+  `mastercoin-private-sender`, `mastercoin-private-view`,
+  `mastercoin-batcher`, `mastercoin-wasm`, pinned in
   `rust/Cargo.lock` and enforced by
   `contrib/mastercoin/tools/audit_codebase_cohesion.py`).
+  `mastercoin-private-view` and `mastercoin-wasm` are boundary crates
+  because the Signet `smsc1` view reuses `mastercoin-stark` and
+  `mastercoin-ledger-core`.
 - **`contrib/mastercoin/`:** Hybrid-PQ shielded proof-of-concept (`poc/`,
   `poc-rs/`), QSB GPU grinders (`qsb/`), Web UI assets (`ui/`), and
   verification tools (`tools/regtest_rust_e2e.py`,

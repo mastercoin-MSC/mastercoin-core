@@ -824,86 +824,46 @@ impl Wallet {
         Ok(s)
     }
     pub fn import_packet(&mut self, text: &str) -> SResult<()> {
-        let (mut network, mut asset, mut amount, mut salt_cm) = (None, None, None, None);
-        let mut leaves: Vec<[u8; 32]> = Vec::new();
-        let mut salt = None;
-        for line in text.lines() {
-            let (k, v) = line.split_once('=').ok_or("corrupt packet")?;
-            match k {
-                "network" => {
-                    let net = v.parse::<u8>().map_err(|_| "packet has invalid network")?;
-                    if net != self.network.tag_byte() {
-                        return Err("packet is for another network".into());
-                    }
-                    network = Some(net);
-                }
-                "asset" => asset = Some(v.parse().map_err(|_| "packet has invalid asset")?),
-                "amount" => amount = Some(v.parse().map_err(|_| "packet has invalid amount")?),
-                "salt" => {
-                    let b = hex::decode(v).map_err(|_| "packet has invalid salt")?;
-                    let arr = <[u8; 32]>::try_from(&b[..]).map_err(|_| "packet has invalid salt")?;
-                    salt = Some(StarkDigest::from_bytes(&arr).map_err(|_| "non-canonical salt")?);
-                }
-                "commitment" => {
-                    let b = hex::decode(v).map_err(|_| "packet has invalid commitment")?;
-                    salt_cm = Some(
-                        <[u8; 32]>::try_from(&b[..]).map_err(|_| "packet has invalid commitment")?,
-                    );
-                }
-                "leaf" => {
-                    let b = hex::decode(v).map_err(|_| "packet has invalid leaf")?;
-                    leaves.push(
-                        <[u8; 32]>::try_from(&b[..]).map_err(|_| "packet has invalid leaf")?,
-                    );
-                }
-                "version" => {}
-                _ => return Err(format!("unknown packet key: {k}")),
-            }
-        }
-        let _network = network.ok_or("packet missing required field: network")?;
-        let asset = asset.ok_or("packet missing required field: asset")?;
-        let amount = amount.ok_or("packet missing required field: amount")?;
-        let salt = salt.ok_or("packet missing required field: salt")?;
-        let cm = salt_cm.ok_or("packet missing required field: commitment")?;
-        if leaves.is_empty() {
-            return Err("packet missing required field: leaf".into());
-        }
-        let check = OutputNoteWitness { amount, pk_hash: self.stark_keypair().1, salt }
-            .commitment(self.network, asset)
-            .to_bytes();
-        if check != cm {
-            return Err("packet does not open to this wallet's key".into());
-        }
-        let leaf = leaves
-            .iter()
-            .position(|l| l == &cm)
-            .ok_or("commitment not in packet tree")?;
-        let already_imported = self.notes.iter().any(|n| {
-            n.leaf == leaf && n.salt == salt && n.asset == asset && n.amount == amount
-        });
-        if already_imported {
-            let trees_consistent = if leaves.len() >= self.leaves.len() {
-                leaves[..self.leaves.len()] == self.leaves[..]
-            } else {
-                self.leaves[..leaves.len()] == leaves[..]
-            };
-            if !trees_consistent {
-                return Err("packet note tree does not extend this wallet's tree".into());
-            }
-            if leaves.len() > self.leaves.len() {
-                self.leaves = leaves;
-            }
-            return Ok(());
-        }
-        if leaves.len() < self.leaves.len() || leaves[..self.leaves.len()] != self.leaves[..] {
-            return Err("packet note tree does not extend this wallet's tree".into());
-        }
-        self.leaves = leaves;
-        // Packets are built from the sender's predicted tree before the
-        // transfer lands. Record the note unconfirmed so a later sync can
-        // mark it spent while absent and restore it once it is canonical.
-        self.notes.push(Note { asset, amount, salt, leaf, spent: false, confirmed: false });
+        let mut view = self.to_view_state()?;
+        mastercoin_private_view::import_note_packet(&mut view, text, false)?;
+        self.apply_view_state(&view);
         Ok(())
+    }
+
+    pub(crate) fn to_view_state(&self) -> SResult<mastercoin_private_view::PrivateViewState> {
+        let mut view = mastercoin_private_view::PrivateViewState::from_seed(self.network, self.seed)?;
+        view.leaves = self.leaves.clone();
+        view.notes = self
+            .notes
+            .iter()
+            .map(|n| mastercoin_private_view::PrivateNote {
+                asset: n.asset,
+                amount: n.amount,
+                salt: n.salt,
+                leaf: n.leaf,
+                spent: n.spent,
+                confirmed: n.confirmed,
+            })
+            .collect();
+        view.terminal_drain_mode = self.terminal_drain_mode;
+        Ok(view)
+    }
+
+    pub(crate) fn apply_view_state(&mut self, view: &mastercoin_private_view::PrivateViewState) {
+        self.leaves = view.leaves.clone();
+        self.notes = view
+            .notes
+            .iter()
+            .map(|n| Note {
+                asset: n.asset,
+                amount: n.amount,
+                salt: n.salt,
+                leaf: n.leaf,
+                spent: n.spent,
+                confirmed: n.confirmed,
+            })
+            .collect();
+        self.terminal_drain_mode = view.terminal_drain_mode;
     }
 }
 
