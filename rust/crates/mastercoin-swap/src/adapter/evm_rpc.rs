@@ -646,8 +646,35 @@ impl EvmRpcClient {
         data: &[u8],
         block_tag: &str,
     ) -> Result<Vec<u8>, SwapError> {
+        self.eth_call_inner(None, to, data, block_tag)
+    }
+
+    /// `eth_call` with an explicit `from`, so a state-changing call can be
+    /// dry-run exactly as the signer would execute it. A contract revert
+    /// surfaces as a JSON-RPC error here and never reaches the mempool.
+    pub fn eth_call_from(
+        &self,
+        from: &[u8; 20],
+        to: &[u8; 20],
+        data: &[u8],
+        tag: &str,
+    ) -> Result<Vec<u8>, SwapError> {
+        self.eth_call_inner(Some(from), to, data, tag)
+    }
+
+    fn eth_call_inner(
+        &self,
+        from: Option<&[u8; 20]>,
+        to: &[u8; 20],
+        data: &[u8],
+        block_tag: &str,
+    ) -> Result<Vec<u8>, SwapError> {
+        let from_field = match from {
+            Some(addr) => format!(r#""from":"0x{}", "#, hex::encode(addr)),
+            None => String::new(),
+        };
         let params = format!(
-            r#"[{{"to":"0x{}","data":"0x{}"}},"{block_tag}"]"#,
+            r#"[{{{from_field}"to":"0x{}","data":"0x{}"}},"{block_tag}"]"#,
             hex::encode(to),
             hex::encode(data)
         );

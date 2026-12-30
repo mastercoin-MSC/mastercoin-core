@@ -8,12 +8,13 @@ use std::thread;
 use std::time::Duration;
 
 use mastercoin_swap::adapter::evm::{
-    commitment_from_secp_point, timelocks_for, chain_by_id, EvmAdapter, EvmLockParams,
-    MAINNET_CLAIM_WINDOW_SECS, TESTNET_CLAIM_WINDOW_SECS,
+    commitment_from_secp_point, timelocks_for, chain_by_id, EvmAdapter, EvmLockHandle,
+    EvmLockParams, EVM_SECRET_REVEAL_SAFETY_MARGIN_SECS, MAINNET_CLAIM_WINDOW_SECS,
+    TESTNET_CLAIM_WINDOW_SECS,
 };
 use mastercoin_swap::adapter::evm_rpc::{
-    abi_selector, compute_evm_swap_id, read_bounded_evm_response, Eip1559Tx, EvmRpcClient,
-    EvmSwapStage, EvmSwapTuple,
+    abi_selector, compute_evm_swap_id, read_bounded_evm_response, swap_locked_event_topic,
+    Eip1559Tx, EvmRpcClient, EvmSwapStage, EvmSwapTuple,
 };
 use mastercoin_swap::adapter::{CounterpartySettlementAdapter, CounterpartySettlementStatus};
 use mastercoin_swap::dleq::generate_adaptor_secret;
@@ -36,6 +37,11 @@ struct MockEvmState {
     escrow_code_hex: String,
     revealed_secret: [u8; 32],
     sent_txs: Vec<String>,
+    // RT-C4: make claim()/refund() eth_call dry-runs revert.
+    dry_run_revert: bool,
+    // RT-H10.3: 0 = receipt pending, 1 = mined with mismatched swap_id, 2 = reverted.
+    receipt_mode: u8,
+    escrow_hex: String,
 }
 
 struct MockEvmServer {
@@ -153,10 +159,47 @@ fn handle_evm_rpc(body: &str, state: &Arc<Mutex<MockEvmState>>) -> String {
         st.sent_txs.push(body.to_string());
         return format!(r#"{{"jsonrpc":"2.0","id":1,"result":"{tx_hash}"}}"#);
     }
+    if body.contains(r#""method":"eth_getTransactionReceipt""#) {
+        match st.receipt_mode {
+            0 => return r#"{"jsonrpc":"2.0","id":1,"result":null}"#.to_string(),
+            2 => {
+                return format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"result":{{"blockNumber":"0x{:x}","status":"0x0","logs":[]}}}}"#,
+                    st.block_number
+                );
+            }
+            _ => {
+                // Mined, status ok, but SwapLocked swap_id is not the canonical one.
+                let mut data = vec![0u8; 288];
+                data[280..288].copy_from_slice(&st.escrow_next_nonce.to_be_bytes());
+                return format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"result":{{"blockNumber":"0x{:x}","status":"0x1","logs":[{{"address":"{}","topics":["0x{}","0x{}"],"data":"0x{}"}}]}}}}"#,
+                    st.block_number,
+                    st.escrow_hex,
+                    hex::encode(&swap_locked_event_topic()),
+                    hex::encode(&[0xFFu8; 32]),
+                    hex::encode(&data)
+                );
+            }
+        }
+    }
     if body.contains(r#""method":"eth_call""#) {
         let next_nonce_sel = hex::encode(&abi_selector("nextNonce()"));
         let swaps_sel = hex::encode(&abi_selector("swaps(bytes32)"));
         let revealed_sel = hex::encode(&abi_selector("revealedSecret(bytes32)"));
+        let claim_sel = hex::encode(&abi_selector(
+            "claim((address,address,address,uint256,address,address,uint64,uint64,uint256),bytes32,address)",
+        ));
+        let refund_sel = hex::encode(&abi_selector(
+            "refund((address,address,address,uint256,address,address,uint64,uint64,uint256),bytes32,address)",
+        ));
+        if body.contains(&claim_sel) || body.contains(&refund_sel) {
+            if st.dry_run_revert {
+                return r#"{"jsonrpc":"2.0","id":1,"error":{"code":3,"message":"execution reverted"}}"#
+                    .to_string();
+            }
+            return r#"{"jsonrpc":"2.0","id":1,"result":"0x"}"#.to_string();
+        }
         if body.contains(&next_nonce_sel) {
             return format!(
                 r#"{{"jsonrpc":"2.0","id":1,"result":"0x{:064x}"}}"#,
@@ -252,6 +295,9 @@ fn test_evm_adapter_slice3_full_arbitrum_xmr_lifecycle_and_adversarial_guards() 
         escrow_code_hex: "0x6080604052".to_string(),
         revealed_secret: [0u8; 32],
         sent_txs: Vec::new(),
+        dry_run_revert: false,
+        receipt_mode: 0,
+        escrow_hex: format!("0x{}", hex::encode(&escrow)),
     }));
     let srv = MockEvmServer::start(st.clone());
 
@@ -345,7 +391,11 @@ fn test_evm_adapter_slice3_full_arbitrum_xmr_lifecycle_and_adversarial_guards() 
             .expect("combine 2-of-2 xmr spend key");
     assert_ne!(monero_public_from_secret_le(&combined_xmr_sk), [0u8; 32]);
 
-    // 7. Refund path: Alice reveals s_a, Bob inspects and recovers s_a
+    // 7. Refund path: Alice reveals s_a, Bob inspects and recovers s_a.
+    // RT-C4: refund is only safe from Pending before t0 (or at/after
+    // t1); reset the mock to that early-abort state — revealing s_a
+    // against the Claimed stage above must now fail closed.
+    st.lock().unwrap().stage = 1; // Pending, block_timestamp << t0
     let _refund_tx = alice
         .refund_with_secret_s_a(&params, &handle, &sa_be, None)
         .expect("refund");
@@ -618,6 +668,9 @@ fn attack_rt_c3_verify_lock_refuses_empty_or_unpinned_bytecode_and_short_mainnet
         escrow_code_hex: "0x6080604052".to_string(),
         revealed_secret: [0u8; 32],
         sent_txs: Vec::new(),
+        dry_run_revert: false,
+        receipt_mode: 0,
+        escrow_hex: format!("0x{}", hex::encode(&escrow)),
     }));
     let srv = MockEvmServer::start(st.clone());
     let alice = EvmAdapter::new(42161, srv.url.clone(), escrow)
@@ -720,4 +773,185 @@ fn attack_rt_c3_verify_lock_refuses_empty_or_unpinned_bytecode_and_short_mainnet
         bob.inspect_settlement(&params, &handle).unwrap(),
         CounterpartySettlementStatus::ClaimWindowOpen { confirmations: 1 }
     ));
+}
+
+/// RT-C4 + RT-H10.3: claim (`s_b`) and refund (`s_a`) must never sign or
+/// broadcast a secret while the latest stage/timelock makes the reveal
+/// unsafe, or while the `eth_call` dry-run reverts.
+#[test]
+fn attack_rt_c4_claim_and_refund_never_broadcast_secret_when_stage_or_timelock_unsafe() {
+    // Literal pin, so weakening the default margin fails here.
+    assert_eq!(EVM_SECRET_REVEAL_SAFETY_MARGIN_SECS, 120);
+    let margin = 120u64;
+
+    let depositor_sk = Scalar::from_be_bytes_mod_n(&sha256(b"alice-rt-c4-sk"));
+    let depositor_addr = commitment_from_secp_point(mul_g_ct(depositor_sk)).unwrap();
+    let recipient_sk = Scalar::from_be_bytes_mod_n(&sha256(b"bob-rt-c4-sk"));
+    let recipient_addr = commitment_from_secp_point(mul_g_ct(recipient_sk)).unwrap();
+    let escrow = [0xEE; 20];
+    let usdt = [0xFD; 20];
+
+    let (secret_a, _, _) = generate_adaptor_secret();
+    let (secret_b, _, _) = generate_adaptor_secret();
+    let sa_be = secret_a.to_secp_scalar().to_be_bytes();
+    let sb_be = secret_b.to_secp_scalar().to_be_bytes();
+    let refund_commitment =
+        commitment_from_secp_point(mul_g_ct(secret_a.to_secp_scalar())).unwrap();
+    let claim_commitment =
+        commitment_from_secp_point(mul_g_ct(secret_b.to_secp_scalar())).unwrap();
+
+    let arb = chain_by_id(42161).unwrap();
+    let lock_unix = 1_750_000_000u64;
+    let (t0, t1) = timelocks_for(arb, lock_unix);
+    let params = EvmLockParams {
+        chain_id: 42161,
+        escrow,
+        asset: usdt,
+        amount_atomic: 1_000_000_000,
+        monero_network: MoneroNetwork::Stagenet,
+        xmr_amount_piconero: 500_000_000_000,
+        depositor: depositor_addr,
+        recipient: recipient_addr,
+        claim_commitment,
+        refund_commitment,
+        t0,
+        t1,
+        quote_nonce: sha256(b"rt-c4-quote"),
+    };
+    let nonce = 9u64;
+    let tuple = EvmSwapTuple {
+        depositor: depositor_addr,
+        recipient: recipient_addr,
+        asset: usdt,
+        amount: params.amount_atomic,
+        claim_commitment,
+        refund_commitment,
+        t0,
+        t1,
+        nonce,
+    };
+    let handle = EvmLockHandle {
+        swap_id: compute_evm_swap_id(42161, &escrow, &tuple),
+        nonce,
+        lock_tx_hash: format!("0x{}", "11".repeat(32)),
+        lock_block: 300_000_000,
+    };
+
+    let st = Arc::new(Mutex::new(MockEvmState {
+        chain_id: 42161,
+        block_number: 300_000_000,
+        block_timestamp: lock_unix + 60,
+        escrow_next_nonce: 42,
+        stage: 1,
+        escrow_code_hex: "0x6080604052".to_string(),
+        revealed_secret: [0u8; 32],
+        sent_txs: Vec::new(),
+        dry_run_revert: false,
+        receipt_mode: 0,
+        escrow_hex: format!("0x{}", hex::encode(&escrow)),
+    }));
+    let srv = MockEvmServer::start(st.clone());
+    let alice = EvmAdapter::new(42161, srv.url.clone(), escrow)
+        .unwrap()
+        .with_signer_sk(depositor_sk);
+    let bob = EvmAdapter::new(42161, srv.url.clone(), escrow)
+        .unwrap()
+        .with_signer_sk(recipient_sk);
+    let broadcast_count = |st: &Arc<Mutex<MockEvmState>>| st.lock().unwrap().sent_txs.len();
+    let set = |st: &Arc<Mutex<MockEvmState>>, stage: u8, ts: u64| {
+        let mut s = st.lock().unwrap();
+        s.stage = stage;
+        s.block_timestamp = ts;
+    };
+
+    // Claim attack 1: Pending && now < t0 (counterparty could still refund).
+    set(&st, 1, t0 - 1);
+    assert!(bob.claim_with_secret_s_b(&params, &handle, &sb_be, None).is_err(),
+        "claim at Pending before t0 must refuse");
+    assert_eq!(broadcast_count(&st), 0);
+
+    // Claim attack 2: now + margin >= t1 (Ready, boundary and past it).
+    set(&st, 2, t1 - margin);
+    assert!(bob.claim_with_secret_s_b(&params, &handle, &sb_be, None).is_err(),
+        "claim with now+margin == t1 must refuse");
+    assert_eq!(broadcast_count(&st), 0);
+    set(&st, 2, t1);
+    assert!(bob.claim_with_secret_s_b(&params, &handle, &sb_be, None).is_err());
+    assert_eq!(broadcast_count(&st), 0);
+
+    // Claim attack 3: safe stage/window but eth_call dry-run reverts.
+    set(&st, 2, t0);
+    st.lock().unwrap().dry_run_revert = true;
+    let err = bob.claim_with_secret_s_b(&params, &handle, &sb_be, None)
+        .expect_err("reverting dry-run must refuse").to_string();
+    assert!(err.contains("dry-run"), "got: {err}");
+    assert_eq!(broadcast_count(&st), 0);
+    st.lock().unwrap().dry_run_revert = false;
+
+    // Claim attack 4: handle swap_id does not match the canonical tuple.
+    let mut bad_handle = handle.clone();
+    bad_handle.swap_id = [0xFF; 32];
+    assert!(bob.claim_with_secret_s_b(&params, &bad_handle, &sb_be, None).is_err(),
+        "mismatched swap_id must refuse");
+    assert_eq!(broadcast_count(&st), 0);
+
+    // Refund attack 1: Ready && now < t1 (claim window belongs to Bob).
+    set(&st, 2, t0);
+    assert!(alice.refund_with_secret_s_a(&params, &handle, &sa_be, None).is_err(),
+        "refund during Ready before t1 must refuse");
+    assert_eq!(broadcast_count(&st), 0);
+
+    // Refund attack 2: Pending && t0 <= now < t1, and Pending inside the
+    // margin before t0 (now + margin >= t0).
+    set(&st, 1, t0);
+    assert!(alice.refund_with_secret_s_a(&params, &handle, &sa_be, None).is_err(),
+        "refund at Pending in [t0, t1) must refuse");
+    assert_eq!(broadcast_count(&st), 0);
+    set(&st, 1, t0 - margin);
+    assert!(alice.refund_with_secret_s_a(&params, &handle, &sa_be, None).is_err(),
+        "refund with now+margin == t0 must refuse");
+    assert_eq!(broadcast_count(&st), 0);
+
+    // Refund attack 3: safe early-abort window but dry-run reverts.
+    set(&st, 1, t0 - margin - 1);
+    st.lock().unwrap().dry_run_revert = true;
+    assert!(alice.refund_with_secret_s_a(&params, &handle, &sa_be, None).is_err(),
+        "reverting refund dry-run must refuse");
+    assert_eq!(broadcast_count(&st), 0);
+    st.lock().unwrap().dry_run_revert = false;
+
+    // Positive controls: each safe reveal broadcasts exactly once.
+    set(&st, 2, t0);
+    bob.claim_with_secret_s_b(&params, &handle, &sb_be, None).expect("Ready claim");
+    assert_eq!(broadcast_count(&st), 1);
+    set(&st, 1, t0);
+    bob.claim_with_secret_s_b(&params, &handle, &sb_be, None).expect("Pending>=t0 claim");
+    assert_eq!(broadcast_count(&st), 2);
+    set(&st, 2, t1 - margin - 1);
+    bob.claim_with_secret_s_b(&params, &handle, &sb_be, None).expect("claim just inside margin");
+    assert_eq!(broadcast_count(&st), 3);
+    set(&st, 1, t0 - margin - 1);
+    alice.refund_with_secret_s_a(&params, &handle, &sa_be, None).expect("early refund");
+    assert_eq!(broadcast_count(&st), 4);
+    set(&st, 2, t1);
+    alice.refund_with_secret_s_a(&params, &handle, &sa_be, None).expect("post-t1 refund");
+    assert_eq!(broadcast_count(&st), 5);
+
+    // RT-H10.3: a mined lock receipt with a mismatched swap_id propagates.
+    st.lock().unwrap().receipt_mode = 1;
+    let err = alice.fund_counterparty_lock(&params)
+        .expect_err("mismatched mined receipt must propagate").to_string();
+    assert!(err.contains("SwapLocked swap_id"), "got: {err}");
+    // A reverted lock receipt propagates too.
+    st.lock().unwrap().receipt_mode = 2;
+    let err = alice.fund_counterparty_lock(&params)
+        .expect_err("reverted receipt must propagate").to_string();
+    assert!(err.contains("reverted"), "got: {err}");
+    // Only a pending receipt falls back to the pre-computed handle.
+    st.lock().unwrap().receipt_mode = 0;
+    let (funded, _env) = alice.fund_counterparty_lock(&params).expect("pending falls back");
+    assert_eq!(funded.nonce, 42);
+    let fallback_tuple = EvmSwapTuple { nonce: 42, ..tuple.clone() };
+    assert_eq!(funded.swap_id, compute_evm_swap_id(42161, &escrow, &fallback_tuple));
+    assert_eq!(funded.lock_block, 300_000_000);
 }
