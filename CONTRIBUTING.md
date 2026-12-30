@@ -125,6 +125,30 @@ Look for issues labeled
 or [`help wanted`](https://github.com/mastercoin-MSC/mastercoin-core/labels/help%20wanted)
 if you want a well-scoped starting task.
 
+### Why C++ and Rust
+
+- **C++ node and L1 consensus.** The node and its existing mainnet L1
+  consensus stay in C++, continuing Omni Core and its Bitcoin Core base.
+  That targets compatibility with Omni Core `v0.12.0.1` serialization and
+  protocol rules, and C++ fixes are easier to contribute back upstream.
+- **Rust for new fund-handling code.** Swaps (`mastercoin-swap`), private
+  transfers (`mastercoin-private-sender`, `mastercoin-shielded`), the Rust
+  desktop wallet (`mastercoin-desktop`), and the browser wallet
+  (`mastercoin-wasm`, used by `web/mastercoin-wallet/`) are in Rust. Safe
+  Rust rules out whole classes of memory bugs, such as use-after-free and
+  data races, and it compiles to WebAssembly so the wallet code can run in
+  the browser. Mastercoin-Qt and the C++ wallets in `src/wallet/` and
+  `src/omnicore/` still handle funds too.
+- **How they connect.** The C++ node links to Rust through
+  `rust/crates/mastercoin-consensus-ffi`, a C ABI that lets the node use
+  Rust to verify private transfers when that feature is active. Other Rust
+  tools, including `mastercoin-swap`, talk to a node over JSON-RPC. Mobile
+  uses a separate boundary, `rust/crates/mastercoin-mobile-ffi`.
+- **What Rust does not prevent.** Rust does not prevent logic bugs, and
+  `unsafe` code and FFI boundaries still need care. That is why
+  fund-handling changes need independent QA and negative tests showing that
+  invalid or unauthorized operations are refused.
+
 Building
 --------
 
@@ -310,10 +334,28 @@ before it is merged:
 activation remains parked (activation height at `NEVER_ACTIVATED_BLOCK`,
 fail-closed defaults) may merge on maintainer approval without the
 outside-human approval in item 4, provided the PR states on its face that
-the exception was used and why no outside reviewer was available. The
-exception never applies to an activation, a change to live consensus
-rules, or a change to the activation mechanism itself — those always
-require the outside human, with no exception and no time limit.
+the exception was used and why no outside reviewer was available. This
+exception stays narrow: it never applies to an activation, a change to
+the activation mechanism itself, or any other change to live consensus
+rules.
+
+**Exception — consensus bug fixes after a mainnet replay.** A consensus
+bug fix that only restores the intended behaviour may merge on Lead
+Maintainer approval without the outside-human approval in item 4. For
+example, restoring parity with Omni Core v0.12.0.1, or making every node
+compute the same state from the same chain. All of these are required:
+
+- Items 1–3 above (spec section, spec-derived tests, and signet run)
+  still apply.
+- Two independent QA passes from different lineages (see *Two verdicts
+  for consensus and crypto* below) on the exact head.
+- A full mainnet replay of the change, compared against the reference,
+  with the results in the PR and no unexpected divergence. Any
+  divergence must be the one the fix intends and must be explained.
+- The PR states that this exception is used and why the change qualifies.
+
+New consensus rules, activations, and changes to the activation
+mechanism itself still always need the outside human. This bug-fix exception is the only way to merge a live consensus change without an outside human.
 
 **Two verdicts for consensus and crypto.** A change that touches
 consensus (parsing, validation, balances, or activation) or

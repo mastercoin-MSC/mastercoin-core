@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use mastercoin_swap::btc_rpc::BitcoinRpcClient;
 use mastercoin_swap::daemon::{
-    LiveBtcXmrTakerParams, MakerConfig, MakerLiveBackend, MakerSwapServer, SwapAssetMode,
-    TakerSwapClient,
+    maker_operator_token_hash, LiveBtcXmrTakerParams, MakerConfig, MakerLiveBackend,
+    MakerSwapServer, SwapAssetMode, TakerSwapClient,
 };
 use mastercoin_swap::dleq::{ed_mul_g_ct, ed_point_to_bytes, ed_reduce_mod_l, U256};
 use mastercoin_swap::journal::{
@@ -29,6 +29,11 @@ use mastercoin_wire::hash::sha256;
 use mastercoin_wire::hex;
 
 const REFUSAL: &str = "refuse new mainnet swaps until external audit";
+
+/// Throwaway operator credential so these tests exercise the network
+/// gate itself, past the maker API authentication gate.
+const OPERATOR_TOKEN: &str =
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 struct MockHttpServer {
     addr: String,
@@ -182,6 +187,7 @@ fn maker_config(btc_network: TaprootNetwork, xmr_network: MoneroNetwork) -> Make
         xmr_amount_piconero: 500_000_000_000,
         csv_refund_blocks: 144,
         context: "mastercoin-swap:mainnet-gate-test:v1".to_string(),
+        operator_token_hash: maker_operator_token_hash(OPERATOR_TOKEN).ok(),
     }
 }
 
@@ -451,6 +457,7 @@ fn run_cli_expect_exit(args: &[&str], wait: Duration) -> (bool, String) {
     let bin = env!("CARGO_BIN_EXE_mastercoin-swap");
     let mut child = Command::new(bin)
         .args(args)
+        .env("MASTERCOIN_SWAP_OPERATOR_TOKEN", OPERATOR_TOKEN)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -608,6 +615,7 @@ fn mainnet_journal_record() -> SwapJournalRecord {
         xmr_refund_dest_address: None,
         omni_property: None,
         shielded_swap: None,
+        participant_token_hash: None,
         secrets: SwapJournalSecrets::default(),
     }
 }
@@ -692,12 +700,23 @@ fn recovery_only_maker_runs_on_mainnet_but_cannot_open_or_fund_new_swaps() {
         .to_string();
     assert!(quote_err.contains(REFUSAL), "unexpected error: {quote_err}");
 
-    for path in ["/swap/propose", "/swap/prepare_btc_funding", "/swap/fund_btc", "/swap/lock_shielded"] {
+    // Authenticated as the operator, so each request passes the maker
+    // API authentication gate and it is the new-swap gate that refuses.
+    for (path, body) in [
+        ("/swap/propose", "{}".to_string()),
+        ("/swap/prepare_btc_funding", "{}".to_string()),
+        ("/swap/fund_btc", "{}".to_string()),
+        (
+            "/swap/lock_shielded",
+            format!(r#"{{"proposal_id":"{}"}}"#, "00".repeat(32)),
+        ),
+    ] {
         let resp = raw_http(
             &server.bind_addr,
             &format!(
-                "POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
-                server.bind_addr
+                "POST {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {OPERATOR_TOKEN}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                server.bind_addr,
+                body.len()
             ),
         );
         assert!(
@@ -719,7 +738,7 @@ fn recovery_only_maker_runs_on_mainnet_but_cannot_open_or_fund_new_swaps() {
     let settle_resp = raw_http(
         &server.bind_addr,
         &format!(
-            "POST /swap/settle HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "POST /swap/settle HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {OPERATOR_TOKEN}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             server.bind_addr,
             settle_body.len(),
             settle_body
@@ -737,7 +756,7 @@ fn recovery_only_maker_runs_on_mainnet_but_cannot_open_or_fund_new_swaps() {
     let unknown_resp = raw_http(
         &server.bind_addr,
         &format!(
-            "POST /swap/settle HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "POST /swap/settle HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {OPERATOR_TOKEN}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             server.bind_addr,
             unknown_body.len(),
             unknown_body

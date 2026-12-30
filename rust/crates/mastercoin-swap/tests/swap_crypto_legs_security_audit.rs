@@ -423,6 +423,7 @@ fn sample_journal_record(swap_id: [u8; 32]) -> SwapJournalRecord {
         xmr_refund_dest_address: None,
         omni_property: None,
         shielded_swap: None,
+        participant_token_hash: None,
         secrets: SwapJournalSecrets::default(),
     }
 }

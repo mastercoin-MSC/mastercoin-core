@@ -15,9 +15,12 @@ use std::process::Command;
 use std::thread;
 
 use mastercoin_swap::daemon::{
-    compute_swap_id, compute_swap_id_with_maker_nonce, verify_maker_share_conveyance, MakerConfig,
-    MakerSwapServer, TakerSwapClient,
+    compute_swap_id, compute_swap_id_with_maker_nonce, maker_operator_token_hash,
+    verify_maker_share_conveyance, MakerConfig, MakerSwapServer, TakerSwapClient,
 };
+
+const TEST_OPERATOR_TOKEN: &str =
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 use mastercoin_swap::dleq::{
     ed_mul_g_ct, ed_point_to_bytes, ed_reduce_mod_l, generate_adaptor_secret,
     prove_cross_curve_dleq, DEFAULT_DLEQ_ROUNDS, U256,
@@ -48,6 +51,7 @@ fn test_maker_config() -> MakerConfig {
         xmr_amount_piconero: 500_000_000_000,
         csv_refund_blocks: 144,
         context: "mastercoin-swap:stage-d:test-v1".to_string(),
+        operator_token_hash: maker_operator_token_hash(TEST_OPERATOR_TOKEN).ok(),
     }
 }
 
