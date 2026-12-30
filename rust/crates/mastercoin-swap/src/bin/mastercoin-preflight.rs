@@ -43,7 +43,8 @@ USAGE:\n\
       Stage.Pending early-abort closure, pinned immutable bytecode hash, and BTC refund.\n\
       Requires --btc-locker-pubkey and --evm-depositor-btc-pubkey (33-byte compressed).\n\
       Refund x-only key must differ from Alice, Bob, and T. Presented P2TR addresses\n\
-      that use BIP-327 a_second=1 KeyAgg are refused as incompatible encodings.\n\n\
+      that use BIP-327 a_second=1 KeyAgg are refused as incompatible encodings.\n\
+      Local time is sampled from SystemTime; there is no --now-unix override.\n\n\
   mastercoin-preflight shielded-vault [FLAGS] [--json]\n\
       Verify #306 P2WSH shielded BTC vault via wallet_verify_vault (zero operator-only\n\
       path), pre-broadcast ExitPackage, and unilateral CLTV ExitTx with CPFP anchor.\n\n\
@@ -471,7 +472,6 @@ fn run_btc_usdt_arb(args: &[String]) -> Result<SafetyReceipt, String> {
             "--expected-btc-p2tr",
             "--adaptor-point",
             "--evm-refund-point",
-            "--now-unix",
             "--t0-unix",
             "--t1-unix",
             "--escrow-nonce",
@@ -549,13 +549,6 @@ fn run_btc_usdt_arb(args: &[String]) -> Result<SafetyReceipt, String> {
     let adaptor_point_t = parse_compressed_point(&args.req("--adaptor-point")?, "--adaptor-point")?;
     let evm_refund_point_r =
         parse_compressed_point(&args.req("--evm-refund-point")?, "--evm-refund-point")?;
-    let now_unix: u64 = match args.value("--now-unix") {
-        Some(s) => s.parse().map_err(|_| "invalid --now-unix")?,
-        None => std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(1_800_000_000),
-    };
     let t0_unix: u64 = args.req("--t0-unix")?
         .parse()
         .map_err(|_| "invalid --t0-unix")?;
@@ -603,10 +596,6 @@ fn run_btc_usdt_arb(args: &[String]) -> Result<SafetyReceipt, String> {
         )
     } else if let Some(stage_str) = args.value("--observed-stage") {
         let stage = parse_evm_stage(&stage_str)?;
-        let ts: u64 = args.value("--observed-timestamp")
-            .unwrap_or_else(|| now_unix.to_string())
-            .parse()
-            .map_err(|_| "invalid --observed-timestamp")?;
         let empty_code = args.has("--observed-empty-code");
         let code_hash = match args.value("--observed-code-hash") {
             Some(h) => parse_hex_fixed::<32>(&h, "--observed-code-hash")?,
@@ -618,6 +607,9 @@ fn run_btc_usdt_arb(args: &[String]) -> Result<SafetyReceipt, String> {
                 )
             }
         };
+        let ts: u64 = args.req("--observed-timestamp")?
+            .parse()
+            .map_err(|_| "invalid --observed-timestamp")?;
         Some(ObservedEvmEscrowState::clean_immutable(
             evm_chain_id,
             1,
@@ -650,7 +642,6 @@ fn run_btc_usdt_arb(args: &[String]) -> Result<SafetyReceipt, String> {
         expected_btc_p2tr_address,
         adaptor_point_t,
         evm_refund_point_r,
-        now_unix,
         t0_unix,
         t1_unix,
         escrow_nonce,

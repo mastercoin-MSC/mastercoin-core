@@ -510,3 +510,42 @@ pub fn verify_poseidon2_merkle_batch(
         _ => Err(LedgerError::InvalidStarkProof),
     }
 }
+
+#[cfg(test)]
+mod wave8a_mutation_tests {
+    use super::*;
+
+    #[test]
+    fn wave8a_merkle_air_exhaustive_trace_mutation_audit() {
+        let leaf = [Val::new(11); 8];
+        let sib0 = [Val::new(22); 8];
+        let sib1 = [Val::new(33); 8];
+        let steps = vec![(sib0, false), (sib1, true)];
+        let root = fold_truncated_merkle_path(&leaf, &steps);
+        let openings = [Poseidon2MerkleOpening { leaf, root, steps }];
+        let (claims, trace) = build_merkle_air_trace(&openings).unwrap();
+        let air = Poseidon2MerkleAir::new(&claims).unwrap();
+        let pi_u32 = build_merkle_public_inputs(LedgerNetwork::Regtest, &claims).unwrap();
+        let pi: Vec<Val> = pi_u32.iter().map(|&x| Val::new(x)).collect();
+        p3_air::check_constraints(&air, &trace, &pi);
+
+        let check_reject = |label: &str, f: &dyn Fn(&mut RowMajorMatrix<Val>)| {
+            let mut bad = trace.clone();
+            f(&mut bad);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                p3_air::check_constraints(&air, &bad, &pi);
+            }));
+            assert!(res.is_err(), "UNDER-CONSTRAINED MERKLE AIR CELL: {label}");
+        };
+
+        check_reject("M_IS_RIGHT = 2 (non-bool)", &|m| m.values[0 * MERKLE_AIR_WIDTH + M_IS_RIGHT] = Val::new(2));
+        check_reject("M_IS_RIGHT flipped at step 0", &|m| m.values[0 * MERKLE_AIR_WIDTH + M_IS_RIGHT] = Val::ONE);
+        check_reject("M_CUR tampered at step 0 (MP_CHECK_LEAF)", &|m| m.values[0 * MERKLE_AIR_WIDTH + M_CUR] += Val::ONE);
+        check_reject("M_CUR tampered at step 1 (MP_CHAIN_CUR)", &|m| m.values[5 * MERKLE_AIR_WIDTH + M_CUR] += Val::ONE);
+        check_reject("M_SIB tampered at step 0", &|m| m.values[0 * MERKLE_AIR_WIDTH + M_SIB] += Val::ONE);
+        check_reject("Non-zero capacity injection C_ST[16] on phase 0", &|m| m.values[0 * MERKLE_AIR_WIDTH + C_ST + 16] = Val::ONE);
+        check_reject("Poseidon2 full-round S-box tamper C_AX3", &|m| m.values[0 * MERKLE_AIR_WIDTH + C_AX3] += Val::ONE);
+        check_reject("Poseidon2 phase 4 C_ST root tamper", &|m| m.values[9 * MERKLE_AIR_WIDTH + C_ST] += Val::ONE);
+    }
+}
+

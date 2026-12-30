@@ -19,6 +19,9 @@
 - [ ] Tests derived from the spec
 - [ ] Signet run done, result reported below
 - [ ] Needs approval from at least one human reviewer other than the author and the maintainer before merge
+- [ ] *(Optional)* Consensus bug-fix exception used (Lead Maintainer approval after a mainnet replay — see "Consensus review rule" in CONTRIBUTING.md)
+  - Why this change qualifies: <!-- e.g. restores Omni Core v0.12.0.1 parity -->
+  - Mainnet replay results: <!-- compared against the reference; explain any intended divergence -->
 
 ### Verification & Test Counts
 <!-- Paste the exact commands run and pass/skip counts on this PR's head SHA (e.g. `cargo test --release --manifest-path rust/Cargo.toml`, `make check`, `test_runner.py`). -->

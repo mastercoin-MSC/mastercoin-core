@@ -1,4 +1,8 @@
 //! Full-duplex settlement state machine.
+//!
+//! This is an in-memory lifecycle. It does not verify Bitcoin, Mastercoin, or
+//! external-rail settlement, and a `Finalized` intent is not proof that value
+//! moved on chain.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -89,7 +93,8 @@ impl SettlementIntent {
             || params.destination != params.request.destination
         {
             return Err(RouterError::PolicyRejected {
-                reason: "settlement assets and destination must match the quote request".to_string(),
+                reason: "settlement assets and destination must match the quote request"
+                    .to_string(),
             });
         }
         if params.trustless_only != params.request.trustless_only {
@@ -446,7 +451,12 @@ mod tests {
         .unwrap()
     }
 
-    fn open_xmr_btc(mode: SettlementMode, bond: u128, preimage: &[u8], timeout: u64) -> SettlementIntent {
+    fn open_xmr_btc(
+        mode: SettlementMode,
+        bond: u128,
+        preimage: &[u8],
+        timeout: u64,
+    ) -> SettlementIntent {
         let source = AssetId::new(Rail::Monero, "XMR", true).unwrap();
         let target = AssetId::new(Rail::BitcoinL1, "BTC", true).unwrap();
         let dest = btc_dest();

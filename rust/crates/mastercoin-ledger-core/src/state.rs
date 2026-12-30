@@ -196,22 +196,128 @@ impl LedgerState {
         Self::replay_inner(wal_bytes, network, Some(private))
     }
 
+    /// Replay like `replay_for_network_with_private`, also returning
+    /// the WAL in current format: any #767 legacy settle record is
+    /// rewritten with the nullifiers of the unsettled entry it
+    /// settled, so a snapshot persisted after a legacy restore is
+    /// byte-identical to one written by a current build. WALs that
+    /// are already current come back byte-for-byte unchanged.
+    pub fn replay_for_network_with_private_canonical(
+        wal_bytes: &[u8],
+        network: LedgerNetwork,
+        private: &dyn PrivateProofVerifier,
+    ) -> Result<(LedgerState, Vec<u8>), LedgerError> {
+        Self::replay_inner_canonical(wal_bytes, network, Some(private))
+    }
+
     fn replay_inner(
         wal_bytes: &[u8],
         network: LedgerNetwork,
         private: Option<&dyn PrivateProofVerifier>,
     ) -> Result<LedgerState, LedgerError> {
+        Ok(Self::replay_inner_canonical(wal_bytes, network, private)?.0)
+    }
+
+    fn replay_inner_canonical(
+        wal_bytes: &[u8],
+        network: LedgerNetwork,
+        private: Option<&dyn PrivateProofVerifier>,
+    ) -> Result<(LedgerState, Vec<u8>), LedgerError> {
         let mut state = Self::with_network(network);
+        let mut canonical = Vec::with_capacity(wal_bytes.len());
         let mut offset = 0usize;
         while offset < wal_bytes.len() {
             let (record, used) = WalRecord::decode(&wal_bytes[offset..])?;
             if used == 0 {
                 return Err(LedgerError::WalTruncated);
             }
-            state.apply_record(&record, private)?;
+            match &record {
+                WalRecord::PrivateUnshieldSettledLegacy {
+                    account,
+                    asset,
+                    amount,
+                } => {
+                    let pos = state.resolve_legacy_unshield_settle(account, asset, amount)?;
+                    let entry = state.unsettled_unshields[pos];
+                    let current = WalRecord::PrivateUnshieldSettled {
+                        account: *account,
+                        asset: *asset,
+                        amount: *amount,
+                        nullifiers: [entry.3, entry.4],
+                    };
+                    let encoded = current.encode()?;
+                    state.apply_record(&record, private)?;
+                    canonical.extend_from_slice(&encoded);
+                }
+                _ => {
+                    state.apply_record(&record, private)?;
+                    canonical.extend_from_slice(&wal_bytes[offset..offset + used]);
+                }
+            }
             offset += used;
         }
-        Ok(state)
+        Ok((state, canonical))
+    }
+
+    /// Legacy settle rule (the #767 build's): the first unsettled
+    /// Unshield matching `(account, asset, amount)`. Chosen because
+    /// it is the only rule the writing build could have meant — it
+    /// recorded nothing else — and because entry order is apply
+    /// order, so it is deterministic. Fails closed when no entry
+    /// matches, or when matching entries differ in nullifiers
+    /// (settling any one of them would be a guess the record
+    /// cannot justify).
+    fn resolve_legacy_unshield_settle(
+        &self,
+        account: &AccountId,
+        asset: &AssetId,
+        amount: &Amount,
+    ) -> Result<usize, LedgerError> {
+        let mut first: Option<usize> = None;
+        let mut pair: Option<([u8; 32], [u8; 32])> = None;
+        for (i, u) in self.unsettled_unshields.iter().enumerate() {
+            if u.0 != *account || u.1 != *asset || u.2 != *amount {
+                continue;
+            }
+            match pair {
+                None => {
+                    first = Some(i);
+                    pair = Some((u.3, u.4));
+                }
+                Some(p) if p != (u.3, u.4) => {
+                    return Err(LedgerError::InvalidPrivateStatement);
+                }
+                _ => {}
+            }
+        }
+        first.ok_or(LedgerError::InvalidPrivateStatement)
+    }
+
+    /// Shared settle mutation for current and legacy settle
+    /// records: debit the Unshield credit and burn the reserve.
+    fn apply_unshield_settle_at(
+        &mut self,
+        pos: usize,
+        account: &AccountId,
+        asset: AssetId,
+        amount: Amount,
+    ) -> Result<(), LedgerError> {
+        if amount == 0 {
+            return Err(LedgerError::ZeroAmount);
+        }
+        let balance = self.balance_of(account, asset);
+        if balance < amount {
+            return Err(LedgerError::InsufficientBalance);
+        }
+        let new_reserve = self.burn_reserve(asset, amount)?;
+        self.unsettled_unshields.remove(pos);
+        self.balances.insert((*account, asset), balance - amount);
+        self.reserve.insert(asset, new_reserve);
+        // Counted like the live path: replayed state must keep
+        // the same UnwindEpoch guard ([743-F5]).
+        self.transitions_in_current_epoch =
+            self.transitions_in_current_epoch.saturating_add(1);
+        Ok(())
     }
 
     fn check_nonce(&self, account: &AccountId, got: Nonce) -> Result<Nonce, LedgerError> {
@@ -1622,22 +1728,18 @@ impl LedgerState {
                             && u.4 == nullifiers[1]
                     })
                     .ok_or(LedgerError::InvalidPrivateStatement)?;
-                if *amount == 0 {
-                    return Err(LedgerError::ZeroAmount);
-                }
-                let balance = self.balance_of(account, *asset);
-                if balance < *amount {
-                    return Err(LedgerError::InsufficientBalance);
-                }
-                let new_reserve = self.burn_reserve(*asset, *amount)?;
-                self.unsettled_unshields.remove(pos);
-                self.balances.insert((*account, *asset), balance - amount);
-                self.reserve.insert(*asset, new_reserve);
-                // Counted like the live path: replayed state must keep
-                // the same UnwindEpoch guard ([743-F5]).
-                self.transitions_in_current_epoch =
-                    self.transitions_in_current_epoch.saturating_add(1);
-                Ok(())
+                self.apply_unshield_settle_at(pos, account, *asset, *amount)
+            }
+            WalRecord::PrivateUnshieldSettledLegacy {
+                account,
+                asset,
+                amount,
+            } => {
+                // #767 rule: settle by (account, asset, amount)
+                // alone, failing closed on no match or on
+                // ambiguous matches (see resolve_legacy_*).
+                let pos = self.resolve_legacy_unshield_settle(account, asset, amount)?;
+                self.apply_unshield_settle_at(pos, account, *asset, *amount)
             }
         }
     }
@@ -2205,6 +2307,302 @@ mod tests {
         let mut d = [0u8; 32];
         d[31] = seed.max(1);
         d
+    }
+
+    /// Builds PegIn + Shield + Transfer + `unshields` through the
+    /// live path and returns (live state, WAL bytes, last Unshield
+    /// statement). No settle record is appended; callers add the
+    /// current or legacy settle encoding themselves.
+    fn build_private_wal_for_legacy_test(
+        unshields: &[(u64, u8)],
+    ) -> (LedgerState, Vec<u8>, PrivateTransferStatement) {
+        struct AcceptDep;
+        impl DepositVerifier for AcceptDep {
+            fn verify_deposit(&self, _: &DepositProof) -> Result<(), LedgerError> {
+                Ok(())
+            }
+        }
+        struct ByteWal<'a>(&'a mut Vec<u8>);
+        impl WalSink for ByteWal<'_> {
+            fn append(&mut self, record: &WalRecord) -> Result<(), LedgerError> {
+                self.0.extend_from_slice(&record.encode()?);
+                Ok(())
+            }
+        }
+        let alice = [0x11u8; 33];
+        let asset = 1u32;
+        let mut state = LedgerState::with_network(LedgerNetwork::Regtest);
+        let mut wal_bytes = Vec::new();
+        let dep = DepositProof {
+            deposit_id: [0x66; 36],
+            account: alice,
+            asset,
+            amount: 1_000,
+            l1_height: 10,
+            l1_confirmations: MIN_L1_CONFIRMATIONS,
+        };
+        state
+            .apply_transition_with_private(
+                &Transition::PegInCredit { proof: dep, exit_precommitment: None },
+                &AcceptSigs,
+                &AcceptDep,
+                &NoExits,
+                &AcceptPrivate,
+                &mut ByteWal(&mut wal_bytes),
+            )
+            .expect("peg-in");
+        let (_, _, root0) = state.tree_snapshot(&AcceptPrivate).expect("root0");
+        let shield = PrivateTransfer {
+            statement: PrivateTransferStatement {
+                asset,
+                mode: PrivateDeltaMode::Shield,
+                delta_amount: 500,
+                bound_account: Some(alice),
+                merkle_root: root0,
+                nullifiers: [canonical_digest(41), canonical_digest(42)],
+                new_commitments: [canonical_digest(43), canonical_digest(44)],
+            },
+            shield_auth: Some(crate::types::ShieldAuth {
+                from: alice,
+                nonce: 0,
+                signature: [0u8; 64],
+            }),
+            stark_proof: vec![1u8; 8],
+            encrypted_memos: Vec::new(),
+        };
+        state
+            .apply_transition_with_private(
+                &Transition::PrivateTransfer(shield),
+                &AcceptSigs,
+                &AcceptDep,
+                &NoExits,
+                &AcceptPrivate,
+                &mut ByteWal(&mut wal_bytes),
+            )
+            .expect("shield");
+        let root1 = state.current_note_root().expect("root1");
+        let transfer = PrivateTransfer {
+            statement: PrivateTransferStatement {
+                asset,
+                mode: PrivateDeltaMode::Transfer,
+                delta_amount: 0,
+                bound_account: None,
+                merkle_root: root1,
+                nullifiers: [canonical_digest(45), canonical_digest(46)],
+                new_commitments: [canonical_digest(47), canonical_digest(48)],
+            },
+            shield_auth: None,
+            stark_proof: vec![2u8; 8],
+            encrypted_memos: Vec::new(),
+        };
+        state
+            .apply_transition_with_private(
+                &Transition::PrivateTransfer(transfer),
+                &AcceptSigs,
+                &AcceptDep,
+                &NoExits,
+                &AcceptPrivate,
+                &mut ByteWal(&mut wal_bytes),
+            )
+            .expect("private transfer");
+        let mut last_statement = None;
+        for (i, (amount, seed)) in unshields.iter().enumerate() {
+            let root = state.current_note_root().expect("unshield root");
+            let pt = PrivateTransfer {
+                statement: PrivateTransferStatement {
+                    asset,
+                    mode: PrivateDeltaMode::Unshield,
+                    delta_amount: *amount,
+                    bound_account: Some(alice),
+                    merkle_root: root,
+                    nullifiers: [canonical_digest(*seed), canonical_digest(seed + 1)],
+                    new_commitments: [
+                        canonical_digest(seed + 2),
+                        canonical_digest(seed + 3),
+                    ],
+                },
+                shield_auth: None,
+                stark_proof: vec![3u8 + i as u8; 8],
+                encrypted_memos: Vec::new(),
+            };
+            last_statement = Some(pt.statement.clone());
+            state
+                .apply_transition_with_private(
+                    &Transition::PrivateTransfer(pt),
+                    &AcceptSigs,
+                    &AcceptDep,
+                    &NoExits,
+                    &AcceptPrivate,
+                    &mut ByteWal(&mut wal_bytes),
+                )
+                .expect("unshield");
+        }
+        (state, wal_bytes, last_statement.expect("at least one unshield"))
+    }
+
+    #[test]
+    fn legacy_767_unshield_settled_wal_restores_like_current_format() {
+        let alice = [0x11u8; 33];
+        let asset = 1u32;
+        let (live, base_wal, unshield_stmt) =
+            build_private_wal_for_legacy_test(&[(200, 51)]);
+        // Current-format WAL: settle through the live path record.
+        let mut live_settled = live.clone();
+        struct ByteWal<'a>(&'a mut Vec<u8>);
+        impl WalSink for ByteWal<'_> {
+            fn append(&mut self, record: &WalRecord) -> Result<(), LedgerError> {
+                self.0.extend_from_slice(&record.encode()?);
+                Ok(())
+            }
+        }
+        let mut current_wal = base_wal.clone();
+        live_settled
+            .settle_private_unshield(&unshield_stmt, &mut ByteWal(&mut current_wal))
+            .expect("live settle");
+        // #767-era WAL: same settle without nullifiers (framed 47).
+        let legacy_record = WalRecord::PrivateUnshieldSettledLegacy {
+            account: alice,
+            asset,
+            amount: 200,
+        };
+        let legacy_bytes = legacy_record.encode().expect("encode legacy");
+        assert_eq!(
+            u32::from_be_bytes(legacy_bytes[0..4].try_into().unwrap()),
+            47,
+            "legacy settle framed length must be 47"
+        );
+        let mut legacy_wal = base_wal.clone();
+        legacy_wal.extend_from_slice(&legacy_bytes);
+
+        let legacy_state = LedgerState::replay_for_network_with_private(
+            &legacy_wal,
+            LedgerNetwork::Regtest,
+            &AcceptPrivate,
+        )
+        .expect("legacy WAL must restore");
+        let current_state = LedgerState::replay_for_network_with_private(
+            &current_wal,
+            LedgerNetwork::Regtest,
+            &AcceptPrivate,
+        )
+        .expect("current WAL must restore");
+        for (label, s) in [("legacy", &legacy_state), ("current", &current_state)] {
+            assert_eq!(s.shielded_supply(asset), 300, "{label} supply");
+            assert_eq!(s.note_count(), 6, "{label} note count");
+            assert_eq!(s.balance_of(&alice, asset), 500, "{label} balance");
+            assert_eq!(s.reserve(asset), 800, "{label} reserve");
+            assert_eq!(
+                s.state_commitment().expect("commitment"),
+                live_settled.state_commitment().expect("live commitment"),
+                "{label} commitment must equal live settled state"
+            );
+        }
+        assert_eq!(
+            legacy_state.state_commitment().expect("legacy c"),
+            current_state.state_commitment().expect("current c")
+        );
+
+        // Canonical replay upgrades the legacy record: the WAL a
+        // restore persists next is byte-identical to current format.
+        let (canon_state, canonical) =
+            LedgerState::replay_for_network_with_private_canonical(
+                &legacy_wal,
+                LedgerNetwork::Regtest,
+                &AcceptPrivate,
+            )
+            .expect("canonical legacy replay");
+        assert_eq!(canonical, current_wal);
+        assert_eq!(
+            canon_state.state_commitment().expect("canon c"),
+            current_state.state_commitment().expect("current c")
+        );
+        // An already-current WAL canonicalizes to itself.
+        let (_, canonical_current) =
+            LedgerState::replay_for_network_with_private_canonical(
+                &current_wal,
+                LedgerNetwork::Regtest,
+                &AcceptPrivate,
+            )
+            .expect("canonical current replay");
+        assert_eq!(canonical_current, current_wal);
+
+        // Bad checksum on the legacy record is refused.
+        let mut bad_checksum = legacy_wal.clone();
+        *bad_checksum.last_mut().unwrap() ^= 0x01;
+        assert!(LedgerState::replay_for_network_with_private(
+            &bad_checksum,
+            LedgerNetwork::Regtest,
+            &AcceptPrivate
+        )
+        .is_err());
+        // A legacy settle with no matching unsettled Unshield is refused.
+        let mut no_match_wal = base_wal.clone();
+        no_match_wal.extend_from_slice(
+            &WalRecord::PrivateUnshieldSettledLegacy {
+                account: alice,
+                asset,
+                amount: 999,
+            }
+            .encode()
+            .expect("encode no-match legacy"),
+        );
+        assert!(matches!(
+            LedgerState::replay_for_network_with_private(
+                &no_match_wal,
+                LedgerNetwork::Regtest,
+                &AcceptPrivate
+            ),
+            Err(LedgerError::InvalidPrivateStatement)
+        ));
+        // A truncated legacy record is refused.
+        let truncated = &legacy_wal[..legacy_wal.len() - 1];
+        assert!(LedgerState::replay_for_network_with_private(
+            truncated,
+            LedgerNetwork::Regtest,
+            &AcceptPrivate
+        )
+        .is_err());
+        // Any other length for tag 0x0a is refused: a hand-built
+        // 48-byte framed legacy record does not decode.
+        let mut malformed = legacy_bytes.clone();
+        malformed[3] = 48; // framed length 48, body unchanged
+        malformed.insert(10, 0);
+        let mut malformed_wal = base_wal.clone();
+        malformed_wal.extend_from_slice(&malformed);
+        assert!(LedgerState::replay_for_network_with_private(
+            &malformed_wal,
+            LedgerNetwork::Regtest,
+            &AcceptPrivate
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn legacy_settle_with_ambiguous_unsettled_unshields_fails_closed() {
+        let alice = [0x11u8; 33];
+        // Two unsettled Unshields, same account/asset/amount (100),
+        // different nullifiers: a legacy record cannot say which
+        // one it settled, so replay must refuse rather than guess.
+        let (_live, base_wal, _stmt) =
+            build_private_wal_for_legacy_test(&[(100, 51), (100, 61)]);
+        let mut legacy_wal = base_wal;
+        legacy_wal.extend_from_slice(
+            &WalRecord::PrivateUnshieldSettledLegacy {
+                account: alice,
+                asset: 1,
+                amount: 100,
+            }
+            .encode()
+            .expect("encode ambiguous legacy"),
+        );
+        assert!(matches!(
+            LedgerState::replay_for_network_with_private(
+                &legacy_wal,
+                LedgerNetwork::Regtest,
+                &AcceptPrivate
+            ),
+            Err(LedgerError::InvalidPrivateStatement)
+        ));
     }
 
     /// Exit-guarantee invariant: once `note_count` reaches `NOTE_TREE_ENTRY_CAP`,

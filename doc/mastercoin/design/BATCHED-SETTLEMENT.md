@@ -1,5 +1,16 @@
 # Batched settlement on Bitcoin: can Mastercoin be Bitcoin's Arbitrum? (issue #381)
 
+> **TL;DR — Spec at a Glance**
+>
+> | Field | Summary |
+> |---|---|
+> | **Purpose** | Evaluates how Mastercoin can deliver private, sponsor-subsidized zero-user-fee transfers with on-demand L1 settlement under 2 vB/transfer at batch 1,000, and states where Bitcoin's limits block BTC itself. |
+> | **Status** | Design specification (not activated or audited on mainnet); off-chain sequencer/aggregator prototype built in Rust (`mastercoin-batcher`), while BTC unilateral exit remains blocked on `#306`. |
+> | **Activation / Gate** | Off-chain batcher uses standard Bitcoin `OP_RETURN` anchors (zero L1 consensus changes); consensus-enforced private proof verification is gated by `FEATURE_PRIVATE_TRANSFER = 26` (`NEVER_ACTIVATED_BLOCK` on mainnet, `0` on signet/regtest). |
+> | **Wire / Surface** | `MCB1` L1 batch-anchor `OP_RETURN` commitments, off-chain Merkle inclusion proofs, and Plonky3 batch/private proof envelopes. |
+> | **Code Entrypoints** | [`rust/crates/mastercoin-batcher/src/aggregator.rs`](../../../rust/crates/mastercoin-batcher/src/aggregator.rs), [`rust/crates/mastercoin-batcher/src/sequencer.rs`](../../../rust/crates/mastercoin-batcher/src/sequencer.rs), [`rust/crates/mastercoin-stark/`](../../../rust/crates/mastercoin-stark/) |
+> | **Read Next** | [SHIELDED-CONSENSUS-POOL.md](SHIELDED-CONSENSUS-POOL.md), [../STARK-BATCHING-DESIGN.md](../STARK-BATCHING-DESIGN.md) |
+
 **DESIGN — not built, not activated, not audited.** No code is authorised
 by this document. Effort and cost figures marked *estimate* are computed
 estimates, not measurements. Nothing here changes v0.12.0.1 consensus

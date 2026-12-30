@@ -10,6 +10,8 @@ Zero-dependency stdlib Python 3.9+ tool that decodes:
      recipient reference output (`highest-vout` spendable non-OP_RETURN output,
      explicitly skipping `ExodusAddress` mainnet/testnet P2PKH scripts) so
      wallet builders immediately spot misrouted change outputs.
+  4. #751 Taproot MCPT shielded carriers in input 0's witness (offline decode
+     only, no proof/signature verification; proof and memo bytes never emitted).
 
 Supported Mastercoin/Omni message types:
   - Type 0  (SimpleSend; v0 standard + v1 reversible)
@@ -33,6 +35,20 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 MAX_CLASS_C_SCRIPT_BYTES = 83
 MAX_CLASS_C_DATA_BYTES = 80
+
+# MCPT shielded carrier (#751), mirroring rust wire.rs / privatetransfer.cpp caps.
+MCPT_MAGIC = b"MCPT"
+MCPT_VERSION = 1
+MAX_MCPT_MEMO_BYTES = 512
+MAX_MCPT_PROOF_BYTES = 262_144
+MAX_MCPT_WIRE_BYTES = 262_144 + 512 + 1024
+MCPT_SLICE_BYTES = 520
+MCPT_NETWORKS = {0: "mainnet", 1: "testnet", 2: "signet", 3: "regtest"}
+MCPT_MODES = {0: "Private Transfer", 1: "Shield", 2: "Unshield"}
+
+
+class ShieldedCarrierError(ValueError):
+    """Malformed MCPT candidate carrier; fails closed even in auto mode."""
 
 EXODUS_MAINNET_SPK = bytes.fromhex("76a914946cb2e08075bcbaf157e47bcb67eb2b2339d24288ac")
 EXODUS_TESTNET_SPK = bytes.fromhex("76a914643ce12b1590633077b8620316f43a9362ef18e588ac")
@@ -327,6 +343,209 @@ def _read_varint(buf: bytes, pos: int) -> Tuple[int, int]:
     return struct.unpack_from("<Q", buf, pos)[0], pos + 8
 
 
+def _parse_mcpt_push(leaf: bytes, pos: int) -> Tuple[int, int]:
+    """Canonical minimal push at pos -> (data_len, header_len), mirroring ParsePush."""
+    if pos >= len(leaf):
+        raise ShieldedCarrierError("MCPT: truncated push opcode")
+    b = leaf[pos]
+    if 1 <= b <= 75:
+        return b, 1
+    if b == 0x4C:  # OP_PUSHDATA1
+        if pos + 1 >= len(leaf):
+            raise ShieldedCarrierError("MCPT: truncated OP_PUSHDATA1")
+        length = leaf[pos + 1]
+        if length < 76:
+            raise ShieldedCarrierError("MCPT: non-minimal OP_PUSHDATA1")
+        return length, 2
+    if b == 0x4D:  # OP_PUSHDATA2
+        if pos + 2 >= len(leaf):
+            raise ShieldedCarrierError("MCPT: truncated OP_PUSHDATA2")
+        length = leaf[pos + 1] | (leaf[pos + 2] << 8)
+        if length < 256:
+            raise ShieldedCarrierError("MCPT: non-minimal OP_PUSHDATA2")
+        return length, 3
+    raise ShieldedCarrierError(f"MCPT: non-push opcode 0x{b:02x} in envelope")
+
+
+def _leaf_starts_with_mcpt(leaf: bytes) -> bool:
+    if len(leaf) < 2 or leaf[0] != 0x00 or leaf[1] != 0x63:  # OP_0 OP_IF
+        return False
+    try:
+        length, hdr = _parse_mcpt_push(leaf, 2)
+    except ShieldedCarrierError:
+        return False
+    start = 2 + hdr
+    return length >= 4 and start + 4 <= len(leaf) and leaf[start : start + 4] == MCPT_MAGIC
+
+
+def extract_mcpt_wire(leaf: bytes) -> Tuple[bytes, bytes]:
+    """ExtractPrivateTransferWire mirror -> (wire, xonly_key)."""
+    if len(leaf) < 2 + 1 + 1 + 1 + 32 + 1 or leaf[0] != 0x00 or leaf[1] != 0x63:
+        raise ShieldedCarrierError("MCPT: leaf does not start with OP_0 OP_IF envelope")
+    pos = 2
+    slices: List[Tuple[int, int]] = []
+    while True:
+        if pos >= len(leaf):
+            raise ShieldedCarrierError("MCPT: unterminated envelope (missing OP_ENDIF)")
+        if leaf[pos] == 0x68:  # OP_ENDIF
+            pos += 1
+            break
+        length, hdr = _parse_mcpt_push(leaf, pos)
+        if length == 0 or length > MCPT_SLICE_BYTES:
+            raise ShieldedCarrierError(f"MCPT: push length {length} exceeds 520 bytes")
+        start = pos + hdr
+        if start > len(leaf) or length > len(leaf) - start:
+            raise ShieldedCarrierError("MCPT: truncated push data")
+        slices.append((start, length))
+        pos = start + length
+    if not slices:
+        raise ShieldedCarrierError("MCPT: envelope has no pushes")
+    for start, length in slices[:-1]:
+        if length != MCPT_SLICE_BYTES:
+            raise ShieldedCarrierError("MCPT: non-final push slice is not exactly 520 bytes")
+    if pos + 34 != len(leaf) or leaf[pos] != 0x20 or leaf[pos + 33] != 0xAC:
+        raise ShieldedCarrierError("MCPT: leaf must end with <32-byte key> OP_CHECKSIG")
+    xonly = leaf[pos + 1 : pos + 33]
+    # Bound total size while reassembling, before joining.
+    total = 0
+    for _, length in slices:
+        total += length
+        if total > MAX_MCPT_WIRE_BYTES:
+            raise ShieldedCarrierError("MCPT: wire exceeds maximum carrier size")
+    wire = b"".join(leaf[start : start + length] for start, length in slices)
+    return wire, xonly
+
+
+class _WireReader:
+    def __init__(self, buf: bytes) -> None:
+        self.buf = buf
+        self.pos = 0
+
+    def take(self, n: int) -> bytes:
+        # Check the bound against remaining bytes before slicing.
+        if n < 0 or n > len(self.buf) - self.pos:
+            raise ShieldedCarrierError("MCPT: truncated wire")
+        out = self.buf[self.pos : self.pos + n]
+        self.pos += n
+        return out
+
+    def u8(self) -> int:
+        return self.take(1)[0]
+
+    def u16(self) -> int:
+        return struct.unpack(">H", self.take(2))[0]
+
+    def u32(self) -> int:
+        return struct.unpack(">I", self.take(4))[0]
+
+    def u64(self) -> int:
+        return struct.unpack(">Q", self.take(8))[0]
+
+
+def decode_mcpt_wire(wire: bytes) -> Dict[str, Any]:
+    """Decode an MCPT wire (wire.rs layout, big-endian). Never returns proof/memo bytes."""
+    if len(wire) > MAX_MCPT_WIRE_BYTES:
+        raise ShieldedCarrierError("MCPT: wire exceeds maximum carrier size")
+    r = _WireReader(wire)
+    if r.take(4) != MCPT_MAGIC:
+        raise ShieldedCarrierError("MCPT: bad magic")
+    version = r.u8()
+    if version != MCPT_VERSION:
+        raise ShieldedCarrierError(f"MCPT: unsupported version {version}")
+    network = r.u8()
+    if network not in MCPT_NETWORKS:
+        raise ShieldedCarrierError(f"MCPT: unknown network tag {network}")
+    asset = r.u32()
+    mode = r.u8()
+    if mode not in MCPT_MODES:
+        raise ShieldedCarrierError(f"MCPT: unknown mode {mode}")
+    delta = r.u64()
+    bound_flag = r.u8()
+    if bound_flag not in (0, 1):
+        raise ShieldedCarrierError(f"MCPT: bad bound_flag {bound_flag}")
+    bound_account = r.take(33).hex() if bound_flag else None
+    merkle_root = r.take(32).hex()
+    nullifiers = [r.take(32).hex(), r.take(32).hex()]
+    new_commitments = [r.take(32).hex(), r.take(32).hex()]
+    shield_flag = r.u8()
+    if shield_flag not in (0, 1):
+        raise ShieldedCarrierError(f"MCPT: bad shield_flag {shield_flag}")
+    shield_auth: Optional[Dict[str, Any]] = None
+    if shield_flag:
+        from_account = r.take(33).hex()
+        nonce = r.u64()
+        r.take(64)  # signature: consumed for framing, never emitted
+        shield_auth = {"from": from_account, "nonce": nonce}
+    memo_len = r.u16()
+    if memo_len > MAX_MCPT_MEMO_BYTES:
+        raise ShieldedCarrierError(f"MCPT: memo_len {memo_len} exceeds {MAX_MCPT_MEMO_BYTES}")
+    if memo_len > len(wire) - r.pos:
+        raise ShieldedCarrierError("MCPT: memo_len beyond remaining bytes")
+    r.take(memo_len)  # encrypted memo: length only, never emitted
+    proof_len = r.u32()
+    if proof_len > MAX_MCPT_PROOF_BYTES:
+        raise ShieldedCarrierError(f"MCPT: proof_len {proof_len} exceeds {MAX_MCPT_PROOF_BYTES}")
+    if proof_len > len(wire) - r.pos:
+        raise ShieldedCarrierError("MCPT: proof_len beyond remaining bytes")
+    r.take(proof_len)  # proof: length only, never emitted
+    if r.pos != len(wire):
+        raise ShieldedCarrierError("MCPT: trailing bytes after proof")
+    return {
+        "magic": "MCPT",
+        "version": version,
+        "network": network,
+        "network_name": MCPT_NETWORKS[network],
+        "property": asset,
+        "mode": mode,
+        "mode_name": MCPT_MODES[mode],
+        "delta_raw": delta,
+        "delta": f"{delta // 100_000_000}.{delta % 100_000_000:08d}",
+        "bound_account": bound_account,
+        "merkle_root": merkle_root,
+        "nullifiers": nullifiers,
+        "new_commitments": new_commitments,
+        "shield_auth": shield_auth,
+        "memo_len": memo_len,
+        "proof_len": proof_len,
+        "wire_bytes": len(wire),
+        "consensus_verdict": "not checked: offline decode only",
+    }
+
+
+# Backwards-friendly alias matching the output object name.
+decode_shielded_mcpt_wire = decode_mcpt_wire
+
+
+def _decode_shielded_carrier(witnesses: List[List[bytes]]) -> Optional[Dict[str, Any]]:
+    """Inspect input 0's witness for an MCPT carrier; None when not a candidate."""
+    if not witnesses or not witnesses[0]:
+        return None
+    stack = witnesses[0]
+    if len(stack) < 2:
+        return None
+    annex = bool(stack[-1]) and stack[-1][0] == 0x50
+    leaf_index = len(stack) - 3 if annex else len(stack) - 2
+    if leaf_index < 0:
+        return None
+    leaf = stack[leaf_index]
+    if not _leaf_starts_with_mcpt(leaf):
+        return None
+    # Candidate found: mirror ProcessPrivateTransfer's exact-witness refusals.
+    if annex:
+        raise ShieldedCarrierError("MCPT: annexed carrier witness refused")
+    if len(stack) != 3:
+        raise ShieldedCarrierError("MCPT: witness must be exactly [signature, leaf, control block]")
+    if len(stack[0]) != 64:
+        raise ShieldedCarrierError("MCPT: signature must be 64 bytes")
+    control = stack[2]
+    if len(control) != 33 or (control[0] & 0xFE) != 0xC0:
+        raise ShieldedCarrierError("MCPT: control block must be 33 bytes, tapscript 0xc0")
+    wire, xonly = extract_mcpt_wire(leaf)
+    if control[1:] != xonly:
+        raise ShieldedCarrierError("MCPT: control block key does not match leaf key")
+    return decode_mcpt_wire(wire)
+
+
 def decode_bitcoin_tx(raw_tx: bytes) -> Dict[str, Any]:
     """Parse a serialized Bitcoin tx (legacy or SegWit) and extract Mastercoin Class C data."""
     if len(raw_tx) < 10:
@@ -403,14 +622,20 @@ def decode_bitcoin_tx(raw_tx: bytes) -> Dict[str, Any]:
             reference_vout = vout
             reference_spk_hex = spk.hex()
 
+    witnesses: List[List[bytes]] = []
     if is_segwit:
         for _ in range(vin_count):
             wit_items, pos = _read_varint(raw_tx, pos)
+            stack: List[bytes] = []
             for _ in range(wit_items):
                 item_len, pos = _read_varint(raw_tx, pos)
                 if pos + item_len > len(raw_tx):
                     raise ValueError("truncated witness item")
+                stack.append(raw_tx[pos : pos + item_len])
                 pos += item_len
+            witnesses.append(stack)
+
+    shielded_mcpt_carrier = _decode_shielded_carrier(witnesses)
 
     if pos + 4 != len(raw_tx):
         raise ValueError(f"trailing or truncated bytes at locktime (pos={pos}, len={len(raw_tx)})")
@@ -427,6 +652,7 @@ def decode_bitcoin_tx(raw_tx: bytes) -> Dict[str, Any]:
         "class_c_reference_script_pubkey_hex": reference_spk_hex,
         "exodus_skipped_vouts": exodus_skipped_vouts,
         "class_c_payloads": class_c_payloads,
+        "shielded_mcpt_carrier": shielded_mcpt_carrier,
         "outputs": outputs,
     }
 
@@ -458,6 +684,8 @@ def inspect_hex(raw_hex: str, mode: str = "auto") -> Dict[str, Any]:
         return dec
     try:
         return decode_bitcoin_tx(raw)
+    except ShieldedCarrierError:
+        raise  # malformed MCPT candidate fails closed, never a payload fallback
     except ValueError:
         dec = decode_omni_payload(raw)
         dec["mode"] = "raw_payload"

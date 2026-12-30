@@ -1,0 +1,462 @@
+#!/usr/bin/env python3
+"""Unit tests for contrib/signet-verifier/verifier.py covering all 26 active
+Omni/Mastercoin transaction types from the 30 Dec 2026 public Signet sweep
+(blocks 337475-337479), DEx Purchase summary formatting, indivisible NFT
+Grant formatting, and regressions for MCPR1, Pegged (54-pegged, 57-62), and
+shielded MCPT decoding.
+"""
+
+import importlib.util
+from pathlib import Path
+import struct
+import unittest
+
+
+def _load_verifier():
+    path = Path(__file__).resolve().parent / "verifier.py"
+    spec = importlib.util.spec_from_file_location("signet_verifier", path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# Real Class C OP_RETURN payloads confirmed on public Bitcoin Signet
+# in blocks 337475-337479 (30 Dec 2026 all-types sweep).
+SIGNET_SWEEP_PAYLOADS = {
+    0: (
+        "4282e0187d11ba65437d83bb26ff952b2879e144c54b7f3293ace08e8b62e2e0",
+        "000000000000000300000002540be400",
+    ),
+    3: (
+        "8870c006543d9b529a5a5d04e9fb357b7501c1a38f6d19f5ad8c7f33078f78b4",
+        "0000000300000004000000003b9aca00",
+    ),
+    4: (
+        "ee44672357ef4ea46ed88494383a643450c34b22afc8bf022dd68e05145e4f6e",
+        "0000000401",
+    ),
+    5: (
+        "ce9abe330da78dc1224f1554ca466d47137588143bb46077470a880afd6318da",
+        "000000050000000600000000000000020000000000000002",
+    ),
+    7: (
+        "df5f417056d07c55b99c0e51eafe3b759ea8b7caa2f41c66b3b4803b6f31aa27",
+        "0000000700000004030100000002540be4000200000002540be4000300000002540be400",
+    ),
+    20: (
+        "bc7379eb2557d9853eff6fc6a885568b9cd0f4e658872292f18261429147a834",
+        "0001001400000004000000003b9aca00000000000000271014000000000000012c01",
+    ),
+    22: (
+        "162376ac0b2e4ef5514acdd2cb3d76c19c43b3a3a2b697840be636d7ce217eb4",
+        "0000001600000004000000003b9aca00",
+    ),
+    25: (
+        "2ef13b92decf1413418bce6be0b34f3307f5ae93b0f58d3571ab6a929c57d644",
+        "0000001900000004000000003b9aca0000000003000000003b9aca00",
+    ),
+    26: (
+        "a59c920775fdb3a3ca33588b2183046b46aebce465e81e0a89b4f1e2cadecc22",
+        "0000001a00000004000000003b9aca0000000003000000003b9aca00",
+    ),
+    27: (
+        "6d1942930069cb3b9a375128099b82345cf43071904b3a76317d6a9e1f54ec2a",
+        "0000001b0000000400000003",
+    ),
+    28: (
+        "3f59a41783645367100cb9af5e2bc2810709ad470527a65d3643de8fe95eee01",
+        "0000001c01",
+    ),
+    50: (
+        "c666e408b62c48f934a60c5689997d64ce9df741b8291ef4358509d3bc5952f6",
+        "000000320100020000000054004300536967466978007369676e65742e6d6173746572636f696e2e6f72670066697800000000174876e800",
+    ),
+    51: (
+        "7d290b5223eebb85cb29f302c204484a97e5bfe0ce09edbbd4d1f175cd82f60b",
+        "000000330100020000000054004300536967437264000063726f77640000000003000000003b9aca00000000006b3eb0a30000",
+    ),
+    53: (
+        "2cb4eab73bd66637528f2c88c4dd0dce98178f757502005e15a157652314aa05",
+        "0000003500000007",
+    ),
+    54: (
+        "8c013c1b3581293fec04467a46afd20856973cdf7fe97292e56311369bbc914c",
+        "0000003601000200000000540043005369674d616e007369676e65742e6d6173746572636f696e2e6f7267006d616e00",
+    ),
+    55: (
+        "f0a9534fd87d439c8a9f522f5d7d30104cca07902655104a6a5c1e42ad4ffccd",
+        "000000370000000500000006fc23ac006772616e744100",
+    ),
+    56: (
+        "729d2b3c61c3911b556a65fd295a3153bf5b8b22308d6971bd91398491d30fc9",
+        "0000003800000005000000012a05f2007265766f6b6500",
+    ),
+    70: (
+        "160782ba86d42285f085bee8045b1116837ebc51c9cce46a42534128261f9531",
+        "0000004600000005",
+    ),
+    71: (
+        "0b876bc4fc67fce04861c59685d20a723dac86cc6d1f88467a5a2f84e36a472e",
+        "0000004700000005",
+    ),
+    72: (
+        "791a069deecd3d1c9161f9b9e7e2daf7ebaf14a9e54b7948cb5856e08f63286c",
+        "0000004800000005",
+    ),
+    73: (
+        "0c138c1e92edbc7772b626dabf2f8c8dc4d84b52ebea8a578dfe4f7c9d4300cd",
+        "0000004900000005",
+    ),
+    74: (
+        "37bf2ab0d0e120712eafa91f41bf7df9dd9c38b0630a486d9dd14fcc04e6fa23",
+        "0000004a00000005",
+    ),
+    185: (
+        "5108b3ceb35cb0b7257e746358d89ef302d60a89ccc1ef466c08a4dbb9e5fc3c",
+        "000000b90000000500000002540be400ff8b02651baee6bc15bd215087361626ee5f0a9838",
+    ),
+    186: (
+        "45f43291c368afdc737be58735f8ae2f9ba1e7c3bfc5fbb82d253d046de1ef02",
+        "000000ba0000000500000002540be400ff8b02651baee6bc15bd215087361626ee5f0a9838",
+    ),
+    200: (
+        "ea8ecb260b0338931a1450fb646182f157051e27ffb003873a4d1341428af6d2",
+        "000000c84d6173746572636f696e205369676e657420416c6c2d547970657320537765657020323032362d31322d3330",
+    ),
+    201: (
+        "0942830ac8fcbcf9b40d213530cdfdc76f0ad16d7fb03c9a6caa3b3bd85390f6",
+        "000000c90000000600000000000000010000000000000001015369676e6574204e465420233100",
+    ),
+}
+
+
+class TestSignetVerifierAllTypesDecode(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.v = _load_verifier()
+
+    def _dec(self, typ: int, **kwargs):
+        return self.v.decode_class_c(SIGNET_SWEEP_PAYLOADS[typ][1], **kwargs)["decoded_payload"]
+
+    def test_all_26_active_types_have_names_and_clean_summaries(self) -> None:
+        self.assertEqual(len(SIGNET_SWEEP_PAYLOADS), 26)
+        for typ, (_txid, payload_hex) in SIGNET_SWEEP_PAYLOADS.items():
+            dec = self.v.decode_class_c(payload_hex)["decoded_payload"]
+            self.assertEqual(dec["tx_type"], typ)
+            self.assertFalse(
+                dec["type"].startswith("type "),
+                f"Type {typ} still returned unnamed fallback: {dec['type']}",
+            )
+            summary = self.v._format_decoded_payload_summary(dec)
+            self.assertNotIn("None", summary)
+            self.assertNotIn("n/a", summary)
+
+    def test_type_0_simple_send(self) -> None:
+        d = self._dec(0)
+        self.assertEqual(d["type"], "Simple Send")
+        self.assertEqual(d["property"], 3)
+        self.assertEqual(d["amount_raw"], 10_000_000_000)
+        self.assertEqual(d["amount"], "100.00000000")
+
+    def test_type_3_send_to_owners_and_v1_distribution_property(self) -> None:
+        d = self._dec(3)
+        self.assertEqual(d["type"], "Send to Owners")
+        self.assertEqual(d["property"], 4)
+        self.assertEqual(d["amount_raw"], 1_000_000_000)
+        self.assertEqual(d["amount"], "10.00000000")
+        self.assertNotIn("distribution_property", d)
+
+        v1_hex = struct.pack(">HHIQI", 1, 3, 4, 500_000_000, 3).hex()
+        d1 = self.v.decode_class_c(v1_hex)["decoded_payload"]
+        self.assertEqual(d1["type"], "Send to Owners")
+        self.assertEqual(d1["property"], 4)
+        self.assertEqual(d1["amount"], "5.00000000")
+        self.assertEqual(d1["distribution_property"], 3)
+
+    def test_type_4_send_all_not_mislabeled(self) -> None:
+        d = self._dec(4)
+        self.assertEqual(d["type"], "Send All")
+        self.assertEqual(d["ecosystem"], 1)
+        self.assertEqual(d["ecosystem_name"], "main")
+        self.assertNotIn("property", d)
+        self.assertNotIn("amount", d)
+
+    def test_type_5_send_non_fungible(self) -> None:
+        d = self._dec(5)
+        self.assertEqual(d["type"], "Send Non-Fungible")
+        self.assertEqual(d["property"], 6)
+        self.assertEqual(d["token_start"], 2)
+        self.assertEqual(d["token_end"], 2)
+        self.assertNotIn("amount", d)
+
+    def test_type_7_send_to_many(self) -> None:
+        d = self._dec(7)
+        self.assertEqual(d["type"], "Send To Many")
+        self.assertEqual(d["property"], 4)
+        self.assertNotIn("amount", d)
+        self.assertEqual(
+            d["outputs"],
+            [
+                {"output": 1, "amount_raw": 10_000_000_000, "amount": "100.00000000"},
+                {"output": 2, "amount_raw": 10_000_000_000, "amount": "100.00000000"},
+                {"output": 3, "amount_raw": 10_000_000_000, "amount": "100.00000000"},
+            ],
+        )
+        self.assertEqual(d["total_amount_raw"], 30_000_000_000)
+        self.assertEqual(d["total_amount"], "300.00000000")
+
+    def test_type_20_dex_sell_offer_and_type_22_dex_accept(self) -> None:
+        d20 = self._dec(20)
+        self.assertEqual(d20["type"], "DEx Sell Offer")
+        self.assertEqual(d20["tx_version"], 1)
+        self.assertEqual(d20["property"], 4)
+        self.assertEqual(d20["amount_raw"], 1_000_000_000)
+        self.assertEqual(d20["amount"], "10.00000000")
+        self.assertEqual(d20["amount_desired_raw"], 10_000)
+        self.assertEqual(d20["amount_desired"], "0.00010000")
+        self.assertEqual(d20["payment_window"], 20)
+        self.assertEqual(d20["min_accept_fee_raw"], 300)
+        self.assertEqual(d20["min_accept_fee"], "0.00000300")
+        self.assertEqual(d20["action_code"], 1)
+        self.assertEqual(d20["action"], "new")
+
+        d22 = self._dec(22)
+        self.assertEqual(d22["type"], "DEx Accept Offer")
+        self.assertEqual(d22["property"], 4)
+        self.assertEqual(d22["amount"], "10.00000000")
+
+    def test_types_25_to_28_metadex(self) -> None:
+        d25 = self._dec(25)
+        self.assertEqual(d25["type"], "MetaDEx Trade")
+        self.assertEqual(d25["property_for_sale"], 4)
+        self.assertEqual(d25["amount_for_sale"], "10.00000000")
+        self.assertEqual(d25["property_desired"], 3)
+        self.assertEqual(d25["amount_desired"], "10.00000000")
+        self.assertNotIn("property", d25)
+        self.assertNotIn("amount", d25)
+
+        d26 = self._dec(26)
+        self.assertEqual(d26["type"], "MetaDEx Cancel by Price")
+        self.assertEqual(d26["property_for_sale"], 4)
+        self.assertEqual(d26["amount_for_sale"], "10.00000000")
+        self.assertEqual(d26["property_desired"], 3)
+        self.assertEqual(d26["amount_desired"], "10.00000000")
+
+        d27 = self._dec(27)
+        self.assertEqual(d27["type"], "MetaDEx Cancel by Pair")
+        self.assertEqual(d27["property_for_sale"], 4)
+        self.assertEqual(d27["property_desired"], 3)
+
+        d28 = self._dec(28)
+        self.assertEqual(d28["type"], "MetaDEx Cancel by Ecosystem")
+        self.assertEqual(d28["ecosystem"], 1)
+        self.assertEqual(d28["ecosystem_name"], "main")
+
+    def test_types_50_51_53_54_55_56_property_lifecycle(self) -> None:
+        d50 = self._dec(50)
+        self.assertEqual(d50["type"], "Create Property - Fixed")
+        self.assertEqual(d50["name"], "SigFix")
+        self.assertEqual(d50["amount"], "1000.00000000")
+
+        d51 = self._dec(51)
+        self.assertEqual(d51["type"], "Create Property - Variable")
+        self.assertEqual(d51["ecosystem"], 1)
+        self.assertEqual(d51["property_type"], 2)
+        self.assertTrue(d51["divisible"])
+        self.assertEqual(d51["category"], "T")
+        self.assertEqual(d51["subcategory"], "C")
+        self.assertEqual(d51["name"], "SigCrd")
+        self.assertEqual(d51["url"], "")
+        self.assertEqual(d51["data"], "crowd")
+        self.assertEqual(d51["desired_property"], 3)
+        self.assertEqual(d51["tokens_per_unit_raw"], 1_000_000_000)
+        self.assertEqual(d51["tokens_per_unit"], "10.00000000")
+        self.assertEqual(d51["deadline"], 1799270563)
+        self.assertEqual(d51["early_bonus"], 0)
+        self.assertEqual(d51["issuer_percentage"], 0)
+
+        d53 = self._dec(53)
+        self.assertEqual(d53["type"], "Close Crowdsale")
+        self.assertEqual(d53["property"], 7)
+
+        d54 = self._dec(54)
+        self.assertEqual(d54["type"], "Create Property - Manual")
+        self.assertEqual(d54["name"], "SigMan")
+        self.assertNotIn("peg", d54)
+
+        d55 = self._dec(55)
+        self.assertEqual(d55["type"], "Grant Tokens")
+        self.assertEqual(d55["property"], 5)
+        self.assertEqual(d55["amount"], "300.00000000")
+        self.assertEqual(d55["memo"], "grantA")
+
+        d56 = self._dec(56)
+        self.assertEqual(d56["type"], "Revoke Tokens")
+        self.assertEqual(d56["property"], 5)
+        self.assertEqual(d56["amount"], "50.00000000")
+        self.assertEqual(d56["memo"], "revoke")
+
+    def test_types_70_to_74_and_185_186_admin_and_freeze(self) -> None:
+        expected = {
+            70: "Change Issuer Address",
+            71: "Enable Freezing",
+            72: "Disable Freezing",
+            73: "Add Delegate",
+            74: "Remove Delegate",
+        }
+        for typ, name in expected.items():
+            d = self._dec(typ)
+            self.assertEqual(d["type"], name)
+            self.assertEqual(d["property"], 5)
+            self.assertNotIn("amount", d)
+
+        for typ, name in ((185, "Freeze Property Tokens"), (186, "Unfreeze Property Tokens")):
+            d = self._dec(typ)
+            self.assertEqual(d["type"], name)
+            self.assertEqual(d["property"], 5)
+            self.assertEqual(d["amount_raw"], 10_000_000_000)
+            self.assertEqual(d["amount"], "100.00000000")
+            self.assertEqual(d["address_version"], 0xFF)
+            self.assertEqual(d["address_hash"], "8b02651baee6bc15bd215087361626ee5f0a9838")
+
+    def test_types_200_anydata_and_201_set_nft_data(self) -> None:
+        d200 = self._dec(200)
+        self.assertEqual(d200["type"], "Any Data")
+        self.assertEqual(d200["data_utf8"], "Mastercoin Signet All-Types Sweep 2026-12-30")
+        self.assertEqual(d200["data_bytes"], len("Mastercoin Signet All-Types Sweep 2026-12-30"))
+        self.assertEqual(
+            d200["data_hex"],
+            b"Mastercoin Signet All-Types Sweep 2026-12-30".hex(),
+        )
+        self.assertNotIn("property", d200)
+        self.assertNotIn("amount", d200)
+
+        # Binary non-MCPR1 Type 200 (e.g. MCQR) keeps data_hex and omits data_utf8/property/amount
+        mcqr_hex = (b"\x00\x00\x00\xc8" + b"MCQR\x01" + b"\xaa" * 32).hex()
+        d_mcqr = self.v.decode_class_c(mcqr_hex)["decoded_payload"]
+        self.assertEqual(d_mcqr["type"], "Any Data")
+        self.assertIn("data_hex", d_mcqr)
+        self.assertNotIn("data_utf8", d_mcqr)
+        self.assertNotIn("property", d_mcqr)
+        self.assertNotIn("amount", d_mcqr)
+
+        d201 = self._dec(201)
+        self.assertEqual(d201["type"], "Set Non-Fungible Token Data")
+        self.assertEqual(d201["property"], 6)
+        self.assertEqual(d201["token_start"], 1)
+        self.assertEqual(d201["token_end"], 1)
+        self.assertIs(d201["issuer"], True)
+        self.assertEqual(d201["data"], "Signet NFT #1")
+        self.assertNotIn("amount", d201)
+
+    def test_indivisible_nft_grant_uses_integer_amount(self) -> None:
+        # Live Signet tx a2728e8d92c27a2a4a8e5618e1469b66057f9f0e6f9c6cb2e4cf599f41496db9
+        payload_hex = "000000370000000600000000000000026e6674626174636800"
+        omni_tx = {
+            "type_int": 55,
+            "type": "Grant Property Tokens",
+            "propertyid": 6,
+            "divisible": False,
+            "amount": "2",
+            "tokenstart": "1",
+            "tokenend": "2",
+            "grantdata": "nftbatch",
+            "valid": True,
+        }
+        d = self.v.decode_class_c(payload_hex, omni_tx=omni_tx)["decoded_payload"]
+        self.assertEqual(d["type"], "Grant Tokens")
+        self.assertEqual(d["property"], 6)
+        self.assertEqual(d["amount_raw"], 2)
+        self.assertEqual(d["amount"], "2")
+        self.assertEqual(d["memo"], "nftbatch")
+
+    def test_summary_formatting_omits_none_and_derives_dex_purchase_valid(self) -> None:
+        # DEx Purchase live tx 21f536fee64e014b5c6bdc090f8887b3801c1d687da549a32917423236026eb6
+        dex_purchase = {
+            "txid": "21f536fee64e014b5c6bdc090f8887b3801c1d687da549a32917423236026eb6",
+            "type": "DEx Purchase",
+            "purchases": [
+                {
+                    "vout": 0,
+                    "amountpaid": "0.00010000",
+                    "propertyid": 4,
+                    "amountbought": "10.00000000",
+                    "valid": True,
+                }
+            ],
+        }
+        s_dex = self.v._format_omni_summary(dex_purchase)
+        self.assertEqual(
+            s_dex,
+            "Mastercoin DEx Purchase, property 4, bought 10.00000000, valid=True",
+        )
+        self.assertNotIn("None", s_dex)
+
+        # Invalid DEx Purchase derives valid=False
+        dex_purchase_bad = {
+            "type": "DEx Purchase",
+            "purchases": [
+                {"propertyid": 4, "amountbought": "10.00000000", "valid": True},
+                {"propertyid": 4, "amountbought": "5.00000000", "valid": False},
+            ],
+        }
+        self.assertIn("valid=False", self.v._format_omni_summary(dex_purchase_bad))
+
+        # Send All, Send To Many, MetaDEx Trade, Close Crowdsale, Any Data: never "None"
+        samples = [
+            {"type": "Send All", "ecosystem": "main", "subsends": [{"propertyid": 4}], "valid": True},
+            {"type": "Send To Many", "propertyid": 4, "totalamount": "300.00000000", "receivers": [1, 2, 3], "valid": True},
+            {"type": "MetaDEx trade", "propertyidforsale": 4, "amountforsale": "10.00000000", "propertyiddesired": 3, "amountdesired": "10.00000000", "valid": True},
+            {"type": "MetaDEx cancel-pair", "propertyidforsale": 4, "propertyiddesired": 3, "valid": True},
+            {"type": "MetaDEx cancel-ecosystem", "ecosystem": "main", "valid": True},
+            {"type": "Close Crowdsale", "propertyid": 7, "valid": True},
+            {"type": "Set Non-Fungible Token Data", "propertyid": 6, "valid": True},
+            {"type": "Any Data", "valid": True},
+        ]
+        for o in samples:
+            s = self.v._format_omni_summary(o)
+            self.assertNotIn("None", s, f"Summary contained literal None: {s}")
+            self.assertIn("valid=True", s)
+
+    def test_no_regressions_mcpr1_pegged_and_shielded_mcpt(self) -> None:
+        # MCPR1 Type 200
+        exp_48 = (1_800_000_000).to_bytes(8, "big")[2:8]
+        digest = bytes.fromhex("cd" * 32)
+        mcpr = b"MCPR1\x01" + struct.pack(">IQQQ", 5, 1, 100_000_000, 105_000_000) + exp_48 + digest
+        d_mcpr = self.v.decode_class_c((struct.pack(">HH", 0, 200) + mcpr).hex())["decoded_payload"]
+        self.assertEqual(d_mcpr["type"], "Proof-of-Reserve Anchor (MCPR1)")
+        self.assertEqual(d_mcpr["mcpr1"]["reserve_ratio_bps"], 10500)
+
+        # Pegged Type 57 Bond Deposit
+        d57 = self.v.decode_class_c(struct.pack(">HHIQ", 0, 57, 5, 250_000_000).hex())["decoded_payload"]
+        self.assertEqual(d57["type"], "Peg Bond Deposit")
+        self.assertEqual(d57["amount"], "2.50000000")
+
+        # Shielded MCPT leaf parser sanity
+        wire = (
+            b"MCPT"
+            + bytes([1, 2])
+            + struct.pack(">I", 1)
+            + bytes([1])
+            + struct.pack(">Q", 10_000_000)
+            + bytes([0])
+            + b"\x11" * 32  # root
+            + b"\x22" * 64  # nullifiers
+            + b"\x33" * 64  # commitments
+            + bytes([0])  # shield_flag
+            + struct.pack(">H", 0)  # memo_len
+            + struct.pack(">I", 4)
+            + b"\xde\xad\xbe\xef"
+        )
+        # OP_0 OP_IF <push wire> OP_ENDIF <push 32-byte xonly> OP_CHECKSIG
+        leaf = b"\x00\x63\x4c" + bytes([len(wire)]) + wire + b"\x68\x20" + (b"\x44" * 32) + b"\xac"
+        parsed = self.v.parse_mcpt_leaf(leaf)
+        self.assertIsNotNone(parsed)
+        self.assertTrue(parsed["canonical"])
+        self.assertEqual(parsed["mode_name"], "Shield")
+        self.assertEqual(parsed["delta"], "0.10000000")
+
+
+if __name__ == "__main__":
+    unittest.main()

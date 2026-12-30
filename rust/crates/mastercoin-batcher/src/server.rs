@@ -8,11 +8,12 @@
 //! - `POST /v1/sponsor/fund`       — [ADMIN] top up sponsor fee pot (`sats`)
 //! - `POST /v1/l1-deposit/approve` — [ADMIN] register confirmed L1 Shield deposit ID (`funding_deposit_id_hex`)
 //! - `POST /v1/settle-now`         — [ADMIN] flush pending zero-fee batch into 1 sponsored Bitcoin L1 anchor tx
+//! - `GET  /v1/settled-batch/<id>/anchor` — [ADMIN] recover a persisted unsigned L1 anchor after restart (never signs/broadcasts)
 //!
 //! Security hardening:
-//! - Fail-closed admin auth: `/v1/sponsor/fund`, `/v1/settle-now`, and `/v1/l1-deposit/approve`
-//!   require constant-time `x-batcher-admin` match and return `403 Forbidden` when no admin
-//!   token is configured.
+//! - Fail-closed admin auth: `/v1/sponsor/fund`, `/v1/settle-now`, `/v1/l1-deposit/approve`,
+//!   and `/v1/settled-batch/<id>/anchor` require constant-time `x-batcher-admin` match and
+//!   return `403 Forbidden` when no admin token is configured.
 //! - Peer-IP keyed rate limiting on `/v1/submit` (never keyed by attacker-supplied JSON tags).
 //! - Off-lock Plonky3 STARK verification on BOTH `/v1/submit` and `/v1/settle-now`.
 //! - Single total read deadline (slowloris-resistant), strict premature-EOF rejection,
@@ -323,7 +324,7 @@ fn dispatch_request(
             };
             let st = seq.status();
             let resp = format!(
-                r#"{{"ok":true,"network_tag":{},"current_batch_id":{},"pending_count":{},"target_batch_size":{},"ready_to_settle":{},"settled_batches":{},"total_zero_fee_txs":{},"user_fee_sats":{},"pow_difficulty_bits":{},"sponsor_pot_sats":{},"target_l1_fee_sats":{},"wal_checkpoint":{}}}"#,
+                r#"{{"ok":true,"network_tag":{},"current_batch_id":{},"pending_count":{},"target_batch_size":{},"ready_to_settle":{},"settled_batches":{},"total_zero_fee_txs":{},"user_fee_sats":{},"pow_difficulty_bits":{},"sponsor_pot_sats":{},"target_l1_fee_sats":{},"wal_checkpoint":{},"poisoned":{}}}"#,
                 st.network_tag,
                 st.current_batch_id,
                 st.pending_count,
@@ -335,7 +336,8 @@ fn dispatch_request(
                 st.pow_difficulty_bits,
                 st.sponsor_pot_sats,
                 st.target_l1_fee_sats,
-                st.wal_checkpoint
+                st.wal_checkpoint,
+                st.poisoned
             );
             ("200 OK", resp)
         }
@@ -670,6 +672,58 @@ fn dispatch_request(
                     format!(r#"{{"error":"{}"}}"#, json_escape(&e)),
                 ),
             }
+        }
+        ("GET", p) if p.starts_with("/v1/settled-batch/") => {
+            // Same authorization as POST /v1/settle-now, checked before any
+            // existence oracle. Read-only: returns the persisted unsigned
+            // anchor bytes so an admin can sign/broadcast externally after
+            // a crash/restart; this route never signs or broadcasts.
+            if let Err((status, msg)) = require_admin_auth(admin_token, headers) {
+                return (status, msg.to_string());
+            }
+            let Some(id_str) = p
+                .strip_prefix("/v1/settled-batch/")
+                .and_then(|rest| rest.strip_suffix("/anchor"))
+            else {
+                return (
+                    "404 Not Found",
+                    r#"{"error":"not found"}"#.to_string(),
+                );
+            };
+            let Ok(batch_id) = id_str.parse::<u64>() else {
+                return (
+                    "400 Bad Request",
+                    r#"{"error":"invalid batch_id"}"#.to_string(),
+                );
+            };
+            if batch_id == 0 {
+                return (
+                    "400 Bad Request",
+                    r#"{"error":"invalid batch_id"}"#.to_string(),
+                );
+            }
+            let Ok(seq) = sequencer.lock() else {
+                return ("500 Internal Server Error", POISONED_JSON.to_string());
+            };
+            let Some(batch) = seq.settled_batch(batch_id) else {
+                return (
+                    "404 Not Found",
+                    r#"{"error":"settled batch not found"}"#.to_string(),
+                );
+            };
+            let resp = format!(
+                r#"{{"ok":true,"batch_id":{},"tx_count":{},"backend":"{}","batch_root":"{}","l1_anchor_commitment":"{}","anchor_txid":"{}","sponsor_fee_sats":{},"user_fee_sats":0,"settled_at_secs":{},"unsigned_anchor_tx_hex":"{}"}}"#,
+                batch.batch_id,
+                batch.tx_count,
+                batch.backend_name,
+                hex::encode(&batch.batch_root),
+                hex::encode(&batch.anchor_tx.l1_anchor_commitment),
+                batch.anchor_tx.anchor_txid_hex,
+                batch.anchor_tx.sponsor_fee_sats,
+                batch.settled_at_secs,
+                hex::encode(&batch.anchor_tx.unsigned_tx_bytes)
+            );
+            ("200 OK", resp)
         }
         ("GET", p) if p.starts_with("/v1/receipt/") => {
             let digest_hex = p.trim_start_matches("/v1/receipt/");
@@ -1128,9 +1182,10 @@ mod tests {
             work_pad_ms: 40,
             tick_ms: 0,
         };
+        let seq = test_seq();
         let mut srv = spawn_batcher_server_with_timing(
             "127.0.0.1:0",
-            test_seq(),
+            seq.clone(),
             Some("timing-admin".to_string()),
             timing,
         )
@@ -1176,33 +1231,115 @@ mod tests {
         assert!(unauth.contains("401 Unauthorized"), "got: {unauth}");
         assert!(t_401.elapsed() >= Duration::from_millis(38));
 
-        // Concurrent padded requests must overlap: two 40ms slots in parallel finish
-        // well under two serial pads, proving one waiter does not stall the other.
-        let addr = srv.addr;
-        let t_conc = Instant::now();
-        let h1 = thread::spawn(move || {
-            http_call(
-                addr,
-                "GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        srv.stop();
+
+        // Concurrent padded requests must overlap. A wall-clock bound on two
+        // 40ms pads flakes on loaded CI runners (macOS observed 107ms against
+        // a 75ms limit), so prove overlap by event ordering instead, on a
+        // second server whose pad is long enough to stage the proof:
+        //
+        // 1. Peer A funds the sponsor pot by 11. Dispatch mutates the pot
+        //    before the response pads, so observing baseline+11 proves A has
+        //    dispatched and is now inside its pad with its response pending.
+        // 2. Only then launch peer B (funds 7 more) and peer C (404). If B's
+        //    dispatch (baseline+18) is observed while A's response is still
+        //    pending, B dispatched during A's pad: the pads overlap. A
+        //    serialized server cannot dispatch B until A's full pad expires,
+        //    so also requiring B's dispatch within half the pad of its launch
+        //    cleanly separates the two cases with seconds of slack, instead
+        //    of racing scheduler jitter against a 75ms total bound.
+        const SLOW_PAD_MS: u64 = 2_000;
+        let slow_timing = BatcherHttpTiming {
+            fast_pad_ms: SLOW_PAD_MS,
+            work_pad_ms: SLOW_PAD_MS,
+            tick_ms: 0,
+        };
+        let mut slow_srv = spawn_batcher_server_with_timing(
+            "127.0.0.1:0",
+            seq.clone(),
+            Some("timing-admin".to_string()),
+            slow_timing,
+        )
+        .expect("spawn slow");
+        let addr = slow_srv.addr;
+
+        let pot = |seq: &Arc<Mutex<ZeroFeeSequencer>>| {
+            seq.lock().expect("sequencer lock").status().sponsor_pot_sats
+        };
+        let fund_req = |sats: u64| {
+            let body = format!("{{\"sats\":{sats}}}");
+            format!(
+                "POST /v1/sponsor/fund HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Batcher-Admin: timing-admin\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
             )
+        };
+        let baseline = pot(&seq);
+
+        let a_done = Arc::new(AtomicBool::new(false));
+        let a_done_c = a_done.clone();
+        let req_a = fund_req(11);
+        let ha = thread::spawn(move || {
+            let resp = http_call(addr, &req_a);
+            a_done_c.store(true, Ordering::SeqCst);
+            resp
         });
-        let h2 = thread::spawn(move || {
+
+        // Stage 1: wait until A's dispatch is visible (A is padding now).
+        // The 10s bound is only a hang guard, not the overlap assertion.
+        let stage1_deadline = Instant::now() + Duration::from_secs(10);
+        while pot(&seq) != baseline + 11 {
+            assert!(
+                Instant::now() < stage1_deadline,
+                "first padded request was never dispatched (pot {}, want {})",
+                pot(&seq),
+                baseline + 11
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            !a_done.load(Ordering::SeqCst),
+            "first padded response returned before its pad could stage the proof"
+        );
+
+        // Stage 2: B and C launch while A is provably inside its pad.
+        let req_b = fund_req(7);
+        let hb = thread::spawn(move || http_call(addr, &req_b));
+        let hc = thread::spawn(move || {
             http_call(
                 addr,
                 "GET /v1/nope HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
             )
         });
-        let r1 = h1.join().expect("status thread");
-        let r2 = h2.join().expect("404 thread");
-        let conc_elapsed = t_conc.elapsed();
-        assert!(r1.contains("200 OK"), "got: {r1}");
-        assert!(r2.contains("404 Not Found"), "got: {r2}");
+        let b_deadline = Instant::now() + Duration::from_millis(SLOW_PAD_MS / 2);
+        let mut b_dispatched_while_a_padding = false;
+        while Instant::now() < b_deadline {
+            if pot(&seq) == baseline + 18 {
+                b_dispatched_while_a_padding = !a_done.load(Ordering::SeqCst);
+                break;
+            }
+            if a_done.load(Ordering::SeqCst) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
         assert!(
-            conc_elapsed < Duration::from_millis(75),
-            "padded requests must not serialize, got {conc_elapsed:?}"
+            b_dispatched_while_a_padding,
+            "padded requests must not serialize: peer B was not dispatched \
+             while peer A was still padding (pot {}, want {}, a_done {})",
+            pot(&seq),
+            baseline + 18,
+            a_done.load(Ordering::SeqCst)
         );
 
-        srv.stop();
+        let ra = ha.join().expect("fund A thread");
+        let rb = hb.join().expect("fund B thread");
+        let rc = hc.join().expect("404 thread");
+        assert!(ra.contains("200 OK"), "got: {ra}");
+        assert!(rb.contains("200 OK"), "got: {rb}");
+        assert!(rc.contains("404 Not Found"), "got: {rc}");
+
+        slow_srv.stop();
     }
 
     #[test]
@@ -1274,5 +1411,125 @@ mod tests {
         let status = waiter.join().expect("status waiter");
         assert!(status.contains("200 OK"), "got: {status}");
         srv.stop();
+    }
+
+    #[test]
+    fn settled_anchor_recovery_requires_admin_auth_and_returns_unsigned_bytes() {
+        use mastercoin_consensus_ffi::wire;
+        use mastercoin_ledger_core::LedgerNetwork;
+        use mastercoin_private_sender::{Wallet, ASSET_MSC};
+
+        let cfg = crate::sequencer::BatcherConfig {
+            network: LedgerNetwork::Regtest,
+            pow_difficulty_bits: 0,
+            rate_limit_window_secs: 60,
+            max_txs_per_window: 10,
+            target_batch_size: 1,
+            max_pending_batch: 32,
+            target_l1_fee_sats: 500,
+        };
+        let mut seq = ZeroFeeSequencer::new(cfg).expect("sequencer");
+        seq.fund_sponsor_pot(5_000).unwrap();
+        let alice = Wallet::generate(LedgerNetwork::Regtest);
+        let shield = alice.prepare_shield(ASSET_MSC, 25_000_000, None).unwrap();
+        let wire_bytes = wire::encode(LedgerNetwork::Regtest, &shield.pt);
+        let digest = sha256(&wire_bytes);
+        let dep = [0xAB; 36];
+        seq.approve_l1_shield_deposit(
+            dep,
+            crate::sequencer::ApprovedL1Deposit {
+                account: shield.pt.statement.bound_account.unwrap(),
+                asset: shield.pt.statement.asset,
+                amount: shield.pt.statement.delta_amount,
+            },
+        )
+        .unwrap();
+        seq.submit_zero_fee(&wire_bytes, Some(dep), "127.0.0.1", 0, 8_000)
+            .unwrap();
+        let settled = seq
+            .settle_batch(
+                &Plonky3IndividualBackend,
+                OutPoint::from_display_hex(&"ee".repeat(32), 0).unwrap(),
+                50_000,
+                vec![0x51, 0x20, 0x01],
+                500,
+                8_010,
+            )
+            .unwrap();
+        let anchor_hex = hex::encode(&settled.anchor_tx.unsigned_tx_bytes);
+        let anchor_txid = settled.anchor_tx.anchor_txid_hex.clone();
+        let seq = Arc::new(Mutex::new(seq));
+        let backend = Plonky3IndividualBackend;
+        let path = "/v1/settled-batch/1/anchor";
+
+        // No admin token configured: fail closed (403), as settle-now does.
+        let (status, _) = dispatch_request(
+            "GET", path, &[], "", "127.0.0.1", &seq, None, &backend,
+        );
+        assert_eq!(status, "403 Forbidden");
+
+        // Missing or wrong token: 401, and no anchor bytes leak.
+        for headers in [
+            Vec::new(),
+            vec![("X-Batcher-Admin".to_string(), "wrong".to_string())],
+        ] {
+            let (status, body) = dispatch_request(
+                "GET",
+                path,
+                &headers,
+                "",
+                "127.0.0.1",
+                &seq,
+                Some("admin-secret"),
+                &backend,
+            );
+            assert_eq!(status, "401 Unauthorized");
+            assert!(!body.contains(&anchor_hex), "anchor leaked: {body}");
+        }
+
+        // Authorized admin recovers the identical unsigned anchor.
+        let admin = vec![("X-Batcher-Admin".to_string(), "admin-secret".to_string())];
+        let (status, body) = dispatch_request(
+            "GET",
+            path,
+            &admin,
+            "",
+            "127.0.0.1",
+            &seq,
+            Some("admin-secret"),
+            &backend,
+        );
+        assert_eq!(status, "200 OK", "{body}");
+        assert!(body.contains(&anchor_hex), "{body}");
+        assert!(body.contains(&anchor_txid), "{body}");
+
+        // Unknown batch with valid admin auth: 404.
+        let (status, _) = dispatch_request(
+            "GET",
+            "/v1/settled-batch/99/anchor",
+            &admin,
+            "",
+            "127.0.0.1",
+            &seq,
+            Some("admin-secret"),
+            &backend,
+        );
+        assert_eq!(status, "404 Not Found");
+
+        // The unauthenticated receipt route must not expose the anchor.
+        let receipt_path = format!("/v1/receipt/{}", hex::encode(&digest));
+        let (status, body) = dispatch_request(
+            "GET",
+            &receipt_path,
+            &[],
+            "",
+            "127.0.0.1",
+            &seq,
+            Some("admin-secret"),
+            &backend,
+        );
+        assert_eq!(status, "200 OK", "{body}");
+        assert!(!body.contains("unsigned_anchor_tx_hex"), "{body}");
+        assert!(!body.contains(&anchor_hex), "{body}");
     }
 }

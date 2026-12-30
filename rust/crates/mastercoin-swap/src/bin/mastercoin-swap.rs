@@ -19,8 +19,8 @@ use mastercoin_swap::btc_evm_swap::{
 };
 use mastercoin_swap::btc_rpc::BitcoinRpcClient;
 use mastercoin_swap::daemon::{
-    LiveBtcXmrTakerParams, MakerConfig, MakerLiveBackend, MakerSwapServer, SwapAssetMode,
-    TakerSwapClient,
+    maker_operator_token_hash, LiveBtcXmrTakerParams, MakerConfig, MakerLiveBackend,
+    MakerSwapServer, SwapAssetMode, TakerSwapClient,
 };
 use mastercoin_swap::dleq::{
     ed_mul_g_ct, ed_point_to_bytes, ed_reduce_mod_l, fill_os_random, generate_adaptor_secret,
@@ -103,11 +103,16 @@ USAGE:\n\
                               [--journal-dir <dir>] [--btc-rpc <host:port>] [--btc-auth <u:p>]\n\
                               [--xmr-rpc <host:port>] [--xmr-auth <u:p>] [--xmr-claim-dest <addr>]\n\
                               [--btc-min-confs 6] [--xmr-min-confs 10] [--socks5 <host:port>]\n\
+                              [--operator-token-file <path> | --operator-token-env <VAR>]\n\
       Start an interactive Maker coordination daemon for L1 BTC <-> XMR, L1 Omni/MSC <-> XMR, or\n\
-      Shielded Asset (0=sBTC, 1=sMSC, 31=sUSDT, #N=Smart Property) <-> XMR.\n\n\
+      Shielded Asset (0=sBTC, 1=sMSC, 31=sUSDT, #N=Smart Property) <-> XMR.\n\
+      An operator API token (64 hex chars) is required: supply it via --operator-token-file,\n\
+      --operator-token-env, or the MASTERCOIN_SWAP_OPERATOR_TOKEN environment variable (never as a\n\
+      bare command-line value). Only its hash is kept in memory.\n\n\
   mastercoin-swap quote --maker <host:port> [--socks5 <127.0.0.1:9050>]\n\
       Fetch and display a Maker's live BTC/Omni/Shielded <-> XMR quote (protocol_fee_msc: 0).\n\n\
   mastercoin-swap taker-swap --maker <host:port> [--socks5 <127.0.0.1:9050>] [--journal-dir <dir>]\n\
+                             [--operator-token-file <path> | --operator-token-env <VAR>]\n\
                              [--btc-rpc <host:port> [--btc-auth <u:p>] --btc-claim-dest <btc_addr>\n\
                               --xmr-rpc <host:port> [--xmr-auth <u:p>] [--xmr-refund-dest <xmr_addr>]\n\
                               [--btc-min-confs 1] [--xmr-min-confs 10] [--fee-sats 500]\n\
@@ -168,6 +173,31 @@ fn cli_json_escape(s: &str) -> String {
         }
     }
     out
+}
+
+/// Load the maker operator API token without ever taking it from a
+/// bare command-line value: `--operator-token-file <path>` or
+/// `--operator-token-env <VAR>`. The default
+/// `MASTERCOIN_SWAP_OPERATOR_TOKEN` environment variable is honored
+/// only when `use_default_env` is set (maker-serve, configuring this
+/// operator's own daemon); taker flows must opt in explicitly so an
+/// ambient operator token is never sent to a remote maker.
+fn load_operator_token(args: &[String], use_default_env: bool) -> Result<Option<String>, String> {
+    let raw = if let Some(path) = flag_value(args, "--operator-token-file") {
+        Some(
+            std::fs::read_to_string(&path)
+                .map_err(|e| format!("read --operator-token-file '{path}': {e}"))?,
+        )
+    } else if let Some(var_name) = flag_value(args, "--operator-token-env") {
+        Some(env::var(&var_name).map_err(|e| {
+            format!("read env var '{var_name}' (--operator-token-env): {e}")
+        })?)
+    } else if use_default_env {
+        env::var("MASTERCOIN_SWAP_OPERATOR_TOKEN").ok()
+    } else {
+        None
+    };
+    Ok(raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
 }
 
 fn scrub_bytes(buf: &mut [u8]) {
@@ -454,10 +484,14 @@ fn run(args: &[String]) -> Result<(), String> {
                 None => DEFAULT_BTC_EVM_CSV_BLOCKS,
             };
             let btc_network = parse_btc_net(flag_value(rest, "--network").as_deref());
+            // No fallback clock: a broken local SystemTime must fail
+            // closed, never silently plan timelocks from a constant.
             let now_unix = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
-                .unwrap_or(1_700_000_000);
+                .map_err(|e| {
+                    format!("local wall-clock is mandatory for btc-evm-plan but SystemTime is unavailable ({e}); refusing to plan timelocks from a fallback constant")
+                })?;
             let (t0_unix, t1_unix) = btc_evm_timelocks_for(chain, csv_btc_blocks, now_unix);
 
             let mut t_seed = [0u8; 32];
@@ -522,7 +556,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     hex::encode(&evm_asset)
                 ));
             }
-            let bundle = derive_btc_evm_lock_bundle(&terms, t_pt, r_pt, now_unix)
+            let bundle = derive_btc_evm_lock_bundle(&terms, t_pt, r_pt)
                 .map_err(|e| e.to_string())?;
             if let Some(evm_rpc_url) = flag_value(rest, "--evm-rpc") {
                 let socks5 = flag_value(rest, "--socks5");
@@ -685,6 +719,18 @@ fn run(args: &[String]) -> Result<(), String> {
                 (SwapAssetMode::L1Btc, None)
             };
 
+            // Operator authentication is mandatory for maker-serve and
+            // is loaded from a file or the environment, never argv.
+            let mut operator_token = load_operator_token(rest, true)?.ok_or(
+                "maker-serve requires an operator API token (64 hex chars): set MASTERCOIN_SWAP_OPERATOR_TOKEN or pass --operator-token-file <path> / --operator-token-env <VAR>",
+            )?;
+            let operator_token_hash =
+                maker_operator_token_hash(&operator_token).map_err(|e| e.to_string());
+            unsafe {
+                scrub_bytes(operator_token.as_bytes_mut());
+            }
+            let operator_token_hash = operator_token_hash?;
+
             let cfg = MakerConfig {
                 internal_sk,
                 refund_xonly,
@@ -698,6 +744,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 xmr_amount_piconero: xmr_piconero,
                 csv_refund_blocks: csv_blocks,
                 context,
+                operator_token_hash: Some(operator_token_hash),
             };
 
             let live_opt = if journal_dir.is_some() || btc_rpc_ep.is_some() || xmr_rpc_ep.is_some() {
@@ -815,6 +862,16 @@ fn run(args: &[String]) -> Result<(), String> {
             let mut client = TakerSwapClient::new(maker);
             if let Some(ref proxy) = socks5 {
                 client = client.with_socks5_proxy(proxy.clone());
+            }
+            // Optional operator credential for operator-run flows that
+            // prepare/broadcast maker BTC funding; per-swap participant
+            // tokens are handled automatically by the client. Loaded
+            // from a file or the environment, never from argv values.
+            if let Some(mut operator_token) = load_operator_token(rest, false)? {
+                client = client.with_operator_token(operator_token.clone());
+                unsafe {
+                    scrub_bytes(operator_token.as_bytes_mut());
+                }
             }
             let preview_quote = client.fetch_quote().map_err(|e| e.to_string())?;
             if let SwapAssetMode::ShieldedPool { .. } = preview_quote.asset_mode {

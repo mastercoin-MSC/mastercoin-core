@@ -1,5 +1,16 @@
 # Reversible Sends and Savings Addresses — L1 Protocol Design
 
+> **TL;DR — Spec at a Glance**
+>
+> | Field | Summary |
+> |---|---|
+> | **Purpose** | Specifies consensus-enforced Savings Addresses and Reversible Sends on Omni L1, holding outbound sends in a `SAVINGS_RESERVE` tally bucket during a block reversal window with guardian clawback, early finalize, and compromise sweep. |
+> | **Status** | Design only (Stage 1 — all §12 A12 decisions resolved; not yet implemented in `src/omnicore/` on `main`, not activated). |
+> | **Activation / Gate** | Proposed `FEATURE_SAVINGS = 23` (`MSC_SAVINGS_BLOCK = NEVER_ACTIVATED_BLOCK` on mainnet and testnet, `0` on regtest; not yet added to `src/omnicore/rules.h`). |
+> | **Wire / Surface** | Types `10` (`MSC_TYPE_SAVINGS_MARK`, 10 B), `11` (`MSC_TYPE_SAVINGS_COMPROMISED`, subactions 1–3), and `0` v1 (`MP_TX_PKT_V1` one-off self-reversible Simple Send); error namespace `PKT_ERROR_SAVINGS (-88000)`. |
+> | **Code Entrypoints** | [`src/omnicore/omnicore.h`](../../../src/omnicore/omnicore.h) (reserved Type `10`/`11` enums), [`src/omnicore/tx.cpp`](../../../src/omnicore/tx.cpp) (display strings), [`contrib/mastercoin/poc/vault.py`](../../../contrib/mastercoin/poc/vault.py) (shielded PoC reference) |
+> | **Read Next** | [RATE-LIMITED-ADDRESSES.md](RATE-LIMITED-ADDRESSES.md), [../COMMERCE-PRIMITIVES.md](../COMMERCE-PRIMITIVES.md) |
+
 **Status:** Design specification (Stage 1 — docs only, no `src/` changes, no mainnet or testnet activation). All §12 design questions were **decided by Antony Vo on 2026-12-13** (the A12 decisions); the spec text below reflects those decisions.  
 **Target branch for implementation (Stage 2):** `feature/reversible-sends` (cut from `maintained`, Bitcoin Core 24.1 / Omni Core v0.12.0.1 consensus line).  
 **Companion specification:** [RATE-LIMITED-ADDRESSES.md](RATE-LIMITED-ADDRESSES.md)  

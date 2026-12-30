@@ -3323,6 +3323,8 @@ fn expected_shielded_prefix_for_network(network: &str) -> &'static str {
 fn split_shielded_prefix(lower: &str) -> Option<(&'static str, &str)> {
     if let Some(rest) = lower.strip_prefix("msc1") {
         Some(("msc1", rest))
+    } else if let Some(rest) = lower.strip_prefix("smsc1") {
+        Some(("smsc1", rest))
     } else if let Some(rest) = lower.strip_prefix("tmsc1") {
         Some(("tmsc1", rest))
     } else if let Some(rest) = lower.strip_prefix("rmsc1") {
@@ -3330,6 +3332,10 @@ fn split_shielded_prefix(lower: &str) -> Option<(&'static str, &str)> {
     } else {
         None
     }
+}
+
+fn is_canonical_stark_private_addr(raw: &str) -> bool {
+    mastercoin_wire::decode_unified_address(raw.trim()).is_ok()
 }
 
 fn is_shielded_unified_addr(raw: &str) -> bool {
@@ -3366,7 +3372,7 @@ fn validate_msc1_syntax(raw: &str) -> Result<&'static str, String> {
     let lower = s.to_ascii_lowercase();
     let Some((prefix, data)) = split_shielded_prefix(&lower) else {
         return Err(
-            "shielded unified address must start with 'msc1' (mainnet), 'tmsc1' (signet/testnet), or 'rmsc1' (regtest)"
+            "shielded unified address must start with 'msc1' (mainnet), 'smsc1' (signet), 'tmsc1' (testnet), or 'rmsc1' (regtest)"
                 .to_string(),
         );
     };
@@ -3446,6 +3452,12 @@ pub fn normalize_shielded_send_body_for_network(
             None => true,
         };
         let got_prefix = validate_msc1_syntax(trimmed)?;
+        if is_canonical_stark_private_addr(trimmed) {
+            return Err(
+                "canonical unified StarkPrivate recipients are not Hybrid-PQ shielded pool addresses"
+                    .to_string(),
+            );
+        }
         let expected_prefix = expected_shielded_prefix_for_network(network);
         if got_prefix != expected_prefix {
             return Err(format!(
@@ -7127,7 +7139,16 @@ mod tests {
         assert!(is_shielded_unified_addr(main_addr));
         assert!(is_shielded_unified_addr(signet_addr));
         assert!(is_shielded_unified_addr(regtest_addr));
+        assert!(is_shielded_unified_addr(
+            "smsc1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9swf7tvu"
+        ));
         assert!(!is_shielded_unified_addr("msc1:legacy"));
+        assert!(normalize_shielded_send_body_for_network(
+            r#"{"address":"msc1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9srhmfr6","asset_id":1,"amount":100}"#,
+            "mainnet"
+        )
+        .unwrap_err()
+        .contains("StarkPrivate"));
 
         // Matching network passes
         assert!(normalize_shielded_send_body_for_network(

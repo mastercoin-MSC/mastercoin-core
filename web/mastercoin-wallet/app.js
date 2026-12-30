@@ -14,6 +14,7 @@ if (
 const DB_NAME = "mastercoin_web_vault_v1";
 const STORE_NAME = "vault";
 const MCW_KEY = "mcw_base64";
+const NOTES_KEY = "private_notes_base64";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -40,6 +41,26 @@ export async function idbGet(key) {
     const req = tx.objectStore(STORE_NAME).get(key);
     req.onsuccess = () => resolve(req.result ?? null);
     req.onerror = () => reject(req.error);
+  });
+}
+
+async function idbPut(key, val) {
+  const db = await openVaultDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, "readwrite");
+    tx.objectStore(STORE_NAME).put(val, key);
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error || new Error("Could not save private notes"));
+  });
+}
+
+async function idbDeleteKey(key) {
+  const db = await openVaultDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, "readwrite");
+    tx.objectStore(STORE_NAME).delete(key);
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error || new Error("Could not remove private notes"));
   });
 }
 
@@ -151,6 +172,12 @@ const REQUIRED_WASM_EXPORTS = [
   "wasm_wallet_subaddress",
   "wasm_validate_address",
   "wasm_build_payment_uri",
+  "wasm_private_address",
+  "wasm_private_import_note",
+  "wasm_private_sync_wal",
+  "wasm_private_balance",
+  "wasm_private_notes_seal",
+  "wasm_private_notes_open",
 ];
 
 function ctHexEqual(a, b) {
@@ -301,6 +328,28 @@ class MastercoinWasm {
   validateAddress(addr) { return this._callStr(this.e.wasm_validate_address, addr); }
   buildPaymentUri(params) { return this._callStr(this.e.wasm_build_payment_uri, JSON.stringify(params)); }
   estimateSend(params) { return this._callStr(this.e.wasm_estimate_send, JSON.stringify(params)); }
+  privateAddress(handle, network = "signet") {
+    return this._callStr(this.e.wasm_private_address.bind(null, handle), network);
+  }
+  privateImportNote(handle, packet) {
+    return this._callStr(this.e.wasm_private_import_note, JSON.stringify({ handle, packet }));
+  }
+  privateSyncWal(handle, walHex) {
+    return this._callStr(this.e.wasm_private_sync_wal, JSON.stringify({ handle, wal_hex: walHex }));
+  }
+  privateBalance(handle) { return this._readAndFree(this.e.wasm_private_balance(handle)); }
+  privateNotesSeal(handle) {
+    return this._callStr(
+      this.e.wasm_private_notes_seal,
+      JSON.stringify({ handle, salt_hex: randomHex(16) })
+    );
+  }
+  privateNotesOpen(handle, notesBase64) {
+    return this._callStr(
+      this.e.wasm_private_notes_open,
+      JSON.stringify({ handle, notes_base64: notesBase64 })
+    );
+  }
 }
 
 const $ = (id) => document.getElementById(id);
@@ -479,6 +528,117 @@ function shortenAddress(addr) {
 
 let addressExpanded = false;
 
+function formatAtomicMsc(atomic) {
+  const n = BigInt(atomic);
+  const whole = n / 100000000n;
+  const frac = (n % 100000000n).toString().padStart(8, "0");
+  return `${whole.toString()}.${frac}`;
+}
+
+function renderPrivateBalance(balance) {
+  const status = $("private-balance-status");
+  const list = $("private-balance-list");
+  if (!status || !list) return;
+  list.replaceChildren();
+  if (!balance) {
+    status.textContent = "Unlock the wallet to see imported notes.";
+    return;
+  }
+  if (!balance.wal_checked) {
+    status.textContent = "These amounts come only from the note packets you imported. Spent status has not been checked against a WAL file.";
+    status.className = "quiet-note balance-notes-only";
+  } else {
+    status.textContent = "Spent status was checked against the private-pool WAL file you imported. This page did not fetch chain data.";
+    status.className = "quiet-note balance-imported-wal";
+  }
+  const assets = Array.isArray(balance.assets) ? balance.assets : [];
+  if (assets.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "quiet-note";
+    empty.textContent = "No unspent private notes imported yet.";
+    list.append(empty);
+    return;
+  }
+  for (const row of assets) {
+    const el = document.createElement("div");
+    el.className = "balance-row";
+    const name = document.createElement("span");
+    name.textContent = row.asset === 1 ? "MSC" : row.name || `property ${row.asset}`;
+    const amt = document.createElement("strong");
+    const source = balance.wal_checked
+      ? "checked against your imported WAL"
+      : "from imported notes only";
+    amt.textContent = `${formatAtomicMsc(row.unspent_atomic)} (${source})`;
+    el.append(name, amt);
+    list.append(el);
+  }
+}
+
+const NOTES_LOAD_FAILED =
+  "Saved private notes could not be loaded. They were left unchanged. Reload the wallet before importing notes or a WAL file.";
+
+function requireSavedNotesWritable() {
+  if (session && session.notesLoadFailed) {
+    throw new Error(NOTES_LOAD_FAILED);
+  }
+}
+
+async function persistPrivateNotes() {
+  if (!session || !wasm) return;
+  requireSavedNotesWritable();
+  const sealed = wasm.privateNotesSeal(session.handle);
+  await idbPut(NOTES_KEY, sealed.notes_base64);
+}
+
+async function loadPrivateNotes() {
+  if (!session || !wasm) return;
+  session.notesLoadFailed = false;
+  const saved = await idbGet(NOTES_KEY);
+  if (typeof saved === "string" && saved.length > 0) {
+    try {
+      wasm.privateNotesOpen(session.handle, saved);
+    } catch (_) {
+      session.notesLoadFailed = true;
+      throw new Error(NOTES_LOAD_FAILED);
+    }
+  }
+}
+
+async function refreshPrivateView() {
+  if (!session || !wasm) {
+    renderPrivateBalance(null);
+    return;
+  }
+  const addr = wasm.privateAddress(session.handle, "signet");
+  session.smsc1 = addr.address;
+  $("primary-addr").value = addr.address;
+  renderHomeAddress(addr.address);
+  if ($("proto-addr")) $("proto-addr").textContent = groupAddress(session.address);
+  await loadPrivateNotes();
+  renderPrivateBalance(wasm.privateBalance(session.handle));
+}
+
+function readFileText(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(reader.error || new Error("Could not read file"));
+    reader.readAsText(file);
+  });
+}
+
+function readFileHex(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const bytes = new Uint8Array(reader.result);
+      resolve(Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join(""));
+    };
+    reader.onerror = () => reject(reader.error || new Error("Could not read file"));
+    reader.readAsArrayBuffer(file);
+  });
+}
+
 function renderHomeAddress(addr) {
   const el = $("home-addr");
   const toggle = $("btn-toggle-addr");
@@ -637,9 +797,11 @@ function showUnlocked(sess, mnemonicOnce = null) {
   $("view-unlocked").classList.remove("hidden");
   showWalletShell();
   $("vault-fp").textContent = sess.seed_fingerprint;
-  $("primary-addr").value = sess.address;
+  $("primary-addr").value = sess.smsc1 || "";
   addressExpanded = false;
-  renderHomeAddress(sess.address);
+  renderHomeAddress(sess.smsc1 || "");
+  if ($("proto-addr")) $("proto-addr").textContent = groupAddress(sess.address);
+  refreshPrivateView().catch((e) => showBanner(e.message, true));
   $("subaddr-list").replaceChildren();
   if ($("subaddr-empty")) $("subaddr-empty").classList.remove("hidden");
   $("uri-output").textContent = "";
@@ -667,12 +829,17 @@ function scrubUnlockedDomAndLock() {
   $("primary-addr").value = "";
   addressExpanded = false;
   renderHomeAddress("");
+  if ($("proto-addr")) $("proto-addr").textContent = "—";
+  renderPrivateBalance(null);
+  if ($("note-packet-file")) $("note-packet-file").value = "";
+  if ($("wal-sync-file")) $("wal-sync-file").value = "";
   if ($("btn-lock")) $("btn-lock").hidden = true;
   $("subaddr-list").replaceChildren();
   if ($("subaddr-empty")) $("subaddr-empty").classList.remove("hidden");
   $("uri-output").textContent = "";
   $("uri-output").classList.add("hidden");
   $("vault-fp").textContent = "—";
+  window.dispatchEvent(new Event("mastercoin-wallet-locked"));
 }
 
 function refreshEstimate() {
@@ -1042,6 +1209,7 @@ async function boot() {
       const unlocked = wasm.unlockMcw(mcw, pass);
       showBanner("Wallet opened.");
       showUnlocked(unlocked);
+      await refreshPrivateView();
     } catch (e) {
       showBanner(e.message, true);
     }
@@ -1067,6 +1235,7 @@ async function boot() {
       shownVault = restored.mcw_base64;
       showBanner("Wallet restored.");
       showUnlocked(restored);
+      await refreshPrivateView();
       restored = null;
     } catch (e) {
       if (restored) {
@@ -1099,6 +1268,7 @@ async function boot() {
       await readShownVault();
       await idbDeleteIfMatch(MCW_KEY, shownVault);
       shownVault = null;
+      await idbDeleteKey(NOTES_KEY);
       $("tab-unlock").classList.add("hidden");
       showWelcome();
       showBanner("Wallet removed from this browser. Restore it with the recovery phrase if you still have the words.");
@@ -1115,7 +1285,10 @@ async function boot() {
     const sess = session;
     scrubSessionSecrets();
     hideBanner();
-    if (sess) showUnlocked(sess);
+    if (sess) {
+      showUnlocked(sess);
+      refreshPrivateView().catch((e) => showBanner(e.message, true));
+    }
     maybeApplyPendingSwUpdate();
   });
 
@@ -1131,6 +1304,43 @@ async function boot() {
   window.addEventListener("pagehide", () => {
     scrubUnlockedDomAndLock();
   });
+
+  const noteFile = $("note-packet-file");
+  if (noteFile) {
+    noteFile.addEventListener("change", async () => {
+      if (!session || !noteFile.files || !noteFile.files[0]) return;
+      try {
+        requireSavedNotesWritable();
+        const packet = await readFileText(noteFile.files[0]);
+        wasm.privateImportNote(session.handle, packet);
+        await persistPrivateNotes();
+        renderPrivateBalance(wasm.privateBalance(session.handle));
+        showBanner("Note packet imported. Amounts come from that packet until you import a WAL file.");
+      } catch (e) {
+        showBanner(e.message, true);
+      } finally {
+        noteFile.value = "";
+      }
+    });
+  }
+  const walFile = $("wal-sync-file");
+  if (walFile) {
+    walFile.addEventListener("change", async () => {
+      if (!session || !walFile.files || !walFile.files[0]) return;
+      try {
+        requireSavedNotesWritable();
+        const walHex = await readFileHex(walFile.files[0]);
+        wasm.privateSyncWal(session.handle, walHex);
+        await persistPrivateNotes();
+        renderPrivateBalance(wasm.privateBalance(session.handle));
+        showBanner("Imported WAL file checked. Spent status comes from that file, not from a live chain lookup.");
+      } catch (e) {
+        showBanner(e.message, true);
+      } finally {
+        walFile.value = "";
+      }
+    });
+  }
 
   $("btn-copy-addr").addEventListener("click", async () => {
     const addr = $("primary-addr").value;
@@ -1220,6 +1430,7 @@ async function boot() {
       await readShownVault();
       await idbDeleteIfMatch(MCW_KEY, shownVault);
       shownVault = null;
+      await idbDeleteKey(NOTES_KEY);
       scrubUnlockedDomAndLock();
       $("view-unlocked").classList.add("hidden");
       $("view-locked").classList.remove("hidden");

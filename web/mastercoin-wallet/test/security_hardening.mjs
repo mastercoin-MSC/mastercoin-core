@@ -130,6 +130,12 @@ assert.ok(buildSh.includes("sha384-"), "build.sh must stamp SHA-384 SRI into dis
 assert.ok(buildSh.includes("__WASM_SHA256__"), "build.sh must stamp pinned WASM SHA-256");
 assert.ok(appJs.includes("verifyWasmIntegrity"), "app.js must verify WASM SHA-256 before instantiate");
 assert.ok(appJs.includes("REQUIRED_WASM_EXPORTS"), "app.js must validate required WASM exports");
+assert.ok(appJs.includes("notesLoadFailed"), "app.js must remember a failed saved-notes load");
+assert.ok(
+  appJs.includes("Saved private notes could not be loaded. They were left unchanged."),
+  "app.js must refuse to overwrite saved notes that failed to load"
+);
+assert.ok(appJs.includes("requireSavedNotesWritable"), "app.js must block note writes after a failed load");
 assert.ok(appJs.includes("encoded.fill(0)"), "app.js must zeroize JS secret input buffer");
 assert.ok(appJs.includes("memNow.fill(0, ptr, ptr + total)"), "app.js must zeroize WASM input memory");
 assert.ok(
