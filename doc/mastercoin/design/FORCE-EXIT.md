@@ -1,5 +1,16 @@
 # Shielded BTC Pool Force-Exit — Complete Design (#306)
 
+> **TL;DR — Spec at a Glance**
+>
+> | Field | Summary |
+> |---|---|
+> | **Purpose** | Specifies unilateral Bitcoin L1 force-exit for shielded BTC pool holders via segregated P2WSH vaults with transfer-time holder binding so funds remain recoverable if operators permanently stop signing. |
+> | **Status** | Design complete (Rounds 1–2); quorum-death P2WSH vault and L1 serializer implemented in Rust (`mastercoin-shielded`), Track B BitVM claim layer deferred, not activated or audited for mainnet. |
+> | **Activation / Gate** | Zero Bitcoin or Omni L1 consensus changes (uses standard Bitcoin P2WSH + `CLTV` scripts); mainnet shielded activation remains parked at `NEVER_ACTIVATED_BLOCK`. |
+> | **Wire / Surface** | Segregated P2WSH vaults (`[10_000, 100_000, 1_000_000, 10_000_000]` sats), decrementing `CLTV` exit timelocks, and pre-signed `MINIMALIF` unilateral exit transactions. |
+> | **Code Entrypoints** | [`rust/crates/mastercoin-shielded/src/force_exit.rs`](../../../rust/crates/mastercoin-shielded/src/force_exit.rs), [`rust/crates/mastercoin-shielded/src/exit_l1.rs`](../../../rust/crates/mastercoin-shielded/src/exit_l1.rs), [`rust/crates/mastercoin-shielded/src/exit_wallet.rs`](../../../rust/crates/mastercoin-shielded/src/exit_wallet.rs) |
+> | **Read Next** | [LEDGER-CORE-SPEC.md](LEDGER-CORE-SPEC.md), [../PRIVACY-FOUNDATION.md](../PRIVACY-FOUNDATION.md) |
+
 **DESIGN — not built, not activated, not audited.**
 
 **Status:** Complete design pass for issue #306, written 16 Dec 2026 (Muse,
