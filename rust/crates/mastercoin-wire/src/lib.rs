@@ -12,6 +12,7 @@ pub mod error;
 pub mod hash;
 pub mod hex;
 pub mod payload;
+pub mod payment_receipt;
 pub mod payment_uri;
 pub mod peg;
 pub mod pq_hash;

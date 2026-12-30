@@ -80,7 +80,7 @@ pub const MIN_POOL_PROTO_LEN: usize = 2_015;
 /// Maximum encoded string length for an internal pool prototype address (`smscpool1` + 2,008 base32 chars).
 pub const MAX_POOL_PROTO_LEN: usize = 2_017;
 
-const BECH32_CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+pub(crate) const BECH32_CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 const POOL_PROTO_V1_DOMAIN: &[u8] = b"Mastercoin:ShieldedAddr:v1:";
 const POOL_PROTO_V2_DOMAIN: &[u8] = b"Mastercoin:ShieldedSubaddr:v2:";
 
@@ -386,7 +386,7 @@ pub struct PoolPrototypeAddress {
     pub kind: PoolPrototypeKind,
 }
 
-fn hrp_expand(hrp: &str) -> Vec<u32> {
+pub(crate) fn hrp_expand(hrp: &str) -> Vec<u32> {
     let mut out = Vec::with_capacity(hrp.len() * 2 + 1);
     for b in hrp.bytes() {
         out.push(u32::from(b >> 5));
@@ -398,7 +398,7 @@ fn hrp_expand(hrp: &str) -> Vec<u32> {
     out
 }
 
-fn bech32_polymod(values: &[u32]) -> u32 {
+pub(crate) fn bech32_polymod(values: &[u32]) -> u32 {
     const GEN: [u32; 5] = [
         0x3b6a_57b2,
         0x2650_8e6d,
@@ -419,7 +419,7 @@ fn bech32_polymod(values: &[u32]) -> u32 {
     chk
 }
 
-fn create_bech32m_checksum(hrp: &str, data: &[u8]) -> [u8; 6] {
+pub(crate) fn create_bech32m_checksum(hrp: &str, data: &[u8]) -> [u8; 6] {
     let mut values = hrp_expand(hrp);
     values.extend(data.iter().map(|&w| u32::from(w)));
     values.extend_from_slice(&[0u32; 6]);
@@ -431,11 +431,11 @@ fn create_bech32m_checksum(hrp: &str, data: &[u8]) -> [u8; 6] {
     out
 }
 
-fn decode_bech32_char(b: u8) -> Option<u8> {
+pub(crate) fn decode_bech32_char(b: u8) -> Option<u8> {
     BECH32_CHARSET.iter().position(|&c| c == b).map(|i| i as u8)
 }
 
-fn convert_bits_8_to_5(bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn convert_bits_8_to_5(bytes: &[u8]) -> Vec<u8> {
     let mut acc: u32 = 0;
     let mut bits: u32 = 0;
     let mut out = Vec::with_capacity((bytes.len() * 8).div_ceil(5));
@@ -453,7 +453,7 @@ fn convert_bits_8_to_5(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-fn convert_bits_5_to_8(words: &[u8]) -> Result<Vec<u8>, UnifiedAddressError> {
+pub(crate) fn convert_bits_5_to_8(words: &[u8]) -> Result<Vec<u8>, UnifiedAddressError> {
     let mut acc: u32 = 0;
     let mut bits: u32 = 0;
     let mut out = Vec::with_capacity((words.len() * 5) / 8);
