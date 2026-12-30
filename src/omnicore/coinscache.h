@@ -48,6 +48,13 @@ public:
 
     /** Block is added to the cache. */
     void BlockCached(const CBlockIndex* pindex);
+
+    /**
+     * Drop in-memory coins when catch-up is below the chainstate tip and the
+     * cache is over its bound. Misses are resolved again from Omni TXDB, the
+     * chainstate snapshot, or the spending block's undo data.
+     */
+    void BoundCacheBelowTip(const CBlockIndex* pindex);
 };
 
 namespace mastercore

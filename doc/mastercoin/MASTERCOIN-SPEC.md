@@ -157,6 +157,8 @@ If an input of a confirmed non-coinbase Omni transaction still cannot be resolve
 
 Omni state and its watermark may be persisted, exported, or advanced only when in-memory state exactly matches one fully parsed block. `PersistInMemoryState` and snapshot export enforce that rule: they refuse incomplete state, a pending disconnect, and any block other than the last fully parsed block. Init, clean start, recovery, connect, disconnect, rewind, interrupted sync, and shutdown all leave an incomplete state unpersisted, so a restart reparses instead of applying a transaction twice. Mempool indexing and read-only RPC decode do not use the halt path. Undo lookup is bound only to the confirmed transaction actually present in the block, and a nested parse of an unconfirmed or mismatched transaction clears that binding for its own scope. Unconfirmed mempool inputs remain unspent in the tip UTXO set and are not read from undo data.
 
+While Omni parses a block that is not the chainstate tip, the in-memory coins cache is bounded to 65536 entries after each finished block. `BlockCached` still clears the cache when the processed block is the chainstate tip. A miss after that trim uses the same lookup order as before: Omni TXDB, the chainstate snapshot, optional `-txindex`, and the spending block's undo record while that confirmed transaction is bound. Recording a spent input uses that same lookup, so a trimmed cache does not drop the coin. Lookup results and consensus hashes must match a parse that kept the unbounded cache. If a confirmed input still cannot be resolved, Omni fails closed as above.
+
 ---
 
 ## 4. Part I — The 2012/2013 Whitepaper Vision (10/10 Completed Across L1 & L2)

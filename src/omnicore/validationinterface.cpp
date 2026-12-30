@@ -324,6 +324,9 @@ bool COmniValidationInterface::SyncToTip(int loadedBlock)
         nTxsFoundTotal += nTxsFoundInBlock;
         nTxsTotal += nTxNum;
         EndProcessTx(pblockindex, nTxsFoundInBlock);
+        // SyncToTip does not call BlockCached. While the chainstate is already
+        // ahead of this block, keep the in-memory coins cache bounded.
+        pCoinsCache->BoundCacheBelowTip(pblockindex);
     }
 
     if (nBlock <= nLastBlock) {
@@ -629,6 +632,7 @@ void COmniValidationInterface::BlockConnected(const std::shared_ptr<const CBlock
     processingBlock.store(false, std::memory_order_release);
 
     pCoinsCache->BlockCached(pindex);
+    pCoinsCache->BoundCacheBelowTip(pindex);
 
     for (auto& tx : block->vtx)
         RemoveTransactionFromMempool(tx);

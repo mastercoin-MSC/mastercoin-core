@@ -9,7 +9,7 @@ by hand: regenerate with `--markdown`, and verify with
 >
 > Architecture reference: `doc/mastercoin/DUCTOR-ADOPTION.md` §1.4.
 
-Inventory summary: **18** C++ `-omni*` daemon flags (4 consensus-authority overrides, 14 general daemon flags) and **76** public fields across **13** Rust service configuration structs (**7** `SECRET`, **87** `public`).
+Inventory summary: **19** C++ `-omni*` daemon flags (4 consensus-authority overrides, 15 general daemon flags) and **76** public fields across **13** Rust service configuration structs (**7** `SECRET`, **88** `public`).
 
 ## 1. C++ Consensus-Authority Override Flags (`-omni*`)
 
@@ -31,6 +31,7 @@ production mainnet nodes outside explicitly coordinated emergency or test runs.
 | Flag | Kind | Default | Lifecycle Scope | Sensitivity | Description | Source(s) |
 |---|---|---|---|---|---|---|
 | `-omnidebug=<category>` | `multi_string` | `[]` | `static/startup/restart-required` | public | Enable an Omni log category in addition to the compiled defaults, or "all" / "none" to set every category. Repeatable; values are applied in order (see src/omnicore/doc/debug.md) | `src/init.cpp:617`, `src/omnicore/log.cpp:230`, `src/omnicore/log.cpp:234` |
+| `-omnidebugcoinscachelimit=<n>` | `integer` | `-1` | `static/startup/restart-required` | public | Maximum in-memory Omni coins kept while parsing below the chainstate tip (default: 65536). Debug only; negative uses the default | `src/init.cpp:630`, `src/omnicore/coinscache.cpp:21` |
 | `-omniforcefullreplay` | `boolean` | `false` | `static/startup/restart-required` | public | Force a full replay of Omni transactions from genesis, ignoring -omnisnapshot and local persisted state (default: 0) | `src/init.cpp:612`, `src/omnicore/omnicore.cpp:1888` |
 | `-omnilogfile` | `string` | `omnicore.log` | `static/startup/restart-required` | public | The path of the log file (default: omnicore.log) | `src/init.cpp:616`, `src/omnicore/log.cpp:104` |
 | `-omniprogressfrequency` | `integer` | `30` | `static/startup/restart-required` | public | Time in seconds after which the initial scanning progress is reported (default: 30) | `src/init.cpp:613`, `src/omnicore/validationinterface.cpp:236` |
@@ -42,8 +43,8 @@ production mainnet nodes outside explicitly coordinated emergency or test runs.
 | `-omnisnapshotcutover=<n>` | `integer` | `-1` | `static/startup/restart-required` | public | Expected cutover height of the -omnisnapshot snapshot; a snapshot at any other height is rejected (default: -1, any height with a trust anchor) | `src/init.cpp:610`, `src/omnicore/omnicore.cpp:1898` |
 | `-omnisnapshotoraclehash=<hash>` | `string` | `` | `static/startup/restart-required` | public | Replay-oracle snapshot state hash at the snapshot cutover height (the statehash omni_exportsnapshot reports on a fully replayed node); the snapshot is rejected unless its state hash matches | `src/init.cpp:611`, `src/omnicore/omnicore.cpp:1896`, `src/omnicore/omnicore.cpp:1897` |
 | `-omniuiwalletscope` | `integer` | `65535` | `static/startup/restart-required` | public | Max. transactions to show in trade and transaction history (default: 65535) | `src/init.cpp:625`, `src/qt/tradehistorydialog.cpp:300`, `src/qt/txhistorydialog.cpp:198` |
-| `-omniunsafe_skipparseheight=<n>` | `integer` | `-1` | `static/startup/restart-required` | public | Regtest only: skip Omni parsing of the given confirmed block height so catch-up can be tested (default: -1, disabled) | `src/init.cpp:629`, `src/omnicore/validationinterface.cpp:500` |
-| `-omniuseragent` | `boolean` | `true` | `static/startup/restart-required` | public | Show Omni and Omni version in user agent string (default: 1) | `src/init.cpp:627`, `src/init.cpp:1303` |
+| `-omniunsafe_skipparseheight=<n>` | `integer` | `-1` | `static/startup/restart-required` | public | Regtest only: skip Omni parsing of the given confirmed block height so catch-up can be tested (default: -1, disabled) | `src/init.cpp:629`, `src/omnicore/validationinterface.cpp:503` |
+| `-omniuseragent` | `boolean` | `true` | `static/startup/restart-required` | public | Show Omni and Omni version in user agent string (default: 1) | `src/init.cpp:627`, `src/init.cpp:1304` |
 
 ## 3. Rust Service Configuration Structs
 

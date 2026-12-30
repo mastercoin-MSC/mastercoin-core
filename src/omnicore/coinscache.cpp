@@ -2,9 +2,29 @@
 #include <chain.h>
 #include <primitives/transaction.h>
 #include <txdb.h>
+#include <util/system.h>
 
 #include <omnicore/coinscache.h>
 #include <omnicore/log.h>
+#include <omnicore/omnicore.h>
+
+namespace {
+//! Fixed in-memory ceiling while Omni parses below the chainstate tip.
+//! One block may exceed this until the block finishes; the next block then
+//! starts from a cache no larger than the bound.
+constexpr size_t DEFAULT_OMNI_COINS_CACHE_LIMIT = 65536;
+
+size_t OmniCoinsCacheLimit()
+{
+    // Hidden debug override so a regtest can force eviction. Negative means
+    // the compiled default. Zero clears the in-memory cache after the block.
+    const int64_t override_limit = gArgs.GetIntArg("-omnidebugcoinscachelimit", -1);
+    if (override_limit >= 0) {
+        return static_cast<size_t>(override_limit);
+    }
+    return DEFAULT_OMNI_COINS_CACHE_LIMIT;
+}
+} // namespace
 
 COmniCoinsCache::COmniCoinsCache(CCoinsViewDB& db, const fs::path& path, bool fWipe) : coinsDB(db)
 {
@@ -42,7 +62,10 @@ void COmniCoinsCache::AddInputs(const std::vector<CTxIn>& vin)
     Coin coin;
     CDBWriteBatch batch;
     for (auto& txin : vin) {
-        if (GetCoin(txin.prevout, coin)) {
+        // Use the same lookup as parsing. After a below-tip trim, a spent
+        // prevout is gone from the in-memory cache and from the tip UTXO
+        // snapshot; confirmed parsing still has the block undo record bound.
+        if (::GetCoin(txin.prevout, coin)) {
             batch.Write(CCoinKey{txin.prevout}, coin);
         }
     }
@@ -100,6 +123,22 @@ void COmniCoinsCache::BlockCached(const CBlockIndex* pindex)
         UpdateSnapshot();
         cacheCoins.clear();
     }
+}
+
+void COmniCoinsCache::BoundCacheBelowTip(const CBlockIndex* pindex)
+{
+    if (pindex == nullptr || pindex->GetBlockHash() == coinsDB.GetBestBlock()) {
+        return;
+    }
+    const size_t limit = OmniCoinsCacheLimit();
+    if (cacheCoins.size() <= limit) {
+        return;
+    }
+    while (cacheCoins.size() > limit) {
+        cacheCoins.erase(cacheCoins.begin());
+    }
+    PrintToLog("Omni coins cache trimmed to %u entries below the chainstate tip\n",
+               static_cast<unsigned>(limit));
 }
 
 /** Deletes all entries of the database and the cache. */
