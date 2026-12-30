@@ -197,6 +197,47 @@
       </div>
     </section>
 
+    <section class="block" id="private-btc">
+      <div class="container">
+        <div class="section-head">
+          <p class="kicker">Private + Quantum-Safe BTC</p>
+          <h2>Private, post-quantum Bitcoin in three steps — no softfork required.</h2>
+          <p class="section-lede">
+            Users never grind for everyday transfers. Mastercoin verifies hash-only post-quantum proofs natively on L2 while Bitcoin L1 stays untouched underneath.
+          </p>
+        </div>
+
+        <div class="pillars" style="grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));">
+          <article class="pillar">
+            <span class="pillar-num">STEP 01 · PEG IN</span>
+            <h3>Lock BTC into a PQ-Hardened Vault</h3>
+            <p>
+              Lock native BTC on Bitcoin L1 in a QSB-hardened / BitVM vault to mint 1:1 in-kind <code>mBTC</code> on the Mastercoin layer — no custodian, no Bitcoin softfork.
+            </p>
+            <div class="pillar-foot">Bitcoin L1 settlement · QSB + BitVM vault</div>
+          </article>
+
+          <article class="pillar">
+            <span class="pillar-num">STEP 02 · SHIELD &amp; TRANSACT</span>
+            <h3>Move <code>mBTC</code> Privately with Zero Grinding</h3>
+            <p>
+              Shield <code>mBTC</code> into the Plonky3 STARK pool. Every transfer hides sender, receiver, and amount with hash-only post-quantum security and millisecond verification — zero GPU grinding per send.
+            </p>
+            <div class="pillar-foot">Plonky3 STARKs · Zero trusted setup · Instant PQ verify</div>
+          </article>
+
+          <article class="pillar">
+            <span class="pillar-num">STEP 03 · PEG OUT</span>
+            <h3>Unshield Back to Native Bitcoin Anytime</h3>
+            <p>
+              Exit back to native Bitcoin L1 whenever you choose. QSB grinding is only needed on rare L1 vault settlements until Bitcoin adds native post-quantum opcodes.
+            </p>
+            <div class="pillar-foot">Non-custodial exit · Omni L1 untouched underneath</div>
+          </article>
+        </div>
+      </div>
+    </section>
+
     <section class="block" id="economics">
       <div class="container">
         <div class="section-head">
@@ -245,21 +286,21 @@
             </p>
           </div>
 
-          <aside class="msc-panel">
+          <aside class="pillar" style="display:flex;flex-direction:column;justify-content:space-between;gap:1.25rem;">
             <div>
-              <p class="kicker">Property #1 · Genesis Asset</p>
-              <h3>What is MSC?</h3>
+              <span class="pillar-num">PROPERTY #1 · ZERO PROTOCOL TOLL</span>
+              <h3>Strictly Opt-In. Never a Gas Token.</h3>
               <p>
-                <code>MSC</code> (Property #1, originally Mastercoin / OMNI) is the scarce 2013 genesis asset of the layer—never re-issued, never inflated, and preserved byte-for-byte on <code>main</code>.
+                <code>MSC</code> (Property #1, originally Mastercoin / OMNI) is the 2013 genesis asset—preserved byte-for-byte on <code>main</code>, never re-issued, and never a toll on using the network.
               </p>
+              <ul class="msc-facts" style="margin-top:1rem;">
+                <li><strong>Bitcoin-only settlement fees:</strong> Nobody needs <code>MSC</code> to send, issue, trade on MetaDEx, or shield assets; the legacy Send-To-Owners per-recipient <code>MSC</code> fee is slated for removal behind <code>FEATURE_STO_FEE_REMOVAL (28)</code>.</li>
+                <li><strong>Zero supply tampering:</strong> Consensus compatibility with Omni v0.12.0.1 is absolute; all existing balances remain untouched.</li>
+                <li><strong>Optional by design:</strong> Use <code>BTC</code>, <code>mBTC</code>, <code>mUSD</code>, <code>MSC</code>, or any user-issued asset on equal footing.</li>
+              </ul>
             </div>
-            <ul class="msc-facts">
-              <li><strong>Protocol native unit:</strong> Required for Send-To-Owners (STO) fee distributions and canonical MetaDEx base pairs. The per-recipient MSC fee is planned for removal behind a <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/REVIVAL-ROADMAP.md#planned-removal-of-the-send-to-owners-msc-fee">consensus activation</a>, with no date yet, after which STO needs only the normal BTC fee.</li>
-              <li><strong>Economic collateral:</strong> Bonds non-custodial escrow arbiters, clearinghouse relayers, and BitVM challenger watchers.</li>
-              <li><strong>Zero supply tampering:</strong> Consensus compatibility with Omni v0.12.0.1 is absolute; existing balances remain untouched.</li>
-            </ul>
             <div>
-              <a class="btn btn-copper" href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/COST-MODEL.md" target="_blank" rel="noopener">Read Cost Model →</a>
+              <a class="btn btn-ghost" href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/COST-MODEL.md" target="_blank" rel="noopener">Read Cost Model →</a>
             </div>
           </aside>
         </div>
