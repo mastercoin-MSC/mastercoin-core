@@ -574,17 +574,33 @@ function renderPrivateBalance(balance) {
   }
 }
 
+const NOTES_LOAD_FAILED =
+  "Saved private notes could not be loaded. They were left unchanged. Reload the wallet before importing notes or a WAL file.";
+
+function requireSavedNotesWritable() {
+  if (session && session.notesLoadFailed) {
+    throw new Error(NOTES_LOAD_FAILED);
+  }
+}
+
 async function persistPrivateNotes() {
   if (!session || !wasm) return;
+  requireSavedNotesWritable();
   const sealed = wasm.privateNotesSeal(session.handle);
   await idbPut(NOTES_KEY, sealed.notes_base64);
 }
 
 async function loadPrivateNotes() {
   if (!session || !wasm) return;
+  session.notesLoadFailed = false;
   const saved = await idbGet(NOTES_KEY);
   if (typeof saved === "string" && saved.length > 0) {
-    wasm.privateNotesOpen(session.handle, saved);
+    try {
+      wasm.privateNotesOpen(session.handle, saved);
+    } catch (_) {
+      session.notesLoadFailed = true;
+      throw new Error(NOTES_LOAD_FAILED);
+    }
   }
 }
 
@@ -1294,6 +1310,7 @@ async function boot() {
     noteFile.addEventListener("change", async () => {
       if (!session || !noteFile.files || !noteFile.files[0]) return;
       try {
+        requireSavedNotesWritable();
         const packet = await readFileText(noteFile.files[0]);
         wasm.privateImportNote(session.handle, packet);
         await persistPrivateNotes();
@@ -1311,6 +1328,7 @@ async function boot() {
     walFile.addEventListener("change", async () => {
       if (!session || !walFile.files || !walFile.files[0]) return;
       try {
+        requireSavedNotesWritable();
         const walHex = await readFileHex(walFile.files[0]);
         wasm.privateSyncWal(session.handle, walHex);
         await persistPrivateNotes();

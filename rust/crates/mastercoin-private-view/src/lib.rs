@@ -282,30 +282,17 @@ impl PrivateViewState {
         if !saw_terminal {
             return Err("saved notes missing terminal_drain_mode".into());
         }
-        let pk = self.stark_keypair().1;
-        for (i, note) in notes.iter().enumerate() {
-            if note.leaf >= leaves.len() {
-                return Err("saved note leaf is outside the saved tree".into());
-            }
-            let check = OutputNoteWitness {
-                amount: note.amount,
-                pk_hash: pk,
-                salt: note.salt,
-            }
-            .commitment(self.network, note.asset)
-            .to_bytes();
-            if leaves[note.leaf] != check {
-                return Err("saved note does not open to this wallet's key".into());
-            }
-            if notes[..i].iter().any(|prev| {
-                prev.leaf == note.leaf
-                    && prev.salt == note.salt
-                    && prev.asset == note.asset
-                    && prev.amount == note.amount
-            }) {
-                return Err("duplicate saved note".into());
-            }
-        }
+        validate_notes_against_tree(self.network, self.stark_keypair().1, &leaves, &notes).map_err(
+            |e| match e.as_str() {
+                "duplicate leaf" => "duplicate saved leaf".into(),
+                "duplicate note" => "duplicate saved note".into(),
+                "note leaf is outside the tree" => "saved note leaf is outside the saved tree".into(),
+                "note does not open to this wallet's key" => {
+                    "saved note does not open to this wallet's key".into()
+                }
+                other => other.to_string(),
+            },
+        )?;
         self.leaves = leaves;
         self.notes = notes;
         // Saved records never restore a WAL check or drain mode. Those
@@ -322,6 +309,57 @@ fn parse_flag01(v: &str, what: &str) -> VResult<bool> {
         "1" => Ok(true),
         _ => Err(format!("bad {what} flag")),
     }
+}
+
+fn note_commitment(
+    network: LedgerNetwork,
+    pk_hash: StarkDigest,
+    note: &PrivateNote,
+) -> [u8; 32] {
+    OutputNoteWitness {
+        amount: note.amount,
+        pk_hash,
+        salt: note.salt,
+    }
+    .commitment(network, note.asset)
+    .to_bytes()
+}
+
+/// Shared intake, sync, and restore checks. Unspent notes must sit at
+/// their claimed leaf and open to this wallet. Spent notes may be absent
+/// after a pre-landing sync or reorg; they still cannot be zero-amount or
+/// duplicated, and a later sync recovers them by recomputed commitment.
+fn validate_notes_against_tree(
+    network: LedgerNetwork,
+    pk_hash: StarkDigest,
+    leaves: &[[u8; 32]],
+    notes: &[PrivateNote],
+) -> VResult<()> {
+    for (i, leaf) in leaves.iter().enumerate() {
+        if leaves[..i].iter().any(|prev| prev == leaf) {
+            return Err("duplicate leaf".into());
+        }
+    }
+    for (i, note) in notes.iter().enumerate() {
+        if note.amount == 0 {
+            return Err("zero-amount note".into());
+        }
+        if notes[..i].iter().any(|prev| {
+            prev.asset == note.asset && prev.amount == note.amount && prev.salt == note.salt
+        }) {
+            return Err("duplicate note".into());
+        }
+        if note.spent {
+            continue;
+        }
+        if note.leaf >= leaves.len() {
+            return Err("note leaf is outside the tree".into());
+        }
+        if leaves[note.leaf] != note_commitment(network, pk_hash, note) {
+            return Err("note does not open to this wallet's key".into());
+        }
+    }
+    Ok(())
 }
 
 pub fn parse_network_for_view(s: &str) -> VResult<LedgerNetwork> {
@@ -450,34 +488,73 @@ pub fn import_note_packet(
     let (mut network, mut asset, mut amount, mut salt_cm) = (None, None, None, None);
     let mut leaves: Vec<[u8; 32]> = Vec::new();
     let mut salt = None;
+    let mut saw_version = false;
+    let mut saw_network = false;
+    let mut saw_asset = false;
+    let mut saw_amount = false;
+    let mut saw_salt = false;
+    let mut saw_commitment = false;
     for line in text.lines() {
         let (k, v) = line.split_once('=').ok_or("corrupt packet")?;
         match k {
             "network" => {
+                if saw_network {
+                    return Err("duplicate packet key network".into());
+                }
                 let net = v.parse::<u8>().map_err(|_| "packet has invalid network")?;
                 if net != state.network.tag_byte() {
                     return Err("packet is for another network".into());
                 }
                 network = Some(net);
+                saw_network = true;
             }
-            "asset" => asset = Some(v.parse().map_err(|_| "packet has invalid asset")?),
-            "amount" => amount = Some(v.parse().map_err(|_| "packet has invalid amount")?),
+            "asset" => {
+                if saw_asset {
+                    return Err("duplicate packet key asset".into());
+                }
+                asset = Some(v.parse().map_err(|_| "packet has invalid asset")?);
+                saw_asset = true;
+            }
+            "amount" => {
+                if saw_amount {
+                    return Err("duplicate packet key amount".into());
+                }
+                amount = Some(v.parse().map_err(|_| "packet has invalid amount")?);
+                saw_amount = true;
+            }
             "salt" => {
+                if saw_salt {
+                    return Err("duplicate packet key salt".into());
+                }
                 let b = hex::decode(v).map_err(|_| "packet has invalid salt")?;
                 let arr = <[u8; 32]>::try_from(&b[..]).map_err(|_| "packet has invalid salt")?;
                 salt = Some(StarkDigest::from_bytes(&arr).map_err(|_| "non-canonical salt")?);
+                saw_salt = true;
             }
             "commitment" => {
+                if saw_commitment {
+                    return Err("duplicate packet key commitment".into());
+                }
                 let b = hex::decode(v).map_err(|_| "packet has invalid commitment")?;
                 salt_cm = Some(
                     <[u8; 32]>::try_from(&b[..]).map_err(|_| "packet has invalid commitment")?,
                 );
+                saw_commitment = true;
             }
             "leaf" => {
                 let b = hex::decode(v).map_err(|_| "packet has invalid leaf")?;
-                leaves.push(<[u8; 32]>::try_from(&b[..]).map_err(|_| "packet has invalid leaf")?);
+                let leaf = <[u8; 32]>::try_from(&b[..]).map_err(|_| "packet has invalid leaf")?;
+                if leaves.iter().any(|existing| existing == &leaf) {
+                    return Err("duplicate packet leaf".into());
+                }
+                leaves.push(leaf);
             }
-            "version" => {}
+            "version" => {
+                if saw_version {
+                    return Err("duplicate packet key version".into());
+                }
+                saw_version = true;
+            }
             _ => return Err(format!("unknown packet key: {k}")),
         }
     }
@@ -486,6 +563,9 @@ pub fn import_note_packet(
     let amount = amount.ok_or("packet missing required field: amount")?;
     let salt = salt.ok_or("packet missing required field: salt")?;
     let cm = salt_cm.ok_or("packet missing required field: commitment")?;
+    if amount == 0 {
+        return Err("zero-amount note".into());
+    }
     if leaves.is_empty() {
         return Err("packet missing required field: leaf".into());
     }
@@ -504,8 +584,9 @@ pub fn import_note_packet(
         .position(|l| l == &cm)
         .ok_or("commitment not in packet tree")?;
     let already_imported = state.notes.iter().any(|n| {
-        n.leaf == leaf && n.salt == salt && n.asset == asset && n.amount == amount
+        n.salt == salt && n.asset == asset && n.amount == amount
     });
+    let pk = state.stark_keypair().1;
     if already_imported {
         if reject_duplicate {
             return Err("duplicate note packet".into());
@@ -518,9 +599,13 @@ pub fn import_note_packet(
         if !trees_consistent {
             return Err("packet note tree does not extend this wallet's tree".into());
         }
-        if leaves.len() > state.leaves.len() {
-            state.leaves = leaves;
-        }
+        let candidate_leaves = if leaves.len() > state.leaves.len() {
+            leaves
+        } else {
+            state.leaves.clone()
+        };
+        validate_notes_against_tree(state.network, pk, &candidate_leaves, &state.notes)?;
+        state.leaves = candidate_leaves;
         return Ok(ImportOutcome {
             imported: false,
             asset,
@@ -531,11 +616,11 @@ pub fn import_note_packet(
     if leaves.len() < state.leaves.len() || leaves[..state.leaves.len()] != state.leaves[..] {
         return Err("packet note tree does not extend this wallet's tree".into());
     }
-    state.leaves = leaves;
+    let mut candidate_notes = state.notes.clone();
     // Packets are built from the sender's predicted tree before the
     // transfer lands. Record the note unconfirmed so a later sync can
     // mark it spent while absent and restore it once it is canonical.
-    state.notes.push(PrivateNote {
+    candidate_notes.push(PrivateNote {
         asset,
         amount,
         salt,
@@ -543,6 +628,9 @@ pub fn import_note_packet(
         spent: false,
         confirmed: false,
     });
+    validate_notes_against_tree(state.network, pk, &leaves, &candidate_notes)?;
+    state.leaves = leaves;
+    state.notes = candidate_notes;
     // A newly imported note has not been checked against a later WAL.
     state.wal_checked = false;
     Ok(ImportOutcome {
@@ -561,22 +649,30 @@ pub fn sync_view_from_wal(
 ) -> VResult<WalSyncSummary> {
     let sync = extract_private_pool_sync_from_wal(wal_bytes)
         .map_err(|e| format!("invalid private-pool WAL: {e:?}"))?;
+    validate_notes_against_tree(
+        state.network,
+        state.stark_keypair().1,
+        &sync.leaves,
+        &[],
+    )
+    .map_err(|e| {
+        if e == "duplicate leaf" {
+            "duplicate WAL leaf".into()
+        } else {
+            e
+        }
+    })?;
 
     let (_, my_pk) = state.stark_keypair();
+    let mut candidate_notes = state.notes.clone();
     let mut relocated_leaves: Vec<(usize, usize)> = Vec::new();
     let mut newly_confirmed: Vec<usize> = Vec::new();
     let mut absent_spent_notes: Vec<usize> = Vec::new();
-    for (idx, n) in state.notes.iter().enumerate() {
+    for (idx, n) in candidate_notes.iter().enumerate() {
         if n.amount == 0 {
-            continue;
+            return Err("zero-amount note".into());
         }
-        let expected_cm = OutputNoteWitness {
-            amount: n.amount,
-            pk_hash: my_pk,
-            salt: n.salt,
-        }
-        .commitment(state.network, n.asset)
-        .to_bytes();
+        let expected_cm = note_commitment(state.network, my_pk, n);
         let nf = note_nullifier(state.network, &state.seed, n);
         let canonical_spent = sync.spent_nullifiers.contains(&nf);
         if let Some(new_leaf) = sync.leaves.iter().position(|cm| *cm == expected_cm) {
@@ -602,26 +698,16 @@ pub fn sync_view_from_wal(
     }
 
     for (idx, new_leaf) in relocated_leaves {
-        state.notes[idx].leaf = new_leaf;
+        candidate_notes[idx].leaf = new_leaf;
     }
     for idx in newly_confirmed {
-        state.notes[idx].confirmed = true;
-    }
-
-    state.leaves = sync.leaves;
-    state.terminal_drain_mode = sync.terminal_drain_mode;
-    if let (Some(acct), Some(nonce_slot)) = (shield_account, shield_nonce) {
-        if let Some(&wal_nonce) = sync.next_nonces.get(&acct) {
-            if wal_nonce > *nonce_slot {
-                *nonce_slot = wal_nonce;
-            }
-        }
+        candidate_notes[idx].confirmed = true;
     }
 
     let mut newly_marked_spent = 0usize;
     let mut unspent_notes = 0usize;
-    let mut spent_flags = Vec::with_capacity(state.notes.len());
-    for (idx, n) in state.notes.iter().enumerate() {
+    let mut spent_flags = Vec::with_capacity(candidate_notes.len());
+    for (idx, n) in candidate_notes.iter().enumerate() {
         let nf = note_nullifier(state.network, &state.seed, n);
         let is_spent = absent_spent_notes.contains(&idx) || sync.spent_nullifiers.contains(&nf);
         if is_spent && !n.spent {
@@ -632,8 +718,20 @@ pub fn sync_view_from_wal(
         }
         spent_flags.push(is_spent);
     }
-    for (n, flag) in state.notes.iter_mut().zip(spent_flags) {
+    for (n, flag) in candidate_notes.iter_mut().zip(spent_flags) {
         n.spent = flag;
+    }
+    validate_notes_against_tree(state.network, my_pk, &sync.leaves, &candidate_notes)?;
+
+    state.notes = candidate_notes;
+    state.leaves = sync.leaves;
+    state.terminal_drain_mode = sync.terminal_drain_mode;
+    if let (Some(acct), Some(nonce_slot)) = (shield_account, shield_nonce) {
+        if let Some(&wal_nonce) = sync.next_nonces.get(&acct) {
+            if wal_nonce > *nonce_slot {
+                *nonce_slot = wal_nonce;
+            }
+        }
     }
 
     Ok(WalSyncSummary {
@@ -869,6 +967,187 @@ mod tests {
         let mut fresh = PrivateViewState::from_seed(LedgerNetwork::Signet, [0x11u8; 32]).unwrap();
         assert_eq!(
             fresh.restore_notes(&tampered).unwrap_err(),
+            "saved note leaf is outside the saved tree"
+        );
+    }
+
+    fn canonical_digest(tag: u8) -> [u8; 32] {
+        derive_secret_key(LedgerNetwork::Signet, &[tag; 32]).to_bytes()
+    }
+
+    fn wal_shield(cm0: [u8; 32], cm1: [u8; 32]) -> Vec<u8> {
+        mastercoin_ledger_core::WalRecord::PrivateTransferApplied {
+            asset: ASSET_MSC,
+            mode: mastercoin_ledger_core::PrivateDeltaMode::Shield,
+            delta_amount: 50_000_000,
+            bound_account: Some([0x02u8; 33]),
+            merkle_root: canonical_digest(0x90),
+            nullifiers: [canonical_digest(0x91), canonical_digest(0x92)],
+            new_commitments: [cm0, cm1],
+            shield_nonce: Some(0),
+            new_merkle_root: canonical_digest(0x93),
+            proof_sha256: [0xAAu8; 32],
+        }
+        .encode()
+        .expect("encode WAL record")
+    }
+
+    fn commitment_of(view: &PrivateViewState, amount: u64, salt: StarkDigest) -> [u8; 32] {
+        OutputNoteWitness {
+            amount,
+            pk_hash: view.stark_keypair().1,
+            salt,
+        }
+        .commitment(view.network, ASSET_MSC)
+        .to_bytes()
+    }
+
+    fn assert_round_trip(view: &PrivateViewState) {
+        let saved = view.serialize_notes();
+        let mut restored =
+            PrivateViewState::from_seed(view.network, *view.seed_bytes()).unwrap();
+        restored
+            .restore_notes(&saved)
+            .expect("reachable import/sync state must restore");
+        assert_eq!(restored.notes.len(), view.notes.len());
+        assert_eq!(restored.leaves, view.leaves);
+        assert!(!restored.wal_checked);
+        assert!(restored.notes.iter().all(|n| !n.confirmed));
+    }
+
+    #[test]
+    fn import_and_sync_states_round_trip_through_restore() {
+        let seed = [0x11u8; 32];
+        let mut view = PrivateViewState::from_seed(LedgerNetwork::Signet, seed).unwrap();
+        let salt = salt_from(1);
+        let packet = packet_for_note(
+            LedgerNetwork::Signet,
+            view.stark_keypair().1,
+            ASSET_MSC,
+            50_000_000,
+            salt,
+            &[],
+        );
+        view.import_packet(&packet, true).unwrap();
+        assert_round_trip(&view);
+
+        let cm = commitment_of(&view, 50_000_000, salt);
+        view.sync_from_wal_file(&wal_shield(cm, canonical_digest(0x41)))
+            .unwrap();
+        assert!(view.notes[0].confirmed);
+        assert_round_trip(&view);
+    }
+
+    #[test]
+    fn pre_land_sync_absent_note_survives_restore_and_recovers() {
+        let seed = [0x11u8; 32];
+        let mut view = PrivateViewState::from_seed(LedgerNetwork::Signet, seed).unwrap();
+        let pk = view.stark_keypair().1;
+        let salt1 = salt_from(1);
+        let salt2 = salt_from(2);
+        let cm1 = commitment_of(&view, 50_000_000, salt1);
+        let dummy1 = canonical_digest(0x41);
+        view.import_packet(
+            &packet_for_note(LedgerNetwork::Signet, pk, ASSET_MSC, 50_000_000, salt1, &[]),
+            true,
+        )
+        .unwrap();
+        view.import_packet(
+            &packet_for_note(
+                LedgerNetwork::Signet,
+                pk,
+                ASSET_MSC,
+                25_000_000,
+                salt2,
+                &[cm1, dummy1],
+            ),
+            true,
+        )
+        .unwrap();
+
+        let wal1 = wal_shield(cm1, dummy1);
+        view.sync_from_wal_file(&wal1).unwrap();
+        assert!(view.notes[1].spent);
+        assert_eq!(view.unspent_balance(ASSET_MSC), 50_000_000);
+        assert_round_trip(&view);
+
+        let mut reopened = PrivateViewState::from_seed(LedgerNetwork::Signet, seed).unwrap();
+        reopened.restore_notes(&view.serialize_notes()).unwrap();
+        assert!(reopened.notes[1].spent);
+        assert!(!reopened.notes[1].confirmed);
+
+        let cm2 = commitment_of(&view, 25_000_000, salt2);
+        let mut wal2 = wal1;
+        wal2.extend(wal_shield(cm2, canonical_digest(0x42)));
+        reopened.sync_from_wal_file(&wal2).unwrap();
+        assert!(!reopened.notes[1].spent);
+        assert!(reopened.notes[1].confirmed);
+        assert_eq!(reopened.unspent_balance(ASSET_MSC), 75_000_000);
+        assert_round_trip(&reopened);
+    }
+
+    #[test]
+    fn intake_and_sync_reject_duplicates_zero_amount_and_leave_state_unchanged() {
+        let seed = [0x11u8; 32];
+        let mut view = PrivateViewState::from_seed(LedgerNetwork::Signet, seed).unwrap();
+        let pk = view.stark_keypair().1;
+        let salt = salt_from(1);
+        let packet = packet_for_note(LedgerNetwork::Signet, pk, ASSET_MSC, 50_000_000, salt, &[]);
+        view.import_packet(&packet, true).unwrap();
+        let before_leaves = view.leaves.clone();
+        let before_notes = view.notes.len();
+
+        let zero = packet_for_note(LedgerNetwork::Signet, pk, ASSET_MSC, 0, salt_from(3), &[]);
+        assert_eq!(view.import_packet(&zero, true).unwrap_err(), "zero-amount note");
+
+        let dup_key = format!("{packet}amount=1\n");
+        assert_eq!(
+            view.import_packet(&dup_key, true).unwrap_err(),
+            "duplicate packet key amount"
+        );
+
+        let cm = commitment_of(&view, 50_000_000, salt);
+        let salt_atk = salt_from(9);
+        let atk = packet_for_note(LedgerNetwork::Signet, pk, ASSET_MSC, 1, salt_atk, &[cm]);
+        let dup_leaf = format!("{atk}leaf={}\n", hex::encode(&cm));
+        assert_eq!(
+            view.import_packet(&dup_leaf, true).unwrap_err(),
+            "duplicate packet leaf"
+        );
+
+        assert_eq!(
+            view.sync_from_wal_file(&wal_shield(cm, cm)).unwrap_err(),
+            "duplicate WAL leaf"
+        );
+
+        assert_eq!(view.leaves, before_leaves);
+        assert_eq!(view.notes.len(), before_notes);
+        assert_eq!(view.unspent_balance(ASSET_MSC), 50_000_000);
+        assert_round_trip(&view);
+    }
+
+    #[test]
+    fn restore_still_rejects_unspent_note_missing_from_tree() {
+        let mut view = view_with_imported_note();
+        view.notes[0].spent = true;
+        let saved_spent = view.serialize_notes().replace(
+            &format!("leaf={}\n", hex::encode(&view.leaves[0])),
+            "",
+        );
+        let mut spent_restore =
+            PrivateViewState::from_seed(LedgerNetwork::Signet, [0x11u8; 32]).unwrap();
+        spent_restore.restore_notes(&saved_spent).unwrap();
+        assert!(spent_restore.notes[0].spent);
+
+        view.notes[0].spent = false;
+        let saved_unspent = view.serialize_notes().replace(
+            &format!("leaf={}\n", hex::encode(&view.leaves[0])),
+            "",
+        );
+        let mut unspent_restore =
+            PrivateViewState::from_seed(LedgerNetwork::Signet, [0x11u8; 32]).unwrap();
+        assert_eq!(
+            unspent_restore.restore_notes(&saved_unspent).unwrap_err(),
             "saved note leaf is outside the saved tree"
         );
     }
