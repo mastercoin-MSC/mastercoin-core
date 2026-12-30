@@ -1223,6 +1223,27 @@ mod tests {
     }
 
     #[test]
+    fn payment_uri_build_preserves_canonical_stark_private_network() {
+        let addr = "smsc1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9swf7tvu";
+        let uri = build_payment_uri_impl(&format!(
+            r#"{{"recipient":"{addr}","asset_id":1,"amount_atomic":100000000}}"#
+        ))
+        .expect("canonical Signet StarkPrivate URI");
+        assert!(uri.contains(&format!("mastercoin:{addr}")), "uri: {uri}");
+        let parsed = MastercoinPaymentUri::parse(&format!("mastercoin:{addr}")).unwrap();
+        assert_eq!(
+            parsed.recipient_kind,
+            mastercoin_wire::RecipientKind::StarkPrivate
+        );
+        assert_eq!(parsed.network, mastercoin_wire::UriNetwork::Signet);
+        let val = validate_address_impl(addr).unwrap();
+        assert!(
+            val.contains("\"valid\":false"),
+            "wasm validate must refuse StarkPrivate: {val}"
+        );
+    }
+
+    #[test]
     fn adversarial_json_value_as_key_spoof_and_duplicates() {
         // A top-level string *value* equal to the key name, followed by a
         // colon (malformed JSON), must not shadow the real key.
