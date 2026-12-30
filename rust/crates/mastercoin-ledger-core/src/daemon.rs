@@ -696,20 +696,36 @@ impl AnchorTracker {
             .filter(|a| a.epoch == epoch && a.order_key().is_some() && a.merged_root == want)
             .min_by_key(|a| a.order_key())
     }
-    /// Earliest confirmed anchor whose *unpacked* state commitment
-    /// equals `state_commitment` (any payload): the cross-payload
-    /// FP-4 field `submit` races on, so a later anchor with a
-    /// different payload cannot fork away from an earlier one.
+    /// Earliest confirmed anchor committing `state_commitment`
+    /// (any payload): the single cross-payload FP-4 field `submit`
+    /// races on, so a later anchor with a different payload cannot
+    /// fork away from an earlier one. With no verified-payload set,
+    /// only anchors with unpacked commitments can be attributed to
+    /// a state — a merged root is a hash and cannot be inverted.
     pub fn winner_for_state(&self, epoch: EpochId, state_commitment: &[u8;32]) -> Option<&ObservedAnchor> {
         self.winner_for_state_filtered(epoch, state_commitment, None)
     }
-    /// As `winner_for_state`, optionally restricted to payloads
-    /// the daemon verified — a poison anchor with an unverified
-    /// payload then cannot block an honest verified one.
+    /// As `winner_for_state`, restricted to payloads the daemon
+    /// verified — a poison anchor with an unverified payload then
+    /// cannot block an honest verified one.
+    ///
+    /// QA-1 (PR #1090): this is ONE unified field over both anchor
+    /// representations. An anchor is in the field when it commits
+    /// `(state_commitment, p)` for some verified `p`, judged either
+    /// by its unpacked commitments or — for merged-root-only L1
+    /// anchors, whose `MCLA` payload carries nothing else — by
+    /// `merged_root == merged_anchor_root(state_commitment, p)`.
+    /// Racing merged-only anchors only within their own root class
+    /// (`winner_for`) let a later merged-only anchor with a
+    /// different verified payload fork away from an earlier one.
     pub fn winner_for_state_filtered(&self, epoch: EpochId, state_commitment: &[u8;32], verified: Option<&std::collections::BTreeSet<[u8; 32]>>) -> Option<&ObservedAnchor> {
+        let verified_roots: Option<std::collections::BTreeSet<[u8; 32]>> = verified
+            .map(|set| set.iter().map(|p| merged_anchor_root(state_commitment, p)).collect());
         self.by_txid.values()
-            .filter(|a| a.epoch == epoch && a.order_key().is_some() && a.state_commitment().as_ref() == Some(state_commitment)
-                && verified.map_or(true, |set| a.payload_commitment().is_some_and(|p| set.contains(&p))))
+            .filter(|a| a.epoch == epoch && a.order_key().is_some()
+                && ((a.state_commitment().as_ref() == Some(state_commitment)
+                        && verified.map_or(true, |set| a.payload_commitment().is_some_and(|p| set.contains(&p))))
+                    || verified_roots.as_ref().is_some_and(|roots| roots.contains(&a.merged_root))))
             .min_by_key(|a| a.order_key())
     }
     pub fn get(&self, txid: &[u8;32]) -> Option<&ObservedAnchor> { self.by_txid.get(txid) }
@@ -1001,22 +1017,25 @@ impl<S: WalSink> LedgerDaemon<S> {
                     return Err(DaemonError::AnchorNotWinner);
                 }
             }
-            // FP-4 across ALL anchors committing this state (any
-            // payload), not per-payload partitions (B-2.2 fork):
-            // a later anchor loses even if its caller prefers its
-            // payload. Merged-only anchors race on the verified
-            // merged root.
-            let earliest = if obs.commitments.is_some() {
-                let verified_set = self.verified_payloads.get(epoch).filter(|s| !s.is_empty());
-                let by_state = self.anchors.winner_for_state_filtered(*epoch, state_commitment, verified_set).map(|w| w.txid);
-                let by_root = self.anchors.winner_for(*epoch, state_commitment, payload_commitment).map(|w| w.txid);
-                // Submitted must be the winner of its root class
-                // AND no same-state anchor may precede it.
-                if by_root.as_ref() != Some(anchor_txid) { return Err(DaemonError::AnchorNotWinner); }
-                by_state
-            } else {
-                self.anchors.winner_for(*epoch, state_commitment, payload_commitment).map(|w| w.txid)
-            };
+            // FP-4 across ALL anchors committing this state with a
+            // verified payload (any payload, either representation),
+            // not per-payload or per-representation partitions
+            // (B-2.2 fork; QA-1 on PR #1090 for the merged-only
+            // branch): a later anchor loses even if its caller
+            // prefers its payload — tx_index=2 always loses to a
+            // valid tx_index=1. `winner_for_state_filtered` is the
+            // one unified field; merged-only anchors enter it via
+            // their merged root (see its docs). The submitted anchor
+            // is always in that field (unpacked: by its commitments;
+            // merged-only: its payload was required verified above),
+            // so `earliest` is never spuriously empty. The extra
+            // `winner_for` check covers the no-registry unpacked
+            // case, where a same-root merged-only competitor cannot
+            // be attributed to this state through a verified set.
+            let verified_set = self.verified_payloads.get(epoch).filter(|s| !s.is_empty());
+            let by_root = self.anchors.winner_for(*epoch, state_commitment, payload_commitment).map(|w| w.txid);
+            if by_root.as_ref() != Some(anchor_txid) { return Err(DaemonError::AnchorNotWinner); }
+            let earliest = self.anchors.winner_for_state_filtered(*epoch, state_commitment, verified_set).map(|w| w.txid);
             match earliest {
                 Some(t) if &t == anchor_txid => {}
                 _ => return Err(DaemonError::AnchorNotWinner),

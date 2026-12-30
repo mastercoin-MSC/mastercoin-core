@@ -205,3 +205,64 @@ fn authorized_env(signed:SignedTransfer,prevout:[u8;36],net:LedgerNetwork,holder
  daemon.submit(&t,HEIGHT,&FakeVerifier,&deposits,&NoL1Exits).expect("verified payload anchors");
  assert_eq!(daemon.current_epoch(),1);
 }
+// ---- QA-1 (PR #1090 Muse QA 1-of-2 FAIL): FP-4 fork through the
+// merged-root-only branch. Merged-only is the realistic L1 path
+// (MCLA payloads carry only (epoch, merged_root)); the merged-only
+// race must run over ALL confirmed anchors committing this state
+// with a verified payload, not just the submitted payload's own
+// root class.
+#[test] fn qa1_merged_only_competing_verified_payloads_cannot_fork(){
+ // QA probe: epoch 0, one state_commitment, two merged-only anchors
+ // P_A at (900000,1) and P_B at (900000,2), both payloads honestly
+ // verified (two sponsor batches over one transitions root). Every
+ // node must anchor P_A regardless of local submission order.
+ let (pa,pb)=([0xA1;32],[0xB2;32]); let (txa,txb)=([0x1A;32],[0x2B;32]);
+ let mk=||{let (mut d,dep)=funded_daemon(LedgerNetwork::Signet); let sc=d.state_commitment().unwrap();
+   d.anchors.observe_confirmed(ObservedAnchor::from_merged_root(txa,0,merged_anchor_root(&sc,&pa),Some(HEIGHT),Some(1)));
+   d.anchors.observe_confirmed(ObservedAnchor::from_merged_root(txb,0,merged_anchor_root(&sc,&pb),Some(HEIGHT),Some(2)));
+   d.register_verified_payload_commitment(0,pa);
+   d.register_verified_payload_commitment(0,pb);
+   (d,dep,sc)};
+ // Node 1 submits the tx_index=2 anchor first: must lose to the
+ // earlier valid tx_index=1 anchor it already observed.
+ let (mut n1,dep1,sc1)=mk();
+ assert_eq!(n1.submit(&Transition::EpochAnchor{epoch:0,anchor_txid:txb,state_commitment:sc1,payload_commitment:pb},HEIGHT,&FakeVerifier,&dep1,&NoL1Exits),Err(DaemonError::AnchorNotWinner),"merged-only tx_index=2 must lose FP-4 to earlier verified tx_index=1");
+ assert_eq!(n1.current_epoch(),0,"losing anchor must not settle the epoch");
+ n1.submit(&Transition::EpochAnchor{epoch:0,anchor_txid:txa,state_commitment:sc1,payload_commitment:pa},HEIGHT,&FakeVerifier,&dep1,&NoL1Exits).expect("earliest verified merged-only anchor wins");
+ assert_eq!(n1.current_epoch(),1);
+ // Node 2 submits in chain order and anchors the same payload:
+ // no fork across submission orders.
+ let (mut n2,dep2,sc2)=mk();
+ n2.submit(&Transition::EpochAnchor{epoch:0,anchor_txid:txa,state_commitment:sc2,payload_commitment:pa},HEIGHT,&FakeVerifier,&dep2,&NoL1Exits).expect("tx_index=1 anchors on every node");
+ assert_eq!(n2.current_epoch(),1);
+}
+#[test] fn qa1_cross_class_competing_verified_payloads_cannot_fork(){
+ // The unified FP-4 field spans anchor representations: an earlier
+ // merged-only anchor blocks a later unpacked one and vice versa.
+ let (pa,pb)=([0xA1;32],[0xB2;32]); let (txa,txb)=([0x1A;32],[0x2B;32]);
+ // Earlier merged-only (P_A, idx1) vs later unpacked (P_B, idx2).
+ let (mut n1,dep1)=funded_daemon(LedgerNetwork::Signet); let sc1=n1.state_commitment().unwrap();
+ n1.anchors.observe_confirmed(ObservedAnchor::from_merged_root(txa,0,merged_anchor_root(&sc1,&pa),Some(HEIGHT),Some(1)));
+ n1.anchors.observe_confirmed(ObservedAnchor::new(txb,0,sc1,pb,Some(HEIGHT),Some(2)));
+ n1.register_verified_payload_commitment(0,pa); n1.register_verified_payload_commitment(0,pb);
+ assert_eq!(n1.submit(&Transition::EpochAnchor{epoch:0,anchor_txid:txb,state_commitment:sc1,payload_commitment:pb},HEIGHT,&FakeVerifier,&dep1,&NoL1Exits),Err(DaemonError::AnchorNotWinner),"later unpacked anchor loses to earlier merged-only verified anchor");
+ n1.submit(&Transition::EpochAnchor{epoch:0,anchor_txid:txa,state_commitment:sc1,payload_commitment:pa},HEIGHT,&FakeVerifier,&dep1,&NoL1Exits).expect("earlier merged-only anchor wins");
+ // Earlier unpacked (P_A, idx1) vs later merged-only (P_B, idx2).
+ let (mut n2,dep2)=funded_daemon(LedgerNetwork::Signet); let sc2=n2.state_commitment().unwrap();
+ n2.anchors.observe_confirmed(ObservedAnchor::new(txa,0,sc2,pa,Some(HEIGHT),Some(1)));
+ n2.anchors.observe_confirmed(ObservedAnchor::from_merged_root(txb,0,merged_anchor_root(&sc2,&pb),Some(HEIGHT),Some(2)));
+ n2.register_verified_payload_commitment(0,pa); n2.register_verified_payload_commitment(0,pb);
+ assert_eq!(n2.submit(&Transition::EpochAnchor{epoch:0,anchor_txid:txb,state_commitment:sc2,payload_commitment:pb},HEIGHT,&FakeVerifier,&dep2,&NoL1Exits),Err(DaemonError::AnchorNotWinner),"later merged-only anchor loses to earlier unpacked verified anchor");
+}
+#[test] fn qa1_unverified_merged_only_poison_cannot_block_honest_later_anchor(){
+ // The unified field only contains anchors committing a VERIFIED
+ // payload: an earlier merged-only poison root whose payload this
+ // daemon never verified must not brick the honest later anchor.
+ let (mut daemon,deposits)=funded_daemon(LedgerNetwork::Signet);
+ let sc=daemon.state_commitment().unwrap(); let honest=[0xA1;32];
+ daemon.anchors.observe_confirmed(ObservedAnchor::from_merged_root([0x1A;32],0,merged_anchor_root(&sc,&[0xFF;32]),Some(HEIGHT),Some(1)));
+ daemon.anchors.observe_confirmed(ObservedAnchor::from_merged_root([0x2B;32],0,merged_anchor_root(&sc,&honest),Some(HEIGHT),Some(2)));
+ daemon.register_verified_payload_commitment(0,honest);
+ daemon.submit(&Transition::EpochAnchor{epoch:0,anchor_txid:[0x2B;32],state_commitment:sc,payload_commitment:honest},HEIGHT,&FakeVerifier,&deposits,&NoL1Exits).expect("honest verified merged-only anchor not blocked by unverified poison");
+ assert_eq!(daemon.current_epoch(),1);
+}
