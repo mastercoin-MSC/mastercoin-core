@@ -15,6 +15,9 @@
       "'": "&#39;",
     }[ch]));
 
+  const safeHttpsUrl = (u) =>
+    typeof u === "string" && /^https:\/\//i.test(u.trim()) ? u.trim() : "";
+
   const fmtNum = (n) => {
     if (n == null || Number.isNaN(Number(n))) return "—";
     return Number(n).toLocaleString("en-US");
@@ -129,6 +132,9 @@
     if (/^[0-9a-fA-F]{64}$/.test(v)) {
       kind.textContent = "TXID";
       kind.classList.add("visible");
+    } else if (/^(?:smsc1|tmsc1|rmsc1|msc1|smscpool1|tmscpool1|rmscpool1|mscpool1)[02-9ac-hj-np-z]{20,}$/i.test(v)) {
+      kind.textContent = "Private Address";
+      kind.classList.add("visible");
     } else if (/^[a-zA-Z0-9]{20,90}$/.test(v)) {
       kind.textContent = "Address";
       kind.classList.add("visible");
@@ -195,6 +201,7 @@
     const f = d.featured || {};
     const shielded = f.shielded || [];
     const qsb = f.qsb || [];
+    const musd = f.musd || [];
     const addresses = f.addresses || [];
 
     // Order shielded lifecycle logically (Funding -> Shield -> Transfer -> Unshield) when blocks are present
@@ -231,6 +238,24 @@
             </div>
             <div class="tx-row-right">
               <span class="badge badge-ok">Block ${fmtNum(x.block)}</span>
+            </div>
+          </a>`
+      )
+      .join("");
+
+    const musdRows = musd
+      .map(
+        (x, idx) => `
+          <a class="tx-row" href="#/tx/${escapeHtml(x.txid)}" data-target="${escapeHtml(x.txid)}">
+            <div class="tx-row-left">
+              <span class="step-num">$${idx + 1}</span>
+              <div>
+                <div class="tx-row-title">${escapeHtml(x.label)}</div>
+                <div class="tx-row-hash">${escapeHtml(shortHash(x.txid, 16, 12))}</div>
+              </div>
+            </div>
+            <div class="tx-row-right">
+              <span class="badge badge-ok">${x.block != null ? `Block ${fmtNum(x.block)}` : "Signet"}</span>
             </div>
           </a>`
       )
@@ -283,6 +308,27 @@
       { label: "Try PQ on Signet", file: "SIGNET-PQ-TRY-IT.md" },
     ];
 
+    const musdDocs = [
+      { label: "Pegged Bond Spec", file: "PEG-DESIGN.md" },
+      { label: "BitVM2 Vault", file: "BITVM-BRIDGE.md" },
+      { label: "Signet mUSD Demo", file: "SIGNET-MUSD-DEMO.md" },
+      { label: "Issuer Quick-Start", file: "ISSUER-QUICKSTART.md" },
+    ];
+
+    const musdCard = musdRows
+      ? `
+        <div class="sheet" style="margin-bottom:0">
+          <div class="sheet-head">
+            <h3 class="sheet-title">mUSD Stablecoin &amp; Proof-of-Reserve (MCPR1)</h3>
+            <span class="badge badge-ok">Public Signet</span>
+          </div>
+          <div class="sheet-body">
+            <div class="timeline">${musdRows}</div>
+          </div>
+          ${renderDocFoot(musdDocs)}
+        </div>`
+      : "";
+
     const featuredEl = document.getElementById("featured-grid");
     if (featuredEl) {
       featuredEl.innerHTML = `
@@ -309,6 +355,7 @@
           </div>
           ${renderDocFoot(qsbDocs)}
         </div>
+        ${musdCard}
       `;
     }
 
@@ -320,6 +367,7 @@
       if (orderedShielded[2]) chips.push({ label: "Private Transfer", hash: `#/tx/${orderedShielded[2].txid}` });
       if (orderedShielded[3]) chips.push({ label: "Unshield 0.06 MSC", hash: `#/tx/${orderedShielded[3].txid}` });
       if (qsb[0]) chips.push({ label: "PQSB-SegWit Spend", hash: `#/tx/${qsb[0].txid}` });
+      if (musd[0]) chips.push({ label: musd[0].label, hash: `#/tx/${musd[0].txid}` });
       if (addresses[0]) chips.push({ label: "Bernardo's QSB Address", hash: `#/address/${addresses[0].address}` });
 
       chipsEl.innerHTML =
@@ -371,6 +419,7 @@
   function renderMcptCard(carrier, summaryText) {
     const verdict = carrier.consensus_verdict || (carrier.canonical ? "CANONICAL" : "UNKNOWN");
     const verdictClass = /applied|valid|canonical/i.test(String(verdict)) ? "badge-ok" : "badge-warn";
+    const unitLabel = Number(carrier.property) === 1 ? "MSC" : `units (Property #${carrier.property})`;
     const digests = [];
     if (carrier.merkle_root) digests.push(["Merkle Root", carrier.merkle_root]);
     (carrier.nullifiers || []).forEach((nf, i) => digests.push([`Nullifier #${i}`, nf]));
@@ -387,7 +436,7 @@
           ${renderKvGrid([
             ["Mode", escapeHtml(carrier.mode_name || carrier.mode)],
             ["Property ID", `#${escapeHtml(carrier.property)}`],
-            ["Turnstile Delta", `${escapeHtml(carrier.delta || "0")} MSC`],
+            ["Turnstile Delta", `${escapeHtml(carrier.delta || "0")} ${escapeHtml(unitLabel)}`],
             ["Wire Payload", escapeHtml(fmtBytes(carrier.wire_bytes))],
             ["Tapscript Slices", fmtNum(carrier.slices)],
             ["Tapscript Leaf", escapeHtml(fmtBytes(carrier.leaf_bytes))],
@@ -402,6 +451,81 @@
                     <div class="digest-row">
                       <span><span class="digest-tag">${escapeHtml(tag)}</span> &nbsp; ${escapeHtml(val)}</span>
                       ${copyBtn(val, "Copy", true)}
+                    </div>`
+                  )
+                  .join("")}</div>`
+              : ""
+          }
+        </div>
+      </div>
+    `;
+  }
+
+  function renderMcpr1Card(por) {
+    return `
+      <div class="sheet">
+        <div class="sheet-head">
+          <h3 class="sheet-title">Proof-of-Reserve L1 Commitment (MCPR1 v${escapeHtml(por.version ?? 1)})</h3>
+          <span class="badge ${por.solvency_verified ? "badge-ok" : "badge-err"}">${por.solvency_verified ? "100%+ Solvency Verified" : "Undercollateralized"}</span>
+        </div>
+        <div class="sheet-body">
+          ${renderKvGrid([
+            ["Property ID", `#${escapeHtml(por.property)}`],
+            ["Attestation Epoch", fmtNum(por.epoch)],
+            ["Off-Chain Reserves", escapeHtml(por.offchain_reserves)],
+            ["L1 Circulating Supply", escapeHtml(por.l1_circulating)],
+            ["Reserve Coverage", `${fmtNum(por.reserve_ratio_bps)} bps`],
+            ["Expiry", escapeHtml(fmtTime(por.expiry_unix))],
+          ])}
+          ${
+            por.attestation_digest
+              ? `<div class="layer-list"><div class="digest-row"><span><span class="digest-tag">Dual-Signed Digest</span> &nbsp; ${escapeHtml(por.attestation_digest)}</span>${copyBtn(por.attestation_digest, "Copy", true)}</div></div>`
+              : ""
+          }
+        </div>
+      </div>
+    `;
+  }
+
+  function renderPegCard(dp, pegStatus) {
+    const pg = dp.peg || {};
+    const rows = [
+      ["Operation", escapeHtml(dp.type || dp.peg_operation || "Pegged Currency")],
+      pg.mode_label ? ["Peg Mode", escapeHtml(pg.mode_label)] : null,
+      dp.name ? ["Token Name", escapeHtml(dp.name)] : null,
+      dp.property != null ? ["Property ID", `#${escapeHtml(dp.property)}`] : null,
+      pg.bond_property != null ? ["Bond Property", `#${escapeHtml(pg.bond_property)}`] : null,
+      pg.coverage_buffer_bps ? ["Coverage Buffer", `${fmtNum(pg.coverage_buffer_bps)} bps`] : null,
+      pg.ratio_num && pg.ratio_den ? ["Fixed Ratio", `${fmtNum(pg.ratio_num)} : ${fmtNum(pg.ratio_den)}`] : null,
+      pg.epoch_blocks ? ["Settlement Epoch", `${fmtNum(pg.epoch_blocks)} blocks`] : null,
+      pg.withdraw_delay_blocks ? ["Withdraw Timelock", `${fmtNum(pg.withdraw_delay_blocks)} blocks`] : null,
+      pg.oracle_count ? ["Oracle Quorum", `${fmtNum(pg.oracle_threshold)}-of-${fmtNum(pg.oracle_count)}`] : null,
+      dp.oracle_count && !pg.oracle_count ? ["New Oracle Quorum", `${fmtNum(dp.oracle_threshold)}-of-${fmtNum(dp.oracle_count)}`] : null,
+      dp.amount ? ["Amount", escapeHtml(dp.amount)] : null,
+      dp.action ? ["Action", escapeHtml(dp.action)] : null,
+      dp.price_usd ? ["Attested BTC/USD Price", `$${escapeHtml(dp.price_usd)}`] : null,
+      dp.backed_supply != null ? ["Vault Backed Supply", escapeHtml(dp.backed_supply)] : null,
+      pegStatus && pegStatus.regime ? ["Live Node Regime", escapeHtml(pegStatus.regime)] : null,
+      pegStatus && pegStatus.coverage_bps != null ? ["Live Coverage", `${fmtNum(pegStatus.coverage_bps)} bps`] : null,
+    ].filter(Boolean);
+
+    const oracles = pg.oracles || dp.oracles || [];
+    return `
+      <div class="sheet">
+        <div class="sheet-head">
+          <h3 class="sheet-title">Mastercoin Pegged Currency Engine (PEG-DESIGN.md)</h3>
+          <span class="badge badge-brand">Types 54-Pegged &middot; 57&ndash;62</span>
+        </div>
+        <div class="sheet-body">
+          ${renderKvGrid(rows)}
+          ${
+            oracles.length
+              ? `<div class="layer-list">${oracles
+                  .map(
+                    (addr, i) => `
+                    <div class="digest-row">
+                      <span><span class="digest-tag">Oracle #${i + 1}</span> &nbsp; ${addrLink(addr)}</span>
+                      ${copyBtn(addr, "Copy", true)}
                     </div>`
                   )
                   .join("")}</div>`
@@ -430,6 +554,7 @@
     }
 
     const mc = d.mastercoin || {};
+    const dp = mc.decoded_payload || {};
     const confs = Number(d.confirmations || 0);
     const confBadge = confs > 0
       ? `<span class="badge badge-ok">${fmtNum(confs)} confirmation${confs === 1 ? "" : "s"}</span>`
@@ -440,13 +565,14 @@
       ((d.input_script_analysis || []).find((x) => x.mcpt_carrier) || {}).mcpt_carrier ||
       null;
 
+    const txCrossUrl = safeHttpsUrl(d.cross_check);
     let html = `
       <div class="sheet">
         <div class="sheet-head">
           <h2 class="sheet-title">Verified Signet Transaction</h2>
           <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px">
             ${confBadge}
-            ${d.cross_check ? `<a class="btn btn-secondary btn-sm" target="_blank" rel="noopener" href="${escapeHtml(d.cross_check)}">Cross-check on mempool.space &nearr;</a>` : ""}
+            ${txCrossUrl ? `<a class="btn btn-secondary btn-sm" target="_blank" rel="noopener" href="${escapeHtml(txCrossUrl)}">Cross-check on mempool.space &nearr;</a>` : ""}
           </div>
         </div>
         <div class="sheet-body">
@@ -476,7 +602,7 @@
         <div class="sheet">
           <div class="sheet-head">
             <h3 class="sheet-title">Mastercoin / Omni Layer Decoding</h3>
-            ${omni ? `<span class="badge ${omni.valid ? "badge-ok" : "badge-err"}">${omni.valid ? "Valid" : "Invalid"}</span>` : `<span class="badge">L1 Only</span>`}
+            ${omni ? `<span class="badge ${omni.valid ? "badge-ok" : "badge-err"}">${omni.valid ? "Valid" : "Invalid"}</span>` : `<span class="badge">Class C Decoded</span>`}
           </div>
           <div class="sheet-body">
             ${mc.summary ? `<p style="margin:0 0 14px;color:var(--muted)">${escapeHtml(mc.summary)}</p>` : ""}
@@ -496,6 +622,13 @@
           </div>
         </div>
       `;
+    }
+
+    if (dp.mcpr1) {
+      html += renderMcpr1Card(dp.mcpr1);
+    }
+    if (dp.peg || dp.peg_operation || mc.omni_getpegstatus) {
+      html += renderPegCard(dp, mc.omni_getpegstatus);
     }
 
     if (d.pqsb) {
@@ -591,6 +724,26 @@
       return;
     }
 
+    if (d.public_history === false) {
+      out.innerHTML = `
+        <div class="sheet">
+          <div class="sheet-head">
+            <h2 class="sheet-title">Mastercoin Private Receive Address (${escapeHtml(d.address_network || "Signet")})</h2>
+            <span class="badge badge-brand">Zero On-Chain Footprint</span>
+          </div>
+          <div class="sheet-body">
+            <div class="hash-bar">
+              <span>${escapeHtml(d.address)}</span>
+              ${copyBtn(d.address, "Copy Address")}
+            </div>
+            <p style="margin:0;color:var(--muted)">${escapeHtml(d.note || "Wallet-side private address.")}</p>
+          </div>
+        </div>
+      `;
+      out.scrollIntoView({ behavior: "smooth", block: "start" });
+      return;
+    }
+
     const utxoRows = (d.utxos || [])
       .map(
         (u) => `
@@ -616,11 +769,12 @@
       )
       .join("");
 
+    const addrCrossUrl = safeHttpsUrl(d.cross_check);
     let html = `
       <div class="sheet">
         <div class="sheet-head">
           <h2 class="sheet-title">Verified Signet Address</h2>
-          ${d.cross_check ? `<a class="btn btn-secondary btn-sm" target="_blank" rel="noopener" href="${escapeHtml(d.cross_check)}">Cross-check on mempool.space &nearr;</a>` : ""}
+          ${addrCrossUrl ? `<a class="btn btn-secondary btn-sm" target="_blank" rel="noopener" href="${escapeHtml(addrCrossUrl)}">Cross-check on mempool.space &nearr;</a>` : ""}
         </div>
         <div class="sheet-body">
           <div class="hash-bar">
@@ -687,6 +841,157 @@
     out.scrollIntoView({ behavior: "smooth", block: "start" });
   }
 
+  /* Exact BigInt Phase B mUSD Peg Simulator (mirrors mastercoin-issuer::peg_math) */
+  function initPegSimulator() {
+    const outEl = document.getElementById("peg-sim-results");
+    const badgeEl = document.getElementById("peg-regime-badge");
+    if (!outEl || !badgeEl) return;
+
+    const SCALE = 100000000n;
+    const MAX_I64 = 9223372036854775807n;
+    const BUFFER_BPS = 12000n;
+    const MIN_BPS = 10000n;
+    const STALE_BLOCKS = 144n;
+    const STALE_ESCALATION = 1440n;
+
+    const toAtomic = (id, fallback) => {
+      const el = document.getElementById(id);
+      const n = Number(el ? el.value : fallback);
+      if (!Number.isFinite(n) || n < 0) return 0n;
+      const clamped = Math.min(n, 90000000000);
+      return BigInt(Math.round(clamped * 1e8));
+    };
+
+    const fmtUnits = (willets, decimals = 4) => {
+      const whole = willets / SCALE;
+      const frac = String(willets % SCALE).padStart(8, "0").slice(0, decimals);
+      return `${Number(whole).toLocaleString("en-US")}.${frac}`;
+    };
+
+    function recompute() {
+      const bond = toAtomic("peg-bond-btc", 2.0);
+      const price = toAtomic("peg-price-usd", 96000);
+      const supply = toAtomic("peg-supply-usd", 150000);
+      const delta = toAtomic("peg-delta-usd", 5000);
+      const redeem = toAtomic("peg-redeem-usd", 24000);
+      const rawStale = Number((document.getElementById("peg-stale-blocks") || {}).value);
+      const staleAge = BigInt(
+        Number.isFinite(rawStale) && rawStale > 0 ? Math.min(Math.floor(rawStale), 1000000000) : 0
+      );
+      const totalMbtc = toAtomic("peg-total-mbtc", 10.0);
+      const backedMbtc = toAtomic("peg-backed-mbtc", 10.2);
+
+      if (price <= 0n) {
+        outEl.innerHTML = `<div class="status-card error">Oracle BTC/USD price must be &gt; 0.</div>`;
+        return;
+      }
+
+      const covBps = supply === 0n ? null : (price * bond * 10000n) / (SCALE * supply);
+      let regime = "OPEN";
+      if (staleAge > STALE_ESCALATION) {
+        regime = "STALE_EXIT";
+      } else if (covBps !== null && covBps < MIN_BPS) {
+        regime = "RECOVERY";
+      } else if (covBps !== null && covBps < BUFFER_BPS) {
+        regime = "CUSHION";
+      }
+
+      const tripwireOk = totalMbtc <= MAX_I64 && totalMbtc <= backedMbtc;
+      const heartbeatFresh = staleAge <= STALE_BLOCKS;
+
+      const postSupply = supply + delta;
+      const gradFloorBps = delta > 0n && postSupply > 0n
+        ? MIN_BPS + ((BUFFER_BPS - MIN_BPS) * delta) / postSupply
+        : BUFFER_BPS;
+      const postCovBps = postSupply > 0n ? (price * bond * 10000n) / (SCALE * postSupply) : BUFFER_BPS;
+      const preNotRecovery = supply === 0n || (covBps !== null && covBps >= MIN_BPS);
+      const issuanceAllowed =
+        delta > 0n &&
+        postSupply <= MAX_I64 &&
+        preNotRecovery &&
+        postCovBps >= gradFloorBps &&
+        tripwireOk &&
+        heartbeatFresh &&
+        regime !== "STALE_EXIT";
+
+      const cappedRedeem = supply > 0n && redeem > supply ? supply : redeem;
+      const rawPar = (cappedRedeem * SCALE) / price;
+      const parSats = rawPar > MAX_I64 ? MAX_I64 : rawPar;
+      const proRataShare = supply > 0n ? (bond * cappedRedeem) / supply : 0n;
+      const payoutSats = supply > 0n ? (parSats < proRataShare ? parSats : proRataShare) : 0n;
+
+      const badgeClass =
+        regime === "OPEN" && tripwireOk && heartbeatFresh
+          ? "badge-ok"
+          : regime === "CUSHION" && tripwireOk && heartbeatFresh
+            ? "badge-warn"
+            : "badge-err";
+      badgeEl.className = `badge ${badgeClass}`;
+      badgeEl.textContent = `${regime} · ${covBps === null ? "No Supply" : `${Number(covBps).toLocaleString("en-US")} bps`}`;
+
+      let blockReason = "Allowed (Post-Mint >= Graduated Floor)";
+      if (!tripwireOk) blockReason = "Frozen: Vault backed_supply Tripwire";
+      else if (regime === "STALE_EXIT") blockReason = "Frozen: STALE_EXIT (> 1,440 Blocks)";
+      else if (!heartbeatFresh) blockReason = "Frozen: Heartbeat Stale (> 144 Blocks)";
+      else if (!preNotRecovery) blockReason = "Frozen: RECOVERY (< 10,000 bps)";
+      else if (postCovBps < gradFloorBps) blockReason = `Frozen: Post-Cov ${postCovBps} < Floor ${gradFloorBps} bps`;
+
+      outEl.innerHTML = renderKvGrid([
+        ["Phase B Regime", `<span class="badge ${badgeClass}">${escapeHtml(regime)}</span>`],
+        ["Collateral Value", `$${escapeHtml(fmtUnits((bond * price) / SCALE, 2))}`],
+        ["Coverage Ratio", covBps === null ? "null (initial supply = 0)" : `${escapeHtml(Number(covBps).toLocaleString("en-US"))} bps (${escapeHtml((Number(covBps) / 100).toFixed(2))}%)`],
+        ["Graduated Mint Floor", `${escapeHtml(Number(gradFloorBps).toLocaleString("en-US"))} bps (Post-Mint: ${escapeHtml(Number(postCovBps).toLocaleString("en-US"))} bps)`],
+        ["Vault Solvency Tripwire", tripwireOk ? '<span class="badge badge-ok">PASS (backed >= supply)</span>' : '<span class="badge badge-err">TRIPPED (Type 58/60 Frozen)</span>'],
+        ["Type 58 Mint Verdict", issuanceAllowed ? `<span class="badge badge-ok">${escapeHtml(blockReason)}</span>` : `<span class="badge badge-err">${escapeHtml(blockReason)}</span>`],
+        ["Type 59 Par Claim", `${escapeHtml(fmtUnits(parSats, 6))} mBTC`],
+        ["Type 59 Epoch Payout", `${escapeHtml(fmtUnits(payoutSats, 6))} mBTC ($${escapeHtml(fmtUnits((payoutSats * price) / SCALE, 2))})`],
+      ]);
+    }
+
+    const presets = {
+      open: { bond: "2.00", price: "96000", supply: "150000", delta: "5000", redeem: "24000", stale: "4", totalMbtc: "10.00", backedMbtc: "10.20" },
+      cushion: { bond: "2.00", price: "84000", supply: "150000", delta: "5000", redeem: "24000", stale: "6", totalMbtc: "10.00", backedMbtc: "10.20" },
+      recovery: { bond: "2.00", price: "60000", supply: "150000", delta: "1000", redeem: "30000", stale: "8", totalMbtc: "10.00", backedMbtc: "10.20" },
+      tripwire: { bond: "2.00", price: "96000", supply: "150000", delta: "1000", redeem: "24000", stale: "4", totalMbtc: "10.00", backedMbtc: "0.00" },
+      stale: { bond: "2.00", price: "96000", supply: "150000", delta: "1000", redeem: "24000", stale: "1500", totalMbtc: "10.00", backedMbtc: "10.20" },
+    };
+
+    const presetWrap = document.getElementById("peg-presets");
+    if (presetWrap) {
+      presetWrap.addEventListener("click", (ev) => {
+        const btn = ev.target.closest("[data-peg-preset]");
+        if (!btn) return;
+        const p = presets[btn.getAttribute("data-peg-preset")];
+        if (!p) return;
+        document.getElementById("peg-bond-btc").value = p.bond;
+        document.getElementById("peg-price-usd").value = p.price;
+        document.getElementById("peg-supply-usd").value = p.supply;
+        document.getElementById("peg-delta-usd").value = p.delta;
+        document.getElementById("peg-redeem-usd").value = p.redeem;
+        document.getElementById("peg-stale-blocks").value = p.stale;
+        document.getElementById("peg-total-mbtc").value = p.totalMbtc;
+        document.getElementById("peg-backed-mbtc").value = p.backedMbtc;
+        recompute();
+      });
+    }
+
+    [
+      "peg-bond-btc",
+      "peg-price-usd",
+      "peg-supply-usd",
+      "peg-delta-usd",
+      "peg-redeem-usd",
+      "peg-stale-blocks",
+      "peg-total-mbtc",
+      "peg-backed-mbtc",
+    ].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.addEventListener("input", recompute);
+    });
+
+    recompute();
+  }
+
   function route() {
     const h = location.hash || "";
     let m;
@@ -704,6 +1009,7 @@
 
   function init() {
     initTheme();
+    initPegSimulator();
 
     const form = document.getElementById("search-form");
     const input = document.getElementById("q");

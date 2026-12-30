@@ -23,6 +23,7 @@
 
         <div class="nav-links">
           <a href="#featured">Featured</a>
+          <a href="#musd-sandbox">mUSD Sandbox</a>
           <a href="https://faucet.mastercoin.org/" target="_blank" rel="noopener">Faucet</a>
           <a href="https://wallet.mastercoin.org/" target="_blank" rel="noopener">Web Wallet</a>
           <a href="https://mastercoin.org/" target="_blank" rel="noopener">mastercoin.org</a>
@@ -44,9 +45,9 @@
   <main id="top" class="container">
     <section class="hero">
       <p class="kicker">Public Bitcoin Signet &middot; Mastercoin Core #767 Live Node</p>
-      <h1>Verify shielded &amp; post-quantum Mastercoin transactions.</h1>
+      <h1>Verify shielded, pegged &amp; post-quantum Mastercoin transactions.</h1>
       <p class="hero-lede">
-        Inspect live <strong>#767 Plonky3 STARK</strong> shielded MSC transfers, <strong>PQSB-SegWit</strong> post-quantum spends, and any public Bitcoin Signet transaction or address. Verified directly against a local Signet node and cross-checked with <code>mempool.space/signet</code>.
+        Inspect live <strong>#767 Plonky3 STARK</strong> shielded transfers, <strong>mUSD</strong> pegged &amp; <strong>MCPR1</strong> Proof-of-Reserve stablecoin anchors, <strong>PQSB-SegWit</strong> post-quantum spends, and any public Bitcoin Signet transaction or address.
       </p>
 
       <div class="search-sheet">
@@ -63,7 +64,7 @@
               class="search-input"
               type="text"
               spellcheck="false"
-              placeholder="Paste any public Signet 64-char txid or address (tb1q..., tb1p..., m/n/2...)"
+              placeholder="Paste any public Signet 64-char txid or address (tb1q..., tb1p..., smsc1..., m/n/2...)"
               aria-label="Public Signet transaction ID or address"
             />
             <span id="q-kind" class="search-kind" aria-live="polite"></span>
@@ -112,6 +113,84 @@
         </div>
       </div>
       <div id="featured-grid" class="featured-grid"></div>
+    </section>
+
+    <section id="musd-sandbox" class="featured-section" aria-label="Interactive mUSD stablecoin peg simulator">
+      <div class="section-head">
+        <h2>mUSD Stablecoin Sandbox &amp; Peg Engine</h2>
+        <div class="doc-links">
+          <a class="doc-link-pill" href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/PEG-DESIGN.md" target="_blank" rel="noopener noreferrer">PEG-DESIGN.md <span aria-hidden="true">&#8599;</span></a>
+          <a class="doc-link-pill" href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/SIGNET-MUSD-DEMO.md" target="_blank" rel="noopener noreferrer">Signet mUSD Demo <span aria-hidden="true">&#8599;</span></a>
+        </div>
+      </div>
+      <div class="sheet">
+        <div class="sheet-head">
+          <div>
+            <h3 class="sheet-title">Exact Integer Phase B Peg Simulator (120% mBTC Bond &amp; Freeze-Proof Type 59 Redemption)</h3>
+          </div>
+          <span id="peg-regime-badge" class="badge badge-ok">OPEN &middot; 12,800 bps</span>
+        </div>
+        <div class="sheet-body">
+          <p class="peg-intro">
+            Test Mastercoin&rsquo;s two USD stablecoin paths: <strong>Path A</strong> locks <code>mBTC</code> on-chain at a 120% (<code>12,000 bps</code>) coverage buffer with 3-of-5 <code>mastercoin-peg-oracle</code> heartbeats, <code>MBTC-PROFILE-V2</code> vault-solvency tripwires, and unstoppable <code>Type 59</code> epoch redemptions; <strong>Path B</strong> anchors dual-signed Issuer + Auditor <code>MCPR1</code> Proof-of-Reserve commitments on Bitcoin L1. Both transfer privately via <code>smsc1...</code> Plonky3 STARKs.
+          </p>
+          <div class="peg-presets" id="peg-presets" role="group" aria-label="Peg scenario presets">
+            <button type="button" class="hint-chip" data-peg-preset="open">Healthy 128% (OPEN)</button>
+            <button type="button" class="hint-chip" data-peg-preset="cushion">BTC -12.5% (CUSHION Graduated)</button>
+            <button type="button" class="hint-chip" data-peg-preset="recovery">BTC -37.5% (RECOVERY Pro-Rata)</button>
+            <button type="button" class="hint-chip" data-peg-preset="tripwire">Bridge Shortfall (Tripwire Freeze)</button>
+            <button type="button" class="hint-chip" data-peg-preset="stale">Oracle Silence (STALE_EXIT)</button>
+          </div>
+          <div class="peg-sim-grid">
+            <label class="peg-field">
+              <span class="kv-key">Locked Bond Reserve (mBTC)</span>
+              <input id="peg-bond-btc" class="peg-input mono" type="number" min="0" max="21000000" step="0.05" value="2.00" />
+            </label>
+            <label class="peg-field">
+              <span class="kv-key">3-of-5 Oracle BTC/USD Price ($)</span>
+              <input id="peg-price-usd" class="peg-input mono" type="number" min="1" max="10000000" step="500" value="96000" />
+            </label>
+            <label class="peg-field">
+              <span class="kv-key">Circulating mUSD Supply ($)</span>
+              <input id="peg-supply-usd" class="peg-input mono" type="number" min="0" max="1000000000" step="1000" value="150000" />
+            </label>
+            <label class="peg-field">
+              <span class="kv-key">Candidate Type 58 Mint (+$ mUSD)</span>
+              <input id="peg-delta-usd" class="peg-input mono" type="number" min="1" max="1000000000" step="500" value="5000" />
+            </label>
+            <label class="peg-field">
+              <span class="kv-key">Type 59 Redeem Request ($ mUSD)</span>
+              <input id="peg-redeem-usd" class="peg-input mono" type="number" min="1" max="1000000000" step="500" value="24000" />
+            </label>
+            <label class="peg-field">
+              <span class="kv-key">Heartbeat Age (Blocks, Freeze &gt; 144)</span>
+              <input id="peg-stale-blocks" class="peg-input mono" type="number" min="0" max="50000" step="10" value="4" />
+            </label>
+            <label class="peg-field">
+              <span class="kv-key">Total mBTC Bridge Supply (BTC)</span>
+              <input id="peg-total-mbtc" class="peg-input mono" type="number" min="0.01" max="21000000" step="0.5" value="10.00" />
+            </label>
+            <label class="peg-field">
+              <span class="kv-key">Watcher Verified Vault (BTC)</span>
+              <input id="peg-backed-mbtc" class="peg-input mono" type="number" min="0" max="21000000" step="0.5" value="10.20" />
+            </label>
+          </div>
+          <div id="peg-sim-results"></div>
+          <div class="hash-bar" style="margin:16px 0 0">
+            <span>python3 contrib/mastercoin/tools/signet_musd_demo.py --online</span>
+            <button type="button" class="copy-btn" data-copy="python3 contrib/mastercoin/tools/signet_musd_demo.py --online">Copy CLI</button>
+          </div>
+        </div>
+        <div class="sheet-foot" aria-label="Pegged currency specifications">
+          <span class="doc-links-label">Specs &amp; Tooling:</span>
+          <div class="doc-links">
+            <a class="doc-link-pill" href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/PEG-DESIGN.md" target="_blank" rel="noopener noreferrer">Pegged Bond Spec <span aria-hidden="true">&#8599;</span></a>
+            <a class="doc-link-pill" href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/BITVM-BRIDGE.md" target="_blank" rel="noopener noreferrer">BitVM2 mBTC Vault <span aria-hidden="true">&#8599;</span></a>
+            <a class="doc-link-pill" href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/ISSUER-QUICKSTART.md" target="_blank" rel="noopener noreferrer">Issuer Quick-Start <span aria-hidden="true">&#8599;</span></a>
+            <a class="doc-link-pill" href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/SIGNET-MUSD-DEMO.md" target="_blank" rel="noopener noreferrer">Signet mUSD Guide <span aria-hidden="true">&#8599;</span></a>
+          </div>
+        </div>
+      </div>
     </section>
   </main>
 

@@ -273,17 +273,17 @@ def read_push(s, pos):
         if pos + 2 > len(s):
             return None
         n = s[pos + 1]
-        return (s[pos + 2:pos + 2 + n], pos + 2 + n, 2)
+        return (s[pos + 2:pos + 2 + n], pos + 2 + n, 2) if pos + 2 + n <= len(s) else None
     if op == 0x4D:
         if pos + 3 > len(s):
             return None
         n = int.from_bytes(s[pos + 1:pos + 3], "little")
-        return (s[pos + 3:pos + 3 + n], pos + 3 + n, 3)
+        return (s[pos + 3:pos + 3 + n], pos + 3 + n, 3) if pos + 3 + n <= len(s) else None
     if op == 0x4E:
         if pos + 5 > len(s):
             return None
         n = int.from_bytes(s[pos + 1:pos + 5], "little")
-        return (s[pos + 5:pos + 5 + n], pos + 5 + n, 5)
+        return (s[pos + 5:pos + 5 + n], pos + 5 + n, 5) if pos + 5 + n <= len(s) else None
     return None
 
 def parse_mcpt_leaf(leaf):
@@ -470,18 +470,262 @@ def recordtx_lookup(txid):
             res = m.group(1) == "YES"
     return res
 
+MAX_OMNI_CLASS_C_BYTES = 7905
+MAX_INT_8_BYTES = (1 << 63) - 1
+
+def _read_cstr(buf, pos, max_len=256):
+    if pos >= len(buf):
+        return None, pos
+    nul = buf.find(0, pos)
+    if nul < 0 or (nul - pos) > max_len:
+        return None, pos
+    try:
+        s = buf[pos:nul].decode("utf-8")
+    except UnicodeDecodeError:
+        return None, pos
+    return s, nul + 1
+
+def _fmt_willets(raw, divisible=True):
+    return ("%.8f" % (raw / 1e8)) if divisible else str(raw)
+
+def _decode_peg_trailing(buf, pos, divisible=True):
+    """Decode PEG-DESIGN.md section 3 Type 54 trailing peg block starting at buf[pos:]."""
+    if len(buf) - pos < 38:
+        return None
+    peg_flag = buf[pos]
+    peg_mode = buf[pos + 1]
+    if peg_flag != 1 or peg_mode not in (1, 2):
+        return None
+    bond_prop = int.from_bytes(buf[pos + 2:pos + 6], "big")
+    ratio_num = int.from_bytes(buf[pos + 6:pos + 14], "big")
+    ratio_den = int.from_bytes(buf[pos + 14:pos + 22], "big")
+    cov_bps = int.from_bytes(buf[pos + 22:pos + 24], "big")
+    epoch_blocks = int.from_bytes(buf[pos + 24:pos + 26], "big")
+    min_redeem = int.from_bytes(buf[pos + 26:pos + 34], "big")
+    withdraw_delay = int.from_bytes(buf[pos + 34:pos + 36], "big")
+    oracle_threshold = buf[pos + 36]
+    oracle_count = buf[pos + 37]
+    cur = pos + 38
+    if bond_prop == 0 or withdraw_delay == 0:
+        return None
+    if min_redeem == 0 or min_redeem > MAX_INT_8_BYTES or oracle_count > 15:
+        return None
+    oracles = []
+    for _ in range(oracle_count):
+        addr, cur = _read_cstr(buf, cur, max_len=128)
+        if not addr or not all(0x21 <= ord(ch) <= 0x7E and ch not in ",|" for ch in addr):
+            return None
+        oracles.append(addr)
+    if cur != len(buf) or len(set(oracles)) != len(oracles):
+        return None
+    if peg_mode == 1:
+        if (
+            epoch_blocks < 2
+            or ratio_num == 0
+            or ratio_den == 0
+            or ratio_num > MAX_INT_8_BYTES
+            or ratio_den > MAX_INT_8_BYTES
+            or cov_bps != 0
+            or oracle_threshold != 0
+            or oracle_count != 0
+        ):
+            return None
+        mode_name = "phase_a"
+    else:
+        if (
+            epoch_blocks < 3
+            or epoch_blocks > 144
+            or ratio_num != 0
+            or ratio_den != 0
+            or cov_bps < 10000
+            or oracle_count == 0
+            or oracle_threshold == 0
+            or oracle_threshold > oracle_count
+        ):
+            return None
+        mode_name = "phase_b"
+    return {
+        "peg_flag": 1,
+        "mode": mode_name,
+        "mode_label": "Phase A (In-Kind Fixed Ratio)" if peg_mode == 1 else "Phase B (USD Parity Oracle Peg)",
+        "bond_property": bond_prop,
+        "ratio_num": ratio_num,
+        "ratio_den": ratio_den,
+        "coverage_buffer_bps": cov_bps,
+        "epoch_blocks": epoch_blocks,
+        "min_redeem_raw": min_redeem,
+        "min_redeem": _fmt_willets(min_redeem, divisible),
+        "withdraw_delay_blocks": withdraw_delay,
+        "oracle_threshold": oracle_threshold,
+        "oracle_count": oracle_count,
+        "oracles": oracles,
+    }
+
 def decode_class_c(payload_hex):
-    """Decode common Class C payloads locally (type 0 Simple Send, type 53/54)."""
-    p = bytes.fromhex(payload_hex)
-    if len(p) < 4:
+    """Decode Class C Omni payloads locally, including Pegged Currencies (Types 54-pegged, 57-62)
+    and 72-byte MCPR1 Dual-Signed Proof-of-Reserve anchors (Type 200 AnyData)."""
+    try:
+        p = bytes.fromhex(payload_hex)
+    except ValueError:
         return {}
-    ver = int.from_bytes(p[0:2], "big"); typ = int.from_bytes(p[2:4], "big")
-    names = {0: "Simple Send", 50: "Create Property - Fixed", 51: "Create Property - Variable", 54: "Create Property - Manual", 55: "Grant Tokens", 56: "Revoke Tokens", 4: "Send to Owners", 20: "DEx Sell Offer", 22: "DEx Accept Offer"}
-    out = {"decoded_payload": {"tx_version": ver, "tx_type": typ, "type": names.get(typ, "type %d" % typ)}}
-    if len(p) >= 16:
-        out["decoded_payload"]["property"] = int.from_bytes(p[4:8], "big")
-        out["decoded_payload"]["amount"] = "%.8f" % (int.from_bytes(p[8:16], "big") / 1e8)
-    return out
+    if len(p) < 4 or len(p) > MAX_OMNI_CLASS_C_BYTES:
+        return {}
+    ver = int.from_bytes(p[0:2], "big")
+    typ = int.from_bytes(p[2:4], "big")
+    names = {
+        0: "Simple Send",
+        4: "Send to Owners",
+        20: "DEx Sell Offer",
+        22: "DEx Accept Offer",
+        50: "Create Property - Fixed",
+        51: "Create Property - Variable",
+        54: "Create Property - Manual",
+        55: "Grant Tokens",
+        56: "Revoke Tokens",
+        57: "Peg Bond Deposit",
+        58: "Issue Against Peg Bond",
+        59: "Peg Redeem Request",
+        60: "Peg Bond Withdraw",
+        61: "Peg Price Attestation",
+        62: "Peg Oracle Set Update",
+        200: "Any Data",
+    }
+    dec = {"tx_version": ver, "tx_type": typ, "type": names.get(typ, "type %d" % typ)}
+
+    if typ == 0 and len(p) == 16 and ver == 0:
+        prop = int.from_bytes(p[4:8], "big")
+        amt = int.from_bytes(p[8:16], "big")
+        dec["property"] = prop
+        dec["amount_raw"] = amt
+        dec["amount"] = "%.8f" % (amt / 1e8)
+    elif typ in (57, 58, 59) and len(p) == 16 and ver == 0:
+        prop = int.from_bytes(p[4:8], "big")
+        amt = int.from_bytes(p[8:16], "big")
+        if prop > 0 and amt <= MAX_INT_8_BYTES and (typ == 59 or amt > 0):
+            dec["property"] = prop
+            dec["amount_raw"] = amt
+            dec["amount"] = "%.8f" % (amt / 1e8)
+            if typ == 59 and amt == 0:
+                dec["type"] = "Peg Redeem Cancel"
+                dec["action"] = "cancel"
+            dec["peg_operation"] = dec["type"]
+    elif typ in (55, 56) and len(p) >= 16 and ver == 0:
+        prop = int.from_bytes(p[4:8], "big")
+        amt = int.from_bytes(p[8:16], "big")
+        dec["property"] = prop
+        dec["amount_raw"] = amt
+        dec["amount"] = "%.8f" % (amt / 1e8)
+        if len(p) > 16:
+            memo, _ = _read_cstr(p, 16, max_len=256)
+            if memo:
+                dec["memo"] = memo
+    elif typ == 60 and len(p) == 17 and ver == 0:
+        prop = int.from_bytes(p[4:8], "big")
+        amt = int.from_bytes(p[8:16], "big")
+        act = {0: "request", 1: "execute", 2: "cancel"}.get(p[16])
+        if prop > 0 and act is not None and amt <= MAX_INT_8_BYTES:
+            dec["property"] = prop
+            dec["amount_raw"] = amt
+            dec["amount"] = "%.8f" % (amt / 1e8)
+            dec["action"] = act
+            dec["peg_operation"] = "Peg Bond Withdraw (%s)" % act
+    elif typ == 61 and len(p) == 24 and ver == 0:
+        prop = int.from_bytes(p[4:8], "big")
+        price_1e8 = int.from_bytes(p[8:16], "big")
+        backed = int.from_bytes(p[16:24], "big")
+        if prop > 0 and 0 < price_1e8 <= MAX_INT_8_BYTES and backed <= MAX_INT_8_BYTES:
+            dec["property"] = prop
+            dec["price_1e8"] = price_1e8
+            dec["price_usd"] = "%.8f" % (price_1e8 / 1e8)
+            dec["backed_supply_raw"] = backed
+            dec["backed_supply"] = "%.8f" % (backed / 1e8)
+            dec["peg_operation"] = "Peg Price Attestation"
+    elif typ == 62 and len(p) >= 11 and ver == 0:
+        prop = int.from_bytes(p[4:8], "big")
+        thresh = p[8]
+        cnt = p[9]
+        cur = 10
+        oracles = []
+        ok_oracles = prop > 0 and 1 <= thresh <= cnt <= 15
+        while ok_oracles and len(oracles) < cnt:
+            addr, cur = _read_cstr(p, cur, max_len=128)
+            if not addr or not all(0x21 <= ord(ch) <= 0x7E and ch not in ",|" for ch in addr):
+                ok_oracles = False
+                break
+            oracles.append(addr)
+        if ok_oracles and cur == len(p) and len(set(oracles)) == len(oracles):
+            dec["property"] = prop
+            dec["oracle_threshold"] = thresh
+            dec["oracle_count"] = cnt
+            dec["oracles"] = oracles
+            dec["peg_operation"] = "Peg Oracle Set Update"
+    elif typ in (50, 54) and len(p) >= 16 and ver == 0:
+        eco = p[4]
+        ptype = int.from_bytes(p[5:7], "big")
+        prev_id = int.from_bytes(p[7:11], "big")
+        divisible = ptype == 2
+        cur = 11
+        strs = []
+        for _ in range(5):
+            s, cur = _read_cstr(p, cur, max_len=256)
+            if s is None:
+                strs = []
+                break
+            strs.append(s)
+        if len(strs) == 5:
+            dec.update({
+                "ecosystem": eco,
+                "property_type": ptype,
+                "divisible": divisible,
+                "previous_property_id": prev_id,
+                "category": strs[0],
+                "subcategory": strs[1],
+                "name": strs[2],
+                "url": strs[3],
+                "data": strs[4],
+            })
+            if typ == 50 and cur + 8 == len(p):
+                amt = int.from_bytes(p[cur:cur + 8], "big")
+                dec["amount_raw"] = amt
+                dec["amount"] = _fmt_willets(amt, divisible)
+            elif typ == 54 and cur < len(p):
+                peg_info = _decode_peg_trailing(p, cur, divisible)
+                if peg_info is not None:
+                    dec["type"] = "Create Pegged Property (%s)" % (
+                        "Phase A In-Kind" if peg_info["mode"] == "phase_a" else "Phase B USD Parity"
+                    )
+                    dec["peg"] = peg_info
+    elif typ == 200 and len(p) == 76 and ver == 0 and p[4:9] == b"MCPR1" and p[9] == 1:
+        anchor = p[4:76]
+        prop = int.from_bytes(anchor[6:10], "big")
+        epoch = int.from_bytes(anchor[10:18], "big")
+        l1_circ = int.from_bytes(anchor[18:26], "big")
+        reserves = int.from_bytes(anchor[26:34], "big")
+        expiry = int.from_bytes(b"\x00\x00" + anchor[34:40], "big")
+        digest = anchor[40:72].hex()
+        if prop > 0 and epoch > 0 and reserves >= l1_circ and expiry > 0 and digest != ("00" * 32):
+            ratio_bps = 10000 if l1_circ == 0 else min((reserves * 10000) // l1_circ, (1 << 64) - 1)
+            dec["type"] = "Proof-of-Reserve Anchor (MCPR1)"
+            dec["property"] = prop
+            dec["mcpr1"] = {
+                "magic": "MCPR1",
+                "version": 1,
+                "property": prop,
+                "epoch": epoch,
+                "l1_circulating_raw": l1_circ,
+                "l1_circulating": "%.8f" % (l1_circ / 1e8),
+                "offchain_reserves_raw": reserves,
+                "offchain_reserves": "%.8f" % (reserves / 1e8),
+                "reserve_ratio_bps": ratio_bps,
+                "solvency_verified": reserves >= l1_circ,
+                "expiry_unix": expiry,
+                "attestation_digest": digest,
+            }
+    elif typ not in (50, 51, 54, 57, 58, 59, 60, 61, 62, 200) and len(p) >= 16:
+        dec["property"] = int.from_bytes(p[4:8], "big")
+        dec["amount"] = "%.8f" % (int.from_bytes(p[8:16], "big") / 1e8)
+
+    return {"decoded_payload": dec}
 
 def analyze_outputs(tx):
     notes = []
@@ -524,6 +768,12 @@ def mc_decode(txid, blockhash=None):
         params = [txid]
         r = rpc("mc", "omni_gettransaction", params)
         out["omni_gettransaction"] = r
+        pid = r.get("propertyid")
+        if isinstance(pid, int) and pid > 0:
+            try:
+                out["omni_getpegstatus"] = rpc("mc", "omni_getpegstatus", [pid])
+            except Exception:
+                pass
     except RpcError as e:
         out["omni_gettransaction_note"] = e.msg
     except Exception as e:
@@ -620,7 +870,7 @@ def tx_report(txid):
                 c["consensus_verdict"] = "no consensus record found in Mastercoin Core #767 log"
         mc["shielded_mcpt_carrier"] = c
     decoded = mc_decode(txid)
-    if "omni_gettransaction" not in decoded and mc["omni_class_c_payloads"]:
+    if mc["omni_class_c_payloads"]:
         decoded.update(decode_class_c(mc["omni_class_c_payloads"][0]["payload"]))
     mc.update(decoded)
     ms = mc_status()
@@ -629,20 +879,32 @@ def tx_report(txid):
         rec = recordtx_lookup(txid)
         if rec is not None:
             mc["consensus_valid"] = rec
+    dp = mc.get("decoded_payload") or {}
     if not mc["omni_class_c_payloads"] and not carriers and "omni_gettransaction" not in mc:
         mc["summary"] = "No Mastercoin-layer payload detected (plain Bitcoin Signet transaction)"
     elif carriers:
         c = mc["shielded_mcpt_carrier"]
         mc["summary"] = "#767 shielded %s carrier (property %s, delta %s): %s" % (
             c.get("mode_name"), c.get("property"), c.get("delta"), c.get("consensus_verdict"))
+    elif dp.get("mcpr1"):
+        por = dp["mcpr1"]
+        mc["summary"] = "Mastercoin Proof-of-Reserve Anchor (MCPR1), property #%s, epoch %s, reserves %s >= circulating %s (%s bps)" % (
+            por["property"], por["epoch"], por["offchain_reserves"], por["l1_circulating"], por["reserve_ratio_bps"])
     elif "omni_gettransaction" in mc:
         o = mc["omni_gettransaction"]
         mc["summary"] = "Mastercoin %s, property %s, amount %s, valid=%s" % (
             o.get("type"), o.get("propertyid"), o.get("amount"), o.get("valid"))
-    elif "decoded_payload" in mc:
-        o = mc["decoded_payload"]
-        mc["summary"] = "Mastercoin %s (Class C OP_RETURN), property %s, amount %s" % (
-            o.get("type"), o.get("property"), o.get("amount"))
+    elif dp:
+        if dp.get("peg"):
+            pg = dp["peg"]
+            mc["summary"] = "Mastercoin %s '%s' (bond property #%s)" % (
+                dp.get("type"), dp.get("name", ""), pg.get("bond_property"))
+        elif dp.get("tx_type") == 61 and "price_usd" in dp:
+            mc["summary"] = "Mastercoin Peg Price Attestation, property #%s, price $%s, backed_supply %s" % (
+                dp.get("property"), dp.get("price_usd"), dp.get("backed_supply"))
+        else:
+            mc["summary"] = "Mastercoin %s (Class C OP_RETURN), property %s, amount %s" % (
+                dp.get("type"), dp.get("property", "n/a"), dp.get("amount", "n/a"))
         if "consensus_valid" in mc:
             mc["summary"] += ", valid=%s (Mastercoin Core #767 consensus)" % mc["consensus_valid"]
     else:
@@ -764,17 +1026,55 @@ def verify_report(txid):
     if "omni_gettransaction" in rep["mastercoin"]:
         o = rep["mastercoin"]["omni_gettransaction"]
         v["mastercoin_tx"] = {k: o.get(k) for k in ("type", "propertyid", "amount", "valid", "sendingaddress", "referenceaddress")}
+    dp = rep["mastercoin"].get("decoded_payload") or {}
+    if dp.get("mcpr1"):
+        v["proof_of_reserve_mcpr1"] = dp["mcpr1"]
+    if dp.get("peg") or dp.get("peg_operation"):
+        v["peg_payload"] = dp
+    if "omni_getpegstatus" in rep["mastercoin"]:
+        v["peg_status"] = rep["mastercoin"]["omni_getpegstatus"]
     if "consensus_valid" in rep["mastercoin"]:
         v["mastercoin_consensus_valid"] = rep["mastercoin"]["consensus_valid"]
-    if "omni_gettransaction" in rep["mastercoin"]:
-        pass
     if rep.get("pqsb"):
         v["pqsb_segwit_spend_detected"] = True
         v["pqsb_detail"] = [{k: d.get(k) for k in ("input", "spend_type", "witness_script_bytes", "witness_script_sha256", "stack_items_before_script", "witness_bytes")} for d in rep["pqsb"]["detail"]]
     return v
 
+def load_featured_musd():
+    """Load optional confirmed Signet mUSD / MCPR1 featured transactions from disk."""
+    path = os.environ.get("SIGNET_FEATURED_MUSD_JSON", STATE_DIR + "/featured-musd.json")
+    try:
+        st = os.stat(path)
+        if st.st_size <= 0 or st.st_size > 65536:
+            return []
+        with open(path, encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception:
+        return []
+    items = raw.get("musd", raw) if isinstance(raw, dict) else raw
+    if not isinstance(items, list):
+        return []
+    clean = []
+    for entry in items[:16]:
+        if not isinstance(entry, dict):
+            continue
+        txid = str(entry.get("txid", "")).strip().lower()
+        label = str(entry.get("label", "")).strip()[:160]
+        if not TXID_RE.match(txid) or not label:
+            continue
+        rec = {"label": label, "txid": txid}
+        blk = entry.get("block")
+        if isinstance(blk, int) and not isinstance(blk, bool) and blk >= 0:
+            rec["block"] = blk
+        clean.append(rec)
+    return clean
+
 def summary():
-    out = {"network": "public Bitcoin Signet", "featured": FEATURED}
+    feat = dict(FEATURED)
+    musd = load_featured_musd()
+    if musd:
+        feat["musd"] = musd
+    out = {"network": "public Bitcoin Signet", "featured": feat}
     try:
         out["tip_height"] = btc_tip()
         out["tip_hash"] = rpc("btc", "getbestblockhash")
