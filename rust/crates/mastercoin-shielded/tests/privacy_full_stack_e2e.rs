@@ -25,6 +25,15 @@ use mastercoin_shielded::wallet_daemon::{build_hybrid_pegin_note, http_request, 
 use mastercoin_shielded::wallet_store::{load_encrypted_wallet, save_encrypted_wallet};
 use mastercoin_wire::hex;
 
+fn privacy_signed_tx() -> (String, String) {
+    let raw = hex::decode(
+        "010000000100000000000000000000000000000000000000000000000000000000000000000000000000ffffffff01d0070000000000000000000000",
+    )
+    .unwrap();
+    let tx = mastercoin_wire::Transaction::deserialize(&raw).unwrap();
+    (hex::encode(&raw), tx.txid_hex())
+}
+
 struct MockServer {
     endpoint: String,
     stop: Arc<AtomicBool>,
@@ -202,6 +211,8 @@ fn test_l1_bridge_watcher_pegin_reorg_and_freeze_safe_pegout() {
     let sent_pegouts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let reorg_bg = reorg_flag.clone();
     let sent_bg = sent_pegouts.clone();
+    let confirmed = Arc::new(AtomicBool::new(false));
+    let confirmed_bg = confirmed.clone();
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let omni_ep = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
@@ -248,10 +259,41 @@ fn test_l1_bridge_watcher_pegin_reorg_and_freeze_safe_pegout() {
                             r#"{"result":[],"error":null,"id":"mc-bridge"}"#.to_string()
                         }
                     } else if req.contains(r#""omni_gettransaction""#) {
-                        r#"{"result":{"txid":"tx_pegin_alice","sendingaddress":"tb1qalice","referenceaddress":"tb1qpeg2of3","propertyid":1,"amount":"25.00000000","valid":true,"confirmations":2,"block":100},"error":null,"id":"mc-bridge"}"#.to_string()
-                    } else if req.contains(r#""omni_send""#) {
+                        if req.contains("tx_pegin_alice") {
+                            r#"{"result":{"txid":"tx_pegin_alice","sendingaddress":"tb1qalice","referenceaddress":"tb1qpeg2of3","propertyid":1,"amount":"25.00000000","valid":true,"confirmations":2,"block":100},"error":null,"id":"mc-bridge"}"#.to_string()
+                        } else if confirmed_bg.load(Ordering::Relaxed) {
+                            r#"{"result":{"sendingaddress":"tb1qpeg2of3","referenceaddress":"tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx","propertyid":1,"amount":"10.00000000","valid":true,"confirmations":1},"error":null}"#.to_string()
+                        } else {
+                            r#"{"result":{"sendingaddress":"tb1qpeg2of3","referenceaddress":"tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx","propertyid":1,"amount":"10.00000000","confirmations":0},"error":null}"#.to_string()
+                        }
+                    } else if req.contains("generatetoaddress") {
+                        confirmed_bg.store(true, Ordering::Relaxed);
+                        r#"{"result":["aa"],"error":null}"#.to_string()
+                    } else if req.contains("omni_getbalance") {
+                        r#"{"result":{"balance":"1000.00000000","reserved":"0.00000000","frozen":"0.00000000"},"error":null}"#.to_string()
+                    } else if req.contains("listunspent") {
+                        r#"{"result":[{"txid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","vout":0,"scriptPubKey":"0014aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","amount":1.00000000}],"error":null}"#.to_string()
+                    } else if req.contains("omni_createpayload_simplesend") {
+                        r#"{"result":"00000000000000010000000000000001","error":null}"#.to_string()
+                    } else if req.contains("createrawtransaction") || req.contains("omni_createrawtx_") {
+                        let (hex, _) = privacy_signed_tx();
+                        format!(r#"{{"result":"{hex}","error":null}}"#)
+                    } else if req.contains("signrawtransactionwithwallet") {
+                        let (hex, _) = privacy_signed_tx();
+                        format!(r#"{{"result":{{"hex":"{hex}","complete":true}},"error":null}}"#)
+                    } else if req.contains("sendrawtransaction") {
                         sent_bg.lock().unwrap().push(req.to_string());
-                        r#"{"result":"tx_pegout_clean","error":null,"id":"mc-bridge"}"#.to_string()
+                        let (_, txid) = privacy_signed_tx();
+                        format!(r#"{{"result":"{txid}","error":null}}"#)
+                    } else if req.contains("getmempoolentry") {
+                        if confirmed_bg.load(Ordering::Relaxed) {
+                            r#"{"result":null,"error":{"code":-5,"message":"Transaction not in mempool"}}"#.to_string()
+                        } else {
+                            r#"{"result":{"vsize":100},"error":null}"#.to_string()
+                        }
+                    } else if req.contains("gettransaction") {
+                        let confs = if confirmed_bg.load(Ordering::Relaxed) { 1 } else { 0 };
+                        format!(r#"{{"result":{{"confirmations":{confs},"walletconflicts":[],"details":[{{"category":"send","abandoned":false}}]}},"error":null}}"#)
                     } else {
                         r#"{"result":null,"error":{"code":-1,"message":"unknown"},"id":"mc-bridge"}"#
                             .to_string()
@@ -272,7 +314,7 @@ fn test_l1_bridge_watcher_pegin_reorg_and_freeze_safe_pegout() {
 
     let alice_wallet = ShieldedWallet::from_seed(&sha256(b"bridge-alice"), pool.bind_addr.clone());
     let mut watcher = L1BridgeWatcher::new(
-        OmniRpcClient::new(omni_ep),
+        OmniRpcClient::new(&omni_ep),
         pool.bind_addr.clone(),
         admin_hex,
         "tb1qpeg2of3",
@@ -305,15 +347,28 @@ fn test_l1_bridge_watcher_pegin_reorg_and_freeze_safe_pegout() {
         amount_atomic: 10 * 100_000_000,
         exit_address: "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx".to_string(),
         release_after_epoch: 0,
+        canonical_split_done: false,
+        pegout_uid: String::new(),
     }).unwrap();
     watcher.queue_pegout(PendingPegout {
         asset_id: 1,
         amount_atomic: 5 * 100_000_000,
         exit_address: "tb1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq0l98cr".to_string(),
         release_after_epoch: 0,
+        canonical_split_done: false,
+        pegout_uid: String::new(),
     }).unwrap();
     let (sent, blocked) = watcher.flush_pegouts().unwrap();
-    assert_eq!(sent, vec!["tx_pegout_clean".to_string()]);
+    assert!(sent.is_empty());
+    assert!(watcher.in_flight_pegout.is_some());
+    OmniRpcClient::new(&omni_ep)
+        .call_raw("generatetoaddress", "[1]")
+        .unwrap();
+    let (settled, blocked_after) = watcher.flush_pegouts().unwrap();
+    assert!(settled.is_empty());
+    assert_eq!(blocked_after.len(), 1);
+    assert!(watcher.in_flight_pegout.is_none());
+    let _ = privacy_signed_tx();
     assert_eq!(blocked.len(), 1);
     assert_eq!(blocked[0].exit_address, "tb1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq0l98cr");
 

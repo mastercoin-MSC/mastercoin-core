@@ -44,8 +44,10 @@ pub mod verifier;
 pub mod witness;
 
 pub use address::{
-    decode_private_address, decode_private_address_for, encode_private_address, hrp_for_network,
-    AddressError, HRP_MAINNET, HRP_REGTEST, HRP_SIGNET, HRP_TESTNET,
+    decode_private_address, decode_private_address_for, encode_private_address,
+    encode_private_mcqr_address, from_unified_network, hrp_for_network, to_unified_network,
+    AddressError, McqrScheme, UnifiedAddress, UnifiedNetwork, UnifiedReceiver, HRP_MAINNET,
+    HRP_REGTEST, HRP_SIGNET, HRP_TESTNET,
 };
 pub use balance::{
     check_conservation_limbs, check_conservation_u64, check_dummy_amount,

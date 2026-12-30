@@ -413,6 +413,7 @@ version = "0.1.0"
 dependencies = [
  "bincode",
  "mastercoin-ledger-core",
+ "mastercoin-wire",
  "p3-air",
  "p3-baby-bear",
  "p3-challenger",

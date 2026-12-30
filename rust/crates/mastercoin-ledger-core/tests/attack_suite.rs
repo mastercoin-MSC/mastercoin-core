@@ -1662,4 +1662,62 @@ fn attack_wal_noncanonical_zero_padding_refused() {
     );
 }
 
+#[test]
+fn attack_wal_batch_noncanonical_zero_padding_refused() {
+    use mastercoin_ledger_core::wal::WalBatchEntry;
+    use mastercoin_ledger_core::PrivateDeltaMode;
+    let rec = WalRecord::PrivateBatchApplied {
+        roots: vec![[1u8; 32]],
+        entries: vec![WalBatchEntry {
+            asset: ASSET,
+            mode: PrivateDeltaMode::Transfer,
+            delta_amount: 0,
+            bound_account: None,
+            root_idx: 0,
+            nullifiers: [[2u8; 32], [3u8; 32]],
+            new_commitments: [[4u8; 32], [5u8; 32]],
+            shield_nonce: None,
+        }],
+        new_merkle_root: [6u8; 32],
+        proof_sha256: [7u8; 32],
+    };
+    let canonical = rec.encode().unwrap();
+    // Liveness: the canonical (zero-padded) record decodes to itself.
+    assert_eq!(WalRecord::decode(&canonical).unwrap().0, rec);
+    // Framed layout for 1 root / 1 entry: len(4) tag(1) domain(1)
+    // root_count(1) root(32) entry_count(2) asset(4) mode(1) delta(8)
+    // bound_flag@54 bound_bytes@55..88 root_idx@88 nullifiers(64)
+    // commitments(64) nonce_flag@217 nonce_value@218..226.
+    assert_eq!(canonical[54], 0, "bound flag offset");
+    assert!(canonical[55..88].iter().all(|&b| b == 0));
+    assert_eq!(canonical[217], 0, "nonce flag offset");
+    assert!(canonical[218..226].iter().all(|&b| b == 0));
+    let resealed = |mut bytes: Vec<u8>, offset: usize| -> Vec<u8> {
+        bytes[offset] = 0xFF;
+        // Recompute the FNV-1a-32 checksum over tag+payload.
+        let len = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+        let mut h: u32 = 0x811c_9dc5;
+        for &b in &bytes[4..4 + len] {
+            h ^= u32::from(b);
+            h = h.wrapping_mul(0x0100_0193);
+        }
+        bytes[4 + len..4 + len + 4].copy_from_slice(&h.to_be_bytes());
+        bytes
+    };
+    assert!(
+        matches!(
+            WalRecord::decode(&resealed(canonical.clone(), 55)),
+            Err(LedgerError::WalChecksumMismatch)
+        ),
+        "batch bound-account zero-flag with nonzero padding must not decode"
+    );
+    assert!(
+        matches!(
+            WalRecord::decode(&resealed(canonical, 225)),
+            Err(LedgerError::WalChecksumMismatch)
+        ),
+        "batch shield-nonce zero-flag with nonzero padding must not decode"
+    );
+}
+
 

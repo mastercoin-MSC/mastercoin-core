@@ -574,7 +574,10 @@ impl WalRecord {
                     let bound_flag = cur.byte()?;
                     let bound_bytes = cur.take33()?;
                     let bound_account = match bound_flag {
-                        0 => None,
+                        // The encoder zeroes the slot when absent; nonzero
+                        // padding is non-canonical and must not decode.
+                        0 if bound_bytes == [0u8; 33] => None,
+                        0 => return Err(LedgerError::WalChecksumMismatch),
                         1 => Some(bound_bytes),
                         _ => return Err(LedgerError::WalChecksumMismatch),
                     };
@@ -587,7 +590,8 @@ impl WalRecord {
                     let nonce_flag = cur.byte()?;
                     let nonce_value = cur.u64be()?;
                     let shield_nonce = match nonce_flag {
-                        0 => None,
+                        0 if nonce_value == 0 => None,
+                        0 => return Err(LedgerError::WalChecksumMismatch),
                         1 => Some(nonce_value),
                         _ => return Err(LedgerError::WalChecksumMismatch),
                     };

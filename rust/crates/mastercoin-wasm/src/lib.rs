@@ -30,6 +30,8 @@ use mastercoin_shielded::wallet_store::{
 use mastercoin_shielded::zeroize::{zeroize_bytes, SecretBytes};
 use mastercoin_wire::{bip39, decode_qsb_address, hex, Address, AddressKind, MastercoinPaymentUri, Network, PaymentRail};
 
+mod l1_anchor_verify;
+
 const ABI_VERSION: u32 = 1;
 const MAX_WASM_INPUT_BYTES: usize = 256 * 1024;
 const MAX_OPEN_SESSIONS: usize = 16;
@@ -104,7 +106,7 @@ fn returned_strings() -> &'static Mutex<BTreeMap<usize, (usize, usize)>> {
     RETURNED_STRINGS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-fn json_escape(s: &str) -> String {
+pub(crate) fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
@@ -204,7 +206,7 @@ where
 /// decoded string and the index just past the closing quote. Rejects raw
 /// control characters, bad escapes and lone surrogates; combines valid
 /// `\uD800-\uDBFF` + `\uDC00-\uDFFF` surrogate pairs.
-fn parse_json_string_token(json: &str, quote_idx: usize) -> Option<(String, usize)> {
+pub(crate) fn parse_json_string_token(json: &str, quote_idx: usize) -> Option<(String, usize)> {
     let bytes = json.as_bytes();
     if bytes.get(quote_idx) != Some(&b'"') {
         return None;
@@ -276,7 +278,7 @@ struct JsonCtx {
 
 const MAX_POOL_ADDR_BYTES: usize = 256;
 
-fn find_json_key_value_checked<'a>(json: &'a str, key: &str) -> Result<Option<&'a str>, String> {
+pub(crate) fn find_json_key_value_checked<'a>(json: &'a str, key: &str) -> Result<Option<&'a str>, String> {
     let trimmed = json.trim();
     if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
         return Err("params_json must be a JSON object".to_string());
@@ -359,7 +361,7 @@ fn find_json_key_value_checked<'a>(json: &'a str, key: &str) -> Result<Option<&'
     Ok(found.map(|idx| &trimmed[idx..]))
 }
 
-fn is_json_null(val: &str) -> bool {
+pub(crate) fn is_json_null(val: &str) -> bool {
     val.starts_with("null")
         && val[4..]
             .chars()
@@ -367,7 +369,7 @@ fn is_json_null(val: &str) -> bool {
             .map_or(true, |c| matches!(c, ',' | '}' | ']' | ' ' | '\t' | '\r' | '\n'))
 }
 
-fn json_opt_str(json: &str, key: &str) -> Result<Option<String>, String> {
+pub(crate) fn json_opt_str(json: &str, key: &str) -> Result<Option<String>, String> {
     let Some(val) = find_json_key_value_checked(json, key)? else {
         return Ok(None);
     };
@@ -382,7 +384,7 @@ fn json_opt_str(json: &str, key: &str) -> Result<Option<String>, String> {
         .ok_or_else(|| format!("invalid JSON string for '{key}'"))
 }
 
-fn json_opt_u64(json: &str, key: &str) -> Result<Option<u64>, String> {
+pub(crate) fn json_opt_u64(json: &str, key: &str) -> Result<Option<u64>, String> {
     let Some(val) = find_json_key_value_checked(json, key)? else {
         return Ok(None);
     };
@@ -404,7 +406,7 @@ fn json_opt_u64(json: &str, key: &str) -> Result<Option<u64>, String> {
         .map_err(|_| format!("'{key}' integer out of u64 range"))
 }
 
-fn json_opt_bool(json: &str, key: &str) -> Result<Option<bool>, String> {
+pub(crate) fn json_opt_bool(json: &str, key: &str) -> Result<Option<bool>, String> {
     let Some(val) = find_json_key_value_checked(json, key)? else {
         return Ok(None);
     };
@@ -430,6 +432,97 @@ fn json_opt_bool(json: &str, key: &str) -> Result<Option<bool>, String> {
     Err(format!("'{key}' must be a JSON boolean"))
 }
 
+fn skip_json_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn json_value_span_end(val: &str, open: u8, close: u8) -> Result<usize, String> {
+    let bytes = val.as_bytes();
+    if bytes.first() != Some(&open) {
+        return Err("JSON value has unexpected opening delimiter".to_string());
+    }
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let Some((_, end)) = parse_json_string_token(val, i) else {
+                    return Err("malformed JSON string inside nested value".to_string());
+                };
+                i = end;
+                continue;
+            }
+            b if b == open => depth += 1,
+            b if b == close => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Err("unterminated nested JSON value".to_string())
+}
+
+pub(crate) fn json_opt_object<'a>(json: &'a str, key: &str) -> Result<Option<&'a str>, String> {
+    let Some(val) = find_json_key_value_checked(json, key)? else {
+        return Ok(None);
+    };
+    if is_json_null(val) {
+        return Ok(None);
+    }
+    if !val.starts_with('{') {
+        return Err(format!("'{key}' must be a JSON object"));
+    }
+    let end = json_value_span_end(val, b'{', b'}')?;
+    Ok(Some(&val[..end]))
+}
+
+pub(crate) fn json_opt_str_array(json: &str, key: &str) -> Result<Option<Vec<String>>, String> {
+    let Some(val) = find_json_key_value_checked(json, key)? else {
+        return Ok(None);
+    };
+    if is_json_null(val) {
+        return Ok(None);
+    }
+    if !val.starts_with('[') {
+        return Err(format!("'{key}' must be a JSON array of strings"));
+    }
+    let end = json_value_span_end(val, b'[', b']')?;
+    let arr = &val[..end];
+    let bytes = arr.as_bytes();
+    let mut i = skip_json_ws(bytes, 1);
+    let mut out = Vec::new();
+    if bytes.get(i) == Some(&b']') {
+        return Ok(Some(out));
+    }
+    loop {
+        if out.len() >= 64 {
+            return Err(format!("'{key}' exceeds maximum of 64 entries"));
+        }
+        if bytes.get(i) != Some(&b'"') {
+            return Err(format!("'{key}' entries must be JSON strings"));
+        }
+        let Some((decoded, next)) = parse_json_string_token(arr, i) else {
+            return Err(format!("invalid JSON string in '{key}'"));
+        };
+        out.push(decoded);
+        i = skip_json_ws(bytes, next);
+        match bytes.get(i) {
+            Some(&b',') => {
+                i = skip_json_ws(bytes, i + 1);
+            }
+            Some(&b']') => return Ok(Some(out)),
+            _ => return Err(format!("malformed JSON array for '{key}'")),
+        }
+    }
+}
+
 #[cfg(test)]
 fn json_str(json: &str, key: &str) -> Option<String> {
     json_opt_str(json, key).ok().flatten()
@@ -441,6 +534,7 @@ fn json_u64(json: &str, key: &str) -> Option<u64> {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 fn json_bool(json: &str, key: &str) -> Option<bool> {
     json_opt_bool(json, key).ok().flatten()
 }
@@ -573,7 +667,7 @@ fn insert_session(root_seed: SecretBytes<32>, pool_addr: String) -> Result<(u32,
 
 pub fn version_impl() -> String {
     format!(
-        r#"{{"ok":true,"abi_version":{},"crate_version":"{}","target":"wasm32","capabilities":["shielded_v1_msc1","subaddress_v2_msc1","bip39_24word","mcw1_backup","mscseed1_recovery","universal_payment_uri","send_studio_estimator","qsb_bundle_auditor"]}}"#,
+        r#"{{"ok":true,"abi_version":{},"crate_version":"{}","target":"wasm32","capabilities":["shielded_v1_msc1","subaddress_v2_msc1","bip39_24word","mcw1_backup","mscseed1_recovery","universal_payment_uri","send_studio_estimator","qsb_bundle_auditor","l1_dcan_salted_inclusion"]}}"#,
         ABI_VERSION,
         env!("CARGO_PKG_VERSION")
     )
@@ -987,6 +1081,31 @@ pub extern "C" fn wasm_estimate_send(params_json: *const c_char) -> *mut c_char 
     wasm_guard(|| estimate_send_impl(read_c_str(params_json, "params_json")?))
 }
 
+/// Read-only rollover inspect. New export; does not overlap `wasm_verify_l1_anchor`.
+pub fn assess_address_exposure_impl(params_json: &str) -> Result<String, String> {
+    mastercoin_tx::assess_address_exposure_json(params_json)
+}
+
+/// Unsigned Send-All-then-BTC rollover plan + BIP-174 PSBT. New export.
+pub fn build_rollover_plan_impl(params_json: &str) -> Result<String, String> {
+    mastercoin_tx::build_rollover_plan_json(params_json)
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_assess_address_exposure(params_json: *const c_char) -> *mut c_char {
+    wasm_guard(|| assess_address_exposure_impl(read_c_str(params_json, "params_json")?))
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_build_rollover_plan(params_json: *const c_char) -> *mut c_char {
+    wasm_guard(|| build_rollover_plan_impl(read_c_str(params_json, "params_json")?))
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_verify_l1_anchor(params_json: *const c_char) -> *mut c_char {
+    wasm_guard(|| l1_anchor_verify::verify_l1_anchor_impl(read_c_str(params_json, "params_json")?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1251,6 +1370,15 @@ mod tests {
     }
 
     #[test]
+    fn wasm_verify_l1_anchor_c_abi_roundtrip_and_free() {
+        let out = call_wasm_str("{", wasm_verify_l1_anchor);
+        assert!(out.contains("\"valid\":false"), "out: {out}");
+        assert!(out.contains("\"error\":"), "out: {out}");
+        let ver = take(wasm_version());
+        assert!(ver.contains("l1_dcan_salted_inclusion"), "ver: {ver}");
+    }
+
+    #[test]
     fn free_string_survives_host_zeroing_buffer_first() {
         // Regression for the live wallet.mastercoin.org panic: the old JS
         // `_readAndFree` zeroed the returned string in linear memory BEFORE
@@ -1360,5 +1488,94 @@ mod tests {
         )
         .is_err());
         assert!(estimate_send_impl(r#"{"rail":"public_l1","fee_rate_sat_vb":0}"#).is_err());
+    }
+
+    #[test]
+    fn wasm_rollover_inspect_plan_and_secret_reject() {
+        let src = {
+            let sk = mastercoin_tx::crypto::SecretKey::from_bytes([0x42; 32], Network::Mainnet).unwrap();
+            Address::p2pkh_from_pubkey(&sk.compressed_pubkey(), Network::Mainnet).encode()
+        };
+        let dst = {
+            let sk = mastercoin_tx::crypto::SecretKey::from_bytes([0x43; 32], Network::Mainnet).unwrap();
+            Address::p2pkh_from_pubkey(&sk.compressed_pubkey(), Network::Mainnet).encode()
+        };
+        let source = Address::parse(&src).unwrap();
+        let prev = mastercoin_wire::tx::Transaction {
+            version: 1,
+            inputs: vec![mastercoin_wire::tx::TxIn {
+                previous_output: mastercoin_wire::tx::OutPoint {
+                    txid: [0x11; 32],
+                    vout: 0xffff_ffff,
+                },
+                script_sig: vec![0x11],
+                sequence: mastercoin_wire::tx::DEFAULT_SEQUENCE,
+                witness: Vec::new(),
+            }],
+            outputs: vec![mastercoin_wire::tx::TxOut {
+                value: 500_000,
+                script_pubkey: source.script_pubkey(),
+            }],
+            lock_time: 0,
+        };
+        let prev_txid = prev.txid_hex();
+        let prev_hex = mastercoin_wire::hex::encode(&prev.serialize_legacy());
+        let inspect = format!(
+            r#"{{"address":"{src}","spent_from":true,"utxos":[{{"txid":"{prev_txid}","vout":0,"sats":500000}}],"properties":[{{"property_id":1,"balance":1000}}]}}"#
+        );
+        let report = call_wasm_str(&inspect, wasm_assess_address_exposure);
+        assert!(report.contains("\"ok\":true"), "{report}");
+        assert!(report.contains("\"pubkey_exposed\":true"), "{report}");
+        assert!(report.contains("\"legacy_p2pkh\":true"), "{report}");
+
+        let secret = format!(r#"{{"address":"{src}","wif":"not-a-real-wif","utxos":[]}}"#);
+        let rejected = call_wasm_str(&secret, wasm_assess_address_exposure);
+        assert!(rejected.contains("\"ok\":false"), "{rejected}");
+        assert!(rejected.contains("secret field"), "{rejected}");
+
+        let plan_req = format!(
+            r#"{{"address":"{src}","spent_from":true,"utxos":[{{"txid":"{prev_txid}","vout":0,"sats":500000,"prev_tx_hex":"{prev_hex}"}}],"properties":[{{"property_id":1,"balance":1000}},{{"property_id":31,"balance":9}}],"l1_destination":"{dst}","order":"send_all_then_btc"}}"#
+        );
+        let plan = call_wasm_str(&plan_req, wasm_build_rollover_plan);
+        assert!(plan.contains("\"ok\":true"), "{plan}");
+        assert!(plan.contains("send_all_ecosystem_1"), "{plan}");
+        assert!(plan.contains("btc_sweep"), "{plan}");
+        assert!(plan.contains("cHNidP8"), "{plan}");
+
+        let trap = format!(
+            r#"{{"address":"{src}","utxos":[{{"txid":"{prev_txid}","vout":0,"sats":500000,"prev_tx_hex":"{prev_hex}"}}],"properties":[{{"property_id":1,"balance":1}}],"l1_destination":"{dst}","order":"btc_first"}}"#
+        );
+        let trap_out = call_wasm_str(&trap, wasm_build_rollover_plan);
+        assert!(trap_out.contains("\"ok\":false"), "{trap_out}");
+        assert!(trap_out.contains("BTC-before-MSC"), "{trap_out}");
+
+        let frozen = format!(
+            r#"{{"address":"{src}","utxos":[{{"txid":"{prev_txid}","vout":0,"sats":500000,"prev_tx_hex":"{prev_hex}"}}],"properties":[{{"property_id":1,"balance":1,"frozen":true}}],"l1_destination":"{dst}"}}"#
+        );
+        let frozen_out = call_wasm_str(&frozen, wasm_build_rollover_plan);
+        assert!(frozen_out.contains("\"ok\":false"), "{frozen_out}");
+        assert!(frozen_out.contains("frozen"), "{frozen_out}");
+
+        let wif = "KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn";
+        let spk = mastercoin_wire::hex::encode(&source.script_pubkey());
+        for (field, value) in [
+            ("script_hex", wif),
+            ("redeem_script_hex", wif),
+            ("prev_tx_hex", wif),
+            ("script_hex", &format!(" {spk} ")),
+            ("prev_tx_hex", &format!(" {prev_hex} ")),
+        ] {
+            let inspect_bad = format!(
+                r#"{{"address":"{src}","utxos":[{{"txid":"{prev_txid}","vout":0,"sats":500000,"{field}":"{value}"}}]}}"#
+            );
+            let inspect_out = call_wasm_str(&inspect_bad, wasm_assess_address_exposure);
+            assert!(inspect_out.contains("\"ok\":false"), "{field}={value}: {inspect_out}");
+
+            let plan_bad = format!(
+                r#"{{"address":"{src}","utxos":[{{"txid":"{prev_txid}","vout":0,"sats":500000,"prev_tx_hex":"{prev_hex}","{field}":"{value}"}}],"l1_destination":"{dst}"}}"#
+            );
+            let plan_out = call_wasm_str(&plan_bad, wasm_build_rollover_plan);
+            assert!(plan_out.contains("\"ok\":false"), "{field}={value}: {plan_out}");
+        }
     }
 }
