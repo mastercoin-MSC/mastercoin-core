@@ -67,4 +67,18 @@ assert.ok(appJs.includes("/api/v1/platform"), "missing platform capability probe
 assert.ok(appJs.includes("/api/v1/ui/pending-uri"), "missing pending launch URI consumer");
 assert.ok(appJs.includes("startClipboardCountdown("), "copySecretWithAutoClear must drive visible countdown");
 
+// 6. Canonical StarkPrivate URIs must not be prefilled into Hybrid-PQ Send Studio
+assert.ok(appJs.includes("isCanonicalStarkPrivate("), "missing canonical StarkPrivate detector");
+assert.ok(appJs.includes('d.recipient_kind === "stark_private"'), "incoming StarkPrivate URIs must be refused");
+assert.ok(appJs.includes("low.startsWith(\"smsc1\")"), "Signet smsc1 must be treated as a shielded destination");
+assert.ok(
+  appJs.includes("Canonical unified StarkPrivate recipients are not supported by Hybrid-PQ Send Studio."),
+  "Send Studio must refuse StarkPrivate recipients"
+);
+assert.ok(
+  html.includes("msc1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9srhmfr6"),
+  "Easy Exchange default destination must be a canonical unified StarkPrivate address"
+);
+assert.ok(!html.includes("mscp1qqqq"), "Easy Exchange must not default to retired mscp1 prefixes");
+
 console.log("mastercoin-desktop UI security hardening checks: PASS");

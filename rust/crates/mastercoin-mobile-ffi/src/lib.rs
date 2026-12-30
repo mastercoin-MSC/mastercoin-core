@@ -1886,6 +1886,20 @@ mod tests {
         .unwrap();
         assert!(take_c_str(mastercoin_mobile_parse_payment_uri(bad_exodus.as_ptr()))
             .contains("\"ok\":false"));
+
+        let signet_ok = parse_payment_uri_impl(
+            r#"{"uri":"mastercoin:smsc1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9swf7tvu","expected_network":"signet"}"#,
+        )
+        .expect("Signet StarkPrivate URI");
+        assert!(
+            signet_ok.contains("\"recipient_kind\":\"stark_private\""),
+            "{signet_ok}"
+        );
+        assert!(signet_ok.contains("\"network\":\"signet\""), "{signet_ok}");
+        assert!(parse_payment_uri_impl(
+            r#"{"uri":"mastercoin:tmsc1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9sgclhu0","expected_network":"signet"}"#,
+        )
+        .is_err());
     }
 
     #[test]

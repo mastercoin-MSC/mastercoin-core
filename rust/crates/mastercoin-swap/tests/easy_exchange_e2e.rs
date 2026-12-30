@@ -17,7 +17,8 @@ fn test_lowest_cost_private_batched_crowd_saves_96pct_and_enforces_zero_fee() {
             from_rail: PaymentRail::Evm,
             from_asset: "USDT".into(),
             amount_atomic: 100_000_000, // 100 USDT
-            destination_input: "mscp1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq".into(),
+            destination_input: "msc1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9srhmfr6"
+                .into(),
             source_network: NetworkClass::Mainnet,
             preset: ExchangePreset::LowestCostPrivate,
             user_has_zero_native_gas: true,
@@ -35,7 +36,11 @@ fn test_lowest_cost_private_batched_crowd_saves_96pct_and_enforces_zero_fee() {
     assert!(plan.gasless_enabled);
     assert!(plan.watchtower_protected);
     assert!(plan.estimated_network_fee_sats <= 50);
-    assert!(plan.savings_pct >= 95, "expected >=95% savings vs solo L1, got {}%", plan.savings_pct);
+    assert!(
+        plan.savings_pct >= 95,
+        "expected >=95% savings vs solo L1, got {}%",
+        plan.savings_pct
+    );
     assert!(plan.to_json().contains("\"protocol_fee_bps\":0"));
 }
 

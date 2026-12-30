@@ -75,16 +75,14 @@ class TestTmsc1Addresses(unittest.TestCase):
 
 
 class TestStarkLoop(unittest.TestCase):
-    def test_offline_shield_transfer_unshield_loop_succeeds(self) -> None:
-        alice_smscp = "smscp1" + "q" * 59
-        bob_smscp = "smscp1" + "p" * 59
+    def _run_loop_with_addresses(self, alice_addr: str, bob_addr: str) -> tool.CheckResult:
         bob_spent = {"val": False}
 
         def fake_run(cmd, **kwargs):
             sub = cmd[1]
             if sub == "pq-shielded-keygen":
                 w = cmd[cmd.index("--wallet") + 1]
-                addr = alice_smscp if w.endswith("alice.wallet") else bob_smscp
+                addr = alice_addr if w.endswith("alice.wallet") else bob_addr
                 Path(w).write_text("version=1\n", encoding="utf-8")
                 return _cp(
                     0,
@@ -111,15 +109,38 @@ class TestStarkLoop(unittest.TestCase):
                 return _cp(0, stdout=f"asset=1 amount=60000000 leaf=2 spent={spent_str}\n")
             raise AssertionError(f"unexpected cmd: {cmd}")
 
-        res = tool.check_stark_shield_transfer_unshield(
+        return tool.check_stark_shield_transfer_unshield(
             Path("/fake/mastercoin-private-sender"),
             run_cmd=fake_run,
         )
+
+    def test_offline_shield_transfer_unshield_loop_succeeds(self) -> None:
+        alice_smsc = "smsc1" + "q" * 59  # 64 chars (v0 Signet)
+        bob_smsc = "smsc1" + "p" * 59
+        res = self._run_loop_with_addresses(alice_smsc, bob_smsc)
         self.assertTrue(res.ok, res.detail)
         self.assertEqual(res.metrics["broadcast"], False)
         self.assertEqual(res.metrics["shield_wire_bytes"], 239204)
-        self.assertEqual(res.metrics["alice_smscp1"], alice_smscp)
-        self.assertEqual(res.metrics["bob_smscp1"], bob_smscp)
+        self.assertEqual(res.metrics["alice_smsc1"], alice_smsc)
+        self.assertEqual(res.metrics["bob_smsc1"], bob_smsc)
+
+    def test_offline_loop_accepts_v1_unified_smsc1_address(self) -> None:
+        alice_v1 = "smsc1" + "q" * 112  # 117 chars (v1 Signet Shielded + MCQR)
+        bob_v1 = "smsc1" + "p" * 112
+        res = self._run_loop_with_addresses(alice_v1, bob_v1)
+        self.assertTrue(res.ok, res.detail)
+        self.assertEqual(res.metrics["alice_smsc1"], alice_v1)
+        self.assertEqual(res.metrics["bob_smsc1"], bob_v1)
+
+    def test_offline_loop_rejects_legacy_smscp1_and_wrong_length(self) -> None:
+        for bad_addr in (
+            "smscp1" + "q" * 59,  # legacy 65-char smscp1
+            "smsc1" + "q" * 60,   # invalid 65-char smsc1
+            "msc1" + "q" * 59,    # wrong network HRP
+        ):
+            res = self._run_loop_with_addresses(bad_addr, "smsc1" + "p" * 59)
+            self.assertFalse(res.ok, f"expected refusal for {bad_addr!r}")
+            self.assertIn("unexpected smsc1 address", res.detail)
 
     def test_rejects_invalid_unshield_pubkey(self) -> None:
         res = tool.check_stark_shield_transfer_unshield(
@@ -240,7 +261,7 @@ class TestRepoAndCli(unittest.TestCase):
             "https://faucet.mastercoin.org/",
             "https://signet.mastercoin.org/",
             "tmsc1",
-            "smscp1",
+            "smsc1",
             "#65",
             "#306",
             "#751",

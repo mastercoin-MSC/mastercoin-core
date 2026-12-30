@@ -3,6 +3,7 @@
 #
 # Runs on:
 #   - Pushing a version tag matching `v*` (publishes a Draft GitHub Release)
+#   - Pull requests that touch this workflow or depends/
 #   - Manual `workflow_dispatch` (uploads downloadable tarballs + SHA256SUMS
 #     as workflow artifacts without creating a release)
 name: Release Builds
@@ -11,6 +12,10 @@ on:
   push:
     tags:
       - 'v*'
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - 'depends/**'
   workflow_dispatch:
     inputs:
       version:
@@ -159,18 +164,24 @@ jobs:
           ls -lh "dist/${PKG}.tar.gz"
           cat "dist/${PKG}.tar.gz.sha256"
 
-      # Portability gate (#448): shipped C++ binaries must run on a clean
-      # Ubuntu 24.04 host. Fail on any `not found` library or any NEEDED
-      # entry outside the base allowlist (glibc/libstdc++/libgcc and, for
-      # Qt, the X11/xcb/fontconfig/freetype set allowed by
+      # Portability gate (#448): shipped C++ binaries must not link
+      # non-base libraries. Fail on any NEEDED entry outside the base
+      # allowlist (glibc/libstdc++/libgcc and, for Qt, the
+      # X11/xcb/fontconfig/freetype set allowed by
       # contrib/devtools/symbol-check.py). This rejects libdb_cxx,
       # libevent, libQt5, libboost, libzmq, libminiupnpc, libnatpmp,
       # libsqlite3, libqrencode and any other non-base library.
+      # ubuntu-24.04 runners omit some allowed Qt xcb runtime libs, so
+      # install those runtime packages before ldd; do not install Qt,
+      # Boost, libevent, or BDB.
       - name: Verify Linux binaries are portable (no non-base shared libs)
         env:
           TAG: ${{ steps.ver.outputs.tag }}
         run: |
           set -euo pipefail
+          sudo apt-get install -y \
+            libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 \
+            libxcb-shape0 libxcb-xinerama0 libxcb-xkb1 libxkbcommon-x11-0
           PKG="mastercoin-core-${TAG}-x86_64-linux-gnu"
           fail=0
           for bin in mastercoind mastercoin-cli mastercoin-qt omnicored omnicore-cli bitcoin-tx bitcoin-wallet; do
@@ -222,6 +233,8 @@ jobs:
   build-macos-arm64:
     if: github.event_name != 'workflow_dispatch' || inputs.include_macos != false
     runs-on: macos-latest
+    # Hosted macos-latest can sit queued; a cancelled job means no runner
+    # was assigned (runner_id 0), not a compile failure.
     timeout-minutes: 120
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache

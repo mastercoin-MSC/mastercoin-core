@@ -166,6 +166,15 @@ impl ReserveClaim {
         att.verify_signatures()?;
         Ok(att)
     }
+
+    /// Sign this claim with one party's key after checking it matches the bound pubkey.
+    pub fn sign_party(&self, sk: &SecretKey, expected_pubkey: [u8; 32]) -> Result<[u8; 64], String> {
+        if sk.xonly_pubkey() != expected_pubkey {
+            return Err("signing key x-only pubkey does not match the bound claim pubkey".to_string());
+        }
+        let digest = self.signing_digest()?;
+        sk.sign_bip340(&digest)
+    }
 }
 
 /// Dual-signed (Issuer + Independent Auditor) BIP-340 Proof-of-Reserve Attestation.
@@ -177,6 +186,21 @@ pub struct ReserveAttestation {
 }
 
 impl ReserveAttestation {
+    /// Assemble a dual-signed attestation from detached issuer and auditor signatures.
+    pub fn from_signed_parts(
+        claim: ReserveClaim,
+        issuer_sig: [u8; 64],
+        auditor_sig: [u8; 64],
+    ) -> Result<Self, String> {
+        let att = Self {
+            claim,
+            issuer_sig,
+            auditor_sig,
+        };
+        att.verify_signatures()?;
+        Ok(att)
+    }
+
     /// Verify claim invariants and BOTH independent BIP-340 Schnorr signatures.
     pub fn verify_signatures(&self) -> Result<[u8; 32], String> {
         let digest = self.claim.signing_digest()?;

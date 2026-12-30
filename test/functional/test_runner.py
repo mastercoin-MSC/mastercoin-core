@@ -368,6 +368,7 @@ BASE_SCRIPTS = [
     'omni_snapshot.py',
     'omni_fast_sync_snapshot.py',
     'omni_privatetransfer.py',
+    'omni_privatepool_cli.py',
     'omni_addresstxhistory.py',
     'omni_exoduscrowdsale.py',
     'omni_safeaddress.py',

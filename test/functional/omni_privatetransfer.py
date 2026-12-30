@@ -37,7 +37,7 @@ import subprocess
 from decimal import Decimal
 
 from test_framework.test_framework import BitcoinTestFramework, SkipTest
-from test_framework.util import assert_equal
+from test_framework.util import assert_equal, assert_raises_rpc_error
 
 AMOUNT = 100_000_000  # 1.00000000 MSC in base units
 EXODUS_CROWDSALE = "moneyqMan7uh8FqdCA2BV5yZ8qVrc9ikLP"
@@ -145,13 +145,58 @@ class OmniPrivateTransferTest(BitcoinTestFramework):
                         sats = int(Decimal(str(vout["value"])) * 10**8)
                         f.write(f"{fund_txid}:{vout['n']}:{sats}\n")
 
+        # Empty pool read-only RPC check before first Shield.
+        p0 = node.omni_getprivatepoolinfo(1)
+        assert_equal(p0["activated"], True)
+        assert_equal(p0["note_count"], 0)
+        assert_equal(p0["entry_cap"], 349524)
+        assert_equal(p0["tree_capacity"], 1048576)
+        assert_equal(p0["exit_only_mode"], False)
+        assert_equal(p0["terminal_drain_mode"], False)
+        assert_equal(p0["current_note_root"], "")
+        assert_equal(p0["shielded_supply_raw"], 0)
+
         # Valid chain: shield 1 MSC, transfer half, unshield a quarter.
         before, after = self.run_scenario("shield", shield)
         assert_equal(after, before - Decimal("1"))
+        p1 = node.omni_getprivatepoolinfo(1)
+        assert_equal(p1["note_count"], 2)
+        assert_equal(p1["shielded_supply"], "1.00000000")
+        assert_equal(p1["shielded_supply_raw"], AMOUNT)
+        assert_equal(len(p1["current_note_root"]), 64)
+
         before, after = self.run_scenario("transfer", shield)
         assert_equal(after, before)
+        p2 = node.omni_getprivatepoolinfo(1)
+        assert_equal(p2["note_count"], 4)
+        assert_equal(p2["shielded_supply_raw"], AMOUNT)
+        page1 = node.omni_getprivatepoolleaves(0, 2)
+        page2 = node.omni_getprivatepoolleaves(2, 2)
+        assert_equal(page1["total_leaves"], 4)
+        assert_equal(page1["returned"], 2)
+        assert_equal(page2["returned"], 2)
+        assert_equal(page1["current_note_root"], p2["current_note_root"])
+
         before, after = self.run_scenario("unshield", shield)
         assert_equal(after, before + Decimal("0.25"))
+        p3 = node.omni_getprivatepoolinfo(1)
+        assert_equal(p3["note_count"], 6)
+        assert_equal(p3["shielded_supply"], "0.75000000")
+        assert_equal(p3["shielded_supply_raw"], (AMOUNT * 3) // 4)
+        all_leaves = node.omni_getprivatepoolleaves(0, 100)
+        assert_equal(all_leaves["total_leaves"], 6)
+        assert_equal(all_leaves["returned"], 6)
+        assert_equal(all_leaves["leaves"][:2], page1["leaves"])
+        assert_equal(all_leaves["leaves"][2:4], page2["leaves"])
+
+        # Nullifier RPC + negative bounds checks.
+        nf_res = node.omni_isprivatenullifierspent("00" * 31 + "01")
+        assert_equal(nf_res["activated"], True)
+        assert_equal(nf_res["spent"], False)
+        assert_raises_rpc_error(-8, "startindex must be non-negative", node.omni_getprivatepoolleaves, -1, 10)
+        assert_raises_rpc_error(-8, "count must be between 1 and 4096", node.omni_getprivatepoolleaves, 0, 4097)
+        assert_raises_rpc_error(-8, "count must be between 1 and 4096", node.omni_getprivatepoolleaves, 0, 0)
+        assert_raises_rpc_error(-8, "nullifier must be a 64-character hex string", node.omni_isprivatenullifierspent, "abcd")
 
         # Refusals must not move any MSC balance. Each scenario is an
         # Unshield, so accepting one would credit 0.25 MSC (0.5 for

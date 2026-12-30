@@ -24,6 +24,7 @@
 #include <omnicore/omnicore.h>
 #include <omnicore/parsing.h>
 #include <omnicore/peg.h>
+#include <omnicore/privatetransfer.h>
 #include <omnicore/rpcrequirements.h>
 #include <omnicore/rpctxobject.h>
 #include <omnicore/rpcvalues.h>
@@ -3225,6 +3226,220 @@ static UniValue omni_getcurrentconsensushash(const JSONRPCRequest& request)
     return response;
 }
 
+static UniValue omni_getprivatepoolinfo(const JSONRPCRequest& request)
+{
+    RPCHelpMan{"omni_getprivatepoolinfo",
+       "\nReturns read-only state of the consensus-enforced Plonky3 shielded pool\n"
+       "(activation status, note tree capacity, exit-only reserve mode, current Merkle root,\n"
+       "and optional per-property shielded supply).\n",
+       {
+           {"propertyid", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "optional property identifier to include shielded supply for"},
+       },
+       RPCResult{
+           RPCResult::Type::OBJ, "", "",
+           {
+               {RPCResult::Type::BOOL, "activated", "whether FEATURE_PRIVATE_TRANSFER is active at the current block height"},
+               {RPCResult::Type::NUM, "block", "current Omni consensus block height"},
+               {RPCResult::Type::NUM, "note_count", "number of note commitments currently in the Merkle tree"},
+               {RPCResult::Type::NUM, "entry_cap", "leaf count at which new Shield/Transfer entries stop to reserve exit headroom"},
+               {RPCResult::Type::NUM, "tree_capacity", "total leaf capacity of the note Merkle tree (2^20)"},
+               {RPCResult::Type::NUM, "remaining_entry_slots", "remaining 2-leaf Shield/Transfer slots before exit-only mode"},
+               {RPCResult::Type::BOOL, "exit_only_mode", "true when Shield/Transfer are closed while Unshield exits remain unconditionally open"},
+               {RPCResult::Type::BOOL, "terminal_drain_mode", "true when the Merkle tree is full and Unshield drains without leaf insertion"},
+               {RPCResult::Type::STR_HEX, "current_note_root", "current 32-byte Poseidon2 Merkle root hex (empty string if tree is empty)"},
+               {RPCResult::Type::NUM, "propertyid", /*optional=*/true, "queried property identifier (when supplied)"},
+               {RPCResult::Type::STR, "shielded_supply", /*optional=*/true, "formatted shielded supply for propertyid (when supplied)"},
+               {RPCResult::Type::NUM, "shielded_supply_raw", /*optional=*/true, "raw base-unit shielded supply for propertyid (when supplied)"},
+           }
+       },
+       RPCExamples{
+           HelpExampleCli("omni_getprivatepoolinfo", "")
+           + HelpExampleCli("omni_getprivatepoolinfo", "1")
+           + HelpExampleRpc("omni_getprivatepoolinfo", "1")
+       }
+    }.Check(request);
+
+    EnsureNotProcessingBlock();
+
+    const bool hasProperty = request.params.size() > 0 && !request.params[0].isNull();
+    uint32_t propertyId = 0;
+    if (hasProperty) {
+        propertyId = ParsePropertyId(request.params[0]);
+        RequireExistingProperty(propertyId);
+    }
+
+    int height = 0;
+    bool activated = false;
+    PrivatePoolInfo info;
+    uint64_t supplyRaw = 0;
+    std::string supplyFormatted;
+    {
+        LOCK(cs_tally);
+        height = GetHeight();
+        activated = IsFeatureActivated(FEATURE_PRIVATE_TRANSFER, height);
+        if (!GetPrivatePoolInfo(info)) {
+            throw JSONRPCError(RPC_INTERNAL_ERROR, "Failed to query private pool state");
+        }
+        if (hasProperty) {
+            supplyRaw = PrivatePoolSupply(propertyId);
+            supplyFormatted = FormatMP(propertyId, static_cast<int64_t>(supplyRaw));
+        }
+    }
+
+    UniValue response(UniValue::VOBJ);
+    response.pushKV("activated", activated);
+    response.pushKV("block", height);
+    response.pushKV("note_count", static_cast<int64_t>(info.note_count));
+    response.pushKV("entry_cap", static_cast<int64_t>(info.entry_cap));
+    response.pushKV("tree_capacity", static_cast<int64_t>(info.tree_capacity));
+    response.pushKV("remaining_entry_slots", static_cast<int64_t>(info.remaining_entry_slots));
+    response.pushKV("exit_only_mode", info.exit_only_mode);
+    response.pushKV("terminal_drain_mode", info.terminal_drain_mode);
+    response.pushKV("current_note_root", info.current_note_root_hex);
+    if (hasProperty) {
+        response.pushKV("propertyid", static_cast<int64_t>(propertyId));
+        response.pushKV("shielded_supply", supplyFormatted);
+        response.pushKV("shielded_supply_raw", static_cast<int64_t>(supplyRaw));
+    }
+    return response;
+}
+
+static UniValue omni_getprivatepoolleaves(const JSONRPCRequest& request)
+{
+    RPCHelpMan{"omni_getprivatepoolleaves",
+       "\nReturns a paginated slice of ordered 32-byte note commitments from the\n"
+       "consensus-enforced Plonky3 shielded pool so wallets can rebuild Merkle\n"
+       "authentication paths for guaranteed Unshield exits directly over RPC.\n",
+       {
+           {"startindex", RPCArg::Type::NUM, RPCArg::Default{0}, "0-based leaf index to start reading from"},
+           {"count", RPCArg::Type::NUM, RPCArg::Default{1024}, "maximum leaves to return (1..4096)"},
+       },
+       RPCResult{
+           RPCResult::Type::OBJ, "", "",
+           {
+               {RPCResult::Type::BOOL, "activated", "whether FEATURE_PRIVATE_TRANSFER is active at the current block height"},
+               {RPCResult::Type::NUM, "block", "current Omni consensus block height"},
+               {RPCResult::Type::NUM, "total_leaves", "total number of leaves currently in the note Merkle tree"},
+               {RPCResult::Type::NUM, "start_index", "requested starting leaf index"},
+               {RPCResult::Type::NUM, "returned", "number of leaves returned in this page"},
+               {RPCResult::Type::STR_HEX, "current_note_root", "current 32-byte Poseidon2 Merkle root hex (empty string if empty)"},
+               {RPCResult::Type::ARR, "leaves", "ordered 64-char hex note commitments",
+                   {
+                       {RPCResult::Type::STR_HEX, "", "32-byte note commitment hex"},
+                   }
+               },
+           }
+       },
+       RPCExamples{
+           HelpExampleCli("omni_getprivatepoolleaves", "0 100")
+           + HelpExampleRpc("omni_getprivatepoolleaves", "0, 100")
+       }
+    }.Check(request);
+
+    EnsureNotProcessingBlock();
+
+    int64_t startArg = 0;
+    if (request.params.size() > 0 && !request.params[0].isNull()) {
+        startArg = request.params[0].getInt<int64_t>();
+        if (startArg < 0) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "startindex must be non-negative");
+        }
+    }
+    int64_t countArg = 1024;
+    if (request.params.size() > 1 && !request.params[1].isNull()) {
+        countArg = request.params[1].getInt<int64_t>();
+        if (countArg < 1 || static_cast<uint64_t>(countArg) > MAX_PRIVATE_POOL_LEAVES_PAGE) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER,
+                strprintf("count must be between 1 and %u", unsigned(MAX_PRIVATE_POOL_LEAVES_PAGE)));
+        }
+    }
+
+    int height = 0;
+    bool activated = false;
+    PrivatePoolInfo info;
+    std::vector<std::string> leaves;
+    uint64_t totalLeaves = 0;
+    {
+        LOCK(cs_tally);
+        height = GetHeight();
+        activated = IsFeatureActivated(FEATURE_PRIVATE_TRANSFER, height);
+        if (!GetPrivatePoolInfo(info) ||
+            !GetPrivatePoolLeaves(static_cast<uint64_t>(startArg),
+                                  static_cast<uint64_t>(countArg),
+                                  leaves,
+                                  totalLeaves)) {
+            throw JSONRPCError(RPC_INTERNAL_ERROR, "Failed to query private pool leaves");
+        }
+    }
+
+    UniValue leavesArr(UniValue::VARR);
+    for (const auto& leafHex : leaves) {
+        leavesArr.push_back(leafHex);
+    }
+
+    UniValue response(UniValue::VOBJ);
+    response.pushKV("activated", activated);
+    response.pushKV("block", height);
+    response.pushKV("total_leaves", static_cast<int64_t>(totalLeaves));
+    response.pushKV("start_index", startArg);
+    response.pushKV("returned", static_cast<int64_t>(leaves.size()));
+    response.pushKV("current_note_root", info.current_note_root_hex);
+    response.pushKV("leaves", leavesArr);
+    return response;
+}
+
+static UniValue omni_isprivatenullifierspent(const JSONRPCRequest& request)
+{
+    RPCHelpMan{"omni_isprivatenullifierspent",
+       "\nChecks whether a 32-byte Plonky3 note nullifier has been spent in the\n"
+       "consensus-enforced shielded pool.\n",
+       {
+           {"nullifier", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "64-character hex-encoded 32-byte nullifier"},
+       },
+       RPCResult{
+           RPCResult::Type::OBJ, "", "",
+           {
+               {RPCResult::Type::BOOL, "activated", "whether FEATURE_PRIVATE_TRANSFER is active at the current block height"},
+               {RPCResult::Type::NUM, "block", "current Omni consensus block height"},
+               {RPCResult::Type::STR_HEX, "nullifier", "normalized lowercase 64-char hex nullifier"},
+               {RPCResult::Type::BOOL, "spent", "true if the nullifier is in the spent set"},
+           }
+       },
+       RPCExamples{
+           HelpExampleCli("omni_isprivatenullifierspent", "\"0000000000000000000000000000000000000000000000000000000000000001\"")
+           + HelpExampleRpc("omni_isprivatenullifierspent", "\"0000000000000000000000000000000000000000000000000000000000000001\"")
+       }
+    }.Check(request);
+
+    EnsureNotProcessingBlock();
+
+    const std::string nfHex = request.params[0].get_str();
+    if (nfHex.size() != 64 || !IsHex(nfHex)) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "nullifier must be a 64-character hex string");
+    }
+    const std::vector<unsigned char> nfBytes = ParseHex(nfHex);
+    if (nfBytes.size() != 32) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "nullifier must decode to exactly 32 bytes");
+    }
+
+    int height = 0;
+    bool activated = false;
+    bool spent = true;
+    {
+        LOCK(cs_tally);
+        height = GetHeight();
+        activated = IsFeatureActivated(FEATURE_PRIVATE_TRANSFER, height);
+        spent = IsPrivateNullifierSpent(nfBytes.data());
+    }
+
+    UniValue response(UniValue::VOBJ);
+    response.pushKV("activated", activated);
+    response.pushKV("block", height);
+    response.pushKV("nullifier", HexStr(nfBytes));
+    response.pushKV("spent", spent);
+    return response;
+}
+
 static UniValue omni_getmetadexhash(const JSONRPCRequest& request)
 {
     RPCHelpMan{"omni_getmetadexhash",
@@ -3613,6 +3828,9 @@ static const CRPCCommand commands[] =
     { "omni layer (data retrieval)", "omni_gettradehistoryforaddress", &omni_gettradehistoryforaddress,  {"address", "count", "propertyid"} },
     { "omni layer (data retrieval)", "omni_gettradehistoryforpair",    &omni_gettradehistoryforpair,     {"propertyid", "propertyidsecond", "count"} },
     { "omni layer (data retrieval)", "omni_getcurrentconsensushash",   &omni_getcurrentconsensushash,    {} },
+    { "omni layer (data retrieval)", "omni_getprivatepoolinfo",        &omni_getprivatepoolinfo,         {"propertyid"} },
+    { "omni layer (data retrieval)", "omni_getprivatepoolleaves",      &omni_getprivatepoolleaves,       {"startindex", "count"} },
+    { "omni layer (data retrieval)", "omni_isprivatenullifierspent",   &omni_isprivatenullifierspent,    {"nullifier"} },
     { "omni layer (data retrieval)", "omni_exportsnapshot",            &omni_exportsnapshot,             {"directory"} },
     { "omni layer (data retrieval)", "omni_verifysnapshot",            &omni_verifysnapshot,             {"directory", "oracleconsensushash"} },
     { "omni layer (data retrieval)", "omni_getpayload",                &omni_getpayload,                 {"txid"} },

@@ -10,6 +10,7 @@ use crate::addclaim::{A_BITS, B_BITS, C_BITS, CLAIM_BITS};
 use crate::error::BitvmError;
 use crate::lamport::LamportPublic;
 use crate::opcodes::*;
+use crate::setup::validate_committee;
 
 fn push(script: &mut Vec<u8>, data: &[u8]) -> Result<(), BitvmError> {
     push_data(script, data).map_err(BitvmError::from)
@@ -39,9 +40,18 @@ pub fn push_script_num(script: &mut Vec<u8>, n: i64) -> Result<(), BitvmError> {
     push(script, &bytes)
 }
 
+fn append_committee(s: &mut Vec<u8>, setup_pks: &[[u8; 33]]) -> Result<(), BitvmError> {
+    validate_committee(setup_pks)?;
+    for pk in setup_pks {
+        push(s, pk)?;
+        s.push(OP_CHECKSIGVERIFY);
+    }
+    Ok(())
+}
+
 pub fn vault_script(
     operator_pk: &[u8; 33],
-    setup_pk: &[u8; 33],
+    setup_pks: &[[u8; 33]],
     recovery_pk: &[u8; 33],
     t_recover: u32,
     claim_pk: &LamportPublic,
@@ -49,8 +59,7 @@ pub fn vault_script(
     claim_pk.validate()?;
     let mut s = Vec::new();
     s.push(OP_IF);
-    push(&mut s, setup_pk)?;
-    s.push(OP_CHECKSIGVERIFY);
+    append_committee(&mut s, setup_pks)?;
     push(&mut s, operator_pk)?;
     s.push(OP_CHECKSIGVERIFY);
     append_verify_and_drop_bits(&mut s, claim_pk)?;
@@ -67,7 +76,7 @@ pub fn vault_script(
 
 pub fn assert_script(
     operator_pk: &[u8; 33],
-    setup_pk: &[u8; 33],
+    setup_pks: &[[u8; 33]],
     t_challenge: u32,
     claim_pk: &LamportPublic,
 ) -> Result<Vec<u8>, BitvmError> {
@@ -77,13 +86,11 @@ pub fn assert_script(
     push_script_num(&mut s, t_challenge as i64)?;
     s.push(OP_CHECKSEQUENCEVERIFY);
     s.push(OP_DROP);
-    push(&mut s, setup_pk)?;
-    s.push(OP_CHECKSIGVERIFY);
+    append_committee(&mut s, setup_pks)?;
     push(&mut s, operator_pk)?;
     s.push(OP_CHECKSIG);
     s.push(OP_ELSE);
-    push(&mut s, setup_pk)?;
-    s.push(OP_CHECKSIGVERIFY);
+    append_committee(&mut s, setup_pks)?;
     append_add_disprove(&mut s, claim_pk)?;
     s.push(OP_ENDIF);
     cap_script(s, "assert")

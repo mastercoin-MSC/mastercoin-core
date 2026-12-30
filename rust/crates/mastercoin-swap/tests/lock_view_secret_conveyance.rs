@@ -8,7 +8,10 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
 
-use mastercoin_swap::daemon::{MakerConfig, MakerSwapServer, TakerSwapClient};
+use mastercoin_swap::daemon::{maker_operator_token_hash, MakerConfig, MakerSwapServer, TakerSwapClient};
+
+const TEST_OPERATOR_TOKEN: &str =
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 use mastercoin_swap::dleq::{ed_reduce_mod_l, U256};
 use mastercoin_swap::monero_leg::{monero_public_from_secret_le, MoneroNetwork};
 use mastercoin_swap::secp340::{mul_g_ct, Scalar};
@@ -34,6 +37,7 @@ fn config(lock_view: Option<[u8; 32]>) -> (MakerConfig, [u8; 32]) {
         xmr_amount_piconero: 500_000_000_000,
         csv_refund_blocks: 144,
         context: "mastercoin-swap:lock-view:test".to_string(),
+        operator_token_hash: maker_operator_token_hash(TEST_OPERATOR_TOKEN).ok(),
     };
     (cfg, secret)
 }
