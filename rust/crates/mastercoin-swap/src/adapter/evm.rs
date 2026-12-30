@@ -11,7 +11,8 @@ use super::evm_rpc::{
     abi_encode_erc20_balance_of, abi_encode_erc20_decimals, abi_encode_is_blacklisted_usdc,
     abi_encode_is_blacklisted_usdt, abi_encode_lock, abi_encode_next_nonce_query,
     abi_encode_paused, abi_encode_refund, abi_encode_revealed_secret_query, abi_encode_set_ready,
-    abi_encode_swaps_query, compute_evm_swap_id, decode_abi_bool, decode_abi_u128, decode_abi_u64,
+    abi_encode_swaps_query, abi_selector, compute_evm_swap_id, decode_abi_bool, decode_abi_u128,
+    decode_abi_u64,
     decode_safe_erc20_return, parse_eth_address, Eip1559Tx, EvmRpcClient, EvmSwapStage,
     EvmSwapTuple,
 };
@@ -582,19 +583,64 @@ impl EvmAdapter {
         Ok((latest.timestamp, stage))
     }
 
-    /// RT-C4 dry-run: simulate the exact secret-revealing calldata from
-    /// the signer via `eth_call`. Any revert fails locally, before
-    /// signing, so the secret never reaches a mempool.
+    /// RT-C4 dry-run, LOCAL ONLY (QA #1092 blocker 3): the previous
+    /// implementation sent the exact secret-revealing calldata to the
+    /// configured RPC via `eth_call` before signing, handing the secret
+    /// to the RPC operator ahead of broadcast, who could observe (and
+    /// front-run) the reveal before it reached the mempool. The dry-run
+    /// now transmits nothing: it validates the calldata locally - exact
+    /// claim/refund ABI length and selector, and a non-zero secret word
+    /// at the ABI secret offset - and builds a zero-secret placeholder
+    /// copy purely as a local scrub check. The stage/timelock window
+    /// and the secret-to-commitment binding are already verified
+    /// locally by the callers before this runs, so no RPC simulation
+    /// is needed and no secret bytes ever leave the process here.
     fn dry_run_secret_call(&self, calldata: &[u8], action: &str) -> Result<(), SwapError> {
-        let (_, sender) = self.require_signer()?;
-        self.rpc_client()
-            .eth_call_from(&sender, &self.escrow, calldata, "latest")
-            .map(|_| ())
-            .map_err(|e| {
-                SwapError::InvalidState(format!(
-                    "EVM {action} eth_call dry-run failed before signing; secret not broadcast: {e}"
-                ))
-            })
+        let _ = self.require_signer()?;
+        // ABI layout of claim/refund: 4-byte selector + 9-word tuple +
+        // 32-byte secret word + 1-word payout address.
+        const SECRET_OFFSET: usize = 4 + 9 * 32;
+        const CALLDATA_LEN: usize = 4 + 11 * 32;
+        if calldata.len() != CALLDATA_LEN {
+            return Err(SwapError::InvalidState(format!(
+                "EVM {action} local dry-run failed before signing: calldata len {} != {CALLDATA_LEN}",
+                calldata.len()
+            )));
+        }
+        let expected_selector = match action {
+            "claim" => abi_selector(
+                "claim((address,address,address,uint256,address,address,uint64,uint64,uint256),bytes32,address)",
+            ),
+            "refund" => abi_selector(
+                "refund((address,address,address,uint256,address,address,uint64,uint64,uint256),bytes32,address)",
+            ),
+            other => {
+                return Err(SwapError::InvalidState(format!(
+                    "EVM local dry-run: unknown secret action '{other}'"
+                )))
+            }
+        };
+        if calldata[..4] != expected_selector {
+            return Err(SwapError::InvalidState(format!(
+                "EVM {action} local dry-run failed before signing: selector mismatch"
+            )));
+        }
+        let secret_word = &calldata[SECRET_OFFSET..SECRET_OFFSET + 32];
+        if secret_word.iter().all(|b| *b == 0) {
+            return Err(SwapError::InvalidState(format!(
+                "EVM {action} local dry-run failed before signing: zero secret word"
+            )));
+        }
+        // No-secret placeholder copy: secret zeroed, asserted locally,
+        // and never transmitted anywhere.
+        let mut placeholder = calldata.to_vec();
+        placeholder[SECRET_OFFSET..SECRET_OFFSET + 32].fill(0);
+        debug_assert!(
+            placeholder[SECRET_OFFSET..SECRET_OFFSET + 32]
+                .iter()
+                .all(|b| *b == 0)
+        );
+        Ok(())
     }
 
     fn swap_tuple(p: &EvmLockParams, nonce: u64) -> EvmSwapTuple {

@@ -1020,6 +1020,16 @@ fn test_btc_arbitrum_usdt_adversarial_guards_and_abort_refunds() {
     .expect("Bob CSV BTC refund must succeed at 72 confs");
     assert_eq!(btc_ref.txid.len(), 64);
 
+    // QA #1092 blocker 1 - TEST BUG, guard is spec-correct: the RT-C4
+    // refund guard (refund_reveal_safe, unit-pinned in evm.rs) allows an
+    // EVM refund reveal only a full margin before t0 (early abort) or
+    // at/after t1. This test advanced the mock chain only to exactly t0
+    // (to close the early-abort window so Bob could fund BTC), which is
+    // inside the claim window [t0, t1): revealing s_a there would let
+    // the counterparty claim while Alice refunds - a gameable leg,
+    // which the no-gameable-leg standard forbids. The honest refund
+    // remains reachable at/after t1, so advance the mock chain to t1.
+    arb_state.lock().unwrap().block_timestamp = t1;
     let arb_ref = evm_depositor_refund_asset(
         &alice_arb,
         &bundle,

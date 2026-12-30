@@ -39,6 +39,9 @@ struct MockEvmState {
     sent_txs: Vec<String>,
     // RT-C4: make claim()/refund() eth_call dry-runs revert.
     dry_run_revert: bool,
+    // QA #1092 blocker 3: every eth_call body carrying a claim/refund
+    // selector, recorded so tests can assert no secret ever reaches one.
+    secret_eth_call_bodies: Vec<String>,
     // RT-H10.3: 0 = receipt pending, 1 = mined with mismatched swap_id, 2 = reverted.
     receipt_mode: u8,
     escrow_hex: String,
@@ -194,6 +197,7 @@ fn handle_evm_rpc(body: &str, state: &Arc<Mutex<MockEvmState>>) -> String {
             "refund((address,address,address,uint256,address,address,uint64,uint64,uint256),bytes32,address)",
         ));
         if body.contains(&claim_sel) || body.contains(&refund_sel) {
+            st.secret_eth_call_bodies.push(body.to_string());
             if st.dry_run_revert {
                 return r#"{"jsonrpc":"2.0","id":1,"error":{"code":3,"message":"execution reverted"}}"#
                     .to_string();
@@ -295,6 +299,7 @@ fn test_evm_adapter_slice3_full_arbitrum_xmr_lifecycle_and_adversarial_guards() 
         escrow_code_hex: "0x6080604052".to_string(),
         revealed_secret: [0u8; 32],
         sent_txs: Vec::new(),
+        secret_eth_call_bodies: Vec::new(),
         dry_run_revert: false,
         receipt_mode: 0,
         escrow_hex: format!("0x{}", hex::encode(&escrow)),
@@ -668,6 +673,7 @@ fn attack_rt_c3_verify_lock_refuses_empty_or_unpinned_bytecode_and_short_mainnet
         escrow_code_hex: "0x6080604052".to_string(),
         revealed_secret: [0u8; 32],
         sent_txs: Vec::new(),
+        secret_eth_call_bodies: Vec::new(),
         dry_run_revert: false,
         receipt_mode: 0,
         escrow_hex: format!("0x{}", hex::encode(&escrow)),
@@ -777,7 +783,9 @@ fn attack_rt_c3_verify_lock_refuses_empty_or_unpinned_bytecode_and_short_mainnet
 
 /// RT-C4 + RT-H10.3: claim (`s_b`) and refund (`s_a`) must never sign or
 /// broadcast a secret while the latest stage/timelock makes the reveal
-/// unsafe, or while the `eth_call` dry-run reverts.
+/// unsafe. QA #1092 blocker 3: the pre-broadcast dry-run is LOCAL ONLY -
+/// a reverting secret `eth_call` at the RPC must not block a safe reveal,
+/// and no secret bytes may ever appear in an `eth_call` request.
 #[test]
 fn attack_rt_c4_claim_and_refund_never_broadcast_secret_when_stage_or_timelock_unsafe() {
     // Literal pin, so weakening the default margin fails here.
@@ -846,6 +854,7 @@ fn attack_rt_c4_claim_and_refund_never_broadcast_secret_when_stage_or_timelock_u
         escrow_code_hex: "0x6080604052".to_string(),
         revealed_secret: [0u8; 32],
         sent_txs: Vec::new(),
+        secret_eth_call_bodies: Vec::new(),
         dry_run_revert: false,
         receipt_mode: 0,
         escrow_hex: format!("0x{}", hex::encode(&escrow)),
@@ -879,13 +888,20 @@ fn attack_rt_c4_claim_and_refund_never_broadcast_secret_when_stage_or_timelock_u
     assert!(bob.claim_with_secret_s_b(&params, &handle, &sb_be, None).is_err());
     assert_eq!(broadcast_count(&st), 0);
 
-    // Claim attack 3: safe stage/window but eth_call dry-run reverts.
+    // Claim attack 3 (QA #1092 blocker 3, inverted): safe stage/window,
+    // and the RPC would revert a secret eth_call - but the dry-run is
+    // local-only now, so the claim must still broadcast exactly once,
+    // and the secret must never have reached any eth_call request.
     set(&st, 2, t0);
     st.lock().unwrap().dry_run_revert = true;
-    let err = bob.claim_with_secret_s_b(&params, &handle, &sb_be, None)
-        .expect_err("reverting dry-run must refuse").to_string();
-    assert!(err.contains("dry-run"), "got: {err}");
-    assert_eq!(broadcast_count(&st), 0);
+    bob.claim_with_secret_s_b(&params, &handle, &sb_be, None)
+        .expect("local dry-run must not depend on RPC eth_call");
+    assert_eq!(broadcast_count(&st), 1);
+    assert!(
+        st.lock().unwrap().secret_eth_call_bodies.is_empty(),
+        "no claim/refund eth_call may reach the RPC in dry-run: {:?}",
+        st.lock().unwrap().secret_eth_call_bodies
+    );
     st.lock().unwrap().dry_run_revert = false;
 
     // Claim attack 4: handle swap_id does not match the canonical tuple.
@@ -893,49 +909,61 @@ fn attack_rt_c4_claim_and_refund_never_broadcast_secret_when_stage_or_timelock_u
     bad_handle.swap_id = [0xFF; 32];
     assert!(bob.claim_with_secret_s_b(&params, &bad_handle, &sb_be, None).is_err(),
         "mismatched swap_id must refuse");
-    assert_eq!(broadcast_count(&st), 0);
+    assert_eq!(broadcast_count(&st), 1);
 
     // Refund attack 1: Ready && now < t1 (claim window belongs to Bob).
     set(&st, 2, t0);
     assert!(alice.refund_with_secret_s_a(&params, &handle, &sa_be, None).is_err(),
         "refund during Ready before t1 must refuse");
-    assert_eq!(broadcast_count(&st), 0);
+    assert_eq!(broadcast_count(&st), 1);
 
     // Refund attack 2: Pending && t0 <= now < t1, and Pending inside the
     // margin before t0 (now + margin >= t0).
     set(&st, 1, t0);
     assert!(alice.refund_with_secret_s_a(&params, &handle, &sa_be, None).is_err(),
         "refund at Pending in [t0, t1) must refuse");
-    assert_eq!(broadcast_count(&st), 0);
+    assert_eq!(broadcast_count(&st), 1);
     set(&st, 1, t0 - margin);
     assert!(alice.refund_with_secret_s_a(&params, &handle, &sa_be, None).is_err(),
         "refund with now+margin == t0 must refuse");
-    assert_eq!(broadcast_count(&st), 0);
+    assert_eq!(broadcast_count(&st), 1);
 
-    // Refund attack 3: safe early-abort window but dry-run reverts.
+    // Refund attack 3 (QA #1092 blocker 3, inverted): safe early-abort
+    // window, RPC would revert a secret eth_call - local dry-run must
+    // still let the refund broadcast, with no secret in any eth_call.
     set(&st, 1, t0 - margin - 1);
     st.lock().unwrap().dry_run_revert = true;
-    assert!(alice.refund_with_secret_s_a(&params, &handle, &sa_be, None).is_err(),
-        "reverting refund dry-run must refuse");
-    assert_eq!(broadcast_count(&st), 0);
+    alice.refund_with_secret_s_a(&params, &handle, &sa_be, None)
+        .expect("local dry-run must not depend on RPC eth_call");
+    assert_eq!(broadcast_count(&st), 2);
+    assert!(
+        st.lock().unwrap().secret_eth_call_bodies.is_empty(),
+        "no claim/refund eth_call may reach the RPC in dry-run"
+    );
     st.lock().unwrap().dry_run_revert = false;
 
     // Positive controls: each safe reveal broadcasts exactly once.
     set(&st, 2, t0);
     bob.claim_with_secret_s_b(&params, &handle, &sb_be, None).expect("Ready claim");
-    assert_eq!(broadcast_count(&st), 1);
+    assert_eq!(broadcast_count(&st), 3);
     set(&st, 1, t0);
     bob.claim_with_secret_s_b(&params, &handle, &sb_be, None).expect("Pending>=t0 claim");
-    assert_eq!(broadcast_count(&st), 2);
+    assert_eq!(broadcast_count(&st), 4);
     set(&st, 2, t1 - margin - 1);
     bob.claim_with_secret_s_b(&params, &handle, &sb_be, None).expect("claim just inside margin");
-    assert_eq!(broadcast_count(&st), 3);
+    assert_eq!(broadcast_count(&st), 5);
     set(&st, 1, t0 - margin - 1);
     alice.refund_with_secret_s_a(&params, &handle, &sa_be, None).expect("early refund");
-    assert_eq!(broadcast_count(&st), 4);
+    assert_eq!(broadcast_count(&st), 6);
     set(&st, 2, t1);
     alice.refund_with_secret_s_a(&params, &handle, &sa_be, None).expect("post-t1 refund");
-    assert_eq!(broadcast_count(&st), 5);
+    assert_eq!(broadcast_count(&st), 7);
+    // Final sweep: after every reveal above, no secret ever reached an
+    // eth_call (the only pre-broadcast RPC that used to leak it).
+    assert!(
+        st.lock().unwrap().secret_eth_call_bodies.is_empty(),
+        "secret bytes must never leave the process via eth_call dry-run"
+    );
 
     // RT-H10.3: a mined lock receipt with a mismatched swap_id propagates.
     st.lock().unwrap().receipt_mode = 1;

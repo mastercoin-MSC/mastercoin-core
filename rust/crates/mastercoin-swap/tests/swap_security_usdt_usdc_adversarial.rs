@@ -256,6 +256,11 @@ fn spawn_adversarial_evm(state: Arc<Mutex<AdversarialEvmState>>) -> MockRpcServe
             }
             return format!(r#"{{"jsonrpc":"2.0","id":1,"result":"0x{}"}}"#, hex::encode(&[0u8; 32]));
         }
+        if body.contains(r#""method":"eth_getTransactionReceipt""#) {
+            // No receipt is mined in this harness; a real node answers
+            // `result: null` while pending (QA #1092 blocker 2).
+            return r#"{"jsonrpc":"2.0","id":1,"result":null}"#.to_string();
+        }
         if body.contains(r#""method":"eth_sendRawTransaction""#) {
             st.raw_txs_sent += 1;
             if let Some(pos) = body.find(&sel_lock) {

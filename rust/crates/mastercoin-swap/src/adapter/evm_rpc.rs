@@ -739,6 +739,9 @@ impl EvmRpcClient {
         if resp.contains(r#""result":null"#) || resp.contains(r#""result": null"#) {
             return Ok(None);
         }
+        if receipt_result_is_pending_shaped(&resp) {
+            return Ok(None);
+        }
         let blk_hex = extract_json_str(&resp, "blockNumber").ok_or_else(|| {
             SwapError::Rpc(format!("missing blockNumber in receipt: {resp}"))
         })?;
@@ -769,6 +772,9 @@ impl EvmRpcClient {
         let params = format!(r#"["0x{}"]"#, clean.to_ascii_lowercase());
         let resp = self.call_raw("eth_getTransactionReceipt", &params)?;
         if resp.contains(r#""result":null"#) || resp.contains(r#""result": null"#) {
+            return Ok(None);
+        }
+        if receipt_result_is_pending_shaped(&resp) {
             return Ok(None);
         }
         let blk_hex = extract_json_str(&resp, "blockNumber")
@@ -919,6 +925,21 @@ pub fn parse_eth_address(s: &str) -> Result<[u8; 20], SwapError> {
     Ok(bytes.try_into().unwrap())
 }
 
+/// QA #1092 blocker 2: some RPC providers (and mock harnesses) answer a
+/// not-yet-mined `eth_getTransactionReceipt` query with a scalar result
+/// (e.g. `"0x0"`) instead of `null` or a receipt object. A scalar cannot
+/// be a mined receipt, so callers must treat it as pending - not as a
+/// malformed receipt. A receipt *object* missing `blockNumber` is still
+/// an error (fail closed) at the call sites below.
+pub fn receipt_result_is_pending_shaped(resp: &str) -> bool {
+    let Some(pos) = resp.find("\"result\"") else {
+        return false;
+    };
+    let after = resp[pos + 8..]
+        .trim_start_matches(|c: char| c == ':' || c.is_whitespace());
+    !after.starts_with('{') && !after.starts_with("null")
+}
+
 fn parse_hex_u64(s: &str) -> Result<u64, SwapError> {
     let stripped = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
     if stripped.is_empty() {
@@ -949,4 +970,30 @@ fn extract_json_str(json: &str, key: &str) -> Option<String> {
     let inner = &after[1..];
     let end = inner.find('"')?;
     Some(inner[..end].to_string())
+}
+
+#[cfg(test)]
+mod receipt_pending_shape_tests {
+    use super::receipt_result_is_pending_shaped;
+
+    #[test]
+    fn scalar_receipt_result_is_pending_shaped() {
+        // Fail-before (QA #1092 blocker 2): this response used to surface
+        // as `missing blockNumber in receipt` and abort a fee-on-transfer
+        // lock flow that should have reached its balanceOf delta check.
+        assert!(receipt_result_is_pending_shaped(
+            r#"{"jsonrpc":"2.0","id":1,"result":"0x0"}"#
+        ));
+    }
+
+    #[test]
+    fn receipt_object_is_not_pending_shaped() {
+        assert!(!receipt_result_is_pending_shaped(
+            r#"{"jsonrpc":"2.0","id":1,"result":{"blockNumber":"0x1","status":"0x1","logs":[]}}"#
+        ));
+        // An object missing blockNumber stays fail-closed at call sites.
+        assert!(!receipt_result_is_pending_shaped(
+            r#"{"jsonrpc":"2.0","id":1,"result":{"status":"0x1"}}"#
+        ));
+    }
 }
