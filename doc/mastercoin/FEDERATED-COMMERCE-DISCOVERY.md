@@ -63,7 +63,9 @@ code on `main`, cited by module and symbol so a reader can check it.
   and `LEAF_CHAIN_HASH_LABEL = b"msc-chain-hash-v1\n"` in
   `rust/crates/mastercoin-escrow/src/receipt_merkle.rs`; the 65-byte
   Bitcoin L1 `DCAN` anchor (`MSC_TYPE_ANYDATA = 200`) that
-  `property_mls.rs` seals via `seal_l1_dcan_anchor` and pins with
+  `property_mls.rs` seals via `PropertyDossier::seal_l1_dcan_anchor`
+  (for property dossiers) and `OpenMlsRegistry::seal_mls_l1_dcan_anchor`
+  (for MLS registries), and pins with
   `decode_property_dossier_dcan_anchor` /
   `decode_mls_dcan_anchor`.
 - Optional MSC badge tiers: `MscTier` and `verify_l1_msc_badge` in
@@ -203,15 +205,20 @@ one canonical origin, which is either:
   what a valid v3 onion endpoint is.
 
 The catalogue document is fetched from exactly
-`<origin>/.well-known/mastercoin-catalog.json`. The following are
-prohibited, and a crawler or wallet MUST reject or refuse to follow
+`<origin>/.well-known/mastercoin-catalog.json` (or, for chunked
+catalogues exceeding `50_000` entries as defined in §2.2–§2.3, from
+same-origin sub-manifest paths under
+`<origin>/.well-known/mastercoin-catalog/<shard>.json`). The following
+are prohibited, and a crawler or wallet MUST reject or refuse to follow
 them:
 
 - Any other scheme (`http:` on clearnet, `ftp:`, `file:`, `data:`,
-  `javascript:`), any userinfo (`user@host`), any fragment, and any
-  origin that differs from the origin named inside the signed
-  manifest (§2.2) — the signed origin wins; a mirror may *serve* the
-  bytes but may not *redefine* the origin.
+  `javascript:`), any userinfo (`user@host`), any fragment, raw IP
+  literals (IPv4 or bracketed IPv6 hosts), non-public TLDs (`.local`,
+  `.internal`, `.lan`, `.home.arpa`, `.localhost`), and any origin that
+  differs from the origin named inside the signed manifest (§2.2) —
+  the signed origin wins; a mirror may *serve* the bytes but may not
+  *redefine* the origin.
 - Redirects that change origin, downgrade HTTPS to HTTP, or move
   between clearnet and onion forms. A same-origin redirect to the
   canonical `/.well-known/` path is the only permitted redirect.
@@ -220,11 +227,14 @@ them:
   fetch. Existing listings already follow this rule — media is carried
   as `media_sha256s: Vec<[u8; 32]>` hashes in `SignedFreebayListing`,
   not as fetchable links. A crawler MUST NOT fetch any URL extracted
-  from catalogue entry content, MUST refuse origins that resolve to
-  loopback, RFC 1918, link-local, multicast, or unspecified addresses
-  (including via DNS rebinding: resolve once, pin the answer for the
-  fetch, and re-validate any redirect target identically), MUST cap
-  response size and fetch time, and MUST fetch onion origins only
+  from catalogue entry content, MUST reject raw IP literals and
+  non-public TLDs (`.local`, `.internal`, `.lan`, `.home.arpa`,
+  `.localhost`), MUST refuse origins that resolve to loopback,
+  RFC 1918, CGNAT (`100.64.0.0/10`), link-local, IPv6 ULA (`fc00::/7`),
+  IPv4-mapped IPv6 (`::ffff:0:0/96`), multicast, or unspecified
+  addresses (including via DNS rebinding: resolve once, pin the answer
+  for the fetch, and re-validate any redirect target identically), MUST
+  cap response size and fetch time, and MUST fetch onion origins only
   through its Tor client, never by resolving `.onion` through clearnet
   DNS. Merchant origins are the only hosts a crawler contacts; a
   catalogue cannot nominate third-party hosts.
@@ -252,9 +262,9 @@ defines no new listing format.
 | `origin` | Canonical origin (§2.1); must equal the fetch origin or a declared mirror source origin |
 | `revision` | Monotonic, `revision >= 1`; every republication increments it |
 | `issued_at_unix` | `> 0`; not more than 300 s in the future at verification time |
-| `expires_at_unix` | `> issued_at_unix`; TTL cap in §2.4 |
-| `entry_count` | Exact number of entries in the body; `>= 0` |
-| `catalog_merkle_root` | 32-byte RFC 9162 root over the entry leaves (§2.3), lowercase hex in JSON |
+| `expires_at_unix` | `> issued_at_unix`; TTL cap `<= DISCOVERY_MAX_MANIFEST_TTL_SECS` (§2.4) |
+| `entry_count` | Exact number of entries in the body: `1 <= entry_count <= 50_000` (`MAX_WITNESS_PREFIX_ENTRIES`) for any single unmodified `ReceiptMerkleTree` manifest (§2.3); empty catalogues use withdrawal/tombstone or an explicit `entry_count == 0` sentinel outside `ReceiptMerkleTree`; catalogues above `50_000` entries split across chunked sub-manifests under `/.well-known/mastercoin-catalog/<shard>.json` |
+| `catalog_merkle_root` | 32-byte RFC 9162 root over the entry leaves (§2.3) when `1 <= entry_count <= 50_000`, or the explicit `[0u8; 32]` sentinel when `entry_count == 0` (outside `ReceiptMerkleTree`), lowercase hex in JSON |
 | `prev_manifest_digest` | Digest of the `revision - 1` manifest, or zero at `revision == 1` |
 | `network` | `mainnet`, `signet`, or `regtest` |
 | `signature` | secp256k1 ECDSA over the manifest signing digest |
@@ -280,10 +290,14 @@ Rules a verifier MUST apply, all **PROPOSED / v1** unless noted:
    revision for `(merchant_pubkey, origin)`; an equal revision with
    different bytes is equivocation evidence (§4.4), and a lower
    revision is stale and dropped.
-4. The recomputed §2.3 root equals `catalog_merkle_root` and
-   `entry_count` matches; a mismatch invalidates the whole manifest,
-   not just one entry, because a partial catalogue must never be
-   silently searchable.
+4. `entry_count` matches the body length and satisfies the §2.3 bounds
+   (`1 <= entry_count <= 50_000`, or the explicit `entry_count == 0`
+   with `catalog_merkle_root == [0u8; 32]` empty-catalogue sentinel
+   outside `ReceiptMerkleTree`), and when `entry_count >= 1` the
+   recomputed §2.3 root equals `catalog_merkle_root`; any mismatch or
+   out-of-bounds count invalidates the whole manifest, not just one
+   entry, because a partial catalogue must never be silently
+   searchable.
 5. No entry is expired at fetch time under its own existing TTL
    rules; expired entries make the manifest non-conformant rather
    than extending by one second at the crawler's discretion.
@@ -291,8 +305,28 @@ Rules a verifier MUST apply, all **PROPOSED / v1** unless noted:
 ### 2.3 Merkle commitment over catalogue entries
 
 The manifest root reuses the existing `ReceiptMerkleTree`
-construction from `receipt_merkle.rs` without modification:
+construction from `receipt_merkle.rs` without modification, including
+its strict size invariant (`MAX_WITNESS_PREFIX_ENTRIES = 50_000`):
+`ReceiptMerkleTree::from_chain_hashes`,
+`ReceiptMerkleTree::from_leaf_hashes`, and `verify_inclusion_path`
+all require `1 <= entry_count <= 50_000` and fail closed with
+`ReceiptProofError::InvalidTreeSize` for `0` or `> 50_000`.
 
+- **Single-manifest cardinality bound:** every single unmodified
+  `ReceiptMerkleTree` manifest MUST satisfy
+  `1 <= entry_count <= 50_000` (`MAX_WITNESS_PREFIX_ENTRIES`).
+- **Catalogues exceeding 50,000 items (PROPOSED / v1):** merchants
+  carrying more than `50_000` entries partition their inventory into
+  chunked sub-manifests published under
+  `/.well-known/mastercoin-catalog/<shard>.json`, each signed as its
+  own `SignedCatalogManifest` whose unmodified `ReceiptMerkleTree`
+  holds `1 <= entry_count <= 50_000` entries.
+- **Empty catalogues (PROPOSED / v1):** because `ReceiptMerkleTree`
+  and `verify_inclusion_path` reject `count == 0`, an empty catalogue
+  is represented either by withdrawing/tombstoning prior listings or
+  by an explicit `entry_count == 0` / `catalog_merkle_root == [0u8; 32]`
+  sentinel handled strictly outside `ReceiptMerkleTree` (no inclusion
+  proof is ever valid for an `entry_count == 0` manifest).
 - Each entry's leaf input is a 32-byte entry digest (**PROPOSED / v1**:
   SHA-256 over the entry's canonical serialised bytes, domain-tagged
   per entry type by that type's existing signing domain, for example
@@ -306,13 +340,15 @@ construction from `receipt_merkle.rs` without modification:
 - Internal nodes are `node_hash = SHA256(0x01 || left[32] || right[32])`,
   and the tree is the ordered, non-padded RFC 9162 §2.1 tree whose
   left split is the largest power of two strictly less than the entry
-  count (`receipt_merkle_split`).
+  count (`receipt_merkle_split`), strictly enforcing
+  `1 <= entry_count <= 50_000` (`MAX_WITNESS_PREFIX_ENTRIES`).
 
-A wallet that has pinned a manifest root — directly from the merchant
-origin, or from the Bitcoin L1 `DCAN` profile of §2.5 — can verify any
-single entry with `verify_inclusion_path` in O(log entry_count)
-hashes, without downloading the catalogue. That is what lets a relay
-serve one entry plus a proof instead of the whole catalogue (§4).
+A wallet that has pinned a non-empty manifest root (`1 <= entry_count <= 50_000`)
+— directly from the merchant origin, or from the Bitcoin L1 `DCAN`
+profile of §2.5 — can verify any single entry with
+`verify_inclusion_path` in O(log entry_count) hashes, without
+downloading the catalogue. That is what lets a relay serve one entry
+plus a proof instead of the whole catalogue (§4).
 
 ### 2.4 Revision and TTL caps
 
@@ -327,24 +363,28 @@ regional stock attestation at most
 endorsements at most `MAX_ENDORSEMENT_TTL_SECS = 180 * 86_400`.
 
 **PROPOSED / v1 caps on the manifest itself:**
-`expires_at_unix - issued_at_unix <= 7 * 86_400` (7 days, aligned with
-the shortest-lived entry class a catalogue normally carries), clock
-skew tolerance of 300 s (matching `MAX_CLOCK_SKEW_SECS`,
-`MAX_SHOPPING_CLOCK_SKEW_SECS`, `MAX_HUB_CLOCK_SKEW_SECS`, and
-`MAX_PROPERTY_MLS_CLOCK_SKEW_SECS`, all 300 in the existing modules),
-and republication only at a strictly higher `revision`. A manifest
-past `expires_at_unix` is not "probably still fine": crawlers stop
-serving its entries as fresh, wallets treat its hits as stale, and
-the merchant — who alone holds the key — is the only party who can
-extend it, by signing `revision + 1`.
+`expires_at_unix - issued_at_unix <= DISCOVERY_MAX_MANIFEST_TTL_SECS`
+where `DISCOVERY_MAX_MANIFEST_TTL_SECS = 30 * 86_400` (30-day hard
+protocol ceiling; merchants carrying short-lived entries such as
+regional stock attestations remain bound by each entry's own TTL, e.g.
+`MAX_STOCK_ATTESTATION_TTL_SECS = 7 * 86_400`, and MAY republish more
+frequently), clock skew tolerance of 300 s (matching
+`MAX_CLOCK_SKEW_SECS`, `MAX_SHOPPING_CLOCK_SKEW_SECS`,
+`MAX_HUB_CLOCK_SKEW_SECS`, and `MAX_PROPERTY_MLS_CLOCK_SKEW_SECS`, all
+300 in the existing modules), and republication only at a strictly
+higher `revision`. A manifest past `expires_at_unix` is not "probably
+still fine": crawlers stop serving its entries as fresh, wallets treat
+its hits as stale, and the merchant — who alone holds the key — is the
+only party who can extend it, by signing `revision + 1`.
 
 ### 2.5 Optional L1 anchoring (existing mechanism, new profile PROPOSED)
 
 A merchant or MLS registry MAY anchor a catalogue root using the
 existing 65-byte Bitcoin L1 `DCAN` anchor (`MSC_TYPE_ANYDATA = 200`)
 exactly as `property_mls.rs` already does for dossier and MLS
-registry roots (`seal_l1_dcan_anchor`,
+registry roots (`PropertyDossier::seal_l1_dcan_anchor` with
 `PROPERTY_DOSSIER_DCAN_PROFILE = "mastercoin-property-dossier/v1"`,
+and `OpenMlsRegistry::seal_mls_l1_dcan_anchor` with
 `MLS_DCAN_PROFILE = "mastercoin-open-mls/v1"`). A dedicated catalogue
 profile string is **PROPOSED / v1** and is not defined here as merged;
 until one is, catalogues that anchor MUST reuse an existing profile
@@ -381,9 +421,12 @@ query names only the components it is willing to reveal (§4.5).
    length 3–4 selects a metropolitan area, 5–6 a neighbourhood-scale
    cell, and anything finer is withheld from the index entirely.
    Fulfilment routing already reasons at this coarseness — hub
-   profiles carry one `geohash` and `zone1_2_zip3_prefixes`, and
-   `DeliveryRoutePlanner` compares only the first 3 geohash characters
-   for regional matching.
+   profiles carry one `geohash` (requiring `geohash.len() >= 4` for
+   `DeliveryTier::Pickup15Min`) and `zone1_2_zip3_prefixes`, and
+   `DeliveryRoutePlanner::plan_routes` compares the first **4** geohash
+   characters (`[..4]`) for `DeliveryTier::Pickup15Min`, and the first
+   **3** geohash characters (`[..3]`) or `origin_zip3 == buyer_zip3`
+   for `DeliveryTier::SameDayCourier`.
 2. **`Zip3Region` (PROPOSED / v1).** An ISO 3166-1 alpha-2 country
    code (two uppercase ASCII letters) followed by exactly 3 ASCII
    digits — for example `US752` — and nothing else. The existing
@@ -452,9 +495,9 @@ never as a trusted registry entry.
 | `catalog_origins_seen` | Count only (no origin list required in v1) |
 | `curator_fee_bps` | `0..=250`; §3.3 |
 | `accepts_pow_admission` | Whether the relay accepts §5.3 stamps for unvouched keys |
-| `issued_at_unix` / `expires_at_unix` | TTL `<= 7 * 86_400`, 300 s skew, as §2.4 |
+| `issued_at_unix` / `expires_at_unix` | TTL `<= DISCOVERY_MAX_RELAY_TTL_SECS` (`30 * 86_400`), 300 s skew, as §2.4 |
 | `revision` | Monotonic, `>= 1`, as §2.2 |
-| `signature` | secp256k1 ECDSA over a **PROPOSED / v1** domain `b"Mastercoin/RelayAnnouncement/v1\0"` |
+| `signature` | secp256k1 ECDSA over a **PROPOSED / v1** domain `DISCOVERY_RELAY_ANNOUNCE_DOMAIN = b"Mastercoin/RelayAnnounce/v1\0"` |
 
 An announcement is a claim, not a credential. Claiming coverage a
 relay does not serve is detectable (§4.4) and costs the relay its
@@ -495,9 +538,11 @@ a contradiction of it. Three further rules are normative:
   as in the existing code — `FreebayDirectory::search` ranks by WoT
   verdict tier, composite WoT/receipt/review score, then recency,
   and `UniversalProductIndex::compare_offers` sorts by
-  `ComparisonSortMode` (`BestTrustAdjustedValue` or
-  `LowestLandedPrice`) — neither has a bid, sponsor, or promotion
-  parameter.
+  `ComparisonSortMode` (e.g. `BestTrustAdjustedValue` or
+  `LowestLandedPrice`, across all five variants:
+  `BestTrustAdjustedValue`, `LowestLandedPrice`, `FastestDelivery`,
+  `LocalPickupFirst`, and `HighestWotTrust`) — neither has a bid,
+  sponsor, or promotion parameter.
 - Declaring `curator_fee_bps = 0` is always conformant and is the
   default assumption for any relay response that does not name a
   pre-agreed endorsement.
@@ -565,13 +610,19 @@ a composition of existing checks:
    bytes, so a relay can only lie by serving different signed bytes
    — which step 1 rejects — or by omitting the true entry, which
    §4.3 addresses.
-4. **Verify trust locally:** `WotGraph::evaluate(seller_pubkey,
+4. **Verify trust locally:** evaluate `WotGraph::evaluate(seller_pubkey,
    WotRole::Seller)` (existing, `wot.rs`) against the wallet's own
-   seeds. `TrustVerdict::Revoked` hides the hit regardless of relay
-   enthusiasm (mirroring `FreebayDirectory::search`, which always
-   hides revoked sellers); `trusted_network_only` keeps only
-   `Trusted` when the query sets it. WoT state is never accepted
-   from a relay.
+   seeds, and for any `SignedFreebayListing` carrying
+   `advertised_arbiter()` also evaluate
+   `WotGraph::evaluate(arb.arbiter_pubkey, WotRole::Arbiter)` (matching
+   `FreebayDirectory::search` and §5.1). For MLS entries, apply the
+   4-role revocation check (`WotRole::Seller`, `WotRole::Arbiter`,
+   `WotRole::PoolOperator`, `WotRole::SponsorRelay`) matching
+   `is_actor_revoked` in `property_mls.rs`. Any `TrustVerdict::Revoked`
+   verdict on the seller (or advertised escrow arbiter, or any of the 4
+   roles on an MLS actor) hides the hit regardless of relay enthusiasm;
+   `trusted_network_only` keeps only `Trusted` when the query sets it.
+   WoT state is never accepted from a relay.
 5. **Verify anchored claims where present:** for an MLS entry,
    `dossier_dcan_root` and any `UnderwritingDisclosurePacket` are
    checked against the 65-byte L1 `DCAN` anchor with the existing
@@ -610,13 +661,38 @@ State converges by signed monotonic state, never by relay vote:
   (`is_terminal`).
 
 **PROPOSED / v1 convergence rule.** Across the `k` relay responses,
-the wallet groups every state claim by `listing_id`, verifies each
-claim's signature as in §4.2, and adopts the claim with the highest
-verified `seq` (Freebay) or `revision` (MLS). Consequently a valid
-`SoldOut` or `Delisted` tombstone at the highest sequence, obtained
-from *any one* honest relay, overrides stale `Active` copies served
-by every other relay — one honest relay is sufficient to retire an
-item, because retirement is a fact about the seller's signed chain,
+the wallet MUST key and group every listing and state claim by the
+composite tuple **`(seller_pubkey, listing_id)`** — never by
+`listing_id` alone. Neither `SignedFreebayListing::validate_fields`
+nor `SignedMlsListing::validate_fields` binds `listing_id` to
+`seller_pubkey` (both validate only that `listing_id` is non-zero),
+so keying by `listing_id` alone would allow an arbitrary attacker to
+sign a high-`seq`/`revision` tombstone for another seller's
+`listing_id` under the attacker's own key, censoring the victim's
+listing and triggering false §4.4 tombstone-suppression quarantine
+strikes against honest relays.
+
+Before applying any state update or recording a §4.4
+tombstone-suppression strike, the wallet MUST verify both the update
+signature (§4.2) and strict binding to the target listing:
+- `update.seller_pubkey == listing.seller_pubkey`;
+- for Freebay (`SignedListingStateUpdate`),
+  `update.updated_at_unix >= listing.created_at_unix` and, when
+  `new_state` is `Active { remaining_qty }`,
+  `remaining_qty <= listing.initial_quantity()` (matching
+  `FreebayDirectory::apply_state_update`);
+- for MLS (`SignedMlsListingStatusUpdate`),
+  `update.property_vault_id == listing.property_vault_id` and
+  `update.network == listing.network` (matching
+  `OpenMlsRegistry::apply_status_update`).
+
+Within each verified `(seller_pubkey, listing_id)` group, the wallet
+adopts the claim with the highest verified `seq` (Freebay) or
+`revision` (MLS). Consequently a valid `SoldOut` or `Delisted`
+tombstone at the highest sequence signed by that same `seller_pubkey`,
+obtained from *any one* honest relay, overrides stale `Active` copies
+served by every other relay — one honest relay is sufficient to retire
+an item, because retirement is a fact about the seller's signed chain,
 not a consensus of relays. Symmetrically, a low-sequence tombstone
 does *not* override a higher-sequence signed state: the rule is
 highest-verified-sequence wins, and "any honest relay" means any
@@ -643,7 +719,7 @@ scoring table, not a global reputation chain, and it records
 | Invalid signature served | The served bytes plus the failing entry identifier |
 | Query-constraint violation | The verified signed entry plus the query it was served under |
 | Price or field tampering | The relay's rendered claim plus the signed entry contradicting it |
-| Tombstone suppression | A higher-`seq`/`revision` verified tombstone from another relay, plus this relay's lower-state response for the same query window |
+| Tombstone suppression | A higher-`seq`/`revision` verified tombstone for the same `(seller_pubkey, listing_id)` passing all §4.3 binding checks from another relay, plus this relay's lower-state response for the same query window |
 | Manifest equivocation relayed | Two conflicting manifests at one `revision` |
 | Repeated stale responses | Counted verified-stale hits above a wallet-set threshold |
 
@@ -737,8 +813,12 @@ that enforces the cap of 3. Three properties matter:
   independently issued blind review tokens toward ranking trust), and
   therefore no rank: `FreebayDirectory::search` places every
   `Untrusted` seller below every `Trusted` one before price is
-  considered, and its `trust_badge` for them is
-  `BADGE_ESCROW_RECOMMENDED`, never `BADGE_TRUSTED_DIRECT_ZERO_FEE`.
+  considered, and `derive_trust_badge` returns
+  `BADGE_ATOMIC_DIGITAL_ZERO_FEE` for `AtomicDigitalDownload` (even
+  for an `Untrusted` seller, because atomic digital settlement is
+  cryptographically zero-escrow) and `BADGE_ESCROW_RECOMMENDED` for
+  every other listing kind from a non-`Trusted` seller — never
+  `BADGE_TRUSTED_DIRECT_ZERO_FEE`.
   Flooding buys presence at the bottom, not visibility at the top.
 - **Revocation is retroactive.** `FreebayDirectory` prunes listings
   whose seller or advertised arbiter has *since become* `Revoked` on
@@ -787,17 +867,24 @@ relay MAY require a proof-of-work admission stamp before indexing
 its catalogue manifest:
 
 - The stamp commits to `(merchant_pubkey, catalog_merkle_root,
-  revision, relay_pubkey, epoch_hour)` under a **PROPOSED / v1**
-  domain `b"Mastercoin/DiscoveryPow/v1\0"`, and is valid when
-  `SHA256(domain || merchant_pubkey || catalog_merkle_root ||
-  revision_be || relay_pubkey || epoch_hour_be || nonce)` has at
-  least `D` leading zero bits. Binding the relay's own key and the
+  revision, relay_pubkey, epoch_hour)` under the **PROPOSED / v1**
+  domain `DISCOVERY_POW_STAMP_DOMAIN = b"Mastercoin/DiscoveryPoW/v1\0"`,
+  using fixed-width big-endian `u64` encodings (`u64` BE, 8 bytes
+  each) for all integer fields alongside fixed-length 33-byte
+  compressed pubkeys and the 32-byte Merkle root so the preimage is
+  strictly injective:
+  `SHA256(DISCOVERY_POW_STAMP_DOMAIN || merchant_pubkey[33] ||
+  catalog_merkle_root[32] || revision_u64_be[8] || relay_pubkey[33]
+  || epoch_hour_u64_be[8] || nonce_u64_be[8])` must have at least
+  `D` leading zero bits. Binding the relay's own key and the
   manifest root stops stamps being resold, replayed across relays,
   or ground once for a flood of different manifests.
-- `D` is relay policy within a **PROPOSED / v1** conformant band of
-  16–24 bits: expected work is `2^D` hashes (seconds to minutes on
-  one core) — trivial for one honest merchant republishing at most
-  daily under §2.4 TTLs, and linearly expensive per Sybil identity,
+- `D` is relay policy bounded by the **PROPOSED / v1** hard protocol
+  cap `DISCOVERY_MAX_POW_BITS = 28` (with 16–24 bits recommended for
+  routine operation): expected work is `2^D` hashes (seconds to
+  minutes on one core in the recommended band) — trivial for one
+  honest merchant republishing periodically under §2.4 TTLs, and
+  linearly expensive per Sybil identity,
   per manifest, per hour. Verification is one SHA-256, so the stamp
   costs the verifier nothing measurable and never belongs in the
   §1.2 wallet verification budget.
@@ -837,10 +924,10 @@ WoT revocation path (existing, `wot.rs`) already handles by pruning.
 |---|---|---|
 | Malicious search engine: price tampering | Serve a lower (or higher) price than the seller signed | The displayed price is recomputed from signed bytes in §4.2 step 3 (`headline_price_atomic()` against `max_price_atomic`); altered bytes fail §4.2 step 1 signature verification. The only residual lie is omission, covered below. Evidence of tampering enters the `IndexerReputationLedger` (§4.4) and quarantines the relay locally |
 | Malicious relay: rank selling | Order or insert hits for payment | Relay order is discarded (§4.2 step 6); ranking inputs are the buyer's WoT evaluation and `ComparisonSortMode` only. With `0` paid slots in the ranking function, a payment buys nothing the wallet will honour |
-| Compromised relay: tombstone hidden | Keep serving `Active` after the seller signed `SoldOut`/`Delisted` | §4.3: the highest verified `seq`/`revision` from *any* of the `k >= 2` relays wins, so one honest relay retires the item everywhere the wallet looks. Suppression becomes provable (lower state plus another relay's higher tombstone) and is a §4.4 quarantine event. Residual risk is real only if *all* `k` relays collude or the buyer asks one relay — which is why converged results require `k >= 2` |
+| Compromised relay: tombstone hidden (or cross-seller `listing_id` collision) | Keep serving `Active` after the seller signed `SoldOut`/`Delisted`, or inject a third-party tombstone reusing another seller's `listing_id` | §4.3 keys convergence by `(seller_pubkey, listing_id)` and enforces `update.seller_pubkey == listing.seller_pubkey` plus the Freebay (`updated_at_unix >= listing.created_at_unix`, `remaining_qty <= listing.initial_quantity()`) and MLS (`property_vault_id`, `network`) binding checks before applying updates or recording strikes. Within each `(seller_pubkey, listing_id)` group, the highest verified `seq`/`revision` from *any* of the `k >= 2` relays wins, so one honest relay retires the item while cross-seller `listing_id` collisions cannot censor listings or cause false §4.4 quarantine. Residual hiding risk is real only if *all* `k` relays collude or the buyer asks one relay — which is why converged results require `k >= 2` |
 | Relay or mirror: stale catalogue | Serve an old manifest revision | `revision` monotonicity (§2.2 rule 3): lower revisions are dropped, equal-revision conflicts are equivocation evidence, and §2.4 expiry makes staleness self-limiting even if no newer copy is reachable |
 | Sybil catalog flood | Mint keys and manifests to drown shards | §5.1 caps each unvouched key at `MAX_UNVERIFIED_LISTINGS_PER_SELLER = 3` in buyer-side ingest and ranks all of them below every `Trusted` seller; §5.3 makes each new identity pay fresh bounded PoW per manifest per relay; media is hash-referenced (§2.1) so a flood carries no crawler-side fetch amplification |
-| SSRF crawler attack | Catalogue entries naming internal hosts, redirect chains into RFC 1918 space, DNS rebinding, or clearnet `.onion` resolution | §2.1 crawler rules: fetch only the canonical merchant origin, refuse private/loopback/link-local resolutions with the DNS answer pinned, no cross-origin or downgrade redirects, no fetching of entry-embedded URLs at all, onion only via Tor. The existing data model helps: `media_sha256s` are hashes, not URLs, so conformant content gives the crawler nothing to chase |
+| SSRF crawler attack | Catalogue entries naming internal hosts, raw IP literals, non-public TLDs, redirect chains into private/CGNAT/ULA/IPv4-mapped IPv6 space, DNS rebinding, or clearnet `.onion` resolution | §2.1 crawler rules: fetch only the canonical merchant origin, reject raw IP literals and non-public TLDs (`.local`, `.internal`, `.lan`, `.home.arpa`, `.localhost`), refuse loopback, RFC 1918, CGNAT (`100.64.0.0/10`), link-local, IPv6 ULA (`fc00::/7`), IPv4-mapped IPv6 (`::ffff:0:0/96`), multicast, and unspecified resolutions with the DNS answer pinned, no cross-origin or downgrade redirects, no fetching of entry-embedded URLs at all, onion only via Tor. The existing data model helps: `media_sha256s` are hashes, not URLs, so conformant content gives the crawler nothing to chase |
 | Seller equivocation | Sign two manifests (or two state updates) at one revision/`seq` | Existing behaviour rejects it in-directory (`apply_state_update` errors on an equal-`seq` conflicting state); **PROPOSED / v1** treats the pair of signed objects as portable evidence — either object alone verifies, both together prove the key double-signed, and counterparties revoke in their own `WotGraph` |
 | Query-tracking privacy leakage | Relay logs queries, correlates across shards, or links a query to checkout | §4.5: Tor/OHTTP transport, no buyer key in queries, geography capped at `GeohashCell` ≤ 6 / `Zip3Region`, shard-splitting across relays, and checkout that contacts the seller's own signed endpoint rather than the discovering relay. A relay sees intent fragments; it never sees identity, destination address, or settlement |
 | Relay censorship of one seller | Silently exclude a merchant's entries | Indistinguishable from non-coverage per relay, so not a §4.4 fraud event; handled structurally by §4.1 — the merchant can self-host (§2), be carried by mirrors, and be indexed by any competing relay, and the buyer can query the origin directly. Censorship by *all* relays a buyer uses is visible as empty coverage against the relay's own signed `shard_coverage` claim |
@@ -869,5 +956,3 @@ guarantees above or belongs in a separately reviewed change.
 ---
 
 *End of PROPOSED / v1 federated discovery specification.*
-
-
