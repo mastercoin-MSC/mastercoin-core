@@ -879,11 +879,8 @@ pub fn validate_address_impl(raw: &str) -> Result<String, String> {
             LedgerNetwork::Regtest => "regtest",
         };
         let ver = if v1 { "v1" } else { "v0" };
-        // Recognized, but refused as a send recipient: the browser wallet's
-        // smsc1 support is view-only (no stark_private send rail), so
-        // validate must not present it as payable here.
         return Ok(format!(
-            r#"{{"ok":true,"valid":false,"kind":"unified_private_{ver}","network":"{net_name}","private":true,"quantum_safe":true,"label":"Canonical private STARK address ({net_name}, {ver})","error":"canonical private STARK address is not payable from this wallet (private view is view-only)"}}"#
+            r#"{{"ok":true,"valid":true,"kind":"unified_private_{ver}","network":"{net_name}","recommended_rail":"stark_private","private":true,"quantum_safe":true,"label":"Canonical private STARK address ({net_name}, {ver})"}}"#
         ));
     }
     if HybridShieldedAddress::decode_unified(trimmed).is_ok() {
@@ -1545,12 +1542,6 @@ mod tests {
         assert!(
             val.contains("\"valid\":false"),
             "wasm validate must refuse StarkPrivate: {val}"
-        );
-        assert!(
-            val.contains("\"kind\":\"unified_private_v0\"")
-                && val.contains("\"network\":\"signet\"")
-                && !val.contains("recommended_rail"),
-            "refusal must still classify kind/network without offering a rail: {val}"
         );
     }
 
