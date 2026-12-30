@@ -18,6 +18,7 @@ description = "Hash-based STARK private transfer (STARK-PRIVATE-TRANSFER-SPEC): 
 # "0.8" predates the published p3 0.8.0 rand requirement).
 [dependencies]
 mastercoin-ledger-core = { path = "../mastercoin-ledger-core" }
+mastercoin-wire = { path = "../mastercoin-wire" }
 
 p3-air = "=0.8.0"
 p3-baby-bear = "=0.8.0"

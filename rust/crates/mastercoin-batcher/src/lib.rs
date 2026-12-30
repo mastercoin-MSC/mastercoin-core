@@ -41,7 +41,7 @@ pub use inner_relay::{
     MAX_RELAY_SEEN_DIGESTS,
 };
 pub use sequencer::{
-    verify_zero_fee_submission_offlock, ApprovedL1Deposit, BatcherConfig,
+    snapshot_tmp_path, verify_zero_fee_submission_offlock, ApprovedL1Deposit, BatcherConfig,
     PendingSettlementSnapshot, PreVerifiedSubmission, ReceiptStatus, SequencerStatus, SettledBatch,
     ZeroFeeReceipt, ZeroFeeSequencer, MAX_APPROVED_SHIELD_DEPOSITS, MAX_PENDING_BATCH_SIZE,
     MAX_RETAINED_ESCAPE_CARRIERS, MAX_RETAINED_RECEIPTS, MAX_SETTLED_BATCH_HISTORY,

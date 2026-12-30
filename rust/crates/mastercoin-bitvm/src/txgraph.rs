@@ -14,7 +14,7 @@ use crate::error::BitvmError;
 use crate::lamport::{LamportPublic, LamportSignature};
 use crate::network::require_test_network;
 use crate::script::{assert_script, p2wsh_spk, vault_script};
-use crate::setup::SetupAuth;
+use crate::setup::SetupCommittee;
 
 pub const VAULT_VALUE_SATS: u64 = 100_000;
 pub const FEE_SATS: u64 = 1_000;
@@ -23,7 +23,7 @@ pub const T_RECOVER: u32 = 20;
 
 pub struct RoleKeys {
     pub operator: SecretKey,
-    pub setup: SetupAuth,
+    pub setup: SetupCommittee,
     pub recovery: SecretKey,
 }
 
@@ -32,7 +32,7 @@ impl RoleKeys {
         require_test_network(network)?;
         Ok(Self {
             operator: SecretKey::from_bytes([0x11; 32], network).map_err(BitvmError::Crypto)?,
-            setup: SetupAuth::from_seed(network)?,
+            setup: SetupCommittee::ephemeral(network)?,
             recovery: SecretKey::from_bytes([0x33; 32], network).map_err(BitvmError::Crypto)?,
         })
     }
@@ -47,9 +47,9 @@ pub struct VaultGraph {
     pub claim_pk: LamportPublic,
     pub vault: OutPoint,
     pub vault_value: u64,
-    pub setup_assert_sig: Vec<u8>,
-    pub setup_payout_sig: Vec<u8>,
-    pub setup_disprove_sig: Vec<u8>,
+    pub setup_assert_sigs: Vec<Vec<u8>>,
+    pub setup_payout_sigs: Vec<Vec<u8>>,
+    pub setup_disprove_sigs: Vec<Vec<u8>>,
 }
 
 impl VaultGraph {
@@ -66,10 +66,10 @@ impl VaultGraph {
             return Err(BitvmError::InvalidInput("vault value too small".into()));
         }
         let op = keys.operator.compressed_pubkey();
-        let setup = keys.setup.compressed_pubkey();
+        let setup = keys.setup.pubkeys();
         let rec = keys.recovery.compressed_pubkey();
-        let vault_script = vault_script(&op, &setup, &rec, T_RECOVER, &claim_pk)?;
-        let assert_script = assert_script(&op, &setup, T_CHALLENGE, &claim_pk)?;
+        let vault_script = vault_script(&op, setup, &rec, T_RECOVER, &claim_pk)?;
+        let assert_script = assert_script(&op, setup, T_CHALLENGE, &claim_pk)?;
         let vault_spk = p2wsh_spk(&vault_script);
         let assert_spk = p2wsh_spk(&assert_script);
 
@@ -79,7 +79,7 @@ impl VaultGraph {
             vault_value - FEE_SATS,
             assert_spk.clone(),
         );
-        let setup_assert_sig = keys
+        let setup_assert_sigs = keys
             .setup
             .sign_p2wsh(&assert_tx, &vault_script, vault_value)?;
 
@@ -94,7 +94,7 @@ impl VaultGraph {
             assert_value - FEE_SATS,
             payout_spk(keys),
         );
-        let setup_payout_sig = keys
+        let setup_payout_sigs = keys
             .setup
             .sign_p2wsh(&payout_tx, &assert_script, assert_value)?;
         let disprove_tx = unsigned_spend(
@@ -103,7 +103,7 @@ impl VaultGraph {
             assert_value - FEE_SATS,
             recovery_spk(keys),
         );
-        let setup_disprove_sig =
+        let setup_disprove_sigs =
             keys.setup
                 .sign_p2wsh(&disprove_tx, &assert_script, assert_value)?;
 
@@ -115,9 +115,9 @@ impl VaultGraph {
             claim_pk,
             vault,
             vault_value,
-            setup_assert_sig,
-            setup_payout_sig,
-            setup_disprove_sig,
+            setup_assert_sigs,
+            setup_payout_sigs,
+            setup_disprove_sigs,
         })
     }
 }
@@ -163,6 +163,12 @@ pub fn recovery_spk(keys: &RoleKeys) -> Vec<u8> {
     ))
 }
 
+fn push_setup_sigs(witness: &mut Vec<Vec<u8>>, sigs: &[Vec<u8>]) {
+    for sig in sigs.iter().rev() {
+        witness.push(sig.clone());
+    }
+}
+
 fn claim_preimages_for_witness(sig: &LamportSignature) -> Vec<Vec<u8>> {
     let mut items = Vec::with_capacity(CLAIM_BITS);
     for bit in (0..CLAIM_BITS).rev() {
@@ -190,7 +196,7 @@ pub fn build_assert_tx(
     )?;
     let mut witness = claim_preimages_for_witness(openings);
     witness.push(op_sig);
-    witness.push(graph.setup_assert_sig.clone());
+    push_setup_sigs(&mut witness, &graph.setup_assert_sigs);
     witness.push(vec![0x01]);
     witness.push(graph.vault_script.clone());
     tx.inputs[0].witness = witness;
@@ -225,12 +231,11 @@ pub fn build_payout_tx(
 ) -> Result<Transaction, BitvmError> {
     let mut tx = unsigned_spend(assert_out, T_CHALLENGE, value - FEE_SATS, payout_spk(keys));
     let op_sig = sign_operator(&tx, &graph.assert_script, value, &keys.operator)?;
-    tx.inputs[0].witness = vec![
-        op_sig,
-        graph.setup_payout_sig.clone(),
-        vec![0x01],
-        graph.assert_script.clone(),
-    ];
+    let mut witness = vec![op_sig];
+    push_setup_sigs(&mut witness, &graph.setup_payout_sigs);
+    witness.push(vec![0x01]);
+    witness.push(graph.assert_script.clone());
+    tx.inputs[0].witness = witness;
     Ok(tx)
 }
 
@@ -243,7 +248,7 @@ pub fn build_disprove_tx(
 ) -> Result<Transaction, BitvmError> {
     let mut tx = unsigned_spend(prev, DEFAULT_SEQUENCE, value - FEE_SATS, recovery_spk(keys));
     let mut witness = claim_preimages_for_witness(openings);
-    witness.push(graph.setup_disprove_sig.clone());
+    push_setup_sigs(&mut witness, &graph.setup_disprove_sigs);
     witness.push(Vec::new());
     witness.push(graph.assert_script.clone());
     tx.inputs[0].witness = witness;

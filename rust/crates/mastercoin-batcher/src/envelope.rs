@@ -211,6 +211,11 @@ pub fn encrypt_envelope_v2(
 ///    Janus keys, computing MACs, or decrypting!
 /// 3. On view-tag match, verifies the Janus-bound MAC against `(recipient_vpk, commitment)`
 ///    and decrypts the note opening.
+///
+/// **Unverified opening:** this does NOT check that the decrypted
+/// `(amount, salt)` opens `commitment` (that needs the recipient pk_hash).
+/// Wallet code must not credit funds from this result; use
+/// [`scan_envelope_v2_verified`] instead.
 pub fn scan_envelope_v2(
     view_sk: &[u8; 32],
     recipient_vpk: &[u8; 32],

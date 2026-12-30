@@ -13,7 +13,7 @@ What this script runs:
      verifies both for Signet, and confirms fail-closed mainnet rejection.
   2. `stark_shield_transfer_unshield`: runs an offline Signet Plonky3 STARK
      `Shield -> Private Transfer -> Import Note -> Unshield` loop between two
-     fresh `smscp1...` wallets via `mastercoin-private-sender` (real STARK
+     fresh `smsc1...` wallets via `mastercoin-private-sender` (real STARK
      proofs, zero GPU grinding, never broadcasts).
   3. `consensus_pool_test` (unless `--no-cargo`): runs the in-process
      `mastercoin-private-sender` consensus pool unit test
@@ -79,7 +79,7 @@ WIRE_BYTES_RE = re.compile(r"wire_bytes=(\d+)")
 HONEST_FRAMING: Dict[str, Any] = {
     "everyday_workhorse": (
         "Native Mastercoin layer-level PQ (MCQR hash-only L1 recovery + "
-        "Plonky3 STARK shielded pool `smscp1...` / Hybrid-PQ `tmsc1...`) is "
+        "Plonky3 STARK shielded pool `smsc1...` / Hybrid-PQ `tmsc1...`) is "
         "fast (seconds on CPU, sub-second in release), zero-grinding, and ordinary tx cost."
     ),
     "l1_vault_complement": (
@@ -96,7 +96,7 @@ HONEST_FRAMING: Dict[str, Any] = {
     ),
     "address_guide": {
         "tmsc1": "Pool-based Hybrid-PQ Signet/Testnet address (~2,050 chars, mastercoin-shielded-wallet)",
-        "smscp1": "Pool-less on-chain Plonky3 STARK Signet address (65 chars, mastercoin-private-sender / #767)",
+        "smsc1": "Unified pool-less on-chain Plonky3 STARK Signet address (64 chars v0 / 117 chars v1, mastercoin-private-sender / #767)",
         "tb1_or_2": "Public Bitcoin Signet L1 address (faucet claims, carrier funding, or #65 PQSB vaults)",
     },
     "companion_tools": [
@@ -388,7 +388,7 @@ def check_stark_shield_transfer_unshield(
         bob_wallet = tmp / "bob.wallet"
         packet_path = tmp / "bob_note.pctx"
 
-        # 1. Keygen two fresh Signet smscp1... wallets (Alice & Bob)
+        # 1. Keygen two fresh Signet smsc1... wallets (Alice & Bob)
         wallets: Dict[str, Dict[str, str]] = {}
         for name, wpath in (("alice", alice_wallet), ("bob", bob_wallet)):
             proc = run_cmd(
@@ -412,11 +412,11 @@ def check_stark_shield_transfer_unshield(
                 )
             kv = _parse_kv_lines(proc.stdout)
             priv = kv.get("private_address", "")
-            if not priv.startswith("smscp1") or len(priv) != 65:
+            if not priv.startswith("smsc1") or len(priv) not in (64, 117):
                 return CheckResult(
                     "stark_shield_transfer_unshield",
                     False,
-                    f"{name} unexpected smscp1 address: {priv!r}",
+                    f"{name} unexpected smsc1 address (len={len(priv)}): {priv!r}",
                 )
             wallets[name] = kv
 
@@ -465,7 +465,7 @@ def check_stark_shield_transfer_unshield(
         if not shield_kv.get("commit_tx") or not shield_kv.get("reveal_tx"):
             return CheckResult("stark_shield_transfer_unshield", False, "shield missing commit_tx/reveal_tx")
 
-        # 3. Private Transfer 0.60000000 MSC from Alice -> Bob (smscp1...)
+        # 3. Private Transfer 0.60000000 MSC from Alice -> Bob (smsc1...)
         alice_utxos.write_text(f"{'22' * 32}:0:500000\n", encoding="utf-8")
         t_xfer = time.perf_counter()
         xfer_proc = run_cmd(
@@ -582,8 +582,8 @@ def check_stark_shield_transfer_unshield(
             "mode": "local-offline-rehearsal",
             "broadcast": False,
             "network": "signet",
-            "alice_smscp1": wallets["alice"]["private_address"],
-            "bob_smscp1": wallets["bob"]["private_address"],
+            "alice_smsc1": wallets["alice"]["private_address"],
+            "bob_smsc1": wallets["bob"]["private_address"],
             "shield_ms": shield_ms,
             "transfer_ms": xfer_ms,
             "unshield_ms": unshield_ms,

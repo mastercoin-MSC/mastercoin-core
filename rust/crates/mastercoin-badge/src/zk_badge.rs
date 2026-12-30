@@ -17,9 +17,29 @@ use mastercoin_shielded::bulletproofs::{
     prove_bulletproof_64_with_base, verify_bulletproof_64_with_base, BulletproofRangeProof,
 };
 use mastercoin_shielded::secp256k1::{
-    asset_generator, hash_scalar, hash_to_curve, mul_g_ct, pedersen_commit_asset, point_add_ct,
-    point_sub, random_scalar_from_urandom, scalar_mul_ct, zeroize_u64s, AffinePoint, Scalar,
+    asset_generator, ct_select_point, ct_select_scalar, hash_scalar, hash_to_curve, mul_g_ct,
+    pedersen_commit_asset, point_add_ct, point_sub, random_scalar_from_urandom, scalar_mul_ct,
+    zeroize_u64s, AffinePoint, Scalar,
 };
+use mastercoin_shielded::zeroize::ct_eq_bytes;
+
+#[inline(always)]
+fn ct_eq_usize(a: usize, b: usize) -> u64 {
+    let d = (a ^ b) as u64;
+    let nz = (d | d.wrapping_neg()) >> 63;
+    core::hint::black_box(1u64 ^ nz)
+}
+
+/// Division-free, branchless `(idx + 1) % len` for `0 <= idx < len`
+/// (mirrors `surjection.rs`; `% len` would lower to a hardware `div`).
+#[inline(always)]
+fn wrap_inc_ct(idx: usize, len: usize) -> usize {
+    let next = idx + 1;
+    let diff = next ^ len;
+    let nz = (diff | diff.wrapping_neg()) >> (usize::BITS - 1);
+    let mask = core::hint::black_box(0usize.wrapping_sub(nz));
+    next & mask
+}
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::vote::network_tag;
 use mastercoin_wire::Network;
@@ -308,9 +328,28 @@ pub fn prove_zk_msc_badge(
         ));
     }
 
-    // Check secret matches public ring[secret_index]
+    // Check secret matches public ring[secret_index] without a direct
+    // secret-indexed read: scan every ring entry in fixed order and
+    // branchlessly latch whether the selected entry matches. B-2:
+    // both 33-byte fields of EVERY entry are loaded and compared with
+    // `ct_eq_bytes` (fixed-iteration XOR-fold, `#[inline(never)]`)
+    // joined by bitwise AND into separate bindings evaluated before
+    // the AND, so no iteration short-circuits: the compiled loop
+    // contains no variable-time `memcmp`, no secret-dependent branch,
+    // and no entry field is touched only at the secret index.
     let expected_pub = secret.to_public()?;
-    if expected_pub != ring[secret_index] {
+    let mut selected_matches = 0u64;
+    for (i, entry) in ring.iter().enumerate() {
+        let sel = ct_eq_usize(i, secret_index);
+        let pk_eq = u64::from(ct_eq_bytes(&expected_pub.note_pk, &entry.note_pk));
+        let vc_eq = u64::from(ct_eq_bytes(
+            &expected_pub.value_commitment,
+            &entry.value_commitment,
+        ));
+        let eq = pk_eq & vc_eq;
+        selected_matches |= sel & eq;
+    }
+    if core::hint::black_box(selected_matches) != 1 {
         return Err("secret note witness does not match ring[secret_index]".to_string());
     }
 
@@ -362,32 +401,62 @@ pub fn prove_zk_msc_badge(
     let r1_start = scalar_mul_ct(alpha1, u_scope);
     let l2_start = mul_g_ct(alpha2);
 
+    // PRIV-M8: sequential traversal buffers + CT scatter (as in
+    // surjection.rs). Each step CT-gathers `(pk_i, d_i)` by reading
+    // every `decoded` / `shifted_d` entry in fixed order, so the
+    // cache-line trace neither starts at `secret_index + 1` nor skips
+    // `secret_index`; all curve ops in the loop are `*_ct`.
+    let mut seq_c: Vec<Scalar> = Vec::with_capacity(n);
+    let mut seq_s1: Vec<Scalar> = Vec::with_capacity(n);
+    let mut seq_s2: Vec<Scalar> = Vec::with_capacity(n);
+    seq_c.push(ring_step_challenge(&msg_digest, l1_start, r1_start, l2_start));
+    let mut cur_c = seq_c[0];
+    let mut idx = wrap_inc_ct(secret_index, n);
+    for _step in 1..n {
+        let rs1 = random_scalar_from_urandom();
+        let rs2 = random_scalar_from_urandom();
+        seq_s1.push(rs1);
+        seq_s2.push(rs2);
+        let mut pk_i = AffinePoint::INFINITY;
+        let mut d_i = AffinePoint::INFINITY;
+        for j in 0..n {
+            let sel = ct_eq_usize(j, idx);
+            pk_i = ct_select_point(sel, decoded[j].0, pk_i);
+            d_i = ct_select_point(sel, shifted_d[j], d_i);
+        }
+        let l1_i = point_add_ct(mul_g_ct(rs1), scalar_mul_ct(cur_c, pk_i));
+        let r1_i = point_add_ct(scalar_mul_ct(rs1, u_scope), scalar_mul_ct(cur_c, key_image));
+        let l2_i = point_add_ct(mul_g_ct(rs2), scalar_mul_ct(cur_c, d_i));
+        cur_c = ring_step_challenge(&msg_digest, l1_i, r1_i, l2_i);
+        seq_c.push(cur_c);
+        idx = wrap_inc_ct(idx, n);
+    }
+    seq_s1.push(alpha1.sub(cur_c.mul(secret.note_sk)));
+    seq_s2.push(alpha2.sub(cur_c.mul(x2)));
     let mut s1 = vec![Scalar::ZERO; n];
     let mut s2 = vec![Scalar::ZERO; n];
     let mut c = vec![Scalar::ZERO; n];
-
-    let next_after_secret = (secret_index + 1) % n;
-    c[next_after_secret] = ring_step_challenge(&msg_digest, l1_start, r1_start, l2_start);
-
-    for step in 1..n {
-        let idx = (secret_index + step) % n;
-        s1[idx] = random_scalar_from_urandom();
-        s2[idx] = random_scalar_from_urandom();
-
-        let (pk_i, _) = decoded[idx];
-        let d_i = shifted_d[idx];
-        let l1_i = point_add_ct(mul_g_ct(s1[idx]), scalar_mul_ct(c[idx], pk_i));
-        let r1_i = point_add_ct(
-            scalar_mul_ct(s1[idx], u_scope),
-            scalar_mul_ct(c[idx], key_image),
-        );
-        let l2_i = point_add_ct(mul_g_ct(s2[idx]), scalar_mul_ct(c[idx], d_i));
-        c[(idx + 1) % n] = ring_step_challenge(&msg_digest, l1_i, r1_i, l2_i);
+    // CT scatter: advance the ring target with division-free `wrap_inc_ct`
+    // (never `% n`, a hardware `div`). All three sequential buffers share
+    // that target: at t=n-1 it wraps to `secret_index`, where the final
+    // challenge and both secret responses belong.
+    for i in 0..n {
+        let (mut ca, mut a1, mut a2) = (Scalar::ZERO, Scalar::ZERO, Scalar::ZERO);
+        let mut target = wrap_inc_ct(secret_index, n);
+        for t in 0..n {
+            let sel = ct_eq_usize(i, target);
+            ca = ct_select_scalar(sel, seq_c[t], ca);
+            a1 = ct_select_scalar(sel, seq_s1[t], a1);
+            a2 = ct_select_scalar(sel, seq_s2[t], a2);
+            target = wrap_inc_ct(target, n);
+        }
+        c[i] = ca;
+        s1[i] = a1;
+        s2[i] = a2;
     }
-
-    // Close loop at secret_index
-    s1[secret_index] = alpha1.sub(c[secret_index].mul(secret.note_sk));
-    s2[secret_index] = alpha2.sub(c[secret_index].mul(x2));
+    for s in seq_c.iter_mut().chain(seq_s1.iter_mut()).chain(seq_s2.iter_mut()) {
+        zeroize_u64s(&mut s.0);
+    }
 
     // Scrub ephemeral secrets immediately
     zeroize_u64s(&mut alpha1.0);
@@ -706,6 +775,163 @@ impl ZkMscBadgeProof {
             s1,
             s2,
         })
+    }
+}
+
+#[cfg(test)]
+mod priv_m8_tests {
+    use super::*;
+    use crate::tiers::MscTier;
+
+    #[test]
+    fn wrap_inc_ct_and_ct_eq_usize_edges() {
+        for len in 1..=16usize {
+            for idx in 0..len {
+                let expected = if idx + 1 == len { 0 } else { idx + 1 };
+                assert_eq!(wrap_inc_ct(idx, len), expected, "idx={idx} len={len}");
+                for other in 0..len {
+                    assert_eq!(ct_eq_usize(idx, other), u64::from(idx == other));
+                }
+            }
+        }
+    }
+
+    fn scope() -> ZkBadgeScope {
+        // x-only posting key: x-coordinate of 2*G (valid curve point).
+        let pk = mul_g_ct(Scalar::from_u64(2)).to_bytes();
+        let mut xonly = [0u8; 32];
+        xonly.copy_from_slice(&pk[1..33]);
+        ZkBadgeScope {
+            network: Network::Mainnet,
+            scope_id: "forum:priv-m8".to_string(),
+            epoch: 7,
+            tier: MscTier::Holder,
+            handle: "m8_tester".to_string(),
+            posting_pubkey_xonly: xonly,
+        }
+    }
+
+    #[test]
+    fn prove_verify_every_secret_index() {
+        // [B-4] Every secret index (0, middle, n-1) must prove + verify
+        // after the CT-gather rewrite; a wrong gather rotation breaks
+        // all but one position. Holder tier is 1 MSC = 100_000_000.
+        let n = 4usize;
+        for secret_index in 0..n {
+            let mut ring = Vec::with_capacity(n);
+            let mut holder = None;
+            for i in 0..n {
+                let sec = ShieldedMscNoteSecret {
+                    note_sk: random_scalar_from_urandom(),
+                    value_willets: if i == secret_index {
+                        250_000_000
+                    } else {
+                        50_000_000 * (i as u64 + 1)
+                    },
+                    blinding: random_scalar_from_urandom(),
+                };
+                ring.push(sec.to_public().expect("public"));
+                if i == secret_index {
+                    holder = Some(sec);
+                }
+            }
+            let holder = holder.expect("holder");
+            let proof = prove_zk_msc_badge(&ring, secret_index, &holder, scope())
+                .unwrap_or_else(|e| panic!("prove at {secret_index}: {e}"));
+            verify_zk_msc_badge(
+                &ring,
+                &proof,
+                Network::Mainnet,
+                "forum:priv-m8",
+                7,
+                MscTier::Holder,
+            )
+            .unwrap_or_else(|e| panic!("verify at {secret_index}: {e}"));
+            // A mismatched secret/index pair must be refused.
+            let other = wrap_inc_ct(secret_index, n);
+            assert!(
+                prove_zk_msc_badge(&ring, other, &holder, scope()).is_err(),
+                "secret at wrong index {other} must fail"
+            );
+        }
+    }
+
+    #[test]
+    fn priv_m8_witness_match_is_constant_time_source() {
+        // B-2 regression: the witness-match loop in `prove_zk_msc_badge`
+        // must compare BOTH 33-byte fields of every ring entry with
+        // branchless `ct_eq_bytes` joined by bitwise `&`. Short-circuit
+        // `==` lowers to variable-time `memcmp`, and `&&` makes the
+        // `value_commitment` load/compare happen only at the secret
+        // index (verified in release asm on the pinned head). This
+        // source scan fails if either is reintroduced.
+        let src = include_str!("zk_badge.rs");
+        let start = src
+            .find("Check secret matches public")
+            .expect("witness-match loop marker");
+        let end = src[start..]
+            .find("selected_matches) != 1")
+            .expect("witness-match loop end")
+            + start;
+        let region = &src[start..end];
+        assert!(
+            !region.contains("== entry.note_pk") && !region.contains("== entry.value_commitment"),
+            "B-2: witness match must not use short-circuiting `==` (memcmp) on ring entries:\n{region}"
+        );
+        assert!(
+            !region.contains("&&"),
+            "B-2: witness match must not use short-circuiting `&&`:\n{region}"
+        );
+        assert!(
+            region.matches("ct_eq_bytes").count() >= 2,
+            "B-2: both note_pk and value_commitment must be compared with ct_eq_bytes:\n{region}"
+        );
+    }
+
+    #[test]
+    fn priv_m8_witness_match_rejects_commitment_mismatch_with_matching_pk() {
+        // B-2 functional companion: a secret whose note_pk matches the
+        // ring entry but whose value_commitment differs (different
+        // blinding) must be refused by the witness pre-check. This is
+        // the comparison the old `&&` skipped for every decoy entry.
+        let holder = ShieldedMscNoteSecret {
+            note_sk: random_scalar_from_urandom(),
+            value_willets: 250_000_000,
+            blinding: random_scalar_from_urandom(),
+        };
+        let decoy = ShieldedMscNoteSecret {
+            note_sk: random_scalar_from_urandom(),
+            value_willets: 50_000_000,
+            blinding: random_scalar_from_urandom(),
+        };
+        let ring = vec![
+            decoy.to_public().expect("decoy public"),
+            holder.to_public().expect("holder public"),
+        ];
+        // Same note_sk (so note_pk matches ring[1]) but a different
+        // blinding (so value_commitment differs).
+        let impostor = ShieldedMscNoteSecret {
+            note_sk: holder.note_sk,
+            value_willets: holder.value_willets,
+            blinding: random_scalar_from_urandom(),
+        };
+        let impostor_pub = impostor.to_public().expect("impostor public");
+        assert_eq!(impostor_pub.note_pk, ring[1].note_pk);
+        assert_ne!(impostor_pub.value_commitment, ring[1].value_commitment);
+        let err = prove_zk_msc_badge(&ring, 1, &impostor, scope())
+            .expect_err("commitment mismatch with matching note_pk must be refused");
+        assert!(err.contains("does not match"), "{err}");
+        // The genuine holder at the same index still proves + verifies.
+        let proof = prove_zk_msc_badge(&ring, 1, &holder, scope()).expect("holder proves");
+        verify_zk_msc_badge(
+            &ring,
+            &proof,
+            Network::Mainnet,
+            "forum:priv-m8",
+            7,
+            MscTier::Holder,
+        )
+        .expect("holder verifies");
     }
 }
 
