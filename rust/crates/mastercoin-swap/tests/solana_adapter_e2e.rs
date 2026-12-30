@@ -18,6 +18,7 @@ use mastercoin_swap::dleq::{ed_reduce_mod_l, generate_adaptor_secret, U256};
 use mastercoin_swap::monero_leg::{
     combine_monero_spend_keys, monero_public_from_secret_le, MoneroNetwork,
 };
+use mastercoin_swap::network_gate::SOLANA_DEVNET_GENESIS_HASH;
 use mastercoin_swap::swap_leg::SwapError;
 use mastercoin_wire::hash::sha256;
 
@@ -85,6 +86,15 @@ impl Drop for MockSolServer {
 
 fn handle_sol_rpc(body: &str, state: &Arc<Mutex<MockSolState>>) -> String {
     let st = state.lock().unwrap();
+    // The fund/ready paths verify the connected node's actual cluster
+    // via `getGenesisHash` before sending anything (new mainnet swaps
+    // are refused until external audit, fail closed when unverifiable);
+    // this mock node is a devnet node.
+    if body.contains(r#""method":"getGenesisHash""#) {
+        return format!(
+            r#"{{"jsonrpc":"2.0","id":1,"result":"{SOLANA_DEVNET_GENESIS_HASH}"}}"#
+        );
+    }
     if body.contains(r#""method":"getSlot""#) {
         return format!(r#"{{"jsonrpc":"2.0","id":1,"result":{}}}"#, st.slot);
     }

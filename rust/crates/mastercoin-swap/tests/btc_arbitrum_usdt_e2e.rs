@@ -1646,8 +1646,15 @@ fn test_bf2_bundle_derivation_refuses_fake_clocks_and_doa_windows() {
 fn test_bf2_lock_and_set_ready_refuse_stalled_sequencer_and_short_t1() {
     let now_unix = 1_800_000_000u64;
     let escrow = [0xEEu8; 20];
+    // Arbitrum Sepolia + Signet: the lock/setReady steps under test
+    // move funds, and new mainnet swaps are refused until external
+    // audit before the stall/margin checks can even run. The stall,
+    // t0-lead, and t1-margin refusals are exercised on test networks
+    // with the testnet margin (72 * 600 + 600 = 43_800s for csv=72);
+    // the literal mainnet margin stays covered by the pure
+    // derivation/presign tests above, which move no funds.
     let (arb_mock, _btc_mock, arb_state, _btc_state) =
-        spawn_mock_arbitrum_and_btc(42161, now_unix, 100_000, 100_000_000);
+        spawn_mock_arbitrum_and_btc(421614, now_unix, 100_000, 100_000_000);
 
     let alice_evm_sk = Scalar::from_be_bytes_mod_n(&sha256(b"bf2-alice-evm"));
     let bob_evm_sk = Scalar::from_be_bytes_mod_n(&sha256(b"bf2-bob-evm"));
@@ -1656,13 +1663,14 @@ fn test_bf2_lock_and_set_ready_refuse_stalled_sequencer_and_short_t1() {
     let t_pt = mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"bf-clock-t")));
     let r_pt = mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"bf-clock-r")));
 
-    let chain = chain_by_id(42161).unwrap();
+    let chain = chain_by_id(421614).unwrap();
     let (t0, t1) = btc_evm_timelocks_for(chain, 72, now_unix);
     assert_eq!(t0, now_unix + 2_700);
-    assert_eq!(t1, t0 + 136_800);
+    // Testnet window for csv=72: 72 * 600 + 600 = 43_800s.
+    assert_eq!(t1, t0 + 43_800);
     let terms = BtcEvmSwapTerms {
-        btc_network: TaprootNetwork::Mainnet,
-        evm_chain_id: 42161,
+        btc_network: TaprootNetwork::Signet,
+        evm_chain_id: 421614,
         escrow,
         evm_asset: ARBITRUM_ONE_USDT,
         btc_amount_sats: 100_000,
@@ -1679,7 +1687,7 @@ fn test_bf2_lock_and_set_ready_refuse_stalled_sequencer_and_short_t1() {
     };
     let bundle = derive_btc_evm_lock_bundle_at_time(&terms, t_pt, r_pt, now_unix).unwrap();
     let code_hash = keccak256(&arb_state.lock().unwrap().escrow_code);
-    let alice_arb = EvmAdapter::new(42161, format!("http://{}", arb_mock.addr), escrow)
+    let alice_arb = EvmAdapter::new(421614, format!("http://{}", arb_mock.addr), escrow)
         .unwrap()
         .with_signer_sk(alice_evm_sk)
         .with_expected_escrow_code_hash(code_hash);
@@ -1699,12 +1707,13 @@ fn test_bf2_lock_and_set_ready_refuse_stalled_sequencer_and_short_t1() {
         assert!(st.raw_txs.is_empty());
     }
 
-    // Attack 2: counterparty-shortened t1 (t0 + 100_000s, i.e. 36_800s
-    // short of the literal 136_800s margin). The t0 lead still passes,
-    // so only the t1 margin can refuse this lock.
+    // Attack 2: counterparty-shortened t1 (t0 + 40_000s, leaving only
+    // 42_700s from now, short of the literal 43_800s testnet margin).
+    // The t0 lead still passes, so only the t1 margin can refuse this
+    // lock.
     arb_state.lock().unwrap().block_timestamp = now_unix;
     let mut short_bundle = bundle.clone();
-    short_bundle.evm_params.t1 = t0 + 100_000;
+    short_bundle.evm_params.t1 = t0 + 40_000;
     let err = evm_depositor_lock_asset_at_time(&alice_arb, &short_bundle, now_unix)
         .expect_err("lock with a shortened t1 must be refused")
         .to_string();
