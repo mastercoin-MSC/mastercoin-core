@@ -287,6 +287,111 @@ fn f5_attack_replayed_proposal_after_restart_cannot_rebind_used_share() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn config_with_master(master: [u8; 32]) -> MakerConfig {
+    MakerConfig {
+        internal_sk: internal_sk(),
+        refund_xonly: mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"w3b-refund"))).x_only_bytes(),
+        xmr_view_pk: monero_public_from_secret_le(&master),
+        xmr_lock_view_sk_le: Some(master),
+        btc_network: TaprootNetwork::Signet,
+        xmr_network: MoneroNetwork::Stagenet,
+        btc_amount_sats: 100_000,
+        xmr_amount_piconero: 500_000_000_000,
+        csv_refund_blocks: 144,
+        context: "mastercoin-swap:w3b-712:test".to_string(),
+        operator_token_hash: maker_operator_token_hash(TEST_OPERATOR_TOKEN).ok(),
+    }
+}
+
+// Attack: a normal `maker-serve` restart draws a fresh random master
+// view secret. Re-deriving a restored swap's per-swap view secret
+// from that new master and persisting the result would overwrite
+// the journal's one correct secret with a key that opens nothing,
+// permanently bricking the XMR sweep. The restarted daemon must
+// keep serving (and persisting) the secret bound to the swap's own
+// lock view key.
+#[test]
+fn attack_restart_fresh_master_view_secret_cannot_clobber_journaled_per_swap_secret() {
+    let dir = std::env::temp_dir().join(format!("w3b-view-clobber-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let journal = SwapJournal::open(&dir).expect("journal");
+    let live_with = |master: [u8; 32]| MakerLiveBackend {
+        journal: Some(journal.clone()),
+        btc_rpc: None,
+        xmr_rpc: None,
+        refund_sk: None,
+        xmr_view_sk_le: Some(master),
+        xmr_claim_dest_address: None,
+        btc_min_confs: 1,
+        xmr_min_confs: 10,
+        btc_fee_sats: 500,
+    };
+
+    // Daemon 1 proposes a swap under master-1; the journal must hold
+    // the per-swap secret that opens the conveyed lock view key.
+    let taker_refund_xonly =
+        mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"w3b-clobber-taker-refund"))).x_only_bytes();
+    let mut server1 = MakerSwapServer::start_with_live(
+        "127.0.0.1:0",
+        config_with_master(master_view_sk()),
+        live_with(master_view_sk()),
+    )
+    .expect("start 1");
+    let client1 = TakerSwapClient::new(server1.bind_addr.clone());
+    let (swap_id, _t_scalar, _quote, proposal) = propose_with_refund_key(
+        &client1,
+        sha256(b"w3b-view-clobber-sighash"),
+        &taker_refund_xonly,
+    );
+    let journaled_before = journal.load(&swap_id).expect("journaled proposal");
+    let secret_before = journaled_before
+        .secrets
+        .xmr_view_sk_le
+        .expect("per-swap view secret journaled at propose");
+    assert!(
+        monero_public_from_secret_le(&secret_before) == proposal.xmr_lock_view_pk,
+        "journaled secret must open the conveyed lock view key"
+    );
+    server1.stop();
+
+    // Daemon 2 restarts normally over the same journal with a fresh,
+    // different master view secret (as `maker-serve` does), then a
+    // routine persist-triggering call lands for the restored swap.
+    let fresh_master =
+        ed_reduce_mod_l(U256::from_be_bytes(&sha256(b"w3b-fresh-restart-master"))).to_le_bytes();
+    assert!(fresh_master != master_view_sk());
+    let server2 = MakerSwapServer::start_with_live(
+        "127.0.0.1:0",
+        config_with_master(fresh_master),
+        live_with(fresh_master),
+    )
+    .expect("start 2");
+    let id_hex = hex::encode(&swap_id);
+    let btc_txid = "ab".repeat(32);
+    let funded = post_raw(
+        &server2.bind_addr,
+        "/swap/fund",
+        &format!(r#"{{"swap_id":"{id_hex}","btc_funding_txid":"{btc_txid}","btc_funding_vout":0}}"#),
+    );
+    assert!(funded.starts_with("HTTP/1.1 200"), "got: {funded}");
+
+    // The re-persist must not have replaced the swap's view secret.
+    let journaled_after = journal.load(&swap_id).expect("journaled after restart");
+    let secret_after = journaled_after
+        .secrets
+        .xmr_view_sk_le
+        .expect("per-swap view secret must survive restart re-persist");
+    assert!(
+        secret_after == secret_before,
+        "restart re-persist overwrote the per-swap view secret"
+    );
+    assert!(
+        monero_public_from_secret_le(&secret_after) == journaled_after.xmr_lock_view_pk,
+        "persisted secret must still open the swap's lock view key"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn f3_attack_mainnet_omni_p2tr_csv_and_misordered_timeouts_refused() {
     assert!(validate_omni_lock_form(TaprootNetwork::Mainnet).is_err());

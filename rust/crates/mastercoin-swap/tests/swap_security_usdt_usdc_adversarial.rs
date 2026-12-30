@@ -24,8 +24,9 @@ use std::time::Duration;
 
 use mastercoin_swap::adapter::evm::{
     canonical_evm_asset, chain_by_id, commitment_from_secp_point, detect_proxy_or_mutable_opcodes,
-    resolve_evm_asset_address, EvmAdapter, ARBITRUM_ONE_USDC, ARBITRUM_ONE_USDT, BASE_USDC,
-    BASE_USDT, ETHEREUM_USDC, ETHEREUM_USDT, MAX_EVM_SEQUENCER_STALL_SECS,
+    resolve_evm_asset_address, timelocks_for, EvmAdapter, EvmLockParams, ARBITRUM_ONE_USDC,
+    ARBITRUM_ONE_USDT, BASE_USDC, BASE_USDT, ETHEREUM_USDC, ETHEREUM_USDT,
+    MAX_EVM_SEQUENCER_STALL_SECS,
 };
 use mastercoin_swap::adapter::evm_rpc::{
     abi_encode_erc20_transfer, abi_selector, decode_safe_erc20_return, EvmSwapStage,
@@ -1658,4 +1659,126 @@ fn test_btc_evm_default_entry_refuses_stalled_head_with_zero_btc_funding() {
         "expected specific stall error from default verify entry, got: {verify_err}"
     );
     assert_eq!(*btc_sends.lock().unwrap(), 0);
+}
+
+// Mutation-killing coverage for the `check_token_freeze_and_pause`
+// call inside `fund_erc20_lock_with_approve` itself. The mainnet
+// fixtures above are refused by the new-mainnet-swap gate no matter
+// what the token-health check does, so deleting that call survived
+// them. Here the fund-moving call runs on Arbitrum Sepolia, where
+// no mainnet gate can mask it: a paused or blacklisted token must
+// be refused with the specific token-health error and zero
+// broadcasts, and the healthy control must actually lock (proving
+// the refusal comes from the health check, not the fixture). The
+// mainnet wrong-decimals case calls the adapter directly, where
+// the health check runs before the mainnet gate, so its specific
+// `decimals()` error is likewise unmaskable.
+#[test]
+fn test_fund_lock_token_freeze_pause_mutation_killing_on_sepolia() {
+    let now = 1_800_000_000u64;
+    let escrow = [0xEE; 20];
+    let asset = [0xFD; 20];
+    let alice_sk = Scalar::from_be_bytes_mod_n(&sha256(b"adv-sepolia-alice-evm"));
+    let bob_sk = Scalar::from_be_bytes_mod_n(&sha256(b"adv-sepolia-bob-evm"));
+    let depositor = commitment_from_secp_point(mul_g_ct(alice_sk)).unwrap();
+    let recipient = commitment_from_secp_point(mul_g_ct(bob_sk)).unwrap();
+    let (t0, t1) = timelocks_for(chain_by_id(421614).unwrap(), now);
+    let params = EvmLockParams {
+        chain_id: 421614,
+        escrow,
+        asset,
+        amount_atomic: 100_000_000,
+        monero_network: MoneroNetwork::Stagenet,
+        xmr_amount_piconero: 500_000_000_000,
+        depositor,
+        recipient,
+        claim_commitment: commitment_from_secp_point(mul_g_ct(Scalar::from_u64(4242))).unwrap(),
+        refund_commitment: commitment_from_secp_point(mul_g_ct(Scalar::from_u64(4343))).unwrap(),
+        t0,
+        t1,
+        quote_nonce: sha256(b"adv-sepolia-freeze-quote"),
+    };
+
+    let evm_state = Arc::new(Mutex::new(AdversarialEvmState {
+        chain_id: 421614,
+        block_number: 30_000_000,
+        block_timestamp: now,
+        escrow_code: b"\x60\x80\x60\x40\x52MastercoinXmrEvmSwap:v1:immutable".to_vec(),
+        stage: 0,
+        token_decimals: 6,
+        escrow_token_balance: 0,
+        allowance: 100_000_000,
+        ..Default::default()
+    }));
+    let evm_srv = spawn_adversarial_evm(evm_state.clone());
+    let code_hash = keccak256(&evm_state.lock().unwrap().escrow_code);
+    let adapter = EvmAdapter::new(421614, format!("http://{}", evm_srv.addr), escrow)
+        .unwrap()
+        .with_signer_sk(alice_sk)
+        .with_expected_escrow_code_hash(code_hash);
+
+    // Paused token: refused by name, nothing broadcast.
+    evm_state.lock().unwrap().token_paused = true;
+    let err = adapter
+        .fund_erc20_lock_with_approve(&params)
+        .expect_err("paused token must refuse the Sepolia lock");
+    assert!(err.to_string().contains("PAUSED"), "got: {err}");
+    assert_eq!(evm_state.lock().unwrap().raw_txs_sent, 0);
+    evm_state.lock().unwrap().token_paused = false;
+
+    // Blacklisted recipient: refused by name, nothing broadcast.
+    evm_state
+        .lock()
+        .unwrap()
+        .usdc_blacklisted
+        .insert(hex::encode(&recipient));
+    let err = adapter
+        .fund_erc20_lock_with_approve(&params)
+        .expect_err("blacklisted recipient must refuse the Sepolia lock");
+    assert!(err.to_string().contains("BLACKLISTED recipient"), "got: {err}");
+    assert_eq!(evm_state.lock().unwrap().raw_txs_sent, 0);
+    evm_state.lock().unwrap().usdc_blacklisted.clear();
+
+    // Healthy control: the same call locks successfully, so the
+    // refusals above come from the token-health check itself.
+    let (_approval_txs, _handle, _env) = adapter
+        .fund_erc20_lock_with_approve(&params)
+        .expect("healthy Sepolia lock must succeed");
+    assert!(evm_state.lock().unwrap().raw_txs_sent >= 1);
+
+    // Wrong decimals on a canonical mainnet asset, via the adapter
+    // directly: the health check runs before the mainnet gate
+    // inside `fund_erc20_lock_with_approve`, so the specific
+    // decimals error (not the gate message) must surface.
+    let main_state = Arc::new(Mutex::new(AdversarialEvmState {
+        chain_id: 8453,
+        block_number: 20_000_000,
+        block_timestamp: now,
+        escrow_code: b"\x60\x80\x60\x40\x52MastercoinXmrEvmSwap:v1:immutable".to_vec(),
+        stage: 0,
+        token_decimals: 18,
+        escrow_token_balance: 0,
+        allowance: 100_000_000,
+        ..Default::default()
+    }));
+    let main_srv = spawn_adversarial_evm(main_state.clone());
+    let main_hash = keccak256(&main_state.lock().unwrap().escrow_code);
+    let main_adapter = EvmAdapter::new(8453, format!("http://{}", main_srv.addr), escrow)
+        .unwrap()
+        .with_signer_sk(alice_sk)
+        .with_expected_escrow_code_hash(main_hash);
+    let (mt0, mt1) = timelocks_for(chain_by_id(8453).unwrap(), now);
+    let main_params = EvmLockParams {
+        chain_id: 8453,
+        asset: BASE_USDC,
+        monero_network: MoneroNetwork::Mainnet,
+        t0: mt0,
+        t1: mt1,
+        ..params.clone()
+    };
+    let err = main_adapter
+        .fund_erc20_lock_with_approve(&main_params)
+        .expect_err("wrong canonical decimals must refuse before the mainnet gate");
+    assert!(err.to_string().contains("decimals()"), "got: {err}");
+    assert_eq!(main_state.lock().unwrap().raw_txs_sent, 0);
 }
