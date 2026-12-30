@@ -4,8 +4,9 @@ Rust L1 indexer (`mastercoin-indexer`) block-for-block against `omnicored -regte
 (`REVIVAL-ROADMAP.md` Phase 5 Step 15).
 
 Exercises all major Omni L1 Class C transaction families (zero wallet RPCs):
-  1. Managed issuance (Type 54), Grant (Type 55), Revoke (Type 56), Fixed issuance (Type 50)
-  2. Simple Send (Type 0) & Send All (Type 4)
+  1. MSC (#1) / TMSC (#2) Exodus purchase, Dev MSC vesting, classic DEx sell/accept/pay
+  2. Managed issuance (Type 54), Grant (Type 55), Revoke (Type 56), Fixed issuance (Type 50)
+  3. Simple Send (Type 0) & Send All (Type 4)
   3. Freezing lifecycle: EnableFreezing (71), FreezeTokens (185), rejected send while frozen,
      UnfreezeTokens (186), DisableFreezing (72)
   4. Governance lifecycle: AddDelegate (73), delegated Grant (55), RemoveDelegate (74),
@@ -101,7 +102,7 @@ def wait_for_rpc(url: str, auth: str, method: str, proc: subprocess.Popen, timeo
     raise RuntimeError(f"timed out waiting for {method} at {url}: {last_err}")
 
 
-def run_json_cli(cmd: list[str], timeout: float = 60.0) -> dict:
+def run_json_cli(cmd: list[str], timeout: float = 240.0) -> dict:
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     if proc.returncode != 0:
         raise RuntimeError(
@@ -119,12 +120,139 @@ def sats_to_btc_str(sats: int) -> str:
     return f"{Decimal(sats) / Decimal('100000000'):.8f}"
 
 
+def _varint(n: int) -> bytes:
+    if n < 0xFD:
+        return bytes([n])
+    if n <= 0xFFFF:
+        return b"\xfd" + struct.pack("<H", n)
+    raise RuntimeError(f"varint too large: {n}")
+
+
+def p2pkh_script(hash160: bytes) -> bytes:
+    return bytes([0x76, 0xA9, 20]) + hash160 + bytes([0x88, 0xAC])
+
+
+def class_a_header_script(seq: int) -> bytes:
+    payload = bytes([seq]) + bytes.fromhex("0000000000000001") + bytes([0x11] * 11)
+    return p2pkh_script(payload)
+
+
+def candidate_script(tag: int) -> bytes:
+    return p2pkh_script(bytes([9]) + bytes([tag] * 19))
+
+
+def synthetic_qsb_script(tag: int = 1) -> bytes:
+    script = bytearray()
+    script.append(71)
+    script.extend(bytes(71))
+    script.extend(bytes([0x78, 0xAD, 0xA6, 0x7C, 0xAD]))
+    for i in range(40):
+        script.append(20)
+        for j in range(20):
+            script.append((i * 20 + j) & 0xFF)
+    while len(script) < 6000:
+        script.append(64)
+        script.extend(bytes([0x01] * 64))
+    script[-1] = tag
+    return bytes(script)
+
+
+def build_signed_payment(
+    url: str,
+    auth: str,
+    utxo: tuple[str, int, int],
+    wif: str,
+    outputs: list[tuple[int, bytes]],
+    change_addr: str,
+    fee_sats: int,
+) -> tuple[str, tuple[str, int, int]]:
+    txid_in, vout_in, sats_in = utxo
+    spent = sum(v for v, _ in outputs) + fee_sats
+    change = sats_in - spent
+    check(change >= 5_000, f"payment change too small: {change}")
+    change_spk = bytes.fromhex(
+        rpc_call(url, auth, "validateaddress", [change_addr])["scriptPubKey"]
+    )
+    raw = bytearray()
+    raw += struct.pack("<i", 2)
+    raw += _varint(1)
+    raw += bytes.fromhex(txid_in)[::-1]
+    raw += struct.pack("<I", vout_in)
+    raw += _varint(0)
+    raw += struct.pack("<I", 0xFFFFFFFE)
+    raw += _varint(len(outputs) + 1)
+    for value, script in outputs:
+        raw += struct.pack("<q", value)
+        raw += _varint(len(script))
+        raw += script
+    raw += struct.pack("<q", change)
+    raw += _varint(len(change_spk))
+    raw += change_spk
+    raw += struct.pack("<I", 0)
+    signed = rpc_call(url, auth, "signrawtransactionwithkey", [raw.hex(), [wif]])
+    check(signed.get("complete") is True, f"crafted payment signing incomplete: {signed}")
+    txid = rpc_call(url, auth, "sendrawtransaction", [signed["hex"]])
+    decoded = rpc_call(url, auth, "decoderawtransaction", [signed["hex"]])
+    chg = next(v for v in decoded["vout"] if v["scriptPubKey"].get("address") == change_addr)
+    return txid, (txid, int(chg["n"]), btc_to_sats(chg["value"]))
+
+
 def find_vout_for_addr(raw_decoded: dict, target_addr: str) -> tuple[int, int]:
     for vout in raw_decoded["vout"]:
         spk = vout.get("scriptPubKey", {})
         if spk.get("address") == target_addr:
             return int(vout["n"]), btc_to_sats(vout["value"])
     raise RuntimeError(f"no output paying {target_addr} in tx {raw_decoded['txid']}")
+
+
+def broadcast_class_c_payload(
+    url: str,
+    auth: str,
+    sender_utxo: tuple[str, int, int],
+    sender_wif: str,
+    sender_addr: str,
+    payload_hex: str,
+    miner_addr: str,
+    reference_addr: str | None = None,
+    ref_sats: int = 5_000,
+    fee_sats: int = 3_000,
+) -> tuple[str, tuple[str, int, int]]:
+    """Build, sign, and broadcast a Class C Omni tx without mining."""
+    txid_in, vout_in, sats_in = sender_utxo
+    change_sats = sats_in - fee_sats - (ref_sats if reference_addr else 0)
+    check(change_sats >= 5_000, f"insufficient sats ({sats_in}) for fee/ref")
+    base_raw = rpc_call(url, auth, "createrawtransaction", [[{"txid": txid_in, "vout": vout_in}], {}])
+    with_opret = rpc_call(url, auth, "omni_createrawtx_opreturn", [base_raw, payload_hex])
+    with_chg = rpc_call(
+        url,
+        auth,
+        "omni_createrawtx_reference",
+        [with_opret, sender_addr, sats_to_btc_str(change_sats)],
+    )
+    if reference_addr is not None:
+        final_unsigned = rpc_call(
+            url,
+            auth,
+            "omni_createrawtx_reference",
+            [with_chg, reference_addr, sats_to_btc_str(ref_sats)],
+        )
+    else:
+        final_unsigned = with_chg
+    signed = rpc_call(url, auth, "signrawtransactionwithkey", [final_unsigned, [sender_wif]])
+    check(signed.get("complete") is True, f"signrawtransactionwithkey incomplete: {signed}")
+    txid = rpc_call(url, auth, "sendrawtransaction", [signed["hex"]])
+    decoded = rpc_call(url, auth, "decoderawtransaction", [signed["hex"]])
+    chg_vout = None
+    chg_val = 0
+    for vout in decoded["vout"]:
+        spk = vout.get("scriptPubKey", {})
+        if spk.get("address") == sender_addr and btc_to_sats(vout["value"]) == change_sats:
+            chg_vout = int(vout["n"])
+            chg_val = btc_to_sats(vout["value"])
+            break
+    check(chg_vout is not None, f"change output missing for {sender_addr} in {txid}")
+    _ = miner_addr
+    return txid, (txid, chg_vout, chg_val)
 
 
 def send_class_c_payload(
@@ -307,8 +435,15 @@ def main() -> int:
 
     omnicored = Path(args.omnicored).resolve()
     bin_dir = Path(args.rust_bin_dir).resolve()
-    indexer_bin = bin_dir / "mastercoin-indexer"
-    dlc_bin = bin_dir / "mastercoin-dlc"
+    def resolve_bin(stem: str) -> Path:
+        candidate = bin_dir / stem
+        if candidate.is_file():
+            return candidate
+        exe = bin_dir / f"{stem}.exe"
+        return exe if exe.is_file() else candidate
+
+    indexer_bin = resolve_bin("mastercoin-indexer")
+    dlc_bin = resolve_bin("mastercoin-dlc")
     for p in (omnicored, indexer_bin, dlc_bin):
         if not p.is_file():
             print(f"ERROR: missing binary: {p}", file=sys.stderr)
@@ -358,7 +493,7 @@ def main() -> int:
             stdout=subprocess.DEVNULL,
             stderr=node_err_fh,
         )
-        print("[1/8] Starting omnicored -regtest and mastercoin-indexer serve...")
+        print("[1/9] Starting omnicored -regtest and mastercoin-indexer serve...")
         wait_for_rpc(node_url, node_auth, "getblockchaininfo", node_proc)
 
         # Generate keys via mastercoin-dlc keygen
@@ -366,19 +501,25 @@ def main() -> int:
         alice = run_json_cli([str(dlc_bin), "keygen", "--network", "regtest"])
         bob = run_json_cli([str(dlc_bin), "keygen", "--network", "regtest"])
         charlie = run_json_cli([str(dlc_bin), "keygen", "--network", "regtest"])
+        dana = run_json_cli([str(dlc_bin), "keygen", "--network", "regtest"])
         miner = run_json_cli([str(dlc_bin), "keygen", "--network", "regtest"])
+        exodus_addr = "mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv"
+        crowdsale_addr = "moneyqMan7uh8FqdCA2BV5yZ8qVrc9ikLP"
         all_addrs = [
             issuer["p2pkh_address"],
             alice["p2pkh_address"],
             bob["p2pkh_address"],
             charlie["p2pkh_address"],
+            dana["p2pkh_address"],
+            exodus_addr,
         ]
 
-        # Mine mature coinbases for issuer, alice, bob, charlie
+        # Mine mature coinbases for issuer, alice, bob, charlie, dana
         b_iss = rpc_call(node_url, node_auth, "generatetoaddress", [1, issuer["p2pkh_address"]])[0]
         b_alice = rpc_call(node_url, node_auth, "generatetoaddress", [1, alice["p2pkh_address"]])[0]
         b_bob = rpc_call(node_url, node_auth, "generatetoaddress", [1, bob["p2pkh_address"]])[0]
         b_charlie = rpc_call(node_url, node_auth, "generatetoaddress", [1, charlie["p2pkh_address"]])[0]
+        b_dana = rpc_call(node_url, node_auth, "generatetoaddress", [1, dana["p2pkh_address"]])[0]
         rpc_call(node_url, node_auth, "generatetoaddress", [101, miner["p2pkh_address"]])
 
         def cb_utxo(bhash: str, addr: str) -> tuple[str, int, int]:
@@ -391,6 +532,7 @@ def main() -> int:
         alice_utxo = cb_utxo(b_alice, alice["p2pkh_address"])
         bob_utxo = cb_utxo(b_bob, bob["p2pkh_address"])
         charlie_utxo = cb_utxo(b_charlie, charlie["p2pkh_address"])
+        dana_utxo = cb_utxo(b_dana, dana["p2pkh_address"])
 
         # Start mastercoin-indexer serve with live 150ms polling
         serve_snap = tmpdir / "serve.snap"
@@ -412,12 +554,170 @@ def main() -> int:
             stdout=subprocess.DEVNULL,
             stderr=idx_err_fh,
         )
-        wait_for_rpc(idx_url, idx_auth, "omni_getinfo", idx_proc)
+        wait_for_rpc(idx_url, idx_auth, "omni_getinfo", idx_proc, timeout_s=180.0)
 
         # ------------------------------------------------------------------
-        # Stage 2: Managed (Type 54) + Grant (55) + Revoke (56) + Fixed (50)
+        # Stage 2: MSC (#1) Exodus purchase + classic DEx (Types 20/22 + pay)
         # ------------------------------------------------------------------
-        print("[2/8] Testing Managed Issuance (54), Grant (55), Revoke (56), Fixed Issuance (50)...")
+        print("[2/9] Testing MSC (#1) Exodus purchase, Dev MSC, and classic DEx sell/accept/pay...")
+        txid_in, vout_in, sats_in = dana_utxo
+        buy_sats = 100_000_000
+        fee_sats = 3_000
+        change_sats = sats_in - buy_sats - fee_sats
+        raw_buy = rpc_call(
+            node_url, node_auth, "createrawtransaction",
+            [[{"txid": txid_in, "vout": vout_in}], {
+                crowdsale_addr: sats_to_btc_str(buy_sats),
+                dana["p2pkh_address"]: sats_to_btc_str(change_sats),
+            }],
+        )
+        signed_buy = rpc_call(node_url, node_auth, "signrawtransactionwithkey", [raw_buy, [dana["wif"]]])
+        check(signed_buy.get("complete") is True, "MSC purchase signing incomplete")
+        buy_txid = rpc_call(node_url, node_auth, "sendrawtransaction", [signed_buy["hex"]])
+        rpc_call(node_url, node_auth, "generatetoaddress", [1, miner["p2pkh_address"]])
+        decoded_buy = rpc_call(node_url, node_auth, "decoderawtransaction", [signed_buy["hex"]])
+        dana_chg = next(v for v in decoded_buy["vout"] if v["scriptPubKey"].get("address") == dana["p2pkh_address"])
+        dana_utxo = (buy_txid, int(dana_chg["n"]), btc_to_sats(dana_chg["value"]))
+        compare_indexer_vs_omnicored(
+            node_url, node_auth, idx_url, idx_auth, [1, 2], all_addrs, "msc-exodus-purchase"
+        )
+        dana_msc = rpc_call(node_url, node_auth, "omni_getbalance", [dana["p2pkh_address"], 1])
+        check(dana_msc["balance"] == "100.00000000", f"expected Dana MSC 100, got {dana_msc}")
+
+        p_sell = rpc_call(
+            node_url, node_auth, "omni_createpayload_dexsell",
+            [1, "10.00000000", "0.50000000", 25, "0.00001000", 1],
+        )
+        _, dana_utxo = send_class_c_payload(
+            node_url, node_auth, dana_utxo, dana["wif"], dana["p2pkh_address"], p_sell,
+            miner["p2pkh_address"],
+        )
+        compare_indexer_vs_omnicored(
+            node_url, node_auth, idx_url, idx_auth, [1, 2], all_addrs, "msc-dex-sell"
+        )
+        p_acc = rpc_call(node_url, node_auth, "omni_createpayload_dexaccept", [1, "10.00000000"])
+        acc_txid, bob_utxo = send_class_c_payload(
+            node_url, node_auth, bob_utxo, bob["wif"], bob["p2pkh_address"], p_acc,
+            miner["p2pkh_address"], reference_addr=dana["p2pkh_address"],
+        )
+        compare_indexer_vs_omnicored(
+            node_url, node_auth, idx_url, idx_auth, [1, 2], all_addrs, "msc-dex-accept"
+        )
+        # DEx payment is Class A: dust to Exodus plus BTC to the seller.
+        pay_sats = 50_000_000
+        dust_sats = 6_000
+        pay_fee = 3_000
+        txid_in, vout_in, sats_in = bob_utxo
+        pay_change = sats_in - pay_sats - dust_sats - pay_fee
+        check(pay_change >= 5_000, "bob cannot fund DEx payment")
+        raw_pay = rpc_call(
+            node_url, node_auth, "createrawtransaction",
+            [[{"txid": txid_in, "vout": vout_in}], {
+                exodus_addr: sats_to_btc_str(dust_sats),
+                dana["p2pkh_address"]: sats_to_btc_str(pay_sats),
+                bob["p2pkh_address"]: sats_to_btc_str(pay_change),
+            }],
+        )
+        signed_pay = rpc_call(node_url, node_auth, "signrawtransactionwithkey", [raw_pay, [bob["wif"]]])
+        check(signed_pay.get("complete") is True, "DEx payment signing incomplete")
+        pay_txid = rpc_call(node_url, node_auth, "sendrawtransaction", [signed_pay["hex"]])
+        rpc_call(node_url, node_auth, "generatetoaddress", [1, miner["p2pkh_address"]])
+        decoded_pay = rpc_call(node_url, node_auth, "decoderawtransaction", [signed_pay["hex"]])
+        bob_chg = next(v for v in decoded_pay["vout"] if v["scriptPubKey"].get("address") == bob["p2pkh_address"])
+        bob_utxo = (pay_txid, int(bob_chg["n"]), btc_to_sats(bob_chg["value"]))
+        compare_indexer_vs_omnicored(
+            node_url, node_auth, idx_url, idx_auth, [1, 2], all_addrs, "msc-dex-pay"
+        )
+        pay_height = int(rpc_call(node_url, node_auth, "getblockcount"))
+        node_pay_txs = rpc_call(node_url, node_auth, "omni_listblocktransactions", [pay_height])
+        idx_pay_txs = rpc_call(idx_url, idx_auth, "omni_listblocktransactions", [pay_height])
+        check(
+            pay_txid in node_pay_txs and node_pay_txs == idx_pay_txs,
+            f"DEx payment listblocktransactions mismatch: node={node_pay_txs} idx={idx_pay_txs} pay={pay_txid}",
+        )
+        bob_msc = rpc_call(node_url, node_auth, "omni_getbalance", [bob["p2pkh_address"], 1])
+        check(bob_msc["balance"] == "10.00000000", f"expected Bob MSC 10 after DEx pay, got {bob_msc}")
+        _ = acc_txid
+
+        # DR2: Class A Step 3 follows parseTransaction's nested ExodusValues loop.
+        # Three equal-value candidates keep the packet; two equal Exodus outputs
+        # make a single candidate collide with itself and settle the DEx payment.
+        print("      Class A Step 3 DR2 cases against omnicored...")
+        exo_spk = bytes.fromhex(rpc_call(node_url, node_auth, "validateaddress", [exodus_addr])["scriptPubKey"])
+        seller_spk = bytes.fromhex(
+            rpc_call(node_url, node_auth, "validateaddress", [dana["p2pkh_address"]])["scriptPubKey"]
+        )
+        # QSB_BARE outputs are large, so the dust floor is well above 10_000 sats.
+        dust = 1_000_000
+        pay_sats = 50_000_000
+
+        def open_accept() -> None:
+            nonlocal dana_utxo, bob_utxo
+            p_sell2 = rpc_call(
+                node_url, node_auth, "omni_createpayload_dexsell",
+                [1, "10.00000000", "0.50000000", 25, "0.00001000", 1],
+            )
+            _, dana_utxo = send_class_c_payload(
+                node_url, node_auth, dana_utxo, dana["wif"], dana["p2pkh_address"], p_sell2,
+                miner["p2pkh_address"],
+            )
+            p_acc2 = rpc_call(node_url, node_auth, "omni_createpayload_dexaccept", [1, "10.00000000"])
+            _, bob_utxo = send_class_c_payload(
+                node_url, node_auth, bob_utxo, bob["wif"], bob["p2pkh_address"], p_acc2,
+                miner["p2pkh_address"], reference_addr=dana["p2pkh_address"],
+            )
+
+        open_accept()
+        _, bob_utxo = build_signed_payment(
+            node_url, node_auth, bob_utxo, bob["wif"],
+            [
+                (dust, exo_spk),
+                (dust, class_a_header_script(1)),
+                (dust, candidate_script(0x44)),
+                (dust, synthetic_qsb_script(1)),
+                (dust, synthetic_qsb_script(2)),
+                (pay_sats, seller_spk),
+            ],
+            bob["p2pkh_address"],
+            50_000,
+        )
+        rpc_call(node_url, node_auth, "generatetoaddress", [1, miner["p2pkh_address"]])
+        compare_indexer_vs_omnicored(
+            node_url, node_auth, idx_url, idx_auth, [1, 2], all_addrs, "class-a-step3-three-candidates"
+        )
+        seller_reserved = rpc_call(node_url, node_auth, "omni_getbalance", [dana["p2pkh_address"], 1])
+        check(
+            seller_reserved["reserved"] == "10.00000000",
+            f"three Step 3 candidates must keep the Class A packet and leave the accept reserved, got {seller_reserved}",
+        )
+
+        open_accept()
+        _, bob_utxo = build_signed_payment(
+            node_url, node_auth, bob_utxo, bob["wif"],
+            [
+                (dust, exo_spk),
+                (dust, exo_spk),
+                (dust, class_a_header_script(1)),
+                (dust, synthetic_qsb_script(3)),
+                (pay_sats, seller_spk),
+            ],
+            bob["p2pkh_address"],
+            50_000,
+        )
+        rpc_call(node_url, node_auth, "generatetoaddress", [1, miner["p2pkh_address"]])
+        compare_indexer_vs_omnicored(
+            node_url, node_auth, idx_url, idx_auth, [1, 2], all_addrs, "class-a-step3-duplicate-exodus"
+        )
+        seller_after = rpc_call(node_url, node_auth, "omni_getbalance", [dana["p2pkh_address"], 1])
+        check(
+            seller_after["reserved"] == "0.00000000",
+            f"duplicate Exodus values must drop the Class A packet and settle the payment, got {seller_after}",
+        )
+
+        # ------------------------------------------------------------------
+        # Stage 3: Managed (Type 54) + Grant (55) + Revoke (56) + Fixed (50)
+        # ------------------------------------------------------------------
+        print("[3/9] Testing Managed Issuance (54), Grant (55), Revoke (56), Fixed Issuance (50)...")
         p_man = rpc_call(
             node_url, node_auth, "omni_createpayload_issuancemanaged",
             [1, 2, 0, "Fin", "USD", "ParUSD", "https://msc.dev", "parity"],
@@ -462,7 +762,7 @@ def main() -> int:
         # ------------------------------------------------------------------
         # Stage 3: Simple Send (Type 0) & Send All (Type 4)
         # ------------------------------------------------------------------
-        print("[3/8] Testing Simple Send (Type 0) and Send All (Type 4)...")
+        print("[4/9] Testing Simple Send (Type 0) and Send All (Type 4)...")
         p_s1 = rpc_call(node_url, node_auth, "omni_createpayload_simplesend", [usd_id, "120.50000000"])
         _, alice_utxo = send_class_c_payload(
             node_url, node_auth, alice_utxo, alice["wif"], alice["p2pkh_address"], p_s1,
@@ -496,7 +796,7 @@ def main() -> int:
         # ------------------------------------------------------------------
         # Stage 4: Freezing Lifecycle (71, 185, blocked send, 186, 72)
         # ------------------------------------------------------------------
-        print("[4/8] Testing Freezing lifecycle (71, 185, frozen-send rejection, 186, 72)...")
+        print("[5/9] Testing Freezing lifecycle (71, 185, frozen-send rejection, 186, 72)...")
         p_ef = rpc_call(node_url, node_auth, "omni_createpayload_enablefreezing", [usd_id])
         _, iss_utxo = send_class_c_payload(
             node_url, node_auth, iss_utxo, issuer["wif"], issuer["p2pkh_address"], p_ef,
@@ -554,7 +854,7 @@ def main() -> int:
         # ------------------------------------------------------------------
         # Stage 5: MetaDEx 128-bit Trading & Cancels (Types 25, 26, 27, 28)
         # ------------------------------------------------------------------
-        print("[5/8] Testing MetaDEx 128-bit matching, reserved balances & cancels (25/26/27/28)...")
+        print("[6/9] Testing MetaDEx 128-bit matching, reserved balances & cancels (25/26/27/28)...")
         # Activate FEATURE_TRADEALLPAIRS (ID 8) on regtest (regtest notice window requires >= 6 blocks ahead)
         # (Type 65534 ActivateFeature: version=65535, type=65534, feature_id=8, activation_block=act_h, min_version=0)
         cur_h = int(rpc_call(node_url, node_auth, "getblockcount"))
@@ -628,7 +928,7 @@ def main() -> int:
         # Stage 6: Governance (AddDelegate 73, delegated Grant, RemoveDelegate 74, ChangeIssuer 70)
         #          + Crowdsale (51, 2 truncating purchases for GetMissedIssuerBonus, 53)
         # ------------------------------------------------------------------
-        print("[6/8] Testing Delegates (73/74), ChangeIssuer (70), and Crowdsale (51, 2x invest, 53)...")
+        print("[7/9] Testing Delegates (73/74), ChangeIssuer (70), and Crowdsale (51, 2x invest, 53)...")
         # Type 73 AddDelegate (version=0, type=73, property_id=u32) -> reference = Bob
         p_add_del = struct.pack(">HHI", 0, 73, usd_id).hex()
         _, iss_utxo = send_class_c_payload(
@@ -720,7 +1020,7 @@ def main() -> int:
         # ------------------------------------------------------------------
         # Stage 7: Live Bitcoin Block Reorg (invalidateblock -> competing fork)
         # ------------------------------------------------------------------
-        print("[7/8] Testing live Bitcoin block reorg rollback & competing fork parity...")
+        print("[8/9] Testing live Bitcoin block reorg rollback & competing fork parity...")
         pre_reorg_height = int(rpc_call(node_url, node_auth, "getblockcount"))
         charlie_pre_reorg = Decimal(
             rpc_call(node_url, node_auth, "omni_getbalance", [charlie["p2pkh_address"], usd_id])["balance"]
@@ -772,10 +1072,37 @@ def main() -> int:
         )
         print(f"      Live reorg verified: orphaned {fork_a_txid[:12]}... and matched competing fork 100%!")
 
+        # Same-block FEATURE_CLASS_C deactivation must hide a later Class C MSC send.
+        # omnicored applies DeactivateFeature immediately (`rules.cpp` NULLDATA_BLOCK).
+        # This stays last among live stages: once Class C is off, later OP_RETURN
+        # activations are ignored by both engines.
+        print("      Same-block DeactivateFeature(1) then Class C MSC send...")
+        bob_msc_before = rpc_call(node_url, node_auth, "omni_getbalance", [bob["p2pkh_address"], 1])
+        p_deact = struct.pack(">HHH", 65535, 65533, 1).hex()
+        deact_txid, iss_utxo = broadcast_class_c_payload(
+            node_url, node_auth, iss_utxo, issuer["wif"], issuer["p2pkh_address"], p_deact,
+            miner["p2pkh_address"],
+        )
+        p_send = rpc_call(node_url, node_auth, "omni_createpayload_simplesend", [1, "1.00000000"])
+        send_txid, dana_utxo = broadcast_class_c_payload(
+            node_url, node_auth, dana_utxo, dana["wif"], dana["p2pkh_address"], p_send,
+            miner["p2pkh_address"], reference_addr=bob["p2pkh_address"],
+        )
+        rpc_call(node_url, node_auth, "generateblock", [miner["p2pkh_address"], [deact_txid, send_txid]])
+        compare_indexer_vs_omnicored(
+            node_url, node_auth, idx_url, idx_auth, [1, 2], all_addrs, "class-c-deactivate-same-block"
+        )
+        bob_msc_after = rpc_call(node_url, node_auth, "omni_getbalance", [bob["p2pkh_address"], 1])
+        check(
+            bob_msc_after["balance"] == bob_msc_before["balance"],
+            f"same-block Class C send after deactivation must be ignored, before={bob_msc_before} after={bob_msc_after}",
+        )
+        _ = (iss_utxo, dana_utxo)
+
         # ------------------------------------------------------------------
         # Stage 8: Full sync --verify-omnicored + snapshot save/reload parity
         # ------------------------------------------------------------------
-        print("[8/8] Verifying mastercoin-indexer sync --verify-omnicored & snapshot reload parity...")
+        print("[9/9] Verifying mastercoin-indexer sync --verify-omnicored & snapshot reload parity...")
         snap_path = tmpdir / "full.snap"
         sync1 = run_json_cli([
             str(indexer_bin), "sync",
@@ -804,7 +1131,7 @@ def main() -> int:
             f"      100% PARITY VERIFIED: tip={sync1['tip_height']}, props={sync1['properties']}, "
             f"verified_balances={sync1['verified_balances']}, state_hash={sync1['state_hash'][:16]}..."
         )
-        print("\nALL 8 LIVE DIFFERENTIAL CONSENSUS-PARITY STAGES PASSED!")
+        print("\nALL 9 LIVE DIFFERENTIAL CONSENSUS-PARITY STAGES PASSED!")
         return 0
     except Exception:
         for label, log_path in (("omnicored", node_err_path), ("mastercoin-indexer", idx_err_path)):

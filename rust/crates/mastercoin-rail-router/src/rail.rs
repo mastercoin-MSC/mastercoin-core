@@ -126,7 +126,9 @@ impl AssetId {
     }
 }
 
-fn normalize_symbol(symbol: &str) -> String {
+/// Canonical asset symbol: ASCII letters and digits only, uppercased.
+/// `USDCx`, `usdcx`, and `USDC.x` are the same symbol.
+pub(crate) fn normalize_symbol(symbol: &str) -> String {
     symbol
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())

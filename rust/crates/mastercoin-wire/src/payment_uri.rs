@@ -2,6 +2,11 @@
 //!
 //! Normative specification: `doc/mastercoin/CROSS-RAIL-MSC1-ROUTING-SPEC.md`.
 //!
+//! This is the narrow cross-rail subset (`fallback` / `rfq`). Universal
+//! rails / clearinghouse URIs live in [`crate::uri`]. Both codecs decode
+//! canonical private destinations only through [`crate::unified_addr`].
+//! Legacy Hybrid-PQ prototype strings are not accepted here.
+//!
 //! Parses and encodes:
 //! `mastercoin:<msc1_addr>?fallback=<l1_addr>&amount=<...>&asset=<...>&rfq=<...>`
 //!

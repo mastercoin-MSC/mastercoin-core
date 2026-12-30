@@ -16,23 +16,48 @@ description = "Hash-based STARK private transfer (STARK-PRIVATE-TRANSFER-SPEC): 
 # Notes on versions: p3 0.8.0 itself requires rand ^0.10, so rand is
 # pinned to the 0.10 series the p3 crates use (the spec's draft
 # "0.8" predates the published p3 0.8.0 rand requirement).
+[features]
+default = ["prover"]
+# Full Plonky3 prover/verifier. Browser WASM balance views disable this
+# so `rand`/`getrandom` and the AIR crates stay out of wasm32.
+prover = [
+    "dep:p3-air",
+    "dep:p3-challenger",
+    "dep:p3-commit",
+    "dep:p3-dft",
+    "dep:p3-fri",
+    "dep:p3-matrix",
+    "dep:p3-merkle-tree",
+    "dep:p3-poseidon2",
+    "dep:p3-poseidon2-air",
+    "dep:p3-sha256",
+    "dep:p3-uni-stark",
+    "dep:rand",
+    "dep:serde",
+    "dep:bincode",
+]
+
 [dependencies]
 mastercoin-ledger-core = { path = "../mastercoin-ledger-core" }
+mastercoin-wire = { path = "../mastercoin-wire" }
 
-p3-air = "=0.8.0"
+# View path: Poseidon2 note/key hashes + unified addresses. These three
+# crates compile for wasm32-unknown-unknown without getrandom.
 p3-baby-bear = "=0.8.0"
-p3-challenger = "=0.8.0"
-p3-commit = "=0.8.0"
-p3-dft = "=0.8.0"
 p3-field = "=0.8.0"
-p3-fri = "=0.8.0"
-p3-matrix = "=0.8.0"
-p3-merkle-tree = "=0.8.0"
-p3-poseidon2 = "=0.8.0"
-p3-poseidon2-air = "=0.8.0"
-p3-sha256 = "=0.8.0"
 p3-symmetric = "=0.8.0"
-p3-uni-stark = "=0.8.0"
-rand = { version = "=0.10.1", features = ["std_rng", "sys_rng", "thread_rng"] }
-serde = { version = "=1.0.219", features = ["derive"] }
-bincode = "=1.3.3"
+
+p3-air = { version = "=0.8.0", optional = true }
+p3-challenger = { version = "=0.8.0", optional = true }
+p3-commit = { version = "=0.8.0", optional = true }
+p3-dft = { version = "=0.8.0", optional = true }
+p3-fri = { version = "=0.8.0", optional = true }
+p3-matrix = { version = "=0.8.0", optional = true }
+p3-merkle-tree = { version = "=0.8.0", optional = true }
+p3-poseidon2 = { version = "=0.8.0", optional = true }
+p3-poseidon2-air = { version = "=0.8.0", optional = true }
+p3-sha256 = { version = "=0.8.0", optional = true }
+p3-uni-stark = { version = "=0.8.0", optional = true }
+rand = { version = "=0.10.1", optional = true, features = ["std_rng", "sys_rng", "thread_rng"] }
+serde = { version = "=1.0.219", optional = true, features = ["derive"] }
+bincode = { version = "=1.3.3", optional = true }

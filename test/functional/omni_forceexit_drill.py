@@ -131,6 +131,11 @@ DENOMINATIONS = [10_000, 100_000, 1_000_000]  # coop proof + two drill exits
 ROTATION_DENOM = 100_000  # fourth vault, rotated while operators live
 ROTATION_FEE_SATS = 2_000  # paid from the fee pot, never from the denomination
 FEE_POT_SATS = 10_000  # holder-controlled P2WPKH input funding the rotation fee
+# Blocks per generatetoaddress call in advance_to_height(). Per-block cost
+# grows roughly linearly with height (200 blocks took 35 s near height
+# 15,318, over the 30 s RPC timeout); 20 keeps even the extrapolated
+# ~26k-height batches at a few seconds.
+ADVANCE_BATCH_BLOCKS = 20
 
 
 def synthetic_eckey(label):
@@ -199,7 +204,7 @@ class OmniForceExitDrillTest(BitcoinTestFramework):
             tip = self.nodes[0].getblockcount()
             if tip >= target:
                 return tip
-            self.mine(min(200, target - tip), address)
+            self.mine(min(ADVANCE_BATCH_BLOCKS, target - tip), address)
 
     def assert_utxo(self, txid, vout, expected_sats, expected_scriptpubkey):
         out = self.nodes[0].gettxout(txid, vout)

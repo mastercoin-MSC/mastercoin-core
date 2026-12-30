@@ -42,15 +42,19 @@ fn main() {
         target_batch_size: target_batch,
         ..BatcherConfig::default()
     };
-    let seq = if let Some(ref p) = state_file {
-        if p.exists() {
-            ZeroFeeSequencer::load_snapshot(p, cfg).expect("reload batcher snapshot")
-        } else {
-            ZeroFeeSequencer::new(cfg).expect("valid batcher config")
-        }
+    // Fail closed when the state file is missing but an interrupted
+    // snapshot temp exists: recover a valid temp snapshot into place, and
+    // refuse to boot empty over an unreadable one.
+    let mut seq = if let Some(ref p) = state_file {
+        ZeroFeeSequencer::load_snapshot_or_new(p, cfg).expect("reload batcher snapshot")
     } else {
         ZeroFeeSequencer::new(cfg).expect("valid batcher config")
     };
+    // When a state file is configured, fsync every accepted submit (and
+    // settlement) before its receipt is issued, so a crash never loses an
+    // accepted payment; without `--state-file` the daemon stays ephemeral.
+    // The 30s loop below remains as a snapshot backstop.
+    seq.set_state_path(state_file.clone());
 
     let admin_status = if admin_token.as_deref().map_or(true, str::is_empty) {
         "DISABLED (fail-closed; pass --admin-token to enable admin routes)"

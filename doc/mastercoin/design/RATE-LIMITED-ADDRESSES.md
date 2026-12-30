@@ -1,5 +1,16 @@
 # Rate-Limited Addresses — L1 Protocol Design
 
+> **TL;DR — Spec at a Glance**
+>
+> | Field | Summary |
+> |---|---|
+> | **Purpose** | Specifies consensus-enforced per-`(address, property)` rolling-window outflow caps on Omni L1 with immediate tightening, delayed loosening/removal, and atomic pre-mutation rejection. |
+> | **Status** | Design only (Stage 1 — all §12 A12 decisions resolved; not yet implemented in `src/omnicore/` on `main`, not activated). |
+> | **Activation / Gate** | Proposed `FEATURE_RATELIMIT = 24` (`MSC_RATELIMIT_BLOCK = NEVER_ACTIVATED_BLOCK` on mainnet and testnet, `0` on regtest; not yet added to `src/omnicore/rules.h`). |
+> | **Wire / Surface** | Types `12` (`MSC_TYPE_RATELIMITED_MARK`, 24 B) and `14` (`MSC_TYPE_RATELIMITED_REMOVE`, 8 B); persisted in `MP_persist/ratelimits-<blockhash>.dat`; error namespace `PKT_ERROR_RATELIMIT (-89000)`. |
+> | **Code Entrypoints** | [`src/omnicore/omnicore.h`](../../../src/omnicore/omnicore.h) (reserved Type `12` enum), [`src/omnicore/tx.cpp`](../../../src/omnicore/tx.cpp) (display string), [`contrib/mastercoin/poc/vault.py`](../../../contrib/mastercoin/poc/vault.py) (shielded PoC reference) |
+> | **Read Next** | [REVERSIBLE-SENDS.md](REVERSIBLE-SENDS.md), [../WHITEPAPER-AUDIT.md](../WHITEPAPER-AUDIT.md) |
+
 **Status:** Design specification (Stage 1 — docs only, no `src/` changes, no mainnet or testnet activation). All §12 design questions were **decided by Antony Vo on 2026-12-13** (the A12 decisions); the spec text below reflects those decisions.  
 **Target branch for implementation (Stage 2):** `feature/rate-limited-addresses` (cut from `maintained`, Bitcoin Core 24.1 / Omni Core v0.12.0.1 consensus line).  
 **Companion specification:** [REVERSIBLE-SENDS.md](REVERSIBLE-SENDS.md)  

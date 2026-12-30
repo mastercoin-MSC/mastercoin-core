@@ -265,6 +265,9 @@ static const CRPCConvertParam vRPCConvertParams[] =
     { "omni_getnonfungibletokendata", 2, "tokenidend"},
     { "omni_getnonfungibletokenranges", 0, "propertyid"},
     { "omni_getnonfungibletokenranges", 0, "propertyid"},
+    { "omni_getprivatepoolinfo", 0, "propertyid" },
+    { "omni_getprivatepoolleaves", 0, "startindex" },
+    { "omni_getprivatepoolleaves", 1, "count" },
 
     /* Omni Core - transaction calls */
     { "omni_send", 2, "propertyid" },
