@@ -1,7 +1,7 @@
 Reducing transaction fees
 =========================
 
-Every Omni Layer transaction is a Bitcoin transaction, so it pays the normal Bitcoin fee: its size in virtual bytes (vB) times the fee rate in satoshi per vB. The one exception to "Bitcoin fee only" is Send-to-Owners (type 3), which also pays a per-recipient MSC/TMSC fee (`0.00000001` per recipient in v0, `0.00001000` in v1; `src/omnicore/sto.h`) in addition to the Bitcoin fee — see `doc/mastercoin/MASTERCOIN-SPEC.md` §2.1 for the planned removal. This page lists what you can do today to keep both numbers low, and what will help once more features are activated.
+Every Omni Layer transaction is a Bitcoin transaction, so it pays the normal Bitcoin fee: its size in virtual bytes (vB) times the fee rate in satoshi per vB. This page lists what you can do today to keep both numbers low, and what will help once more features are activated.
 
 Sizes below are estimates for a simple send with one input, one Class C (OP_RETURN) payload, the receiver output and change. Each extra input adds the input size again.
 

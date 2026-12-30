@@ -145,6 +145,29 @@ requirement until the removal consensus change ships and activates
 (no activation date or block height yet). Beyond the options the
 protocol offers no functional reason to buy MSC.
 
+On distribution: the protocol takes no position on MSC's price and
+promises nothing to holders. If MSC is to matter beyond provenance,
+it will be because it circulated — held and used by many people for
+their own reasons — the way Bitcoin itself first became real by
+being spent. Any distribution by the project's stewards would be a
+gift in the plain sense: no toll, no pitch, no promised return. It is the original 2013 asset with a
+fixed supply; holding it is a matter of preference, not necessity,
+once that change is live.
+An earlier draft of this
+section promised that protocol fees distribute to MSC holders pro rata;
+that was wrong twice over — `FEATURE_FEES` was never activated on
+mainnet, and it is permanently retired on mainnet by principle: the
+maintainer has decided this protocol will not tax trades to pay
+holders. No unnecessary tax, no artificial friction. Private
+stablecoins are the expected leading edge (Phase 5): a community's own
+dollar, settled on Bitcoin, transacting internally at near-zero
+marginal cost.
+
+An economy starts with one issuer, one real asset, one community —
+then the second. No airdrops, no listing chase, no price talk. The full
+argument, and the standing invitation to push back on it, lives in
+issue #70.
+
 ### Planned removal of the Send-To-Owners MSC fee
 
 On 30 Dec 2026 the maintainer decided that the Send-To-Owners (STO)
@@ -192,29 +215,6 @@ There is no activation date or block height yet. It will be removed
 as soon as the maintainer has the authority to activate the change.
 Until then the current rule remains in effect. The planned removal
 covers the STO per-recipient fee in both versions (`v0` and `v1`).
-
-On distribution: the protocol takes no position on MSC's price and
-promises nothing to holders. If MSC is to matter beyond provenance,
-it will be because it circulated — held and used by many people for
-their own reasons — the way Bitcoin itself first became real by
-being spent. Any distribution by the project's stewards would be a
-gift in the plain sense: no toll, no pitch, no promised return. It is the original 2013 asset with a
-fixed supply; holding it is a matter of preference, not necessity,
-once that change is live.
-An earlier draft of this
-section promised that protocol fees distribute to MSC holders pro rata;
-that was wrong twice over — `FEATURE_FEES` was never activated on
-mainnet, and it is permanently retired on mainnet by principle: the
-maintainer has decided this protocol will not tax trades to pay
-holders. No unnecessary tax, no artificial friction. Private
-stablecoins are the expected leading edge (Phase 5): a community's own
-dollar, settled on Bitcoin, transacting internally at near-zero
-marginal cost.
-
-An economy starts with one issuer, one real asset, one community —
-then the second. No airdrops, no listing chase, no price talk. The full
-argument, and the standing invitation to push back on it, lives in
-issue #70.
 
 ## Phase 0 — Credible 24.1 base & consensus oracle (in progress)
 
