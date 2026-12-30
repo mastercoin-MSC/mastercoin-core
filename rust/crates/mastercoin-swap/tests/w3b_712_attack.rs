@@ -6,9 +6,12 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 
 use mastercoin_swap::daemon::{
-    compute_swap_id, compute_swap_id_with_maker_nonce, verify_maker_share_conveyance, MakerConfig,
-    MakerLiveBackend, MakerSwapServer, TakerSwapClient,
+    compute_swap_id, compute_swap_id_with_maker_nonce, maker_operator_token_hash,
+    verify_maker_share_conveyance, MakerConfig, MakerLiveBackend, MakerSwapServer, TakerSwapClient,
 };
+
+const TEST_OPERATOR_TOKEN: &str =
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 use mastercoin_swap::dleq::{
     ed_reduce_mod_l, generate_adaptor_secret, prove_cross_curve_dleq, DEFAULT_DLEQ_ROUNDS, U256,
 };
@@ -50,13 +53,14 @@ fn config() -> MakerConfig {
         xmr_amount_piconero: 500_000_000_000,
         csv_refund_blocks: 144,
         context: "mastercoin-swap:w3b-712:test".to_string(),
+        operator_token_hash: maker_operator_token_hash(TEST_OPERATOR_TOKEN).ok(),
     }
 }
 
 fn post_raw(bind: &str, path: &str, body: &str) -> String {
     let mut s = TcpStream::connect(bind).expect("connect maker");
     let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {TEST_OPERATOR_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     s.write_all(req.as_bytes()).expect("write request");

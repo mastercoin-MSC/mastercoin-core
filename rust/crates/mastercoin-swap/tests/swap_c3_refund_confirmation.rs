@@ -401,6 +401,7 @@ fn maker_refund_fixture(confirmations: u64, discover: bool) -> RefundFixture {
             btc_internal_sk_be: Some(maker_internal_sk.to_be_bytes()),
             btc_refund_sk_be: Some(maker_refund_sk.to_be_bytes()),
         },
+        participant_token_hash: None,
     };
     journal.save(&rec).unwrap();
 
