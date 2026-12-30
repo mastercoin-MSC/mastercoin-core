@@ -118,14 +118,14 @@ def varint(n):
     return b"\xff" + struct.pack("<Q", n)
 
 # ---------------------------------------------------------------- transactions
-def ser_tx(version, inputs, outputs, witnesses=None):
+def ser_tx(version, inputs, outputs, witnesses=None, sequence=0xffffffff):
     """inputs:[(txid_hex,vout)] outputs:[(value,script_bytes)] -> (hex,weight,vsize)"""
     raw = struct.pack("<i", version)
     segwit = witnesses is not None
     if segwit: raw += b"\x00\x01"
     raw += varint(len(inputs))
     for txid, vout in inputs:
-        raw += bytes.fromhex(txid)[::-1] + struct.pack("<I", vout) + b"\x00" + struct.pack("<I", 0xffffffff)
+        raw += bytes.fromhex(txid)[::-1] + struct.pack("<I", vout) + b"\x00" + struct.pack("<I", sequence)
     raw += varint(len(outputs))
     for val, spk in outputs:
         raw += struct.pack("<q", val) + varint(len(spk)) + spk
@@ -136,7 +136,7 @@ def ser_tx(version, inputs, outputs, witnesses=None):
     raw += struct.pack("<I", 0)
     stripped = struct.pack("<i", version) + varint(len(inputs))
     for txid, vout in inputs:
-        stripped += bytes.fromhex(txid)[::-1] + struct.pack("<I", vout) + b"\x00" + struct.pack("<I", 0xffffffff)
+        stripped += bytes.fromhex(txid)[::-1] + struct.pack("<I", vout) + b"\x00" + struct.pack("<I", sequence)
     stripped += varint(len(outputs))
     for val, spk in outputs:
         stripped += struct.pack("<q", val) + varint(len(spk)) + spk
@@ -171,24 +171,70 @@ def _stripped(raw):
     return ver + varint(nin) + ins + varint(nout) + outs + raw[-4:]
 
 def make_child(parent_txid, fee_utxos, dest_spk, fee_sats):
-    """fee_utxos:[(txid,vout,value,script,control)] version-3 child."""
+    """fee_utxos:[(txid,vout,value,script,control)] version-3 child.
+
+    Sequence 0xfffffffd signals BIP-125 replaceability explicitly (v3 is
+    replaceable by default in Core policy, but signalling removes doubt
+    when the replacement scenarios below are measured)."""
     inputs = [(parent_txid, 1)] + [(t, v) for t, v, _, _, _ in fee_utxos]
     total = sum(v for _, _, v, _, _ in fee_utxos)
     witnesses = [[]] + [[s, c] for _, _, _, s, c in fee_utxos]
-    return ser_tx(3, inputs, [(total - fee_sats, dest_spk)], witnesses)
+    return ser_tx(3, inputs, [(total - fee_sats, dest_spk)], witnesses,
+                  sequence=0xfffffffd)
+
+def _weight_for_totals(totals, dest_spk):
+    """Child (weight, vsize) for per-fee-input sig-byte totals.
+
+    Only script/control lengths affect weight, so dummy witness bytes of
+    the right length are used and no EC work is done while searching."""
+    fake = []
+    for t in totals:
+        script, _ = build_tapscript(t)
+        fake.append(("00" * 32, 0, 200000, b"\x00" * len(script), b"\x00" * 33))
+    _, w, vs = make_child("11" * 32, fake, dest_spk, 10000)
+    return w, vs
 
 def sized_standin(target_vsize, dest_spk, n_fee=1):
     """Find per-input sig-byte total whose child vsize lands near target."""
-    total = 4000
-    for _ in range(60):
-        script, _ = build_tapscript(total)
-        spk, ctrl = taproot_output(script)
-        fake = [("00" * 32, 0, 200000, script, ctrl)] * n_fee
-        _, w, vs = make_child("11" * 32, fake, dest_spk, 10000)
-        if abs(vs - target_vsize) <= 2: return total, script, spk, ctrl, vs, w
-        total += (target_vsize - vs) * 4 // max(n_fee, 1)
-        if total < 100: total = 100
-    raise RuntimeError(f"cannot size stand-in to {target_vsize} vB (got {vs})")
+    lo, hi = 100, 12000
+    best = None
+    while lo <= hi:
+        total = (lo + hi) // 2
+        _, vs = _weight_for_totals([total] * n_fee, dest_spk)
+        if best is None or abs(vs - target_vsize) < abs(best[1] - target_vsize):
+            best = (total, vs)
+        if vs < target_vsize: lo = total + 1
+        elif vs > target_vsize: hi = total - 1
+        else: break
+    total, vs = best
+    # A new 520-byte chunk adds ~35 B of digest/opcode overhead at once, so
+    # some vsizes in a ~9 vB window are unattainable; accept the nearest.
+    if abs(vs - target_vsize) > 12:
+        raise RuntimeError(f"cannot size stand-in to {target_vsize} vB (got {vs})")
+    script, _ = build_tapscript(total)
+    spk, ctrl = taproot_output(script)
+    _, w, vs = _weight_for_totals([total] * n_fee, dest_spk)
+    return total, script, spk, ctrl, vs, w
+
+def scripts_for_exact_weight(target_wu, dest_spk, n_fee=1):
+    """Stand-in scripts whose whole child weighs exactly `target_wu`.
+
+    Each extra sig byte adds 1 WU per fee input (plus a jump when a new
+    520-byte chunk starts), so a 1-byte scan hits exact weights; for two
+    inputs the second total is offset by a byte when parity requires it.
+    Returns (totals, scripts)."""
+    w_sig, _ = _weight_for_totals([SIG_BYTES] * n_fee, dest_spk)
+    start = max(100, SIG_BYTES - (w_sig - target_wu) // n_fee - 200)
+    for total in range(start, SIG_BYTES + 4000):
+        crossed = False
+        for totals in ([total] * n_fee, [total] * (n_fee - 1) + [total - 1]):
+            if totals[-1] < 100: continue
+            w, _ = _weight_for_totals(totals, dest_spk)
+            if w == target_wu:
+                return totals, [build_tapscript(t)[0] for t in totals]
+            if w > target_wu: crossed = True
+        if crossed: break  # weight is monotonic in total; exact was skipped
+    raise RuntimeError(f"cannot pad stand-in to exactly {target_wu} WU")
 
 # ---------------------------------------------------------------- JSON-RPC
 class RPC:
@@ -245,11 +291,17 @@ class Node:
              "-fallbackfee=0.0002", "-txindex=0", "-listen=0"],
             stdout=open(os.path.join(self.dir, "stdout.log"), "w"),
             stderr=subprocess.STDOUT)
+        log = os.path.join(self.dir, "stdout.log")
         for _ in range(120):
+            if self.proc.poll() is not None:
+                tail = open(log).read()[-2000:] if os.path.exists(log) else ""
+                raise RuntimeError(
+                    f"{self.label}: bitcoind exited rc={self.proc.returncode}: {tail}")
             try:
                 self.rpc.call("getblockchaininfo"); return
             except Exception: time.sleep(0.5)
-        raise RuntimeError(f"{self.label}: bitcoind did not start")
+        tail = open(log).read()[-2000:] if os.path.exists(log) else ""
+        raise RuntimeError(f"{self.label}: bitcoind did not start: {tail}")
     def stop(self):
         try: self.rpc.call("stop")
         except Exception: pass
@@ -313,7 +365,9 @@ def run_node(label, bitcoind, workdir, port, limit_vb):
 
         parent_hex, parent_dec, _ = build_parent(node)
         out["parent"] = {"weight": parent_dec["weight"], "vsize": parent_dec["vsize"],
-                         "post_weight_wu": 501}
+                         "post_weight_wu": 501,
+                         "input_type": ("wallet P2WPKH: getnewaddress default bech32 "
+                                        "address, coinbase-funded UTXO")}
         ok, res = rpc_try(node.rpc, "sendrawtransaction", parent_hex)
         out["parent_alone"] = {"accepted": ok, "result": str(res)}
         check("parent alone rejected (0-fee)", not ok, res)
@@ -354,12 +408,34 @@ def run_node(label, bitcoind, workdir, port, limit_vb):
             bfee = fund_standin(node, bscript)
             child_hex, w, vs = make_child(p_dec["txid"], [bfee], dest_spk, 20_000)
             ok, res = submit_package(node.rpc, [p_hex, child_hex])
-            want = tag == "just_under"
+            # Expectation follows the measured vsize vs the limit (chunk
+            # overhead can shift the attainable size a few vB off target).
+            want = vs <= limit_vb
             out["scenarios"][tag] = {"target_vsize": target, "actual_vsize": vs,
                                      "sig_bytes": tot, "accepted": ok, "result": str(res)[:500]}
             is_truc = ("truc" in str(res).lower() or "child" in str(res).lower()
                        or ok == want)
             check(f"{tag} ({vs} vB)", ok == want and (want or is_truc), str(res)[:300])
+            if ok: node.mine(node.addr)
+
+        # exact post weights: stand-in padded so the whole child weighs
+        # exactly the post's modelled 6,378 WU (1 fee input) / 12,377 WU (2)
+        for name, target_wu, n_fee in (("exact_post_1fee", POST["child_1fee_weight_wu"], 1),
+                                       ("exact_post_2fee", POST["child_2fee_weight_wu"], 2)):
+            totals, scripts = scripts_for_exact_weight(target_wu, dest_spk, n_fee)
+            fees = [fund_standin(node, s) for s in scripts]
+            p_hex, p_dec, _ = build_parent(node)
+            child_hex, w, vs = make_child(p_dec["txid"], fees, dest_spk, 20_000)
+            dec = node.rpc.call("decoderawtransaction", child_hex)
+            expect_ok = dec["vsize"] <= limit_vb
+            ok, res = submit_package(node.rpc, [p_hex, child_hex])
+            out["scenarios"][name] = {
+                "target_weight_wu": target_wu, "weight": dec["weight"],
+                "vsize": dec["vsize"], "sig_bytes_per_input": totals,
+                "expected_accept": expect_ok, "accepted": ok,
+                "result": str(res)[:800]}
+            check(f"{name} exact {target_wu} WU ({dec['vsize']} vB vs limit {limit_vb})",
+                  dec["weight"] == target_wu and ok == expect_ok, str(res)[:300])
             if ok: node.mine(node.addr)
 
         out.update(measure_cost(node, dest_spk, build_parent, fund_standin,
@@ -374,6 +450,11 @@ def measure_cost(node, dest_spk, build_parent_fn, fund_fn, _pdec, out):
     limit = node.limit_vb
     tot, script, _, ctrl, vs, w = sized_standin(limit - 5, dest_spk)
     fee = fund_fn(node, script)
+    # Pre-fund both replacement fee inputs BEFORE the big child enters the
+    # mempool: fund_fn mines a block, which would mine (and un-pin) the big
+    # child and spend the anchor it is supposed to conflict on.
+    fee2 = fund_fn(node, build_tapscript(600)[0])
+    fee3 = fund_fn(node, build_tapscript(600)[0])
     p_hex, p_dec, _ = build_parent_fn(node)
     low_fee = max(vs, 1000)  # ~1 sat/vB: cheapest max-size child
     big_hex, bw, bvs = make_child(p_dec["txid"], [fee], dest_spk, low_fee)
@@ -384,8 +465,10 @@ def measure_cost(node, dest_spk, build_parent_fn, fund_fn, _pdec, out):
          "worst_case_share_of_400k_wu_pct": round(100.0 * bw / STANDARD_TX_MAX_WEIGHT, 2),
          "ratio_vs_stock_4000wu": round(bw / 4000.0, 2)}
     if ok:
-        node.rpc.call("getrawmempool")  # keep big child in mempool for the attempt
-        fee2 = fund_fn(node, build_tapscript(600)[0])
+        # Both replacements spend the same parent anchor (vout 1) as the big
+        # child, so they genuinely conflict on it; no mining happens between
+        # the big child entering the mempool and these attempts.
+        m["replacement_conflict"] = "all children spend parent vout 1 (0-sat P2A anchor)"
         small_hex, sw, svs = make_child(p_dec["txid"], [fee2], dest_spk, 2000)
         ok2, res2 = rpc_try(node.rpc, "sendrawtransaction", small_hex)
         # BIP-125: replacement must beat replaced fees + 1 sat/vB of its own size
@@ -393,10 +476,13 @@ def measure_cost(node, dest_spk, build_parent_fn, fund_fn, _pdec, out):
         m.update({"small_replacement_fee_sats": 2000, "small_replacement_accepted": ok2,
                   "small_replacement_result": str(res2)[:400],
                   "bip125_min_replacement_fee_sats": required})
-        fee3 = fund_fn(node, build_tapscript(600)[0])
-        big_pay_hex, _, _ = make_child(p_dec["txid"], [fee3], dest_spk, required + 1000)
+        _, _, avs = make_child(p_dec["txid"], [fee3], dest_spk, 0)
+        # If the small replacement landed, the adequate one must beat it too.
+        replaced_fee = 2000 if ok2 else low_fee
+        adeq_fee = replaced_fee + avs + 1000
+        big_pay_hex, _, _ = make_child(p_dec["txid"], [fee3], dest_spk, adeq_fee)
         ok3, res3 = rpc_try(node.rpc, "sendrawtransaction", big_pay_hex)
-        m.update({"adequate_replacement_fee_sats": required + 1000,
+        m.update({"adequate_replacement_fee_sats": adeq_fee,
                   "adequate_replacement_accepted": ok3,
                   "adequate_replacement_result": str(res3)[:400]})
         node.mine(node.addr)
@@ -416,9 +502,16 @@ def selftest():
     fee = [("00" * 32, 0, 200000, script, ctrl)]
     _, w1, v1 = make_child("11" * 32, fee, dest, 20000)
     _, w2, v2 = make_child("11" * 32, fee * 2, dest, 20000)
+    exact = {}
+    for n_fee, target in ((1, POST["child_1fee_weight_wu"]), (2, POST["child_2fee_weight_wu"])):
+        totals, _scripts = scripts_for_exact_weight(target, dest, n_fee)
+        ew, evs = _weight_for_totals(totals, dest)
+        assert ew == target, (n_fee, ew, target)
+        exact[f"exact_{n_fee}fee"] = {"weight": ew, "vsize": evs, "sig_bytes": totals}
     print(json.dumps({"tapscript_size": len(script), "chunks": [len(c) for c in chunks],
                       "child_1fee_weight": w1, "child_1fee_vsize": v1,
                       "child_2fee_weight": w2, "child_2fee_vsize": v2,
+                      "exact_post_weights": exact,
                       "post": POST}, indent=2))
     assert v1 > 1000 and v1 <= 3000, v1
     return 0

@@ -69,7 +69,26 @@ node's limit; a child just under the limit is accepted and one just over is
 rejected (showing the boundary is the TRUC limit); accepted packages enter
 the mempool and mine. It also measures the largest pinnable child and a
 BIP-125 replacement attempt (fee the replacement must pay), reported — not
-asserted — in the JSON `cost` block.
+asserted — in the JSON `cost` block. The replacement fee inputs are funded
+before the large child enters the mempool (funding mines a block, which
+would otherwise mine the pinned child and spend the anchor the replacement
+must conflict on), and both replacements spend the same parent anchor
+(vout 1) as the pinned child.
+
+Exact-weight scenarios: the script also pads/reduces the stand-in so the
+whole child weighs exactly the post's modelled 6,378 WU (1 fee input) and
+12,377 WU (2 fee inputs), and submits those packages on every node. By
+vsize arithmetic alone (6,378 WU = 1,595 vB; 12,377 WU = 3,095 vB), the
+1-fee exact child should be rejected by stock and accepted at 3,000 vB,
+while the 2-fee exact child at 3,095 vB should be rejected even at
+3,000 vB and accepted only at 4,000 vB. Those are expectations from the
+byte counts, to be confirmed — not replaced — by the Actions run below.
+
+The patched-variant build passes `-DENABLE_IPC=OFF` (the v32.2 CMake IPC
+subproject otherwise hard-requires Cap'n Proto, which the runner does not
+install) and clones with `--recurse-submodules`. The proof step runs under
+`set -o pipefail`, and the script fails fast with the daemon log tail if
+`bitcoind` exits during startup, so a broken run cannot look green.
 
 ## Results
 
@@ -82,7 +101,13 @@ this table is intentionally empty rather than estimated.
 | patched3000 | 3000 vB | | | | | |
 | patched4000 | 4000 vB | | | | | |
 
-Actions run: _link to be added from the first green run on this branch._
+Actions run: the first run
+([run 52788300328](https://github.com/mastercoin-MSC/mastercoin-core/actions/runs/52788300328))
+failed in "Build patched variants" with `Cap'n Proto is required but was
+not found` from `src/ipc/libmultiprocess/CMakeLists.txt` — the
+`-DENABLE_IPC=OFF` fix above addresses that. _Green-run link and the table
+above to be filled only from that green run; no node results are claimed
+until then._
 
 Offline self-test (byte arithmetic only, run locally before the first CI run)
 measured: stand-in tapscript 6,232 bytes; 1-fee child 6,765 WU (1,692 vB);
@@ -102,8 +127,19 @@ From the offline self-test (to be confirmed or corrected by the Actions run):
   4,000 vB variant — the 12,000 WU proposal has less headroom for multi-input
   children than the post's 12,377 WU figure suggests.
 - Parent weight (post: 501 WU) is measured per node from
-  `decoderawtransaction` and recorded in the JSON; it depends on the wallet
-  input type used to fund the parent.
+  `decoderawtransaction` and recorded in the JSON. The parent here spends a
+  wallet P2WPKH UTXO (`getnewaddress` default bech32 address, coinbase-funded),
+  so its measured weight reflects a P2WPKH input plus the 0-sat P2A output;
+  a post figure built on a different input type (e.g. a taproot input) is
+  not directly comparable, and any gap from 501 WU is explained by that
+  input-type choice unless the Actions measurement shows otherwise.
+- Exact-weight check: at the post's own 12,377 WU the 2-fee child is
+  3,095 vB, which is itself over a 3,000 vB limit — so on the post's own
+  numbers a 3,000 vB raise does not cover the 2-fee-input case, separate
+  from any stand-in overhead. The stand-in being heavier than the modelled
+  P2MR child (tapscript push opcodes, 32-byte digests per chunk, and the
+  control block) is stand-in overhead, not evidence the post's arithmetic
+  is wrong; only a mismatch at the exact modelled weights would be.
 
 On cost framing: the JSON reports worst-case pinned-child weight as a share
 of the 400,000 WU standardness cap per node. Whether "modest 3x–4x" is the
