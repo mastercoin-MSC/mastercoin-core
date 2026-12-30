@@ -322,6 +322,24 @@ fn fund_route_conflict(is_shielded_pool: bool, rec: &MakerSwapRecord) -> Option<
     None
 }
 
+/// Whether settlement of `rec` must prove a live BTC claim on
+/// chain: real BTC funding was broadcast or verified, is
+/// write-ahead pending, or already entered claim settlement
+/// from such funding. `BtcClaimed` alone is not funding
+/// evidence — an offline (never-funded) settle also journals
+/// `BtcClaimed` before the Monero sweep so a failed sweep can
+/// be retried — so a `BtcClaimed` record counts as funded only
+/// when the live claim presig was issued, which the funded
+/// gate requires before a funded swap can reach that phase.
+fn settle_requires_live_claim(rec: &MakerSwapRecord) -> bool {
+    rec.btc_funding_broadcast
+        || matches!(
+            rec.journal_phase,
+            SwapPhase::BtcBroadcastPending | SwapPhase::BtcFunded | SwapPhase::XmrFunded
+        )
+        || (rec.journal_phase == SwapPhase::BtcClaimed && rec.live_claim_presig_issued)
+}
+
 /// Target phase after BTC funding is known live on chain (the
 /// maker's own broadcast landed, or an external funding output
 /// verified via `gettxout`): `XmrFunded` when an XMR lock is also
@@ -1544,8 +1562,9 @@ impl MakerSwapState {
     /// journal is configured, so a downgrade is impossible on every
     /// route. Recovery secrets are wiped from the journaled record
     /// only when `scrub` carries the matching settlement proof
-    /// (a confirmed on-chain spend, or shielded-pool settlement);
-    /// a terminal phase alone never wipes them.
+    /// (a confirmed on-chain spend, shielded-pool settlement, or
+    /// a completed sweep of a swap that never had live BTC
+    /// funding); a terminal phase alone never wipes them.
     fn persist_record_with_scrub(
         &self,
         swap_id: &[u8; 32],
@@ -1565,6 +1584,7 @@ impl MakerSwapState {
                 proof.confirmations() >= proof.floor() && proof.floor() >= 1
             }
             PersistScrub::ShieldedSettlement => true,
+            PersistScrub::SweptWithoutLiveFunding => true,
             PersistScrub::Keep => false,
         };
         let secrets = if wipe_secrets {
@@ -1715,6 +1735,11 @@ enum PersistScrub<'a> {
     /// The shielded pool reported the claim settled and the
     /// extracted secret passed cross-curve verification.
     ShieldedSettlement,
+    /// The Monero sweep completed for a swap that never had live
+    /// BTC funding (`settle_requires_live_claim` was false), so
+    /// no on-chain spend exists whose confirmation could still
+    /// be needed to recover the BTC leg.
+    SweptWithoutLiveFunding,
 }
 
 struct ConnGuard(Arc<AtomicUsize>);
@@ -4067,14 +4092,7 @@ fn dispatch_maker_http<W: Write>(
         // pre-signature issued by `POST /swap/claim_presig` —
         // which itself verified confirmed XMR funding at the full
         // agreed amount — before any journal phase may advance.
-        let has_real_funding = rec_snapshot.btc_funding_broadcast
-            || matches!(
-                rec_snapshot.journal_phase,
-                SwapPhase::BtcBroadcastPending
-                    | SwapPhase::BtcFunded
-                    | SwapPhase::XmrFunded
-                    | SwapPhase::BtcClaimed
-            );
+        let has_real_funding = settle_requires_live_claim(&rec_snapshot);
         if has_real_funding && !rec_snapshot.live_claim_presig_issued {
             zeroize_bytes(&mut maker_xmr_share_le);
             write_error(
@@ -4481,10 +4499,12 @@ fn dispatch_maker_http<W: Write>(
         rec.adaptor_secret_be = None;
         // Recovery secrets are wiped from the journal only when
         // this settlement observed the BTC claim confirmed at the
-        // floor (`claim_proof`); without that proof the terminal
-        // phase is recorded but the secrets stay for recovery.
+        // floor (`claim_proof`), or when the swap never had live
+        // BTC funding to recover; a funded swap without that
+        // proof keeps its secrets (fail closed).
         let scrub = match claim_proof.as_ref() {
             Some(proof) => PersistScrub::ConfirmedSpend(proof),
+            None if !has_real_funding => PersistScrub::SweptWithoutLiveFunding,
             None => PersistScrub::Keep,
         };
         if let Err(e) = st.transition_and_persist(&swap_id, SwapPhase::XmrSwept, scrub) {
@@ -8024,6 +8044,112 @@ mod auth_and_funding_tests {
     }
 
     #[test]
+    fn offline_btcclaimed_settle_retry_is_not_treated_as_funded() {
+        // Regression: an offline (never-funded) settle journals
+        // BtcClaimed before the Monero sweep so a sweep failure can
+        // be retried. That phase alone is not funding evidence, so
+        // the retry must not demand a live claim presig or an
+        // on-chain claim for BTC that was never broadcast.
+        let (cfg, mut rec, sig) = unit_settle_setup();
+        rec.journal_phase = SwapPhase::BtcClaimed;
+        let dir = unit_temp_dir("offline-btcclaimed-retry");
+        let mut st = MakerSwapState::new_with_live(cfg, unit_live(&dir, None));
+        let id = [0xC5u8; 32];
+        st.persist_record(&id, &rec, SwapPhase::BtcClaimed)
+            .expect("persist claimed");
+        st.records.insert(id, rec);
+        let state = unit_state_arc(st);
+        let resp = unit_dispatch(
+            &state,
+            "POST /swap/settle HTTP/1.1",
+            &format!(
+                r#"{{"swap_id":"{}","bip340_sig":"{}"}}"#,
+                hex::encode(&id),
+                hex::encode(&sig)
+            ),
+            None,
+        );
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "offline settle retry must not demand a live claim, got: {resp}"
+        );
+        assert_eq!(unit_journal_load(&dir, &id).phase, SwapPhase::BtcClaimed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attack_funded_btcclaimed_settle_retry_still_requires_live_claim() {
+        // Attack counterpart: a BtcClaimed record that entered
+        // claim settlement from real funding (broadcast flag set,
+        // live claim presig issued) must stay behind the live
+        // on-chain claim gate on every retry, and its recovery
+        // secrets must remain journaled when that gate refuses.
+        let (cfg, mut rec, sig) = unit_settle_setup();
+        unit_live_funded_record(&mut rec);
+        rec.live_claim_presig_issued = true;
+        rec.journal_phase = SwapPhase::BtcClaimed;
+        let dir = unit_temp_dir("funded-btcclaimed-retry");
+        let mut st = MakerSwapState::new_with_live(cfg, unit_live(&dir, None));
+        let id = [0xC6u8; 32];
+        st.persist_record(&id, &rec, SwapPhase::BtcClaimed)
+            .expect("persist claimed");
+        st.records.insert(id, rec);
+        let state = unit_state_arc(st);
+        let resp = unit_dispatch(
+            &state,
+            "POST /swap/settle HTTP/1.1",
+            &format!(
+                r#"{{"swap_id":"{}","bip340_sig":"{}"}}"#,
+                hex::encode(&id),
+                hex::encode(&sig)
+            ),
+            None,
+        );
+        assert!(
+            resp.starts_with("HTTP/1.1 503") && resp.contains("live bitcoind RPC"),
+            "funded settle retry without a live claim check must refuse, got: {resp}"
+        );
+        let loaded = unit_journal_load(&dir, &id);
+        assert_eq!(loaded.phase, SwapPhase::BtcClaimed);
+        assert!(
+            loaded.secrets.xmr_spend_share_le.is_some(),
+            "recovery secrets must remain journaled"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settle_requires_live_claim_classification() {
+        // Mutation pin for every funding-evidence arm of the
+        // settle gate (SECURITY-CHECKLIST B.12): dropping any arm
+        // must fail here.
+        let mut rec = dummy_record("token-classify");
+        assert!(!settle_requires_live_claim(&rec), "proposed offline swap");
+        rec.journal_phase = SwapPhase::BtcClaimed;
+        assert!(!settle_requires_live_claim(&rec), "offline BtcClaimed");
+        rec.live_claim_presig_issued = true;
+        assert!(settle_requires_live_claim(&rec), "funded BtcClaimed via presig");
+        rec.live_claim_presig_issued = false;
+        rec.btc_funding_broadcast = true;
+        assert!(settle_requires_live_claim(&rec), "funded BtcClaimed via broadcast");
+        rec.btc_funding_broadcast = false;
+        for phase in [
+            SwapPhase::BtcBroadcastPending,
+            SwapPhase::BtcFunded,
+            SwapPhase::XmrFunded,
+        ] {
+            rec.journal_phase = phase;
+            assert!(settle_requires_live_claim(&rec), "funded phase {phase:?}");
+        }
+        rec.journal_phase = SwapPhase::Proposed;
+        rec.btc_funding_broadcast = true;
+        assert!(settle_requires_live_claim(&rec), "broadcast before phase advance");
+        rec.btc_funding_broadcast = false;
+        rec.journal_phase = SwapPhase::XmrSwept;
+        assert!(!settle_requires_live_claim(&rec), "offline swept duplicate");
+    }
+
+    #[test]
     fn terminal_persist_keeps_recovery_secrets_without_confirmed_spend_proof() {
         // c95f60e2 B-1 / wipe invariant: reaching a terminal phase
         // alone never wipes journaled recovery secrets; only a
@@ -8032,7 +8158,8 @@ mod auth_and_funding_tests {
         let mut st = MakerSwapState::new_with_live(test_cfg(), unit_live(&dir, None));
         let kept_id = [0xC3u8; 32];
         let wiped_id = [0xC4u8; 32];
-        for id in [kept_id, wiped_id] {
+        let offline_id = [0xC7u8; 32];
+        for id in [kept_id, wiped_id, offline_id] {
             let mut rec = dummy_record("token-wipe");
             st.persist_record(&id, &rec, SwapPhase::BtcClaimed).expect("persist claimed");
             rec.journal_phase = SwapPhase::BtcClaimed;
@@ -8057,6 +8184,19 @@ mod auth_and_funding_tests {
         let wiped = unit_journal_load(&dir, &wiped_id);
         assert_eq!(wiped.phase, SwapPhase::XmrSwept);
         assert!(wiped.secrets.is_empty(), "confirmed spend proof must wipe recovery secrets");
+        // A completed sweep of a swap that never had live BTC
+        // funding has no spend to prove, so its terminal persist
+        // wipes too; the settle handler selects this only when
+        // `settle_requires_live_claim` is false.
+        st.transition_and_persist(
+            &offline_id,
+            SwapPhase::XmrSwept,
+            PersistScrub::SweptWithoutLiveFunding,
+        )
+        .expect("terminal persist after offline sweep");
+        let offline = unit_journal_load(&dir, &offline_id);
+        assert_eq!(offline.phase, SwapPhase::XmrSwept);
+        assert!(offline.secrets.is_empty(), "offline swept persist must wipe recovery secrets");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
