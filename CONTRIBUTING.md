@@ -120,6 +120,11 @@ the Rust workspace, tooling, or documentation:
 - **`doc/mastercoin/`:** Canonical protocol specifications and audits (indexed
   in [`doc/mastercoin/README.md`](doc/mastercoin/README.md)).
 
+Look for issues labeled
+[`good first issue`](https://github.com/mastercoin-MSC/mastercoin-core/labels/good%20first%20issue)
+or [`help wanted`](https://github.com/mastercoin-MSC/mastercoin-core/labels/help%20wanted)
+if you want a well-scoped starting task.
+
 ### Why C++ and Rust
 
 - **C++ node and L1 consensus.** The node and its existing mainnet L1
@@ -143,11 +148,6 @@ the Rust workspace, tooling, or documentation:
   `unsafe` code and FFI boundaries still need care. That is why
   fund-handling changes need independent QA and negative tests showing that
   invalid or unauthorized operations are refused.
-
-Look for issues labeled
-[`good first issue`](https://github.com/mastercoin-MSC/mastercoin-core/labels/good%20first%20issue)
-or [`help wanted`](https://github.com/mastercoin-MSC/mastercoin-core/labels/help%20wanted)
-if you want a well-scoped starting task.
 
 Building
 --------
