@@ -118,7 +118,7 @@ pre-activation default. The MetaDEx also trades any pair (since block
 
 MSC's fixed supply (~619k units, concentrated among 2013–2015 early
 holders) is what makes it a natural bond asset (use 1) and gives the
-operator bonds in use 3 a curated anti-Sybil bootstrap: early operators
+operator bonds in use 2 a curated anti-Sybil bootstrap: early operators
 either acquire MSC OTC from existing holders or are co-bonded /
 underwritten by an existing holder who locks MSC at a dedicated (or
 explicitly share-capped) `bond_address` with a cryptographic bond-key delegation
@@ -140,7 +140,7 @@ Optionality is the maintainer's stated policy direction going
 forward (Discussion #315; the Send-To-Owners fee's removal decided
 30 Dec 2026): no new MSC use should be a requirement the protocol
 imposes. That is a forward policy, not a description of the live
-rules today — the Send-To-Owners fee (use 2) remains a live MSC
+rules today — the Send-To-Owners fee (use 3) remains a live MSC
 requirement until the removal consensus change ships and activates
 (no activation date or block height yet). Beyond the options the
 protocol offers no functional reason to buy MSC.
