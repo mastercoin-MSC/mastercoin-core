@@ -325,10 +325,11 @@ fn note_commitment(
     .to_bytes()
 }
 
-/// Shared intake, sync, and restore checks. Unspent notes must sit at
-/// their claimed leaf and open to this wallet. Spent notes may be absent
-/// after a pre-landing sync or reorg; they still cannot be zero-amount or
-/// duplicated, and a later sync recovers them by recomputed commitment.
+/// Shared intake, sync, and restore checks. Unspent positive notes must
+/// sit at their claimed leaf and open to this wallet. Spent notes may be
+/// absent after a pre-landing sync or reorg. Zero-amount notes are the
+/// sender's dummy outputs: sync leaves them unchanged, and serialize plus
+/// restore keep them without requiring tree membership.
 fn validate_notes_against_tree(
     network: LedgerNetwork,
     pk_hash: StarkDigest,
@@ -341,15 +342,12 @@ fn validate_notes_against_tree(
         }
     }
     for (i, note) in notes.iter().enumerate() {
-        if note.amount == 0 {
-            return Err("zero-amount note".into());
-        }
         if notes[..i].iter().any(|prev| {
             prev.asset == note.asset && prev.amount == note.amount && prev.salt == note.salt
         }) {
             return Err("duplicate note".into());
         }
-        if note.spent {
+        if note.amount == 0 || note.spent {
             continue;
         }
         if note.leaf >= leaves.len() {
@@ -670,7 +668,7 @@ pub fn sync_view_from_wal(
     let mut absent_spent_notes: Vec<usize> = Vec::new();
     for (idx, n) in candidate_notes.iter().enumerate() {
         if n.amount == 0 {
-            return Err("zero-amount note".into());
+            continue;
         }
         let expected_cm = note_commitment(state.network, my_pk, n);
         let nf = note_nullifier(state.network, &state.seed, n);
@@ -1124,6 +1122,41 @@ mod tests {
         assert_eq!(view.notes.len(), before_notes);
         assert_eq!(view.unspent_balance(ASSET_MSC), 50_000_000);
         assert_round_trip(&view);
+    }
+
+    #[test]
+    fn zero_amount_notes_survive_sync_serialize_and_restore() {
+        let seed = [0x11u8; 32];
+        let mut view = PrivateViewState::from_seed(LedgerNetwork::Signet, seed).unwrap();
+        let pk = view.stark_keypair().1;
+        let salt = salt_from(1);
+        let packet = packet_for_note(LedgerNetwork::Signet, pk, ASSET_MSC, 50_000_000, salt, &[]);
+        view.import_packet(&packet, true).unwrap();
+        view.notes.push(PrivateNote {
+            asset: ASSET_MSC,
+            amount: 0,
+            salt: salt_from(4),
+            leaf: 1,
+            spent: false,
+            confirmed: false,
+        });
+
+        let cm = commitment_of(&view, 50_000_000, salt);
+        view.sync_from_wal_file(&wal_shield(cm, canonical_digest(0x41)))
+            .expect("sync must keep the sender's zero-amount dummy notes");
+        assert_eq!(view.notes.len(), 2);
+        assert_eq!(view.notes[1].amount, 0);
+        assert_eq!(view.unspent_balance(ASSET_MSC), 50_000_000);
+
+        let saved = view.serialize_notes();
+        assert!(saved.contains("note=1,0,"));
+        let mut restored = PrivateViewState::from_seed(LedgerNetwork::Signet, seed).unwrap();
+        restored
+            .restore_notes(&saved)
+            .expect("zero-amount notes must restore with the rest of the record");
+        assert_eq!(restored.notes.len(), 2);
+        assert_eq!(restored.notes[1].amount, 0);
+        assert_eq!(restored.unspent_balance(ASSET_MSC), 50_000_000);
     }
 
     #[test]
