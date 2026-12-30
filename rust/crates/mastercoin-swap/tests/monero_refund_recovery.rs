@@ -71,6 +71,13 @@ impl MockMoneroRpc {
                         reqs_bg.lock().unwrap().push(req.clone());
                         let body = if req.contains(r#""get_height""#) {
                             r#"{"id":"0","jsonrpc":"2.0","result":{"height":1543210}}"#.to_string()
+                        } else if req.contains(r#""get_address""#) {
+                            // Lock-opening verification reads the
+                            // connected wallet's own network from its
+                            // primary address.
+                            format!(
+                                r#"{{"id":"0","jsonrpc":"2.0","result":{{"address":"{lock_addr}"}}}}"#
+                            )
                         } else if req.contains(r#""get_transfers""#) {
                             format!(
                                 r#"{{"id":"0","jsonrpc":"2.0","result":{{"in":[{{"txid":"aa11bb22cc33dd44ee55ff6677889900aa11bb22cc33dd44ee55ff6677889900","amount":{amount_piconero},"confirmations":{confirmations},"address":"{lock_addr}"}}]}}}}"#

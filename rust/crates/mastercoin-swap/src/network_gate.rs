@@ -9,8 +9,10 @@
 use mastercoin_shielded::subaddress::ShieldedNetwork;
 
 use crate::adapter::evm::chain_by_id;
+use crate::adapter::evm_rpc::EvmRpcClient;
 use crate::adapter::solana::SolanaCluster;
 use crate::btc_rpc::BitcoinRpcClient;
+use crate::ln_leg::{LightningNetwork, LightningRpcClient};
 use crate::monero_leg::{monero_network_from_address, MoneroNetwork, MoneroWalletRpcClient};
 use crate::swap_leg::SwapError;
 use crate::taproot_leg::TaprootNetwork;
@@ -83,6 +85,86 @@ pub fn ensure_evm_chain_allowed_for_new_swap(chain_id: u64) -> Result<(), SwapEr
         return Err(refusal(format!(
             "EVM chain {} (chain_id {chain_id}) is mainnet",
             chain.name
+        )));
+    }
+    Ok(())
+}
+
+/// Verify the connected EVM node's actual chain for a new swap via
+/// `eth_chainId`: a mainnet (or unknown) chain is refused, a chain
+/// that differs from `expected_chain_id` is refused, and any failure
+/// to verify is fail-closed. Signed EVM transactions bind the
+/// chain id they were built for, so without this check an adapter
+/// configured for a testnet could be pointed at a mainnet node and
+/// broadcast there.
+pub fn verify_evm_rpc_chain_id(
+    client: &EvmRpcClient,
+    expected_chain_id: u64,
+) -> Result<(), SwapError> {
+    ensure_evm_chain_allowed_for_new_swap(expected_chain_id)?;
+    let actual = client.eth_chain_id().map_err(|e| {
+        refusal(format!(
+            "cannot verify connected EVM node chain at {}: {e}",
+            client.url
+        ))
+    })?;
+    let actual_chain = chain_by_id(actual).ok_or_else(|| {
+        refusal(format!(
+            "connected EVM node at {} reported unknown chain_id {actual}",
+            client.url
+        ))
+    })?;
+    if actual_chain.mainnet {
+        return Err(refusal(format!(
+            "connected EVM node at {} is on mainnet chain {} (chain_id {actual})",
+            client.url, actual_chain.name
+        )));
+    }
+    if actual != expected_chain_id {
+        return Err(SwapError::InvalidState(format!(
+            "connected EVM node at {} is on chain_id {actual}, which does not match the configured EVM chain_id {expected_chain_id}",
+            client.url
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse a new Lightning lock on mainnet.
+pub fn ensure_ln_network_allowed_for_new_swap(
+    network: LightningNetwork,
+) -> Result<(), SwapError> {
+    if network == LightningNetwork::Mainnet {
+        return Err(refusal("Lightning network is mainnet".to_string()));
+    }
+    Ok(())
+}
+
+/// Verify the connected Lightning node's actual network for a new
+/// swap via `getinfo`: a mainnet node is refused, a network that
+/// differs from `expected` is refused, and any failure to verify
+/// (including a node that reports no recognizable network) is
+/// fail-closed.
+pub fn verify_ln_rpc_network(
+    client: &LightningRpcClient,
+    expected: LightningNetwork,
+) -> Result<(), SwapError> {
+    ensure_ln_network_allowed_for_new_swap(expected)?;
+    let actual = client.node_network().map_err(|e| {
+        refusal(format!(
+            "cannot verify connected LN node network at {}: {e}",
+            client.endpoint
+        ))
+    })?;
+    if actual == LightningNetwork::Mainnet {
+        return Err(refusal(format!(
+            "connected LN node at {} is on mainnet",
+            client.endpoint
+        )));
+    }
+    if actual != expected {
+        return Err(SwapError::InvalidState(format!(
+            "connected LN node at {} is on network {actual:?}, which does not match the configured Lightning network {expected:?}",
+            client.endpoint
         )));
     }
     Ok(())
@@ -468,6 +550,39 @@ mod tests {
             MoneroNetwork::Stagenet
         );
         assert!(ensure_xmr_address_allowed_for_new_swap("not-an-address").is_err());
+    }
+
+    #[test]
+    fn ln_gate_and_node_network_names() {
+        use crate::ln_leg::ln_network_from_node_name;
+
+        let err = ensure_ln_network_allowed_for_new_swap(LightningNetwork::Mainnet)
+            .expect_err("mainnet LN must refuse new swaps")
+            .to_string();
+        assert!(err.contains(NEW_MAINNET_SWAP_REFUSAL), "{err}");
+        for net in [
+            LightningNetwork::Testnet,
+            LightningNetwork::Signet,
+            LightningNetwork::Regtest,
+        ] {
+            assert!(ensure_ln_network_allowed_for_new_swap(net).is_ok());
+        }
+        // LND names and CLN's `bitcoin` mainnet both map; anything
+        // else is unrecognized and fails closed at verification.
+        assert_eq!(
+            ln_network_from_node_name("mainnet"),
+            Some(LightningNetwork::Mainnet)
+        );
+        assert_eq!(
+            ln_network_from_node_name("bitcoin"),
+            Some(LightningNetwork::Mainnet)
+        );
+        assert_eq!(
+            ln_network_from_node_name("signet"),
+            Some(LightningNetwork::Signet)
+        );
+        assert_eq!(ln_network_from_node_name("bogusnet"), None);
+        assert_eq!(ln_network_from_node_name(""), None);
     }
 
     #[test]

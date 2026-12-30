@@ -593,12 +593,9 @@ fn test_usdt_missing_bool_return_and_fee_on_transfer_short_deposit() {
         )
         .is_err());
 
-    // 3. Fee-on-transfer short deposit: this fixture is Ethereum
-    //    mainnet, so the lock is now refused even earlier — new
-    //    mainnet swaps are refused until external audit, before any
-    //    approve/lock broadcast the (still enforced, post-audit)
-    //    exact balanceOf-delta check could observe. Zero transactions
-    //    may be sent either way.
+    // 3a. Dedicated mainnet assertion: the Ethereum-mainnet lock
+    //     above is refused at the new-mainnet-swap gate before any
+    //     approve/lock broadcast. Zero transactions may be sent.
     let raw_before = evm_state.lock().unwrap().raw_txs_sent;
     let fot_err = evm_depositor_lock_asset_at_time(&adapter, &bundle, now)
         .expect_err("mainnet lock must refuse before any broadcast");
@@ -610,6 +607,51 @@ fn test_usdt_missing_bool_return_and_fee_on_transfer_short_deposit() {
     );
     assert_eq!(evm_state.lock().unwrap().raw_txs_sent, raw_before);
 
+    // 3b. The same 1% fee-on-transfer trap on Ethereum Sepolia
+    //     (11155111) with a signet BTC leg, so the lock actually
+    //     broadcasts and the exact post-lock balanceOf-delta check
+    //     (`verify_erc20_balance_delta`) is what refuses the short
+    //     deposit: 99_000_000 arrived, 100_000_000 was promised.
+    let evm_state = Arc::new(Mutex::new(AdversarialEvmState {
+        chain_id: 11155111,
+        block_number: 21_000_000,
+        block_timestamp: now,
+        escrow_code: b"\x60\x80\x60\x40\x52MastercoinXmrEvmSwap:v1:immutable".to_vec(),
+        stage: 2,
+        token_decimals: 6,
+        fee_on_transfer_bps: 100, // 1% fee-on-transfer trap!
+        allowance: 100_000_000,
+        transfer_call_return: Vec::new(),
+        ..Default::default()
+    }));
+    let evm_srv = spawn_adversarial_evm(evm_state.clone());
+    let (alice_sk, _, _, _, _, t_sk, mut terms) =
+        make_btc_evm_fixture(11155111, ETHEREUM_USDT, now);
+    terms.btc_network = TaprootNetwork::Signet;
+    let t_pt = mul_g_ct(t_sk);
+    let bundle = derive_btc_evm_lock_bundle_at_time(&terms, t_pt, r_pt, now).unwrap();
+    let code_hash = keccak256(&evm_state.lock().unwrap().escrow_code);
+    let adapter = EvmAdapter::new(11155111, format!("http://{}", evm_srv.addr), [0xEE; 20])
+        .unwrap()
+        .with_signer_sk(alice_sk)
+        .with_expected_escrow_code_hash(code_hash);
+    let raw_before = evm_state.lock().unwrap().raw_txs_sent;
+    let fot_err = evm_depositor_lock_asset_at_time(&adapter, &bundle, now)
+        .expect_err("fee-on-transfer short deposit must refuse at the balanceOf-delta check");
+    let fot_err = fot_err.to_string();
+    assert!(
+        fot_err.contains("fee-on-transfer") && fot_err.contains("balanceOf delta"),
+        "short deposit must fail at verify_erc20_balance_delta, got: {fot_err}"
+    );
+    assert!(
+        !fot_err.contains("refuse new mainnet swaps"),
+        "Sepolia lock must reach the delta check, not the mainnet gate: {fot_err}"
+    );
+    // The lock broadcast happened (the delta check is post-lock by
+    // construction) and the mock escrow really holds only 99%.
+    assert!(evm_state.lock().unwrap().raw_txs_sent > raw_before);
+    assert_eq!(evm_state.lock().unwrap().escrow_token_balance, 99_000_000);
+
     // 4. Bob's side also refuses to fund BTC against an underfunded escrow (99M < 100M) -> 0 BTC sent!
     let btc_sends = Arc::new(Mutex::new(0usize));
     let btc_sends_bg = btc_sends.clone();
@@ -620,7 +662,7 @@ fn test_usdt_missing_bool_return_and_fee_on_transfer_short_deposit() {
     let btc_rpc = BitcoinRpcClient::new(btc_srv.addr.clone());
     let fake_handle = mastercoin_swap::adapter::evm::EvmLockHandle {
         swap_id: mastercoin_swap::adapter::evm_rpc::compute_evm_swap_id(
-            1,
+            11155111,
             &[0xEE; 20],
             &mastercoin_swap::adapter::evm_rpc::EvmSwapTuple {
                 depositor: bundle.evm_params.depositor,

@@ -174,7 +174,13 @@ fn start_mock_monero_rpc(lock_addr: String, amount_piconero: u64, confirmations:
                     let mut buf = [0u8; 4096];
                     let n = stream.read(&mut buf).unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]);
-                    let body = if req.contains(r#""get_transfers""#) {
+                    let body = if req.contains(r#""get_address""#) {
+                        // Lock-opening verification reads the connected
+                        // wallet's own network from its primary address.
+                        format!(
+                            r#"{{"id":"0","jsonrpc":"2.0","result":{{"address":"{lock_addr}"}}}}"#
+                        )
+                    } else if req.contains(r#""get_transfers""#) {
                         format!(
                             r#"{{"id":"0","jsonrpc":"2.0","result":{{"in":[{{"txid":"1122334455667788990011223344556677889900112233445566778899001122","amount":{amount_piconero},"confirmations":{confirmations},"address":"{lock_addr}"}}]}}}}"#
                         )

@@ -650,6 +650,9 @@ impl CounterpartySettlementAdapter for SolanaAdapter {
         // Signalling ready is part of opening a new swap, so it carries
         // the same new-swap refusal (including connected-node genesis
         // verification) as funding. Claim/refund stay ungated.
+        ensure_solana_cluster_allowed_for_new_swap(self.cluster)?;
+        ensure_solana_cluster_allowed_for_new_swap(p.cluster)?;
+        ensure_xmr_network_allowed_for_new_swap(p.monero_network)?;
         self.validate_params(p)?;
         let rpc = self.rpc();
         verify_solana_rpc_genesis(&rpc, self.cluster)?;

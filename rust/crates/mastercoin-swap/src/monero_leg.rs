@@ -12,6 +12,7 @@ use std::sync::atomic::{compiler_fence, Ordering};
 use mastercoin_wire::hex;
 
 use crate::dleq::{ed_add_mod_l, ed_mul_g_ct, ed_point_to_bytes, ed_reduce_mod_l, U256};
+use crate::network_gate::{ensure_xmr_network_allowed_for_new_swap, verify_xmr_rpc_network};
 use crate::swap_leg::{ClaimArtifact, LockReceipt, RefundArtifact, SwapError, SwapLeg};
 
 // ---------------------------------------------------------------------------
@@ -950,10 +951,19 @@ impl SwapLeg for MoneroAdapterLeg {
     }
 
     fn lock_address(&self) -> Result<String, SwapError> {
+        // Opening a new swap: a mainnet lock address must never be
+        // handed out as a funding target. Claim/refund of existing
+        // locks do not pass through here.
+        ensure_xmr_network_allowed_for_new_swap(self.network)?;
         Ok(self.lock_standard_address())
     }
 
     fn verify_lock(&self, expected_amount: u64) -> Result<LockReceipt, SwapError> {
+        ensure_xmr_network_allowed_for_new_swap(self.network)?;
+        // The configured network alone does not bind the connected
+        // wallet: verify its actual network before crediting any
+        // transfer it reports for a new swap.
+        verify_xmr_rpc_network(&self.rpc, self.network)?;
         let lock_addr = self.lock_standard_address();
         let transfers = self.rpc.get_incoming_transfers()?;
         // Find an unencumbered (unlock_time == 0, !double_spend_seen, not abnormally locked)

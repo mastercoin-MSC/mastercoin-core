@@ -161,9 +161,11 @@ impl MockLndServer {
                                 )
                             }
                         } else if req_line.starts_with("GET /v1/getinfo") {
-                            format!(r#"{{"block_height":{}}}"#, st.block_height)
+                            // A signet node: lock-opening verification
+                            // reads the node's own network from here.
+                            format!(r#"{{"block_height":{},"chains":[{{"chain":"bitcoin","network":"signet"}}]}}"#, st.block_height)
                         } else if req_line.starts_with("POST /v1/getinfo") {
-                            format!(r#"{{"blockheight":{}}}"#, st.block_height)
+                            format!(r#"{{"blockheight":{},"network":"signet"}}"#, st.block_height)
                         } else if req_line.starts_with("POST /v1/listinvoices") {
                             // CLN lookup path; tests drive it via raw_override.
                             st.raw_override.clone().unwrap_or_else(|| "{}".to_string())
@@ -253,13 +255,16 @@ fn test_bolt11_roundtrip_and_tamper_rejection() {
 fn test_lightning_swap_leg_submarine_claim_and_cancel_refund() {
     let preimage = sha256(b"ln-submarine-secret");
     let payment_hash = sha256(&preimage);
-    let inv = build_bolt11_invoice(LightningNetwork::Mainnet, 100_000, now_unix(), &payment_hash, 3600);
+    // Signet: lock-opening paths refuse mainnet (new mainnet swaps
+    // are refused until external audit); claim/cancel below are
+    // network-agnostic and keep their assertions unchanged.
+    let inv = build_bolt11_invoice(LightningNetwork::Signet, 100_000, now_unix(), &payment_hash, 3600);
 
     let st = Arc::new(Mutex::new(MockLndState::new("OPEN", 0, inv.clone())));
     let srv = MockLndServer::start(st.clone());
 
     let leg = LightningSwapLeg {
-        network: LightningNetwork::Mainnet,
+        network: LightningNetwork::Signet,
         bolt11_invoice: inv.clone(),
         expected_payment_hash: payment_hash,
         rpc: LightningRpcClient::lnd(srv.addr.clone()).with_macaroon_hex("deadbeef"),
@@ -306,11 +311,11 @@ fn test_verify_lock_rejects_underpayment_despite_full_invoice_amount() {
     // paid.max(invoice) logic verified this as locked; it must fail closed.
     let preimage = sha256(b"ln-underpayment-secret");
     let payment_hash = sha256(&preimage);
-    let inv = build_bolt11_invoice(LightningNetwork::Mainnet, 100_000, now_unix(), &payment_hash, 3600);
+    let inv = build_bolt11_invoice(LightningNetwork::Signet, 100_000, now_unix(), &payment_hash, 3600);
     let st = Arc::new(Mutex::new(MockLndState::new("ACCEPTED", 50_000, inv.clone())));
     let srv = MockLndServer::start(st.clone());
     let leg = LightningSwapLeg {
-        network: LightningNetwork::Mainnet,
+        network: LightningNetwork::Signet,
         bolt11_invoice: inv,
         expected_payment_hash: payment_hash,
         rpc: LightningRpcClient::lnd(srv.addr.clone()),
@@ -328,7 +333,7 @@ fn test_lookup_invoice_memo_cannot_spoof_settled_state() {
     // as Open (exact `state` field only), and verify_lock must refuse it.
     let preimage = sha256(b"ln-memo-spoof-secret");
     let payment_hash = sha256(&preimage);
-    let inv = build_bolt11_invoice(LightningNetwork::Mainnet, 100_000, now_unix(), &payment_hash, 3600);
+    let inv = build_bolt11_invoice(LightningNetwork::Signet, 100_000, now_unix(), &payment_hash, 3600);
     let mut state = MockLndState::new("OPEN", 100_000, inv.clone());
     state.raw_override = Some(format!(
         r#"{{"r_hash":"{}","payment_request":"{}","memo":"SETTLED","state":"OPEN","amt_paid_sat":"100000"}}"#,
@@ -338,7 +343,7 @@ fn test_lookup_invoice_memo_cannot_spoof_settled_state() {
     let st = Arc::new(Mutex::new(state));
     let srv = MockLndServer::start(st.clone());
     let leg = LightningSwapLeg {
-        network: LightningNetwork::Mainnet,
+        network: LightningNetwork::Signet,
         bolt11_invoice: inv,
         expected_payment_hash: payment_hash,
         rpc: LightningRpcClient::lnd(srv.addr.clone()),
@@ -355,7 +360,7 @@ fn test_lookup_invoice_memo_cannot_spoof_settled_state() {
 fn cln_leg_with_raw(raw: String, secret: &[u8]) -> (LightningSwapLeg, MockLndServer) {
     let preimage = sha256(secret);
     let payment_hash = sha256(&preimage);
-    let inv = build_bolt11_invoice(LightningNetwork::Mainnet, 100_000, now_unix(), &payment_hash, 3600);
+    let inv = build_bolt11_invoice(LightningNetwork::Signet, 100_000, now_unix(), &payment_hash, 3600);
     let raw = raw
         .replace("{HASH}", &hex::encode(&payment_hash))
         .replace("{INV}", &inv);
@@ -364,7 +369,7 @@ fn cln_leg_with_raw(raw: String, secret: &[u8]) -> (LightningSwapLeg, MockLndSer
     let st = Arc::new(Mutex::new(state));
     let srv = MockLndServer::start(st);
     let leg = LightningSwapLeg {
-        network: LightningNetwork::Mainnet,
+        network: LightningNetwork::Signet,
         bolt11_invoice: inv,
         expected_payment_hash: payment_hash,
         rpc: LightningRpcClient::cln(srv.addr.clone()),
@@ -416,7 +421,7 @@ fn test_lnd_verify_lock_missing_amt_paid_fails_closed_despite_value() {
     // `value`. The face amount must not substitute for payment.
     let preimage = sha256(b"lnd-missing-amt-paid-secret");
     let payment_hash = sha256(&preimage);
-    let inv = build_bolt11_invoice(LightningNetwork::Mainnet, 100_000, now_unix(), &payment_hash, 3600);
+    let inv = build_bolt11_invoice(LightningNetwork::Signet, 100_000, now_unix(), &payment_hash, 3600);
     let mut state = MockLndState::new("ACCEPTED", 100_000, inv.clone());
     state.raw_override = Some(format!(
         r#"{{"r_hash":"{}","payment_request":"{}","state":"ACCEPTED","value":"100000"}}"#,
@@ -426,7 +431,7 @@ fn test_lnd_verify_lock_missing_amt_paid_fails_closed_despite_value() {
     let st = Arc::new(Mutex::new(state));
     let srv = MockLndServer::start(st);
     let leg = LightningSwapLeg {
-        network: LightningNetwork::Mainnet,
+        network: LightningNetwork::Signet,
         bolt11_invoice: inv,
         expected_payment_hash: payment_hash,
         rpc: LightningRpcClient::lnd(srv.addr.clone()),
@@ -444,11 +449,11 @@ fn test_verify_lock_rejects_already_settled_invoice_replay() {
     // longer be cancelled; crediting it as a fresh lock is a replay.
     let preimage = sha256(b"ln-settled-replay-secret");
     let payment_hash = sha256(&preimage);
-    let inv = build_bolt11_invoice(LightningNetwork::Mainnet, 100_000, now_unix(), &payment_hash, 3600);
+    let inv = build_bolt11_invoice(LightningNetwork::Signet, 100_000, now_unix(), &payment_hash, 3600);
     let st = Arc::new(Mutex::new(MockLndState::new("SETTLED", 100_000, inv.clone())));
     let srv = MockLndServer::start(st);
     let leg = LightningSwapLeg {
-        network: LightningNetwork::Mainnet,
+        network: LightningNetwork::Signet,
         bolt11_invoice: inv,
         expected_payment_hash: payment_hash,
         rpc: LightningRpcClient::lnd(srv.addr.clone()),
@@ -467,13 +472,13 @@ fn test_verify_lock_rejects_htlc_expiring_inside_safety_margin() {
     // counterparty leg locks. Must fail closed.
     let preimage = sha256(b"ln-low-htlc-expiry-secret");
     let payment_hash = sha256(&preimage);
-    let inv = build_bolt11_invoice(LightningNetwork::Mainnet, 100_000, now_unix(), &payment_hash, 3600);
+    let inv = build_bolt11_invoice(LightningNetwork::Signet, 100_000, now_unix(), &payment_hash, 3600);
     let mut state = MockLndState::new("ACCEPTED", 100_000, inv.clone());
     state.htlc_expiry_height = 800_010;
     let st = Arc::new(Mutex::new(state));
     let srv = MockLndServer::start(st);
     let leg = LightningSwapLeg {
-        network: LightningNetwork::Mainnet,
+        network: LightningNetwork::Signet,
         bolt11_invoice: inv,
         expected_payment_hash: payment_hash,
         rpc: LightningRpcClient::lnd(srv.addr.clone()),
@@ -490,11 +495,11 @@ fn test_verify_lock_rejects_expired_bolt11_and_zero_expected() {
     let preimage = sha256(b"ln-expired-invoice-secret");
     let payment_hash = sha256(&preimage);
     // Timestamp long past with a 60-second expiry.
-    let inv = build_bolt11_invoice(LightningNetwork::Mainnet, 100_000, 1_600_000_000, &payment_hash, 60);
+    let inv = build_bolt11_invoice(LightningNetwork::Signet, 100_000, 1_600_000_000, &payment_hash, 60);
     let st = Arc::new(Mutex::new(MockLndState::new("ACCEPTED", 100_000, inv.clone())));
     let srv = MockLndServer::start(st);
     let leg = LightningSwapLeg {
-        network: LightningNetwork::Mainnet,
+        network: LightningNetwork::Signet,
         bolt11_invoice: inv,
         expected_payment_hash: payment_hash,
         rpc: LightningRpcClient::lnd(srv.addr.clone()),
@@ -512,14 +517,14 @@ fn test_verify_lock_rejects_node_invoice_mismatch() {
     // parser, this binding is what authenticates the invoice.
     let preimage = sha256(b"ln-invoice-mismatch-secret");
     let payment_hash = sha256(&preimage);
-    let inv = build_bolt11_invoice(LightningNetwork::Mainnet, 100_000, now_unix(), &payment_hash, 3600);
+    let inv = build_bolt11_invoice(LightningNetwork::Signet, 100_000, now_unix(), &payment_hash, 3600);
     let other_inv =
-        build_bolt11_invoice(LightningNetwork::Mainnet, 100_000, now_unix() - 10, &payment_hash, 7200);
+        build_bolt11_invoice(LightningNetwork::Signet, 100_000, now_unix() - 10, &payment_hash, 7200);
     assert_ne!(inv, other_inv);
     let st = Arc::new(Mutex::new(MockLndState::new("ACCEPTED", 100_000, other_inv)));
     let srv = MockLndServer::start(st);
     let leg = LightningSwapLeg {
-        network: LightningNetwork::Mainnet,
+        network: LightningNetwork::Signet,
         bolt11_invoice: inv,
         expected_payment_hash: payment_hash,
         rpc: LightningRpcClient::lnd(srv.addr.clone()),

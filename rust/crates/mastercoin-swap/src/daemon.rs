@@ -1030,6 +1030,50 @@ impl Drop for MakerSwapRecord {
     }
 }
 
+impl MakerSwapRecord {
+    /// This swap's own asset mode, resolved from its per-swap persisted
+    /// metadata — never from the daemon-wide mode of whatever process
+    /// happens to serve it now. A restarted or `--recovery-only`
+    /// daemon restores swaps of several modes at once while its own
+    /// `asset_mode` comes from a single selected record, so completion
+    /// routes must dispatch through here.
+    ///
+    /// Resolution is fail-closed: journaled shielded metadata wins,
+    /// then journaled Omni metadata, then a record with a Taproot
+    /// claim leg and no Omni metadata is plain `L1Btc`. Only a
+    /// shielded proposal that has not locked yet (no Taproot leg, no
+    /// shielded metadata until `lock_shielded`) falls back to the
+    /// daemon mode, which is the mode it was proposed under in this
+    /// same process.
+    fn effective_asset_mode(&self, daemon_mode: &SwapAssetMode) -> SwapAssetMode {
+        if let Some(meta) = &self.shielded_meta {
+            return SwapAssetMode::ShieldedPool {
+                pool_addr: meta.pool_addr.clone(),
+                asset_id: meta.asset_id,
+                shielded_amount: meta.shielded_amount,
+                // The journal stores the absolute refund epoch, not a
+                // delta; completion routes never read the delta.
+                refund_epoch_delta: match daemon_mode {
+                    SwapAssetMode::ShieldedPool {
+                        refund_epoch_delta, ..
+                    } => *refund_epoch_delta,
+                    _ => 0,
+                },
+            };
+        }
+        if let Some(omni) = self.omni_property {
+            return SwapAssetMode::L1Omni {
+                property_id: omni.property_id,
+                property_amount: omni.property_amount,
+            };
+        }
+        if self.agg_internal_claim {
+            return SwapAssetMode::L1Btc;
+        }
+        daemon_mode.clone()
+    }
+}
+
 /// Shared state for a running `MakerSwapServer`.
 pub struct MakerSwapState {
     pub config: MakerConfig,
@@ -1620,7 +1664,12 @@ impl MakerSwapState {
                 xmr_spend_share_le: Some(rec.maker_xmr_spend_share_le),
             }
         };
-        let omni_property = rec.omni_property.or_else(|| match self.asset_mode {
+        // Fallbacks resolve through the record's own mode, so
+        // re-persisting a restored swap under a daemon started in a
+        // different mode can never stamp another swap's asset
+        // metadata onto it.
+        let effective_mode = rec.effective_asset_mode(&self.asset_mode);
+        let omni_property = rec.omni_property.or_else(|| match effective_mode {
             SwapAssetMode::L1Omni {
                 property_id,
                 property_amount,
@@ -1631,7 +1680,7 @@ impl MakerSwapState {
             _ => existing.as_ref().and_then(|e| e.omni_property),
         });
         let shielded_swap = rec.shielded_meta.clone().or_else(|| match (
-            &self.asset_mode,
+            &effective_mode,
             rec.shielded_swap_id,
             rec.shielded_expected_pool_id,
             rec.shielded_refund_epoch,
@@ -2852,7 +2901,11 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                         Some(msg) => PresigGate::NewFundingRefused(msg),
                         None => match (&rec.btc_funding_txid, rec.btc_funding_vout) {
                         (Some(txid), Some(vout)) => PresigGate::Verify {
-                            asset_mode: st.asset_mode.clone(),
+                            // Per-swap mode: the canonical refund
+                            // sighash must be recomputed over THIS
+                            // swap's asset layout (Omni property if
+                            // journaled), never the serving daemon's.
+                            asset_mode: rec.effective_asset_mode(&st.asset_mode),
                             btc_network: rec.btc_network,
                             btc_internal_xonly: rec.btc_internal_xonly,
                             maker_refund_xonly: rec.btc_refund_xonly,
@@ -3053,10 +3106,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             btc_amount_sats,
         ) = {
             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-            if !matches!(st.asset_mode, SwapAssetMode::L1Btc) {
-                write_error(stream, "400 Bad Request", "maker is not in l1_btc swap mode");
-                return;
-            }
+            let daemon_mode = st.asset_mode.clone();
             let Some(btc_rpc) = st.live.as_ref().and_then(|l| l.btc_rpc.clone()) else {
                 write_error(
                     stream,
@@ -3069,6 +3119,15 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 write_error(stream, "404 Not Found", "unknown swap_id");
                 return;
             };
+            // Per-swap mode (see claim_presig): this BTC-only route
+            // serves records whose own mode is L1Btc.
+            if !matches!(
+                rec.effective_asset_mode(&daemon_mode),
+                SwapAssetMode::L1Btc
+            ) {
+                write_error(stream, "400 Bad Request", "maker is not in l1_btc swap mode");
+                return;
+            }
             let btc_network = rec.btc_network;
             let maker_refund_xonly = rec.btc_refund_xonly;
             let csv_refund_blocks = rec.csv_refund_blocks;
@@ -3236,10 +3295,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             btc_amount_sats,
         ) = {
             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-            if !matches!(st.asset_mode, SwapAssetMode::L1Btc) {
-                write_error(stream, "400 Bad Request", "maker is not in l1_btc swap mode");
-                return;
-            }
+            let daemon_mode = st.asset_mode.clone();
             let Some(btc_rpc) = st.live.as_ref().and_then(|l| l.btc_rpc.clone()) else {
                 write_error(
                     stream,
@@ -3252,6 +3308,15 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 write_error(stream, "404 Not Found", "unknown swap_id");
                 return;
             };
+            // Per-swap mode (see claim_presig): this BTC-only route
+            // serves records whose own mode is L1Btc.
+            if !matches!(
+                rec.effective_asset_mode(&daemon_mode),
+                SwapAssetMode::L1Btc
+            ) {
+                write_error(stream, "400 Bad Request", "maker is not in l1_btc swap mode");
+                return;
+            }
             let btc_amount_sats = rec.btc_amount_sats;
             if rec.claimed {
                 write_error(stream, "409 Conflict", "swap already settled");
@@ -3415,14 +3480,20 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             swap_view_sk_le,
         ) = {
             let st = state.lock().unwrap_or_else(|e| e.into_inner());
-            if !matches!(st.asset_mode, SwapAssetMode::L1Btc) {
-                write_error(stream, "400 Bad Request", "maker is not in l1_btc swap mode");
-                return;
-            }
             let Some(rec) = st.records.get(&swap_id) else {
                 write_error(stream, "404 Not Found", "unknown swap_id");
                 return;
             };
+            // Per-swap mode: a restored L1Btc swap must claim even
+            // when the serving daemon's own mode was selected from a
+            // different (e.g. shielded) swap at recovery startup.
+            if !matches!(
+                rec.effective_asset_mode(&st.asset_mode),
+                SwapAssetMode::L1Btc
+            ) {
+                write_error(stream, "400 Bad Request", "maker is not in l1_btc swap mode");
+                return;
+            }
             if rec.claimed {
                 write_error(stream, "409 Conflict", "swap already settled");
                 return;
@@ -4897,16 +4968,6 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             swap_view_sk_le,
         ) = {
             let st = state.lock().unwrap_or_else(|e| e.into_inner());
-            let SwapAssetMode::ShieldedPool {
-                ref pool_addr,
-                asset_id,
-                shielded_amount,
-                ..
-            } = st.asset_mode
-            else {
-                write_error(stream, "400 Bad Request", "maker is not in shielded swap mode");
-                return;
-            };
             let found = st
                 .records
                 .get_key_value(&query_id)
@@ -4921,18 +4982,22 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 write_error(stream, "404 Not Found", "unknown proposal_id or shielded_swap_id");
                 return;
             };
+            // Per-swap mode: shielded terms saved with the swap win
+            // over the asset mode a later process was started with,
+            // so a restored shielded swap settles even when recovery
+            // selected another swap's mode for the daemon.
+            let SwapAssetMode::ShieldedPool {
+                pool_addr,
+                asset_id,
+                shielded_amount,
+                ..
+            } = rec.effective_asset_mode(&st.asset_mode)
+            else {
+                write_error(stream, "400 Bad Request", "maker is not in shielded swap mode");
+                return;
+            };
             let rec_share_le = rec.maker_xmr_spend_share_le;
             let rec_xmr_network = rec.xmr_network;
-            // Per-swap shielded terms saved with the swap win over the
-            // asset mode a later process was started with.
-            let (pool_addr, asset_id, shielded_amount) = match &rec.shielded_meta {
-                Some(meta) => (
-                    meta.pool_addr.clone(),
-                    meta.asset_id,
-                    meta.shielded_amount,
-                ),
-                None => (pool_addr.clone(), asset_id, shielded_amount),
-            };
             (
                 pkey,
                 rec,

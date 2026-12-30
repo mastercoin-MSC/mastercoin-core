@@ -16,8 +16,8 @@ use mastercoin_swap::daemon::{
 };
 use mastercoin_swap::dleq::{ed_mul_g_ct, ed_point_to_bytes, ed_reduce_mod_l, U256};
 use mastercoin_swap::journal::{
-    SwapJournal, SwapJournalRecord, SwapJournalSecrets, SwapPhase, SwapRole,
-    JOURNAL_SCHEMA_VERSION,
+    OmniJournalMeta, ShieldedJournalMeta, SwapJournal, SwapJournalRecord, SwapJournalSecrets,
+    SwapPhase, SwapRole, JOURNAL_SCHEMA_VERSION,
 };
 use mastercoin_swap::live::resume_swap_from_journal;
 use mastercoin_swap::monero_leg::{
@@ -1118,4 +1118,644 @@ fn maker_server_starts_on_test_network_with_no_wallet_open_xmr_rpc() {
     let quote = client.fetch_quote().expect("quote must succeed on test networks");
     assert_eq!(quote.xmr_network, MoneroNetwork::Stagenet);
     maker.stop();
+}
+
+// ---------------------------------------------------------------------------
+// Per-swap asset-mode dispatch and post-restart claim immutability.
+// A restarted / recovery-only daemon restores every journaled swap with
+// its own terms; completion routes must dispatch on the record's own
+// metadata, never on the single daemon-wide mode a later process was
+// started with (recovery selects that mode from the first funded swap).
+// ---------------------------------------------------------------------------
+
+fn post_operator(addr: &str, path: &str, body: &str) -> String {
+    raw_http(
+        addr,
+        &format!(
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {OPERATOR_TOKEN}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+}
+
+fn recovery_server_with_records(
+    tag: &str,
+    records: Vec<SwapJournalRecord>,
+    mode: SwapAssetMode,
+) -> MakerSwapServer {
+    let journal = SwapJournal::open(unique_temp_dir(tag)).expect("journal");
+    for rec in &records {
+        journal.save(rec).expect("save journaled swap");
+    }
+    let mut backend = live_backend(None, None);
+    backend.journal = Some(journal);
+    let server = MakerSwapServer::start_recovery_only(
+        "127.0.0.1:0",
+        maker_config(records[0].btc_network, records[0].xmr_network),
+        mode,
+        Some(backend),
+        None,
+    )
+    .expect("recovery-only maker must start on mainnet");
+    assert_eq!(
+        server.state.lock().unwrap().active_swap_count(),
+        records.len(),
+        "every journaled swap must hydrate at startup"
+    );
+    server
+}
+
+/// Existing mainnet L1Btc swap whose live claim pre-signature was
+/// already issued over `dest_spk` and a 777-sat fee before the restart.
+fn claim_issued_btc_record(swap_id: [u8; 32], dest_spk: Vec<u8>) -> SwapJournalRecord {
+    let mut rec = mainnet_journal_record();
+    rec.swap_id = swap_id;
+    rec.phase = SwapPhase::Proposed;
+    rec.live_claim_presig_issued = true;
+    rec.btc_claim_dest_spk = Some(dest_spk);
+    rec.btc_claim_fee_sats = Some(777);
+    rec.secrets.btc_internal_sk_be =
+        Some(Scalar::from_be_bytes_mod_n(&sha256(b"mainnet-gate-maker-internal")).to_be_bytes());
+    rec
+}
+
+fn p2tr_spk(byte: u8) -> Vec<u8> {
+    let mut spk = vec![0x51, 0x20];
+    spk.extend_from_slice(&[byte; 32]);
+    spk
+}
+
+#[test]
+fn recovery_only_claim_presig_immutability_survives_restart() {
+    let dest_spk = p2tr_spk(0xaa);
+    let rec = claim_issued_btc_record(sha256(b"claim-issued-restart-swap"), dest_spk.clone());
+    let swap_id = rec.swap_id;
+    let presig_r = hex::encode(&rec.presig.as_ref().unwrap().r_compressed);
+    let mut server = recovery_server_with_records(
+        "mc-mainnet-gate-claim-restart",
+        vec![rec],
+        SwapAssetMode::L1Btc,
+    );
+    let id_hex = hex::encode(&swap_id);
+    let claim = |body: String| post_operator(&server.bind_addr, "/swap/claim_presig", &body);
+
+    // Unauthenticated calls are refused before any of this (401).
+    let body = format!(
+        r#"{{"swap_id":"{id_hex}","btc_claim_dest_spk":"{}"}}"#,
+        hex::encode(&dest_spk)
+    );
+    let unauth = raw_http(
+        &server.bind_addr,
+        &format!(
+            "POST /swap/claim_presig HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            server.bind_addr,
+            body.len()
+        ),
+    );
+    assert!(unauth.contains("401"), "unauthenticated claim must 401: {unauth}");
+
+    // Altered destination after restart: refused, never re-issued.
+    let resp = claim(format!(
+        r#"{{"swap_id":"{id_hex}","btc_claim_dest_spk":"{}","btc_fee_sats":777}}"#,
+        hex::encode(&p2tr_spk(0xbb))
+    ));
+    assert!(
+        resp.contains("409") && resp.contains("already issued"),
+        "altered destination must 409 after restart: {resp}"
+    );
+    // Altered fee after restart: refused too.
+    let resp = claim(format!(
+        r#"{{"swap_id":"{id_hex}","btc_claim_dest_spk":"{}","btc_fee_sats":778}}"#,
+        hex::encode(&dest_spk)
+    ));
+    assert!(
+        resp.contains("409") && resp.contains("already issued"),
+        "altered fee must 409 after restart: {resp}"
+    );
+    // Identical retry that omits the fee re-serves the ORIGINAL
+    // pre-signature (the restarted daemon's default fee is 500, so
+    // this only matches because the journaled 777-sat fee is used).
+    let resp = claim(body);
+    assert!(
+        resp.contains("200") && resp.contains(&presig_r) && resp.contains(&"77".repeat(32)),
+        "identical retry must re-serve the original presig: {resp}"
+    );
+    server.stop();
+}
+
+fn shielded_journal_record(swap_id: [u8; 32]) -> SwapJournalRecord {
+    let mut rec = mainnet_journal_record();
+    rec.swap_id = swap_id;
+    rec.phase = SwapPhase::Proposed;
+    rec.agg_internal_claim = false;
+    rec.taker_refund_xonly = None;
+    rec.secrets.btc_internal_sk_be =
+        Some(Scalar::from_be_bytes_mod_n(&sha256(b"mainnet-gate-maker-internal")).to_be_bytes());
+    rec.shielded_swap = Some(ShieldedJournalMeta {
+        pool_addr: "127.0.0.1:1".to_string(),
+        expected_pool_id: [9u8; 32],
+        shielded_swap_id: sha256(b"mixed-mode-shielded-swap-id"),
+        asset_id: 31,
+        shielded_amount: 123_456,
+        refund_epoch: 10,
+        taker_msc1_address: "msc1mixedmode".to_string(),
+    });
+    rec
+}
+
+#[test]
+fn recovery_only_mixed_mode_records_dispatch_on_per_swap_metadata() {
+    // One journal, two asset modes. Whichever single mode the
+    // recovery daemon happens to start in, BOTH records' completion
+    // routes must reach their own per-swap logic.
+    for (tag, mode) in [
+        (
+            "mc-mainnet-gate-mixed-shielded-first",
+            SwapAssetMode::ShieldedPool {
+                pool_addr: "127.0.0.1:1".to_string(),
+                asset_id: 31,
+                shielded_amount: 123_456,
+                refund_epoch_delta: 4,
+            },
+        ),
+        ("mc-mainnet-gate-mixed-btc-first", SwapAssetMode::L1Btc),
+    ] {
+        let dest_spk = p2tr_spk(0xaa);
+        let btc_rec =
+            claim_issued_btc_record(sha256(b"mixed-mode-btc-swap"), dest_spk.clone());
+        let btc_presig_r = hex::encode(&btc_rec.presig.as_ref().unwrap().r_compressed);
+        let sh_rec = shielded_journal_record(sha256(b"mixed-mode-shielded-swap"));
+        let mut server =
+            recovery_server_with_records(tag, vec![btc_rec, sh_rec.clone()], mode);
+
+        // The L1Btc record's issued claim is re-served even when the
+        // daemon-wide mode is ShieldedPool.
+        let resp = post_operator(
+            &server.bind_addr,
+            "/swap/claim_presig",
+            &format!(
+                r#"{{"swap_id":"{}","btc_claim_dest_spk":"{}"}}"#,
+                hex::encode(&sha256(b"mixed-mode-btc-swap")),
+                hex::encode(&dest_spk)
+            ),
+        );
+        assert!(
+            resp.contains("200") && resp.contains(&btc_presig_r),
+            "L1Btc claim retry must dispatch per-swap: {resp}"
+        );
+        assert!(!resp.contains("not in l1_btc"), "daemon-mode leak: {resp}");
+
+        // The shielded record's settle reaches the (unreachable) pool
+        // read even when the daemon-wide mode is L1Btc: it may fail
+        // on the pool, never on "maker is not in shielded swap mode".
+        let resp = post_operator(
+            &server.bind_addr,
+            "/swap/settle_shielded",
+            &format!(
+                r#"{{"proposal_id":"{}"}}"#,
+                hex::encode(&sh_rec.swap_id)
+            ),
+        );
+        assert!(
+            !resp.contains("maker is not in shielded swap mode"),
+            "shielded settle must dispatch per-swap: {resp}"
+        );
+        assert!(resp.contains("400"), "unreachable pool must 400: {resp}");
+        server.stop();
+    }
+}
+
+#[test]
+fn recovery_only_omni_refund_presig_verified_against_per_swap_omni_sighash() {
+    use mastercoin_swap::omni_leg::OmniPropertyLeg;
+    use mastercoin_swap::taproot_leg::{presign_refund_adaptor, BitcoinTaprootLeg};
+    use mastercoin_wire::tx::OutPoint;
+
+    // Known scalars behind the fixture's x-only keys (valid_xonly is
+    // mul_g of exactly these), so a genuine taker refund pre-signature
+    // can be produced for the journaled record.
+    let internal_xonly = valid_xonly(b"mainnet-gate-internal-xonly");
+    let maker_refund_xonly = valid_xonly(b"mainnet-gate-refund-xonly");
+    let taker_refund_sk =
+        Scalar::from_be_bytes_mod_n(&sha256(b"mainnet-gate-taker-refund-xonly"));
+    let taker_refund_xonly = valid_xonly(b"mainnet-gate-taker-refund-xonly");
+    let t_scalar = Scalar::from_be_bytes_mod_n(&sha256(b"mainnet-gate-t-secp"));
+    // Per-swap maker spend share journaled with the swap; the daemon
+    // derives the adaptor point by reversing it to big-endian.
+    let share_scalar = Scalar::from_be_bytes_mod_n(&sha256(b"mixed-mode-maker-share"));
+    let mut share_le = share_scalar.to_be_bytes();
+    share_le.reverse();
+    let share_point = mul_g_ct(share_scalar);
+
+    // The Omni P2TR+CSV leg refuses its own mainnet form by design,
+    // so this leg is exercised on signet, as in production proposals.
+    let desc = TaprootLockDescriptor::derive_dual_refund(
+        TaprootNetwork::Signet,
+        internal_xonly,
+        maker_refund_xonly,
+        taker_refund_xonly,
+        144,
+    )
+    .expect("derive omni fixture descriptor");
+    let desc_address = desc.address.clone();
+    let desc_output_xonly = desc.output_xonly;
+    let funding_outpoint = OutPoint::from_display_hex(&"aa".repeat(32), 0).unwrap();
+    let refund_dest = p2tr_spk_from(maker_refund_xonly);
+    let dummy_presig = Bip340AdaptorPreSig {
+        r_compressed: valid_compressed(b"mainnet-gate-presig-r"),
+        s_hat: Scalar::from_be_bytes_mod_n(&sha256(b"mainnet-gate-presig-s")).to_be_bytes(),
+        negated_t: false,
+    };
+    let omni_leg = OmniPropertyLeg {
+        property_id: 31,
+        property_amount: 250_00000000,
+        descriptor: desc.clone(),
+        funding_outpoint: funding_outpoint.clone(),
+        funding_btc_sats: 100_000,
+        funding_confirmations: 0,
+        min_confs: 1,
+        claim_dest_script_pubkey: Vec::new(),
+        refund_dest_script_pubkey: refund_dest.clone(),
+        fee_sats: 500,
+        adaptor_point: mul_g_ct(t_scalar),
+        adaptor_presig: dummy_presig.clone(),
+        maker_refund_sk: None,
+        agg_internal_claim: true,
+    };
+    let btc_leg = BitcoinTaprootLeg {
+        descriptor: desc,
+        funding_outpoint,
+        funding_amount_sats: 100_000,
+        funding_confirmations: 0,
+        min_confs: 1,
+        claim_dest_script_pubkey: Vec::new(),
+        refund_dest_script_pubkey: refund_dest,
+        fee_sats: 500,
+        adaptor_point: mul_g_ct(t_scalar),
+        adaptor_presig: dummy_presig,
+        maker_refund_sk: None,
+        agg_internal_claim: true,
+    };
+    assert_ne!(
+        omni_leg.refund_sighash().unwrap(),
+        btc_leg.refund_sighash().unwrap(),
+        "fixture must distinguish the Omni and BTC refund templates"
+    );
+
+    let mut rec = mainnet_journal_record();
+    rec.swap_id = sha256(b"mixed-mode-omni-swap");
+    rec.phase = SwapPhase::Proposed;
+    rec.btc_network = TaprootNetwork::Signet;
+    rec.xmr_network = MoneroNetwork::Stagenet;
+    rec.btc_p2tr_address = desc_address;
+    rec.btc_output_xonly = desc_output_xonly;
+    rec.omni_property = Some(OmniJournalMeta {
+        property_id: 31,
+        property_amount: 250_00000000,
+    });
+    rec.secrets.btc_internal_sk_be =
+        Some(Scalar::from_be_bytes_mod_n(&sha256(b"mainnet-gate-maker-internal")).to_be_bytes());
+    rec.secrets.xmr_spend_share_le = Some(share_le);
+    // Daemon-wide mode is L1Btc: dispatch must still use property 31.
+    let mut server = recovery_server_with_records(
+        "mc-mainnet-gate-mixed-omni",
+        vec![rec],
+        SwapAssetMode::L1Btc,
+    );
+    let id_hex = hex::encode(&sha256(b"mixed-mode-omni-swap"));
+    let submit = |pre: &Bip340AdaptorPreSig| {
+        post_operator(
+            &server.bind_addr,
+            "/swap/refund_presig",
+            &format!(
+                r#"{{"swap_id":"{id_hex}","taker_refund_xonly":"{}","refund_presig_r":"{}","refund_presig_s_hat":"{}","refund_presig_negated_t":{}}}"#,
+                hex::encode(&taker_refund_xonly),
+                hex::encode(&pre.r_compressed),
+                hex::encode(&pre.s_hat),
+                pre.negated_t
+            ),
+        )
+    };
+    // Attack: a genuine taker pre-signature over the plain-BTC refund
+    // sighash must NOT verify for this Omni swap.
+    let btc_sighash_presig = presign_refund_adaptor(
+        taker_refund_sk,
+        share_point,
+        &btc_leg.refund_sighash().unwrap(),
+        &sha256(b"mixed-omni-btc-sighash-nonce"),
+    )
+    .unwrap();
+    let resp = submit(&btc_sighash_presig);
+    assert!(
+        resp.contains("400") && resp.contains("pre-verification"),
+        "BTC-template presig must refuse for an Omni swap: {resp}"
+    );
+    // The valid Omni-template pre-signature is accepted.
+    let omni_presig = presign_refund_adaptor(
+        taker_refund_sk,
+        share_point,
+        &omni_leg.refund_sighash().unwrap(),
+        &sha256(b"mixed-omni-valid-nonce"),
+    )
+    .unwrap();
+    let resp = submit(&omni_presig);
+    assert!(
+        resp.contains("200") && resp.contains("refund_presig_registered"),
+        "valid Omni refund presig must register under an L1Btc daemon: {resp}"
+    );
+    server.stop();
+}
+
+fn p2tr_spk_from(xonly: [u8; 32]) -> Vec<u8> {
+    let mut spk = vec![0x51, 0x20];
+    spk.extend_from_slice(&xonly);
+    spk
+}
+
+// ---------------------------------------------------------------------------
+// Attack tests: public new-swap / funding entry points that must carry
+// the same mainnet refusal as the lock funders, before any RPC or
+// broadcast. Claim/refund of existing swaps stays open (proven by the
+// non-gate error each claim/refund probe still reaches).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn evm_allowance_and_signal_ready_refuse_mainnet_before_any_rpc() {
+    use mastercoin_swap::adapter::evm::{EvmAdapter, EvmLockHandle, EvmLockParams};
+    use mastercoin_swap::adapter::CounterpartySettlementAdapter;
+
+    let params = |chain_id: u64, monero_network: MoneroNetwork| EvmLockParams {
+        chain_id,
+        escrow: [7u8; 20],
+        asset: [8u8; 20],
+        amount_atomic: 1_000_000,
+        monero_network,
+        xmr_amount_piconero: 1,
+        depositor: [1u8; 20],
+        recipient: [2u8; 20],
+        claim_commitment: [3u8; 20],
+        refund_commitment: [4u8; 20],
+        t0: 1_700_000_000,
+        t1: 1_700_100_000,
+        quote_nonce: [5u8; 32],
+    };
+    let handle = EvmLockHandle {
+        swap_id: [6u8; 32],
+        nonce: 1,
+        lock_tx_hash: "0x00".to_string(),
+        lock_block: 1,
+    };
+
+    // approve() funding helper on a mainnet adapter: refused by the
+    // gate, never by the unreachable RPC or a missing signer.
+    for mainnet_id in [42161u64, 1] {
+        let adapter = EvmAdapter::new(mainnet_id, "http://127.0.0.1:1".to_string(), [7u8; 20])
+            .expect("mainnet adapter constructs for existing-swap claim/refund");
+        let err = adapter
+            .ensure_erc20_allowance(&[8u8; 20], 1_000_000)
+            .expect_err("mainnet approve must refuse")
+            .to_string();
+        assert!(err.contains(REFUSAL) && err.contains("is mainnet"), "chain {mainnet_id}: {err}");
+        // setReady() signalling on the same adapter: refused too.
+        let err = adapter
+            .signal_xmr_locked_ready(&params(mainnet_id, MoneroNetwork::Stagenet), &handle)
+            .expect_err("mainnet setReady must refuse")
+            .to_string();
+        assert!(err.contains(REFUSAL) && err.contains("is mainnet"), "chain {mainnet_id}: {err}");
+    }
+
+    // A testnet adapter carrying mainnet params, and testnet params
+    // carrying a mainnet Monero leg, are new mainnet swaps too.
+    let adapter = EvmAdapter::new(421614, "http://127.0.0.1:1".to_string(), [7u8; 20])
+        .expect("testnet adapter constructs");
+    let err = adapter
+        .signal_xmr_locked_ready(&params(42161, MoneroNetwork::Stagenet), &handle)
+        .expect_err("mainnet params on a testnet adapter must refuse")
+        .to_string();
+    assert!(err.contains("is mainnet"), "unexpected error: {err}");
+    let err = adapter
+        .signal_xmr_locked_ready(&params(421614, MoneroNetwork::Mainnet), &handle)
+        .expect_err("mainnet XMR leg must refuse")
+        .to_string();
+    assert!(err.contains("XMR network is mainnet"), "unexpected error: {err}");
+
+    // Connected-node verification: a testnet adapter whose RPC node
+    // actually reports Ethereum mainnet (eth_chainId 0x1) is refused
+    // before any approve/setReady broadcast.
+    let mainnet_node = MockHttpServer::start(|req| {
+        if req.contains(r#""method":"eth_chainId""#) {
+            return r#"{"jsonrpc":"2.0","id":1,"result":"0x1"}"#.to_string();
+        }
+        r#"{"jsonrpc":"2.0","id":1,"result":"0x0"}"#.to_string()
+    });
+    let adapter =
+        EvmAdapter::new(421614, format!("http://{}", mainnet_node.addr), [7u8; 20]).unwrap();
+    let err = adapter
+        .ensure_erc20_allowance(&[8u8; 20], 1_000_000)
+        .expect_err("approve via a connected mainnet node must refuse")
+        .to_string();
+    assert!(
+        err.contains("connected EVM node") && err.contains("mainnet"),
+        "unexpected error: {err}"
+    );
+    let err = adapter
+        .signal_xmr_locked_ready(&params(421614, MoneroNetwork::Stagenet), &handle)
+        .expect_err("setReady via a connected mainnet node must refuse")
+        .to_string();
+    assert!(
+        err.contains("connected EVM node") && err.contains("mainnet"),
+        "unexpected error: {err}"
+    );
+
+    // Claim of an EXISTING mainnet lock is not gated: it still reaches
+    // secret/commitment verification (and fails there), not the gate.
+    let adapter = EvmAdapter::new(1, "http://127.0.0.1:1".to_string(), [7u8; 20]).unwrap();
+    let err = adapter
+        .claim_with_secret_s_b(&params(1, MoneroNetwork::Mainnet), &handle, &[9u8; 32], None)
+        .expect_err("wrong claim secret must refuse")
+        .to_string();
+    assert!(!err.contains(REFUSAL), "existing-swap claim must stay open: {err}");
+}
+
+#[test]
+fn solana_signal_ready_refuses_mainnet_params_before_any_rpc() {
+    use mastercoin_swap::adapter::solana::{
+        SolanaAdapter, SolanaCluster, SolanaLockHandle, SolanaLockParams,
+    };
+    use mastercoin_swap::adapter::CounterpartySettlementAdapter;
+
+    let params = |cluster: SolanaCluster, monero_network: MoneroNetwork| SolanaLockParams {
+        cluster,
+        program_id: [9u8; 32],
+        mint: [8u8; 32],
+        amount_atomic: 1_000_000,
+        monero_network,
+        xmr_amount_piconero: 1,
+        depositor: [1u8; 32],
+        recipient: [2u8; 32],
+        claim_pk_ed: [3u8; 32],
+        refund_pk_ed: [4u8; 32],
+        t0: 1_700_000_000,
+        t1: 1_700_100_000,
+        quote_nonce: [5u8; 32],
+    };
+    let handle = SolanaLockHandle {
+        swap_id: [6u8; 32],
+        escrow_pda: [7u8; 32],
+        lock_signature: "sig".to_string(),
+        lock_slot: 1,
+    };
+    let adapter = SolanaAdapter::new(
+        SolanaCluster::Devnet,
+        "http://127.0.0.1:1".to_string(),
+        [9u8; 32],
+    );
+    // Params naming mainnet-beta refuse even on a devnet adapter.
+    let err = adapter
+        .signal_xmr_locked_ready(
+            &params(SolanaCluster::MainnetBeta, MoneroNetwork::Stagenet),
+            &handle,
+        )
+        .expect_err("mainnet-beta ready signal must refuse")
+        .to_string();
+    assert!(err.contains("mainnet-beta"), "unexpected error: {err}");
+    // Devnet params carrying a mainnet Monero leg refuse as an XMR
+    // mainnet swap — before the genesis RPC is even attempted.
+    let err = adapter
+        .signal_xmr_locked_ready(&params(SolanaCluster::Devnet, MoneroNetwork::Mainnet), &handle)
+        .expect_err("mainnet XMR ready signal must refuse")
+        .to_string();
+    assert!(err.contains("XMR network is mainnet"), "unexpected error: {err}");
+}
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+#[test]
+fn lightning_leg_lock_opening_refuses_mainnet_and_connected_mainnet_node() {
+    use mastercoin_swap::ln_leg::{
+        build_bolt11_invoice, LightningNetwork, LightningRpcClient, LightningSwapLeg,
+    };
+    use mastercoin_swap::swap_leg::SwapLeg;
+
+    let payment_hash = sha256(b"mainnet-gate-ln-preimage");
+    let mainnet_inv =
+        build_bolt11_invoice(LightningNetwork::Mainnet, 100_000, now_unix_secs(), &payment_hash, 3600);
+    let leg = LightningSwapLeg::new(
+        LightningNetwork::Mainnet,
+        mainnet_inv,
+        payment_hash,
+        LightningRpcClient::lnd("127.0.0.1:1"),
+    );
+    let err = leg
+        .lock_address()
+        .expect_err("mainnet LN lock address must refuse")
+        .to_string();
+    assert!(err.contains(REFUSAL), "unexpected error: {err}");
+    let err = leg
+        .verify_lock(100_000)
+        .expect_err("mainnet LN lock verification must refuse")
+        .to_string();
+    assert!(err.contains(REFUSAL), "unexpected error: {err}");
+    // Claim of an existing mainnet hold invoice stays open: a wrong
+    // preimage is still refused on its hash, before any RPC.
+    let err = leg
+        .claim_with_secret(&[9u8; 32])
+        .expect_err("wrong LN preimage must refuse")
+        .to_string();
+    assert!(!err.contains(REFUSAL), "existing-swap LN claim must stay open: {err}");
+
+    // A signet leg whose connected LND reports mainnet refuses at
+    // node verification, before any invoice lookup is credited.
+    let signet_inv =
+        build_bolt11_invoice(LightningNetwork::Signet, 100_000, now_unix_secs(), &payment_hash, 3600);
+    let mainnet_node = MockHttpServer::start(|req| {
+        if req.contains("/v1/getinfo") {
+            return r#"{"block_height":800000,"chains":[{"chain":"bitcoin","network":"mainnet"}]}"#
+                .to_string();
+        }
+        "{}".to_string()
+    });
+    let leg = LightningSwapLeg::new(
+        LightningNetwork::Signet,
+        signet_inv.clone(),
+        payment_hash,
+        LightningRpcClient::lnd(mainnet_node.addr.clone()),
+    );
+    let err = leg
+        .verify_lock(100_000)
+        .expect_err("LN lock via a connected mainnet node must refuse")
+        .to_string();
+    assert!(
+        err.contains("connected LN node") && err.contains("mainnet"),
+        "unexpected error: {err}"
+    );
+
+    // The same signet leg against a signet node passes the gate and
+    // fails only later, on the (empty) invoice lookup.
+    let signet_node = MockHttpServer::start(|req| {
+        if req.contains("/v1/getinfo") {
+            return r#"{"block_height":800000,"chains":[{"chain":"bitcoin","network":"signet"}]}"#
+                .to_string();
+        }
+        "{}".to_string()
+    });
+    let leg = LightningSwapLeg::new(
+        LightningNetwork::Signet,
+        signet_inv,
+        payment_hash,
+        LightningRpcClient::lnd(signet_node.addr.clone()),
+    );
+    let err = leg
+        .verify_lock(100_000)
+        .expect_err("empty invoice lookup must refuse")
+        .to_string();
+    assert!(!err.contains(REFUSAL), "signet LN lock must pass the gate: {err}");
+}
+
+#[test]
+fn monero_leg_lock_opening_refuses_mainnet_before_any_rpc() {
+    use mastercoin_swap::monero_leg::MoneroAdapterLeg;
+    use mastercoin_swap::swap_leg::SwapLeg;
+
+    let leg = MoneroAdapterLeg {
+        network: MoneroNetwork::Mainnet,
+        lock_spend_pk: [1u8; 32],
+        lock_view_pk: [2u8; 32],
+        local_spend_share: None,
+        claim_wallet_provision: None,
+        claim_dest_address: "dest".to_string(),
+        refund_dest_address: "refund".to_string(),
+        refund_provision: None,
+        min_confs: 10,
+        rpc: MoneroWalletRpcClient::new("127.0.0.1:1".to_string()),
+    };
+    let err = leg
+        .lock_address()
+        .expect_err("mainnet XMR lock address must refuse")
+        .to_string();
+    assert!(err.contains(REFUSAL), "unexpected error: {err}");
+    let err = leg
+        .verify_lock(1_000_000)
+        .expect_err("mainnet XMR lock verification must refuse")
+        .to_string();
+    assert!(err.contains(REFUSAL), "unexpected error: {err}");
+    // Claim of an existing mainnet lock stays open: a secret that
+    // does not reconstruct the lock key still fails on that check.
+    let err = leg
+        .claim_with_secret(&[9u8; 32])
+        .expect_err("wrong XMR claim secret must refuse")
+        .to_string();
+    assert!(!err.contains(REFUSAL), "existing-swap XMR claim must stay open: {err}");
+    // Refund of an existing mainnet lock stays open too: without the
+    // revealed maker share it fails closed on that, not on the gate.
+    let err = leg
+        .build_refund()
+        .expect_err("XMR refund without revealed share must refuse")
+        .to_string();
+    assert!(!err.contains(REFUSAL), "existing-swap XMR refund must stay open: {err}");
 }

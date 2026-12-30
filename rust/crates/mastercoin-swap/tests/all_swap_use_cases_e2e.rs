@@ -71,6 +71,49 @@ use mastercoin_wire::hash::sha256;
 use mastercoin_wire::hex;
 use mastercoin_wire::tx::OutPoint;
 
+/// Read a whole HTTP/1.1 request (headers + Content-Length body)
+/// before answering. A single short read can leave unread request
+/// bytes in the socket when it closes, which Winsock turns into an
+/// RST (os error 10053 WSAECONNABORTED) inside the client's later
+/// reads — deterministic under Windows debug runs.
+fn read_framed_http_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
+    let mut raw: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut want_total: Option<usize> = None;
+    while want_total.map(|w| raw.len() < w).unwrap_or(true) {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&chunk[..n]);
+                if want_total.is_none() {
+                    if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let mut body_len = 0usize;
+                        for line in String::from_utf8_lossy(&raw[..hdr_end]).lines() {
+                            if let Some(v) =
+                                line.to_ascii_lowercase().strip_prefix("content-length:")
+                            {
+                                body_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        want_total = Some(hdr_end + 4 + body_len);
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    raw
+}
+
+/// Half-close after responding and drain, so the client sees a
+/// clean FIN after the response, never an RST.
+fn finish_mock_response(stream: &mut std::net::TcpStream) {
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let mut sink = [0u8; 1024];
+    while matches!(stream.read(&mut sink), Ok(n) if n > 0) {}
+}
+
 fn unique_temp_path(prefix: &str) -> std::path::PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -126,9 +169,8 @@ fn spawn_mock_monero_rpc_with_confs(
                 Ok((mut s, _)) => {
                     let _ = s.set_nonblocking(false);
                     let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-                    let mut buf = [0u8; 8192];
-                    let n = s.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let raw = read_framed_http_request(&mut s);
+                    let req = String::from_utf8_lossy(&raw).to_string();
                     calls_bg.lock().unwrap().push(req.clone());
                     let body = if req.contains(r#""method":"get_address""#) {
                         format!(
@@ -170,6 +212,8 @@ fn spawn_mock_monero_rpc_with_confs(
                         body
                     );
                     let _ = s.write_all(resp.as_bytes());
+                    let _ = s.flush();
+                    finish_mock_response(&mut s);
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(2));
@@ -653,9 +697,8 @@ fn test_use_case_4_l1_omni_property_to_monero_xmr_daemon_and_onchain_witness_ext
         while !stop_rpc_c.load(Ordering::Relaxed) {
             if let Ok((mut s, _)) = rpc_listener.accept() {
                 let _ = s.set_nonblocking(false);
-                let mut buf = [0u8; 8192];
-                let n = s.read(&mut buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let raw = read_framed_http_request(&mut s);
+                let req = String::from_utf8_lossy(&raw).to_string();
                 let body = if req.contains(r#""method":"gettxout""#) {
                     format!(
                         r#"{{"result":{{"confirmations":3,"value":0.00001746,"scriptPubKey":{{"hex":"{spk_hex}"}}}},"error":null}}"#
@@ -688,6 +731,8 @@ fn test_use_case_4_l1_omni_property_to_monero_xmr_daemon_and_onchain_witness_ext
                     body
                 );
                 let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+                finish_mock_response(&mut s);
             } else {
                 thread::sleep(Duration::from_millis(2));
             }
@@ -1629,9 +1674,8 @@ fn test_use_case_8_adversarial_qa_regressions_e2e() {
         while !stop_bad_omni_c.load(Ordering::Relaxed) {
             if let Ok((mut s, _)) = bad_omni_listener.accept() {
                 let _ = s.set_nonblocking(false);
-                let mut buf = [0u8; 4096];
-                let n = s.read(&mut buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
+                let raw = read_framed_http_request(&mut s);
+                let req = String::from_utf8_lossy(&raw);
                 let body = if req.contains(r#""method":"gettxout""#) {
                     format!(
                         r#"{{"result":{{"confirmations":5,"value":0.00001746,"scriptPubKey":{{"hex":"{spk_hex}"}}}},"error":null}}"#
@@ -1649,6 +1693,8 @@ fn test_use_case_8_adversarial_qa_regressions_e2e() {
                     body
                 );
                 let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+                finish_mock_response(&mut s);
             } else {
                 thread::sleep(Duration::from_millis(2));
             }
