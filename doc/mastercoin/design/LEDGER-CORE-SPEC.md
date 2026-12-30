@@ -439,6 +439,17 @@ anchors are the cross-check against rewritten history).
 | `0x07` | *(reserved, never emitted, never reused — the v1 standalone pre-commitment record superseded by `0x01` inline before any WAL was persisted; replay reports `WalUnknownTag(0x07)`)* | — |
 | `0x08` | `L1ExitImported` | exit_id, account, asset, amount, l1_destination, l1_height |
 
+> **Compatibility note — #872 pre-deployment reset.** PR #872
+> redefined the `PrivateUnshieldSettled` WAL record (tag `0x0a`, which
+> now carries the 64-byte nullifier pair), extended the WOTS pin
+> snapshot with a 32-byte checksum trailer (`mastercoin-wire`), and
+> bound the tree height into `HashMerkle` leaf-key derivation, so
+> roots derived from an existing seed change. State written before
+> #872 is refused on restore. This is an accepted pre-deployment reset
+> with no migration: discard and regenerate any test state or pinned
+> roots from before #872. After deployment, persisted-format changes
+> need a new tag or version.
+
 ## 8. Epoch anchor and data availability (R4, hash-by-default)
 
 Each active epoch settles behind ONE L1 anchor (~170 vB class) committing

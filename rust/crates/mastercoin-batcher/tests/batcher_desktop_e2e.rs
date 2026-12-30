@@ -287,9 +287,10 @@ fn desktop_zero_fee_batcher_settle_now_and_mcpm2_e2e() {
 
     // Carol scans -> rejected at view tag
     let carol_scan = format!(
-        r#"{{"view_sk_hex":"{}","recipient_vpk_hex":"{}","commitment_hex":"{}","envelope_hex":"{}"}}"#,
+        r#"{{"view_sk_hex":"{}","recipient_vpk_hex":"{}","recipient_pk_hash_hex":"{}","commitment_hex":"{}","envelope_hex":"{}"}}"#,
         hex::encode(&carol_vsk),
         hex::encode(&carol_vpk),
+        hex::encode(&bob_pk_hash.to_bytes()),
         cm_hex,
         env_hex
     );
