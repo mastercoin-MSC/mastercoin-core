@@ -1539,9 +1539,167 @@ mod tests {
         );
         assert_eq!(parsed.network, mastercoin_wire::UriNetwork::Signet);
         let val = validate_address_impl(addr).unwrap();
+        assert!(val.contains("\"ok\":true"), "val: {val}");
+        assert!(val.contains("\"valid\":true"), "val: {val}");
         assert!(
-            val.contains("\"valid\":false"),
-            "wasm validate must refuse StarkPrivate: {val}"
+            val.contains("\"kind\":\"unified_private_v0\""),
+            "val: {val}"
+        );
+        assert!(val.contains("\"network\":\"signet\""), "val: {val}");
+        assert!(
+            val.contains("\"recommended_rail\":\"stark_private\""),
+            "val: {val}"
+        );
+        assert!(val.contains("\"private\":true"), "val: {val}");
+    }
+
+    #[test]
+    fn unified_private_v0_v1_vectors_validate_and_preserve_in_payment_uri() {
+        // Canonical vectors from UNIFIED-MSC1-ADDRESS-SPEC.md section 6.1.
+        let vectors: [(&str, &str, &str, mastercoin_wire::UriNetwork); 8] = [
+            (
+                "msc1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9srhmfr6",
+                "unified_private_v0",
+                "mainnet",
+                mastercoin_wire::UriNetwork::Mainnet,
+            ),
+            (
+                "smsc1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9swf7tvu",
+                "unified_private_v0",
+                "signet",
+                mastercoin_wire::UriNetwork::Signet,
+            ),
+            (
+                "tmsc1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9sgclhu0",
+                "unified_private_v0",
+                "testnet",
+                mastercoin_wire::UriNetwork::Testnet,
+            ),
+            (
+                "rmsc1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9sjpr0e8",
+                "unified_private_v0",
+                "regtest",
+                mastercoin_wire::UriNetwork::Regtest,
+            ),
+            (
+                "msc1qyqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9sqgszyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jctfw9ul680km",
+                "unified_private_v1",
+                "mainnet",
+                mastercoin_wire::UriNetwork::Mainnet,
+            ),
+            (
+                "smsc1qyqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9sqgszyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jctfw9u0hpdln",
+                "unified_private_v1",
+                "signet",
+                mastercoin_wire::UriNetwork::Signet,
+            ),
+            (
+                "tmsc1qyqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9sqgszyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jctfw9ue4ujr3",
+                "unified_private_v1",
+                "testnet",
+                mastercoin_wire::UriNetwork::Testnet,
+            ),
+            (
+                "rmsc1qyqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9sqgszyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jctfw9uxyc8mq",
+                "unified_private_v1",
+                "regtest",
+                mastercoin_wire::UriNetwork::Regtest,
+            ),
+        ];
+        for (addr, kind, network, uri_network) in vectors {
+            let val = validate_address_impl(addr).unwrap();
+            assert!(val.contains("\"ok\":true"), "{addr} val: {val}");
+            assert!(val.contains("\"valid\":true"), "{addr} val: {val}");
+            assert!(
+                val.contains(&format!("\"kind\":\"{kind}\"")),
+                "{addr} val: {val}"
+            );
+            assert!(
+                val.contains(&format!("\"network\":\"{network}\"")),
+                "{addr} val: {val}"
+            );
+            assert!(
+                val.contains("\"recommended_rail\":\"stark_private\""),
+                "{addr} val: {val}"
+            );
+            assert!(val.contains("\"private\":true"), "{addr} val: {val}");
+
+            let uri = build_payment_uri_impl(&format!(
+                r#"{{"recipient":"{addr}","asset_id":1,"amount_atomic":100000000}}"#
+            ))
+            .unwrap_or_else(|e| panic!("payment URI for {addr}: {e}"));
+            assert!(
+                uri.contains(&format!("mastercoin:{addr}")),
+                "{addr} uri: {uri}"
+            );
+            let parsed = MastercoinPaymentUri::parse(&format!("mastercoin:{addr}")).unwrap();
+            assert_eq!(parsed.recipient, addr, "{addr}");
+            assert_eq!(
+                parsed.recipient_kind,
+                mastercoin_wire::RecipientKind::StarkPrivate,
+                "{addr}"
+            );
+            assert_eq!(parsed.network, uri_network, "{addr}");
+        }
+    }
+
+    #[test]
+    fn unified_private_adversarial_vectors_are_refused() {
+        // Adversarial vectors from UNIFIED-MSC1-ADDRESS-SPEC.md section 6.2:
+        // bad checksum, plain Bech32, truncated/trailing payloads, and the
+        // retired mscp1/smscp1/tmscp1/rmscp1/mscq1 prefixes.
+        let refused = [
+            // ADV_BAD_CHECKSUM
+            "msc1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9srhmfrq",
+            // ADV_PLAIN_BECH32
+            "msc1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9sktt9xc",
+            // ADV_V0_TRUNCATED_32B
+            "smsc1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqqq54qyxv",
+            // ADV_V0_TRAILING_34B
+            "msc1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9sqqrh2ljw",
+            // ADV_V1_TRUNCATED_65B
+            "msc1qyqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9sqgszyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jctfwr5h608",
+            // ADV_V1_TRAILING_67B
+            "msc1qyqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9sqgszyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jctfw9uqqraar9p",
+            // ADV_LEGACY_HRP_MSCP / SMSCP / TMSCP / RMSCP / MSCQ
+            "mscp1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9s4tsk07",
+            "smscp1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9s8ymq8z",
+            "tmscp1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9s22y4g4",
+            "rmscp1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9stx38ck",
+            "mscq1qyqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9sqgszyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jctfw9uzy3yv0",
+        ];
+        for addr in refused {
+            let val = validate_address_impl(addr).unwrap();
+            assert!(val.contains("\"valid\":false"), "{addr} val: {val}");
+            assert!(
+                !val.contains("unified_private_v0"),
+                "{addr} val: {val}"
+            );
+            assert!(
+                !val.contains("unified_private_v1"),
+                "{addr} val: {val}"
+            );
+            assert!(
+                build_payment_uri_impl(&format!(r#"{{"recipient":"{addr}"}}"#)).is_err(),
+                "payment URI must refuse {addr}"
+            );
+        }
+
+        // ADV_POOL_HRP_REJECTED: the internal mscpool1 vector must never be
+        // classified as a unified private receiver, and URI building refuses it.
+        let pool = "mscpool1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9swgpkk9";
+        let val = validate_address_impl(pool).unwrap();
+        assert!(
+            !val.contains("unified_private_v0"),
+            "pool val: {val}"
+        );
+        assert!(
+            !val.contains("unified_private_v1"),
+            "pool val: {val}"
+        );
+        assert!(
+            build_payment_uri_impl(&format!(r#"{{"recipient":"{pool}"}}"#)).is_err(),
+            "payment URI must refuse internal mscpool1 vector"
         );
     }
 
