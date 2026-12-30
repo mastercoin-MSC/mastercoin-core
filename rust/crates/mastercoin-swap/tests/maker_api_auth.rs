@@ -481,5 +481,3 @@ fn shielded_routes_require_the_same_swap_participant_token() {
 
     server.stop();
 }
-
-
