@@ -814,3 +814,479 @@ fn desktop_commerce_hub_http_e2e_and_adversarial_security_guards() {
 
     srv.stop();
 }
+
+#[test]
+fn desktop_mscm1_stealth_comm_and_privacy_dial_http_e2e_and_auth_guards() {
+    use mastercoin_escrow::wot::{AnonymousReview, BlindReviewToken, BlindedTradeProof, IdentityCard};
+    use mastercoin_shielded::sha256::sha256;
+    use mastercoin_shielded::subaddress::{ShieldedNetwork, SubaddressIndex, SubaddressWallet};
+
+    let mut cfg = DesktopConfig::default();
+    cfg.listen_addr = "127.0.0.1:0".parse().unwrap();
+    cfg.network = "mainnet".to_string();
+
+    let mut srv = spawn_desktop_server(cfg).expect("spawn desktop server");
+    let addr = srv.listen_addr.to_string();
+    let tok = srv.session_token().to_string();
+
+    // 1. 401 Session-token auth guard on ALL 4 new endpoints (missing token & wrong token)
+    for ep in [
+        "/api/v1/commerce/stealth/seal",
+        "/api/v1/commerce/stealth/scan",
+        "/api/v1/commerce/stealth/audit-open",
+        "/api/v1/commerce/privacy-dial/preview",
+    ] {
+        let (st_missing, _) = http_req(&addr, None, "POST", ep, Some("{}"));
+        assert_eq!(st_missing, 401, "missing session token on {ep} must return 401");
+        let (st_wrong, _) = http_req(
+            &addr,
+            Some("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+            "POST",
+            ep,
+            Some("{}"),
+        );
+        assert_eq!(st_wrong, 401, "wrong session token on {ep} must return 401");
+    }
+
+    // 2. Verify live served UI HTML & JS include strict-CSP Stealth Inbox & Privacy Dial cards
+    let (st_html, html_body) = http_req(&addr, None, "GET", "/", None);
+    assert_eq!(st_html, 200);
+    assert!(html_body.contains("id=\"card-stealth-comm\""));
+    assert!(html_body.contains("id=\"card-privacy-dial\""));
+    let stealth_section = html_body
+        .split("id=\"stealth-privacy-dial-grid\"")
+        .nth(1)
+        .unwrap()
+        .split("<div class=\"grid-2\">")
+        .next()
+        .unwrap();
+    assert!(
+        !stealth_section.contains("style="),
+        "Stealth Inbox & Privacy Dial HTML must contain zero inline style attributes"
+    );
+    assert!(
+        !stealth_section.contains("onclick="),
+        "Stealth Inbox & Privacy Dial HTML must contain zero inline onclick attributes"
+    );
+    let (st_js, js_body) = http_req(&addr, None, "GET", "/app.js", None);
+    assert_eq!(st_js, 200);
+    assert!(js_body.contains("/api/v1/commerce/stealth/seal"));
+    assert!(js_body.contains("/api/v1/commerce/stealth/scan"));
+    assert!(js_body.contains("/api/v1/commerce/stealth/audit-open"));
+    assert!(js_body.contains("/api/v1/commerce/privacy-dial/preview"));
+    assert!(!js_body.contains("innerHTML"));
+
+    // 3. MSCM1 Stealth Seal across Mainnet/Signet/Regtest + SpendKey & SellerIdentityKey auth
+    let buyer_seed = [0x31u8; 32];
+    let seller_seed = [0x42u8; 32];
+    let third_seed = [0x53u8; 32];
+    let seller_id_sk = sk(25);
+
+    let mut buyer_wallet = SubaddressWallet::from_seed(&buyer_seed).unwrap();
+    let mut seller_wallet = SubaddressWallet::from_seed(&seller_seed).unwrap();
+    let third_wallet = SubaddressWallet::from_seed(&third_seed).unwrap();
+
+    let buyer_reply = buyer_wallet
+        .subaddress(SubaddressIndex::new(0, 4))
+        .unwrap()
+        .encode_unified_for_network(ShieldedNetwork::Mainnet)
+        .unwrap();
+    let seller_sub_1 = seller_wallet
+        .subaddress(SubaddressIndex::new(0, 2))
+        .unwrap()
+        .encode_unified_for_network(ShieldedNetwork::Mainnet)
+        .unwrap();
+    let seller_sub_2 = seller_wallet
+        .subaddress(SubaddressIndex::new(2, 11))
+        .unwrap()
+        .encode_unified_for_network(ShieldedNetwork::Signet)
+        .unwrap();
+    let third_sub = third_wallet
+        .primary_subaddress()
+        .unwrap()
+        .encode_unified_for_network(ShieldedNetwork::Regtest)
+        .unwrap();
+
+    let thread_hex = hex::encode(&[0x7Au8; 32]);
+
+    // Msg #1: Buyer -> Seller (2048B bucket, SubaddressSpendKey Schnorr proof)
+    let seal1_req = format!(
+        r#"{{
+            "recipient_subaddress": "{}",
+            "thread_id_hex": "{}",
+            "seq": 1,
+            "sent_at_unix": 1761000001,
+            "kind": "inquiry",
+            "reply_subaddress": "{}",
+            "body": "Interested in 2x air-gapped signers — shipping to Zurich?",
+            "bucket_bytes": 2048,
+            "auth_mode": "subaddress_spend_key",
+            "wallet_seed_hex": "{}",
+            "sender_account": 0,
+            "sender_index": 4
+        }}"#,
+        seller_sub_1,
+        thread_hex,
+        buyer_reply,
+        hex::encode(&buyer_seed),
+    );
+    let (st_s1, s1_body) = http_req(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/v1/commerce/stealth/seal",
+        Some(&seal1_req),
+    );
+    assert_eq!(st_s1, 200, "s1_body: {s1_body}");
+    assert!(s1_body.contains("\"bucket_bytes\":2048"));
+    assert!(s1_body.contains("\"envelope_bytes\":3216"));
+    assert!(s1_body.contains("\"auth_mode\":\"subaddress_spend_key\""));
+
+    let extract_field = |json: &str, key: &str| -> String {
+        let pat = format!("\"{key}\":\"");
+        let start = json.find(&pat).unwrap() + pat.len();
+        let end = json[start..].find('"').unwrap() + start;
+        json[start..end].to_string()
+    };
+    let env1_hex = extract_field(&s1_body, "envelope_hex");
+    let audit1_hex = extract_field(&s1_body, "msg_audit_key_hex");
+
+    // Msg #2 in same thread: Buyer -> Seller (4096B bucket, DisputeEvidence)
+    let seal2_req = format!(
+        r#"{{
+            "recipient_subaddress": "{}",
+            "thread_id_hex": "{}",
+            "seq": 2,
+            "sent_at_unix": 1761000050,
+            "kind": "dispute_evidence",
+            "body": "Carrier tracking snapshot #CH-88412-ZRH attached for arbiter review",
+            "bucket_bytes": 4096,
+            "auth_mode": "seller_identity_key",
+            "identity_sk_hex": "{}"
+        }}"#,
+        seller_sub_2,
+        thread_hex,
+        sk_hex(25),
+    );
+    let (st_s2, s2_body) = http_req(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/v1/commerce/stealth/seal",
+        Some(&seal2_req),
+    );
+    assert_eq!(st_s2, 200, "s2_body: {s2_body}");
+    assert!(s2_body.contains("\"bucket_bytes\":4096"));
+    assert!(s2_body.contains("\"envelope_bytes\":5264"));
+    let env2_hex = extract_field(&s2_body, "envelope_hex");
+    let audit2_hex = extract_field(&s2_body, "msg_audit_key_hex");
+
+    // Foreign Msg #3 to third_sub (16384B bucket)
+    let seal3_req = format!(
+        r#"{{
+            "recipient_subaddress": "{}",
+            "thread_id_hex": "{}",
+            "seq": 3,
+            "sent_at_unix": 1761000099,
+            "kind": "private_quote",
+            "body": "Unrelated foreign message",
+            "bucket_bytes": 16384
+        }}"#,
+        third_sub, thread_hex,
+    );
+    let (st_s3, s3_body) = http_req(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/v1/commerce/stealth/seal",
+        Some(&seal3_req),
+    );
+    assert_eq!(st_s3, 200, "s3_body: {s3_body}");
+    assert!(s3_body.contains("\"envelope_bytes\":17552"));
+    let env_foreign_hex = extract_field(&s3_body, "envelope_hex");
+
+    // Negative seal: forbidden control char (\u0007) in body rejected 400
+    let (st_bad_ctrl, _) = http_req(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/v1/commerce/stealth/seal",
+        Some(&format!(
+            r#"{{"recipient_subaddress":"{}","body":"bell\u0007inject"}}"#,
+            seller_sub_1
+        )),
+    );
+    assert_eq!(st_bad_ctrl, 400);
+
+    // 4. O(1) Batch Scan using exported read-only SubaddressViewKey (never passing seller_seed!)
+    let seller_vk = seller_wallet.export_view_key().unwrap();
+    let scan_req = format!(
+        r#"{{
+            "spend_pk_hex": "{}",
+            "view_sk_hex": "{}",
+            "view_prf_key_hex": "{}",
+            "envelopes_hex": ["{}", "{}", "{}", "{}"]
+        }}"#,
+        hex::encode(&seller_vk.spend_pk),
+        hex::encode(&seller_vk.view_sk_bytes()),
+        hex::encode(seller_vk.view_prf_key_bytes()),
+        env_foreign_hex,
+        env1_hex,
+        env2_hex,
+        env1_hex,
+    );
+    let (st_scan, scan_body) = http_req(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/v1/commerce/stealth/scan",
+        Some(&scan_req),
+    );
+    assert_eq!(st_scan, 200, "scan_body: {scan_body}");
+    assert!(scan_body.contains("\"scanned_count\":4"));
+    assert!(scan_body.contains("\"matched_count\":2"));
+    assert!(scan_body.contains("\"non_owned_skipped\":1"));
+    assert!(scan_body.contains("\"duplicate_skipped\":1"));
+    assert!(
+        scan_body.contains("\"mlkem_decaps_performed\":2"),
+        "foreign & duplicate envelopes must perform 0 ML-KEM decaps: {scan_body}"
+    );
+    assert!(scan_body.contains("Interested in 2x air-gapped signers"));
+    assert!(scan_body.contains("Carrier tracking snapshot #CH-88412-ZRH"));
+
+    // 5. Arbiter Single-Message Audit Open: audit2_hex opens ONLY env2_hex, fails 400 on env1_hex!
+    let (st_aud_ok, aud_ok_body) = http_req(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/v1/commerce/stealth/audit-open",
+        Some(&format!(
+            r#"{{"envelope_hex":"{}","msg_audit_key_hex":"{}"}}"#,
+            env2_hex, audit2_hex
+        )),
+    );
+    assert_eq!(st_aud_ok, 200, "aud_ok_body: {aud_ok_body}");
+    assert!(aud_ok_body.contains("\"disclosure_scope\":\"single_message_only\""));
+    assert!(aud_ok_body.contains("\"auth_mode\":\"seller_identity_key\""));
+    assert!(aud_ok_body.contains(&hex::encode(&seller_id_sk.compressed_pubkey())));
+
+    let (st_aud_sibling, _) = http_req(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/v1/commerce/stealth/audit-open",
+        Some(&format!(
+            r#"{{"envelope_hex":"{}","msg_audit_key_hex":"{}"}}"#,
+            env1_hex, audit2_hex
+        )),
+    );
+    assert_eq!(
+        st_aud_sibling, 400,
+        "audit2_hex must NOT unlock sibling message env1_hex in the same thread"
+    );
+    let _ = audit1_hex;
+
+    // 6. 3-Axis Freebay Privacy Dial Preview against live desktop WoT graph!
+    let seed_sk = sk(10);
+    let buyer_wot_sk = sk(30);
+    let arbiter_sk = sk(40);
+    let nonce_sk = sk(61);
+    let reviewer_sk = sk(71);
+    let now = 1_761_000_000u64;
+
+    http_req(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/v1/commerce/wot/seed",
+        Some(&format!(
+            r#"{{"pubkey":"{}","weight":100}}"#,
+            hex::encode(&seed_sk.compressed_pubkey())
+        )),
+    );
+
+    let card = IdentityCard::create_signed(
+        &seller_id_sk,
+        WotRole::Seller,
+        "Zurich Precision Lab".to_string(),
+        Some("zurichlab777abc.onion:8080".to_string()),
+        None,
+        0,
+        None,
+        now,
+    )
+    .unwrap();
+    let v_seller = WotAttestation::create_signed(
+        &seed_sk,
+        seller_id_sk.compressed_pubkey(),
+        WotRole::Seller,
+        AttestationKind::Vouch { weight: 95 },
+        now,
+        [0x11; 32],
+    )
+    .unwrap();
+    let v_buyer = WotAttestation::create_signed(
+        &seed_sk,
+        buyer_wot_sk.compressed_pubkey(),
+        WotRole::Arbiter,
+        AttestationKind::Vouch { weight: 85 },
+        now,
+        [0x12; 32],
+    )
+    .unwrap();
+    let v_arb = WotAttestation::create_signed(
+        &seed_sk,
+        arbiter_sk.compressed_pubkey(),
+        WotRole::Arbiter,
+        AttestationKind::Vouch { weight: 85 },
+        now,
+        [0x13; 32],
+    )
+    .unwrap();
+    let tp = BlindedTradeProof::create_signed(
+        &buyer_wot_sk,
+        seller_id_sk.compressed_pubkey(),
+        WotRole::Seller,
+        [0x81; 32],
+        1,
+        ReceiptOutcome::HappyPath,
+        now,
+    )
+    .unwrap();
+
+    let token_id = [0xB1; 32];
+    let mut alpha = [0u8; 32];
+    alpha[31] = 3;
+    let mut beta = [0u8; 32];
+    beta[31] = 5;
+    let (r_prime, blinded_c) = BlindReviewToken::prepare_blind_request(
+        &arbiter_sk.compressed_pubkey(),
+        &seller_id_sk.compressed_pubkey(),
+        WotRole::Seller,
+        &token_id,
+        &reviewer_sk.compressed_pubkey(),
+        &nonce_sk.compressed_pubkey(),
+        &alpha,
+        &beta,
+    )
+    .unwrap();
+    let blind_s =
+        BlindReviewToken::issue_blind_signature(&arbiter_sk, nonce_sk, &blinded_c).unwrap();
+    let blind_tok = BlindReviewToken::finalize_unblinded(
+        arbiter_sk.compressed_pubkey(),
+        seller_id_sk.compressed_pubkey(),
+        WotRole::Seller,
+        token_id,
+        reviewer_sk.compressed_pubkey(),
+        r_prime,
+        &blind_s,
+        &alpha,
+    )
+    .unwrap();
+    let comment_text = "Zero metadata leak, precision machined parts";
+    let comment_hash = sha256(comment_text.as_bytes());
+    let review =
+        AnonymousReview::create_signed(&reviewer_sk, blind_tok, 5, comment_hash, now).unwrap();
+
+    let bundle = format!(
+        r#"{{"schema":"mastercoin-wot-bundle-v1","artifacts":[{},{},{},{},{},{}]}}"#,
+        card.to_json(),
+        v_seller.to_json(),
+        v_buyer.to_json(),
+        v_arb.to_json(),
+        tp.to_json(),
+        review.to_json(),
+    );
+    let (st_ing, _) = http_req(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/v1/commerce/wot/ingest",
+        Some(&bundle),
+    );
+    assert_eq!(st_ing, 200);
+
+    // ZeroHistory redacts identity, display_name, onion, trade count, reviews, and badge
+    let (st_pd_zero, pd_zero_body) = http_req(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/v1/commerce/privacy-dial/preview",
+        Some(&format!(
+            r#"{{
+                "seller_pubkey": "{}",
+                "audience": "direct_subaddress_only",
+                "buyer_subaddress": "{}",
+                "reputation": "zero_history",
+                "l1_badge_tier": "Veteran"
+            }}"#,
+            hex::encode(&seller_id_sk.compressed_pubkey()),
+            buyer_reply,
+        )),
+    );
+    assert_eq!(st_pd_zero, 200, "pd_zero: {pd_zero_body}");
+    assert!(pd_zero_body.contains("\"disclosed_identity_pubkey\":null"));
+    assert!(pd_zero_body.contains("\"disclosed_display_name\":null"));
+    assert!(pd_zero_body.contains("\"disclosed_l1_badge\":null"));
+    assert!(pd_zero_body.contains("\"disclosed_reviews\":[]"));
+    assert!(!pd_zero_body.contains("Zurich Precision Lab"));
+
+    // ThresholdOnly reveals boolean thresholds + optional badge, 0 txids, 0 amounts, 0 reviews
+    let (st_pd_th, pd_th_body) = http_req(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/v1/commerce/privacy-dial/preview",
+        Some(&format!(
+            r#"{{
+                "seller_pubkey": "{}",
+                "audience": "trusted_circle",
+                "circle_name": "Alpine Builders",
+                "circle_key_hex": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+                "reputation": "threshold_only",
+                "min_happy_trades": 1,
+                "min_avg_rating_milli": 4800,
+                "include_l1_badge": true,
+                "l1_badge_tier": "Veteran"
+            }}"#,
+            hex::encode(&seller_id_sk.compressed_pubkey()),
+        )),
+    );
+    assert_eq!(st_pd_th, 200, "pd_th: {pd_th_body}");
+    assert!(pd_th_body.contains("\"meets_min_happy_trades\":true"));
+    assert!(pd_th_body.contains("\"meets_min_rating\":true"));
+    assert!(pd_th_body.contains("\"disclosed_happy_trades\":null"));
+    assert!(pd_th_body.contains("\"disclosed_txids_count\":0"));
+    assert!(pd_th_body.contains("\"disclosed_amounts_count\":0"));
+    assert!(pd_th_body.contains("\"disclosed_reviews\":[]"));
+    assert!(!pd_th_body.contains("deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"));
+
+    // CuratedBlindReviews with include_comments=true verifies SHA-256 preimage, include_comments=false strips it
+    let (st_pd_cur, pd_cur_body) = http_req(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/v1/commerce/privacy-dial/preview",
+        Some(&format!(
+            r#"{{
+                "seller_pubkey": "{}",
+                "audience": "public",
+                "reputation": "curated_blind_reviews",
+                "max_reviews": 1,
+                "include_comments": true,
+                "review_comments": [
+                    {{"comment_hash_hex": "{}", "comment": "{}"}}
+                ]
+            }}"#,
+            hex::encode(&seller_id_sk.compressed_pubkey()),
+            hex::encode(&comment_hash),
+            comment_text,
+        )),
+    );
+    assert_eq!(st_pd_cur, 200, "pd_cur: {pd_cur_body}");
+    assert!(pd_cur_body.contains(comment_text));
+    assert!(pd_cur_body.contains("\"disclosed_identity_pubkey\":null"));
+
+    srv.stop();
+}
+

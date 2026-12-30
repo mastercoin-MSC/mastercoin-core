@@ -588,3 +588,5 @@ body.privacy-masked .portfolio-amount {
 .tech-details { margin: 8px 0 4px; }
 .tech-details summary { cursor: pointer; font-size: 12px; opacity: 0.75; }
 .tech-details .tech-out { margin-top: 6px; }
+.commerce-block-gap { margin-bottom: 16px; }
+.is-hidden { display: none; }

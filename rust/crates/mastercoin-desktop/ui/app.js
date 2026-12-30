@@ -655,6 +655,8 @@ function renderReceiveQr(text) {
     if ($("onb-seed-value")) $("onb-seed-value").textContent = "";
     if ($("out-sh-backup")) $("out-sh-backup").textContent = "";
     if ($("out-sh-audit")) $("out-sh-audit").textContent = "";
+    if ($("out-stealth-comm")) $("out-stealth-comm").textContent = "";
+    if ($("out-privacy-dial")) $("out-privacy-dial").textContent = "";
     if ($("sh-reveal-ack")) $("sh-reveal-ack").checked = false;
     if ($("btn-sh-copy-seed")) $("btn-sh-copy-seed").style.display = "none";
     if ($("btn-sh-hide-seed")) $("btn-sh-hide-seed").style.display = "none";
@@ -669,6 +671,10 @@ function renderReceiveQr(text) {
       "sh-bak-pass2",
       "sh-restore-pass",
       "sh-restore-code",
+      "st-auth-secret",
+      "st-audit-key-hex",
+      "st-scan-seed",
+      "pd-circle-key",
     ].forEach((id) => {
       if ($(id)) $(id).value = "";
     });
@@ -3521,6 +3527,128 @@ function renderReceiveQr(text) {
       } catch (err) {
         $("out-order-hub").textContent = "CSV export failed: " + String(err);
       }
+    });
+  }
+
+  if ($("btn-st-seal")) {
+    $("btn-st-seal").addEventListener("click", async () => {
+      const out = $("out-stealth-comm");
+      const recipient_subaddress = ($("st-recipient-subaddr").value || "").trim();
+      const body = ($("st-body").value || "").replace(/\r\n/g, "\n");
+      const auth_mode = $("st-auth-mode").value || "anonymous";
+      const secretRaw = ($("st-auth-secret").value || "").trim();
+      $("st-auth-secret").value = "";
+      if (!recipient_subaddress || !body.trim()) {
+        out.textContent = "Provide a recipient msc1.../tmsc1.../rmsc1... subaddress and message body.";
+        return;
+      }
+      const payload = {
+        recipient_subaddress,
+        kind: $("st-msg-kind").value || "inquiry",
+        bucket_bytes: Math.trunc(Number($("st-bucket-bytes").value) || 2048),
+        auth_mode,
+        body,
+      };
+      const reply = ($("st-reply-subaddr").value || "").trim();
+      if (reply) payload.reply_subaddress = reply;
+      if (auth_mode === "subaddress_spend_key") {
+        if (!secretRaw) {
+          out.textContent = "Provide a 64-hex wallet seed for SubaddressSpendKey Schnorr proof.";
+          return;
+        }
+        payload.wallet_seed_hex = secretRaw;
+      } else if (auth_mode === "seller_identity_key") {
+        if (!secretRaw) {
+          out.textContent = "Provide a 64-hex seller identity secret key for SellerIdentityKey ECDSA proof.";
+          return;
+        }
+        payload.identity_sk_hex = secretRaw;
+      }
+      out.textContent = "Sealing hybrid post-quantum MSCM1 stealth envelope…";
+      const res = await api("POST", "/api/v1/commerce/stealth/seal", payload);
+      out.textContent = pretty(res.data);
+      if (res.ok && res.data && res.data.ok) {
+        if ($("st-envelope-hex")) $("st-envelope-hex").value = res.data.envelope_hex || "";
+        if ($("st-audit-key-hex")) $("st-audit-key-hex").value = res.data.msg_audit_key_hex || "";
+      }
+    });
+  }
+
+  if ($("btn-st-scan")) {
+    $("btn-st-scan").addEventListener("click", async () => {
+      const out = $("out-stealth-comm");
+      const wallet_seed_hex = ($("st-scan-seed").value || "").trim();
+      $("st-scan-seed").value = "";
+      const rawEnvs = ($("st-envelope-hex").value || "")
+        .split(/[\s,]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (!wallet_seed_hex || rawEnvs.length === 0) {
+        out.textContent = "Provide a 64-hex wallet seed and at least 1 MSCM1 envelope hex to scan.";
+        return;
+      }
+      out.textContent = "Scanning " + rawEnvs.length + " envelope(s) in O(1) via SubaddressViewKey…";
+      const res = await api("POST", "/api/v1/commerce/stealth/scan", {
+        wallet_seed_hex,
+        envelopes_hex: rawEnvs,
+      });
+      out.textContent = pretty(res.data);
+    });
+  }
+
+  if ($("btn-st-audit-open")) {
+    $("btn-st-audit-open").addEventListener("click", async () => {
+      const out = $("out-stealth-comm");
+      const envelope_hex = ($("st-envelope-hex").value || "").trim();
+      const msg_audit_key_hex = ($("st-audit-key-hex").value || "").trim();
+      if (!envelope_hex || !msg_audit_key_hex) {
+        out.textContent = "Provide both an MSCM1 envelope hex and its 64-hex msg_audit_key.";
+        return;
+      }
+      out.textContent = "Verifying single-message MSCM1 MAC & sender proof with arbiter msg_audit_key…";
+      const res = await api("POST", "/api/v1/commerce/stealth/audit-open", {
+        envelope_hex,
+        msg_audit_key_hex,
+      });
+      out.textContent = pretty(res.data);
+    });
+  }
+
+  if ($("btn-pd-preview")) {
+    $("btn-pd-preview").addEventListener("click", async () => {
+      const out = $("out-privacy-dial");
+      const seller_pubkey = ($("pd-seller-pk").value || "").trim();
+      const audience = $("pd-audience").value || "public";
+      const reputation = $("pd-reputation").value || "threshold_only";
+      const contact_mode = $("pd-contact-mode").value || "stealth_subaddress_only";
+      const targetParam = ($("pd-target-param").value || "").trim();
+      const circleKey = ($("pd-circle-key").value || "").trim();
+      $("pd-circle-key").value = "";
+      if (!seller_pubkey) {
+        out.textContent = "Enter a 66-hex Seller Identity Pubkey first.";
+        return;
+      }
+      const payload = {
+        seller_pubkey,
+        audience,
+        reputation,
+        contact_mode,
+        min_happy_trades: Math.max(0, Math.trunc(Number($("pd-min-trades").value) || 0)),
+        min_avg_rating_milli: Math.max(0, Math.trunc(Number($("pd-min-rating").value) || 0)),
+        max_reviews: Math.max(0, Math.trunc(Number($("pd-max-reviews").value) || 0)),
+        include_comments: Boolean($("pd-include-comments").checked),
+        include_l1_badge: Boolean($("pd-include-badge").checked),
+        l1_badge_tier: $("pd-include-badge").checked ? "Veteran" : "",
+      };
+      if (audience === "trusted_circle") {
+        payload.circle_name = targetParam || "Trusted Circle";
+        payload.circle_key_hex = circleKey;
+      } else if (audience === "direct_subaddress_only") {
+        payload.buyer_subaddress = targetParam;
+      }
+      out.textContent = "Evaluating 3-axis Freebay Privacy Dial redaction policy…";
+      const res = await api("POST", "/api/v1/commerce/privacy-dial/preview", payload);
+      out.textContent = pretty(res.data);
     });
   }
 

@@ -38,6 +38,7 @@ use mastercoin_wire::hex;
 pub mod batcher;
 pub mod commerce;
 pub mod hw;
+pub mod stealth_comm;
 pub mod supervisor;
 pub mod swap_bridge;
 pub mod ux;
@@ -649,8 +650,12 @@ fn handle_connection(
             session_hdr,
         )
     };
+    let is_stealth_scan = target == "/api/v1/commerce/stealth/scan"
+        || target.starts_with("/api/v1/commerce/stealth/scan?");
     let max_body = if target.starts_with("/api/v1/batcher/") {
         crate::batcher::MAX_BATCHER_BODY_BYTES
+    } else if is_stealth_scan {
+        crate::stealth_comm::MAX_STEALTH_SCAN_HTTP_BYTES
     } else {
         MAX_HTTP_BODY_BYTES
     };
@@ -660,6 +665,8 @@ fn handle_connection(
             413,
             if target.starts_with("/api/v1/batcher/") {
                 "Content-Length exceeds 512 KiB batcher cap"
+            } else if is_stealth_scan {
+                "Content-Length exceeds 2.5 MiB stealth batch scan cap"
             } else {
                 "Content-Length exceeds 64 KiB cap"
             },
@@ -1091,6 +1098,36 @@ fn handle_connection(
                     )],
                 ),
                 Err(e) => write_json_error(&mut stream, 500, &e),
+            }
+        }
+
+        // Wallet-Key-Native Hybrid Post-Quantum Stealth Messaging (MSCM1) & 3-Axis Privacy Dial
+        ("POST", "/api/v1/commerce/stealth/seal") => {
+            match crate::stealth_comm::handle_stealth_comm_seal(body) {
+                Ok(j) => write_http(&mut stream, 200, "application/json", j.as_bytes()),
+                Err(e) => write_json_error(&mut stream, 400, &e),
+            }
+        }
+        ("POST", "/api/v1/commerce/stealth/scan") => {
+            match crate::stealth_comm::handle_stealth_comm_scan(body) {
+                Ok(j) => write_http(&mut stream, 200, "application/json", j.as_bytes()),
+                Err(e) => write_json_error(&mut stream, 400, &e),
+            }
+        }
+        ("POST", "/api/v1/commerce/stealth/audit-open") => {
+            match crate::stealth_comm::handle_stealth_comm_audit_open(body) {
+                Ok(j) => write_http(&mut stream, 200, "application/json", j.as_bytes()),
+                Err(e) => write_json_error(&mut stream, 400, &e),
+            }
+        }
+        ("POST", "/api/v1/commerce/privacy-dial/preview") => {
+            let res = match lock_wot(&wot_state.graph) {
+                Ok(guard) => crate::stealth_comm::handle_privacy_dial_preview(body, &guard),
+                Err(e) => return write_json_error(&mut stream, 500, &e),
+            };
+            match res {
+                Ok(j) => write_http(&mut stream, 200, "application/json", j.as_bytes()),
+                Err(e) => write_json_error(&mut stream, 400, &e),
             }
         }
 

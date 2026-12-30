@@ -69,6 +69,11 @@ char* mastercoin_mobile_commerce_chat_seal(const char* params_json);
 char* mastercoin_mobile_commerce_chat_open(const char* params_json);
 char* mastercoin_mobile_commerce_selective_receipt(const char* params_json);
 
+char* mastercoin_mobile_stealth_comm_seal(const char* params_json);
+char* mastercoin_mobile_stealth_comm_scan(const char* params_json);
+char* mastercoin_mobile_stealth_comm_audit_open(const char* params_json);
+char* mastercoin_mobile_privacy_dial_preview(const char* params_json);
+
 #ifdef __cplusplus
 }
 #endif
