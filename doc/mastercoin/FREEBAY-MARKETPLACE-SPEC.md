@@ -1,5 +1,16 @@
 # Freebay — P2P Marketplace Protocol Specification
 
+> **TL;DR — Spec at a Glance**
+>
+> | Field | Summary |
+> |---|---|
+> | **Purpose** | Defines a zero-platform-cut P2P marketplace protocol built on portable seller-signed listings, non-custodial auctions/best-offer negotiation, Web-of-Trust ranked discovery, and direct or 2-of-3 escrow checkout. |
+> | **Status** | Specification draft with core Rust marketplace engine, WoT graph, commerce links, and encrypted order envelopes implemented in `mastercoin-escrow`; mirror listing/tombstone HTTP extensions and clearnet HTTPS front-ends remain proposed. |
+> | **Activation / Gate** | Zero L1 consensus changes (settles via standard Omni Core v0.12.0.1 Type `0` Simple Send, 2-of-3 P2SH multisig with `nLockTime` refunds, and `DCAN` Type `200` anchors). |
+> | **Wire / Surface** | `mastercoin://pay` & `mastercoin://escrow` URIs, `MCE1` encrypted commerce envelopes, `DCAN` (`MSC_TYPE_ANYDATA = 200`) Merkle anchors, and signed listing/tombstone/offer JSON objects. |
+> | **Code Entrypoints** | [`rust/crates/mastercoin-escrow/src/freebay.rs`](../../rust/crates/mastercoin-escrow/src/freebay.rs), [`rust/crates/mastercoin-escrow/src/commerce_link.rs`](../../rust/crates/mastercoin-escrow/src/commerce_link.rs), [`rust/crates/mastercoin-escrow/src/wot.rs`](../../rust/crates/mastercoin-escrow/src/wot.rs), [`rust/crates/mastercoin-escrow/src/privacy.rs`](../../rust/crates/mastercoin-escrow/src/privacy.rs) |
+> | **Read Next** | [COMMERCE-PRIMITIVES.md](COMMERCE-PRIMITIVES.md), [MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md) |
+
 **Status:** Specification draft (job 20261227-1424). Refs #70, #806.
 **Scope:** This document specifies the Freebay peer-to-peer marketplace
 protocol: portable signed listings, UTXO-backed auctions and best-offer

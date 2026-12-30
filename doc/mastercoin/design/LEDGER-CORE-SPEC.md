@@ -1,5 +1,16 @@
 # LEDGER-CORE-SPEC — frictionless transfer ledger (FROZEN, Slice A v2)
 
+> **TL;DR — Spec at a Glance**
+>
+> | Field | Summary |
+> |---|---|
+> | **Purpose** | Freezes the minimal account-model transfer ledger contract (`ONE LedgerState`, `ONE apply_transition` boundary, atomic WAL, and pre-committed unilateral L1 force-exit) as the acceptance specification for `mastercoin-ledger-core`. |
+> | **Status** | Frozen Slice A v2 spec with Slice B implemented in Rust (`mastercoin-ledger-core`, passing attack suite); not wired into the production daemon and not activated on mainnet. |
+> | **Activation / Gate** | `NEVER_ACTIVATED_BLOCK` (`i32::MAX` in `mastercoin-ledger-core`; zero L1 consensus changes in Slice A/B; private batch hook reserves `FEATURE_PRIVATE_BATCH = 27`). |
+> | **Wire / Surface** | `"MCL1"` network-bound signed transitions, `"MCL1STATE1"` / `"MCL1STATE2"` canonical state commitments, spec-allocated WAL tags, and hash-by-default epoch anchors. |
+> | **Code Entrypoints** | [`rust/crates/mastercoin-ledger-core/src/state.rs`](../../../rust/crates/mastercoin-ledger-core/src/state.rs), [`rust/crates/mastercoin-ledger-core/src/wal.rs`](../../../rust/crates/mastercoin-ledger-core/src/wal.rs), [`rust/crates/mastercoin-ledger-core/src/commitment.rs`](../../../rust/crates/mastercoin-ledger-core/src/commitment.rs), [`rust/crates/mastercoin-ledger-core/tests/attack_suite.rs`](../../../rust/crates/mastercoin-ledger-core/tests/attack_suite.rs) |
+> | **Read Next** | [LEDGER-SLICE-B-NOTES.md](LEDGER-SLICE-B-NOTES.md), [../STARK-PRIVATE-TRANSFER-SPEC.md](../STARK-PRIVATE-TRANSFER-SPEC.md) |
+
 **Status:** Frozen spec, Slice A (20 Dec 2026, Muse dispatch; Antony ruling
 22:24 ET rescoping the rebuild: a frictionless transfer ledger now, the
 shielded pool deferred to a later admission gate of its own). This document
