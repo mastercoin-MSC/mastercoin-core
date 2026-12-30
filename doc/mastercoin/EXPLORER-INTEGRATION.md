@@ -49,7 +49,7 @@ that follows Mainnet only will never see shielded activity.
 
 ## 2. Running your own Signet node
 
-Build per `INSTALL.md` (autotools) at the repo root:
+Build per [`doc/build-unix.md`](../../build-unix.md) (autotools) at the repo root:
 
 ```sh
 ./autogen.sh
@@ -158,8 +158,13 @@ A practical detection recipe for an explorer: for each tx, look at input 0; if
 it spends a P2TR output and its witness has exactly 3 items with a 64-byte first
 item and a 33-byte third item, and the middle item parses as an envelope whose
 first push starts with `MCPT`, then decode the concatenated pushes as the wire
-below. The node itself classifies with `HasPrivateTransferCarrier` and refuses
-the block on any malformed candidate (return codes in §7).
+below. The node classifies candidates with `HasPrivateTransferCarrier`. If the
+strict parse then fails, only the carrier is refused (negative return from
+`ProcessPrivateTransfer`, `src/omnicore/privatetransfer.cpp`). The Bitcoin block
+is **not** refused: `ProcessTransaction` (`src/omnicore/omnicore.cpp` lines
+1908-1916) records the result and block processing continues
+(`src/omnicore/validationinterface.cpp` lines 282-284 and 461-466), so a
+confirmed block **can** contain a refused carrier (log lines in §7).
 
 ## 5. MCPT wire layout
 
