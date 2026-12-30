@@ -257,6 +257,10 @@ fn bypass714_respelled_msg_hash_cannot_alias_a_pinned_leaf() {
 }
 
 fn claim(seed: &PathBuf, leaf: &str) -> (bool, String) {
+    claim_to(seed, leaf, "qs1_emergency_vault_dest_01")
+}
+
+fn claim_to(seed: &PathBuf, leaf: &str, dest: &str) -> (bool, String) {
     let (ok, _, err) = run(&[
         "pq-sign-claim",
         "--seed-file",
@@ -272,7 +276,7 @@ fn claim(seed: &PathBuf, leaf: &str) -> (bool, String) {
         "--cutoff-height",
         "850000",
         "--destination",
-        "qs1_emergency_vault_dest_01",
+        dest,
     ]);
     (ok, err)
 }
@@ -324,5 +328,62 @@ fn bypass714_pq_sign_claim_pin_blocks_pq_sign_and_corrupt_registry_refuses() {
     let (ok, err) = sign(&seed, "2", &a);
     assert!(!ok, "corrupt leaf registry must refuse a fresh leaf: {err}");
     assert!(!err.is_empty(), "corrupt registry refusal must explain itself");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// #714 case 18: pq-sign-claim to a second destination at one leaf is a
+// second digest under a one-time key and must refuse across runs; the
+// second destination at a fresh leaf is the control.
+#[test]
+fn bypass714_pq_sign_claim_refuses_a_second_destination_at_one_leaf() {
+    let dir = temp_dir("b714-claim-dest");
+    let seed = dir.join("pq.seed");
+    fs::write(&seed, [0x42u8; 32]).unwrap();
+    let _ = pq_root_of(&seed);
+    let (ok, err) = claim_to(&seed, "2", "qs1_emergency_vault_dest_01");
+    assert!(ok, "first pq-sign-claim must succeed: {err}");
+    let (ok, err) = claim_to(&seed, "2", "qs1_emergency_vault_dest_02");
+    assert!(
+        !ok && err.contains("already pinned"),
+        "second destination at leaf 2 must be refused: {err}"
+    );
+    let (ok, err) = claim_to(&seed, "3", "qs1_emergency_vault_dest_02");
+    assert!(ok, "control: second destination at a fresh leaf must succeed: {err}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// #714 case 17: pq-sign with an inline seed and an explicit registry pins
+// across runs, so a second inline-seed sign at the same leaf refuses.
+#[test]
+fn bypass714_pq_sign_inline_seed_second_message_refused() {
+    let dir = temp_dir("b714-sign-inline");
+    let seed = dir.join("pq.seed");
+    fs::write(&seed, [0x42u8; 32]).unwrap();
+    let root = pq_root_of(&seed);
+    let registry = dir.join(format!("wots-leaf-registry-{root}.wal"));
+    let seed_hex = "42".repeat(32);
+    let sign_inline = |mh: &str| {
+        let (ok, _, err) = run(&[
+            "pq-sign",
+            "--seed-hex",
+            &seed_hex,
+            "--leaf-registry",
+            registry.to_str().unwrap(),
+            "--height",
+            "2",
+            "--leaf",
+            "1",
+            "--msg-hash",
+            mh,
+        ]);
+        (ok, err)
+    };
+    let (ok, err) = sign_inline(&"aa".repeat(32));
+    assert!(ok, "first inline-seed pq-sign must succeed: {err}");
+    let (ok, err) = sign_inline(&"bb".repeat(32));
+    assert!(
+        !ok && err.contains("already pinned"),
+        "second inline-seed pq-sign at leaf 1 must be refused: {err}"
+    );
     let _ = fs::remove_dir_all(&dir);
 }

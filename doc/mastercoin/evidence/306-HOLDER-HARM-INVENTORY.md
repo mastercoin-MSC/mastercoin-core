@@ -271,9 +271,13 @@ registry derived from `pq_root`, explicit `--create-*-registry` flags, a
 missing registry refuses), and that WAL is never rolled back with the
 chain, so an honest signer can no longer produce B1′ under L0 after a
 rollback (merged in PR #1033; remaining #714 bypass cases and this note
-close #482). The settlement registry's own `used_leaves` rebuild stays
-journal-scoped **by design**: node-level burned-leaf tracking in bundle
-acceptance would break reorg determinism (maintainer ruling, 20 Dec 2026;
+close #482). The settlement code this row cites no longer exists on
+`main`: `shielded_v3_settlement.rs` (whose `used_leaves` rebuild was
+journal-scoped) and `shielded_v3.rs` were removed under Decision 1A in
+PR #701 (`12e9dcfeda`, 20 Dec 2026). The design constraint survives the
+deletion: any current or future node/bundle verifier must omit
+local-view burned-leaf tracking from bundle acceptance, because it would
+break reorg determinism (maintainer ruling, 20 Dec 2026;
 see `doc/mastercoin/QSB-ADOPTION.md` §6). The residue is therefore a signer
 that bypasses its own store — self-equivocation with publicly extractable
 evidence — not an honest-signer path. This row's snapshot rating above is

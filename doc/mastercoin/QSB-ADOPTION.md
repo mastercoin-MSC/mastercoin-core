@@ -249,8 +249,10 @@ supporting rules (SR-2, issues #482/#714):
 
 - The canonical leaf registry path is derived from the key's `pq_root`
   (`SingleUseStore::wots_leaf_registry_path`, `open_for_pq_root`), never
-  from the seed file's name, so copying or renaming a seed file cannot
-  resurrect a spent leaf; `pq-sign`, `pq-sign-claim`, `pq-bind`, `pq-vouch`,
+  from the seed file's name, so copying or renaming a seed file within the
+  same directory cannot resurrect a spent leaf, and a copy moved to
+  another directory resolves to a missing registry there and refuses
+  (never a silently fresh one); `pq-sign`, `pq-sign-claim`, `pq-bind`, `pq-vouch`,
   `pq-revoke`, the bond commands and `pq-rotate` all share that registry,
   and `pq-rotate` pins each key's leaf in that key's own registry
   (`create_rotation_at_leaves_guarded_two_stores`). DLC oracle nonces get
@@ -262,5 +264,14 @@ supporting rules (SR-2, issues #482/#714):
 - A signer that bypasses its own store is equivocating against itself:
   the two signatures are public evidence (and, for DLC oracles, extract the
   secret key for slashing). No node-level state can prevent that without
-  the determinism break above, so none is added; settlement-side
-  `used_leaves` remains journal-scoped by design.
+  the determinism break above, so none is added. The former settlement
+  layer whose `used_leaves` was journal-scoped (`shielded_v3_settlement.rs`)
+  no longer exists on `main`: it and `shielded_v3.rs` were removed under
+  Decision 1A in PR #701 (`12e9dcfeda`, 20 Dec 2026). Any current or
+  future node/bundle verifier must likewise omit local-view burned-leaf
+  tracking from acceptance to preserve reorg determinism.
+- Operational caveat: the WAL's hash chain detects excision, reordering,
+  and corruption, but an offline restore of an older valid WAL backup
+  while no signer holds the store open is not detectable (no external
+  head witness is wired yet; see `single_use.rs`). Never restore a leaf
+  or nonce registry from backup for a key that may have signed since.
