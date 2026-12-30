@@ -98,6 +98,59 @@ pub fn ensure_solana_cluster_allowed_for_new_swap(
     Ok(())
 }
 
+/// Well-known `getGenesisHash` values for the public Solana clusters.
+pub const SOLANA_MAINNET_GENESIS_HASH: &str = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
+pub const SOLANA_DEVNET_GENESIS_HASH: &str = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
+pub const SOLANA_TESTNET_GENESIS_HASH: &str = "4uhcVJyU9pJkvQyS88uRDiswHXSCkY3zQawwpjk2NsNY";
+
+/// Map a Solana `getGenesisHash` result to its cluster.
+pub fn solana_cluster_from_genesis_hash(hash: &str) -> Option<SolanaCluster> {
+    match hash {
+        SOLANA_MAINNET_GENESIS_HASH => Some(SolanaCluster::MainnetBeta),
+        SOLANA_DEVNET_GENESIS_HASH => Some(SolanaCluster::Devnet),
+        SOLANA_TESTNET_GENESIS_HASH => Some(SolanaCluster::Testnet),
+        _ => None,
+    }
+}
+
+/// Verify the connected Solana node's actual cluster for a new swap via
+/// `getGenesisHash`: Solana transactions carry no chain id, so the
+/// cluster is whatever node supplies the recent blockhash. A mainnet
+/// node is refused, a cluster that differs from `expected` is refused,
+/// and any failure to verify is fail-closed.
+pub fn verify_solana_rpc_genesis(
+    client: &crate::adapter::solana::SolanaRpcClient,
+    expected: SolanaCluster,
+) -> Result<(), SwapError> {
+    ensure_solana_cluster_allowed_for_new_swap(expected)?;
+    let hash = client.get_genesis_hash().map_err(|e| {
+        refusal(format!(
+            "cannot verify connected Solana node cluster at {}: {e}",
+            client.url
+        ))
+    })?;
+    let actual = solana_cluster_from_genesis_hash(&hash).ok_or_else(|| {
+        refusal(format!(
+            "connected Solana node at {} reported unknown genesis hash '{hash}'",
+            client.url
+        ))
+    })?;
+    if actual == SolanaCluster::MainnetBeta {
+        return Err(refusal(format!(
+            "connected Solana node at {} is on mainnet-beta",
+            client.url
+        )));
+    }
+    if actual != expected {
+        return Err(SwapError::InvalidState(format!(
+            "connected Solana node at {} is on cluster {}, which does not match the configured Solana cluster",
+            client.url,
+            actual.domain_id()
+        )));
+    }
+    Ok(())
+}
+
 /// Refuse a new shielded-pool swap from a wallet bound to the mainnet
 /// shielded network (`msc1` HRP). The wallet's network is the only
 /// binding between a shielded pool and an L1 network, so callers must
@@ -109,6 +162,15 @@ pub fn ensure_shielded_network_allowed_for_new_swap(
         return Err(refusal("shielded wallet network is mainnet".to_string()));
     }
     Ok(())
+}
+
+/// Refusal for a shielded address whose network prefix cannot be
+/// recognized at all (fail closed).
+pub fn refusal_for_unknown_shielded_address() -> SwapError {
+    refusal(
+        "shielded address is on an unknown network, so it cannot be verified as a test network"
+            .to_string(),
+    )
 }
 
 /// Shielded address network that corresponds to an L1 Bitcoin network.

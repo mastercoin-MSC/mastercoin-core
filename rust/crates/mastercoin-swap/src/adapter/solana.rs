@@ -20,6 +20,7 @@ use crate::dleq::{ed_mul_g_ct, ed_point_to_bytes, ed_reduce_mod_l, U256};
 use crate::monero_leg::MoneroNetwork;
 use crate::network_gate::{
     ensure_solana_cluster_allowed_for_new_swap, ensure_xmr_network_allowed_for_new_swap,
+    verify_solana_rpc_genesis,
 };
 use crate::swap_leg::SwapError;
 
@@ -368,6 +369,12 @@ impl SolanaRpcClient {
             .ok_or_else(|| SwapError::Rpc(format!("missing blockTime: {resp}")))
     }
 
+    pub fn get_genesis_hash(&self) -> Result<String, SwapError> {
+        let resp = self.call_raw("getGenesisHash", "[]")?;
+        extract_json_str(&resp, "result")
+            .ok_or_else(|| SwapError::Rpc(format!("missing genesis hash: {resp}")))
+    }
+
     pub fn get_latest_blockhash(&self) -> Result<String, SwapError> {
         let resp = self.call_raw("getLatestBlockhash", r#"[{"commitment":"finalized"}]"#)?;
         extract_json_str(&resp, "blockhash")
@@ -602,6 +609,10 @@ impl CounterpartySettlementAdapter for SolanaAdapter {
         let swap_id = compute_solana_swap_id(p);
         let escrow_pda = derive_solana_escrow_pda(&self.program_id, &swap_id);
         let rpc = self.rpc();
+        // Solana transactions carry no chain id: the connected node
+        // decides the cluster. Verify its genesis hash before any
+        // blockhash from it is used or any transaction is sent.
+        verify_solana_rpc_genesis(&rpc, self.cluster)?;
         let bh = rpc.get_latest_blockhash()?;
         let slot = rpc.get_slot_finalized()?;
 
@@ -636,8 +647,12 @@ impl CounterpartySettlementAdapter for SolanaAdapter {
         p: &SolanaLockParams,
         h: &SolanaLockHandle,
     ) -> Result<Option<String>, SwapError> {
+        // Signalling ready is part of opening a new swap, so it carries
+        // the same new-swap refusal (including connected-node genesis
+        // verification) as funding. Claim/refund stay ungated.
         self.validate_params(p)?;
         let rpc = self.rpc();
+        verify_solana_rpc_genesis(&rpc, self.cluster)?;
         let bh = rpc.get_latest_blockhash()?;
         let wire_tx = Self::build_instruction_envelope(0x02, &bh, &h.swap_id, &h.escrow_pda, &[]);
         let sig = rpc.send_transaction(&wire_tx)?;

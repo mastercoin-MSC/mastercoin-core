@@ -270,6 +270,14 @@ pub struct SwapJournalRecord {
     pub t_ed: [u8; 32],
     pub claim_sighash: [u8; 32],
     pub presig: Option<Bip340AdaptorPreSig>,
+    /// A live claim pre-signature was already issued for this swap: its
+    /// `claim_sighash`/`presig` are immutable from then on. Journals
+    /// written before this field existed derive it from the presence of
+    /// saved claim data (`btc_claim_dest_spk`) on load.
+    pub live_claim_presig_issued: bool,
+    /// Fee (sats) of the issued live claim, distinct from the refund-leg
+    /// fee `btc_fee_sats`. `None` until a live claim is issued.
+    pub btc_claim_fee_sats: Option<u64>,
     pub btc_funding_txid: Option<String>,
     pub btc_funding_vout: Option<u32>,
     pub btc_funding_sats: Option<u64>,
@@ -369,6 +377,10 @@ impl SwapJournalRecord {
             push_kv_str(&mut s, "presig_r", &hex::encode(&pre.r_compressed), true);
             push_kv_str(&mut s, "presig_s_hat", &hex::encode(&pre.s_hat), true);
             push_kv_bool(&mut s, "presig_negated_t", pre.negated_t, true);
+        }
+        push_kv_bool(&mut s, "live_claim_presig_issued", self.live_claim_presig_issued, true);
+        if let Some(v) = self.btc_claim_fee_sats {
+            push_kv_u64(&mut s, "btc_claim_fee_sats", v, true);
         }
         if let Some(v) = &self.btc_funding_txid {
             push_kv_str(&mut s, "btc_funding_txid", v, true);
@@ -624,6 +636,12 @@ impl SwapJournalRecord {
             t_ed: parse_req_hex32(json, "t_ed")?,
             claim_sighash: parse_req_hex32(json, "claim_sighash")?,
             presig,
+            // Older journals have no explicit flag: a saved claim
+            // destination means a live claim was already issued, and its
+            // signature material must be treated as immutable.
+            live_claim_presig_issued: extract_bool(json, "live_claim_presig_issued")
+                .unwrap_or_else(|| btc_claim_dest_spk.is_some()),
+            btc_claim_fee_sats: extract_u64(json, "btc_claim_fee_sats"),
             btc_funding_txid: extract_str(json, "btc_funding_txid"),
             btc_funding_vout: match extract_u64(json, "btc_funding_vout") {
                 Some(v) => Some(
@@ -1131,6 +1149,8 @@ mod tests {
                 s_hat: [0x88; 32],
                 negated_t: true,
             }),
+            live_claim_presig_issued: true,
+            btc_claim_fee_sats: Some(500),
             btc_funding_txid: Some("aa".repeat(32)),
             btc_funding_vout: Some(1),
             btc_funding_sats: Some(100_000),

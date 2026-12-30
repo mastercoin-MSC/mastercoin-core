@@ -614,7 +614,13 @@ fn run(args: &[String]) -> Result<(), String> {
             // its keys, networks, and amounts come from the journal —
             // never from fresh randomness, which could not settle or
             // refund any of them. Fail closed when the journal holds no
-            // maker swap with the secrets recovery needs.
+            // funded maker swap with the secrets recovery needs. The
+            // selected record only supplies daemon-level defaults: the
+            // daemon restores every journaled swap with its own saved
+            // terms and keys, so several swaps can be recovered at once
+            // without mixing their amounts, fees, or destinations.
+            let mut recovery_defaults: Option<mastercoin_swap::journal::SwapJournalRecord> =
+                None;
             let (internal_sk, mut refund_sk, refund_xonly, view_sk_le, xmr_view_pk) =
                 if recovery_only {
                     let dir = journal_dir.clone().ok_or(
@@ -622,15 +628,36 @@ fn run(args: &[String]) -> Result<(), String> {
                     )?;
                     let journal = SwapJournal::open(&dir).map_err(|e| e.to_string())?;
                     let records = journal.list().map_err(|e| e.to_string())?;
-                    let rec = records
+                    // Only swaps with funds already locked have anything
+                    // to recover. An abandoned unfunded proposal must
+                    // never win selection over a funded swap, and a
+                    // journal with nothing funded fails closed.
+                    let funded: Vec<_> = records
                         .iter()
-                        .find(|r| {
+                        .filter(|r| {
                             r.role == SwapRole::Maker
+                                && !r.phase.is_terminal()
                                 && r.secrets.btc_internal_sk_be.is_some()
+                                && (r.btc_funding_txid.is_some()
+                                    || r.xmr_lock_txid.is_some()
+                                    || r.shielded_swap.is_some())
                         })
-                        .ok_or(
-                            "maker-serve --recovery-only: journal contains no maker swap with persisted recovery secrets",
-                        )?;
+                        .collect();
+                    let rec = funded.first().ok_or(
+                        "maker-serve --recovery-only: journal contains no funded maker swap with persisted recovery secrets",
+                    )?;
+                    // One daemon serves one pair of connected nodes, so
+                    // funded swaps on different networks cannot share a
+                    // recovery process; refuse rather than strand some.
+                    if funded.iter().any(|r| {
+                        r.btc_network != rec.btc_network || r.xmr_network != rec.xmr_network
+                    }) {
+                        return Err(
+                            "maker-serve --recovery-only: journal holds funded maker swaps on different BTC/XMR networks; recover each network separately"
+                                .to_string(),
+                        );
+                    }
+                    recovery_defaults = Some((**rec).clone());
                     if flag_value(rest, "--network").is_some() && btc_network != rec.btc_network {
                         return Err(format!(
                             "maker-serve --recovery-only: --network does not match the journaled swaps' BTC network {:?}",
@@ -695,19 +722,37 @@ fn run(args: &[String]) -> Result<(), String> {
             let btc_rpc_ep = flag_value(rest, "--btc-rpc");
             let xmr_rpc_ep = flag_value(rest, "--xmr-rpc");
             let socks5 = flag_value(rest, "--socks5");
-            let xmr_claim_dest = flag_value(rest, "--xmr-claim-dest");
+            // In recovery-only mode, saved per-swap values are the
+            // defaults whenever a flag is omitted: resetting the fee
+            // or confirmation floors (or dropping the sweep
+            // destination) at restart would change transactions that
+            // were already pre-signed against the saved values.
+            let xmr_claim_dest = flag_value(rest, "--xmr-claim-dest").or_else(|| {
+                recovery_defaults
+                    .as_ref()
+                    .and_then(|r| r.xmr_claim_dest_address.clone())
+            });
             let btc_min_confs: u64 = match flag_value(rest, "--btc-min-confs") {
                 Some(s) => s.parse().map_err(|_| "invalid --btc-min-confs integer")?,
-                None => DEFAULT_BTC_SWEEP_MIN_CONFS,
+                None => recovery_defaults
+                    .as_ref()
+                    .map(|r| r.btc_min_confs)
+                    .unwrap_or(DEFAULT_BTC_SWEEP_MIN_CONFS),
             };
             let xmr_min_confs: u64 = match flag_value(rest, "--xmr-min-confs") {
                 Some(s) => s.parse().map_err(|_| "invalid --xmr-min-confs integer")?,
-                None => 10,
+                None => recovery_defaults
+                    .as_ref()
+                    .map(|r| r.xmr_min_confs)
+                    .unwrap_or(10),
             };
 
             let btc_fee_sats: u64 = match flag_value(rest, "--btc-fee-sats") {
                 Some(s) => s.parse().map_err(|_| "invalid --btc-fee-sats integer")?,
-                None => 500,
+                None => recovery_defaults
+                    .as_ref()
+                    .map(|r| r.btc_fee_sats)
+                    .unwrap_or(500),
             };
 
             let omni_pid_opt: Option<u32> = match flag_value(rest, "--omni-property-id") {
@@ -771,6 +816,34 @@ fn run(args: &[String]) -> Result<(), String> {
                     SwapAssetMode::L1Omni {
                         property_id,
                         property_amount,
+                    },
+                    None,
+                )
+            } else if let Some(meta) = recovery_defaults
+                .as_ref()
+                .and_then(|r| r.shielded_swap.as_ref())
+            {
+                // Recovery of a shielded swap whose pool flags were not
+                // re-supplied: serve it from its saved metadata. No
+                // wallet is attached, so no new shielded lock can be
+                // opened; settlement reads the pool directly.
+                (
+                    SwapAssetMode::ShieldedPool {
+                        pool_addr: meta.pool_addr.clone(),
+                        asset_id: meta.asset_id,
+                        shielded_amount: meta.shielded_amount,
+                        refund_epoch_delta: 0,
+                    },
+                    None,
+                )
+            } else if let Some(om) = recovery_defaults
+                .as_ref()
+                .and_then(|r| r.omni_property.as_ref())
+            {
+                (
+                    SwapAssetMode::L1Omni {
+                        property_id: om.property_id,
+                        property_amount: om.property_amount,
                     },
                     None,
                 )

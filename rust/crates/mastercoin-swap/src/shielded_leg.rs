@@ -103,6 +103,39 @@ pub struct PoolSwapSnapshot {
 }
 
 impl ShieldedPoolLeg {
+    /// New-swap network binding for this leg: the taker address HRP
+    /// (`msc1` mainnet, `tmsc1` signet/testnet, `rmsc1` regtest) and
+    /// every attached wallet must be bound to a non-mainnet shielded
+    /// network. `lock_address` and `verify_lock` are steps in opening
+    /// a new swap (a session funds its counterparty leg against
+    /// them), so both pass through here; claim, extraction, and
+    /// refund of an existing lock do not.
+    fn ensure_allowed_for_new_swap(&self) -> Result<(), SwapError> {
+        use mastercoin_shielded::subaddress::ShieldedNetwork;
+        let address_network = if self.taker_msc1_address.starts_with("tmsc1") {
+            ShieldedNetwork::Signet
+        } else if self.taker_msc1_address.starts_with("rmsc1") {
+            ShieldedNetwork::Regtest
+        } else if self.taker_msc1_address.starts_with("msc1") {
+            ShieldedNetwork::Mainnet
+        } else {
+            return Err(crate::network_gate::refusal_for_unknown_shielded_address());
+        };
+        ensure_shielded_network_allowed_for_new_swap(address_network)?;
+        for wallet in [&self.taker_wallet, &self.maker_wallet].into_iter().flatten() {
+            let w = wallet.lock().unwrap_or_else(|e| e.into_inner());
+            ensure_shielded_network_allowed_for_new_swap(w.network)?;
+            if !w.network.hrp_matches(address_network) {
+                return Err(SwapError::InvalidState(format!(
+                    "shielded wallet network {} does not match taker address network {}",
+                    w.network.as_str(),
+                    address_network.as_str()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Query `pool_id` from a caller-trusted `ShieldedPoolServer` endpoint (`/v2/status`).
     pub fn fetch_trusted_pool_id(
         trusted_pool_addr: &str,
@@ -249,15 +282,17 @@ impl SwapLeg for ShieldedPoolLeg {
     }
 
     fn lock_address(&self) -> Result<String, SwapError> {
-        // Validate unified shielded primary or subaddress format
-        // (`msc1`/`tmsc1`/`rmsc1` by network; the network binding
-        // itself is enforced by the daemon/wallet layers).
+        // Validate unified shielded primary or subaddress format and
+        // its network binding: a mainnet (`msc1`) address must never
+        // be handed out as the funding target of a new swap.
+        self.ensure_allowed_for_new_swap()?;
         ShieldedRecipient::decode_unified_any(&self.taker_msc1_address)
             .map_err(SwapError::InvalidProof)?;
         Ok(self.taker_msc1_address.clone())
     }
 
     fn verify_lock(&self, expected_amount: u64) -> Result<LockReceipt, SwapError> {
+        self.ensure_allowed_for_new_swap()?;
         // Fail closed if `taker_wallet` is absent: M2 outputs blind both `asset_id` and `amount`,
         // so only Taker's Hybrid-PQ view key can verify the locked output value!
         let Some(ref w_arc) = self.taker_wallet else {

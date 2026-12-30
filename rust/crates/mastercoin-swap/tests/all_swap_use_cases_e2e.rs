@@ -1297,6 +1297,8 @@ fn test_use_case_8_adversarial_qa_regressions_e2e() {
         t_ed,
         claim_sighash: [0x44u8; 32],
         presig: None,
+        live_claim_presig_issued: false,
+        btc_claim_fee_sats: None,
         btc_funding_txid: None,
         btc_funding_vout: None,
         btc_funding_sats: None,

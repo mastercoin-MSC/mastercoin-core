@@ -367,6 +367,8 @@ fn maker_refund_fixture(confirmations: u64, discover: bool) -> RefundFixture {
         t_ed,
         claim_sighash: [0u8; 32],
         presig: None,
+        live_claim_presig_issued: false,
+        btc_claim_fee_sats: None,
         refund_presig: Some(refund_presig),
         maker_share_secp: Some(maker_share_pt.to_compressed_bytes()),
         maker_xmr_spend_pk: None,

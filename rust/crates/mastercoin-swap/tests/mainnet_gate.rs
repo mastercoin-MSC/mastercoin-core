@@ -580,6 +580,8 @@ fn mainnet_journal_record() -> SwapJournalRecord {
         )))),
         claim_sighash: [0x77; 32],
         presig: Some(Bip340AdaptorPreSig {
+        live_claim_presig_issued: false,
+        btc_claim_fee_sats: None,
             r_compressed: valid_compressed(b"mainnet-gate-presig-r"),
             s_hat: Scalar::from_be_bytes_mod_n(&sha256(b"mainnet-gate-presig-s")).to_be_bytes(),
             negated_t: false,
