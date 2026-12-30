@@ -1020,16 +1020,24 @@ pub fn plan_zero_gas_checkout(
     } else {
         NetworkClass::Testnet
     };
-    let dummy_dest = match net_class {
-        NetworkClass::Mainnet => "mscp1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq".to_string(),
-        NetworkClass::Testnet => "tmscp1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq".to_string(),
+    let unified_net = match link.network.as_str() {
+        "mainnet" => mastercoin_wire::UnifiedNetwork::Mainnet,
+        "signet" => mastercoin_wire::UnifiedNetwork::Signet,
+        "regtest" => mastercoin_wire::UnifiedNetwork::Regtest,
+        _ => mastercoin_wire::UnifiedNetwork::Testnet,
     };
+    // Canonical non-zero BabyBear pk_hash (each LE limb 0x01010101 < 0x78000001) for swap route preflight.
+    let preflight_dest = mastercoin_wire::encode_unified_address(
+        unified_net,
+        &mastercoin_wire::UnifiedReceiver::ShieldedStarkV0 { pk_hash: [1u8; 32] },
+    )
+    .map_err(|e| format!("cross-asset swap preflight destination error: {}", e))?;
     let user_zero_gas = input.buyer_btc_gas_sats < MIN_SELF_FUNDED_L1_GAS_SATS;
     let swap_req = EasyExchangeRequest {
         from_rail: source_rail_for_asset(&input.buyer_pay_asset),
         from_asset: input.buyer_pay_asset.clone(),
         amount_atomic: required_pay.max(1),
-        destination_input: dummy_dest,
+        destination_input: preflight_dest,
         source_network: net_class,
         preset: ExchangePreset::LowestCostPrivate,
         user_has_zero_native_gas: user_zero_gas,

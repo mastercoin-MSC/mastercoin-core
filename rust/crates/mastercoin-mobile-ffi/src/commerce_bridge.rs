@@ -1099,10 +1099,18 @@ pub fn commerce_evaluate_checkout_impl(params_json: &str) -> Result<String, Stri
             } else {
                 NetworkClass::Testnet
             };
-            let dest = match net_class {
-                NetworkClass::Mainnet => "mscp1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq".to_string(),
-                NetworkClass::Testnet => "tmscp1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq".to_string(),
+            let unified_net = match link.network.as_str() {
+                "mainnet" => mastercoin_wire::UnifiedNetwork::Mainnet,
+                "signet" => mastercoin_wire::UnifiedNetwork::Signet,
+                "regtest" => mastercoin_wire::UnifiedNetwork::Regtest,
+                _ => mastercoin_wire::UnifiedNetwork::Testnet,
             };
+            // Canonical non-zero BabyBear pk_hash (each LE limb 0x01010101 < 0x78000001) for swap route preflight.
+            let dest = mastercoin_wire::encode_unified_address(
+                unified_net,
+                &mastercoin_wire::UnifiedReceiver::ShieldedStarkV0 { pk_hash: [1u8; 32] },
+            )
+            .map_err(|e| format!("swap preflight destination error: {e}"))?;
             let zero_gas = buyer_btc_gas < MIN_SELF_FUNDED_L1_GAS_SATS;
             let preflight = plan_easy_exchange(
                 &EasyExchangeRequest {
