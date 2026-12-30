@@ -63,9 +63,12 @@ it, and nobody needs permission to use it or to help build it.
 - **No tolls.** The protocol charges nothing and requires nothing — not
   its own token, not anyone's approval. Where a cost exists, it is
   Bitcoin's fee, paid to miners. One legacy exception is still live: the
-  2013 Send-To-Owners rule burns a willet of MSC per recipient, the one
-  place a sender must still hold MSC. It ends when the STOV1 change
-  ships and activates.
+  Send-To-Owners rule charges a willet of MSC (or TMSC) per recipient,
+  the one place a sender must still hold MSC. Its removal is planned
+  (maintainer decision, 30 Dec 2026), leaving only the normal Bitcoin
+  transaction fee paid to miners, with no STO-specific fee floor; the
+  current rule stays in effect until the removal consensus change is
+  activated (no activation date yet).
 - **Nothing promised.** We make no claims about price and no promises to
   holders. What we publish is what is true, including the parts that are
   unfinished or wrong — errata over spin, every time.

@@ -533,8 +533,19 @@ pub fn build_class_c_tx(req: &BuildClassCRequest) -> Result<BuiltTransaction, St
     }
 
     let payload_bytes = req.payload.encode();
+    if payload_bytes.len() > mastercoin_wire::script::MAX_OMNI_CLASS_C_PAYLOAD {
+        return Err(format!(
+            "Omni Class C payload {} bytes exceeds maximum {}",
+            payload_bytes.len(),
+            mastercoin_wire::script::MAX_OMNI_CLASS_C_PAYLOAD
+        ));
+    }
+    let enforce_83b_relay = !matches!(
+        req.payload,
+        OmniPayload::IssuanceManagedPegged { .. } | OmniPayload::OracleSetUpdate { .. }
+    );
     let op_return_script =
-        omni_class_c_script(&payload_bytes, true).map_err(|e| e.to_string())?;
+        omni_class_c_script(&payload_bytes, enforce_83b_relay).map_err(|e| e.to_string())?;
     build_op_return_tx(
         op_return_script,
         mastercoin_wire::hex::encode(&payload_bytes),
