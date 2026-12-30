@@ -1,59 +1,59 @@
 :root,
 [data-theme="light"] {
-  --bg: #e7efe8;
-  --bg-2: #d5e4d8;
-  --ink: #122026;
-  --muted: #5b6b70;
-  --line: #c9d5cf;
-  --sheet: #f7f4ee;
-  --brand: #0c3b44;
-  --brand-2: #145864;
-  --brand-ink: #f4efe6;
+  --bg: #e7f0f4;
+  --bg-2: #d2e4ec;
+  --ink: #0c1d27;
+  --muted: #4a606d;
+  --line: #c5d6df;
+  --sheet: #f8fbfc;
+  --brand: #063b52;
+  --brand-2: #0066AC;
+  --brand-ink: #f4f9fc;
   --copper: #c4531c;
   --copper-ink: #fff7f1;
   --danger: #a1261c;
-  --check: #f3efe4;
-  --settings: #eef3f1;
-  --focus: #d36a32;
-  --shadow: 0 24px 50px rgba(12, 40, 44, 0.16);
+  --check: #ecf3f6;
+  --settings: #eaf2f6;
+  --focus: #0A9FE3;
+  --shadow: 0 24px 50px rgba(0, 45, 105, 0.14);
 }
 
 [data-theme="dark"] {
-  --bg: #081114;
-  --bg-2: #0d1b1f;
-  --ink: #f3eee6;
-  --muted: #a9b6b4;
-  --line: #243338;
-  --sheet: #101a1d;
-  --brand: #123f48;
-  --brand-2: #1b5b66;
-  --brand-ink: #f4efe6;
+  --bg: #061118;
+  --bg-2: #0a1d28;
+  --ink: #eef5f9;
+  --muted: #99b2be;
+  --line: #1c3442;
+  --sheet: #0c1b24;
+  --brand: #0066AC;
+  --brand-2: #0A9FE3;
+  --brand-ink: #f5fafe;
   --copper: #f0a36a;
   --copper-ink: #1a100b;
   --danger: #ff8d7e;
-  --check: #141c1a;
-  --settings: #12191b;
-  --focus: #e08a55;
+  --check: #0e202b;
+  --settings: #0c1b24;
+  --focus: #0A9FE3;
   --shadow: 0 24px 50px rgba(0, 0, 0, 0.38);
 }
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    --bg: #081114;
-    --bg-2: #0d1b1f;
-    --ink: #f3eee6;
-    --muted: #a9b6b4;
-    --line: #243338;
-    --sheet: #101a1d;
-    --brand: #123f48;
-    --brand-2: #1b5b66;
-    --brand-ink: #f4efe6;
+    --bg: #061118;
+    --bg-2: #0a1d28;
+    --ink: #eef5f9;
+    --muted: #99b2be;
+    --line: #1c3442;
+    --sheet: #0c1b24;
+    --brand: #0066AC;
+    --brand-2: #0A9FE3;
+    --brand-ink: #f5fafe;
     --copper: #f0a36a;
     --copper-ink: #1a100b;
     --danger: #ff8d7e;
-    --check: #141c1a;
-    --settings: #12191b;
-    --focus: #e08a55;
+    --check: #0e202b;
+    --settings: #0c1b24;
+    --focus: #0A9FE3;
     --shadow: 0 24px 50px rgba(0, 0, 0, 0.38);
   }
 }
@@ -88,6 +88,7 @@ html, body {
 
 .brand { display: flex; align-items: center; gap: 0.75rem; }
 .logo-mark { color: var(--brand); display: grid; }
+.logo-mark img, .welcome-mark img { display: block; }
 h1 { margin: 0; font-size: 1.15rem; letter-spacing: -0.04em; }
 .brand-sub { margin: 0; color: var(--muted); font-size: 0.78rem; }
 h2 { margin: 0.15rem 0 0.55rem; font-size: clamp(1.55rem, 3vw, 2.05rem); letter-spacing: -0.045em; line-height: 1.12; }
@@ -164,11 +165,11 @@ h2 { margin: 0.15rem 0 0.55rem; font-size: clamp(1.55rem, 3vw, 2.05rem); letter-
   padding: 2.2rem 1.6rem 1.9rem;
 }
 .welcome-sheet h2, .welcome-sheet .lede { color: var(--brand-ink); }
-.welcome-sheet .lede { color: #e7ddd0; }
+.welcome-sheet .lede { color: #dbeaf3; }
 .welcome-mark { display: grid; place-items: center; margin-bottom: 0.8rem; }
 .welcome-sheet .btn.secondary {
   color: var(--brand-ink);
-  box-shadow: inset 0 0 0 1.5px rgba(244, 239, 230, 0.4);
+  box-shadow: inset 0 0 0 1.5px rgba(244, 249, 252, 0.42);
 }
 a.btn {
   display: inline-flex;
@@ -181,10 +182,10 @@ a.btn {
   color: #ffd2b3;
   box-shadow: inset 0 0 0 1.5px currentColor;
 }
-.welcome-sheet input, .welcome-sheet textarea, .welcome-sheet label { color: #f4efe6; }
+.welcome-sheet input, .welcome-sheet textarea, .welcome-sheet label { color: var(--brand-ink); }
 .welcome-sheet input, .welcome-sheet textarea {
-  border-color: rgba(244, 239, 230, 0.28);
-  background: rgba(8, 20, 22, 0.2);
+  border-color: rgba(244, 249, 252, 0.3);
+  background: rgba(6, 17, 24, 0.24);
 }
 .welcome-sheet .text-btn { color: #ffd2b3; }
 
@@ -295,7 +296,7 @@ input[type="checkbox"] {
 }
 .preview-line {
   margin: 0;
-  color: #f4efe6;
+  color: var(--brand-ink);
   font-size: 0.98rem;
   line-height: 1.55;
 }
@@ -303,8 +304,8 @@ input[type="checkbox"] {
   margin: 0;
   padding: 0.95rem 1rem;
   border-radius: 1rem;
-  background: rgba(8, 20, 22, 0.28);
-  color: #f7f1e6;
+  background: rgba(6, 17, 24, 0.3);
+  color: var(--brand-ink);
   font-size: 1.02rem;
   line-height: 1.55;
   letter-spacing: 0.03em;
