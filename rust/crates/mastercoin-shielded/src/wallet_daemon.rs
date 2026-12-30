@@ -1598,11 +1598,13 @@ impl ShieldedWallet {
             (n.amount, n.subaddress)
         };
         if let Some(sub_idx) = note_subaddr {
-            let cover_sub = self
-                .subaddresses
-                .as_mut()
-                .ok_or_else(|| "subaddress wallet unavailable".to_string())?
-                .subaddress(SubaddressIndex::new(sub_idx.major, 0))?;
+            // Route the internal (major, 0) cover target through
+            // ShieldedWallet::subaddress so its candidate state is
+            // capacity-checked and persisted before mutation; deriving
+            // it directly on SubaddressWallet left the covered note
+            // invisible after a restart (major past the default
+            // lookahead) and could break later saves near capacity.
+            let cover_sub = self.subaddress(SubaddressIndex::new(sub_idx.major, 0))?;
             self.send_private_recipient(
                 &ShieldedRecipient::Subaddress(cover_sub),
                 asset_id,
@@ -1949,11 +1951,12 @@ impl ShieldedWallet {
             let refund_ring = claim_ring;
             let refund_pos = claim_pos;
             let maker_refund_target = if let Some(sub_idx) = note_subaddr {
-                let sub = self
-                    .subaddresses
-                    .as_mut()
-                    .ok_or_else(|| "subaddress wallet unavailable".to_string())?
-                    .subaddress(SubaddressIndex::new(sub_idx.major, 0))?;
+                // Same persisting, capacity-checked issuance path as
+                // cover traffic (see send_cover_traffic): the refund
+                // target (major, 0) must be persisted before use so a
+                // refunded note stays visible after a restart and a
+                // near-capacity wallet fails closed here instead.
+                let sub = self.subaddress(SubaddressIndex::new(sub_idx.major, 0))?;
                 ShieldedRecipient::Subaddress(sub)
             } else {
                 ShieldedRecipient::Primary(self.address())

@@ -1,18 +1,22 @@
 //! Regression/attack tests for the Gemini blocking findings B-1..B-4 on
 //! PR #1048 @ 7b73acdbd2. Each test reproduces the reported failure mode
 //! against the public wallet/pool APIs (builder level, not helpers).
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use mastercoin_shielded::pool_server::{ShieldedPoolServer, ShieldedPoolState};
-use mastercoin_shielded::secp256k1::{mul_g_ct, Scalar};
+use mastercoin_shielded::pool_server::{PoolNoteRecord, ShieldedPoolServer, ShieldedPoolState};
+use mastercoin_shielded::secp256k1::{mul_g_ct, pedersen_commit_asset, Scalar};
 use mastercoin_shielded::sha256::sha256;
-use mastercoin_shielded::subaddress::{SubaddressIndex, SubaddressWallet};
+use mastercoin_shielded::subaddress::{
+    encrypt_subaddress_note_envelope, SubaddressIndex, SubaddressWallet,
+};
 use mastercoin_shielded::wallet_daemon::{
     build_hybrid_pegin_note, http_request, ShieldedRecipient, ShieldedWallet,
     ShieldedWalletServer,
 };
 use mastercoin_shielded::wallet_store::{
-    decrypt_wallet_bytes, encode_base64, encrypt_wallet_bytes_with_state, WalletSubaddressState,
+    decrypt_wallet_bytes, encode_base64, encrypt_wallet_bytes_with_state, load_encrypted_wallet,
+    WalletSubaddressState, MAX_PERSISTED_ISSUED_RANGES, MAX_PERSISTED_SUBADDRESS_ACCOUNTS,
 };
 use mastercoin_wire::hex;
 
@@ -176,44 +180,78 @@ fn b2_builder_outputs_have_equal_envelope_lengths() {
         }
     }
 
-    // Private send builder (subaddress recipient, empty memo): the two
-    // notes the pool appends must have identical envelope lengths.
-    let notes_before = pool.state.lock().unwrap().notes.len();
-    alice
-        .send_private_recipient(&ShieldedRecipient::Subaddress(bob_sub.clone()), 1, 400, b"", false)
-        .unwrap();
-    {
+    // Top Alice up so every memo case below spends its own note.
+    for i in 0..5 {
+        let (c, pk, env) =
+            build_hybrid_pegin_note(&alice_addr, 1, 1_000, format!("topup-{i}").as_bytes())
+                .unwrap();
+        pool.state.lock().unwrap().peg_in(c, pk, env).unwrap();
+    }
+    assert_eq!(alice.sync_from_pool().unwrap(), 5);
+
+    // Private send builder (subaddress recipient), empty/short/200-byte
+    // memos: the two notes the pool appends must have identical envelope
+    // lengths. With uniform padding removed, the 200-byte payment grows
+    // past the empty-memo change output and this fails.
+    for memo in [b"".as_slice(), b"hi".as_slice(), &[b'x'; 200][..]] {
+        let notes_before = pool.state.lock().unwrap().notes.len();
+        alice
+            .send_private_recipient(
+                &ShieldedRecipient::Subaddress(bob_sub.clone()),
+                1,
+                400,
+                memo,
+                false,
+            )
+            .unwrap();
         let st = pool.state.lock().unwrap();
         assert_eq!(st.notes.len(), notes_before + 2);
         let a = st.notes[notes_before].envelope_bytes.len();
         let b = st.notes[notes_before + 1].envelope_bytes.len();
-        assert_eq!(a, b, "send payment/change envelope lengths differ: {a} vs {b}");
+        assert_eq!(
+            a, b,
+            "send payment/change envelope lengths differ for memo len {}: {a} vs {b}",
+            memo.len()
+        );
     }
 
-    // Adaptor swap lock builder: claim pair and refund pair must each be
-    // length-uniform (empty taker memo is the worst case).
+    // Adaptor swap lock builder, empty/short/200-byte taker memos: claim
+    // pair and refund pair must each be length-uniform. With uniform
+    // padding removed, the 200-byte claim payment grows past its
+    // empty-memo change output and this fails.
     let t_secp = mul_g_ct(Scalar::from_u64(0xAB_CDE)).to_bytes();
-    let lock = alice
-        .lock_adaptor_swap(&ShieldedRecipient::Subaddress(bob_sub), 1, 400, &t_secp, 5, b"")
-        .unwrap();
-    let claim = &lock.claim_tx_unsigned.outputs;
-    assert_eq!(claim.len(), 2);
-    assert_eq!(
-        claim[0].envelope_bytes.len(),
-        claim[1].envelope_bytes.len(),
-        "swap claim payment/change envelope lengths differ: {} vs {}",
-        claim[0].envelope_bytes.len(),
-        claim[1].envelope_bytes.len()
-    );
-    let refund = &lock.refund_tx.outputs;
-    assert_eq!(refund.len(), 2);
-    assert_eq!(
-        refund[0].envelope_bytes.len(),
-        refund[1].envelope_bytes.len(),
-        "swap refund/dummy envelope lengths differ: {} vs {}",
-        refund[0].envelope_bytes.len(),
-        refund[1].envelope_bytes.len()
-    );
+    for memo in [b"".as_slice(), b"hi".as_slice(), &[b'x'; 200][..]] {
+        let lock = alice
+            .lock_adaptor_swap(
+                &ShieldedRecipient::Subaddress(bob_sub.clone()),
+                1,
+                400,
+                &t_secp,
+                5,
+                memo,
+            )
+            .unwrap();
+        let claim = &lock.claim_tx_unsigned.outputs;
+        assert_eq!(claim.len(), 2);
+        assert_eq!(
+            claim[0].envelope_bytes.len(),
+            claim[1].envelope_bytes.len(),
+            "swap claim payment/change envelope lengths differ for memo len {}: {} vs {}",
+            memo.len(),
+            claim[0].envelope_bytes.len(),
+            claim[1].envelope_bytes.len()
+        );
+        let refund = &lock.refund_tx.outputs;
+        assert_eq!(refund.len(), 2);
+        assert_eq!(
+            refund[0].envelope_bytes.len(),
+            refund[1].envelope_bytes.len(),
+            "swap refund/dummy envelope lengths differ for memo len {}: {} vs {}",
+            memo.len(),
+            refund[0].envelope_bytes.len(),
+            refund[1].envelope_bytes.len()
+        );
+    }
 
     pool.stop();
 }
@@ -312,4 +350,205 @@ fn b4_failed_http_restore_leaves_live_wallet_unchanged() {
     drop(w);
     srv.stop();
     let _ = std::fs::remove_file(&blocker);
+}
+
+// ---------------------------------------------------------------------
+// Swarm 1048-gemini-b8a9d056 follow-up blockers B-1/B-2 (numbering of
+// that verdict, distinct from the B-1..B-4 above).
+// B-1: cover traffic and the adaptor-swap refund branch derived
+// `(major, 0)` directly on SubaddressWallet, bypassing
+// ShieldedWallet::subaddress persistence/capacity checks, so the
+// covered/refunded note was invisible after a restart for accounts
+// past the default lookahead (major >= 4), and near capacity the
+// unpersisted index broke later saves/backups.
+
+fn explicit_subnote_fixture(
+    name: &str,
+    tag: &[u8],
+    major: u32,
+    minor: u32,
+) -> (ShieldedPoolServer, ShieldedWallet, String, PathBuf) {
+    let pool_id = sha256(tag);
+    let admin_tok = sha256(b"gem1048-b1-admin");
+    let admin_hex = hex::encode(&admin_tok);
+    let state = ShieldedPoolState::new(pool_id, vec![1], 4, None).unwrap();
+    let mut pool = ShieldedPoolServer::start("127.0.0.1:0", state, admin_tok, None).unwrap();
+    let path = tmp_wallet(name);
+    let mut alice = ShieldedWallet::from_seed(&sha256(tag), pool.bind_addr.clone())
+        .with_wallet_file_and_passphrase(path.clone(), "correct-horse-1");
+    alice.save_to_wallet_file(&path, "correct-horse-1").unwrap();
+    let alice_sub = alice.subaddress(SubaddressIndex::new(major, minor)).unwrap();
+    let decoy = ShieldedWallet::from_seed(&sha256(b"gem1048-b1-decoy"), pool.bind_addr.clone());
+    for i in 0..3u8 {
+        let (c, pk, env) =
+            build_hybrid_pegin_note(&decoy.address(), 1, 1_000, &[b'd', i]).unwrap();
+        pool.state.lock().unwrap().peg_in(c, pk, env).unwrap();
+    }
+    let bl = Scalar::from_be_bytes_exact(&[0x33; 32]).unwrap();
+    let (pk, env) = encrypt_subaddress_note_envelope(&alice_sub, 1, 1_000, bl, b"pay").unwrap();
+    let c = pedersen_commit_asset(1_000, bl, 1).to_bytes();
+    pool.state.lock().unwrap().peg_in(c, pk, env).unwrap();
+    assert_eq!(alice.sync_from_pool().unwrap(), 1);
+    assert_eq!(
+        alice.subaddress_balances_by_account()[&major][&1],
+        1_000,
+        "fixture explicit subaddress note not visible"
+    );
+    (pool, alice, admin_hex, path)
+}
+
+#[test]
+fn b1_cover_to_account_zero_index_survives_save_restore() {
+    let (mut pool, mut alice, admin_hex, path) =
+        explicit_subnote_fixture("cover42", b"gem1048-b1-cover", 4, 2);
+    alice.send_cover_traffic(1).unwrap();
+    assert!(
+        alice.subaddress_persistence_state().issued.contains(&(4, 0)),
+        "cover target (4,0) not in persisted issued state"
+    );
+    http_request(&pool.bind_addr, "POST", "/v2/epoch/flush", Some(&admin_hex), Some("{}"))
+        .expect("flush cover epoch");
+    alice.save_to_wallet_file(&path, "correct-horse-1").unwrap();
+    drop(alice);
+    let stored = load_encrypted_wallet(&path, "correct-horse-1").unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(stored.subaddress_state.issued.contains(&(4, 0)));
+    let mut restored =
+        ShieldedWallet::from_stored_wallet(&stored, stored.pool_addr.clone()).unwrap();
+    restored.sync_from_pool().unwrap();
+    assert_eq!(restored.balances().get(&1), Some(&1_000), "covered balance invisible after restore");
+    assert_eq!(restored.subaddress_balances_by_account()[&4][&1], 1_000);
+    pool.stop();
+}
+
+#[test]
+fn b1_refund_to_account_zero_index_survives_save_restore() {
+    let (mut pool, mut alice, _admin_hex, path) =
+        explicit_subnote_fixture("refund53", b"gem1048-b1-refund", 5, 3);
+    let bob = ShieldedWallet::from_seed(&sha256(b"gem1048-b1-bob"), pool.bind_addr.clone());
+    let t_secp = mul_g_ct(Scalar::from_u64(0xFEED)).to_bytes();
+    let lock = alice
+        .lock_adaptor_swap(&ShieldedRecipient::Primary(bob.address()), 1, 400, &t_secp, 5, b"swap-memo")
+        .unwrap();
+    assert!(
+        alice.subaddress_persistence_state().issued.contains(&(5, 0)),
+        "refund target (5,0) not in persisted issued state"
+    );
+    let refund_records: Vec<PoolNoteRecord> = lock
+        .refund_tx
+        .outputs
+        .iter()
+        .map(|o| PoolNoteRecord {
+            commitment: o.commitment,
+            note_pk: o.note_pk,
+            envelope_bytes: o.envelope_bytes.clone(),
+        })
+        .collect();
+    alice.save_to_wallet_file(&path, "correct-horse-1").unwrap();
+    drop(alice);
+    let stored = load_encrypted_wallet(&path, "correct-horse-1").unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(stored.subaddress_state.issued.contains(&(5, 0)));
+    let mut restored =
+        ShieldedWallet::from_stored_wallet(&stored, stored.pool_addr.clone()).unwrap();
+    assert_eq!(restored.scan_notes(&refund_records, &BTreeSet::new()), 1);
+    assert_eq!(restored.balances().get(&1), Some(&1_000), "refunded balance invisible after restore");
+    assert_eq!(restored.subaddress_balances_by_account()[&5][&1], 1_000);
+    pool.stop();
+}
+
+#[test]
+fn b1_cover_and_refund_fail_closed_near_persisted_capacity() {
+    // Fill every persisted range slot (4095 isolated odd minors on
+    // account 0 plus the explicit (4,2)), so issuing internal (4,0)
+    // would exceed MAX_PERSISTED_ISSUED_RANGES.
+    let pool_id = sha256(b"gem1048-b1-cap-pool");
+    let admin_tok = sha256(b"gem1048-b1-cap-admin");
+    let state = ShieldedPoolState::new(pool_id, vec![1], 4, None).unwrap();
+    let mut pool = ShieldedPoolServer::start("127.0.0.1:0", state, admin_tok, None).unwrap();
+    let seed = sha256(b"gem1048-b1-cap");
+    let mut issued: Vec<(u32, u32)> = (0..(MAX_PERSISTED_ISSUED_RANGES as u32 - 1))
+        .map(|i| (0, 2 * i + 1))
+        .collect();
+    issued.push((4, 2));
+    let full_state = WalletSubaddressState {
+        next_minor_by_account: vec![(0, 1), (4, 1)],
+        issued,
+    };
+    let raw = encrypt_wallet_bytes_with_state(
+        &seed,
+        &pool.bind_addr.clone(),
+        "correct-horse-1",
+        100,
+        &full_state,
+    )
+    .unwrap();
+    let stored = decrypt_wallet_bytes(&raw, "correct-horse-1").unwrap();
+    let mut alice =
+        ShieldedWallet::from_stored_wallet(&stored, stored.pool_addr.clone()).unwrap();
+    let alice_sub = alice.subaddress(SubaddressIndex::new(4, 2)).unwrap();
+    let decoy = ShieldedWallet::from_seed(&sha256(b"gem1048-b1-cap-decoy"), pool.bind_addr.clone());
+    for i in 0..3u8 {
+        let (c, pk, env) =
+            build_hybrid_pegin_note(&decoy.address(), 1, 1_000, &[b'd', i]).unwrap();
+        pool.state.lock().unwrap().peg_in(c, pk, env).unwrap();
+    }
+    let bl = Scalar::from_be_bytes_exact(&[0x33; 32]).unwrap();
+    let (pk, env) = encrypt_subaddress_note_envelope(&alice_sub, 1, 1_000, bl, b"pay").unwrap();
+    let c = pedersen_commit_asset(1_000, bl, 1).to_bytes();
+    pool.state.lock().unwrap().peg_in(c, pk, env).unwrap();
+    assert_eq!(alice.sync_from_pool().unwrap(), 1);
+
+    let notes_before = pool.state.lock().unwrap().notes.len();
+    let err = alice
+        .send_cover_traffic(1)
+        .expect_err("cover past persisted capacity must fail closed");
+    assert!(err.contains("capacity"), "got: {err}");
+    let bob = ShieldedWallet::from_seed(&sha256(b"gem1048-b1-cap-bob"), pool.bind_addr.clone());
+    let t_secp = mul_g_ct(Scalar::from_u64(0xBEEF)).to_bytes();
+    let err = alice
+        .lock_adaptor_swap(&ShieldedRecipient::Primary(bob.address()), 1, 400, &t_secp, 5, b"m")
+        .expect_err("refund issuance past persisted capacity must fail closed");
+    assert!(err.contains("capacity"), "got: {err}");
+    assert!(!alice.subaddress_persistence_state().issued.contains(&(4, 0)));
+    assert_eq!(pool.state.lock().unwrap().notes.len(), notes_before, "failed ops submitted notes");
+    alice
+        .export_encrypted_backup_bytes("backup-pass-1")
+        .expect("backup must still succeed after failed cover/refund issuance");
+    pool.stop();
+}
+
+// B-2 (swarm verdict numbering): the 1,024-account persisted cap must
+// be enforced at issuance (candidate state), including for ephemeral
+// wallets with no bound wallet file. Mobile FFI routes through the
+// same ShieldedWallet::subaddress/next_receiving_subaddress methods
+// (sess.wallet.subaddress), so it inherits this check.
+#[test]
+fn b2_account_cap_enforced_at_issuance_ephemeral() {
+    let seed = [0x7au8; 32];
+    let full = WalletSubaddressState {
+        next_minor_by_account: (0..MAX_PERSISTED_SUBADDRESS_ACCOUNTS as u32)
+            .map(|m| (m, 1))
+            .collect(),
+        issued: Vec::new(),
+    };
+    let raw =
+        encrypt_wallet_bytes_with_state(&seed, "127.0.0.1:18700", "correct-horse-1", 100, &full)
+            .unwrap();
+    let stored = decrypt_wallet_bytes(&raw, "correct-horse-1").unwrap();
+    let mut w = ShieldedWallet::from_stored_wallet(&stored, "127.0.0.1:18700").unwrap();
+    assert!(!w.is_persistent(), "fixture must be an ephemeral wallet");
+    let err = w
+        .next_receiving_subaddress(5_000)
+        .expect_err("issuing account 1025 must fail closed at issuance");
+    assert!(err.contains("too many persisted subaddress accounts"), "got: {err}");
+    let err = w
+        .subaddress(SubaddressIndex::new(5_001, 1))
+        .expect_err("explicit (new_major, 1) must fail closed at issuance");
+    assert!(err.contains("too many persisted subaddress accounts"), "got: {err}");
+    let after = w.subaddress_persistence_state();
+    assert_eq!(after.next_minor_by_account.len(), MAX_PERSISTED_SUBADDRESS_ACCOUNTS);
+    assert!(after.issued.is_empty(), "failed issuance leaked an issued index");
+    w.export_encrypted_backup_bytes("backup-pass-1")
+        .expect("state at the cap must remain backup-able");
 }
