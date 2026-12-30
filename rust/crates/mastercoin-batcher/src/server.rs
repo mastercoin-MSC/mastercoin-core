@@ -8,11 +8,12 @@
 //! - `POST /v1/sponsor/fund`       — [ADMIN] top up sponsor fee pot (`sats`)
 //! - `POST /v1/l1-deposit/approve` — [ADMIN] register confirmed L1 Shield deposit ID (`funding_deposit_id_hex`)
 //! - `POST /v1/settle-now`         — [ADMIN] flush pending zero-fee batch into 1 sponsored Bitcoin L1 anchor tx
+//! - `GET  /v1/settled-batch/<id>/anchor` — [ADMIN] recover a persisted unsigned L1 anchor after restart (never signs/broadcasts)
 //!
 //! Security hardening:
-//! - Fail-closed admin auth: `/v1/sponsor/fund`, `/v1/settle-now`, and `/v1/l1-deposit/approve`
-//!   require constant-time `x-batcher-admin` match and return `403 Forbidden` when no admin
-//!   token is configured.
+//! - Fail-closed admin auth: `/v1/sponsor/fund`, `/v1/settle-now`, `/v1/l1-deposit/approve`,
+//!   and `/v1/settled-batch/<id>/anchor` require constant-time `x-batcher-admin` match and
+//!   return `403 Forbidden` when no admin token is configured.
 //! - Peer-IP keyed rate limiting on `/v1/submit` (never keyed by attacker-supplied JSON tags).
 //! - Off-lock Plonky3 STARK verification on BOTH `/v1/submit` and `/v1/settle-now`.
 //! - Single total read deadline (slowloris-resistant), strict premature-EOF rejection,
@@ -323,7 +324,7 @@ fn dispatch_request(
             };
             let st = seq.status();
             let resp = format!(
-                r#"{{"ok":true,"network_tag":{},"current_batch_id":{},"pending_count":{},"target_batch_size":{},"ready_to_settle":{},"settled_batches":{},"total_zero_fee_txs":{},"user_fee_sats":{},"pow_difficulty_bits":{},"sponsor_pot_sats":{},"target_l1_fee_sats":{},"wal_checkpoint":{}}}"#,
+                r#"{{"ok":true,"network_tag":{},"current_batch_id":{},"pending_count":{},"target_batch_size":{},"ready_to_settle":{},"settled_batches":{},"total_zero_fee_txs":{},"user_fee_sats":{},"pow_difficulty_bits":{},"sponsor_pot_sats":{},"target_l1_fee_sats":{},"wal_checkpoint":{},"poisoned":{}}}"#,
                 st.network_tag,
                 st.current_batch_id,
                 st.pending_count,
@@ -335,7 +336,8 @@ fn dispatch_request(
                 st.pow_difficulty_bits,
                 st.sponsor_pot_sats,
                 st.target_l1_fee_sats,
-                st.wal_checkpoint
+                st.wal_checkpoint,
+                st.poisoned
             );
             ("200 OK", resp)
         }
@@ -670,6 +672,58 @@ fn dispatch_request(
                     format!(r#"{{"error":"{}"}}"#, json_escape(&e)),
                 ),
             }
+        }
+        ("GET", p) if p.starts_with("/v1/settled-batch/") => {
+            // Same authorization as POST /v1/settle-now, checked before any
+            // existence oracle. Read-only: returns the persisted unsigned
+            // anchor bytes so an admin can sign/broadcast externally after
+            // a crash/restart; this route never signs or broadcasts.
+            if let Err((status, msg)) = require_admin_auth(admin_token, headers) {
+                return (status, msg.to_string());
+            }
+            let Some(id_str) = p
+                .strip_prefix("/v1/settled-batch/")
+                .and_then(|rest| rest.strip_suffix("/anchor"))
+            else {
+                return (
+                    "404 Not Found",
+                    r#"{"error":"not found"}"#.to_string(),
+                );
+            };
+            let Ok(batch_id) = id_str.parse::<u64>() else {
+                return (
+                    "400 Bad Request",
+                    r#"{"error":"invalid batch_id"}"#.to_string(),
+                );
+            };
+            if batch_id == 0 {
+                return (
+                    "400 Bad Request",
+                    r#"{"error":"invalid batch_id"}"#.to_string(),
+                );
+            }
+            let Ok(seq) = sequencer.lock() else {
+                return ("500 Internal Server Error", POISONED_JSON.to_string());
+            };
+            let Some(batch) = seq.settled_batch(batch_id) else {
+                return (
+                    "404 Not Found",
+                    r#"{"error":"settled batch not found"}"#.to_string(),
+                );
+            };
+            let resp = format!(
+                r#"{{"ok":true,"batch_id":{},"tx_count":{},"backend":"{}","batch_root":"{}","l1_anchor_commitment":"{}","anchor_txid":"{}","sponsor_fee_sats":{},"user_fee_sats":0,"settled_at_secs":{},"unsigned_anchor_tx_hex":"{}"}}"#,
+                batch.batch_id,
+                batch.tx_count,
+                batch.backend_name,
+                hex::encode(&batch.batch_root),
+                hex::encode(&batch.anchor_tx.l1_anchor_commitment),
+                batch.anchor_tx.anchor_txid_hex,
+                batch.anchor_tx.sponsor_fee_sats,
+                batch.settled_at_secs,
+                hex::encode(&batch.anchor_tx.unsigned_tx_bytes)
+            );
+            ("200 OK", resp)
         }
         ("GET", p) if p.starts_with("/v1/receipt/") => {
             let digest_hex = p.trim_start_matches("/v1/receipt/");
@@ -1357,5 +1411,125 @@ mod tests {
         let status = waiter.join().expect("status waiter");
         assert!(status.contains("200 OK"), "got: {status}");
         srv.stop();
+    }
+
+    #[test]
+    fn settled_anchor_recovery_requires_admin_auth_and_returns_unsigned_bytes() {
+        use mastercoin_consensus_ffi::wire;
+        use mastercoin_ledger_core::LedgerNetwork;
+        use mastercoin_private_sender::{Wallet, ASSET_MSC};
+
+        let cfg = crate::sequencer::BatcherConfig {
+            network: LedgerNetwork::Regtest,
+            pow_difficulty_bits: 0,
+            rate_limit_window_secs: 60,
+            max_txs_per_window: 10,
+            target_batch_size: 1,
+            max_pending_batch: 32,
+            target_l1_fee_sats: 500,
+        };
+        let mut seq = ZeroFeeSequencer::new(cfg).expect("sequencer");
+        seq.fund_sponsor_pot(5_000).unwrap();
+        let alice = Wallet::generate(LedgerNetwork::Regtest);
+        let shield = alice.prepare_shield(ASSET_MSC, 25_000_000, None).unwrap();
+        let wire_bytes = wire::encode(LedgerNetwork::Regtest, &shield.pt);
+        let digest = sha256(&wire_bytes);
+        let dep = [0xAB; 36];
+        seq.approve_l1_shield_deposit(
+            dep,
+            crate::sequencer::ApprovedL1Deposit {
+                account: shield.pt.statement.bound_account.unwrap(),
+                asset: shield.pt.statement.asset,
+                amount: shield.pt.statement.delta_amount,
+            },
+        )
+        .unwrap();
+        seq.submit_zero_fee(&wire_bytes, Some(dep), "127.0.0.1", 0, 8_000)
+            .unwrap();
+        let settled = seq
+            .settle_batch(
+                &Plonky3IndividualBackend,
+                OutPoint::from_display_hex(&"ee".repeat(32), 0).unwrap(),
+                50_000,
+                vec![0x51, 0x20, 0x01],
+                500,
+                8_010,
+            )
+            .unwrap();
+        let anchor_hex = hex::encode(&settled.anchor_tx.unsigned_tx_bytes);
+        let anchor_txid = settled.anchor_tx.anchor_txid_hex.clone();
+        let seq = Arc::new(Mutex::new(seq));
+        let backend = Plonky3IndividualBackend;
+        let path = "/v1/settled-batch/1/anchor";
+
+        // No admin token configured: fail closed (403), as settle-now does.
+        let (status, _) = dispatch_request(
+            "GET", path, &[], "", "127.0.0.1", &seq, None, &backend,
+        );
+        assert_eq!(status, "403 Forbidden");
+
+        // Missing or wrong token: 401, and no anchor bytes leak.
+        for headers in [
+            Vec::new(),
+            vec![("X-Batcher-Admin".to_string(), "wrong".to_string())],
+        ] {
+            let (status, body) = dispatch_request(
+                "GET",
+                path,
+                &headers,
+                "",
+                "127.0.0.1",
+                &seq,
+                Some("admin-secret"),
+                &backend,
+            );
+            assert_eq!(status, "401 Unauthorized");
+            assert!(!body.contains(&anchor_hex), "anchor leaked: {body}");
+        }
+
+        // Authorized admin recovers the identical unsigned anchor.
+        let admin = vec![("X-Batcher-Admin".to_string(), "admin-secret".to_string())];
+        let (status, body) = dispatch_request(
+            "GET",
+            path,
+            &admin,
+            "",
+            "127.0.0.1",
+            &seq,
+            Some("admin-secret"),
+            &backend,
+        );
+        assert_eq!(status, "200 OK", "{body}");
+        assert!(body.contains(&anchor_hex), "{body}");
+        assert!(body.contains(&anchor_txid), "{body}");
+
+        // Unknown batch with valid admin auth: 404.
+        let (status, _) = dispatch_request(
+            "GET",
+            "/v1/settled-batch/99/anchor",
+            &admin,
+            "",
+            "127.0.0.1",
+            &seq,
+            Some("admin-secret"),
+            &backend,
+        );
+        assert_eq!(status, "404 Not Found");
+
+        // The unauthenticated receipt route must not expose the anchor.
+        let receipt_path = format!("/v1/receipt/{}", hex::encode(&digest));
+        let (status, body) = dispatch_request(
+            "GET",
+            &receipt_path,
+            &[],
+            "",
+            "127.0.0.1",
+            &seq,
+            Some("admin-secret"),
+            &backend,
+        );
+        assert_eq!(status, "200 OK", "{body}");
+        assert!(!body.contains("unsigned_anchor_tx_hex"), "{body}");
+        assert!(!body.contains(&anchor_hex), "{body}");
     }
 }

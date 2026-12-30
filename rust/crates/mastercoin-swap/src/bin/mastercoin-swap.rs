@@ -468,10 +468,14 @@ fn run(args: &[String]) -> Result<(), String> {
                 None => DEFAULT_BTC_EVM_CSV_BLOCKS,
             };
             let btc_network = parse_btc_net(flag_value(rest, "--network").as_deref())?;
+            // No fallback clock: a broken local SystemTime must fail
+            // closed, never silently plan timelocks from a constant.
             let now_unix = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
-                .unwrap_or(1_700_000_000);
+                .map_err(|e| {
+                    format!("local wall-clock is mandatory for btc-evm-plan but SystemTime is unavailable ({e}); refusing to plan timelocks from a fallback constant")
+                })?;
             let (t0_unix, t1_unix) = btc_evm_timelocks_for(chain, csv_btc_blocks, now_unix);
 
             let mut t_seed = [0u8; 32];
@@ -536,7 +540,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     hex::encode(&evm_asset)
                 ));
             }
-            let bundle = derive_btc_evm_lock_bundle(&terms, t_pt, r_pt, now_unix)
+            let bundle = derive_btc_evm_lock_bundle(&terms, t_pt, r_pt)
                 .map_err(|e| e.to_string())?;
             if let Some(evm_rpc_url) = flag_value(rest, "--evm-rpc") {
                 let socks5 = flag_value(rest, "--socks5");

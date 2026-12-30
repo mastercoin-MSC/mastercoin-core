@@ -2170,11 +2170,24 @@ fn tool_wallet_parse_payment_uri(args: &Json) -> (bool, String) {
     if let Some(exp) = args.get("expected_network").and_then(|v| v.as_str()) {
         let expected = match exp.trim().to_ascii_lowercase().as_str() {
             "mainnet" | "main" => mastercoin_wire::UriNetwork::Mainnet,
-            "testnet" | "signet" | "test" => mastercoin_wire::UriNetwork::Testnet,
+            "testnet" | "test" => mastercoin_wire::UriNetwork::Testnet,
+            "signet" => mastercoin_wire::UriNetwork::Signet,
             "regtest" => mastercoin_wire::UriNetwork::Regtest,
             other => return (true, format!("invalid expected_network '{}'", other)),
         };
-        if parsed.network != expected {
+        // Signet historically shares Testnet-family L1 / Hybrid-PQ / QSB encodings.
+        // Canonical StarkPrivate receivers are domain-separated, so Signet never
+        // accepts a Testnet tmsc1... URI and Testnet never accepts smsc1....
+        let compatible = parsed.network == expected
+            || (expected == mastercoin_wire::UriNetwork::Signet
+                && parsed.network == mastercoin_wire::UriNetwork::Testnet
+                && matches!(
+                    parsed.recipient_kind,
+                    mastercoin_wire::RecipientKind::BitcoinL1
+                        | mastercoin_wire::RecipientKind::ShieldedHybridPq
+                        | mastercoin_wire::RecipientKind::QsbL1
+                ));
+        if !compatible {
             return (
                 true,
                 format!(

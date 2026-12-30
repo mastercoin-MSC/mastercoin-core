@@ -119,6 +119,24 @@ fn is_hex_str(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn is_retired_or_internal_mastercoin_prefix(lower: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "mscp1",
+        "smscp1",
+        "tmscp1",
+        "rmscp1",
+        "mscq1",
+        "smscq1",
+        "tmscq1",
+        "rmscq1",
+        "mscpool1",
+        "smscpool1",
+        "tmscpool1",
+        "rmscpool1",
+    ];
+    PREFIXES.iter().any(|p| lower.starts_with(p))
+}
+
 fn extract_query_param(query: &str, key: &str) -> Option<String> {
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
@@ -231,7 +249,9 @@ pub fn classify_destination(raw_input: &str) -> Result<ClassifiedDestination, Sw
                 is_privacy_native: false,
             });
         }
-        return Err(SwapError::InvalidProof("invalid Bitcoin Cash CashAddr".into()));
+        return Err(SwapError::InvalidProof(
+            "invalid Bitcoin Cash CashAddr".into(),
+        ));
     }
 
     // 2. EVM address / EIP-681 (`0x<40hex>` or `ethereum:0x<40hex>@<chainId>`)
@@ -248,12 +268,10 @@ pub fn classify_destination(raw_input: &str) -> Result<ClassifiedDestination, Sw
         .strip_prefix("0x")
         .or_else(|| evm_addr_part.strip_prefix("0X"))
     {
-        if hex_body.len() == 40
-            && is_hex_str(hex_body)
-            && hex_body.bytes().all(|b| b == b'0')
-        {
+        if hex_body.len() == 40 && is_hex_str(hex_body) && hex_body.bytes().all(|b| b == b'0') {
             return Err(SwapError::InvalidProof(
-                "EVM zero address is not a valid payment destination (funds would be burned)".into(),
+                "EVM zero address is not a valid payment destination (funds would be burned)"
+                    .into(),
             ));
         }
         if hex_body.len() == 40 && is_hex_str(hex_body) {
@@ -282,36 +300,88 @@ pub fn classify_destination(raw_input: &str) -> Result<ClassifiedDestination, Sw
     let mixed_case = target_raw.bytes().any(|b| b.is_ascii_lowercase())
         && target_raw.bytes().any(|b| b.is_ascii_uppercase());
 
-    // 3. Mastercoin native Bech32/Bech32m rails (`mscp1`, `smscp1`, `msc1`, `tmsc1`, `qs1`, `qst1`, `qsrt1`, `qsb1`)
+    // 3a. Canonical unified StarkPrivate receivers decode only through unified_addr.
+    // Retired mscp1/mscq1 and internal mscpool1 prefixes fail closed. Hybrid-PQ
+    // prototype strings stay on the shielded-pool rail only after the named
+    // legacy parser accepts them.
+    if is_retired_or_internal_mastercoin_prefix(&lower) {
+        return Err(SwapError::InvalidProof(
+            "retired or internal Mastercoin address prefix is not a payment destination".into(),
+        ));
+    }
+    if let Ok(decoded) = mastercoin_wire::decode_unified_address(target_raw) {
+        let net = match decoded.network {
+            mastercoin_wire::UnifiedNetwork::Mainnet => NetworkClass::Mainnet,
+            mastercoin_wire::UnifiedNetwork::Signet
+            | mastercoin_wire::UnifiedNetwork::Testnet
+            | mastercoin_wire::UnifiedNetwork::Regtest => NetworkClass::Testnet,
+        };
+        return Ok(ClassifiedDestination {
+            rail: PaymentRail::MastercoinPlonky3Private,
+            network: net,
+            normalized_target: lower,
+            suggested_asset: "MSC-PRIVATE".into(),
+            uri_amount_hint,
+            evm_chain_id: None,
+            is_privacy_native: true,
+        });
+    }
+    if lower.starts_with("msc1")
+        || lower.starts_with("smsc1")
+        || lower.starts_with("tmsc1")
+        || lower.starts_with("rmsc1")
+    {
+        let parsed = mastercoin_wire::MastercoinPaymentUri::parse_legacy_prototype(&format!(
+            "mastercoin:{target_raw}"
+        ))
+        .map_err(|_| {
+            SwapError::InvalidProof(
+                "invalid Mastercoin unified or Hybrid-PQ prototype address".into(),
+            )
+        })?;
+        let net = match parsed.network {
+            mastercoin_wire::UriNetwork::Mainnet => NetworkClass::Mainnet,
+            mastercoin_wire::UriNetwork::Signet
+            | mastercoin_wire::UriNetwork::Testnet
+            | mastercoin_wire::UriNetwork::Regtest => NetworkClass::Testnet,
+        };
+        return Ok(ClassifiedDestination {
+            rail: PaymentRail::MastercoinShieldedPool,
+            network: net,
+            normalized_target: lower,
+            suggested_asset: "sMSC".into(),
+            uri_amount_hint,
+            evm_chain_id: None,
+            is_privacy_native: true,
+        });
+    }
+
+    // 3b. QSB rails (`qs1`, `qst1`, `qsrt1`, `qsb1`)
     for (prefix, rail, net, asset) in [
         (
-            "mscp1",
-            PaymentRail::MastercoinPlonky3Private,
+            "qs1",
+            PaymentRail::MastercoinQsb,
             NetworkClass::Mainnet,
-            "MSC-PRIVATE",
+            "BTC/MSC-QSB",
         ),
         (
-            "smscp1",
-            PaymentRail::MastercoinPlonky3Private,
-            NetworkClass::Testnet,
-            "MSC-PRIVATE",
-        ),
-        (
-            "msc1",
-            PaymentRail::MastercoinShieldedPool,
+            "qsb1",
+            PaymentRail::MastercoinQsb,
             NetworkClass::Mainnet,
-            "sMSC",
+            "BTC/MSC-QSB",
         ),
         (
-            "tmsc1",
-            PaymentRail::MastercoinShieldedPool,
+            "qst1",
+            PaymentRail::MastercoinQsb,
             NetworkClass::Testnet,
-            "sMSC",
+            "BTC/MSC-QSB",
         ),
-        ("qs1", PaymentRail::MastercoinQsb, NetworkClass::Mainnet, "BTC/MSC-QSB"),
-        ("qsb1", PaymentRail::MastercoinQsb, NetworkClass::Mainnet, "BTC/MSC-QSB"),
-        ("qst1", PaymentRail::MastercoinQsb, NetworkClass::Testnet, "BTC/MSC-QSB"),
-        ("qsrt1", PaymentRail::MastercoinQsb, NetworkClass::Testnet, "BTC/MSC-QSB"),
+        (
+            "qsrt1",
+            PaymentRail::MastercoinQsb,
+            NetworkClass::Testnet,
+            "BTC/MSC-QSB",
+        ),
     ] {
         if let Some(payload) = lower.strip_prefix(prefix) {
             if mixed_case || payload.len() < 16 || !is_bech32_payload(payload) {
@@ -340,13 +410,19 @@ pub fn classify_destination(raw_input: &str) -> Result<ClassifiedDestination, Sw
     ] {
         if lower.starts_with(prefix) {
             if mixed_case || lower.len() < 60 {
-                return Err(SwapError::InvalidProof("invalid BOLT-11 Lightning invoice".into()));
+                return Err(SwapError::InvalidProof(
+                    "invalid BOLT-11 Lightning invoice".into(),
+                ));
             }
             let Some(sep) = lower.rfind('1') else {
-                return Err(SwapError::InvalidProof("BOLT-11 invoice missing separator '1'".into()));
+                return Err(SwapError::InvalidProof(
+                    "BOLT-11 invoice missing separator '1'".into(),
+                ));
             };
             if !is_bech32_payload(&lower[sep + 1..]) {
-                return Err(SwapError::InvalidProof("invalid BOLT-11 Bech32 data".into()));
+                return Err(SwapError::InvalidProof(
+                    "invalid BOLT-11 Bech32 data".into(),
+                ));
             }
             if uri_amount_hint.is_none() {
                 uri_amount_hint = parse_bolt11_amount_hint(&lower, prefix);
@@ -371,7 +447,9 @@ pub fn classify_destination(raw_input: &str) -> Result<ClassifiedDestination, Sw
     ] {
         if let Some(payload) = lower.strip_prefix(prefix) {
             if mixed_case || !(14..=84).contains(&payload.len()) || !is_bech32_payload(payload) {
-                return Err(SwapError::InvalidProof("invalid Bitcoin Bech32/Bech32m address".into()));
+                return Err(SwapError::InvalidProof(
+                    "invalid Bitcoin Bech32/Bech32m address".into(),
+                ));
             }
             return Ok(ClassifiedDestination {
                 rail: PaymentRail::BitcoinL1,
@@ -412,7 +490,9 @@ pub fn classify_destination(raw_input: &str) -> Result<ClassifiedDestination, Sw
         // Explicit URI scheme wins immediately for Solana
         if scheme_opt.as_deref() == Some("solana") {
             if !(32..=44).contains(&len) {
-                return Err(SwapError::InvalidProof("invalid Solana Base58 pubkey length".into()));
+                return Err(SwapError::InvalidProof(
+                    "invalid Solana Base58 pubkey length".into(),
+                ));
             }
             return Ok(ClassifiedDestination {
                 rail: PaymentRail::Solana,
@@ -671,8 +751,7 @@ pub fn plan_pay_intent(req: &PayIntentRequest) -> Result<PayExecutionPlan, SwapE
         }
     };
 
-    let require_tor_strict =
-        req.privacy_level == PrivacyLevel::StealthMax || req.tor_socks5_ready;
+    let require_tor_strict = req.privacy_level == PrivacyLevel::StealthMax || req.tor_socks5_ready;
     let require_stealth_bucket_split = req.privacy_level == PrivacyLevel::StealthMax
         && matches!(
             strategy,

@@ -28,11 +28,12 @@ use mastercoin_swap::adapter::evm_rpc::{
 };
 use mastercoin_swap::btc_evm_swap::{
     btc_evm_timelocks_for, btc_locker_extract_and_claim_evm, btc_locker_refund_btc,
-    btc_locker_verify_and_presign_claim, btc_locker_verify_evm_and_fund_btc,
-    derive_btc_evm_lock_bundle, ensure_safe_btc_claim_window, evm_depositor_lock_asset,
-    evm_depositor_mark_ready, evm_depositor_partial_sign_claim, evm_depositor_refund_asset,
-    evm_depositor_verify_and_claim_btc, musig2_generate_nonce, validate_btc_evm_timelocks,
-    BtcEvmSwapTerms, DEFAULT_BTC_CLAIM_SAFETY_BLOCKS, DEFAULT_BTC_EVM_CSV_BLOCKS,
+    btc_locker_verify_and_presign_claim_at_time, btc_locker_verify_evm_and_fund_btc_at_time,
+    derive_btc_evm_lock_bundle_at_time, ensure_safe_btc_claim_window, evm_depositor_lock_asset_at_time,
+    evm_depositor_mark_ready_at_time, evm_depositor_partial_sign_claim, evm_depositor_refund_asset,
+    evm_depositor_verify_and_claim_btc, musig2_generate_nonce, validate_btc_evm_timelocks_at_time,
+    BtcEvmLockBundle, BtcEvmSwapTerms, Musig2PubNonce, Musig2SecNonce,
+    DEFAULT_BTC_CLAIM_SAFETY_BLOCKS, DEFAULT_BTC_EVM_CSV_BLOCKS,
 };
 use mastercoin_swap::btc_rpc::BitcoinRpcClient;
 use mastercoin_swap::monero_leg::keccak256;
@@ -542,7 +543,7 @@ fn test_direct_btc_taproot_to_arbitrum_one_usdt_atomic_swap_e2e() {
         t1_unix,
         quote_nonce: sha256(b"arb-usdt-btc-quote-1"),
     };
-    let bundle = derive_btc_evm_lock_bundle(&terms, t_pt, r_pt, now_unix)
+    let bundle = derive_btc_evm_lock_bundle_at_time(&terms, t_pt, r_pt, now_unix)
         .expect("derive BTC <-> Arbitrum USDT 2-of-2 MuSig2 lock bundle");
     assert!(bundle.taproot_descriptor.address.starts_with("tb1p"));
 
@@ -558,7 +559,7 @@ fn test_direct_btc_taproot_to_arbitrum_one_usdt_atomic_swap_e2e() {
     let btc_rpc = BitcoinRpcClient::new(btc_mock.addr.clone());
 
     // Step 1: Alice approves USDT (with zero-reset!) and locks 100 USDT on Arbitrum One
-    let lock_receipt = evm_depositor_lock_asset(&alice_arb, &bundle)
+    let lock_receipt = evm_depositor_lock_asset_at_time(&alice_arb, &bundle, now_unix)
         .expect("Alice USDT approve + lock must succeed");
     assert_eq!(
         lock_receipt.approval_tx_hashes.len(),
@@ -595,7 +596,7 @@ fn test_direct_btc_taproot_to_arbitrum_one_usdt_atomic_swap_e2e() {
 
     // CRITICAL security invariant: while Arbitrum escrow is still Stage.Pending and timestamp < t0,
     // Alice could early-abort `refund()` on Arbitrum while sweeping Bob's BTC. Bob MUST fail closed!
-    let pending_err = btc_locker_verify_evm_and_fund_btc(
+    let pending_err = btc_locker_verify_evm_and_fund_btc_at_time(
         &bob_arb,
         &btc_rpc,
         &bundle,
@@ -603,6 +604,7 @@ fn test_direct_btc_taproot_to_arbitrum_one_usdt_atomic_swap_e2e() {
         t_pt,
         r_pt,
         btc_amount_sats,
+        now_unix,
     )
     .expect_err("Bob MUST refuse to lock BTC while EVM escrow is Pending before t0");
     assert!(
@@ -616,14 +618,14 @@ fn test_direct_btc_taproot_to_arbitrum_one_usdt_atomic_swap_e2e() {
     );
 
     // Step 1b: Alice calls `setReady(swap)` to irrevocably commit the Arbitrum escrow (Stage.Ready)
-    let ready_tx = evm_depositor_mark_ready(&alice_arb, &bundle, &lock_receipt.evm_handle)
+    let ready_tx = evm_depositor_mark_ready_at_time(&alice_arb, &bundle, &lock_receipt.evm_handle, now_unix)
         .expect("Alice setReady must succeed");
     assert!(ready_tx.starts_with("0x"));
     assert_eq!(arb_state.lock().unwrap().set_ready_tx_count, 1);
     assert_eq!(arb_state.lock().unwrap().stage, 2);
 
     // Step 2: Bob verifies Alice's irrevocable Arbitrum USDT lock at `safe` finality tag and locks BTC Taproot
-    let btc_fund = btc_locker_verify_evm_and_fund_btc(
+    let btc_fund = btc_locker_verify_evm_and_fund_btc_at_time(
         &bob_arb,
         &btc_rpc,
         &bundle,
@@ -631,6 +633,7 @@ fn test_direct_btc_taproot_to_arbitrum_one_usdt_atomic_swap_e2e() {
         t_pt,
         r_pt,
         btc_amount_sats,
+        now_unix,
     )
     .expect("Bob verifies Arbitrum USDT lock & funds BTC");
 
@@ -710,7 +713,7 @@ fn test_direct_btc_taproot_to_arbitrum_one_usdt_atomic_swap_e2e() {
     )
     .unwrap();
     assert!(
-        btc_locker_verify_and_presign_claim(
+        btc_locker_verify_and_presign_claim_at_time(
             bob_btc_internal_sk,
             &bundle,
             &leg,
@@ -718,13 +721,14 @@ fn test_direct_btc_taproot_to_arbitrum_one_usdt_atomic_swap_e2e() {
             bob_bad_nonce,
             alice_pub_nonce,
             alice_partial_sig.add(Scalar::from_u64(1)),
+            now_unix,
         )
         .is_err(),
         "Bob MUST reject forged Alice MuSig2 partial signature"
     );
 
     // Step 2c: Bob verifies Alice's partial sig and returns combined BIP-340 adaptor pre-signature
-    let (claim_sighash, presig) = btc_locker_verify_and_presign_claim(
+    let (claim_sighash, presig) = btc_locker_verify_and_presign_claim_at_time(
         bob_btc_internal_sk,
         &bundle,
         &leg,
@@ -732,6 +736,7 @@ fn test_direct_btc_taproot_to_arbitrum_one_usdt_atomic_swap_e2e() {
         bob_nonce,
         alice_pub_nonce,
         alice_partial_sig,
+        now_unix,
     )
     .expect("Bob verifies Alice partial sig & produces combined MuSig2 adaptor presig");
     assert_eq!(claim_sighash, expected_sighash);
@@ -834,7 +839,7 @@ fn test_btc_arbitrum_usdt_adversarial_guards_and_abort_refunds() {
 
     // 1. Timelock ordering guards
     assert!(
-        validate_btc_evm_timelocks(
+        validate_btc_evm_timelocks_at_time(
             TaprootNetwork::Mainnet,
             arb_one,
             12, // < 24 mainnet min
@@ -846,7 +851,7 @@ fn test_btc_arbitrum_usdt_adversarial_guards_and_abort_refunds() {
         "mainnet csv_btc < 24 must be rejected"
     );
     assert!(
-        validate_btc_evm_timelocks(
+        validate_btc_evm_timelocks_at_time(
             TaprootNetwork::Mainnet,
             arb_one,
             72,
@@ -858,7 +863,7 @@ fn test_btc_arbitrum_usdt_adversarial_guards_and_abort_refunds() {
         "Arbitrum mainnet window < 26h must be rejected"
     );
     assert!(
-        validate_btc_evm_timelocks(
+        validate_btc_evm_timelocks_at_time(
             TaprootNetwork::Mainnet,
             arb_one,
             72, // 12h BTC CSV + 26h Arbitrum force-inclusion margin = 38h > 26.75h Monero window
@@ -905,17 +910,17 @@ fn test_btc_arbitrum_usdt_adversarial_guards_and_abort_refunds() {
         quote_nonce: [7u8; 32],
     };
     assert!(
-        derive_btc_evm_lock_bundle(&terms, t_reuse_bob, r_pt, now_unix).is_err(),
+        derive_btc_evm_lock_bundle_at_time(&terms, t_reuse_bob, r_pt, now_unix).is_err(),
         "reusing Bob's Taproot key as adaptor point T must be refused"
     );
     assert!(
-        derive_btc_evm_lock_bundle(&terms, t_reuse_alice, r_pt, now_unix).is_err(),
+        derive_btc_evm_lock_bundle_at_time(&terms, t_reuse_alice, r_pt, now_unix).is_err(),
         "reusing Alice's Taproot key as adaptor point T must be refused (prevents RBF theft)"
     );
     let mut dup_musig = terms.clone();
     dup_musig.btc_taker_claim_pubkey = dup_musig.btc_locker_internal_pubkey;
     assert!(
-        derive_btc_evm_lock_bundle(&dup_musig, mul_g_ct(Scalar::from_u64(4242)), r_pt, now_unix).is_err(),
+        derive_btc_evm_lock_bundle_at_time(&dup_musig, mul_g_ct(Scalar::from_u64(4242)), r_pt, now_unix).is_err(),
         "duplicate Bob/Alice MuSig2 keys must be refused"
     );
 
@@ -923,21 +928,21 @@ fn test_btc_arbitrum_usdt_adversarial_guards_and_abort_refunds() {
     let good_t = mul_g_ct(Scalar::from_u64(4242));
     let mut zero_escrow = terms.clone();
     zero_escrow.escrow = [0u8; 20];
-    assert!(derive_btc_evm_lock_bundle(&zero_escrow, good_t, r_pt, now_unix).is_err());
+    assert!(derive_btc_evm_lock_bundle_at_time(&zero_escrow, good_t, r_pt, now_unix).is_err());
     let mut same_party = terms.clone();
     same_party.evm_recipient = same_party.evm_depositor;
-    assert!(derive_btc_evm_lock_bundle(&same_party, good_t, r_pt, now_unix).is_err());
+    assert!(derive_btc_evm_lock_bundle_at_time(&same_party, good_t, r_pt, now_unix).is_err());
 
     // 3b. Cross-network pairing guard (Mainnet BTC + Testnet EVM, or Testnet BTC + Mainnet EVM)
     let mut mixed_btc_main_evm_test = terms.clone();
     mixed_btc_main_evm_test.evm_chain_id = 421614; // Arbitrum Sepolia (testnet) with Mainnet BTC
-    let mix1 = derive_btc_evm_lock_bundle(&mixed_btc_main_evm_test, good_t, r_pt, now_unix)
+    let mix1 = derive_btc_evm_lock_bundle_at_time(&mixed_btc_main_evm_test, good_t, r_pt, now_unix)
         .expect_err("Mainnet BTC + Arbitrum Sepolia must be refused");
     assert!(mix1.to_string().contains("cross-network"), "got: {mix1}");
 
     let mut mixed_btc_test_evm_main = terms.clone();
     mixed_btc_test_evm_main.btc_network = TaprootNetwork::Signet; // Signet BTC with Arbitrum One
-    let mix2 = derive_btc_evm_lock_bundle(&mixed_btc_test_evm_main, good_t, r_pt, now_unix)
+    let mix2 = derive_btc_evm_lock_bundle_at_time(&mixed_btc_test_evm_main, good_t, r_pt, now_unix)
         .expect_err("Signet BTC + Arbitrum One mainnet must be refused");
     assert!(mix2.to_string().contains("cross-network"), "got: {mix2}");
 
@@ -977,7 +982,7 @@ fn test_btc_arbitrum_usdt_adversarial_guards_and_abort_refunds() {
         btc_locker_refund_xonly: mul_g_ct(bob_refund_sk).x_only_bytes(),
         ..terms
     };
-    let bundle = derive_btc_evm_lock_bundle(&abort_terms, t_pt, r_pt, now_unix).unwrap();
+    let bundle = derive_btc_evm_lock_bundle_at_time(&abort_terms, t_pt, r_pt, now_unix).unwrap();
     let expected_abort_code_hash = keccak256(&arb_state.lock().unwrap().escrow_code);
     let alice_arb = EvmAdapter::new(421614, format!("http://{}", arb_mock.addr), [0xEE; 20])
         .unwrap()
@@ -985,11 +990,11 @@ fn test_btc_arbitrum_usdt_adversarial_guards_and_abort_refunds() {
         .with_expected_escrow_code_hash(expected_abort_code_hash);
     let btc_rpc = BitcoinRpcClient::new(btc_mock.addr.clone());
 
-    let lock_rcpt = evm_depositor_lock_asset(&alice_arb, &bundle).unwrap();
+    let lock_rcpt = evm_depositor_lock_asset_at_time(&alice_arb, &bundle, now_unix).unwrap();
     // Advance finalized Arbitrum block timestamp to t0 so Stage.Pending is now irrevocable
     // (early-abort refund window closed on-chain) and Bob may safely lock BTC.
     arb_state.lock().unwrap().block_timestamp = t0_abort;
-    let btc_fund = btc_locker_verify_evm_and_fund_btc(
+    let btc_fund = btc_locker_verify_evm_and_fund_btc_at_time(
         &alice_arb,
         &btc_rpc,
         &bundle,
@@ -997,6 +1002,7 @@ fn test_btc_arbitrum_usdt_adversarial_guards_and_abort_refunds() {
         t_pt,
         r_pt,
         100_000,
+        t0,
     )
     .unwrap();
 
@@ -1154,21 +1160,21 @@ fn test_btc_arbitrum_usdt_bytecode_pin_and_receipt_nonce_recovery() {
         t1_unix: t1,
         quote_nonce: [9u8; 32],
     };
-    let bundle = derive_btc_evm_lock_bundle(&terms, t_pt, r_pt, now_unix).unwrap();
+    let bundle = derive_btc_evm_lock_bundle_at_time(&terms, t_pt, r_pt, now_unix).unwrap();
     let btc_rpc = BitcoinRpcClient::new(btc_mock.addr.clone());
 
     let alice_arb = EvmAdapter::new(421614, format!("http://{}", arb_mock.addr), escrow)
         .unwrap()
         .with_signer_sk(alice_sk);
-    let lock_rcpt = evm_depositor_lock_asset(&alice_arb, &bundle).unwrap();
-    evm_depositor_mark_ready(&alice_arb, &bundle, &lock_rcpt.evm_handle).unwrap();
+    let lock_rcpt = evm_depositor_lock_asset_at_time(&alice_arb, &bundle, now_unix).unwrap();
+    evm_depositor_mark_ready_at_time(&alice_arb, &bundle, &lock_rcpt.evm_handle, now_unix).unwrap();
 
     // 1. Pinned wrong runtime bytecode hash MUST fail closed (blocks fake/proxy escrow contracts).
     let wrong_pin = [0xAAu8; 32];
     let bob_wrong_pin = EvmAdapter::new(421614, format!("http://{}", arb_mock.addr), escrow)
         .unwrap()
         .with_expected_escrow_code_hash(wrong_pin);
-    let pin_err = btc_locker_verify_evm_and_fund_btc(
+    let pin_err = btc_locker_verify_evm_and_fund_btc_at_time(
         &bob_wrong_pin,
         &btc_rpc,
         &bundle,
@@ -1176,6 +1182,7 @@ fn test_btc_arbitrum_usdt_bytecode_pin_and_receipt_nonce_recovery() {
         t_pt,
         r_pt,
         100_000,
+        now_unix,
     )
     .expect_err("mismatched escrow runtime bytecode hash must refuse to fund BTC");
     assert!(pin_err.to_string().contains("bytecode hash"), "got: {pin_err}");
@@ -1185,7 +1192,7 @@ fn test_btc_arbitrum_usdt_bytecode_pin_and_receipt_nonce_recovery() {
     let saved_code = arb_state.lock().unwrap().escrow_code.clone();
     arb_state.lock().unwrap().escrow_code.clear();
     let bob_unpinned = EvmAdapter::new(421614, format!("http://{}", arb_mock.addr), escrow).unwrap();
-    let empty_err = btc_locker_verify_evm_and_fund_btc(
+    let empty_err = btc_locker_verify_evm_and_fund_btc_at_time(
         &bob_unpinned,
         &btc_rpc,
         &bundle,
@@ -1193,6 +1200,7 @@ fn test_btc_arbitrum_usdt_bytecode_pin_and_receipt_nonce_recovery() {
         t_pt,
         r_pt,
         100_000,
+        now_unix,
     )
     .expect_err("empty eth_getCode at escrow must refuse to fund BTC");
     assert!(empty_err.to_string().contains("empty runtime bytecode"), "got: {empty_err}");
@@ -1259,7 +1267,7 @@ fn test_btc_arbitrum_usdt_bytecode_pin_and_receipt_nonce_recovery() {
         .unwrap()
         .with_signer_sk(alice_sk)
         .with_expected_escrow_code_hash([0xeeu8; 32]);
-    let alice_pin_err = evm_depositor_lock_asset(&alice_wrong_pin, &bundle)
+    let alice_pin_err = evm_depositor_lock_asset_at_time(&alice_wrong_pin, &bundle, now_unix)
         .expect_err("Alice must refuse approve/lock when escrow bytecode hash mismatches pin");
     assert!(alice_pin_err.to_string().contains("bytecode hash"), "got: {alice_pin_err}");
     assert_eq!(
@@ -1270,7 +1278,7 @@ fn test_btc_arbitrum_usdt_bytecode_pin_and_receipt_nonce_recovery() {
 
     let saved_code2 = arb_state.lock().unwrap().escrow_code.clone();
     arb_state.lock().unwrap().escrow_code.clear();
-    let alice_empty_err = evm_depositor_lock_asset(&alice_arb, &bundle)
+    let alice_empty_err = evm_depositor_lock_asset_at_time(&alice_arb, &bundle, now_unix)
         .expect_err("Alice must refuse approve/lock when escrow has empty bytecode (EOA)");
     assert!(alice_empty_err.to_string().contains("empty runtime bytecode"), "got: {alice_empty_err}");
     assert_eq!(
@@ -1285,4 +1293,492 @@ fn test_btc_arbitrum_usdt_bytecode_pin_and_receipt_nonce_recovery() {
         ensure_safe_btc_claim_window(0, 72, 12).is_err(),
         "0-conf funding UTXO must fail closed in ensure_safe_btc_claim_window"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Local-clock attack tests for the remaining BTC-EVM signing/funding paths:
+// Bob's MuSig2 claim presign, bundle derivation, Alice's EVM lock, and the
+// irrevocable setReady. Each attack is attempted and must be refused with
+// zero signatures released and zero transactions broadcast.
+// ---------------------------------------------------------------------------
+
+struct BtcEvmClockFixture {
+    terms: BtcEvmSwapTerms,
+    bundle: BtcEvmLockBundle,
+    leg: BitcoinTaprootLeg,
+    bob_btc_sk: Scalar,
+    alice_btc_sk: Scalar,
+    t_pt: mastercoin_swap::secp340::AffinePoint,
+}
+
+fn make_btc_evm_clock_fixture(now_unix: u64, tag: &[u8]) -> BtcEvmClockFixture {
+    let bob_btc_sk = Scalar::from_be_bytes_mod_n(&sha256(tag));
+    let alice_btc_sk = Scalar::from_be_bytes_mod_n(&sha256(b"bf-clock-alice-btc"));
+    let bob_refund_sk = Scalar::from_be_bytes_mod_n(&sha256(b"bf-clock-bob-refund"));
+    let t_pt = mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"bf-clock-t")));
+    let r_pt = mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"bf-clock-r")));
+    let chain = chain_by_id(42161).unwrap();
+    let (t0_unix, t1_unix) = btc_evm_timelocks_for(chain, 72, now_unix);
+    let terms = BtcEvmSwapTerms {
+        btc_network: TaprootNetwork::Mainnet,
+        evm_chain_id: 42161,
+        escrow: [0xEE; 20],
+        evm_asset: ARBITRUM_ONE_USDT,
+        btc_amount_sats: 100_000,
+        evm_amount_atomic: 100_000_000,
+        csv_btc_blocks: 72,
+        evm_depositor: [0x11; 20],
+        evm_recipient: [0x22; 20],
+        btc_locker_internal_pubkey: mul_g_ct(bob_btc_sk).to_compressed_bytes(),
+        btc_taker_claim_pubkey: mul_g_ct(alice_btc_sk).to_compressed_bytes(),
+        btc_locker_refund_xonly: mul_g_ct(bob_refund_sk).x_only_bytes(),
+        t0_unix,
+        t1_unix,
+        quote_nonce: sha256(b"bf-clock-quote"),
+    };
+    let bundle = derive_btc_evm_lock_bundle_at_time(&terms, t_pt, r_pt, now_unix)
+        .expect("clock fixture bundle");
+    let leg = BitcoinTaprootLeg {
+        descriptor: bundle.taproot_descriptor.clone(),
+        funding_outpoint: OutPoint {
+            txid: sha256(b"bf-clock-outpoint"),
+            vout: 0,
+        },
+        funding_amount_sats: terms.btc_amount_sats,
+        funding_confirmations: 6,
+        min_confs: 6,
+        claim_dest_script_pubkey: Address {
+            network: Network::Mainnet,
+            kind: AddressKind::P2tr(mul_g_ct(alice_btc_sk).x_only_bytes()),
+        }
+        .script_pubkey(),
+        refund_dest_script_pubkey: Address {
+            network: Network::Mainnet,
+            kind: AddressKind::P2tr(mul_g_ct(bob_refund_sk).x_only_bytes()),
+        }
+        .script_pubkey(),
+        fee_sats: 500,
+        adaptor_point: t_pt,
+        adaptor_presig: mastercoin_swap::secp340::Bip340AdaptorPreSig {
+            r_compressed: [0x02; 33],
+            s_hat: [0u8; 32],
+            negated_t: false,
+        },
+        maker_refund_sk: None,
+        agg_internal_claim: false,
+    };
+    BtcEvmClockFixture {
+        terms,
+        bundle,
+        leg,
+        bob_btc_sk,
+        alice_btc_sk,
+        t_pt,
+    }
+}
+
+/// Fresh MuSig2 round inputs for one presign attempt: Bob's secret nonce,
+/// Alice's public nonce, and Alice's valid partial signature.
+fn presign_attempt_inputs(
+    fx: &BtcEvmClockFixture,
+    tag: &[u8],
+) -> (Musig2SecNonce, Musig2PubNonce, Scalar) {
+    let sighash = fx.leg.claim_sighash().expect("claim sighash");
+    let bob_nonce = musig2_generate_nonce(
+        fx.bob_btc_sk,
+        &fx.bundle.taproot_descriptor.output_xonly,
+        &sighash,
+        fx.t_pt,
+        &sha256(tag),
+    )
+    .expect("bob nonce");
+    let alice_nonce = musig2_generate_nonce(
+        fx.alice_btc_sk,
+        &fx.bundle.taproot_descriptor.output_xonly,
+        &sighash,
+        fx.t_pt,
+        &sha256(&[tag, b"-alice"].concat()),
+    )
+    .expect("alice nonce");
+    let alice_pub_nonce = alice_nonce.public;
+    let (_, alice_partial_sig) = evm_depositor_partial_sign_claim(
+        fx.alice_btc_sk,
+        &fx.bundle,
+        &fx.leg,
+        fx.t_pt,
+        alice_nonce,
+        bob_nonce.public,
+    )
+    .expect("alice partial sig");
+    (bob_nonce, alice_pub_nonce, alice_partial_sig)
+}
+
+#[test]
+fn test_bf1_presign_refused_once_t1_margin_collapses_or_expires() {
+    let now_unix = 1_800_000_000u64;
+    let fx = make_btc_evm_clock_fixture(now_unix, b"bf1-bob-btc");
+    let t1 = fx.bundle.evm_params.t1;
+    // Literal margin for csv=72 on Arbitrum One: 72*600 + 93_600 = 136_800s.
+    assert_eq!(fx.bundle.min_remaining_to_t1_secs, 136_800);
+
+    // Attack 1: Alice waits until after t1 (her EVM refund is open / taken)
+    // and only then asks Bob to presign her BTC claim. Bob MUST refuse:
+    // signing would let her keep the refunded EVM asset AND sweep his BTC
+    // while his CSV refund is still unspendable.
+    let (bob_nonce, alice_pub, s_alice) = presign_attempt_inputs(&fx, b"bf1-after-t1");
+    let err = btc_locker_verify_and_presign_claim_at_time(
+        fx.bob_btc_sk,
+        &fx.bundle,
+        &fx.leg,
+        fx.t_pt,
+        bob_nonce,
+        alice_pub,
+        s_alice,
+        t1 + 1,
+    )
+    .expect_err("presign after t1 must be refused")
+    .to_string();
+    assert!(err.contains("refusing to presign"), "got: {err}");
+
+    // Attack 2: Alice delays Round 2 until 1s inside the required margin,
+    // collapsing Bob's Arbitrum L1 force-inclusion window. MUST refuse.
+    let (bob_nonce, alice_pub, s_alice) = presign_attempt_inputs(&fx, b"bf1-margin-collapse");
+    let err = btc_locker_verify_and_presign_claim_at_time(
+        fx.bob_btc_sk,
+        &fx.bundle,
+        &fx.leg,
+        fx.t_pt,
+        bob_nonce,
+        alice_pub,
+        s_alice,
+        t1 - 136_800 + 1,
+    )
+    .expect_err("presign with 136_799s to t1 must be refused")
+    .to_string();
+    assert!(err.contains("refusing to presign"), "got: {err}");
+
+    // Attack 3: zero and millisecond-mixed-up clocks must be refused as
+    // implausible wall-clock readings, never treated as "long ago".
+    for (tag, fake_now) in [(b"bf1-zero".as_slice(), 0u64), (b"bf1-ms".as_slice(), now_unix / 1000)] {
+        let (bob_nonce, alice_pub, s_alice) = presign_attempt_inputs(&fx, tag);
+        let err = btc_locker_verify_and_presign_claim_at_time(
+            fx.bob_btc_sk,
+            &fx.bundle,
+            &fx.leg,
+            fx.t_pt,
+            bob_nonce,
+            alice_pub,
+            s_alice,
+            fake_now,
+        )
+        .expect_err("fake clock presign must be refused")
+        .to_string();
+        assert!(err.contains("plausible"), "fake_now={fake_now} got: {err}");
+    }
+
+    // Control at the exact boundary: with exactly 136_800s remaining to t1
+    // the same valid Round-2 inputs MUST still presign successfully.
+    let (bob_nonce, alice_pub, s_alice) = presign_attempt_inputs(&fx, b"bf1-boundary-ok");
+    let (sighash, _presig) = btc_locker_verify_and_presign_claim_at_time(
+        fx.bob_btc_sk,
+        &fx.bundle,
+        &fx.leg,
+        fx.t_pt,
+        bob_nonce,
+        alice_pub,
+        s_alice,
+        t1 - 136_800,
+    )
+    .expect("presign with exactly 136_800s to t1 must succeed");
+    assert_eq!(sighash, fx.leg.claim_sighash().unwrap());
+
+    // Attack 4 (production entry, real SystemTime): a bundle whose t1 is
+    // already in the real past must be refused by the production presign,
+    // which takes no clock argument at all.
+    let real_now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock after epoch")
+        .as_secs();
+    let stale_fx = make_btc_evm_clock_fixture(real_now - 200_000, b"bf1-stale-bob-btc");
+    assert!(stale_fx.bundle.evm_params.t1 < real_now);
+    let (bob_nonce, alice_pub, s_alice) = presign_attempt_inputs(&stale_fx, b"bf1-stale-attempt");
+    let err = mastercoin_swap::btc_evm_swap::btc_locker_verify_and_presign_claim(
+        stale_fx.bob_btc_sk,
+        &stale_fx.bundle,
+        &stale_fx.leg,
+        stale_fx.t_pt,
+        bob_nonce,
+        alice_pub,
+        s_alice,
+    )
+    .expect_err("production presign must refuse a bundle expired in real time")
+    .to_string();
+    assert!(err.contains("refusing to presign"), "got: {err}");
+}
+
+#[test]
+fn test_bf2_bundle_derivation_refuses_fake_clocks_and_doa_windows() {
+    let now_unix = 1_800_000_000u64;
+    let arb_one = chain_by_id(42161).unwrap();
+    let fx = make_btc_evm_clock_fixture(now_unix, b"bf2-bob-btc");
+    let t_pt = fx.t_pt;
+    let r_pt = mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"bf-clock-r")));
+    let (t0, t1) = (fx.terms.t0_unix, fx.terms.t1_unix);
+
+    // Attack 1: fake clocks (0, milliseconds-as-seconds) must be refused
+    // outright instead of making `t1 - now` astronomically large.
+    for fake_now in [0u64, 1, now_unix / 1000] {
+        let err = validate_btc_evm_timelocks_at_time(
+            TaprootNetwork::Mainnet,
+            arb_one,
+            72,
+            fake_now,
+            t0,
+            t1,
+        )
+        .expect_err("fake clock must be refused")
+        .to_string();
+        assert!(err.contains("plausible"), "fake_now={fake_now} got: {err}");
+        let err = derive_btc_evm_lock_bundle_at_time(&fx.terms, t_pt, r_pt, fake_now)
+            .expect_err("fake-clock bundle derivation must be refused")
+            .to_string();
+        assert!(err.contains("plausible"), "fake_now={fake_now} got: {err}");
+    }
+
+    // Attack 2: dead-on-arrival window — t0 = now+600, t1 = t0+93_600
+    // leaves only 94_200s from now (< the literal 136_800s required for
+    // csv=72). It must be refused at the honest clock, and a zero clock
+    // must not smuggle it through.
+    let doa_t0 = now_unix + 600;
+    let doa_t1 = doa_t0 + 93_600;
+    let err = validate_btc_evm_timelocks_at_time(
+        TaprootNetwork::Mainnet,
+        arb_one,
+        72,
+        now_unix,
+        doa_t0,
+        doa_t1,
+    )
+    .expect_err("DOA window must be refused")
+    .to_string();
+    assert!(err.contains("remaining"), "got: {err}");
+    let mut doa_terms = fx.terms.clone();
+    doa_terms.t0_unix = doa_t0;
+    doa_terms.t1_unix = doa_t1;
+    assert!(derive_btc_evm_lock_bundle_at_time(&doa_terms, t_pt, r_pt, now_unix).is_err());
+    let err = derive_btc_evm_lock_bundle_at_time(&doa_terms, t_pt, r_pt, 0)
+        .expect_err("zero clock must not approve a DOA bundle")
+        .to_string();
+    assert!(err.contains("plausible"), "got: {err}");
+
+    // Literal remaining-window boundary for csv=72: exactly 136_800s
+    // remaining passes, 136_799s fails.
+    assert_eq!(
+        validate_btc_evm_timelocks_at_time(
+            TaprootNetwork::Mainnet,
+            arb_one,
+            72,
+            now_unix,
+            now_unix + 600,
+            now_unix + 136_800,
+        )
+        .expect("exactly 136_800s remaining must pass"),
+        136_800
+    );
+    assert!(validate_btc_evm_timelocks_at_time(
+        TaprootNetwork::Mainnet,
+        arb_one,
+        72,
+        now_unix,
+        now_unix + 600,
+        now_unix + 136_799,
+    )
+    .is_err());
+
+    // Boundary values at the top of the u64 range: a zero-length window
+    // at t0 == t1 == u64::MAX must be refused (saturating-add would
+    // have waved it through), as must t1 = t0 + 299.
+    let err = validate_btc_evm_timelocks_at_time(
+        TaprootNetwork::Mainnet,
+        arb_one,
+        72,
+        now_unix,
+        u64::MAX,
+        u64::MAX,
+    )
+    .expect_err("u64::MAX zero window must be refused")
+    .to_string();
+    assert!(err.contains("t1 must be >= t0 + 300"), "got: {err}");
+    assert!(validate_btc_evm_timelocks_at_time(
+        TaprootNetwork::Mainnet,
+        arb_one,
+        72,
+        now_unix,
+        now_unix + 600,
+        now_unix + 600 + 299,
+    )
+    .is_err());
+
+    // Attack 3 (production entries, real SystemTime): timelocks anchored
+    // in Nov 2023 (the old CLI fallback era) are long expired in real
+    // time and must be refused by the production validate/derive, which
+    // take no clock argument at all.
+    let mut stale_terms = fx.terms.clone();
+    stale_terms.t0_unix = 1_700_000_000 + 2_700;
+    stale_terms.t1_unix = stale_terms.t0_unix + 136_800;
+    let err = mastercoin_swap::btc_evm_swap::validate_btc_evm_timelocks(
+        TaprootNetwork::Mainnet,
+        arb_one,
+        72,
+        stale_terms.t0_unix,
+        stale_terms.t1_unix,
+    )
+    .expect_err("production validate must refuse real-time-expired timelocks")
+    .to_string();
+    assert!(err.contains("remaining"), "got: {err}");
+    let err = mastercoin_swap::btc_evm_swap::derive_btc_evm_lock_bundle(&stale_terms, t_pt, r_pt)
+        .expect_err("production derive must refuse real-time-expired timelocks")
+        .to_string();
+    assert!(err.contains("remaining"), "got: {err}");
+}
+
+#[test]
+fn test_bf2_lock_and_set_ready_refuse_stalled_sequencer_and_short_t1() {
+    let now_unix = 1_800_000_000u64;
+    let escrow = [0xEEu8; 20];
+    let (arb_mock, _btc_mock, arb_state, _btc_state) =
+        spawn_mock_arbitrum_and_btc(42161, now_unix, 100_000, 100_000_000);
+
+    let alice_evm_sk = Scalar::from_be_bytes_mod_n(&sha256(b"bf2-alice-evm"));
+    let bob_evm_sk = Scalar::from_be_bytes_mod_n(&sha256(b"bf2-bob-evm"));
+    let alice_addr = commitment_from_secp_point(mul_g_ct(alice_evm_sk)).unwrap();
+    let bob_addr = commitment_from_secp_point(mul_g_ct(bob_evm_sk)).unwrap();
+    let t_pt = mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"bf-clock-t")));
+    let r_pt = mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"bf-clock-r")));
+
+    let chain = chain_by_id(42161).unwrap();
+    let (t0, t1) = btc_evm_timelocks_for(chain, 72, now_unix);
+    assert_eq!(t0, now_unix + 2_700);
+    assert_eq!(t1, t0 + 136_800);
+    let terms = BtcEvmSwapTerms {
+        btc_network: TaprootNetwork::Mainnet,
+        evm_chain_id: 42161,
+        escrow,
+        evm_asset: ARBITRUM_ONE_USDT,
+        btc_amount_sats: 100_000,
+        evm_amount_atomic: 100_000_000,
+        csv_btc_blocks: 72,
+        evm_depositor: alice_addr,
+        evm_recipient: bob_addr,
+        btc_locker_internal_pubkey: mul_g_ct(Scalar::from_u64(1111)).to_compressed_bytes(),
+        btc_taker_claim_pubkey: mul_g_ct(Scalar::from_u64(3333)).to_compressed_bytes(),
+        btc_locker_refund_xonly: mul_g_ct(Scalar::from_u64(2222)).x_only_bytes(),
+        t0_unix: t0,
+        t1_unix: t1,
+        quote_nonce: sha256(b"bf2-quote"),
+    };
+    let bundle = derive_btc_evm_lock_bundle_at_time(&terms, t_pt, r_pt, now_unix).unwrap();
+    let code_hash = keccak256(&arb_state.lock().unwrap().escrow_code);
+    let alice_arb = EvmAdapter::new(42161, format!("http://{}", arb_mock.addr), escrow)
+        .unwrap()
+        .with_signer_sk(alice_evm_sk)
+        .with_expected_escrow_code_hash(code_hash);
+
+    // Attack 1: 1-hour-stalled L2 sequencer. Alice MUST NOT lock real
+    // funds against a head Bob's funding path will unconditionally
+    // refuse — zero approve/lock transactions may be broadcast.
+    arb_state.lock().unwrap().block_timestamp = now_unix - 3_600;
+    let err = evm_depositor_lock_asset_at_time(&alice_arb, &bundle, now_unix)
+        .expect_err("lock against a stalled sequencer must be refused")
+        .to_string();
+    assert!(err.contains("sequencer stall"), "got: {err}");
+    {
+        let st = arb_state.lock().unwrap();
+        assert_eq!(st.lock_tx_count, 0);
+        assert!(st.approve_amounts_seen.is_empty());
+        assert!(st.raw_txs.is_empty());
+    }
+
+    // Attack 2: counterparty-shortened t1 (t0 + 100_000s, i.e. 36_800s
+    // short of the literal 136_800s margin). The t0 lead still passes,
+    // so only the t1 margin can refuse this lock.
+    arb_state.lock().unwrap().block_timestamp = now_unix;
+    let mut short_bundle = bundle.clone();
+    short_bundle.evm_params.t1 = t0 + 100_000;
+    let err = evm_depositor_lock_asset_at_time(&alice_arb, &short_bundle, now_unix)
+        .expect_err("lock with a shortened t1 must be refused")
+        .to_string();
+    assert!(err.contains("refusing to lock EVM asset"), "got: {err}");
+    assert_eq!(arb_state.lock().unwrap().lock_tx_count, 0);
+    assert!(arb_state.lock().unwrap().raw_txs.is_empty());
+
+    // Attack 3: aged bundle executed 100s before t0 — inside the literal
+    // 300s minimum lock lead. MUST refuse; at exactly t0-300 the same
+    // lock MUST still succeed (boundary control).
+    arb_state.lock().unwrap().block_timestamp = t0 - 100;
+    let err = evm_depositor_lock_asset_at_time(&alice_arb, &bundle, t0 - 100)
+        .expect_err("lock 100s before t0 must be refused")
+        .to_string();
+    assert!(err.contains("lead before t0"), "got: {err}");
+    assert_eq!(arb_state.lock().unwrap().lock_tx_count, 0);
+
+    arb_state.lock().unwrap().block_timestamp = t0 - 300;
+    let lock_rcpt = evm_depositor_lock_asset_at_time(&alice_arb, &bundle, t0 - 300)
+        .expect("lock exactly 300s before t0 (with full t1 margin) must succeed");
+    assert_eq!(arb_state.lock().unwrap().lock_tx_count, 1);
+    assert_eq!(arb_state.lock().unwrap().stage, 1, "Stage::Pending after lock");
+
+    // Attack 4: stalled sequencer at setReady time. Alice MUST NOT give
+    // up her pre-t0 early-abort refund against a stalled head.
+    arb_state.lock().unwrap().block_timestamp = (t0 - 300) - 3_600;
+    let err = evm_depositor_mark_ready_at_time(
+        &alice_arb,
+        &bundle,
+        &lock_rcpt.evm_handle,
+        t0 - 300,
+    )
+    .expect_err("setReady against a stalled sequencer must be refused")
+    .to_string();
+    assert!(err.contains("sequencer stall"), "got: {err}");
+    assert_eq!(arb_state.lock().unwrap().set_ready_tx_count, 0);
+    assert_eq!(arb_state.lock().unwrap().stage, 1);
+
+    // Attack 5: shortened t1 at setReady time — making this swap
+    // irrevocable would strand Alice's funds on terms Bob can never
+    // fund. MUST refuse with zero setReady broadcasts.
+    arb_state.lock().unwrap().block_timestamp = t0 - 300;
+    let err = evm_depositor_mark_ready_at_time(
+        &alice_arb,
+        &short_bundle,
+        &lock_rcpt.evm_handle,
+        t0 - 300,
+    )
+    .expect_err("setReady with a shortened t1 must be refused")
+    .to_string();
+    assert!(err.contains("refusing to mark EVM swap Ready"), "got: {err}");
+    assert_eq!(arb_state.lock().unwrap().set_ready_tx_count, 0);
+    assert_eq!(arb_state.lock().unwrap().stage, 1);
+
+    // Attack 6: setReady at t0 itself is no longer the step that closes
+    // the early-abort refund (Pending is irrevocable from t0 on-chain),
+    // so the local entry refuses rather than broadcasting blindly.
+    arb_state.lock().unwrap().block_timestamp = t0;
+    let err = evm_depositor_mark_ready_at_time(&alice_arb, &bundle, &lock_rcpt.evm_handle, t0)
+        .expect_err("setReady at t0 must be refused")
+        .to_string();
+    assert!(err.contains("already at or past t0"), "got: {err}");
+    assert_eq!(arb_state.lock().unwrap().set_ready_tx_count, 0);
+
+    // Control: fresh head, before t0, full margin — setReady MUST succeed.
+    arb_state.lock().unwrap().block_timestamp = t0 - 300;
+    let ready_tx = evm_depositor_mark_ready_at_time(
+        &alice_arb,
+        &bundle,
+        &lock_rcpt.evm_handle,
+        t0 - 300,
+    )
+    .expect("setReady before t0 with fresh head and full margin must succeed");
+    assert!(ready_tx.starts_with("0x"));
+    assert_eq!(arb_state.lock().unwrap().set_ready_tx_count, 1);
+    assert_eq!(arb_state.lock().unwrap().stage, 2, "Stage::Ready after control setReady");
 }

@@ -366,9 +366,20 @@ version = "0.1.0"
 dependencies = [
  "mastercoin-consensus-ffi",
  "mastercoin-ledger-core",
+ "mastercoin-private-view",
  "mastercoin-shielded",
  "mastercoin-stark",
  "mastercoin-tx",
+ "mastercoin-wire",
+]
+
+[[package]]
+name = "mastercoin-private-view"
+version = "0.1.0"
+dependencies = [
+ "mastercoin-ledger-core",
+ "mastercoin-shielded",
+ "mastercoin-stark",
  "mastercoin-wire",
 ]
 
@@ -437,6 +448,7 @@ name = "mastercoin-swap"
 version = "0.1.0"
 dependencies = [
  "mastercoin-shielded",
+ "mastercoin-swap",
  "mastercoin-tx",
  "mastercoin-wire",
 ]
@@ -453,7 +465,10 @@ dependencies = [
 name = "mastercoin-wasm"
 version = "0.1.0"
 dependencies = [
+ "mastercoin-ledger-core",
+ "mastercoin-private-view",
  "mastercoin-shielded",
+ "mastercoin-stark",
  "mastercoin-tx",
  "mastercoin-wire",
 ]
