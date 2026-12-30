@@ -43,7 +43,8 @@ jobs:
             test "$(diff src32/src/policy/truc_policy.h build-$LIM/src/policy/truc_policy.h | grep -c '^[<>]')" = "2"
             export PATH="/usr/lib/ccache:$PATH"
             cmake -S build-$LIM -B build-$LIM/build -DBUILD_GUI=OFF -DBUILD_TESTS=OFF \
-              -DBUILD_BENCH=OFF -DBUILD_FUZZ_BINARY=OFF -DENABLE_WALLET=ON -DWITH_SQLITE=ON
+              -DBUILD_BENCH=OFF -DBUILD_FUZZ_BINARY=OFF -DENABLE_WALLET=ON -DWITH_SQLITE=ON \
+              -DENABLE_IPC=OFF
             cmake --build build-$LIM/build -j"$(nproc)" --target bitcoind bitcoin-cli
             mkdir -p patched$LIM/bin
             cp "$(find build-$LIM/build -name bitcoind -type f | head -1)" \
