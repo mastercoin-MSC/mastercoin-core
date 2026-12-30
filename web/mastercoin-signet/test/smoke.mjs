@@ -33,4 +33,21 @@ assert.match(js, /\/tx\//, "Missing /tx/ endpoint");
 assert.match(js, /\/address\//, "Missing /address/ endpoint");
 assert.match(js, /escapeHtml/, "Missing XSS escape helper");
 
+// 4. Featured GitHub documentation references
+assert.match(
+  js,
+  /https:\/\/github\.com\/mastercoin-MSC\/mastercoin-core\/blob\/main\/doc\/mastercoin/,
+  "Missing GitHub doc/mastercoin base URL in app.js"
+);
+for (const doc of [
+  "PRIVACY-FOUNDATION.md",
+  "STARK-PRIVATE-TRANSFER-SPEC.md",
+  "CRYPTOGRAPHER-REVIEW-PACKET-299.md",
+  "PQSB-SIGNET-REHEARSAL-65.md",
+  "QSB-ADOPTION.md",
+]) {
+  assert.ok(js.includes(doc), `Missing featured doc reference ${doc} in app.js`);
+}
+assert.ok(html.includes("VERIFY-MILESTONES.md"), "Missing VERIFY-MILESTONES.md link in index.html");
+
 console.log("mastercoin-signet smoke test: PASS");

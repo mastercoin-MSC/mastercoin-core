@@ -254,6 +254,35 @@
       )
       .join("");
 
+    const DOCS_BASE = "https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin";
+    const renderDocFoot = (links) => `
+      <div class="sheet-foot" aria-label="GitHub documentation references">
+        <span class="doc-links-label">Specs &amp; Docs:</span>
+        <div class="doc-links">
+          ${links
+            .map(
+              (l) =>
+                `<a class="doc-link-pill" href="${DOCS_BASE}/${escapeHtml(l.file)}" target="_blank" rel="noopener noreferrer">${escapeHtml(l.label)} <span aria-hidden="true">&#8599;</span></a>`
+            )
+            .join("")}
+        </div>
+      </div>`;
+
+    const shieldedDocs = [
+      { label: "Privacy Foundation", file: "PRIVACY-FOUNDATION.md" },
+      { label: "STARK Transfer Spec", file: "STARK-PRIVATE-TRANSFER-SPEC.md" },
+      { label: "Review Packet #299", file: "CRYPTOGRAPHER-REVIEW-PACKET-299.md" },
+      { label: "Class C Spec", file: "MASTERCOIN-SPEC.md" },
+    ];
+
+    const qsbDocs = [
+      { label: "PQSB Rehearsal #65", file: "PQSB-SIGNET-REHEARSAL-65.md" },
+      { label: "PQSB-SegWit Design", file: "PQSB-SEGWIT-DESIGN.md" },
+      { label: "QSB Adoption", file: "QSB-ADOPTION.md" },
+      { label: "Signet Playbook", file: "SIGNET-QSB-PRIVACY-PLAYBOOK.md" },
+      { label: "Try PQ on Signet", file: "SIGNET-PQ-TRY-IT.md" },
+    ];
+
     const featuredEl = document.getElementById("featured-grid");
     if (featuredEl) {
       featuredEl.innerHTML = `
@@ -265,6 +294,7 @@
           <div class="sheet-body">
             <div class="timeline">${shieldedRows || '<p class="section-sub">No featured shielded transactions returned.</p>'}</div>
           </div>
+          ${renderDocFoot(shieldedDocs)}
         </div>
         <div class="sheet" style="margin-bottom:0">
           <div class="sheet-head">
@@ -277,6 +307,7 @@
               ${addrRows}
             </div>
           </div>
+          ${renderDocFoot(qsbDocs)}
         </div>
       `;
     }
