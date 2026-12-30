@@ -7,12 +7,22 @@
 // populateRPCShieldedTransferObject whether it was applied (stored
 // result 0) or refused (negative result), while a plain non-Omni
 // transaction keeps the MP_TX_IS_NOT_OMNI_PROTOCOL outcome that
-// omni_gettransaction maps to error -5.
+// omni_gettransaction maps to error -5. Attack cases: a forged
+// carrier witness recorded before activation or through a P2WSH
+// input (both reach the transaction DB via the Class A recording
+// path with a stored "valid" result) must never be described, a
+// recorded malformed carrier must describe as a minimal invalid
+// object (listing and lookup agree), and an applied carrier that
+// also carries an Omni marker output must still describe as the
+// shielded transfer consensus applied.
 
+#include <omnicore/coinscache.h>
 #include <omnicore/dbtransaction.h>
+#include <omnicore/dbtxlist.h>
 #include <omnicore/errors.h>
 #include <omnicore/privatetransfer.h>
 #include <omnicore/rpctxobject.h>
+#include <omnicore/rules.h>
 #include <omnicore/validationinterface.h>
 
 #include <fs.h>
@@ -130,27 +140,66 @@ CTransaction CarrierTx(const std::vector<unsigned char>& wire, unsigned char sal
     return CTransaction(mtx);
 }
 
+// P2WSH-shaped forgery: the MCPT leaf rides as a witness stack item
+// under an OP_DROP OP_TRUE redeem script, so the candidate peek
+// sees a "carrier" although input 0 spends no P2TR output.
+CTransaction P2WSHForgedTx(const std::vector<unsigned char>& wire, unsigned char salt)
+{
+    CMutableTransaction mtx;
+    CTxIn in(COutPoint(uint256(std::vector<unsigned char>(32, salt)), 0), CScript());
+    in.scriptWitness.stack = {CarrierLeaf(wire), std::vector<unsigned char>{0x75, 0x51}};
+    mtx.vin.push_back(in);
+    mtx.vout.push_back(CTxOut(90000, CScript() << OP_TRUE));
+    return CTransaction(mtx);
+}
+
+// Canonical carrier that also carries an (in consensus unexecuted)
+// Class C Omni marker output.
+CTransaction HybridCarrierTx(const std::vector<unsigned char>& wire, unsigned char salt)
+{
+    CMutableTransaction mtx{CarrierTx(wire, salt)};
+    const std::vector<unsigned char> marker{'o', 'm', 'n', 'i', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    mtx.vout.push_back(CTxOut(0, CScript() << OP_RETURN << marker));
+    return CTransaction(mtx);
+}
+
 class ShieldedRpcTestingSetup : public BasicTestingSetup
 {
 public:
     ShieldedRpcTestingSetup()
-        : oldDb(pDbTransaction)
+        : oldDb(pDbTransaction),
+          oldCoinsCache(pCoinsCache),
+          oldTxList(pDbTransactionList),
+          oldActivationBlock(ConsensusParams().PRIVATE_TRANSFER_FEATURE_BLOCK)
     {
         if (!omniValidationInterface) {
             omniValidationInterface = std::make_shared<COmniValidationInterface>();
             createdValidationInterface = true;
         }
         pDbTransaction = new COmniTransactionDB(gArgs.GetDataDirNet() / "Omni_TXDB_shielded_rpc_tests", true);
+        // Deterministic isolated-RPC environment: no coins cache (the
+        // recorded-carrier predicate then requires the canonical
+        // taproot witness shape), no MPTX list, feature active from
+        // genesis unless a test moves the activation height.
+        pCoinsCache = nullptr;
+        pDbTransactionList = nullptr;
+        MutableConsensusParams().PRIVATE_TRANSFER_FEATURE_BLOCK = 0;
     }
     ~ShieldedRpcTestingSetup()
     {
         delete pDbTransaction;
         pDbTransaction = oldDb;
+        pCoinsCache = oldCoinsCache;
+        pDbTransactionList = oldTxList;
+        MutableConsensusParams().PRIVATE_TRANSFER_FEATURE_BLOCK = oldActivationBlock;
         if (createdValidationInterface) omniValidationInterface.reset();
     }
 
 private:
     COmniTransactionDB* oldDb;
+    COmniCoinsCache* oldCoinsCache;
+    CMPTxList* oldTxList;
+    int oldActivationBlock;
     bool createdValidationInterface = false;
 };
 
@@ -222,6 +271,94 @@ BOOST_AUTO_TEST_CASE(unrecorded_carrier_is_not_described)
     BOOST_CHECK(IsPrivateTransferCarrier(tx));
     UniValue obj(UniValue::VOBJ);
     BOOST_CHECK_EQUAL(populateRPCShieldedTransferObject(tx.GetHash(), obj), MP_TX_IS_NOT_OMNI_PROTOCOL);
+}
+
+BOOST_AUTO_TEST_CASE(unactivated_forged_carrier_is_not_described)
+{
+    // Attack: a forged MCPT witness whose block was processed before
+    // activation still lands in the transaction DB through the
+    // Class A path (pop_ret = 1, stored as a "valid" result). The
+    // RPC must not invent a valid shielded transfer from it.
+    const CTransaction tx = CarrierTx(ShieldWire(100, 7), 0x04);
+    BOOST_CHECK(IsPrivateTransferCarrier(tx));
+    BOOST_CHECK(HasCanonicalPrivateTransferWitness(tx));
+    pDbTransaction->RecordTransaction(tx, 100, 1, 1);
+
+    MutableConsensusParams().PRIVATE_TRANSFER_FEATURE_BLOCK = 200;
+    BOOST_CHECK(!IsRecordedShieldedCarrier(tx, 100));
+    UniValue obj(UniValue::VOBJ);
+    BOOST_CHECK_EQUAL(populateRPCShieldedTransferObject(tx.GetHash(), obj), MP_TX_IS_NOT_OMNI_PROTOCOL);
+    BOOST_CHECK(!obj.exists("valid"));
+
+    // Control: the same record describes once the activation height
+    // covers its block, so the refusal above is the activation gate.
+    MutableConsensusParams().PRIVATE_TRANSFER_FEATURE_BLOCK = 0;
+    BOOST_CHECK(IsRecordedShieldedCarrier(tx, 100));
+    UniValue liveObj(UniValue::VOBJ);
+    BOOST_REQUIRE_EQUAL(populateRPCShieldedTransferObject(tx.GetHash(), liveObj), 0);
+    BOOST_CHECK_EQUAL(liveObj["valid"].get_bool(), true);
+}
+
+BOOST_AUTO_TEST_CASE(p2wsh_forged_carrier_is_not_described)
+{
+    // Attack: post-activation, the forged leaf rides a P2WSH witness
+    // (never a carrier in consensus) but the tx is still recorded
+    // via the Class A path with a stored "valid" result.
+    const CTransaction tx = P2WSHForgedTx(ShieldWire(100, 7), 0x05);
+    // The candidate peek alone classifies it ...
+    BOOST_CHECK(IsPrivateTransferCarrier(tx));
+    // ... but it is not the canonical taproot script-path witness.
+    BOOST_CHECK(!HasCanonicalPrivateTransferWitness(tx));
+    pDbTransaction->RecordTransaction(tx, 100, 1, 1);
+
+    BOOST_CHECK(!IsRecordedShieldedCarrier(tx, 100));
+    UniValue obj(UniValue::VOBJ);
+    BOOST_CHECK_EQUAL(populateRPCShieldedTransferObject(tx.GetHash(), obj), MP_TX_IS_NOT_OMNI_PROTOCOL);
+    BOOST_CHECK(!obj.exists("valid"));
+}
+
+BOOST_AUTO_TEST_CASE(malformed_recorded_carrier_is_described_as_invalid)
+{
+    // A P2TR carrier candidate with a truncated wire is recorded by
+    // consensus with pt_ret = -1. Listing includes it (the shared
+    // predicate holds), so the lookup must describe it as a minimal
+    // invalid object instead of returning the -5 outcome.
+    std::vector<unsigned char> wire = ShieldWire(100, 7);
+    wire.resize(30);
+    const CTransaction tx = CarrierTx(wire, 0x06);
+    BOOST_CHECK(IsPrivateTransferCarrier(tx));
+    pDbTransaction->RecordTransaction(tx, 100, 3, -1);
+
+    BOOST_CHECK(IsRecordedShieldedCarrier(tx, 100));
+    UniValue obj(UniValue::VOBJ);
+    BOOST_REQUIRE_EQUAL(populateRPCShieldedTransferObject(tx.GetHash(), obj), 0);
+    BOOST_CHECK_EQUAL(obj["txid"].get_str(), tx.GetHash().GetHex());
+    BOOST_CHECK_EQUAL(obj["type"].get_str(), "Shielded Transfer (MCPT)");
+    BOOST_CHECK_EQUAL(obj["valid"].get_bool(), false);
+    BOOST_CHECK_EQUAL(obj["block"].getInt<int>(), 100);
+    BOOST_CHECK_EQUAL(obj["positioninblock"].getInt<uint64_t>(), 3u);
+    BOOST_CHECK(obj.exists("invalidreason"));
+    // Nothing decoded, so no wire fields may be reported.
+    BOOST_CHECK(!obj.exists("delta"));
+    BOOST_CHECK(!obj.exists("merkle_root"));
+    BOOST_CHECK(!obj.exists("proof_len"));
+}
+
+BOOST_AUTO_TEST_CASE(hybrid_carrier_with_omni_marker_describes_as_shielded)
+{
+    // Consensus applies the carrier before Omni payload parsing, so
+    // an applied carrier that also carries an Omni marker output
+    // must describe as the shielded transfer through the explorer
+    // dispatch, not as the (unexecuted) Omni transaction.
+    const CTransaction tx = HybridCarrierTx(ShieldWire(100, 7), 0x07);
+    pDbTransaction->RecordTransaction(tx, 100, 1, 0);
+
+    BOOST_CHECK(IsRecordedShieldedCarrier(tx, 100));
+    UniValue obj(UniValue::VOBJ);
+    BOOST_REQUIRE_EQUAL(populateRPCExplorerTransactionObject(tx.GetHash(), obj), 0);
+    BOOST_CHECK_EQUAL(obj["type"].get_str(), "Shielded Transfer (MCPT)");
+    BOOST_CHECK_EQUAL(obj["valid"].get_bool(), true);
+    BOOST_CHECK_EQUAL(obj["delta"].getInt<uint64_t>(), 100u);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

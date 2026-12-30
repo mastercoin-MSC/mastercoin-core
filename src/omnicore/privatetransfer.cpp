@@ -343,6 +343,21 @@ bool IsPrivateTransferCarrier(const CTransaction& tx)
     return leaf != nullptr && LeafStartsWithMCPT(*leaf);
 }
 
+bool HasCanonicalPrivateTransferWitness(const CTransaction& tx)
+{
+    if (tx.vin.empty()) return false;
+    const auto& stack = tx.vin[0].scriptWitness.stack;
+    if (stack.size() != 3 || stack[0].size() != 64 || stack[2].size() != 33 ||
+        (stack[2][0] & 0xfe) != 0xc0 || !LeafStartsWithMCPT(stack[1])) {
+        return false;
+    }
+    std::vector<unsigned char> wire;
+    std::vector<unsigned char> xonly;
+    return ExtractPrivateTransferWire(stack[1], wire, xonly) &&
+           xonly.size() == 32 &&
+           std::memcmp(stack[2].data() + 1, xonly.data(), 32) == 0;
+}
+
 bool DecodePrivateTransferPublicInfo(const CTransaction& tx, PrivateTransferPublicInfo& out)
 {
     out = PrivateTransferPublicInfo{};

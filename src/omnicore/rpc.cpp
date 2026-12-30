@@ -2440,7 +2440,11 @@ static UniValue omni_listblocktransactions(const JSONRPCRequest& request)
     for(const auto& tx : block.vtx) {
         bool isOmniTx = pDbTransactionList->existsMPTX(tx->GetHash());
         // Shielded MCPT carriers are recorded in the transaction DB, not
-        // the MPTX list; include recorded carriers in block order.
+        // the MPTX list; include recorded carriers in block order. The
+        // shared predicate (activation at the recorded height, proven
+        // P2TR carrier input) is the same one omni_gettransaction uses,
+        // so a listed txid always describes -- and a carrier-shaped
+        // witness recorded by another path is never invented here.
         bool isShieldedCarrier = false;
         if (!isOmniTx && pDbTransaction != nullptr) {
             int recordedBlock = 0;
@@ -2448,7 +2452,7 @@ static UniValue omni_listblocktransactions(const JSONRPCRequest& request)
             bool valid = false;
             isShieldedCarrier = pDbTransaction->FetchTransactionRecord(tx->GetHash(), recordedBlock, posInBlock, valid) &&
                                 recordedBlock == pBlockIndex->nHeight &&
-                                IsPrivateTransferCarrier(*tx);
+                                IsRecordedShieldedCarrier(*tx, recordedBlock);
         }
         if (isOmniTx || isShieldedCarrier) {
             // later we can add a verbose flag to decode here, but for now callers can send returned txids into gettransaction_MP
@@ -2551,16 +2555,11 @@ static UniValue omni_gettransaction(const JSONRPCRequest& request)
 #endif
 
     UniValue txobj(UniValue::VOBJ);
-    int populateResult = populateRPCTransactionObject(hash, txobj, "", false, "", pWallet.get());
+    // Recorded shielded carriers are described before Omni payload
+    // parsing (consensus carrier priority); everything else keeps
+    // the usual populate outcome, including -5 for plain Bitcoin txs.
+    int populateResult = populateRPCExplorerTransactionObject(hash, txobj, pWallet.get());
     if (populateResult != 0) {
-        // Shielded MCPT carriers are not Omni protocol transactions, but
-        // recorded carriers are described instead of returning -5.
-        if (populateResult == MP_TX_IS_NOT_OMNI_PROTOCOL || populateResult == MP_TX_NOT_FOUND) {
-            UniValue shieldedObj(UniValue::VOBJ);
-            if (populateRPCShieldedTransferObject(hash, shieldedObj) == 0) {
-                return shieldedObj;
-            }
-        }
         PopulateFailure(populateResult);
     }
 
@@ -2635,7 +2634,7 @@ static UniValue omni_gettransactions(const JSONRPCRequest& request)
         try {
             uint256 hash = ParseHashV(txidValue, "txid");
             UniValue txobj(UniValue::VOBJ);
-            int populateResult = populateRPCTransactionObject(hash, txobj, "", false, "", pWallet.get());
+            int populateResult = populateRPCExplorerTransactionObject(hash, txobj, pWallet.get());
             if (populateResult != 0) PopulateFailure(populateResult);
             response.push_back(txobj);
         } catch (const UniValue& objError) {

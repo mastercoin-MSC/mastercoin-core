@@ -90,6 +90,14 @@ struct PrivateTransferPublicInfo {
  *  classify transactions read back from COmniTransactionDB (which
  *  persists the witness). It performs no validation or pool work. */
 bool IsPrivateTransferCarrier(const CTransaction& tx);
+/** True only for the exact canonical taproot script-path witness
+ *  ProcessPrivateTransfer accepts structurally: input 0's stack is
+ *  exactly [64-byte signature, MCPT leaf, 33-byte control block]
+ *  with a 0xc0/0xc1 leaf version whose internal key matches the
+ *  leaf's x-only key, and the leaf envelope extracts cleanly. A
+ *  P2WSH witness (e.g. [leaf, redeemScript]) never satisfies this.
+ *  Witness-only; performs no proof, pool or prevout checks. */
+bool HasCanonicalPrivateTransferWitness(const CTransaction& tx);
 /** Decode the public fields of a carrier tx into `out`. Returns
  *  false when the tx is not a carrier or its wire is malformed;
  *  proof bytes are skipped, never copied into `out`. */
