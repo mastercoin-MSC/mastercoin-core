@@ -207,8 +207,9 @@ improvements, Core 32.1 CMake port), **cryptography & security review**
 (`mastercoin-shielded`, `mastercoin-swap`, `PEG-DESIGN.md`, `QSB`, BitVM),
 **QA / fuzzing / Guix verification**, and **documentation**.
 
-Read **[CONTRIBUTING.md](CONTRIBUTING.md)** for full details. You do not need
-permission to start:
+Read **[CONTRIBUTING.md](CONTRIBUTING.md)** for full details. See
+[Why C++ and Rust](CONTRIBUTING.md#why-c-and-rust) for the reason the
+project uses both languages. You do not need permission to start:
 
 **Join the official Mastercoin Discord:**
 [https://discord.gg/MDj3gHpMA9](https://discord.gg/MDj3gHpMA9) — a permanent
