@@ -218,12 +218,14 @@ fn test_evm_adapter_slice3_full_arbitrum_xmr_lifecycle_and_adversarial_guards() 
     let refund_commitment = commitment_from_secp_point(mul_g_ct(secret_a.to_secp_scalar())).unwrap();
     let claim_commitment = commitment_from_secp_point(mul_g_ct(secret_b.to_secp_scalar())).unwrap();
 
-    let arb = chain_by_id(42161).unwrap();
+    // Arbitrum Sepolia: fund-moving steps run on test networks (new
+    // mainnet swaps are refused until external audit).
+    let arb = chain_by_id(421614).unwrap();
     let lock_unix = 1_750_000_000u64;
     let (t0, t1) = timelocks_for(arb, lock_unix);
 
     let params = EvmLockParams {
-        chain_id: 42161,
+        chain_id: 421614,
         escrow,
         asset: usdt,
         amount_atomic: 1_000_000_000, // 1,000 USDT (6 decimals)
@@ -239,7 +241,7 @@ fn test_evm_adapter_slice3_full_arbitrum_xmr_lifecycle_and_adversarial_guards() 
     };
 
     let st = Arc::new(Mutex::new(MockEvmState {
-        chain_id: 42161,
+        chain_id: 421614,
         block_number: 300_000_000,
         block_timestamp: lock_unix + 60,
         escrow_next_nonce: 42,
@@ -249,10 +251,10 @@ fn test_evm_adapter_slice3_full_arbitrum_xmr_lifecycle_and_adversarial_guards() 
     }));
     let srv = MockEvmServer::start(st.clone());
 
-    let alice = EvmAdapter::new(42161, srv.url.clone(), escrow)
+    let alice = EvmAdapter::new(421614, srv.url.clone(), escrow)
         .unwrap()
         .with_signer_sk(depositor_sk);
-    let bob = EvmAdapter::new(42161, srv.url.clone(), escrow)
+    let bob = EvmAdapter::new(421614, srv.url.clone(), escrow)
         .unwrap()
         .with_signer_sk(recipient_sk);
 
@@ -260,7 +262,7 @@ fn test_evm_adapter_slice3_full_arbitrum_xmr_lifecycle_and_adversarial_guards() 
     let (handle, env) = alice.fund_counterparty_lock(&params).expect("fund lock");
     assert_eq!(handle.nonce, 42);
     let expected_id = compute_evm_swap_id(
-        42161,
+        421614,
         &escrow,
         &EvmSwapTuple {
             depositor: depositor_addr,
@@ -281,7 +283,7 @@ fn test_evm_adapter_slice3_full_arbitrum_xmr_lifecycle_and_adversarial_guards() 
     let verified = bob
         .verify_lock_finalized(&params, &handle, Some(&sa_secp), &sa_ed, Some(&sb_secp), &sb_ed)
         .expect("verify lock finalized");
-    assert_eq!(verified.chain_domain_id, "eip155:42161");
+    assert_eq!(verified.chain_domain_id, "eip155:421614");
     assert_eq!(verified.amount_atomic, 1_000_000_000);
 
     // Adversarial: insufficient lead time before t0 MUST be rejected

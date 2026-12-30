@@ -68,7 +68,8 @@ use crate::monero_leg::{
     MoneroWalletRpcClient,
 };
 use crate::network_gate::{
-    ensure_new_swap_networks_allowed, verify_new_live_swap_nodes, verify_xmr_rpc_network,
+    ensure_new_swap_networks_allowed, ensure_shielded_network_allowed_for_new_swap,
+    shielded_network_for_btc, verify_new_live_swap_nodes, verify_xmr_rpc_network,
     NEW_MAINNET_SWAP_REFUSAL,
 };
 use crate::omni_leg::{validate_omni_lock_form, validate_timeout_ordering, OmniPropertyLeg};
@@ -949,7 +950,115 @@ impl MakerSwapState {
         // journal at startup restores every binding a previous process
         // ever made.
         st.reload_used_spend_shares_from_journal();
+        // Existing swaps must also survive restarts as live records:
+        // without this, a restarted (or recovery-only) daemon answers
+        // `404 unknown swap_id` to every settle/claim/fund call for a
+        // swap it proposed before the restart, stranding both legs.
+        st.reload_records_from_journal();
         st
+    }
+
+    /// Rebuild in-memory [`MakerSwapRecord`]s from every non-terminal
+    /// Maker record in the journal, so completion endpoints
+    /// (`/swap/settle`, `/swap/claim_presig`, `/swap/settle_shielded`,
+    /// refund pre-signature completion, …) keep working for swaps that
+    /// were proposed by a previous process. A record is only hydrated
+    /// when this daemon actually holds the keys it was created with:
+    /// a journaled internal secret that differs from `config` means
+    /// the operator restarted with fresh keys, and serving that swap
+    /// would fail every cryptographic check anyway — it is skipped
+    /// (fail closed) rather than half-served. Returns the number of
+    /// records hydrated.
+    pub fn reload_records_from_journal(&mut self) -> usize {
+        let Some(journal) = self.live.as_ref().and_then(|l| l.journal.as_ref()) else {
+            return 0;
+        };
+        let Ok(records) = journal.list() else {
+            return 0;
+        };
+        let config_internal_be = self.config.internal_sk.to_be_bytes();
+        let mut loaded = 0usize;
+        for rec in records {
+            if rec.role != SwapRole::Maker || rec.phase.is_terminal() {
+                continue;
+            }
+            if self.records.contains_key(&rec.swap_id) {
+                continue;
+            }
+            // The claim pre-signature is load-bearing for every
+            // completion path; a record without one cannot settle and
+            // must not be served as if it could.
+            let Some(presig) = rec.presig.clone() else {
+                continue;
+            };
+            if let Some(journaled_internal) = rec.secrets.btc_internal_sk_be {
+                if journaled_internal != config_internal_be {
+                    continue;
+                }
+            }
+            let maker_xmr_spend_share_le = rec
+                .secrets
+                .xmr_spend_share_le
+                .unwrap_or_else(|| self.config.xmr_spend_share_le_for_swap(&rec.swap_id));
+            let (shielded_swap_id, shielded_expected_pool_id, shielded_refund_epoch, taker_msc1) =
+                match &rec.shielded_swap {
+                    Some(meta) => (
+                        Some(meta.shielded_swap_id),
+                        Some(meta.expected_pool_id),
+                        Some(meta.refund_epoch),
+                        Some(meta.taker_msc1_address.clone()),
+                    ),
+                    None => (None, None, None, None),
+                };
+            let seq = self.alloc_seq();
+            self.records.insert(
+                rec.swap_id,
+                MakerSwapRecord {
+                    created_seq: seq,
+                    created_at: Instant::now(),
+                    t_secp: rec.t_secp,
+                    t_ed: rec.t_ed,
+                    claim_sighash: rec.claim_sighash,
+                    btc_p2tr_address: rec.btc_p2tr_address.clone(),
+                    btc_output_xonly: rec.btc_output_xonly,
+                    xmr_lock_spend_pk: rec.xmr_lock_spend_pk,
+                    maker_xmr_spend_pk: rec
+                        .maker_xmr_spend_pk
+                        .unwrap_or_else(|| self.config.xmr_spend_pk_for_swap(&rec.swap_id)),
+                    maker_xmr_spend_share_le,
+                    xmr_lock_address: rec.xmr_lock_address.clone(),
+                    xmr_lock_view_pk: rec.xmr_lock_view_pk,
+                    btc_internal_xonly: rec.btc_internal_xonly,
+                    agg_internal_claim: rec.agg_internal_claim,
+                    presig,
+                    taker_refund_xonly: rec.taker_refund_xonly,
+                    refund_presig: rec.refund_presig.clone(),
+                    taker_msc1_address: taker_msc1,
+                    shielded_lock_in_progress: false,
+                    shielded_swap_id,
+                    shielded_expected_pool_id,
+                    shielded_refund_epoch,
+                    claimed: matches!(rec.phase, SwapPhase::BtcClaimed),
+                    extracted_ed_verified: false,
+                    btc_fund_in_progress: false,
+                    live_claim_presig_issued: false,
+                    btc_claim_dest_spk: rec.btc_claim_dest_spk.clone(),
+                    btc_claim_fee_sats: Some(rec.btc_fee_sats),
+                    staged_btc_funding_raw_hex: None,
+                    btc_funding_broadcast: rec.btc_funding_txid.is_some(),
+                    btc_funding_txid: rec.btc_funding_txid.clone(),
+                    btc_funding_vout: rec.btc_funding_vout,
+                    btc_funding_height: rec.btc_funding_height,
+                    btc_claim_txid: rec.btc_claim_txid.clone(),
+                    xmr_lock_txid: rec.xmr_lock_txid.clone(),
+                    xmr_restore_height: rec.xmr_restore_height,
+                    xmr_sweep_txid: rec.xmr_sweep_txid.clone(),
+                    adaptor_secret_be: rec.secrets.adaptor_secret_be,
+                },
+            );
+            loaded += 1;
+        }
+        loaded
     }
 
     /// Rebuild `used_maker_xmr_spend_pks` from every journaled swap record
@@ -1046,9 +1155,39 @@ impl MakerSwapState {
                 "{NEW_MAINNET_SWAP_REFUSAL}: maker is in recovery-only mode"
             ));
         }
-        ensure_new_swap_networks_allowed(self.config.btc_network, self.config.xmr_network)
-            .err()
-            .map(|e| e.to_string())
+        if let Err(e) =
+            ensure_new_swap_networks_allowed(self.config.btc_network, self.config.xmr_network)
+        {
+            return Some(e.to_string());
+        }
+        // A shielded pool reports no L1 network of its own, so a
+        // ShieldedPool maker's network commitment is its wallet's
+        // shielded network: it must be a test network and it must be
+        // the network that corresponds to the configured BTC network.
+        // Without this binding a daemon configured `--network signet`
+        // could lock real mainnet pool notes behind a test-network
+        // quote.
+        if matches!(self.asset_mode, SwapAssetMode::ShieldedPool { .. }) {
+            if let Some(wallet) = &self.maker_shielded_wallet {
+                let wallet_network = wallet
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .network;
+                if let Err(e) = ensure_shielded_network_allowed_for_new_swap(wallet_network) {
+                    return Some(e.to_string());
+                }
+                if !shielded_network_for_btc(self.config.btc_network)
+                    .hrp_matches(wallet_network)
+                {
+                    return Some(format!(
+                        "{NEW_MAINNET_SWAP_REFUSAL}: shielded wallet network {} does not match configured BTC network {:?}",
+                        wallet_network.as_str(),
+                        self.config.btc_network
+                    ));
+                }
+            }
+        }
+        None
     }
 
     pub fn with_asset_mode(mut self, mode: SwapAssetMode) -> Self {
@@ -1143,10 +1282,26 @@ impl MakerSwapState {
     /// this swap's lock view key. `None` when no valid master secret is
     /// configured (propose then fails closed).
     fn per_swap_view_keys(&self, swap_id: &[u8; 32]) -> Option<([u8; 32], [u8; 32])> {
-        let mut master = self.lock_view_master_le()?;
-        let sk_le = derive_per_swap_view_secret_le(&master, swap_id);
-        zeroize_bytes(&mut master);
+        if let Some(mut master) = self.lock_view_master_le() {
+            let sk_le = derive_per_swap_view_secret_le(&master, swap_id);
+            zeroize_bytes(&mut master);
+            let pk = monero_public_from_secret_le(&sk_le);
+            return Some((sk_le, pk));
+        }
+        // Recovery fallback: a restarted daemon may no longer hold the
+        // master view secret (it is never journaled), but the per-swap
+        // secret itself is. Reuse it only when it verifiably opens the
+        // lock view key journaled for this exact swap, so completion
+        // sweeps of hydrated records keep working without weakening
+        // the fail-closed propose path (a new swap has no journal
+        // record yet and still gets `None`).
+        let journal = self.live.as_ref().and_then(|l| l.journal.as_ref())?;
+        let existing = journal.load(swap_id).ok()?;
+        let sk_le = existing.secrets.xmr_view_sk_le?;
         let pk = monero_public_from_secret_le(&sk_le);
+        if pk != existing.xmr_lock_view_pk {
+            return None;
+        }
         Some((sk_le, pk))
     }
 
@@ -1170,8 +1325,19 @@ impl MakerSwapState {
                 btc_internal_sk_be: Some(self.config.internal_sk.to_be_bytes()),
                 btc_refund_sk_be: live.refund_sk.map(|s| s.to_be_bytes()),
                 // Per-swap view secret (712-F4): journal the secret bound to
-                // this record's lock, never the daemon master secret.
-                xmr_view_sk_le: self.per_swap_view_keys(swap_id).map(|(sk, _)| sk),
+                // this record's lock, never the daemon master secret. A
+                // recovery daemon may not hold the master secret the
+                // per-swap key was derived from; preserve the secret
+                // already on disk instead of scrubbing it on re-persist.
+                xmr_view_sk_le: self
+                    .per_swap_view_keys(swap_id)
+                    .map(|(sk, _)| sk)
+                    .or_else(|| {
+                        journal
+                            .load(swap_id)
+                            .ok()
+                            .and_then(|existing| existing.secrets.xmr_view_sk_le)
+                    }),
                 // Per-swap share (CP-10a): journal the share bound to this
                 // record, never the daemon-wide static share.
                 xmr_spend_share_le: Some(rec.maker_xmr_spend_share_le),
@@ -1357,6 +1523,9 @@ impl MakerSwapServer {
                 initial_state.config.btc_network,
                 initial_state.config.xmr_network,
             )?;
+            if let Some(refusal) = initial_state.new_swap_refusal() {
+                return Err(SwapError::InvalidState(refusal));
+            }
             if let Some(live) = &initial_state.live {
                 verify_new_live_swap_nodes(
                     live.btc_rpc.as_ref(),
@@ -3429,7 +3598,16 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         let t_secp: [u8; 33] = ts_v.try_into().unwrap();
         let t_ed: [u8; 32] = te_v.try_into().unwrap();
 
-        if let Err(e) = ShieldedRecipient::decode_unified(&taker_msc1) {
+        // The taker address must belong to this daemon's own network:
+        // accepting a mainnet `msc1` address on a test-network daemon
+        // (or the reverse) would bind the swap to the wrong L1.
+        let expected_shielded_net = {
+            let st = state.lock().unwrap_or_else(|e| e.into_inner());
+            shielded_network_for_btc(st.config.btc_network)
+        };
+        if let Err(e) =
+            ShieldedRecipient::decode_unified_for_network(&taker_msc1, expected_shielded_net)
+        {
             write_error(stream, "400 Bad Request", &format!("invalid taker_msc1_address: {e}"));
             return;
         }
@@ -3858,7 +4036,14 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             write_error(stream, "500 Internal Server Error", "missing taker_msc1_address");
             return;
         };
-        let taker_recipient = match ShieldedRecipient::decode_unified(taker_msc1) {
+        let maker_wallet_network = wallet_arc
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .network;
+        let taker_recipient = match ShieldedRecipient::decode_unified_for_network(
+            taker_msc1,
+            maker_wallet_network,
+        ) {
             Ok(r) => r,
             Err(e) => {
                 write_error(stream, "400 Bad Request", &e);
@@ -5235,14 +5420,30 @@ impl TakerSwapClient {
                     pool_addr, w.pool_addr
                 )));
             }
+            // The pool reports no L1 network, so the taker wallet's
+            // shielded network is the binding that keeps a test-network
+            // quote from settling against a mainnet pool: it must be a
+            // test network and match the quoted BTC network.
+            ensure_shielded_network_allowed_for_new_swap(w.network)?;
+            if !shielded_network_for_btc(quote.btc_network).hrp_matches(w.network) {
+                return Err(SwapError::InvalidState(format!(
+                    "{NEW_MAINNET_SWAP_REFUSAL}: taker shielded wallet network {} does not match quoted BTC network {:?}",
+                    w.network.as_str(),
+                    quote.btc_network
+                )));
+            }
             let addr = match subaddress_account {
                 Some(acct) => {
                     let (_idx, sub) = w
                         .next_receiving_subaddress(acct)
                         .map_err(SwapError::Crypto)?;
-                    sub.encode_unified().map_err(SwapError::Crypto)?
+                    sub.encode_unified_for_network(w.network)
+                        .map_err(SwapError::Crypto)?
                 }
-                None => w.address().encode_unified().map_err(SwapError::Crypto)?,
+                None => w
+                    .address()
+                    .encode_unified_for_network(w.network)
+                    .map_err(SwapError::Crypto)?,
             };
             (w.pool_addr.clone(), w.socks5_proxy.clone(), addr)
         };

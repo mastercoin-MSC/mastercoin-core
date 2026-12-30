@@ -562,14 +562,22 @@ fn test_usdt_missing_bool_return_and_fee_on_transfer_short_deposit() {
         )
         .is_err());
 
-    // 3. Fee-on-transfer short deposit: lock() deposits 99_000_000 instead of 100_000_000 ->
-    //    exact post-transfer balanceOf delta check MUST fail closed!
+    // 3. Fee-on-transfer short deposit: this fixture is Ethereum
+    //    mainnet, so the lock is now refused even earlier — new
+    //    mainnet swaps are refused until external audit, before any
+    //    approve/lock broadcast the (still enforced, post-audit)
+    //    exact balanceOf-delta check could observe. Zero transactions
+    //    may be sent either way.
+    let raw_before = evm_state.lock().unwrap().raw_txs_sent;
     let fot_err = evm_depositor_lock_asset(&adapter, &bundle)
-        .expect_err("1% fee-on-transfer short deposit must fail balanceOf delta check");
+        .expect_err("mainnet lock must refuse before any broadcast");
     assert!(
-        fot_err.to_string().contains("fee-on-transfer") || fot_err.to_string().contains("balanceOf"),
+        fot_err
+            .to_string()
+            .contains("refuse new mainnet swaps until external audit"),
         "got: {fot_err}"
     );
+    assert_eq!(evm_state.lock().unwrap().raw_txs_sent, raw_before);
 
     // 4. Bob's side also refuses to fund BTC against an underfunded escrow (99M < 100M) -> 0 BTC sent!
     let btc_sends = Arc::new(Mutex::new(0usize));

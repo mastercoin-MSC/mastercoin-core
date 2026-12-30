@@ -66,6 +66,9 @@ use crate::live::{
     BroadcastTxResult, BtcFundingInfo, ZeroizingSecret,
 };
 use crate::monero_leg::MoneroNetwork;
+use crate::network_gate::{
+    ensure_btc_network_allowed_for_new_swap, ensure_evm_chain_allowed_for_new_swap,
+};
 use crate::safety_receipt::{
     fetch_live_evm_escrow_state_for_swap, verify_btc_usdt_arb_preflight, BtcUsdtArbPreflightInput,
     SafetyReceipt,
@@ -664,6 +667,12 @@ pub fn evm_depositor_lock_asset(
             evm_adapter.chain.chain_id
         )));
     }
+    // Refuse new mainnet swaps until external audit: locking the EVM
+    // leg opens the swap. (`derive_btc_evm_lock_bundle` stays a pure
+    // offline derivation; every step that moves funds is gated.)
+    ensure_btc_network_allowed_for_new_swap(bundle.taproot_descriptor.network)?;
+    ensure_evm_chain_allowed_for_new_swap(evm_adapter.chain.chain_id)?;
+    ensure_evm_chain_allowed_for_new_swap(bundle.evm_params.chain_id)?;
     let (approval_tx_hashes, evm_handle, journal_envelope) =
         evm_adapter.fund_erc20_lock_with_approve(&bundle.evm_params)?;
     Ok(EvmDepositorLockReceipt {
@@ -800,6 +809,11 @@ pub fn evm_depositor_mark_ready(
     bundle: &BtcEvmLockBundle,
     evm_handle: &EvmLockHandle,
 ) -> Result<String, SwapError> {
+    // Marking ready is part of opening a new swap (it irrevocably arms
+    // the escrow before the BTC leg is funded), so it carries the same
+    // new-mainnet-swap refusal as the funding steps.
+    ensure_btc_network_allowed_for_new_swap(bundle.taproot_descriptor.network)?;
+    ensure_evm_chain_allowed_for_new_swap(evm_adapter.chain.chain_id)?;
     evm_adapter
         .signal_xmr_locked_ready(&bundle.evm_params, evm_handle)?
         .ok_or_else(|| SwapError::InvalidState("EVM setReady returned no tx hash".into()))
@@ -839,6 +853,13 @@ pub fn btc_locker_verify_evm_and_fund_btc_at_time(
         btc_amount_sats,
         local_now_unix,
     )?;
+    // Refuse new mainnet swaps until external audit. Verification and
+    // preflight above are read-only; this gate sits before the first
+    // fund-moving step (`fund_taproot_lock` additionally verifies the
+    // connected BTC node's actual chain).
+    ensure_btc_network_allowed_for_new_swap(bundle.taproot_descriptor.network)?;
+    ensure_evm_chain_allowed_for_new_swap(evm_adapter.chain.chain_id)?;
+    ensure_evm_chain_allowed_for_new_swap(bundle.evm_params.chain_id)?;
     fund_taproot_lock(btc_rpc, &bundle.taproot_descriptor, btc_amount_sats)
 }
 

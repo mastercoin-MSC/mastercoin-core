@@ -25,6 +25,10 @@ use crate::monero_leg::{
     encode_monero_standard_address, monero_public_from_secret_le, MoneroNetwork,
     MoneroWalletRpcClient,
 };
+use crate::network_gate::{
+    ensure_btc_network_allowed_for_new_swap, ensure_xmr_address_allowed_for_new_swap,
+    verify_btc_rpc_chain,
+};
 use crate::omni_leg::{validate_omni_lock_form, OmniPropertyLeg};
 use crate::secp340::{
     bip340_adaptor_extract, bip340_verify, mul_g_ct, AffinePoint, Bip340AdaptorPreSig, Scalar,
@@ -175,11 +179,19 @@ pub struct BroadcastTxResult {
 }
 
 /// Fund a P2TR Taproot lock address on-chain via `sendtoaddress` and locate its exact `(vout, value_sats)`.
+///
+/// This opens a new swap, so it refuses new mainnet swaps until external
+/// audit: a mainnet descriptor is refused before any RPC, and the
+/// connected node's actual chain must verify as the descriptor's test
+/// network before funds move. Claim/refund of existing swaps uses the
+/// broadcast helpers below, never this function.
 pub fn fund_taproot_lock(
     btc_rpc: &BitcoinRpcClient,
     descriptor: &TaprootLockDescriptor,
     amount_sats: u64,
 ) -> Result<BtcFundingInfo, SwapError> {
+    ensure_btc_network_allowed_for_new_swap(descriptor.network)?;
+    verify_btc_rpc_chain(btc_rpc, descriptor.network)?;
     if amount_sats == 0 {
         return Err(SwapError::InvalidProof("amount_sats must be > 0".to_string()));
     }
@@ -376,6 +388,12 @@ pub fn fund_monero_lock(
     lock_address: &str,
     amount_piconero: u64,
 ) -> Result<XmrFundingInfo, SwapError> {
+    // Refuse new mainnet swaps until external audit: the destination
+    // lock address itself must verify as a test network before any RPC,
+    // whichever wrapper (or direct caller) funds through here. Sweeps
+    // and refunds of existing locks transfer through `sweep_all`, not
+    // this function.
+    ensure_xmr_address_allowed_for_new_swap(lock_address)?;
     if amount_piconero == 0 {
         return Err(SwapError::InvalidProof(
             "amount_piconero must be > 0".to_string(),

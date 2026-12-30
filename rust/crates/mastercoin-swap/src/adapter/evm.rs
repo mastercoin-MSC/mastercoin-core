@@ -20,6 +20,9 @@ use super::{
     CounterpartySettlementStatus, VerifiedCounterpartyLock,
 };
 use crate::monero_leg::{keccak256, MoneroNetwork};
+use crate::network_gate::{
+    ensure_evm_chain_allowed_for_new_swap, ensure_xmr_network_allowed_for_new_swap,
+};
 use crate::secp340::{mul_g_ct, AffinePoint, Scalar};
 use crate::swap_leg::SwapError;
 use mastercoin_wire::hex;
@@ -769,6 +772,13 @@ impl EvmAdapter {
         p: &EvmLockParams,
         explicit_nonce: Option<u64>,
     ) -> Result<(EvmLockHandle, CounterpartyJournalEnvelope), SwapError> {
+        // Refuse new mainnet swaps until external audit. This is the
+        // single choke point under both the trait funder and the
+        // approve+lock funder; claim/refund of existing locks do not
+        // pass through here.
+        ensure_evm_chain_allowed_for_new_swap(self.chain.chain_id)?;
+        ensure_evm_chain_allowed_for_new_swap(p.chain_id)?;
+        ensure_xmr_network_allowed_for_new_swap(p.monero_network)?;
         self.validate_params(p)?;
         // Fail closed on empty or mismatched escrow bytecode before sending lock() / ETH.
         self.verify_escrow_bytecode("latest")?;
@@ -903,6 +913,13 @@ impl EvmAdapter {
         } else {
             None
         };
+        // Refuse new mainnet swaps until external audit. The checks
+        // above are read-only (`eth_call`/`eth_getCode`); this gate
+        // sits before the first broadcast (the ERC-20 approve), so no
+        // mainnet transaction is ever sent.
+        ensure_evm_chain_allowed_for_new_swap(self.chain.chain_id)?;
+        ensure_evm_chain_allowed_for_new_swap(p.chain_id)?;
+        ensure_xmr_network_allowed_for_new_swap(p.monero_network)?;
         let mut next_nonce = None;
         let approval_txs = if p.asset != [0u8; 20] {
             self.ensure_erc20_allowance_with_nonce(&p.asset, p.amount_atomic, &mut next_nonce)?

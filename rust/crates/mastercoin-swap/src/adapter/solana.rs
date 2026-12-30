@@ -18,6 +18,9 @@ use super::{
 use crate::btc_rpc::connect_tcp_or_socks5_isolated;
 use crate::dleq::{ed_mul_g_ct, ed_point_to_bytes, ed_reduce_mod_l, U256};
 use crate::monero_leg::MoneroNetwork;
+use crate::network_gate::{
+    ensure_solana_cluster_allowed_for_new_swap, ensure_xmr_network_allowed_for_new_swap,
+};
 use crate::swap_leg::SwapError;
 
 pub const SOLANA_ADAPTER_ID: &str = "solana-anchor-v1";
@@ -590,6 +593,11 @@ impl CounterpartySettlementAdapter for SolanaAdapter {
         &self,
         p: &SolanaLockParams,
     ) -> Result<(SolanaLockHandle, CounterpartyJournalEnvelope), SwapError> {
+        // Refuse new mainnet swaps until external audit; claim/refund
+        // of existing locks do not pass through here.
+        ensure_solana_cluster_allowed_for_new_swap(self.cluster)?;
+        ensure_solana_cluster_allowed_for_new_swap(p.cluster)?;
+        ensure_xmr_network_allowed_for_new_swap(p.monero_network)?;
         self.validate_params(p)?;
         let swap_id = compute_solana_swap_id(p);
         let escrow_pda = derive_solana_escrow_pda(&self.program_id, &swap_id);

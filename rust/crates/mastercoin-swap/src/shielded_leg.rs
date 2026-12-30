@@ -38,6 +38,7 @@ use mastercoin_shielded::wallet_daemon::{http_request_via, ShieldedRecipient, Sh
 use mastercoin_wire::hex;
 
 use crate::dleq::extract_cross_curve_scalar;
+use crate::network_gate::ensure_shielded_network_allowed_for_new_swap;
 use crate::secp340::Scalar as Secp340Scalar;
 use crate::swap_leg::{ClaimArtifact, LockReceipt, RefundArtifact, SwapError, SwapLeg};
 
@@ -248,8 +249,10 @@ impl SwapLeg for ShieldedPoolLeg {
     }
 
     fn lock_address(&self) -> Result<String, SwapError> {
-        // Validate unified `msc1...` primary or subaddress format
-        ShieldedRecipient::decode_unified(&self.taker_msc1_address)
+        // Validate unified shielded primary or subaddress format
+        // (`msc1`/`tmsc1`/`rmsc1` by network; the network binding
+        // itself is enforced by the daemon/wallet layers).
+        ShieldedRecipient::decode_unified_any(&self.taker_msc1_address)
             .map_err(SwapError::InvalidProof)?;
         Ok(self.taker_msc1_address.clone())
     }
@@ -442,6 +445,25 @@ pub fn execute_2party_shielded_dex_swap(
     taker_send_amount: u64,
     batched: bool,
 ) -> Result<[u8; 32], SwapError> {
+    // Refuse new mainnet swaps until external audit. A shielded pool
+    // carries no L1 network of its own in `/v2/status`; the wallets'
+    // shielded network (the `msc1`/`tmsc1`/`rmsc1` HRP binding) is the
+    // network commitment, so both parties must be bound to the same
+    // non-mainnet network before any pool traffic.
+    ensure_shielded_network_allowed_for_new_swap(maker_wallet.network)?;
+    ensure_shielded_network_allowed_for_new_swap(taker_wallet.network)?;
+    if !maker_wallet.network.hrp_matches(taker_wallet.network) {
+        return Err(SwapError::InvalidState(format!(
+            "shielded DEX network mismatch: maker wallet is {} but taker wallet is {}",
+            maker_wallet.network.as_str(),
+            taker_wallet.network.as_str()
+        )));
+    }
+    if maker_wallet.pool_addr != taker_wallet.pool_addr {
+        return Err(SwapError::InvalidState(
+            "shielded DEX wallets are pinned to different pools".to_string(),
+        ));
+    }
     let scrub_witness_and_specs =
         |wit: &mut mastercoin_shielded::shielded_m2::DecoyInputWitnessM2,
          specs: &mut [mastercoin_shielded::shielded_m2::BlindedOutputSpecM2]| {

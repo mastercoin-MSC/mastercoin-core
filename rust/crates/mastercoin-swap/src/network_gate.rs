@@ -6,6 +6,10 @@
 //! is fail-closed. Recovery of existing swaps does not pass through this
 //! gate. There is no override.
 
+use mastercoin_shielded::subaddress::ShieldedNetwork;
+
+use crate::adapter::evm::chain_by_id;
+use crate::adapter::solana::SolanaCluster;
 use crate::btc_rpc::BitcoinRpcClient;
 use crate::monero_leg::{monero_network_from_address, MoneroNetwork, MoneroWalletRpcClient};
 use crate::swap_leg::SwapError;
@@ -23,13 +27,98 @@ pub fn ensure_new_swap_networks_allowed(
     btc_network: TaprootNetwork,
     xmr_network: MoneroNetwork,
 ) -> Result<(), SwapError> {
+    ensure_btc_network_allowed_for_new_swap(btc_network)?;
+    ensure_xmr_network_allowed_for_new_swap(xmr_network)
+}
+
+/// Refuse a new live Bitcoin-side funding/opening step on mainnet. Placed
+/// inside the low-level funding primitives so every higher-level engine
+/// (daemon, BTC<->EVM, direct library callers) inherits the gate.
+/// Claim/refund of existing swaps does not pass through here.
+pub fn ensure_btc_network_allowed_for_new_swap(
+    btc_network: TaprootNetwork,
+) -> Result<(), SwapError> {
     if btc_network == TaprootNetwork::Mainnet {
         return Err(refusal("BTC network is mainnet".to_string()));
     }
+    Ok(())
+}
+
+/// Refuse a new live Monero-side funding/opening step on mainnet.
+pub fn ensure_xmr_network_allowed_for_new_swap(
+    xmr_network: MoneroNetwork,
+) -> Result<(), SwapError> {
     if xmr_network == MoneroNetwork::Mainnet {
         return Err(refusal("XMR network is mainnet".to_string()));
     }
     Ok(())
+}
+
+/// Refuse to fund a Monero lock address for a new swap when the address
+/// is on mainnet, or when its network cannot be determined at all
+/// (fail closed: an address whose network is unknowable must never
+/// receive new-swap funds). Returns the verified non-mainnet network.
+pub fn ensure_xmr_address_allowed_for_new_swap(
+    lock_address: &str,
+) -> Result<MoneroNetwork, SwapError> {
+    let network = monero_network_from_address(lock_address).ok_or_else(|| {
+        refusal(
+            "Monero lock address is on an unknown network, so it cannot be verified as a test network"
+                .to_string(),
+        )
+    })?;
+    ensure_xmr_network_allowed_for_new_swap(network)?;
+    Ok(network)
+}
+
+/// Refuse to fund a new EVM escrow lock on a mainnet chain (or a chain
+/// this build does not know, fail closed).
+pub fn ensure_evm_chain_allowed_for_new_swap(chain_id: u64) -> Result<(), SwapError> {
+    let chain = chain_by_id(chain_id).ok_or_else(|| {
+        refusal(format!(
+            "EVM chain_id {chain_id} is unknown, so it cannot be verified as a test network"
+        ))
+    })?;
+    if chain.mainnet {
+        return Err(refusal(format!(
+            "EVM chain {} (chain_id {chain_id}) is mainnet",
+            chain.name
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse to fund a new Solana escrow lock on mainnet-beta.
+pub fn ensure_solana_cluster_allowed_for_new_swap(
+    cluster: SolanaCluster,
+) -> Result<(), SwapError> {
+    if cluster == SolanaCluster::MainnetBeta {
+        return Err(refusal("Solana cluster is mainnet-beta".to_string()));
+    }
+    Ok(())
+}
+
+/// Refuse a new shielded-pool swap from a wallet bound to the mainnet
+/// shielded network (`msc1` HRP). The wallet's network is the only
+/// binding between a shielded pool and an L1 network, so callers must
+/// also check it matches their configured L1 network.
+pub fn ensure_shielded_network_allowed_for_new_swap(
+    network: ShieldedNetwork,
+) -> Result<(), SwapError> {
+    if network == ShieldedNetwork::Mainnet {
+        return Err(refusal("shielded wallet network is mainnet".to_string()));
+    }
+    Ok(())
+}
+
+/// Shielded address network that corresponds to an L1 Bitcoin network.
+pub fn shielded_network_for_btc(network: TaprootNetwork) -> ShieldedNetwork {
+    match network {
+        TaprootNetwork::Mainnet => ShieldedNetwork::Mainnet,
+        TaprootNetwork::Testnet => ShieldedNetwork::Testnet,
+        TaprootNetwork::Signet => ShieldedNetwork::Signet,
+        TaprootNetwork::Regtest => ShieldedNetwork::Regtest,
+    }
 }
 
 /// Strict `--network` parsing: unknown values are an error, never a
@@ -104,20 +193,53 @@ pub fn verify_btc_rpc_chain(
     Ok(())
 }
 
+/// True when a `monero-wallet-rpc` error only means that no wallet file
+/// is currently open (JSON-RPC `-13: No wallet file`). A daemon started
+/// with `--wallet-dir` and no `--wallet-file` sits in exactly this state
+/// at startup, and returns to it after every `close_wallet`, so the
+/// open-wallet address probe cannot be the only network signal.
+pub fn xmr_rpc_error_means_no_wallet_open(err: &SwapError) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("no wallet file") || msg.contains("no wallet open") || msg.contains("-13")
+}
+
 /// Verify the connected Monero wallet's actual network for a new live
 /// swap, from the network prefix of its primary address: a mainnet
 /// wallet is refused, a network that differs from `expected` is refused,
-/// and any failure to verify is fail-closed.
+/// and any other failure to verify is fail-closed.
+///
+/// When no wallet is open yet there is no primary address to read and
+/// also nothing that can move funds: the endpoint must still answer as
+/// a live `monero-wallet-rpc` (`get_languages` needs no open wallet),
+/// and verification is deferred to the first point where a wallet
+/// exists. Every later funding step re-checks the destination lock
+/// address's own network ([`ensure_xmr_address_allowed_for_new_swap`]
+/// inside `fund_monero_lock`), and a wallet generated on the wrong
+/// network derives a different address than the quoted lock, so a
+/// mismatched daemon can never sweep or fund a mainnet lock through
+/// this deferral.
 pub fn verify_xmr_rpc_network(
     client: &MoneroWalletRpcClient,
     expected: MoneroNetwork,
 ) -> Result<(), SwapError> {
-    let address = client.get_address().map_err(|e| {
-        refusal(format!(
-            "cannot verify connected XMR node network at {}: {e}",
-            client.endpoint
-        ))
-    })?;
+    let address = match client.get_address() {
+        Ok(address) => address,
+        Err(e) if xmr_rpc_error_means_no_wallet_open(&e) => {
+            client.call_raw("get_languages", "{}").map_err(|probe| {
+                refusal(format!(
+                    "cannot verify connected XMR node network at {}: no wallet is open and the wallet-less probe failed: {probe}",
+                    client.endpoint
+                ))
+            })?;
+            return Ok(());
+        }
+        Err(e) => {
+            return Err(refusal(format!(
+                "cannot verify connected XMR node network at {}: {e}",
+                client.endpoint
+            )));
+        }
+    };
     let actual = monero_network_from_address(&address).ok_or_else(|| {
         refusal(format!(
             "connected XMR node at {} reported an address on an unknown network",
@@ -226,5 +348,76 @@ mod tests {
         }
         assert_eq!(monero_network_from_address("not-an-address"), None);
         assert_eq!(monero_network_from_address(""), None);
+    }
+
+    #[test]
+    fn low_level_funding_gates_refuse_mainnet_and_unknown_networks() {
+        use crate::monero_leg::encode_monero_standard_address;
+
+        // EVM: every pinned mainnet chain refuses, testnets pass, and an
+        // unknown chain_id fails closed instead of passing unverified.
+        for mainnet_id in [42161u64, 8453, 10, 137, 1] {
+            let err = ensure_evm_chain_allowed_for_new_swap(mainnet_id)
+                .expect_err("mainnet EVM chain must refuse new swaps")
+                .to_string();
+            assert!(err.contains(NEW_MAINNET_SWAP_REFUSAL), "{err}");
+            assert!(err.contains("is mainnet"), "{err}");
+        }
+        for testnet_id in [421614u64, 11155111] {
+            assert!(ensure_evm_chain_allowed_for_new_swap(testnet_id).is_ok());
+        }
+        assert!(ensure_evm_chain_allowed_for_new_swap(999_999).is_err());
+
+        // Solana: mainnet-beta refuses, devnet/testnet pass.
+        assert!(
+            ensure_solana_cluster_allowed_for_new_swap(SolanaCluster::MainnetBeta).is_err()
+        );
+        assert!(ensure_solana_cluster_allowed_for_new_swap(SolanaCluster::Devnet).is_ok());
+        assert!(ensure_solana_cluster_allowed_for_new_swap(SolanaCluster::Testnet).is_ok());
+
+        // Shielded: mainnet HRP binding refuses, test networks pass.
+        assert!(
+            ensure_shielded_network_allowed_for_new_swap(ShieldedNetwork::Mainnet).is_err()
+        );
+        for net in [
+            ShieldedNetwork::Signet,
+            ShieldedNetwork::Testnet,
+            ShieldedNetwork::Regtest,
+        ] {
+            assert!(ensure_shielded_network_allowed_for_new_swap(net).is_ok());
+        }
+        assert_eq!(
+            shielded_network_for_btc(TaprootNetwork::Regtest),
+            ShieldedNetwork::Regtest
+        );
+
+        // XMR lock address: mainnet refuses, stagenet passes, and an
+        // address whose network cannot be decoded fails closed.
+        let mainnet_addr =
+            encode_monero_standard_address(MoneroNetwork::Mainnet, &[0x11; 32], &[0x22; 32]);
+        let err = ensure_xmr_address_allowed_for_new_swap(&mainnet_addr)
+            .expect_err("mainnet lock address must refuse")
+            .to_string();
+        assert!(err.contains(NEW_MAINNET_SWAP_REFUSAL), "{err}");
+        let stagenet_addr =
+            encode_monero_standard_address(MoneroNetwork::Stagenet, &[0x11; 32], &[0x22; 32]);
+        assert_eq!(
+            ensure_xmr_address_allowed_for_new_swap(&stagenet_addr).unwrap(),
+            MoneroNetwork::Stagenet
+        );
+        assert!(ensure_xmr_address_allowed_for_new_swap("not-an-address").is_err());
+    }
+
+    #[test]
+    fn no_wallet_open_error_is_recognized_exactly() {
+        assert!(xmr_rpc_error_means_no_wallet_open(&SwapError::Rpc(
+            r#"JSON-RPC error: {"error":{"code":-13,"message":"No wallet file"}}"#.to_string()
+        )));
+        assert!(!xmr_rpc_error_means_no_wallet_open(&SwapError::Rpc(
+            "connection refused".to_string()
+        )));
+        assert!(!xmr_rpc_error_means_no_wallet_open(
+            &SwapError::InvalidState("daemon is busy".to_string())
+        ));
     }
 }
