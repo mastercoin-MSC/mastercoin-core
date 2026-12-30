@@ -1,0 +1,113 @@
+# OmniJ (Java) RPC functional tests for Mastercoin Core (issue #431).
+#
+# Runs ./test/pull-tester/omnicore-rpc-tests.sh, which clones OmniLayer/OmniJ,
+# starts the freshly built omnicored on regtest, and runs the Gradle
+# :omnij-rpc:regTest suite against it. No other workflow runs this suite:
+# linux-ci.yml runs `make check` and the Python omni_*.py functional tests
+# only, so OmniJ regressions were previously found by hand.
+#
+# This lives in its own workflow (rather than as a job in linux-ci.yml)
+# because it needs a JDK and a long Gradle run on top of the C++ build.
+# A separate file keeps the existing Linux CI job untouched, lets this
+# suite use its own timeout and concurrency group, and follows the repo's
+# one-concern-per-workflow pattern (gui-ci.yml, shielded-ci.yml,
+# rust-crates.yml).
+#
+# Expected state on main: the suite is currently red (2 known failures
+# around pending feature activations, see #431). That is deliberate —
+# this workflow exists to surface those failures in CI. Do not skip,
+# pin, or weaken tests to make it green; the fixes are separate work.
+name: OmniJ RPC Tests
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  omnij-rpc-tests:
+    name: OmniJ RPC tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 1G
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Show the commit under test
+        run: git log -1 --format='%H %s'
+
+      # OmniJ requires JDK 11+ (settings.gradle) and compiles with
+      # --release 11 (build.gradle), but its Gradle wrapper (8.14.4)
+      # needs JDK 17+ to run. JDK 21 (LTS) satisfies all of that and
+      # also enables OmniJ's JDK 17/21-only subprojects
+      # (omnij-tx-records, omnij-cli), so the full tree builds.
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      - name: Install dependencies
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y build-essential libtool autotools-dev automake pkg-config \
+            bsdmainutils python3 libevent-dev libboost-dev libsqlite3-dev libdb5.3++-dev ccache
+
+      # Same guard as linux-ci.yml (OmniLayer/omnicore#1325); a no-op
+      # when the tree already includes <cstdint>.
+      - name: Add <cstdint> to omnicore/parsing.h if missing
+        run: |
+          if grep -q '#include <cstdint>' src/omnicore/parsing.h; then
+            echo "parsing.h already includes <cstdint>"
+          else
+            sed -i 's|^#include <string>|#include <cstdint>\n#include <string>|' src/omnicore/parsing.h
+            echo "Added #include <cstdint> to parsing.h for this build"
+            git diff src/omnicore/parsing.h
+          fi
+
+      - name: Restore ccache
+        uses: actions/cache@v6
+        with:
+          path: .ccache
+          key: ccache-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: ccache-${{ runner.os }}-
+
+      - name: Configure
+        run: |
+          ./autogen.sh
+          ./configure --without-gui --disable-bench --with-incompatible-bdb \
+            CC="ccache gcc" CXX="ccache g++"
+
+      - name: Build
+        run: make -j"$(nproc)"
+
+      - name: OmniJ RPC tests
+        run: ./test/pull-tester/omnicore-rpc-tests.sh
+
+      - name: Upload OmniJ test reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: omnij-rpc-test-reports
+          if-no-files-found: ignore
+          retention-days: 14
+          path: |
+            test/tmp/omnicore-rpc-tests/.bitcoin/regtest/omnicore.log
+            test/tmp/omnicore-rpc-tests/omnij-rpc/build/reports/tests/
+            test/tmp/omnicore-rpc-tests/omnij-rpc/build/test-results/
