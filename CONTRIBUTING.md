@@ -326,9 +326,7 @@ compute the same state from the same chain. All of these are required:
 - The PR states that this exception is used and why the change qualifies.
 
 New consensus rules, activations, and changes to the activation
-mechanism itself still always need the outside human. Apart from the
-inert-changes exception above, this bug-fix exception is the only other
-way to merge a live consensus change without an outside human.
+mechanism itself still always need the outside human. This bug-fix exception is the only way to merge a live consensus change without an outside human.
 
 **Two verdicts for consensus and crypto.** A change that touches
 consensus (parsing, validation, balances, or activation) or
