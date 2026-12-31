@@ -1543,6 +1543,16 @@ impl L1BridgeWatcher {
 
     /// Mark every minted credit reversed: fail-closed halt used when the
     /// active chain cannot be verified against tracked hashes (M-1).
+    /// True while any minted credit is not written off. Written-off mints
+    /// stay in `minted_txids` forever (never re-minted) but back no active
+    /// credit, so they alone do not justify failing closed.
+    fn has_active_minted_credit(&self) -> bool {
+        self.minted_txids
+            .iter()
+            .chain(self.minted_heights.keys())
+            .any(|k| !self.written_off_minted_txids.contains(k))
+    }
+
     fn fail_closed_unverifiable_reorg(&mut self) {
         for k in &self.minted_txids {
             self.reversed_minted_txids.insert(k.clone());
@@ -1777,13 +1787,12 @@ impl L1BridgeWatcher {
                     None => None,
                 };
             }
-            (None, _) => {
-                if let Some(first) = heights.values().copied().min() {
-                    if first > 0 {
-                        cursor = Some(first - 1);
-                    }
-                }
-            }
+            // A null cursor stays null: it means no block was ever fully
+            // scanned, so advancing to just below the lowest reconciled mint
+            // would permanently skip unscanned blocks between the caller's
+            // start height and that mint. The next scan starts again at
+            // `start_if_empty`; pinned mint hashes above keep this loadable.
+            (None, _) => {}
         }
 
         let anchor = cursor
@@ -1950,7 +1959,7 @@ impl L1BridgeWatcher {
                 };
                 let Some(stored) = stored else {
                     reorg_detected = true;
-                    if self.minted_txids.is_empty() && self.minted_heights.is_empty() {
+                    if !self.has_active_minted_credit() {
                         // No shielded credit exists to protect. Discard the
                         // unverifiable history and rescan the affected blocks.
                         let mut rescan_from = check_h;

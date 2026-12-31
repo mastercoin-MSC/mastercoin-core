@@ -33,6 +33,7 @@ struct MockNode {
     tip: Arc<AtomicU64>,
     fork_from: Arc<AtomicU64>,
     deposit_height: Arc<AtomicU64>,
+    second_deposit_height: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
@@ -45,9 +46,15 @@ impl MockNode {
         let tip = Arc::new(AtomicU64::new(initial_tip));
         let fork_from = Arc::new(AtomicU64::new(u64::MAX));
         let deposit_height = Arc::new(AtomicU64::new(DEPOSIT_HEIGHT));
+        let second_deposit_height = Arc::new(AtomicU64::new(u64::MAX));
         let stop = Arc::new(AtomicBool::new(false));
-        let (tip_c, fork_c, stop_c, dep_c) =
-            (tip.clone(), fork_from.clone(), stop.clone(), deposit_height.clone());
+        let (tip_c, fork_c, stop_c, dep_c, dep2_c) = (
+            tip.clone(),
+            fork_from.clone(),
+            stop.clone(),
+            deposit_height.clone(),
+            second_deposit_height.clone(),
+        );
         let handle = thread::spawn(move || {
             while !stop_c.load(Ordering::Relaxed) {
                 match listener.accept() {
@@ -71,6 +78,7 @@ impl MockNode {
                             tip_c.load(Ordering::SeqCst),
                             fork_c.load(Ordering::SeqCst),
                             dep_c.load(Ordering::SeqCst),
+                            dep2_c.load(Ordering::SeqCst),
                         );
                         write_http_json_graceful(&mut s, "200 OK", "", &body);
                     }
@@ -81,7 +89,7 @@ impl MockNode {
                 }
             }
         });
-        Self { addr, tip, fork_from, deposit_height, stop, handle: Some(handle) }
+        Self { addr, tip, fork_from, deposit_height, second_deposit_height, stop, handle: Some(handle) }
     }
 
     fn set_tip(&self, h: u64) {
@@ -97,6 +105,9 @@ impl MockNode {
     }
     fn set_deposit_height(&self, h: u64) {
         self.deposit_height.store(h, Ordering::SeqCst);
+    }
+    fn set_second_deposit_height(&self, h: u64) {
+        self.second_deposit_height.store(h, Ordering::SeqCst);
     }
 }
 
@@ -127,7 +138,7 @@ fn hash_to_height(hash: &str) -> u64 {
     if v >= (1u64 << 40) { v - (1u64 << 40) } else { v }
 }
 
-fn respond(req: &str, tip: u64, fork_from: u64, deposit_height: u64) -> String {
+fn respond(req: &str, tip: u64, fork_from: u64, deposit_height: u64, second_deposit_height: u64) -> String {
     if req.contains(r#""method":"getblockcount""#) {
         format!(r#"{{"result":{tip},"error":null}}"#)
     } else if req.contains(r#""method":"getblockhash""#) {
@@ -136,15 +147,22 @@ fn respond(req: &str, tip: u64, fork_from: u64, deposit_height: u64) -> String {
         format!(r#"{{"result":"{}","error":null}}"#, block_hash(h, fork_from))
     } else if req.contains(r#""method":"getblock""#) {
         let h = hash_to_height(first_param(req));
-        let txs = if h == deposit_height && fork_from > deposit_height {
-            format!(
-                r#"[{{"txid":"{}","vin":[{{"txid":"{}","vout":0}}],"vout":[{{"value":0.00100000,"n":0,"scriptPubKey":{{"address":"{BTC_DEPOSIT_ADDR}"}}}}]}}]"#,
+        let mut tx_list: Vec<String> = Vec::new();
+        if h == deposit_height && fork_from > deposit_height {
+            tx_list.push(format!(
+                r#"{{"txid":"{}","vin":[{{"txid":"{}","vout":0}}],"vout":[{{"value":0.00100000,"n":0,"scriptPubKey":{{"address":"{BTC_DEPOSIT_ADDR}"}}}}]}}"#,
                 "d".repeat(64),
                 "9".repeat(64)
-            )
-        } else {
-            "[]".to_string()
-        };
+            ));
+        }
+        if h == second_deposit_height && fork_from > second_deposit_height {
+            tx_list.push(format!(
+                r#"{{"txid":"{}","vin":[{{"txid":"{}","vout":0}}],"vout":[{{"value":0.00100000,"n":0,"scriptPubKey":{{"address":"{BTC_DEPOSIT_ADDR}"}}}}]}}"#,
+                "b".repeat(64),
+                "8".repeat(64)
+            ));
+        }
+        let txs = format!("[{}]", tx_list.join(","));
         format!(
             r#"{{"result":{{"hash":"{}","height":{h},"tx":{txs}}},"error":null}}"#,
             block_hash(h, fork_from)
@@ -640,4 +658,110 @@ fn missing_hash_without_mints_rescans_the_cursor_block() {
     s.node.set_deposit_height(300);
     assert_eq!(w.scan_and_mint_pegins(300).unwrap(), (1, true));
     assert_eq!(w.scan_and_mint_pegins(300).unwrap(), (0, false));
+}
+
+#[test]
+fn null_cursor_reconcile_keeps_null_and_rescans_unscanned_blocks() {
+    // Defect 1: mint at 300 persisted before the end-of-block cursor update
+    // (cursor still null), reorged, then re-included at 305. Clearing the
+    // halt must not set the cursor to 304, which would skip Bob at 300.
+    let s = setup(1, 310);
+    s.node.set_deposit_height(305);
+    s.node.set_second_deposit_height(300);
+    let path = temp_state("null-cursor");
+    let mut w = L1BridgeWatcher::new(
+        OmniRpcClient::new(s.node.addr.clone()),
+        s.watcher.pool_addr.clone(),
+        s.watcher.pool_admin_token_hex.clone(),
+        PEG_ADDR,
+        &[BTC_ASSET_ID],
+        1,
+    );
+    w.register_btc_deposit_address(
+        BTC_DEPOSIT_ADDR,
+        s.watcher.btc_deposit_intents.get(BTC_DEPOSIT_ADDR).unwrap().clone(),
+    );
+    w.record_minted_deposit(key(), 300);
+    w.block_hashes.insert(300, "f".repeat(64));
+    w.reversed_minted_txids.insert(key());
+    let mut w = w.with_state_file(&path).unwrap();
+    assert_eq!(w.clear_reorg_halt().unwrap(), 1);
+    assert_eq!(w.last_scanned_height, None, "null cursor must stay null");
+    assert_eq!(w.minted_heights.get(&key()), Some(&305));
+    assert_eq!(w.block_hashes.get(&305), Some(&block_hash(305, u64::MAX)));
+    drop(w);
+    let mut w = load(&s, &path, 1);
+    assert!(!w.payouts_halted(), "clear must survive restart");
+    assert_eq!(w.last_scanned_height, None, "null cursor must survive restart");
+    assert_eq!(w.minted_heights.get(&key()), Some(&305));
+    assert_eq!(w.scan_and_mint_pegins(300).unwrap(), (1, false));
+    assert!(w.minted_txids.contains(&format!("btc:{}:0", "b".repeat(64))));
+    assert_eq!(s._pool.state.lock().unwrap().notes.len(), 1);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn written_off_only_bridge_with_missing_hash_rescans_cursor_block() {
+    // Defect 2: every mint is written off, so no active credit needs the
+    // fail-closed halt; a missing stored hash must rewind and rescan.
+    let s = setup(1, 300);
+    s.node.set_deposit_height(300);
+    let path = temp_state("written-off-rescan");
+    let orphan = format!("btc:{}:0", "e".repeat(64));
+    let mut w = L1BridgeWatcher::new(
+        OmniRpcClient::new(s.node.addr.clone()),
+        s.watcher.pool_addr.clone(),
+        s.watcher.pool_admin_token_hex.clone(),
+        PEG_ADDR,
+        &[BTC_ASSET_ID],
+        1,
+    );
+    w.register_btc_deposit_address(
+        BTC_DEPOSIT_ADDR,
+        s.watcher.btc_deposit_intents.get(BTC_DEPOSIT_ADDR).unwrap().clone(),
+    );
+    w.last_scanned_height = Some(300);
+    w.minted_txids.insert(orphan.clone());
+    w.written_off_minted_txids.insert(orphan.clone());
+    let mut w = w.with_state_file(&path).unwrap();
+    assert_eq!(w.scan_and_mint_pegins(300).unwrap(), (1, true));
+    assert!(!w.payouts_halted());
+    assert!(w.written_off_minted_txids.contains(&orphan), "written-off key kept forever");
+    assert!(w.minted_txids.contains(&orphan));
+    assert!(w.minted_txids.contains(&key()), "replacement-block deposit must mint");
+    assert_eq!(w.last_scanned_height, Some(300));
+    assert_eq!(w.scan_and_mint_pegins(300).unwrap(), (0, false));
+    assert_eq!(s._pool.state.lock().unwrap().notes.len(), 1);
+    let w2 = load(&s, &path, 1);
+    assert!(!w2.payouts_halted());
+    assert!(w2.written_off_minted_txids.contains(&orphan), "written-off must survive restart");
+    assert_eq!(w2.minted_heights.get(&key()), Some(&300));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn active_mint_with_missing_hash_still_halts_fail_closed() {
+    // Negative: an active (not written-off) mint with no verifiable hash
+    // must still halt and must not rewind the cursor.
+    let s = setup(1, 300);
+    s.node.set_deposit_height(300);
+    let mut w = L1BridgeWatcher::new(
+        OmniRpcClient::new(s.node.addr.clone()),
+        s.watcher.pool_addr.clone(),
+        s.watcher.pool_admin_token_hex.clone(),
+        PEG_ADDR,
+        &[BTC_ASSET_ID],
+        1,
+    );
+    w.register_btc_deposit_address(
+        BTC_DEPOSIT_ADDR,
+        s.watcher.btc_deposit_intents.get(BTC_DEPOSIT_ADDR).unwrap().clone(),
+    );
+    w.last_scanned_height = Some(300);
+    w.record_minted_deposit(key(), 300);
+    assert_eq!(w.scan_and_mint_pegins(300).unwrap(), (0, true));
+    assert!(w.payouts_halted(), "active mint must fail closed");
+    assert!(w.reversed_minted_txids.contains(&key()));
+    assert_eq!(w.last_scanned_height, Some(300));
+    assert_eq!(s._pool.state.lock().unwrap().notes.len(), 0);
 }
