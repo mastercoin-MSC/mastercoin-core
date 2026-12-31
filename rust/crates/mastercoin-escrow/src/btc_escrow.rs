@@ -44,6 +44,12 @@ fn ensure_address_network(addr: &Address, network: Network) -> Result<(), String
     if addr.network == Network::Mainnet {
         return Err("mainnet address is refused for the home-services BTC escrow demo".to_string());
     }
+    if addr.network != network {
+        return Err(format!(
+            "address network {:?} does not match escrow network {:?}",
+            addr.network, network
+        ));
+    }
     Ok(())
 }
 
@@ -133,7 +139,13 @@ impl BtcEscrowTerms {
         }
         ensure_address_network(&self.homeowner_address, self.network)?;
         ensure_address_network(&self.contractor_address, self.network)?;
-        self.topology().to_escrow_script(self.network)
+        let escrow_script = self.topology().to_escrow_script(self.network)?;
+        if self.homeowner_address.script_pubkey() == escrow_script.script_pubkey
+            || self.contractor_address.script_pubkey() == escrow_script.script_pubkey
+        {
+            return Err("payout address must not be the escrow address itself".to_string());
+        }
+        Ok(escrow_script)
     }
 }
 
@@ -211,13 +223,15 @@ impl BtcEscrow {
             ),
         };
         format!(
-            "{{\"v\":{},\"network\":\"{}\",\"escrow_id\":\"{}\",\"homeowner_pubkey\":\"{}\",\"contractor_pubkey\":\"{}\",\"arbiter_pubkey\":\"{}\",\"redeem_script_hex\":\"{}\",\"p2sh_address\":\"{}\",\"amount_sats\":{},\"refund_locktime\":{},\"funding\":{},\"state\":\"{}\",\"settlement\":{},\"job_digest\":\"{}\",\"arbiter_surety\":{}}}",
+            "{{\"v\":{},\"network\":\"{}\",\"escrow_id\":\"{}\",\"homeowner_pubkey\":\"{}\",\"contractor_pubkey\":\"{}\",\"arbiter_pubkey\":\"{}\",\"homeowner_address\":\"{}\",\"contractor_address\":\"{}\",\"redeem_script_hex\":\"{}\",\"p2sh_address\":\"{}\",\"amount_sats\":{},\"refund_locktime\":{},\"funding\":{},\"state\":\"{}\",\"settlement\":{},\"job_digest\":\"{}\",\"arbiter_surety\":{}}}",
             BTC_ESCROW_VERSION,
             net,
             self.escrow_id_hex(),
             hex::encode(&self.terms.homeowner_pubkey),
             hex::encode(&self.terms.contractor_pubkey),
             hex::encode(&self.terms.arbiter_pubkey),
+            self.terms.homeowner_address.encode(),
+            self.terms.contractor_address.encode(),
             self.redeem_script_hex(),
             self.p2sh_address(),
             self.terms.amount_sats,
@@ -232,11 +246,21 @@ impl BtcEscrow {
 }
 
 fn derive_escrow_id(escrow_script: &EscrowScript, terms: &BtcEscrowTerms) -> [u8; 32] {
-    let mut data = Vec::with_capacity(escrow_script.redeem_script.len() + 48);
+    // Payout addresses are bound by the escrow ID so a signer can detect
+    // any post-agreement substitution of homeowner/contractor payouts.
+    let homeowner_spk = terms.homeowner_address.script_pubkey();
+    let contractor_spk = terms.contractor_address.script_pubkey();
+    let mut data = Vec::with_capacity(
+        escrow_script.redeem_script.len() + homeowner_spk.len() + contractor_spk.len() + 48,
+    );
     data.extend_from_slice(&escrow_script.redeem_script);
     data.extend_from_slice(&terms.amount_sats.to_be_bytes());
     data.extend_from_slice(&terms.refund_locktime.to_be_bytes());
     data.extend_from_slice(&terms.job_digest);
+    data.extend_from_slice(&(homeowner_spk.len() as u32).to_be_bytes());
+    data.extend_from_slice(&homeowner_spk);
+    data.extend_from_slice(&(contractor_spk.len() as u32).to_be_bytes());
+    data.extend_from_slice(&contractor_spk);
     sha256(&data)
 }
 
@@ -1030,6 +1054,53 @@ mod tests {
         // Reserve most of the ceiling, then another escrow must fail capacity.
         reg.reserve_exposure(&arb, [1u8; 32], 950_000, now).unwrap();
         assert!(verify_arbiter_surety_registry(&reg, &arb, 100_000, now).is_err());
+    }
+
+    #[test]
+    fn payout_network_must_match_escrow_network_exactly() {
+        let f = fixture(Network::Regtest);
+        let mut terms = f.escrow.terms.clone();
+        terms.contractor_address =
+            Address::p2pkh_from_pubkey(&f.contractor.compressed_pubkey(), Network::Testnet);
+        assert!(create_btc_escrow(terms).is_err());
+        let mut terms = f.escrow.terms.clone();
+        terms.homeowner_address =
+            Address::p2wpkh_from_pubkey(&f.homeowner.compressed_pubkey(), Network::Testnet);
+        assert!(create_btc_escrow(terms).is_err());
+    }
+
+    #[test]
+    fn payout_equal_to_escrow_address_rejected() {
+        let f = fixture(Network::Regtest);
+        let mut terms = f.escrow.terms.clone();
+        terms.contractor_address = f.escrow.escrow_script.address.clone();
+        assert!(create_btc_escrow(terms).is_err());
+        let mut terms = f.escrow.terms.clone();
+        terms.homeowner_address = f.escrow.escrow_script.address.clone();
+        assert!(create_btc_escrow(terms).is_err());
+    }
+
+    #[test]
+    fn separate_payout_address_allowed_and_bound_by_escrow_id() {
+        // Design allows payout addresses that do not derive from the
+        // participant pubkeys; they must still be bound by escrow_id
+        // and displayed in the public JSON.
+        let f = fixture(Network::Regtest);
+        let outsider = key(77, Network::Regtest);
+        let mut terms = f.escrow.terms.clone();
+        terms.contractor_address =
+            Address::p2pkh_from_pubkey(&outsider.compressed_pubkey(), Network::Regtest);
+        let other = create_btc_escrow(terms).expect("separate payout is allowed");
+        assert_ne!(other.escrow_id, f.escrow.escrow_id);
+        let j = other.to_public_json();
+        assert!(j.contains(&format!(
+            "\"contractor_address\":\"{}\"",
+            other.terms.contractor_address.encode()
+        )));
+        assert!(j.contains(&format!(
+            "\"homeowner_address\":\"{}\"",
+            other.terms.homeowner_address.encode()
+        )));
     }
 
     #[test]

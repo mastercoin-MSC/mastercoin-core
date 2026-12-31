@@ -197,6 +197,11 @@ fn json_u64(json: &str, key: &str) -> Result<u64, String> {
     json_str(json, key)?.parse::<u64>().map_err(|_| format!("field '{key}' is not a u64"))
 }
 
+fn json_u32(json: &str, key: &str) -> Result<u32, String> {
+    let v = json_u64(json, key)?;
+    u32::try_from(v).map_err(|_| format!("field '{key}' is out of range for u32"))
+}
+
 fn json_bool(json: &str, key: &str) -> bool {
     json_str(json, key).map(|v| v == "true").unwrap_or(false)
 }
@@ -229,14 +234,9 @@ fn json_obj<'a>(json: &'a str, key: &str) -> Option<&'a str> {
 // ---------------------------------------------------------- escrow file IO
 
 fn escrow_state_json(e: &BtcEscrow) -> String {
-    // Public JSON plus the two payout addresses needed to rebuild terms.
-    let public = e.to_public_json();
-    let extra = format!(
-        ",\"homeowner_address\":\"{}\",\"contractor_address\":\"{}\"}}",
-        e.terms.homeowner_address.encode(),
-        e.terms.contractor_address.encode()
-    );
-    format!("{}{}", &public[..public.len() - 1], extra)
+    // Public JSON already carries the two payout addresses needed to
+    // rebuild terms (and bound by escrow_id), so it is the file format.
+    e.to_public_json()
 }
 
 fn load_escrow(path: &str) -> Result<BtcEscrow, String> {
@@ -253,13 +253,13 @@ fn load_escrow(path: &str) -> Result<BtcEscrow, String> {
         contractor_address: Address::parse(&json_str(&json, "contractor_address")?)
             .map_err(|e| e.to_string())?,
         amount_sats: json_u64(&json, "amount_sats")?,
-        refund_locktime: json_u64(&json, "refund_locktime")? as u32,
+        refund_locktime: json_u32(&json, "refund_locktime")?,
         job_digest: hex32(&json_str(&json, "job_digest")?, "job_digest")?,
     };
     let mut escrow = create_btc_escrow(terms)?;
     if let Some(f) = json_obj(&json, "funding") {
         escrow.funding = Some(BtcFundingRef {
-            outpoint: OutPoint::from_display_hex(&json_str(f, "txid")?, json_u64(f, "vout")? as u32)
+            outpoint: OutPoint::from_display_hex(&json_str(f, "txid")?, json_u32(f, "vout")?)
                 .map_err(|e| e.to_string())?,
             value_sats: json_u64(f, "value_sats")?,
         });
@@ -331,8 +331,26 @@ fn cmd_create(args: &[String]) -> Result<(), String> {
 fn cmd_fund(args: &[String]) -> Result<(), String> {
     let f = parse_flags(args, &[
         "--escrow", "--utxo", "--homeowner-key-file", "--change", "--fee-rate", "--out",
+        "--funding-tx-hex",
     ])?;
     let mut escrow = load_escrow(req(&f, "--escrow")?)?;
+    if let Some(tx_hex) = opt(&f, "--funding-tx-hex") {
+        // Externally signed funding: only the final serialization can
+        // yield the real outpoint, so validate and persist from it.
+        let raw = hex::decode(tx_hex).map_err(|e| e.to_string())?;
+        let tx = Transaction::deserialize(&raw).map_err(|e| e.to_string())?;
+        let validated = validate_btc_funding_tx(&tx, &escrow)?;
+        escrow.funding = Some(validated.clone());
+        escrow.state = BtcEscrowState::Funded;
+        write_file(req(&f, "--out")?, &escrow_state_json(&escrow))?;
+        println!(
+            "{{\"escrow_id\":\"{}\",\"txid\":\"{}\",\"signed\":true,\"funding_persisted\":true,\"escrow_outpoint\":\"{}:{}\",\"escrow_value_sats\":{},\"homeowner_address\":\"{}\",\"contractor_address\":\"{}\"}}",
+            escrow.escrow_id_hex(), tx.txid_hex(),
+            validated.outpoint.display_txid(), validated.outpoint.vout, validated.value_sats,
+            escrow.terms.homeowner_address.encode(), escrow.terms.contractor_address.encode()
+        );
+        return Ok(());
+    }
     let key = match opt(&f, "--homeowner-key-file") {
         Some(p) => Some(load_key_file(p, escrow.terms.network)?),
         None => None,
@@ -348,21 +366,28 @@ fn cmd_fund(args: &[String]) -> Result<(), String> {
     let change = Address::parse(req(&f, "--change")?).map_err(|e| e.to_string())?;
     let fee_rate: u64 = opt(&f, "--fee-rate").unwrap_or("5").parse().map_err(|_| "bad --fee-rate")?;
     let res = build_btc_funding_tx(&escrow, inputs, change, fee_rate)?;
+    if !res.signed {
+        // Unsigned txid changes once an external wallet signs, so the
+        // unsigned outpoint must never be persisted. Emit the raw tx
+        // only; the caller signs it and re-runs with --funding-tx-hex.
+        println!(
+            "{{\"escrow_id\":\"{}\",\"txid\":\"{}\",\"raw_tx_hex\":\"{}\",\"signed\":false,\"funding_persisted\":false,\"escrow_outpoint\":null,\"fee_sats\":{},\"change_sats\":{},\"escrow_value_sats\":{},\"homeowner_address\":\"{}\",\"contractor_address\":\"{}\",\"note\":\"sign externally, then re-run escrow-fund with --funding-tx-hex <signed-hex> --out <escrow.json>\"}}",
+            escrow.escrow_id_hex(), res.tx.txid_hex(), hex::encode(&res.tx.serialize()),
+            res.fee_sats, res.change_sats, res.escrow_value_sats,
+            escrow.terms.homeowner_address.encode(), escrow.terms.contractor_address.encode()
+        );
+        return Ok(());
+    }
     let validated = validate_btc_funding_tx(&res.tx, &escrow)?;
     escrow.funding = Some(validated);
     escrow.state = BtcEscrowState::Funded;
     write_file(req(&f, "--out")?, &escrow_state_json(&escrow))?;
     println!(
-        "{{\"escrow_id\":\"{}\",\"txid\":\"{}\",\"raw_tx_hex\":\"{}\",\"signed\":{},\"fee_sats\":{},\"change_sats\":{},\"escrow_outpoint\":\"{}:{}\",\"escrow_value_sats\":{}}}",
-        escrow.escrow_id_hex(),
-        res.tx.txid_hex(),
-        hex::encode(&res.tx.serialize()),
-        res.signed,
-        res.fee_sats,
-        res.change_sats,
-        res.escrow_outpoint.display_txid(),
-        res.escrow_outpoint.vout,
-        res.escrow_value_sats
+        "{{\"escrow_id\":\"{}\",\"txid\":\"{}\",\"raw_tx_hex\":\"{}\",\"signed\":true,\"funding_persisted\":true,\"fee_sats\":{},\"change_sats\":{},\"escrow_outpoint\":\"{}:{}\",\"escrow_value_sats\":{},\"homeowner_address\":\"{}\",\"contractor_address\":\"{}\"}}",
+        escrow.escrow_id_hex(), res.tx.txid_hex(), hex::encode(&res.tx.serialize()),
+        res.fee_sats, res.change_sats,
+        res.escrow_outpoint.display_txid(), res.escrow_outpoint.vout, res.escrow_value_sats,
+        escrow.terms.homeowner_address.encode(), escrow.terms.contractor_address.encode()
     );
     Ok(())
 }
