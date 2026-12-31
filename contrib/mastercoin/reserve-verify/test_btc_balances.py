@@ -15,6 +15,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.request
+from decimal import Decimal
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -173,6 +175,131 @@ class TestAddresses(unittest.TestCase):
             btc.parse_btc_raw(bad2, entries)
 
 
+def node_raw_fixture():
+    script_pkh = "76a91462e907b15cbf27d5425399ebf6f0fb50ebb88f18" + "88ac"
+    return {"_meta": {"source_type": "bitcoin-node-rpc", "endpoint": "http://127.0.0.1:8332",
+                      "height": 900000, "hash": BTC_HASH, "source": "chain", "synthetic": False},
+            "tip_before": {"height": 900000, "hash": BTC_HASH},
+            "tip_after": {"height": 900000, "hash": BTC_HASH},
+            "scan": {"result": {"success": True, "height": 900000, "bestblock": BTC_HASH,
+                                "total_amount": "0.00100000",
+                                "unspents": [{"txid": "a" * 64, "vout": 0, "height": 900000,
+                                              "scriptPubKey": script_pkh, "amount": "0.00100000"}]}}}
+
+
+class TestBtcHardening(unittest.TestCase):
+    def setUp(self):
+        self.entries = btc.validate_address_list([P2PKH, P2WPKH])
+
+    def test_node_duplicate_utxo_rejected(self):
+        raw = node_raw_fixture()
+        dup = copy.deepcopy(raw["scan"]["result"]["unspents"][0])
+        raw["scan"]["result"]["unspents"].append(dup)
+        raw["scan"]["result"]["total_amount"] = "0.00200000"
+        with self.assertRaises(btc.BtcError):
+            btc.parse_btc_raw(raw, self.entries)
+
+    def test_node_unknown_address_rejected(self):
+        raw = node_raw_fixture()
+        # P2SH script for an address that was not requested.
+        raw["scan"]["result"]["unspents"][0]["scriptPubKey"] = "a914" + "22" * 20 + "87"
+        with self.assertRaises(btc.BtcError):
+            btc.parse_btc_raw(raw, self.entries)
+
+    def test_node_missing_total_amount_rejected(self):
+        raw = node_raw_fixture()
+        del raw["scan"]["result"]["total_amount"]
+        with self.assertRaises(btc.BtcError):
+            btc.parse_btc_raw(raw, self.entries)
+
+    def test_node_invalid_utxo_fields_rejected(self):
+        cases = []
+        r = node_raw_fixture(); r["scan"]["result"]["unspents"][0]["txid"] = "xyz"; cases.append(r)
+        r = node_raw_fixture(); r["scan"]["result"]["unspents"][0]["vout"] = -1; cases.append(r)
+        r = node_raw_fixture(); r["scan"]["result"]["unspents"][0]["vout"] = True; cases.append(r)
+        r = node_raw_fixture(); r["scan"]["result"]["unspents"][0]["height"] = 900001; cases.append(r)
+        r = node_raw_fixture(); r["scan"]["result"]["unspents"][0]["height"] = -1; cases.append(r)
+        r = node_raw_fixture(); r["scan"]["result"]["unspents"][0]["height"] = "900000"; cases.append(r)
+        for raw in cases:
+            with self.assertRaises(btc.BtcError):
+                btc.parse_btc_raw(raw, self.entries)
+
+    def test_node_falsy_scan_error_rejected(self):
+        raw = node_raw_fixture()
+        raw["scan"]["error"] = {}
+        with self.assertRaises(btc.BtcError):
+            btc.parse_btc_raw(raw, self.entries)
+        raw2 = node_raw_fixture()
+        raw2["scan"]["error"] = 0
+        with self.assertRaises(btc.BtcError):
+            btc.parse_btc_raw(raw2, self.entries)
+
+    def test_tip_whitespace_hash_rejected(self):
+        raw = node_raw_fixture()
+        bad = " " + "0" * 62 + " "
+        self.assertEqual(len(bad), 64)
+        raw["tip_before"]["hash"] = bad; raw["tip_after"]["hash"] = bad
+        raw["scan"]["result"]["bestblock"] = bad
+        with self.assertRaises(btc.BtcError):
+            btc.parse_btc_raw(raw, self.entries)
+        self.assertFalse(btc._is_valid_block_hash(bad))
+        self.assertFalse(btc._is_valid_block_hash("0x" + "0" * 64))
+        self.assertTrue(btc._is_valid_block_hash(BTC_HASH))
+
+    def test_parse_amounts_strict_canonical(self):
+        for bad in ["-0.00000000", "+1.00000000", "1e-2", "1E-2", "1e2000000",
+                    " 1.00000000", "01.00000000", "1.", ".5", "١.٥", "１２.0",
+                    "9" * 5000 + ".00000000"]:
+            with self.assertRaises(btc.BtcError, msg=repr(bad)):
+                btc.parse_btc_decimal_to_satoshis(bad)
+        for bad in [Decimal("1e2000000"), Decimal("-0.00000000"), Decimal("0.000000001")]:
+            with self.assertRaises(btc.BtcError, msg=repr(bad)):
+                btc.parse_btc_decimal_to_satoshis(bad)
+        for bad in ["+1", "-0", "01", " 1", "١٢٣", "１２３", "1e3"]:
+            with self.assertRaises(btc.BtcError, msg=repr(bad)):
+                btc.parse_satoshis(bad)
+        self.assertEqual(btc.parse_btc_decimal_to_satoshis("0.00000000"), 0)
+        self.assertEqual(btc.parse_btc_decimal_to_satoshis("21000000.00000000"), btc.MAX_SATOSHIS)
+        self.assertEqual(btc.parse_satoshis("0"), 0)
+
+    def test_rpc_credentials_pass_env_unset(self):
+        missing = "MUSE_TEST_UNSET_PASS_1135_XYZ"
+        os.environ.pop(missing, None)
+        with self.assertRaises(btc.BtcError):
+            btc.rpc_credentials(None, missing)
+        os.environ["MUSE_TEST_USER_1135"] = "alice"
+        try:
+            with self.assertRaises(btc.BtcError):
+                btc.rpc_credentials("MUSE_TEST_USER_1135", missing)
+            os.environ["MUSE_TEST_PASS_1135"] = "secret"
+            try:
+                self.assertEqual(btc.rpc_credentials(None, "MUSE_TEST_PASS_1135"), (None, "secret"))
+            finally:
+                os.environ.pop("MUSE_TEST_PASS_1135", None)
+        finally:
+            os.environ.pop("MUSE_TEST_USER_1135", None)
+
+    def test_endpoint_userinfo_rejected(self):
+        entries = btc.validate_address_list([P2PKH])
+        with self.assertRaises(btc.BtcError):
+            btc.read_btc("http://user:pass@127.0.0.1:1", btc.SOURCE_EXPLORER, entries)
+        with self.assertRaises(btc.BtcError):
+            btc.validate_endpoint("https://user@127.0.0.1:8332")
+
+    def test_get_json_stringifies_floats(self):
+        class FakeResp:
+            def read(self): return b'{"x": 1.5, "n": 2}'
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+        orig = urllib.request.urlopen
+        urllib.request.urlopen = lambda req, timeout=None: FakeResp()
+        try:
+            out = btc._get_json("http://127.0.0.1/address/x")
+        finally:
+            urllib.request.urlopen = orig
+        self.assertEqual(out, {"x": "1.5", "n": 2})
+
+
 class TestBtcBundle(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -290,6 +417,100 @@ class TestBtcBundle(unittest.TestCase):
     def test_neg_missing_raw_response(self):
         os.remove(os.path.join(self.dir, "raw", "bitcoin_raw.json"))
         self.assert_fails(run_verify(self.snap_path, self.att_path, self.anchor_path))
+
+    def rewrite_reattested(self, snap):
+        snap["merkle_root"] = rv.merkle_root(snap["leaves"])
+        snap_bytes = rv.write_canonical(self.snap_path, snap)
+        isk = secrets.randbelow(rv._N - 1) + 1
+        ask = secrets.randbelow(rv._N - 1) + 1
+        if ask == isk:
+            ask = ask + 1 if ask + 1 < rv._N else ask - 1
+        att = rv.make_attestation(snap_bytes, isk, ask, epoch=1)
+        rv.write_canonical(self.att_path, att)
+        with open(self.anchor_path, "w", encoding="utf-8") as fh:
+            fh.write(att["mcpr1_anchor_hex"] + "\n")
+        self.snap, self.att = snap, att
+
+    def test_neg_synthetic_flipped_reattested(self):
+        s = copy.deepcopy(self.snap)
+        self.btc_leaf(s)["synthetic_fixture"]["value"] = False
+        self.rewrite_reattested(s)
+        self.assert_fails(run_verify(self.snap_path, self.att_path, self.anchor_path))
+
+    def test_neg_synthetic_deleted_reattested(self):
+        s = copy.deepcopy(self.snap)
+        del self.btc_leaf(s)["synthetic_fixture"]
+        self.rewrite_reattested(s)
+        self.assert_fails(run_verify(self.snap_path, self.att_path, self.anchor_path))
+
+    def test_neg_synthetic_nonbool_and_source_spoof_reattested(self):
+        orig = copy.deepcopy(self.snap)
+        for mutate in (lambda leaf: leaf["synthetic_fixture"].__setitem__("value", "true"),
+                       lambda leaf: leaf["synthetic_fixture"].__setitem__("source", "chain")):
+            s = copy.deepcopy(orig)
+            mutate(self.btc_leaf(s))
+            self.rewrite_reattested(s)
+            self.assert_fails(run_verify(self.snap_path, self.att_path, self.anchor_path))
+
+    def test_neg_btc_source_label_spoofs_reattested(self):
+        orig = copy.deepcopy(self.snap)
+        mutations = [
+            lambda leaf: leaf["read_status"].__setitem__("source", "chain"),
+            lambda leaf: leaf["address_list_source"].__setitem__("source", "chain"),
+            lambda leaf: leaf["btc_source_type"].__setitem__("source", "chain"),
+            lambda leaf: leaf["endpoint"].__setitem__("source", "chain"),
+            lambda leaf: leaf["raw_response_ref"].__setitem__("source", "chain"),
+            lambda leaf: leaf["addresses"][0]["address"].__setitem__("source", "chain"),
+            lambda leaf: leaf["addresses"][0]["address_type"].__setitem__("source", "chain"),
+            lambda leaf: leaf["address_list_source"].__setitem__("value", ""),
+            lambda leaf: leaf["address_list_source"].__setitem__("value", 123),
+        ]
+        for mutate in mutations:
+            s = copy.deepcopy(orig)
+            mutate(self.btc_leaf(s))
+            self.rewrite_reattested(s)
+            self.assert_fails(run_verify(self.snap_path, self.att_path, self.anchor_path))
+
+    def test_neg_btc_extra_keys_reattested(self):
+        orig = copy.deepcopy(self.snap)
+        s = copy.deepcopy(orig); self.btc_leaf(s)["evil_extra"] = {"value": 1, "source": "input"}
+        self.rewrite_reattested(s)
+        self.assert_fails(run_verify(self.snap_path, self.att_path, self.anchor_path))
+        s = copy.deepcopy(orig); self.btc_leaf(s)["addresses"][0]["evil_extra"] = {"value": 1, "source": "input"}
+        self.rewrite_reattested(s)
+        self.assert_fails(run_verify(self.snap_path, self.att_path, self.anchor_path))
+
+    def test_neg_raw_meta_source_mismatch(self):
+        raw_path = os.path.join(self.dir, "raw", "bitcoin_raw.json")
+        raw = rv.load_json_strict(raw_path)
+        raw["_meta"]["source"] = "chain"
+        rv.write_canonical(raw_path, raw)
+        self.assert_fails(run_verify(self.snap_path, self.att_path, self.anchor_path))
+
+    def test_neg_btc_whitespace_block_hash_reattested(self):
+        bad = " " + "0" * 62 + " "
+        s = copy.deepcopy(self.snap)
+        self.btc_leaf(s)["block_hash"]["value"] = bad
+        raw_path = os.path.join(self.dir, "raw", "bitcoin_raw.json")
+        raw = rv.load_json_strict(raw_path)
+        raw["_meta"]["hash"] = bad; raw["tip_before"]["hash"] = bad; raw["tip_after"]["hash"] = bad
+        rv.write_canonical(raw_path, raw)
+        self.rewrite_reattested(s)
+        self.assert_fails(run_verify(self.snap_path, self.att_path, self.anchor_path))
+
+    def test_neg_btc_endpoint_userinfo_reattested(self):
+        s = copy.deepcopy(self.snap)
+        self.btc_leaf(s)["endpoint"]["value"] = "http://user:pass@mempool.space/api"
+        raw_path = os.path.join(self.dir, "raw", "bitcoin_raw.json")
+        raw = rv.load_json_strict(raw_path)
+        raw["_meta"]["endpoint"] = "http://user:pass@mempool.space/api"
+        rv.write_canonical(raw_path, raw)
+        self.rewrite_reattested(s)
+        self.assert_fails(run_verify(self.snap_path, self.att_path, self.anchor_path))
+        # The --btc-endpoint CLI form is rejected before any network read.
+        cmd = [sys.executable, TOOL, "verify", "--snapshot", self.snap_path,
+               "--refetch", "--btc-endpoint", "http://user:pass@127.0.0.1:8332"]
+        self.assert_fails(subprocess.run(cmd, capture_output=True, text=True))
 
     def test_neg_explorer_mislabelled_as_chain(self):
         s = copy.deepcopy(self.snap)

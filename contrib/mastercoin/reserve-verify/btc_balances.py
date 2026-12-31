@@ -32,8 +32,9 @@ import hashlib
 import json
 import os
 import urllib.error
+import urllib.parse
 import urllib.request
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, DecimalException, InvalidOperation
 
 MAX_ADDRESSES = 1000
 SATOSHIS_PER_BTC = 100_000_000
@@ -50,51 +51,125 @@ class BtcError(ValueError):
 
 
 # ---------------------------------------------------------------- amounts
+_ASCII_DIGITS = "0123456789"
+_HEX_DIGITS = "0123456789abcdefABCDEF"
+MAX_BTC_WHOLE = 21_000_000
+
+
+def _is_valid_block_hash(value):
+    """Strict 64-char ASCII hex block hash (no whitespace, no 0x prefix)."""
+    return (isinstance(value, str) and len(value) == 64
+            and all(c in _HEX_DIGITS for c in value))
+
+
+def validate_endpoint(endpoint, field="btc endpoint"):
+    """Reject endpoints carrying URL userinfo (credentials in URL)."""
+    if not isinstance(endpoint, str) or not endpoint.strip():
+        raise BtcError(f"{field}: endpoint must be a non-empty string")
+    parsed = urllib.parse.urlparse(endpoint)
+    if parsed.username is not None or parsed.password is not None:
+        raise BtcError(f"{field}: URL userinfo is not allowed; pass RPC credentials via environment variables")
+    return endpoint
+
+
+def _is_canonical_int_str(s):
+    return (bool(s) and all(c in _ASCII_DIGITS for c in s)
+            and (s == "0" or not s.startswith("0")))
+
+
 def parse_satoshis(value, field="balance_satoshis"):
-    """Return int satoshis. Reject bools, floats, negatives, overflow."""
+    """Return int satoshis. Reject bools, floats, negatives, overflow.
+
+    Strings must be strict ASCII canonical decimal integers (no sign,
+    no whitespace, no leading zeros except "0" itself, no non-ASCII
+    digits). The length bound is checked before any int conversion.
+    """
     if isinstance(value, bool) or isinstance(value, float):
         raise BtcError(f"{field}: float/bool amount rejected: {value!r}")
     if isinstance(value, Decimal):
         raise BtcError(f"{field}: non-integer amount rejected: {value!r}")
     if isinstance(value, int):
         result = value
-    elif isinstance(value, str):
-        s = value.strip()
-        if not s or not s.isdigit():
+        if result < 0:
+            raise BtcError(f"{field}: negative amount")
+        if result > MAX_SATOSHIS:
+            raise BtcError(f"{field}: amount exceeds 21,000,000 BTC in satoshis")
+        return result
+    if isinstance(value, str):
+        if not _is_canonical_int_str(value):
             raise BtcError(f"{field}: non-integer amount rejected: {value!r}")
-        result = int(s)
-    else:
-        raise BtcError(f"{field}: non-integer amount rejected: {value!r}")
-    if result < 0:
-        raise BtcError(f"{field}: negative amount")
-    if result > MAX_SATOSHIS:
-        raise BtcError(f"{field}: amount exceeds 21,000,000 BTC in satoshis")
-    return result
+        if len(value) > len(str(MAX_SATOSHIS)):
+            raise BtcError(f"{field}: amount exceeds 21,000,000 BTC in satoshis")
+        result = int(value)
+        if result > MAX_SATOSHIS:
+            raise BtcError(f"{field}: amount exceeds 21,000,000 BTC in satoshis")
+        return result
+    raise BtcError(f"{field}: non-integer amount rejected: {value!r}")
+
+
+def _decimal_to_satoshis(dec, field, original):
+    try:
+        if dec.is_nan() or dec.is_infinite():
+            raise BtcError(f"{field}: invalid BTC decimal {original!r}")
+        if dec.is_signed():
+            raise BtcError(f"{field}: invalid BTC decimal {original!r}")
+        if dec > MAX_BTC_WHOLE:
+            raise BtcError(f"{field}: amount exceeds 21,000,000 BTC in satoshis")
+        sign, digits, exponent = dec.as_tuple()
+        if sign:
+            raise BtcError(f"{field}: invalid BTC decimal {original!r}")
+        if exponent < -8:
+            extra = -exponent - 8
+            if any(digits):
+                if extra >= len(digits) or any(d != 0 for d in digits[len(digits) - extra:]):
+                    raise BtcError(f"{field}: BTC decimal has more than 8 decimal places: {original!r}")
+        sats_dec = dec * SATOSHIS_PER_BTC
+        if sats_dec != sats_dec.to_integral_value():
+            raise BtcError(f"{field}: BTC decimal has more than 8 decimal places: {original!r}")
+        if sats_dec > MAX_SATOSHIS:
+            raise BtcError(f"{field}: amount exceeds 21,000,000 BTC in satoshis")
+        return int(sats_dec)
+    except BtcError:
+        raise
+    except (DecimalException, InvalidOperation, ValueError, ArithmeticError, OverflowError) as exc:
+        raise BtcError(f"{field}: invalid BTC decimal {original!r}") from exc
 
 
 def parse_btc_decimal_to_satoshis(value, field="amount"):
     """Parse a BTC decimal (string, as stored; JSON floats never reach
-    here because the snapshot loader rejects them) to satoshis."""
+    here because the snapshot loader rejects them) to satoshis.
+
+    Strings must be strict ASCII canonical decimals: an integer part
+    that is "0" or has no leading zero, optionally followed by "."
+    and 1-8 ASCII digits. Signs, exponents, whitespace and non-ASCII
+    digits are rejected. Bounds are checked before int conversion.
+    """
     if isinstance(value, bool) or isinstance(value, float):
         raise BtcError(f"{field}: float/bool amount rejected: {value!r}")
     if isinstance(value, int):
-        result = value * SATOSHIS_PER_BTC
-    elif isinstance(value, (str, Decimal)):
-        try:
-            dec = Decimal(str(value).strip())
-        except (InvalidOperation, ValueError) as exc:
-            raise BtcError(f"{field}: invalid BTC decimal {value!r}") from exc
-        if dec.is_nan() or dec.is_infinite() or dec < 0:
+        if value < 0 or value > MAX_BTC_WHOLE:
+            raise BtcError(f"{field}: amount exceeds 21,000,000 BTC in satoshis"
+                           if value > MAX_BTC_WHOLE else f"{field}: invalid BTC decimal {value!r}")
+        return value * SATOSHIS_PER_BTC
+    if isinstance(value, Decimal):
+        return _decimal_to_satoshis(value, field, value)
+    if isinstance(value, str):
+        whole, dot, frac = value.partition(".")
+        if value.count(".") > 1 or not _is_canonical_int_str(whole):
             raise BtcError(f"{field}: invalid BTC decimal {value!r}")
-        sats = dec * SATOSHIS_PER_BTC
-        if sats != sats.to_integral_value():
-            raise BtcError(f"{field}: BTC decimal has more than 8 decimal places: {value!r}")
-        result = int(sats)
-    else:
-        raise BtcError(f"{field}: invalid BTC amount {value!r}")
-    if result > MAX_SATOSHIS:
-        raise BtcError(f"{field}: amount exceeds 21,000,000 BTC in satoshis")
-    return result
+        if dot and (not (1 <= len(frac) <= 8) or not all(c in _ASCII_DIGITS for c in frac)):
+            raise BtcError(f"{field}: invalid BTC decimal {value!r}")
+        if len(whole) > 8:
+            raise BtcError(f"{field}: amount exceeds 21,000,000 BTC in satoshis")
+        whole_int = int(whole)
+        if whole_int > MAX_BTC_WHOLE:
+            raise BtcError(f"{field}: amount exceeds 21,000,000 BTC in satoshis")
+        frac_int = int((frac + "0" * 8)[:8]) if frac else 0
+        result = whole_int * SATOSHIS_PER_BTC + frac_int
+        if result > MAX_SATOSHIS:
+            raise BtcError(f"{field}: amount exceeds 21,000,000 BTC in satoshis")
+        return result
+    raise BtcError(f"{field}: invalid BTC amount {value!r}")
 
 
 # ---------------------------------------------------------------- base58check
@@ -337,12 +412,8 @@ def _check_tip(raw):
         height, block_hash = tip.get("height"), tip.get("hash")
         if isinstance(height, bool) or not isinstance(height, int) or height < 0:
             raise BtcError("btc raw tip height must be a non-negative int")
-        if not isinstance(block_hash, str) or len(block_hash) != 64:
+        if not _is_valid_block_hash(block_hash):
             raise BtcError("btc raw tip hash must be 64 hex chars")
-        try:
-            bytes.fromhex(block_hash)
-        except ValueError as exc:
-            raise BtcError("btc raw tip hash is not hex") from exc
     if before != after:
         raise BtcError("bitcoin tip changed between reads (tip recheck failed)")
     return before["height"], before["hash"]
@@ -362,8 +433,12 @@ def parse_node_raw(raw, addresses):
     scan = raw.get("scan")
     if not isinstance(scan, dict):
         raise BtcError("btc node raw missing scan object")
+    if scan.get("error") is not None:
+        raise BtcError("btc node raw scan has an error")
     result = scan.get("result", scan)
-    if not isinstance(result, dict) or "error" in scan and scan.get("error"):
+    if not isinstance(result, dict):
+        raise BtcError("btc node raw scan has an error")
+    if isinstance(result, dict) and result.get("error") is not None:
         raise BtcError("btc node raw scan has an error")
     if result.get("success") is not True:
         raise BtcError("scantxoutset did not report success")
@@ -376,19 +451,35 @@ def parse_node_raw(raw, addresses):
     wanted = {e["address"] for e in addresses}
     balances = {addr: 0 for addr in wanted}
     all_total = 0
+    seen_utxos = set()
     for utxo in unspents:
         if not isinstance(utxo, dict):
             raise BtcError("scantxoutset unspent is not an object")
+        txid = utxo.get("txid")
+        if not _is_valid_block_hash(txid):
+            raise BtcError("scantxoutset unspent txid must be 64 hex chars")
+        vout = utxo.get("vout")
+        if isinstance(vout, bool) or not isinstance(vout, int) or vout < 0:
+            raise BtcError("scantxoutset unspent vout must be a non-negative int")
+        utxo_key = (txid.lower(), vout)
+        if utxo_key in seen_utxos:
+            raise BtcError("scantxoutset duplicate unspent (txid, vout)")
+        seen_utxos.add(utxo_key)
+        uheight = utxo.get("height")
+        if isinstance(uheight, bool) or not isinstance(uheight, int) or not (0 <= uheight <= height):
+            raise BtcError("scantxoutset unspent height must be an int within [0, tip height]")
         sats = parse_btc_decimal_to_satoshis(utxo.get("amount"), "scantxoutset amount")
         all_total += sats
         if all_total > MAX_SATOSHIS:
             raise BtcError("scantxoutset total exceeds 21,000,000 BTC in satoshis")
         addr = address_from_script(utxo.get("scriptPubKey"))
-        if addr in balances:
-            balances[addr] += sats
-    if result.get("total_amount") is not None:
-        if parse_btc_decimal_to_satoshis(result["total_amount"], "scantxoutset total_amount") != all_total:
-            raise BtcError("scantxoutset total_amount does not match its unspents")
+        if addr not in balances:
+            raise BtcError(f"scantxoutset unspent address {addr} is not in the requested address list")
+        balances[addr] += sats
+    if "total_amount" not in result or result.get("total_amount") is None:
+        raise BtcError("scantxoutset total_amount is mandatory")
+    if parse_btc_decimal_to_satoshis(result["total_amount"], "scantxoutset total_amount") != all_total:
+        raise BtcError("scantxoutset total_amount does not match its unspents")
     return {"block_height": height, "block_hash": block_hash,
             "balances": balances, "total_balance_satoshis": _sum_checked(balances)}
 
@@ -456,7 +547,7 @@ def _post_json(url, payload, timeout=120, user=None, password=None):
 def _get_json(url, timeout=30):
     req = urllib.request.Request(url, headers={"Accept": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
-        return json.loads(resp.read().decode())
+        return _stringify_decimals(json.loads(resp.read().decode(), parse_float=Decimal))
 
 
 def _get_text(url, timeout=30):
@@ -495,6 +586,7 @@ def _stringify_decimals(obj):
 
 def read_node(endpoint, entries, user=None, password=None):
     """Tip-only scantxoutset read with bounded tip-change retries."""
+    validate_endpoint(endpoint)
     descriptors = [{"desc": descriptor_for(e), "range": 1000} for e in entries]
     for _attempt in range(MAX_TIP_RETRIES):
         before = _node_tip(endpoint, user, password)
@@ -516,6 +608,7 @@ def _explorer_tip(endpoint):
 
 def read_explorer(endpoint, entries):
     """Tip-only explorer read with bounded tip-change retries."""
+    validate_endpoint(endpoint)
     base = endpoint.rstrip("/")
     for _attempt in range(MAX_TIP_RETRIES):
         before = _explorer_tip(base)
@@ -530,6 +623,7 @@ def read_explorer(endpoint, entries):
 
 
 def read_btc(endpoint, source_type, entries, user=None, password=None):
+    validate_endpoint(endpoint)
     if source_type == SOURCE_NODE:
         return read_node(endpoint, entries, user=user, password=password)
     if source_type == SOURCE_EXPLORER:
@@ -540,6 +634,7 @@ def read_btc(endpoint, source_type, entries, user=None, password=None):
 def refetch_btc(endpoint, source_type, entries, recorded_height, recorded_hash,
                 user=None, password=None):
     """Tip-only refetch: fails clearly for an older (non-tip) height."""
+    validate_endpoint(endpoint)
     if source_type == SOURCE_NODE:
         tip = _node_tip(endpoint, user, password)
     elif source_type == SOURCE_EXPLORER:
@@ -578,4 +673,6 @@ def rpc_credentials(user_env=None, pass_env=None):
     password = os.environ.get(pass_env) if pass_env else None
     if user_env and user is None:
         raise BtcError(f"env var {user_env} named for bitcoin RPC user is not set")
+    if pass_env and password is None:
+        raise BtcError(f"env var {pass_env} named for bitcoin RPC password is not set")
     return user, password

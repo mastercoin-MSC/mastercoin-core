@@ -16,6 +16,7 @@ import json
 import os
 import struct
 import sys
+import urllib.parse
 import urllib.request
 import urllib.error
 
@@ -525,10 +526,39 @@ def build_btc_leaf(address_source, entries, raw, raw_ref, endpoint, source_type,
         "synthetic_fixture": field(bool(synthetic), "input"),
     }
 
+_BTC_LEAF_KEYS = {"leaf_type", "chain", "read_status", "block_height", "block_hash",
+                  "total_balance_satoshis", "addresses", "address_list_source",
+                  "btc_source_type", "endpoint", "raw_response_ref", "synthetic_fixture"}
+_BTC_ITEM_KEYS = {"address", "address_type", "balance_satoshis"}
+
 def verify_btc_leaf(leaf, raw_by_ref):
+    if not isinstance(leaf, dict):
+        raise VerifyError("bitcoin: btc leaf is not an object")
+    if set(leaf.keys()) != _BTC_LEAF_KEYS:
+        raise VerifyError(f"bitcoin: btc leaf has unexpected/missing fields {sorted(set(leaf.keys()) ^ _BTC_LEAF_KEYS)}")
     for name in ("read_status", "block_height", "block_hash", "total_balance_satoshis",
-                 "address_list_source", "btc_source_type", "endpoint", "raw_response_ref"):
+                 "address_list_source", "btc_source_type", "endpoint", "raw_response_ref",
+                 "synthetic_fixture"):
         _check_field(leaf, name)
+    for name in ("read_status", "address_list_source", "btc_source_type", "endpoint", "raw_response_ref"):
+        if leaf[name]["source"] != "input":
+            raise VerifyError(f"bitcoin: {name} must be labelled input")
+    syn = leaf["synthetic_fixture"]
+    if syn["source"] != "input":
+        raise VerifyError("bitcoin: synthetic_fixture must be labelled input")
+    if not isinstance(syn["value"], bool):
+        raise VerifyError("bitcoin: synthetic_fixture value must be a bool")
+    for name in ("address_list_source", "endpoint"):
+        _v = leaf[name]["value"]
+        if not isinstance(_v, str) or not _v.strip():
+            raise VerifyError(f"bitcoin: {name} must be a non-empty string")
+    if not isinstance(leaf["raw_response_ref"]["value"], str) or not leaf["raw_response_ref"]["value"]:
+        raise VerifyError("bitcoin: raw_response_ref must be a non-empty string")
+    _ep_parsed = urllib.parse.urlparse(leaf["endpoint"]["value"])
+    if _ep_parsed.username is not None or _ep_parsed.password is not None:
+        raise VerifyError("bitcoin: endpoint URL userinfo is not allowed")
+    if not _is_valid_block_hash(leaf["block_hash"]["value"]) or len(leaf["block_hash"]["value"]) != 64:
+        raise VerifyError("bitcoin: block_hash must be a valid 32-byte hex hash")
     if leaf["read_status"]["value"] != "READ":
         raise VerifyError("bitcoin: btc leaf must be READ")
     source_type = leaf["btc_source_type"]["value"]
@@ -554,8 +584,12 @@ def verify_btc_leaf(leaf, raw_by_ref):
     for item in addresses:
         if not isinstance(item, dict):
             raise VerifyError("bitcoin: address entry is not an object")
+        if set(item.keys()) != _BTC_ITEM_KEYS:
+            raise VerifyError(f"bitcoin: address entry has unexpected/missing fields {sorted(set(item.keys()) ^ _BTC_ITEM_KEYS)}")
         for name in ("address", "address_type", "balance_satoshis"):
             _check_field(item, name)
+        if item["address"]["source"] != "input" or item["address_type"]["source"] != "input":
+            raise VerifyError("bitcoin: address/address_type must be labelled input")
         if item["balance_satoshis"]["source"] != label:
             raise VerifyError("bitcoin: balance_satoshis source label mismatch")
         try:
@@ -591,6 +625,10 @@ def verify_btc_leaf(leaf, raw_by_ref):
         raise VerifyError("bitcoin: raw response missing _meta")
     if meta.get("source_type") != source_type:
         raise VerifyError("bitcoin: raw _meta source_type does not match leaf")
+    if meta.get("source") != label:
+        raise VerifyError(f"bitcoin: raw _meta.source is {meta.get('source')!r}, not {label!r} for source {source_type}")
+    if bool(syn["value"]) != bool(meta.get("synthetic", False)):
+        raise VerifyError(f"bitcoin: synthetic flag disagrees with raw data (leaf {syn['value']!r} vs raw synthetic {meta.get('synthetic')!r})")
     if meta.get("endpoint") != leaf["endpoint"]["value"]:
         raise VerifyError("bitcoin: raw _meta endpoint does not match leaf endpoint")
     try:
@@ -1409,6 +1447,11 @@ def _add_btc_leaf(args, leaves, raw_files, rawdir):
     reads fixtures/bitcoin_raw.json; live mode reads the chosen source."""
     address_source, entries = _btc_entries_from_args(args)
     source_type = args.btc_source_type
+    if getattr(args, "btc_endpoint", None):
+        try:
+            btc.validate_endpoint(args.btc_endpoint, "--btc-endpoint")
+        except btc.BtcError as exc:
+            raise VerifyError(str(exc)) from exc
     if args.fixtures:
         fpath = os.path.join(args.fixtures, "bitcoin_raw.json")
         if not os.path.exists(fpath):
