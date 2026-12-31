@@ -19,7 +19,12 @@ concurrency:
 
 jobs:
   differential:
-    runs-on: ubuntu-24.04
+    # Pinned to 22.04: upstream v0.12.0.1 predates the GCC 13 <cstdint>
+    # fix in omnicore/parsing.h (OmniLayer/omnicore#1325), so it does not
+    # compile on ubuntu-24.04 (GCC 13 / Boost 1.83). 22.04 (GCC 11 /
+    # Boost 1.74) is the era toolchain and keeps the upstream tree
+    # byte-identical; mastercoin-core (Core 24.1) also builds there.
+    runs-on: ubuntu-22.04
     timeout-minutes: 120
     steps:
       - name: Checkout mastercoin-core (PR head)
@@ -56,6 +61,13 @@ jobs:
           ./autogen.sh
           ./configure --without-gui --disable-bench --with-incompatible-bdb
           make -j"$(nproc)" src/omnicored
+
+      # mastercoin-core configure hard-requires cargo: the consensus FFI
+      # staticlib is built by cargo and linked into omnicored (see
+      # configure.ac and src/Makefile.omnicore.include). Same pinned
+      # toolchain action as linux-ci.yml.
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Build mastercoin-core (PR head)
         working-directory: mastercoin
