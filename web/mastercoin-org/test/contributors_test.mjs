@@ -182,3 +182,44 @@ test("GitHub Pages configuration keeps the mastercoin.org custom domain", () => 
   assert.match(fs.readFileSync(path.join(PUBLIC_DIR, "download.html"), "utf8"),
     /http-equiv="refresh" content="0; url=https:\/\/github\.com\/mastercoin-MSC\/mastercoin-core\/releases"/);
 });
+
+test("shared footers include GitHub and Discord icon links", () => {
+  for (const [page, content] of [["index.html", indexHtml], ["contributors.html", html]]) {
+    const footer = content.match(/<footer[\s\S]*?<\/footer>/)?.[0];
+    assert.ok(footer, page);
+    const social = footer.match(/<div class="footer-social">([\s\S]*?)<\/div>/)?.[1];
+    assert.ok(social, page + " missing footer social links");
+    const links = [...social.matchAll(/<a class="footer-social-link"([^>]*)>([\s\S]*?)<\/a>/g)];
+    assert.equal(links.length, 2, page);
+    const expected = [
+      ["https://github.com/mastercoin-MSC", "Mastercoin on GitHub"],
+      ["https://discord.gg/MDj3gHpMA9", "Mastercoin Discord"],
+    ];
+    links.forEach(([, attrs, inner], i) => {
+      assert.ok(attrs.includes('href="' + expected[i][0] + '"'), page);
+      assert.ok(attrs.includes('aria-label="' + expected[i][1] + '"'), page);
+      assert.ok(attrs.includes('target="_blank"'), page);
+      assert.match(attrs, /rel="[^"]*\bnoopener\b[^"]*"/, page);
+      assert.match(inner, /<svg[^>]*fill="currentColor"[^>]*aria-hidden="true"/, page);
+    });
+    }
+});
+
+test("homepage contribute section explains how to contribute", () => {
+  const contribute = indexHtml.match(/<section[^>]*id="contribute"[\s\S]*?<\/section>/)?.[0];
+  assert.ok(contribute);
+  for (const target of [
+    "/blob/main/doc/mastercoin/FIRST-PR.md",
+    "/labels/good%20first%20issue",
+    "/blob/main/doc/mastercoin/REVIVAL-ROADMAP.md",
+    "/mastercoin-core/pulls",
+    "/blob/main/SECURITY.md",
+    "/mastercoin-core/discussions",
+    "https://discord.gg/MDj3gHpMA9",
+  ]) assert.ok(contribute.includes(target), "missing " + target);
+  const contributorLinks = [...contribute.matchAll(/<a\b[^>]*href="([^"]*contributors\.html[^"]*)"[^>]*>([\s\S]*?)<\/a>/g)];
+  assert.equal(contributorLinks.length, 1);
+  assert.equal(contributorLinks[0][1], "contributors.html");
+  assert.equal(contributorLinks[0][2], "View Hall of Contributors");
+  assert.doesNotMatch(contribute, /981,797|\/pull\/263/);
+});
