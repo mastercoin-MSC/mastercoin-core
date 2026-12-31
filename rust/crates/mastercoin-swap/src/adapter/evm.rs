@@ -1116,13 +1116,13 @@ impl EvmAdapter {
         };
         let (handle, env) = self.fund_counterparty_lock_with_nonce(p, next_nonce)?;
         if let Some(before) = bal_before {
-            // Only a mined lock can be delta-checked, at its own block; a
-            // still-pending lock defers this to verify_lock_finalized's
-            // escrow-funded gate instead of dropping the WAL envelope.
-            if let Some(mined) = self.resolve_locked_swap_from_receipt(p, &handle.lock_tx_hash)? {
-                let tag = format!("0x{:x}", mined.lock_block);
-                self.verify_erc20_balance_delta(&p.asset, &self.escrow, before, p.amount_atomic, &tag)?;
-            }
+            self.verify_erc20_balance_delta(
+                &p.asset,
+                &self.escrow,
+                before,
+                p.amount_atomic,
+                "latest",
+            )?;
         }
         Ok((approval_txs, handle, env))
     }
