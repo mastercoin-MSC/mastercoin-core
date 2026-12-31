@@ -63,6 +63,7 @@ class OmniCaptureCheckpoints(BitcoinTestFramework):
         assert_equal(rc, 1)
 
         # follow mode: capture heights 130 and 133 while blocks are mined.
+        cookie = os.path.join(node.chain_path, ".cookie")
         from urllib.parse import urlparse
         parsed = urlparse(node.url)
         base = f"http://{parsed.hostname}:{parsed.port}"
