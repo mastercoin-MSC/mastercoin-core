@@ -501,6 +501,7 @@ fn build_fixture(tag: &str, role: SwapRole, phase: SwapPhase) -> Fixture {
         SwapRole::Maker => (None, Some(share_le)),
     };
     let record = SwapJournalRecord {
+        participant_token_hash: None,
         version: JOURNAL_SCHEMA_VERSION,
         swap_id,
         role,
@@ -870,7 +871,8 @@ fn spawn_daemon_btc_mock(
 #[test]
 fn refund_presig_before_broadcast_does_not_journal_btc_funded() {
     use mastercoin_swap::daemon::{
-        compute_swap_id, verify_maker_share_conveyance, MakerConfig, MakerLiveBackend,
+        compute_swap_id, maker_operator_token_hash, verify_maker_share_conveyance, MakerConfig,
+        MakerLiveBackend,
         MakerSwapServer, TakerSwapClient,
     };
     use mastercoin_swap::dleq::{
@@ -888,7 +890,10 @@ fn refund_presig_before_broadcast_does_not_journal_btc_funded() {
     let internal_sk = Scalar::from_be_bytes_mod_n(&sha256(b"redisc-daemon-internal"));
     let refund_sk = Scalar::from_be_bytes_mod_n(&sha256(b"redisc-daemon-refund"));
     let view_sk_scalar = ed_reduce_mod_l(U256::from_be_bytes(&sha256(b"redisc-daemon-view")));
+    // Dummy operator credential used only by this in-process test daemon.
+    let operator_token = mastercoin_wire::hex::encode(&sha256(b"redisc-daemon-test-operator"));
     let cfg = MakerConfig {
+        operator_token_hash: Some(maker_operator_token_hash(&operator_token).unwrap()),
         internal_sk,
         refund_xonly: mul_g_ct(refund_sk).x_only_bytes(),
         xmr_view_pk: ed_point_to_bytes(ed_mul_g_ct(view_sk_scalar)),
@@ -912,7 +917,8 @@ fn refund_presig_before_broadcast_does_not_journal_btc_funded() {
         btc_fee_sats: 500,
     };
     let server = MakerSwapServer::start_with_live("127.0.0.1:0", cfg, live_backend).unwrap();
-    let client = TakerSwapClient::new(server.bind_addr.clone());
+    let client =
+        TakerSwapClient::new(server.bind_addr.clone()).with_operator_token(operator_token);
 
     let quote = client.fetch_quote().unwrap();
     let (secret, t_secp, t_ed) = generate_adaptor_secret();
