@@ -52,15 +52,15 @@ Mastercoin anchors canonical issuance and batched settlement to **Bitcoin**, not
 
 Mastercoin (`MSC`, property `#1`; `TMSC`, property `#2`) preserves its fixed 2013 Exodus issuance rules (`GENESIS_BLOCK = 249498`, `LAST_EXODUS_BLOCK = 255365`, `exodusDeadline = 1377993600`, `exodusReward = 100` MSC/BTC plus `10%`/week early-bird bonus, divisible to `10^8` base units / **willets**):
 
-1. **Zero Inflation, Zero Protocol Burns & Divisibility-Only:** No new `MSC` (`#1`) can ever be minted, and protocol policy does not burn an undilutable fixed-supply currency. If finer denominations are ever needed, they are handled through decimal divisibility rather than altering or destroying supply.
+1. **Zero Inflation, Zero Protocol Burns & Divisibility-Only:** No new `MSC` (`#1`) can ever be minted, and protocol policy does not burn an undilutable fixed-supply currency, except for the one live legacy Send-To-Owners per-recipient burn described below, which is planned for removal. If finer denominations are ever needed, they are handled through decimal divisibility rather than altering or destroying supply.
 2. **Zero Protocol Trade Tax:** `FEATURE_FEES = 9` (`FEES_FEATURE_BLOCK`) was never activated on mainnet and is **permanently retired** ([REVIVAL-ROADMAP.md](REVIVAL-ROADMAP.md), [FEATURE-GATES.md](FEATURE-GATES.md)). Mastercoin imposes no protocol tax on user trades.
-3. **Strictly Opt-In Like Any Mastercoin-Layer Asset (Zero MSC Toll):** `MSC` is an opt-in asset on the same footing as any other Mastercoin-layer property — nobody needs `MSC` to send, issue, run crowdsales, trade on the DEx/MetaDEx, shield, or swap Mastercoin assets, and via `mastercoin-sponsor`, everyday users do not even need to hold `BTC` beforehand. Every transaction pays ordinary Bitcoin miner fees. Under [Discussion #315](https://github.com/mastercoin-MSC/mastercoin-core/discussions/315) (maintainer ruling, 18 Dec 2026), Send-To-Owners (STO) anti-spam is handled by a **Bitcoin miner-fee floor** rather than an `MSC` burn; paying STO anti-spam in `MSC` is **deprecated** and ends at `STOV1` activation (remaining in live `v0.12.0.1` mainnet rules solely for consensus compatibility until `STOV1` activates).
+3. **Strictly Opt-In Like Any Mastercoin-Layer Asset (Zero MSC Toll, With One Legacy Exception):** `MSC` is an opt-in asset on the same footing as any other Mastercoin-layer property — nobody needs `MSC` to send, issue, run crowdsales, trade on the DEx/MetaDEx, shield, or swap Mastercoin assets, and via `mastercoin-sponsor`, everyday users do not even need to hold `BTC` beforehand. Every transaction pays ordinary Bitcoin miner fees. There is one live exception: Send-To-Owners (STO) currently charges a per-recipient MSC/TMSC fee. On 30 Dec 2026 the maintainer decided to remove it. After the removal is activated, the only fee will be the normal Bitcoin transaction fee paid to miners. Until then the current STO fee remains in effect (see §2.1; [Discussion #315](https://github.com/mastercoin-MSC/mastercoin-core/discussions/315) is the historical discussion of this rule).
 
 **On distribution.** The protocol takes no position on `MSC`'s price and promises nothing to holders. If `MSC` is to matter beyond provenance, it will be because it circulated — held and used by many people for their own reasons — the way Bitcoin itself first became real by being spent. Any distribution by the project's stewards would be a gift in the plain sense: no toll, no pitch, no promised return.
-4. **Opt-In Uses of `MSC`** (`MSC` is property `#1`, strictly opt-in like any other Mastercoin-layer asset — **never a toll or mandatory gate**):
+4. **Opt-In Uses of `MSC`** (`MSC` is property `#1`, strictly opt-in like any other Mastercoin-layer asset — **one remaining legacy toll, planned for removal**):
    - **An undilutable collateral option for pegged-currency bonds ([PEG-DESIGN.md](PEG-DESIGN.md) §4.2):** The issuer of a protocol-pegged currency (`FEATURE_PEGGED = 22`) posts a bond in any *eligible* property: a fixed-supply property (`MSC`/`TMSC` included), or a managed property whose issuer and delegate are not the peg issuer. Self-bonding, recursive pegs and freezing-enabled properties are barred (`src/omnicore/tx.cpp` `logicMath_CreatePropertyManaged` bond checks, `isNativeOmniBond`); Phase A also requires the bond and the peg to share divisibility. `MSC` is a natural choice because its supply is fixed and no issuer can print more of it, but it is **strictly opt-in**: no bond asset is blessed ([PEG-DESIGN.md](PEG-DESIGN.md) §1). Status: C++ merged in PR #79 (15 Dec 2026) and parked at `NEVER_ACTIVATED_BLOCK` on mainnet.
    - **Opt-In Operator, Arbitrator, Oracle & Sponsor Bonds (`mastercoin-escrow`, `mastercoin-sponsor`):** Arbitrators, gasless sponsors and DLC oracles may post a verifiable on-chain `MSC` (`#1`) bond (`/api/v1/operator/bond`) as a reputational signal; wallets size a recommended maximum trade as a fraction of it. Bonds are **opt-in and never a gate**: unbonded operators may still operate ([COMMERCE-PRIMITIVES.md](COMMERCE-PRIMITIVES.md) §1.5, issue #175). There is **no on-chain slashing yet**, and exchange liquidity for `MSC` is thin. Shielded-pool operator bonds are documented design only (not built).
-   - **Deprecated Legacy Rule — Send-To-Owners Anti-Spam (`MSC_TYPE_SEND_TO_OWNERS = 3`):** Under [Discussion #315](https://github.com/mastercoin-MSC/mastercoin-core/discussions/315), STO anti-spam moves to a **BTC miner-fee floor** (`1 sat/vB × (vsize + fixed_term + per_recipient_term × recipients)`, anchored at Bitcoin Core's 1 sat/vB minimum relay fee) shipping with `STOV1` activation, retiring the legacy `v0` `0.00000001 MSC` (`1 willet`) per-recipient burn (`TRANSFER_FEE_PER_OWNER` in `src/omnicore/sto.h`, live since block `342650` solely until `STOV1` activates). Paying STO anti-spam in `MSC` is deprecated so the protocol never burns an undilutable currency.
+   - **Deprecated Legacy Rule — Send-To-Owners Fee (`MSC_TYPE_SEND_TO_OWNERS = 3`):** Today STO deducts `0.00000001` MSC (property 1, `1` willet — or `0.00000001` TMSC, property 2, for test-ecosystem properties) per recipient in `v0`, burned by crediting no tally, and `0.00001000` MSC or TMSC per recipient in `v1`, credited to the fee cache (`TRANSFER_FEE_PER_OWNER` and `TRANSFER_FEE_PER_OWNER_V1` in `src/omnicore/sto.h:17-19`, computed in `src/omnicore/tx.cpp:1733-1774`; see §2.1). Following [Discussion #315](https://github.com/mastercoin-MSC/mastercoin-core/discussions/315), the maintainer decided on 30 Dec 2026 to remove the STO per-recipient fee in both versions, leaving only the normal Bitcoin transaction fee paid to miners.
    - **Not an `MSC` use: the legacy BTC-for-asset DEx (Type 20) is open to every Mastercoin asset.** `FEATURE_FREEDEX` (15) was activated on mainnet by an on-chain feature activation and has been active since block `627250` (April 2020), so any property, not just `MSC`/`TMSC`, can be offered for BTC on the original DEx (check in `logicMath_TradeOffer`, `tx.cpp`). The `NEVER_ACTIVATED_BLOCK` value of `FREEDEX_FEATURE_BLOCK` in the mainnet constructor in `rules.cpp` is only the pre-activation default: the activation is applied at runtime by `ActivateFeature()` and replayed from the chain. The MetaDEx also trades any pair (since block `438500`, `FEATURE_TRADEALLPAIRS`), and shielded Mastercoin assets are not affected.
    - **Not a toll:** none of the above taxes or gates sending, issuing, crowdsales, MetaDEx trading, shielding or swaps. There is zero protocol trade tax (`FEATURE_FEES` is never activated and retired, item 2).
 5. **Bootstrap Distribution, OG Underwriting & Explicit-WoT Boundary:** Because `MSC` (`#1`) has a fixed 2013 Exodus supply (~619k units) concentrated among early holders with thin exchange liquidity, early operator bonding naturally exhibits a **curated anti-Sybil bootstrap**: new operators acquire bond collateral OTC from existing holders — or are **co-bonded / underwritten** by an existing holder who locks `MSC` alongside a signed Web of Trust vouch (`WotAttestation` with `AttestationKind::Vouch` endorsing the operator's `AgentCard` / `IdentityCard`, [COMMERCE-PRIMITIVES.md](COMMERCE-PRIMITIVES.md) §1.5, §1.7) so the underwriter's own censorship-resistant stake is on the line. Four structural limits and verification rules are stated explicitly:
@@ -68,6 +68,41 @@ Mastercoin (`MSC`, property `#1`; `TMSC`, property `#2`) preserves its fixed 201
    - *Bearer fungibility vs. ongoing WoT:* Once transferred, `MSC` is a fungible bearer asset and can be resold to any party. Supply scarcity acts as a bootstrap filter and Sybil cost, **not** a persistent Web of Trust; ongoing operator reputation must be enforced by the explicit cryptographic WoT (`WotAttestation` vouches/revocations and `BlindedTradeProof` / `TradeReceipt` history in `mastercoin-escrow`).
    - *Clearing liquidity & bond sizing:* A bond only backs user exposure up to its realistic clearing value (and current L1 has no consensus slashing — [COMMERCE-PRIMITIVES.md](COMMERCE-PRIMITIVES.md) §1.5). Wallet UIs must size exposure via conservative bond caps (`max_trade ≤ α · bond`) rather than treating thin-market scarcity as unlimited insurance.
    - *Permissionless boundary:* OG-underwritten bonding is strictly an **opt-in market signal**, never a protocol-level gate, whitelist, or cartel requirement on token issuance or network participation.
+
+### 2.1 Planned removal of the Send-To-Owners MSC fee
+
+On 30 Dec 2026 the maintainer decided that the Send-To-Owners (STO)
+per-recipient MSC fee serves no useful function and will be removed
+as soon as the maintainer has the authority to activate the change.
+Full detail is in [REVIVAL-ROADMAP.md](REVIVAL-ROADMAP.md)
+("Planned removal of the Send-To-Owners MSC fee").
+
+Today, STO (`MSC_TYPE_SEND_TO_OWNERS = 3`) deducts and burns
+`0.00000001` MSC (property 1, `src/omnicore/omnicore.h:129`) per
+recipient in `v0` — or `0.00000001` TMSC (property 2,
+`src/omnicore/omnicore.h:130`) per recipient for test-ecosystem
+properties — computed in `src/omnicore/tx.cpp:1733-1774` from
+`TRANSFER_FEE_PER_OWNER = 1` (`src/omnicore/sto.h:17-19`), formatted
+with eight decimal places (`src/omnicore/omnicore.cpp:219-230`).
+STO v1, where enabled (testnet and Signet by default, where
+`MSC_STOV1_BLOCK = 0`; `src/omnicore/rules.cpp:324,382`), charges
+`0.00001000` MSC or TMSC per recipient into the fee cache; on
+mainnet it is `NEVER_ACTIVATED_BLOCK`
+(`src/omnicore/rules.cpp:266`, registered at
+`src/omnicore/rules.cpp:68-69`, with v0 live since block
+`342650`; `src/omnicore/rules.cpp:262`). The planned removal covers
+the STO per-recipient fee in both versions.
+
+The anti-spam effect at that amount is negligible, the Bitcoin
+miner fee already prices spam, and in practice the rule only forces
+users to hold MSC. After removal, the only fee will be the normal
+Bitcoin transaction fee paid to miners, with no STO-specific fee
+floor. Removal is a consensus change requiring activation; there is
+no activation date or block height yet, and it will be removed as
+soon as the maintainer has the authority to activate it. Until then
+the current rule remains in effect. Historical blocks and past
+state are preserved: removal would apply only from activation
+onward.
 
 ---
 

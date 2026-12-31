@@ -150,6 +150,20 @@ uint32_t COmniTransactionDB::FetchTransactionPosition(const uint256& txid)
     return Read(CTxInfoKey{txid}, value) ? value.posInBlock : posInBlock;
 }
 
+bool COmniTransactionDB::FetchTransactionRecord(const uint256& txid, int& blockHeight, uint32_t& posInBlock, bool& valid)
+{
+    CTxBlockValue value;
+    if (!Read(CTxInfoKey{txid}, value)) {
+        return false;
+    }
+    blockHeight = value.blockHeight;
+    posInBlock = value.posInBlock;
+    // RecordTransaction stores 0 for an applied (non-negative) result
+    // and the negated code for a refused one.
+    valid = value.processResult == 0;
+    return true;
+}
+
 /**
  * Returns the reason why a transaction is invalid.
  */

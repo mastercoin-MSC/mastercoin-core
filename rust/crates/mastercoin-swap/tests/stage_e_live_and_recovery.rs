@@ -8,7 +8,12 @@ use std::thread;
 use std::time::Duration;
 
 use mastercoin_swap::btc_rpc::BitcoinRpcClient;
-use mastercoin_swap::daemon::{MakerConfig, MakerLiveBackend, MakerSwapServer, TakerSwapClient};
+use mastercoin_swap::daemon::{
+    maker_operator_token_hash, MakerConfig, MakerLiveBackend, MakerSwapServer, TakerSwapClient,
+};
+
+const TEST_OPERATOR_TOKEN: &str =
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 use mastercoin_swap::dleq::{
     ed_mul_g_ct, ed_point_to_bytes, ed_reduce_mod_l, generate_adaptor_secret, U256,
 };
@@ -398,6 +403,7 @@ fn test_stage_e_crash_recovery_witness_extraction_xmr_sweep_and_csv_refund() {
             xmr_view_sk_le: Some(view_sk_le),
             xmr_spend_share_le: Some(local_xmr_share),
         },
+        participant_token_hash: None,
     };
     journal.save(&rec).unwrap();
 
@@ -579,6 +585,7 @@ fn test_stage_e_maker_daemon_with_atomic_journal_persistence() {
         csv_refund_blocks: SAFE_CSV_REFUND_BLOCKS,
         xmr_lock_view_sk_le: Some(view_sk_scalar.to_le_bytes()),
         context: "mastercoin-swap:stage-e:test".to_string(),
+        operator_token_hash: maker_operator_token_hash(TEST_OPERATOR_TOKEN).ok(),
     };
     let live = MakerLiveBackend {
         journal: Some(journal.clone()),
@@ -612,7 +619,7 @@ fn post_raw_http(addr: &str, path: &str, body: &str) -> String {
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
     let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {TEST_OPERATOR_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(req.as_bytes()).unwrap();
@@ -679,6 +686,7 @@ fn test_stage_e_daemon_security_guards_txid_validation_and_idempotent_settle() {
         csv_refund_blocks: SAFE_CSV_REFUND_BLOCKS,
         xmr_lock_view_sk_le: Some(view_sk_scalar.to_le_bytes()),
         context: "mastercoin-swap:stage-e:sec".to_string(),
+        operator_token_hash: maker_operator_token_hash(TEST_OPERATOR_TOKEN).ok(),
     };
     let live = MakerLiveBackend {
         journal: Some(journal.clone()),
@@ -1045,6 +1053,7 @@ fn test_stage_e_live_regtest_and_stagenet_e2e() {
             xmr_view_sk_le: Some(view_sk_le),
             xmr_spend_share_le: Some(taker_xmr_share),
         },
+        participant_token_hash: None,
     };
     journal.save(&taker_rec).expect("save live journal");
 
@@ -1263,6 +1272,7 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
         csv_refund_blocks: SAFE_CSV_REFUND_BLOCKS,
         xmr_lock_view_sk_le: Some(view_sk_scalar.to_le_bytes()),
         context: "mastercoin-swap:stage-e:rem".to_string(),
+        operator_token_hash: maker_operator_token_hash(TEST_OPERATOR_TOKEN).ok(),
     };
     let live = MakerLiveBackend {
         journal: Some(journal.clone()),
@@ -1506,6 +1516,7 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
             xmr_view_sk_le: Some(view_sk_le),
             xmr_spend_share_le: None,
         },
+        participant_token_hash: None,
     };
     journal.save(&rec_no_txindex).unwrap();
 

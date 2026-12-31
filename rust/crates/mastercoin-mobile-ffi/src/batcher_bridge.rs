@@ -14,7 +14,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
 use mastercoin_shielded::batcher_envelope::{
-    encrypt_envelope_v2, plan_zero_fee_auto_split, scan_envelope_v2, scan_envelope_v2_verified,
+    encrypt_envelope_v2, plan_zero_fee_auto_split, scan_envelope_v2_verified,
     solve_pow, verify_tx_view_key, LedgerNetwork, OutputNoteWitness, StarkDigest, TxViewKey,
     ENVELOPE_V2_LEN, MAX_SENDER_TAG_LEN,
 };
@@ -466,32 +466,34 @@ pub(crate) fn mcpm2_scan_impl(params_json: &str) -> Result<String, String> {
         }
     };
 
-    let pk_hash_opt = if json_str(params_json, "recipient_pk_hash_hex").is_some() {
-        let pk_bytes = match parse_hex_32(params_json, "recipient_pk_hash_hex") {
-            Ok(v) => v,
-            Err(e) => {
-                zeroize_bytes(&mut view_sk);
-                return Err(e);
-            }
-        };
-        match StarkDigest::from_bytes(&pk_bytes) {
-            Ok(d) => Some(d),
-            Err(_) => {
-                zeroize_bytes(&mut view_sk);
-                return Err(
-                    "recipient_pk_hash_hex must be canonical BabyBear field elements".into(),
-                );
-            }
+    // Fail closed: without a recipient pk_hash the decrypted opening cannot
+    // be verified against the on-chain commitment, so never fall back to
+    // the unverified scanner (a spoofed amount would be credited).
+    if json_str(params_json, "recipient_pk_hash_hex").is_none() {
+        zeroize_bytes(&mut view_sk);
+        return Err(
+            "recipient_pk_hash_hex required to verify envelope commitment opening".into(),
+        );
+    }
+    let pk_bytes = match parse_hex_32(params_json, "recipient_pk_hash_hex") {
+        Ok(v) => v,
+        Err(e) => {
+            zeroize_bytes(&mut view_sk);
+            return Err(e);
         }
-    } else {
-        None
+    };
+    let pk_hash = match StarkDigest::from_bytes(&pk_bytes) {
+        Ok(d) => d,
+        Err(_) => {
+            zeroize_bytes(&mut view_sk);
+            return Err(
+                "recipient_pk_hash_hex must be canonical BabyBear field elements".into(),
+            );
+        }
     };
 
-    let res = if let Some(ref pk_hash) = pk_hash_opt {
-        scan_envelope_v2_verified(&view_sk, &recipient_vpk, pk_hash, &env_bytes, &commitment)
-    } else {
-        scan_envelope_v2(&view_sk, &recipient_vpk, &env_bytes, &commitment)
-    };
+    let res =
+        scan_envelope_v2_verified(&view_sk, &recipient_vpk, &pk_hash, &env_bytes, &commitment);
     zeroize_bytes(&mut view_sk);
 
     match res? {

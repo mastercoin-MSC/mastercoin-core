@@ -1,5 +1,16 @@
 # LEDGER-CORE-SPEC — frictionless transfer ledger (FROZEN, Slice A v2)
 
+> **TL;DR — Spec at a Glance**
+>
+> | Field | Summary |
+> |---|---|
+> | **Purpose** | Freezes the minimal account-model transfer ledger contract (`ONE LedgerState`, `ONE apply_transition` boundary, atomic WAL, and pre-committed unilateral L1 force-exit) as the acceptance specification for `mastercoin-ledger-core`. |
+> | **Status** | Frozen Slice A v2 spec with Slice B implemented in Rust (`mastercoin-ledger-core`, passing attack suite); not wired into the production daemon and not activated on mainnet. |
+> | **Activation / Gate** | `NEVER_ACTIVATED_BLOCK` (`i32::MAX` in `mastercoin-ledger-core`; zero L1 consensus changes in Slice A/B; private batch hook reserves `FEATURE_PRIVATE_BATCH = 27`). |
+> | **Wire / Surface** | `"MCL1"` network-bound signed transitions, `"MCL1STATE1"` / `"MCL1STATE2"` canonical state commitments, spec-allocated WAL tags, and hash-by-default epoch anchors. |
+> | **Code Entrypoints** | [`rust/crates/mastercoin-ledger-core/src/state.rs`](../../../rust/crates/mastercoin-ledger-core/src/state.rs), [`rust/crates/mastercoin-ledger-core/src/wal.rs`](../../../rust/crates/mastercoin-ledger-core/src/wal.rs), [`rust/crates/mastercoin-ledger-core/src/commitment.rs`](../../../rust/crates/mastercoin-ledger-core/src/commitment.rs), [`rust/crates/mastercoin-ledger-core/tests/attack_suite.rs`](../../../rust/crates/mastercoin-ledger-core/tests/attack_suite.rs) |
+> | **Read Next** | [LEDGER-SLICE-B-NOTES.md](LEDGER-SLICE-B-NOTES.md), [../STARK-PRIVATE-TRANSFER-SPEC.md](../STARK-PRIVATE-TRANSFER-SPEC.md) |
+
 **Status:** Frozen spec, Slice A (20 Dec 2026, Muse dispatch; Antony ruling
 22:24 ET rescoping the rebuild: a frictionless transfer ledger now, the
 shielded pool deferred to a later admission gate of its own). This document
@@ -438,6 +449,17 @@ anchors are the cross-check against rewritten history).
 | `0x06` | `EpochUnwound` | epoch |
 | `0x07` | *(reserved, never emitted, never reused — the v1 standalone pre-commitment record superseded by `0x01` inline before any WAL was persisted; replay reports `WalUnknownTag(0x07)`)* | — |
 | `0x08` | `L1ExitImported` | exit_id, account, asset, amount, l1_destination, l1_height |
+
+> **Compatibility note — #872 pre-deployment reset.** PR #872
+> redefined the `PrivateUnshieldSettled` WAL record (tag `0x0a`, which
+> now carries the 64-byte nullifier pair), extended the WOTS pin
+> snapshot with a 32-byte checksum trailer (`mastercoin-wire`), and
+> bound the tree height into `HashMerkle` leaf-key derivation, so
+> roots derived from an existing seed change. State written before
+> #872 is refused on restore. This is an accepted pre-deployment reset
+> with no migration: discard and regenerate any test state or pinned
+> roots from before #872. After deployment, persisted-format changes
+> need a new tag or version.
 
 ## 8. Epoch anchor and data availability (R4, hash-by-default)
 

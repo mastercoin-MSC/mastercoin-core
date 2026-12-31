@@ -7,7 +7,8 @@ Start here: **[MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md)** — the canonical end-t
 ## 1. Overview, Roadmap & Registries
 
 - **[MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md)** — Canonical Mastercoin v2 Protocol Specification, including the §1.3 terminology block (`MSC` = property `#1`; "Mastercoin-layer asset" = any property issued on the layer).
-- **[ADDRESS-FORMATS.md](ADDRESS-FORMATS.md)** — Quick-reference guide to every Mastercoin address prefix (`1...`/`3...` L1 & PQSB vaults, `qs1...` Config A QSB, `mscp1...`/`smscp1...` pool-less Plonky3 private transfers, and `msc1...`/`tmsc1...` pool-based hybrid-PQ shielded wallets).
+- **[ADDRESS-FORMATS.md](ADDRESS-FORMATS.md)** — Quick-reference guide to every Mastercoin address prefix (`1...`/`3...` L1 & PQSB vaults, `qs1...` Config A QSB, `msc1...`/`smsc1...`/`tmsc1...`/`rmsc1...` pool-less Plonky3 private transfers (`mscp1...`/`smscp1...` retired)).
+- **[EXPLORER-INTEGRATION.md](EXPLORER-INTEGRATION.md)** — Block-explorer guide: Signet activation, transparent Class C vs #751 Taproot carriers, MCPT wire layout, verdict log lines, and read-only pool RPCs.
 - **[DISCUSSIONS-RFC-V2-SPEC.md](DISCUSSIONS-RFC-V2-SPEC.md)** — Pinned GitHub Discussions "Start Here / RFC on the v2 Spec" overview and review prompts.
 - **[REVIVAL-ROADMAP.md](REVIVAL-ROADMAP.md)** — Sequenced Phase 0–5 execution plan, `MSC` value-proposition thesis, and standing merge/activation gates.
 - **[WHITEPAPER-AUDIT.md](WHITEPAPER-AUDIT.md)** — Source audit of all 10 capabilities promised in *The Second Bitcoin Whitepaper* against `src/omnicore/`, with links to every shipped or specified completion.
@@ -37,7 +38,7 @@ All new L1 consensus features ship parked at `NEVER_ACTIVATED_BLOCK` on mainnet 
 - **[MEMBERSHIP-PROOF-UPGRADE-SPEC.md](MEMBERSHIP-PROOF-UPGRADE-SPEC.md)** — Draft spec moving shielded membership proofs from Triptych sampled rings to full-set membership.
 - **[design/SHIELDED-CONSENSUS-POOL.md](design/SHIELDED-CONSENSUS-POOL.md)** — Design only, not built: consensus-enforced shielded pool for Mastercoin-native assets (shield, transfer and unshield verified by every node, per-property turnstile, per-block verification cap), off until an approved activation height. Marks the 2-of-3 federation pool signet/prototype-only.
 - **[design/FORCE-EXIT.md](design/FORCE-EXIT.md)** — Design only, not built: complete design for the shielded BTC / federation pool force-exit (issue #306), including the pre-signed-exit family evaluation and BitVM claim-track assessment. Evidence report: [evidence/306-SUPERSESSION-DRILL.md](evidence/306-SUPERSESSION-DRILL.md) (drill written; not run live in that session).
-- **[SIGNET-PQ-TRY-IT.md](SIGNET-PQ-TRY-IT.md)** — 2-minute Signet try-it guide & script (`contrib/mastercoin/tools/signet_pq_try_it.py`) for everyday Mastercoin-layer PQ shielded transfers (`tmsc1...` & `smscp1...`, faucet + live verifier, zero grinding; #751 rehearsal).
+- **[SIGNET-PQ-TRY-IT.md](SIGNET-PQ-TRY-IT.md)** — 2-minute Signet try-it guide & script (`contrib/mastercoin/tools/signet_pq_try_it.py`) for everyday Mastercoin-layer PQ shielded transfers (`smsc1...`, faucet + live verifier, zero grinding; #751 rehearsal).
 - **[VERIFY-MILESTONES.md](VERIFY-MILESTONES.md)** — Unified 2-minute zero-dependency verification pack (`contrib/mastercoin/tools/verify_milestones.py`) covering #30 (BTC ↔ XMR Signet/Stagenet swap), #65 (Mainnet & Signet BTC-only QSB spends), and #751 (Signet shielded PQ rehearsal).
 - **[QSB-ADOPTION.md](QSB-ADOPTION.md)** — Quantum-Safe Bitcoin (`QSB_BLOCK`, `QSB_ID_V2_BLOCK`) bare-script spend authorization, `qs1`/`qsb1` addressing, and multi-GPU grinding. Runbooks: [QSB-SIGNET-MILESTONE-65.md](QSB-SIGNET-MILESTONE-65.md), [SIGNET-QSB-PRIVACY-PLAYBOOK.md](SIGNET-QSB-PRIVACY-PLAYBOOK.md).
 - **[QSB-MAINNET-RUN.md](QSB-MAINNET-RUN.md)** — QSB mainnet run plan (#65): preparation only, no spend, gated on the signet rehearsal and maintainer go.
@@ -50,6 +51,7 @@ All new L1 consensus features ship parked at `NEVER_ACTIVATED_BLOCK` on mainnet 
 - **[HASH-ONLY-CRYPTO-RESILIENCE.md](HASH-ONLY-CRYPTO-RESILIENCE.md)** — Post-algebraic / hash-only survival architecture (Tier 0–3 threat model assuming ECC, RSA, *and* structured lattices could fail), `WOTS+-SHA256` / `HashMerkle` signatures, `MCQR` L1 emergency recovery bindings, PSK-mixed envelopes, and `mastercoin-tx` quantum-hygiene guardrails.
 - **[DESKTOP-AND-QUANTUM-GUIDE.md](DESKTOP-AND-QUANTUM-GUIDE.md)** — User & operator guide for **Mastercoin-Qt** (Quantum, Shielded, Commerce, and 0-Download Light Mode) and `mastercoin-desktop`.
 - **[MOBILE-WALLET-DESIGN.md](MOBILE-WALLET-DESIGN.md)** — First-party iOS/Android mobile wallet design (Flutter + Rust FFI, hybrid-PQ shielded and QSB support, zero-sync light mode).
+- **[WALLET-KEY-ROLLOVER-SPEC.md](WALLET-KEY-ROLLOVER-SPEC.md)** — Roll / Upgrade Old Wallet: read-only exposure inspect, Send All then BTC sweep, unsigned BIP-174 PSBT, zero-retention wipe.
 - **Early L2 exploration notes:** [DESIGN.md](DESIGN.md), [LAYER-NOTE.md](LAYER-NOTE.md), [FEES.md](FEES.md) (`contrib/mastercoin/size.py`), and [POC-MEASUREMENTS.md](POC-MEASUREMENTS.md).
 
 ## 4. Non-Custodial Commerce, Conditional Contracts, Swaps & Bridges

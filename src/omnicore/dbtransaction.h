@@ -29,6 +29,11 @@ public:
     /** Returns the position of a transaction in a block. */
     uint32_t FetchTransactionPosition(const uint256& txid);
 
+    /** Fills block height, position in block and validity (stored
+     *  processing result was 0) for a recorded transaction. Returns
+     *  false when the transaction was never recorded. */
+    bool FetchTransactionRecord(const uint256& txid, int& blockHeight, uint32_t& posInBlock, bool& valid);
+
     /** Returns the reason why a transaction is invalid. */
     std::string FetchInvalidReason(const uint256& txid);
 

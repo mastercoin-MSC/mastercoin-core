@@ -4,7 +4,10 @@
 //! descriptor (`BitcoinTaprootLeg` + `OmniPropertyLeg`). Each test shows a
 //! concrete attack refused. Secrets are compared, never printed.
 
-use mastercoin_swap::daemon::{MakerConfig, MakerSwapServer, TakerSwapClient, derive_2of2_monero_lock_spend_pk};
+use mastercoin_swap::daemon::{maker_operator_token_hash, MakerConfig, MakerSwapServer, TakerSwapClient, derive_2of2_monero_lock_spend_pk};
+
+pub(crate) const TEST_OPERATOR_TOKEN: &str =
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 use mastercoin_swap::dleq::{ed_reduce_mod_l, U256};
 use mastercoin_swap::live::{fund_monero_lock_after_shielded_verification, verify_shielded_xmr_funding_target};
 use mastercoin_swap::monero_leg::{monero_public_from_secret_le, MoneroNetwork, MoneroWalletRpcClient, encode_monero_standard_address};
@@ -30,6 +33,7 @@ fn config() -> (MakerConfig, [u8; 32]) {
         xmr_amount_piconero: 500_000_000_000,
         csv_refund_blocks: 144,
         context: "mastercoin-swap:cp10:test".to_string(),
+        operator_token_hash: maker_operator_token_hash(TEST_OPERATOR_TOKEN).ok(),
     };
     let spend_pk = cfg.xmr_spend_pk();
     (cfg, spend_pk)
@@ -39,7 +43,7 @@ fn config() -> (MakerConfig, [u8; 32]) {
 fn cp10a_second_swap_never_reuses_first_swaps_maker_share() {
     let (cfg, static_pk) = config();
     // Clone the scalar before cfg moves into the server.
-    let probe = MakerConfig { internal_sk: cfg.internal_sk, refund_xonly: cfg.refund_xonly, xmr_view_pk: cfg.xmr_view_pk, xmr_lock_view_sk_le: None, btc_network: cfg.btc_network, xmr_network: cfg.xmr_network, btc_amount_sats: 1, xmr_amount_piconero: 1, csv_refund_blocks: 144, context: String::new() };
+    let probe = MakerConfig { internal_sk: cfg.internal_sk, refund_xonly: cfg.refund_xonly, xmr_view_pk: cfg.xmr_view_pk, xmr_lock_view_sk_le: None, btc_network: cfg.btc_network, xmr_network: cfg.xmr_network, btc_amount_sats: 1, xmr_amount_piconero: 1, csv_refund_blocks: 144, context: String::new(), operator_token_hash: maker_operator_token_hash(TEST_OPERATOR_TOKEN).ok() };
     let server = MakerSwapServer::start("127.0.0.1:0", cfg).expect("start maker");
     let client = TakerSwapClient::new(server.bind_addr.clone());
     let (_q1, p1, s1) = client.execute_full_negotiation(sha256(b"cp10-sighash-1")).expect("swap 1");

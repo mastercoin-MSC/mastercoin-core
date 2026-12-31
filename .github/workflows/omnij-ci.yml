@@ -1,0 +1,115 @@
+# OmniJ integration CI for Mastercoin Core.
+#
+# Builds omnicored/omnicore-cli the same way linux-ci.yml does, starts the
+# node on regtest with the flags OmniJ's own CI uses, and runs the pinned
+# OmniLayer/OmniJ integration suite (Gradle/Spock) against it. The job is
+# red if the suite is red: there are no test filters or continue-on-error.
+# See doc/mastercoin/OMNIJ-CI.md.
+name: OmniJ CI
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  # OmniJ PR #280 head (one commit on OmniJ master 74f8ac37): updates the
+  # two Class B SendToMany specs for the Class C payload limit from
+  # omnicore PR #1341. See doc/mastercoin/OMNIJ-CI.md.
+  OMNIJ_COMMIT: 759e7b713830939b9d77b507895c9604bc9a381b
+  OMNIJ_DIR: ${{ github.workspace }}/omnij
+
+jobs:
+  omnij-regtest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 1G
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Show the commit under test
+        run: git log -1 --format='%H %s'
+
+      - name: Install dependencies
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y build-essential libtool autotools-dev automake pkg-config \
+            bsdmainutils python3 libevent-dev libboost-dev libsqlite3-dev libdb5.3++-dev ccache \
+            openjdk-21-jdk-headless
+
+      # Same guard as linux-ci.yml (OmniLayer/omnicore#1325).
+      - name: Add <cstdint> to omnicore/parsing.h if missing
+        run: |
+          if grep -q '#include <cstdint>' src/omnicore/parsing.h; then
+            echo "parsing.h already includes <cstdint>"
+          else
+            sed -i 's|^#include <string>|#include <cstdint>\n#include <string>|' src/omnicore/parsing.h
+            echo "Added #include <cstdint> to parsing.h for this build"
+            git diff src/omnicore/parsing.h
+          fi
+
+      # configure.ac on main requires cargo (mastercoin-consensus-ffi).
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Restore ccache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: .ccache
+          key: ccache-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: ccache-${{ runner.os }}-
+
+      - name: Configure
+        run: |
+          ./autogen.sh
+          ./configure --without-gui --disable-bench --with-incompatible-bdb \
+            CC="ccache gcc" CXX="ccache g++"
+
+      - name: Build omnicored and omnicore-cli
+        run: make -j"$(nproc)" -C src omnicored omnicore-cli
+
+      - name: Use JDK 21
+        run: |
+          echo "JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64" >> "$GITHUB_ENV"
+          /usr/lib/jvm/java-21-openjdk-amd64/bin/java -version
+
+      - name: Checkout OmniJ at the pinned commit
+        run: |
+          git clone https://github.com/OmniLayer/OmniJ.git "$OMNIJ_DIR"
+          cd "$OMNIJ_DIR"
+          git fetch origin "$OMNIJ_COMMIT" || git fetch origin refs/pull/280/head
+          git checkout --detach "$OMNIJ_COMMIT"
+          ACTUAL="$(git rev-parse HEAD)"
+          echo "OmniJ SHA: $ACTUAL"
+          test "$ACTUAL" = "$OMNIJ_COMMIT"
+
+      - name: Run OmniJ regtest suite against omnicored
+        run: test/pull-tester/omnij-pinned-regtest.sh
+
+      - name: Upload logs and test reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: omnij-ci-${{ github.run_id }}
+          path: |
+            omnij-datadir/regtest/debug.log
+            omnij-datadir/regtest/omnicore.log
+            omnij/**/build/reports/tests/**
+            omnij/**/build/test-results/**
+          if-no-files-found: warn
+          retention-days: 14

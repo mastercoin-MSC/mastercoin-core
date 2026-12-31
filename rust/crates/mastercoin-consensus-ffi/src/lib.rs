@@ -176,14 +176,17 @@ impl Pool {
     }
 
     pub fn restore(&mut self, snapshot: &[u8]) -> Result<(), LedgerError> {
-        let state = LedgerState::replay_for_network_with_private(
+        // Canonical replay rewrites any #767 legacy settle record
+        // in current format, so the next snapshot this pool
+        // persists is current-format even after a legacy restore.
+        let (state, canonical) = LedgerState::replay_for_network_with_private_canonical(
             snapshot,
             self.state.network(),
             &Plonky3PrivateVerifier,
         )?;
-        let sync = extract_private_pool_sync_from_wal(snapshot)?;
+        let sync = extract_private_pool_sync_from_wal(&canonical)?;
         self.state = state;
-        self.wal.bytes = snapshot.to_vec();
+        self.wal.bytes = canonical;
         self.note_leaves = sync.leaves;
         Ok(())
     }

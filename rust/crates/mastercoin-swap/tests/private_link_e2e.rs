@@ -3,7 +3,10 @@
 
 use std::process::Command;
 
-use mastercoin_swap::daemon::{MakerConfig, MakerSwapServer};
+use mastercoin_swap::daemon::{maker_operator_token_hash, MakerConfig, MakerSwapServer};
+
+const TEST_OPERATOR_TOKEN: &str =
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 use mastercoin_swap::dleq::{ed_mul_g_ct, ed_point_to_bytes, ed_reduce_mod_l, U256};
 use mastercoin_swap::monero_leg::MoneroNetwork;
 use mastercoin_swap::private_link::{
@@ -213,6 +216,7 @@ fn test_private_link_loopback_http_tunnel_wrapping_live_maker_and_cli_e2e() {
             xmr_amount_piconero: 500_000_000_000,
             csv_refund_blocks: 144,
             context: "mastercoin:private-link:e2e".to_string(),
+            operator_token_hash: maker_operator_token_hash(TEST_OPERATOR_TOKEN).ok(),
         },
     )
     .expect("start live MakerSwapServer");

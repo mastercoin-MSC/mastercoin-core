@@ -140,6 +140,18 @@ pub enum WalRecord {
         /// (identical-amount unshields are otherwise indistinguishable).
         nullifiers: [[u8; 32]; 2],
     },
+    /// #767-era `PrivateUnshieldSettled` (tag `0x0a`) without the
+    /// nullifier pair #872 appended. Decode-only for snapshot
+    /// restore: the live path never constructs it, and replay
+    /// settles it by `(account, asset, amount)` under the legacy
+    /// rule (see `LedgerState::apply_record`). Its framed length
+    /// is 47 (tag + domain byte + 33 + 4 + 8); no other length for
+    /// this tag is accepted.
+    PrivateUnshieldSettledLegacy {
+        account: AccountId,
+        asset: AssetId,
+        amount: Amount,
+    },
     PrivateBatchApplied {
         /// Snapshot root table (`1..=MAX_BATCH_ROOTS`), all valid
         /// before the batch.
@@ -165,7 +177,8 @@ impl WalRecord {
             WalRecord::EpochUnwound { .. } => TAG_EPOCH_UNWOUND,
             WalRecord::L1ExitImported { .. } => TAG_L1_EXIT_IMPORTED,
             WalRecord::PrivateTransferApplied { .. } => TAG_PRIVATE_TRANSFER_APPLIED,
-            WalRecord::PrivateUnshieldSettled { .. } => TAG_PRIVATE_UNSHIELD_SETTLED,
+            WalRecord::PrivateUnshieldSettled { .. }
+            | WalRecord::PrivateUnshieldSettledLegacy { .. } => TAG_PRIVATE_UNSHIELD_SETTLED,
             WalRecord::PrivateBatchApplied { .. } => TAG_PRIVATE_BATCH_APPLIED,
         }
     }
@@ -334,6 +347,18 @@ impl WalRecord {
                 payload.extend_from_slice(&amount.to_be_bytes());
                 payload.extend_from_slice(&nullifiers[0]);
                 payload.extend_from_slice(&nullifiers[1]);
+            }
+            // Legacy encoding exists only so tests and the restore
+            // canonicalizer can frame a #767 record; no live code
+            // path constructs this variant.
+            WalRecord::PrivateUnshieldSettledLegacy {
+                account,
+                asset,
+                amount,
+            } => {
+                payload.extend_from_slice(account);
+                payload.extend_from_slice(&asset.to_be_bytes());
+                payload.extend_from_slice(&amount.to_be_bytes());
             }
             WalRecord::PrivateBatchApplied { roots, entries, new_merkle_root, proof_sha256 } => {
                 // Never emit a record `decode` must refuse: the caps
@@ -544,12 +569,27 @@ impl WalRecord {
                     proof_sha256: cur.take32()?,
                 }
             }
-            TAG_PRIVATE_UNSHIELD_SETTLED => WalRecord::PrivateUnshieldSettled {
-                account: cur.take33()?,
-                asset: cur.u32be()?,
-                amount: cur.u64be()?,
-                nullifiers: [cur.take32()?, cur.take32()?],
-            },
+            TAG_PRIVATE_UNSHIELD_SETTLED => {
+                // `cur.buf` is the payload after the domain byte:
+                // 45 bytes is the #767 legacy form (33+4+8, framed
+                // length 47), 109 the current form with nullifiers.
+                // Any other length falls into the current branch and
+                // fails the exact-length check below.
+                if cur.buf.len() == 45 {
+                    WalRecord::PrivateUnshieldSettledLegacy {
+                        account: cur.take33()?,
+                        asset: cur.u32be()?,
+                        amount: cur.u64be()?,
+                    }
+                } else {
+                    WalRecord::PrivateUnshieldSettled {
+                        account: cur.take33()?,
+                        asset: cur.u32be()?,
+                        amount: cur.u64be()?,
+                        nullifiers: [cur.take32()?, cur.take32()?],
+                    }
+                }
+            }
             TAG_PRIVATE_BATCH_APPLIED => {
                 // Cap every count taken from the payload BEFORE it
                 // drives an allocation (untrusted WAL bytes).

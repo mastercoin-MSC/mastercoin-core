@@ -3,7 +3,7 @@ name = "mastercoin-wasm"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Zero-dependency std-only Rust WebAssembly (wasm32) core for the Mastercoin Standalone PWA Webapp Wallet"
+description = "Rust WebAssembly (wasm32) core for the Mastercoin Standalone PWA Webapp Wallet. Shielded prototype path stays std-only; the Signet smsc1 private-note view reuses mastercoin-stark Poseidon2 (Plonky3 hash crates only, prover disabled)."
 
 [lib]
 name = "mastercoin_wasm"
@@ -13,3 +13,6 @@ crate-type = ["rlib", "cdylib"]
 mastercoin-wire = { path = "../mastercoin-wire" }
 mastercoin-tx = { path = "../mastercoin-tx" }
 mastercoin-shielded = { path = "../mastercoin-shielded" }
+mastercoin-ledger-core = { path = "../mastercoin-ledger-core" }
+mastercoin-stark = { path = "../mastercoin-stark", default-features = false }
+mastercoin-private-view = { path = "../mastercoin-private-view" }
