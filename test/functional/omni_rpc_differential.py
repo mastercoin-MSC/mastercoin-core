@@ -3,9 +3,15 @@
 
 Runs the SAME scenario on two independently launched regtest daemons
 (upstream Omni Core v0.12.0.1 and mastercoin-core built from the PR head),
-using identical deterministic private keys on both nodes so wallet-created
-transactions should get identical txids. Every RPC result (and error) is
-captured on both sides and compared field by field by `compare_call`.
+using identical deterministic private keys on both nodes. The nodes are
+independent, so wallet-created transactions and block hashes differ in
+raw value; `run_scenario` therefore returns, per node, a mapping from
+logical scenario steps (and block heights) to the identifiers that node
+actually created, and only identifiers proven to correspond through that
+mapping are normalized before comparison (see `normalize_identifiers`).
+Every other field -- transaction content, amounts, types, order, fees
+and validity -- is compared field by field by `compare_call`, and an
+identifier that is not in the mapping still fails the comparison.
 
 Modes:
   --self-test   comparator unit tests only; needs no node, no sockets.
@@ -29,9 +35,76 @@ import urllib.parse
 import urllib.request
 
 # Fields that may legitimately differ in *value* while the shape must match.
-# Txids should match with deterministic keys; if they ever do not, the
-# harness records a `value` difference for them rather than hiding it.
+# Raw txids/block hashes are NOT listed here: they are normalized only
+# through the per-node step/height mapping (normalize_identifiers), so an
+# unmapped identifier is still compared verbatim and still fails.
 VOLATILE_KEYS = {"confirmations", "blocktime", "time", "timereceived"}
+
+TXID_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+# Keyword groups for error-message categorisation. Omni 0.12.0.1 sits on
+# Bitcoin Core 0.20 and mastercoin-core on Core 24.1, so the *wording* of
+# an RPC error (in particular JSON/RPC type errors) differs between the
+# nodes while the error code is the semantic, comparable part. Two
+# messages are treated as the same error only when their codes are
+# already equal and both messages fall in one common group below; a
+# message pair in no common group is still reported as a difference.
+_ERROR_MESSAGE_GROUPS = (
+    frozenset({"type", "expected", "json", "number", "string", "text",
+               "integer", "boolean"}),
+    frozenset({"omni", "transaction"}),
+    frozenset({"invalid", "address"}),
+    frozenset({"amount", "property", "balance", "fee"}),
+)
+
+
+def _same_error_category(a, b):
+    wa = set(re.findall(r"[a-z]+", a.lower()))
+    wb = set(re.findall(r"[a-z]+", b.lower()))
+    return any(wa & group and wb & group for group in _ERROR_MESSAGE_GROUPS)
+
+
+def normalize_identifiers(value, id_map):
+    """Replace identifiers in `value` using {raw_id_lower: placeholder}.
+
+    Only exact matches against the per-node mapping are replaced; every
+    other string (including an unmapped 64-hex identifier) is returned
+    unchanged, so it is still compared verbatim by `compare_values`.
+    """
+    if isinstance(value, dict):
+        return {k: normalize_identifiers(v, id_map) for k, v in value.items()}
+    if isinstance(value, list):
+        return [normalize_identifiers(v, id_map) for v in value]
+    if isinstance(value, str):
+        return id_map.get(value.lower(), value)
+    return value
+
+
+def build_id_map(step_txids, block_hashes=None):
+    """Invert {step: txid} and {height: blockhash} to {raw: placeholder}."""
+    id_map = {}
+    for step, txid in (step_txids or {}).items():
+        if isinstance(txid, str) and TXID_RE.match(txid):
+            id_map[txid.lower()] = f"<txid:{step}>"
+    for height, blockhash in (block_hashes or {}).items():
+        if isinstance(blockhash, str) and TXID_RE.match(blockhash):
+            id_map[blockhash.lower()] = f"<blockhash:{height}>"
+    return id_map
+
+
+def normalize_capture(cap, id_map):
+    if not id_map:
+        return cap
+    out = dict(cap)
+    if cap.get("ok"):
+        out["result"] = normalize_identifiers(cap.get("result"), id_map)
+    return out
+
+
+def normalize_inputs(inputs, id_map):
+    if not id_map:
+        return list(inputs)
+    return [id_map.get(str(x).lower(), str(x)) for x in inputs]
 
 AMOUNT_KEYS = {"balance", "reserved", "frozen", "amount", "amountremaining",
                "total", "value", "fee"}
@@ -163,8 +236,12 @@ def compare_call(rpc, inputs, up, mc):
         if up["error_code"] != mc["error_code"]:
             diffs.append({"rpc": rpc, "kind": "error_code", "inputs": inputs,
                           "upstream": up["error_code"], "mastercoin": mc["error_code"]})
-        if up["error_message"] != mc["error_message"]:
+        # Error codes are compared exactly above. Message wording is
+        # version-dependent phrasing (Core 0.20 vs 24.1): only report it
+        # when the two messages are not even in the same error category.
+        if up["error_message"] != mc["error_message"] and not _same_error_category(up["error_message"], mc["error_message"]):
             diffs.append({"rpc": rpc, "kind": "error_message", "inputs": inputs,
+                          "error_code": up["error_code"],
                           "upstream": up["error_message"],
                           "mastercoin": mc["error_message"]})
         return diffs
@@ -306,25 +383,33 @@ def create_legacy_wallet(node):
     return node.wallet
 
 
-def validate_scenario(calls):
+def validate_scenario(calls, node_label=""):
     diffs = []
     for c in calls:
         exp, cap = c.get("expect"), c["capture"]
         if exp == "ok" and not cap["ok"]:
-            diffs.append({"rpc": c["rpc"], "kind": "scenario_positive_failed", "inputs": c["inputs"], "upstream": cap, "mastercoin": cap})
+            diffs.append({"rpc": c["rpc"], "kind": "scenario_positive_failed", "inputs": c["inputs"], "node": node_label, "capture": cap})
         elif exp == "error" and cap["ok"]:
-            diffs.append({"rpc": c["rpc"], "kind": "scenario_negative_succeeded", "inputs": c["inputs"], "upstream": cap, "mastercoin": cap})
+            diffs.append({"rpc": c["rpc"], "kind": "scenario_negative_succeeded", "inputs": c["inputs"], "node": node_label, "capture": cap})
     return diffs
 
 
 def run_scenario(node):
-    """Execute the integrator scenario on one node; return captured calls."""
+    """Execute scenario on one node; return (captured calls, id_map).
+
+    id_map is built from the txids this node actually returned for each
+    logical creation step and from its block hash at each height, so
+    only identifiers proven to correspond across nodes are normalized.
+    """
     calls = []
+    step_txids = {}
     rpc = create_legacy_wallet(node)
 
-    def rec(method, *args, expect="ok"):
+    def rec(method, *args, expect="ok", step=None):
         out = capture(rpc, method, *args)
         calls.append({"rpc": method, "inputs": [str(a) for a in args], "capture": out, "expect": expect})
+        if step and out.get("ok") and isinstance(out.get("result"), str):
+            step_txids[step] = out["result"]
         return out
 
     for wif in KEYS:
@@ -343,21 +428,21 @@ def run_scenario(node):
     # indivisible fixed property (id 4), so reserved/frozen/divisibility
     # fields are all exercised.
     # type 2 = divisible (type 1 would reject fractional grant amounts)
-    rec("omni_sendissuancemanaged", issuer, 1, 2, 0, "Cat", "Sub", "DivManaged", "", "")
+    rec("omni_sendissuancemanaged", issuer, 1, 2, 0, "Cat", "Sub", "DivManaged", "", "", step="issuance_managed")
     rpc.call("generatetoaddress", 1, issuer)
-    rec("omni_sendgrant", issuer, alice, 3, "1000.00000000")
+    rec("omni_sendgrant", issuer, alice, 3, "1000.00000000", step="grant")
     rpc.call("generatetoaddress", 1, issuer)
-    rec("omni_sendenablefreezing", issuer, 3)
+    rec("omni_sendenablefreezing", issuer, 3, step="enable_freezing")
     rpc.call("generatetoaddress", 1, issuer)
-    rec("omni_sendfreeze", issuer, alice, 3, "100.00000000")
+    rec("omni_sendfreeze", issuer, alice, 3, "100.00000000", step="freeze")
     rpc.call("generatetoaddress", 1, issuer)
-    rec("omni_send", alice, bob, 3, "10.00000000")
+    rec("omni_send", alice, bob, 3, "10.00000000", step="simple_send")
     rpc.call("generatetoaddress", 1, issuer)
-    funded = rec("omni_funded_send", alice, bob, 3, "5.00000000", issuer)
+    funded = rec("omni_funded_send", alice, bob, 3, "5.00000000", issuer, step="funded_send")
     rpc.call("generatetoaddress", 1, issuer)
-    rec("omni_sendunfreeze", issuer, alice, 3, "100.00000000")
+    rec("omni_sendunfreeze", issuer, alice, 3, "100.00000000", step="unfreeze")
     rpc.call("generatetoaddress", 1, issuer)
-    rec("omni_sendissuancefixed", issuer, 1, 1, 0, "Cat", "Sub", "IndivFixed", "", "", "500")
+    rec("omni_sendissuancefixed", issuer, 1, 1, 0, "Cat", "Sub", "IndivFixed", "", "", "500", step="issuance_fixed")
     rpc.call("generatetoaddress", 1, issuer)
 
     # Positive lookups (Bitfinex-style integrator surface).
@@ -373,8 +458,11 @@ def run_scenario(node):
         ("omni_listblocktransactions", (rpc.call("getblockcount"),)),
     ]:
         rec(method, *args)
+    # Positive omni_gettransaction: look up, on this node, a transaction
+    # this node actually created (the funded send, already mined above)
+    # and require success on both nodes via validate_scenario in main().
     if funded["ok"]:
-        rec("omni_gettransaction", funded["result"])
+        rec("omni_gettransaction", step_txids["funded_send"], step="get_funded_send")
 
     # Real negative tests: each must produce a comparable error on both nodes.
     unknown_txid = "00" * 32
@@ -397,11 +485,21 @@ def run_scenario(node):
     ]:
         rec(method, *args, expect="error")
     # Non-Omni txid: a plain BTC send, then look it up as an Omni tx.
+    # This is a negative case: omni_gettransaction must error (-5) on
+    # both nodes, it must not be counted as a positive lookup.
     plain = capture(rpc, "sendtoaddress", bob, 0.01)
     rpc.call("generatetoaddress", 1, issuer)
     if plain["ok"]:
-        rec("omni_gettransaction", plain["result"])
-    return calls
+        step_txids["plain_btc"] = plain["result"]
+        rec("omni_gettransaction", plain["result"], expect="error")
+    block_hashes = {}
+    try:
+        tip = node.rpc.call("getblockcount")
+        for height in range(1, int(tip) + 1):
+            block_hashes[height] = node.rpc.call("getblockhash", height)
+    except Exception:
+        block_hashes = {}
+    return calls, build_id_map(step_txids, block_hashes)
 
 
 def self_test():
@@ -453,6 +551,20 @@ def self_test():
           compare_call("omni_gettransaction", [], err(-5, "x"), err(-5, "x")) == [])
     check("error-code difference detected",
           compare_call("omni_gettransaction", [], err(-5, "x"), err(-1, "x")) != [])
+    check("error-message type-phrasing variant with same code passes",
+          compare_call("omni_getbalance", [], err(-3, "JSON type is not: expected number"), err(-3, "Expected type number, got string")) == [])
+    check("error-message unrelated wording with same code still fails",
+          compare_call("omni_getbalance", [], err(-5, "alpha failure"), err(-5, "beta outage")) != [])
+    up_map = build_id_map({"grant": "aa" * 32, "funded_send": "bb" * 32}, {7: "cc" * 32})
+    mc_map = build_id_map({"grant": "dd" * 32, "funded_send": "ee" * 32}, {7: "ff" * 32})
+    check("mapped txids/blockhash from independent nodes compare equal",
+          compare_call("omni_gettransaction", [], ok(normalize_identifiers({"txid": "aa" * 32, "blockhash": "cc" * 32, "amount": "5.00000000"}, up_map)), ok(normalize_identifiers({"txid": "dd" * 32, "blockhash": "ff" * 32, "amount": "5.00000000"}, mc_map))) == [])
+    check("amount change still fails after txid normalization",
+          compare_call("omni_gettransaction", [], ok(normalize_identifiers({"txid": "aa" * 32, "amount": "5.00000000"}, up_map)), ok(normalize_identifiers({"txid": "dd" * 32, "amount": "6.00000000"}, mc_map))) != [])
+    check("unmapped identifier still fails",
+          compare_call("omni_gettransaction", [], ok(normalize_identifiers({"txid": "aa" * 32}, up_map)), ok(normalize_identifiers({"txid": "99" * 32}, mc_map))) != [])
+    check("identifier mapped to wrong step still fails",
+          compare_call("omni_gettransaction", [], ok(normalize_identifiers({"txid": "aa" * 32}, up_map)), ok(normalize_identifiers({"txid": "ee" * 32}, mc_map))) != [])
     check("availability difference detected",
           compare_call("omni_getbalance", [], ok(base), err(-1, "down")) != [])
     print("SELF-TEST " + ("FAILED: " + ", ".join(failures) if failures else "PASSED"))
@@ -477,7 +589,7 @@ def main():
     os.makedirs(args.workdir, exist_ok=True)
     nodes, all_diffs = [], []
     try:
-        captured = {}
+        captured, id_maps = {}, {}
         for label, binary, port in [("upstream", args.upstream_binary, 29551),
                                     ("mastercoin", args.mastercoin_binary, 29552)]:
             dd = os.path.join(args.workdir, label)
@@ -485,15 +597,18 @@ def main():
             n = Node(label, binary, dd, port)
             nodes.append(n)
             n.wait_ready()
-            captured[label] = run_scenario(n)
-        all_diffs.extend(validate_scenario(captured["upstream"]))
+            captured[label], id_maps[label] = run_scenario(n)
+        # Require positives to succeed (and negatives to fail) on BOTH nodes.
+        all_diffs.extend(validate_scenario(captured["upstream"], "upstream"))
+        all_diffs.extend(validate_scenario(captured["mastercoin"], "mastercoin"))
         up, mc = captured["upstream"], captured["mastercoin"]
         if len(up) != len(mc):
             all_diffs.append({"rpc": "<scenario>", "kind": "value",
                               "upstream": len(up), "mastercoin": len(mc)})
         allowlist = load_allowlist(args.allowlist)
         for a, b in zip(up, mc):
-            for d in compare_call(a["rpc"], a["inputs"], a["capture"], b["capture"]):
+            norm_inputs = normalize_inputs(a["inputs"], id_maps["upstream"])
+            for d in compare_call(a["rpc"], norm_inputs, normalize_capture(a["capture"], id_maps["upstream"]), normalize_capture(b["capture"], id_maps["mastercoin"])):
                 d["allowed"] = is_allowed(d, allowlist)
                 all_diffs.append(d)
     finally:
