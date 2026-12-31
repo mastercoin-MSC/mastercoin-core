@@ -9,7 +9,7 @@
 //! Does not change `flow.rs` (Omni SimpleSend escrow) behaviour.
 
 use mastercoin_channel_escrow::{
-    verify_arbiter_eligible, ArbiterRegistry, ArbiterRevocation, ArbiterSuretyProfile,
+    verify_arbiter_eligible, ArbiterRegistry, ArbiterRevocation, ArbiterRevocationStatus, ArbiterSuretyProfile,
 };
 use mastercoin_tx::builder::{SpendingKind, UtxoInput};
 use mastercoin_tx::crypto::{verify_bip340_schnorr, verify_ecdsa_der, verify_ecdsa_der_sec1, SecretKey};
@@ -400,13 +400,22 @@ impl BtcEscrow {
 }
 
 fn derive_escrow_id(escrow_script: &EscrowScript, terms: &BtcEscrowTerms) -> [u8; 32] {
-    derive_escrow_id_with_surety(escrow_script, terms, None)
+    derive_escrow_id_with_surety(escrow_script, terms, None, &[])
+}
+
+/// Canonical (order-independent) commitment to a revocation set.
+pub fn canonical_revocation_digests(revocations: &[ArbiterRevocation]) -> Vec<[u8; 32]> {
+    let mut d: Vec<[u8; 32]> = revocations.iter().map(|r| r.canonical_digest()).collect();
+    d.sort();
+    d.dedup();
+    d
 }
 
 fn derive_escrow_id_with_surety(
     escrow_script: &EscrowScript,
     terms: &BtcEscrowTerms,
     profile: Option<&ArbiterSuretyProfile>,
+    revocations: &[ArbiterRevocation],
 ) -> [u8; 32] {
     // Payout addresses (and, when present, surety evidence) are bound by
     // the escrow ID so a signer can detect post-agreement substitution.
@@ -456,6 +465,13 @@ fn derive_escrow_id_with_surety(
         // Domain-separate the surety section from the terms section.
         data.extend_from_slice(b"mastercoin-home-escrow-surety-v2");
     }
+    // Commit to the canonical arbiter_revocations set.
+    let digests = canonical_revocation_digests(revocations);
+    data.extend_from_slice(b"mastercoin-home-escrow-revocations-v1");
+    data.extend_from_slice(&(digests.len() as u32).to_be_bytes());
+    for d in &digests {
+        data.extend_from_slice(d);
+    }
     sha256(&data)
 }
 
@@ -484,6 +500,7 @@ pub fn recompute_escrow_id(escrow: &BtcEscrow) -> [u8; 32] {
         &escrow.escrow_script,
         &escrow.terms,
         escrow.arbiter_surety_profile.as_ref(),
+        &escrow.arbiter_revocations,
     )
 }
 
@@ -514,7 +531,7 @@ pub fn create_btc_escrow_with_surety(
         ensure_address_network(&parsed, terms.network)?;
     }
     let escrow_script = terms.validate_and_script()?;
-    let escrow_id = derive_escrow_id_with_surety(&escrow_script, &terms, Some(&profile));
+    let escrow_id = derive_escrow_id_with_surety(&escrow_script, &terms, Some(&profile), revocations);
     Ok(BtcEscrow {
         terms,
         escrow_script,
@@ -673,6 +690,84 @@ pub fn reverify_stored_surety(
         trusted_insurers,
         &all_revocations,
     )
+}
+
+/// Verify insurer-signed current revocation evidence: signed by the
+/// profile's trusted insurer, current, and committing to exactly the
+/// supplied authenticated revocation set.
+pub fn verify_trusted_revocation_evidence(
+    profile: &ArbiterSuretyProfile,
+    trusted_insurers: &[[u8; 33]],
+    status: &ArbiterRevocationStatus,
+    revocations: &[ArbiterRevocation],
+    now_unix: u64,
+) -> Result<(), String> {
+    ensure_trusted_insurer(profile, trusted_insurers)?;
+    if !trusted_insurers.contains(&status.insurer_pubkey) {
+        return Err("revocation status insurer is not in the trusted insurer set".to_string());
+    }
+    status.verify(profile, now_unix).map_err(|e| e.to_string())?;
+    for rev in revocations {
+        rev.verify(profile).map_err(|e| e.to_string())?;
+    }
+    if !status.matches_revocations(revocations) {
+        return Err("revocation evidence does not match insurer-signed revocation status (missing, deleted or unauthenticated revocation evidence)".to_string());
+    }
+    Ok(())
+}
+
+pub fn verify_arbiter_surety_with_trusted_evidence(
+    profile: &ArbiterSuretyProfile,
+    escrow_amount_sats: u64,
+    now_unix: u64,
+    already_reserved_sats: u64,
+    trusted_insurers: &[[u8; 33]],
+    status: &ArbiterRevocationStatus,
+    revocations: &[ArbiterRevocation],
+) -> Result<BtcSuretyRef, String> {
+    verify_trusted_revocation_evidence(profile, trusted_insurers, status, revocations, now_unix)?;
+    verify_arbiter_surety(profile, escrow_amount_sats, now_unix, already_reserved_sats, trusted_insurers, revocations)
+}
+
+/// Re-verify stored surety against insurer-signed status. Stored and
+/// supplied revocations are unioned (later revocations are preserved)
+/// and the union must exactly match the status commitment.
+pub fn reverify_stored_surety_with_trusted_evidence(
+    escrow: &BtcEscrow,
+    trusted_insurers: &[[u8; 33]],
+    status: &ArbiterRevocationStatus,
+    revocations: &[ArbiterRevocation],
+    now_unix: u64,
+    already_reserved_sats: u64,
+) -> Result<BtcSuretyRef, String> {
+    let profile = escrow
+        .arbiter_surety_profile
+        .as_ref()
+        .ok_or_else(|| "escrow has no stored arbiter surety evidence; arbiter surety is required".to_string())?;
+    let mut all = escrow.arbiter_revocations.clone();
+    for r in revocations {
+        if !all.iter().any(|x| x.canonical_digest() == r.canonical_digest()) {
+            all.push(r.clone());
+        }
+    }
+    verify_trusted_revocation_evidence(profile, trusted_insurers, status, &all, now_unix)?;
+    verify_arbiter_surety(profile, escrow.terms.amount_sats, now_unix, already_reserved_sats, trusted_insurers, &all)
+}
+
+pub fn ensure_surety_for_signers_with_trusted_evidence(
+    escrow: &BtcEscrow,
+    signers: &[[u8; 33]],
+    trusted_insurers: &[[u8; 33]],
+    status: Option<&ArbiterRevocationStatus>,
+    revocations: &[ArbiterRevocation],
+    now_unix: u64,
+) -> Result<(), String> {
+    verify_stored_surety_signatures(escrow)?;
+    if signers.contains(&escrow.terms.arbiter_pubkey) {
+        let status = status.ok_or_else(|| "arbiter-signed spend requires insurer-signed revocation status evidence".to_string())?;
+        reverify_stored_surety_with_trusted_evidence(escrow, trusted_insurers, status, revocations, now_unix, 0)?;
+    }
+    Ok(())
 }
 
 /// If the arbiter is among `signers`, surety must re-verify; otherwise
@@ -2081,6 +2176,58 @@ mod tests {
         };
         foreign.sign(&f.insurer).unwrap();
         assert!(reverify_stored_surety(&deleted, &trusted, &[foreign], now, 0).is_err());
+    }
+
+    #[test]
+    fn deleting_revocations_and_recomputing_escrow_id_is_rejected_by_trusted_evidence() {
+        use mastercoin_channel_escrow::ArbiterRevocationStatus;
+        let f = fixture(Network::Regtest);
+        let now = 1_700_000_000u64;
+        let trusted = vec![f.insurer.compressed_pubkey()];
+        let profile = surety(&f, 1_000_000, now - 10, now + 10_000);
+        let mut rev = ArbiterRevocation {
+            arbiter_pubkey: f.arbiter.compressed_pubkey(),
+            revoked_at_unix: now,
+            reason_code: 1,
+            signer_pubkey: f.insurer.compressed_pubkey(),
+            signature: Vec::new(),
+        };
+        rev.sign(&f.insurer).unwrap();
+        // escrow_id commits to the canonical revocation set.
+        let with_rev = create_btc_escrow_with_surety(f.escrow.terms.clone(), profile.clone(), &trusted, &[rev.clone()], now, 0);
+        assert!(with_rev.is_err());
+        let mut escrow = create_btc_escrow_with_surety(f.escrow.terms.clone(), profile.clone(), &trusted, &[], now, 0).unwrap();
+        let empty_status = {
+            let mut s = ArbiterRevocationStatus::for_revocations(f.arbiter.compressed_pubkey(), f.insurer.compressed_pubkey(), now, &[]);
+            s.sign(&f.insurer).unwrap();
+            s
+        };
+        assert!(reverify_stored_surety_with_trusted_evidence(&escrow, &trusted, &empty_status, &[], now, 0).is_ok());
+        // Attack: store the revocation, then delete it and recompute
+        // the local escrow_id to match the (now empty) stored set.
+        escrow.arbiter_revocations = vec![rev.clone()];
+        let revoked_id = recompute_escrow_id(&escrow);
+        assert_ne!(revoked_id, escrow.escrow_id);
+        escrow.arbiter_revocations.clear();
+        escrow.escrow_id = recompute_escrow_id(&escrow);
+        // Insurer-signed status listing the revocation catches it:
+        // supplied revocation file is missing/deleted evidence.
+        let revoked_status = {
+            let mut s = ArbiterRevocationStatus::for_revocations(f.arbiter.compressed_pubkey(), f.insurer.compressed_pubkey(), now, &[rev.clone()]);
+            s.sign(&f.insurer).unwrap();
+            s
+        };
+        assert!(reverify_stored_surety_with_trusted_evidence(&escrow, &trusted, &revoked_status, &[], now, 0).is_err());
+        assert!(reverify_stored_surety_with_trusted_evidence(&escrow, &trusted, &revoked_status, &[rev.clone()], now, 0).is_err());
+        // Forged (unauthenticated) status from an outsider is rejected.
+        let outsider = key(99, Network::Regtest);
+        let mut forged_status = ArbiterRevocationStatus::for_revocations(f.arbiter.compressed_pubkey(), outsider.compressed_pubkey(), now, &[]);
+        forged_status.insurer_signature = vec![0x30, 0x00];
+        assert!(verify_trusted_revocation_evidence(&profile, &trusted, &forged_status, &[], now).is_err());
+        // Stale status is not current evidence.
+        let mut stale_status = ArbiterRevocationStatus::for_revocations(f.arbiter.compressed_pubkey(), f.insurer.compressed_pubkey(), now - 200_000, &[]);
+        stale_status.sign(&f.insurer).unwrap();
+        assert!(reverify_stored_surety_with_trusted_evidence(&escrow, &trusted, &stale_status, &[], now, 0).is_err());
     }
 
     #[test]

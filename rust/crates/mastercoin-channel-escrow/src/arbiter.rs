@@ -12,6 +12,8 @@ pub const SURETY_ATTESTATION_DOMAIN: &[u8] = b"mastercoin-surety-attestation-v1\
 pub const ARBITER_PROFILE_DOMAIN: &[u8] = b"mastercoin-arbiter-profile-v1\0";
 pub const ARBITER_REVOCATION_DOMAIN: &[u8] = b"mastercoin-arbiter-revocation-v1\0";
 pub const BOND_CLAIM_DOMAIN: &[u8] = b"mastercoin-arbiter-bond-claim-v1\0";
+pub const ARBITER_REVOCATION_STATUS_DOMAIN: &[u8] = b"mastercoin-arbiter-revocation-status-v1\0";
+pub const MAX_REVOCATION_STATUS_AGE_UNIX: u64 = 86_400;
 pub const MAX_ARBITER_FEE_BPS: u16 = 1000;
 pub const MAX_BOND_ADDRESS_LEN: usize = 128;
 pub const SURETY_ATTESTATION_VERSION: u8 = 1;
@@ -255,6 +257,18 @@ impl ArbiterRevocation {
         sha256_domain(ARBITER_REVOCATION_DOMAIN, &payload)
     }
 
+    /// Canonical digest committing to every field including the signature.
+    pub fn canonical_digest(&self) -> [u8; 32] {
+        let mut payload = Vec::with_capacity(128);
+        payload.extend_from_slice(&self.arbiter_pubkey);
+        payload.extend_from_slice(&self.revoked_at_unix.to_be_bytes());
+        payload.push(self.reason_code);
+        payload.extend_from_slice(&self.signer_pubkey);
+        payload.extend_from_slice(&(self.signature.len() as u32).to_be_bytes());
+        payload.extend_from_slice(&self.signature);
+        sha256_domain(b"mastercoin-arbiter-revocation-canonical-v1\0", &payload)
+    }
+
     pub fn sign(&mut self, signer: &SecretKey) -> Result<()> {
         if signer.compressed_pubkey() != self.signer_pubkey {
             return Err(ChannelEscrowError::InvalidSignature(
@@ -284,6 +298,92 @@ impl ArbiterRevocation {
             ));
         }
         Ok(())
+    }
+}
+
+/// Current revocation status signed by the insurer: commits to the
+/// canonical set of revocation digests known at `as_of_unix`. An empty
+/// set is authenticated evidence of "no revocations", unlike a local
+/// `--no-revocations` assertion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArbiterRevocationStatus {
+    pub arbiter_pubkey: [u8; 33],
+    pub insurer_pubkey: [u8; 33],
+    pub as_of_unix: u64,
+    pub revocation_digests: Vec<[u8; 32]>,
+    pub insurer_signature: Vec<u8>,
+}
+
+impl ArbiterRevocationStatus {
+    pub fn for_revocations(
+        arbiter_pubkey: [u8; 33],
+        insurer_pubkey: [u8; 33],
+        as_of_unix: u64,
+        revocations: &[ArbiterRevocation],
+    ) -> Self {
+        let mut d: Vec<[u8; 32]> = revocations.iter().map(|r| r.canonical_digest()).collect();
+        d.sort();
+        d.dedup();
+        Self { arbiter_pubkey, insurer_pubkey, as_of_unix, revocation_digests: d, insurer_signature: Vec::new() }
+    }
+
+    pub fn signing_digest(&self) -> [u8; 32] {
+        let mut digests = self.revocation_digests.clone();
+        digests.sort();
+        digests.dedup();
+        let mut payload = Vec::with_capacity(96 + digests.len() * 32);
+        payload.extend_from_slice(&self.arbiter_pubkey);
+        payload.extend_from_slice(&self.insurer_pubkey);
+        payload.extend_from_slice(&self.as_of_unix.to_be_bytes());
+        payload.extend_from_slice(&(digests.len() as u32).to_be_bytes());
+        for d in &digests {
+            payload.extend_from_slice(d);
+        }
+        sha256_domain(ARBITER_REVOCATION_STATUS_DOMAIN, &payload)
+    }
+
+    pub fn sign(&mut self, insurer: &SecretKey) -> Result<()> {
+        if insurer.compressed_pubkey() != self.insurer_pubkey {
+            return Err(ChannelEscrowError::InvalidSignature("revocation status signer is not insurer_pubkey".into()));
+        }
+        self.revocation_digests.sort();
+        self.revocation_digests.dedup();
+        self.insurer_signature = insurer.sign_ecdsa_der(&self.signing_digest());
+        Ok(())
+    }
+
+    pub fn verify(&self, profile: &ArbiterSuretyProfile, now_unix: u64) -> Result<()> {
+        if !same_key_identity(&self.arbiter_pubkey, &profile.arbiter_pubkey)? {
+            return Err(ChannelEscrowError::Policy("revocation status arbiter mismatch".into()));
+        }
+        if !same_key_identity(&self.insurer_pubkey, &profile.attestation.insurer_pubkey)? {
+            return Err(ChannelEscrowError::Policy("revocation status insurer does not match profile insurer".into()));
+        }
+        if self.revocation_digests.windows(2).any(|w| w[0] == w[1]) {
+            return Err(ChannelEscrowError::Policy("duplicate revocation digest in status".into()));
+        }
+        if self.as_of_unix > now_unix {
+            return Err(ChannelEscrowError::Policy("revocation status is from the future".into()));
+        }
+        if now_unix - self.as_of_unix > MAX_REVOCATION_STATUS_AGE_UNIX {
+            return Err(ChannelEscrowError::Policy("revocation status is stale".into()));
+        }
+        let ok = verify_ecdsa_der(&self.insurer_pubkey, &self.signing_digest(), &self.insurer_signature)
+            .map_err(ChannelEscrowError::InvalidSignature)?;
+        if !ok {
+            return Err(ChannelEscrowError::InvalidSignature("revocation status signature verification failed".into()));
+        }
+        Ok(())
+    }
+
+    pub fn matches_revocations(&self, revocations: &[ArbiterRevocation]) -> bool {
+        let mut d: Vec<[u8; 32]> = revocations.iter().map(|r| r.canonical_digest()).collect();
+        d.sort();
+        d.dedup();
+        let mut s = self.revocation_digests.clone();
+        s.sort();
+        s.dedup();
+        d == s
     }
 }
 
