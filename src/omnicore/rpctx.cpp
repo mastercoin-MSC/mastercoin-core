@@ -36,6 +36,7 @@
 #include <univalue.h>
 
 #include <stdint.h>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -381,15 +382,19 @@ static UniValue omni_sendnonfungible(const JSONRPCRequest& request)
     uint32_t propertyId = ParsePropertyId(request.params[2]);
     int64_t tokenStart = request.params[3].getInt<int64_t>(); // non-fungible tokens are always indivisible
     int64_t tokenEnd =  request.params[4].getInt<int64_t>();
-    int64_t uniqueTokenAmount = (tokenEnd - tokenStart)+1;
     std::string redeemAddress = (request.params.size() > 5 && !ParseText(request.params[5]).empty()) ? ParseOmniAddress(request.params[5]): "";
     int64_t referenceAmount = (request.params.size() > 6) ? ParseAmount(request.params[6], true): 0;
+
+    // Validate the range before computing (tokenEnd - tokenStart) + 1 so
+    // negative or inverted bounds cannot trigger signed integer overflow UB
+    // or reach balance/ownership checks with a negative token count.
+    RequireSaneNonFungibleRange(tokenStart, tokenEnd);
+    int64_t uniqueTokenAmount = (tokenEnd - tokenStart) + 1;
 
     // perform checks
     RequireExistingProperty(propertyId);
     RequireBalance(fromAddress, propertyId, uniqueTokenAmount);
     RequireNonFungibleTokenOwner(fromAddress, propertyId, tokenStart, tokenEnd);
-    RequireSaneNonFungibleRange(tokenStart, tokenEnd);
     RequireSaneReferenceAmount(referenceAmount);
 
     // create a payload for the transaction
@@ -530,8 +535,13 @@ static UniValue omni_sendtomany(const JSONRPCRequest& request)
     std::string fromAddress = ParseAddress(request.params[0]);
     uint32_t propertyId = ParsePropertyId(request.params[1]);
 
+    if (request.params[2].empty()) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Send-to-many mapping must not be empty");
+    }
+
     // first check, assuming one payload output
     RequireBoundedStmReceiverNumber(request.params[2].size() + 1);
+    RequireExistingProperty(propertyId);
 
     // ---
     // dry run to get positions for send-to-many outputs
@@ -540,22 +550,31 @@ static UniValue omni_sendtomany(const JSONRPCRequest& request)
     std::vector<std::string> receiverAddresses;
     std::vector<std::tuple<uint8_t, uint64_t>> outputValues;
 
-    uint64_t amountToSend = 0;
+    int64_t amountToSend = 0;
     size_t dummyOutputCount = 0;
 
     for (size_t idx = 0; idx < request.params[2].size(); idx++) {
         const UniValue& input = request.params[2][idx];
+        if (!input.isObject()) {
+            throw JSONRPCError(RPC_TYPE_ERROR, "Expected mapping entry object with \"address\" and \"amount\"");
+        }
         const UniValue& o = input.get_obj();
 
         const UniValue& uvOutput = find_value(o, "address");
         const UniValue& uvAmount = find_value(o, "amount");
+        if (!uvOutput.isStr() || !uvAmount.isStr()) {
+            throw JSONRPCError(RPC_TYPE_ERROR, "Mapping entry must contain string \"address\" and \"amount\"");
+        }
 
         std::string address = ParseOmniAddress(uvOutput);
-        uint64_t amount = ParseAmount(uvAmount, isPropertyDivisible(propertyId));
+        int64_t amount = ParseAmount(uvAmount, isPropertyDivisible(propertyId));
 
+        if (amount > std::numeric_limits<int64_t>::max() - amountToSend) {
+            throw JSONRPCError(RPC_TYPE_ERROR, "Total send-to-many amount exceeds maximum limit");
+        }
         amountToSend += amount;
         receiverAddresses.push_back(address);
-        outputValues.push_back(std::make_tuple(idx, amount)); // note, this would be an invalid position
+        outputValues.push_back(std::make_tuple(static_cast<uint8_t>(idx), static_cast<uint64_t>(amount))); // note, this would be an invalid position
 
         dummyOutputCount += 1;
     }
@@ -2271,9 +2290,21 @@ static UniValue omni_sendactivation(const JSONRPCRequest& request)
 
     // obtain parameters & info
     std::string fromAddress = ParseAddress(request.params[0]);
-    uint16_t featureId = request.params[1].getInt<int>();
-    uint32_t activationBlock = request.params[2].getInt<int>();
-    uint32_t minClientVersion = request.params[3].getInt<int>();
+    int64_t featureIdRaw = request.params[1].getInt<int64_t>();
+    int64_t activationBlockRaw = request.params[2].getInt<int64_t>();
+    int64_t minClientVersionRaw = request.params[3].getInt<int64_t>();
+    if (featureIdRaw < 0 || featureIdRaw > std::numeric_limits<uint16_t>::max()) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Feature identifier is out of range (0..65535)");
+    }
+    if (activationBlockRaw < 0 || activationBlockRaw > std::numeric_limits<uint32_t>::max()) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Activation block is out of range (0..4294967295)");
+    }
+    if (minClientVersionRaw < 0 || minClientVersionRaw > std::numeric_limits<uint32_t>::max()) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Minimum client version is out of range (0..4294967295)");
+    }
+    uint16_t featureId = static_cast<uint16_t>(featureIdRaw);
+    uint32_t activationBlock = static_cast<uint32_t>(activationBlockRaw);
+    uint32_t minClientVersion = static_cast<uint32_t>(minClientVersionRaw);
 
     // create a payload for the transaction
     std::vector<unsigned char> payload = CreatePayload_ActivateFeature(featureId, activationBlock, minClientVersion);
@@ -2323,7 +2354,11 @@ static UniValue omni_senddeactivation(const JSONRPCRequest& request)
 
     // obtain parameters & info
     std::string fromAddress = ParseAddress(request.params[0]);
-    uint16_t featureId = request.params[1].getInt<int64_t>();
+    int64_t featureIdRaw = request.params[1].getInt<int64_t>();
+    if (featureIdRaw < 0 || featureIdRaw > std::numeric_limits<uint16_t>::max()) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Feature identifier is out of range (0..65535)");
+    }
+    uint16_t featureId = static_cast<uint16_t>(featureIdRaw);
 
     // create a payload for the transaction
     std::vector<unsigned char> payload = CreatePayload_DeactivateFeature(featureId);

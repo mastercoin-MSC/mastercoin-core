@@ -193,6 +193,7 @@ BITCOIN_QT_H = \
   qt/lookupspdialog.h \
   qt/lookuptxdialog.h \
   qt/txhistorydialog.h \
+  qt/txhistorysortkey.h \
   qt/balancesdialog.h \
   qt/omnicore_init.h \
   qt/metadexdialog.h \

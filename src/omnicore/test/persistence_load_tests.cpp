@@ -112,4 +112,56 @@ BOOST_AUTO_TEST_CASE(mdexorders_garbage_field_fails_cleanly)
     fs::remove(path);
 }
 
+BOOST_AUTO_TEST_CASE(accepts_garbage_block_and_timelimit_fail_cleanly)
+{
+    // Previously nBlock and blocktimelimit used atoi(), silently decoding garbage to 0.
+    fs::path badBlock = WriteStateFile("13z1JFtDMGTYQvtMq5gs4LmCztK3rmEZga,1,148EFCFXbk2LrUhEHDfs9y3A5dJ4tttKVd,garbage,100000,100000,6,100000,11000,0000000000000000000000000000000000000000000000000000000000000000\n");
+    BOOST_CHECK_EQUAL(-1, LoadNoThrow(badBlock, FILETYPE_ACCEPTS));
+    fs::remove(badBlock);
+
+    fs::path badLimit = WriteStateFile("13z1JFtDMGTYQvtMq5gs4LmCztK3rmEZga,1,148EFCFXbk2LrUhEHDfs9y3A5dJ4tttKVd,299126,100000,100000,garbage,100000,11000,0000000000000000000000000000000000000000000000000000000000000000\n");
+    BOOST_CHECK_EQUAL(-1, LoadNoThrow(badLimit, FILETYPE_ACCEPTS));
+    fs::remove(badLimit);
+
+    fs::path overLimit = WriteStateFile("13z1JFtDMGTYQvtMq5gs4LmCztK3rmEZga,1,148EFCFXbk2LrUhEHDfs9y3A5dJ4tttKVd,299126,100000,100000,256,100000,11000,0000000000000000000000000000000000000000000000000000000000000000\n");
+    BOOST_CHECK_EQUAL(-1, LoadNoThrow(overLimit, FILETYPE_ACCEPTS));
+    fs::remove(overLimit);
+
+    // amountOriginal > INT64_MAX previously parsed as uint64_t and wrapped negative.
+    fs::path overAmount = WriteStateFile("13z1JFtDMGTYQvtMq5gs4LmCztK3rmEZga,1,148EFCFXbk2LrUhEHDfs9y3A5dJ4tttKVd,299126,100000,9223372036854775808,6,100000,11000,0000000000000000000000000000000000000000000000000000000000000000\n");
+    BOOST_CHECK_EQUAL(-1, LoadNoThrow(overAmount, FILETYPE_ACCEPTS));
+    fs::remove(overAmount);
+}
+
+BOOST_AUTO_TEST_CASE(uint8_narrowing_overflow_fields_fail_cleanly)
+{
+    // Offers blocktimelimit > 255
+    fs::path offerPath = WriteStateFile("13z1JFtDMGTYQvtMq5gs4LmCztK3rmEZga,299076,76375000,1,6415500,0,10000,256,0000000000000000000000000000000000000000000000000000000000000000\n");
+    BOOST_CHECK_EQUAL(-1, LoadNoThrow(offerPath, FILETYPE_OFFERS));
+    fs::remove(offerPath);
+
+    // Crowdsale early_bird / percentage > 255
+    fs::path crowdPath = WriteStateFile("13z1JFtDMGTYQvtMq5gs4LmCztK3rmEZga,3,100,1,123456,256,0,0,0\n");
+    BOOST_CHECK_EQUAL(-1, LoadNoThrow(crowdPath, FILETYPE_CROWDSALES));
+    fs::remove(crowdPath);
+
+    // MetaDEx subaction > 255
+    fs::path mdexPath = WriteStateFile("13z1JFtDMGTYQvtMq5gs4LmCztK3rmEZga,300000,100,1,100,2,256,0,0000000000000000000000000000000000000000000000000000000000000000,100\n");
+    BOOST_CHECK_EQUAL(-1, LoadNoThrow(mdexPath, FILETYPE_MDEXORDERS));
+    fs::remove(mdexPath);
+}
+
+BOOST_AUTO_TEST_CASE(crlf_blank_lines_and_globals_line_count)
+{
+    // Blank CRLF lines must be skipped cleanly instead of failing parsing.
+    fs::path crlfPath = WriteStateFile("\r\n3CwZ7FiQ4MqBenRdCkjjc41M5bnoKQGC2b=3:100,0,0,0\r\n\r\n");
+    BOOST_CHECK_EQUAL(0, LoadNoThrow(crlfPath, FILETYPE_BALANCES));
+    fs::remove(crlfPath);
+
+    // Empty globals file must fail closed instead of leaving globals uninitialized.
+    fs::path emptyGlobals = WriteStateFile("# empty\n");
+    BOOST_CHECK_EQUAL(-1, LoadNoThrow(emptyGlobals, FILETYPE_GLOBALS));
+    fs::remove(emptyGlobals);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
