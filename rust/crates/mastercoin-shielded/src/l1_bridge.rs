@@ -983,6 +983,19 @@ impl ThresholdPegoutSettlement {
     }
 }
 
+/// Outcome for one halted mint resolved by `reconcile_reorg_halt`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReconciledMint {
+    pub mint_key: String,
+    /// Actual active-chain height the deposit was verified at; `None` for
+    /// an explicit operator write-off.
+    pub block_height: Option<u64>,
+    /// Active-chain block hash pinned for `block_height`; `None` for a
+    /// write-off.
+    pub block_hash: Option<String>,
+    pub written_off: bool,
+}
+
 /// Automated Rust L1 Bridge Watcher connecting `omnicored` <-> `ShieldedPoolServer`.
 pub struct L1BridgeWatcher {
     pub rpc: OmniRpcClient,
@@ -1014,19 +1027,20 @@ pub struct L1BridgeWatcher {
     /// height as minted at the scanned tip — both fail closed (halt)
     /// rather than assuming an unattributed mint survived a reorg.
     pub minted_heights: BTreeMap<String, u64>,
+    /// Persisted active-chain block hash pinned to each minted deposit key
+    /// at mint/reconciliation time. A cleared mint may only resume payouts
+    /// once it has an entry here, so a later reorg of that block is
+    /// detectable across restarts even if the block is never rescanned.
+    pub minted_block_hashes: BTreeMap<String, String>,
     /// Minted deposit keys whose L1 block was orphaned by a reorg. Their
     /// shielded notes are unbacked; while this set is non-empty the bridge
     /// is halted (see `payouts_halted`).
     pub reversed_minted_txids: BTreeSet<String>,
-    /// Set only in memory by `clear_reorg_halt` after an operator clears a
-    /// reorg halt. Rollback removed the orphaned heights' stored hashes, so
-    /// the next scan cannot verify them against the active chain; this flag
-    /// lets that one rescan re-establish the hashes from the active chain
-    /// instead of failing closed on the hashes rollback deliberately
-    /// dropped. It is never persisted: a restart before the rescan loads
-    /// with the flag unset and halts fail-closed again (B-1), so the
-    /// operator must clear the halt again in the new process.
-    reorg_rescan_after_halt_clear: bool,
+    /// Minted keys an operator explicitly wrote off during reconciliation
+    /// (e.g. by burning/freezing an equal pool credit). Persisted so the
+    /// write-off survives restart; the key stays in `minted_txids` forever
+    /// and is exempt from reorg halts, so it can never mint twice.
+    pub written_off_minted_txids: BTreeSet<String>,
     pub pending_pegouts: Vec<PendingPegout>,
     /// Threshold BTC peg-out settlement intents and completed broadcasts (EXIT-M6).
     pub threshold_pegout_settlements: Vec<ThresholdPegoutSettlement>,
@@ -1079,8 +1093,9 @@ impl L1BridgeWatcher {
             last_scanned_height: None,
             minted_txids: BTreeSet::new(),
             minted_heights: BTreeMap::new(),
+            minted_block_hashes: BTreeMap::new(),
             reversed_minted_txids: BTreeSet::new(),
-            reorg_rescan_after_halt_clear: false,
+            written_off_minted_txids: BTreeSet::new(),
             pending_pegouts: Vec::new(),
             threshold_pegout_settlements: Vec::new(),
             in_flight_pegout: None,
@@ -1200,14 +1215,19 @@ impl L1BridgeWatcher {
         let raw = fs::read_to_string(path).map_err(|e| format!("read bridge state file: {e}"))?;
         let (
             last_h,
-            hashes,
+            mut hashes,
             minted,
             mut heights,
+            mut block_pins,
             mut reversed,
+            written_off,
             mut pegouts,
             settlements,
             in_flight,
         ) = parse_and_verify_bridge_state(&raw)?;
+        // Written-off keys stay in `minted_txids` permanently (enforced on
+        // save) and never halt again, whatever attribution they lack.
+        let minted: BTreeSet<String> = minted.union(&written_off).cloned().collect();
         // Fail-closed upgrade path: state files written before minted-height
         // tracking record mints only in `minted_txids`. The old binary saved
         // a mint immediately, but saved `last_scanned_height` only at the end
@@ -1223,7 +1243,7 @@ impl L1BridgeWatcher {
         // attributed to, so halt immediately.
         let unattributed: Vec<String> = minted
             .iter()
-            .filter(|k| !heights.contains_key(*k))
+            .filter(|k| !heights.contains_key(*k) && !written_off.contains(*k))
             .cloned()
             .collect();
         if !unattributed.is_empty() {
