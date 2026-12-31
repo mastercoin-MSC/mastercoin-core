@@ -126,13 +126,131 @@ class TestReserveVerify(unittest.TestCase):
         r = run_verify(self.snap_path, self.att_path, self.anchor_path, txp)
         self.assertEqual(r.returncode, 0, r.stderr)
 
+    ETH_ADDR = "0x" + "1" * 40
+    def _eth_raw_with_treasury(self, bal=100):
+        raw = copy.deepcopy(rv.load_json_strict(os.path.join(FIXTURES, "ethereum_raw.json")))
+        raw["treasury_calls"] = [{"address": self.ETH_ADDR, "response": {"jsonrpc": "2.0", "id": 10, "result": hex(bal)}}]
+        return raw
+    def _treasury_leaf(self, bal=100):
+        return rv.build_leaf("ethereum", self._eth_raw_with_treasury(bal), "ethereum_raw.json",
+                             "https://ethereum-rpc.publicnode.com", synthetic=True,
+                             treasury={"source": "test-input", "addresses": [self.ETH_ADDR]})
+    def _verify_with_eth(self, leaf, raw):
+        leaves = []
+        for chain in rv.CHAINS:
+            if chain == "ethereum":
+                leaves.append(leaf)
+            elif chain == "tron":
+                leaves.append(rv.build_leaf("tron", rv.load_json_strict(os.path.join(FIXTURES, "tron_raw.json")), "tron_raw.json", "https://api.trongrid.io", synthetic=True))
+            else:
+                leaves.append(rv.build_leaf("omni", None, None, None))
+        snap = rv.build_snapshot(sorted(leaves, key=lambda x: x["chain"]))
+        raws = {"ethereum_raw.json": raw, "tron_raw.json": rv.load_json_strict(os.path.join(FIXTURES, "tron_raw.json"))}
+        return snap, raws
+
     def test_treasury_derived(self):
-        raw = rv.load_json_strict(os.path.join(FIXTURES, "ethereum_raw.json"))
-        leaf = rv.build_leaf("ethereum", raw, "ethereum_raw.json", "fixture", synthetic=True,
-                             treasury={"source": "test-input", "addresses": ["0xabc"],
-                                       "balances_base_units": {"0xabc": "100"}})
+        leaf = self._treasury_leaf()
+        self.assertEqual(leaf["treasury"]["addresses"][0]["balance_base_units"], {"value": "100", "source": "chain"})
         self.assertEqual(leaf["treasury"]["authorized_minus_treasury_base_units"]["value"],
                          str(80277818764390610 - 100))
+        snap, raws = self._verify_with_eth(leaf, self._eth_raw_with_treasury())
+        self.assertTrue(rv.verify_snapshot(snap, raws))
+
+    def test_neg_user_supplied_treasury_balance_labelled_chain(self):
+        raw = rv.load_json_strict(os.path.join(FIXTURES, "ethereum_raw.json"))
+        with self.assertRaises(rv.VerifyError):
+            rv.build_leaf("ethereum", raw, "ethereum_raw.json", "fixture", synthetic=True,
+                          treasury={"source": "t", "addresses": [self.ETH_ADDR], "balances_base_units": {self.ETH_ADDR: "100"}})
+
+    def test_neg_altered_treasury_balance(self):
+        leaf = self._treasury_leaf()
+        leaf["treasury"]["addresses"][0]["balance_base_units"]["value"] = "101"
+        snap, raws = self._verify_with_eth(leaf, self._eth_raw_with_treasury())
+        with self.assertRaises(rv.VerifyError):
+            rv.verify_snapshot(snap, raws)
+
+    def test_neg_treasury_duplicates_case_and_invalid_and_missing_and_over_supply(self):
+        raw = self._eth_raw_with_treasury()
+        with self.assertRaises(rv.VerifyError):
+            rv.build_leaf("ethereum", raw, "x", "fixture", synthetic=True,
+                          treasury={"source": "t", "addresses": [self.ETH_ADDR, "0x" + "1" * 39 + "1".upper()] if False else [self.ETH_ADDR, self.ETH_ADDR.upper().replace("0X", "0x")]})
+        with self.assertRaises(rv.VerifyError):
+            rv.build_leaf("ethereum", raw, "x", "fixture", synthetic=True, treasury={"source": "t", "addresses": ["0xabc"]})
+        with self.assertRaises(rv.VerifyError):
+            rv.build_leaf("ethereum", rv.load_json_strict(os.path.join(FIXTURES, "ethereum_raw.json")), "x", "fixture", synthetic=True,
+                          treasury={"source": "t", "addresses": [self.ETH_ADDR]})
+        with self.assertRaises(rv.VerifyError):
+            self._treasury_leaf(bal=80277818764390610 + 1)
+
+    def test_omni_whole_number_and_property(self):
+        raw = {"property": {"result": {"propertyid": 31, "totaltokens": "123"}},
+               "blockcount": {"result": 100}, "blockhash": {"result": "ab" * 32}, "blockcount_after": {"result": 100}}
+        self.assertEqual(rv.parse_omni_raw(raw)["total_supply_base_units"], str(123 * 10 ** 8))
+        raw["property"]["result"]["propertyid"] = 32
+        with self.assertRaises(rv.VerifyError):
+            rv.parse_omni_raw(raw)
+
+    def test_neg_changed_tron_omni_block(self):
+        raw = copy.deepcopy(rv.load_json_strict(os.path.join(FIXTURES, "tron_raw.json")))
+        raw["block_after"]["block_header"]["raw_data"]["number"] += 1
+        with self.assertRaises(rv.VerifyError):
+            rv.parse_tron_raw(raw)
+        oraw = {"property": {"result": {"propertyid": 31, "totaltokens": "1.0"}},
+                "blockcount": {"result": 100}, "blockhash": {"result": "ab" * 32}, "blockcount_after": {"result": 101}}
+        with self.assertRaises(rv.VerifyError):
+            rv.parse_omni_raw(oraw)
+
+    def test_tron_visible_and_error_surface(self):
+        seen = []
+        block = {"blockID": "aa" * 32, "block_header": {"raw_data": {"number": 5, "timestamp": 1000}}}
+        def fake(url, payload, timeout=30):
+            seen.append((url, payload))
+            if url.endswith("getnowblock"):
+                return copy.deepcopy(block)
+            return {"constant_result": [hex(7)], "result": {"result": True}}
+        orig = rv._post_json
+        rv._post_json = fake
+        try:
+            raw, parsed = rv.read_tron("https://api.trongrid.io")
+        finally:
+            rv._post_json = orig
+        self.assertEqual(parsed["total_supply_base_units"], "7")
+        self.assertTrue(any(p.get("visible") is True for _, p in seen if "triggerconstantcontract" in _))
+        with self.assertRaises(rv.VerifyError) as cm:
+            rv.parse_tron_raw({"block": block, "total_supply_call": {"result": {"result": False, "code": "OTHER_ERROR", "message": "INVALID hex String"}}})
+        self.assertIn("INVALID hex String", str(cm.exception))
+
+    def test_historical_refetch_unsupported_tron_omni(self):
+        block = {"blockID": "aa" * 32, "block_header": {"raw_data": {"number": 100, "timestamp": 1000}}}
+        orig = rv._post_json
+        rv._post_json = lambda url, payload, timeout=30: copy.deepcopy(block)
+        try:
+            with self.assertRaises(rv.VerifyError) as cm:
+                rv.read_tron("https://api.trongrid.io", height=99)
+            self.assertIn("historical refetch unsupported", str(cm.exception))
+        finally:
+            rv._post_json = orig
+        def fake_omni(url, payload, timeout=30):
+            return {"result": 100}
+        rv._post_json = fake_omni
+        try:
+            with self.assertRaises(rv.VerifyError) as cm:
+                rv.read_omni("http://127.0.0.1:8332", height=99)
+            self.assertIn("historical refetch unsupported", str(cm.exception))
+            # recorded height is not overwritten: live read at tip returns tip height
+        finally:
+            rv._post_json = orig
+
+    def test_neg_provenance_source_and_synthetic(self):
+        leaf = self._treasury_leaf()
+        snap, raws = self._verify_with_eth(leaf, self._eth_raw_with_treasury())
+        bad = copy.deepcopy(raws); bad["ethereum_raw.json"]["_meta"]["source"] = "input"
+        with self.assertRaises(rv.VerifyError):
+            rv.verify_snapshot(snap, bad)
+        leaf2 = self._treasury_leaf(); leaf2["synthetic_fixture"]["value"] = False
+        snap2, raws2 = self._verify_with_eth(leaf2, self._eth_raw_with_treasury())
+        with self.assertRaises(rv.VerifyError):
+            rv.verify_snapshot(snap2, raws2)
 
     def test_published_comparison_unexplained(self):
         leaves = self.snap["leaves"]

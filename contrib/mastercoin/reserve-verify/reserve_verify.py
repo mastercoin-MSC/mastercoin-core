@@ -94,10 +94,75 @@ def merkle_root(leaves) -> str:
         level = nxt
     return level[0].hex()
 
+BALANCEOF_SELECTOR = "0x70a08231"
+MAX_READ_ATTEMPTS = 3
+_B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
 def field(value, source):
     if source not in ALLOWED_SOURCES:
         raise VerifyError(f"invalid source label {source!r}")
     return {"value": value, "source": source}
+
+def _is_eth_address(addr):
+    return isinstance(addr, str) and len(addr) == 42 and addr[:2] == "0x" and all(c in "0123456789abcdefABCDEF" for c in addr[2:])
+
+def _is_tron_address(addr):
+    if not isinstance(addr, str):
+        return False
+    if addr.startswith("T") and len(addr) == 34 and all(c in _B58 for c in addr):
+        return True
+    # hex Tron address: 41 + 20 bytes
+    return len(addr) == 42 and addr[:2].lower() == "41" and all(c in "0123456789abcdefABCDEF" for c in addr)
+
+def _is_omni_address(addr):
+    if not isinstance(addr, str) or not (26 <= len(addr) <= 62):
+        return False
+    if addr.startswith(("bc1", "tb1")):
+        return all(c in "qpzry9x8gf2tvdw0s3jn54khce6mua7l" for c in addr[3:].lower()) and addr == addr.lower() or addr == addr.upper()
+    return all(c in _B58 for c in addr)
+
+def validate_address(chain, addr):
+    ok = {"ethereum": _is_eth_address, "tron": _is_tron_address, "omni": _is_omni_address}[chain](addr) if chain in CHAINS else False
+    if not ok:
+        raise VerifyError(f"invalid {chain} treasury address: {addr!r}")
+    return addr.strip() if isinstance(addr, str) else addr
+
+def normalize_address(chain, addr):
+    """Key for duplicate detection where case-insensitive forms are equivalent."""
+    if not isinstance(addr, str):
+        return addr
+    a = addr.strip()
+    if chain == "ethereum":
+        return a.lower()
+    if chain == "tron" and len(a) == 42 and all(c in "0123456789abcdefABCDEF" for c in a):
+        return a.lower()
+    if chain == "omni" and a.lower().startswith(("bc1", "tb1")):
+        return a.lower()
+    return a
+
+def validate_treasury_input(chain, treasury):
+    """Treasury input may contain only a source and an address list. No balances."""
+    if not isinstance(treasury, dict):
+        raise VerifyError("treasury input must be an object with source and addresses")
+    extra = set(treasury) - {"source", "addresses"}
+    if extra:
+        raise VerifyError(f"treasury input must contain only source and addresses (balances are read from chain); rejected keys: {sorted(extra)}")
+    source = treasury.get("source")
+    if not isinstance(source, str) or not source.strip():
+        raise VerifyError("treasury input missing source")
+    addrs = treasury.get("addresses")
+    if not isinstance(addrs, list) or not addrs:
+        raise VerifyError("treasury input addresses must be a non-empty list")
+    seen = set()
+    out = []
+    for addr in addrs:
+        validate_address(chain, addr)
+        key = normalize_address(chain, addr)
+        if key in seen:
+            raise VerifyError(f"duplicate treasury address: {addr}")
+        seen.add(key)
+        out.append(addr.strip())
+    return {"source": source, "addresses": out}
 
 # ---------------------------------------------------------------- raw parsers
 def _rpc_result(raw, key):
@@ -124,26 +189,45 @@ def parse_ethereum_raw(raw):
             "block_time": int(block["timestamp"], 16) if block.get("timestamp") else None,
             "total_supply_base_units": str(total)}
 
-def parse_tron_raw(raw):
-    # TronGrid-style: block may be {blockID, block_header:{raw_data:{number,...}}}
-    block = raw.get("block")
-    if isinstance(block, dict) and "result" in block:
+def _tron_surface_error(obj, what="tron call"):
+    """Raise with the endpoint's own error text if a Tron response is an error."""
+    if not isinstance(obj, dict):
+        return
+    if obj.get("Error"):
+        raise VerifyError(f"{what}: endpoint error: {obj['Error']}")
+    res = obj.get("result")
+    if isinstance(res, dict) and res.get("result") is False:
+        raise VerifyError(f"{what}: endpoint error: {res.get('code', 'OTHER_ERROR')}: {res.get('message', '')}")
+    if obj.get("code") and obj.get("code") not in ("SUCCESS",):
+        raise VerifyError(f"{what}: endpoint error: {obj.get('code')}: {obj.get('message', '')}")
+
+def _tron_block_parts(block):
+    if isinstance(block, dict) and "result" in block and isinstance(block["result"], dict):
         block = block["result"]
+    if not isinstance(block, dict):
+        raise VerifyError("tron raw block not an object")
+    try:
+        return int(block["block_header"]["raw_data"]["number"]), block["blockID"], block["block_header"]["raw_data"].get("timestamp")
+    except Exception as exc:
+        raise VerifyError(f"tron raw block shape invalid: {exc}") from exc
+
+def parse_tron_raw(raw):
+    _tron_surface_error(raw.get("total_supply_call"), "tron totalSupply call")
+    block = raw.get("block")
     call = raw.get("total_supply_call")
     if isinstance(call, dict) and isinstance(call.get("result"), dict) and "constant_result" in call["result"]:
         call = call["result"]
-    if not isinstance(block, dict) or not isinstance(call, dict):
+    if not isinstance(call, dict):
         raise VerifyError("tron raw missing block/call objects")
-    try:
-        height = int(block["block_header"]["raw_data"]["number"])
-        block_id = block["blockID"]
-    except Exception as exc:
-        raise VerifyError(f"tron raw block shape invalid: {exc}") from exc
+    height, block_id, ts = _tron_block_parts(block)
+    if raw.get("block_after") is not None:
+        h2, id2, _ = _tron_block_parts(raw["block_after"])
+        if h2 != height or id2 != block_id:
+            raise VerifyError("tron block changed between reads (tip moved during read)")
     results = call.get("constant_result") or []
     if not results:
         raise VerifyError("tron raw missing constant_result")
     total = int(results[0], 16)
-    ts = block["block_header"]["raw_data"].get("timestamp")
     return {"chain": "tron", "block_height": height, "block_hash": block_id,
             "block_time": int(ts) // 1000 if ts else None,
             "total_supply_base_units": str(total)}
@@ -154,16 +238,90 @@ def parse_omni_raw(raw):
     block_hash = _rpc_result(raw, "blockhash")
     if not isinstance(prop, dict):
         raise VerifyError("omni raw property not an object")
-    # totaltokens is a decimal string in Omni (8 decimals for divisible property 31)
+    if prop.get("propertyid") is not None and int(prop["propertyid"]) != OMNI_PROPERTY:
+        raise VerifyError(f"omni raw property is {prop.get('propertyid')}, expected {OMNI_PROPERTY}")
+    if raw.get("blockcount_after") is not None:
+        after = _rpc_result(raw, "blockcount_after")
+        if int(after) != int(height):
+            raise VerifyError("omni blockcount changed between reads (tip moved during read)")
+    # totaltokens are token units (8 decimals for divisible property 31), including
+    # whole numbers with no decimal point: "123" means 123 tokens, not 123 base units.
     total_raw = prop.get("totaltokens")
-    if isinstance(total_raw, str) and "." in total_raw:
+    if isinstance(total_raw, bool) or isinstance(total_raw, float):
+        raise VerifyError("omni totaltokens: float/bool rejected")
+    if isinstance(total_raw, int):
+        total = total_raw * (10 ** 8)
+    elif isinstance(total_raw, str):
         total = parse_decimal_to_base_units(total_raw, 8, "omni totaltokens")
     else:
-        total = parse_amount(total_raw, "omni totaltokens")
-    if int(height) < 0:
-        raise VerifyError("omni blockcount negative")
+        raise VerifyError("omni totaltokens: expected decimal string")
+    if total < 0 or int(height) < 0:
+        raise VerifyError("omni blockcount/total negative")
     return {"chain": "omni", "block_height": int(height), "block_hash": block_hash,
             "block_time": None, "total_supply_base_units": str(total)}
+
+def _b58decode(text):
+    n = 0
+    for c in text:
+        n = n * 58 + _B58.index(c)
+    raw = n.to_bytes((n.bit_length() + 7) // 8, "big") if n else b""
+    pad = len(text) - len(text.lstrip("1"))
+    return b"\x00" * pad + raw
+
+def _tron_abi_address(addr):
+    """ABI-encode a Tron address argument as 32-byte hex (no 0x)."""
+    if addr.startswith("T"):
+        raw = _b58decode(addr)  # 0x41 + 20 bytes + 4-byte checksum
+        if len(raw) < 21:
+            raise VerifyError(f"invalid tron address {addr!r}")
+        body = raw[:21]
+        return (b"\x00" * 11 + body[1:]).hex() if body[:1] == b"\x41" else (b"\x00" * 12 + body[-20:]).hex()
+    if len(addr) == 42 and all(c in "0123456789abcdefABCDEF" for c in addr):
+        return (b"\x00" * 11 + bytes.fromhex(addr)[1:]).hex() if addr[:2].lower() == "41" else (b"\x00" * 12 + bytes.fromhex(addr)).hex()
+    raise VerifyError(f"invalid tron address {addr!r}")
+
+def parse_treasury_balances(chain, raw, addresses):
+    """Recompute treasury balances from saved raw chain responses. Returns {address: str}."""
+    calls = raw.get("treasury_calls") if isinstance(raw, dict) else None
+    if not isinstance(calls, list):
+        raise VerifyError(f"{chain}: treasury balances requested but no saved raw treasury_calls (chain read missing)")
+    by_norm = {}
+    for entry in calls:
+        if not isinstance(entry, dict) or "address" not in entry or "response" not in entry:
+            raise VerifyError(f"{chain}: treasury_calls entry missing address/response")
+        addr, resp = entry["address"], entry["response"]
+        validate_address(chain, addr)
+        key = normalize_address(chain, addr)
+        if key in by_norm:
+            raise VerifyError(f"{chain}: duplicate treasury call for {addr}")
+        if chain == "ethereum":
+            result = _rpc_result({"x": resp}, "x")
+            if not isinstance(result, str):
+                raise VerifyError("ethereum treasury balance result not hex string")
+            bal = int(result, 16)
+        elif chain == "tron":
+            _tron_surface_error(resp, f"tron balanceOf call for {addr}")
+            c = resp.get("result") if isinstance(resp, dict) and isinstance(resp.get("result"), dict) and "constant_result" in resp["result"] else resp
+            results = (c or {}).get("constant_result") or []
+            if not results:
+                raise VerifyError(f"tron treasury balance for {addr} missing constant_result")
+            bal = int(results[0], 16)
+        elif chain == "omni":
+            result = _rpc_result({"x": resp}, "x")
+            if not isinstance(result, dict) or "balance" not in result:
+                raise VerifyError(f"omni treasury balance for {addr} missing balance")
+            b = result["balance"]
+            bal = b * (10 ** 8) if isinstance(b, int) and not isinstance(b, bool) else parse_decimal_to_base_units(b, 8, "omni treasury balance") if isinstance(b, str) else (_ for _ in ()).throw(VerifyError("omni treasury balance type rejected"))
+        else:
+            raise VerifyError(chain)
+        by_norm[key] = (addr, str(bal))
+    out = {}
+    for addr in addresses:
+        key = normalize_address(chain, addr)
+        if key not in by_norm:
+            raise VerifyError(f"{chain}: treasury address {addr} has no saved chain-read balance (missing balance)")
+        out[addr] = by_norm[key][1]
+    return out
 
 PARSERS = {"ethereum": parse_ethereum_raw, "tron": parse_tron_raw, "omni": parse_omni_raw}
 
@@ -171,6 +329,8 @@ def build_leaf(chain, raw, raw_ref, endpoint, synthetic=False, treasury=None):
     if chain not in CHAINS:
         raise VerifyError(f"unknown chain {chain}")
     if raw is None:
+        if treasury:
+            raise VerifyError(f"{chain}: treasury balances cannot be labelled chain without a chain read (chain NOT READ)")
         leaf = {
             "leaf_type": "chain_supply", "chain": chain,
             "read_status": field("NOT READ", "input"),
@@ -203,20 +363,22 @@ def build_leaf(chain, raw, raw_ref, endpoint, synthetic=False, treasury=None):
     elif chain == "omni":
         leaf["property_id"] = field(OMNI_PROPERTY, "input")
     if treasury:
-        # treasury: {"source": str, "addresses": [...], "balances_base_units": {addr: str}}
-        balances = treasury.get("balances_base_units") or {}
+        # Treasury input holds only the address list and its source. Every balance
+        # is recomputed here from the saved raw chain responses in `raw`.
+        t = validate_treasury_input(chain, treasury)
+        balances = parse_treasury_balances(chain, raw, t["addresses"])
         total_treasury = 0
         recorded = []
-        for addr in treasury.get("addresses") or []:
-            if addr not in balances:
-                raise VerifyError(f"treasury address {addr} has no chain-read balance")
+        for addr in t["addresses"]:
             bal = parse_amount(balances[addr], "treasury balance")
             total_treasury += bal
             recorded.append({"address": field(addr, "input"),
                              "balance_base_units": field(str(bal), "chain")})
         total_supply = parse_amount(parsed["total_supply_base_units"])
+        if total_treasury > total_supply:
+            raise VerifyError(f"{chain}: treasury total {total_treasury} exceeds total supply {total_supply}")
         leaf["treasury"] = {
-            "source": field(treasury.get("source", ""), "input"),
+            "source": field(t["source"], "input"),
             "addresses": recorded,
             "treasury_total_base_units": field(str(total_treasury), "chain"),
             "authorized_minus_treasury_base_units": field(str(total_supply - total_treasury), "chain"),
@@ -298,26 +460,107 @@ def read_ethereum(endpoint, height=None):
     parsed = parse_ethereum_raw(raw)  # fails if hash changed
     return raw, parsed
 
+def _eth_call(endpoint, data, block_tag, call_id=2):
+    return _post_json(endpoint, {"jsonrpc": "2.0", "id": call_id, "method": "eth_call",
+                                 "params": [{"to": ETH_USDT, "data": data}, block_tag]})
+
+def read_ethereum_treasury(endpoint, addresses, height):
+    if height is None:
+        raise VerifyError("ethereum treasury read requires the recorded block height")
+    tag = hex(int(height))
+    calls = []
+    for addr in addresses:
+        validate_address("ethereum", addr)
+        data = BALANCEOF_SELECTOR + "0" * 24 + addr[2:].lower()
+        calls.append({"address": addr, "response": _eth_call(endpoint, data, tag, 10)})
+    return calls
+
 def read_tron(endpoint, height=None):
     base = endpoint.rstrip("/")
-    if height is None:
+    last_exc = None
+    for _attempt in range(MAX_READ_ATTEMPTS):
         block = _post_json(base + "/wallet/getnowblock", {})
-    else:
-        block = _post_json(base + "/wallet/getblockbynum", {"num": int(height)})
-    call = _post_json(base + "/wallet/triggerconstantcontract", {
-        "owner_address": "T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb", "contract_address": TRON_USDT, "function_selector": "totalSupply()", "parameter": ""})
-    raw = {"block": block, "total_supply_call": call}
-    return raw, parse_tron_raw(raw)
+        cur_height, _, _ = _tron_block_parts(block)
+        if height is not None and int(height) != cur_height:
+            raise VerifyError(f"tron historical refetch unsupported: requested height {height} but current tip is {cur_height}; triggerconstantcontract reads current state only, so current state cannot be compared to the recorded block")
+        call = _post_json(base + "/wallet/triggerconstantcontract", {
+            "owner_address": "T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb", "contract_address": TRON_USDT,
+            "function_selector": "totalSupply()", "parameter": "", "visible": True})
+        _tron_surface_error(call, "tron totalSupply call")
+        block_after = _post_json(base + "/wallet/getnowblock", {})
+        raw = {"block": block, "total_supply_call": call, "block_after": block_after}
+        try:
+            return raw, parse_tron_raw(raw)
+        except VerifyError as exc:
+            if "changed between reads" not in str(exc):
+                raise
+            last_exc = exc
+    raise VerifyError(f"tron block kept changing after {MAX_READ_ATTEMPTS} attempts: {last_exc}")
+
+def read_tron_treasury(endpoint, addresses, height=None):
+    base = endpoint.rstrip("/")
+    last_exc = None
+    for _attempt in range(MAX_READ_ATTEMPTS):
+        block = _post_json(base + "/wallet/getnowblock", {})
+        cur_height, _, _ = _tron_block_parts(block)
+        if height is not None and int(height) != cur_height:
+            raise VerifyError(f"tron historical refetch unsupported: requested height {height} but current tip is {cur_height}; triggerconstantcontract reads current state only")
+        calls = []
+        for addr in addresses:
+            validate_address("tron", addr)
+            resp = _post_json(base + "/wallet/triggerconstantcontract", {
+                "owner_address": "T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb", "contract_address": TRON_USDT,
+                "function_selector": "balanceOf(address)", "parameter": _tron_abi_address(addr), "visible": True})
+            _tron_surface_error(resp, f"tron balanceOf call for {addr}")
+            calls.append({"address": addr, "response": resp})
+        block_after = _post_json(base + "/wallet/getnowblock", {})
+        h2, id2, _ = _tron_block_parts(block_after)
+        h1, id1, _ = _tron_block_parts(block)
+        if (h2, id2) != (h1, id1):
+            last_exc = VerifyError("tron block changed between reads (tip moved during read)")
+            continue
+        return calls
+    raise VerifyError(f"tron block kept changing after {MAX_READ_ATTEMPTS} attempts: {last_exc}")
 
 def read_omni(endpoint, height=None):
     def rpc(method, params):
         return _post_json(endpoint, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
-    count = rpc("getblockcount", [])
-    h = int(count["result"]) if height is None else int(height)
-    raw = {"property": rpc("omni_getproperty", [OMNI_PROPERTY]),
-           "blockcount": {"result": h},
-           "blockhash": rpc("getblockhash", [h])}
-    return raw, parse_omni_raw(raw)
+    last_exc = None
+    for _attempt in range(MAX_READ_ATTEMPTS):
+        count = rpc("getblockcount", [])
+        h = int(count["result"])  # actual tip; never overwritten with a requested height
+        if height is not None and int(height) != h:
+            raise VerifyError(f"omni historical refetch unsupported: requested height {height} but current tip is {h}; omni_getproperty reads current tip state only, so current state cannot be compared to the recorded block")
+        raw = {"property": rpc("omni_getproperty", [OMNI_PROPERTY]),
+               "blockcount": {"result": h},
+               "blockhash": rpc("getblockhash", [h]),
+               "blockcount_after": rpc("getblockcount", [])}
+        try:
+            return raw, parse_omni_raw(raw)
+        except VerifyError as exc:
+            if "changed between reads" not in str(exc):
+                raise
+            last_exc = exc
+    raise VerifyError(f"omni block kept changing after {MAX_READ_ATTEMPTS} attempts: {last_exc}")
+
+def read_omni_treasury(endpoint, addresses, height=None):
+    def rpc(method, params):
+        return _post_json(endpoint, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+    last_exc = None
+    for _attempt in range(MAX_READ_ATTEMPTS):
+        h = int(rpc("getblockcount", [])["result"])
+        if height is not None and int(height) != h:
+            raise VerifyError(f"omni historical refetch unsupported: requested height {height} but current tip is {h}; omni_getbalance reads current tip state only")
+        calls = []
+        for addr in addresses:
+            validate_address("omni", addr)
+            calls.append({"address": addr, "response": rpc("omni_getbalance", [addr, OMNI_PROPERTY])})
+        h_after = int(rpc("getblockcount", [])["result"])
+        if h_after != h:
+            last_exc = VerifyError("omni blockcount changed between reads (tip moved during read)")
+            continue
+        return calls
+    raise VerifyError(f"omni block kept changing after {MAX_READ_ATTEMPTS} attempts: {last_exc}")
 
 def refetch_leaf(leaf, endpoints):
     chain = leaf["chain"]
@@ -330,15 +573,29 @@ def refetch_leaf(leaf, endpoints):
     if chain == "ethereum":
         _, parsed = read_ethereum(ep, height)
     elif chain == "tron":
-        _, parsed = read_tron(ep, height)
+        _, parsed = read_tron(ep, height)  # raises clear error on historical height
     elif chain == "omni":
-        _, parsed = read_omni(ep, height)
+        _, parsed = read_omni(ep, height)  # raises clear error on historical height
     else:
         raise VerifyError(chain)
     if parsed["block_hash"] != leaf["block_hash"]["value"]:
         raise VerifyError(f"--refetch {chain}: block hash mismatch at height {height}")
     if parsed["total_supply_base_units"] != leaf["total_supply_base_units"]["value"]:
         raise VerifyError(f"--refetch {chain}: total supply mismatch at height {height}")
+    treasury = leaf.get("treasury")
+    if treasury:
+        addrs = [x["address"]["value"] for x in treasury["addresses"]]
+        if chain == "ethereum":
+            calls = read_ethereum_treasury(ep, addrs, height)
+        elif chain == "tron":
+            calls = read_tron_treasury(ep, addrs, height)
+        else:
+            calls = read_omni_treasury(ep, addrs, height)
+        fresh = parse_treasury_balances(chain, {"treasury_calls": calls}, addrs)
+        for entry in treasury["addresses"]:
+            addr = entry["address"]["value"]
+            if fresh.get(addr) != entry["balance_base_units"]["value"]:
+                raise VerifyError(f"--refetch {chain}: treasury balance mismatch for {addr} at height {height}")
 
 # ---------------------------------------------------------------- secp256k1 / BIP340 (pure python, stdlib)
 _P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
@@ -568,23 +825,68 @@ def verify_snapshot(snapshot, raw_by_ref: dict, attestation=None, anchor_bytes=N
         if bh is not None and (isinstance(bh, bool) or not isinstance(bh, int)): raise VerifyError("block_height must be int or null")
         # chain-labelled values must match saved raw response
         if leaf["read_status"]["value"] == "READ":
+            if leaf["read_status"]["source"] != "chain": raise VerifyError(f"{leaf['chain']}: READ read_status must be labelled chain")
             ref = leaf["raw_response_ref"]["value"]
             raw = raw_by_ref.get(ref)
             if raw is None: raise VerifyError(f"{leaf['chain']}: saved raw response {ref} missing")
             parsed = PARSERS[leaf["chain"]](raw)
-            # raw metadata consistency (height/hash recorded next to raw)
+            # Provenance: raw must carry _meta with source exactly "chain".
             meta = raw.get("_meta") if isinstance(raw, dict) else None
-            if meta:
-                if meta.get("height") != parsed["block_height"]: raise VerifyError(f"{leaf['chain']}: raw _meta height does not match raw block height")
-                if meta.get("hash") != parsed["block_hash"]: raise VerifyError(f"{leaf['chain']}: raw _meta hash does not match raw block hash (block hash not matching height)")
+            if not isinstance(meta, dict): raise VerifyError(f"{leaf['chain']}: raw response missing _meta provenance")
+            if meta.get("source") != "chain": raise VerifyError(f"{leaf['chain']}: raw _meta.source is {meta.get('source')!r}, not 'chain' (unconfirmed/user input must not be labelled chain)")
+            if meta.get("height") != parsed["block_height"]: raise VerifyError(f"{leaf['chain']}: raw _meta height does not match raw block height")
+            if meta.get("hash") != parsed["block_hash"]: raise VerifyError(f"{leaf['chain']}: raw _meta hash does not match raw block hash (block hash not matching height)")
+            if "endpoint" in meta and leaf["endpoint"]["value"] != meta["endpoint"]: raise VerifyError(f"{leaf['chain']}: leaf endpoint does not match raw _meta endpoint")
+            # Synthetic flag must agree with raw data.
+            syn = leaf.get("synthetic_fixture")
+            if not isinstance(syn, dict) or syn.get("source") != "input" or "value" not in syn:
+                raise VerifyError(f"{leaf['chain']}: READ leaf missing synthetic_fixture label")
+            if bool(syn["value"]) != bool(meta.get("synthetic", False)):
+                raise VerifyError(f"{leaf['chain']}: synthetic flag disagrees with raw data (leaf {syn['value']!r} vs raw synthetic {meta.get('synthetic')!r})")
             if leaf["block_height"]["source"] != "chain" or leaf["block_hash"]["source"] != "chain" or leaf["total_supply_base_units"]["source"] != "chain":
                 raise VerifyError(f"{leaf['chain']}: READ leaf fields must be labelled chain")
+            if leaf["endpoint"]["source"] != "input" or leaf["raw_response_ref"]["source"] != "input":
+                raise VerifyError(f"{leaf['chain']}: endpoint/raw_response_ref must be labelled input, not chain")
             if parsed["block_height"] != bh: raise VerifyError(f"{leaf['chain']}: block height mismatch vs raw (leaf {bh} != raw {parsed['block_height']})")
             if parsed["block_hash"] != leaf["block_hash"]["value"]: raise VerifyError(f"{leaf['chain']}: block hash mismatch vs raw")
             if parsed["total_supply_base_units"] != leaf["total_supply_base_units"]["value"]:
                 raise VerifyError(f"{leaf['chain']}: chain-labelled total supply does not match saved raw chain response (tether-published figure in chain field?)")
+            # Treasury: recompute every balance and derived value from saved raw data.
+            if "treasury" in leaf:
+                treas = leaf["treasury"]
+                if not isinstance(treas, dict): raise VerifyError(f"{leaf['chain']}: treasury not an object")
+                for fname in ("source", "treasury_total_base_units", "authorized_minus_treasury_base_units"):
+                    _check_field(treas, fname)
+                if treas["source"]["source"] != "input": raise VerifyError(f"{leaf['chain']}: treasury source must be labelled input")
+                if treas["treasury_total_base_units"]["source"] != "chain" or treas["authorized_minus_treasury_base_units"]["source"] != "chain":
+                    raise VerifyError(f"{leaf['chain']}: treasury derived totals must be labelled chain")
+                entries = treas.get("addresses")
+                if not isinstance(entries, list) or not entries: raise VerifyError(f"{leaf['chain']}: treasury addresses missing")
+                addrs, seen = [], set()
+                for e in entries:
+                    _check_field(e, "address"); _check_field(e, "balance_base_units")
+                    if e["address"]["source"] != "input": raise VerifyError(f"{leaf['chain']}: treasury address must be labelled input")
+                    if e["balance_base_units"]["source"] != "chain": raise VerifyError(f"{leaf['chain']}: treasury balance must be labelled chain")
+                    validate_address(leaf["chain"], e["address"]["value"])
+                    key = normalize_address(leaf["chain"], e["address"]["value"])
+                    if key in seen: raise VerifyError(f"{leaf['chain']}: duplicate treasury address {e['address']['value']}")
+                    seen.add(key); addrs.append(e["address"]["value"])
+                recomputed = parse_treasury_balances(leaf["chain"], raw, addrs)
+                total_t = 0
+                for e in entries:
+                    addr = e["address"]["value"]
+                    if recomputed.get(addr) != e["balance_base_units"]["value"]:
+                        raise VerifyError(f"{leaf['chain']}: treasury balance for {addr} does not match saved raw chain response (altered/user-supplied balance?)")
+                    total_t += parse_amount(e["balance_base_units"]["value"], "treasury balance")
+                supply = parse_amount(parsed["total_supply_base_units"])
+                if total_t > supply: raise VerifyError(f"{leaf['chain']}: treasury total exceeds total supply")
+                if treas["treasury_total_base_units"]["value"] != str(total_t): raise VerifyError(f"{leaf['chain']}: treasury total does not match recomputed balances")
+                if treas["authorized_minus_treasury_base_units"]["value"] != str(supply - total_t): raise VerifyError(f"{leaf['chain']}: authorized_minus_treasury does not match recomputed value")
         elif leaf["read_status"]["value"] == "NOT READ":
+            if "treasury" in leaf: raise VerifyError(f"{leaf['chain']}: NOT READ leaf must not carry treasury balances labelled chain")
             if leaf["total_supply_base_units"]["value"] is not None: raise VerifyError(f"{leaf['chain']}: NOT READ leaf must have null total")
+            for name in ("read_status", "block_height", "block_hash", "total_supply_base_units"):
+                if leaf[name]["source"] != "input": raise VerifyError(f"{leaf['chain']}: NOT READ field {name} must be labelled input, not chain")
         else:
             raise VerifyError(f"{leaf['chain']}: read_status must be READ or NOT READ")
     if merkle_root(leaves) != snapshot.get("merkle_root"): raise VerifyError("Merkle root mismatch (leaf tampered/added/removed?)")
@@ -642,24 +944,41 @@ def cmd_snapshot(args):
                 leaves.append(build_leaf(chain, raw, rawname, meta.get("endpoint", "fixture"), synthetic=synthetic,
                                          treasury=treasury_all.get(chain)))
             else:
+                if treasury_all.get(chain):
+                    raise VerifyError(f"{chain}: treasury input supplied but chain is NOT READ in fixture mode; treasury balances cannot be labelled chain")
                 leaves.append(build_leaf(chain, None, None, None))
     else:
-        # live reads
+        # live reads: every chain-labelled value, treasury balances included, is
+        # read from chain and the raw responses are saved with the snapshot.
         eth_ep, tron_ep = args.eth_endpoint, args.tron_endpoint
-        raw, _ = read_ethereum(eth_ep); write_canonical(os.path.join(rawdir, "ethereum_raw.json"),
-            dict(raw, _meta={"endpoint": eth_ep, "height": parse_ethereum_raw(raw)["block_height"], "hash": parse_ethereum_raw(raw)["block_hash"], "source": "chain", "synthetic": False}))
+        raw, parsed = read_ethereum(eth_ep)
+        if treasury_all.get("ethereum"):
+            t = validate_treasury_input("ethereum", treasury_all["ethereum"])
+            raw["treasury_calls"] = read_ethereum_treasury(eth_ep, t["addresses"], parsed["block_height"])
+        write_canonical(os.path.join(rawdir, "ethereum_raw.json"),
+            dict(raw, _meta={"endpoint": eth_ep, "height": parsed["block_height"], "hash": parsed["block_hash"], "source": "chain", "synthetic": False}))
         raw_files.append("raw/ethereum_raw.json")
         leaves.append(build_leaf("ethereum", raw, "ethereum_raw.json", eth_ep, treasury=treasury_all.get("ethereum")))
-        raw, _ = read_tron(tron_ep); write_canonical(os.path.join(rawdir, "tron_raw.json"),
-            dict(raw, _meta={"endpoint": tron_ep, "height": parse_tron_raw(raw)["block_height"], "hash": parse_tron_raw(raw)["block_hash"], "source": "chain", "synthetic": False}))
+        raw, parsed = read_tron(tron_ep)
+        if treasury_all.get("tron"):
+            t = validate_treasury_input("tron", treasury_all["tron"])
+            raw["treasury_calls"] = read_tron_treasury(tron_ep, t["addresses"], parsed["block_height"])
+        write_canonical(os.path.join(rawdir, "tron_raw.json"),
+            dict(raw, _meta={"endpoint": tron_ep, "height": parsed["block_height"], "hash": parsed["block_hash"], "source": "chain", "synthetic": False}))
         raw_files.append("raw/tron_raw.json")
         leaves.append(build_leaf("tron", raw, "tron_raw.json", tron_ep, treasury=treasury_all.get("tron")))
         if args.omni_endpoint:
-            raw, _ = read_omni(args.omni_endpoint); write_canonical(os.path.join(rawdir, "omni_raw.json"),
-                dict(raw, _meta={"endpoint": args.omni_endpoint, "height": parse_omni_raw(raw)["block_height"], "hash": parse_omni_raw(raw)["block_hash"], "source": "chain", "synthetic": False}))
+            raw, parsed = read_omni(args.omni_endpoint)
+            if treasury_all.get("omni"):
+                t = validate_treasury_input("omni", treasury_all["omni"])
+                raw["treasury_calls"] = read_omni_treasury(args.omni_endpoint, t["addresses"], parsed["block_height"])
+            write_canonical(os.path.join(rawdir, "omni_raw.json"),
+                dict(raw, _meta={"endpoint": args.omni_endpoint, "height": parsed["block_height"], "hash": parsed["block_hash"], "source": "chain", "synthetic": False}))
             raw_files.append("raw/omni_raw.json")
             leaves.append(build_leaf("omni", raw, "omni_raw.json", args.omni_endpoint, treasury=treasury_all.get("omni")))
         else:
+            if treasury_all.get("omni"):
+                raise VerifyError("omni: treasury input supplied but Omni is NOT READ (no --omni-endpoint); treasury balances cannot be labelled chain")
             leaves.append(build_leaf("omni", None, None, None))
     snap = build_snapshot(leaves, published)
     write_canonical(os.path.join(outdir, "snapshot.json"), snap)

@@ -51,11 +51,21 @@ totalSupply 91178109622.66168 (6 decimals, base units
   `eth_call` `totalSupply()` (selector `0x18160ddd`) at that block tag.
   The block is read again afterwards and the read fails if its hash
   changed.
-- **Tron:** TronGrid-style HTTP API (`/wallet/getnowblock` or
-  `/wallet/getblockbynum`, `/wallet/triggerconstantcontract` with
-  `totalSupply()`). Height and blockID are recorded.
+- **Tron:** TronGrid-style HTTP API (`/wallet/getnowblock`,
+  `/wallet/triggerconstantcontract` with `totalSupply()` and
+  `"visible": true` so base58 addresses are accepted; the endpoint's
+  own error text is surfaced on failure). `triggerconstantcontract`
+  reads current state only, so the tip is re-read after the call and
+  the read retries a bounded number of times (3) if it moved.
+  Historical Tron reads are not supported.
 - **Omni property 31:** JSON-RPC to a node given by the user
   (`omni_getproperty` `totaltokens`, `getblockhash`, `getblockcount`).
+  `omni_getproperty` reads current tip state only, so the block count
+  is re-read afterwards and the read retries a bounded number of
+  times (3) if it moved; the recorded height is the actual tip, never
+  a requested height. The response is checked to be for property 31,
+  and `totaltokens` are token units: whole numbers with no decimal
+  point are converted to 8-decimal base units like any other value.
   If no node is given, the Omni leaf is recorded as `NOT READ`. No
   explorer or aggregator figure is ever substituted as a chain read.
   Omni Explorer is a third-party index; if it were ever supported it
@@ -74,10 +84,20 @@ fraction in a base-unit field) are rejected.
 
 ## Optional inputs
 
-- **Treasury address list per chain** (JSON, with a `"source"` field
-  saying where the list came from). Each balance is read from chain at
-  the recorded block and the addresses are recorded. Only in this case
-  is the derived `authorized_minus_treasury_base_units` produced.
+- **Treasury address list per chain** (JSON containing only a
+  `"source"` field saying where the list came from and an
+  `"addresses"` list; any balance key in the input is rejected).
+  Each balance is read from chain at the recorded block — Ethereum
+  `eth_call balanceOf(address)` at that block, Tron
+  `triggerconstantcontract balanceOf(address)`, Omni
+  `omni_getbalance` for property 31 — and the raw responses are saved
+  with endpoint, height and hash in the raw file's `_meta` and
+  `treasury_calls`. Duplicate addresses (including Ethereum addresses
+  differing only by case), invalid addresses, and addresses with no
+  chain-read balance are rejected, as is a treasury total greater
+  than total supply. Only in this case is the derived
+  `authorized_minus_treasury_base_units` produced. User-supplied
+  balances are never labelled `chain`.
 - **Published comparison file:** Tether feed values with `source_url`
   and `retrieved_at`, labelled source `tether-published`. Chain values
   are compared with them, every difference is shown, and non-zero
@@ -89,7 +109,10 @@ fraction in a base-unit field) are rejected.
 Every value in the snapshot carries a source label: `chain`,
 `tether-published`, `third-party-index`, or `input`. The verifier
 rejects a leaf where a field labelled `chain` does not match the saved
-raw chain response.
+raw chain response, rejects raw data whose `_meta.source` is not
+`chain`, and rejects a leaf whose `synthetic_fixture` flag disagrees
+with its raw data. Treasury balances and derived treasury totals are
+recomputed offline from the saved raw responses.
 
 ## Snapshot format
 
@@ -200,8 +223,13 @@ MCPR1 anchor, and (if a transaction is supplied) checks the anchor
 bytes are in it. Any mismatch exits non-zero.
 
 With `--refetch`, each chain is re-read at the recorded height from a
-user-chosen endpoint and block hash and values must match. A public
-endpoint is trusted for what it returns unless you run your own node.
+user-chosen endpoint and block hash, values and treasury balances
+must match. Ethereum supports historical reads at the recorded
+block. Tron and Omni do not: their calls read current state only, so
+if the recorded height is not the current tip, `--refetch` fails with
+a clear `historical refetch unsupported` error instead of comparing
+current state to an old block. A public endpoint is trusted for what
+it returns unless you run your own node.
 
 ## Tests
 
@@ -214,7 +242,13 @@ tampered leaf amount; wrong block height with hash unchanged; block
 hash not matching the height; removed chain leaf; added chain leaf; a
 tether-published figure placed in a field labelled `chain`; float or
 non-integer amount; attestation `report_sha256` mismatch; anchor
-digest mismatch.
+digest mismatch; a user-supplied treasury balance labelled `chain`;
+an altered treasury balance; duplicate (case-variant), invalid or
+missing treasury balances and treasury totals over supply; changed
+Tron/Omni block during a read; historical Tron/Omni refetch; raw
+`_meta.source` not `chain`; a synthetic flag disagreeing with raw
+data. Positive checks cover Tron `"visible": true` and error
+surfacing, and Omni whole-number `totaltokens` conversion.
 
 ## Fixtures
 
@@ -222,7 +256,11 @@ digest mismatch.
 endpoint, height and hash. They are **synthetic**: the block hashes are
 derived hashes and only the heights/totalSupply values above are real
 (checked 31 Dec 2026). They are labelled `"synthetic": true` in
-`_meta`. **LIVE READ NOT TESTED** in CI. No Omni fixture exists: Omni
+`_meta`, and synthetic fixtures are kept only as explicitly labelled
+test data. Replacing the main positive fixtures with real recorded
+responses is **NOT DONE**: the sandbox used for this change could not
+reach public endpoints, and no recorded response was fabricated.
+**LIVE READ NOT TESTED** in CI. No Omni fixture exists: Omni
 is `NOT READ` in fixture mode.
 
 ## Limits
