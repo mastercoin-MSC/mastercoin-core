@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="en" id="top">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<script src="/theme-init.js"></script>
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#ffffff">
+<meta name="referrer" content="no-referrer">
+<meta name="description" content="Contributors to Mastercoin, the Omni Layer and Mastercoin Core, with an archive of primary sources.">
+<title>Mastercoin — contributors</title>
+<link rel="stylesheet" href="/contributors.css">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="topbar" id="topbar">
+ <div class="sheet top">
+  <a class="site" href="#top" aria-label="Mastercoin, back to top"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" class="brand-small" aria-hidden="true" focusable="false"><defs><radialGradient id="nav-coin-bg" cx="34%" cy="24%" r="82%" fx="30%" fy="20%"><stop offset="0%" stop-color="#0A9FE3"/><stop offset="48%" stop-color="#0066AC"/><stop offset="100%" stop-color="#002D69"/></radialGradient><linearGradient id="nav-rim-bevel" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#6DD5FA" stop-opacity="0.55"/><stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.08"/><stop offset="100%" stop-color="#001233" stop-opacity="0.55"/></linearGradient><linearGradient id="nav-emblem-white" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#FFFFFF"/><stop offset="100%" stop-color="#EAF4FC"/></linearGradient><filter id="nav-emblem-shadow" x="-15%" y="-15%" width="130%" height="130%"><feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#00183D" flood-opacity="0.32"/></filter></defs><circle cx="256" cy="256" r="244" fill="url(#nav-coin-bg)"/><circle cx="256" cy="256" r="242" fill="none" stroke="url(#nav-rim-bevel)" stroke-width="4"/><circle cx="256" cy="256" r="212" fill="none" stroke="url(#nav-emblem-white)" stroke-width="10" filter="url(#nav-emblem-shadow)"/><g fill="url(#nav-emblem-white)" filter="url(#nav-emblem-shadow)"><path d="M 206 134 L 104 336 L 178.68 318.82 A 84 84 0 0 1 238.54 203.84 Z"/><path d="M 306 134 L 273.46 203.84 A 84 84 0 0 1 333.32 318.82 L 408 336 Z"/><circle cx="256" cy="286" r="61"/></g></svg><span>Mastercoin</span></a>
+  <nav aria-label="Contents">
+      <ul>
+    <li><a href="#about">Contributors</a></li>
+    <li><a href="#quantum">Quantum-safe spend</a></li>
+    <li><a href="#revival">Revival</a></li>
+    <li><a href="#omni">Mastercoin and Omni</a></li>
+    <li><a href="#everyone">Everyone</a></li>
+    <li><a href="#archive">Archive</a></li>
+   </ul>
+  </nav>
+  <div class="theme js-only" role="group" aria-label="Color theme">
+   <button type="button" data-theme-choice="light" aria-pressed="false">Light</button>
+   <button type="button" data-theme-choice="dark" aria-pressed="false">Dark</button>
+   <button type="button" data-theme-choice="auto" aria-pressed="true">Auto</button>
+  </div>
+ </div>
+</header>
+
+<div class="sheet">
+<main id="main">
+<section id="about" aria-labelledby="about-h">
+ <div class="margin"><h2 id="about-h">Contributors</h2><p class="dated">With thanks</p></div>
+ <div class="content prose">
+  <p class="lead">The people behind Mastercoin, Omni Layer and Mastercoin Core.</p>
+  <p>Mastercoin Core stands on the work of the developers who built Mastercoin and then the Omni Layer, and on Bitcoin Core, the codebase it is built from. This page thanks them, and keeps copies of the documents the project began with.</p>
+  <p class="note">Everything here is taken from public sources: git history, pull requests, issues and the original posts. Each placard links its sources, and a fuller cited list is kept alongside this page.</p>
+ </div>
+</section>
+<section id="quantum" aria-labelledby="quantum-h">
+ <div class="margin"><h2 id="quantum-h">Quantum-safe spend</h2><p class="dated">December 2026</p></div>
+ <div class="content">
+<article class="placard feature" id="david-bernardo">
+<h3>David Johnston and Bernardo Johnston <span class="handle">profbernardoj</span></h3><p class="role">The first quantum-safe Bitcoin spend, and Signet testing</p>
+<p>With thanks to David Johnston and Bernardo Johnston. The milestone issue for the first on-chain quantum-safe Bitcoin transaction records the credit this way: QSB was designed and led by David Johnston, and implemented by Bernardo, based on Config A from the QSB paper by Avihu Levy.</p>
+<ul>
+<li>Bernardo opened the QSB design discussion (<a href="https://github.com/mastercoin-MSC/mastercoin-core/issues/41">#41</a>) and wrote the first QSB pull request, consensus recognition of QSB scripts behind an activation gate that stays unset on mainnet (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/52">#52</a>, merged 12 December 2026).</li>
+<li>Bernardo also published the PQB use-case documents for the QSB layer (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/289">#289</a>).</li>
+<li>On the milestone thread, David Johnston's fleet found the Stage 1 pinning solution for the Signet rehearsal, which was verified independently in the repository.</li>
+<li>Bernardo posted the Signet rehearsal spend (<a href="https://mempool.space/signet/tx/bd21b7c1cb17739dc79219deefd34b71049f0cb3f6c7cfdf3fb247f6fee4d855">bd21b7c1…d855</a>) and then the mainnet spend, <a href="https://mempool.space/tx/4164f23ff822136509cba0c4b0dd5d541c2c3d2040d6a549eb1d19ccff3db27a">4164f23f…b27a</a>, confirmed in Bitcoin block 981,797. It is a Bitcoin-only spend with no Omni output.</li>
+</ul>
+<p class="src">Sources: <a href="https://github.com/mastercoin-MSC/mastercoin-core/issues/65">issue #65</a> and its <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/QSB-ADOPTION.md">QSB adoption note</a>; <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/52">#52</a>; <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/289">#289</a>.</p>
+</article>
+ </div>
+</section>
+<section id="revival" aria-labelledby="revival-h">
+ <div class="margin"><h2 id="revival-h">The revival</h2><p class="dated">Mastercoin Core, 2026</p></div>
+ <div class="content">
+<article class="placard feature" id="hypothesis-next">
+<h3>hypothesis-next <span class="handle">Alexis</span></h3><p class="role">Early contributor to the Mastercoin revival and its most prolific bug-hunter</p>
+<p>hypothesis-next joined the revival as a reviewer and went on to report and fix bugs in the bridge, the indexer, the escrow and desktop servers and the swap code, and to write adversarial tests for the shielded code.</p>
+<ul><li>Found that the shielded bridge never minted a deposit it first scanned before the deposit had enough confirmations, when <code>--min-conf</code> was above 1. The scan skipped the waiting deposit but moved its cursor past that block, so the deposit was never looked at again. Reported in <a href="https://github.com/mastercoin-MSC/mastercoin-core/issues/375">#375</a>, fixed in <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/427">#427</a>.</li><li>Found that the indexer returned an empty list for <code>omni_listblocktransactions</code> at a height above its tip, so a client could not tell an empty block from one that did not exist yet, and could move past it. Reported while reviewing #392, recorded in <a href="https://github.com/mastercoin-MSC/mastercoin-core/issues/396">#396</a>, fixed in <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/404">#404</a>.</li><li>Found that <code>omni_getallbalancesforid</code> returned every holder of a token in one reply. Through the proxy, a large reply failed with a 502 that did not say the reply was too big. Reported in <a href="https://github.com/mastercoin-MSC/mastercoin-core/issues/397">#397</a>, fixed with paging and a clear error in <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/405">#405</a>.</li><li>Found that on macOS the web-of-trust mirror server and the desktop server dropped requests that had not fully arrived on the first read, because accepted connections inherited the listener's non-blocking mode. Fixed in <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/406">#406</a>.</li><li>Found that a mainnet refund from the P2SH swap lock accepted a SegWit or Taproot maker address. The BTC reached the maker, but the tokens stayed at the lock address. Reported in <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/379">#379</a>, fixed in <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/394">#394</a> (issue <a href="https://github.com/mastercoin-MSC/mastercoin-core/issues/382">#382</a>).</li><li>Wrote independent regression tests for the L1 reserve turnstile, covering exits counted twice and deposits credited twice, and pointed out three further gaps: a one-block reorg that could leave peg-outs halted, Bech32 addresses checked only by prefix, and malformed state files that still loaded (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/398">#398</a>).</li><li>Wrote adversarial settlement tests for shielded v3, including leaf aliasing, repeated inputs and truncated snapshots (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/378">#378</a>).</li><li>Reviewed the single-use store for signing nonces and WOTS+ leaves and showed seven ways a spent secret could be used again. In four of them the review recovered the issuer or oracle key. The cases became tests in <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/714">#714</a>, which was later closed as superseded (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/703#issuecomment-7887314871">review of #703</a>).</li></ul>
+<p>Other merged work includes payload codecs for the savings and rate-limit transaction types (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/298">#298</a>), a CI check that the two copies of the shielded modules stay identical (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/322">#322</a>), and caching the Exodus crowdsale scan behind <code>omni_getcrowdsale</code> (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/374">#374</a>).</p>
+<p class="src">First merged pull request: <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/298">#298</a>, merged 15 December 2026 (US Eastern time).</p>
+</article>
+
+ <h3 class="subhead">Others who contributed to the revival</h3>
+ <ul class="names">
+  <li><span class="who">Bernardo Johnston</span> (<a href="https://github.com/profbernardoj">profbernardoj</a>)<span class="tag">first revival contributor</span><span class="what">First contributor to the revival: QSB pull request #52, merged 12 December 2026, then #289 and the Signet and mainnet runs on #65. See above.</span></li><li><span class="who"><a href="https://github.com/kragent66-glitch">kragent66-glitch</a></span><span class="what">Merged pull request #252, a tool that cross-checks the feature-gate registry against the spec.</span></li><li><span class="who"><a href="https://github.com/wxkesh07">wxkesh07</a></span><span class="what">Opened pull request #291, the first attempt at the shielded mirror check. Pull request #322 credits it as a co-author. #291 itself was closed without merging.</span></li><li><span class="who">Antoniy Shumanov</span> (<a href="https://github.com/bvbfan">bvbfan</a>)<span class="what">Commented on the pegged-asset design in issue #38 during the revival. Earlier Omni Core work is listed under the Omni years.</span></li><li><span class="who"><a href="https://github.com/nubis">nubis</a></span><span class="what">Commented on the pegged-asset design in issue #38 during the revival.</span></li><li><span class="who"><a href="https://github.com/dexX7">dexX7</a></span><span class="what">Commented on issue #431 during the revival, pointing to Omni Core pull requests #1341 and #1342. Earlier Omni Core work is listed under the Omni years.</span></li>
+ </ul>
+ <p class="note note-after-list">voantony is the maintainer of Mastercoin Core.</p>
+ </div>
+</section>
+<section id="community" aria-labelledby="community-h">
+ <div class="margin"><h2 id="community-h">Community reviewers</h2><p class="dated">Reddit, December 2026</p></div>
+ <div class="content">
+ <p class="community-intro">Thank you to the reviewers on r/rust and r/cryptography. Their comments led to the changes in the merged pull requests <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/263">#263</a> and <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/265">#265</a>.</p>
+<article class="placard" id="reddit-old-veterinarian6986">
+<p class="thanks">With thanks</p><h3>u/Old_Veterinarian6986 <span class="handle">r/rust</span></h3>
+<p class="placard-lead">Flagged the risks of hand-rolled crypto and pushed for differential testing against reference implementations and KATs.</p>
+<p><strong>Result:</strong> Added known-answer tests using official reference vectors: NIST FIPS 203 ML-KEM-768, RFC 7748 X25519, X-Wing and secp256k1.</p>
+<p class="src">Sources: <a href="https://www.reddit.com/r/rust/comments/1ykhd7u/comment/19u3nb7a0lyx1/">Reddit comment</a>; <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/263">PR #263</a>.</p>
+</article>
+<article class="placard" id="reddit-ok-currency7998">
+<p class="thanks">With thanks</p><h3>u/Ok_Currency7998 <span class="handle">r/rust</span></h3>
+<p class="placard-lead">Flagged non-constant-time execution paths.</p>
+<p><strong>Result:</strong> Hardened the shielded crypto toward constant time. The variable-time division in ML-KEM-768 compression was replaced, and secp256k1 arithmetic and parts of the provers were made branchless.</p>
+<p class="src">Sources: <a href="https://www.reddit.com/r/rust/comments/1ykhd7u/comment/19u3nqdwlfr40/">Reddit comment</a>; <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/263">PR #263</a>.</p>
+</article>
+<article class="placard" id="reddit-odd-treacle6822">
+<p class="thanks">With thanks</p><h3>u/Odd-Treacle6822 <span class="handle">r/rust</span></h3>
+<p class="placard-lead">Warned that <code>std::hint::black_box</code> is brittle and recommended <code>objdump</code> disassembly checks in CI and extremal <code>{0, q-1}</code> NTT/Barrett boundary tests.</p>
+<p><strong>Result:</strong> Added a CI check that uses <code>objdump</code> to inspect the compiled release binary, and boundary tests that compare schoolbook multiplication with the NTT on <code>{0, q-1}</code> polynomials, including the largest values reached by Barrett reduction.</p>
+<p class="src">Sources: <a href="https://www.reddit.com/r/rust/comments/1ykil7w/comment/19u3rncud4m3n/">Reddit comment</a>; <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/263">PR #263</a>.</p>
+</article>
+<article class="placard" id="reddit-keenlyyawningdentist">
+<p class="thanks">With thanks</p><h3>u/keenlyyawningdentist <span class="handle">r/cryptography</span></h3>
+<p class="placard-lead">Found the shared-mutex lock-hold-time side channel.</p>
+<p><strong>Result:</strong> Proof verification now runs outside the shared pool lock. Previously, a concurrent request could learn whether a proof was valid or invalid from how long the lock was held.</p>
+<p class="src">Sources: <a href="https://www.reddit.com/r/cryptography/comments/1ykkvln/comment/19u3xtzgrgh2a/">Reddit comment</a>; <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/263">PR #263</a>; <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/265">PR #265</a>.</p>
+</article>
+ </div>
+</section>
+<section id="omni" aria-labelledby="omni-h">
+ <div class="margin"><h2 id="omni-h">Mastercoin and Omni</h2><p class="dated">2012 to 2026</p></div>
+ <div class="content">
+<article class="placard" id="willett">
+<h3>J.R. Willett <span class="handle">dacoinminster</span></h3><p class="role">Creator, author of the whitepaper</p>
+<p class="thanks">With thanks</p><p>J.R. Willett wrote "The Second Bitcoin Whitepaper", published for public comment on 6 January 2012, which proposed building new currency layers on top of Bitcoin. He announced Mastercoin on 31 July 2013, ahead of the Exodus.</p>
+<ul>
+<li>Posted the whitepaper thread on Bitcointalk as dacoinminster (<a href="https://bitcointalk.org/index.php?topic=56901.0">topic 56901</a>).</li>
+<li>Opened the Mastercoin announcement thread, "New Protocol Layer Starting From ‘The Exodus Address’" (<a href="https://bitcointalk.org/index.php?topic=265488.0">topic 265488</a>).</li>
+<li>Committed version 1.2 of the specification to the spec repository in November 2013, and kept editing the spec through 2014, including clarifications of MetaDEx rounding (<a href="https://github.com/OmniLayer/spec/commit/812305b51eb8ab4ede34c13b9e0ec2198c306f50">812305b</a>, <a href="https://github.com/OmniLayer/spec/commit/97e1e44">97e1e44</a>).</li>
+<li>Named as founder and board member in the list of keys authorised to activate features in Omni Core (<a href="https://github.com/OmniLayer/omnicore/blob/master/src/omnicore/activation.cpp">activation.cpp</a>).</li>
+</ul>
+</article>
+<article class="placard" id="marv">
+<h3>Marv Schneider <span class="handle">marv-engine, marvgmail</span></h3><p class="role">Early Mastercoin and Omni contributor</p>
+<p class="thanks">With thanks</p><p>Marv Schneider worked carefully on the written rules of the protocol. From January to August 2014 he made dozens of edits to the specification, clarifying sell offers, crowdsales, Send to Owners and MetaDEx, often after group reviews (<a href="https://github.com/OmniLayer/spec/commit/787e92a9be554d0b43f18ebcc74396ef4bf6fa37">787e92a</a>, <a href="https://github.com/OmniLayer/spec/commit/74035719cb0ca720d28ddc4683653a40dcf37170">7403571</a>, <a href="https://github.com/OmniLayer/spec/pulls?q=is%3Apr+author%3Amarv-engine">spec pull requests</a>).</p>
+<ul>
+<li>Designed the database schema for OmniWallet and omniEngine in 2014, table by table (<a href="https://github.com/OmniLayer/omniwallet/commit/9889932b08bec3f9186730f874bfbe1413c083ee">9889932</a>, <a href="https://github.com/OmniLayer/omniEngine/commit/1f02edf3f0e41827d17a4983b4a320f4466e95be">1f02edf</a>).</li>
+<li>Wrote a product release process for the project in December 2014 (<a href="https://github.com/mastercoin-MSC/project/pull/9">mastercoin-MSC/project #9</a>).</li>
+<li>Corrected the Send to Owners test plan in OmniJ in January 2015 (<a href="https://github.com/OmniLayer/OmniJ/commit/35bd7dce7bafa6488544b7bf5c6f65475cf45ff3">35bd7dc</a>).</li>
+<li>Returned in 2021 to draft Omni Layer Enhancement proposals for Return to Senders and SendFromManyToMany (<a href="https://github.com/OmniLayer/Documentation/commit/bb7bf58e3e10777f5bd26e2f3b71e1e9262d4dbe">OLE-102</a>, <a href="https://github.com/OmniLayer/Documentation/commit/facd488b84ca716cccb6fc44cbb81f21767a5ba6">OLE-101</a>).</li>
+<li>Filed many specification and wallet issues, such as <a href="https://github.com/OmniLayer/spec/issues/254">spec #254</a> on inconsistent fee descriptions.</li>
+</ul>
+<p class="src">Also listed on the Omni Layer team page (<a href="https://www.omnilayer.org/">omnilayer.org</a>).</p>
+</article>
+<article class="placard" id="zathras">
+<h3>zathras-crypto</h3><p class="role">Core Mastercoin and Omni Core developer</p>
+<p class="thanks">With thanks</p><p>zathras-crypto worked on Master Core from 2014 and on Omni Core until 2017, across consensus code, the RPC interface and the Qt wallet.</p>
+<ul>
+<li>Rewrote Class B reference identification to match the spec in Master Core (<a href="https://github.com/mastercoin-MSC/mastercore/commit/927415035e72d21da0fedaef022db8f9d5172914">9274150</a>).</li>
+<li>Added send-to-owners receipt storage and RPC calls, with reorg protection (<a href="https://github.com/mastercoin-MSC/mastercore/commit/ed1274f9b607e6c136fbbb5e67fbf63b60d76139">ed1274f</a>, <a href="https://github.com/mastercoin-MSC/mastercore/commit/78383ba1">78383ba1</a>, <a href="https://github.com/mastercoin-MSC/mastercore/commit/9a19fe04">9a19fe04</a>).</li>
+<li>Reworked the Qt transaction history and MetaDEx screens (<a href="https://github.com/mastercoin-MSC/mastercore/commit/c135ec9ad10f54d2804c2c7ce1acb8380d52e2ae">c135ec9</a>).</li>
+<li>Brought Class C encoding into Omni Core in March 2015 (<a href="https://github.com/OmniLayer/omnicore/commit/a0366336aa5d1a2a10fb3f667d8940cb02452dce">a036633</a>).</li>
+<li>Added consensus hash access and skipped Exodus purchase handling after the crowdsale closed (<a href="https://github.com/OmniLayer/omnicore/commit/9ca5080beb7ecf6156cf24d5565f2957a7b50290">9ca5080</a>).</li>
+<li>Added address freezing: freeze payloads, rejection of transactions from frozen addresses, a waiting period, and the unfreeze RPC (<a href="https://github.com/OmniLayer/omnicore/commit/05d2999bb9f5f58e76176152365ac108decbe406">05d2999</a>, <a href="https://github.com/OmniLayer/omnicore/commit/f2e1b4287">f2e1b4287</a>, <a href="https://github.com/OmniLayer/omnicore/commit/651b3c20e">651b3c20e</a>, <a href="https://github.com/OmniLayer/omnicore/commit/3889c0841">3889c0841</a>).</li>
+</ul>
+</article>
+<article class="placard" id="dexx7">
+<h3>dexX7</h3><p class="role">Long-time Omni Core developer</p>
+<p class="thanks">With thanks</p><p>dexX7 developed and maintained Omni Core from 2014 until the 0.12.0.1 release in February 2023, and contributed to OmniJ and the specification.</p>
+<ul>
+<li>Created classes for consensus parameters and rules, and tested and documented consensus hashing (<a href="https://github.com/OmniLayer/omnicore/commit/b5ba789414e5c29655c3335df9ecb6cca91417a4">b5ba789</a>, <a href="https://github.com/OmniLayer/omnicore/commit/ad9e9add26911111cd00e5020c3ac43e589b0b1a">ad9e9ad</a>).</li>
+<li>Added an RPC to list transactions across a range of blocks (<a href="https://github.com/OmniLayer/omnicore/commit/73b27c83eed3c815c37768f169905e38799bcaab">73b27c8</a>).</li>
+<li>Stored historical issuers and checked against them (<a href="https://github.com/OmniLayer/omnicore/commit/901e97c8fc524d9c47379ffd0cc29bceb38485cb">901e97c</a>).</li>
+<li>Added a transaction type to embed arbitrary data (<a href="https://github.com/OmniLayer/omnicore/commit/4beb87ac0fac358a67494ebf46f14d39d6ad8fc7">4beb87a</a>).</li>
+<li>Documented the send-to-many RPCs (<a href="https://github.com/OmniLayer/omnicore/commit/ba75fc7775e64f08600b3b2427f3fce4896166cb">ba75fc7</a>).</li>
+<li>Set the version to 0.12.0.1 (<a href="https://github.com/OmniLayer/omnicore/commit/b3e6ca8755c89c76fda44e1d074b70183b3a94a5">b3e6ca8</a>).</li>
+</ul>
+</article>
+<article class="placard" id="bushstar">
+<h3>Bushstar <span class="handle">Peter Bushnell</span></h3><p class="role">Omni Core developer</p>
+<p class="thanks">With thanks</p><p>Bushstar worked on Omni Core from 2019 to 2022, on the build, the RPC interface, the distributed exchange, tests and NFTs.</p>
+<ul>
+<li>Ported the Omni sources (<a href="https://github.com/OmniLayer/omnicore/commit/976f6b2040a60f68404d2ff1c8f6f7b7c13e579b">976f6b2</a>, <a href="https://github.com/OmniLayer/omnicore/commit/67f737778">67f737778</a>).</li>
+<li>Added an RPC to pay for an accepted DEx offer (<a href="https://github.com/OmniLayer/omnicore/commit/33eb20c1809282fca51957dbdb010e6962528a3b">33eb20c</a>).</li>
+<li>Merged Bitcoin 0.20 (<a href="https://github.com/OmniLayer/omnicore/commit/59bbf28b18bc45ee21497e1715132c976c778edd">59bbf28</a>).</li>
+<li>Converted the bash test scripts to the functional test framework (<a href="https://github.com/OmniLayer/omnicore/commit/96fdfdaf8be673df01deabcea76ec84befe40211">96fdfda</a>).</li>
+<li>Calculated fees for Omni transactions dynamically (<a href="https://github.com/OmniLayer/omnicore/commit/d2c01fbe14b8adbfd4af2e110a58a772c37eecb8">d2c01fb</a>).</li>
+<li>Implemented NFTs (<a href="https://github.com/OmniLayer/omnicore/commit/ea735809bec0c05cc0b981712888fc9738de75e6">ea73580</a>).</li>
+</ul>
+</article>
+<article class="placard" id="msgilligan">
+<h3>Sean Gilligan <span class="handle">msgilligan</span></h3><p class="role">OmniJ</p>
+<p class="thanks">With thanks</p><p>Sean Gilligan started OmniJ, the Java implementation of the Omni Layer, in June 2014 (<a href="https://github.com/OmniLayer/OmniJ/commit/b81c55a164fce7559eaf95b4283571f2100dcf30">b81c55a</a>) and kept it going through 0.7.0 development in April 2026 (<a href="https://github.com/OmniLayer/OmniJ/commit/74f8ac37fe0758d30060cdd5079f27211f68a5cb">74f8ac3</a>).</p>
+<ul>
+<li>Maintained the Omni project sites, install scripts and Docker images (<a href="https://github.com/OmniLayer/omni-docker">omni-docker</a>, <a href="https://github.com/mastercoin-MSC/install-msc">install-msc</a>).</li>
+<li>Wrote Omni Layer Enhancement proposals on UTXO-based assets, a safe SegWit address format and deterministic wallet hierarchy (<a href="https://github.com/OmniLayer/Documentation/blob/master/OLEs/ole-121.adoc">OLE-121</a>, <a href="https://github.com/OmniLayer/Documentation/blob/master/OLEs/ole-300.adoc">OLE-300</a>, <a href="https://github.com/OmniLayer/Documentation/blob/master/OLEs/ole-301.adoc">OLE-301</a>).</li>
+<li>Made smaller fixes in Omni Core, such as RPC documentation (<a href="https://github.com/OmniLayer/omnicore/commit/851748554421065a59e53610adc9982d2ccac575">8517485</a>).</li>
+</ul>
+</article>
+<article class="placard" id="germanf">
+<h3>Germán Ferreyra <span class="handle">germanf</span></h3><p class="role">Omni Explorer</p>
+<p class="thanks">With thanks</p><p>Germán Ferreyra created Omni Explorer in January 2018 (<a href="https://github.com/OmniLayer/omniexplorer/commit/9ab4a3d9cdd1829c58663d961428ae403d4cde95">9ab4a3d</a>) and maintained it through version 7.3.3 in April 2026 (<a href="https://github.com/OmniLayer/omniexplorer/commit/eaa9c1bb7b321abbe485cebeb808dfa7f2666ae1">eaa9c1b</a>).</p>
+<ul>
+<li>Added asset, block and crowdsale views, and feature-activation search results (<a href="https://github.com/OmniLayer/omniexplorer">OmniLayer/omniexplorer</a>).</li>
+</ul>
+</article>
+<article class="placard" id="achamely">
+<h3>Adam Chamely <span class="handle">achamely</span></h3><p class="role">OmniWallet, omniEngine and omniapi</p>
+<p class="thanks">With thanks</p><p>Adam Chamely built and maintained the Omni web wallet and the services behind it, from 2014 into the 2020s.</p>
+<ul>
+<li>Added the OmniWallet index page in April 2014 (<a href="https://github.com/OmniLayer/omniwallet/commit/1937e5da53f0b0e6841484f24558c7ad865a55a6">1937e5d</a>) and kept maintaining the wallet through 2022 (<a href="https://github.com/OmniLayer/omniwallet">OmniLayer/omniwallet</a>).</li>
+<li>Started omniEngine, which reads Omni data into the wallet database, in August 2014 (<a href="https://github.com/OmniLayer/omniEngine/commit/45b0a83924f545f5a9d096b9cf82dece8962c94e">45b0a83</a>).</li>
+<li>Made the initial commit of Omni Explorer in January 2018 (<a href="https://github.com/OmniLayer/omniexplorer/commit/2e8a67e77b818b2d67d31dcd713ee81181ec3d79">2e8a67e</a>) and of omniapi later that month (<a href="https://github.com/OmniLayer/omniapi/commit/0b62c3c75111bb59c3d46694e88d0570376f1fe5">0b62c3c</a>).</li>
+<li>Wrote the enhancement proposal "Omni Token as a DEX Access Token" (<a href="https://github.com/OmniLayer/Documentation/blob/master/OLEs/ole-110.adoc">OLE-110</a>).</li>
+<li>Named as project maintainer and developer in the list of keys authorised to activate features in Omni Core (<a href="https://github.com/OmniLayer/omnicore/blob/master/src/omnicore/activation.cpp">activation.cpp</a>).</li>
+<li>In December 2026, set up the Cloudflare tunnel for mastercoin.org used by the Signet playground (<a href="https://github.com/mastercoin-MSC/mastercoin-core/issues/65#issuecomment-7812257685">issue #65 comment</a>).</li>
+</ul>
+</article>
+<article class="placard" id="sellars">
+<h3>Craig Sellars <span class="handle">CraigSellars</span></h3><p class="role">Technologist and board member</p>
+<p class="thanks">With thanks</p><p>Craig Sellars is named as technologist and board member in the list of keys authorised to activate features in Omni Core (<a href="https://github.com/OmniLayer/omnicore/blob/master/src/omnicore/activation.cpp">activation.cpp</a>).</p>
+<ul>
+<li>Changed "fundraiser" to "crowdsale" in the specification in April 2014 (<a href="https://github.com/OmniLayer/spec/commit/c377cdd1fa010ebbd4dbe7bed30b693f2ceace01">c377cdd</a>).</li>
+<li>Merged specification and project pull requests, including Marv Schneider's release process (<a href="https://github.com/mastercoin-MSC/project/pull/9">project #9</a>).</li>
+</ul>
+</article>
+<article class="placard" id="david-johnston-early">
+<h3>David Johnston <span class="handle">DavidAJohnston</span></h3><p class="role">Early specification contributor</p>
+<p class="thanks">With thanks</p><p>In December 2013 and January 2014, David Johnston edited the specification repository, including terminology, the developer MSC distribution rate and version numbering (<a href="https://github.com/OmniLayer/spec/commit/92119b37fde900b8d47c445c64ddf92ca138a9d3">92119b3</a>). He also drafted foundation bylaws from the Bitcoin Foundation draft in November 2013 (<a href="https://github.com/mastercoin-MSC/Mastercoin-Foundation-Legal-Repo/commit/628b40fed27deb3f04ad68160c8db4402aae7802">628b40f</a>). His work on the quantum-safe spend is described above.</p>
+</article>
+<article class="placard" id="ron-gross">
+<h3>Ron Gross <span class="handle">ripper234</span></h3><p class="role">Early specification and project contributor</p>
+<p class="thanks">With thanks</p><p>Ron Gross made the first commit to the specification repository in November 2013 (<a href="https://github.com/OmniLayer/spec/commit/6ff836c939bb2ffbaa752ce5992ac6e97a1bdff6">6ff836c</a>) and wrote project documents there, including voting rules, role-based bounties and "Why Mastercoins Have Value" (<a href="https://github.com/OmniLayer/spec">OmniLayer/spec</a>).</p>
+<ul>
+<li>Designed the OmniWallet login system in March 2014 (<a href="https://github.com/OmniLayer/omniwallet/commit/0507c65555ab0498260581cbb581df119f478926">0507c65</a>).</li>
+<li>Wrote the Mastercoin mission statement and core values in October 2014 (<a href="https://github.com/mastercoin-MSC/mastercoin/commit/fa9691ca454572df06c2d8f8249f0e8317910210">fa9691c</a>).</li>
+</ul>
+</article>
+<article class="placard" id="bvbfan">
+<h3>Antoniy Shumanov <span class="handle">bvbfan</span></h3><p class="role">Omni Core developer, 2023</p>
+<p class="thanks">With thanks</p><p>In 2023 Antoniy Shumanov worked on Omni Core, including:</p>
+<ul>
+<li>NFT database records and NFT rollback data for reorgs (<a href="https://github.com/OmniLayer/omnicore/pull/1287">#1287</a>, <a href="https://github.com/OmniLayer/omnicore/pull/1289">#1289</a>).</li>
+<li>Descriptor wallets and SegWit/Taproot support, and the move to Bitcoin 24.1 (<a href="https://github.com/OmniLayer/omnicore/pull/1298">#1298</a>, <a href="https://github.com/OmniLayer/omnicore/pull/1299">#1299</a>).</li>
+<li>OLE-300, the hierarchy for deterministic Omni wallets (<a href="https://github.com/OmniLayer/omnicore/pull/1300">#1300</a>).</li>
+<li>Splitting the Omni implementation from Bitcoin Core (<a href="https://github.com/OmniLayer/omnicore/pull/1305">#1305</a>).</li>
+</ul>
+<p class="src">He also commented on the pegged-asset design during the revival (<a href="https://github.com/mastercoin-MSC/mastercoin-core/issues/38">issue #38</a>).</p>
+</article>
+
+ </div>
+</section>
+<section id="everyone" aria-labelledby="everyone-h">
+ <div class="margin"><h2 id="everyone-h">Everyone who contributed</h2><p class="dated">From git history and GitHub</p></div>
+ <div class="content">
+ <p class="note">Names come from the git history of the Mastercoin and Omni repositories and from pull requests. Where one person used several git names, they are listed once. No commit counts are shown.</p>
+ <h3 class="subhead">Mastercoin and Omni years</h3>
+ <ul class="names"><li><span class="who"><a href="https://github.com/dacoinminster">J.R. Willett (dacoinminster)</a></span><span class="what">Specification</span></li><li><span class="who"><a href="https://github.com/zathras-crypto">zathras-crypto</a></span><span class="what">Master Core, Omni Core, Masterchest wallet, spec</span></li><li><span class="who"><a href="https://github.com/dexX7">dexX7</a></span><span class="what">Omni Core, Master Core, OmniJ, spec</span></li><li><span class="who"><a href="https://github.com/ripper234">Ron Gross (ripper234)</a></span><span class="what">Spec, OmniWallet, project documents</span></li><li><span class="who"><a href="https://github.com/DavidAJohnston">David Johnston (DavidAJohnston)</a></span><span class="what">Spec, foundation legal draft</span></li><li><span class="who"><a href="https://github.com/CraigSellars">Craig Sellars (CraigSellars)</a></span><span class="what">Spec</span></li><li><span class="who"><a href="https://github.com/prophet10x">Dominik (prophet10x)</a></span><span class="what">Master Protocol product requirements, dev updates, spec</span></li><li><span class="who"><a href="https://github.com/marv-engine">Marv Schneider (marv-engine, marvgmail)</a></span><span class="what">Spec, OmniWallet and omniEngine schema, OmniJ, documentation</span></li><li><span class="who"><a href="https://github.com/maran">Maran (maran)</a></span><span class="what">Spec, OmniWallet, mscutil, mastercoin-decode</span></li><li><span class="who"><a href="https://github.com/stygeo">Jeffrey Wilcke (stygeo)</a></span><span class="what">mscutil, mscd, mastercoind</span></li><li><span class="who">Jeffrey &amp; Maran</span><span class="what">mscutil, mscd, mastercoind, mscrpc (shared git name)</span></li><li><span class="who"><a href="https://github.com/achamely">Adam Chamely (achamely)</a></span><span class="what">OmniWallet, omniEngine, omniapi, Omni Explorer, install scripts</span></li><li><span class="who"><a href="https://github.com/curtislacy">Curtis Lacy (curtislacy)</a></span><span class="what">OmniWallet, mastercoin-tools, spec</span></li><li><span class="who"><a href="https://github.com/maddenpj">Patrick Madden (maddenpj)</a></span><span class="what">OmniWallet</span></li><li><span class="who"><a href="https://github.com/khan-faiz">Faiz Khan (khan-faiz)</a></span><span class="what">OmniWallet, Master Core, mastercoin-tools</span></li><li><span class="who"><a href="https://github.com/grazcoin">Grazcoin</a></span><span class="what">mastercoin-tools</span></li><li><span class="who"><a href="https://github.com/Nevtep">Tomás Corellano (Nevtep)</a></span><span class="what">OmniWallet</span></li><li><span class="who"><a href="https://github.com/m21">Michael (m21)</a></span><span class="what">Master Core</span></li><li><span class="who"><a href="https://github.com/wanderingbort">Bart Wyatt (wanderingbort)</a></span><span class="what">Master Core, spec, OmniWallet</span></li><li><span class="who"><a href="https://github.com/sagyeli">Eli Sagy (sagyeli)</a></span><span class="what">OmniWallet</span></li><li><span class="who"><a href="https://github.com/Zifare">Zifare</a></span><span class="what">OmniWallet</span></li><li><span class="who"><a href="https://github.com/NadavSch">Nadav (NadavSch)</a></span><span class="what">OmniWallet</span></li><li><span class="who"><a href="https://github.com/rdymac">Randy Brito (rdymac)</a></span><span class="what">OmniWallet</span></li><li><span class="who"><a href="https://github.com/valorien">valorien</a></span><span class="what">OmniWallet</span></li><li><span class="who"><a href="https://github.com/gidgreen">Gideon Greenspan (gidgreen)</a></span><span class="what">Spec</span></li><li><span class="who"><a href="https://github.com/petertodd">Peter Todd (petertodd)</a></span><span class="what">Spec, OmniWallet, dev updates</span></li><li><span class="who"><a href="https://github.com/simondlr">Simon de la Rouviere (simondlr)</a></span><span class="what">Spec</span></li><li><span class="who"><a href="https://github.com/chmac">Callum Macdonald (chmac)</a></span><span class="what">Spec</span></li><li><span class="who"><a href="https://github.com/DeftNerd">Adam Brown (DeftNerd)</a></span><span class="what">Spec</span></li><li><span class="who"><a href="https://github.com/oculushut">oculushut</a></span><span class="what">Spec</span></li><li><span class="who"><a href="https://github.com/mdelias">mdelias</a></span><span class="what">Foundation legal draft</span></li><li><span class="who"><a href="https://github.com/genecyber">Shannon Code (genecyber)</a></span><span class="what">mastercoin, Master Core, vennd-msc, Security</span></li><li><span class="who"><a href="https://github.com/mastercoin-security">mastercoin-security</a></span><span class="what">Security</span></li><li><span class="who"><a href="https://github.com/whoisjeremylam">whoisjeremylam</a></span><span class="what">vennd-msc</span></li><li><span class="who"><a href="https://github.com/amirza1">amirza1</a></span><span class="what">vennd-msc</span></li><li><span class="who"><a href="https://github.com/norinsenofuss">norinsenofuss</a></span><span class="what">vennd-msc</span></li><li><span class="who">Physics</span><span class="what">vennd-msc</span></li><li><span class="who"><a href="https://github.com/orenyodfat">oren (orenyodfat)</a></span><span class="what">vennd-msc</span></li><li><span class="who">JahPowerBit</span><span class="what">vennd-msc (no GitHub account linked)</span></li><li><span class="who">Unnamed git author “=”</span><span class="what">OmniWallet, 2017; GitHub account unknown</span></li><li><span class="who"><a href="https://github.com/msgilligan">Sean Gilligan (msgilligan)</a></span><span class="what">OmniJ, documentation, project sites, spec</span></li><li><span class="who"><a href="https://github.com/patrickdugan">Patrick Dugan (patrickdugan)</a></span><span class="what">OmniClientJS, spec</span></li><li><span class="who"><a href="https://github.com/firstrow">Andrew (firstrow)</a></span><span class="what">Master Core, Omni Core</span></li><li><span class="who"><a href="https://github.com/Bushstar">Bushstar (Peter Bushnell)</a></span><span class="what">Omni Core, Gitian signatures</span></li><li><span class="who"><a href="https://github.com/germanf">Germán Ferreyra (germanf)</a></span><span class="what">Omni Explorer</span></li><li><span class="who"><a href="https://github.com/bvbfan">Antoniy Shumanov (bvbfan)</a></span><span class="what">Omni Core, OmniJ</span></li><li><span class="who"><a href="https://github.com/andrewrothman">Andrew Rothman (andrewrothman)</a></span><span class="what">omniEngine, OmniWallet</span></li><li><span class="who"><a href="https://github.com/Ghoom">Ghoom</a></span><span class="what">OmniWallet</span></li><li><span class="who"><a href="https://github.com/vivernet">Aleksandr Kliushenok (vivernet)</a></span><span class="what">OmniWallet</span></li><li><span class="who"><a href="https://github.com/a-savinov">Alexey Savinov (a-savinov)</a></span><span class="what">OmniWallet</span></li><li><span class="who"><a href="https://github.com/iamgamelover">mobilecheng (iamgamelover)</a></span><span class="what">OmniWallet</span></li><li><span class="who"><a href="https://github.com/litch">litch</a></span><span class="what">omniEngine</span></li><li><span class="who"><a href="https://github.com/coopci">coopci</a></span><span class="what">omniEngine</span></li><li><span class="who"><a href="https://github.com/CodeForcer">CodeForcer</a></span><span class="what">omniapi</span></li><li><span class="who"><a href="https://github.com/qshuai">qshuai</a></span><span class="what">Omni Core</span></li><li><span class="who"><a href="https://github.com/j4ys0n">j4ys0n</a></span><span class="what">Omni Core</span></li><li><span class="who"><a href="https://github.com/bilan">Jakub Bilan (bilan)</a></span><span class="what">Omni Core</span></li><li><span class="who"><a href="https://github.com/imb590">Maksim Bashov (imb590)</a></span><span class="what">Omni Core</span></li><li><span class="who"><a href="https://github.com/vagabondan">Vagabondan</a></span><span class="what">Omni Core</span></li><li><span class="who"><a href="https://github.com/fengprofile">fengprofile</a></span><span class="what">Omni Core</span></li><li><span class="who"><a href="https://github.com/pgul">Pavel Gulchuk (pgul)</a></span><span class="what">Omni Core</span></li><li><span class="who"><a href="https://github.com/HuangFJ">Jon Huang (HuangFJ)</a></span><span class="what">Omni Core</span></li><li><span class="who"><a href="https://github.com/omahs">omahs</a></span><span class="what">OmniJ</span></li><li><span class="who"><a href="https://github.com/neocarmack">Neo Carmack (neocarmack)</a></span><span class="what">OmniBOLT spec and obd (Lightning for Omni assets)</span></li><li><span class="who"><a href="https://github.com/feiben">Ben Fei (feiben)</a></span><span class="what">OmniBOLT spec and obd</span></li><li><span class="who"><a href="https://github.com/obdCoder">Zhu Xudong (obdCoder)</a></span><span class="what">obd</span></li><li><span class="who"><a href="https://github.com/iamgamelover">kz (iamgamelover)</a></span><span class="what">obd</span></li><li><span class="who"><a href="https://github.com/healergyl">healergyl</a></span><span class="what">obd</span></li><li><span class="who"><a href="https://github.com/progressorTCH">童昌辉 (progressorTCH)</a></span><span class="what">obd</span></li><li><span class="who"><a href="https://github.com/johng">John Griffith (johng)</a></span><span class="what">obd</span></li><li><span class="who"><a href="https://github.com/wxf4150">wxf4150</a></span><span class="what">obd</span></li></ul>
+ <h3 class="subhead">Revival (Mastercoin Core, 2026)</h3>
+ <ul class="names"><li><span class="who"><a href="https://github.com/hypothesis-next">hypothesis-next</a></span><span class="tag">bug-hunter</span><span class="what">Pull requests, issues and reviews</span></li><li><span class="who"><a href="https://github.com/profbernardoj">Bernardo Johnston (profbernardoj)</a></span><span class="tag">first revival contributor</span><span class="what">Pull requests and the #65 milestone</span></li><li><span class="who"><a href="https://github.com/kragent66-glitch">kragent66-glitch</a></span><span class="what">Pull request</span></li><li><span class="who"><a href="https://github.com/wxkesh07">wxkesh07</a></span><span class="what">Pull request, closed without merging</span></li><li><span class="who"><a href="https://github.com/bvbfan">Antoniy Shumanov (bvbfan)</a></span><span class="tag">issues/review</span><span class="what">Issue comments</span></li><li><span class="who"><a href="https://github.com/nubis">nubis</a></span><span class="tag">issues/review</span><span class="what">Issue comment</span></li><li><span class="who"><a href="https://github.com/dexX7">dexX7</a></span><span class="tag">issues/review</span><span class="what">Issue comment</span></li><li><span class="who">voantony</span><span class="what">Maintainer</span></li></ul>
+ <p class="note note-after-era">Bitcoin Core authors are not listed. Omni Core and Mastercoin Core are built on Bitcoin Core, so their history includes Bitcoin Core's own contributors, and later upstream merges bring in more. Their work is gratefully acknowledged here as a group. Automated accounts, such as dependency bots and the project's own coding agents, are also left out.</p>
+ </div>
+</section>
+<section id="archive" aria-labelledby="archive-h">
+ <div class="margin"><h2 id="archive-h">Archive</h2><p class="dated">Primary sources</p></div>
+ <div class="content">
+ <p class="note">Original locations, Wayback Machine snapshots where one exists, and local copies kept with this page. The three PDFs are the copies linked from the whitepaper download page.</p>
+ <table class="data-table archive-table">
+  <thead><tr><th scope="col">Source</th><th scope="col">Original</th><th scope="col">Wayback Machine</th><th scope="col">Local copy</th></tr></thead>
+  <tbody><tr><th scope="row">"The Second Bitcoin Whitepaper", Bitcointalk thread, 6 January 2012</th><td><a href="https://bitcointalk.org/index.php?topic=56901.0">Original</a></td><td><a href="http://web.archive.org/web/20250831042231/https://bitcointalk.org/index.php?topic=56901.0">Archived</a></td><td class="local"><a href="archive/bitcointalk-56901-second-bitcoin-whitepaper-thread.txt">TXT</a></td></tr><tr><th scope="row">Mastercoin announcement, "New Protocol Layer Starting From ‘The Exodus Address’", Bitcointalk, 31 July 2013</th><td><a href="https://bitcointalk.org/index.php?topic=265488.0">Original</a></td><td><a href="http://web.archive.org/web/20261001150233/https://bitcointalk.org/index.php?topic=265488.0">Archived</a></td><td class="local"><a href="archive/bitcointalk-265488-mastercoin-exodus-thread.txt">TXT</a></td></tr><tr><th scope="row">The Second Bitcoin Whitepaper, v0.5, 6 January 2012</th><td><a href="https://drive.google.com/file/d/18iRKDmZy44YDd3jyEtafouT1PA7dEi5e/view">Original</a></td><td><span class="note">No snapshot found</span></td><td class="local"><a href="archive/second-bitcoin-whitepaper-v0.5-2012-01-06.pdf">PDF</a>, <a href="archive/second-bitcoin-whitepaper-v0.5-2012-01-06.txt">TXT</a></td></tr><tr><th scope="row">MasterCoin Complete Specification, v1.0, 31 July 2013</th><td><a href="https://drive.google.com/file/d/16t_trC9bP1fkxWImFuQUj96fgjw5JVjL/view">Original</a></td><td><span class="note">No snapshot found</span></td><td class="local"><a href="archive/mastercoin-specification-v1.0-2013-07-31.pdf">PDF</a>, <a href="archive/mastercoin-specification-v1.0-2013-07-31.txt">TXT</a></td></tr><tr><th scope="row">MasterCoin Complete Specification, v1.1, Smart Property Edition, 9 September 2013</th><td><a href="https://drive.google.com/file/d/1TdjzcwZbwhjPBXwir7ssDNgp2MdML9am/view">Original</a></td><td><span class="note">No snapshot found</span></td><td class="local"><a href="archive/mastercoin-specification-v1.1-2013-09-09.pdf">PDF</a>, <a href="archive/mastercoin-specification-v1.1-2013-09-09.txt">TXT</a></td></tr><tr><th scope="row">Whitepaper download page (Google Sites)</th><td><a href="https://sites.google.com/site/2ndbtcwpaper/">Original</a></td><td><a href="http://web.archive.org/web/20260510083816/https://sites.google.com/site/2ndbtcwpaper/">Archived</a></td><td class="local"><a href="archive/2ndbtcwpaper-google-sites-page.html">HTML</a></td></tr><tr><th scope="row">Mastercoin specification repository, later OmniLayer/spec</th><td><a href="https://github.com/OmniLayer/spec">Original</a></td><td><a href="http://web.archive.org/web/20150405131106/https://github.com/mastercoin-MSC/spec">Archived</a></td><td class="local">—</td></tr><tr><th scope="row">Omni Core</th><td><a href="https://github.com/OmniLayer/omnicore">Original</a></td><td><a href="http://web.archive.org/web/20251230183924/https://github.com/OmniLayer/omnicore">Archived</a></td><td class="local">—</td></tr><tr><th scope="row">Omni Layer website, with its team page</th><td><a href="https://www.omnilayer.org/">Original</a></td><td><a href="http://web.archive.org/web/20261203112757/https://www.omnilayer.org/">Archived</a></td><td class="local">—</td></tr></tbody>
+ </table>
+ </div>
+</section>
+</main>
+<footer>
+ <div class="footer-brand"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" class="brand-foot" aria-hidden="true" focusable="false"> <defs> <mask id="cutout"> <rect width="512" height="512" fill="#FFFFFF"/> <circle cx="256" cy="256" r="212" fill="none" stroke="#000000" stroke-width="10"/> <path d="M 206 134 L 104 336 L 178.68 318.82 A 84 84 0 0 1 238.54 203.84 Z" fill="#000000"/> <path d="M 306 134 L 273.46 203.84 A 84 84 0 0 1 333.32 318.82 L 408 336 Z" fill="#000000"/> <circle cx="256" cy="286" r="61" fill="#000000"/> </mask> </defs> <circle cx="256" cy="256" r="244" fill="currentColor" mask="url(#cutout)"/> </svg><p>Mastercoin Core software is open source under the MIT licence.</p></div>
+ <a href="#top">Back to top ↑</a>
+</footer>
+</div>
+<div class="sr-only" id="copy-status" role="status" aria-live="polite"></div>
+<script src="/contributors.js"></script>
+</body>
+</html>
