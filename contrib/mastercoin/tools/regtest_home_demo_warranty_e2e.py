@@ -188,6 +188,21 @@ def main() -> int:
             out = subprocess.run([str(demo), "verify", "--attestation", str(bad),
                                   "--anchor-tx", raw], capture_output=True, text=True)
             report("tampered attestation rejected", out.returncode != 0)
+            # Honest title flow: every transfer/verify uses a current anchor.
+            seller_key, buyer_key = work / "seller.key", work / "buyer.key"
+            seller_pk = run_ok(demo, ["keygen", "--out", str(seller_key)]).strip()
+            buyer_pk = run_ok(demo, ["keygen", "--out", str(buyer_key)]).strip()
+            vault = work / "vault.json"
+            run_ok(demo, ["vault-create", "--vault", str(vault), "--vault-id", "vault-regtest-1", "--controller-pubkey", seller_pk, "--hold-authorities", buyer_pk])
+            genesis_anchor = run_json(demo, ["title-anchor-payload", "--vault", str(vault), "--epoch-seq", "1"])["dcan_payload_hex"]
+            run_ok(demo, ["title-transfer", "--vault", str(vault), "--controller-key", str(seller_key), "--new-controller", buyer_pk, "--price", "250000", "--sale-unix", "4000", "--anchor-payload", genesis_anchor])
+            title_att = work / "title.json"
+            run_ok(demo, ["export", "--vault", str(vault), "--controller-key", str(buyer_key), "--out", str(title_att)])
+            title_anchor = run_json(demo, ["title-anchor-payload", "--vault", str(vault), "--epoch-seq", "2"])["dcan_payload_hex"]
+            out = subprocess.run([str(demo), "verify-title", "--attestation", str(title_att), "--anchor-payload", title_anchor, "--expected-genesis-pubkey", seller_pk], capture_output=True, text=True)
+            report("title attestation verifies against current anchor", out.returncode == 0)
+            out = subprocess.run([str(demo), "verify-title", "--attestation", str(title_att), "--expected-genesis-pubkey", seller_pk], capture_output=True, text=True)
+            report("genesis pubkey alone does not verify title", out.returncode != 0)
             print(json.dumps({"status": "PASS" if all(results) else "FAIL", "txid": txid,
                               "cases_passed": sum(results), "cases_total": len(results)}, indent=2))
             return 0 if all(results) else 1

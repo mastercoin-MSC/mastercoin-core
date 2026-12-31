@@ -80,7 +80,7 @@ fn print_usage() {
          \x20 warranty-transfer --passport FILE --owner-key FILE --new-owner-pubkey HEX66 --sale-unix UNIX\n\
          \x20 warranty-claim --passport FILE --issuer-key FILE --warranty-id ID [--now UNIX]\n\
          \x20 vault-create --vault FILE --vault-id ID --controller-pubkey HEX66 [--hold-authorities HEX66,HEX66]\n\
-         \x20 title-transfer --vault FILE --controller-key FILE --new-controller HEX66 --price N --sale-unix UNIX [--anchor-payload HEX | --op-return HEX]\n\
+         \x20 title-transfer --vault FILE --controller-key FILE --new-controller HEX66 --price N --sale-unix UNIX (--anchor-payload HEX | --op-return HEX | --anchor-tx HEX)\n\
          \x20 title-hold --vault FILE --hold-id ID --reason TEXT --placed-by-key FILE [--placed-unix UNIX]\n\
          \x20 anchor-payload --passport FILE --epoch-seq N\n\
          \x20 title-anchor-payload --vault FILE --epoch-seq N\n\
@@ -715,7 +715,10 @@ impl VaultState {
         }
         Ok(v)
     }
-    fn legal_hold_active(&self) -> bool {
+    /// Hold state derived only from verified signed chain events: the
+    /// caller must have run `validate_vault_chain`, whose recomputation
+    /// reverifies every hold signature. Never read `holds` without that.
+    fn verified_legal_hold_active(&self) -> bool {
         !self.holds.is_empty()
     }
     fn title_transfers(&self) -> Vec<TitleTransferRecord> {
@@ -1107,18 +1110,21 @@ fn cmd_title_transfer(args: &[String]) -> Result<(), String> {
         return Err("sale_unix must be > 0".into());
     }
     validate_vault_chain(&st)?;
-    if st.legal_hold_active() {
+    if st.verified_legal_hold_active() {
         return Err("title transfer refused: vault has legal holds".into());
     }
-    if let Some(anchor) = parse_anchor_flags(&flags)? {
-        let recomputed = st.recompute_chain()?;
-        let expected = title_dcan_anchor(&recomputed, anchor.epoch_seq).map_err(|e| e.to_string())?;
-        if expected.merkle_root != anchor.merkle_root
-            || expected.entry_count != anchor.entry_count
-            || expected.profile_digest != anchor.profile_digest
-        {
-            return Err("title transfer refused: vault differs from supplied anchor".into());
-        }
+    // Fail closed without a trusted, current anchor: local chain checks
+    // alone cannot detect a hold deleted with a recomputed chain.
+    let anchor = parse_anchor_flags(&flags)?.ok_or(
+        "title transfer requires a trusted, current DCAN anchor (--op-return/--anchor-tx/--anchor-payload); a self-consistent local vault alone is not proof of the complete current state",
+    )?;
+    let recomputed = st.recompute_chain()?;
+    let expected = title_dcan_anchor(&recomputed, anchor.epoch_seq).map_err(|e| e.to_string())?;
+    if expected.merkle_root != anchor.merkle_root
+        || expected.entry_count != anchor.entry_count
+        || expected.profile_digest != anchor.profile_digest
+    {
+        return Err("title transfer refused: vault differs from supplied anchor".into());
     }
     let seller_sk = load_secret_key(req(&flags, "--controller-key")?)?;
     let new_controller = parse_pubkey(req(&flags, "--new-controller")?, "--new-controller")?;
@@ -1191,10 +1197,8 @@ fn cmd_title_anchor_payload(args: &[String]) -> Result<(), String> {
     if epoch_seq == 0 {
         return Err("epoch_seq must be > 0".into());
     }
+    validate_vault_chain(&st)?;
     let recomputed = st.recompute_chain()?;
-    if recomputed != st.chain_hashes {
-        return Err("vault chain_hashes do not match recomputed title chain".into());
-    }
     let anchor = title_dcan_anchor(&recomputed, epoch_seq).map_err(|e| e.to_string())?;
     let payload = anchor.encode().map_err(|e| e.to_string())?;
     let op_return = anchor.to_op_return_script().map_err(|e| e.to_string())?;
@@ -1454,7 +1458,7 @@ fn cmd_export(args: &[String]) -> Result<(), String> {
                 st.vault_id.clone(),
                 st.genesis_controller,
                 u32::try_from(st.transfers.len()).map_err(|_| "too many transfers".to_string())?,
-                st.legal_hold_active(),
+                st.verified_legal_hold_active(),
                 st.last_digest,
                 st.title_transfers(),
                 st.holds.clone(),
