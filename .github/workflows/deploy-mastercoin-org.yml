@@ -18,7 +18,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  group: ${{ github.event_name == 'pull_request' && format('deploy-mastercoin-org-pr-{0}', github.event.pull_request.number) || 'deploy-mastercoin-org' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
