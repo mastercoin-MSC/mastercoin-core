@@ -1,5 +1,16 @@
 # Pegged currencies: hardened Phase A / Phase B design (bonded redemption fund)
 
+> **TL;DR — Spec at a Glance**
+>
+> | Field | Summary |
+> |---|---|
+> | **Purpose** | Defines protocol-enforced bonded pegged currencies on Omni L1 across Phase A (in-kind fixed-ratio redemption) and Phase B (t-of-n oracle USD parity with pro-rata failure settlement). |
+> | **Status** | Implemented in C++ (`src/omnicore/peg.cpp`, merged in PR #79) and parked at `NEVER_ACTIVATED_BLOCK` on mainnet, testnet, and regtest; off-chain oracle tooling remains outside L1 consensus. |
+> | **Activation / Gate** | `FEATURE_PEGGED = 22` (`PEGGED_FEATURE_BLOCK = NEVER_ACTIVATED_BLOCK` on mainnet, testnet, and regtest in `src/omnicore/rules.cpp`). |
+> | **Wire / Surface** | Type `54` optional peg trailing block plus Types `57` (Bond Deposit), `58` (Issue Against Bond), `59` (Redeem Request), `60` (Bond Withdraw), `61` (Price Attestation), and `62` (Oracle-Set Update). |
+> | **Code Entrypoints** | [`src/omnicore/peg.h`](../../src/omnicore/peg.h), [`src/omnicore/peg.cpp`](../../src/omnicore/peg.cpp), [`src/omnicore/rules.cpp`](../../src/omnicore/rules.cpp) |
+> | **Read Next** | [PEG-REDTEAM.md](PEG-REDTEAM.md), [PEG-PRIOR-ART.md](PEG-PRIOR-ART.md) |
+
 Status: design specification — C++ implementation merged in PR #79
 (15 Dec 2026, parked at `NEVER_ACTIVATED_BLOCK` on mainnet). It is the
 blue-team counterpart to the red-team pass on the design

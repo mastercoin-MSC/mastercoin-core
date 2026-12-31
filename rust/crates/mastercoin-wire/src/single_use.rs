@@ -1566,6 +1566,34 @@ impl SingleUseStore {
         self.append_and_sync_locked(locked.file_mut(), &bytes, &frame, new_chain)
     }
 
+    /// Non-mutating pre-check for [`Self::claim_pin_digest`]: verifies the WAL
+    /// under the OS lock and returns `Ok(())` only if `leaf` is unpinned or
+    /// already pinned to `digest`. Appends nothing, so a multi-store caller
+    /// can validate every store before pinning any of them. This is not a
+    /// reservation: a racing claim can still land between the check and a
+    /// later `claim_pin_digest`, which then fails closed as usual.
+    pub fn check_pin_digest(&self, leaf: WotsLeafKey, digest: [u8; 32]) -> Result<(), WireError> {
+        if let Some(bound) = self.issuer {
+            if bound != Self::pq_root_binding(&leaf.pq_root) {
+                return Err(err(
+                    "SingleUseStore: leaf registry is bound to a different PQ root",
+                ));
+            }
+        }
+        let mut locked = self.lock_pinned_file()?;
+        let (records, _bytes, _chain) = self.read_and_verify_locked(locked.file_mut())?;
+        for r in &records {
+            if let Record::PinDigest(k, d) = r {
+                if *k == leaf && *d != digest {
+                    return Err(err(
+                        "SingleUseStore: WOTS leaf already pinned to a different digest",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Pin `leaf` to `digest`. Idempotent if `(leaf, digest)` is already recorded;
     /// refuses if `leaf` is pinned to any other digest. Synced under the lock before `Ok`.
     pub fn claim_pin_digest(&self, leaf: WotsLeafKey, digest: [u8; 32]) -> Result<(), WireError> {

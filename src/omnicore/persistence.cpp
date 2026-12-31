@@ -31,8 +31,10 @@
 #include <stdint.h>
 
 #include <fstream>
+#include <limits>
 #include <set>
 #include <string>
+#include <system_error>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -124,6 +126,7 @@ static int write_mp_offers(std::ofstream& file, CHash256& hasher)
         // decompose the key for address
         std::vector<std::string> vstr;
         boost::split(vstr, iter->first, boost::is_any_of("-"), boost::token_compress_on);
+        if (vstr.empty() || vstr[0].empty()) return -1;
         const CMPOffer& offer = iter->second;
         offer.saveOffer(file, vstr[0], hasher);
     }
@@ -138,6 +141,7 @@ static int write_mp_accepts(std::ofstream& file, CHash256& hasher)
         // decompose the key for address
         std::vector<std::string> vstr;
         boost::split(vstr, iter->first, boost::is_any_of("-+"), boost::token_compress_on);
+        if (vstr.size() < 3 || vstr[0].empty() || vstr[2].empty()) return -1;
         const CMPAccept& accept = iter->second;
         accept.saveAccept(file, vstr[0], vstr[2], hasher);
     }
@@ -324,7 +328,9 @@ static int input_mp_offers_string(const std::string& s)
     int64_t btcDesired = boost::lexical_cast<int64_t>(vstr[i++]);
     uint32_t prop_desired = boost::lexical_cast<uint32_t>(vstr[i++]);
     int64_t minFee = boost::lexical_cast<int64_t>(vstr[i++]);
-    uint8_t blocktimelimit = boost::lexical_cast<unsigned int>(vstr[i++]); // lexical_cast can't handle char!
+    unsigned int blocktimelimitRaw = boost::lexical_cast<unsigned int>(vstr[i++]); // lexical_cast can't handle char!
+    if (blocktimelimitRaw > std::numeric_limits<uint8_t>::max()) return -1;
+    uint8_t blocktimelimit = static_cast<uint8_t>(blocktimelimitRaw);
     uint256 txid = uint256S(vstr[i++]);
 
     // TODO: should this be here? There are usually no sanity checks..
@@ -357,10 +363,12 @@ static int input_mp_accepts_string(const std::string& s)
     sellerAddr = vstr[i++];
     prop = boost::lexical_cast<unsigned int>(vstr[i++]);
     buyerAddr = vstr[i++];
-    nBlock = atoi(vstr[i++]);
+    nBlock = boost::lexical_cast<int>(vstr[i++]);
     amountRemaining = boost::lexical_cast<int64_t>(vstr[i++]);
-    amountOriginal = boost::lexical_cast<uint64_t>(vstr[i++]);
-    blocktimelimit = atoi(vstr[i++]);
+    amountOriginal = boost::lexical_cast<int64_t>(vstr[i++]);
+    unsigned int blocktimelimitRaw = boost::lexical_cast<unsigned int>(vstr[i++]);
+    if (blocktimelimitRaw > std::numeric_limits<uint8_t>::max()) return -1;
+    blocktimelimit = static_cast<unsigned char>(blocktimelimitRaw);
     offerOriginal = boost::lexical_cast<int64_t>(vstr[i++]);
     btcDesired = boost::lexical_cast<int64_t>(vstr[i++]);
     txidStr = vstr[i++];
@@ -408,8 +416,12 @@ static int input_mp_crowdsale_string(const std::string& s)
     int64_t nValue = boost::lexical_cast<int64_t>(vstr[i++]);
     uint32_t property_desired = boost::lexical_cast<uint32_t>(vstr[i++]);
     int64_t deadline = boost::lexical_cast<int64_t>(vstr[i++]);
-    uint8_t early_bird = boost::lexical_cast<unsigned int>(vstr[i++]); // lexical_cast can't handle char!
-    uint8_t percentage = boost::lexical_cast<unsigned int>(vstr[i++]); // lexical_cast can't handle char!
+    unsigned int earlyBirdRaw = boost::lexical_cast<unsigned int>(vstr[i++]); // lexical_cast can't handle char!
+    unsigned int percentageRaw = boost::lexical_cast<unsigned int>(vstr[i++]); // lexical_cast can't handle char!
+    if (earlyBirdRaw > std::numeric_limits<uint8_t>::max() ||
+        percentageRaw > std::numeric_limits<uint8_t>::max()) return -1;
+    uint8_t early_bird = static_cast<uint8_t>(earlyBirdRaw);
+    uint8_t percentage = static_cast<uint8_t>(percentageRaw);
     int64_t u_created = boost::lexical_cast<int64_t>(vstr[i++]);
     int64_t i_created = boost::lexical_cast<int64_t>(vstr[i++]);
 
@@ -456,7 +468,9 @@ static int input_mp_mdexorder_string(const std::string& s)
     uint32_t property = boost::lexical_cast<uint32_t>(vstr[i++]);
     int64_t amount_desired = boost::lexical_cast<int64_t>(vstr[i++]);
     uint32_t desired_property = boost::lexical_cast<uint32_t>(vstr[i++]);
-    uint8_t subaction = boost::lexical_cast<unsigned int>(vstr[i++]); // lexical_cast can't handle char!
+    unsigned int subactionRaw = boost::lexical_cast<unsigned int>(vstr[i++]); // lexical_cast can't handle char!
+    if (subactionRaw > std::numeric_limits<uint8_t>::max()) return -1;
+    uint8_t subaction = static_cast<uint8_t>(subactionRaw);
     unsigned int idx = boost::lexical_cast<unsigned int>(vstr[i++]);
     uint256 txid = uint256S(vstr[i++]);
     int64_t amount_remaining = boost::lexical_cast<int64_t>(vstr[i++]);
@@ -590,7 +604,8 @@ static int write_state_file(const CBlockIndex* pBlockIndex, int what)
         // load can settle on it.
         PrintToLog("Failed to write state file %s (result %d)\n", strFile, result);
         file.close();
-        fs::remove(path);
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
         return -1;
     }
 
@@ -600,7 +615,14 @@ static int write_state_file(const CBlockIndex* pBlockIndex, int what)
     file << "!" << hash.ToString() << std::endl;
 
     file.flush();
+    const bool writeOk = file.good();
     file.close();
+    if (!writeOk) {
+        PrintToLog("Failed to flush/finalize state file %s\n", strFile);
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+        return -1;
+    }
     return result;
 }
 
@@ -609,11 +631,22 @@ static void prune_state_files(const CBlockIndex* topIndex)
     // build a set of blockHashes for which we have any state files
     std::set<uint256> statefulBlockHashes;
 
-    fs::directory_iterator dIter(pathStateFiles);
-    fs::directory_iterator endIter;
-    for (; dIter != endIter; ++dIter) {
+    std::error_code ec;
+    std::filesystem::directory_iterator dIter(pathStateFiles, ec);
+    std::filesystem::directory_iterator endIter;
+    if (ec) {
+        PrintToLog("prune_state_files: failed to open persistence directory %s: %s\n",
+                pathStateFiles.string(), ec.message());
+        return;
+    }
+    for (; dIter != endIter; dIter.increment(ec)) {
+        if (ec) {
+            PrintToLog("prune_state_files: directory iteration error: %s\n", ec.message());
+            break;
+        }
         std::string fName = dIter->path().empty() ? "<invalid>" : (*--dIter->path().end()).string();
-        if (!fs::is_regular_file(dIter->status())) {
+        std::error_code statusEc;
+        if (!std::filesystem::is_regular_file(dIter->status(statusEc)) || statusEc) {
             // skip funny business
             PrintToLog("Non-regular file found in persistence directory : %s\n", fName);
             continue;
@@ -642,7 +675,8 @@ static void prune_state_files(const CBlockIndex* topIndex)
             for (int i = 0; i < NUM_FILETYPES; ++i) {
                 auto fileName = strprintf("%s-%s.dat", statePrefix[i], strBlockHash);
                 fs::path path = pathStateFiles / fileName.c_str();
-                fs::remove(path);
+                std::error_code rmEc;
+                std::filesystem::remove(path, rmEc);
             }
         }
     }
@@ -683,6 +717,14 @@ int PersistInMemoryState(const CBlockIndex* pBlockIndex)
         if (write_state_file(pBlockIndex, what) < 0) {
             PrintToLog("PersistInMemoryState: failed to write %s state at block %s; keeping prior checkpoint and watermark\n",
                     statePrefix[what], pBlockIndex->GetBlockHash().ToString());
+            // Remove any earlier files already written for this failed checkpoint
+            // so partial state sets do not accumulate in MP_persist.
+            const std::string blockHashStr = pBlockIndex->GetBlockHash().ToString();
+            for (int written = 0; written < what; ++written) {
+                auto partialName = strprintf("%s-%s.dat", statePrefix[written], blockHashStr);
+                std::error_code rmEc;
+                std::filesystem::remove(pathStateFiles / partialName.c_str(), rmEc);
+            }
             return -1;
         }
     }
@@ -773,10 +815,10 @@ int RestoreInMemoryState(const std::string& filename, int what, bool verifyHash)
     while (file.good()) {
         std::string line;
         std::getline(file, line);
-        if (line.empty() || line[0] == '#') continue;
 
-        // remove \r if the file came from Windows
+        // remove \r if the file came from Windows before checking empty/comment lines
         line.erase(std::remove(line.begin(), line.end(), '\r'), line.end());
+        if (line.empty() || line[0] == '#') continue;
 
         // record and skip hashes in the file
         if (line[0] == '!') {
@@ -812,6 +854,11 @@ int RestoreInMemoryState(const std::string& filename, int what, bool verifyHash)
     }
 
     file.close();
+
+    if (res == 0 && what == FILETYPE_GLOBALS && lines != 1) {
+        PrintToLog("File %s has %d globals lines, expected exactly 1\n", filename, lines);
+        res = -1;
+    }
 
     // The private pool state is exactly one line (the WAL hex, or
     // "-" for an empty pool). A file with no data line or extra

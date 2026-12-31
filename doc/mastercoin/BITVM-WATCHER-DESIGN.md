@@ -1,5 +1,16 @@
 # BitVM watcher/challenger service: design
 
+> **TL;DR — Spec at a Glance**
+>
+> | Field | Summary |
+> |---|---|
+> | **Purpose** | Designs the honest 1-of-n BitVM2 watcher/challenger service that monitors wrapped-BTC bridge claims, pins off-chain assert data, and broadcasts disproof transactions inside the challenge window. |
+> | **Status** | Design specification with zero-dependency Rust watcher core (`mastercoin-bitvm-watcher`) and regtest BitVM slice (`mastercoin-bitvm`) implemented on `main`; not deployed or audited for mainnet bridges (trust-minimized under 1-of-n honesty, never trustless). |
+> | **Activation / Gate** | Zero L1 consensus changes (observes Bitcoin L1 and Omni peg-in/peg-out records; pairs with `FEATURE_PEGGED = 22` parked at `NEVER_ACTIVATED_BLOCK`). |
+> | **Wire / Surface** | Clementine BitVM2 claim/assert/disproof transaction graphs, Lamport/Groth16 chunk assert bundles, and Omni Type `57` wrapped-BTC bond monitoring. |
+> | **Code Entrypoints** | [`rust/crates/mastercoin-bitvm-watcher/src/lib.rs`](../../rust/crates/mastercoin-bitvm-watcher/src/lib.rs), [`rust/crates/mastercoin-bitvm-watcher/src/watcher.rs`](../../rust/crates/mastercoin-bitvm-watcher/src/watcher.rs), [`rust/crates/mastercoin-bitvm/src/lib.rs`](../../rust/crates/mastercoin-bitvm/src/lib.rs) |
+> | **Read Next** | [BITVM-BRIDGE.md](BITVM-BRIDGE.md), [BITVM-IMPLEMENTATION-STATUS.md](BITVM-IMPLEMENTATION-STATUS.md) |
+
 Status: DESIGN ONLY. No code is authorised by this document; any build
 needs a separate maintainer go. Companion to `BITVM-BRIDGE.md` (the
 adopted profile; this document designs the service scoped in its §7,

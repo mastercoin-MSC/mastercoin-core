@@ -22,6 +22,11 @@ implementation or organisation of the same protocol lineage.
 What "governed" means here is deliberately narrow. Most of what
 makes this protocol durable is not discretionary at all:
 
+- **Users choose the implementation.** No user or node operator is
+  bound to this repository or its maintainers. Like Bitcoin Core,
+  people run whichever implementation is safest, best maintained,
+  and faithful to consensus. Stewardship here is earned solely by
+  shipping reliable code, not by title or formal authority.
 - **History is consensus.** Protocol state is re-derived from
   Bitcoin chain history on every reparse. Historical rules,
   activations, and constants are never re-interpreted, edited, or
