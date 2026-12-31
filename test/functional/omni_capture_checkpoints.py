@@ -49,7 +49,7 @@ class OmniCaptureCheckpoints(BitcoinTestFramework):
         outdir = self.options.tmpdir
         md = os.path.join(outdir, "ckpt-log.md")
         js = os.path.join(outdir, "ckpt-log.json")
-        debug_log = os.path.join(node.chain_path, "debug.log")
+        debug_log = os.path.join(node.chain_path, "omnicore.log")  # Omni writes its consensus-hash lines here
         rc = subprocess.run([sys.executable, script, "log", "--debug-log", debug_log,
                              "--heights", "120,125", "--markdown", md, "--json", js]).returncode
         assert_equal(rc, 0)

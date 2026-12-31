@@ -16,7 +16,7 @@ past it. This tool therefore captures checkpoints in one of two ways:
           A requested height the node jumps over between polls is reported as
           MISSED, never guessed.
 
-  log     Parse a debug.log written by a replay that was started with
+  log     Parse an omnicore.log (or debug.log copy) written by a replay that was started with
           -omnishowblockconsensushash=<height> for each requested height (or
           -omnidebug=consensus_hash_every_block). Lines look like:
               Consensus hash for block 450000: <64 hex chars>
@@ -363,10 +363,10 @@ def build_parser() -> argparse.ArgumentParser:
     f.add_argument("--poll", type=float, default=1.0, help="seconds between polls (default 1)")
     f.add_argument("--timeout", type=float, help="give up after this many seconds")
 
-    lg = sub.add_parser("log", help="extract checkpoints from a replay debug.log")
+    lg = sub.add_parser("log", help="extract checkpoints from a replay omnicore.log")
     common(lg)
     rpc_args(lg)
-    lg.add_argument("--debug-log", action="append", required=True, help="debug.log path (repeatable)")
+    lg.add_argument("--debug-log", action="append", required=True, help="omnicore.log path (repeatable)")
     return p
 
 
