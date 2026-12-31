@@ -1,0 +1,19 @@
+.digest .front h1 { font-size:clamp(36px,5vw,64px); line-height:1.1; letter-spacing:-.04em; max-width:22ch; text-wrap:balance; overflow-wrap:break-word; }
+.digest .digest-byline { margin:16px 0 0; font-size:13px; line-height:1.5; color:var(--ink-3); }
+.digest .digest-intro { margin-top:28px; font-size:18px; color:var(--ink-2); }
+.digest .content { color:var(--ink-2); }
+.digest .content ul, .digest .content ol { margin:0 0 16px; padding-left:22px; }
+.digest .content li { margin:0 0 12px; }
+.digest .content li:last-child { margin-bottom:0; }
+.digest .content strong { color:var(--ink); }
+.digest .digest-issues { list-style:none; padding:0; margin:0; }
+.digest .digest-issues li { padding:0 0 24px; margin:0 0 24px; border-bottom:1px solid var(--rule); }
+.digest .digest-issues li:last-child { border-bottom:0; margin:0; padding:0; }
+.digest .digest-issues h3 { margin:0; font-size:24px; line-height:1.25; letter-spacing:-.025em; }
+.digest .digest-issues .digest-byline { margin:8px 0 12px; }
+.digest .digest-issues p:last-child { margin:0; }
+.digest .digest-back { padding:28px 0; }
+@media (max-width:680px) {
+ .digest .front h1 { font-size:36px; }
+ .digest .digest-intro { font-size:17px; }
+}

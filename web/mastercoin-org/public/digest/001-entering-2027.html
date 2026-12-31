@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en" id="top">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<script src="/theme-init.js"></script>
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#ffffff">
+<meta name="referrer" content="no-referrer">
+<meta name="description" content="The December 2026 revival, the mainnet quantum-safe spend, shielded testing on Signet, and the work ahead for 2027.">
+<title>Mastercoin revival completes its first mainnet quantum-safe spend — Mastercoin</title>
+<link rel="canonical" href="https://mastercoin.org/digest/001-entering-2027.html">
+<link rel="alternate" type="application/atom+xml" title="Mastercoin digest" href="/digest/feed.xml">
+<link rel="stylesheet" href="/contributors.css">
+<link rel="stylesheet" href="/digest/digest.css">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="topbar" id="topbar">
+ <div class="sheet top">
+  <a class="site" href="/" aria-label="Mastercoin home"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" class="brand-small" aria-hidden="true" focusable="false"><defs><radialGradient id="nav-coin-bg" cx="34%" cy="24%" r="82%" fx="30%" fy="20%"><stop offset="0%" stop-color="#0A9FE3"/><stop offset="48%" stop-color="#0066AC"/><stop offset="100%" stop-color="#002D69"/></radialGradient><linearGradient id="nav-rim-bevel" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#6DD5FA" stop-opacity="0.55"/><stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.08"/><stop offset="100%" stop-color="#001233" stop-opacity="0.55"/></linearGradient><linearGradient id="nav-emblem-white" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#FFFFFF"/><stop offset="100%" stop-color="#EAF4FC"/></linearGradient><filter id="nav-emblem-shadow" x="-15%" y="-15%" width="130%" height="130%"><feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#00183D" flood-opacity="0.32"/></filter></defs><circle cx="256" cy="256" r="244" fill="url(#nav-coin-bg)"/><circle cx="256" cy="256" r="242" fill="none" stroke="url(#nav-rim-bevel)" stroke-width="4"/><circle cx="256" cy="256" r="212" fill="none" stroke="url(#nav-emblem-white)" stroke-width="10" filter="url(#nav-emblem-shadow)"/><g fill="url(#nav-emblem-white)" filter="url(#nav-emblem-shadow)"><path d="M 206 134 L 104 336 L 178.68 318.82 A 84 84 0 0 1 238.54 203.84 Z"/><path d="M 306 134 L 273.46 203.84 A 84 84 0 0 1 333.32 318.82 L 408 336 Z"/><circle cx="256" cy="286" r="61"/></g></svg><span>Mastercoin</span></a>
+  <nav aria-label="Contents"><ul><li><a href="#landed">What landed</a></li><li><a href="#verified">Verified</a></li><li><a href="#in-flight">In flight</a></li><li><a href="#contributors">Contributors</a></li><li><a href="#next">What is next</a></li></ul></nav>
+  <div class="theme js-only" role="group" aria-label="Color theme">
+   <button type="button" data-theme-choice="light" aria-pressed="false">Light</button>
+   <button type="button" data-theme-choice="dark" aria-pressed="false">Dark</button>
+   <button type="button" data-theme-choice="auto" aria-pressed="true">Auto</button>
+  </div>
+ </div>
+
+</header>
+<div class="sheet">
+<main id="main" class="digest">
+<article>
+<div class="front">
+<h1>Mastercoin revival completes its first mainnet quantum-safe spend</h1>
+<p class="digest-byline">Issue 001 · <time datetime="2026-12-30T00:00:00-05:00">30 December 2026</time></p>
+<div class="content prose digest-intro">
+<p>Mastercoin Core carries on from Omni Core's last release, <a href="https://github.com/mastercoin-MSC/mastercoin-core/commit/9f4b286d04771ecfcc672fe5396bb3045909e4da">v0.12.0.1</a>, published in February 2023. After some early work in late October and November 2026, development picked up in December: we <a href="https://github.com/mastercoin-MSC/mastercoin-core/commit/ef52afb226103a2af3b3f971b71c0a2b1f7b7f6e">adopted a revival roadmap</a> and <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/14">began merging changes</a>. This is where the work stands as we enter 2027.</p>
+</div>
+</div>
+<section id="landed" aria-labelledby="landed-h"><div class="margin"><h2 id="landed-h">What landed</h2></div><div class="content prose">
+<ul>
+ <li>Mastercoin Core can recognize Quantum-Safe Bitcoin (QSB) scripts (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/52">#52</a>). That recognition is still switched off on mainnet.</li>
+ <li>Omni RPC calls now wait for pending validation to finish (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/763">#763</a>), a fix taken from Omni Core.</li>
+ <li>We merged the code for the <a href="https://signet.mastercoin.org/">Signet verifier</a> (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1088">#1088</a>) and added decoders for all 26 active Omni transaction types (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1107">#1107</a>).</li>
+</ul>
+</div></section>
+<section id="verified" aria-labelledby="verified-h"><div class="margin"><h2 id="verified-h">Verified</h2></div><div class="content prose">
+<ul>
+ <li>On 27 December 2026, Mastercoin's first mainnet quantum-safe spend was confirmed in <a href="https://mempool.space/block/00000000000000000001fedb5793bd05cda55c1e2f0e6323c084bf9c9d757335">Bitcoin block 981,797</a>. The <a href="https://mempool.space/tx/4164f23ff822136509cba0c4b0dd5d541c2c3d2040d6a549eb1d19ccff3db27a">mainnet transaction</a> followed a <a href="https://mempool.space/signet/tx/bd21b7c1cb17739dc79219deefd34b71049f0cb3f6c7cfdf3fb247f6fee4d855">rehearsal on Signet</a> the day before. Both moved only Bitcoin. The mainnet spend used an experimental setting with about 80-bit protection against forgery while the transaction was unconfirmed, and about 150 bits once confirmed (<a href="https://github.com/mastercoin-MSC/mastercoin-core/issues/65#issuecomment-8113247676">record</a>).</li>
+ <li>On Signet, 0.10 MSC was <a href="https://mempool.space/signet/tx/aac3787846d44b3000e371b4f4dd5490893eae98edaf72227e24f0db9db5d8d9">shielded</a>, 0.06 MSC of it <a href="https://mempool.space/signet/tx/bd16d3aa3e99ecbf8533e8dd16e48349bbb892502e040d758cd8a407bb2e1dd3">transferred privately</a>, and that amount <a href="https://mempool.space/signet/tx/4371e359309fb510c93acf448e145dc610d79f7c0ec0fec691852fe42faa7317">unshielded</a>. The project checked all three proofs against its code at the time. The shielded code has not been audited.</li>
+ <li>A Signet sweep on 30 December, beginning in <a href="https://mempool.space/signet/block/00000000000000000dec57efe8263170e926436222819b79b8138ef9180ba887">block 337,475</a>, found decoding errors in the verifier. The <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1107">fix</a> added tests for all 26 types and passed a separate review.</li>
+</ul>
+</div></section>
+<section id="in-flight" aria-labelledby="in-flight-h"><div class="margin"><h2 id="in-flight-h">In flight</h2></div><div class="content prose">
+<ul>
+ <li>Mastercoin Core 24.1.0rc1 is in preparation. We <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1114">set the release-candidate flag</a> in the build file, although that change does not yet make the binaries report 24.1.0rc1, and <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1112">drafted the release notes</a>. Nothing has been tagged, signed or published. Work on <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1113">preparing checksums for signing</a> is not yet merged.</li>
+ <li>Replay verification is still open. The <a href="https://github.com/mastercoin-MSC/mastercoin-core/issues/425#issuecomment-8225587040">replay started on 30 December</a> includes two unmerged consensus fixes, <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1061">#1061</a> and <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1062">#1062</a>, and the draft release notes are still waiting for its checkpoints (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1111">#1111</a>).</li>
+ <li>Shielded transfers are tested on Signet only and are <strong>not live on mainnet</strong>. Pegged assets, whose code was <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/79">merged earlier</a>, are not activated on mainnet.</li>
+</ul>
+</div></section>
+<section id="contributors" aria-labelledby="contributors-h"><div class="margin"><h2 id="contributors-h">Contributors</h2></div><div class="content prose">
+<ul>
+ <li><a href="https://github.com/profbernardoj">Bernardo Johnston</a> was the first contributor to the revival (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/52">#52</a>). He implemented QSB, which <a href="https://github.com/DavidAJohnston">David Johnston</a> designed and led, based on Avihu Levy's work (<a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/980c5e00afc4f751d781e655d27401c6c7ca34ca/doc/mastercoin/QSB-ADOPTION.md#credit">credit record</a>).</li>
+ <li><a href="https://github.com/hypothesis-next">hypothesis-next</a> joined early with <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/298">payload codecs</a> and became the revival's most prolific bug-hunter, fixing errors in the shielded bridge (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/427">#427</a>), the indexer (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/404">#404</a>, <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/405">#405</a>) and the servers on macOS (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/406">#406</a>).</li>
+ <li><a href="https://github.com/dexX7">dexX7</a> diagnosed failing OmniJ tests and pointed us to Omni Core <a href="https://github.com/OmniLayer/omnicore/pull/1341">#1341</a> and <a href="https://github.com/OmniLayer/omnicore/pull/1342">#1342</a>; we <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/763">ported</a> his fix from the latter.</li>
+ <li>On Reddit, u/Old_Veterinarian6986, u/Ok_Currency7998 and u/Odd-Treacle6822 reviewed the shielded cryptography, leading to <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/263">reference tests and timing fixes</a>. u/keenlyyawningdentist found a timing side channel, <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/265">fixed in #265</a>.</li>
+</ul>
+<p>The full list is on the [contributors page](/contributors.html). <a href="https://github.com/voantony">voantony</a> is the maintainer of Mastercoin Core.</p>
+</div></section>
+<section id="next" aria-labelledby="next-h"><div class="margin"><h2 id="next-h">What is next</h2></div><div class="content prose">
+<p>In 2027 we plan to work through these stages:</p>
+<ol>
+ <li><strong><a href="https://github.com/mastercoin-MSC/mastercoin-core/milestone/1">Phase 0</a>, first:</strong> a signed release with published consensus-hash checkpoints (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1111">#1111</a>).</li>
+ <li><strong><a href="https://github.com/mastercoin-MSC/mastercoin-core/milestone/3">Phase 4</a>:</strong> shielded transfers on mainnet, only after the spent-funds registry is repaired, users have a guaranteed exit, and the independent reviews are done (<a href="https://github.com/mastercoin-MSC/mastercoin-core/issues/751">#751</a>; <a href="https://mempool.space/signet/tx/bd16d3aa3e99ecbf8533e8dd16e48349bbb892502e040d758cd8a407bb2e1dd3">Signet test</a>).</li>
+ <li><strong><a href="https://github.com/mastercoin-MSC/mastercoin-core/milestone/2">Phase 3</a> and <a href="https://github.com/mastercoin-MSC/mastercoin-core/milestone/4">Phase 5</a>, as they are ready:</strong> base-layer upgrades, including pegged assets (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/79">#79</a>), and wallets, swaps and commerce in real use (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/688">#688</a>).</li>
+</ol>
+<p>We would like 2027 to put Mastercoin back into everyday use. Each step that changes the protocol will wait until it has passed its checks.</p>
+</div></section>
+<p class="digest-back"><a href="/digest/">All digest issues</a> · <a href="/digest/feed.xml">Atom feed</a></p>
+</article>
+</main>
+<footer>
+ <div class="footer-brand"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" class="brand-foot" aria-hidden="true" focusable="false"> <defs> <mask id="cutout"> <rect width="512" height="512" fill="#FFFFFF"/> <circle cx="256" cy="256" r="212" fill="none" stroke="#000000" stroke-width="10"/> <path d="M 206 134 L 104 336 L 178.68 318.82 A 84 84 0 0 1 238.54 203.84 Z" fill="#000000"/> <path d="M 306 134 L 273.46 203.84 A 84 84 0 0 1 333.32 318.82 L 408 336 Z" fill="#000000"/> <circle cx="256" cy="286" r="61" fill="#000000"/> </mask> </defs> <circle cx="256" cy="256" r="244" fill="currentColor" mask="url(#cutout)"/> </svg><p>Mastercoin Core software is open source under the MIT licence.</p></div>
+ <a href="#top">Back to top ↑</a>
+</footer>
+</div>
+<script src="/contributors.js"></script>
+</body>
+</html>
