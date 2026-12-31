@@ -973,6 +973,9 @@
     .tag.brand { background: var(--brand-soft); color: var(--ink); }
 
     .card h3 { margin: 2px 0 0; font-size: 1.08rem; letter-spacing: -0.02em; }
+    .card h3 a { color: inherit; text-decoration: none; }
+    .card h3 a:hover { text-decoration: underline; }
+    #latest .section-lede { margin-top: 20px; }
     .card p { margin: 0; font-size: 0.89rem; color: var(--muted); }
     .card ul {
       margin: 4px 0 0;
