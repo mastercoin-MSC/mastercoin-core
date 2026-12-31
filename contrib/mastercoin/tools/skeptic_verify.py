@@ -62,6 +62,7 @@ CORE_ZERO_DEP_CRATES = (
     "mastercoin-proxy",
     "mastercoin-swap",
     "mastercoin-escrow",
+    "mastercoin-channel-escrow",
     "mastercoin-sponsor",
     "mastercoin-issuer",
     "mastercoin-indexer",
