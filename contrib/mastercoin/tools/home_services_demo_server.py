@@ -11,12 +11,16 @@ Run:
   python3 contrib/mastercoin/tools/home_services_demo_server.py \
       --bin rust/target/release/mastercoin-home-demo
 
-Experimental, Signet only, not audited, no real funds. Never broadcasts.
+Experimental, Signet only, not audited, no real funds. Never broadcasts
+unless started with explicit --signet-rpc/--signet-wallet options (see
+--help); even then it only broadcasts a single Omni Class C DCAN anchor
+transaction from the operator's dedicated Signet wallet.
 """
 from __future__ import annotations
 
 import argparse
 import base64
+from decimal import Decimal, InvalidOperation
 import hashlib
 import hmac
 import json
@@ -54,6 +58,81 @@ STATIC = {
 }
 CTYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
           ".css": "text/css; charset=utf-8"}
+MAX_ANCHOR_FEE_SATS = 5000
+ANCHOR_RATE_LIMIT_SEC = 30
+ANCHOR_BINDING_DOMAIN = b"mastercoin-home-demo-anchor-binding/v1"
+# What the Signet anchor covers (shown in the UI and README, verbatim):
+ANCHOR_COVERS = (
+    "On-chain DCAN (profile mastercoin-warranty-passport/v1) commits to the "
+    "passport chain_hashes: every warranty registration/claim and ownership "
+    "transfer recorded at broadcast time. The installation record document "
+    "is bound alongside it: the server stores SHA-256 binding over the "
+    "passport merkle_root/profile/epoch/entry_count and the record's "
+    "doc-vault commitment, and re-checks that binding on every status "
+    "read. Changing the record, issuing a warranty, or transferring "
+    "ownership changes the committed values and makes the old anchor stale.")
+
+
+def anchor_binding(anchor: dict, record_commitment: str) -> str:
+    """Smallest compatible binding: passport DCAN fields + record commitment."""
+    def _b(hexstr):
+        try:
+            return bytes.fromhex(hexstr or "")
+        except ValueError:
+            return b""
+    pre = ANCHOR_BINDING_DOMAIN + b"\x00"
+    pre += _b(anchor.get("merkle_root"))
+    pre += _b(anchor.get("profile_digest"))
+    pre += int(anchor.get("epoch_seq") or 0).to_bytes(8, "big")
+    pre += int(anchor.get("entry_count") or 0).to_bytes(4, "big")
+    pre += _b(record_commitment)
+    return hashlib.sha256(pre).hexdigest()
+
+
+def op_return_data_hex(anchor: dict) -> str:
+    """73-byte pushed data ('omni'||type||DCAN) from an anchor-payload dict."""
+    script_hex = (anchor or {}).get("op_return_hex") or ""
+    try:
+        script = bytes.fromhex(script_hex)
+    except ValueError:
+        script = b""
+    if len(script) == 75 and script[:2] == b"\x6a\x49":
+        return script[2:].hex()
+    dcan_hex = (anchor or {}).get("dcan_payload_hex") or ""
+    try:
+        dcan = bytes.fromhex(dcan_hex)
+    except ValueError:
+        dcan = b""
+    if len(dcan) == 65:
+        return (b"omni" + b"\x00\x00\x00\xc8" + dcan).hex()
+    raise CliError("anchor payload has no usable OP_RETURN/DCAN data")
+
+
+def extract_op_return_hex(data) -> str | None:
+    anchor = decode_dcan_from_api_tx(data)
+    if anchor is None:
+        return None
+    outs = data.get("outputs") or data.get("vout") or [] if isinstance(data, dict) else []
+    if isinstance(outs, list):
+        for o in outs:
+            if not isinstance(o, dict):
+                continue
+            hx = None
+            for k in ("script_hex", "scriptpubkey_hex", "scriptpubkey", "hex"):
+                if isinstance(o.get(k), str):
+                    hx = o[k]; break
+            if hx is None and isinstance(o.get("scriptPubKey"), dict):
+                hx = o["scriptPubKey"].get("hex")
+            elif hx is None and isinstance(o.get("scriptPubKey"), str):
+                hx = o["scriptPubKey"]
+            if isinstance(hx, str) and hx.strip():
+                try:
+                    script = bytes.fromhex(hx.strip())
+                except ValueError:
+                    continue
+                if len(script) == 75 and script[:2] == b"\x6a\x49":
+                    return script.hex()
+    return None
 
 
 def _sha256(b: bytes) -> bytes:
@@ -130,15 +209,83 @@ class CliError(RuntimeError):
     pass
 
 
+class RpcError(RuntimeError):
+    def __init__(self, code, message):
+        super().__init__(f"RPC error {code}: {str(message)[:300]}")
+        self.code = code
+
+
+class SignetRpcClient:
+    """Bitcoin Core JSON-RPC via cookie file (or user/pass). Never logs secrets."""
+
+    def __init__(self, url: str, wallet: str = "", cookie_file=None,
+                 rpc_user: str = "", rpc_password: str = "", timeout: int = 30):
+        self.url = (url or "").rstrip("/")
+        self.wallet = wallet or ""
+        self.cookie_file = Path(cookie_file) if cookie_file else None
+        self._user = rpc_user or ""
+        self._password = rpc_password or ""
+        self.timeout = timeout
+        self._id = 0
+
+    def _auth_header(self) -> str:
+        user, password = self._user, self._password
+        if self.cookie_file is not None:
+            text = self.cookie_file.read_text(encoding="utf-8").strip()
+            user, _, password = text.partition(":")
+        token = base64.b64encode(f"{user}:{password}".encode()).decode()
+        return f"Basic {token}"
+
+    def call(self, method: str, params=None, wallet: bool = False):
+        from urllib.parse import quote as _q
+        url = self.url
+        if wallet and self.wallet:
+            url = f"{self.url}/wallet/{_q(self.wallet, safe='')}"
+        self._id += 1
+        body = json.dumps({"jsonrpc": "1.0", "id": self._id,
+                           "method": method, "params": params or []}).encode()
+        req = urllib.request.Request(
+            url, data=body, method="POST",
+            headers={"Authorization": self._auth_header(),
+                     "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            try:
+                data = json.loads(e.read().decode(errors="replace"))
+            except Exception:
+                raise RpcError(e.code, "RPC HTTP error") from None
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            raise RpcError(-1, f"RPC connection failed ({type(e).__name__})") from None
+        if isinstance(data, dict) and data.get("error"):
+            err = data["error"] or {}
+            raise RpcError(err.get("code", -1), err.get("message", "RPC error"))
+        return data.get("result") if isinstance(data, dict) else None
+
+
 class DemoApp:
-    def __init__(self, bin_path: Path, data_dir: Path, web_dir: Path, token: str | None = None):
+    def __init__(self, bin_path: Path, data_dir: Path, web_dir: Path, token: str | None = None,
+                 signet_rpc=None, allow_regtest: bool = False,
+                 anchor_fee_cap_sats: int = MAX_ANCHOR_FEE_SATS,
+                 anchor_rate_limit_sec: int = ANCHOR_RATE_LIMIT_SEC,
+                 signet_fetcher=None):
         self.bin = Path(bin_path)
         self.data_dir = Path(data_dir)
         self.web_dir = Path(web_dir)
         self.token = token or secrets.token_urlsafe(32)
+        self.signet_rpc = signet_rpc
+        self.allow_regtest = allow_regtest
+        self.anchor_fee_cap_sats = int(anchor_fee_cap_sats)
+        self.anchor_rate_limit_sec = int(anchor_rate_limit_sec)
+        self.signet_fetcher = signet_fetcher
         self.lock = threading.Lock()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         (self.data_dir / "inst").mkdir(exist_ok=True)
+
+    @property
+    def signet_enabled(self) -> bool:
+        return self.signet_rpc is not None
 
     # -- CLI ---------------------------------------------------------------
     def cli(self, args: list[str]) -> dict:
@@ -215,6 +362,43 @@ class DemoApp:
                         continue
         return out
 
+    def _current_record_commitment(self, meta: dict, d: Path) -> str:
+        rec = meta.get("record") or {}
+        stored = rec.get("commitment") or ""
+        rb = d / "record.bin"
+        salt_hex = rec.get("salt_hex") or ""
+        if rb.is_file() and salt_hex:
+            try:
+                cur = doc_commitment(rb.read_bytes(), bytes.fromhex(salt_hex))
+                return cur.get("commitment") or stored
+            except Exception:
+                return stored
+        return stored
+
+    def _anchor_state(self, meta: dict, anchor, record_commitment: str) -> dict:
+        stored = meta.get("signet_anchor") if isinstance(meta.get("signet_anchor"), dict) else None
+        if not stored or not anchor:
+            return {"status": "not anchored", "label": "not anchored",
+                    "txid": (stored or {}).get("txid", "") if stored else (meta.get("anchor_txid") or ""),
+                    "binding": anchor_binding(anchor, record_commitment) if anchor else "",
+                    "stored": stored}
+        binding = anchor_binding(anchor, record_commitment)
+        current = (
+            stored.get("merkle_root") == anchor.get("merkle_root")
+            and stored.get("profile_digest") == anchor.get("profile_digest")
+            and stored.get("epoch_seq") == anchor.get("epoch_seq")
+            and stored.get("entry_count") == anchor.get("entry_count")
+            and stored.get("record_commitment") == record_commitment
+            and stored.get("binding") == binding)
+        if not current:
+            return {"status": "stale", "label": "stale (state changed since anchor)",
+                    "txid": stored.get("txid", ""), "binding": binding, "stored": stored}
+        if stored.get("confirmed"):
+            return {"status": "confirmed", "label": "anchored (Signet, confirmed)",
+                    "txid": stored.get("txid", ""), "binding": binding, "stored": stored}
+        return {"status": "pending", "label": "pending (broadcast, awaiting confirmation)",
+                "txid": stored.get("txid", ""), "binding": binding, "stored": stored}
+
     def public_view(self, meta: dict) -> dict:
         d = self._inst_dir(meta["id"])
         passport = {}
@@ -230,6 +414,9 @@ class DemoApp:
                 anchor = self.cli(["anchor-payload", "--passport", str(pf), "--epoch-seq", "1"])
             except CliError:
                 anchor = None
+        record_commitment = self._current_record_commitment(meta, d)
+        state = self._anchor_state(meta, anchor, record_commitment)
+        confirmed = state["status"] == "confirmed"
         return {
             "id": meta["id"], "property_ref": meta["property_ref"],
             "owner_pubkey": passport.get("owner_pubkey", meta.get("owner_pubkey", "")),
@@ -237,11 +424,16 @@ class DemoApp:
             "transfers": passport.get("transfers", []),
             "transfer_count": passport.get("transfer_count", 0),
             "record": meta.get("record", {}),
+            "record_commitment": record_commitment,
             "anchor_payload": anchor,
-            "anchor_txid": meta.get("anchor_txid") or "",
-            "anchored": bool(meta.get("anchored")),
-            "anchor_label": ("anchored (Signet, confirmed)" if meta.get("anchored")
-                             else "not anchored"),
+            "anchor_txid": state["txid"] or meta.get("anchor_txid") or "",
+            "anchored": confirmed,
+            "anchor_status": state["status"],
+            "anchor_label": state["label"],
+            "anchor_binding": state["binding"],
+            "anchor_covers": ANCHOR_COVERS,
+            "signet_enabled": self.signet_enabled,
+            "anchor_fee_cap_sats": self.anchor_fee_cap_sats,
         }
 
     def detail(self, inst_id: str) -> dict:
@@ -311,6 +503,8 @@ class DemoApp:
                       "--start", str(now), "--expires", str(now + 5 * 365 * 86400),
                       "--transferable", "true" if transferable else "false",
                       "--terms-file", str(terms_file)])
+            meta["anchored"] = False  # passport changed; prior anchor is stale
+            self._save_meta(meta)
             view = self.public_view(meta)
             view["terms_sha256"] = hashlib.sha256(terms).hexdigest()
             return view
@@ -375,6 +569,202 @@ class DemoApp:
             if outcome == "MATCH":
                 meta["anchor_txid"] = txid
                 meta["anchored"] = True
+                rec_commit = view.get("record_commitment") or ""
+                meta["signet_anchor"] = {
+                    "txid": txid, "raw_tx_hex": (meta.get("signet_anchor") or {}).get("raw_tx_hex", ""),
+                    "merkle_root": expected.get("merkle_root"),
+                    "profile_digest": expected.get("profile_digest"),
+                    "epoch_seq": expected.get("epoch_seq"),
+                    "entry_count": expected.get("entry_count"),
+                    "record_commitment": rec_commit,
+                    "binding": anchor_binding(expected, rec_commit),
+                    "confirmed": True, "source": "manual",
+                    "last_broadcast_at": (meta.get("signet_anchor") or {}).get("last_broadcast_at", 0),
+                    "broadcast_attempts": (meta.get("signet_anchor") or {}).get("broadcast_attempts", 0)}
+                self._save_meta(meta)
+            view = self.public_view(meta)
+            view["anchor_check"] = outcome
+            return view
+
+    # -- Signet broadcast (only when operator enabled RPC) --------------------
+    def _rpc_call(self, method, params=None, wallet=False):
+        try:
+            return self.signet_rpc.call(method, params or [], wallet=wallet)
+        except TypeError:
+            # Test doubles may accept only (method, params).
+            return self.signet_rpc.call(method, params or [])
+
+    def anchor_broadcast(self, inst_id: str) -> dict:
+        if not self.signet_enabled:
+            raise CliError("Signet anchoring is disabled (start server with "
+                           "--signet-rpc and --signet-wallet to enable)")
+        with self.lock:
+            meta = self._load_meta(inst_id)
+            d = self._inst_dir(inst_id)
+            view0 = self.public_view(meta)
+            expected = view0.get("anchor_payload") or {}
+            if not expected.get("merkle_root"):
+                raise CliError("no anchor payload for this installation")
+            record_commitment = view0.get("record_commitment") or ""
+            binding = anchor_binding(expected, record_commitment)
+            stored = meta.get("signet_anchor") if isinstance(meta.get("signet_anchor"), dict) else None
+            same = bool(stored and stored.get("binding") == binding
+                        and stored.get("merkle_root") == expected.get("merkle_root")
+                        and stored.get("record_commitment") == record_commitment
+                        and stored.get("raw_tx_hex") and stored.get("txid"))
+            if not same:
+                info = self._rpc_call("getblockchaininfo")
+                chain = (info or {}).get("chain") if isinstance(info, dict) else None
+                allowed = {"signet", "regtest"} if self.allow_regtest else {"signet"}
+                if chain not in allowed:
+                    raise CliError(f"refusing to broadcast: node chain is {chain!r}, need signet")
+                data_hex = op_return_data_hex(expected)
+                expected_script = "6a49" + data_hex
+                if len(bytes.fromhex(expected_script)) != 75:
+                    raise CliError("anchor OP_RETURN is not the 75-byte Class C script")
+                created = self._rpc_call(
+                    "walletcreatefundedpsbt",
+                    [[], [{"data": data_hex}], 0, {"feeRate": 0.00001}], wallet=True)
+                if not isinstance(created, dict) or not created.get("psbt"):
+                    raise CliError("wallet did not return a funded PSBT")
+                try:
+                    fee_sats = int((Decimal(str(created.get("fee"))) * Decimal(100_000_000)).to_integral_value())
+                except (InvalidOperation, ValueError, TypeError):
+                    raise CliError("wallet returned an unparsable fee") from None
+                if fee_sats < 0 or fee_sats > self.anchor_fee_cap_sats:
+                    raise CliError(f"refusing to sign: fee {fee_sats} sats exceeds cap "
+                                   f"{self.anchor_fee_cap_sats} sats")
+                processed = self._rpc_call(
+                    "walletprocesspsbt", [created["psbt"], True, "ALL", False, True], wallet=True)
+                if not isinstance(processed, dict) or not processed.get("complete") or not processed.get("hex"):
+                    raise CliError("wallet did not produce a fully signed transaction")
+                raw_hex = processed["hex"]
+                decoded = self._rpc_call("decoderawtransaction", [raw_hex])
+                txid = (decoded or {}).get("txid") if isinstance(decoded, dict) else None
+                if not isinstance(txid, str) or not TXID_RE.match(txid.lower()):
+                    raise CliError("node did not return a valid txid for the signed transaction")
+                txid = txid.lower()
+                # Relayability / Class C shape check before broadcast.
+                scripts = []
+                for o in (decoded.get("vout") or []):
+                    if isinstance(o, dict):
+                        spk = o.get("scriptPubKey") or {}
+                        hx = spk.get("hex") if isinstance(spk, dict) else None
+                        if isinstance(hx, str):
+                            scripts.append(hx.lower())
+                if scripts.count(expected_script.lower()) != 1:
+                    raise CliError("signed transaction does not contain exactly one "
+                                   "75-byte Omni Class C OP_RETURN anchor")
+                if sum(1 for s in scripts if s.startswith("6a")) != 1:
+                    raise CliError("signed transaction contains an unexpected OP_RETURN")
+                test = self._rpc_call("testmempoolaccept", [[raw_hex]])
+                if not (isinstance(test, list) and test and isinstance(test[0], dict)
+                        and test[0].get("allowed") is True):
+                    raise CliError("node mempool would not accept the anchor transaction")
+                # Persist signed tx + txid BEFORE broadcast (crash-safe idempotency).
+                stored = {"txid": txid, "raw_tx_hex": raw_hex,
+                          "merkle_root": expected.get("merkle_root"),
+                          "profile_digest": expected.get("profile_digest"),
+                          "epoch_seq": expected.get("epoch_seq"),
+                          "entry_count": expected.get("entry_count"),
+                          "record_commitment": record_commitment,
+                          "binding": binding, "confirmed": False, "source": "broadcast",
+                          "fee_sats": fee_sats, "last_broadcast_at": 0,
+                          "broadcast_attempts": 0, "created_at": int(time.time())}
+                meta["signet_anchor"] = stored
+                meta["anchor_txid"] = txid
+                meta["anchored"] = False
+                self._save_meta(meta)
+            # Rate-limit broadcasts; retry always reuses the same raw tx.
+            now = int(time.time())
+            last = int(stored.get("last_broadcast_at") or 0)
+            if last and now - last < self.anchor_rate_limit_sec:
+                view = self.public_view(meta)
+                view["anchor_broadcast"] = "RATE LIMITED (retry reuses same transaction)"
+                return view
+            stored["last_broadcast_at"] = now
+            stored["broadcast_attempts"] = int(stored.get("broadcast_attempts") or 0) + 1
+            meta["signet_anchor"] = stored
+            self._save_meta(meta)  # persist attempt before broadcast
+            outcome = "BROADCAST"
+            try:
+                sent = self._rpc_call("sendrawtransaction", [stored["raw_tx_hex"]])
+                if isinstance(sent, str) and sent.lower() != stored["txid"]:
+                    outcome = "BROADCAST TXID MISMATCH"
+            except RpcError as e:
+                msg = str(e).lower()
+                if any(s in msg for s in ("already in block", "already known",
+                                          "txn-already-in-mempool", "already in mempool")):
+                    outcome = "ALREADY KNOWN"
+                else:
+                    view = self.public_view(self._load_meta(inst_id))
+                    view["anchor_broadcast"] = f"BROADCAST FAILED (same transaction kept for retry): {str(e)[:200]}"
+                    return view
+            except Exception as e:  # timeout etc: keep persisted tx, stay pending
+                view = self.public_view(self._load_meta(inst_id))
+                view["anchor_broadcast"] = f"BROADCAST UNKNOWN (same transaction kept for retry): {type(e).__name__}"
+                return view
+            view = self.public_view(self._load_meta(inst_id))
+            view["anchor_broadcast"] = outcome
+            return view
+
+    def anchor_status(self, inst_id: str, fetcher=None) -> dict:
+        with self.lock:
+            meta = self._load_meta(inst_id)
+            d = self._inst_dir(inst_id)
+            view = self.public_view(meta)
+            if view.get("anchor_status") in ("not anchored", "stale"):
+                view["anchor_check"] = ("NOT AN ANCHOR" if view.get("anchor_status") == "not anchored"
+                                        else "STALE")
+                return view
+            txid = view.get("anchor_txid") or ""
+            if not TXID_RE.match(txid.lower()):
+                view["anchor_check"] = "NOT AN ANCHOR"
+                return view
+            fetch = fetcher or self.signet_fetcher or self._fetch_signet_tx
+            data = fetch(txid)
+            if data is None:
+                view["anchor_check"] = "TX NOT FOUND"
+                return view
+            expected = view.get("anchor_payload") or {}
+            anchor = decode_dcan_from_api_tx(data)
+            conf = data.get("confirmations") if isinstance(data, dict) else None
+            if anchor is None:
+                outcome = "NOT AN ANCHOR"
+            elif not isinstance(conf, (int, float)) or isinstance(conf, bool) or conf < 1:
+                outcome = "NOT CONFIRMED"
+            elif (anchor.get("merkle_root") != expected.get("merkle_root")
+                  or anchor.get("profile_digest") != expected.get("profile_digest")
+                  or anchor.get("epoch_seq") != expected.get("epoch_seq")
+                  or anchor.get("entry_count") != expected.get("entry_count")):
+                outcome = "MISMATCH"
+            else:
+                # Document binding alongside the passport, then CLI verify
+                # of the exported warranty against the tx OP_RETURN.
+                stored = meta.get("signet_anchor") or {}
+                if (stored.get("record_commitment") != (view.get("record_commitment") or "")
+                        or stored.get("binding") != view.get("anchor_binding")):
+                    outcome = "MISMATCH"
+                else:
+                    op_hex = extract_op_return_hex(data)
+                    if not op_hex:
+                        outcome = "NOT AN ANCHOR"
+                    else:
+                        try:
+                            att = d / "attestation.json"
+                            self.cli(["export", "--passport", str(d / "passport.json"),
+                                      "--out", str(att)])
+                            self.cli(["verify", "--attestation", str(att),
+                                      "--op-return", op_hex])
+                            outcome = "MATCH"
+                        except CliError:
+                            outcome = "MISMATCH"
+            if outcome == "MATCH":
+                stored = dict(meta.get("signet_anchor") or {})
+                stored["confirmed"] = True
+                meta["signet_anchor"] = stored
+                meta["anchor_txid"] = txid
+                meta["anchored"] = True
                 self._save_meta(meta)
             view = self.public_view(meta)
             view["anchor_check"] = outcome
@@ -404,7 +794,9 @@ class DemoApp:
             ctype = CTYPES.get(f.suffix, "application/octet-stream")
             return 200, {"Content-Type": ctype}, f.read_bytes()
         if path == "/api/bootstrap" and method == "GET":
-            return self._json(200, {"token": self.token,
+            return self._json(200, {"token": self.token, "signet_enabled": self.signet_enabled,
+                                    "anchor_fee_cap_sats": self.anchor_fee_cap_sats,
+                                    "anchor_covers": ANCHOR_COVERS,
                                     "installations": self.list_installations()})
         if path.startswith("/api/"):
             if method == "POST":
@@ -428,7 +820,7 @@ class DemoApp:
                     return self._json(200, self.detail(m.group(1)))
                 if method == "POST" and path == "/api/installations":
                     return self._json(201, self.create(payload))
-                m = re.fullmatch(r"/api/installations/([A-Za-z0-9_-]+)/(warranty|transfer|verify|anchor-check)", path)
+                m = re.fullmatch(r"/api/installations/([A-Za-z0-9_-]+)/(warranty|transfer|verify|anchor-check|anchor|anchor-status)", path)
                 if m and method == "POST":
                     iid, action = m.group(1), m.group(2)
                     if action == "warranty":
@@ -437,6 +829,10 @@ class DemoApp:
                         return self._json(200, self.transfer(iid))
                     if action == "verify":
                         return self._json(200, self.verify(iid))
+                    if action == "anchor":
+                        return self._json(200, self.anchor_broadcast(iid))
+                    if action == "anchor-status":
+                        return self._json(200, self.anchor_status(iid))
                     return self._json(200, self.anchor_check(iid, payload))
                 return self._json(404, {"error": "not found"})
             except CliError as e:
@@ -517,17 +913,43 @@ def main() -> int:
     ap.add_argument("--data-dir", default=None,
                     help="private data dir outside the repo "
                          "(default: <system temp>/mastercoin-home-demo-data)")
+    ap.add_argument("--signet-rpc", default=None,
+                    help="Bitcoin Core JSON-RPC URL, e.g. http://127.0.0.1:38332 "
+                         "(enables Anchor to Signet only together with --signet-wallet)")
+    ap.add_argument("--signet-wallet", default=None,
+                    help="name of a dedicated operator-created Signet wallet")
+    ap.add_argument("--signet-cookie-file", default=None,
+                    help="path to Bitcoin Core .cookie file (preferred auth)")
+    ap.add_argument("--signet-rpc-user", default=None)
+    ap.add_argument("--signet-rpc-password", default=None,
+                    help="RPC password (prefer --signet-cookie-file; never logged)")
+    ap.add_argument("--anchor-fee-cap-sats", type=int, default=MAX_ANCHOR_FEE_SATS)
+    ap.add_argument("--anchor-rate-limit-sec", type=int, default=ANCHOR_RATE_LIMIT_SEC)
     args = ap.parse_args()
     repo = Path(__file__).resolve().parents[3]
     web_dir = repo / "web" / "home-services-demo"
     import tempfile
     data_dir = Path(args.data_dir) if args.data_dir else \
         Path(tempfile.gettempdir()) / "mastercoin-home-demo-data"
-    app = DemoApp(Path(args.bin), data_dir, web_dir)
+    signet_rpc = None
+    if args.signet_rpc or args.signet_wallet:
+        if not (args.signet_rpc and args.signet_wallet):
+            ap.error("--signet-rpc and --signet-wallet must be given together")
+        if not (args.signet_cookie_file or (args.signet_rpc_user and args.signet_rpc_password)):
+            ap.error("Signet anchoring needs --signet-cookie-file (preferred) "
+                     "or --signet-rpc-user/--signet-rpc-password")
+        signet_rpc = SignetRpcClient(args.signet_rpc, args.signet_wallet,
+                                     args.signet_cookie_file,
+                                     args.signet_rpc_user or "", args.signet_rpc_password or "")
+    app = DemoApp(Path(args.bin), data_dir, web_dir, signet_rpc=signet_rpc,
+                  anchor_fee_cap_sats=args.anchor_fee_cap_sats,
+                  anchor_rate_limit_sec=args.anchor_rate_limit_sec)
     server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(app))
     print(f"Mastercoin home-services demo: http://127.0.0.1:{args.port}/ "
           f"(data: {data_dir})")
     print("Experimental, Signet only, not audited, no real funds.")
+    print("Signet anchoring: " + ("ENABLED (dedicated wallet, fee cap "
+          f"{args.anchor_fee_cap_sats} sats)" if signet_rpc else "disabled"))
     try:
         server.serve_forever()
     except KeyboardInterrupt:
