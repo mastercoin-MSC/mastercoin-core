@@ -19,6 +19,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -389,6 +391,79 @@ class FakeRpc:
         return self.calls.count(method)
 
 
+class TestSignetFetch(unittest.TestCase):
+    def _mock_urlopen(self, fake):
+        orig = srv.urllib.request.urlopen
+        srv.urllib.request.urlopen = fake
+        self.addCleanup(lambda: setattr(srv.urllib.request, "urlopen", orig))
+
+    @staticmethod
+    def _resp(body):
+        class Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return body
+        return Resp()
+
+    def test_fetch_sets_descriptive_user_agent(self):
+        captured = {}
+
+        def fake(req, timeout=None):
+            captured["ua"] = req.get_header("User-agent")
+            captured["url"] = req.full_url
+            return self._resp(b'{"confirmations": 3}')
+
+        self._mock_urlopen(fake)
+        out = srv.DemoApp._fetch_signet_tx("ab" * 32)
+        self.assertEqual(out, {"confirmations": 3})
+        self.assertEqual(captured["ua"], "mastercoin-home-demo")
+        self.assertEqual(captured["ua"], srv.SIGNET_USER_AGENT)
+        self.assertTrue(captured["url"].endswith("/tx/" + "ab" * 32))
+
+    def test_fetch_404_returns_none(self):
+        def fake(req, timeout=None):
+            raise urllib.error.HTTPError(
+                req.full_url, 404, "Not Found", hdrs=None, fp=io.BytesIO(b""))
+
+        self._mock_urlopen(fake)
+        self.assertIsNone(srv.DemoApp._fetch_signet_tx("ab" * 32))
+
+    def test_fetch_403_raises_lookup_error_not_none(self):
+        def fake(req, timeout=None):
+            raise urllib.error.HTTPError(
+                req.full_url, 403, "Forbidden", hdrs=None, fp=io.BytesIO(b""))
+
+        self._mock_urlopen(fake)
+        with self.assertRaises(srv.SignetLookupError) as cm:
+            srv.DemoApp._fetch_signet_tx("ab" * 32)
+        self.assertIn("403", str(cm.exception))
+
+    def test_fetch_timeout_raises_lookup_error_not_none(self):
+        def fake(req, timeout=None):
+            raise urllib.error.URLError(TimeoutError("timed out"))
+
+        self._mock_urlopen(fake)
+        with self.assertRaises(srv.SignetLookupError):
+            srv.DemoApp._fetch_signet_tx("ab" * 32)
+
+        def fake2(req, timeout=None):
+            raise TimeoutError("timed out")
+
+        srv.urllib.request.urlopen = fake2
+        with self.assertRaises(srv.SignetLookupError):
+            srv.DemoApp._fetch_signet_tx("ab" * 32)
+
+    def test_fetch_invalid_json_raises_lookup_error(self):
+        self._mock_urlopen(lambda req, timeout=None: self._resp(b"not json"))
+        with self.assertRaises(srv.SignetLookupError):
+            srv.DemoApp._fetch_signet_tx("ab" * 32)
+
+
 class TestSignetAnchor(Base):
     def _make(self, rpc=None, **kw):
         app = srv.DemoApp(BIN or Path("missing"), Path(self.tmp.name) / "data",
@@ -529,6 +604,62 @@ class TestSignetAnchor(Base):
         self.assertFalse(view["anchored"])
         view = app.anchor_status(iid, fetcher=lambda _t: _api_tx(payload, 1))
         self.assertEqual(view["anchor_check"], "STALE")
+
+    def test_lookup_error_preserves_confirmed_state(self):
+        rpc = FakeRpc()
+        app, iid, payload = self._make(rpc=rpc)
+        app.anchor_broadcast(iid)
+        view = app.anchor_status(iid, fetcher=lambda _t: _api_tx(payload, 1))
+        self.assertEqual(view["anchor_status"], "confirmed")
+        before = app._load_meta(iid)
+
+        def raising_403(_txid):
+            raise urllib.error.HTTPError(
+                "https://signet-api.mastercoin.org/tx/x", 403, "Forbidden",
+                hdrs=None, fp=io.BytesIO(b""))
+
+        for fetcher in (raising_403,
+                        lambda _t: (_ for _ in ()).throw(TimeoutError("t")),
+                        lambda _t: (_ for _ in ()).throw(
+                            srv.SignetLookupError("Signet API returned HTTP 403"))):
+            with self.subTest(fetcher=fetcher):
+                view = app.anchor_status(iid, fetcher=fetcher)
+                self.assertIn("LOOKUP ERROR", view["anchor_check"], view)
+                self.assertNotEqual(view["anchor_check"], "TX NOT FOUND")
+                self.assertEqual(view["anchor_status"], "confirmed", view)
+                self.assertTrue(view["anchored"], view)
+                self.assertEqual(app._load_meta(iid), before)
+                # Manual check behaves the same and never marks confirmed anew.
+                view = app.anchor_check(iid, {"txid": "cd" * 32}, fetcher=fetcher)
+                self.assertIn("LOOKUP ERROR", view["anchor_check"], view)
+                self.assertEqual(view["anchor_status"], "confirmed", view)
+                self.assertTrue(view["anchored"], view)
+                self.assertEqual(app._load_meta(iid), before)
+
+    def test_lookup_error_preserves_pending_state(self):
+        rpc = FakeRpc()
+        app, iid, payload = self._make(rpc=rpc)
+        app.anchor_broadcast(iid)
+        before = app._load_meta(iid)
+
+        def raising_timeout(_txid):
+            raise TimeoutError("timed out")
+
+        view = app.anchor_status(iid, fetcher=raising_timeout)
+        self.assertIn("LOOKUP ERROR", view["anchor_check"], view)
+        self.assertEqual(view["anchor_status"], "pending", view)
+        self.assertFalse(view["anchored"], view)
+        self.assertEqual(app._load_meta(iid), before)
+        view = app.anchor_check(iid, {"txid": "cd" * 32},
+                                fetcher=raising_timeout)
+        self.assertIn("LOOKUP ERROR", view["anchor_check"], view)
+        self.assertEqual(view["anchor_status"], "pending", view)
+        self.assertFalse(view["anchored"], view)
+        self.assertEqual(app._load_meta(iid), before)
+        # 404 is still the only TX NOT FOUND path.
+        view = app.anchor_status(iid, fetcher=lambda _t: None)
+        self.assertEqual(view["anchor_check"], "TX NOT FOUND")
+        self.assertEqual(view["anchor_status"], "pending")
 
     def test_record_tamper_makes_anchor_stale(self):
         rpc = FakeRpc()

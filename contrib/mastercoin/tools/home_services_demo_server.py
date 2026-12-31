@@ -42,6 +42,7 @@ MAX_BODY = 1_100_000
 MAX_DOC = 262_144
 MAX_TEXT = 65_536
 SIGNET_API = "https://signet-api.mastercoin.org"
+SIGNET_USER_AGENT = "mastercoin-home-demo"
 REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,127}$")
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 CAT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _-]{0,63}$")
@@ -214,6 +215,10 @@ def decode_dcan_from_api_tx(data) -> dict | None:
 
 class CliError(RuntimeError):
     pass
+
+
+class SignetLookupError(RuntimeError):
+    """Public Signet API lookup failed (not a 404 / not-found result)."""
 
 
 class RpcError(RuntimeError):
@@ -604,7 +609,11 @@ class DemoApp:
             view = self.public_view(meta)
             expected = view.get("anchor_payload") or {}
             fetch = fetcher or self._fetch_signet_tx
-            data = fetch(txid)
+            data, lookup_error = self._invoke_fetcher(fetch, txid)
+            if lookup_error is not None:
+                view["anchor_check"] = f"LOOKUP ERROR: {lookup_error}"
+                view["anchor_lookup_error"] = lookup_error
+                return view
             if data is None:
                 return {**view, "anchor_check": "TX NOT FOUND", "anchored": False,
                         "anchor_label": "not anchored"}
@@ -859,7 +868,11 @@ class DemoApp:
                 view["anchor_check"] = "NOT AN ANCHOR"
                 return view
             fetch = fetcher or self.signet_fetcher or self._fetch_signet_tx
-            data = fetch(txid)
+            data, lookup_error = self._invoke_fetcher(fetch, txid)
+            if lookup_error is not None:
+                view["anchor_check"] = f"LOOKUP ERROR: {lookup_error}"
+                view["anchor_lookup_error"] = lookup_error
+                return view
             if data is None:
                 view["anchor_check"] = "TX NOT FOUND"
                 return view
@@ -907,14 +920,45 @@ class DemoApp:
             return view
 
     @staticmethod
+    def _invoke_fetcher(fetch, txid: str):
+        """Run a tx fetcher, distinguishing not-found from lookup errors.
+
+        Returns (data, None) on success, (None, None) only for a genuine
+        not-found (fetcher returned None, or HTTP 404), and
+        (None, message) for any other HTTP, network or JSON failure.
+        """
+        try:
+            return fetch(txid), None
+        except SignetLookupError as e:
+            return None, str(e) or "Signet lookup failed"
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None, None
+            return None, f"Signet lookup failed (HTTP {e.code})"
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            return None, f"Signet lookup failed ({type(e).__name__})"
+
+    @staticmethod
     def _fetch_signet_tx(txid: str):
         req = urllib.request.Request(f"{SIGNET_API}/tx/{txid}",
-                                     headers={"Accept": "application/json"})
+                                     headers={"Accept": "application/json",
+                                              "User-Agent": SIGNET_USER_AGENT})
         try:
             with urllib.request.urlopen(req, timeout=10) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except (urllib.error.URLError, urllib.error.HTTPError, ValueError, OSError):
-            return None
+                raw = resp.read()
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None
+            raise SignetLookupError(
+                f"Signet API returned HTTP {e.code}") from None
+        except (urllib.error.URLError, OSError) as e:
+            raise SignetLookupError(
+                f"Signet API request failed ({type(e).__name__})") from None
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            raise SignetLookupError(
+                "Signet API returned invalid JSON") from None
 
     # -- HTTP routing (testable without sockets) ------------------------------
     def handle(self, method: str, raw_path: str, headers: dict, body: bytes = b""):
