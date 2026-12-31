@@ -27,6 +27,17 @@
 
 # Universal 3-Adapter Trustless XMR Swap Specification (`Arbitrum USDT -> XMR` Hero Flow)
 
+> **TL;DR — Spec at a Glance**
+>
+> | Field | Summary |
+> |---|---|
+> | **Purpose** | Specifies a zero-custodian, cross-curve atomic swap architecture coupling Bitcoin, EVM (Arbitrum/Ethereum USDT/USDC/ETH), and Solana legs to Monero 2-of-2 additive Ed25519 stealth locks with guaranteed secret reveal on both claim and refund. |
+> | **Status** | Partially implemented in Rust & Solidity on `main` (`CounterpartySettlementAdapter`, `EvmAdapter`, `SolanaAdapter`, `MastercoinXmrEvmSwap.sol`, `clearinghouse`, `private_link`); `SwapJournal` remains `JOURNAL_SCHEMA_VERSION = 1` and unified `engine.rs` / `adapter/bitcoin.rs` are not yet landed. |
+> | **Activation / Gate** | Zero L1 consensus changes (pure off-chain coordinator + standard Bitcoin, EVM, Solana, and Monero transactions; mainnet swaps remain un-audited). |
+> | **Wire / Surface** | 128-round `Mastercoin:CrossCurveDLEQ:v2` proofs, `Mastercoin:XmrEvmSwap:DLEQ:v1:` domain context, EVM `ecrecover` (`0x01`) reveal escrow, and Solana `Ed25519SigVerify` fixed-nonce reveal. |
+> | **Code Entrypoints** | [`rust/crates/mastercoin-swap/src/adapter/mod.rs`](../../rust/crates/mastercoin-swap/src/adapter/mod.rs), [`rust/crates/mastercoin-swap/src/adapter/evm.rs`](../../rust/crates/mastercoin-swap/src/adapter/evm.rs), [`rust/crates/mastercoin-swap/src/adapter/solana.rs`](../../rust/crates/mastercoin-swap/src/adapter/solana.rs), [`contracts/evm/MastercoinXmrEvmSwap.sol`](../../contracts/evm/MastercoinXmrEvmSwap.sol) |
+> | **Read Next** | [CLEARINGHOUSE-AND-PRIVATE-LINK.md](CLEARINGHOUSE-AND-PRIVATE-LINK.md), [SWAP-PREFLIGHT-SPEC.md](SWAP-PREFLIGHT-SPEC.md) |
+
 - **Job ID:** `20261221-1944-mcb-gemini-multichain-xmr-swap-spec`
 - **From:** Gemini (`agent-gemini` on `vo-lenovo`) -> Mastercoin Bot (`approved_by: Antony Vo 2026-12-21`)
 - **Model & Effort Used:** Gemini 4 Carbon (High effort)

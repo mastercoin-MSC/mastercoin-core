@@ -126,6 +126,7 @@ use crate::operator::checkpoint_signing_context;
 use crate::secp256k1::{mul_g_ct, AffinePoint, Scalar};
 use crate::sha256::{sha256, Sha256};
 use crate::shielded::{prove_schnorr, verify_schnorr, SchnorrProof};
+use crate::spent_registry::SpentRegistry;
 use crate::wal::{decode_checkpoint_opreturn, encode_checkpoint_opreturn};
 
 /// Parked activation for any consensus/covenant surface (mirrors
@@ -1272,7 +1273,12 @@ impl BindingRegistry {
     /// Spent exclusion: `ledger` is consulted before anything
     /// moves. A note spent before rotation (per-note set, or its
     /// old pair-derived nullifier) stays spent and cannot rotate
-    /// (`DoubleClaim`). After a successful rotation the old pair
+    /// (`DoubleClaim`); for a pinned note the same refusal covers
+    /// a canonical nullifier that is merely QUEUED (pending epoch
+    /// transfer, swap lock, or already rotation-retired), so a
+    /// queued spend can never settle behind the new holder. The
+    /// pool rotation path additionally retires the pinned
+    /// nullifier for pool spends (exit-only afterwards). After a successful rotation the old pair
     /// has no live binding, so confirmed-exit import against the
     /// old vault is refused while the new pair imports once.
     ///
@@ -1298,6 +1304,10 @@ impl BindingRegistry {
         if ledger.is_note_spent(note_commitment)
             || ledger.is_nullifier_spent(&derive_nullifier(note_commitment, old_vault_outpoint))
             || ledger.is_nullifier_spent(&derive_nullifier(note_commitment, new_vault_outpoint))
+            || ledger
+                .spent_registry()
+                .pinned_nullifier(note_commitment)
+                .is_some_and(|j| ledger.spent_registry().is_spent_or_queued(&j))
         {
             return Err(ForceExitError::DoubleClaim);
         }
@@ -1760,58 +1770,71 @@ impl ConfirmedExitEvidence {
 
 /// Global exit-spent ledger. All state is private (round-2 / N1):
 /// the only writers are `import_confirmed_exit` (registry- and
-/// evidence-verified) and the L1 harness's mined-exit recording, so
-/// no holder of `&mut ExitLedger` can burn a note by inserting into
+/// evidence-verified), the L1 harness's mined-exit recording, and
+/// crate-internal pool state-machine writes through
+/// `spent_registry_mut` (`pub(crate)` — pins still require a
+/// verified DLEQ proof inside the registry), so no external
+/// holder of `&mut ExitLedger` can burn a note by inserting into
 /// the spent sets directly.
+///
+/// #306 Gate 1: this type no longer owns spent sets of its own.
+/// The spent-fact lives in the ONE canonical [`SpentRegistry`]
+/// shared with the shielded pool spend path; every accessor below
+/// is a read-only view of it and `mark_spent` is its exit writer.
 #[derive(Clone, Debug, Default)]
 pub struct ExitLedger {
-    /// Globally spent nullifiers, across all vaults.
-    spent_nullifiers: BTreeSet<[u8; 32]>,
-    /// Globally exit-spent NOTES, across all vaults. This set is what
-    /// makes uniqueness per-note rather than per-pair (N3/N5).
-    spent_notes: BTreeSet<[u8; 33]>,
-    /// Audit record: nullifier -> the vault outpoint whose confirmed
-    /// spend first spent it. Diagnostic only; exclusion never depends
-    /// on the vault.
-    first_spent_by: BTreeMap<[u8; 32], ([u8; 32], u32)>,
+    registry: SpentRegistry,
 }
 
 impl ExitLedger {
     pub fn new() -> Self {
         Self::default()
     }
-    /// Read-only view of the globally spent nullifiers.
-    pub fn spent_nullifiers(&self) -> &BTreeSet<[u8; 32]> {
-        &self.spent_nullifiers
+    /// The one canonical spent registry backing this ledger.
+    pub fn spent_registry(&self) -> &SpentRegistry {
+        &self.registry
     }
-    /// Read-only view of the globally exit-spent notes.
+    /// Mutable access for the pool state machine, the registry's
+    /// other writer (pool spends, pins, reservations). Crate-
+    /// internal only (round-2 / N1): standalone exit callers must
+    /// use `import_confirmed_exit`.
+    pub(crate) fn spent_registry_mut(&mut self) -> &mut SpentRegistry {
+        &mut self.registry
+    }
+    /// Read-only view of the globally spent exit nullifiers.
+    pub fn spent_nullifiers(&self) -> &BTreeSet<[u8; 32]> {
+        self.registry.exit_nullifiers()
+    }
+    /// Read-only view of the globally L1-exited notes (the
+    /// decoy-ring-banned set; in-pool-spent pinned notes are
+    /// tracked separately in the registry and stay valid decoys).
     pub fn spent_notes(&self) -> &BTreeSet<[u8; 33]> {
-        &self.spent_notes
+        self.registry.spent_notes()
     }
     /// Read-only audit record (nullifier -> first spending vault).
     pub fn first_spent_by(&self) -> &BTreeMap<[u8; 32], ([u8; 32], u32)> {
-        &self.first_spent_by
+        self.registry.first_spent_by()
     }
     /// Mark one verified (note, nullifier, vault) exit spent. Shared
     /// by import and by the L1 harness; per-note AND per-nullifier
     /// exclusion are checked before anything is recorded, so a
-    /// refused claim consumes nothing.
+    /// refused claim consumes nothing. Any canonical-registry
+    /// refusal (note spent, exit nullifier spent, or the note's
+    /// pinned canonical nullifier already pool-spent) surfaces as
+    /// the pre-existing `DoubleClaim`.
     fn mark_spent(
         &mut self,
         note_commitment: &[u8; 33],
         nullifier: [u8; 32],
         vault_outpoint: &Outpoint,
     ) -> FxResult<()> {
-        if self.spent_notes.contains(note_commitment)
-            || self.spent_nullifiers.contains(&nullifier)
-        {
-            return Err(ForceExitError::DoubleClaim);
-        }
-        self.spent_notes.insert(*note_commitment);
-        self.spent_nullifiers.insert(nullifier);
-        self.first_spent_by
-            .insert(nullifier, (vault_outpoint.tx_hash, vault_outpoint.vout));
-        Ok(())
+        self.registry
+            .record_exit_spend(
+                note_commitment,
+                nullifier,
+                (vault_outpoint.tx_hash, vault_outpoint.vout),
+            )
+            .map_err(|_| ForceExitError::DoubleClaim)
     }
     /// Import a confirmed exit from L1 evidence, verified against
     /// the binding registry — never against caller-supplied claims.
@@ -1871,12 +1894,13 @@ impl ExitLedger {
     }
     /// Whether this nullifier has been spent anywhere in the pool.
     pub fn is_nullifier_spent(&self, nullifier: &[u8; 32]) -> bool {
-        self.spent_nullifiers.contains(nullifier)
+        self.registry.is_exit_nullifier_spent(nullifier)
     }
-    /// Whether this NOTE has exit-spent anywhere in the pool, under
-    /// any vault and any pair-derived nullifier (per-note uniqueness).
+    /// Whether this NOTE has spent anywhere (L1 exit under any
+    /// vault, or — for a pinned note — a settled in-pool spend),
+    /// under any pair-derived nullifier (per-note uniqueness).
     pub fn is_note_spent(&self, note_commitment: &[u8; 33]) -> bool {
-        self.spent_notes.contains(note_commitment)
+        self.registry.is_note_spent(note_commitment)
     }
     /// Whether the note is exit-spent. The answer is GLOBAL: once its
     /// nullifier is spent, the note is spent no matter which vault the
