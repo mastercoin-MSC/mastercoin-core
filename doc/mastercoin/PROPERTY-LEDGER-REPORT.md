@@ -49,6 +49,18 @@ requested height is above the tip, it exits non-zero and writes no report.
 The read RPCs serve the current tip only, so a requested height below the
 tip is refused with a clear error. Historical balances are never faked.
 
+Pending transactions are checked through `omni_listpendingtransactions`.
+Only the local wallet's own pending entries for this property — matched
+on `propertyid` and, for MetaDEx trades, `propertyidforsale` — refuse the
+export; pending entries that are not the wallet's (`ismine` is false) and
+unrelated mempool traffic do not. On a walletless or `-disablewallet`
+node that RPC fails instead of returning a list: when wallets are
+disabled there is no local pending deduction, so export continues; when
+no wallet is loaded, export continues only if the ledger total held
+equals `totaltokens` (no pending deduction is visible), and otherwise it
+fails closed. With multiple wallets loaded (`Wallet file not specified`)
+export fails closed until a single wallet is selected.
+
 All amounts are integer base units internally (a divisible property uses
 8 decimals). Floats are never used for amounts; non-integer or
 over-precise decimal inputs are rejected.

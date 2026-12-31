@@ -161,6 +161,42 @@ class ExportSafetyTests(unittest.TestCase):
         out = Path(td.name) / "r"
         plr.export_report(good_rpc(**{"omni_listpendingtransactions": [{"propertyid": 99}]}), 3, None, None, out)
         self.assertTrue(plr.verify_report(out)[0])
+    def export_ok(self, rpc):
+        td = tempfile.TemporaryDirectory(); self.addCleanup(td.cleanup)
+        out = Path(td.name) / "r"
+        plr.export_report(rpc, 3, None, None, out)
+        self.assertTrue(plr.verify_report(out)[0])
+        return out
+    def test_pending_not_mine_ignored(self):
+        self.export_ok(good_rpc(**{"omni_listpendingtransactions": [{"propertyid": 3, "ismine": False}]}))
+        self.export_ok(good_rpc(**{"omni_listpendingtransactions": [{"propertyidforsale": 3, "ismine": False}, {"txid": "x", "ismine": False}]}))
+    def test_pending_mine_for_property_refused(self):
+        self.export(good_rpc(**{"omni_listpendingtransactions": [{"propertyid": 3, "ismine": True}]}))
+        self.export(good_rpc(**{"omni_listpendingtransactions": [{"propertyidforsale": 3, "ismine": True}]}))
+        self.export(good_rpc(**{"omni_listpendingtransactions": [{"propertyid": 99, "propertyidforsale": 3, "ismine": True}]}))
+    def test_pending_mine_other_or_no_property_ok(self):
+        self.export_ok(good_rpc(**{"omni_listpendingtransactions": [{"propertyid": 99, "ismine": True}]}))
+        self.export_ok(good_rpc(**{"omni_listpendingtransactions": [{"propertyid": 99, "propertyidforsale": 98, "ismine": True}]}))
+        self.export_ok(good_rpc(**{"omni_listpendingtransactions": [{"ismine": True, "type": "AnyData"}]}))
+    def test_pending_wallet_disabled_ok(self):
+        for msg in ("Wallet loader not found", "Wallet context not found", "Method not found"):
+            self.export_ok(good_rpc(**{"omni_listpendingtransactions": plr.RpcError(f"RPC omni_listpendingtransactions failed: {msg}")}))
+    def test_pending_no_wallet_loaded_totals_gate(self):
+        err = plr.RpcError("RPC omni_listpendingtransactions failed: No wallet is loaded. Load a wallet using loadwallet or create a new one with createwallet. (Note: A default wallet is no longer automatically created)")
+        self.export_ok(good_rpc(**{"omni_listpendingtransactions": err}))
+        prop = dict(good_rpc().responses["omni_getproperty"][0]); prop["totaltokens"] = "9999"
+        td = tempfile.TemporaryDirectory(); self.addCleanup(td.cleanup)
+        out = Path(td.name) / "r"
+        with self.assertRaises(plr.LedgerError) as ctx:
+            plr.export_report(good_rpc(**{"omni_getproperty": prop, "omni_listpendingtransactions": err}), 3, None, None, out)
+        self.assertIn("no wallet is loaded", str(ctx.exception)); self.assertFalse(out.exists())
+    def test_pending_multiwallet_and_other_errors_fail_closed(self):
+        td = tempfile.TemporaryDirectory(); self.addCleanup(td.cleanup)
+        out = Path(td.name) / "r"
+        with self.assertRaises(plr.LedgerError) as ctx:
+            plr.export_report(good_rpc(**{"omni_listpendingtransactions": plr.RpcError("RPC omni_listpendingtransactions failed: Wallet file not specified (must request wallet RPC through /wallet/<filename> uri-path)."), "listwallets": ["w0", "w1"]}), 3, None, None, out)
+        self.assertIn("Wallet file not specified", str(ctx.exception)); self.assertIn("multiple wallets", str(ctx.exception)); self.assertFalse(out.exists())
+        self.export(good_rpc(**{"omni_listpendingtransactions": plr.RpcError("RPC omni_listpendingtransactions failed: boom")}))
     def test_tool_commit_is_full_length(self):
         c = plr.tool_commit()
         self.assertTrue(c == "unknown" or (len(c) == 40 and all(ch in "0123456789abcdef" for ch in c)), c)
@@ -347,16 +383,29 @@ class VerifierBypassTests(unittest.TestCase):
             (self.out / "summary.json").write_bytes((json.dumps(s, indent=2) + "\n").encode())
         rehash(self.out)
     def test_row_identity_vs_summary_both_files(self):
-        self.mutate_both(lambda rows: [r.__setitem__(2, 101) for r in rows[1:]], lambda d: [h.__setitem__("block_height", 101) for h in d["holders"]])
-        self.assertFalse(plr.verify_report(self.out)[0])
-        self.fresh(); self.mutate_both(lambda rows: [r.__setitem__(3, HASH_B) for r in rows[1:]], lambda d: [h.__setitem__("block_hash", HASH_B) for h in d["holders"]])
-        self.assertFalse(plr.verify_report(self.out)[0])
-        self.fresh(); self.mutate_both(lambda rows: [r.__setitem__(3, "zz" * 32) for r in rows[1:]], lambda d: [h.__setitem__("block_hash", "zz" * 32) for h in d["holders"]])
-        self.assertFalse(plr.verify_report(self.out)[0])
+        idx = plr.CSV_FIELDS.index
+        self.mutate_both(lambda rows: [r.__setitem__(idx("block_height"), "101") for r in rows[1:]], lambda d: [h.__setitem__("block_height", 101) for h in d["holders"]])
+        ok, problems = plr.verify_report(self.out)
+        self.assertFalse(ok, problems)
+        self.assertTrue(any("block_height" in p and "does not match the summary" in p for p in problems), problems)
+        self.assertFalse(any("differs from holders.csv" in p for p in problems), problems)
+        self.fresh(); self.mutate_both(lambda rows: [r.__setitem__(idx("block_hash"), HASH_B) for r in rows[1:]], lambda d: [h.__setitem__("block_hash", HASH_B) for h in d["holders"]])
+        ok, problems = plr.verify_report(self.out)
+        self.assertFalse(ok, problems)
+        self.assertTrue(any("block_hash" in p and "does not match the summary" in p for p in problems), problems)
+        self.assertFalse(any("differs from holders.csv" in p for p in problems), problems)
+        self.fresh(); self.mutate_both(lambda rows: [r.__setitem__(idx("block_hash"), "zz" * 32) for r in rows[1:]], lambda d: [h.__setitem__("block_hash", "zz" * 32) for h in d["holders"]])
+        ok, problems = plr.verify_report(self.out)
+        self.assertFalse(ok, problems)
+        self.assertTrue(any("block_hash is not a 64-char hex hash" in p for p in problems), problems)
+        self.assertFalse(any("differs from holders.csv" in p for p in problems), problems)
         self.fresh(); self.mutate_both(None, lambda d: d.__setitem__("property_id", 999))
         self.assertFalse(plr.verify_report(self.out)[0])
-        self.fresh(); self.mutate_both(lambda rows: [r.__setitem__(1, 4) for r in rows[1:]], lambda d: ([h.__setitem__("property_id", 4) for h in d["holders"]], d.__setitem__("property_id", 4)))
-        self.assertFalse(plr.verify_report(self.out)[0])
+        self.fresh(); self.mutate_both(lambda rows: [r.__setitem__(idx("property_id"), "4") for r in rows[1:]], lambda d: ([h.__setitem__("property_id", 4) for h in d["holders"]], d.__setitem__("property_id", 4)))
+        ok, problems = plr.verify_report(self.out)
+        self.assertFalse(ok, problems)
+        self.assertTrue(any("property_id" in p and "does not match the summary" in p for p in problems), problems)
+        self.assertFalse(any("differs from holders.csv" in p for p in problems), problems)
     def test_empty_rows_sums_still_checked_and_valid_empty_ok(self):
         self.mutate_both(lambda rows: rows.__delitem__(slice(1, None)), lambda d: d.__setitem__("holders", []))
         self.assertFalse(plr.verify_report(self.out)[0])  # stale summary sums/count

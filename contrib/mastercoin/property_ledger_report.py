@@ -318,6 +318,51 @@ def build_reconciliation(ledger_total, published, decimals):
 
 
 # ---------------------------------------------------------------- export
+_WALLET_DISABLED_MARKERS = ("Wallet loader not found", "Wallet context not found",
+                            "Method not found")
+_NO_WALLET_MARKER = "No wallet is loaded"
+_MULTI_WALLET_MARKER = "Wallet file not specified"
+
+
+def _pending_property_ids(entry):
+    """Property ids a pending entry may move, or None if one is unparseable."""
+    ids = []
+    for field in ("propertyid", "propertyidforsale"):
+        if field in entry and entry[field] is not None:
+            value = entry[field]
+            if isinstance(value, bool):
+                return None
+            try:
+                ids.append(int(value))
+            except (TypeError, ValueError):
+                return None
+    return ids
+
+
+def _pending_affects_property(entry, property_id):
+    """True if a pending entry may affect `property_id` and export must refuse.
+
+    Entries that are not the local wallet's (``ismine`` is False) never
+    block, even for this property: unrelated third-party mempool traffic
+    must not reject a read-only export. For the wallet's own entries, both
+    ``propertyid`` and ``propertyidforsale`` (MetaDEx trades) are matched.
+    An entry whose ownership or property cannot be determined fails
+    closed, except that a known-mine entry with no property fields at
+    all (for example AnyData or an activation) cannot move this
+    property's tokens and is ignored.
+    """
+    if not isinstance(entry, dict):
+        return True
+    if entry.get("ismine") is False:
+        return False
+    ids = _pending_property_ids(entry)
+    if ids is None:
+        return True
+    if ids:
+        return property_id in ids
+    return entry.get("ismine") is not True
+
+
 def tool_commit():
     try:
         proc = subprocess.run(["git", "rev-parse", "HEAD"],
@@ -372,17 +417,51 @@ def export_report(rpc, property_id, requested_height, published_path, output_dir
         balances = rpc.call("omni_getallbalancesforid", [property_id])
         balances_hash = rpc.call("omni_getbalanceshash", [property_id])
         consensus = rpc.call("omni_getcurrentconsensushash", [])
-        pending = rpc.call("omni_listpendingtransactions", [])
     except RpcError as e:
         raise LedgerError(str(e)) from e
+    # omni_listpendingtransactions needs a wallet. On a walletless or
+    # -disablewallet node it fails instead of returning an empty list;
+    # that must not by itself abort a read-only export (see below).
+    pending = []
+    pending_no_wallet = False
+    try:
+        pending = rpc.call("omni_listpendingtransactions", [])
+    except RpcError as e:
+        msg = str(e)
+        if _MULTI_WALLET_MARKER in msg:
+            wallets_note = ""
+            try:
+                loaded = rpc.call("listwallets", [])
+            except Exception:
+                loaded = None
+            if isinstance(loaded, list) and loaded:
+                wallets_note = (" Loaded wallets: "
+                                + ", ".join(str(w) for w in loaded) + ".")
+            raise LedgerError(
+                "omni_listpendingtransactions failed: Wallet file not specified "
+                "because multiple wallets are loaded; refusing export until a "
+                "single wallet is selected (for example via a wallet-specific "
+                f"RPC endpoint) or all but one wallet are unloaded.{wallets_note} "
+                f"Original error: {msg}") from e
+        if any(marker in msg for marker in _WALLET_DISABLED_MARKERS):
+            # Wallets are disabled: there is no local wallet, so there
+            # are no local pending deductions to rule out.
+            pending = []
+        elif _NO_WALLET_MARKER in msg:
+            # No wallet is loaded, so pending cannot be listed. Export
+            # may continue only if the ledger totals below show no
+            # pending deduction; that check runs once rows are built.
+            pending = []
+            pending_no_wallet = True
+        else:
+            raise LedgerError(msg) from e
     # BalanceToJSON reports confirmed balance minus negative PENDING and
     # omits BOND/REDEEM reserves from total_held, so either would misstate
     # confirmed balances here. Refuse instead of silently misstating them.
     if not isinstance(pending, list):
         raise LedgerError("omni_listpendingtransactions returned a non-list result; refusing export")
     for entry in pending:
-        pid = entry.get("propertyid") if isinstance(entry, dict) else None
-        if pid is None or pid == property_id:
+        if _pending_affects_property(entry, property_id):
             raise LedgerError(
                 "unconfirmed pending Omni transactions may affect this property; "
                 "refusing export until they confirm or leave the mempool")
@@ -428,6 +507,14 @@ def export_report(rpc, property_id, requested_height, published_path, output_dir
     if not rows:
         raise LedgerError(
             f"property {property_id} has zero holders; refusing to write an empty ledger report")
+    if pending_no_wallet:
+        held = sum(r["available"] + r["reserved"] for r in rows)
+        if held != total_tokens:
+            raise LedgerError(
+                "omni_listpendingtransactions is unavailable because no wallet "
+                "is loaded, and the ledger totals show a possible pending "
+                f"deduction (total held {held} != totaltokens {total_tokens}); "
+                "refusing export until a wallet is loaded or the totals match")
 
     # Re-read the tip after reading; fail with no report if it moved.
     try:

@@ -178,6 +178,19 @@ class OmniPropertyLedgerReport(BitcoinTestFramework):
             self.rehash(dest)
         tampered("tamper-hash", mix_hash)
 
+        # Walletless: after unloading the only wallet, the pending RPC
+        # fails with "No wallet is loaded", but export must still succeed
+        # (totals show no pending deduction) and match the earlier report.
+        node.unloadwallet("w0")
+        walletless_out = work / "walletless-out"
+        self.run_tool("export", "--rpc-url", node.url,
+                      "--property-id", str(prop_id),
+                      "--published-supply", str(published),
+                      "--output-dir", str(walletless_out))
+        self.run_tool("verify", "--output-dir", str(walletless_out))
+        for name in plr.REPORT_FILES + ["SHA256SUMS"]:
+            assert_equal((walletless_out / name).read_bytes(), (out1 / name).read_bytes())
+
         self.log.info("property ledger report regtest proof passed")
 
 
