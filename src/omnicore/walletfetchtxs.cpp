@@ -59,7 +59,14 @@ std::map<std::string, uint256> FetchWalletOmniTransactions(interfaces::Wallet& i
         const interfaces::WalletTx* pwtx = it->second;
         const uint256& txHash = pwtx->tx->GetHash();
         int blockHeight = 0;
-        if (!pDbTransactionList->getValidMPTX(txHash, &blockHeight)) continue;
+        // List every recorded Omni transaction, valid or not: upstream
+        // used exists() here, and omni_listtransactions must surface
+        // invalid wallet transactions with valid=false/invalidreason
+        // (rpctxobject.cpp). getValidMPTX() returns validity, so using
+        // its return value dropped invalid transactions from the list;
+        // it is called only for its block-height out-parameter.
+        if (!pDbTransactionList->existsMPTX(txHash)) continue;
+        (void)pDbTransactionList->getValidMPTX(txHash, &blockHeight);
         if (blockHeight < startBlock || blockHeight > endBlock) continue;
         int blockPosition = pDbTransaction->FetchTransactionPosition(txHash);
         std::string sortKey = strprintf("%010d%010d", blockHeight, blockPosition);

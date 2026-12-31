@@ -264,9 +264,15 @@ def load_allowlist(path):
 
 
 def is_allowed(diff, allowlist):
-    return any(diff["rpc"] == a["rpc"] and diff["kind"] == a["kind"]
-               and a.get("path", diff.get("path", "")) == diff.get("path", "")
-               for a in allowlist)
+    def _matches(a):
+        if diff["rpc"] != a["rpc"] or diff["kind"] != a["kind"]:
+            return False
+        if a.get("path", diff.get("path", "")) != diff.get("path", ""):
+            return False
+        # An entry that names inputs tolerates only that exact call
+        # (e.g. one logical transaction), never the RPC/path in general.
+        return "inputs" not in a or list(a["inputs"]) == list(diff.get("inputs", []))
+    return any(_matches(a) for a in allowlist)
 
 
 # Deterministic regtest keys (same WIF imported on both nodes -> same
@@ -567,6 +573,14 @@ def self_test():
           compare_call("omni_gettransaction", [], ok(normalize_identifiers({"txid": "aa" * 32}, up_map)), ok(normalize_identifiers({"txid": "ee" * 32}, mc_map))) != [])
     check("availability difference detected",
           compare_call("omni_getbalance", [], ok(base), err(-1, "down")) != [])
+    _al = [{"rpc": "omni_gettransaction", "kind": "value", "path": "fee",
+            "inputs": ["<txid:funded_send>"]}]
+    _d = {"rpc": "omni_gettransaction", "kind": "value", "path": "fee",
+          "inputs": ["<txid:funded_send>"]}
+    check("input-scoped allowlist entry matches only its named call",
+          is_allowed(_d, _al)
+          and not is_allowed(dict(_d, inputs=["<txid:simple_send>"]), _al)
+          and not is_allowed(dict(_d, path="amount"), _al))
     print("SELF-TEST " + ("FAILED: " + ", ".join(failures) if failures else "PASSED"))
     return 1 if failures else 0
 

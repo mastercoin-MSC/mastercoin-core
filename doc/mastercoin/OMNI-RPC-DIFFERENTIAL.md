@@ -83,18 +83,74 @@ each make the comparison fail.
 
 ## Differences found
 
-None recorded yet (**NOT TESTED** live). The machine-readable list lives in
-`test/functional/omni_rpc_differential_differences.json`; tolerated
-differences (including intentional additive mastercoin-core fields) must
-also appear in `test/functional/omni_rpc_differential_allowlist.json`, each
-explained in this section. Any new, unlisted difference fails CI.
+Run 52956965411 on head `95812ac9a6143d9273995b5153e789a46672c8ea` reported
+35 differences. Classes: (1) our bug, (2) intentional, (3) Omni-side /
+test-setup. "Consensus?" means balances, validity or other consensus
+state; "listing" means RPC listing/ordering/test setup only.
 
-| RPC | Inputs | Omni Core 0.12.0.1 | mastercoin-core | Kind |
-| --- | ------ | ------------------ | --------------- | ---- |
-| creation/send RPCs + `creationtxid`/`omni_listtransactions` | run 52939945571 | different raw 64-hex txids on independent nodes | same, proven per-step correspondence | normalized via per-node step map, not allowlisted |
-| `omni_gettransaction` block hashes | run 52939945571 | different raw block hash per node | same | normalized via per-node height map, not allowlisted |
-| error messages (`omni_getbalance`, `omni_getproperty`, `omni_send`, `omni_gettransaction`) | run 52939945571 | Core 0.20 phrasing | Core 24.1 phrasing | codes compared exactly; same-category wording not failed |
-| — | live rerun pending | NOT TESTED locally | NOT TESTED locally | — |
+Root cause of #1–#34 (one bug, positional fallout): scenario order is
+`issuance_managed`(107), `grant`(108), `enable_freezing`(109),
+`freeze`(110), `simple_send`(111), `funded_send`(112), `unfreeze`(113),
+`issuance_fixed`(114) (`omni_rpc_differential.py:431-446`).
+`simple_send`/`funded_send` spend from alice while alice is frozen, so
+both nodes reject them: `src/omnicore/tx.cpp:1427-1429` rejects a frozen
+sender, and Omni itself reports them `valid=false` with
+`invalidreason`. That validity outcome is consensus-agreed, not a
+difference. But `src/omnicore/walletfetchtxs.cpp` filtered the wallet
+list with `getValidMPTX()` (`src/omnicore/dbtxlist.cpp:427-452`, returns
+validity), dropping both invalid transactions; pre-2023 upstream used
+`exists()` there (commit `5b0b72e867` changed it). Fixed by restoring
+`existsMPTX()` and using `getValidMPTX()` only for its block output.
+Omni lists 8 entries, mastercoin-core listed 6, so every entry from
+index 2 shifted and the positional comparator compared different
+logical transactions. Aligned by logical name, `freeze` (fee
+`0.00003720`) and `enable_freezing` (`0.00003140`) agree exactly.
+Regression coverage: this live scenario (it creates the two invalid
+sends before `omni_listtransactions`) plus the input-scoped allowlist
+unit check in `--self-test`; live rerun is NOT TESTED locally.
+
+| # | Difference (Mastercoin vs Omni) | Class | Consensus? | Evidence |
+|---|---|---|---|---|
+| 1 | `omni_listtransactions` len 6 vs 8 | (1) our bug | listing only | `walletfetchtxs.cpp` validity filter dropped `simple_send`+`funded_send`; scenario `omni_rpc_differential.py:439-442` |
+| 2 | [2] Omni only `amount,divisible,invalidreason` | (1) positional | listing only | MC [2]=`freeze`, Omni [2]=invalid `funded_send`; invalid fields from `rpctxobject.cpp:340-343` |
+| 3 | [2].block 110 vs 112 | (1) positional | listing only | `freeze` block 110 vs `funded_send` block 112, scenario mining `:438-442` |
+| 4 | [2].blockhash 110 vs 112 | (1) positional | listing only | Same shift as #3; hashes normalized per height |
+| 5 | [2].fee 0.00003720 vs 0.00005740 | (1) positional | listing only | By name `freeze` fee agrees (`0.00003720` both) |
+| 6 | [2].referenceaddress differs | (1) positional | listing only | Different logical txs after shift |
+| 7 | [2].sendingaddress differs | (1) positional | listing only | Different logical txs after shift |
+| 8 | [2].txid `freeze` vs `funded_send` | (1) positional | listing only | Direct proof of the shift/omission |
+| 9 | [2].type Freeze vs Simple Send | (1) positional | listing only | Same shift as #8 |
+| 10 | [2].type_int 185 vs 0 | (1) positional | listing only | Same shift as #8 |
+| 11 | [2].valid true vs false | (1) positional | listing only* | *Underlying `funded_send` invalidity is consensus-agreed (frozen sender, `tx.cpp:1427`); only its omission differs |
+| 12 | [3] Omni only `amount,divisible,invalidreason,referenceaddress` | (1) positional | listing only | MC [3]=`enable_freezing`, Omni [3]=invalid `simple_send` |
+| 13 | [3].block 109 vs 111 | (1) positional | listing only | `enable_freezing` 109 vs `simple_send` 111 |
+| 14 | [3].blockhash 109 vs 111 | (1) positional | listing only | Same shift as #13 |
+| 15 | [3].fee 0.00003140 vs 0.00003940 | (1) positional | listing only | By name `enable_freezing` fee agrees (`0.00003140` both) |
+| 16 | [3].sendingaddress differs | (1) positional | listing only | Different logical txs after shift |
+| 17 | [3].txid `enable_freezing` vs `simple_send` | (1) positional | listing only | Direct proof of shift |
+| 18 | [3].type Enable Freezing vs Simple Send | (1) positional | listing only | Same shift as #17 |
+| 19 | [3].type_int 71 vs 0 | (1) positional | listing only | Same shift as #17 |
+| 20 | [3].valid true vs false | (1) positional | listing only* | *`simple_send` invalidity consensus-agreed (frozen sender) |
+| 21 | [4] MC only `amount,divisible` | (1) positional | listing only | MC [4]=`grant` (has amount), Omni [4]=`freeze` (does not) |
+| 22 | [4].block 108 vs 110 | (1) positional | listing only | `grant` 108 vs `freeze` 110 |
+| 23 | [4].blockhash 108 vs 110 | (1) positional | listing only | Same shift as #22 |
+| 24 | [4].fee 0.00003960 vs 0.00003720 | (1) positional | listing only | `grant` vs `freeze` fees; by-name `freeze` agrees |
+| 25 | [4].txid `grant` vs `freeze` | (1) positional | listing only | Direct proof of shift |
+| 26 | [4].type Grant vs Freeze | (1) positional | listing only | Same shift as #25 |
+| 27 | [4].type_int 55 vs 185 | (1) positional | listing only | Same shift as #25 |
+| 28 | [5] MC only issuance fields | (1) positional | listing only | MC [5]=`issuance_managed`, Omni [5]=`enable_freezing`; issuance fields from type populator |
+| 29 | [5].block 107 vs 109 | (1) positional | listing only | `issuance_managed` 107 vs `enable_freezing` 109 |
+| 30 | [5].blockhash 107 vs 109 | (1) positional | listing only | Same shift as #29 |
+| 31 | [5].fee 0.00003620 vs 0.00003140 | (1) positional | listing only | By name `enable_freezing` fee agrees |
+| 32 | [5].txid `issuance_managed` vs `enable_freezing` | (1) positional | listing only | Direct proof of shift |
+| 33 | [5].type Create Property - Manual vs Enable Freezing | (1) positional | listing only | Same shift as #32 |
+| 34 | [5].type_int 54 vs 71 | (1) positional | listing only | Same shift as #32 |
+| 35 | `omni_gettransaction(<txid:funded_send>)`.fee 0.00003940 vs 0.00005740 | (3) Omni-side/test-setup | listing only (BTC fee of independently built tx; no Omni token state) | Same logical tx compared by name; nodes are independent and wallet-built (`omni_rpc_differential.py:4-14`), Core 0.20 vs 24.1 coin selection builds different BTC inputs, so the actual fee (`rpctxobject.cpp:322`, `getFeePaid()`) differs. Allowlisted only for inputs `["<txid:funded_send>"]`, path `fee` |
+
+No difference is class (2). #35 is the only allowlisted entry. After the
+#1 fix, the same actual-fee gap may appear for `funded_send` inside
+`omni_listtransactions`; it is deliberately not allowlisted there, so a
+rerun must report it for reclassification rather than hide it.
 
 ## Not tested
 
