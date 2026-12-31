@@ -128,6 +128,27 @@ def wif_regtest(priv32: bytes) -> str:
     return b58check(b"\xef" + priv32 + b"\x01")
 
 
+def wif_mainnet(priv32: bytes) -> str:
+    return b58check(b"\x80" + priv32 + b"\x01")
+
+
+REVOCATION_DOMAIN = b"mastercoin-arbiter-revocation-v1\x00"
+
+
+def mint_revocation(arbiter_priv: bytes, insurer_priv: bytes, revoked_at: int) -> dict:
+    arb_pk = pubkey_compressed(arbiter_priv)
+    ins_pk = pubkey_compressed(insurer_priv)
+    payload = arb_pk + revoked_at.to_bytes(8, "big") + bytes([1]) + ins_pk
+    digest = hashlib.sha256(REVOCATION_DOMAIN + payload).digest()
+    return {
+        "arbiter_pubkey": arb_pk.hex(),
+        "revoked_at_unix": revoked_at,
+        "reason_code": 1,
+        "signer_pubkey": ins_pk.hex(),
+        "signature_hex": ecdsa_sign_der(insurer_priv, digest).hex(),
+    }
+
+
 def p2pkh_address(priv32: bytes) -> str:
     return b58check(b"\x6f" + hash160(pubkey_compressed(priv32)))
 
@@ -628,6 +649,17 @@ def main() -> int:
             results["rejections"]["create_without_surety"] = reason
             print(f"negative create_without_surety: rejected: {reason}")
 
+            # Signed ArbiterRevocation data must be enforced.
+            rev_path = write("revocation.json", json.dumps(mint_revocation(arbiter_priv, insurer_priv, now)))
+            reason = run_cli(home_bin, [
+                "escrow-verify-surety", "--escrow", str(escrow1_file),
+                "--surety-profile-file", valid_path, "--now-unix", str(now),
+                "--trusted-insurer-pubkey-file", files["insurer_pk"],
+                "--revocation-file", rev_path,
+            ], expect_ok=False)
+            results["rejections"]["surety_signed_revocation"] = reason
+            print(f"negative surety_signed_revocation: rejected: {reason}")
+
             for label, profile in [
                 ("surety_expired", mint_surety(arbiter_priv, insurer_priv, 1_000_000, now - 100_000, now - 1)),
                 ("surety_ceiling_below_amount", mint_surety(arbiter_priv, insurer_priv, 50_000, now - 10, now + 100_000)),
@@ -748,6 +780,19 @@ def main() -> int:
             ], expect_ok=False)
             results["rejections"]["refund_wrong_destination"] = reason
             print(f"negative refund_wrong_destination: rejected: {reason}")
+
+            # A mainnet WIF signer key must be rejected.
+            mainnet_wif_path = write("homeowner_mainnet.wif", wif_mainnet(homeowner_priv))
+            reason = run_cli(home_bin, [
+                "escrow-refund", "--escrow", str(escrow2_file),
+                "--signer-key-file", mainnet_wif_path,
+                "--signer-key-file", files["arbiter_key"],
+                "--fee-rate", "5",
+                "--trusted-insurer-pubkey-file", files["insurer_pk"],
+                "--now-unix", str(now),
+            ], expect_ok=False)
+            results["rejections"]["mainnet_wif_key"] = reason
+            print(f"negative mainnet_wif_key: rejected: {reason}")
 
             refund = run_cli(home_bin, [
                 "escrow-refund", "--escrow", str(escrow2_file),
