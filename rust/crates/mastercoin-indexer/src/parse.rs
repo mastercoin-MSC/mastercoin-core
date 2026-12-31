@@ -130,67 +130,86 @@ pub fn script_pubkey_to_address(spk: &[u8], network: Network) -> Option<Address>
     None
 }
 
-/// Decode Omni's 21-byte or 33-byte address encoding used in Type 185/186 Freeze/Unfreeze payloads.
-pub fn decode_omni_address_bytes(bytes: &[u8], network: Network) -> Option<Address> {
-    match (bytes.first().copied(), bytes.len()) {
-        (Some(0x00), 21) if network == Network::Mainnet => {
-            let mut h = [0u8; 20];
-            h.copy_from_slice(&bytes[1..21]);
-            Some(Address {
-                network,
-                kind: AddressKind::P2pkh(h),
-            })
-        }
-        (Some(0x05), 21) if network == Network::Mainnet => {
-            let mut h = [0u8; 20];
-            h.copy_from_slice(&bytes[1..21]);
-            Some(Address {
-                network,
-                kind: AddressKind::P2sh(h),
-            })
-        }
-        (Some(0x6f), 21) if network != Network::Mainnet => {
-            let mut h = [0u8; 20];
-            h.copy_from_slice(&bytes[1..21]);
-            Some(Address {
-                network,
-                kind: AddressKind::P2pkh(h),
-            })
-        }
-        (Some(0xc4), 21) if network != Network::Mainnet => {
-            let mut h = [0u8; 20];
-            h.copy_from_slice(&bytes[1..21]);
-            Some(Address {
-                network,
-                kind: AddressKind::P2sh(h),
-            })
-        }
-        (Some(v), 21) if v == OMNI_WITNESS_V0_BYTE => {
-            let mut h = [0u8; 20];
-            h.copy_from_slice(&bytes[1..21]);
-            Some(Address {
-                network,
-                kind: AddressKind::P2wpkh(h),
-            })
-        }
-        (Some(v), 33) if v == OMNI_WITNESS_V0_BYTE => {
-            let mut h = [0u8; 32];
-            h.copy_from_slice(&bytes[1..33]);
-            Some(Address {
-                network,
-                kind: AddressKind::P2wsh(h),
-            })
-        }
-        (Some(v), 33) if v == OMNI_WITNESS_V1_BYTE => {
-            let mut x = [0u8; 32];
-            x.copy_from_slice(&bytes[1..33]);
-            Some(Address {
-                network,
-                kind: AddressKind::P2tr(x),
-            })
-        }
-        _ => None,
+fn trailing_bytes_are_zero(bytes: &[u8], from: usize) -> bool {
+    bytes.len() >= from && bytes[from..].iter().all(|b| *b == 0)
+}
+
+fn legacy_address(bytes: &[u8], network: Network) -> Option<Address> {
+    if bytes.len() < 21 {
+        return None;
     }
+    let mut h = [0u8; 20];
+    h.copy_from_slice(&bytes[1..21]);
+    let kind = match (bytes[0], network) {
+        (0x00, Network::Mainnet) | (0x6f, Network::Testnet) | (0x6f, Network::Regtest) => {
+            AddressKind::P2pkh(h)
+        }
+        (0x05, Network::Mainnet) | (0xc4, Network::Testnet) | (0xc4, Network::Regtest) => {
+            AddressKind::P2sh(h)
+        }
+        // v0.12.0.1 HashToAddress does not accept 0xFF. This fork's HashToAddress
+        // maps that byte to P2WPKH only where witness is active.
+        (v, Network::Testnet) | (v, Network::Regtest) if v == OMNI_WITNESS_V0_BYTE => {
+            AddressKind::P2wpkh(h)
+        }
+        _ => return None,
+    };
+    Some(Address { network, kind })
+}
+
+/// Decode the Type 185/186 address field.
+///
+/// Mainnet keeps witness inactive, so this matches Omni Core v0.12.0.1: any
+/// field of at least 21 bytes uses the first version byte and hash160, and
+/// trailing bytes are ignored. Only version `0x00` and `0x05` are valid.
+///
+/// Testnet and regtest have witness active. An exact 33-byte field with a
+/// witness version is the witness form, including when the last 12 program
+/// bytes are zero. Otherwise zero padding after 21 bytes selects the legacy
+/// form, including version `0xFF` as P2WPKH. A witness-version field longer
+/// than 33 bytes is the witness form only when the bytes after those 33 bytes
+/// are zero and the bytes after 21 bytes are not all zero. Non-zero trailing
+/// bytes are rejected.
+pub fn decode_omni_address_bytes(bytes: &[u8], network: Network) -> Option<Address> {
+    if network == Network::Mainnet {
+        return legacy_address(bytes, network);
+    }
+    let version = *bytes.first()?;
+    let witness_version = version == OMNI_WITNESS_V0_BYTE || version == OMNI_WITNESS_V1_BYTE;
+    if witness_version && bytes.len() == 33 {
+        return witness_address(bytes, network);
+    }
+    if trailing_bytes_are_zero(bytes, 21) {
+        return legacy_address(bytes, network);
+    }
+    if witness_version && bytes.len() > 33 && trailing_bytes_are_zero(bytes, 33) {
+        return witness_address(bytes, network);
+    }
+    None
+}
+
+fn witness_address(bytes: &[u8], network: Network) -> Option<Address> {
+    if bytes.len() < 33 {
+        return None;
+    }
+    let version = bytes[0];
+    if version == OMNI_WITNESS_V0_BYTE {
+        let mut h = [0u8; 32];
+        h.copy_from_slice(&bytes[1..33]);
+        return Some(Address {
+            network,
+            kind: AddressKind::P2wsh(h),
+        });
+    }
+    if version == OMNI_WITNESS_V1_BYTE {
+        let mut x = [0u8; 32];
+        x.copy_from_slice(&bytes[1..33]);
+        return Some(Address {
+            network,
+            kind: AddressKind::P2tr(x),
+        });
+    }
+    None
 }
 
 /// Extracted Omni Class C transaction ready for state-machine application.
@@ -199,6 +218,7 @@ pub struct ParsedOmniTx {
     pub txid: String,
     pub sender: String,
     /// Highest-vout spendable non-Exodus output address (`strReference` in `omnicore.cpp`).
+    /// Types 185 and 186 replace this with the decoded payload target.
     pub reference: Option<String>,
     /// Map of `vout_idx -> address` for `SendToMany` (`addValidStmAddress` in `omnicore.cpp:986`).
     pub stm_outputs: BTreeMap<u8, String>,
@@ -280,6 +300,19 @@ pub fn parse_class_c_tx(
         return Ok(None);
     }
     let payload = OmniPayload::decode(&raw_payload).map_err(|e| e.to_string())?;
+    // Types 185 and 186 are virtual-reference transactions. C++
+    // `interpret_Transaction` fails (`PKT_ERROR - 2`) when the payload address
+    // does not decode, and `omnicored` does not record the packet. A successful
+    // decode replaces the Bitcoin reference output with the payload target.
+    let virtual_reference = match &payload {
+        OmniPayload::FreezeTokens { address_bytes, .. }
+        | OmniPayload::UnfreezeTokens { address_bytes, .. } => Some(
+            decode_omni_address_bytes(address_bytes, network)
+                .ok_or_else(|| "invalid freeze/unfreeze payload address".to_string())?
+                .encode(),
+        ),
+        _ => None,
+    };
 
     let mut non_exodus_outputs: Vec<String> = Vec::new();
     let mut stm_outputs = BTreeMap::new();
@@ -301,19 +334,21 @@ pub fn parse_class_c_tx(
     // Exact parity with `src/omnicore/omnicore.cpp:1096-1126`:
     // If there are >= 2 non-Exodus spendable outputs, ignore the first output paying `sender`
     // as BTC change (`changeRemoved = true`), then pick the highest-vout remaining output.
-    let reference = if non_exodus_outputs.len() <= 1 {
-        non_exodus_outputs.into_iter().next()
-    } else {
-        let mut change_removed = false;
-        let mut selected: Option<String> = None;
-        for addr in non_exodus_outputs {
-            if !change_removed && addr == sender {
-                change_removed = true;
-                continue;
+    let reference = match virtual_reference {
+        Some(target) => Some(target),
+        None if non_exodus_outputs.len() <= 1 => non_exodus_outputs.into_iter().next(),
+        None => {
+            let mut change_removed = false;
+            let mut selected: Option<String> = None;
+            for addr in non_exodus_outputs {
+                if !change_removed && addr == sender {
+                    change_removed = true;
+                    continue;
+                }
+                selected = Some(addr);
             }
-            selected = Some(addr);
+            selected
         }
-        selected
     };
 
     Ok(Some(ParsedOmniTx {
@@ -325,4 +360,244 @@ pub fn parse_class_c_tx(
         raw_payload,
         fee_paid: 0,
     }))
+}
+
+#[cfg(test)]
+mod freeze_address_tests {
+    use super::*;
+
+    fn field(version: u8, tail: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![version];
+        bytes.extend_from_slice(&[0x11; 20]);
+        bytes.extend_from_slice(tail);
+        bytes
+    }
+
+    #[test]
+    fn mainnet_matches_v012_for_every_version_byte() {
+        for version in 0u8..=255 {
+            let plain = field(version, &[]);
+            let padded = field(version, &[0x5a, 0x00, 0x7f]);
+            let decoded = decode_omni_address_bytes(&plain, Network::Mainnet);
+            let decoded_padded = decode_omni_address_bytes(&padded, Network::Mainnet);
+            if version == 0x00 || version == 0x05 {
+                assert!(decoded.is_some(), "version {version} should decode");
+                assert_eq!(decoded, decoded_padded);
+            } else {
+                assert!(decoded.is_none(), "version {version} should be rejected");
+                assert!(decoded_padded.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn regtest_keeps_p2wpkh_and_padded_witness_forms() {
+        let p2wpkh = field(OMNI_WITNESS_V0_BYTE, &[]);
+        assert!(matches!(
+            decode_omni_address_bytes(&p2wpkh, Network::Regtest).map(|a| a.kind),
+            Some(AddressKind::P2wpkh(_))
+        ));
+        let mut class_b = p2wpkh.clone();
+        class_b.resize(44, 0); // 60-byte Class B packet minus the 16-byte header
+        assert!(matches!(
+            decode_omni_address_bytes(&class_b, Network::Regtest).map(|a| a.kind),
+            Some(AddressKind::P2wpkh(_))
+        ));
+
+        let mut witness = vec![OMNI_WITNESS_V0_BYTE];
+        witness.extend_from_slice(&[0x22; 32]);
+        assert!(matches!(
+            decode_omni_address_bytes(&witness, Network::Regtest).map(|a| a.kind),
+            Some(AddressKind::P2wsh(_))
+        ));
+        witness.resize(44, 0);
+        assert!(matches!(
+            decode_omni_address_bytes(&witness, Network::Regtest).map(|a| a.kind),
+            Some(AddressKind::P2wsh(_))
+        ));
+
+        let mut zero_tail_witness = vec![OMNI_WITNESS_V0_BYTE];
+        zero_tail_witness.extend_from_slice(&[0x33; 20]);
+        zero_tail_witness.extend_from_slice(&[0u8; 12]);
+        assert!(matches!(
+            decode_omni_address_bytes(&zero_tail_witness, Network::Regtest).map(|a| a.kind),
+            Some(AddressKind::P2wsh(_))
+        ));
+
+        let mut junk = field(0x6f, &[]);
+        junk.push(0x01);
+        assert!(decode_omni_address_bytes(&junk, Network::Regtest).is_none());
+    }
+
+    #[test]
+    fn short_address_fields_are_rejected() {
+        for len in [0usize, 1, 20] {
+            let bytes = vec![0x6f; len];
+            assert!(decode_omni_address_bytes(&bytes, Network::Regtest).is_none());
+            assert!(decode_omni_address_bytes(&bytes, Network::Mainnet).is_none());
+        }
+    }
+
+    #[test]
+    fn witness_active_p2tr_forms_and_rejections() {
+        for network in [Network::Testnet, Network::Regtest] {
+            let mut program = vec![OMNI_WITNESS_V1_BYTE];
+            program.extend_from_slice(&[0x44; 32]);
+            assert!(matches!(
+                decode_omni_address_bytes(&program, network).map(|a| a.kind),
+                Some(AddressKind::P2tr(_))
+            ));
+
+            let mut zero_tail = vec![OMNI_WITNESS_V1_BYTE];
+            zero_tail.extend_from_slice(&[0x55; 20]);
+            zero_tail.extend_from_slice(&[0u8; 12]);
+            assert!(matches!(
+                decode_omni_address_bytes(&zero_tail, network).map(|a| a.kind),
+                Some(AddressKind::P2tr(_))
+            ));
+
+            let mut padded = program.clone();
+            padded.resize(44, 0);
+            assert!(matches!(
+                decode_omni_address_bytes(&padded, network).map(|a| a.kind),
+                Some(AddressKind::P2tr(_))
+            ));
+
+            let short = field(OMNI_WITNESS_V1_BYTE, &[]);
+            assert!(decode_omni_address_bytes(&short, network).is_none());
+
+            let mut zero_after_21 = short.clone();
+            zero_after_21.resize(44, 0);
+            assert!(decode_omni_address_bytes(&zero_after_21, network).is_none());
+
+            let mut junk_38 = program.clone();
+            junk_38.truncate(22);
+            junk_38.push(0x01);
+            assert!(decode_omni_address_bytes(&junk_38, network).is_none());
+
+            let mut junk_60 = padded.clone();
+            junk_60[43] = 0x01;
+            assert!(decode_omni_address_bytes(&junk_60, network).is_none());
+        }
+    }
+
+    #[test]
+    fn witness_version_non_zero_tails_are_rejected() {
+        let mut p2wpkh_junk = field(OMNI_WITNESS_V0_BYTE, &[]);
+        p2wpkh_junk.push(0x01);
+        assert!(decode_omni_address_bytes(&p2wpkh_junk, Network::Regtest).is_none());
+
+        let mut p2wsh = vec![OMNI_WITNESS_V0_BYTE];
+        p2wsh.extend_from_slice(&[0x22; 32]);
+        p2wsh.resize(44, 0);
+        p2wsh[43] = 0x01;
+        assert!(decode_omni_address_bytes(&p2wsh, Network::Regtest).is_none());
+    }
+
+    fn class_c_tx(payload: &[u8], outputs: Vec<mastercoin_wire::TxOut>) -> Transaction {
+        let mut all = vec![mastercoin_wire::TxOut {
+            value: 0,
+            script_pubkey: mastercoin_wire::script::omni_class_c_script(payload, true).unwrap(),
+        }];
+        all.extend(outputs);
+        Transaction {
+            version: 2,
+            inputs: vec![mastercoin_wire::TxIn {
+                previous_output: mastercoin_wire::OutPoint {
+                    txid: [0x42; 32],
+                    vout: 0,
+                },
+                script_sig: Vec::new(),
+                sequence: 0xffff_fffe,
+                witness: Vec::new(),
+            }],
+            outputs: all,
+            lock_time: 0,
+        }
+    }
+
+    #[test]
+    fn class_c_freeze_uses_payload_target_and_skips_bad_addresses() {
+        let issuer = Address {
+            network: Network::Regtest,
+            kind: AddressKind::P2pkh([0x11; 20]),
+        };
+        let holder = Address {
+            network: Network::Regtest,
+            kind: AddressKind::P2pkh([0x22; 20]),
+        };
+        let issuer_out = mastercoin_wire::TxOut {
+            value: 50_000,
+            script_pubkey: issuer.script_pubkey(),
+        };
+
+        let good = OmniPayload::freeze_tokens_for_address(3, 1, &holder.encode())
+            .unwrap()
+            .encode();
+        let parsed = parse_class_c_tx(
+            &class_c_tx(&good, vec![issuer_out.clone()]),
+            issuer.encode(),
+            Network::Regtest,
+            200,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(parsed.reference.as_deref(), Some(holder.encode().as_str()));
+        assert_ne!(parsed.reference.as_deref(), Some(issuer.encode().as_str()));
+
+        let unfreeze = OmniPayload::unfreeze_tokens_for_address(3, 1, &holder.encode())
+            .unwrap()
+            .encode();
+        let parsed_unfreeze = parse_class_c_tx(
+            &class_c_tx(&unfreeze, vec![issuer_out.clone()]),
+            issuer.encode(),
+            Network::Regtest,
+            200,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            parsed_unfreeze.reference.as_deref(),
+            Some(holder.encode().as_str())
+        );
+
+        let mut bad_tail = good.clone();
+        bad_tail.push(0x99);
+        assert!(parse_class_c_tx(
+            &class_c_tx(&bad_tail, vec![issuer_out.clone()]),
+            issuer.encode(),
+            Network::Regtest,
+            200,
+        )
+        .is_err());
+
+        let mut mainnet_witness = good.clone();
+        mainnet_witness[16] = OMNI_WITNESS_V0_BYTE;
+        let mainnet_issuer = Address {
+            network: Network::Mainnet,
+            kind: AddressKind::P2pkh([0x11; 20]),
+        };
+        assert!(parse_class_c_tx(
+            &class_c_tx(
+                &mainnet_witness,
+                vec![mastercoin_wire::TxOut {
+                    value: 50_000,
+                    script_pubkey: mainnet_issuer.script_pubkey(),
+                }],
+            ),
+            mainnet_issuer.encode(),
+            Network::Mainnet,
+            500_000,
+        )
+        .is_err());
+
+        let short = good[..36].to_vec();
+        assert!(parse_class_c_tx(
+            &class_c_tx(&short, vec![issuer_out]),
+            issuer.encode(),
+            Network::Regtest,
+            200,
+        )
+        .is_err());
+    }
 }

@@ -1440,13 +1440,10 @@ impl OmniPayload {
                 if rem < 21 {
                     return Err(WireError::UnexpectedEof);
                 }
-                // `interpret_FreezeTokens` accepts ONLY 37-byte (21B addr) or 49-byte (33B witness addr) packets.
-                if rem != 21 && rem != 33 {
-                    return Err(WireError::InvalidPayload(format!(
-                        "FreezeTokens address field must be 21 or 33 bytes, got {}",
-                        rem
-                    )));
-                }
+                // Keep the trailing bytes. Where witness is inactive, v0.12.0.1
+                // decodes the first 21 address bytes of any payload of at least
+                // 37 bytes. Where witness is active, the 49-byte form and Class B
+                // zero padding are distinguished by the address decoder.
                 Ok(OmniPayload::FreezeTokens {
                     property_id,
                     amount,
@@ -1459,12 +1456,6 @@ impl OmniPayload {
                 let rem = data.len() - pos;
                 if rem < 21 {
                     return Err(WireError::UnexpectedEof);
-                }
-                if rem != 21 && rem != 33 {
-                    return Err(WireError::InvalidPayload(format!(
-                        "UnfreezeTokens address field must be 21 or 33 bytes, got {}",
-                        rem
-                    )));
                 }
                 Ok(OmniPayload::UnfreezeTokens {
                     property_id,
@@ -2000,7 +1991,8 @@ mod tests {
             other => panic!("expected DexSell, got {:?}", other),
         }
 
-        // 4. FreezeTokens accepts 37B (21B addr) and 49B (33B witness addr), rejects 38B trailing byte
+        // 4. FreezeTokens keeps trailing bytes. Address decoding, not the wire
+        // length check, decides whether a padded payload is valid.
         let mut freeze_37 = OmniPayload::freeze_tokens_for_address(
             4,
             0,
@@ -2011,7 +2003,13 @@ mod tests {
         assert_eq!(freeze_37.len(), 37);
         assert!(OmniPayload::decode(&freeze_37).is_ok());
         freeze_37.push(0x99);
-        assert!(OmniPayload::decode(&freeze_37).is_err());
+        match OmniPayload::decode(&freeze_37).unwrap() {
+            OmniPayload::FreezeTokens { address_bytes, .. } => {
+                assert_eq!(address_bytes.len(), 22);
+                assert_eq!(address_bytes[21], 0x99);
+            }
+            other => panic!("expected FreezeTokens, got {:?}", other),
+        }
 
         let freeze_49 = OmniPayload::FreezeTokens {
             property_id: 4,
