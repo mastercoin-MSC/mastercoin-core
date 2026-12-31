@@ -27,10 +27,10 @@ use mastercoin_swap::adapter::evm_rpc::{
     abi_selector, compute_evm_swap_id, swap_locked_event_topic, EvmRpcClient, EvmSwapTuple,
 };
 use mastercoin_swap::btc_evm_swap::{
-    btc_evm_timelocks_for, btc_locker_extract_and_claim_evm, btc_locker_refund_btc,
+    btc_evm_timelocks_for, btc_locker_extract_and_claim_evm_at_time, btc_locker_refund_btc,
     btc_locker_verify_and_presign_claim_at_time, btc_locker_verify_evm_and_fund_btc_at_time,
     derive_btc_evm_lock_bundle_at_time, ensure_safe_btc_claim_window, evm_depositor_lock_asset_at_time,
-    evm_depositor_mark_ready_at_time, evm_depositor_partial_sign_claim, evm_depositor_refund_asset,
+    evm_depositor_mark_ready_at_time, evm_depositor_partial_sign_claim, evm_depositor_refund_asset_at_time,
     evm_depositor_verify_and_claim_btc, musig2_generate_nonce, validate_btc_evm_timelocks_at_time,
     BtcEvmLockBundle, BtcEvmSwapTerms, Musig2PubNonce, Musig2SecNonce,
     DEFAULT_BTC_CLAIM_SAFETY_BLOCKS, DEFAULT_BTC_EVM_CSV_BLOCKS,
@@ -802,7 +802,11 @@ fn test_direct_btc_taproot_to_arbitrum_one_usdt_atomic_swap_e2e() {
     }
 
     // Step 4: Bob extracts `t` from confirmed Bitcoin witness (>= 6 confs) and claims Arbitrum USDT!
-    let evm_claim = btc_locker_extract_and_claim_evm(
+    // Test-clock seam: the mock L2 head sits at `now_unix`, so the claim's
+    // mandatory local-clock freshness check must judge it against that
+    // injected clock, not the host wall clock (the production entry, which
+    // samples `SystemTime`, would refuse the 2027 mock head as lying RPC).
+    let evm_claim = btc_locker_extract_and_claim_evm_at_time(
         &btc_rpc,
         &bob_arb,
         &bundle,
@@ -816,6 +820,7 @@ fn test_direct_btc_taproot_to_arbitrum_one_usdt_atomic_swap_e2e() {
         Duration::from_millis(10),
         Duration::from_secs(2),
         None,
+        now_unix,
     )
     .expect("Bob extracts t from BTC and claims Arbitrum USDT");
     assert_eq!(evm_claim.verified_commitment, bundle.evm_params.claim_commitment);
@@ -1030,12 +1035,18 @@ fn test_btc_arbitrum_usdt_adversarial_guards_and_abort_refunds() {
     // abort refund must wait for the post-t1 window (see
     // `evm_depositor_refund_asset` docs: refund once t1 has elapsed).
     arb_state.lock().unwrap().block_timestamp = t1;
-    let arb_ref = evm_depositor_refund_asset(
+    // Test-clock seam: the mock head has been advanced to `t1`, so the
+    // refund's mandatory local-clock freshness check must judge it against
+    // `t1` as the local reading, not the host wall clock (the production
+    // entry, which samples `SystemTime`, would refuse the post-t1 mock head
+    // as implausibly ahead of a 2026 wall clock).
+    let arb_ref = evm_depositor_refund_asset_at_time(
         &alice_arb,
         &bundle,
         &lock_rcpt.evm_handle,
         &r_sk.to_be_bytes(),
         None,
+        t1,
     )
     .expect("Alice Arbitrum USDT refund must succeed");
     assert!(arb_ref.starts_with("0x"));

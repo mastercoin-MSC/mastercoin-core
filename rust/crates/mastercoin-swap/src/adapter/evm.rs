@@ -1396,7 +1396,7 @@ impl EvmAdapter {
         self.refund_with_secret_s_a_at(p, h, s_a, to, local_now_unix)
     }
 
-    fn claim_with_secret_s_b_at(&self, p: &EvmLockParams, h: &EvmLockHandle, s_b: &[u8; 32], to: Option<&str>, local_now_unix: u64) -> Result<String, SwapError> {
+    pub(crate) fn claim_with_secret_s_b_at(&self, p: &EvmLockParams, h: &EvmLockHandle, s_b: &[u8; 32], to: Option<&str>, local_now_unix: u64) -> Result<String, SwapError> {
         let local_now_unix = validate_local_now_unix(local_now_unix)?;
         self.validate_params(p)?;
         verify_secret_matches_commitment(s_b, &p.claim_commitment)?;
@@ -1423,7 +1423,7 @@ impl EvmAdapter {
         self.sign_and_send(abi_encode_claim(&tuple, s_b, &payout_raw), 0)
     }
 
-    fn refund_with_secret_s_a_at(&self, p: &EvmLockParams, h: &EvmLockHandle, s_a: &[u8; 32], to: Option<&str>, local_now_unix: u64) -> Result<String, SwapError> {
+    pub(crate) fn refund_with_secret_s_a_at(&self, p: &EvmLockParams, h: &EvmLockHandle, s_a: &[u8; 32], to: Option<&str>, local_now_unix: u64) -> Result<String, SwapError> {
         let local_now_unix = validate_local_now_unix(local_now_unix)?;
         self.validate_params(p)?;
         verify_secret_matches_commitment(s_a, &p.refund_commitment)?;
