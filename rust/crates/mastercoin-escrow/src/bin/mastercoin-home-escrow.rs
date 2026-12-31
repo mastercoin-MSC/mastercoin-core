@@ -10,13 +10,15 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use mastercoin_channel_escrow::{ArbiterRevocation, ArbiterSuretyProfile, SuretyAttestation};
+use mastercoin_channel_escrow::{ArbiterRevocation, ArbiterRevocationStatus, ArbiterSuretyProfile, SuretyAttestation};
 use mastercoin_escrow::btc_escrow::{
     build_btc_funding_tx, build_btc_refund_tx, build_btc_release_tx, check_spend_signer_policy,
     create_btc_escrow, create_btc_escrow_with_surety, ensure_surety_for_signers,
-    finalize_btc_refund, finalize_btc_release, funding_prevout_for_input, recompute_escrow_id,
-    reverify_stored_surety, sign_btc_escrow_input, validate_btc_funding_tx,
-    verify_arbiter_surety, verify_btc_funding_tx, verify_btc_spend, verify_stored_surety_signatures,
+    ensure_surety_for_signers_with_trusted_evidence, finalize_btc_refund, finalize_btc_release,
+    funding_prevout_for_input, recompute_escrow_id,
+    reverify_stored_surety_with_trusted_evidence, sign_btc_escrow_input, validate_btc_funding_tx,
+    verify_arbiter_surety_with_trusted_evidence, verify_btc_funding_tx,
+    verify_btc_spend, verify_stored_surety_signatures,
     BtcEscrow, BtcEscrowState, BtcEscrowTerms, BtcFundingRef, BtcSettlement, BtcSpendKind,
     FundingPrevOut,
 };
@@ -231,21 +233,64 @@ fn load_revocations(f: &BTreeMap<String, Vec<String>>) -> Result<Vec<ArbiterRevo
     Ok(out)
 }
 
-/// Arbiter-dependent operations must consult an operator-supplied
-/// revocation source outside `escrow.json`: either one or more
-/// `--revocation-file`s, or an explicit `--no-revocations` assertion
-/// that the operator checked and found none. Missing source fails
-/// closed, so deleting revocations from `escrow.json` cannot make an
-/// arbiter operation pass.
+/// Arbiter-dependent operations require current insurer-signed
+/// revocation evidence (`--revocation-status-file`) outside
+/// `escrow.json`. `--no-revocations` is refused (fail closed): a local
+/// assertion is not authenticated evidence, and a local `escrow_id`
+/// can be recomputed after deleting revocations.
 fn load_revocations_checked(
     f: &BTreeMap<String, Vec<String>>,
 ) -> Result<Vec<ArbiterRevocation>, String> {
-    let has_files = f.get("--revocation-file").map(|v| !v.is_empty()).unwrap_or(false);
-    let asserted_none = f.contains_key("--no-revocations");
-    if !has_files && !asserted_none {
-        return Err("missing operator-supplied revocation source: supply --revocation-file <f> (repeatable) or --no-revocations to assert the current revocation source was checked and has none for this arbiter".to_string());
+    if f.contains_key("--no-revocations") {
+        return Err("--no-revocations is refused: supply current insurer-signed revocation evidence with --revocation-status-file <f> (and any --revocation-file <f> it commits to)".to_string());
     }
     load_revocations(f)
+}
+
+fn revocation_status_from_json(v: &Json) -> Result<ArbiterRevocationStatus, String> {
+    let digests_json = match v.req("revocation_digests")? {
+        Json::Arr(items) => items,
+        _ => return Err("field 'revocation_digests' must be an array".to_string()),
+    };
+    let mut revocation_digests = Vec::new();
+    for d in digests_json {
+        match d {
+            Json::Str(s) => revocation_digests.push(hex32(s, "revocation_digests entry")?),
+            _ => return Err("field 'revocation_digests' entries must be strings".to_string()),
+        }
+    }
+    Ok(ArbiterRevocationStatus {
+        arbiter_pubkey: hex33(&v.str_field("arbiter_pubkey")?, "arbiter_pubkey")?,
+        insurer_pubkey: hex33(&v.str_field("insurer_pubkey")?, "insurer_pubkey")?,
+        as_of_unix: v.u64_field("as_of_unix")?,
+        revocation_digests,
+        insurer_signature: hex::decode(&v.str_field("insurer_signature_hex")?).map_err(|e| e.to_string())?,
+    })
+}
+
+fn load_revocation_status(
+    f: &BTreeMap<String, Vec<String>>,
+) -> Result<ArbiterRevocationStatus, String> {
+    if f.contains_key("--no-revocations") {
+        return Err("--no-revocations is refused: supply current insurer-signed revocation evidence with --revocation-status-file <f> (and any --revocation-file <f> it commits to)".to_string());
+    }
+    let path = req(f, "--revocation-status-file").map_err(|_| "missing insurer-signed revocation evidence: supply --revocation-status-file <f> signed by the trusted insurer".to_string())?;
+    revocation_status_from_json(&parse_json(&read_file(path)?)?)
+}
+
+fn load_trusted_revocation_evidence(
+    f: &BTreeMap<String, Vec<String>>,
+) -> Result<(ArbiterRevocationStatus, Vec<ArbiterRevocation>), String> {
+    Ok((load_revocation_status(f)?, load_revocations_checked(f)?))
+}
+
+fn preserve_revocations(escrow: &mut BtcEscrow, supplied: &[ArbiterRevocation]) {
+    for r in supplied {
+        if !escrow.arbiter_revocations.iter().any(|x| x.canonical_digest() == r.canonical_digest()) {
+            escrow.arbiter_revocations.push(r.clone());
+        }
+    }
+    escrow.escrow_id = recompute_escrow_id(escrow);
 }
 
 fn parse_now_reserved(f: &BTreeMap<String, Vec<String>>) -> Result<(u64, u64), String> {
@@ -631,7 +676,6 @@ fn load_escrow(path: &str) -> Result<BtcEscrow, String> {
         Json::Obj(_) => {
             let profile = parse_surety_profile_json(json.req("arbiter_surety_profile")?)?;
             escrow.arbiter_surety_profile = Some(profile);
-            escrow.escrow_id = recompute_escrow_id(&escrow);
         }
         _ => return Err("field 'arbiter_surety_profile' must be an object or null".to_string()),
     }
@@ -648,6 +692,7 @@ fn load_escrow(path: &str) -> Result<BtcEscrow, String> {
         _ => return Err("field 'arbiter_surety' must be an object or null".to_string()),
     }
     escrow.arbiter_revocations = parse_revocations_array(&json)?;
+    escrow.escrow_id = recompute_escrow_id(&escrow);
     // Stored surety evidence must be authentic: profile, attestation
     // and every stored revocation signature are verified on load, so
     // even cooperative operations reject forged stored surety data.
@@ -734,7 +779,7 @@ fn cmd_create(args: &[String]) -> Result<(), String> {
         "--arbiter-pubkey-file", "--homeowner-address", "--contractor-address",
         "--amount-sats", "--refund-locktime", "--job-digest", "--out",
         "--surety-profile-file", "--trusted-insurer-pubkey-file", "--trusted-insurer-pubkey",
-        "--revocation-file", "--no-revocations", "--now-unix", "--reserved-sats",
+        "--revocation-file", "--revocation-status-file", "--no-revocations", "--now-unix", "--reserved-sats",
     ])?;
     let network = parse_network(req(&f, "--network")?)?;
     if network == Network::Mainnet {
@@ -743,7 +788,7 @@ fn cmd_create(args: &[String]) -> Result<(), String> {
     // Every newly created escrow requires arbiter surety in its terms.
     let profile = load_surety_profile(req(&f, "--surety-profile-file")?)?;
     let trusted = load_trusted_insurers(&f)?;
-    let revocations = load_revocations_checked(&f)?;
+    let (status, revocations) = load_trusted_revocation_evidence(&f)?;
     let (now, reserved) = parse_now_reserved(&f)?;
     let terms = BtcEscrowTerms {
         network,
@@ -758,6 +803,7 @@ fn cmd_create(args: &[String]) -> Result<(), String> {
         refund_locktime: req(&f, "--refund-locktime")?.parse().map_err(|_| "bad --refund-locktime")?,
         job_digest: hex32(req(&f, "--job-digest")?, "job_digest")?,
     };
+    verify_arbiter_surety_with_trusted_evidence(&profile, terms.amount_sats, now, reserved, &trusted, &status, &revocations)?;
     let escrow = create_btc_escrow_with_surety(terms, profile, &trusted, &revocations, now, reserved)?;
     let _ = network_label(escrow.terms.network);
     write_file(req(&f, "--out")?, &escrow_state_json(&escrow))?;
@@ -828,7 +874,7 @@ fn cmd_fund(args: &[String]) -> Result<(), String> {
     let f = parse_flags(args, &[
         "--escrow", "--utxo", "--homeowner-key-file", "--change", "--fee-rate", "--out",
         "--funding-tx-hex", "--prev-tx-hex", "--trusted-insurer-pubkey-file", "--trusted-insurer-pubkey",
-        "--revocation-file", "--no-revocations", "--now-unix", "--reserved-sats",
+        "--revocation-file", "--revocation-status-file", "--no-revocations", "--now-unix", "--reserved-sats",
     ])?;
     let mut escrow = load_escrow(req(&f, "--escrow")?)?;
     if escrow.state != BtcEscrowState::Created || escrow.funding.is_some() {
@@ -837,9 +883,10 @@ fn cmd_fund(args: &[String]) -> Result<(), String> {
     // Re-verify full stored surety evidence from caller-supplied trust
     // and an operator-supplied revocation source outside escrow.json.
     let trusted = load_trusted_insurers(&f)?;
-    let revocations = load_revocations_checked(&f)?;
+    let (status, revocations) = load_trusted_revocation_evidence(&f)?;
     let (now, reserved) = parse_now_reserved(&f)?;
-    reverify_stored_surety(&escrow, &trusted, &revocations, now, reserved)?;
+    reverify_stored_surety_with_trusted_evidence(&escrow, &trusted, &status, &revocations, now, reserved)?;
+    preserve_revocations(&mut escrow, &revocations);
     if let Some(tx_hex) = opt(&f, "--funding-tx-hex") {
         // Externally signed funding: only the final serialization can
         // yield the real outpoint, so validate and persist from it —
@@ -914,7 +961,7 @@ fn spend_common(
     let f = parse_flags(args, &[
         "--escrow", "--signer-key-file", "--fee-rate", "--out",
         "--trusted-insurer-pubkey-file", "--trusted-insurer-pubkey",
-        "--revocation-file", "--no-revocations", "--now-unix", "--reserved-sats",
+        "--revocation-file", "--revocation-status-file", "--no-revocations", "--now-unix", "--reserved-sats",
     ])?;
     let mut escrow = load_escrow(req(&f, "--escrow")?)?;
     if escrow.state != BtcEscrowState::Funded {
@@ -954,10 +1001,11 @@ fn spend_common(
     // available even if surety has expired.
     if signer_pubkeys.contains(&escrow.terms.arbiter_pubkey) {
         let trusted = load_trusted_insurers(&f)?;
-        let revocations = load_revocations_checked(&f)?;
+        let (status, revocations) = load_trusted_revocation_evidence(&f)?;
         let (now, reserved) = parse_now_reserved(&f)?;
         let _ = reserved;
-        reverify_stored_surety(&escrow, &trusted, &revocations, now, 0)?;
+        reverify_stored_surety_with_trusted_evidence(&escrow, &trusted, &status, &revocations, now, 0)?;
+        preserve_revocations(&mut escrow, &revocations);
     } else {
         // Cooperative homeowner+contractor spends stay available after
         // surety expiry, but forged stored surety data is rejected.
@@ -1009,7 +1057,7 @@ fn cmd_verify_surety(args: &[String]) -> Result<(), String> {
     let f = parse_flags(args, &[
         "--escrow", "--surety-profile-file", "--now-unix", "--reserved-sats",
         "--trusted-insurer-pubkey-file", "--trusted-insurer-pubkey", "--revocation-file",
-        "--no-revocations", "--out",
+        "--revocation-status-file", "--no-revocations", "--out",
     ])?;
     let mut escrow = load_escrow(req(&f, "--escrow")?)?;
     let profile = load_surety_profile(req(&f, "--surety-profile-file")?)?;
@@ -1017,15 +1065,12 @@ fn cmd_verify_surety(args: &[String]) -> Result<(), String> {
         return Err("surety profile arbiter_pubkey does not match escrow arbiter".to_string());
     }
     let trusted = load_trusted_insurers(&f)?;
-    let revocations = load_revocations_checked(&f)?;
+    let (status, revocations) = load_trusted_revocation_evidence(&f)?;
     let (now, reserved) = parse_now_reserved(&f)?;
-    let surety = verify_arbiter_surety(&profile, escrow.terms.amount_sats, now, reserved, &trusted, &revocations)?;
+    let surety = verify_arbiter_surety_with_trusted_evidence(&profile, escrow.terms.amount_sats, now, reserved, &trusted, &status, &revocations)?;
     escrow.arbiter_surety = Some(surety);
     escrow.arbiter_surety_profile = Some(profile);
-    let mut all_rev = escrow.arbiter_revocations.clone();
-    all_rev.extend(revocations);
-    escrow.arbiter_revocations = all_rev;
-    escrow.escrow_id = recompute_escrow_id(&escrow);
+    preserve_revocations(&mut escrow, &revocations);
     if let Some(out) = opt(&f, "--out") {
         write_file(out, &escrow_state_json(&escrow))?;
     }
@@ -1043,7 +1088,7 @@ fn cmd_verify_spend(args: &[String]) -> Result<(), String> {
     let f = parse_flags(args, &[
         "--escrow", "--tx-hex", "--kind",
         "--trusted-insurer-pubkey-file", "--trusted-insurer-pubkey", "--revocation-file",
-        "--no-revocations", "--now-unix",
+        "--revocation-status-file", "--no-revocations", "--now-unix",
     ])?;
     let escrow = load_escrow(req(&f, "--escrow")?)?;
     let kind = match req(&f, "--kind")? {
@@ -1059,9 +1104,9 @@ fn cmd_verify_spend(args: &[String]) -> Result<(), String> {
     // without the arbiter remain valid even after surety expiry.
     if signers.contains(&escrow.terms.arbiter_pubkey) {
         let trusted = load_trusted_insurers(&f)?;
-        let revocations = load_revocations_checked(&f)?;
+        let (status, revocations) = load_trusted_revocation_evidence(&f)?;
         let (now, _) = parse_now_reserved(&f)?;
-        ensure_surety_for_signers(&escrow, &signers, &trusted, &revocations, now)?;
+        ensure_surety_for_signers_with_trusted_evidence(&escrow, &signers, &trusted, Some(&status), &revocations, now)?;
     } else {
         ensure_surety_for_signers(&escrow, &signers, &[], &[], 0)?;
     }
@@ -1219,7 +1264,11 @@ mod tests {
             "--job-digest", &hex::encode(&[7u8; 32]),
             "--surety-profile-file", &write("profile.json", &profile_text),
             "--trusted-insurer-pubkey-file", &write("i.pk", &hex::encode(&insurer.compressed_pubkey())),
-            "--no-revocations",
+            "--revocation-status-file", &write("status.json", &{
+                let mut st = ArbiterRevocationStatus::for_revocations(arbiter.compressed_pubkey(), insurer.compressed_pubkey(), now, &[]);
+                st.sign(&insurer).unwrap();
+                format!("{{\"arbiter_pubkey\":\"{}\",\"insurer_pubkey\":\"{}\",\"as_of_unix\":{},\"revocation_digests\":[],\"insurer_signature_hex\":\"{}\"}}", hex::encode(&st.arbiter_pubkey), hex::encode(&st.insurer_pubkey), st.as_of_unix, hex::encode(&st.insurer_signature))
+            }),
             "--now-unix", &now.to_string(),
             "--out", &dir.join("escrow.json").to_string_lossy(),
         ]
@@ -1245,15 +1294,24 @@ mod tests {
         .map(|s| s.to_string())
         .collect();
         let err = cmd_fund(&fund_args).unwrap_err();
-        assert!(err.contains("revocation source"), "{err}");
+        assert!(err.contains("revocation"), "{err}");
+        // --no-revocations is refused even though a local escrow_id can
+        // be recomputed after deleting revocations.
+        let mut no_rev_args = fund_args.clone();
+        no_rev_args.push("--no-revocations".to_string());
+        let err = cmd_fund(&no_rev_args).unwrap_err();
+        assert!(err.contains("--no-revocations is refused"), "{err}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn revocation_source_is_required_for_arbiter_operations() {
+        let f = BTreeMap::new();
+        assert!(load_trusted_revocation_evidence(&f).is_err());
         let mut f = BTreeMap::new();
-        assert!(load_revocations_checked(&f).is_err());
         f.insert("--no-revocations".to_string(), vec!["true".to_string()]);
-        assert_eq!(load_revocations_checked(&f).unwrap().len(), 0);
+        let err = load_trusted_revocation_evidence(&f).unwrap_err();
+        assert!(err.contains("--no-revocations is refused"), "{err}");
+        assert!(load_revocations_checked(&f).is_err());
     }
 }
