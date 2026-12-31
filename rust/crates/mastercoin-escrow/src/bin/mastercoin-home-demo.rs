@@ -1,18 +1,25 @@
-//! `mastercoin-home-demo` — home-services demo CLI (experimental, Signet/regtest only, not audited, no real funds).
+//! `mastercoin-home-demo` — Mastercoin home-services demo CLI (experimental, Signet/regtest only, not audited, no real funds).
 //!
 //! Issues and transfers transferable warranties, records property title
 //! transfers, seals the DCAN anchor payload, and verifies exported
 //! attestations offline. State files hold public data only; secret keys are
 //! read from files, never from argv, and never printed.
+//!
+//! Honest limitation: a purely local vault file cannot prevent its
+//! controller from deleting title events and re-signing an attestation.
+//! Verifiers must pin a trusted external DCAN anchor (`title-anchor-payload`
+//! / `verify-title --anchor-payload|--op-return`) or a trusted genesis
+//! controller pubkey (`verify-title --expected-genesis-pubkey`).
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use mastercoin_escrow::privacy::fill_os_random;
 use mastercoin_escrow::{
-    LegalHold, PropertyVault, TitleAttestation, TitleLegalHoldRecord, TitleTransferRecord,
-    WarrantyAttestation, WarrantyPassport,
-    WarrantyRecord, WarrantyStatus, WarrantyTransferRecord, WARRANTY_PASSPORT_DCAN_PROFILE,
+    canonical_hold_authorities, compute_title_chain_hashes, sign_vault_legal_hold, title_dcan_anchor,
+    validate_hold_reason, LegalHold, PropertyVault, TitleAttestation, TitleLegalHoldRecord,
+    TitleTransferRecord, WarrantyAttestation, WarrantyPassport, WarrantyRecord, WarrantyStatus,
+    WarrantyTransferRecord, TITLE_DCAN_PROFILE, WARRANTY_PASSPORT_DCAN_PROFILE,
 };
 use mastercoin_tx::crypto::SecretKey;
 use mastercoin_wire::address::Network;
@@ -38,6 +45,7 @@ fn main() {
         "vault-create" => cmd_vault_create(&args[1..]),
         "title-transfer" => cmd_title_transfer(&args[1..]),
         "title-hold" => cmd_title_hold(&args[1..]),
+        "title-anchor-payload" => cmd_title_anchor_payload(&args[1..]),
         "anchor-payload" => cmd_anchor_payload(&args[1..]),
         "export" => cmd_export(&args[1..]),
         "verify" => cmd_verify(&args[1..]),
@@ -60,14 +68,18 @@ fn print_usage() {
          \x20 warranty-issue --passport FILE --issuer-key FILE --warranty-id ID --category C --start UNIX --expires UNIX --transferable true|false --terms-file DOC\n\
          \x20 warranty-transfer --passport FILE --owner-key FILE --new-owner-pubkey HEX66 --sale-unix UNIX\n\
          \x20 warranty-claim --passport FILE --issuer-key FILE --warranty-id ID [--now UNIX]\n\
-         \x20 vault-create --vault FILE --vault-id ID --controller-pubkey HEX66\n\
-         \x20 title-transfer --vault FILE --controller-key FILE --new-controller HEX66 --price N --sale-unix UNIX\n\
-         \x20 title-hold --vault FILE --hold-id ID --reason TEXT --placed-by HEX66 [--placed-unix UNIX]\n\
+         \x20 vault-create --vault FILE --vault-id ID --controller-pubkey HEX66 [--hold-authorities HEX66,HEX66]\n\
+         \x20 title-transfer --vault FILE --controller-key FILE --new-controller HEX66 --price N --sale-unix UNIX [--anchor-payload HEX | --op-return HEX]\n\
+         \x20 title-hold --vault FILE --hold-id ID --reason TEXT --placed-by-key FILE [--placed-unix UNIX]\n\
          \x20 anchor-payload --passport FILE --epoch-seq N\n\
+         \x20 title-anchor-payload --vault FILE --epoch-seq N\n\
          \x20 export --passport FILE --out FILE\n\
          \x20 export --vault FILE --controller-key FILE --out FILE\n\
          \x20 verify --attestation FILE [--op-return HEX | --anchor-tx HEX | --anchor-payload HEX]\n\
-         \x20 verify-title --attestation FILE"
+         \x20 verify-title --attestation FILE (--expected-genesis-pubkey HEX66 | --op-return HEX | --anchor-tx HEX | --anchor-payload HEX) [--expected-property-ref REF]\n\
+         \n\
+         NOTE: a local vault file alone cannot prevent its controller deleting title events;\n\
+         verify-title requires a trusted anchor or expected genesis pubkey."
     );
 }
 
@@ -221,10 +233,47 @@ impl<'a> JsonParser<'a> {
             b'n' => self.lit("null", Json::Null),
             b'-' | b'0'..=b'9' => {
                 let start = self.pos;
-                while self.pos < self.bytes.len()
-                    && matches!(self.bytes[self.pos], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
-                {
+                if self.bytes[self.pos] == b'-' {
                     self.pos += 1;
+                    if self.pos >= self.bytes.len() {
+                        return Err("invalid number".into());
+                    }
+                }
+                // int part: 0 | [1-9][0-9]*  (leading zeros rejected)
+                if self.bytes[self.pos] == b'0' {
+                    self.pos += 1;
+                    if self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                        return Err("leading-zero integer in JSON".into());
+                    }
+                } else if self.bytes[self.pos].is_ascii_digit() {
+                    while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                        self.pos += 1;
+                    }
+                } else {
+                    return Err("invalid number".into());
+                }
+                // fraction
+                if self.pos < self.bytes.len() && self.bytes[self.pos] == b'.' {
+                    self.pos += 1;
+                    if self.pos >= self.bytes.len() || !self.bytes[self.pos].is_ascii_digit() {
+                        return Err("invalid number fraction".into());
+                    }
+                    while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                        self.pos += 1;
+                    }
+                }
+                // exponent
+                if self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b'e' | b'E') {
+                    self.pos += 1;
+                    if self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b'+' | b'-') {
+                        self.pos += 1;
+                    }
+                    if self.pos >= self.bytes.len() || !self.bytes[self.pos].is_ascii_digit() {
+                        return Err("invalid number exponent".into());
+                    }
+                    while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                        self.pos += 1;
+                    }
                 }
                 let s = std::str::from_utf8(&self.bytes[start..self.pos])
                     .map_err(|_| "invalid number".to_string())?;
@@ -263,18 +312,52 @@ impl<'a> JsonParser<'a> {
                         b'b' => out.push('\u{0008}'),
                         b'f' => out.push('\u{000C}'),
                         b'u' => {
-                            if self.pos + 4 > self.bytes.len() {
-                                return Err("truncated \\u escape".into());
-                            }
-                            let h = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-                                .map_err(|_| "invalid \\u escape".to_string())?;
-                            let cp = u32::from_str_radix(h, 16)
-                                .map_err(|_| "invalid \\u escape".to_string())?;
+                            let read_hex4 = |p: &JsonParser<'a>| -> Result<u32, String> {
+                                if p.pos + 4 > p.bytes.len() {
+                                    return Err("truncated \\u escape".into());
+                                }
+                                let h = std::str::from_utf8(&p.bytes[p.pos..p.pos + 4])
+                                    .map_err(|_| "invalid \\u escape".to_string())?;
+                                if !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                                    return Err("invalid \\u escape".into());
+                                }
+                                u32::from_str_radix(h, 16).map_err(|_| "invalid \\u escape".to_string())
+                            };
+                            let cp = read_hex4(self)?;
                             self.pos += 4;
-                            out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                            if (0xD800..0xDC00).contains(&cp) {
+                                // high surrogate: must be followed by \uXXXX low surrogate
+                                if self.pos + 2 > self.bytes.len()
+                                    || self.bytes[self.pos] != b'\\'
+                                    || self.bytes[self.pos + 1] != b'u'
+                                {
+                                    return Err("unpaired UTF-16 high surrogate in JSON string".into());
+                                }
+                                self.pos += 2;
+                                let lo = read_hex4(self)?;
+                                self.pos += 4;
+                                if !(0xDC00..0xE000).contains(&lo) {
+                                    return Err("unpaired UTF-16 high surrogate in JSON string".into());
+                                }
+                                let combined = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                                out.push(
+                                    char::from_u32(combined)
+                                        .ok_or_else(|| "invalid surrogate pair".to_string())?,
+                                );
+                            } else if (0xDC00..0xE000).contains(&cp) {
+                                return Err("unpaired UTF-16 low surrogate in JSON string".into());
+                            } else {
+                                out.push(
+                                    char::from_u32(cp)
+                                        .ok_or_else(|| "invalid \\u codepoint".to_string())?,
+                                );
+                            }
                         }
                         _ => return Err("invalid string escape".into()),
                     }
+                }
+                c if c < 0x20 => {
+                    return Err("unescaped control character in JSON string".into());
                 }
                 _ => {
                     // copy the full UTF-8 char
@@ -593,40 +676,129 @@ struct VaultState {
     controller: [u8; 33],
     prior: Vec<[u8; 33]>,
     recovery: Vec<[u8; 33]>,
-    holds: Vec<LegalHold>,
+    holds: Vec<TitleLegalHoldRecord>,
     transfers: Vec<VaultTransfer>,
     last_digest: [u8; 32],
+    hold_authorities: Vec<[u8; 33]>,
+    chain_hashes: Vec<String>,
 }
 
 impl VaultState {
     fn to_vault(&self) -> Result<PropertyVault, String> {
-        let mut v = PropertyVault::enroll(self.vault_id.clone(), self.controller, self.recovery.clone())
-            .map_err(|e| e.to_string())?;
+        let mut v = PropertyVault::enroll_with_hold_authorities(
+            self.vault_id.clone(),
+            self.controller,
+            self.recovery.clone(),
+            self.hold_authorities.clone(),
+        )
+        .map_err(|e| e.to_string())?;
         v.prior_controllers = self.prior.clone();
         for h in &self.holds {
-            v.place_legal_hold(h.clone()).map_err(|e| e.to_string())?;
+            v.place_legal_hold(LegalHold {
+                hold_id: h.hold_id.clone(),
+                placed_by: h.placed_by,
+                reason: h.reason.clone(),
+                placed_unix: h.placed_unix,
+            })
+            .map_err(|e| e.to_string())?;
         }
         Ok(v)
     }
     fn legal_hold_active(&self) -> bool {
         !self.holds.is_empty()
     }
+    fn title_transfers(&self) -> Vec<TitleTransferRecord> {
+        self.transfers
+            .iter()
+            .map(|t| TitleTransferRecord {
+                from_pubkey: t.from_pubkey,
+                to_pubkey: t.to_pubkey,
+                price: t.price,
+                sale_unix: t.sale_unix,
+                sig: t.sig.clone(),
+            })
+            .collect()
+    }
+    fn recompute_chain(&self) -> Result<Vec<String>, String> {
+        compute_title_chain_hashes(
+            &self.vault_id,
+            &self.genesis_controller,
+            &self.hold_authorities,
+            &self.title_transfers(),
+            &self.holds,
+        )
+        .map_err(|e| e.to_string())
+    }
+    fn refresh_chain(&mut self) -> Result<(), String> {
+        self.chain_hashes = self.recompute_chain()?;
+        Ok(())
+    }
+}
+
+fn parse_pubkey_list(s: &str, label: &str) -> Result<Vec<[u8; 33]>, String> {
+    let mut out = Vec::new();
+    for part in s.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        out.push(parse_pubkey(part, label)?);
+    }
+    canonical_hold_authorities(&out).map_err(|e| e.to_string())
+}
+
+fn parse_anchor_flags(
+    flags: &BTreeMap<String, String>,
+) -> Result<Option<DuctorL1Anchor>, String> {
+    match (
+        flags.get("--op-return"),
+        flags.get("--anchor-tx"),
+        flags.get("--anchor-payload"),
+    ) {
+        (Some(s), None, None) => {
+            let script = hex::decode(s.trim()).map_err(|_| "invalid --op-return hex".to_string())?;
+            Ok(Some(
+                DuctorL1Anchor::from_op_return_script(&script)
+                    .map_err(|e| format!("invalid OP_RETURN anchor: {e}"))?,
+            ))
+        }
+        (None, Some(s), None) => {
+            let raw = hex::decode(s.trim()).map_err(|_| "invalid --anchor-tx hex".to_string())?;
+            let tx = Transaction::deserialize(&raw).map_err(|e| format!("invalid anchor tx: {e}"))?;
+            match DuctorL1Anchor::from_transaction(&tx) {
+                Some(Ok(a)) => Ok(Some(a)),
+                Some(Err(e)) => Err(format!("invalid DCAN anchor in tx: {e}")),
+                None => Err("anchor tx carries no DCAN anchor".into()),
+            }
+        }
+        (None, None, Some(s)) => {
+            let raw = hex::decode(s.trim()).map_err(|_| "invalid --anchor-payload hex".to_string())?;
+            Ok(Some(
+                DuctorL1Anchor::decode(&raw).map_err(|e| format!("invalid DCAN payload: {e}"))?,
+            ))
+        }
+        (None, None, None) => Ok(None),
+        _ => Err("specify at most one of --op-return, --anchor-tx, --anchor-payload".into()),
+    }
 }
 
 fn vault_to_json(st: &VaultState) -> String {
     let prior: Vec<String> = st.prior.iter().map(|k| q(&hex::encode(k))).collect();
     let recovery: Vec<String> = st.recovery.iter().map(|k| q(&hex::encode(k))).collect();
+    let authorities: Vec<String> = st.hold_authorities.iter().map(|k| q(&hex::encode(k))).collect();
+    let chain: Vec<String> = st.chain_hashes.iter().map(|h| q(h)).collect();
     let mut holds = String::new();
     for (i, h) in st.holds.iter().enumerate() {
         if i > 0 {
             holds.push(',');
         }
         holds.push_str(&format!(
-            "{{\"hold_id\":{},\"placed_by\":{},\"reason\":{},\"placed_unix\":{}}}",
+            "{{\"hold_id\":{},\"placed_by\":{},\"reason\":{},\"placed_unix\":{},\"sig\":{}}}",
             q(&h.hold_id),
             q(&hex::encode(&(h.placed_by))),
             q(&h.reason),
             h.placed_unix,
+            q(&hex::encode(&h.sig)),
         ));
     }
     let mut transfers = String::new();
@@ -645,12 +817,14 @@ fn vault_to_json(st: &VaultState) -> String {
         ));
     }
     format!(
-        "{{\"v\":1,\"kind\":\"property-vault\",\"vault_id\":{},\"genesis_controller_pubkey\":{},\"controller_pubkey\":{},\"prior_controllers\":[{}],\"recovery_recipients\":[{}],\"legal_holds\":[{}],\"transfers\":[{}],\"last_event_digest\":{}}}",
+        "{{\"v\":1,\"kind\":\"property-vault\",\"vault_id\":{},\"genesis_controller_pubkey\":{},\"controller_pubkey\":{},\"prior_controllers\":[{}],\"recovery_recipients\":[{}],\"hold_authorities\":[{}],\"chain_hashes\":[{}],\"legal_holds\":[{}],\"transfers\":[{}],\"last_event_digest\":{}}}",
         q(&st.vault_id),
         q(&hex::encode(&(st.genesis_controller))),
         q(&hex::encode(&(st.controller))),
         prior.join(","),
         recovery.join(","),
+        authorities.join(","),
+        chain.join(","),
         holds,
         transfers,
         q(&hex::encode(&(st.last_digest))),
@@ -669,13 +843,27 @@ fn vault_from_json(text: &str) -> Result<VaultState, String> {
             recovery.push(parse_pubkey(pj.as_str().ok_or("recovery must be strings")?, "recovery_recipients")?);
         }
     }
+    let mut hold_authorities = Vec::new();
+    if let Some(arr) = j.get("hold_authorities").and_then(Json::as_arr) {
+        for pj in arr {
+            hold_authorities.push(parse_pubkey(pj.as_str().ok_or("hold_authorities must be strings")?, "hold_authorities")?);
+        }
+    }
+    hold_authorities = canonical_hold_authorities(&hold_authorities).map_err(|e| e.to_string())?;
+    let mut chain_hashes = Vec::new();
+    if let Some(arr) = j.get("chain_hashes").and_then(Json::as_arr) {
+        for hj in arr {
+            chain_hashes.push(hj.as_str().ok_or("chain_hashes must be strings")?.to_string());
+        }
+    }
     let mut holds = Vec::new();
     for hj in j.get("legal_holds").and_then(Json::as_arr).ok_or("missing 'legal_holds'")? {
-        holds.push(LegalHold {
+        holds.push(TitleLegalHoldRecord {
             hold_id: json_str_field(hj, "hold_id")?,
             placed_by: parse_pubkey(&json_str_field(hj, "placed_by")?, "placed_by")?,
             reason: json_str_field(hj, "reason")?,
             placed_unix: json_u64_field(hj, "placed_unix")?,
+            sig: parse_sig(&json_str_field(hj, "sig").unwrap_or_default(), "sig")?,
         });
     }
     let mut transfers = Vec::new();
@@ -694,7 +882,7 @@ fn vault_from_json(text: &str) -> Result<VaultState, String> {
         Some(v) => parse_pubkey(v.as_str().ok_or("genesis_controller_pubkey must be string")?, "genesis_controller_pubkey")?,
         None => if transfers.is_empty() { controller } else { transfers[0].from_pubkey },
     };
-    Ok(VaultState {
+    let mut st = VaultState {
         vault_id: json_str_field(&j, "vault_id")?,
         genesis_controller,
         controller,
@@ -703,7 +891,16 @@ fn vault_from_json(text: &str) -> Result<VaultState, String> {
         holds,
         transfers,
         last_digest: parse_bytes32(&json_str_field(&j, "last_event_digest")?, "last_event_digest")?,
-    })
+        hold_authorities,
+        chain_hashes,
+    };
+    if st.chain_hashes.is_empty() {
+        // Legacy vault without a stored chain: recompute if possible.
+        if let Ok(h) = st.recompute_chain() {
+            st.chain_hashes = h;
+        }
+    }
+    Ok(st)
 }
 
 fn load_vault(path: &str) -> Result<VaultState, String> {
@@ -844,15 +1041,24 @@ fn cmd_warranty_claim(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_vault_create(args: &[String]) -> Result<(), String> {
-    let flags = parse_flags(args, &["--vault", "--vault-id", "--controller-pubkey"])?;
+    let flags = parse_flags(args, &["--vault", "--vault-id", "--controller-pubkey", "--hold-authorities"])?;
     let path = req(&flags, "--vault")?;
     if Path::new(path).exists() {
         return Err(format!("vault file '{path}' already exists"));
     }
     let controller = parse_pubkey(req(&flags, "--controller-pubkey")?, "--controller-pubkey")?;
-    // validate via the library constructor
-    let _ = PropertyVault::enroll(req(&flags, "--vault-id")?, controller, Vec::new()).map_err(|e| e.to_string())?;
-    let st = VaultState {
+    let hold_authorities = match flags.get("--hold-authorities") {
+        Some(s) => parse_pubkey_list(s, "--hold-authorities")?,
+        None => Vec::new(),
+    };
+    let _ = PropertyVault::enroll_with_hold_authorities(
+        req(&flags, "--vault-id")?,
+        controller,
+        Vec::new(),
+        hold_authorities.clone(),
+    )
+    .map_err(|e| e.to_string())?;
+    let mut st = VaultState {
         vault_id: req(&flags, "--vault-id")?.to_string(),
         genesis_controller: controller,
         controller,
@@ -861,20 +1067,45 @@ fn cmd_vault_create(args: &[String]) -> Result<(), String> {
         holds: Vec::new(),
         transfers: Vec::new(),
         last_digest: [0u8; 32],
+        hold_authorities,
+        chain_hashes: Vec::new(),
     };
+    st.refresh_chain()?;
     save_vault(path, &st)?;
     println!("{{\"status\":\"created\",\"vault_id\":{},\"controller_pubkey\":{}}}", q(&st.vault_id), q(&hex::encode(&(st.controller))));
     Ok(())
 }
 
 fn cmd_title_transfer(args: &[String]) -> Result<(), String> {
-    let flags = parse_flags(args, &["--vault", "--controller-key", "--new-controller", "--price", "--sale-unix"])?;
+    let flags = parse_flags(
+        args,
+        &["--vault", "--controller-key", "--new-controller", "--price", "--sale-unix", "--anchor-payload", "--op-return", "--anchor-tx"],
+    )?;
     let path = req(&flags, "--vault")?;
     let mut st = load_vault(path)?;
+    let sale_unix = req_u64(&flags, "--sale-unix")?;
+    if sale_unix == 0 {
+        return Err("sale_unix must be > 0".into());
+    }
+    if let Some(anchor) = parse_anchor_flags(&flags)? {
+        if st.legal_hold_active() {
+            return Err("title transfer refused: vault has legal holds (anchor supplied)".into());
+        }
+        let recomputed = st.recompute_chain()?;
+        if recomputed != st.chain_hashes {
+            return Err("title transfer refused: vault chain differs from stored chain".into());
+        }
+        let expected = title_dcan_anchor(&recomputed, anchor.epoch_seq).map_err(|e| e.to_string())?;
+        if expected.merkle_root != anchor.merkle_root
+            || expected.entry_count != anchor.entry_count
+            || expected.profile_digest != anchor.profile_digest
+        {
+            return Err("title transfer refused: vault differs from supplied anchor".into());
+        }
+    }
     let seller_sk = load_secret_key(req(&flags, "--controller-key")?)?;
     let new_controller = parse_pubkey(req(&flags, "--new-controller")?, "--new-controller")?;
     let price = req_u64(&flags, "--price")?;
-    let sale_unix = req_u64(&flags, "--sale-unix")?;
     let from = st.controller;
     let mut vault = st.to_vault()?;
     let (digest, sig) = vault
@@ -884,6 +1115,7 @@ fn cmd_title_transfer(args: &[String]) -> Result<(), String> {
     st.controller = new_controller;
     st.last_digest = digest;
     st.transfers.push(VaultTransfer { from_pubkey: from, to_pubkey: new_controller, price, sale_unix, digest, sig });
+    st.refresh_chain()?;
     save_vault(path, &st)?;
     println!(
         "{{\"status\":\"title_transferred\",\"digest\":{},\"new_controller\":{}}}",
@@ -894,24 +1126,77 @@ fn cmd_title_transfer(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_title_hold(args: &[String]) -> Result<(), String> {
-    let flags = parse_flags(args, &["--vault", "--hold-id", "--reason", "--placed-by", "--placed-unix"])?;
+    let flags = parse_flags(args, &["--vault", "--hold-id", "--reason", "--placed-by-key", "--placed-unix"])?;
     let path = req(&flags, "--vault")?;
     let mut st = load_vault(path)?;
     let placed_unix = match opt_u64(&flags, "--placed-unix")? {
         Some(n) => n,
         None => now_unix()?,
     };
+    if placed_unix == 0 {
+        return Err("placed_unix must be > 0".into());
+    }
+    let reason = req(&flags, "--reason")?.to_string();
+    validate_hold_reason(&reason).map_err(|e| e.to_string())?;
+    let authority_sk = load_secret_key(req(&flags, "--placed-by-key")?)?;
+    let placed_by = authority_sk.compressed_pubkey();
+    if !st.hold_authorities.contains(&placed_by) {
+        return Err("legal hold signer is not an authorized hold authority for this vault".into());
+    }
+    let hold_id = req(&flags, "--hold-id")?.to_string();
+    let (_digest, sig) = sign_vault_legal_hold(&authority_sk, &st.vault_id, &hold_id, &reason, placed_unix);
     let hold = LegalHold {
-        hold_id: req(&flags, "--hold-id")?.to_string(),
-        placed_by: parse_pubkey(req(&flags, "--placed-by")?, "--placed-by")?,
-        reason: req(&flags, "--reason")?.to_string(),
+        hold_id: hold_id.clone(),
+        placed_by,
+        reason: reason.clone(),
         placed_unix,
     };
     let mut vault = st.to_vault()?;
-    vault.place_legal_hold(hold.clone()).map_err(|e| e.to_string())?;
-    st.holds.push(hold);
+    vault.place_legal_hold_signed(hold.clone(), &sig).map_err(|e| e.to_string())?;
+    st.holds.push(TitleLegalHoldRecord {
+        hold_id,
+        placed_by,
+        reason,
+        placed_unix,
+        sig,
+    });
+    st.refresh_chain()?;
     save_vault(path, &st)?;
     println!("{{\"status\":\"legal_hold_placed\",\"hold_id\":{}}}", q(req(&flags, "--hold-id")?));
+    Ok(())
+}
+
+fn cmd_title_anchor_payload(args: &[String]) -> Result<(), String> {
+    let flags = parse_flags(args, &["--vault", "--epoch-seq"])?;
+    let st = load_vault(req(&flags, "--vault")?)?;
+    let epoch_seq = req_u64(&flags, "--epoch-seq")?;
+    if epoch_seq == 0 {
+        return Err("epoch_seq must be > 0".into());
+    }
+    let recomputed = st.recompute_chain()?;
+    if recomputed != st.chain_hashes {
+        return Err("vault chain_hashes do not match recomputed title chain".into());
+    }
+    let anchor = title_dcan_anchor(&recomputed, epoch_seq).map_err(|e| e.to_string())?;
+    let payload = anchor.encode().map_err(|e| e.to_string())?;
+    let op_return = anchor.to_op_return_script().map_err(|e| e.to_string())?;
+    println!(
+        "{{\"epoch_seq\":{},\"entry_count\":{},\"merkle_root\":{},\"profile\":{},\"profile_digest\":{},\"dcan_payload_hex\":{},\"op_return_hex\":{},\"mastercoin_tx_args\":{}}}",
+        anchor.epoch_seq,
+        anchor.entry_count,
+        q(&hex::encode(&(anchor.merkle_root))),
+        q(TITLE_DCAN_PROFILE),
+        q(&hex::encode(&(anchor.profile_digest))),
+        q(&hex::encode(&payload)),
+        q(&hex::encode(&op_return)),
+        q(&format!(
+            "mastercoin-tx build-ductor-anchor --epoch-seq {} --entry-count {} --merkle-root {} --profile {}",
+            anchor.epoch_seq,
+            anchor.entry_count,
+            hex::encode(&(anchor.merkle_root)),
+            TITLE_DCAN_PROFILE,
+        )),
+    );
     Ok(())
 }
 
@@ -1054,10 +1339,12 @@ fn title_to_json(a: &TitleAttestation) -> String {
     let mut holds = String::new();
     for (i, h) in a.legal_holds.iter().enumerate() {
         if i > 0 { holds.push(','); }
-        holds.push_str(&format!("{{\"hold_id\":{},\"placed_by\":{},\"reason\":{},\"placed_unix\":{}}}", q(&h.hold_id), q(&hex::encode(&(h.placed_by))), q(&h.reason), h.placed_unix));
+        holds.push_str(&format!("{{\"hold_id\":{},\"placed_by\":{},\"reason\":{},\"placed_unix\":{},\"sig\":{}}}", q(&h.hold_id), q(&hex::encode(&(h.placed_by))), q(&h.reason), h.placed_unix, q(&hex::encode(&h.sig))));
     }
+    let authorities: Vec<String> = a.hold_authorities.iter().map(|k| q(&hex::encode(k))).collect();
+    let chain: Vec<String> = a.chain_hashes.iter().map(|h| q(h)).collect();
     format!(
-        "{{\"v\":1,\"property_ref\":{},\"genesis_controller_pubkey\":{},\"controller_pubkey\":{},\"transfer_count\":{},\"legal_hold\":{},\"last_event_digest\":{},\"controller_sig\":{},\"transfers\":[{}],\"legal_holds\":[{}]}}",
+        "{{\"v\":1,\"property_ref\":{},\"genesis_controller_pubkey\":{},\"controller_pubkey\":{},\"transfer_count\":{},\"legal_hold\":{},\"last_event_digest\":{},\"controller_sig\":{},\"hold_authorities\":[{}],\"chain_hashes\":[{}],\"transfers\":[{}],\"legal_holds\":[{}]}}",
         q(&a.property_ref),
         q(&hex::encode(&(a.genesis_controller_pubkey))),
         q(&hex::encode(&(a.controller_pubkey))),
@@ -1065,6 +1352,8 @@ fn title_to_json(a: &TitleAttestation) -> String {
         a.legal_hold,
         q(&hex::encode(&(a.last_event_digest))),
         q(&hex::encode(&a.controller_sig)),
+        authorities.join(","),
+        chain.join(","),
         transfers,
         holds,
     )
@@ -1089,7 +1378,20 @@ fn title_from_json(text: &str) -> Result<TitleAttestation, String> {
             placed_by: parse_pubkey(&json_str_field(hj, "placed_by")?, "placed_by")?,
             reason: json_str_field(hj, "reason")?,
             placed_unix: json_u64_field(hj, "placed_unix")?,
+            sig: parse_sig(&json_str_field(hj, "sig").unwrap_or_default(), "sig")?,
         });
+    }
+    let mut hold_authorities = Vec::new();
+    if let Some(arr) = j.get("hold_authorities").and_then(Json::as_arr) {
+        for pj in arr {
+            hold_authorities.push(parse_pubkey(pj.as_str().ok_or("hold_authorities must be strings")?, "hold_authorities")?);
+        }
+    }
+    let mut chain_hashes = Vec::new();
+    if let Some(arr) = j.get("chain_hashes").and_then(Json::as_arr) {
+        for hj in arr {
+            chain_hashes.push(hj.as_str().ok_or("chain_hashes must be strings")?.to_string());
+        }
     }
     Ok(TitleAttestation {
         v: json_u8_field(&j, "v")?,
@@ -1102,6 +1404,8 @@ fn title_from_json(text: &str) -> Result<TitleAttestation, String> {
         controller_sig: parse_sig(&json_str_field(&j, "controller_sig")?, "controller_sig")?,
         transfers,
         legal_holds,
+        hold_authorities,
+        chain_hashes,
     })
 }
 
@@ -1126,6 +1430,11 @@ fn cmd_export(args: &[String]) -> Result<(), String> {
             if controller_sk.compressed_pubkey() != st.controller {
                 return Err("controller key does not match vault controller".into());
             }
+            // Export must fail if the stored chain was tampered with.
+            let recomputed = st.recompute_chain()?;
+            if recomputed != st.chain_hashes {
+                return Err("vault chain_hashes do not match recomputed title chain (possible deletion)".into());
+            }
             let att = TitleAttestation::signed(
                 &controller_sk,
                 st.vault_id.clone(),
@@ -1133,10 +1442,11 @@ fn cmd_export(args: &[String]) -> Result<(), String> {
                 u32::try_from(st.transfers.len()).map_err(|_| "too many transfers".to_string())?,
                 st.legal_hold_active(),
                 st.last_digest,
-                st.transfers.iter().map(|t| TitleTransferRecord { from_pubkey: t.from_pubkey, to_pubkey: t.to_pubkey, price: t.price, sale_unix: t.sale_unix, sig: t.sig.clone() }).collect(),
-                st.holds.iter().map(|h| TitleLegalHoldRecord { hold_id: h.hold_id.clone(), placed_by: h.placed_by, reason: h.reason.clone(), placed_unix: h.placed_unix }).collect(),
+                st.title_transfers(),
+                st.holds.clone(),
+                st.hold_authorities.clone(),
             );
-            att.verify().map_err(|e| format!("export would not verify: {e}"))?;
+            att.verify(None).map_err(|e| format!("export would not verify: {e}"))?;
             write_file(out, &format!("{}\n", title_to_json(&att)))?;
             println!("{{\"status\":\"exported\",\"kind\":\"title\",\"out\":{}}}", q(out));
             Ok(())
@@ -1149,41 +1459,49 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     let flags = parse_flags(args, &["--attestation", "--op-return", "--anchor-tx", "--anchor-payload"])?;
     let text = read_text(req(&flags, "--attestation")?)?;
     let att = attestation_from_json(&text)?;
-    let anchor = match (
-        flags.get("--op-return"),
-        flags.get("--anchor-tx"),
-        flags.get("--anchor-payload"),
-    ) {
-        (Some(s), None, None) => {
-            let script = hex::decode(s.trim()).map_err(|_| "invalid --op-return hex".to_string())?;
-            Some(DuctorL1Anchor::from_op_return_script(&script).map_err(|e| format!("invalid OP_RETURN anchor: {e}"))?)
-        }
-        (None, Some(s), None) => {
-            let raw = hex::decode(s.trim()).map_err(|_| "invalid --anchor-tx hex".to_string())?;
-            let tx = Transaction::deserialize(&raw).map_err(|e| format!("invalid anchor tx: {e}"))?;
-            match DuctorL1Anchor::from_transaction(&tx) {
-                Some(Ok(a)) => Some(a),
-                Some(Err(e)) => return Err(format!("invalid DCAN anchor in tx: {e}")),
-                None => return Err("anchor tx carries no DCAN anchor".into()),
-            }
-        }
-        (None, None, Some(s)) => {
-            let raw = hex::decode(s.trim()).map_err(|_| "invalid --anchor-payload hex".to_string())?;
-            Some(DuctorL1Anchor::decode(&raw).map_err(|e| format!("invalid DCAN payload: {e}"))?)
-        }
-        (None, None, None) => None,
-        _ => return Err("specify at most one of --op-return, --anchor-tx, --anchor-payload".into()),
-    };
+    let anchor = parse_anchor_flags(&flags)?;
     att.verify(anchor.as_ref()).map_err(|e| format!("verification failed: {e}"))?;
     println!("{{\"status\":\"verified\",\"property_ref\":{},\"warranties\":{},\"transfers\":{},\"anchored\":{}}}", q(&att.property_ref), att.warranties.len(), att.transfers.len(), anchor.is_some());
     Ok(())
 }
 
 fn cmd_verify_title(args: &[String]) -> Result<(), String> {
-    let flags = parse_flags(args, &["--attestation"])?;
+    let flags = parse_flags(
+        args,
+        &["--attestation", "--op-return", "--anchor-tx", "--anchor-payload", "--expected-genesis-pubkey", "--expected-property-ref"],
+    )?;
     let text = read_text(req(&flags, "--attestation")?)?;
     let att = title_from_json(&text)?;
-    att.verify().map_err(|e| format!("title verification failed: {e}"))?;
-    println!("{{\"status\":\"verified\",\"kind\":\"title\",\"property_ref\":{}}}", q(&att.property_ref));
+    let anchor = parse_anchor_flags(&flags)?;
+    let expected_genesis = match flags.get("--expected-genesis-pubkey") {
+        Some(s) => Some(parse_pubkey(s, "--expected-genesis-pubkey")?),
+        None => None,
+    };
+    if anchor.is_none() && expected_genesis.is_none() {
+        return Err(
+            "verify-title requires a trusted anchor (--op-return/--anchor-tx/--anchor-payload) or --expected-genesis-pubkey; unpinned self-consistent output is not verified"
+                .into(),
+        );
+    }
+    if let Some(exp) = expected_genesis {
+        if exp != att.genesis_controller_pubkey {
+            return Err("genesis_controller_pubkey does not match --expected-genesis-pubkey".into());
+        }
+    }
+    if let Some(exp_ref) = flags.get("--expected-property-ref") {
+        if exp_ref != &att.property_ref {
+            return Err("property_ref does not match --expected-property-ref".into());
+        }
+    }
+    att.verify(anchor.as_ref()).map_err(|e| format!("title verification failed: {e}"))?;
+    println!(
+        "{{\"status\":\"verified\",\"kind\":\"title\",\"property_ref\":{},\"genesis_controller_pubkey\":{},\"controller_pubkey\":{},\"transfer_count\":{},\"legal_hold\":{},\"anchored\":{}}}",
+        q(&att.property_ref),
+        q(&hex::encode(&(att.genesis_controller_pubkey))),
+        q(&hex::encode(&(att.controller_pubkey))),
+        att.transfer_count,
+        att.legal_hold,
+        anchor.is_some(),
+    );
     Ok(())
 }
