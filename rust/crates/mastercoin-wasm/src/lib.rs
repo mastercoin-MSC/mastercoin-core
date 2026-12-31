@@ -36,6 +36,7 @@ use mastercoin_shielded::zeroize::{ct_eq_bytes, zeroize_bytes, SecretBytes};
 use mastercoin_wire::{bip39, decode_qsb_address, hex, Address, AddressKind, MastercoinPaymentUri, Network, PaymentRail};
 
 mod l1_anchor_verify;
+pub mod signet_send;
 
 const ABI_VERSION: u32 = 1;
 const MAX_WASM_INPUT_BYTES: usize = 2 * 1024 * 1024;
@@ -684,7 +685,7 @@ fn insert_session(root_seed: SecretBytes<32>, pool_addr: String) -> Result<(u32,
 
 pub fn version_impl() -> String {
     format!(
-        r#"{{"ok":true,"abi_version":{},"crate_version":"{}","target":"wasm32","capabilities":["shielded_v1_msc1","subaddress_v2_msc1","bip39_24word","mcw1_backup","mscseed1_recovery","universal_payment_uri","send_studio_estimator","qsb_bundle_auditor","l1_dcan_salted_inclusion","signet_smsc1_private_view"]}}"#,
+        r#"{{"ok":true,"abi_version":{},"crate_version":"{}","target":"wasm32","capabilities":["shielded_v1_msc1","subaddress_v2_msc1","bip39_24word","mcw1_backup","mscseed1_recovery","universal_payment_uri","send_studio_estimator","qsb_bundle_auditor","l1_dcan_salted_inclusion","signet_smsc1_private_view","signet_send_experimental"]}}"#,
         ABI_VERSION,
         env!("CARGO_PKG_VERSION")
     )
@@ -1406,6 +1407,21 @@ pub extern "C" fn wasm_private_notes_seal(params_json: *const c_char) -> *mut c_
 #[no_mangle]
 pub extern "C" fn wasm_private_notes_open(params_json: *const c_char) -> *mut c_char {
     wasm_guard(|| private_notes_open_impl(read_c_str(params_json, "params_json")?))
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_signet_build_send(params_json: *const c_char) -> *mut c_char {
+    wasm_guard(|| signet_send::signet_build_send_impl(read_c_str(params_json, "params_json")?))
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_signet_sign_send(params_json: *const c_char) -> *mut c_char {
+    wasm_guard(|| signet_send::signet_sign_send_impl(read_c_str(params_json, "params_json")?))
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_signet_wallet_addresses(params_json: *const c_char) -> *mut c_char {
+    wasm_guard(|| signet_send::signet_wallet_addresses_impl(read_c_str(params_json, "params_json")?))
 }
 
 #[cfg(test)]

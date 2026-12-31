@@ -367,6 +367,7 @@ BASE_SCRIPTS = [
     'omni_getcoin_txindex.py',
     'omni_snapshot.py',
     'omni_fast_sync_snapshot.py',
+    'omni_capture_checkpoints.py',
     'omni_privatetransfer.py',
     'omni_privatepool_cli.py',
     'omni_addresstxhistory.py',

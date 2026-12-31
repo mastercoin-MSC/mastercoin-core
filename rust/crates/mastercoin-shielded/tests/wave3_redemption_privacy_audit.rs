@@ -36,6 +36,9 @@ use mastercoin_shielded::sha256::sha256;
 use mastercoin_shielded::shielded_m2::{
     prove_transfer_m2, BlindedOutputSpecM2, DecoyInputWitnessM2,
 };
+use mastercoin_shielded::spent_registry::{
+    prove_canonical_nullifier, prove_vault_value_opening, vault_value_proof_context,
+};
 use mastercoin_shielded::subaddress::{
     encrypt_subaddress_note_envelope, SubaddressIndex, SubaddressWallet, ENVELOPE_BLOCK_SIZE,
     ENV_VERSION_SUBADDR_V3, SUBADDR_KEY_ID_BYTES,
@@ -98,6 +101,26 @@ fn make_note(amount: u64, asset_id: u32, seed: u8) -> TestNote {
     }
 }
 
+/// Value-opening proof for a 10_000-sat signet (tag 2) vault bind.
+fn vault_value_proof(
+    pool_id: &[u8; 32],
+    op: &Outpoint,
+    note: &TestNote,
+    j: &[u8; 33],
+) -> mastercoin_shielded::shielded::SchnorrProof {
+    let ctx = vault_value_proof_context(
+        pool_id,
+        2,
+        &op.tx_hash,
+        op.vout,
+        10_000,
+        &note.commitment,
+        &note.note_pk,
+        j,
+    );
+    prove_vault_value_opening(note.blinding, &ctx)
+}
+
 fn http_post_json(addr: &str, path: &str, body: &str) -> (u16, String) {
     let mut stream = TcpStream::connect(addr).expect("connect pool server");
     stream
@@ -143,7 +166,9 @@ fn exit_c2_http_transfer_and_epoch_submit_reject_l1_exited_ring() {
             tagged_hash_byte(b"c2-pre:", i),
         )
         .unwrap();
-        pool.peg_in_vault_backed(note.commitment, note.note_pk, vec![0xAA; 16], op, vault, 2)
+        let (pin_j, pin_proof) = prove_canonical_nullifier(note.note_sk, &note.commitment);
+        let vproof = vault_value_proof(&pool_id, &op, &note, &pin_j);
+        pool.peg_in_vault_backed(note.commitment, note.note_pk, vec![0xAA; 16], op, vault, 2, pin_j, &pin_proof, &vproof)
             .unwrap();
         notes.push(note);
         outpoints.push(op);
@@ -255,7 +280,9 @@ fn exit_c2_http_swap_lock_rejects_l1_exited_ring() {
             tagged_hash_byte(b"c2-swap-pre:", i),
         )
         .unwrap();
-        pool.peg_in_vault_backed(note.commitment, note.note_pk, vec![0xAA; 16], op, vault, 2)
+        let (pin_j, pin_proof) = prove_canonical_nullifier(note.note_sk, &note.commitment);
+        let vproof = vault_value_proof(&pool_id, &op, &note, &pin_j);
+        pool.peg_in_vault_backed(note.commitment, note.note_pk, vec![0xAA; 16], op, vault, 2, pin_j, &pin_proof, &vproof)
             .unwrap();
         notes.push(note);
         outpoints.push(op);
@@ -370,7 +397,9 @@ fn exit_h3_evicting_locked_swap_on_decoy_l1_exit_releases_innocent_maker_nullifi
             tagged_hash_byte(b"h3-pre:", i),
         )
         .unwrap();
-        pool.peg_in_vault_backed(note.commitment, note.note_pk, vec![0xCC; 16], op, vault, 2)
+        let (pin_j, pin_proof) = prove_canonical_nullifier(note.note_sk, &note.commitment);
+        let vproof = vault_value_proof(&pool_id, &op, &note, &pin_j);
+        pool.peg_in_vault_backed(note.commitment, note.note_pk, vec![0xCC; 16], op, vault, 2, pin_j, &pin_proof, &vproof)
             .unwrap();
         notes.push(note);
         outpoints.push(op);

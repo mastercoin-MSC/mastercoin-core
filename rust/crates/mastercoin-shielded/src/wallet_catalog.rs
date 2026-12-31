@@ -1943,6 +1943,24 @@ fn build_monero_entry(label: String, req: AddWalletRequest<'_>) -> Result<Catalo
     })
 }
 
+/// The catalog's native-seed entries cannot store issued-subaddress
+/// state, so migrating an MCW1 wallet that carries any would silently
+/// drop issued addresses (payments to them would be invisible to a
+/// wallet later rebuilt from the catalog seed alone). Refuse instead,
+/// before the catalog is mutated.
+fn ensure_no_subaddress_state(stored: &crate::wallet_store::StoredWalletSeed) -> Result<(), String> {
+    if stored.subaddress_state.next_minor_by_account.is_empty()
+        && stored.subaddress_state.issued.is_empty()
+    {
+        return Ok(());
+    }
+    Err(
+        "MCW1 wallet carries issued subaddress state that a catalog entry cannot store; \
+         refusing to migrate it without dropping issued subaddresses"
+            .to_string(),
+    )
+}
+
 /// Migrate a single-wallet MCW1 file into a new catalog entry.
 pub fn migrate_mcw1(
     catalog: &mut WalletCatalog,
@@ -1955,6 +1973,7 @@ pub fn migrate_mcw1(
         return Err("MCW1 migration requires a Bitcoin/Mastercoin bound network".to_string());
     }
     let stored = load_encrypted_wallet(mcw_path, mcw_passphrase)?;
+    ensure_no_subaddress_state(&stored)?;
     migrate_mcw1_seed(
         catalog,
         stored.seed.as_bytes(),
@@ -1976,6 +1995,7 @@ pub fn migrate_mcw1_bytes(
         return Err("MCW1 backup exceeds maximum size".to_string());
     }
     let stored = decrypt_wallet_bytes(mcw_bytes, mcw_passphrase)?;
+    ensure_no_subaddress_state(&stored)?;
     migrate_mcw1_seed(
         catalog,
         stored.seed.as_bytes(),

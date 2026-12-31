@@ -821,21 +821,61 @@ mod tests {
             }
         );
 
+        let o3 = Address::p2wpkh_from_pubkey(&sk(59).compressed_pubkey(), Network::Regtest).encode();
         let t62 = update_oracle_set(
             5,
-            1,
-            vec!["mrCDrCybB6J1vRfbwM5hemdJz73FwDBC8r".to_string()],
+            2,
+            vec![
+                "mrCDrCybB6J1vRfbwM5hemdJz73FwDBC8r".to_string(),
+                "mg8Jz5776UdyiYcBb9Z873NTozEiADRW5H".to_string(),
+                o3.clone(),
+            ],
             &funding,
         )
-        .expect("update_oracle_set");
-        assert_eq!(
+        .expect("multi-oracle update_oracle_set (>83B)");
+        assert!(matches!(
             OmniPayload::decode(&hex::decode(&t62.payload_hex).unwrap()).unwrap(),
             OmniPayload::OracleSetUpdate {
                 property_id: 5,
-                oracle_threshold: 1,
-                oracles: vec!["mrCDrCybB6J1vRfbwM5hemdJz73FwDBC8r".to_string()]
-            }
-        );
+                oracle_threshold: 2,
+                ref oracles
+            } if oracles.len() == 3
+        ));
+
+        // Phase B IssuanceManagedPegged with 3-of-5 oracles (>83B OP_RETURN) must build & sign cleanly
+        let peg_b_cfg = mastercoin_wire::PegConfig {
+            mode: mastercoin_wire::PegMode::PhaseB,
+            bond_property: 3,
+            ratio_num: 0,
+            ratio_den: 0,
+            coverage_buffer_bps: 12_000,
+            epoch_blocks: 6,
+            min_redeem: 100_000_000,
+            withdraw_delay_blocks: 144,
+            oracle_threshold: 2,
+            oracles: vec![
+                "mrCDrCybB6J1vRfbwM5hemdJz73FwDBC8r".to_string(),
+                "mg8Jz5776UdyiYcBb9Z873NTozEiADRW5H".to_string(),
+                o3,
+            ],
+        };
+        let t54_b = issue_pegged_property(
+            1,
+            2,
+            "Fin",
+            "PegB",
+            "mUSD",
+            "",
+            "",
+            peg_b_cfg.clone(),
+            &funding,
+        )
+        .expect("Phase B multi-oracle issue_pegged_property");
+        assert!(t54_b.signed);
+        assert!(matches!(
+            OmniPayload::decode(&hex::decode(&t54_b.payload_hex).unwrap()).unwrap(),
+            OmniPayload::IssuanceManagedPegged { ref name, ref peg, .. } if name == "mUSD" && *peg == peg_b_cfg
+        ));
 
         // Adversarial: invalid, whitespace-padded, or duplicate oracle addresses must fail closed
         assert!(update_oracle_set(5, 1, vec!["not-a-valid-address".to_string()], &funding).is_err());

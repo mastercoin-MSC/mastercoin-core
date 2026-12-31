@@ -1,0 +1,4 @@
+# Explicit zizmor configuration: no audits are disabled or ignored.
+# Pinned via `config:` in .github/workflows/zizmor.yml so configuration
+# cannot be silently auto-discovered or changed without triggering CI.
+rules: {}
