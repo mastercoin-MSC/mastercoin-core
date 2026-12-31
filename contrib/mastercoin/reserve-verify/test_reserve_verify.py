@@ -422,6 +422,86 @@ class TestReserveVerify(unittest.TestCase):
         with self.assertRaises(rv.VerifyError): rv.verify_snapshot(self.snap, raws, att2, anchor, None)
         att3 = copy.deepcopy(self.att); att3["issuer_pubkey"] = "ab"*16
         with self.assertRaises(rv.VerifyError): rv.verify_snapshot(self.snap, raws, att3, anchor, None)
+    # ---- latest Gemini FAIL fixes ----
+    def _cs(self, n):  # canonical CompactSize encoder for tests
+        return bytes([n]) if n < 0xfd else b"\xfd" + n.to_bytes(2, "little")
+    def _raw_tx(self, script, segwit=False, witness=(b"\x01\x02",)):
+        tx = (1).to_bytes(4, "little")
+        if segwit: tx += b"\x00\x01"
+        tx += self._cs(1) + b"\x11" * 32 + (0).to_bytes(4, "little") + self._cs(0) + b"\xff\xff\xff\xff"
+        tx += self._cs(1) + (0).to_bytes(8, "little") + self._cs(len(script)) + script
+        if segwit:
+            tx += self._cs(len(witness)) + b"".join(self._cs(len(w)) + w for w in witness)
+        return tx + (0).to_bytes(4, "little")
+    def _raws(self):
+        return {"ethereum_raw.json": rv.load_json_strict(os.path.join(FIXTURES, "ethereum_raw.json")), "tron_raw.json": rv.load_json_strict(os.path.join(FIXTURES, "tron_raw.json"))}
+    def test_neg_hex_case_same_pubkey(self):
+        # Blocking 1: same key, different hex case, must fail separation of duties.
+        claim = {k: self.att[k] for k in rv._CLAIM_KEYS}
+        claim["issuer_pubkey"] = "ab" * 32; claim["auditor_pubkey"] = "AB" * 32
+        with self.assertRaises(rv.VerifyError): rv.validate_claim(claim)
+        att = copy.deepcopy(self.att); att["auditor_pubkey"] = att["issuer_pubkey"].upper()
+        # .upper() could equal lower only for all-digit keys; force a differing case form
+        if att["auditor_pubkey"] == att["issuer_pubkey"]: att["auditor_pubkey"] = "AB" * 32; att["issuer_pubkey"] = "ab" * 32
+        with self.assertRaises(rv.VerifyError): rv.verify_attestation(att, rv.canonical_bytes(self.snap))
+        with self.assertRaises(rv.VerifyError): rv.verify_snapshot(self.snap, self._raws(), att, None, None)
+    def test_neg_tx_payload_not_bound_to_attestation(self):
+        # Blocking 2: --attestation --tx with no anchor must still bind tx payload.
+        raws = self._raws(); anchor = bytes.fromhex(self.att["mcpr1_anchor_hex"])
+        other_claim = {k: self.att[k] for k in rv._CLAIM_KEYS}; other_claim["epoch"] = 2
+        other = rv.encode_mcpr1(other_claim, bytes.fromhex(self.att["attestation_digest"]))
+        bad_tx = self._raw_tx(rv.wrap_class_c(other))
+        with self.assertRaises(rv.VerifyError): rv.verify_snapshot(self.snap, raws, self.att, None, bad_tx)
+        # Honest raw tx binds and passes (legacy and segwit).
+        self.assertTrue(rv.verify_snapshot(self.snap, raws, self.att, None, self._raw_tx(rv.wrap_class_c(anchor))))
+        self.assertTrue(rv.verify_snapshot(self.snap, raws, self.att, None, self._raw_tx(rv.wrap_class_c(anchor), segwit=True)))
+        # Tampered anchors stored inside the attestation are rejected.
+        for name, bad in (("mcpr1_anchor_hex", other.hex()), ("mcpr1_class_c_script_hex", rv.wrap_class_c(other).hex())):
+            att = copy.deepcopy(self.att); att[name] = bad
+            with self.assertRaises(rv.VerifyError, msg=name): rv.verify_snapshot(self.snap, raws, att, None, None)
+            with self.assertRaises(rv.VerifyError, msg=name): rv.verify_attestation(att, rv.canonical_bytes(self.snap))
+        # CLI: attestation+tx, no --anchor, tampered stored anchor fails non-zero.
+        att = copy.deepcopy(self.att); att["mcpr1_anchor_hex"] = other.hex(); rewrite(self.att_path, att)
+        txp = os.path.join(self.dir, "tx.hex"); open(txp, "w").write(self._raw_tx(rv.wrap_class_c(anchor)).hex() + "\n")
+        self.assert_fails(run_verify(self.snap_path, self.att_path, None, txp))
+    def test_neg_strict_raw_tx_parsing(self):
+        raws = self._raws(); anchor = bytes.fromhex(self.att["mcpr1_anchor_hex"]); script = rv.wrap_class_c(anchor)
+        good = self._raw_tx(script)
+        cases = {
+            "trailing": good + b"\x00",
+            "segwit_flag2": b"\x01\x00\x00\x00\x00\x02" + good[4:],
+            "empty_inputs": (1).to_bytes(4, "little") + b"\x00\x01\x00" + self._cs(1) + (0).to_bytes(8, "little") + self._cs(len(script)) + script + b"\x00" * 4,
+            "empty_outputs": (1).to_bytes(4, "little") + self._cs(1) + b"\x11" * 32 + (0).to_bytes(4, "little") + self._cs(0) + b"\xff\xff\xff\xff" + b"\x00" + b"\x00" * 4,
+            "missing_witness": self._raw_tx(script, segwit=True)[:-6],
+            "noncanonical_output_count": (1).to_bytes(4, "little") + self._cs(1) + b"\x11" * 32 + (0).to_bytes(4, "little") + self._cs(0) + b"\xff\xff\xff\xff" + b"\xfd\x01\x00" + (0).to_bytes(8, "little") + self._cs(len(script)) + script + b"\x00" * 4,
+            "noncanonical_script_len": (1).to_bytes(4, "little") + self._cs(1) + b"\x11" * 32 + (0).to_bytes(4, "little") + self._cs(0) + b"\xff\xff\xff\xff" + self._cs(1) + (0).to_bytes(8, "little") + b"\xfd" + len(script).to_bytes(2, "little") + script + b"\x00" * 4,
+        }
+        for name, bad in cases.items():
+            with self.subTest(name=name), self.assertRaises(rv.VerifyError): rv.verify_snapshot(self.snap, raws, self.att, None, bad)
+    def test_neg_medium_blockhash_notread_claimbounds_jsonroot(self):
+        # READ leaf block_hash must be a valid 32-byte hash even if raw/_meta agree.
+        leaf = self._treasury_leaf(); leaf["block_hash"]["value"] = "abc"
+        raw = self._eth_raw_with_treasury(); raw["block"]["result"]["hash"] = "abc"; raw["block_after"]["result"]["hash"] = "abc"; raw["_meta"]["hash"] = "abc"
+        snap, raws = self._verify_with_eth(leaf, raw); snap["merkle_root"] = rv.merkle_root(snap["leaves"])
+        with self.assertRaises(rv.VerifyError): rv.verify_snapshot(snap, raws)
+        # NOT READ endpoint/raw_response_ref must be labelled input.
+        for name in ("endpoint", "raw_response_ref"):
+            s = copy.deepcopy(self.snap)
+            leaf = [x for x in s["leaves"] if x["chain"] == "omni"][0]; leaf[name]["source"] = "chain"; s["merkle_root"] = rv.merkle_root(s["leaves"])
+            with self.subTest(name=name), self.assertRaises(rv.VerifyError): rv.verify_snapshot(s, self._raws())
+        # Claim integer bounds are VerifyError, not struct.error/traceback.
+        for field_name, value in (("epoch", 1 << 64), ("property_id", 1 << 32), ("l1_circulating_atomic", -1), ("timestamp_unix", -1), ("expiry_unix", 1 << 48)):
+            claim = {k: self.att[k] for k in rv._CLAIM_KEYS}; claim[field_name] = value
+            with self.subTest(name=field_name), self.assertRaises(rv.VerifyError): rv.validate_claim(claim)
+        # Invalid JSON roots are VerifyError, not AttributeError/traceback.
+        with self.assertRaises(rv.VerifyError): rv.verify_snapshot([], self._raws())
+        with self.assertRaises(rv.VerifyError): rv.verify_snapshot(self.snap, self._raws(), attestation=[])
+        p = os.path.join(self.dir, "bad.json"); open(p, "w").write("[1,2,3]\n")
+        with self.assertRaises(rv.VerifyError): rv.load_json_strict(p)
+        open(p, "w").write('"scalar"\n')
+        with self.assertRaises(rv.VerifyError): rv.load_json_strict(p)
+        r = subprocess.run([sys.executable, TOOL, "verify", "--snapshot", p], capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0); self.assertNotIn("Traceback", r.stderr)
     def test_mcpr1_rejects_undercollateralized_and_same_keys(self):
         with self.assertRaises(rv.VerifyError):
             rv.validate_claim({**{k: self.att[k] for k in

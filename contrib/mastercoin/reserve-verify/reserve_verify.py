@@ -821,27 +821,34 @@ def signing_digest(claim) -> bytes:
     return _tagged_hash("MC_ISSUER_POR_V1", pre)
 
 def validate_claim(claim):
-    tag = claim.get("network_tag") if isinstance(claim, dict) else None
+    if not isinstance(claim, dict):
+        raise VerifyError("claim must be a JSON object")
+    tag = claim.get("network_tag")
     if not isinstance(tag, str) or not (1 <= len(tag) <= 32) or not all(c.isalnum() and c.isascii() or c in "-_" for c in tag):
         raise VerifyError("network_tag must be 1..=32 chars [A-Za-z0-9_-]")
-    for _k in ("property_id","epoch","l1_circulating_atomic","l2_shielded_locked_atomic","offchain_reserves_atomic","timestamp_unix","expiry_unix"):
-        if not isinstance(claim.get(_k), int) or isinstance(claim.get(_k), bool): raise VerifyError(f"{ _k} must be int")
+    _U64 = (1 << 64) - 1
+    _bounds = {"property_id": (1, (1 << 32) - 1), "epoch": (1, _U64),
+               "l1_circulating_atomic": (0, _U64), "l2_shielded_locked_atomic": (0, _U64),
+               "offchain_reserves_atomic": (0, _U64), "timestamp_unix": (0, _U64),
+               "expiry_unix": (0, (1 << 48) - 1)}
+    for _k, (_lo, _hi) in _bounds.items():
+        _v = claim.get(_k)
+        if not isinstance(_v, int) or isinstance(_v, bool): raise VerifyError(f"{_k} must be int")
+        if not (_lo <= _v <= _hi): raise VerifyError(f"{_k} out of range [{_lo}, {_hi}]: {_v}")
     _require_hex32(claim.get("issuer_pubkey"), "issuer_pubkey")
     _require_hex32(claim.get("auditor_pubkey"), "auditor_pubkey")
     _require_hex32(claim.get("report_sha256"), "report_sha256")
     _require_hex32(claim.get("attestation_uri_sha256"), "attestation_uri_sha256", allow_zero=True)
-    if claim["property_id"] < 1: raise VerifyError("property_id must be >=1")
-    if claim["epoch"] < 1: raise VerifyError("epoch must be >=1")
     if claim["offchain_reserves_atomic"] < claim["l1_circulating_atomic"]:
         raise VerifyError("offchain_reserves < l1_circulating (MCPR1 solvency check)")
     if claim["l2_shielded_locked_atomic"] > claim["l1_circulating_atomic"]:
         raise VerifyError("l2_shielded_locked > l1_circulating")
-    if claim["issuer_pubkey"] == claim["auditor_pubkey"]:
+    # Compare decoded bytes: the same key in lower/UPPER hex must not pass.
+    if bytes.fromhex(claim["issuer_pubkey"]) == bytes.fromhex(claim["auditor_pubkey"]):
         raise VerifyError("issuer and auditor keys must differ")
-    if claim["report_sha256"] == "0" * 64: raise VerifyError("report_sha256 must be non-zero")
+    if bytes.fromhex(claim["report_sha256"]) == b"\x00" * 32: raise VerifyError("report_sha256 must be non-zero")
     if claim["expiry_unix"] <= claim["timestamp_unix"] or claim["timestamp_unix"] == 0:
         raise VerifyError("expiry must be > non-zero timestamp")
-    if claim["expiry_unix"] >= (1 << 48): raise VerifyError("expiry exceeds u48")
 
 def encode_mcpr1(claim, digest: bytes) -> bytes:
     validate_claim(claim)
@@ -919,22 +926,57 @@ def make_attestation(snapshot_bytes: bytes, issuer_secret: int, auditor_secret: 
     att["mcpr1_class_c_script_hex"] = wrap_class_c(anchor).hex()
     return att
 
+_CLAIM_KEYS = ["network_tag", "property_id", "epoch", "l1_circulating_atomic",
+               "l2_shielded_locked_atomic", "offchain_reserves_atomic", "issuer_pubkey",
+               "auditor_pubkey", "report_sha256", "attestation_uri_sha256",
+               "timestamp_unix", "expiry_unix"]
+
+def _decode_hex_field(value, name):
+    if not isinstance(value, str) or len(value) % 2 or not all(c in "0123456789abcdefABCDEF" for c in value):
+        raise VerifyError(f"{name} must be even-length hex")
+    return bytes.fromhex(value)
+
+def expected_mcpr1(att, digest: bytes) -> bytes:
+    """MCPR1 anchor recomputed from the attestation claim + digest (never trusted from file)."""
+    if not isinstance(att, dict):
+        raise VerifyError("attestation must be a JSON object")
+    try:
+        claim = {k: att[k] for k in _CLAIM_KEYS}
+    except KeyError as exc:
+        raise VerifyError(f"attestation missing claim field {exc}") from exc
+    return encode_mcpr1(claim, digest)
+
+def _check_attestation_anchor_fields(att, digest: bytes) -> bytes:
+    expected = expected_mcpr1(att, digest)
+    if att.get("mcpr1_anchor_hex") is not None:
+        if _decode_hex_field(att["mcpr1_anchor_hex"], "mcpr1_anchor_hex") != expected:
+            raise VerifyError("attestation mcpr1_anchor_hex mismatch vs recomputed MCPR1 from attestation")
+    if att.get("mcpr1_class_c_script_hex") is not None:
+        if _decode_hex_field(att["mcpr1_class_c_script_hex"], "mcpr1_class_c_script_hex") != wrap_class_c(expected):
+            raise VerifyError("attestation mcpr1_class_c_script_hex mismatch vs recomputed MCPR1 from attestation")
+    return expected
+
 def verify_attestation(att, snapshot_bytes: bytes):
-    claim_keys = ["network_tag", "property_id", "epoch", "l1_circulating_atomic",
-                  "l2_shielded_locked_atomic", "offchain_reserves_atomic", "issuer_pubkey",
-                  "auditor_pubkey", "report_sha256", "attestation_uri_sha256",
-                  "timestamp_unix", "expiry_unix"]
-    claim = {k: att[k] for k in claim_keys}
+    if not isinstance(att, dict):
+        raise VerifyError("attestation must be a JSON object")
+    try:
+        claim = {k: att[k] for k in _CLAIM_KEYS}
+    except KeyError as exc:
+        raise VerifyError(f"attestation missing claim field {exc}") from exc
     validate_claim(claim)
-    if claim["report_sha256"] != sha256_hex(snapshot_bytes):
+    # Canonical (decoded-byte) key comparison, defence in depth beside validate_claim.
+    if bytes.fromhex(claim["issuer_pubkey"]) == bytes.fromhex(claim["auditor_pubkey"]):
+        raise VerifyError("issuer and auditor keys must differ")
+    if bytes.fromhex(claim["report_sha256"]) != hashlib.sha256(snapshot_bytes).digest():
         raise VerifyError("attestation report_sha256 mismatch with snapshot SHA-256")
     digest = signing_digest(claim)
-    if att.get("attestation_digest") != digest.hex():
+    if _decode_hex_field(att.get("attestation_digest"), "attestation_digest") != digest:
         raise VerifyError("attestation digest mismatch (recomputed signing digest)")
-    if not bip340_verify(bytes.fromhex(claim["issuer_pubkey"]), digest, bytes.fromhex(att["issuer_sig"])):
+    if not bip340_verify(bytes.fromhex(claim["issuer_pubkey"]), digest, _decode_hex_field(att.get("issuer_sig"), "issuer_sig")):
         raise VerifyError("issuer BIP340 signature invalid")
-    if not bip340_verify(bytes.fromhex(claim["auditor_pubkey"]), digest, bytes.fromhex(att["auditor_sig"])):
+    if not bip340_verify(bytes.fromhex(claim["auditor_pubkey"]), digest, _decode_hex_field(att.get("auditor_sig"), "auditor_sig")):
         raise VerifyError("auditor BIP340 signature invalid")
+    _check_attestation_anchor_fields(att, digest)
     return digest
 
 # ---------------------------------------------------------------- verify
@@ -975,24 +1017,40 @@ def _parse_tx_anchor_payloads(tx_bytes):
         if pos >= len(tx_bytes): raise VerifyError("malformed transaction (truncated varint)")
         first = tx_bytes[pos]; pos += 1
         if first < 0xFD: return first
-        if first == 0xFD: return struct.unpack("<H", take(2))[0]
-        if first == 0xFE: return struct.unpack("<I", take(4))[0]
-        return struct.unpack("<Q", take(8))[0]
+        if first == 0xFD:
+            v = struct.unpack("<H", take(2))[0]
+            if v < 0xFD: raise VerifyError("malformed transaction (non-canonical CompactSize)")
+            return v
+        if first == 0xFE:
+            v = struct.unpack("<I", take(4))[0]
+            if v <= 0xFFFF: raise VerifyError("malformed transaction (non-canonical CompactSize)")
+            return v
+        v = struct.unpack("<Q", take(8))[0]
+        if v <= 0xFFFFFFFF: raise VerifyError("malformed transaction (non-canonical CompactSize)")
+        return v
     take(4)
     segwit = False
-    if pos + 2 <= len(tx_bytes) and tx_bytes[pos] == 0 and tx_bytes[pos+1] != 0:
+    if pos < len(tx_bytes) and tx_bytes[pos] == 0:
+        if pos + 1 >= len(tx_bytes): raise VerifyError("malformed transaction (truncated segwit marker/flag)")
+        if tx_bytes[pos + 1] != 1: raise VerifyError("malformed transaction (SegWit flag must be 1)")
         segwit = True; pos += 2
-    for _ in range(varint()):
+    n_in = varint()
+    if n_in == 0: raise VerifyError("malformed transaction (no inputs)")
+    for _ in range(n_in):
         take(32); take(4); take(varint()); take(4)
     payloads = []
-    for _ in range(varint()):
+    n_out = varint()
+    if n_out == 0: raise VerifyError("malformed transaction (no outputs)")
+    for _ in range(n_out):
         take(8); slen = varint(); script = take(slen)
         if script and script[0] == 0x6A:
             payloads.append(unwrap_class_c(script))
     if segwit:
-        # witnesses are after outputs; presence not needed for OP_RETURN check
-        pass
+        for _ in range(n_in):
+            for _item in range(varint()):
+                take(varint())
     take(4)
+    if pos != len(tx_bytes): raise VerifyError("malformed transaction (trailing bytes)")
     if not payloads:
         raise VerifyError("anchor bytes not in transaction (no OP_RETURN output)")
     return payloads
@@ -1030,7 +1088,15 @@ def _verify_published(snapshot, leaves):
             if not isinstance(label, str) or not label or label in ("match", "not-comparable"): raise VerifyError(f"published_comparison label invalid for non-zero difference on {chain}")
     if order != sorted(order): raise VerifyError("published_comparison not ordered by chain")
 
+def _is_valid_block_hash(v):
+    if not isinstance(v, str): return False
+    h = v[2:] if v.lower().startswith("0x") else v
+    return len(h) == 64 and all(c in "0123456789abcdefABCDEF" for c in h)
+
 def verify_snapshot(snapshot, raw_by_ref: dict, attestation=None, anchor_bytes=None, tx_bytes=None):
+    if not isinstance(snapshot, dict): raise VerifyError("snapshot must be a JSON object")
+    if not isinstance(raw_by_ref, dict): raise VerifyError("raw responses must be a JSON object")
+    if attestation is not None and not isinstance(attestation, dict): raise VerifyError("attestation must be a JSON object")
     if snapshot.get("format") != FORMAT: raise VerifyError("snapshot format mismatch")
     leaves = snapshot.get("leaves")
     if not isinstance(leaves, list) or not leaves: raise VerifyError("snapshot has no leaves")
@@ -1067,6 +1133,8 @@ def verify_snapshot(snapshot, raw_by_ref: dict, attestation=None, anchor_bytes=N
         if bh is not None and (isinstance(bh, bool) or not isinstance(bh, int)): raise VerifyError("block_height must be int or null")
         # chain-labelled values must match saved raw response
         if leaf["read_status"]["value"] == "READ":
+            if not _is_valid_block_hash(leaf["block_hash"]["value"]): raise VerifyError(f"{leaf['chain']}: READ block_hash must be a valid 32-byte hex hash")
+            if isinstance(bh, bool) or not isinstance(bh, int) or bh < 0: raise VerifyError(f"{leaf['chain']}: READ block_height must be a non-negative int")
             if leaf["read_status"]["source"] != "chain": raise VerifyError(f"{leaf['chain']}: READ read_status must be labelled chain")
             ref = leaf["raw_response_ref"]["value"]
             raw = raw_by_ref.get(ref)
@@ -1148,35 +1216,39 @@ def verify_snapshot(snapshot, raw_by_ref: dict, attestation=None, anchor_bytes=N
             if leaf["chain"] == "omni":
                 _check_field(leaf, "property_id")
                 if leaf["property_id"]["value"] != OMNI_PROPERTY or leaf["property_id"]["source"] != "input": raise VerifyError("omni NOT READ property_id must be 31")
-            for name in ("read_status", "block_height", "block_hash", "total_supply_base_units"):
+            for name in ("read_status", "block_height", "block_hash", "total_supply_base_units", "endpoint", "raw_response_ref"):
                 if leaf[name]["source"] != "input": raise VerifyError(f"{leaf['chain']}: NOT READ field {name} must be labelled input, not chain")
         else:
             raise VerifyError(f"{leaf['chain']}: read_status must be READ or NOT READ")
     if merkle_root(leaves) != snapshot.get("merkle_root"): raise VerifyError("Merkle root mismatch (leaf tampered/added/removed?)")
     _verify_published(snapshot, leaves)
-    digest = None; decoded_anchor = None
+    digest = None; decoded_anchor = None; expected_anchor = None
     if anchor_bytes is not None:
         decoded_anchor = decode_mcpr1(bytes(anchor_bytes))
     if attestation is not None:
         _require_hex32(attestation.get("attestation_digest"), "attestation_digest")
         if not _hex_bytes_ok(attestation.get("issuer_sig"), 64) or not _hex_bytes_ok(attestation.get("auditor_sig"), 64): raise VerifyError("attestation signatures must be exact 64-byte hex")
         digest = verify_attestation(attestation, canonical_bytes(snapshot))
-        if decoded_anchor is not None:
-            for _f in ("property_id","epoch","l1_circulating_atomic","offchain_reserves_atomic","expiry_unix"):
-                if decoded_anchor[_f] != attestation[_f]: raise VerifyError(f"anchor { _f} mismatch vs attestation")
-            if decoded_anchor["attestation_digest"] != digest.hex() or decoded_anchor["attestation_digest"] != attestation.get("attestation_digest"): raise VerifyError("anchor digest mismatch vs attestation")
+        # Always recompute the expected MCPR1; never trust supplied anchor bytes.
+        expected_anchor = _check_attestation_anchor_fields(attestation, digest)
+        if anchor_bytes is not None and bytes(anchor_bytes) != expected_anchor:
+            raise VerifyError("anchor bytes mismatch vs recomputed MCPR1 from attestation")
     if tx_bytes is not None:
         payloads = _parse_tx_anchor_payloads(bytes(tx_bytes))
         for _p in payloads: decode_mcpr1(_p)
-        if anchor_bytes is not None:
-            if bytes(anchor_bytes) not in payloads: raise VerifyError("anchor bytes not in transaction (OP_RETURN script mismatch)")
-        # without anchor/attestation the embedded MCPR1 has still been decoded above
+        _bound = expected_anchor if expected_anchor is not None else (bytes(anchor_bytes) if anchor_bytes is not None else None)
+        if _bound is not None:
+            for _p in payloads:
+                if _p != _bound: raise VerifyError("transaction MCPR1 payload mismatch vs attestation/anchor (tx not bound to attestation)")
     return True
 
 # ---------------------------------------------------------------- IO helpers
 def load_json_strict(path):
     with open(path, "r", encoding="utf-8") as fh:
-        return _reject_floats(fh.read())
+        obj = _reject_floats(fh.read())
+    if not isinstance(obj, dict):
+        raise VerifyError(f"{path}: JSON root must be an object, got {type(obj).__name__}")
+    return obj
 
 def write_canonical(path, obj):
     data = canonical_bytes(obj)
@@ -1290,14 +1362,15 @@ def cmd_verify(args):
     if canonical_bytes(snap) != snap_bytes:
         raise VerifyError("snapshot file is not canonical JSON")
     att = load_json_strict(args.attestation) if args.attestation else None
+    def _hex_file(path):
+        with open(path, encoding="utf-8") as fh: text = fh.read().strip()
+        return _decode_hex_field(text, path)
     anchor = None
     if args.anchor:
-        with open(args.anchor, encoding="utf-8") as fh: anchor = bytes.fromhex(fh.read().strip())
-    elif att and att.get("mcpr1_anchor_hex"):
-        anchor = bytes.fromhex(att["mcpr1_anchor_hex"])
-    tx = None
-    if args.tx:
-        with open(args.tx, encoding="utf-8") as fh: tx = bytes.fromhex(fh.read().strip())
+        anchor = _hex_file(args.anchor)
+    elif att and att.get("mcpr1_anchor_hex") is not None:
+        anchor = _decode_hex_field(att["mcpr1_anchor_hex"], "mcpr1_anchor_hex")
+    tx = _hex_file(args.tx) if args.tx else None
     verify_snapshot(snap, raw_by_ref, att, anchor, tx)
     if args.refetch:
         endpoints = {}
