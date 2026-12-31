@@ -87,7 +87,12 @@ def main() -> int:
     commit = dv.commit_for(file_bytes, salt, 1)
     wif = b58check_wif_regtest(b"\x22" * 32)
     sender = run_cli(mtx, ["derive-address", "--wif", wif, "--network", "regtest"])["p2wpkh"]
-    change = run_cli(mtx, ["derive-address", "--wif", b58check_wif_regtest(b"\x23" * 32), "--network", "regtest"])["p2wpkh"]
+    # Fresh change addresses: --quantum-safe-hygiene rejects change that
+    # reuses an input's public key, so each anchor rotates to a new address.
+    change_wif = b58check_wif_regtest(b"\x23" * 32)
+    change = run_cli(mtx, ["derive-address", "--wif", change_wif, "--network", "regtest"])["p2wpkh"]
+    change2_wif = b58check_wif_regtest(b"\x24" * 32)
+    change2 = run_cli(mtx, ["derive-address", "--wif", change2_wif, "--network", "regtest"])["p2wpkh"]
     rpc_port, p2p_port = pick_free_port(), pick_free_port()
     with tempfile.TemporaryDirectory(prefix="mastercoin_docvault_e2e_") as tmp:
         proc = subprocess.Popen([str(omnicored), "-regtest", f"-datadir={tmp}", f"-rpcport={rpc_port}",
@@ -114,10 +119,12 @@ def main() -> int:
             utxo = f"{cb['txid']}:0:{int(round(cb['vout'][0]['value'] * 100_000_000))}:p2wpkh:{wif}"
 
             def build_anchor(profile, utxo_spec):
-                # change goes back to sender so its output stays spendable with the same throwaway WIF
+                # Change goes to the fresh `change` address (never the input's
+                # sender address) so --quantum-safe-hygiene passes and the
+                # change output stays spendable with change_wif.
                 return run_cli(mtx, ["build-ductor-anchor", "--epoch-seq", "1", "--entry-count", "1",
                     "--merkle-root", commit["merkle_root"], "--profile", profile,
-                    "--utxo", utxo_spec, "--change", sender, "--rate", "5", "--quantum-safe-hygiene"])
+                    "--utxo", utxo_spec, "--change", change, "--rate", "5", "--quantum-safe-hygiene"])
             built = build_anchor(dv.PROFILE, utxo)
             report("build script_bytes", built["script_bytes"], 75)
             txid = rpc.call("sendrawtransaction", [built["raw_tx_hex"]])
@@ -133,7 +140,9 @@ def main() -> int:
             coinbase_raw = rpc.call("getrawtransaction", [cb["txid"]])
             report("no OP_RETURN tx", verify_outcome(coinbase_raw, file_bytes, salt, 1), "NOT AN ANCHOR")
             report("truncated OP_RETURN", _truncated(raw), "NOT AN ANCHOR")
-            # different-profile anchor: spend the non-OP_RETURN output of tx 1
+            # Different-profile anchor: spend tx 1's change output. That
+            # output pays `change`, so spend it with change_wif and rotate
+            # its own change to the fresh `change2` address.
             built2 = None
             for out in verbose.get("vout", []):
                 if out.get("scriptPubKey", {}).get("type") == "nulldata": continue
@@ -141,8 +150,8 @@ def main() -> int:
                 try:
                     built2 = run_cli(mtx, ["build-ductor-anchor", "--epoch-seq", "1", "--entry-count", "1",
                         "--merkle-root", commit["merkle_root"], "--profile", "receipt-batch/v1",
-                        "--utxo", f"{txid}:{out['n']}:{sats}:p2wpkh:{wif}",
-                        "--change", sender, "--rate", "5", "--quantum-safe-hygiene"])
+                        "--utxo", f"{txid}:{out['n']}:{sats}:p2wpkh:{change_wif}",
+                        "--change", change2, "--rate", "5", "--quantum-safe-hygiene"])
                     break
                 except Exception: built2 = None
             if built2:
@@ -151,7 +160,7 @@ def main() -> int:
                 raw2 = rpc.call("getrawtransaction", [txid2])
                 report("different profile", verify_outcome(raw2, file_bytes, salt, 1), "WRONG PROFILE")
             else:
-                print("SKIP different profile: could not spend change output")
+                report("different profile", "NOT BUILT", "WRONG PROFILE")
             # record fixture for the node test
             fixture = {"txid": txid, "tx_hex": raw, "file_sha256": commit["file_sha256"],
                        "salt_hex": salt.hex(), "source": "regtest_doc_vault_e2e.py (omnicored regtest)"}

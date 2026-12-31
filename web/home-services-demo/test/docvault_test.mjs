@@ -57,6 +57,84 @@ let truncOutcome;
 try { DV.anchorFromScript(goodScript.subarray(0, 40)); truncOutcome = "NO-THROW"; }
 catch { truncOutcome = "NOT AN ANCHOR"; }
 eq("truncated OP_RETURN -> NOT AN ANCHOR", truncOutcome, "NOT AN ANCHOR");
+// --- Regression: actual Signet API shape (contrib/signet-verifier/verifier.py) ---
+// outputs: {n, value_sats, type, address, scriptpubkey};
+// mastercoin.omni_class_c_payloads: {vout, class, payload} objects, payload
+// starting with the 4-byte version/type header (0000 00c8 for DCAN).
+const apiPayloadHex = "000000c8" + v0.dcan_hex;
+function actualApiTx(outputs, payloads) {
+  return {
+    txid: "00".repeat(32), confirmations: 1,
+    outputs,
+    mastercoin: { omni_class_c_payloads: payloads },
+  };
+}
+const p2wpkhScript = "0014" + "11".repeat(20);
+const actualGood = actualApiTx(
+  [
+    { n: 0, value_sats: 0, type: "nulldata", address: null, scriptpubkey: v0.op_return_hex },
+    { n: 1, value_sats: 5000, type: "witness_v0_keyhash", address: "tb1qexample", scriptpubkey: p2wpkhScript },
+  ],
+  [{ vout: 0, class: "C (OP_RETURN)", payload: apiPayloadHex, tx_version: 0, tx_type: 200 }],
+);
+const apiAnchor = DV.anchorFromApiTx(actualGood);
+check("actual API shape: anchor found (was NOT AN ANCHOR)", !!apiAnchor);
+eq("actual API shape: MATCH", DV.verifyAnchor(apiAnchor, fh, salt, 1), "MATCH");
+eq("actual API shape: modified file -> MISMATCH",
+  DV.verifyAnchor(apiAnchor, DV.sha256Bytes(new TextEncoder().encode("tampered")), salt, 1), "MISMATCH");
+eq("actual API shape: wrong salt -> MISMATCH", DV.verifyAnchor(apiAnchor, fh, new Uint8Array(32).fill(7), 1), "MISMATCH");
+// Anchor recoverable from the omni payload objects alone (no output scripts).
+const payloadOnly = actualApiTx([], [{ vout: 0, class: "C (OP_RETURN)", payload: apiPayloadHex, tx_version: 0, tx_type: 200 }]);
+eq("actual API shape: payload-object only -> MATCH", DV.verifyAnchor(DV.anchorFromApiTx(payloadOnly), fh, salt, 1), "MATCH");
+// Non-anchor in the actual shape.
+const actualNonAnchor = actualApiTx(
+  [{ n: 0, value_sats: 5000, type: "witness_v0_keyhash", address: "tb1qexample", scriptpubkey: p2wpkhScript }],
+  [],
+);
+check("actual API shape: non-anchor -> no anchor", DV.anchorFromApiTx(actualNonAnchor) === null);
+eq("actual API shape: non-anchor -> NOT AN ANCHOR", DV.verifyAnchor(DV.anchorFromApiTx(actualNonAnchor), fh, salt, 1), "NOT AN ANCHOR");
+// Omni payload with a non-DCAN type must not be re-wrapped as type 200.
+const wrongType = actualApiTx([], [{ vout: 0, class: "C (OP_RETURN)", payload: "00000000" + v0.dcan_hex, tx_version: 0, tx_type: 0 }]);
+eq("actual API shape: non-200 omni type -> NOT AN ANCHOR", DV.verifyAnchor(DV.anchorFromApiTx(wrongType), fh, salt, 1), "NOT AN ANCHOR");
+// Truncated OP_RETURN ahead of a valid output must not abort the search.
+const truncThenGood = actualApiTx(
+  [
+    { n: 0, value_sats: 0, type: "nulldata", address: null, scriptpubkey: DV.bytesToHex(goodScript.subarray(0, 40)) },
+    { n: 1, value_sats: 0, type: "nulldata", address: null, scriptpubkey: v0.op_return_hex },
+  ],
+  [],
+);
+eq("actual API shape: truncated then valid -> MATCH", DV.verifyAnchor(DV.anchorFromApiTx(truncThenGood), fh, salt, 1), "MATCH");
+// Different profile via the actual shape.
+const otherApiAnchor = DV.anchorFromApiTx(actualApiTx(
+  [{ n: 0, value_sats: 0, type: "nulldata", address: null, scriptpubkey: DV.bytesToHex(DV.wrapClassC(otherDcan)) }], []));
+eq("actual API shape: wrong profile -> WRONG PROFILE", DV.verifyAnchor(otherApiAnchor, fh, salt, 1), "WRONG PROFILE");
+// Preserved legacy formats.
+eq("legacy raw_hex still works", DV.verifyAnchor(DV.anchorFromApiTx({ raw_hex: goodTx }), fh, salt, 1), "MATCH");
+eq("legacy scriptPubKey.hex still works",
+  DV.verifyAnchor(DV.anchorFromApiTx({ vout: [{ scriptPubKey: { hex: v0.op_return_hex } }] }), fh, salt, 1), "MATCH");
+eq("legacy script_hex still works",
+  DV.verifyAnchor(DV.anchorFromApiTx({ outputs: [{ script_hex: v0.op_return_hex }] }), fh, salt, 1), "MATCH");
+eq("legacy string omni payload still works",
+  DV.verifyAnchor(DV.anchorFromApiTx({ mastercoin: { omni_class_c_payloads: [apiPayloadHex] } }), fh, salt, 1), "MATCH");
+eq("legacy payload_hex object still works",
+  DV.verifyAnchor(DV.anchorFromApiTx({ mastercoin: { omni_class_c_payloads: [{ payload_hex: apiPayloadHex }] } }), fh, salt, 1), "MATCH");
+// Malformed input: no uncaught errors, no anchor.
+for (const [name, bad] of [
+  ["null", null], ["non-object", "junk"], ["empty object", {}],
+  ["outputs not array", { outputs: "nope" }],
+  ["bad output hex", { outputs: [{ scriptpubkey: "zz" }, { scriptpubkey: 42 }, null] }],
+  ["bad payloads", { mastercoin: { omni_class_c_payloads: [{ payload: "zz" }, { payload: 42 }, null, 7] } }],
+  ["mastercoin not object", { mastercoin: "nope", outputs: [] }],
+  ["bad raw hex falls through", { raw_hex: "zz", outputs: [{ scriptpubkey: v0.op_return_hex }] }],
+]) {
+  let outcome;
+  try { outcome = DV.verifyAnchor(DV.anchorFromApiTx(bad), fh, salt, 1); }
+  catch { outcome = "THREW"; }
+  eq(`malformed (${name})`, outcome, name === "bad raw hex falls through" ? "MATCH" : "NOT AN ANCHOR");
+  check(`malformed (${name}): scriptsFromApiTx returns array`, Array.isArray(DV.scriptsFromApiTx(bad)));
+}
+
 // optional recorded regtest fixture
 const fixturePath = new URL("./fixture_regtest_tx.json", import.meta.url);
 if (existsSync(fixturePath)) {

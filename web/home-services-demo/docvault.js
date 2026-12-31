@@ -91,9 +91,74 @@
     const scripts=txOutputScripts(hexToBytes(txHex));
     for(const s of scripts){const a=anchorFromScript(s);if(a)return a;}
     return null;}
+  function omniPayloadScripts(d){
+    const scripts=[];
+    try{
+      const mc=(d&&typeof d==="object"&&d.mastercoin&&typeof d.mastercoin==="object")?d.mastercoin:null;
+      const payloads=mc&&Array.isArray(mc.omni_class_c_payloads)?mc.omni_class_c_payloads:[];
+      for(const p of payloads){
+        let payloadHex=null;
+        if(typeof p==="string") payloadHex=p;
+        else if(p&&typeof p==="object"){
+          if(typeof p.payload==="string") payloadHex=p.payload;
+          else if(typeof p.payload_hex==="string") payloadHex=p.payload_hex;
+          else if(typeof p.hex==="string") payloadHex=p.hex;
+        }
+        if(typeof payloadHex!=="string"||!payloadHex.trim()) continue;
+        try{
+          const payload=hexToBytes(payloadHex);
+          if(!payload.length) continue;
+          if(payload[0]===0x6a){scripts.push(payload);continue;}
+          if(payload.length>=4&&payload[0]===0x44&&payload[1]===0x43&&payload[2]===0x41&&payload[3]===0x4e){scripts.push(wrapClassC(payload));continue;}
+          const hasOmni=payload.length>=4&&payload[0]===0x6f&&payload[1]===0x6d&&payload[2]===0x6e&&payload[3]===0x69;
+          const pushed=hasOmni?payload:concat([te.encode("omni"),payload]);
+          if(pushed.length>255) continue;
+          const s=new Uint8Array(2+pushed.length);s[0]=0x6a;s[1]=pushed.length;s.set(pushed,2);scripts.push(s);
+        }catch{/* skip malformed payload */}
+      }
+    }catch{/* malformed mastercoin section */}
+    return scripts;}
+  function scriptsFromApiTx(d){
+    if(!d||typeof d!=="object") return [];
+    try{
+      const raw=d.raw_hex||d.raw_tx_hex||d.hex;
+      if(typeof raw==="string"&&raw.trim()){
+        try{return txOutputScripts(hexToBytes(raw));}catch{/* fall through */}
+      }
+      const scripts=[];
+      const outs=Array.isArray(d.outputs)?d.outputs:(Array.isArray(d.vout)?d.vout:[]);
+      for(const o of outs){
+        if(!o||typeof o!=="object") continue;
+        let hex=null;
+        if(typeof o.script_hex==="string") hex=o.script_hex;
+        else if(typeof o.scriptpubkey_hex==="string") hex=o.scriptpubkey_hex;
+        else if(typeof o.scriptpubkey==="string") hex=o.scriptpubkey;
+        else if(typeof o.scriptPubKey==="string") hex=o.scriptPubKey;
+        else if(o.scriptPubKey&&typeof o.scriptPubKey==="object"&&typeof o.scriptPubKey.hex==="string") hex=o.scriptPubKey.hex;
+        else if(typeof o.hex==="string") hex=o.hex;
+        if(typeof hex==="string"&&hex.trim()){
+          try{scripts.push(hexToBytes(hex));}catch{/* skip malformed output */}
+        }
+      }
+      if(scripts.length) return scripts;
+      return omniPayloadScripts(d);
+    }catch{return [];}
+  }
+  function anchorFromApiTx(d){
+    try{
+      for(const s of scriptsFromApiTx(d)){
+        try{const a=anchorFromScript(s);if(a)return a;}catch{/* skip truncated/malformed script */}
+      }
+      // Outputs were present but yielded no anchor: try the omni payload view.
+      for(const s of omniPayloadScripts(d)){
+        try{const a=anchorFromScript(s);if(a)return a;}catch{/* skip */}
+      }
+    }catch{/* malformed response */}
+    return null;}
   const api={PROFILE,bytesToHex,hexToBytes,sha256Bytes,sha256Hex,profileDigest,
     documentCommitment,merkleRootSingle,encodeDcan,decodeDcan,wrapClassC,
-    anchorFromScript,commitFor,verifyAnchor,txOutputScripts,anchorFromTxHex};
+    anchorFromScript,commitFor,verifyAnchor,txOutputScripts,anchorFromTxHex,
+    scriptsFromApiTx,anchorFromApiTx};
   root.DocVault=api;
   if(typeof module!=="undefined"&&module.exports) module.exports=api;
 })(typeof globalThis!=="undefined"?globalThis:this);

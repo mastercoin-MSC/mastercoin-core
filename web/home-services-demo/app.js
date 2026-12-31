@@ -44,29 +44,8 @@ $("verify-receipt").addEventListener("change", async () => {
   } catch { $("out-verify").textContent = "BAD INPUT: receipt is not valid JSON."; }
 });
 
-function scriptsFromApiTx(d) {
-  // Tolerant extraction: raw hex, per-output script hex, or omni payloads.
-  const raw = d.raw_hex || d.raw_tx_hex || d.hex;
-  if (raw) { try { return DocVault.txOutputScripts(DocVault.hexToBytes(raw)); } catch { /* fall through */ } }
-  const scripts = [];
-  for (const o of d.outputs || d.vout || []) {
-    const hex = o.script_hex || o.scriptpubkey_hex || (o.scriptPubKey && o.scriptPubKey.hex) || o.hex;
-    if (hex) { try { scripts.push(DocVault.hexToBytes(hex)); } catch { /* skip */ } }
-  }
-  if (!scripts.length && d.mastercoin && d.mastercoin.omni_class_c_payloads) {
-    for (const p of d.mastercoin.omni_class_c_payloads) {
-      const payloadHex = typeof p === "string" ? p : (p.payload_hex || p.hex);
-      if (payloadHex) {
-        try {
-          const payload = DocVault.hexToBytes(payloadHex);
-          const omni = payload.length >= 4 && payload[0] === 0 && payload[1] === 0 ? payload : payload;
-          scripts.push(DocVault.wrapClassC(omni.subarray(4)));
-        } catch { /* skip */ }
-      }
-    }
-  }
-  return scripts;
-}
+// Parsing lives in docvault.js (DocVault.scriptsFromApiTx /
+// DocVault.anchorFromApiTx) so Node tests exercise the same code.
 
 $("btn-verify").addEventListener("click", async () => {
   const out = $("out-verify"); const link = $("out-verify-link"); link.innerHTML = "";
@@ -84,9 +63,7 @@ $("btn-verify").addEventListener("click", async () => {
   if (!resp.ok) { out.textContent = "TX NOT FOUND"; return; }
   let d; try { d = await resp.json(); } catch { out.textContent = "BAD INPUT: API returned non-JSON."; return; }
   let anchor = null;
-  try {
-    for (const s of scriptsFromApiTx(d)) { anchor = DocVault.anchorFromScript(s); if (anchor) break; }
-  } catch { out.textContent = "NOT AN ANCHOR"; return; }
+  try { anchor = DocVault.anchorFromApiTx(d); } catch { anchor = null; }
   if (!anchor) { out.textContent = "NOT AN ANCHOR"; return; }
   const fh = await fileSha256(f);
   let salt; try { salt = DocVault.hexToBytes(saltHex); } catch { out.textContent = "BAD INPUT"; return; }
