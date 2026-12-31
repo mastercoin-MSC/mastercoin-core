@@ -1176,8 +1176,9 @@ footer .footer-social-link:hover { color: var(--ink); border-color: currentColor
 footer .footer-social-link:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
 footer .footer-social { margin-top: 16px; }
 
-    /* Record Vault feature card: full-width under the verify grid (31 Dec). */
-    .card-wide { display: block; margin-top: 20px; }
+    /* Verify grid: four cards in a 2x2 (31 Dec, maintainer-approved). */
+    .grid-verify { grid-template-columns: repeat(2, 1fr); }
+    @media (max-width: 760px) { .grid-verify { grid-template-columns: 1fr; } }
     .demo-tag {
       display: inline-block; margin-left: 8px; padding: 1px 8px;
       border: 1px solid rgba(240, 185, 90, 0.55); border-radius: 999px;
