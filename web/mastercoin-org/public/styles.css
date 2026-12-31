@@ -1094,3 +1094,65 @@ body {
   font-weight: 600;
   letter-spacing: -0.01em;
 }
+
+
+/* Flagship Hero Presence */
+.hero {
+  position: relative;
+  background-image: radial-gradient(color-mix(in srgb, var(--line-strong) 45%, transparent) 1px, transparent 1px);
+  background-size: 24px 24px;
+  border-bottom: 1px solid var(--line);
+}
+.live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  margin-bottom: 18px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--ok) 40%, var(--line));
+  background: var(--ok-soft);
+  color: var(--ok);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  transition: border-color 0.16s ease, transform 0.16s ease;
+}
+.live-pill:hover {
+  border-color: var(--ok);
+  transform: translateY(-1px);
+}
+.live-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--ok);
+  box-shadow: 0 0 0 0 color-mix(in srgb, var(--ok) 65%, transparent);
+  animation: mc-pulse 2.2s infinite;
+}
+@keyframes mc-pulse {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--ok) 65%, transparent); }
+  70% { box-shadow: 0 0 0 8px transparent; }
+  100% { box-shadow: 0 0 0 0 transparent; }
+}
+.hero-h1 {
+  letter-spacing: -0.035em;
+  line-height: 1.06;
+}
+.hero-accent {
+  background: linear-gradient(95deg, #38bdf8 0%, #0A9FE3 55%, #4ad2a3 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+[data-theme="light"] .hero-accent {
+  background: linear-gradient(95deg, #063b52 0%, #0066AC 55%, #137357 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+.hero .sheet {
+  border-top: 2px solid var(--brand-2);
+  box-shadow: var(--shadow-md);
+}
