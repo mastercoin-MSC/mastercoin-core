@@ -8,6 +8,9 @@
 .updates h2 { font-size: clamp(1.5rem, 3vw, 2rem); margin-bottom: 18px; }
 .updates a, .updates-footer a { color: var(--copper); text-decoration: underline; text-underline-offset: 3px; }
 .updates .updates-byline { color: var(--muted); font-size: .92rem; margin-bottom: 32px; }
+.video-embed { margin: 0 0 32px; }
+.video-embed iframe { display: block; width: 100%; aspect-ratio: 16 / 9; height: auto; border: 0; }
+.video-embed figcaption { color: var(--muted); font-size: .9rem; margin-top: 10px; }
 .updates-meta { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: .9rem; }
 .updates-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 18px; }
 .updates-list h2 { margin: 0; font-size: 1.5rem; }

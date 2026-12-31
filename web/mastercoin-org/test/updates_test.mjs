@@ -146,6 +146,12 @@ test("updates pages use strict CSP and the current site theme", () => {
     assert.ok(rules.includes("style-src 'self'"), name);
     assert.ok(rules.includes("script-src 'self'"), name);
     assert.doesNotMatch(csp[1], /unsafe-inline|unsafe-eval/);
+    const frameRules = rules.filter((rule) => rule.startsWith("frame-src"));
+    if (name === "updates/001-entering-2027.html") {
+      assert.deepEqual(frameRules, ["frame-src https://www.youtube-nocookie.com"], name);
+    } else {
+      assert.deepEqual(frameRules, [], name + ": frame-src exception is scoped to Issue 001");
+    }
     assert.doesNotMatch(html, /<style\b|\sstyle\s*=|\son[a-z]+\s*=/i, name);
     for (const script of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) {
       assert.match(script[1], /^\s+src="\/[^"]+"\s*$/, name);
@@ -159,6 +165,22 @@ test("updates pages use strict CSP and the current site theme", () => {
     assert.doesNotMatch(main[1], /\*\*/, name + ": unrendered Markdown bold");
   }
   assert.doesNotMatch(read("updates/updates.css"), /@import\b|url\(\s*['"]?https?:/i);
+});
+
+test("the frame-src exception exists only in the Issue 001 header rule", () => {
+  const headers = read("_headers");
+  const blocks = headers.split(/\n(?=\/)/);
+  for (const block of blocks) {
+    if (block.startsWith("/updates/001-entering-2027.html")) {
+      assert.ok(block.includes("frame-src https://www.youtube-nocookie.com"), block);
+    } else {
+      assert.doesNotMatch(block, /frame-src/, block);
+    }
+  }
+  const post = read("updates/001-entering-2027.html");
+  const iframes = [...post.matchAll(/<iframe\b[^>]*>/gi)];
+  assert.equal(iframes.length, 1);
+  assert.ok(iframes[0][0].includes('src="https://www.youtube-nocookie.com/embed/8dbJOFJbYi0"'));
 });
 
 test("updates pages have working local links and fragments", () => {
