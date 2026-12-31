@@ -6,10 +6,21 @@
 //! read from files, never from argv, and never printed.
 //!
 //! Honest limitation: a purely local vault file cannot prevent its
-//! controller from deleting title events and re-signing an attestation.
-//! Verifiers must pin a trusted external DCAN anchor (`title-anchor-payload`
-//! / `verify-title --anchor-payload|--op-return`) or a trusted genesis
-//! controller pubkey (`verify-title --expected-genesis-pubkey`).
+//! controller from deleting title events and re-signing an attestation,
+//! because the holds, transfers, and `chain_hashes` all live in the same
+//! mutable file. Hold state is therefore derived from the signed chain
+//! events (each hold/transfer signature is reverified when the chain is
+//! recomputed) and the stored chain must match that recomputation, but
+//! that local check alone is not a completeness proof. Verifiers must
+//! pin a trusted, current external DCAN anchor
+//! (`verify-title --anchor-payload|--op-return|--anchor-tx`, likewise
+//! `verify --anchor-payload|--op-return|--anchor-tx`); verification
+//! fails closed without one. A genesis controller pubkey
+//! (`--expected-genesis-pubkey`) only identifies who signed the genesis
+//! event: it cannot prove that later holds or transfers were not
+//! omitted, so it is accepted only as an additional pin alongside a
+//! DCAN anchor, never as a substitute for one, and a stale attestation
+//! replayed against a current anchor fails the anchor check.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -75,11 +86,11 @@ fn print_usage() {
          \x20 title-anchor-payload --vault FILE --epoch-seq N\n\
          \x20 export --passport FILE --out FILE\n\
          \x20 export --vault FILE --controller-key FILE --out FILE\n\
-         \x20 verify --attestation FILE [--op-return HEX | --anchor-tx HEX | --anchor-payload HEX]\n\
-         \x20 verify-title --attestation FILE (--expected-genesis-pubkey HEX66 | --op-return HEX | --anchor-tx HEX | --anchor-payload HEX) [--expected-property-ref REF]\n\
+         \x20 verify --attestation FILE (--op-return HEX | --anchor-tx HEX | --anchor-payload HEX)\n\
+         \x20 verify-title --attestation FILE (--op-return HEX | --anchor-tx HEX | --anchor-payload HEX) [--expected-genesis-pubkey HEX66] [--expected-property-ref REF]\n\
          \n\
          NOTE: a local vault file alone cannot prevent its controller deleting title events;\n\
-         verify-title requires a trusted anchor or expected genesis pubkey."
+         verify and verify-title require a trusted, current DCAN anchor and fail closed without one; --expected-genesis-pubkey is only an additional pin alongside an anchor and alone is never verified."
     );
 }
 
@@ -894,13 +905,21 @@ fn vault_from_json(text: &str) -> Result<VaultState, String> {
         hold_authorities,
         chain_hashes,
     };
-    if st.chain_hashes.is_empty() {
-        // Legacy vault without a stored chain: recompute if possible.
-        if let Ok(h) = st.recompute_chain() {
-            st.chain_hashes = h;
-        }
-    }
+    // Never recompute a missing/empty stored chain from the (possibly
+    // tampered) holds and transfers in the same file: that would launder
+    // a deletion into a self-consistent chain. An empty chain is left
+    // empty so every caller that needs the chain fails closed.
     Ok(st)
+}
+
+fn validate_vault_chain(st: &VaultState) -> Result<(), String> {
+    if st.chain_hashes.is_empty() {
+        return Err("vault chain_hashes are missing or empty (possible deletion)".into());
+    }
+    if st.recompute_chain()? != st.chain_hashes {
+        return Err("vault chain_hashes do not match recomputed signed title chain (possible deletion)".into());
+    }
+    Ok(())
 }
 
 fn load_vault(path: &str) -> Result<VaultState, String> {
@@ -1087,14 +1106,12 @@ fn cmd_title_transfer(args: &[String]) -> Result<(), String> {
     if sale_unix == 0 {
         return Err("sale_unix must be > 0".into());
     }
+    validate_vault_chain(&st)?;
+    if st.legal_hold_active() {
+        return Err("title transfer refused: vault has legal holds".into());
+    }
     if let Some(anchor) = parse_anchor_flags(&flags)? {
-        if st.legal_hold_active() {
-            return Err("title transfer refused: vault has legal holds (anchor supplied)".into());
-        }
         let recomputed = st.recompute_chain()?;
-        if recomputed != st.chain_hashes {
-            return Err("title transfer refused: vault chain differs from stored chain".into());
-        }
         let expected = title_dcan_anchor(&recomputed, anchor.epoch_seq).map_err(|e| e.to_string())?;
         if expected.merkle_root != anchor.merkle_root
             || expected.entry_count != anchor.entry_count
@@ -1129,6 +1146,7 @@ fn cmd_title_hold(args: &[String]) -> Result<(), String> {
     let flags = parse_flags(args, &["--vault", "--hold-id", "--reason", "--placed-by-key", "--placed-unix"])?;
     let path = req(&flags, "--vault")?;
     let mut st = load_vault(path)?;
+    validate_vault_chain(&st)?;
     let placed_unix = match opt_u64(&flags, "--placed-unix")? {
         Some(n) => n,
         None => now_unix()?,
@@ -1430,11 +1448,7 @@ fn cmd_export(args: &[String]) -> Result<(), String> {
             if controller_sk.compressed_pubkey() != st.controller {
                 return Err("controller key does not match vault controller".into());
             }
-            // Export must fail if the stored chain was tampered with.
-            let recomputed = st.recompute_chain()?;
-            if recomputed != st.chain_hashes {
-                return Err("vault chain_hashes do not match recomputed title chain (possible deletion)".into());
-            }
+            validate_vault_chain(&st)?;
             let att = TitleAttestation::signed(
                 &controller_sk,
                 st.vault_id.clone(),
@@ -1460,6 +1474,9 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     let text = read_text(req(&flags, "--attestation")?)?;
     let att = attestation_from_json(&text)?;
     let anchor = parse_anchor_flags(&flags)?;
+    if anchor.is_none() {
+        return Err("verify requires a trusted, current DCAN anchor (--op-return/--anchor-tx/--anchor-payload); unanchored self-consistent output is not verified".into());
+    }
     att.verify(anchor.as_ref()).map_err(|e| format!("verification failed: {e}"))?;
     println!("{{\"status\":\"verified\",\"property_ref\":{},\"warranties\":{},\"transfers\":{},\"anchored\":{}}}", q(&att.property_ref), att.warranties.len(), att.transfers.len(), anchor.is_some());
     Ok(())
@@ -1477,11 +1494,8 @@ fn cmd_verify_title(args: &[String]) -> Result<(), String> {
         Some(s) => Some(parse_pubkey(s, "--expected-genesis-pubkey")?),
         None => None,
     };
-    if anchor.is_none() && expected_genesis.is_none() {
-        return Err(
-            "verify-title requires a trusted anchor (--op-return/--anchor-tx/--anchor-payload) or --expected-genesis-pubkey; unpinned self-consistent output is not verified"
-                .into(),
-        );
+    if anchor.is_none() {
+        return Err("verify-title requires a trusted, current DCAN anchor (--op-return/--anchor-tx/--anchor-payload); --expected-genesis-pubkey alone cannot prove completeness or currency and is never verified".into());
     }
     if let Some(exp) = expected_genesis {
         if exp != att.genesis_controller_pubkey {
