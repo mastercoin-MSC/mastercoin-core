@@ -344,8 +344,8 @@ class MastercoinWasm {
       JSON.stringify({ handle, salt_hex: randomHex(16) })
     );
   }
-  signetBuildSend(params) { return this._callStr(this.e.wasm_signet_build_send, JSON.stringify(params)); }
-  signetSignSend(params) { return this._callStr(this.e.wasm_signet_sign_send, JSON.stringify(params)); }
+  signetBuildSend(params) { const err = requireSignetSendSupport(this); if (err) throw new Error(err); return this._callStr(this.e.wasm_signet_build_send, JSON.stringify(params)); }
+  signetSignSend(params) { const err = requireSignetSendSupport(this); if (err) throw new Error(err); return this._callStr(this.e.wasm_signet_sign_send, JSON.stringify(params)); }
   privateNotesOpen(handle, notesBase64) {
     return this._callStr(
       this.e.wasm_private_notes_open,
@@ -364,14 +364,37 @@ export function isMainnetAddress(addr) {
   const a = String(addr || "").trim();
   return a.startsWith("1") || a.startsWith("3") || a.toLowerCase().startsWith("bc1");
 }
+const MAX_SAFE_BIG = BigInt(Number.MAX_SAFE_INTEGER);
+export function parseSafeInteger(raw, label) {
+  const text = String(raw ?? "").trim();
+  if (!/^\d+$/.test(text)) throw new Error(`${label} must be a non-negative integer.`);
+  const value = BigInt(text);
+  if (value > MAX_SAFE_BIG) throw new Error(`${label} exceeds the exact integer range (max ${Number.MAX_SAFE_INTEGER}); refused to avoid precision loss.`);
+  return Number(value);
+}
+function safeIntOk(v) {
+  if (typeof v === "number") return Number.isSafeInteger(v);
+  if (typeof v === "string" && /^\d+$/.test(v.trim())) return BigInt(v.trim()) <= MAX_SAFE_BIG;
+  return false;
+}
 export function validateSignetSendInput(v) {
   if (!v || (v.network !== "signet" && v.network !== "regtest")) return "Sending is Signet-only and experimental: network must be signet or regtest.";
   if (isMainnetAddress(v.to)) return "Mainnet addresses are refused: Signet-only, no real funds.";
   if (!v.to) return "Enter a recipient address.";
+  for (const [val, label] of [[v.amount_sats, "amount_sats"], [v.amount, "amount"], [v.property_id, "property_id"], [v.fee_rate_sat_vb, "fee_rate_sat_vb"], [v.handle, "handle"]]) {
+    if (val !== undefined && val !== null && val !== "" && !safeIntOk(val)) return `${label} exceeds the exact integer range; refused to avoid precision loss.`;
+  }
   if (v.kind === "btc" && !(Number(v.amount_sats) > 0)) return "Enter an amount in sats.";
   if (v.kind === "omni-simple-send" && !(Number(v.property_id) >= 1 && Number(v.amount) > 0)) return "Enter a property ID and amount.";
   if (!(Number(v.fee_rate_sat_vb) >= 1)) return "Fee rate must be at least 1 sat/vB.";
   if (!Array.isArray(v.utxos) || v.utxos.length === 0) return "Add at least one UTXO (txid, vout, value_sats, script_pubkey).";
+  return null;
+}
+export function requireSignetSendSupport(wasmLike) {
+  const e = wasmLike && (wasmLike.e || wasmLike.exports || wasmLike);
+  if (!e || typeof e.wasm_signet_build_send !== "function" || typeof e.wasm_signet_sign_send !== "function") {
+    return "This wallet build is out of date: the Signet send feature is missing from the loaded WASM. Reload the page to fetch the current build, and do not use a saved or copied older copy.";
+  }
   return null;
 }
 export function parseUtxosJson(text) {
@@ -770,16 +793,19 @@ function wireSignetSend() {
   if (!reviewBtn) return;
   reviewBtn.addEventListener("click", () => {
     try {
+      if (!wasm) throw new Error("Wallet engine is still loading.");
+      const supportErr = requireSignetSendSupport(wasm);
+      if (supportErr) throw new Error(supportErr);
       const kind = $("send-kind").value;
       const params = {
         network: "signet", kind, handle: session.handle,
         to: $("send-to").value.trim(),
         change_address: $("send-change").value.trim(),
-        fee_rate_sat_vb: Number($("send-fee-rate").value),
+        fee_rate_sat_vb: parseSafeInteger($("send-fee-rate").value, "fee_rate_sat_vb"),
         utxos: parseUtxosJson($("send-utxos").value),
       };
-      if (kind === "btc") params.amount_sats = Number($("send-amount").value);
-      else { params.property_id = Number($("send-property").value); params.amount = Number($("send-amount").value); }
+      if (kind === "btc") params.amount_sats = parseSafeInteger($("send-amount").value, "amount_sats");
+      else { params.property_id = parseSafeInteger($("send-property").value, "property_id"); params.amount = parseSafeInteger($("send-amount").value, "amount"); }
       const err = validateSignetSendInput(params);
       if (err) throw new Error(err);
       const built = wasm.signetBuildSend(params);
@@ -887,6 +913,9 @@ function scrubUnlockedDomAndLock() {
     } catch (_) {}
   }
   scrubSessionSecrets();
+  signetReviewParams = null;
+  const sr = $("send-review"); if (sr) sr.textContent = "";
+  const sh = $("send-signed-hex"); if (sh) sh.textContent = "";
   session = null;
   nextSubIdx = 1;
   $("backup-mnemonic").textContent = "";

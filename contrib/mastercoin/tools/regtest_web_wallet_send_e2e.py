@@ -99,7 +99,7 @@ def main():
 
         # Property setup via node Omni RPCs (regtest only).
         issue = must(wurl, auth, "omni_sendissuancefixed",
-                     [ISSUER_ADDR, 1, 0, "WebWallet", "Demo", "Home services demo", "", "", "100000000", ""])
+                     [ISSUER_ADDR, 1, 0, "WebWallet", "Demo", "Home services demo", "", "", "100.00000000", ""])
         mine(url, auth, 1, ISSUER_ADDR)
         props = must(url, auth, "omni_listproperties")
         prop = next(p["propertyid"] for p in props if p.get("name") == "WebWallet")
@@ -128,27 +128,30 @@ def main():
         mine(url, auth, 1, ISSUER_ADDR)
         print(f"BTC_TXID={btc_txid}")
 
-        # --- Omni Simple Send via mastercoin-tx build-send (builder used by WASM) ---
-        # USER's Omni-bearing UTXO is the reference output of the omni_send above; find a USER utxo and a fee utxo.
-        all_u = must(wurl, auth, "listunspent", [0, 9999999, [USER_ADDR, ISSUER_ADDR]])
-        user_u = next(x for x in all_u if x["address"] == USER_ADDR)
-        fee_u = next(x for x in all_u if x["address"] == ISSUER_ADDR and sats(x["amount"]) > 50000)
+        # --- Omni Simple Send via mastercoin-tx build-send (WASM config: fee_inputs empty) ---
+        # Distinct recipient (ISSUER) and change (USER); the single sender
+        # UTXO is USER's funded BTC UTXO, so no separate fee input is used.
+        all_u = must(wurl, auth, "listunspent", [0, 9999999, [USER_ADDR]])
+        fee_free_u = next(x for x in all_u if sats(x["amount"]) > 50000)
+        issuer_before = Decimal(must(url, auth, "omni_getbalance", [ISSUER_ADDR, prop])["balance"])
         send = run([str(tx_bin), "build-send", "--property", str(prop), "--amount", "100000000",
                     "--to", ISSUER_ADDR,
-                    "--utxo", f"{user_u['txid']}:{user_u['vout']}:{sats(user_u['amount'])}:p2pkh:{USER_WIF}",
-                    "--fee-utxo", f"{fee_u['txid']}:{fee_u['vout']}:{sats(fee_u['amount'])}:p2pkh:{ISSUER_WIF}",
-                    "--change", ISSUER_ADDR, "--rate", "5"])
+                    "--utxo", f"{fee_free_u['txid']}:{fee_free_u['vout']}:{sats(fee_free_u['amount'])}:p2pkh:{USER_WIF}",
+                    "--change", USER_ADDR, "--rate", "5"])
         assert send["signed"] is True
         omni_txid = must(url, auth, "sendrawtransaction", [send["raw_tx_hex"]])
         assert omni_txid == send["txid"]
         mine(url, auth, 1, ISSUER_ADDR)
-        assert must(url, auth, "omni_getbalance", [ISSUER_ADDR, prop])["balance"] == "1.00000000"
+        # Intended recipient (ISSUER, distinct from change USER) gains exactly 1.00000000 (100000000 base units).
+        assert Decimal(must(url, auth, "omni_getbalance", [ISSUER_ADDR, prop])["balance"]) == issuer_before + Decimal("1.00000000")
+        assert must(url, auth, "omni_getbalance", [USER_ADDR, prop])["balance"] == "9.00000000"
         print(f"OMNI_TXID={omni_txid}")
 
         # Negatives: mainnet recipient refused by the builder; double-spend refused by the node.
+        neg_u = must(wurl, auth, "listunspent", [0, 9999999, [USER_ADDR]])[0]
         bad = subprocess.run([str(tx_bin), "build-send", "--property", str(prop), "--amount", "1",
             "--to", "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa",
-            "--utxo", f"{user_u['txid']}:{user_u['vout']}:{sats(user_u['amount'])}:p2pkh:{USER_WIF}",
+            "--utxo", f"{neg_u['txid']}:{neg_u['vout']}:{sats(neg_u['amount'])}:p2pkh:{USER_WIF}",
             "--change", ISSUER_ADDR, "--rate", "5"], capture_output=True, text=True, timeout=60)
         assert bad.returncode != 0, "mainnet recipient must be refused"
         assert rpc(url, auth, "sendrawtransaction", [btc_hex]).get("error") is not None, "double-spend must be refused by node"

@@ -1,7 +1,7 @@
 //! Signet/regtest-only send for the Mastercoin home-services demo.
 //! Experimental, not audited, no real funds. Never mainnet.
 
-use crate::{json_escape, json_opt_bool, json_opt_str, json_opt_u64, sessions};
+use crate::{find_json_key_value_checked, is_json_null, json_escape, json_opt_bool, json_opt_str, json_opt_u64, parse_json_string_token, sessions};
 use mastercoin_shielded::sha256::sha256;
 use mastercoin_shielded::zeroize::zeroize_bytes;
 use mastercoin_tx::{
@@ -13,7 +13,7 @@ use mastercoin_wire::script::{p2pkh_script_pubkey, p2sh_p2wpkh_redeem_script, p2
 use mastercoin_wire::hash::hash160;
 use mastercoin_wire::tx::{OutPoint, Transaction, TxIn, TxOut, DEFAULT_SEQUENCE};
 use mastercoin_wire::vsize::{estimate_vsize, fee_sats, output_size_for_script, InputType};
-use mastercoin_wire::{Address, Network};
+use mastercoin_wire::{Address, AddressKind, Network};
 
 pub const MAX_FEE_SATS: u64 = 100_000;
 const DUST: u64 = 546;
@@ -58,15 +58,68 @@ fn check_addr(addr: &Address, net: Network, label: &str) -> Result<(), String> {
     if addr.network == Network::Mainnet {
         return Err(format!("{label} is a mainnet address: refused (Signet-only)"));
     }
-    // Signet uses testnet family (tb/m/n/2); regtest bech32 is bcrt, base58 shares testnet versions.
+    // Bech32 HRP distinguishes signet (tb) from regtest (bcrt) in both
+    // directions; base58 (m/n/2) shares testnet versions and cannot.
+    let bech32 = matches!(addr.kind, AddressKind::P2wpkh(_) | AddressKind::P2wsh(_) | AddressKind::P2tr(_));
     match net {
         Network::Testnet if addr.network != Network::Testnet => {
-            return Err(format!("{label} address network does not match signet (testnet family required)"))
+            return Err(format!("{label} address network does not match signet (testnet tb1/bech32 required, regtest bcrt1 refused)"))
         }
-        Network::Regtest if addr.network == Network::Mainnet => {
+        Network::Regtest if bech32 && addr.network != Network::Regtest => {
+            return Err(format!("{label} address network does not match regtest (bcrt1 bech32 required, signet tb1 refused)"))
+        }
+        Network::Regtest if !bech32 && addr.network == Network::Mainnet => {
             return Err(format!("{label} is a mainnet address: refused"))
         }
         _ => {}
+    }
+    Ok(())
+}
+
+// Exodus HASH160s (src/omnicore/omnicore.cpp; cf. mastercoin-tx builder).
+// omnicored skips Exodus outputs in Class C reference selection
+// (omnicore.cpp address_data loop), so tokens sent there misroute.
+const EXODUS_MAINNET_PKH: [u8; 20] = [0x94,0x6c,0xb2,0xe0,0x80,0x75,0xbc,0xba,0xf1,0x57,0xe4,0x7b,0xcb,0x67,0xeb,0x2b,0x23,0x39,0xd2,0x42];
+const EXODUS_TESTNET_PKH: [u8; 20] = [0x64,0x3c,0xe1,0x2b,0x15,0x90,0x63,0x30,0x77,0xb8,0x62,0x03,0x16,0xf4,0x3a,0x93,0x62,0xef,0x18,0xe5];
+fn is_exodus(addr: &Address) -> bool {
+    matches!(addr.kind, AddressKind::P2pkh(h) if h == EXODUS_MAINNET_PKH || h == EXODUS_TESTNET_PKH)
+}
+fn is_exodus_spk(spk: &[u8]) -> bool {
+    spk.len() == 25 && spk[0] == 0x76 && spk[1] == 0xa9 && spk[2] == 0x14 && spk[23] == 0x88 && spk[24] == 0xac
+        && (spk[3..23] == EXODUS_MAINNET_PKH || spk[3..23] == EXODUS_TESTNET_PKH)
+}
+/// Omni Simple Send: the wallet refuses witness recipients/change/inputs
+/// and Exodus. Node Class C reference id (omnicore.cpp) only guarantees
+/// the intended recipient for the P2PKH/P2SH outputs this wallet builds;
+/// witness/Exodus references can be skipped and misroute to change.
+fn check_omni_addr(addr: &Address, label: &str) -> Result<(), String> {
+    if is_exodus(addr) { return Err(format!("{label} is the Exodus address: refused for Omni (node skips Exodus in reference selection)")); }
+    if addr.is_witness() { return Err(format!("{label} is a witness address: refused for Omni Simple Send (use P2PKH/P2SH)")); }
+    match addr.kind { AddressKind::P2pkh(_) | AddressKind::P2sh(_) => Ok(()), _ => Err(format!("{label} kind not recognized for Omni Simple Send")) }
+}
+fn check_omni_inputs(p: &Params) -> Result<(), String> {
+    for u in &p.utxos {
+        match kind_of(&u.spk)? {
+            SpendingKind::P2pkh | SpendingKind::P2shP2wpkh => {}
+            _ => return Err("Omni Simple Send inputs must be P2PKH or P2SH-P2WPKH (witness inputs refused)".into()),
+        }
+        if is_exodus_spk(&u.spk) { return Err("Omni input is the Exodus address: refused".into()); }
+    }
+    Ok(())
+}
+/// Mirror omnicore.cpp Class C reference fishing: candidates are
+/// non-OP_RETURN, non-Exodus outputs; the reference is the last one
+/// (highest vout). It must be exactly the intended recipient.
+fn verify_omni_reference(tx: &Transaction, recipient: &Address) -> Result<(), String> {
+    let want = recipient.script_pubkey();
+    let mut last: Option<&Vec<u8>> = None;
+    for o in &tx.outputs {
+        if o.script_pubkey.first() == Some(&0x6a) { continue; }
+        if is_exodus_spk(&o.script_pubkey) { continue; }
+        last = Some(&o.script_pubkey);
+    }
+    if last.map(|s| s.as_slice()) != Some(want.as_slice()) {
+        return Err("Omni reference verification failed: final reference output is not the intended recipient".into());
     }
     Ok(())
 }
@@ -90,24 +143,44 @@ fn input_type(k: SpendingKind) -> InputType {
 }
 
 fn parse_utxos(json: &str) -> Result<Vec<Utxo>, String> {
-    // Extract the utxos array span and each {...} object (fields are flat).
-    let key = json.find("\"utxos\"").ok_or("missing required 'utxos'")?;
-    let rest = &json[key..];
-    let start = rest.find('[').ok_or("'utxos' must be an array")?;
-    let arr = &rest[start..];
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    let bytes = arr.as_bytes();
+    let val = find_json_key_value_checked(json, "utxos")?.ok_or("missing required 'utxos'")?;
+    if is_json_null(val) { return Err("'utxos' must be a JSON array".into()); }
+    let val = val.trim_start();
+    if !val.starts_with('[') { return Err("'utxos' must be a JSON array".into()); }
+    // Matching ']' with string-aware skipping (checked helpers, no naive find).
+    let bytes = val.as_bytes(); let mut depth = 0i32; let mut end = None; let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b']' { break; }
-        if bytes[i] == b'{' {
-            let mut depth = 0i32; let mut j = i;
-            while j < bytes.len() {
-                match bytes[j] { b'{' => depth += 1, b'}' => { depth -= 1; if depth == 0 { break; } }, _ => {} }
-                j += 1;
+        match bytes[i] {
+            b'"' => { let (_, e) = parse_json_string_token(val, i).ok_or("malformed JSON string in 'utxos'")?; i = e; continue; }
+            b'[' | b'{' => depth += 1,
+            b']' => { depth -= 1; if depth == 0 { end = Some(i); break; } if depth < 0 { return Err("malformed 'utxos' array".into()); } }
+            b'}' => { depth -= 1; if depth < 0 { return Err("malformed 'utxos' array".into()); } }
+            _ => {}
+        }
+        i += 1;
+    }
+    let arr = &val[..=end.ok_or("unterminated 'utxos' array")?];
+    let inner = &arr[1..arr.len() - 1];
+    let mut out = Vec::new();
+    if !inner.trim().is_empty() {
+        // Split top-level objects, string-aware.
+        let ib = inner.as_bytes(); let mut j = 0usize;
+        while j < ib.len() {
+            while j < ib.len() && (ib[j].is_ascii_whitespace() || ib[j] == b',') { j += 1; }
+            if j >= ib.len() { break; }
+            if ib[j] != b'{' { return Err("utxo entries must be JSON objects".into()); }
+            let mut d = 0i32; let mut k = j;
+            while k < ib.len() {
+                match ib[k] {
+                    b'"' => { let (_, e) = parse_json_string_token(inner, k).ok_or("malformed JSON string in utxo")?; k = e; continue; }
+                    b'{' => d += 1,
+                    b'}' => { d -= 1; if d == 0 { break; } }
+                    _ => {}
+                }
+                k += 1;
             }
-            if depth != 0 { return Err("malformed utxo object".into()); }
-            let obj = &arr[i..=j];
+            if d != 0 { return Err("malformed utxo object".into()); }
+            let obj = &inner[j..=k];
             let txid = json_opt_str(obj, "txid")?.ok_or("utxo missing 'txid'")?;
             let vout = json_opt_u64(obj, "vout")?.ok_or("utxo missing 'vout'")?;
             let value = json_opt_u64(obj, "value_sats")?.ok_or("utxo missing 'value_sats'")?;
@@ -116,8 +189,8 @@ fn parse_utxos(json: &str) -> Result<Vec<Utxo>, String> {
             let spk = hex::decode(spk_hex.trim()).map_err(|_| "utxo script_pubkey must be hex".to_string())?;
             let outpoint = OutPoint::from_display_hex(txid.trim(), u32::try_from(vout).map_err(|_| "vout too large")?).map_err(|e| e.to_string())?;
             out.push(Utxo { outpoint, value, spk });
-            i = j + 1;
-        } else { i += 1; }
+            j = k + 1;
+        }
     }
     if out.is_empty() { return Err("at least one UTXO is required".into()); }
     if out.len() > 100 { return Err("too many UTXOs (max 100)".into()); }
@@ -130,7 +203,7 @@ fn parse_params(json: &str) -> Result<Params, String> {
     let (network_name, network) = parse_network(&net_raw)?;
     let kind = json_opt_str(json, "kind")?.ok_or("missing required 'kind'")?.to_ascii_lowercase();
     if kind != "btc" && kind != "omni-simple-send" { return Err(format!("unsupported kind '{kind}' (use 'btc' or 'omni-simple-send')")); }
-    let handle = json_opt_u64(json, "handle")?.ok_or("missing required 'handle' (unlocked wallet session)")? as u32;
+    let handle = u32::try_from(json_opt_u64(json, "handle")?.ok_or("missing required 'handle' (unlocked wallet session)")?).map_err(|_| "handle exceeds u32 range")?;
     let to_s = json_opt_str(json, "to")?.ok_or("missing required 'to'")?;
     let to = Address::parse(to_s.trim()).map_err(|e| format!("invalid recipient address: {e}"))?;
     check_addr(&to, network, "recipient")?;
@@ -140,8 +213,9 @@ fn parse_params(json: &str) -> Result<Params, String> {
     let fee_rate = json_opt_u64(json, "fee_rate_sat_vb")?.ok_or("missing required 'fee_rate_sat_vb'")?;
     if fee_rate == 0 || fee_rate > 1000 { return Err("fee_rate_sat_vb must be in 1..=1000".into()); }
     let amount_sats = json_opt_u64(json, "amount_sats")?.unwrap_or(0);
-    let property_id = json_opt_u64(json, "property_id")?.unwrap_or(0) as u32;
+    let property_id = u32::try_from(json_opt_u64(json, "property_id")?.unwrap_or(0)).map_err(|_| "property_id exceeds u32 range")?;
     let omni_amount = json_opt_u64(json, "amount")?.unwrap_or(0);
+    if kind == "omni-simple-send" { check_omni_addr(&to, "recipient")?; check_omni_addr(&change, "change")?; }
     if kind == "btc" {
         if amount_sats == 0 { return Err("amount_sats must be > 0 for BTC send".into()); }
         let dust = get_dust_threshold(&to.script_pubkey(), DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB);
@@ -231,8 +305,10 @@ pub fn signet_build_send_impl(params_json: &str) -> Result<String, String> {
         let (tx, fee, change, vsize) = build_btc(&p, None)?;
         Ok(format!(r#"{{"ok":true,"network":"{}","kind":"btc","unsigned_tx_hex":"{}","txid":"{}","fee_sats":{},"change_sats":{},"vsize":{},"summary":"{}","experimental":true,"warning":"Signet/regtest only, experimental, not audited, no real funds"}}"#, p.network_name, hex::encode(&tx.serialize()), tx.txid_hex(), fee, change, vsize, json_escape(&summary(&p, fee, change))))
     } else {
+        check_omni_inputs(&p)?;
         let built = build_simple_send(&BuildSimpleSendRequest { property_id: p.property_id, amount: p.omni_amount, recipient: p.to.clone(), sender_inputs: to_inputs(&p, None)?, fee_inputs: vec![], change_address: p.change.clone(), fee_rate_sat_vb: p.fee_rate, min_relay_fee_sat_kvb: BuildSimpleSendRequest::default_min_relay_fee(), reference_amount_sats: None })?;
         check_fee(built.fee_sats, &p)?;
+        verify_omni_reference(&built.tx, &p.to)?;
         Ok(format!(r#"{{"ok":true,"network":"{}","kind":"omni-simple-send","unsigned_tx_hex":"{}","txid":"{}","fee_sats":{},"change_sats":{},"reference_sats":{},"summary":"{}","experimental":true,"warning":"Signet/regtest only, experimental, not audited, no real funds"}}"#, p.network_name, hex::encode(&built.tx.serialize()), built.tx.txid_hex(), built.fee_sats, built.change_sats, built.reference_sats, json_escape(&summary(&p, built.fee_sats, built.change_sats))))
     }
 }
@@ -252,12 +328,14 @@ pub fn signet_sign_send_impl(params_json: &str) -> Result<String, String> {
         if tx.inputs.iter().any(|i| i.script_sig.is_empty() && i.witness.is_empty()) { return Err("signature verification failed: unsigned input remains".into()); }
         let raw = tx.serialize();
         let parsed = Transaction::deserialize(&raw).map_err(|e| e.to_string())?;
-        Ok(format!(r#"{{"ok":true,"network":"{}","kind":"btc","signed_tx_hex":"{}","txid":"{}","fee_sats":{},"change_sats":{},"verified":true,"summary":"{}","experimental":true,"warning":"Signet/regtest only, experimental, not audited, no real funds. Never auto-broadcast."}}"#, p.network_name, hex::encode(&raw), parsed.txid_hex(), fee, change, json_escape(&summary(&p, fee, change))))
+        Ok(format!(r#"{{"ok":true,"network":"{}","kind":"btc","signed_tx_hex":"{}","txid":"{}","fee_sats":{},"change_sats":{},"signed":true,"summary":"{}","experimental":true,"warning":"Signet/regtest only, experimental, not audited, no real funds. Never auto-broadcast."}}"#, p.network_name, hex::encode(&raw), parsed.txid_hex(), fee, change, json_escape(&summary(&p, fee, change))))
     } else {
+        check_omni_inputs(&p)?;
         let built = build_simple_send(&BuildSimpleSendRequest { property_id: p.property_id, amount: p.omni_amount, recipient: p.to.clone(), sender_inputs: to_inputs(&p, Some(sk))?, fee_inputs: vec![], change_address: p.change.clone(), fee_rate_sat_vb: p.fee_rate, min_relay_fee_sat_kvb: BuildSimpleSendRequest::default_min_relay_fee(), reference_amount_sats: None })?;
         check_fee(built.fee_sats, &p)?;
+        verify_omni_reference(&built.tx, &p.to)?;
         if !built.signed { return Err("signature verification failed: transaction not fully signed".into()); }
-        Ok(format!(r#"{{"ok":true,"network":"{}","kind":"omni-simple-send","signed_tx_hex":"{}","txid":"{}","fee_sats":{},"change_sats":{},"verified":true,"summary":"{}","experimental":true,"warning":"Signet/regtest only, experimental, not audited, no real funds. Never auto-broadcast."}}"#, p.network_name, hex::encode(&built.tx.serialize()), built.tx.txid_hex(), built.fee_sats, built.change_sats, json_escape(&summary(&p, built.fee_sats, built.change_sats))))
+        Ok(format!(r#"{{"ok":true,"network":"{}","kind":"omni-simple-send","signed_tx_hex":"{}","txid":"{}","fee_sats":{},"change_sats":{},"signed":true,"summary":"{}","experimental":true,"warning":"Signet/regtest only, experimental, not audited, no real funds. Never auto-broadcast."}}"#, p.network_name, hex::encode(&built.tx.serialize()), built.tx.txid_hex(), built.fee_sats, built.change_sats, json_escape(&summary(&p, built.fee_sats, built.change_sats))))
     }
 }
 
@@ -268,7 +346,7 @@ fn test_params(handle: u32, network: &str, kind: &str, extra: &str, value: u64) 
     let seed = session_seed(handle).unwrap();
     let net = if network == "regtest" { Network::Regtest } else { Network::Testnet };
     let sk = derive_secret(&seed, net).unwrap();
-    let addr = Address::p2wpkh_from_pubkey(&sk.compressed_pubkey(), net);
+    let addr = if kind == "omni-simple-send" { Address::p2pkh_from_pubkey(&sk.compressed_pubkey(), net) } else { Address::p2wpkh_from_pubkey(&sk.compressed_pubkey(), net) };
     let spk = hex::encode(&addr.script_pubkey());
     let to = addr.encode();
     format!(r#"{{"network":"{network}","kind":"{kind}","handle":{handle},"to":"{to}","change_address":"{to}","fee_rate_sat_vb":1,"utxos":[{{"txid":"{}","vout":0,"value_sats":{value},"script_pubkey":"{spk}"}}]{extra}}}"#, "11".repeat(32))
@@ -291,9 +369,9 @@ mod tests {
         let b = signet_build_send_impl(&test_params(h, "signet", "btc", r#","amount_sats":5000"#, 100_000)).unwrap();
         assert!(b.contains("\"unsigned_tx_hex\""), "{b}");
         let s = signet_sign_send_impl(&test_params(h, "signet", "btc", r#","amount_sats":5000"#, 100_000)).unwrap();
-        assert!(s.contains("\"verified\":true"), "{s}");
+        assert!(s.contains("\"signed\":true") && !s.contains("\"verified\":true"), "{s}");
         let o = signet_sign_send_impl(&test_params(h, "regtest", "omni-simple-send", r#","property_id":2,"amount":1000"#, 100_000)).unwrap();
-        assert!(o.contains("\"verified\":true"), "{o}");
+        assert!(o.contains("\"signed\":true") && !o.contains("\"verified\":true"), "{o}");
         let _ = wallet_lock_impl(h);
     }
 
@@ -321,5 +399,31 @@ mod tests {
         let locked_params = test_params(h, "signet", "btc", r#","amount_sats":5000"#, 100_000);
         let _ = wallet_lock_impl(h);
         assert!(signet_sign_send_impl(&locked_params).is_err());
+    }
+
+    #[test]
+    fn omni_witness_exodus_and_network_negatives() {
+        let h = make_wallet();
+        // witness recipient for Omni refused (BTC keeps witness support)
+        let omni = test_params(h, "regtest", "omni-simple-send", r#","property_id":2,"amount":1000"#, 100_000);
+        let seed = session_seed(h).unwrap();
+        let sk = derive_secret(&seed, Network::Regtest).unwrap();
+        let wit = Address::p2wpkh_from_pubkey(&sk.compressed_pubkey(), Network::Regtest).encode();
+        let bad_wit = omni.replacen(&crate::json_str(&omni, "to").unwrap(), &wit, 1);
+        assert!(signet_build_send_impl(&bad_wit).is_err(), "witness Omni recipient must refuse");
+        // Exodus (testnet) recipient refused
+        let bad_exo = omni.replacen(&crate::json_str(&omni, "to").unwrap(), "mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv", 1);
+        assert!(signet_build_send_impl(&bad_exo).is_err(), "Exodus Omni recipient must refuse");
+        // regtest bcrt vs signet tb bech32 mismatch, both directions
+        let btc_rt = test_params(h, "regtest", "btc", r#","amount_sats":5000"#, 100_000);
+        let tb = Address::p2wpkh_from_pubkey(&sk.compressed_pubkey(), Network::Testnet).encode();
+        assert!(signet_build_send_impl(&btc_rt.replacen(&crate::json_str(&btc_rt, "to").unwrap(), &tb, 1)).is_err(), "tb1 on regtest must refuse");
+        let btc_tb = test_params(h, "signet", "btc", r#","amount_sats":5000"#, 100_000);
+        let bcrt = Address::p2wpkh_from_pubkey(&sk.compressed_pubkey(), Network::Regtest).encode();
+        assert!(signet_build_send_impl(&btc_tb.replacen(&crate::json_str(&btc_tb, "to").unwrap(), &bcrt, 1)).is_err(), "bcrt1 on signet must refuse");
+        // checked u32 overflow + malformed utxos shape
+        assert!(signet_build_send_impl(&btc_tb.replace(&format!("\"handle\":{h}"), "\"handle\":4294967296")).is_err(), "handle overflow must refuse");
+        assert!(signet_build_send_impl(&btc_tb.replace("\"utxos\":[", "\"utxos\":{\"x\":[")).is_err(), "non-array utxos must refuse");
+        let _ = wallet_lock_impl(h);
     }
 }
