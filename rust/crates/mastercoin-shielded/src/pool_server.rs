@@ -427,39 +427,8 @@ impl ShieldedPoolState {
         Ok(())
     }
 
-    /// Fail closed on in-pool spends that could consume a vault-bound note:
-    /// Triptych hides which ring member is real, and a committed spend would
-    /// mint an unbound successor that stays live after the original vault is
-    /// force-exited on L1. Until successor vault rotation exists, any ring
-    /// containing a vault-bound note is refused.
-    fn ensure_ring_not_vault_bound(
-        &self,
-        input_idx: usize,
-        ring_indices: &[u32],
-    ) -> Result<(), String> {
-        if self.exit_registry.leaf_count() == 0 {
-            return Ok(());
-        }
-        for &idx_u32 in ring_indices {
-            let idx = idx_u32 as usize;
-            let note = self.notes.get(idx).ok_or_else(|| {
-                format!("input {input_idx} ring index {idx} out of bounds")
-            })?;
-            if self
-                .exit_registry
-                .bound_vault_for_note(&note.commitment)
-                .is_some()
-            {
-                return Err(format!(
-                    "input {input_idx} ring member {idx} is vault-bound; in-pool spends of vault-bound notes are disabled until successor vault rotation exists"
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    /// Pool-wide note-commitment uniqueness: `ensure_ring_not_vault_bound`
-    /// and the exit ledger key on `commitment`, so a second note carrying an
+    /// Pool-wide note-commitment uniqueness: the exit ledger and the
+    /// canonical spent registry key on `commitment`, so a second note carrying an
     /// existing commitment would inherit that note's vault-bound/exited
     /// status (retroactively freezing a plain note, or reviving an exited
     /// one). Every path that mints or reserves notes must reject duplicates
@@ -624,7 +593,6 @@ impl ShieldedPoolState {
                 ));
             }
             self.ensure_ring_not_exited(i, &inp.ring_indices)?;
-            self.ensure_ring_not_vault_bound(i, &inp.ring_indices)?;
             if self.spent_registry().is_spent_or_queued(&inp.nullifier) {
                 return Err(format!("input {} nullifier already spent or queued (double-spend rejected)", i));
             }
@@ -658,7 +626,6 @@ impl ShieldedPoolState {
                 ));
             }
             self.ensure_ring_not_exited(i, &inp.ring_indices)?;
-            self.ensure_ring_not_vault_bound(i, &inp.ring_indices)?;
             if self.spent_registry().is_spent_or_queued(&inp.nullifier) {
                 return Err(format!("input {} nullifier already spent or queued (double-spend rejected)", i));
             }
@@ -800,7 +767,6 @@ impl ShieldedPoolState {
         }
         for (i, inp) in lock.claim_tx_unsigned.inputs.iter().enumerate() {
             self.ensure_ring_not_exited(i, &inp.ring_indices)?;
-            self.ensure_ring_not_vault_bound(i, &inp.ring_indices)?;
             if self.spent_registry().is_spent_or_queued(&inp.nullifier) {
                 return Err(format!(
                     "swap input {} nullifier already spent or queued",
@@ -810,7 +776,6 @@ impl ShieldedPoolState {
         }
         for (i, inp) in lock.refund_tx.inputs.iter().enumerate() {
             self.ensure_ring_not_exited(i, &inp.ring_indices)?;
-            self.ensure_ring_not_vault_bound(i, &inp.ring_indices)?;
         }
         let ring_pts = self.ring_points()?;
         let (claim_digest, refund_digest, claim_balance_pt) = verify_shielded_adaptor_lock(
@@ -873,7 +838,6 @@ impl ShieldedPoolState {
         }
         for (i, inp) in lock.claim_tx_unsigned.inputs.iter().enumerate() {
             self.ensure_ring_not_exited(i, &inp.ring_indices)?;
-            self.ensure_ring_not_vault_bound(i, &inp.ring_indices)?;
             if self.spent_registry().is_spent_or_queued(&inp.nullifier) {
                 return Err(format!(
                     "swap input {} nullifier already spent or queued",
@@ -883,7 +847,6 @@ impl ShieldedPoolState {
         }
         for (i, inp) in lock.refund_tx.inputs.iter().enumerate() {
             self.ensure_ring_not_exited(i, &inp.ring_indices)?;
-            self.ensure_ring_not_vault_bound(i, &inp.ring_indices)?;
         }
         // Both settlement branches must mint fresh commitments;
         // refuse the lock now rather than bricking claim/refund.
@@ -966,11 +929,9 @@ impl ShieldedPoolState {
         }
         for (i, inp) in rec.lock.claim_tx_unsigned.inputs.iter().enumerate() {
             self.ensure_ring_not_exited(i, &inp.ring_indices)?;
-            self.ensure_ring_not_vault_bound(i, &inp.ring_indices)?;
         }
         for (i, inp) in rec.lock.refund_tx.inputs.iter().enumerate() {
             self.ensure_ring_not_exited(i, &inp.ring_indices)?;
-            self.ensure_ring_not_vault_bound(i, &inp.ring_indices)?;
         }
         // Verify completed balance signature AND valid adaptor secret extraction against T_secp
         let _secret_check = extract_adaptor_balance_secret(
@@ -1054,11 +1015,9 @@ impl ShieldedPoolState {
         }
         for (i, inp) in rec.lock.refund_tx.inputs.iter().enumerate() {
             self.ensure_ring_not_exited(i, &inp.ring_indices)?;
-            self.ensure_ring_not_vault_bound(i, &inp.ring_indices)?;
         }
         for (i, inp) in rec.lock.claim_tx_unsigned.inputs.iter().enumerate() {
             self.ensure_ring_not_exited(i, &inp.ring_indices)?;
-            self.ensure_ring_not_vault_bound(i, &inp.ring_indices)?;
         }
         let refund_digest = rec.refund_digest;
         let claim_nullifiers: Vec<[u8; 33]> = rec
@@ -2261,12 +2220,6 @@ fn process_swap_lock(
                     format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
                 );
             }
-            if let Err(e) = st.ensure_ring_not_vault_bound(i, &inp.ring_indices) {
-                return (
-                    "400 Bad Request",
-                    format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
-                );
-            }
             if st.spent_registry().is_spent_or_queued(&inp.nullifier)
             {
                 return (
@@ -2280,12 +2233,6 @@ fn process_swap_lock(
         }
         for (i, inp) in lock.refund_tx.inputs.iter().enumerate() {
             if let Err(e) = st.ensure_ring_not_exited(i, &inp.ring_indices) {
-                return (
-                    "400 Bad Request",
-                    format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
-                );
-            }
-            if let Err(e) = st.ensure_ring_not_vault_bound(i, &inp.ring_indices) {
                 return (
                     "400 Bad Request",
                     format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
@@ -2586,12 +2533,6 @@ fn process_transfer(
                     format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
                 );
             }
-            if let Err(e) = st.ensure_ring_not_vault_bound(i, &inp.ring_indices) {
-                return (
-                    "400 Bad Request",
-                    format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
-                );
-            }
             if st.spent_registry().is_spent_or_queued(&inp.nullifier)
             {
                 return (
@@ -2619,12 +2560,6 @@ fn process_transfer(
     };
     for (i, inp) in tx.inputs.iter().enumerate() {
         if let Err(e) = st.ensure_ring_not_exited(i, &inp.ring_indices) {
-            return (
-                "400 Bad Request",
-                format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
-            );
-        }
-        if let Err(e) = st.ensure_ring_not_vault_bound(i, &inp.ring_indices) {
             return (
                 "400 Bad Request",
                 format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
@@ -2722,12 +2657,7 @@ fn process_epoch_submit(
                     format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
                 );
             }
-            if let Err(e) = st.ensure_ring_not_vault_bound(i, &inp.ring_indices) {
-                return (
-                    "400 Bad Request",
-                    format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
-                );
-            }
+
             if st.spent_registry().is_spent_or_queued(&inp.nullifier)
             {
                 return (
@@ -2754,12 +2684,6 @@ fn process_epoch_submit(
     };
     for (i, inp) in tx.inputs.iter().enumerate() {
         if let Err(e) = st.ensure_ring_not_exited(i, &inp.ring_indices) {
-            return (
-                "400 Bad Request",
-                format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),
-            );
-        }
-        if let Err(e) = st.ensure_ring_not_vault_bound(i, &inp.ring_indices) {
             return (
                 "400 Bad Request",
                 format!(r#"{{"error":"{}"}}"#, json_escape_err(&e)),

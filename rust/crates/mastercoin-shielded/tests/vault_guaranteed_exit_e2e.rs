@@ -467,7 +467,7 @@ fn unified_pool_closes_l1_exit_plus_inpool_double_spend_in_both_race_directions_
         )
         .is_err());
 
-    // --- RACE DIRECTION 2: in-pool spend of a vault-bound note is refused before any L1 exit ---
+    // --- RACE DIRECTION 2: Queue in-pool transfer FIRST, THEN L1 exit confirms before flush ---
     // Add one more vault-backed note (index 4) so unexited ring of size 4 is [1, 2, 3, 4].
     let note4 = make_m2_note(0, 10_000, 74);
     let op4 = Outpoint {
@@ -522,16 +522,11 @@ fn unified_pool_closes_l1_exit_plus_inpool_double_spend_in_both_race_directions_
         &[],
     )
     .expect("build racing transfer for note 1");
-    // Fail-closed: a ring containing vault-bound notes is refused at queue
-    // time until successor vault rotation exists, even though note 1 has
-    // not yet exited on L1.
-    let err_queue = pool
-        .queue_transfer_m2(&racing_tx.serialize())
-        .expect_err("vault-bound ring must be refused at queue time");
-    assert!(err_queue.contains("vault-bound"), "got: {err_queue}");
-    assert_eq!(pool.pending_epoch_txs.len(), 0);
+    pool.queue_transfer_m2(&racing_tx.serialize())
+        .expect("note 1 is unexited so queueing initially succeeds");
+    assert_eq!(pool.pending_epoch_txs.len(), 1);
 
-    // Note 1's L1 unilateral force-exit still confirms normally.
+    // Before epoch flushes, note 1's L1 unilateral force-exit confirms!
     let note1_cm = notes[1].commitment;
     let nf1 = derive_nullifier(&note1_cm, &outpoints[1]);
     let mut opret1 = Vec::from(EXIT_MARKER.as_slice());
@@ -545,12 +540,12 @@ fn unified_pool_closes_l1_exit_plus_inpool_double_spend_in_both_race_directions_
     assert_eq!(
         pool.pending_epoch_txs.len(),
         0,
-        "refused racing transfer must never enter the pending queue"
+        "confirming L1 exit MUST immediately purge conflicting queued transfer"
     );
 
     // Flushing the epoch commits cleanly with zero double-spend.
-    let (_cp, _opret) = pool.flush_epoch(None).expect("flush epoch after refusal");
-    assert_eq!(pool.notes.len(), 5, "refused racing transfer must not mint output notes");
+    let (_cp, _opret) = pool.flush_epoch(None).expect("flush epoch after purge");
+    assert_eq!(pool.notes.len(), 5, "purged racing transfer must not mint output notes");
 
     // --- WAL CRASH RECOVERY: replaying the WAL reproduces exact unified state ---
     let (replayed, torn) =
@@ -696,34 +691,11 @@ fn l1_force_exit_voids_locked_adaptor_swap_and_blocks_claim_and_refund_double_sp
     let completed_sig =
         complete_adaptor_balance_sig(&presig, &t_secret_be, &t_secp).expect("complete sig");
 
-    // 1. Fail-closed: locking a swap whose ring contains vault-bound
-    //    notes is refused outright (claim/refund would mint an unbound
-    //    successor that survives the original vault's L1 force-exit).
-    let err_lock = pool
+    // 1. Lock the swap while note 0 is still unexited on L1.
+    let swap_id = pool
         .lock_adaptor_swap(&lock.serialize())
-        .expect_err("vault-bound swap lock must be refused");
-    assert!(err_lock.contains("vault-bound"), "got: {err_lock}");
-    assert!(pool.swaps.is_empty(), "refused swap lock must not be stored");
-    assert_eq!(pool.notes.len(), 4);
-
-    // 1b. Defense-in-depth fixture: a Locked swap record can still exist
-    //     from state created before the vault-bound gate (or a concurrent
-    //     legacy writer). Lock the identical swap against a plain twin
-    //     pool holding the same notes, then transplant the record so the
-    //     L1-exit purge below is exercised on a real Locked record.
-    let mut twin_pool =
-        ShieldedPoolState::new(pool_id, allowed_assets.clone(), 4, None).unwrap();
-    for note in &notes {
-        twin_pool
-            .peg_in(note.commitment, note.note_pk, vec![0xAA; 24])
-            .unwrap();
-    }
-    let swap_id = twin_pool
-        .lock_adaptor_swap(&lock.serialize())
-        .expect("locking the same notes in a plain pool must succeed");
-    let saved_swap_record = twin_pool.swaps.get(&swap_id).cloned().expect("swap locked");
-    // Record-only transplant (registry reservations are crate-internal).
-    pool.swaps.insert(swap_id, saved_swap_record.clone());
+        .expect("locking unexited note 0 must succeed");
+    let saved_swap_record = pool.swaps.get(&swap_id).cloned().expect("swap locked");
     assert_eq!(pool.notes.len(), 4);
 
     // 2. Attacker force-exits note 0's BTC vault unilaterally on L1 and pool imports it.
