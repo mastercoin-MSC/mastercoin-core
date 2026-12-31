@@ -19,8 +19,23 @@ The committed files in `public/` are the source of the website. Make website cha
 node --check web/mastercoin-org/public/app.js
 node web/mastercoin-org/scripts/generate-contributors.mjs --check
 node --test web/mastercoin-org/test/contributors_test.mjs
+node web/mastercoin-org/scripts/generate-digest-feed.mjs --check
+node --test web/mastercoin-org/test/digest_test.mjs
 python3 -m http.server 8787 --directory web/mastercoin-org/public
 ```
+
+## Digest
+
+Each permanent issue is a static page at `public/digest/NNN-<progression-slug>.html`.
+The feed generator reads the headline, dated byline and description metadata from these pages.
+To publish a new issue, add its page, add it as the first entry in `public/digest/index.html`,
+update the single latest-progress line on the homepage, and run:
+
+```sh
+node web/mastercoin-org/scripts/generate-digest-feed.mjs
+```
+
+Commit the generated `public/digest/feed.xml`. The tests verify that the index, homepage and feed agree.
 
 ## Deploy to GitHub Pages (`mastercoin.org`)
 

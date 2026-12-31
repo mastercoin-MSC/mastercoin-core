@@ -289,6 +289,18 @@
       max-width: 52ch;
     }
 
+    .latest-progress {
+      margin: 0 0 24px;
+      font-size: 0.95rem;
+    }
+
+    .latest-progress a {
+      color: var(--ink);
+      text-decoration: underline;
+      text-decoration-color: var(--line-strong);
+      text-underline-offset: 4px;
+    }
+
     .hero-cta {
       display: flex;
       flex-wrap: wrap;
