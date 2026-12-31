@@ -1844,6 +1844,34 @@ pub fn parse_pq_wot_artifact_json(raw: &str) -> Result<PqWotArtifact, String> {
     }
 }
 
+/// Non-mutating half of [`pin_leaf_before_sign`]: the store must be bound to
+/// this key's root (#932 B-4), the leaf must be in range, and it must not
+/// already be pinned to a different digest. Multi-store callers run this for
+/// every store before pinning any of them, so a rotation rejected for a
+/// wrong/unbound store or a conflicting pin burns no leaf in any WAL.
+fn check_leaf_pin(
+    store: &SingleUseStore,
+    kp: &HashMerkleKeypair,
+    leaf: u32,
+    digest: &[u8; 32],
+) -> Result<(), String> {
+    if store.issuer() != Some(SingleUseStore::pq_root_binding(&kp.root())) {
+        return Err(
+            "SingleUseStore: leaf registry is not bound to this PQ root".to_string(),
+        );
+    }
+    if leaf >= kp.max_signatures() {
+        return Err(format!(
+            "pq_leaf {} >= tree capacity {}",
+            leaf,
+            kp.max_signatures()
+        ));
+    }
+    store
+        .check_pin_digest(WotsLeafKey::new(kp.root(), leaf), *digest)
+        .map_err(|e| e.to_string())
+}
+
 /// Pin `(kp.root(), leaf)` to `digest` in `store` (appended + synced) before any
 /// signing with that leaf, so a spent WOTS+ leaf stays spent across processes.
 fn pin_leaf_before_sign(
@@ -1948,6 +1976,12 @@ impl PqIdentityBinding {
             Some(&prev_root),
             bound_at,
         );
+        // Pre-check BOTH stores (binding, range, conflicting pin) before
+        // pinning either one: pinning prev first would durably burn
+        // prev_leaf when the new store then refuses, even though no
+        // signature was ever emitted.
+        check_leaf_pin(prev_store, prev_pq_kp, prev_leaf, &digest)?;
+        check_leaf_pin(new_store, new_pq_kp, new_leaf, &digest)?;
         pin_leaf_before_sign(prev_store, prev_pq_kp, prev_leaf, &digest)?;
         pin_leaf_before_sign(new_store, new_pq_kp, new_leaf, &digest)?;
         Self::create_rotation_at_leaves(
