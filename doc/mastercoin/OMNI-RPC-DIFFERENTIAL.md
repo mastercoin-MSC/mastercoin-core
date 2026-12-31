@@ -7,6 +7,28 @@ tester of record. No live result is claimed here until that workflow has run;
 its JSON report is uploaded as a workflow artifact, and any difference it
 finds must be added below and to the allowlist before CI can go green.
 
+## Build runners and artifact transfer
+
+The workflow builds each node on the runner that compiles it, because no
+single runner builds both: upstream v0.12.0.1 (commit
+`9f4b286d04771ecfcc672fe5396bb3045909e4da`, verified in CI) builds only on
+ubuntu-22.04 (GCC 11; GCC 13 on ubuntu-24.04 fails in `net_processing.cpp`
+with an incomplete `std::array` type), and mastercoin-core builds only on
+ubuntu-24.04 (GCC 11 on ubuntu-22.04 fails in `omnicore/coinscache.h` with
+an incomplete `Coin` type in `std::unordered_map<COutPoint, Coin>`).
+Upstream source stays unmodified, and no `src/` change accommodates the old
+runner.
+
+Each build uploads its `omnicored` as an artifact together with the runtime
+libraries resolved by `ldd` (excluding the glibc/libstdc++ set that
+ubuntu-24.04 provides in a newer backward-compatible form), because the
+harness executes only the binary path while the upstream binary needs its
+22.04 Boost/Berkeley DB/libevent SONAMEs on ubuntu-24.04. The differential
+job on ubuntu-24.04 downloads both artifacts, restores the executable bits,
+puts both staged `lib/` directories on `LD_LIBRARY_PATH`, and smoke-tests
+`omnicored --version` under that path before the live run, so a transfer
+problem fails there rather than appearing as an RPC difference.
+
 ## What is compared
 
 Harness: `test/functional/omni_rpc_differential.py`, driven by
