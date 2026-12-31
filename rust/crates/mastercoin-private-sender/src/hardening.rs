@@ -999,9 +999,61 @@ impl Wallet {
         chain_leaves: &[[u8; 32]],
         spent_nullifiers: &[[u8; 32]],
     ) -> (usize, usize, usize) {
+        self.reconcile_inner(chain_leaves, spent_nullifiers, None)
+    }
+
+    /// Reconcile with an authoritative canonical next-shield-nonce map
+    /// (e.g. from a WAL). Use when the wallet has no tracked shield outputs
+    /// for a recorded nonce; the plain form then keeps that nonce
+    /// fail-closed instead of guessing from leaves alone.
+    pub fn reconcile_chain_leaves_with_next_nonces(
+        &mut self,
+        chain_leaves: &[[u8; 32]],
+        spent_nullifiers: &[[u8; 32]],
+        next_nonces: &std::collections::BTreeMap<[u8; 33], u64>,
+    ) -> (usize, usize, usize) {
+        self.reconcile_inner(chain_leaves, spent_nullifiers, Some(next_nonces))
+    }
+
+    fn reconcile_inner(
+        &mut self,
+        chain_leaves: &[[u8; 32]],
+        spent_nullifiers: &[[u8; 32]],
+        authoritative_next: Option<&std::collections::BTreeMap<[u8; 33], u64>>,
+    ) -> (usize, usize, usize) {
         let spent_set: std::collections::BTreeSet<[u8; 32]> =
             spent_nullifiers.iter().copied().collect();
         self.canonical_nullifiers = spent_set.clone();
+        // Drop/lower stale shield-nonce replay state (DeepSeek #1044): a
+        // recorded next nonce is lowered only when every nonce below it is
+        // tracked in `canonical_shield_outputs` and its output pair is no
+        // longer in `chain_leaves`; otherwise it is kept fail-closed. A
+        // nonce whose pair remains on chain is never lowered.
+        {
+            let chain_set: std::collections::BTreeSet<[u8; 32]> = chain_leaves.iter().copied().collect();
+            let present = |cms: &[[u8; 32]; 2]| chain_set.contains(&cms[0]) && chain_set.contains(&cms[1]);
+            if let Some(map) = authoritative_next {
+                self.canonical_next_shield_nonces = map.clone();
+                if let Ok(own) = self.btc_key() {
+                    self.shield_nonce = map.get(&own.compressed_pubkey()).copied().unwrap_or(0);
+                }
+            } else {
+                let lowered_next = |wallet: &Self, acct: &[u8; 33], next: u64| -> Option<u64> {
+                    if next == 0 || !(0..next).all(|n| wallet.canonical_shield_outputs.contains_key(&(*acct, n))) { return None; }
+                    Some((0..next).rev().find(|n| present(&wallet.canonical_shield_outputs[&(*acct, *n)])).map(|m| m + 1).unwrap_or(0))
+                };
+                let mut new_map = std::collections::BTreeMap::new();
+                for (acct, &next) in &self.canonical_next_shield_nonces {
+                    match lowered_next(self, acct, next) { Some(0) => {}, Some(v) => { new_map.insert(*acct, v); }, None => { new_map.insert(*acct, next); } }
+                }
+                self.canonical_next_shield_nonces = new_map;
+                if let Ok(own) = self.btc_key() {
+                    let acct = own.compressed_pubkey();
+                    if let Some(v) = lowered_next(self, &acct, self.shield_nonce) { self.shield_nonce = v; }
+                }
+            }
+            self.canonical_shield_outputs.retain(|_, cms| present(cms));
+        }
         self.speculative_nullifiers.clear();
         self.speculative_shield_auths.clear();
         self.pending_leaves.clear();
@@ -1777,6 +1829,56 @@ mod tests {
             "canonically consumed shield nonce must be refused after WAL sync"
         );
         assert_eq!(bob2.unspent_balance(ASSET_MSC), 0);
+    }
+
+    #[test]
+    fn regression_deepseek_reconcile_reorg_shield_nonce_retry() {
+        let net = LedgerNetwork::Regtest;
+        let mut alice = Wallet::generate(net);
+        let alice_seed = *alice.seed_bytes();
+        let alice_acct = alice.btc_key().unwrap().compressed_pubkey();
+        let mut bob = Wallet::generate(net);
+        let bob_addr = bob.private_address(); let bob_vpk = bob.viewing_pubkey();
+        let mut pool = Pool::new(net);
+        let s1 = alice.prepare_with_memos(PrivateDeltaMode::Shield, ASSET_MSC, 50, Some(&bob_addr), Some(&bob_vpk), None).expect("s1");
+        assert_eq!(pool.apply_wire(&wire::encode(net, &s1.pt), Some([0xd1u8; 36])), MCPT_OK);
+        alice.apply_prepared(&s1);
+        assert_eq!(alice.shield_nonce, 1);
+        bob.sync_from_wal(&pool.snapshot()).expect("bob wal sync");
+        assert_eq!(bob.canonical_next_shield_nonces.get(&alice_acct), Some(&1));
+        // Alice's own nonce: still-canonical keeps it, reorged-out drops it.
+        alice.reconcile_chain_leaves(&s1.pt.statement.new_commitments.to_vec(), &[]);
+        assert_eq!(alice.shield_nonce, 1, "nonce still canonical must not be reusable");
+        // Reorg: shield leaves gone. Reconcile (not WAL sync) must clear stale replay state.
+        bob.reconcile_chain_leaves(&[], &[]);
+        assert_eq!(bob.canonical_next_shield_nonces.get(&alice_acct), None, "stale canonical next nonce must be dropped after reorg reconcile");
+        alice.reconcile_chain_leaves(&[], &[]);
+        assert_eq!(alice.shield_nonce, 0, "own reorged shield nonce must be reusable");
+        let retry_wallet = Wallet::from_seed_for_test(net, alice_seed);
+        let s2 = retry_wallet.prepare_with_memos(PrivateDeltaMode::Shield, ASSET_MSC, 50, Some(&bob_addr), Some(&bob_vpk), None).expect("retry");
+        assert_eq!(s2.pt.shield_auth.as_ref().unwrap().nonce, 0);
+        assert_eq!(bob.scan_transfer(&s2.pt).unwrap(), 1, "legitimate nonce-0 retry must be scanned after reconcile");
+    }
+
+    #[test]
+    fn regression_deepseek_reconcile_keeps_still_canonical_shield_nonce() {
+        let net = LedgerNetwork::Regtest;
+        let mut alice = Wallet::generate(net);
+        let alice_seed = *alice.seed_bytes();
+        let alice_acct = alice.btc_key().unwrap().compressed_pubkey();
+        let mut bob = Wallet::generate(net);
+        let bob_addr = bob.private_address(); let bob_vpk = bob.viewing_pubkey();
+        let mut pool = Pool::new(net);
+        let s1 = alice.prepare_with_memos(PrivateDeltaMode::Shield, ASSET_MSC, 50, Some(&bob_addr), Some(&bob_vpk), None).expect("s1");
+        assert_eq!(pool.apply_wire(&wire::encode(net, &s1.pt), Some([0xd2u8; 36])), MCPT_OK);
+        alice.apply_prepared(&s1);
+        bob.sync_from_wal(&pool.snapshot()).expect("bob wal sync");
+        bob.reconcile_chain_leaves(&s1.pt.statement.new_commitments.to_vec(), &[]);
+        assert_eq!(bob.canonical_next_shield_nonces.get(&alice_acct), Some(&1), "still-canonical nonce must stay replay-protected");
+        let replay_wallet = Wallet::from_seed_for_test(net, alice_seed);
+        let replay = replay_wallet.prepare_with_memos(PrivateDeltaMode::Shield, ASSET_MSC, 50, Some(&bob_addr), Some(&bob_vpk), None).expect("replay");
+        assert_eq!(replay.pt.shield_auth.as_ref().unwrap().nonce, 0);
+        assert_eq!(bob.scan_transfer(&replay.pt).unwrap(), 0, "nonce still consumed on reconciled chain must be refused");
     }
 
     /// Regression (Gemini B-3): an unfunded scanned Shield must stay out of

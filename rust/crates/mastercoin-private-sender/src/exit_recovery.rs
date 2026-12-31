@@ -21,7 +21,8 @@ use std::collections::BTreeSet;
 
 use mastercoin_consensus_ffi::wire;
 use mastercoin_ledger_core::{
-    extract_private_pool_sync_from_wal, LedgerNetwork, PrivateDeltaMode, NOTE_TREE_CAPACITY,
+    extract_private_pool_sync_from_wal, LedgerNetwork, PrivateDeltaMode, WalRecord,
+    NOTE_TREE_CAPACITY,
 };
 use mastercoin_shielded::zeroize::{ct_eq_bytes, zeroize_bytes};
 use mastercoin_stark::poseidon2::hash_nullifier;
@@ -299,6 +300,10 @@ pub fn sync_wallet_from_wal(wallet: &mut Wallet, wal_bytes: &[u8]) -> SResult<Wa
     wallet.speculative_nullifiers.clear();
     wallet.speculative_shield_auths.clear();
     wallet.canonical_next_shield_nonces = sync.next_nonces.clone();
+    // Record which shield output pair justified each canonical nonce so a
+    // later `reconcile_chain_leaves` (which has no WAL) can tell a reorged
+    // shield from one still on chain. Replaces, never unions.
+    wallet.canonical_shield_outputs = shield_outputs_from_wal(wal_bytes);
     Ok(WalSyncSummary {
         leaf_count: summary.leaf_count,
         unspent_notes: summary.unspent_notes,
@@ -306,6 +311,26 @@ pub fn sync_wallet_from_wal(wallet: &mut Wallet, wal_bytes: &[u8]) -> SResult<Wa
         exit_only_mode: summary.exit_only_mode,
         terminal_drain_mode: summary.terminal_drain_mode,
     })
+}
+
+fn shield_outputs_from_wal(wal_bytes: &[u8]) -> std::collections::BTreeMap<([u8; 33], u64), [[u8; 32]; 2]> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut offset = 0usize;
+    while offset < wal_bytes.len() {
+        let Ok((record, used)) = WalRecord::decode(&wal_bytes[offset..]) else { break };
+        if used == 0 { break; }
+        match record {
+            WalRecord::PrivateTransferApplied { mode, bound_account, new_commitments, shield_nonce, .. } if mode == PrivateDeltaMode::Shield => {
+                if let (Some(from), Some(nonce)) = (bound_account, shield_nonce) { out.insert((from, nonce), new_commitments); }
+            }
+            WalRecord::PrivateBatchApplied { entries, .. } => {
+                for e in entries { if e.mode == PrivateDeltaMode::Shield { if let (Some(from), Some(nonce)) = (e.bound_account, e.shield_nonce) { out.insert((from, nonce), e.new_commitments); } } }
+            }
+            _ => {}
+        }
+        offset += used;
+    }
+    out
 }
 
 /// Reconstruct a complete, exit-ready [`Wallet`] from ONLY the 32-byte master
@@ -359,6 +384,7 @@ pub fn recover_wallet_from_seed_and_wires(
                 if next > *entry {
                     *entry = next;
                 }
+                wallet.canonical_shield_outputs.insert((auth.from, auth.nonce), st.new_commitments);
                 if auth.from == my_acct && next > wallet.shield_nonce {
                     wallet.shield_nonce = next;
                 }

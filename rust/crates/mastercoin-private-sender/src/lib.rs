@@ -172,6 +172,11 @@ pub struct Wallet {
     /// Scanning refuses any `Shield` with `nonce < next[from]`, even if
     /// this wallet never scanned the shield that consumed the nonce.
     pub canonical_next_shield_nonces: std::collections::BTreeMap<[u8; 33], u64>,
+    /// Shield output pairs that justified a shield nonce, keyed by `(from, nonce)`.
+    /// Populated from canonical WAL sync, seed recovery, and locally applied
+    /// shields. `reconcile_chain_leaves` can only lower a recorded next nonce
+    /// when every nonce below it is tracked here (fail-closed otherwise).
+    pub canonical_shield_outputs: std::collections::BTreeMap<([u8; 33], u64), [[u8; 32]; 2]>,
     /// `(from, nonce)` pairs from speculative local acceptances only.
     pub speculative_shield_auths: std::collections::BTreeSet<([u8; 33], u64)>,
     /// Commitments from standalone scanned transfers that have not been
@@ -230,6 +235,7 @@ impl Wallet {
             canonical_nullifiers: Default::default(),
             speculative_nullifiers: Default::default(),
             canonical_next_shield_nonces: Default::default(),
+            canonical_shield_outputs: Default::default(),
             speculative_shield_auths: Default::default(),
             pending_leaves: Vec::new(),
             pending_notes: Vec::new(),
@@ -349,6 +355,7 @@ impl Wallet {
         for nf in &self.speculative_nullifiers { s.push_str(&format!("spec_nullifier={}\n", hex::encode(nf))); }
         for (from, nonce) in &self.speculative_shield_auths { s.push_str(&format!("spec_shield={},{}\n", hex::encode(from), nonce)); }
         for (from, next) in &self.canonical_next_shield_nonces { s.push_str(&format!("next_shield_nonce={},{}\n", hex::encode(from), next)); }
+        for ((from, nonce), cms) in &self.canonical_shield_outputs { s.push_str(&format!("shield_output={},{},{},{}\n", hex::encode(from), nonce, hex::encode(&cms[0]), hex::encode(&cms[1]))); }
         s
     }
     pub(crate) fn parse_plaintext(text: &str) -> SResult<Wallet> {
@@ -388,6 +395,7 @@ impl Wallet {
         let mut speculative_nullifiers = std::collections::BTreeSet::new();
         let mut speculative_shield_auths = std::collections::BTreeSet::new();
         let mut canonical_next_shield_nonces = std::collections::BTreeMap::new();
+        let mut canonical_shield_outputs = std::collections::BTreeMap::new();
         for line in text.lines() {
             let (k, v) = line.split_once('=').ok_or("corrupt wallet line")?;
             match k {
@@ -410,6 +418,7 @@ impl Wallet {
                 "seen_nullifier" | "spec_nullifier" => { let b = hex::decode(v).map_err(|_| "bad seen nullifier")?; speculative_nullifiers.insert(<[u8; 32]>::try_from(&b[..]).map_err(|_| "bad seen nullifier")?); }
                 "seen_shield" | "spec_shield" => { speculative_shield_auths.insert(parse_acct_nonce(v, "seen shield")?); }
                 "next_shield_nonce" => { let (acct, next) = parse_acct_nonce(v, "next shield nonce")?; canonical_next_shield_nonces.insert(acct, next); }
+                "shield_output" => { let p: Vec<&str> = v.split(',').collect(); if p.len() != 4 { return Err("bad shield output".into()); } let acct_b = hex::decode(p[0]).map_err(|_| "bad shield output")?; let acct = <[u8; 33]>::try_from(&acct_b[..]).map_err(|_| "bad shield output")?; let nonce: u64 = p[1].parse().map_err(|_| "bad shield output")?; let c0 = hex::decode(p[2]).map_err(|_| "bad shield output")?; let c1 = hex::decode(p[3]).map_err(|_| "bad shield output")?; canonical_shield_outputs.insert((acct, nonce), [<[u8; 32]>::try_from(&c0[..]).map_err(|_| "bad shield output")?, <[u8; 32]>::try_from(&c1[..]).map_err(|_| "bad shield output")?]); }
                 _ => return Err(format!("unknown wallet key {k}")),
             }
         }
@@ -425,6 +434,7 @@ impl Wallet {
             canonical_nullifiers: Default::default(),
             speculative_nullifiers,
             canonical_next_shield_nonces,
+            canonical_shield_outputs,
             speculative_shield_auths,
             pending_leaves,
             pending_notes,
@@ -908,7 +918,10 @@ impl Wallet {
                 self.terminal_drain_mode = true;
             }
         }
-        if p.shield { self.shield_nonce += 1; }
+        if p.shield {
+            if let Some(auth) = &p.pt.shield_auth { self.canonical_shield_outputs.insert((auth.from, auth.nonce), p.pt.statement.new_commitments); }
+            self.shield_nonce += 1;
+        }
     }
     pub fn packet(&self, p: &Prepared) -> SResult<String> {
         let salt = p.recipient_salt.ok_or("no recipient note to export")?;
