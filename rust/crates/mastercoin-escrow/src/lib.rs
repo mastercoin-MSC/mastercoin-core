@@ -13,6 +13,7 @@
 //!   `TradeSettlementMode` for direct payments, cold-start free samples, and optional
 //!   insured escrows (§1.7–§1.7.1 / issue #70)
 
+pub mod btc_escrow;
 pub mod commerce_link;
 pub mod commercial_desk;
 pub mod digital_goods;
