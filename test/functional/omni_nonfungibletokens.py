@@ -47,12 +47,12 @@ class OmniNonFungibleTokensTest(BitcoinTestFramework):
         txid = self.nodes[0].omni_sendgrant(token_address, "", property_id, "100", "")
         self.generatetoaddress(self.nodes[0], 1, token_address)
 
-        # Send tokens out of range start
+        # Send tokens out of range start (rejected upfront by RequireSaneNonFungibleRange)
         try:
             self.nodes[0].omni_sendnonfungible(token_address, destination_address, property_id, 0, 10)
         except JSONRPCException as e:
             errorString = e.error['message']
-        assert("Sender does not own the range" in errorString)
+        assert("Unique range start value must not be zero or negative" in errorString)
         errorString = ""
 
         # Send tokens out of range end
