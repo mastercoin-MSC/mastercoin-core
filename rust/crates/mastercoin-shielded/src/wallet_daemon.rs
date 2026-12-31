@@ -39,7 +39,7 @@ use crate::subaddress::{
     encrypt_subaddress_note_envelope, encrypt_subaddress_note_envelope_padded,
     uniform_subaddress_padded_len, ShieldedNetwork,
     ShieldedSubaddress, SubaddressIndex, SubaddressViewKey, SubaddressWallet,
-    ENV_VERSION_SUBADDR_V3,
+    ENV_VERSION_SUBADDR_V3, MAX_LOOKAHEAD_ENTRIES,
 };
 use crate::wallet_store::WalletSubaddressState;
 use crate::timing::{
@@ -1132,6 +1132,12 @@ impl ShieldedWallet {
                 None
             }
         };
+        {
+            let sub_w = self.subaddresses.as_ref().ok_or_else(|| "subaddress wallet unavailable".to_string())?;
+            if !sub_w.is_registered_index(index) && sub_w.registered_subaddress_count() >= MAX_LOOKAHEAD_ENTRIES {
+                return Err(format!("subaddress lookahead table reached max cap ({MAX_LOOKAHEAD_ENTRIES})"));
+            }
+        }
         let candidate = self.candidate_state_with_issued(index, next_after)?;
         self.persist_state_to_wallet_file(&candidate)?;
         let sub_w = self
@@ -1163,6 +1169,12 @@ impl ShieldedWallet {
             .minor
             .checked_add(1)
             .ok_or_else(|| format!("subaddress index overflow on account {account}"))?;
+        {
+            let sub_w = self.subaddresses.as_ref().ok_or_else(|| "subaddress wallet unavailable".to_string())?;
+            if !sub_w.is_registered_index(idx) && sub_w.registered_subaddress_count() >= MAX_LOOKAHEAD_ENTRIES {
+                return Err(format!("subaddress lookahead table reached max cap ({MAX_LOOKAHEAD_ENTRIES})"));
+            }
+        }
         let candidate = self.candidate_state_with_issued(idx, Some(next_after))?;
         self.persist_state_to_wallet_file(&candidate)?;
         let sub_w = self

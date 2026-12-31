@@ -173,10 +173,34 @@ fn single_sparse_high_index_is_not_prefix_expanded() {
     assert_eq!(w.subaddress_persistence_state().issued, vec![(0, 100_000)]);
 }
 
-// Malformed / hostile inputs fail closed without mutating wallet state:
-// tampered v3 bytes are rejected, and an un-restorable proven prefix
-// (past the scan-table ceiling) is an explicit error, not a partial
-// restore.
+// Malformed inputs fail closed; an oversized inferred prefix opens
+// with the recorded indices only, never fabricated ones.
+#[test]
+fn sparse_two_suffix_decrypts_without_fabricated_prefix() {
+    let seed = [0x87u8; 32];
+    let state = WalletSubaddressState { next_minor_by_account: vec![(0, 200_001)], issued: vec![(0, 200_000), (0, 199_999)] };
+    let raw = encrypt_wallet_bytes_with_state(&seed, "127.0.0.1:18700", "correct-horse-1", 100, &state).unwrap();
+    let stored = decrypt_wallet_bytes(&raw, "correct-horse-1").expect("decryption must succeed");
+    assert_eq!(stored.subaddress_state.issued, vec![(0, 199_999), (0, 200_000)]);
+    let w = ShieldedWallet::from_stored_wallet(&stored, "127.0.0.1:18700").unwrap();
+    assert_eq!(w.subaddress_persistence_state().issued, vec![(0, 199_999), (0, 200_000)]);
+}
+
+#[test]
+fn recovered_sparse_wallet_issues_one_and_reloads() {
+    let seed = [0x88u8; 32];
+    let state = WalletSubaddressState { next_minor_by_account: vec![(0, 100_001)], issued: vec![(0, 100_000)] };
+    let raw = encrypt_wallet_bytes_with_state(&seed, "127.0.0.1:18700", "correct-horse-1", 100, &state).unwrap();
+    let stored = decrypt_wallet_bytes(&raw, "correct-horse-1").unwrap();
+    let mut w = ShieldedWallet::from_stored_wallet(&stored, "127.0.0.1:18700").unwrap();
+    let (idx, _) = w.next_receiving_subaddress(0).unwrap();
+    assert_eq!(idx, SubaddressIndex::new(0, 100_001));
+    let persisted = w.subaddress_persistence_state();
+    let raw2 = encrypt_wallet_bytes_with_state(&seed, "127.0.0.1:18700", "correct-horse-1", 100, &persisted).unwrap();
+    let reloaded = decrypt_wallet_bytes(&raw2, "correct-horse-1").expect("reload must decrypt");
+    assert_eq!(reloaded.subaddress_state.issued, vec![(0, 100_000), (0, 100_001)]);
+}
+
 #[test]
 fn tampered_v3_and_over_capacity_prefix_fail_closed() {
     let seed = [0x85u8; 32];
@@ -194,19 +218,13 @@ fn tampered_v3_and_over_capacity_prefix_fail_closed() {
     tampered[last] ^= 0x01;
     assert!(decrypt_wallet_bytes(&tampered, "correct-horse-1").is_err());
 
-    // Proven sequential prefix of ~200k exceeds the restorable ceiling:
-    // restore must error before registering or issuing anything.
+    // Oversized inferred prefix: restore opens with recorded tail only.
     let mut sub_w = SubaddressWallet::from_seed(&seed).unwrap();
-    let before = sub_w.registered_subaddress_count();
     let tail: Vec<SubaddressIndex> =
         (199_001..=200_000u32).map(|m| SubaddressIndex::new(0, m)).collect();
-    let err = sub_w
-        .restore_persisted_state(&[(0, 200_001)], &tail)
-        .expect_err("over-capacity prefix must fail closed");
-    assert!(err.contains("maximum"), "got: {err}");
-    assert_eq!(sub_w.registered_subaddress_count(), before);
-    assert!(sub_w.issued_indices().is_empty());
-    assert!(sub_w.next_minor_by_account().is_empty());
+    sub_w.restore_persisted_state(&[(0, 200_001)], &tail).unwrap();
+    assert_eq!(sub_w.issued_indices(), tail);
+    assert_eq!(sub_w.next_minor_by_account(), vec![(0, 200_001)]);
 }
 
 // Catalog migration must refuse (leaving the catalog untouched) rather

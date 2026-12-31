@@ -209,10 +209,14 @@ fn effective_issued_for_restore(
             .checked_add((end as u64) - (start as u64) + 1)
             .ok_or_else(|| "persisted subaddress state overflow".to_string())?;
     }
-    if missing_total > MAX_LOOKAHEAD_ENTRIES as u64 {
-        return Err(format!(
-            "persisted issued subaddresses exceed maximum restorable size ({MAX_LOOKAHEAD_ENTRIES})"
-        ));
+    // Ambiguous or oversized inference: keep only the recorded issued
+    // set so the wallet still opens (see wallet_store). Never expand
+    // beyond the persistable cap, which already reserves the 200
+    // default-lookahead scan entries.
+    if missing_total.saturating_add(issued.len() as u64)
+        > crate::wallet_store::MAX_EXPANDED_ISSUED_SUBADDRESSES as u64
+    {
+        return Ok(issued.iter().copied().collect());
     }
     let mut effective: BTreeSet<SubaddressIndex> = issued.iter().copied().collect();
     for (major, start, end) in missing {
@@ -897,6 +901,10 @@ impl SubaddressViewKey {
         self.account_watermarks.iter().map(|(k, v)| (*k, *v)).collect()
     }
 
+    pub fn is_registered(&self, index: SubaddressIndex) -> bool {
+        self.key_id_index.values().any(|v| v.contains(&index))
+    }
+
     /// Every registered `(major, minor)` index, sorted.
     pub fn registered_indices(&self) -> Vec<SubaddressIndex> {
         let mut out: Vec<SubaddressIndex> =
@@ -1473,6 +1481,10 @@ impl SubaddressWallet {
         index: SubaddressIndex,
     ) -> Result<ShieldedSubaddress, String> {
         self.view.derive_subaddress(index)
+    }
+
+    pub fn is_registered_index(&self, index: SubaddressIndex) -> bool {
+        self.view.is_registered(index)
     }
 
     /// Whether `index` has already been explicitly issued.

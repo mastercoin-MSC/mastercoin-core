@@ -54,11 +54,18 @@ pub const MAX_PERSISTED_ISSUED_SUBADDRESSES: usize = 4_096;
 /// inside [`MAX_WALLET_FILE_BYTES`] together with the account table).
 pub const MAX_PERSISTED_ISSUED_RANGES: usize = 4_096;
 /// Cap on the total issued subaddresses after expanding version 3 ranges
-/// (or restoring a legacy truncated sequential prefix). Matches the scan
-/// table ceiling `MAX_LOOKAHEAD_ENTRIES` in `subaddress.rs`: an issued
-/// address the wallet could not even register for scanning must fail
-/// closed on load/issuance, never be silently dropped.
-pub const MAX_EXPANDED_ISSUED_SUBADDRESSES: usize = 100_000;
+/// (or restoring a legacy truncated sequential prefix). This is the scan
+/// table ceiling `MAX_LOOKAHEAD_ENTRIES` (100_000) in `subaddress.rs`
+/// minus the 200 default-lookahead entries (4 accounts x 50 minors) a
+/// fresh `SubaddressViewKey` always registers, so every state accepted
+/// here can also be restored into the scan table.
+pub const MAX_EXPANDED_ISSUED_SUBADDRESSES: usize = 99_800;
+/// Minimum contiguous retained suffix (ending at `next_minor - 1`) that
+/// can prove a legacy sequential prefix was truncated. Legacy writers
+/// retained at least 1,024 entries (the old display cap; the v2 format
+/// cap retained 4,096), so a shorter suffix -- e.g. two adjacent sparse
+/// indices -- is ambiguous and proves nothing.
+pub const MIN_LEGACY_TRUNCATED_SUFFIX: u32 = 1_024;
 pub const DEFAULT_KDF_ROUNDS: u32 = 100_000;
 /// Upper bound on KDF iterations accepted when decrypting untrusted `.mcw` files (CPU DoS guard).
 pub const MAX_KDF_ROUNDS: u32 = 5_000_000;
@@ -144,7 +151,7 @@ pub(crate) fn legacy_sequential_missing_ranges(
             start -= 1;
         }
         let suffix_len = next - start;
-        if suffix_len < 2 || start <= 1 {
+        if suffix_len < MIN_LEGACY_TRUNCATED_SUFFIX || start <= 1 {
             continue;
         }
         missing.push((major, 1, start - 1));
@@ -161,10 +168,12 @@ fn ranges_total_len(ranges: &[(u32, u32, u32)]) -> Option<u64> {
 }
 
 /// Expand a legacy state with the sequential prefix it provably issued
-/// (see [`legacy_sequential_missing_ranges`]). Fails closed if the
-/// restored total would exceed [`MAX_EXPANDED_ISSUED_SUBADDRESSES`], so a
-/// hostile or unrepresentable file is rejected whole rather than partly
-/// restored.
+/// (see [`legacy_sequential_missing_ranges`]). If the inferred total
+/// would exceed [`MAX_EXPANDED_ISSUED_SUBADDRESSES`], the recorded
+/// issued set is kept as-is instead of failing: an oversized or
+/// ambiguous inference must never make a wallet undecryptable. The
+/// tradeoff is that a genuinely truncated wallet past the cap opens
+/// with only its recorded indices rather than the full prefix.
 fn expand_legacy_sequential_state(
     state: &WalletSubaddressState,
 ) -> Result<WalletSubaddressState, String> {
@@ -177,9 +186,7 @@ fn expand_legacy_sequential_state(
     if (state.issued.len() as u64).saturating_add(missing_len)
         > MAX_EXPANDED_ISSUED_SUBADDRESSES as u64
     {
-        return Err(format!(
-            "legacy wallet issued-subaddress state exceeds maximum restorable size ({MAX_EXPANDED_ISSUED_SUBADDRESSES})"
-        ));
+        return Ok(state.clone());
     }
     let mut issued: std::collections::BTreeSet<(u32, u32)> =
         state.issued.iter().copied().collect();
@@ -1316,6 +1323,22 @@ mod tests {
                 "malformed v3 trailer '{name}' must fail closed"
             );
         }
+    }
+
+    #[test]
+    fn two_sparse_suffix_does_not_fabricate_prefix_or_brick_decrypt() {
+        // DeepSeek regression: next=200001, issued={(0,200000),(0,199999)}.
+        let seed = [0x91u8; 32];
+        let state = WalletSubaddressState {
+            next_minor_by_account: vec![(0, 200_001)],
+            issued: vec![(0, 200_000), (0, 199_999)],
+        };
+        let raw = encrypt_wallet_bytes_with_state(&seed, "127.0.0.1:18700", "correct-horse-1", 100, &state).unwrap();
+        let loaded = decrypt_wallet_bytes(&raw, "correct-horse-1")
+            .expect("two-element sparse suffix must not brick decryption");
+        assert_eq!(loaded.subaddress_state.issued, vec![(0, 199_999), (0, 200_000)]);
+        assert_eq!(loaded.subaddress_state.next_minor_by_account, vec![(0, 200_001)]);
+        assert_eq!(MAX_EXPANDED_ISSUED_SUBADDRESSES + 200, 100_000);
     }
 
     #[test]
