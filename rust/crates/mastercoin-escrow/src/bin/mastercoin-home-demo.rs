@@ -16,12 +16,16 @@ use mastercoin_escrow::{
 };
 use mastercoin_tx::crypto::SecretKey;
 use mastercoin_wire::address::Network;
-use mastercoin_wire::ductor_anchor::DuctorL1Anchor;
+use mastercoin_wire::ductor_anchor::{ductor_merkle_root, ductor_profile_digest, DuctorL1Anchor};
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::hex;
 use mastercoin_wire::tx::Transaction;
 
 const MAX_FILE_BYTES: usize = 1_048_576;
+
+/// Distinct DCAN profile for an anchor whose Merkle tree commits to both
+/// the warranty passport chain hashes and the installation record document.
+const INSTALLATION_PASSPORT_PROFILE: &str = "mastercoin-installation-passport/v1";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -63,10 +67,10 @@ fn print_usage() {
          \x20 vault-create --vault FILE --vault-id ID --controller-pubkey HEX66\n\
          \x20 title-transfer --vault FILE --controller-key FILE --new-controller HEX66 --price N --sale-unix UNIX\n\
          \x20 title-hold --vault FILE --hold-id ID --reason TEXT --placed-by HEX66 [--placed-unix UNIX]\n\
-         \x20 anchor-payload --passport FILE --epoch-seq N\n\
+         \x20 anchor-payload --passport FILE --epoch-seq N [--record-file FILE --record-salt HEX64]\n\
          \x20 export --passport FILE --out FILE\n\
          \x20 export --vault FILE --controller-key FILE --out FILE\n\
-         \x20 verify --attestation FILE [--op-return HEX | --anchor-tx HEX | --anchor-payload HEX]\n\
+         \x20 verify --attestation FILE [--op-return HEX | --anchor-tx HEX | --anchor-payload HEX] [--record-file FILE --record-salt HEX64]\n\
          \x20 verify-title --attestation FILE"
     );
 }
@@ -915,19 +919,80 @@ fn cmd_title_hold(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Domain-separated document commitment, byte-for-byte with
+/// `doc_vault_anchor.py`: SHA-256("mastercoin-doc-vault/v1" || 0x00 ||
+/// SHA-256(record bytes) || salt[32]). Returns (file_sha256_hex, commitment_hex).
+fn document_commitment(record_path: &str, salt_hex: &str) -> Result<(String, String), String> {
+    let salt = parse_bytes32(salt_hex.trim(), "--record-salt")?;
+    let bytes = read_capped(record_path)?;
+    let file_sha = sha256(&bytes);
+    let mut pre = Vec::with_capacity(24 + 1 + 32 + 32);
+    pre.extend_from_slice(b"mastercoin-doc-vault/v1");
+    pre.push(0);
+    pre.extend_from_slice(&file_sha);
+    pre.extend_from_slice(&salt);
+    Ok((hex::encode(&file_sha), hex::encode(&sha256(&pre))))
+}
+
+fn record_args<'a>(flags: &'a BTreeMap<String, String>) -> Result<Option<(&'a str, &'a str)>, String> {
+    match (flags.get("--record-file"), flags.get("--record-salt")) {
+        (Some(f), Some(s)) => Ok(Some((f.as_str(), s.as_str()))),
+        (None, None) => Ok(None),
+        _ => Err("specify both --record-file and --record-salt (or neither)".into()),
+    }
+}
+
+/// Combined anchor: Merkle tree over the passport chain hashes plus the
+/// document commitment as the final leaf, under the installation profile.
+/// With no warranties the tree has the single document leaf, so a newly
+/// created installation can be anchored before any warranty is issued.
+fn combined_anchor(
+    chain_hashes: &[String],
+    epoch_seq: u64,
+    record_path: &str,
+    salt_hex: &str,
+) -> Result<(DuctorL1Anchor, String, String), String> {
+    let (file_sha, commitment) = document_commitment(record_path, salt_hex)?;
+    let mut leaves: Vec<String> = chain_hashes.to_vec();
+    leaves.push(commitment.clone());
+    let refs: Vec<&str> = leaves.iter().map(String::as_str).collect();
+    let root = ductor_merkle_root(&refs).map_err(|e| e.to_string())?;
+    let anchor = DuctorL1Anchor {
+        epoch_seq,
+        entry_count: leaves.len() as u32,
+        merkle_root: root,
+        profile_digest: ductor_profile_digest(INSTALLATION_PASSPORT_PROFILE),
+    };
+    anchor.validate().map_err(|e| e.to_string())?;
+    Ok((anchor, file_sha, commitment))
+}
+
 fn cmd_anchor_payload(args: &[String]) -> Result<(), String> {
-    let flags = parse_flags(args, &["--passport", "--epoch-seq"])?;
+    let flags = parse_flags(args, &["--passport", "--epoch-seq", "--record-file", "--record-salt"])?;
     let st = load_passport(req(&flags, "--passport")?)?;
     let epoch_seq = req_u64(&flags, "--epoch-seq")?;
-    let anchor = st.passport.seal_dcan_anchor(epoch_seq).map_err(|e| e.to_string())?;
+    let (anchor, profile, doc) = match record_args(&flags)? {
+        Some((file, salt)) => {
+            let (a, file_sha, commitment) = combined_anchor(&st.passport.chain_hashes, epoch_seq, file, salt)?;
+            (a, INSTALLATION_PASSPORT_PROFILE, Some((file_sha, commitment)))
+        }
+        None => (st.passport.seal_dcan_anchor(epoch_seq).map_err(|e| e.to_string())?,
+                 WARRANTY_PASSPORT_DCAN_PROFILE, None),
+    };
     let payload = anchor.encode().map_err(|e| e.to_string())?;
     let op_return = anchor.to_op_return_script().map_err(|e| e.to_string())?;
+    let doc_json = match &doc {
+        Some((file_sha, commitment)) => format!(
+            ",\"record_file_sha256\":{},\"document_commitment\":{}",
+            q(file_sha), q(commitment)),
+        None => String::new(),
+    };
     println!(
-        "{{\"epoch_seq\":{},\"entry_count\":{},\"merkle_root\":{},\"profile\":{},\"profile_digest\":{},\"dcan_payload_hex\":{},\"op_return_hex\":{},\"mastercoin_tx_args\":{}}}",
+        "{{\"epoch_seq\":{},\"entry_count\":{},\"merkle_root\":{},\"profile\":{},\"profile_digest\":{},\"dcan_payload_hex\":{},\"op_return_hex\":{},\"mastercoin_tx_args\":{}{}}}",
         anchor.epoch_seq,
         anchor.entry_count,
         q(&hex::encode(&(anchor.merkle_root))),
-        q(WARRANTY_PASSPORT_DCAN_PROFILE),
+        q(profile),
         q(&hex::encode(&(anchor.profile_digest))),
         q(&hex::encode(&payload)),
         q(&hex::encode(&op_return)),
@@ -936,8 +1001,9 @@ fn cmd_anchor_payload(args: &[String]) -> Result<(), String> {
             anchor.epoch_seq,
             anchor.entry_count,
             hex::encode(&(anchor.merkle_root)),
-            WARRANTY_PASSPORT_DCAN_PROFILE,
+            profile,
         )),
+        doc_json,
     );
     Ok(())
 }
@@ -1146,7 +1212,7 @@ fn cmd_export(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_verify(args: &[String]) -> Result<(), String> {
-    let flags = parse_flags(args, &["--attestation", "--op-return", "--anchor-tx", "--anchor-payload"])?;
+    let flags = parse_flags(args, &["--attestation", "--op-return", "--anchor-tx", "--anchor-payload", "--record-file", "--record-salt"])?;
     let text = read_text(req(&flags, "--attestation")?)?;
     let att = attestation_from_json(&text)?;
     let anchor = match (
@@ -1174,6 +1240,32 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
         (None, None, None) => None,
         _ => return Err("specify at most one of --op-return, --anchor-tx, --anchor-payload".into()),
     };
+    let doc = record_args(&flags)?;
+    if let Some((file, salt)) = doc {
+        // Combined verification: recompute the passport chain from the
+        // attestation itself, recompute the document commitment from the
+        // actual record bytes, and require the anchor to commit to both
+        // under the installation profile. A passport-only anchor (profile
+        // downgrade), a wrong document, or a wrong salt all fail here.
+        let anchor = anchor.as_ref().ok_or(
+            "--record-file/--record-salt require an anchor (--op-return, --anchor-tx, or --anchor-payload)")?;
+        att.verify(None).map_err(|e| format!("verification failed: {e}"))?;
+        let (expected, _file_sha, commitment) = combined_anchor(&att.chain_hashes, anchor.epoch_seq, file, salt)?;
+        anchor.validate().map_err(|e| format!("invalid DCAN anchor: {e}"))?;
+        if anchor.profile_digest != ductor_profile_digest(INSTALLATION_PASSPORT_PROFILE) {
+            return Err("verification failed: anchor profile is not mastercoin-installation-passport/v1 (passport-only anchor does not commit to the installation record)".into());
+        }
+        if anchor.entry_count != expected.entry_count {
+            return Err(format!(
+                "verification failed: anchor entry_count {} != passport chain hashes + document {}",
+                anchor.entry_count, expected.entry_count));
+        }
+        if anchor.merkle_root != expected.merkle_root {
+            return Err("verification failed: anchor merkle root does not match passport chain hashes plus installation record commitment".into());
+        }
+        println!("{{\"status\":\"verified\",\"property_ref\":{},\"warranties\":{},\"transfers\":{},\"anchored\":true,\"document_anchored\":true,\"document_commitment\":{}}}", q(&att.property_ref), att.warranties.len(), att.transfers.len(), q(&commitment));
+        return Ok(());
+    }
     att.verify(anchor.as_ref()).map_err(|e| format!("verification failed: {e}"))?;
     println!("{{\"status\":\"verified\",\"property_ref\":{},\"warranties\":{},\"transfers\":{},\"anchored\":{}}}", q(&att.property_ref), att.warranties.len(), att.transfers.len(), anchor.is_some());
     Ok(())

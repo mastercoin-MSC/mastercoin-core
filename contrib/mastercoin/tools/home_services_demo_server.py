@@ -61,16 +61,23 @@ CTYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=
 MAX_ANCHOR_FEE_SATS = 5000
 ANCHOR_RATE_LIMIT_SEC = 30
 ANCHOR_BINDING_DOMAIN = b"mastercoin-home-demo-anchor-binding/v1"
+COMBINED_PROFILE = "mastercoin-installation-passport/v1"
+ANCHOR_CHANGE_LABEL = "mastercoin-home-demo-anchor"
 # What the Signet anchor covers (shown in the UI and README, verbatim):
 ANCHOR_COVERS = (
-    "On-chain DCAN (profile mastercoin-warranty-passport/v1) commits to the "
-    "passport chain_hashes: every warranty registration/claim and ownership "
-    "transfer recorded at broadcast time. The installation record document "
-    "is bound alongside it: the server stores SHA-256 binding over the "
-    "passport merkle_root/profile/epoch/entry_count and the record's "
-    "doc-vault commitment, and re-checks that binding on every status "
-    "read. Changing the record, issuing a warranty, or transferring "
-    "ownership changes the committed values and makes the old anchor stale.")
+    "The single 75-byte Omni Class C DCAN in the Signet transaction "
+    "(profile mastercoin-installation-passport/v1) commits on-chain to "
+    "BOTH documents: its Merkle tree is built over the signed warranty/"
+    "ownership passport chain_hashes (every warranty registration/claim "
+    "and ownership transfer recorded at broadcast time) plus, as the "
+    "final leaf, a domain-separated salted commitment recomputed from "
+    "the actual installation record bytes. An independent verifier with "
+    "the passport, the record file and its salt can recompute that root "
+    "from the transaction alone (mastercoin-home-demo verify "
+    "--record-file/--record-salt) and prove both were anchored. Changing "
+    "the record, issuing a warranty, or transferring ownership changes "
+    "the committed root and makes the old anchor stale. The transaction "
+    "does not prove anything else, and it contains no document bytes.")
 
 
 def anchor_binding(anchor: dict, record_commitment: str) -> str:
@@ -362,18 +369,53 @@ class DemoApp:
                         continue
         return out
 
-    def _current_record_commitment(self, meta: dict, d: Path) -> str:
+    def _record_salt(self, meta: dict) -> bytes:
         rec = meta.get("record") or {}
-        stored = rec.get("commitment") or ""
-        rb = d / "record.bin"
         salt_hex = rec.get("salt_hex") or ""
-        if rb.is_file() and salt_hex:
-            try:
-                cur = doc_commitment(rb.read_bytes(), bytes.fromhex(salt_hex))
-                return cur.get("commitment") or stored
-            except Exception:
-                return stored
-        return stored
+        if not isinstance(salt_hex, str) or not salt_hex:
+            raise CliError("installation record salt is missing; cannot verify anchor")
+        try:
+            salt = bytes.fromhex(salt_hex)
+        except ValueError:
+            raise CliError("installation record salt is corrupt; cannot verify anchor") from None
+        if len(salt) != 32:
+            raise CliError("installation record salt is corrupt; cannot verify anchor")
+        return salt
+
+    def _record_bytes(self, d: Path) -> bytes:
+        rb = d / "record.bin"
+        if not rb.is_file():
+            raise CliError("installation record file (record.bin) is missing; "
+                           "cannot verify anchor")
+        try:
+            return rb.read_bytes()
+        except OSError:
+            raise CliError("installation record file (record.bin) is unreadable; "
+                           "cannot verify anchor") from None
+
+    def _current_record_commitment(self, meta: dict, d: Path) -> str:
+        # Fail closed: always recompute from the actual record bytes and
+        # salt. Never fall back to the stored commitment, which an attacker
+        # or a corrupt meta.json could otherwise substitute.
+        salt = self._record_salt(meta)
+        cur = doc_commitment(self._record_bytes(d), salt)
+        commitment = cur.get("commitment") or ""
+        if not commitment:
+            raise CliError("installation record commitment could not be recomputed")
+        return commitment
+
+    def _combined_cli_verify(self, meta: dict, d: Path, op_hex: str) -> None:
+        """CLI verify of passport + actual record bytes against an OP_RETURN.
+
+        Raises CliError on any mismatch, missing/corrupt record, wrong
+        salt, altered passport, or a passport-only (downgraded) anchor.
+        """
+        salt_hex = (meta.get("record") or {}).get("salt_hex") or ""
+        self._current_record_commitment(meta, d)  # fail closed before the CLI
+        att = d / "attestation.json"
+        self.cli(["export", "--passport", str(d / "passport.json"), "--out", str(att)])
+        self.cli(["verify", "--attestation", str(att), "--op-return", op_hex,
+                  "--record-file", str(d / "record.bin"), "--record-salt", salt_hex])
 
     def _anchor_state(self, meta: dict, anchor, record_commitment: str) -> dict:
         stored = meta.get("signet_anchor") if isinstance(meta.get("signet_anchor"), dict) else None
@@ -396,7 +438,15 @@ class DemoApp:
         if stored.get("confirmed") and meta.get("anchored") is not False:
             return {"status": "confirmed", "label": "anchored (Signet, confirmed)",
                     "txid": stored.get("txid", ""), "binding": binding, "stored": stored}
-        return {"status": "pending", "label": "pending (broadcast, awaiting confirmation)",
+        if stored.get("broadcast_accepted") is True:
+            return {"status": "pending", "label": "pending (broadcast accepted, awaiting confirmation)",
+                    "txid": stored.get("txid", ""), "binding": binding, "stored": stored}
+        # A signed transaction was persisted but the node never accepted a
+        # broadcast of it (or the outcome is unknown). Do not call that
+        # broadcast or pending.
+        return {"status": "unbroadcast",
+                "label": "signed transaction created, not broadcast "
+                         "(node has not accepted it; retry reuses the same transaction)",
                 "txid": stored.get("txid", ""), "binding": binding, "stored": stored}
 
     def public_view(self, meta: dict) -> dict:
@@ -408,13 +458,14 @@ class DemoApp:
                 passport = json.loads(pf.read_text(encoding="utf-8"))
             except ValueError:
                 passport = {}
+        # Recompute from the actual record bytes first (fail closed).
+        record_commitment = self._current_record_commitment(meta, d)
         anchor = None
         if passport:
-            try:
-                anchor = self.cli(["anchor-payload", "--passport", str(pf), "--epoch-seq", "1"])
-            except CliError:
-                anchor = None
-        record_commitment = self._current_record_commitment(meta, d)
+            salt_hex = (meta.get("record") or {}).get("salt_hex") or ""
+            anchor = self.cli(["anchor-payload", "--passport", str(pf), "--epoch-seq", "1",
+                               "--record-file", str(d / "record.bin"),
+                               "--record-salt", salt_hex])
         state = self._anchor_state(meta, anchor, record_commitment)
         confirmed = state["status"] == "confirmed"
         return {
@@ -431,6 +482,10 @@ class DemoApp:
             "anchor_status": state["status"],
             "anchor_label": state["label"],
             "anchor_binding": state["binding"],
+            "anchor_broadcast_accepted": bool(
+                (state.get("stored") or {}).get("broadcast_accepted") is True),
+            "anchor_last_broadcast_error": (
+                (state.get("stored") or {}).get("last_broadcast_error") or ""),
             "anchor_covers": ANCHOR_COVERS,
             "signet_enabled": self.signet_enabled,
             "anchor_fee_cap_sats": self.anchor_fee_cap_sats,
@@ -562,16 +617,28 @@ class DemoApp:
             elif (anchor.get("merkle_root") != expected.get("merkle_root")
                   or anchor.get("profile_digest") != expected.get("profile_digest")
                   or anchor.get("epoch_seq") != expected.get("epoch_seq")
-                  or anchor.get("entry_count") != expected.get("entry_count")):
+                  or anchor.get("entry_count") != expected.get("entry_count")
+                  or expected.get("profile") != COMBINED_PROFILE):
                 outcome = "MISMATCH"
             else:
-                outcome = "MATCH"
+                # Same combined verification as automatic confirmation:
+                # recompute passport + record from actual bytes via the CLI.
+                op_hex = extract_op_return_hex(data)
+                if not op_hex:
+                    outcome = "NOT AN ANCHOR"
+                else:
+                    try:
+                        self._combined_cli_verify(meta, self._inst_dir(inst_id), op_hex)
+                        outcome = "MATCH"
+                    except CliError:
+                        outcome = "MISMATCH"
             if outcome == "MATCH":
                 meta["anchor_txid"] = txid
                 meta["anchored"] = True
                 rec_commit = view.get("record_commitment") or ""
+                prev = meta.get("signet_anchor") or {}
                 meta["signet_anchor"] = {
-                    "txid": txid, "raw_tx_hex": (meta.get("signet_anchor") or {}).get("raw_tx_hex", ""),
+                    "txid": txid, "raw_tx_hex": prev.get("raw_tx_hex", ""),
                     "merkle_root": expected.get("merkle_root"),
                     "profile_digest": expected.get("profile_digest"),
                     "epoch_seq": expected.get("epoch_seq"),
@@ -579,20 +646,47 @@ class DemoApp:
                     "record_commitment": rec_commit,
                     "binding": anchor_binding(expected, rec_commit),
                     "confirmed": True, "source": "manual",
-                    "last_broadcast_at": (meta.get("signet_anchor") or {}).get("last_broadcast_at", 0),
-                    "broadcast_attempts": (meta.get("signet_anchor") or {}).get("broadcast_attempts", 0)}
+                    "broadcast_accepted": True,
+                    "last_broadcast_error": "",
+                    "last_broadcast_at": prev.get("last_broadcast_at", 0),
+                    "broadcast_attempts": prev.get("broadcast_attempts", 0)}
                 self._save_meta(meta)
             view = self.public_view(meta)
             view["anchor_check"] = outcome
             return view
 
     # -- Signet broadcast (only when operator enabled RPC) --------------------
-    def _rpc_call(self, method, params=None, wallet=False):
+    def _anchor_change_address(self) -> str:
+        """Stable change address owned by the dedicated wallet.
+
+        Reused across anchors: a labelled wallet address persisted in the
+        private data directory, so wallet change never goes to a fresh
+        throwaway address or any user-supplied destination.
+        """
+        f = self.data_dir / "signet_anchor_change_address.txt"
         try:
-            return self.signet_rpc.call(method, params or [], wallet=wallet)
-        except TypeError:
-            # Test doubles may accept only (method, params).
-            return self.signet_rpc.call(method, params or [])
+            saved = f.read_text(encoding="utf-8").strip()
+        except OSError:
+            saved = ""
+        if saved:
+            return saved
+        labeled = self.signet_rpc.call(
+            "getaddressesbylabel", [ANCHOR_CHANGE_LABEL], wallet=True)
+        addr = ""
+        if isinstance(labeled, dict) and labeled:
+            addr = sorted(str(k) for k in labeled.keys())[0]
+        if not addr:
+            got = self.signet_rpc.call(
+                "getnewaddress", [ANCHOR_CHANGE_LABEL], wallet=True)
+            if not isinstance(got, str) or not got.strip():
+                raise CliError("wallet did not return a change address")
+            addr = got.strip()
+        try:
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            f.write_text(addr + "\n", encoding="utf-8")
+        except OSError:
+            raise CliError("could not persist the wallet change address") from None
+        return addr
 
     def anchor_broadcast(self, inst_id: str) -> dict:
         if not self.signet_enabled:
@@ -605,15 +699,27 @@ class DemoApp:
             expected = view0.get("anchor_payload") or {}
             if not expected.get("merkle_root"):
                 raise CliError("no anchor payload for this installation")
+            if expected.get("profile") != COMBINED_PROFILE:
+                raise CliError("anchor payload is not the combined "
+                               "installation+passport profile; refusing to broadcast")
             record_commitment = view0.get("record_commitment") or ""
             binding = anchor_binding(expected, record_commitment)
             stored = meta.get("signet_anchor") if isinstance(meta.get("signet_anchor"), dict) else None
+            # Already confirmed for exactly this passport+record: return the
+            # existing state without any new RPC call or rebroadcast.
+            if (stored and view0.get("anchor_status") == "confirmed"
+                    and stored.get("binding") == binding
+                    and stored.get("record_commitment") == record_commitment
+                    and stored.get("txid")):
+                view = self.public_view(meta)
+                view["anchor_broadcast"] = "ALREADY CONFIRMED"
+                return view
             same = bool(stored and stored.get("binding") == binding
                         and stored.get("merkle_root") == expected.get("merkle_root")
                         and stored.get("record_commitment") == record_commitment
                         and stored.get("raw_tx_hex") and stored.get("txid"))
             if not same:
-                info = self._rpc_call("getblockchaininfo")
+                info = self.signet_rpc.call("getblockchaininfo", [])
                 chain = (info or {}).get("chain") if isinstance(info, dict) else None
                 allowed = {"signet", "regtest"} if self.allow_regtest else {"signet"}
                 if chain not in allowed:
@@ -622,11 +728,19 @@ class DemoApp:
                 expected_script = "6a49" + data_hex
                 if len(bytes.fromhex(expected_script)) != 75:
                     raise CliError("anchor OP_RETURN is not the 75-byte Class C script")
-                created = self._rpc_call(
+                change_address = self._anchor_change_address()
+                # Deterministic output order: OP_RETURN first (position 0),
+                # wallet change second (changePosition 1) to the stable
+                # change address owned by the dedicated wallet.
+                created = self.signet_rpc.call(
                     "walletcreatefundedpsbt",
-                    [[], [{"data": data_hex}], 0, {"feeRate": 0.00001}], wallet=True)
+                    [[], [{"data": data_hex}], 0,
+                     {"feeRate": 0.00001, "changeAddress": change_address,
+                      "changePosition": 1}], wallet=True)
                 if not isinstance(created, dict) or not created.get("psbt"):
                     raise CliError("wallet did not return a funded PSBT")
+                if "changepos" in created and created.get("changepos") != 1:
+                    raise CliError("wallet did not place change at the deterministic position")
                 try:
                     fee_sats = int((Decimal(str(created.get("fee"))) * Decimal(100_000_000)).to_integral_value())
                 except (InvalidOperation, ValueError, TypeError):
@@ -634,12 +748,12 @@ class DemoApp:
                 if fee_sats < 0 or fee_sats > self.anchor_fee_cap_sats:
                     raise CliError(f"refusing to sign: fee {fee_sats} sats exceeds cap "
                                    f"{self.anchor_fee_cap_sats} sats")
-                processed = self._rpc_call(
+                processed = self.signet_rpc.call(
                     "walletprocesspsbt", [created["psbt"], True, "ALL", False, True], wallet=True)
                 if not isinstance(processed, dict) or not processed.get("complete") or not processed.get("hex"):
                     raise CliError("wallet did not produce a fully signed transaction")
                 raw_hex = processed["hex"]
-                decoded = self._rpc_call("decoderawtransaction", [raw_hex])
+                decoded = self.signet_rpc.call("decoderawtransaction", [raw_hex])
                 txid = (decoded or {}).get("txid") if isinstance(decoded, dict) else None
                 if not isinstance(txid, str) or not TXID_RE.match(txid.lower()):
                     raise CliError("node did not return a valid txid for the signed transaction")
@@ -657,7 +771,7 @@ class DemoApp:
                                    "75-byte Omni Class C OP_RETURN anchor")
                 if sum(1 for s in scripts if s.startswith("6a")) != 1:
                     raise CliError("signed transaction contains an unexpected OP_RETURN")
-                test = self._rpc_call("testmempoolaccept", [[raw_hex]])
+                test = self.signet_rpc.call("testmempoolaccept", [[raw_hex]])
                 if not (isinstance(test, list) and test and isinstance(test[0], dict)
                         and test[0].get("allowed") is True):
                     raise CliError("node mempool would not accept the anchor transaction")
@@ -669,6 +783,7 @@ class DemoApp:
                           "entry_count": expected.get("entry_count"),
                           "record_commitment": record_commitment,
                           "binding": binding, "confirmed": False, "source": "broadcast",
+                          "broadcast_accepted": False, "last_broadcast_error": "",
                           "fee_sats": fee_sats, "last_broadcast_at": 0,
                           "broadcast_attempts": 0, "created_at": int(time.time())}
                 meta["signet_anchor"] = stored
@@ -686,24 +801,46 @@ class DemoApp:
             stored["broadcast_attempts"] = int(stored.get("broadcast_attempts") or 0) + 1
             meta["signet_anchor"] = stored
             self._save_meta(meta)  # persist attempt before broadcast
-            outcome = "BROADCAST"
             try:
-                sent = self._rpc_call("sendrawtransaction", [stored["raw_tx_hex"]])
-                if isinstance(sent, str) and sent.lower() != stored["txid"]:
-                    outcome = "BROADCAST TXID MISMATCH"
+                sent = self.signet_rpc.call("sendrawtransaction", [stored["raw_tx_hex"]])
+                if not (isinstance(sent, str) and sent.lower() == stored["txid"]):
+                    # The node did not confirm acceptance of our txid.
+                    stored["broadcast_accepted"] = False
+                    stored["last_broadcast_error"] = "broadcast returned a mismatched txid"
+                    meta["signet_anchor"] = stored
+                    self._save_meta(meta)
+                    view = self.public_view(self._load_meta(inst_id))
+                    view["anchor_broadcast"] = ("BROADCAST FAILED: node did not accept the "
+                                                "transaction (mismatched txid; same transaction "
+                                                "kept for retry)")
+                    return view
+                outcome = "BROADCAST"
             except RpcError as e:
                 msg = str(e).lower()
                 if any(s in msg for s in ("already in block", "already known",
                                           "txn-already-in-mempool", "already in mempool")):
                     outcome = "ALREADY KNOWN"
                 else:
+                    stored["broadcast_accepted"] = False
+                    stored["last_broadcast_error"] = str(e)[:200]
+                    meta["signet_anchor"] = stored
+                    self._save_meta(meta)
                     view = self.public_view(self._load_meta(inst_id))
                     view["anchor_broadcast"] = f"BROADCAST FAILED (same transaction kept for retry): {str(e)[:200]}"
                     return view
-            except Exception as e:  # timeout etc: keep persisted tx, stay pending
+            except Exception as e:  # timeout etc: acceptance is unknown, not broadcast
+                stored["broadcast_accepted"] = False
+                stored["last_broadcast_error"] = f"broadcast outcome unknown ({type(e).__name__})"
+                meta["signet_anchor"] = stored
+                self._save_meta(meta)
                 view = self.public_view(self._load_meta(inst_id))
                 view["anchor_broadcast"] = f"BROADCAST UNKNOWN (same transaction kept for retry): {type(e).__name__}"
                 return view
+            # Only now has the node accepted the broadcast.
+            stored["broadcast_accepted"] = True
+            stored["last_broadcast_error"] = ""
+            meta["signet_anchor"] = stored
+            self._save_meta(meta)
             view = self.public_view(self._load_meta(inst_id))
             view["anchor_broadcast"] = outcome
             return view
@@ -736,11 +873,12 @@ class DemoApp:
             elif (anchor.get("merkle_root") != expected.get("merkle_root")
                   or anchor.get("profile_digest") != expected.get("profile_digest")
                   or anchor.get("epoch_seq") != expected.get("epoch_seq")
-                  or anchor.get("entry_count") != expected.get("entry_count")):
+                  or anchor.get("entry_count") != expected.get("entry_count")
+                  or expected.get("profile") != COMBINED_PROFILE):
                 outcome = "MISMATCH"
             else:
-                # Document binding alongside the passport, then CLI verify
-                # of the exported warranty against the tx OP_RETURN.
+                # Combined verification: recompute passport + record from
+                # actual bytes via the CLI against the tx OP_RETURN.
                 stored = meta.get("signet_anchor") or {}
                 if (stored.get("record_commitment") != (view.get("record_commitment") or "")
                         or stored.get("binding") != view.get("anchor_binding")):
@@ -751,17 +889,15 @@ class DemoApp:
                         outcome = "NOT AN ANCHOR"
                     else:
                         try:
-                            att = d / "attestation.json"
-                            self.cli(["export", "--passport", str(d / "passport.json"),
-                                      "--out", str(att)])
-                            self.cli(["verify", "--attestation", str(att),
-                                      "--op-return", op_hex])
+                            self._combined_cli_verify(meta, d, op_hex)
                             outcome = "MATCH"
                         except CliError:
                             outcome = "MISMATCH"
             if outcome == "MATCH":
                 stored = dict(meta.get("signet_anchor") or {})
                 stored["confirmed"] = True
+                stored["broadcast_accepted"] = True
+                stored["last_broadcast_error"] = ""
                 meta["signet_anchor"] = stored
                 meta["anchor_txid"] = txid
                 meta["anchored"] = True
