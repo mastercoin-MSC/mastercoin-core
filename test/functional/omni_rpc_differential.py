@@ -18,6 +18,7 @@ response must fail) proves the comparator is not vacuous.
 """
 import argparse
 import base64
+import hashlib
 import json
 import os
 import re
@@ -195,9 +196,37 @@ def is_allowed(diff, allowlist):
 # addresses -> identical wallet txids, given an identical UTXO history).
 KEYS = [
     "cVpF924EspNh8KjYsfhgY96mmxvT6DgdWiTYMtMjuM74hJaU5psW",
-    "cRGubQ19bYK36KLMvM3BZoWGAcvDj6Lp1XWZ2LWDcNkHXF8BHQ5t",
-    "cVbG2hVbPvx5RTBAzEgtGrYZNJYDP7THcUX5eiRNQHRKFesiKjaB",
+    "cRGubQ19bYK36KLMvM3BZoWGAcvDj6Lp1XWZ2LWDcNkHX8d7rtuU",
+    "cVbG2hVbPvx5RTBAzEgtGrYZNJYDP7THcUX5eiRNQHRKFVnV1u1t",
 ]
+
+_B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+
+def _b58_decode(text):
+    num = 0
+    for ch in text:
+        if ch not in _B58_ALPHABET:
+            raise ValueError(f"invalid Base58 character: {ch!r}")
+        num = num * 58 + _B58_ALPHABET.index(ch)
+    body = num.to_bytes((num.bit_length() + 7) // 8, "big") if num else b""
+    return b"\x00" * (len(text) - len(text.lstrip("1"))) + body
+
+
+def has_valid_wif_checksum(wif):
+    """True iff `wif` is a compressed testnet/regtest WIF (version 0xef,
+    32-byte secret, 0x01 compressed flag) with a valid Base58Check checksum."""
+    try:
+        raw = _b58_decode(wif)
+    except ValueError:
+        return False
+    if len(raw) != 38:  # 1 version + 32 secret + 1 flag + 4 checksum
+        return False
+    payload, checksum = raw[:-4], raw[-4:]
+    if payload[0] != 0xEF or payload[-1] != 0x01:
+        return False
+    expected = hashlib.sha256(hashlib.sha256(payload).digest()).digest()[:4]
+    return checksum == expected
 
 
 def _tail(path, lines=40):
@@ -384,6 +413,12 @@ def self_test():
         print(f"{'PASS' if cond else 'FAIL'}: {name}")
 
     ok = lambda r: {"ok": True, "result": r}
+    check("every KEYS entry is a compressed regtest WIF with a valid "
+          "Base58Check checksum",
+          len(KEYS) == 3 and all(has_valid_wif_checksum(k) for k in KEYS))
+    corrupted = KEYS[0][:-1] + ("1" if KEYS[0][-1] != "1" else "2")
+    check("corrupted WIF checksum is detected",
+          not has_valid_wif_checksum(corrupted))
     base = {"balance": "10.00000000", "reserved": "0.00000000", "frozen": "0.00000000"}
     check("identical responses produce no diff",
           compare_call("omni_getbalance", [], ok(dict(base)), ok(dict(base))) == [])
