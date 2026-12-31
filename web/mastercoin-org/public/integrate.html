@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#063b52" />
+  <title>Integrate Mastercoin in 5 Minutes — Exchanges, Wallets &amp; Explorers</title>
+  <meta name="description" content="Enterprise integration guide for Mastercoin Core and Omni Layer v0.12.0.1: verified consensus checkpoint, RPCs, zero-dep Rust indexer, and Signet API." />
+  <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+  <link rel="stylesheet" href="styles.css?v=20261230e" />
+</head>
+<body>
+  <header class="nav-wrap">
+    <nav class="container nav" aria-label="Primary navigation">
+      <a class="brand" href="./">
+        <img src="logo.svg" alt="Mastercoin emblem" width="32" height="32" />
+        <span>Mastercoin</span>
+      </a>
+      <div class="nav-links">
+        <a href="./">Overview</a>
+        <a href="https://wallet.mastercoin.org/" target="_blank" rel="noopener">Wallet</a>
+        <a href="https://faucet.mastercoin.org/" target="_blank" rel="noopener">Faucet</a>
+        <a href="https://signet.mastercoin.org/" target="_blank" rel="noopener">Signet Verifier</a>
+        <a href="https://github.com/mastercoin-MSC/mastercoin-core" target="_blank" rel="noopener">GitHub</a>
+      </div>
+    </nav>
+  </header>
+
+  <main>
+    <section class="block">
+      <div class="container">
+        <div class="section-head">
+          <p class="kicker">Exchanges · Wallets · Explorers</p>
+          <h1>Integrate Mastercoin / Omni L1 in 5 Minutes</h1>
+          <p class="section-lede">
+            <code>mastercoind</code> preserves 100% Omni Core <code>v0.12.0.1</code> mainnet consensus and keeps all <code>omni_*</code> JSON-RPCs compatible, while adding a zero-dependency Rust indexer and Signet verification API.
+          </p>
+        </div>
+
+        <div class="pillars" style="grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));">
+          <article class="pillar">
+            <span class="pillar-num">01 · VERIFIED MAINNET CHECKPOINT</span>
+            <h3>Confirm v0.12.0.1 Consensus Parity</h3>
+            <p>Verify your synced node against the cross-verified mainnet consensus hash before enabling deposits or withdrawals:</p>
+            <pre class="qs-code" style="margin-top:0.75rem;padding:0.75rem;font-size:0.8rem;overflow-x:auto;"><code>Block:  982029
+Hash:   00000000000000000000ad9bea0f3b9f7c20afc0abae8eb1f3100f69ec5ea786
+Omni:   06a9c746a9c7bfacc34cc5c8b1069dec5e0e4d470085ec2ac06b9310609fc049</code></pre>
+            <div class="pillar-foot">Checked via <code>omni_getcurrentconsensushash</code></div>
+          </article>
+
+          <article class="pillar">
+            <span class="pillar-num">02 · CORE JSON-RPCs</span>
+            <h3>Drop-In Omni RPC Compatibility</h3>
+            <p>Existing Omni Layer exchange &amp; wallet integrations work without schema changes:</p>
+            <pre class="qs-code" style="margin-top:0.75rem;padding:0.75rem;font-size:0.8rem;overflow-x:auto;"><code>mastercoin-cli omni_getinfo
+mastercoin-cli omni_getbalance &lt;address&gt; 1
+mastercoin-cli omni_gettransaction &lt;txid&gt;
+mastercoin-cli omni_listblocktransactions &lt;height&gt;</code></pre>
+            <div class="pillar-foot"><code>mastercoind</code> / <code>mastercoin-cli</code> alias <code>omnicored</code> / <code>omnicore-cli</code></div>
+          </article>
+
+          <article class="pillar">
+            <span class="pillar-num">03 · RUST INDEXER &amp; PROXY</span>
+            <h3>Zero-Dependency Offline Build</h3>
+            <p>Build the non-custodial Rust proxy, tx builder, and indexer with zero external crates.io dependencies:</p>
+            <pre class="qs-code" style="margin-top:0.75rem;padding:0.75rem;font-size:0.8rem;overflow-x:auto;"><code>git clone https://github.com/mastercoin-MSC/mastercoin-core.git
+cd mastercoin-core
+cargo build --release --manifest-path rust/Cargo.toml \
+  --bin mastercoin-indexer --bin mastercoin-proxy --bin mastercoin-tx</code></pre>
+            <div class="pillar-foot">Std-only Rust · Reproducible offline builds</div>
+          </article>
+
+          <article class="pillar">
+            <span class="pillar-num">04 · LIVE SIGNET API &amp; TEST FLOW</span>
+            <h3>Test Shielded &amp; PQ Flows on Signet</h3>
+            <p>Query the live public Signet verifier API or test end-to-end with zero local node setup:</p>
+            <pre class="qs-code" style="margin-top:0.75rem;padding:0.75rem;font-size:0.8rem;overflow-x:auto;"><code>curl -s https://signet-api.mastercoin.org/summary | jq .</code></pre>
+            <div class="pillar-foot">
+              <a href="https://faucet.mastercoin.org/" target="_blank" rel="noopener" style="text-decoration:underline;">Signet Faucet</a> ·
+              <a href="https://signet.mastercoin.org/" target="_blank" rel="noopener" style="text-decoration:underline;">Signet Verifier</a> ·
+              <a href="https://wallet.mastercoin.org/lookup.html" target="_blank" rel="noopener" style="text-decoration:underline;">Address Lookup</a>
+            </div>
+          </article>
+        </div>
+
+        <div style="margin-top:2rem;display:flex;flex-wrap:wrap;gap:0.75rem;">
+          <a class="btn btn-primary" href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/README.md" target="_blank" rel="noopener">Full Documentation Map →</a>
+          <a class="btn btn-ghost" href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/OPERATOR-CONFIG.md" target="_blank" rel="noopener">Operator Config Reference</a>
+          <a class="btn btn-ghost" href="./">← Back to Mastercoin.org</a>
+        </div>
+      </div>
+    </section>
+  </main>
+</body>
+</html>
