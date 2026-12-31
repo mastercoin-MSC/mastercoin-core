@@ -10,7 +10,8 @@ use std::path::Path;
 
 use mastercoin_escrow::privacy::fill_os_random;
 use mastercoin_escrow::{
-    LegalHold, PropertyVault, TitleAttestation, WarrantyAttestation, WarrantyPassport,
+    LegalHold, PropertyVault, TitleAttestation, TitleLegalHoldRecord, TitleTransferRecord,
+    WarrantyAttestation, WarrantyPassport,
     WarrantyRecord, WarrantyStatus, WarrantyTransferRecord, WARRANTY_PASSPORT_DCAN_PROFILE,
 };
 use mastercoin_tx::crypto::SecretKey;
@@ -100,7 +101,6 @@ impl Json {
     fn as_u64(&self) -> Option<u64> {
         match self {
             Json::Num(n) => n.parse::<u64>().ok(),
-            Json::Str(s) => s.trim().parse::<u64>().ok(),
             _ => None,
         }
     }
@@ -121,11 +121,12 @@ impl Json {
 struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> JsonParser<'a> {
     fn parse(text: &'a str) -> Result<Json, String> {
-        let mut p = Self { bytes: text.as_bytes(), pos: 0 };
+        let mut p = Self { bytes: text.as_bytes(), pos: 0, depth: 0 };
         p.skip_ws();
         let v = p.value()?;
         p.skip_ws();
@@ -145,11 +146,16 @@ impl<'a> JsonParser<'a> {
     fn value(&mut self) -> Result<Json, String> {
         match self.peek()? {
             b'{' => {
+                self.depth += 1;
+                if self.depth > 64 {
+                    return Err("JSON nesting too deep".into());
+                }
                 self.pos += 1;
                 let mut pairs = Vec::new();
                 self.skip_ws();
                 if self.peek()? == b'}' {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(Json::Obj(pairs));
                 }
                 loop {
@@ -158,6 +164,9 @@ impl<'a> JsonParser<'a> {
                         Json::Str(s) => s,
                         _ => return Err("object key must be a string".into()),
                     };
+                    if pairs.iter().any(|(k, _): &(String, Json)| k == &key) {
+                        return Err(format!("duplicate JSON object key '{key}'"));
+                    }
                     self.skip_ws();
                     if self.peek()? != b':' {
                         return Err("expected ':' in object".into());
@@ -171,6 +180,7 @@ impl<'a> JsonParser<'a> {
                         b',' => self.pos += 1,
                         b'}' => {
                             self.pos += 1;
+                            self.depth -= 1;
                             return Ok(Json::Obj(pairs));
                         }
                         _ => return Err("expected ',' or '}' in object".into()),
@@ -178,11 +188,16 @@ impl<'a> JsonParser<'a> {
                 }
             }
             b'[' => {
+                self.depth += 1;
+                if self.depth > 64 {
+                    return Err("JSON nesting too deep".into());
+                }
                 self.pos += 1;
                 let mut items = Vec::new();
                 self.skip_ws();
                 if self.peek()? == b']' {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(Json::Arr(items));
                 }
                 loop {
@@ -193,6 +208,7 @@ impl<'a> JsonParser<'a> {
                         b',' => self.pos += 1,
                         b']' => {
                             self.pos += 1;
+                            self.depth -= 1;
                             return Ok(Json::Arr(items));
                         }
                         _ => return Err("expected ',' or ']' in array".into()),
@@ -337,7 +353,10 @@ fn opt_u64(flags: &BTreeMap<String, String>, name: &str) -> Result<Option<u64>, 
 }
 
 fn read_capped(path: &str) -> Result<Vec<u8>, String> {
-    let data = std::fs::read(path).map_err(|e| format!("read '{path}': {e}"))?;
+    use std::io::Read;
+    let f = std::fs::File::open(path).map_err(|e| format!("read '{path}': {e}"))?;
+    let mut data = Vec::new();
+    f.take((MAX_FILE_BYTES + 1) as u64).read_to_end(&mut data).map_err(|e| format!("read '{path}': {e}"))?;
     if data.len() > MAX_FILE_BYTES {
         return Err(format!("file '{path}' exceeds {MAX_FILE_BYTES} byte cap"));
     }
@@ -393,6 +412,12 @@ fn json_u64_field(j: &Json, key: &str) -> Result<u64, String> {
 fn json_str_field(j: &Json, key: &str) -> Result<String, String> {
     j.get(key).and_then(Json::as_str).map(str::to_string).ok_or_else(|| format!("missing or invalid '{key}'"))
 }
+fn json_u32_field(j: &Json, key: &str) -> Result<u32, String> {
+    u32::try_from(json_u64_field(j, key)?).map_err(|_| format!("'{key}' out of range"))
+}
+fn json_u8_field(j: &Json, key: &str) -> Result<u8, String> {
+    u8::try_from(json_u64_field(j, key)?).map_err(|_| format!("'{key}' out of range"))
+}
 fn json_bool_field(j: &Json, key: &str) -> Result<bool, String> {
     j.get(key).and_then(Json::as_bool).ok_or_else(|| format!("missing or invalid '{key}'"))
 }
@@ -443,14 +468,21 @@ fn passport_to_json(st: &PassportState) -> String {
         ));
     }
     let chain: Vec<String> = p.chain_hashes.iter().map(|h| q(h)).collect();
+    let mut events = String::new();
+    for (i, ev) in p.chain_events.iter().enumerate() {
+        if i > 0 { events.push(','); }
+        events.push_str(&format!("{{\"event_id\":{},\"kind\":{},\"recorded_unix\":{},\"sig\":{}}}", q(&ev.event_id), q(&ev.kind), ev.recorded_unix, q(&hex::encode(&ev.sig))));
+    }
     format!(
-        "{{\"v\":1,\"kind\":\"warranty-passport\",\"property_ref\":{},\"owner_pubkey\":{},\"transfer_count\":{},\"warranties\":[{}],\"transfers\":[{}],\"chain_hashes\":[{}]}}",
+        "{{\"v\":1,\"kind\":\"warranty-passport\",\"property_ref\":{},\"genesis_owner_pubkey\":{},\"owner_pubkey\":{},\"transfer_count\":{},\"warranties\":[{}],\"transfers\":[{}],\"chain_hashes\":[{}],\"chain_events\":[{}]}}",
         q(&p.property_vault_id),
+        q(&hex::encode(&(p.genesis_owner_pubkey))),
         q(&hex::encode(&(p.current_owner_pubkey))),
         p.transfer_count,
         warranties,
         transfers,
         chain.join(","),
+        events,
     )
 }
 
@@ -458,7 +490,7 @@ fn passport_from_json(text: &str) -> Result<PassportState, String> {
     let j = JsonParser::parse(text).map_err(|e| format!("invalid passport JSON: {e}"))?;
     let property_ref = json_str_field(&j, "property_ref")?;
     let owner = parse_pubkey(&json_str_field(&j, "owner_pubkey")?, "owner_pubkey")?;
-    let transfer_count = json_u64_field(&j, "transfer_count")? as u32;
+    let transfer_count = json_u32_field(&j, "transfer_count")?;
     let mut warranties = BTreeMap::new();
     let mut issuer_sigs = BTreeMap::new();
     for wj in j.get("warranties").and_then(Json::as_arr).ok_or("missing 'warranties'")? {
@@ -482,7 +514,7 @@ fn passport_from_json(text: &str) -> Result<PassportState, String> {
                 )?,
                 status: WarrantyStatus::parse(&json_str_field(wj, "status")?)
                     .map_err(|e| e.to_string())?,
-                claims_fulfilled: json_u64_field(wj, "claims_fulfilled")? as u32,
+                claims_fulfilled: json_u32_field(wj, "claims_fulfilled")?,
             },
         );
     }
@@ -499,13 +531,30 @@ fn passport_from_json(text: &str) -> Result<PassportState, String> {
     for hj in j.get("chain_hashes").and_then(Json::as_arr).ok_or("missing 'chain_hashes'")? {
         chain_hashes.push(hj.as_str().ok_or("chain_hashes must be strings")?.to_string());
     }
+    let genesis_owner = match j.get("genesis_owner_pubkey") {
+        Some(v) => parse_pubkey(v.as_str().ok_or("genesis_owner_pubkey must be string")?, "genesis_owner_pubkey")?,
+        None => owner,
+    };
+    let mut chain_events = Vec::new();
+    if let Some(arr) = j.get("chain_events").and_then(Json::as_arr) {
+        for evj in arr {
+            chain_events.push(mastercoin_escrow::WarrantyChainEvent {
+                event_id: json_str_field(evj, "event_id")?,
+                kind: json_str_field(evj, "kind")?,
+                recorded_unix: json_u64_field(evj, "recorded_unix")?,
+                sig: parse_sig(&json_str_field(evj, "sig").unwrap_or_default(), "sig")?,
+            });
+        }
+    }
     Ok(PassportState {
         passport: WarrantyPassport {
             property_vault_id: property_ref,
+            genesis_owner_pubkey: genesis_owner,
             current_owner_pubkey: owner,
             transfer_count,
             warranties,
             chain_hashes,
+            chain_events,
         },
         issuer_sigs,
         transfers,
@@ -540,6 +589,7 @@ struct VaultTransfer {
 
 struct VaultState {
     vault_id: String,
+    genesis_controller: [u8; 33],
     controller: [u8; 33],
     prior: Vec<[u8; 33]>,
     recovery: Vec<[u8; 33]>,
@@ -595,8 +645,9 @@ fn vault_to_json(st: &VaultState) -> String {
         ));
     }
     format!(
-        "{{\"v\":1,\"kind\":\"property-vault\",\"vault_id\":{},\"controller_pubkey\":{},\"prior_controllers\":[{}],\"recovery_recipients\":[{}],\"legal_holds\":[{}],\"transfers\":[{}],\"last_event_digest\":{}}}",
+        "{{\"v\":1,\"kind\":\"property-vault\",\"vault_id\":{},\"genesis_controller_pubkey\":{},\"controller_pubkey\":{},\"prior_controllers\":[{}],\"recovery_recipients\":[{}],\"legal_holds\":[{}],\"transfers\":[{}],\"last_event_digest\":{}}}",
         q(&st.vault_id),
+        q(&hex::encode(&(st.genesis_controller))),
         q(&hex::encode(&(st.controller))),
         prior.join(","),
         recovery.join(","),
@@ -638,9 +689,15 @@ fn vault_from_json(text: &str) -> Result<VaultState, String> {
             sig: parse_sig(&json_str_field(tj, "sig")?, "sig")?,
         });
     }
+    let controller = parse_pubkey(&json_str_field(&j, "controller_pubkey")?, "controller_pubkey")?;
+    let genesis_controller = match j.get("genesis_controller_pubkey") {
+        Some(v) => parse_pubkey(v.as_str().ok_or("genesis_controller_pubkey must be string")?, "genesis_controller_pubkey")?,
+        None => if transfers.is_empty() { controller } else { transfers[0].from_pubkey },
+    };
     Ok(VaultState {
         vault_id: json_str_field(&j, "vault_id")?,
-        controller: parse_pubkey(&json_str_field(&j, "controller_pubkey")?, "controller_pubkey")?,
+        genesis_controller,
+        controller,
         prior,
         recovery,
         holds,
@@ -677,7 +734,18 @@ fn cmd_keygen(args: &[String]) -> Result<(), String> {
         }
     }
     let sk = sk.ok_or("CSPRNG failed to produce a valid secp256k1 scalar")?;
-    std::fs::write(out, format!("{}\n", sk.to_wif())).map_err(|e| format!("write '{out}': {e}"))?;
+    {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(out).map_err(|e| format!("write '{out}': {e}"))?;
+        f.write_all(format!("{}\n", sk.to_wif()).as_bytes()).map_err(|e| format!("write '{out}': {e}"))?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -786,6 +854,7 @@ fn cmd_vault_create(args: &[String]) -> Result<(), String> {
     let _ = PropertyVault::enroll(req(&flags, "--vault-id")?, controller, Vec::new()).map_err(|e| e.to_string())?;
     let st = VaultState {
         vault_id: req(&flags, "--vault-id")?.to_string(),
+        genesis_controller: controller,
         controller,
         prior: Vec::new(),
         recovery: Vec::new(),
@@ -907,19 +976,26 @@ fn attestation_to_json(a: &WarrantyAttestation) -> String {
         ));
     }
     let chain: Vec<String> = a.chain_hashes.iter().map(|h| q(h)).collect();
+    let mut events = String::new();
+    for (i, ev) in a.chain_events.iter().enumerate() {
+        if i > 0 { events.push(','); }
+        events.push_str(&format!("{{\"event_id\":{},\"kind\":{},\"recorded_unix\":{},\"sig\":{}}}", q(&ev.event_id), q(&ev.kind), ev.recorded_unix, q(&hex::encode(&ev.sig))));
+    }
     format!(
-        "{{\"v\":1,\"property_ref\":{},\"owner_pubkey\":{},\"warranties\":[{}],\"transfers\":[{}],\"chain_hashes\":[{}]}}",
+        "{{\"v\":1,\"property_ref\":{},\"genesis_owner_pubkey\":{},\"owner_pubkey\":{},\"warranties\":[{}],\"transfers\":[{}],\"chain_hashes\":[{}],\"chain_events\":[{}]}}",
         q(&a.property_ref),
+        q(&hex::encode(&(a.genesis_owner_pubkey))),
         q(&hex::encode(&(a.owner_pubkey))),
         warranties,
         transfers,
         chain.join(","),
+        events,
     )
 }
 
 fn attestation_from_json(text: &str) -> Result<WarrantyAttestation, String> {
     let j = JsonParser::parse(text).map_err(|e| format!("invalid attestation JSON: {e}"))?;
-    let v = json_u64_field(&j, "v")? as u8;
+    let v = json_u8_field(&j, "v")?;
     let mut warranties = Vec::new();
     for wj in j.get("warranties").and_then(Json::as_arr).ok_or("missing 'warranties'")? {
         warranties.push(mastercoin_escrow::WarrantyAttestationEntry {
@@ -931,7 +1007,7 @@ fn attestation_from_json(text: &str) -> Result<WarrantyAttestation, String> {
             transferable: json_bool_field(wj, "transferable")?,
             coverage_terms_digest: parse_bytes32(&json_str_field(wj, "coverage_terms_digest")?, "coverage_terms_digest")?,
             status: WarrantyStatus::parse(&json_str_field(wj, "status")?).map_err(|e| e.to_string())?,
-            claims_fulfilled: json_u64_field(wj, "claims_fulfilled")? as u32,
+            claims_fulfilled: json_u32_field(wj, "claims_fulfilled")?,
             issuer_sig: parse_sig(&json_str_field(wj, "issuer_sig")?, "issuer_sig")?,
         });
     }
@@ -948,38 +1024,84 @@ fn attestation_from_json(text: &str) -> Result<WarrantyAttestation, String> {
     for hj in j.get("chain_hashes").and_then(Json::as_arr).ok_or("missing 'chain_hashes'")? {
         chain_hashes.push(hj.as_str().ok_or("chain_hashes must be strings")?.to_string());
     }
+    let mut chain_events = Vec::new();
+    for evj in j.get("chain_events").and_then(Json::as_arr).ok_or("missing 'chain_events'")? {
+        chain_events.push(mastercoin_escrow::WarrantyChainEvent {
+            event_id: json_str_field(evj, "event_id")?,
+            kind: json_str_field(evj, "kind")?,
+            recorded_unix: json_u64_field(evj, "recorded_unix")?,
+            sig: parse_sig(&json_str_field(evj, "sig").unwrap_or_default(), "sig")?,
+        });
+    }
     Ok(WarrantyAttestation {
         v,
         property_ref: json_str_field(&j, "property_ref")?,
+        genesis_owner_pubkey: parse_pubkey(&json_str_field(&j, "genesis_owner_pubkey")?, "genesis_owner_pubkey")?,
         owner_pubkey: parse_pubkey(&json_str_field(&j, "owner_pubkey")?, "owner_pubkey")?,
         warranties,
         transfers,
         chain_hashes,
+        chain_events,
     })
 }
 
 fn title_to_json(a: &TitleAttestation) -> String {
+    let mut transfers = String::new();
+    for (i, t) in a.transfers.iter().enumerate() {
+        if i > 0 { transfers.push(','); }
+        transfers.push_str(&format!("{{\"from_pubkey\":{},\"to_pubkey\":{},\"price\":{},\"sale_unix\":{},\"sig\":{}}}", q(&hex::encode(&(t.from_pubkey))), q(&hex::encode(&(t.to_pubkey))), t.price, t.sale_unix, q(&hex::encode(&t.sig))));
+    }
+    let mut holds = String::new();
+    for (i, h) in a.legal_holds.iter().enumerate() {
+        if i > 0 { holds.push(','); }
+        holds.push_str(&format!("{{\"hold_id\":{},\"placed_by\":{},\"reason\":{},\"placed_unix\":{}}}", q(&h.hold_id), q(&hex::encode(&(h.placed_by))), q(&h.reason), h.placed_unix));
+    }
     format!(
-        "{{\"v\":1,\"property_ref\":{},\"controller_pubkey\":{},\"transfer_count\":{},\"legal_hold\":{},\"last_event_digest\":{},\"controller_sig\":{}}}",
+        "{{\"v\":1,\"property_ref\":{},\"genesis_controller_pubkey\":{},\"controller_pubkey\":{},\"transfer_count\":{},\"legal_hold\":{},\"last_event_digest\":{},\"controller_sig\":{},\"transfers\":[{}],\"legal_holds\":[{}]}}",
         q(&a.property_ref),
+        q(&hex::encode(&(a.genesis_controller_pubkey))),
         q(&hex::encode(&(a.controller_pubkey))),
         a.transfer_count,
         a.legal_hold,
         q(&hex::encode(&(a.last_event_digest))),
         q(&hex::encode(&a.controller_sig)),
+        transfers,
+        holds,
     )
 }
 
 fn title_from_json(text: &str) -> Result<TitleAttestation, String> {
     let j = JsonParser::parse(text).map_err(|e| format!("invalid title attestation JSON: {e}"))?;
+    let mut transfers = Vec::new();
+    for tj in j.get("transfers").and_then(Json::as_arr).ok_or("missing 'transfers'")? {
+        transfers.push(TitleTransferRecord {
+            from_pubkey: parse_pubkey(&json_str_field(tj, "from_pubkey")?, "from_pubkey")?,
+            to_pubkey: parse_pubkey(&json_str_field(tj, "to_pubkey")?, "to_pubkey")?,
+            price: json_u64_field(tj, "price")?,
+            sale_unix: json_u64_field(tj, "sale_unix")?,
+            sig: parse_sig(&json_str_field(tj, "sig")?, "sig")?,
+        });
+    }
+    let mut legal_holds = Vec::new();
+    for hj in j.get("legal_holds").and_then(Json::as_arr).ok_or("missing 'legal_holds'")? {
+        legal_holds.push(TitleLegalHoldRecord {
+            hold_id: json_str_field(hj, "hold_id")?,
+            placed_by: parse_pubkey(&json_str_field(hj, "placed_by")?, "placed_by")?,
+            reason: json_str_field(hj, "reason")?,
+            placed_unix: json_u64_field(hj, "placed_unix")?,
+        });
+    }
     Ok(TitleAttestation {
-        v: json_u64_field(&j, "v")? as u8,
+        v: json_u8_field(&j, "v")?,
         property_ref: json_str_field(&j, "property_ref")?,
+        genesis_controller_pubkey: parse_pubkey(&json_str_field(&j, "genesis_controller_pubkey")?, "genesis_controller_pubkey")?,
         controller_pubkey: parse_pubkey(&json_str_field(&j, "controller_pubkey")?, "controller_pubkey")?,
-        transfer_count: json_u64_field(&j, "transfer_count")? as u32,
+        transfer_count: json_u32_field(&j, "transfer_count")?,
         legal_hold: json_bool_field(&j, "legal_hold")?,
         last_event_digest: parse_bytes32(&json_str_field(&j, "last_event_digest")?, "last_event_digest")?,
         controller_sig: parse_sig(&json_str_field(&j, "controller_sig")?, "controller_sig")?,
+        transfers,
+        legal_holds,
     })
 }
 
@@ -1007,9 +1129,12 @@ fn cmd_export(args: &[String]) -> Result<(), String> {
             let att = TitleAttestation::signed(
                 &controller_sk,
                 st.vault_id.clone(),
-                st.transfers.len() as u32,
+                st.genesis_controller,
+                u32::try_from(st.transfers.len()).map_err(|_| "too many transfers".to_string())?,
                 st.legal_hold_active(),
                 st.last_digest,
+                st.transfers.iter().map(|t| TitleTransferRecord { from_pubkey: t.from_pubkey, to_pubkey: t.to_pubkey, price: t.price, sale_unix: t.sale_unix, sig: t.sig.clone() }).collect(),
+                st.holds.iter().map(|h| TitleLegalHoldRecord { hold_id: h.hold_id.clone(), placed_by: h.placed_by, reason: h.reason.clone(), placed_unix: h.placed_unix }).collect(),
             );
             att.verify().map_err(|e| format!("export would not verify: {e}"))?;
             write_file(out, &format!("{}\n", title_to_json(&att)))?;

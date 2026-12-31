@@ -275,39 +275,93 @@ pub fn title_attestation_payload(
     body
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TitleTransferRecord {
+    pub from_pubkey: [u8; 33],
+    pub to_pubkey: [u8; 33],
+    pub price: u64,
+    pub sale_unix: u64,
+    pub sig: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TitleLegalHoldRecord {
+    pub hold_id: String,
+    pub placed_by: [u8; 33],
+    pub reason: String,
+    pub placed_unix: u64,
+}
+
+fn title_attestation_v2_payload(a: &TitleAttestation) -> Vec<u8> {
+    let mut body = Vec::new();
+    push_lp_str(&mut body, &a.property_ref);
+    body.extend_from_slice(&a.genesis_controller_pubkey);
+    body.extend_from_slice(&a.controller_pubkey);
+    body.extend_from_slice(&a.transfer_count.to_be_bytes());
+    body.push(u8::from(a.legal_hold));
+    body.extend_from_slice(&a.last_event_digest);
+    body.extend_from_slice(&(a.transfers.len() as u32).to_be_bytes());
+    for t in &a.transfers {
+        body.extend_from_slice(&t.from_pubkey);
+        body.extend_from_slice(&t.to_pubkey);
+        body.extend_from_slice(&t.price.to_be_bytes());
+        body.extend_from_slice(&t.sale_unix.to_be_bytes());
+        push_lp_bytes(&mut body, &t.sig);
+    }
+    body.extend_from_slice(&(a.legal_holds.len() as u32).to_be_bytes());
+    for h in &a.legal_holds {
+        push_lp_str(&mut body, &h.hold_id);
+        body.extend_from_slice(&h.placed_by);
+        push_lp_str(&mut body, &h.reason);
+        body.extend_from_slice(&h.placed_unix.to_be_bytes());
+    }
+    body
+}
+
 /// Public, offline-verifiable title attestation (v1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TitleAttestation {
     pub v: u8,
     pub property_ref: String,
+    pub genesis_controller_pubkey: [u8; 33],
     pub controller_pubkey: [u8; 33],
     pub transfer_count: u32,
     pub legal_hold: bool,
     pub last_event_digest: [u8; 32],
     pub controller_sig: Vec<u8>,
+    pub transfers: Vec<TitleTransferRecord>,
+    pub legal_holds: Vec<TitleLegalHoldRecord>,
 }
 
 impl TitleAttestation {
     pub fn signed(
         controller_sk: &SecretKey,
         vault_id: impl Into<String>,
+        genesis_controller_pubkey: [u8; 33],
         transfer_count: u32,
         legal_hold: bool,
         last_event_digest: [u8; 32],
+        transfers: Vec<TitleTransferRecord>,
+        legal_holds: Vec<TitleLegalHoldRecord>,
     ) -> Self {
         let vault_id = vault_id.into();
         let controller_pubkey = controller_sk.compressed_pubkey();
-        let body = title_attestation_payload(&vault_id, &controller_pubkey, transfer_count, legal_hold, &last_event_digest);
-        let (_, sig) = sign_typed(controller_sk, "vault_event/v1", &body);
-        Self {
+        let mut att = Self {
             v: 1,
             property_ref: vault_id,
+            genesis_controller_pubkey,
             controller_pubkey,
             transfer_count,
             legal_hold,
             last_event_digest,
-            controller_sig: sig,
-        }
+            controller_sig: Vec::new(),
+            transfers,
+            legal_holds,
+        };
+        let body = title_attestation_v2_payload(&att);
+        let (_, sig) = sign_typed(controller_sk, "title_attestation/v1", &body);
+        att.controller_sig = sig;
+        att
     }
 
     pub fn verify(&self) -> Result<(), RecordContractError> {
@@ -318,6 +372,8 @@ impl TitleAttestation {
             )));
         }
         validate_nonempty_id("property_ref", &self.property_ref)?;
+        validate_compressed_pubkey(&self.genesis_controller_pubkey)
+            .map_err(|e| RecordContractError::InvalidInput(format!("genesis_controller_pubkey: {e}")))?;
         validate_compressed_pubkey(&self.controller_pubkey)
             .map_err(|e| RecordContractError::InvalidInput(format!("controller_pubkey: {e}")))?;
         if self.controller_sig.is_empty() {
@@ -325,14 +381,44 @@ impl TitleAttestation {
                 "missing controller signature".into(),
             ));
         }
-        let body = title_attestation_payload(
-            &self.property_ref,
-            &self.controller_pubkey,
-            self.transfer_count,
-            self.legal_hold,
-            &self.last_event_digest,
-        );
-        verify_typed_sig(&self.controller_pubkey, "vault_event/v1", &body, &self.controller_sig)?;
+        if self.transfers.len() > MAX_LEGAL_HOLDS_PER_VAULT * 16 || self.legal_holds.len() > MAX_LEGAL_HOLDS_PER_VAULT {
+            return Err(RecordContractError::InvalidInput("title attestation exceeds bounds".into()));
+        }
+        if self.transfer_count as usize != self.transfers.len() {
+            return Err(RecordContractError::InvalidInput("transfer_count does not match transfers".into()));
+        }
+        if self.legal_hold != !self.legal_holds.is_empty() {
+            return Err(RecordContractError::InvalidInput("legal_hold flag does not match legal_holds".into()));
+        }
+        let mut seen_holds = BTreeSet::new();
+        for h in &self.legal_holds {
+            validate_nonempty_id("hold_id", &h.hold_id)?;
+            if h.reason.is_empty() || h.reason.len() > MAX_TEXT_FIELD_BYTES || h.placed_unix == 0 {
+                return Err(RecordContractError::InvalidInput("invalid legal hold in attestation".into()));
+            }
+            validate_compressed_pubkey(&h.placed_by)
+                .map_err(|e| RecordContractError::InvalidInput(format!("hold placed_by: {e}")))?;
+            if !seen_holds.insert(h.hold_id.clone()) {
+                return Err(RecordContractError::InvalidInput("duplicate legal hold".into()));
+            }
+        }
+        let mut expected_from = self.genesis_controller_pubkey;
+        let mut last_digest = [0u8; 32];
+        for (i, t) in self.transfers.iter().enumerate() {
+            if t.from_pubkey != expected_from || t.sale_unix == 0 || t.from_pubkey == t.to_pubkey || t.sig.is_empty() {
+                return Err(RecordContractError::InvalidInput(format!("title transfer chain broken at index {i}")));
+            }
+            last_digest = verify_vault_transfer_sig(&t.from_pubkey, &self.property_ref, &t.to_pubkey, t.price, t.sale_unix, &t.sig)?;
+            expected_from = t.to_pubkey;
+        }
+        if expected_from != self.controller_pubkey {
+            return Err(RecordContractError::InvalidInput("controller_pubkey is not derived from transfer chain".into()));
+        }
+        if last_digest != self.last_event_digest {
+            return Err(RecordContractError::InvalidInput("last_event_digest does not match transfer chain".into()));
+        }
+        let body = title_attestation_v2_payload(self);
+        verify_typed_sig(&self.controller_pubkey, "title_attestation/v1", &body, &self.controller_sig)?;
         Ok(())
     }
 }

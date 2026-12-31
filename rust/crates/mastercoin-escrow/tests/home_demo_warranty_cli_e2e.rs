@@ -248,6 +248,109 @@ fn transfer_by_non_owner_fails_and_title_hold_blocks_sale() {
     // key files must never leak secrets onto stdout: keygen printed only a pubkey
     let out = run_ok(&["keygen", "--out", dir.join("extra.key").to_str().unwrap()]);
     assert_eq!(out.trim().len(), 66);
+    // keygen must never overwrite an existing key
+    run_err(&["keygen", "--out", dir.join("extra.key").to_str().unwrap()]);
     let _ = (issuer_key, owner_key);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn write_tampered(dir: &PathBuf, name: &str, text: String) -> String {
+    let p = dir.join(name);
+    fs::write(&p, text).unwrap();
+    p.to_str().unwrap().to_string()
+}
+
+#[test]
+fn verify_rejects_status_claims_and_transfer_history_tampering() {
+    let fx = build_fixture();
+    let cases: Vec<String> = vec![
+        fx.attestation_text.replacen("\"status\":\"void_on_transfer\"", "\"status\":\"active\"", 1),
+        fx.attestation_text.replacen("\"status\":\"active\"", "\"status\":\"revoked\"", 1),
+        fx.attestation_text.replacen("\"claims_fulfilled\":1", "\"claims_fulfilled\":2", 1),
+        fx.attestation_text.replacen("\"sale_unix\":3000", "\"sale_unix\":3001", 1),
+        // pasted chain_hashes from another passport would not match recomputed events;
+        // flipping one exported chain hash must fail recomputation
+        fx.attestation_text.replacen("\"chain_hashes\":[\"", "\"chain_hashes\":[\"0", 1),
+    ];
+    for (i, tampered) in cases.iter().enumerate() {
+        assert_ne!(tampered, &fx.attestation_text, "case {i} must change the attestation");
+        let p = write_tampered(&fx.dir, &format!("tamper-{i}.json"), tampered.clone());
+        run_err(&["verify", "--attestation", &p]);
+    }
+    let _ = fs::remove_dir_all(&fx.dir);
+}
+
+#[test]
+fn verify_rejects_substituted_issuer_key_and_signature() {
+    let dir = temp_dir("issuer-sub");
+    let (issuer_key, _ipk) = keygen(&dir, "issuer.key");
+    let (stranger_key, stranger_pk) = keygen(&dir, "stranger.key");
+    let (_owner_key, owner_pk) = keygen(&dir, "owner.key");
+    let terms = dir.join("terms.txt");
+    fs::write(&terms, b"terms v1").unwrap();
+    let passport = dir.join("passport.json");
+    let ps = passport.to_str().unwrap().to_string();
+    run_ok(&["passport-create", "--passport", &ps, "--property-ref", "vault-oak-42", "--owner-pubkey", &owner_pk]);
+    run_ok(&["warranty-issue", "--passport", &ps, "--issuer-key", &issuer_key, "--warranty-id", "w1", "--category", "hvac", "--start", "1000", "--expires", "9999999999", "--transferable", "true", "--terms-file", terms.to_str().unwrap()]);
+    let att = dir.join("att.json");
+    run_ok(&["export", "--passport", &ps, "--out", att.to_str().unwrap()]);
+    let text = fs::read_to_string(&att).unwrap();
+    run_ok(&["verify", "--attestation", att.to_str().unwrap()]);
+    // genesis owner binding: no transfers yet, replacing the owner must fail
+    let (_o2, other_pk) = keygen(&dir, "other.key");
+    let owner_tampered = text.replacen(&owner_pk, &other_pk, 1);
+    assert_ne!(owner_tampered, text);
+    run_err(&["verify", "--attestation", &write_tampered(&dir, "owner.json", owner_tampered)]);
+    // substituted issuer key + a signature made by that key over the same payload
+    // (obtained by issuing the identical warranty with the stranger key elsewhere)
+    let dir2 = temp_dir("issuer-sub2");
+    let (_ok2, owner2_pk) = keygen(&dir2, "owner.key");
+    let terms2 = dir2.join("terms.txt");
+    fs::write(&terms2, b"terms v1").unwrap();
+    let pp2 = dir2.join("passport.json");
+    run_ok(&["passport-create", "--passport", pp2.to_str().unwrap(), "--property-ref", "vault-oak-42", "--owner-pubkey", &owner2_pk]);
+    run_ok(&["warranty-issue", "--passport", pp2.to_str().unwrap(), "--issuer-key", &stranger_key, "--warranty-id", "w1", "--category", "hvac", "--start", "1000", "--expires", "9999999999", "--transferable", "true", "--terms-file", terms2.to_str().unwrap()]);
+    let att2 = dir2.join("att2.json");
+    run_ok(&["export", "--passport", pp2.to_str().unwrap(), "--out", att2.to_str().unwrap()]);
+    let text2 = fs::read_to_string(&att2).unwrap();
+    let good_pk = json_str(&text, "issuer_pubkey");
+    let good_sig = json_str(&text, "issuer_sig");
+    let bad_sig = json_str(&text2, "issuer_sig");
+    let substituted = text.replacen(&good_pk, &stranger_pk, 1).replacen(&good_sig, &bad_sig, 1);
+    assert_ne!(substituted, text);
+    run_err(&["verify", "--attestation", &write_tampered(&dir, "sub.json", substituted)]);
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir2);
+}
+
+#[test]
+fn verify_rejects_parser_abuse_and_title_chain_tampering() {
+    let fx = build_fixture();
+    // out-of-range version, string-where-int-expected, duplicate keys
+    run_err(&["verify", "--attestation", &write_tampered(&fx.dir, "v257.json", fx.attestation_text.replacen("\"v\":1", "\"v\":257", 1))]);
+    run_err(&["verify", "--attestation", &write_tampered(&fx.dir, "vstr.json", fx.attestation_text.replacen("\"v\":1", "\"v\":\"1\"", 1))]);
+    run_err(&["verify", "--attestation", &write_tampered(&fx.dir, "dup.json", fx.attestation_text.replacen("{\"v\":1,", "{\"v\":1,\"v\":1,", 1))]);
+    // deep nesting must error, not overflow the stack
+    run_err(&["verify", "--attestation", &write_tampered(&fx.dir, "deep.json", "[".repeat(200_000))]);
+    // title: genesis, transfer chain and signed holds are all bound
+    let dir = temp_dir("title-tamper");
+    let (seller_key, seller_pk) = keygen(&dir, "seller.key");
+    let (buyer_key, buyer_pk) = keygen(&dir, "buyer.key");
+    let (_third, third_pk) = keygen(&dir, "third.key");
+    let vault = dir.join("vault.json");
+    let vs = vault.to_str().unwrap().to_string();
+    run_ok(&["vault-create", "--vault", &vs, "--vault-id", "vault-oak-42", "--controller-pubkey", &seller_pk]);
+    run_ok(&["title-transfer", "--vault", &vs, "--controller-key", &seller_key, "--new-controller", &buyer_pk, "--price", "250000", "--sale-unix", "4000"]);
+    run_ok(&["title-hold", "--vault", &vs, "--hold-id", "hold-1", "--reason", "court-order", "--placed-by", &buyer_pk, "--placed-unix", "5000"]);
+    let title_att = dir.join("title.json");
+    run_ok(&["export", "--vault", &vs, "--controller-key", &buyer_key, "--out", title_att.to_str().unwrap()]);
+    let title_text = fs::read_to_string(&title_att).unwrap();
+    run_ok(&["verify-title", "--attestation", title_att.to_str().unwrap()]);
+    assert!(title_text.contains("\"legal_hold\":true"), "{title_text}");
+    run_err(&["verify-title", "--attestation", &write_tampered(&dir, "t1.json", title_text.replacen(&seller_pk, &third_pk, 1))]);
+    run_err(&["verify-title", "--attestation", &write_tampered(&dir, "t2.json", title_text.replacen("\"price\":250000", "\"price\":250001", 1))]);
+    run_err(&["verify-title", "--attestation", &write_tampered(&dir, "t3.json", title_text.replacen("court-order", "court-ord3r", 1))]);
+    run_err(&["verify-title", "--attestation", &write_tampered(&dir, "t4.json", title_text.replacen("\"transfer_count\":1", "\"transfer_count\":257", 1))]);
+    let _ = fs::remove_dir_all(&fx.dir);
     let _ = fs::remove_dir_all(&dir);
 }
