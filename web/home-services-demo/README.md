@@ -24,7 +24,50 @@ Options: `--port N` (default 8734), `--data-dir DIR` (default
 the CLI `keygen` command inside that data directory and are never sent to
 the browser. Records are labelled **not anchored** until a confirmed Signet
 txid matching the page's DCAN anchor payload is entered and checked against
-`https://signet-api.mastercoin.org/tx/<txid>`; nothing is ever broadcast.
+`https://signet-api.mastercoin.org/tx/<txid>`. Broadcasting stays disabled
+unless the operator enables it as described below.
+
+### Anchor to Signet (operator-enabled, optional)
+
+By default the server never broadcasts. To enable the **Anchor to Signet**
+button, the operator first creates a dedicated Bitcoin Signet wallet with
+their own Bitcoin Core node (never reuse a wallet holding real funds):
+
+```sh
+# On the operator's Signet node (Bitcoin Core, -signet):
+bitcoin-cli -signet createwallet mastercoin-home-demo-signet
+bitcoin-cli -signet -rpcwallet=mastercoin-home-demo-signet getnewaddress
+# Fund that address with Signet coins from a Signet faucet, then start:
+python3 contrib/mastercoin/tools/home_services_demo_server.py \
+  --bin rust/target/release/mastercoin-home-demo \
+  --signet-rpc http://127.0.0.1:38332 \
+  --signet-wallet mastercoin-home-demo-signet \
+  --signet-cookie-file ~/.bitcoin/signet/.cookie
+```
+
+The server checks `getblockchaininfo` and refuses any chain other than
+`signet` (regtest is accepted only in tests). It builds one Omni Class C
+transaction — a single 75-byte `OP_RETURN` (`omni` + type 200 + the
+passport's DCAN payload from `mastercoin-home-demo anchor-payload`), plus
+wallet change back to the same wallet — signs it with the wallet, checks
+the fee is at most 5,000 sats and `testmempoolaccept` passes, persists the
+signed transaction and txid, and only then broadcasts. Repeated clicks
+reuse that same transaction (rate-limited); no user-supplied destination
+is ever used, and no credentials or keys are returned or logged.
+
+**What the anchor covers:** the on-chain DCAN (profile
+`mastercoin-warranty-passport/v1`) commits to the passport `chain_hashes`
+— every warranty registration/claim and ownership transfer at broadcast
+time. The installation record document is bound alongside it: the server
+stores a SHA-256 binding over the passport merkle root/profile/epoch/
+entry count and the record's doc-vault commitment, and re-checks it on
+every status read. A later warranty, transfer, or record change makes
+the old anchor show as **stale**, never as current. Status is **pending**
+until **Refresh anchor status** fetches the txid through the public
+read-only Signet API, matches every DCAN field with at least one
+confirmation, and `mastercoin-home-demo verify` succeeds against that
+transaction's `OP_RETURN`; only then is it **confirmed**. The manual
+txid check below the button is unchanged.
 
 Tests: `python3 contrib/mastercoin/tools/test_home_services_demo_server.py`
 (create → issue warranty → transfer → verify against the real CLI, plus

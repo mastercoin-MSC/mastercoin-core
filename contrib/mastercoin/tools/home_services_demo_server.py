@@ -393,7 +393,7 @@ class DemoApp:
         if not current:
             return {"status": "stale", "label": "stale (state changed since anchor)",
                     "txid": stored.get("txid", ""), "binding": binding, "stored": stored}
-        if stored.get("confirmed"):
+        if stored.get("confirmed") and meta.get("anchored") is not False:
             return {"status": "confirmed", "label": "anchored (Signet, confirmed)",
                     "txid": stored.get("txid", ""), "binding": binding, "stored": stored}
         return {"status": "pending", "label": "pending (broadcast, awaiting confirmation)",
@@ -959,4 +959,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
-

@@ -255,6 +255,261 @@ class TestNegativesNoCli(Base):
                 self.assertFalse(self.app._load_meta(iid)["anchored"])
 
 
+def _anchor_payload(root="aa" * 32, prof="bb" * 16, epoch=1, count=1):
+    dcan = (b"DCAN" + bytes([1]) + epoch.to_bytes(8, "big")
+            + count.to_bytes(4, "big") + bytes.fromhex(root) + bytes.fromhex(prof))
+    pushed = b"omni" + b"\x00\x00\x00\xc8" + dcan
+    script = b"\x6a\x49" + pushed
+    return {"merkle_root": root, "profile_digest": prof, "epoch_seq": epoch,
+            "entry_count": count, "dcan_payload_hex": dcan.hex(),
+            "op_return_hex": script.hex(), "profile": "mastercoin-warranty-passport/v1"}
+
+
+def _api_tx(payload, confirmations=1):
+    return {"confirmations": confirmations,
+            "outputs": [{"script_hex": payload["op_return_hex"]}]}
+
+
+class FakeCli:
+    def __init__(self, payload):
+        self.payload = dict(payload)
+
+    def __call__(self, args):
+        if args[0] == "anchor-payload":
+            return dict(self.payload)
+        if args[0] == "export":
+            out = args[args.index("--out") + 1]
+            Path(out).write_text("{}", encoding="utf-8")
+            return {"status": "exported"}
+        if args[0] == "verify":
+            if "--op-return" in args:
+                got = args[args.index("--op-return") + 1]
+                if got != self.payload["op_return_hex"]:
+                    raise srv.CliError("anchor mismatch")
+            return {"status": "verified"}
+        raise srv.CliError(f"unexpected cli {args[0]}")
+
+
+class FakeRpc:
+    def __init__(self, chain="signet", fee="0.00001000", allowed=True, on_send=None):
+        self.chain, self.fee, self.allowed, self.on_send = chain, fee, allowed, on_send
+        self.calls = []
+        self.data_hex = None
+        self.txid = "ab" * 32
+
+    def call(self, method, params=None, wallet=False):
+        params = params or []
+        self.calls.append(method)
+        if method == "getblockchaininfo":
+            return {"chain": self.chain}
+        if method == "walletcreatefundedpsbt":
+            self.data_hex = params[1][0]["data"]
+            assert list(params[1][0].keys()) == ["data"], "no user destination allowed"
+            return {"psbt": "psbt-stub", "fee": self.fee, "changepos": 1}
+        if method == "walletprocesspsbt":
+            return {"psbt": "signed", "hex": "rawtxhex", "complete": True}
+        if method == "decoderawtransaction":
+            script = "6a49" + self.data_hex
+            return {"txid": self.txid, "vout": [
+                {"scriptPubKey": {"hex": script}},
+                {"scriptPubKey": {"hex": "0014" + "00" * 20}}]}
+        if method == "testmempoolaccept":
+            return [{"txid": self.txid, "allowed": self.allowed}]
+        if method == "sendrawtransaction":
+            if self.on_send:
+                self.on_send(params[0])
+            return self.txid
+        raise AssertionError(method)
+
+    def count(self, method):
+        return self.calls.count(method)
+
+
+class TestSignetAnchor(Base):
+    def _make(self, rpc=None, **kw):
+        app = srv.DemoApp(BIN or Path("missing"), Path(self.tmp.name) / "data",
+                          REPO / "web" / "home-services-demo", token="test-token",
+                          signet_rpc=rpc, **kw)
+        iid = "abc123"
+        d = app._inst_dir(iid)
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "passport.json").write_text(
+            json.dumps({"owner_pubkey": "00" * 33}), encoding="utf-8")
+        salt = b"\x01" * 32
+        (d / "record.bin").write_bytes(b"installation record bytes")
+        rec = srv.doc_commitment(b"installation record bytes", salt)
+        app._save_meta({"id": iid, "property_ref": "X1", "owner_pubkey": "00" * 33,
+                        "anchor_txid": "", "anchored": False, "record": rec})
+        payload = _anchor_payload()
+        app.cli = FakeCli(payload)
+        return app, iid, payload
+
+    def test_anchor_disabled_by_default(self):
+        app, iid, _ = self._make(rpc=None)
+        status, body = self.call("POST", f"/api/installations/{iid}/anchor",
+                                 self.auth, {})
+        # self.call uses self.app; drive app directly
+        status, _h, out = app.handle("POST", f"/api/installations/{iid}/anchor",
+                                     self.auth, b"{}")
+        self.assertEqual(status, 400)
+        self.assertIn("disabled", json.loads(out)["error"])
+        status, _h, out = app.handle("GET", "/api/bootstrap", dict(HOST), b"")
+        self.assertFalse(json.loads(out)["signet_enabled"])
+
+    def test_refuses_mainnet_and_testnet(self):
+        for chain in ("main", "test", "testnet4"):
+            with self.subTest(chain=chain):
+                rpc = FakeRpc(chain=chain)
+                app, iid, _ = self._make(rpc=rpc)
+                with self.assertRaises(srv.CliError):
+                    app.anchor_broadcast(iid)
+                self.assertEqual(rpc.count("walletcreatefundedpsbt"), 0)
+                self.assertEqual(rpc.count("sendrawtransaction"), 0)
+
+    def test_regtest_only_when_allowed_for_tests(self):
+        rpc = FakeRpc(chain="regtest")
+        app, iid, _ = self._make(rpc=rpc)
+        with self.assertRaises(srv.CliError):
+            app.anchor_broadcast(iid)
+        rpc2 = FakeRpc(chain="regtest")
+        app2, iid2, _ = self._make(rpc=rpc2, allow_regtest=True)
+        view = app2.anchor_broadcast(iid2)
+        self.assertEqual(view["anchor_status"], "pending")
+
+    def test_broadcast_persists_before_send_and_is_idempotent(self):
+        seen = {}
+
+        def on_send(raw):
+            seen["raw"] = raw
+            meta = json.loads((Path(self.tmp.name) / "data" / "inst" / "abc123"
+                               / "meta.json").read_text())
+            seen["persisted_raw"] = meta["signet_anchor"]["raw_tx_hex"]
+            seen["persisted_txid"] = meta["signet_anchor"]["txid"]
+
+        rpc = FakeRpc(on_send=on_send)
+        app, iid, payload = self._make(rpc=rpc)
+        view = app.anchor_broadcast(iid)
+        self.assertEqual(view["anchor_status"], "pending")
+        self.assertEqual(view["anchor_txid"], rpc.txid)
+        self.assertEqual(seen["persisted_raw"], "rawtxhex")
+        self.assertEqual(seen["persisted_txid"], rpc.txid)
+        self.assertEqual(rpc.count("sendrawtransaction"), 1)
+        # Immediate repeat: rate-limited, same tx, no new PSBT or broadcast.
+        view = app.anchor_broadcast(iid)
+        self.assertIn("RATE LIMITED", view["anchor_broadcast"])
+        self.assertEqual(rpc.count("walletcreatefundedpsbt"), 1)
+        self.assertEqual(rpc.count("sendrawtransaction"), 1)
+        # After the rate-limit window the SAME raw tx is retried.
+        meta = app._load_meta(iid)
+        meta["signet_anchor"]["last_broadcast_at"] = 1
+        app._save_meta(meta)
+        view = app.anchor_broadcast(iid)
+        self.assertEqual(view["anchor_broadcast"], "BROADCAST")
+        self.assertEqual(rpc.count("walletcreatefundedpsbt"), 1)
+        self.assertEqual(rpc.count("sendrawtransaction"), 2)
+
+    def test_anchor_endpoint_routing_and_auth(self):
+        rpc = FakeRpc()
+        app, iid, _ = self._make(rpc=rpc)
+        status, _h, out = app.handle("POST", f"/api/installations/{iid}/anchor",
+                                     self.auth, b"{}")
+        self.assertEqual(status, 200, out)
+        body = json.loads(out)
+        self.assertEqual(body["anchor_status"], "pending")
+        self.assertTrue(body["signet_enabled"])
+        # Bad token still rejected on the new endpoint.
+        status, _h, _o = app.handle(
+            "POST", f"/api/installations/{iid}/anchor",
+            {**HOST, "x-demo-token": "wrong"}, b"{}")
+        self.assertEqual(status, 403)
+        # Status endpoint routes too (no confirmed tx yet -> stays pending).
+        status, _h, out = app.handle(
+            "POST", f"/api/installations/{iid}/anchor-status", self.auth, b"{}")
+        self.assertEqual(status, 200, out)
+        self.assertEqual(json.loads(out)["anchor_status"], "pending")
+
+    def test_fee_cap_refuses_before_signing(self):
+        rpc = FakeRpc(fee="0.00100000")  # 100,000 sats > 5,000 cap
+        app, iid, _ = self._make(rpc=rpc)
+        with self.assertRaises(srv.CliError) as cm:
+            app.anchor_broadcast(iid)
+        self.assertIn("fee", str(cm.exception))
+        self.assertEqual(rpc.count("walletprocesspsbt"), 0)
+        self.assertEqual(rpc.count("sendrawtransaction"), 0)
+
+    def test_mempool_rejection_does_not_broadcast(self):
+        rpc = FakeRpc(allowed=False)
+        app, iid, _ = self._make(rpc=rpc)
+        with self.assertRaises(srv.CliError):
+            app.anchor_broadcast(iid)
+        self.assertEqual(rpc.count("sendrawtransaction"), 0)
+
+    def test_confirmed_only_after_signet_api_and_cli_verify(self):
+        rpc = FakeRpc()
+        app, iid, payload = self._make(rpc=rpc)
+        app.anchor_broadcast(iid)
+        view = app.anchor_status(iid, fetcher=lambda _t: None)
+        self.assertEqual(view["anchor_check"], "TX NOT FOUND")
+        self.assertEqual(view["anchor_status"], "pending")
+        view = app.anchor_status(iid, fetcher=lambda _t: _api_tx(payload, 0))
+        self.assertEqual(view["anchor_check"], "NOT CONFIRMED")
+        self.assertFalse(view["anchored"])
+        view = app.anchor_status(iid, fetcher=lambda _t: _api_tx(payload, 1))
+        self.assertEqual(view["anchor_check"], "MATCH")
+        self.assertEqual(view["anchor_status"], "confirmed")
+        self.assertTrue(view["anchored"])
+        # A later passport change (new warranty/transfer root) makes it stale.
+        app.cli.payload = _anchor_payload(root="ff" * 32)
+        view = app.detail(iid)
+        self.assertEqual(view["anchor_status"], "stale")
+        self.assertFalse(view["anchored"])
+        view = app.anchor_status(iid, fetcher=lambda _t: _api_tx(payload, 1))
+        self.assertEqual(view["anchor_check"], "STALE")
+
+    def test_record_tamper_makes_anchor_stale(self):
+        rpc = FakeRpc()
+        app, iid, payload = self._make(rpc=rpc)
+        app.anchor_broadcast(iid)
+        view = app.anchor_status(iid, fetcher=lambda _t: _api_tx(payload, 1))
+        self.assertEqual(view["anchor_status"], "confirmed")
+        (app._inst_dir(iid) / "record.bin").write_bytes(b"tampered record")
+        view = app.detail(iid)
+        self.assertEqual(view["anchor_status"], "stale")
+        self.assertFalse(view["anchored"])
+
+    def test_rpc_cookie_auth_never_in_output(self):
+        cookie = Path(self.tmp.name) / ".cookie"
+        cookie.write_text("__cookie__:topsecretpassword", encoding="utf-8")
+        client = srv.SignetRpcClient("http://127.0.0.1:38332", "w1", cookie)
+        captured = {}
+
+        class Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return json.dumps({"result": {"chain": "signet"}}).encode()
+
+        def fake_urlopen(req, timeout=None):
+            captured["url"] = req.full_url
+            captured["auth"] = req.headers.get("Authorization")
+            return Resp()
+
+        orig = srv.urllib.request.urlopen
+        srv.urllib.request.urlopen = fake_urlopen
+        try:
+            out = client.call("getblockchaininfo", [], wallet=True)
+        finally:
+            srv.urllib.request.urlopen = orig
+        self.assertEqual(out, {"chain": "signet"})
+        self.assertIn("/wallet/w1", captured["url"])
+        self.assertNotIn("topsecretpassword", json.dumps(out))
+        self.assertNotIn("topsecretpassword", captured["url"])
+
+
 @NEEDS_CLI
 class TestFlow(Base):
     def test_create_issue_transfer_verify(self):

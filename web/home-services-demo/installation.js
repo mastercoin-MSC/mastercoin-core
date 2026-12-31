@@ -55,12 +55,21 @@ function render(view) {
   $("out-state").textContent = lines.join("\n");
   const a = view.anchor_payload;
   $("out-anchor").textContent = a
-    ? ("DCAN anchor payload (not broadcast):\n" + JSON.stringify(a, null, 2))
+    ? ("DCAN anchor payload:\n" + JSON.stringify(a, null, 2) +
+       "\nanchor txid: " + (view.anchor_txid || "-") +
+       "\nrecord commitment: " + (view.record_commitment || "-") +
+       "\nanchor binding: " + (view.anchor_binding || "-"))
     : "No anchor payload yet.";
-  const anchored = !!view.anchored;
-  $("anchor-state").textContent = anchored
-    ? "anchored (Signet, confirmed)" : "not anchored";
-  $("anchor-state").className = "outcome " + (anchored ? "ok" : "err");
+  const status = view.anchor_status || (view.anchored ? "confirmed" : "not anchored");
+  $("anchor-state").textContent = view.anchor_label || status;
+  $("anchor-state").className = "outcome " + (status === "confirmed" ? "ok" : "err");
+  if (view.anchor_covers) $("anchor-covers").textContent = view.anchor_covers;
+  const bc = $("btn-anchor-broadcast");
+  if (bc) {
+    bc.disabled = !view.signet_enabled;
+    bc.textContent = view.signet_enabled ? "Anchor to Signet"
+      : "Anchor to Signet (disabled: operator did not enable Signet RPC)";
+  }
 }
 
 async function boot() {
@@ -116,6 +125,30 @@ $("btn-verify").addEventListener("click", async () => {
     out.className = "outcome ok";
     render(v);
   } catch (e) { out.textContent = "FAILED: " + e.message; out.className = "outcome err"; }
+});
+
+$("btn-anchor-broadcast").addEventListener("click", async () => {
+  const out = $("out-anchor-broadcast");
+  try {
+    if (!currentId) throw new Error("create an installation first");
+    const v = await post("/api/installations/" + currentId + "/anchor", {});
+    out.textContent = (v.anchor_broadcast || v.anchor_status || "") +
+      (v.anchor_txid ? " txid: " + v.anchor_txid : "");
+    out.className = "outcome " + (v.anchor_status === "pending" || v.anchor_status === "confirmed" ? "ok" : "err");
+    render(v);
+  } catch (e) { out.textContent = "Error: " + e.message; out.className = "outcome err"; }
+});
+
+$("btn-anchor-status").addEventListener("click", async () => {
+  const out = $("out-anchor-broadcast");
+  try {
+    if (!currentId) throw new Error("create an installation first");
+    const v = await post("/api/installations/" + currentId + "/anchor-status", {});
+    out.textContent = (v.anchor_check || v.anchor_status || "") +
+      (v.anchor_txid ? " txid: " + v.anchor_txid : "");
+    out.className = "outcome " + (v.anchor_check === "MATCH" ? "ok" : "err");
+    render(v);
+  } catch (e) { out.textContent = "Error: " + e.message; out.className = "outcome err"; }
 });
 
 $("btn-anchor").addEventListener("click", async () => {

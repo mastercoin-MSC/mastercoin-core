@@ -10,7 +10,7 @@
 <body>
 <main>
   <h1>Mastercoin Home Services Demo</h1>
-  <p class="banner">Experimental — Signet only — not audited — no real funds. Never enter seed words or private keys. This demo never broadcasts.</p>
+  <p class="banner">Experimental — Signet only — not audited — no real funds. Never enter seed words or private keys. Broadcasting is disabled unless the operator started the server with Signet RPC options.</p>
   <p class="muted"><a href="./index.html">Document vault</a> · This page is the clickable installation flow served by the local demo server.</p>
 
   <section class="card">
@@ -49,7 +49,11 @@
   <section class="card">
     <h2>Anchoring (Signet)</h2>
     <p id="anchor-state" class="outcome">not anchored</p>
+    <p class="muted" id="anchor-covers"></p>
     <pre class="mono" id="out-anchor">No anchor payload yet.</pre>
+    <button class="btn primary" id="btn-anchor-broadcast" type="button">Anchor to Signet</button>
+    <button class="btn" id="btn-anchor-status" type="button">Refresh anchor status</button>
+    <p id="out-anchor-broadcast" class="outcome" role="status"></p>
     <label>Confirmed Signet txid <input type="text" id="anchor-txid" placeholder="64 hex txid" /></label>
     <button class="btn" id="btn-anchor" type="button">Check Signet txid</button>
     <p id="out-anchor-check" class="outcome" role="status"></p>
