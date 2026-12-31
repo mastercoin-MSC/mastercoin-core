@@ -1225,6 +1225,27 @@ impl L1BridgeWatcher {
                 }
             }
         }
+        // B-1 fail-closed (Gemini): a minted height whose block hash is not
+        // tracked cannot be checked against the active chain, so a reorg
+        // orphaning it would be undetectable. Halt rather than assume it
+        // survived. A height is expected to be tracked when it is above the
+        // scanned cursor (mid-block mint persisted before the end-of-block
+        // cursor write) or within the retained hash window below it;
+        // heights pruned with the window (see `prune_old_block_hashes`)
+        // are legitimately untracked and do not halt.
+        for (k, h) in &heights {
+            if hashes.contains_key(h) {
+                continue;
+            }
+            let should_be_tracked = match last_h {
+                None => true,
+                Some(c) if *h > c => true,
+                Some(c) => c.saturating_sub(*h) < MAX_TRACKED_BLOCK_HASHES as u64,
+            };
+            if should_be_tracked {
+                reversed.insert(k.clone());
+            }
+        }
         for pegout in &mut pegouts {
             if pegout.pegout_uid.is_empty() {
                 pegout.pegout_uid = new_pegout_uid();
@@ -1461,10 +1482,33 @@ impl L1BridgeWatcher {
         )
     }
 
+    /// Mark every minted credit reversed: fail-closed halt used when the
+    /// active chain cannot be verified against tracked hashes (M-1).
+    fn fail_closed_unverifiable_reorg(&mut self) {
+        for k in &self.minted_txids {
+            self.reversed_minted_txids.insert(k.clone());
+        }
+        for k in self.minted_heights.keys() {
+            self.reversed_minted_txids.insert(k.clone());
+        }
+    }
+
     /// Operator-only: clear the reorg halt after manual reconciliation
     /// (the orphaned deposit re-confirmed on the active chain, or an equal
     /// shielded credit burned/frozen in the pool). Returns how many reversed
     /// credits were cleared and persists the cleared state.
+    ///
+    /// B-2 note: this deliberately does not rewrite `minted_heights`.
+    /// A re-confirmed deposit is re-sighted by the next scan, which
+    /// refreshes its recorded height to the re-confirmation height
+    /// without re-minting (see `scan_and_mint_pegins_inner`). A credit
+    /// reconciled by burning the pool note is never re-sighted, and this
+    /// API cannot distinguish that case from re-confirmation, so its
+    /// stale height is kept: a later rollback below it re-halts. That
+    /// spurious re-halt is the fail-closed direction (an operator clears
+    /// it again); dropping the height instead would fail open for a
+    /// re-confirmed deposit that is orphaned a second time. The key
+    /// stays in `minted_txids` either way, so it can never re-mint.
     pub fn clear_reorg_halt(&mut self) -> Result<usize, String> {
         let cleared = self.reversed_minted_txids.len();
         self.reversed_minted_txids.clear();
@@ -1491,13 +1535,47 @@ impl L1BridgeWatcher {
         let tip = self.rpc.get_block_count()?;
         let mut reorg_detected = false;
 
-        if let Some(mut check_h) = self.last_scanned_height {
+        // Reorg detection must cover every tracked height, not only the
+        // scan cursor: a mint persisted mid-block (B-1) sits above
+        // `last_scanned_height`, so start from the highest height that
+        // has a recorded mint or a stored block hash.
+        let tracked_tip = self
+            .last_scanned_height
+            .into_iter()
+            .chain(self.minted_heights.values().copied())
+            .chain(self.block_hashes.keys().copied())
+            .max();
+        if let Some(mut check_h) = tracked_tip {
             if check_h > tip {
                 reorg_detected = true;
                 check_h = tip;
                 self.rollback_to_height(Some(check_h));
             }
-            while let Some(stored) = self.block_hashes.get(&check_h).cloned() {
+            let mut walked = 0usize;
+            loop {
+                walked += 1;
+                // M-1: exhausting the tracked window without finding a
+                // common ancestor, or reaching a height with no stored
+                // hash, must fail closed instead of assuming no reorg.
+                let unverifiable = walked > MAX_TRACKED_BLOCK_HASHES;
+                let stored = if unverifiable {
+                    None
+                } else {
+                    self.block_hashes.get(&check_h).cloned()
+                };
+                let Some(stored) = stored else {
+                    reorg_detected = true;
+                    let had_minted =
+                        !self.minted_txids.is_empty() || !self.minted_heights.is_empty();
+                    self.fail_closed_unverifiable_reorg();
+                    self.save_state()?;
+                    if !had_minted {
+                        return Err(format!(
+                            "bridge reorg check failed closed: no verifiable block hash at height {check_h} (tracked window exhausted or hash missing)"
+                        ));
+                    }
+                    break;
+                };
                 let active = self.rpc.get_block_hash(check_h)?;
                 if active == stored {
                     break;
@@ -1553,6 +1631,28 @@ impl L1BridgeWatcher {
                 let txids = self.rpc.omni_list_block_transactions(height)?;
                 for txid in txids {
                     if self.minted_txids.contains(&txid) {
+                        // B-2: an already-minted deposit re-sighted on the
+                        // active chain at a new height (re-confirmed after
+                        // an orphan + operator halt-clear) refreshes its
+                        // recorded height without re-minting, so a second
+                        // reorg orphaning the new height halts. Only a
+                        // fully valid deposit refreshes; anything else is
+                        // ignored exactly as an unminted invalid tx is.
+                        let tx = self.rpc.omni_get_transaction(&txid)?;
+                        let tx_confs0 = if tip >= height { confs } else { tx.confirmations };
+                        if tx.valid
+                            && tx.reference_address == self.peg_address
+                            && tx.property_id != BTC_ASSET_ID
+                            && self.allowed_assets.contains(&tx.property_id)
+                            && tx.amount_atomic != 0
+                            && tx_confs0 >= self.min_confirmations
+                            && self.pegin_intents.contains_key(&tx.sending_address)
+                            && self.minted_heights.get(&txid) != Some(&height)
+                        {
+                            self.block_hashes.insert(height, bhash.clone());
+                            self.minted_heights.insert(txid.clone(), height);
+                            self.save_state()?;
+                        }
                         continue;
                     }
                     let tx = self.rpc.omni_get_transaction(&txid)?;
@@ -1595,6 +1695,11 @@ impl L1BridgeWatcher {
                         Some(&self.pool_admin_token_hex),
                         Some(&body),
                     )?;
+                    // B-1: record this block's hash before persisting the
+                    // mint, so the mint and its backing hash land in the
+                    // same save; a later error/crash in this block cannot
+                    // leave a minted deposit whose reorg is undetectable.
+                    self.block_hashes.insert(height, bhash.clone());
                     self.record_minted_deposit(txid, height);
                     // Persist immediately after each mint so a crash mid-block can never double-mint.
                     self.save_state()?;
@@ -1608,6 +1713,20 @@ impl L1BridgeWatcher {
                 for dep in deposits {
                     let mint_key = format!("btc:{}:{}", dep.txid, dep.vout);
                     if self.minted_txids.contains(&mint_key) {
+                        // B-2: refresh the recorded height when an
+                        // already-minted deposit is re-sighted on the
+                        // active chain at a new height, without
+                        // re-minting (see the Omni branch above). The
+                        // deposit was parsed from this active block and
+                        // pays a registered deposit address, so the
+                        // sighting itself is the valid confirmation.
+                        if self.btc_deposit_intents.contains_key(&dep.deposit_address)
+                            && self.minted_heights.get(&mint_key) != Some(&height)
+                        {
+                            self.block_hashes.insert(height, bhash.clone());
+                            self.minted_heights.insert(mint_key.clone(), height);
+                            self.save_state()?;
+                        }
                         continue;
                     }
                     let Some(dest) = self.btc_deposit_intents.get(&dep.deposit_address) else {
@@ -1638,6 +1757,8 @@ impl L1BridgeWatcher {
                         Some(&self.pool_admin_token_hex),
                         Some(&body),
                     )?;
+                    // B-1: same hash-before-mint persistence as Omni.
+                    self.block_hashes.insert(height, bhash.clone());
                     self.record_minted_deposit(mint_key, height);
                     // Persist immediately after each mint so a crash mid-block can never double-mint.
                     self.save_state()?;

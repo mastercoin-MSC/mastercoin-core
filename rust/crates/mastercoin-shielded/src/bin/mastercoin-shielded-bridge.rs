@@ -34,6 +34,20 @@ NOTES:\n\
   - RPC auth may also be supplied via MASTERCOIN_RPC_AUTH=\"user:pass\" env var.\n"
 }
 
+/// CLI `--min-conf` resolution: explicit flag wins, otherwise the
+/// crate default. Extracted so a test can pin the default to
+/// `DEFAULT_MIN_CONFIRMATIONS` (M-3).
+fn resolve_min_conf(args: &[String]) -> Result<u64, String> {
+    match flag_val(args, "--min-conf") {
+        Some(s) => s
+            .parse::<u64>()
+            .ok()
+            .filter(|v| *v >= 1)
+            .ok_or_else(|| "--min-conf must be an integer >= 1".to_string()),
+        None => Ok(DEFAULT_MIN_CONFIRMATIONS),
+    }
+}
+
 fn flag_val(args: &[String], name: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
 }
@@ -166,15 +180,12 @@ fn main() -> ExitCode {
                 }
                 None => vec![0, 1, 31],
             };
-            let min_conf: u64 = match flag_val(&args, "--min-conf") {
-                Some(s) => match s.parse::<u64>() {
-                    Ok(v) if v >= 1 => v,
-                    _ => {
-                        eprintln!("error: --min-conf must be an integer >= 1");
-                        return ExitCode::FAILURE;
-                    }
-                },
-                None => DEFAULT_MIN_CONFIRMATIONS,
+            let min_conf: u64 = match resolve_min_conf(&args) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
             };
             let poll_secs: u64 = match flag_val(&args, "--poll-secs") {
                 Some(s) => match s.parse::<u64>() {
@@ -384,6 +395,27 @@ mod tests {
         assert!(regtest.starts_with("rmsc1"));
         let spec = format!("bcrt1qexample={regtest}");
         assert!(parse_intent_pair(&spec, "--btc-deposit", ShieldedNetwork::Regtest).is_ok());
+    }
+
+    #[test]
+    fn cli_default_min_conf_is_default_min_confirmations() {
+        // M-3: fails if the CLI fallback diverges from the crate constant.
+        let args: Vec<String> = vec!["mastercoin-shielded-bridge".into(), "watch".into()];
+        assert_eq!(resolve_min_conf(&args).unwrap(), DEFAULT_MIN_CONFIRMATIONS);
+        let explicit: Vec<String> = vec![
+            "mastercoin-shielded-bridge".into(),
+            "watch".into(),
+            "--min-conf".into(),
+            "2".into(),
+        ];
+        assert_eq!(resolve_min_conf(&explicit).unwrap(), 2);
+        let bad: Vec<String> = vec![
+            "mastercoin-shielded-bridge".into(),
+            "watch".into(),
+            "--min-conf".into(),
+            "0".into(),
+        ];
+        assert!(resolve_min_conf(&bad).is_err());
     }
 
     #[test]
