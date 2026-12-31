@@ -66,7 +66,7 @@ test("no commit counts appear anywhere on contributors.html", () => {
 
 test("museum sections and required honor entries are present, and voantony is not featured", () => {
   const ids = [...html.matchAll(/<section id="([^"]+)"/g)].map((m) => m[1]);
-  assert.deepEqual(ids, ["about", "quantum", "revival", "community", "omni", "everyone", "archive"]);
+  assert.deepEqual(ids, ["about", "quantum", "revival", "community", "omni", "everyone", "archive", "updates"]);
 
   const quantum = section("quantum");
   assert.match(quantum, /<article class="placard feature" id="david-johnston">/);
