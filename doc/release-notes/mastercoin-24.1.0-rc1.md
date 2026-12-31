@@ -124,7 +124,7 @@ The signing steps for the maintainer are in
 `omni_getcurrentconsensushash` values captured from the full mainnet replay,
 to be published only after at least two independent replays agree at each
 height (`doc/mastercoin/release/24.1-ORACLE-VERIFICATION.md`). Capture them
-with `contrib/mastercoin/capture-consensus-checkpoints.py`.
+with `contrib/mastercoin/capture-consensus-checkpoints.py` (added separately in PR #1111).
 
 > **TODO (replay output):** replace every `PENDING` cell with the replay
 > results once the combined mainnet replay reaches the tip and the
