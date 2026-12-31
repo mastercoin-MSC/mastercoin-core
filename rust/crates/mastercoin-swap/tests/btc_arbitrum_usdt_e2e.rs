@@ -1020,6 +1020,10 @@ fn test_btc_arbitrum_usdt_adversarial_guards_and_abort_refunds() {
     .expect("Bob CSV BTC refund must succeed at 72 confs");
     assert_eq!(btc_ref.txid.len(), 64);
 
+    // RT-C4: revealing s_a at Pending in [t0, t1) is refused, so the
+    // abort refund must wait for the post-t1 window (see
+    // `evm_depositor_refund_asset` docs: refund once t1 has elapsed).
+    arb_state.lock().unwrap().block_timestamp = t1;
     let arb_ref = evm_depositor_refund_asset(
         &alice_arb,
         &bundle,
