@@ -1,5 +1,7 @@
 # Mastercoin Revival Roadmap
 
+> **Current scope (31 Dec 2026):** see [REMAINING-WORK.md](REMAINING-WORK.md) for the remaining work, priorities and cut scope; where this document duplicates or conflicts with it, REMAINING-WORK.md takes precedence.
+
 > **Status note (16 Dec 2026):** the 2-of-3 federation shielded pool described here is **signet/prototype-only** and is not a mainnet path. For Mastercoin-native assets, the approved direction is a consensus-enforced pool that every Mastercoin node verifies, held by protocol rules rather than keys (design only, not built, off until an approved activation height): [design/SHIELDED-CONSENSUS-POOL.md](design/SHIELDED-CONSENSUS-POOL.md).
 
 **Architecture:** [MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md) — the v2 protocol
