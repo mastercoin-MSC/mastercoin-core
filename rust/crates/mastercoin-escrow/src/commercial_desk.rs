@@ -137,6 +137,20 @@ fn validate_id(field: &str, val: &str) -> Result<(), CommercialError> {
     Ok(())
 }
 
+/// Warranty ids must leave room for derived chain event ids
+/// (`warranty-register-…`, `warranty-claim-…-<u32>`) within the 128-char cap.
+pub const MAX_WARRANTY_ID_LEN: usize = 100;
+
+fn validate_warranty_id(val: &str) -> Result<(), CommercialError> {
+    validate_id("warranty_id", val)?;
+    if val.len() > MAX_WARRANTY_ID_LEN {
+        return Err(CommercialError::InvalidInput(format!(
+            "warranty_id must be <= {MAX_WARRANTY_ID_LEN} chars so derived chain event ids stay within 128 chars"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_desc(field: &str, val: &str) -> Result<(), CommercialError> {
     if val.trim().is_empty()
         || val.len() > MAX_DESC_BYTES
@@ -1798,7 +1812,7 @@ impl WarrantyAttestation {
         let mut seen = BTreeSet::new();
         let mut claim_events: u64 = 0;
         for w in &self.warranties {
-            validate_id("warranty_id", &w.warranty_id)?;
+            validate_warranty_id(&w.warranty_id)?;
             validate_id("category", &w.category)?;
             if !seen.insert(w.warranty_id.clone()) {
                 return Err(CommercialError::InvalidInput(format!(
@@ -1891,6 +1905,7 @@ impl WarrantyAttestation {
                     "warranty_register/v1" => {
                         let wid = ev.event_id.strip_prefix("warranty-register-").ok_or_else(|| CommercialError::InvalidInput(format!("bad register event at index {i}")))?;
                         let w = by_id.get(wid).ok_or_else(|| CommercialError::InvalidInput(format!("chain event for unknown warranty at index {i}")))?;
+                        if ev.sig != w.issuer_sig { return Err(CommercialError::InvalidInput(format!("register chain event sig does not match issuer signature at index {i}"))); }
                         if registered.contains_key(wid) || ev.recorded_unix != w.start_unix { return Err(CommercialError::InvalidInput(format!("duplicate or mistimed register event at index {i}"))); }
                         registered.insert(wid.to_string(), WarrantyStatus::Active);
                         derived_claims.insert(wid.to_string(), 0);
@@ -1913,6 +1928,7 @@ impl WarrantyAttestation {
                     "passport_transfer/v1" => {
                         if ev.event_id != format!("passport-transfer-{}", transfer_idx + 1) { return Err(CommercialError::InvalidInput(format!("bad transfer event at index {i}"))); }
                         let t = self.transfers.get(transfer_idx).ok_or_else(|| CommercialError::InvalidInput(format!("transfer event without record at index {i}")))?;
+                        if ev.sig != t.owner_sig { return Err(CommercialError::InvalidInput(format!("transfer chain event sig does not match owner signature at index {i}"))); }
                         if ev.recorded_unix != t.sale_unix { return Err(CommercialError::InvalidInput(format!("mistimed transfer event at index {i}"))); }
                         transfer_idx += 1;
                         for (wid, st) in registered.iter_mut() {
@@ -2038,7 +2054,7 @@ impl WarrantyPassport {
     ) -> Result<[u8; 32], CommercialError> {
         let warranty_id = warranty_id.into();
         let category = category.into();
-        validate_id("warranty_id", &warranty_id)?;
+        validate_warranty_id(&warranty_id)?;
         validate_id("category", &category)?;
         if start_unix == 0 || expires_unix <= start_unix || coverage_terms_digest == [0u8; 32] {
             return Err(CommercialError::InvalidInput(

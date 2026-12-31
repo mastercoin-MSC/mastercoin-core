@@ -45,7 +45,7 @@ pub use commercial_desk::{
     WarrantyTransferRecord, COMMERCIAL_DESK_DCAN_PROFILE, COMMERCIAL_DESK_DOMAIN,
     COMMERCIAL_DESK_VERSION, COMMERCIAL_GENESIS_CHAIN_HASH, MAX_MILESTONES, MAX_PUNCH_LIST_ITEMS,
     MAX_RETAINAGE_BPS, MAX_SUPPLIER_SPLITS_PER_MILESTONE, MAX_WARRANTIES_PER_PASSPORT,
-    WARRANTY_PASSPORT_DCAN_PROFILE,
+    MAX_WARRANTY_ID_LEN, WARRANTY_PASSPORT_DCAN_PROFILE,
 };
 pub use digital_goods::{
     build_digital_good_purchase_tx, buyer_extract_secret_from_settled_tx,
@@ -157,15 +157,17 @@ pub use receipt_merkle::{
     MAX_WITNESS_KEY_ID_BYTES, MAX_WITNESS_PREFIX_ENTRIES,
 };
 pub use record_contract::{
-    assert_no_private_leak, compute_evidence_chain_hash_hex, evaluate_grant, title_attestation_payload,
-    vault_transfer_payload, verify_record_selective_proof, verify_vault_transfer_sig,
+    assert_no_private_leak, canonical_hold_authorities, compute_evidence_chain_hash_hex,
+    compute_title_chain_hashes, evaluate_grant, sign_vault_legal_hold, title_dcan_anchor,
+    title_genesis_payload, validate_hold_reason, vault_legal_hold_payload, vault_transfer_payload,
+    verify_record_selective_proof, verify_vault_legal_hold_sig, verify_vault_transfer_sig,
     DecisionEvidence, GrantEvaluation, GrantKind, LegalHold, PaymentLane, ProjectStatus,
     PropertyVault, RecordContractError, RecordProject, RecordSelectiveProof, SignedDisputeClearance,
     SignedGrantRequest, SignedPaymentCallback, SignedProjectQuote, SubmittedPayment,
     TitleAttestation, TitleLegalHoldRecord, TitleTransferRecord, VaultStatus, WarrantyManufacturerReply,
     KNOWN_CLAIM_POLICIES, MAX_CO_OWNERS, MAX_LEGAL_HOLDS_PER_VAULT, MAX_PRIVATE_FIELDS_SCAN,
     MAX_RECOVERY_RECIPIENTS, MAX_SPLIT_CHILDREN, RECORD_CHAIN_GENESIS_HEX,
-    RECORD_CONTRACT_DCAN_PROFILE, RECORD_CONTRACT_DOMAIN, RECORD_CONTRACT_VERSION,
+    RECORD_CONTRACT_DCAN_PROFILE, RECORD_CONTRACT_DOMAIN, RECORD_CONTRACT_VERSION, TITLE_DCAN_PROFILE,
 };
 pub use reputation::{
     AgentCard, DirectTradeReceipt, ReceiptOutcome, TradeReceipt, TradeSettlementMode,
