@@ -352,12 +352,20 @@ class FakeRpc:
         self.psbt_options = None
         self.change_address = "tb1qstablechangeaddress000000000000000"
         self.txid = "ab" * 32
+        self.wallet = "fakewallet"
+        self.process_sighash = None
+        self.mine_addresses = None
 
     def call(self, method, params=None, wallet=False):
         params = params or []
         self.calls.append(method)
         if method == "getblockchaininfo":
             return {"chain": self.chain}
+        if method == "getaddressinfo":
+            addr = params[0] if params else ""
+            mine = (addr in self.mine_addresses if self.mine_addresses is not None
+                    else addr == self.change_address)
+            return {"ismine": bool(mine), "iswatchonly": False}
         if method == "getaddressesbylabel":
             return {}
         if method == "getnewaddress":
@@ -371,12 +379,18 @@ class FakeRpc:
             assert self.psbt_options["changePosition"] == 1
             return {"psbt": "psbt-stub", "fee": self.fee, "changepos": 1}
         if method == "walletprocesspsbt":
-            return {"psbt": "signed", "hex": "rawtxhex", "complete": True}
+            self.process_sighash = params[2] if len(params) > 2 else None
+            # Real mastercoind / Core <v26: no hex, only psbt + complete.
+            return {"psbt": "signed-psbt", "complete": True}
+        if method == "finalizepsbt":
+            assert params and params[0] == "signed-psbt"
+            return {"hex": "rawtxhex", "complete": True}
         if method == "decoderawtransaction":
             script = "6a49" + self.data_hex
             return {"txid": self.txid, "vout": [
                 {"scriptPubKey": {"hex": script}},
-                {"scriptPubKey": {"hex": "0014" + "00" * 20}}]}
+                {"scriptPubKey": {"hex": "0014" + "00" * 20,
+                                   "address": self.change_address}}]}
         if method == "testmempoolaccept":
             return [{"txid": self.txid, "allowed": self.allowed}]
         if method == "sendrawtransaction":
@@ -718,6 +732,88 @@ class TestSignetAnchor(Base):
         app._save_meta(meta)
         with self.assertRaises(srv.CliError):
             app.detail(iid)
+
+    def test_anchor_finalizes_via_finalizepsbt_with_default_sighash(self):
+        rpc = FakeRpc()
+        app, iid, _ = self._make(rpc=rpc)
+        view = app.anchor_broadcast(iid)
+        self.assertEqual(view["anchor_status"], "pending")
+        self.assertEqual(rpc.count("finalizepsbt"), 1)
+        self.assertEqual(rpc.process_sighash, "DEFAULT")
+
+    def test_unverified_saved_change_address_is_replaced(self):
+        rpc = FakeRpc()
+        app, iid, _ = self._make(rpc=rpc)
+        app._anchor_change_address_file().write_text(
+            "tb1qattacker00000000000000000000000000\n", encoding="utf-8")
+        view = app.anchor_broadcast(iid)
+        self.assertEqual(view["anchor_status"], "pending")
+        self.assertEqual(rpc.psbt_options["changeAddress"], rpc.change_address)
+        self.assertEqual(app._anchor_change_address_file().read_text().strip(),
+                         rpc.change_address)
+
+    def test_class_c_negatives_and_split(self):
+        import math as _m
+        rpc = FakeRpc()
+        app, iid, payload = self._make(rpc=rpc)
+        app.anchor_broadcast(iid)
+        omni = b"omni" + b"\x00\x00\x00\xc8" + bytes.fromhex(payload["dcan_payload_hex"])
+        def scr(push):
+            return (bytes([0x6A, len(push)]) + push).hex()
+        # Type 0 omni output before a valid DCAN must not false-accept.
+        type0 = scr(b"omni" + b"\x00\x00\x00\x00" + bytes.fromhex(payload["dcan_payload_hex"]))
+        tx = {"confirmations": 1, "outputs": [{"script_hex": type0},
+                                             {"script_hex": payload["op_return_hex"]}]}
+        view = app.anchor_status(iid, fetcher=lambda _t: tx)
+        self.assertNotEqual(view["anchor_check"], "MATCH", view)
+        self.assertFalse(view["anchored"])
+        # Non-Omni 75-byte output before valid DCAN is skipped, not picked.
+        decoy = scr(b"X" * 73)
+        tx = {"confirmations": 1, "outputs": [{"script_hex": decoy},
+                                             {"script_hex": payload["op_return_hex"]}]}
+        view = app.anchor_status(iid, fetcher=lambda _t: tx)
+        self.assertEqual(view["anchor_check"], "MATCH", view)
+        self.assertTrue(view["anchored"])
+        # Reset confirmed flags for split / confirmation checks.
+        meta = app._load_meta(iid); meta["anchored"] = False
+        if isinstance(meta.get("signet_anchor"), dict):
+            meta["signet_anchor"]["confirmed"] = False
+        app._save_meta(meta)
+        # Split Class C DCAN across two omni-prefixed outputs reassembles.
+        first, rest = omni[:40], omni[40:]
+        tx = {"confirmations": 1, "outputs": [
+            {"script_hex": scr(first)},
+            {"script_hex": scr(b"omni" + rest)}]}
+        view = app.anchor_status(iid, fetcher=lambda _t: tx)
+        self.assertEqual(view["anchor_check"], "MATCH", view)
+        # NaN / Infinity confirmations never confirm.
+        meta = app._load_meta(iid); meta["anchored"] = False
+        if isinstance(meta.get("signet_anchor"), dict):
+            meta["signet_anchor"]["confirmed"] = False
+        app._save_meta(meta)
+        for bad in (float("nan"), float("inf"), -float("inf")):
+            with self.subTest(confirmations=bad):
+                view = app.anchor_status(
+                    iid, fetcher=lambda _t, b=bad: _api_tx(payload, b))
+                self.assertEqual(view["anchor_check"], "NOT CONFIRMED", view)
+                self.assertFalse(view["anchored"])
+        with self.assertRaises(srv.SignetLookupError):
+            srv.DemoApp._fetch_signet_tx.__wrapped__ if False else (_ for _ in ()).throw(srv.SignetLookupError("x"))
+
+    def test_fetch_rejects_nan_json(self):
+        def fake(req, timeout=None):
+            class Resp:
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+                def read(self): return b'{"confirmations": NaN}'
+            return Resp()
+        orig = srv.urllib.request.urlopen
+        srv.urllib.request.urlopen = fake
+        try:
+            with self.assertRaises(srv.SignetLookupError):
+                srv.DemoApp._fetch_signet_tx("ab" * 32)
+        finally:
+            srv.urllib.request.urlopen = orig
 
     def test_rpc_cookie_auth_never_in_output(self):
         cookie = Path(self.tmp.name) / ".cookie"

@@ -24,6 +24,7 @@ from decimal import Decimal, InvalidOperation
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -97,6 +98,48 @@ def anchor_binding(anchor: dict, record_commitment: str) -> str:
     return hashlib.sha256(pre).hexdigest()
 
 
+def _reject_json_constant(value):
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
+def _strict_json_loads(text):
+    return json.loads(text, parse_constant=_reject_json_constant)
+
+
+def _is_confirmed(confirmations) -> bool:
+    if isinstance(confirmations, bool) or not isinstance(confirmations, (int, float)):
+        return False
+    try:
+        return math.isfinite(confirmations) and confirmations >= 1
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def _ensure_private_data_dir(path: Path) -> Path:
+    """Create/require a private data dir: no symlinks, owner-only (0700)."""
+    p = Path(path)
+    if p.is_symlink():
+        raise CliError(f"data directory must not be a symlink: {p}")
+    if p.exists():
+        if not p.is_dir():
+            raise CliError(f"data directory is not a directory: {p}")
+    else:
+        p.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if p.is_symlink():
+        raise CliError(f"data directory must not be a symlink: {p}")
+    if os.name == "posix":
+        st = p.stat()
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise CliError(f"data directory is not owned by the current user: {p}")
+        try:
+            os.chmod(p, 0o700)
+        except OSError:
+            raise CliError(f"could not set private permissions on data directory: {p}") from None
+        if p.stat().st_mode & 0o777 != 0o700:
+            raise CliError(f"data directory must have mode 0700: {p}")
+    return p
+
+
 def op_return_data_hex(anchor: dict) -> str:
     """73-byte pushed data ('omni'||type||DCAN) from an anchor-payload dict."""
     script_hex = (anchor or {}).get("op_return_hex") or ""
@@ -116,11 +159,11 @@ def op_return_data_hex(anchor: dict) -> str:
     raise CliError("anchor payload has no usable OP_RETURN/DCAN data")
 
 
-def extract_op_return_hex(data) -> str | None:
-    anchor = decode_dcan_from_api_tx(data)
-    if anchor is None:
-        return None
-    outs = data.get("outputs") or data.get("vout") or [] if isinstance(data, dict) else []
+def _tx_output_scripts(data) -> list[bytes]:
+    if not isinstance(data, dict):
+        return []
+    scripts: list[bytes] = []
+    outs = data.get("outputs") or data.get("vout") or []
     if isinstance(outs, list):
         for o in outs:
             if not isinstance(o, dict):
@@ -135,12 +178,102 @@ def extract_op_return_hex(data) -> str | None:
                 hx = o["scriptPubKey"]
             if isinstance(hx, str) and hx.strip():
                 try:
-                    script = bytes.fromhex(hx.strip())
+                    scripts.append(bytes.fromhex(hx.strip()))
                 except ValueError:
-                    continue
-                if len(script) == 75 and script[:2] == b"\x6a\x49":
-                    return script.hex()
-    return None
+                    pass
+    return scripts
+
+
+def _op_return_pushes(script: bytes):
+    """Pushes of a push-only OP_RETURN script, or None if malformed."""
+    if len(script) < 2 or script[0] != 0x6A:
+        return None
+    pos, pushes = 1, []
+    while pos < len(script):
+        op = script[pos]; pos += 1
+        if op <= 75:
+            if pos + op > len(script):
+                return None
+            pushes.append(script[pos:pos + op]); pos += op
+        elif op == 0x4C:
+            if pos + 1 > len(script):
+                return None
+            ln = script[pos]; pos += 1
+            if pos + ln > len(script):
+                return None
+            pushes.append(script[pos:pos + ln]); pos += ln
+        elif op == 0x4D:
+            if pos + 2 > len(script):
+                return None
+            ln = int.from_bytes(script[pos:pos + 2], "little"); pos += 2
+            if pos + ln > len(script):
+                return None
+            pushes.append(script[pos:pos + ln]); pos += ln
+        elif op == 0x4E:
+            if pos + 4 > len(script):
+                return None
+            ln = int.from_bytes(script[pos:pos + 4], "little"); pos += 4
+            if pos + ln > len(script):
+                return None
+            pushes.append(script[pos:pos + ln]); pos += ln
+        elif op <= 0x60:
+            continue
+        else:
+            return None
+    return pushes
+
+
+# Cap matching the Rust Class C reassembly (MAX_PACKETS * PACKET_SIZE).
+_MAX_CLASS_C_PAYLOAD = 7905
+
+
+def _reassemble_class_c(data):
+    """Reassemble the Omni Class C payload across all outputs.
+
+    Mirrors DuctorL1Anchor::from_transaction / doc_vault_anchor:
+    every OP_RETURN output whose first push starts with b"omni"
+    contributes first_push[4:] plus its remaining pushes, in order.
+    Returns (omni_payload_after_marker, first_omni_script) or None.
+    """
+    parts: list[bytes] = []
+    first_script = None
+    total = 0
+    for script in _tx_output_scripts(data):
+        if not script or script[0] != 0x6A:
+            continue
+        pushes = _op_return_pushes(script)
+        if not pushes:
+            continue
+        first = pushes[0]
+        if len(first) < 4 or not first.startswith(b"omni"):
+            continue
+        if first_script is None:
+            first_script = script
+        chunks = [first[4:], *pushes[1:]]
+        for chunk in chunks:
+            if not chunk:
+                continue
+            take = min(len(chunk), _MAX_CLASS_C_PAYLOAD - total)
+            if take <= 0:
+                break
+            parts.append(chunk[:take]); total += take
+    if first_script is None:
+        return None
+    return b"".join(parts), first_script
+
+
+def extract_op_return_hex(data) -> str | None:
+    reassembled = _reassemble_class_c(data)
+    if reassembled is None:
+        return None
+    omni, _first = reassembled
+    if len(omni) != 69 or omni[:2] != b"\x00\x00" or omni[2:4] != b"\x00\xc8":
+        return None
+    dcan = omni[4:]
+    if len(dcan) != 65 or dcan[:4] != b"DCAN" or dcan[4] != 1:
+        return None
+    # Canonical single-push 75-byte script for the CLI verifier.
+    return (b"\x6a\x49" + b"omni" + omni).hex()
 
 
 def _sha256(b: bytes) -> bytes:
@@ -173,44 +306,19 @@ def doc_commitment(record_bytes: bytes, salt: bytes) -> dict:
 
 def decode_dcan_from_api_tx(data) -> dict | None:
     """Extract a DCAN anchor from a Signet API tx JSON (generic profile)."""
-    if not isinstance(data, dict):
+    reassembled = _reassemble_class_c(data)
+    if reassembled is None:
         return None
-    scripts: list[bytes] = []
-    outs = data.get("outputs") or data.get("vout") or []
-    if isinstance(outs, list):
-        for o in outs:
-            if not isinstance(o, dict):
-                continue
-            hx = None
-            for k in ("script_hex", "scriptpubkey_hex", "scriptpubkey", "hex"):
-                if isinstance(o.get(k), str):
-                    hx = o[k]; break
-            if hx is None and isinstance(o.get("scriptPubKey"), dict):
-                hx = o["scriptPubKey"].get("hex")
-            elif hx is None and isinstance(o.get("scriptPubKey"), str):
-                hx = o["scriptPubKey"]
-            if isinstance(hx, str) and hx.strip():
-                try:
-                    scripts.append(bytes.fromhex(hx.strip()))
-                except ValueError:
-                    pass
-    for script in scripts:
-        if len(script) < 2 or script[0] != 0x6A:
-            continue
-        pushed = script[2:] if len(script) >= 2 and script[1] == len(script) - 2 else None
-        if pushed is None or len(pushed) != 73 or pushed[:4] != b"omni":
-            continue
-        omni = pushed[4:]
-        if omni[:4] != b"\x00\x00\x00\xc8":
-            continue
-        dcan = omni[4:]
-        if len(dcan) != 65 or dcan[:4] != b"DCAN" or dcan[4] != 1:
-            continue
-        return {"merkle_root": dcan[17:49].hex(),
-                "profile_digest": dcan[49:65].hex(),
-                "epoch_seq": int.from_bytes(dcan[5:13], "big"),
-                "entry_count": int.from_bytes(dcan[13:17], "big")}
-    return None
+    omni, _first = reassembled
+    if len(omni) != 69 or omni[:4] != b"\x00\x00\x00\xc8":
+        return None
+    dcan = omni[4:]
+    if len(dcan) != 65 or dcan[:4] != b"DCAN" or dcan[4] != 1:
+        return None
+    return {"merkle_root": dcan[17:49].hex(),
+            "profile_digest": dcan[49:65].hex(),
+            "epoch_seq": int.from_bytes(dcan[5:13], "big"),
+            "entry_count": int.from_bytes(dcan[13:17], "big")}
 
 
 class CliError(RuntimeError):
@@ -262,7 +370,7 @@ class SignetRpcClient:
                      "Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+                data = _strict_json_loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
             try:
                 data = json.loads(e.read().decode(errors="replace"))
@@ -291,8 +399,8 @@ class DemoApp:
         self.anchor_fee_cap_sats = int(anchor_fee_cap_sats)
         self.anchor_rate_limit_sec = int(anchor_rate_limit_sec)
         self.signet_fetcher = signet_fetcher
-        self.lock = threading.Lock()
-        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.lock = threading.RLock()
+        _ensure_private_data_dir(self.data_dir)
         (self.data_dir / "inst").mkdir(exist_ok=True)
 
     @property
@@ -362,6 +470,10 @@ class DemoApp:
             raise
 
     def list_installations(self) -> list[dict]:
+        with self.lock:
+            return self._list_installations_locked()
+
+    def _list_installations_locked(self) -> list[dict]:
         out = []
         base = self.data_dir / "inst"
         if base.is_dir():
@@ -497,7 +609,8 @@ class DemoApp:
         }
 
     def detail(self, inst_id: str) -> dict:
-        return self.public_view(self._load_meta(inst_id))
+        with self.lock:
+            return self.public_view(self._load_meta(inst_id))
 
     # -- actions ---------------------------------------------------------------
     def create(self, body: dict) -> dict:
@@ -608,7 +721,7 @@ class DemoApp:
             meta = self._load_meta(inst_id)
             view = self.public_view(meta)
             expected = view.get("anchor_payload") or {}
-            fetch = fetcher or self._fetch_signet_tx
+            fetch = fetcher or self.signet_fetcher or self._fetch_signet_tx
             data, lookup_error = self._invoke_fetcher(fetch, txid)
             if lookup_error is not None:
                 view["anchor_check"] = f"LOOKUP ERROR: {lookup_error}"
@@ -616,12 +729,13 @@ class DemoApp:
                 return view
             if data is None:
                 return {**view, "anchor_check": "TX NOT FOUND", "anchored": False,
+                        "anchor_status": "not anchored",
                         "anchor_label": "not anchored"}
             anchor = decode_dcan_from_api_tx(data)
             conf = data.get("confirmations") if isinstance(data, dict) else None
             if anchor is None:
                 outcome = "NOT AN ANCHOR"
-            elif not isinstance(conf, (int, float)) or isinstance(conf, bool) or conf < 1:
+            elif not _is_confirmed(conf):
                 outcome = "NOT CONFIRMED"
             elif (anchor.get("merkle_root") != expected.get("merkle_root")
                   or anchor.get("profile_digest") != expected.get("profile_digest")
@@ -665,33 +779,49 @@ class DemoApp:
             return view
 
     # -- Signet broadcast (only when operator enabled RPC) --------------------
-    def _anchor_change_address(self) -> str:
-        """Stable change address owned by the dedicated wallet.
+    def _is_wallet_address(self, addr: str) -> bool:
+        try:
+            info = self.signet_rpc.call("getaddressinfo", [addr], wallet=True)
+        except Exception:
+            return False
+        if not isinstance(info, dict) or info.get("ismine") is not True:
+            return False
+        return not any(info.get(k) for k in
+                       ("iswatchonly", "watchonly", "is_watchonly", "watch_only"))
 
-        Reused across anchors: a labelled wallet address persisted in the
-        private data directory, so wallet change never goes to a fresh
-        throwaway address or any user-supplied destination.
-        """
-        f = self.data_dir / "signet_anchor_change_address.txt"
+    def _anchor_change_address_file(self) -> Path:
+        wallet = str(getattr(self.signet_rpc, "wallet", "") or "")
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", wallet).strip("._") or "default"
+        digest = hashlib.sha256(wallet.encode()).hexdigest()[:12]
+        return self.data_dir / f"signet_anchor_change_address-{safe}-{digest}.txt"
+
+    def _anchor_change_address(self) -> str:
+        """Stable change address verified as owned by the active wallet."""
+        f = self._anchor_change_address_file()
         try:
             saved = f.read_text(encoding="utf-8").strip()
         except OSError:
             saved = ""
-        if saved:
+        if saved and self._is_wallet_address(saved):
             return saved
+        addr = ""
         labeled = self.signet_rpc.call(
             "getaddressesbylabel", [ANCHOR_CHANGE_LABEL], wallet=True)
-        addr = ""
-        if isinstance(labeled, dict) and labeled:
-            addr = sorted(str(k) for k in labeled.keys())[0]
+        if isinstance(labeled, dict):
+            for cand in sorted(str(k) for k in labeled.keys()):
+                if self._is_wallet_address(cand):
+                    addr = cand
+                    break
         if not addr:
             got = self.signet_rpc.call(
                 "getnewaddress", [ANCHOR_CHANGE_LABEL], wallet=True)
             if not isinstance(got, str) or not got.strip():
                 raise CliError("wallet did not return a change address")
             addr = got.strip()
+            if not self._is_wallet_address(addr):
+                raise CliError("wallet change address is not owned by the active wallet")
         try:
-            self.data_dir.mkdir(parents=True, exist_ok=True)
+            _ensure_private_data_dir(self.data_dir)
             f.write_text(addr + "\n", encoding="utf-8")
         except OSError:
             raise CliError("could not persist the wallet change address") from None
@@ -758,10 +888,18 @@ class DemoApp:
                     raise CliError(f"refusing to sign: fee {fee_sats} sats exceeds cap "
                                    f"{self.anchor_fee_cap_sats} sats")
                 processed = self.signet_rpc.call(
-                    "walletprocesspsbt", [created["psbt"], True, "ALL", False, True], wallet=True)
-                if not isinstance(processed, dict) or not processed.get("complete") or not processed.get("hex"):
+                    "walletprocesspsbt", [created["psbt"], True, "DEFAULT", False, True], wallet=True)
+                if not isinstance(processed, dict) or not processed.get("complete"):
                     raise CliError("wallet did not produce a fully signed transaction")
-                raw_hex = processed["hex"]
+                raw_hex = processed.get("hex")
+                if not raw_hex:
+                    psbt2 = processed.get("psbt")
+                    if not psbt2:
+                        raise CliError("wallet did not produce a fully signed transaction")
+                    finalized = self.signet_rpc.call("finalizepsbt", [psbt2])
+                    if not isinstance(finalized, dict) or not finalized.get("complete") or not finalized.get("hex"):
+                        raise CliError("wallet did not produce a fully signed transaction")
+                    raw_hex = finalized["hex"]
                 decoded = self.signet_rpc.call("decoderawtransaction", [raw_hex])
                 txid = (decoded or {}).get("txid") if isinstance(decoded, dict) else None
                 if not isinstance(txid, str) or not TXID_RE.match(txid.lower()):
@@ -775,6 +913,19 @@ class DemoApp:
                         hx = spk.get("hex") if isinstance(spk, dict) else None
                         if isinstance(hx, str):
                             scripts.append(hx.lower())
+                vouts = decoded.get("vout") or []
+                change_ok = False
+                if len(vouts) > 1 and isinstance(vouts[1], dict):
+                    spk1 = vouts[1].get("scriptPubKey") or {}
+                    if isinstance(spk1, dict):
+                        addrs = []
+                        if isinstance(spk1.get("address"), str):
+                            addrs.append(spk1["address"])
+                        if isinstance(spk1.get("addresses"), list):
+                            addrs.extend(a for a in spk1["addresses"] if isinstance(a, str))
+                        change_ok = change_address in addrs
+                if not change_ok:
+                    raise CliError("signed transaction change does not pay the verified wallet change address")
                 if scripts.count(expected_script.lower()) != 1:
                     raise CliError("signed transaction does not contain exactly one "
                                    "75-byte Omni Class C OP_RETURN anchor")
@@ -881,7 +1032,7 @@ class DemoApp:
             conf = data.get("confirmations") if isinstance(data, dict) else None
             if anchor is None:
                 outcome = "NOT AN ANCHOR"
-            elif not isinstance(conf, (int, float)) or isinstance(conf, bool) or conf < 1:
+            elif not _is_confirmed(conf):
                 outcome = "NOT CONFIRMED"
             elif (anchor.get("merkle_root") != expected.get("merkle_root")
                   or anchor.get("profile_digest") != expected.get("profile_digest")
@@ -955,7 +1106,7 @@ class DemoApp:
             raise SignetLookupError(
                 f"Signet API request failed ({type(e).__name__})") from None
         try:
-            return json.loads(raw.decode("utf-8"))
+            return _strict_json_loads(raw.decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
             raise SignetLookupError(
                 "Signet API returned invalid JSON") from None
