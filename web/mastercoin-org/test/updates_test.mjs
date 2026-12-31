@@ -70,6 +70,18 @@ test("homepage features the latest update near the top", () => {
   const block = home.slice(blockStart, home.indexOf("</section>", blockStart));
   assert.ok(block.includes('href="/updates/' + latest.file + '"'), "features the latest issue");
   assert.ok(block.includes(latest.title), "shows its title");
+  assert.ok(block.includes("card-feature"), "latest post gets the featured card treatment");
+  const rest = issues.filter((i) => i.number !== latest.number)
+    .sort((a, b) => b.number - a.number).slice(0, 3);
+  let pos = block.indexOf("card-feature");
+  for (const issue of rest) {
+    const idx = block.indexOf('href="/updates/' + issue.file + '"', pos);
+    assert.ok(idx > pos, "previews issue " + issue.number + " under the featured post");
+    assert.ok(block.includes(issue.title), "preview shows issue " + issue.number + " title");
+    pos = idx;
+  }
+  const previews = [...block.matchAll(/<article class="card">/g)];
+  assert.equal(previews.length, rest.length, "exactly the next posts (up to 3) appear as small previews");
   assert.ok(block.includes('href="/updates/"'), "links to all updates");
   assert.doesNotMatch(home, /href="\/?digest\//);
   assert.ok(index.includes('href="/contributors.html"'));

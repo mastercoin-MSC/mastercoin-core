@@ -976,6 +976,15 @@
     .card h3 a { color: inherit; text-decoration: none; }
     .card h3 a:hover { text-decoration: underline; }
     #latest .section-lede { margin-top: 20px; }
+    .latest-feature { background: var(--brand-soft); border-block: 1px solid var(--line); }
+    .card-feature { padding: 38px; gap: 14px; }
+    .card-feature h3 { font-size: clamp(1.75rem, 3.6vw, 2.4rem); line-height: 1.12; }
+    .card-feature .feature-summary { font-size: 1.06rem; line-height: 1.6; max-width: 62ch; }
+    .card-feature .feature-actions { display: flex; flex-wrap: wrap; gap: 10px 26px; align-items: baseline; margin-top: 6px; }
+    .card-feature .feature-read { font-weight: 650; font-size: 1.02rem; color: var(--copper); text-decoration: none; }
+    .card-feature .feature-read:hover { text-decoration: underline; }
+    .latest-more { margin-top: 18px; }
+    @media (max-width: 640px) { .card-feature { padding: 26px; } }
     .card p { margin: 0; font-size: 0.89rem; color: var(--muted); }
     .card ul {
       margin: 4px 0 0;
