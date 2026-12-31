@@ -1,75 +1,77 @@
-/* Mastercoin Public Signet Verifier — Sapphire Teal Design System
- * Harmonized with web/mastercoin-org/public/styles.css and web/mastercoin-wallet/styles.css */
+/* Mastercoin Public Signet Verifier — Enterprise Obsidian & Sapphire Design System
+ * Harmonized with mastercoin.org, wallet.mastercoin.org, and the MV3 Extension */
 
 :root,
 [data-theme="light"] {
-  --bg: #e7f0f4;
-  --bg-2: #d2e4ec;
-  --sheet: #f8fbfc;
-  --sheet-2: #ecf3f6;
-  --ink: #0c1d27;
-  --muted: #4a606d;
-  --line: #c5d6df;
-  --line-strong: #a3bcc9;
-  --brand: #063b52;
-  --brand-2: #0066ac;
-  --brand-ink: #f4f9fc;
-  --brand-soft: rgba(0, 102, 172, 0.09);
-  --accent: #0066ac;
-  --accent-bright: #0a9fe3;
+  --bg: #f5f7fa;
+  --bg-2: rgba(0, 102, 172, 0.06);
+  --sheet: #ffffff;
+  --sheet-2: #f8fafc;
+  --ink: #0b1219;
+  --muted: #526375;
+  --line: #dbe3ec;
+  --line-strong: #c2cedb;
+  --brand: #005b99;
+  --brand-2: #0a78c4;
+  --brand-ink: #ffffff;
+  --brand-soft: rgba(0, 91, 153, 0.08);
+  --accent: #005b99;
+  --accent-bright: #0a78c4;
   --accent-ink: #ffffff;
-  --accent-soft: rgba(10, 159, 227, 0.13);
-  --ok: #137357;
-  --ok-soft: rgba(19, 115, 87, 0.12);
-  --warn: #9a5b08;
-  --warn-soft: rgba(154, 91, 8, 0.12);
-  --err: #b42318;
-  --err-soft: rgba(180, 35, 24, 0.11);
-  --focus: #0a9fe3;
-  --code-bg: #071923;
-  --code-ink: #eaf3f7;
-  --code-muted: #84a3b2;
-  --code-accent: #59c8f8;
-  --shadow-sm: 0 2px 10px rgba(0, 45, 105, 0.06);
-  --shadow-md: 0 18px 42px rgba(0, 45, 105, 0.12);
-  --font-sans: "Avenir Next", "Segoe UI", "Helvetica Neue", -apple-system, BlinkMacSystemFont, sans-serif;
+  --accent-soft: rgba(10, 120, 196, 0.09);
+  --ok: #15803d;
+  --ok-soft: rgba(21, 128, 61, 0.1);
+  --warn: #b45309;
+  --warn-soft: rgba(180, 83, 9, 0.09);
+  --err: #b91c1c;
+  --err-soft: rgba(185, 28, 28, 0.08);
+  --focus: #0a78c4;
+  --code-bg: #090d13;
+  --code-ink: #eef3f8;
+  --code-muted: #8496ab;
+  --code-accent: #38bdf8;
+  --shadow-sm: 0 1px 2px rgba(11, 18, 25, 0.05);
+  --shadow-md: 0 4px 16px rgba(11, 18, 25, 0.06), 0 1px 2px rgba(11, 18, 25, 0.04);
+  --grid-line: rgba(11, 18, 25, 0.035);
+  --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
   --font-mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
-  --radius-sm: 10px;
-  --radius-md: 16px;
-  --radius-lg: 22px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
   --max-w: 1140px;
 }
 
 [data-theme="dark"] {
-  --bg: #061118;
-  --bg-2: #0a1d28;
-  --sheet: #0c1b24;
-  --sheet-2: #112632;
-  --ink: #eef5f9;
-  --muted: #99b2be;
-  --line: #1c3442;
-  --line-strong: #2a4a5d;
-  --brand: #0066ac;
-  --brand-2: #0a9fe3;
-  --brand-ink: #f5fafe;
-  --brand-soft: rgba(10, 159, 227, 0.16);
+  --bg: #070a0f;
+  --bg-2: rgba(0, 102, 172, 0.14);
+  --sheet: #0d121a;
+  --sheet-2: #121924;
+  --ink: #eef3f8;
+  --muted: #8496ab;
+  --line: #1c2635;
+  --line-strong: #2b3a4f;
+  --brand: #0a78c4;
+  --brand-2: #1e92e0;
+  --brand-ink: #f8fbff;
+  --brand-soft: rgba(10, 120, 196, 0.14);
   --accent: #38bdf8;
   --accent-bright: #59c8f8;
-  --accent-ink: #04131d;
-  --accent-soft: rgba(56, 189, 248, 0.15);
-  --ok: #4ad2a3;
-  --ok-soft: rgba(74, 210, 163, 0.15);
-  --warn: #f5b951;
-  --warn-soft: rgba(245, 185, 81, 0.14);
-  --err: #ff7b72;
-  --err-soft: rgba(255, 123, 114, 0.14);
-  --focus: #0a9fe3;
-  --code-bg: #040c12;
-  --code-ink: #eef5f9;
-  --code-muted: #7f9ead;
-  --code-accent: #59c8f8;
-  --shadow-sm: 0 2px 12px rgba(0, 0, 0, 0.36);
-  --shadow-md: 0 24px 50px rgba(0, 0, 0, 0.48);
+  --accent-ink: #070a0f;
+  --accent-soft: rgba(56, 189, 248, 0.14);
+  --ok: #34d399;
+  --ok-soft: rgba(52, 211, 153, 0.12);
+  --warn: #f59e0b;
+  --warn-soft: rgba(245, 158, 11, 0.12);
+  --err: #f87171;
+  --err-soft: rgba(248, 113, 113, 0.12);
+  --focus: #38bdf8;
+  --code-bg: #05080c;
+  --code-ink: #eef3f8;
+  --code-muted: #8496ab;
+  --code-accent: #38bdf8;
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.48), 0 1px 0 rgba(255, 255, 255, 0.04) inset;
+  --grid-line: rgba(255, 255, 255, 0.025);
 }
 
 *,
@@ -83,18 +85,21 @@ html {
   background: var(--bg);
   color: var(--ink);
   font-family: var(--font-sans);
-  font-size: 16px;
+  font-size: 15px;
   line-height: 1.55;
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
 body {
   margin: 0;
   min-height: 100vh;
-  background:
-    radial-gradient(circle at 8% -4%, var(--bg-2), transparent 45%),
-    radial-gradient(circle at 90% 6%, var(--brand-soft), transparent 40%),
-    var(--bg);
+  background-color: var(--bg);
+  background-image:
+    radial-gradient(ellipse 75% 40% at 50% -8%, var(--bg-2), transparent 68%),
+    linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
+  background-size: 100% 100%, 32px 32px, 32px 32px;
   color: var(--ink);
   transition: background-color 0.2s ease, color 0.2s ease;
 }
@@ -940,6 +945,54 @@ details.json-box summary::-webkit-details-marker {
   }
 }
 
+/* mUSD Peg Simulator */
+.peg-intro {
+  margin: 0 0 14px;
+  color: var(--muted);
+  font-size: 0.9rem;
+  line-height: 1.55;
+}
+
+.peg-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+.peg-sim-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.peg-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--sheet-2);
+  border: 1px solid var(--line);
+}
+
+.peg-input {
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--sheet);
+  color: var(--ink);
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+
+.peg-input:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
 /* Footer */
 .footer {
   border-top: 1px solid var(--line);
@@ -973,7 +1026,8 @@ details.json-box summary::-webkit-details-marker {
 
 /* Responsive */
 @media (max-width: 980px) {
-  .stats-grid {
+  .stats-grid,
+  .peg-sim-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .featured-grid,
@@ -1000,6 +1054,7 @@ details.json-box summary::-webkit-details-marker {
     width: 100%;
   }
   .stats-grid,
+  .peg-sim-grid,
   .kv-grid {
     grid-template-columns: 1fr;
   }

@@ -7,9 +7,9 @@
 
 ## 1. Core Principle: Zero Tolling, Zero Burns, 100% Opt-In
 
-Mastercoin (`MSC`, Property ID `1`, fixed ~619,478 MSC supply) has **no required tolling** and **no protocol burns**:
+Mastercoin (`MSC`, Property ID `1`, fixed ~619,478 MSC supply) has **no required tolling** and **no protocol burns**, with one legacy exception still live today:
 
-- Nobody is ever forced to hold or spend `MSC` to issue, send, swap, escrow, or shield assets on Mastercoin.
+- Nobody is forced to hold or spend `MSC` to issue, send, swap, escrow, or shield assets on Mastercoin, except that Send-To-Owners (`MSC_TYPE_SEND_TO_OWNERS = 3`) still charges `0.00000001` MSC (or TMSC) per recipient until its planned removal activates (maintainer decision, 30 Dec 2026; see `MASTERCOIN-SPEC.md` §2.1).
 - Instead, `MSC` functions as a **voluntary cryptographic signal of skin-in-the-game** — an opt-in, scarce, on-chain "holder / patron / bonded operator" credential that holders can choose to prove publicly (L1) or privately (L2 zero-knowledge) without diluting supply or taxing users.
 
 Three concrete, purely opt-in uses share the exact same cryptographic primitive:
