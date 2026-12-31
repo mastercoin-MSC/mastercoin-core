@@ -38,6 +38,7 @@
     {"n": 32, "rpc": "omni_listtransactions", "path": "[5].txid", "class": 1, "consensus": false, "status": "fixed-positional"},
     {"n": 33, "rpc": "omni_listtransactions", "path": "[5].type", "class": 1, "consensus": false, "status": "fixed-positional"},
     {"n": 34, "rpc": "omni_listtransactions", "path": "[5].type_int", "class": 1, "consensus": false, "status": "fixed-positional"},
-    {"n": 35, "rpc": "omni_gettransaction", "path": "fee", "inputs": ["<txid:funded_send>"], "class": 3, "consensus": false, "status": "allowlisted-input-scoped", "note": "actual BTC fee of independently wallet-built funded_send differs (Core 0.20 vs 24.1 coin selection); no Omni token state"}
+    {"n": 35, "rpc": "omni_gettransaction", "path": "fee", "inputs": ["<txid:funded_send>"], "class": 3, "consensus": false, "status": "allowlisted-input-scoped", "note": "actual BTC fee of independently wallet-built funded_send differs (Core 0.20 vs 24.1 coin selection); no Omni token state"},
+    {"n": 36, "rpc": "omni_listtransactions", "path": "[2].fee", "inputs": [], "class": 3, "consensus": false, "status": "allowlisted-path-scoped", "note": "same funded_send as #35 at list position [2] (descending block order) after #1 fix restored it to the list; same rpctxobject.cpp fee field and same independently wallet-built BTC fee; no Omni token state. First reported by the rerun on head de41bea604dee58aa889663c18c45283624913fe (2 differences, 1 undocumented, the other being allowlisted #35)"}
   ]
 }

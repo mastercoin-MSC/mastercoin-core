@@ -146,11 +146,10 @@ unit check in `--self-test`; live rerun is NOT TESTED locally.
 | 33 | [5].type Create Property - Manual vs Enable Freezing | (1) positional | listing only | Same shift as #32 |
 | 34 | [5].type_int 54 vs 71 | (1) positional | listing only | Same shift as #32 |
 | 35 | `omni_gettransaction(<txid:funded_send>)`.fee 0.00003940 vs 0.00005740 | (3) Omni-side/test-setup | listing only (BTC fee of independently built tx; no Omni token state) | Same logical tx compared by name; nodes are independent and wallet-built (`omni_rpc_differential.py:4-14`), Core 0.20 vs 24.1 coin selection builds different BTC inputs, so the actual fee (`rpctxobject.cpp:322`, `getFeePaid()`) differs. Allowlisted only for inputs `["<txid:funded_send>"]`, path `fee` |
+| 36 | `omni_listtransactions[2]`.fee (same `funded_send` as #35) | (3) Omni-side/test-setup | listing only (same BTC fee as #35; no Omni token state) | The rerun on head `de41bea604` reported 2 differences, 1 undocumented: the allowlisted #35 plus this one. The #1 fix restored `funded_send` to the list at position [2] (descending block order: `issuance_fixed`, `unfreeze`, `funded_send`), and both list and `omni_gettransaction` populate `fee` from the same field (`rpctxobject.cpp:322`), so this is #35 seen through the second RPC surface, not a new divergence. Allowlisted only for the no-argument `omni_listtransactions` call at path `[2].fee`; a fee difference at any other position still fails |
 
-No difference is class (2). #35 is the only allowlisted entry. After the
-#1 fix, the same actual-fee gap may appear for `funded_send` inside
-`omni_listtransactions`; it is deliberately not allowlisted there, so a
-rerun must report it for reclassification rather than hide it.
+No difference is class (2). #35 and #36 are the only allowlisted entries,
+and both cover the one independently wallet-built `funded_send` BTC fee.
 
 ## Not tested
 

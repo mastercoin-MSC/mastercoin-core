@@ -6,7 +6,14 @@
       "kind": "value",
       "path": "fee",
       "inputs": ["<txid:funded_send>"],
-      "_reason": "Difference #35 in doc/mastercoin/OMNI-RPC-DIFFERENTIAL.md: the funded_send BTC transaction is independently wallet-constructed on each node (Core 0.20 vs 24.1 coin selection), so its actual BTC fee differs. Omni token state is unaffected. The same actual-fee difference can appear for this transaction in omni_listtransactions after the #1 fix; it is not separately allowlisted there and must be reported if seen."
+      "_reason": "Difference #35 in doc/mastercoin/OMNI-RPC-DIFFERENTIAL.md: the funded_send BTC transaction is independently wallet-constructed on each node (Core 0.20 vs 24.1 coin selection), so its actual BTC fee differs. Omni token state is unaffected."
+    },
+    {
+      "rpc": "omni_listtransactions",
+      "kind": "value",
+      "path": "[2].fee",
+      "inputs": [],
+      "_reason": "Difference #36 in doc/mastercoin/OMNI-RPC-DIFFERENTIAL.md: the same independently wallet-constructed funded_send transaction as #35, listed at position [2] (descending block order: issuance_fixed, unfreeze, funded_send), reports the same actual BTC fee via the same rpctxobject.cpp fee field. Scoped to this exact path and the no-argument omni_listtransactions call only; a fee difference at any other position still fails."
     }
   ]
 }

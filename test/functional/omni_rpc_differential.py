@@ -581,6 +581,14 @@ def self_test():
           is_allowed(_d, _al)
           and not is_allowed(dict(_d, inputs=["<txid:simple_send>"]), _al)
           and not is_allowed(dict(_d, path="amount"), _al))
+    _al36 = [{"rpc": "omni_listtransactions", "kind": "value",
+              "path": "[2].fee", "inputs": []}]
+    _d36 = {"rpc": "omni_listtransactions", "kind": "value",
+            "path": "[2].fee", "inputs": []}
+    check("list fee allowlist entry matches only funded_send position [2]",
+          is_allowed(_d36, _al36)
+          and not is_allowed(dict(_d36, path="[3].fee"), _al36)
+          and not is_allowed(dict(_d36, path="[2].amount"), _al36))
     print("SELF-TEST " + ("FAILED: " + ", ".join(failures) if failures else "PASSED"))
     return 1 if failures else 0
 
