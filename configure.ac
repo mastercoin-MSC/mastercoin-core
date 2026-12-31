@@ -2049,6 +2049,28 @@ unset LIBS
 LIBS="$LIBS_TEMP"
 
 ac_configure_args="${ac_configure_args} --disable-shared --with-pic --enable-benchmark=no --enable-module-recovery --enable-module-schnorrsig"
+
+dnl Bundled libsecp256k1 is configured as a subdir and does not inherit
+dnl DEBUG_CXXFLAGS, so its objects keep the absolute build directory in DWARF
+dnl (.debug_line_str). omnicored links libsecp256k1 and omnicore-cli does not,
+dnl so two clean builds of one commit in different directories produced
+dnl different omnicored binaries (and build IDs) while omnicore-cli matched.
+dnl Remap the source and build roots the same way the parent build does.
+AX_CHECK_COMPILE_FLAG([-fdebug-prefix-map=A=B], [
+  dnl ac_abs_top_srcdir is only computed later (at AC_OUTPUT), so derive the
+  dnl roots here from $ac_pwd and $srcdir.
+  SECP_BUILD_ROOT=$ac_pwd
+  case $srcdir in
+    .) SECP_SRC_ROOT=$ac_pwd ;;
+    /*) SECP_SRC_ROOT=$srcdir ;;
+    *) SECP_SRC_ROOT=$ac_pwd/$srcdir ;;
+  esac
+  SECP_PREFIX_MAP="-fdebug-prefix-map=${SECP_SRC_ROOT}=."
+  if test "x$SECP_BUILD_ROOT" != "x$SECP_SRC_ROOT"; then
+    SECP_PREFIX_MAP="$SECP_PREFIX_MAP -fdebug-prefix-map=${SECP_BUILD_ROOT}=."
+  fi
+  ac_configure_args="${ac_configure_args} 'CFLAGS=${CFLAGS:--g -O2} $SECP_PREFIX_MAP'"
+], [])
 AC_CONFIG_SUBDIRS([src/secp256k1])
 
 AC_OUTPUT
