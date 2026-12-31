@@ -378,3 +378,96 @@ fn insufficient_confirmations_and_wrong_location_leave_halt() {
     assert!(!missing.exists(), "clear-halt must not create a state file");
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn reincluded_omni_transaction_must_still_be_a_valid_omni_deposit() {
+    use std::sync::atomic::AtomicU8;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    listener.set_nonblocking(true).unwrap();
+    // 0 = invalid Omni tx, 1 = valid but reported at another height, 2 = valid.
+    let mode = Arc::new(AtomicU8::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (mode_c, stop_c) = (mode.clone(), stop.clone());
+    let txid = "c".repeat(64);
+    let tx_c = txid.clone();
+    let server = thread::spawn(move || {
+        while !stop_c.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let body = match read_http_request_with_deadline(
+                        &mut stream,
+                        Duration::from_secs(5),
+                        Duration::from_secs(5),
+                        65536,
+                    ) {
+                        HttpReadOutcome::Ok { body, .. } => body,
+                        _ => continue,
+                    };
+                    let response = if body.contains(r#""method":"getblockcount""#) {
+                        r#"{"result":105,"error":null}"#.to_string()
+                    } else if body.contains(r#""method":"getblockhash""#) {
+                        let h: u64 = first_param(&body).parse().unwrap();
+                        format!(r#"{{"result":"{h:064x}","error":null}}"#)
+                    } else if body.contains(r#""method":"getblock""#) {
+                        let hash = first_param(&body);
+                        let h = hash_to_height(hash);
+                        let txs = if h == 100 {
+                            format!(r#"["{tx_c}"]"#)
+                        } else {
+                            "[]".to_string()
+                        };
+                        format!(r#"{{"result":{{"hash":"{hash}","height":{h},"tx":{txs}}},"error":null}}"#)
+                    } else if body.contains(r#""method":"omni_gettransaction""#) {
+                        let m = mode_c.load(Ordering::SeqCst);
+                        let valid = if m == 0 { "false" } else { "true" };
+                        let block = if m == 1 { 101 } else { 100 };
+                        format!(
+                            r#"{{"result":{{"sendingaddress":"sender","referenceaddress":"{PEG_ADDR}","propertyid":1,"amount":"1.00000000","valid":{valid},"confirmations":6,"block":{block}}},"error":null}}"#
+                        )
+                    } else {
+                        r#"{"result":null,"error":{"code":-32601,"message":"unknown"}}"#.to_string()
+                    };
+                    write_http_json_graceful(&mut stream, "200 OK", "", &response);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(e) => panic!("mock RPC accept failed: {e}"),
+            }
+        }
+    });
+
+    let path = temp_state("omni-invalid");
+    let mut w = L1BridgeWatcher::new(
+        OmniRpcClient::new(addr),
+        "127.0.0.1:1",
+        "00",
+        PEG_ADDR,
+        &[1],
+        6,
+    );
+    w.record_minted_deposit(txid.clone(), 100);
+    w.block_hashes.insert(100, "f".repeat(64));
+    w.last_scanned_height = Some(100);
+    w.reversed_minted_txids.insert(txid.clone());
+    let mut w = w.with_state_file(&path).unwrap();
+
+    for m in [0, 1] {
+        mode.store(m, Ordering::SeqCst);
+        let before = std::fs::read(&path).unwrap();
+        let err = w.clear_reorg_halt().unwrap_err();
+        assert!(err.contains("remains halted"), "{err}");
+        assert!(w.payouts_halted());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+    mode.store(2, Ordering::SeqCst);
+    assert_eq!(w.clear_reorg_halt().unwrap(), 1);
+    assert!(!w.payouts_halted());
+    assert_eq!(w.minted_heights.get(&txid), Some(&100));
+
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+    std::fs::remove_file(path).unwrap();
+}

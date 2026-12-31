@@ -1530,6 +1530,27 @@ impl L1BridgeWatcher {
             .retain(|k| !self.written_off_minted_txids.contains(k));
     }
 
+    /// A Bitcoin transaction can be re-included on a fork while its Omni
+    /// operation is no longer valid. Require Omni to confirm the same deposit
+    /// at the same height before clearing its halt.
+    fn verify_reconciled_omni_deposit(&self, txid: &str, height: u64) -> Result<(), String> {
+        let tx = self.rpc.omni_get_transaction(txid).map_err(|e| {
+            format!("bridge remains halted: cannot verify Omni deposit {txid}: {e}")
+        })?;
+        if !tx.valid
+            || tx.block_height != height
+            || tx.property_id == BTC_ASSET_ID
+            || tx.amount_atomic == 0
+            || (!self.peg_address.is_empty() && tx.reference_address != self.peg_address)
+            || (!self.allowed_assets.is_empty() && !self.allowed_assets.contains(&tx.property_id))
+        {
+            return Err(format!(
+                "bridge remains halted: {txid} is not a valid Omni deposit at height {height};                  write it off only after burning or freezing the corresponding credit"
+            ));
+        }
+        Ok(())
+    }
+
     /// Operator-only: clear the reorg halt only if every reversed deposit is
     /// confirmed on the active chain. Pins each deposit to its actual block
     /// hash and persists that state before payouts resume.
@@ -1665,6 +1686,11 @@ impl L1BridgeWatcher {
                     break;
                 }
             }
+            if let Some(h) = found {
+                if !k.starts_with("btc:") {
+                    self.verify_reconciled_omni_deposit(k, h)?;
+                }
+            }
             match found {
                 Some(h) if tip - h + 1 >= required => {
                     heights.insert(k.clone(), h);
@@ -1754,6 +1780,13 @@ impl L1BridgeWatcher {
                 return Err(format!(
                     "bridge remains halted: L1 block {h} changed during reconciliation"
                 ));
+            }
+        }
+
+        // Re-check Omni validity immediately before committing the clear.
+        for k in pending.difference(write_offs) {
+            if !k.starts_with("btc:") {
+                self.verify_reconciled_omni_deposit(k, heights[k])?;
             }
         }
 
