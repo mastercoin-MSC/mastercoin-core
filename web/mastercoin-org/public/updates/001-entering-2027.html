@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src https://www.youtube-nocookie.com">
 <script src="/updates/theme.js"></script>
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#002D69">
@@ -41,6 +41,10 @@
 <p class="updates-back"><a href="/updates/">← All updates</a></p>
 <h1>Mastercoin enters 2027</h1>
 <p class="updates-byline">Post · Antony Vo · <time datetime="2026-12-31T00:00:00-05:00">31 December 2026</time></p>
+<figure class="video-embed">
+<iframe src="https://www.youtube-nocookie.com/embed/8dbJOFJbYi0" title="Phish — Golden Age, live on New Year's Eve 2011" loading="lazy" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowfullscreen></iframe>
+<figcaption>Phish, “Golden Age” — New Year’s Eve 2011. For the feeling we are going for.</figcaption>
+</figure>
 <p>Happy New Year. This is not a post about buying a token. Mastercoin is open-source infrastructure that anyone can run, inspect and change. MSC is a receipt. It is not required to run Mastercoin Core or to contribute, and we intend to remove the legacy Send-To-Owners fee in MSC that the protocol still carries.</p>
 <section id="revival" aria-labelledby="revival-h">
 <h2 id="revival-h">The revival</h2>
@@ -75,11 +79,11 @@
 <section id="now" aria-labelledby="now-h">
 <h2 id="now-h">What we're doing right now and waiting on</h2>
 <ul>
-<li><strong>Full mainnet replay.</strong> We are replaying Bitcoin's history with two unmerged consensus fixes (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1061">#1061</a>, <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1062">#1062</a>), to compare our consensus state against Omni Core 0.12.0.1 (<a href="https://github.com/mastercoin-MSC/mastercoin-core/issues/425#issuecomment-8225587040">record</a>). If the replay matches, I will sign the 24.1.0rc1 tag.</li>
-<li><strong>Security fixes for shielding and swaps.</strong> Fixes for shielded deposits that a chain reorganization removes (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1045">#1045</a>), and for authenticating swaps and handling refunds (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1050">#1050</a>, <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1051">#1051</a>), are open and going through independent review. Some have gone back for further changes.</li>
-<li><strong>Signet home-services demo.</strong> Sending from the web wallet on Signet has landed (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1126">#1126</a>). The escrow (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1134">#1134</a>) and the title and warranty records (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1127">#1127</a>, <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1132">#1132</a>) are still in review.</li>
-<li><strong>Reserve and ledger verification tooling.</strong> The property ledger report has merged (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1129">#1129</a>). A tool for checking recorded liabilities against reserve commitments (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1133">#1133</a>) and tests comparing our RPC responses with Omni Core (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1131">#1131</a>) are still in progress.</li>
-<li><strong>Grant applications.</strong> We are preparing applications for grants to fund continued development.</li>
+<li><strong>Full mainnet replay.</strong> A full replay of Bitcoin's history is running now, with two unmerged consensus fixes (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1061">#1061</a>, <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1062">#1062</a>) in the build, checking our consensus state against Omni Core 0.12.0.1 block by block (<a href="https://github.com/mastercoin-MSC/mastercoin-core/issues/425#issuecomment-8225587040">record</a>). If the replay matches, I will sign the 24.1.0rc1 tag.</li>
+<li><strong>Security fixes for shielding and swaps.</strong> Fixes for shielded deposits that a chain reorganization removes (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1045">#1045</a>), and for authenticating swaps and handling refunds (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1050">#1050</a>, <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1051">#1051</a>), are in independent review. Some have gone back for further changes; they will keep going back until they hold.</li>
+<li><strong>Signet home-services demo.</strong> Sending from the web wallet on Signet has landed (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1126">#1126</a>). The escrow (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1134">#1134</a>) and the title and warranty records (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1127">#1127</a>, <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1132">#1132</a>) are in review now.</li>
+<li><strong>Reserve and ledger verification tooling.</strong> The property ledger report has merged (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1129">#1129</a>). A tool for checking recorded liabilities against reserve commitments (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1133">#1133</a>) and tests comparing our RPC responses with Omni Core (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1131">#1131</a>) are in progress.</li>
+<li><strong>Grant applications.</strong> Applications are in preparation to fund continued development, and they go out once the signed release is in hand.</li>
 </ul>
 </section>
 <section id="next" aria-labelledby="next-h">
@@ -93,7 +97,8 @@
 <li>Bring in more contributors to build, test, document and review the software.</li>
 <li>Secure grants to pay for maintenance and auditing.</li>
 </ul>
-<p>If you want to help, start with the <a href="/contribute.html">contributing page</a> or the <a href="https://github.com/mastercoin-MSC/mastercoin-core/labels/good%20first%20issue">good first issues</a>.</p>
+<p>If you want to help, there is room for you in this: start with the <a href="/contribute.html">contributing page</a> or the <a href="https://github.com/mastercoin-MSC/mastercoin-core/labels/good%20first%20issue">good first issues</a>.</p>
+<p>And whether you have been here since 2013 or you arrived today — thank you. This protocol is still here because people kept showing up for it. We intend to give you more to show up for. Happy New Year.</p>
 </section>
 <p class="page-actions"><a href="/updates/">← All updates</a></p>
 </article>
