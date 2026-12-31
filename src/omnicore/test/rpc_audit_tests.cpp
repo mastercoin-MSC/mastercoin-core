@@ -18,6 +18,7 @@
 #include <rpc/server.h>
 #include <test/util/setup_common.h>
 #include <util/system.h>
+#include <validationinterface.h>
 
 #ifdef ENABLE_WALLET
 #include <interfaces/wallet.h>
@@ -74,6 +75,13 @@ public:
         wallet::AddWallet(*m_node.wallet_loader->context(), wallet);
         m_wallet = wallet;
 #endif
+        // Omni applies BlockConnected on the validation-interface thread, and
+        // each connected block flushes the NFT block cache with a sanity check.
+        // Drain the genesis callback queued by TestingSetup before a test case
+        // writes NFT ranges straight into pDbNFT. Otherwise, when the callback
+        // runs late, it sanity-checks ranges that no block issued (property
+        // total 0 vs highest token id) and aborts the test process.
+        SyncWithValidationInterfaceQueue();
     }
 
     ~OmniRpcAuditTestingSetup()
