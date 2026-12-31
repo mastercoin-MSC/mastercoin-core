@@ -166,6 +166,28 @@ void RehashManifestFileEntry(const fs::path& d, const std::string& name)
     EditManifestValue(d, "file." + name, Sha256Hex(d / fs::u8path(name)));
 }
 
+struct CwdGuard
+{
+    fs::path old;
+    bool changed = false;
+    explicit CwdGuard(const fs::path& p)
+    {
+        std::error_code ec;
+        old = std::filesystem::current_path(ec);
+        if (!ec) {
+            std::filesystem::current_path(p, ec);
+            changed = !ec;
+        }
+    }
+    ~CwdGuard()
+    {
+        if (changed) {
+            std::error_code ec;
+            std::filesystem::current_path(old, ec);
+        }
+    }
+};
+
 } // namespace
 
 BOOST_FIXTURE_TEST_SUITE(omnicore_snapshot_tests, SnapshotTestingSetup)
@@ -889,6 +911,67 @@ BOOST_AUTO_TEST_CASE(snapshot_export_refuses_symlink_destinations)
         const fs::path victim = dir / "victim.txt"; { std::ofstream v(victim.string()); v << "victim\n"; }
         std::error_code ec2; std::filesystem::create_symlink(victim, dest / "manifest.txt", ec2);
         if (!ec2) { error.clear(); BOOST_CHECK(!ExportSnapshot(dest, tip, error)); }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(snapshot_export_refuses_relative_dotdot_symlink_paths)
+{
+    PopulateState(*this);
+    const CBlockIndex* tip = GetActiveChain().Tip();
+    BOOST_REQUIRE(tip != nullptr);
+    std::string error;
+    const fs::path base = dir / "dotdot_case";
+    const fs::path parent = base / "parent";
+    const fs::path work = parent / "work";
+    const fs::path realDir = base / "real_target";
+    fs::create_directories(work);
+    fs::create_directories(realDir);
+    { std::ofstream v((realDir / "sentinel.txt").string()); v << "victim\n"; }
+    const fs::path linkPath = parent / "link";
+    std::error_code ec;
+    std::filesystem::create_directory_symlink(realDir, linkPath, ec);
+    if (!ec) {
+        CwdGuard guard(work);
+        BOOST_REQUIRE(guard.changed);
+        const std::vector<fs::path> attacks = {
+            fs::u8path("../link"),
+            fs::u8path("../link/"),
+            fs::u8path("../link/."),
+            fs::u8path("../link/child"),
+            // Pops above its own relative prefix: resolves to parent/link.
+            fs::u8path("sub/../../link"),
+            fs::u8path("sub/../../link/child"),
+        };
+        for (const fs::path& attack : attacks) {
+            BOOST_CHECK(HasSymlinkedPathComponent(attack));
+            error.clear();
+            BOOST_CHECK(!ExportSnapshot(attack, tip, error));
+            BOOST_CHECK(error.find("symlink") != std::string::npos);
+        }
+        // Empty path fails closed.
+        error.clear();
+        BOOST_CHECK(!ExportSnapshot(fs::path{}, tip, error));
+        // Symlink target remains untouched: only the sentinel, unchanged.
+        BOOST_REQUIRE(fs::exists(realDir / "sentinel.txt"));
+        const std::vector<std::string> sentinel = ReadLines(realDir / "sentinel.txt");
+        BOOST_REQUIRE_EQUAL(sentinel.size(), 1u);
+        BOOST_CHECK_EQUAL(sentinel[0], "victim");
+        BOOST_CHECK(!fs::exists(realDir / "manifest.txt"));
+        BOOST_CHECK(!fs::exists(realDir / "child"));
+        size_t entries = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(realDir)) { (void)entry; ++entries; }
+        BOOST_CHECK_EQUAL(entries, 1u);
+        // Normal relative export still works from the same CWD.
+        error.clear();
+        BOOST_REQUIRE_MESSAGE(ExportSnapshot(fs::u8path("normal_rel"), tip, error), error);
+        BOOST_CHECK(fs::exists(work / "normal_rel" / "manifest.txt"));
+#ifdef __APPLE__
+        // System /tmp and /var exception is preserved, and ".." after
+        // them resolves under /private (checked as /private/tmp).
+        BOOST_CHECK(!HasSymlinkedPathComponent(fs::path("/tmp")));
+        BOOST_CHECK(!HasSymlinkedPathComponent(fs::path("/var")));
+        BOOST_CHECK(!HasSymlinkedPathComponent(fs::u8path("/tmp/../tmp")));
+#endif
     }
 }
 

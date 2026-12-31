@@ -63,7 +63,9 @@ bool ReadSnapshotManifest(const fs::path& dir, SnapshotManifest& manifest, std::
 
 /**
  * Returns true if path itself or any existing ancestor component is
- * a symlink (or platform equivalent). Trailing separators and
+ * a symlink (or platform equivalent). Relative paths are anchored
+ * to the current working directory before walking (empty paths and
+ * anchoring errors fail closed as true). Trailing separators and
  * trailing "." components are ignored, and ".." components are
  * resolved lexically against preceding non-symlink components, so a
  * trailing slash or "/." / "/.." suffix cannot hide a symlink.
