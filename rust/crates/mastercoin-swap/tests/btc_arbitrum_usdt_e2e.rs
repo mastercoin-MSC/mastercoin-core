@@ -1185,12 +1185,41 @@ fn test_btc_arbitrum_usdt_bytecode_pin_and_receipt_nonce_recovery() {
     assert!(pin_err.to_string().contains("bytecode hash"), "got: {pin_err}");
     assert_eq!(btc_state.lock().unwrap().send_count, 0);
 
-    // 2. Empty runtime bytecode (EOA / undeployed address) MUST fail closed even without explicit pin.
+    // 2a. An unpinned adapter on mainnet (chain 42161) MUST fail closed
+    //     before any bytecode read: refusing every unpinned mainnet escrow
+    //     is the RT-C3 bytecode-pinning gate, so it fires ahead of the
+    //     empty-code check below and must send no BTC.
+    let bob_unpinned = EvmAdapter::new(42161, format!("http://{}", arb_mock.addr), escrow).unwrap();
+    let unpinned_err = btc_locker_verify_evm_and_fund_btc_at_time(
+        &bob_unpinned,
+        &btc_rpc,
+        &bundle,
+        &lock_rcpt.evm_handle,
+        t_pt,
+        r_pt,
+        100_000,
+        now_unix,
+    )
+    .expect_err("unpinned mainnet escrow must refuse to fund BTC");
+    assert!(
+        unpinned_err
+            .to_string()
+            .contains("mainnet EVM escrow bytecode hash is not pinned (expected_escrow_code_hash is None)"),
+        "got: {unpinned_err}"
+    );
+    assert_eq!(btc_state.lock().unwrap().send_count, 0);
+
+    // 2b. Empty runtime bytecode (EOA / undeployed address) MUST fail closed
+    //     even though a pin is present: pin the original expected code hash
+    //     (computed above from the deployed code) so the missing-pin gate
+    //     passes and the empty-code check itself is what refuses funding.
+    let bob_pinned = EvmAdapter::new(42161, format!("http://{}", arb_mock.addr), escrow)
+        .unwrap()
+        .with_expected_escrow_code_hash(expected_pin_code_hash);
     let saved_code = arb_state.lock().unwrap().escrow_code.clone();
     arb_state.lock().unwrap().escrow_code.clear();
-    let bob_unpinned = EvmAdapter::new(42161, format!("http://{}", arb_mock.addr), escrow).unwrap();
     let empty_err = btc_locker_verify_evm_and_fund_btc_at_time(
-        &bob_unpinned,
+        &bob_pinned,
         &btc_rpc,
         &bundle,
         &lock_rcpt.evm_handle,
