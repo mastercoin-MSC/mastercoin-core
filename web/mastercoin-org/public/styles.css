@@ -1227,3 +1227,14 @@ footer .footer-social { margin-top: 16px; }
       border-color: rgba(74, 210, 163, 0.45);
       box-shadow: 0 0 18px rgba(74, 210, 163, 0.12);
     }
+
+    /* Developments grid: four live-infra cards in a 2x2 (31 Dec). */
+    .grid-verify { grid-template-columns: repeat(2, 1fr); }
+    @media (max-width: 760px) { .grid-verify { grid-template-columns: 1fr; } }
+    .demo-tag {
+      display: inline-block; margin-left: 8px; padding: 1px 8px;
+      border: 1px solid rgba(240, 185, 90, 0.55); border-radius: 999px;
+      color: #f0b95a; font-family: var(--font-mono); font-size: 11px;
+      letter-spacing: 0.08em; text-transform: uppercase; vertical-align: 2px;
+    }
+    [data-theme="light"] .demo-tag { color: #8a5a00; border-color: rgba(138, 90, 0, 0.5); }
