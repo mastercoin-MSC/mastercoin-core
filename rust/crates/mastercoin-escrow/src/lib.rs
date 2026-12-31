@@ -36,11 +36,13 @@ pub mod wot_pq;
 pub mod wot_store;
 
 pub use commercial_desk::{
-    compute_milestone_retainage, csv_safe_cell, verify_scoped_proof_packet, CommercialAuditEntry,
-    CommercialError, CommercialProjectContract, DirectPaySplit, LienWaiverKind, MilestoneSpec,
-    MilestoneState, MilestoneStatus, PacketAudience, PunchListItem, PunchSeverity, PunchStatus,
-    ScopedProofPacket, SignedLienWaiver, VendorTrackRecord, WarrantyPassport, WarrantyRecord,
-    WarrantyStatus, COMMERCIAL_DESK_DCAN_PROFILE, COMMERCIAL_DESK_DOMAIN,
+    compute_milestone_retainage, csv_safe_cell, passport_transfer_payload, verify_passport_transfer_sig,
+    verify_scoped_proof_packet, verify_warranty_register_sig, warranty_register_payload,
+    CommercialAuditEntry, CommercialError, CommercialProjectContract, DirectPaySplit,
+    LienWaiverKind, MilestoneSpec, MilestoneState, MilestoneStatus, PacketAudience, PunchListItem,
+    PunchSeverity, PunchStatus, ScopedProofPacket, SignedLienWaiver, VendorTrackRecord,
+    WarrantyAttestation, WarrantyAttestationEntry, WarrantyPassport, WarrantyRecord, WarrantyStatus,
+    WarrantyTransferRecord, COMMERCIAL_DESK_DCAN_PROFILE, COMMERCIAL_DESK_DOMAIN,
     COMMERCIAL_DESK_VERSION, COMMERCIAL_GENESIS_CHAIN_HASH, MAX_MILESTONES, MAX_PUNCH_LIST_ITEMS,
     MAX_RETAINAGE_BPS, MAX_SUPPLIER_SPLITS_PER_MILESTONE, MAX_WARRANTIES_PER_PASSPORT,
     WARRANTY_PASSPORT_DCAN_PROFILE,
@@ -155,11 +157,12 @@ pub use receipt_merkle::{
     MAX_WITNESS_KEY_ID_BYTES, MAX_WITNESS_PREFIX_ENTRIES,
 };
 pub use record_contract::{
-    assert_no_private_leak, compute_evidence_chain_hash_hex, evaluate_grant,
-    verify_record_selective_proof, DecisionEvidence, GrantEvaluation, GrantKind, LegalHold,
-    PaymentLane, ProjectStatus, PropertyVault, RecordContractError, RecordProject,
-    RecordSelectiveProof, SignedDisputeClearance, SignedGrantRequest, SignedPaymentCallback,
-    SignedProjectQuote, SubmittedPayment, VaultStatus, WarrantyManufacturerReply,
+    assert_no_private_leak, compute_evidence_chain_hash_hex, evaluate_grant, title_attestation_payload,
+    vault_transfer_payload, verify_record_selective_proof, verify_vault_transfer_sig,
+    DecisionEvidence, GrantEvaluation, GrantKind, LegalHold, PaymentLane, ProjectStatus,
+    PropertyVault, RecordContractError, RecordProject, RecordSelectiveProof, SignedDisputeClearance,
+    SignedGrantRequest, SignedPaymentCallback, SignedProjectQuote, SubmittedPayment,
+    TitleAttestation, VaultStatus, WarrantyManufacturerReply,
     KNOWN_CLAIM_POLICIES, MAX_CO_OWNERS, MAX_LEGAL_HOLDS_PER_VAULT, MAX_PRIVATE_FIELDS_SCAN,
     MAX_RECOVERY_RECIPIENTS, MAX_SPLIT_CHILDREN, RECORD_CHAIN_GENESIS_HEX,
     RECORD_CONTRACT_DCAN_PROFILE, RECORD_CONTRACT_DOMAIN, RECORD_CONTRACT_VERSION,

@@ -224,6 +224,119 @@ pub struct LegalHold {
     pub placed_unix: u64,
 }
 
+/// Canonical `vault_event/v1` payload for a controller sale transfer.
+pub fn vault_transfer_payload(
+    vault_id: &str,
+    from_controller: &[u8; 33],
+    new_controller: &[u8; 33],
+    sale_price_atomic: u64,
+    sale_unix: u64,
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    push_lp_str(&mut body, vault_id);
+    body.extend_from_slice(from_controller);
+    body.extend_from_slice(new_controller);
+    body.extend_from_slice(&sale_price_atomic.to_be_bytes());
+    body.extend_from_slice(&sale_unix.to_be_bytes());
+    body
+}
+
+pub fn verify_vault_transfer_sig(
+    from_controller: &[u8; 33],
+    vault_id: &str,
+    new_controller: &[u8; 33],
+    sale_price_atomic: u64,
+    sale_unix: u64,
+    sig: &[u8],
+) -> Result<[u8; 32], RecordContractError> {
+    verify_typed_sig(
+        from_controller,
+        "vault_event/v1",
+        &vault_transfer_payload(vault_id, from_controller, new_controller, sale_price_atomic, sale_unix),
+        sig,
+    )
+}
+
+/// Canonical payload signed for a `TitleAttestation` (existing
+/// `mastercoin-record-contract-v1` domain, `vault_event/v1` tag).
+pub fn title_attestation_payload(
+    vault_id: &str,
+    controller_pubkey: &[u8; 33],
+    transfer_count: u32,
+    legal_hold: bool,
+    last_event_digest: &[u8; 32],
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    push_lp_str(&mut body, vault_id);
+    body.extend_from_slice(controller_pubkey);
+    body.extend_from_slice(&transfer_count.to_be_bytes());
+    body.push(u8::from(legal_hold));
+    body.extend_from_slice(last_event_digest);
+    body
+}
+
+/// Public, offline-verifiable title attestation (v1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TitleAttestation {
+    pub v: u8,
+    pub property_ref: String,
+    pub controller_pubkey: [u8; 33],
+    pub transfer_count: u32,
+    pub legal_hold: bool,
+    pub last_event_digest: [u8; 32],
+    pub controller_sig: Vec<u8>,
+}
+
+impl TitleAttestation {
+    pub fn signed(
+        controller_sk: &SecretKey,
+        vault_id: impl Into<String>,
+        transfer_count: u32,
+        legal_hold: bool,
+        last_event_digest: [u8; 32],
+    ) -> Self {
+        let vault_id = vault_id.into();
+        let controller_pubkey = controller_sk.compressed_pubkey();
+        let body = title_attestation_payload(&vault_id, &controller_pubkey, transfer_count, legal_hold, &last_event_digest);
+        let (_, sig) = sign_typed(controller_sk, "vault_event/v1", &body);
+        Self {
+            v: 1,
+            property_ref: vault_id,
+            controller_pubkey,
+            transfer_count,
+            legal_hold,
+            last_event_digest,
+            controller_sig: sig,
+        }
+    }
+
+    pub fn verify(&self) -> Result<(), RecordContractError> {
+        if self.v != 1 {
+            return Err(RecordContractError::InvalidInput(format!(
+                "unsupported title attestation version {}",
+                self.v
+            )));
+        }
+        validate_nonempty_id("property_ref", &self.property_ref)?;
+        validate_compressed_pubkey(&self.controller_pubkey)
+            .map_err(|e| RecordContractError::InvalidInput(format!("controller_pubkey: {e}")))?;
+        if self.controller_sig.is_empty() {
+            return Err(RecordContractError::InvalidSignature(
+                "missing controller signature".into(),
+            ));
+        }
+        let body = title_attestation_payload(
+            &self.property_ref,
+            &self.controller_pubkey,
+            self.transfer_count,
+            self.legal_hold,
+            &self.last_event_digest,
+        );
+        verify_typed_sig(&self.controller_pubkey, "vault_event/v1", &body, &self.controller_sig)?;
+        Ok(())
+    }
+}
+
 /// Cryptographically signed dispute clearance for `PropertyVault::clear_disputed_claim`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignedDisputeClearance {
@@ -395,6 +508,23 @@ impl PropertyVault {
         self.co_owners = vec![new_controller];
         self.co_owner_threshold = 1;
         Ok(digest)
+    }
+
+    /// Like `transfer_sale`, but also returns the seller's DER signature.
+    /// Signing is RFC 6979 deterministic, so this matches the sig made inside.
+    pub fn transfer_sale_signed(
+        &mut self,
+        seller_sk: &SecretKey,
+        new_controller: [u8; 33],
+        sale_price_atomic: u64,
+        sale_unix: u64,
+    ) -> Result<([u8; 32], Vec<u8>), RecordContractError> {
+        let from = self.current_controller;
+        let vault_id = self.vault_id.clone();
+        let digest = self.transfer_sale(seller_sk, new_controller, sale_price_atomic, sale_unix)?;
+        let body = vault_transfer_payload(&vault_id, &from, &new_controller, sale_price_atomic, sale_unix);
+        let (_, sig) = sign_typed(seller_sk, "vault_event/v1", &body);
+        Ok((digest, sig))
     }
 
     /// Key recovery (`56ba52c0` invariant): rejects unknown recovery recipients

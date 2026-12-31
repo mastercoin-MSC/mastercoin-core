@@ -1560,6 +1560,307 @@ pub enum WarrantyStatus {
     Revoked,
 }
 
+impl WarrantyStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::VoidOnTransfer => "void_on_transfer",
+            Self::Revoked => "revoked",
+        }
+    }
+    pub fn parse(s: &str) -> Result<Self, CommercialError> {
+        match s {
+            "active" => Ok(Self::Active),
+            "void_on_transfer" => Ok(Self::VoidOnTransfer),
+            "revoked" => Ok(Self::Revoked),
+            other => Err(CommercialError::InvalidInput(format!(
+                "unknown warranty status '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Canonical `warranty_register/v1` payload (see `WarrantyPassport::register_warranty`).
+pub fn warranty_register_payload(
+    property_vault_id: &str,
+    warranty_id: &str,
+    category: &str,
+    start_unix: u64,
+    expires_unix: u64,
+    transferable: bool,
+    coverage_terms_digest: &[u8; 32],
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    push_lp_str(&mut body, property_vault_id);
+    push_lp_str(&mut body, warranty_id);
+    push_lp_str(&mut body, category);
+    body.extend_from_slice(&start_unix.to_be_bytes());
+    body.extend_from_slice(&expires_unix.to_be_bytes());
+    body.push(u8::from(transferable));
+    body.extend_from_slice(coverage_terms_digest);
+    body
+}
+
+/// Canonical `passport_transfer/v1` payload (see `WarrantyPassport::transfer_to_new_owner`).
+pub fn passport_transfer_payload(
+    property_vault_id: &str,
+    from_pubkey: &[u8; 33],
+    to_pubkey: &[u8; 33],
+    sale_unix: u64,
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    push_lp_str(&mut body, property_vault_id);
+    body.extend_from_slice(from_pubkey);
+    body.extend_from_slice(to_pubkey);
+    body.extend_from_slice(&sale_unix.to_be_bytes());
+    body
+}
+
+pub fn verify_warranty_register_sig(
+    issuer_pubkey: &[u8; 33],
+    property_vault_id: &str,
+    warranty_id: &str,
+    category: &str,
+    start_unix: u64,
+    expires_unix: u64,
+    transferable: bool,
+    coverage_terms_digest: &[u8; 32],
+    sig: &[u8],
+) -> Result<[u8; 32], CommercialError> {
+    verify_typed(
+        issuer_pubkey,
+        "warranty_register/v1",
+        &warranty_register_payload(
+            property_vault_id,
+            warranty_id,
+            category,
+            start_unix,
+            expires_unix,
+            transferable,
+            coverage_terms_digest,
+        ),
+        sig,
+    )
+}
+
+pub fn verify_passport_transfer_sig(
+    from_pubkey: &[u8; 33],
+    property_vault_id: &str,
+    to_pubkey: &[u8; 33],
+    sale_unix: u64,
+    sig: &[u8],
+) -> Result<[u8; 32], CommercialError> {
+    verify_typed(
+        from_pubkey,
+        "passport_transfer/v1",
+        &passport_transfer_payload(property_vault_id, from_pubkey, to_pubkey, sale_unix),
+        sig,
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WarrantyTransferRecord {
+    pub from_pubkey: [u8; 33],
+    pub to_pubkey: [u8; 33],
+    pub sale_unix: u64,
+    pub owner_sig: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WarrantyAttestationEntry {
+    pub warranty_id: String,
+    pub category: String,
+    pub issuer_pubkey: [u8; 33],
+    pub start_unix: u64,
+    pub expires_unix: u64,
+    pub transferable: bool,
+    pub coverage_terms_digest: [u8; 32],
+    pub status: WarrantyStatus,
+    pub claims_fulfilled: u32,
+    pub issuer_sig: Vec<u8>,
+}
+
+/// Public, offline-verifiable warranty attestation (v1). Sigs use the existing
+/// `mastercoin-commercial-desk-v1` typed domains (`warranty_register/v1`,
+/// `passport_transfer/v1`); no new signature scheme is introduced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WarrantyAttestation {
+    pub v: u8,
+    pub property_ref: String,
+    pub owner_pubkey: [u8; 33],
+    pub warranties: Vec<WarrantyAttestationEntry>,
+    pub transfers: Vec<WarrantyTransferRecord>,
+    pub chain_hashes: Vec<String>,
+}
+
+impl WarrantyAttestation {
+    pub fn build(
+        passport: &WarrantyPassport,
+        issuer_sigs: &BTreeMap<String, Vec<u8>>,
+        transfers: &[WarrantyTransferRecord],
+    ) -> Result<Self, CommercialError> {
+        let mut warranties = Vec::with_capacity(passport.warranties.len());
+        for w in passport.warranties.values() {
+            let sig = issuer_sigs.get(&w.warranty_id).cloned().ok_or_else(|| {
+                CommercialError::InvalidInput(format!(
+                    "missing issuer signature for warranty '{}'",
+                    w.warranty_id
+                ))
+            })?;
+            warranties.push(WarrantyAttestationEntry {
+                warranty_id: w.warranty_id.clone(),
+                category: w.category.clone(),
+                issuer_pubkey: w.issuer_pubkey,
+                start_unix: w.start_unix,
+                expires_unix: w.expires_unix,
+                transferable: w.transferable,
+                coverage_terms_digest: w.coverage_terms_digest,
+                status: w.status,
+                claims_fulfilled: w.claims_fulfilled,
+                issuer_sig: sig,
+            });
+        }
+        Ok(Self {
+            v: 1,
+            property_ref: passport.property_vault_id.clone(),
+            owner_pubkey: passport.current_owner_pubkey,
+            warranties,
+            transfers: transfers.to_vec(),
+            chain_hashes: passport.chain_hashes.clone(),
+        })
+    }
+
+    pub fn verify(&self, anchor: Option<&DuctorL1Anchor>) -> Result<(), CommercialError> {
+        if self.v != 1 {
+            return Err(CommercialError::InvalidInput(format!(
+                "unsupported attestation version {}",
+                self.v
+            )));
+        }
+        validate_id("property_ref", &self.property_ref)?;
+        validate_compressed_pubkey(&self.owner_pubkey)
+            .map_err(|e| CommercialError::InvalidInput(format!("owner_pubkey: {e}")))?;
+        if self.warranties.len() > MAX_WARRANTIES_PER_PASSPORT {
+            return Err(CommercialError::InvalidInput(
+                "too many warranties in attestation".into(),
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        let mut claim_events: u64 = 0;
+        for w in &self.warranties {
+            validate_id("warranty_id", &w.warranty_id)?;
+            validate_id("category", &w.category)?;
+            if !seen.insert(w.warranty_id.clone()) {
+                return Err(CommercialError::InvalidInput(format!(
+                    "duplicate warranty '{}'",
+                    w.warranty_id
+                )));
+            }
+            if w.start_unix == 0 || w.expires_unix <= w.start_unix {
+                return Err(CommercialError::InvalidInput(
+                    "invalid warranty window in attestation".into(),
+                ));
+            }
+            if w.coverage_terms_digest == [0u8; 32] {
+                return Err(CommercialError::InvalidInput(
+                    "zero coverage_terms_digest in attestation".into(),
+                ));
+            }
+            if w.issuer_sig.is_empty() {
+                return Err(CommercialError::InvalidSignature(format!(
+                    "missing issuer signature for warranty '{}'",
+                    w.warranty_id
+                )));
+            }
+            verify_warranty_register_sig(
+                &w.issuer_pubkey,
+                &self.property_ref,
+                &w.warranty_id,
+                &w.category,
+                w.start_unix,
+                w.expires_unix,
+                w.transferable,
+                &w.coverage_terms_digest,
+                &w.issuer_sig,
+            )?;
+            claim_events = claim_events
+                .checked_add(u64::from(w.claims_fulfilled))
+                .ok_or_else(|| CommercialError::InvalidInput("claims overflow".into()))?;
+        }
+        // Owner chain: each transfer is signed by its `from` owner and links to the next.
+        for (i, t) in self.transfers.iter().enumerate() {
+            if t.sale_unix == 0 || t.from_pubkey == t.to_pubkey || t.owner_sig.is_empty() {
+                return Err(CommercialError::InvalidInput(format!(
+                    "invalid transfer at index {i}"
+                )));
+            }
+            verify_passport_transfer_sig(
+                &t.from_pubkey,
+                &self.property_ref,
+                &t.to_pubkey,
+                t.sale_unix,
+                &t.owner_sig,
+            )?;
+            if let Some(next) = self.transfers.get(i + 1) {
+                if next.from_pubkey != t.to_pubkey {
+                    return Err(CommercialError::InvalidInput(format!(
+                        "owner chain broken at transfer index {i}"
+                    )));
+                }
+            }
+        }
+        if let Some(last) = self.transfers.last() {
+            if last.to_pubkey != self.owner_pubkey {
+                return Err(CommercialError::InvalidInput(
+                    "owner_pubkey does not match last transfer recipient".into(),
+                ));
+            }
+        }
+        for h in &self.chain_hashes {
+            if !is_canonical_chain_hash(h) {
+                return Err(CommercialError::InvalidInput(format!(
+                    "chain hash '{h}' is not 64 lowercase hex chars"
+                )));
+            }
+        }
+        let expected_events = (self.warranties.len() as u64)
+            .checked_add(claim_events)
+            .and_then(|n| n.checked_add(self.transfers.len() as u64))
+            .ok_or_else(|| CommercialError::InvalidInput("event count overflow".into()))?;
+        if self.chain_hashes.len() as u64 != expected_events {
+            return Err(CommercialError::InvalidInput(format!(
+                "chain_hashes count {} does not match event count {expected_events}",
+                self.chain_hashes.len()
+            )));
+        }
+        if let Some(a) = anchor {
+            a.validate()
+                .map_err(|e| CommercialError::DcanAnchorError(e.to_string()))?;
+            if a.entry_count as usize != self.chain_hashes.len() {
+                return Err(CommercialError::DcanAnchorError(format!(
+                    "anchor entry_count {} != chain_hashes {}",
+                    a.entry_count,
+                    self.chain_hashes.len()
+                )));
+            }
+            let refs: Vec<&str> = self.chain_hashes.iter().map(|s| s.as_str()).collect();
+            let root = ductor_merkle_root(&refs)
+                .map_err(|e| CommercialError::DcanAnchorError(e.to_string()))?;
+            if root != a.merkle_root {
+                return Err(CommercialError::DcanAnchorError(
+                    "anchor merkle root does not match passport chain hashes".into(),
+                ));
+            }
+            if a.profile_digest != ductor_profile_digest(WARRANTY_PASSPORT_DCAN_PROFILE) {
+                return Err(CommercialError::DcanAnchorError(
+                    "anchor profile digest does not match warranty passport profile".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WarrantyRecord {
     pub warranty_id: String,
@@ -1636,14 +1937,15 @@ impl WarrantyPassport {
             ));
         }
         let issuer_pk = issuer_sk.compressed_pubkey();
-        let mut body = Vec::new();
-        push_lp_str(&mut body, &self.property_vault_id);
-        push_lp_str(&mut body, &warranty_id);
-        push_lp_str(&mut body, &category);
-        body.extend_from_slice(&start_unix.to_be_bytes());
-        body.extend_from_slice(&expires_unix.to_be_bytes());
-        body.push(u8::from(transferable));
-        body.extend_from_slice(&coverage_terms_digest);
+        let body = warranty_register_payload(
+            &self.property_vault_id,
+            &warranty_id,
+            &category,
+            start_unix,
+            expires_unix,
+            transferable,
+            &coverage_terms_digest,
+        );
         let (digest, sig) = sign_typed(issuer_sk, "warranty_register/v1", &body);
         verify_typed(&issuer_pk, "warranty_register/v1", &body, &sig)?;
 
@@ -1664,6 +1966,58 @@ impl WarrantyPassport {
         );
         self.append_chain_event(&ev_id, "warranty_register/v1", digest, start_unix)?;
         Ok(digest)
+    }
+
+    /// Like `register_warranty`, but also returns the issuer's DER signature.
+    /// Signing is RFC 6979 deterministic, so this matches the sig made inside.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_warranty_signed(
+        &mut self,
+        issuer_sk: &SecretKey,
+        warranty_id: impl Into<String>,
+        category: impl Into<String>,
+        start_unix: u64,
+        expires_unix: u64,
+        transferable: bool,
+        coverage_terms_digest: [u8; 32],
+    ) -> Result<([u8; 32], Vec<u8>), CommercialError> {
+        let warranty_id = warranty_id.into();
+        let category = category.into();
+        let digest = self.register_warranty(
+            issuer_sk,
+            warranty_id.clone(),
+            category.clone(),
+            start_unix,
+            expires_unix,
+            transferable,
+            coverage_terms_digest,
+        )?;
+        let body = warranty_register_payload(
+            &self.property_vault_id,
+            &warranty_id,
+            &category,
+            start_unix,
+            expires_unix,
+            transferable,
+            &coverage_terms_digest,
+        );
+        let (_, sig) = sign_typed(issuer_sk, "warranty_register/v1", &body);
+        Ok((digest, sig))
+    }
+
+    /// Like `transfer_to_new_owner`, but also returns the owner's DER signature.
+    pub fn transfer_to_new_owner_signed(
+        &mut self,
+        current_owner_sk: &SecretKey,
+        new_owner_pubkey: [u8; 33],
+        sale_unix: u64,
+    ) -> Result<(usize, usize, [u8; 32], Vec<u8>), CommercialError> {
+        let from = self.current_owner_pubkey;
+        let (t, v, digest) =
+            self.transfer_to_new_owner(current_owner_sk, new_owner_pubkey, sale_unix)?;
+        let body = passport_transfer_payload(&self.property_vault_id, &from, &new_owner_pubkey, sale_unix);
+        let (_, sig) = sign_typed(current_owner_sk, "passport_transfer/v1", &body);
+        Ok((t, v, digest, sig))
     }
 
     /// Record a verified warranty claim fulfillment (fails closed if expired or voided).
