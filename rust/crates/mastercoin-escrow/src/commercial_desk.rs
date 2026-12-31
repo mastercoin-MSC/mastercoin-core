@@ -1689,7 +1689,11 @@ fn warranty_register_chain_digest(register_digest: &[u8; 32], issuer_pubkey: &[u
 }
 
 fn warranty_claim_payload(property_vault_id: &str, warranty_id: &str, issuer_pubkey: &[u8; 33], next_claims: u32, now_unix: u64) -> Vec<u8> {
+    // Bind claim to network, title, warranty, warrantor role key and count
+    // so a holder (who lacks the warrantor key) cannot create, alter,
+    // release or replay a claim for another title/warranty/network.
     let mut body = Vec::new();
+    push_lp_str(&mut body, "signet");
     push_lp_str(&mut body, property_vault_id);
     push_lp_str(&mut body, warranty_id);
     body.extend_from_slice(issuer_pubkey);

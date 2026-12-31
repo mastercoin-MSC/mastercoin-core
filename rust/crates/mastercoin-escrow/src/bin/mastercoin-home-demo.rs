@@ -5,39 +5,59 @@
 //! attestations offline. State files hold public data only; secret keys are
 //! read from files, never from argv, and never printed.
 //!
-//! Honest limitation: a purely local vault file cannot prevent its
-//! controller from deleting title events and re-signing an attestation,
-//! because the holds, transfers, and `chain_hashes` all live in the same
-//! mutable file. Hold state is therefore derived from the signed chain
-//! events (each hold/transfer signature is reverified when the chain is
-//! recomputed) and the stored chain must match that recomputation, but
-//! that local check alone is not a completeness proof. Verifiers must
-//! pin a trusted, current external DCAN anchor
-//! (`verify-title --anchor-payload|--op-return|--anchor-tx`, likewise
-//! `verify --anchor-payload|--op-return|--anchor-tx`); verification
-//! fails closed without one. A genesis controller pubkey
-//! (`--expected-genesis-pubkey`) only identifies who signed the genesis
-//! event: it cannot prove that later holds or transfers were not
-//! omitted, so it is accepted only as an additional pin alongside a
-//! DCAN anchor, never as a substitute for one, and a stale attestation
-//! replayed against a current anchor fails the anchor check.
+//! Trust model (2026-12-31 redesign):
+//! * Hold events are signed only by a configured hold-authority key and
+//!   warranty-claim events only by the warrantor/issuer key. Signatures
+//!   bind network (`signet`), title/property, event type, authority key
+//!   and contents (see `vault_legal_hold_payload` / `warranty_claim/v1`)
+//!   and are reverified with real secp256k1 ECDSA on every verify path.
+//!   The holder has neither key and cannot create, alter or release them;
+//!   there is no unsigned or holder-signed release path. Verifiers pin
+//!   the authority keys independently (`--expected-hold-authorities`,
+//!   `--expected-warrantor-pubkeys`); keys read from the file being
+//!   verified are never trusted on their own. Legacy unsigned holds or
+//!   claims (empty signature) fail verification.
+//! * A payload minted from the same local file (`title-anchor-payload`,
+//!   `--anchor-payload`, bare `--op-return`) is NEVER trusted evidence.
+//!   Verification requires an actual anchored transaction:
+//!   `--anchor-tx HEX --anchor-txid HEX --pinned-head-anchor-txid HEX`.
+//!   The raw transaction must hash (double-SHA256 of its legacy
+//!   serialization) to the requested txid, must contain exactly one
+//!   DCAN `OP_RETURN` output, and its txid must equal the head txid the
+//!   verifier pinned independently (e.g. from a Signet explorer/node).
+//!   On Signet that pinned txid is the trust root; the `anchor-tx`
+//!   subcommand in this demo builds only fundless, never-broadcast
+//!   regtest test transactions whose txid the *test* pins the same way.
+//!   Missing, forged, mismatched or ambiguous evidence fails closed.
+//! * Anchors are append-only. A non-genesis anchor commits to the
+//!   previous anchor's txid via an anchor-link leaf in its Merkle tree,
+//!   and `--anchor-chain FILE` (entries `{txid,tx_hex,prev_txid,
+//!   chain_hashes}`) is verified from the pinned genesis txid through
+//!   the pinned current head: links, strict prefix extension of the
+//!   title chain, and increasing epochs are all checked. Forks,
+//!   reordering, omitted/replaced anchors and rollback to an older
+//!   head (stale replay, even with its own older payload/tx) fail.
+//! * Hold/claim state is derived only from those authenticated,
+//!   anchored events and the same checks gate `verify-title`,
+//!   `verify`, `title-transfer` and anchor creation. `export` only
+//!   creates an attestation; it grants no verified status.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use mastercoin_escrow::privacy::fill_os_random;
 use mastercoin_escrow::{
-    canonical_hold_authorities, compute_title_chain_hashes, sign_vault_legal_hold, title_dcan_anchor,
+    canonical_hold_authorities, compute_title_chain_hashes, sign_vault_legal_hold,
     validate_hold_reason, LegalHold, PropertyVault, TitleAttestation, TitleLegalHoldRecord,
     TitleTransferRecord, WarrantyAttestation, WarrantyPassport, WarrantyRecord, WarrantyStatus,
     WarrantyTransferRecord, TITLE_DCAN_PROFILE, WARRANTY_PASSPORT_DCAN_PROFILE,
 };
 use mastercoin_tx::crypto::SecretKey;
 use mastercoin_wire::address::Network;
-use mastercoin_wire::ductor_anchor::DuctorL1Anchor;
+use mastercoin_wire::ductor_anchor::{ductor_merkle_root, ductor_profile_digest, DuctorL1Anchor};
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::hex;
-use mastercoin_wire::tx::Transaction;
+use mastercoin_wire::tx::{OutPoint, Transaction, TxIn, TxOut};
 
 const MAX_FILE_BYTES: usize = 1_048_576;
 
@@ -57,7 +77,9 @@ fn main() {
         "title-transfer" => cmd_title_transfer(&args[1..]),
         "title-hold" => cmd_title_hold(&args[1..]),
         "title-anchor-payload" => cmd_title_anchor_payload(&args[1..]),
+        "title-anchor-tx" => cmd_title_anchor_tx(&args[1..]),
         "anchor-payload" => cmd_anchor_payload(&args[1..]),
+        "anchor-tx" => cmd_anchor_tx(&args[1..]),
         "export" => cmd_export(&args[1..]),
         "verify" => cmd_verify(&args[1..]),
         "verify-title" => cmd_verify_title(&args[1..]),
@@ -80,17 +102,18 @@ fn print_usage() {
          \x20 warranty-transfer --passport FILE --owner-key FILE --new-owner-pubkey HEX66 --sale-unix UNIX\n\
          \x20 warranty-claim --passport FILE --issuer-key FILE --warranty-id ID [--now UNIX]\n\
          \x20 vault-create --vault FILE --vault-id ID --controller-pubkey HEX66 [--hold-authorities HEX66,HEX66]\n\
-         \x20 title-transfer --vault FILE --controller-key FILE --new-controller HEX66 --price N --sale-unix UNIX (--anchor-payload HEX | --op-return HEX | --anchor-tx HEX)\n\
+         \x20 title-transfer --vault FILE --controller-key FILE --new-controller HEX66 --price N --sale-unix UNIX --anchor-tx HEX --anchor-txid HEX --pinned-head-anchor-txid HEX --expected-hold-authorities HEX66[,...] [--anchor-prev-txid HEX]\n\
          \x20 title-hold --vault FILE --hold-id ID --reason TEXT --placed-by-key FILE [--placed-unix UNIX]\n\
-         \x20 anchor-payload --passport FILE --epoch-seq N\n\
-         \x20 title-anchor-payload --vault FILE --epoch-seq N\n\
+         \x20 anchor-payload --passport FILE --epoch-seq N [--prev-anchor-txid HEX]  (creation only, never trusted evidence)\n\
+         \x20 anchor-tx --passport FILE --epoch-seq N [--prev-anchor-txid HEX]  (fundless regtest test tx, never broadcast)\n\
+         \x20 title-anchor-payload --vault FILE --epoch-seq N [--prev-anchor-txid HEX]  (creation only, never trusted evidence)\n\
+         \x20 title-anchor-tx --vault FILE --epoch-seq N [--prev-anchor-txid HEX]  (fundless regtest test tx, never broadcast)\n\
          \x20 export --passport FILE --out FILE\n\
          \x20 export --vault FILE --controller-key FILE --out FILE\n\
-         \x20 verify --attestation FILE (--op-return HEX | --anchor-tx HEX | --anchor-payload HEX)\n\
-         \x20 verify-title --attestation FILE (--op-return HEX | --anchor-tx HEX | --anchor-payload HEX) [--expected-genesis-pubkey HEX66] [--expected-property-ref REF]\n\
+         \x20 verify --attestation FILE --anchor-tx HEX --anchor-txid HEX --pinned-head-anchor-txid HEX --expected-warrantor-pubkeys HEX66[,...] [--anchor-prev-txid HEX]\n\
+         \x20 verify-title --attestation FILE --anchor-tx HEX --anchor-txid HEX --pinned-head-anchor-txid HEX --expected-hold-authorities HEX66[,...] [--anchor-chain FILE --pinned-genesis-anchor-txid HEX] [--anchor-prev-txid HEX] [--expected-genesis-pubkey HEX66] [--expected-property-ref REF]\n\
          \n\
-         NOTE: a local vault file alone cannot prevent its controller deleting title events;\n\
-         verify and verify-title require a trusted, current DCAN anchor and fail closed without one; --expected-genesis-pubkey is only an additional pin alongside an anchor and alone is never verified."
+         TRUST INPUTS: --pinned-head-anchor-txid and --pinned-genesis-anchor-txid must be obtained independently of the file being verified (Signet node/explorer); --expected-hold-authorities / --expected-warrantor-pubkeys are the independently configured authority keys. A payload minted from the same local file, a bare --op-return/--anchor-payload, or a tx whose hash does not equal the pinned txid is rejected. anchor-tx transactions are disposable regtest test evidence only and must never be broadcast."
     );
 }
 
@@ -761,39 +784,193 @@ fn parse_pubkey_list(s: &str, label: &str) -> Result<Vec<[u8; 33]>, String> {
     canonical_hold_authorities(&out).map_err(|e| e.to_string())
 }
 
-fn parse_anchor_flags(
-    flags: &BTreeMap<String, String>,
-) -> Result<Option<DuctorL1Anchor>, String> {
-    match (
-        flags.get("--op-return"),
-        flags.get("--anchor-tx"),
-        flags.get("--anchor-payload"),
-    ) {
-        (Some(s), None, None) => {
-            let script = hex::decode(s.trim()).map_err(|_| "invalid --op-return hex".to_string())?;
-            Ok(Some(
-                DuctorL1Anchor::from_op_return_script(&script)
-                    .map_err(|e| format!("invalid OP_RETURN anchor: {e}"))?,
-            ))
-        }
-        (None, Some(s), None) => {
-            let raw = hex::decode(s.trim()).map_err(|_| "invalid --anchor-tx hex".to_string())?;
-            let tx = Transaction::deserialize(&raw).map_err(|e| format!("invalid anchor tx: {e}"))?;
-            match DuctorL1Anchor::from_transaction(&tx) {
-                Some(Ok(a)) => Ok(Some(a)),
-                Some(Err(e)) => Err(format!("invalid DCAN anchor in tx: {e}")),
-                None => Err("anchor tx carries no DCAN anchor".into()),
-            }
-        }
-        (None, None, Some(s)) => {
-            let raw = hex::decode(s.trim()).map_err(|_| "invalid --anchor-payload hex".to_string())?;
-            Ok(Some(
-                DuctorL1Anchor::decode(&raw).map_err(|e| format!("invalid DCAN payload: {e}"))?,
-            ))
-        }
-        (None, None, None) => Ok(None),
-        _ => Err("specify at most one of --op-return, --anchor-tx, --anchor-payload".into()),
+/// Trusted anchor evidence extracted from an actual transaction.
+struct AnchorEvidence {
+    anchor: DuctorL1Anchor,
+    txid: String,
+}
+
+fn parse_txid_hex(s: &str, label: &str) -> Result<String, String> {
+    let t = s.trim().to_ascii_lowercase();
+    let b = hex::decode(&t).map_err(|_| format!("{label} must be 64 hex chars"))?;
+    if b.len() != 32 {
+        return Err(format!("{label} must be 64 hex chars (32 bytes)"));
     }
+    Ok(t)
+}
+
+/// Anchor-link leaf committing a non-genesis anchor to its predecessor.
+fn anchor_link_leaf(prev_txid: &str, last_chain_hash: &str) -> Result<String, String> {
+    let prev = hex::decode(prev_txid).map_err(|_| "invalid prev anchor txid".to_string())?;
+    let mut pre = Vec::new();
+    pre.extend_from_slice(b"mastercoin-title-anchor-link-v1\0");
+    pre.extend_from_slice(&prev);
+    pre.extend_from_slice(last_chain_hash.as_bytes());
+    Ok(hex::encode(&sha256(&pre)))
+}
+
+/// Merkle root + entry count for `chain_hashes`, with an anchor-link leaf
+/// appended when `prev_txid` is present (append-only anchor chain).
+fn anchored_root(
+    chain_hashes: &[String],
+    prev_txid: Option<&str>,
+) -> Result<([u8; 32], u32), String> {
+    if chain_hashes.is_empty() {
+        return Err("cannot anchor empty chain".into());
+    }
+    let mut leaves: Vec<String> = chain_hashes.to_vec();
+    if let Some(prev) = prev_txid {
+        leaves.push(anchor_link_leaf(prev, chain_hashes.last().unwrap())?);
+    }
+    let refs: Vec<&str> = leaves.iter().map(|s| s.as_str()).collect();
+    let root = ductor_merkle_root(&refs).map_err(|e| e.to_string())?;
+    Ok((root, leaves.len() as u32))
+}
+
+fn build_anchor(chain_hashes: &[String], epoch_seq: u64, prev_txid: Option<&str>, profile: &str) -> Result<DuctorL1Anchor, String> {
+    let (root, count) = anchored_root(chain_hashes, prev_txid)?;
+    let a = DuctorL1Anchor { epoch_seq, entry_count: count, merkle_root: root, profile_digest: ductor_profile_digest(profile) };
+    a.validate().map_err(|e| e.to_string())?;
+    Ok(a)
+}
+
+fn check_anchor(anchor: &DuctorL1Anchor, chain_hashes: &[String], prev_txid: Option<&str>, profile: &str) -> Result<(), String> {
+    anchor.validate().map_err(|e| e.to_string())?;
+    if anchor.profile_digest != ductor_profile_digest(profile) {
+        return Err("anchor profile mismatch".into());
+    }
+    let (root, count) = anchored_root(chain_hashes, prev_txid)?;
+    if anchor.merkle_root != root || anchor.entry_count != count {
+        return Err("anchor does not match anchored chain (possible dropped/reordered event or stale anchor)".into());
+    }
+    Ok(())
+}
+
+/// Extract the single DCAN anchor from a raw transaction, rejecting
+/// missing and ambiguous OP_RETURN outputs.
+fn anchor_from_tx_bytes(raw: &[u8], requested_txid: &str) -> Result<AnchorEvidence, String> {
+    let tx = Transaction::deserialize(raw).map_err(|e| format!("invalid anchor tx: {e}"))?;
+    let actual = tx.txid_hex();
+    if actual != requested_txid {
+        return Err(format!("anchor tx does not hash to requested txid (got {actual})"));
+    }
+    let op_returns = tx.outputs.iter().filter(|o| o.script_pubkey.first() == Some(&0x6a)).count();
+    if op_returns != 1 {
+        return Err(format!("anchor tx must contain exactly one OP_RETURN output, found {op_returns}"));
+    }
+    let mut dcan = Vec::new();
+    for o in &tx.outputs {
+        if let Ok(a) = DuctorL1Anchor::from_op_return_script(&o.script_pubkey) {
+            dcan.push(a);
+        }
+    }
+    if dcan.len() != 1 {
+        return Err(format!("anchor tx must contain exactly one DCAN anchor, found {}", dcan.len()));
+    }
+    Ok(AnchorEvidence { anchor: dcan.into_iter().next().unwrap(), txid: actual })
+}
+
+/// Parse required trusted-anchor flags. Bare payloads / OP_RETURN scripts
+/// minted from the file being verified are rejected as evidence.
+fn parse_anchor_evidence(flags: &BTreeMap<String, String>) -> Result<AnchorEvidence, String> {
+    if flags.contains_key("--anchor-payload") || flags.contains_key("--op-return") {
+        return Err("a payload/OP_RETURN minted from the same local file is not trusted evidence; supply the actual anchored transaction with --anchor-tx --anchor-txid --pinned-head-anchor-txid (txid pinned independently from Signet)".into());
+    }
+    let tx_hex = flags.get("--anchor-tx").ok_or("trusted anchor evidence required: --anchor-tx HEX --anchor-txid HEX --pinned-head-anchor-txid HEX (see --help trust inputs)")?;
+    let txid = parse_txid_hex(flags.get("--anchor-txid").ok_or("missing --anchor-txid")?, "--anchor-txid")?;
+    let pinned = parse_txid_hex(flags.get("--pinned-head-anchor-txid").ok_or("missing --pinned-head-anchor-txid: pin the current head anchor txid independently (Signet node/explorer), not from the file being verified")?, "--pinned-head-anchor-txid")?;
+    if txid != pinned {
+        return Err("anchor txid does not match independently pinned current head anchor txid (stale, forked or replaced anchor)".into());
+    }
+    let raw = hex::decode(tx_hex.trim()).map_err(|_| "invalid --anchor-tx hex".to_string())?;
+    anchor_from_tx_bytes(&raw, &txid)
+}
+
+fn prev_txid_flag(flags: &BTreeMap<String, String>) -> Result<Option<String>, String> {
+    match flags.get("--anchor-prev-txid") {
+        Some(s) => Ok(Some(parse_txid_hex(s, "--anchor-prev-txid")?)),
+        None => Ok(None),
+    }
+}
+
+/// Fundless, never-broadcast regtest test transaction carrying `anchor`.
+fn dummy_anchor_tx(anchor: &DuctorL1Anchor) -> Result<(String, String), String> {
+    let script = anchor.to_op_return_script().map_err(|e| e.to_string())?;
+    let tx = Transaction {
+        version: 2,
+        inputs: vec![TxIn { previous_output: OutPoint { txid: [0u8; 32], vout: u32::MAX }, script_sig: Vec::new(), sequence: 0xffff_ffff, witness: Vec::new() }],
+        outputs: vec![TxOut { value: 0, script_pubkey: script }],
+        lock_time: 0,
+    };
+    Ok((hex::encode(&tx.serialize()), tx.txid_hex()))
+}
+
+/// Verify an `--anchor-chain FILE` from pinned genesis to pinned head.
+fn verify_anchor_chain(
+    flags: &BTreeMap<String, String>,
+    att_chain: &[String],
+    profile: &str,
+    head: &AnchorEvidence,
+) -> Result<(), String> {
+    let path = match flags.get("--anchor-chain") {
+        Some(p) => p,
+        None => {
+            // Single-anchor case: head commits directly to the full chain,
+            // optionally via its declared previous-anchor link.
+            return check_anchor(&head.anchor, att_chain, prev_txid_flag(flags)?.as_deref(), profile);
+        }
+    };
+    let genesis_pin = parse_txid_hex(flags.get("--pinned-genesis-anchor-txid").ok_or("--anchor-chain requires --pinned-genesis-anchor-txid")?, "--pinned-genesis-anchor-txid")?;
+    let text = read_text(path)?;
+    let j = JsonParser::parse(&text).map_err(|e| format!("invalid anchor chain: {e}"))?;
+    let arr = j.as_arr().ok_or("anchor chain must be a JSON array")?;
+    if arr.is_empty() || arr.len() > 1024 {
+        return Err("anchor chain must contain 1..=1024 anchors".into());
+    }
+    let mut prev_txid: Option<String> = None;
+    let mut prev_snapshot: Vec<String> = Vec::new();
+    let mut prev_epoch = 0u64;
+    for (i, e) in arr.iter().enumerate() {
+        let txid = parse_txid_hex(&json_str_field(e, "txid")?, "anchor txid")?;
+        let tx_hex = json_str_field(e, "tx_hex")?;
+        let prev = json_str_field(e, "prev_txid")?;
+        let raw = hex::decode(tx_hex.trim()).map_err(|_| "invalid anchor chain tx_hex".to_string())?;
+        let ev = anchor_from_tx_bytes(&raw, &txid)?;
+        let expected_prev = prev_txid.as_deref().unwrap_or("");
+        if prev != expected_prev {
+            return Err(format!("anchor chain broken previous-anchor link at index {i}"));
+        }
+        if i == 0 && txid != genesis_pin {
+            return Err("anchor chain does not start at the pinned genesis anchor".into());
+        }
+        if ev.anchor.epoch_seq <= prev_epoch {
+            return Err(format!("anchor chain epoch not strictly increasing at index {i}"));
+        }
+        prev_epoch = ev.anchor.epoch_seq;
+        let mut snapshot = Vec::new();
+        for h in e.get("chain_hashes").and_then(Json::as_arr).ok_or("anchor chain entry missing chain_hashes")? {
+            snapshot.push(h.as_str().ok_or("anchor chain_hashes must be strings")?.to_string());
+        }
+        if snapshot.len() <= prev_snapshot.len() && i > 0 {
+            return Err(format!("anchor chain snapshot does not append at index {i}"));
+        }
+        if !snapshot.starts_with(&prev_snapshot) {
+            return Err(format!("anchor chain snapshot is not an append-only extension at index {i} (fork or reorder)"));
+        }
+        if !att_chain.starts_with(&snapshot) {
+            return Err(format!("anchor chain snapshot is not a prefix of the attested chain at index {i}"));
+        }
+        check_anchor(&ev.anchor, &snapshot, prev_txid.as_deref(), profile)?;
+        prev_snapshot = snapshot;
+        prev_txid = Some(txid);
+    }
+    if prev_txid.as_deref() != Some(head.txid.as_str()) {
+        return Err("anchor chain head does not match the pinned current head anchor (rollback or replaced head)".into());
+    }
+    if prev_snapshot != att_chain {
+        return Err("anchor chain head does not commit to the full attested chain".into());
+    }
+    Ok(())
 }
 
 fn vault_to_json(st: &VaultState) -> String {
@@ -1101,7 +1278,7 @@ fn cmd_vault_create(args: &[String]) -> Result<(), String> {
 fn cmd_title_transfer(args: &[String]) -> Result<(), String> {
     let flags = parse_flags(
         args,
-        &["--vault", "--controller-key", "--new-controller", "--price", "--sale-unix", "--anchor-payload", "--op-return", "--anchor-tx"],
+        &["--vault", "--controller-key", "--new-controller", "--price", "--sale-unix", "--anchor-payload", "--op-return", "--anchor-tx", "--anchor-txid", "--pinned-head-anchor-txid", "--anchor-prev-txid", "--expected-hold-authorities"],
     )?;
     let path = req(&flags, "--vault")?;
     let mut st = load_vault(path)?;
@@ -1113,19 +1290,18 @@ fn cmd_title_transfer(args: &[String]) -> Result<(), String> {
     if st.verified_legal_hold_active() {
         return Err("title transfer refused: vault has legal holds".into());
     }
-    // Fail closed without a trusted, current anchor: local chain checks
-    // alone cannot detect a hold deleted with a recomputed chain.
-    let anchor = parse_anchor_flags(&flags)?.ok_or(
-        "title transfer requires a trusted, current DCAN anchor (--op-return/--anchor-tx/--anchor-payload); a self-consistent local vault alone is not proof of the complete current state",
-    )?;
-    let recomputed = st.recompute_chain()?;
-    let expected = title_dcan_anchor(&recomputed, anchor.epoch_seq).map_err(|e| e.to_string())?;
-    if expected.merkle_root != anchor.merkle_root
-        || expected.entry_count != anchor.entry_count
-        || expected.profile_digest != anchor.profile_digest
-    {
-        return Err("title transfer refused: vault differs from supplied anchor".into());
+    // Independently configured hold authorities must match the vault's
+    // genesis-committed authorities; a holder-rewritten list fails here.
+    let expected_auth = parse_pubkey_list(req(&flags, "--expected-hold-authorities")?, "--expected-hold-authorities")?;
+    if expected_auth != st.hold_authorities {
+        return Err("vault hold_authorities do not match independently configured --expected-hold-authorities".into());
     }
+    // Fail closed without trusted, current Signet anchor evidence: a
+    // payload minted from this same vault file is never proof.
+    let evidence = parse_anchor_evidence(&flags)?;
+    let recomputed = st.recompute_chain()?;
+    check_anchor(&evidence.anchor, &recomputed, prev_txid_flag(&flags)?.as_deref(), TITLE_DCAN_PROFILE)
+        .map_err(|e| format!("title transfer refused: {e}"))?;
     let seller_sk = load_secret_key(req(&flags, "--controller-key")?)?;
     let new_controller = parse_pubkey(req(&flags, "--new-controller")?, "--new-controller")?;
     let price = req_u64(&flags, "--price")?;
@@ -1190,8 +1366,18 @@ fn cmd_title_hold(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn print_anchor(anchor: &DuctorL1Anchor, profile: &str, prev: Option<&str>, tx: Option<(String, String)>) {
+    let payload = anchor.encode().map(|p| hex::encode(&p)).unwrap_or_default();
+    let op_return = anchor.to_op_return_script().map(|s| hex::encode(&s)).unwrap_or_default();
+    let (tx_hex, txid) = tx.unwrap_or_default();
+    println!(
+        "{{\"epoch_seq\":{},\"entry_count\":{},\"merkle_root\":{},\"profile\":{},\"profile_digest\":{},\"dcan_payload_hex\":{},\"op_return_hex\":{},\"prev_anchor_txid\":{},\"tx_hex\":{},\"txid\":{},\"evidence_note\":\"creation-only regtest test evidence; verify with the txid pinned independently from Signet, never broadcast\"}}",
+        anchor.epoch_seq, anchor.entry_count, q(&hex::encode(&(anchor.merkle_root))), q(profile), q(&hex::encode(&(anchor.profile_digest))), q(&payload), q(&op_return), q(prev.unwrap_or("")), q(&tx_hex), q(&txid),
+    );
+}
+
 fn cmd_title_anchor_payload(args: &[String]) -> Result<(), String> {
-    let flags = parse_flags(args, &["--vault", "--epoch-seq"])?;
+    let flags = parse_flags(args, &["--vault", "--epoch-seq", "--prev-anchor-txid"])?;
     let st = load_vault(req(&flags, "--vault")?)?;
     let epoch_seq = req_u64(&flags, "--epoch-seq")?;
     if epoch_seq == 0 {
@@ -1199,53 +1385,46 @@ fn cmd_title_anchor_payload(args: &[String]) -> Result<(), String> {
     }
     validate_vault_chain(&st)?;
     let recomputed = st.recompute_chain()?;
-    let anchor = title_dcan_anchor(&recomputed, epoch_seq).map_err(|e| e.to_string())?;
-    let payload = anchor.encode().map_err(|e| e.to_string())?;
-    let op_return = anchor.to_op_return_script().map_err(|e| e.to_string())?;
-    println!(
-        "{{\"epoch_seq\":{},\"entry_count\":{},\"merkle_root\":{},\"profile\":{},\"profile_digest\":{},\"dcan_payload_hex\":{},\"op_return_hex\":{},\"mastercoin_tx_args\":{}}}",
-        anchor.epoch_seq,
-        anchor.entry_count,
-        q(&hex::encode(&(anchor.merkle_root))),
-        q(TITLE_DCAN_PROFILE),
-        q(&hex::encode(&(anchor.profile_digest))),
-        q(&hex::encode(&payload)),
-        q(&hex::encode(&op_return)),
-        q(&format!(
-            "mastercoin-tx build-ductor-anchor --epoch-seq {} --entry-count {} --merkle-root {} --profile {}",
-            anchor.epoch_seq,
-            anchor.entry_count,
-            hex::encode(&(anchor.merkle_root)),
-            TITLE_DCAN_PROFILE,
-        )),
-    );
+    let prev = match flags.get("--prev-anchor-txid") { Some(s) => Some(parse_txid_hex(s, "--prev-anchor-txid")?), None => None };
+    let anchor = build_anchor(&recomputed, epoch_seq, prev.as_deref(), TITLE_DCAN_PROFILE)?;
+    print_anchor(&anchor, TITLE_DCAN_PROFILE, prev.as_deref(), None);
+    Ok(())
+}
+
+fn cmd_title_anchor_tx(args: &[String]) -> Result<(), String> {
+    let flags = parse_flags(args, &["--vault", "--epoch-seq", "--prev-anchor-txid"])?;
+    let st = load_vault(req(&flags, "--vault")?)?;
+    let epoch_seq = req_u64(&flags, "--epoch-seq")?;
+    if epoch_seq == 0 { return Err("epoch_seq must be > 0".into()); }
+    validate_vault_chain(&st)?;
+    let recomputed = st.recompute_chain()?;
+    let prev = match flags.get("--prev-anchor-txid") { Some(s) => Some(parse_txid_hex(s, "--prev-anchor-txid")?), None => None };
+    let anchor = build_anchor(&recomputed, epoch_seq, prev.as_deref(), TITLE_DCAN_PROFILE)?;
+    let tx = dummy_anchor_tx(&anchor)?;
+    print_anchor(&anchor, TITLE_DCAN_PROFILE, prev.as_deref(), Some(tx));
     Ok(())
 }
 
 fn cmd_anchor_payload(args: &[String]) -> Result<(), String> {
-    let flags = parse_flags(args, &["--passport", "--epoch-seq"])?;
+    let flags = parse_flags(args, &["--passport", "--epoch-seq", "--prev-anchor-txid"])?;
     let st = load_passport(req(&flags, "--passport")?)?;
     let epoch_seq = req_u64(&flags, "--epoch-seq")?;
-    let anchor = st.passport.seal_dcan_anchor(epoch_seq).map_err(|e| e.to_string())?;
-    let payload = anchor.encode().map_err(|e| e.to_string())?;
-    let op_return = anchor.to_op_return_script().map_err(|e| e.to_string())?;
-    println!(
-        "{{\"epoch_seq\":{},\"entry_count\":{},\"merkle_root\":{},\"profile\":{},\"profile_digest\":{},\"dcan_payload_hex\":{},\"op_return_hex\":{},\"mastercoin_tx_args\":{}}}",
-        anchor.epoch_seq,
-        anchor.entry_count,
-        q(&hex::encode(&(anchor.merkle_root))),
-        q(WARRANTY_PASSPORT_DCAN_PROFILE),
-        q(&hex::encode(&(anchor.profile_digest))),
-        q(&hex::encode(&payload)),
-        q(&hex::encode(&op_return)),
-        q(&format!(
-            "mastercoin-tx build-ductor-anchor --epoch-seq {} --entry-count {} --merkle-root {} --profile {}",
-            anchor.epoch_seq,
-            anchor.entry_count,
-            hex::encode(&(anchor.merkle_root)),
-            WARRANTY_PASSPORT_DCAN_PROFILE,
-        )),
-    );
+    if epoch_seq == 0 { return Err("epoch_seq must be > 0".into()); }
+    let prev = match flags.get("--prev-anchor-txid") { Some(s) => Some(parse_txid_hex(s, "--prev-anchor-txid")?), None => None };
+    let anchor = build_anchor(&st.passport.chain_hashes, epoch_seq, prev.as_deref(), WARRANTY_PASSPORT_DCAN_PROFILE)?;
+    print_anchor(&anchor, WARRANTY_PASSPORT_DCAN_PROFILE, prev.as_deref(), None);
+    Ok(())
+}
+
+fn cmd_anchor_tx(args: &[String]) -> Result<(), String> {
+    let flags = parse_flags(args, &["--passport", "--epoch-seq", "--prev-anchor-txid"])?;
+    let st = load_passport(req(&flags, "--passport")?)?;
+    let epoch_seq = req_u64(&flags, "--epoch-seq")?;
+    if epoch_seq == 0 { return Err("epoch_seq must be > 0".into()); }
+    let prev = match flags.get("--prev-anchor-txid") { Some(s) => Some(parse_txid_hex(s, "--prev-anchor-txid")?), None => None };
+    let anchor = build_anchor(&st.passport.chain_hashes, epoch_seq, prev.as_deref(), WARRANTY_PASSPORT_DCAN_PROFILE)?;
+    let tx = dummy_anchor_tx(&anchor)?;
+    print_anchor(&anchor, WARRANTY_PASSPORT_DCAN_PROFILE, prev.as_deref(), Some(tx));
     Ok(())
 }
 
@@ -1474,33 +1653,40 @@ fn cmd_export(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_verify(args: &[String]) -> Result<(), String> {
-    let flags = parse_flags(args, &["--attestation", "--op-return", "--anchor-tx", "--anchor-payload"])?;
+    let flags = parse_flags(args, &["--attestation", "--op-return", "--anchor-tx", "--anchor-payload", "--anchor-txid", "--pinned-head-anchor-txid", "--anchor-prev-txid", "--expected-warrantor-pubkeys"])?;
     let text = read_text(req(&flags, "--attestation")?)?;
     let att = attestation_from_json(&text)?;
-    let anchor = parse_anchor_flags(&flags)?;
-    if anchor.is_none() {
-        return Err("verify requires a trusted, current DCAN anchor (--op-return/--anchor-tx/--anchor-payload); unanchored self-consistent output is not verified".into());
+    // Warrantor keys pinned independently; substituted holder keys fail.
+    let warrantors = parse_pubkey_list(req(&flags, "--expected-warrantor-pubkeys")?, "--expected-warrantor-pubkeys")?;
+    if warrantors.is_empty() {
+        return Err("--expected-warrantor-pubkeys must name at least one warrantor".into());
     }
-    att.verify(anchor.as_ref()).map_err(|e| format!("verification failed: {e}"))?;
-    println!("{{\"status\":\"verified\",\"property_ref\":{},\"warranties\":{},\"transfers\":{},\"anchored\":{}}}", q(&att.property_ref), att.warranties.len(), att.transfers.len(), anchor.is_some());
+    for w in &att.warranties {
+        if !warrantors.contains(&w.issuer_pubkey) {
+            return Err(format!("warranty '{}' issuer is not an independently configured warrantor", w.warranty_id));
+        }
+    }
+    let evidence = parse_anchor_evidence(&flags)?;
+    att.verify(None).map_err(|e| format!("verification failed: {e}"))?;
+    // Warranty anchors use the same append-only check; anchor-chain files
+    // are title-scoped, so a prev link is declared with --anchor-prev-txid.
+    check_anchor(&evidence.anchor, &att.chain_hashes, prev_txid_flag(&flags)?.as_deref(), WARRANTY_PASSPORT_DCAN_PROFILE)
+        .map_err(|e| format!("verification failed: {e}"))?;
+    println!("{{\"status\":\"verified\",\"property_ref\":{},\"warranties\":{},\"transfers\":{},\"anchored\":true,\"anchor_txid\":{}}}", q(&att.property_ref), att.warranties.len(), att.transfers.len(), q(&evidence.txid));
     Ok(())
 }
 
 fn cmd_verify_title(args: &[String]) -> Result<(), String> {
     let flags = parse_flags(
         args,
-        &["--attestation", "--op-return", "--anchor-tx", "--anchor-payload", "--expected-genesis-pubkey", "--expected-property-ref"],
+        &["--attestation", "--op-return", "--anchor-tx", "--anchor-payload", "--anchor-txid", "--pinned-head-anchor-txid", "--anchor-prev-txid", "--anchor-chain", "--pinned-genesis-anchor-txid", "--expected-genesis-pubkey", "--expected-property-ref", "--expected-hold-authorities"],
     )?;
     let text = read_text(req(&flags, "--attestation")?)?;
     let att = title_from_json(&text)?;
-    let anchor = parse_anchor_flags(&flags)?;
     let expected_genesis = match flags.get("--expected-genesis-pubkey") {
         Some(s) => Some(parse_pubkey(s, "--expected-genesis-pubkey")?),
         None => None,
     };
-    if anchor.is_none() {
-        return Err("verify-title requires a trusted, current DCAN anchor (--op-return/--anchor-tx/--anchor-payload); --expected-genesis-pubkey alone cannot prove completeness or currency and is never verified".into());
-    }
     if let Some(exp) = expected_genesis {
         if exp != att.genesis_controller_pubkey {
             return Err("genesis_controller_pubkey does not match --expected-genesis-pubkey".into());
@@ -1511,15 +1697,23 @@ fn cmd_verify_title(args: &[String]) -> Result<(), String> {
             return Err("property_ref does not match --expected-property-ref".into());
         }
     }
-    att.verify(anchor.as_ref()).map_err(|e| format!("title verification failed: {e}"))?;
+    // Hold authorities pinned independently of the attested file.
+    let expected_auth = parse_pubkey_list(req(&flags, "--expected-hold-authorities")?, "--expected-hold-authorities")?;
+    if expected_auth != att.hold_authorities {
+        return Err("hold_authorities do not match independently configured --expected-hold-authorities".into());
+    }
+    let evidence = parse_anchor_evidence(&flags)?;
+    att.verify(None).map_err(|e| format!("title verification failed: {e}"))?;
+    verify_anchor_chain(&flags, &att.chain_hashes, TITLE_DCAN_PROFILE, &evidence)
+        .map_err(|e| format!("title verification failed: {e}"))?;
     println!(
-        "{{\"status\":\"verified\",\"kind\":\"title\",\"property_ref\":{},\"genesis_controller_pubkey\":{},\"controller_pubkey\":{},\"transfer_count\":{},\"legal_hold\":{},\"anchored\":{}}}",
+        "{{\"status\":\"verified\",\"kind\":\"title\",\"property_ref\":{},\"genesis_controller_pubkey\":{},\"controller_pubkey\":{},\"transfer_count\":{},\"legal_hold\":{},\"anchored\":true,\"anchor_txid\":{}}}",
         q(&att.property_ref),
         q(&hex::encode(&(att.genesis_controller_pubkey))),
         q(&hex::encode(&(att.controller_pubkey))),
         att.transfer_count,
         att.legal_hold,
-        anchor.is_some(),
+        q(&evidence.txid),
     );
     Ok(())
 }

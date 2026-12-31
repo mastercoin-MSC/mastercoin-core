@@ -165,7 +165,7 @@ pub use record_contract::{
     PropertyVault, RecordContractError, RecordProject, RecordSelectiveProof, SignedDisputeClearance,
     SignedGrantRequest, SignedPaymentCallback, SignedProjectQuote, SubmittedPayment,
     TitleAttestation, TitleLegalHoldRecord, TitleTransferRecord, VaultStatus, WarrantyManufacturerReply,
-    KNOWN_CLAIM_POLICIES, MAX_CO_OWNERS, MAX_LEGAL_HOLDS_PER_VAULT, MAX_PRIVATE_FIELDS_SCAN,
+    HOME_DEMO_NETWORK, KNOWN_CLAIM_POLICIES, MAX_CO_OWNERS, MAX_LEGAL_HOLDS_PER_VAULT, MAX_PRIVATE_FIELDS_SCAN,
     MAX_RECOVERY_RECIPIENTS, MAX_SPLIT_CHILDREN, RECORD_CHAIN_GENESIS_HEX,
     RECORD_CONTRACT_DCAN_PROFILE, RECORD_CONTRACT_DOMAIN, RECORD_CONTRACT_VERSION, TITLE_DCAN_PROFILE,
 };

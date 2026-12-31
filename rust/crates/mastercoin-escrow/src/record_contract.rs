@@ -304,7 +304,15 @@ pub fn title_genesis_payload(
     body
 }
 
+/// Network identifier bound into every home-demo authority signature so a
+/// signature cannot be replayed on another network or in another role.
+/// The home demo is Signet/regtest-only test evidence, never mainnet.
+pub const HOME_DEMO_NETWORK: &str = "signet";
+
 /// Length-prefixed `vault_legal_hold/v1` payload signed by a hold authority.
+/// Binds network, title (`vault_id`), event type (typed tag), authority key,
+/// hold id, reason and timestamp; the holder key cannot satisfy it unless the
+/// holder is itself a configured hold authority.
 pub fn vault_legal_hold_payload(
     vault_id: &str,
     hold_id: &str,
@@ -313,6 +321,7 @@ pub fn vault_legal_hold_payload(
     placed_unix: u64,
 ) -> Vec<u8> {
     let mut body = Vec::new();
+    push_lp_str(&mut body, HOME_DEMO_NETWORK);
     push_lp_str(&mut body, vault_id);
     push_lp_str(&mut body, hold_id);
     body.extend_from_slice(placed_by);

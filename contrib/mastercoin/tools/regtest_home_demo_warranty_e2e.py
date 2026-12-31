@@ -180,26 +180,30 @@ def main() -> int:
 
             # 3. Read the mined anchor back and verify the attestation offline.
             out = subprocess.run([str(demo), "verify", "--attestation", str(attestation),
-                                  "--anchor-tx", raw], capture_output=True, text=True)
+                                  "--anchor-tx", raw, "--anchor-txid", txid, "--pinned-head-anchor-txid", txid,
+                                  "--expected-warrantor-pubkeys", issuer_pk], capture_output=True, text=True)
             report("attestation verifies against mined anchor", out.returncode == 0)
             # negative: tampered attestation must fail against the same anchor
             bad = work / "bad.json"
             bad.write_text(attestation.read_text().replace('"category":"hvac"', '"category":"roof"'))
             out = subprocess.run([str(demo), "verify", "--attestation", str(bad),
-                                  "--anchor-tx", raw], capture_output=True, text=True)
+                                  "--anchor-tx", raw, "--anchor-txid", txid, "--pinned-head-anchor-txid", txid,
+                                  "--expected-warrantor-pubkeys", issuer_pk], capture_output=True, text=True)
             report("tampered attestation rejected", out.returncode != 0)
-            # Honest title flow: every transfer/verify uses a current anchor.
+            # Honest title flow. Its anchors use the demo's fundless regtest
+            # anchor-tx test evidence pinned by txid (never broadcast); on
+            # Signet the same flags would carry the mined tx + pinned txid.
             seller_key, buyer_key = work / "seller.key", work / "buyer.key"
             seller_pk = run_ok(demo, ["keygen", "--out", str(seller_key)]).strip()
             buyer_pk = run_ok(demo, ["keygen", "--out", str(buyer_key)]).strip()
             vault = work / "vault.json"
             run_ok(demo, ["vault-create", "--vault", str(vault), "--vault-id", "vault-regtest-1", "--controller-pubkey", seller_pk, "--hold-authorities", buyer_pk])
-            genesis_anchor = run_json(demo, ["title-anchor-payload", "--vault", str(vault), "--epoch-seq", "1"])["dcan_payload_hex"]
-            run_ok(demo, ["title-transfer", "--vault", str(vault), "--controller-key", str(seller_key), "--new-controller", buyer_pk, "--price", "250000", "--sale-unix", "4000", "--anchor-payload", genesis_anchor])
+            genesis = run_json(demo, ["title-anchor-tx", "--vault", str(vault), "--epoch-seq", "1"])
+            run_ok(demo, ["title-transfer", "--vault", str(vault), "--controller-key", str(seller_key), "--new-controller", buyer_pk, "--price", "250000", "--sale-unix", "4000", "--anchor-tx", genesis["tx_hex"], "--anchor-txid", genesis["txid"], "--pinned-head-anchor-txid", genesis["txid"], "--expected-hold-authorities", buyer_pk])
             title_att = work / "title.json"
             run_ok(demo, ["export", "--vault", str(vault), "--controller-key", str(buyer_key), "--out", str(title_att)])
-            title_anchor = run_json(demo, ["title-anchor-payload", "--vault", str(vault), "--epoch-seq", "2"])["dcan_payload_hex"]
-            out = subprocess.run([str(demo), "verify-title", "--attestation", str(title_att), "--anchor-payload", title_anchor, "--expected-genesis-pubkey", seller_pk], capture_output=True, text=True)
+            title_anchor = run_json(demo, ["title-anchor-tx", "--vault", str(vault), "--epoch-seq", "2", "--prev-anchor-txid", genesis["txid"]])
+            out = subprocess.run([str(demo), "verify-title", "--attestation", str(title_att), "--anchor-tx", title_anchor["tx_hex"], "--anchor-txid", title_anchor["txid"], "--pinned-head-anchor-txid", title_anchor["txid"], "--anchor-prev-txid", genesis["txid"], "--expected-hold-authorities", buyer_pk, "--expected-genesis-pubkey", seller_pk], capture_output=True, text=True)
             report("title attestation verifies against current anchor", out.returncode == 0)
             out = subprocess.run([str(demo), "verify-title", "--attestation", str(title_att), "--expected-genesis-pubkey", seller_pk], capture_output=True, text=True)
             report("genesis pubkey alone does not verify title", out.returncode != 0)
