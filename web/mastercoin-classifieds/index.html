@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'">
+<title>Mastercoin Local Classifieds Explorer</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header>
+  <h1>Local Classifieds Explorer</h1>
+  <p>Federated mirrors, verified locally. No street address, no email, no phone — ZIP-3 / geohash only. Demo data with throwaway keys.</p>
+</header>
+<main>
+  <section aria-label="Federation">
+    <h2>Mirrors &amp; indexers</h2>
+    <div id="feeds"></div>
+    <p id="quarantine" role="status"></p>
+    <p id="merge-status" role="status"></p>
+  </section>
+  <section aria-label="Filters">
+    <h2>Browse</h2>
+    <div id="pills"></div>
+    <form id="filters">
+      <label>Keyword <input id="q" type="search" maxlength="60"></label>
+      <label>Max price (atomic) <input id="maxprice" inputmode="numeric" placeholder="e.g. 500000000"></label>
+      <label>ZIP-3 <input id="zip3" maxlength="3" placeholder="941"></label>
+      <label>Geohash prefix <input id="geohash" maxlength="12" placeholder="9q8y"></label>
+      <label>Delivery
+        <select id="delivery"><option value="">Any</option><option value="pickup">Local Pickup · Doorstep QR</option><option value="same-day">Same-Day 3PL</option><option value="shipped">Shipped</option></select>
+      </label>
+      <label>Sort
+        <select id="sort"><option value="trust">WoT Trust</option><option value="price">Lowest Price</option><option value="ending">Ending Soon</option></select>
+      </label>
+      <label><input id="circle" type="checkbox"> Unlock TrustedCircle (demo)</label>
+      <button type="submit">Apply filters</button>
+    </form>
+    <p>0 sponsored ad slots.</p>
+  </section>
+  <section aria-label="Listings">
+    <h2>Listings</h2>
+    <div id="cards"></div>
+  </section>
+  <section aria-label="Seller action">
+    <h2>Seller action sheet</h2>
+    <p id="selected">Select a listing card's action button.</p>
+    <div id="action-panel"></div>
+    <div id="qr-host"></div>
+    <pre id="action-out"></pre>
+  </section>
+</main>
+<script type="module" src="app.js"></script>
+</body>
+</html>
