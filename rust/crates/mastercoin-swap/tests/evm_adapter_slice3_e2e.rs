@@ -1030,7 +1030,15 @@ fn neg3_native_eth_dry_run_eth_call_carries_amount_value() {
             let mut buf = [0u8; 8192];
             let n = s.read(&mut buf).unwrap();
             *cap.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).to_string();
-            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 39\r\nConnection: close\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x\"}");
+            let resp_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x\"}";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            let _ = s.write_all(resp.as_bytes());
+            let _ = s.flush();
+            let _ = s.shutdown(std::net::Shutdown::Write);
         }
     });
     let rpc = EvmRpcClient::new(format!("http://{addr}"));
