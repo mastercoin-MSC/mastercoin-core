@@ -154,6 +154,9 @@ test("updates pages use strict CSP and the current site theme", () => {
     assert.ok(html.includes('<link rel="stylesheet" href="/styles.css?v=20261230g">'), name);
     assert.ok(html.includes('<link rel="stylesheet" href="/updates/updates.css">'), name);
     assert.doesNotMatch(html, /<main[\s\S]*\[[^\]\n]+\]\([^)\n]+\)/, name + ": unrendered Markdown link");
+    const main = html.match(/<main\b[^>]*>([\s\S]*?)<\/main>/i);
+    assert.ok(main, name + ": missing main");
+    assert.doesNotMatch(main[1], /\*\*/, name + ": unrendered Markdown bold");
   }
   assert.doesNotMatch(read("updates/updates.css"), /@import\b|url\(\s*['"]?https?:/i);
 });
