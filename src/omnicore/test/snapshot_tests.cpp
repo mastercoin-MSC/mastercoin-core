@@ -863,4 +863,33 @@ BOOST_AUTO_TEST_CASE(snapshot_spinfo_crlf_accepted_and_malformed_spinfo_preserve
     }
 }
 
+BOOST_AUTO_TEST_CASE(snapshot_export_refuses_symlink_destinations)
+{
+    PopulateState(*this);
+    const CBlockIndex* tip = GetActiveChain().Tip();
+    BOOST_REQUIRE(tip != nullptr);
+    std::string error;
+    // Normal directory succeeds.
+    const fs::path normal = dir / "normal_export";
+    BOOST_REQUIRE_MESSAGE(ExportSnapshot(normal, tip, error), error);
+    BOOST_CHECK(fs::exists(normal / "manifest.txt"));
+    // Symlink, trailing slash, "/." and ancestor cases are refused.
+    const fs::path realDir = dir / "real_target";
+    fs::create_directories(realDir);
+    const fs::path linkPath = dir / "link_target";
+    std::error_code ec;
+    std::filesystem::create_directory_symlink(realDir, linkPath, ec);
+    if (!ec) {
+        error.clear(); BOOST_CHECK(!ExportSnapshot(linkPath, tip, error)); BOOST_CHECK(error.find("symlink") != std::string::npos);
+        error.clear(); BOOST_CHECK(!ExportSnapshot(fs::u8path(linkPath.string() + "/"), tip, error)); BOOST_CHECK(error.find("symlink") != std::string::npos);
+        error.clear(); BOOST_CHECK(!ExportSnapshot(fs::u8path(linkPath.string() + "/."), tip, error)); BOOST_CHECK(error.find("symlink") != std::string::npos);
+        error.clear(); BOOST_CHECK(!ExportSnapshot(linkPath / "child", tip, error)); BOOST_CHECK(error.find("symlink") != std::string::npos);
+        // A pre-planted symlink payload file inside a normal dir is refused.
+        const fs::path dest = dir / "planted"; fs::create_directories(dest);
+        const fs::path victim = dir / "victim.txt"; { std::ofstream v(victim.string()); v << "victim\n"; }
+        std::error_code ec2; std::filesystem::create_symlink(victim, dest / "manifest.txt", ec2);
+        if (!ec2) { error.clear(); BOOST_CHECK(!ExportSnapshot(dest, tip, error)); }
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()

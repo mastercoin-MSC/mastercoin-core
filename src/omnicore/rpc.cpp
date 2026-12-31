@@ -332,8 +332,14 @@ UniValue omni_getnonfungibletokendata(const JSONRPCRequest& request)
         return NullUniValue;
     }
 
-    // Get token range
-    const int64_t maxTokenId = std::prev(range.end())->second.second;
+    // Get token range. GetNonFungibleTokenRanges() follows LevelDB
+    // little-endian key order, not numeric order, so the last entry
+    // is not necessarily the highest token id: take the numerical
+    // maximum across every range.
+    int64_t maxTokenId = 0;
+    for (const auto& rangeEntry : range) {
+        maxTokenId = std::max(maxTokenId, rangeEntry.second.second);
+    }
     int64_t start{1};
     int64_t end = maxTokenId;
 
@@ -367,27 +373,32 @@ UniValue omni_getnonfungibletokendata(const JSONRPCRequest& request)
     // Bound per-call token expansion so a single RPC call against a large
     // NFT range cannot exhaust node memory or stall the RPC thread.
     static constexpr int64_t MAX_NFT_DATA_RANGE = 10000;
-    if ((end - start) >= MAX_NFT_DATA_RANGE) {
+    // start/end are clamped to [1, maxTokenId] above, so end >= start
+    // here; compute the span in unsigned arithmetic regardless.
+    if (start > end || static_cast<uint64_t>(end) - static_cast<uint64_t>(start) >= static_cast<uint64_t>(MAX_NFT_DATA_RANGE)) {
         throw JSONRPCError(RPC_INVALID_PARAMETER,
             strprintf("Requested token range exceeds maximum of %d tokens per call; specify tokenidstart and tokenidend",
                       MAX_NFT_DATA_RANGE));
     }
 
     UniValue result(UniValue::VARR);
-    for (; start <= end; ++start)
+    // Break on equality instead of ++start past end: incrementing
+    // INT64_MAX would be signed overflow (undefined behaviour).
+    for (int64_t tokenId = start;; ++tokenId)
     {
-        auto owner = pDbNFT->GetNonFungibleTokenValue(propertyId, start, NonFungibleStorage::RangeIndex);
-        auto grantData = pDbNFT->GetNonFungibleTokenValue(propertyId, start, NonFungibleStorage::GrantData);
-        auto issuerData = pDbNFT->GetNonFungibleTokenValue(propertyId, start, NonFungibleStorage::IssuerData);
-        auto holderData = pDbNFT->GetNonFungibleTokenValue(propertyId, start, NonFungibleStorage::HolderData);
+        auto owner = pDbNFT->GetNonFungibleTokenValue(propertyId, tokenId, NonFungibleStorage::RangeIndex);
+        auto grantData = pDbNFT->GetNonFungibleTokenValue(propertyId, tokenId, NonFungibleStorage::GrantData);
+        auto issuerData = pDbNFT->GetNonFungibleTokenValue(propertyId, tokenId, NonFungibleStorage::IssuerData);
+        auto holderData = pDbNFT->GetNonFungibleTokenValue(propertyId, tokenId, NonFungibleStorage::HolderData);
 
         UniValue rpcObj(UniValue::VOBJ);
-        rpcObj.pushKV("index", start);
+        rpcObj.pushKV("index", tokenId);
         rpcObj.pushKV("owner", TryEncodeOmniAddress(owner));
         rpcObj.pushKV("grantdata", grantData);
         rpcObj.pushKV("issuerdata", issuerData);
         rpcObj.pushKV("holderdata", holderData);
         result.push_back(rpcObj);
+        if (tokenId == end) break;
     }
 
     return result;
@@ -3398,15 +3409,13 @@ static UniValue omni_exportsnapshot(const JSONRPCRequest& request)
         throw JSONRPCError(RPC_INVALID_PARAMETER, "Snapshot directory must be a non-empty path without NUL bytes");
     }
     const fs::path targetPath = fs::u8path(dir);
+    if (HasSymlinkedPathComponent(targetPath)) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Snapshot directory must not be a symlink");
+    }
     std::error_code ec;
     const std::filesystem::file_status symStatus = std::filesystem::symlink_status(targetPath, ec);
-    if (!ec && std::filesystem::exists(symStatus)) {
-        if (std::filesystem::is_symlink(symStatus)) {
-            throw JSONRPCError(RPC_INVALID_PARAMETER, "Snapshot directory must not be a symlink");
-        }
-        if (!std::filesystem::is_directory(symStatus)) {
-            throw JSONRPCError(RPC_INVALID_PARAMETER, "Snapshot directory path exists and is not a directory");
-        }
+    if (!ec && std::filesystem::exists(symStatus) && !std::filesystem::is_directory(symStatus)) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Snapshot directory path exists and is not a directory");
     }
     extern fs::path pathStateFiles;
     if (!pathStateFiles.empty()) {

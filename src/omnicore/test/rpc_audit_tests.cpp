@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <omnicore/dbspinfo.h>
+#include <omnicore/nftdb.h>
 #include <omnicore/dbtradelist.h>
 #include <omnicore/dbtxlist.h>
 #include <omnicore/omnicore.h>
@@ -418,5 +419,63 @@ BOOST_AUTO_TEST_CASE(omni_activation_rpcs_reject_out_of_range_integers)
     }
 }
 #endif // ENABLE_WALLET
+
+BOOST_AUTO_TEST_CASE(omni_getnonfungibletokendata_max_and_split_ranges)
+{
+    MutableConsensusParams().MSC_NFT_BLOCK = 0;
+    const bool createdNft = (pDbNFT == nullptr);
+    if (createdNft) pDbNFT = new CMPNonFungibleTokensDB(gArgs.GetDataDirNet() / "OMNI_nftdb_rpc_audit2", true);
+    struct NftGuard { bool created; ~NftGuard() { if (created) { delete pDbNFT; pDbNFT = nullptr; } } } guard{createdNft};
+    const std::string alice = "1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P";
+    const std::string bob = "1Po1oWkD2LmodfkBYiAktwh76vkF93LKnh";
+    auto makeProp = [&]() {
+        CMPSPInfo::Entry sp; sp.issuer = alice; sp.unique = true; sp.fixed = true; sp.name = "NFTAudit";
+        sp.txid = uint256S("00000000000000000000000000000000000000000000000000000000000000ab");
+        return pDbSpInfo->putSP(OMNI_PROPERTY_MSC, sp, 10);
+    };
+    // INT64_MAX single token terminates and returns that token.
+    {
+        const uint32_t prop = makeProp();
+        pDbNFT->CreateNonFungibleTokens(prop, std::numeric_limits<int64_t>::max(), alice, "");
+        UniValue p(UniValue::VARR); p.push_back(static_cast<uint64_t>(prop)); p.push_back(std::numeric_limits<int64_t>::max());
+        UniValue res = ExecRPC("omni_getnonfungibletokendata", p);
+        BOOST_REQUIRE_EQUAL(res.size(), 1U);
+        BOOST_CHECK_EQUAL(find_value(res[0], "index").getInt<int64_t>(), std::numeric_limits<int64_t>::max());
+        BOOST_CHECK_EQUAL(find_value(res[0], "owner").get_str(), alice);
+    }
+    // Split ranges: token 300 belongs to Bob, not Alice's last LevelDB-ordered range.
+    {
+        const uint32_t prop = makeProp();
+        pDbNFT->CreateNonFungibleTokens(prop, 255, alice, "");
+        pDbNFT->CreateNonFungibleTokens(prop, 3745, bob, "");
+        UniValue p(UniValue::VARR); p.push_back(static_cast<uint64_t>(prop)); p.push_back(300);
+        UniValue res = ExecRPC("omni_getnonfungibletokendata", p);
+        BOOST_REQUIRE_EQUAL(res.size(), 1U);
+        BOOST_CHECK_EQUAL(find_value(res[0], "owner").get_str(), bob);
+    }
+    // Split large range: omitted bounds must hit the 10000-token limit.
+    {
+        const uint32_t prop = makeProp();
+        pDbNFT->CreateNonFungibleTokens(prop, 255, alice, "");
+        pDbNFT->CreateNonFungibleTokens(prop, 19745, bob, "");
+        UniValue p(UniValue::VARR); p.push_back(static_cast<uint64_t>(prop));
+        BOOST_CHECK(ExpectRPCError("omni_getnonfungibletokendata", p).find("exceeds maximum") != std::string::npos);
+    }
+    // Trailing-slash and ancestor symlink snapshot destinations are refused.
+    {
+        const fs::path realDir = gArgs.GetDataDirNet() / "snap_real2";
+        const fs::path linkPath = gArgs.GetDataDirNet() / "snap_link2";
+        fs::create_directories(realDir);
+        std::error_code ec; std::filesystem::create_directory_symlink(realDir, linkPath, ec);
+        if (!ec) {
+            UniValue p(UniValue::VARR); p.push_back(linkPath.string() + "/");
+            BOOST_CHECK(ExpectRPCError("omni_exportsnapshot", p).find("symlink") != std::string::npos);
+            UniValue q(UniValue::VARR); q.push_back((linkPath / "child").string());
+            BOOST_CHECK(ExpectRPCError("omni_exportsnapshot", q).find("symlink") != std::string::npos);
+            UniValue r(UniValue::VARR); r.push_back(linkPath.string() + "/.");
+            BOOST_CHECK(ExpectRPCError("omni_exportsnapshot", r).find("symlink") != std::string::npos);
+        }
+    }
+}
 
 BOOST_AUTO_TEST_SUITE_END()

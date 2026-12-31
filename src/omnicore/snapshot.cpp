@@ -80,6 +80,54 @@ static std::string PersistFileName(const char* prefix, const uint256& blockHash)
     return strprintf("%s-%s.dat", prefix, blockHash.ToString());
 }
 
+bool HasSymlinkedPathComponent(const fs::path& path)
+{
+    // fs::path iteration ignores trailing separators, so "link/" and
+    // "link/." still yield the symlink component itself. Walk the
+    // components in order, resolving "." (skip) and ".." (pop) lexically:
+    // popping is exact once every preceding component passed the symlink
+    // check, because a non-symlink prefix resolves identically lexically
+    // and on disk, whereas a symlinked prefix already returns true.
+    fs::path current;
+    bool haveCurrent = false;
+    for (const fs::path& part : path) {
+        const std::string name = part.filename().u8string();
+        if (part == path.root_name() || part == path.root_directory() || part == path.root_path()) {
+            current = path.root_path();
+            haveCurrent = true;
+        } else if (name == ".") {
+            continue;
+        } else if (name == "..") {
+            if (haveCurrent) current = current.parent_path();
+            continue;
+        } else {
+            current = haveCurrent ? (current / part) : part;
+            haveCurrent = true;
+        }
+        std::error_code ec;
+        const auto status = std::filesystem::symlink_status(current, ec);
+        if (!ec && std::filesystem::exists(status) && std::filesystem::is_symlink(status)) {
+#ifdef __APPLE__
+            // Deliberate macOS exception: /tmp and /var are stock system
+            // symlinks to /private/*. Refusing them would break normal
+            // exports under the system temp dir; user-created symlinks
+            // below them are still refused component by component.
+            const std::string curStr = current.u8string();
+            if (curStr == "/tmp" || curStr == "/var") continue;
+#endif
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool IsSymlinkPath(const fs::path& path)
+{
+    std::error_code ec;
+    const auto status = std::filesystem::symlink_status(path, ec);
+    return !ec && std::filesystem::exists(status) && std::filesystem::is_symlink(status);
+}
+
 static bool Sha256File(const fs::path& path, std::string& hexOut)
 {
     std::ifstream file(path, std::ios::binary);
@@ -420,6 +468,10 @@ bool ExportSnapshot(const fs::path& dir, const CBlockIndex* pBlockIndex, std::st
         error = "no block index to export at";
         return false;
     }
+    if (HasSymlinkedPathComponent(dir)) {
+        error = "snapshot directory must not be a symlink or pass through a symlink";
+        return false;
+    }
     // Reuse the existing MP_persist writers (spec section 4.1). A
     // failed dump (e.g. a private-pool snapshot error) must fail
     // the export closed instead of copying a stale or partial
@@ -437,9 +489,17 @@ bool ExportSnapshot(const fs::path& dir, const CBlockIndex* pBlockIndex, std::st
         return false;
     }
 
+    if (HasSymlinkedPathComponent(dir)) {
+        error = "snapshot directory must not be a symlink or pass through a symlink";
+        return false;
+    }
     std::vector<std::string> written;
     for (int i = 0; i < NUM_FILETYPES; ++i) {
         const std::string name = PersistFileName(SNAPSHOT_FILE_PREFIX[i], blockHash);
+        if (IsSymlinkPath(dir / fs::u8path(name))) {
+            error = "snapshot destination file must not be a symlink: " + name;
+            return false;
+        }
         std::filesystem::copy_file(pathStateFiles / fs::u8path(name), dir / fs::u8path(name),
                 std::filesystem::copy_options::overwrite_existing, ec);
         if (ec) {
@@ -452,6 +512,10 @@ bool ExportSnapshot(const fs::path& dir, const CBlockIndex* pBlockIndex, std::st
     // Versioned export of the full smart-property entries (spec
     // section 3: restore the full CMPSPInfo entry, not only issuers).
     {
+        if (IsSymlinkPath(dir / SNAPSHOT_SPINFO_FILE)) {
+            error = "snapshot destination file must not be a symlink: spinfo.dat";
+            return false;
+        }
         std::ofstream file(dir / SNAPSHOT_SPINFO_FILE);
         if (!file) {
             error = "cannot write spinfo export";
@@ -504,6 +568,10 @@ bool ExportSnapshot(const fs::path& dir, const CBlockIndex* pBlockIndex, std::st
         manifest.file_sha256[name] = hex;
     }
 
+    if (IsSymlinkPath(dir / SNAPSHOT_MANIFEST_FILE)) {
+        error = "snapshot destination file must not be a symlink: manifest.txt";
+        return false;
+    }
     std::ofstream out(dir / SNAPSHOT_MANIFEST_FILE);
     if (!out) {
         error = "cannot write snapshot manifest";
