@@ -131,7 +131,21 @@ with `contrib/mastercoin/capture-consensus-checkpoints.py`.
 > cross-check against reference Omni Core `v0.12.0.1` is recorded. Do not
 > publish this table while any cell is `PENDING`.
 
-| Height | Block hash | Consensus hash | MetaDEx hash | Balances hash (1, MSC) | Status |
-|---|---|---|---|---|---|
-| PENDING | PENDING | PENDING | PENDING | PENDING | TODO: replay output |
-| PENDING (tip) | PENDING | PENDING | PENDING | PENDING | TODO: replay output |
+The table shows each Mastercoin checkpoint beside Omni Core `v0.12.0.1`'s
+consensus hash at the same height. The Omni value is filled in only from a
+real source: Adam's Omni Core 0.12.0.1 node output, the checkpoints embedded
+in upstream `src/omnicore/rules.cpp`, or our own run of the 0.12.0.1 binary.
+Any other height says "Omni value pending".
+
+Anchor: at block 982029 (block hash
+`00000000000000000000ad9bea0f3b9f7c20afc0abae8eb1f3100f69ec5ea786`), Adam's
+Omni Core 0.12.0.1 node reported consensus hash
+`06a9c746a9c7bfacc34cc5c8b1069dec5e0e4d470085ec2ac06b9310609fc049` on
+29 Dec 2026. Our maintained build's consensus hash at 982029, reconstructed
+offline from its state snapshot, is the same value.
+
+| Height | Block hash | Mastercoin consensus hash | Omni Core 0.12.0.1 consensus hash | Omni comparison |
+|---|---|---|---|---|
+| 562708 | PENDING | PENDING | `f06698346373e7e7df1fa4227f45695d05fcf26096e7200499af23644a1ed762` (upstream rules.cpp checkpoint) | TODO: replay output |
+| 982029 | `00000000000000000000ad9bea0f3b9f7c20afc0abae8eb1f3100f69ec5ea786` | PENDING (replay output) | `06a9c746a9c7bfacc34cc5c8b1069dec5e0e4d470085ec2ac06b9310609fc049` | TODO: compare with replay output |
+| PENDING (tip) | PENDING | PENDING | Omni value pending | TODO: replay output |
