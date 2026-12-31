@@ -183,8 +183,8 @@ class TestReserveVerify(unittest.TestCase):
             self._treasury_leaf(bal=80277818764390610 + 1)
 
     def test_omni_whole_number_and_property(self):
-        raw = {"property": {"result": {"propertyid": 31, "totaltokens": "123"}},
-               "blockcount": {"result": 100}, "blockhash": {"result": "ab" * 32}, "blockcount_after": {"result": 100}}
+        raw = {"property": {"result": {"propertyid": 31, "divisible": True, "totaltokens": "123"}},
+               "blockcount": {"result": 100}, "blockhash": {"result": "ab" * 32}, "blockcount_after": {"result": 100}, "blockhash_after": {"result": "ab" * 32}}
         self.assertEqual(rv.parse_omni_raw(raw)["total_supply_base_units"], str(123 * 10 ** 8))
         raw["property"]["result"]["propertyid"] = 32
         with self.assertRaises(rv.VerifyError):
@@ -195,8 +195,8 @@ class TestReserveVerify(unittest.TestCase):
         raw["block_after"]["block_header"]["raw_data"]["number"] += 1
         with self.assertRaises(rv.VerifyError):
             rv.parse_tron_raw(raw)
-        oraw = {"property": {"result": {"propertyid": 31, "totaltokens": "1.0"}},
-                "blockcount": {"result": 100}, "blockhash": {"result": "ab" * 32}, "blockcount_after": {"result": 101}}
+        oraw = {"property": {"result": {"propertyid": 31, "divisible": True, "totaltokens": "1.0"}},
+                "blockcount": {"result": 100}, "blockhash": {"result": "ab" * 32}, "blockcount_after": {"result": 101}, "blockhash_after": {"result": "ab" * 32}}
         with self.assertRaises(rv.VerifyError):
             rv.parse_omni_raw(oraw)
 
@@ -341,6 +341,87 @@ class TestReserveVerify(unittest.TestCase):
             fh.write(bytes(anchor).hex() + "\n")
         self.assert_fails(run_verify(self.snap_path, self.att_path, self.anchor_path))
 
+    # ---- Gemini FAIL 4109d0e1 fixes ----
+    def test_tron_abi_32bytes_and_canonical_dup(self):
+        self.assertEqual(len(rv._tron_abi_address(rv.TRON_USDT)), 64)
+        hex_form = rv._tron_payload(rv.TRON_USDT).hex()
+        self.assertEqual(rv.normalize_address("tron", rv.TRON_USDT), rv.normalize_address("tron", hex_form))
+        self.assertEqual(rv.normalize_address("tron", rv.TRON_USDT), rv.normalize_address("tron", hex_form.upper()))
+        raw = copy.deepcopy(rv.load_json_strict(os.path.join(FIXTURES, "tron_raw.json")))
+        raw["treasury_calls"] = []
+        with self.assertRaises(rv.VerifyError):
+            rv.validate_treasury_input("tron", {"source": "t", "addresses": [rv.TRON_USDT, hex_form]})
+        # bad checksum / bad version
+        bad = rv.TRON_USDT[:-1] + ("1" if rv.TRON_USDT[-1] != "1" else "2")
+        with self.assertRaises(rv.VerifyError): rv.validate_address("tron", bad)
+        with self.assertRaises(rv.VerifyError): rv.validate_address("tron", "42" + "00"*20)
+        with self.assertRaises(rv.VerifyError): rv.validate_address("omni", "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t5")
+        # valid bech32 (BIP173 example) passes
+        rv.validate_address("omni", "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4")
+    def test_negative_hex_rejected(self):
+        raw = copy.deepcopy(rv.load_json_strict(os.path.join(FIXTURES, "ethereum_raw.json"))); raw["total_supply_call"]["result"] = "-1"
+        with self.assertRaises(rv.VerifyError): rv.parse_ethereum_raw(raw)
+        traw = copy.deepcopy(rv.load_json_strict(os.path.join(FIXTURES, "tron_raw.json"))); traw["total_supply_call"]["constant_result"] = ["-1"]
+        with self.assertRaises(rv.VerifyError): rv.parse_tron_raw(traw)
+        eraw = self._eth_raw_with_treasury(); eraw["treasury_calls"][0]["response"]["result"] = "-1"
+        with self.assertRaises(rv.VerifyError): rv.parse_treasury_balances("ethereum", eraw, [self.ETH_ADDR])
+    def test_verify_published_leaf_fields_chains_notread_loadbundle(self):
+        # published tamper
+        snap, raws = self._verify_with_eth(self._treasury_leaf(), self._eth_raw_with_treasury())
+        snap["published_comparison"] = rv.compare_published(snap["leaves"], {"source_url": "u", "retrieved_at": "t", "values": {"ethereum": {"total_supply_base_units": "1"}}, "explanations": {}})
+        snap["published_comparison"][0]["difference_base_units"]["value"] = "0"
+        with self.assertRaises(rv.VerifyError): rv.verify_snapshot(snap, raws)
+        # unexpected leaf field + block_time tamper
+        leaf = self._treasury_leaf(); leaf["bogus"] = rv.field(1, "input")
+        snap2, raws2 = self._verify_with_eth(leaf, self._eth_raw_with_treasury())
+        with self.assertRaises(rv.VerifyError): rv.verify_snapshot(snap2, raws2)
+        leaf = self._treasury_leaf(); leaf["block_time_unix"]["value"] += 1
+        snap2, raws2 = self._verify_with_eth(leaf, self._eth_raw_with_treasury())
+        snap2["merkle_root"] = rv.merkle_root(snap2["leaves"])
+        with self.assertRaises(rv.VerifyError): rv.verify_snapshot(snap2, raws2)
+        # dropped chain (chains updated + merkle recomputed) still fails
+        s = copy.deepcopy(self.snap); s["leaves"] = [x for x in s["leaves"] if x["chain"] != "tron"]; s["chains"] = [x["chain"] for x in s["leaves"]]; s["merkle_root"] = rv.merkle_root(s["leaves"])
+        with self.assertRaises(rv.VerifyError): rv.verify_snapshot(s, {"ethereum_raw.json": rv.load_json_strict(os.path.join(FIXTURES, "ethereum_raw.json"))})
+        # NOT READ non-null
+        s = copy.deepcopy(self.snap)
+        for x in s["leaves"]:
+            if x["chain"] == "omni": x["block_height"]["value"] = 1
+        s["merkle_root"] = rv.merkle_root(s["leaves"])
+        with self.assertRaises(rv.VerifyError): rv.verify_snapshot(s, {"ethereum_raw.json": rv.load_json_strict(os.path.join(FIXTURES, "ethereum_raw.json")), "tron_raw.json": rv.load_json_strict(os.path.join(FIXTURES, "tron_raw.json"))})
+        # _load_bundle traversal
+        import tempfile as _tf
+        with _tf.TemporaryDirectory() as d:
+            p = os.path.join(d, "snapshot.json"); rv.write_canonical(p, {"leaves": [{"raw_response_ref": {"value": "../secret.json", "source": "input"}}]})
+            with self.assertRaises(rv.VerifyError): rv._load_bundle(p)
+            rv.write_canonical(p, {"leaves": [{"raw_response_ref": {"value": "a/b.json", "source": "input"}}]})
+            with self.assertRaises(rv.VerifyError): rv._load_bundle(p)
+    def test_omni_requires_block_after_divisible_hash_after(self):
+        base = {"property": {"result": {"propertyid": 31, "divisible": True, "totaltokens": "1"}}, "blockcount": {"result": 1}, "blockhash": {"result": "ab"*32}, "blockcount_after": {"result": 1}, "blockhash_after": {"result": "ab"*32}}
+        for mut in (lambda r: r.pop("blockcount_after"), lambda r: r.pop("blockhash_after"), lambda r: r["property"]["result"].update(divisible=False), lambda r: r["property"]["result"].pop("propertyid"), lambda r: r.update(blockhash_after={"result": "cd"*32})):
+            r = copy.deepcopy(base); mut(r)
+            with self.assertRaises(rv.VerifyError): rv.parse_omni_raw(r)
+        traw = copy.deepcopy(rv.load_json_strict(os.path.join(FIXTURES, "tron_raw.json"))); traw.pop("block_after")
+        with self.assertRaises(rv.VerifyError): rv.parse_tron_raw(traw)
+    def test_mcpr1_without_attestation_expiry_fields_opreturn(self):
+        anchor = bytes.fromhex(self.att["mcpr1_anchor_hex"])
+        # without attestation anchor still decoded; expiry 0 rejected
+        self.assertTrue(rv.verify_snapshot(self.snap, {"ethereum_raw.json": rv.load_json_strict(os.path.join(FIXTURES, "ethereum_raw.json")), "tron_raw.json": rv.load_json_strict(os.path.join(FIXTURES, "tron_raw.json"))}, None, anchor, None))
+        bad = bytearray(anchor); bad[34:40] = b"\x00"*6
+        with self.assertRaises(rv.VerifyError): rv.decode_mcpr1(bytes(bad))
+        with self.assertRaises(rv.VerifyError): rv.verify_snapshot(self.snap, {"ethereum_raw.json": rv.load_json_strict(os.path.join(FIXTURES, "ethereum_raw.json")), "tron_raw.json": rv.load_json_strict(os.path.join(FIXTURES, "tron_raw.json"))}, None, bytes(bad), None)
+        # field mismatch vs attestation (epoch)
+        bad2 = bytearray(anchor); bad2[17] ^= 1
+        with self.assertRaises(rv.VerifyError): rv.verify_snapshot(self.snap, {"ethereum_raw.json": rv.load_json_strict(os.path.join(FIXTURES, "ethereum_raw.json")), "tron_raw.json": rv.load_json_strict(os.path.join(FIXTURES, "tron_raw.json"))}, self.att, bytes(bad2), None)
+        # malformed OP_RETURN: anchor as raw substring in non-OP_RETURN bytes must fail; valid Class C passes
+        raws = {"ethereum_raw.json": rv.load_json_strict(os.path.join(FIXTURES, "ethereum_raw.json")), "tron_raw.json": rv.load_json_strict(os.path.join(FIXTURES, "tron_raw.json"))}
+        with self.assertRaises(rv.VerifyError): rv.verify_snapshot(self.snap, raws, self.att, anchor, b"\x00" + anchor + b"\x00")
+        script = bytes.fromhex(self.att["mcpr1_class_c_script_hex"])
+        self.assertTrue(rv.verify_snapshot(self.snap, raws, self.att, anchor, script))
+        # bogus network_tag / short key
+        att2 = copy.deepcopy(self.att); att2["network_tag"] = "bad tag!"
+        with self.assertRaises(rv.VerifyError): rv.verify_snapshot(self.snap, raws, att2, anchor, None)
+        att3 = copy.deepcopy(self.att); att3["issuer_pubkey"] = "ab"*16
+        with self.assertRaises(rv.VerifyError): rv.verify_snapshot(self.snap, raws, att3, anchor, None)
     def test_mcpr1_rejects_undercollateralized_and_same_keys(self):
         with self.assertRaises(rv.VerifyError):
             rv.validate_claim({**{k: self.att[k] for k in
