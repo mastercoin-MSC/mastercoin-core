@@ -40,12 +40,18 @@ pub const WALLET_ENC_VERSION: u8 = 1;
 pub const DEFAULT_KDF_ROUNDS: u32 = 100_000;
 /// Upper bound on KDF rounds accepted when decrypting untrusted files (CPU DoS guard).
 pub const MAX_KDF_ROUNDS: u32 = 5_000_000;
-/// Upper bound on encrypted wallet payload. Sized for a full depth-20
-/// note tree in the text format: `NOTE_TREE_CAPACITY` leaves x 70 B
-/// (`leaf=` + 64 hex + newline) is ~73.4 MB, plus notes/headroom.
+/// Upper bound on encrypted wallet payload. A full depth-20 tree is
+/// `NOTE_TREE_CAPACITY` (2^20) leaves, and the v2 text format stores more
+/// than the leaves: canonical and speculative nullifiers (64 hex chars
+/// each), pending leaves, owned and pending notes, and shield-output
+/// records. 96 MiB covered the leaves (~73.4 MB) but not a full tree plus
+/// its canonical nullifier blob, so a legitimate large wallet could fail
+/// to save. 2 GiB covers that worst case with headroom (see
+/// `encrypted_wallet_cap_covers_full_tree_with_canonical_nullifiers`).
+/// The cap is a read/write limit, not an allocation.
 /// (The previous 8 MiB cap made saves fail at ~114k leaves, and at
 /// ~55k once per-nullifier lines were also persisted.)
-pub const MAX_WALLET_ENC_BYTES: usize = 96 * 1024 * 1024;
+pub const MAX_WALLET_ENC_BYTES: usize = 2 * 1024 * 1024 * 1024;
 pub const MIN_PASSPHRASE_LEN: usize = 8;
 
 /// Magic prefix for one on-chain encrypted note memo (`MCPM1`, 117 bytes).
@@ -2227,5 +2233,40 @@ mod tests {
         assert_eq!(bob2.pending_notes[0].leaf, 2, "leaves-region pending note must not shift when leaves grows");
         assert_eq!(bob2.scan_transfer(&transfer.pt).unwrap(), 0, "rescan must stay idempotent for a leaves-region pending note");
         assert_eq!(bob2.pending_notes.len(), 1, "rescan must not duplicate the leaves-region pending note");
+    }
+
+    #[test]
+    fn encrypted_wallet_cap_covers_full_tree_with_canonical_nullifiers() {
+        // Worst-case text sizes for a full depth-20 tree (C leaves).
+        let c = mastercoin_ledger_core::NOTE_TREE_CAPACITY as usize;
+        let leaf_lines = c * "leaf=".len() + c * (64 + 1);
+        let pending_leaf_lines = c * ("pending_leaf=".len() + 64 + 1);
+        // Each applied transfer records two nullifiers; terminal drains add
+        // nullifiers without leaves, so bound the canonical set by 3C.
+        let canon_nullifiers = "canon_nullifiers=".len() + 3 * c * 64 + 1;
+        let spec_nullifiers = 3 * c * ("spec_nullifier=".len() + 64 + 1);
+        // One shield-output record per shield; each shield adds two leaves.
+        let shield_outputs = (c / 2) * ("shield_output=".len() + 66 + 1 + 20 + 1 + 64 + 1 + 64 + 1);
+        // Owned and pending notes: at most one per leaf each.
+        let note_line = "pending_note=".len() + 10 + 1 + 20 + 1 + 64 + 1 + 7 + 1 + 1 + 1 + 1 + 1;
+        let notes = 2 * c * note_line;
+        let header = 4096;
+        let container_overhead = 4 + 1 + 4 + 16 + 32;
+        let worst = leaf_lines
+            + pending_leaf_lines
+            + canon_nullifiers
+            + spec_nullifiers
+            + shield_outputs
+            + notes
+            + header
+            + container_overhead;
+        assert!(
+            MAX_WALLET_ENC_BYTES >= worst,
+            "encrypted wallet cap {MAX_WALLET_ENC_BYTES} is below worst-case payload {worst}"
+        );
+        assert!(
+            worst > 96 * 1024 * 1024,
+            "worst case {worst} should exceed the old 96 MiB cap"
+        );
     }
 }
