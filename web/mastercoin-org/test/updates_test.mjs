@@ -158,7 +158,7 @@ test("updates pages use strict CSP and the current site theme", () => {
       assert.equal(script[2].trim(), "", name);
     }
     assert.ok(html.includes('<link rel="stylesheet" href="/styles.css?v=20261230g">'), name);
-    assert.ok(html.includes('<link rel="stylesheet" href="/updates/updates.css">'), name);
+    assert.ok(html.includes('<link rel="stylesheet" href="/updates/updates.css?v=20261231a">'), name);
     assert.doesNotMatch(html, /<main[\s\S]*\[[^\]\n]+\]\([^)\n]+\)/, name + ": unrendered Markdown link");
     const main = html.match(/<main\b[^>]*>([\s\S]*?)<\/main>/i);
     assert.ok(main, name + ": missing main");
