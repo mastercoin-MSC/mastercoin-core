@@ -280,6 +280,78 @@ fn revoked_arbiter_rejected() {
 }
 
 #[test]
+fn require_eligible_rejects_after_apply_revocation() {
+    // Regression (PR #1134 Gemini QA [B1]): apply_revocation no longer
+    // mutates the signed profile's `revoked` flag, so require_eligible
+    // must consult the registry's revoked_at map itself.
+    let mut fx = fixture();
+    fx.registry
+        .require_eligible(&fx.arbiter.compressed_pubkey(), AMOUNT, NOW)
+        .expect("eligible before revocation");
+    assert!(!fx.registry.is_revoked(&fx.arbiter.compressed_pubkey()));
+    let mut revocation = ArbiterRevocation {
+        arbiter_pubkey: fx.arbiter.compressed_pubkey(),
+        revoked_at_unix: NOW,
+        reason_code: 1,
+        signer_pubkey: fx.insurer.compressed_pubkey(),
+        signature: Vec::new(),
+    };
+    revocation.sign(&fx.insurer).unwrap();
+    fx.registry.apply_revocation(&revocation).unwrap();
+    assert!(fx.registry.is_revoked(&fx.arbiter.compressed_pubkey()));
+    // The stored profile still reads revoked == false (its signature
+    // covers the flag); that must not be treated as unrevoked.
+    assert!(!fx.registry.get(&fx.arbiter.compressed_pubkey()).unwrap().revoked);
+    let err = fx
+        .registry
+        .require_eligible(&fx.arbiter.compressed_pubkey(), AMOUNT, NOW)
+        .unwrap_err();
+    assert_eq!(err, ChannelEscrowError::ArbiterRevoked);
+}
+
+#[test]
+fn require_eligible_rejects_after_apply_bond_claim() {
+    // Same [B1] regression via the bond-claim path: a verified
+    // equivocation claim records revoked_at without touching the
+    // signed profile, and require_eligible must still fail closed.
+    let mut fx = fixture();
+    let escrow_id = [0x43; 32];
+    let claimant = fx.buyer.clone();
+    let mut claim = BondClaim {
+        arbiter_pubkey: fx.arbiter.compressed_pubkey(),
+        escrow_id,
+        reason: BondClaimReason::Equivocation,
+        evidence: EquivocationEvidence {
+            ruling_a: SignedAction::sign(
+                escrow_id,
+                ACTION_RULE,
+                nonce(1),
+                ruling_payload(RulingOutcome::ReleaseToSeller),
+                &fx.arbiter,
+            ),
+            ruling_b: SignedAction::sign(
+                escrow_id,
+                ACTION_RULE,
+                nonce(2),
+                ruling_payload(RulingOutcome::RefundToBuyer),
+                &fx.arbiter,
+            ),
+        },
+        claimant_pubkey: claimant.compressed_pubkey(),
+        signature: Vec::new(),
+    };
+    claim.sign(&claimant).unwrap();
+    fx.registry.apply_bond_claim(&claim, NOW).unwrap();
+    assert!(fx.registry.is_revoked(&fx.arbiter.compressed_pubkey()));
+    assert!(!fx.registry.get(&fx.arbiter.compressed_pubkey()).unwrap().revoked);
+    let err = fx
+        .registry
+        .require_eligible(&fx.arbiter.compressed_pubkey(), AMOUNT, NOW)
+        .unwrap_err();
+    assert_eq!(err, ChannelEscrowError::ArbiterRevoked);
+}
+
+#[test]
 fn clearing_signed_revoked_flag_without_resigning_is_rejected() {
     // A profile the arbiter itself signed with revoked=true is revoked.
     let arbiter = sk(33);

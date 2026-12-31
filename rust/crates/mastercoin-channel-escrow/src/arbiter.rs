@@ -359,7 +359,7 @@ impl ArbiterRevocationStatus {
         if !same_key_identity(&self.insurer_pubkey, &profile.attestation.insurer_pubkey)? {
             return Err(ChannelEscrowError::Policy("revocation status insurer does not match profile insurer".into()));
         }
-        if self.revocation_digests.windows(2).any(|w| w[0] == w[1]) {
+        if self.revocation_digests.windows(2).any(|w| w[0] >= w[1]) {
             return Err(ChannelEscrowError::Policy("duplicate revocation digest in status".into()));
         }
         if self.as_of_unix > now_unix {
@@ -682,6 +682,18 @@ impl ArbiterRegistry {
         self.profiles.get(&arbiter_id)
     }
 
+    /// True when a signed revocation (via `apply_revocation` or
+    /// `apply_bond_claim`) has been recorded for this arbiter. Callers
+    /// inspecting `get(...)` must use this instead of the stored
+    /// profile's `revoked` flag: that flag is covered by the profile
+    /// signature and is never mutated by the registry, so
+    /// `stored.revoked == false` does NOT mean unrevoked.
+    pub fn is_revoked(&self, arbiter_pubkey: &[u8; 33]) -> bool {
+        Self::arbiter_id(arbiter_pubkey)
+            .map(|id| self.revoked_at.contains_key(&id))
+            .unwrap_or(false)
+    }
+
     pub fn require_eligible(
         &self,
         arbiter_pubkey: &[u8; 33],
@@ -689,6 +701,9 @@ impl ArbiterRegistry {
         now_unix: u64,
     ) -> Result<&ArbiterSuretyProfile> {
         let arbiter_id = Self::arbiter_id(arbiter_pubkey)?;
+        if self.revoked_at.contains_key(&arbiter_id) {
+            return Err(ChannelEscrowError::ArbiterRevoked);
+        }
         let profile = self
             .profiles
             .get(&arbiter_id)
