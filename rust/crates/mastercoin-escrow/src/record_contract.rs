@@ -257,8 +257,11 @@ pub fn verify_vault_transfer_sig(
     )
 }
 
-/// Canonical payload signed for a `TitleAttestation` (existing
-/// `mastercoin-record-contract-v1` domain, `vault_event/v1` tag).
+/// Legacy core-fields payload (vault, controller, count, hold flag, digest).
+/// Not sufficient on its own to produce a valid `TitleAttestation`
+/// signature: `TitleAttestation` signs `title_attestation_v2_payload`,
+/// which extends these fields with the full transfer and legal-hold
+/// records (including each hold's `placed_by` signature).
 pub fn title_attestation_payload(
     vault_id: &str,
     controller_pubkey: &[u8; 33],
@@ -290,9 +293,32 @@ pub struct TitleLegalHoldRecord {
     pub placed_by: [u8; 33],
     pub reason: String,
     pub placed_unix: u64,
+    /// ECDSA signature by `placed_by` over `legal_hold_payload`.
+    pub sig: Vec<u8>,
 }
 
-fn title_attestation_v2_payload(a: &TitleAttestation) -> Vec<u8> {
+/// Canonical `vault_legal_hold/v1` payload signed by the hold placer.
+pub fn legal_hold_payload(vault_id: &str, hold_id: &str, placed_by: &[u8; 33], reason: &str, placed_unix: u64) -> Vec<u8> {
+    let mut body = Vec::new();
+    push_lp_str(&mut body, vault_id);
+    push_lp_str(&mut body, hold_id);
+    body.extend_from_slice(placed_by);
+    push_lp_str(&mut body, reason);
+    body.extend_from_slice(&placed_unix.to_be_bytes());
+    body
+}
+
+pub fn verify_legal_hold_sig(vault_id: &str, hold_id: &str, placed_by: &[u8; 33], reason: &str, placed_unix: u64, sig: &[u8]) -> Result<[u8; 32], RecordContractError> {
+    verify_typed_sig(placed_by, "vault_legal_hold/v1", &legal_hold_payload(vault_id, hold_id, placed_by, reason, placed_unix), sig)
+}
+
+pub fn sign_legal_hold(placer_sk: &SecretKey, vault_id: &str, hold_id: &str, reason: &str, placed_unix: u64) -> TitleLegalHoldRecord {
+    let placed_by = placer_sk.compressed_pubkey();
+    let (_, sig) = sign_typed(placer_sk, "vault_legal_hold/v1", &legal_hold_payload(vault_id, hold_id, &placed_by, reason, placed_unix));
+    TitleLegalHoldRecord { hold_id: hold_id.to_string(), placed_by, reason: reason.to_string(), placed_unix, sig }
+}
+
+pub fn title_attestation_v2_payload(a: &TitleAttestation) -> Vec<u8> {
     let mut body = Vec::new();
     push_lp_str(&mut body, &a.property_ref);
     body.extend_from_slice(&a.genesis_controller_pubkey);
@@ -314,6 +340,7 @@ fn title_attestation_v2_payload(a: &TitleAttestation) -> Vec<u8> {
         body.extend_from_slice(&h.placed_by);
         push_lp_str(&mut body, &h.reason);
         body.extend_from_slice(&h.placed_unix.to_be_bytes());
+        push_lp_bytes(&mut body, &h.sig);
     }
     body
 }
@@ -398,6 +425,10 @@ impl TitleAttestation {
             }
             validate_compressed_pubkey(&h.placed_by)
                 .map_err(|e| RecordContractError::InvalidInput(format!("hold placed_by: {e}")))?;
+            if h.sig.is_empty() {
+                return Err(RecordContractError::InvalidSignature("missing legal hold signature".into()));
+            }
+            verify_legal_hold_sig(&self.property_ref, &h.hold_id, &h.placed_by, &h.reason, h.placed_unix, &h.sig)?;
             if !seen_holds.insert(h.hold_id.clone()) {
                 return Err(RecordContractError::InvalidInput("duplicate legal hold".into()));
             }
@@ -420,6 +451,67 @@ impl TitleAttestation {
         let body = title_attestation_v2_payload(self);
         verify_typed_sig(&self.controller_pubkey, "title_attestation/v1", &body, &self.controller_sig)?;
         Ok(())
+    }
+
+    /// Deterministic chain hashes over genesis, transfers and legal holds.
+    /// A DCAN anchor over these hashes pins one title history: a conflicting
+    /// former-seller branch or a stripped hold changes the Merkle root.
+    pub fn chain_hashes(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut prev = RECORD_CHAIN_GENESIS_HEX.to_string();
+        let push = |kind: &str, event_id: &str, digest: &[u8; 32], recorded: u64, prev: &mut String, out: &mut Vec<String>| {
+            let mut pre = Vec::new();
+            pre.extend_from_slice(b"mastercoin-title-chain-v1\0");
+            pre.extend_from_slice(&self.genesis_controller_pubkey);
+            push_lp_str(&mut pre, prev);
+            push_lp_str(&mut pre, &self.property_ref);
+            push_lp_str(&mut pre, event_id);
+            push_lp_str(&mut pre, kind);
+            pre.extend_from_slice(digest);
+            pre.extend_from_slice(&recorded.to_be_bytes());
+            let h = hex::encode(&sha256(&pre));
+            out.push(h.clone());
+            *prev = h;
+        };
+        for (i, t) in self.transfers.iter().enumerate() {
+            let d = typed_digest("vault_event/v1", &vault_transfer_payload(&self.property_ref, &t.from_pubkey, &t.to_pubkey, t.price, t.sale_unix));
+            push("vault_event/v1", &format!("title-transfer-{}", i + 1), &d, t.sale_unix, &mut prev, &mut out);
+        }
+        for h in &self.legal_holds {
+            let d = typed_digest("vault_legal_hold/v1", &legal_hold_payload(&self.property_ref, &h.hold_id, &h.placed_by, &h.reason, h.placed_unix));
+            push("vault_legal_hold/v1", &format!("title-hold-{}", h.hold_id), &d, h.placed_unix, &mut prev, &mut out);
+        }
+        out
+    }
+
+    pub fn verify_with_anchor(&self, anchor: Option<&DuctorL1Anchor>) -> Result<(), RecordContractError> {
+        self.verify()?;
+        if let Some(a) = anchor {
+            a.validate().map_err(|e| RecordContractError::DcanAnchorError(e.to_string()))?;
+            let hashes = self.chain_hashes();
+            if a.entry_count as usize != hashes.len() {
+                return Err(RecordContractError::DcanAnchorError("anchor entry_count does not match title chain".into()));
+            }
+            let refs: Vec<&str> = hashes.iter().map(|s| s.as_str()).collect();
+            let root = ductor_merkle_root(&refs).map_err(|e| RecordContractError::DcanAnchorError(e.to_string()))?;
+            if root != a.merkle_root {
+                return Err(RecordContractError::DcanAnchorError("anchor merkle root does not match title chain".into()));
+            }
+            if a.profile_digest != ductor_profile_digest(RECORD_CONTRACT_DCAN_PROFILE) {
+                return Err(RecordContractError::DcanAnchorError("anchor profile does not match record contract profile".into()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Seal the title chain into a DCAN anchor (see `verify_with_anchor`).
+    pub fn seal_dcan_anchor(&self, epoch_seq: u64) -> Result<DuctorL1Anchor, RecordContractError> {
+        let hashes = self.chain_hashes();
+        let refs: Vec<&str> = hashes.iter().map(|s| s.as_str()).collect();
+        let root = ductor_merkle_root(&refs).map_err(|e| RecordContractError::DcanAnchorError(e.to_string()))?;
+        let anchor = DuctorL1Anchor { epoch_seq, entry_count: refs.len() as u32, merkle_root: root, profile_digest: ductor_profile_digest(RECORD_CONTRACT_DCAN_PROFILE) };
+        anchor.validate().map_err(|e| RecordContractError::DcanAnchorError(e.to_string()))?;
+        Ok(anchor)
     }
 }
 
@@ -570,6 +662,9 @@ impl PropertyVault {
             });
         }
         self.ensure_mutable_active()?;
+        if sale_unix == 0 {
+            return Err(RecordContractError::InvalidInput("sale_unix must be > 0".into()));
+        }
         if seller_sk.compressed_pubkey() != self.current_controller {
             return Err(RecordContractError::NotCurrentController);
         }
@@ -731,6 +826,7 @@ impl PropertyVault {
     pub fn place_legal_hold(&mut self, hold: LegalHold) -> Result<(), RecordContractError> {
         validate_nonempty_id("hold_id", &hold.hold_id)?;
         validate_nonempty_id("reason", &hold.reason)?;
+        if hold.placed_unix == 0 { return Err(RecordContractError::InvalidInput("placed_unix must be > 0".into())); }
         validate_compressed_pubkey(&hold.placed_by)
             .map_err(|e| RecordContractError::InvalidInput(format!("placed_by: {e}")))?;
         if self.legal_holds.contains_key(&hold.hold_id) {
@@ -1688,6 +1784,7 @@ impl RecordProject {
     pub fn place_legal_hold(&mut self, hold: LegalHold) -> Result<(), RecordContractError> {
         validate_nonempty_id("hold_id", &hold.hold_id)?;
         validate_nonempty_id("reason", &hold.reason)?;
+        if hold.placed_unix == 0 { return Err(RecordContractError::InvalidInput("placed_unix must be > 0".into())); }
         validate_compressed_pubkey(&hold.placed_by)
             .map_err(|e| RecordContractError::InvalidInput(format!("placed_by: {e}")))?;
         if self.legal_holds.contains_key(&hold.hold_id) {
@@ -2070,6 +2167,43 @@ mod tests {
         let mut b = [0u8; 32];
         b[31] = seed;
         SecretKey::from_bytes(b, Network::Regtest).expect("valid key")
+    }
+
+    #[test]
+    fn title_attestation_rejects_forged_unsigned_holds_and_zero_times() {
+        let seller = sk(71);
+        let buyer = sk(72);
+        let court = sk(73);
+        let attacker = sk(74);
+        // Write paths reject zero timestamps (previously bricked export).
+        let mut vault = PropertyVault::enroll("vault-title-1", seller.compressed_pubkey(), vec![]).unwrap();
+        assert!(vault.transfer_sale(&seller, buyer.compressed_pubkey(), 100, 0).is_err());
+        assert!(vault.place_legal_hold(LegalHold { hold_id: "h0".into(), placed_by: court.compressed_pubkey(), reason: "order".into(), placed_unix: 0 }).is_err());
+        let (digest, tsig) = vault.transfer_sale_signed(&seller, buyer.compressed_pubkey(), 100, 4000).unwrap();
+        // A hold signed by the placer verifies; a forged attribution fails.
+        let good = sign_legal_hold(&court, "vault-title-1", "hold-1", "court-order", 5000);
+        let att = TitleAttestation::signed(&buyer, "vault-title-1", seller.compressed_pubkey(), 1, true, digest,
+            vec![TitleTransferRecord { from_pubkey: seller.compressed_pubkey(), to_pubkey: buyer.compressed_pubkey(), price: 100, sale_unix: 4000, sig: tsig.clone() }],
+            vec![good.clone()]);
+        att.verify().unwrap();
+        let mut forged_hold = good.clone();
+        forged_hold.placed_by = attacker.compressed_pubkey();
+        let att2 = TitleAttestation::signed(&buyer, "vault-title-1", seller.compressed_pubkey(), 1, true, digest,
+            vec![TitleTransferRecord { from_pubkey: seller.compressed_pubkey(), to_pubkey: buyer.compressed_pubkey(), price: 100, sale_unix: 4000, sig: tsig.clone() }],
+            vec![forged_hold]);
+        assert!(att2.verify().is_err(), "forged hold attribution must fail");
+        let mut unsigned_hold = good.clone();
+        unsigned_hold.sig = Vec::new();
+        let att3 = TitleAttestation::signed(&buyer, "vault-title-1", seller.compressed_pubkey(), 1, true, digest,
+            vec![TitleTransferRecord { from_pubkey: seller.compressed_pubkey(), to_pubkey: buyer.compressed_pubkey(), price: 100, sale_unix: 4000, sig: tsig }],
+            vec![unsigned_hold]);
+        assert!(att3.verify().is_err(), "unsigned hold must fail");
+        // Anchored verify pins this history; a stripped-hold branch fails it.
+        let anchor = att.seal_dcan_anchor(1).unwrap();
+        att.verify_with_anchor(Some(&anchor)).unwrap();
+        let att_stripped = TitleAttestation::signed(&buyer, "vault-title-1", seller.compressed_pubkey(), 1, false, digest,
+            att.transfers.clone(), vec![]);
+        assert!(att_stripped.verify_with_anchor(Some(&anchor)).is_err());
     }
 
     fn outpoint(seed: u8, vout: u32) -> OutPoint {

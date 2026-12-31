@@ -254,6 +254,54 @@ class TestNegativesNoCli(Base):
                 self.assertFalse(view["anchored"])
                 self.assertFalse(self.app._load_meta(iid)["anchored"])
 
+    def test_anchor_check_rejects_nan_and_reads_multi_opreturn(self):
+        expected = {"merkle_root": "aa" * 32, "profile_digest": "bb" * 16,
+                    "epoch_seq": 7, "entry_count": 3}
+        iid = "abc124"
+        d = self.app._inst_dir(iid)
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "passport.json").write_text(
+            json.dumps({"owner_pubkey": "00" * 33}), encoding="utf-8")
+        self.app._save_meta({"id": iid, "property_ref": "X1",
+                             "owner_pubkey": "00" * 33,
+                             "anchor_txid": "", "anchored": False})
+        self.app.cli = lambda _args: dict(expected)
+        good = self._dcan_tx(expected["merkle_root"],
+                             expected["profile_digest"],
+                             expected["epoch_seq"], expected["entry_count"])
+        nan_tx = {**good, "confirmations": float("nan")}
+        view = self.app.anchor_check(iid, {"txid": "00" * 32},
+                                     fetcher=lambda _t: nan_tx)
+        self.assertEqual(view["anchor_check"], "NOT CONFIRMED", view)
+        self.assertFalse(view["anchored"])
+        inf_tx = {**good, "confirmations": float("inf")}
+        view = self.app.anchor_check(iid, {"txid": "00" * 32},
+                                     fetcher=lambda _t: inf_tx)
+        self.assertEqual(view["anchor_check"], "NOT CONFIRMED", view)
+        # Omni Class C split across two OP_RETURN outputs must concatenate.
+        dcan = (b"DCAN" + bytes([1]) + (7).to_bytes(8, "big")
+                + (3).to_bytes(4, "big") + bytes.fromhex(expected["merkle_root"])
+                + bytes.fromhex(expected["profile_digest"]))
+        omni = b"\x00\x00\x00\xc8" + dcan
+        part1, part2 = omni[:30], omni[30:]
+        s1 = bytes([0x6A, 4 + len(part1)]) + b"omni" + part1
+        s2 = bytes([0x6A, 4 + len(part2)]) + b"omni" + part2
+        multi = {"confirmations": 1,
+                 "outputs": [{"script_hex": s1.hex()}, {"script_hex": s2.hex()}]}
+        view = self.app.anchor_check(iid, {"txid": "00" * 32},
+                                     fetcher=lambda _t: multi)
+        self.assertEqual(view["anchor_check"], "MATCH", view)
+        # Pre-extracted Class C payloads are accepted too.
+        meta = self.app._load_meta(iid)
+        meta["anchored"] = False
+        meta["anchor_txid"] = ""
+        self.app._save_meta(meta)
+        via_payloads = {"confirmations": 1,
+                        "omni_class_c_payloads": [{"payload": omni.hex()}]}
+        view = self.app.anchor_check(iid, {"txid": "00" * 32},
+                                     fetcher=lambda _t: via_payloads)
+        self.assertEqual(view["anchor_check"], "MATCH", view)
+
 
 @NEEDS_CLI
 class TestFlow(Base):
@@ -311,6 +359,49 @@ class TestFlow(Base):
                            capture_output=True, text=True)
         self.assertNotEqual(p.returncode, 0)
 
+    def test_issue_warranty_resets_stale_anchor(self):
+        view = self.create()
+        iid = view["id"]
+        status, view = self.call("POST", f"/api/installations/{iid}/warranty",
+                                 self.auth, {"warranty_id": "W1", "category": "hvac",
+                                             "transferable": True, "terms_text": "t"})
+        self.assertEqual(status, 200, view)
+        meta = self.app._load_meta(iid)
+        meta["anchored"] = True
+        meta["anchor_txid"] = "ab" * 32
+        self.app._save_meta(meta)
+        status, view = self.call("POST", f"/api/installations/{iid}/warranty",
+                                 self.auth, {"warranty_id": "W2", "category": "roof",
+                                             "transferable": True, "terms_text": "t2"})
+        self.assertEqual(status, 200, view)
+        self.assertFalse(view["anchored"], view)
+        self.assertEqual(view["anchor_txid"], "")
+        self.assertEqual(view["anchor_label"], "not anchored")
+
+    def test_verify_rejects_tampered_record(self):
+        view = self.create()
+        iid = view["id"]
+        d = Path(self.tmp.name) / "data" / "inst" / iid
+        (d / "record.bin").write_bytes(b"TAMPERED RECORD BYTES")
+        status, body = self.call("POST", f"/api/installations/{iid}/verify",
+                                 self.auth, {})
+        self.assertEqual(status, 400, body)
+        self.assertIn("record", body["error"])
+
+    def test_transfer_tolerates_stale_next_owner_key(self):
+        view = self.create()
+        iid = view["id"]
+        status, view = self.call("POST", f"/api/installations/{iid}/warranty",
+                                 self.auth, {"warranty_id": "W1", "category": "hvac",
+                                             "transferable": True, "terms_text": "t"})
+        self.assertEqual(status, 200, view)
+        d = Path(self.tmp.name) / "data" / "inst" / iid
+        (d / "keys" / "owner-1.key").write_text("stale partial key")
+        status, view = self.call("POST", f"/api/installations/{iid}/transfer",
+                                 self.auth, {})
+        self.assertEqual(status, 200, view)
+        self.assertEqual(len(view["transfers"]), 1)
+
     def test_anchor_check_not_found_stays_unanchored(self):
         view = self.create()
         iid = view["id"]
@@ -328,6 +419,7 @@ class TestFlow(Base):
         view = self.create()
         blob = json.dumps(view).lower()
         self.assertNotIn(".key", blob)
+        self.assertNotIn("salt_hex", blob)
         data = Path(self.tmp.name) / "data" / "inst" / view["id"]
         # keys exist on disk only, never in API output
         self.assertTrue((data / "keys" / "issuer.key").is_file())

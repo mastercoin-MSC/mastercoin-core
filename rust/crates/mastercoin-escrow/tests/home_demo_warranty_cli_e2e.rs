@@ -239,7 +239,7 @@ fn transfer_by_non_owner_fails_and_title_hold_blocks_sale() {
     // legal hold blocks a further title transfer
     run_ok(&[
         "title-hold", "--vault", &vs, "--hold-id", "hold-1", "--reason", "court-order",
-        "--placed-by", &buyer_pk, "--placed-unix", "5000",
+        "--placed-by-key", &buyer_key, "--placed-unix", "5000",
     ]);
     run_err(&[
         "title-transfer", "--vault", &vs, "--controller-key", &buyer_key,
@@ -324,6 +324,68 @@ fn verify_rejects_substituted_issuer_key_and_signature() {
 }
 
 #[test]
+fn rejects_bricking_inputs_and_mainnet_wif() {
+    let dir = temp_dir("brickers");
+    let (issuer_key, _ipk) = keygen(&dir, "issuer.key");
+    let (owner_key, owner_pk) = keygen(&dir, "owner.key");
+    let (_o2, owner2_pk) = keygen(&dir, "owner2.key");
+    let terms = dir.join("terms.txt");
+    fs::write(&terms, b"terms").unwrap();
+    let passport = dir.join("passport.json");
+    let ps = passport.to_str().unwrap().to_string();
+    run_ok(&["passport-create", "--passport", &ps, "--property-ref", "vault-oak-42", "--owner-pubkey", &owner_pk]);
+    // 120-char warranty_id would create a >128-char event_id: reject at write.
+    run_err(&["warranty-issue", "--passport", &ps, "--issuer-key", &issuer_key,
+        "--warranty-id", &"w".repeat(120), "--category", "hvac", "--start", "1000",
+        "--expires", "9999999999", "--transferable", "true", "--terms-file", terms.to_str().unwrap()]);
+    // passport is not bricked: a normal warranty still issues and exports.
+    run_ok(&["warranty-issue", "--passport", &ps, "--issuer-key", &issuer_key,
+        "--warranty-id", "w1", "--category", "hvac", "--start", "1000",
+        "--expires", "9999999999", "--transferable", "true", "--terms-file", terms.to_str().unwrap()]);
+    let att = dir.join("att.json");
+    run_ok(&["export", "--passport", &ps, "--out", att.to_str().unwrap()]);
+    run_ok(&["verify", "--attestation", att.to_str().unwrap()]);
+    // Mainnet (0x80) compressed WIF for scalar 1 (public test vector) rejected.
+    let mainnet_key = dir.join("mainnet.key");
+    fs::write(&mainnet_key, "KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn\n").unwrap();
+    run_err(&["warranty-issue", "--passport", &ps, "--issuer-key", mainnet_key.to_str().unwrap(),
+        "--warranty-id", "w2", "--category", "hvac", "--start", "1000",
+        "--expires", "9999999999", "--transferable", "true", "--terms-file", terms.to_str().unwrap()]);
+    // Title write paths reject zero timestamps instead of bricking export.
+    let (seller_key, seller_pk) = keygen(&dir, "seller.key");
+    let (buyer_key, buyer_pk) = keygen(&dir, "buyer.key");
+    let vault = dir.join("vault.json");
+    let vs = vault.to_str().unwrap().to_string();
+    run_ok(&["vault-create", "--vault", &vs, "--vault-id", "vault-oak-42", "--controller-pubkey", &seller_pk]);
+    run_err(&["title-transfer", "--vault", &vs, "--controller-key", &seller_key,
+        "--new-controller", &buyer_pk, "--price", "1", "--sale-unix", "0"]);
+    run_err(&["title-hold", "--vault", &vs, "--hold-id", "h1", "--reason", "order",
+        "--placed-by-key", &buyer_key, "--placed-unix", "0"]);
+    // A hold placed by someone else's key cannot be attributed to the buyer:
+    run_err(&["title-hold", "--vault", &vs, "--hold-id", "h1", "--reason", "order",
+        "--placed-by", &seller_pk, "--placed-by-key", &buyer_key, "--placed-unix", "5000"]);
+    // Valid signed hold still works and blocks a sale.
+    run_ok(&["title-hold", "--vault", &vs, "--hold-id", "h1", "--reason", "order",
+        "--placed-by-key", &buyer_key, "--placed-unix", "5000"]);
+    run_err(&["title-transfer", "--vault", &vs, "--controller-key", &seller_key,
+        "--new-controller", &buyer_pk, "--price", "1", "--sale-unix", "6000"]);
+    let _ = (owner_key, owner2_pk);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn verify_rejects_genesis_owner_hijack() {
+    let fx = build_fixture();
+    let genesis = json_str(&fx.attestation_text, "genesis_owner_pubkey");
+    let owner = json_str(&fx.attestation_text, "owner_pubkey");
+    let (_atk_key, atk_pk) = keygen(&fx.dir, "attacker.key");
+    let forged = fx.attestation_text.replacen(&genesis, &atk_pk, 1).replacen(&owner, &atk_pk, 1);
+    assert_ne!(forged, fx.attestation_text);
+    run_err(&["verify", "--attestation", &write_tampered(&fx.dir, "hijack.json", forged)]);
+    let _ = fs::remove_dir_all(&fx.dir);
+}
+
+#[test]
 fn verify_rejects_parser_abuse_and_title_chain_tampering() {
     let fx = build_fixture();
     // out-of-range version, string-where-int-expected, duplicate keys
@@ -341,7 +403,7 @@ fn verify_rejects_parser_abuse_and_title_chain_tampering() {
     let vs = vault.to_str().unwrap().to_string();
     run_ok(&["vault-create", "--vault", &vs, "--vault-id", "vault-oak-42", "--controller-pubkey", &seller_pk]);
     run_ok(&["title-transfer", "--vault", &vs, "--controller-key", &seller_key, "--new-controller", &buyer_pk, "--price", "250000", "--sale-unix", "4000"]);
-    run_ok(&["title-hold", "--vault", &vs, "--hold-id", "hold-1", "--reason", "court-order", "--placed-by", &buyer_pk, "--placed-unix", "5000"]);
+    run_ok(&["title-hold", "--vault", &vs, "--hold-id", "hold-1", "--reason", "court-order", "--placed-by-key", &buyer_key, "--placed-unix", "5000"]);
     let title_att = dir.join("title.json");
     run_ok(&["export", "--vault", &vs, "--controller-key", &buyer_key, "--out", title_att.to_str().unwrap()]);
     let title_text = fs::read_to_string(&title_att).unwrap();

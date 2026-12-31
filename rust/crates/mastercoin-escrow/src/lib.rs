@@ -157,8 +157,9 @@ pub use receipt_merkle::{
     MAX_WITNESS_KEY_ID_BYTES, MAX_WITNESS_PREFIX_ENTRIES,
 };
 pub use record_contract::{
-    assert_no_private_leak, compute_evidence_chain_hash_hex, evaluate_grant, title_attestation_payload,
-    vault_transfer_payload, verify_record_selective_proof, verify_vault_transfer_sig,
+    assert_no_private_leak, compute_evidence_chain_hash_hex, evaluate_grant, legal_hold_payload,
+    sign_legal_hold, title_attestation_v2_payload, vault_transfer_payload, verify_legal_hold_sig,
+    verify_record_selective_proof, verify_vault_transfer_sig,
     DecisionEvidence, GrantEvaluation, GrantKind, LegalHold, PaymentLane, ProjectStatus,
     PropertyVault, RecordContractError, RecordProject, RecordSelectiveProof, SignedDisputeClearance,
     SignedGrantRequest, SignedPaymentCallback, SignedProjectQuote, SubmittedPayment,

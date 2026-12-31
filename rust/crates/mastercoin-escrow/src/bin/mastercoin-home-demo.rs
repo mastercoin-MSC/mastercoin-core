@@ -10,7 +10,7 @@ use std::path::Path;
 
 use mastercoin_escrow::privacy::fill_os_random;
 use mastercoin_escrow::{
-    LegalHold, PropertyVault, TitleAttestation, TitleLegalHoldRecord, TitleTransferRecord,
+    sign_legal_hold, LegalHold, PropertyVault, TitleAttestation, TitleLegalHoldRecord, TitleTransferRecord,
     WarrantyAttestation, WarrantyPassport,
     WarrantyRecord, WarrantyStatus, WarrantyTransferRecord, WARRANTY_PASSPORT_DCAN_PROFILE,
 };
@@ -62,12 +62,12 @@ fn print_usage() {
          \x20 warranty-claim --passport FILE --issuer-key FILE --warranty-id ID [--now UNIX]\n\
          \x20 vault-create --vault FILE --vault-id ID --controller-pubkey HEX66\n\
          \x20 title-transfer --vault FILE --controller-key FILE --new-controller HEX66 --price N --sale-unix UNIX\n\
-         \x20 title-hold --vault FILE --hold-id ID --reason TEXT --placed-by HEX66 [--placed-unix UNIX]\n\
+         \x20 title-hold --vault FILE --hold-id ID --reason TEXT --placed-by-key FILE [--placed-unix UNIX]\n\
          \x20 anchor-payload --passport FILE --epoch-seq N\n\
          \x20 export --passport FILE --out FILE\n\
          \x20 export --vault FILE --controller-key FILE --out FILE\n\
          \x20 verify --attestation FILE [--op-return HEX | --anchor-tx HEX | --anchor-payload HEX]\n\
-         \x20 verify-title --attestation FILE"
+         \x20 verify-title --attestation FILE [--op-return HEX | --anchor-tx HEX | --anchor-payload HEX]"
     );
 }
 
@@ -152,6 +152,7 @@ impl<'a> JsonParser<'a> {
                 }
                 self.pos += 1;
                 let mut pairs = Vec::new();
+                let mut seen_keys = std::collections::BTreeSet::new();
                 self.skip_ws();
                 if self.peek()? == b'}' {
                     self.pos += 1;
@@ -164,7 +165,7 @@ impl<'a> JsonParser<'a> {
                         Json::Str(s) => s,
                         _ => return Err("object key must be a string".into()),
                     };
-                    if pairs.iter().any(|(k, _): &(String, Json)| k == &key) {
+                    if !seen_keys.insert(key.clone()) {
                         return Err(format!("duplicate JSON object key '{key}'"));
                     }
                     self.skip_ws();
@@ -221,10 +222,22 @@ impl<'a> JsonParser<'a> {
             b'n' => self.lit("null", Json::Null),
             b'-' | b'0'..=b'9' => {
                 let start = self.pos;
-                while self.pos < self.bytes.len()
-                    && matches!(self.bytes[self.pos], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
-                {
+                if self.peek()? == b'-' { self.pos += 1; }
+                match self.peek()? {
+                    b'0' => self.pos += 1,
+                    b'1'..=b'9' => { while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() { self.pos += 1; } }
+                    _ => return Err("invalid number".into()),
+                }
+                if self.pos < self.bytes.len() && self.bytes[self.pos] == b'.' {
                     self.pos += 1;
+                    if self.pos >= self.bytes.len() || !self.bytes[self.pos].is_ascii_digit() { return Err("invalid number".into()); }
+                    while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() { self.pos += 1; }
+                }
+                if self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b'e' | b'E') {
+                    self.pos += 1;
+                    if self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b'+' | b'-') { self.pos += 1; }
+                    if self.pos >= self.bytes.len() || !self.bytes[self.pos].is_ascii_digit() { return Err("invalid number".into()); }
+                    while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() { self.pos += 1; }
                 }
                 let s = std::str::from_utf8(&self.bytes[start..self.pos])
                     .map_err(|_| "invalid number".to_string())?;
@@ -263,19 +276,31 @@ impl<'a> JsonParser<'a> {
                         b'b' => out.push('\u{0008}'),
                         b'f' => out.push('\u{000C}'),
                         b'u' => {
-                            if self.pos + 4 > self.bytes.len() {
-                                return Err("truncated \\u escape".into());
-                            }
-                            let h = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-                                .map_err(|_| "invalid \\u escape".to_string())?;
-                            let cp = u32::from_str_radix(h, 16)
-                                .map_err(|_| "invalid \\u escape".to_string())?;
+                            let read_cp = |p: &Self| -> Result<u32, String> {
+                                if p.pos + 4 > p.bytes.len() { return Err("truncated \\u escape".into()); }
+                                let h = std::str::from_utf8(&p.bytes[p.pos..p.pos + 4]).map_err(|_| "invalid \\u escape".to_string())?;
+                                u32::from_str_radix(h, 16).map_err(|_| "invalid \\u escape".to_string())
+                            };
+                            let cp = read_cp(self)?;
                             self.pos += 4;
-                            out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                            if (0xD800..0xDC00).contains(&cp) {
+                                if self.pos + 6 > self.bytes.len() || self.bytes[self.pos] != b'\\' || self.bytes[self.pos + 1] != b'u' { return Err("lone surrogate in string".into()); }
+                                self.pos += 2;
+                                let lo = read_cp(self)?;
+                                self.pos += 4;
+                                if !(0xDC00..0xE000).contains(&lo) { return Err("invalid low surrogate".into()); }
+                                let c = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                                out.push(char::from_u32(c).ok_or("invalid surrogate pair")?);
+                            } else if (0xDC00..0xE000).contains(&cp) {
+                                return Err("lone surrogate in string".into());
+                            } else {
+                                out.push(char::from_u32(cp).ok_or("invalid \\u escape")?);
+                            }
                         }
                         _ => return Err("invalid string escape".into()),
                     }
                 }
+                0x00..=0x1F => return Err("unescaped control character in string".into()),
                 _ => {
                     // copy the full UTF-8 char
                     let start = self.pos - 1;
@@ -368,7 +393,18 @@ fn read_text(path: &str) -> Result<String, String> {
 }
 
 fn write_file(path: &str, content: &str) -> Result<(), String> {
-    std::fs::write(path, content).map_err(|e| format!("write '{path}': {e}"))
+    use std::io::Write;
+    let tmp = format!("{path}.tmp-{}", std::process::id());
+    let res = (|| -> Result<(), String> {
+        let mut f = std::fs::File::create(&tmp).map_err(|e| format!("write '{path}': {e}"))?;
+        f.write_all(content.as_bytes()).map_err(|e| format!("write '{path}': {e}"))?;
+        f.sync_all().map_err(|e| format!("write '{path}': {e}"))?;
+        drop(f);
+        std::fs::rename(&tmp, path).map_err(|e| format!("write '{path}': {e}"))?;
+        Ok(())
+    })();
+    if res.is_err() { let _ = std::fs::remove_file(&tmp); }
+    res
 }
 
 fn parse_pubkey(s: &str, label: &str) -> Result<[u8; 33], String> {
@@ -389,14 +425,27 @@ fn parse_sig(s: &str, label: &str) -> Result<Vec<u8>, String> {
 }
 
 fn load_secret_key(path: &str) -> Result<SecretKey, String> {
-    let text = read_text(path)?;
-    let t = text.trim();
+    let mut text = read_text(path)?;
+    let t = text.trim().to_string();
+    // Scribble the in-memory copy of the secret material before dropping it.
+    let scrub = |s: &mut String| { unsafe { for b in s.as_mut_vec().iter_mut() { std::ptr::write_volatile(b, 0); } } s.clear(); };
     if t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit()) {
-        let raw = parse_bytes32(t, "key file")?;
-        return SecretKey::from_bytes(raw, Network::Regtest)
+        let raw = parse_bytes32(&t, "key file")?;
+        let out = SecretKey::from_bytes(raw, Network::Regtest)
             .map_err(|e| format!("invalid secret in key file (value redacted): {e}"));
+        scrub(&mut text);
+        return out;
     }
-    SecretKey::from_wif(t).map_err(|_| "invalid WIF in key file (value redacted)".to_string())
+    let sk = SecretKey::from_wif(&t).map_err(|_| "invalid WIF in key file (value redacted)".to_string());
+    scrub(&mut text);
+    let sk = sk?;
+    if sk.network == Network::Mainnet {
+        return Err("mainnet WIF rejected (Signet/regtest demo only)".into());
+    }
+    if !sk.compressed {
+        return Err("uncompressed WIF rejected".into());
+    }
+    Ok(sk)
 }
 
 fn now_unix() -> Result<u64, String> {
@@ -488,6 +537,12 @@ fn passport_to_json(st: &PassportState) -> String {
 
 fn passport_from_json(text: &str) -> Result<PassportState, String> {
     let j = JsonParser::parse(text).map_err(|e| format!("invalid passport JSON: {e}"))?;
+    if json_u8_field(&j, "v")? != 1 || json_str_field(&j, "kind")? != "warranty-passport" {
+        return Err("unsupported passport version or kind".into());
+    }
+    if j.get("genesis_owner_pubkey").is_none() || j.get("chain_events").is_none() {
+        return Err("passport missing genesis_owner_pubkey or chain_events".into());
+    }
     let property_ref = json_str_field(&j, "property_ref")?;
     let owner = parse_pubkey(&json_str_field(&j, "owner_pubkey")?, "owner_pubkey")?;
     let transfer_count = json_u32_field(&j, "transfer_count")?;
@@ -495,6 +550,7 @@ fn passport_from_json(text: &str) -> Result<PassportState, String> {
     let mut issuer_sigs = BTreeMap::new();
     for wj in j.get("warranties").and_then(Json::as_arr).ok_or("missing 'warranties'")? {
         let wid = json_str_field(wj, "warranty_id")?;
+        if warranties.contains_key(&wid) { return Err(format!("duplicate warranty '{wid}' in passport")); }
         let sig = parse_sig(&json_str_field(wj, "issuer_sig").unwrap_or_default(), "issuer_sig")?;
         if !sig.is_empty() {
             issuer_sigs.insert(wid.clone(), sig);
@@ -593,7 +649,7 @@ struct VaultState {
     controller: [u8; 33],
     prior: Vec<[u8; 33]>,
     recovery: Vec<[u8; 33]>,
-    holds: Vec<LegalHold>,
+    holds: Vec<TitleLegalHoldRecord>,
     transfers: Vec<VaultTransfer>,
     last_digest: [u8; 32],
 }
@@ -604,7 +660,7 @@ impl VaultState {
             .map_err(|e| e.to_string())?;
         v.prior_controllers = self.prior.clone();
         for h in &self.holds {
-            v.place_legal_hold(h.clone()).map_err(|e| e.to_string())?;
+            v.place_legal_hold(LegalHold { hold_id: h.hold_id.clone(), placed_by: h.placed_by, reason: h.reason.clone(), placed_unix: h.placed_unix }).map_err(|e| e.to_string())?;
         }
         Ok(v)
     }
@@ -622,11 +678,12 @@ fn vault_to_json(st: &VaultState) -> String {
             holds.push(',');
         }
         holds.push_str(&format!(
-            "{{\"hold_id\":{},\"placed_by\":{},\"reason\":{},\"placed_unix\":{}}}",
+            "{{\"hold_id\":{},\"placed_by\":{},\"reason\":{},\"placed_unix\":{},\"sig\":{}}}",
             q(&h.hold_id),
             q(&hex::encode(&(h.placed_by))),
             q(&h.reason),
             h.placed_unix,
+            q(&hex::encode(&h.sig)),
         ));
     }
     let mut transfers = String::new();
@@ -659,6 +716,9 @@ fn vault_to_json(st: &VaultState) -> String {
 
 fn vault_from_json(text: &str) -> Result<VaultState, String> {
     let j = JsonParser::parse(text).map_err(|e| format!("invalid vault JSON: {e}"))?;
+    if json_u8_field(&j, "v")? != 1 || json_str_field(&j, "kind")? != "property-vault" {
+        return Err("unsupported vault version or kind".into());
+    }
     let mut prior = Vec::new();
     for pj in j.get("prior_controllers").and_then(Json::as_arr).ok_or("missing 'prior_controllers'")? {
         prior.push(parse_pubkey(pj.as_str().ok_or("prior_controllers must be strings")?, "prior_controllers")?);
@@ -671,11 +731,12 @@ fn vault_from_json(text: &str) -> Result<VaultState, String> {
     }
     let mut holds = Vec::new();
     for hj in j.get("legal_holds").and_then(Json::as_arr).ok_or("missing 'legal_holds'")? {
-        holds.push(LegalHold {
+        holds.push(TitleLegalHoldRecord {
             hold_id: json_str_field(hj, "hold_id")?,
             placed_by: parse_pubkey(&json_str_field(hj, "placed_by")?, "placed_by")?,
             reason: json_str_field(hj, "reason")?,
             placed_unix: json_u64_field(hj, "placed_unix")?,
+            sig: parse_sig(&json_str_field(hj, "sig").unwrap_or_default(), "sig")?,
         });
     }
     let mut transfers = Vec::new();
@@ -744,7 +805,11 @@ fn cmd_keygen(args: &[String]) -> Result<(), String> {
             opts.mode(0o600);
         }
         let mut f = opts.open(out).map_err(|e| format!("write '{out}': {e}"))?;
-        f.write_all(format!("{}\n", sk.to_wif()).as_bytes()).map_err(|e| format!("write '{out}': {e}"))?;
+        let mut wif = sk.to_wif();
+        wif.push('\n');
+        let r = f.write_all(wif.as_bytes());
+        unsafe { for b in wif.as_mut_vec().iter_mut() { std::ptr::write_volatile(b, 0); } }
+        r.map_err(|e| format!("write '{out}': {e}"))?;
     }
     #[cfg(unix)]
     {
@@ -894,22 +959,24 @@ fn cmd_title_transfer(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_title_hold(args: &[String]) -> Result<(), String> {
-    let flags = parse_flags(args, &["--vault", "--hold-id", "--reason", "--placed-by", "--placed-unix"])?;
+    let flags = parse_flags(args, &["--vault", "--hold-id", "--reason", "--placed-by", "--placed-by-key", "--placed-unix"])?;
     let path = req(&flags, "--vault")?;
     let mut st = load_vault(path)?;
     let placed_unix = match opt_u64(&flags, "--placed-unix")? {
         Some(n) => n,
         None => now_unix()?,
     };
-    let hold = LegalHold {
-        hold_id: req(&flags, "--hold-id")?.to_string(),
-        placed_by: parse_pubkey(req(&flags, "--placed-by")?, "--placed-by")?,
-        reason: req(&flags, "--reason")?.to_string(),
-        placed_unix,
-    };
+    if placed_unix == 0 { return Err("--placed-unix must be > 0".into()); }
+    let placer_sk = load_secret_key(req(&flags, "--placed-by-key").map_err(|_| "title-hold requires --placed-by-key FILE (the placer's own key)".to_string())?)?;
+    let placed_by = placer_sk.compressed_pubkey();
+    if let Some(pb) = flags.get("--placed-by") {
+        if parse_pubkey(pb, "--placed-by")? != placed_by { return Err("--placed-by does not match --placed-by-key".into()); }
+    }
+    let rec = sign_legal_hold(&placer_sk, &st.vault_id, req(&flags, "--hold-id")?, req(&flags, "--reason")?, placed_unix);
+    let hold = LegalHold { hold_id: rec.hold_id.clone(), placed_by: rec.placed_by, reason: rec.reason.clone(), placed_unix: rec.placed_unix };
     let mut vault = st.to_vault()?;
-    vault.place_legal_hold(hold.clone()).map_err(|e| e.to_string())?;
-    st.holds.push(hold);
+    vault.place_legal_hold(hold).map_err(|e| e.to_string())?;
+    st.holds.push(rec);
     save_vault(path, &st)?;
     println!("{{\"status\":\"legal_hold_placed\",\"hold_id\":{}}}", q(req(&flags, "--hold-id")?));
     Ok(())
@@ -918,6 +985,9 @@ fn cmd_title_hold(args: &[String]) -> Result<(), String> {
 fn cmd_anchor_payload(args: &[String]) -> Result<(), String> {
     let flags = parse_flags(args, &["--passport", "--epoch-seq"])?;
     let st = load_passport(req(&flags, "--passport")?)?;
+    // Never seal a passport that would not verify.
+    let att = WarrantyAttestation::build(&st.passport, &st.issuer_sigs, &st.transfers).map_err(|e| e.to_string())?;
+    att.verify(None).map_err(|e| format!("passport would not verify: {e}"))?;
     let epoch_seq = req_u64(&flags, "--epoch-seq")?;
     let anchor = st.passport.seal_dcan_anchor(epoch_seq).map_err(|e| e.to_string())?;
     let payload = anchor.encode().map_err(|e| e.to_string())?;
@@ -1054,7 +1124,7 @@ fn title_to_json(a: &TitleAttestation) -> String {
     let mut holds = String::new();
     for (i, h) in a.legal_holds.iter().enumerate() {
         if i > 0 { holds.push(','); }
-        holds.push_str(&format!("{{\"hold_id\":{},\"placed_by\":{},\"reason\":{},\"placed_unix\":{}}}", q(&h.hold_id), q(&hex::encode(&(h.placed_by))), q(&h.reason), h.placed_unix));
+        holds.push_str(&format!("{{\"hold_id\":{},\"placed_by\":{},\"reason\":{},\"placed_unix\":{},\"sig\":{}}}", q(&h.hold_id), q(&hex::encode(&(h.placed_by))), q(&h.reason), h.placed_unix, q(&hex::encode(&h.sig))));
     }
     format!(
         "{{\"v\":1,\"property_ref\":{},\"genesis_controller_pubkey\":{},\"controller_pubkey\":{},\"transfer_count\":{},\"legal_hold\":{},\"last_event_digest\":{},\"controller_sig\":{},\"transfers\":[{}],\"legal_holds\":[{}]}}",
@@ -1089,6 +1159,7 @@ fn title_from_json(text: &str) -> Result<TitleAttestation, String> {
             placed_by: parse_pubkey(&json_str_field(hj, "placed_by")?, "placed_by")?,
             reason: json_str_field(hj, "reason")?,
             placed_unix: json_u64_field(hj, "placed_unix")?,
+            sig: parse_sig(&json_str_field(hj, "sig").unwrap_or_default(), "sig")?,
         });
     }
     Ok(TitleAttestation {
@@ -1134,7 +1205,7 @@ fn cmd_export(args: &[String]) -> Result<(), String> {
                 st.legal_hold_active(),
                 st.last_digest,
                 st.transfers.iter().map(|t| TitleTransferRecord { from_pubkey: t.from_pubkey, to_pubkey: t.to_pubkey, price: t.price, sale_unix: t.sale_unix, sig: t.sig.clone() }).collect(),
-                st.holds.iter().map(|h| TitleLegalHoldRecord { hold_id: h.hold_id.clone(), placed_by: h.placed_by, reason: h.reason.clone(), placed_unix: h.placed_unix }).collect(),
+                st.holds.clone(),
             );
             att.verify().map_err(|e| format!("export would not verify: {e}"))?;
             write_file(out, &format!("{}\n", title_to_json(&att)))?;
@@ -1179,11 +1250,36 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_anchor_flags(flags: &BTreeMap<String, String>) -> Result<Option<DuctorL1Anchor>, String> {
+    match (flags.get("--op-return"), flags.get("--anchor-tx"), flags.get("--anchor-payload")) {
+        (Some(s), None, None) => {
+            let script = hex::decode(s.trim()).map_err(|_| "invalid --op-return hex".to_string())?;
+            Ok(Some(DuctorL1Anchor::from_op_return_script(&script).map_err(|e| format!("invalid OP_RETURN anchor: {e}"))?))
+        }
+        (None, Some(s), None) => {
+            let raw = hex::decode(s.trim()).map_err(|_| "invalid --anchor-tx hex".to_string())?;
+            let tx = Transaction::deserialize(&raw).map_err(|e| format!("invalid anchor tx: {e}"))?;
+            match DuctorL1Anchor::from_transaction(&tx) {
+                Some(Ok(a)) => Ok(Some(a)),
+                Some(Err(e)) => Err(format!("invalid DCAN anchor in tx: {e}")),
+                None => Err("anchor tx carries no DCAN anchor".into()),
+            }
+        }
+        (None, None, Some(s)) => {
+            let raw = hex::decode(s.trim()).map_err(|_| "invalid --anchor-payload hex".to_string())?;
+            Ok(Some(DuctorL1Anchor::decode(&raw).map_err(|e| format!("invalid DCAN payload: {e}"))?))
+        }
+        (None, None, None) => Ok(None),
+        _ => Err("specify at most one of --op-return, --anchor-tx, --anchor-payload".into()),
+    }
+}
+
 fn cmd_verify_title(args: &[String]) -> Result<(), String> {
-    let flags = parse_flags(args, &["--attestation"])?;
+    let flags = parse_flags(args, &["--attestation", "--op-return", "--anchor-tx", "--anchor-payload"])?;
     let text = read_text(req(&flags, "--attestation")?)?;
     let att = title_from_json(&text)?;
-    att.verify().map_err(|e| format!("title verification failed: {e}"))?;
-    println!("{{\"status\":\"verified\",\"kind\":\"title\",\"property_ref\":{}}}", q(&att.property_ref));
+    let anchor = parse_anchor_flags(&flags)?;
+    att.verify_with_anchor(anchor.as_ref()).map_err(|e| format!("title verification failed: {e}"))?;
+    println!("{{\"status\":\"verified\",\"kind\":\"title\",\"property_ref\":{},\"anchored\":{}}}", q(&att.property_ref), anchor.is_some());
     Ok(())
 }
