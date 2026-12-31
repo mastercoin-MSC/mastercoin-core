@@ -1147,13 +1147,16 @@ mod tests {
         // Speculative replay state, canonical next-nonces and the pending
         // quarantine must survive persistence, or a restart would reopen
         // the double-spend replay window. The canonical nullifier *set*
-        // is deliberately not persisted (rebuilt from the WAL; scans only
-        // reach the quarantine without it).
+        // is now persisted as one blob (not per-line, see B-4) for the
+        // same reason; here it was inserted without a canonical sync, so
+        // the `known` flag stays false and scans still cannot treat a
+        // pair as canonical on its say-so alone.
         assert_eq!(loaded.speculative_nullifiers, w.speculative_nullifiers);
         assert_eq!(loaded.speculative_shield_auths, w.speculative_shield_auths);
         assert_eq!(loaded.canonical_next_shield_nonces, w.canonical_next_shield_nonces);
         assert_eq!(loaded.pending_leaves, w.pending_leaves);
-        assert!(loaded.canonical_nullifiers.is_empty(), "canonical nullifiers are rebuilt from WAL, not persisted");
+        assert_eq!(loaded.canonical_nullifiers, w.canonical_nullifiers, "canonical nullifiers must survive an encrypted round-trip");
+        assert!(!loaded.canonical_nullifiers_known, "known flag must round-trip as inserted (false without a canonical sync)");
 
         // Tampered ciphertext bit fails MAC check
         let mut raw = fs::read(&path).unwrap();
@@ -1999,5 +2002,230 @@ mod tests {
             !text.contains("seen_nullifier="),
             "canonical WAL nullifiers are rebuilt from the WAL, not persisted per-line"
         );
+    }
+
+    /// Regression (Gemini B-1, PR #1044 follow-up): a canonically spent
+    /// note must stay spent after a wallet reload, and a replay of its
+    /// spend must be refused. Fails on b3b5a04b, where canonical
+    /// nullifiers were not persisted at all.
+    #[test]
+    fn regression_b1_post_reload_spent_note_stays_spent_and_replay_refused() {
+        let net = LedgerNetwork::Regtest;
+        let mut alice = Wallet::generate(net);
+        let mut bob = Wallet::generate(net);
+        let mut pool = Pool::new(net);
+        let shield = alice
+            .prepare_with_memos(PrivateDeltaMode::Shield, ASSET_MSC, 100, None, None, None)
+            .expect("shield");
+        assert_eq!(pool.apply_wire(&wire::encode(net, &shield.pt), Some([0xe1u8; 36])), MCPT_OK);
+        alice.apply_prepared(&shield);
+        let bob_addr = bob.private_address();
+        let bob_vpk = bob.viewing_pubkey();
+        let transfer = alice
+            .prepare_with_memos(PrivateDeltaMode::Transfer, ASSET_MSC, 40, Some(&bob_addr), Some(&bob_vpk), None)
+            .expect("transfer to bob");
+        assert_eq!(pool.apply_wire(&wire::encode(net, &transfer.pt), None), MCPT_OK);
+        alice.apply_prepared(&transfer);
+        assert_eq!(bob.scan_transfer(&shield.pt).unwrap(), 0);
+        assert_eq!(bob.scan_transfer(&transfer.pt).unwrap(), 1);
+        bob.sync_from_wal(&pool.snapshot()).expect("bob wal sync");
+        assert_eq!(bob.notes.len(), 1);
+        assert!(bob.notes[0].confirmed && !bob.notes[0].spent);
+        let orig_nf = crate::exit_recovery::note_nullifier(&bob, &bob.notes[0]);
+        assert!(!bob.canonical_nullifiers.contains(&orig_nf), "bob's note is not spent yet at this point");
+        // A replay spend of the same note, prepared from the pre-spend
+        // snapshot and paying Bob himself so its memo would credit him.
+        let bob_before_spend = bob.clone();
+        let replay = bob_before_spend
+            .prepare_with_memos(PrivateDeltaMode::Transfer, ASSET_MSC, 40, Some(&bob_addr), Some(&bob_vpk), None)
+            .expect("replay spend");
+        // Bob's genuine spend: 30 to Alice, 10 change back to Bob.
+        let alice_addr = alice.private_address();
+        let alice_vpk = alice.viewing_pubkey();
+        let spend = bob
+            .prepare_with_memos(PrivateDeltaMode::Transfer, ASSET_MSC, 30, Some(&alice_addr), Some(&alice_vpk), None)
+            .expect("bob spend");
+        assert_eq!(spend.pt.statement.nullifiers[0], replay.pt.statement.nullifiers[0], "both spends consume the same note (second input is a random dummy)");
+        assert_eq!(pool.apply_wire(&wire::encode(net, &spend.pt), None), MCPT_OK);
+        bob.apply_prepared(&spend);
+        bob.sync_from_wal(&pool.snapshot()).expect("bob wal sync after spend");
+        assert_eq!(bob.unspent_balance(ASSET_MSC), 10, "only the 10 change note stays spendable");
+        // Reload through the same serialization the encrypted file uses.
+        let text = bob.serialize_plaintext();
+        let mut reloaded = Wallet::parse_plaintext(&text).expect("reload wallet");
+        assert!(reloaded.canonical_nullifiers_known, "canonical knowledge must survive reload");
+        assert!(reloaded.canonical_nullifiers.contains(&orig_nf), "canonical spent set must survive reload");
+        assert_eq!(reloaded.canonical_leaf_len, reloaded.leaves.len());
+        let orig_idx = reloaded.notes.iter().position(|n| n.amount == 40).expect("original note present");
+        assert!(reloaded.notes[orig_idx].spent, "spent note must stay spent after reload");
+        assert_eq!(reloaded.unspent_balance(ASSET_MSC), 10);
+        assert!(
+            reloaded.prepare_unshield_exact_notes(ASSET_MSC, &[orig_idx], 40, reloaded.btc_key().unwrap().compressed_pubkey()).is_err(),
+            "reloaded wallet must refuse to re-spend the spent note"
+        );
+        // Scanning the replay must credit nothing.
+        let (notes_before, pending_before) = (reloaded.notes.len(), reloaded.pending_notes.len());
+        assert_eq!(reloaded.scan_transfer(&replay.pt).unwrap(), 0, "canonically spent replay must be refused after reload");
+        assert_eq!(reloaded.notes.len(), notes_before);
+        assert_eq!(reloaded.pending_notes.len(), pending_before);
+        assert_eq!(reloaded.unspent_balance(ASSET_MSC), 10);
+        // The canonical set, not the per-note flag, is authoritative: a
+        // file whose spent flag lagged the canonical set must still load
+        // with the note spent.
+        let mut lagged = reloaded.clone();
+        lagged.notes[orig_idx].spent = false;
+        let lagged = Wallet::parse_plaintext(&lagged.serialize_plaintext()).expect("reload lagged wallet");
+        assert!(lagged.notes.iter().find(|n| n.amount == 40).unwrap().spent, "canonical nullifier must re-mark the note spent on reload");
+        assert_eq!(lagged.unspent_balance(ASSET_MSC), 10);
+    }
+
+    /// Regression (Gemini B-2, PR #1044 follow-up): leaves grown by
+    /// `import_packet` are not canonical evidence, so scanning an
+    /// unfunded shield whose pair sits in those leaves must not confirm
+    /// it. On b3b5a04b any pair in `leaves` counted as canonical.
+    #[test]
+    fn regression_b2_import_packet_leaves_do_not_confirm_unfunded_shield() {
+        let net = LedgerNetwork::Regtest;
+        let mut alice = Wallet::generate(net);
+        let mut bob = Wallet::generate(net);
+        let mut pool = Pool::new(net);
+        let shield = alice
+            .prepare_with_memos(PrivateDeltaMode::Shield, ASSET_MSC, 100, None, None, None)
+            .expect("genuine shield");
+        assert_eq!(pool.apply_wire(&wire::encode(net, &shield.pt), Some([0xe2u8; 36])), MCPT_OK);
+        alice.apply_prepared(&shield);
+        bob.sync_from_wal(&pool.snapshot()).expect("bob canonical sync");
+        assert_eq!(bob.leaves.len(), 2);
+        assert_eq!(bob.canonical_leaf_len, 2);
+        let mut attacker = Wallet::generate(net);
+        attacker.leaves = shield.pt.statement.new_commitments.to_vec();
+        let bob_addr = bob.private_address();
+        let bob_vpk = bob.viewing_pubkey();
+        let forged = attacker
+            .prepare_with_memos(PrivateDeltaMode::Shield, ASSET_MSC, 1_000_000_000, Some(&bob_addr), Some(&bob_vpk), None)
+            .expect("unfunded shield");
+        assert_ne!(pool.apply_wire(&wire::encode(net, &forged.pt), None), MCPT_OK, "consensus must reject the unfunded shield");
+        // Import a small unrelated note whose packet tree happens to
+        // carry the forged pair as leaves 2..3. This grows `leaves`
+        // without any canonical evidence for the forged pair.
+        let salt = StarkDigest([42, 1, 2, 3, 4, 5, 6, 7]);
+        let small_cm = OutputNoteWitness { amount: 7, pk_hash: bob.stark_keypair().1, salt }
+            .commitment(net, ASSET_MSC)
+            .to_bytes();
+        let mut packet = format!(
+            "version=1\nnetwork={}\nasset={}\namount=7\nsalt={}\ncommitment={}\n",
+            net.tag_byte(),
+            ASSET_MSC,
+            hex::encode(&salt.to_bytes()),
+            hex::encode(&small_cm)
+        );
+        for leaf in shield.pt.statement.new_commitments.iter()
+            .chain(forged.pt.statement.new_commitments.iter())
+            .chain(std::iter::once(&small_cm))
+        {
+            packet.push_str(&format!("leaf={}\n", hex::encode(leaf)));
+        }
+        bob.import_packet(&packet).expect("import small note packet");
+        assert_eq!(bob.leaves.len(), 5, "import must grow leaves");
+        assert_eq!(bob.canonical_leaf_len, 2, "import_packet must not advance the canonical prefix");
+        assert_eq!(bob.notes.len(), 1);
+        assert!(!bob.notes[0].confirmed, "imported note starts unconfirmed");
+        assert_eq!(bob.scan_transfer(&forged.pt).unwrap(), 1, "memo is discovered, into quarantine only");
+        assert_eq!(bob.canonical_leaf_len, 2, "scan must not advance the canonical prefix");
+        assert_eq!(bob.notes.len(), 1, "unfunded shield must not enter spendable notes");
+        assert!(bob.notes.iter().all(|n| !n.confirmed), "no note may be confirmed by imported leaves");
+        assert_eq!(bob.pending_notes.len(), 1);
+        assert!(!bob.pending_notes[0].confirmed && !bob.pending_notes[0].spent);
+        assert_eq!(bob.pending_notes[0].amount, 1_000_000_000);
+        assert_eq!(bob.unspent_balance(ASSET_MSC), 7, "only the imported 7 may count, never the forged shield");
+    }
+
+    /// Regression (Gemini B-3, PR #1044 follow-up): `apply_prepared`
+    /// growing `leaves` must reindex pending (quarantined) notes by
+    /// their virtual index — pending-region notes shift, leaves-region
+    /// notes do not — rescans stay idempotent, the canonical prefix
+    /// does not move, and a later payment proven against the virtual
+    /// tree is still found.
+    #[test]
+    fn regression_b3_apply_prepared_reindexes_pending_and_later_payment_found() {
+        let net = LedgerNetwork::Regtest;
+        let mut alice = Wallet::generate(net);
+        let mut bob = Wallet::generate(net);
+        let mut pool = Pool::new(net);
+        let shield = alice
+            .prepare_with_memos(PrivateDeltaMode::Shield, ASSET_MSC, 100, None, None, None)
+            .expect("shield");
+        assert_eq!(pool.apply_wire(&wire::encode(net, &shield.pt), Some([0xe3u8; 36])), MCPT_OK);
+        alice.apply_prepared(&shield);
+        let bob_addr = bob.private_address();
+        let bob_vpk = bob.viewing_pubkey();
+        let transfer = alice
+            .prepare_with_memos(PrivateDeltaMode::Transfer, ASSET_MSC, 40, Some(&bob_addr), Some(&bob_vpk), None)
+            .expect("transfer to bob");
+        assert_eq!(pool.apply_wire(&wire::encode(net, &transfer.pt), None), MCPT_OK);
+        alice.apply_prepared(&transfer);
+        // Pending-region pending note: virtual leaf 2 (leaves is empty).
+        assert_eq!(bob.scan_transfer(&shield.pt).unwrap(), 0);
+        assert_eq!(bob.scan_transfer(&transfer.pt).unwrap(), 1);
+        assert_eq!(bob.pending_notes.len(), 1);
+        assert_eq!(bob.pending_notes[0].leaf, 2);
+        let own_shield = bob
+            .prepare_with_memos(PrivateDeltaMode::Shield, ASSET_MSC, 5, None, None, None)
+            .expect("bob own shield");
+        bob.apply_prepared(&own_shield);
+        assert_eq!(bob.leaves.len(), 2);
+        assert_eq!(bob.canonical_leaf_len, 0, "apply_prepared must not advance the canonical prefix");
+        assert_eq!(bob.pending_notes.len(), 1);
+        assert_eq!(bob.pending_notes[0].leaf, 4, "pending-region note must shift by the leaves growth (virtual index)");
+        assert_eq!(bob.scan_transfer(&transfer.pt).unwrap(), 0, "rescan after apply_prepared must be idempotent");
+        assert_eq!(bob.pending_notes.len(), 1, "rescan must not duplicate the pending note");
+        // A later payment proven against Bob's exact virtual tree
+        // (`leaves ++ pending_leaves`) is still discovered.
+        let mut carol = Wallet::generate(net);
+        carol.leaves = bob.leaves.iter().chain(bob.pending_leaves.iter()).copied().collect();
+        let later = carol
+            .prepare_with_memos(PrivateDeltaMode::Shield, ASSET_MSC, 9, Some(&bob_addr), Some(&bob_vpk), None)
+            .expect("later payment to bob");
+        assert_eq!(bob.scan_transfer(&later.pt).unwrap(), 1, "later payment against the virtual tree must be found");
+        assert_eq!(bob.pending_notes.len(), 2);
+        assert_eq!(bob.pending_notes[1].amount, 9);
+        assert_eq!(bob.pending_notes[1].leaf, 6);
+        // Leaves-region pending note: pair already in `leaves` beyond
+        // the canonical prefix. Growing `leaves` again must not shift it.
+        let mut bob2 = Wallet::from_seed_for_test(net, *bob.seed_bytes());
+        bob2.reconcile_chain_leaves(&shield.pt.statement.new_commitments.to_vec(), &[]);
+        assert_eq!(bob2.canonical_leaf_len, 2);
+        let salt = StarkDigest([43, 1, 2, 3, 4, 5, 6, 7]);
+        let small_cm = OutputNoteWitness { amount: 7, pk_hash: bob2.stark_keypair().1, salt }
+            .commitment(net, ASSET_MSC)
+            .to_bytes();
+        let mut packet = format!(
+            "version=1\nnetwork={}\nasset={}\namount=7\nsalt={}\ncommitment={}\n",
+            net.tag_byte(),
+            ASSET_MSC,
+            hex::encode(&salt.to_bytes()),
+            hex::encode(&small_cm)
+        );
+        for leaf in shield.pt.statement.new_commitments.iter()
+            .chain(transfer.pt.statement.new_commitments.iter())
+            .chain(std::iter::once(&small_cm))
+        {
+            packet.push_str(&format!("leaf={}\n", hex::encode(leaf)));
+        }
+        bob2.import_packet(&packet).expect("bob2 import");
+        assert_eq!(bob2.leaves.len(), 5);
+        assert_eq!(bob2.canonical_leaf_len, 2, "import must not advance the canonical prefix");
+        assert_eq!(bob2.scan_transfer(&transfer.pt).unwrap(), 1);
+        assert_eq!(bob2.pending_notes.len(), 1);
+        assert_eq!(bob2.pending_notes[0].leaf, 2, "leaves-region pending note uses its absolute leaf");
+        let own2 = bob2
+            .prepare_with_memos(PrivateDeltaMode::Shield, ASSET_MSC, 5, None, None, None)
+            .expect("bob2 own shield");
+        bob2.apply_prepared(&own2);
+        assert_eq!(bob2.leaves.len(), 7);
+        assert_eq!(bob2.canonical_leaf_len, 2, "apply_prepared must not advance the canonical prefix");
+        assert_eq!(bob2.pending_notes[0].leaf, 2, "leaves-region pending note must not shift when leaves grows");
+        assert_eq!(bob2.scan_transfer(&transfer.pt).unwrap(), 0, "rescan must stay idempotent for a leaves-region pending note");
+        assert_eq!(bob2.pending_notes.len(), 1, "rescan must not duplicate the leaves-region pending note");
     }
 }

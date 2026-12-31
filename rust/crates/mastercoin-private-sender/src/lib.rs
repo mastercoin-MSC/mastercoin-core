@@ -283,6 +283,29 @@ impl Wallet {
     pub(crate) fn nullifier_seen(&self, nf: &[u8; 32]) -> bool {
         self.canonical_nullifiers.contains(nf) || self.speculative_nullifiers.contains(nf)
     }
+    /// Mark any owned note whose nullifier is in the canonical spent set
+    /// as spent. Never clears `spent`: a locally/spend-scanned note stays
+    /// spent until canonical sync (`reconcile`/`sync_from_wal`) replaces
+    /// the set and recomputes flags. Used on reload and after
+    /// `import_packet`, where a note can arrive with `spent=false` even
+    /// though its spend is already canonical — trusting that flag alone
+    /// would resurrect a spent note after a restart.
+    pub(crate) fn refresh_spent_from_canonical(&mut self) {
+        if self.canonical_nullifiers.is_empty() {
+            return;
+        }
+        let nfs: Vec<[u8; 32]> = self
+            .notes
+            .iter()
+            .chain(self.pending_notes.iter())
+            .map(|n| exit_recovery::note_nullifier(self, n))
+            .collect();
+        for (n, nf) in self.notes.iter_mut().chain(self.pending_notes.iter_mut()).zip(nfs.iter()) {
+            if n.amount > 0 && self.canonical_nullifiers.contains(nf) {
+                n.spent = true;
+            }
+        }
+    }
     /// Length of the virtual scan tree `leaves ++ pending_leaves`.
     pub(crate) fn virtual_leaf_len(&self) -> usize {
         self.leaves.len() + self.pending_leaves.len()
@@ -355,9 +378,11 @@ impl Wallet {
             zeroize_bytes(&mut sb);
         }
         let mut s = String::new();
-        // v2 splits canonical replay state (rebuilt from the WAL, never
-        // persisted per-nullifier) from speculative state (persisted), and
-        // adds the pending quarantine. v1 files stay loadable below.
+        // v2 splits canonical replay state from speculative state and
+        // adds the pending quarantine. Canonical nullifiers persist as
+        // one concatenated blob (never one line per nullifier, see B-4)
+        // so a reload keeps canonical replay protection; v1 files stay
+        // loadable below.
         s.push_str("version=2\n");
         s.push_str(&format!("network={}\nseed={}\nshield_nonce={}\n", self.network.tag_byte(), hex::encode(&self.seed), self.shield_nonce));
         s.push_str(&format!("canonical_leaf_len={}\ncanon_nullifiers_known={}\n", self.canonical_leaf_len, self.canonical_nullifiers_known as u8));
@@ -444,7 +469,7 @@ impl Wallet {
         if canonical_leaf_len > leaves.len() { return Err("bad canonical leaf len".into()); }
         let terminal_drain_mode = (leaves.len() as u64) > NOTE_TREE_CAPACITY - 2;
         let mut seed_val = seed.ok_or("wallet missing seed")?;
-        let w = Wallet {
+        let mut w = Wallet {
             network: network.ok_or("wallet missing network")?,
             seed: seed_val,
             shield_nonce: nonce,
@@ -462,6 +487,11 @@ impl Wallet {
             pending_notes,
             scan_root_cache: None,
         };
+        // The persisted per-note `spent` flag can lag the canonical set
+        // (e.g. a note imported after its spend became canonical). The
+        // canonical set is authoritative on reload: never let a file
+        // with `spent=0` resurrect a canonically spent note.
+        w.refresh_spent_from_canonical();
         zeroize_bytes(&mut seed_val);
         Ok(w)
     }
@@ -914,7 +944,23 @@ impl Wallet {
     /// Advance wallet state for a prepared transfer. Call only when
     /// the built transaction will be submitted; there is no reorg
     /// tracking in this first sender.
-    pub(crate) fn reindex_pending_after_leaves_growth(&mut self, old_len: usize) { if self.leaves.len() > old_len { let d = self.leaves.len() - old_len; for n in &mut self.pending_notes { n.leaf = n.leaf.saturating_add(d); } self.scan_root_cache = None; } }
+    pub(crate) fn reindex_pending_after_leaves_growth(&mut self, old_len: usize) {
+        if self.leaves.len() > old_len {
+            let d = self.leaves.len() - old_len;
+            // A pending note's `leaf` is a virtual index into
+            // `leaves ++ pending_leaves`. Only notes pointing into the
+            // pending region (`leaf >= old_len`) shift when `leaves`
+            // grows; a pending note pointing into `leaves` itself (a
+            // pair already in `leaves` but beyond `canonical_leaf_len`)
+            // keeps its absolute leaf index.
+            for n in &mut self.pending_notes {
+                if n.leaf >= old_len {
+                    n.leaf = n.leaf.saturating_add(d);
+                }
+            }
+            self.scan_root_cache = None;
+        }
+    }
     pub fn apply_prepared(&mut self, p: &Prepared) {
         self.record_seen_transfer(&p.pt);
         for &i in &p.spent { self.notes[i].spent = true; }
@@ -959,9 +1005,18 @@ impl Wallet {
         Ok(s)
     }
     pub fn import_packet(&mut self, text: &str) -> SResult<()> {
-        let old_len = self.leaves.len(); let mut view = self.to_view_state()?;
+        let old_len = self.leaves.len();
+        let canonical_leaf_len = self.canonical_leaf_len;
+        let mut view = self.to_view_state()?;
         mastercoin_private_view::import_note_packet(&mut view, text, false)?;
-        self.apply_view_state(&view); self.reindex_pending_after_leaves_growth(old_len); Ok(())
+        self.apply_view_state(&view);
+        // Imported leaves are not canonical evidence: they must never
+        // advance the canonical prefix, or a later scan could treat an
+        // unfunded pair sitting in them as confirmed.
+        self.canonical_leaf_len = canonical_leaf_len;
+        self.refresh_spent_from_canonical();
+        self.reindex_pending_after_leaves_growth(old_len);
+        Ok(())
     }
 
     pub(crate) fn to_view_state(&self) -> SResult<mastercoin_private_view::PrivateViewState> {
