@@ -471,3 +471,49 @@ fn reincluded_omni_transaction_must_still_be_a_valid_omni_deposit() {
     server.join().unwrap();
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn clear_survives_restart_when_deposit_is_reincluded_far_above_cursor() {
+    let s = setup(6, 3000);
+    let node = &s.node;
+    node.set_deposit_height(2800);
+    let path = temp_state("wide-window");
+    let mut w = L1BridgeWatcher::new(
+        OmniRpcClient::new(node.addr.clone()),
+        s.watcher.pool_addr.clone(),
+        s.watcher.pool_admin_token_hex.clone(),
+        PEG_ADDR,
+        &[BTC_ASSET_ID],
+        6,
+    );
+    let old = "a".repeat(64);
+    w.record_minted_deposit(old, 400);
+    w.record_minted_deposit(key(), 450);
+    w.block_hashes.insert(400, block_hash(400, u64::MAX));
+    w.block_hashes.insert(500, block_hash(500, u64::MAX));
+    w.last_scanned_height = Some(500);
+    w.reversed_minted_txids.insert(key());
+    let mut w = w.with_state_file(&path).unwrap();
+
+    let locations = BTreeMap::from([(key(), 2800)]);
+    assert_eq!(w.reconcile_reorg_halt(&BTreeSet::new(), &locations).unwrap(), 1);
+    assert!(!w.payouts_halted());
+
+    let mut reloaded = load(&s, &path, 6);
+    assert!(!reloaded.payouts_halted(), "clear must survive restart");
+    assert_eq!(reloaded.last_scanned_height, Some(500));
+    assert_eq!(reloaded.block_hashes.get(&400), Some(&block_hash(400, u64::MAX)));
+    assert_eq!(reloaded.block_hashes.get(&500), Some(&block_hash(500, u64::MAX)));
+    assert_eq!(reloaded.minted_heights.get(&key()), Some(&2800));
+
+    // Scan only block 501 while the chain tip remains at 3000.
+    reloaded.min_confirmations = 3000 - 501 + 1;
+    reloaded.scan_and_mint_pegins(0).unwrap();
+    assert_eq!(reloaded.last_scanned_height, Some(501));
+    assert!(!reloaded.payouts_halted());
+    let again = load(&s, &path, 6);
+    assert!(!again.payouts_halted(), "catch-up scan must retain required mint hashes");
+    assert_eq!(again.block_hashes.get(&400), Some(&block_hash(400, u64::MAX)));
+
+    std::fs::remove_file(path).unwrap();
+}

@@ -1404,13 +1404,28 @@ impl L1BridgeWatcher {
         out
     }
 
-    fn prune_old_block_hashes(&mut self) {
-        while self.block_hashes.len() > MAX_TRACKED_BLOCK_HASHES {
-            if let Some(&oldest) = self.block_hashes.keys().next() {
-                self.block_hashes.remove(&oldest);
-            } else {
-                break;
-            }
+    fn prune_old_block_hashes(&mut self, height: u64) {
+        if self.block_hashes.len() <= MAX_TRACKED_BLOCK_HASHES {
+            return;
+        }
+        // While the cursor catches up with deposits re-included far ahead of
+        // it, retain hashes that are still required for those deposits.
+        let protected: BTreeSet<u64> = self
+            .minted_heights
+            .values()
+            .copied()
+            .filter(|&h| h > height || height - h < MAX_TRACKED_BLOCK_HASHES as u64)
+            .collect();
+        let excess = self.block_hashes.len() - MAX_TRACKED_BLOCK_HASHES;
+        let removable: Vec<u64> = self
+            .block_hashes
+            .keys()
+            .copied()
+            .filter(|h| *h != height && !protected.contains(h))
+            .take(excess)
+            .collect();
+        for h in removable {
+            self.block_hashes.remove(&h);
         }
     }
 
@@ -1772,8 +1787,49 @@ impl L1BridgeWatcher {
             hashes.retain(|&h, _| h >= window_floor);
         }
 
+        // A re-included deposit far above the cursor moves the retained
+        // window past the cursor. Keep the cursor and every mint hash the
+        // loader still requires, so clearing also survives a restart.
+        let mut lower_required: BTreeSet<u64> = cursor.into_iter().collect();
+        for &h in heights.values() {
+            let needed = match cursor {
+                None => true,
+                Some(c) if h > c => true,
+                Some(c) => c - h < MAX_TRACKED_BLOCK_HASHES as u64,
+            };
+            if needed {
+                lower_required.insert(h);
+            }
+        }
+        let mut extra: BTreeMap<u64, String> = BTreeMap::new();
+        for h in lower_required {
+            if !hashes.contains_key(&h) {
+                if h > tip {
+                    return Err(format!("bridge remains halted: deposit height {h} is above L1 tip {tip}"));
+                }
+                let v = match pinned.get(&h).or_else(|| cache.get(&h).map(|c| &c.0)) {
+                    Some(v) => v.clone(),
+                    None => match common {
+                        Some(c) if h <= c && self.block_hashes.contains_key(&h) => {
+                            self.block_hashes[&h].clone()
+                        }
+                        _ => self.rpc.get_block_hash(h)?,
+                    },
+                };
+                hashes.insert(h, v.clone());
+                extra.insert(h, v);
+            }
+        }
+
         if self.rpc.get_block_hash(tip)? != tip_hash {
             return Err("bridge remains halted: L1 chain changed during reconciliation".to_string());
+        }
+        for (&h, v) in &extra {
+            if self.rpc.get_block_hash(h)? != *v {
+                return Err(format!(
+                    "bridge remains halted: L1 block {h} changed during reconciliation"
+                ));
+            }
         }
         for (&h, v) in &pinned {
             if self.rpc.get_block_hash(h)? != *v {
@@ -2072,7 +2128,7 @@ impl L1BridgeWatcher {
             }
 
             self.block_hashes.insert(height, bhash);
-            self.prune_old_block_hashes();
+            self.prune_old_block_hashes(height);
             self.last_scanned_height = Some(height);
             self.save_state()?;
         }
