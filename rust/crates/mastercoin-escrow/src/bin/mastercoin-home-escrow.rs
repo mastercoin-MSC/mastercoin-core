@@ -14,10 +14,11 @@ use mastercoin_channel_escrow::{ArbiterRevocation, ArbiterSuretyProfile, SuretyA
 use mastercoin_escrow::btc_escrow::{
     build_btc_funding_tx, build_btc_refund_tx, build_btc_release_tx, check_spend_signer_policy,
     create_btc_escrow, create_btc_escrow_with_surety, ensure_surety_for_signers,
-    finalize_btc_refund, finalize_btc_release, recompute_escrow_id, reverify_stored_surety,
-    sign_btc_escrow_input,
-    tx_inputs_fully_signed, validate_btc_funding_tx, verify_arbiter_surety, verify_btc_spend,
+    finalize_btc_refund, finalize_btc_release, funding_prevout_for_input, recompute_escrow_id,
+    reverify_stored_surety, sign_btc_escrow_input, validate_btc_funding_tx,
+    verify_arbiter_surety, verify_btc_funding_tx, verify_btc_spend, verify_stored_surety_signatures,
     BtcEscrow, BtcEscrowState, BtcEscrowTerms, BtcFundingRef, BtcSettlement, BtcSpendKind,
+    FundingPrevOut,
 };
 use mastercoin_escrow::flow::txid_of;
 use mastercoin_tx::builder::{SpendingKind, UtxoInput};
@@ -59,22 +60,32 @@ fn print_usage() {
          \x20   --contractor-pubkey-file <f> --arbiter-pubkey-file <f>\n\
          \x20   --homeowner-address <a> --contractor-address <a> --amount-sats <n>\n\
          \x20   --refund-locktime <n> --job-digest <64hex> --out <escrow.json>\n\
+         \x20   --surety-profile-file <f> --trusted-insurer-pubkey-file <f>\n\
+         \x20   (--revocation-file <f> [...] | --no-revocations)\n\
          \x20 escrow-fund --escrow <f> --utxo <txid:vout:value:kind> [--utxo ...]\n\
          \x20   [--homeowner-key-file <f>] --change <a> [--fee-rate <n>] --out <escrow.json>\n\
+         \x20   --trusted-insurer-pubkey-file <f> (--revocation-file <f> [...] | --no-revocations)\n\
+         \x20   Import signed funding instead: --funding-tx-hex <hex> --utxo ... (per input)\n\
+         \x20   --prev-tx-hex <hex> [--prev-tx-hex <hex>] (previous tx per funding UTXO)\n\
          \x20 escrow-release --escrow <f> --signer-key-file <f> [--signer-key-file <f>]\n\
          \x20   [--fee-rate <n>] --out <escrow.json>\n\
          \x20 escrow-refund --escrow <f> --signer-key-file <f> [--signer-key-file <f>]\n\
          \x20   [--fee-rate <n>] --out <escrow.json>\n\
+         \x20   (arbiter-signed release/refund also needs --trusted-insurer-pubkey-file\n\
+         \x20    and --revocation-file/--no-revocations; cooperative spends do not)\n\
          \x20 escrow-verify-surety --escrow <f> --surety-profile-file <f>\n\
          \x20   --trusted-insurer-pubkey-file <f> [--trusted-insurer-pubkey-file <f>]\n\
-         \x20   [--revocation-file <f>] [--now-unix <n>] [--reserved-sats <n>] [--out <f>]\n\
+         \x20   (--revocation-file <f> [...] | --no-revocations)\n\
+         \x20   [--now-unix <n>] [--reserved-sats <n>] [--out <f>]\n\
          \x20 escrow-verify-spend --escrow <f> --tx-hex <hex> --kind release|refund\n\
-         \x20   [--trusted-insurer-pubkey-file <f>] [--revocation-file <f>] [--now-unix <n>]\n\
+         \x20   [--trusted-insurer-pubkey-file <f>] [--revocation-file <f> | --no-revocations] [--now-unix <n>]\n\
          \x20 escrow-decode --escrow <f> [--tx-hex <hex>]"
     );
 }
 
 // ------------------------------------------------------------ flag helpers
+
+const BOOL_FLAGS: &[&str] = &["--no-revocations"];
 
 fn parse_flags(args: &[String], allowed: &[&str]) -> Result<BTreeMap<String, Vec<String>>, String> {
     let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -83,6 +94,11 @@ fn parse_flags(args: &[String], allowed: &[&str]) -> Result<BTreeMap<String, Vec
         let key = args[i].as_str();
         if !key.starts_with("--") || !allowed.contains(&key) {
             return Err(format!("unknown option '{key}'"));
+        }
+        if BOOL_FLAGS.contains(&key) {
+            map.entry(key.to_string()).or_default().push("true".to_string());
+            i += 1;
+            continue;
         }
         if i + 1 >= args.len() {
             return Err(format!("option '{key}' requires a value"));
@@ -195,19 +211,41 @@ fn load_trusted_insurers(f: &BTreeMap<String, Vec<String>>) -> Result<Vec<[u8; 3
     Ok(out)
 }
 
+fn revocation_from_json(v: &Json) -> Result<ArbiterRevocation, String> {
+    let reason = v.u64_field("reason_code")?;
+    Ok(ArbiterRevocation {
+        arbiter_pubkey: hex33(&v.str_field("arbiter_pubkey")?, "arbiter_pubkey")?,
+        revoked_at_unix: v.u64_field("revoked_at_unix")?,
+        reason_code: u8::try_from(reason).map_err(|_| "field 'reason_code' is out of range for u8")?,
+        signer_pubkey: hex33(&v.str_field("signer_pubkey")?, "signer_pubkey")?,
+        signature: hex::decode(&v.str_field("signature_hex")?).map_err(|e| e.to_string())?,
+    })
+}
+
 fn load_revocations(f: &BTreeMap<String, Vec<String>>) -> Result<Vec<ArbiterRevocation>, String> {
     let mut out = Vec::new();
     for p in f.get("--revocation-file").cloned().unwrap_or_default() {
-        let json = read_file(&p)?;
-        out.push(ArbiterRevocation {
-            arbiter_pubkey: hex33(&json_str(&json, "arbiter_pubkey")?, "arbiter_pubkey")?,
-            revoked_at_unix: json_u64(&json, "revoked_at_unix")?,
-            reason_code: json_u64(&json, "reason_code")? as u8,
-            signer_pubkey: hex33(&json_str(&json, "signer_pubkey")?, "signer_pubkey")?,
-            signature: hex::decode(&json_str(&json, "signature_hex")?).map_err(|e| e.to_string())?,
-        });
+        let json = parse_json(&read_file(&p)?)?;
+        out.push(revocation_from_json(&json)?);
     }
     Ok(out)
+}
+
+/// Arbiter-dependent operations must consult an operator-supplied
+/// revocation source outside `escrow.json`: either one or more
+/// `--revocation-file`s, or an explicit `--no-revocations` assertion
+/// that the operator checked and found none. Missing source fails
+/// closed, so deleting revocations from `escrow.json` cannot make an
+/// arbiter operation pass.
+fn load_revocations_checked(
+    f: &BTreeMap<String, Vec<String>>,
+) -> Result<Vec<ArbiterRevocation>, String> {
+    let has_files = f.get("--revocation-file").map(|v| !v.is_empty()).unwrap_or(false);
+    let asserted_none = f.contains_key("--no-revocations");
+    if !has_files && !asserted_none {
+        return Err("missing operator-supplied revocation source: supply --revocation-file <f> (repeatable) or --no-revocations to assert the current revocation source was checked and has none for this arbiter".to_string());
+    }
+    load_revocations(f)
 }
 
 fn parse_now_reserved(f: &BTreeMap<String, Vec<String>>) -> Result<(u64, u64), String> {
@@ -226,66 +264,293 @@ fn now_unix_default() -> u64 {
         .unwrap_or(0)
 }
 
-// ------------------------------------------------- tiny JSON field readers
+// ------------------------------------------- strict JSON parser
+// Depth-aware, escape-aware, duplicate-key-rejecting JSON parser.
+// All escrow/profile/revocation files are read through it, and field
+// lookup only ever happens on a parsed object's own keys, so nested
+// content can never shadow top-level fields.
 
-fn json_str(json: &str, key: &str) -> Result<String, String> {
-    let pat = format!("\"{key}\"");
-    let start = json.find(&pat).ok_or_else(|| format!("missing field '{key}'"))?;
-    let rest = &json[start + pat.len()..];
-    let rest = rest.trim_start();
-    let rest = rest.strip_prefix(':').ok_or_else(|| format!("malformed field '{key}'"))?.trim_start();
-    if let Some(stripped) = rest.strip_prefix('"') {
-        let end = stripped.find('"').ok_or_else(|| format!("unterminated field '{key}'"))?;
-        Ok(stripped[..end].to_string())
-    } else if rest.starts_with("null") {
-        Err(format!("field '{key}' is null"))
-    } else {
-        // bare token (number/bool)
-        let end = rest.find(|c: char| c == ',' || c == '}').unwrap_or(rest.len());
-        Ok(rest[..end].trim().to_string())
-    }
+const MAX_JSON_DEPTH: usize = 32;
+
+#[derive(Debug, Clone, PartialEq)]
+enum Json {
+    Null,
+    Bool(bool),
+    Num(String),
+    Str(String),
+    Arr(Vec<Json>),
+    Obj(Vec<(String, Json)>),
 }
 
-fn json_str_opt(json: &str, key: &str) -> Option<String> {
-    json_str(json, key).ok()
-}
-
-fn json_u64(json: &str, key: &str) -> Result<u64, String> {
-    json_str(json, key)?.parse::<u64>().map_err(|_| format!("field '{key}' is not a u64"))
-}
-
-fn json_u32(json: &str, key: &str) -> Result<u32, String> {
-    let v = json_u64(json, key)?;
-    u32::try_from(v).map_err(|_| format!("field '{key}' is out of range for u32"))
-}
-
-fn json_bool(json: &str, key: &str) -> bool {
-    json_str(json, key).map(|v| v == "true").unwrap_or(false)
-}
-
-fn json_obj<'a>(json: &'a str, key: &str) -> Option<&'a str> {
-    let pat = format!("\"{key}\"");
-    let start = json.find(&pat)?;
-    let rest = &json[start + pat.len()..];
-    let colon = rest.find(':')?;
-    let rest = rest[colon + 1..].trim_start();
-    if !rest.starts_with('{') {
-        return None;
-    }
-    let mut depth = 0i32;
-    for (i, c) in rest.char_indices() {
-        match c {
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(&rest[..=i]);
-                }
-            }
-            _ => {}
+impl Json {
+    fn get(&self, key: &str) -> Option<&Json> {
+        match self {
+            Json::Obj(fields) => fields.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
         }
     }
-    None
+    fn req(&self, key: &str) -> Result<&Json, String> {
+        self.get(key).ok_or_else(|| format!("missing field '{key}'"))
+    }
+    fn str_field(&self, key: &str) -> Result<String, String> {
+        match self.req(key)? {
+            Json::Str(s) => Ok(s.clone()),
+            _ => Err(format!("field '{key}' must be a string")),
+        }
+    }
+    fn u64_field(&self, key: &str) -> Result<u64, String> {
+        match self.req(key)? {
+            Json::Num(n) => n
+                .parse::<u64>()
+                .map_err(|_| format!("field '{key}' is not a u64")),
+            _ => Err(format!("field '{key}' must be a number")),
+        }
+    }
+    fn u32_field(&self, key: &str) -> Result<u32, String> {
+        u32::try_from(self.u64_field(key)?)
+            .map_err(|_| format!("field '{key}' is out of range for u32"))
+    }
+    fn bool_field(&self, key: &str) -> Result<bool, String> {
+        match self.req(key)? {
+            Json::Bool(b) => Ok(*b),
+            _ => Err(format!("field '{key}' must be a boolean")),
+        }
+    }
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn ws(&mut self) {
+        while self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\n' | b'\r') {
+            self.pos += 1;
+        }
+    }
+    fn peek(&self) -> Result<u8, String> {
+        self.bytes.get(self.pos).copied().ok_or_else(|| "unexpected end of JSON".to_string())
+    }
+    fn expect(&mut self, b: u8) -> Result<(), String> {
+        self.ws();
+        if self.peek()? != b {
+            return Err(format!("expected '{}' at byte {}", b as char, self.pos));
+        }
+        self.pos += 1;
+        Ok(())
+    }
+    fn literal(&mut self, lit: &str) -> Result<(), String> {
+        if self.bytes[self.pos..].starts_with(lit.as_bytes()) {
+            self.pos += lit.len();
+            Ok(())
+        } else {
+            Err(format!("invalid literal at byte {}", self.pos))
+        }
+    }
+    fn hex4(&mut self) -> Result<u16, String> {
+        if self.pos + 4 > self.bytes.len() {
+            return Err("truncated \\u escape".to_string());
+        }
+        let s = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+            .map_err(|_| "invalid \\u escape".to_string())?;
+        let v = u16::from_str_radix(s, 16).map_err(|_| "invalid \\u escape".to_string())?;
+        self.pos += 4;
+        Ok(v)
+    }
+    fn string(&mut self) -> Result<String, String> {
+        if self.peek()? != b'"' {
+            return Err(format!("expected string at byte {}", self.pos));
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        loop {
+            let b = self.peek()?;
+            self.pos += 1;
+            match b {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    let e = self.peek()?;
+                    self.pos += 1;
+                    match e {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000C}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let hi = self.hex4()?;
+                            if (0xD800..0xDC00).contains(&hi) {
+                                if self.pos + 1 < self.bytes.len()
+                                    && self.bytes[self.pos] == b'\\'
+                                    && self.bytes[self.pos + 1] == b'u'
+                                {
+                                    self.pos += 2;
+                                    let lo = self.hex4()?;
+                                    if !(0xDC00..0xE000).contains(&lo) {
+                                        return Err("invalid low surrogate in \\u escape".to_string());
+                                    }
+                                    let cp = 0x1_0000u32
+                                        + (((hi as u32) - 0xD800) << 10)
+                                        + ((lo as u32) - 0xDC00);
+                                    out.push(char::from_u32(cp).ok_or("invalid unicode escape")?);
+                                } else {
+                                    return Err("lone high surrogate in \\u escape".to_string());
+                                }
+                            } else if (0xDC00..0xE000).contains(&hi) {
+                                return Err("lone low surrogate in \\u escape".to_string());
+                            } else {
+                                out.push(char::from_u32(hi as u32).ok_or("invalid unicode escape")?);
+                            }
+                        }
+                        _ => return Err("invalid escape in JSON string".to_string()),
+                    }
+                }
+                0x00..=0x1F => return Err("unescaped control character in JSON string".to_string()),
+                _ => {
+                    // Re-decode the full UTF-8 scalar starting here.
+                    let start = self.pos - 1;
+                    let len = if b < 0x80 { 1 } else if b >> 5 == 0b110 { 2 } else if b >> 4 == 0b1110 { 3 } else { 4 };
+                    if start + len > self.bytes.len() {
+                        return Err("truncated UTF-8 in JSON string".to_string());
+                    }
+                    let s = std::str::from_utf8(&self.bytes[start..start + len])
+                        .map_err(|_| "invalid UTF-8 in JSON string".to_string())?;
+                    out.push_str(s);
+                    self.pos = start + len;
+                }
+            }
+        }
+    }
+    fn number(&mut self) -> Result<Json, String> {
+        let start = self.pos;
+        if self.peek()? == b'-' {
+            self.pos += 1;
+        }
+        match self.peek()? {
+            b'0' => self.pos += 1,
+            b'1'..=b'9' => {
+                while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(format!("invalid number at byte {start}")),
+        }
+        if self.pos < self.bytes.len() && self.bytes[self.pos] == b'.' {
+            self.pos += 1;
+            if self.pos >= self.bytes.len() || !self.bytes[self.pos].is_ascii_digit() {
+                return Err("invalid number fraction".to_string());
+            }
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+        }
+        if self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b'e' | b'E') {
+            self.pos += 1;
+            if self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b'+' | b'-') {
+                self.pos += 1;
+            }
+            if self.pos >= self.bytes.len() || !self.bytes[self.pos].is_ascii_digit() {
+                return Err("invalid number exponent".to_string());
+            }
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+        }
+        Ok(Json::Num(
+            std::str::from_utf8(&self.bytes[start..self.pos])
+                .map_err(|_| "invalid number".to_string())?
+                .to_string(),
+        ))
+    }
+    fn value(&mut self, depth: usize) -> Result<Json, String> {
+        if depth > MAX_JSON_DEPTH {
+            return Err("JSON nesting exceeds maximum depth".to_string());
+        }
+        self.ws();
+        match self.peek()? {
+            b'{' => {
+                self.pos += 1;
+                let mut fields: Vec<(String, Json)> = Vec::new();
+                self.ws();
+                if self.peek()? == b'}' {
+                    self.pos += 1;
+                    return Ok(Json::Obj(fields));
+                }
+                loop {
+                    self.ws();
+                    let key = self.string()?;
+                    if fields.iter().any(|(k, _)| *k == key) {
+                        return Err(format!("duplicate JSON key '{key}'"));
+                    }
+                    self.expect(b':')?;
+                    let val = self.value(depth + 1)?;
+                    fields.push((key, val));
+                    self.ws();
+                    match self.peek()? {
+                        b',' => self.pos += 1,
+                        b'}' => {
+                            self.pos += 1;
+                            return Ok(Json::Obj(fields));
+                        }
+                        _ => return Err("expected ',' or '}' in JSON object".to_string()),
+                    }
+                }
+            }
+            b'[' => {
+                self.pos += 1;
+                let mut items = Vec::new();
+                self.ws();
+                if self.peek()? == b']' {
+                    self.pos += 1;
+                    return Ok(Json::Arr(items));
+                }
+                loop {
+                    items.push(self.value(depth + 1)?);
+                    self.ws();
+                    match self.peek()? {
+                        b',' => self.pos += 1,
+                        b']' => {
+                            self.pos += 1;
+                            return Ok(Json::Arr(items));
+                        }
+                        _ => return Err("expected ',' or ']' in JSON array".to_string()),
+                    }
+                }
+            }
+            b'"' => Ok(Json::Str(self.string()?)),
+            b't' => {
+                self.literal("true")?;
+                Ok(Json::Bool(true))
+            }
+            b'f' => {
+                self.literal("false")?;
+                Ok(Json::Bool(false))
+            }
+            b'n' => {
+                self.literal("null")?;
+                Ok(Json::Null)
+            }
+            b'-' | b'0'..=b'9' => self.number(),
+            _ => Err(format!("unexpected character in JSON at byte {}", self.pos)),
+        }
+    }
+}
+
+fn parse_json(text: &str) -> Result<Json, String> {
+    let mut p = JsonParser { bytes: text.as_bytes(), pos: 0 };
+    let v = p.value(0)?;
+    p.ws();
+    if p.pos != p.bytes.len() {
+        return Err("trailing data after JSON value".to_string());
+    }
+    if !matches!(v, Json::Obj(_)) {
+        return Err("top-level JSON value must be an object".to_string());
+    }
+    Ok(v)
 }
 
 // ---------------------------------------------------------- escrow file IO
@@ -296,123 +561,126 @@ fn escrow_state_json(e: &BtcEscrow) -> String {
     e.to_public_json()
 }
 
-fn parse_surety_profile_json(json: &str) -> Result<ArbiterSuretyProfile, String> {
-    let bond_address = match json_str(json, "bond_address") {
-        Ok(v) if v != "null" => Some(v),
-        _ => None,
+fn bond_ceiling_field(v: &Json) -> Result<u64, String> {
+    v.u64_field("bond_ceiling_sats")
+        .or_else(|_| v.u64_field("bond_ceiling_atomic"))
+}
+
+fn parse_surety_profile_json(json: &Json) -> Result<ArbiterSuretyProfile, String> {
+    let bond_address = match json.req("bond_address")? {
+        Json::Null => None,
+        Json::Str(s) => Some(s.clone()),
+        _ => return Err("field 'bond_address' must be a string or null".to_string()),
     };
+    let version_raw = json.u64_field("version")?;
+    let version = u8::try_from(version_raw).map_err(|_| "field 'version' is out of range for u8")?;
+    let fee_raw = json.u64_field("fee_bps")?;
     Ok(ArbiterSuretyProfile {
-        version: json_u64(json, "version").unwrap_or(1) as u8,
-        arbiter_pubkey: hex33(&json_str(json, "arbiter_pubkey")?, "arbiter_pubkey")?,
-        fee_bps: json_u64(json, "fee_bps").unwrap_or(0) as u16,
-        bond_ceiling_atomic: json_u64(json, "bond_ceiling_sats")
-            .or_else(|_| json_u64(json, "bond_ceiling_atomic"))?,
+        version,
+        arbiter_pubkey: hex33(&json.str_field("arbiter_pubkey")?, "arbiter_pubkey")?,
+        fee_bps: u16::try_from(fee_raw).map_err(|_| "field 'fee_bps' is out of range for u16")?,
+        bond_ceiling_atomic: bond_ceiling_field(json)?,
         bond_address,
         attestation: SuretyAttestation {
-            version: json_u64(json, "version").unwrap_or(1) as u8,
-            arbiter_pubkey: hex33(&json_str(json, "arbiter_pubkey")?, "arbiter_pubkey")?,
-            insurer_pubkey: hex33(&json_str(json, "insurer_pubkey")?, "insurer_pubkey")?,
-            bond_ceiling_atomic: json_u64(json, "bond_ceiling_sats")
-                .or_else(|_| json_u64(json, "bond_ceiling_atomic"))?,
-            attestation_ref: hex32(&json_str(json, "attestation_ref")?, "attestation_ref")?,
-            valid_from_unix: json_u64(json, "valid_from_unix")?,
-            valid_until_unix: json_u64(json, "valid_until_unix")?,
-            insurer_signature: hex::decode(&json_str(json, "insurer_signature_hex")?)
+            version,
+            arbiter_pubkey: hex33(&json.str_field("arbiter_pubkey")?, "arbiter_pubkey")?,
+            insurer_pubkey: hex33(&json.str_field("insurer_pubkey")?, "insurer_pubkey")?,
+            bond_ceiling_atomic: bond_ceiling_field(json)?,
+            attestation_ref: hex32(&json.str_field("attestation_ref")?, "attestation_ref")?,
+            valid_from_unix: json.u64_field("valid_from_unix")?,
+            valid_until_unix: json.u64_field("valid_until_unix")?,
+            insurer_signature: hex::decode(&json.str_field("insurer_signature_hex")?)
                 .map_err(|e| e.to_string())?,
-            arbiter_signature: hex::decode(&json_str(json, "arbiter_signature_hex")?)
+            arbiter_signature: hex::decode(&json.str_field("arbiter_signature_hex")?)
                 .map_err(|e| e.to_string())?,
         },
-        revoked: json_bool(json, "revoked"),
-        profile_signature: hex::decode(&json_str(json, "profile_signature_hex")?)
+        revoked: json.bool_field("revoked")?,
+        profile_signature: hex::decode(&json.str_field("profile_signature_hex")?)
             .map_err(|e| e.to_string())?,
     })
 }
 
-fn parse_revocations_array(json: &str) -> Result<Vec<ArbiterRevocation>, String> {
-    let Some(start) = json.find("\"arbiter_revocations\"") else { return Ok(Vec::new()) };
-    let rest = &json[start..];
-    let Some(bracket) = rest.find('[') else { return Ok(Vec::new()) };
-    let rest = &rest[bracket + 1..];
-    let mut out = Vec::new();
-    let mut depth = 0i32;
-    let mut obj_start: Option<usize> = None;
-    for (i, c) in rest.char_indices() {
-        match c {
-            '{' => {
-                if depth == 0 { obj_start = Some(i); }
-                depth += 1;
-            }
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    if let Some(s) = obj_start.take() {
-                        let obj = &rest[s..=i];
-                        out.push(ArbiterRevocation {
-                            arbiter_pubkey: hex33(&json_str(obj, "arbiter_pubkey")?, "arbiter_pubkey")?,
-                            revoked_at_unix: json_u64(obj, "revoked_at_unix")?,
-                            reason_code: json_u64(obj, "reason_code")? as u8,
-                            signer_pubkey: hex33(&json_str(obj, "signer_pubkey")?, "signer_pubkey")?,
-                            signature: hex::decode(&json_str(obj, "signature_hex")?).map_err(|e| e.to_string())?,
-                        });
-                    }
-                }
-            }
-            ']' if depth == 0 => break,
-            _ => {}
-        }
+fn parse_revocations_array(json: &Json) -> Result<Vec<ArbiterRevocation>, String> {
+    match json.get("arbiter_revocations") {
+        None => Ok(Vec::new()),
+        Some(Json::Arr(items)) => items.iter().map(revocation_from_json).collect(),
+        Some(_) => Err("field 'arbiter_revocations' must be an array".to_string()),
     }
-    Ok(out)
 }
 
 fn load_escrow(path: &str) -> Result<BtcEscrow, String> {
-    let json = read_file(path)?;
-    let net_s = json_str(&json, "network")?;
+    let json = parse_json(&read_file(path)?)?;
+    let net_s = json.str_field("network")?;
     let network = parse_network(&net_s)?;
     let terms = BtcEscrowTerms {
         network,
-        homeowner_pubkey: hex33(&json_str(&json, "homeowner_pubkey")?, "homeowner_pubkey")?,
-        contractor_pubkey: hex33(&json_str(&json, "contractor_pubkey")?, "contractor_pubkey")?,
-        arbiter_pubkey: hex33(&json_str(&json, "arbiter_pubkey")?, "arbiter_pubkey")?,
-        homeowner_address: Address::parse(&json_str(&json, "homeowner_address")?)
+        homeowner_pubkey: hex33(&json.str_field("homeowner_pubkey")?, "homeowner_pubkey")?,
+        contractor_pubkey: hex33(&json.str_field("contractor_pubkey")?, "contractor_pubkey")?,
+        arbiter_pubkey: hex33(&json.str_field("arbiter_pubkey")?, "arbiter_pubkey")?,
+        homeowner_address: Address::parse(&json.str_field("homeowner_address")?)
             .map_err(|e| e.to_string())?,
-        contractor_address: Address::parse(&json_str(&json, "contractor_address")?)
+        contractor_address: Address::parse(&json.str_field("contractor_address")?)
             .map_err(|e| e.to_string())?,
-        amount_sats: json_u64(&json, "amount_sats")?,
-        refund_locktime: json_u32(&json, "refund_locktime")?,
-        job_digest: hex32(&json_str(&json, "job_digest")?, "job_digest")?,
+        amount_sats: json.u64_field("amount_sats")?,
+        refund_locktime: json.u32_field("refund_locktime")?,
+        job_digest: hex32(&json.str_field("job_digest")?, "job_digest")?,
     };
     let mut escrow = create_btc_escrow(terms)?;
-    if let Some(p) = json_obj(&json, "arbiter_surety_profile") {
-        let profile = parse_surety_profile_json(p)?;
-        escrow.arbiter_surety = Some(mastercoin_escrow::btc_escrow::BtcSuretyRef {
-            attestation_ref: profile.attestation.attestation_ref,
-            valid_until_unix: profile.attestation.valid_until_unix,
-            bond_ceiling_sats: profile.bond_ceiling_atomic,
-        });
-        escrow.arbiter_surety_profile = Some(profile);
-        escrow.escrow_id = recompute_escrow_id(&escrow);
+    match json.req("arbiter_surety_profile")? {
+        Json::Null => {}
+        Json::Obj(_) => {
+            let profile = parse_surety_profile_json(json.req("arbiter_surety_profile")?)?;
+            escrow.arbiter_surety_profile = Some(profile);
+            escrow.escrow_id = recompute_escrow_id(&escrow);
+        }
+        _ => return Err("field 'arbiter_surety_profile' must be an object or null".to_string()),
+    }
+    match json.req("arbiter_surety")? {
+        Json::Null => {}
+        Json::Obj(_) => {
+            let s = json.req("arbiter_surety")?;
+            escrow.arbiter_surety = Some(mastercoin_escrow::btc_escrow::BtcSuretyRef {
+                attestation_ref: hex32(&s.str_field("attestation_ref")?, "attestation_ref")?,
+                valid_until_unix: s.u64_field("valid_until_unix")?,
+                bond_ceiling_sats: s.u64_field("bond_ceiling_sats")?,
+            });
+        }
+        _ => return Err("field 'arbiter_surety' must be an object or null".to_string()),
     }
     escrow.arbiter_revocations = parse_revocations_array(&json)?;
-    // Escrow ID binds payout addresses and surety evidence.
-    if let Ok(stored) = json_str(&json, "escrow_id") {
-        if stored != escrow.escrow_id_hex() {
-            return Err("escrow_id does not match committed terms (payout addresses / surety evidence were substituted)".to_string());
+    // Stored surety evidence must be authentic: profile, attestation
+    // and every stored revocation signature are verified on load, so
+    // even cooperative operations reject forged stored surety data.
+    mastercoin_escrow::btc_escrow::verify_stored_surety_signatures(&escrow)?;
+    // Escrow ID binds payout addresses and the full surety profile.
+    let stored = json.str_field("escrow_id")?;
+    if stored != escrow.escrow_id_hex() {
+        return Err("escrow_id does not match committed terms (payout addresses / surety evidence were substituted)".to_string());
+    }
+    match json.req("funding")? {
+        Json::Null => {}
+        Json::Obj(_) => {
+            let f = json.req("funding")?;
+            escrow.funding = Some(BtcFundingRef {
+                outpoint: OutPoint::from_display_hex(&f.str_field("txid")?, f.u32_field("vout")?)
+                    .map_err(|e| e.to_string())?,
+                value_sats: f.u64_field("value_sats")?,
+            });
         }
+        _ => return Err("field 'funding' must be an object or null".to_string()),
     }
-    if let Some(f) = json_obj(&json, "funding") {
-        escrow.funding = Some(BtcFundingRef {
-            outpoint: OutPoint::from_display_hex(&json_str(f, "txid")?, json_u32(f, "vout")?)
-                .map_err(|e| e.to_string())?,
-            value_sats: json_u64(f, "value_sats")?,
-        });
+    match json.req("settlement")? {
+        Json::Null => {}
+        Json::Obj(_) => {
+            let s = json.req("settlement")?;
+            escrow.settlement = Some(BtcSettlement {
+                txid: s.str_field("txid")?,
+                kind: s.str_field("kind")?,
+            });
+        }
+        _ => return Err("field 'settlement' must be an object or null".to_string()),
     }
-    if let Some(s) = json_obj(&json, "settlement") {
-        escrow.settlement = Some(BtcSettlement {
-            txid: json_str(s, "txid")?,
-            kind: json_str(s, "kind")?,
-        });
-    }
-    let state_s = json_str(&json, "state")?;
+    let state_s = json.str_field("state")?;
     let parsed = BtcEscrowState::parse(&state_s)?;
     match parsed {
         BtcEscrowState::Disputed | BtcEscrowState::Ruled => {
@@ -466,7 +734,7 @@ fn cmd_create(args: &[String]) -> Result<(), String> {
         "--arbiter-pubkey-file", "--homeowner-address", "--contractor-address",
         "--amount-sats", "--refund-locktime", "--job-digest", "--out",
         "--surety-profile-file", "--trusted-insurer-pubkey-file", "--trusted-insurer-pubkey",
-        "--revocation-file", "--now-unix", "--reserved-sats",
+        "--revocation-file", "--no-revocations", "--now-unix", "--reserved-sats",
     ])?;
     let network = parse_network(req(&f, "--network")?)?;
     if network == Network::Mainnet {
@@ -475,7 +743,7 @@ fn cmd_create(args: &[String]) -> Result<(), String> {
     // Every newly created escrow requires arbiter surety in its terms.
     let profile = load_surety_profile(req(&f, "--surety-profile-file")?)?;
     let trusted = load_trusted_insurers(&f)?;
-    let revocations = load_revocations(&f)?;
+    let revocations = load_revocations_checked(&f)?;
     let (now, reserved) = parse_now_reserved(&f)?;
     let terms = BtcEscrowTerms {
         network,
@@ -497,28 +765,91 @@ fn cmd_create(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn funding_prevouts_from_prev_txs(
+    f: &BTreeMap<String, Vec<String>>,
+    specs: &[String],
+) -> Result<Vec<FundingPrevOut>, String> {
+    if specs.is_empty() {
+        return Err("at least one --utxo is required with --funding-tx-hex (the funding transaction must reference the supplied funding UTXOs)".to_string());
+    }
+    let prev_hexes = f.get("--prev-tx-hex").cloned().unwrap_or_default();
+    if prev_hexes.is_empty() {
+        return Err("at least one --prev-tx-hex is required with --funding-tx-hex (previous transactions are required to verify funding input signatures)".to_string());
+    }
+    let mut prev_txs = Vec::new();
+    for h in &prev_hexes {
+        let raw = hex::decode(h).map_err(|e| e.to_string())?;
+        prev_txs.push(Transaction::deserialize(&raw).map_err(|e| e.to_string())?);
+    }
+    let mut out = Vec::new();
+    for s in specs {
+        let utxo = parse_utxo(s, None)?;
+        let prev = prev_txs
+            .iter()
+            .find(|t| mastercoin_escrow::flow::txid_of(t) == utxo.outpoint.txid)
+            .ok_or_else(|| {
+                format!(
+                    "no --prev-tx-hex supplied for funding UTXO {}:{}",
+                    utxo.outpoint.display_txid(),
+                    utxo.outpoint.vout
+                )
+            })?;
+        let prev_out = prev
+            .outputs
+            .get(utxo.outpoint.vout as usize)
+            .ok_or_else(|| "previous transaction has no output at the funding UTXO vout".to_string())?;
+        if prev_out.value != utxo.value_sats {
+            return Err(format!(
+                "supplied UTXO value {} does not match previous transaction output value {}",
+                utxo.value_sats, prev_out.value
+            ));
+        }
+        // The supplied kind must match the actual previous script type.
+        let spk = &prev_out.script_pubkey;
+        let kind_ok = match utxo.kind {
+            SpendingKind::P2pkh => spk.len() == 25 && spk[0] == 0x76 && spk[1] == 0xa9,
+            SpendingKind::P2wpkh => spk.len() == 22 && spk[0] == 0x00 && spk[1] == 0x14,
+            SpendingKind::P2shP2wpkh => spk.len() == 23 && spk[0] == 0xa9 && spk[1] == 0x14,
+            SpendingKind::P2tr => spk.len() == 34 && spk[0] == 0x51 && spk[1] == 0x20,
+        };
+        if !kind_ok {
+            return Err("supplied UTXO kind does not match the previous transaction output script type".to_string());
+        }
+        out.push(FundingPrevOut {
+            outpoint: utxo.outpoint.clone(),
+            value_sats: prev_out.value,
+            script_pubkey: prev_out.script_pubkey.clone(),
+        });
+    }
+    Ok(out)
+}
+
 fn cmd_fund(args: &[String]) -> Result<(), String> {
     let f = parse_flags(args, &[
         "--escrow", "--utxo", "--homeowner-key-file", "--change", "--fee-rate", "--out",
-        "--funding-tx-hex", "--trusted-insurer-pubkey-file", "--trusted-insurer-pubkey",
-        "--revocation-file", "--now-unix", "--reserved-sats",
+        "--funding-tx-hex", "--prev-tx-hex", "--trusted-insurer-pubkey-file", "--trusted-insurer-pubkey",
+        "--revocation-file", "--no-revocations", "--now-unix", "--reserved-sats",
     ])?;
     let mut escrow = load_escrow(req(&f, "--escrow")?)?;
     if escrow.state != BtcEscrowState::Created || escrow.funding.is_some() {
         return Err(format!("funding is only allowed from created state (current: {})", escrow.state.as_str()));
     }
-    // Re-verify full stored surety evidence from caller-supplied trust.
+    // Re-verify full stored surety evidence from caller-supplied trust
+    // and an operator-supplied revocation source outside escrow.json.
     let trusted = load_trusted_insurers(&f)?;
-    let revocations = load_revocations(&f)?;
+    let revocations = load_revocations_checked(&f)?;
     let (now, reserved) = parse_now_reserved(&f)?;
     reverify_stored_surety(&escrow, &trusted, &revocations, now, reserved)?;
     if let Some(tx_hex) = opt(&f, "--funding-tx-hex") {
         // Externally signed funding: only the final serialization can
-        // yield the real outpoint, so validate and persist from it.
+        // yield the real outpoint, so validate and persist from it —
+        // after verifying every input signature against the previous
+        // transactions supplied with --prev-tx-hex.
         let raw = hex::decode(tx_hex).map_err(|e| e.to_string())?;
         let tx = Transaction::deserialize(&raw).map_err(|e| e.to_string())?;
-        tx_inputs_fully_signed(&tx)?;
-        let validated = validate_btc_funding_tx(&tx, &escrow)?;
+        let specs = f.get("--utxo").cloned().unwrap_or_default();
+        let prevouts = funding_prevouts_from_prev_txs(&f, &specs)?;
+        let validated = verify_btc_funding_tx(&tx, &escrow, &prevouts)?;
         escrow.mark_funded(validated.clone())?;
         write_file(req(&f, "--out")?, &escrow_state_json(&escrow))?;
         println!(
@@ -543,20 +874,27 @@ fn cmd_fund(args: &[String]) -> Result<(), String> {
     }
     let change = Address::parse(req(&f, "--change")?).map_err(|e| e.to_string())?;
     let fee_rate: u64 = opt(&f, "--fee-rate").unwrap_or("5").parse().map_err(|_| "bad --fee-rate")?;
+    let inputs_for_verify = inputs.clone();
     let res = build_btc_funding_tx(&escrow, inputs, change, fee_rate)?;
     if !res.signed {
         // Unsigned txid changes once an external wallet signs, so the
         // unsigned outpoint must never be persisted. Emit the raw tx
         // only; the caller signs it and re-runs with --funding-tx-hex.
         println!(
-            "{{\"escrow_id\":\"{}\",\"txid\":\"{}\",\"raw_tx_hex\":\"{}\",\"signed\":false,\"funding_persisted\":false,\"escrow_outpoint\":null,\"fee_sats\":{},\"change_sats\":{},\"escrow_value_sats\":{},\"homeowner_address\":\"{}\",\"contractor_address\":\"{}\",\"note\":\"sign externally, then re-run escrow-fund with --funding-tx-hex <signed-hex> --out <escrow.json>\"}}",
+            "{{\"escrow_id\":\"{}\",\"txid\":\"{}\",\"raw_tx_hex\":\"{}\",\"signed\":false,\"funding_persisted\":false,\"escrow_outpoint\":null,\"fee_sats\":{},\"change_sats\":{},\"escrow_value_sats\":{},\"homeowner_address\":\"{}\",\"contractor_address\":\"{}\",\"note\":\"sign externally, then re-run escrow-fund with --funding-tx-hex <signed-hex> --utxo <txid:vout:value:kind> (repeatable) --prev-tx-hex <previous-tx-hex> (repeatable) --out <escrow.json>\"}}",
             escrow.escrow_id_hex(), res.tx.txid_hex(), hex::encode(&res.tx.serialize()),
             res.fee_sats, res.change_sats, res.escrow_value_sats,
             escrow.terms.homeowner_address.encode(), escrow.terms.contractor_address.encode()
         );
         return Ok(());
     }
-    let validated = validate_btc_funding_tx(&res.tx, &escrow)?;
+    // Locally signed funding is verified the same way as imported
+    // funding before anything is persisted.
+    let prevouts: Vec<FundingPrevOut> = inputs_for_verify
+        .iter()
+        .map(funding_prevout_for_input)
+        .collect::<Result<_, _>>()?;
+    let validated = verify_btc_funding_tx(&res.tx, &escrow, &prevouts)?;
     escrow.mark_funded(validated)?;
     write_file(req(&f, "--out")?, &escrow_state_json(&escrow))?;
     println!(
@@ -576,7 +914,7 @@ fn spend_common(
     let f = parse_flags(args, &[
         "--escrow", "--signer-key-file", "--fee-rate", "--out",
         "--trusted-insurer-pubkey-file", "--trusted-insurer-pubkey",
-        "--revocation-file", "--now-unix", "--reserved-sats",
+        "--revocation-file", "--no-revocations", "--now-unix", "--reserved-sats",
     ])?;
     let mut escrow = load_escrow(req(&f, "--escrow")?)?;
     if escrow.state != BtcEscrowState::Funded {
@@ -616,10 +954,14 @@ fn spend_common(
     // available even if surety has expired.
     if signer_pubkeys.contains(&escrow.terms.arbiter_pubkey) {
         let trusted = load_trusted_insurers(&f)?;
-        let revocations = load_revocations(&f)?;
+        let revocations = load_revocations_checked(&f)?;
         let (now, reserved) = parse_now_reserved(&f)?;
         let _ = reserved;
         reverify_stored_surety(&escrow, &trusted, &revocations, now, 0)?;
+    } else {
+        // Cooperative homeowner+contractor spends stay available after
+        // surety expiry, but forged stored surety data is rejected.
+        verify_stored_surety_signatures(&escrow)?;
     }
     let tx = if is_refund {
         finalize_btc_refund(&escrow, &draft, &sigs, None)?
@@ -660,13 +1002,14 @@ fn cmd_refund(args: &[String]) -> Result<(), String> {
 }
 
 fn load_surety_profile(path: &str) -> Result<ArbiterSuretyProfile, String> {
-    parse_surety_profile_json(&read_file(path)?)
+    parse_surety_profile_json(&parse_json(&read_file(path)?)?)
 }
 
 fn cmd_verify_surety(args: &[String]) -> Result<(), String> {
     let f = parse_flags(args, &[
         "--escrow", "--surety-profile-file", "--now-unix", "--reserved-sats",
-        "--trusted-insurer-pubkey-file", "--trusted-insurer-pubkey", "--revocation-file", "--out",
+        "--trusted-insurer-pubkey-file", "--trusted-insurer-pubkey", "--revocation-file",
+        "--no-revocations", "--out",
     ])?;
     let mut escrow = load_escrow(req(&f, "--escrow")?)?;
     let profile = load_surety_profile(req(&f, "--surety-profile-file")?)?;
@@ -674,7 +1017,7 @@ fn cmd_verify_surety(args: &[String]) -> Result<(), String> {
         return Err("surety profile arbiter_pubkey does not match escrow arbiter".to_string());
     }
     let trusted = load_trusted_insurers(&f)?;
-    let revocations = load_revocations(&f)?;
+    let revocations = load_revocations_checked(&f)?;
     let (now, reserved) = parse_now_reserved(&f)?;
     let surety = verify_arbiter_surety(&profile, escrow.terms.amount_sats, now, reserved, &trusted, &revocations)?;
     escrow.arbiter_surety = Some(surety);
@@ -699,7 +1042,8 @@ fn cmd_verify_surety(args: &[String]) -> Result<(), String> {
 fn cmd_verify_spend(args: &[String]) -> Result<(), String> {
     let f = parse_flags(args, &[
         "--escrow", "--tx-hex", "--kind",
-        "--trusted-insurer-pubkey-file", "--trusted-insurer-pubkey", "--revocation-file", "--now-unix",
+        "--trusted-insurer-pubkey-file", "--trusted-insurer-pubkey", "--revocation-file",
+        "--no-revocations", "--now-unix",
     ])?;
     let escrow = load_escrow(req(&f, "--escrow")?)?;
     let kind = match req(&f, "--kind")? {
@@ -715,9 +1059,11 @@ fn cmd_verify_spend(args: &[String]) -> Result<(), String> {
     // without the arbiter remain valid even after surety expiry.
     if signers.contains(&escrow.terms.arbiter_pubkey) {
         let trusted = load_trusted_insurers(&f)?;
-        let revocations = load_revocations(&f)?;
+        let revocations = load_revocations_checked(&f)?;
         let (now, _) = parse_now_reserved(&f)?;
         ensure_surety_for_signers(&escrow, &signers, &trusted, &revocations, now)?;
+    } else {
+        ensure_surety_for_signers(&escrow, &signers, &[], &[], 0)?;
     }
     println!(
         "{{\"valid\":true,\"escrow_id\":\"{}\",\"kind\":\"{}\",\"txid\":\"{}\",\"signers\":{}}}",
@@ -770,7 +1116,144 @@ fn cmd_decode(args: &[String]) -> Result<(), String> {
         }
         return Ok(());
     }
-    let _ = json_str_opt;
     println!("{}", escrow.to_public_json());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mastercoin_escrow::btc_escrow::surety_profile_json;
+
+    #[test]
+    fn strict_json_escapes_duplicates_and_shadowing() {
+        let v = parse_json(r#"{"s":"a\"b\\c\ndA😀"}"#).unwrap();
+        assert_eq!(v.str_field("s").unwrap(), "a\"b\\c\ndA\u{1F600}");
+        assert!(parse_json(r#"{"a":1,"a":2}"#).is_err());
+        assert!(parse_json(r#"{"a":{"b":1,"b":2}}"#).is_err());
+        let v = parse_json(r#"{"arbiter_surety_profile":{"escrow_id":"nested"},"escrow_id":"top"}"#).unwrap();
+        assert_eq!(v.str_field("escrow_id").unwrap(), "top");
+        assert_eq!(
+            v.req("arbiter_surety_profile").unwrap().str_field("escrow_id").unwrap(),
+            "nested"
+        );
+        assert!(parse_json(r#"{"a":1} extra"#).is_err());
+        assert!(parse_json("{\"a\":\"x\ny\"}").is_err());
+        let deep = format!("{{\"a\":{}1{}}}", "[".repeat(40), "]".repeat(40));
+        assert!(parse_json(&deep).is_err());
+        let v = parse_json(r#"{"n":"5"}"#).unwrap();
+        assert!(v.u64_field("n").is_err());
+    }
+
+    #[test]
+    fn cli_json_round_trip_through_special_characters() {
+        let profile = ArbiterSuretyProfile {
+            version: 1,
+            arbiter_pubkey: [2u8; 33],
+            fee_bps: 10,
+            bond_ceiling_atomic: 500_000,
+            bond_address: Some("x\"y\\z\nw\tA".to_string()),
+            attestation: SuretyAttestation {
+                version: 1,
+                arbiter_pubkey: [2u8; 33],
+                insurer_pubkey: [3u8; 33],
+                bond_ceiling_atomic: 500_000,
+                attestation_ref: [9u8; 32],
+                valid_from_unix: 10,
+                valid_until_unix: 20,
+                insurer_signature: vec![0x30, 0x00],
+                arbiter_signature: vec![0x30, 0x01],
+            },
+            revoked: false,
+            profile_signature: vec![0x30, 0x02],
+        };
+        let text = surety_profile_json(&profile);
+        let parsed = parse_json(&text).unwrap();
+        let back = parse_surety_profile_json(&parsed).unwrap();
+        assert_eq!(back, profile);
+        let escaped = text.replace('x', "\\u0078");
+        let parsed2 = parse_json(&escaped).unwrap();
+        assert_eq!(parse_surety_profile_json(&parsed2).unwrap().bond_address, profile.bond_address);
+    }
+
+    #[test]
+    fn cli_create_round_trip_through_json_escapes() {
+        use mastercoin_wire::address::Address as WAddress;
+        let dir = std::env::temp_dir().join(format!(
+            "mastercoin_home_escrow_cli_test_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, text: &str| -> String {
+            let p = dir.join(name);
+            std::fs::write(&p, text).unwrap();
+            p.to_string_lossy().into_owned()
+        };
+        let key = |seed: u8| {
+            let mut b = [0u8; 32];
+            b[31] = seed;
+            SecretKey::from_bytes(b, Network::Regtest).unwrap()
+        };
+        let (homeowner, contractor, arbiter, insurer) = (key(11), key(22), key(33), key(44));
+        let now = 1_700_000_000u64;
+        let bond = WAddress::p2pkh_from_pubkey(&arbiter.compressed_pubkey(), Network::Regtest).encode();
+        let profile = mastercoin_channel_escrow::issue_profile(
+            &arbiter, &insurer, 0, 1_000_000, Some(bond.clone()), [9u8; 32], now - 10, now + 100_000,
+        )
+        .unwrap();
+        // Encode the bond address's first character as a \u escape in
+        // the profile file: the strict parser must decode it back to
+        // the exact signed string or the profile signature would fail.
+        let escaped_bond = format!("\\u{:04x}{}", bond.as_bytes()[0], &bond[1..]);
+        let profile_text =
+            mastercoin_escrow::btc_escrow::surety_profile_json(&profile).replace(&bond, &escaped_bond);
+        let args: Vec<String> = [
+            "--network", "regtest",
+            "--homeowner-pubkey-file", &write("h.pk", &hex::encode(&homeowner.compressed_pubkey())),
+            "--contractor-pubkey-file", &write("c.pk", &hex::encode(&contractor.compressed_pubkey())),
+            "--arbiter-pubkey-file", &write("a.pk", &hex::encode(&arbiter.compressed_pubkey())),
+            "--homeowner-address", &WAddress::p2pkh_from_pubkey(&homeowner.compressed_pubkey(), Network::Regtest).encode(),
+            "--contractor-address", &WAddress::p2pkh_from_pubkey(&contractor.compressed_pubkey(), Network::Regtest).encode(),
+            "--amount-sats", "100000",
+            "--refund-locktime", "500000",
+            "--job-digest", &hex::encode(&[7u8; 32]),
+            "--surety-profile-file", &write("profile.json", &profile_text),
+            "--trusted-insurer-pubkey-file", &write("i.pk", &hex::encode(&insurer.compressed_pubkey())),
+            "--no-revocations",
+            "--now-unix", &now.to_string(),
+            "--out", &dir.join("escrow.json").to_string_lossy(),
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        cmd_create(&args).unwrap();
+        let escrow = load_escrow(&dir.join("escrow.json").to_string_lossy()).unwrap();
+        assert_eq!(
+            escrow.arbiter_surety_profile.unwrap().bond_address.as_deref(),
+            Some(bond.as_str())
+        );
+        // Funding without an external revocation source fails closed.
+        let fund_args: Vec<String> = [
+            "--escrow", &dir.join("escrow.json").to_string_lossy(),
+            "--utxo", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:0:200000:p2pkh",
+            "--change", &WAddress::p2pkh_from_pubkey(&homeowner.compressed_pubkey(), Network::Regtest).encode(),
+            "--trusted-insurer-pubkey-file", &write("i2.pk", &hex::encode(&insurer.compressed_pubkey())),
+            "--now-unix", &now.to_string(),
+            "--out", &dir.join("funded.json").to_string_lossy(),
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let err = cmd_fund(&fund_args).unwrap_err();
+        assert!(err.contains("revocation source"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn revocation_source_is_required_for_arbiter_operations() {
+        let mut f = BTreeMap::new();
+        assert!(load_revocations_checked(&f).is_err());
+        f.insert("--no-revocations".to_string(), vec!["true".to_string()]);
+        assert_eq!(load_revocations_checked(&f).unwrap().len(), 0);
+    }
 }

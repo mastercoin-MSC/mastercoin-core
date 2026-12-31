@@ -12,8 +12,11 @@ use mastercoin_channel_escrow::{
     verify_arbiter_eligible, ArbiterRegistry, ArbiterRevocation, ArbiterSuretyProfile,
 };
 use mastercoin_tx::builder::{SpendingKind, UtxoInput};
-use mastercoin_tx::crypto::SecretKey;
-use mastercoin_tx::sighash::{sign_p2pkh_input, sign_p2sh_p2wpkh_input, sign_p2tr_keypath_input, PrevOut};
+use mastercoin_tx::crypto::{verify_bip340_schnorr, verify_ecdsa_der, verify_ecdsa_der_sec1, SecretKey};
+use mastercoin_tx::sighash::{
+    bip341_keypath_sighash, sign_p2pkh_input, sign_p2sh_p2wpkh_input, sign_p2tr_keypath_input,
+    try_bip143_p2wpkh_sighash, try_legacy_p2pkh_sighash, PrevOut,
+};
 use mastercoin_wire::address::{Address, Network};
 use mastercoin_wire::dust::{get_dust_threshold, DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB};
 use mastercoin_wire::hash::sha256;
@@ -52,6 +55,9 @@ pub fn ensure_state_transition(from: BtcEscrowState, to: BtcEscrowState) -> Resu
     }
 }
 
+/// Superficial non-emptiness check only. It does NOT verify any
+/// signature and must never be used to persist funding; use
+/// [`verify_btc_funding_tx_inputs`] for that.
 pub fn tx_inputs_fully_signed(tx: &Transaction) -> Result<(), String> {
     if tx.inputs.is_empty() {
         return Err("transaction has no inputs".to_string());
@@ -80,11 +86,37 @@ fn ensure_address_network(addr: &Address, network: Network) -> Result<(), String
     if addr.network == Network::Mainnet {
         return Err("mainnet address is refused for the home-services BTC escrow demo".to_string());
     }
-    if addr.network != network {
+    // Witness HRPs distinguish testnet/signet (`tb`) from regtest (`bcrt`),
+    // so witness addresses must match exactly. Base58 P2PKH/P2SH share
+    // the non-mainnet prefixes 0x6f/0xc4 across testnet, signet and
+    // regtest (see subscriptions::networks_compatible_for_address), so
+    // any non-mainnet Base58 address is compatible with any non-mainnet
+    // escrow network. Mainnet is already rejected above.
+    if addr.is_witness() && addr.network != network {
         return Err(format!(
             "address network {:?} does not match escrow network {:?}",
             addr.network, network
         ));
+    }
+    Ok(())
+}
+
+/// Validate an optional surety `bond_address`: when present it must be
+/// a canonical, non-mainnet Bitcoin address. Free-form strings (which
+/// could break JSON round-trips or smuggle control characters) are
+/// rejected.
+pub fn validate_bond_address(bond_address: &Option<String>) -> Result<(), String> {
+    let Some(addr) = bond_address else { return Ok(()) };
+    if addr.is_empty() || addr.len() > 128 {
+        return Err("bond_address must be 1..=128 bytes".to_string());
+    }
+    let parsed = Address::parse(addr)
+        .map_err(|e| format!("bond_address is not a valid Bitcoin address: {e}"))?;
+    if parsed.network == Network::Mainnet {
+        return Err("bond_address must not be a mainnet address".to_string());
+    }
+    if parsed.encode() != *addr {
+        return Err("bond_address is not in canonical encoded form".to_string());
     }
     Ok(())
 }
@@ -207,10 +239,26 @@ pub struct BtcSuretyRef {
 }
 
 /// Full signed surety evidence as JSON (never a bare "valid" flag).
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 pub fn surety_profile_json(p: &ArbiterSuretyProfile) -> String {
     let bond = match &p.bond_address {
         None => "null".to_string(),
-        Some(a) => format!("\"{}\"", a.replace('\\', "\\\\").replace('"', "\\\"")),
+        Some(a) => format!("\"{}\"", json_escape(a)),
     };
     format!(
         "{{\"version\":{},\"arbiter_pubkey\":\"{}\",\"insurer_pubkey\":\"{}\",\"fee_bps\":{},\"bond_ceiling_sats\":{},\"bond_address\":{},\"attestation_ref\":\"{}\",\"valid_from_unix\":{},\"valid_until_unix\":{},\"insurer_signature_hex\":\"{}\",\"arbiter_signature_hex\":\"{}\",\"revoked\":{},\"profile_signature_hex\":\"{}\"}}",
@@ -376,11 +424,37 @@ fn derive_escrow_id_with_surety(
     data.extend_from_slice(&(contractor_spk.len() as u32).to_be_bytes());
     data.extend_from_slice(&contractor_spk);
     if let Some(p) = profile {
-        data.extend_from_slice(&p.attestation.insurer_pubkey);
-        data.extend_from_slice(&p.attestation.attestation_ref);
+        // Bind the full signed profile, not a summary: every field the
+        // profile carries (bond address, fee, signatures, revoked flag)
+        // must change the escrow ID when substituted.
+        fn push_bytes(data: &mut Vec<u8>, bytes: &[u8]) {
+            data.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+            data.extend_from_slice(bytes);
+        }
+        data.push(p.version);
+        data.extend_from_slice(&p.arbiter_pubkey);
+        data.extend_from_slice(&p.fee_bps.to_be_bytes());
         data.extend_from_slice(&p.bond_ceiling_atomic.to_be_bytes());
+        match &p.bond_address {
+            None => data.push(0x00),
+            Some(a) => {
+                data.push(0x01);
+                push_bytes(&mut data, a.as_bytes());
+            }
+        }
+        data.push(p.revoked as u8);
+        push_bytes(&mut data, &p.profile_signature);
+        data.push(p.attestation.version);
+        data.extend_from_slice(&p.attestation.arbiter_pubkey);
+        data.extend_from_slice(&p.attestation.insurer_pubkey);
+        data.extend_from_slice(&p.attestation.bond_ceiling_atomic.to_be_bytes());
+        data.extend_from_slice(&p.attestation.attestation_ref);
         data.extend_from_slice(&p.attestation.valid_from_unix.to_be_bytes());
         data.extend_from_slice(&p.attestation.valid_until_unix.to_be_bytes());
+        push_bytes(&mut data, &p.attestation.insurer_signature);
+        push_bytes(&mut data, &p.attestation.arbiter_signature);
+        // Domain-separate the surety section from the terms section.
+        data.extend_from_slice(b"mastercoin-home-escrow-surety-v2");
     }
     sha256(&data)
 }
@@ -435,6 +509,10 @@ pub fn create_btc_escrow_with_surety(
         trusted_insurers,
         revocations,
     )?;
+    if let Some(bond) = &profile.bond_address {
+        let parsed = Address::parse(bond).map_err(|e| e.to_string())?;
+        ensure_address_network(&parsed, terms.network)?;
+    }
     let escrow_script = terms.validate_and_script()?;
     let escrow_id = derive_escrow_id_with_surety(&escrow_script, &terms, Some(&profile));
     Ok(BtcEscrow {
@@ -479,10 +557,55 @@ fn enforce_revocations(
 ) -> Result<(), String> {
     for rev in revocations {
         if rev.arbiter_pubkey != profile.arbiter_pubkey {
-            continue;
+            return Err(
+                "revocation arbiter_pubkey does not match the surety profile arbiter; revocation source is invalid for this escrow"
+                    .to_string(),
+            );
         }
         rev.verify(profile).map_err(|e| e.to_string())?;
         return Err("arbiter is revoked by signed ArbiterRevocation data".to_string());
+    }
+    Ok(())
+}
+
+/// Verify every signature on the surety evidence stored in an escrow
+/// file: the profile signature, both attestation signatures (via
+/// `verify_profile_signature`), the bond-address form, consistency of
+/// the stored summary, and every stored revocation signature. This
+/// checks authenticity only — expiry and revocation status are
+/// eligibility questions handled by [`reverify_stored_surety`], so a
+/// cooperative spend after expiry still passes this check while a
+/// forged or malformed profile/revocation never does.
+pub fn verify_stored_surety_signatures(escrow: &BtcEscrow) -> Result<(), String> {
+    let Some(profile) = &escrow.arbiter_surety_profile else {
+        if escrow.arbiter_surety.is_some() {
+            return Err("escrow has a surety summary without stored surety profile evidence".to_string());
+        }
+        if !escrow.arbiter_revocations.is_empty() {
+            return Err("escrow stores revocations without stored surety profile evidence".to_string());
+        }
+        return Ok(());
+    };
+    if profile.arbiter_pubkey != escrow.terms.arbiter_pubkey {
+        return Err("stored surety arbiter_pubkey does not match escrow arbiter".to_string());
+    }
+    profile.verify_profile_signature().map_err(|e| e.to_string())?;
+    validate_bond_address(&profile.bond_address)?;
+    let summary = escrow
+        .arbiter_surety
+        .as_ref()
+        .ok_or_else(|| "escrow stores a surety profile without its surety summary".to_string())?;
+    if summary.attestation_ref != profile.attestation.attestation_ref
+        || summary.valid_until_unix != profile.attestation.valid_until_unix
+        || summary.bond_ceiling_sats != profile.bond_ceiling_atomic
+    {
+        return Err("stored surety summary does not match the stored surety profile".to_string());
+    }
+    for rev in &escrow.arbiter_revocations {
+        if rev.arbiter_pubkey != profile.arbiter_pubkey {
+            return Err("stored revocation arbiter_pubkey does not match escrow arbiter".to_string());
+        }
+        rev.verify(profile).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -504,6 +627,7 @@ pub fn verify_arbiter_surety(
         return Err("arbiter pubkey must be non-zero".to_string());
     }
     ensure_trusted_insurer(profile, trusted_insurers)?;
+    validate_bond_address(&profile.bond_address)?;
     enforce_revocations(profile, revocations)?;
     verify_arbiter_eligible(profile, escrow_amount_sats, now_unix).map_err(|e| e.to_string())?;
     let next = already_reserved_sats
@@ -561,6 +685,9 @@ pub fn ensure_surety_for_signers(
     revocations: &[ArbiterRevocation],
     now_unix: u64,
 ) -> Result<(), String> {
+    // Cooperative paths skip eligibility (expiry/trust), but never
+    // skip authenticity: forged stored surety data is always rejected.
+    verify_stored_surety_signatures(escrow)?;
     if signers.contains(&escrow.terms.arbiter_pubkey) {
         reverify_stored_surety(escrow, trusted_insurers, revocations, now_unix, 0)?;
     }
@@ -846,6 +973,266 @@ pub fn validate_btc_funding_tx(tx: &Transaction, escrow: &BtcEscrow) -> Result<B
         }
     }
     found.ok_or_else(|| "funding tx has no output to the escrow P2SH address".to_string())
+}
+
+/// Previous-output data for one funding input, obtained from the
+/// previous transaction (or derived from the signing key for locally
+/// built funding). This is the anchor signature verification needs:
+/// without the real previous scriptPubKey and value, a signature
+/// cannot be checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FundingPrevOut {
+    pub outpoint: OutPoint,
+    pub value_sats: u64,
+    pub script_pubkey: Vec<u8>,
+}
+
+/// Derive the previous-output record for a locally known UTXO input.
+/// Requires the signing key so the scriptPubKey can be reconstructed.
+pub fn funding_prevout_for_input(input: &UtxoInput) -> Result<FundingPrevOut, String> {
+    let sk = input
+        .secret_key
+        .as_ref()
+        .ok_or_else(|| "funding input has no secret key to derive its previous scriptPubKey".to_string())?;
+    let spk = match input.kind {
+        SpendingKind::P2pkh => mastercoin_wire::script::p2pkh_script_pubkey(
+            &mastercoin_wire::hash::hash160(&sk.sec1_pubkey_bytes()),
+        ),
+        SpendingKind::P2shP2wpkh => mastercoin_wire::script::p2sh_script_pubkey(
+            &mastercoin_wire::hash::hash160(&mastercoin_wire::script::p2sh_p2wpkh_redeem_script(
+                &mastercoin_wire::hash::hash160(&sk.compressed_pubkey()),
+            )),
+        ),
+        SpendingKind::P2wpkh => mastercoin_wire::script::p2wpkh_script_pubkey(
+            &mastercoin_wire::hash::hash160(&sk.compressed_pubkey()),
+        ),
+        SpendingKind::P2tr => {
+            mastercoin_wire::script::p2tr_script_pubkey(&sk.taproot_output_xonly())
+        }
+    };
+    Ok(FundingPrevOut {
+        outpoint: input.outpoint.clone(),
+        value_sats: input.value_sats,
+        script_pubkey: spk,
+    })
+}
+
+fn parse_script_pushes(script: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < script.len() {
+        let op = script[i];
+        i += 1;
+        let (len, hdr) = match op {
+            0x00 => (0usize, 0usize),
+            0x01..=0x4b => (op as usize, 0usize),
+            0x4c => {
+                if i >= script.len() {
+                    return Err("truncated PUSHDATA1 in script_sig".to_string());
+                }
+                (script[i] as usize, 1usize)
+            }
+            0x4d => {
+                if i + 1 >= script.len() {
+                    return Err("truncated PUSHDATA2 in script_sig".to_string());
+                }
+                (u16::from_le_bytes([script[i], script[i + 1]]) as usize, 2usize)
+            }
+            _ => return Err(format!("unsupported opcode 0x{op:02x} in script_sig (pushes only)")),
+        };
+        i += hdr;
+        if i + len > script.len() {
+            return Err("truncated push in script_sig".to_string());
+        }
+        out.push(script[i..i + len].to_vec());
+        i += len;
+    }
+    Ok(out)
+}
+
+fn check_ecdsa_sig_with_hashtype(sig_push: &[u8]) -> Result<&[u8], String> {
+    let Some((last, der)) = sig_push.split_last() else {
+        return Err("empty signature".to_string());
+    };
+    if *last != 0x01 {
+        return Err("only SIGHASH_ALL (0x01) funding signatures are accepted".to_string());
+    }
+    if der.is_empty() {
+        return Err("empty DER signature".to_string());
+    }
+    Ok(der)
+}
+
+/// Cryptographically verify every funding input against its previous
+/// output. The transaction must reference exactly the supplied
+/// previous outpoints (no extra, missing or duplicate inputs), and
+/// each input must carry a valid signature for the previous
+/// scriptPubKey: legacy P2PKH, native P2WPKH, P2SH-P2WPKH (a bare
+/// redeem script without a witness signature is rejected), or P2TR
+/// key-path. Dummy scripts, partial signatures and wrong signatures
+/// are all rejected.
+pub fn verify_btc_funding_tx_inputs(
+    tx: &Transaction,
+    prevouts: &[FundingPrevOut],
+) -> Result<(), String> {
+    if tx.inputs.is_empty() {
+        return Err("transaction has no inputs".to_string());
+    }
+    if prevouts.len() != tx.inputs.len() {
+        return Err(format!(
+            "funding transaction has {} inputs but {} previous outputs were supplied; previous-transaction/UTXO information for every funding input is required",
+            tx.inputs.len(),
+            prevouts.len()
+        ));
+    }
+    // Align prevouts to transaction input order; reject duplicates.
+    let mut aligned: Vec<&FundingPrevOut> = Vec::with_capacity(tx.inputs.len());
+    for (i, inp) in tx.inputs.iter().enumerate() {
+        if tx.inputs[..i].iter().any(|p| p.previous_output == inp.previous_output) {
+            return Err(format!("duplicate funding input outpoint at input {i}"));
+        }
+        let prev = prevouts
+            .iter()
+            .find(|p| p.outpoint == inp.previous_output)
+            .ok_or_else(|| {
+                format!(
+                    "funding input {i} does not reference a supplied funding UTXO ({}:{})",
+                    inp.previous_output.display_txid(),
+                    inp.previous_output.vout
+                )
+            })?;
+        if prev.value_sats == 0 || prev.value_sats > MAX_MONEY_SATS {
+            return Err(format!("previous output value out of range at input {i}"));
+        }
+        aligned.push(prev);
+    }
+    let bip341_prevouts: Vec<PrevOut> = aligned
+        .iter()
+        .map(|p| PrevOut { value_sats: p.value_sats, script_pubkey: p.script_pubkey.clone() })
+        .collect();
+
+    for (i, inp) in tx.inputs.iter().enumerate() {
+        let prev = aligned[i];
+        let spk = prev.script_pubkey.as_slice();
+        let is_p2pkh = spk.len() == 25 && spk[0] == 0x76 && spk[1] == 0xa9 && spk[2] == 0x14 && spk[23] == 0x88 && spk[24] == 0xac;
+        let is_p2sh = spk.len() == 23 && spk[0] == 0xa9 && spk[1] == 0x14 && spk[22] == 0x87;
+        let is_p2wpkh = spk.len() == 22 && spk[0] == 0x00 && spk[1] == 0x14;
+        let is_p2tr = spk.len() == 34 && spk[0] == 0x51 && spk[1] == 0x20;
+        if is_p2pkh {
+            if !inp.witness.is_empty() {
+                return Err(format!("P2PKH funding input {i} must not carry a witness"));
+            }
+            let pushes = parse_script_pushes(&inp.script_sig)
+                .map_err(|e| format!("funding input {i}: {e}"))?;
+            if pushes.len() != 2 {
+                return Err(format!("P2PKH funding input {i} must have exactly <sig> <pubkey> in script_sig"));
+            }
+            let der = check_ecdsa_sig_with_hashtype(&pushes[0])?;
+            let pubkey = &pushes[1];
+            if pubkey.len() != 33 && pubkey.len() != 65 {
+                return Err(format!("P2PKH funding input {i} pubkey must be 33 or 65 bytes"));
+            }
+            let mut pkh = [0u8; 20];
+            pkh.copy_from_slice(&spk[3..23]);
+            if mastercoin_wire::hash::hash160(pubkey) != pkh {
+                return Err(format!("P2PKH funding input {i} pubkey does not match the previous output"));
+            }
+            let sighash = try_legacy_p2pkh_sighash(tx, i, &pkh)?;
+            let ok = verify_ecdsa_der_sec1(pubkey, &sighash, der)
+                .map_err(|e| format!("funding input {i}: {e}"))?;
+            if !ok {
+                return Err(format!("P2PKH funding input {i} signature verification failed"));
+            }
+        } else if is_p2wpkh || is_p2sh {
+            // Shared BIP-143 verification; P2SH must be P2SH-P2WPKH.
+            let pkh = if is_p2wpkh {
+                let mut h = [0u8; 20];
+                h.copy_from_slice(&spk[2..22]);
+                h
+            } else {
+                if inp.witness.is_empty() {
+                    return Err(format!(
+                        "P2SH-P2WPKH funding input {i} has no witness signature (a redeem script alone is not a signature)"
+                    ));
+                }
+                let pushes = parse_script_pushes(&inp.script_sig)
+                    .map_err(|e| format!("funding input {i}: {e}"))?;
+                if pushes.len() != 1 || pushes[0].len() != 22 || pushes[0][0] != 0x00 || pushes[0][1] != 0x14 {
+                    return Err(format!("P2SH funding input {i} script_sig must be exactly the 22-byte P2WPKH redeem script"));
+                }
+                let redeem = &pushes[0];
+                if mastercoin_wire::hash::hash160(redeem) != <[u8; 20]>::try_from(&spk[2..22]).unwrap() {
+                    return Err(format!("P2SH funding input {i} redeem script does not match the previous output"));
+                }
+                let mut h = [0u8; 20];
+                h.copy_from_slice(&redeem[2..22]);
+                h
+            };
+            if is_p2wpkh && !inp.script_sig.is_empty() {
+                return Err(format!("P2WPKH funding input {i} must have an empty script_sig"));
+            }
+            if inp.witness.len() != 2 {
+                return Err(format!("SegWit funding input {i} must have exactly <sig> <pubkey> in its witness (partial signatures are rejected)"));
+            }
+            let der = check_ecdsa_sig_with_hashtype(&inp.witness[0])?;
+            if inp.witness[1].len() != 33 {
+                return Err(format!("SegWit funding input {i} pubkey must be a 33-byte compressed key"));
+            }
+            let mut pubkey = [0u8; 33];
+            pubkey.copy_from_slice(&inp.witness[1]);
+            if mastercoin_wire::hash::hash160(&pubkey) != pkh {
+                return Err(format!("SegWit funding input {i} pubkey does not match the previous output"));
+            }
+            let sighash = try_bip143_p2wpkh_sighash(tx, i, &pkh, prev.value_sats)?;
+            let ok = verify_ecdsa_der(&pubkey, &sighash, der)
+                .map_err(|e| format!("funding input {i}: {e}"))?;
+            if !ok {
+                return Err(format!("SegWit funding input {i} signature verification failed"));
+            }
+        } else if is_p2tr {
+            if !inp.script_sig.is_empty() {
+                return Err(format!("P2TR funding input {i} must have an empty script_sig"));
+            }
+            if inp.witness.len() != 1 {
+                return Err(format!("P2TR funding input {i} must have exactly one key-path Schnorr signature in its witness"));
+            }
+            let sig = &inp.witness[0];
+            let sig64: &[u8] = if sig.len() == 64 {
+                &sig[..]
+            } else if sig.len() == 65 && sig[64] == 0x00 {
+                &sig[..64]
+            } else {
+                return Err(format!("P2TR funding input {i} signature must be 64 bytes (or 65 with SIGHASH_DEFAULT)"));
+            };
+            let mut sig_arr = [0u8; 64];
+            sig_arr.copy_from_slice(sig64);
+            let mut xonly = [0u8; 32];
+            xonly.copy_from_slice(&spk[2..34]);
+            let sighash = bip341_keypath_sighash(tx, i, &bip341_prevouts)?;
+            let ok = verify_bip340_schnorr(&xonly, &sighash, &sig_arr)
+                .map_err(|e| format!("funding input {i}: {e}"))?;
+            if !ok {
+                return Err(format!("P2TR funding input {i} signature verification failed"));
+            }
+        } else {
+            return Err(format!(
+                "funding input {i} previous output script type is not supported (only P2PKH, P2WPKH, P2SH-P2WPKH and P2TR key-path)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate a funding transaction and cryptographically verify its
+/// inputs before its outpoint may be persisted as `Funded`.
+pub fn verify_btc_funding_tx(
+    tx: &Transaction,
+    escrow: &BtcEscrow,
+    prevouts: &[FundingPrevOut],
+) -> Result<BtcFundingRef, String> {
+    let funding = validate_btc_funding_tx(tx, escrow)?;
+    verify_btc_funding_tx_inputs(tx, prevouts)?;
+    Ok(funding)
 }
 
 // ---------------------------------------------------------------- spends
@@ -1495,15 +1882,39 @@ mod tests {
     }
 
     #[test]
-    fn payout_network_must_match_escrow_network_exactly() {
+    fn payout_network_base58_shared_witness_exact() {
         let f = fixture(Network::Regtest);
+        // Base58 P2PKH/P2SH share 0x6f/0xc4 across testnet/signet/regtest:
+        // a testnet-encoded Base58 payout is accepted on regtest (and the
+        // regtest-encoded address parses back as testnet yet still works).
         let mut terms = f.escrow.terms.clone();
         terms.contractor_address =
             Address::p2pkh_from_pubkey(&f.contractor.compressed_pubkey(), Network::Testnet);
-        assert!(create_btc_escrow(terms).is_err());
+        assert!(create_btc_escrow(terms).is_ok());
+        let regtest_p2sh = Address {
+            network: Network::Regtest,
+            kind: mastercoin_wire::address::AddressKind::P2sh([3u8; 20]),
+        };
+        let parsed = Address::parse(&regtest_p2sh.encode()).unwrap();
+        assert!(ensure_address_network(&parsed, Network::Regtest).is_ok());
+        assert!(ensure_address_network(&parsed, Network::Testnet).is_ok());
+        // Witness HRPs are exact: tb1 on a regtest escrow is rejected.
         let mut terms = f.escrow.terms.clone();
         terms.homeowner_address =
             Address::p2wpkh_from_pubkey(&f.homeowner.compressed_pubkey(), Network::Testnet);
+        assert!(create_btc_escrow(terms).is_err());
+        let mut terms = f.escrow.terms.clone();
+        terms.homeowner_address =
+            Address::p2wpkh_from_pubkey(&f.homeowner.compressed_pubkey(), Network::Regtest);
+        assert!(create_btc_escrow(terms).is_ok());
+        // Mainnet (Base58 and witness) is always rejected.
+        let mut terms = f.escrow.terms.clone();
+        terms.contractor_address =
+            Address::p2pkh_from_pubkey(&f.contractor.compressed_pubkey(), Network::Mainnet);
+        assert!(create_btc_escrow(terms).is_err());
+        let mut terms = f.escrow.terms.clone();
+        terms.homeowner_address =
+            Address::p2wpkh_from_pubkey(&f.homeowner.compressed_pubkey(), Network::Mainnet);
         assert!(create_btc_escrow(terms).is_err());
     }
 
@@ -1539,6 +1950,179 @@ mod tests {
             "\"homeowner_address\":\"{}\"",
             other.terms.homeowner_address.encode()
         )));
+    }
+
+    #[test]
+    fn escrow_id_binds_full_surety_profile() {
+        let f = fixture(Network::Regtest);
+        let now = 1_700_000_000u64;
+        let trusted = vec![f.insurer.compressed_pubkey()];
+        let bond = Address::p2pkh_from_pubkey(&f.arbiter.compressed_pubkey(), Network::Regtest).encode();
+        let base = issue_profile(&f.arbiter, &f.insurer, 0, 1_000_000, None, [9u8; 32], now - 10, now + 10_000).unwrap();
+        let base_escrow =
+            create_btc_escrow_with_surety(f.escrow.terms.clone(), base.clone(), &trusted, &[], now, 0).unwrap();
+        // bond_address, fee_bps, revoked and every signature must bind.
+        let with_bond = issue_profile(
+            &f.arbiter, &f.insurer, 0, 1_000_000, Some(bond), [9u8; 32], now - 10, now + 10_000,
+        )
+        .unwrap();
+        let e = create_btc_escrow_with_surety(f.escrow.terms.clone(), with_bond, &trusted, &[], now, 0).unwrap();
+        assert_ne!(e.escrow_id, base_escrow.escrow_id);
+        let with_fee = issue_profile(&f.arbiter, &f.insurer, 25, 1_000_000, None, [9u8; 32], now - 10, now + 10_000).unwrap();
+        let e = create_btc_escrow_with_surety(f.escrow.terms.clone(), with_fee, &trusted, &[], now, 0).unwrap();
+        assert_ne!(e.escrow_id, base_escrow.escrow_id);
+        let mut revoked = base_escrow.clone();
+        revoked.arbiter_surety_profile.as_mut().unwrap().revoked = true;
+        assert_ne!(recompute_escrow_id(&revoked), base_escrow.escrow_id);
+        let mut sig_changed = base_escrow.clone();
+        sig_changed.arbiter_surety_profile.as_mut().unwrap().profile_signature = vec![0x30, 0x00];
+        assert_ne!(recompute_escrow_id(&sig_changed), base_escrow.escrow_id);
+        let mut att_sig_changed = base_escrow.clone();
+        att_sig_changed
+            .arbiter_surety_profile
+            .as_mut()
+            .unwrap()
+            .attestation
+            .insurer_signature = vec![0x30, 0x01];
+        assert_ne!(recompute_escrow_id(&att_sig_changed), base_escrow.escrow_id);
+        // Invalid bond_address forms are rejected even when signed.
+        let bad_bond = issue_profile(
+            &f.arbiter, &f.insurer, 0, 1_000_000, Some("not an address!!".into()), [9u8; 32], now - 10,
+            now + 10_000,
+        )
+        .unwrap();
+        assert!(verify_arbiter_surety(&bad_bond, 100_000, now, 0, &trusted, &[]).is_err());
+        let mainnet_bond = issue_profile(
+            &f.arbiter,
+            &f.insurer,
+            0,
+            1_000_000,
+            Some(Address::p2pkh_from_pubkey(&f.arbiter.compressed_pubkey(), Network::Mainnet).encode()),
+            [9u8; 32],
+            now - 10,
+            now + 10_000,
+        )
+        .unwrap();
+        assert!(verify_arbiter_surety(&mainnet_bond, 100_000, now, 0, &trusted, &[]).is_err());
+    }
+
+    #[test]
+    fn stored_surety_signatures_verified_and_external_revocation_catches_deletion() {
+        let f = fixture(Network::Regtest);
+        let now = 1_700_000_000u64;
+        let trusted = vec![f.insurer.compressed_pubkey()];
+        let profile = surety(&f, 1_000_000, now - 10, now + 10_000);
+        let mut escrow =
+            create_btc_escrow_with_surety(f.escrow.terms.clone(), profile, &trusted, &[], now, 0).unwrap();
+        assert!(verify_stored_surety_signatures(&escrow).is_ok());
+        // Forged profile signature.
+        let mut forged = escrow.clone();
+        let sig = &mut forged.arbiter_surety_profile.as_mut().unwrap().profile_signature;
+        sig[5] ^= 0x01;
+        assert!(verify_stored_surety_signatures(&forged).is_err());
+        let coop = vec![f.homeowner.compressed_pubkey(), f.contractor.compressed_pubkey()];
+        assert!(ensure_surety_for_signers(&forged, &coop, &[], &[], now).is_err());
+        // Forged stored revocation signature.
+        let mut rev = ArbiterRevocation {
+            arbiter_pubkey: f.arbiter.compressed_pubkey(),
+            revoked_at_unix: now,
+            reason_code: 1,
+            signer_pubkey: f.insurer.compressed_pubkey(),
+            signature: Vec::new(),
+        };
+        rev.sign(&f.insurer).unwrap();
+        let mut bad_rev = rev.clone();
+        bad_rev.signature[5] ^= 0x01;
+        escrow.arbiter_revocations = vec![bad_rev];
+        assert!(verify_stored_surety_signatures(&escrow).is_err());
+        // Authentic stored revocation verifies as evidence...
+        escrow.arbiter_revocations = vec![rev.clone()];
+        assert!(verify_stored_surety_signatures(&escrow).is_ok());
+        // ...but deleting it from escrow.json is caught when the
+        // operator supplies the same revocation from the external source.
+        let mut deleted = escrow.clone();
+        deleted.arbiter_revocations.clear();
+        assert!(verify_stored_surety_signatures(&deleted).is_ok());
+        assert!(reverify_stored_surety(&deleted, &trusted, &[rev], now, 0).is_err());
+        // A foreign revocation in the external source is invalid, not ignored.
+        let outsider = key(99, Network::Regtest);
+        let mut foreign = ArbiterRevocation {
+            arbiter_pubkey: outsider.compressed_pubkey(),
+            revoked_at_unix: now,
+            reason_code: 1,
+            signer_pubkey: f.insurer.compressed_pubkey(),
+            signature: Vec::new(),
+        };
+        foreign.sign(&f.insurer).unwrap();
+        assert!(reverify_stored_surety(&deleted, &trusted, &[foreign], now, 0).is_err());
+    }
+
+    #[test]
+    fn funding_inputs_cryptographically_verified() {
+        let f = fixture(Network::Regtest);
+        let mk = |kind: SpendingKind| UtxoInput {
+            outpoint: OutPoint { txid: [0xbb; 32], vout: 1 },
+            value_sats: 200_000,
+            kind,
+            secret_key: Some(f.homeowner.clone()),
+        };
+        for kind in [SpendingKind::P2pkh, SpendingKind::P2wpkh, SpendingKind::P2shP2wpkh, SpendingKind::P2tr] {
+            let utxo = mk(kind);
+            let prev = funding_prevout_for_input(&utxo).unwrap();
+            let change = f.escrow.terms.homeowner_address.clone();
+            let res = build_btc_funding_tx(&f.escrow, vec![utxo], change, 5).expect("fund");
+            assert!(res.signed, "{kind:?}");
+            assert!(verify_btc_funding_tx(&res.tx, &f.escrow, &[prev.clone()]).is_ok(), "{kind:?}");
+            // Wrong previous outpoint reference.
+            let wrong = FundingPrevOut { outpoint: OutPoint { txid: [0xcc; 32], vout: 0 }, ..prev.clone() };
+            assert!(verify_btc_funding_tx_inputs(&res.tx, &[wrong]).is_err(), "{kind:?}");
+            // Tampered signature bytes.
+            let mut bad = res.tx.clone();
+            match kind {
+                SpendingKind::P2pkh => bad.inputs[0].script_sig[4] ^= 0x01,
+                _ => bad.inputs[0].witness[0][4] ^= 0x01,
+            }
+            assert!(verify_btc_funding_tx_inputs(&bad, &[prev.clone()]).is_err(), "{kind:?} tampered");
+            // Dummy / empty authorization data.
+            let mut dummy = res.tx.clone();
+            dummy.inputs[0].script_sig = vec![0x01, 0x00];
+            dummy.inputs[0].witness.clear();
+            assert!(verify_btc_funding_tx_inputs(&dummy, &[prev.clone()]).is_err(), "{kind:?} dummy");
+            // Partial witness (signature without pubkey; for P2TR, an
+            // emptied witness).
+            if kind != SpendingKind::P2pkh {
+                let mut partial = res.tx.clone();
+                if kind == SpendingKind::P2tr {
+                    partial.inputs[0].witness.clear();
+                } else {
+                    partial.inputs[0].witness.truncate(1);
+                }
+                assert!(verify_btc_funding_tx_inputs(&partial, &[prev.clone()]).is_err(), "{kind:?} partial");
+            }
+        }
+        // P2SH-P2WPKH carrying only the redeem script (no witness) and a
+        // tx signed by the wrong key against the homeowner prevout.
+        let utxo = mk(SpendingKind::P2shP2wpkh);
+        let prev = funding_prevout_for_input(&utxo).unwrap();
+        let change = f.escrow.terms.homeowner_address.clone();
+        let res = build_btc_funding_tx(&f.escrow, vec![utxo], change, 5).unwrap();
+        let mut redeem_only = res.tx.clone();
+        redeem_only.inputs[0].witness.clear();
+        assert!(verify_btc_funding_tx_inputs(&redeem_only, &[prev.clone()]).is_err());
+        let outsider_utxo = UtxoInput { secret_key: Some(key(99, Network::Regtest)), ..mk(SpendingKind::P2pkh) };
+        // Build with the outsider key directly against the homeowner prevout
+        // by signing a copy of the genuine tx with the outsider key.
+        let mut wrong_key_tx = res.tx.clone();
+        wrong_key_tx.inputs[0].witness.clear();
+        wrong_key_tx.inputs[0].script_sig.clear();
+        mastercoin_tx::sighash::sign_p2sh_p2wpkh_input(
+            &mut wrong_key_tx,
+            0,
+            200_000,
+            &outsider_utxo.secret_key.clone().unwrap(),
+        )
+        .unwrap();
+        assert!(verify_btc_funding_tx_inputs(&wrong_key_tx, &[prev]).is_err());
     }
 
     #[test]

@@ -15,6 +15,18 @@ output below amount; surety expired; surety ceiling below amount;
 revoked arbiter; mainnet network flag. Script failures use the node's
 `testmempoolaccept` / `sendrawtransaction` rejection as evidence.
 
+Arbiter-dependent CLI operations (create, fund, arbiter-signed
+release/refund, surety/spend verification of arbiter spends) require an
+operator-supplied revocation source outside `escrow.json`:
+`--revocation-file` (repeatable) or an explicit `--no-revocations`
+assertion; a missing source fails closed. Cooperative
+homeowner+contractor spends need neither and stay available after
+surety expiry, but stored surety signatures are always verified.
+Importing signed funding (`--funding-tx-hex`) requires `--utxo` for
+every input plus `--prev-tx-hex` for each previous transaction, and
+every funding input signature is cryptographically verified before
+the funded state is persisted.
+
 Test keys are throwaway regtest keys (repeated-byte scalars) created
 inside this test only. Stdlib Python only; zero external dependencies.
 """
@@ -583,6 +595,7 @@ def main() -> int:
                     "--job-digest", job_digest,
                     "--surety-profile-file", profile_path,
                     "--trusted-insurer-pubkey-file", files["insurer_pk"],
+                    "--no-revocations",
                     "--now-unix", str(now),
                     "--out", str(out),
                 ])
@@ -597,6 +610,7 @@ def main() -> int:
                     "--homeowner-key-file", files["homeowner_key"],
                     "--change", homeowner_addr, "--fee-rate", "5",
                     "--trusted-insurer-pubkey-file", files["insurer_pk"],
+                    "--no-revocations",
                     "--now-unix", str(now),
                     "--out", str(out),
                 ])
@@ -615,6 +629,7 @@ def main() -> int:
                 "escrow-verify-surety", "--escrow", str(escrow1_file),
                 "--surety-profile-file", valid_path, "--now-unix", str(now),
                 "--trusted-insurer-pubkey-file", files["insurer_pk"],
+                "--no-revocations",
             ])
             assert ok["valid"] is True
 
@@ -632,6 +647,7 @@ def main() -> int:
                 "escrow-verify-surety", "--escrow", str(escrow1_file),
                 "--surety-profile-file", untrusted_path, "--now-unix", str(now),
                 "--trusted-insurer-pubkey-file", files["insurer_pk"],
+                "--no-revocations",
             ], expect_ok=False)
             results["rejections"]["surety_untrusted_insurer"] = reason
             print(f"negative surety_untrusted_insurer: rejected: {reason}")
@@ -660,6 +676,43 @@ def main() -> int:
             results["rejections"]["surety_signed_revocation"] = reason
             print(f"negative surety_signed_revocation: rejected: {reason}")
 
+            # Missing operator-supplied revocation source fails closed.
+            reason = run_cli(home_bin, [
+                "escrow-verify-surety", "--escrow", str(escrow1_file),
+                "--surety-profile-file", valid_path, "--now-unix", str(now),
+                "--trusted-insurer-pubkey-file", files["insurer_pk"],
+            ], expect_ok=False)
+            results["rejections"]["surety_missing_revocation_source"] = reason
+            print(f"negative surety_missing_revocation_source: rejected: {reason}")
+
+            # Deleting stored revocations / flipping revoked in escrow.json
+            # is caught: escrow_id binds the full profile, stored signatures
+            # are verified on load, and duplicate keys are rejected.
+            escrow_doc = json.loads(Path(escrow1_file).read_text())
+            flipped = dict(escrow_doc)
+            flipped["arbiter_surety_profile"] = dict(escrow_doc["arbiter_surety_profile"], revoked=True)
+            flipped_path = write("escrow_flipped_revoked.json", json.dumps(flipped))
+            reason = run_cli(home_bin, ["escrow-decode", "--escrow", flipped_path], expect_ok=False)
+            results["rejections"]["escrow_flipped_revoked"] = reason
+            print(f"negative escrow_flipped_revoked: rejected: {reason}")
+            forged = json.loads(Path(escrow1_file).read_text())
+            sig = bytearray(bytes.fromhex(forged["arbiter_surety_profile"]["profile_signature_hex"]))
+            sig[5] ^= 1
+            forged["arbiter_surety_profile"] = dict(
+                forged["arbiter_surety_profile"], profile_signature_hex=sig.hex()
+            )
+            forged_path = write("escrow_forged_profile.json", json.dumps(forged))
+            reason = run_cli(home_bin, ["escrow-decode", "--escrow", forged_path], expect_ok=False)
+            results["rejections"]["escrow_forged_profile_signature"] = reason
+            print(f"negative escrow_forged_profile_signature: rejected: {reason}")
+            dup_text = Path(escrow1_file).read_text().replace(
+                '"state":"created"', '"state":"created","state":"funded"', 1
+            )
+            dup_path = write("escrow_duplicate_key.json", dup_text)
+            reason = run_cli(home_bin, ["escrow-decode", "--escrow", dup_path], expect_ok=False)
+            results["rejections"]["escrow_duplicate_json_key"] = reason
+            print(f"negative escrow_duplicate_json_key: rejected: {reason}")
+
             for label, profile in [
                 ("surety_expired", mint_surety(arbiter_priv, insurer_priv, 1_000_000, now - 100_000, now - 1)),
                 ("surety_ceiling_below_amount", mint_surety(arbiter_priv, insurer_priv, 50_000, now - 10, now + 100_000)),
@@ -670,6 +723,7 @@ def main() -> int:
                     "escrow-verify-surety", "--escrow", str(escrow1_file),
                     "--surety-profile-file", p, "--now-unix", str(now),
                     "--trusted-insurer-pubkey-file", files["insurer_pk"],
+                    "--no-revocations",
                 ], expect_ok=False)
                 results["rejections"][label] = reason
                 print(f"negative {label}: rejected: {reason}")
@@ -702,6 +756,59 @@ def main() -> int:
             assert reason["is_funding"] is False, reason
             results["rejections"]["funding_output_below_amount"] = reason.get("funding_error", "")
             print(f"negative funding_output_below_amount: {results['rejections']['funding_output_below_amount']}")
+
+            # Importing an externally signed funding tx requires the
+            # supplied UTXOs plus their previous transactions, and every
+            # input signature is cryptographically verified. A fresh
+            # escrow with the same script (different locktime) is the
+            # import target; genuine import succeeds, tampering fails.
+            escrow3_file, _escrow3 = create_escrow("escrow3.json", height + 60)
+            prev_tx_hex = rpc.call("getrawtransaction", [utxo_txid])
+            utxo_spec = f"{utxo_txid}:{utxo_vout}:{utxo_sats}:p2pkh"
+            imported = run_cli(home_bin, [
+                "escrow-fund", "--escrow", str(escrow3_file),
+                "--funding-tx-hex", funded1["raw_tx_hex"],
+                "--utxo", utxo_spec, "--prev-tx-hex", prev_tx_hex,
+                "--trusted-insurer-pubkey-file", files["insurer_pk"],
+                "--no-revocations", "--now-unix", str(now),
+                "--out", str(tmp / "escrow3_funded.json"),
+            ])
+            assert imported["funding_persisted"] is True
+            escrow4_file, _escrow4 = create_escrow("escrow4.json", height + 70)
+            dummy_tx = parse_tx(bytes.fromhex(funded1["raw_tx_hex"]))
+            dummy_tx["inputs"][0]["script"] = b"\x01\x00"
+            dummy_hex = serialize_tx(dummy_tx).hex()
+            for label, tx_hex, extra in [
+                ("funding_import_dummy_script", dummy_hex, []),
+                ("funding_import_missing_prev_tx", funded1["raw_tx_hex"], []),
+            ]:
+                args = [
+                    "escrow-fund", "--escrow", str(escrow4_file),
+                    "--funding-tx-hex", tx_hex, "--utxo", utxo_spec,
+                    "--trusted-insurer-pubkey-file", files["insurer_pk"],
+                    "--no-revocations", "--now-unix", str(now),
+                    "--out", str(tmp / "escrow4_funded.json"),
+                ]
+                if label != "funding_import_missing_prev_tx":
+                    args += ["--prev-tx-hex", prev_tx_hex]
+                reason = run_cli(home_bin, args, expect_ok=False)
+                results["rejections"][label] = reason
+                print(f"negative {label}: rejected: {reason}")
+            # Wrong signature: flip a byte inside the DER signature.
+            bad_tx = parse_tx(bytes.fromhex(funded1["raw_tx_hex"]))
+            script = bytearray(bad_tx["inputs"][0]["script"])
+            script[4] ^= 1
+            bad_tx["inputs"][0]["script"] = bytes(script)
+            reason = run_cli(home_bin, [
+                "escrow-fund", "--escrow", str(escrow4_file),
+                "--funding-tx-hex", serialize_tx(bad_tx).hex(),
+                "--utxo", utxo_spec, "--prev-tx-hex", prev_tx_hex,
+                "--trusted-insurer-pubkey-file", files["insurer_pk"],
+                "--no-revocations", "--now-unix", str(now),
+                "--out", str(tmp / "escrow4_funded.json"),
+            ], expect_ok=False)
+            results["rejections"]["funding_import_wrong_signature"] = reason
+            print(f"negative funding_import_wrong_signature: rejected: {reason}")
 
             fund_txid = rpc.call("sendrawtransaction", [funded1["raw_tx_hex"]])
             assert fund_txid == funded1["txid"]
@@ -800,6 +907,7 @@ def main() -> int:
                 "--signer-key-file", files["arbiter_key"],
                 "--fee-rate", "5",
                 "--trusted-insurer-pubkey-file", files["insurer_pk"],
+                "--no-revocations",
                 "--now-unix", str(now),
                 "--out", str(tmp / "escrow2_refunded.json"),
             ])
@@ -811,6 +919,7 @@ def main() -> int:
                 "escrow-verify-spend", "--escrow", str(escrow2_file),
                 "--tx-hex", refund["raw_tx_hex"], "--kind", "refund",
                 "--trusted-insurer-pubkey-file", files["insurer_pk"],
+                "--no-revocations",
                 "--now-unix", str(now),
             ])
             assert verified["valid"] is True
