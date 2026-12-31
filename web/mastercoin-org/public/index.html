@@ -16,7 +16,7 @@
   <meta name="twitter:card" content="summary" />
   <link rel="apple-touch-icon" href="/logo-256.png" />
   <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
-  <link rel="stylesheet" href="/styles.css?v=20261230f" />
+  <link rel="stylesheet" href="/styles.css?v=20261230g" />
 </head>
 <body>
   <header class="nav-wrap">
@@ -436,46 +436,52 @@
     <section class="block" id="contribute">
       <div class="container">
         <div class="section-head">
-          <p class="kicker">2013 → 2027 · Standing on the Shoulders of Builders</p>
-          <h2>Built and stewarded by open-source contributors.</h2>
+          <p class="kicker">Contribute</p>
+          <h2>How to contribute</h2>
           <p class="section-lede">
-            Mastercoin exists because of more than a decade of conservative Bitcoin L1 stewardship, post-quantum engineering, and adversarial community review.
+            You can write code, review changes, run tests, or report security problems. Read the <a class="underline-link" href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/CONTRIBUTING.md">contributing guide</a> before opening a pull request.
           </p>
         </div>
 
-        <div class="pillars pillars-240">
+        <div class="pillars pillars-280">
           <article class="pillar">
-            <span class="pillar-num">FOUNDER · 2012–2013</span>
-            <h3>J.R. Willett</h3>
-            <p>Author of <em>The Second Bitcoin Whitepaper</em> and creator of the original Mastercoin protocol and custody-safety design.</p>
-            <div class="pillar-foot"><a class="underline-link" href="contributors.html#willett">Whitepaper &amp; Exodus →</a></div>
+            <span class="pillar-num">01 · START</span>
+            <h3>Build and test</h3>
+            <p>Fork and clone mastercoin-core, then build and run the Rust tests. You can also build the node and test on a local regtest chain, or try Signet without real funds.</p>
+            <div class="pillar-foot"><a class="underline-link" href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/FIRST-PR.md">First PR in 30 min</a> · <a class="underline-link" href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/build-unix.md">Node build guide</a> · <a class="underline-link" href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/contrib/mastercoin/tools/regtest_rust_e2e.py">Regtest test</a> · <a class="underline-link" href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/SIGNET-PQ-TRY-IT.md">Try Signet</a></div>
           </article>
 
           <article class="pillar">
-            <span class="pillar-num">OMNI L1 STEWARDS</span>
-            <h3>Omni Core Maintainers</h3>
-            <p><strong>dexX7</strong>, <strong>Adam Chamely</strong>, <strong>Sean Gilligan</strong>, <strong>Antoniy Shumanov</strong>, and the Omni Layer community for a decade+ of L1 consensus stewardship.</p>
-            <div class="pillar-foot"><a class="underline-link" href="contributors.html#omni">Omni Years Archive →</a> · <a class="underline-link" href="https://github.com/OmniLayer/omnicore" target="_blank" rel="noopener">omnicore</a></div>
+            <span class="pillar-num">02 · PICK WORK</span>
+            <h3>Find something to work on</h3>
+            <p>Choose an issue, check that nobody else already has a pull request open for it, and open your own when it's ready. You don't need to claim an issue first.</p>
+            <div class="pillar-foot"><a class="underline-link" href="https://github.com/mastercoin-MSC/mastercoin-core/labels/good%20first%20issue">Good first issues</a> · <a class="underline-link" href="https://github.com/mastercoin-MSC/mastercoin-core/labels/help%20wanted">Help wanted</a> · <a class="underline-link" href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/REVIVAL-ROADMAP.md">Roadmap</a></div>
           </article>
 
           <article class="pillar">
-            <span class="pillar-num">POST-QUANTUM BITCOIN</span>
-            <h3>David Johnston (Bernardo)</h3>
-            <p>Led QSB / PQSB-SegWit from paper to the first confirmed mainnet quantum-safe Bitcoin spend at block <code>981,797</code>.</p>
-            <div class="pillar-foot"><a class="underline-link" href="https://mempool.space/tx/4164f23ff822136509cba0c4b0dd5d541c2c3d2040d6a549eb1d19ccff3db27a" target="_blank" rel="noopener">Block 981,797 →</a> · <a class="underline-link" href="https://github.com/mastercoin-MSC/mastercoin-core/issues/65" target="_blank" rel="noopener">#65</a> · <a class="underline-link" href="contributors.html#quantum">Story</a></div>
+            <span class="pillar-num">03 · REVIEW</span>
+            <h3>Review and run tests</h3>
+            <p>Reviewing pull requests and running their tests counts as contributing. Before a pull request merges, it needs passing CI and at least one independent review.</p>
+            <div class="pillar-foot"><a class="underline-link" href="https://github.com/mastercoin-MSC/mastercoin-core/pulls">Open pull requests</a> · <a class="underline-link" href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/CONTRIBUTING.md">Review process</a></div>
           </article>
 
           <article class="pillar">
-            <span class="pillar-num">REVIVAL &amp; SECURITY REVIEW</span>
-            <h3>Community Contributors</h3>
-            <p>Code contributors and <code>r/rust</code> / <code>r/cryptography</code> security reviewers who hardened constant-time crypto, KATs, and CI.</p>
-            <div class="pillar-foot"><a class="underline-link" href="https://github.com/mastercoin-MSC/mastercoin-core/pull/263" target="_blank" rel="noopener">PR #263</a> · <a class="underline-link" href="https://github.com/mastercoin-MSC/mastercoin-core/pull/265" target="_blank" rel="noopener">#265</a> · <a class="underline-link" href="contributors.html#community">Reviewers →</a></div>
+            <span class="pillar-num">04 · SECURITY</span>
+            <h3>Report security problems</h3>
+            <p>Look for weaknesses and join the public security review. Report vulnerabilities privately; don't post them in public issues.</p>
+            <div class="pillar-foot"><a class="underline-link" href="https://github.com/mastercoin-MSC/mastercoin-core/issues/299">Security review (#299)</a> · <a class="underline-link" href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/SECURITY.md">Report a vulnerability</a></div>
+          </article>
+
+          <article class="pillar">
+            <span class="pillar-num">05 · TALK</span>
+            <h3>Ask questions and discuss</h3>
+            <p>Ask for help getting started on Discord, or use GitHub Discussions for proposals and design questions.</p>
+            <div class="pillar-foot"><a class="underline-link" href="https://discord.gg/MDj3gHpMA9" target="_blank" rel="noopener noreferrer">Discord</a> · <a class="underline-link" href="https://github.com/mastercoin-MSC/mastercoin-core/discussions">GitHub Discussions</a></div>
           </article>
         </div>
 
         <div class="section-actions">
-          <a class="btn btn-primary" href="contributors.html">View Full Hall of Contributors →</a>
-          <a class="btn btn-ghost" href="contribute.html">Contribute to Mastercoin</a>
+          <a class="btn btn-secondary" href="contributors.html">View Hall of Contributors</a>
         </div>
       </div>
     </section>
@@ -491,6 +497,7 @@
         <p class="footer-copy">
           Open-source MIT software. Maintained fork of Omni Core on Bitcoin. Preserving historical Omni v0.12.0.1 consensus with DCO-governed open contributions.
         </p>
+        <div class="footer-social"><a class="footer-social-link" href="https://github.com/mastercoin-MSC" target="_blank" rel="noopener noreferrer" aria-label="Mastercoin on GitHub"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true" focusable="false"><path d="M10.226 17.284c-2.965-.36-5.054-2.493-5.054-5.256 0-1.123.404-2.336 1.078-3.144-.292-.741-.247-2.314.09-2.965.898-.112 2.111.36 2.83 1.01.853-.269 1.752-.404 2.853-.404 1.1 0 1.999.135 2.807.382.696-.629 1.932-1.1 2.83-.988.315.606.36 2.179.067 2.942.72.854 1.101 2 1.101 3.167 0 2.763-2.089 4.852-5.098 5.234.763.494 1.28 1.572 1.28 2.807v2.336c0 .674.561 1.056 1.235.786 4.066-1.55 7.255-5.615 7.255-10.646C23.5 6.188 18.334 1 11.978 1 5.62 1 .5 6.188.5 12.545c0 4.986 3.167 9.12 7.435 10.669.606.225 1.19-.18 1.19-.786V20.63a2.9 2.9 0 0 1-1.078.224c-1.483 0-2.359-.808-2.987-2.313-.247-.607-.517-.966-1.034-1.033-.27-.023-.359-.135-.359-.27 0-.27.45-.471.898-.471.652 0 1.213.404 1.797 1.235.45.651.921.943 1.483.943.561 0 .92-.202 1.437-.719.382-.381.674-.718.944-.943"/></svg></a><a class="footer-social-link" href="https://discord.gg/MDj3gHpMA9" target="_blank" rel="noopener noreferrer" aria-label="Mastercoin Discord"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true" focusable="false"><path d="M20.317 4.3698a19.7913 19.7913 0 00-4.8851-1.5152.0741.0741 0 00-.0785.0371c-.211.3753-.4447.8648-.6083 1.2495-1.8447-.2762-3.68-.2762-5.4868 0-.1636-.3933-.4058-.8742-.6177-1.2495a.077.077 0 00-.0785-.037 19.7363 19.7363 0 00-4.8852 1.515.0699.0699 0 00-.0321.0277C.5334 9.0458-.319 13.5799.0992 18.0578a.0824.0824 0 00.0312.0561c2.0528 1.5076 4.0413 2.4228 5.9929 3.0294a.0777.0777 0 00.0842-.0276c.4616-.6304.8731-1.2952 1.226-1.9942a.076.076 0 00-.0416-.1057c-.6528-.2476-1.2743-.5495-1.8722-.8923a.077.077 0 01-.0076-.1277c.1258-.0943.2517-.1923.3718-.2914a.0743.0743 0 01.0776-.0105c3.9278 1.7933 8.18 1.7933 12.0614 0a.0739.0739 0 01.0785.0095c.1202.099.246.1981.3728.2924a.077.077 0 01-.0066.1276 12.2986 12.2986 0 01-1.873.8914.0766.0766 0 00-.0407.1067c.3604.698.7719 1.3628 1.225 1.9932a.076.076 0 00.0842.0286c1.961-.6067 3.9495-1.5219 6.0023-3.0294a.077.077 0 00.0313-.0552c.5004-5.177-.8382-9.6739-3.5485-13.6604a.061.061 0 00-.0312-.0286zM8.02 15.3312c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9555-2.4189 2.157-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.9555 2.4189-2.1569 2.4189zm7.9748 0c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9554-2.4189 2.1569-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.946 2.4189-2.1568 2.4189Z"/></svg></a></div>
       </div>
 
       <div class="footer-cols">
