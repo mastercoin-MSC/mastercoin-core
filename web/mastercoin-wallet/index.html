@@ -216,6 +216,13 @@
           <p class="kicker">Experimental — Signet only, not audited, no real funds</p>
           <h2>Send (Signet)</h2>
           <p class="lede">Visible only for Signet wallets. Fees are whatever the network relay requires; no protocol fee is added. This page never auto-broadcasts.</p>
+          <div id="send-wallet-addresses">
+            <p class="quiet-note">Your Signet wallet addresses — fund one of these to use Send. No private keys are shown.</p>
+            <p>Receive (legacy P2PKH): <span class="mono" id="send-addr-p2pkh">—</span></p>
+            <p>Receive (SegWit P2WPKH): <span class="mono" id="send-addr-p2wpkh">—</span></p>
+            <p>Change (legacy P2PKH): <span class="mono" id="send-addr-change">—</span></p>
+            <p>script_pubkey (P2WPKH): <span class="mono" id="send-addr-spk">—</span></p>
+          </div>
           <label>Asset
             <select id="send-kind">
               <option value="btc">BTC</option>
@@ -243,7 +250,7 @@
           <button type="button" id="btn-send-review" class="btn primary">Review</button>
           <div id="send-review-box" class="hidden">
             <pre id="send-review" class="mono-box"></pre>
-            <button type="button" id="btn-send-confirm" class="btn primary">Confirm and sign</button>
+            <button type="button" id="btn-send-confirm" class="btn primary hidden">Confirm and sign</button>
           </div>
           <div id="send-signed-box" class="hidden">
             <label>Signed transaction hex
