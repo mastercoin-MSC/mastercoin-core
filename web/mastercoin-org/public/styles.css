@@ -1,5 +1,4 @@
 /* Exact brand tokens harmonized with live https://wallet.mastercoin.org/styles.css */
-    :root,
     [data-theme="light"] {
       /* Default: Sapphire Teal — official Mastercoin #0066AC / #0A9FE3 bridged with architectural Harbor Teal */
       --bg: #f3f6f8;
@@ -34,6 +33,7 @@
       --max-w: 1160px;
     }
 
+    :root,
     [data-theme="dark"] {
       --bg: #070d12;
       --bg-2: #0c1720;
@@ -1175,3 +1175,55 @@ footer .footer-social-link svg { display: block; width: 20px; height: 20px; fill
 footer .footer-social-link:hover { color: var(--ink); border-color: currentColor; }
 footer .footer-social-link:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
 footer .footer-social { margin-top: 16px; }
+
+    /* ---- Baller layer (31 Dec): depth and glow for the dark register.
+       Scoped so the opt-in light theme is untouched. Content, layout
+       and claims are unchanged; this is presentation only. ---- */
+    :root:not([data-theme="light"]) .hero,
+    [data-theme="dark"] .hero {
+      background:
+        radial-gradient(880px 460px at 82% -10%, rgba(10, 159, 227, 0.22), transparent 62%),
+        radial-gradient(720px 420px at 6% 108%, rgba(0, 102, 172, 0.20), transparent 60%),
+        var(--bg);
+    }
+    :root:not([data-theme="light"]) .hero-accent,
+    [data-theme="dark"] .hero-accent {
+      background: linear-gradient(92deg, #59c8f8 0%, #0A9FE3 55%, #38bdf8 100%);
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+    }
+    :root:not([data-theme="light"]) .sheet,
+    [data-theme="dark"] .sheet {
+      border-color: var(--line-strong);
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(10, 159, 227, 0.08), 0 0 44px rgba(10, 159, 227, 0.07);
+    }
+    :root:not([data-theme="light"]) .pillar,
+    :root:not([data-theme="light"]) .card,
+    :root:not([data-theme="light"]) .live-card,
+    :root:not([data-theme="light"]) .metric-box,
+    [data-theme="dark"] .pillar,
+    [data-theme="dark"] .card,
+    [data-theme="dark"] .live-card,
+    [data-theme="dark"] .metric-box {
+      transition: border-color 160ms ease, transform 160ms ease, box-shadow 160ms ease;
+    }
+    :root:not([data-theme="light"]) .pillar:hover,
+    :root:not([data-theme="light"]) .card:hover,
+    :root:not([data-theme="light"]) .live-card:hover,
+    :root:not([data-theme="light"]) .metric-box:hover,
+    [data-theme="dark"] .pillar:hover,
+    [data-theme="dark"] .card:hover,
+    [data-theme="dark"] .live-card:hover,
+    [data-theme="dark"] .metric-box:hover {
+      border-color: rgba(10, 159, 227, 0.55);
+      transform: translateY(-2px);
+      box-shadow: 0 14px 34px rgba(0, 0, 0, 0.42), 0 0 24px rgba(10, 159, 227, 0.08);
+    }
+    :root:not([data-theme="light"]) .stat-num,
+    [data-theme="dark"] .stat-num { color: #59c8f8; }
+    :root:not([data-theme="light"]) .live-pill,
+    [data-theme="dark"] .live-pill {
+      border-color: rgba(74, 210, 163, 0.45);
+      box-shadow: 0 0 18px rgba(74, 210, 163, 0.12);
+    }
