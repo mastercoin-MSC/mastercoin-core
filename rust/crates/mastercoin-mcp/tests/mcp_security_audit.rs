@@ -445,8 +445,22 @@ fn mcw1_backup_requires_real_header_not_just_prefix() {
     assert_eq!(insp.format.kind_name(), "mastercoin_mcw1_backup");
     assert!(insp.requires_passphrase);
 
-    let bad_version = b64_encode(&mcw1_bytes(2, 100_000, 34));
-    assert!(inspect_wallet_import(&bad_version).is_err(), "MCW version 2 must be rejected");
+    // Version 2 (subaddress-state trailer) is a supported MCW1 backup.
+    let valid_v2 = b64_encode(&mcw1_bytes(2, 100_000, 38));
+    let insp_v2 = inspect_wallet_import(&valid_v2).unwrap();
+    assert_eq!(insp_v2.format.kind_name(), "mastercoin_mcw1_backup");
+    assert!(insp_v2.requires_passphrase);
+    assert!(normalize_wallet_import(&valid_v2, None).is_ok(), "MCW version 2 must normalize");
+
+    // Version 3 (range-encoded subaddress state) is a supported MCW1 backup.
+    let valid_v3 = b64_encode(&mcw1_bytes(3, 100_000, 40));
+    let insp_v3 = inspect_wallet_import(&valid_v3).unwrap();
+    assert_eq!(insp_v3.format.kind_name(), "mastercoin_mcw1_backup");
+    assert!(insp_v3.requires_passphrase);
+    assert!(normalize_wallet_import(&valid_v3, None).is_ok(), "MCW version 3 must normalize");
+
+    let bad_version = b64_encode(&mcw1_bytes(4, 100_000, 34));
+    assert!(inspect_wallet_import(&bad_version).is_err(), "MCW version 4 must be rejected");
     let bad_rounds = b64_encode(&mcw1_bytes(1, 0, 34));
     assert!(inspect_wallet_import(&bad_rounds).is_err(), "MCW kdf_rounds=0 must be rejected");
     let huge_rounds = b64_encode(&mcw1_bytes(1, 5_000_001, 34));
