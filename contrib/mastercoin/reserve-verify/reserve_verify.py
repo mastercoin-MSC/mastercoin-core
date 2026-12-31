@@ -19,6 +19,12 @@ import sys
 import urllib.request
 import urllib.error
 
+try:
+    import btc_balances as btc
+except ImportError:  # running as a script from this directory
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import btc_balances as btc
+
 FORMAT = "mastercoin-reserve-verify/v1"
 ALLOWED_SOURCES = {"chain", "tether-published", "third-party-index", "input"}
 CHAINS = ["ethereum", "omni", "tron"]  # sorted; leaves ordered by chain name
@@ -28,8 +34,10 @@ OMNI_PROPERTY = 31
 DEFAULT_ETH_ENDPOINT = "https://ethereum-rpc.publicnode.com"
 DEFAULT_TRON_ENDPOINT = "https://api.trongrid.io"
 TOTAL_SUPPLY_SELECTOR = "0x18160ddd"
-# Future slice-2 leaf type (not built): "btc_address_balance".
-LEAF_TYPES = {"chain_supply"}
+LEAF_TYPES = {"chain_supply", "btc_address_balance"}
+# A "chain" label is used for BTC only from the user's own node;
+# explorer-derived BTC values are labelled "third-party-index".
+BTC_SOURCE_LABELS = {btc.SOURCE_NODE: "chain", btc.SOURCE_EXPLORER: "third-party-index"}
 
 class VerifyError(ValueError):
     pass
@@ -223,6 +231,125 @@ def build_leaf(chain, raw, raw_ref, endpoint, synthetic=False, treasury=None):
         }
     return leaf
 
+def build_btc_leaf(address_source, entries, raw, raw_ref, endpoint, source_type, synthetic=False):
+    """One btc_address_balance leaf. Amounts are satoshis, kept
+    separate from USDT totals; no solvency or control claim."""
+    if source_type not in BTC_SOURCE_LABELS:
+        raise VerifyError(f"unknown btc source_type {source_type!r}")
+    if raw is None:
+        raise VerifyError("btc leaf requires a raw response (NOT READ is not recorded for BTC)")
+    label = BTC_SOURCE_LABELS[source_type]
+    try:
+        parsed = btc.parse_btc_raw(raw, entries)
+    except btc.BtcError as exc:
+        raise VerifyError(str(exc)) from exc
+    if parsed["source_type"] != source_type:
+        raise VerifyError("btc raw source_type does not match leaf source_type")
+    if parsed["endpoint"] is not None and parsed["endpoint"] != endpoint:
+        raise VerifyError("btc raw endpoint does not match leaf endpoint")
+    recorded = [{"address": field(e["address"], "input"),
+                 "address_type": field(e["address_type"], "input"),
+                 "balance_satoshis": field(str(parsed["balances"][e["address"]]), label)}
+                for e in entries]
+    return {
+        "leaf_type": "btc_address_balance", "chain": "bitcoin",
+        "read_status": field("READ", "input"),
+        "block_height": field(parsed["block_height"], label),
+        "block_hash": field(parsed["block_hash"], label),
+        "total_balance_satoshis": field(str(parsed["total_balance_satoshis"]), label),
+        "addresses": recorded,
+        "address_list_source": field(address_source, "input"),
+        "btc_source_type": field(source_type, "input"),
+        "endpoint": field(endpoint, "input"),
+        "raw_response_ref": field(raw_ref, "input"),
+        "synthetic_fixture": field(bool(synthetic), "input"),
+    }
+
+def verify_btc_leaf(leaf, raw_by_ref):
+    for name in ("read_status", "block_height", "block_hash", "total_balance_satoshis",
+                 "address_list_source", "btc_source_type", "endpoint", "raw_response_ref"):
+        _check_field(leaf, name)
+    if leaf["read_status"]["value"] != "READ":
+        raise VerifyError("bitcoin: btc leaf must be READ")
+    source_type = leaf["btc_source_type"]["value"]
+    if source_type not in BTC_SOURCE_LABELS:
+        raise VerifyError(f"bitcoin: unknown btc_source_type {source_type!r}")
+    label = BTC_SOURCE_LABELS[source_type]
+    for name in ("block_height", "block_hash", "total_balance_satoshis"):
+        if leaf[name]["source"] != label:
+            raise VerifyError(f"bitcoin: {name} must be labelled {label} for source {source_type}")
+    bh = leaf["block_height"]["value"]
+    if isinstance(bh, bool) or not isinstance(bh, int) or bh < 0:
+        raise VerifyError("bitcoin: block_height must be a non-negative int")
+    total_value = leaf["total_balance_satoshis"]["value"]
+    if not isinstance(total_value, str):
+        raise VerifyError("bitcoin: total_balance_satoshis must be a decimal string")
+    addresses = leaf.get("addresses")
+    if not isinstance(addresses, list) or not addresses:
+        raise VerifyError("bitcoin: addresses must be a non-empty list")
+    if len(addresses) > btc.MAX_ADDRESSES:
+        raise VerifyError("bitcoin: address list exceeds bound")
+    entries, seen_keys = [], set()
+    leaf_total = 0
+    for item in addresses:
+        if not isinstance(item, dict):
+            raise VerifyError("bitcoin: address entry is not an object")
+        for name in ("address", "address_type", "balance_satoshis"):
+            _check_field(item, name)
+        if item["balance_satoshis"]["source"] != label:
+            raise VerifyError("bitcoin: balance_satoshis source label mismatch")
+        try:
+            decoded = btc.decode_address(item["address"]["value"])
+            sats = btc.parse_satoshis(item["balance_satoshis"]["value"], "balance_satoshis")
+        except btc.BtcError as exc:
+            raise VerifyError(str(exc)) from exc
+        if decoded["address"] != item["address"]["value"]:
+            raise VerifyError("bitcoin: address is not in normalized form")
+        if decoded["address_type"] != item["address_type"]["value"]:
+            raise VerifyError("bitcoin: address_type does not match decoded address")
+        if decoded["key"] in seen_keys:
+            raise VerifyError("bitcoin: duplicate address (equivalent spelling) in leaf")
+        seen_keys.add(decoded["key"])
+        leaf_total += sats
+        if leaf_total > btc.MAX_SATOSHIS:
+            raise VerifyError("bitcoin: sum exceeds 21,000,000 BTC in satoshis")
+        entries.append(decoded)
+    if [e["address"] for e in entries] != sorted(e["address"] for e in entries):
+        raise VerifyError("bitcoin: addresses not in deterministic (sorted normalized) order")
+    try:
+        leaf_total_checked = btc.parse_satoshis(total_value, "total_balance_satoshis")
+    except btc.BtcError as exc:
+        raise VerifyError(str(exc)) from exc
+    if leaf_total_checked != leaf_total:
+        raise VerifyError("bitcoin: total_balance_satoshis does not equal the sum of per-address balances")
+    ref = leaf["raw_response_ref"]["value"]
+    raw = raw_by_ref.get(ref)
+    if raw is None:
+        raise VerifyError(f"bitcoin: saved raw response {ref} missing")
+    meta = raw.get("_meta") if isinstance(raw, dict) else None
+    if not isinstance(meta, dict):
+        raise VerifyError("bitcoin: raw response missing _meta")
+    if meta.get("source_type") != source_type:
+        raise VerifyError("bitcoin: raw _meta source_type does not match leaf")
+    if meta.get("endpoint") != leaf["endpoint"]["value"]:
+        raise VerifyError("bitcoin: raw _meta endpoint does not match leaf endpoint")
+    try:
+        parsed = btc.parse_btc_raw(raw, sorted(entries, key=lambda e: e["address"]))
+    except btc.BtcError as exc:
+        raise VerifyError(str(exc)) from exc
+    if meta.get("height") != parsed["block_height"] or meta.get("hash") != parsed["block_hash"]:
+        raise VerifyError("bitcoin: raw _meta height/hash does not match raw tip")
+    if parsed["block_height"] != bh:
+        raise VerifyError("bitcoin: block height mismatch vs raw")
+    if parsed["block_hash"] != leaf["block_hash"]["value"]:
+        raise VerifyError("bitcoin: block hash mismatch vs raw")
+    if str(parsed["total_balance_satoshis"]) != total_value:
+        raise VerifyError("bitcoin: total does not match saved raw response")
+    for item in addresses:
+        addr = item["address"]["value"]
+        if str(parsed["balances"][addr]) != item["balance_satoshis"]["value"]:
+            raise VerifyError(f"bitcoin: balance for {addr} does not match saved raw response")
+
 def compare_published(leaves, published):
     """published: {retrieved_at, source_url, values:{chain:{total_...: str}}, explanations:{chain:str}}"""
     diffs = []
@@ -230,7 +357,7 @@ def compare_published(leaves, published):
     explanations = (published or {}).get("explanations") or {}
     for leaf in sorted(leaves, key=lambda x: x["chain"]):
         chain = leaf["chain"]
-        if chain not in vals:
+        if leaf.get("leaf_type") != "chain_supply" or chain not in vals:
             continue
         chain_total = leaf["total_supply_base_units"]["value"]
         pub_total = vals[chain].get("total_supply_base_units")
@@ -554,8 +681,13 @@ def verify_snapshot(snapshot, raw_by_ref: dict, attestation=None, anchor_bytes=N
     if chains != sorted(chains): raise VerifyError("leaves not ordered by chain name")
     if snapshot.get("chains") != chains: raise VerifyError("snapshot chains header does not match leaves (leaf added/removed?)")
     if len(set(chains)) != len(chains): raise VerifyError("duplicate chain leaf")
+    btc_leaves = [x for x in leaves if x.get("leaf_type") == "btc_address_balance"]
+    if len(btc_leaves) > 1: raise VerifyError("more than one btc_address_balance leaf")
     for leaf in leaves:
         if leaf.get("leaf_type") not in LEAF_TYPES: raise VerifyError(f"unknown leaf_type {leaf.get('leaf_type')}")
+        if leaf.get("leaf_type") == "btc_address_balance":
+            verify_btc_leaf(leaf, raw_by_ref)
+            continue
         for name in ("read_status", "block_height", "block_hash", "total_supply_base_units", "raw_response_ref", "endpoint"):
             _check_field(leaf, name)
         # amounts must be decimal strings or null, never floats/ints-in-json (checked via type)
@@ -624,6 +756,47 @@ def write_sha256sums(outdir, filenames):
         fh.writelines(lines)
 
 # ---------------------------------------------------------------- CLI
+def _btc_entries_from_args(args):
+    try:
+        return btc.load_address_input(load_json_strict(args.btc_addresses))
+    except btc.BtcError as exc:
+        raise VerifyError(str(exc)) from exc
+
+def _add_btc_leaf(args, leaves, raw_files, rawdir):
+    """Append the optional btc leaf; returns nothing. Fixture mode
+    reads fixtures/bitcoin_raw.json; live mode reads the chosen source."""
+    address_source, entries = _btc_entries_from_args(args)
+    source_type = args.btc_source_type
+    if args.fixtures:
+        fpath = os.path.join(args.fixtures, "bitcoin_raw.json")
+        if not os.path.exists(fpath):
+            raise VerifyError("--btc-addresses given but fixtures/bitcoin_raw.json is missing")
+        raw = load_json_strict(fpath)
+        meta = raw.get("_meta") or {}
+        endpoint = args.btc_endpoint or meta.get("endpoint")
+        if meta.get("source_type"):
+            source_type = meta["source_type"]
+        write_canonical(os.path.join(rawdir, "bitcoin_raw.json"), raw)
+        raw_files.append("raw/bitcoin_raw.json")
+        leaves.append(build_btc_leaf(address_source, entries, raw, "bitcoin_raw.json",
+                                     endpoint, source_type, synthetic=bool(meta.get("synthetic"))))
+        return
+    endpoint = args.btc_endpoint or (btc.DEFAULT_EXPLORER_ENDPOINT if source_type == btc.SOURCE_EXPLORER else None)
+    if not endpoint:
+        raise VerifyError("--btc-endpoint is required for a bitcoin-node-rpc read")
+    try:
+        user, password = btc.rpc_credentials(args.btc_rpc_user_env, args.btc_rpc_pass_env)
+        raw, parsed = btc.read_btc(endpoint, source_type, entries, user=user, password=password)
+    except btc.BtcError as exc:
+        raise VerifyError(str(exc)) from exc
+    raw = dict(raw, _meta={"endpoint": endpoint, "height": parsed["block_height"],
+                           "hash": parsed["block_hash"], "source_type": source_type,
+                           "source": BTC_SOURCE_LABELS[source_type], "synthetic": False})
+    write_canonical(os.path.join(rawdir, "bitcoin_raw.json"), raw)
+    raw_files.append("raw/bitcoin_raw.json")
+    leaves.append(build_btc_leaf(address_source, entries, raw, "bitcoin_raw.json",
+                                 endpoint, source_type))
+
 def cmd_snapshot(args):
     outdir = args.out; os.makedirs(outdir, exist_ok=True)
     rawdir = os.path.join(outdir, "raw"); os.makedirs(rawdir, exist_ok=True)
@@ -661,6 +834,8 @@ def cmd_snapshot(args):
             leaves.append(build_leaf("omni", raw, "omni_raw.json", args.omni_endpoint, treasury=treasury_all.get("omni")))
         else:
             leaves.append(build_leaf("omni", None, None, None))
+    if getattr(args, "btc_addresses", None):
+        _add_btc_leaf(args, leaves, raw_files, rawdir)
     snap = build_snapshot(leaves, published)
     write_canonical(os.path.join(outdir, "snapshot.json"), snap)
     write_sha256sums(outdir, ["snapshot.json"] + raw_files)
@@ -724,7 +899,28 @@ def cmd_verify(args):
         if args.eth_endpoint: endpoints["ethereum"] = args.eth_endpoint
         if args.tron_endpoint: endpoints["tron"] = args.tron_endpoint
         if args.omni_endpoint: endpoints["omni"] = args.omni_endpoint
-        for leaf in snap["leaves"]: refetch_leaf(leaf, endpoints)
+        for leaf in snap["leaves"]:
+            if leaf.get("leaf_type") == "btc_address_balance":
+                source_type = leaf["btc_source_type"]["value"]
+                endpoint = args.btc_endpoint or leaf["endpoint"]["value"]
+                if getattr(args, "btc_source_type", None) and args.btc_source_type != source_type:
+                    raise VerifyError("--refetch bitcoin: --btc-source-type does not match leaf source type")
+                try:
+                    entries = [btc.decode_address(x["address"]["value"]) for x in leaf["addresses"]]
+                    entries = sorted(entries, key=lambda e: e["address"])
+                    user, password = btc.rpc_credentials(args.btc_rpc_user_env, args.btc_rpc_pass_env)
+                    parsed = btc.refetch_btc(endpoint, source_type, entries,
+                                              leaf["block_height"]["value"], leaf["block_hash"]["value"],
+                                              user=user, password=password)
+                except btc.BtcError as exc:
+                    raise VerifyError(str(exc)) from exc
+                for item in leaf["addresses"]:
+                    if str(parsed["balances"][item["address"]["value"]]) != item["balance_satoshis"]["value"]:
+                        raise VerifyError(f"--refetch bitcoin: balance mismatch for {item['address']['value']}")
+                if str(parsed["total_balance_satoshis"]) != leaf["total_balance_satoshis"]["value"]:
+                    raise VerifyError("--refetch bitcoin: total balance mismatch")
+            else:
+                refetch_leaf(leaf, endpoints)
         print("refetch check passed (public endpoint trusted for what it returns unless you run your own node)")
     print("VERIFY OK merkle_root=" + snap["merkle_root"])
     return 0
@@ -735,7 +931,12 @@ def main(argv=None):
     s = sub.add_parser("snapshot"); s.add_argument("--out", required=True)
     s.add_argument("--fixtures"); s.add_argument("--eth-endpoint", default=DEFAULT_ETH_ENDPOINT)
     s.add_argument("--tron-endpoint", default=DEFAULT_TRON_ENDPOINT); s.add_argument("--omni-endpoint")
-    s.add_argument("--treasury"); s.add_argument("--published"); s.set_defaults(fn=cmd_snapshot)
+    s.add_argument("--treasury"); s.add_argument("--published")
+    s.add_argument("--btc-addresses", help='JSON {"source": str, "addresses": [..]} (user-supplied list)')
+    s.add_argument("--btc-source-type", choices=sorted(btc.SOURCE_TYPES), default=btc.SOURCE_EXPLORER)
+    s.add_argument("--btc-endpoint", help="BTC node RPC URL or explorer API base (configurable, no API key)")
+    s.add_argument("--btc-rpc-user-env"); s.add_argument("--btc-rpc-pass-env")
+    s.set_defaults(fn=cmd_snapshot)
     a = sub.add_parser("anchor"); a.add_argument("--snapshot", required=True); a.add_argument("--out", required=True)
     a.add_argument("--issuer-key", required=True, help="env:VAR or file:PATH (hex secret, never committed)")
     a.add_argument("--auditor-key", required=True, help="env:VAR or file:PATH (distinct from issuer)")
@@ -744,6 +945,8 @@ def main(argv=None):
     v = sub.add_parser("verify"); v.add_argument("--snapshot", required=True); v.add_argument("--attestation")
     v.add_argument("--anchor"); v.add_argument("--tx"); v.add_argument("--refetch", action="store_true")
     v.add_argument("--eth-endpoint"); v.add_argument("--tron-endpoint"); v.add_argument("--omni-endpoint")
+    v.add_argument("--btc-endpoint"); v.add_argument("--btc-source-type", choices=sorted(btc.SOURCE_TYPES))
+    v.add_argument("--btc-rpc-user-env"); v.add_argument("--btc-rpc-pass-env")
     v.set_defaults(fn=cmd_verify)
     args = p.parse_args(argv)
     try:
