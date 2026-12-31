@@ -1018,6 +1018,15 @@ pub struct L1BridgeWatcher {
     /// shielded notes are unbacked; while this set is non-empty the bridge
     /// is halted (see `payouts_halted`).
     pub reversed_minted_txids: BTreeSet<String>,
+    /// Set only in memory by `clear_reorg_halt` after an operator clears a
+    /// reorg halt. Rollback removed the orphaned heights' stored hashes, so
+    /// the next scan cannot verify them against the active chain; this flag
+    /// lets that one rescan re-establish the hashes from the active chain
+    /// instead of failing closed on the hashes rollback deliberately
+    /// dropped. It is never persisted: a restart before the rescan loads
+    /// with the flag unset and halts fail-closed again (B-1), so the
+    /// operator must clear the halt again in the new process.
+    reorg_rescan_after_halt_clear: bool,
     pub pending_pegouts: Vec<PendingPegout>,
     /// Threshold BTC peg-out settlement intents and completed broadcasts (EXIT-M6).
     pub threshold_pegout_settlements: Vec<ThresholdPegoutSettlement>,
@@ -1071,6 +1080,7 @@ impl L1BridgeWatcher {
             minted_txids: BTreeSet::new(),
             minted_heights: BTreeMap::new(),
             reversed_minted_txids: BTreeSet::new(),
+            reorg_rescan_after_halt_clear: false,
             pending_pegouts: Vec::new(),
             threshold_pegout_settlements: Vec::new(),
             in_flight_pegout: None,
@@ -1512,6 +1522,15 @@ impl L1BridgeWatcher {
     pub fn clear_reorg_halt(&mut self) -> Result<usize, String> {
         let cleared = self.reversed_minted_txids.len();
         self.reversed_minted_txids.clear();
+        if cleared > 0 {
+            // Rollback dropped the orphaned heights' stored hashes, so the
+            // rescan that re-confirms a cleared deposit starts from a
+            // cursor whose successor heights have no verifiable hash. Mark
+            // that this operator clear authorizes one rescan to record the
+            // active-chain hashes again (see `scan_and_mint_pegins_inner`);
+            // without a clear, a missing hash still fails closed (M-1).
+            self.reorg_rescan_after_halt_clear = true;
+        }
         self.save_state()?;
         Ok(cleared)
     }
@@ -1551,6 +1570,7 @@ impl L1BridgeWatcher {
                 check_h = tip;
                 self.rollback_to_height(Some(check_h));
             }
+            let cursor_before_walk = self.last_scanned_height;
             let mut walked = 0usize;
             loop {
                 walked += 1;
@@ -1564,6 +1584,27 @@ impl L1BridgeWatcher {
                     self.block_hashes.get(&check_h).cloned()
                 };
                 let Some(stored) = stored else {
+                    // Post-halt-clear rescan: rollback removed the stored
+                    // hashes at and above the rolled-back cursor, and the
+                    // operator has since cleared the halt, so a missing
+                    // hash at or above that cursor is the expected state
+                    // the rescan exists to repair — not an unverifiable
+                    // chain. Step down to the cursor, then let the scan
+                    // below re-record the active-chain hashes from
+                    // `cursor + 1`. Missing hashes below the cursor (or
+                    // without an operator clear) still fail closed.
+                    if !unverifiable
+                        && self.reorg_rescan_after_halt_clear
+                        && cursor_before_walk.map_or(true, |c| check_h >= c)
+                    {
+                        match cursor_before_walk {
+                            Some(c) if check_h > c => {
+                                check_h = c;
+                                continue;
+                            }
+                            _ => break,
+                        }
+                    }
                     reorg_detected = true;
                     let had_minted =
                         !self.minted_txids.is_empty() || !self.minted_heights.is_empty();
@@ -1647,8 +1688,11 @@ impl L1BridgeWatcher {
                             && tx.amount_atomic != 0
                             && tx_confs0 >= self.min_confirmations
                             && self.pegin_intents.contains_key(&tx.sending_address)
-                            && self.minted_heights.get(&txid) != Some(&height)
                         {
+                            // Record this height's active hash even when
+                            // the height is unchanged: rollback removed
+                            // the stored hash, so a same-height
+                            // re-confirmation must re-establish it here.
                             self.block_hashes.insert(height, bhash.clone());
                             self.minted_heights.insert(txid.clone(), height);
                             self.save_state()?;
@@ -1720,9 +1764,10 @@ impl L1BridgeWatcher {
                         // deposit was parsed from this active block and
                         // pays a registered deposit address, so the
                         // sighting itself is the valid confirmation.
-                        if self.btc_deposit_intents.contains_key(&dep.deposit_address)
-                            && self.minted_heights.get(&mint_key) != Some(&height)
-                        {
+                        // Same-height re-confirmation after a rollback
+                        // must also re-record the hash rollback removed,
+                        // so there is no height-change precondition here.
+                        if self.btc_deposit_intents.contains_key(&dep.deposit_address) {
                             self.block_hashes.insert(height, bhash.clone());
                             self.minted_heights.insert(mint_key.clone(), height);
                             self.save_state()?;
@@ -1772,6 +1817,10 @@ impl L1BridgeWatcher {
             self.save_state()?;
         }
 
+        // The rescan completed and re-recorded the active-chain hashes, so
+        // the one-shot post-clear authorization is spent: any later missing
+        // hash fails closed again (M-1).
+        self.reorg_rescan_after_halt_clear = false;
         Ok((minted, reorg_detected))
     }
 
