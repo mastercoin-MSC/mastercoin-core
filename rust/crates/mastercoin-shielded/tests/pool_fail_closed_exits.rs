@@ -811,9 +811,20 @@ fn wal_replay_allows_vault_bound_transfer_epoch_swap_and_refuses_public_exit() {
     let base_bytes = std::fs::read(&base_wal).unwrap();
 
     let vault_tx_bytes = vault_tx.serialize();
+    // The epoch checkpoint must carry the root replay computes after
+    // applying the batch, so derive it by replaying the base WAL into a
+    // scratch pool and applying the same vault-bound transfer there.
+    let epoch_root_path = tmp.join("epoch-root.wal");
+    std::fs::write(&epoch_root_path, &base_bytes).unwrap();
+    let (mut epoch_pool, epoch_torn) =
+        ShieldedPoolState::replay_from_wal(pool_id, allowed.clone(), 4, &epoch_root_path).unwrap();
+    assert_eq!(epoch_torn, 0);
+    epoch_pool.submit_transfer_m2(&vault_tx_bytes).unwrap();
+    assert_eq!(epoch_pool.notes.len(), 5);
+    let epoch_root = epoch_pool.state_root();
     let mut epoch_rec = vec![WAL_REC_EPOCH];
     epoch_rec.extend_from_slice(&1u32.to_be_bytes());
-    epoch_rec.extend_from_slice(&[0u8; 32]);
+    epoch_rec.extend_from_slice(&epoch_root);
     epoch_rec.extend_from_slice(&1u32.to_be_bytes());
     epoch_rec.extend_from_slice(&(vault_tx_bytes.len() as u32).to_be_bytes());
     epoch_rec.extend_from_slice(&vault_tx_bytes);
