@@ -114,20 +114,108 @@ def field(value, source):
 def _is_eth_address(addr):
     return isinstance(addr, str) and len(addr) == 42 and addr[:2] == "0x" and all(c in "0123456789abcdefABCDEF" for c in addr[2:])
 
+def _b58check_payload(text):
+    """Return Base58Check payload or raise VerifyError (checksum verified)."""
+    if not isinstance(text, str) or not text or any(c not in _B58 for c in text):
+        raise VerifyError(f"invalid base58check address: {text!r}")
+    raw = _b58decode(text)
+    if len(raw) < 5:
+        raise VerifyError(f"invalid base58check address: {text!r}")
+    payload, checksum = raw[:-4], raw[-4:]
+    expect = hashlib.sha256(hashlib.sha256(payload).digest()).digest()[:4]
+    if checksum != expect:
+        raise VerifyError(f"base58check checksum mismatch: {text!r}")
+    return payload
+
+_B32 = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+
+def _bech32_valid(addr):
+    """Verify Bech32/Bech32m checksum (BIP173/BIP350)."""
+    if not isinstance(addr, str) or not (addr == addr.lower() or addr == addr.upper()):
+        return False
+    a = addr.lower()
+    if len(a) > 90 or len(a) < 8:
+        return False
+    pos = a.rfind("1")
+    if pos < 1 or pos + 7 > len(a):
+        return False
+    hrp = a[:pos]
+    if hrp not in ("bc", "tb"):
+        return False
+    try:
+        data = [_B32.index(c) for c in a[pos + 1:]]
+    except ValueError:
+        return False
+    # polymod
+    gen = [0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3]
+    chk = 1
+    values = [ord(x) >> 5 for x in hrp] + [0] + [ord(x) & 31 for x in hrp] + data
+    for v in values:
+        top = chk >> 25
+        chk = ((chk & 0x1FFFFFF) << 5) ^ v
+        for i in range(5):
+            if (top >> i) & 1:
+                chk ^= gen[i]
+    return chk in (1, 0x2BC830A3)
+
+def _tron_payload(addr):
+    """Return 21-byte Tron payload (0x41 + 20 bytes) or raise VerifyError."""
+    if not isinstance(addr, str):
+        raise VerifyError(f"invalid tron address {addr!r}")
+    a = addr.strip()
+    if a.startswith("T"):
+        payload = _b58check_payload(a)
+        if len(payload) != 21 or payload[:1] != b"\x41":
+            raise VerifyError(f"invalid tron address (version byte must be 0x41): {addr!r}")
+        return payload
+    if len(a) == 42 and all(c in "0123456789abcdefABCDEF" for c in a):
+        raw = bytes.fromhex(a)
+        if len(raw) != 21 or raw[:1] != b"\x41":
+            raise VerifyError(f"invalid tron address (version byte must be 0x41): {addr!r}")
+        return raw
+    raise VerifyError(f"invalid tron address {addr!r}")
+
 def _is_tron_address(addr):
     if not isinstance(addr, str):
         return False
-    if addr.startswith("T") and len(addr) == 34 and all(c in _B58 for c in addr):
+    try:
+        _tron_payload(addr)
         return True
-    # hex Tron address: 41 + 20 bytes
-    return len(addr) == 42 and addr[:2].lower() == "41" and all(c in "0123456789abcdefABCDEF" for c in addr)
+    except Exception:
+        return False
 
 def _is_omni_address(addr):
     if not isinstance(addr, str) or not (26 <= len(addr) <= 62):
         return False
-    if addr.startswith(("bc1", "tb1")):
-        return all(c in "qpzry9x8gf2tvdw0s3jn54khce6mua7l" for c in addr[3:].lower()) and addr == addr.lower() or addr == addr.upper()
-    return all(c in _B58 for c in addr)
+    low = addr.lower()
+    if low.startswith(("bc1", "tb1")):
+        return _bech32_valid(addr)
+    try:
+        payload = _b58check_payload(addr)
+    except Exception:
+        return False
+    return len(payload) == 21
+
+def _parse_hex_nonnegative(value, field="hex value"):
+    """Parse hex string/int to non-negative int; reject negative hex strings."""
+    if isinstance(value, bool):
+        raise VerifyError(f"{field}: negative/invalid hex rejected: {value!r}")
+    if isinstance(value, int):
+        if value < 0:
+            raise VerifyError(f"{field}: negative hex rejected: {value!r}")
+        return value
+    if isinstance(value, str):
+        s = value.strip()
+        if not s or "-" in s or s.startswith("+"):
+            raise VerifyError(f"{field}: negative/invalid hex rejected: {value!r}")
+        try:
+            n = int(s, 16)
+        except ValueError:
+            raise VerifyError(f"{field}: invalid hex: {value!r}") from None
+        if n < 0:
+            raise VerifyError(f"{field}: negative hex rejected: {value!r}")
+        return n
+    raise VerifyError(f"{field}: invalid hex: {value!r}")
 
 def validate_address(chain, addr):
     ok = {"ethereum": _is_eth_address, "tron": _is_tron_address, "omni": _is_omni_address}[chain](addr) if chain in CHAINS else False
@@ -142,8 +230,11 @@ def normalize_address(chain, addr):
     a = addr.strip()
     if chain == "ethereum":
         return a.lower()
-    if chain == "tron" and len(a) == 42 and all(c in "0123456789abcdefABCDEF" for c in a):
-        return a.lower()
+    if chain == "tron":
+        try:
+            return _tron_payload(a).hex()
+        except Exception:
+            return a.lower()
     if chain == "omni" and a.lower().startswith(("bc1", "tb1")):
         return a.lower()
     return a
@@ -191,10 +282,10 @@ def parse_ethereum_raw(raw):
         raise VerifyError("ethereum block hash changed between reads (reorg/check failed)")
     if block.get("number") != block_after.get("number"):
         raise VerifyError("ethereum block number changed between reads")
-    height = int(block["number"], 16)
-    total = int(supply_hex, 16)
+    height = _parse_hex_nonnegative(block.get("number"), "ethereum block number")
+    total = _parse_hex_nonnegative(supply_hex, "ethereum totalSupply")
     return {"chain": "ethereum", "block_height": height, "block_hash": block["hash"],
-            "block_time": int(block["timestamp"], 16) if block.get("timestamp") else None,
+            "block_time": _parse_hex_nonnegative(block["timestamp"], "ethereum block timestamp") if block.get("timestamp") else None,
             "total_supply_base_units": str(total)}
 
 def _tron_surface_error(obj, what="tron call"):
@@ -228,14 +319,15 @@ def parse_tron_raw(raw):
     if not isinstance(call, dict):
         raise VerifyError("tron raw missing block/call objects")
     height, block_id, ts = _tron_block_parts(block)
-    if raw.get("block_after") is not None:
-        h2, id2, _ = _tron_block_parts(raw["block_after"])
-        if h2 != height or id2 != block_id:
-            raise VerifyError("tron block changed between reads (tip moved during read)")
+    if not isinstance(raw, dict) or raw.get("block_after") is None:
+        raise VerifyError("tron raw missing block_after (tip must be rechecked after read)")
+    h2, id2, _ = _tron_block_parts(raw["block_after"])
+    if h2 != height or id2 != block_id:
+        raise VerifyError("tron block changed between reads (tip moved during read)")
     results = call.get("constant_result") or []
     if not results:
         raise VerifyError("tron raw missing constant_result")
-    total = int(results[0], 16)
+    total = _parse_hex_nonnegative(results[0], "tron totalSupply")
     return {"chain": "tron", "block_height": height, "block_hash": block_id,
             "block_time": int(ts) // 1000 if ts else None,
             "total_supply_base_units": str(total)}
@@ -246,12 +338,20 @@ def parse_omni_raw(raw):
     block_hash = _rpc_result(raw, "blockhash")
     if not isinstance(prop, dict):
         raise VerifyError("omni raw property not an object")
-    if prop.get("propertyid") is not None and int(prop["propertyid"]) != OMNI_PROPERTY:
+    if isinstance(prop.get("propertyid"), bool) or prop.get("propertyid") != OMNI_PROPERTY:
         raise VerifyError(f"omni raw property is {prop.get('propertyid')}, expected {OMNI_PROPERTY}")
-    if raw.get("blockcount_after") is not None:
-        after = _rpc_result(raw, "blockcount_after")
-        if int(after) != int(height):
-            raise VerifyError("omni blockcount changed between reads (tip moved during read)")
+    if prop.get("divisible") is not True:
+        raise VerifyError("omni raw property 31 must be divisible (divisible must be true)")
+    if not isinstance(raw, dict) or raw.get("blockcount_after") is None:
+        raise VerifyError("omni raw missing blockcount_after (tip must be rechecked after read)")
+    after = _rpc_result(raw, "blockcount_after")
+    if isinstance(after, bool) or int(after) != int(height):
+        raise VerifyError("omni blockcount changed between reads (tip moved during read)")
+    if raw.get("blockhash_after") is None:
+        raise VerifyError("omni raw missing blockhash_after (block hash must be rechecked after read)")
+    block_hash_after = _rpc_result(raw, "blockhash_after")
+    if block_hash_after != block_hash:
+        raise VerifyError("omni block hash changed between reads (reorg/check failed)")
     # totaltokens are token units (8 decimals for divisible property 31), including
     # whole numbers with no decimal point: "123" means 123 tokens, not 123 base units.
     total_raw = prop.get("totaltokens")
@@ -278,15 +378,11 @@ def _b58decode(text):
 
 def _tron_abi_address(addr):
     """ABI-encode a Tron address argument as 32-byte hex (no 0x)."""
-    if addr.startswith("T"):
-        raw = _b58decode(addr)  # 0x41 + 20 bytes + 4-byte checksum
-        if len(raw) < 21:
-            raise VerifyError(f"invalid tron address {addr!r}")
-        body = raw[:21]
-        return (b"\x00" * 11 + body[1:]).hex() if body[:1] == b"\x41" else (b"\x00" * 12 + body[-20:]).hex()
-    if len(addr) == 42 and all(c in "0123456789abcdefABCDEF" for c in addr):
-        return (b"\x00" * 11 + bytes.fromhex(addr)[1:]).hex() if addr[:2].lower() == "41" else (b"\x00" * 12 + bytes.fromhex(addr)).hex()
-    raise VerifyError(f"invalid tron address {addr!r}")
+    payload = _tron_payload(addr)  # 0x41 + 20 bytes, checksum/version verified
+    out = (b"\x00" * 12 + payload[1:]).hex()
+    if len(out) != 64:
+        raise VerifyError(f"invalid tron ABI address encoding for {addr!r}")
+    return out
 
 def parse_treasury_balances(chain, raw, addresses):
     """Recompute treasury balances from saved raw chain responses. Returns {address: str}."""
@@ -306,19 +402,21 @@ def parse_treasury_balances(chain, raw, addresses):
             result = _rpc_result({"x": resp}, "x")
             if not isinstance(result, str):
                 raise VerifyError("ethereum treasury balance result not hex string")
-            bal = int(result, 16)
+            bal = _parse_hex_nonnegative(result, "ethereum treasury balance")
         elif chain == "tron":
             _tron_surface_error(resp, f"tron balanceOf call for {addr}")
             c = resp.get("result") if isinstance(resp, dict) and isinstance(resp.get("result"), dict) and "constant_result" in resp["result"] else resp
             results = (c or {}).get("constant_result") or []
             if not results:
                 raise VerifyError(f"tron treasury balance for {addr} missing constant_result")
-            bal = int(results[0], 16)
+            bal = _parse_hex_nonnegative(results[0], "tron treasury balance")
         elif chain == "omni":
             result = _rpc_result({"x": resp}, "x")
             if not isinstance(result, dict) or "balance" not in result:
                 raise VerifyError(f"omni treasury balance for {addr} missing balance")
             b = result["balance"]
+            if isinstance(b, int) and not isinstance(b, bool) and b < 0:
+                raise VerifyError("omni treasury balance: negative rejected")
             bal = b * (10 ** 8) if isinstance(b, int) and not isinstance(b, bool) else parse_decimal_to_base_units(b, 8, "omni treasury balance") if isinstance(b, str) else (_ for _ in ()).throw(VerifyError("omni treasury balance type rejected"))
         else:
             raise VerifyError(chain)
@@ -575,17 +673,24 @@ def _get_json(url, timeout=30):
         return json.loads(resp.read().decode())
 
 def read_ethereum(endpoint, height=None):
-    tag = hex(height) if height is not None else "latest"
-    block = _post_json(endpoint, {"jsonrpc": "2.0", "id": 1, "method": "eth_getBlockByNumber", "params": [tag, False]})
-    if not block.get("result"):
-        raise VerifyError("ethereum eth_getBlockByNumber returned no result")
-    num = block["result"]["number"]
-    call = _post_json(endpoint, {"jsonrpc": "2.0", "id": 2, "method": "eth_call",
-                                 "params": [{"to": ETH_USDT, "data": TOTAL_SUPPLY_SELECTOR}, num]})
-    block_after = _post_json(endpoint, {"jsonrpc": "2.0", "id": 3, "method": "eth_getBlockByNumber", "params": [num, False]})
-    raw = {"block": block, "total_supply_call": call, "block_after": block_after}
-    parsed = parse_ethereum_raw(raw)  # fails if hash changed
-    return raw, parsed
+    last_exc = None
+    for _attempt in range(MAX_READ_ATTEMPTS):
+        tag = hex(height) if height is not None else "latest"
+        block = _post_json(endpoint, {"jsonrpc": "2.0", "id": 1, "method": "eth_getBlockByNumber", "params": [tag, False]})
+        if not block.get("result"):
+            raise VerifyError("ethereum eth_getBlockByNumber returned no result")
+        num = block["result"]["number"]
+        call = _post_json(endpoint, {"jsonrpc": "2.0", "id": 2, "method": "eth_call",
+                                     "params": [{"to": ETH_USDT, "data": TOTAL_SUPPLY_SELECTOR}, num]})
+        block_after = _post_json(endpoint, {"jsonrpc": "2.0", "id": 3, "method": "eth_getBlockByNumber", "params": [num, False]})
+        raw = {"block": block, "total_supply_call": call, "block_after": block_after}
+        try:
+            return raw, parse_ethereum_raw(raw)
+        except VerifyError as exc:
+            if "changed between reads" not in str(exc) and "hash changed" not in str(exc):
+                raise
+            last_exc = exc
+    raise VerifyError(f"ethereum block kept changing after {MAX_READ_ATTEMPTS} attempts: {last_exc}")
 
 def _eth_call(endpoint, data, block_tag, call_id=2):
     return _post_json(endpoint, {"jsonrpc": "2.0", "id": call_id, "method": "eth_call",
@@ -661,7 +766,8 @@ def read_omni(endpoint, height=None):
         raw = {"property": rpc("omni_getproperty", [OMNI_PROPERTY]),
                "blockcount": {"result": h},
                "blockhash": rpc("getblockhash", [h]),
-               "blockcount_after": rpc("getblockcount", [])}
+               "blockcount_after": rpc("getblockcount", []),
+               "blockhash_after": rpc("getblockhash", [h])}
         try:
             return raw, parse_omni_raw(raw)
         except VerifyError as exc:
@@ -678,6 +784,7 @@ def read_omni_treasury(endpoint, addresses, height=None):
         h = int(rpc("getblockcount", [])["result"])
         if height is not None and int(height) != h:
             raise VerifyError(f"omni historical refetch unsupported: requested height {height} but current tip is {h}; omni_getbalance reads current tip state only")
+        hash_before = rpc("getblockhash", [h])["result"]
         calls = []
         for addr in addresses:
             validate_address("omni", addr)
@@ -686,8 +793,36 @@ def read_omni_treasury(endpoint, addresses, height=None):
         if h_after != h:
             last_exc = VerifyError("omni blockcount changed between reads (tip moved during read)")
             continue
+        hash_after = rpc("getblockhash", [h])["result"]
+        if hash_after != hash_before:
+            last_exc = VerifyError("omni block hash changed between reads (tip moved during read)")
+            continue
         return calls
     raise VerifyError(f"omni block kept changing after {MAX_READ_ATTEMPTS} attempts: {last_exc}")
+
+def _is_tip_moved(exc):
+    s = str(exc)
+    return any(t in s for t in ("changed between reads", "tip moved", "historical refetch unsupported", "block kept changing", "hash changed"))
+
+def read_with_treasury(chain, endpoint, addresses):
+    """Read supply+treasury as one pair; if tip moves between them retry pair together, bounded."""
+    last = None
+    for _ in range(MAX_READ_ATTEMPTS):
+        if chain == "ethereum": raw, parsed = read_ethereum(endpoint)
+        elif chain == "tron": raw, parsed = read_tron(endpoint)
+        else: raw, parsed = read_omni(endpoint)
+        if not addresses:
+            return raw, parsed
+        try:
+            if chain == "ethereum": calls = read_ethereum_treasury(endpoint, addresses, parsed["block_height"])
+            elif chain == "tron": calls = read_tron_treasury(endpoint, addresses, parsed["block_height"])
+            else: calls = read_omni_treasury(endpoint, addresses, parsed["block_height"])
+        except VerifyError as exc:
+            if not _is_tip_moved(exc): raise
+            last = exc; continue
+        raw = dict(raw); raw["treasury_calls"] = calls
+        return raw, parsed
+    raise VerifyError(f"{chain}: tip kept moving between supply and treasury reads after {MAX_READ_ATTEMPTS} attempts: {last}")
 
 def refetch_leaf(leaf, endpoints):
     chain = leaf["chain"]
@@ -813,18 +948,34 @@ def signing_digest(claim) -> bytes:
     return _tagged_hash("MC_ISSUER_POR_V1", pre)
 
 def validate_claim(claim):
-    if claim["property_id"] < 1: raise VerifyError("property_id must be >=1")
-    if claim["epoch"] < 1: raise VerifyError("epoch must be >=1")
+    if not isinstance(claim, dict):
+        raise VerifyError("claim must be a JSON object")
+    tag = claim.get("network_tag")
+    if not isinstance(tag, str) or not (1 <= len(tag) <= 32) or not all(c.isalnum() and c.isascii() or c in "-_" for c in tag):
+        raise VerifyError("network_tag must be 1..=32 chars [A-Za-z0-9_-]")
+    _U64 = (1 << 64) - 1
+    _bounds = {"property_id": (1, (1 << 32) - 1), "epoch": (1, _U64),
+               "l1_circulating_atomic": (0, _U64), "l2_shielded_locked_atomic": (0, _U64),
+               "offchain_reserves_atomic": (0, _U64), "timestamp_unix": (0, _U64),
+               "expiry_unix": (0, (1 << 48) - 1)}
+    for _k, (_lo, _hi) in _bounds.items():
+        _v = claim.get(_k)
+        if not isinstance(_v, int) or isinstance(_v, bool): raise VerifyError(f"{_k} must be int")
+        if not (_lo <= _v <= _hi): raise VerifyError(f"{_k} out of range [{_lo}, {_hi}]: {_v}")
+    _require_hex32(claim.get("issuer_pubkey"), "issuer_pubkey")
+    _require_hex32(claim.get("auditor_pubkey"), "auditor_pubkey")
+    _require_hex32(claim.get("report_sha256"), "report_sha256")
+    _require_hex32(claim.get("attestation_uri_sha256"), "attestation_uri_sha256", allow_zero=True)
     if claim["offchain_reserves_atomic"] < claim["l1_circulating_atomic"]:
         raise VerifyError("offchain_reserves < l1_circulating (MCPR1 solvency check)")
     if claim["l2_shielded_locked_atomic"] > claim["l1_circulating_atomic"]:
         raise VerifyError("l2_shielded_locked > l1_circulating")
-    if claim["issuer_pubkey"] == claim["auditor_pubkey"]:
+    # Compare decoded bytes: the same key in lower/UPPER hex must not pass.
+    if bytes.fromhex(claim["issuer_pubkey"]) == bytes.fromhex(claim["auditor_pubkey"]):
         raise VerifyError("issuer and auditor keys must differ")
-    if claim["report_sha256"] == "0" * 64: raise VerifyError("report_sha256 must be non-zero")
+    if bytes.fromhex(claim["report_sha256"]) == b"\x00" * 32: raise VerifyError("report_sha256 must be non-zero")
     if claim["expiry_unix"] <= claim["timestamp_unix"] or claim["timestamp_unix"] == 0:
         raise VerifyError("expiry must be > non-zero timestamp")
-    if claim["expiry_unix"] >= (1 << 48): raise VerifyError("expiry exceeds u48")
 
 def encode_mcpr1(claim, digest: bytes) -> bytes:
     validate_claim(claim)
@@ -847,6 +998,7 @@ def decode_mcpr1(data: bytes):
          "offchain_reserves_atomic": struct.unpack(">Q", data[26:34])[0],
          "expiry_unix": struct.unpack(">Q", b"\x00\x00" + data[34:40])[0],
          "attestation_digest": data[40:72].hex()}
+    if d["expiry_unix"] == 0: raise VerifyError("MCPR1 expiry_unix must be non-zero")
     if d["property_id"] < 1 or d["epoch"] < 1: raise VerifyError("MCPR1 property/epoch <1")
     if d["offchain_reserves_atomic"] < d["l1_circulating_atomic"]: raise VerifyError("MCPR1 solvency violation")
     if d["attestation_digest"] == "0" * 64: raise VerifyError("MCPR1 digest zero")
@@ -901,22 +1053,57 @@ def make_attestation(snapshot_bytes: bytes, issuer_secret: int, auditor_secret: 
     att["mcpr1_class_c_script_hex"] = wrap_class_c(anchor).hex()
     return att
 
+_CLAIM_KEYS = ["network_tag", "property_id", "epoch", "l1_circulating_atomic",
+               "l2_shielded_locked_atomic", "offchain_reserves_atomic", "issuer_pubkey",
+               "auditor_pubkey", "report_sha256", "attestation_uri_sha256",
+               "timestamp_unix", "expiry_unix"]
+
+def _decode_hex_field(value, name):
+    if not isinstance(value, str) or len(value) % 2 or not all(c in "0123456789abcdefABCDEF" for c in value):
+        raise VerifyError(f"{name} must be even-length hex")
+    return bytes.fromhex(value)
+
+def expected_mcpr1(att, digest: bytes) -> bytes:
+    """MCPR1 anchor recomputed from the attestation claim + digest (never trusted from file)."""
+    if not isinstance(att, dict):
+        raise VerifyError("attestation must be a JSON object")
+    try:
+        claim = {k: att[k] for k in _CLAIM_KEYS}
+    except KeyError as exc:
+        raise VerifyError(f"attestation missing claim field {exc}") from exc
+    return encode_mcpr1(claim, digest)
+
+def _check_attestation_anchor_fields(att, digest: bytes) -> bytes:
+    expected = expected_mcpr1(att, digest)
+    if att.get("mcpr1_anchor_hex") is not None:
+        if _decode_hex_field(att["mcpr1_anchor_hex"], "mcpr1_anchor_hex") != expected:
+            raise VerifyError("attestation mcpr1_anchor_hex mismatch vs recomputed MCPR1 from attestation")
+    if att.get("mcpr1_class_c_script_hex") is not None:
+        if _decode_hex_field(att["mcpr1_class_c_script_hex"], "mcpr1_class_c_script_hex") != wrap_class_c(expected):
+            raise VerifyError("attestation mcpr1_class_c_script_hex mismatch vs recomputed MCPR1 from attestation")
+    return expected
+
 def verify_attestation(att, snapshot_bytes: bytes):
-    claim_keys = ["network_tag", "property_id", "epoch", "l1_circulating_atomic",
-                  "l2_shielded_locked_atomic", "offchain_reserves_atomic", "issuer_pubkey",
-                  "auditor_pubkey", "report_sha256", "attestation_uri_sha256",
-                  "timestamp_unix", "expiry_unix"]
-    claim = {k: att[k] for k in claim_keys}
+    if not isinstance(att, dict):
+        raise VerifyError("attestation must be a JSON object")
+    try:
+        claim = {k: att[k] for k in _CLAIM_KEYS}
+    except KeyError as exc:
+        raise VerifyError(f"attestation missing claim field {exc}") from exc
     validate_claim(claim)
-    if claim["report_sha256"] != sha256_hex(snapshot_bytes):
+    # Canonical (decoded-byte) key comparison, defence in depth beside validate_claim.
+    if bytes.fromhex(claim["issuer_pubkey"]) == bytes.fromhex(claim["auditor_pubkey"]):
+        raise VerifyError("issuer and auditor keys must differ")
+    if bytes.fromhex(claim["report_sha256"]) != hashlib.sha256(snapshot_bytes).digest():
         raise VerifyError("attestation report_sha256 mismatch with snapshot SHA-256")
     digest = signing_digest(claim)
-    if att.get("attestation_digest") != digest.hex():
+    if _decode_hex_field(att.get("attestation_digest"), "attestation_digest") != digest:
         raise VerifyError("attestation digest mismatch (recomputed signing digest)")
-    if not bip340_verify(bytes.fromhex(claim["issuer_pubkey"]), digest, bytes.fromhex(att["issuer_sig"])):
+    if not bip340_verify(bytes.fromhex(claim["issuer_pubkey"]), digest, _decode_hex_field(att.get("issuer_sig"), "issuer_sig")):
         raise VerifyError("issuer BIP340 signature invalid")
-    if not bip340_verify(bytes.fromhex(claim["auditor_pubkey"]), digest, bytes.fromhex(att["auditor_sig"])):
+    if not bip340_verify(bytes.fromhex(claim["auditor_pubkey"]), digest, _decode_hex_field(att.get("auditor_sig"), "auditor_sig")):
         raise VerifyError("auditor BIP340 signature invalid")
+    _check_attestation_anchor_fields(att, digest)
     return digest
 
 # ---------------------------------------------------------------- verify
@@ -926,11 +1113,117 @@ def _reject_floats(text):
 
 def _check_field(obj, name):
     f = obj.get(name)
-    if not isinstance(f, dict) or f.get("source") not in ALLOWED_SOURCES or "value" not in f:
-        raise VerifyError(f"field {name} missing source label/value")
+    if not isinstance(f, dict) or set(f.keys()) != {"value", "source"} or f.get("source") not in ALLOWED_SOURCES:
+        raise VerifyError(f"field {name} missing source label/value or has unexpected keys")
     return f
 
+def _hex_bytes_ok(v, n):
+    return isinstance(v, str) and len(v) == 2 * n and all(c in "0123456789abcdefABCDEF" for c in v)
+
+def _require_hex32(v, name, allow_zero=False):
+    if not _hex_bytes_ok(v, 32):
+        raise VerifyError(f"{name} must be exact 32-byte hex (64 chars)")
+    if not allow_zero and v.lower() == "0" * 64:
+        raise VerifyError(f"{name} must be non-zero")
+
+def _parse_tx_anchor_payloads(tx_bytes):
+    """Return MCPR1 payloads from OP_RETURN output scripts; no substring search."""
+    if not isinstance(tx_bytes, (bytes, bytearray)) or not tx_bytes:
+        raise VerifyError("empty transaction")
+    tx_bytes = bytes(tx_bytes)
+    if tx_bytes[0] == 0x6A:
+        return [unwrap_class_c(tx_bytes)]
+    # Parse raw Bitcoin tx (legacy or segwit) and unwrap each OP_RETURN output.
+    pos = 0
+    def take(n):
+        nonlocal pos
+        if pos + n > len(tx_bytes): raise VerifyError("malformed transaction (truncated)")
+        b = tx_bytes[pos:pos+n]; pos += n; return b
+    def varint():
+        nonlocal pos
+        if pos >= len(tx_bytes): raise VerifyError("malformed transaction (truncated varint)")
+        first = tx_bytes[pos]; pos += 1
+        if first < 0xFD: return first
+        if first == 0xFD:
+            v = struct.unpack("<H", take(2))[0]
+            if v < 0xFD: raise VerifyError("malformed transaction (non-canonical CompactSize)")
+            return v
+        if first == 0xFE:
+            v = struct.unpack("<I", take(4))[0]
+            if v <= 0xFFFF: raise VerifyError("malformed transaction (non-canonical CompactSize)")
+            return v
+        v = struct.unpack("<Q", take(8))[0]
+        if v <= 0xFFFFFFFF: raise VerifyError("malformed transaction (non-canonical CompactSize)")
+        return v
+    take(4)
+    segwit = False
+    if pos < len(tx_bytes) and tx_bytes[pos] == 0:
+        if pos + 1 >= len(tx_bytes): raise VerifyError("malformed transaction (truncated segwit marker/flag)")
+        if tx_bytes[pos + 1] != 1: raise VerifyError("malformed transaction (SegWit flag must be 1)")
+        segwit = True; pos += 2
+    n_in = varint()
+    if n_in == 0: raise VerifyError("malformed transaction (no inputs)")
+    for _ in range(n_in):
+        take(32); take(4); take(varint()); take(4)
+    payloads = []
+    n_out = varint()
+    if n_out == 0: raise VerifyError("malformed transaction (no outputs)")
+    for _ in range(n_out):
+        take(8); slen = varint(); script = take(slen)
+        if script and script[0] == 0x6A:
+            payloads.append(unwrap_class_c(script))
+    if segwit:
+        for _ in range(n_in):
+            for _item in range(varint()):
+                take(varint())
+    take(4)
+    if pos != len(tx_bytes): raise VerifyError("malformed transaction (trailing bytes)")
+    if not payloads:
+        raise VerifyError("anchor bytes not in transaction (no OP_RETURN output)")
+    return payloads
+
+def _verify_published(snapshot, leaves):
+    if "published_comparison" not in snapshot: return
+    pc = snapshot.get("published_comparison")
+    if not isinstance(pc, list): raise VerifyError("published_comparison must be a list")
+    by_chain = {x["chain"]: x for x in leaves}
+    seen = set(); order = []
+    for e in pc:
+        if not isinstance(e, dict) or set(e.keys()) != {"chain","chain_total_supply_base_units","published_total_supply_base_units","difference_base_units","published_source_url","published_retrieved_at","label"}:
+            raise VerifyError("published_comparison entry has unexpected/missing fields")
+        for n in ("chain","chain_total_supply_base_units","published_total_supply_base_units","difference_base_units","published_source_url","published_retrieved_at","label"): _check_field(e, n)
+        if e["chain"]["source"] != "input" or e["chain_total_supply_base_units"]["source"] != "chain" or e["published_total_supply_base_units"]["source"] != "tether-published" or e["difference_base_units"]["source"] != "tether-published" or e["published_source_url"]["source"] != "tether-published" or e["published_retrieved_at"]["source"] != "tether-published" or e["label"]["source"] != "input":
+            raise VerifyError("published_comparison source labels invalid")
+        chain = e["chain"]["value"]; order.append(chain)
+        if chain not in by_chain or chain in seen: raise VerifyError(f"published_comparison unknown/duplicate chain {chain!r}")
+        seen.add(chain)
+        leaf_total = by_chain[chain]["total_supply_base_units"]["value"]
+        if e["chain_total_supply_base_units"]["value"] != leaf_total: raise VerifyError(f"published_comparison chain_total mismatch for {chain}")
+        pub = e["published_total_supply_base_units"]["value"]
+        if pub is not None:
+            if not isinstance(pub, str): raise VerifyError("published total must be decimal string or null")
+            parse_amount(pub, "published total")
+        diff = e["difference_base_units"]["value"]
+        expected = None if (leaf_total is None or pub is None) else str(int(leaf_total) - int(pub))
+        if diff != expected: raise VerifyError(f"published_comparison difference mismatch for {chain}: {diff!r} != {expected!r}")
+        label = e["label"]["value"]
+        if expected is None:
+            if label != "not-comparable": raise VerifyError(f"published_comparison label must be not-comparable for {chain}")
+        elif expected == "0":
+            if label != "match": raise VerifyError(f"published_comparison label must be match for {chain}")
+        else:
+            if not isinstance(label, str) or not label or label in ("match", "not-comparable"): raise VerifyError(f"published_comparison label invalid for non-zero difference on {chain}")
+    if order != sorted(order): raise VerifyError("published_comparison not ordered by chain")
+
+def _is_valid_block_hash(v):
+    if not isinstance(v, str): return False
+    h = v[2:] if v.lower().startswith("0x") else v
+    return len(h) == 64 and all(c in "0123456789abcdefABCDEF" for c in h)
+
 def verify_snapshot(snapshot, raw_by_ref: dict, attestation=None, anchor_bytes=None, tx_bytes=None):
+    if not isinstance(snapshot, dict): raise VerifyError("snapshot must be a JSON object")
+    if not isinstance(raw_by_ref, dict): raise VerifyError("raw responses must be a JSON object")
+    if attestation is not None and not isinstance(attestation, dict): raise VerifyError("attestation must be a JSON object")
     if snapshot.get("format") != FORMAT: raise VerifyError("snapshot format mismatch")
     leaves = snapshot.get("leaves")
     if not isinstance(leaves, list) or not leaves: raise VerifyError("snapshot has no leaves")
@@ -940,11 +1233,28 @@ def verify_snapshot(snapshot, raw_by_ref: dict, attestation=None, anchor_bytes=N
     if len(set(chains)) != len(chains): raise VerifyError("duplicate chain leaf")
     btc_leaves = [x for x in leaves if x.get("leaf_type") == "btc_address_balance"]
     if len(btc_leaves) > 1: raise VerifyError("more than one btc_address_balance leaf")
+    if btc_leaves and btc_leaves[0].get("chain") != "bitcoin": raise VerifyError("btc_address_balance leaf must have chain 'bitcoin'")
+    _supply_chains = [x.get("chain") for x in leaves if x.get("leaf_type") != "btc_address_balance"]
+    if _supply_chains != CHAINS: raise VerifyError(f"chains must equal expected chain set {CHAINS} plus optional bitcoin leaf (chain dropped or unknown chain added)")
     for leaf in leaves:
+        if not isinstance(leaf, dict): raise VerifyError("leaf not an object")
         if leaf.get("leaf_type") not in LEAF_TYPES: raise VerifyError(f"unknown leaf_type {leaf.get('leaf_type')}")
         if leaf.get("leaf_type") == "btc_address_balance":
             verify_btc_leaf(leaf, raw_by_ref)
             continue
+        if leaf.get("chain") not in CHAINS: raise VerifyError(f"unknown chain {leaf.get('chain')!r}")
+        _allowed_common = {"leaf_type","chain","read_status","block_height","block_hash","total_supply_base_units","raw_response_ref","endpoint"}
+        _is_read = isinstance(leaf.get("read_status"), dict) and leaf["read_status"].get("value") == "READ"
+        _allowed = set(_allowed_common)
+        if _is_read:
+            _allowed |= {"synthetic_fixture"}
+            if leaf.get("chain") in ("ethereum","tron"): _allowed |= {"block_time_unix","contract"}
+            if leaf.get("chain") == "omni": _allowed |= {"property_id"}
+            _allowed |= {"treasury"}
+        else:
+            if leaf.get("chain") == "omni": _allowed |= {"property_id"}
+        if set(leaf.keys()) - _allowed: raise VerifyError(f"{leaf.get('chain')}: unexpected leaf fields {sorted(set(leaf.keys()) - _allowed)}")
+        if _is_read and not (_allowed - {"treasury", "block_time_unix"}).issubset(set(leaf.keys())): raise VerifyError(f"{leaf.get('chain')}: READ leaf missing fields {sorted((_allowed - {'treasury','block_time_unix'}) - set(leaf.keys()))}")
         for name in ("read_status", "block_height", "block_hash", "total_supply_base_units", "raw_response_ref", "endpoint"):
             _check_field(leaf, name)
         # amounts must be decimal strings or null, never floats/ints-in-json (checked via type)
@@ -957,6 +1267,8 @@ def verify_snapshot(snapshot, raw_by_ref: dict, attestation=None, anchor_bytes=N
         if bh is not None and (isinstance(bh, bool) or not isinstance(bh, int)): raise VerifyError("block_height must be int or null")
         # chain-labelled values must match saved raw response
         if leaf["read_status"]["value"] == "READ":
+            if not _is_valid_block_hash(leaf["block_hash"]["value"]): raise VerifyError(f"{leaf['chain']}: READ block_hash must be a valid 32-byte hex hash")
+            if isinstance(bh, bool) or not isinstance(bh, int) or bh < 0: raise VerifyError(f"{leaf['chain']}: READ block_height must be a non-negative int")
             if leaf["read_status"]["source"] != "chain": raise VerifyError(f"{leaf['chain']}: READ read_status must be labelled chain")
             ref = leaf["raw_response_ref"]["value"]
             raw = raw_by_ref.get(ref)
@@ -983,6 +1295,21 @@ def verify_snapshot(snapshot, raw_by_ref: dict, attestation=None, anchor_bytes=N
             if parsed["block_hash"] != leaf["block_hash"]["value"]: raise VerifyError(f"{leaf['chain']}: block hash mismatch vs raw")
             if parsed["total_supply_base_units"] != leaf["total_supply_base_units"]["value"]:
                 raise VerifyError(f"{leaf['chain']}: chain-labelled total supply does not match saved raw chain response (tether-published figure in chain field?)")
+            # block_time / contract / property_id against recorded raw data
+            if parsed.get("block_time") is not None:
+                if "block_time_unix" not in leaf: raise VerifyError(f"{leaf['chain']}: READ leaf missing block_time_unix")
+                _check_field(leaf, "block_time_unix")
+                if leaf["block_time_unix"]["source"] != "chain" or leaf["block_time_unix"]["value"] != parsed["block_time"]: raise VerifyError(f"{leaf['chain']}: block_time_unix mismatch vs raw")
+            elif "block_time_unix" in leaf: raise VerifyError(f"{leaf['chain']}: unexpected block_time_unix")
+            if leaf["chain"] == "ethereum":
+                _check_field(leaf, "contract")
+                if leaf["contract"]["value"] != ETH_USDT or leaf["contract"]["source"] != "input": raise VerifyError("ethereum contract mismatch vs recorded USDT contract")
+            elif leaf["chain"] == "tron":
+                _check_field(leaf, "contract")
+                if leaf["contract"]["value"] != TRON_USDT or leaf["contract"]["source"] != "input": raise VerifyError("tron contract mismatch vs recorded USDT contract")
+            elif leaf["chain"] == "omni":
+                _check_field(leaf, "property_id")
+                if leaf["property_id"]["value"] != OMNI_PROPERTY or leaf["property_id"]["source"] != "input": raise VerifyError("omni property_id must be 31")
             # Treasury: recompute every balance and derived value from saved raw data.
             if "treasury" in leaf:
                 treas = leaf["treasury"]
@@ -1017,32 +1344,45 @@ def verify_snapshot(snapshot, raw_by_ref: dict, attestation=None, anchor_bytes=N
         elif leaf["read_status"]["value"] == "NOT READ":
             if "treasury" in leaf: raise VerifyError(f"{leaf['chain']}: NOT READ leaf must not carry treasury balances labelled chain")
             if leaf["total_supply_base_units"]["value"] is not None: raise VerifyError(f"{leaf['chain']}: NOT READ leaf must have null total")
-            for name in ("read_status", "block_height", "block_hash", "total_supply_base_units"):
+            if leaf["block_height"]["value"] is not None: raise VerifyError(f"{leaf['chain']}: NOT READ leaf must have null block_height")
+            if leaf["block_hash"]["value"] is not None: raise VerifyError(f"{leaf['chain']}: NOT READ leaf must have null block_hash")
+            if leaf["raw_response_ref"]["value"] is not None: raise VerifyError(f"{leaf['chain']}: NOT READ leaf must have null raw_response_ref")
+            if leaf["chain"] == "omni":
+                _check_field(leaf, "property_id")
+                if leaf["property_id"]["value"] != OMNI_PROPERTY or leaf["property_id"]["source"] != "input": raise VerifyError("omni NOT READ property_id must be 31")
+            for name in ("read_status", "block_height", "block_hash", "total_supply_base_units", "endpoint", "raw_response_ref"):
                 if leaf[name]["source"] != "input": raise VerifyError(f"{leaf['chain']}: NOT READ field {name} must be labelled input, not chain")
         else:
             raise VerifyError(f"{leaf['chain']}: read_status must be READ or NOT READ")
     if merkle_root(leaves) != snapshot.get("merkle_root"): raise VerifyError("Merkle root mismatch (leaf tampered/added/removed?)")
+    _verify_published(snapshot, leaves)
+    digest = None; decoded_anchor = None; expected_anchor = None
+    if anchor_bytes is not None:
+        decoded_anchor = decode_mcpr1(bytes(anchor_bytes))
     if attestation is not None:
+        _require_hex32(attestation.get("attestation_digest"), "attestation_digest")
+        if not _hex_bytes_ok(attestation.get("issuer_sig"), 64) or not _hex_bytes_ok(attestation.get("auditor_sig"), 64): raise VerifyError("attestation signatures must be exact 64-byte hex")
         digest = verify_attestation(attestation, canonical_bytes(snapshot))
-        if anchor_bytes is not None:
-            decoded = decode_mcpr1(anchor_bytes)
-            if decoded["attestation_digest"] != digest.hex(): raise VerifyError("anchor digest mismatch vs attestation")
-            if decoded["property_id"] != attestation["property_id"]: raise VerifyError("anchor property mismatch")
+        # Always recompute the expected MCPR1; never trust supplied anchor bytes.
+        expected_anchor = _check_attestation_anchor_fields(attestation, digest)
+        if anchor_bytes is not None and bytes(anchor_bytes) != expected_anchor:
+            raise VerifyError("anchor bytes mismatch vs recomputed MCPR1 from attestation")
     if tx_bytes is not None:
-        if anchor_bytes is None: raise VerifyError("tx check requires anchor")
-        # accept raw tx bytes containing anchor, or OP_RETURN script containing it
-        if anchor_bytes not in tx_bytes:
-            try:
-                inner = unwrap_class_c(tx_bytes)
-                if inner != anchor_bytes: raise VerifyError("anchor bytes not in transaction")
-            except VerifyError:
-                raise VerifyError("anchor bytes not in transaction")
+        payloads = _parse_tx_anchor_payloads(bytes(tx_bytes))
+        for _p in payloads: decode_mcpr1(_p)
+        _bound = expected_anchor if expected_anchor is not None else (bytes(anchor_bytes) if anchor_bytes is not None else None)
+        if _bound is not None:
+            for _p in payloads:
+                if _p != _bound: raise VerifyError("transaction MCPR1 payload mismatch vs attestation/anchor (tx not bound to attestation)")
     return True
 
 # ---------------------------------------------------------------- IO helpers
 def load_json_strict(path):
     with open(path, "r", encoding="utf-8") as fh:
-        return _reject_floats(fh.read())
+        obj = _reject_floats(fh.read())
+    if not isinstance(obj, dict):
+        raise VerifyError(f"{path}: JSON root must be an object, got {type(obj).__name__}")
+    return obj
 
 def write_canonical(path, obj):
     data = canonical_bytes(obj)
@@ -1124,27 +1464,21 @@ def cmd_snapshot(args):
         # live reads: every chain-labelled value, treasury balances included, is
         # read from chain and the raw responses are saved with the snapshot.
         eth_ep, tron_ep = args.eth_endpoint, args.tron_endpoint
-        raw, parsed = read_ethereum(eth_ep)
-        if treasury_all.get("ethereum"):
-            t = validate_treasury_input("ethereum", treasury_all["ethereum"])
-            raw["treasury_calls"] = read_ethereum_treasury(eth_ep, t["addresses"], parsed["block_height"])
+        _eth_addrs = validate_treasury_input("ethereum", treasury_all["ethereum"])["addresses"] if treasury_all.get("ethereum") else None
+        raw, parsed = read_with_treasury("ethereum", eth_ep, _eth_addrs)
         write_canonical(os.path.join(rawdir, "ethereum_raw.json"),
             dict(raw, _meta={"endpoint": eth_ep, "height": parsed["block_height"], "hash": parsed["block_hash"], "source": "chain", "synthetic": False}))
         raw_files.append("raw/ethereum_raw.json")
         leaves.append(build_leaf("ethereum", raw, "ethereum_raw.json", eth_ep, treasury=treasury_all.get("ethereum")))
-        raw, parsed = read_tron(tron_ep)
-        if treasury_all.get("tron"):
-            t = validate_treasury_input("tron", treasury_all["tron"])
-            raw["treasury_calls"] = read_tron_treasury(tron_ep, t["addresses"], parsed["block_height"])
+        _tron_addrs = validate_treasury_input("tron", treasury_all["tron"])["addresses"] if treasury_all.get("tron") else None
+        raw, parsed = read_with_treasury("tron", tron_ep, _tron_addrs)
         write_canonical(os.path.join(rawdir, "tron_raw.json"),
             dict(raw, _meta={"endpoint": tron_ep, "height": parsed["block_height"], "hash": parsed["block_hash"], "source": "chain", "synthetic": False}))
         raw_files.append("raw/tron_raw.json")
         leaves.append(build_leaf("tron", raw, "tron_raw.json", tron_ep, treasury=treasury_all.get("tron")))
         if args.omni_endpoint:
-            raw, parsed = read_omni(args.omni_endpoint)
-            if treasury_all.get("omni"):
-                t = validate_treasury_input("omni", treasury_all["omni"])
-                raw["treasury_calls"] = read_omni_treasury(args.omni_endpoint, t["addresses"], parsed["block_height"])
+            _omni_addrs = validate_treasury_input("omni", treasury_all["omni"])["addresses"] if treasury_all.get("omni") else None
+            raw, parsed = read_with_treasury("omni", args.omni_endpoint, _omni_addrs)
             write_canonical(os.path.join(rawdir, "omni_raw.json"),
                 dict(raw, _meta={"endpoint": args.omni_endpoint, "height": parsed["block_height"], "hash": parsed["block_hash"], "source": "chain", "synthetic": False}))
             raw_files.append("raw/omni_raw.json")
@@ -1190,11 +1524,12 @@ def _load_bundle(snapshot_path):
     raw_by_ref = {}
     for leaf in snap.get("leaves", []):
         ref = (leaf.get("raw_response_ref") or {}).get("value")
-        if ref:
-            # refs are basenames under raw/ next to snapshot, or relative paths
-            for cand in (os.path.join(base, "raw", ref), os.path.join(base, ref)):
-                if os.path.exists(cand):
-                    raw_by_ref[ref] = load_json_strict(cand); break
+        if ref is not None:
+            if not isinstance(ref, str) or not ref or ref in (".", "..") or ".." in ref.replace("\\", "/").split("/") or "/" in ref or "\\" in ref or os.path.isabs(ref) or os.path.splitdrive(ref)[0]:
+                raise VerifyError(f"raw_response_ref must be a bare basename (no .., separators or absolute paths): {ref!r}")
+            cand = os.path.join(base, "raw", ref)
+            if os.path.exists(cand):
+                raw_by_ref[ref] = load_json_strict(cand)
     return snap, raw_by_ref, base
 
 def cmd_verify(args):
@@ -1204,14 +1539,15 @@ def cmd_verify(args):
     if canonical_bytes(snap) != snap_bytes:
         raise VerifyError("snapshot file is not canonical JSON")
     att = load_json_strict(args.attestation) if args.attestation else None
+    def _hex_file(path):
+        with open(path, encoding="utf-8") as fh: text = fh.read().strip()
+        return _decode_hex_field(text, path)
     anchor = None
     if args.anchor:
-        with open(args.anchor, encoding="utf-8") as fh: anchor = bytes.fromhex(fh.read().strip())
-    elif att and att.get("mcpr1_anchor_hex"):
-        anchor = bytes.fromhex(att["mcpr1_anchor_hex"])
-    tx = None
-    if args.tx:
-        with open(args.tx, encoding="utf-8") as fh: tx = bytes.fromhex(fh.read().strip())
+        anchor = _hex_file(args.anchor)
+    elif att and att.get("mcpr1_anchor_hex") is not None:
+        anchor = _decode_hex_field(att["mcpr1_anchor_hex"], "mcpr1_anchor_hex")
+    tx = _hex_file(args.tx) if args.tx else None
     verify_snapshot(snap, raw_by_ref, att, anchor, tx)
     if args.refetch:
         endpoints = {}
