@@ -62,10 +62,15 @@ test("updates index lists every issue newest first with headline, date and summa
   });
 });
 
-test("homepage carries one small link to Updates", () => {
-  const links = [...home.matchAll(/<a\b[^>]*href="\/?updates\/[^"]*"[^>]*>/g)];
-  assert.equal(links.length, 1);
-  assert.ok(links[0][0].includes('href="/updates/"'));
+test("homepage features the latest update near the top", () => {
+  const latest = issues.reduce((a, b) => (b.number > a.number ? b : a));
+  const blockStart = home.indexOf('id="latest"');
+  assert.ok(blockStart > -1, "homepage has a latest-updates block");
+  assert.ok(blockStart < home.indexOf('id="pillars"'), "latest block sits near the top");
+  const block = home.slice(blockStart, home.indexOf("</section>", blockStart));
+  assert.ok(block.includes('href="/updates/' + latest.file + '"'), "features the latest issue");
+  assert.ok(block.includes(latest.title), "shows its title");
+  assert.ok(block.includes('href="/updates/"'), "links to all updates");
   assert.doesNotMatch(home, /href="\/?digest\//);
   assert.ok(index.includes('href="/contributors.html"'));
   assert.ok(read("updates/001-entering-2027.html").includes('href="/contributors.html"'));
