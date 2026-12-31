@@ -1,5 +1,16 @@
 # Commerce primitives: protocol escrow and reversible sends
 
+> **TL;DR — Spec at a Glance**
+>
+> | Field | Summary |
+> |---|---|
+> | **Purpose** | Grounds protocol escrow (2-of-3 Bitcoin multisig with pre-signed `nLockTime` refunds) and L1 reversible sends against Omni Core's per-address balance model and feature-activation machinery. |
+> | **Status** | Design specification sketch; convention 2-of-3 escrow is implemented in Rust (`mastercoin-escrow`), while L1 reversible sends remain design-only in C++ (expanded in `design/REVERSIBLE-SENDS.md`). |
+> | **Activation / Gate** | Convention escrow requires zero L1 consensus changes (standard Type `0` Simple Send + P2SH multisig); L1 reversible sends require future consensus activation behind `NEVER_ACTIVATED_BLOCK`. |
+> | **Wire / Surface** | Standard Omni Type `0` Simple Send (2-of-3 P2SH multisig + `nLockTime` refunds); reserved L1 Savings enums Types `10` (`MSC_TYPE_SAVINGS_MARK`) and `11` (`MSC_TYPE_SAVINGS_COMPROMISED`); legacy e-commerce slot note `60`–`63`. |
+> | **Code Entrypoints** | [`rust/crates/mastercoin-escrow/src/multisig.rs`](../../rust/crates/mastercoin-escrow/src/multisig.rs), [`rust/crates/mastercoin-escrow/src/flow.rs`](../../rust/crates/mastercoin-escrow/src/flow.rs), [`src/omnicore/omnicore.h`](../../src/omnicore/omnicore.h) |
+> | **Read Next** | [design/REVERSIBLE-SENDS.md](design/REVERSIBLE-SENDS.md), [FREEBAY-MARKETPLACE-SPEC.md](FREEBAY-MARKETPLACE-SPEC.md) |
+
 **Status:** design spec sketch only — no implementation, no activation
 decision, no code in this document's change. Decisions marked **OPEN**
 are Antony's.

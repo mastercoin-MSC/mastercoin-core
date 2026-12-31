@@ -4,6 +4,6 @@
   "description": "A browser wallet for Mastercoin. Keys stay on this device.",
   "start_url": "./index.html",
   "display": "standalone",
-  "background_color": "#e7efe8",
-  "theme_color": "#0c3b44"
+  "background_color": "#e7f0f4",
+  "theme_color": "#063b52"
 }

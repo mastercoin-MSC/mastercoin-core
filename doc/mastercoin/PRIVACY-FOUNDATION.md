@@ -1,5 +1,16 @@
 # Mastercoin Privacy Foundation & Whitepaper Feature Architecture
 
+> **TL;DR — Spec at a Glance**
+>
+> | Field | Summary |
+> |---|---|
+> | **Purpose** | Specifies the zero-consensus v2 federation shielded pool (`ShieldedTransferV2`, multi-asset Pedersen commitments, 64-bit Bulletproofs, Triptych rings, and L1 `MSC1` checkpoints) plus layered whitepaper primitives. |
+> | **Status** | Active prototype on Signet/regtest only (implemented across `mastercoin-shielded`, `contrib/mastercoin/poc/`, and `poc-rs/`); not a mainnet path — superseded for native assets by the consensus Plonky3 layer (`design/SHIELDED-CONSENSUS-POOL.md`). |
+> | **Activation / Gate** | Zero L1 consensus changes (uses standard Type `0` Simple Send to 2-of-3 P2SH multisig and 48-byte `OP_RETURN` anchors); mainnet shielded activation remains parked at `NEVER_ACTIVATED_BLOCK`. |
+> | **Wire / Surface** | `msc1` / `tmsc1` prototype addresses, `ShieldedTransferV2` (64-bit Bulletproofs + Triptych/linear ring proofs + ChaCha20-Poly1305 envelopes), and 48-byte `MSC1` L1 state-root `OP_RETURN` checkpoints. |
+> | **Code Entrypoints** | [`rust/crates/mastercoin-shielded/src/shielded_v2.rs`](../../rust/crates/mastercoin-shielded/src/shielded_v2.rs), [`rust/crates/mastercoin-shielded/src/triptych.rs`](../../rust/crates/mastercoin-shielded/src/triptych.rs), [`contrib/mastercoin/poc/v2.py`](../../contrib/mastercoin/poc/v2.py), [`contrib/mastercoin/poc-rs/src/shielded_v2.rs`](../../contrib/mastercoin/poc-rs/src/shielded_v2.rs) |
+> | **Read Next** | [design/SHIELDED-CONSENSUS-POOL.md](design/SHIELDED-CONSENSUS-POOL.md), [ADDRESS-FORMATS.md](ADDRESS-FORMATS.md) |
+
 > **Status note (16 Dec 2026):** the 2-of-3 federation shielded pool described here (`msc1...` / `tmsc1...`, ~2,050 chars) is **signet/prototype-only** and is not a mainnet path. For Mastercoin-native assets, the approved direction is the consensus-enforced pool-less Plonky3 private transfer layer (`mscp1...` / `smscp1...`, 64–65 chars, verified by `omnicored` via #767; mainnet off until an approved activation height): [design/SHIELDED-CONSENSUS-POOL.md](design/SHIELDED-CONSENSUS-POOL.md). For a side-by-side comparison of every address prefix across L1, QSB, and both shielded layers, see [ADDRESS-FORMATS.md](ADDRESS-FORMATS.md).
 
 This document reviews PR #12 (`cursor/mastercoin-layer-design-e10b`) and PR #15

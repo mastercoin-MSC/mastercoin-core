@@ -694,3 +694,63 @@ pub fn verify_recursive_ood_batch(
         _ => Err(LedgerError::InvalidStarkProof),
     }
 }
+
+#[cfg(test)]
+mod wave8a_mutation_tests {
+    use super::*;
+    use p3_field::BasedVectorSpace;
+
+    #[test]
+    fn wave8a_ood_air_exhaustive_trace_mutation_audit() {
+        let alpha = Challenge::from_basis_coefficients_slice(&[
+            Val::new(3),
+            Val::new(5),
+            Val::new(7),
+            Val::new(11),
+            Val::new(13),
+        ])
+        .unwrap();
+        let z_h = Challenge::from(Val::new(17));
+        let q_chunks = vec![Challenge::from(Val::new(2)), Challenge::from(Val::new(4))];
+        let q_zps = vec![Challenge::from(Val::new(3)), Challenge::from(Val::new(5))];
+        // Q = 2*3 + 4*5 = 26; z_h * Q = 17 * 26 = 442.
+        // Horner(alpha, [c0, c1]) = c0 * alpha + c1. Pick c0 = 1, c1 = z_h * Q - alpha.
+        let q_val = q_chunks[0] * q_zps[0] + q_chunks[1] * q_zps[1];
+        let c0 = Challenge::ONE;
+        let c1 = z_h * q_val - alpha;
+        let claim = RecursiveOodClaim {
+            alpha,
+            z_h,
+            quotient_chunks: q_chunks,
+            quotient_zps: q_zps,
+            constraints: vec![c0, c1],
+        };
+        let claims = [claim.clone(), claim];
+        let air = RecursiveOodAir::new(&claims).unwrap();
+        let trace = build_ood_air_trace(&claims).unwrap();
+        let pi_u32 = build_ood_public_inputs(LedgerNetwork::Regtest, &claims).unwrap();
+        let pi: Vec<Val> = pi_u32.iter().map(|&x| Val::new(x)).collect();
+        p3_air::check_constraints(&air, &trace, &pi);
+
+        let check_reject = |label: &str, f: &dyn Fn(&mut RowMajorMatrix<Val>)| {
+            let mut bad = trace.clone();
+            f(&mut bad);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                p3_air::check_constraints(&air, &bad, &pi);
+            }));
+            assert!(res.is_err(), "UNDER-CONSTRAINED OOD AIR CELL: {label}");
+        };
+
+        // Each claim has 2 quotient rows + 2 constraint rows + 1 final row = 5 rows.
+        check_reject("O_Q_ACC[0] non-zero at OP_Q_ZERO", &|m| m.values[0 * OOD_AIR_WIDTH + O_Q_ACC] = Val::ONE);
+        check_reject("O_Q_ACC[0] tampered mid-quotient", &|m| m.values[1 * OOD_AIR_WIDTH + O_Q_ACC] += Val::ONE);
+        check_reject("O_Q_ACC[0] tampered at OP_HOLD_Q", &|m| m.values[3 * OOD_AIR_WIDTH + O_Q_ACC] += Val::ONE);
+        check_reject("O_C_ACC[0] non-zero at OP_C_ZERO", &|m| m.values[2 * OOD_AIR_WIDTH + O_C_ACC] = Val::ONE);
+        check_reject("O_C_ACC[0] tampered mid-Horner", &|m| m.values[3 * OOD_AIR_WIDTH + O_C_ACC] += Val::ONE);
+        check_reject("O_ALPHA[0] tampered at OP_PIN_ALPHA", &|m| m.values[2 * OOD_AIR_WIDTH + O_ALPHA] += Val::ONE);
+        check_reject("O_ALPHA[0] tampered at OP_HOLD_ALPHA", &|m| m.values[3 * OOD_AIR_WIDTH + O_ALPHA] += Val::ONE);
+        check_reject("O_C_ACC[0] tampered at OP_IS_FINAL (claim 0)", &|m| m.values[4 * OOD_AIR_WIDTH + O_C_ACC] += Val::ONE);
+        check_reject("O_Q_ACC[0] tampered at OP_IS_FINAL (claim 1)", &|m| m.values[9 * OOD_AIR_WIDTH + O_Q_ACC] += Val::ONE);
+    }
+}
+

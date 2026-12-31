@@ -8,18 +8,21 @@ use mastercoin_swap::pay_intent::{
 #[test]
 fn test_auto_rail_classifier_across_all_major_chains_and_uris() {
     // 1. Mastercoin Plonky3 private & Shielded & QSB
-    let mscp = classify_destination("mscp1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq").unwrap();
+    let mscp =
+        classify_destination("msc1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9srhmfr6")
+            .unwrap();
     assert_eq!(mscp.rail, PaymentRail::MastercoinPlonky3Private);
     assert_eq!(mscp.network, NetworkClass::Mainnet);
     assert!(mscp.is_privacy_native);
 
-    let smscp = classify_destination("smscp1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq").unwrap();
+    let smscp =
+        classify_destination("smsc1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9swf7tvu")
+            .unwrap();
     assert_eq!(smscp.rail, PaymentRail::MastercoinPlonky3Private);
     assert_eq!(smscp.network, NetworkClass::Testnet);
 
-    let msc_pool = classify_destination("msc1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq").unwrap();
-    assert_eq!(msc_pool.rail, PaymentRail::MastercoinShieldedPool);
-    assert!(msc_pool.is_privacy_native);
+    assert!(classify_destination("mscp1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq").is_err());
+    assert!(classify_destination("msc1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq").is_err());
 
     let qsb = classify_destination("qs1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq").unwrap();
     assert_eq!(qsb.rail, PaymentRail::MastercoinQsb);
@@ -73,10 +76,8 @@ fn test_auto_rail_classifier_across_all_major_chains_and_uris() {
     assert_eq!(arb.evm_chain_id, Some(42161));
     assert_eq!(arb.uri_amount_hint.as_deref(), Some("1000000"));
 
-    let sep = classify_destination(
-        "ethereum:0xA97e902FC5152d40dA7d8d019A6c68fB7B120eD0@11155111",
-    )
-    .unwrap();
+    let sep = classify_destination("ethereum:0xA97e902FC5152d40dA7d8d019A6c68fB7B120eD0@11155111")
+        .unwrap();
     assert_eq!(sep.network, NetworkClass::Testnet);
 
     // 6. Solana, DOGE, BCH, DASH, ZEC-t
@@ -136,7 +137,7 @@ fn test_pay_intent_gasless_stealth_routing_and_adversarial_guards() {
         source_network: NetworkClass::Mainnet,
         source_asset_symbol: "MSC".into(),
         amount_atomic: 500_000_000,
-        destination_input: "mscp1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq".into(),
+        destination_input: "msc1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9srhmfr6".into(),
         privacy_level: PrivacyLevel::PrivateHub,
         user_has_zero_native_gas: true,
         tor_socks5_ready: true,
@@ -177,8 +178,7 @@ fn test_pay_intent_gasless_stealth_routing_and_adversarial_guards() {
         source_network: NetworkClass::Mainnet,
         source_asset_symbol: "BTC".into(),
         amount_atomic: 100_000,
-        destination_input: "tb1p3uygclnky8qzu8rwvghts5525fg3y8areer5sc6h90l2e3zhjcnqpd86cu"
-            .into(),
+        destination_input: "tb1p3uygclnky8qzu8rwvghts5525fg3y8areer5sc6h90l2e3zhjcnqpd86cu".into(),
         privacy_level: PrivacyLevel::Standard,
         user_has_zero_native_gas: false,
         tor_socks5_ready: true,

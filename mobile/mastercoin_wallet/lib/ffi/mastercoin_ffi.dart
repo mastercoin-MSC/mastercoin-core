@@ -544,6 +544,7 @@ class MastercoinFfi {
   Map<String, dynamic> mcpm2Scan({
     required String viewSkHex,
     required String recipientVpkHex,
+    required String recipientPkHashHex,
     required String commitmentHex,
     required String envelopeHex,
   }) =>
@@ -551,6 +552,7 @@ class MastercoinFfi {
         jsonEncode({
           'view_sk_hex': viewSkHex.trim(),
           'recipient_vpk_hex': recipientVpkHex.trim(),
+          'recipient_pk_hash_hex': recipientPkHashHex.trim(),
           'commitment_hex': commitmentHex.trim(),
           'envelope_hex': envelopeHex.trim(),
         }),

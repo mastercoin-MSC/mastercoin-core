@@ -73,6 +73,7 @@ fn sample_record(
             adaptor_secret_be: Some([0xAB; 32]),
             ..Default::default()
         },
+        participant_token_hash: None,
     }
 }
 
@@ -506,6 +507,7 @@ fn test_msc_high_01_maker_force_refund_falls_back_to_claim_sweep_and_msc_high_02
             btc_refund_sk_be: Some(maker_refund_sk.to_be_bytes()),
             ..Default::default()
         },
+        participant_token_hash: None,
     };
     journal_a.save(&maker_rec).unwrap();
 
@@ -594,6 +596,7 @@ fn test_msc_high_01_maker_force_refund_falls_back_to_claim_sweep_and_msc_high_02
             xmr_view_sk_le: Some(view_sk_le),
             ..Default::default()
         },
+        participant_token_hash: None,
     };
     journal_b.save(&taker_rec).unwrap();
 
