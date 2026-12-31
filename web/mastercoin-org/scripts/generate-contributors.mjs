@@ -199,7 +199,12 @@ function main() {
   const startIdx = current.indexOf(BEGIN_MARKER);
   const endIdx = current.indexOf(END_MARKER);
   if (startIdx === -1 || endIdx === -1 || endIdx < startIdx) {
-    console.error(`Could not find ${BEGIN_MARKER} ... ${END_MARKER} in ${TARGET_HTML}`);
+    // The published honor page is hand-curated. Do not require or rewrite a generated block.
+    if (checkOnly) {
+      console.log("contributors.html is hand-curated; generator check skipped.");
+      return;
+    }
+    console.error("contributors.html is hand-curated and has no generated block; refusing to rewrite it.");
     process.exit(1);
   }
 

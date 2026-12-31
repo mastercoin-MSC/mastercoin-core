@@ -9,11 +9,22 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SITE_DIR = path.resolve(__dirname, "..");
 const PUBLIC_DIR = path.join(SITE_DIR, "public");
 const CONTRIBUTORS_HTML = path.join(PUBLIC_DIR, "contributors.html");
+const CONTRIBUTORS_CSS = path.join(PUBLIC_DIR, "contributors.css");
+const CONTRIBUTORS_JS = path.join(PUBLIC_DIR, "contributors.js");
 const INDEX_HTML = path.join(PUBLIC_DIR, "index.html");
 const GENERATOR = path.join(SITE_DIR, "scripts", "generate-contributors.mjs");
+const ARCHIVE_DIR = path.join(PUBLIC_DIR, "archive");
 
 const html = fs.readFileSync(CONTRIBUTORS_HTML, "utf8");
+const css = fs.readFileSync(CONTRIBUTORS_CSS, "utf8");
+const js = fs.readFileSync(CONTRIBUTORS_JS, "utf8");
 const indexHtml = fs.readFileSync(INDEX_HTML, "utf8");
+
+function section(id) {
+  const match = html.match(new RegExp('<section id="' + id + '"[\\s\\S]*?</section>'));
+  assert.ok(match, "missing #" + id + " section");
+  return match[0];
+}
 
 test("contributors.html keeps strict CSP with zero inline scripts/styles and zero network requests on load", () => {
   assert.match(html, /http-equiv="Content-Security-Policy"/i);
@@ -22,59 +33,109 @@ test("contributors.html keeps strict CSP with zero inline scripts/styles and zer
   assert.match(html, /style-src 'self'/);
   assert.doesNotMatch(html, /unsafe-inline/i);
   assert.doesNotMatch(html, /<style\b/i);
+  assert.doesNotMatch(html, /\sstyle\s*=/i);
   assert.doesNotMatch(html, /<script(?![^>]*\bsrc="\/)[^>]*>/i);
+  assert.doesNotMatch(html, /\son[a-z]+\s*=/i);
+  assert.match(html, /<link rel="stylesheet" href="\/contributors\.css">/);
+  assert.match(html, /<script src="\/theme-init\.js"><\/script>/);
+  assert.match(html, /<script src="\/contributors\.js"><\/script>/);
   assert.doesNotMatch(html, /\b(?:src|href)="https?:\/\/[^"]*\.(?:js|css|woff2?|ttf|png|jpg|svg)"/i);
+  assert.doesNotMatch(css, /@import\b/i);
+  assert.doesNotMatch(css, /url\(\s*['"]?https?:/i);
 });
 
-test("build-time generator --check passes", () => {
+test("theme toggle uses the shared mastercoin-org-theme key", () => {
+  const init = fs.readFileSync(path.join(PUBLIC_DIR, "theme-init.js"), "utf8");
+  assert.match(init, /mastercoin-org-theme/);
+  assert.match(js, /mastercoin-org-theme/);
+  for (const choice of ["light", "dark", "auto"]) {
+    assert.match(html, new RegExp('data-theme-choice="' + choice + '"'));
+  }
+});
+
+test("generator --check does not replace the hand-curated contributor list", () => {
+  const before = fs.readFileSync(CONTRIBUTORS_HTML, "utf8");
   execFileSync(process.execPath, [GENERATOR, "--check"], { stdio: "pipe" });
+  assert.equal(fs.readFileSync(CONTRIBUTORS_HTML, "utf8"), before);
+  assert.doesNotMatch(before, /BEGIN:GENERATED-CONTRIBUTORS/);
 });
 
 test("no commit counts appear anywhere on contributors.html", () => {
   assert.doesNotMatch(html, /\b\d[\d,]*\s+commits?\b/i);
 });
 
-test("special shout-out and required 'With thanks' entries are present without voantony", () => {
-  const withThanksMatch = html.match(/<section id="with-thanks"[\s\S]*?<\/section>/);
-  assert.ok(withThanksMatch, "missing #with-thanks section");
-  const withThanks = withThanksMatch[0];
+test("museum sections and required honor entries are present, and voantony is not featured", () => {
+  const ids = [...html.matchAll(/<section id="([^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(ids, ["about", "quantum", "revival", "community", "omni", "everyone", "archive"]);
 
-  // Special shout-out (Amendment 3)
-  assert.match(withThanks, /David Johnston/);
-  assert.match(withThanks, /Bernardo/);
-  assert.match(withThanks, /981,797/);
-  assert.match(withThanks, /QSB/);
-  assert.match(withThanks, /Signet/i);
+  const quantum = section("quantum");
+  assert.match(quantum, /David Johnston/);
+  assert.match(quantum, /Bernardo/);
+  assert.match(quantum, /981,797/);
+  assert.match(quantum, /QSB/);
+  assert.match(quantum, /Signet/i);
 
-  // Featured honor entries (Original + Amendment 2)
+  const revival = section("revival");
+  assert.match(revival, /hypothesis-next/);
+  assert.match(revival, /Early contributor to the Mastercoin revival and its most prolific bug-hunter/);
+  assert.match(revival, /first revival contributor/);
+  assert.match(revival, /Bernardo Johnston/);
+
+  const community = section("community");
   for (const name of [
-    "Willett",
-    "dexX7",
-    "zathras-crypto",
-    "Bushstar",
-    "msgilligan",
-    "Germán Ferreyra",
-    "germanf",
-    "Adam Chamely",
-    "hypothesis-next",
+    "u/Old_Veterinarian6986",
+    "u/Ok_Currency7998",
+    "u/Odd-Treacle6822",
+    "u/keenlyyawningdentist",
   ]) {
-    assert.ok(withThanks.includes(name), `expected ${name} in #with-thanks`);
+    assert.ok(community.includes(name), "expected " + name);
   }
 
-  // Amendment 1: Do NOT feature voantony / Antony Vo in "With thanks"
-  assert.doesNotMatch(withThanks, /voantony|Antony Vo/i);
+  const omni = section("omni");
+  for (const name of [
+    "Willett",
+    "Marv Schneider",
+    "zathras-crypto",
+    "dexX7",
+    "Bushstar",
+    "Sean Gilligan",
+    "Germán Ferreyra",
+    "Adam Chamely",
+    "Craig Sellars",
+    "David Johnston",
+    "Ron Gross",
+    "Antoniy Shumanov",
+  ]) {
+    assert.ok(omni.includes(name), "expected " + name + " in #omni");
+  }
+
+  for (const id of ["quantum", "revival", "community", "omni"]) {
+    const text = section(id).replace(/voantony is the maintainer of Mastercoin Core\./g, "");
+    assert.doesNotMatch(text, /voantony|Antony Vo/i, id + " features voantony");
+  }
+  assert.doesNotMatch(html, /Loshan|losh11/);
 });
 
-test("'Everyone who has contributed' separates v2 and Omni eras, lists voantony as maintainer only, and credits Bitcoin Core upstream", () => {
-  const everyoneMatch = html.match(/<section id="everyone"[\s\S]*?<\/section>/);
-  assert.ok(everyoneMatch, "missing #everyone section");
-  const everyone = everyoneMatch[0];
+test("Everyone who contributed separates the Omni years and the revival, lists voantony as maintainer only, and credits Bitcoin Core", () => {
+  const everyone = section("everyone");
+  assert.match(everyone, /Mastercoin and Omni years/);
+  assert.match(everyone, /Revival \(Mastercoin Core, 2026\)/);
+  assert.match(everyone, /<span class="who">voantony<\/span><span class="what">Maintainer<\/span>/);
+  assert.match(everyone, /Bitcoin Core authors are not listed/);
+  assert.match(everyone, /Neo Carmack/);
+  assert.match(everyone, /Ben Fei/);
+  assert.match(everyone, /obd/);
+});
 
-  assert.match(everyone, /Mastercoin v2/);
-  assert.match(everyone, /Omni Layer \/ Omni Core era/);
-  assert.match(everyone, /https:\/\/github\.com\/voantony[^>]*>Antony Vo <span class="contrib-role">\(maintainer\)<\/span>/);
-  assert.match(everyone, /Bitcoin Core/);
-  assert.match(everyone, /https:\/\/github\.com\/bitcoin\/bitcoin\/graphs\/contributors/);
+test("archive local copies are linked with relative paths and exist", () => {
+  const archive = section("archive");
+  const links = [...archive.matchAll(/href="(archive\/[^"]+)"/g)].map((m) => m[1]);
+  assert.ok(links.length >= 9, "expected relative archive links");
+  assert.doesNotMatch(archive, /href="\/archive\//);
+  for (const link of links) {
+    assert.ok(fs.existsSync(path.join(PUBLIC_DIR, link)), "missing " + link);
+  }
+  assert.ok(fs.readdirSync(ARCHIVE_DIR).length >= 9);
 });
 
 test("homepage links to /contributors.html from History/Heritage section and footer", () => {
