@@ -432,6 +432,27 @@ def validate_scenario(calls, node_label=""):
     return diffs
 
 
+def remine_block(rpc, issuer, invalidated_time):
+    """Mine one replacement block whose header differs from the invalidated one.
+
+    After `invalidateblock`, the disconnected transactions return to the
+    mempool, so an immediate `generatetoaddress` rebuilds the same block:
+    same previous hash, same contents and -- within the same wall-clock
+    second -- the same header time, so the nonce search finds the same
+    hash. The node has that hash marked invalid and rejects the block
+    ("AcceptBlockHeader: ... is marked invalid" / "ProcessNewBlock:
+    AcceptBlock FAILED (duplicate)"). Pinning the mock time to one second
+    past the invalidated block's time makes the replacement header (and
+    therefore its hash) distinct while keeping the same transactions and
+    coinbase recipient. Mock time is always restored, even on failure.
+    """
+    rpc.call("setmocktime", int(invalidated_time) + 1)
+    try:
+        return rpc.call("generatetoaddress", 1, issuer)
+    finally:
+        rpc.call("setmocktime", 0)
+
+
 def run_scenario(node):
     """Execute scenario on one node; return (captured calls, id_map).
 
@@ -556,10 +577,12 @@ def run_scenario(node):
     # One-block reorg: the disconnected block's transactions must not
     # be listed as confirmed; after re-mining the state converges.
     _tip = rpc.call("getblockcount")
-    rpc.call("invalidateblock", rpc.call("getblockhash", _tip))
+    _tip_hash = rpc.call("getblockhash", _tip)
+    _tip_time = rpc.call("getblock", _tip_hash)["time"]
+    rpc.call("invalidateblock", _tip_hash)
     rec("getblockcount", ())
     rec("omni_listtransactions", ())
-    rpc.call("generatetoaddress", 1, issuer)
+    remine_block(rpc, issuer, _tip_time)
     rec("omni_listtransactions", ())
 
     # Real negative tests: each must produce a comparable error on both nodes.
@@ -704,6 +727,36 @@ def self_test():
           and is_allowed(dict(_d36, path="[7].fee"), _al36)
           and not is_allowed(dict(_d36, element_txid="<txid:simple_send>"), _al36)
           and not is_allowed(dict(_d36, path="[2].amount"), _al36))
+    class _FakeRpc:
+        def __init__(self, fail_mining=False):
+            self.calls = []
+            self.fail_mining = fail_mining
+
+        def call(self, method, *args):
+            self.calls.append((method, args))
+            if method == "generatetoaddress":
+                if self.fail_mining:
+                    raise RpcError(-1, "ProcessNewBlock, block not accepted")
+                return ["ab" * 32]
+            return None
+
+    _fake = _FakeRpc()
+    _mined = remine_block(_fake, "issuer-addr", 1700000000)
+    check("reorg re-mine pins mocktime past the invalidated block before mining",
+          _fake.calls == [("setmocktime", (1700000001,)),
+                          ("generatetoaddress", (1, "issuer-addr")),
+                          ("setmocktime", (0,))]
+          and _mined == ["ab" * 32])
+    _fake_fail = _FakeRpc(fail_mining=True)
+    try:
+        remine_block(_fake_fail, "issuer-addr", 1700000000)
+        _raised = False
+    except RpcError:
+        _raised = True
+    check("reorg re-mine restores system time and propagates mining errors",
+          _raised and _fake_fail.calls == [("setmocktime", (1700000001,)),
+                                           ("generatetoaddress", (1, "issuer-addr")),
+                                           ("setmocktime", (0,))])
     print("SELF-TEST " + ("FAILED: " + ", ".join(failures) if failures else "PASSED"))
     return 1 if failures else 0
 
