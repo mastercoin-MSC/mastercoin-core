@@ -419,3 +419,13 @@ footer { display:flex; justify-content:space-between; align-items:center; flex-w
 .note-after-era { margin-top: 16px; }
 .community-intro { margin-top: 0; }
 .placard-lead { margin-top: 10px; }
+
+/* Layout rules for the current pages, kept out of HTML to satisfy the CSP. */
+.contributors-breadcrumb.contributors-breadcrumb { max-width:960px;margin:12px auto 0;padding:0 1.25rem;font-size:0.9rem; }
+
+/* Footer social links */
+.footer-social { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+footer .footer-social-link { display: inline-flex; align-items: center; justify-content: center; box-sizing: border-box; width: 40px; height: 40px; padding: 0; border: 1px solid var(--rule-strong); border-radius: 8px; color: inherit; text-decoration: none; }
+footer .footer-social-link svg { display: block; width: 20px; height: 20px; fill: currentColor; }
+footer .footer-social-link:hover { color: var(--ink); border-color: currentColor; }
+footer .footer-social-link:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
