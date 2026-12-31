@@ -1,0 +1,240 @@
+# reserve-verify — USDT liabilities snapshot, Merkle root, MCPR1 anchor
+
+Experimental, not audited. Python 3 standard library only. No broadcasts
+on any network are made by this tool.
+
+This is **NOT an audit** and must never be presented as one. Mastercoin
+is **not affiliated with Tether**. The asset is USDT (Tether's token);
+where the Mastercoin property is relevant it is called MSC / property 31.
+
+## Why
+
+A public record, anchored on Bitcoin, that anyone can recompute: how
+much USDT exists on each chain, read from that chain.
+
+## Method and sources
+
+Tether's transparency feed <https://app.tether.to/transparency.json>
+publishes per chain: total authorized (`totaltokens_<chain>`),
+authorized but not issued (`reserve_balance_<chain>`), and quarantined
+amounts. Definitions are on <https://tether.to/en/transparency/>:
+"authorized" = tokens created by Tether; "authorized but not issued" =
+created but not outstanding; "quarantined" = frozen at their last
+reported address. In circulation would be
+`authorized - not issued - quarantined`.
+
+This tool does **not** take those published figures as chain reads. It
+reads `totalSupply()` directly from each chain (see Readers). Tether's
+page contained no treasury addresses, so "authorized but not issued"
+and "quarantined" cannot be recomputed from chain unless treasury
+addresses are supplied as an input (see Optional inputs). The Ethereum
+contract owner holds only a small balance; do not assume the owner is
+the treasury.
+
+Checked 31 Dec 2026 (values recorded in the task, used for synthetic
+fixtures): Ethereum block 26748306 USDT totalSupply 80277818764.39061
+(6 decimals, base units `80277818764390610`); Tron block 89340419
+totalSupply 91178109622.66168 (6 decimals, base units
+`91178109622661680`).
+
+## Chains
+
+| Chain | Identifier | Decimals |
+|---|---|---|
+| Ethereum | USDT `0xdAC17F958D2ee523a2206206994597C13D831ec7` | 6 |
+| Tron | USDT TRC-20 `TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t` | 6 |
+| Omni | property 31 (MSC layer) | 8 |
+
+## Readers (stdlib `urllib` only)
+
+- **Ethereum:** JSON-RPC `eth_getBlockByNumber` for height+hash, then
+  `eth_call` `totalSupply()` (selector `0x18160ddd`) at that block tag.
+  The block is read again afterwards and the read fails if its hash
+  changed.
+- **Tron:** TronGrid-style HTTP API (`/wallet/getnowblock` or
+  `/wallet/getblockbynum`, `/wallet/triggerconstantcontract` with
+  `totalSupply()`). Height and blockID are recorded.
+- **Omni property 31:** JSON-RPC to a node given by the user
+  (`omni_getproperty` `totaltokens`, `getblockhash`, `getblockcount`).
+  If no node is given, the Omni leaf is recorded as `NOT READ`. No
+  explorer or aggregator figure is ever substituted as a chain read.
+  Omni Explorer is a third-party index; if it were ever supported it
+  would be labelled `third-party-index`, never `chain` (it is not
+  supported by this tool).
+
+Endpoints are command-line inputs with public defaults
+(`https://ethereum-rpc.publicnode.com`, `https://api.trongrid.io`).
+No API keys are stored in this repository.
+
+## Amounts
+
+Integer base units internally and in hashed content, stored as decimal
+strings. Floats (JSON floats, Python floats, decimal strings with a
+fraction in a base-unit field) are rejected.
+
+## Optional inputs
+
+- **Treasury address list per chain** (JSON, with a `"source"` field
+  saying where the list came from). Each balance is read from chain at
+  the recorded block and the addresses are recorded. Only in this case
+  is the derived `authorized_minus_treasury_base_units` produced.
+- **Published comparison file:** Tether feed values with `source_url`
+  and `retrieved_at`, labelled source `tether-published`. Chain values
+  are compared with them, every difference is shown, and non-zero
+  differences are labelled `unexplained` unless the input explains
+  them. Chain values are never adjusted to match.
+
+## Source labels
+
+Every value in the snapshot carries a source label: `chain`,
+`tether-published`, `third-party-index`, or `input`. The verifier
+rejects a leaf where a field labelled `chain` does not match the saved
+raw chain response.
+
+## Snapshot format
+
+Canonical JSON: sorted keys, `,`/`:` separators, LF line ending, no
+timestamps inside hashed content except recorded block times. The raw
+responses used for each read are saved next to the snapshot under
+`raw/`, each with endpoint, height and hash in its `_meta`. `SHA256SUMS`
+covers the outputs. The snapshot header carries the Merkle root.
+
+The format reserves a later BTC-address-balance leaf type
+(`btc_address_balance`, slice 2). It is **not built** here; only
+`chain_supply` leaves are produced, and the verifier rejects unknown
+leaf types.
+
+## Merkle tree
+
+Leaves are ordered by chain name (`ethereum`, `omni`, `tron`).
+
+- leaf hash = `SHA-256(0x00 || canonical leaf bytes)`
+- node hash = `SHA-256(0x01 || left || right)`
+- an odd node is promoted unchanged (not duplicated)
+
+The root is in the snapshot header (`merkle_root`).
+
+## MCPR1 anchor payload
+
+The anchor uses the existing MCPR1 format from
+`rust/crates/mastercoin-issuer` (`src/proof_of_reserve.rs`, `por-sign` /
+`anchor-por`) and `doc/mastercoin/L1-ANCHOR-SPEC.md` section 3. This
+Python tool produces byte-identical MCPR1 payloads (72 bytes) and the
+83-byte Class C `OP_RETURN` script, and computes the attestation
+digest exactly as `ReserveClaim::signing_digest()` does
+(`tagged_hash("MC_ISSUER_POR_V1", ...)`), with pure-Python BIP-340
+Schnorr signing/verification (stdlib only).
+
+`report_sha256` in the off-chain attestation is the SHA-256 of the
+canonical snapshot file. **MCPR1 carries the attestation digest on
+chain, not the report hash**, so verification needs the off-chain
+attestation (`attestation.json`): the verifier recomputes the digest
+from the attestation, checks both signatures, checks
+`report_sha256 == SHA-256(snapshot)`, and checks the digest equals the
+MCPR1 anchor's `attestation_digest`.
+
+MCPR1 refuses `offchain_reserves < l1_circulating` and names one
+property. This tool uses **property 31** and sets both amount fields to
+**0 / 0**. `0 >= 0` satisfies the MCPR1 check, and 0/0 is a neutral
+value that cannot be read as a solvency claim about USDT: this tool
+makes no claim that anything backs USDT, and the anchor must not be
+quoted as "100% reserved" (the Rust `reserve_ratio_bps` returns 10000
+for `l1 == 0` by convention; that convention is not a claim here).
+
+Signing needs an issuer key and a **distinct** auditor key. Keys are
+supplied via `env:VAR` or `file:PATH` (hex) and are never printed or
+committed. Tests generate throwaway keys in memory inside the test.
+
+**Nothing is broadcast, on any network, including Signet.** The anchor
+command produces the unsigned anchor payload only. Signet anchoring is
+**NOT DONE**. A local regtest anchor would be allowed but is not done
+here.
+
+## Usage
+
+```sh
+cd contrib/mastercoin/reserve-verify
+
+# Offline snapshot from recorded fixtures (synthetic, labelled as such)
+python3 reserve_verify.py snapshot --fixtures fixtures --out out/
+
+# Live snapshot (public endpoints by default; Omni NOT READ without a node)
+python3 reserve_verify.py snapshot --out out/ \
+  --eth-endpoint https://ethereum-rpc.publicnode.com \
+  --tron-endpoint https://api.trongrid.io \
+  --omni-endpoint http://127.0.0.1:8332   # optional, your own node
+
+# Optional inputs
+python3 reserve_verify.py snapshot --fixtures fixtures --out out/ \
+  --treasury treasury.json --published published.json
+
+# Anchor payload (keys via env, never committed). NOT broadcast.
+ISSUER_SK=<hex> AUDITOR_SK=<hex> python3 reserve_verify.py anchor \
+  --snapshot out/snapshot.json --out out/ \
+  --issuer-key env:ISSUER_SK --auditor-key env:AUDITOR_SK
+
+# Verify offline
+python3 reserve_verify.py verify --snapshot out/snapshot.json \
+  --attestation out/attestation.json --anchor out/anchor_payload.hex
+
+# Verify + check anchor bytes are inside a supplied transaction/script hex
+python3 reserve_verify.py verify --snapshot out/snapshot.json \
+  --attestation out/attestation.json --tx tx.hex
+
+# Verify + refetch at the recorded heights from user-chosen endpoints
+python3 reserve_verify.py verify --snapshot out/snapshot.json \
+  --attestation out/attestation.json --refetch \
+  --eth-endpoint https://ethereum-rpc.publicnode.com \
+  --tron-endpoint https://api.trongrid.io
+```
+
+Anchor-in-transaction checking can also reuse
+`contrib/mastercoin/tools/verify_l1_anchor.py`, which decodes MCPR1.
+
+## Verify command
+
+Offline verification recomputes each leaf from the saved raw responses,
+rebuilds the Merkle root, checks the snapshot SHA-256 equals the
+attestation `report_sha256`, checks the attestation digest equals the
+MCPR1 anchor, and (if a transaction is supplied) checks the anchor
+bytes are in it. Any mismatch exits non-zero.
+
+With `--refetch`, each chain is re-read at the recorded height from a
+user-chosen endpoint and block hash and values must match. A public
+endpoint is trusted for what it returns unless you run your own node.
+
+## Tests
+
+```sh
+python3 -m unittest discover -s contrib/mastercoin/reserve-verify -p 'test_*.py' -v
+```
+
+Offline only. Negative tests (each must fail non-zero, not warn):
+tampered leaf amount; wrong block height with hash unchanged; block
+hash not matching the height; removed chain leaf; added chain leaf; a
+tether-published figure placed in a field labelled `chain`; float or
+non-integer amount; attestation `report_sha256` mismatch; anchor
+digest mismatch.
+
+## Fixtures
+
+`fixtures/` contains recorded-shape chain responses saved with
+endpoint, height and hash. They are **synthetic**: the block hashes are
+derived hashes and only the heights/totalSupply values above are real
+(checked 31 Dec 2026). They are labelled `"synthetic": true` in
+`_meta`. **LIVE READ NOT TESTED** in CI. No Omni fixture exists: Omni
+is `NOT READ` in fixture mode.
+
+## Limits
+
+- This is **not an audit**. No affiliation with Tether.
+- "Authorized but not issued" and "quarantined" are Tether-reported
+  unless treasury addresses are supplied and read from chain.
+- Chains not included (only Ethereum, Tron, Omni property 31) are not
+  covered.
+- Public RPC endpoints are trusted for what they return unless you run
+  your own node.
+- The MCPR1 anchor's 0/0 amounts make no solvency claim.
+- MCPR1 carries the attestation digest, not the report hash:
+  verification needs the off-chain attestation.
+- Experimental, not audited.
