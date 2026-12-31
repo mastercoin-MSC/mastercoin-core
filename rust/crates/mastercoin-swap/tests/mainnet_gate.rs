@@ -1938,6 +1938,11 @@ fn normal_mode_testnet_daemon_refuses_shielded_lock_of_restored_unfunded_mainnet
         MoneroNetwork::Mainnet,
     );
     rec.refund_presig = None;
+    // A shielded proposal has no Taproot claim leg and has not locked any
+    // shielded funds yet. Keep it unfunded so the per-swap mainnet gate is
+    // the check that refuses /swap/lock_shielded.
+    rec.agg_internal_claim = false;
+    rec.taker_refund_xonly = None;
     journal.save(&rec).expect("save unfunded mainnet swap");
     let mut backend = live_backend(
         None,
