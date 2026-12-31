@@ -74,7 +74,11 @@ fn bridge_state_survives_restart_prevents_double_mint_and_persists_pegouts_and_r
                         };
                         format!(r#"{{"result":"{}","error":null}}"#, hash)
                     } else if req.contains(r#""method":"getblock""#) {
-                        b400_j.clone()
+                        if reorg_c.load(Ordering::Relaxed) {
+                            b400_j.replace(&h400_o, &h400_r)
+                        } else {
+                            b400_j.clone()
+                        }
                     } else {
                         r#"{"result":[],"error":null}"#.to_string()
                     };

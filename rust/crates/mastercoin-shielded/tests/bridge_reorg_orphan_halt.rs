@@ -316,10 +316,13 @@ fn reconfirmed_deposit_refreshes_height_and_second_reorg_halts() {
     s.node.set_tip(DEPOSIT_HEIGHT + 1);
     assert!(s.watcher.scan_and_mint_pegins(DEPOSIT_HEIGHT).unwrap().1);
     assert!(s.watcher.payouts_halted());
-    assert_eq!(s.watcher.clear_reorg_halt().unwrap(), 1);
+    // The deposit is still absent: clearing must fail and leave the halt.
+    assert!(s.watcher.clear_reorg_halt().unwrap_err().contains("remains halted"));
+    assert!(s.watcher.payouts_halted());
     s.node.unfork();
     s.node.set_deposit_height(DEPOSIT_HEIGHT + 1);
     s.node.set_tip(DEPOSIT_HEIGHT + 2);
+    assert_eq!(s.watcher.clear_reorg_halt().unwrap(), 1);
     assert_eq!(s.watcher.scan_and_mint_pegins(DEPOSIT_HEIGHT).unwrap().0, 0);
     assert_eq!(s.watcher.minted_heights.get(&key), Some(&(DEPOSIT_HEIGHT + 1)));
     queue_one_pegout(&mut s.watcher);

@@ -983,19 +983,6 @@ impl ThresholdPegoutSettlement {
     }
 }
 
-/// Outcome for one halted mint resolved by `reconcile_reorg_halt`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReconciledMint {
-    pub mint_key: String,
-    /// Actual active-chain height the deposit was verified at; `None` for
-    /// an explicit operator write-off.
-    pub block_height: Option<u64>,
-    /// Active-chain block hash pinned for `block_height`; `None` for a
-    /// write-off.
-    pub block_hash: Option<String>,
-    pub written_off: bool,
-}
-
 /// Automated Rust L1 Bridge Watcher connecting `omnicored` <-> `ShieldedPoolServer`.
 pub struct L1BridgeWatcher {
     pub rpc: OmniRpcClient,
@@ -1027,19 +1014,12 @@ pub struct L1BridgeWatcher {
     /// height as minted at the scanned tip — both fail closed (halt)
     /// rather than assuming an unattributed mint survived a reorg.
     pub minted_heights: BTreeMap<String, u64>,
-    /// Persisted active-chain block hash pinned to each minted deposit key
-    /// at mint/reconciliation time. A cleared mint may only resume payouts
-    /// once it has an entry here, so a later reorg of that block is
-    /// detectable across restarts even if the block is never rescanned.
-    pub minted_block_hashes: BTreeMap<String, String>,
     /// Minted deposit keys whose L1 block was orphaned by a reorg. Their
     /// shielded notes are unbacked; while this set is non-empty the bridge
     /// is halted (see `payouts_halted`).
     pub reversed_minted_txids: BTreeSet<String>,
-    /// Minted keys an operator explicitly wrote off during reconciliation
-    /// (e.g. by burning/freezing an equal pool credit). Persisted so the
-    /// write-off survives restart; the key stays in `minted_txids` forever
-    /// and is exempt from reorg halts, so it can never mint twice.
+    /// Minted keys an operator explicitly wrote off while reconciling a halt.
+    /// They remain in minted_txids forever and are never minted again.
     pub written_off_minted_txids: BTreeSet<String>,
     pub pending_pegouts: Vec<PendingPegout>,
     /// Threshold BTC peg-out settlement intents and completed broadcasts (EXIT-M6).
@@ -1093,7 +1073,6 @@ impl L1BridgeWatcher {
             last_scanned_height: None,
             minted_txids: BTreeSet::new(),
             minted_heights: BTreeMap::new(),
-            minted_block_hashes: BTreeMap::new(),
             reversed_minted_txids: BTreeSet::new(),
             written_off_minted_txids: BTreeSet::new(),
             pending_pegouts: Vec::new(),
@@ -1215,19 +1194,15 @@ impl L1BridgeWatcher {
         let raw = fs::read_to_string(path).map_err(|e| format!("read bridge state file: {e}"))?;
         let (
             last_h,
-            mut hashes,
+            hashes,
             minted,
             mut heights,
-            mut block_pins,
             mut reversed,
-            written_off,
             mut pegouts,
             settlements,
             in_flight,
+            written_off,
         ) = parse_and_verify_bridge_state(&raw)?;
-        // Written-off keys stay in `minted_txids` permanently (enforced on
-        // save) and never halt again, whatever attribution they lack.
-        let minted: BTreeSet<String> = minted.union(&written_off).cloned().collect();
         // Fail-closed upgrade path: state files written before minted-height
         // tracking record mints only in `minted_txids`. The old binary saved
         // a mint immediately, but saved `last_scanned_height` only at the end
@@ -1269,6 +1244,11 @@ impl L1BridgeWatcher {
         // cursor write) or within the retained hash window below it;
         // heights pruned with the window (see `prune_old_block_hashes`)
         // are legitimately untracked and do not halt.
+        if !written_off.is_subset(&minted)
+            || written_off.iter().any(|k| heights.contains_key(k) || reversed.contains(k))
+        {
+            return Err("inconsistent written-off mint in bridge state".to_string());
+        }
         for (k, h) in &heights {
             if hashes.contains_key(h) {
                 continue;
@@ -1293,6 +1273,7 @@ impl L1BridgeWatcher {
         self.minted_txids = minted;
         self.minted_heights = heights;
         self.reversed_minted_txids = reversed;
+        self.written_off_minted_txids = written_off;
         self.pending_pegouts = pegouts;
         self.threshold_pegout_settlements = settlements;
         self.in_flight_pegout = in_flight;
@@ -1407,6 +1388,18 @@ impl L1BridgeWatcher {
                 ));
             }
         }
+        if !self.written_off_minted_txids.is_empty() {
+            out.push_str(",\x22written_off_minted_txids\x22:[");
+            for (i, k) in self.written_off_minted_txids.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push('"');
+                out.push_str(&escape_json_str(k));
+                out.push('"');
+            }
+            out.push(']');
+        }
         out.push('}');
         out
     }
@@ -1455,6 +1448,12 @@ impl L1BridgeWatcher {
     /// Minted keys with no recorded height fail closed the same way: they
     /// are treated as minted at the pre-rollback scanned tip.
     pub fn rollback_to_height(&mut self, height: Option<u64>) {
+        self.rollback_tracked_height(height);
+        self.reversed_minted_txids
+            .retain(|k| !self.written_off_minted_txids.contains(k));
+    }
+
+    fn rollback_tracked_height(&mut self, height: Option<u64>) {
         match height {
             Some(h) => {
                 for (key, &mint_h) in &self.minted_heights {
@@ -1527,37 +1526,255 @@ impl L1BridgeWatcher {
         for k in self.minted_heights.keys() {
             self.reversed_minted_txids.insert(k.clone());
         }
+        self.reversed_minted_txids
+            .retain(|k| !self.written_off_minted_txids.contains(k));
     }
 
-    /// Operator-only: clear the reorg halt after manual reconciliation
-    /// (the orphaned deposit re-confirmed on the active chain, or an equal
-    /// shielded credit burned/frozen in the pool). Returns how many reversed
-    /// credits were cleared and persists the cleared state.
-    ///
-    /// B-2 note: this deliberately does not rewrite `minted_heights`.
-    /// A re-confirmed deposit is re-sighted by the next scan, which
-    /// refreshes its recorded height to the re-confirmation height
-    /// without re-minting (see `scan_and_mint_pegins_inner`). A credit
-    /// reconciled by burning the pool note is never re-sighted, and this
-    /// API cannot distinguish that case from re-confirmation, so its
-    /// stale height is kept: a later rollback below it re-halts. That
-    /// spurious re-halt is the fail-closed direction (an operator clears
-    /// it again); dropping the height instead would fail open for a
-    /// re-confirmed deposit that is orphaned a second time. The key
-    /// stays in `minted_txids` either way, so it can never re-mint.
+    /// Operator-only: clear the reorg halt only if every reversed deposit is
+    /// confirmed on the active chain. Pins each deposit to its actual block
+    /// hash and persists that state before payouts resume.
     pub fn clear_reorg_halt(&mut self) -> Result<usize, String> {
-        let cleared = self.reversed_minted_txids.len();
-        self.reversed_minted_txids.clear();
-        if cleared > 0 {
-            // Rollback dropped the orphaned heights' stored hashes, so the
-            // rescan that re-confirms a cleared deposit starts from a
-            // cursor whose successor heights have no verifiable hash. Mark
-            // that this operator clear authorizes one rescan to record the
-            // active-chain hashes again (see `scan_and_mint_pegins_inner`);
-            // without a clear, a missing hash still fails closed (M-1).
-            self.reorg_rescan_after_halt_clear = true;
+        self.reconcile_reorg_halt(&BTreeSet::new(), &BTreeMap::new())
+    }
+
+    /// Operator-only reconciliation against L1.
+    ///
+    /// - write_offs: halted deposits whose shielded credit the operator has
+    ///   already burned or frozen. They remain in minted_txids permanently.
+    /// - locations: optional heights at which to look for a deposit. The
+    ///   active block at that height must contain the deposit.
+    ///
+    /// Every other halted deposit must be confirmed on the active chain.
+    /// Any error leaves the bridge halted and its persisted state unchanged.
+    pub fn reconcile_reorg_halt(
+        &mut self,
+        write_offs: &BTreeSet<String>,
+        locations: &BTreeMap<String, u64>,
+    ) -> Result<usize, String> {
+        if self.reversed_minted_txids.is_empty() {
+            if !write_offs.is_empty() || !locations.is_empty() {
+                return Err("bridge is not halted; nothing to reconcile".to_string());
+            }
+            return Ok(0);
         }
-        self.save_state()?;
+        let tip = self.rpc.get_block_count()?;
+        let tip_hash = self.rpc.get_block_hash(tip)?;
+        let required = self.min_confirmations.max(1);
+
+        let mut common: Option<u64> = None;
+        for (&h, stored) in self.block_hashes.iter().rev() {
+            if h <= tip && self.rpc.get_block_hash(h)? == *stored {
+                common = Some(h);
+                break;
+            }
+        }
+
+        let mut written_off = self.written_off_minted_txids.clone();
+        let all: BTreeSet<String> = self
+            .minted_txids
+            .iter()
+            .chain(self.minted_heights.keys())
+            .chain(self.reversed_minted_txids.iter())
+            .cloned()
+            .collect();
+        let mut pending = self.reversed_minted_txids.clone();
+        for k in &all {
+            if written_off.contains(k) {
+                continue;
+            }
+            let stale = match self.minted_heights.get(k).copied() {
+                None => true,
+                Some(h) if h > tip => true,
+                Some(h) if self.block_hashes.contains_key(&h) => {
+                    common.map_or(true, |c| h > c)
+                }
+                Some(h) => match self.last_scanned_height {
+                    None => true,
+                    Some(c) if h > c => true,
+                    Some(c) => c - h < MAX_TRACKED_BLOCK_HASHES as u64,
+                },
+            };
+            if stale {
+                pending.insert(k.clone());
+            }
+        }
+        for k in write_offs {
+            if !pending.contains(k) {
+                return Err(format!("cannot write off {k}: not a halted deposit"));
+            }
+        }
+        for k in locations.keys() {
+            if !pending.contains(k) || write_offs.contains(k) {
+                return Err(format!(
+                    "invalid deposit height for {k}: expected a halted deposit that is not written off"
+                ));
+            }
+        }
+
+        let mut cache: BTreeMap<u64, (String, BTreeSet<String>)> = BTreeMap::new();
+        let mut heights = self.minted_heights.clone();
+        let mut pinned: BTreeMap<u64, String> = BTreeMap::new();
+        let mut unresolved: Vec<String> = Vec::new();
+
+        for k in write_offs {
+            written_off.insert(k.clone());
+            heights.remove(k);
+        }
+
+        for k in pending.difference(write_offs) {
+            let txid = bridge_mint_txid(k)?;
+            let mut candidates: Vec<u64> = Vec::new();
+            if let Some(&h) = locations.get(k) {
+                if h > tip {
+                    return Err(format!("deposit height {h} for {k} is above L1 tip {tip}"));
+                }
+                candidates.push(h);
+            } else {
+                if let Some(&h) = self.minted_heights.get(k) {
+                    candidates.push(h);
+                }
+                if !k.starts_with("btc:") {
+                    if let Ok(tx) = self.rpc.omni_get_transaction(txid) {
+                        if tx.valid {
+                            candidates.push(tx.block_height);
+                        }
+                    }
+                }
+                if let Some(c) = self.last_scanned_height {
+                    candidates.push(c);
+                    candidates.push(c.saturating_add(1));
+                }
+                let floor = tip.saturating_sub(MAX_TRACKED_BLOCK_HASHES as u64 - 1);
+                candidates.extend((floor..=tip).rev());
+            }
+
+            let mut seen = BTreeSet::new();
+            let mut found: Option<u64> = None;
+            for h in candidates {
+                if h > tip || !seen.insert(h) {
+                    continue;
+                }
+                if !cache.contains_key(&h) {
+                    let hash = self.rpc.get_block_hash(h)?;
+                    let body = self.rpc.get_block_verbose_tx(&hash)?;
+                    let ids = bridge_block_txids(&body, &hash)?;
+                    cache.insert(h, (hash, ids));
+                }
+                if cache[&h].1.contains(txid) {
+                    found = Some(h);
+                    break;
+                }
+            }
+            match found {
+                Some(h) if tip - h + 1 >= required => {
+                    heights.insert(k.clone(), h);
+                    pinned.insert(h, cache[&h].0.clone());
+                }
+                Some(h) => unresolved.push(format!(
+                    "{k} (only {} of {required} confirmations at height {h})",
+                    tip - h + 1
+                )),
+                None => unresolved.push(format!("{k} (not found on the active chain)")),
+            }
+        }
+        if !unresolved.is_empty() {
+            return Err(format!(
+                "bridge remains halted: {}; wait for confirmation, supply the deposit height, \
+                 or explicitly write off deposits whose credit was burned or frozen",
+                unresolved.join(", ")
+            ));
+        }
+
+        let mut hashes: BTreeMap<u64, String> = match common {
+            Some(c) => self
+                .block_hashes
+                .range(..=c)
+                .map(|(&h, v)| (h, v.clone()))
+                .collect(),
+            None => BTreeMap::new(),
+        };
+
+        let mut cursor = self.last_scanned_height;
+        match (cursor, common) {
+            (Some(c), Some(a)) => {
+                if c > a {
+                    cursor = Some(a);
+                }
+            }
+            (Some(c), None) => cursor = Some(c.min(tip)),
+            (None, _) => {
+                if let Some(first) = heights.values().copied().min() {
+                    if first > 0 {
+                        cursor = Some(first - 1);
+                    }
+                }
+            }
+        }
+
+        let anchor = cursor
+            .into_iter()
+            .chain(heights.values().copied())
+            .chain(hashes.keys().copied())
+            .chain(pinned.keys().copied())
+            .max();
+
+        if let Some(anchor) = anchor {
+            let window_floor = anchor.saturating_sub(MAX_TRACKED_BLOCK_HASHES as u64 - 1);
+            let start = cursor
+                .into_iter()
+                .chain(pinned.keys().copied())
+                .min()
+                .unwrap_or(anchor)
+                .max(window_floor);
+            for h in start..=anchor {
+                if let Some(v) = pinned.get(&h) {
+                    hashes.insert(h, v.clone());
+                } else if !hashes.contains_key(&h) {
+                    let v = match cache.get(&h) {
+                        Some((v, _)) => v.clone(),
+                        None if h == tip => tip_hash.clone(),
+                        None => self.rpc.get_block_hash(h)?,
+                    };
+                    hashes.insert(h, v);
+                }
+            }
+            for (&h, v) in &pinned {
+                if h >= window_floor {
+                    hashes.insert(h, v.clone());
+                }
+            }
+            hashes.retain(|&h, _| h >= window_floor);
+        }
+
+        if self.rpc.get_block_hash(tip)? != tip_hash {
+            return Err("bridge remains halted: L1 chain changed during reconciliation".to_string());
+        }
+        for (&h, v) in &pinned {
+            if self.rpc.get_block_hash(h)? != *v {
+                return Err(format!(
+                    "bridge remains halted: L1 block {h} changed during reconciliation"
+                ));
+            }
+        }
+
+        let cleared = pending.len();
+        let old_cursor = std::mem::replace(&mut self.last_scanned_height, cursor);
+        let old_hashes = std::mem::replace(&mut self.block_hashes, hashes);
+        let old_heights = std::mem::replace(&mut self.minted_heights, heights);
+        let old_reversed = std::mem::take(&mut self.reversed_minted_txids);
+        let old_written = std::mem::replace(&mut self.written_off_minted_txids, written_off);
+        let old_minted = self.minted_txids.clone();
+        self.minted_txids
+            .extend(self.written_off_minted_txids.iter().cloned());
+        if let Err(e) = self.save_state() {
+            self.last_scanned_height = old_cursor;
+            self.block_hashes = old_hashes;
+            self.minted_heights = old_heights;
+            self.reversed_minted_txids = old_reversed;
+            self.written_off_minted_txids = old_written;
+            self.minted_txids = old_minted;
+            return Err(e);
+        }
         Ok(cleared)
     }
 
@@ -1596,7 +1813,6 @@ impl L1BridgeWatcher {
                 check_h = tip;
                 self.rollback_to_height(Some(check_h));
             }
-            let cursor_before_walk = self.last_scanned_height;
             let mut walked = 0usize;
             loop {
                 walked += 1;
@@ -1610,27 +1826,6 @@ impl L1BridgeWatcher {
                     self.block_hashes.get(&check_h).cloned()
                 };
                 let Some(stored) = stored else {
-                    // Post-halt-clear rescan: rollback removed the stored
-                    // hashes at and above the rolled-back cursor, and the
-                    // operator has since cleared the halt, so a missing
-                    // hash at or above that cursor is the expected state
-                    // the rescan exists to repair — not an unverifiable
-                    // chain. Step down to the cursor, then let the scan
-                    // below re-record the active-chain hashes from
-                    // `cursor + 1`. Missing hashes below the cursor (or
-                    // without an operator clear) still fail closed.
-                    if !unverifiable
-                        && self.reorg_rescan_after_halt_clear
-                        && cursor_before_walk.map_or(true, |c| check_h >= c)
-                    {
-                        match cursor_before_walk {
-                            Some(c) if check_h > c => {
-                                check_h = c;
-                                continue;
-                            }
-                            _ => break,
-                        }
-                    }
                     reorg_detected = true;
                     let had_minted =
                         !self.minted_txids.is_empty() || !self.minted_heights.is_empty();
@@ -1697,6 +1892,9 @@ impl L1BridgeWatcher {
             if scan_omni {
                 let txids = self.rpc.omni_list_block_transactions(height)?;
                 for txid in txids {
+                    if self.written_off_minted_txids.contains(&txid) {
+                        continue;
+                    }
                     if self.minted_txids.contains(&txid) {
                         // B-2: an already-minted deposit re-sighted on the
                         // active chain at a new height (re-confirmed after
@@ -1782,6 +1980,9 @@ impl L1BridgeWatcher {
                 let deposits = parse_native_btc_deposits(&block_json, &btc_deposit_addrs, height)?;
                 for dep in deposits {
                     let mint_key = format!("btc:{}:{}", dep.txid, dep.vout);
+                    if self.written_off_minted_txids.contains(&mint_key) {
+                        continue;
+                    }
                     if self.minted_txids.contains(&mint_key) {
                         // B-2: refresh the recorded height when an
                         // already-minted deposit is re-sighted on the
@@ -1843,10 +2044,6 @@ impl L1BridgeWatcher {
             self.save_state()?;
         }
 
-        // The rescan completed and re-recorded the active-chain hashes, so
-        // the one-shot post-clear authorization is spent: any later missing
-        // hash fails closed again (M-1).
-        self.reorg_rescan_after_halt_clear = false;
         Ok((minted, reorg_detected))
     }
 
@@ -2637,6 +2834,7 @@ fn parse_and_verify_bridge_state(
         Vec<PendingPegout>,
         Vec<ThresholdPegoutSettlement>,
         Option<InFlightPegout>,
+        BTreeSet<String>,
     ),
     String,
 > {
@@ -2715,6 +2913,7 @@ fn parse_and_verify_bridge_state(
     // empty here and backfilled fail-closed in `load_state_from_path`.
     let mut minted_heights: BTreeMap<String, u64> = BTreeMap::new();
     let mut reversed_minted_txids = BTreeSet::new();
+    let mut written_off_minted_txids: BTreeSet<String> = BTreeSet::new();
     let mut pending_pegouts = Vec::new();
     let mut threshold_pegout_settlements = Vec::new();
     let mut in_flight_pegout: Option<InFlightPegout> = None;
@@ -2851,6 +3050,28 @@ fn parse_and_verify_bridge_state(
                     return Err("expected ',' or ']' in reversed_minted_txids".to_string());
                 }
             }
+            "written_off_minted_txids" if scur.peek() == Some(b'[') => {
+                let arr = scur.capture_value(0)?;
+                let mut mcur = JsonScan::new(arr);
+                mcur.skip_ws();
+                mcur.consume(b'[');
+                loop {
+                    mcur.skip_ws();
+                    if mcur.consume(b']') {
+                        break;
+                    }
+                    let id = mcur.parse_string()?;
+                    written_off_minted_txids.insert(id);
+                    mcur.skip_ws();
+                    if mcur.consume(b',') {
+                        continue;
+                    }
+                    if mcur.consume(b']') {
+                        break;
+                    }
+                    return Err("expected ',' or ']' in written_off_minted_txids".to_string());
+                }
+            }
             "pending_pegouts" if scur.peek() == Some(b'[') => {
                 let arr = scur.capture_value(0)?;
                 let mut pcur = JsonScan::new(arr);
@@ -2929,6 +3150,7 @@ fn parse_and_verify_bridge_state(
         pending_pegouts,
         threshold_pegout_settlements,
         in_flight_pegout,
+        written_off_minted_txids,
     ))
 }
 
@@ -3461,6 +3683,114 @@ pub fn parse_native_btc_deposits(
         return Err("expected ',' or ']' in block tx array".to_string());
     }
     Ok(out)
+}
+
+fn bridge_mint_txid(key: &str) -> Result<&str, String> {
+    let txid = if let Some(rest) = key.strip_prefix("btc:") {
+        match rest.rsplit_once(':') {
+            Some((txid, vout)) if vout.parse::<u32>().is_ok() => txid,
+            _ => return Err(format!("invalid Bitcoin mint key {key}")),
+        }
+    } else {
+        key
+    };
+    if txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("invalid mint transaction id in {key}"));
+    }
+    Ok(txid)
+}
+
+fn bridge_object_fields(obj: &str) -> Result<BTreeMap<String, &str>, String> {
+    let mut cur = JsonScan::new(obj);
+    cur.skip_ws();
+    if !cur.consume(b'{') {
+        return Err("expected JSON object during bridge reconciliation".to_string());
+    }
+    let mut out = BTreeMap::new();
+    loop {
+        cur.skip_ws();
+        if cur.consume(b'}') {
+            break;
+        }
+        let k = cur.parse_string()?;
+        cur.skip_ws();
+        if !cur.consume(b':') {
+            return Err("expected ':' during bridge reconciliation".to_string());
+        }
+        cur.skip_ws();
+        let v = cur.capture_value(0)?;
+        if out.insert(k, v).is_some() {
+            return Err("duplicate JSON field during bridge reconciliation".to_string());
+        }
+        cur.skip_ws();
+        if cur.consume(b',') {
+            continue;
+        }
+        if cur.consume(b'}') {
+            break;
+        }
+        return Err("malformed JSON object during bridge reconciliation".to_string());
+    }
+    Ok(out)
+}
+
+fn bridge_json_string(v: &str) -> Result<String, String> {
+    let mut cur = JsonScan::new(v.trim());
+    let out = cur.parse_string()?;
+    cur.skip_ws();
+    if cur.peek().is_some() {
+        return Err("expected JSON string during bridge reconciliation".to_string());
+    }
+    Ok(out)
+}
+
+fn bridge_block_txids(body: &str, expected_hash: &str) -> Result<BTreeSet<String>, String> {
+    let top = bridge_object_fields(body)?;
+    let block = match top.get("result") {
+        Some(v) => bridge_object_fields(v)?,
+        None => top,
+    };
+    let hash = bridge_json_string(
+        block
+            .get("hash")
+            .ok_or_else(|| "getblock response has no hash".to_string())?,
+    )?;
+    if hash != expected_hash {
+        return Err("getblock response hash does not match the active chain".to_string());
+    }
+    let tx = block
+        .get("tx")
+        .ok_or_else(|| "getblock response has no transactions".to_string())?;
+    let mut cur = JsonScan::new(tx);
+    cur.skip_ws();
+    if !cur.consume(b'[') {
+        return Err("getblock tx field is not an array".to_string());
+    }
+    let mut ids = BTreeSet::new();
+    loop {
+        cur.skip_ws();
+        if cur.consume(b']') {
+            break;
+        }
+        let item = cur.capture_value(0)?.trim();
+        if item.starts_with('"') {
+            ids.insert(bridge_json_string(item)?);
+        } else {
+            let fields = bridge_object_fields(item)?;
+            if let Some(v) = fields.get("txid") {
+                ids.insert(bridge_json_string(v)?);
+            }
+        }
+        cur.skip_ws();
+        if cur.consume(b',') {
+            continue;
+        }
+        if cur.consume(b']') {
+            break;
+        }
+        return Err("malformed getblock transaction list".to_string());
+    }
+    Ok(ids)
 }
 
 fn extract_tx_array_from_block_obj(obj_json: &str) -> Result<Option<&str>, String> {
@@ -4772,8 +5102,55 @@ mod exit_address_tests {
         assert!(err.contains("halt"), "expected halt refusal, got: {err}");
         assert_eq!(w.pending_pegouts.len(), 1, "peg-out must stay queued, not paid or dropped");
 
-        // Operator reconciliation clears the halt; normal gating resumes.
-        assert_eq!(w.clear_reorg_halt().unwrap(), 1);
+        // Without L1 access, clearing fails closed. An explicit operator
+        // write-off cannot succeed without knowing the active chain either.
+        assert!(w.clear_reorg_halt().is_err());
+        assert!(w.payouts_halted());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_c = stop.clone();
+        let server = std::thread::spawn(move || {
+            while !stop_c.load(std::sync::atomic::Ordering::SeqCst) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(v) => v,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                        continue;
+                    }
+                    Err(e) => panic!("mock RPC accept failed: {e}"),
+                };
+                stream.set_nonblocking(false).unwrap();
+                let req = crate::timing::read_http_request_with_deadline(
+                    &mut stream,
+                    std::time::Duration::from_secs(5),
+                    std::time::Duration::from_secs(5),
+                    65536,
+                );
+                let body = match req {
+                    crate::timing::HttpReadOutcome::Ok { body, .. } => body,
+                    _ => panic!("missing RPC request"),
+                };
+                let response = if body.contains("getblockcount") {
+                    r#"{"result":102,"error":null}"#.to_string()
+                } else {
+                    format!(r#"{{"result":"{}","error":null}}"#, "a".repeat(64))
+                };
+                crate::timing::write_http_json_graceful(&mut stream, "200 OK", "", &response);
+            }
+        });
+        w.rpc = OmniRpcClient::new(addr);
+        let write_offs = std::collections::BTreeSet::from([key.clone()]);
+        assert_eq!(
+            w.reconcile_reorg_halt(&write_offs, &std::collections::BTreeMap::new())
+                .unwrap(),
+            1
+        );
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.join().unwrap();
+        assert!(w.minted_txids.contains(&key));
+        w.rollback_to_height(Some(98));
         assert!(!w.payouts_halted());
         assert!(w.reversed_minted_txids.is_empty());
     }

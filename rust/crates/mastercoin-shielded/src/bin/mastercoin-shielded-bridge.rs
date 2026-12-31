@@ -27,9 +27,15 @@ USAGE:\n\
                                     [--omni-intent <sender_l1_addr>=<msc1...>]...\n\
                                     [--network <mainnet|signet|testnet|regtest>] (default: mainnet)\n\
                                     [--auth <user:pass>] [--socks5 <host:port>]\n\
+  mastercoin-shielded-bridge clear-halt --state-file <path> --omni-rpc <host:port>\n\
+                                    --network <signet|testnet|regtest> [--min-conf 6]\n\
+                                    [--deposit-height <mint-key>=<height>]...\n\
+                                    [--write-off <mint-key>]... [--auth <user:pass>] [--socks5 <host:port>]\n\
   mastercoin-shielded-bridge --help\n\n\
 NOTES:\n\
   - Asset ID 0 is native Bitcoin / Signet sBTC (works with QSB Config A spends & pruned nodes).\n\
+  - Stop the watcher before clear-halt. Use --write-off only after burning or freezing\n\
+    the corresponding unbacked shielded credit.\n\
   - Use --state-file <path> for crash-proof restarts (atomic fsync + SHA-256 integrity check).\n\
   - RPC auth may also be supplied via MASTERCOIN_RPC_AUTH=\"user:pass\" env var.\n"
 }
@@ -116,6 +122,72 @@ fn build_rpc_client(args: &[String], ep: String) -> OmniRpcClient {
     client
 }
 
+fn clear_halt_cli(args: &[String]) -> Result<(), String> {
+    let state = flag_val(args, "--state-file").ok_or("missing --state-file <path>")?;
+    if !std::path::Path::new(&state).is_file() {
+        return Err(format!("bridge state file does not exist: {state}"));
+    }
+    let ep = flag_val(args, "--omni-rpc").ok_or("missing --omni-rpc <host:port>")?;
+    let network = selected_network(args)?;
+    if network == ShieldedNetwork::Mainnet {
+        return Err("clear-halt requires --network signet, testnet or regtest".to_string());
+    }
+    let min_conf = resolve_min_conf(args)?;
+    let mut write_offs = std::collections::BTreeSet::new();
+    let mut locations = std::collections::BTreeMap::new();
+
+    let mut i = 2;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let value = args
+            .get(i + 1)
+            .filter(|v| !v.starts_with("--"))
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        match flag {
+            "--write-off" => {
+                if !write_offs.insert(value.clone()) {
+                    return Err(format!("duplicate --write-off {value}"));
+                }
+            }
+            "--deposit-height" => {
+                let (key, h) = value
+                    .rsplit_once('=')
+                    .ok_or("--deposit-height must be <mint-key>=<height>")?;
+                let h: u64 = h
+                    .parse()
+                    .map_err(|_| format!("invalid --deposit-height '{value}'"))?;
+                if key.is_empty() || locations.insert(key.to_string(), h).is_some() {
+                    return Err(format!("invalid or duplicate --deposit-height '{value}'"));
+                }
+            }
+            "--state-file" | "--omni-rpc" | "--network" | "--min-conf" | "--auth"
+            | "--socks5" => {}
+            _ => return Err(format!("unknown clear-halt option {flag}")),
+        }
+        i += 2;
+    }
+
+    // The watcher must be stopped before running this offline command.
+    let mut watcher = L1BridgeWatcher::new(
+        build_rpc_client(args, ep),
+        "127.0.0.1:1",
+        "00",
+        "",
+        &[],
+        min_conf,
+    );
+    watcher.load_state_from_path(std::path::Path::new(&state))?;
+    watcher.state_path = Some(std::path::PathBuf::from(state));
+    let cleared = watcher.reconcile_reorg_halt(&write_offs, &locations)?;
+    println!(
+        "{{\"ok\":true,\"cleared\":{},\"written_off\":{},\"payouts_halted\":{}}}",
+        cleared,
+        write_offs.len(),
+        watcher.payouts_halted()
+    );
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if args.len() <= 1 || args.iter().any(|a| a == "-h" || a == "--help") {
@@ -141,6 +213,13 @@ fn main() -> ExitCode {
                 }
             }
         }
+        "clear-halt" => match clear_halt_cli(&args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        },
         "watch" => {
             let Some(ep) = flag_val(&args, "--omni-rpc") else {
                 eprintln!("error: missing --omni-rpc <host:port>");
