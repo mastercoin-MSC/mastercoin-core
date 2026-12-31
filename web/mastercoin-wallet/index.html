@@ -36,6 +36,7 @@
       </div>
     </header>
 
+    <div class="banner" role="status">Experimental — Signet only, not audited, no real funds. Mastercoin home-services demo.</div>
     <div id="banner" class="banner hidden" role="status"></div>
 
     <main class="shell">
@@ -134,6 +135,10 @@
             <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M4 11.5 12 5l8 6.5V20a1 1 0 0 1-1 1h-5v-6H10v6H5a1 1 0 0 1-1-1z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
             Wallet
           </button>
+          <button type="button" class="task-btn" data-nav="send">
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            Send
+          </button>
           <button type="button" class="task-btn" data-nav="check">
             <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><circle cx="11" cy="11" r="6.2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M16 16.5 20 20.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
             <span class="nav-label-full">Check address</span>
@@ -151,7 +156,7 @@
               <span class="chip">Test preview</span>
               <h2>Your wallet</h2>
             </div>
-            <p class="preview-line">Signet private receive uses a canonical smsc1 address. Sending is not available in this wallet yet. You can look up a public address on a separate read-only page.</p>
+            <p class="preview-line">Signet private receive uses a canonical smsc1 address. Sending is Signet-only and experimental (see Send); on any other network sending is not available in this wallet. You can look up a public address on a separate read-only page.</p>
             <a class="btn secondary" href="./lookup.html">Look up a balance</a>
             <p class="quiet-note on-brand">Signet smsc1 receive address</p>
             <label class="sr-only" for="primary-addr">Signet smsc1 receive address</label>
@@ -207,10 +212,52 @@
           </div>
         </div>
 
+        <div id="panel-send" class="check-card hidden" data-panel="send">
+          <p class="kicker">Experimental — Signet only, not audited, no real funds</p>
+          <h2>Send (Signet)</h2>
+          <p class="lede">Visible only for Signet wallets. Fees are whatever the network relay requires; no protocol fee is added. This page never auto-broadcasts.</p>
+          <label>Asset
+            <select id="send-kind">
+              <option value="btc">BTC</option>
+              <option value="omni-simple-send">Omni property (Simple Send)</option>
+            </select>
+          </label>
+          <label>Recipient (Signet tb1… / m… / n… / 2…)
+            <input type="text" id="send-to" placeholder="tb1…" spellcheck="false" autocomplete="off" />
+          </label>
+          <label>Change address (your Signet address)
+            <input type="text" id="send-change" placeholder="tb1…" spellcheck="false" autocomplete="off" />
+          </label>
+          <label>Amount (sats for BTC; base units for Omni)
+            <input type="text" id="send-amount" inputmode="numeric" autocomplete="off" spellcheck="false" />
+          </label>
+          <label>Omni property ID (Omni only)
+            <input type="text" id="send-property" inputmode="numeric" autocomplete="off" spellcheck="false" />
+          </label>
+          <label>Fee rate (sat/vB)
+            <input type="text" id="send-fee-rate" value="1" inputmode="numeric" autocomplete="off" spellcheck="false" />
+          </label>
+          <label>UTXOs (JSON array: txid, vout, value_sats, script_pubkey)
+            <textarea id="send-utxos" rows="4" class="mono" spellcheck="false" placeholder="[]"></textarea>
+          </label>
+          <button type="button" id="btn-send-review" class="btn primary">Review</button>
+          <div id="send-review-box" class="hidden">
+            <pre id="send-review" class="mono-box"></pre>
+            <button type="button" id="btn-send-confirm" class="btn primary">Confirm and sign</button>
+          </div>
+          <div id="send-signed-box" class="hidden">
+            <label>Signed transaction hex
+              <textarea id="send-signed-hex" rows="4" class="mono" readonly></textarea>
+            </label>
+            <button type="button" id="btn-send-copy" class="btn secondary">Copy signed hex</button>
+            <p id="send-broadcast-note" class="quiet-note"></p>
+          </div>
+        </div>
+
         <div id="panel-check" class="check-card hidden" data-panel="check">
           <p class="kicker">Before you pay</p>
           <h2>Check an address</h2>
-          <p class="lede">Paste an address to see what kind it is. This wallet cannot send a payment.</p>
+          <p class="lede">Paste an address to see what kind it is. Sending is Signet-only and experimental (see Send).</p>
           <label>Address
             <input type="text" id="send-addr" placeholder="Paste the address here" spellcheck="false" autocomplete="off" />
           </label>

@@ -344,6 +344,8 @@ class MastercoinWasm {
       JSON.stringify({ handle, salt_hex: randomHex(16) })
     );
   }
+  signetBuildSend(params) { return this._callStr(this.e.wasm_signet_build_send, JSON.stringify(params)); }
+  signetSignSend(params) { return this._callStr(this.e.wasm_signet_sign_send, JSON.stringify(params)); }
   privateNotesOpen(handle, notesBase64) {
     return this._callStr(
       this.e.wasm_private_notes_open,
@@ -353,6 +355,30 @@ class MastercoinWasm {
 }
 
 const $ = (id) => document.getElementById(id);
+
+// --- Signet-only experimental send (Mastercoin home-services demo) ---
+// No broadcast endpoint exists on the public Signet API (read-only; POST
+// returns 405 except the faucet /claim), so the UI never auto-broadcasts:
+// it shows the signed hex with a copy button instead.
+export function isMainnetAddress(addr) {
+  const a = String(addr || "").trim();
+  return a.startsWith("1") || a.startsWith("3") || a.toLowerCase().startsWith("bc1");
+}
+export function validateSignetSendInput(v) {
+  if (!v || (v.network !== "signet" && v.network !== "regtest")) return "Sending is Signet-only and experimental: network must be signet or regtest.";
+  if (isMainnetAddress(v.to)) return "Mainnet addresses are refused: Signet-only, no real funds.";
+  if (!v.to) return "Enter a recipient address.";
+  if (v.kind === "btc" && !(Number(v.amount_sats) > 0)) return "Enter an amount in sats.";
+  if (v.kind === "omni-simple-send" && !(Number(v.property_id) >= 1 && Number(v.amount) > 0)) return "Enter a property ID and amount.";
+  if (!(Number(v.fee_rate_sat_vb) >= 1)) return "Fee rate must be at least 1 sat/vB.";
+  if (!Array.isArray(v.utxos) || v.utxos.length === 0) return "Add at least one UTXO (txid, vout, value_sats, script_pubkey).";
+  return null;
+}
+export function parseUtxosJson(text) {
+  const parsed = JSON.parse(text);
+  if (!Array.isArray(parsed)) throw new Error("UTXOs must be a JSON array.");
+  return parsed;
+}
 let wasm = null;
 let session = null;
 let nextSubIdx = 1;
@@ -738,7 +764,46 @@ function currentTheme() {
   return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 }
 
+let signetReviewParams = null;
+function wireSignetSend() {
+  const reviewBtn = $("btn-send-review");
+  if (!reviewBtn) return;
+  reviewBtn.addEventListener("click", () => {
+    try {
+      const kind = $("send-kind").value;
+      const params = {
+        network: "signet", kind, handle: session.handle,
+        to: $("send-to").value.trim(),
+        change_address: $("send-change").value.trim(),
+        fee_rate_sat_vb: Number($("send-fee-rate").value),
+        utxos: parseUtxosJson($("send-utxos").value),
+      };
+      if (kind === "btc") params.amount_sats = Number($("send-amount").value);
+      else { params.property_id = Number($("send-property").value); params.amount = Number($("send-amount").value); }
+      const err = validateSignetSendInput(params);
+      if (err) throw new Error(err);
+      const built = wasm.signetBuildSend(params);
+      signetReviewParams = params;
+      $("send-review").textContent = `${built.summary}\nFee: ${built.fee_sats} sats · Change: ${built.change_sats} sats\nUnsigned: ${built.unsigned_tx_hex}`;
+      $("send-review-box").classList.remove("hidden");
+    } catch (e) { $("send-review").textContent = e.message; $("send-review-box").classList.remove("hidden"); }
+  });
+  $("btn-send-confirm").addEventListener("click", () => {
+    try {
+      if (!signetReviewParams) throw new Error("Review the send first.");
+      const signed = wasm.signetSignSend(signetReviewParams);
+      $("send-signed-hex").textContent = signed.signed_tx_hex;
+      $("send-signed-box").classList.remove("hidden");
+      $("send-broadcast-note").textContent = "No Signet broadcast endpoint exists (the public Signet API is read-only), and this page never auto-broadcasts. Copy the signed hex and broadcast it with your own Signet node (sendrawtransaction). Experimental Signet only — not audited, no real funds.";
+    } catch (e) { $("send-review").textContent = e.message; }
+  });
+  $("btn-send-copy").addEventListener("click", async () => {
+    try { await navigator.clipboard.writeText($("send-signed-hex").textContent); } catch (_) {}
+  });
+}
+
 function wireChrome() {
+  wireSignetSend();
   const themeBtn = $("btn-theme");
   if (themeBtn) {
     themeBtn.addEventListener("click", () => {
