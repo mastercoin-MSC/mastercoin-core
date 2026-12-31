@@ -18,6 +18,7 @@
 #include <rpc/server.h>
 #include <test/util/setup_common.h>
 #include <util/system.h>
+#include <validationinterface.h>
 
 #ifdef ENABLE_WALLET
 #include <interfaces/wallet.h>
@@ -74,10 +75,21 @@ public:
         wallet::AddWallet(*m_node.wallet_loader->context(), wallet);
         m_wallet = wallet;
 #endif
+        // Drain the genesis BlockConnected on the scheduler thread
+        // before any test body runs. That callback ends in
+        // EndProcessTx() -> pDbNFT->WriteBlockCache(height, true),
+        // whose sanity check compares NFT ranges in the write cache
+        // against tally totals; letting it race direct pDbNFT writes
+        // in a test (which have no tally) aborts the process. The
+        // fixture base only queues the callback (ActivateBestChain),
+        // so every case in this suite has the same race window, not
+        // just the NFT case below.
+        SyncWithValidationInterfaceQueue();
     }
 
     ~OmniRpcAuditTestingSetup()
     {
+        SyncWithValidationInterfaceQueue();
 #ifdef ENABLE_WALLET
         if (m_wallet && m_node.wallet_loader) {
             wallet::RemoveWallet(*m_node.wallet_loader->context(), m_wallet, /*load_on_start=*/std::nullopt);
@@ -422,10 +434,36 @@ BOOST_AUTO_TEST_CASE(omni_activation_rpcs_reject_out_of_range_integers)
 
 BOOST_AUTO_TEST_CASE(omni_getnonfungibletokendata_max_and_split_ranges)
 {
+    // Sync again immediately before touching pDbNFT so this case is
+    // deterministic even if it is run standalone: the fixture sync
+    // above guarantees no BlockConnected is pending here, and no
+    // block is mined in this case, so none can arrive while the
+    // synthetic ranges below sit in the NFT write cache.
+    SyncWithValidationInterfaceQueue();
     MutableConsensusParams().MSC_NFT_BLOCK = 0;
     const bool createdNft = (pDbNFT == nullptr);
     if (createdNft) pDbNFT = new CMPNonFungibleTokensDB(gArgs.GetDataDirNet() / "OMNI_nftdb_rpc_audit2", true);
-    struct NftGuard { bool created; ~NftGuard() { if (created) { delete pDbNFT; pDbNFT = nullptr; } } } guard{createdNft};
+    struct NftGuard {
+        bool created;
+        ~NftGuard()
+        {
+            if (pDbNFT == nullptr) return;
+            // Flush the synthetic write cache without the production
+            // sanity check (which EndProcessTx still runs with
+            // sanityCheck=true) and drop all synthetic ranges, so no
+            // later BlockConnected can observe tokens with no tally.
+            // Flush first, then sync: any queued callback then sees an
+            // empty cache, and sync ensures it finishes before the DB
+            // is deleted or reused.
+            pDbNFT->WriteBlockCache(0, /*sanityCheck=*/false);
+            if (!created) pDbNFT->Clear();
+            SyncWithValidationInterfaceQueue();
+            if (created) {
+                delete pDbNFT;
+                pDbNFT = nullptr;
+            }
+        }
+    } guard{createdNft};
     const std::string alice = "1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P";
     const std::string bob = "1Po1oWkD2LmodfkBYiAktwh76vkF93LKnh";
     auto makeProp = [&]() {
