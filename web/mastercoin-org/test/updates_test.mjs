@@ -149,18 +149,29 @@ test("updates pages use strict CSP and the current site theme", () => {
     assert.ok(csp, name + ": missing CSP");
     const rules = csp[1].split(";").map((rule) => rule.trim());
     assert.ok(rules.includes("style-src 'self'"), name);
-    assert.ok(rules.includes("script-src 'self'"), name);
+    const isPost = name !== "updates/index.html";
+    if (isPost) {
+      assert.ok(rules.includes("script-src 'self' https://giscus.app"), name + ": post pages may load the giscus comment script");
+    } else {
+      assert.ok(rules.includes("script-src 'self'"), name);
+    }
     assert.doesNotMatch(csp[1], /unsafe-inline|unsafe-eval/);
     const frameRules = rules.filter((rule) => rule.startsWith("frame-src"));
     if (name === "updates/001-entering-2027.html") {
-      assert.deepEqual(frameRules, ["frame-src https://www.youtube-nocookie.com"], name);
+      assert.deepEqual(frameRules, ["frame-src https://www.youtube-nocookie.com https://giscus.app"], name);
+    } else if (isPost) {
+      assert.deepEqual(frameRules, ["frame-src https://giscus.app"], name);
     } else {
-      assert.deepEqual(frameRules, [], name + ": frame-src exception is scoped to Issue 001");
+      assert.deepEqual(frameRules, [], name + ": frame-src exceptions are scoped to post pages");
     }
     assert.doesNotMatch(html, /<style\b|\sstyle\s*=|\son[a-z]+\s*=/i, name);
     for (const script of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) {
-      assert.match(script[1], /^\s+src="\/[^"]+"\s*$/, name);
       assert.equal(script[2].trim(), "", name);
+      if (script[1].includes('src="https://giscus.app/client.js"')) {
+        assert.ok(isPost, name + ": the giscus embed belongs on post pages only");
+        continue;
+      }
+      assert.match(script[1], /^\s+src="\/[^"]+"\s*$/, name);
     }
     assert.ok(html.includes('<link rel="stylesheet" href="/styles.css?v=20261230g">'), name);
     assert.ok(html.includes('<link rel="stylesheet" href="/updates/updates.css?v=20261231a">'), name);
@@ -170,6 +181,34 @@ test("updates pages use strict CSP and the current site theme", () => {
     assert.doesNotMatch(main[1], /\*\*/, name + ": unrendered Markdown bold");
   }
   assert.doesNotMatch(read("updates/updates.css"), /@import\b|url\(\s*['"]?https?:/i);
+});
+
+test("post pages carry the giscus comments embed, pinned to the Updates comments category", () => {
+  for (const issue of issues) {
+    const html = read("updates/" + issue.file);
+    const embeds = [...html.matchAll(/<script\b[^>]*src="https:\/\/giscus\.app\/client\.js"[^>]*>/gi)];
+    assert.equal(embeds.length, 1, issue.file + ": exactly one giscus embed");
+    const tag = embeds[0][0];
+    for (const attr of [
+      'data-repo="mastercoin-MSC/mastercoin-core"',
+      'data-repo-id="R_kgDOVd752Q"',
+      'data-category="Updates comments"',
+      'data-category-id="DIC_kwDOVd752c4DO4Go"',
+      'data-mapping="pathname"',
+    ]) {
+      assert.ok(tag.includes(attr), issue.file + ": " + attr);
+    }
+  }
+  assert.doesNotMatch(read("updates/index.html"), /giscus/, "no embed on the updates index");
+  const headers = read("_headers");
+  const blocks = headers.split(/\n(?=\/)/);
+  for (const block of blocks) {
+    if (block.startsWith("/updates/001-entering-2027.html")) {
+      assert.ok(block.includes("https://giscus.app"), block);
+    } else {
+      assert.doesNotMatch(block, /giscus/, block);
+    }
+  }
 });
 
 test("the frame-src exception exists only in the Issue 001 header rule", () => {
