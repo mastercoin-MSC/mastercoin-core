@@ -628,6 +628,8 @@ impl EvmRpcClient {
     }
 
 
+}
+
 fn validate_block_tag(tag: &str) -> Result<(), SwapError> {
     if matches!(tag, "latest" | "safe" | "finalized" | "earliest" | "pending") { return Ok(()); }
     if let Some(h) = tag.strip_prefix("0x") { if !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()) { return Ok(()); } }
@@ -639,6 +641,8 @@ fn receipt_result_is_null(resp: &str) -> bool {
     let Some(rest) = rest.strip_prefix(':') else { return false };
     rest.trim_start().starts_with("null")
 }
+
+impl EvmRpcClient {
     pub fn eth_get_block_by_tag(&self, tag: &str) -> Result<EvmBlockHeader, SwapError> {
         validate_block_tag(tag)?;
         let params = format!(r#"["{tag}",false]"#);
