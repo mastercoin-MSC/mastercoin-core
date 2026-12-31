@@ -10,8 +10,7 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/deploy-mastercoin-org.yml'
-      - 'web/mastercoin-org/scripts/check-deploy-drift.mjs'
-      - 'web/mastercoin-org/test/deploy_drift_test.mjs'
+      - 'web/mastercoin-org/**'
   workflow_dispatch:
 
 permissions:
@@ -41,6 +40,11 @@ jobs:
 
       - name: Run site tests
         run: node --test web/mastercoin-org/test/contributors_test.mjs
+
+      - name: Check Updates feed and run Updates tests
+        run: |
+          node web/mastercoin-org/scripts/generate-updates-feed.mjs --check
+          node --test web/mastercoin-org/test/updates_test.mjs
 
       - name: Run deployment drift tests
         run: node --test web/mastercoin-org/test/deploy_drift_test.mjs

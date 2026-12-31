@@ -78,9 +78,9 @@ test("museum sections and required honor entries are present, and voantony is no
 
   const revival = section("revival");
   assert.match(revival, /hypothesis-next/);
-  assert.match(revival, /Early contributor to the Mastercoin revival and its most prolific bug-hunter/);
+  assert.match(revival, /Early contributor to the Mastercoin revival/);
   assert.match(revival, /first revival contributor/);
-  assert.match(revival, /David Johnston \(Bernardo\)/);
+  assert.match(revival, /Bernardo Johnston/);
 
   const community = section("community");
   for (const name of [
@@ -222,4 +222,11 @@ test("homepage contribute section explains how to contribute", () => {
   assert.equal(contributorLinks[0][1], "contributors.html");
   assert.equal(contributorLinks[0][2], "View Hall of Contributors");
   assert.doesNotMatch(contribute, /981,797|\/pull\/263/);
+});
+
+test("contributors distinguish David and Bernardo Johnston and omit unidentified or shared project accounts", () => {
+  const quantum = section("quantum");
+  assert.match(quantum, /<article class="placard feature" id="bernardo-johnston">/);
+  assert.match(quantum, /Bernardo Johnston/);
+  assert.doesNotMatch(html, /David Johnston \(Bernardo\)|Unnamed git author|github\.com\/mastercoin-security/);
 });
