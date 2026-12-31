@@ -1,11 +1,11 @@
 # Omni RPC differential: mastercoin-core vs Omni Core 0.12.0.1
 
-Status: **NOT TESTED locally** — the sandbox cannot bind loopback sockets, so
-the live two-node comparison runs only in GitHub Actions
-(`.github/workflows/omni-rpc-differential.yml`). CI on GitHub Actions is the
-tester of record. No live result is claimed here until that workflow has run;
-its JSON report is uploaded as a workflow artifact, and any difference it
-finds must be added below and to the allowlist before CI can go green.
+Status: live two-node results come from GitHub Actions
+(`.github/workflows/omni-rpc-differential.yml`), the tester of record; the
+classified run is cited under "Differences found" below. The comparator
+self-test (`--self-test`) runs locally and in Linux CI. Any new difference
+the workflow finds must be added below and to the allowlist before CI can
+go green.
 
 ## Build runners and artifact transfer
 
@@ -45,25 +45,33 @@ to the identifiers that node actually created, and normalizes only those
 proven correspondences (`normalize_identifiers`/`build_id_map` in the
 harness). Transaction content, amounts, types, order, fees and validity are
 still compared, and an unmapped or wrongly-mapped identifier still fails.
-Only timing fields (`confirmations`, `blocktime`, `time`, `timereceived`)
-are exempt from value comparison; their types are still compared. Error
-codes are compared exactly; error-message wording is not failed when both
-messages fall in the same error category, because Omni 0.12.0.1 (Bitcoin
-Core 0.20) and mastercoin-core (Core 24.1) phrase RPC type errors
-differently (observed in run 52939945571 for `omni_getbalance`,
-`omni_getproperty`, `omni_send` and `omni_gettransaction`).
+Only timing fields (`blocktime`, `time`, `timereceived`) are exempt from
+value comparison; their types are still compared, a zero/negative
+regression still fails, and `confirmations` is compared exactly. Error
+codes are compared exactly; error-message wording is tolerated only for
+`RPC_TYPE_ERROR` (`-3`), because Omni 0.12.0.1 (Bitcoin Core 0.20) and
+mastercoin-core (Core 24.1) phrase JSON type errors differently (observed
+in run 52939945571). All domain error messages (`-5`, `-8`, ...) are
+compared exactly.
 
-Covered RPCs (17): `omni_getbalance`, `omni_getallbalancesforaddress`,
+Covered RPCs (19): `omni_getbalance`, `omni_getallbalancesforaddress`,
 `omni_getallbalancesforid`, `omni_getwalletbalances`, `omni_gettransaction`,
 `omni_getproperty`, `omni_listproperties`, `omni_send`, `omni_funded_send`
-(whose per-node result is re-read via `omni_gettransaction` after mining,
-required to succeed on both nodes), `omni_listtransactions`,
+(each funded send is re-read via `omni_gettransaction` lookups on valid
+transactions, required to succeed on both nodes), `omni_sendtrade`,
+`omni_listtransactions` (including address/count/skip/start/end filters),
 `omni_listblocktransactions`, `omni_sendissuancemanaged`, `omni_sendgrant`,
-`omni_sendenablefreezing`, `omni_sendfreeze`, `omni_sendunfreeze` and
-`omni_sendissuancefixed`. The scenario creates a managed divisible
-property (id 3) with grant, enable-freezing, freeze and unfreeze, and an
-indivisible fixed property (id 4), so `reserved` and `frozen` fields are
-exercised.
+`omni_sendenablefreezing`, `omni_sendfreeze`, `omni_sendunfreeze`,
+`omni_sendissuancefixed` and `getblockcount`. The scenario creates a
+managed divisible property (id 3) with grant, enable-freezing and freeze;
+queries balances while frozen (`frozen` non-zero) and while a MetaDEx
+trade is open (`reserved` non-zero); unfreezes and then runs valid
+divisible and indivisible sends, a funded send, and a second funded send
+from a BTC-drained sender that forces a fee-address top-up; and covers
+unconfirmed mempool listing, a two-transaction block, and a one-block
+`invalidateblock` reorg. Pending wallet transactions are listed by
+`FetchWalletOmniTransactions` from `my_pending` (with no block), matching
+upstream's pending pass.
 
 For each call the comparator checks: RPC availability, result type, key
 set, value types, amount formatting (string decimals), values, and — for
@@ -145,14 +153,17 @@ unit check in `--self-test`; live rerun is NOT TESTED locally.
 | 32 | [5].txid `issuance_managed` vs `enable_freezing` | (1) positional | listing only | Direct proof of shift |
 | 33 | [5].type Create Property - Manual vs Enable Freezing | (1) positional | listing only | Same shift as #32 |
 | 34 | [5].type_int 54 vs 71 | (1) positional | listing only | Same shift as #32 |
-| 35 | `omni_gettransaction(<txid:funded_send>)`.fee 0.00003940 vs 0.00005740 | (3) Omni-side/test-setup | listing only (BTC fee of independently built tx; no Omni token state) | Same logical tx compared by name; nodes are independent and wallet-built (`omni_rpc_differential.py:4-14`), Core 0.20 vs 24.1 coin selection builds different BTC inputs, so the actual fee (`rpctxobject.cpp:322`, `getFeePaid()`) differs. Allowlisted only for inputs `["<txid:funded_send>"]`, path `fee` |
-| 36 | `omni_listtransactions[2]`.fee (same `funded_send` as #35) | (3) Omni-side/test-setup | listing only (same BTC fee as #35; no Omni token state) | The rerun on head `de41bea604` reported 2 differences, 1 undocumented: the allowlisted #35 plus this one. The #1 fix restored `funded_send` to the list at position [2] (descending block order: `issuance_fixed`, `unfreeze`, `funded_send`), and both list and `omni_gettransaction` populate `fee` from the same field (`rpctxobject.cpp:322`), so this is #35 seen through the second RPC surface, not a new divergence. Allowlisted only for the no-argument `omni_listtransactions` call at path `[2].fee`; a fee difference at any other position still fails |
+| 35 | `omni_gettransaction(<txid:funded_send>)`.fee 0.00003940 vs 0.00005740 | (2) intentional | listing only (BTC fee of independently built tx; no Omni token state) | Same logical tx compared by name. Mastercoin's `CreateFundedTransaction` (`src/omnicore/wallettxbuilder.cpp`, commits `a8c07d4a3a`/`3259b190ac`) selects coins for `outputAmount + nFeeRequired` (`SelectCoins`) and routes BTC change to `senderAddress`, where upstream v0.12.0.1 sweeps all sender coins (`SelectAllCoins`) and routes change to `feeAddress`; the built BTC inputs and actual fee (`rpctxobject.cpp:322`, `getFeePaid()`) therefore differ by design. Allowlisted only for inputs `["<txid:funded_send>"]`, path `fee` |
+| 36 | `omni_listtransactions`.fee for the `funded_send` element (same tx as #35) | (2) intentional | listing only (same BTC fee as #35; no Omni token state) | This is #35 seen through the second RPC surface: both list and `omni_gettransaction` populate `fee` from the same field (`rpctxobject.cpp:322`). Allowlisted by the element's normalized txid (`where_txid: <txid:funded_send>`, any list position); a fee difference on any other transaction still fails |
 
-No difference is class (2). #35 and #36 are the only allowlisted entries,
-and both cover the one independently wallet-built `funded_send` BTC fee.
+#35 and #36 are class (2), the intentional `CreateFundedTransaction`
+rewrite; the funded-send top-up case in the current scenario is covered by
+the same class-(2) allowlist entries for `<txid:funded_send_topup>`. No
+other entries are allowlisted.
 
 ## Not tested
 
-Live two-node execution, upstream build, and the full negative-test matrix
-against real nodes are NOT TESTED until the Actions workflow runs. Only the
-comparator self-test (`--self-test`, no sockets) is runnable locally.
+The expanded scenario (valid post-unfreeze sends, frozen/reserved
+balances, fee top-up, mempool/multi-tx/reorg coverage) has not yet run
+live; GitHub Actions on this branch is the tester of record for it. Only
+the comparator self-test (`--self-test`, no sockets) is runnable locally.

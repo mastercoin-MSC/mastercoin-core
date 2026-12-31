@@ -55,6 +55,11 @@ public:
 
     bool existsMPTX(const uint256& txid);
     bool getValidMPTX(const uint256& txid, int* block = nullptr, unsigned int* type = nullptr, uint64_t* nAmended = nullptr);
+    /** Single-lookup existence + block height for a recorded Omni tx
+     *  (valid or not). Returns false when no record exists, so callers
+     *  never act on a default height from a failed second lookup. The
+     *  caller must hold cs_tally (see FetchWalletOmniTransactions). */
+    bool getMPTXBlock(const uint256& txid, int& block);
 
     std::set<int> GetSeedBlocks(int startHeight, int endHeight);
     std::map<uint256, int> LoadValidTxs(int blockHeight, const std::set<int>& txtypes = {});

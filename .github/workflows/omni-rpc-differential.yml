@@ -5,6 +5,38 @@ on:
   pull_request:
     paths:
       - 'src/omnicore/**'
+      - 'src/wallet/**'
+      - 'src/rpc/**'
+      - 'src/key_io.cpp'
+      - 'rust/crates/mastercoin-consensus-ffi/**'
+      - 'rust/crates/mastercoin-ledger-core/**'
+      - 'rust/crates/mastercoin-wire/**'
+      - 'rust/Cargo.toml'
+      - 'rust/Cargo.lock'
+      - 'configure.ac'
+      - 'Makefile.am'
+      - 'src/Makefile.am'
+      - 'test/functional/omni_rpc_differential.py'
+      - 'test/functional/omni_rpc_differential_allowlist.json'
+      - 'test/functional/omni_rpc_differential_differences.json'
+      - 'contrib/mastercoin/tools/run_omni_rpc_differential.sh'
+      - 'doc/mastercoin/OMNI-RPC-DIFFERENTIAL.md'
+      - '.github/workflows/omni-rpc-differential.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'src/omnicore/**'
+      - 'src/wallet/**'
+      - 'src/rpc/**'
+      - 'src/key_io.cpp'
+      - 'rust/crates/mastercoin-consensus-ffi/**'
+      - 'rust/crates/mastercoin-ledger-core/**'
+      - 'rust/crates/mastercoin-wire/**'
+      - 'rust/Cargo.toml'
+      - 'rust/Cargo.lock'
+      - 'configure.ac'
+      - 'Makefile.am'
+      - 'src/Makefile.am'
       - 'test/functional/omni_rpc_differential.py'
       - 'test/functional/omni_rpc_differential_allowlist.json'
       - 'test/functional/omni_rpc_differential_differences.json'
@@ -160,11 +192,10 @@ jobs:
       - name: Restore executable bits and smoke-test binaries
         run: |
           chmod +x upstream-bin/omnicored mastercoin-bin/omnicored
-          export LD_LIBRARY_PATH="$GITHUB_WORKSPACE/upstream-bin/lib:$GITHUB_WORKSPACE/mastercoin-bin/lib"
-          ldd upstream-bin/omnicored
-          ldd mastercoin-bin/omnicored
-          upstream-bin/omnicored --version
-          mastercoin-bin/omnicored --version
+          LD_LIBRARY_PATH="$GITHUB_WORKSPACE/upstream-bin/lib" ldd upstream-bin/omnicored
+          LD_LIBRARY_PATH="$GITHUB_WORKSPACE/mastercoin-bin/lib" ldd mastercoin-bin/omnicored
+          LD_LIBRARY_PATH="$GITHUB_WORKSPACE/upstream-bin/lib" upstream-bin/omnicored --version
+          LD_LIBRARY_PATH="$GITHUB_WORKSPACE/mastercoin-bin/lib" mastercoin-bin/omnicored --version
 
       - name: Comparator self-test (no nodes)
         run: python3 test/functional/omni_rpc_differential.py --self-test

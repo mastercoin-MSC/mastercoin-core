@@ -28,6 +28,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -38,7 +39,7 @@ import urllib.request
 # Raw txids/block hashes are NOT listed here: they are normalized only
 # through the per-node step/height mapping (normalize_identifiers), so an
 # unmapped identifier is still compared verbatim and still fails.
-VOLATILE_KEYS = {"confirmations", "blocktime", "time", "timereceived"}
+VOLATILE_KEYS = {"blocktime", "time", "timereceived"}
 
 TXID_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
@@ -107,8 +108,12 @@ def normalize_inputs(inputs, id_map):
     return [id_map.get(str(x).lower(), str(x)) for x in inputs]
 
 AMOUNT_KEYS = {"balance", "reserved", "frozen", "amount", "amountremaining",
-               "total", "value", "fee"}
-DECIMAL_RE = re.compile(r"^-?\d+\.\d{8}$|^-?\d+$")
+               "total", "value", "fee", "totaltokens", "totalamount",
+               "tokensperunit", "amountforsale", "amountdesired",
+               "amounttofill", "bitcoindesired", "feerequired",
+               "bondreserve", "redeemreserve"}
+DIVISIBLE_RE = re.compile(r"^-?\d+\.\d{8}$")
+INDIVISIBLE_RE = re.compile(r"^-?\d+$")
 
 
 class RpcError(Exception):
@@ -201,15 +206,31 @@ def compare_values(path, a, b, diffs, rpc):
             diffs.append({"rpc": rpc, "kind": "value", "path": path,
                           "upstream": f"len={len(a)}", "mastercoin": f"len={len(b)}"})
         for i, (x, y) in enumerate(zip(a, b)):
+            before = len(diffs)
             compare_values(f"{path}[{i}]", x, y, diffs, rpc)
+            # Tag diffs inside a tx object with its (normalized) txid so
+            # allowlist entries can bind to a logical transaction, not
+            # to whatever happens to sit at an array index.
+            if isinstance(x, dict) and isinstance(y, dict) and x.get("txid") == y.get("txid"):
+                for d in diffs[before:]:
+                    d.setdefault("element_txid", x.get("txid"))
         return
     key = path.rsplit(".", 1)[-1].split("[")[0]
     if key in AMOUNT_KEYS and isinstance(a, str):
-        fa, fb = bool(DECIMAL_RE.match(a)), bool(DECIMAL_RE.match(b))
-        if fa != fb:
+        # Divisible (8dp) and indivisible (integer) formats are distinct:
+        # "10.00000000" vs "10" is an amount_format difference even
+        # though the numeric values agree.
+        da, db = bool(DIVISIBLE_RE.match(a)), bool(DIVISIBLE_RE.match(b))
+        ia, ib = bool(INDIVISIBLE_RE.match(a)), bool(INDIVISIBLE_RE.match(b))
+        if (da, ia) != (db, ib) or not (da or ia) or not (db or ib):
             diffs.append({"rpc": rpc, "kind": "amount_format", "path": path,
                           "upstream": a, "mastercoin": b})
     if key in VOLATILE_KEYS:
+        # Timing fields: value is exempt, but a sign/zero regression
+        # (e.g. blocktime 0 or -1 on a confirmed tx) still fails.
+        if isinstance(a, int) and isinstance(b, int) and (a <= 0) != (b <= 0):
+            diffs.append({"rpc": rpc, "kind": "value", "path": path,
+                          "upstream": a, "mastercoin": b})
         return
     if a != b:
         diffs.append({"rpc": rpc, "kind": "value", "path": path,
@@ -237,9 +258,13 @@ def compare_call(rpc, inputs, up, mc):
             diffs.append({"rpc": rpc, "kind": "error_code", "inputs": inputs,
                           "upstream": up["error_code"], "mastercoin": mc["error_code"]})
         # Error codes are compared exactly above. Message wording is
-        # version-dependent phrasing (Core 0.20 vs 24.1): only report it
-        # when the two messages are not even in the same error category.
-        if up["error_message"] != mc["error_message"] and not _same_error_category(up["error_message"], mc["error_message"]):
+        # tolerated only for RPC_TYPE_ERROR (-3), where Core 0.20 and
+        # 24.1 phrase JSON type errors differently. Every domain error
+        # (-5, -8, ...) is compared exactly: distinct PopulateFailure
+        # and validation messages must not be conflated by a shared word.
+        tolerated = (up["error_code"] == -3
+                     and _same_error_category(up["error_message"], mc["error_message"]))
+        if up["error_message"] != mc["error_message"] and not tolerated:
             diffs.append({"rpc": rpc, "kind": "error_message", "inputs": inputs,
                           "error_code": up["error_code"],
                           "upstream": up["error_message"],
@@ -267,7 +292,14 @@ def is_allowed(diff, allowlist):
     def _matches(a):
         if diff["rpc"] != a["rpc"] or diff["kind"] != a["kind"]:
             return False
-        if a.get("path", diff.get("path", "")) != diff.get("path", ""):
+        if "where_txid" in a:
+            # Bound to a logical transaction wherever it sits in the
+            # list, never to a raw array index.
+            if not diff.get("path", "").endswith(a.get("path_suffix", "")):
+                return False
+            if diff.get("element_txid") != a["where_txid"]:
+                return False
+        elif a.get("path", diff.get("path", "")) != diff.get("path", ""):
             return False
         # An entry that names inputs tolerates only that exact call
         # (e.g. one logical transaction), never the RPC/path in general.
@@ -431,8 +463,11 @@ def run_scenario(node):
     rpc.call("generatetoaddress", 1, issuer)
 
     # Managed divisible property (id 3), grant, freeze lifecycle, plus an
-    # indivisible fixed property (id 4), so reserved/frozen/divisibility
-    # fields are all exercised.
+    # indivisible fixed property (id 4). Balances are queried *while
+    # frozen* and *while a MetaDEx trade reserves funds*, valid sends run
+    # after unfreeze, and a drained sender forces a funded_send fee
+    # top-up, so frozen/reserved/divisibility fields are all exercised
+    # with non-zero values.
     # type 2 = divisible (type 1 would reject fractional grant amounts)
     rec("omni_sendissuancemanaged", issuer, 1, 2, 0, "Cat", "Sub", "DivManaged", "", "", step="issuance_managed")
     rpc.call("generatetoaddress", 1, issuer)
@@ -442,33 +477,85 @@ def run_scenario(node):
     rpc.call("generatetoaddress", 1, issuer)
     rec("omni_sendfreeze", issuer, alice, 3, "100.00000000", step="freeze")
     rpc.call("generatetoaddress", 1, issuer)
-    rec("omni_send", alice, bob, 3, "10.00000000", step="simple_send")
-    rpc.call("generatetoaddress", 1, issuer)
-    funded = rec("omni_funded_send", alice, bob, 3, "5.00000000", issuer, step="funded_send")
-    rpc.call("generatetoaddress", 1, issuer)
-    rec("omni_sendunfreeze", issuer, alice, 3, "100.00000000", step="unfreeze")
-    rpc.call("generatetoaddress", 1, issuer)
-    rec("omni_sendissuancefixed", issuer, 1, 1, 0, "Cat", "Sub", "IndivFixed", "", "", "500", step="issuance_fixed")
-    rpc.call("generatetoaddress", 1, issuer)
-
-    # Positive lookups (Bitfinex-style integrator surface).
+    # Frozen-state balances: frozen must be non-zero here.
     for method, args in [
         ("omni_getbalance", (alice, 3)),
         ("omni_getallbalancesforaddress", (alice,)),
         ("omni_getallbalancesforid", (3,)),
         ("omni_getwalletbalances", ()),
+    ]:
+        rec(method, *args)
+    # Sends from a frozen sender are rejected on-chain (valid=false) but
+    # must still be listed; they are not the valid-transfer coverage.
+    rec("omni_send", alice, bob, 3, "10.00000000", step="simple_send_frozen")
+    rpc.call("generatetoaddress", 1, issuer)
+    rec("omni_sendunfreeze", issuer, alice, 3, "100.00000000", step="unfreeze")
+    rpc.call("generatetoaddress", 1, issuer)
+    # Valid transfers after unfreeze (divisible prop 3).
+    rec("omni_send", alice, bob, 3, "10.00000000", step="simple_send")
+    rpc.call("generatetoaddress", 1, issuer)
+    funded = rec("omni_funded_send", alice, bob, 3, "5.00000000", issuer, step="funded_send")
+    rpc.call("generatetoaddress", 1, issuer)
+    rec("omni_sendissuancefixed", issuer, 1, 1, 0, "Cat", "Sub", "IndivFixed", "", "", "500", step="issuance_fixed")
+    rpc.call("generatetoaddress", 1, issuer)
+    # Valid indivisible transfer (prop 4, issuer holds the fixed supply).
+    rec("omni_send", issuer, bob, 4, "50", step="simple_send_indiv")
+    rpc.call("generatetoaddress", 1, issuer)
+    # MetaDEx trade reserves alice's prop 3 amount for sale.
+    rec("omni_sendtrade", alice, 3, "100.00000000", 1, "1.00000000", step="trade")
+    rpc.call("generatetoaddress", 1, issuer)
+    # Fee-source top-up: drain alice's BTC below the funded-send cost so
+    # the fee address (issuer) must contribute an input.
+    _btc = rpc.call("getbalance")
+    rpc.call("sendtoaddress", issuer, round(float(_btc) - 0.00002, 8))
+    rpc.call("generatetoaddress", 1, issuer)
+    rec("omni_funded_send", alice, bob, 3, "5.00000000", issuer, step="funded_send_topup")
+    rpc.call("generatetoaddress", 1, issuer)
+    # Unconfirmed mempool state, then a two-transaction block.
+    rec("omni_send", alice, bob, 3, "1.00000000", step="simple_send_pending")
+    rec("omni_listtransactions", ())
+    rec("omni_getbalance", (alice, 3))
+    rpc.call("generatetoaddress", 1, issuer)
+    rec("omni_send", alice, bob, 3, "2.00000000", step="multi_a")
+    rec("omni_send", bob, alice, 3, "1.00000000", step="multi_b")
+    rpc.call("generatetoaddress", 1, issuer)
+
+    # Positive lookups (Bitfinex-style integrator surface), including
+    # the receiver and the indivisible property.
+    for method, args in [
+        ("omni_getbalance", (alice, 3)),
+        ("omni_getbalance", (bob, 3)),
+        ("omni_getbalance", (bob, 4)),
+        ("omni_getallbalancesforaddress", (alice,)),
+        ("omni_getallbalancesforaddress", (bob,)),
+        ("omni_getallbalancesforid", (3,)),
+        ("omni_getallbalancesforid", (4,)),
+        ("omni_getwalletbalances", ()),
         ("omni_getproperty", (3,)),
         ("omni_getproperty", (4,)),
         ("omni_listproperties", ()),
         ("omni_listtransactions", ()),
+        ("omni_listtransactions", ("*", 3, 0, 0, 999999999)),
+        ("omni_listtransactions", ("*", 3, 3, 0, 999999999)),
+        ("omni_listtransactions", (alice, 10, 0, 0, 999999999)),
         ("omni_listblocktransactions", (rpc.call("getblockcount"),)),
     ]:
         rec(method, *args)
-    # Positive omni_gettransaction: look up, on this node, a transaction
-    # this node actually created (the funded send, already mined above)
-    # and require success on both nodes via validate_scenario in main().
-    if funded["ok"]:
-        rec("omni_gettransaction", step_txids["funded_send"], step="get_funded_send")
+    # Positive omni_gettransaction on valid transactions of several
+    # types, each required to succeed on both nodes via
+    # validate_scenario in main().
+    for step in ("grant", "simple_send", "funded_send", "trade",
+                 "simple_send_indiv"):
+        if step in step_txids:
+            rec("omni_gettransaction", step_txids[step], step=f"get_{step}")
+    # One-block reorg: the disconnected block's transactions must not
+    # be listed as confirmed; after re-mining the state converges.
+    _tip = rpc.call("getblockcount")
+    rpc.call("invalidateblock", rpc.call("getblockhash", _tip))
+    rec("getblockcount", ())
+    rec("omni_listtransactions", ())
+    rpc.call("generatetoaddress", 1, issuer)
+    rec("omni_listtransactions", ())
 
     # Real negative tests: each must produce a comparable error on both nodes.
     unknown_txid = "00" * 32
@@ -499,12 +586,9 @@ def run_scenario(node):
         step_txids["plain_btc"] = plain["result"]
         rec("omni_gettransaction", plain["result"], expect="error")
     block_hashes = {}
-    try:
-        tip = node.rpc.call("getblockcount")
-        for height in range(1, int(tip) + 1):
-            block_hashes[height] = node.rpc.call("getblockhash", height)
-    except Exception:
-        block_hashes = {}
+    tip = node.rpc.call("getblockcount")
+    for height in range(1, int(tip) + 1):
+        block_hashes[height] = node.rpc.call("getblockhash", height)
     return calls, build_id_map(step_txids, block_hashes)
 
 
@@ -537,6 +621,21 @@ def self_test():
     check("amount-format difference detected",
           compare_call("omni_getbalance", [], ok(base),
                        ok(dict(base, balance="10"))) != [])
+    check("amount-format difference has kind amount_format (divisible vs indivisible)",
+          any(d["kind"] == "amount_format" for d in
+              compare_call("omni_getbalance", [], ok(base),
+                           ok(dict(base, balance="10")))))
+    check("totaltokens format difference detected",
+          any(d["kind"] == "amount_format" for d in
+              compare_call("omni_getproperty", [], ok({"totaltokens": "500"}),
+                           ok({"totaltokens": "500.00000000"}))))
+    check("confirmations difference detected (not volatile)",
+          compare_call("omni_gettransaction", [],
+                       ok({"confirmations": 8}), ok({"confirmations": 0})) != [])
+    check("VOLATILE_KEYS excludes semantic fields",
+          not ({"valid", "invalidreason", "frozen", "reserved",
+                "confirmations"} & VOLATILE_KEYS))
+
     seen = {}
     class _Resp:
         def __enter__(self): return self
@@ -561,6 +660,14 @@ def self_test():
           compare_call("omni_getbalance", [], err(-3, "JSON type is not: expected number"), err(-3, "Expected type number, got string")) == [])
     check("error-message unrelated wording with same code still fails",
           compare_call("omni_getbalance", [], err(-5, "alpha failure"), err(-5, "beta outage")) != [])
+    check("distinct -5 transaction errors are not conflated",
+          compare_call("omni_gettransaction", [],
+                       err(-5, "No Omni Layer Protocol transaction"),
+                       err(-5, "No information available about transaction")) != [])
+    check("distinct -8 validation errors are not conflated",
+          compare_call("omni_getbalance", [],
+                       err(-8, "Invalid property identifier"),
+                       err(-8, "Invalid amount")) != [])
     up_map = build_id_map({"grant": "aa" * 32, "funded_send": "bb" * 32}, {7: "cc" * 32})
     mc_map = build_id_map({"grant": "dd" * 32, "funded_send": "ee" * 32}, {7: "ff" * 32})
     check("mapped txids/blockhash from independent nodes compare equal",
@@ -582,12 +689,15 @@ def self_test():
           and not is_allowed(dict(_d, inputs=["<txid:simple_send>"]), _al)
           and not is_allowed(dict(_d, path="amount"), _al))
     _al36 = [{"rpc": "omni_listtransactions", "kind": "value",
-              "path": "[2].fee", "inputs": []}]
+              "path_suffix": ".fee", "where_txid": "<txid:funded_send>",
+              "inputs": []}]
     _d36 = {"rpc": "omni_listtransactions", "kind": "value",
-            "path": "[2].fee", "inputs": []}
-    check("list fee allowlist entry matches only funded_send position [2]",
+            "path": "[2].fee", "inputs": [],
+            "element_txid": "<txid:funded_send>"}
+    check("list fee allowlist binds to funded_send txid at any index",
           is_allowed(_d36, _al36)
-          and not is_allowed(dict(_d36, path="[3].fee"), _al36)
+          and is_allowed(dict(_d36, path="[7].fee"), _al36)
+          and not is_allowed(dict(_d36, element_txid="<txid:simple_send>"), _al36)
           and not is_allowed(dict(_d36, path="[2].amount"), _al36))
     print("SELF-TEST " + ("FAILED: " + ", ".join(failures) if failures else "PASSED"))
     return 1 if failures else 0
@@ -608,6 +718,8 @@ def main():
         print("NOT TESTED: live mode needs --upstream-binary and "
               "--mastercoin-binary (built Omni Core v0.12.0.1 + mastercoin-core)")
         return 2
+    if os.path.isdir(args.workdir):
+        shutil.rmtree(args.workdir)
     os.makedirs(args.workdir, exist_ok=True)
     nodes, all_diffs = [], []
     try:
@@ -630,6 +742,11 @@ def main():
         allowlist = load_allowlist(args.allowlist)
         for a, b in zip(up, mc):
             norm_inputs = normalize_inputs(a["inputs"], id_maps["upstream"])
+            if (a["rpc"], norm_inputs) != (b["rpc"], normalize_inputs(b["inputs"], id_maps["mastercoin"])):
+                all_diffs.append({"rpc": "<scenario>", "kind": "scenario_misalignment",
+                                  "upstream": [a["rpc"], a["inputs"]],
+                                  "mastercoin": [b["rpc"], b["inputs"]]})
+                continue
             for d in compare_call(a["rpc"], norm_inputs, normalize_capture(a["capture"], id_maps["upstream"]), normalize_capture(b["capture"], id_maps["mastercoin"])):
                 d["allowed"] = is_allowed(d, allowlist)
                 all_diffs.append(d)
