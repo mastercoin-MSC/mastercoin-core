@@ -419,3 +419,6 @@ footer { display:flex; justify-content:space-between; align-items:center; flex-w
 .note-after-era { margin-top: 16px; }
 .community-intro { margin-top: 0; }
 .placard-lead { margin-top: 10px; }
+
+/* Layout rules for the current pages, kept out of HTML to satisfy the CSP. */
+.contributors-breadcrumb.contributors-breadcrumb { max-width:960px;margin:12px auto 0;padding:0 1.25rem;font-size:0.9rem; }
