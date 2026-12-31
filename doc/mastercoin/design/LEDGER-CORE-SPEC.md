@@ -463,8 +463,17 @@ anchors are the cross-check against rewritten history).
 
 ## 8. Epoch anchor and data availability (R4, hash-by-default)
 
-Each active epoch settles behind ONE L1 anchor (~170 vB class) committing
-`(epoch, state_commitment, payload_commitment)`. The anchor commits hashes
+Each active epoch settles behind ONE L1 anchor committing
+`(epoch, state_commitment, payload_commitment)`. **Slice C pinning
+(29 Dec 2026): the carrier is exactly 178 vB, merged-root form —
+no floating size.** The OP_RETURN payload is fixed-width
+`"MCLA" || epoch(u64 BE) || merged_root(32)` (44 bytes) with
+`merged_root = SHA256("MCLA" || state_commitment ||
+payload_commitment)`; the carrier template is 1× P2WPKH input +
+OP_RETURN + P2WPKH change + zero-value P2A ephemeral anchor
+(`mastercoin_ledger_core::daemon::{anchor_carrier_vbytes,
+ANCHOR_CARRIER_PINNED_VBYTES}`, recomputed from BIP-141 weight
+arithmetic and pinned by test). The anchor commits hashes
 only; the epoch's ordered transition payloads are published off-chain,
 batched per epoch, under `payload_commitment`. If payloads are observed
 withheld, `payload_status` reports `WithheldEscalated` — the escalation path
@@ -500,6 +509,29 @@ slice, and any future activation sits at `NEVER_ACTIVATED_BLOCK` until a
 maintainer sets a height in a separate, explicit change. The constant
 ships in code as `mastercoin_ledger_core::NEVER_ACTIVATED_BLOCK: i32 = i32::MAX`,
 mirroring `mastercore::NEVER_ACTIVATED_BLOCK` in `src/omnicore/rules.h`.
+
+**Slice C amendment (29 Dec 2026, daemon wiring; see
+`LEDGER-SLICE-C-NOTES.md`):** the crate is now wired for daemon use
+through `src/daemon.rs` + `mastercoin-consensus-ffi` `mcl_*` reads,
+still inert on mainnet/testnet: `LedgerActivation::for_network`
+returns `NEVER_ACTIVATED_BLOCK` there and height 0 on signet/regtest,
+and every daemon-submitted transition passes the gate. Ledger state
+derives only from *confirmed* epoch anchors; competing anchors
+resolve first-valid by `(block_height, tx_index)` (FP-4), and a
+pre-confirmation RBF/reorg of a carrier never touches ledger state
+(a confirmed-anchor reorg pairs with the frozen `UnwindEpoch`).
+Anyone-can-relay uses `SIGHASH_ALL|ANYONECANPAY` envelopes plus the
+P2A output on the pinned 178 vB carrier; fee attachment is verified
+against the signed payload's content digest. Sponsor Mode 2
+attribution (`mastercoin-sponsor::mode2`) feeds the epoch
+`payload_commitment` through the two-branch
+`SHA256("MCL1PAY1" || transitions_root || sponsor_commitment)`
+(unsponsored branch: zero sponsor commitment), honouring FP-1/FP-2/
+FP-3 with a dual-key `SponsorAttributionV1`; dedications appear
+on-ledger only, as a hash. WAL handling at the daemon layer is
+crash-safe (sequential fsync'd appends; recovery replays to the
+last committed record and truncates a torn tail) — the frozen core
+`replay*` semantics (I11) are unchanged.
 
 ## 11. Slice A acceptance contract
 

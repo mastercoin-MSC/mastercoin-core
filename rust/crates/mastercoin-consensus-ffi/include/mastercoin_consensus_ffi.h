@@ -112,6 +112,37 @@ int64_t mcpt_note_leaves(uint64_t start_index,
                          size_t out_cap,
                          uint64_t *total_out);
 
+/* --- Slice C: read-only frictionless-ledger queries -----------
+ * State is the same pool LedgerState, loaded at startup by WAL
+ * replay (mcpt_restore). Queries fail closed: an uninitialized
+ * pool reads as empty/inactive, never as funded. The daemon maps
+ * these onto read-only omni_*-style RPC reads. */
+
+/* Ledger balance of `account` (33 bytes) for `asset`; 0 if unseen
+ * / NULL / uninitialized. */
+uint64_t mcl_balance_of(const uint8_t *account, uint32_t asset);
+
+/* Next expected ledger nonce of `account` (33 bytes); 0 if unseen
+ * / NULL / uninitialized. */
+uint64_t mcl_nonce_of(const uint8_t *account);
+
+/* Current (open) epoch; 0 if uninitialized. */
+uint64_t mcl_current_epoch(void);
+
+/* Write the 32-byte state commitment into `out_32` (non-NULL).
+ * Returns MCPT_OK, MCPT_ERR_DECODE, or MCPT_ERR_NOT_INITIALIZED. */
+int32_t mcl_state_commitment(uint8_t *out_32);
+
+/* 1 if the ledger is active on the pool network at `height`,
+ * else 0. Mainnet is 0 at every reachable height (parked at
+ * NEVER_ACTIVATED_BLOCK); on 0 the node behaves exactly as if
+ * Slice C did not exist. */
+int32_t mcl_ledger_active(int64_t height);
+
+/* Pinned epoch-anchor carrier size, vbytes (merged-root form,
+ * 178). The anchor tx builder must assert equality pre-broadcast. */
+uint64_t mcl_anchor_carrier_vbytes(void);
+
 #ifdef __cplusplus
 }
 #endif
