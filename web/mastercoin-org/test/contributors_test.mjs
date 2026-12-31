@@ -183,8 +183,26 @@ test("GitHub Pages configuration keeps the mastercoin.org custom domain", () => 
     /http-equiv="refresh" content="0; url=https:\/\/github\.com\/mastercoin-MSC\/mastercoin-core\/releases"/);
 });
 
-test("homepage contributors section links to GitHub and Discord side by side", () => {
-  const contribute = indexHtml.match(/<section[^>]*id="contribute"[\s\S]*?<\/section>/);
-  assert.ok(contribute);
-  assert.match(contribute[0], /<a class="btn btn-secondary" href="https:\/\/github\.com\/mastercoin-MSC\/mastercoin-core">GitHub<\/a>\s*<a class="btn btn-secondary" href="https:\/\/discord\.gg\/MDj3gHpMA9" target="_blank" rel="noopener noreferrer">Discord<\/a>/);
+test("shared footers include GitHub and Discord icon links", () => {
+  for (const [page, content] of [["index.html", indexHtml], ["contributors.html", html]]) {
+    const footer = content.match(/<footer[\s\S]*?<\/footer>/)?.[0];
+    assert.ok(footer, page);
+    const social = footer.match(/<div class="footer-social">([\s\S]*?)<\/div>/)?.[1];
+    assert.ok(social, page + " missing footer social links");
+    const links = [...social.matchAll(/<a class="footer-social-link"([^>]*)>([\s\S]*?)<\/a>/g)];
+    assert.equal(links.length, 2, page);
+    const expected = [
+      ["https://github.com/mastercoin-MSC", "Mastercoin on GitHub"],
+      ["https://discord.gg/MDj3gHpMA9", "Mastercoin Discord"],
+    ];
+    links.forEach(([, attrs, inner], i) => {
+      assert.ok(attrs.includes('href="' + expected[i][0] + '"'), page);
+      assert.ok(attrs.includes('aria-label="' + expected[i][1] + '"'), page);
+      assert.ok(attrs.includes('target="_blank"'), page);
+      assert.match(attrs, /rel="[^"]*\bnoopener\b[^"]*"/, page);
+      assert.match(inner, /<svg[^>]*fill="currentColor"[^>]*aria-hidden="true"/, page);
+    });
+    const contribute = content.match(/<section[^>]*id="contribute"[\s\S]*?<\/section>/)?.[0] || "";
+    assert.doesNotMatch(contribute, /discord\.gg/, page);
+  }
 });
