@@ -423,8 +423,13 @@ fn reincluded_omni_transaction_must_still_be_a_valid_omni_deposit() {
                         let m = mode_c.load(Ordering::SeqCst);
                         let valid = if m == 0 { "false" } else { "true" };
                         let block = if m == 1 { 101 } else { 100 };
+                        let types = match m {
+                            3 => r#""type_int":4"#,
+                            4 => r#""type":"unknown""#,
+                            _ => r#""type_int":0"#,
+                        };
                         format!(
-                            r#"{{"result":{{"sendingaddress":"sender","referenceaddress":"{PEG_ADDR}","propertyid":1,"amount":"1.00000000","valid":{valid},"confirmations":6,"block":{block}}},"error":null}}"#
+                            r#"{{"result":{{{types},"sendingaddress":"sender","referenceaddress":"{PEG_ADDR}","propertyid":1,"amount":"1.00000000","valid":{valid},"confirmations":6,"block":{block}}},"error":null}}"#
                         )
                     } else {
                         r#"{"result":null,"error":{"code":-32601,"message":"unknown"}}"#.to_string()
@@ -454,7 +459,7 @@ fn reincluded_omni_transaction_must_still_be_a_valid_omni_deposit() {
     w.reversed_minted_txids.insert(txid.clone());
     let mut w = w.with_state_file(&path).unwrap();
 
-    for m in [0, 1] {
+    for m in [0, 1, 3, 4] {
         mode.store(m, Ordering::SeqCst);
         let before = std::fs::read(&path).unwrap();
         let err = w.clear_reorg_halt().unwrap_err();
@@ -515,5 +520,68 @@ fn clear_survives_restart_when_deposit_is_reincluded_far_above_cursor() {
     assert!(!again.payouts_halted(), "catch-up scan must retain required mint hashes");
     assert_eq!(again.block_hashes.get(&400), Some(&block_hash(400, u64::MAX)));
 
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn rollback_above_cursor_keeps_cursor_for_unscanned_deposits() {
+    let s = setup(6, 320);
+    s.node.set_deposit_height(310);
+    let path = temp_state("rollback-ahead");
+    let mut w = L1BridgeWatcher::new(
+        OmniRpcClient::new(s.node.addr.clone()),
+        s.watcher.pool_addr.clone(),
+        s.watcher.pool_admin_token_hex.clone(),
+        PEG_ADDR,
+        &[BTC_ASSET_ID],
+        6,
+    );
+    w.record_minted_deposit(key(), 300);
+    w.block_hashes.insert(299, block_hash(299, u64::MAX));
+    w.last_scanned_height = Some(299);
+    w.reversed_minted_txids.insert(key());
+    let mut w = w.with_state_file(&path).unwrap();
+    assert_eq!(w.clear_reorg_halt().unwrap(), 1);
+    assert_eq!(w.last_scanned_height, Some(299));
+
+    s.node.fork_from(310);
+    w.scan_and_mint_pegins(0).unwrap();
+    assert!(w.payouts_halted());
+    assert_eq!(w.last_scanned_height, Some(299));
+    assert_eq!(load(&s, &path, 6).last_scanned_height, Some(299));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn clearing_without_common_ancestor_rescans_replacement_blocks() {
+    let s = setup(6, 310);
+    s.node.set_deposit_height(302);
+    let path = temp_state("no-common");
+    let mut w = L1BridgeWatcher::new(
+        OmniRpcClient::new(s.node.addr.clone()),
+        s.watcher.pool_addr.clone(),
+        s.watcher.pool_admin_token_hex.clone(),
+        PEG_ADDR,
+        &[BTC_ASSET_ID],
+        6,
+    );
+    let orphan = format!("btc:{}:0", "e".repeat(64));
+    w.record_minted_deposit(orphan.clone(), 301);
+    for h in 300..=303 {
+        w.block_hashes.insert(h, block_hash(h, 0));
+    }
+    w.last_scanned_height = Some(303);
+    w.reversed_minted_txids.insert(orphan.clone());
+    let mut w = w.with_state_file(&path).unwrap();
+
+    let writes = BTreeSet::from([orphan]);
+    assert_eq!(w.reconcile_reorg_halt(&writes, &BTreeMap::new()).unwrap(), 1);
+    drop(w);
+    let mut w = load(&s, &path, 6);
+    assert!(!w.payouts_halted());
+    assert_eq!(w.last_scanned_height, Some(299));
+    let (minted, _) = w.scan_and_mint_pegins(0).unwrap();
+    assert_eq!(minted, 1, "deposit in replacement block must be minted");
+    assert_eq!(s._pool.state.lock().unwrap().notes.len(), 1);
     std::fs::remove_file(path).unwrap();
 }

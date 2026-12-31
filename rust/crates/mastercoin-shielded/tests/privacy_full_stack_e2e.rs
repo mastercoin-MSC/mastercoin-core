@@ -260,11 +260,11 @@ fn test_l1_bridge_watcher_pegin_reorg_and_freeze_safe_pegout() {
                         }
                     } else if req.contains(r#""omni_gettransaction""#) {
                         if req.contains("tx_pegin_alice") {
-                            r#"{"result":{"txid":"tx_pegin_alice","sendingaddress":"tb1qalice","referenceaddress":"tb1qpeg2of3","propertyid":1,"amount":"25.00000000","valid":true,"confirmations":2,"block":100},"error":null,"id":"mc-bridge"}"#.to_string()
+                            r#"{"result":{"txid":"tx_pegin_alice","type_int":0,"sendingaddress":"tb1qalice","referenceaddress":"tb1qpeg2of3","propertyid":1,"amount":"25.00000000","valid":true,"confirmations":2,"block":100},"error":null,"id":"mc-bridge"}"#.to_string()
                         } else if confirmed_bg.load(Ordering::Relaxed) {
-                            r#"{"result":{"sendingaddress":"tb1qpeg2of3","referenceaddress":"tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx","propertyid":1,"amount":"10.00000000","valid":true,"confirmations":1},"error":null}"#.to_string()
+                            r#"{"result":{"type_int":0,"sendingaddress":"tb1qpeg2of3","referenceaddress":"tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx","propertyid":1,"amount":"10.00000000","valid":true,"confirmations":1},"error":null}"#.to_string()
                         } else {
-                            r#"{"result":{"sendingaddress":"tb1qpeg2of3","referenceaddress":"tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx","propertyid":1,"amount":"10.00000000","confirmations":0},"error":null}"#.to_string()
+                            r#"{"result":{"type_int":0,"sendingaddress":"tb1qpeg2of3","referenceaddress":"tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx","propertyid":1,"amount":"10.00000000","confirmations":0},"error":null}"#.to_string()
                         }
                     } else if req.contains("generatetoaddress") {
                         confirmed_bg.store(true, Ordering::Relaxed);

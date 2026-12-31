@@ -280,19 +280,19 @@ fn test_qsb_funded_pegin_to_private_batched_m2_and_2of3_anchor() {
                     } else if req.contains(r#""omni_gettransaction""#) {
                         if req.contains("tx_qsb_pegin_alice") {
                             format!(
-                                r#"{{"result":{{"txid":"tx_qsb_pegin_alice","sendingaddress":"{qsb_sender}","referenceaddress":"{peg_vault}","propertyid":1,"amount":"50.00000000","valid":true,"confirmations":3,"block":200}},"error":null,"id":"mc-bridge"}}"#
+                                r#"{{"result":{{"txid":"tx_qsb_pegin_alice","type_int":0,"sendingaddress":"{qsb_sender}","referenceaddress":"{peg_vault}","propertyid":1,"amount":"50.00000000","valid":true,"confirmations":3,"block":200}},"error":null,"id":"mc-bridge"}}"#
                             )
                         } else if req.contains("tx_decoy_1") {
                             format!(
-                                r#"{{"result":{{"txid":"tx_decoy_1","sendingaddress":"tb1qdecoy1","referenceaddress":"{peg_vault}","propertyid":1,"amount":"10.00000000","valid":true,"confirmations":3,"block":200}},"error":null,"id":"mc-bridge"}}"#
+                                r#"{{"result":{{"txid":"tx_decoy_1","type_int":0,"sendingaddress":"tb1qdecoy1","referenceaddress":"{peg_vault}","propertyid":1,"amount":"10.00000000","valid":true,"confirmations":3,"block":200}},"error":null,"id":"mc-bridge"}}"#
                             )
                         } else if req.contains("tx_decoy_2") {
                             format!(
-                                r#"{{"result":{{"txid":"tx_decoy_2","sendingaddress":"tb1qdecoy2","referenceaddress":"{peg_vault}","propertyid":1,"amount":"20.00000000","valid":true,"confirmations":3,"block":200}},"error":null,"id":"mc-bridge"}}"#
+                                r#"{{"result":{{"txid":"tx_decoy_2","type_int":0,"sendingaddress":"tb1qdecoy2","referenceaddress":"{peg_vault}","propertyid":1,"amount":"20.00000000","valid":true,"confirmations":3,"block":200}},"error":null,"id":"mc-bridge"}}"#
                             )
                         } else {
                             format!(
-                                r#"{{"result":{{"txid":"tx_decoy_3","sendingaddress":"tb1qdecoy3","referenceaddress":"{peg_vault}","propertyid":1,"amount":"30.00000000","valid":true,"confirmations":3,"block":200}},"error":null,"id":"mc-bridge"}}"#
+                                r#"{{"result":{{"txid":"tx_decoy_3","type_int":0,"sendingaddress":"tb1qdecoy3","referenceaddress":"{peg_vault}","propertyid":1,"amount":"30.00000000","valid":true,"confirmations":3,"block":200}},"error":null,"id":"mc-bridge"}}"#
                             )
                         }
                     } else {

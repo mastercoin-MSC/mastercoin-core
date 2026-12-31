@@ -197,7 +197,11 @@ impl OmniRpcClient {
         let amount_atomic = extract_decimal_8_atomic(&resp, "amount").unwrap_or(0);
         // Unconfirmed Omni transactions omit `valid` (`rpctxobject.cpp`). The peg-in
         // scan treats a missing flag as not valid and keeps scanning.
-        let valid = resp.contains(r#""valid":true"#) || resp.contains(r#""valid": true"#);
+        // Only Type-0 SimpleSend commits to a fixed asset and amount. Other
+        // Omni types can transfer a different amount on another fork.
+        let simple_send = extract_json_u64(&resp, "type_int") == Some(0);
+        let valid = simple_send
+            && (resp.contains(r#""valid":true"#) || resp.contains(r#""valid": true"#));
         let confirmations = extract_json_u64(&resp, "confirmations").unwrap_or(0);
         let block_height = extract_json_u64(&resp, "block").unwrap_or(0);
         Ok(OmniSimpleSendTx {
@@ -1489,7 +1493,12 @@ impl L1BridgeWatcher {
                     }
                 }
                 self.block_hashes.retain(|&k, _| k <= h);
-                self.last_scanned_height = Some(h);
+                // A rollback must never advance past blocks not yet scanned.
+                if let Some(cur) = self.last_scanned_height {
+                    if cur > h {
+                        self.last_scanned_height = Some(h);
+                    }
+                }
             }
             None => {
                 for key in &self.minted_txids {
@@ -1742,7 +1751,32 @@ impl L1BridgeWatcher {
                     cursor = Some(a);
                 }
             }
-            (Some(c), None) => cursor = Some(c.min(tip)),
+            (Some(c), None) => {
+                // No stored block proves that the previous scan still matches
+                // the active chain. Rescan from before every unverified block.
+                let earliest = if !self.block_hashes.is_empty() {
+                    self.block_hashes
+                        .keys()
+                        .copied()
+                        .chain(
+                            pending
+                                .iter()
+                                .filter_map(|k| self.minted_heights.get(k).copied()),
+                        )
+                        .min()
+                } else {
+                    self.minted_heights
+                        .values()
+                        .copied()
+                        .chain(pinned.keys().copied())
+                        .min()
+                };
+                cursor = match earliest {
+                    Some(h) if h <= c.min(tip) => h.checked_sub(1),
+                    Some(_) => Some(c.min(tip)),
+                    None => None,
+                };
+            }
             (None, _) => {
                 if let Some(first) = heights.values().copied().min() {
                     if first > 0 {
