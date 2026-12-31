@@ -62,10 +62,11 @@ test("updates index lists every issue newest first with headline, date and summa
   });
 });
 
-test("homepage carries one small link to Updates", () => {
+test("homepage carries one small link to the latest update", () => {
   const links = [...home.matchAll(/<a\b[^>]*href="\/?updates\/[^"]*"[^>]*>/g)];
   assert.equal(links.length, 1);
-  assert.ok(links[0][0].includes('href="/updates/"'));
+  const latest = issues.reduce((a, b) => (b.number > a.number ? b : a));
+  assert.ok(links[0][0].includes('href="/updates/' + latest.file + '"'));
   assert.doesNotMatch(home, /href="\/?digest\//);
   assert.ok(index.includes('href="/contributors.html"'));
   assert.ok(read("updates/001-entering-2027.html").includes('href="/contributors.html"'));
