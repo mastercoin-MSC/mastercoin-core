@@ -6248,6 +6248,7 @@ mod refund_presig_phase_tests {
     fn test_record() -> MakerSwapRecord {
         MakerSwapRecord {
             created_seq: 1,
+            participant_token_hash: None,
             created_at: std::time::Instant::now(),
             t_secp: [0u8; 33],
             t_ed: [0u8; 32],
