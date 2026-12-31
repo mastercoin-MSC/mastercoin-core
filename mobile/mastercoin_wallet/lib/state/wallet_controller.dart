@@ -547,6 +547,7 @@ class WalletController extends ChangeNotifier {
   Map<String, dynamic>? scanMcpm2Envelope({
     required String viewSkHex,
     required String recipientVpkHex,
+    required String recipientPkHashHex,
     required String commitmentHex,
     required String envelopeHex,
   }) {
@@ -555,6 +556,7 @@ class WalletController extends ChangeNotifier {
       return ffi.mcpm2Scan(
         viewSkHex: viewSkHex,
         recipientVpkHex: recipientVpkHex,
+        recipientPkHashHex: recipientPkHashHex,
         commitmentHex: commitmentHex,
         envelopeHex: envelopeHex,
       );

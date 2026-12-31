@@ -3,6 +3,7 @@
 #
 # Runs on:
 #   - Pushing a version tag matching `v*` (publishes a Draft GitHub Release)
+#   - Pull requests that touch this workflow or depends/
 #   - Manual `workflow_dispatch` (uploads downloadable tarballs + SHA256SUMS
 #     as workflow artifacts without creating a release)
 name: Release Builds
@@ -11,6 +12,10 @@ on:
   push:
     tags:
       - 'v*'
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - 'depends/**'
   workflow_dispatch:
     inputs:
       version:
@@ -42,7 +47,7 @@ jobs:
         env:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
-          TAG_REGEX='^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'
+          TAG_REGEX='^v[0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+|([.-][0-9A-Za-z.-]+))?$'
           if [ -n "${INPUT_VERSION}" ]; then
             if [[ ! "${INPUT_VERSION}" =~ ${TAG_REGEX} ]]; then
               echo "::error::Invalid inputs.version '${INPUT_VERSION}' (must match ${TAG_REGEX})"
@@ -159,18 +164,24 @@ jobs:
           ls -lh "dist/${PKG}.tar.gz"
           cat "dist/${PKG}.tar.gz.sha256"
 
-      # Portability gate (#448): shipped C++ binaries must run on a clean
-      # Ubuntu 24.04 host. Fail on any `not found` library or any NEEDED
-      # entry outside the base allowlist (glibc/libstdc++/libgcc and, for
-      # Qt, the X11/xcb/fontconfig/freetype set allowed by
+      # Portability gate (#448): shipped C++ binaries must not link
+      # non-base libraries. Fail on any NEEDED entry outside the base
+      # allowlist (glibc/libstdc++/libgcc and, for Qt, the
+      # X11/xcb/fontconfig/freetype set allowed by
       # contrib/devtools/symbol-check.py). This rejects libdb_cxx,
       # libevent, libQt5, libboost, libzmq, libminiupnpc, libnatpmp,
       # libsqlite3, libqrencode and any other non-base library.
+      # ubuntu-24.04 runners omit some allowed Qt xcb runtime libs, so
+      # install those runtime packages before ldd; do not install Qt,
+      # Boost, libevent, or BDB.
       - name: Verify Linux binaries are portable (no non-base shared libs)
         env:
           TAG: ${{ steps.ver.outputs.tag }}
         run: |
           set -euo pipefail
+          sudo apt-get install -y \
+            libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 \
+            libxcb-shape0 libxcb-xinerama0 libxcb-xkb1 libxkbcommon-x11-0
           PKG="mastercoin-core-${TAG}-x86_64-linux-gnu"
           fail=0
           for bin in mastercoind mastercoin-cli mastercoin-qt omnicored omnicore-cli bitcoin-tx bitcoin-wallet; do
@@ -222,6 +233,8 @@ jobs:
   build-macos-arm64:
     if: github.event_name != 'workflow_dispatch' || inputs.include_macos != false
     runs-on: macos-latest
+    # Hosted macos-latest can sit queued; a cancelled job means no runner
+    # was assigned (runner_id 0), not a compile failure.
     timeout-minutes: 120
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
@@ -235,7 +248,7 @@ jobs:
         env:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
-          TAG_REGEX='^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'
+          TAG_REGEX='^v[0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+|([.-][0-9A-Za-z.-]+))?$'
           if [ -n "${INPUT_VERSION}" ]; then
             if [[ ! "${INPUT_VERSION}" =~ ${TAG_REGEX} ]]; then
               echo "::error::Invalid inputs.version '${INPUT_VERSION}' (must match ${TAG_REGEX})"
@@ -326,7 +339,7 @@ jobs:
         env:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
-          TAG_REGEX='^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'
+          TAG_REGEX='^v[0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+|([.-][0-9A-Za-z.-]+))?$'
           if [ -n "${INPUT_VERSION}" ]; then
             if [[ ! "${INPUT_VERSION}" =~ ${TAG_REGEX} ]]; then
               echo "::error::Invalid inputs.version '${INPUT_VERSION}' (must match ${TAG_REGEX})"
@@ -493,6 +506,23 @@ jobs:
           cat "${sha_files[@]}" | sort > SHA256SUMS
           cat SHA256SUMS
           sha256sum -c SHA256SUMS
+          # SHA256SUMS leaves CI unsigned, ready for the maintainer's detached
+          # signature made locally, never in CI
+          # (doc/mastercoin/release/SIGNING-SHA256SUMS.md):
+          #   gpg --detach-sign --armor SHA256SUMS   -> SHA256SUMS.asc
+          if [ -e SHA256SUMS.asc ]; then
+            echo "::error::SHA256SUMS.asc must not be produced by CI; the maintainer signs SHA256SUMS locally"
+            exit 1
+          fi
+          if ! LC_ALL=C grep -Eq '^[0-9a-f]{64} [ *][^ ]' SHA256SUMS; then
+            echo "::error::SHA256SUMS is not in sha256sum output format"
+            exit 1
+          fi
+          {
+            echo "SHA256SUMS is unsigned. The maintainer signs it locally:"
+            echo "  gpg --detach-sign --armor SHA256SUMS"
+            echo "and uploads the resulting SHA256SUMS.asc to the draft release."
+          } > SHA256SUMS.SIGNING.txt
 
       - name: Upload combined release bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -504,6 +534,7 @@ jobs:
             release-files/*.zip
             release-files/*-win64-setup.exe
             release-files/SHA256SUMS
+            release-files/SHA256SUMS.SIGNING.txt
 
       - name: Create Draft GitHub Release (on v* tags)
         if: startsWith(github.ref, 'refs/tags/v')

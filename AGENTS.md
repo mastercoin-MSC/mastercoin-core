@@ -78,7 +78,11 @@ Bitcoin Core 24.1 running Omni Core v0.12.0.1 consensus rules.
      validation, or state rules; activation height changes
      (`NEVER_ACTIVATED_BLOCK` → live height); GPG-signed `v*` tags and
      GitHub Releases; mainnet funds/transactions; and direct pushes to
-     `main`.
+     `main`. This includes the consensus bug-fix exception in
+     `CONTRIBUTING.md` (*Consensus review rule*): only the Lead
+     Maintainer may approve a live consensus bug fix without an outside
+     human, after a full mainnet replay and its other conditions. Agents
+     must not approve or merge such a change themselves.
    *(If `main` advanced in the same crate or directory while a PR was open,
    rebase onto `origin/main` and re-verify before merging so semantic merge
    breaks never land.)*
@@ -88,6 +92,18 @@ Bitcoin Core 24.1 running Omni Core v0.12.0.1 consensus rules.
    what it is waiting for and on whom. A PR open more than 48 hours
    without a named blocker is flagged by the daily sweep. There is no
    legitimate state called "just sitting there."
+7. **QA routing, fast-track & 2-hour SLA (keep green PRs moving):**
+   - **Fast-track `doc/` and `web/` PRs:** Any available non-author
+     lineage (cloud or devbox) may post the 1-of-1 QA verdict once CI
+     and inventory/link checks are green — do not queue pure docs or web
+     PRs behind heavy C++/replay hosts.
+   - **2-hour pickup SLA & auto-reroute:** If a dispatched QA job
+     (`to-muse`, `to-grok`, etc.) is not picked up within 2 hours,
+     reroute it to another available distinct non-author lineage so
+     green PRs never silently stall.
+   - **Decouple routine QA from mainnet replay hosts:** Keep mainnet
+     replay machines dedicated to Phase 0 / Core 32.1 replays; run
+     routine Rust, `doc/`, and `web/` QA on cloud/devbox workers.
 
 ## Build and test — `main` (Core 24.1 line, autotools)
 
@@ -158,10 +174,13 @@ dependency default-on, the 24.1 line does not have it.
 
 - `src/omnicore/` — the L1 protocol: parsing, validation, state, RPCs
   (plus libFuzzer targets in `src/test/fuzz/omni_*.cpp`).
-- `rust/` — the `std`-only Rust workspace (`mastercoin-wire`,
-  `mastercoin-tx`, `mastercoin-proxy`, `mastercoin-issuer`,
-  `mastercoin-escrow`, `mastercoin-sponsor`, `mastercoin-shielded`,
-  `mastercoin-swap`, `mastercoin-desktop`).
+- `rust/` — the Rust workspace. Most crates are `std`-only. The Plonky3
+  boundary, enforced by `contrib/mastercoin/tools/audit_codebase_cohesion.py`,
+  is `mastercoin-stark`, `mastercoin-ledger-core`, `mastercoin-consensus-ffi`,
+  `mastercoin-private-sender`, `mastercoin-private-view`, `mastercoin-batcher`,
+  and `mastercoin-wasm`. `mastercoin-private-view` and `mastercoin-wasm`
+  reuse the stark hash crates and ledger-core WAL parser for the Signet
+  `smsc1` view.
 - `contrib/mastercoin/` — proofs of concept (`poc/`, `poc-rs/`), Web UI
   assets (`ui/`), and verification/fuzz tooling (`tools/regtest_rust_e2e.py`,
   `tools/gen_omni_fuzz_corpus.py`, `tools/feature_gate_inventory.py`).

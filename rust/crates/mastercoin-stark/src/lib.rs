@@ -15,64 +15,95 @@
 #![forbid(unsafe_code)]
 
 pub mod address;
+#[cfg(feature = "prover")]
 pub mod air;
 pub mod balance;
+#[cfg(feature = "prover")]
 pub mod batch_air;
+#[cfg(feature = "prover")]
 pub mod batch_codec;
+#[cfg(feature = "prover")]
 pub mod batch_prover;
+#[cfg(feature = "prover")]
 pub mod batch_verifier;
+#[cfg(feature = "prover")]
 pub mod config;
 pub mod digest;
+#[cfg(feature = "prover")]
 pub mod ext5_air;
+#[cfg(feature = "prover")]
 pub mod inner_codec;
+#[cfg(feature = "prover")]
 pub mod inner_config;
+#[cfg(feature = "prover")]
 pub mod inner_stark;
+#[cfg(feature = "prover")]
 pub mod inner_transcript;
 pub mod keccak;
 pub mod params;
 pub mod poseidon2;
+#[cfg(feature = "prover")]
 pub mod poseidon2_merkle_air;
+#[cfg(feature = "prover")]
 pub mod proof_inspect;
+#[cfg(feature = "prover")]
 pub mod prover;
+#[cfg(feature = "prover")]
 pub mod public_inputs;
+#[cfg(feature = "prover")]
 pub mod recursive_aggregator;
+#[cfg(feature = "prover")]
 pub mod recursive_fri_air;
+#[cfg(feature = "prover")]
 pub mod recursive_ood_air;
+#[cfg(feature = "prover")]
 pub mod recursive_sponge_air;
 pub mod sha256;
+#[cfg(feature = "prover")]
 pub mod verifier;
 pub mod witness;
 
 pub use address::{
-    decode_private_address, decode_private_address_for, encode_private_address, hrp_for_network,
-    AddressError, HRP_MAINNET, HRP_REGTEST, HRP_SIGNET, HRP_TESTNET,
+    decode_private_address, decode_private_address_for, encode_private_address,
+    encode_private_mcqr_address, from_unified_network, hrp_for_network, to_unified_network,
+    AddressError, McqrScheme, UnifiedAddress, UnifiedNetwork, UnifiedReceiver, HRP_MAINNET,
+    HRP_REGTEST, HRP_SIGNET, HRP_TESTNET,
 };
 pub use balance::{
     check_conservation_limbs, check_conservation_u64, check_dummy_amount,
     check_note_asset_binding,
 };
+#[cfg(feature = "prover")]
 pub use batch_codec::{
     decode_batch_proof, encode_batch_proof, parse_batch_proof_degree_bits,
     with_batch_proof_degree_bits, BATCH_PROOF_MAGIC,
 };
+#[cfg(feature = "prover")]
 pub use batch_prover::{prove_private_batch, BatchTransferInput};
+#[cfg(feature = "prover")]
 pub use batch_verifier::verify_batch_stark_proof;
 pub use digest::{join_u32_be, join_u64_be, split_u32_be, split_u64_be, StarkDigest};
+#[cfg(feature = "prover")]
 pub use inner_codec::{
     decode_inner_proof, encode_inner_proof, parse_inner_proof_degree_bits,
     with_inner_proof_degree_bits, INNER_PROOF_MAGIC,
 };
+#[cfg(feature = "prover")]
 pub use inner_stark::{
     build_inner_public_inputs, prove_inner_private_transfer, verify_inner_batch_parallel,
     verify_inner_private_transfer, InnerBatchVerificationReport,
 };
+#[cfg(feature = "prover")]
 pub use inner_transcript::{extract_and_verify_recursive_witness, RecursiveInnerWitness};
+#[cfg(feature = "prover")]
 pub use poseidon2_merkle_air::{
     fold_truncated_merkle_path, prove_poseidon2_merkle_batch, truncated_poseidon2_compress,
     verify_poseidon2_merkle_batch, Poseidon2MerkleAir, Poseidon2MerkleClaim,
     Poseidon2MerkleOpening,
 };
+#[cfg(feature = "prover")]
 pub use prover::prove_private_transfer;
+#[cfg(feature = "prover")]
 pub use recursive_aggregator::{
     compute_aggregate_binding_digest, decode_recursive_aggregate_proof,
     encode_recursive_aggregate_proof, extract_real_inner_merkle_openings,
@@ -81,7 +112,9 @@ pub use recursive_aggregator::{
     EXPECTED_INNER_FRI_LOG_ARITIES, EXPECTED_INNER_MERKLE_DEPTH, EXPECTED_INNER_QUOTIENT_CHUNKS,
     MAX_RECURSIVE_AGG_BATCH, MAX_RECURSIVE_AGG_PROOF_BYTES,
 };
+#[cfg(feature = "prover")]
 pub use public_inputs::{account_binding_limbs, build_public_inputs, validate_statement_shape};
+#[cfg(feature = "prover")]
 pub use recursive_fri_air::{
     build_fri_fold_air_trace, build_fri_fold_periodic_columns, build_fri_fold_public_inputs,
     extract_real_inner_fri_fold_chains, fold_binary_native, fri_fold_trace_height,
@@ -92,14 +125,17 @@ pub use recursive_fri_air::{
     FriQuotientStep, FRI_FOLD_AIR_WIDTH, FRI_FOLD_NUM_PERIODIC, FRI_FOLD_PUBLIC_INPUTS_LEN,
     MAX_FRI_FOLD_STEPS,
 };
+#[cfg(feature = "prover")]
 pub use recursive_ood_air::{
     extract_inner_ood_claim, prove_recursive_ood_batch, verify_ood_claim_native,
     verify_recursive_ood_batch, RecursiveOodAir, RecursiveOodClaim,
 };
+#[cfg(feature = "prover")]
 pub use recursive_sponge_air::{
     execute_duplex_sponge_native, prove_duplex_sponge_batch, record_inner_proof_sponge_transcript,
     verify_duplex_sponge_batch, DuplexSpongeAir, DuplexSpongeStep, DuplexSpongeTranscript,
 };
+#[cfg(feature = "prover")]
 pub use verifier::{verify_stark_proof, Plonky3PrivateVerifier};
 pub use witness::{
     fold_merkle_path, keypair_from_seed, statement_for_witness, InputNoteWitness, NoteTree,

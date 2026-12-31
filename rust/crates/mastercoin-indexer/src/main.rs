@@ -203,8 +203,9 @@ fn cmd_sync(args: &[String]) -> Result<(), String> {
     if start_height <= tip {
         for h in start_height..=tip {
             let hash = client.get_block_hash(h)?;
-            let (_prev, block_time, txs) = client.fetch_block_omni_txs_with_meta(&hash, network, h)?;
-            indexer.connect_block_with_time(h, hash, block_time, &txs);
+            let (_prev, block_time, events) =
+                client.fetch_block_omni_txs_with_meta(&hash, network, h)?;
+            indexer.connect_block_events(h, hash, block_time, &events);
         }
     }
 
@@ -222,7 +223,7 @@ fn cmd_sync(args: &[String]) -> Result<(), String> {
             keys.insert(k.clone());
         }
         for &pid in indexer.state.properties.keys() {
-            if pid >= 3 {
+            if pid >= 1 {
                 for (addr, _bal, _res) in client.omni_get_all_balances_for_id(pid)? {
                     keys.insert((addr, pid));
                 }

@@ -5,6 +5,7 @@
 //! deterministic L1 state transitions with reorg rollback, and supports willet-for-willet
 //! differential parity verification against `omnicored`.
 
+pub mod dex;
 pub mod ductor_witness;
 pub mod parse;
 pub mod perps_checkpoint;
@@ -27,12 +28,12 @@ pub use perps_checkpoint::{
     MAX_INDEXED_PERPS_CHECKPOINTS, MAX_LIST_PERPS_CHECKPOINTS, MCPP1_MAGIC, MCPP1_VERSION,
     MCPP1_WIRE_BYTES,
 };
-pub use parse::{decode_omni_address_bytes, is_allowed_input_type, is_allowed_output_type, parse_class_c_tx, script_pubkey_to_address, ParsedOmniTx};
+pub use parse::{decode_omni_address_bytes, is_allowed_input_type, is_allowed_output_type, omni_output_address, parse_class_c_tx, qsb_allowed, script_pubkey_to_address, BlockEvent, ParsedBlockTx, ParsedOmniTx};
 pub use pq_recovery::{
     mcqr_scheme_name, IndexedMcqrBinding, PqRecoveryState, VerifiedClaimPropertyBalance,
     VerifiedPqClaimReport, MAX_PQ_CLAIM_SIG_HEX_LEN,
 };
-pub use rpc::{parse_getblock_v3_omni_txs, BitcoinRpcClient};
+pub use rpc::{parse_getblock_v3_block_events, parse_getblock_v3_omni_txs, BitcoinRpcClient};
 pub use server::{dispatch_jsonrpc, run_http_server, sync_indexer_once, ServerConfig};
 pub use state::{
     calculate_fundraiser, calculate_missed_issuer_bonus, CrowdsaleInfo, IndexedTxResult,
@@ -76,6 +77,7 @@ mod tests {
     #[test]
     fn test_full_l1_state_machine_delegates_stm_metadex_freeze_and_reorg() {
         let mut idx = ReorgSafeIndexer::new(Network::Regtest, 16);
+        idx.state.activated_features.insert(8);
 
         let issuer = Address::p2pkh_from_pubkey(&[0x02; 33], Network::Regtest);
         let delegate = Address::p2wpkh_from_pubkey(&[0x03; 33], Network::Regtest);
@@ -243,6 +245,7 @@ mod tests {
             stm_outputs: BTreeMap::new(),
             raw_payload: mint_eur_payload.encode(),
             payload: mint_eur_payload,
+                    fee_paid: 0,
         };
         let maker_payload = OmniPayload::MetaDexTrade {
             property_for_sale: 4,
@@ -257,6 +260,7 @@ mod tests {
             stm_outputs: BTreeMap::new(),
             raw_payload: maker_payload.encode(),
             payload: maker_payload,
+                    fee_paid: 0,
         };
         let taker_payload = OmniPayload::MetaDexTrade {
             property_for_sale: 3,
@@ -271,6 +275,7 @@ mod tests {
             stm_outputs: BTreeMap::new(),
             raw_payload: taker_payload.encode(),
             payload: taker_payload,
+                    fee_paid: 0,
         };
         let en_freeze_payload = OmniPayload::EnableFreezing { property_id: 3 };
         let en_freeze = ParsedOmniTx {
@@ -280,6 +285,7 @@ mod tests {
             stm_outputs: BTreeMap::new(),
             raw_payload: en_freeze_payload.encode(),
             payload: en_freeze_payload,
+                    fee_paid: 0,
         };
         let freeze_tr_payload =
             OmniPayload::freeze_tokens_for_address(3, 0, &taproot_user.encode()).unwrap();
@@ -292,6 +298,7 @@ mod tests {
             stm_outputs: BTreeMap::new(),
             raw_payload: freeze_tr_payload.encode(),
             payload: freeze_tr_payload,
+                    fee_paid: 0,
         };
         let r104 = idx.connect_block(
             104,
@@ -412,6 +419,7 @@ mod tests {
     #[test]
     fn test_sto_crowdsale_metadex_cancels_and_snapshot_roundtrip() {
         let mut idx = ReorgSafeIndexer::new(Network::Regtest, 16);
+        idx.state.activated_features.insert(8);
         let issuer = Address::p2pkh_from_pubkey(&[0x02; 33], Network::Regtest).encode();
         let alice = Address::p2wpkh_from_pubkey(&[0x03; 33], Network::Regtest).encode();
         let bob = Address::p2tr_from_xonly(&[0x44; 32], Network::Regtest).encode();
@@ -426,7 +434,8 @@ mod tests {
                 stm_outputs: BTreeMap::new(),
                 raw_payload,
                 payload,
-            }
+                        fee_paid: 0,
+        }
         };
 
         // Block 1: Issue fixed #3 (1000 units) and fixed #4 (1000 units)
@@ -709,7 +718,8 @@ mod tests {
                 stm_outputs: BTreeMap::new(),
                 raw_payload,
                 payload,
-            }
+                        fee_paid: 0,
+        }
         };
         idx.connect_block(
             10,
@@ -923,7 +933,8 @@ mod tests {
                 stm_outputs: BTreeMap::new(),
                 raw_payload,
                 payload,
-            }
+                        fee_paid: 0,
+        }
         };
 
         // Block 1: Issue collateral asset #3 (e.g., bridged BTC, 100.00000000) and NFT #4 (property_type=5)
@@ -1393,28 +1404,54 @@ mod tests {
 
         // Verify MSCSNAP4 binary snapshot roundtrip preserves NFT ranges, Pegs, crowdsale tallies, MCQR state, and state_hash
         let snap4 = idx.state.to_snapshot_bytes();
-        assert_eq!(&snap4[..8], b"MSCSNAP4");
-        let restored = OmniState::from_snapshot_bytes(&snap4).expect("restore MSCSNAP4");
+        assert_eq!(&snap4[..8], b"MSCSNAP5");
+        let restored = OmniState::from_snapshot_bytes(&snap4).expect("restore MSCSNAP5");
         assert_eq!(restored, idx.state);
         assert_eq!(restored.state_hash(), idx.state.state_hash());
 
         // Verify MSCSNAP3 and MSCSNAP1 backwards compatibility (empty state with v3/v1 magic + valid SHA-256)
         let empty_v4 = OmniState::new(Network::Regtest).to_snapshot_bytes();
-        // Strip the 8-byte v4 trailing section (4B pq min_indexed_height=0 + 4B pq addrs len=0) and 32B checksum
-        let mut v3_body = empty_v4[..empty_v4.len() - 40].to_vec();
+        // Strip the 8-byte v4 trailing section (4B pq min_indexed_height=0 + 4B pq addrs len=0),
+        // the 36-byte empty MSCSNAP5 section, and 32B checksum.
+        let mut v3_body = empty_v4[..empty_v4.len() - 76].to_vec();
         v3_body[7] = b'3';
         let v3_digest = mastercoin_wire::hash::sha256(&v3_body);
         v3_body.extend_from_slice(&v3_digest);
         let restored_v3 = OmniState::from_snapshot_bytes(&v3_body).expect("restore MSCSNAP3");
         assert_eq!(restored_v3, OmniState::new(Network::Regtest));
 
-        // Strip the 8-byte v2 trailing section (4B nft_ranges len=0 + 4B pegs len=0), 8-byte v4 section, and 32B checksum
-        let mut v1_body = empty_v4[..empty_v4.len() - 48].to_vec();
+        // Strip the 8-byte v2 trailing section (4B nft_ranges len=0 + 4B pegs len=0), 8-byte v4 section,
+        // 36-byte empty MSCSNAP5 section, and 32B checksum.
+        let mut v1_body = empty_v4[..empty_v4.len() - 84].to_vec();
         v1_body[7] = b'1';
         let v1_digest = mastercoin_wire::hash::sha256(&v1_body);
         v1_body.extend_from_slice(&v1_digest);
         let restored_v1 = OmniState::from_snapshot_bytes(&v1_body).expect("restore MSCSNAP1");
         assert_eq!(restored_v1, OmniState::new(Network::Regtest));
+
+        // Loading a pre-MSCSNAP5 snapshot must normalize MSC (#1) / TMSC (#2) metadata
+        // to the `omnicored` genesis values while preserving vested totals.
+        let mut stale = OmniState::new(Network::Regtest);
+        {
+            let p1 = stale.properties.get_mut(&1).unwrap();
+            p1.name = "Omni".to_string();
+            p1.issuer = String::new();
+            p1.url = "https://www.omnilayer.org".to_string();
+            p1.total_tokens = 42;
+        }
+        let stale_v5 = stale.to_snapshot_bytes();
+        let mut v4_body = stale_v5[..stale_v5.len() - 68].to_vec();
+        v4_body[7] = b'4';
+        let v4_digest = mastercoin_wire::hash::sha256(&v4_body);
+        v4_body.extend_from_slice(&v4_digest);
+        let restored_v4 = OmniState::from_snapshot_bytes(&v4_body).expect("restore MSCSNAP4");
+        assert_eq!(restored_v4.properties[&1].name, "Omni tokens");
+        assert_eq!(
+            restored_v4.properties[&1].issuer,
+            crate::dex::exodus_address(Network::Regtest)
+        );
+        assert_eq!(restored_v4.properties[&1].url, "http://www.omnilayer.org");
+        assert_eq!(restored_v4.properties[&1].total_tokens, 42);
 
         // Corrupted overlapping NFT range in a validly-checksummed MSCSNAP2 snapshot must be rejected
         let mut bad_nft_state = idx.state.clone();
@@ -1487,6 +1524,7 @@ mod tests {
             stm_outputs: BTreeMap::new(),
             raw_payload,
             payload,
+            fee_paid: 0,
         }
     }
 
@@ -1998,7 +2036,8 @@ mod tests {
                 stm_outputs: BTreeMap::new(),
                 raw_payload,
                 payload,
-            }
+                        fee_paid: 0,
+        }
         };
 
         // Block 1: Create managed #3, enable freezing, set delegate, verify delegate exclusivity
@@ -2203,5 +2242,533 @@ mod tests {
             1,
             "voting/MCQR historical balance must record missed-issuer-bonus on crowdsale expiry"
         );
+    }
+
+    fn addr(tag: u8, network: Network) -> String {
+        Address::p2pkh_from_pubkey(&[tag; 33], network).encode()
+    }
+
+    fn omni_tx(
+        txid_byte: u8,
+        sender: &str,
+        reference: Option<&str>,
+        payload: OmniPayload,
+    ) -> ParsedOmniTx {
+        ParsedOmniTx {
+            txid: format!("{:02x}", txid_byte).repeat(32),
+            sender: sender.to_string(),
+            reference: reference.map(str::to_string),
+            stm_outputs: BTreeMap::new(),
+            raw_payload: payload.encode(),
+            payload,
+            fee_paid: 0,
+        }
+    }
+
+    fn class_c_candidate(
+        parsed: Option<ParsedOmniTx>,
+        class_c_sender: Option<String>,
+        invested_sats: u64,
+    ) -> BlockEvent {
+        BlockEvent::Candidate(ParsedBlockTx {
+            has_class_c_marker: true,
+            class_c_sender,
+            class_c: parsed,
+            class_ab_sender: None,
+            invested_sats,
+            dex_payment_txid: String::new(),
+            dex_outputs: Vec::new(),
+            class_a_empty_packet: false,
+        })
+    }
+
+    fn seed_msc(idx: &mut ReorgSafeIndexer, address: &str, amount: u64) {
+        idx.state.balances.insert((address.to_string(), 1), amount);
+    }
+
+    #[test]
+    fn same_block_class_c_deactivation_hides_later_send() {
+        let sender = addr(1, Network::Regtest);
+        let recip = addr(2, Network::Regtest);
+        let mut idx = ReorgSafeIndexer::new(Network::Regtest, 16);
+        seed_msc(&mut idx, &sender, 1_000_000_000);
+
+        let deact = omni_tx(
+            0xd1,
+            &sender,
+            None,
+            OmniPayload::DeactivateFeature { feature_id: 1 },
+        );
+        let send = omni_tx(
+            0xa1,
+            &sender,
+            Some(&recip),
+            OmniPayload::SimpleSend {
+                property_id: 1,
+                amount: 100_000_000,
+            },
+        );
+        idx.connect_block_events(
+            200,
+            "hash200".into(),
+            0,
+            &[
+                class_c_candidate(Some(deact), Some(sender.clone()), 0),
+                class_c_candidate(Some(send), Some(sender.clone()), 0),
+            ],
+        );
+        assert_eq!(idx.state.balance_of(&recip, 1), 0);
+        assert_eq!(idx.state.balance_of(&sender, 1), 1_000_000_000);
+    }
+
+    #[test]
+    fn same_block_class_c_send_before_deactivation_applies() {
+        let sender = addr(3, Network::Regtest);
+        let recip = addr(4, Network::Regtest);
+        let mut idx = ReorgSafeIndexer::new(Network::Regtest, 16);
+        seed_msc(&mut idx, &sender, 1_000_000_000);
+
+        let send = omni_tx(
+            0xa2,
+            &sender,
+            Some(&recip),
+            OmniPayload::SimpleSend {
+                property_id: 1,
+                amount: 100_000_000,
+            },
+        );
+        let deact = omni_tx(
+            0xd2,
+            &sender,
+            None,
+            OmniPayload::DeactivateFeature { feature_id: 1 },
+        );
+        idx.connect_block_events(
+            200,
+            "hash200".into(),
+            0,
+            &[
+                class_c_candidate(Some(send), Some(sender.clone()), 0),
+                class_c_candidate(Some(deact), Some(sender.clone()), 0),
+            ],
+        );
+        assert_eq!(idx.state.balance_of(&recip, 1), 100_000_000);
+        assert_eq!(idx.state.balance_of(&sender, 1), 900_000_000);
+    }
+
+    #[test]
+    fn scheduled_class_c_activation_applies_from_activation_height() {
+        let sender = addr(5, Network::Regtest);
+        let recip = addr(6, Network::Regtest);
+        let mut idx = ReorgSafeIndexer::new(Network::Regtest, 16);
+        seed_msc(&mut idx, &sender, 1_000_000_000);
+
+        // Class C cannot be re-enabled by a Class C ActivateFeature while the
+        // feature is off: both engines ignore that marker. Seed the scheduled
+        // activation the way `ActivateFeature` records it, then check the
+        // height boundary that `apply_pending_activations` applies at block start.
+        idx.state.deactivated_features.insert(1);
+        idx.state.pending_activations.insert(1, 206);
+
+        let send_before = omni_tx(
+            0xb1,
+            &sender,
+            Some(&recip),
+            OmniPayload::SimpleSend {
+                property_id: 1,
+                amount: 100_000_000,
+            },
+        );
+        idx.connect_block_events(
+            205,
+            "hash205".into(),
+            0,
+            &[class_c_candidate(
+                Some(send_before),
+                Some(sender.clone()),
+                0,
+            )],
+        );
+        assert_eq!(idx.state.balance_of(&recip, 1), 0);
+        assert!(!idx.state.feature_active(1, 205));
+
+        let send_at = omni_tx(
+            0xb2,
+            &sender,
+            Some(&recip),
+            OmniPayload::SimpleSend {
+                property_id: 1,
+                amount: 100_000_000,
+            },
+        );
+        idx.connect_block_events(
+            206,
+            "hash206".into(),
+            0,
+            &[class_c_candidate(Some(send_at), Some(sender.clone()), 0)],
+        );
+        assert!(idx.state.feature_active(1, 206));
+        assert_eq!(idx.state.balance_of(&recip, 1), 100_000_000);
+        assert_eq!(idx.state.balance_of(&sender, 1), 900_000_000);
+    }
+
+    #[test]
+    fn same_block_immediate_activation_is_live_for_later_transactions() {
+        let steward_off = "3Gm8u5kUPSXNBmZitQXdYPFBL6fJh6HVGQ";
+        let steward_on = "34jt4z7cCTNVGMRnFCWzubfJxLRojXyTS8";
+        let mut idx = ReorgSafeIndexer::new(Network::Testnet, 16);
+
+        idx.connect_block_events(
+            300_000,
+            "hash300000".into(),
+            0,
+            &[class_c_candidate(
+                Some(omni_tx(
+                    0xd4,
+                    steward_off,
+                    None,
+                    OmniPayload::DeactivateFeature { feature_id: 4 },
+                )),
+                Some(steward_off.to_string()),
+                0,
+            )],
+        );
+        assert!(!idx.state.feature_active(4, 300_000));
+
+        // Testnet notice window starts at 0, so ActivateFeature can take effect
+        // in the same block. A later candidate in that block must see it live.
+        let sender = addr(7, Network::Testnet);
+        let recip = addr(8, Network::Testnet);
+        seed_msc(&mut idx, &sender, 1_000_000_000);
+        let send = omni_tx(
+            0xb3,
+            &sender,
+            Some(&recip),
+            OmniPayload::SimpleSend {
+                property_id: 1,
+                amount: 100_000_000,
+            },
+        );
+        idx.connect_block_events(
+            300_001,
+            "hash300001".into(),
+            0,
+            &[
+                class_c_candidate(
+                    Some(omni_tx(
+                        0xa4,
+                        steward_on,
+                        None,
+                        OmniPayload::ActivateFeature {
+                            feature_id: 4,
+                            activation_block: 300_001,
+                            min_client_version: 0,
+                        },
+                    )),
+                    Some(steward_on.to_string()),
+                    0,
+                ),
+                class_c_candidate(Some(send), Some(sender.clone()), 0),
+            ],
+        );
+        assert!(idx.state.feature_active(4, 300_001));
+        assert_eq!(idx.state.balance_of(&recip, 1), 100_000_000);
+    }
+
+    #[test]
+    fn dual_class_c_send_and_exodus_purchase_credits_exodus_first() {
+        let sender = addr(9, Network::Regtest);
+        let recip = addr(10, Network::Regtest);
+        let mut idx = ReorgSafeIndexer::new(Network::Regtest, 16);
+
+        // Sender starts with no MSC. 100_000 sats at the non-mainnet reward of
+        // 100 MSC per BTC-satoshi credits 10_000_000 willets, which the Class C
+        // send then spends. omnicored credits the Exodus purchase before
+        // interpretPacket, so the send succeeds only if that order is kept.
+        let send = omni_tx(
+            0xa5,
+            &sender,
+            Some(&recip),
+            OmniPayload::SimpleSend {
+                property_id: 1,
+                amount: 10_000_000,
+            },
+        );
+        idx.connect_block_events(
+            200,
+            "hash200".into(),
+            1_700_000_000,
+            &[class_c_candidate(Some(send), Some(sender.clone()), 100_000)],
+        );
+        assert_eq!(idx.state.balance_of(&sender, 1), 0);
+        assert_eq!(idx.state.balance_of(&recip, 1), 10_000_000);
+        assert_eq!(idx.state.balance_of(&sender, 2), 10_000_000);
+    }
+
+    #[test]
+    fn unparseable_class_c_payload_still_credits_exodus_purchase() {
+        let sender = addr(11, Network::Regtest);
+        let mut idx = ReorgSafeIndexer::new(Network::Regtest, 16);
+
+        idx.connect_block_events(
+            200,
+            "hash200".into(),
+            1_700_000_000,
+            &[class_c_candidate(None, Some(sender.clone()), 100_000)],
+        );
+        assert_eq!(idx.state.balance_of(&sender, 1), 10_000_000);
+        assert_eq!(idx.state.balance_of(&sender, 2), 10_000_000);
+    }
+
+    #[test]
+    fn class_c_payload_without_vin0_sender_credits_nobody() {
+        let parsed_sender = addr(12, Network::Regtest);
+        let ab_sender = addr(13, Network::Regtest);
+        let recip = addr(14, Network::Regtest);
+        let mut idx = ReorgSafeIndexer::new(Network::Regtest, 16);
+        seed_msc(&mut idx, &parsed_sender, 1_000_000_000);
+
+        // `parseTransaction` returns -109/-110 when the Class C sender cannot
+        // be identified, so neither the Exodus purchase nor the payload applies
+        // (`omnicore.cpp:982-993`, `:1918-1927`).
+        let send = omni_tx(
+            0xa6,
+            &parsed_sender,
+            Some(&recip),
+            OmniPayload::SimpleSend {
+                property_id: 1,
+                amount: 1,
+            },
+        );
+        idx.connect_block_events(
+            200,
+            "hash200".into(),
+            1_700_000_000,
+            &[BlockEvent::Candidate(ParsedBlockTx {
+                has_class_c_marker: true,
+                class_c_sender: None,
+                class_c: Some(send),
+                class_ab_sender: Some(ab_sender.clone()),
+                invested_sats: 100_000,
+                dex_payment_txid: String::new(),
+                dex_outputs: Vec::new(),
+                class_a_empty_packet: false,
+            })],
+        );
+        assert_eq!(idx.state.balance_of(&parsed_sender, 1), 1_000_000_000);
+        assert_eq!(idx.state.balance_of(&ab_sender, 1), 0);
+        assert_eq!(idx.state.balance_of(&recip, 1), 0);
+    }
+
+    #[test]
+    fn class_c_marker_without_sender_or_payload_credits_nobody() {
+        let ab_sender = addr(15, Network::Regtest);
+        let mut idx = ReorgSafeIndexer::new(Network::Regtest, 16);
+        idx.connect_block_events(
+            200,
+            "hash200".into(),
+            1_700_000_000,
+            &[BlockEvent::Candidate(ParsedBlockTx {
+                has_class_c_marker: true,
+                class_c_sender: None,
+                class_c: None,
+                class_ab_sender: Some(ab_sender.clone()),
+                invested_sats: 100_000,
+                dex_payment_txid: String::new(),
+                dex_outputs: Vec::new(),
+                class_a_empty_packet: false,
+            })],
+        );
+        assert_eq!(idx.state.balance_of(&ab_sender, 1), 0);
+    }
+
+    #[test]
+    fn dual_purchase_after_class_c_deactivation_credits_class_ab_sender() {
+        let steward = addr(16, Network::Regtest);
+        let vin0 = addr(17, Network::Regtest);
+        let ab_sender = addr(18, Network::Regtest);
+        let mut idx = ReorgSafeIndexer::new(Network::Regtest, 16);
+
+        idx.connect_block_events(
+            200,
+            "hash200".into(),
+            0,
+            &[class_c_candidate(
+                Some(omni_tx(
+                    0xd5,
+                    &steward,
+                    None,
+                    OmniPayload::DeactivateFeature { feature_id: 1 },
+                )),
+                Some(steward.clone()),
+                0,
+            )],
+        );
+
+        // With Class C off, `GetEncodingClass` ignores the OP_RETURN marker and
+        // `parseTransaction` uses the Class A/B largest-input sender.
+        idx.connect_block_events(
+            201,
+            "hash201".into(),
+            1_700_000_000,
+            &[BlockEvent::Candidate(ParsedBlockTx {
+                has_class_c_marker: true,
+                class_c_sender: Some(vin0.clone()),
+                class_c: None,
+                class_ab_sender: Some(ab_sender.clone()),
+                invested_sats: 100_000,
+                dex_payment_txid: String::new(),
+                dex_outputs: Vec::new(),
+                class_a_empty_packet: false,
+            })],
+        );
+        assert_eq!(idx.state.balance_of(&ab_sender, 1), 10_000_000);
+        assert_eq!(idx.state.balance_of(&vin0, 1), 0);
+    }
+
+    fn synthetic_qsb_script() -> Vec<u8> {
+        let mut s = Vec::new();
+        s.push(71);
+        s.extend_from_slice(&[0x00u8; 71]);
+        s.extend_from_slice(&[0x78, 0xad, 0xa6, 0x7c, 0xad]);
+        for i in 0..40 {
+            s.push(20);
+            for j in 0..20 {
+                s.push(((i * 20 + j) & 0xff) as u8);
+            }
+        }
+        while s.len() < 6000 {
+            s.push(64);
+            s.extend_from_slice(&[0x01u8; 64]);
+        }
+        s
+    }
+
+    fn qsb_addr(network: Network) -> String {
+        let script = synthetic_qsb_script();
+        let rec = mastercoin_wire::recognize_qsb_bare(&script).unwrap();
+        mastercoin_wire::encode_qsb_address(&rec.qsb_id, network).unwrap()
+    }
+
+    fn class_c_tx(payload: &OmniPayload, extra: Vec<TxOut>) -> Transaction {
+        make_tx(payload, extra)
+    }
+
+    #[test]
+    fn qsb_highest_vout_output_is_class_c_reference() {
+        let sender = addr(31, Network::Regtest);
+        let recip = Address::p2pkh_from_pubkey(&[32; 33], Network::Regtest);
+        let qsb = qsb_addr(Network::Regtest);
+        let tx = class_c_tx(
+            &OmniPayload::SimpleSend {
+                property_id: 1,
+                amount: 7,
+            },
+            vec![
+                TxOut {
+                    value: 1000,
+                    script_pubkey: recip.script_pubkey(),
+                },
+                TxOut {
+                    value: 1000,
+                    script_pubkey: synthetic_qsb_script(),
+                },
+            ],
+        );
+        let parsed = parse_class_c_tx(&tx, sender, Network::Regtest, 200)
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.reference.as_deref(), Some(qsb.as_str()));
+        assert_eq!(
+            parsed.stm_outputs.get(&2).map(String::as_str),
+            Some(qsb.as_str())
+        );
+    }
+
+    #[test]
+    fn qsb_change_output_to_sender_is_removed_before_reference() {
+        let qsb = qsb_addr(Network::Regtest);
+        let recip = Address::p2pkh_from_pubkey(&[33; 33], Network::Regtest);
+        let tx = class_c_tx(
+            &OmniPayload::SimpleSend {
+                property_id: 1,
+                amount: 7,
+            },
+            vec![
+                TxOut {
+                    value: 1000,
+                    script_pubkey: synthetic_qsb_script(),
+                },
+                TxOut {
+                    value: 1000,
+                    script_pubkey: recip.script_pubkey(),
+                },
+            ],
+        );
+        let parsed = parse_class_c_tx(&tx, qsb, Network::Regtest, 200)
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.reference.as_deref(), Some(recip.encode().as_str()));
+    }
+
+    #[test]
+    fn qsb_output_is_ignored_on_mainnet() {
+        let sender = Address::p2pkh_from_pubkey(&[34; 33], Network::Mainnet).encode();
+        let recip = Address::p2pkh_from_pubkey(&[35; 33], Network::Mainnet);
+        let tx = class_c_tx(
+            &OmniPayload::SimpleSend {
+                property_id: 1,
+                amount: 7,
+            },
+            vec![
+                TxOut {
+                    value: 1000,
+                    script_pubkey: recip.script_pubkey(),
+                },
+                TxOut {
+                    value: 1000,
+                    script_pubkey: synthetic_qsb_script(),
+                },
+            ],
+        );
+        let parsed = parse_class_c_tx(&tx, sender, Network::Mainnet, 500_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.reference.as_deref(), Some(recip.encode().as_str()));
+        assert!(parsed.stm_outputs.get(&2).is_none());
+        assert!(omni_output_address(&synthetic_qsb_script(), Network::Mainnet, 500_000).is_none());
+    }
+
+    #[test]
+    fn dex_payment_to_qsb_seller_settles() {
+        let seller = qsb_addr(Network::Regtest);
+        let buyer = addr(36, Network::Regtest);
+        let mut idx = ReorgSafeIndexer::new(Network::Regtest, 16);
+        idx.state
+            .credit_exodus_purchase(&seller, 100_000_000, 111, 1_700_000_000);
+        idx.state
+            .apply_dex_sell(
+                "sell",
+                &seller,
+                120,
+                1,
+                1_000_000_000,
+                50_000_000,
+                25,
+                1_000,
+                1,
+                1,
+            )
+            .unwrap();
+        idx.state
+            .apply_dex_accept(&buyer, &seller, 121, 1, 100_000_000, 1_000)
+            .unwrap();
+        let bought = idx
+            .state
+            .apply_dex_payment(&buyer, &seller, 5_000_000, 122)
+            .expect("QSB seller payment settles");
+        assert_eq!(bought.0, 1);
+        assert!(bought.1 > 0);
+        assert_eq!(idx.state.balance_of(&buyer, 1), bought.1);
     }
 }

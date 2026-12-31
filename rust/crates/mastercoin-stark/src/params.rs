@@ -187,6 +187,19 @@ pub const POSEIDON2_INTERNAL_ROUNDS: usize = 21;
 /// (136 bits of query soundness), 16 bits of grinding, max arity 8.
 /// Plain v1 batch PoW is 0 (pre-#960). Batch PoW 16 is
 /// [`BATCH_FRI_BATCH_POW_BITS`] only.
+///
+/// v1 batching-RLC bound (`p3-security` 0.8.0 `batch-combination`) at
+/// [`FRI_BATCH_POW_BITS`] = 0 and the largest supported v1 trace
+/// (`TRACE_HEIGHT` = 128, committed `degree_bits` = 8): conjectured
+/// and proven-UDR **132.40 bits**. Inputs: BabyBear degree-5
+/// challenges (`Challenge::bits()` = 155), hiding FRI with
+/// `NUM_RANDOM_CODEWORDS` = 5, `log_blowup` = 4, 34 queries, 16
+/// query-PoW bits, 0 commit-PoW bits, SHA-256 collision cap 128,
+/// `TransferAir` (2276 constraints, max constraint degree 9, 32
+/// quotient chunks, 1556 batched openings), `max_combo` = 2.
+/// Conjectured composite stays 128 (SHA-256 collision cap). Proven
+/// LDR batch-combination is 105.96 bits; proven composite is 47 UDR
+/// / 84 LDR, limited by the FRI low-degree test.
 pub const FRI_LOG_BLOWUP: usize = 4;
 pub const FRI_NUM_QUERIES: usize = 34;
 pub const FRI_BATCH_POW_BITS: usize = 0;

@@ -1,0 +1,39 @@
+{
+  "profile": "mastercoin-doc-vault/v1",
+  "vectors": [
+    {
+      "name": "hello-vector",
+      "file_text": "Mastercoin home-services document vault test vector\n",
+      "salt_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "file_sha256": "3815fb6d2fb2785eb911fc2d3d9aaf741ab53e01a26b13e8ca44dd9efeebbe4b",
+      "commitment": "8e2e1b3ce51a539c0d74917d736f1bfd0a6e8f78979a5a23de6fdcf79720fa7c",
+      "chain_hash": "8e2e1b3ce51a539c0d74917d736f1bfd0a6e8f78979a5a23de6fdcf79720fa7c",
+      "merkle_root": "b7691b57ff338978d7917e25013f5212e7f3c4084a288b35fc6203c9ffe3e236",
+      "profile": "mastercoin-doc-vault/v1",
+      "profile_digest": "e95f76302a2a2592835ed13edf56fd61",
+      "epoch_seq": 1,
+      "entry_count": 1,
+      "dcan_hex": "4443414e01000000000000000100000001b7691b57ff338978d7917e25013f5212e7f3c4084a288b35fc6203c9ffe3e236e95f76302a2a2592835ed13edf56fd61",
+      "payload_hex": "4443414e01000000000000000100000001b7691b57ff338978d7917e25013f5212e7f3c4084a288b35fc6203c9ffe3e236e95f76302a2a2592835ed13edf56fd61",
+      "op_return_hex": "6a496f6d6e69000000c84443414e01000000000000000100000001b7691b57ff338978d7917e25013f5212e7f3c4084a288b35fc6203c9ffe3e236e95f76302a2a2592835ed13edf56fd61",
+      "build_ductor_anchor_args": "--epoch-seq 1 --entry-count 1 --merkle-root b7691b57ff338978d7917e25013f5212e7f3c4084a288b35fc6203c9ffe3e236 --profile mastercoin-doc-vault/v1"
+    },
+    {
+      "name": "empty-file",
+      "file_text": "",
+      "salt_hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "file_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "commitment": "c93d104bd4d1cedaa1eae468a990806daa604822bafa2d049f13bbe9ecbdbc23",
+      "chain_hash": "c93d104bd4d1cedaa1eae468a990806daa604822bafa2d049f13bbe9ecbdbc23",
+      "merkle_root": "7fbd4ad24aae39a4820ed0de24d21c89a72e3e647f26656095747b7d8b0ae587",
+      "profile": "mastercoin-doc-vault/v1",
+      "profile_digest": "e95f76302a2a2592835ed13edf56fd61",
+      "epoch_seq": 1,
+      "entry_count": 1,
+      "dcan_hex": "4443414e010000000000000001000000017fbd4ad24aae39a4820ed0de24d21c89a72e3e647f26656095747b7d8b0ae587e95f76302a2a2592835ed13edf56fd61",
+      "payload_hex": "4443414e010000000000000001000000017fbd4ad24aae39a4820ed0de24d21c89a72e3e647f26656095747b7d8b0ae587e95f76302a2a2592835ed13edf56fd61",
+      "op_return_hex": "6a496f6d6e69000000c84443414e010000000000000001000000017fbd4ad24aae39a4820ed0de24d21c89a72e3e647f26656095747b7d8b0ae587e95f76302a2a2592835ed13edf56fd61",
+      "build_ductor_anchor_args": "--epoch-seq 1 --entry-count 1 --merkle-root 7fbd4ad24aae39a4820ed0de24d21c89a72e3e647f26656095747b7d8b0ae587 --profile mastercoin-doc-vault/v1"
+    }
+  ]
+}

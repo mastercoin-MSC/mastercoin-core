@@ -26,7 +26,7 @@ use mastercoin_ledger_core::{
     DepositProof, DepositVerifier, L1ExitProof, L1ExitVerifier, LedgerError, LedgerNetwork,
     LedgerState, PrivateDeltaMode, PrivateProofVerifier, PrivateTransfer, Signature,
     SignatureVerifier, Transition, WalSink, EMPTY_LEAF, MAX_ENCRYPTED_MEMO_BYTES,
-    MAX_STARK_PROOF_BYTES, MIN_L1_CONFIRMATIONS,
+    MAX_STARK_PROOF_BYTES, MIN_L1_CONFIRMATIONS, NOTE_TREE_CAPACITY, NOTE_TREE_ENTRY_CAP,
 };
 use mastercoin_stark::sha256::sha256;
 use mastercoin_stark::Plonky3PrivateVerifier;
@@ -176,14 +176,17 @@ impl Pool {
     }
 
     pub fn restore(&mut self, snapshot: &[u8]) -> Result<(), LedgerError> {
-        let state = LedgerState::replay_for_network_with_private(
+        // Canonical replay rewrites any #767 legacy settle record
+        // in current format, so the next snapshot this pool
+        // persists is current-format even after a legacy restore.
+        let (state, canonical) = LedgerState::replay_for_network_with_private_canonical(
             snapshot,
             self.state.network(),
             &Plonky3PrivateVerifier,
         )?;
-        let sync = extract_private_pool_sync_from_wal(snapshot)?;
+        let sync = extract_private_pool_sync_from_wal(&canonical)?;
         self.state = state;
-        self.wal.bytes = snapshot.to_vec();
+        self.wal.bytes = canonical;
         self.note_leaves = sync.leaves;
         Ok(())
     }
@@ -198,6 +201,32 @@ impl Pool {
 
     pub fn balance_of(&self, account: &AccountId, asset: u32) -> u64 {
         self.state.balance_of(account, asset)
+    }
+
+    // --- Slice C read-only ledger queries (daemon wiring) ---
+
+    pub fn nonce_of(&self, account: &AccountId) -> u64 {
+        self.state.nonce_of(account)
+    }
+
+    pub fn current_epoch(&self) -> u64 {
+        self.state.current_epoch()
+    }
+
+    pub fn state_commitment(&self) -> Result<[u8; 32], LedgerError> {
+        self.state.state_commitment()
+    }
+
+    pub fn network(&self) -> LedgerNetwork {
+        self.state.network()
+    }
+
+    /// Slice C activation gate: inert unless the network's ledger
+    /// activation height has been reached (mainnet: never, parked
+    /// at `NEVER_ACTIVATED_BLOCK`; signet/regtest: height 0).
+    pub fn ledger_active_at(&self, height: i64) -> bool {
+        mastercoin_ledger_core::LedgerActivation::for_network(self.state.network())
+            .is_active(height)
     }
 
     pub fn note_count(&self) -> u64 {
@@ -763,6 +792,196 @@ pub extern "C" fn mcpt_nullifier_spent(nullifier: *const u8) -> i32 {
     })
 }
 
+/// Hard DoS cap on leaves copied per `mcpt_note_leaves` call.
+pub const MCPT_MAX_LEAVES_PAGE: u64 = 4096;
+
+#[no_mangle]
+pub extern "C" fn mcpt_pool_info(
+    note_count_out: *mut u64,
+    entry_cap_out: *mut u64,
+    tree_capacity_out: *mut u64,
+    remaining_entry_slots_out: *mut u64,
+    exit_only_out: *mut u8,
+    terminal_drain_out: *mut u8,
+    has_root_out: *mut u8,
+    root_out_32: *mut u8,
+) -> i32 {
+    ffi_or(ERR_INTERNAL, || {
+        if note_count_out.is_null()
+            || entry_cap_out.is_null()
+            || tree_capacity_out.is_null()
+            || remaining_entry_slots_out.is_null()
+            || exit_only_out.is_null()
+            || terminal_drain_out.is_null()
+            || has_root_out.is_null()
+            || root_out_32.is_null()
+        {
+            return ERR_DECODE;
+        }
+        let Ok(guard) = pool().lock() else {
+            return ERR_INTERNAL;
+        };
+        let Some(p) = guard.as_ref() else {
+            return ERR_NOT_INITIALIZED;
+        };
+        let (has_root, root) = match p.state.current_note_root() {
+            Some(r) => (1u8, r),
+            None => (0u8, [0u8; 32]),
+        };
+        // SAFETY: all pointers verified non-null above; caller guarantees valid
+        // writable storage matching header signature.
+        unsafe {
+            *note_count_out = p.state.note_count();
+            *entry_cap_out = NOTE_TREE_ENTRY_CAP;
+            *tree_capacity_out = NOTE_TREE_CAPACITY;
+            *remaining_entry_slots_out = p.state.remaining_entry_slots();
+            *exit_only_out = u8::from(p.state.is_exit_only_mode());
+            *terminal_drain_out = u8::from(p.state.is_terminal_drain_mode());
+            *has_root_out = has_root;
+            std::ptr::copy_nonoverlapping(root.as_ptr(), root_out_32, 32);
+        }
+        MCPT_OK
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn mcpt_note_leaves(
+    start_index: u64,
+    max_count: u64,
+    out_buf: *mut u8,
+    out_cap: usize,
+    total_out: *mut u64,
+) -> i64 {
+    ffi_or(-1, || {
+        if total_out.is_null() || max_count > MCPT_MAX_LEAVES_PAGE {
+            return -1;
+        }
+        let Ok(guard) = pool().lock() else {
+            return -1;
+        };
+        let Some(p) = guard.as_ref() else {
+            return -1;
+        };
+        let leaves = p.note_leaves();
+        let total = leaves.len() as u64;
+        // SAFETY: total_out verified non-null above.
+        unsafe { *total_out = total };
+        if start_index >= total || max_count == 0 {
+            return 0;
+        }
+        let start = usize::try_from(start_index).unwrap_or(leaves.len());
+        let want = usize::try_from(max_count).unwrap_or(0);
+        let avail = (leaves.len() - start).min(want);
+        let need_bytes = match avail.checked_mul(32) {
+            Some(n) => n,
+            None => return -1,
+        };
+        if need_bytes > out_cap || (avail > 0 && out_buf.is_null()) {
+            return -1;
+        }
+        for (i, leaf) in leaves[start..start + avail].iter().enumerate() {
+            // SAFETY: out_buf verified non-null and out_cap >= avail * 32.
+            unsafe {
+                std::ptr::copy_nonoverlapping(leaf.as_ptr(), out_buf.add(i * 32), 32);
+            }
+        }
+        avail as i64
+    })
+}
+
+/* --- Slice C: read-only ledger query surface -------------------
+ * The daemon exposes these as read-only `omni_*`-style reads over
+ * the ledger state in the shared pool. NOTE (B-6 doc fix):
+ * `mcpt_restore` restores the pool snapshot/WAL through the
+ * pool's own restore path; it does NOT run
+ * `mastercoin_ledger_core::daemon::recover_wal_bytes`, and
+ * `LedgerDaemon` is NOT wired through this FFI — crash-safe
+ * daemon startup is `load_daemon_from_file` in ledger-core.
+ * All queries fail closed exactly like the pool queries above:
+ * an uninitialized pool reads as empty/inactive, never funded. */
+
+fn account_arg(ptr: *const u8) -> Option<AccountId> {
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: caller guarantees 33 readable bytes when non-null.
+    let s = unsafe { std::slice::from_raw_parts(ptr, 33) };
+    <[u8; 33]>::try_from(s).ok()
+}
+
+/// Ledger balance of `account` (33 bytes) for `asset`; 0 for an
+/// unseen account, a NULL pointer, or an uninitialized pool.
+#[no_mangle]
+pub extern "C" fn mcl_balance_of(account: *const u8, asset: u32) -> u64 {
+    ffi_or(0, || {
+        let Some(acct) = account_arg(account) else { return 0 };
+        let Ok(guard) = pool().lock() else { return 0 };
+        guard.as_ref().map_or(0, |p| p.balance_of(&acct, asset))
+    })
+}
+
+/// Next expected ledger nonce of `account` (33 bytes); 0 for an
+/// unseen account, a NULL pointer, or an uninitialized pool.
+#[no_mangle]
+pub extern "C" fn mcl_nonce_of(account: *const u8) -> u64 {
+    ffi_or(0, || {
+        let Some(acct) = account_arg(account) else { return 0 };
+        let Ok(guard) = pool().lock() else { return 0 };
+        guard.as_ref().map_or(0, |p| p.nonce_of(&acct))
+    })
+}
+
+/// Current (open) epoch; 0 if uninitialized.
+#[no_mangle]
+pub extern "C" fn mcl_current_epoch() -> u64 {
+    ffi_or(0, || {
+        let Ok(guard) = pool().lock() else { return 0 };
+        guard.as_ref().map_or(0, |p| p.current_epoch())
+    })
+}
+
+/// Write the 32-byte state commitment into `out_32`.
+/// Returns MCPT_OK, MCPT_ERR_DECODE on NULL, or
+/// MCPT_ERR_NOT_INITIALIZED.
+#[no_mangle]
+pub extern "C" fn mcl_state_commitment(out_32: *mut u8) -> i32 {
+    ffi_or(ERR_INTERNAL, || {
+        if out_32.is_null() {
+            return ERR_DECODE;
+        }
+        let Ok(guard) = pool().lock() else { return ERR_INTERNAL };
+        let Some(p) = guard.as_ref() else { return ERR_NOT_INITIALIZED };
+        match p.state_commitment() {
+            Ok(c) => {
+                // SAFETY: out_32 verified non-null; caller guarantees 32 writable bytes.
+                unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), out_32, 32) };
+                MCPT_OK
+            }
+            Err(e) => map_error(&e),
+        }
+    })
+}
+
+/// 1 if the frictionless ledger is active on the pool's network at
+/// `height`, else 0. On mainnet this is 0 at every reachable height
+/// (activation parked at NEVER_ACTIVATED_BLOCK); the C++ side must
+/// treat 0 as "behave exactly as if Slice C did not exist".
+#[no_mangle]
+pub extern "C" fn mcl_ledger_active(height: i64) -> i32 {
+    ffi_or(0, || {
+        let Ok(guard) = pool().lock() else { return 0 };
+        i32::from(guard.as_ref().map_or(false, |p| p.ledger_active_at(height)))
+    })
+}
+
+/// Pinned epoch-anchor carrier size in vbytes (merged-root form).
+/// Constant by construction; exposed so the C++ tx builder can
+/// assert its anchor measures exactly this before broadcast.
+#[no_mangle]
+pub extern "C" fn mcl_anchor_carrier_vbytes() -> u64 {
+    mastercoin_ledger_core::ANCHOR_CARRIER_PINNED_VBYTES
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1009,5 +1228,108 @@ mod tests {
             "RAII RollbackGuard must truncate partial note_leaves on panic unwind"
         );
         assert_eq!(pool.checkpoint(), 0);
+    }
+
+    #[test]
+    fn pool_info_and_note_leaves_ffi_roundtrip_and_bounds_checks() {
+        // Initialize global pool on Regtest.
+        assert_eq!(mcpt_init(LedgerNetwork::Regtest.tag_byte()), MCPT_OK);
+
+        let mut note_count = 99u64;
+        let mut entry_cap = 0u64;
+        let mut tree_cap = 0u64;
+        let mut rem_slots = 0u64;
+        let mut exit_only = 1u8;
+        let mut terminal = 1u8;
+        let mut has_root = 1u8;
+        let mut root = [0xffu8; 32];
+
+        // Null pointer must fail closed with ERR_DECODE.
+        assert_eq!(
+            mcpt_pool_info(
+                std::ptr::null_mut(),
+                &mut entry_cap,
+                &mut tree_cap,
+                &mut rem_slots,
+                &mut exit_only,
+                &mut terminal,
+                &mut has_root,
+                root.as_mut_ptr(),
+            ),
+            ERR_DECODE
+        );
+
+        // Fresh pool reports 0 notes, full entry slots, no root yet.
+        assert_eq!(
+            mcpt_pool_info(
+                &mut note_count,
+                &mut entry_cap,
+                &mut tree_cap,
+                &mut rem_slots,
+                &mut exit_only,
+                &mut terminal,
+                &mut has_root,
+                root.as_mut_ptr(),
+            ),
+            MCPT_OK
+        );
+        assert_eq!(note_count, 0);
+        assert_eq!(entry_cap, NOTE_TREE_ENTRY_CAP);
+        assert_eq!(tree_cap, NOTE_TREE_CAPACITY);
+        assert_eq!(rem_slots, NOTE_TREE_ENTRY_CAP / 2);
+        assert_eq!(exit_only, 0);
+        assert_eq!(terminal, 0);
+        assert_eq!(has_root, 0);
+        assert_eq!(root, [0u8; 32]);
+
+        // Oversized page request (> MCPT_MAX_LEAVES_PAGE) or NULL total_out must fail closed.
+        let mut total = 99u64;
+        let mut buf = [0u8; 64];
+        assert_eq!(
+            mcpt_note_leaves(0, MCPT_MAX_LEAVES_PAGE + 1, buf.as_mut_ptr(), buf.len(), &mut total),
+            -1
+        );
+        assert_eq!(
+            mcpt_note_leaves(0, 1, buf.as_mut_ptr(), buf.len(), std::ptr::null_mut()),
+            -1
+        );
+
+        // Empty pool returns 0 leaves with total == 0.
+        assert_eq!(mcpt_note_leaves(0, 10, buf.as_mut_ptr(), buf.len(), &mut total), 0);
+        assert_eq!(total, 0);
+    }
+
+    #[test]
+    fn mcl_ffi_exports_fail_closed_and_pinned_vbytes() {
+        // Pool-independent assertions only: the process-global
+        // POOL may already hold a Regtest pool from another test
+        // in this binary (B-6 race), so global-active/epoch
+        // values are asserted at the Pool layer below, never via
+        // the global here.
+        assert_eq!(mcl_anchor_carrier_vbytes(), mastercoin_ledger_core::ANCHOR_CARRIER_PINNED_VBYTES);
+        assert_eq!(mcl_anchor_carrier_vbytes(), 196);
+        assert_eq!(mcl_balance_of(std::ptr::null(), 31), 0);
+        assert_eq!(mcl_nonce_of(std::ptr::null()), 0);
+        assert_ne!(mcl_state_commitment(std::ptr::null_mut()), 0);
+    }
+
+    #[test]
+    fn m5_pool_mainnet_never_active_and_getters_consistent() {
+        // B-6/M5 mutation-killer: forcing ledger_active_at to
+        // `true`, or zeroing/failing the getters, fails here —
+        // directly on Pool (no global state, no init race).
+        let mainnet = Pool::new(LedgerNetwork::Mainnet);
+        assert!(!mainnet.ledger_active_at(0));
+        assert!(!mainnet.ledger_active_at(900_000));
+        assert!(!mainnet.ledger_active_at(i64::from(i32::MAX) - 1));
+        assert!(!mainnet.ledger_active_at(i64::MAX - 1));
+        let regtest = Pool::new(LedgerNetwork::Regtest);
+        assert!(regtest.ledger_active_at(0));
+        assert!(regtest.ledger_active_at(900_000));
+        let acct = [0x02u8; 33];
+        assert_eq!(mainnet.balance_of(&acct, 31), 0);
+        assert_eq!(mainnet.nonce_of(&acct), 0);
+        assert_eq!(mainnet.current_epoch(), 0);
+        assert!(mainnet.state_commitment().is_ok(), "fresh pool commitment computes, not ERR");
     }
 }

@@ -312,6 +312,10 @@ pub struct SwapJournalRecord {
     pub xmr_refund_dest_address: Option<String>,
     pub omni_property: Option<OmniJournalMeta>,
     pub shielded_swap: Option<ShieldedJournalMeta>,
+    /// Hash of the per-swap participant API token issued at proposal
+    /// time (maker role only). Only the hash is persisted; records
+    /// written before participant tokens existed load with `None`.
+    pub participant_token_hash: Option<[u8; 32]>,
     pub secrets: SwapJournalSecrets,
 }
 
@@ -453,6 +457,9 @@ impl SwapJournalRecord {
             push_kv_u64(&mut s, "shielded_amount", sh.shielded_amount, true);
             push_kv_u64(&mut s, "shielded_refund_epoch", sh.refund_epoch as u64, true);
             push_kv_str(&mut s, "shielded_taker_msc1_address", &sh.taker_msc1_address, true);
+        }
+        if let Some(v) = &self.participant_token_hash {
+            push_kv_str(&mut s, "participant_token_hash", &hex::encode(v), true);
         }
         if let Some(v) = &self.secrets.adaptor_secret_be {
             push_kv_str(&mut s, "secret_adaptor_be", &hex::encode(v), true);
@@ -709,6 +716,7 @@ impl SwapJournalRecord {
             xmr_refund_dest_address: extract_str(json, "xmr_refund_dest_address"),
             omni_property,
             shielded_swap,
+            participant_token_hash: parse_opt_hex32(json, "participant_token_hash")?,
             secrets,
         })
     }
@@ -1174,6 +1182,7 @@ mod tests {
             xmr_refund_dest_address: Some("5refund".to_string()),
             omni_property: None,
             shielded_swap: None,
+            participant_token_hash: Some([0xee; 32]),
             secrets: SwapJournalSecrets {
                 adaptor_secret_be: Some([0x99; 32]),
                 btc_internal_sk_be: Some([0xaa; 32]),
@@ -1257,6 +1266,19 @@ mod tests {
         assert_eq!(loaded.btc_refund_block_hash, rec.btc_refund_block_hash);
         assert_eq!(loaded.xmr_refund_sweep_txid, rec.xmr_refund_sweep_txid);
         assert_eq!(loaded.xmr_refund_dest_address, rec.xmr_refund_dest_address);
+        assert_eq!(loaded.participant_token_hash, Some([0xee; 32]));
+
+        // Old journals written before participant tokens existed carry
+        // no hash field and must still load.
+        let old_json: String = rec
+            .to_json()
+            .lines()
+            .filter(|l| !l.contains("participant_token_hash"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let old_loaded = SwapJournalRecord::from_json(&old_json).expect("old journal loads");
+        assert_eq!(old_loaded.participant_token_hash, None);
+        assert_eq!(old_loaded.swap_id, rec.swap_id);
 
         // Debug must redact secrets
         let dbg = format!("{:?}", loaded.secrets);

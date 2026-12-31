@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en" data-theme="mastercoin">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="referrer" content="no-referrer" />
+<title>Mastercoin Home Services Demo — Document Vault</title>
+<link rel="stylesheet" href="./theme.css" />
+</head>
+<body>
+<main>
+  <h1>Mastercoin Home Services Demo</h1>
+  <p class="banner">Experimental — Signet only — not audited — no real funds. Never enter seed words or private keys.</p>
+  <section class="card">
+    <h2>Document vault</h2>
+    <p class="muted">Pick a file. Its SHA-256 and a salted commitment are computed in your browser; the file never leaves this page. An operator anchors the commitment in a Signet <code>OP_RETURN</code>; anyone can later verify the file against that txid.</p>
+    <h3>1. Commit a file</h3>
+    <label>File <input type="file" id="commit-file" /></label>
+    <button class="btn primary" id="btn-commit" type="button">Compute commitment</button>
+    <pre class="mono" id="out-commit">No file yet.</pre>
+    <button class="btn" id="btn-receipt" type="button" disabled>Download receipt JSON</button>
+    <h3>2. Verify against Signet</h3>
+    <label>Anchor txid <input type="text" id="verify-txid" placeholder="64 hex txid" /></label>
+    <label>File <input type="file" id="verify-file" /></label>
+    <label>Salt (hex, from receipt) <input type="text" id="verify-salt" placeholder="64 hex" /></label>
+    <label>Receipt JSON <input type="file" id="verify-receipt" accept="application/json" /></label>
+    <button class="btn primary" id="btn-verify" type="button">Verify</button>
+    <p id="out-verify" class="outcome" role="status">Not verified yet.</p>
+    <p id="out-verify-link"></p>
+  </section>
+</main>
+<script src="./docvault.js"></script>
+<script src="./app.js"></script>
+</body>
+</html>
