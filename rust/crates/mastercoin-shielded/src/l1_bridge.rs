@@ -1209,11 +1209,16 @@ impl L1BridgeWatcher {
             in_flight,
         ) = parse_and_verify_bridge_state(&raw)?;
         // Fail-closed upgrade path: state files written before minted-height
-        // tracking record mints only in `minted_txids`. A mint with no
-        // recorded height was necessarily minted at or below the scanned
-        // cursor, so seed it conservatively at `last_scanned_height`: any
-        // rollback below the cursor then marks it reversed and halts
-        // payouts instead of silently assuming it survived the reorg.
+        // tracking record mints only in `minted_txids`. The old binary saved
+        // a mint immediately, but saved `last_scanned_height` only at the end
+        // of the block, so a crash in between leaves a mint whose block is
+        // one above the persisted cursor. An unattributed mint therefore
+        // cannot be placed at or below the cursor. Seed it at
+        // `last_scanned_height + 1`, the highest block it can be in, and
+        // halt payouts on load: its backing block cannot be verified from
+        // the legacy file, so an operator must reconcile it and clear the
+        // halt. Seeding above the cursor also keeps a later reorg of that
+        // block detectable, because the recorded height is not below it.
         // With no cursor at all there is no block the mint can be safely
         // attributed to, so halt immediately.
         let unattributed: Vec<String> = minted
@@ -1225,7 +1230,8 @@ impl L1BridgeWatcher {
             match last_h {
                 Some(h) => {
                     for k in unattributed {
-                        heights.insert(k, h);
+                        heights.insert(k.clone(), h.saturating_add(1));
+                        reversed.insert(k);
                     }
                 }
                 None => {
@@ -5164,10 +5170,13 @@ mod exit_address_tests {
         assert!(w.minted_txids.contains(&key));
         assert_eq!(
             w.minted_heights.get(&key),
-            Some(&105),
-            "unattributed legacy mint must be seeded at last_scanned_height on load"
+            Some(&106),
+            "unattributed legacy mint must be seeded one above last_scanned_height on load"
         );
-        assert!(!w.payouts_halted(), "loading must not halt by itself");
+        assert!(
+            w.payouts_halted(),
+            "an unattributed legacy mint cannot be verified on load, so payouts halt"
+        );
 
         w.queue_pegout(exit(0, 100_000)).expect("queue peg-out");
         // One-block reorg past the seeded cursor height.
@@ -5185,15 +5194,16 @@ mod exit_address_tests {
         w.save_state().expect("persist halted state");
         let w2 = watcher().with_state_file(&path).expect("reload state file");
         assert!(w2.payouts_halted(), "legacy halt must survive restart");
-        assert_eq!(w2.minted_heights.get(&key), Some(&105));
+        assert_eq!(w2.minted_heights.get(&key), Some(&106));
         let _ = std::fs::remove_file(&path);
     }
 
     #[test]
-    fn legacy_preupgrade_mint_does_not_halt_on_rollback_that_orphans_nothing() {
-        // Boundary (BF1): a rollback to the retained scanned tip itself
-        // orphans no block, so a legacy mint seeded at that height survives
-        // (strict `mint_h > h`, same as attributed mints).
+    fn legacy_preupgrade_mint_halts_on_load_even_without_rollback() {
+        // Boundary (BF1): a legacy mint may sit one block above the persisted
+        // cursor, so even a rollback to the cursor itself cannot prove the
+        // mint survived. Loading the legacy file halts payouts until an
+        // operator reconciles and clears the halt.
         let key = "btc:".to_string() + &"e".repeat(64) + ":1";
         let path = legacy_state_path("survives");
         let _ = std::fs::remove_file(&path);
@@ -5202,9 +5212,38 @@ mod exit_address_tests {
         let mut w = watcher()
             .with_state_file(&path)
             .expect("legacy pre-fix state file must load");
+        assert!(w.reversed_minted_txids.contains(&key));
+        assert!(w.payouts_halted(), "legacy unattributed mint must halt on load");
         w.rollback_to_height(Some(105));
-        assert!(w.reversed_minted_txids.is_empty());
-        assert!(!w.payouts_halted(), "rollback orphaning no block must not halt");
+        assert!(w.reversed_minted_txids.contains(&key));
+        assert!(w.payouts_halted(), "rollback to the cursor must not clear the legacy halt");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn legacy_mint_above_cursor_halts_when_reorg_orphans_only_that_block() {
+        // The old binary persisted a mint right after /v2/pegin, but persisted
+        // the cursor at end of block. A crash in between leaves cursor N with
+        // a mint in block N+1. A reorg that orphans only N+1 must halt payouts.
+        let key = "btc:".to_string() + &"a".repeat(64) + ":0";
+        let path = legacy_state_path("above-cursor");
+        let _ = std::fs::remove_file(&path);
+        write_legacy_prefix_state_file(&path, &key);
+
+        let mut w = watcher()
+            .with_state_file(&path)
+            .expect("legacy pre-fix state file must load");
+        assert_eq!(w.last_scanned_height, Some(105));
+        assert_eq!(w.minted_heights.get(&key), Some(&106));
+        w.queue_pegout(exit(0, 100_000)).expect("queue peg-out");
+        // Reorg orphans block 106 only; the cursor block 105 stays canonical.
+        w.rollback_to_height(Some(105));
+        assert!(w.reversed_minted_txids.contains(&key), "above-cursor legacy mint must be reversed");
+        assert!(w.payouts_halted(), "orphaning the above-cursor block must halt payouts");
+        let err = w
+            .flush_pegouts_for_epoch(0)
+            .expect_err("payout after orphaning an above-cursor legacy mint must be refused");
+        assert!(err.contains("halt"), "expected halt refusal, got: {err}");
         let _ = std::fs::remove_file(&path);
     }
 
