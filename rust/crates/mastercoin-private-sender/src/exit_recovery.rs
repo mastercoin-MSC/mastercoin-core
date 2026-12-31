@@ -297,6 +297,8 @@ pub fn sync_wallet_from_wal(wallet: &mut Wallet, wal_bytes: &[u8]) -> SResult<Wa
     // consumed on chain must block replays even if this wallet never
     // scanned the originals.
     wallet.canonical_nullifiers = sync.spent_nullifiers.clone();
+    wallet.canonical_nullifiers_known = true;
+    wallet.canonical_leaf_len = wallet.leaves.len();
     wallet.speculative_nullifiers.clear();
     wallet.speculative_shield_auths.clear();
     wallet.canonical_next_shield_nonces = sync.next_nonces.clone();
@@ -476,6 +478,8 @@ pub fn recover_wallet_from_seed_and_wires(
     }
 
     wallet.terminal_drain_mode = (wallet.leaves.len() as u64) > NOTE_TREE_CAPACITY - 2;
+    wallet.canonical_leaf_len = wallet.leaves.len();
+    wallet.canonical_nullifiers_known = true;
     wallet.canonical_nullifiers = spent_nullifiers.clone();
 
     // Re-pass spent nullifiers in case a recovered note was spent in a later tx.

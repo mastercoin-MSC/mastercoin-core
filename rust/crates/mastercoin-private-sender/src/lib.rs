@@ -159,15 +159,25 @@ pub struct Wallet {
     /// Nullifiers spent in canonical chain state (WAL sync, chain
     /// reconciliation, or seed recovery over accepted wires). Canonical
     /// sync **replaces** this set, so reorged-out spends stop blocking
-    /// legitimate replacement transfers. Not persisted in the wallet
-    /// file: it is rebuilt from the canonical WAL, and standalone scans
-    /// only ever reach the quarantine (`pending_*`) without it.
+    /// legitimate replacement transfers. Persisted compactly as one
+    /// concatenated hex blob (see `serialize_plaintext`), never as
+    /// one text line per nullifier; `canonical_nullifiers_known`
+    /// distinguishes a populated empty set from a never-synced one.
     pub canonical_nullifiers: std::collections::BTreeSet<[u8; 32]>,
     /// Nullifiers from speculative local acceptances only (standalone
     /// scans and locally prepared, not yet canonical transfers).
     /// Cleared whenever canonical sync replaces chain state, for the
     /// same reorg reason as above.
     pub speculative_nullifiers: std::collections::BTreeSet<[u8; 32]>,
+    /// Length of the canonical prefix of `leaves`. Only WAL sync,
+    /// `reconcile_chain_leaves`, and seed/wire recovery advance it;
+    /// `apply_prepared` / `import_packet` leaves beyond it stay
+    /// unconfirmed, so `scan_transfer` may not confirm against them.
+    pub canonical_leaf_len: usize,
+    /// Whether `canonical_nullifiers` was populated in this session
+    /// (WAL sync / reconcile / seed recovery / persisted blob) rather
+    /// than being the empty default of a freshly loaded wallet.
+    pub canonical_nullifiers_known: bool,
     /// Canonical per-account next shield nonce from WAL `next_nonces`.
     /// Scanning refuses any `Shield` with `nonce < next[from]`, even if
     /// this wallet never scanned the shield that consumed the nonce.
@@ -233,6 +243,8 @@ impl Wallet {
             notes: Vec::new(),
             terminal_drain_mode: false,
             canonical_nullifiers: Default::default(),
+            canonical_leaf_len: 0,
+            canonical_nullifiers_known: false,
             speculative_nullifiers: Default::default(),
             canonical_next_shield_nonces: Default::default(),
             canonical_shield_outputs: Default::default(),
@@ -348,6 +360,8 @@ impl Wallet {
         // adds the pending quarantine. v1 files stay loadable below.
         s.push_str("version=2\n");
         s.push_str(&format!("network={}\nseed={}\nshield_nonce={}\n", self.network.tag_byte(), hex::encode(&self.seed), self.shield_nonce));
+        s.push_str(&format!("canonical_leaf_len={}\ncanon_nullifiers_known={}\n", self.canonical_leaf_len, self.canonical_nullifiers_known as u8));
+        if !self.canonical_nullifiers.is_empty() { let mut blob = String::with_capacity(self.canonical_nullifiers.len()*64); for nf in &self.canonical_nullifiers { blob.push_str(&hex::encode(nf)); } s.push_str(&format!("canon_nullifiers={blob}\n")); }
         for l in &self.leaves { s.push_str(&format!("leaf={}\n", hex::encode(l))); }
         for n in &self.notes { note_line(&mut s, "note", n); }
         for l in &self.pending_leaves { s.push_str(&format!("pending_leaf={}\n", hex::encode(l))); }
@@ -396,6 +410,8 @@ impl Wallet {
         let mut speculative_shield_auths = std::collections::BTreeSet::new();
         let mut canonical_next_shield_nonces = std::collections::BTreeMap::new();
         let mut canonical_shield_outputs = std::collections::BTreeMap::new();
+        let (mut canonical_leaf_len, mut canon_known) = (0usize, None::<bool>);
+        let (mut canon_seen, mut canonical_nullifiers) = (false, std::collections::BTreeSet::new());
         for line in text.lines() {
             let (k, v) = line.split_once('=').ok_or("corrupt wallet line")?;
             match k {
@@ -417,11 +433,15 @@ impl Wallet {
                 // replaced by the next canonical sync).
                 "seen_nullifier" | "spec_nullifier" => { let b = hex::decode(v).map_err(|_| "bad seen nullifier")?; speculative_nullifiers.insert(<[u8; 32]>::try_from(&b[..]).map_err(|_| "bad seen nullifier")?); }
                 "seen_shield" | "spec_shield" => { speculative_shield_auths.insert(parse_acct_nonce(v, "seen shield")?); }
+                "canonical_leaf_len" => canonical_leaf_len = v.parse().map_err(|_| "bad canonical leaf len")?,
+                "canon_nullifiers_known" => canon_known = Some(match v { "0" => false, "1" => true, _ => return Err("bad canon_nullifiers_known flag".into()) }),
+                "canon_nullifiers" => { canon_seen = true; let b = hex::decode(v).map_err(|_| "bad canon nullifiers")?; if b.len() % 32 != 0 { return Err("bad canon nullifiers".into()); } for c in b.chunks_exact(32) { canonical_nullifiers.insert(<[u8; 32]>::try_from(c).map_err(|_| "bad canon nullifiers")?); } },
                 "next_shield_nonce" => { let (acct, next) = parse_acct_nonce(v, "next shield nonce")?; canonical_next_shield_nonces.insert(acct, next); }
                 "shield_output" => { let p: Vec<&str> = v.split(',').collect(); if p.len() != 4 { return Err("bad shield output".into()); } let acct_b = hex::decode(p[0]).map_err(|_| "bad shield output")?; let acct = <[u8; 33]>::try_from(&acct_b[..]).map_err(|_| "bad shield output")?; let nonce: u64 = p[1].parse().map_err(|_| "bad shield output")?; let c0 = hex::decode(p[2]).map_err(|_| "bad shield output")?; let c1 = hex::decode(p[3]).map_err(|_| "bad shield output")?; canonical_shield_outputs.insert((acct, nonce), [<[u8; 32]>::try_from(&c0[..]).map_err(|_| "bad shield output")?, <[u8; 32]>::try_from(&c1[..]).map_err(|_| "bad shield output")?]); }
                 _ => return Err(format!("unknown wallet key {k}")),
             }
         }
+        if canonical_leaf_len > leaves.len() { return Err("bad canonical leaf len".into()); }
         let terminal_drain_mode = (leaves.len() as u64) > NOTE_TREE_CAPACITY - 2;
         let mut seed_val = seed.ok_or("wallet missing seed")?;
         let w = Wallet {
@@ -431,7 +451,9 @@ impl Wallet {
             leaves,
             notes,
             terminal_drain_mode,
-            canonical_nullifiers: Default::default(),
+            canonical_nullifiers,
+            canonical_leaf_len,
+            canonical_nullifiers_known: canon_known.unwrap_or(canon_seen),
             speculative_nullifiers,
             canonical_next_shield_nonces,
             canonical_shield_outputs,
@@ -892,6 +914,7 @@ impl Wallet {
     /// Advance wallet state for a prepared transfer. Call only when
     /// the built transaction will be submitted; there is no reorg
     /// tracking in this first sender.
+    pub(crate) fn reindex_pending_after_leaves_growth(&mut self, old_len: usize) { if self.leaves.len() > old_len { let d = self.leaves.len() - old_len; for n in &mut self.pending_notes { n.leaf = n.leaf.saturating_add(d); } self.scan_root_cache = None; } }
     pub fn apply_prepared(&mut self, p: &Prepared) {
         self.record_seen_transfer(&p.pt);
         for &i in &p.spent { self.notes[i].spent = true; }
@@ -900,6 +923,7 @@ impl Wallet {
         if !terminal_drain {
             let first_leaf = self.leaves.len();
             for cm in &p.pt.statement.new_commitments { self.leaves.push(*cm); }
+            self.reindex_pending_after_leaves_growth(first_leaf);
             // own_notes are in output order, but only for outputs owned by
             // this wallet; recover their leaf indices from output position.
             let cms = p.pt.statement.new_commitments;
@@ -935,10 +959,9 @@ impl Wallet {
         Ok(s)
     }
     pub fn import_packet(&mut self, text: &str) -> SResult<()> {
-        let mut view = self.to_view_state()?;
+        let old_len = self.leaves.len(); let mut view = self.to_view_state()?;
         mastercoin_private_view::import_note_packet(&mut view, text, false)?;
-        self.apply_view_state(&view);
-        Ok(())
+        self.apply_view_state(&view); self.reindex_pending_after_leaves_growth(old_len); Ok(())
     }
 
     pub(crate) fn to_view_state(&self) -> SResult<mastercoin_private_view::PrivateViewState> {

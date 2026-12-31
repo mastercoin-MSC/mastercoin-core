@@ -857,7 +857,7 @@ impl Wallet {
         let pos1 = self.virtual_position(&cms[1]);
         let (first_leaf, already_in_tree, canonical_pair) = match (pos0, pos1) {
             (Some((p, _)), Some((q, _))) if p % 2 == 0 && q == p + 1 => {
-                (p, true, q < self.leaves.len())
+                (p, true, self.canonical_nullifiers_known && q < self.canonical_leaf_len)
             }
             (None, None) => (self.virtual_leaf_len(), false, false),
             _ => return Ok(0),
@@ -900,6 +900,7 @@ impl Wallet {
             return Ok(0);
         }
         self.record_seen_transfer(pt);
+        { let (sk2, pk2) = self.stark_keypair(); for n in self.notes.iter_mut().chain(self.pending_notes.iter_mut()) { if n.amount == 0 { continue; } let cm = OutputNoteWitness { amount: n.amount, pk_hash: pk2, salt: n.salt }.commitment(self.network, n.asset); let nf = hash_nullifier(self.network, &sk2, &cm).to_bytes(); if pt.statement.nullifiers.contains(&nf) { n.spent = true; } } }
         if terminal_drain {
             // Only canonical state may flip the wallet into drain mode;
             // a speculative scan records its nullifiers and stops.
@@ -1054,6 +1055,7 @@ impl Wallet {
             }
             self.canonical_shield_outputs.retain(|_, cms| present(cms));
         }
+        self.canonical_nullifiers_known = true;
         self.speculative_nullifiers.clear();
         self.speculative_shield_auths.clear();
         self.pending_leaves.clear();
@@ -1063,6 +1065,8 @@ impl Wallet {
             }
         }
         self.leaves = chain_leaves.to_vec();
+        self.canonical_leaf_len = self.leaves.len();
+        self.terminal_drain_mode = (self.leaves.len() as u64) > NOTE_TREE_CAPACITY - 2;
         let (sk, pk_hash) = self.stark_keypair();
         let mut pruned = 0usize;
         let mut newly_spent = 0usize;
