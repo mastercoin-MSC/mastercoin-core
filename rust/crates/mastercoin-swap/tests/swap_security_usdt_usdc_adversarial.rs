@@ -199,6 +199,9 @@ fn spawn_adversarial_evm(state: Arc<Mutex<AdversarialEvmState>>) -> MockRpcServe
                 hex::encode(&st.escrow_code)
             );
         }
+        if body.contains(r#""method":"eth_getTransactionReceipt""#) {
+            return r#"{"jsonrpc":"2.0","id":1,"result":null}"#.to_string();
+        }
         if body.contains(r#""method":"eth_getBlockByNumber""#) {
             return format!(
                 r#"{{"jsonrpc":"2.0","id":1,"result":{{"number":"0x{:x}","timestamp":"0x{:x}"}}}}"#,
