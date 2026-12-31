@@ -1419,6 +1419,11 @@ pub extern "C" fn wasm_signet_sign_send(params_json: *const c_char) -> *mut c_ch
     wasm_guard(|| signet_send::signet_sign_send_impl(read_c_str(params_json, "params_json")?))
 }
 
+#[no_mangle]
+pub extern "C" fn wasm_signet_wallet_addresses(params_json: *const c_char) -> *mut c_char {
+    wasm_guard(|| signet_send::signet_wallet_addresses_impl(read_c_str(params_json, "params_json")?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
