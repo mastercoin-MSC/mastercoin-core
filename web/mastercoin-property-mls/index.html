@@ -1,0 +1,335 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mastercoin Property Dossier &amp; Decentralized Open MLS</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="app-header">
+    <div class="header-inner">
+      <div>
+        <p class="eyebrow">Mastercoin Protocol · Bitcoin L1 DCAN (Type 200) · Zero External Dependencies</p>
+        <h1>Property Dossier &amp; Decentralized Open MLS</h1>
+        <p class="subtitle">Hard-partitioned PersonalRecord / PropertyAsset vault, RFC 9162 §2.1 Merkle proofs, Post-NAR 0% platform cut MLS, and exact BigInt 4-contingency atomic closing.</p>
+      </div>
+      <div class="header-badges">
+        <span class="badge badge-accent" id="hdrDcanBadge">DCAN 65B · Unsealed</span>
+        <span class="badge" id="hdrVaultBadge">Vault: Active</span>
+        <span class="badge" id="hdrScoreBadge">Health: 5000 bps (0%)</span>
+        <span class="badge badge-ok">MLS Cut: 0%</span>
+      </div>
+    </div>
+    <nav class="tab-bar" role="tablist" aria-label="Property MLS Workspace">
+      <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="panel-dossier" id="tab-dossier">1. Dossier &amp; Privacy Firewall</button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="panel-health" id="tab-health">2. Health &amp; Disaster Recovery</button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="panel-mls" id="tab-mls">3. Post-NAR Open MLS</button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="panel-closing" id="tab-closing">4. 4-Contingency Atomic Closing</button>
+    </nav>
+  </header>
+
+  <main class="app-main">
+    <div class="status-banner hidden" id="globalBanner" role="status" aria-live="polite"></div>
+
+    <!-- PANEL 1: DOSSIER & PRIVACY FIREWALL -->
+    <section class="tab-panel active" id="panel-dossier" role="tabpanel" aria-labelledby="tab-dossier">
+      <div class="grid-2">
+        <article class="card">
+          <h2>Vault Controls &amp; Add Dossier Event</h2>
+          <p class="muted">Scope is strictly derived from the 6 PersonalRecord and 9 PropertyAsset protocol kinds.</p>
+
+          <div class="control-row">
+            <label class="field">
+              <span>Vault Status</span>
+              <select id="vaultStatusSelect">
+                <option value="Active">Active</option>
+                <option value="Disputed">Disputed</option>
+                <option value="Split">Split</option>
+                <option value="Merged">Merged</option>
+                <option value="Cancelled">Cancelled</option>
+              </select>
+            </label>
+            <label class="field checkbox-field">
+              <input type="checkbox" id="legalHoldToggle">
+              <span>Active LegalHold (fail-closed zeroing &amp; transfer lock)</span>
+            </label>
+          </div>
+
+          <form id="addEventForm" class="stack">
+            <div class="control-row">
+              <label class="field">
+                <span>Event Kind (6 Personal / 9 Property)</span>
+                <select id="eventKindSelect"></select>
+              </label>
+              <label class="field">
+                <span>Event Title</span>
+                <input type="text" id="eventTitleInput" maxlength="120" placeholder="e.g. County Recorded Warranty Deed" required>
+              </label>
+            </div>
+
+            <div class="control-row">
+              <label class="field checkbox-field">
+                <input type="checkbox" id="eventVerifiedCheck" checked>
+                <span>Trusted Verifier Countersigned</span>
+              </label>
+              <label class="field">
+                <span>Verifier Role</span>
+                <select id="verifierRoleSelect"></select>
+              </label>
+            </div>
+
+            <div class="control-row">
+              <label class="field">
+                <span>Replacement Value (atomic, for DisasterInventorySnapshot)</span>
+                <input type="text" id="replacementValueInput" value="0" inputmode="numeric" pattern="[0-9]+">
+              </label>
+              <div class="field align-end">
+                <button type="submit" class="btn btn-primary">Append Signed Event</button>
+              </div>
+            </div>
+          </form>
+        </article>
+
+        <article class="card">
+          <h2>Bitcoin L1 DCAN Anchor (65 Bytes)</h2>
+          <p class="muted">Exact <code>DuctorL1Anchor</code> wire encoding (<code>AnyData</code> Type 200 · profile <code>mastercoin-property-dossier/v1</code>).</p>
+          <dl class="kv-grid" id="dcanSummary"></dl>
+          <label class="field">
+            <span>Canonical 65-Byte Hex Payload (130 hex chars)</span>
+            <pre class="code-box" id="dcanHexBox"></pre>
+          </label>
+          <div class="btn-row">
+            <button type="button" class="btn btn-secondary" id="exportUnderwritingBtn">Export &amp; Verify Underwriting Packet</button>
+            <button type="button" class="btn btn-secondary" id="exportCsvBtn">Generate Formula-Safe CSV</button>
+          </div>
+        </article>
+      </div>
+
+      <article class="card">
+        <div class="card-header-row">
+          <h2>Dossier Ledger (<span id="dossierCounts">0 events</span>)</h2>
+          <span class="muted">Hash-chained events partitioned by immutable scope</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Seq</th>
+                <th>Event ID</th>
+                <th>Scope</th>
+                <th>Kind</th>
+                <th>Title</th>
+                <th>Attestation</th>
+                <th>Chain Hash (prefix)</th>
+              </tr>
+            </thead>
+            <tbody id="dossierTableBody"></tbody>
+          </table>
+        </div>
+      </article>
+
+      <div class="grid-2">
+        <article class="card">
+          <h2>Underwriting Disclosure Packet (RFC 9162 Proofs)</h2>
+          <p class="muted">PersonalRecords and self-attested events are strictly excluded and verified offline against the 65B DCAN root.</p>
+          <pre class="code-box tall" id="underwritingOut">Click "Export &amp; Verify Underwriting Packet" to generate a selective disclosure packet.</pre>
+        </article>
+        <article class="card">
+          <h2>Formula-Safe RFC-4180 CSV Export</h2>
+          <p class="muted">Both headers and cells neutralize leading control chars and formula prefixes (<code>=</code>, <code>+</code>, <code>-</code>, <code>@</code>, <code>|</code>).</p>
+          <pre class="code-box tall" id="csvOut">Click "Generate Formula-Safe CSV" to preview escaped CSV output.</pre>
+        </article>
+      </div>
+    </section>
+
+    <!-- PANEL 2: HEALTH REPORT & DISASTER RECOVERY -->
+    <section class="tab-panel" id="panel-health" role="tabpanel" aria-labelledby="tab-health">
+      <div class="grid-2">
+        <article class="card">
+          <h2>Property Health Scorecard</h2>
+          <p class="muted">Base 5000 bps. Trusted-verifier PropertyAsset bonuses minus 1250 bps per verified InsuranceClaim. Tiers: 6000 (5%), 7500 (10%), 9000 (15%).</p>
+          <div class="gauge-wrap">
+            <div class="gauge-header">
+              <strong id="healthScoreBig">5000 / 10000 bps</strong>
+              <span class="badge badge-accent" id="healthDiscountPill">0% Discount (0 bps)</span>
+            </div>
+            <div class="gauge-track" aria-hidden="true">
+              <div class="gauge-fill" id="healthGaugeFill"></div>
+            </div>
+            <p class="muted" id="healthFreezeNote"></p>
+          </div>
+          <dl class="kv-grid" id="healthBreakdown"></dl>
+        </article>
+
+        <article class="card">
+          <h2>Pre-Loss Contents Manifest &amp; Guardian Recovery</h2>
+          <p class="muted">Verified <code>DisasterInventorySnapshot</code> manifest plus deduplicated M-of-N guardian recovery (max 16 guardians, owner excluded).</p>
+          <dl class="kv-grid" id="manifestSummary"></dl>
+
+          <hr class="divider">
+
+          <div class="control-row">
+            <label class="field">
+              <span>Recovery Threshold (M of 3 Guardians)</span>
+              <select id="guardianThresholdSelect">
+                <option value="1">1 of 3</option>
+                <option value="2" selected>2 of 3</option>
+                <option value="3">3 of 3</option>
+              </select>
+            </label>
+            <div class="field align-end">
+              <button type="button" class="btn btn-primary" id="testRecoveryBtn">Run Guardian Recovery</button>
+            </div>
+          </div>
+
+          <div class="checkbox-group" id="guardianChecklist"></div>
+          <pre class="code-box" id="recoveryOut">Select guardians and run recovery threshold test.</pre>
+        </article>
+      </div>
+
+      <article class="card">
+        <div class="card-header-row">
+          <div>
+            <h2>Privacy-Clean Home-Sale Dossier Transfer Preview</h2>
+            <p class="muted">Transfers 100% of verifier-countersigned PropertyAsset history with <code>lineageParentRoot</code> while stripping 100% of PersonalRecords and self-attested records.</p>
+          </div>
+          <div class="inline-controls">
+            <input type="text" id="transferVaultIdInput" value="vault-buyer-2026" maxlength="64" aria-label="Destination buyer vault ID">
+            <button type="button" class="btn btn-primary" id="previewTransferBtn">Preview Dossier Transfer</button>
+          </div>
+        </div>
+        <pre class="code-box tall" id="transferPreviewOut">Click "Preview Dossier Transfer" to inspect the buyer handoff dossier.</pre>
+      </article>
+    </section>
+
+    <!-- PANEL 3: POST-NAR OPEN MLS -->
+    <section class="tab-panel" id="panel-mls" role="tabpanel" aria-labelledby="tab-mls">
+      <div class="grid-2">
+        <article class="card">
+          <h2>1. Create PropertyVault-Bound MLS Listing (0% Cut)</h2>
+          <form id="listingForm" class="stack">
+            <div class="control-row">
+              <label class="field">
+                <span>Parcel ID</span>
+                <input type="text" id="parcelIdInput" value="APN-408-221-09" maxlength="64" required>
+              </label>
+              <label class="field">
+                <span>Geohash (4..12 base32)</span>
+                <input type="text" id="geohashInput" value="9q9hvu7" maxlength="12" required>
+              </label>
+            </div>
+            <div class="control-row">
+              <label class="field">
+                <span>Asking Price (atomic BigInt)</span>
+                <input type="text" id="askingPriceInput" value="50000000000" inputmode="numeric" required>
+              </label>
+              <label class="field">
+                <span>Listing Broker Fee (0..500 bps)</span>
+                <input type="number" id="listingBrokerBpsInput" min="0" max="500" step="1" value="250" required>
+              </label>
+            </div>
+            <button type="submit" class="btn btn-primary">Publish Signed MLS Listing</button>
+          </form>
+          <pre class="code-box" id="listingOut">No listing created yet.</pre>
+        </article>
+
+        <article class="card">
+          <h2>2. Dual-Signed Post-NAR Buyer-Broker Agreement</h2>
+          <form id="brokerAgreementForm" class="stack">
+            <div class="control-row">
+              <label class="field">
+                <span>Max Buyer-Broker Commission Cap (0..500 bps)</span>
+                <input type="number" id="maxBrokerCapInput" min="0" max="500" step="1" value="250" required>
+              </label>
+              <label class="field">
+                <span>Validity Window (Days, 1..365)</span>
+                <input type="number" id="agreementDaysInput" min="1" max="365" step="1" value="90" required>
+              </label>
+            </div>
+            <button type="submit" class="btn btn-primary">Sign Buyer-Broker Cap Agreement</button>
+          </form>
+          <pre class="code-box" id="brokerAgreementOut">No buyer-broker agreement signed yet.</pre>
+        </article>
+      </div>
+
+      <div class="grid-2">
+        <article class="card">
+          <h2>3. WoT-Gated Showing Pass (Max 7 Days)</h2>
+          <form id="showingPassForm" class="stack">
+            <div class="control-row">
+              <label class="field">
+                <span>Pass Window (Hours, 1..168)</span>
+                <input type="number" id="showingHoursInput" min="1" max="168" step="1" value="24" required>
+              </label>
+              <label class="field checkbox-field">
+                <input type="checkbox" id="visitorRevokedToggle">
+                <span>Simulate Visitor Revoked in WoT (rejects pass)</span>
+              </label>
+            </div>
+            <button type="submit" class="btn btn-secondary">Issue Signed Showing Pass</button>
+          </form>
+          <pre class="code-box" id="showingPassOut">Publish a listing to issue a WoT-verified showing pass.</pre>
+        </article>
+
+        <article class="card">
+          <h2>4. Submit Offer &amp; Lock Escrow Contract</h2>
+          <form id="offerForm" class="stack">
+            <div class="control-row">
+              <label class="field">
+                <span>Offer Price (atomic BigInt)</span>
+                <input type="text" id="offerPriceInput" value="50000000000" inputmode="numeric" required>
+              </label>
+              <label class="field">
+                <span>Earnest Money (atomic BigInt)</span>
+                <input type="text" id="earnestMoneyInput" value="1500000000" inputmode="numeric" required>
+              </label>
+            </div>
+            <div class="control-row">
+              <label class="field">
+                <span>Buyer Broker Fee (bps &lt;= agreement cap)</span>
+                <input type="number" id="offerBuyerBrokerBpsInput" min="0" max="500" step="1" value="200" required>
+              </label>
+              <label class="field">
+                <span>Title / Escrow Fee (0..300 bps)</span>
+                <input type="number" id="offerTitleBpsInput" min="0" max="300" step="1" value="100" required>
+              </label>
+            </div>
+            <button type="submit" class="btn btn-primary">Accept Offer &amp; Lock Escrow Contract</button>
+          </form>
+          <pre class="code-box" id="offerOut">Create listing + buyer-broker agreement, then lock escrow contract.</pre>
+        </article>
+      </div>
+    </section>
+
+    <!-- PANEL 4: 4-CONTINGENCY ATOMIC CLOSING -->
+    <section class="tab-panel" id="panel-closing" role="tabpanel" aria-labelledby="tab-closing">
+      <div class="grid-2">
+        <article class="card">
+          <h2>4-Contingency Role-Enforced Closing Gate</h2>
+          <p class="muted">Inspection, Appraisal, and Financing MUST be signed by Buyer; Title &amp; Lien MUST be signed by Escrow Arbiter. Unique signoff IDs &amp; strict deadline windows enforced.</p>
+          <div id="contingencyList" class="stack"></div>
+          <div class="btn-row">
+            <button type="button" class="btn btn-secondary" id="signAllValidBtn">Sign All 4 With Authorized Keys</button>
+            <button type="button" class="btn btn-danger" id="testWrongSignerBtn">Simulate Buyer Signing Title &amp; Lien (Must Fail)</button>
+          </div>
+          <pre class="code-box" id="gateStatusOut"></pre>
+        </article>
+
+        <article class="card">
+          <h2>Exact BigInt Closing Payout Split (0% MLS Cut)</h2>
+          <p class="muted">Zero JS float arithmetic. Strict conservation: <code>sellerNet + listingBroker + buyerBroker + titleFee === offerPrice</code>.</p>
+          <dl class="kv-grid" id="splitSummary"></dl>
+          <div class="btn-row">
+            <button type="button" class="btn btn-primary" id="finalizeClosingBtn">Finalize Atomic MLS Closing</button>
+          </div>
+          <pre class="code-box tall" id="settlementOut">Clear all 4 contingencies and click "Finalize Atomic MLS Closing".</pre>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
