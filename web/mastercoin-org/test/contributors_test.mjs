@@ -182,3 +182,9 @@ test("GitHub Pages configuration keeps the mastercoin.org custom domain", () => 
   assert.match(fs.readFileSync(path.join(PUBLIC_DIR, "download.html"), "utf8"),
     /http-equiv="refresh" content="0; url=https:\/\/github\.com\/mastercoin-MSC\/mastercoin-core\/releases"/);
 });
+
+test("homepage contributors section links to GitHub and Discord side by side", () => {
+  const contribute = indexHtml.match(/<section[^>]*id="contribute"[\s\S]*?<\/section>/);
+  assert.ok(contribute);
+  assert.match(contribute[0], /<a class="btn btn-secondary" href="https:\/\/github\.com\/mastercoin-MSC\/mastercoin-core">GitHub<\/a>\s*<a class="btn btn-secondary" href="https:\/\/discord\.gg\/MDj3gHpMA9" target="_blank" rel="noopener noreferrer">Discord<\/a>/);
+});
