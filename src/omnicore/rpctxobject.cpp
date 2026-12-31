@@ -6,6 +6,7 @@
 
 #include <omnicore/rpctxobject.h>
 
+#include <omnicore/coinscache.h>
 #include <omnicore/createtx.h>
 #include <omnicore/dbspinfo.h>
 #include <omnicore/dbstolist.h>
@@ -18,6 +19,8 @@
 #include <omnicore/omnicore.h>
 #include <omnicore/parsing.h>
 #include <omnicore/pending.h>
+#include <omnicore/privatetransfer.h>
+#include <omnicore/rules.h>
 #include <omnicore/script.h>
 #include <omnicore/sp.h>
 #include <omnicore/sto.h>
@@ -25,7 +28,10 @@
 #include <omnicore/utilsbitcoin.h>
 #include <omnicore/walletutils.h>
 
+#include <omnicore/validationinterface.h>
+
 #include <chainparams.h>
+#include <util/strencodings.h>
 #include <validation.h>
 #include <primitives/transaction.h>
 #include <sync.h>
@@ -78,6 +84,169 @@ int populateRPCTransactionObject(const uint256& txid, UniValue& txobj, const std
     }
 
     return populateRPCTransactionObject(*tx, {}, txobj, filterAddress, extendedDetails, extendedDetailsFilter, blockHeight, iWallet);
+}
+
+namespace {
+
+const char* ShieldedNetworkName(uint8_t network)
+{
+    switch (network) {
+        case 0: return "mainnet";
+        case 1: return "testnet";
+        case 2: return "signet";
+        case 3: return "regtest";
+    }
+    return "unknown";
+}
+
+const char* ShieldedModeName(uint8_t mode)
+{
+    switch (mode) {
+        case 0: return "transfer";
+        case 1: return "shield";
+        case 2: return "unshield";
+    }
+    return "unknown";
+}
+
+} // namespace
+
+bool populateRPCShieldedTransferObject(const CTransaction& tx, int blockHeight, int confirmations, bool valid, UniValue& txobj)
+{
+    PrivateTransferPublicInfo info;
+    if (!DecodePrivateTransferPublicInfo(tx, info)) {
+        return false;
+    }
+    txobj.pushKV("txid", tx.GetHash().GetHex());
+    txobj.pushKV("block", (int64_t)blockHeight);
+    txobj.pushKV("confirmations", (int64_t)confirmations);
+    txobj.pushKV("type", "Shielded Transfer (MCPT)");
+    txobj.pushKV("valid", valid);
+    txobj.pushKV("network", ShieldedNetworkName(info.network));
+    txobj.pushKV("network_id", (uint64_t)info.network);
+    txobj.pushKV("mode", ShieldedModeName(info.mode));
+    txobj.pushKV("mode_int", (uint64_t)info.mode);
+    txobj.pushKV("propertyid", (uint64_t)info.property_id);
+    txobj.pushKV("property", (uint64_t)info.property_id);
+    txobj.pushKV("delta", (uint64_t)info.delta);
+    txobj.pushKV("delta_amount", (uint64_t)info.delta);
+    if (info.has_bound_account) {
+        txobj.pushKV("bound_account", HexStr(info.bound_account));
+    } else {
+        txobj.pushKV("bound_account", UniValue());
+    }
+    txobj.pushKV("merkle_root", HexStr(info.merkle_root));
+    UniValue nullifiers(UniValue::VARR);
+    for (const auto& nf : info.nullifiers) nullifiers.push_back(HexStr(nf));
+    txobj.pushKV("nullifiers", nullifiers);
+    UniValue commitments(UniValue::VARR);
+    for (const auto& cm : info.new_commitments) commitments.push_back(HexStr(cm));
+    txobj.pushKV("new_commitments", commitments);
+    if (info.has_shield_auth) {
+        txobj.pushKV("shield_auth_pubkey", HexStr(info.shield_auth_pubkey));
+        txobj.pushKV("shield_authorization_pubkey", HexStr(info.shield_auth_pubkey));
+        txobj.pushKV("shield_auth_nonce", (uint64_t)info.shield_auth_nonce);
+        txobj.pushKV("shield_authorization_nonce", (uint64_t)info.shield_auth_nonce);
+    } else {
+        txobj.pushKV("shield_auth_pubkey", UniValue());
+        txobj.pushKV("shield_auth_nonce", UniValue());
+    }
+    txobj.pushKV("memo_len", (uint64_t)info.memo_len);
+    txobj.pushKV("memo_length", (uint64_t)info.memo_len);
+    txobj.pushKV("proof_len", (uint64_t)info.proof_len);
+    txobj.pushKV("proof_length", (uint64_t)info.proof_len);
+    return true;
+}
+
+bool IsRecordedShieldedCarrier(const CTransaction& tx, int recordedBlock)
+{
+    // Consensus only records carriers while the feature is live
+    // (ProcessTransaction gates on the same height); a carrier-shaped
+    // witness recorded before activation reached the transaction DB
+    // through another path and was never verified or applied.
+    if (!IsFeatureActivated(FEATURE_PRIVATE_TRANSFER, recordedBlock)) {
+        return false;
+    }
+    // A carrier is never recorded in the MPTX list; a listed tx is an
+    // Omni protocol transaction even if its witness looks MCPT-like.
+    if (pDbTransactionList != nullptr && pDbTransactionList->existsMPTX(tx.GetHash())) {
+        return false;
+    }
+    if (!IsPrivateTransferCarrier(tx)) {
+        return false;
+    }
+    if (pCoinsCache != nullptr) {
+        // Authoritative check, identical to the consensus gate: the
+        // persisted prevout of input 0 must be a P2TR output, so a
+        // P2WSH (or any non-P2TR) forged witness is refused. Fails
+        // closed when the prevout coin cannot be retrieved.
+        CCoinsViewCacheOnly view;
+        return HasPrivateTransferCarrier(view, tx);
+    }
+    // No coins cache (isolated unit tests): the exact canonical
+    // taproot script-path witness shape is the strongest available
+    // witness-only substitute for the P2TR prevout proof.
+    return HasCanonicalPrivateTransferWitness(tx);
+}
+
+int populateRPCShieldedTransferObject(const uint256& txid, UniValue& txobj)
+{
+    if (pDbTransaction == nullptr) {
+        return MP_TX_IS_NOT_OMNI_PROTOCOL;
+    }
+    CTransactionRef tx;
+    int blockHeight = 0;
+    if (!pDbTransaction->GetTransaction(txid, tx, blockHeight) || tx == nullptr) {
+        return MP_TX_IS_NOT_OMNI_PROTOCOL;
+    }
+    int recordedBlock = 0;
+    uint32_t posInBlock = 0;
+    bool valid = false;
+    if (!pDbTransaction->FetchTransactionRecord(txid, recordedBlock, posInBlock, valid)) {
+        return MP_TX_IS_NOT_OMNI_PROTOCOL;
+    }
+    if (!IsRecordedShieldedCarrier(*tx, recordedBlock)) {
+        return MP_TX_IS_NOT_OMNI_PROTOCOL;
+    }
+    blockHeight = recordedBlock;
+    int confirmations = 0;
+    if (omniValidationInterface) {
+        const bool fBlockInActiveChain = blockHeight > 0 && GetActiveChain()[blockHeight] != nullptr;
+        confirmations = GetTxConfirmations(blockHeight, GetHeight(), fBlockInActiveChain);
+    }
+    const bool decoded = populateRPCShieldedTransferObject(*tx, blockHeight, confirmations, valid, txobj);
+    if (!decoded) {
+        // Verified recorded carrier with a malformed wire: describe
+        // it minimally as invalid instead of failing, so listing and
+        // lookup agree on recorded carriers. No wire fields are
+        // reported, because none decoded.
+        txobj.pushKV("txid", txid.GetHex());
+        txobj.pushKV("block", (int64_t)blockHeight);
+        txobj.pushKV("confirmations", (int64_t)confirmations);
+        txobj.pushKV("type", "Shielded Transfer (MCPT)");
+        txobj.pushKV("valid", false);
+    }
+    txobj.pushKV("positioninblock", (uint64_t)posInBlock);
+    if (!decoded) {
+        txobj.pushKV("invalidreason", "Malformed shielded carrier (MCPT)");
+    } else if (!valid) {
+        txobj.pushKV("invalidreason", pDbTransaction->FetchInvalidReason(txid));
+    }
+    return 0;
+}
+
+int populateRPCExplorerTransactionObject(const uint256& txid, UniValue& txobj, interfaces::Wallet* iWallet)
+{
+    // Consensus handles a carrier before Omni payload parsing and
+    // never lists it as an MPTX, so the explorer must do the same:
+    // checking the Omni object first would let an unexecuted marker
+    // output hide an applied carrier or fail the lookup outright.
+    if (pDbTransactionList == nullptr || !pDbTransactionList->existsMPTX(txid)) {
+        if (populateRPCShieldedTransferObject(txid, txobj) == 0) {
+            return 0;
+        }
+    }
+    return populateRPCTransactionObject(txid, txobj, "", false, "", iWallet);
 }
 
 int populateRPCTransactionObject(const CTransaction& tx, std::vector<PrevTxsEntry> inputs, UniValue& txobj, const std::string& filterAddress, bool extendedDetails, const std::string& extendedDetailsFilter, int blockHeight, interfaces::Wallet* iWallet)
