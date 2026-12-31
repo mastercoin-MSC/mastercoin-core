@@ -16,6 +16,7 @@ import json
 import os
 import struct
 import sys
+import time
 import urllib.request
 import urllib.error
 
@@ -52,6 +53,34 @@ def parse_amount(value, field="amount"):
 
 def amount_str(value, field="amount"):
     return str(parse_amount(value, field))
+
+def _parse_block_height(value, field="block height"):
+    """Strict block height: only a non-negative int (no bool/float/str coercion)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise VerifyError(f"{field}: height must be a non-negative int, got {value!r}")
+    if value < 0:
+        raise VerifyError(f"{field}: negative height rejected: {value!r}")
+    return value
+
+def _effective_now(now_unix):
+    if now_unix is None:
+        return int(time.time())
+    if isinstance(now_unix, bool) or not isinstance(now_unix, int):
+        raise VerifyError(f"now_unix must be an int, got {now_unix!r}")
+    if now_unix < 0:
+        raise VerifyError(f"now_unix must be non-negative, got {now_unix!r}")
+    return now_unix
+
+def _check_freshness(expiry_unix, now_unix=None, field="expiry_unix"):
+    """Fail closed per L1-ANCHOR-SPEC MCPR1: expiry >= 1 and now <= expiry."""
+    if isinstance(expiry_unix, bool) or not isinstance(expiry_unix, int):
+        raise VerifyError(f"{field}: expiry must be an int, got {expiry_unix!r}")
+    if expiry_unix < 1:
+        raise VerifyError(f"{field}: expiry must be >= 1, got {expiry_unix!r}")
+    now = _effective_now(now_unix)
+    if now > expiry_unix:
+        raise VerifyError(f"reserve attestation expired at {expiry_unix} (now={now})")
+    return now
 
 def parse_decimal_to_base_units(text, decimals, field="amount"):
     """Parse a non-negative decimal string (no exponent, no float) to base units."""
@@ -298,9 +327,16 @@ def _tron_block_parts(block):
     if not isinstance(block, dict):
         raise VerifyError("tron raw block not an object")
     try:
-        return int(block["block_header"]["raw_data"]["number"]), block["blockID"], block["block_header"]["raw_data"].get("timestamp")
+        raw_data = block["block_header"]["raw_data"]
+        number = raw_data["number"]
+        block_id = block["blockID"]
+        timestamp = raw_data.get("timestamp")
     except Exception as exc:
         raise VerifyError(f"tron raw block shape invalid: {exc}") from exc
+    height = _parse_block_height(number, "tron block number")
+    if timestamp is not None and (isinstance(timestamp, bool) or not isinstance(timestamp, int)):
+        raise VerifyError(f"tron block timestamp must be an int, got {timestamp!r}")
+    return height, block_id, timestamp
 
 def parse_tron_raw(raw):
     _tron_surface_error(raw.get("total_supply_call"), "tron totalSupply call")
@@ -334,10 +370,11 @@ def parse_omni_raw(raw):
         raise VerifyError(f"omni raw property is {prop.get('propertyid')}, expected {OMNI_PROPERTY}")
     if prop.get("divisible") is not True:
         raise VerifyError("omni raw property 31 must be divisible (divisible must be true)")
+    height = _parse_block_height(height, "omni blockcount")
     if not isinstance(raw, dict) or raw.get("blockcount_after") is None:
         raise VerifyError("omni raw missing blockcount_after (tip must be rechecked after read)")
-    after = _rpc_result(raw, "blockcount_after")
-    if isinstance(after, bool) or int(after) != int(height):
+    after = _parse_block_height(_rpc_result(raw, "blockcount_after"), "omni blockcount_after")
+    if after != height:
         raise VerifyError("omni blockcount changed between reads (tip moved during read)")
     if raw.get("blockhash_after") is None:
         raise VerifyError("omni raw missing blockhash_after (block hash must be rechecked after read)")
@@ -355,9 +392,9 @@ def parse_omni_raw(raw):
         total = parse_decimal_to_base_units(total_raw, 8, "omni totaltokens")
     else:
         raise VerifyError("omni totaltokens: expected decimal string")
-    if total < 0 or int(height) < 0:
-        raise VerifyError("omni blockcount/total negative")
-    return {"chain": "omni", "block_height": int(height), "block_hash": block_hash,
+    if total < 0:
+        raise VerifyError("omni total negative")
+    return {"chain": "omni", "block_height": height, "block_hash": block_hash,
             "block_time": None, "total_supply_base_units": str(total)}
 
 def _b58decode(text):
@@ -492,7 +529,15 @@ def compare_published(leaves, published):
         chain = leaf["chain"]
         if chain not in vals:
             continue
+        # Chain provenance only for an actual READ pinned to a block; a NOT READ
+        # leaf keeps its truthful input/unavailable provenance.
+        is_read = isinstance(leaf.get("read_status"), dict) and leaf["read_status"].get("value") == "READ"
         chain_total = leaf["total_supply_base_units"]["value"]
+        chain_source = "chain" if is_read else "input"
+        if is_read and leaf["total_supply_base_units"].get("source") != "chain":
+            raise VerifyError(f"{chain}: READ leaf total must be labelled chain before comparison")
+        if not is_read and chain_total is not None:
+            raise VerifyError(f"{chain}: NOT READ leaf must have null total before comparison")
         pub_total = vals[chain].get("total_supply_base_units")
         if pub_total is not None:
             pub_total = amount_str(pub_total, "published total")
@@ -502,7 +547,7 @@ def compare_published(leaves, published):
             diff = str(int(chain_total) - int(pub_total))
         entry = {
             "chain": field(chain, "input"),
-            "chain_total_supply_base_units": field(chain_total, "chain"),
+            "chain_total_supply_base_units": field(chain_total, chain_source),
             "published_total_supply_base_units": field(pub_total, "tether-published"),
             "difference_base_units": field(diff, "tether-published"),
             "published_source_url": field((published or {}).get("source_url"), "tether-published"),
@@ -586,7 +631,7 @@ def read_tron(endpoint, height=None):
     for _attempt in range(MAX_READ_ATTEMPTS):
         block = _post_json(base + "/wallet/getnowblock", {})
         cur_height, _, _ = _tron_block_parts(block)
-        if height is not None and int(height) != cur_height:
+        if height is not None and _parse_block_height(height, "tron block height") != cur_height:
             raise VerifyError(f"tron historical refetch unsupported: requested height {height} but current tip is {cur_height}; triggerconstantcontract reads current state only, so current state cannot be compared to the recorded block")
         call = _post_json(base + "/wallet/triggerconstantcontract", {
             "owner_address": "T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb", "contract_address": TRON_USDT,
@@ -608,7 +653,7 @@ def read_tron_treasury(endpoint, addresses, height=None):
     for _attempt in range(MAX_READ_ATTEMPTS):
         block = _post_json(base + "/wallet/getnowblock", {})
         cur_height, _, _ = _tron_block_parts(block)
-        if height is not None and int(height) != cur_height:
+        if height is not None and _parse_block_height(height, "tron block height") != cur_height:
             raise VerifyError(f"tron historical refetch unsupported: requested height {height} but current tip is {cur_height}; triggerconstantcontract reads current state only")
         calls = []
         for addr in addresses:
@@ -633,8 +678,8 @@ def read_omni(endpoint, height=None):
     last_exc = None
     for _attempt in range(MAX_READ_ATTEMPTS):
         count = rpc("getblockcount", [])
-        h = int(count["result"])  # actual tip; never overwritten with a requested height
-        if height is not None and int(height) != h:
+        h = _parse_block_height(count.get("result") if isinstance(count, dict) else None, "omni blockcount")  # actual tip; never overwritten with a requested height
+        if height is not None and _parse_block_height(height, "omni block height") != h:
             raise VerifyError(f"omni historical refetch unsupported: requested height {height} but current tip is {h}; omni_getproperty reads current tip state only, so current state cannot be compared to the recorded block")
         raw = {"property": rpc("omni_getproperty", [OMNI_PROPERTY]),
                "blockcount": {"result": h},
@@ -654,15 +699,15 @@ def read_omni_treasury(endpoint, addresses, height=None):
         return _post_json(endpoint, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
     last_exc = None
     for _attempt in range(MAX_READ_ATTEMPTS):
-        h = int(rpc("getblockcount", [])["result"])
-        if height is not None and int(height) != h:
+        h = _parse_block_height(rpc("getblockcount", []).get("result"), "omni blockcount")
+        if height is not None and _parse_block_height(height, "omni block height") != h:
             raise VerifyError(f"omni historical refetch unsupported: requested height {height} but current tip is {h}; omni_getbalance reads current tip state only")
         hash_before = rpc("getblockhash", [h])["result"]
         calls = []
         for addr in addresses:
             validate_address("omni", addr)
             calls.append({"address": addr, "response": rpc("omni_getbalance", [addr, OMNI_PROPERTY])})
-        h_after = int(rpc("getblockcount", [])["result"])
+        h_after = _parse_block_height(rpc("getblockcount", []).get("result"), "omni blockcount_after")
         if h_after != h:
             last_exc = VerifyError("omni blockcount changed between reads (tip moved during read)")
             continue
@@ -830,7 +875,7 @@ def validate_claim(claim):
     _bounds = {"property_id": (1, (1 << 32) - 1), "epoch": (1, _U64),
                "l1_circulating_atomic": (0, _U64), "l2_shielded_locked_atomic": (0, _U64),
                "offchain_reserves_atomic": (0, _U64), "timestamp_unix": (0, _U64),
-               "expiry_unix": (0, (1 << 48) - 1)}
+               "expiry_unix": (1, (1 << 48) - 1)}
     for _k, (_lo, _hi) in _bounds.items():
         _v = claim.get(_k)
         if not isinstance(_v, int) or isinstance(_v, bool): raise VerifyError(f"{_k} must be int")
@@ -863,7 +908,7 @@ def encode_mcpr1(claim, digest: bytes) -> bytes:
     assert len(out) == 72
     return out
 
-def decode_mcpr1(data: bytes):
+def decode_mcpr1(data: bytes, now_unix=None):
     if len(data) != 72 or data[:5] != b"MCPR1" or data[5] != 1:
         raise VerifyError("invalid MCPR1 payload")
     d = {"property_id": struct.unpack(">I", data[6:10])[0], "epoch": struct.unpack(">Q", data[10:18])[0],
@@ -871,7 +916,9 @@ def decode_mcpr1(data: bytes):
          "offchain_reserves_atomic": struct.unpack(">Q", data[26:34])[0],
          "expiry_unix": struct.unpack(">Q", b"\x00\x00" + data[34:40])[0],
          "attestation_digest": data[40:72].hex()}
-    if d["expiry_unix"] == 0: raise VerifyError("MCPR1 expiry_unix must be non-zero")
+    if d["expiry_unix"] < 1: raise VerifyError("MCPR1 expiry_unix must be >= 1")
+    if now_unix is not None:
+        _check_freshness(d["expiry_unix"], now_unix)
     if d["property_id"] < 1 or d["epoch"] < 1: raise VerifyError("MCPR1 property/epoch <1")
     if d["offchain_reserves_atomic"] < d["l1_circulating_atomic"]: raise VerifyError("MCPR1 solvency violation")
     if d["attestation_digest"] == "0" * 64: raise VerifyError("MCPR1 digest zero")
@@ -956,7 +1003,7 @@ def _check_attestation_anchor_fields(att, digest: bytes) -> bytes:
             raise VerifyError("attestation mcpr1_class_c_script_hex mismatch vs recomputed MCPR1 from attestation")
     return expected
 
-def verify_attestation(att, snapshot_bytes: bytes):
+def verify_attestation(att, snapshot_bytes: bytes, now_unix=None):
     if not isinstance(att, dict):
         raise VerifyError("attestation must be a JSON object")
     try:
@@ -964,6 +1011,7 @@ def verify_attestation(att, snapshot_bytes: bytes):
     except KeyError as exc:
         raise VerifyError(f"attestation missing claim field {exc}") from exc
     validate_claim(claim)
+    _check_freshness(claim["expiry_unix"], now_unix)
     # Canonical (decoded-byte) key comparison, defence in depth beside validate_claim.
     if bytes.fromhex(claim["issuer_pubkey"]) == bytes.fromhex(claim["auditor_pubkey"]):
         raise VerifyError("issuer and auditor keys must differ")
@@ -1065,11 +1113,19 @@ def _verify_published(snapshot, leaves):
         if not isinstance(e, dict) or set(e.keys()) != {"chain","chain_total_supply_base_units","published_total_supply_base_units","difference_base_units","published_source_url","published_retrieved_at","label"}:
             raise VerifyError("published_comparison entry has unexpected/missing fields")
         for n in ("chain","chain_total_supply_base_units","published_total_supply_base_units","difference_base_units","published_source_url","published_retrieved_at","label"): _check_field(e, n)
-        if e["chain"]["source"] != "input" or e["chain_total_supply_base_units"]["source"] != "chain" or e["published_total_supply_base_units"]["source"] != "tether-published" or e["difference_base_units"]["source"] != "tether-published" or e["published_source_url"]["source"] != "tether-published" or e["published_retrieved_at"]["source"] != "tether-published" or e["label"]["source"] != "input":
+        if e["chain"]["source"] != "input" or e["published_total_supply_base_units"]["source"] != "tether-published" or e["difference_base_units"]["source"] != "tether-published" or e["published_source_url"]["source"] != "tether-published" or e["published_retrieved_at"]["source"] != "tether-published" or e["label"]["source"] != "input":
             raise VerifyError("published_comparison source labels invalid")
         chain = e["chain"]["value"]; order.append(chain)
         if chain not in by_chain or chain in seen: raise VerifyError(f"published_comparison unknown/duplicate chain {chain!r}")
         seen.add(chain)
+        # Chain provenance requires a corresponding READ leaf pinned to a block.
+        leaf_for_chain = by_chain[chain]
+        is_read = isinstance(leaf_for_chain.get("read_status"), dict) and leaf_for_chain["read_status"].get("value") == "READ"
+        expected_chain_source = "chain" if is_read else "input"
+        if e["chain_total_supply_base_units"]["source"] == "chain" and not is_read:
+            raise VerifyError(f"published_comparison claims chain provenance for {chain} without a corresponding READ leaf")
+        if e["chain_total_supply_base_units"]["source"] != expected_chain_source:
+            raise VerifyError(f"published_comparison chain_total source for {chain} must be {expected_chain_source!r} (leaf is {'READ' if is_read else 'NOT READ'})")
         leaf_total = by_chain[chain]["total_supply_base_units"]["value"]
         if e["chain_total_supply_base_units"]["value"] != leaf_total: raise VerifyError(f"published_comparison chain_total mismatch for {chain}")
         pub = e["published_total_supply_base_units"]["value"]
@@ -1093,7 +1149,7 @@ def _is_valid_block_hash(v):
     h = v[2:] if v.lower().startswith("0x") else v
     return len(h) == 64 and all(c in "0123456789abcdefABCDEF" for c in h)
 
-def verify_snapshot(snapshot, raw_by_ref: dict, attestation=None, anchor_bytes=None, tx_bytes=None):
+def verify_snapshot(snapshot, raw_by_ref: dict, attestation=None, anchor_bytes=None, tx_bytes=None, now_unix=None):
     if not isinstance(snapshot, dict): raise VerifyError("snapshot must be a JSON object")
     if not isinstance(raw_by_ref, dict): raise VerifyError("raw responses must be a JSON object")
     if attestation is not None and not isinstance(attestation, dict): raise VerifyError("attestation must be a JSON object")
@@ -1222,20 +1278,21 @@ def verify_snapshot(snapshot, raw_by_ref: dict, attestation=None, anchor_bytes=N
             raise VerifyError(f"{leaf['chain']}: read_status must be READ or NOT READ")
     if merkle_root(leaves) != snapshot.get("merkle_root"): raise VerifyError("Merkle root mismatch (leaf tampered/added/removed?)")
     _verify_published(snapshot, leaves)
+    effective_now = _effective_now(now_unix)
     digest = None; decoded_anchor = None; expected_anchor = None
     if anchor_bytes is not None:
-        decoded_anchor = decode_mcpr1(bytes(anchor_bytes))
+        decoded_anchor = decode_mcpr1(bytes(anchor_bytes), now_unix=effective_now)
     if attestation is not None:
         _require_hex32(attestation.get("attestation_digest"), "attestation_digest")
         if not _hex_bytes_ok(attestation.get("issuer_sig"), 64) or not _hex_bytes_ok(attestation.get("auditor_sig"), 64): raise VerifyError("attestation signatures must be exact 64-byte hex")
-        digest = verify_attestation(attestation, canonical_bytes(snapshot))
+        digest = verify_attestation(attestation, canonical_bytes(snapshot), now_unix=effective_now)
         # Always recompute the expected MCPR1; never trust supplied anchor bytes.
         expected_anchor = _check_attestation_anchor_fields(attestation, digest)
         if anchor_bytes is not None and bytes(anchor_bytes) != expected_anchor:
             raise VerifyError("anchor bytes mismatch vs recomputed MCPR1 from attestation")
     if tx_bytes is not None:
         payloads = _parse_tx_anchor_payloads(bytes(tx_bytes))
-        for _p in payloads: decode_mcpr1(_p)
+        for _p in payloads: decode_mcpr1(_p, now_unix=effective_now)
         _bound = expected_anchor if expected_anchor is not None else (bytes(anchor_bytes) if anchor_bytes is not None else None)
         if _bound is not None:
             for _p in payloads:
