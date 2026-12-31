@@ -1950,6 +1950,32 @@ impl L1BridgeWatcher {
                 };
                 let Some(stored) = stored else {
                     reorg_detected = true;
+                    if self.minted_txids.is_empty() && self.minted_heights.is_empty() {
+                        // No shielded credit exists to protect. Discard the
+                        // unverifiable history and rescan the affected blocks.
+                        let mut rescan_from = check_h;
+                        if let Some(&oldest) = self.block_hashes.keys().next() {
+                            rescan_from = rescan_from.min(oldest);
+                        }
+                        // If this walk already rolled back orphaned blocks and
+                        // check_h was never tracked, the cursor is already just
+                        // below the blocks that must be rescanned.
+                        let already_rewound = walked > 1
+                            && !self.block_hashes.contains_key(&check_h)
+                            && self.last_scanned_height == Some(check_h)
+                            && rescan_from == check_h;
+                        if !already_rewound {
+                            let rewound = rescan_from.checked_sub(1);
+                            self.last_scanned_height = match (self.last_scanned_height, rewound) {
+                                (Some(c), Some(r)) => Some(c.min(r)),
+                                (_, None) => None,
+                                (None, _) => None,
+                            };
+                        }
+                        self.block_hashes.clear();
+                        self.save_state()?;
+                        break;
+                    }
                     let had_minted =
                         !self.minted_txids.is_empty() || !self.minted_heights.is_empty();
                     self.fail_closed_unverifiable_reorg();

@@ -585,3 +585,59 @@ fn clearing_without_common_ancestor_rescans_replacement_blocks() {
     assert_eq!(s._pool.state.lock().unwrap().notes.len(), 1);
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn reorg_of_first_scanned_block_without_mints_rescans_replacement() {
+    let s = setup(1, 300);
+    s.node.set_deposit_height(999);
+    let path = temp_state("zero-mint-reorg");
+    let mut w = L1BridgeWatcher::new(
+        OmniRpcClient::new(s.node.addr.clone()),
+        s.watcher.pool_addr.clone(),
+        s.watcher.pool_admin_token_hex.clone(),
+        PEG_ADDR,
+        &[BTC_ASSET_ID],
+        1,
+    ).with_state_file(&path).unwrap();
+    assert_eq!(w.scan_and_mint_pegins(300).unwrap(), (0, false));
+    drop(w);
+
+    s.node.fork_from(300);
+    let mut w = load(&s, &path, 1);
+    assert_eq!(w.scan_and_mint_pegins(300).unwrap(), (0, true));
+    assert_eq!(w.last_scanned_height, Some(300));
+    assert_eq!(w.block_hashes.get(&300), Some(&block_hash(300, 300)));
+
+    s.node.set_tip(301);
+    s.node.set_deposit_height(301);
+    s.node.fork_from(302);
+    // Block 300 returned to its original hash; recover and mint block 301.
+    let (minted, reorg) = w.scan_and_mint_pegins(300).unwrap();
+    assert_eq!(minted, 1);
+    assert!(reorg);
+    assert_eq!(w.scan_and_mint_pegins(300).unwrap(), (0, false));
+    assert!(!load(&s, &path, 1).payouts_halted());
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn missing_hash_without_mints_rescans_the_cursor_block() {
+    let s = setup(1, 300);
+    s.node.set_deposit_height(999);
+    let mut w = L1BridgeWatcher::new(
+        OmniRpcClient::new(s.node.addr.clone()),
+        s.watcher.pool_addr.clone(),
+        s.watcher.pool_admin_token_hex.clone(),
+        PEG_ADDR,
+        &[BTC_ASSET_ID],
+        1,
+    );
+    w.register_btc_deposit_address(
+        BTC_DEPOSIT_ADDR,
+        s.watcher.btc_deposit_intents.get(BTC_DEPOSIT_ADDR).unwrap().clone(),
+    );
+    w.last_scanned_height = Some(300);
+    s.node.set_deposit_height(300);
+    assert_eq!(w.scan_and_mint_pegins(300).unwrap(), (1, true));
+    assert_eq!(w.scan_and_mint_pegins(300).unwrap(), (0, false));
+}
