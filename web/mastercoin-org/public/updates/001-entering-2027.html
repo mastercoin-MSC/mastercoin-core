@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en" id="top">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<script src="/updates/theme.js"></script>
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#002D69">
+<meta name="referrer" content="no-referrer">
+<meta name="description" content="Why Mastercoin came back, what has shipped, what we are working on now, and what we hope to do in 2027.">
+<title>Mastercoin enters 2027 — Mastercoin</title>
+<link rel="canonical" href="https://mastercoin.org/updates/001-entering-2027.html">
+<link rel="alternate" type="application/atom+xml" title="Mastercoin Updates" href="/updates/feed.xml">
+<link rel="stylesheet" href="/styles.css?v=20261230g">
+<link rel="stylesheet" href="/updates/updates.css">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+</head>
+<body>
+<header class="nav-wrap">
+<div class="container">
+<nav class="nav" aria-label="Primary navigation">
+<a class="brand" href="/"><span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="34" height="34"></span><span>Mastercoin</span></a>
+<div class="nav-links updates-nav">
+<a href="/">Overview</a>
+<a href="/updates/">Updates</a>
+<a href="/contributors.html">Contributors</a>
+<a href="https://github.com/mastercoin-MSC/mastercoin-core">GitHub</a>
+</div>
+<div class="nav-actions">
+<button type="button" class="icon-btn" id="btn-theme" aria-label="Switch color theme" title="Switch color theme">
+<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2.5v2M12 19.5v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2.5 12h2M19.5 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path></svg>
+</button>
+</div>
+</nav>
+</div>
+</header>
+<main class="container">
+<div class="updates-wrap">
+<article class="updates">
+<p class="updates-back"><a href="/updates/">← All updates</a></p>
+<h1>Mastercoin enters 2027</h1>
+<p class="updates-byline">Post · Antony Vo · <time datetime="2026-12-31T00:00:00-05:00">31 December 2026</time></p>
+<p>Happy New Year. This is not a post about buying a token. Mastercoin is open-source infrastructure that anyone can run, inspect and change. MSC is a receipt. It is not required to run Mastercoin Core or to contribute, and we intend to remove the legacy Send-To-Owners fee in MSC that the protocol still carries.</p>
+<section id="revival" aria-labelledby="revival-h">
+<h2 id="revival-h">The revival</h2>
+<p>Mastercoin started on Bitcoin in 2013. The <a href="/archive/mastercoin-specification-v1.0-2013-07-31.txt">original specification</a> described a way to create and move assets on Bitcoin without a separate blockchain. I was a founding board member. The project later became Omni Layer, and other developers and maintainers carried it forward.</p>
+<p>Omni Core's last release was <a href="https://github.com/mastercoin-MSC/mastercoin-core/commit/9f4b286d04771ecfcc672fe5396bb3045909e4da">v0.12.0.1</a>, in February 2023. Every action takes a Bitcoin transaction, and when fees rose, users and issuers left (<a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/REVIVAL-ROADMAP.md">roadmap</a>). I want the software that records the existing balances to be maintained, and I want to see whether we can add privacy and protections against quantum computers while keeping Bitcoin as the base.</p>
+<p>I came back and have been building again for about five weeks. Mastercoin Core continues from that Omni Core release. We adopted a <a href="https://github.com/mastercoin-MSC/mastercoin-core/commit/ef52afb226103a2af3b3f971b71c0a2b1f7b7f6e">revival roadmap</a> on 11 December 2026.</p>
+</section>
+<section id="done" aria-labelledby="done-h">
+<h2 id="done-h">What's been done</h2>
+<ul>
+<li><strong>Mastercoin Core 24.1.0rc1.</strong> The node is based on Bitcoin Core 24.1 and is a release candidate. Its <a href="https://github.com/mastercoin-MSC/mastercoin-core">source code</a> is public, and we merged <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/release-notes/mastercoin-24.1.0-rc1.md">draft release notes</a> (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1112">#1112</a>). There is no 24.1.0rc1 tag yet, signed or unsigned, and no release has been published.</li>
+<li><strong>An experimental mainnet quantum-safe spend.</strong> On 27 December 2026, a Bitcoin spend authorized entirely by hash-based, post-quantum cryptography — no elliptic curves in the spend path — was carried as a Mastercoin transaction and confirmed in <a href="https://mempool.space/block/00000000000000000001fedb5793bd05cda55c1e2f0e6323c084bf9c9d757335">Bitcoin block 981,797</a>: <a href="https://mempool.space/tx/4164f23ff822136509cba0c4b0dd5d541c2c3d2040d6a549eb1d19ccff3db27a">4164f23ff822136509cba0c4b0dd5d541c2c3d2040d6a549eb1d19ccff3db27a</a>. It followed a <a href="https://mempool.space/signet/tx/bd21b7c1cb17739dc79219deefd34b71049f0cb3f6c7cfdf3fb247f6fee4d855">Signet rehearsal</a> the day before and used the tool added in <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/775">#775</a>. Both transactions moved only Bitcoin. The mainnet experiment used a setting of about 80 bits against forgery while unconfirmed, and paid to an ordinary Bitcoin address (<a href="https://github.com/mastercoin-MSC/mastercoin-core/issues/65#issuecomment-8113247676">record</a>).</li>
+<li><strong>Fixes sent upstream to Omni Core.</strong> Upstream Omni Core merged fixes from this revival, including checks on SendToMany amounts and payload limits (<a href="https://github.com/OmniLayer/omnicore/pull/1340">#1340</a>, <a href="https://github.com/OmniLayer/omnicore/pull/1341">#1341</a>), an NFT identifier serialization fix (<a href="https://github.com/OmniLayer/omnicore/pull/1346">#1346</a>), and a <a href="https://github.com/OmniLayer/omnicore/pull/1347">mainnet consensus checkpoint</a>. We also took fixes from upstream, such as making RPC calls wait for pending validation (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/763">#763</a>).</li>
+<li><strong>Signet sites and demos.</strong> The <a href="https://signet.mastercoin.org/">Signet verifier</a> and its <a href="https://github.com/mastercoin-MSC/mastercoin-core/tree/main/contrib/signet-verifier">source code</a> (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1088">#1088</a>) are public. After a test sweep found decoding errors, it gained decoders for all 26 active Omni transaction types (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1107">#1107</a>). You can get test coins from the <a href="https://faucet.mastercoin.org/">faucet</a>, try the <a href="https://wallet.mastercoin.org/">web wallet</a>, or look at the <a href="https://records-demo.mastercoin.org/">Record Vault demo</a>, which is a demonstration and not a live service.</li>
+<li><strong>Shielded transfers on Signet.</strong> On 24 December 2026, 0.10 test MSC was <a href="https://mempool.space/signet/tx/aac3787846d44b3000e371b4f4dd5490893eae98edaf72227e24f0db9db5d8d9">shielded</a>, 0.06 MSC of it was <a href="https://mempool.space/signet/tx/bd16d3aa3e99ecbf8533e8dd16e48349bbb892502e040d758cd8a407bb2e1dd3">transferred privately</a>, and that amount was <a href="https://mempool.space/signet/tx/4371e359309fb510c93acf448e145dc610d79f7c0ec0fec691852fe42faa7317">unshielded</a>. Shielded transfers are not live on mainnet.</li>
+<li><strong>A property ledger report.</strong> <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1129">#1129</a> added a tool that produces a reproducible report of an asset's ledger and exports its holders.</li>
+</ul>
+<p><strong>The new features are experimental, Signet only, and not audited. Don't use real funds.</strong> The mainnet transaction above was a single Bitcoin-only experiment. Mastercoin Core's recognition of Quantum-Safe Bitcoin scripts is switched off on mainnet (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/52">#52</a>), and pegged assets are not activated there either.</p>
+</section>
+<section id="people" aria-labelledby="people-h">
+<h2 id="people-h">The people</h2>
+<p>This work builds on that of the people who started Mastercoin in 2013, the people who maintained it as Omni Layer, and the people helping with the revival.</p>
+<ul>
+<li><strong>David Johnston and Bernardo Johnston.</strong> <a href="https://github.com/DavidAJohnston">David Johnston</a> designed and led our Quantum-Safe Bitcoin work, based on Avihu Levy's construction. <a href="https://github.com/profbernardoj">Bernardo Johnston</a> implemented it as the revival's first contributor (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/52">#52</a>) and carried out the <a href="https://github.com/mastercoin-MSC/mastercoin-core/issues/65#issuecomment-8113247676">mainnet spend</a>.</li>
+<li><strong><a href="https://github.com/dexX7">dexX7</a></strong> maintained Omni Core through its 2023 release. He <a href="https://github.com/mastercoin-MSC/mastercoin-core/issues/431#issuecomment-7960696226">diagnosed</a> our failing OmniJ tests, wrote the <a href="https://github.com/OmniLayer/omnicore/pull/1342">synchronization fix</a> we ported, and merged our recent changes into <a href="https://github.com/OmniLayer/omnicore/pull/1347">upstream Omni Core</a>.</li>
+<li><strong><a href="https://github.com/achamely">Adam Chamely</a></strong> built and maintained <a href="/contributors.html#achamely">OmniWallet and the services behind it</a>, and set up the tunnel that put our explorer, API and faucet on mastercoin.org (<a href="https://github.com/mastercoin-MSC/mastercoin-core/issues/65#issuecomment-7812257685">record</a>).</li>
+<li><strong><a href="https://github.com/hypothesis-next">hypothesis-next</a></strong> wrote <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/298">payload codecs</a> and fixed bugs in the shielded bridge (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/427">#427</a>), the indexer (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/404">#404</a>, <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/405">#405</a>) and the servers on macOS (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/406">#406</a>).</li>
+<li><strong>Community reviewers</strong> on Reddit led us to add <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/263">reference tests and timing fixes</a> and to fix a <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/265">timing side channel</a>.</li>
+</ul>
+<p><strong>The full record is in the <a href="/contributors.html">Hall of Contributors</a>.</strong> Thank you to everyone listed there.</p>
+</section>
+<section id="now" aria-labelledby="now-h">
+<h2 id="now-h">What we're doing right now and waiting on</h2>
+<ul>
+<li><strong>Full mainnet replay.</strong> We are replaying Bitcoin's history with two unmerged consensus fixes (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1061">#1061</a>, <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1062">#1062</a>), to compare our consensus state against Omni Core 0.12.0.1 (<a href="https://github.com/mastercoin-MSC/mastercoin-core/issues/425#issuecomment-8225587040">record</a>). If the replay matches, I will sign the 24.1.0rc1 tag.</li>
+<li><strong>Security fixes for shielding and swaps.</strong> Fixes for shielded deposits that a chain reorganization removes (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1045">#1045</a>), and for authenticating swaps and handling refunds (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1050">#1050</a>, <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1051">#1051</a>), are open and going through independent review. Some have gone back for further changes.</li>
+<li><strong>Signet home-services demo.</strong> Sending from the web wallet on Signet has landed (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1126">#1126</a>). The escrow (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1134">#1134</a>) and the title and warranty records (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1127">#1127</a>, <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1132">#1132</a>) are still in review.</li>
+<li><strong>Reserve and ledger verification tooling.</strong> The property ledger report has merged (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1129">#1129</a>). A tool for checking recorded liabilities against reserve commitments (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1133">#1133</a>) and tests comparing our RPC responses with Omni Core (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1131">#1131</a>) are still in progress.</li>
+<li><strong>Grant applications.</strong> We are preparing applications for grants to fund continued development.</li>
+</ul>
+</section>
+<section id="next" aria-labelledby="next-h">
+<h2 id="next-h">What we hope to achieve in 2027</h2>
+<p>These are goals, not promises, and we are not putting dates on them.</p>
+<ul>
+<li>Publish a signed 24.1.0rc1, with consensus checkpoints that operators can compare against Omni Core 0.12.0.1.</li>
+<li>Get an independent security audit.</li>
+<li>Bring shielded transfers from Signet to mainnet, only after that audit and the remaining safety work.</li>
+<li>Make swaps and wallets reliable enough for ordinary people to use.</li>
+<li>Bring in more contributors to build, test, document and review the software.</li>
+<li>Secure grants to pay for maintenance and auditing.</li>
+</ul>
+<p>If you want to help, start with the <a href="/contribute.html">contributing page</a> or the <a href="https://github.com/mastercoin-MSC/mastercoin-core/labels/good%20first%20issue">good first issues</a>.</p>
+</section>
+<p class="page-actions"><a href="/updates/">← All updates</a></p>
+</article>
+</div>
+</main>
+<footer>
+<div class="container updates-footer">
+<p>Open-source MIT software. Maintained fork of Omni Core on Bitcoin.</p>
+<nav aria-label="Footer"><a href="/">Home</a><a href="/updates/">Updates</a><a href="/updates/feed.xml">Atom feed</a><a href="/contributors.html">Hall of Contributors</a></nav>
+</div>
+</footer>
+</body>
+</html>
