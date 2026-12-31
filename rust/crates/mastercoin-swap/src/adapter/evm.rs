@@ -625,7 +625,7 @@ impl EvmAdapter {
         let rpc = self.rpc_client();
         let fail = |e: SwapError| SwapError::InvalidState(format!("EVM {action} payout eth_call dry-run failed before signing; secret not broadcast: {e}"));
         if p.asset == [0u8; 20] {
-            rpc.eth_call_from(&self.escrow, payout_addr, &[], block_tag).map(|_| ()).map_err(fail)
+            rpc.eth_call_from_with_value(&self.escrow, payout_addr, &[], p.amount_atomic, block_tag).map(|_| ()).map_err(fail)
         } else {
             let raw = rpc.eth_call_from(&self.escrow, &p.asset, &abi_encode_erc20_transfer(payout_addr, p.amount_atomic), block_tag).map_err(fail)?;
             decode_safe_erc20_return(&raw).map_err(fail)
@@ -964,6 +964,7 @@ impl EvmAdapter {
         explicit_nonce: Option<u64>,
     ) -> Result<(EvmLockHandle, CounterpartyJournalEnvelope), SwapError> {
         self.validate_params(p)?;
+        self.require_mainnet_escrow_pin("fund_counterparty_lock")?;
         // Fail closed on empty or mismatched escrow bytecode before sending lock() / ETH.
         self.verify_escrow_bytecode("latest")?;
         let (_, sender) = self.require_signer()?;
@@ -1199,6 +1200,7 @@ impl EvmAdapter {
     ) -> Result<VerifiedCounterpartyLock, SwapError> {
         let local_now_unix = validate_local_now_unix(local_now_unix)?;
         self.validate_params(p)?;
+        self.require_mainnet_escrow_pin("verify_lock_finalized_same_curve")?;
         let expected_claim = commitment_from_secp_point(expected_claim_pt)?;
         let expected_refund = commitment_from_secp_point(expected_refund_pt)?;
         if expected_claim != p.claim_commitment || expected_refund != p.refund_commitment {
@@ -1399,6 +1401,7 @@ impl EvmAdapter {
     pub(crate) fn claim_with_secret_s_b_at(&self, p: &EvmLockParams, h: &EvmLockHandle, s_b: &[u8; 32], to: Option<&str>, local_now_unix: u64) -> Result<String, SwapError> {
         let local_now_unix = validate_local_now_unix(local_now_unix)?;
         self.validate_params(p)?;
+        self.require_mainnet_escrow_pin("claim_with_secret_s_b")?;
         verify_secret_matches_commitment(s_b, &p.claim_commitment)?;
         let reconciled = self.reconcile_lock_handle(p, h)?;
         let h = &reconciled;
@@ -1426,6 +1429,7 @@ impl EvmAdapter {
     pub(crate) fn refund_with_secret_s_a_at(&self, p: &EvmLockParams, h: &EvmLockHandle, s_a: &[u8; 32], to: Option<&str>, local_now_unix: u64) -> Result<String, SwapError> {
         let local_now_unix = validate_local_now_unix(local_now_unix)?;
         self.validate_params(p)?;
+        self.require_mainnet_escrow_pin("refund_with_secret_s_a")?;
         verify_secret_matches_commitment(s_a, &p.refund_commitment)?;
         let reconciled = self.reconcile_lock_handle(p, h)?;
         let h = &reconciled;

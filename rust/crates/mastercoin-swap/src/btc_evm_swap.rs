@@ -1600,7 +1600,7 @@ pub fn btc_locker_extract_and_claim_evm(
         poll_interval,
         timeout,
         evm_payout_to,
-        system_local_now_unix()?,
+        system_local_now_unix,
     )
 }
 
@@ -1642,8 +1642,53 @@ pub fn btc_locker_extract_and_claim_evm_at_time(
         poll_interval,
         timeout,
         evm_payout_to,
-        local_now_unix,
+        move || Ok(local_now_unix),
     )
+}
+
+/// Sample `local_now_provider` only AFTER the BTC confirmation poll
+/// completes, so a long poll can neither stale-date the EVM claim
+/// freshness check nor bypass `t1` during an L2 stall.
+fn sample_local_now_after_poll<T, F>(poll: impl FnOnce() -> Result<T, SwapError>, local_now_provider: F) -> Result<(T, u64), SwapError>
+where
+    F: FnOnce() -> Result<u64, SwapError>,
+{
+    let polled = poll()?;
+    let local_now_unix = validate_local_now_unix(local_now_provider()?)?;
+    Ok((polled, local_now_unix))
+}
+
+#[cfg(test)]
+mod step4_clock_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[test]
+    fn neg2_part_a_clock_sampled_after_poll_not_before() {
+        let start = 1_800_000_000u64;
+        let clock = RefCell::new(start);
+        let order = RefCell::new(Vec::new());
+        let ((), now) = sample_local_now_after_poll(
+            || { order.borrow_mut().push("poll"); *clock.borrow_mut() = start + 400; Ok(()) },
+            || { order.borrow_mut().push("clock"); Ok(*clock.borrow()) },
+        ).unwrap();
+        assert_eq!(order.borrow().as_slice(), ["poll", "clock"]);
+        assert_eq!(now, start + 400, "fresh post-poll clock, not stale pre-poll");
+        assert!(ensure_finalized_timestamp_fresh(start + 400, now).is_ok());
+        assert!(ensure_finalized_timestamp_fresh(start + 400, start).is_err(), "stale clock would fail");
+    }
+
+    #[test]
+    fn neg2_part_b_clock_past_t1_after_poll_is_seen() {
+        let start = 1_800_000_000u64;
+        let t1 = start + 1_000;
+        let clock = RefCell::new(start);
+        let ((), now) = sample_local_now_after_poll(
+            || { *clock.borrow_mut() = t1 + 1; Ok(()) },
+            || Ok(*clock.borrow()),
+        ).unwrap();
+        assert!(now >= t1, "post-poll clock past t1 must be seen, stale {start} would bypass");
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1661,21 +1706,25 @@ fn btc_locker_extract_and_claim_evm_with_local_clock(
     poll_interval: Duration,
     timeout: Duration,
     evm_payout_to: Option<&str>,
-    local_now_unix: u64,
+    local_now_provider: impl FnOnce() -> Result<u64, SwapError>,
 ) -> Result<EvmClaimOutcome, SwapError> {
-    let local_now_unix = validate_local_now_unix(local_now_unix)?;
-    let secret = extract_secp_secret_from_confirmed_btc_claim(
-        btc_rpc,
-        btc_claim_txid,
-        btc_claim_block_hash,
-        &bundle.taproot_descriptor.output_xonly,
-        claim_sighash,
-        presig,
-        expected_t_pt,
-        &bundle.evm_params.claim_commitment,
-        min_btc_confs,
-        poll_interval,
-        timeout,
+    let (secret, local_now_unix) = sample_local_now_after_poll(
+        || {
+            extract_secp_secret_from_confirmed_btc_claim(
+                btc_rpc,
+                btc_claim_txid,
+                btc_claim_block_hash,
+                &bundle.taproot_descriptor.output_xonly,
+                claim_sighash,
+                presig,
+                expected_t_pt,
+                &bundle.evm_params.claim_commitment,
+                min_btc_confs,
+                poll_interval,
+                timeout,
+            )
+        },
+        local_now_provider,
     )?;
     let evm_claim_tx_hash = evm_adapter.claim_with_secret_s_b_at(
         &bundle.evm_params,

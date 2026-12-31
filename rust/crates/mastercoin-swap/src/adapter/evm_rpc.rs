@@ -663,7 +663,7 @@ impl EvmRpcClient {
         data: &[u8],
         block_tag: &str,
     ) -> Result<Vec<u8>, SwapError> {
-        self.eth_call_inner(None, to, data, block_tag)
+        self.eth_call_inner(None, to, data, None, block_tag)
     }
 
     /// `eth_call` with an explicit `from`, so a state-changing call can be
@@ -676,7 +676,18 @@ impl EvmRpcClient {
         data: &[u8],
         tag: &str,
     ) -> Result<Vec<u8>, SwapError> {
-        self.eth_call_inner(Some(from), to, data, tag)
+        self.eth_call_inner(Some(from), to, data, None, tag)
+    }
+
+    pub fn eth_call_from_with_value(
+        &self,
+        from: &[u8; 20],
+        to: &[u8; 20],
+        data: &[u8],
+        value: u128,
+        tag: &str,
+    ) -> Result<Vec<u8>, SwapError> {
+        self.eth_call_inner(Some(from), to, data, Some(value), tag)
     }
 
     fn eth_call_inner(
@@ -684,6 +695,7 @@ impl EvmRpcClient {
         from: Option<&[u8; 20]>,
         to: &[u8; 20],
         data: &[u8],
+        value: Option<u128>,
         block_tag: &str,
     ) -> Result<Vec<u8>, SwapError> {
         validate_block_tag(block_tag)?;
@@ -691,8 +703,12 @@ impl EvmRpcClient {
             Some(addr) => format!(r#""from":"0x{}", "#, hex::encode(addr)),
             None => String::new(),
         };
+        let value_field = match value {
+            Some(v) => format!(r#""value":"0x{v:x}","#),
+            None => String::new(),
+        };
         let params = format!(
-            r#"[{{{from_field}"to":"0x{}","data":"0x{}"}},"{block_tag}"]"#,
+            r#"[{{{from_field}{value_field}"to":"0x{}","data":"0x{}"}},"{block_tag}"]"#,
             hex::encode(to),
             hex::encode(data)
         );

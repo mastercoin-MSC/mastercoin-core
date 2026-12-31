@@ -697,12 +697,16 @@ fn attack_rt_c3_verify_lock_refuses_empty_or_unpinned_bytecode_and_short_mainnet
         escrow_hex: format!("0x{}", hex::encode(&escrow)),
     }));
     let srv = MockEvmServer::start(st.clone());
+    let probe = EvmAdapter::new(42161, srv.url.clone(), escrow).unwrap();
+    let escrow_code_hash = probe.verify_escrow_bytecode("safe").expect("code hash");
     let alice = EvmAdapter::new(42161, srv.url.clone(), escrow)
         .unwrap()
-        .with_signer_sk(depositor_sk);
+        .with_signer_sk(depositor_sk)
+        .with_expected_escrow_code_hash(escrow_code_hash);
     let bob = EvmAdapter::new(42161, srv.url.clone(), escrow)
         .unwrap()
-        .with_signer_sk(recipient_sk);
+        .with_signer_sk(recipient_sk)
+        .with_expected_escrow_code_hash(escrow_code_hash);
     let (handle, _env) = alice.fund_counterparty_lock(&params).expect("fund lock");
 
     // Positive control: the same lock verifies when the bytecode pin
@@ -874,12 +878,16 @@ fn attack_rt_c4_claim_and_refund_never_broadcast_secret_when_stage_or_timelock_u
         escrow_hex: format!("0x{}", hex::encode(&escrow)),
     }));
     let srv = MockEvmServer::start(st.clone());
+    let probe = EvmAdapter::new(42161, srv.url.clone(), escrow).unwrap();
+    let escrow_code_hash = probe.verify_escrow_bytecode("safe").expect("code hash");
     let alice = EvmAdapter::new(42161, srv.url.clone(), escrow)
         .unwrap()
-        .with_signer_sk(depositor_sk);
+        .with_signer_sk(depositor_sk)
+        .with_expected_escrow_code_hash(escrow_code_hash);
     let bob = EvmAdapter::new(42161, srv.url.clone(), escrow)
         .unwrap()
-        .with_signer_sk(recipient_sk);
+        .with_signer_sk(recipient_sk)
+        .with_expected_escrow_code_hash(escrow_code_hash);
     let broadcast_count = |st: &Arc<Mutex<MockEvmState>>| st.lock().unwrap().sent_txs.len();
     let set = |st: &Arc<Mutex<MockEvmState>>, stage: u8, ts: u64| {
         let mut s = st.lock().unwrap();
@@ -977,4 +985,57 @@ fn attack_rt_c4_claim_and_refund_never_broadcast_secret_when_stage_or_timelock_u
     let fallback_tuple = EvmSwapTuple { nonce: 42, ..tuple.clone() };
     assert_eq!(funded.swap_id, compute_evm_swap_id(42161, &escrow, &fallback_tuple));
     assert_eq!(funded.lock_block, 300_000_000);
+}
+
+#[test]
+fn neg3_mainnet_pin_enforced_on_claim_refund_fund_and_same_curve_verify() {
+    let depositor_sk = Scalar::from_be_bytes_mod_n(&sha256(b"alice-neg3-sk"));
+    let depositor_addr = commitment_from_secp_point(mul_g_ct(depositor_sk)).unwrap();
+    let recipient_sk = Scalar::from_be_bytes_mod_n(&sha256(b"bob-neg3-sk"));
+    let recipient_addr = commitment_from_secp_point(mul_g_ct(recipient_sk)).unwrap();
+    let escrow = [0xEE; 20];
+    let (secret_a, _, _) = generate_adaptor_secret();
+    let (secret_b, _, _) = generate_adaptor_secret();
+    let sa_be = secret_a.to_secp_scalar().to_be_bytes();
+    let sb_be = secret_b.to_secp_scalar().to_be_bytes();
+    let claim_pt = mul_g_ct(secret_b.to_secp_scalar());
+    let refund_pt = mul_g_ct(secret_a.to_secp_scalar());
+    let arb = chain_by_id(42161).unwrap();
+    let lock_unix = 1_750_000_000u64;
+    let (t0, t1) = timelocks_for(arb, lock_unix);
+    let params = EvmLockParams { chain_id: 42161, escrow, asset: ARBITRUM_ONE_USDT, amount_atomic: 1_000_000_000, monero_network: MoneroNetwork::Stagenet, xmr_amount_piconero: 500_000_000_000, depositor: depositor_addr, recipient: recipient_addr, claim_commitment: commitment_from_secp_point(claim_pt).unwrap(), refund_commitment: commitment_from_secp_point(refund_pt).unwrap(), t0, t1, quote_nonce: sha256(b"neg3-quote") };
+    let tuple = EvmSwapTuple { depositor: depositor_addr, recipient: recipient_addr, asset: params.asset, amount: params.amount_atomic, claim_commitment: params.claim_commitment, refund_commitment: params.refund_commitment, t0, t1, nonce: 9 };
+    let handle = EvmLockHandle { swap_id: compute_evm_swap_id(42161, &escrow, &tuple), nonce: 9, lock_tx_hash: format!("0x{}", "11".repeat(32)), lock_block: 300_000_000 };
+    let st = Arc::new(Mutex::new(MockEvmState { chain_id: 42161, block_number: 300_000_000, block_timestamp: lock_unix + 60, escrow_next_nonce: 9, stage: 2, escrow_code_hex: "0x6080604052".to_string(), revealed_secret: [0u8; 32], sent_txs: Vec::new(), dry_run_revert: false, receipt_mode: 0, escrow_hex: format!("0x{}", hex::encode(&escrow)) }));
+    let srv = MockEvmServer::start(st.clone());
+    let alice = EvmAdapter::new(42161, srv.url.clone(), escrow).unwrap().with_signer_sk(depositor_sk);
+    let bob = EvmAdapter::new(42161, srv.url.clone(), escrow).unwrap().with_signer_sk(recipient_sk);
+    for (name, err) in [
+        ("claim", bob.claim_with_secret_s_b_at_time(&params, &handle, &sb_be, None, t0).unwrap_err().to_string()),
+        ("refund", alice.refund_with_secret_s_a_at_time(&params, &handle, &sa_be, None, t1).unwrap_err().to_string()),
+        ("fund", alice.fund_counterparty_lock(&params).unwrap_err().to_string()),
+        ("same_curve", bob.verify_lock_finalized_same_curve_at_time(&params, &handle, claim_pt, refund_pt, 0, lock_unix + 60).unwrap_err().to_string()),
+    ] { assert!(err.contains("not pinned"), "{name} must enforce mainnet pin, got: {err}"); }
+    assert_eq!(st.lock().unwrap().sent_txs.len(), 0);
+}
+
+#[test]
+fn neg3_native_eth_dry_run_eth_call_carries_amount_value() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured = Arc::new(Mutex::new(String::new()));
+    let cap = captured.clone();
+    let srv = thread::spawn(move || {
+        if let Ok((mut s, _)) = listener.accept() {
+            let mut buf = [0u8; 8192];
+            let n = s.read(&mut buf).unwrap();
+            *cap.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).to_string();
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 39\r\nConnection: close\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x\"}");
+        }
+    });
+    let rpc = EvmRpcClient::new(format!("http://{addr}"));
+    rpc.eth_call_from_with_value(&[0xEE; 20], &[0x11; 20], &[], 1_000_000_000, "latest").expect("eth_call with value");
+    let _ = srv.join();
+    let body = captured.lock().unwrap().clone();
+    assert!(body.contains(r#""value":"0x3b9aca00""#), "native-ETH dry-run must carry amount_atomic as value, got: {body}");
 }
