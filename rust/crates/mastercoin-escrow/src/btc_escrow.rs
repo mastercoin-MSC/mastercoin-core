@@ -2007,6 +2007,32 @@ mod tests {
     }
 
     #[test]
+    fn clearing_revocation_without_authorization_rejected_even_after_escrow_id_recompute() {
+        let f = fixture(Network::Regtest);
+        let now = 1_700_000_000u64;
+        let trusted = vec![f.insurer.compressed_pubkey()];
+        // Arbiter-signed profile that itself records revoked=true.
+        let mut revoked_profile = surety(&f, 1_000_000, now - 10, now + 10_000);
+        revoked_profile.revoked = true;
+        revoked_profile.sign(&f.arbiter).unwrap();
+        assert!(verify_arbiter_surety(&revoked_profile, 100_000, now, 0, &trusted, &[]).is_err());
+        // Attack: clear the flag without re-signing, then recompute the
+        // local escrow_id so it matches the tampered profile.
+        let good = surety(&f, 1_000_000, now - 10, now + 10_000);
+        let mut escrow =
+            create_btc_escrow_with_surety(f.escrow.terms.clone(), good, &trusted, &[], now, 0).unwrap();
+        let mut cleared = revoked_profile;
+        cleared.revoked = false;
+        escrow.arbiter_surety_profile = Some(cleared);
+        escrow.escrow_id = recompute_escrow_id(&escrow);
+        assert_eq!(escrow.escrow_id, recompute_escrow_id(&escrow));
+        assert!(verify_stored_surety_signatures(&escrow).is_err());
+        assert!(reverify_stored_surety(&escrow, &trusted, &[], now, 0).is_err());
+        let arb = vec![f.arbiter.compressed_pubkey()];
+        assert!(ensure_surety_for_signers(&escrow, &arb, &trusted, &[], now).is_err());
+    }
+
+    #[test]
     fn stored_surety_signatures_verified_and_external_revocation_catches_deletion() {
         let f = fixture(Network::Regtest);
         let now = 1_700_000_000u64;

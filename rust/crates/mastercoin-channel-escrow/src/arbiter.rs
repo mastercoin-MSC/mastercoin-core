@@ -136,6 +136,9 @@ impl ArbiterSuretyProfile {
             }
         }
         payload.extend_from_slice(&self.attestation.signing_digest());
+        // The revoked flag is signed: clearing it without the arbiter's
+        // key (re-signing) invalidates the profile signature.
+        payload.push(self.revoked as u8);
         sha256_domain(ARBITER_PROFILE_DOMAIN, &payload)
     }
 
@@ -609,11 +612,12 @@ impl ArbiterRegistry {
             return Err(ChannelEscrowError::UntrustedInsurer);
         }
         revocation.verify(&profile)?;
+        // Revocation is derived from this signed revocation record
+        // (revoked_at), not from mutating the stored profile: the
+        // profile's `revoked` flag is covered by its own signature and
+        // the registry holds no arbiter key to re-sign it.
         self.revoked_at
             .insert(arbiter_id, revocation.revoked_at_unix);
-        if let Some(stored) = self.profiles.get_mut(&arbiter_id) {
-            stored.revoked = true;
-        }
         Ok(())
     }
 
@@ -628,10 +632,9 @@ impl ArbiterRegistry {
             return Err(ChannelEscrowError::ArbiterRevoked);
         }
         claim.verify()?;
+        // As in apply_revocation: revocation derives from revoked_at,
+        // never from an unsigned mutation of the signed profile.
         self.revoked_at.insert(arbiter_id, now_unix);
-        if let Some(stored) = self.profiles.get_mut(&arbiter_id) {
-            stored.revoked = true;
-        }
         Ok(())
     }
 

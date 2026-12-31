@@ -280,6 +280,58 @@ fn revoked_arbiter_rejected() {
 }
 
 #[test]
+fn clearing_signed_revoked_flag_without_resigning_is_rejected() {
+    // A profile the arbiter itself signed with revoked=true is revoked.
+    let arbiter = sk(33);
+    let insurer = sk(44);
+    let mut profile = issue_profile(
+        &arbiter,
+        &insurer,
+        10,
+        CEILING,
+        None,
+        [0x44; 32],
+        NOW - 100,
+        NOW + 10_000,
+    )
+    .unwrap();
+    profile.revoked = true;
+    profile.sign(&arbiter).unwrap();
+    assert_eq!(
+        verify_arbiter_eligible(&profile, AMOUNT, NOW).unwrap_err(),
+        ChannelEscrowError::ArbiterRevoked
+    );
+    // Clearing the flag without the arbiter's key (no re-sign) breaks
+    // the profile signature, which now covers `revoked`.
+    let mut cleared = profile.clone();
+    cleared.revoked = false;
+    assert!(cleared.verify_profile_signature().is_err());
+    assert!(verify_arbiter_eligible(&cleared, AMOUNT, NOW).is_err());
+    // A registry that applied a signed revocation still rejects a
+    // freshly presented copy whose signed flag reads revoked=false:
+    // revocation derives from the signed revocation, not the flag.
+    let mut fx = fixture();
+    let mut revocation = ArbiterRevocation {
+        arbiter_pubkey: fx.arbiter.compressed_pubkey(),
+        revoked_at_unix: NOW,
+        reason_code: 1,
+        signer_pubkey: fx.insurer.compressed_pubkey(),
+        signature: Vec::new(),
+    };
+    revocation.sign(&fx.insurer).unwrap();
+    fx.registry.apply_revocation(&revocation).unwrap();
+    let stored = fx.registry.get(&fx.arbiter.compressed_pubkey()).unwrap();
+    assert!(!stored.revoked);
+    assert!(stored.verify_profile_signature().is_ok());
+    assert_eq!(
+        fx.registry
+            .verify_registered_eligible(&fx.arbiter.compressed_pubkey(), AMOUNT, NOW)
+            .unwrap_err(),
+        ChannelEscrowError::ArbiterRevoked
+    );
+}
+
+#[test]
 fn double_release_replay_fails_closed() {
     let mut fx = fixture();
     let mut escrow = propose(&mut fx);

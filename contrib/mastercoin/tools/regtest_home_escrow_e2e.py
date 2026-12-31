@@ -446,7 +446,7 @@ def mint_surety(
     att_digest = hashlib.sha256(SURETY_DOMAIN + att_payload).digest()
     profile_payload = (
         bytes([1]) + arb_pk + (0).to_bytes(2, "big") + ceiling.to_bytes(8, "big")
-        + b"\x00" + att_digest
+        + b"\x00" + att_digest + (b"\x01" if revoked else b"\x00")
     )
     profile_digest = hashlib.sha256(PROFILE_DOMAIN + profile_payload).digest()
     return {
