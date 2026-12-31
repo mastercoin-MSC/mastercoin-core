@@ -1,531 +1,208 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" id="top">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <title>Mastercoin — Bitcoin's Original Token Protocol, Rebuilt for the Post-Quantum Era</title>
-  <meta name="description" content="Mastercoin (founded 2013, formerly Omni Layer) is Bitcoin's original token protocol — rebuilt with Omni v0.12.0.1 consensus parity, zero-dependency Rust tooling, unified msc1 addresses, and post-quantum security." />
-  <meta name="theme-color" content="#002D69" />
-  <meta name="referrer" content="no-referrer" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'" />
-    <meta property="og:type" content="website" />
-  <meta property="og:site_name" content="Mastercoin" />
-  <meta property="og:title" content="Mastercoin — Bitcoin's Original Token Protocol, Rebuilt for the Post-Quantum Era" />
-  <meta property="og:description" content="Founded 2013 on Bitcoin. Omni v0.12.0.1 consensus parity, zero-dependency Rust tooling, unified msc1 addresses, Plonky3 STARKs, and protocol-level custody safety." />
-  <meta property="og:image" content="https://mastercoin.org/logo-256.png" />
-  <meta name="twitter:card" content="summary" />
-  <link rel="apple-touch-icon" href="/logo-256.png" />
-  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
-  <link rel="stylesheet" href="/styles.css?v=20261230g" />
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self' https://signet-api.mastercoin.org https://mempool.space; object-src 'none'; base-uri 'none'; form-action 'none'">
+<script src="/theme-init.js"></script>
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#ffffff">
+<meta name="referrer" content="no-referrer">
+<meta name="description" content="Mastercoin is a protocol for issuing and transferring tokens on Bitcoin, begun in 2013 at the Exodus genesis, Bitcoin block 249,498.">
+<title>Mastercoin — a protocol on Bitcoin since 2013</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="stylesheet" href="/homepage.css">
 </head>
 <body>
-  <header class="nav-wrap">
-    <div class="container">
-      <nav class="nav" aria-label="Primary navigation">
-        <a class="brand" href="#top">
-          <span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="34" height="34" /></span>
-          <span>Mastercoin</span>
-        </a>
+<a class="skip" href="#main">Skip to content</a>
+<header class="topbar" id="topbar">
+ <div class="sheet top">
+  <a class="site" href="#top" aria-label="Mastercoin, back to top"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" class="brand-small" aria-hidden="true" focusable="false"><defs><radialGradient id="nav-coin-bg" cx="34%" cy="24%" r="82%" fx="30%" fy="20%"><stop offset="0%" stop-color="#0A9FE3"/><stop offset="48%" stop-color="#0066AC"/><stop offset="100%" stop-color="#002D69"/></radialGradient><linearGradient id="nav-rim-bevel" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#6DD5FA" stop-opacity="0.55"/><stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.08"/><stop offset="100%" stop-color="#001233" stop-opacity="0.55"/></linearGradient><linearGradient id="nav-emblem-white" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#FFFFFF"/><stop offset="100%" stop-color="#EAF4FC"/></linearGradient><filter id="nav-emblem-shadow" x="-15%" y="-15%" width="130%" height="130%"><feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#00183D" flood-opacity="0.32"/></filter></defs><circle cx="256" cy="256" r="244" fill="url(#nav-coin-bg)"/><circle cx="256" cy="256" r="242" fill="none" stroke="url(#nav-rim-bevel)" stroke-width="4"/><circle cx="256" cy="256" r="212" fill="none" stroke="url(#nav-emblem-white)" stroke-width="10" filter="url(#nav-emblem-shadow)"/><g fill="url(#nav-emblem-white)" filter="url(#nav-emblem-shadow)"><path d="M 206 134 L 104 336 L 178.68 318.82 A 84 84 0 0 1 238.54 203.84 Z"/><path d="M 306 134 L 273.46 203.84 A 84 84 0 0 1 333.32 318.82 L 408 336 Z"/><circle cx="256" cy="286" r="61"/></g></svg><span>Mastercoin</span></a>
+  <nav aria-label="Contents">
+   <ul>
+    <li><a href="#lookup">Lookup</a></li>
+    <li><a href="#history">History</a></li>
+    <li><a href="#status">Status</a></li>
+    <li><a href="#terms">Terms</a></li>
+    <li><a href="#sources">Sources</a></li>
+    <li><a href="#contribute">Contribute</a></li>
+    <li><a href="contributors.html">Contributors</a></li>
+   </ul>
+  </nav>
+  <div class="theme js-only" role="group" aria-label="Color theme">
+   <button type="button" data-theme-choice="light" aria-pressed="false">Light</button>
+   <button type="button" data-theme-choice="dark" aria-pressed="false">Dark</button>
+   <button type="button" data-theme-choice="auto" aria-pressed="true">Auto</button>
+  </div>
+ </div>
+</header>
 
-        <div class="nav-links">
-          <a href="#pillars">Protocol</a>
-          <a href="#economics">Fees &amp; MSC</a>
-          <a href="#architecture">Architecture</a>
-          <a href="#build">Build</a>
-          <a href="#status">Status</a>
-          <a href="#contribute">Contribute</a>
-        </div>
+<div class="sheet">
+<main id="main">
+ <div class="front">
+  <div class="mast">
+   <div class="mast-title">
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" class="brand-large" aria-hidden="true" focusable="false"><defs><radialGradient id="mast-coin-bg" cx="34%" cy="24%" r="82%" fx="30%" fy="20%"><stop offset="0%" stop-color="#0A9FE3"/><stop offset="48%" stop-color="#0066AC"/><stop offset="100%" stop-color="#002D69"/></radialGradient><linearGradient id="mast-rim-bevel" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#6DD5FA" stop-opacity="0.55"/><stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.08"/><stop offset="100%" stop-color="#001233" stop-opacity="0.55"/></linearGradient><linearGradient id="mast-emblem-white" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#FFFFFF"/><stop offset="100%" stop-color="#EAF4FC"/></linearGradient><filter id="mast-emblem-shadow" x="-15%" y="-15%" width="130%" height="130%"><feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#00183D" flood-opacity="0.32"/></filter></defs><circle cx="256" cy="256" r="244" fill="url(#mast-coin-bg)"/><circle cx="256" cy="256" r="242" fill="none" stroke="url(#mast-rim-bevel)" stroke-width="4"/><circle cx="256" cy="256" r="212" fill="none" stroke="url(#mast-emblem-white)" stroke-width="10" filter="url(#mast-emblem-shadow)"/><g fill="url(#mast-emblem-white)" filter="url(#mast-emblem-shadow)"><path d="M 206 134 L 104 336 L 178.68 318.82 A 84 84 0 0 1 238.54 203.84 Z"/><path d="M 306 134 L 273.46 203.84 A 84 84 0 0 1 333.32 318.82 L 408 336 Z"/><circle cx="256" cy="286" r="61"/></g></svg>
+    <h1>Mastercoin</h1>
+   </div>
+   <p class="genesis">
+    <span class="kicker">Exodus genesis</span>
+    <span class="number-row"><span class="block">249,498</span><button class="copy js-only" type="button" data-copy="249498" aria-label="Copy mainnet block 249498" title="Copy mainnet block 249498"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1"/><path d="M10.5 5.5v-3h-8v8h3"/></svg><span>Copy</span></button></span>
+    <span class="where">Bitcoin mainnet block, 2013</span>
+   </p>
+  </div>
+  <div class="front-lower">
+   <p class="lead">A protocol for issuing and transferring tokens on Bitcoin.</p>
+   <p class="front-copy">Every transfer on the layer settles in a standard Bitcoin transaction, which any node can replay from genesis.</p>
+  </div>
+  <div class="actions" aria-label="Mastercoin services and documentation">
+   <a class="btn primary" href="https://wallet.mastercoin.org/">Open web wallet <span class="arrow" aria-hidden="true">↗</span></a>
+   <a class="btn" href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/README.md">Documentation <span class="arrow" aria-hidden="true">↗</span></a>
+   <a class="btn" href="https://signet.mastercoin.org/">Signet verifier <span class="arrow" aria-hidden="true">↗</span></a>
+   <a class="btn" href="https://github.com/mastercoin-MSC/mastercoin-core">GitHub <span class="arrow" aria-hidden="true">↗</span></a>
+  </div>
+ </div>
 
-        <div class="nav-actions">
-          <button type="button" class="icon-btn" id="btn-theme" aria-label="Switch color theme" title="Switch color theme">
-            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <circle cx="12" cy="12" r="4"></circle>
-              <path d="M12 2.5v2M12 19.5v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2.5 12h2M19.5 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
-            </svg>
-          </button>
-          <a class="btn btn-primary btn-wallet-nav" href="https://wallet.mastercoin.org/" target="_blank" rel="noopener">Open Wallet</a>
-          <button type="button" class="icon-btn menu-toggle" id="btn-menu" aria-label="Toggle menu" aria-expanded="false" aria-controls="mobile-drawer">
-            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
-              <path d="M4 7h16M4 12h16M4 17h16"></path>
-            </svg>
-          </button>
-        </div>
-      </nav>
+<section id="lookup" aria-labelledby="lookup-h" class="js-only-section">
+ <div class="margin"><h2 id="lookup-h">Signet lookup</h2><p class="dated">Test network only</p></div>
+ <div class="content">
+  <form id="lookup-form" role="search" aria-label="Signet lookup" novalidate class="js-only">
+   <label class="lookup-label" for="lookup-input">Transaction ID, block height or address</label>
+   <div class="lookup-row">
+    <div class="lookup-input-wrap">
+     <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg>
+     <input id="lookup-input" name="q" type="search" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="2110" placeholder="Txid, block height or address" aria-describedby="lookup-help lookup-result">
+     <span id="lookup-kind" aria-hidden="true"></span>
     </div>
-    <div class="mobile-drawer" id="mobile-drawer">
-      <a href="#pillars">Protocol</a>
-      <a href="#economics">Fees &amp; MSC (#1)</a>
-      <a href="#architecture">Architecture</a>
-      <a href="#build">Developer Quickstart</a>
-      <a href="#status">Engineering Status</a>
-      <a href="#contribute">Contribute</a>
-      <a href="https://wallet.mastercoin.org/" target="_blank" rel="noopener">Open Web Wallet →</a>
-      <a href="https://signet.mastercoin.org/" target="_blank" rel="noopener">Live Signet Verifier →</a>
-    </div>
-  </header>
+    <button class="btn primary" id="lookup-submit" type="submit">Look up</button>
+   </div>
+  </form>
+  <p class="lookup-result" id="lookup-result" role="status" aria-live="polite"></p>
+  <p class="lookup-help" id="lookup-help">Transactions and addresses open in the <a href="https://signet.mastercoin.org/">Mastercoin signet verifier</a>. Block heights open on <a href="https://mempool.space/signet">mempool.space</a>, because the verifier has no block pages.</p>
+  <div class="lookup-example js-only">
+   <span>Examples:</span>
+   <button class="example" type="button" data-fill="dd24105981baf471eeab350c89e7235b8e7155157fdc97f60bbdf837d8f7cedb" title="dd24105981baf471eeab350c89e7235b8e7155157fdc97f60bbdf837d8f7cedb">dd24105981…f7cedb</button><button class="copy js-only" type="button" data-copy="dd24105981baf471eeab350c89e7235b8e7155157fdc97f60bbdf837d8f7cedb" aria-label="Copy example signet transaction ID" title="Copy example signet transaction ID"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1"/><path d="M10.5 5.5v-3h-8v8h3"/></svg><span>Copy</span></button>
+   
+   <button class="example" type="button" data-fill="tb1qdf3mjfsy9z2rjdn3p3szrcfwjg5w2k3ctxjxst" title="tb1qdf3mjfsy9z2rjdn3p3szrcfwjg5w2k3ctxjxst">tb1qdf3mjf…txjxst</button><button class="copy js-only" type="button" data-copy="tb1qdf3mjfsy9z2rjdn3p3szrcfwjg5w2k3ctxjxst" aria-label="Copy example signet address" title="Copy example signet address"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1"/><path d="M10.5 5.5v-3h-8v8h3"/></svg><span>Copy</span></button>
+  </div>
+  <div class="live-line js-only">
+   <button class="link-button" id="live-check" type="button">Check current signet height</button>
+   <span id="live-result" role="status" aria-live="polite"></span>
+  </div>
+  <noscript><p><a href="https://signet.mastercoin.org/">Open the signet verifier to search.</a></p></noscript>
+ </div>
+</section>
 
-  <main id="top">
-    <section class="hero">
-      <div class="container hero-grid">
-        <div>
-          <a class="live-pill" href="https://mempool.space/tx/4164f23ff822136509cba0c4b0dd5d541c2c3d2040d6a549eb1d19ccff3db27a" target="_blank" rel="noopener">
-            <span class="live-dot" aria-hidden="true"></span>
-            <span>MAINNET POST-QUANTUM SPEND CONFIRMED · BLOCK 981,797 →</span>
-          </a>
-          <h1 class="hero-h1">Private, Post-Quantum Bitcoin.<br /><span class="hero-accent">Zero Softfork. Zero Gas Token.</span></h1>
-          <p class="hero-lede">
-            Bitcoin's original 2013 token protocol—rebuilt for 2027. 100% Omni Core <code>v0.12.0.1</code> mainnet consensus parity underneath, paired with Signet-verified Plonky3 STARK shielded transfers, PQSB-SegWit vaults, and zero-dependency Rust tooling.
-          </p>
-          <div class="hero-cta">
-            <a class="btn btn-primary btn-lg" href="https://wallet.mastercoin.org/" target="_blank" rel="noopener">Launch Web Wallet →</a>
-            <a class="btn btn-secondary btn-lg" href="https://signet.mastercoin.org/" target="_blank" rel="noopener">Verify Live on Signet</a>
-          </div>
-          <div class="hero-links">
-            <span>MIT Licensed · Zero Custodians · 0 crates.io Deps</span>
-            <a href="integrate.html">Integrate (5 min)</a>
-            <a href="https://github.com/mastercoin-MSC/mastercoin-core" target="_blank" rel="noopener">GitHub</a>
-          </div>
-        </div>
+<section id="history" aria-labelledby="history-h">
+ <div class="margin"><h2 id="history-h">History</h2></div>
+ <div class="content">
+  <table role="table" class="data-table history-table">
+   <thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader">Period</th><th scope="col" role="columnheader">Record</th></tr></thead>
+   <tbody role="rowgroup">
+   <tr role="row"><th scope="row" role="rowheader" class="period">2012–2013</th><td role="cell">J.&nbsp;R. Willett publishes <cite>The Second Bitcoin Whitepaper</cite>.</td></tr>
+   <tr role="row" class="start"><th scope="row" role="rowheader" class="period">2013</th><td role="cell"><strong>Exodus genesis.</strong> Mastercoin began on Bitcoin at block&nbsp;249,498. Tokens have been issued and transferred on the layer since then.</td></tr>
+   <tr role="row"><th scope="row" role="rowheader" class="period">Later</th><td role="cell">Mastercoin was renamed <strong>Omni Layer</strong>. USDT began on this layer.</td></tr>
+   <tr role="row"><th scope="row" role="rowheader" class="period">Today</th><td role="cell"><strong>Mastercoin Core</strong> is a maintained fork of <a href="https://github.com/OmniLayer/omnicore">Omni Core</a>. It builds on the work of the Omni Layer developers and <a href="contributors.html">contributors</a>. Its design target is strict consensus compatibility with Omni&nbsp;v0.12.0.1. <button class="copy js-only" type="button" data-copy="v0.12.0.1" aria-label="Copy Omni version v0.12.0.1" title="Copy Omni version v0.12.0.1"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1"/><path d="M10.5 5.5v-3h-8v8h3"/></svg><span>Copy</span></button></td></tr>
+   </tbody>
+  </table>
+ </div>
+</section>
 
-        <aside class="sheet" aria-label="Interactive protocol wire inspector">
-          <div class="inspector-head">
-            <span class="inspector-title">Protocol Wire Inspector</span>
-            <div class="seg" role="tablist" aria-label="Inspectable artifacts">
-              <button type="button" role="tab" aria-selected="true" data-mode="msc1">msc1</button>
-              <button type="button" role="tab" aria-selected="false" data-mode="opret">Class C</button>
-              <button type="button" role="tab" aria-selected="false" data-mode="pq">PQ</button>
-              <button type="button" role="tab" aria-selected="false" data-mode="safety">Vaults</button>
-            </div>
-          </div>
-          <div class="inspector-body">
-            <div class="wire-box" id="insp-wire"></div>
-            <div class="slice-row" id="insp-slices"></div>
-            <div class="slice-detail" id="insp-detail"></div>
-          </div>
-        </aside>
+<section id="status" aria-labelledby="status-h">
+      <div class="margin">
+        <h2 id="status-h">Status</h2>
+        <p class="dated">As of <time datetime="2026-12-30">30 December 2026</time></p>
+      </div>
+      <div class="content">
+        <p class="prose reading status-intro">Only the features marked <em>live</em> are available on Bitcoin mainnet. A demonstration, on mainnet or on a test network, does not mean a feature has been released.</p>
+        <table role="table" class="data-table status-table">
+          <thead role="rowgroup">
+            <tr role="row"><th scope="col" role="columnheader">Status</th><th scope="col" role="columnheader">Feature or release</th></tr>
+          </thead>
+          <tbody role="rowgroup">
+            <tr role="row">
+              <td class="status-cell" role="cell"><span class="status live">Live</span></td>
+              <th scope="row" role="rowheader"><span class="title">Issuing and transferring tokens</span><span class="desc">On Bitcoin since 2013.</span></th>
+            </tr>
+            <tr role="row">
+              <td class="status-cell" role="cell"><span class="status demo">Demonstrated</span></td>
+              <th scope="row" role="rowheader"><span class="title">First quantum-safe Bitcoin spend</span><span class="desc">Recorded on Bitcoin mainnet in block&nbsp;981,797 (QSB). <button class="copy js-only" type="button" data-copy="981797" aria-label="Copy mainnet block 981797" title="Copy mainnet block 981797"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1"/><path d="M10.5 5.5v-3h-8v8h3"/></svg><span>Copy</span></button></span></th>
+            </tr>
+            <tr role="row">
+              <td class="status-cell" role="cell"><span class="status demo">Demonstrated</span></td>
+              <th scope="row" role="rowheader"><span class="title">Shielded transfers on signet</span><span class="desc">A rehearsal on the signet test network was completed and verified.</span></th>
+            </tr>
+            <tr role="row">
+              <td class="status-cell" role="cell"><span class="status prep">In preparation</span></td>
+              <th scope="row" role="rowheader"><span class="title">Signed Core&nbsp;24.1 release</span><span class="desc">Not available to download. Verification of the full mainnet replay is still underway.</span></th>
+            </tr>
+            <tr role="row">
+              <td class="status-cell" role="cell"><span class="status off">Not live</span></td>
+              <th scope="row" role="rowheader"><span class="title">Shielded transfers on mainnet</span><span class="desc">Not activated. Shielded transfers are limited to signet.</span></th>
+            </tr>
+            <tr role="row">
+              <td class="status-cell" role="cell"><span class="status off">Not live</span></td>
+              <th scope="row" role="rowheader"><span class="title">Pegged assets</span><span class="desc">Not activated. <code>FEATURE_PEGGED</code> is parked with no activation block.</span></th>
+            </tr>
+          </tbody>
+        </table>
+        <p class="status-foot">New protocol features ship inactive and remain so until explicitly activated.</p>
       </div>
     </section>
 
-    <section class="doors" aria-label="Try Mastercoin live in 60 seconds">
-      <div class="container door-grid">
-        <a class="door" href="https://wallet.mastercoin.org/" target="_blank" rel="noopener">
-          <span class="door-tag">01 · Create Wallet</span>
-          <strong>Web Wallet PWA</strong>
-          <span>Self-custodial 24-word wallet with canonical <code>smsc1</code> Signet addresses &amp; address lookup.</span>
-        </a>
-        <a class="door" href="https://faucet.mastercoin.org/" target="_blank" rel="noopener">
-          <span class="door-tag">02 · Get Test Coins</span>
-          <strong>Signet Faucet</strong>
-          <span>Fund your browser wallet with free Signet test coins — zero CLI required.</span>
-        </a>
-        <a class="door" href="https://signet.mastercoin.org/" target="_blank" rel="noopener">
-          <span class="door-tag">03 · Verify Live</span>
-          <strong>Signet Verifier</strong>
-          <span>Inspect live #767 Plonky3 STARK shielded transfers and PQSB-SegWit spends.</span>
-        </a>
-        <a class="door" href="integrate.html">
-          <span class="door-tag">04 · Exchanges &amp; Devs</span>
-          <strong>Integrate in 5 Min →</strong>
-          <span>Verified <code>v0.12.0.1</code> checkpoint, RPCs, Rust indexer, and Signet API endpoints.</span>
-        </a>
+<section id="terms" aria-labelledby="terms-h">
+ <div class="margin"><h2 id="terms-h">Terms</h2></div>
+ <div class="content">
+  <table role="table" class="data-table terms-table" aria-label="Terms of the layer">
+   <tbody role="rowgroup">
+    <tr role="row"><th role="rowheader" scope="row" class="term">Custody</th><td role="cell" class="value">No custody.</td></tr>
+    <tr role="row"><th role="rowheader" scope="row" class="term">Fees</th><td role="cell" class="value">No fees to the project.</td></tr>
+    <tr role="row"><th role="rowheader" scope="row" class="term">Access</th><td role="cell" class="value">No token to buy.</td></tr>
+    <tr role="row"><th role="rowheader" scope="row" class="term">MSC</th><td role="cell" class="value">MSC use is always optional.</td></tr>
+   </tbody>
+  </table>
+  <p class="prose reading after-table">MSC, also known by its later name OMNI, is the asset created at the Exodus genesis. It is not needed to issue or send tokens.</p>
+  <p class="prose reading">Sending a transaction still requires the ordinary Bitcoin fee paid to miners.</p>
+  <p class="prose reading">Donations are gifts. They bring no returns and give no say in the project.</p>
+  <p class="prose reading">Mastercoin Core is a fork of Omni Core, built on the work of the Omni Layer developers. It is <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/GOVERNANCE.md">maintained</a> by Antony Vo, one of Mastercoin's original board members, and contributions are welcome. The project is unincorporated.</p>
+ </div>
+</section>
+
+
+<section id="sources" aria-labelledby="sources-h">
+      <div class="margin"><h2 id="sources-h">Sources</h2></div>
+      <div class="content">
+        <p class="prose sources-intro">The source code and documentation are on GitHub. New contributors can start with <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/FIRST-PR.md">the guide to a first pull request</a>.</p>
+        <ul class="sources">
+          <li><a href="https://github.com/mastercoin-MSC/mastercoin-core"><span class="name">Mastercoin Core source</span><span class="arrow" aria-hidden="true">↗</span></a></li>
+          <li><a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/README.md"><span class="name">Documentation</span><span class="arrow" aria-hidden="true">↗</span></a></li>
+          <li><a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/MASTERCOIN-SPEC.md"><span class="name">Protocol specification</span><span class="arrow" aria-hidden="true">↗</span></a></li>
+          <li><a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/FEATURE-GATES.md"><span class="name">Feature gates</span><span class="arrow" aria-hidden="true">↗</span></a></li>
+          <li><a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/ISSUER-QUICKSTART.md"><span class="name">Issuer guide</span><span class="arrow" aria-hidden="true">↗</span></a></li>
+          <li><a href="https://github.com/OmniLayer/omnicore"><span class="name">Upstream Omni Core archive</span><span class="arrow" aria-hidden="true">↗</span></a></li>
+          <li><a href="https://signet.mastercoin.org/"><span class="name">Signet verifier (test network)</span><span class="arrow" aria-hidden="true">↗</span></a></li>
+          <li><a href="https://wallet.mastercoin.org/"><span class="name">Web wallet</span><span class="arrow" aria-hidden="true">↗</span></a></li>
+        </ul>
       </div>
     </section>
 
-    <section class="strip" aria-label="Verified protocol facts">
-      <div class="container strip-grid">
-        <div>
-          <div class="stat-num">2013</div>
-          <div class="stat-label">First Bitcoin token protocol &amp; Exodus genesis at block 249,498.</div>
-        </div>
-        <div>
-          <div class="stat-num">0</div>
-          <div class="stat-label">External crates.io dependencies across 20 core <code>std</code>-only Rust crates.</div>
-        </div>
-        <div>
-          <div class="stat-num">27</div>
-          <div class="stat-label">Workspace Rust crates alongside Bitcoin Core 24.1 (and Core 32.1 port).</div>
-        </div>
-        <div>
-          <div class="stat-num">10 / 10</div>
-          <div class="stat-label">Original whitepaper primitives specified, engineered &amp; test-verified.</div>
-        </div>
-      </div>
-    </section>
+<section id="contribute" aria-labelledby="contribute-h">
+ <div class="margin"><h2 id="contribute-h">Contribute</h2></div>
+ <div class="content">
+  <p class="prose reading">You can write code, review changes, run tests, or report security problems. Read the <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/CONTRIBUTING.md">contributing guide</a> before opening a pull request. Start with <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/FIRST-PR.md">the guide to a first pull request</a>, browse <a href="https://github.com/mastercoin-MSC/mastercoin-core/labels/good%20first%20issue">good first issues</a> and the <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/REVIVAL-ROADMAP.md">roadmap</a>, review <a href="https://github.com/mastercoin-MSC/mastercoin-core/pulls">open pull requests</a>, and report vulnerabilities via <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/SECURITY.md">the security policy</a>. Ask questions on <a href="https://discord.gg/MDj3gHpMA9" target="_blank" rel="noopener noreferrer">Discord</a> or <a href="https://github.com/mastercoin-MSC/mastercoin-core/discussions">GitHub Discussions</a>, and follow the project on <a href="https://github.com/mastercoin-MSC/mastercoin-core" target="_blank" rel="noopener">GitHub</a>.</p>
+  <p class="prose"><a href="contributors.html">View Hall of Contributors</a></p>
+ </div>
+</section>
+</main>
 
-    <section class="block" id="pillars">
-      <div class="container">
-        <div class="section-head">
-          <p class="kicker">First Principles</p>
-          <h2>Bitcoin is the settlement clock. Everything else is optional complexity.</h2>
-          <p class="section-lede">
-            No separate validator set, no gas token, no trusted setup. Every L1 transfer settles in a standard Bitcoin transaction that any node can replay deterministically from genesis.
-          </p>
-        </div>
-
-        <div class="pillars">
-          <article class="pillar">
-            <span class="pillar-num">01 · L1 CONSENSUS</span>
-            <h3>Absolute Consensus Compatibility</h3>
-            <p>
-              <code>mastercoind</code> preserves Omni Core v0.12.0.1 parsing and state transitions on <code>main</code>. Every new L1 extension ships parked at <code>NEVER_ACTIVATED_BLOCK</code> until mainnet replay verification and explicit activation.
-            </p>
-            <div class="pillar-foot">Class C OP_RETURN · Bitcoin Core 24.1 · Core 32.1 port in CI</div>
-          </article>
-
-          <article class="pillar">
-            <span class="pillar-num">02 · POST-QUANTUM PRIVACY</span>
-            <h3>Unified <code>msc1</code> &amp; Hash-Only Security</h3>
-            <p>
-              One Bech32m address routes transparent L1, shielded Plonky3 STARK transfers, and encrypted messaging. Hybrid <code>ML-KEM-768 + X25519</code> envelopes, <code>QSB</code> vaults, and SHA-256 Bonsai stateless signatures stay sound even if elliptic curves break.
-            </p>
-            <div class="pillar-foot">Zero trusted setup · Mainnet QSB proof at block 981,797</div>
-          </article>
-
-          <article class="pillar">
-            <span class="pillar-num">03 · CUSTODY SAFETY</span>
-            <h3>Reversible Savings &amp; Rate-Limited Addresses</h3>
-            <p>
-              Completing J.R. Willett's original safety design: hold outbound sends in <code>SAVINGS_RESERVE</code> for a block window guarded by a cold key (Types 10/11/0v1), or enforce per-asset rolling-window caps (Types 12/14).
-            </p>
-            <div class="pillar-foot">FEATURE_SAVINGS (23) · FEATURE_RATELIMIT (24) · A12 Spec Complete</div>
-          </article>
-
-          <article class="pillar">
-            <span class="pillar-num">04 · PEGS &amp; ATOMIC SWAPS</span>
-            <h3>Bonded Pegs &amp; Trustless Cross-Chain Clearing</h3>
-            <p>
-              1:1 in-kind <code>mBTC</code> and 120%-bonded oracle-quorum <code>mUSD</code> with deterministic pro-rata solvency rules, paired with pair-agnostic atomic swaps across BTC, MSC, XMR, EVM, Solana, and Lightning.
-            </p>
-            <div class="pillar-foot">FEATURE_PEGGED (22) · mastercoin-peg-oracle · mastercoin-swap</div>
-          </article>
-        </div>
-      </div>
-    </section>
-
-    <section class="block" id="private-btc">
-      <div class="container">
-        <div class="section-head">
-          <p class="kicker">Private + Quantum-Safe BTC · Signet-Verified / Activation-Gated</p>
-          <h2>Private, post-quantum Bitcoin in three steps — no softfork required.</h2>
-          <p class="section-lede">
-            Design architecture verified on Signet (shielded transfers in #751; peg and shielded activations remain gated on mainnet). Everyday transfers verify hash-only post-quantum proofs natively on L2 with zero GPU grinding per send while Bitcoin L1 stays untouched underneath.
-          </p>
-        </div>
-
-        <div class="pillars pillars-260">
-          <article class="pillar">
-            <span class="pillar-num">STEP 01 · PEG IN (ACTIVATION-GATED)</span>
-            <h3>Lock BTC into a PQ-Hardened Vault</h3>
-            <p>
-              Lock native BTC on Bitcoin L1 in a QSB-hardened / BitVM vault to mint 1:1 in-kind <code>mBTC</code> on the Mastercoin layer once peg activation is enabled — no custodian, no Bitcoin softfork.
-            </p>
-            <div class="pillar-foot">Bitcoin L1 settlement · QSB + BitVM vault · FEATURE_PEGGED (22)</div>
-          </article>
-
-          <article class="pillar">
-            <span class="pillar-num">STEP 02 · SHIELD &amp; TRANSACT (SIGNET)</span>
-            <h3>Move <code>mBTC</code> Privately with Zero Grinding</h3>
-            <p>
-              Shield <code>mBTC</code> into the Plonky3 STARK pool (live on Signet, #751). Transfers hide sender, receiver, and amount with hash-only post-quantum proofs — zero GPU grinding per send.
-            </p>
-            <div class="pillar-foot">Plonky3 STARKs · Zero trusted setup · Hash-only PQ proofs</div>
-          </article>
-
-          <article class="pillar">
-            <span class="pillar-num">STEP 03 · PEG OUT (ACTIVATION-GATED)</span>
-            <h3>Unshield Back to Native Bitcoin</h3>
-            <p>
-              Exit back to native Bitcoin L1 when peg-out is active. QSB grinding is only needed on rare L1 vault settlements until Bitcoin adds native post-quantum opcodes.
-            </p>
-            <div class="pillar-foot">Non-custodial exit · Omni L1 untouched underneath</div>
-          </article>
-        </div>
-      </div>
-    </section>
-
-    <section class="block" id="economics">
-      <div class="container">
-        <div class="section-head">
-          <p class="kicker">Settlement Physics &amp; MSC (#1)</p>
-          <h2>One compact Bitcoin transaction. Zero gas-token rent.</h2>
-          <p class="section-lede">
-            Explore real Class C transaction weights and dust lockups grounded directly in <code>mastercoin-wire</code> and the Phase 3 fee-friction specification.
-          </p>
-        </div>
-
-        <div class="calc-grid">
-          <div class="calc-card">
-            <div class="mode-pills" role="group" aria-label="Transaction script type">
-              <button type="button" aria-pressed="true" data-tx="p2wpkh">P2WPKH (SegWit)</button>
-              <button type="button" aria-pressed="false" data-tx="p2tr">P2TR (Taproot)</button>
-              <button type="button" aria-pressed="false" data-tx="p2pkh">P2PKH (Legacy)</button>
-              <button type="button" aria-pressed="false" data-tx="stm">SendToMany (7×)</button>
-            </div>
-
-            <div class="calc-row">
-              <label for="feerate-slider">Bitcoin network feerate</label>
-              <span class="calc-val" id="feerate-out">10 sat/vB</span>
-            </div>
-            <input id="feerate-slider" type="range" min="1" max="50" value="10" />
-
-            <div class="metrics-2">
-              <div class="metric-box">
-                <span>Tx weight / recipient</span>
-                <strong id="m-vsize">172 vB</strong>
-              </div>
-              <div class="metric-box">
-                <span>Miner fee / recipient</span>
-                <strong id="m-fee">1,720 sat</strong>
-              </div>
-              <div class="metric-box">
-                <span>Current 3× dust lockup</span>
-                <strong id="m-dust3">882 sat</strong>
-              </div>
-              <div class="metric-box">
-                <span>Phase 3 1× target lockup</span>
-                <strong id="m-dust1">294 sat</strong>
-              </div>
-            </div>
-            <p class="calc-footnote" id="calc-note">
-              Standard P2WPKH Class C Simple Send: 1 input, 20-byte OP_RETURN, recipient reference output, and change. Dust lockup stays spendable by the recipient.
-            </p>
-          </div>
-
-          <aside class="pillar pillar-stack">
-            <div>
-              <span class="pillar-num">PROPERTY #1 · GENESIS ASSET</span>
-              <h3>Opt-In Asset. Not a Gas Token.</h3>
-              <p>
-                <code>MSC</code> (Property #1, originally Mastercoin / OMNI) is the 2013 genesis asset—preserved byte-for-byte on <code>main</code> and never re-issued.
-              </p>
-              <ul class="msc-facts msc-facts-spaced">
-                <li><strong>Zero toll on everyday L1 actions:</strong> Standard sends, issuances, and MetaDEx trades pay only Bitcoin miner fees. The legacy Send-To-Owners per-recipient <code>MSC</code> fee remains active under v0.12.0.1 today and is slated for removal behind <code>FEATURE_STO_FEE_REMOVAL (28)</code> (PR #1100, draft/unactivated), making zero-MSC-toll universal once activated.</li>
-                <li><strong>Zero supply tampering:</strong> Consensus compatibility with Omni v0.12.0.1 is absolute; all existing balances remain untouched.</li>
-                <li><strong>Equal-footing assets:</strong> Use <code>BTC</code>, <code>MSC</code>, or any user-issued asset without protocol rent.</li>
-              </ul>
-            </div>
-            <div>
-              <a class="btn btn-ghost" href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/COST-MODEL.md" target="_blank" rel="noopener">Read Cost Model →</a>
-            </div>
-          </aside>
-        </div>
-      </div>
-    </section>
-
-    <section class="block" id="architecture">
-      <div class="container">
-        <div class="section-head">
-          <p class="kicker">Layered Architecture</p>
-          <h2>Clean boundaries from L1 consensus to browser WASM.</h2>
-          <p class="section-lede">
-            C++ owns strict Bitcoin/Omni L1 consensus. Every new layer—indexing, STARK privacy, swaps, oracles, and wallets—is written in modular, auditable Rust.
-          </p>
-        </div>
-
-        <div class="sheet">
-          <div class="arch-tabs" role="tablist" aria-label="Architecture layers">
-            <button type="button" role="tab" aria-selected="true" data-arch="l1">L1 Settlement</button>
-            <button type="button" role="tab" aria-selected="false" data-arch="pq">Shielded &amp; Post-Quantum</button>
-            <button type="button" role="tab" aria-selected="false" data-arch="safety">Savings &amp; Rate Limits</button>
-            <button type="button" role="tab" aria-selected="false" data-arch="commerce">Pegs, Swaps &amp; Commerce</button>
-          </div>
-          <div class="arch-panel" id="arch-panel"></div>
-        </div>
-      </div>
-    </section>
-
-    <section class="block" id="build">
-      <div class="container">
-        <div class="section-head">
-          <p class="kicker">Developer Quickstart</p>
-          <h2>Build offline. Verify deterministically.</h2>
-          <p class="section-lede">
-            Core crates compile with zero external crates.io dependencies. Reproduce live Signet proofs or run the full non-custodial regtest stack in minutes.
-          </p>
-        </div>
-
-        <div class="qs-shell">
-          <div class="qs-bar">
-            <div class="qs-tabs" role="tablist" aria-label="Quickstart workflows">
-              <button type="button" role="tab" aria-selected="true" data-qs="signet">Verify Signet (2 min)</button>
-              <button type="button" role="tab" aria-selected="false" data-qs="rust">Rust Workspace</button>
-              <button type="button" role="tab" aria-selected="false" data-qs="regtest">Live Regtest E2E</button>
-              <button type="button" role="tab" aria-selected="false" data-qs="node">Run mastercoind</button>
-            </div>
-            <button type="button" class="copy-btn" id="btn-copy">Copy snippet</button>
-          </div>
-          <pre class="qs-code"><code id="qs-code"></code></pre>
-          <div class="qs-note" id="qs-note"></div>
-        </div>
-      </div>
-    </section>
-
-    <section class="block" id="status">
-      <div class="container">
-        <div class="section-head">
-          <p class="kicker">Honest Engineering Status</p>
-          <h2>What is live today, and what is still under verification.</h2>
-          <p class="section-lede">
-            Every claim links to public commits, deterministic builds, and independent adversarial QA.
-          </p>
-        </div>
-
-        <div class="grid-3">
-          <article class="card">
-            <span class="tag copper">2013 – 2016 · HERITAGE</span>
-            <h3>Mastercoin → Omni Layer</h3>
-            <ul>
-              <li>J.R. Willett publishes <em>The Second Bitcoin Whitepaper</em> (2012/2013).</li>
-              <li>Exodus genesis launches MSC (#1) on Bitcoin L1 at block 249,498.</li>
-              <li>Rebranded Omni Layer; pioneered USDT stablecoin issuance and Bitcoin-native DEx.</li>
-            </ul>
-          </article>
-
-          <article class="card">
-            <span class="tag ok">LIVE TODAY · 2026</span>
-            <h3>Rebuilt Stack &amp; Public Testnets</h3>
-            <ul>
-              <li>Mastercoin Core on Bitcoin Core 24.1 + 27-crate Rust workspace on <code>main</code>.</li>
-              <li><code>wallet.mastercoin.org</code> PQ PWA &amp; <code>signet.mastercoin.org</code> verifier live.</li>
-              <li>Unified <code>msc1</code> addresses, Plonky3 STARKs, and mainnet QSB proof (block <code>981,797</code>).</li>
-            </ul>
-          </article>
-
-          <article class="card">
-            <span class="tag brand">IN VERIFICATION NOW</span>
-            <h3>Consensus Release &amp; Phase 3</h3>
-            <ul>
-              <li>Full mainnet replay against Omni <code>v0.12.0.1</code> (#1061/#1062) → GPG-signed <code>v24.1.0</code>.</li>
-              <li>Bitcoin Core <code>32.1</code> CMake port (<code>port/core-v32.1</code>) CI &amp; reorg verification.</li>
-              <li>Phase 3 Rust engines: <code>mastercoin-peg-oracle</code>, Savings/Rate Limits, and Bonsai signers.</li>
-            </ul>
-          </article>
-        </div>
-      </div>
-    </section>
-
-    <section class="block" id="verify">
-      <div class="container">
-        <div class="section-head">
-          <p class="kicker">Don't Trust. Verify.</p>
-          <h2>Live public infrastructure and open audits.</h2>
-        </div>
-
-        <div class="grid-3">
-          <a class="card live-card" href="https://wallet.mastercoin.org/" target="_blank" rel="noopener">
-            <span class="live-host">wallet.mastercoin.org</span>
-            <h3>Mastercoin Web Wallet</h3>
-            <p>Self-custodial browser PWA with pinned WASM SHA-256 verification, strict CSP, and unified <code>smsc1</code> PQ support.</p>
-          </a>
-
-          <a class="card live-card" href="https://signet.mastercoin.org/" target="_blank" rel="noopener">
-            <span class="live-host">signet.mastercoin.org</span>
-            <h3>Public Signet Verifier</h3>
-            <p>Verify live Signet shielded transfers, QSB spends, and batched STARK checkpoints directly in your browser.</p>
-          </a>
-
-          <a class="card live-card" href="https://github.com/mastercoin-MSC/mastercoin-core/issues/299" target="_blank" rel="noopener">
-            <span class="live-host">github.com/mastercoin-MSC</span>
-            <h3>Adversarial Review (#299)</h3>
-            <p>Open cryptographer review packet, C++ libFuzzer &amp; Rust fuzz targets, and public audit ledger.</p>
-          </a>
-        </div>
-      </div>
-    </section>
-
-    <section class="block" id="contribute">
-      <div class="container">
-        <div class="section-head">
-          <p class="kicker">Contribute</p>
-          <h2>How to contribute</h2>
-          <p class="section-lede">
-            You can write code, review changes, run tests, or report security problems. Read the <a class="underline-link" href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/CONTRIBUTING.md">contributing guide</a> before opening a pull request.
-          </p>
-        </div>
-
-        <div class="pillars pillars-280">
-          <article class="pillar">
-            <span class="pillar-num">01 · START</span>
-            <h3>Build and test</h3>
-            <p>Fork and clone mastercoin-core, then build and run the Rust tests. You can also build the node and test on a local regtest chain, or try Signet without real funds.</p>
-            <div class="pillar-foot"><a class="underline-link" href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/FIRST-PR.md">First PR in 30 min</a> · <a class="underline-link" href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/build-unix.md">Node build guide</a> · <a class="underline-link" href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/contrib/mastercoin/tools/regtest_rust_e2e.py">Regtest test</a> · <a class="underline-link" href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/SIGNET-PQ-TRY-IT.md">Try Signet</a></div>
-          </article>
-
-          <article class="pillar">
-            <span class="pillar-num">02 · PICK WORK</span>
-            <h3>Find something to work on</h3>
-            <p>Choose an issue, check that nobody else already has a pull request open for it, and open your own when it's ready. You don't need to claim an issue first.</p>
-            <div class="pillar-foot"><a class="underline-link" href="https://github.com/mastercoin-MSC/mastercoin-core/labels/good%20first%20issue">Good first issues</a> · <a class="underline-link" href="https://github.com/mastercoin-MSC/mastercoin-core/labels/help%20wanted">Help wanted</a> · <a class="underline-link" href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/REVIVAL-ROADMAP.md">Roadmap</a></div>
-          </article>
-
-          <article class="pillar">
-            <span class="pillar-num">03 · REVIEW</span>
-            <h3>Review and run tests</h3>
-            <p>Reviewing pull requests and running their tests counts as contributing. Before a pull request merges, it needs passing CI and at least one independent review.</p>
-            <div class="pillar-foot"><a class="underline-link" href="https://github.com/mastercoin-MSC/mastercoin-core/pulls">Open pull requests</a> · <a class="underline-link" href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/CONTRIBUTING.md">Review process</a></div>
-          </article>
-
-          <article class="pillar">
-            <span class="pillar-num">04 · SECURITY</span>
-            <h3>Report security problems</h3>
-            <p>Look for weaknesses and join the public security review. Report vulnerabilities privately; don't post them in public issues.</p>
-            <div class="pillar-foot"><a class="underline-link" href="https://github.com/mastercoin-MSC/mastercoin-core/issues/299">Security review (#299)</a> · <a class="underline-link" href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/SECURITY.md">Report a vulnerability</a></div>
-          </article>
-
-          <article class="pillar">
-            <span class="pillar-num">05 · TALK</span>
-            <h3>Ask questions and discuss</h3>
-            <p>Ask for help getting started on Discord, or use GitHub Discussions for proposals and design questions.</p>
-            <div class="pillar-foot"><a class="underline-link" href="https://discord.gg/MDj3gHpMA9" target="_blank" rel="noopener noreferrer">Discord</a> · <a class="underline-link" href="https://github.com/mastercoin-MSC/mastercoin-core/discussions">GitHub Discussions</a></div>
-          </article>
-        </div>
-
-        <div class="section-actions">
-          <a class="btn btn-secondary" href="contributors.html">View Hall of Contributors</a>
-        </div>
-      </div>
-    </section>
-  </main>
-
-  <footer>
-    <div class="container footer-grid">
-      <div>
-        <div class="brand" class="footer-brand">
-          <span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="30" height="30" /></span>
-          <span>Mastercoin</span>
-        </div>
-        <p class="footer-copy">
-          Open-source MIT software. Maintained fork of Omni Core on Bitcoin. Preserving historical Omni v0.12.0.1 consensus with DCO-governed open contributions.
-        </p>
-        <div class="footer-social"><a class="footer-social-link" href="https://github.com/mastercoin-MSC" target="_blank" rel="noopener noreferrer" aria-label="Mastercoin on GitHub"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true" focusable="false"><path d="M10.226 17.284c-2.965-.36-5.054-2.493-5.054-5.256 0-1.123.404-2.336 1.078-3.144-.292-.741-.247-2.314.09-2.965.898-.112 2.111.36 2.83 1.01.853-.269 1.752-.404 2.853-.404 1.1 0 1.999.135 2.807.382.696-.629 1.932-1.1 2.83-.988.315.606.36 2.179.067 2.942.72.854 1.101 2 1.101 3.167 0 2.763-2.089 4.852-5.098 5.234.763.494 1.28 1.572 1.28 2.807v2.336c0 .674.561 1.056 1.235.786 4.066-1.55 7.255-5.615 7.255-10.646C23.5 6.188 18.334 1 11.978 1 5.62 1 .5 6.188.5 12.545c0 4.986 3.167 9.12 7.435 10.669.606.225 1.19-.18 1.19-.786V20.63a2.9 2.9 0 0 1-1.078.224c-1.483 0-2.359-.808-2.987-2.313-.247-.607-.517-.966-1.034-1.033-.27-.023-.359-.135-.359-.27 0-.27.45-.471.898-.471.652 0 1.213.404 1.797 1.235.45.651.921.943 1.483.943.561 0 .92-.202 1.437-.719.382-.381.674-.718.944-.943"/></svg></a><a class="footer-social-link" href="https://discord.gg/MDj3gHpMA9" target="_blank" rel="noopener noreferrer" aria-label="Mastercoin Discord"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true" focusable="false"><path d="M20.317 4.3698a19.7913 19.7913 0 00-4.8851-1.5152.0741.0741 0 00-.0785.0371c-.211.3753-.4447.8648-.6083 1.2495-1.8447-.2762-3.68-.2762-5.4868 0-.1636-.3933-.4058-.8742-.6177-1.2495a.077.077 0 00-.0785-.037 19.7363 19.7363 0 00-4.8852 1.515.0699.0699 0 00-.0321.0277C.5334 9.0458-.319 13.5799.0992 18.0578a.0824.0824 0 00.0312.0561c2.0528 1.5076 4.0413 2.4228 5.9929 3.0294a.0777.0777 0 00.0842-.0276c.4616-.6304.8731-1.2952 1.226-1.9942a.076.076 0 00-.0416-.1057c-.6528-.2476-1.2743-.5495-1.8722-.8923a.077.077 0 01-.0076-.1277c.1258-.0943.2517-.1923.3718-.2914a.0743.0743 0 01.0776-.0105c3.9278 1.7933 8.18 1.7933 12.0614 0a.0739.0739 0 01.0785.0095c.1202.099.246.1981.3728.2924a.077.077 0 01-.0066.1276 12.2986 12.2986 0 01-1.873.8914.0766.0766 0 00-.0407.1067c.3604.698.7719 1.3628 1.225 1.9932a.076.076 0 00.0842.0286c1.961-.6067 3.9495-1.5219 6.0023-3.0294a.077.077 0 00.0313-.0552c.5004-5.177-.8382-9.6739-3.5485-13.6604a.061.061 0 00-.0312-.0286zM8.02 15.3312c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9555-2.4189 2.157-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.9555 2.4189-2.1569 2.4189zm7.9748 0c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9554-2.4189 2.1569-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.946 2.4189-2.1568 2.4189Z"/></svg></a></div>
-      </div>
-
-      <div class="footer-cols">
-        <div class="footer-col">
-          <h4>Protocol</h4>
-          <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/README.md" target="_blank" rel="noopener">Documentation Map</a>
-          <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/MASTERCOIN-SPEC.md" target="_blank" rel="noopener">v2 Specification</a>
-          <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/REVIVAL-ROADMAP.md" target="_blank" rel="noopener">Revival Roadmap</a>
-          <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/FEATURE-GATES.md" target="_blank" rel="noopener">Feature Gates</a>
-        </div>
-        <div class="footer-col">
-          <h4>Products</h4>
-          <a href="https://wallet.mastercoin.org/" target="_blank" rel="noopener">Web Wallet PWA</a>
-          <a href="https://signet.mastercoin.org/" target="_blank" rel="noopener">Signet Verifier</a>
-          <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/DESKTOP-AND-QUANTUM-GUIDE.md" target="_blank" rel="noopener">Mastercoin-Qt Desktop</a>
-          <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/ISSUER-QUICKSTART.md" target="_blank" rel="noopener">Issuer Quickstart</a>
-        </div>
-        <div class="footer-col">
-          <h4>Developers &amp; Heritage</h4>
-          <a href="contributors.html">Hall of Contributors</a>
-          <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/FIRST-PR.md" target="_blank" rel="noopener">First PR in 30 Min</a>
-          <a href="https://github.com/mastercoin-MSC/mastercoin-core/issues/299" target="_blank" rel="noopener">Security Audit (#299)</a>
-          <a href="https://github.com/OmniLayer/omnicore" target="_blank" rel="noopener">Upstream Omni Core Archive</a>
-        </div>
-      </div>
-    </div>
-  </footer>
-
-    <script src="/app.js?v=20261230f" defer></script>
+<footer>
+ <div class="footer-links"><a href="contributors.html">Contributors</a></div>
+ <div class="footer-social"><a class="footer-social-link" href="https://github.com/mastercoin-MSC" target="_blank" rel="noopener noreferrer" aria-label="Mastercoin on GitHub"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true" focusable="false"><path d="M10.226 17.284c-2.965-.36-5.054-2.493-5.054-5.256 0-1.123.404-2.336 1.078-3.144-.292-.741-.247-2.314.09-2.965.898-.112 2.111.36 2.83 1.01.853-.269 1.752-.404 2.853-.404 1.1 0 1.999.135 2.807.382.696-.629 1.932-1.1 2.83-.988.315.606.36 2.179.067 2.942.72.854 1.101 2 1.101 3.167 0 2.763-2.089 4.852-5.098 5.234.763.494 1.28 1.572 1.28 2.807v2.336c0 .674.561 1.056 1.235.786 4.066-1.55 7.255-5.615 7.255-10.646C23.5 6.188 18.334 1 11.978 1 5.62 1 .5 6.188.5 12.545c0 4.986 3.167 9.12 7.435 10.669.606.225 1.19-.18 1.19-.786V20.63a2.9 2.9 0 0 1-1.078.224c-1.483 0-2.359-.808-2.987-2.313-.247-.607-.517-.966-1.034-1.033-.27-.023-.359-.135-.359-.27 0-.27.45-.471.898-.471.652 0 1.213.404 1.797 1.235.45.651.921.943 1.483.943.561 0 .92-.202 1.437-.719.382-.381.674-.718.944-.943"/></svg></a><a class="footer-social-link" href="https://discord.gg/MDj3gHpMA9" target="_blank" rel="noopener noreferrer" aria-label="Mastercoin Discord"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true" focusable="false"><path d="M20.317 4.3698a19.7913 19.7913 0 00-4.8851-1.5152.0741.0741 0 00-.0785.0371c-.211.3753-.4447.8648-.6083 1.2495-1.8447-.2762-3.68-.2762-5.4868 0-.1636-.3933-.4058-.8742-.6177-1.2495a.077.077 0 00-.0785-.037 19.7363 19.7363 0 00-4.8852 1.515.0699.0699 0 00-.0321.0277C.5334 9.0458-.319 13.5799.0992 18.0578a.0824.0824 0 00.0312.0561c2.0528 1.5076 4.0413 2.4228 5.9929 3.0294a.0777.0777 0 00.0842-.0276c.4616-.6304.8731-1.2952 1.226-1.9942a.076.076 0 00-.0416-.1057c-.6528-.2476-1.2743-.5495-1.8722-.8923a.077.077 0 01-.0076-.1277c.1258-.0943.2517-.1923.3718-.2914a.0743.0743 0 01.0776-.0105c3.9278 1.7933 8.18 1.7933 12.0614 0a.0739.0739 0 01.0785.0095c.1202.099.246.1981.3728.2924a.077.077 0 01-.0066.1276 12.2986 12.2986 0 01-1.873.8914.0766.0766 0 00-.0407.1067c.3604.698.7719 1.3628 1.225 1.9932a.076.076 0 00.0842.0286c1.961-.6067 3.9495-1.5219 6.0023-3.0294a.077.077 0 00.0313-.0552c.5004-5.177-.8382-9.6739-3.5485-13.6604a.061.061 0 00-.0312-.0286zM8.02 15.3312c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9555-2.4189 2.157-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.9555 2.4189-2.1569 2.4189zm7.9748 0c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9554-2.4189 2.1569-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.946 2.4189-2.1568 2.4189Z"/></svg></a></div>
+ <div class="footer-brand"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" class="brand-foot" aria-hidden="true" focusable="false"> <defs> <mask id="cutout"> <rect width="512" height="512" fill="#FFFFFF"/> <circle cx="256" cy="256" r="212" fill="none" stroke="#000000" stroke-width="10"/> <path d="M 206 134 L 104 336 L 178.68 318.82 A 84 84 0 0 1 238.54 203.84 Z" fill="#000000"/> <path d="M 306 134 L 273.46 203.84 A 84 84 0 0 1 333.32 318.82 L 408 336 Z" fill="#000000"/> <circle cx="256" cy="286" r="61" fill="#000000"/> </mask> </defs> <circle cx="256" cy="256" r="244" fill="currentColor" mask="url(#cutout)"/> </svg><p>Mastercoin Core software is open source under the MIT licence.</p></div>
+ <a href="#top">Back to top ↑</a>
+</footer>
+</div>
+<div class="sr-only" id="copy-status" role="status" aria-live="polite"></div>
+<script src="/homepage.js"></script>
 </body>
 </html>

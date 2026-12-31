@@ -19,6 +19,7 @@ The committed files in `public/` are the source of the website. Make website cha
 node --check web/mastercoin-org/public/app.js
 node web/mastercoin-org/scripts/generate-contributors.mjs --check
 node --test web/mastercoin-org/test/contributors_test.mjs
+node --test web/mastercoin-org/test/homepage_test.mjs
 node --test web/mastercoin-org/test/deploy_drift_test.mjs
 python3 -m http.server 8787 --directory web/mastercoin-org/public
 ```
