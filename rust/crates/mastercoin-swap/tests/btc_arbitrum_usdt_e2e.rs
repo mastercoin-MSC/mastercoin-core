@@ -264,6 +264,7 @@ fn spawn_mock_arbitrum_and_btc(
     let sel_approve = hex::encode(&abi_selector("approve(address,uint256)"));
     let sel_balance_of = hex::encode(&abi_selector("balanceOf(address)"));
     let sel_decimals = hex::encode(&abi_selector("decimals()"));
+    let sel_transfer = hex::encode(&abi_selector("transfer(address,uint256)"));
     let sel_next_nonce = hex::encode(&abi_selector("nextNonce()"));
     let sel_swaps = hex::encode(&abi_selector("swaps(bytes32)"));
     let sel_lock = hex::encode(&abi_selector(
@@ -326,6 +327,11 @@ fn spawn_mock_arbitrum_and_btc(
             if body.contains(&sel_decimals) {
                 let mut w = [0u8; 32];
                 w[31] = st.token_decimals;
+                return format!(r#"{{"jsonrpc":"2.0","id":1,"result":"0x{}"}}"#, hex::encode(&w));
+            }
+            if body.contains(&sel_transfer) {
+                let mut w = [0u8; 32];
+                w[31] = 1;
                 return format!(r#"{{"jsonrpc":"2.0","id":1,"result":"0x{}"}}"#, hex::encode(&w));
             }
             if body.contains(&sel_next_nonce) {
@@ -1141,9 +1147,11 @@ fn test_btc_arbitrum_usdt_bytecode_pin_and_receipt_nonce_recovery() {
     let bundle = derive_btc_evm_lock_bundle_at_time(&terms, t_pt, r_pt, now_unix).unwrap();
     let btc_rpc = BitcoinRpcClient::new(btc_mock.addr.clone());
 
+    let expected_pin_code_hash = keccak256(&arb_state.lock().unwrap().escrow_code);
     let alice_arb = EvmAdapter::new(42161, format!("http://{}", arb_mock.addr), escrow)
         .unwrap()
-        .with_signer_sk(alice_sk);
+        .with_signer_sk(alice_sk)
+        .with_expected_escrow_code_hash(expected_pin_code_hash);
     let lock_rcpt = evm_depositor_lock_asset_at_time(&alice_arb, &bundle, now_unix).unwrap();
     evm_depositor_mark_ready_at_time(&alice_arb, &bundle, &lock_rcpt.evm_handle, now_unix).unwrap();
 
