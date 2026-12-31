@@ -83,35 +83,12 @@ jobs:
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
-      - name: Cache depends (x86_64-pc-linux-gnu)
-        id: cache-depends-linux
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            depends/built
-            depends/sources
-            depends/x86_64-pc-linux-gnu
-          key: depends-linux64-${{ hashFiles('depends/**') }}
-          restore-keys: |
-            depends-linux64-
-
-      - name: Restore ccache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: .ccache
-          key: ccache-release-linux-${{ github.run_id }}
-          restore-keys: |
-            ccache-release-linux-
-            ccache-qt-Linux-
-            ccache-Linux-
-
+      # Official release builds compile depends/ and C++ objects from clean
+      # SHA-256-verified sources without restoring mutable GitHub Actions caches
+      # (eliminates cache-poisoning vectors flagged by zizmor).
       - name: Build depends for Linux (x86_64-pc-linux-gnu)
         run: |
-          if [ "${{ steps.cache-depends-linux.outputs.cache-hit }}" = "true" ] && [ -f depends/x86_64-pc-linux-gnu/share/config.site ]; then
-            echo "Exact Linux depends cache hit — skipping make -C depends"
-          else
-            make -C depends HOST=x86_64-pc-linux-gnu -j"$(nproc)"
-          fi
+          make -C depends HOST=x86_64-pc-linux-gnu -j"$(nproc)"
           test -f depends/x86_64-pc-linux-gnu/share/config.site
 
       - name: Configure and build Mastercoin Core + Mastercoin-Qt
@@ -275,14 +252,8 @@ jobs:
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
-      - name: Restore ccache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: .ccache
-          key: ccache-release-macos-${{ github.run_id }}
-          restore-keys: |
-            ccache-release-macos-
-
+      # Official macOS release builds compile without restoring mutable GitHub
+      # Actions caches (eliminates cache-poisoning vectors flagged by zizmor).
       - name: Configure and build Mastercoin Core + Mastercoin-Qt (macOS arm64)
         run: |
           QT5_PREFIX="$(brew --prefix qt@5)"
@@ -373,33 +344,12 @@ jobs:
         with:
           targets: x86_64-pc-windows-gnu
 
-      - name: Cache depends (x86_64-w64-mingw32)
-        id: cache-depends
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            depends/built
-            depends/sources
-            depends/x86_64-w64-mingw32
-          key: depends-win64-${{ hashFiles('depends/**') }}
-          restore-keys: |
-            depends-win64-
-
-      - name: Restore ccache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: .ccache
-          key: ccache-release-win64-${{ github.run_id }}
-          restore-keys: |
-            ccache-release-win64-
-
+      # Official Windows release builds compile depends/ and C++ objects from
+      # clean SHA-256-verified sources without restoring mutable GitHub Actions
+      # caches (eliminates cache-poisoning vectors flagged by zizmor).
       - name: Build depends for Windows (x86_64-w64-mingw32)
         run: |
-          if [ "${{ steps.cache-depends.outputs.cache-hit }}" = "true" ] && [ -f depends/x86_64-w64-mingw32/share/config.site ]; then
-            echo "Exact Win64 depends cache hit — skipping make -C depends"
-          else
-            make -C depends HOST=x86_64-w64-mingw32 -j"$(nproc)"
-          fi
+          make -C depends HOST=x86_64-w64-mingw32 -j"$(nproc)"
 
       - name: Configure and build Mastercoin Core + Mastercoin-Qt (win64)
         env:

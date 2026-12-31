@@ -695,8 +695,10 @@ fn decode_base64_strict(s: &str) -> Option<Vec<u8>> {
 
 /// Accepts only a structurally valid MCW1 backup (mirrors the header checks
 /// in `mastercoin-shielded` `wallet_store::decrypt_wallet_bytes`): correct
-/// base64, `MCW1` magic, version 1, KDF rounds in `1..=5_000_000`, and at
-/// least a minimal ciphertext. A bare `TUNXMQ` prefix proves nothing.
+/// base64, `MCW1` magic, version 1, 2 or 3 (v2/v3 plaintext additionally
+/// carries persisted subaddress state — expanded list in v2, compact
+/// ranges in v3), KDF rounds in `1..=5_000_000`, and at least a minimal
+/// ciphertext. A bare `TUNXMQ` prefix proves nothing.
 fn is_valid_mcw1_base64(s: &str) -> bool {
     let Some(mut data) = decode_base64_strict(s.trim()) else {
         return false;
@@ -709,7 +711,7 @@ fn is_valid_mcw1_base64(s: &str) -> bool {
     let ok = data.len() >= 4 + 1 + 4 + 16 + 32 + 34
         && data.len() <= 64 * 1024
         && data[0..4] == *b"MCW1"
-        && data[4] == 1
+        && matches!(data[4], 1 | 2 | 3)
         && (1..=5_000_000).contains(&rounds);
     zeroize_slice(&mut data);
     ok

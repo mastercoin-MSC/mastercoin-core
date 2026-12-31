@@ -20,12 +20,16 @@
 use std::collections::BTreeSet;
 
 use mastercoin_consensus_ffi::wire;
-use mastercoin_ledger_core::{LedgerNetwork, PrivateDeltaMode, NOTE_TREE_CAPACITY};
+use mastercoin_ledger_core::{
+    extract_private_pool_sync_from_wal, LedgerNetwork, PrivateDeltaMode, WalRecord,
+    NOTE_TREE_CAPACITY,
+};
 use mastercoin_shielded::zeroize::{ct_eq_bytes, zeroize_bytes};
 use mastercoin_stark::poseidon2::hash_nullifier;
 use mastercoin_stark::sha256::sha256;
 use mastercoin_stark::{OutputNoteWitness, StarkDigest};
 
+use crate::hardening::{decrypt_note_memo, MEMO_MAGIC, MEMO_RECORD_LEN};
 use crate::{fill_os_random, Note, Prepared, SResult, Wallet};
 
 /// Fixed-size stack buffer scrubbed with volatile zero writes on drop so
@@ -238,15 +242,70 @@ pub fn note_nullifier(wallet: &Wallet, note: &Note) -> [u8; 32] {
 /// commitment is absent stays spent. A confirmed unspent note whose
 /// commitment vanishes fails closed.
 pub fn sync_wallet_from_wal(wallet: &mut Wallet, wal_bytes: &[u8]) -> SResult<WalSyncSummary> {
+    // Parse the canonical sync data up front so an invalid WAL fails
+    // before anything mutates; the shared view sync below validates and
+    // reconciles notes/leaves but its summary does not expose the
+    // spent-nullifier / next-nonce sets needed to replace this wallet's
+    // canonical replay state afterwards.
+    let sync = extract_private_pool_sync_from_wal(wal_bytes)
+        .map_err(|e| format!("invalid private-pool WAL: {e:?}"))?;
+
     let mut view = wallet.to_view_state()?;
     let acct = wallet.btc_key().ok().map(|k| k.compressed_pubkey());
-    let summary = mastercoin_private_view::sync_view_from_wal(
+    let mut summary = mastercoin_private_view::sync_view_from_wal(
         &mut view,
         wal_bytes,
         acct,
         Some(&mut wallet.shield_nonce),
     )?;
     wallet.apply_view_state(&view);
+
+    // Promote quarantined scanned notes against canonical evidence only
+    // after the validation above succeeds, so a WAL divergence error
+    // leaves the wallet (including the quarantine) untouched. Present in
+    // the WAL tree they become confirmed spendable notes at their
+    // canonical leaf; absent they are kept marked spent. A quarantined
+    // note can never fail this sync closed.
+    let (_, my_pk) = wallet.stark_keypair();
+    wallet.pending_leaves.clear();
+    for mut pn in std::mem::take(&mut wallet.pending_notes) {
+        if wallet.notes.iter().any(|n| n.asset == pn.asset && n.amount == pn.amount && n.salt == pn.salt) {
+            continue;
+        }
+        let cm = OutputNoteWitness { amount: pn.amount, pk_hash: my_pk, salt: pn.salt }
+            .commitment(wallet.network, pn.asset)
+            .to_bytes();
+        let was_spent = pn.spent;
+        if let Some(new_leaf) = wallet.leaves.iter().position(|l| l == &cm) {
+            pn.leaf = new_leaf;
+            pn.confirmed = true;
+            pn.spent = sync.spent_nullifiers.contains(&note_nullifier(wallet, &pn));
+        } else {
+            pn.spent = true;
+        }
+        if pn.spent && !was_spent {
+            summary.newly_marked_spent += 1;
+        }
+        if !pn.spent && pn.amount > 0 {
+            summary.unspent_notes += 1;
+        }
+        wallet.notes.push(pn);
+    }
+    // Canonical replay state is replaced, never unioned: nullifiers or
+    // shield nonces from reorged/rejected speculative scans must not
+    // blackhole legitimate replacement transfers, and shield nonces
+    // consumed on chain must block replays even if this wallet never
+    // scanned the originals.
+    wallet.canonical_nullifiers = sync.spent_nullifiers.clone();
+    wallet.canonical_nullifiers_known = true;
+    wallet.canonical_leaf_len = wallet.leaves.len();
+    wallet.speculative_nullifiers.clear();
+    wallet.speculative_shield_auths.clear();
+    wallet.canonical_next_shield_nonces = sync.next_nonces.clone();
+    // Record which shield output pair justified each canonical nonce so a
+    // later `reconcile_chain_leaves` (which has no WAL) can tell a reorged
+    // shield from one still on chain. Replaces, never unions.
+    wallet.canonical_shield_outputs = shield_outputs_from_wal(wal_bytes);
     Ok(WalSyncSummary {
         leaf_count: summary.leaf_count,
         unspent_notes: summary.unspent_notes,
@@ -254,6 +313,26 @@ pub fn sync_wallet_from_wal(wallet: &mut Wallet, wal_bytes: &[u8]) -> SResult<Wa
         exit_only_mode: summary.exit_only_mode,
         terminal_drain_mode: summary.terminal_drain_mode,
     })
+}
+
+fn shield_outputs_from_wal(wal_bytes: &[u8]) -> std::collections::BTreeMap<([u8; 33], u64), [[u8; 32]; 2]> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut offset = 0usize;
+    while offset < wal_bytes.len() {
+        let Ok((record, used)) = WalRecord::decode(&wal_bytes[offset..]) else { break };
+        if used == 0 { break; }
+        match record {
+            WalRecord::PrivateTransferApplied { mode, bound_account, new_commitments, shield_nonce, .. } if mode == PrivateDeltaMode::Shield => {
+                if let (Some(from), Some(nonce)) = (bound_account, shield_nonce) { out.insert((from, nonce), new_commitments); }
+            }
+            WalRecord::PrivateBatchApplied { entries, .. } => {
+                for e in entries { if e.mode == PrivateDeltaMode::Shield { if let (Some(from), Some(nonce)) = (e.bound_account, e.shield_nonce) { out.insert((from, nonce), e.new_commitments); } } }
+            }
+            _ => {}
+        }
+        offset += used;
+    }
+    out
 }
 
 /// Reconstruct a complete, exit-ready [`Wallet`] from ONLY the 32-byte master
@@ -265,6 +344,11 @@ pub fn recover_wallet_from_seed_and_wires(
 ) -> SResult<Wallet> {
     let mut wallet = Wallet::from_seed(network, seed);
     let (sk, my_pk) = wallet.stark_keypair();
+    // The MCPM1 viewing key is also derived purely from the seed, so an
+    // incoming memo payment is recoverable from the seed alone too.
+    let (mut raw_view_sk, _) = wallet.viewing_keypair();
+    let view_sk = ZeroizeBuf(raw_view_sk);
+    zeroize_bytes(&mut raw_view_sk);
     let my_acct = wallet.btc_key()?.compressed_pubkey();
     let mut spent_nullifiers: BTreeSet<[u8; 32]> = BTreeSet::new();
     let mut seen_commitments: BTreeSet<[u8; 32]> = BTreeSet::new();
@@ -291,14 +375,20 @@ pub fn recover_wallet_from_seed_and_wires(
         {
             return Err("duplicate note commitment in on-chain wire stream".into());
         }
-
+        // The wire stream is accepted on-chain history, i.e. canonical:
+        // track every shielder's next nonce (not just our own) so replay
+        // refusal after recovery matches WAL sync. Nullifiers land in
+        // `canonical_nullifiers` once, at the end.
         if st.mode == PrivateDeltaMode::Shield {
             if let Some(auth) = &pt.shield_auth {
-                if auth.from == my_acct {
-                    let next = auth.nonce.saturating_add(1);
-                    if next > wallet.shield_nonce {
-                        wallet.shield_nonce = next;
-                    }
+                let next = auth.nonce.saturating_add(1);
+                let entry = wallet.canonical_next_shield_nonces.entry(auth.from).or_insert(0);
+                if next > *entry {
+                    *entry = next;
+                }
+                wallet.canonical_shield_outputs.insert((auth.from, auth.nonce), st.new_commitments);
+                if auth.from == my_acct && next > wallet.shield_nonce {
+                    wallet.shield_nonce = next;
                 }
             }
         }
@@ -313,9 +403,18 @@ pub fn recover_wallet_from_seed_and_wires(
         wallet.leaves.push(st.new_commitments[0]);
         wallet.leaves.push(st.new_commitments[1]);
 
-        if !pt.encrypted_memos.is_empty() && pt.encrypted_memos.len() % SELF_RECOVERY_MEMO_LEN == 0
-        {
-            for chunk in pt.encrypted_memos.chunks_exact(SELF_RECOVERY_MEMO_LEN) {
+        // `encrypted_memos` is a mixed bundle (`MCPM1` 117-byte records and
+        // `MCSR1` 84-byte records, in either order). Walk it by magic instead
+        // of assuming pure `MCSR1`: memo sends carry both, and a pure-length
+        // gate would silently skip every recoverable note in them.
+        let memos = &pt.encrypted_memos;
+        let mut offset = 0usize;
+        while offset < memos.len() {
+            let rest = &memos[offset..];
+            if rest.len() >= SELF_RECOVERY_MEMO_LEN
+                && &rest[..5] == SELF_RECOVERY_MEMO_MAGIC.as_slice()
+            {
+                let chunk = &rest[..SELF_RECOVERY_MEMO_LEN];
                 for slot in 0u8..=1u8 {
                     let cm = &st.new_commitments[slot as usize];
                     if let Some(rec) = decrypt_self_recovery_memo(network, &seed, chunk, cm) {
@@ -341,11 +440,47 @@ pub fn recover_wallet_from_seed_and_wires(
                         }
                     }
                 }
+                offset += SELF_RECOVERY_MEMO_LEN;
+            } else if rest.len() >= MEMO_RECORD_LEN && &rest[..4] == MEMO_MAGIC.as_slice() {
+                let record = &rest[..MEMO_RECORD_LEN];
+                if let Ok(Some(memo)) = decrypt_note_memo(&view_sk.0, record) {
+                    if memo.network == network && memo.asset == st.asset && memo.amount > 0 {
+                        let check_digest = OutputNoteWitness {
+                            amount: memo.amount,
+                            pk_hash: my_pk,
+                            salt: memo.salt,
+                        }
+                        .commitment(network, memo.asset);
+                        let check_cm = check_digest.to_bytes();
+                        if let Some(slot) =
+                            st.new_commitments.iter().position(|cm| *cm == check_cm)
+                        {
+                            let leaf = base_leaf + slot;
+                            if seen_notes.insert((leaf, check_cm)) {
+                                let nf = hash_nullifier(network, &sk, &check_digest).to_bytes();
+                                wallet.notes.push(Note {
+                                    asset: memo.asset,
+                                    amount: memo.amount,
+                                    salt: memo.salt,
+                                    leaf,
+                                    spent: spent_nullifiers.contains(&nf),
+                                    confirmed: true,
+                                });
+                            }
+                        }
+                    }
+                }
+                offset += MEMO_RECORD_LEN;
+            } else {
+                break;
             }
         }
     }
 
     wallet.terminal_drain_mode = (wallet.leaves.len() as u64) > NOTE_TREE_CAPACITY - 2;
+    wallet.canonical_leaf_len = wallet.leaves.len();
+    wallet.canonical_nullifiers_known = true;
+    wallet.canonical_nullifiers = spent_nullifiers.clone();
 
     // Re-pass spent nullifiers in case a recovered note was spent in a later tx.
     let flags: Vec<bool> = wallet
