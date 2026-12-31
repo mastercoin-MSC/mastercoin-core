@@ -136,6 +136,46 @@ def p2pkh_script(address_hash160: bytes) -> bytes:
     return b"\x76\xa9\x14" + address_hash160 + b"\x88\xac"
 
 
+def p2wpkh_script(address_hash160: bytes) -> bytes:
+    return b"\x00\x14" + address_hash160
+
+
+_BECH32 = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+
+
+def _bech32_polymod(values: list[int]) -> int:
+    chk = 1
+    gen = [0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3]
+    for v in values:
+        top = chk >> 25
+        chk = (chk & 0x1FFFFFF) << 5 ^ v
+        for i in range(5):
+            if (top >> i) & 1:
+                chk ^= gen[i]
+    return chk
+
+
+def bech32_p2wpkh_address(hrp: str, priv32: bytes) -> str:
+    # BIP-173 witness v0 address; bcrt distinguishes regtest exactly,
+    # whereas legacy 0x6f base58 cannot distinguish testnet/regtest.
+    program = hash160(pubkey_compressed(priv32))
+    # Convert 8-bit program to 5-bit groups.
+    acc, bits, ret = 0, 0, []
+    for b in program:
+        acc = (acc << 8) | b
+        bits += 8
+        while bits >= 5:
+            bits -= 5
+            ret.append((acc >> bits) & 31)
+    if bits:
+        ret.append((acc << (5 - bits)) & 31)
+    data = [0] + ret
+    hrp_expand = [ord(x) >> 5 for x in hrp] + [0] + [ord(x) & 31 for x in hrp]
+    polymod = _bech32_polymod(hrp_expand + data + [0] * 6) ^ 1
+    checksum = [(polymod >> 5 * (5 - i)) & 31 for i in range(6)]
+    return hrp + "1" + "".join(_BECH32[d] for d in data + checksum)
+
+
 # ------------------------------------------------------------ RPC / CLI helpers
 
 
@@ -425,8 +465,11 @@ def main() -> int:
     insurer_priv = b"\x44" * 32
     outsider_priv = b"\x55" * 32
 
-    homeowner_addr = p2pkh_address(homeowner_priv)
-    contractor_addr = p2pkh_address(contractor_priv)
+    # Legacy base58 is the miner's node address; the escrow payout
+    # addresses use bcrt bech32 so the CLI can match regtest exactly.
+    homeowner_addr = bech32_p2wpkh_address("bcrt", homeowner_priv)
+    contractor_addr = bech32_p2wpkh_address("bcrt", contractor_priv)
+    miner_addr = p2pkh_address(homeowner_priv)
 
     rpc_port, p2p_port = pick_free_port(), pick_free_port()
     rpc_user, rpc_pass = "home_escrow_e2e", "home_escrow_e2e_secret"
@@ -445,6 +488,8 @@ def main() -> int:
             "homeowner_pk": write("homeowner.pk", pubkey_compressed(homeowner_priv).hex()),
             "contractor_pk": write("contractor.pk", pubkey_compressed(contractor_priv).hex()),
             "arbiter_pk": write("arbiter.pk", pubkey_compressed(arbiter_priv).hex()),
+            "insurer_pk": write("insurer.pk", pubkey_compressed(insurer_priv).hex()),
+            "outsider_pk": write("outsider.pk", pubkey_compressed(outsider_priv).hex()),
             "homeowner_key": write("homeowner.wif", wif_regtest(homeowner_priv)),
             "contractor_key": write("contractor.wif", wif_regtest(contractor_priv)),
             "arbiter_key": write("arbiter.wif", wif_regtest(arbiter_priv)),
@@ -486,7 +531,7 @@ def main() -> int:
                     raise
 
             # Mine 101 blocks to the homeowner so coinbase[0] is spendable.
-            blocks = rpc.call("generatetoaddress", [101, homeowner_addr])
+            blocks = rpc.call("generatetoaddress", [101, miner_addr])
             rpc.call("syncwithvalidationinterfacequeue")
             height = rpc.call("getblockcount")
             first = rpc.call("getblock", [blocks[0], 2])
@@ -501,6 +546,10 @@ def main() -> int:
 
             def create_escrow(name: str, locktime: int) -> tuple[Path, dict]:
                 out = tmp / name
+                # Every new escrow requires verified arbiter surety with
+                # an explicit caller-supplied trusted insurer.
+                profile = mint_surety(arbiter_priv, insurer_priv, 1_000_000, now - 10, now + 100_000)
+                profile_path = write(f"{name}.surety.json", json.dumps(profile))
                 created = run_cli(home_bin, [
                     "escrow-create", "--network", "regtest",
                     "--homeowner-pubkey-file", files["homeowner_pk"],
@@ -511,8 +560,12 @@ def main() -> int:
                     "--amount-sats", "100000",
                     "--refund-locktime", str(locktime),
                     "--job-digest", job_digest,
+                    "--surety-profile-file", profile_path,
+                    "--trusted-insurer-pubkey-file", files["insurer_pk"],
+                    "--now-unix", str(now),
                     "--out", str(out),
                 ])
+                assert created["arbiter_surety_profile"]["insurer_pubkey"] == pubkey_compressed(insurer_priv).hex()
                 return out, created
 
             def fund(escrow_file: Path, txid: str, vout: int, sats: int, out_name: str) -> dict:
@@ -522,6 +575,8 @@ def main() -> int:
                     "--utxo", f"{txid}:{vout}:{sats}:p2pkh",
                     "--homeowner-key-file", files["homeowner_key"],
                     "--change", homeowner_addr, "--fee-rate", "5",
+                    "--trusted-insurer-pubkey-file", files["insurer_pk"],
+                    "--now-unix", str(now),
                     "--out", str(out),
                 ])
                 assert funded["signed"] is True
@@ -538,8 +593,40 @@ def main() -> int:
             ok = run_cli(home_bin, [
                 "escrow-verify-surety", "--escrow", str(escrow1_file),
                 "--surety-profile-file", valid_path, "--now-unix", str(now),
+                "--trusted-insurer-pubkey-file", files["insurer_pk"],
             ])
             assert ok["valid"] is True
+
+            # No trusted insurer supplied, and an untrusted (self-minted)
+            # insurer, must both fail closed.
+            reason = run_cli(home_bin, [
+                "escrow-verify-surety", "--escrow", str(escrow1_file),
+                "--surety-profile-file", valid_path, "--now-unix", str(now),
+            ], expect_ok=False)
+            results["rejections"]["surety_no_trusted_insurer"] = reason
+            print(f"negative surety_no_trusted_insurer: rejected: {reason}")
+            untrusted_profile = mint_surety(arbiter_priv, outsider_priv, 1_000_000, now - 10, now + 100_000)
+            untrusted_path = write("surety_untrusted.json", json.dumps(untrusted_profile))
+            reason = run_cli(home_bin, [
+                "escrow-verify-surety", "--escrow", str(escrow1_file),
+                "--surety-profile-file", untrusted_path, "--now-unix", str(now),
+                "--trusted-insurer-pubkey-file", files["insurer_pk"],
+            ], expect_ok=False)
+            results["rejections"]["surety_untrusted_insurer"] = reason
+            print(f"negative surety_untrusted_insurer: rejected: {reason}")
+            # Creating without surety at all must fail.
+            reason = run_cli(home_bin, [
+                "escrow-create", "--network", "regtest",
+                "--homeowner-pubkey-file", files["homeowner_pk"],
+                "--contractor-pubkey-file", files["contractor_pk"],
+                "--arbiter-pubkey-file", files["arbiter_pk"],
+                "--homeowner-address", homeowner_addr,
+                "--contractor-address", contractor_addr,
+                "--amount-sats", "100000", "--refund-locktime", str(height + 50),
+                "--job-digest", job_digest, "--out", str(tmp / "no_surety.json"),
+            ], expect_ok=False)
+            results["rejections"]["create_without_surety"] = reason
+            print(f"negative create_without_surety: rejected: {reason}")
 
             for label, profile in [
                 ("surety_expired", mint_surety(arbiter_priv, insurer_priv, 1_000_000, now - 100_000, now - 1)),
@@ -550,6 +637,7 @@ def main() -> int:
                 reason = run_cli(home_bin, [
                     "escrow-verify-surety", "--escrow", str(escrow1_file),
                     "--surety-profile-file", p, "--now-unix", str(now),
+                    "--trusted-insurer-pubkey-file", files["insurer_pk"],
                 ], expect_ok=False)
                 results["rejections"][label] = reason
                 print(f"negative {label}: rejected: {reason}")
@@ -585,7 +673,7 @@ def main() -> int:
 
             fund_txid = rpc.call("sendrawtransaction", [funded1["raw_tx_hex"]])
             assert fund_txid == funded1["txid"]
-            rpc.call("generatetoaddress", [1, homeowner_addr])
+            rpc.call("generatetoaddress", [1, miner_addr])
             rpc.call("syncwithvalidationinterfacequeue")
 
             # Unsigned release draft for python-assembled negatives.
@@ -618,7 +706,7 @@ def main() -> int:
             assert released["signed"] is True
             release_txid = rpc.call("sendrawtransaction", [released["raw_tx_hex"]])
             assert release_txid == released["txid"] == txid_of(released["raw_tx_hex"])
-            rpc.call("generatetoaddress", [1, homeowner_addr])
+            rpc.call("generatetoaddress", [1, miner_addr])
             rpc.call("syncwithvalidationinterfacequeue")
             confirmed = rpc.call("getrawtransaction", [release_txid, True])
             assert confirmed["confirmations"] >= 1
@@ -632,32 +720,60 @@ def main() -> int:
             funded2 = fund(escrow2_file, coinbase2["txid"], 0, cb2_sats, "escrow2_funded.json")
             escrow2_file = tmp / "escrow2_funded.json"
             rpc.call("sendrawtransaction", [funded2["raw_tx_hex"]])
-            rpc.call("generatetoaddress", [1, homeowner_addr])
+            rpc.call("generatetoaddress", [1, miner_addr])
             rpc.call("syncwithvalidationinterfacequeue")
+
+            # Wrong-destination refund: take the unsigned refund draft,
+            # rewrite its payout to the contractor, sign it properly
+            # (homeowner + arbiter, in BIP-67 redeem-script order), then
+            # assert escrow-verify-spend rejects it.
+            refund_draft = run_cli(home_bin, [
+                "escrow-refund", "--escrow", str(escrow2_file), "--fee-rate", "5",
+            ])
+            assert refund_draft["signed"] is False
+            redeem2 = bytes.fromhex(escrow2["redeem_script_hex"])
+            wrong_tx = parse_tx(bytes.fromhex(refund_draft["raw_tx_hex"]))
+            contractor_h160 = hash160(pubkey_compressed(contractor_priv))
+            wrong_tx["outputs"][0]["script"] = p2wpkh_script(contractor_h160)
+            wrong_hex_unsigned = serialize_tx(wrong_tx).hex()
+            ordered_privs = sorted(
+                [homeowner_priv, arbiter_priv], key=lambda p: pubkey_compressed(p)
+            )
+            wrong_refund_hex = assemble_multisig(wrong_hex_unsigned, redeem2, ordered_privs)
+            reason = run_cli(home_bin, [
+                "escrow-verify-spend", "--escrow", str(escrow2_file),
+                "--tx-hex", wrong_refund_hex, "--kind", "refund",
+                "--trusted-insurer-pubkey-file", files["insurer_pk"],
+                "--now-unix", str(now),
+            ], expect_ok=False)
+            results["rejections"]["refund_wrong_destination"] = reason
+            print(f"negative refund_wrong_destination: rejected: {reason}")
 
             refund = run_cli(home_bin, [
                 "escrow-refund", "--escrow", str(escrow2_file),
                 "--signer-key-file", files["homeowner_key"],
                 "--signer-key-file", files["arbiter_key"],
-                "--fee-rate", "5", "--out", str(tmp / "escrow2_refunded.json"),
+                "--fee-rate", "5",
+                "--trusted-insurer-pubkey-file", files["insurer_pk"],
+                "--now-unix", str(now),
+                "--out", str(tmp / "escrow2_refunded.json"),
             ])
             assert refund["signed"] is True
             assert refund["lock_time"] == refund_locktime
 
-            # Refund paying a different address: rewrite the payout to the
-            # contractor in a copy; the tool's decoder/verifier path and
-            # the CLI refund builder both refuse non-homeowner payouts —
-            # here escrow-decode + a hand-built spend is checked by
-            # re-running the refund with a tampered escrow file is not
-            # possible, so assert the signed refund pays the homeowner
-            # and that a contractor-paid variant fails CLI verification
-            # via escrow-decode funding check being false is not used;
-            # instead verify the real refund output script directly.
+            # The genuine refund must pass escrow-verify-spend.
+            verified = run_cli(home_bin, [
+                "escrow-verify-spend", "--escrow", str(escrow2_file),
+                "--tx-hex", refund["raw_tx_hex"], "--kind", "refund",
+                "--trusted-insurer-pubkey-file", files["insurer_pk"],
+                "--now-unix", str(now),
+            ])
+            assert verified["valid"] is True
             refund_tx = parse_tx(bytes.fromhex(refund["raw_tx_hex"]))
             homeowner_h160 = hash160(pubkey_compressed(homeowner_priv))
-            assert refund_tx["outputs"][0]["script"] == p2pkh_script(homeowner_h160)
+            assert refund_tx["outputs"][0]["script"] == p2wpkh_script(homeowner_h160)
             results["rejections"]["refund_wrong_destination_checked"] = (
-                "signed refund pays homeowner; CLI refund builder hard-codes homeowner destination"
+                "escrow-verify-spend rejected a contractor-paid refund and accepted the homeowner refund"
             )
 
             verdict = rpc.call("testmempoolaccept", [[refund["raw_tx_hex"]]])
@@ -668,11 +784,11 @@ def main() -> int:
             print(f"negative refund_before_locktime: {results['rejections']['refund_before_locktime']}")
 
             # Mine past the locktime, then the same refund is accepted.
-            rpc.call("generatetoaddress", [6, homeowner_addr])
+            rpc.call("generatetoaddress", [6, miner_addr])
             rpc.call("syncwithvalidationinterfacequeue")
             assert rpc.call("getblockcount") > refund_locktime
             refund_txid = rpc.call("sendrawtransaction", [refund["raw_tx_hex"]])
-            rpc.call("generatetoaddress", [1, homeowner_addr])
+            rpc.call("generatetoaddress", [1, miner_addr])
             rpc.call("syncwithvalidationinterfacequeue")
             confirmed = rpc.call("getrawtransaction", [refund_txid, True])
             assert confirmed["confirmations"] >= 1

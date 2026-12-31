@@ -8,7 +8,9 @@
 //! and the `mastercoin-channel-escrow` surety gate for the arbiter.
 //! Does not change `flow.rs` (Omni SimpleSend escrow) behaviour.
 
-use mastercoin_channel_escrow::{verify_arbiter_eligible, ArbiterRegistry, ArbiterSuretyProfile};
+use mastercoin_channel_escrow::{
+    verify_arbiter_eligible, ArbiterRegistry, ArbiterRevocation, ArbiterSuretyProfile,
+};
 use mastercoin_tx::builder::{SpendingKind, UtxoInput};
 use mastercoin_tx::crypto::SecretKey;
 use mastercoin_tx::sighash::{sign_p2pkh_input, sign_p2sh_p2wpkh_input, sign_p2tr_keypath_input, PrevOut};
@@ -27,6 +29,40 @@ use crate::multisig::{
 };
 
 pub const BTC_ESCROW_VERSION: u8 = 1;
+/// Bounded fee a verified spend may deduct from the recorded funding value.
+pub const MAX_SPEND_FEE_SATS: u64 = 25_000;
+/// Maximum fee rate accepted when building spends/funding (sat/vB).
+pub const MAX_FEE_RATE_SAT_VB: u64 = 1_000;
+
+pub fn ensure_state_transition(from: BtcEscrowState, to: BtcEscrowState) -> Result<(), String> {
+    let ok = matches!(
+        (from, to),
+        (BtcEscrowState::Created, BtcEscrowState::Funded)
+            | (BtcEscrowState::Funded, BtcEscrowState::Released)
+            | (BtcEscrowState::Funded, BtcEscrowState::Refunded)
+    );
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "invalid escrow state transition {} -> {} (funding only from created; released/refunded are terminal; disputed/ruled are unreachable)",
+            from.as_str(),
+            to.as_str()
+        ))
+    }
+}
+
+pub fn tx_inputs_fully_signed(tx: &Transaction) -> Result<(), String> {
+    if tx.inputs.is_empty() {
+        return Err("transaction has no inputs".to_string());
+    }
+    for (i, inp) in tx.inputs.iter().enumerate() {
+        if inp.script_sig.is_empty() && inp.witness.is_empty() {
+            return Err(format!("transaction input {i} is not signed"));
+        }
+    }
+    Ok(())
+}
 
 /// Refuse mainnet; accept signet/testnet (both `Network::Testnet`) and regtest only.
 pub fn ensure_btc_escrow_network(network: Network) -> Result<(), String> {
@@ -170,6 +206,41 @@ pub struct BtcSuretyRef {
     pub bond_ceiling_sats: u64,
 }
 
+/// Full signed surety evidence as JSON (never a bare "valid" flag).
+pub fn surety_profile_json(p: &ArbiterSuretyProfile) -> String {
+    let bond = match &p.bond_address {
+        None => "null".to_string(),
+        Some(a) => format!("\"{}\"", a.replace('\\', "\\\\").replace('"', "\\\"")),
+    };
+    format!(
+        "{{\"version\":{},\"arbiter_pubkey\":\"{}\",\"insurer_pubkey\":\"{}\",\"fee_bps\":{},\"bond_ceiling_sats\":{},\"bond_address\":{},\"attestation_ref\":\"{}\",\"valid_from_unix\":{},\"valid_until_unix\":{},\"insurer_signature_hex\":\"{}\",\"arbiter_signature_hex\":\"{}\",\"revoked\":{},\"profile_signature_hex\":\"{}\"}}",
+        p.version,
+        hex::encode(&p.arbiter_pubkey),
+        hex::encode(&p.attestation.insurer_pubkey),
+        p.fee_bps,
+        p.bond_ceiling_atomic,
+        bond,
+        hex::encode(&p.attestation.attestation_ref),
+        p.attestation.valid_from_unix,
+        p.attestation.valid_until_unix,
+        hex::encode(&p.attestation.insurer_signature),
+        hex::encode(&p.attestation.arbiter_signature),
+        p.revoked,
+        hex::encode(&p.profile_signature),
+    )
+}
+
+pub fn revocation_json(r: &ArbiterRevocation) -> String {
+    format!(
+        "{{\"arbiter_pubkey\":\"{}\",\"revoked_at_unix\":{},\"reason_code\":{},\"signer_pubkey\":\"{}\",\"signature_hex\":\"{}\"}}",
+        hex::encode(&r.arbiter_pubkey),
+        r.revoked_at_unix,
+        r.reason_code,
+        hex::encode(&r.signer_pubkey),
+        hex::encode(&r.signature),
+    )
+}
+
 /// A created plain-BTC escrow descriptor.
 #[derive(Debug, Clone)]
 pub struct BtcEscrow {
@@ -180,9 +251,32 @@ pub struct BtcEscrow {
     pub funding: Option<BtcFundingRef>,
     pub settlement: Option<BtcSettlement>,
     pub arbiter_surety: Option<BtcSuretyRef>,
+    /// Full signed surety evidence; re-verified, never trusted as a flag.
+    pub arbiter_surety_profile: Option<ArbiterSuretyProfile>,
+    pub arbiter_revocations: Vec<ArbiterRevocation>,
 }
 
 impl BtcEscrow {
+    pub fn mark_funded(&mut self, funding: BtcFundingRef) -> Result<(), String> {
+        if self.funding.is_some() {
+            return Err("funding already recorded; never overwrite funding".to_string());
+        }
+        ensure_state_transition(self.state, BtcEscrowState::Funded)?;
+        self.funding = Some(funding);
+        self.state = BtcEscrowState::Funded;
+        Ok(())
+    }
+    pub fn mark_settled(&mut self, settlement: BtcSettlement) -> Result<(), String> {
+        let to = match settlement.kind.as_str() {
+            "release" => BtcEscrowState::Released,
+            "refund" => BtcEscrowState::Refunded,
+            other => return Err(format!("unknown settlement kind '{other}'")),
+        };
+        ensure_state_transition(self.state, to)?;
+        self.settlement = Some(settlement);
+        self.state = to;
+        Ok(())
+    }
     pub fn escrow_id_hex(&self) -> String {
         hex::encode(&self.escrow_id)
     }
@@ -222,8 +316,18 @@ impl BtcEscrow {
                 s.bond_ceiling_sats
             ),
         };
+        let profile = match &self.arbiter_surety_profile {
+            None => "null".to_string(),
+            Some(p) => surety_profile_json(p),
+        };
+        let revocations = self
+            .arbiter_revocations
+            .iter()
+            .map(revocation_json)
+            .collect::<Vec<_>>()
+            .join(",");
         format!(
-            "{{\"v\":{},\"network\":\"{}\",\"escrow_id\":\"{}\",\"homeowner_pubkey\":\"{}\",\"contractor_pubkey\":\"{}\",\"arbiter_pubkey\":\"{}\",\"homeowner_address\":\"{}\",\"contractor_address\":\"{}\",\"redeem_script_hex\":\"{}\",\"p2sh_address\":\"{}\",\"amount_sats\":{},\"refund_locktime\":{},\"funding\":{},\"state\":\"{}\",\"settlement\":{},\"job_digest\":\"{}\",\"arbiter_surety\":{}}}",
+            "{{\"v\":{},\"network\":\"{}\",\"escrow_id\":\"{}\",\"homeowner_pubkey\":\"{}\",\"contractor_pubkey\":\"{}\",\"arbiter_pubkey\":\"{}\",\"homeowner_address\":\"{}\",\"contractor_address\":\"{}\",\"redeem_script_hex\":\"{}\",\"p2sh_address\":\"{}\",\"amount_sats\":{},\"refund_locktime\":{},\"funding\":{},\"state\":\"{}\",\"settlement\":{},\"job_digest\":\"{}\",\"arbiter_surety\":{},\"arbiter_surety_profile\":{},\"arbiter_revocations\":[{}]}}",
             BTC_ESCROW_VERSION,
             net,
             self.escrow_id_hex(),
@@ -241,17 +345,27 @@ impl BtcEscrow {
             settlement,
             hex::encode(&self.terms.job_digest),
             surety,
+            profile,
+            revocations,
         )
     }
 }
 
 fn derive_escrow_id(escrow_script: &EscrowScript, terms: &BtcEscrowTerms) -> [u8; 32] {
-    // Payout addresses are bound by the escrow ID so a signer can detect
-    // any post-agreement substitution of homeowner/contractor payouts.
+    derive_escrow_id_with_surety(escrow_script, terms, None)
+}
+
+fn derive_escrow_id_with_surety(
+    escrow_script: &EscrowScript,
+    terms: &BtcEscrowTerms,
+    profile: Option<&ArbiterSuretyProfile>,
+) -> [u8; 32] {
+    // Payout addresses (and, when present, surety evidence) are bound by
+    // the escrow ID so a signer can detect post-agreement substitution.
     let homeowner_spk = terms.homeowner_address.script_pubkey();
     let contractor_spk = terms.contractor_address.script_pubkey();
     let mut data = Vec::with_capacity(
-        escrow_script.redeem_script.len() + homeowner_spk.len() + contractor_spk.len() + 48,
+        escrow_script.redeem_script.len() + homeowner_spk.len() + contractor_spk.len() + 128,
     );
     data.extend_from_slice(&escrow_script.redeem_script);
     data.extend_from_slice(&terms.amount_sats.to_be_bytes());
@@ -261,10 +375,20 @@ fn derive_escrow_id(escrow_script: &EscrowScript, terms: &BtcEscrowTerms) -> [u8
     data.extend_from_slice(&homeowner_spk);
     data.extend_from_slice(&(contractor_spk.len() as u32).to_be_bytes());
     data.extend_from_slice(&contractor_spk);
+    if let Some(p) = profile {
+        data.extend_from_slice(&p.attestation.insurer_pubkey);
+        data.extend_from_slice(&p.attestation.attestation_ref);
+        data.extend_from_slice(&p.bond_ceiling_atomic.to_be_bytes());
+        data.extend_from_slice(&p.attestation.valid_from_unix.to_be_bytes());
+        data.extend_from_slice(&p.attestation.valid_until_unix.to_be_bytes());
+    }
     sha256(&data)
 }
 
 /// Create: derive the 2-of-3 P2SH address from the three pubkeys.
+/// This is the uninsured draft constructor used to rebuild an escrow
+/// from a file; new escrows in the demo must use
+/// [`create_btc_escrow_with_surety`] (the CLI enforces that path).
 pub fn create_btc_escrow(terms: BtcEscrowTerms) -> Result<BtcEscrow, String> {
     let escrow_script = terms.validate_and_script()?;
     let escrow_id = derive_escrow_id(&escrow_script, &terms);
@@ -276,6 +400,53 @@ pub fn create_btc_escrow(terms: BtcEscrowTerms) -> Result<BtcEscrow, String> {
         funding: None,
         settlement: None,
         arbiter_surety: None,
+        arbiter_surety_profile: None,
+        arbiter_revocations: Vec::new(),
+    })
+}
+
+pub fn recompute_escrow_id(escrow: &BtcEscrow) -> [u8; 32] {
+    derive_escrow_id_with_surety(
+        &escrow.escrow_script,
+        &escrow.terms,
+        escrow.arbiter_surety_profile.as_ref(),
+    )
+}
+
+/// Create a new escrow whose committed terms include verified arbiter
+/// surety. Fails closed without caller-supplied trusted insurers.
+#[allow(clippy::too_many_arguments)]
+pub fn create_btc_escrow_with_surety(
+    terms: BtcEscrowTerms,
+    profile: ArbiterSuretyProfile,
+    trusted_insurers: &[[u8; 33]],
+    revocations: &[ArbiterRevocation],
+    now_unix: u64,
+    already_reserved_sats: u64,
+) -> Result<BtcEscrow, String> {
+    if profile.arbiter_pubkey != terms.arbiter_pubkey {
+        return Err("surety profile arbiter_pubkey does not match escrow arbiter".to_string());
+    }
+    let surety = verify_arbiter_surety(
+        &profile,
+        terms.amount_sats,
+        now_unix,
+        already_reserved_sats,
+        trusted_insurers,
+        revocations,
+    )?;
+    let escrow_script = terms.validate_and_script()?;
+    let escrow_id = derive_escrow_id_with_surety(&escrow_script, &terms, Some(&profile));
+    Ok(BtcEscrow {
+        terms,
+        escrow_script,
+        escrow_id,
+        state: BtcEscrowState::Created,
+        funding: None,
+        settlement: None,
+        arbiter_surety: Some(surety),
+        arbiter_surety_profile: Some(profile),
+        arbiter_revocations: revocations.to_vec(),
     })
 }
 
@@ -286,15 +457,54 @@ pub fn create_btc_escrow(terms: BtcEscrowTerms) -> Result<BtcEscrow, String> {
 /// aggregate (already-reserved + this) exposure within ceiling,
 /// not revoked. Delegates signature/window/ceiling/revocation checks
 /// to `verify_arbiter_eligible` and adds the aggregate-exposure check.
+fn ensure_trusted_insurer(
+    profile: &ArbiterSuretyProfile,
+    trusted_insurers: &[[u8; 33]],
+) -> Result<(), String> {
+    if trusted_insurers.is_empty() {
+        return Err("trusted insurer set is empty; surety requires explicit trusted insurer public keys supplied by the caller".to_string());
+    }
+    if profile.attestation.insurer_pubkey == profile.arbiter_pubkey {
+        return Err("self-minted insurer rejected: insurer_pubkey must differ from arbiter_pubkey".to_string());
+    }
+    if !trusted_insurers.contains(&profile.attestation.insurer_pubkey) {
+        return Err("insurer is not in the caller-supplied trusted insurer set (self-minted insurers are rejected)".to_string());
+    }
+    Ok(())
+}
+
+fn enforce_revocations(
+    profile: &ArbiterSuretyProfile,
+    revocations: &[ArbiterRevocation],
+) -> Result<(), String> {
+    for rev in revocations {
+        if rev.arbiter_pubkey != profile.arbiter_pubkey {
+            continue;
+        }
+        rev.verify(profile).map_err(|e| e.to_string())?;
+        return Err("arbiter is revoked by signed ArbiterRevocation data".to_string());
+    }
+    Ok(())
+}
+
+/// Fail-closed surety verification. The caller must supply explicit
+/// trusted insurer public keys; an empty trust set and self-minted
+/// (untrusted) insurers are rejected. Signed revocations are enforced.
+/// There is no alternate path that reports surety as valid without
+/// trusted insurers.
 pub fn verify_arbiter_surety(
     profile: &ArbiterSuretyProfile,
     escrow_amount_sats: u64,
     now_unix: u64,
     already_reserved_sats: u64,
+    trusted_insurers: &[[u8; 33]],
+    revocations: &[ArbiterRevocation],
 ) -> Result<BtcSuretyRef, String> {
     if profile.arbiter_pubkey == [0u8; 33] {
         return Err("arbiter pubkey must be non-zero".to_string());
     }
+    ensure_trusted_insurer(profile, trusted_insurers)?;
+    enforce_revocations(profile, revocations)?;
     verify_arbiter_eligible(profile, escrow_amount_sats, now_unix).map_err(|e| e.to_string())?;
     let next = already_reserved_sats
         .checked_add(escrow_amount_sats)
@@ -312,6 +522,51 @@ pub fn verify_arbiter_surety(
     })
 }
 
+/// Re-verify the full surety evidence stored on an escrow from
+/// caller-supplied trusted insurers and revocation data. A stored
+/// summary or "valid" flag is never trusted on its own.
+pub fn reverify_stored_surety(
+    escrow: &BtcEscrow,
+    trusted_insurers: &[[u8; 33]],
+    revocations: &[ArbiterRevocation],
+    now_unix: u64,
+    already_reserved_sats: u64,
+) -> Result<BtcSuretyRef, String> {
+    let profile = escrow
+        .arbiter_surety_profile
+        .as_ref()
+        .ok_or_else(|| "escrow has no stored arbiter surety evidence; arbiter surety is required".to_string())?;
+    if profile.arbiter_pubkey != escrow.terms.arbiter_pubkey {
+        return Err("stored surety arbiter_pubkey does not match escrow arbiter".to_string());
+    }
+    let mut all_revocations = escrow.arbiter_revocations.clone();
+    all_revocations.extend_from_slice(revocations);
+    verify_arbiter_surety(
+        profile,
+        escrow.terms.amount_sats,
+        now_unix,
+        already_reserved_sats,
+        trusted_insurers,
+        &all_revocations,
+    )
+}
+
+/// If the arbiter is among `signers`, surety must re-verify; otherwise
+/// (cooperative homeowner+contractor paths) the spend stays available
+/// even if the arbiter's surety has expired, so funds cannot be locked.
+pub fn ensure_surety_for_signers(
+    escrow: &BtcEscrow,
+    signers: &[[u8; 33]],
+    trusted_insurers: &[[u8; 33]],
+    revocations: &[ArbiterRevocation],
+    now_unix: u64,
+) -> Result<(), String> {
+    if signers.contains(&escrow.terms.arbiter_pubkey) {
+        reverify_stored_surety(escrow, trusted_insurers, revocations, now_unix, 0)?;
+    }
+    Ok(())
+}
+
 /// Registry-backed gate: also honours registry revocation and the
 /// registry's reserved exposure for this arbiter.
 pub fn verify_arbiter_surety_registry(
@@ -320,6 +575,14 @@ pub fn verify_arbiter_surety_registry(
     escrow_amount_sats: u64,
     now_unix: u64,
 ) -> Result<BtcSuretyRef, String> {
+    // Registry only registers profiles from its trusted insurer set, so
+    // an unregistered/untrusted insurer cannot reach this point.
+    let known = registry
+        .get(arbiter_pubkey)
+        .ok_or_else(|| "arbiter is not registered".to_string())?;
+    if !registry.is_trusted_insurer(&known.attestation.insurer_pubkey) {
+        return Err("insurer is not in the registry trusted insurer set".to_string());
+    }
     registry
         .verify_registered_eligible(arbiter_pubkey, escrow_amount_sats, now_unix)
         .map_err(|e| e.to_string())?;
@@ -409,8 +672,25 @@ pub fn build_btc_funding_tx(
     if homeowner_inputs.is_empty() {
         return Err("at least one homeowner input is required".to_string());
     }
-    if fee_rate_sat_vb == 0 {
-        return Err("fee_rate_sat_vb must be >= 1".to_string());
+    if fee_rate_sat_vb == 0 || fee_rate_sat_vb > MAX_FEE_RATE_SAT_VB {
+        return Err("fee_rate_sat_vb must be in 1..=MAX_FEE_RATE_SAT_VB".to_string());
+    }
+    if escrow.state != BtcEscrowState::Created {
+        return Err(format!(
+            "funding is only allowed from created state (current: {})",
+            escrow.state.as_str()
+        ));
+    }
+    if escrow.funding.is_some() {
+        return Err("funding already recorded; never overwrite funding".to_string());
+    }
+    for (i, u) in homeowner_inputs.iter().enumerate() {
+        if u.value_sats == 0 || u.value_sats > MAX_MONEY_SATS {
+            return Err(format!("input {i} value out of range 1..=MAX_MONEY_SATS"));
+        }
+        if homeowner_inputs[..i].iter().any(|p| p.outpoint == u.outpoint) {
+            return Err("duplicate input outpoint in funding inputs".to_string());
+        }
     }
     ensure_btc_escrow_network(escrow.terms.network)?;
     ensure_address_network(&change_address, escrow.terms.network)?;
@@ -430,10 +710,12 @@ pub fn build_btc_funding_tx(
             }
         }
     }
-    let total_in: u64 = homeowner_inputs
-        .iter()
-        .map(|u| u.value_sats)
-        .sum::<u64>();
+    let mut total_in: u64 = 0;
+    for u in &homeowner_inputs {
+        total_in = total_in
+            .checked_add(u.value_sats)
+            .ok_or_else(|| "total input value overflow".to_string())?;
+    }
     if total_in > MAX_MONEY_SATS {
         return Err("total input value exceeds MAX_MONEY".to_string());
     }
@@ -455,8 +737,9 @@ pub fn build_btc_funding_tx(
         let need_with = escrow
             .terms
             .amount_sats
-            .saturating_add(fee_with)
-            .saturating_add(dust_change);
+            .checked_add(fee_with)
+            .and_then(|v| v.checked_add(dust_change))
+            .ok_or_else(|| "funding requirement overflow".to_string())?;
         if total_in >= need_with {
             let change = total_in - escrow.terms.amount_sats - fee_with;
             (
@@ -472,7 +755,11 @@ pub fn build_btc_funding_tx(
             let v_without = estimate_vsize(&input_types, &[escrow_out_size])
                 .map_err(|e| e.to_string())?;
             let fee_min = fee_sats(v_without, fee_rate_sat_vb);
-            let need = escrow.terms.amount_sats.saturating_add(fee_min);
+            let need = escrow
+                .terms
+                .amount_sats
+                .checked_add(fee_min)
+                .ok_or_else(|| "funding requirement overflow".to_string())?;
             if total_in < need {
                 return Err(format!(
                     "insufficient funds for BTC funding: total_in={} sat, required={} sat (escrow={} + fee={})",
@@ -480,6 +767,11 @@ pub fn build_btc_funding_tx(
                 ));
             }
             let fee = total_in - escrow.terms.amount_sats;
+            if fee < fee_min {
+                return Err(format!(
+                    "no-change funding fee {fee} is below the minimum {fee_min} for the requested fee rate"
+                ));
+            }
             (
                 vec![TxOut { value: escrow.terms.amount_sats, script_pubkey: escrow_spk.clone() }],
                 0,
@@ -578,8 +870,23 @@ fn build_btc_spend(
     fee_utxo: Option<UtxoInput>,
     fee_rate_sat_vb: u64,
 ) -> Result<BtcSpendDraft, String> {
-    if fee_rate_sat_vb == 0 {
-        return Err("fee_rate_sat_vb must be >= 1".to_string());
+    if fee_rate_sat_vb == 0 || fee_rate_sat_vb > MAX_FEE_RATE_SAT_VB {
+        return Err("fee_rate_sat_vb must be in 1..=MAX_FEE_RATE_SAT_VB".to_string());
+    }
+    if escrow_value_sats == 0 || escrow_value_sats > MAX_MONEY_SATS {
+        return Err("escrow_value_sats out of range 1..=MAX_MONEY_SATS".to_string());
+    }
+    if let Some(fu) = &fee_utxo {
+        // Reject unsupported fee inputs before producing a co-signing draft.
+        if fu.kind == SpendingKind::P2tr {
+            return Err("P2TR fee inputs are not supported for BTC escrow spends".to_string());
+        }
+        if fu.value_sats == 0 || fu.value_sats > MAX_MONEY_SATS {
+            return Err("fee input value out of range 1..=MAX_MONEY_SATS".to_string());
+        }
+        if fu.outpoint == escrow_outpoint {
+            return Err("duplicate input outpoint: fee input repeats the escrow input".to_string());
+        }
     }
     if escrow_value_sats < escrow.terms.amount_sats {
         return Err(format!(
@@ -689,6 +996,40 @@ pub fn sign_btc_escrow_input(draft: &BtcSpendDraft, sk: &SecretKey) -> Result<Pa
     sign_p2sh_multisig_input(&draft.tx, 0, &draft.escrow_script, sk)
 }
 
+/// Single signer policy shared by finalize and verify paths.
+/// Release: contractor plus homeowner-or-arbiter.
+/// Refund: homeowner plus arbiter-or-contractor.
+pub fn check_spend_signer_policy(
+    escrow: &BtcEscrow,
+    kind: BtcSpendKind,
+    signers: &[[u8; 33]],
+) -> Result<(), String> {
+    let has = |pk: [u8; 33]| signers.contains(&pk);
+    if signers.len() != 2 {
+        return Err("spend requires exactly 2 signers".to_string());
+    }
+    match kind {
+        BtcSpendKind::Release => {
+            if !(has(escrow.terms.contractor_pubkey)
+                && (has(escrow.terms.homeowner_pubkey) || has(escrow.terms.arbiter_pubkey)))
+            {
+                return Err(
+                    "release requires contractor plus homeowner (or arbiter in a dispute)"
+                        .to_string(),
+                );
+            }
+        }
+        BtcSpendKind::Refund => {
+            if !(has(escrow.terms.homeowner_pubkey)
+                && (has(escrow.terms.arbiter_pubkey) || has(escrow.terms.contractor_pubkey)))
+            {
+                return Err("refund requires homeowner plus arbiter (or contractor)".to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn finalize_btc_spend_inner(
     escrow: &BtcEscrow,
     draft: &BtcSpendDraft,
@@ -746,30 +1087,7 @@ fn finalize_btc_spend_inner(
     }
     // Every spend is verified before it is returned.
     let signers = verify_p2sh_multisig_script_sig(&tx, 0, &draft.escrow_script.script_pubkey)?;
-    // Signer-set policy.
-    let has = |pk: [u8; 33]| signers.contains(&pk);
-    match draft.kind {
-        BtcSpendKind::Release => {
-            let ok = has(escrow.terms.contractor_pubkey)
-                && (has(escrow.terms.homeowner_pubkey) || has(escrow.terms.arbiter_pubkey))
-                && signers.len() == 2;
-            if !ok {
-                return Err(
-                    "release requires contractor plus homeowner (or arbiter in a dispute)".to_string(),
-                );
-            }
-        }
-        BtcSpendKind::Refund => {
-            let ok = has(escrow.terms.homeowner_pubkey)
-                && (has(escrow.terms.arbiter_pubkey) || has(escrow.terms.contractor_pubkey))
-                && signers.len() == 2;
-            if !ok {
-                return Err(
-                    "refund requires homeowner plus arbiter (or contractor)".to_string(),
-                );
-            }
-        }
-    }
+    check_spend_signer_policy(escrow, draft.kind, &signers)?;
     Ok(tx)
 }
 
@@ -799,25 +1117,53 @@ pub fn finalize_btc_refund(
     finalize_btc_spend_inner(escrow, draft, partial_sigs, fee_signer)
 }
 
-/// Verify a finalized spend and return its signers.
+/// Verify a finalized spend and return its signers. Requires exactly
+/// the recorded funding outpoint as the sole input, a single payout of
+/// funding value minus a bounded fee, the kind's locktime, and the
+/// shared signer policy.
 pub fn verify_btc_spend(
     escrow: &BtcEscrow,
     tx: &Transaction,
     kind: BtcSpendKind,
 ) -> Result<Vec<[u8; 33]>, String> {
-    let signers = verify_p2sh_multisig_script_sig(tx, 0, &escrow.escrow_script.script_pubkey)?;
+    let funding = escrow
+        .funding
+        .as_ref()
+        .ok_or_else(|| "escrow has no recorded funding outpoint".to_string())?;
+    if tx.inputs.len() != 1 {
+        return Err("spend must have exactly the expected escrow input".to_string());
+    }
+    if tx.inputs[0].previous_output != funding.outpoint {
+        return Err("spend input does not match the recorded funding outpoint".to_string());
+    }
+    if tx.outputs.len() != 1 {
+        return Err("spend must have exactly one payout output".to_string());
+    }
+    let payout = tx.outputs[0].value;
+    if payout == 0 || payout > MAX_MONEY_SATS || funding.value_sats > MAX_MONEY_SATS {
+        return Err("payout/funding value out of range 1..=MAX_MONEY_SATS".to_string());
+    }
+    if payout > funding.value_sats {
+        return Err("payout exceeds recorded funding value".to_string());
+    }
+    let fee = funding.value_sats - payout;
+    if fee == 0 || fee > MAX_SPEND_FEE_SATS {
+        return Err(format!(
+            "spend fee {fee} is outside the bounded range 1..={MAX_SPEND_FEE_SATS} (payout must equal escrow amount minus a bounded fee)"
+        ));
+    }
+    let dest_spk = tx.outputs[0].script_pubkey.clone();
     match kind {
         BtcSpendKind::Release => {
-            if tx.outputs.len() != 1
-                || tx.outputs[0].script_pubkey != escrow.terms.contractor_address.script_pubkey()
-            {
+            if dest_spk != escrow.terms.contractor_address.script_pubkey() {
                 return Err("release must pay the contractor address".to_string());
+            }
+            if tx.lock_time != 0 {
+                return Err("release must have nLockTime 0".to_string());
             }
         }
         BtcSpendKind::Refund => {
-            if tx.outputs.len() != 1
-                || tx.outputs[0].script_pubkey != escrow.terms.homeowner_address.script_pubkey()
-            {
+            if dest_spk != escrow.terms.homeowner_address.script_pubkey() {
                 return Err("refund must pay the homeowner address".to_string());
             }
             if tx.lock_time != escrow.terms.refund_locktime
@@ -827,6 +1173,8 @@ pub fn verify_btc_spend(
             }
         }
     }
+    let signers = verify_p2sh_multisig_script_sig(tx, 0, &escrow.escrow_script.script_pubkey)?;
+    check_spend_signer_policy(escrow, kind, &signers)?;
     Ok(signers)
 }
 
@@ -943,14 +1291,22 @@ mod tests {
         assert!(validate_btc_funding_tx(&low, &f.escrow).is_err());
     }
 
+    fn funded_escrow(f: &Fixture) -> BtcEscrow {
+        let mut e = f.escrow.clone();
+        e.funding = Some(BtcFundingRef { outpoint: funded_op(), value_sats: 100_000 });
+        e.state = BtcEscrowState::Funded;
+        e
+    }
+
     #[test]
     fn release_happy_and_dispute_paths_verify() {
         let f = fixture(Network::Regtest);
+        let escrow = funded_escrow(&f);
         let draft = build_btc_release_tx(&f.escrow, funded_op(), 100_000, None, 5).expect("draft");
         let s1 = sign_btc_escrow_input(&draft, &f.homeowner).unwrap();
         let s2 = sign_btc_escrow_input(&draft, &f.contractor).unwrap();
         let tx = finalize_btc_release(&f.escrow, &draft, &[s1, s2], None).expect("finalize");
-        let signers = verify_btc_spend(&f.escrow, &tx, BtcSpendKind::Release).unwrap();
+        let signers = verify_btc_spend(&escrow, &tx, BtcSpendKind::Release).unwrap();
         assert_eq!(signers.len(), 2);
         assert_eq!(tx.outputs[0].script_pubkey, f.escrow.terms.contractor_address.script_pubkey());
 
@@ -995,6 +1351,7 @@ mod tests {
     #[test]
     fn refund_locktime_sequence_and_destination() {
         let f = fixture(Network::Regtest);
+        let escrow = funded_escrow(&f);
         let draft = build_btc_refund_tx(&f.escrow, funded_op(), 100_000, None, 5).unwrap();
         assert_eq!(draft.tx.lock_time, 500_000);
         assert_eq!(draft.tx.inputs[0].sequence, LOCKTIME_ENABLED_SEQUENCE);
@@ -1002,42 +1359,123 @@ mod tests {
         let a = sign_btc_escrow_input(&draft, &f.arbiter).unwrap();
         let tx = finalize_btc_refund(&f.escrow, &draft, &[h, a], None).unwrap();
         assert_eq!(tx.outputs[0].script_pubkey, f.escrow.terms.homeowner_address.script_pubkey());
-        assert!(check_refund_pays_homeowner(&tx, &f.escrow).is_ok());
+        assert!(check_refund_pays_homeowner(&tx, &escrow).is_ok());
 
         // Tampered destination (pay contractor instead) is rejected.
         let mut bad = tx.clone();
         bad.outputs[0].script_pubkey = f.escrow.terms.contractor_address.script_pubkey();
-        assert!(check_refund_pays_homeowner(&bad, &f.escrow).is_err());
-        assert!(verify_btc_spend(&f.escrow, &bad, BtcSpendKind::Refund).is_err());
+        assert!(check_refund_pays_homeowner(&bad, &escrow).is_err());
+        assert!(verify_btc_spend(&escrow, &bad, BtcSpendKind::Refund).is_err());
+        // Wrong outpoint, excessive fee / short payout, extra input, wrong locktime.
+        let mut wrong_op = tx.clone();
+        wrong_op.inputs[0].previous_output = OutPoint { txid: [0xcc; 32], vout: 0 };
+        assert!(verify_btc_spend(&escrow, &wrong_op, BtcSpendKind::Refund).is_err());
+        let mut short = tx.clone();
+        short.outputs[0].value = 10_000;
+        assert!(verify_btc_spend(&escrow, &short, BtcSpendKind::Refund).is_err());
+        let mut extra = tx.clone();
+        extra.inputs.push(extra.inputs[0].clone());
+        assert!(verify_btc_spend(&escrow, &extra, BtcSpendKind::Refund).is_err());
+        let mut bad_lock = tx.clone();
+        bad_lock.lock_time = 0;
+        assert!(verify_btc_spend(&escrow, &bad_lock, BtcSpendKind::Refund).is_err());
     }
 
     #[test]
     fn surety_valid_and_negatives() {
         let f = fixture(Network::Regtest);
         let now = 1_700_000_000u64;
+        let trusted = vec![f.insurer.compressed_pubkey()];
         let good = surety(&f, 1_000_000, now - 10, now + 10_000);
-        assert!(verify_arbiter_surety(&good, 100_000, now, 0).is_ok());
+        assert!(verify_arbiter_surety(&good, 100_000, now, 0, &trusted, &[]).is_ok());
+        // Empty trust set and untrusted (self-minted) insurer fail closed.
+        assert!(verify_arbiter_surety(&good, 100_000, now, 0, &[], &[]).is_err());
+        let outsider = key(99, Network::Regtest);
+        assert!(verify_arbiter_surety(&good, 100_000, now, 0, &[outsider.compressed_pubkey()], &[]).is_err());
         // Expired.
         let expired = surety(&f, 1_000_000, now - 10_000, now - 1);
-        assert!(verify_arbiter_surety(&expired, 100_000, now, 0).is_err());
+        assert!(verify_arbiter_surety(&expired, 100_000, now, 0, &trusted, &[]).is_err());
         // Not yet valid.
         let future = surety(&f, 1_000_000, now + 100, now + 10_000);
-        assert!(verify_arbiter_surety(&future, 100_000, now, 0).is_err());
+        assert!(verify_arbiter_surety(&future, 100_000, now, 0, &trusted, &[]).is_err());
         // Ceiling below amount.
         let low = surety(&f, 50_000, now - 10, now + 10_000);
-        assert!(verify_arbiter_surety(&low, 100_000, now, 0).is_err());
+        assert!(verify_arbiter_surety(&low, 100_000, now, 0, &trusted, &[]).is_err());
         // Aggregate exposure exceeds ceiling.
-        assert!(verify_arbiter_surety(&good, 100_000, now, 950_000).is_err());
-        assert!(verify_arbiter_surety(&good, 100_000, now, 900_000).is_ok());
-        // Revoked.
+        assert!(verify_arbiter_surety(&good, 100_000, now, 950_000, &trusted, &[]).is_err());
+        assert!(verify_arbiter_surety(&good, 100_000, now, 900_000, &trusted, &[]).is_ok());
+        // Revoked flag.
         let mut revoked = surety(&f, 1_000_000, now - 10, now + 10_000);
         revoked.revoked = true;
-        // Re-signing is not needed: verify checks revoked after profile sig.
-        assert!(verify_arbiter_surety(&revoked, 100_000, now, 0).is_err());
+        assert!(verify_arbiter_surety(&revoked, 100_000, now, 0, &trusted, &[]).is_err());
+        // Signed ArbiterRevocation data is enforced.
+        let mut rev = ArbiterRevocation {
+            arbiter_pubkey: f.arbiter.compressed_pubkey(),
+            revoked_at_unix: now,
+            reason_code: 1,
+            signer_pubkey: f.insurer.compressed_pubkey(),
+            signature: Vec::new(),
+        };
+        rev.sign(&f.insurer).unwrap();
+        assert!(verify_arbiter_surety(&good, 100_000, now, 0, &trusted, &[rev]).is_err());
         // Forged insurer signature.
         let mut forged = surety(&f, 1_000_000, now - 10, now + 10_000);
         forged.attestation.insurer_signature = vec![0x30, 0x00];
-        assert!(verify_arbiter_surety(&forged, 100_000, now, 0).is_err());
+        assert!(verify_arbiter_surety(&forged, 100_000, now, 0, &trusted, &[]).is_err());
+    }
+
+    #[test]
+    fn surety_required_create_and_cooperative_refund_after_expiry() {
+        let f = fixture(Network::Regtest);
+        let now = 1_700_000_000u64;
+        let trusted = vec![f.insurer.compressed_pubkey()];
+        let profile = surety(&f, 1_000_000, now - 10, now + 10_000);
+        // Empty trust set cannot create.
+        assert!(create_btc_escrow_with_surety(f.escrow.terms.clone(), profile.clone(), &[], &[], now, 0).is_err());
+        let mut escrow = create_btc_escrow_with_surety(f.escrow.terms.clone(), profile, &trusted, &[], now, 0).expect("create with surety");
+        assert!(escrow.arbiter_surety_profile.is_some());
+        let j = escrow.to_public_json();
+        assert!(j.contains("insurer_signature_hex"));
+        assert!(j.contains("profile_signature_hex"));
+        // After expiry, arbiter-signed settlement fails but cooperative
+        // homeowner+contractor refund check (no arbiter signer) passes.
+        escrow.funding = Some(BtcFundingRef { outpoint: funded_op(), value_sats: 100_000 });
+        let arb = vec![f.arbiter.compressed_pubkey()];
+        assert!(ensure_surety_for_signers(&escrow, &arb, &trusted, &[], now + 20_000).is_err());
+        let coop = vec![f.homeowner.compressed_pubkey(), f.contractor.compressed_pubkey()];
+        assert!(ensure_surety_for_signers(&escrow, &coop, &[], &[], now + 20_000).is_ok());
+        // Release signer policy negatives via verify path are covered elsewhere.
+        assert!(check_spend_signer_policy(&escrow, BtcSpendKind::Release, &coop).is_ok());
+        assert!(check_spend_signer_policy(&escrow, BtcSpendKind::Release, &[f.homeowner.compressed_pubkey(), f.arbiter.compressed_pubkey()]).is_err());
+    }
+
+    #[test]
+    fn state_transitions_and_input_guards() {
+        let f = fixture(Network::Regtest);
+        assert!(ensure_state_transition(BtcEscrowState::Created, BtcEscrowState::Funded).is_ok());
+        assert!(ensure_state_transition(BtcEscrowState::Funded, BtcEscrowState::Released).is_ok());
+        assert!(ensure_state_transition(BtcEscrowState::Released, BtcEscrowState::Funded).is_err());
+        assert!(ensure_state_transition(BtcEscrowState::Refunded, BtcEscrowState::Released).is_err());
+        assert!(ensure_state_transition(BtcEscrowState::Created, BtcEscrowState::Released).is_err());
+        assert!(ensure_state_transition(BtcEscrowState::Funded, BtcEscrowState::Disputed).is_err());
+        // Duplicate funding inputs and duplicate overwrite.
+        let utxo = |v: u64| UtxoInput { outpoint: funded_op(), value_sats: v, kind: SpendingKind::P2pkh, secret_key: Some(f.homeowner.clone()) };
+        let change = f.escrow.terms.homeowner_address.clone();
+        assert!(build_btc_funding_tx(&f.escrow, vec![utxo(200_000), utxo(10_000)], change.clone(), 5).is_err());
+        // Oversized input (checked sum / MAX_MONEY).
+        assert!(build_btc_funding_tx(&f.escrow, vec![utxo(MAX_MONEY_SATS + 1)], change.clone(), 5).is_err());
+        // P2TR fee input rejected at build time.
+        let fee = UtxoInput { outpoint: OutPoint { txid: [0xdd; 32], vout: 0 }, value_sats: 10_000, kind: SpendingKind::P2tr, secret_key: None };
+        assert!(build_btc_release_tx(&f.escrow, funded_op(), 100_000, Some(fee), 5).is_err());
+        // Duplicate fee/escrow outpoint rejected at build time.
+        let fee2 = UtxoInput { outpoint: funded_op(), value_sats: 10_000, kind: SpendingKind::P2pkh, secret_key: None };
+        assert!(build_btc_release_tx(&f.escrow, funded_op(), 100_000, Some(fee2), 5).is_err());
+        // mark_funded never overwrites.
+        let mut e = f.escrow.clone();
+        e.mark_funded(BtcFundingRef { outpoint: funded_op(), value_sats: 100_000 }).unwrap();
+        assert!(e.mark_funded(BtcFundingRef { outpoint: funded_op(), value_sats: 100_000 }).is_err());
+        assert!(e.mark_settled(BtcSettlement { txid: "aa".into(), kind: "release".into() }).is_ok());
+        assert!(e.mark_settled(BtcSettlement { txid: "bb".into(), kind: "refund".into() }).is_err());
     }
 
     #[test]
