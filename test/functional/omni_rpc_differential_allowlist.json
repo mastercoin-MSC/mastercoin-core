@@ -1,0 +1,4 @@
+{
+  "_comment": "Every entry must be explained in doc/mastercoin/OMNI-RPC-DIFFERENTIAL.md. An empty allowlist means zero tolerated differences: any live difference fails CI until it is recorded here and in the doc. Additive mastercoin-core fields are differences too and belong here once observed live in CI, marked additive in the doc.",
+  "allowlist": []
+}

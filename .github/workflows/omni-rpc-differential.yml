@@ -1,0 +1,83 @@
+# Differential RPC test: mastercoin-core (PR head) vs Omni Core v0.12.0.1.
+name: Omni RPC Differential
+
+on:
+  pull_request:
+    paths:
+      - 'test/functional/omni_rpc_differential.py'
+      - 'test/functional/omni_rpc_differential_allowlist.json'
+      - 'contrib/mastercoin/tools/run_omni_rpc_differential.sh'
+      - '.github/workflows/omni-rpc-differential.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  differential:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout mastercoin-core (PR head)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: mastercoin
+          persist-credentials: false
+
+      - name: Checkout Omni Core v0.12.0.1 (unmodified upstream)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: OmniLayer/omnicore
+          ref: v0.12.0.1
+          path: upstream
+          persist-credentials: false
+
+      - name: Record upstream tag commit
+        run: |
+          cd upstream
+          echo "UPSTREAM_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          git rev-parse HEAD
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y build-essential libtool autotools-dev automake pkg-config bsdmainutils python3 libevent-dev libboost-dev libsqlite3-dev libdb5.3++-dev
+
+      - name: Comparator self-test (no nodes)
+        run: python3 mastercoin/test/functional/omni_rpc_differential.py --self-test
+
+      - name: Build upstream Omni Core v0.12.0.1
+        working-directory: upstream
+        run: |
+          ./autogen.sh
+          ./configure --without-gui --disable-bench --with-incompatible-bdb
+          make -j"$(nproc)" src/omnicored
+
+      - name: Build mastercoin-core (PR head)
+        working-directory: mastercoin
+        run: |
+          ./autogen.sh
+          ./configure --without-gui --disable-bench --with-incompatible-bdb
+          make -j"$(nproc)" src/omnicored
+
+      - name: Run differential harness on regtest
+        run: |
+          echo "upstream_commit=${UPSTREAM_COMMIT}" > omni-rpc-differential-report.json.meta
+          sh mastercoin/contrib/mastercoin/tools/run_omni_rpc_differential.sh \
+            "$GITHUB_WORKSPACE/upstream/src/omnicored" \
+            "$GITHUB_WORKSPACE/mastercoin/src/omnicored" \
+            omni-rpc-differential-report.json
+
+      - name: Upload difference report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: omni-rpc-differential-report
+          path: |
+            omni-rpc-differential-report.json
+            omni-rpc-differential-report.json.meta
+          if-no-files-found: warn

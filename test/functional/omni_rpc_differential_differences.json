@@ -1,0 +1,6 @@
+{
+  "_comment": "Machine-readable differences found by the live two-node run. NOT TESTED locally (sandbox cannot bind loopback sockets); populated from the GitHub Actions artifact of .github/workflows/omni-rpc-differential.yml. Do not hand-fill live results.",
+  "status": "NOT TESTED",
+  "upstream": "OmniLayer/omnicore tag v0.12.0.1 (commit resolved and recorded by CI)",
+  "differences": []
+}
