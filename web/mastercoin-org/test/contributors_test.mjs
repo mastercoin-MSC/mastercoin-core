@@ -69,6 +69,7 @@ test("museum sections and required honor entries are present, and voantony is no
   assert.deepEqual(ids, ["about", "quantum", "revival", "community", "omni", "everyone", "archive"]);
 
   const quantum = section("quantum");
+  assert.match(quantum, /<article class="placard feature" id="david-johnston">/);
   assert.match(quantum, /David Johnston/);
   assert.match(quantum, /Bernardo/);
   assert.match(quantum, /981,797/);
@@ -79,7 +80,7 @@ test("museum sections and required honor entries are present, and voantony is no
   assert.match(revival, /hypothesis-next/);
   assert.match(revival, /Early contributor to the Mastercoin revival and its most prolific bug-hunter/);
   assert.match(revival, /first revival contributor/);
-  assert.match(revival, /Bernardo Johnston/);
+  assert.match(revival, /David Johnston \(Bernardo\)/);
 
   const community = section("community");
   for (const name of [
@@ -102,7 +103,6 @@ test("museum sections and required honor entries are present, and voantony is no
     "Germán Ferreyra",
     "Adam Chamely",
     "Craig Sellars",
-    "David Johnston",
     "Ron Gross",
     "Antoniy Shumanov",
   ]) {
@@ -110,7 +110,7 @@ test("museum sections and required honor entries are present, and voantony is no
   }
 
   for (const id of ["quantum", "revival", "community", "omni"]) {
-    const text = section(id).replace(/voantony is the maintainer of Mastercoin Core\./g, "");
+    const text = section(id).replace('<a href="https://github.com/voantony">voantony</a> is the maintainer of Mastercoin Core.', "");
     assert.doesNotMatch(text, /voantony|Antony Vo/i, id + " features voantony");
   }
   assert.doesNotMatch(html, /Loshan|losh11/);
@@ -120,7 +120,7 @@ test("Everyone who contributed separates the Omni years and the revival, lists v
   const everyone = section("everyone");
   assert.match(everyone, /Mastercoin and Omni years/);
   assert.match(everyone, /Revival \(Mastercoin Core, 2026\)/);
-  assert.match(everyone, /<span class="who">voantony<\/span><span class="what">Maintainer<\/span>/);
+  assert.match(everyone, /<span class="who"><a href="https:\/\/github\.com\/voantony">voantony<\/a><\/span><span class="what">Maintainer<\/span>/);
   assert.match(everyone, /Bitcoin Core authors are not listed/);
   assert.match(everyone, /Neo Carmack/);
   assert.match(everyone, /Ben Fei/);
@@ -138,14 +138,88 @@ test("archive local copies are linked with relative paths and exist", () => {
   assert.ok(fs.readdirSync(ARCHIVE_DIR).length >= 9);
 });
 
-test("homepage links to /contributors.html from History/Heritage section and footer", () => {
-  const historyOrStatus =
-    indexHtml.match(/<section id="history"[\s\S]*?<\/section>/) ||
-    indexHtml.match(/<section[^>]*id="status"[\s\S]*?<\/section>/);
-  assert.ok(historyOrStatus, "missing #history or #status section in index.html");
-  assert.match(historyOrStatus[0], /href="\/contributors\.html"[^>]*>contributors<\/a>/i);
+test("homepage links to contributors.html from the contributors section and footer", () => {
+  const contribute = indexHtml.match(/<section[^>]*id="contribute"[\s\S]*?<\/section>/);
+  assert.ok(contribute, "missing #contribute section in index.html");
+  assert.match(contribute[0], /href="\/?contributors\.html"/i);
 
   const footerMatch = indexHtml.match(/<footer[\s\S]*?<\/footer>/);
   assert.ok(footerMatch, "missing <footer> in index.html");
-  assert.match(footerMatch[0], /href="\/contributors\.html"/i);
+  assert.match(footerMatch[0], /href="\/?contributors\.html"/i);
+});
+
+test("contributors logo links home and the footer Back to top link stays on the page", () => {
+  const header = html.match(/<header[\s\S]*?<\/header>/);
+  const footer = html.match(/<footer[\s\S]*?<\/footer>/);
+  assert.ok(header && footer);
+  assert.match(header[0], /<a class="site" href="\/" aria-label="Mastercoin home">/);
+  assert.match(footer[0], /<a href="#top">Back to top ↑<\/a>/);
+});
+
+test("main website pages have existing local links and no inline styles", () => {
+  for (const page of ["index.html", "contributors.html", "contribute.html", "integrate.html"]) {
+    const content = fs.readFileSync(path.join(PUBLIC_DIR, page), "utf8");
+    assert.doesNotMatch(content, /<style\b|\sstyle\s*=/i, page);
+    for (const [, href] of content.matchAll(/<(?:a|link|script|img)\b[^>]*?\s(?:href|src)="([^"]+)"/gi)) {
+      if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(href)) continue;
+      const [targetAndQuery, fragment] = href.split("#");
+      const target = targetAndQuery.split("?")[0];
+      const relative = target === "/" ? "index.html" : target.startsWith("/") ? target.slice(1) : (target === "./" ? "index.html" : target);
+      const file = relative ? path.join(PUBLIC_DIR, relative) : path.join(PUBLIC_DIR, page);
+      assert.ok(fs.existsSync(file), page + ": missing local target " + href);
+      if (fragment && file.endsWith(".html")) {
+        const linked = fs.readFileSync(file, "utf8");
+        assert.ok(linked.includes('id="' + fragment + '"'), page + ": missing fragment " + href);
+      }
+    }
+  }
+});
+
+test("GitHub Pages configuration keeps the mastercoin.org custom domain", () => {
+  assert.equal(fs.readFileSync(path.join(PUBLIC_DIR, "CNAME"), "utf8"), "mastercoin.org\n");
+  assert.ok(fs.existsSync(path.join(PUBLIC_DIR, ".nojekyll")));
+  assert.equal(fs.readFileSync(path.join(PUBLIC_DIR, "robots.txt"), "utf8"), "User-agent: *\nAllow: /\n");
+  assert.match(fs.readFileSync(path.join(PUBLIC_DIR, "download.html"), "utf8"),
+    /http-equiv="refresh" content="0; url=https:\/\/github\.com\/mastercoin-MSC\/mastercoin-core\/releases"/);
+});
+
+test("shared footers include GitHub and Discord icon links", () => {
+  for (const [page, content] of [["index.html", indexHtml], ["contributors.html", html]]) {
+    const footer = content.match(/<footer[\s\S]*?<\/footer>/)?.[0];
+    assert.ok(footer, page);
+    const social = footer.match(/<div class="footer-social">([\s\S]*?)<\/div>/)?.[1];
+    assert.ok(social, page + " missing footer social links");
+    const links = [...social.matchAll(/<a class="footer-social-link"([^>]*)>([\s\S]*?)<\/a>/g)];
+    assert.equal(links.length, 2, page);
+    const expected = [
+      ["https://github.com/mastercoin-MSC", "Mastercoin on GitHub"],
+      ["https://discord.gg/MDj3gHpMA9", "Mastercoin Discord"],
+    ];
+    links.forEach(([, attrs, inner], i) => {
+      assert.ok(attrs.includes('href="' + expected[i][0] + '"'), page);
+      assert.ok(attrs.includes('aria-label="' + expected[i][1] + '"'), page);
+      assert.ok(attrs.includes('target="_blank"'), page);
+      assert.match(attrs, /rel="[^"]*\bnoopener\b[^"]*"/, page);
+      assert.match(inner, /<svg[^>]*fill="currentColor"[^>]*aria-hidden="true"/, page);
+    });
+    }
+});
+
+test("homepage contribute section explains how to contribute", () => {
+  const contribute = indexHtml.match(/<section[^>]*id="contribute"[\s\S]*?<\/section>/)?.[0];
+  assert.ok(contribute);
+  for (const target of [
+    "/blob/main/doc/mastercoin/FIRST-PR.md",
+    "/labels/good%20first%20issue",
+    "/blob/main/doc/mastercoin/REVIVAL-ROADMAP.md",
+    "/mastercoin-core/pulls",
+    "/blob/main/SECURITY.md",
+    "/mastercoin-core/discussions",
+    "https://discord.gg/MDj3gHpMA9",
+  ]) assert.ok(contribute.includes(target), "missing " + target);
+  const contributorLinks = [...contribute.matchAll(/<a\b[^>]*href="([^"]*contributors\.html[^"]*)"[^>]*>([\s\S]*?)<\/a>/g)];
+  assert.equal(contributorLinks.length, 1);
+  assert.equal(contributorLinks[0][1], "contributors.html");
+  assert.equal(contributorLinks[0][2], "View Hall of Contributors");
+  assert.doesNotMatch(contribute, /981,797|\/pull\/263/);
 });
