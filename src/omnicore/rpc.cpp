@@ -2438,7 +2438,23 @@ static UniValue omni_listblocktransactions(const JSONRPCRequest& request)
     // now we want to loop through each of the transactions in the block and run against CMPTxList::exists
     // those that return positive add to our response array
     for(const auto& tx : block.vtx) {
-        if (pDbTransactionList->existsMPTX(tx->GetHash())) {
+        bool isOmniTx = pDbTransactionList->existsMPTX(tx->GetHash());
+        // Shielded MCPT carriers are recorded in the transaction DB, not
+        // the MPTX list; include recorded carriers in block order. The
+        // shared predicate (activation at the recorded height, proven
+        // P2TR carrier input) is the same one omni_gettransaction uses,
+        // so a listed txid always describes -- and a carrier-shaped
+        // witness recorded by another path is never invented here.
+        bool isShieldedCarrier = false;
+        if (!isOmniTx && pDbTransaction != nullptr) {
+            int recordedBlock = 0;
+            uint32_t posInBlock = 0;
+            bool valid = false;
+            isShieldedCarrier = pDbTransaction->FetchTransactionRecord(tx->GetHash(), recordedBlock, posInBlock, valid) &&
+                                recordedBlock == pBlockIndex->nHeight &&
+                                IsRecordedShieldedCarrier(*tx, recordedBlock);
+        }
+        if (isOmniTx || isShieldedCarrier) {
             // later we can add a verbose flag to decode here, but for now callers can send returned txids into gettransaction_MP
             // add the txid into the response as it's an MP transaction
             response.push_back(tx->GetHash().GetHex());
@@ -2512,6 +2528,13 @@ static UniValue omni_gettransaction(const JSONRPCRequest& request)
                {RPCResult::Type::NUM, "version", "the transaction version"},
                {RPCResult::Type::NUM, "type_int", "the transaction type as number"},
                {RPCResult::Type::STR, "type", "the transaction type as string"},
+               {RPCResult::Type::STR, "network", /*optional=*/true, "shielded carrier network (MCPT only)"},
+               {RPCResult::Type::STR, "mode", /*optional=*/true, "shielded carrier mode: shield, transfer or unshield (MCPT only)"},
+               {RPCResult::Type::NUM, "propertyid", /*optional=*/true, "shielded carrier property identifier (MCPT only)"},
+               {RPCResult::Type::NUM, "delta", /*optional=*/true, "shielded carrier delta amount (MCPT only)"},
+               {RPCResult::Type::STR_HEX, "merkle_root", /*optional=*/true, "shielded carrier Merkle root (MCPT only)"},
+               {RPCResult::Type::NUM, "memo_len", /*optional=*/true, "shielded carrier memo length in bytes (MCPT only)"},
+               {RPCResult::Type::NUM, "proof_len", /*optional=*/true, "shielded carrier proof length in bytes; proof bytes are not returned (MCPT only)"},
                {RPCResult::Type::ELISION, "", "other transaction type specific properties"},
            }
        },
@@ -2532,8 +2555,13 @@ static UniValue omni_gettransaction(const JSONRPCRequest& request)
 #endif
 
     UniValue txobj(UniValue::VOBJ);
-    int populateResult = populateRPCTransactionObject(hash, txobj, "", false, "", pWallet.get());
-    if (populateResult != 0) PopulateFailure(populateResult);
+    // Recorded shielded carriers are described before Omni payload
+    // parsing (consensus carrier priority); everything else keeps
+    // the usual populate outcome, including -5 for plain Bitcoin txs.
+    int populateResult = populateRPCExplorerTransactionObject(hash, txobj, pWallet.get());
+    if (populateResult != 0) {
+        PopulateFailure(populateResult);
+    }
 
     return txobj;
 }
@@ -2606,7 +2634,7 @@ static UniValue omni_gettransactions(const JSONRPCRequest& request)
         try {
             uint256 hash = ParseHashV(txidValue, "txid");
             UniValue txobj(UniValue::VOBJ);
-            int populateResult = populateRPCTransactionObject(hash, txobj, "", false, "", pWallet.get());
+            int populateResult = populateRPCExplorerTransactionObject(hash, txobj, pWallet.get());
             if (populateResult != 0) PopulateFailure(populateResult);
             response.push_back(txobj);
         } catch (const UniValue& objError) {
