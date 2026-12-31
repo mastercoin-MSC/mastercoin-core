@@ -202,7 +202,24 @@ test("shared footers include GitHub and Discord icon links", () => {
       assert.match(attrs, /rel="[^"]*\bnoopener\b[^"]*"/, page);
       assert.match(inner, /<svg[^>]*fill="currentColor"[^>]*aria-hidden="true"/, page);
     });
-    const contribute = content.match(/<section[^>]*id="contribute"[\s\S]*?<\/section>/)?.[0] || "";
-    assert.doesNotMatch(contribute, /discord\.gg/, page);
-  }
+    }
+});
+
+test("homepage contribute section explains how to contribute", () => {
+  const contribute = indexHtml.match(/<section[^>]*id="contribute"[\s\S]*?<\/section>/)?.[0];
+  assert.ok(contribute);
+  for (const target of [
+    "/blob/main/doc/mastercoin/FIRST-PR.md",
+    "/labels/good%20first%20issue",
+    "/blob/main/doc/mastercoin/REVIVAL-ROADMAP.md",
+    "/mastercoin-core/pulls",
+    "/blob/main/SECURITY.md",
+    "/mastercoin-core/discussions",
+    "https://discord.gg/MDj3gHpMA9",
+  ]) assert.ok(contribute.includes(target), "missing " + target);
+  const contributorLinks = [...contribute.matchAll(/<a\b[^>]*href="([^"]*contributors\.html[^"]*)"[^>]*>([\s\S]*?)<\/a>/g)];
+  assert.equal(contributorLinks.length, 1);
+  assert.equal(contributorLinks[0][1], "contributors.html");
+  assert.equal(contributorLinks[0][2], "View Hall of Contributors");
+  assert.doesNotMatch(contribute, /981,797|\/pull\/263/);
 });
