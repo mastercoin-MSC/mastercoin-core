@@ -135,6 +135,81 @@ for (const [name, bad] of [
   check(`malformed (${name}): scriptsFromApiTx returns array`, Array.isArray(DV.scriptsFromApiTx(bad)));
 }
 
+// --- Attack tests: Gemini B-1/B-2/B-3 + NB-1 (fail before fix) ---
+function outcomeFromTxHex(hex) {
+  try { return DV.verifyAnchor(DV.anchorFromTxHex(hex), fh, salt, 1); }
+  catch { return "NOT AN ANCHOR"; }
+}
+function omniScript(payloadBytes) {
+  const pushed = Buffer.concat([Buffer.from("omni"), Buffer.from(payloadBytes)]);
+  return Buffer.concat([Buffer.from([0x6a, pushed.length]), pushed]);
+}
+// B-1: 71B headerless "omni"||DCAN script, verifier payload is raw DCAN.
+const headerlessScript = Buffer.concat([Buffer.from([0x6a, 0x45]), Buffer.from("omni"), Buffer.from(v0.dcan_hex, "hex")]);
+const headerlessTx = actualApiTx(
+  [{ n: 0, value_sats: 0, type: "nulldata", address: null, scriptpubkey: headerlessScript.toString("hex") }],
+  [{ vout: 0, class: "C (OP_RETURN)", payload: v0.dcan_hex, tx_version: 17475, tx_type: 16718 }]);
+eq("B-1 headerless omni||DCAN via API -> NOT AN ANCHOR", DV.verifyAnchor(DV.anchorFromApiTx(headerlessTx), fh, salt, 1), "NOT AN ANCHOR");
+// B-1: 77B "XXomni" non-Omni OP_RETURN, verifier substring-matches omni.
+const xxScript = Buffer.concat([Buffer.from([0x6a, 0x4b]), Buffer.from("XXomni"), Buffer.from(apiPayloadHex, "hex")]);
+const xxTx = actualApiTx(
+  [{ n: 0, value_sats: 0, type: "nulldata", address: null, scriptpubkey: xxScript.toString("hex") }],
+  [{ vout: 0, class: "C (OP_RETURN)", payload: apiPayloadHex, tx_version: 0, tx_type: 200 }]);
+eq("B-1 XXomni via API -> NOT AN ANCHOR", DV.verifyAnchor(DV.anchorFromApiTx(xxTx), fh, salt, 1), "NOT AN ANCHOR");
+// B-1: payload-only headerless DCAN must not be re-wrapped as Type 200.
+eq("B-1 payload-only raw DCAN -> NOT AN ANCHOR",
+  DV.verifyAnchor(DV.anchorFromApiTx(actualApiTx([], [{ vout: 0, payload: v0.dcan_hex }])), fh, salt, 1), "NOT AN ANCHOR");
+// B-1: correct header bytes but tx_type field says non-200.
+eq("B-1 payload tx_type!=200 -> NOT AN ANCHOR",
+  DV.verifyAnchor(DV.anchorFromApiTx(actualApiTx([], [{ vout: 0, payload: apiPayloadHex, tx_version: 0, tx_type: 0 }])), fh, salt, 1), "NOT AN ANCHOR");
+eq("B-1 payload tx_version!=0 -> NOT AN ANCHOR",
+  DV.verifyAnchor(DV.anchorFromApiTx(actualApiTx([], [{ vout: 0, payload: apiPayloadHex, tx_version: 1, tx_type: 200 }])), fh, salt, 1), "NOT AN ANCHOR");
+// B-1: entry_count != 1 is not a single-document anchor.
+const count2Dcan = DV.encodeDcan(1, 2, DV.hexToBytes(v0.merkle_root), DV.profileDigest());
+let count2Outcome;
+try { count2Outcome = DV.verifyAnchor(DV.anchorFromScript(DV.wrapClassC(count2Dcan)), fh, salt, 1); }
+catch { count2Outcome = "NOT AN ANCHOR"; }
+eq("B-1 entry_count=2 script -> NOT AN ANCHOR", count2Outcome, "NOT AN ANCHOR");
+eq("B-1 entry_count=2 object -> NOT AN ANCHOR",
+  DV.verifyAnchor({ profileDigest: DV.profileDigest(), merkleRoot: DV.hexToBytes(v0.merkle_root), entryCount: 2 }, fh, salt, 1), "NOT AN ANCHOR");
+// B-1: Type 0 omni output before DCAN output (Class C concatenation parity).
+const type0Script = omniScript(Buffer.concat([Buffer.from("00000000", "hex"), Buffer.alloc(16, 7)]));
+eq("B-1 Type0+DCAN raw tx -> NOT AN ANCHOR", outcomeFromTxHex(buildTxHex([type0Script, goodScript])), "NOT AN ANCHOR");
+eq("B-1 Type0+DCAN API outputs -> NOT AN ANCHOR",
+  DV.verifyAnchor(DV.anchorFromApiTx(actualApiTx([
+    { n: 0, scriptpubkey: type0Script.toString("hex") },
+    { n: 1, scriptpubkey: v0.op_return_hex }], [])), fh, salt, 1), "NOT AN ANCHOR");
+// B-1 positive parity: DCAN split across two omni OP_RETURN outputs concatenates.
+const omniPayload = Buffer.from(apiPayloadHex, "hex");
+const split1 = omniScript(omniPayload.subarray(0, 30));
+const split2 = omniScript(omniPayload.subarray(30));
+eq("B-1 split Class C raw tx -> MATCH", outcomeFromTxHex(buildTxHex([split1, split2])), "MATCH");
+// B-2: untrusted confirmations must fail closed.
+for (const [label, conf] of [["string pending", "pending"], ["object", {}], ["array", [1, 2]], ["bool true", true], ["NaN", NaN], ["string 1", "1"], ["Infinity", Infinity], ["negative", -1]]) {
+  eq(`B-2 confirmations ${label} -> NOT CONFIRMED`, DV.verifyAnchor(anchor, fh, salt, conf), "NOT CONFIRMED");
+}
+eq("B-2 confirmations 1 -> MATCH", DV.verifyAnchor(anchor, fh, salt, 1), "MATCH");
+eq("B-2 confirmations 2.5 -> MATCH", DV.verifyAnchor(anchor, fh, salt, 2.5), "MATCH");
+// B-3: truncated / trailing-garbage raw tx must not MATCH.
+eq("B-3 truncated raw tx -> NOT AN ANCHOR", outcomeFromTxHex(goodTx.slice(0, goodTx.length - 20)), "NOT AN ANCHOR");
+eq("B-3 trailing garbage raw tx -> NOT AN ANCHOR", outcomeFromTxHex(goodTx + "00"), "NOT AN ANCHOR");
+let txScriptsThrew = false;
+try { DV.txOutputScripts(DV.hexToBytes(goodTx.slice(0, 30))); } catch { txScriptsThrew = true; }
+check("B-3 txOutputScripts truncated throws", txScriptsThrew);
+// B-3 positive: SegWit tx (marker/flag + witness) with anchor verifies.
+function buildSegwitTxHex(scripts) {
+  const parts = [Buffer.from("02000000", "hex"), Buffer.from([0, 1]), Buffer.from([1]),
+    Buffer.from("00".repeat(32) + "ffffffff" + "00" + "ffffffff", "hex"), Buffer.from([scripts.length])];
+  for (const s of scripts) { parts.push(Buffer.alloc(8)); parts.push(Buffer.from([s.length])); parts.push(Buffer.from(s)); }
+  parts.push(Buffer.from([0])); parts.push(Buffer.from("00000000", "hex"));
+  return Buffer.concat(parts).toString("hex");
+}
+eq("B-3 segwit anchor tx -> MATCH", outcomeFromTxHex(buildSegwitTxHex([goodScript])), "MATCH");
+eq("B-3 truncated segwit tx -> NOT AN ANCHOR", outcomeFromTxHex(buildSegwitTxHex([goodScript]).slice(0, -8)), "NOT AN ANCHOR");
+// NB-1: app.js must reset the outcome class before early-return errors.
+const appSrc = readFileSync(new URL("../app.js", import.meta.url), "utf8");
+check("NB-1 app.js resets outcome class on verify errors", appSrc.includes('out.className = "outcome err"'));
+
 // optional recorded regtest fixture
 const fixturePath = new URL("./fixture_regtest_tx.json", import.meta.url);
 if (existsSync(fixturePath)) {

@@ -41,33 +41,33 @@ $("verify-receipt").addEventListener("change", async () => {
     const r = JSON.parse(await f.text());
     if (r.salt_hex) $("verify-salt").value = r.salt_hex;
     if (r.anchor_txid) $("verify-txid").value = r.anchor_txid;
-  } catch { $("out-verify").textContent = "BAD INPUT: receipt is not valid JSON."; }
+  } catch { const o=$("out-verify"); o.textContent = "BAD INPUT: receipt is not valid JSON."; o.className = "outcome err"; }
 });
 
 // Parsing lives in docvault.js (DocVault.scriptsFromApiTx /
 // DocVault.anchorFromApiTx) so Node tests exercise the same code.
 
 $("btn-verify").addEventListener("click", async () => {
-  const out = $("out-verify"); const link = $("out-verify-link"); link.innerHTML = "";
+  const out = $("out-verify"); const link = $("out-verify-link"); link.innerHTML = ""; out.className = "outcome err";
   const txid = $("verify-txid").value.trim().toLowerCase();
   const f = $("verify-file").files[0];
   const saltHex = $("verify-salt").value.trim().toLowerCase();
   if (!/^[0-9a-f]{64}$/.test(txid) || !f || !/^[0-9a-f]{64}$/.test(saltHex)) {
-    out.textContent = "BAD INPUT: need a 64-hex txid, a file, and a 64-hex salt."; return;
+    out.textContent = "BAD INPUT: need a 64-hex txid, a file, and a 64-hex salt."; out.className = "outcome err"; return;
   }
   link.innerHTML = `<a href="https://mempool.space/signet/tx/${txid}" target="_blank" rel="noopener">View on mempool.space (Signet)</a>`;
   let resp;
   try { resp = await fetch(`${API}/tx/${encodeURIComponent(txid)}`); }
-  catch { out.textContent = "TX NOT FOUND: Signet API unreachable."; return; }
-  if (resp.status === 404) { out.textContent = "TX NOT FOUND"; return; }
-  if (!resp.ok) { out.textContent = "TX NOT FOUND"; return; }
-  let d; try { d = await resp.json(); } catch { out.textContent = "BAD INPUT: API returned non-JSON."; return; }
+  catch { out.textContent = "TX NOT FOUND: Signet API unreachable."; out.className = "outcome err"; return; }
+  if (resp.status === 404) { out.textContent = "TX NOT FOUND"; out.className = "outcome err"; return; }
+  if (!resp.ok) { out.textContent = "TX NOT FOUND"; out.className = "outcome err"; return; }
+  let d; try { d = await resp.json(); } catch { out.textContent = "BAD INPUT: API returned non-JSON."; out.className = "outcome err"; return; }
   let anchor = null;
   try { anchor = DocVault.anchorFromApiTx(d); } catch { anchor = null; }
-  if (!anchor) { out.textContent = "NOT AN ANCHOR"; return; }
+  if (!anchor) { out.textContent = "NOT AN ANCHOR"; out.className = "outcome err"; return; }
   const fh = await fileSha256(f);
-  let salt; try { salt = DocVault.hexToBytes(saltHex); } catch { out.textContent = "BAD INPUT"; return; }
-  const confirmations = Number(d.confirmations || 0);
+  let salt; try { salt = DocVault.hexToBytes(saltHex); } catch { out.textContent = "BAD INPUT"; out.className = "outcome err"; return; }
+  const confirmations = (typeof d.confirmations === "number" && Number.isFinite(d.confirmations)) ? d.confirmations : 0;
   out.textContent = DocVault.verifyAnchor(anchor, fh, salt, confirmations);
   out.className = "outcome " + (out.textContent === "MATCH" ? "ok" : "err");
 });

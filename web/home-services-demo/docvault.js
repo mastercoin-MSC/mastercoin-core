@@ -46,7 +46,7 @@
     if(bytes[4]!==1) throw new Error("unsupported DCAN version");
     const v=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
     const epochSeq=v.getBigUint64(5,false), entryCount=v.getUint32(13,false);
-    if(epochSeq===0n||entryCount<1||entryCount>50000) throw new Error("invalid DCAN header");
+    if(epochSeq===0n||entryCount!==1) throw new Error("invalid DCAN header");
     const root=bytes.slice(17,49); if(root.every(b=>b===0)) throw new Error("zero merkle root");
     return {epochSeq,entryCount,merkleRoot:root,profileDigest:bytes.slice(49,65)};}
   function wrapClassC(dcan){
@@ -74,23 +74,49 @@
       build_args:`--epoch-seq ${epochSeq||1} --entry-count 1 --merkle-root ${bytesToHex(root)} --profile ${PROFILE}`};}
   function verifyAnchor(anchor, fileSha256Bytes, saltBytes, confirmations, expectedProfile){
     if(!anchor) return "NOT AN ANCHOR";
+    if(anchor.entryCount!=null && anchor.entryCount!==1) return "NOT AN ANCHOR";
     if(bytesToHex(anchor.profileDigest)!==bytesToHex(profileDigest(expectedProfile||PROFILE))) return "WRONG PROFILE";
-    if(confirmations!=null && confirmations<1) return "NOT CONFIRMED";
+    if(confirmations!=null && (typeof confirmations!=="number" || !Number.isFinite(confirmations) || confirmations<1)) return "NOT CONFIRMED";
     const root=merkleRootSingle(bytesToHex(documentCommitment(fileSha256Bytes,saltBytes)));
     return bytesToHex(root)===bytesToHex(anchor.merkleRoot)?"MATCH":"MISMATCH";}
-  // raw tx output scripts (legacy + segwit)
+  // raw tx output scripts (legacy + segwit), bounds-checked, exact length
   function txOutputScripts(tx){
+    if(!tx||tx.length<10) throw new Error("tx too short");
     let pos=4; const segwit=tx[4]===0&&tx[5]===1; if(segwit)pos=6;
-    function varint(){const b=tx[pos];if(b<0xfd){pos+=1;return b;}if(b===0xfd){const n=tx[pos+1]|(tx[pos+2]<<8);pos+=3;return n;}if(b===0xfe){const n=new DataView(tx.buffer,tx.byteOffset+pos+1,4).getUint32(0,true);pos+=5;return n;}throw new Error("large varint unsupported");}
+    function need(n){if(pos+n>tx.length) throw new Error("truncated tx");}
+    function varint(){need(1);const b=tx[pos];if(b<0xfd){pos+=1;return b;}if(b===0xfd){need(3);const n=tx[pos+1]|(tx[pos+2]<<8);pos+=3;return n;}if(b===0xfe){need(5);const n=new DataView(tx.buffer,tx.byteOffset+pos+1,4).getUint32(0,true);pos+=5;return n;}need(9);const v=new DataView(tx.buffer,tx.byteOffset+pos+1,8).getBigUint64(0,true);if(v>9007199254740991n) throw new Error("varint too large");pos+=9;return Number(v);}
     const nin=varint();
-    for(let i=0;i<nin;i++){pos+=36;const sl=varint();pos+=sl+4;}
+    for(let i=0;i<nin;i++){need(36);pos+=36;const sl=varint();need(sl+4);pos+=sl+4;}
     const nout=varint();const scripts=[];
-    for(let i=0;i<nout;i++){pos+=8;const sl=varint();scripts.push(tx.slice(pos,pos+sl));pos+=sl;}
+    for(let i=0;i<nout;i++){need(8);pos+=8;const sl=varint();need(sl);scripts.push(tx.slice(pos,pos+sl));pos+=sl;}
+    if(segwit){for(let i=0;i<nin;i++){const nw=varint();for(let j=0;j<nw;j++){const l=varint();need(l);pos+=l;}}}
+    need(4);pos+=4;
+    if(pos!==tx.length) throw new Error("trailing tx bytes");
     return scripts;}
+  function parseOpReturnPushes(script){
+    if(!script||script.length<2||script[0]!==0x6a) return null;
+    let pos=1;const pushes=[];
+    while(pos<script.length){const op=script[pos];pos+=1;
+      if(op<=75){if(pos+op>script.length)return null;pushes.push(script.subarray(pos,pos+op));pos+=op;}
+      else if(op===0x4c){if(pos+1>script.length)return null;const l=script[pos];pos+=1;if(pos+l>script.length)return null;pushes.push(script.subarray(pos,pos+l));pos+=l;}
+      else if(op===0x4d){if(pos+2>script.length)return null;const l=script[pos]|(script[pos+1]<<8);pos+=2;if(pos+l>script.length)return null;pushes.push(script.subarray(pos,pos+l));pos+=l;}
+      else if(op===0x4e){if(pos+4>script.length)return null;const l=new DataView(script.buffer,script.byteOffset+pos,4).getUint32(0,true);pos+=4;if(pos+l>script.length)return null;pushes.push(script.subarray(pos,pos+l));pos+=l;}
+      else if(op<=0x60){}
+      else return null;}
+    return pushes;}
+  function anchorFromScripts(scripts){
+    const parts=[];let found=false;
+    for(const s of scripts||[]){
+      const pushes=parseOpReturnPushes(s);if(!pushes||!pushes.length)continue;
+      const first=pushes[0];
+      if(first.length<4||bytesToHex(first.subarray(0,4))!=="6f6d6e69")continue;
+      found=true;parts.push(first.subarray(4));for(let i=1;i<pushes.length;i++)parts.push(pushes[i]);}
+    if(!found)return null;
+    const payload=concat(parts);
+    if(payload.length!==69||payload[0]!==0||payload[1]!==0||payload[2]!==0||payload[3]!==0xc8)return null;
+    try{return decodeDcan(payload.subarray(4));}catch{return null;}}
   function anchorFromTxHex(txHex){
-    const scripts=txOutputScripts(hexToBytes(txHex));
-    for(const s of scripts){const a=anchorFromScript(s);if(a)return a;}
-    return null;}
+    return anchorFromScripts(txOutputScripts(hexToBytes(txHex)));}
   function omniPayloadScripts(d){
     const scripts=[];
     try{
@@ -108,11 +134,11 @@
         try{
           const payload=hexToBytes(payloadHex);
           if(!payload.length) continue;
+          if(p&&typeof p==="object"){if(p.tx_type!=null && p.tx_type!==200) continue;if(p.tx_version!=null && p.tx_version!==0) continue;}
           if(payload[0]===0x6a){scripts.push(payload);continue;}
-          if(payload.length>=4&&payload[0]===0x44&&payload[1]===0x43&&payload[2]===0x41&&payload[3]===0x4e){scripts.push(wrapClassC(payload));continue;}
           const hasOmni=payload.length>=4&&payload[0]===0x6f&&payload[1]===0x6d&&payload[2]===0x6e&&payload[3]===0x69;
           const pushed=hasOmni?payload:concat([te.encode("omni"),payload]);
-          if(pushed.length>255) continue;
+          if(pushed.length!==73||pushed[4]!==0||pushed[5]!==0||pushed[6]!==0||pushed[7]!==0xc8) continue;
           const s=new Uint8Array(2+pushed.length);s[0]=0x6a;s[1]=pushed.length;s.set(pushed,2);scripts.push(s);
         }catch{/* skip malformed payload */}
       }
@@ -141,20 +167,29 @@
         }
       }
       if(scripts.length) return scripts;
+      if(outs.length) return scripts;
       return omniPayloadScripts(d);
     }catch{return [];}
   }
   function anchorFromApiTx(d){
+    if(!d||typeof d!=="object") return null;
     try{
-      for(const s of scriptsFromApiTx(d)){
-        try{const a=anchorFromScript(s);if(a)return a;}catch{/* skip truncated/malformed script */}
+      const raw=d.raw_hex||d.raw_tx_hex||d.hex;
+      const outs=Array.isArray(d.outputs)?d.outputs:(Array.isArray(d.vout)?d.vout:null);
+      if(typeof raw==="string"&&raw.trim()){
+        let txBytes=null;try{txBytes=hexToBytes(raw);}catch{txBytes=null;}
+        if(txBytes){try{return anchorFromScripts(txOutputScripts(txBytes));}catch{return null;}}
+        if(!outs||!outs.length) return null;
       }
-      // Outputs were present but yielded no anchor: try the omni payload view.
-      for(const s of omniPayloadScripts(d)){
-        try{const a=anchorFromScript(s);if(a)return a;}catch{/* skip */}
+      if(outs&&outs.length){
+        const scripts=[];
+        for(const o of outs){if(!o||typeof o!=="object")continue;let hex=null;
+          if(typeof o.script_hex==="string")hex=o.script_hex;else if(typeof o.scriptpubkey_hex==="string")hex=o.scriptpubkey_hex;else if(typeof o.scriptpubkey==="string")hex=o.scriptpubkey;else if(typeof o.scriptPubKey==="string")hex=o.scriptPubKey;else if(o.scriptPubKey&&typeof o.scriptPubKey==="object"&&typeof o.scriptPubKey.hex==="string")hex=o.scriptPubKey.hex;else if(typeof o.hex==="string")hex=o.hex;
+          if(typeof hex==="string"&&hex.trim()){try{scripts.push(hexToBytes(hex));}catch{}}}
+        return anchorFromScripts(scripts);
       }
-    }catch{/* malformed response */}
-    return null;}
+      return anchorFromScripts(omniPayloadScripts(d));
+    }catch{return null;}}
   const api={PROFILE,bytesToHex,hexToBytes,sha256Bytes,sha256Hex,profileDigest,
     documentCommitment,merkleRootSingle,encodeDcan,decodeDcan,wrapClassC,
     anchorFromScript,commitFor,verifyAnchor,txOutputScripts,anchorFromTxHex,
