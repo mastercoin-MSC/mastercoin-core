@@ -60,7 +60,7 @@ Omni-compatible L1 behaviour of this candidate. Each one is
 **experimental, Signet only, not audited, don't use real funds**:
 
 - Shielded transfers and the shielded pool, wallet and bridge (Rust crates
-  under `rust/crates/mastercoin-shielded*`): experimental, Signet only, not
+  under the `rust/crates/mastercoin-shielded` crate and related crates): experimental, Signet only, not
   audited, don't use real funds.
 - STARK shielded transfers and batching (`mastercoin-stark`,
   `mastercoin-batcher`): experimental, Signet only, not audited, don't use
