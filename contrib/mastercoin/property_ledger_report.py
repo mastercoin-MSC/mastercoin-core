@@ -117,14 +117,20 @@ class HttpRpc:
         self._id += 1
         payload = json.dumps({"jsonrpc": "1.0", "id": self._id,
                               "method": method, "params": params or []}).encode()
-        req = urllib.request.Request(self.url, data=payload,
-                                     headers={"Content-Type": "application/json"})
-        # Credentials embedded in the URL are handled by urllib only via
-        # Authorization header; extract them explicitly.
-        from urllib.parse import urlparse
+        # Strip any embedded credentials from the URL before handing it
+        # to urllib: urllib would otherwise add its own Authorization
+        # header from the userinfo, duplicating the explicit one below
+        # (and node HTTP servers may reject duplicate auth headers).
+        from urllib.parse import unquote, urlparse, urlunparse
         parsed = urlparse(self.url)
+        netloc = parsed.hostname or ""
+        if parsed.port:
+            netloc += f":{parsed.port}"
+        clean_url = urlunparse(parsed._replace(netloc=netloc))
+        req = urllib.request.Request(clean_url, data=payload,
+                                     headers={"Content-Type": "application/json"})
         if parsed.username:
-            creds = f"{urllib.request.unquote(parsed.username)}:{urllib.request.unquote(parsed.password or '')}"
+            creds = f"{unquote(parsed.username)}:{unquote(parsed.password or '')}"
             req.add_header("Authorization",
                            "Basic " + base64.b64encode(creds.encode()).decode())
         try:

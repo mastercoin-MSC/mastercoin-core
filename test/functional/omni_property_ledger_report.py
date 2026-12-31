@@ -39,7 +39,7 @@ class OmniPropertyLedgerReport(BitcoinTestFramework):
         if expect_fail:
             assert proc.returncode != 0, (args, proc.stdout, proc.stderr)
         else:
-            assert_equal(proc.returncode, 0)
+            assert_equal(proc.returncode, 0, f"args={args} stdout={proc.stdout} stderr={proc.stderr}")
         return proc
 
     def rehash(self, outdir):
