@@ -50,8 +50,11 @@ class OmniCaptureCheckpoints(BitcoinTestFramework):
         md = os.path.join(outdir, "ckpt-log.md")
         js = os.path.join(outdir, "ckpt-log.json")
         debug_log = os.path.join(node.chain_path, "omnicore.log")  # Omni writes its consensus-hash lines here
+        # test_runner.py fails a test that writes anything to stderr, so keep the
+        # tool's progress lines out of this process's stderr.
         rc = subprocess.run([sys.executable, script, "log", "--debug-log", debug_log,
-                             "--heights", "120,125", "--markdown", md, "--json", js]).returncode
+                             "--heights", "120,125", "--markdown", md, "--json", js],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE).returncode
         assert_equal(rc, 0)
         with open(js, encoding="utf-8") as fh:
             res = json.load(fh)["results"]
@@ -59,7 +62,8 @@ class OmniCaptureCheckpoints(BitcoinTestFramework):
             assert_equal(res[str(h)]["consensushash"], seen[h]["consensushash"])
 
         rc = subprocess.run([sys.executable, script, "log", "--debug-log", debug_log,
-                             "--heights", "121", "--markdown", md]).returncode
+                             "--heights", "121", "--markdown", md],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE).returncode
         assert_equal(rc, 1)
 
         # follow mode: capture heights 130 and 133 while blocks are mined.
@@ -71,7 +75,8 @@ class OmniCaptureCheckpoints(BitcoinTestFramework):
         proc = subprocess.Popen([sys.executable, script, "follow", "--rpc-url", base,
                                  "--cookie", cookie, "--heights", "130,133", "--balances", "1",
                                  "--poll", "0.05", "--timeout", "120",
-                                 "--markdown", os.path.join(outdir, "ckpt-follow.md"), "--json", js2])
+                                 "--markdown", os.path.join(outdir, "ckpt-follow.md"), "--json", js2],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         time.sleep(1)
         for _ in range(10):
             self.generatetoaddress(node, 1, addr, sync_fun=self.no_op)
