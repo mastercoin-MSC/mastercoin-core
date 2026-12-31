@@ -12,10 +12,12 @@ on:
     paths:
       - '.github/workflows/**'
       - '.github/actions/**'
+      - '.github/zizmor.yml'
   pull_request:
     paths:
       - '.github/workflows/**'
       - '.github/actions/**'
+      - '.github/zizmor.yml'
   workflow_dispatch:
 
 permissions:
@@ -38,8 +40,10 @@ jobs:
       - name: Audit workflows with zizmor
         uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
         with:
-          inputs: .github/workflows
-          collect: workflows
+          inputs: .github
+          collect: default
+          strict-collection: true
+          config: .github/zizmor.yml
           online-audits: false
           persona: regular
           min-severity: high
