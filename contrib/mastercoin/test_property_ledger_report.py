@@ -333,7 +333,8 @@ class VerifierBypassTests(unittest.TestCase):
         plr.export_report(good_rpc(), 3, None, None, self.out)
     def mutate_both(self, csv_fn=None, json_fn=None, summary_fn=None):
         if csv_fn:
-            rows = list(__import__("csv").reader((self.out / "holders.csv").open()))
+            with (self.out / "holders.csv").open(newline="") as f:
+                rows = list(__import__("csv").reader(f))
             csv_fn(rows)
             import io as _io
             buf = _io.StringIO(newline=""); w = __import__("csv").writer(buf, lineterminator="\n"); w.writerows(rows)
@@ -384,9 +385,12 @@ class VerifierBypassTests(unittest.TestCase):
         pub = Path(td.name) / "pub.json"; pub.write_text(json.dumps({"total": "1600", "reserve": "100", "quarantined": "50"}))
         out = Path(td.name) / "report"; plr.export_report(good_rpc(), 3, None, pub, out); return out
     def test_recon_comparison_deletion_and_decimal_tamper(self):
-        for mutate in (lambda s: s["reconciliation"]["comparisons"].pop(1), lambda s: s["reconciliation"].__setitem__("comparisons", []), lambda s: s["reconciliation"]["comparisons"][0].__setitem__("difference_decimal", "0.00000000"), lambda s: s["reconciliation"]["comparisons"][0].__setitem__("published_value_decimal", "0.00000000"), lambda s: s["reconciliation"]["comparisons"][0].__setitem__("ledger_total_decimal", "0.00000000")):
+        for mutate in (lambda s: s["reconciliation"]["comparisons"].pop(1), lambda s: s["reconciliation"].__setitem__("comparisons", []), lambda s: s["reconciliation"]["comparisons"][1].__setitem__("difference_decimal", "0.00000000"), lambda s: s["reconciliation"]["comparisons"][0].__setitem__("published_value_decimal", "0.00000000"), lambda s: s["reconciliation"]["comparisons"][0].__setitem__("ledger_total_decimal", "0.00000000")):
             self.out = self._published_out()
+            before = json.loads((self.out / "summary.json").read_text())
             self.mutate_both(None, None, mutate)
+            after = json.loads((self.out / "summary.json").read_text())
+            self.assertNotEqual(before, after, mutate)
             self.assertFalse(plr.verify_report(self.out)[0], mutate)
 
 
