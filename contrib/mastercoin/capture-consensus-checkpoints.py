@@ -22,6 +22,12 @@ past it. This tool therefore captures checkpoints in one of two ways:
               Consensus hash for block 450000: <64 hex chars>
           The log has no block hash, so --rpc-url adds it with getblockhash.
 
+By default the table also shows Omni Core 0.12.0.1's consensus hash at the
+same height, taken only from omnicore-0.12.0.1-consensus-hashes.json (entries
+that record their source), plus a match / MISMATCH column. A height with no
+sourced Omni value shows "Omni value pending"; nothing is filled in. A
+MISMATCH makes the exit status 1.
+
 Output is a Markdown table (stdout or --markdown FILE) and optionally JSON
 (--json FILE). Exit status is 0 only when every requested height was captured.
 
@@ -235,12 +241,63 @@ def follow(rpc: RpcClient, heights: List[int], props: List[int], poll: float,
     return results
 
 
-def render_markdown(heights: List[int], results: Dict[int, Dict[str, Any]], props: List[int]) -> str:
+DEFAULT_OMNI_REFERENCE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                     "omnicore-0.12.0.1-consensus-hashes.json")
+OMNI_PENDING = "Omni value pending"
+
+
+def load_omni_reference(path: Optional[str]) -> Dict[int, Dict[str, Any]]:
+    """Load Omni Core 0.12.0.1 consensus hashes keyed by height.
+
+    Only entries with a non-empty "source" are used; an entry without a
+    recorded source is ignored so the table shows "Omni value pending".
+    """
+    if not path:
+        return {}
+    with open(path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    ref: Dict[int, Dict[str, Any]] = {}
+    for h, rec in data.get("checkpoints", {}).items():
+        digest = str(rec.get("consensushash", "")).lower()
+        if not HEX64_RE.match(digest) or not str(rec.get("source", "")).strip():
+            continue
+        ref[int(h)] = {"consensushash": digest, "blockhash": rec.get("blockhash"),
+                       "source": rec["source"]}
+    return ref
+
+
+def compare_with_omni(heights: List[int], results: Dict[int, Dict[str, Any]],
+                      ref: Dict[int, Dict[str, Any]]) -> None:
+    for h in heights:
+        r = results.setdefault(h, {"status": "missing"})
+        o = ref.get(h)
+        if o is None:
+            r["omni_0_12_0_1_consensushash"] = None
+            r["omni_comparison"] = OMNI_PENDING
+            continue
+        r["omni_0_12_0_1_consensushash"] = o["consensushash"]
+        r["omni_source"] = o["source"]
+        if r.get("status") != "captured" or r.get("conflict") or not r.get("consensushash"):
+            r["omni_comparison"] = "not compared: Mastercoin value not captured"
+        elif r.get("blockhash") and o.get("blockhash") and r["blockhash"].lower() != o["blockhash"].lower():
+            r["omni_comparison"] = "MISMATCH: block hash differs"
+        elif r["consensushash"].lower() == o["consensushash"]:
+            r["omni_comparison"] = "match"
+        else:
+            r["omni_comparison"] = "MISMATCH"
+
+
+def render_markdown(heights: List[int], results: Dict[int, Dict[str, Any]], props: List[int],
+                    compare_omni: bool = False) -> str:
     cols = ["Height", "Block hash", "Consensus hash"]
+    if compare_omni:
+        cols[2] = "Mastercoin consensus hash"
     if any("metadexhash" in results.get(h, {}) for h in heights):
         cols.append("MetaDEx hash")
     for p in props:
         cols.append(f"Balances hash (property {p})")
+    if compare_omni:
+        cols += ["Omni Core 0.12.0.1 consensus hash", "Omni comparison"]
     cols.append("Status")
     lines = ["| " + " | ".join(cols) + " |", "|" + "|" .join(["---"] * len(cols)) + "|"]
     for h in heights:
@@ -252,6 +309,10 @@ def render_markdown(heights: List[int], results: Dict[int, Dict[str, Any]], prop
         for p in props:
             v = r.get("balanceshash", {}).get(str(p))
             row.append(f"`{v}`" if v else "-")
+        if compare_omni:
+            ov = r.get("omni_0_12_0_1_consensushash")
+            row.append(f"`{ov}`" if ov else OMNI_PENDING)
+            row.append(r.get("omni_comparison", OMNI_PENDING))
         status = r.get("status", "missing")
         if r.get("conflict"):
             status = "CONFLICT: height logged with differing hashes"
@@ -281,6 +342,11 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--heights-file", help="file with heights (comma/space/newline separated, # comments)")
         sp.add_argument("--markdown", help="write the Markdown table here (default: stdout)")
         sp.add_argument("--json", help="write JSON results here")
+        sp.add_argument("--omni-reference", default=DEFAULT_OMNI_REFERENCE,
+                        help="JSON of Omni Core 0.12.0.1 consensus hashes by height, each with a source "
+                             "(default: omnicore-0.12.0.1-consensus-hashes.json beside this script)")
+        sp.add_argument("--no-omni-compare", action="store_true",
+                        help="do not add the Omni Core 0.12.0.1 comparison columns")
 
     def rpc_args(sp):
         sp.add_argument("--rpc-url", help="e.g. http://127.0.0.1:8332")
@@ -335,7 +401,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                     r["blockhash_error"] = str(exc)
             results[h] = r
 
-    md = render_markdown(heights, results, props)
+    compare_omni = not args.no_omni_compare and bool(args.omni_reference) and os.path.exists(args.omni_reference)
+    if compare_omni:
+        compare_with_omni(heights, results, load_omni_reference(args.omni_reference))
+    md = render_markdown(heights, results, props, compare_omni)
     if args.markdown:
         with open(args.markdown, "w", encoding="utf-8") as fh:
             fh.write(md)
@@ -346,6 +415,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             json.dump({"heights": heights, "results": json_ready(results)}, fh, indent=2, sort_keys=True)
             fh.write("\n")
     ok = all(results.get(h, {}).get("status") == "captured" and not results[h].get("conflict") for h in heights)
+    if compare_omni and any(str(results[h].get("omni_comparison", "")).startswith("MISMATCH") for h in heights):
+        ok = False
     return 0 if ok else 1
 
 

@@ -176,3 +176,62 @@ class FollowModeTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OmniComparisonTest(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.log = Path(self.d) / "debug.log"
+        self.log.write_text(
+            "Consensus hash for block 250000: " + "a" * 64 + "\n"
+            "Consensus hash for block 982029: 06a9c746a9c7bfacc34cc5c8b1069dec5e0e4d470085ec2ac06b9310609fc049\n"
+            "Consensus hash for block 600000: " + "b" * 64 + "\n"
+        )
+
+    def run_log(self, heights, extra=()):
+        js = Path(self.d) / "o.json"
+        md = Path(self.d) / "o.md"
+        rc = cap.main(["log", "--debug-log", str(self.log), "--heights", heights,
+                       "--markdown", str(md), "--json", str(js), *extra])
+        return rc, md.read_text(), json.loads(js.read_text())["results"]
+
+    def test_anchor_982029_matches_adam_value(self):
+        rc, md, res = self.run_log("982029")
+        self.assertEqual(rc, 0)
+        self.assertEqual(res["982029"]["omni_comparison"], "match")
+        self.assertIn("Omni Core 0.12.0.1 consensus hash", md)
+
+    def test_anchor_mismatch_fails(self):
+        self.log.write_text("Consensus hash for block 982029: " + "c" * 64 + "\n")
+        rc, md, res = self.run_log("982029")
+        self.assertEqual(rc, 1)
+        self.assertEqual(res["982029"]["omni_comparison"], "MISMATCH")
+
+    def test_height_without_source_is_pending(self):
+        rc, md, res = self.run_log("600000")
+        self.assertEqual(rc, 0)
+        self.assertIsNone(res["600000"]["omni_0_12_0_1_consensushash"])
+        self.assertEqual(res["600000"]["omni_comparison"], "Omni value pending")
+        self.assertIn("Omni value pending", md)
+
+    def test_embedded_checkpoint_reference_used(self):
+        ref = json.loads(Path(cap.DEFAULT_OMNI_REFERENCE).read_text())
+        want = ref["checkpoints"]["250000"]["consensushash"]
+        self.log.write_text(f"Consensus hash for block 250000: {want}\n")
+        rc, md, res = self.run_log("250000")
+        self.assertEqual(rc, 0)
+        self.assertEqual(res["250000"]["omni_comparison"], "match")
+
+    def test_reference_entry_without_source_is_ignored(self):
+        ref = Path(self.d) / "ref.json"
+        ref.write_text(json.dumps({"checkpoints": {"600000": {"consensushash": "b" * 64}}}))
+        rc, md, res = self.run_log("600000", ["--omni-reference", str(ref)])
+        self.assertEqual(res["600000"]["omni_comparison"], "Omni value pending")
+
+    def test_reference_file_has_sources_and_anchor(self):
+        ref = json.loads(Path(cap.DEFAULT_OMNI_REFERENCE).read_text())["checkpoints"]
+        self.assertEqual(ref["982029"]["consensushash"],
+                         "06a9c746a9c7bfacc34cc5c8b1069dec5e0e4d470085ec2ac06b9310609fc049")
+        for h, rec in ref.items():
+            self.assertTrue(rec.get("source"), h)
+            self.assertRegex(rec["consensushash"], r"^[0-9a-f]{64}$")
