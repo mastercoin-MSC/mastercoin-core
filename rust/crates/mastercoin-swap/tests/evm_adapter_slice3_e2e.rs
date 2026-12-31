@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use mastercoin_swap::adapter::evm::{
     commitment_from_secp_point, timelocks_for, chain_by_id, EvmAdapter, EvmLockHandle,
-    EvmLockParams, EVM_SECRET_REVEAL_SAFETY_MARGIN_SECS, MAINNET_CLAIM_WINDOW_SECS,
-    TESTNET_CLAIM_WINDOW_SECS,
+    EvmLockParams, ARBITRUM_ONE_USDT, EVM_SECRET_REVEAL_SAFETY_MARGIN_SECS,
+    MAINNET_CLAIM_WINDOW_SECS, TESTNET_CLAIM_WINDOW_SECS,
 };
 use mastercoin_swap::adapter::evm_rpc::{
     abi_selector, compute_evm_swap_id, read_bounded_evm_response, swap_locked_event_topic,
@@ -193,12 +193,33 @@ fn handle_evm_rpc(body: &str, state: &Arc<Mutex<MockEvmState>>) -> String {
         let refund_sel = hex::encode(&abi_selector(
             "refund((address,address,address,uint256,address,address,uint64,uint64,uint256),bytes32,address)",
         ));
+        let transfer_sel = hex::encode(&abi_selector("transfer(address,uint256)"));
+        let balance_sel = hex::encode(&abi_selector("balanceOf(address)"));
+        let decimals_sel = hex::encode(&abi_selector("decimals()"));
+        let paused_sel = hex::encode(&abi_selector("paused()"));
+        let blacklisted_usdt_sel = hex::encode(&abi_selector("isBlackListed(address)"));
+        let blacklisted_usdc_sel = hex::encode(&abi_selector("isBlacklisted(address)"));
         if body.contains(&claim_sel) || body.contains(&refund_sel) {
             if st.dry_run_revert {
                 return r#"{"jsonrpc":"2.0","id":1,"error":{"code":3,"message":"execution reverted"}}"#
                     .to_string();
             }
             return r#"{"jsonrpc":"2.0","id":1,"result":"0x"}"#.to_string();
+        }
+        if body.contains(&transfer_sel) {
+            if st.dry_run_revert {
+                return r#"{"jsonrpc":"2.0","id":1,"error":{"code":3,"message":"execution reverted"}}"#.to_string();
+            }
+            return format!(r#"{{"jsonrpc":"2.0","id":1,"result":"0x{:064x}"}}"#, 1u64);
+        }
+        if body.contains(&balance_sel) {
+            return format!(r#"{{"jsonrpc":"2.0","id":1,"result":"0x{:064x}"}}"#, 10_000_000_000u64);
+        }
+        if body.contains(&decimals_sel) {
+            return format!(r#"{{"jsonrpc":"2.0","id":1,"result":"0x{:064x}"}}"#, 6u64);
+        }
+        if body.contains(&paused_sel) || body.contains(&blacklisted_usdt_sel) || body.contains(&blacklisted_usdc_sel) {
+            return format!(r#"{{"jsonrpc":"2.0","id":1,"result":"0x{:064x}"}}"#, 0u64);
         }
         if body.contains(&next_nonce_sel) {
             return format!(
@@ -256,7 +277,7 @@ fn test_evm_adapter_slice3_full_arbitrum_xmr_lifecycle_and_adversarial_guards() 
     let recipient_sk = Scalar::from_be_bytes_mod_n(&sha256(b"bob-arbitrum-sk"));
     let recipient_addr = commitment_from_secp_point(mul_g_ct(recipient_sk)).unwrap();
     let escrow = [0xEE; 20];
-    let usdt = [0xFD; 20];
+    let usdt = ARBITRUM_ONE_USDT;
 
     let (secret_a, sa_secp, sa_ed) = generate_adaptor_secret();
     let (secret_b, sb_secp, sb_ed) = generate_adaptor_secret();
@@ -304,9 +325,12 @@ fn test_evm_adapter_slice3_full_arbitrum_xmr_lifecycle_and_adversarial_guards() 
     let alice = EvmAdapter::new(42161, srv.url.clone(), escrow)
         .unwrap()
         .with_signer_sk(depositor_sk);
+    let code_hash = alice.verify_escrow_bytecode("safe").expect("code hash");
+    let alice = alice.with_expected_escrow_code_hash(code_hash);
     let bob = EvmAdapter::new(42161, srv.url.clone(), escrow)
         .unwrap()
-        .with_signer_sk(recipient_sk);
+        .with_signer_sk(recipient_sk)
+        .with_expected_escrow_code_hash(code_hash);
 
     // 1. Alice locks USDT on Arbitrum
     let (handle, env) = alice.fund_counterparty_lock(&params).expect("fund lock");
@@ -331,7 +355,7 @@ fn test_evm_adapter_slice3_full_arbitrum_xmr_lifecycle_and_adversarial_guards() 
 
     // 2. Bob verifies finalized lock before funding Monero
     let verified = bob
-        .verify_lock_finalized(&params, &handle, Some(&sa_secp), &sa_ed, Some(&sb_secp), &sb_ed)
+        .verify_lock_finalized_at_time(&params, &handle, Some(&sa_secp), &sa_ed, Some(&sb_secp), &sb_ed, lock_unix + 60)
         .expect("verify lock finalized");
     assert_eq!(verified.chain_domain_id, "eip155:42161");
     assert_eq!(verified.amount_atomic, 1_000_000_000);
@@ -339,13 +363,13 @@ fn test_evm_adapter_slice3_full_arbitrum_xmr_lifecycle_and_adversarial_guards() 
     // Adversarial: insufficient lead time before t0 MUST be rejected
     st.lock().unwrap().block_timestamp = t0 - 1_000;
     assert!(bob
-        .verify_lock_finalized(&params, &handle, Some(&sa_secp), &sa_ed, Some(&sb_secp), &sb_ed)
+        .verify_lock_finalized_at_time(&params, &handle, Some(&sa_secp), &sa_ed, Some(&sb_secp), &sb_ed, t0 - 1_000)
         .is_err());
     st.lock().unwrap().block_timestamp = lock_unix + 120;
 
     // Adversarial: wrong DLEQ point MUST be rejected
     assert!(matches!(
-        bob.verify_lock_finalized(&params, &handle, Some(&sb_secp), &sa_ed, Some(&sb_secp), &sb_ed),
+        bob.verify_lock_finalized_at_time(&params, &handle, Some(&sb_secp), &sa_ed, Some(&sb_secp), &sb_ed, lock_unix + 120),
         Err(SwapError::InvalidProof(_))
     ));
 
@@ -362,13 +386,13 @@ fn test_evm_adapter_slice3_full_arbitrum_xmr_lifecycle_and_adversarial_guards() 
     let mut bad_sb = sb_be;
     bad_sb[31] ^= 1;
     assert!(matches!(
-        bob.claim_with_secret_s_b(&params, &handle, &bad_sb, None),
+        bob.claim_with_secret_s_b_at_time(&params, &handle, &bad_sb, None, lock_unix + 120),
         Err(SwapError::InvalidProof(_))
     ));
 
     // 5. Bob claims USDT by revealing s_b on-chain
     let _claim_tx = bob
-        .claim_with_secret_s_b(&params, &handle, &sb_be, None)
+        .claim_with_secret_s_b_at_time(&params, &handle, &sb_be, None, lock_unix + 120)
         .expect("claim");
     {
         let mut s = st.lock().unwrap();
@@ -397,7 +421,7 @@ fn test_evm_adapter_slice3_full_arbitrum_xmr_lifecycle_and_adversarial_guards() 
     // against the Claimed stage above must now fail closed.
     st.lock().unwrap().stage = 1; // Pending, block_timestamp << t0
     let _refund_tx = alice
-        .refund_with_secret_s_a(&params, &handle, &sa_be, None)
+        .refund_with_secret_s_a_at_time(&params, &handle, &sa_be, None, lock_unix + 120)
         .expect("refund");
     {
         let mut s = st.lock().unwrap();
@@ -631,7 +655,7 @@ fn attack_rt_c3_verify_lock_refuses_empty_or_unpinned_bytecode_and_short_mainnet
     let recipient_sk = Scalar::from_be_bytes_mod_n(&sha256(b"bob-rt-c3-sk"));
     let recipient_addr = commitment_from_secp_point(mul_g_ct(recipient_sk)).unwrap();
     let escrow = [0xEE; 20];
-    let usdt = [0xFD; 20];
+    let usdt = ARBITRUM_ONE_USDT;
 
     let (secret_a, sa_secp, sa_ed) = generate_adaptor_secret();
     let (secret_b, sb_secp, sb_ed) = generate_adaptor_secret();
@@ -685,13 +709,12 @@ fn attack_rt_c3_verify_lock_refuses_empty_or_unpinned_bytecode_and_short_mainnet
     // matches the deployed code, so the refusals below are caused by
     // the bytecode/window guards and not by a broken mock.
     let code_hash = bob.verify_escrow_bytecode("safe").expect("code hash");
-    let bob_pinned = EvmAdapter::new(42161, srv.url.clone(), escrow)
+    let bob = EvmAdapter::new(42161, srv.url.clone(), escrow)
         .unwrap()
         .with_signer_sk(recipient_sk)
         .with_expected_escrow_code_hash(code_hash);
     assert!(
-        bob_pinned
-            .verify_lock_finalized(&params, &handle, Some(&sa_secp), &sa_ed, Some(&sb_secp), &sb_ed)
+        bob.verify_lock_finalized_at_time(&params, &handle, Some(&sa_secp), &sa_ed, Some(&sb_secp), &sb_ed, lock_unix + 60)
             .is_ok(),
         "honest escrow with matching pinned bytecode must verify"
     );
@@ -718,7 +741,7 @@ fn attack_rt_c3_verify_lock_refuses_empty_or_unpinned_bytecode_and_short_mainnet
         .with_signer_sk(recipient_sk)
         .with_expected_escrow_code_hash([0xFF; 32]);
     let err = bob_wrong_pin
-        .verify_lock_finalized(&params, &handle, Some(&sa_secp), &sa_ed, Some(&sb_secp), &sb_ed)
+        .verify_lock_finalized_at_time(&params, &handle, Some(&sa_secp), &sa_ed, Some(&sb_secp), &sb_ed, lock_unix + 60)
         .expect_err("unpinned escrow bytecode must refuse")
         .to_string();
     assert!(err.contains("pinned expected"), "got: {err}");
@@ -729,7 +752,7 @@ fn attack_rt_c3_verify_lock_refuses_empty_or_unpinned_bytecode_and_short_mainnet
     let mut short = params.clone();
     short.t1 = short.t0 + 300;
     let err = bob
-        .verify_lock_finalized(&short, &handle, Some(&sa_secp), &sa_ed, Some(&sb_secp), &sb_ed)
+        .verify_lock_finalized_at_time(&short, &handle, Some(&sa_secp), &sa_ed, Some(&sb_secp), &sb_ed, lock_unix + 60)
         .expect_err("t1 = t0 + 300 on mainnet must refuse")
         .to_string();
     assert!(err.contains("t1 must be >= t0 + 93600"), "got: {err}");
@@ -754,7 +777,7 @@ fn attack_rt_c3_verify_lock_refuses_empty_or_unpinned_bytecode_and_short_mainnet
     // overall t1 - t0 window was valid when the swap was created.
     st.lock().unwrap().block_timestamp = t0 + 1;
     let err = bob
-        .verify_lock_finalized(&params, &handle, Some(&sa_secp), &sa_ed, Some(&sb_secp), &sb_ed)
+        .verify_lock_finalized_at_time(&params, &handle, Some(&sa_secp), &sa_ed, Some(&sb_secp), &sb_ed, t0 + 1)
         .expect_err("Ready swap with < min window left must refuse")
         .to_string();
     assert!(err.contains("claim window"), "got: {err}");
@@ -866,23 +889,23 @@ fn attack_rt_c4_claim_and_refund_never_broadcast_secret_when_stage_or_timelock_u
 
     // Claim attack 1: Pending && now < t0 (counterparty could still refund).
     set(&st, 1, t0 - 1);
-    assert!(bob.claim_with_secret_s_b(&params, &handle, &sb_be, None).is_err(),
+    assert!(bob.claim_with_secret_s_b_at_time(&params, &handle, &sb_be, None, t0 - 1).is_err(),
         "claim at Pending before t0 must refuse");
     assert_eq!(broadcast_count(&st), 0);
 
     // Claim attack 2: now + margin >= t1 (Ready, boundary and past it).
     set(&st, 2, t1 - margin);
-    assert!(bob.claim_with_secret_s_b(&params, &handle, &sb_be, None).is_err(),
+    assert!(bob.claim_with_secret_s_b_at_time(&params, &handle, &sb_be, None, t1 - margin).is_err(),
         "claim with now+margin == t1 must refuse");
     assert_eq!(broadcast_count(&st), 0);
     set(&st, 2, t1);
-    assert!(bob.claim_with_secret_s_b(&params, &handle, &sb_be, None).is_err());
+    assert!(bob.claim_with_secret_s_b_at_time(&params, &handle, &sb_be, None, t1).is_err());
     assert_eq!(broadcast_count(&st), 0);
 
     // Claim attack 3: safe stage/window but eth_call dry-run reverts.
     set(&st, 2, t0);
     st.lock().unwrap().dry_run_revert = true;
-    let err = bob.claim_with_secret_s_b(&params, &handle, &sb_be, None)
+    let err = bob.claim_with_secret_s_b_at_time(&params, &handle, &sb_be, None, t0)
         .expect_err("reverting dry-run must refuse").to_string();
     assert!(err.contains("dry-run"), "got: {err}");
     assert_eq!(broadcast_count(&st), 0);
@@ -891,50 +914,50 @@ fn attack_rt_c4_claim_and_refund_never_broadcast_secret_when_stage_or_timelock_u
     // Claim attack 4: handle swap_id does not match the canonical tuple.
     let mut bad_handle = handle.clone();
     bad_handle.swap_id = [0xFF; 32];
-    assert!(bob.claim_with_secret_s_b(&params, &bad_handle, &sb_be, None).is_err(),
+    assert!(bob.claim_with_secret_s_b_at_time(&params, &bad_handle, &sb_be, None, t0).is_err(),
         "mismatched swap_id must refuse");
     assert_eq!(broadcast_count(&st), 0);
 
     // Refund attack 1: Ready && now < t1 (claim window belongs to Bob).
     set(&st, 2, t0);
-    assert!(alice.refund_with_secret_s_a(&params, &handle, &sa_be, None).is_err(),
+    assert!(alice.refund_with_secret_s_a_at_time(&params, &handle, &sa_be, None, t0).is_err(),
         "refund during Ready before t1 must refuse");
     assert_eq!(broadcast_count(&st), 0);
 
     // Refund attack 2: Pending && t0 <= now < t1, and Pending inside the
     // margin before t0 (now + margin >= t0).
     set(&st, 1, t0);
-    assert!(alice.refund_with_secret_s_a(&params, &handle, &sa_be, None).is_err(),
+    assert!(alice.refund_with_secret_s_a_at_time(&params, &handle, &sa_be, None, t0).is_err(),
         "refund at Pending in [t0, t1) must refuse");
     assert_eq!(broadcast_count(&st), 0);
     set(&st, 1, t0 - margin);
-    assert!(alice.refund_with_secret_s_a(&params, &handle, &sa_be, None).is_err(),
+    assert!(alice.refund_with_secret_s_a_at_time(&params, &handle, &sa_be, None, t0 - margin).is_err(),
         "refund with now+margin == t0 must refuse");
     assert_eq!(broadcast_count(&st), 0);
 
     // Refund attack 3: safe early-abort window but dry-run reverts.
     set(&st, 1, t0 - margin - 1);
     st.lock().unwrap().dry_run_revert = true;
-    assert!(alice.refund_with_secret_s_a(&params, &handle, &sa_be, None).is_err(),
+    assert!(alice.refund_with_secret_s_a_at_time(&params, &handle, &sa_be, None, t0 - margin - 1).is_err(),
         "reverting refund dry-run must refuse");
     assert_eq!(broadcast_count(&st), 0);
     st.lock().unwrap().dry_run_revert = false;
 
     // Positive controls: each safe reveal broadcasts exactly once.
     set(&st, 2, t0);
-    bob.claim_with_secret_s_b(&params, &handle, &sb_be, None).expect("Ready claim");
+    bob.claim_with_secret_s_b_at_time(&params, &handle, &sb_be, None, t0).expect("Ready claim");
     assert_eq!(broadcast_count(&st), 1);
     set(&st, 1, t0);
-    bob.claim_with_secret_s_b(&params, &handle, &sb_be, None).expect("Pending>=t0 claim");
+    bob.claim_with_secret_s_b_at_time(&params, &handle, &sb_be, None, t0).expect("Pending>=t0 claim");
     assert_eq!(broadcast_count(&st), 2);
     set(&st, 2, t1 - margin - 1);
-    bob.claim_with_secret_s_b(&params, &handle, &sb_be, None).expect("claim just inside margin");
+    bob.claim_with_secret_s_b_at_time(&params, &handle, &sb_be, None, t1 - margin - 1).expect("claim just inside margin");
     assert_eq!(broadcast_count(&st), 3);
     set(&st, 1, t0 - margin - 1);
-    alice.refund_with_secret_s_a(&params, &handle, &sa_be, None).expect("early refund");
+    alice.refund_with_secret_s_a_at_time(&params, &handle, &sa_be, None, t0 - margin - 1).expect("early refund");
     assert_eq!(broadcast_count(&st), 4);
     set(&st, 2, t1);
-    alice.refund_with_secret_s_a(&params, &handle, &sa_be, None).expect("post-t1 refund");
+    alice.refund_with_secret_s_a_at_time(&params, &handle, &sa_be, None, t1).expect("post-t1 refund");
     assert_eq!(broadcast_count(&st), 5);
 
     // RT-H10.3: a mined lock receipt with a mismatched swap_id propagates.
