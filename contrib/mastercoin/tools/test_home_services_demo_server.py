@@ -212,16 +212,38 @@ class TestNegativesNoCli(Base):
 
     def test_anchor_check_compares_all_dcan_fields(self):
         expected = {"merkle_root": "aa" * 32, "profile_digest": "bb" * 16,
-                    "epoch_seq": 7, "entry_count": 3}
+                    "epoch_seq": 7, "entry_count": 3,
+                    "profile": srv.COMBINED_PROFILE,
+                    "op_return_hex": self._dcan_tx(
+                        "aa" * 32, "bb" * 16, 7, 3)["outputs"][0]["script_hex"]}
         iid = "abc123"
         d = self.app._inst_dir(iid)
         d.mkdir(parents=True, exist_ok=True)
         (d / "passport.json").write_text(
             json.dumps({"owner_pubkey": "00" * 33}), encoding="utf-8")
+        (d / "record.bin").write_bytes(b"installation record bytes")
+        rec = srv.doc_commitment(b"installation record bytes", b"\x01" * 32)
         self.app._save_meta({"id": iid, "property_ref": "X1",
                              "owner_pubkey": "00" * 33,
-                             "anchor_txid": "", "anchored": False})
-        self.app.cli = lambda _args: dict(expected)
+                             "anchor_txid": "", "anchored": False,
+                             "record": rec})
+
+        def fake_cli(args):
+            if args[0] == "anchor-payload":
+                # Combined payload must carry the record arguments.
+                assert "--record-file" in args and "--record-salt" in args, args
+                return dict(expected)
+            if args[0] == "export":
+                Path(args[args.index("--out") + 1]).write_text("{}", encoding="utf-8")
+                return {"status": "exported"}
+            if args[0] == "verify":
+                assert "--record-file" in args and "--record-salt" in args, args
+                if args[args.index("--op-return") + 1] != expected["op_return_hex"]:
+                    raise srv.CliError("anchor mismatch")
+                return {"status": "verified"}
+            raise srv.CliError(f"unexpected cli {args[0]}")
+
+        self.app.cli = fake_cli
 
         def check(tx):
             return self.app.anchor_check(iid, {"txid": "00" * 32},
@@ -262,7 +284,7 @@ def _anchor_payload(root="aa" * 32, prof="bb" * 16, epoch=1, count=1):
     script = b"\x6a\x49" + pushed
     return {"merkle_root": root, "profile_digest": prof, "epoch_seq": epoch,
             "entry_count": count, "dcan_payload_hex": dcan.hex(),
-            "op_return_hex": script.hex(), "profile": "mastercoin-warranty-passport/v1"}
+            "op_return_hex": script.hex(), "profile": srv.COMBINED_PROFILE}
 
 
 def _api_tx(payload, confirmations=1):
@@ -271,30 +293,62 @@ def _api_tx(payload, confirmations=1):
 
 
 class FakeCli:
+    """Matches the real CLI surface: anchor-payload/verify take the
+    optional --record-file/--record-salt pair, and verify with record
+    arguments requires an anchor to check them against."""
+
     def __init__(self, payload):
         self.payload = dict(payload)
 
+    @staticmethod
+    def _check_record_args(args):
+        has_file = "--record-file" in args
+        has_salt = "--record-salt" in args
+        if has_file != has_salt:
+            raise srv.CliError("specify both --record-file and --record-salt")
+        if has_file:
+            if not Path(args[args.index("--record-file") + 1]).is_file():
+                raise srv.CliError("record file missing")
+            salt = args[args.index("--record-salt") + 1]
+            if len(salt) != 64:
+                raise srv.CliError("bad record salt")
+            try:
+                bytes.fromhex(salt)
+            except ValueError:
+                raise srv.CliError("bad record salt") from None
+        return has_file
+
     def __call__(self, args):
         if args[0] == "anchor-payload":
+            self._check_record_args(args)
             return dict(self.payload)
         if args[0] == "export":
             out = args[args.index("--out") + 1]
             Path(out).write_text("{}", encoding="utf-8")
             return {"status": "exported"}
         if args[0] == "verify":
+            has_record = self._check_record_args(args)
             if "--op-return" in args:
                 got = args[args.index("--op-return") + 1]
                 if got != self.payload["op_return_hex"]:
                     raise srv.CliError("anchor mismatch")
+            elif has_record:
+                raise srv.CliError("record verification requires an anchor")
             return {"status": "verified"}
         raise srv.CliError(f"unexpected cli {args[0]}")
 
 
 class FakeRpc:
-    def __init__(self, chain="signet", fee="0.00001000", allowed=True, on_send=None):
+    """Matches SignetRpcClient.call(method, params, wallet=False)."""
+
+    def __init__(self, chain="signet", fee="0.00001000", allowed=True, on_send=None,
+                 send_error=None):
         self.chain, self.fee, self.allowed, self.on_send = chain, fee, allowed, on_send
+        self.send_error = send_error
         self.calls = []
         self.data_hex = None
+        self.psbt_options = None
+        self.change_address = "tb1qstablechangeaddress000000000000000"
         self.txid = "ab" * 32
 
     def call(self, method, params=None, wallet=False):
@@ -302,9 +356,17 @@ class FakeRpc:
         self.calls.append(method)
         if method == "getblockchaininfo":
             return {"chain": self.chain}
+        if method == "getaddressesbylabel":
+            return {}
+        if method == "getnewaddress":
+            assert wallet, "change address must come from the dedicated wallet"
+            return self.change_address
         if method == "walletcreatefundedpsbt":
             self.data_hex = params[1][0]["data"]
             assert list(params[1][0].keys()) == ["data"], "no user destination allowed"
+            self.psbt_options = params[3]
+            assert self.psbt_options["changeAddress"] == self.change_address
+            assert self.psbt_options["changePosition"] == 1
             return {"psbt": "psbt-stub", "fee": self.fee, "changepos": 1}
         if method == "walletprocesspsbt":
             return {"psbt": "signed", "hex": "rawtxhex", "complete": True}
@@ -316,6 +378,8 @@ class FakeRpc:
         if method == "testmempoolaccept":
             return [{"txid": self.txid, "allowed": self.allowed}]
         if method == "sendrawtransaction":
+            if self.send_error is not None:
+                raise self.send_error
             if self.on_send:
                 self.on_send(params[0])
             return self.txid
@@ -477,6 +541,53 @@ class TestSignetAnchor(Base):
         self.assertEqual(view["anchor_status"], "stale")
         self.assertFalse(view["anchored"])
 
+    def test_confirmed_anchor_is_not_rebroadcast(self):
+        rpc = FakeRpc()
+        app, iid, payload = self._make(rpc=rpc)
+        app.anchor_broadcast(iid)
+        view = app.anchor_status(iid, fetcher=lambda _t: _api_tx(payload, 1))
+        self.assertEqual(view["anchor_status"], "confirmed")
+        calls_before = list(rpc.calls)
+        view = app.anchor_broadcast(iid)
+        self.assertEqual(view["anchor_broadcast"], "ALREADY CONFIRMED")
+        self.assertEqual(view["anchor_status"], "confirmed")
+        self.assertEqual(rpc.calls, calls_before, "no RPC call may be reissued")
+
+    def test_failed_broadcast_is_not_described_as_broadcast(self):
+        rpc = FakeRpc(send_error=srv.RpcError(-26, "mempool rejected it"))
+        app, iid, payload = self._make(rpc=rpc)
+        view = app.anchor_broadcast(iid)
+        self.assertIn("BROADCAST FAILED", view["anchor_broadcast"])
+        self.assertEqual(view["anchor_status"], "unbroadcast")
+        self.assertFalse(view["anchor_broadcast_accepted"])
+        self.assertFalse(view["anchored"])
+        self.assertIn("not broadcast", view["anchor_label"])
+        stored = app._load_meta(iid)["signet_anchor"]
+        self.assertFalse(stored["broadcast_accepted"])
+        self.assertTrue(stored["raw_tx_hex"], "same tx is kept for retry")
+        # The stable wallet change address was used for the PSBT.
+        self.assertEqual(rpc.psbt_options["changeAddress"], rpc.change_address)
+        self.assertEqual(rpc.psbt_options["changePosition"], 1)
+
+    def test_missing_or_corrupt_record_fails_closed(self):
+        rpc = FakeRpc()
+        app, iid, payload = self._make(rpc=rpc)
+        app.anchor_broadcast(iid)
+        (app._inst_dir(iid) / "record.bin").unlink()
+        with self.assertRaises(srv.CliError):
+            app.detail(iid)
+        with self.assertRaises(srv.CliError):
+            app.anchor_status(iid, fetcher=lambda _t: _api_tx(payload, 1))
+
+    def test_wrong_salt_fails_closed(self):
+        rpc = FakeRpc()
+        app, iid, _payload = self._make(rpc=rpc)
+        meta = app._load_meta(iid)
+        meta["record"] = dict(meta["record"], salt_hex="zz" * 32)
+        app._save_meta(meta)
+        with self.assertRaises(srv.CliError):
+            app.detail(iid)
+
     def test_rpc_cookie_auth_never_in_output(self):
         cookie = Path(self.tmp.name) / ".cookie"
         cookie.write_text("__cookie__:topsecretpassword", encoding="utf-8")
@@ -578,6 +689,32 @@ class TestFlow(Base):
         status, _ = self.call("POST", f"/api/installations/{iid}/anchor-check",
                               self.auth, {"txid": "not-a-txid"})
         self.assertEqual(status, 400)
+
+    def test_combined_anchor_no_warranties_and_record_binding(self):
+        # A newly created installation (no warranties yet) can be anchored:
+        # the combined tree has the single document leaf.
+        view = self.create()
+        iid = view["id"]
+        payload = view["anchor_payload"]
+        self.assertIsNotNone(payload, view)
+        self.assertEqual(payload["profile"], srv.COMBINED_PROFILE)
+        self.assertEqual(payload["entry_count"], 1)
+        self.assertEqual(payload["document_commitment"], view["record_commitment"])
+        tx = {"confirmations": 1,
+              "outputs": [{"script_hex": payload["op_return_hex"]}]}
+        # Manual check uses the same combined CLI verification.
+        view2 = self.app.anchor_check(iid, {"txid": "00" * 32},
+                                      fetcher=lambda _t: tx)
+        self.assertEqual(view2["anchor_check"], "MATCH", view2)
+        self.assertTrue(view2["anchored"])
+        # Wrong document bytes make the confirmed anchor stale, and a
+        # re-check against the old transaction no longer matches.
+        data = Path(self.tmp.name) / "data" / "inst" / iid
+        (data / "record.bin").write_bytes(b"a different installation record")
+        view3 = self.app.anchor_check(iid, {"txid": "00" * 32},
+                                      fetcher=lambda _t: tx)
+        self.assertEqual(view3["anchor_check"], "MISMATCH", view3)
+        self.assertFalse(view3["anchored"])
 
     def test_no_private_keys_leak(self):
         view = self.create()

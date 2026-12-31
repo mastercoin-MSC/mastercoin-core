@@ -135,6 +135,85 @@ fn warranty_passport_home_sale_export_verify_and_anchor() {
 }
 
 #[test]
+fn combined_anchor_commits_to_passport_and_record_document() {
+    let fx = build_fixture();
+    let record = fx.dir.join("record.bin");
+    fs::write(&record, b"installation record: heat pump fitted").unwrap();
+    let record_s = record.to_str().unwrap().to_string();
+    let salt = "01".repeat(32);
+    let combined = run_ok(&[
+        "anchor-payload", "--passport", &fx.passport, "--epoch-seq", "7",
+        "--record-file", &record_s, "--record-salt", &salt,
+    ]);
+    assert!(combined.contains("\"profile\":\"mastercoin-installation-passport/v1\""), "{combined}");
+    assert!(combined.contains("\"document_commitment\":\""), "{combined}");
+    let combined_op = json_str(&combined, "op_return_hex");
+    // Combined anchor verifies only with the same record bytes and salt.
+    run_ok(&["verify", "--attestation", &fx.attestation, "--op-return", &combined_op,
+             "--record-file", &record_s, "--record-salt", &salt]);
+    // Wrong document.
+    let wrong = fx.dir.join("wrong.bin");
+    fs::write(&wrong, b"a different installation record").unwrap();
+    run_err(&["verify", "--attestation", &fx.attestation, "--op-return", &combined_op,
+              "--record-file", wrong.to_str().unwrap(), "--record-salt", &salt]);
+    // Wrong salt.
+    run_err(&["verify", "--attestation", &fx.attestation, "--op-return", &combined_op,
+              "--record-file", &record_s, "--record-salt", &"02".repeat(32)]);
+    // Missing document / missing salt half of the pair.
+    run_err(&["verify", "--attestation", &fx.attestation, "--op-return", &combined_op,
+              "--record-file", fx.dir.join("nope.bin").to_str().unwrap(), "--record-salt", &salt]);
+    run_err(&["anchor-payload", "--passport", &fx.passport, "--epoch-seq", "7",
+              "--record-file", &record_s]);
+    run_err(&["anchor-payload", "--passport", &fx.passport, "--epoch-seq", "7",
+              "--record-salt", &salt]);
+    // Profile downgrade: the passport-only anchor must not verify as a
+    // combined installation anchor, and vice versa.
+    run_err(&["verify", "--attestation", &fx.attestation, "--op-return", &fx.op_return,
+              "--record-file", &record_s, "--record-salt", &salt]);
+    run_err(&["verify", "--attestation", &fx.attestation, "--op-return", &combined_op]);
+    // Record arguments without any anchor cannot claim verification.
+    run_err(&["verify", "--attestation", &fx.attestation,
+              "--record-file", &record_s, "--record-salt", &salt]);
+    // Altered passport (tampered attestation) fails combined verification.
+    let tampered = fx.attestation_text.replacen("\"category\":\"windows\"", "\"category\":\"hvac\"", 1);
+    let p = write_tampered(&fx.dir, "combined-tamper.json", tampered);
+    run_err(&["verify", "--attestation", &p, "--op-return", &combined_op,
+              "--record-file", &record_s, "--record-salt", &salt]);
+    // Passport-only behaviour is preserved when no record is supplied.
+    let plain = run_ok(&["anchor-payload", "--passport", &fx.passport, "--epoch-seq", "7"]);
+    assert!(plain.contains("\"profile\":\"mastercoin-warranty-passport/v1\""), "{plain}");
+    assert_eq!(json_str(&plain, "op_return_hex"), fx.op_return);
+    run_ok(&["verify", "--attestation", &fx.attestation, "--op-return", &fx.op_return]);
+    let _ = fs::remove_dir_all(&fx.dir);
+}
+
+#[test]
+fn combined_anchor_allows_passport_with_no_warranties() {
+    let dir = temp_dir("combined-empty");
+    let (_owner_key, owner_pk) = keygen(&dir, "owner.key");
+    let passport = dir.join("passport.json");
+    let ps = passport.to_str().unwrap().to_string();
+    run_ok(&["passport-create", "--passport", &ps, "--property-ref", "vault-oak-42", "--owner-pubkey", &owner_pk]);
+    let record = dir.join("record.bin");
+    fs::write(&record, b"fresh installation, no warranties yet").unwrap();
+    let record_s = record.to_str().unwrap().to_string();
+    let salt = "03".repeat(32);
+    let combined = run_ok(&[
+        "anchor-payload", "--passport", &ps, "--epoch-seq", "1",
+        "--record-file", &record_s, "--record-salt", &salt,
+    ]);
+    assert!(combined.contains("\"entry_count\":1"), "{combined}");
+    let op = json_str(&combined, "op_return_hex");
+    let att = dir.join("att.json");
+    run_ok(&["export", "--passport", &ps, "--out", att.to_str().unwrap()]);
+    run_ok(&["verify", "--attestation", att.to_str().unwrap(), "--op-return", &op,
+             "--record-file", &record_s, "--record-salt", &salt]);
+    // Without the record the empty passport still has nothing to anchor.
+    run_err(&["anchor-payload", "--passport", &ps, "--epoch-seq", "1"]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn verify_rejects_tampered_warranty_and_wrong_issuer() {
     let fx = build_fixture();
     // tampered warranty field (category)

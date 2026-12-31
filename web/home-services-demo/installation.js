@@ -51,6 +51,12 @@ function render(view) {
     lines.push("record commitment: " + view.record.commitment);
     lines.push("record op_return: " + view.record.op_return_hex);
   }
+  if (view.anchor_status === "unbroadcast") {
+    lines.push("broadcast: NOT broadcast — the node has not accepted this transaction yet.");
+  }
+  if (view.anchor_last_broadcast_error) {
+    lines.push("last broadcast error: " + view.anchor_last_broadcast_error);
+  }
   if (view.verification) lines.push("verification: " + JSON.stringify(view.verification));
   $("out-state").textContent = lines.join("\n");
   const a = view.anchor_payload;
@@ -132,9 +138,16 @@ $("btn-anchor-broadcast").addEventListener("click", async () => {
   try {
     if (!currentId) throw new Error("create an installation first");
     const v = await post("/api/installations/" + currentId + "/anchor", {});
-    out.textContent = (v.anchor_broadcast || v.anchor_status || "") +
-      (v.anchor_txid ? " txid: " + v.anchor_txid : "");
-    out.className = "outcome " + (v.anchor_status === "pending" || v.anchor_status === "confirmed" ? "ok" : "err");
+    const bc = v.anchor_broadcast || "";
+    out.textContent = (bc || v.anchor_status || "") +
+      (v.anchor_txid ? " txid: " + v.anchor_txid : "") +
+      (v.anchor_last_broadcast_error && !bc.includes(v.anchor_last_broadcast_error)
+        ? " error: " + v.anchor_last_broadcast_error : "");
+    // Only an accepted broadcast (or an already-confirmed anchor) is a
+    // success; FAILED/UNKNOWN/unbroadcast outcomes are shown as errors.
+    const ok = bc === "BROADCAST" || bc === "ALREADY KNOWN" ||
+      bc === "ALREADY CONFIRMED" || v.anchor_status === "confirmed";
+    out.className = "outcome " + (ok ? "ok" : "err");
     render(v);
   } catch (e) { out.textContent = "Error: " + e.message; out.className = "outcome err"; }
 });
