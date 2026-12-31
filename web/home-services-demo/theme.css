@@ -1,0 +1,24 @@
+/* Mastercoin home-services demo theme. Branding lives here only:
+   add a partner skin by adding :root[data-theme="<partner>"] variables. */
+:root[data-theme="mastercoin"] {
+  --bg: #f5f7fa; --sheet: #ffffff; --sheet-2: #f8fafc; --ink: #0b1219;
+  --muted: #526375; --line: #dbe3ec; --brand: #005b99; --brand-2: #0a78c4;
+  --brand-ink: #ffffff; --ok: #15803d; --warn: #b45309; --err: #b91c1c;
+  --code-bg: #090d13; --code-ink: #eef3f8; --focus: #0a78c4;
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: ui-monospace, Menlo, Consolas, monospace;
+  --radius: 8px; --max-w: 900px;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font-family: var(--font-sans); }
+main { max-width: var(--max-w); margin: 0 auto; padding: 20px 16px 48px; }
+.card { background: var(--sheet); border: 1px solid var(--line); border-radius: var(--radius); padding: 20px; margin: 16px 0; }
+.banner { background: #fef3c7; border: 1px solid var(--warn); border-radius: var(--radius); padding: 10px 14px; font-weight: 600; }
+.btn { background: var(--sheet-2); border: 1px solid var(--line); border-radius: 6px; padding: 8px 14px; cursor: pointer; font: inherit; }
+.btn.primary { background: var(--brand); color: var(--brand-ink); border-color: var(--brand); }
+.btn:focus-visible, input:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.mono { font-family: var(--font-mono); word-break: break-all; font-size: 0.85em; }
+pre.mono { background: var(--code-bg); color: var(--code-ink); padding: 12px; border-radius: 6px; overflow-x: auto; white-space: pre-wrap; }
+.outcome { font-weight: 700; } .outcome.ok { color: var(--ok); } .outcome.err { color: var(--err); }
+label { display: block; margin: 10px 0; } input[type="text"] { width: 100%; padding: 8px; font-family: var(--font-mono); }
+.muted { color: var(--muted); } a { color: var(--brand-2); }
