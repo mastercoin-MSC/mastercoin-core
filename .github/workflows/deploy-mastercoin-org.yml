@@ -6,19 +6,25 @@ on:
     paths:
       - 'web/mastercoin-org/**'
       - '.github/workflows/deploy-mastercoin-org.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/deploy-mastercoin-org.yml'
+      - 'web/mastercoin-org/scripts/check-deploy-drift.mjs'
+      - 'web/mastercoin-org/test/deploy_drift_test.mjs'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: deploy-mastercoin-org
-  cancel-in-progress: false
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
     name: Test mastercoin.org site
-    if: github.repository == 'mastercoin-MSC/mastercoin-core' && github.ref == 'refs/heads/main'
+    if: github.repository == 'mastercoin-MSC/mastercoin-core' && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -42,7 +48,7 @@ jobs:
   deploy:
     name: Deploy to mastercoin-org
     needs: test
-    if: github.repository == 'mastercoin-MSC/mastercoin-core' && github.ref == 'refs/heads/main'
+    if: github.repository == 'mastercoin-MSC/mastercoin-core' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: mastercoin-org-deploy
@@ -138,6 +144,7 @@ jobs:
       - name: Commit and push the deployment
         env:
           CORE_SHA: ${{ github.sha }}
+          MASTERCOIN_ORG_DEPLOY_KEY: ${{ secrets.MASTERCOIN_ORG_DEPLOY_KEY }}
           GIT_AUTHOR_NAME: github-actions[bot]
           GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
           GIT_COMMITTER_NAME: github-actions[bot]
@@ -152,4 +159,16 @@ jobs:
             -m "deploy: update mastercoin.org from mastercoin-core" \
             -m "Source-Commit: $CORE_SHA" \
             -m "Mastercoin-Org-Deploy: 1"
-          git -C deploy push origin HEAD:refs/heads/main
+          if [ -z "$MASTERCOIN_ORG_DEPLOY_KEY" ]; then
+            echo "error: MASTERCOIN_ORG_DEPLOY_KEY is empty; cannot authenticate the push to mastercoin-org." >&2
+            exit 1
+          fi
+          umask 077
+          ssh_dir="$(mktemp -d "$RUNNER_TEMP/ssh-XXXXXX")"
+          trap 'rm -rf "$ssh_dir"' EXIT
+          printf '%s\n' "$MASTERCOIN_ORG_DEPLOY_KEY" > "$ssh_dir/id_ed25519"
+          chmod 600 "$ssh_dir/id_ed25519"
+          printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$ssh_dir/known_hosts"
+          ssh-keygen -y -f "$ssh_dir/id_ed25519" > /dev/null
+          export GIT_SSH_COMMAND="ssh -i $ssh_dir/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$ssh_dir/known_hosts"
+          git -C deploy push git@github.com:mastercoin-MSC/mastercoin-org.git HEAD:refs/heads/main
