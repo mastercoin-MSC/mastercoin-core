@@ -1175,3 +1175,13 @@ footer .footer-social-link svg { display: block; width: 20px; height: 20px; fill
 footer .footer-social-link:hover { color: var(--ink); border-color: currentColor; }
 footer .footer-social-link:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
 footer .footer-social { margin-top: 16px; }
+
+    /* Record Vault feature card: full-width under the verify grid (31 Dec). */
+    .card-wide { display: block; margin-top: 20px; }
+    .demo-tag {
+      display: inline-block; margin-left: 8px; padding: 1px 8px;
+      border: 1px solid rgba(240, 185, 90, 0.55); border-radius: 999px;
+      color: #f0b95a; font-family: var(--font-mono); font-size: 11px;
+      letter-spacing: 0.08em; text-transform: uppercase; vertical-align: 2px;
+    }
+    [data-theme="light"] .demo-tag { color: #8a5a00; border-color: rgba(138, 90, 0, 0.5); }
