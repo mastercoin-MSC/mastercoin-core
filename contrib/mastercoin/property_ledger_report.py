@@ -109,25 +109,37 @@ class HttpRpc:
     def __init__(self, url, timeout=30):
         if not url.startswith(("http://", "https://")):
             raise LedgerError("--rpc-url must start with http:// or https://")
+        from urllib.parse import urlparse, urlunparse
+        parsed = urlparse(url)
+        try:
+            port = parsed.port
+        except ValueError:
+            raise LedgerError("--rpc-url has a malformed port") from None
+        if parsed.hostname is None:
+            raise LedgerError("--rpc-url has no host")
         self.url = url
         self.timeout = timeout
         self._id = 0
+        self._parsed = parsed
+        # Strip any embedded credentials from the URL before handing it
+        # to urllib: urllib would otherwise add its own Authorization
+        # header from the userinfo, duplicating the explicit one below
+        # (and node HTTP servers may reject duplicate auth headers).
+        host = parsed.hostname
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"  # IPv6 literal needs brackets in a netloc
+        netloc = host
+        if port:
+            netloc += f":{port}"
+        self.clean_url = urlunparse(parsed._replace(netloc=netloc))
 
     def call(self, method, params=None):
         self._id += 1
         payload = json.dumps({"jsonrpc": "1.0", "id": self._id,
                               "method": method, "params": params or []}).encode()
-        # Strip any embedded credentials from the URL before handing it
-        # to urllib: urllib would otherwise add its own Authorization
-        # header from the userinfo, duplicating the explicit one below
-        # (and node HTTP servers may reject duplicate auth headers).
-        from urllib.parse import unquote, urlparse, urlunparse
-        parsed = urlparse(self.url)
-        netloc = parsed.hostname or ""
-        if parsed.port:
-            netloc += f":{parsed.port}"
-        clean_url = urlunparse(parsed._replace(netloc=netloc))
-        req = urllib.request.Request(clean_url, data=payload,
+        from urllib.parse import unquote
+        parsed = self._parsed
+        req = urllib.request.Request(self.clean_url, data=payload,
                                      headers={"Content-Type": "application/json"})
         if parsed.username:
             creds = f"{unquote(parsed.username)}:{unquote(parsed.password or '')}"
@@ -150,6 +162,21 @@ class HttpRpc:
         return body.get("result")
 
 
+def _redact_cli_args(args):
+    redacted, hide_next = [], False
+    for arg in args:
+        text = str(arg)
+        if hide_next:
+            redacted.append("***")
+            hide_next = False
+        elif "password" in text.lower():
+            redacted.append(text.split("=", 1)[0] + "=***" if "=" in text else "***")
+            hide_next = "=" not in text
+        else:
+            redacted.append(text)
+    return redacted
+
+
 class CliRpc:
     def __init__(self, cli_path, cli_args=None):
         self.cli_path = cli_path
@@ -160,7 +187,12 @@ class CliRpc:
         args += [str(p) for p in (params or [])]
         try:
             proc = subprocess.run(args, capture_output=True, text=True, timeout=60)
-        except (OSError, subprocess.TimeoutExpired) as e:
+        except subprocess.TimeoutExpired as e:
+            # Never echo the raw command: --cli-arg may carry credentials.
+            raise RpcError(
+                f"CLI {method}: timed out after 60s "
+                f"(command: {' '.join(_redact_cli_args(args))})") from e
+        except OSError as e:
             raise RpcError(f"CLI {method}: {e}") from e
         if proc.returncode != 0:
             raise RpcError(f"CLI {method} failed: {proc.stderr.strip() or proc.stdout.strip()}")
@@ -208,7 +240,14 @@ def load_published_supply(path, decimals):
         if not rows:
             raise LedgerError("malformed published-supply CSV: empty file")
         header = [c.strip().lower() for c in rows[0]]
-        if len(rows) >= 2 and "total" in header:
+        known_fields = {"total", "reserve", "quarantined", "circulating",
+                        "source", "retrieved_at", "explanation", "note"}
+        # Two-column field,value rows whose first row is e.g. total,<amount>
+        # must not be misread as a header row naming a "total" column.
+        if (all(len(r) == 2 for r in rows) and header[0] in known_fields
+                and header[1] not in known_fields and header[0] != "field"):
+            raw = {r[0].strip().lower(): r[1].strip() for r in rows}
+        elif len(rows) >= 2 and "total" in header:
             if len(rows) != 2:
                 raise LedgerError("malformed published-supply CSV: expected exactly one data row")
             raw = {header[i]: rows[1][i].strip() for i in range(min(len(header), len(rows[1])))}
@@ -281,7 +320,7 @@ def build_reconciliation(ledger_total, published, decimals):
 # ---------------------------------------------------------------- export
 def tool_commit():
     try:
-        proc = subprocess.run(["git", "rev-parse", "--short", "HEAD"],
+        proc = subprocess.run(["git", "rev-parse", "HEAD"],
                               capture_output=True, text=True, timeout=5,
                               cwd=str(Path(__file__).resolve().parent))
         return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else "unknown"
@@ -333,8 +372,20 @@ def export_report(rpc, property_id, requested_height, published_path, output_dir
         balances = rpc.call("omni_getallbalancesforid", [property_id])
         balances_hash = rpc.call("omni_getbalanceshash", [property_id])
         consensus = rpc.call("omni_getcurrentconsensushash", [])
+        pending = rpc.call("omni_listpendingtransactions", [])
     except RpcError as e:
         raise LedgerError(str(e)) from e
+    # BalanceToJSON reports confirmed balance minus negative PENDING and
+    # omits BOND/REDEEM reserves from total_held, so either would misstate
+    # confirmed balances here. Refuse instead of silently misstating them.
+    if not isinstance(pending, list):
+        raise LedgerError("omni_listpendingtransactions returned a non-list result; refusing export")
+    for entry in pending:
+        pid = entry.get("propertyid") if isinstance(entry, dict) else None
+        if pid is None or pid == property_id:
+            raise LedgerError(
+                "unconfirmed pending Omni transactions may affect this property; "
+                "refusing export until they confirm or leave the mempool")
     grants_total = None
     if prop.get("managedissuance"):
         try:
@@ -355,6 +406,14 @@ def export_report(rpc, property_id, requested_height, published_path, output_dir
         if address in seen:
             raise LedgerError(f"duplicate holder address from node: {address}")
         seen.add(address)
+        for bucket in ("bondreserve", "redeemreserve"):
+            if entry.get(bucket) not in (None, ""):
+                extra = parse_amount_to_base_units(entry[bucket], decimals, f"{bucket} of {address}")
+                if extra > 0:
+                    raise LedgerError(
+                        f"holder {address} has {bucket}={extra} base units, which "
+                        "total_held (available+reserved) does not represent; refusing "
+                        "to export a misstated confirmed balance")
         avail = parse_amount_to_base_units(entry.get("balance", "0"), decimals, f"balance of {address}")
         reserved = parse_amount_to_base_units(entry.get("reserved", "0"), decimals, f"reserved of {address}")
         frozen = parse_amount_to_base_units(entry.get("frozen", "0"), decimals, f"frozen of {address}")
@@ -504,6 +563,18 @@ def verify_report(output_dir):
         holders_doc = json.loads(texts["holders.json"])
     except ValueError as e:
         return False, problems + [f"invalid JSON in report: {e}"]
+    if not isinstance(summary, dict):
+        problems.append("summary.json: top level is not an object")
+        summary = {}
+    if not isinstance(holders_doc, dict):
+        problems.append("holders.json: top level is not an object")
+        holders_doc = {}
+    summary_pid = summary.get("property_id")
+    if not isinstance(summary_pid, int) or isinstance(summary_pid, bool) or summary_pid < 0:
+        problems.append("summary: missing or invalid property_id")
+        summary_pid = None
+    if holders_doc.get("property_id") != summary_pid:
+        problems.append("holders.json: property_id does not match the summary property_id")
     height, block_hash = summary.get("block_height"), summary.get("block_hash")
     if not isinstance(height, int) or isinstance(height, bool) or height < 0:
         problems.append("summary: missing or invalid block_height")
@@ -536,6 +607,14 @@ def verify_report(output_dir):
         for f in ("property_id", "block_height"):
             if not INT_RE.match(row[f]):
                 problems.append(f"holders.csv row {i + 2}: {f} is not an integer")
+        if INT_RE.match(row["property_id"]) and summary_pid is not None and int(row["property_id"]) != summary_pid:
+            problems.append(f"holders.csv row {i + 2}: property_id does not match the summary")
+        if INT_RE.match(row["block_height"]) and isinstance(height, int) and int(row["block_height"]) != height:
+            problems.append(f"holders.csv row {i + 2}: block_height does not match the summary")
+        if not HASH_RE.match(row["block_hash"]):
+            problems.append(f"holders.csv row {i + 2}: block_hash is not a 64-char hex hash")
+        elif isinstance(block_hash, str) and row["block_hash"] != block_hash:
+            problems.append(f"holders.csv row {i + 2}: block_hash does not match the summary")
         csv_rows.append(row)
     addresses = [r["address"] for r in csv_rows]
     if addresses != sorted(addresses) or len(set(addresses)) != len(addresses):
@@ -562,9 +641,19 @@ def verify_report(output_dir):
         for f in ("address", "block_hash"):
             if jr.get(f) != cr[f]:
                 problems.append(f"holders.json row {i}: {f} differs from holders.csv")
+        if summary_pid is not None and jr.get("property_id") != summary_pid:
+            problems.append(f"holders.json row {i}: property_id does not match the summary")
+        if isinstance(height, int) and jr.get("block_height") != height:
+            problems.append(f"holders.json row {i}: block_height does not match the summary")
+        if not isinstance(jr.get("block_hash"), str) or not HASH_RE.match(jr.get("block_hash") or ""):
+            problems.append(f"holders.json row {i}: block_hash is not a 64-char hex hash")
+        elif isinstance(block_hash, str) and jr.get("block_hash") != block_hash:
+            problems.append(f"holders.json row {i}: block_hash does not match the summary")
         for base, dec in (("available", "available_decimal"), ("reserved", "reserved_decimal"),
                           ("frozen", "frozen_decimal"), ("total_held", "total_held_decimal")):
-            if isinstance(jr.get(base), int) and jr.get(dec) != format_base_units(jr[base], decimals):
+            if isinstance(jr.get(base), int) and not isinstance(jr.get(base), bool) and jr[base] < 0:
+                problems.append(f"holders.json row {i}: {base} is negative")
+            if isinstance(jr.get(base), int) and not isinstance(jr.get(base), bool) and jr[base] >= 0 and jr.get(dec) != format_base_units(jr[base], decimals):
                 problems.append(f"holders.json row {i}: {dec} does not match {base}")
             if INT_RE.match(cr[base]) and cr[dec] != format_base_units(int(cr[base]), decimals):
                 problems.append(f"holders.csv row {i}: {dec} does not match {base}")
@@ -574,8 +663,16 @@ def verify_report(output_dir):
                 problems.append(f"holders.csv row {i}: total_held != available+reserved")
             if int(cr["frozen"]) > int(cr["available"]):
                 problems.append(f"holders.csv row {i}: frozen exceeds available")
-    # Sums vs summary.
-    if csv_rows and all(INT_RE.match(r["total_held"]) for r in csv_rows):
+    # Summary integer/decimal pairs must agree with each other.
+    for base_key in ("sum_available", "sum_reserved", "sum_frozen", "total_held", "totaltokens"):
+        val = summary.get(base_key)
+        if not isinstance(val, int) or isinstance(val, bool) or val < 0:
+            problems.append(f"summary: {base_key} is not a non-negative integer base-unit amount")
+        elif summary.get(base_key + "_decimal") != format_base_units(val, decimals):
+            problems.append(f"summary: {base_key}_decimal does not match {base_key}")
+    # Sums vs summary. Runs even for an empty holder list (sums are zero);
+    # all four amount columns are validated by INT_RE before any int().
+    if all(INT_RE.match(r[f]) for r in csv_rows for f in ("available", "reserved", "frozen", "total_held")):
         sums = {f: sum(int(r[f]) for r in csv_rows) for f in ("available", "reserved", "frozen", "total_held")}
         for f, key in (("available", "sum_available"), ("reserved", "sum_reserved"),
                        ("frozen", "sum_frozen"), ("total_held", "total_held")):
@@ -594,18 +691,39 @@ def verify_report(output_dir):
                 problems.append(
                     f"mismatch: ledger total_held {sums['total_held']} != totaltokens {total_tokens} "
                     "(reported, not hidden)")
-        recon = summary.get("reconciliation") or {}
-        _verify_reconciliation(recon, sums["total_held"], decimals, problems)
+        if "reconciliation" not in summary:
+            problems.append("summary: missing reconciliation")
+        else:
+            _verify_reconciliation(summary["reconciliation"], sums["total_held"], decimals, problems)
     return (not problems), problems
 
 
+def _format_signed(units, decimals):
+    return format_base_units(units, decimals) if units >= 0 else "-" + format_base_units(-units, decimals)
+
+
 def _verify_reconciliation(recon, ledger_total, decimals, problems):
-    if not isinstance(recon, dict) or recon.get("status") == "not_provided":
+    if not isinstance(recon, dict):
+        problems.append("summary: reconciliation is missing or not an object")
         return
-    published = recon.get("published") or {}
+    if recon.get("status") == "not_provided":
+        # A genuinely absent published-supply input; it must carry no
+        # published figures or comparisons that could hide a discrepancy.
+        if recon.get("comparisons") not in (None, []):
+            problems.append("reconciliation: status not_provided but comparisons are present")
+        if recon.get("published"):
+            problems.append("reconciliation: status not_provided but published figures are present")
+        return
+    if recon.get("status") != "provided":
+        problems.append("reconciliation: missing or unknown status")
+        return
+    published = recon.get("published")
+    if not isinstance(published, dict):
+        problems.append("reconciliation: published is missing or not an object")
+        published = {}
     amounts = {}
     for key, val in published.items():
-        if isinstance(val, dict) and isinstance(val.get("base_units"), int):
+        if isinstance(val, dict) and isinstance(val.get("base_units"), int) and not isinstance(val.get("base_units"), bool) and val["base_units"] >= 0:
             amounts[key] = val["base_units"]
             if val.get("decimal") != format_base_units(val["base_units"], decimals):
                 problems.append(f"reconciliation: published {key} decimal does not match base units")
@@ -614,8 +732,25 @@ def _verify_reconciliation(recon, ledger_total, decimals, problems):
     if "total" in amounts and "reserve" in amounts and "quarantined" in amounts:
         if amounts.get("circulating") != amounts["total"] - amounts["reserve"] - amounts["quarantined"]:
             problems.append("reconciliation: circulating != total - reserve - quarantined")
+    if "total" not in amounts:
+        problems.append("reconciliation: published total is missing")
+    comparisons = recon.get("comparisons")
+    if not isinstance(comparisons, list):
+        problems.append("reconciliation: comparisons is missing or not a list")
+        comparisons = []
+    expected_names = []
+    if "total" in amounts:
+        expected_names.append("ledger_total_vs_published_total")
+    if "circulating" in amounts:
+        expected_names.append("ledger_total_vs_published_circulating")
+    actual_names = [c.get("name") if isinstance(c, dict) else None for c in comparisons]
+    if actual_names != expected_names:
+        problems.append(f"reconciliation: comparisons must be exactly {expected_names}, got {actual_names}")
     explained = bool(recon.get("explanation") or recon.get("note"))
-    for comp in recon.get("comparisons") or []:
+    for comp in comparisons:
+        if not isinstance(comp, dict):
+            problems.append("reconciliation: comparison is not an object")
+            continue
         name = comp.get("name")
         expected_pub = None
         if name == "ledger_total_vs_published_total":
@@ -635,6 +770,12 @@ def _verify_reconciliation(recon, ledger_total, decimals, problems):
         want_status = "match" if diff == 0 else ("explained" if explained else "unexplained")
         if comp.get("status") != want_status:
             problems.append(f"reconciliation: {name} status should be {want_status!r}")
+        for int_key, dec_key in (("ledger_total", "ledger_total_decimal"), ("published_value", "published_value_decimal"), ("difference", "difference_decimal")):
+            ival = comp.get(int_key)
+            if not isinstance(ival, int) or isinstance(ival, bool):
+                problems.append(f"reconciliation: {name} {int_key} is not an integer")
+            elif comp.get(dec_key) != _format_signed(ival, decimals):
+                problems.append(f"reconciliation: {name} {dec_key} does not match {int_key}")
 
 
 # ---------------------------------------------------------------- CLI

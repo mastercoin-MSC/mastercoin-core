@@ -60,6 +60,7 @@ def good_rpc(**overrides):
                                   "propertyid": 3, "balanceshash": "cc" * 32},
         "omni_getcurrentconsensushash": {"consensushash": "dd" * 32},
         "omni_getgrants": {"totaltokens": "1600.00000000"},
+        "omni_listpendingtransactions": [],
     }
     responses.update(overrides)
     return FakeRpc(responses)
@@ -142,6 +143,43 @@ class ExportTests(unittest.TestCase):
             self.export(good_rpc(**{"omni_getallbalancesforid": balances}))
 
 
+class ExportSafetyTests(unittest.TestCase):
+    def export(self, rpc):
+        td = tempfile.TemporaryDirectory(); self.addCleanup(td.cleanup)
+        out = Path(td.name) / "r"
+        with self.assertRaises(plr.LedgerError):
+            plr.export_report(rpc, 3, None, None, out)
+        self.assertFalse(out.exists())
+    def test_extra_reserve_buckets_refused(self):
+        for bucket in ("bondreserve", "redeemreserve"):
+            b = [{"address": "addrA", "balance": "1", "reserved": "0", "frozen": "0", bucket: "2"}]
+            self.export(good_rpc(**{"omni_getallbalancesforid": b}))
+    def test_pending_for_property_refused_other_property_ok(self):
+        self.export(good_rpc(**{"omni_listpendingtransactions": [{"propertyid": 3}]}))
+        self.export(good_rpc(**{"omni_listpendingtransactions": [{"txid": "x"}]}))
+        td = tempfile.TemporaryDirectory(); self.addCleanup(td.cleanup)
+        out = Path(td.name) / "r"
+        plr.export_report(good_rpc(**{"omni_listpendingtransactions": [{"propertyid": 99}]}), 3, None, None, out)
+        self.assertTrue(plr.verify_report(out)[0])
+    def test_tool_commit_is_full_length(self):
+        c = plr.tool_commit()
+        self.assertTrue(c == "unknown" or (len(c) == 40 and all(ch in "0123456789abcdef" for ch in c)), c)
+    def test_http_rpc_ipv6_and_malformed_port(self):
+        self.assertEqual(plr.HttpRpc("http://[::1]:8332").clean_url, "http://[::1]:8332")
+        for url in ("http://127.0.0.1:notaport", "http://127.0.0.1:99999"):
+            with self.assertRaises(plr.LedgerError, msg=url):
+                plr.HttpRpc(url)
+    def test_cli_timeout_redacts_password(self):
+        import subprocess as sp
+        from unittest import mock
+        rpc = plr.CliRpc("cli", ["--cli-arg=-rpcpassword=secret123"])
+        with mock.patch.object(plr.subprocess, "run", side_effect=sp.TimeoutExpired(cmd=["cli", "-rpcpassword=secret123"], timeout=60)):
+            with self.assertRaises(plr.RpcError) as ctx:
+                rpc.call("getblockcount", [])
+        self.assertNotIn("secret123", str(ctx.exception))
+        self.assertIn("***", str(ctx.exception))
+
+
 class AmountTests(unittest.TestCase):
     def test_parse_amounts(self):
         self.assertEqual(plr.parse_amount_to_base_units("80042035.64", 8), 8004203564000000)
@@ -178,6 +216,14 @@ class PublishedSupplyTests(unittest.TestCase):
         self.assertEqual(recon["comparisons"][1]["difference"],
                          1600 * 10**8 - 8004203565000000)
         self.assertEqual(recon["comparisons"][0]["status"], "unexplained")
+
+    def test_two_column_csv_starting_with_total(self):
+        p = self.write("total,1600\nreserve,100\nquarantined,50\n", ".csv")
+        pub = plr.load_published_supply(p, 8)
+        self.assertEqual(pub["amounts"]["total"], 1600 * 10**8)
+        self.assertEqual(pub["amounts"]["circulating"], 1450 * 10**8)
+        p2 = self.write("total,circulating\n1600,1450\n", ".csv")
+        self.assertEqual(plr.load_published_supply(p2, 8)["amounts"]["total"], 1600 * 10**8)
 
     def test_malformed_published_inputs(self):
         for text in ('{"reserve": "1"}', '{"total": 1.000000001}',
@@ -274,6 +320,74 @@ class VerifierNegativeTests(unittest.TestCase):
         ok, problems = plr.verify_report(out)
         self.assertFalse(ok)
         self.assertTrue(any("reconciliation" in p for p in problems), problems)
+
+
+class VerifierBypassTests(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory(); self.addCleanup(self.td.cleanup)
+        self.out = Path(self.td.name) / "report"
+        plr.export_report(good_rpc(), 3, None, None, self.out)
+    def fresh(self):
+        self._n = getattr(self, "_n", 0) + 1
+        self.out = Path(self.td.name) / f"r{self._n}"
+        plr.export_report(good_rpc(), 3, None, None, self.out)
+    def mutate_both(self, csv_fn=None, json_fn=None, summary_fn=None):
+        if csv_fn:
+            rows = list(__import__("csv").reader((self.out / "holders.csv").open()))
+            csv_fn(rows)
+            import io as _io
+            buf = _io.StringIO(newline=""); w = __import__("csv").writer(buf, lineterminator="\n"); w.writerows(rows)
+            (self.out / "holders.csv").write_bytes(buf.getvalue().encode())
+        if json_fn:
+            doc = json.loads((self.out / "holders.json").read_text()); json_fn(doc)
+            (self.out / "holders.json").write_bytes((json.dumps(doc, indent=2) + "\n").encode())
+        if summary_fn:
+            s = json.loads((self.out / "summary.json").read_text()); summary_fn(s)
+            (self.out / "summary.json").write_bytes((json.dumps(s, indent=2) + "\n").encode())
+        rehash(self.out)
+    def test_row_identity_vs_summary_both_files(self):
+        self.mutate_both(lambda rows: [r.__setitem__(2, 101) for r in rows[1:]], lambda d: [h.__setitem__("block_height", 101) for h in d["holders"]])
+        self.assertFalse(plr.verify_report(self.out)[0])
+        self.fresh(); self.mutate_both(lambda rows: [r.__setitem__(3, HASH_B) for r in rows[1:]], lambda d: [h.__setitem__("block_hash", HASH_B) for h in d["holders"]])
+        self.assertFalse(plr.verify_report(self.out)[0])
+        self.fresh(); self.mutate_both(lambda rows: [r.__setitem__(3, "zz" * 32) for r in rows[1:]], lambda d: [h.__setitem__("block_hash", "zz" * 32) for h in d["holders"]])
+        self.assertFalse(plr.verify_report(self.out)[0])
+        self.fresh(); self.mutate_both(None, lambda d: d.__setitem__("property_id", 999))
+        self.assertFalse(plr.verify_report(self.out)[0])
+        self.fresh(); self.mutate_both(lambda rows: [r.__setitem__(1, 4) for r in rows[1:]], lambda d: ([h.__setitem__("property_id", 4) for h in d["holders"]], d.__setitem__("property_id", 4)))
+        self.assertFalse(plr.verify_report(self.out)[0])
+    def test_empty_rows_sums_still_checked_and_valid_empty_ok(self):
+        self.mutate_both(lambda rows: rows.__delitem__(slice(1, None)), lambda d: d.__setitem__("holders", []))
+        self.assertFalse(plr.verify_report(self.out)[0])  # stale summary sums/count
+        self.fresh()
+        def zero(s):
+            s.update(holder_count=0, sum_available=0, sum_reserved=0, sum_frozen=0, total_held=0, totaltokens=0, sums_equal_totaltokens=True)
+            for k in ("sum_available", "sum_reserved", "sum_frozen", "total_held", "totaltokens"):
+                s[k + "_decimal"] = plr.format_base_units(0, s["decimals"])
+            s.pop("sums_vs_totaltokens_status", None)
+        self.mutate_both(lambda rows: rows.__delitem__(slice(1, None)), lambda d: d.__setitem__("holders", []), zero)
+        ok, problems = plr.verify_report(self.out); self.assertTrue(ok, problems)
+    def test_malformed_amounts_return_problem_not_crash(self):
+        for idx, field in ((4, "available"), (5, "reserved"), (6, "frozen"), (7, "total_held")):
+            self.fresh()
+            self.mutate_both(lambda rows, i=idx: [r.__setitem__(i, "notanint") for r in rows[1:]], lambda d, f=field: [h.__setitem__(f, "notanint") for h in d["holders"]])
+            ok, problems = plr.verify_report(self.out); self.assertFalse(ok, (field, problems))
+    def test_summary_and_recon_decimals_and_missing_recon(self):
+        self.mutate_both(None, None, lambda s: s.__setitem__("sum_available_decimal", "0.00000001"))
+        self.assertFalse(plr.verify_report(self.out)[0])
+        self.fresh(); self.mutate_both(None, None, lambda s: s.__delitem__("reconciliation"))
+        self.assertFalse(plr.verify_report(self.out)[0])
+        self.fresh(); self.mutate_both(None, None, lambda s: s.__setitem__("reconciliation", "provided"))
+        self.assertFalse(plr.verify_report(self.out)[0])
+    def _published_out(self):
+        td = tempfile.TemporaryDirectory(); self.addCleanup(td.cleanup)
+        pub = Path(td.name) / "pub.json"; pub.write_text(json.dumps({"total": "1600", "reserve": "100", "quarantined": "50"}))
+        out = Path(td.name) / "report"; plr.export_report(good_rpc(), 3, None, pub, out); return out
+    def test_recon_comparison_deletion_and_decimal_tamper(self):
+        for mutate in (lambda s: s["reconciliation"]["comparisons"].pop(1), lambda s: s["reconciliation"].__setitem__("comparisons", []), lambda s: s["reconciliation"]["comparisons"][0].__setitem__("difference_decimal", "0.00000000"), lambda s: s["reconciliation"]["comparisons"][0].__setitem__("published_value_decimal", "0.00000000"), lambda s: s["reconciliation"]["comparisons"][0].__setitem__("ledger_total_decimal", "0.00000000")):
+            self.out = self._published_out()
+            self.mutate_both(None, None, mutate)
+            self.assertFalse(plr.verify_report(self.out)[0], mutate)
 
 
 if __name__ == "__main__":
