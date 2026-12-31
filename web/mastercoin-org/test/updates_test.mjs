@@ -181,6 +181,7 @@ test("the frame-src exception exists only in the Issue 001 header rule", () => {
   const iframes = [...post.matchAll(/<iframe\b[^>]*>/gi)];
   assert.equal(iframes.length, 1);
   assert.ok(iframes[0][0].includes('src="https://www.youtube-nocookie.com/embed/8dbJOFJbYi0"'));
+  assert.ok(iframes[0][0].includes('referrerpolicy="strict-origin-when-cross-origin"'), "the embed must override the page's no-referrer policy or YouTube answers Error 153");
 });
 
 test("updates pages have working local links and fragments", () => {
