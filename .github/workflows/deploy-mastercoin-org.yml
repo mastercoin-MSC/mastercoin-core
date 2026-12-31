@@ -1,0 +1,155 @@
+name: Deploy mastercoin.org
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'web/mastercoin-org/**'
+      - '.github/workflows/deploy-mastercoin-org.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-mastercoin-org
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Test mastercoin.org site
+    if: github.repository == 'mastercoin-MSC/mastercoin-core' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout mastercoin-core
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Check site JavaScript syntax
+        run: node --check web/mastercoin-org/public/app.js
+
+      - name: Check contributors generator leaves the curated page unchanged
+        run: node web/mastercoin-org/scripts/generate-contributors.mjs --check
+
+      - name: Run site tests
+        run: node --test web/mastercoin-org/test/contributors_test.mjs
+
+      - name: Run deployment drift tests
+        run: node --test web/mastercoin-org/test/deploy_drift_test.mjs
+
+  deploy:
+    name: Deploy to mastercoin-org
+    needs: test
+    if: github.repository == 'mastercoin-MSC/mastercoin-core' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: mastercoin-org-deploy
+    steps:
+      - name: Checkout mastercoin-core at the triggering commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: core
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout mastercoin-org deployment repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: mastercoin-MSC/mastercoin-org
+          ref: main
+          path: deploy
+          fetch-depth: 0
+          ssh-key: ${{ secrets.MASTERCOIN_ORG_DEPLOY_KEY }}
+          ssh-known-hosts: github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
+          persist-credentials: false
+
+      - name: Refuse to deploy an outdated core commit
+        env:
+          CORE_SHA: ${{ github.sha }}
+        run: |
+          git -C core fetch --no-tags origin main
+          if ! git -C core diff --quiet "$CORE_SHA" FETCH_HEAD -- web/mastercoin-org .github/workflows/deploy-mastercoin-org.yml; then
+            echo "error: core main has moved past $CORE_SHA with newer website or workflow changes; refusing to deploy an outdated commit over them. Re-run the workflow from current main." >&2
+            exit 1
+          fi
+          echo "Core commit $CORE_SHA is current for the website and this workflow."
+
+      - name: Refuse to overwrite hand edits in the deployment repository
+        run: node core/web/mastercoin-org/scripts/check-deploy-drift.mjs deploy
+
+      - name: Verify source and deployment repository before syncing
+        env:
+          SRC: core/web/mastercoin-org/public
+          DEST: deploy
+        run: |
+          test -f "$SRC/index.html" || { echo "error: source index.html is missing: $SRC/index.html" >&2; exit 1; }
+          test -f "$DEST/CNAME" || { echo "error: deployment CNAME is missing" >&2; exit 1; }
+          cname="$(tr -d '[:space:]' < "$DEST/CNAME")"
+          if [ "$cname" != "mastercoin.org" ]; then
+            echo "error: deployment CNAME is '$cname', expected 'mastercoin.org'" >&2
+            exit 1
+          fi
+          symlinks="$(find "$SRC" -type l -print)"
+          if [ -n "$symlinks" ]; then
+            echo "error: refusing to publish symlinks found in the site source:" >&2
+            printf '%s\n' "$symlinks" >&2
+            exit 1
+          fi
+
+      - name: Sync site into the deployment repository
+        env:
+          SRC: core/web/mastercoin-org/public
+          DEST: deploy
+        run: |
+          rsync -a --delete \
+            --exclude='.git/' \
+            --exclude='CNAME' \
+            --exclude='.nojekyll' \
+            --exclude='README.md' \
+            --exclude='_headers' \
+            "$SRC/" "$DEST/"
+          rm -f "$DEST/_headers"
+
+      - name: Point deployment README readers at mastercoin-core
+        env:
+          README: deploy/README.md
+          SENTENCE: All website edits must go through a pull request to [mastercoin-MSC/mastercoin-core](https://github.com/mastercoin-MSC/mastercoin-core/tree/main/web/mastercoin-org); do not edit this deployment repository directly.
+        run: |
+          test -f "$README" || { echo "error: deployment README.md is missing after sync" >&2; exit 1; }
+          if ! grep -Fq "$SENTENCE" "$README"; then
+            printf '\n%s\n' "$SENTENCE" >> "$README"
+          fi
+
+      - name: Verify preserved files after syncing
+        env:
+          DEST: deploy
+        run: |
+          test -f "$DEST/CNAME" || { echo "error: CNAME missing after sync" >&2; exit 1; }
+          test -f "$DEST/.nojekyll" || { echo "error: .nojekyll missing after sync" >&2; exit 1; }
+          test -f "$DEST/README.md" || { echo "error: README.md missing after sync" >&2; exit 1; }
+          cname="$(tr -d '[:space:]' < "$DEST/CNAME")"
+          if [ "$cname" != "mastercoin.org" ]; then
+            echo "error: CNAME after sync is '$cname', expected 'mastercoin.org'" >&2
+            exit 1
+          fi
+
+      - name: Commit and push the deployment
+        env:
+          CORE_SHA: ${{ github.sha }}
+          GIT_AUTHOR_NAME: github-actions[bot]
+          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+        run: |
+          if [ -z "$(git -C deploy status --porcelain)" ]; then
+            echo "mastercoin.org is already up to date with $CORE_SHA; nothing to deploy."
+            exit 0
+          fi
+          git -C deploy add -A
+          git -C deploy commit \
+            -m "deploy: update mastercoin.org from mastercoin-core" \
+            -m "Source-Commit: $CORE_SHA" \
+            -m "Mastercoin-Org-Deploy: 1"
+          git -C deploy push origin HEAD:refs/heads/main
