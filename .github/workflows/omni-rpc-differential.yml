@@ -172,11 +172,18 @@ jobs:
       - name: Run differential harness on regtest
         run: |
           echo "upstream_commit=$(cat upstream-bin/upstream-commit.txt)" > omni-rpc-differential-report.json.meta
-          export LD_LIBRARY_PATH="$GITHUB_WORKSPACE/upstream-bin/lib:$GITHUB_WORKSPACE/mastercoin-bin/lib"
           sh contrib/mastercoin/tools/run_omni_rpc_differential.sh \
             "$GITHUB_WORKSPACE/upstream-bin/omnicored" \
             "$GITHUB_WORKSPACE/mastercoin-bin/omnicored" \
             omni-rpc-differential-report.json
+
+      - name: Upload node logs on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: omni-rpc-differential-node-logs
+          path: omni-diff-work/**
+          if-no-files-found: warn
 
       - name: Upload difference report
         if: always()

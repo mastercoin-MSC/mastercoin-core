@@ -17,12 +17,14 @@ The deliberately injected-difference self-test (a mutated recorded
 response must fail) proves the comparator is not vacuous.
 """
 import argparse
+import base64
 import json
 import os
 import re
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 
 # Fields that may legitimately differ in *value* while the shape must match.
@@ -43,16 +45,42 @@ class RpcError(Exception):
 
 
 class Rpc:
-    def __init__(self, url):
+    # urllib does not turn URL userinfo into an Authorization header, so
+    # credentials are stripped from the URL and sent explicitly.
+    def __init__(self, url, user=None, password=None):
+        parsed = urllib.parse.urlparse(url)
+        if parsed.username is not None:
+            user = urllib.parse.unquote(parsed.username) if user is None else user
+            password = urllib.parse.unquote(parsed.password or "") if password is None else password
+            host = parsed.hostname or ""
+            if parsed.port:
+                host = f"{host}:{parsed.port}"
+            url = urllib.parse.urlunparse(parsed._replace(netloc=host))
         self.url = url
+        self._auth = None
+        if user is not None:
+            token = base64.b64encode(f"{user}:{password or ''}".encode()).decode()
+            self._auth = f"Basic {token}"
         self._id = 0
 
-    def call(self, method, *args):
+    def with_wallet(self, name):
+        clone = object.__new__(Rpc)
+        clone.url = self.url.rstrip("/") + "/wallet/" + urllib.parse.quote(name, safe="")
+        clone._auth = self._auth
+        clone._id = 0
+        return clone
+
+    def build_request(self, method, *args):
         self._id += 1
         payload = json.dumps({"jsonrpc": "1.0", "id": self._id,
                               "method": method, "params": list(args)}).encode()
-        req = urllib.request.Request(self.url, data=payload,
-                                     headers={"Content-Type": "application/json"})
+        headers = {"Content-Type": "application/json"}
+        if self._auth:
+            headers["Authorization"] = self._auth
+        return urllib.request.Request(self.url, data=payload, headers=headers)
+
+    def call(self, method, *args):
+        req = self.build_request(method, *args)
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
                 body = json.loads(resp.read())
@@ -172,76 +200,136 @@ KEYS = [
 ]
 
 
+def _tail(path, lines=40):
+    try:
+        with open(path, errors="replace") as f:
+            return "".join(f.readlines()[-lines:])
+    except OSError as e:
+        return f"<unreadable: {e}>"
+
+
 class Node:
-    def __init__(self, binary, datadir, rpcport):
+    def __init__(self, label, binary, datadir, rpcport):
+        self.label = label
+        self.datadir = datadir
+        self.log_path = os.path.join(datadir, "daemon.log")
+        self._log_file = open(self.log_path, "wb")
+        env = dict(os.environ)
+        libdir = os.path.join(os.path.dirname(os.path.abspath(binary)), "lib")
+        if os.path.isdir(libdir):
+            env["LD_LIBRARY_PATH"] = libdir + (os.pathsep + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
         self.proc = subprocess.Popen(
-            [binary, f"-datadir={datadir}", "-regtest", "-server",
-             f"-rpcport={rpcport}", "-rpcuser=u", "-rpcpassword=p",
+            [binary, f"-datadir={datadir}", "-regtest", "-server=1",
+             f"-rpcport={rpcport}", f"-port={rpcport + 10000}",
+             "-rpcbind=127.0.0.1", "-rpcallowip=127.0.0.1",
+             "-listen=0", "-dnsseed=0", "-rpcuser=u", "-rpcpassword=p",
              "-fallbackfee=0.0002", "-omniactivationallowsender=any",
-             "-txindex=1", "-daemonwait"], stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL)
-        self.rpc = Rpc(f"http://u:p@127.0.0.1:{rpcport}/")
+             "-txindex=1"], stdout=self._log_file, stderr=subprocess.STDOUT, env=env)
+        self.rpc = Rpc(f"http://127.0.0.1:{rpcport}/", "u", "p")
+        self.wallet = None
+        self.last_error = None
+
+    def _fail(self, reason):
+        debug_log = os.path.join(self.datadir, "regtest", "debug.log")
+        raise RuntimeError(
+            f"node '{self.label}' failed to start: {reason}; "
+            f"exit={self.proc.poll()}; last RPC error: {self.last_error}; "
+            f"--- daemon.log tail ---\n{_tail(self.log_path)} "
+            f"--- debug.log tail ---\n{_tail(debug_log)}")
 
     def wait_ready(self):
         for _ in range(120):
+            if self.proc.poll() is not None:
+                self._fail(f"daemon exited with status {self.proc.poll()}")
             try:
                 self.rpc.call("getblockcount")
                 return
-            except Exception:
+            except Exception as e:
+                self.last_error = e
                 time.sleep(0.5)
-        raise RuntimeError("node did not start")
+        self._fail("node did not start within 60s")
 
     def stop(self):
         try:
             self.rpc.call("stop")
         except Exception:
             pass
+        try:
+            self.proc.wait(timeout=10)
+        except Exception:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except Exception:
+                self.proc.kill()
+        finally:
+            self._log_file.close()
+
+
+def create_legacy_wallet(node):
+    # Core 24.1 defaults to descriptor wallets (importprivkey rejects them);
+    # upstream 0.12/Core 0.20 has no descriptors arg and defaults to legacy.
+    try:
+        node.rpc.call("createwallet", "w0", False, False, "", False, False)
+    except RpcError:
+        node.rpc.call("createwallet", "w0")
+    node.wallet = node.rpc.with_wallet("w0")
+    return node.wallet
+
+
+def validate_scenario(calls):
+    diffs = []
+    for c in calls:
+        exp, cap = c.get("expect"), c["capture"]
+        if exp == "ok" and not cap["ok"]:
+            diffs.append({"rpc": c["rpc"], "kind": "scenario_positive_failed", "inputs": c["inputs"], "upstream": cap, "mastercoin": cap})
+        elif exp == "error" and cap["ok"]:
+            diffs.append({"rpc": c["rpc"], "kind": "scenario_negative_succeeded", "inputs": c["inputs"], "upstream": cap, "mastercoin": cap})
+    return diffs
 
 
 def run_scenario(node):
     """Execute the integrator scenario on one node; return captured calls."""
     calls = []
+    rpc = create_legacy_wallet(node)
 
-    def rec(method, *args):
-        out = capture(node.rpc, method, *args)
-        calls.append({"rpc": method, "inputs": [str(a) for a in args], "capture": out})
+    def rec(method, *args, expect="ok"):
+        out = capture(rpc, method, *args)
+        calls.append({"rpc": method, "inputs": [str(a) for a in args], "capture": out, "expect": expect})
         return out
 
-    node.rpc.call("createwallet", "w0")
     for wif in KEYS:
-        try:
-            node.rpc.call("importprivkey", wif, "", False)
-        except RpcError:
-            node.rpc.call("importprivkey", wif)
-    try:
-        addr = node.rpc.call("getaddressesbylabel", "")
-    except Exception:
-        addr = {}
+        rpc.call("importprivkey", wif, "", False)
+    addr = rpc.call("getaddressesbylabel", "")
     addresses = sorted(addr.keys()) if isinstance(addr, dict) else []
     if len(addresses) < 3:
-        addresses = [node.rpc.call("getnewaddress") for _ in range(3)]
+        raise RuntimeError(f"deterministic key import yielded {len(addresses)} addresses on '{node.label}'; refusing non-deterministic getnewaddress fallback")
     issuer, alice, bob = addresses[0], addresses[1], addresses[2]
-    node.rpc.call("generatetoaddress", 105, issuer)
+    rpc.call("generatetoaddress", 105, issuer)
+    rpc.call("sendtoaddress", alice, 1.0)
+    rpc.call("sendtoaddress", bob, 1.0)
+    rpc.call("generatetoaddress", 1, issuer)
 
     # Managed divisible property (id 3), grant, freeze lifecycle, plus an
     # indivisible fixed property (id 4), so reserved/frozen/divisibility
     # fields are all exercised.
-    rec("omni_sendissuancemanaged", issuer, 1, 1, 0, "Cat", "Sub", "DivManaged", "", "")
-    node.rpc.call("generatetoaddress", 1, issuer)
+    # type 2 = divisible (type 1 would reject fractional grant amounts)
+    rec("omni_sendissuancemanaged", issuer, 1, 2, 0, "Cat", "Sub", "DivManaged", "", "")
+    rpc.call("generatetoaddress", 1, issuer)
     rec("omni_sendgrant", issuer, alice, 3, "1000.00000000")
-    node.rpc.call("generatetoaddress", 1, issuer)
+    rpc.call("generatetoaddress", 1, issuer)
     rec("omni_sendenablefreezing", issuer, 3)
-    node.rpc.call("generatetoaddress", 1, issuer)
+    rpc.call("generatetoaddress", 1, issuer)
     rec("omni_sendfreeze", issuer, alice, 3, "100.00000000")
-    node.rpc.call("generatetoaddress", 1, issuer)
+    rpc.call("generatetoaddress", 1, issuer)
     rec("omni_send", alice, bob, 3, "10.00000000")
-    node.rpc.call("generatetoaddress", 1, issuer)
+    rpc.call("generatetoaddress", 1, issuer)
     funded = rec("omni_funded_send", alice, bob, 3, "5.00000000", issuer)
-    node.rpc.call("generatetoaddress", 1, issuer)
+    rpc.call("generatetoaddress", 1, issuer)
     rec("omni_sendunfreeze", issuer, alice, 3, "100.00000000")
-    node.rpc.call("generatetoaddress", 1, issuer)
+    rpc.call("generatetoaddress", 1, issuer)
     rec("omni_sendissuancefixed", issuer, 1, 1, 0, "Cat", "Sub", "IndivFixed", "", "", "500")
-    node.rpc.call("generatetoaddress", 1, issuer)
+    rpc.call("generatetoaddress", 1, issuer)
 
     # Positive lookups (Bitfinex-style integrator surface).
     for method, args in [
@@ -253,7 +341,7 @@ def run_scenario(node):
         ("omni_getproperty", (4,)),
         ("omni_listproperties", ()),
         ("omni_listtransactions", ()),
-        ("omni_listblocktransactions", (node.rpc.call("getblockcount"),)),
+        ("omni_listblocktransactions", (rpc.call("getblockcount"),)),
     ]:
         rec(method, *args)
     if funded["ok"]:
@@ -278,10 +366,10 @@ def run_scenario(node):
         ("omni_getproperty", ("three",)),                    # wrong arg type
         ("omni_send", (alice, bob, 3, 10)),                  # wrong arg type (number)
     ]:
-        rec(method, *args)
+        rec(method, *args, expect="error")
     # Non-Omni txid: a plain BTC send, then look it up as an Omni tx.
-    plain = capture(node.rpc, "sendtoaddress", bob, 0.01)
-    node.rpc.call("generatetoaddress", 1, issuer)
+    plain = capture(rpc, "sendtoaddress", bob, 0.01)
+    rpc.call("generatetoaddress", 1, issuer)
     if plain["ok"]:
         rec("omni_gettransaction", plain["result"])
     return calls
@@ -310,6 +398,21 @@ def self_test():
     check("amount-format difference detected",
           compare_call("omni_getbalance", [], ok(base),
                        ok(dict(base, balance="10"))) != [])
+    seen = {}
+    class _Resp:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self): return b'{"result": 7, "error": null, "id": 1}'
+    _orig = urllib.request.urlopen
+    urllib.request.urlopen = lambda req, timeout=0: (seen.update(req=req) or _Resp())
+    try:
+        _res = Rpc('http://u:p@127.0.0.1:29551/').call('getblockcount')
+    finally:
+        urllib.request.urlopen = _orig
+    _req = seen.get('req')
+    check('Rpc.call sends explicit Basic Authorization header', _req is not None and _req.get_header('Authorization') == 'Basic ' + base64.b64encode(b'u:p').decode())
+    check('Rpc.call strips credentials from urllib URL', _req is not None and _req.full_url == 'http://127.0.0.1:29551/')
+    check('Rpc.call returns result via fake transport', _res == 7)
     err = lambda c, m: {"ok": False, "error_code": c, "error_message": m}
     check("identical errors produce no diff",
           compare_call("omni_gettransaction", [], err(-5, "x"), err(-5, "x")) == [])
@@ -344,10 +447,11 @@ def main():
                                     ("mastercoin", args.mastercoin_binary, 29552)]:
             dd = os.path.join(args.workdir, label)
             os.makedirs(dd, exist_ok=True)
-            n = Node(binary, dd, port)
+            n = Node(label, binary, dd, port)
             nodes.append(n)
             n.wait_ready()
             captured[label] = run_scenario(n)
+        all_diffs.extend(validate_scenario(captured["upstream"]))
         up, mc = captured["upstream"], captured["mastercoin"]
         if len(up) != len(mc):
             all_diffs.append({"rpc": "<scenario>", "kind": "value",
