@@ -507,7 +507,12 @@ def run_scenario(node):
     # Fee-source top-up: drain alice's BTC below the funded-send cost so
     # the fee address (issuer) must contribute an input.
     _btc = rpc.call("getbalance")
-    rpc.call("sendtoaddress", issuer, round(float(_btc) - 0.00002, 8))
+    # Subtract the fee from the amount sent: leaving only 0.00002 BTC
+    # unspent cannot also cover the fee (the sweep consolidates many
+    # UTXOs, so its fee exceeds that remainder on both Core versions),
+    # and an amount-plus-fee debit above the balance is rejected.
+    rpc.call("sendtoaddress", issuer, round(float(_btc) - 0.00002, 8),
+             "", "", True)
     rpc.call("generatetoaddress", 1, issuer)
     rec("omni_funded_send", alice, bob, 3, "5.00000000", issuer, step="funded_send_topup")
     rpc.call("generatetoaddress", 1, issuer)
