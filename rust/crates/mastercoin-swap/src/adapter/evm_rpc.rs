@@ -627,7 +627,20 @@ impl EvmRpcClient {
         parse_hex_u64(&hex_str)
     }
 
+
+fn validate_block_tag(tag: &str) -> Result<(), SwapError> {
+    if matches!(tag, "latest" | "safe" | "finalized" | "earliest" | "pending") { return Ok(()); }
+    if let Some(h) = tag.strip_prefix("0x") { if !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()) { return Ok(()); } }
+    Err(SwapError::Rpc(format!("invalid EVM block tag: {tag}")))
+}
+fn receipt_result_is_null(resp: &str) -> bool {
+    let Some(pos) = resp.find("\"result\"") else { return false };
+    let rest = resp[pos + 8..].trim_start();
+    let Some(rest) = rest.strip_prefix(':') else { return false };
+    rest.trim_start().starts_with("null")
+}
     pub fn eth_get_block_by_tag(&self, tag: &str) -> Result<EvmBlockHeader, SwapError> {
+        validate_block_tag(tag)?;
         let params = format!(r#"["{tag}",false]"#);
         let resp = self.call_raw("eth_getBlockByNumber", &params)?;
         let num_hex = extract_json_str(&resp, "number")
@@ -669,6 +682,7 @@ impl EvmRpcClient {
         data: &[u8],
         block_tag: &str,
     ) -> Result<Vec<u8>, SwapError> {
+        validate_block_tag(block_tag)?;
         let from_field = match from {
             Some(addr) => format!(r#""from":"0x{}", "#, hex::encode(addr)),
             None => String::new(),
@@ -710,6 +724,7 @@ impl EvmRpcClient {
 
     /// Query deployed runtime bytecode at `addr` (`eth_getCode`).
     pub fn eth_get_code(&self, addr: &[u8; 20], block_tag: &str) -> Result<Vec<u8>, SwapError> {
+        validate_block_tag(block_tag)?;
         let params = format!(r#"["0x{}","{block_tag}"]"#, hex::encode(addr));
         let resp = self.call_raw("eth_getCode", &params)?;
         let hex_str = extract_json_str(&resp, "result")
@@ -736,7 +751,7 @@ impl EvmRpcClient {
         }
         let params = format!(r#"["0x{}"]"#, clean.to_ascii_lowercase());
         let resp = self.call_raw("eth_getTransactionReceipt", &params)?;
-        if resp.contains(r#""result":null"#) || resp.contains(r#""result": null"#) {
+        if receipt_result_is_null(&resp) {
             return Ok(None);
         }
         let blk_hex = extract_json_str(&resp, "blockNumber").ok_or_else(|| {
@@ -768,7 +783,7 @@ impl EvmRpcClient {
         }
         let params = format!(r#"["0x{}"]"#, clean.to_ascii_lowercase());
         let resp = self.call_raw("eth_getTransactionReceipt", &params)?;
-        if resp.contains(r#""result":null"#) || resp.contains(r#""result": null"#) {
+        if receipt_result_is_null(&resp) {
             return Ok(None);
         }
         let blk_hex = extract_json_str(&resp, "blockNumber")

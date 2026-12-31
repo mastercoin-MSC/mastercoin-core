@@ -8,7 +8,8 @@
 
 use super::evm_rpc::{
     abi_encode_claim, abi_encode_erc20_allowance, abi_encode_erc20_approve,
-    abi_encode_erc20_balance_of, abi_encode_erc20_decimals, abi_encode_is_blacklisted_usdc,
+    abi_encode_erc20_balance_of, abi_encode_erc20_decimals, abi_encode_erc20_transfer,
+    abi_encode_is_blacklisted_usdc,
     abi_encode_is_blacklisted_usdt, abi_encode_lock, abi_encode_next_nonce_query,
     abi_encode_paused, abi_encode_refund, abi_encode_revealed_secret_query, abi_encode_set_ready,
     abi_encode_swaps_query, compute_evm_swap_id, decode_abi_bool, decode_abi_u128, decode_abi_u64,
@@ -49,6 +50,28 @@ pub fn claim_reveal_safe(stage: EvmSwapStage, now: u64, t0: u64, t1: u64, margin
 pub fn refund_reveal_safe(stage: EvmSwapStage, now: u64, t0: u64, t1: u64, margin: u64) -> bool {
     (stage == EvmSwapStage::Pending && now.saturating_add(margin) < t0)
         || (matches!(stage, EvmSwapStage::Pending | EvmSwapStage::Ready) && now >= t1)
+}
+
+/// Lower-bound reorg margin for secret reveals: slow-finality L1/Polygon
+/// chains need a full safety margin past t0/t1 before a reveal is safe.
+pub fn reveal_reorg_margin_secs(chain: EvmChain) -> u64 {
+    match chain.chain_id { 1 | 137 => EVM_SECRET_REVEAL_SAFETY_MARGIN_SECS, _ => 0 }
+}
+
+/// Pessimistic reveal gate across an untrusted RPC timestamp and the local
+/// wall-clock: upper deadlines use max(rpc, local), lower thresholds use
+/// min(rpc, local) plus the reorg margin, so a stale or lying RPC cannot
+/// make an on-chain-reverting reveal look safe.
+pub fn reveal_window_safe(is_claim: bool, stage: EvmSwapStage, rpc_now: u64, local_now: u64, t0: u64, t1: u64, margin: u64, reorg: u64) -> bool {
+    let hi = rpc_now.max(local_now);
+    let lo = rpc_now.min(local_now);
+    if is_claim {
+        (stage == EvmSwapStage::Ready || (stage == EvmSwapStage::Pending && lo >= t0.saturating_add(reorg)))
+            && hi.saturating_add(margin) < t1
+    } else {
+        (stage == EvmSwapStage::Pending && hi.saturating_add(margin) < t0)
+            || (matches!(stage, EvmSwapStage::Pending | EvmSwapStage::Ready) && lo >= t1.saturating_add(reorg))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -570,31 +593,43 @@ impl EvmAdapter {
         Ok(tuple)
     }
 
-    /// Latest block timestamp and escrow stage for `swap_id` at `latest`.
-    fn latest_timestamp_and_stage(
-        &self,
-        rpc: &EvmRpcClient,
-        swap_id: &[u8; 32],
-    ) -> Result<(u64, EvmSwapStage), SwapError> {
-        let latest = rpc.eth_get_block_by_tag("latest")?;
-        let stage_raw = rpc.eth_call(&self.escrow, &abi_encode_swaps_query(swap_id), "latest")?;
-        let stage = EvmSwapStage::from_abi_word(&stage_raw)?;
-        Ok((latest.timestamp, stage))
+    fn require_mainnet_escrow_pin(&self, action: &str) -> Result<(), SwapError> {
+        if self.chain.mainnet && self.expected_escrow_code_hash.is_none() {
+            return Err(SwapError::InvalidState(format!(
+                "mainnet EVM escrow bytecode hash is not pinned (expected_escrow_code_hash is None); refusing {action} against an unverified escrow on chain {}",
+                self.chain.chain_id
+            )));
+        }
+        Ok(())
     }
 
-    /// RT-C4 dry-run: simulate the exact secret-revealing calldata from
-    /// the signer via `eth_call`. Any revert fails locally, before
-    /// signing, so the secret never reaches a mempool.
-    fn dry_run_secret_call(&self, calldata: &[u8], action: &str) -> Result<(), SwapError> {
-        let (_, sender) = self.require_signer()?;
-        self.rpc_client()
-            .eth_call_from(&sender, &self.escrow, calldata, "latest")
-            .map(|_| ())
-            .map_err(|e| {
-                SwapError::InvalidState(format!(
-                    "EVM {action} eth_call dry-run failed before signing; secret not broadcast: {e}"
-                ))
-            })
+    fn reconcile_lock_handle(&self, p: &EvmLockParams, h: &EvmLockHandle) -> Result<EvmLockHandle, SwapError> {
+        match self.resolve_locked_swap_from_receipt(p, &h.lock_tx_hash)? {
+            Some(resolved) => Ok(resolved),
+            None => Ok(h.clone()),
+        }
+    }
+
+    fn poll_locked_receipt(&self, p: &EvmLockParams, tx_hash: &str) -> Result<Option<EvmLockHandle>, SwapError> {
+        for attempt in 0..20 {
+            if let Some(h) = self.resolve_locked_swap_from_receipt(p, tx_hash)? { return Ok(Some(h)); }
+            if attempt + 1 < 20 { std::thread::sleep(std::time::Duration::from_millis(100)); }
+        }
+        Ok(None)
+    }
+
+    /// Secret-free payout dry-run at a pinned block: simulates only the
+    /// escrow paying `payout_addr` (ERC-20 transfer from the escrow, or a
+    /// plain call for native ETH). No secret ever leaves this process here.
+    fn dry_run_payout_leg(&self, p: &EvmLockParams, payout_addr: &[u8; 20], block_tag: &str, action: &str) -> Result<(), SwapError> {
+        let rpc = self.rpc_client();
+        let fail = |e: SwapError| SwapError::InvalidState(format!("EVM {action} payout eth_call dry-run failed before signing; secret not broadcast: {e}"));
+        if p.asset == [0u8; 20] {
+            rpc.eth_call_from(&self.escrow, payout_addr, &[], block_tag).map(|_| ()).map_err(fail)
+        } else {
+            let raw = rpc.eth_call_from(&self.escrow, &p.asset, &abi_encode_erc20_transfer(payout_addr, p.amount_atomic), block_tag).map_err(fail)?;
+            decode_safe_erc20_return(&raw).map_err(fail)
+        }
     }
 
     fn swap_tuple(p: &EvmLockParams, nonce: u64) -> EvmSwapTuple {
@@ -966,7 +1001,7 @@ impl EvmAdapter {
         // receipt with a mismatched swap_id or a reverted status
         // propagates as an error; only a still-pending receipt
         // (`Ok(None)`) may fall back to the pre-computed handle.
-        let handle = match self.resolve_locked_swap_from_receipt(p, &tx_hash)? {
+        let handle = match self.poll_locked_receipt(p, &tx_hash)? {
             Some(resolved) => resolved,
             None => {
                 let latest = rpc.eth_get_block_by_tag("latest")?;
@@ -1056,6 +1091,7 @@ impl EvmAdapter {
         p: &EvmLockParams,
     ) -> Result<(Vec<String>, EvmLockHandle, CounterpartyJournalEnvelope), SwapError> {
         self.validate_params(p)?;
+        self.require_mainnet_escrow_pin("fund_erc20_lock_with_approve")?;
         // Verify immutable escrow bytecode up front before approving or locking any asset.
         self.verify_escrow_bytecode("latest")?;
         // Verify stablecoin is not paused, none of depositor/recipient/escrow are blacklisted,
@@ -1080,13 +1116,13 @@ impl EvmAdapter {
         };
         let (handle, env) = self.fund_counterparty_lock_with_nonce(p, next_nonce)?;
         if let Some(before) = bal_before {
-            self.verify_erc20_balance_delta(
-                &p.asset,
-                &self.escrow,
-                before,
-                p.amount_atomic,
-                "latest",
-            )?;
+            // Only a mined lock can be delta-checked, at its own block; a
+            // still-pending lock defers this to verify_lock_finalized's
+            // escrow-funded gate instead of dropping the WAL envelope.
+            if let Some(mined) = self.resolve_locked_swap_from_receipt(p, &handle.lock_tx_hash)? {
+                let tag = format!("0x{:x}", mined.lock_block);
+                self.verify_erc20_balance_delta(&p.asset, &self.escrow, before, p.amount_atomic, &tag)?;
+            }
         }
         Ok((approval_txs, handle, env))
     }
@@ -1243,6 +1279,177 @@ impl EvmAdapter {
         })
     }
 
+    fn verify_lock_finalized_with_local_clock(
+        &self,
+        p: &EvmLockParams,
+        h: &EvmLockHandle,
+        sa_secp: Option<&[u8; 33]>,
+        _sa_ed: &[u8; 32],
+        sb_secp: Option<&[u8; 33]>,
+        _sb_ed: &[u8; 32],
+        local_now_unix: u64,
+    ) -> Result<VerifiedCounterpartyLock, SwapError> {
+        let local_now_unix = validate_local_now_unix(local_now_unix)?;
+        self.validate_params(p)?;
+        let reconciled = self.reconcile_lock_handle(p, h)?;
+        let h = &reconciled;
+        let sa_bytes = sa_secp.ok_or_else(|| {
+            SwapError::InvalidProof("EvmAdapter requires expected_s_a_secp".into())
+        })?;
+        let sb_bytes = sb_secp.ok_or_else(|| {
+            SwapError::InvalidProof("EvmAdapter requires expected_s_b_secp".into())
+        })?;
+        let expected_refund = commitment_from_secp_point(parse_secp_compressed(sa_bytes)?)?;
+        let expected_claim = commitment_from_secp_point(parse_secp_compressed(sb_bytes)?)?;
+        if expected_refund != p.refund_commitment || expected_claim != p.claim_commitment {
+            return Err(SwapError::InvalidProof(
+                "EVM lock commitments do not match DLEQ secp256k1 points".into(),
+            ));
+        }
+
+        let tuple = Self::swap_tuple(p, h.nonce);
+        let expected_swap_id = compute_evm_swap_id(self.chain.chain_id, &self.escrow, &tuple);
+        if h.swap_id != expected_swap_id {
+            return Err(SwapError::InvalidProof(
+                "EVM handle swap_id does not match canonical computeSwapId".into(),
+            ));
+        }
+
+        let rpc = self.rpc_client();
+        let chain_id = rpc.eth_chain_id()?;
+        if chain_id != self.chain.chain_id {
+            return Err(SwapError::InvalidState(format!(
+                "RPC chain_id {chain_id} != adapter chain_id {}",
+                self.chain.chain_id
+            )));
+        }
+
+        let tag = self.finality_tag();
+        // Pin the escrow runtime bytecode at the finalized tag before
+        // trusting any stage read from it: a fake escrow / EOA answering
+        // Stage::Ready must not trick Bob into locking real XMR (RT-C3).
+        self.verify_escrow_bytecode(tag)?;
+        self.require_mainnet_escrow_pin("verify_lock_finalized")?;
+        if self.chain.mainnet && p.asset != [0u8; 20] && canonical_evm_asset(self.chain.chain_id, &p.asset).is_none() {
+            return Err(SwapError::InvalidState(format!("EVM asset 0x{} is not a canonical pinned asset on mainnet chain {}; refusing unverified token", hex::encode(&p.asset), self.chain.chain_id)));
+        }
+        if p.asset != [0u8; 20] {
+            self.check_token_freeze_and_pause(&p.asset, &p.depositor, &p.recipient, &self.escrow, tag)?;
+            self.verify_erc20_escrow_funded(&p.asset, p.amount_atomic, tag)?;
+        }
+        let finalized_blk = rpc.eth_get_block_by_tag(tag)?;
+        if finalized_blk.number < h.lock_block {
+            return Err(SwapError::InsufficientConfirmations {
+                have: finalized_blk.number,
+                need: h.lock_block,
+            });
+        }
+        ensure_finalized_timestamp_fresh(finalized_blk.timestamp, local_now_unix)?;
+        let stage_raw = rpc.eth_call(&self.escrow, &abi_encode_swaps_query(&h.swap_id), tag)?;
+        let stage = EvmSwapStage::from_abi_word(&stage_raw)?;
+        if !matches!(stage, EvmSwapStage::Pending | EvmSwapStage::Ready) {
+            return Err(SwapError::InvalidState(format!(
+                "EVM swap is not active at '{tag}' block (stage={stage:?})"
+            )));
+        }
+        let effective_now = local_now_unix.max(finalized_blk.timestamp);
+        let min_window = min_claim_window_secs(self.chain);
+        match stage {
+            EvmSwapStage::Ready => {
+                if p.t1 < effective_now || p.t1 - effective_now < min_window {
+                    return Err(SwapError::InvalidState(format!("insufficient EVM claim window before t1={} at finalized timestamp {} (need {}s)", p.t1, effective_now, min_window)));
+                }
+            }
+            EvmSwapStage::Pending => {
+                if effective_now.saturating_add(MIN_XMR_LOCK_LEAD_SECS) > p.t0 {
+                    return Err(SwapError::InvalidState(format!("insufficient lead time before t0={} at finalized timestamp {}", p.t0, effective_now)));
+                }
+            }
+            _ => unreachable!("stage already restricted to Pending|Ready"),
+        }
+
+        Ok(VerifiedCounterpartyLock {
+            adapter_id: EVM_ADAPTER_ID,
+            chain_domain_id: format!("eip155:{}", self.chain.chain_id),
+            lock_tx_id: h.lock_tx_hash.clone(),
+            asset_id: format!("0x{}", hex::encode(&p.asset)),
+            amount_atomic: p.amount_atomic,
+            finalized_at_height_or_slot: finalized_blk.number,
+            t0_unix_or_height: p.t0,
+            t1_unix_or_height: p.t1,
+        })
+    }
+
+
+    #[cfg(feature = "test-clock")]
+    pub fn verify_lock_finalized_at_time(&self, p: &EvmLockParams, h: &EvmLockHandle, sa_secp: Option<&[u8; 33]>, sa_ed: &[u8; 32], sb_secp: Option<&[u8; 33]>, sb_ed: &[u8; 32], local_now_unix: u64) -> Result<VerifiedCounterpartyLock, SwapError> {
+        self.verify_lock_finalized_with_local_clock(p, h, sa_secp, sa_ed, sb_secp, sb_ed, local_now_unix)
+    }
+
+    #[cfg(feature = "test-clock")]
+    pub fn claim_with_secret_s_b_at_time(&self, p: &EvmLockParams, h: &EvmLockHandle, s_b: &[u8; 32], to: Option<&str>, local_now_unix: u64) -> Result<String, SwapError> {
+        self.claim_with_secret_s_b_at(p, h, s_b, to, local_now_unix)
+    }
+
+    #[cfg(feature = "test-clock")]
+    pub fn refund_with_secret_s_a_at_time(&self, p: &EvmLockParams, h: &EvmLockHandle, s_a: &[u8; 32], to: Option<&str>, local_now_unix: u64) -> Result<String, SwapError> {
+        self.refund_with_secret_s_a_at(p, h, s_a, to, local_now_unix)
+    }
+
+    fn claim_with_secret_s_b_at(&self, p: &EvmLockParams, h: &EvmLockHandle, s_b: &[u8; 32], to: Option<&str>, local_now_unix: u64) -> Result<String, SwapError> {
+        let local_now_unix = validate_local_now_unix(local_now_unix)?;
+        self.validate_params(p)?;
+        verify_secret_matches_commitment(s_b, &p.claim_commitment)?;
+        let reconciled = self.reconcile_lock_handle(p, h)?;
+        let h = &reconciled;
+        let tuple = self.verified_swap_tuple(p, h)?;
+        let (_, sender) = self.require_signer()?;
+        let payout_raw = match to { Some(a) => parse_eth_address(a)?, None => [0u8; 20] };
+        let payout_addr = if payout_raw == [0u8; 20] { p.recipient } else { payout_raw };
+        if payout_addr != p.recipient && sender != p.recipient {
+            return Err(SwapError::InvalidState("UnauthorizedPayoutOverride: claim payout override requires the recipient as signer; refusing before broadcast".into()));
+        }
+        let rpc = self.rpc_client();
+        let latest = rpc.eth_get_block_by_tag("latest")?;
+        let block_hex = format!("0x{:x}", latest.number);
+        self.verify_escrow_bytecode(&block_hex)?;
+        let stage = EvmSwapStage::from_abi_word(&rpc.eth_call(&self.escrow, &abi_encode_swaps_query(&h.swap_id), &block_hex)?)?;
+        ensure_finalized_timestamp_fresh(latest.timestamp, local_now_unix)?;
+        let margin = self.reveal_safety_margin_secs;
+        if !reveal_window_safe(true, stage, latest.timestamp, local_now_unix, p.t0, p.t1, margin, reveal_reorg_margin_secs(self.chain)) {
+            return Err(SwapError::InvalidState(format!("refusing to broadcast claim secret s_b: stage {stage:?} at latest timestamp {} (local {local_now_unix}) is outside the safe claim window (need Ready, or Pending with now >= t0={}, and now + margin {margin}s < t1={})", latest.timestamp, p.t0, p.t1)));
+        }
+        self.dry_run_payout_leg(p, &payout_addr, &block_hex, "claim")?;
+        self.sign_and_send(abi_encode_claim(&tuple, s_b, &payout_raw), 0)
+    }
+
+    fn refund_with_secret_s_a_at(&self, p: &EvmLockParams, h: &EvmLockHandle, s_a: &[u8; 32], to: Option<&str>, local_now_unix: u64) -> Result<String, SwapError> {
+        let local_now_unix = validate_local_now_unix(local_now_unix)?;
+        self.validate_params(p)?;
+        verify_secret_matches_commitment(s_a, &p.refund_commitment)?;
+        let reconciled = self.reconcile_lock_handle(p, h)?;
+        let h = &reconciled;
+        let tuple = self.verified_swap_tuple(p, h)?;
+        let (_, sender) = self.require_signer()?;
+        let payout_raw = match to { Some(a) => parse_eth_address(a)?, None => [0u8; 20] };
+        let payout_addr = if payout_raw == [0u8; 20] { p.depositor } else { payout_raw };
+        if payout_addr != p.depositor && sender != p.depositor {
+            return Err(SwapError::InvalidState("UnauthorizedPayoutOverride: refund payout override requires the depositor as signer; refusing before broadcast".into()));
+        }
+        let rpc = self.rpc_client();
+        let latest = rpc.eth_get_block_by_tag("latest")?;
+        let block_hex = format!("0x{:x}", latest.number);
+        self.verify_escrow_bytecode(&block_hex)?;
+        let stage = EvmSwapStage::from_abi_word(&rpc.eth_call(&self.escrow, &abi_encode_swaps_query(&h.swap_id), &block_hex)?)?;
+        ensure_finalized_timestamp_fresh(latest.timestamp, local_now_unix)?;
+        let margin = self.reveal_safety_margin_secs;
+        if !reveal_window_safe(false, stage, latest.timestamp, local_now_unix, p.t0, p.t1, margin, reveal_reorg_margin_secs(self.chain)) {
+            return Err(SwapError::InvalidState(format!("refusing to broadcast refund secret s_a: stage {stage:?} at latest timestamp {} (local {local_now_unix}) is outside the safe refund windows (need Pending with now + margin {margin}s < t0={}, or Pending/Ready with now >= t1={})", latest.timestamp, p.t0, p.t1)));
+        }
+        self.dry_run_payout_leg(p, &payout_addr, &block_hex, "refund")?;
+        self.sign_and_send(abi_encode_refund(&tuple, s_a, &payout_raw), 0)
+    }
+
     /// Reject lock params that do not match this adapter or carry zero /
     /// degenerate fields, before any DLEQ proof or lock is built on them.
     pub fn validate_params(&self, p: &EvmLockParams) -> Result<(), SwapError> {
@@ -1372,86 +1579,8 @@ impl CounterpartySettlementAdapter for EvmAdapter {
         sb_secp: Option<&[u8; 33]>,
         _sb_ed: &[u8; 32],
     ) -> Result<VerifiedCounterpartyLock, SwapError> {
-        self.validate_params(p)?;
-        let sa_bytes = sa_secp.ok_or_else(|| {
-            SwapError::InvalidProof("EvmAdapter requires expected_s_a_secp".into())
-        })?;
-        let sb_bytes = sb_secp.ok_or_else(|| {
-            SwapError::InvalidProof("EvmAdapter requires expected_s_b_secp".into())
-        })?;
-        let expected_refund = commitment_from_secp_point(parse_secp_compressed(sa_bytes)?)?;
-        let expected_claim = commitment_from_secp_point(parse_secp_compressed(sb_bytes)?)?;
-        if expected_refund != p.refund_commitment || expected_claim != p.claim_commitment {
-            return Err(SwapError::InvalidProof(
-                "EVM lock commitments do not match DLEQ secp256k1 points".into(),
-            ));
-        }
-
-        let tuple = Self::swap_tuple(p, h.nonce);
-        let expected_swap_id = compute_evm_swap_id(self.chain.chain_id, &self.escrow, &tuple);
-        if h.swap_id != expected_swap_id {
-            return Err(SwapError::InvalidProof(
-                "EVM handle swap_id does not match canonical computeSwapId".into(),
-            ));
-        }
-
-        let rpc = self.rpc_client();
-        let chain_id = rpc.eth_chain_id()?;
-        if chain_id != self.chain.chain_id {
-            return Err(SwapError::InvalidState(format!(
-                "RPC chain_id {chain_id} != adapter chain_id {}",
-                self.chain.chain_id
-            )));
-        }
-
-        let tag = self.finality_tag();
-        // Pin the escrow runtime bytecode at the finalized tag before
-        // trusting any stage read from it: a fake escrow / EOA answering
-        // Stage::Ready must not trick Bob into locking real XMR (RT-C3).
-        self.verify_escrow_bytecode(tag)?;
-        let finalized_blk = rpc.eth_get_block_by_tag(tag)?;
-        if finalized_blk.number < h.lock_block {
-            return Err(SwapError::InsufficientConfirmations {
-                have: finalized_blk.number,
-                need: h.lock_block,
-            });
-        }
-        let stage_raw = rpc.eth_call(&self.escrow, &abi_encode_swaps_query(&h.swap_id), tag)?;
-        let stage = EvmSwapStage::from_abi_word(&stage_raw)?;
-        if !matches!(stage, EvmSwapStage::Pending | EvmSwapStage::Ready) {
-            return Err(SwapError::InvalidState(format!(
-                "EVM swap is not active at '{tag}' block (stage={stage:?})"
-            )));
-        }
-        if matches!(stage, EvmSwapStage::Ready) {
-            // Subtraction form, so `t1 < finalized` cannot wrap: a Ready
-            // swap must still leave the full minimum claim window after
-            // the finalized head before Bob locks XMR.
-            let min_window = min_claim_window_secs(self.chain);
-            if p.t1 < finalized_blk.timestamp || p.t1 - finalized_blk.timestamp < min_window {
-                return Err(SwapError::InvalidState(format!(
-                    "insufficient EVM claim window before t1={} at finalized timestamp {} (need {}s)",
-                    p.t1, finalized_blk.timestamp, min_window
-                )));
-            }
-        }
-        if finalized_blk.timestamp.saturating_add(MIN_XMR_LOCK_LEAD_SECS) > p.t0 {
-            return Err(SwapError::InvalidState(format!(
-                "insufficient lead time before t0={} at finalized timestamp {}",
-                p.t0, finalized_blk.timestamp
-            )));
-        }
-
-        Ok(VerifiedCounterpartyLock {
-            adapter_id: EVM_ADAPTER_ID,
-            chain_domain_id: format!("eip155:{}", self.chain.chain_id),
-            lock_tx_id: h.lock_tx_hash.clone(),
-            asset_id: format!("0x{}", hex::encode(&p.asset)),
-            amount_atomic: p.amount_atomic,
-            finalized_at_height_or_slot: finalized_blk.number,
-            t0_unix_or_height: p.t0,
-            t1_unix_or_height: p.t1,
-        })
+        let local_now_unix = system_local_now_unix()?;
+        self.verify_lock_finalized_with_local_clock(p, h, sa_secp, _sa_ed, sb_secp, _sb_ed, local_now_unix)
     }
 
     fn fund_counterparty_lock(
@@ -1467,7 +1596,8 @@ impl CounterpartySettlementAdapter for EvmAdapter {
         h: &EvmLockHandle,
     ) -> Result<Option<String>, SwapError> {
         self.validate_params(p)?;
-        let tuple = Self::swap_tuple(p, h.nonce);
+        let reconciled = self.reconcile_lock_handle(p, h)?;
+        let tuple = Self::swap_tuple(p, reconciled.nonce);
         let tx_hash = self.sign_and_send(abi_encode_set_ready(&tuple), 0)?;
         Ok(Some(tx_hash))
     }
@@ -1479,28 +1609,7 @@ impl CounterpartySettlementAdapter for EvmAdapter {
         s_b: &[u8; 32],
         to: Option<&str>,
     ) -> Result<String, SwapError> {
-        self.validate_params(p)?;
-        verify_secret_matches_commitment(s_b, &p.claim_commitment)?;
-        // RT-C4 pre-broadcast guard: every check below runs before any
-        // signing, so a failure leaves `s_b` unexposed.
-        let tuple = self.verified_swap_tuple(p, h)?;
-        self.verify_escrow_bytecode("latest")?;
-        let rpc = self.rpc_client();
-        let (now, stage) = self.latest_timestamp_and_stage(&rpc, &h.swap_id)?;
-        let margin = self.reveal_safety_margin_secs;
-        if !claim_reveal_safe(stage, now, p.t0, p.t1, margin) {
-            return Err(SwapError::InvalidState(format!(
-                "refusing to broadcast claim secret s_b: stage {stage:?} at latest timestamp {now} is outside the safe claim window (need Ready, or Pending with now >= t0={}, and now + margin {margin}s < t1={})",
-                p.t0, p.t1
-            )));
-        }
-        let payout_to = match to {
-            Some(addr_str) => parse_eth_address(addr_str)?,
-            None => [0u8; 20],
-        };
-        let calldata = abi_encode_claim(&tuple, s_b, &payout_to);
-        self.dry_run_secret_call(&calldata, "claim")?;
-        self.sign_and_send(calldata, 0)
+        self.claim_with_secret_s_b_at(p, h, s_b, to, system_local_now_unix()?)
     }
 
     fn refund_with_secret_s_a(
@@ -1510,28 +1619,7 @@ impl CounterpartySettlementAdapter for EvmAdapter {
         s_a: &[u8; 32],
         to: Option<&str>,
     ) -> Result<String, SwapError> {
-        self.validate_params(p)?;
-        verify_secret_matches_commitment(s_a, &p.refund_commitment)?;
-        // RT-C4 pre-broadcast guard: every check below runs before any
-        // signing, so a failure leaves `s_a` unexposed.
-        let tuple = self.verified_swap_tuple(p, h)?;
-        self.verify_escrow_bytecode("latest")?;
-        let rpc = self.rpc_client();
-        let (now, stage) = self.latest_timestamp_and_stage(&rpc, &h.swap_id)?;
-        let margin = self.reveal_safety_margin_secs;
-        if !refund_reveal_safe(stage, now, p.t0, p.t1, margin) {
-            return Err(SwapError::InvalidState(format!(
-                "refusing to broadcast refund secret s_a: stage {stage:?} at latest timestamp {now} is outside the safe refund windows (need Pending with now + margin {margin}s < t0={}, or Pending/Ready with now >= t1={})",
-                p.t0, p.t1
-            )));
-        }
-        let payout_to = match to {
-            Some(addr_str) => parse_eth_address(addr_str)?,
-            None => [0u8; 20],
-        };
-        let calldata = abi_encode_refund(&tuple, s_a, &payout_to);
-        self.dry_run_secret_call(&calldata, "refund")?;
-        self.sign_and_send(calldata, 0)
+        self.refund_with_secret_s_a_at(p, h, s_a, to, system_local_now_unix()?)
     }
 
     fn inspect_settlement(
@@ -1543,6 +1631,9 @@ impl CounterpartySettlementAdapter for EvmAdapter {
         let rpc = self.rpc_client();
         let tag = self.finality_tag();
         self.verify_escrow_bytecode(tag)?;
+        self.require_mainnet_escrow_pin("inspect_settlement")?;
+        let reconciled = self.reconcile_lock_handle(p, h)?;
+        let h = &reconciled;
         let blk = rpc.eth_get_block_by_tag(tag)?;
         let stage_raw = rpc.eth_call(&self.escrow, &abi_encode_swaps_query(&h.swap_id), tag)?;
         let stage = EvmSwapStage::from_abi_word(&stage_raw)?;
@@ -1648,6 +1739,20 @@ mod tests {
         assert!(refund_reveal_safe(EvmSwapStage::Pending, t1, t0, t1, m));
         assert!(refund_reveal_safe(EvmSwapStage::Ready, t1, t0, t1, m));
         assert!(!refund_reveal_safe(EvmSwapStage::Refunded, t1, t0, t1, m));
+    }
+
+    #[test]
+    fn reveal_window_safe_is_pessimistic_across_rpc_and_local_clocks() {
+        let (t0, t1, m) = (10_000u64, 200_000u64, 120u64);
+        // L1 reorg margin (literal 120): Pending claim at t0 exactly is unsafe on chain-1 rules, safe with reorg=0.
+        assert!(!reveal_window_safe(true, EvmSwapStage::Pending, t0, t0, t0, t1, m, 120));
+        assert!(reveal_window_safe(true, EvmSwapStage::Pending, t0, t0, t0, t1, m, 0));
+        // Stale RPC (rpc behind local past t1) must not pass claim; lying-ahead RPC must not pass early refund.
+        assert!(!reveal_window_safe(true, EvmSwapStage::Ready, t1 - 1_000, t1, t0, t1, m, 0));
+        assert!(!reveal_window_safe(false, EvmSwapStage::Pending, t0 - 1_000, t0, t0, t1, m, 0));
+        assert!(reveal_window_safe(false, EvmSwapStage::Pending, t0 - m - 1, t0 - m - 1, t0, t1, m, 0));
+        assert_eq!(reveal_reorg_margin_secs(chain_by_id(1).unwrap()), 120);
+        assert_eq!(reveal_reorg_margin_secs(chain_by_id(42161).unwrap()), 0);
     }
 
     #[test]
