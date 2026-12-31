@@ -12,6 +12,7 @@ or:  python3 contrib/mastercoin/tools/test_home_services_demo_server.py
 from __future__ import annotations
 
 import base64
+import io
 import json
 import os
 import subprocess
@@ -111,6 +112,147 @@ class TestNegativesNoCli(Base):
         self.assertEqual(status, 413)
         status, _ = self.call("POST", "/api/installations", self.auth, raw=b"{nope")
         self.assertEqual(status, 400)
+
+    def test_host_exact_match_rejects_suffix_and_lookalikes(self):
+        bad_hosts = [
+            "localhost.attacker.example", "localhost.evil.example",
+            "127.0.0.1.attacker.example", "127.0.0.1.evil.example",
+            "localhostattacker.example", "127.0.0.10", "127.0.0.10:8734",
+            "evil.example", "localhost:", "localhost:abc",
+            "127.0.0.1:abc", "127.0.0.1:8734:extra", "[::1",
+            "::1", "localhost.:8734", "127.0.0.1.:8734",
+        ]
+        for host in bad_hosts:
+            with self.subTest(host=host):
+                status, _ = self.call("GET", "/api/bootstrap", {"host": host})
+                self.assertEqual(status, 403)
+                status, _ = self.call("GET", "/", {"host": host})
+                self.assertEqual(status, 403)
+                status, _ = self.call(
+                    "POST", "/api/installations",
+                    {"host": host, "x-demo-token": "test-token"},
+                    {"property_ref": "X1", "record_text": "r"})
+                self.assertEqual(status, 403)
+
+    def test_host_exact_match_allows_loopback_with_optional_port(self):
+        good_hosts = [
+            "127.0.0.1", "127.0.0.1:8734", "localhost", "localhost:8734",
+            "[::1]", "[::1]:8734", "LOCALHOST:8734",
+        ]
+        for host in good_hosts:
+            with self.subTest(host=host):
+                status, body = self.call("GET", "/api/bootstrap", {"host": host})
+                self.assertEqual(status, 200, body)
+                self.assertIn("token", body)
+
+    def _call_handler(self, content_length, body=b""):
+        # Drive Handler._go over in-memory streams (no listening socket),
+        # with a declared Content-Length but an unread body: a correct
+        # handler rejects on the header alone, without reading the body.
+        from email.message import Message
+        handler = object.__new__(srv.make_handler(self.app))
+        handler.rfile = io.BytesIO(body)
+        handler.wfile = io.BytesIO()
+        handler.path = "/api/installations"
+        handler.requestline = "POST /api/installations HTTP/1.1"
+        handler.request_version = "HTTP/1.1"
+        handler.command = "POST"
+        handler.client_address = ("127.0.0.1", 0)
+        handler.server = None
+        handler.close_connection = False
+        headers = Message()
+        headers["Host"] = "127.0.0.1"
+        headers["Content-Length"] = content_length
+        headers["X-Demo-Token"] = "test-token"
+        handler.headers = headers
+        handler._go("POST")
+        raw = handler.wfile.getvalue().decode("iso-8859-1")
+        status = int(raw.split(" ", 2)[1])
+        head = raw.split("\r\n\r\n", 1)[0].lower()
+        return status, head, handler
+
+    def test_handler_oversize_content_length_413_and_closes(self):
+        status, head, handler = self._call_handler(
+            str(srv.MAX_BODY + 1), body=b"x" * 64)
+        self.assertEqual(status, 413)
+        self.assertIn("connection: close", head)
+        self.assertTrue(handler.close_connection)
+        self.assertEqual(handler.rfile.tell(), 0)
+
+    def test_handler_invalid_or_negative_content_length_400(self):
+        for bad in ("abc", "-1", "1.5"):
+            with self.subTest(content_length=bad):
+                status, head, handler = self._call_handler(bad, body=b"{}")
+                self.assertEqual(status, 400)
+                self.assertIn("connection: close", head)
+                self.assertTrue(handler.close_connection)
+                self.assertEqual(handler.rfile.tell(), 0)
+
+    def test_save_meta_is_atomic_and_leaves_no_temp_file(self):
+        meta = {"id": "abc123", "property_ref": "X1", "owner_pubkey": "o",
+                "anchor_txid": "", "anchored": False}
+        self.app._save_meta(meta)
+        d = self.app._inst_dir("abc123")
+        self.assertEqual(self.app._load_meta("abc123")["property_ref"], "X1")
+        self.assertEqual([p.name for p in d.iterdir()], ["meta.json"])
+        meta["property_ref"] = "X2"
+        self.app._save_meta(meta)
+        self.assertEqual(self.app._load_meta("abc123")["property_ref"], "X2")
+        self.assertEqual([p.name for p in d.iterdir()], ["meta.json"])
+
+    @staticmethod
+    def _dcan_tx(merkle_root, profile_digest, epoch_seq, entry_count):
+        dcan = (b"DCAN" + bytes([1]) + epoch_seq.to_bytes(8, "big")
+                + entry_count.to_bytes(4, "big")
+                + bytes.fromhex(merkle_root) + bytes.fromhex(profile_digest))
+        pushed = b"omni" + b"\x00\x00\x00\xc8" + dcan
+        script = bytes([0x6A, len(pushed)]) + pushed
+        return {"confirmations": 1,
+                "outputs": [{"script_hex": script.hex()}]}
+
+    def test_anchor_check_compares_all_dcan_fields(self):
+        expected = {"merkle_root": "aa" * 32, "profile_digest": "bb" * 16,
+                    "epoch_seq": 7, "entry_count": 3}
+        iid = "abc123"
+        d = self.app._inst_dir(iid)
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "passport.json").write_text(
+            json.dumps({"owner_pubkey": "00" * 33}), encoding="utf-8")
+        self.app._save_meta({"id": iid, "property_ref": "X1",
+                             "owner_pubkey": "00" * 33,
+                             "anchor_txid": "", "anchored": False})
+        self.app.cli = lambda _args: dict(expected)
+
+        def check(tx):
+            return self.app.anchor_check(iid, {"txid": "00" * 32},
+                                         fetcher=lambda _txid: tx)
+
+        good = self._dcan_tx(expected["merkle_root"],
+                             expected["profile_digest"],
+                             expected["epoch_seq"], expected["entry_count"])
+        view = check(good)
+        self.assertEqual(view["anchor_check"], "MATCH", view)
+        self.assertTrue(view["anchored"])
+
+        mutations = [
+            ("merkle_root", "ff" * 32), ("profile_digest", "ee" * 16),
+            ("epoch_seq", 8), ("entry_count", 4),
+        ]
+        for field, bad_value in mutations:
+            with self.subTest(field=field):
+                meta = self.app._load_meta(iid)
+                meta["anchored"] = False
+                meta["anchor_txid"] = ""
+                self.app._save_meta(meta)
+                values = dict(expected)
+                values[field] = bad_value
+                tx = self._dcan_tx(values["merkle_root"],
+                                   values["profile_digest"],
+                                   values["epoch_seq"], values["entry_count"])
+                view = check(tx)
+                self.assertEqual(view["anchor_check"], "MISMATCH", view)
+                self.assertFalse(view["anchored"])
+                self.assertFalse(self.app._load_meta(iid)["anchored"])
 
 
 @NEEDS_CLI

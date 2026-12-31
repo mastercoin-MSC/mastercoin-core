@@ -20,10 +20,12 @@ import base64
 import hashlib
 import hmac
 import json
+import os
 import re
 import secrets
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -40,6 +42,7 @@ REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,127}$")
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 CAT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _-]{0,63}$")
 TXID_RE = re.compile(r"^[0-9a-f]{64}$")
+HOST_RE = re.compile(r"^(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]+)?$")
 STATIC = {
     "/": "installation.html",
     "/installation.html": "installation.html",
@@ -184,7 +187,20 @@ class DemoApp:
     def _save_meta(self, meta: dict) -> None:
         d = self._inst_dir(meta["id"])
         d.mkdir(parents=True, exist_ok=True)
-        (d / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        fd, tmp_name = tempfile.mkstemp(dir=str(d), prefix=".meta.json.",
+                                        suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(json.dumps(meta, indent=2))
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_name, d / "meta.json")
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
 
     def list_installations(self) -> list[dict]:
         out = []
@@ -349,8 +365,10 @@ class DemoApp:
                 outcome = "NOT AN ANCHOR"
             elif not isinstance(conf, (int, float)) or isinstance(conf, bool) or conf < 1:
                 outcome = "NOT CONFIRMED"
-            elif (anchor["merkle_root"] != expected.get("merkle_root")
-                  or anchor["profile_digest"] != expected.get("profile_digest")):
+            elif (anchor.get("merkle_root") != expected.get("merkle_root")
+                  or anchor.get("profile_digest") != expected.get("profile_digest")
+                  or anchor.get("epoch_seq") != expected.get("epoch_seq")
+                  or anchor.get("entry_count") != expected.get("entry_count")):
                 outcome = "MISMATCH"
             else:
                 outcome = "MATCH"
@@ -377,7 +395,7 @@ class DemoApp:
         host = (headers.get("host") or "").lower()
         origin = headers.get("origin")
         path = urlparse(raw_path).path
-        if not (host.startswith("127.0.0.1") or host.startswith("localhost")):
+        if not HOST_RE.match(host):
             return self._json(403, {"error": "bad host"})
         if path in STATIC and method == "GET":
             f = self.web_dir / STATIC[path]
@@ -441,25 +459,44 @@ class DemoApp:
 
 def make_handler(app: DemoApp):
     class Handler(BaseHTTPRequestHandler):
-        def _go(self, method):
-            length = int(self.headers.get("Content-Length") or 0)
-            if length > MAX_BODY:
-                body = self.rfile.read(MAX_BODY)
-                status, hdrs, out = app.handle(method, self.path,
-                                               {k.lower(): v for k, v in self.headers.items()},
-                                               body)
-                # force 413 regardless (handle already rejects oversize)
-            else:
-                body = self.rfile.read(length) if length else b""
-                status, hdrs, out = app.handle(method, self.path,
-                                               {k.lower(): v for k, v in self.headers.items()},
-                                               body)
+        def _respond(self, status, hdrs, out, close=False):
+            if close:
+                self.close_connection = True
             self.send_response(status)
             for k, v in hdrs.items():
                 self.send_header(k, v)
+            if close:
+                self.send_header("Connection", "close")
             self.send_header("Content-Length", str(len(out)))
             self.end_headers()
-            self.wfile.write(out)
+            if out:
+                self.wfile.write(out)
+
+        def _go(self, method):
+            raw_length = self.headers.get("Content-Length")
+            if raw_length is None:
+                length = 0
+            else:
+                if not re.fullmatch(r"-?[0-9]+", raw_length.strip()):
+                    status, hdrs, out = app._json(
+                        400, {"error": "bad content-length"})
+                    self._respond(status, hdrs, out, close=True)
+                    return
+                length = int(raw_length.strip())
+                if length < 0:
+                    status, hdrs, out = app._json(
+                        400, {"error": "bad content-length"})
+                    self._respond(status, hdrs, out, close=True)
+                    return
+            if length > MAX_BODY:
+                status, hdrs, out = app._json(413, {"error": "body too large"})
+                self._respond(status, hdrs, out, close=True)
+                return
+            body = self.rfile.read(length) if length else b""
+            status, hdrs, out = app.handle(
+                method, self.path,
+                {k.lower(): v for k, v in self.headers.items()}, body)
+            self._respond(status, hdrs, out)
 
         def do_GET(self):
             self._go("GET")
