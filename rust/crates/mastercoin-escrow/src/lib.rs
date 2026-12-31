@@ -158,7 +158,8 @@ pub use receipt_merkle::{
 };
 pub use record_contract::{
     assert_no_private_leak, canonical_hold_authorities, compute_evidence_chain_hash_hex,
-    compute_title_chain_hashes, evaluate_grant, sign_vault_legal_hold, title_dcan_anchor,
+    compute_title_chain_hashes, evaluate_grant, head_attestation_payload, head_event_set_digest,
+    sign_head_attestation, sign_vault_legal_hold, title_dcan_anchor, verify_head_attestation_sig,
     title_genesis_payload, validate_hold_reason, vault_legal_hold_payload, vault_transfer_payload,
     verify_record_selective_proof, verify_vault_legal_hold_sig, verify_vault_transfer_sig,
     DecisionEvidence, GrantEvaluation, GrantKind, LegalHold, PaymentLane, ProjectStatus,

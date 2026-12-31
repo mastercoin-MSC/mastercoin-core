@@ -5,7 +5,9 @@ Isolated omnicored -regtest only (never signet/mainnet, no real funds):
 issue a warranty with mastercoin-home-demo, seal its DCAN anchor, broadcast
 that anchor via mastercoin-tx build-ductor-anchor, mine it, read the raw
 transaction back, and verify the exported attestation offline against the
-on-chain anchor. Stdlib only.
+authority-signed head attestation plus an SPV proof (node headers/merkle
+branch for the warranty; synthetic regtest headers for title dummy txs)
+and the mandatory append-only anchor chain. Stdlib only.
 
 Local status in the authoring sandbox: NOT TESTED (no omnicored / node
 available there); CI or a host with the binaries runs it for real.
@@ -76,6 +78,59 @@ def run_ok(bin_path, args):
     if p.returncode != 0:
         raise RuntimeError(f"{bin_path.name} {args} failed: {p.stderr}")
     return p.stdout
+
+
+# --- Regtest SPV / head helpers (test checkpoint only; never Signet) ---
+TEST_CP_HEIGHT = 1000
+TEST_ANCHOR_HEIGHT = 1001
+
+
+def sha256d(data: bytes) -> bytes:
+    return hashlib.sha256(hashlib.sha256(data).digest()).digest()
+
+
+def test_checkpoint() -> str:
+    return sha256d(b"mastercoin-home-demo test checkpoint v1")[::-1].hex()
+
+
+def mine_header(prev_disp: str, merkle: bytes, when: int) -> tuple[str, str]:
+    target = int.from_bytes(b"\x7f\xff\xff" + b"\x00" * 29, "big")
+    nonce = 0
+    while True:
+        hdr = (2).to_bytes(4, "little") + bytes.fromhex(prev_disp)[::-1] + merkle \
+            + when.to_bytes(4, "little") + (0x207FFFFF).to_bytes(4, "little") + nonce.to_bytes(4, "little")
+        h = sha256d(hdr)
+        if int.from_bytes(h[::-1], "big") <= target:
+            return hdr.hex(), h[::-1].hex()
+        nonce += 1
+
+
+def synthetic_spv(path: Path, txid: str) -> None:
+    cb = sha256d(f"coinbase-{txid}".encode())
+    leaf = bytes.fromhex(txid)[::-1]
+    root = sha256d(cb + leaf)
+    headers, prev = [], test_checkpoint()
+    for i in range(6):
+        merkle = root if i == 0 else sha256d(f"filler-{i}-{txid}".encode())
+        hexh, prev = mine_header(prev, merkle, 1_700_000_000 + i)
+        headers.append(hexh)
+    path.write_text(json.dumps({"block_height": TEST_ANCHOR_HEIGHT, "tx_index": 1,
+                                "merkle_branch": [cb.hex()], "headers": headers}))
+
+
+def snapshot(state_file: Path):
+    return json.loads(state_file.read_text())["chain_hashes"]
+
+
+def write_chain(path: Path, entries) -> None:
+    path.write_text(json.dumps([{"txid": t, "tx_hex": x, "prev_txid": p, "chain_hashes": s}
+                                for (t, x, p, s) in entries]))
+
+
+def trusted_args(anchor_txid, tx_hex, head, spv, chain, genesis):
+    return ["--anchor-tx", tx_hex, "--anchor-txid", anchor_txid, "--head-attestation", str(head),
+            "--spv-proof", str(spv), "--anchor-chain", str(chain), "--pinned-genesis-anchor-txid", genesis,
+            "--spv-mode", "regtest-test", "--spv-test-checkpoint", f"{TEST_CP_HEIGHT}:{test_checkpoint()}"]
 
 
 def find_bin(explicit, env, cands, which_names):
@@ -174,21 +229,47 @@ def main() -> int:
                                    "--quantum-safe-hygiene"])
             txid = rpc.call("sendrawtransaction", [built["raw_tx_hex"]])
             report("broadcast txid matches", txid == built["txid"])
-            rpc.call("generatetoaddress", [1, sender])
+            rpc.call("generatetoaddress", [6, sender])
             rpc.call("syncwithvalidationinterfacequeue")
-            raw = rpc.call("getrawtransaction", [txid])
+            rawtx = rpc.call("getrawtransaction", [txid, True])
+            raw, blockhash = rawtx["hex"], rawtx["blockhash"]
+            anchor_height = rpc.call("getblockheader", [blockhash])["height"]
+            tip = rpc.call("getblockchaininfo")["blocks"]
+            # SPV proof from node data: headers 1..tip link to the regtest
+            # genesis checkpoint (height 0); branch from the block's tx list.
+            genesis_hash = rpc.call("getblockhash", [0])
+            headers = [rpc.call("getblockheader", [rpc.call("getblockhash", [h]), False]) for h in range(1, tip + 1)]
+            block_txs = rpc.call("getblock", [blockhash, 2])["tx"]
+            txids = [bytes.fromhex(t["txid"])[::-1] for t in block_txs]
+            idx, branch, level = txids.index(bytes.fromhex(txid)[::-1]), [], txids[:]
+            while len(level) > 1:
+                if len(level) % 2:
+                    level.append(level[-1])
+                branch.append(level[idx ^ 1].hex())
+                level = [sha256d(level[i] + level[i + 1]) for i in range(0, len(level), 2)]
+                idx //= 2
+            spv = work / "warranty-spv.json"
+            spv.write_text(json.dumps({"block_height": anchor_height, "tx_index": txids.index(bytes.fromhex(txid)[::-1]),
+                                       "merkle_branch": branch, "headers": headers}))
+            head = work / "warranty-head.json"
+            run_ok(demo, ["head-attest", "--passport", str(passport), "--authority-key", str(issuer_key),
+                          "--head-anchor-txid", txid, "--anchor-height", str(anchor_height), "--seq", "1",
+                          "--out", str(head), "--network", "regtest"])
+            chain = work / "warranty-chain.json"
+            write_chain(chain, [(txid, raw, "", snapshot(passport))])
+            wargs = ["--anchor-tx", raw, "--anchor-txid", txid, "--head-attestation", str(head),
+                     "--spv-proof", str(spv), "--anchor-chain", str(chain), "--pinned-genesis-anchor-txid", txid,
+                     "--spv-mode", "regtest-test", "--spv-test-checkpoint", f"0:{genesis_hash}",
+                     "--expected-warrantor-pubkeys", issuer_pk]
 
             # 3. Read the mined anchor back and verify the attestation offline.
-            out = subprocess.run([str(demo), "verify", "--attestation", str(attestation),
-                                  "--anchor-tx", raw, "--anchor-txid", txid, "--pinned-head-anchor-txid", txid,
-                                  "--expected-warrantor-pubkeys", issuer_pk], capture_output=True, text=True)
-            report("attestation verifies against mined anchor", out.returncode == 0)
+            # regtest proof: signet_anchored must stay false, regtest true.
+            out = subprocess.run([str(demo), "verify", "--attestation", str(attestation), *wargs], capture_output=True, text=True)
+            report("attestation verifies against mined anchor", out.returncode == 0 and '"regtest_anchored":true' in out.stdout)
             # negative: tampered attestation must fail against the same anchor
             bad = work / "bad.json"
             bad.write_text(attestation.read_text().replace('"category":"hvac"', '"category":"roof"'))
-            out = subprocess.run([str(demo), "verify", "--attestation", str(bad),
-                                  "--anchor-tx", raw, "--anchor-txid", txid, "--pinned-head-anchor-txid", txid,
-                                  "--expected-warrantor-pubkeys", issuer_pk], capture_output=True, text=True)
+            out = subprocess.run([str(demo), "verify", "--attestation", str(bad), *wargs], capture_output=True, text=True)
             report("tampered attestation rejected", out.returncode != 0)
             # Honest title flow. Its anchors use the demo's fundless regtest
             # anchor-tx test evidence pinned by txid (never broadcast); on
@@ -199,11 +280,20 @@ def main() -> int:
             vault = work / "vault.json"
             run_ok(demo, ["vault-create", "--vault", str(vault), "--vault-id", "vault-regtest-1", "--controller-pubkey", seller_pk, "--hold-authorities", buyer_pk])
             genesis = run_json(demo, ["title-anchor-tx", "--vault", str(vault), "--epoch-seq", "1"])
-            run_ok(demo, ["title-transfer", "--vault", str(vault), "--controller-key", str(seller_key), "--new-controller", buyer_pk, "--price", "250000", "--sale-unix", "4000", "--anchor-tx", genesis["tx_hex"], "--anchor-txid", genesis["txid"], "--pinned-head-anchor-txid", genesis["txid"], "--expected-hold-authorities", buyer_pk])
+            gen_snap = snapshot(vault)
+            g_spv, g_chain, t_head = work / "g-spv.json", work / "g-chain.json", work / "title-head.json"
+            synthetic_spv(g_spv, genesis["txid"])
+            write_chain(g_chain, [(genesis["txid"], genesis["tx_hex"], "", gen_snap)])
+            run_ok(demo, ["head-attest", "--vault", str(vault), "--authority-key", str(buyer_key), "--head-anchor-txid", genesis["txid"], "--anchor-height", str(TEST_ANCHOR_HEIGHT), "--seq", "1", "--out", str(t_head), "--network", "regtest"])
+            run_ok(demo, ["title-transfer", "--vault", str(vault), "--controller-key", str(seller_key), "--new-controller", buyer_pk, "--price", "250000", "--sale-unix", "4000", *trusted_args(genesis["txid"], genesis["tx_hex"], t_head, g_spv, g_chain, genesis["txid"]), "--expected-hold-authorities", buyer_pk])
             title_att = work / "title.json"
             run_ok(demo, ["export", "--vault", str(vault), "--controller-key", str(buyer_key), "--out", str(title_att)])
             title_anchor = run_json(demo, ["title-anchor-tx", "--vault", str(vault), "--epoch-seq", "2", "--prev-anchor-txid", genesis["txid"]])
-            out = subprocess.run([str(demo), "verify-title", "--attestation", str(title_att), "--anchor-tx", title_anchor["tx_hex"], "--anchor-txid", title_anchor["txid"], "--pinned-head-anchor-txid", title_anchor["txid"], "--anchor-prev-txid", genesis["txid"], "--expected-hold-authorities", buyer_pk, "--expected-genesis-pubkey", seller_pk], capture_output=True, text=True)
+            t_spv, t_chain = work / "t-spv.json", work / "t-chain.json"
+            synthetic_spv(t_spv, title_anchor["txid"])
+            write_chain(t_chain, [(genesis["txid"], genesis["tx_hex"], "", gen_snap), (title_anchor["txid"], title_anchor["tx_hex"], genesis["txid"], snapshot(vault))])
+            run_ok(demo, ["head-attest", "--vault", str(vault), "--authority-key", str(buyer_key), "--head-anchor-txid", title_anchor["txid"], "--anchor-height", str(TEST_ANCHOR_HEIGHT), "--seq", "2", "--out", str(t_head), "--network", "regtest"])
+            out = subprocess.run([str(demo), "verify-title", "--attestation", str(title_att), *trusted_args(title_anchor["txid"], title_anchor["tx_hex"], t_head, t_spv, t_chain, genesis["txid"]), "--expected-hold-authorities", buyer_pk, "--expected-genesis-pubkey", seller_pk], capture_output=True, text=True)
             report("title attestation verifies against current anchor", out.returncode == 0)
             out = subprocess.run([str(demo), "verify-title", "--attestation", str(title_att), "--expected-genesis-pubkey", seller_pk], capture_output=True, text=True)
             report("genesis pubkey alone does not verify title", out.returncode != 0)

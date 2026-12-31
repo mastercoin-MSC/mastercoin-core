@@ -361,6 +361,80 @@ pub fn sign_vault_legal_hold(
     )
 }
 
+/// `head_attestation/v1` payload: binds network, kind (title/warranty role),
+/// title id, head anchor txid (display-order bytes), anchor height, monotonic
+/// seq and the full event set (`chain_hashes`) the authority attests to.
+/// Signed only by a hold-authority (title) or warrantor (warranty) key.
+pub fn head_attestation_payload(
+    network: &str,
+    kind: &str,
+    title_id: &str,
+    head_anchor_txid: &[u8; 32],
+    anchor_height: u64,
+    seq: u64,
+    chain_hashes: &[String],
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    push_lp_str(&mut body, network);
+    push_lp_str(&mut body, kind);
+    push_lp_str(&mut body, title_id);
+    body.extend_from_slice(head_anchor_txid);
+    body.extend_from_slice(&anchor_height.to_be_bytes());
+    body.extend_from_slice(&seq.to_be_bytes());
+    body.extend_from_slice(&(chain_hashes.len() as u32).to_be_bytes());
+    for h in chain_hashes {
+        push_lp_str(&mut body, h);
+    }
+    body
+}
+
+/// Event-set digest committed inside a head attestation.
+pub fn head_event_set_digest(chain_hashes: &[String]) -> String {
+    let mut pre = Vec::new();
+    pre.extend_from_slice(b"mastercoin-head-event-set/v1\0");
+    pre.extend_from_slice(&(chain_hashes.len() as u32).to_be_bytes());
+    for h in chain_hashes {
+        push_lp_str(&mut pre, h);
+    }
+    hex::encode(&sha256(&pre))
+}
+
+pub fn sign_head_attestation(
+    authority_sk: &SecretKey,
+    network: &str,
+    kind: &str,
+    title_id: &str,
+    head_anchor_txid: &[u8; 32],
+    anchor_height: u64,
+    seq: u64,
+    chain_hashes: &[String],
+) -> ([u8; 32], Vec<u8>) {
+    sign_typed(
+        authority_sk,
+        "head_attestation/v1",
+        &head_attestation_payload(network, kind, title_id, head_anchor_txid, anchor_height, seq, chain_hashes),
+    )
+}
+
+pub fn verify_head_attestation_sig(
+    signer: &[u8; 33],
+    network: &str,
+    kind: &str,
+    title_id: &str,
+    head_anchor_txid: &[u8; 32],
+    anchor_height: u64,
+    seq: u64,
+    chain_hashes: &[String],
+    sig: &[u8],
+) -> Result<[u8; 32], RecordContractError> {
+    verify_typed_sig(
+        signer,
+        "head_attestation/v1",
+        &head_attestation_payload(network, kind, title_id, head_anchor_txid, anchor_height, seq, chain_hashes),
+        sig,
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TitleTransferRecord {
     pub from_pubkey: [u8; 33],

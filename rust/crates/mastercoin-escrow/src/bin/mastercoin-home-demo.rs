@@ -19,24 +19,39 @@
 //!   claims (empty signature) fail verification.
 //! * A payload minted from the same local file (`title-anchor-payload`,
 //!   `--anchor-payload`, bare `--op-return`) is NEVER trusted evidence.
-//!   Verification requires an actual anchored transaction:
-//!   `--anchor-tx HEX --anchor-txid HEX --pinned-head-anchor-txid HEX`.
-//!   The raw transaction must hash (double-SHA256 of its legacy
-//!   serialization) to the requested txid, must contain exactly one
-//!   DCAN `OP_RETURN` output, and its txid must equal the head txid the
-//!   verifier pinned independently (e.g. from a Signet explorer/node).
-//!   On Signet that pinned txid is the trust root; the `anchor-tx`
-//!   subcommand in this demo builds only fundless, never-broadcast
-//!   regtest test transactions whose txid the *test* pins the same way.
-//!   Missing, forged, mismatched or ambiguous evidence fails closed.
-//! * Anchors are append-only. A non-genesis anchor commits to the
-//!   previous anchor's txid via an anchor-link leaf in its Merkle tree,
-//!   and `--anchor-chain FILE` (entries `{txid,tx_hex,prev_txid,
-//!   chain_hashes}`) is verified from the pinned genesis txid through
-//!   the pinned current head: links, strict prefix extension of the
-//!   title chain, and increasing epochs are all checked. Forks,
-//!   reordering, omitted/replaced anchors and rollback to an older
-//!   head (stale replay, even with its own older payload/tx) fail.
+//!   The current head never comes from the holder: `--head-attestation
+//!   FILE` is an authority-signed `head_attestation/v1` log (hold
+//!   authority for titles, warrantor for warranties; keys independently
+//!   configured via `--expected-hold-authorities` /
+//!   `--expected-warrantor-pubkeys`, the same config as event signatures)
+//!   binding title id, network, head anchor txid, anchor height, monotonic
+//!   seq and the full event set it covers. The newest entry wins; an
+//!   attested state that omits an event in the newest entry, or replays an
+//!   older entry, fails. `--pinned-head-anchor-txid` is accepted only as
+//!   an equality check against that attested head, never as a trust root.
+//! * Anchors must be proven on chain, never by caller-supplied bytes
+//!   alone: `--spv-proof FILE` proves txid-in-block via a Merkle branch
+//!   into a block header, plus a PoW header chain linking that header to
+//!   a compiled Signet checkpoint (see `SIGNET_CHECKPOINT_*` below:
+//!   Signet genesis, height 0) with at least `MIN_CONFIRMATIONS`
+//!   confirmations. Null-prevout / coinbase-shaped / zero-input txs are
+//!   rejected as anchors. `--signet-rpc URL` optionally adds node
+//!   confirmation (`getrawtransaction`/`getblockheader`/`gettxoutproof`).
+//!   With neither SPV nor RPC proof, verification fails closed and never
+//!   prints `signet_anchored:true`; that field is true only for a proven
+//!   confirmed Signet anchor at the reported height. Regtest test proofs
+//!   (`--spv-mode regtest-test` + `--spv-test-checkpoint`, accepted only
+//!   for regtest head attestations) print `regtest_anchored:true` and
+//!   `signet_anchored:false` instead; a test checkpoint can never be
+//!   used on the Signet path.
+//! * Anchors are append-only and the check is mandatory: every verify /
+//!   title-transfer requires `--anchor-chain FILE` (entries `{txid,
+//!   tx_hex,prev_txid,chain_hashes}`) verified from the pinned genesis
+//!   txid through the authority-attested head: links, strict prefix
+//!   extension of the title chain, and increasing epochs are all
+//!   checked. Forks, reordering, omitted/replaced anchors and rollback
+//!   to an older head (stale replay, even with its own older payload/tx)
+//!   fail.
 //! * Hold/claim state is derived only from those authenticated,
 //!   anchored events and the same checks gate `verify-title`,
 //!   `verify`, `title-transfer` and anchor creation. `export` only
@@ -47,19 +62,32 @@ use std::path::Path;
 
 use mastercoin_escrow::privacy::fill_os_random;
 use mastercoin_escrow::{
-    canonical_hold_authorities, compute_title_chain_hashes, sign_vault_legal_hold,
-    validate_hold_reason, LegalHold, PropertyVault, TitleAttestation, TitleLegalHoldRecord,
+    canonical_hold_authorities, compute_title_chain_hashes, head_event_set_digest,
+    sign_head_attestation, sign_vault_legal_hold, validate_hold_reason,
+    verify_head_attestation_sig, LegalHold, PropertyVault, TitleAttestation, TitleLegalHoldRecord,
     TitleTransferRecord, WarrantyAttestation, WarrantyPassport, WarrantyRecord, WarrantyStatus,
     WarrantyTransferRecord, TITLE_DCAN_PROFILE, WARRANTY_PASSPORT_DCAN_PROFILE,
 };
 use mastercoin_tx::crypto::SecretKey;
 use mastercoin_wire::address::Network;
 use mastercoin_wire::ductor_anchor::{ductor_merkle_root, ductor_profile_digest, DuctorL1Anchor};
-use mastercoin_wire::hash::sha256;
+use mastercoin_wire::hash::{sha256, sha256d};
 use mastercoin_wire::hex;
 use mastercoin_wire::tx::{OutPoint, Transaction, TxIn, TxOut};
 
 const MAX_FILE_BYTES: usize = 1_048_576;
+
+/// Compiled Signet checkpoint the SPV header chain must link back to:
+/// Signet genesis block, height 0 (Bitcoin Core `chainparams` signet
+/// genesis hash). Deliberately the genesis block so the constant is
+/// independently auditable from any Signet node (`getblockhash 0`);
+/// verifiers supply headers from height 1 onward. A maintainer may move
+/// this to a later height/hash only in a separate, explicit change.
+const SIGNET_CHECKPOINT_HEIGHT: u64 = 0;
+const SIGNET_CHECKPOINT_HASH: &str =
+    "00000008819873e925422c1ff0f99f7cc9bbb232af63a077a480a3633bee1ef6";
+/// Minimum confirmations (anchor block plus successors) for `*_anchored`.
+const MIN_CONFIRMATIONS: u64 = 6;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -76,6 +104,7 @@ fn main() {
         "vault-create" => cmd_vault_create(&args[1..]),
         "title-transfer" => cmd_title_transfer(&args[1..]),
         "title-hold" => cmd_title_hold(&args[1..]),
+        "head-attest" => cmd_head_attest(&args[1..]),
         "title-anchor-payload" => cmd_title_anchor_payload(&args[1..]),
         "title-anchor-tx" => cmd_title_anchor_tx(&args[1..]),
         "anchor-payload" => cmd_anchor_payload(&args[1..]),
@@ -102,18 +131,19 @@ fn print_usage() {
          \x20 warranty-transfer --passport FILE --owner-key FILE --new-owner-pubkey HEX66 --sale-unix UNIX\n\
          \x20 warranty-claim --passport FILE --issuer-key FILE --warranty-id ID [--now UNIX]\n\
          \x20 vault-create --vault FILE --vault-id ID --controller-pubkey HEX66 [--hold-authorities HEX66,HEX66]\n\
-         \x20 title-transfer --vault FILE --controller-key FILE --new-controller HEX66 --price N --sale-unix UNIX --anchor-tx HEX --anchor-txid HEX --pinned-head-anchor-txid HEX --expected-hold-authorities HEX66[,...] [--anchor-prev-txid HEX]\n\
+         \x20 title-transfer --vault FILE --controller-key FILE --new-controller HEX66 --price N --sale-unix UNIX --anchor-tx HEX --anchor-txid HEX --head-attestation FILE --spv-proof FILE --anchor-chain FILE --pinned-genesis-anchor-txid HEX --expected-hold-authorities HEX66[,...] [--pinned-head-anchor-txid HEX] [--spv-mode signet|regtest-test --spv-test-checkpoint H:HASH] [--signet-rpc URL]\n\
          \x20 title-hold --vault FILE --hold-id ID --reason TEXT --placed-by-key FILE [--placed-unix UNIX]\n\
+         \x20 head-attest --vault FILE|--passport FILE --authority-key FILE --head-anchor-txid HEX --anchor-height N --seq N --out FILE [--network signet|regtest]  (hold-authority/warrantor only; appends to the log)\n\
          \x20 anchor-payload --passport FILE --epoch-seq N [--prev-anchor-txid HEX]  (creation only, never trusted evidence)\n\
          \x20 anchor-tx --passport FILE --epoch-seq N [--prev-anchor-txid HEX]  (fundless regtest test tx, never broadcast)\n\
          \x20 title-anchor-payload --vault FILE --epoch-seq N [--prev-anchor-txid HEX]  (creation only, never trusted evidence)\n\
          \x20 title-anchor-tx --vault FILE --epoch-seq N [--prev-anchor-txid HEX]  (fundless regtest test tx, never broadcast)\n\
          \x20 export --passport FILE --out FILE\n\
          \x20 export --vault FILE --controller-key FILE --out FILE\n\
-         \x20 verify --attestation FILE --anchor-tx HEX --anchor-txid HEX --pinned-head-anchor-txid HEX --expected-warrantor-pubkeys HEX66[,...] [--anchor-prev-txid HEX]\n\
-         \x20 verify-title --attestation FILE --anchor-tx HEX --anchor-txid HEX --pinned-head-anchor-txid HEX --expected-hold-authorities HEX66[,...] [--anchor-chain FILE --pinned-genesis-anchor-txid HEX] [--anchor-prev-txid HEX] [--expected-genesis-pubkey HEX66] [--expected-property-ref REF]\n\
+         \x20 verify --attestation FILE --anchor-tx HEX --anchor-txid HEX --head-attestation FILE --spv-proof FILE --anchor-chain FILE --pinned-genesis-anchor-txid HEX --expected-warrantor-pubkeys HEX66[,...] [--pinned-head-anchor-txid HEX] [--spv-mode signet|regtest-test --spv-test-checkpoint H:HASH] [--signet-rpc URL]\n\
+         \x20 verify-title --attestation FILE --anchor-tx HEX --anchor-txid HEX --head-attestation FILE --spv-proof FILE --anchor-chain FILE --pinned-genesis-anchor-txid HEX --expected-hold-authorities HEX66[,...] [--pinned-head-anchor-txid HEX] [--expected-genesis-pubkey HEX66] [--expected-property-ref REF] [--spv-mode signet|regtest-test --spv-test-checkpoint H:HASH] [--signet-rpc URL]\n\
          \n\
-         TRUST INPUTS: --pinned-head-anchor-txid and --pinned-genesis-anchor-txid must be obtained independently of the file being verified (Signet node/explorer); --expected-hold-authorities / --expected-warrantor-pubkeys are the independently configured authority keys. A payload minted from the same local file, a bare --op-return/--anchor-payload, or a tx whose hash does not equal the pinned txid is rejected. anchor-tx transactions are disposable regtest test evidence only and must never be broadcast."
+         TRUST INPUTS: --head-attestation is the authority-signed head log obtained independently of the file being verified; --expected-hold-authorities / --expected-warrantor-pubkeys are the independently configured authority keys; --spv-proof is (block_height,tx_index,merkle_branch,headers) proving the anchor tx confirmed under a PoW chain linking to the compiled Signet checkpoint (genesis, height 0; MIN 6 confirmations), or, only with --spv-mode regtest-test, to --spv-test-checkpoint for regtest-generated test proofs (never yields signet_anchored:true). --pinned-head-anchor-txid, if given, must equal the authority-attested head. A payload minted from the same local file, a bare --op-return/--anchor-payload, a null-prevout tx, or a tx whose hash does not equal the attested head txid is rejected. anchor-tx transactions are disposable regtest test evidence only and must never be broadcast."
     );
 }
 
@@ -850,6 +880,12 @@ fn check_anchor(anchor: &DuctorL1Anchor, chain_hashes: &[String], prev_txid: Opt
 /// missing and ambiguous OP_RETURN outputs.
 fn anchor_from_tx_bytes(raw: &[u8], requested_txid: &str) -> Result<AnchorEvidence, String> {
     let tx = Transaction::deserialize(raw).map_err(|e| format!("invalid anchor tx: {e}"))?;
+    if tx.inputs.is_empty() {
+        return Err("anchor tx must have at least one input (zero-input tx rejected)".into());
+    }
+    if tx.inputs.iter().any(|i| i.previous_output.txid == [0u8; 32] && i.previous_output.vout == u32::MAX) {
+        return Err("anchor tx has a null prevout (coinbase-shaped dummy tx rejected as anchor)".into());
+    }
     let actual = tx.txid_hex();
     if actual != requested_txid {
         return Err(format!("anchor tx does not hash to requested txid (got {actual})"));
@@ -870,56 +906,413 @@ fn anchor_from_tx_bytes(raw: &[u8], requested_txid: &str) -> Result<AnchorEviden
     Ok(AnchorEvidence { anchor: dcan.into_iter().next().unwrap(), txid: actual })
 }
 
-/// Parse required trusted-anchor flags. Bare payloads / OP_RETURN scripts
-/// minted from the file being verified are rejected as evidence.
-fn parse_anchor_evidence(flags: &BTreeMap<String, String>) -> Result<AnchorEvidence, String> {
-    if flags.contains_key("--anchor-payload") || flags.contains_key("--op-return") {
-        return Err("a payload/OP_RETURN minted from the same local file is not trusted evidence; supply the actual anchored transaction with --anchor-tx --anchor-txid --pinned-head-anchor-txid (txid pinned independently from Signet)".into());
-    }
-    let tx_hex = flags.get("--anchor-tx").ok_or("trusted anchor evidence required: --anchor-tx HEX --anchor-txid HEX --pinned-head-anchor-txid HEX (see --help trust inputs)")?;
-    let txid = parse_txid_hex(flags.get("--anchor-txid").ok_or("missing --anchor-txid")?, "--anchor-txid")?;
-    let pinned = parse_txid_hex(flags.get("--pinned-head-anchor-txid").ok_or("missing --pinned-head-anchor-txid: pin the current head anchor txid independently (Signet node/explorer), not from the file being verified")?, "--pinned-head-anchor-txid")?;
-    if txid != pinned {
-        return Err("anchor txid does not match independently pinned current head anchor txid (stale, forked or replaced anchor)".into());
-    }
-    let raw = hex::decode(tx_hex.trim()).map_err(|_| "invalid --anchor-tx hex".to_string())?;
-    anchor_from_tx_bytes(&raw, &txid)
+/// One authority-signed head attestation entry.
+#[derive(Clone)]
+struct HeadAtt {
+    kind: String,
+    network: String,
+    title_id: String,
+    head_txid: String,
+    anchor_height: u64,
+    seq: u64,
+    chain_hashes: Vec<String>,
+    signer: [u8; 33],
+    sig: Vec<u8>,
 }
 
-fn prev_txid_flag(flags: &BTreeMap<String, String>) -> Result<Option<String>, String> {
-    match flags.get("--anchor-prev-txid") {
-        Some(s) => Ok(Some(parse_txid_hex(s, "--anchor-prev-txid")?)),
-        None => Ok(None),
+fn head_entry_from_json(e: &Json) -> Result<HeadAtt, String> {
+    let mut chain_hashes = Vec::new();
+    for h in e.get("chain_hashes").and_then(Json::as_arr).ok_or("head attestation missing chain_hashes")? {
+        chain_hashes.push(h.as_str().ok_or("head chain_hashes must be strings")?.to_string());
     }
+    let h = HeadAtt {
+        kind: json_str_field(e, "kind")?,
+        network: json_str_field(e, "network")?,
+        title_id: json_str_field(e, "title_id")?,
+        head_txid: parse_txid_hex(&json_str_field(e, "head_anchor_txid")?, "head_anchor_txid")?,
+        anchor_height: json_u64_field(e, "anchor_height")?,
+        seq: json_u64_field(e, "seq")?,
+        chain_hashes,
+        signer: parse_pubkey(&json_str_field(e, "signer_pubkey")?, "signer_pubkey")?,
+        sig: parse_sig(&json_str_field(e, "sig")?, "sig")?,
+    };
+    if json_str_field(e, "event_set_digest")? != head_event_set_digest(&h.chain_hashes) {
+        return Err("head attestation event_set_digest does not match its chain_hashes".into());
+    }
+    Ok(h)
+}
+
+fn parse_head_entries(text: &str) -> Result<Vec<HeadAtt>, String> {
+    let j = JsonParser::parse(text).map_err(|e| format!("invalid head attestation: {e}"))?;
+    let mut out = Vec::new();
+    match &j {
+        Json::Arr(a) => {
+            for e in a {
+                out.push(head_entry_from_json(e)?);
+            }
+        }
+        Json::Obj(_) => out.push(head_entry_from_json(&j)?),
+        _ => return Err("head attestation must be an object or array of objects".into()),
+    }
+    if out.is_empty() || out.len() > 1024 {
+        return Err("head attestation log must contain 1..=1024 entries".into());
+    }
+    Ok(out)
+}
+
+fn head_entry_to_json(h: &HeadAtt) -> String {
+    let chain: Vec<String> = h.chain_hashes.iter().map(|x| q(x)).collect();
+    format!(
+        "{{\"v\":1,\"kind\":{},\"network\":{},\"title_id\":{},\"head_anchor_txid\":{},\"anchor_height\":{},\"seq\":{},\"chain_hashes\":[{}],\"event_set_digest\":{},\"signer_pubkey\":{},\"sig\":{}}}",
+        q(&h.kind), q(&h.network), q(&h.title_id), q(&h.head_txid), h.anchor_height, h.seq,
+        chain.join(","), q(&head_event_set_digest(&h.chain_hashes)), q(&hex::encode(&h.signer)), q(&hex::encode(&h.sig)),
+    )
+}
+
+fn spv_mode(flags: &BTreeMap<String, String>) -> Result<bool, String> {
+    match flags.get("--spv-mode").map(String::as_str) {
+        None | Some("signet") => Ok(false),
+        Some("regtest-test") => Ok(true),
+        Some(other) => Err(format!("invalid --spv-mode '{other}' (signet|regtest-test)")),
+    }
+}
+
+fn expected_network(flags: &BTreeMap<String, String>) -> Result<&'static str, String> {
+    Ok(if spv_mode(flags)? { "regtest" } else { "signet" })
+}
+
+/// Verify the authority head log and return its newest entry. Every entry
+/// must be signed by an independently configured authority for its role;
+/// entries must be monotonic (seq, height, append-only event set). The
+/// attested state must equal the newest entry's full event set.
+fn verify_head(
+    flags: &BTreeMap<String, String>,
+    kind: &str,
+    title_id: &str,
+    att_chain: &[String],
+    authorities: &[[u8; 33]],
+) -> Result<HeadAtt, String> {
+    let path = flags.get("--head-attestation").ok_or("authority head attestation required: --head-attestation FILE (signed by the hold authority / warrantor, obtained independently of the holder)")?;
+    let entries = parse_head_entries(&read_text(path)?)?;
+    let network = expected_network(flags)?;
+    let mut prev: Option<&HeadAtt> = None;
+    for e in &entries {
+        if e.kind != kind {
+            return Err(format!("head attestation kind '{}' does not match expected '{kind}' (wrong role)", e.kind));
+        }
+        if e.network != network {
+            return Err(format!("head attestation network '{}' does not match verification network '{network}'", e.network));
+        }
+        if e.title_id != title_id {
+            return Err("head attestation title_id does not match the attested title".into());
+        }
+        if !authorities.contains(&e.signer) {
+            return Err("head attestation signer is not an independently configured authority for this role (holder/wrong-role signer rejected)".into());
+        }
+        let txid_bytes = parse_bytes32(&e.head_txid, "head_anchor_txid")?;
+        verify_head_attestation_sig(&e.signer, &e.network, &e.kind, &e.title_id, &txid_bytes, e.anchor_height, e.seq, &e.chain_hashes, &e.sig)
+            .map_err(|e2| format!("head attestation signature invalid: {e2}"))?;
+        if let Some(p) = prev {
+            if e.seq <= p.seq || e.anchor_height < p.anchor_height {
+                return Err("head attestation log is not monotonic (rollback entry)".into());
+            }
+            if !e.chain_hashes.starts_with(&p.chain_hashes) {
+                return Err("head attestation event set is not an append-only extension (fork)".into());
+            }
+        }
+        prev = Some(e);
+    }
+    let newest = entries.last().unwrap().clone();
+    if att_chain != newest.chain_hashes.as_slice() {
+        return Err("attested event set does not match the newest authority head attestation (signed hold/claim omitted, or older head replayed)".into());
+    }
+    if let Some(pin) = flags.get("--pinned-head-anchor-txid") {
+        if parse_txid_hex(pin, "--pinned-head-anchor-txid")? != newest.head_txid {
+            return Err("--pinned-head-anchor-txid does not equal the authority-attested head".into());
+        }
+    }
+    Ok(newest)
+}
+
+struct SpvOutcome {
+    anchor_height: u64,
+    confirmations: u64,
+    regtest: bool,
+}
+
+fn display_hash(internal: &[u8; 32]) -> String {
+    let mut b = *internal;
+    b.reverse();
+    hex::encode(&b)
+}
+
+fn pow_target(bits: u32) -> Option<[u8; 32]> {
+    if bits & 0x0080_0000 != 0 {
+        return None;
+    }
+    let exp = (bits >> 24) as usize;
+    let mant = bits & 0x007f_ffff;
+    if mant == 0 {
+        return None;
+    }
+    let mut target = [0u8; 32];
+    if exp <= 3 {
+        let v = mant >> (8 * (3 - exp));
+        target[29] = (v >> 16) as u8;
+        target[30] = (v >> 8) as u8;
+        target[31] = v as u8;
+    } else {
+        let shift = exp - 3;
+        if shift > 29 {
+            return None;
+        }
+        let pos = 32 - 3 - shift;
+        target[pos] = (mant >> 16) as u8;
+        target[pos + 1] = (mant >> 8) as u8;
+        target[pos + 2] = mant as u8;
+    }
+    Some(target)
+}
+
+fn header_hash(header: &[u8]) -> [u8; 32] {
+    sha256d(header)
+}
+
+/// SPV-style proof: txid Merkle branch into the anchor block header, and a
+/// PoW header chain from that block linking back to the checkpoint.
+fn verify_spv(flags: &BTreeMap<String, String>, anchor_txid: &str) -> Result<SpvOutcome, String> {
+    let regtest = spv_mode(flags)?;
+    let (checkpoint_height, checkpoint_hash) = if regtest {
+        let spec = flags.get("--spv-test-checkpoint").ok_or("--spv-mode regtest-test requires --spv-test-checkpoint HEIGHT:HASH (test-only, regtest proofs only)")?;
+        let (h, hash) = spec.split_once(':').ok_or("--spv-test-checkpoint must be HEIGHT:HASH")?;
+        (h.parse::<u64>().map_err(|_| "invalid --spv-test-checkpoint height")?, parse_txid_hex(hash, "--spv-test-checkpoint hash")?)
+    } else {
+        if flags.contains_key("--spv-test-checkpoint") {
+            return Err("--spv-test-checkpoint is impossible on the Signet path; the compiled Signet checkpoint is the only checkpoint".into());
+        }
+        (SIGNET_CHECKPOINT_HEIGHT, SIGNET_CHECKPOINT_HASH.to_string())
+    };
+    let path = flags.get("--spv-proof").ok_or("on-chain anchor proof required: --spv-proof FILE (Merkle branch + PoW header chain to the checkpoint); without it anchored status fails closed")?;
+    let j = JsonParser::parse(&read_text(path)?).map_err(|e| format!("invalid SPV proof: {e}"))?;
+    let block_height = json_u64_field(&j, "block_height")?;
+    let tx_index = json_u64_field(&j, "tx_index")?;
+    let mut headers = Vec::new();
+    for hj in j.get("headers").and_then(Json::as_arr).ok_or("SPV proof missing headers")? {
+        let raw = hex::decode(hj.as_str().ok_or("SPV headers must be hex strings")?).map_err(|_| "invalid SPV header hex")?;
+        if raw.len() != 80 {
+            return Err("SPV header must be exactly 80 bytes".into());
+        }
+        headers.push(raw);
+    }
+    if headers.is_empty() || headers.len() > 100_000 {
+        return Err("SPV proof must contain 1..=100000 headers".into());
+    }
+    let first_height = checkpoint_height.checked_add(1).ok_or("checkpoint height overflow")?;
+    if block_height < first_height {
+        return Err("SPV anchor block height is not after the checkpoint".into());
+    }
+    let anchor_idx = usize::try_from(block_height - first_height).map_err(|_| "anchor height out of range")?;
+    if anchor_idx >= headers.len() {
+        return Err("SPV header chain does not reach the anchor block height".into());
+    }
+    let tip_height = first_height + headers.len() as u64 - 1;
+    let confirmations = tip_height - block_height + 1;
+    if confirmations < MIN_CONFIRMATIONS {
+        return Err(format!("insufficient confirmations: {confirmations} < {MIN_CONFIRMATIONS}"));
+    }
+    // Header chain: linkage to checkpoint + valid PoW for every header.
+    let mut prev_display = checkpoint_hash;
+    for (i, h) in headers.iter().enumerate() {
+        let mut prev_internal = [0u8; 32];
+        prev_internal.copy_from_slice(&h[4..36]);
+        if display_hash(&prev_internal) != prev_display {
+            return Err(format!("SPV header chain does not link to the checkpoint / previous header at header {i}"));
+        }
+        let bits = u32::from_le_bytes([h[72], h[73], h[74], h[75]]);
+        let target = pow_target(bits).ok_or("SPV header has invalid nBits target")?;
+        let hash = header_hash(h);
+        let mut hash_be = hash;
+        hash_be.reverse();
+        if hash_be > target {
+            return Err(format!("SPV header {i} has insufficient proof-of-work"));
+        }
+        prev_display = display_hash(&hash);
+    }
+    // Merkle branch: leaf is the anchor txid (internal order).
+    let txid_display = hex::decode(anchor_txid).map_err(|_| "invalid anchor txid")?;
+    let mut leaf = [0u8; 32];
+    leaf.copy_from_slice(&txid_display);
+    leaf.reverse();
+    let mut cur = leaf;
+    let mut idx = tx_index;
+    for bj in j.get("merkle_branch").and_then(Json::as_arr).ok_or("SPV proof missing merkle_branch")? {
+        let sib_bytes = hex::decode(bj.as_str().ok_or("merkle_branch must be hex strings")?).map_err(|_| "invalid merkle_branch hex")?;
+        let sib: [u8; 32] = sib_bytes.try_into().map_err(|_| "merkle_branch entries must be 32 bytes")?;
+        let mut pre = Vec::with_capacity(64);
+        if idx % 2 == 0 {
+            pre.extend_from_slice(&cur);
+            pre.extend_from_slice(&sib);
+        } else {
+            pre.extend_from_slice(&sib);
+            pre.extend_from_slice(&cur);
+        }
+        cur = sha256d(&pre);
+        idx /= 2;
+    }
+    if idx != 0 {
+        return Err("SPV merkle branch does not reduce to the block root (tx index/branch mismatch)".into());
+    }
+    let anchor_header = &headers[anchor_idx];
+    let mut merkle_root = [0u8; 32];
+    merkle_root.copy_from_slice(&anchor_header[36..68]);
+    if cur != merkle_root {
+        return Err("anchor tx is not in the given block (merkle branch does not match block header)".into());
+    }
+    Ok(SpvOutcome { anchor_height: block_height, confirmations, regtest })
+}
+
+fn json_rpc_string(body: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\":\"");
+    let s = body.find(&needle)? + needle.len();
+    let e = body[s..].find('"')? + s;
+    Some(body[s..e].to_string())
+}
+
+fn json_rpc_u64(body: &str, key: &str) -> Option<u64> {
+    let needle = format!("\"{key}\":");
+    let s = body.find(&needle)? + needle.len();
+    body[s..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().ok()
+}
+
+fn signet_rpc_call(url: &str, method: &str, params_json: &str) -> Result<String, String> {
+    use std::io::{Read, Write};
+    let rest = url.strip_prefix("http://").ok_or("--signet-rpc must be an http:// URL (local node)")?;
+    let (auth, hostpath) = match rest.find('@') {
+        Some(at) => (Some(&rest[..at]), &rest[at + 1..]),
+        None => (None, rest),
+    };
+    let (hostport, _path) = match hostpath.find('/') {
+        Some(s) => (&hostpath[..s], &hostpath[s..]),
+        None => (hostpath, "/"),
+    };
+    let mut stream = std::net::TcpStream::connect(hostport).map_err(|e| format!("--signet-rpc connect failed: {e}"))?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(10))).ok();
+    let body = format!("{{\"jsonrpc\":\"1.0\",\"id\":\"home-demo\",\"method\":\"{method}\",\"params\":{params_json}}}");
+    let auth_hdr = match auth {
+        Some(a) => {
+            // Basic auth without an external base64 crate: node URLs in
+            // tests use user:pass; encode via a tiny local encoder.
+            let mut enc = String::new();
+            const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let bytes = a.as_bytes();
+            for chunk in bytes.chunks(3) {
+                let n = chunk.iter().fold(0u32, |acc, &b| (acc << 8) | b as u32) << (8 * (3 - chunk.len()));
+                enc.push(B64[(n >> 18) as usize & 63] as char);
+                enc.push(B64[(n >> 12) as usize & 63] as char);
+                enc.push(if chunk.len() > 1 { B64[(n >> 6) as usize & 63] as char } else { '=' });
+                enc.push(if chunk.len() > 2 { B64[n as usize & 63] as char } else { '=' });
+            }
+            format!("Authorization: Basic {enc}\r\n")
+        }
+        None => String::new(),
+    };
+    let req = format!("POST / HTTP/1.1\r\nHost: {hostport}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{auth_hdr}Connection: close\r\n\r\n{body}", body.len());
+    stream.write_all(req.as_bytes()).map_err(|e| format!("--signet-rpc write failed: {e}"))?;
+    let mut resp = String::new();
+    stream.take(1_048_576).read_to_string(&mut resp).map_err(|e| format!("--signet-rpc read failed: {e}"))?;
+    if resp.contains("\"error\":{") {
+        return Err(format!("--signet-rpc {method} returned an error"));
+    }
+    Ok(resp)
+}
+
+/// Optional node confirmation in addition to (never instead of) SPV.
+fn verify_signet_rpc(flags: &BTreeMap<String, String>, txid: &str, anchor_height: u64) -> Result<(), String> {
+    let url = match flags.get("--signet-rpc") {
+        Some(u) => u,
+        None => return Ok(()),
+    };
+    let raw = signet_rpc_call(url, "getrawtransaction", &format!("[\"{txid}\",true]"))?;
+    if json_rpc_string(&raw, "txid").as_deref() != Some(txid) {
+        return Err("--signet-rpc getrawtransaction does not confirm the anchor txid".into());
+    }
+    let confs = json_rpc_u64(&raw, "confirmations").ok_or("--signet-rpc getrawtransaction has no confirmations")?;
+    if confs < MIN_CONFIRMATIONS {
+        return Err("--signet-rpc anchor has insufficient confirmations".into());
+    }
+    let blockhash = json_rpc_string(&raw, "blockhash").ok_or("--signet-rpc getrawtransaction has no blockhash")?;
+    let hdr = signet_rpc_call(url, "getblockheader", &format!("[\"{blockhash}\"]"))?;
+    if json_rpc_u64(&hdr, "height") != Some(anchor_height) {
+        return Err("--signet-rpc getblockheader height does not match the attested anchor height".into());
+    }
+    let proof = signet_rpc_call(url, "gettxoutproof", &format!("[[\"{txid}\"],\"{blockhash}\"]"))?;
+    let result = json_rpc_string(&proof, "result").ok_or("--signet-rpc gettxoutproof has no result")?;
+    if result.len() < 64 || !result.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("--signet-rpc gettxoutproof did not return a merkle proof".into());
+    }
+    Ok(())
+}
+
+struct TrustedAnchor {
+    evidence: AnchorEvidence,
+    head: HeadAtt,
+    spv: SpvOutcome,
+}
+
+/// Full trusted-anchor pipeline: authority head -> tx bytes -> SPV (+RPC)
+/// -> mandatory append-only anchor chain. Bare payloads fail closed.
+fn parse_trusted_anchor(
+    flags: &BTreeMap<String, String>,
+    kind: &str,
+    title_id: &str,
+    att_chain: &[String],
+    authorities: &[[u8; 33]],
+    profile: &str,
+) -> Result<TrustedAnchor, String> {
+    if flags.contains_key("--anchor-payload") || flags.contains_key("--op-return") {
+        return Err("a payload/OP_RETURN minted from the same local file is not trusted evidence; supply --anchor-tx with an authority --head-attestation and --spv-proof".into());
+    }
+    let head = verify_head(flags, kind, title_id, att_chain, authorities)?;
+    let tx_hex = flags.get("--anchor-tx").ok_or("trusted anchor evidence required: --anchor-tx HEX --anchor-txid HEX --head-attestation FILE --spv-proof FILE --anchor-chain FILE")?;
+    let txid = parse_txid_hex(flags.get("--anchor-txid").ok_or("missing --anchor-txid")?, "--anchor-txid")?;
+    if txid != head.head_txid {
+        return Err("anchor txid does not match the authority-attested head anchor txid (holder-supplied head rejected)".into());
+    }
+    let raw = hex::decode(tx_hex.trim()).map_err(|_| "invalid --anchor-tx hex".to_string())?;
+    let evidence = anchor_from_tx_bytes(&raw, &txid)?;
+    let spv = verify_spv(flags, &txid)?;
+    if spv.anchor_height != head.anchor_height {
+        return Err("SPV anchor block height does not match the authority-attested head height".into());
+    }
+    verify_signet_rpc(flags, &txid, head.anchor_height)?;
+    verify_anchor_chain(flags, att_chain, profile, &evidence)?;
+    Ok(TrustedAnchor { evidence, head, spv })
 }
 
 /// Fundless, never-broadcast regtest test transaction carrying `anchor`.
+/// Its single input references a synthetic non-null prevout (a real anchor
+/// must spend a real UTXO; null-prevout txs are rejected by verification).
 fn dummy_anchor_tx(anchor: &DuctorL1Anchor) -> Result<(String, String), String> {
     let script = anchor.to_op_return_script().map_err(|e| e.to_string())?;
     let tx = Transaction {
         version: 2,
-        inputs: vec![TxIn { previous_output: OutPoint { txid: [0u8; 32], vout: u32::MAX }, script_sig: Vec::new(), sequence: 0xffff_ffff, witness: Vec::new() }],
+        inputs: vec![TxIn { previous_output: OutPoint { txid: sha256(b"mastercoin-home-demo regtest anchor funding (never broadcast)"), vout: 0 }, script_sig: Vec::new(), sequence: 0xffff_ffff, witness: Vec::new() }],
         outputs: vec![TxOut { value: 0, script_pubkey: script }],
         lock_time: 0,
     };
     Ok((hex::encode(&tx.serialize()), tx.txid_hex()))
 }
 
-/// Verify an `--anchor-chain FILE` from pinned genesis to pinned head.
+/// Verify the mandatory `--anchor-chain FILE` from pinned genesis to the
+/// authority-attested head. There is no single-anchor fallback on the
+/// default verify / title-transfer paths.
 fn verify_anchor_chain(
     flags: &BTreeMap<String, String>,
     att_chain: &[String],
     profile: &str,
     head: &AnchorEvidence,
 ) -> Result<(), String> {
-    let path = match flags.get("--anchor-chain") {
-        Some(p) => p,
-        None => {
-            // Single-anchor case: head commits directly to the full chain,
-            // optionally via its declared previous-anchor link.
-            return check_anchor(&head.anchor, att_chain, prev_txid_flag(flags)?.as_deref(), profile);
-        }
-    };
+    let path = flags.get("--anchor-chain").ok_or("append-only anchor chain required: --anchor-chain FILE --pinned-genesis-anchor-txid HEX (mandatory on verify and title-transfer)")?;
     let genesis_pin = parse_txid_hex(flags.get("--pinned-genesis-anchor-txid").ok_or("--anchor-chain requires --pinned-genesis-anchor-txid")?, "--pinned-genesis-anchor-txid")?;
     let text = read_text(path)?;
     let j = JsonParser::parse(&text).map_err(|e| format!("invalid anchor chain: {e}"))?;
@@ -1278,7 +1671,7 @@ fn cmd_vault_create(args: &[String]) -> Result<(), String> {
 fn cmd_title_transfer(args: &[String]) -> Result<(), String> {
     let flags = parse_flags(
         args,
-        &["--vault", "--controller-key", "--new-controller", "--price", "--sale-unix", "--anchor-payload", "--op-return", "--anchor-tx", "--anchor-txid", "--pinned-head-anchor-txid", "--anchor-prev-txid", "--expected-hold-authorities"],
+        &["--vault", "--controller-key", "--new-controller", "--price", "--sale-unix", "--anchor-payload", "--op-return", "--anchor-tx", "--anchor-txid", "--pinned-head-anchor-txid", "--head-attestation", "--spv-proof", "--spv-mode", "--spv-test-checkpoint", "--signet-rpc", "--anchor-chain", "--pinned-genesis-anchor-txid", "--expected-hold-authorities"],
     )?;
     let path = req(&flags, "--vault")?;
     let mut st = load_vault(path)?;
@@ -1296,11 +1689,11 @@ fn cmd_title_transfer(args: &[String]) -> Result<(), String> {
     if expected_auth != st.hold_authorities {
         return Err("vault hold_authorities do not match independently configured --expected-hold-authorities".into());
     }
-    // Fail closed without trusted, current Signet anchor evidence: a
-    // payload minted from this same vault file is never proof.
-    let evidence = parse_anchor_evidence(&flags)?;
+    // Fail closed without an authority-attested, SPV-proven current head
+    // and the mandatory append-only anchor chain: a payload minted from
+    // this same vault file, or a holder-supplied head txid, is never proof.
     let recomputed = st.recompute_chain()?;
-    check_anchor(&evidence.anchor, &recomputed, prev_txid_flag(&flags)?.as_deref(), TITLE_DCAN_PROFILE)
+    let _trusted = parse_trusted_anchor(&flags, "title", &st.vault_id, &recomputed, &expected_auth, TITLE_DCAN_PROFILE)
         .map_err(|e| format!("title transfer refused: {e}"))?;
     let seller_sk = load_secret_key(req(&flags, "--controller-key")?)?;
     let new_controller = parse_pubkey(req(&flags, "--new-controller")?, "--new-controller")?;
@@ -1363,6 +1756,70 @@ fn cmd_title_hold(args: &[String]) -> Result<(), String> {
     st.refresh_chain()?;
     save_vault(path, &st)?;
     println!("{{\"status\":\"legal_hold_placed\",\"hold_id\":{}}}", q(req(&flags, "--hold-id")?));
+    Ok(())
+}
+
+/// Authority-only: append a signed head attestation binding the current
+/// state's full event set to a head anchor txid + height. The signer must
+/// be a configured hold authority (vault) or warrantor/issuer (passport);
+/// the holder/controller key is refused unless it holds that role.
+fn cmd_head_attest(args: &[String]) -> Result<(), String> {
+    let flags = parse_flags(args, &["--vault", "--passport", "--authority-key", "--head-anchor-txid", "--anchor-height", "--seq", "--out", "--network"])?;
+    let (kind, title_id, chain_hashes) = match (flags.get("--vault"), flags.get("--passport")) {
+        (Some(vp), None) => {
+            let st = load_vault(vp)?;
+            validate_vault_chain(&st)?;
+            let sk = load_secret_key(req(&flags, "--authority-key")?)?;
+            if !st.hold_authorities.contains(&sk.compressed_pubkey()) {
+                return Err("head attestation signer is not a configured hold authority for this vault (holder key refused)".into());
+            }
+            ("title", st.vault_id.clone(), st.chain_hashes.clone())
+        }
+        (None, Some(pp)) => {
+            let st = load_passport(pp)?;
+            let sk = load_secret_key(req(&flags, "--authority-key")?)?;
+            if !st.passport.warranties.values().any(|w| w.issuer_pubkey == sk.compressed_pubkey()) {
+                return Err("head attestation signer is not a warrantor/issuer for this passport (holder key refused)".into());
+            }
+            ("warranty", st.passport.property_vault_id.clone(), st.passport.chain_hashes.clone())
+        }
+        _ => return Err("specify exactly one of --vault or --passport".into()),
+    };
+    let authority_sk = load_secret_key(req(&flags, "--authority-key")?)?;
+    let network = flags.get("--network").map(String::as_str).unwrap_or("signet");
+    if !matches!(network, "signet" | "regtest") {
+        return Err("invalid --network (signet|regtest)".into());
+    }
+    let head_txid = parse_txid_hex(req(&flags, "--head-anchor-txid")?, "--head-anchor-txid")?;
+    let txid_bytes = parse_bytes32(&head_txid, "--head-anchor-txid")?;
+    let anchor_height = req_u64(&flags, "--anchor-height")?;
+    let seq = req_u64(&flags, "--seq")?;
+    if seq == 0 {
+        return Err("--seq must be > 0".into());
+    }
+    let (_d, sig) = sign_head_attestation(&authority_sk, network, kind, &title_id, &txid_bytes, anchor_height, seq, &chain_hashes);
+    let entry = HeadAtt { kind: kind.to_string(), network: network.to_string(), title_id, head_txid: head_txid.clone(), anchor_height, seq, chain_hashes, signer: authority_sk.compressed_pubkey(), sig };
+    let out = req(&flags, "--out")?;
+    let mut entries: Vec<HeadAtt> = if Path::new(out).exists() {
+        parse_head_entries(&read_text(out)?)?
+    } else {
+        Vec::new()
+    };
+    if let Some(last) = entries.last() {
+        if entry.seq <= last.seq || entry.anchor_height < last.anchor_height {
+            return Err("head attestation seq/height must increase monotonically (rollback refused at creation)".into());
+        }
+        if !entry.chain_hashes.starts_with(&last.chain_hashes) {
+            return Err("head attestation event set must extend the previous attested set".into());
+        }
+        if entry.title_id != last.title_id || entry.kind != last.kind || entry.network != last.network {
+            return Err("head attestation log cannot change title/kind/network".into());
+        }
+    }
+    entries.push(entry);
+    let body = entries.iter().map(head_entry_to_json).collect::<Vec<_>>().join(",");
+    write_file(out, &format!("[{body}]\n"))?;
+    println!("{{\"status\":\"head_attested\",\"head_anchor_txid\":{},\"anchor_height\":{},\"seq\":{}}}", q(&head_txid), anchor_height, seq);
     Ok(())
 }
 
@@ -1653,7 +2110,7 @@ fn cmd_export(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_verify(args: &[String]) -> Result<(), String> {
-    let flags = parse_flags(args, &["--attestation", "--op-return", "--anchor-tx", "--anchor-payload", "--anchor-txid", "--pinned-head-anchor-txid", "--anchor-prev-txid", "--expected-warrantor-pubkeys"])?;
+    let flags = parse_flags(args, &["--attestation", "--op-return", "--anchor-tx", "--anchor-payload", "--anchor-txid", "--pinned-head-anchor-txid", "--head-attestation", "--spv-proof", "--spv-mode", "--spv-test-checkpoint", "--signet-rpc", "--anchor-chain", "--pinned-genesis-anchor-txid", "--expected-warrantor-pubkeys"])?;
     let text = read_text(req(&flags, "--attestation")?)?;
     let att = attestation_from_json(&text)?;
     // Warrantor keys pinned independently; substituted holder keys fail.
@@ -1666,20 +2123,17 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
             return Err(format!("warranty '{}' issuer is not an independently configured warrantor", w.warranty_id));
         }
     }
-    let evidence = parse_anchor_evidence(&flags)?;
     att.verify(None).map_err(|e| format!("verification failed: {e}"))?;
-    // Warranty anchors use the same append-only check; anchor-chain files
-    // are title-scoped, so a prev link is declared with --anchor-prev-txid.
-    check_anchor(&evidence.anchor, &att.chain_hashes, prev_txid_flag(&flags)?.as_deref(), WARRANTY_PASSPORT_DCAN_PROFILE)
+    let trusted = parse_trusted_anchor(&flags, "warranty", &att.property_ref, &att.chain_hashes, &warrantors, WARRANTY_PASSPORT_DCAN_PROFILE)
         .map_err(|e| format!("verification failed: {e}"))?;
-    println!("{{\"status\":\"verified\",\"property_ref\":{},\"warranties\":{},\"transfers\":{},\"anchored\":true,\"anchor_txid\":{}}}", q(&att.property_ref), att.warranties.len(), att.transfers.len(), q(&evidence.txid));
+    println!("{{\"status\":\"verified\",\"property_ref\":{},\"warranties\":{},\"transfers\":{},\"anchor_txid\":{},\"head_seq\":{},\"anchor_height\":{},\"confirmations\":{},\"signet_anchored\":{},\"regtest_anchored\":{}}}", q(&att.property_ref), att.warranties.len(), att.transfers.len(), q(&trusted.evidence.txid), trusted.head.seq, trusted.spv.anchor_height, trusted.spv.confirmations, !trusted.spv.regtest, trusted.spv.regtest);
     Ok(())
 }
 
 fn cmd_verify_title(args: &[String]) -> Result<(), String> {
     let flags = parse_flags(
         args,
-        &["--attestation", "--op-return", "--anchor-tx", "--anchor-payload", "--anchor-txid", "--pinned-head-anchor-txid", "--anchor-prev-txid", "--anchor-chain", "--pinned-genesis-anchor-txid", "--expected-genesis-pubkey", "--expected-property-ref", "--expected-hold-authorities"],
+        &["--attestation", "--op-return", "--anchor-tx", "--anchor-payload", "--anchor-txid", "--pinned-head-anchor-txid", "--head-attestation", "--spv-proof", "--spv-mode", "--spv-test-checkpoint", "--signet-rpc", "--anchor-chain", "--pinned-genesis-anchor-txid", "--expected-genesis-pubkey", "--expected-property-ref", "--expected-hold-authorities"],
     )?;
     let text = read_text(req(&flags, "--attestation")?)?;
     let att = title_from_json(&text)?;
@@ -1702,18 +2156,22 @@ fn cmd_verify_title(args: &[String]) -> Result<(), String> {
     if expected_auth != att.hold_authorities {
         return Err("hold_authorities do not match independently configured --expected-hold-authorities".into());
     }
-    let evidence = parse_anchor_evidence(&flags)?;
     att.verify(None).map_err(|e| format!("title verification failed: {e}"))?;
-    verify_anchor_chain(&flags, &att.chain_hashes, TITLE_DCAN_PROFILE, &evidence)
+    let trusted = parse_trusted_anchor(&flags, "title", &att.property_ref, &att.chain_hashes, &expected_auth, TITLE_DCAN_PROFILE)
         .map_err(|e| format!("title verification failed: {e}"))?;
     println!(
-        "{{\"status\":\"verified\",\"kind\":\"title\",\"property_ref\":{},\"genesis_controller_pubkey\":{},\"controller_pubkey\":{},\"transfer_count\":{},\"legal_hold\":{},\"anchored\":true,\"anchor_txid\":{}}}",
+        "{{\"status\":\"verified\",\"kind\":\"title\",\"property_ref\":{},\"genesis_controller_pubkey\":{},\"controller_pubkey\":{},\"transfer_count\":{},\"legal_hold\":{},\"signet_anchored\":{},\"regtest_anchored\":{},\"anchor_height\":{},\"confirmations\":{},\"head_seq\":{},\"anchor_txid\":{}}}",
         q(&att.property_ref),
         q(&hex::encode(&(att.genesis_controller_pubkey))),
         q(&hex::encode(&(att.controller_pubkey))),
         att.transfer_count,
         att.legal_hold,
-        q(&evidence.txid),
+        !trusted.spv.regtest,
+        trusted.spv.regtest,
+        trusted.spv.anchor_height,
+        trusted.spv.confirmations,
+        trusted.head.seq,
+        q(&trusted.evidence.txid),
     );
     Ok(())
 }

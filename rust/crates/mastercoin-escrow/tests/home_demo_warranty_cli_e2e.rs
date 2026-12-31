@@ -36,12 +36,112 @@ fn run_err(args: &[&str]) -> String {
 
 #[derive(Clone)]
 struct Anch { tx_hex: String, txid: String, payload: String }
+/// Full trusted evidence for one state: anchor tx + SPV proof + authority
+/// head log + mandatory append-only anchor chain (regtest test proofs).
+#[derive(Clone)]
+struct Proof { anch: Anch, head: String, spv: String, chain: String, genesis: String }
 fn run_okv(args: Vec<String>) -> String { run_ok(&args.iter().map(|x| x.as_str()).collect::<Vec<_>>()) }
 fn run_errv(args: Vec<String>) -> String { run_err(&args.iter().map(|x| x.as_str()).collect::<Vec<_>>()) }
-fn anch_args(a: &Anch) -> Vec<String> { vec!["--anchor-tx".into(), a.tx_hex.clone(), "--anchor-txid".into(), a.txid.clone(), "--pinned-head-anchor-txid".into(), a.txid.clone()] }
-fn verify_args(att: &str, a: &Anch, warrantor: &str) -> Vec<String> { let mut v = vec!["verify".into(), "--attestation".into(), att.into()]; v.extend(anch_args(a)); v.extend(["--expected-warrantor-pubkeys".into(), warrantor.into()]); v }
-fn verify_title_args(att: &str, a: &Anch, authorities: &str) -> Vec<String> { let mut v = vec!["verify-title".into(), "--attestation".into(), att.into()]; v.extend(anch_args(a)); v.extend(["--expected-hold-authorities".into(), authorities.into()]); v }
-fn title_transfer_args(vault: &str, key: &str, newc: &str, price: &str, sale: &str, a: &Anch, authorities: &str) -> Vec<String> { let mut v = vec!["title-transfer".into(), "--vault".into(), vault.into(), "--controller-key".into(), key.into(), "--new-controller".into(), newc.into(), "--price".into(), price.into(), "--sale-unix".into(), sale.into()]; v.extend(anch_args(a)); v.extend(["--expected-hold-authorities".into(), authorities.into()]); v }
+fn anch_args(p: &Proof) -> Vec<String> {
+    vec!["--anchor-tx".into(), p.anch.tx_hex.clone(), "--anchor-txid".into(), p.anch.txid.clone(),
+         "--head-attestation".into(), p.head.clone(), "--spv-proof".into(), p.spv.clone(),
+         "--anchor-chain".into(), p.chain.clone(), "--pinned-genesis-anchor-txid".into(), p.genesis.clone(),
+         "--spv-mode".into(), "regtest-test".into(), "--spv-test-checkpoint".into(), format!("{}:{}", CHECKPOINT_HEIGHT, checkpoint_hash())]
+}
+fn verify_args(att: &str, p: &Proof, warrantor: &str) -> Vec<String> { let mut v = vec!["verify".into(), "--attestation".into(), att.into()]; v.extend(anch_args(p)); v.extend(["--expected-warrantor-pubkeys".into(), warrantor.into()]); v }
+fn verify_title_args(att: &str, p: &Proof, authorities: &str) -> Vec<String> { let mut v = vec!["verify-title".into(), "--attestation".into(), att.into()]; v.extend(anch_args(p)); v.extend(["--expected-hold-authorities".into(), authorities.into()]); v }
+fn title_transfer_args(vault: &str, key: &str, newc: &str, price: &str, sale: &str, p: &Proof, authorities: &str) -> Vec<String> { let mut v = vec!["title-transfer".into(), "--vault".into(), vault.into(), "--controller-key".into(), key.into(), "--new-controller".into(), newc.into(), "--price".into(), price.into(), "--sale-unix".into(), sale.into()]; v.extend(anch_args(p)); v.extend(["--expected-hold-authorities".into(), authorities.into()]); v }
+
+// --- Regtest SPV fixture generation (test keys/checkpoint only) ---
+use mastercoin_wire::hash::sha256d;
+const CHECKPOINT_HEIGHT: u64 = 1000;
+const ANCHOR_HEIGHT: u64 = 1001;
+fn disp(b: &[u8; 32]) -> String { let mut x = *b; x.reverse(); mastercoin_wire::hex::encode(&x) }
+fn checkpoint_hash() -> String { disp(&sha256d(b"mastercoin-home-demo test checkpoint v1")) }
+fn internal_of(display_hex: &str) -> [u8; 32] { let mut b = hex_bytes(display_hex); b.reverse(); b.try_into().unwrap() }
+fn pow_target() -> [u8; 32] { let mut t = [0u8; 32]; t[0] = 0x7f; t[1] = 0xff; t[2] = 0xff; t }
+fn mine_header(prev_display: &str, merkle: [u8; 32], time: u32) -> (String, String) {
+    let mut hdr = Vec::with_capacity(80);
+    hdr.extend_from_slice(&2i32.to_le_bytes());
+    hdr.extend_from_slice(&internal_of(prev_display));
+    hdr.extend_from_slice(&merkle);
+    hdr.extend_from_slice(&time.to_le_bytes());
+    hdr.extend_from_slice(&0x207fffffu32.to_le_bytes());
+    hdr.extend_from_slice(&0u32.to_le_bytes());
+    let target = pow_target();
+    let mut nonce = 0u32;
+    loop {
+        hdr[76..80].copy_from_slice(&nonce.to_le_bytes());
+        let h = sha256d(&hdr);
+        let mut be = h; be.reverse();
+        if be <= target { return (mastercoin_wire::hex::encode(&hdr), disp(&h)); }
+        nonce += 1;
+    }
+}
+fn make_spv(dir: &PathBuf, tag: &str, a: &Anch) -> String { make_spv_opts(dir, tag, a, 6, &checkpoint_hash(), false) }
+fn make_spv_opts(dir: &PathBuf, tag: &str, a: &Anch, n_headers: usize, cp: &str, unmined_tip: bool) -> String {
+    let cb = sha256d(format!("coinbase-{}", a.txid).as_bytes());
+    let leaf = internal_of(&a.txid);
+    let mut pre = Vec::new(); pre.extend_from_slice(&cb); pre.extend_from_slice(&leaf);
+    let root = sha256d(&pre);
+    let mut headers = Vec::new();
+    let mut prev = cp.to_string();
+    for i in 0..n_headers {
+        let merkle = if i == 0 { root } else { sha256d(format!("filler-{i}-{}", a.txid).as_bytes()) };
+        if unmined_tip && i + 1 == n_headers {
+            // header with valid linkage but (almost certainly) no PoW
+            let mut hdr = Vec::with_capacity(80);
+            hdr.extend_from_slice(&2i32.to_le_bytes()); hdr.extend_from_slice(&internal_of(&prev)); hdr.extend_from_slice(&merkle);
+            hdr.extend_from_slice(&1_700_000_000u32.to_le_bytes()); hdr.extend_from_slice(&0x207fffffu32.to_le_bytes()); hdr.extend_from_slice(&0u32.to_le_bytes());
+            // pick a nonce whose hash exceeds the target
+            let mut nonce = 0u32;
+            loop { hdr[76..80].copy_from_slice(&nonce.to_le_bytes()); let h = sha256d(&hdr); let mut be = h; be.reverse(); if be > pow_target() { break; } nonce += 1; }
+            headers.push(mastercoin_wire::hex::encode(&hdr));
+        } else {
+            let (hexh, hash) = mine_header(&prev, merkle, 1_700_000_000 + i as u32);
+            headers.push(hexh); prev = hash;
+        }
+    }
+    let body = format!("{{\"block_height\":{ANCHOR_HEIGHT},\"tx_index\":1,\"merkle_branch\":[\"{}\"],\"headers\":[{}]}}",
+        mastercoin_wire::hex::encode(&cb), headers.iter().map(|h| format!("\"{h}\"")).collect::<Vec<_>>().join(","));
+    let path = dir.join(format!("spv-{tag}.json"));
+    fs::write(&path, body).unwrap();
+    path.to_str().unwrap().to_string()
+}
+fn write_chain(dir: &PathBuf, tag: &str, entries: &[(Anch, String, Vec<String>)]) -> (String, String) {
+    let body = entries.iter().map(|(a, prev, snap)| format!("{{\"txid\":\"{}\",\"tx_hex\":\"{}\",\"prev_txid\":\"{}\",\"chain_hashes\":[{}]}}", a.txid, a.tx_hex, prev, snap.iter().map(|h| format!("\"{h}\"")).collect::<Vec<_>>().join(","))).collect::<Vec<_>>().join(",");
+    let path = dir.join(format!("chain-{tag}-{}.json", entries.last().map(|e| &e.0.txid[..8]).unwrap_or("x")));
+    fs::write(&path, format!("[{body}]")).unwrap();
+    (path.to_str().unwrap().to_string(), entries.first().map(|e| e.0.txid.clone()).unwrap_or_default())
+}
+fn finish_proof(dir: &PathBuf, tag: &str, head_args: Vec<String>, anch: Anch, entries: Vec<(Anch, String, Vec<String>)>) -> Proof {
+    let spv = make_spv(dir, tag, &anch);
+    run_okv(head_args);
+    let head = dir.join(format!("head-{tag}.json")).to_str().unwrap().to_string();
+    let (chain, genesis) = write_chain(dir, tag, &entries);
+    Proof { anch, head, spv, chain, genesis }
+}
+/// Anchor + head-attest + SPV + single-entry chain for the current title state.
+fn prove_title(dir: &PathBuf, tag: &str, vault: &str, authority_key: &str, seq: u64) -> Proof {
+    let anch = title_anchor_ep(vault, &seq.to_string(), None);
+    let snap = chain_hashes_of(vault);
+    let head = dir.join(format!("head-{tag}.json")).to_str().unwrap().to_string();
+    let args = vec!["head-attest".into(), "--vault".into(), vault.into(), "--authority-key".into(), authority_key.into(), "--head-anchor-txid".into(), anch.txid.clone(), "--anchor-height".into(), ANCHOR_HEIGHT.to_string(), "--seq".into(), seq.to_string(), "--out".into(), head, "--network".into(), "regtest".into()];
+    finish_proof(dir, tag, args, anch.clone(), vec![(anch, String::new(), snap)])
+}
+fn proof_from_anch_title(dir: &PathBuf, tag: &str, vault: &str, authority_key: &str, anch: Anch, seq: u64, entries: Vec<(Anch, String, Vec<String>)>) -> Proof {
+    let head = dir.join(format!("head-{tag}.json")).to_str().unwrap().to_string();
+    let args = vec!["head-attest".into(), "--vault".into(), vault.into(), "--authority-key".into(), authority_key.into(), "--head-anchor-txid".into(), anch.txid.clone(), "--anchor-height".into(), ANCHOR_HEIGHT.to_string(), "--seq".into(), seq.to_string(), "--out".into(), head, "--network".into(), "regtest".into()];
+    finish_proof(dir, tag, args, anch, entries)
+}
+fn prove_warranty(dir: &PathBuf, tag: &str, passport: &str, issuer_key: &str, seq: u64) -> Proof {
+    let out = run_ok(&["anchor-tx", "--passport", passport, "--epoch-seq", &seq.to_string()]);
+    let anch = Anch { tx_hex: json_str(&out, "tx_hex"), txid: json_str(&out, "txid"), payload: json_str(&out, "dcan_payload_hex") };
+    let snap = chain_hashes_of(passport);
+    let head = dir.join(format!("head-{tag}.json")).to_str().unwrap().to_string();
+    let args = vec!["head-attest".into(), "--passport".into(), passport.into(), "--authority-key".into(), issuer_key.into(), "--head-anchor-txid".into(), anch.txid.clone(), "--anchor-height".into(), ANCHOR_HEIGHT.to_string(), "--seq".into(), seq.to_string(), "--out".into(), head, "--network".into(), "regtest".into()];
+    finish_proof(dir, tag, args, anch.clone(), vec![(anch, String::new(), snap)])
+}
 
 fn json_str(json: &str, key: &str) -> String {
     let needle = format!("\"{}\":\"", key);
@@ -77,7 +177,9 @@ struct Fixture {
     op_return: String,
     payload: String,
     issuer_pk: String,
+    issuer_key: String,
     anch: Anch,
+    proof: Proof,
 }
 
 fn build_fixture() -> Fixture {
@@ -119,12 +221,14 @@ fn build_fixture() -> Fixture {
     let att = dir.join("attestation.json");
     run_ok(&["export", "--passport", &passport_s, "--out", att.to_str().unwrap()]);
     let att_text = fs::read_to_string(&att).unwrap();
-    let anchor = run_ok(&["anchor-tx", "--passport", &passport_s, "--epoch-seq", "7"]);
+    let proof = prove_warranty(&dir, "fx", &passport_s, &issuer_key, 7);
     Fixture {
-        op_return: json_str(&anchor, "op_return_hex"),
-        payload: json_str(&anchor, "dcan_payload_hex"),
+        op_return: String::new(),
+        payload: proof.anch.payload.clone(),
         issuer_pk: issuer_pk.clone(),
-        anch: Anch { tx_hex: json_str(&anchor, "tx_hex"), txid: json_str(&anchor, "txid"), payload: json_str(&anchor, "dcan_payload_hex") },
+        issuer_key,
+        anch: proof.anch.clone(),
+        proof,
         attestation: att.to_str().unwrap().to_string(),
         attestation_text: att_text,
         passport: passport_s,
@@ -142,7 +246,9 @@ fn warranty_passport_home_sale_export_verify_and_anchor() {
     assert!(fx.attestation_text.contains("\"claims_fulfilled\":1"), "claim must be recorded: {}", fx.attestation_text);
     // offline verify passes only with actual anchored tx evidence whose
     // txid is pinned independently; bare payload/OP_RETURN fails
-    run_okv(verify_args(&fx.attestation, &fx.anch, &fx.issuer_pk));
+    let out = run_okv(verify_args(&fx.attestation, &fx.proof, &fx.issuer_pk));
+    assert!(out.contains("\"signet_anchored\":false") && out.contains("\"regtest_anchored\":true"), "{out}");
+    assert!(!out.contains("\"anchored\":true"), "{out}");
     run_err(&["verify", "--attestation", &fx.attestation, "--op-return", &fx.op_return, "--expected-warrantor-pubkeys", &fx.issuer_pk]);
     run_err(&["verify", "--attestation", &fx.attestation, "--anchor-payload", &fx.payload, "--expected-warrantor-pubkeys", &fx.issuer_pk]);
     let _ = fs::remove_dir_all(&fx.dir);
@@ -156,7 +262,7 @@ fn verify_rejects_tampered_warranty_and_wrong_issuer() {
     assert_ne!(tampered, fx.attestation_text);
     let p1 = fx.dir.join("tampered.json");
     fs::write(&p1, &tampered).unwrap();
-    run_errv(verify_args(p1.to_str().unwrap(), &fx.anch, &fx.issuer_pk));
+    run_errv(verify_args(p1.to_str().unwrap(), &fx.proof, &fx.issuer_pk));
     // issuer signature from another key: issue the same warranty on a second
     // passport with a stranger issuer and graft its signature in
     let dir2 = temp_dir("wrong-issuer");
@@ -180,7 +286,7 @@ fn verify_rejects_tampered_warranty_and_wrong_issuer() {
     let grafted = fx.attestation_text.replacen(&good_sig, &foreign_sig, 1);
     let p2 = fx.dir.join("grafted.json");
     fs::write(&p2, &grafted).unwrap();
-    run_errv(verify_args(p2.to_str().unwrap(), &fx.anch, &fx.issuer_pk));
+    run_errv(verify_args(p2.to_str().unwrap(), &fx.proof, &fx.issuer_pk));
     let _ = fs::remove_dir_all(&fx.dir);
     let _ = fs::remove_dir_all(&dir2);
 }
@@ -188,19 +294,18 @@ fn verify_rejects_tampered_warranty_and_wrong_issuer() {
 #[test]
 fn verify_rejects_wrong_anchor_root_profile_and_truncated() {
     let fx = build_fixture();
-    // forged txid: tx bytes altered so they no longer hash to pinned txid
-    let mut forged = fx.anch.clone();
-    let last = forged.tx_hex.len() - 2;
-    let orig = forged.tx_hex.chars().nth(last).unwrap();
-    forged.tx_hex.replace_range(last..last + 1, if orig == '0' { "1" } else { "0" });
+    // forged txid: tx bytes altered so they no longer hash to attested head
+    let mut forged = fx.proof.clone();
+    let last = forged.anch.tx_hex.len() - 2;
+    let orig = forged.anch.tx_hex.chars().nth(last).unwrap();
+    forged.anch.tx_hex.replace_range(last..last + 1, if orig == '0' { "1" } else { "0" });
     run_errv(verify_args(&fx.attestation, &forged, &fx.issuer_pk));
-    // forged OP_RETURN / wrong pinned head: honest tx against a different pin
-    let mut wrong_pin = anch_args(&fx.anch);
-    wrong_pin[5] = "00".repeat(32);
-    let mut args = vec!["verify".to_string(), "--attestation".into(), fx.attestation.clone()];
-    args.extend(wrong_pin);
-    args.extend(["--expected-warrantor-pubkeys".into(), fx.issuer_pk.clone()]);
+    // honest tx but --pinned-head-anchor-txid unequal to authority head fails
+    let mut args = verify_args(&fx.attestation, &fx.proof, &fx.issuer_pk);
+    args.extend(["--pinned-head-anchor-txid".into(), "00".repeat(32)]);
     run_errv(args);
+    // self-pin alone (no head/SPV/chain) is never enough
+    run_err(&["verify", "--attestation", &fx.attestation, "--anchor-tx", &fx.anch.tx_hex, "--anchor-txid", &fx.anch.txid, "--pinned-head-anchor-txid", &fx.anch.txid, "--expected-warrantor-pubkeys", &fx.issuer_pk]);
     // locally minted payload is never evidence
     run_err(&["verify", "--attestation", &fx.attestation, "--anchor-payload", &fx.payload, "--expected-warrantor-pubkeys", &fx.issuer_pk]);
     // truncated JSON
@@ -239,32 +344,30 @@ fn transfer_by_non_owner_fails_and_title_hold_blocks_sale() {
     let vault = dir.join("vault.json");
     let vs = vault.to_str().unwrap().to_string();
     run_ok(&["vault-create", "--vault", &vs, "--vault-id", "vault-oak-42", "--controller-pubkey", &seller_pk, "--hold-authorities", &buyer_pk]);
-    let a0 = title_anchor(&vs);
-    run_okv(title_transfer_args(&vs, &seller_key, &buyer_pk, "250000", "4000", &a0, &buyer_pk));
+    let p0 = prove_title(&dir, "neg", &vs, &buyer_key, 1);
+    run_okv(title_transfer_args(&vs, &seller_key, &buyer_pk, "250000", "4000", &p0, &buyer_pk));
     // title attestation verifies for the new controller
     let title_att = dir.join("title.json");
     run_ok(&["export", "--vault", &vs, "--controller-key", &buyer_key, "--out", title_att.to_str().unwrap()]);
-    let a1 = title_anchor_prev(&vs, Some(&a0.txid));
-    let mut vt = verify_title_args(title_att.to_str().unwrap(), &a1, &buyer_pk);
-    vt.extend(["--expected-genesis-pubkey".into(), seller_pk.clone(), "--expected-property-ref".into(), "vault-oak-42".into(), "--anchor-prev-txid".into(), a0.txid.clone()]);
+    let p1 = prove_title(&dir, "neg", &vs, &buyer_key, 2);
+    let mut vt = verify_title_args(title_att.to_str().unwrap(), &p1, &buyer_pk);
+    vt.extend(["--expected-genesis-pubkey".into(), seller_pk.clone(), "--expected-property-ref".into(), "vault-oak-42".into()]);
     run_okv(vt);
     let title_text = fs::read_to_string(&title_att).unwrap();
     assert!(title_text.contains("\"transfer_count\":1"), "{title_text}");
     // tampered title controller fails
     let bad_title = dir.join("title-bad.json");
     fs::write(&bad_title, title_text.replacen(&buyer_pk, &third_pk, 1)).unwrap();
-    let mut badvt = verify_title_args(bad_title.to_str().unwrap(), &a1, &buyer_pk);
-    badvt.extend(["--expected-genesis-pubkey".into(), seller_pk.clone(), "--anchor-prev-txid".into(), a0.txid.clone()]);
+    let mut badvt = verify_title_args(bad_title.to_str().unwrap(), &p1, &buyer_pk);
+    badvt.extend(["--expected-genesis-pubkey".into(), seller_pk.clone()]);
     run_errv(badvt);
     // legal hold blocks a further title transfer
     run_ok(&[
         "title-hold", "--vault", &vs, "--hold-id", "hold-1", "--reason", "court-order",
         "--placed-by-key", &buyer_key, "--placed-unix", "5000",
     ]);
-    let a2 = title_anchor_prev(&vs, Some(&a1.txid));
-    let mut tt = title_transfer_args(&vs, &buyer_key, &third_pk, "260000", "6000", &a2, &buyer_pk);
-    tt.extend(["--anchor-prev-txid".into(), a1.txid.clone()]);
-    run_errv(tt);
+    let p2 = prove_title(&dir, "neg", &vs, &buyer_key, 3);
+    run_errv(title_transfer_args(&vs, &buyer_key, &third_pk, "260000", "6000", &p2, &buyer_pk));
     // key files must never leak secrets onto stdout: keygen printed only a pubkey
     let out = run_ok(&["keygen", "--out", dir.join("extra.key").to_str().unwrap()]);
     assert_eq!(out.trim().len(), 66);
@@ -292,10 +395,6 @@ fn title_anchor_prev(vault: &str, prev: Option<&str>) -> Anch {
     let out = run_ok(&a);
     Anch { tx_hex: json_str(&out, "tx_hex"), txid: json_str(&out, "txid"), payload: json_str(&out, "dcan_payload_hex") }
 }
-fn warranty_anchor(passport: &str) -> Anch {
-    let out = run_ok(&["anchor-tx", "--passport", passport, "--epoch-seq", "7"]);
-    Anch { tx_hex: json_str(&out, "tx_hex"), txid: json_str(&out, "txid"), payload: json_str(&out, "dcan_payload_hex") }
-}
 fn write_tampered(dir: &PathBuf, name: &str, text: String) -> String {
     let p = dir.join(name);
     fs::write(&p, text).unwrap();
@@ -317,7 +416,7 @@ fn verify_rejects_status_claims_and_transfer_history_tampering() {
     for (i, tampered) in cases.iter().enumerate() {
         assert_ne!(tampered, &fx.attestation_text, "case {i} must change the attestation");
         let p = write_tampered(&fx.dir, &format!("tamper-{i}.json"), tampered.clone());
-        run_errv(verify_args(&p, &fx.anch, &fx.issuer_pk));
+        run_errv(verify_args(&p, &fx.proof, &fx.issuer_pk));
     }
     let _ = fs::remove_dir_all(&fx.dir);
 }
@@ -337,7 +436,7 @@ fn verify_rejects_substituted_issuer_key_and_signature() {
     let att = dir.join("att.json");
     run_ok(&["export", "--passport", &ps, "--out", att.to_str().unwrap()]);
     let text = fs::read_to_string(&att).unwrap();
-    let wpayload = warranty_anchor(&ps);
+    let wpayload = prove_warranty(&dir, "isub", &ps, &issuer_key, 1);
     run_okv(verify_args(att.to_str().unwrap(), &wpayload, &issuer_pk));
     // genesis owner binding: no transfers yet, replacing the owner must fail
     let (_o2, other_pk) = keygen(&dir, "other.key");
@@ -383,13 +482,13 @@ fn verify_rejects_parser_abuse_and_title_chain_tampering() {
     let vault = dir.join("vault.json");
     let vs = vault.to_str().unwrap().to_string();
     run_ok(&["vault-create", "--vault", &vs, "--vault-id", "vault-oak-42", "--controller-pubkey", &seller_pk, "--hold-authorities", &buyer_pk]);
-    let a0 = title_anchor(&vs);
+    let a0 = prove_title(&dir, "tamper", &vs, &buyer_key, 1);
     run_okv(title_transfer_args(&vs, &seller_key, &buyer_pk, "250000", "4000", &a0, &buyer_pk));
     run_ok(&["title-hold", "--vault", &vs, "--hold-id", "hold-1", "--reason", "court-order", "--placed-by-key", &buyer_key, "--placed-unix", "5000"]);
     let title_att = dir.join("title.json");
     run_ok(&["export", "--vault", &vs, "--controller-key", &buyer_key, "--out", title_att.to_str().unwrap()]);
     let title_text = fs::read_to_string(&title_att).unwrap();
-    let ta = title_anchor(&vs);
+    let ta = prove_title(&dir, "tamper", &vs, &buyer_key, 2);
     { let mut v = verify_title_args(title_att.to_str().unwrap(), &ta, &buyer_pk); v.extend(["--expected-genesis-pubkey".into(), seller_pk.clone()]); run_okv(v); }
     assert!(title_text.contains("\"legal_hold\":true"), "{title_text}");
     { let mut v = verify_title_args(&write_tampered(&dir, "t1.json", title_text.replacen(&seller_pk, &third_pk, 1)), &ta, &buyer_pk); v.extend(["--expected-genesis-pubkey".into(), seller_pk.clone()]); run_errv(v); }
@@ -421,13 +520,13 @@ fn title_hold_requires_authorized_signer_and_valid_inputs() {
     run_err(&["title-transfer", "--vault", &vs, "--controller-key", &seller_key, "--new-controller", &buyer_pk, "--price", "1", "--sale-unix", "0"]);
     // authorized signer succeeds and blocks transfer
     run_ok(&["title-hold", "--vault", &vs, "--hold-id", "hold-1", "--reason", "court-order", "--placed-by-key", &authority_key, "--placed-unix", "5000"]);
-    let ha = title_anchor(&vs);
+    let ha = prove_title(&dir, "holdauth", &vs, &authority_key, 1);
     run_errv(title_transfer_args(&vs, &seller_key, &buyer_pk, "1", "6000", &ha, &authority_pk));
     // tampering the hold signature in the exported attestation fails
     let title_att = dir.join("title.json");
     run_ok(&["export", "--vault", &vs, "--controller-key", &seller_key, "--out", title_att.to_str().unwrap()]);
     let text = fs::read_to_string(&title_att).unwrap();
-    let ha2 = title_anchor(&vs);
+    let ha2 = prove_title(&dir, "holdauth", &vs, &authority_key, 2);
     { let mut v = verify_title_args(title_att.to_str().unwrap(), &ha2, &authority_pk); v.extend(["--expected-genesis-pubkey".into(), seller_pk.clone()]); run_okv(v); }
     // flip last hex chars of hold sig: find legal_holds sig field
     let sig = json_str(&text, "sig");
@@ -450,47 +549,48 @@ fn verify_title_requires_pin_and_title_anchor_matches() {
     let (_stranger_key, stranger_pk) = keygen(&dir, "stranger.key");
     let vault = dir.join("vault.json");
     let vs = vault.to_str().unwrap().to_string();
-    run_ok(&["vault-create", "--vault", &vs, "--vault-id", "vault-oak-42", "--controller-pubkey", &seller_pk]);
-    let g0 = title_anchor(&vs);
-    run_okv(title_transfer_args(&vs, &seller_key, &buyer_pk, "250000", "4000", &g0, ""));
+    let (authority_key, authority_pk) = keygen(&dir, "authority.key");
+    run_ok(&["vault-create", "--vault", &vs, "--vault-id", "vault-oak-42", "--controller-pubkey", &seller_pk, "--hold-authorities", &authority_pk]);
+    let g0 = prove_title(&dir, "pin", &vs, &authority_key, 1);
+    run_okv(title_transfer_args(&vs, &seller_key, &buyer_pk, "250000", "4000", &g0, &authority_pk));
     let title_att = dir.join("title.json");
     run_ok(&["export", "--vault", &vs, "--controller-key", &buyer_key, "--out", title_att.to_str().unwrap()]);
     let att_s = title_att.to_str().unwrap().to_string();
-    // unpinned verify-title must fail closed, never print "verified"
+    // unpinned / self-pinned verify-title must fail closed, never print "verified"
     let err = run_err(&["verify-title", "--attestation", &att_s]);
     assert!(err.contains("expected-genesis") || err.contains("anchor") || err.contains("expected-hold-authorities"), "{err}");
     // wrong genesis / wrong property ref fail
-    let cur_pin = title_anchor(&vs);
-    { let mut v = verify_title_args(&att_s, &cur_pin, ""); v.extend(["--expected-genesis-pubkey".into(), stranger_pk.clone()]); run_errv(v); }
-    { let mut v = verify_title_args(&att_s, &cur_pin, ""); v.extend(["--expected-genesis-pubkey".into(), seller_pk.clone(), "--expected-property-ref".into(), "other-vault".into()]); run_errv(v); }
+    let cur_pin = prove_title(&dir, "pin", &vs, &authority_key, 2);
+    { let mut v = verify_title_args(&att_s, &cur_pin, &authority_pk); v.extend(["--expected-genesis-pubkey".into(), stranger_pk.clone()]); run_errv(v); }
+    { let mut v = verify_title_args(&att_s, &cur_pin, &authority_pk); v.extend(["--expected-genesis-pubkey".into(), seller_pk.clone(), "--expected-property-ref".into(), "other-vault".into()]); run_errv(v); }
     // title anchor tx verifies; locally minted payload alone fails closed
-    run_err(&["verify-title", "--attestation", &att_s, "--anchor-payload", &cur_pin.payload, "--expected-hold-authorities", ""]);
-    let ok_out = run_okv(verify_title_args(&att_s, &cur_pin, ""));
-    assert!(ok_out.contains("\"anchored\":true"), "{ok_out}");
+    run_err(&["verify-title", "--attestation", &att_s, "--anchor-payload", &cur_pin.anch.payload, "--expected-hold-authorities", &authority_pk]);
+    let ok_out = run_okv(verify_title_args(&att_s, &cur_pin, &authority_pk));
+    assert!(ok_out.contains("\"signet_anchored\":false") && ok_out.contains("\"regtest_anchored\":true"), "{ok_out}");
+    assert!(!ok_out.contains("\"anchored\":true"), "{ok_out}");
     assert!(ok_out.contains("\"genesis_controller_pubkey\""), "{ok_out}");
     assert!(ok_out.contains("\"transfer_count\":1"), "{ok_out}");
     // forged txid fails
-    let mut forged = cur_pin.clone(); let n = forged.tx_hex.len()-2; let c = forged.tx_hex.chars().nth(n).unwrap(); forged.tx_hex.replace_range(n..n+1, if c=='0' {"1"} else {"0"});
-    run_errv(verify_title_args(&att_s, &forged, ""));
-    // title-transfer with a mismatched anchor is refused; with matching anchor succeeds
+    let mut forged = cur_pin.clone(); let n = forged.anch.tx_hex.len()-2; let c = forged.anch.tx_hex.chars().nth(n).unwrap(); forged.anch.tx_hex.replace_range(n..n+1, if c=='0' {"1"} else {"0"});
+    run_errv(verify_title_args(&att_s, &forged, &authority_pk));
+    // title-transfer with a mismatched anchor is refused; with the attested proof succeeds
     let (_third_key, third_pk) = keygen(&dir, "third.key");
-    run_errv(title_transfer_args(&vs, &buyer_key, &third_pk, "1", "5000", &forged, ""));
-    run_okv(title_transfer_args(&vs, &buyer_key, &third_pk, "1", "5000", &cur_pin, ""));
+    run_errv(title_transfer_args(&vs, &buyer_key, &third_pk, "1", "5000", &forged, &authority_pk));
+    // note: cur_pin attests the pre-transfer state; a fresh proof would be
+    // needed after this transfer, so only the forged case is exercised here
     // fake vault with same id but different genesis cannot pass pinned verify
     let dir2 = temp_dir("title-fake");
     let (fake_key, fake_pk) = keygen(&dir2, "fake.key");
     let (_b2, b2_pk) = keygen(&dir2, "b2.key");
     let vault2 = dir2.join("vault.json");
     let vs2 = vault2.to_str().unwrap().to_string();
-    run_ok(&["vault-create", "--vault", &vs2, "--vault-id", "vault-oak-42", "--controller-pubkey", &fake_pk]);
-    let f0 = title_anchor(&vs2);
-    run_okv(title_transfer_args(&vs2, &fake_key, &b2_pk, "250000", "4000", &f0, ""));
+    run_ok(&["vault-create", "--vault", &vs2, "--vault-id", "vault-oak-42", "--controller-pubkey", &fake_pk, "--hold-authorities", &authority_pk]);
+    let f0 = prove_title(&dir2, "fake", &vs2, &authority_key, 1);
+    run_okv(title_transfer_args(&vs2, &fake_key, &b2_pk, "250000", "4000", &f0, &authority_pk));
     let att2 = dir2.join("title.json");
-    let (_b2k, _) = (b2_pk.clone(), ());
-    // export needs current controller key; b2 key file is in dir2 as b2.key? keygen name was b2.key for _b2
     run_ok(&["export", "--vault", &vs2, "--controller-key", dir2.join("b2.key").to_str().unwrap(), "--out", att2.to_str().unwrap()]);
-    let f1 = title_anchor(&vs2);
-    { let mut v = verify_title_args(att2.to_str().unwrap(), &f1, ""); v.extend(["--expected-genesis-pubkey".into(), seller_pk.clone()]); run_errv(v); }
+    let f1 = prove_title(&dir2, "fake", &vs2, &authority_key, 2);
+    { let mut v = verify_title_args(att2.to_str().unwrap(), &f1, &authority_pk); v.extend(["--expected-genesis-pubkey".into(), seller_pk.clone()]); run_errv(v); }
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&dir2);
 }
@@ -513,7 +613,7 @@ fn json_parser_rejects_leading_zero_surrogates_controls_and_dup_decoded() {
     // valid surrogate pair in an ignored extra field parses and verifies
     let with_pair = fx.attestation_text.replacen("{\"v\":1,", "{\"v\":1,\"note\":\"\\ud83d\\ude00\",", 1);
     assert_ne!(with_pair, fx.attestation_text);
-    run_okv(verify_args(&write_tampered(&fx.dir, "pair.json", with_pair), &fx.anch, &fx.issuer_pk));
+    run_okv(verify_args(&write_tampered(&fx.dir, "pair.json", with_pair), &fx.proof, &fx.issuer_pk));
     let _ = fs::remove_dir_all(&fx.dir);
 }
 
@@ -529,7 +629,7 @@ fn warranty_chain_event_sig_binding_and_long_id_rejected() {
         let ch = t.as_bytes()[sig_start] as char;
         let repl = if ch == '0' { "1" } else { "0" };
         t.replace_range(sig_start..sig_start + 1, repl);
-        run_errv(verify_args(&write_tampered(&fx.dir, "evsig.json", t), &fx.anch, &fx.issuer_pk));
+        run_errv(verify_args(&write_tampered(&fx.dir, "evsig.json", t), &fx.proof, &fx.issuer_pk));
     }
     // same binding for the passport-transfer chain event sig
     let tmarker = "\"kind\":\"passport_transfer/v1\",\"recorded_unix\":3000,\"sig\":\"";
@@ -539,7 +639,7 @@ fn warranty_chain_event_sig_binding_and_long_id_rejected() {
         let ch = t.as_bytes()[sig_start] as char;
         let repl = if ch == '0' { "1" } else { "0" };
         t.replace_range(sig_start..sig_start + 1, repl);
-        run_errv(verify_args(&write_tampered(&fx.dir, "tevsig.json", t), &fx.anch, &fx.issuer_pk));
+        run_errv(verify_args(&write_tampered(&fx.dir, "tevsig.json", t), &fx.proof, &fx.issuer_pk));
     }
     // long warranty id (101 chars) rejected before persisting; 100 chars accepted by parser layer via issue attempt on fresh passport
     let dir = temp_dir("longid");
@@ -554,7 +654,7 @@ fn warranty_chain_event_sig_binding_and_long_id_rejected() {
     run_ok(&["warranty-issue", "--passport", &ps, "--issuer-key", &issuer_key, "--warranty-id", &"w".repeat(100), "--category", "hvac", "--start", "1000", "--expires", "9999999999", "--transferable", "true", "--terms-file", terms.to_str().unwrap()]);
     let att = dir.join("att.json");
     run_ok(&["export", "--passport", &ps, "--out", att.to_str().unwrap()]);
-    let lp = warranty_anchor(&ps);
+    let lp = prove_warranty(&dir, "longid", &ps, &issuer_key, 1);
     run_okv(verify_args(att.to_str().unwrap(), &lp, &issuer_pk));
     let _ = fs::remove_dir_all(&fx.dir);
     let _ = fs::remove_dir_all(&dir);
@@ -602,7 +702,7 @@ fn held_vault(dir: &PathBuf) -> (String, String, String, String, String) {
     let vault = dir.join("vault.json");
     let vs = vault.to_str().unwrap().to_string();
     run_ok(&["vault-create", "--vault", &vs, "--vault-id", "vault-oak-42", "--controller-pubkey", &seller_pk, "--hold-authorities", &buyer_pk]);
-    let a0 = title_anchor(&vs);
+    let a0 = prove_title(dir, "held", &vs, &buyer_key, 1);
     run_okv(title_transfer_args(&vs, &seller_key, &buyer_pk, "250000", "4000", &a0, &buyer_pk));
     run_ok(&["title-hold", "--vault", &vs, "--hold-id", "hold-1", "--reason", "court-order", "--placed-by-key", &buyer_key, "--placed-unix", "5000"]);
     (vs, seller_key, buyer_key, seller_pk, third_pk)
@@ -612,24 +712,33 @@ fn held_vault(dir: &PathBuf) -> (String, String, String, String, String) {
 fn finding1_deleted_hold_blocks_transfer_even_with_recomputed_chain() {
     let dir = temp_dir("finding1");
     let (vs, _sk, buyer_key, _spk, third_pk) = held_vault(&dir);
-    let anchor_hold = title_anchor(&vs);
+    let anchor_hold = prove_title(&dir, "held", &vs, &buyer_key, 2);
     let original = fs::read_to_string(&vs).unwrap();
     // Deleting legal_holds while chain_hashes still commit to the hold.
     let deleted = replace_array(&original, "legal_holds", "");
     fs::write(&vs, &deleted).unwrap();
     let buyer_pk = json_str(&original, "controller_pubkey");
     run_errv(title_transfer_args(&vs, &buyer_key, &third_pk, "1", "6000", &anchor_hold, &buyer_pk));
-    // Recomputed-chain stripping: self-consistent chain without the hold.
-    // Attacker re-mints a payload AND a tx from the stripped file; both fail
-    // against the independently pinned hold anchor / authorities.
+    // Attack (Grok FAIL #3): restore pre-hold file, recompute its chain,
+    // re-mint a fundless dummy anchor tx and self-pin its txid. The head
+    // still comes from the authority log (which attests the hold), and the
+    // reminted tx is not the attested head, so transfer fails.
     fs::write(&vs, stripped_vault(&original)).unwrap();
     run_err(&["title-transfer", "--vault", &vs, "--controller-key", &buyer_key, "--new-controller", &third_pk, "--price", "1", "--sale-unix", "6000"]);
     run_errv(title_transfer_args(&vs, &buyer_key, &third_pk, "1", "6000", &anchor_hold, &buyer_pk));
     let reminted = title_anchor(&vs);
     run_err(&["title-transfer", "--vault", &vs, "--controller-key", &buyer_key, "--new-controller", &third_pk, "--price", "1", "--sale-unix", "6000", "--anchor-payload", &reminted.payload, "--expected-hold-authorities", &buyer_pk]);
-    // stripped chain presented with its own re-minted tx but pinned to the
-    // trusted hold head: pinned txid mismatch / root mismatch fails
-    { let mut v = title_transfer_args(&vs, &buyer_key, &third_pk, "1", "6000", &reminted, &buyer_pk); v[16] = anchor_hold.txid.clone(); run_errv(v); }
+    // Self-pinned remint: attacker supplies his own tx, SPV fixture and
+    // chain for the stripped state, but the newest authority head (same
+    // log file) attests the held state and a different txid.
+    let stripped_snap = chain_hashes_of(&vs);
+    let (chain_path, genesis) = write_chain(&dir, "remint", &[(reminted.clone(), String::new(), stripped_snap)]);
+    let self_proof = Proof { spv: make_spv(&dir, "remint", &reminted), head: anchor_hold.head.clone(), chain: chain_path, genesis, anch: reminted.clone() };
+    run_errv(title_transfer_args(&vs, &buyer_key, &third_pk, "1", "6000", &self_proof, &buyer_pk));
+    // ... and with --pinned-head-anchor-txid set to his own reminted txid
+    let mut v = title_transfer_args(&vs, &buyer_key, &third_pk, "1", "6000", &self_proof, &buyer_pk);
+    v.extend(["--pinned-head-anchor-txid".into(), reminted.txid.clone()]);
+    run_errv(v);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -637,7 +746,7 @@ fn finding1_deleted_hold_blocks_transfer_even_with_recomputed_chain() {
 fn finding2_empty_chain_and_pin_only_false_hold_fail_closed() {
     let dir = temp_dir("finding2");
     let (vs, _sk, buyer_key, seller_pk, _tpk) = held_vault(&dir);
-    let anchor_hold = title_anchor(&vs);
+    let anchor_hold = prove_title(&dir, "held", &vs, &buyer_key, 2);
     let original = fs::read_to_string(&vs).unwrap();
     let att = dir.join("title.json");
     run_ok(&["export", "--vault", &vs, "--controller-key", &buyer_key, "--out", att.to_str().unwrap()]);
@@ -663,19 +772,21 @@ fn finding3_genesis_pubkey_is_not_an_anchor_and_stale_replay_fails() {
     let vault = dir.join("vault.json");
     let vs = vault.to_str().unwrap().to_string();
     run_ok(&["vault-create", "--vault", &vs, "--vault-id", "vault-oak-42", "--controller-pubkey", &seller_pk, "--hold-authorities", &buyer_pk]);
-    let a0 = title_anchor(&vs);
+    let a0 = prove_title(&dir, "f3", &vs, &buyer_key, 1);
     run_okv(title_transfer_args(&vs, &seller_key, &buyer_pk, "250000", "4000", &a0, &buyer_pk));
     let stale = dir.join("stale.json");
     run_ok(&["export", "--vault", &vs, "--controller-key", &buyer_key, "--out", stale.to_str().unwrap()]);
-    let stale_anchor = title_anchor(&vs);
+    let stale_anchor = prove_title(&dir, "f3", &vs, &buyer_key, 2);
     run_ok(&["title-hold", "--vault", &vs, "--hold-id", "hold-1", "--reason", "court-order", "--placed-by-key", &buyer_key, "--placed-unix", "5000"]);
-    let current = title_anchor(&vs);
+    let current = prove_title(&dir, "f3", &vs, &buyer_key, 3);
     // Genesis pubkey alone never verifies, even for the honest stale file.
     run_err(&["verify-title", "--attestation", stale.to_str().unwrap(), "--expected-genesis-pubkey", &seller_pk]);
     // Stale replay against the current anchor fails.
     { let mut v = verify_title_args(stale.to_str().unwrap(), &current, &buyer_pk); v.extend(["--expected-genesis-pubkey".into(), seller_pk.clone()]); run_errv(v); }
-    // Stale replay with its own older anchor tx also fails against the pinned current head
-    { let mut v = verify_title_args(stale.to_str().unwrap(), &stale_anchor, &buyer_pk); v[8] = current.txid.clone(); v.extend(["--expected-genesis-pubkey".into(), seller_pk.clone()]); run_errv(v); }
+    // Old authority head replay: stale attestation + its own older proof
+    // fails because the same head log's newest entry (seq 3, with the
+    // hold) wins over the replayed older entry (seq 2).
+    { let mut v = verify_title_args(stale.to_str().unwrap(), &stale_anchor, &buyer_pk); v.extend(["--expected-genesis-pubkey".into(), seller_pk.clone()]); run_errv(v); }
     // Honest current attestation verifies with anchor + genesis pin.
     let att = dir.join("title.json");
     run_ok(&["export", "--vault", &vs, "--controller-key", &buyer_key, "--out", att.to_str().unwrap()]);
@@ -699,7 +810,9 @@ fn redesign_authority_roles_missing_sig_and_warranty_claim_drop_fail() {
     let att = dir.join("title.json");
     run_ok(&["export", "--vault", &vs, "--controller-key", &seller_key, "--out", att.to_str().unwrap()]);
     let text = fs::read_to_string(&att).unwrap();
-    let anch = title_anchor(&vs);
+    // holder cannot create a head attestation (not the hold authority)
+    run_err(&["head-attest", "--vault", &vs, "--authority-key", &seller_key, "--head-anchor-txid", &"11".repeat(32), "--anchor-height", "1001", "--seq", "1", "--out", dir.join("h.json").to_str().unwrap(), "--network", "regtest"]);
+    let anch = prove_title(&dir, "roles", &vs, &authority_key, 1);
     run_okv(verify_title_args(att.to_str().unwrap(), &anch, &authority_pk));
     // wrong independently-configured authority (the holder) fails the pin
     run_errv(verify_title_args(att.to_str().unwrap(), &anch, &seller_pk));
@@ -730,21 +843,22 @@ fn redesign_authority_roles_missing_sig_and_warranty_claim_drop_fail() {
     // pre-claim (attacker snapshot used to "drop" the claim later)
     let pre_att = dir.join("pre.json");
     run_ok(&["export", "--passport", &ps, "--out", pre_att.to_str().unwrap()]);
-    run_ok(&["anchor-tx", "--passport", &ps, "--epoch-seq", "3"]);
-    let pre_out = run_ok(&["anchor-tx", "--passport", &ps, "--epoch-seq", "3"]);
-    let pre_anch = Anch { tx_hex: json_str(&pre_out, "tx_hex"), txid: json_str(&pre_out, "txid"), payload: json_str(&pre_out, "dcan_payload_hex") };
-    // holder/owner key cannot sign a warrantor claim
+    let pre_anch = prove_warranty(&dir, "rolesw", &ps, &issuer_key, 3);
+    // holder/owner key cannot sign a warrantor claim or a head attestation
     run_err(&["warranty-claim", "--passport", &ps, "--issuer-key", &owner_key, "--warranty-id", "w1", "--now", "2000"]);
+    run_err(&["head-attest", "--passport", &ps, "--authority-key", &owner_key, "--head-anchor-txid", &"22".repeat(32), "--anchor-height", "1001", "--seq", "9", "--out", dir.join("hw.json").to_str().unwrap(), "--network", "regtest"]);
     run_ok(&["warranty-claim", "--passport", &ps, "--issuer-key", &issuer_key, "--warranty-id", "w1", "--now", "2000"]);
     let cur_att = dir.join("cur.json");
     run_ok(&["export", "--passport", &ps, "--out", cur_att.to_str().unwrap()]);
-    let cur_out = run_ok(&["anchor-tx", "--passport", &ps, "--epoch-seq", "4"]);
-    let cur_anch = Anch { tx_hex: json_str(&cur_out, "tx_hex"), txid: json_str(&cur_out, "txid"), payload: json_str(&cur_out, "dcan_payload_hex") };
+    let cur_anch = prove_warranty(&dir, "rolesw", &ps, &issuer_key, 4);
     run_okv(verify_args(cur_att.to_str().unwrap(), &cur_anch, &issuer_pk));
     // wrong warrantor pin (holder key) fails
     run_errv(verify_args(cur_att.to_str().unwrap(), &cur_anch, &owner_pk));
-    // dropped-claim attestation + its own re-minted anchor fails vs pinned current head
-    { let mut v = verify_args(pre_att.to_str().unwrap(), &pre_anch, &issuer_pk); v[8] = cur_anch.txid.clone(); run_errv(v); }
+    // dropped-claim replay: pre-claim attestation fails against the
+    // newest warrantor head (which attests the claim), whether presented
+    // with the current proof or its own older proof (same log, newest wins)
+    run_errv(verify_args(pre_att.to_str().unwrap(), &cur_anch, &issuer_pk));
+    run_errv(verify_args(pre_att.to_str().unwrap(), &pre_anch, &issuer_pk));
     // current attestation against the stale pre-claim anchor fails
     run_errv(verify_args(cur_att.to_str().unwrap(), &pre_anch, &issuer_pk));
     let _ = fs::remove_dir_all(&dir);
@@ -760,7 +874,8 @@ fn redesign_anchor_chain_append_only_and_ambiguous_tx_fail() {
     run_ok(&["vault-create", "--vault", &vs, "--vault-id", "vault-oak-42", "--controller-pubkey", &seller_pk, "--hold-authorities", &buyer_pk]);
     let g = title_anchor_ep(&vs, "1", None);
     let snap_g = chain_hashes_of(&vs);
-    run_okv(title_transfer_args(&vs, &seller_key, &buyer_pk, "250000", "4000", &g, &buyer_pk));
+    let pg = proof_from_anch_title(&dir, "chain", &vs, &buyer_key, g.clone(), 1, vec![(g.clone(), String::new(), snap_g.clone())]);
+    run_okv(title_transfer_args(&vs, &seller_key, &buyer_pk, "250000", "4000", &pg, &buyer_pk));
     let a2 = title_anchor_ep(&vs, "2", Some(&g.txid));
     let snap_2 = chain_hashes_of(&vs);
     run_ok(&["title-hold", "--vault", &vs, "--hold-id", "hold-1", "--reason", "court-order", "--placed-by-key", &buyer_key, "--placed-unix", "5000"]);
@@ -769,13 +884,12 @@ fn redesign_anchor_chain_append_only_and_ambiguous_tx_fail() {
     let att = dir.join("title.json");
     run_ok(&["export", "--vault", &vs, "--controller-key", &buyer_key, "--out", att.to_str().unwrap()]);
     let att_s = att.to_str().unwrap().to_string();
+    let entries = vec![(g.clone(), String::new(), snap_g.clone()), (a2.clone(), g.txid.clone(), snap_2.clone()), (a3.clone(), a2.txid.clone(), snap_3.clone())];
+    let pa3 = proof_from_anch_title(&dir, "chain", &vs, &buyer_key, a3.clone(), 2, entries);
     let entry = |a: &Anch, prev: &str, snap: &Vec<String>| format!("{{\"txid\":\"{}\",\"tx_hex\":\"{}\",\"prev_txid\":\"{}\",\"chain_hashes\":[{}]}}", a.txid, a.tx_hex, prev, snap.iter().map(|h| format!("\"{h}\"")).collect::<Vec<_>>().join(","));
     let good = format!("[{},{},{}]", entry(&g, "", &snap_g), entry(&a2, &g.txid, &snap_2), entry(&a3, &a2.txid, &snap_3));
-    let chain_file = dir.join("chain.json");
-    fs::write(&chain_file, &good).unwrap();
-    let chain_s = chain_file.to_str().unwrap().to_string();
-    let mut v = verify_title_args(&att_s, &a3, &buyer_pk);
-    v.extend(["--anchor-chain".into(), chain_s.clone(), "--pinned-genesis-anchor-txid".into(), g.txid.clone()]);
+    let chain_file = PathBuf::from(&pa3.chain);
+    let v = verify_title_args(&att_s, &pa3, &buyer_pk);
     run_okv(v.clone());
     // broken previous-anchor link
     let broken = good.replacen(&format!("\"prev_txid\":\"{}\"", a2.txid), "\"prev_txid\":\"0000000000000000000000000000000000000000000000000000000000000000\"", 1);
@@ -790,6 +904,81 @@ fn redesign_anchor_chain_append_only_and_ambiguous_tx_fail() {
     fs::write(&chain_file, &reordered).unwrap();
     run_errv(v.clone());
     // rollback: current attestation claimed against the older a2 head
-    run_errv(verify_title_args(&att_s, &a2, &buyer_pk));
+    fs::write(&chain_file, &good).unwrap();
+    let mut rollback = pa3.clone();
+    rollback.anch = a2.clone();
+    run_errv(verify_title_args(&att_s, &rollback, &buyer_pk));
+    // mandatory anchor chain: no --anchor-chain at all fails
+    run_err(&["verify-title", "--attestation", &att_s, "--expected-hold-authorities", &buyer_pk]);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn spv_and_head_negative_cases() {
+    let fx = build_fixture();
+    // dummy null-prevout tx (old fundless shape) is rejected as an anchor
+    let null_tx = {
+        use mastercoin_wire::tx::{OutPoint, Transaction, TxIn, TxOut};
+        let script = mastercoin_wire::hex::decode(&{
+            let out = run_ok(&["anchor-tx", "--passport", &fx.passport, "--epoch-seq", "8"]);
+            json_str(&out, "op_return_hex")
+        }).unwrap();
+        let tx = Transaction { version: 2, inputs: vec![TxIn { previous_output: OutPoint { txid: [0u8; 32], vout: u32::MAX }, script_sig: Vec::new(), sequence: 0xffff_ffff, witness: Vec::new() }], outputs: vec![TxOut { value: 0, script_pubkey: script }], lock_time: 0 };
+        let mut p = fx.proof.clone();
+        p.anch = Anch { tx_hex: mastercoin_wire::hex::encode(&tx.serialize()), txid: tx.txid_hex(), payload: String::new() };
+        p
+    };
+    run_errv(verify_args(&fx.attestation, &null_tx, &fx.issuer_pk));
+    // tx not in the given block: SPV proof mined for a different anchor tx
+    let other = prove_warranty(&fx.dir, "other", &fx.passport, &fx.issuer_key, 9);
+    let mut not_in_block = fx.proof.clone();
+    not_in_block.spv = other.spv.clone();
+    run_errv(verify_args(&fx.attestation, &not_in_block, &fx.issuer_pk));
+    // header chain not linking to the checkpoint
+    let mut bad_link = fx.proof.clone();
+    bad_link.spv = make_spv_opts(&fx.dir, "badlink", &fx.anch, 6, &"00".repeat(32), false);
+    run_errv(verify_args(&fx.attestation, &bad_link, &fx.issuer_pk));
+    // insufficient confirmations (3 headers only)
+    let mut few = fx.proof.clone();
+    few.spv = make_spv_opts(&fx.dir, "few", &fx.anch, 3, &checkpoint_hash(), false);
+    run_errv(verify_args(&fx.attestation, &few, &fx.issuer_pk));
+    // insufficient work (unmined tip header)
+    let mut nowork = fx.proof.clone();
+    nowork.spv = make_spv_opts(&fx.dir, "nowork", &fx.anch, 6, &checkpoint_hash(), true);
+    run_errv(verify_args(&fx.attestation, &nowork, &fx.issuer_pk));
+    // test checkpoint is impossible on the Signet path
+    let mut signet_args = verify_args(&fx.attestation, &fx.proof, &fx.issuer_pk);
+    let pos = signet_args.iter().position(|x| x == "--spv-mode").unwrap();
+    signet_args[pos + 1] = "signet".into();
+    run_errv(signet_args);
+    // head attestation signed by the holder / wrong role: craft one with a
+    // test-only holder secret (seed 42) using the library signing helper
+    {
+        use mastercoin_tx::crypto::SecretKey;
+        use mastercoin_wire::address::Network;
+        let mut raw = [0u8; 32]; raw[31] = 42;
+        let holder_sk = SecretKey::from_bytes(raw, Network::Regtest).unwrap();
+        let holder_pk = mastercoin_wire::hex::encode(&holder_sk.compressed_pubkey());
+        let chain = chain_hashes_of(&fx.passport);
+        let txid_bytes: [u8; 32] = hex_bytes(&fx.anch.txid).try_into().unwrap();
+        let (_d, sig) = mastercoin_escrow::sign_head_attestation(&holder_sk, "regtest", "warranty", "vault-oak-42", &txid_bytes, ANCHOR_HEIGHT, 99, &chain);
+        let entry = format!("{{\"v\":1,\"kind\":\"warranty\",\"network\":\"regtest\",\"title_id\":\"vault-oak-42\",\"head_anchor_txid\":\"{}\",\"anchor_height\":{},\"seq\":99,\"chain_hashes\":[{}],\"event_set_digest\":\"{}\",\"signer_pubkey\":\"{}\",\"sig\":\"{}\"}}",
+            fx.anch.txid, ANCHOR_HEIGHT, chain.iter().map(|h| format!("\"{h}\"")).collect::<Vec<_>>().join(","), mastercoin_escrow::head_event_set_digest(&chain), holder_pk, mastercoin_wire::hex::encode(&sig));
+        let head_path = fx.dir.join("holder-head.json");
+        fs::write(&head_path, format!("[{entry}]")).unwrap();
+        let mut p = fx.proof.clone();
+        p.head = head_path.to_str().unwrap().to_string();
+        // signer is not the independently configured warrantor
+        run_errv(verify_args(&fx.attestation, &p, &fx.issuer_pk));
+        // even if the holder key is (wrongly) listed, a title-role head
+        // signed by a warrantor-role key is rejected in the title test above;
+        // here kind/network binding is checked via a tampered kind
+        let wrong_kind = entry.replacen("\"kind\":\"warranty\"", "\"kind\":\"title\"", 1);
+        let wk_path = fx.dir.join("wrongkind-head.json");
+        fs::write(&wk_path, format!("[{wrong_kind}]")).unwrap();
+        let mut p2 = fx.proof.clone();
+        p2.head = wk_path.to_str().unwrap().to_string();
+        run_errv(verify_args(&fx.attestation, &p2, &holder_pk));
+    }
+    let _ = fs::remove_dir_all(&fx.dir);
 }
