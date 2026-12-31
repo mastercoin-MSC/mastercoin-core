@@ -1,0 +1,1120 @@
+
+
+	MasterCoin: New Protocol Layer Starting From �The Exodus Address�
+
+	  -->
+
+					Bitcoin Forum
+
+					December 30, 2026, 11:40:12 PM
+
+							Welcome, Guest. Please login or register.				
+
+					News: Latest Bitcoin Core release: 32.1 [Torrent]
+
+					Home
+
+					Help
+
+					Search
+
+					Login
+
+					Register
+
+					More
+
+Bitcoin Forum > Alternate cryptocurrencies > Altcoin Discussion > MasterCoin: New Protocol Layer Starting From �The Exodus Address�
+
+		Pages:  [1] 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51  ... 163 
+
+			 « previous topic next topic »
+
+		Print
+
+				 Author
+
+						Topic: MasterCoin: New Protocol Layer Starting From �The Exodus Address�  (Read 448588 times)
+
+				 This is a self-moderated topic. If you do not want to be moderated by the person who started this topic, create a new topic.  
+
+							dacoinminster (OP)
+
+								Legendary
+
+								Activity: 1274
+
+								Merit: 1050
+
+								Rational Exuberance
+
+												MasterCoin: New Protocol Layer Starting From �The Exodus Address�
+
+												July 31, 2013, 06:53:54 PM
+Last edit: April 08, 2014, 05:53:35 PM by dacoinminster
+Merited by Financisto (1)
+
+										   �#1
+
+							We have our own forum now which is now getting a lot of traffic (http://www.mastercointalk.org) so I'm locking this thread so our discussions are less spread out. Feel free to discuss Mastercoin and the Master Protocol there!
+
+If you want to stay on bitcointalk, we have a new thread for discussing Mastercoin and the Master Protocol here: https://bitcointalk.org/index.php?topic=558012.0
+
+Quote from: dacoinminster on July 31, 2013, 06:53:54 PM
+
+I am VERY excited to announce that I now have a complete specification for building a protocol layer on top of bitcoin (like how HTTP runs on top of TCP/IP). 
+
+The coins of the new layer have
+Additional security features to make your money much harder to stealBuilt-in support for a distributed currency exchangeBuilt-in support for distributed betting (no need to trust a website to coordinate bets)Built-in support for "smart property" which can be used to create and transfer property such as titles, deeds, or stock in a companyCapability to hold a stable user-defined value, such as an ounce of gold or U.S. Dollar, with no need to trust a person promising to back up that value
+This is a significant improvement over anything we've had before, including colored coins. This protocol has been my life's work for over two years now, and you can finally get a piece of it today!
+
+The name of the new protocol layer is �MasterCoin� (a name I invented and published long before the alt-coin of the same name), and it is 100% message-based, meaning that it encodes all its protocol data as hidden messages in the block chain which have special meanings, such as placing a bet, or transferring MasterCoins to another address.
+
+Once you own MasterCoins, you have the building blocks for creating GoldCoin, USDCoin, EuroCoin, and any other real-world asset you can imagine! These child currencies will then be �meta stable� (holding their values as long as they remain sufficiently backed by MasterCoins held in escrow). Their target values are maintained by protocol actions which control the available supply.
+
+Want more details? 
+Readthe complete MasterCoin specification here: https://github.com/mastercoin-MSC/specWatch this video of my explaining MasterCoin to the bitangels investor group, in which I use screen-sharing to explain MasterCoin and demonstrate what it could already do at that time (we've come a long way since): https://docs.google.com/file/d/0B3nInaIJVqrtc3NqdkloLTZNOXM/edit?usp=sharing"Let's talk Bitcoin" has an episode in which they interview me about MasterCoin: http://letstalkbitcoin.com/e37-meeting-mastercoin/ (my segment is towards the end)We now have a wiki with a FAQ: http://wiki.mastercoin.org/index.php?title=FAQ
+
+About me:
+I've been a software engineer for over 10 years. Here's my LinkedIn profile: http://www.linkedin.com/in/jrwillett (connect with me!)I've been pushing for new bitcoin protocol layers since 2011. Here's a video of me as an expert panelist at the Bitcoin Conference in San Jose in May, talking about this idea (I'm the second guy from the left): http://www.youtube.com/watch?v=_qdr_Z3hrqQ
+MasterCoins are intended to be an investment opportunity on par with buying bitcoins when they first came out. However, as with bitcoins, there are a lot of risks too. Before you buy MasterCoins, please take a few minutes to read my summary of some of the ways this could go wrong and you could lose your money: https://sites.google.com/site/2ndbtcwpaper/MasterCoinRisks.pdf
+
+Perhaps you have heard of the Genesis Block, from which the first bitcoins were created. MasterCoins have a similar starting point in the bitcoin block chain, called the �Exodus Address� (http://blockchain.info/address/1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P). MasterCoins were created by sending bitcoins to the Exodus Address during the month of August 2013. That fundraiser is now over, and anyone wishing to buy MasterCoins will have to purchase them from an early adopter. 
+
+Bitcoins raised in the fundraiser are being used to fund the development of software implementing the MasterCoin protocol. The fundraiser was structured like a kickstarter, but it is also an investment. If we're successful, the purchased MasterCoins could be worth a tremendous amount of money someday. Thanks to everyone who participated, helping us raise over half a million dollars worth of bitcoins. We're tracking every every expenditure of that money in a public ledger: https://docs.google.com/spreadsheet/ccc?key=0AtCyUJvk_IyNdGpVcnpBN2tOczFmbVRnck5TWjZuRFE&usp=sharing
+
+Again, the fundraiser is over, and bitcoins sent to the Exodus Address do not create MasterCoins anymore. Until we get the bitcoin/MasterCoin distributed exchange set up, you can purchase MasterCoins (using a very manual process) here: https://bitcointalk.org/index.php?topic=287145.0
+
+Do not attempt to purchase or use MasterCoins with a web wallet such as MtGox or Coinbase (YOU COULD LOSE YOUR MONEY). You must use a wallet where you can control a sending address by sending all your funds to that address first, then creating a "message" by sending funds from that address in a special format. Web wallets such as BlockChain.info will work fine, since they give you complete control over the addresses in your wallet.
+
+Many MasterCoin functions are now available online (Note site disclaimers! There may still be bugs!): 
+http://mastercoin-explorer.com by tachikomahttps://masterchest.info/ by zathrashttp://masterchain.info/ by grazcoinhttp://mymastercoins.com/ by bitoy
+We now have:
+Our own subreddit: http://www.reddit.com/r/mastercoinOur own website: http://www.mastercoin.orgMaster Protocol forum: http://mastercointalk.org/Development blog: http://blog.mastercoin.org/List of tasks on Trello: https://trello.com/mastercoinMultiple local chapters: http://wiki.mastercoin.org/index.php/List_of_Mastercoin_Foundation_ChaptersA non-profit foundation managing project funds: http://www.mastercoinfoundation.orgA legal / self-regulatory group (CODAP): http://www.codap.co/An IRC channel irc://irc.freenode.net/mastercoin
+We are currently running a 300 BTC coding contest towards implementing MasterCoin's distributed exchange feature. ALL serious entries win a prize. Details here: https://bitcointalk.org/index.php?topic=292628.0
+
+Feel free to ask any questions here, although please keep a civil tongue and be aware that I will delete posts on this thread which are off-topic or impolite.
+
+Thanks!
+
+							I wrote The Second Bitcoin Whitepaper
+Check out my attempt at using memes to explain bitcoin
+I have seen bitcoin's dystopian future
+
+							dacoinminster (OP)
+
+								Legendary
+
+								Activity: 1274
+
+								Merit: 1050
+
+								Rational Exuberance
+
+												Re: OFFICIAL LAUNCH: New Protocol Layer Starting From �The Exodus Address�
+
+												July 31, 2013, 06:54:06 PM
+Last edit: October 28, 2013, 07:48:24 PM by dacoinminster
+
+										   �#2
+
+							Project Milestones, in rough order of implementation:
+
+Create simple greasemonkey script to run on blockchain.info and tell people how many MasterCoins they purchased (including the 10%/week earlybird bonus) 
+COMPLETED 8/6/2013: http://userscripts.org/scripts/show/175196Start the "MasterCoin Adviser" software project with code to implement "Simple Send"
+COMPLETED 8/12/2013: https://bitcointalk.org/index.php?topic=265488.msg2919863#msg2919863
+Complete breakdown of the first ever MasterCoin Send Transaction: https://bitcointalk.org/index.php?topic=265488.msg2940318#msg2940318Do a small MasterCoin giveaway thread using the above "simple-send" software 
+LAUNCHED 8/12/2013: https://bitcointalk.org/index.php?topic=272577.0Create software to scan the block chain and track MasterCoin transfersCompleted 9/9/2013 Many MasterCoin functions, including parsing send transactions, are now available online: http://mastercoin-explorer.com (Note site disclaimers! There may still be bugs!)Find and implement a friendlier way to store our data in the block chain before moving on to advanced features
+Described 9/16/2013: https://bitcointalk.org/index.php?topic=265488.msg3164831#msg3164831 (currently being finalized and tested)Create and track distributed currency sales between MasterCoin and bitcoins
+This feature is the focus of our current 300 BTC coding contest: https://bitcointalk.org/index.php?topic=292628.0Create and track "Property creation" logic (IPOs, deeds, dividends, etc) and integrate with distributed exchangeCreate and track "Savings Wallet" logicCreate and track "Data Stream creation and display" logicCreate and track "Distributed Betting" logicCreate and track "User-Defined Currency" logicCreate and track "Distributed E-Commerce" logic (carefully, due to potential illegal uses, such as a "distributed silk road")
+Again, please remember that these features will probably come a lot slower than you want them! Here's why:
+
+Quote from: dacoinminster on August 14, 2013, 04:04:30 PM
+Interesting conversation with my wife this morning:
+
+She's not willing to trade my vacation/weekend/evening time for ANY amount of money. The poor woman hasn't learned to be materialistic, and is satisfied with what we have. She just wants my time and attention for herself and the kids.
+
+However, she IS willing to trade very small amounts of that time as an investment in my project and in our future. For instance, she might take the kids to her parents' house for a weekend at some point to give me time to work on this.
+
+Consequently, our burn rate using up project funds is going to be very slow, which is good, and progress will be painfully slow, which is bad.
+
+Once I have the basic code in place, I should be able to set up some bounties, which should speed things up a bit, but it looks like I won't be paying myself directly to work on this unless I start doing this full-time.
+
+Edit: Thanks to an enthusiastic community of developers, this project is going much quicker than I thought it would. Thanks everyone!
+
+							I wrote The Second Bitcoin Whitepaper
+Check out my attempt at using memes to explain bitcoin
+I have seen bitcoin's dystopian future
+
+							ripper234
+
+								Legendary
+
+								Activity: 1358
+
+								Merit: 1005
+
+								Ron Gross
+
+												Re: OFFICIAL LAUNCH: New Protocol Layer Starting From �The Exodus Address�
+
+												July 31, 2013, 08:04:48 PM
+
+										   �#3
+
+							You do move quickly, I was about to post my comments on the other thread, when it was locked.
+
+Congrats on the launch! (I guess you can call this a launch, even though no software was written, because the protocol is fixed). I would appreciate a hasty reply to the following points:
+
+General notes
+
+Very well done, I feel the 0.7 version has greatly matured compared to the 0.5 version of the paper from last year. It seems you at on the right track, and headed for a hasty release (only one month from now, or less).
+
+I personally feel I understand the vision of MasterCoin better now, after reading this version of the paper. Readers who haven't not read previous versions of the paper might benefit from a longer introduction that explains the concrete benefits that MasterCoin and derived currencies can offer. I would rename the Summary section as Abstract, add an Introduction section, and also number the different sections. The introduction should list the concrete use-cases describes in the paper. Also, I think you should dedicate a small section to surveying the competitors in this space (namely Colored Coins and Ripple), and explain why they are lacking in comparison with MasterCoin.
+
+I would also add a section that attempts to model the economic behavior and effects of MasterCoin. How many mastercoins will there be now? Ever? How is the expected rate of Bitcoin-Mastercoin expected to behave under a few  scenarios? Didn't you have such text in the first version of the paper?
+
+Specific comments
+
+0. What is the MasterCoin three letter abbreviation? You should clarify that your original MasterCoin, and the new "usurper" MasterCoin are not related in any way, and that you have prior claim to the MasterCoin name. 
+
+1. Aren't you begging the question?
+
+Quote
+
+Summary
+-----------
+
+The new protocol layers described in this document
+...
+Will richly reward early adopters of the new protocol, in proportion to how successful it is.
+
+Assumptions
+---------------
+
+New protocol layers on top of the bitcoin protocol will increase bitcoin values, consolidate our message to the world, and concentrate our efforts, while still allowing individuals and groups to
+issue new currencies with experimental new rules. The success of any experimental currency protocol layer will enhance the value and success of the foundational bitcoin protocol.
+
+2. Fair release schedule
+
+You should pre-declare a date on which you will reveal the precise exodus address. Since the protocol gives bonuses to early adopters on a per week (and part of) before August 31th 2013, which isn't too far away, the address should be revealed way before that, and ample time (at least 1-2 days, preferably 7 days) should be be given where no extra bonus is given. In other words, people should have at least a few days from the moment the exodus address is revealed, in which all funds sent to the exodus address are capped in the amount of Bitcoins they send. There can be a bonus for early adopters, but everyone should have a fair chance to invest.
+
+3. Who has the private keys for the exodus address? If it is you, this should be stated explicitly. It can also be a m-of-n address where there are n "MasterCoin project directors". Or rather, is this a sinkhole address like the original MasterCoin design, which has no feasible private key? (instead of this, you can send to an unspendable script which is guaranteed to be a sinkhole, not just computationally infeasible)
+
+4. Hiding MasterCoin Protocol Data in the Block Chain
+I would rename it to Encoding MasterCoin Protocol Data in the Block Chain.
+I think this section deserves some more elaboration on motivation and technique.
+
+5. Fake bitcoin addresses require more explaining. How does one generate a fake address? Where did the magical "20 bytes" come from?
+
+6. Using block times gap to encode transaction is vulnerable. A coalition of miners might collude in order to postpone some of a group of transactions that were broadcast to the network at the same time. This might also happen naturally as network traffic grows - we do not know enough at this point to predict how fast transactions will get mined, and how that would depend on fees.
+
+7. I think that the Saving/Guardian model, while perhaps not adding anything qualitative to Bitcoin (it can be "implemented" by correctly securing and backing up your private keys and passwords), does add some nice ease of use to the protocol.
+
+8. "Selling MasterCoins for Other MasterCoin-Derived Currencies" seems to lack a time limit parameter, by mistake I assume.
+
+9. "Registering a Data Stream" can use some motivational example. When would someone want to "publish the price of Gold" in the blockchain? What does this mean? (which Gold price? His price?)
+
+10. <s>"Only the first payment sent from that address in a given day (as determined by block-chain timestamps) will be considered ticker data" - why is the timespan of "a day" special here? What does it mean to "be considered as ticker data"?</s>
+
+After reading ahead, I understand the motivation of the division to days is the aggression factor of trust funds. It should be noted at this point of the paper ("Tickers and the reason for their granularity will be explained later on"). 
+
+11. Bet fees ("The other 0.5% goes to the creator of the data stream") - These should be configurable by the stream owner. I should be able to create streams with arbitrary fees.
+
+12. Aggression factors - when during the day do the trust funds take action? One idea is at the end of each day, or (giving the data sources ample time to publish data whenever they want during the day).
+
+I suggest giving an option for alternate aggression tactic - instead of increasing the buyout each day, simply buy X% of the relevant currency each day, without increasing X. It is not immediately clear which aggression tactic is "better", so it would be prudent to support both and let creators of coins decide which tactic they prefer. More variations on the aggression tactic is possible (you can allocate a protocol field to the tactic, and not necessarily decide on all the precise tactics now, but allow room for improvement in a future MIP (MasterCoin Improvement Proposal).
+
+							Please do not pm me, use ron@bitcoin.org.il instead
+Mastercoin Executive Director
+Co-founder of the Israeli Bitcoin Association
+
+							ripper234
+
+								Legendary
+
+								Activity: 1358
+
+								Merit: 1005
+
+								Ron Gross
+
+												Re: OFFICIAL LAUNCH: New Protocol Layer Starting From �The Exodus Address�
+
+												July 31, 2013, 08:06:53 PM
+
+										   �#4
+
+							I would also be interested to know who in the Bitcoin has reviewed the paper, and what was their general sentiment about it.
+
+							Please do not pm me, use ron@bitcoin.org.il instead
+Mastercoin Executive Director
+Co-founder of the Israeli Bitcoin Association
+
+							adamstgBit
+
+								Legendary
+
+								Activity: 1904
+
+								Merit: 1039
+
+								Trusted Bitcoiner
+
+												Re: OFFICIAL LAUNCH: New Protocol Layer Starting From �The Exodus Address�
+
+												July 31, 2013, 08:11:10 PM
+
+										   �#5
+
+							Quote from: ripper234 on July 31, 2013, 08:06:53 PM
+I would also be interested to know who in the Bitcoin has reviewed the paper, and what was their general sentiment about it.
+
+all i've seen about this project is this post, i am interested, i'm not sure i like the idea that my MasterCoin are sold at a fixed price by 1 central authority, and the fact that the MasterCoins are piggybacked on the blockchain, why not create a new Alt Coin?
+
+							  Xotika.TV  
+powered by bitcoin
+
+  Relax and Enjoy Live Shows for Bitcoin  
+✲ Tip Hot Girls Online with Bitcoin ✲ Accepts Bitcoin or Dogecoin and many more! ✲
+
+							dacoinminster (OP)
+
+								Legendary
+
+								Activity: 1274
+
+								Merit: 1050
+
+								Rational Exuberance
+
+												Re: OFFICIAL LAUNCH: New Protocol Layer Starting From �The Exodus Address�
+
+												July 31, 2013, 08:15:02 PM
+
+										   �#6
+
+							Quote from: adamstgBit on July 31, 2013, 08:11:10 PM
+Quote from: ripper234 on July 31, 2013, 08:06:53 PM
+I would also be interested to know who in the Bitcoin has reviewed the paper, and what was their general sentiment about it.
+
+all i've seen about this project is this post, i am interested, i'm not sure i like the idea that my MasterCoin are sold at a fixed price by 1 central authority, and the fact that the MasterCoins are piggybacked on the blockchain, why not create a new Alt Coin?
+
+See the intro to the spec for why I didn't make an alt coin.
+
+Ripper, that is a lot of questions! I'm working on a reply right now . . . 
+
+							I wrote The Second Bitcoin Whitepaper
+Check out my attempt at using memes to explain bitcoin
+I have seen bitcoin's dystopian future
+
+							ripper234
+
+								Legendary
+
+								Activity: 1358
+
+								Merit: 1005
+
+								Ron Gross
+
+												Re: OFFICIAL LAUNCH: New Protocol Layer Starting From �The Exodus Address�
+
+												July 31, 2013, 08:16:47 PM
+
+										   �#7
+
+							Was the whitepaper just changed from v0.7 to v1? The title says version 1, but the history says v0.7. Was anything changed between 0.7 and v1 except the "launched" status and the Exodus Address? It's a shame that more time wasn't allowed between the 0.7 release and the launch.
+
+Will all funds sent to the Exodus Address (nice name BTW) be used solely for promoting MasterCoin? Ever?
+
+Suppose you transfer all of your Bitcoins to the Exodus Address now, and further suppose that one year from now you decide to stop working on MasterCoin. What happens to the bitcoins that the Exodus Address collected, including yours and other people BTC? What reason do you have not to transfer all your Bitcoins to the Exodus Address right now?
+
+Quote
+attempting to purchase MasterCoins from an online web wallet will likely result in the permanent loss of those MasterCoins
+
+To the best of my knowledge, funds sent from a single address in MyWallet / BlockChain.info to MasterCoin should be safe. Can you comment on this?
+
+							Please do not pm me, use ron@bitcoin.org.il instead
+Mastercoin Executive Director
+Co-founder of the Israeli Bitcoin Association
+
+							adamstgBit
+
+								Legendary
+
+								Activity: 1904
+
+								Merit: 1039
+
+								Trusted Bitcoiner
+
+												Re: OFFICIAL LAUNCH: New Protocol Layer Starting From �The Exodus Address�
+
+												July 31, 2013, 08:31:11 PM
+
+										   �#8
+
+							is there a windows client i can download?
+
+i am eager to generate myself 100oz of non existent GOLD  and sell it on this crazy system!  
+
+							  Xotika.TV  
+powered by bitcoin
+
+  Relax and Enjoy Live Shows for Bitcoin  
+✲ Tip Hot Girls Online with Bitcoin ✲ Accepts Bitcoin or Dogecoin and many more! ✲
+
+							dacoinminster (OP)
+
+								Legendary
+
+								Activity: 1274
+
+								Merit: 1050
+
+								Rational Exuberance
+
+												Re: OFFICIAL LAUNCH: New Protocol Layer Starting From �The Exodus Address�
+
+												July 31, 2013, 08:38:39 PM
+
+										   �#9
+
+							Quote from: ripper234 on July 31, 2013, 08:04:48 PM
+
+I would also add a section that attempts to model the economic behavior and effects of MasterCoin. How many mastercoins will there be now? Ever? How is the expected rate of Bitcoin-Mastercoin expected to behave under a few  scenarios? Didn't you have such text in the first version of the paper?
+
+The number of MasterCoins is defined as the number which are purchased. The last revision of the paper did have a complicated scheme to make sure bitcoins stayed valuable long enough, but I took it out since that seems like less of a concern now that bitcoin is more mature.
+
+Quote from: ripper234 on July 31, 2013, 08:04:48 PM
+0. What is the MasterCoin three letter abbreviation? You should clarify that your original MasterCoin, and the new "usurper" MasterCoin are not related in any way, and that you have prior claim to the MasterCoin name. 
+
+I did mention the usurper in the OP on this thread  I haven't decided on a three-letter abbreviation. I'm open to suggestions.
+
+Quote from: ripper234 on July 31, 2013, 08:04:48 PM
+1. Aren't you begging the question?
+
+Quote
+
+Summary
+-----------
+
+The new protocol layers described in this document
+...
+Will richly reward early adopters of the new protocol, in proportion to how successful it is.
+
+Assumptions
+---------------
+
+New protocol layers on top of the bitcoin protocol will increase bitcoin values, consolidate our message to the world, and concentrate our efforts, while still allowing individuals and groups to
+issue new currencies with experimental new rules. The success of any experimental currency protocol layer will enhance the value and success of the foundational bitcoin protocol.
+
+Hmmm. Maybe. I'm open to suggestions for rewording that.
+
+Quote from: ripper234 on July 31, 2013, 08:04:48 PM
+2. Fair release schedule
+
+You should pre-declare a date on which you will reveal the precise exodus address. Since the protocol gives bonuses to early adopters on a per week (and part of) before August 31th 2013, which isn't too far away, the address should be revealed way before that, and ample time (at least 1-2 days, preferably 7 days) should be be given where no extra bonus is given. In other words, people should have at least a few days from the moment the exodus address is revealed, in which all funds sent to the exodus address are capped in the amount of Bitcoins they send. There can be a bonus for early adopters, but everyone should have a fair chance to invest.
+
+The cat is out of the bag now. The exodus address is posted in the latest revision of the spec and in the OP here. (The one Ripper was looking atbefore didn't have the Exodus Address in it)
+
+Nobody has sent any coins there yet though, and I am delaying my own purchase so I don't make everyone mad by getting the best exchange rate moments after the announcement 
+
+Quote from: ripper234 on July 31, 2013, 08:04:48 PM
+3. Who has the private keys for the exodus address? If it is you, this should be stated explicitly. It can also be a m-of-n address where there are n "MasterCoin project directors". Or rather, is this a sinkhole address like the original MasterCoin design, which has no feasible private key? (instead of this, you can send to an unspendable script which is guaranteed to be a sinkhole, not just computationally infeasible)
+
+The Exodus address is controlled by a wallet in an offline-only computer running the armory client. I'm the only one with access right now, although my family does have a procedure to recover that wallet if I die.
+
+Quote from: ripper234 on July 31, 2013, 08:04:48 PM
+4. Hiding MasterCoin Protocol Data in the Block Chain
+I would rename it to Encoding MasterCoin Protocol Data in the Block Chain.
+I think this section deserves some more elaboration on motivation and technique.
+
+5. Fake bitcoin addresses require more explaining. How does one generate a fake address? Where did the magical "20 bytes" come from?
+
+The hash of the public key which becomes the bitcoin address is 160 bits (20 bytes) plus a checksum and version number. You can read about that here: https://en.bitcoin.it/wiki/Technical_background_of_Bitcoin_addresses
+
+Basically, I'm replacing that 20 bytes with my own data.
+
+Quote from: ripper234 on July 31, 2013, 08:04:48 PM
+6. Using block times gap to encode transaction is vulnerable. A coalition of miners might collude in order to postpone some of a group of transactions that were broadcast to the network at the same time. This might also happen naturally as network traffic grows - we do not know enough at this point to predict how fast transactions will get mined, and how that would depend on fees.
+
+That is an interesting attack vector. Note that using sendmany avoids this possibility. Also, colluding miners might be able to corrupt a transaction which is broken up, but they couldn't change it.
+
+Quote from: ripper234 on July 31, 2013, 08:04:48 PM
+7. I think that the Saving/Guardian model, while perhaps not adding anything qualitative to Bitcoin (it can be "implemented" by correctly securing and backing up your private keys and passwords), does add some nice ease of use to the protocol.
+
+Thanks!
+
+Quote from: ripper234 on July 31, 2013, 08:04:48 PM
+8. "Selling MasterCoins for Other MasterCoin-Derived Currencies" seems to lack a time limit parameter, by mistake I assume.
+
+Offers to sell are good until cancelled under the current spec, although that could easily be changed, I suppose.
+
+Quote from: ripper234 on July 31, 2013, 08:04:48 PM
+9. "Registering a Data Stream" can use some motivational example. When would someone want to "publish the price of Gold" in the blockchain? What does this mean? (which Gold price? His price?)
+
+Data stream providers make money when people bet on their data streams. Presumably they would get the price of gold per ounce from public sources. 
+
+Quote from: ripper234 on July 31, 2013, 08:04:48 PM
+10. <s>"Only the first payment sent from that address in a given day (as determined by block-chain timestamps) will be considered ticker data" - why is the timespan of "a day" special here? What does it mean to "be considered as ticker data"?</s>
+
+After reading ahead, I understand the motivation of the division to days is the aggression factor of trust funds. It should be noted at this point of the paper ("Tickers and the reason for their granularity will be explained later on"). 
+
+I don't want a ticker flooding the block chain, so I chose a day, since a lot of medium-term traders use that timescale by default. If a ticker published 10 updates in a day, the protocol would only look at the first one (the rest would be ignored). I agree that the day-limit could use better explanation in that spot.
+
+Quote from: ripper234 on July 31, 2013, 08:04:48 PM
+11. Bet fees ("The other 0.5% goes to the creator of the data stream") - These should be configurable by the stream owner. I should be able to create streams with arbitrary fees.
+
+I like that. I was trying to keep things simple, but this would be a fairly easy change to make.
+
+Quote from: ripper234 on July 31, 2013, 08:04:48 PM
+12. Aggression factors - when during the day do the trust funds take action? One idea is at the end of each day, or (giving the data sources ample time to publish data whenever they want during the day).
+
+I meant to mention in the paper that the protocol actions are calculated when the ticker sends the data, since the data is known to be accurate at that time.
+
+Quote from: ripper234 on July 31, 2013, 08:04:48 PM
+I suggest giving an option for alternate aggression tactic - instead of increasing the buyout each day, simply buy X% of the relevant currency each day, without increasing X. It is not immediately clear which aggression tactic is "better", so it would be prudent to support both and let creators of coins decide which tactic they prefer. More variations on the aggression tactic is possible (you can allocate a protocol field to the tactic, and not necessarily decide on all the precise tactics now, but allow room for improvement in a future MIP (MasterCoin Improvement Proposal).
+
+I definitely would like to experiment with other ways of doing this. I modeled my method after the integral gain of PID loops.
+
+							I wrote The Second Bitcoin Whitepaper
+Check out my attempt at using memes to explain bitcoin
+I have seen bitcoin's dystopian future
+
+							dacoinminster (OP)
+
+								Legendary
+
+								Activity: 1274
+
+								Merit: 1050
+
+								Rational Exuberance
+
+												Re: OFFICIAL LAUNCH: New Protocol Layer Starting From �The Exodus Address�
+
+												July 31, 2013, 08:40:33 PM
+
+										   �#10
+
+							Quote from: adamstgBit on July 31, 2013, 08:31:11 PM
+is there a windows client i can download?
+
+i am eager to generate myself 100oz of non existent GOLD  and sell it on this crazy system!  
+
+Heh. Even once the protocol is fully implemented, you won't be able to do that. Funds used to purchase a new currency go into an escrow fund which is used to maintain the target value of that currency.
+
+							I wrote The Second Bitcoin Whitepaper
+Check out my attempt at using memes to explain bitcoin
+I have seen bitcoin's dystopian future
+
+							ripper234
+
+								Legendary
+
+								Activity: 1358
+
+								Merit: 1005
+
+								Ron Gross
+
+												Re: OFFICIAL LAUNCH: New Protocol Layer Starting From �The Exodus Address�
+
+												July 31, 2013, 08:45:17 PM
+
+										   �#11
+
+							Quote from: dacoinminster on July 31, 2013, 08:38:39 PM
+Quote from: ripper234 on July 31, 2013, 08:04:48 PM
+1. Aren't you begging the question?
+
+Quote
+
+Summary
+-----------
+
+The new protocol layers described in this document
+...
+Will richly reward early adopters of the new protocol, in proportion to how successful it is.
+
+Assumptions
+---------------
+
+New protocol layers on top of the bitcoin protocol will increase bitcoin values, consolidate our message to the world, and concentrate our efforts, while still allowing individuals and groups to
+issue new currencies with experimental new rules. The success of any experimental currency protocol layer will enhance the value and success of the foundational bitcoin protocol.
+
+Hmmm. Maybe. I'm open to suggestions for rewording that.
+
+Perhaps you could put the source for the paper (latex?) on github, and people can send pull requests?
+Anyway I won't do it right now, too tired. Perhaps you, me, or someone else, will suggest better wording in the future.
+
+							Please do not pm me, use ron@bitcoin.org.il instead
+Mastercoin Executive Director
+Co-founder of the Israeli Bitcoin Association
+
+							ripper234
+
+								Legendary
+
+								Activity: 1358
+
+								Merit: 1005
+
+								Ron Gross
+
+												Re: OFFICIAL LAUNCH: New Protocol Layer Starting From �The Exodus Address�
+
+												July 31, 2013, 08:50:20 PM
+
+										   �#12
+
+							BTW, a quick consideration - it might not be too late to briefly postpone the launch in order to setup a board of directors for the project and setting up m-of-n addresses.
+
+I would happily serve in such a board, as I'm sure other trusted members of the community - you might gain more trust in MasterCoin by removing yourself as a benevolent dictator / point of failure.
+
+You could also take the extra 1-2 weeks to revise and publically review the protocol.
+After waiting so much time, why the sudden rush to execute without a proper public review process?
+
+							Please do not pm me, use ron@bitcoin.org.il instead
+Mastercoin Executive Director
+Co-founder of the Israeli Bitcoin Association
+
+							adamstgBit
+
+								Legendary
+
+								Activity: 1904
+
+								Merit: 1039
+
+								Trusted Bitcoiner
+
+												Re: OFFICIAL LAUNCH: New Protocol Layer Starting From �The Exodus Address�
+
+												July 31, 2013, 09:03:18 PM
+
+										   �#13
+
+							i'm trying to understand how its this basicly works...
+
+lets say I send you 1 MasterCoin
+
+the client will generate a BTC TX and add in some special notes to the TX, your system then scans the blockchain for these special notes to determine the balance of all the MasterCoin accounts?
+
+if so, where will the funds come from to pay the BTC TX fee?
+
+							  Xotika.TV  
+powered by bitcoin
+
+  Relax and Enjoy Live Shows for Bitcoin  
+✲ Tip Hot Girls Online with Bitcoin ✲ Accepts Bitcoin or Dogecoin and many more! ✲
+
+							dacoinminster (OP)
+
+								Legendary
+
+								Activity: 1274
+
+								Merit: 1050
+
+								Rational Exuberance
+
+												Re: OFFICIAL LAUNCH: New Protocol Layer Starting From �The Exodus Address�
+
+												July 31, 2013, 09:04:02 PM
+
+										   �#14
+
+							Quote from: giszmo on July 31, 2013, 08:49:41 PM
+Excuse my ignorance but so far all screams scam. So it took you 2 years to invent this scheme that involves us sending money to your address and "many devs" support your scheme but they don't show their support here?
+maybe not scam but I will just watch for now.
+
+I wouldn't say that any bitcoin devs have explicitly endorsed this, just that I sent a preview of the spec to several of them, and the ones that responded were encouraging.
+
+							I wrote The Second Bitcoin Whitepaper
+Check out my attempt at using memes to explain bitcoin
+I have seen bitcoin's dystopian future
+
+							dacoinminster (OP)
+
+								Legendary
+
+								Activity: 1274
+
+								Merit: 1050
+
+								Rational Exuberance
+
+												Re: OFFICIAL LAUNCH: New Protocol Layer Starting From �The Exodus Address�
+
+												July 31, 2013, 09:05:11 PM
+
+										   �#15
+
+							Quote from: adamstgBit on July 31, 2013, 09:03:18 PM
+i'm trying to understand how its this basicly works...
+
+lets say I send you 1 MasterCoin
+
+the client will generate a BTC TX and add in some special notes to the TX, your system then scans the blockchain for these special notes to determine the balance of all the MasterCoin accounts?
+
+if so, where will the funds come from to pay the BTC TX fee?
+
+Yup! Everybody running the protocol scans the block chain looking for the encoded protocol messages.
+
+Bitcoins are still needed to pay transaction fees. No getting around that.
+
+							I wrote The Second Bitcoin Whitepaper
+Check out my attempt at using memes to explain bitcoin
+I have seen bitcoin's dystopian future
+
+							ripper234
+
+								Legendary
+
+								Activity: 1358
+
+								Merit: 1005
+
+								Ron Gross
+
+												Re: OFFICIAL LAUNCH: New Protocol Layer Starting From �The Exodus Address�
+
+												July 31, 2013, 09:06:47 PM
+
+										   �#16
+
+							One more thing - I would entirely remove the part that "disses" alt currencies.
+Alts are important, they serve as a hedge against various potential flaws in Bitcoin.
+They are an economics experiment.
+
+MasterCoin is important regardless of alts - your paper does not need to downplay them.
+
+							Please do not pm me, use ron@bitcoin.org.il instead
+Mastercoin Executive Director
+Co-founder of the Israeli Bitcoin Association
+
+							dacoinminster (OP)
+
+								Legendary
+
+								Activity: 1274
+
+								Merit: 1050
+
+								Rational Exuberance
+
+												Re: OFFICIAL LAUNCH: New Protocol Layer Starting From �The Exodus Address�
+
+												July 31, 2013, 09:08:54 PM
+
+										   �#17
+
+							Quote from: ripper234 on July 31, 2013, 08:50:20 PM
+BTW, a quick consideration - it might not be too late to briefly postpone the launch in order to setup a board of directors for the project and setting up m-of-n addresses.
+
+I would happily serve in such a board, as I'm sure other trusted members of the community - you might gain more trust in MasterCoin by removing yourself as a benevolent dictator / point of failure.
+
+You could also take the extra 1-2 weeks to revise and publically review the protocol.
+After waiting so much time, why the sudden rush to execute without a proper public review process?
+
+I did a co-founder search awhile back: 
+
+http://www.reddit.com/r/Bitcoin/comments/1fqgn0/will_you_be_my_cofounder_professional_salary/
+https://bitcointalk.org/index.php?topic=226215.0
+
+I got some replies but nobody really had what I needed then.
+
+The protocol may change as it gets implemented. Right now is just the fund-raiser. I agree it would be cool to have multiple people helping me hold the coins. I approached several people about helping me hold the coins m-of-n style, but they were all too busy.
+
+							I wrote The Second Bitcoin Whitepaper
+Check out my attempt at using memes to explain bitcoin
+I have seen bitcoin's dystopian future
+
+							dacoinminster (OP)
+
+								Legendary
+
+								Activity: 1274
+
+								Merit: 1050
+
+								Rational Exuberance
+
+												Re: OFFICIAL LAUNCH: New Protocol Layer Starting From �The Exodus Address�
+
+												July 31, 2013, 09:13:09 PM
+
+										   �#18
+
+							Quote from: ripper234 on July 31, 2013, 09:06:47 PM
+One more thing - I would entirely remove the part that "disses" alt currencies.
+Alts are important, they serve as a hedge against various potential flaws in Bitcoin.
+They are an economics experiment.
+
+MasterCoin is important regardless of alts - your paper does not need to downplay them.
+
+I was trying to explain why I didn't just build my own alt currency, but I'm afraid my bitcoin snobbery comes through a bit there. I should at least acknowledge that some of them are running some interesting experiments, however many horrible also-rans there may be 
+
+							I wrote The Second Bitcoin Whitepaper
+Check out my attempt at using memes to explain bitcoin
+I have seen bitcoin's dystopian future
+
+							adamstgBit
+
+								Legendary
+
+								Activity: 1904
+
+								Merit: 1039
+
+								Trusted Bitcoiner
+
+												Re: OFFICIAL LAUNCH: New Protocol Layer Starting From �The Exodus Address�
+
+												July 31, 2013, 09:17:24 PM
+
+										   �#19
+
+							I can buy some today, but i won't be able to play with them until you have implemented the client.
+
+are you just starting this implantation?
+how long do you think it will take to get this ready?
+will it be open source?
+
+right now this is me:
+
+							  Xotika.TV  
+powered by bitcoin
+
+  Relax and Enjoy Live Shows for Bitcoin  
+✲ Tip Hot Girls Online with Bitcoin ✲ Accepts Bitcoin or Dogecoin and many more! ✲
+
+							dacoinminster (OP)
+
+								Legendary
+
+								Activity: 1274
+
+								Merit: 1050
+
+								Rational Exuberance
+
+												Re: OFFICIAL LAUNCH: New Protocol Layer Starting From �The Exodus Address�
+
+												July 31, 2013, 09:21:51 PM
+
+										   �#20
+
+							Quote from: adamstgBit on July 31, 2013, 09:17:24 PM
+I can buy some today, but i won't be able to play with them until you have implemented the client.
+
+are you just starting this implantation?
+how long do you think it will take to get this ready?
+will it be open source?
+
+right now this is me:
+
+That is a very good question. It depends a lot on how much money I raise. Huge funds would imply I could move pretty quick. I'm not counting on that though. I'm anticipating a pretty small investment from the community, and a much slower rate of progress (see the risks document)
+
+Definitely open source.
+
+Also, I made that meme! Did you find it in my signature?
+
+							I wrote The Second Bitcoin Whitepaper
+Check out my attempt at using memes to explain bitcoin
+I have seen bitcoin's dystopian future
+
+		Pages:  [1] 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51  ... 163 
+
+		Print
+
+				Bitcoin Forum > Alternate cryptocurrencies > Altcoin Discussion > MasterCoin: New Protocol Layer Starting From �The Exodus Address�
+
+				 « previous topic next topic »
+
+		Jump to:
+		 0 && this.options[this.selectedIndex].value) window.location.href = smf_scripturl + this.options[this.selectedIndex].value.substr(smf_scripturl.indexOf('?') == -1 || this.options[this.selectedIndex].value.substr(0, 1) != '?' ? 0 : 1);">
+			Please select a destination:
+			-----------------------------
+			Bitcoin
+			-----------------------------
+			 => Bitcoin Discussion
+			 ===> Legal
+			 ===> Press
+			 ===> Meetups
+			 ===> Important Announcements
+			 => Development & Technical Discussion
+			 ===> Wallet software
+			 =====> Electrum
+			 =====> Bitcoin Wallet for Android
+			 =====> BitcoinJ
+			 =====> Armory
+			 =====> Mycelium
+			 =====> Hardware wallets
+			 => Mining
+			 ===> Mining support
+			 ===> Pools
+			 ===> Mining software (miners)
+			 ===> Hardware
+			 =====> Group buys
+			 ===> Mining speculation
+			 => Bitcoin Technical Support
+			 => Project Development
+			-----------------------------
+			Economy
+			-----------------------------
+			 => Economics
+			 ===> Speculation
+			 => Marketplace
+			 ===> Goods
+			 =====> Computer hardware
+			 =====> Digital goods
+			 =======> Invites & Accounts
+			 =====> Collectibles
+			 ===> Services
+			 =====> Campaigns & Bounties
+			 ===> Currency exchange
+			 ===> Gambling
+			 =====> Games and rounds
+			 =====> Investor-based games
+			 =====> Gambling discussion
+			 ===> Lending
+			 =====> Long-term offers
+			 ===> Securities
+			 ===> Auctions
+			 ===> Service Announcements
+			 =====> Micro Earnings
+			 ===> Service Discussion
+			 =====> Web Wallets
+			 =====> Exchanges
+			 => Trading Discussion
+			 ===> Scam Accusations
+			 ===> Reputation
+			-----------------------------
+			Other
+			-----------------------------
+			 => Meta
+			 ===> Bitcoin Wiki
+			 => Politics & Society
+			 => Beginners & Help
+			 => Off-topic
+			 => Serious discussion
+			 ===> Ivory Tower
+			 => Archival
+			 ===> New forum software
+			 ===> Корзина
+			 ===> CPU/GPU Bitcoin mining hardware
+			 ===> Chinese students
+			 ===> Obsolete (buying)
+			 ===> Obsolete (selling)
+			 ===> MultiBit
+			-----------------------------
+			Alternate cryptocurrencies
+			-----------------------------
+			 => Altcoin Discussion
+			 => Announcements (Altcoins)
+			 ===> Tokens (Altcoins)
+			 => Mining (Altcoins)
+			 ===> Pools (Altcoins)
+			 => Marketplace (Altcoins)
+			 ===> Service Announcements (Altcoins)
+			 ===> Service Discussion (Altcoins)
+			 ===> Bounties (Altcoins)
+			 => Speculation (Altcoins)
+			-----------------------------
+			Local
+			-----------------------------
+			 => العربية (Arabic)
+			 ===> العملات البديلة (Altcoins)
+			 =====> النقاشات
+			 ===> إستفسارات و أسئلة المبتدئين
+			 ===> التعدين
+			 ===> النقاشات الأخرى
+			 ===> منصات التبادل
+			 => Bahasa Indonesia (Indonesian)
+			 ===> Marketplace (Bahasa Indonesia)
+			 ===> Mining (Bahasa Indonesia)
+			 ===> Altcoins (Bahasa Indonesia)
+			 ===> Trading dan Spekulasi
+			 ===> Ekonomi, Politik, dan Budaya
+			 ===> Topik Lainnya
+			 => Espa�ol (Spanish)
+			 ===> Mercado y Econom�a
+			 =====> Servicios
+			 =====> Trading y especulaci�n
+			 ===> Hardware y Miner�a
+			 ===> Esquina Libre
+			 ===> Mercadillo
+			 =====> Mexico
+			 =====> Argentina
+			 =====> Espa�a
+			 =====> Centroamerica y Caribe
+			 ===> Primeros pasos y ayuda
+			 ===> Altcoins (criptomonedas alternativas)
+			 =====> Miner�a de altcoins
+			 =====> Servicios
+			 =====> Tokens (Espa�ol)
+			 => 中文 (Chinese)
+			 ===> 跳蚤市场
+			 ===> 山寨币
+			 ===> 媒体
+			 ===> 挖矿
+			 ===> 离题万里
+			 => Hrvatski (Croatian)
+			 ===> Trgovina
+			 ===> Altcoins (Hrvatski)
+			 =====> Announcements (Hrvatski)
+			 ===> Off-topic (Hrvatski)
+			 => Deutsch (German)
+			 ===> Anf�nger und Hilfe
+			 ===> Mining (Deutsch)
+			 ===> Trading und Spekulation
+			 ===> Projektentwicklung
+			 ===> Off-Topic (Deutsch)
+			 ===> Treffen
+			 ===> Presse 
+			 ===> Altcoins (Deutsch)
+			 =====> Announcements (Deutsch)
+			 ===> Marktplatz
+			 =====> Auktionen
+			 =====> Suche
+			 =====> Biete
+			 => Ελληνικά (Greek)
+			 ===> Αγορά
+			 ===> Mining Discussion (Ελληνικά)
+			 ===> Altcoins (Ελληνικά)
+			 =====> Altcoin Announcements (Ελληνικά)
+			 =====> Altcoin Mining (Ελληνικά)
+			 => עברית (Hebrew)
+			 => Fran�ais
+			 ===> Actualit� et News
+			 ===> D�butants
+			 ===> Discussions g�n�rales et utilisation du Bitcoin
+			 ===> Mining et Hardware
+			 ===> �conomie et sp�culation
+			 ===> Place de march�
+			 =====> �changes
+			 =====> Produits et services
+			 =====> Petites annonces
+			 ===> Le Bitcoin et la loi
+			 ===> Wiki, documentation et traduction
+			 ===> D�veloppement et technique
+			 ===> Vos sites et projets
+			 ===> Hors-sujet
+			 ===> Altcoins (Fran�ais)
+			 =====> Annonces
+			 => India
+			 ===> Mining (India)
+			 ===> Marketplace (India)
+			 ===> Regional Languages (India)
+			 ===> Press & News from India
+			 ===> Alt Coins (India)
+			 ===> Buyer/ Seller Reputations (India)
+			 ===> Off-Topic (India)
+			 => Italiano (Italian)
+			 ===> Guide (Italiano)
+			 ===> Progetti
+			 ===> Discussioni avanzate e sviluppo
+			 ===> Trading, analisi e speculazione
+			 ===> Mercato
+			 =====> Mercato valute
+			 =====> Beni
+			 =====> Servizi
+			 =====> Esercizi commerciali
+			 =====> Hardware/Mining (Italiano)
+			 =====> Gambling (Italiano)
+			 ===> Accuse scam/truffe
+			 ===> Mining (Italiano)
+			 ===> Alt-Currencies (Italiano)
+			 =====> Annunci
+			 ===> Raduni/Meeting (Italiano)
+			 ===> Crittografia e decentralizzazione
+			 ===> Off-Topic (Italiano)
+			 => 日本語 (Japanese)
+			 ===> アルトコイン
+			 => Nederlands (Dutch)
+			 ===> Markt
+			 ===> Gokken/lotterijen
+			 ===> Mining (Nederlands)
+			 ===> Beurzen
+			 ===> Alt Coins (Nederlands)
+			 ===> Off-topic (Nederlands)
+			 ===> Meetings (Nederlands)
+			 => Nigeria (Naija)
+			 ===> Politics and society (Naija)
+			 ===> Off-topic (Naija)
+			 => 한국어 (Korean)
+			 ===> 대체코인 Alt Coins (한국어)
+			 => Pilipinas
+			 ===> Altcoins (Pilipinas)
+			 =====> Altcoin Announcements (Pilipinas)
+			 ===> Pamilihan
+			 ===> Others (Pilipinas)
+			 => Polski
+			 ===> Tablica ogłoszeń
+			 ===> Alternatywne kryptowaluty
+			 =====> Nowe kryptowaluty i tokeny
+			 =====> Tablica ogłoszeń (altcoiny)
+			 => Portugu�s (Portuguese)
+			 ===> Primeiros Passos (Iniciantes)
+			 ===> Economia & Mercado
+			 ===> Minera��o em Geral
+			 ===> Desenvolvimento & Discuss�es T�cnicas
+			 ===> Criptomoedas Alternativas
+			 ===> Brasil
+			 ===> Portugal
+			 => Русский (Russian)
+			 ===> Новички
+			 ===> Cepвиcы
+			 =====> Барахолка
+			 =====> Обменники
+			 ===> Идеи
+			 ===> Кодеры
+			 ===> Майнеры
+			 ===> Политика
+			 ===> Трейдеры
+			 ===> Альтернативные криптовалюты
+			 =====> Токены
+			 =====> Бayнти и aиpдpoпы
+			 ===> Хайпы
+			 ===> Работа
+			 ===> Разное
+			 ===> Oбcyждeниe Bitcoin
+			 =====> Новости
+			 =====> Юристы
+			 => Rom�nă (Romanian)
+			 ===> Anunturi importante
+			 ===> Offtopic
+			 ===> Market
+			 =====> Discutii Servicii
+			 ===> Minerit
+			 ===> Tutoriale
+			 ===> Bine ai venit!
+			 ===> Presa
+			 ===> Altcoins (Monede Alternative)
+			 =====> Anunturi Monede Alternative
+			 => Skandinavisk
+			 => T�rk�e (Turkish)
+			 ===> Bitcoin Haberleri
+			 ===> Pazar Alanı
+			 ===> Madencilik
+			 ===> Ekonomi
+			 ===> Servisler
+			 =====> Fonlar
+			 ===> Proje Geliştirme
+			 ===> Alternatif Kripto-Paralar
+			 =====> Madencilik (Alternatif Kripto-Paralar)
+			 =====> Duyurular (Alternatif Kripto-Paralar)
+			 ===> Konu Dışı
+			 ===> Yeni Başlayanlar & Yardım
+			 ===> Buluşmalar
+			 => Other languages/locations
+
+		Powered by SMF 1.1.19 | 
+SMF © 2006-2009, Simple Machines
+
+	Loading...
+

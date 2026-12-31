@@ -679,3 +679,126 @@ fn symlink_store_path_is_refused_on_open() {
     let _ = std::fs::remove_file(&link);
     let _ = std::fs::remove_file(&real);
 }
+
+// --- #714 cases 26-27: cross-process OS-lock hold, clean exit, and kill ----
+
+/// Child-process lock holder, spawned by the two tests below via
+/// `current_exe --exact ... --ignored`. Takes the OS lock on the store
+/// file, signals readiness, then holds the lock until the release file
+/// appears (clean exit) or the parent kills it.
+#[test]
+#[ignore = "child-process lock holder spawned by the cross-process lock tests"]
+fn bypass714_lock_holder_child() {
+    let path = std::env::var("MCSU_LOCK_HOLDER_PATH").unwrap();
+    let ready = std::env::var("MCSU_LOCK_HOLDER_READY").unwrap();
+    let release = std::env::var("MCSU_LOCK_HOLDER_RELEASE").unwrap();
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    f.try_lock().expect("child must take the OS lock");
+    std::fs::write(&ready, b"locked").unwrap();
+    for _ in 0..12_000 {
+        if std::path::Path::new(&release).exists() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+fn spawn_lock_holder(path: &PathBuf) -> (std::process::Child, PathBuf, PathBuf) {
+    let ready = temp_store_path("lock-ready");
+    let release = temp_store_path("lock-release");
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "bypass714_lock_holder_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("MCSU_LOCK_HOLDER_PATH", path)
+        .env("MCSU_LOCK_HOLDER_READY", &ready)
+        .env("MCSU_LOCK_HOLDER_RELEASE", &release)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn lock-holder child");
+    for _ in 0..1_000 {
+        if ready.exists() {
+            return (child, ready, release);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("lock-holder child never signalled readiness");
+}
+
+#[test]
+fn bypass714_a_live_process_blocks_claims_until_it_exits() {
+    let path = temp_store_path("xproc-exit");
+    let store = SingleUseStore::create(&path).unwrap();
+    assert!(store.claim_burn_once(nonce(0xa1)).is_ok());
+    let leaf = WotsLeafKey::new([0x44; 32], 0);
+    // check_pin_digest is the non-mutating pre-check: it accepts a free
+    // leaf without appending, and refuses a conflicting digest.
+    assert!(store.check_pin_digest(leaf, sha256(b"xproc-a")).is_ok());
+    let len_before = std::fs::metadata(&path).unwrap().len();
+    assert!(store.check_pin_digest(leaf, sha256(b"xproc-a")).is_ok());
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().len(),
+        len_before,
+        "check_pin_digest must not append to the WAL"
+    );
+
+    let (mut child, ready, release) = spawn_lock_holder(&path);
+    // Capture the blocked results first, then release the child, so a
+    // failed assertion cannot strand a lock-holding process.
+    let blocked_burn = store.claim_burn_once(nonce(0xa2));
+    let blocked_pin = store.claim_pin_digest(leaf, sha256(b"xproc-a"));
+    let blocked_open = SingleUseStore::open(&path);
+    std::fs::write(&release, b"go").unwrap();
+    let status = child.wait().expect("wait for lock-holder child");
+    assert!(status.success(), "lock-holder child must exit cleanly");
+    assert!(blocked_burn.is_err(), "burn under a live foreign lock must refuse");
+    assert!(blocked_pin.is_err(), "pin under a live foreign lock must refuse");
+    assert!(blocked_open.is_err(), "open under a live foreign lock must refuse");
+
+    // After the holder exits, prior state is intact and claims work again.
+    assert!(store.claim_burn_once(nonce(0xa1)).is_err(), "pre-lock burn stays burned");
+    assert!(store.claim_burn_once(nonce(0xa2)).is_ok());
+    assert!(store.claim_pin_digest(leaf, sha256(b"xproc-a")).is_ok());
+    assert!(store.check_pin_digest(leaf, sha256(b"xproc-b")).is_err());
+    let _ = std::fs::remove_file(&ready);
+    let _ = std::fs::remove_file(&release);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn bypass714_a_live_process_blocks_claims_until_it_is_killed() {
+    let path = temp_store_path("xproc-kill");
+    let store = SingleUseStore::create(&path).unwrap();
+    let leaf = WotsLeafKey::new([0x45; 32], 1);
+    assert!(store.claim_pin_digest(leaf, sha256(b"kill-a")).is_ok());
+
+    let (mut child, ready, release) = spawn_lock_holder(&path);
+    let blocked_burn = store.claim_burn_once(nonce(0xb1));
+    let blocked_pin = store.claim_pin_digest(
+        WotsLeafKey::new([0x45; 32], 2),
+        sha256(b"kill-b"),
+    );
+    child.kill().expect("kill lock-holder child");
+    let _ = child.wait().expect("reap killed lock-holder child");
+    assert!(blocked_burn.is_err(), "burn under a live foreign lock must refuse");
+    assert!(blocked_pin.is_err(), "pin under a live foreign lock must refuse");
+
+    // The kernel releases the lock on process death; the WAL written
+    // before the kill is intact, so the pin survives and new claims work.
+    assert!(store.claim_pin_digest(leaf, sha256(b"kill-b")).is_err());
+    assert!(store.claim_burn_once(nonce(0xb1)).is_ok());
+    assert!(store
+        .claim_pin_digest(WotsLeafKey::new([0x45; 32], 2), sha256(b"kill-b"))
+        .is_ok());
+    let _ = std::fs::remove_file(&ready);
+    let _ = std::fs::remove_file(&release);
+    let _ = std::fs::remove_file(&path);
+}

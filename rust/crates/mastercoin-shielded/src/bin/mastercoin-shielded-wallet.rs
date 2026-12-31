@@ -19,6 +19,7 @@ use mastercoin_shielded::wallet_catalog::{
 };
 use mastercoin_shielded::wallet_store::{
     load_encrypted_wallet, save_encrypted_wallet, DEFAULT_KDF_ROUNDS,
+    MIN_BACKUP_PASSPHRASE_LEN,
 };
 use mastercoin_shielded::zeroize::zeroize_bytes;
 use mastercoin_wire::hex;
@@ -693,10 +694,15 @@ fn main() -> ExitCode {
                     let effective_pool = if flag_val(&args, "--pool").is_some() {
                         pool.clone()
                     } else {
-                        stored.pool_addr
+                        stored.pool_addr.clone()
                     };
-                    ShieldedWallet::from_seed(stored.seed.as_bytes(), effective_pool)
-                        .with_wallet_file(path)
+                    match ShieldedWallet::from_stored_wallet(&stored, effective_pool) {
+                        Ok(w) => w.with_wallet_file_and_passphrase(path, &pass),
+                        Err(e) => {
+                            eprintln!("error restoring subaddress state: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
                 }
                 Err(e) => {
                     eprintln!("error loading encrypted wallet: {e}");
@@ -704,6 +710,12 @@ fn main() -> ExitCode {
                 }
             }
         } else {
+            if pass.len() < MIN_BACKUP_PASSPHRASE_LEN {
+                eprintln!(
+                    "error: passphrase must be at least {MIN_BACKUP_PASSPHRASE_LEN} characters"
+                );
+                return ExitCode::FAILURE;
+            }
             let mut seed = if let Some(rc) = flag_val(&args, "--recovery-code") {
                 match mastercoin_shielded::wallet_store::decode_recovery_code(&rc) {
                     Ok(s) => *s.as_bytes(),
@@ -728,7 +740,8 @@ fn main() -> ExitCode {
                 eprintln!("error saving encrypted wallet: {e}");
                 return ExitCode::FAILURE;
             }
-            let w = ShieldedWallet::from_seed(&seed, pool).with_wallet_file(path);
+            let w = ShieldedWallet::from_seed(&seed, pool)
+                .with_wallet_file_and_passphrase(path, &pass);
             zeroize_bytes(&mut seed);
             w
         }

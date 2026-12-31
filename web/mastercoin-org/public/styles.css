@@ -1,66 +1,64 @@
-/* Mastercoin.org — Enterprise Obsidian & Sapphire Design System
- * Harmonized with wallet.mastercoin.org, signet.mastercoin.org, and the MV3 Extension */
+/* Exact brand tokens harmonized with live https://wallet.mastercoin.org/styles.css */
     :root,
     [data-theme="light"] {
-      --bg: #f5f7fa;
-      --bg-2: rgba(0, 102, 172, 0.06);
+      /* Default: Sapphire Teal — official Mastercoin #0066AC / #0A9FE3 bridged with architectural Harbor Teal */
+      --bg: #f3f6f8;
+      --bg-2: #e6eef2;
       --sheet: #ffffff;
-      --sheet-2: #f8fafc;
-      --ink: #0b1219;
-      --muted: #526375;
-      --line: #dbe3ec;
-      --line-strong: #c2cedb;
-      --brand: #005b99;
-      --brand-2: #0a78c4;
-      --brand-ink: #ffffff;
-      --brand-soft: rgba(0, 91, 153, 0.08);
-      --copper: #005b99;
+      --sheet-2: #f4f7f9;
+      --ink: #0c1d27;
+      --muted: #4a606d;
+      --line: #d4dfe6;
+      --line-strong: #b4c6d1;
+      --brand: #063b52;
+      --brand-2: #0066AC;
+      --brand-ink: #f4f9fc;
+      --brand-soft: rgba(0, 102, 172, 0.09);
+      --copper: #0066AC;
       --copper-ink: #ffffff;
-      --copper-soft: rgba(10, 120, 196, 0.09);
-      --ok: #15803d;
-      --ok-soft: rgba(21, 128, 61, 0.1);
-      --focus: #0a78c4;
-      --code-bg: #090d13;
-      --code-ink: #eef3f8;
-      --code-muted: #8496ab;
-      --code-copper: #38bdf8;
-      --shadow-sm: 0 1px 2px rgba(11, 18, 25, 0.05);
-      --shadow-md: 0 4px 16px rgba(11, 18, 25, 0.06), 0 1px 2px rgba(11, 18, 25, 0.04);
-      --grid-line: rgba(11, 18, 25, 0.035);
-      --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+      --copper-soft: rgba(10, 159, 227, 0.13);
+      --ok: #137357;
+      --ok-soft: rgba(19, 115, 87, 0.12);
+      --focus: #0A9FE3;
+      --code-bg: #071923;
+      --code-ink: #eaf3f7;
+      --code-muted: #84a3b2;
+      --code-copper: #59c8f8;
+      --shadow-sm: 0 1px 2px rgba(6, 25, 38, 0.05);
+      --shadow-md: 0 8px 24px rgba(6, 25, 38, 0.08);
+      --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", sans-serif;
       --font-mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
-      --radius-sm: 4px;
-      --radius-md: 6px;
-      --radius-lg: 8px;
-      --max-w: 1120px;
+      --radius-sm: 6px;
+      --radius-md: 10px;
+      --radius-lg: 12px;
+      --max-w: 1160px;
     }
 
     [data-theme="dark"] {
-      --bg: #070a0f;
-      --bg-2: rgba(0, 102, 172, 0.14);
-      --sheet: #0d121a;
-      --sheet-2: #121924;
-      --ink: #eef3f8;
-      --muted: #8496ab;
-      --line: #1c2635;
-      --line-strong: #2b3a4f;
-      --brand: #0a78c4;
-      --brand-2: #1e92e0;
-      --brand-ink: #f8fbff;
-      --brand-soft: rgba(10, 120, 196, 0.14);
-      --copper: #0a78c4;
-      --copper-ink: #f8fbff;
-      --copper-soft: rgba(10, 120, 196, 0.14);
-      --ok: #34d399;
-      --ok-soft: rgba(52, 211, 153, 0.12);
-      --focus: #38bdf8;
-      --code-bg: #05080c;
-      --code-ink: #eef3f8;
-      --code-muted: #8496ab;
-      --code-copper: #38bdf8;
-      --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
-      --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.48), 0 1px 0 rgba(255, 255, 255, 0.04) inset;
-      --grid-line: rgba(255, 255, 255, 0.025);
+      --bg: #070d12;
+      --bg-2: #0c1720;
+      --sheet: #0d161e;
+      --sheet-2: #12202b;
+      --ink: #eef5f9;
+      --muted: #99b2be;
+      --line: #1d2f3c;
+      --line-strong: #2c4658;
+      --brand: #0066AC;
+      --brand-2: #0A9FE3;
+      --brand-ink: #f5fafe;
+      --brand-soft: rgba(10, 159, 227, 0.18);
+      --copper: #38bdf8;
+      --copper-ink: #04131d;
+      --copper-soft: rgba(56, 189, 248, 0.15);
+      --ok: #4ad2a3;
+      --ok-soft: rgba(74, 210, 163, 0.15);
+      --focus: #0A9FE3;
+      --code-bg: #040c12;
+      --code-ink: #eef5f9;
+      --code-muted: #7f9ead;
+      --code-copper: #59c8f8;
+      --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.32);
+      --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.42);
     }
 
     * { box-sizing: border-box; }
@@ -70,21 +68,18 @@
       background: var(--bg);
       color: var(--ink);
       font-family: var(--font-sans);
-      font-size: 15px;
+      font-size: 16px;
       line-height: 1.55;
       -webkit-font-smoothing: antialiased;
-      -moz-osx-font-smoothing: grayscale;
     }
 
     body {
       margin: 0;
       min-height: 100vh;
-      background-color: var(--bg);
-      background-image:
-        radial-gradient(ellipse 75% 40% at 50% -8%, var(--bg-2), transparent 68%),
-        linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
-        linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
-      background-size: 100% 100%, 32px 32px, 32px 32px;
+      background:
+        radial-gradient(circle at top left, var(--bg-2), transparent 44%),
+        radial-gradient(circle at 88% 8%, var(--brand-soft), transparent 42%),
+        var(--bg);
       color: var(--ink);
       transition: background-color 0.2s ease, color 0.2s ease;
     }
@@ -1073,3 +1068,121 @@
     .brand-mark img { display: block; border-radius: 50%; }
     .footer-brand { margin-bottom: 10px; }
     .footer-copy { margin: 0; max-width: 40ch; }
+
+
+/* Enterprise visual polish */
+h1, h2, h3 {
+  letter-spacing: -0.025em;
+}
+.strip, .calc-metrics, .metric strong, .pillar-num, .kicker {
+  font-variant-numeric: tabular-nums;
+}
+body {
+  background:
+    linear-gradient(180deg, var(--bg-2) 0%, var(--bg) 340px);
+}
+.pillar, .door, .sheet, .calc-box, .status-card, .verify-card {
+  box-shadow: var(--shadow-sm);
+  transition: border-color 0.16s ease, transform 0.16s ease;
+}
+.pillar:hover, .door:hover, .verify-card:hover {
+  border-color: var(--line-strong);
+  transform: translateY(-1px);
+}
+.btn {
+  border-radius: var(--radius-sm);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+
+/* Flagship Hero Presence */
+.hero {
+  position: relative;
+  background-image: radial-gradient(color-mix(in srgb, var(--line-strong) 45%, transparent) 1px, transparent 1px);
+  background-size: 24px 24px;
+  border-bottom: 1px solid var(--line);
+}
+.live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  margin-bottom: 18px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--ok) 40%, var(--line));
+  background: var(--ok-soft);
+  color: var(--ok);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  transition: border-color 0.16s ease, transform 0.16s ease;
+}
+.live-pill:hover {
+  border-color: var(--ok);
+  transform: translateY(-1px);
+}
+.live-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--ok);
+  box-shadow: 0 0 0 0 color-mix(in srgb, var(--ok) 65%, transparent);
+  animation: mc-pulse 2.2s infinite;
+}
+@keyframes mc-pulse {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--ok) 65%, transparent); }
+  70% { box-shadow: 0 0 0 8px transparent; }
+  100% { box-shadow: 0 0 0 0 transparent; }
+}
+.hero-h1 {
+  letter-spacing: -0.035em;
+  line-height: 1.06;
+}
+.hero-accent {
+  background: linear-gradient(95deg, #38bdf8 0%, #0A9FE3 55%, #4ad2a3 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+[data-theme="light"] .hero-accent {
+  background: linear-gradient(95deg, #063b52 0%, #0066AC 55%, #137357 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+.hero .sheet {
+  border-top: 2px solid var(--brand-2);
+  box-shadow: var(--shadow-md);
+}
+
+/* Layout rules for the current pages, kept out of HTML to satisfy the CSP. */
+.pillars-280.pillars-280 { grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); }
+.underline-link.underline-link { text-decoration:underline; }
+.page-actions.page-actions { margin-top:2rem;display:flex;flex-wrap:wrap;gap:0.75rem; }
+.pillars-260.pillars-260 { grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
+.pillar-stack.pillar-stack { display:flex;flex-direction:column;justify-content:space-between;gap:1.25rem; }
+.msc-facts-spaced.msc-facts-spaced { margin-top:1rem; }
+.pillars-240.pillars-240 { grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
+.section-actions.section-actions { margin-top:1.75rem;display:flex;flex-wrap:wrap;gap:0.75rem; }
+.qs-code-compact.qs-code-compact { margin-top:0.75rem;padding:0.75rem;font-size:0.8rem;overflow-x:auto; }
+
+/* Footer social links */
+.footer-social { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+footer .footer-social-link { display: inline-flex; align-items: center; justify-content: center; box-sizing: border-box; width: 40px; height: 40px; padding: 0; border: 1px solid var(--line-strong); border-radius: 8px; color: inherit; text-decoration: none; }
+footer .footer-social-link svg { display: block; width: 20px; height: 20px; fill: currentColor; }
+footer .footer-social-link:hover { color: var(--ink); border-color: currentColor; }
+footer .footer-social-link:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
+footer .footer-social { margin-top: 16px; }
+
+    /* Verify grid: four cards in a 2x2 (31 Dec, maintainer-approved). */
+    .grid-verify { grid-template-columns: repeat(2, 1fr); }
+    @media (max-width: 760px) { .grid-verify { grid-template-columns: 1fr; } }
+    .demo-tag {
+      display: inline-block; margin-left: 8px; padding: 1px 8px;
+      border: 1px solid rgba(240, 185, 90, 0.55); border-radius: 999px;
+      color: #f0b95a; font-family: var(--font-mono); font-size: 11px;
+      letter-spacing: 0.08em; text-transform: uppercase; vertical-align: 2px;
+    }
+    [data-theme="light"] .demo-tag { color: #8a5a00; border-color: rgba(138, 90, 0, 0.5); }

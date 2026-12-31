@@ -37,11 +37,11 @@ production mainnet nodes outside explicitly coordinated emergency or test runs.
 | `-omnisafeaddresses` | `boolean` | `1 (mainnet), 0 (other)` | `static/startup/restart-required` | public | Enforce using of Omni safe address over segwit and taproot (default: 1) | `src/init.cpp:628`, `src/omnicore/omnicore.cpp:1787` |
 | `-omniseedblockfilter` | `boolean` | `1 (mainnet), 0 (other)` | `static/startup/restart-required` | public | Set skipping of blocks without Omni transactions during initial scan (default: 1) | `src/init.cpp:614`, `src/omnicore/validationinterface.cpp:252` |
 | `-omnishowblockconsensushash` | `multi_string` | `[]` | `static/startup/restart-required` | public | Calculate and log the consensus hash for the specified block | `src/init.cpp:626`, `src/omnicore/consensushash.cpp:42` |
-| `-omniskipstoringstate` | `integer` | `770000 (mainnet), 0 (other)` | `static/startup/restart-required` | public | Don't store state during initial synchronization until block n (faster, but may have to restart syncing after a shutdown)(default: 770000) | `src/init.cpp:615`, `src/omnicore/persistence.cpp:656` |
+| `-omniskipstoringstate` | `integer` | `770000 (mainnet), 0 (other)` | `static/startup/restart-required` | public | Don't store state during initial synchronization until block n (faster, but may have to restart syncing after a shutdown)(default: 770000) | `src/init.cpp:615`, `src/omnicore/persistence.cpp:690` |
 | `-omnisnapshot=<dir>` | `string` | `` | `static/startup/restart-required` | public | Import a verified Omni state snapshot from <dir> at startup instead of reparsing (rejected snapshots fall back to a full reparse) | `src/init.cpp:609`, `src/omnicore/omnicore.cpp:1637` |
 | `-omnisnapshotcutover=<n>` | `integer` | `-1` | `static/startup/restart-required` | public | Expected cutover height of the -omnisnapshot snapshot; a snapshot at any other height is rejected (default: -1, any height with a trust anchor) | `src/init.cpp:610`, `src/omnicore/omnicore.cpp:1646` |
 | `-omnisnapshotoraclehash=<hash>` | `string` | `` | `static/startup/restart-required` | public | Replay-oracle snapshot state hash at the snapshot cutover height (the statehash omni_exportsnapshot reports on a fully replayed node); the snapshot is rejected unless its state hash matches | `src/init.cpp:611`, `src/omnicore/omnicore.cpp:1644`, `src/omnicore/omnicore.cpp:1645` |
-| `-omniuiwalletscope` | `integer` | `65535` | `static/startup/restart-required` | public | Max. transactions to show in trade and transaction history (default: 65535) | `src/init.cpp:625`, `src/qt/tradehistorydialog.cpp:300`, `src/qt/txhistorydialog.cpp:198` |
+| `-omniuiwalletscope` | `integer` | `65535` | `static/startup/restart-required` | public | Max. transactions to show in trade and transaction history (default: 65535) | `src/init.cpp:625`, `src/qt/tradehistorydialog.cpp:300`, `src/qt/txhistorydialog.cpp:199` |
 | `-omniuseragent` | `boolean` | `true` | `static/startup/restart-required` | public | Show Omni and Omni version in user agent string (default: 1) | `src/init.cpp:627`, `src/init.cpp:1302` |
 
 ## 3. Rust Service Configuration Structs
@@ -140,15 +140,15 @@ Security and budget rules enforced by the gasless fee-sponsor relay.
 | `read_per_min` | `u32` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-proxy/src/config.rs:21` |
 | `broadcast_per_min` | `u32` | — (required) | `static/startup/restart-required` | public | — | — | `rust/crates/mastercoin-proxy/src/config.rs:22` |
 
-### `mastercoin-shielded` — `EpochFlushPolicy` (`rust/crates/mastercoin-shielded/src/pool_server.rs:1571`)
+### `mastercoin-shielded` — `EpochFlushPolicy` (`rust/crates/mastercoin-shielded/src/pool_server.rs:1699`)
 
 Privacy-hardening policy governing shuffled epoch batching on [`ShieldedPoolServer`].
 
 | Field | Type | Default | Lifecycle Scope | Sensitivity | MCP Redaction Guard | Description | Source |
 |---|---|---|---|---|---|---|---|
-| `min_batch_size` | `usize` | `0` | `static/startup/restart-required` | public | — | Minimum number of queued transfers required before an epoch flush proceeds (unless `{"force":true}` is explicitly passed by the admin). `0` disables the floor. | `rust/crates/mastercoin-shielded/src/pool_server.rs:1574` |
-| `flush_interval_secs` | `u64` | `0` | `static/startup/restart-required` | public | — | If `> 0`, automatically flush the epoch every `flush_interval_secs` seconds whenever at least `min_batch_size.max(1)` transfers are queued. `0` disables auto-flushing. | `rust/crates/mastercoin-shielded/src/pool_server.rs:1577` |
-| `batch_only` | `bool` | `false` | `static/startup/restart-required` | public | — | When `true`, `POST /v2/transfer` (immediate unbatched transfers) is rejected with HTTP 403 so every transfer must enter the shuffled epoch anonymity set via `POST /v2/epoch/submit`. | `rust/crates/mastercoin-shielded/src/pool_server.rs:1580` |
+| `min_batch_size` | `usize` | `0` | `static/startup/restart-required` | public | — | Minimum number of queued transfers required before an epoch flush proceeds (unless `{"force":true}` is explicitly passed by the admin). `0` disables the floor. | `rust/crates/mastercoin-shielded/src/pool_server.rs:1702` |
+| `flush_interval_secs` | `u64` | `0` | `static/startup/restart-required` | public | — | If `> 0`, automatically flush the epoch every `flush_interval_secs` seconds whenever at least `min_batch_size.max(1)` transfers are queued. `0` disables auto-flushing. | `rust/crates/mastercoin-shielded/src/pool_server.rs:1705` |
+| `batch_only` | `bool` | `false` | `static/startup/restart-required` | public | — | When `true`, `POST /v2/transfer` (immediate unbatched transfers) is rejected with HTTP 403 so every transfer must enter the shuffled epoch anonymity set via `POST /v2/epoch/submit`. | `rust/crates/mastercoin-shielded/src/pool_server.rs:1708` |
 
 ### `mastercoin-shielded` — `OperatorEndpoint` (`rust/crates/mastercoin-shielded/src/operator.rs:1166`)
 
