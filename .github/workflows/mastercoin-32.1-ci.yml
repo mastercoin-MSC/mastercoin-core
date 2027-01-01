@@ -22,7 +22,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
@@ -44,7 +44,7 @@ jobs:
             libboost-dev libevent-dev
 
       - name: Cache ccache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.cache/ccache
           key: ccache-32.1-nowallet-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'src/CMakeLists.txt', 'src/omnicore/CMakeLists.txt') }}
@@ -107,20 +107,46 @@ jobs:
           test "$PAYLOAD_SEND" = "00000000000000010000000007735940"
           echo "Simple send payload verified: $PAYLOAD_SEND"
 
-          # 3. Mine 105 regtest blocks and verify Omni block-connect hook tracks chain tip
-          MINER_ADDR="bcrt1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqdku202"
-          ./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" generatetoaddress 105 "$MINER_ADDR" >/dev/null
+          # 3. Mine 104 regtest blocks to a deterministic P2PKH address and record
+          #    pre-tx Omni state, then mine block 105 with a real MoneyMan Exodus
+          #    purchase (1.0 BTC -> moneyqMan7uh8FqdCA2BV5yZ8qVrc9ikLP = 100 MSC).
+          MINER_ADDR="mrCDrCybB6J1vRfbwM5hemdJz73FwDBC8r"
+          MINER_WIF="cMahea7zqjxrtgAbB7LSGbcQUr1uX1ojuat9jZodMN87JcbXMTcA"
+          MONEYMAN_ADDR="moneyqMan7uh8FqdCA2BV5yZ8qVrc9ikLP"
+          ./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" generatetoaddress 104 "$MINER_ADDR" >/dev/null
+          ./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" syncwithvalidationinterfacequeue
+
+          HASH_104="$(./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" omni_getcurrentconsensushash)"
+          CHASH_104="$(python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["block"] == 104 and len(d["consensushash"]) == 64, d; print(d["consensushash"])' <<< "$HASH_104")"
+          BAL_104="$(./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" omni_getbalance "$MINER_ADDR" 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["balance"])')"
+          test "$BAL_104" = "0.00000000"
+
+          # Spend mature block 1 coinbase (50 BTC) via raw tx RPCs (ENABLE_WALLET=OFF)
+          BLK1_HASH="$(./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" getblockhash 1)"
+          CB_JSON="$(./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" getblock "$BLK1_HASH" 2 | python3 -c 'import json,sys; tx=json.load(sys.stdin)["tx"][0]; print(json.dumps({"txid": tx["txid"], "vout": 0, "scriptPubKey": tx["vout"][0]["scriptPubKey"]["hex"], "amount": tx["vout"][0]["value"]}))')"
+          CB_TXID="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["txid"])' <<< "$CB_JSON")"
+          RAW_TX="$(./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" createrawtransaction "[{\"txid\":\"$CB_TXID\",\"vout\":0}]" "[{\"$MONEYMAN_ADDR\":1.0},{\"$MINER_ADDR\":48.999}]")"
+          SIGNED_HEX="$(./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" signrawtransactionwithkey "$RAW_TX" "[\"$MINER_WIF\"]" "[$CB_JSON]" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["complete"], d; print(d["hex"])')"
+          OMNI_TXID="$(./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" sendrawtransaction "$SIGNED_HEX")"
+          echo "Broadcast MoneyMan Omni tx: $OMNI_TXID"
+
+          ./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" generatetoaddress 1 "$MINER_ADDR" >/dev/null
           ./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" syncwithvalidationinterfacequeue
 
           OMNI_BLOCK="$(./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" omni_getinfo | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["block"])')"
           echo "omni_getinfo.block after mining 105 blocks: $OMNI_BLOCK"
           test "$OMNI_BLOCK" = "105"
 
-          HASH1="$(./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" omni_getcurrentconsensushash)"
-          echo "Consensus hash @ 105: $HASH1"
-          echo "$HASH1" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["block"] == 105 and len(d["consensushash"]) == 64, d'
+          BAL_105="$(./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" omni_getbalance "$MINER_ADDR" 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["balance"])')"
+          echo "MSC balance after MoneyMan tx @ 105: $BAL_105"
+          test "$BAL_105" = "100.00000000"
 
-          # 4. Verify clean shutdown & persistence reload across restart
+          HASH1="$(./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" omni_getcurrentconsensushash)"
+          echo "Consensus hash @ 105 (with 100 MSC): $HASH1"
+          CHASH_105="$(python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["block"] == 105 and len(d["consensushash"]) == 64, d; print(d["consensushash"])' <<< "$HASH1")"
+          test "$CHASH_105" != "$CHASH_104"
+
+          # 4. Verify clean shutdown & persistence reload of the 100 MSC state across restart
           ./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" stop
           for _ in $(seq 1 30); do
             if ! pgrep -f "$DATADIR" >/dev/null 2>&1; then
@@ -139,4 +165,22 @@ jobs:
           done
           HASH2="$(./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" omni_getcurrentconsensushash)"
           test "$HASH1" = "$HASH2"
-          echo "Core 32.1 Stage 2B unit + regtest Omni smoke & restart persistence PASSED!"
+
+          # 5. Verify live regtest competing-fork reorg triggers Omni RewindDBsState
+          #    on the next BlockConnected (src/omnicore/validationinterface.cpp:313-316):
+          #    orphan block 105 (containing the 100 MSC tx) and mine an empty competing
+          #    block 105 via generateblock so the orphaned tx stays unconfirmed.
+          TIP_HASH="$(./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" getbestblockhash)"
+          ./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" invalidateblock "$TIP_HASH"
+          FORK_ADDR="bcrt1qqyqszqgpqyqszqgpqyqszqgpqyqszqgpvxat9t"
+          ./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" generateblock "$FORK_ADDR" '[]' >/dev/null
+          ./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" syncwithvalidationinterfacequeue
+          NEW_TIP="$(./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" getbestblockhash)"
+          test "$NEW_TIP" != "$TIP_HASH"
+          BAL_REORG="$(./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" omni_getbalance "$MINER_ADDR" 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["balance"])')"
+          echo "MSC balance after fork reorg @ 105: $BAL_REORG"
+          test "$BAL_REORG" = "0.00000000"
+          HASH_REORG="$(./build/bin/bitcoin-cli -regtest -datadir="$DATADIR" omni_getcurrentconsensushash)"
+          echo "Consensus hash after fork reorg @ 105: $HASH_REORG"
+          NEW_TIP="$NEW_TIP" CHASH_104="$CHASH_104" CHASH_105="$CHASH_105" python3 -c 'import json,os,sys; d=json.load(sys.stdin); assert d["block"] == 105 and d["blockhash"] == os.environ["NEW_TIP"] and d["consensushash"] == os.environ["CHASH_104"] and d["consensushash"] != os.environ["CHASH_105"], d' <<< "$HASH_REORG"
+          echo "Core 32.1 Stage 2B unit + regtest Omni state mutation, restart persistence & fork reorg rollback PASSED!"
