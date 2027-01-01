@@ -147,3 +147,16 @@ v0 keeps one trust assumption: an arbiter decides disputes. Real-world facts alw
 Recommended v1 default: oracle-attested release for every milestone whose condition has a named issuer, with a 2-of-3 arbiter leaf only when the oracle is missing or contested. The honest claim then becomes: no single party can move funds, and facts come from signed public attestations. Covenants that would let Script restrict destinations (for example `OP_CHECKTEMPLATEVERIFY`) need a Bitcoin soft fork and are not planned.
 
 Regtest proof, after 5 Jan 2027: complete an adaptor-signed release from a test oracle's `s`; refuse the wrong-outcome `s`; recover the oracle key from two conflicting attestations; spend a 2-of-3 arbiter leaf and reject 1-of-3.
+
+## 9. Dollar payments (v1 direction, not part of v0)
+
+Bitcoin Script cannot hold or move bank dollars. Mastercoin never takes custody of fiat; doing so would make the operator a money transmitter. Two modes keep the deal record, evidence and receipts from §1–§4 unchanged:
+
+| Mode | Who holds the money | What Mastercoin adds | Trust that remains |
+|---|---|---|---|
+| On-chain dollars | The escrow itself: Omni USDT follows the Bitcoin address that holds it, so a multisig escrow like #1134 can hold USDT per milestone | Same release paths, receipts and refunds as BTC | Stablecoin issuer; exchange for bank on- and off-ramps |
+| Fiat rail (bank, ACH, wire, Venmo Business or PayPal platform tools, card processors) | A licensed escrow agent, title company or payment platform | The signed deal, evidence and a signed release instruction anchored on Bitcoin; the provider's signed payout confirmation is recorded as the receipt evidence | The provider holds and moves the money; the record is neutral, auditable and cannot be backdated |
+
+Card payments can be charged back for months, so they are never final at capture. A card-funded milestone counts as settled only after the processor attests that the chargeback window has closed, or after the processor accepts the chargeback risk in writing. Personal Venmo has no escrow and forbids business use; it is out of scope.
+
+A fiat-rail receipt proves only what the provider attested. Refuse if the provider's attestation is missing, expired or unsigned, following the attestation rules in §3.
