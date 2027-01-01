@@ -81,6 +81,21 @@ test("homepage whitepaper and Exodus links point at the audit, the v2 spec and t
   assert.ok(home.includes('href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/MASTERCOIN-SPEC.md"'), "stat links the v2 spec");
   assert.ok(home.includes('href="/archive/second-bitcoin-whitepaper-v0.5-2012-01-06.pdf"'), "heritage links the whitepaper itself");
   assert.ok(home.includes('href="/archive/bitcointalk-265488-mastercoin-exodus-thread.html"'), "heritage links the Exodus announcement archive");
+  for (const href of [
+    "https://www.onchainatlas.org/mastercoin-omni-layer/history/",
+    "https://wallet.mastercoin.org",
+    "https://signet.mastercoin.org",
+    'doc/mastercoin/UNIFIED-MSC1-ADDRESS-SPEC.md"',
+    'doc/mastercoin/STARK-PRIVATE-TRANSFER-SPEC.md"',
+    'doc/mastercoin/VERIFY-MILESTONES.md"',
+    '/pull/1061"', '/pull/1062"', '/issues/448"',
+    '/tree/port/core-v32.1"',
+    'doc/mastercoin/PEG-DESIGN.md"',
+    'doc/mastercoin/design/REVERSIBLE-SENDS.md"',
+    'doc/mastercoin/design/RATE-LIMITED-ADDRESSES.md"',
+  ]) {
+    assert.ok(home.includes(href), "timeline links " + href);
+  }
 });
 
 test("old digest addresses redirect to Updates and the old feed remains an alias", () => {
