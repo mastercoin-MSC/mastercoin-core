@@ -183,3 +183,12 @@ Evidence anchors should cost the user nothing or almost nothing. Verifiers use t
 3. **Standalone anchor.** A dedicated `MCSA` transaction (about 155 vB for a 32-byte fingerprint with one P2TR input and change), broadcast at a low fee rate when timing is not urgent.
 
 A partner may also anchor on another chain (§10), but never as the only anchor.
+
+## 12. Latency and longevity (design rules)
+
+Settlement must keep working when parties are far apart in time or space: offline for weeks, on another continent with poor links, or, in principle, light-minutes to light-years away.
+
+1. **Self-contained proofs.** Every evidence bundle carries what a verifier needs to check it offline: the record commitment, the Merkle path, the anchoring transaction, and the header chain from a checkpoint the verifier already trusts. Verification never needs a round trip to the issuer or to any server.
+2. **Latency-scaled timelocks.** Every refund and claim deadline is a parameter in the deal record, not a constant. It must exceed the worst-case round trip between parties plus confirmation time, with margin. Implementations refuse a deal whose deadlines are shorter than the declared link latency.
+3. **One chain per consensus domain.** Parties that cannot share one Bitcoin chain, because the latency exceeds block timing, settle through one-way proofs and atomic swaps between chains, never through a shared chain stretched across the gap.
+4. **Long-lived signatures.** Attestations meant to be valid for decades must name their signature scheme and allow a post-quantum scheme alongside Schnorr. SHA-256 commitments are the long-term anchor; signatures are re-attested before their scheme is considered weak.
