@@ -433,3 +433,4 @@ footer .footer-social-link:focus-visible { outline: 2px solid var(--focus); outl
 #everyone .names a { overflow-wrap: anywhere; }
 
 #everyone .names a { overflow-wrap: anywhere; }
+#recorded-awards .placard { overflow-wrap: anywhere; }
