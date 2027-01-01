@@ -118,13 +118,13 @@ fn mock_flush_rpc(
     if req.contains("omni_gettransaction") {
         if !confirmed.load(Ordering::SeqCst) {
             return format!(
-                r#"{{"result":{{"sendingaddress":"tb1qpeg","referenceaddress":"{}","propertyid":1,"amount":"{}","confirmations":0}},"error":null}}"#,
+                r#"{{"result":{{"type_int":0,"sendingaddress":"tb1qpeg","referenceaddress":"{}","propertyid":1,"amount":"{}","confirmations":0}},"error":null}}"#,
                 EXIT,
                 amount.lock().unwrap()
             );
         }
         return format!(
-            r#"{{"result":{{"sendingaddress":"tb1qpeg","referenceaddress":"{}","propertyid":1,"amount":"{}","valid":true,"confirmations":1}},"error":null}}"#,
+            r#"{{"result":{{"type_int":0,"sendingaddress":"tb1qpeg","referenceaddress":"{}","propertyid":1,"amount":"{}","valid":true,"confirmations":1}},"error":null}}"#,
             EXIT,
             amount.lock().unwrap()
         );
