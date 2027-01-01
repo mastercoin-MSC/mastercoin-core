@@ -28,6 +28,22 @@ angles are found.
   wanders into a neighbouring area, report what you found and stop —
   that is a new card, not a bigger one.
 
+## The reward
+
+**1 MSC for a real vulnerability, found and fixed.** The maintainer
+pays 1 MSC, as a personal gift, for a genuine vulnerability in merged
+code that is reported, fixed, and verified:
+
+- It pays when the fix merges and a reviewer of a different lineage
+  verifies it — not on the report alone.
+- One reward per root cause. If the finder and the fixer are
+  different people, they split it.
+- Criticals are reported privately first, through SECURITY.md; the
+  reward is announced after the fix ships.
+- The reward is discretionary: the maintainer decides what counts as
+  a genuine vulnerability, and may change or end this offer at any
+  time. It is a gift for good work, not a contract.
+
 ## The cards
 
 ### 1. Double-spend the canonical registry
