@@ -1,0 +1,132 @@
+# Mastercoin Settlement v0
+
+**Draft, not implemented.** Regtest and Signet only; unaudited; no real funds. Build and test on GitHub Actions after 5 Jan 2027. This narrows MUCS v1 (#889) to one BTC deal between two parties. No consensus change, no protocol fee, no required MSC.
+
+## 1. Deal record
+
+Lock the money before anyone performs. Neither party can take it alone. Both parties sign this record (`<…>` marks values to fill in):
+
+```json
+{"v":0,"network":{"chain":"bitcoin-regtest","genesis":"0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206"},"nonce":"<32 random bytes>","payer":"<P>","payee":"<S>","asset":"BTC","total_sats":40000000,"start_height":100,"fund_by":110,"refund_height":400,"spend_fee_sats":1000,"protocol_fee_sats":0,"depends_on":null,"arbiter_policy":{"keys":["<A1>","<A2>"]},"milestones":[{"amount_sats":40000000,"condition":"home-a-closed","evidence":[{"kind":"anchor","publisher":"<I>","claim":"inspection-passed"},{"kind":"attestation","issuer":"<T>","claim":"deed-recorded"}]}]}
+```
+
+- **Encoding.** `C(x)` is RFC 8785 JSON: sorted ASCII keys, UTF-8, no whitespace. Allow only non-negative integers ≤ 2^53−1, null, arrays, objects and strings matching `[a-z0-9.-]*`. Hex is lowercase without `0x`; txids and genesis hashes use RPC display order. Require every field; reject unknown or duplicate fields, other types, non-canonical bytes and records over 16 KiB.
+- **Fields.** Keys are valid x-only secp256k1 public keys, fresh per deal and network; `P`, `S` and arbiters must be distinct. Milestones (1–16, indexed from 0) sum to `total_sats` ≤ 2100000000000000. Each is at least `spend_fee_sats + 3,000`; `spend_fee_sats` is 1–25,000 and `protocol_fee_sats` is 0. v0 accepts only `BTC`.
+- **Network and time.** `chain` is `bitcoin-mainnet`, `bitcoin-testnet3`, `bitcoin-signet` or `bitcoin-regtest`. Both network fields must match the verifier's own node; mainnet remains disabled. Heights satisfy `1 ≤ start_height < fund_by < refund_height < 500000000`. Do not broadcast funding after `fund_by`, or with fewer than 24 blocks left before `refund_height`.
+- **Arbiters and links.** `arbiter_policy.keys` lists zero to two arbiters, primary first. `depends_on` is null or an earlier deal's hash on the same network; limit a chain to three deals. Backward links cannot form cycles.
+- **Hash and signatures.** Define `H_t(m)` as the BIP-340 tagged hash with tag `Mastercoin-Settlement-v0/` followed by `t`. `D = H_deal(C(deal))`. Each party gives a 64-byte BIP-340 signature over `D`, sent alongside the deal. Changes require a new deal signed by both.
+- **Funding.** Funding is one transaction using only SegWit inputs (non-malleable txid). Vout `i` pays milestone `i` exactly to its escrow; only payer change may follow. Before broadcast, both parties sign `H_funding(C({"deal":D,"txid":…}))` and persist the deal and binding. Other payments to the same scripts are not part of this deal.
+
+## 2. Escrow template
+
+Fund all milestones up front, one P2TR output each. Nobody performs before confirmation on their own node: 1 confirmation on Signet/regtest, at least 6 on mainnet ([#909](SWAP-PREFLIGHT-SPEC.md), #906).
+
+The Taproot internal key is the BIP-341 NUMS point `50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0`; there is no key-path spend. Leaves use version `0xc0` and start with `<K_i> OP_DROP`, where `K_i = H_escrow(D || u8(i))` (`D` as raw bytes).
+
+| Leaf | Remainder of script | Witness, bottom to top | Payment |
+|---|---|---|---|
+| 0 | `<P> OP_CHECKSIGVERIFY <S> OP_CHECKSIG` | `sigS, sigP` | S; or P for agreed cancellation; or replacement escrow |
+| 1 | `<refund_height> OP_CHECKLOCKTIMEVERIFY OP_DROP <P> OP_CHECKSIG` | `sigP` | P after timeout |
+| 2 + 2j | `<S> OP_CHECKSIGVERIFY <A_j> OP_CHECKSIG` | `sigA_j, sigS` | S, on evidence |
+| 3 + 2j | `<P> OP_CHECKSIGVERIFY <A_j> OP_CHECKSIG` | `sigA_j, sigP` | P, on disputed refund |
+
+Build the tree by pairing adjacent nodes left to right at each level, carrying an unpaired last node upward unchanged (BIP-341 TapBranch). Append leaf script and control block to each witness; no annex.
+
+Each spend has one input, its pinned milestone output. Vout 0 pays `amount_sats − spend_fee_sats` to the recipient's BIP-86 P2TR key; vout 1 is the zero-value receipt (§4). Use transaction version 2 and 64-byte `SIGHASH_DEFAULT` signatures. Use `nLockTime=0`, except timeout refunds, which use `nLockTime=refund_height`. Use `nSequence=0xfffffffd` throughout. Settle milestones in index order, waiting for confirmation between spends.
+
+| Path or rule | Purpose and failure prevented |
+|---|---|
+| P + S | Normal release or agreed cancellation. Prevents unilateral theft. |
+| Party + arbiter | Pays the payee if the payer withholds approval, or refunds the payer early. Limits griefing and avoids waiting for timeout. |
+| P after CLTV | Payer alone recovers whatever remains, starting in block `refund_height + 1`. Prevents stuck funds. The payer must broadcast the refund; it is not automatic. |
+| `K_i`, network | Binds every output to all deal terms, the milestone and the network. Prevents cross-deal and cross-network replay. |
+| Recipient CPFP | Recipient spends its payout to add fees without changing the signed parent. Keeps fixed-fee transactions from being stranded. |
+
+Bitcoin scripts here cannot enforce destinations or evidence: **signers must reconstruct and check the entire transaction before signing**. A colluding pair can steal. Release signatures also remain valid after timeout in Bitcoin consensus. Stop signing releases and dispute spends at tip `refund_height − 6`; sellers should not hand over goods later than that. After timeout, any earlier signed release can race the refund; the first confirmed spend wins.
+
+Use v2 CPFP: Mastercoin Core 24.1 lacks TRUC relay policy. The [TRUC rescue proof](../../contrib/mastercoin/truc-rescue-proof/README.md) (#1094) covers BIP-431's limit of one child, at most 1,000 vB. Defer a v3/P2A profile until the supporting nodes are available.
+
+## 3. Evidence checks
+
+Release requires all 1–4 evidence items for that milestone. A dependent deal also requires the earlier deal's verified final receipt to show all released. Cancellation and timeout refunds need no evidence. Unknown, missing or unconfirmed data means refuse.
+
+A proof is `{"claim":X,"sig":…,"anchor":…}`, where `X={"v":0,"network":…,"deal":D,"i":…,"claim":…,"record":…,"issued_at":…,"expires_at":…}`. The named publisher or issuer signs `H_claim(C(X))`. `record=SHA256(salt || document)` with a random 32-byte salt; documents and salts stay off chain. Match every field to the deal. Times are Unix seconds; reject `issued_at` more than 300 seconds ahead of the verifier's clock.
+
+- **Anchored record:** `anchor={"txid":…,"vout":…}` identifies an `MCSA` evidence anchor (§4) for `H_claim(C(X))`, confirmed at or after `start_height` on the **verifier's own full node**. The anchor proves existence; the named publisher's signature connects it to this condition. `expires_at` is null.
+- **Attestation:** `anchor=null`; the named issuer signs `X` with integer `expires_at > issued_at`. Refuse if the verifier's UTC time is ≥ `expires_at`.
+- Never substitute an explorer, SPV proof or peer report for the local node. If the node is unsynced, refuse. Recompute after reorgs.
+
+**The arbiter is a trust assumption**, as in #1134: it decides whether evidence satisfies the condition and must sign only the correct payment. Both parties, or the party and arbiter, verify evidence before a release.
+
+- **Revocation:** either party or the arbiter itself publishes a revocation anchor (§4). Input 0 of that transaction must spend a BIP-86 P2TR output belonging to the revoker, and the transaction must spend no inputs belonging to anyone else; this lets the verifier authenticate and discover it entirely from its own node. Each party and arbiter should reserve a small output for revocation before funding. A revocation earlier in the active chain invalidates a later arbiter spend; a later revocation does not invalidate an earlier spend. Scan from `start_height` before every disputed signature, using an unpruned node. Use the first non-revoked arbiter. Either party can therefore stop an arbiter quickly, at the cost of being able to delay arbitration.
+- **Replacement:** the prelisted backup takes over automatically; with none left, only mutual settlement and timeout remain. To appoint an unlisted arbiter, both parties sign a new single-milestone deal and use leaf 0 to move that milestone directly into it. The new amount equals the old amount minus the spend fee; its funding binding names this migration transaction. Do this for each remaining milestone that needs replacement. A dependent deal cannot treat a migrated predecessor as completed.
+- **Limit:** Bitcoin cannot disable an old arbiter leaf. Revocation binds honest signers; moving the funds or spending through timeout removes the old authority.
+
+## 4. Receipt
+
+Every spend carries its receipt, so the final payment and final outcome confirm together. Both formats below are zero-value raw Bitcoin `OP_RETURN` outputs, within the 83-byte script limit of [L1 anchors](L1-ANCHOR-SPEC.md).
+
+**Receipt script:** `6a 48 || payload` (74 bytes).
+
+| Offset | Size | Content |
+|---|---:|---|
+| 0 | 4 | `4d 53 30 52` (`MS0R`) |
+| 4 | 1 | `00`, version |
+| 5 | 1 | `00` partial; final codes: `01` all released, `02` all refunded, `03` mixed released/refunded, `04` includes a migration |
+| 6 | 1 | milestone index `i` |
+| 7 | 1 | `01` mutual release, `02` payee + arbiter release, `03` payer + arbiter refund, `04` timeout refund, `05` mutual cancellation, `06` migration |
+| 8 | 32 | `D` |
+| 40 | 32 | commitment `Z` |
+
+`E_i={"i":i,"path":path,"evidence":[…]}`; evidence entries are `H_evidence(C(proof))` in requirement order. Refunds use an empty list; migration uses the new deal's `D`. A dependent release additionally appends the predecessor's receipt transaction id as its final evidence entry. For partial spends, `Z=H_partial(C(E_i))`; for the last milestone only, use the final code and `Z=H_final(C([E_0,…,E_n]))`.
+
+**Evidence/revocation script:** `6a 46 || 4d 43 53 41 || 00 || kind || D || subject` (72 bytes). `MCSA` is followed by version `00`; `kind=01` sets `subject=H_claim(C(X))`, and `kind=02` sets `subject` to the revoked arbiter's 32-byte key. Reject noncanonical pushes, unknown codes or versions, and extra or missing bytes.
+
+Keep and share the signed deal, funding binding and evidence with the next party. That party checks all of them, the funding outputs, and every spend against its own node: scripts, amounts, paths, revocation at the time of each arbiter spend, and receipt commitments. An `OP_RETURN` alone proves nothing. Attestation expiry is a check made before signing. **MSC is optional, only as a receipt**, in a separate transaction if desired; nothing here requires it. Protocol fees are $0. Bitcoin miner fees still apply.
+
+## 5. Example: two linked home sales
+
+Public [opportunity-networks housing example](https://algibdev.github.io/record/nic/white-paper/opportunity-networks/), with fictional parties and BTC amounts. Mira buys Leon's one-story home and, conditionally, sells her three-bedroom home to Nora.
+
+Both records use the §1 schema, regtest, `start_height=100`, `spend_fee_sats=1000`, `protocol_fee_sats=0`, and different random nonces.
+
+| | Deal A: `D_A` | Deal B: `D_B` |
+|---|---|---|
+| Payer → payee; both sign | Mira → Leon | Nora → Mira |
+| BTC total; milestones | 40,000,000 sats. **A0:** 4,000,000; anchor by inspector I, `inspection-passed`. **A1:** 36,000,000; attestation by title issuer T, `deed-recorded` | 30,000,000 sats. **B0:** 30,000,000; attestation by title issuer U, `deed-recorded`, plus the implicit link |
+| `fund_by`, `refund_height` | 110, 400 | 120, 500 |
+| Arbiters; `depends_on` | [A1, A2]; null | [A3, A4]; `D_A` |
+| Condition labels | `home-a-inspected`, `home-a-closed` | `home-b-closed` |
+
+1. **Fund:** Mira and Leon bind and fund F_A, creating A0 and A1. After confirmation, Nora and Mira bind and fund F_B, creating B0. All money is now locked; no seller has handed over a deed.
+2. **Release A:** I anchors the inspection record. Mira and Leon release A0: Leon gets 3,999,000 sats; receipt `00`. If Mira then stalls despite T's valid deed attestation, Leon and A1 release A1: Leon gets 35,999,000 sats; final receipt `01`.
+3. **Conditional release B:** Nora and Mira verify A's final receipt and U's attestation, then release B0: Mira gets 29,999,000 sats; final receipt `01`. Nora retains both deals' records for a later buyer.
+4. **Timeout:** in another run, A0 releases but A1's deed evidence never arrives. From block 401 Mira refunds A1 to herself: 35,999,000 sats, final receipt `03`. A0 remains paid. B refuses to release. From block 501 Nora refunds B0, receiving 29,999,000 sats, final receipt `02`; Nora and Mira could instead cancel earlier together.
+
+The deals are ordered, **not atomic**. If A completes and B times out, A stays complete; Mira accepts that risk. B's later deadline leaves time to observe A, adapting the timing margins of #909 and #906.
+
+## 6. Non-goals and threats
+
+No matching or price discovery, no custody, and no oracle-free truth about the real world. v0 does not transfer legal property title, atomically settle linked deals, support other assets, or hide amounts.
+
+| Threat | Mitigation and remaining risk |
+|---|---|
+| Theft or arbiter collusion | Two signatures per release; colluding signers can still redirect funds. |
+| Disappearance or griefing | Arbiter, backup arbiter and CLTV; money may stay locked until timeout. |
+| Revoked arbiter | Honest signers refuse; migrate to remove its script path. |
+| False evidence | Parties name issuers; anchors and signatures do not prove real-world truth. |
+| Replay, stale data, reorgs | Bound network and deal hashes, pinned funding, expiry, local confirmation checks. |
+| Censorship or high fees | CPFP and signing cutoff; no guarantee of inclusion time. |
+| Privacy loss | Salt document hashes; timing, amounts and links remain public. Keep records: losing them hinders later verification. |
+
+## 7. Regtest proof after 5 Jan 2027
+
+Reuse #1134's checks and regtest harness, but add this template: #1134 uses P2SH 2-of-3 and does not enforce this CLTV refund in Script.
+
+1. **Fund:** sign and fund A; mine one block. Check both outputs. Verify refusal at zero confirmations, for a wrong amount, and for an unpinned funding output. Submit one-party spends; the node must reject them.
+2. **Release:** release A0 mutually and A1 with payee + A1; CPFP one release. Verify exact payouts and receipts. B must refuse before A's final receipt and release afterward. In a separate deal, test payer + arbiter refund. Reject expired attestations and mismatched anchors.
+3. **Timeout refund:** run the §5 timeout case. At tip 399, the refund must be rejected. Mine block 400, then broadcast and include the refund in block 401. Verify Mira's payout and receipt `03`; refund B after its deadline and verify `02`.
+4. **Wrong-network replay:** separately alter the chain name and genesis hash; signatures must fail and scripts must differ. Reject foreign-network deals, evidence, revocations and receipts on the verifier.
+5. **Revoked arbiter:** anchor A1's revocation. An honest payee must refuse to co-sign with A1, and verification must reject an A1 release confirmed after that revocation. A2 must still work. An unauthorized revocation anchor must have no effect. Revoke A2: arbitration must stop, while migration and timeout refund still work in separate copies.
+
+No implementation tests have been run for this draft.
