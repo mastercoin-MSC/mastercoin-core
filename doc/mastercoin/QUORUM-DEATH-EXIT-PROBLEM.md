@@ -125,8 +125,10 @@ budget ends and report what you did.
 No claims, no assignments, no meetings. Results are public on #306
 by default (anything that turns into a live vulnerability goes
 privately through SECURITY.md first). Contributors are credited by
-name in the next Update; work that changes the safety or direction
-of the protocol earns a recorded 1 MSC contributor award at the
-maintainer's discretion — signed, Bitcoin-anchored, listed in the
-Hall of Contributors. The first is already on the ledger:
+name in the next Update. Recognition comes in more than one shape,
+all at the maintainer's discretion: an attack with a merged fix may
+earn a recorded 1 MSC contributor award — signed, Bitcoin-anchored,
+listed in the Hall of Contributors — and a proposed feature that
+gets built may earn a reward of a different kind, up to a flagship
+integration in the stack. The first is already on the ledger:
 https://mastercoin.org/contributors/awards/2027-001-alexis/
