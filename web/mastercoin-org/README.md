@@ -13,11 +13,19 @@ Zero-dependency static site for **mastercoin.org** (Sapphire Teal design system 
 
 The committed files in `public/` are the source of the website. Make website changes there through a pull request to `mastercoin-MSC/mastercoin-core`. `contributors.html` is hand-curated; the contributor generator leaves it unchanged unless it contains generated-block markers.
 
+## Updates
+
+public/updates/ holds the Updates index, individual posts, announcements and release notes. To add a post, copy the structure of public/updates/001-entering-2027.html to a new numbered file, such as 002-release-candidate.html. Its byline starts with Post, Announcement or Release notes. Add the newest post to the top of public/updates/index.html, then run node web/mastercoin-org/scripts/generate-updates-feed.mjs.
+
+The old /digest/ addresses contain static redirects for GitHub Pages. /digest/feed.xml is an identical alias of /updates/feed.xml.
+
 ## Local Preview & Verification
 
 ```sh
 node --check web/mastercoin-org/public/app.js
 node web/mastercoin-org/scripts/generate-contributors.mjs --check
+node web/mastercoin-org/scripts/generate-updates-feed.mjs --check
+node --test web/mastercoin-org/test/updates_test.mjs
 node --test web/mastercoin-org/test/contributors_test.mjs
 node --test web/mastercoin-org/test/homepage_test.mjs
 node --test web/mastercoin-org/test/deploy_drift_test.mjs

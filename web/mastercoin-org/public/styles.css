@@ -973,6 +973,9 @@
     .tag.brand { background: var(--brand-soft); color: var(--ink); }
 
     .card h3 { margin: 2px 0 0; font-size: 1.08rem; letter-spacing: -0.02em; }
+    .card h3 a { color: inherit; text-decoration: none; }
+    .card h3 a:hover { text-decoration: underline; }
+    #latest .section-lede { margin-top: 20px; }
     .card p { margin: 0; font-size: 0.89rem; color: var(--muted); }
     .card ul {
       margin: 4px 0 0;
@@ -1175,3 +1178,14 @@ footer .footer-social-link svg { display: block; width: 20px; height: 20px; fill
 footer .footer-social-link:hover { color: var(--ink); border-color: currentColor; }
 footer .footer-social-link:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
 footer .footer-social { margin-top: 16px; }
+
+    /* Verify grid: four cards in a 2x2 (31 Dec, maintainer-approved). */
+    .grid-verify { grid-template-columns: repeat(2, 1fr); }
+    @media (max-width: 760px) { .grid-verify { grid-template-columns: 1fr; } }
+    .demo-tag {
+      display: inline-block; margin-left: 8px; padding: 1px 8px;
+      border: 1px solid rgba(240, 185, 90, 0.55); border-radius: 999px;
+      color: #f0b95a; font-family: var(--font-mono); font-size: 11px;
+      letter-spacing: 0.08em; text-transform: uppercase; vertical-align: 2px;
+    }
+    [data-theme="light"] .demo-tag { color: #8a5a00; border-color: rgba(138, 90, 0, 0.5); }

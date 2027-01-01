@@ -151,12 +151,12 @@ fn rpc_body(req: &str, state: &RpcState) -> String {
         let amount = state.last_omni_amount.lock().unwrap().clone();
         if !state.confirmed.load(Ordering::SeqCst) {
             return format!(
-                r#"{{"result":{{"txid":"00","sendingaddress":"tb1qpeg","referenceaddress":"{EXIT}","propertyid":1,"amount":"{amount}","confirmations":0}},"error":null}}"#
+                r#"{{"result":{{"txid":"00","type_int":0,"sendingaddress":"tb1qpeg","referenceaddress":"{EXIT}","propertyid":1,"amount":"{amount}","confirmations":0}},"error":null}}"#
             );
         }
         let valid = if state.omni_invalid { "false" } else { "true" };
         return format!(
-            r#"{{"result":{{"txid":"00","sendingaddress":"tb1qpeg","referenceaddress":"{EXIT}","propertyid":1,"amount":"{amount}","valid":{valid},"confirmations":1}},"error":null}}"#
+            r#"{{"result":{{"txid":"00","type_int":0,"sendingaddress":"tb1qpeg","referenceaddress":"{EXIT}","propertyid":1,"amount":"{amount}","valid":{valid},"confirmations":1}},"error":null}}"#
         );
     }
     if req.contains("listunspent") {

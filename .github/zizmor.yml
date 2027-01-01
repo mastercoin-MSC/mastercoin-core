@@ -1,4 +1,12 @@
-# Explicit zizmor configuration: no audits are disabled or ignored.
-# Pinned via `config:` in .github/workflows/zizmor.yml so configuration
-# cannot be silently auto-discovered or changed without triggering CI.
+# Pinned zizmor audit policy for this repository.
+#
+# The Workflow Security Audit workflow (.github/workflows/zizmor.yml) loads
+# THIS file explicitly via its `config:` input, which disables zizmor's
+# config auto-discovery: a pull request cannot weaken its own audit by
+# dropping a zizmor.yml elsewhere in the tree. Changes to this file change
+# the audit itself — they are part of the audit surface, are covered by the
+# workflow's path triggers, and need maintainer review like any other
+# CI change.
+#
+# Intentionally empty: zizmor's default rules apply, unmodified.
 rules: {}

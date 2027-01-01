@@ -122,7 +122,7 @@ fn respond(req: &str, tip: u64) -> String {
     } else if req.contains(r#""method":"omni_gettransaction""#) {
         let confs = tip + 1 - DEPOSIT_HEIGHT;
         format!(
-            r#"{{"result":{{"txid":"{OMNI_TXID}","sendingaddress":"{OMNI_SENDER}","referenceaddress":"{PEG_ADDR}","propertyid":1,"amount":"5.00000000","valid":true,"confirmations":{confs},"block":{DEPOSIT_HEIGHT}}},"error":null}}"#
+            r#"{{"result":{{"txid":"{OMNI_TXID}","type_int":0,"sendingaddress":"{OMNI_SENDER}","referenceaddress":"{PEG_ADDR}","propertyid":1,"amount":"5.00000000","valid":true,"confirmations":{confs},"block":{DEPOSIT_HEIGHT}}},"error":null}}"#
         )
     } else {
         r#"{"result":null,"error":{"code":-32601,"message":"unknown"}}"#.to_string()

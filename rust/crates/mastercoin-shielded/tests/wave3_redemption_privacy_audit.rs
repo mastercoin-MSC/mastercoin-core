@@ -1275,7 +1275,7 @@ fn priv_h6_pegin_http_honors_configured_socks5_proxy() {
                         r#"{"result":["privh6tx"],"error":null}"#.to_string()
                     } else if req.contains(r#""method":"omni_gettransaction""#) {
                         format!(
-                            r#"{{"result":{{"txid":"privh6tx","sendingaddress":"{sender}","referenceaddress":"{peg_vault}","propertyid":1,"amount":"1.00000000","valid":true,"confirmations":2,"block":10}},"error":null}}"#
+                            r#"{{"result":{{"txid":"privh6tx","type_int":0,"sendingaddress":"{sender}","referenceaddress":"{peg_vault}","propertyid":1,"amount":"1.00000000","valid":true,"confirmations":2,"block":10}},"error":null}}"#
                         )
                     } else {
                         r#"{"result":null,"error":null}"#.to_string()
