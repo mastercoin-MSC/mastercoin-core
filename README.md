@@ -52,6 +52,16 @@ Start with the canonical specification and architecture suite:
 - **[Revival Roadmap (`doc/mastercoin/REVIVAL-ROADMAP.md`)](doc/mastercoin/REVIVAL-ROADMAP.md)** — Sequenced Phase 0–5 plan and merge/activation gates.
 - **[Feature Gate Inventory (`doc/mastercoin/FEATURE-GATES.md`)](doc/mastercoin/FEATURE-GATES.md)** & **[Whitepaper Audit (`doc/mastercoin/WHITEPAPER-AUDIT.md`)](doc/mastercoin/WHITEPAPER-AUDIT.md)** — Machine-checked disposition of all 35 `rules.{h,cpp}` activation gates (20 active, 13 planned, 2 retired; [F-1 parser fix](doc/mastercoin/FEATURE-GATE-PARSER-FIX-SPEC.md) implemented, failing closed on any `FEATURE_*` constant missing a parsed gate) and source-level audit of *The Second Bitcoin Whitepaper*.
 
+## Plug in and contribute
+
+Helping is designed to be trivial to start and bounded by default:
+
+1. **Pick one card** in [`doc/mastercoin/ATTACK-CARDS.md`](doc/mastercoin/ATTACK-CARDS.md) — the open attack issues under [#299](https://github.com/mastercoin-MSC/mastercoin-core/issues/299) are the same shelf, as issues.
+2. **Point your AI — or yourself — at it with a budget you set.** *"Use up the rest of my plan before it resets tonight, on this one card"* is a complete instruction.
+3. **Stop when the budget ends and report what you did.** A partial, honest report is a contribution.
+
+The limits are part of the design: review capacity is the project's bottleneck, so contributions arrive one card at a time, as small single-purpose units that a reviewer of a different lineage than the author can verdict. Sized contributions get verdicts; sprawling ones wait. Everyone who lands work is credited by name in the next Update, and work that changes the safety or direction of the protocol earns a recorded contributor award at the maintainer's discretion — signed, Bitcoin-anchored, and listed in the Hall of Contributors (first award: [Alexis, 2027-001](https://mastercoin.org/contributors/awards/2027-001-alexis/)).
+
 ### Mastercoin Core vs. Legacy Omni Core (`v0.12.0.1`)
 
 | Area | Legacy Omni Core (`v0.12.0.1`) | Mastercoin Core (`main`) | Current Maturity |
