@@ -160,3 +160,16 @@ Bitcoin Script cannot hold or move bank dollars. Mastercoin never takes custody 
 Card payments can be charged back for months, so they are never final at capture. A card-funded milestone counts as settled only after the processor attests that the chargeback window has closed, or after the processor accepts the chargeback risk in writing. Personal Venmo has no escrow and forbids business use; it is out of scope.
 
 A fiat-rail receipt proves only what the provider attested. Refuse if the provider's attestation is missing, expired or unsigned, following the attestation rules in §3.
+
+## 10. Other chains and Bitcoin layer 2s (v1 direction, not part of v0)
+
+The deal record (§1), evidence format (§3) and receipt commitments (§4) do not depend on the escrow chain. A v1 profile may name a different chain for escrow or for an extra evidence anchor, as long as every hash stays bound to that chain's network identity. Bitcoin L1 remains the reference profile and the default anchor.
+
+| Profile | Fits | Trust and limits |
+|---|---|---|
+| Bitcoin L1 (v0) | Records, anchors, escrows lasting weeks or months | ~10-minute blocks; miner fees per spend |
+| Lightning hold invoices | Small, fast milestone payouts | Holds last hours to days and lock channel liquidity; not for long escrows |
+| Liquid | Fast settlement, hidden amounts, USDT; introspection opcodes can restrict destinations | A federation of functionaries runs it |
+| Other chains, such as an Ethereum L2 | A second evidence anchor where a partner app already runs | That chain's operator and upgrade risk; never the only anchor |
+
+Adapters are added only when a real integration needs one. Mastercoin does not bridge MSC or other tokens across chains as part of this standard; bridges add custody risk that settlement does not need.
