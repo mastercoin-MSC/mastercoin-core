@@ -130,3 +130,20 @@ Reuse #1134's checks and regtest harness, but add this template: #1134 uses P2SH
 5. **Revoked arbiter:** anchor A1's revocation. An honest payee must refuse to co-sign with A1, and verification must reject an A1 release confirmed after that revocation. A2 must still work. An unauthorized revocation anchor must have no effect. Revoke A2: arbitration must stop, while migration and timeout refund still work in separate copies.
 
 No implementation tests have been run for this draft.
+
+## 8. Reducing arbiter trust (v1 direction, not part of v0)
+
+v0 keeps one trust assumption: an arbiter decides disputes. Real-world facts always need someone to attest them, so the goal is to narrow, split and price that trust, not to claim it is gone. None of this is implemented or proven yet; each item needs its own regtest proof before it becomes normative.
+
+| Measure | Mechanism | What it removes | What remains |
+|---|---|---|---|
+| Arbiter only in disputes | Already in v0: P + S and CLTV refund need no arbiter | Arbiter power over agreed or abandoned deals | Arbiter decides contested milestones |
+| Oracle-attested release (DLC style) | Oracle announces nonce point `R` per condition. At funding, the payer gives the payee an adaptor signature on the leaf-0 release, encrypted to `S_pass = R + H(R‖P_O‖"pass")·P_O`. The oracle's published `s` for "pass" completes it. The oracle never sees the deal. | Payer stalling after a true attestation; the oracle cannot target one deal | Oracle can attest falsely; signing two outcomes for one `R` reveals its key |
+| Threshold arbiters | 2-of-3 independent arbiters per dispute leaf, either `OP_CHECKSIGADD` in Script (auditable, no setup) or one FROST key (smaller, needs distributed key setup) | Single arbiter theft or bribery | Collusion of 2 of 3 arbiters |
+| Chain-checkable conditions | Title holds from on-chain anchors (#1127), hash locks for delivery (buyer reveals a preimage on receipt), payment proofs from the verifier's own node | Human judgment for facts the chain can show | Facts outside the chain |
+| Bonded or insured arbiters | Arbiters post a bond or carry insurance; rulings are anchored and tied to their key (Certified & Insured Arbiters backlog item) | Free cheating | Cost of enforcement outside Bitcoin |
+| Small exposure | Per-milestone escrow, already in v0 | Whole-deal loss from one bad ruling | One milestone at risk |
+
+Recommended v1 default: oracle-attested release for every milestone whose condition has a named issuer, with a 2-of-3 arbiter leaf only when the oracle is missing or contested. The honest claim then becomes: no single party can move funds, and facts come from signed public attestations. Covenants that would let Script restrict destinations (for example `OP_CHECKTEMPLATEVERIFY`) need a Bitcoin soft fork and are not planned.
+
+Regtest proof, after 5 Jan 2027: complete an adaptor-signed release from a test oracle's `s`; refuse the wrong-outcome `s`; recover the oracle key from two conflicting attestations; spend a 2-of-3 arbiter leaf and reject 1-of-3.
