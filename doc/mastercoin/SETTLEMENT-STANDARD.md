@@ -173,3 +173,13 @@ The deal record (§1), evidence format (§3) and receipt commitments (§4) do no
 | Other chains, such as an Ethereum L2 | A second evidence anchor where a partner app already runs | That chain's operator and upgrade risk; never the only anchor |
 
 Adapters are added only when a real integration needs one. Mastercoin does not bridge MSC or other tokens across chains as part of this standard; bridges add custody risk that settlement does not need.
+
+## 11. Anchoring cost (v1 direction, not part of v0)
+
+Evidence anchors should cost the user nothing or almost nothing. Verifiers use the first method that fits:
+
+1. **Ride along.** When a deal spend is already being broadcast, commit the batch fingerprint in that transaction: either in the receipt's `Z` commitment (§4) or as a pay-to-contract tweak of the recipient's output key. No extra transaction; a tweak adds no bytes. A tweaked commitment is discoverable only by parties holding the tweak data.
+2. **Aggregated timestamp.** For records with no deal spend, submit the fingerprint to public OpenTimestamps calendars. The calendars combine many fingerprints into one Bitcoin transaction at no cost to the user. The final proof verifies against Bitcoin headers and the verifier's own node, not against the calendar. Proofs finalize only after the calendar's transaction confirms, typically within hours; until then the record counts as unanchored.
+3. **Standalone anchor.** A dedicated `MCSA` transaction (about 155 vB for a 32-byte fingerprint with one P2TR input and change), broadcast at a low fee rate when timing is not urgent.
+
+A partner may also anchor on another chain (§10), but never as the only anchor.
