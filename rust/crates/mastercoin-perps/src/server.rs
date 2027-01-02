@@ -23,6 +23,7 @@ use crate::oracle::{
     validate_network_tag, validate_xonly_pubkey, OraclePriceAttestation, OracleQuorumVerifier,
     DEFAULT_NETWORK_TAG, MAX_ORACLE_QUORUM_SIZE,
 };
+use crate::solvency::{SolvencyTree, PERPS_CHECKPOINT_WIRE_BYTES};
 use crate::{
     AccountId, OrderId, PerpMarket, SessionKeyRegistry, SessionPubKey, Side, TimeInForce,
     PROTOCOL_FEE_BPS,
@@ -40,6 +41,7 @@ pub const SESSION_CANCEL_TAG: &str = "mastercoin-perps-cancel-v1";
 pub const OWNER_WITHDRAW_TAG: &str = "MSC_PERPS_WITHDRAW_V1";
 pub const OWNER_SESSION_AUTH_TAG: &str = "MSC_PERPS_SESSION_AUTH_V1";
 pub const OWNER_SESSION_REVOKE_TAG: &str = "MSC_PERPS_SESSION_REVOKE_V1";
+pub const OWNER_FORCE_EXIT_PROOF_TAG: &str = "MSC_PERPS_FORCE_EXIT_PROOF_V1";
 
 fn push_len_prefixed(pre: &mut Vec<u8>, s: &str) {
     let b = s.as_bytes();
@@ -156,6 +158,25 @@ pub fn owner_session_revoke_digest(
     tagged_hash(OWNER_SESSION_REVOKE_TAG, &pre)
 }
 
+/// Canonical 32-byte BIP-340 digest signed by the account owner to privately fetch their
+/// unilateral L1 force-exit Merkle-Sum proof (prevents unauthorized third-party balance enumeration).
+pub fn owner_force_exit_proof_digest(
+    network_tag: &str,
+    market_symbol: &str,
+    account: &AccountId,
+    epoch: u64,
+    nonce: u64,
+) -> [u8; 32] {
+    let mut pre =
+        Vec::with_capacity(4 + network_tag.len() + 4 + market_symbol.len() + 32 + 8 + 8);
+    push_len_prefixed(&mut pre, network_tag);
+    push_len_prefixed(&mut pre, market_symbol);
+    pre.extend_from_slice(account);
+    pre.extend_from_slice(&epoch.to_be_bytes());
+    pre.extend_from_slice(&nonce.to_be_bytes());
+    tagged_hash(OWNER_FORCE_EXIT_PROOF_TAG, &pre)
+}
+
 /// Constant-time string comparison (never short-circuits on length or byte mismatch).
 fn ct_eq_str(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
@@ -181,6 +202,8 @@ pub struct PerpEngineState {
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     last_session_nonce: BTreeMap<SessionPubKey, u64>,
     last_owner_nonce: BTreeMap<AccountId, u64>,
+    next_checkpoint_epoch: u64,
+    latest_solvency: Option<SolvencyTree>,
 }
 
 impl Drop for PerpEngineState {
@@ -216,6 +239,8 @@ impl PerpEngineState {
             clock: Arc::new(current_unix_secs),
             last_session_nonce: BTreeMap::new(),
             last_owner_nonce: BTreeMap::new(),
+            next_checkpoint_epoch: 1,
+            latest_solvency: None,
         }
     }
 
@@ -246,7 +271,14 @@ impl PerpEngineState {
             clock: Arc::new(current_unix_secs),
             last_session_nonce: BTreeMap::new(),
             last_owner_nonce: BTreeMap::new(),
+            next_checkpoint_epoch: 1,
+            latest_solvency: None,
         })
+    }
+
+    /// Return the latest published solvency tree, if any.
+    pub fn latest_solvency(&self) -> Option<&SolvencyTree> {
+        self.latest_solvency.as_ref()
     }
 
     /// Configure the constant-time `X-Perps-Admin` bearer token required for `/deposit`.
@@ -712,6 +744,9 @@ fn dispatch_request(
                 format!("{{\"solvent\":false,\"error\":{}}}", json_str(&e)),
             ),
         },
+        ("GET", "/checkpoint") => handle_checkpoint_get(&guard),
+        ("POST", "/checkpoint") => handle_checkpoint_publish(admin_header, &mut guard),
+        ("POST", "/force-exit/proof") => handle_force_exit_proof(body, &mut guard),
         ("POST", "/deposit") => handle_deposit(admin_header, body, &mut guard),
         ("POST", "/withdraw") => handle_withdraw(body, &mut guard),
         ("POST", "/session/authorize") => handle_session_authorize(body, &mut guard),
@@ -720,11 +755,193 @@ fn dispatch_request(
         ("POST", "/cancel") => handle_cancel(body, &mut guard),
         ("POST", "/oracle/mark") => handle_oracle_mark(body, &mut guard),
         ("POST", "/liquidate") => handle_liquidate(body, &mut guard),
-        (_, "/health" | "/book" | "/solvency" | "/deposit" | "/withdraw" | "/session/authorize" | "/session/revoke" | "/order" | "/cancel" | "/oracle/mark" | "/liquidate") => {
-            (405, "{\"error\":\"method not allowed\"}".to_string())
-        }
+        (
+            _,
+            "/health"
+            | "/book"
+            | "/solvency"
+            | "/checkpoint"
+            | "/force-exit/proof"
+            | "/deposit"
+            | "/withdraw"
+            | "/session/authorize"
+            | "/session/revoke"
+            | "/order"
+            | "/cancel"
+            | "/oracle/mark"
+            | "/liquidate",
+        ) => (405, "{\"error\":\"method not allowed\"}".to_string()),
         _ => (404, "{\"error\":\"not found\"}".to_string()),
     }
+}
+
+fn format_checkpoint_json(tree: &SolvencyTree) -> Result<String, String> {
+    let cp = &tree.checkpoint;
+    let wire = cp.encode()?;
+    Ok(format!(
+        "{{\"ok\":true,\"epoch\":{},\"state_root_hex\":{},\"mark_price\":{},\"vault_reserves_atomic\":{},\"insurance_fund_atomic\":{},\"account_count\":{},\"protocol_fee_bps\":{},\"sum_equity_atomic\":{},\"op_return_bytes\":{},\"op_return_hex\":{}}}",
+        cp.epoch,
+        json_str(&hex_encode(&cp.state_root)),
+        cp.mark_price,
+        cp.vault_reserves_atomic,
+        cp.insurance_fund_atomic,
+        cp.account_count,
+        cp.protocol_fee_bps,
+        tree.root.sum_equity,
+        PERPS_CHECKPOINT_WIRE_BYTES,
+        json_str(&hex_encode(&wire)),
+    ))
+}
+
+fn handle_checkpoint_get(state: &PerpEngineState) -> (u16, String) {
+    match state.latest_solvency.as_ref() {
+        Some(tree) => match format_checkpoint_json(tree) {
+            Ok(j) => (200, j),
+            Err(e) => (500, err_json(&e)),
+        },
+        None => (404, err_json("no L1 solvency checkpoint published yet")),
+    }
+}
+
+fn handle_checkpoint_publish(
+    admin_header: Option<&str>,
+    state: &mut PerpEngineState,
+) -> (u16, String) {
+    let expected = match state.admin_token.as_deref() {
+        Some(t) if !t.is_empty() => t,
+        _ => {
+            return (
+                403,
+                err_json("SECURITY BLOCK: /checkpoint publish disabled (admin_token not configured)"),
+            )
+        }
+    };
+    let supplied_raw = match admin_header {
+        Some(h) if !h.is_empty() => h,
+        _ => return (401, err_json("missing X-Perps-Admin authentication header")),
+    };
+    let supplied = supplied_raw
+        .strip_prefix("Bearer ")
+        .or_else(|| supplied_raw.strip_prefix("bearer "))
+        .unwrap_or(supplied_raw);
+    if !ct_eq_str(supplied, expected) {
+        return (401, err_json("invalid X-Perps-Admin bearer token"));
+    }
+
+    let epoch = state.next_checkpoint_epoch;
+    let tree = match SolvencyTree::build(&state.market, epoch) {
+        Ok(t) => t,
+        Err(e) => return (500, err_json(&e)),
+    };
+    let json = match format_checkpoint_json(&tree) {
+        Ok(j) => j,
+        Err(e) => return (500, err_json(&e)),
+    };
+    state.next_checkpoint_epoch = epoch.saturating_add(1);
+    state.latest_solvency = Some(tree);
+    (200, json)
+}
+
+fn handle_force_exit_proof(body: &[u8], state: &mut PerpEngineState) -> (u16, String) {
+    let obj = match parse_body_obj(body) {
+        Ok(o) => o,
+        Err((s, e)) => return (s, err_json(&e)),
+    };
+    // Trade-only session keys are barred from reading private force-exit proofs.
+    if obj.contains_key("session_key_hex") {
+        return (
+            403,
+            err_json("SECURITY BLOCK: trade-only session keys cannot request private force-exit proofs"),
+        );
+    }
+    let acct = match req_hex32(&obj, "account_hex") {
+        Ok(a) => a,
+        Err(e) => return (400, err_json(&e)),
+    };
+    if let Err(e) = validate_xonly_pubkey(&acct) {
+        return (403, err_json(&e));
+    }
+    let epoch = match req_u64(&obj, "epoch") {
+        Ok(v) => v,
+        Err(e) => return (400, err_json(&e)),
+    };
+    let nonce = match req_u64(&obj, "nonce") {
+        Ok(v) => v,
+        Err(e) => return (403, err_json(&e)),
+    };
+    let owner_sig = match req_hex64(&obj, "owner_sig_hex") {
+        Ok(v) => v,
+        Err(e) => return (403, err_json(&e)),
+    };
+
+    let digest = owner_force_exit_proof_digest(
+        &state.network_tag,
+        &state.market.params.symbol,
+        &acct,
+        epoch,
+        nonce,
+    );
+    let sig_ok = verify_bip340_schnorr(&acct, &digest, &owner_sig).unwrap_or(false);
+    if !sig_ok {
+        return (403, err_json("invalid BIP-340 owner force-exit proof signature"));
+    }
+    if let Err(e) = state.check_and_advance_owner_nonce(acct, nonce) {
+        return (403, err_json(&e));
+    }
+
+    let Some(tree) = state.latest_solvency.as_ref() else {
+        return (404, err_json("no L1 solvency checkpoint published yet"));
+    };
+    if tree.checkpoint.epoch != epoch {
+        return (
+            404,
+            err_json(&format!(
+                "requested checkpoint epoch {epoch} does not match latest epoch {}",
+                tree.checkpoint.epoch
+            )),
+        );
+    }
+    let proof = match tree.generate_force_exit_proof(&acct) {
+        Ok(p) => p,
+        Err(e) => return (400, err_json(&e)),
+    };
+    let nullifier = proof.exit_nullifier();
+    let op_return = match proof.checkpoint.encode() {
+        Ok(w) => w,
+        Err(e) => return (500, err_json(&e)),
+    };
+    let mut steps_json = String::from("[");
+    for (i, s) in proof.proof_steps.iter().enumerate() {
+        if i > 0 {
+            steps_json.push(',');
+        }
+        steps_json.push_str(&format!(
+            "{{\"is_right_sibling\":{},\"sibling_hash_hex\":{},\"sibling_sum_equity\":{},\"sibling_sum_net_balance\":{},\"sibling_sum_position\":{}}}",
+            s.is_right_sibling,
+            json_str(&hex_encode(&s.sibling_hash)),
+            s.sibling_sum_equity,
+            s.sibling_sum_net_balance,
+            s.sibling_sum_position,
+        ));
+    }
+    steps_json.push(']');
+
+    let out = format!(
+        "{{\"ok\":true,\"epoch\":{},\"state_root_hex\":{},\"op_return_hex\":{},\"account_hex\":{},\"claimable_atomic\":{},\"exit_nullifier_hex\":{},\"leaf\":{{\"collateral\":{},\"position_size\":{},\"open_notional\":{},\"net_balance\":{},\"equity\":{},\"leaf_salt_hex\":{}}},\"proof_steps\":{steps_json}}}",
+        proof.checkpoint.epoch,
+        json_str(&hex_encode(&proof.checkpoint.state_root)),
+        json_str(&hex_encode(&op_return)),
+        json_str(&hex_encode(&proof.leaf.account_id)),
+        proof.claimable_atomic,
+        json_str(&hex_encode(&nullifier)),
+        proof.leaf.collateral,
+        proof.leaf.position_size,
+        proof.leaf.open_notional,
+        proof.leaf.net_balance,
+        proof.leaf.equity,
+        json_str(&hex_encode(&proof.leaf.leaf_salt)),
+    );
+    (200, out)
 }
 
 fn parse_body_obj(body: &[u8]) -> Result<BTreeMap<String, JsonVal>, (u16, String)> {
