@@ -404,7 +404,7 @@ pub fn jsonrpc_has_error(body: &str) -> bool {
     false
 }
 
-pub(crate) fn escape_json_str(s: &str) -> String {
+pub fn escape_json_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {

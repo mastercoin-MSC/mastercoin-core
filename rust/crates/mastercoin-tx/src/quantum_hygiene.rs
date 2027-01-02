@@ -105,15 +105,27 @@ fn is_bare_multisig_exposing_sec1_pubkey(spk: &[u8]) -> bool {
                 pc += 2;
                 l
             }
+            0x4e => {
+                if pc + 4 > last {
+                    return false;
+                }
+                let l =
+                    u32::from_le_bytes([spk[pc], spk[pc + 1], spk[pc + 2], spk[pc + 3]]) as usize;
+                pc += 4;
+                l
+            }
             // Small-integer opcodes OP_0 (0x00) and OP_1..OP_16 (0x51..=0x60) used for m and n
             0x00 | 0x51..=0x60 => continue,
             _ => continue,
         };
-        if pc + push_len > last {
+        let Some(end_pc) = pc.checked_add(push_len) else {
+            return false;
+        };
+        if end_pc > last {
             return false;
         }
-        let data = &spk[pc..pc + push_len];
-        pc += push_len;
+        let data = &spk[pc..end_pc];
+        pc = end_pc;
         if (data.len() == 33 || data.len() == 65) && expand_sec1_pubkey_derivations(data).is_ok() {
             found_valid_pubkey = true;
         }
@@ -413,17 +425,35 @@ fn extract_revealed_pubkeys_from_script_bounded(
                 pc += 2;
                 l
             }
+            0x4e => {
+                if pc + 4 > script.len() {
+                    break;
+                }
+                let l = u32::from_le_bytes([
+                    script[pc],
+                    script[pc + 1],
+                    script[pc + 2],
+                    script[pc + 3],
+                ]) as usize;
+                pc += 4;
+                l
+            }
             _ => continue,
         };
-        if pc + push_len > script.len() {
+        let Some(end_pc) = pc.checked_add(push_len) else {
+            break;
+        };
+        if end_pc > script.len() {
             break;
         }
-        let data = &script[pc..pc + push_len];
-        pc += push_len;
+        let data = &script[pc..end_pc];
+        pc = end_pc;
+        let mut matched_pubkey = false;
         if (data.len() == 33 && (data[0] == 0x02 || data[0] == 0x03))
             || (data.len() == 65 && data[0] == 0x04)
         {
             if let Some(spks) = all_spks_for_sec1_pubkey(data) {
+                matched_pubkey = true;
                 for spk in spks {
                     out_spks.insert(spk);
                 }
@@ -431,6 +461,7 @@ fn extract_revealed_pubkeys_from_script_bounded(
         } else if data.len() == 32 {
             // 32-byte x-only push (e.g. in a tapscript): both SEC1
             // parities name the same x coordinate; enumerate both.
+            matched_pubkey = true;
             for prefix in [0x02u8, 0x03] {
                 let mut sec1 = Vec::with_capacity(33);
                 sec1.push(prefix);
@@ -441,11 +472,13 @@ fn extract_revealed_pubkeys_from_script_bounded(
                     }
                 }
             }
-        } else if data.len() > 65 && depth < MAX_SCRIPT_NEST_DEPTH {
-            // A large push may itself be a script (P2SH redeemScript /
-            // witness script) nesting the revealed keys one level down.
+        }
+        if !matched_pubkey && data.len() >= 34 && depth < MAX_SCRIPT_NEST_DEPTH {
+            // A push of >= 34 bytes (e.g. 34B x-only tapscript, 35B P2SH-P2PK
+            // `<33B pk> OP_CHECKSIG`, 37B 1-of-1 multisig redeemScript, or witness
+            // script) may nest revealed keys one level down.
             // Hard depth bound prevents stack-overflow DoS on deeply nested
-            // untrusted OP_PUSHDATA2 chains.
+            // untrusted OP_PUSHDATA2/4 chains.
             extract_revealed_pubkeys_from_script_bounded(data, out_spks, depth + 1);
         }
     }
@@ -670,5 +703,112 @@ mod tests {
         };
         let rep = audit_tx_quantum_exposure(&tx);
         assert!(rep.reused_input_key_vouts.is_empty());
+    }
+
+    #[test]
+    fn attack_35b_p2sh_p2pk_37b_1of1_multisig_and_op_pushdata4_key_reuse_detected() {
+        let sk = SecretKey::from_bytes([0x41; 32], Network::Regtest).unwrap();
+        let pk = sk.compressed_pubkey();
+        let pkh = hash160(&pk);
+        let reused_out = TxOut {
+            value: 10_000,
+            script_pubkey: p2wpkh_script_pubkey(&pkh),
+        };
+
+        // 1. 35-byte P2SH-P2PK redeemScript (`<33B pk> OP_CHECKSIG`) spent in scriptSig
+        let mut redeem_p2pk = vec![33];
+        redeem_p2pk.extend_from_slice(&pk);
+        redeem_p2pk.push(0xac);
+        assert_eq!(redeem_p2pk.len(), 35);
+
+        let mut sig_35 = vec![0x47];
+        sig_35.extend_from_slice(&[0x30; 71]);
+        sig_35.push(redeem_p2pk.len() as u8);
+        sig_35.extend_from_slice(&redeem_p2pk);
+        let tx_35 = Transaction {
+            version: 2,
+            inputs: vec![TxIn {
+                previous_output: OutPoint::from_display_hex(&"88".repeat(32), 0).unwrap(),
+                script_sig: sig_35,
+                sequence: 0xffff_ffff,
+                witness: vec![],
+            }],
+            outputs: vec![reused_out.clone()],
+            lock_time: 0,
+        };
+        let rep_35 = audit_tx_quantum_exposure(&tx_35);
+        assert_eq!(rep_35.reused_input_key_vouts, vec![0], "35B P2SH-P2PK reuse must be caught");
+        assert!(!rep_35.tier1_at_rest_clean);
+
+        // 2. 37-byte 1-of-1 P2SH multisig redeemScript (`OP_1 <33B pk> OP_1 OP_CHECKMULTISIG`)
+        let mut redeem_1of1 = vec![0x51, 33];
+        redeem_1of1.extend_from_slice(&pk);
+        redeem_1of1.extend_from_slice(&[0x51, 0xae]);
+        assert_eq!(redeem_1of1.len(), 37);
+
+        let mut sig_37 = vec![0x00, 0x47];
+        sig_37.extend_from_slice(&[0x30; 71]);
+        sig_37.push(redeem_1of1.len() as u8);
+        sig_37.extend_from_slice(&redeem_1of1);
+        let tx_37 = Transaction {
+            version: 2,
+            inputs: vec![TxIn {
+                previous_output: OutPoint::from_display_hex(&"89".repeat(32), 0).unwrap(),
+                script_sig: sig_37,
+                sequence: 0xffff_ffff,
+                witness: vec![],
+            }],
+            outputs: vec![reused_out.clone()],
+            lock_time: 0,
+        };
+        let rep_37 = audit_tx_quantum_exposure(&tx_37);
+        assert_eq!(rep_37.reused_input_key_vouts, vec![0], "37B 1-of-1 P2SH multisig reuse must be caught");
+
+        // 3. Non-minimal OP_PUSHDATA4 (0x4e) wrapping a pubkey in scriptSig and in bare multisig spk
+        let mut pushdata4_sig = vec![0x4e];
+        pushdata4_sig.extend_from_slice(&33u32.to_le_bytes());
+        pushdata4_sig.extend_from_slice(&pk);
+        let tx_pd4 = Transaction {
+            version: 2,
+            inputs: vec![TxIn {
+                previous_output: OutPoint::from_display_hex(&"8a".repeat(32), 0).unwrap(),
+                script_sig: pushdata4_sig,
+                sequence: 0xffff_ffff,
+                witness: vec![],
+            }],
+            outputs: vec![reused_out],
+            lock_time: 0,
+        };
+        let rep_pd4 = audit_tx_quantum_exposure(&tx_pd4);
+        assert_eq!(rep_pd4.reused_input_key_vouts, vec![0], "OP_PUSHDATA4 pubkey push must be caught");
+
+        let mut bare_ms_pd4 = vec![0x51, 0x4e];
+        bare_ms_pd4.extend_from_slice(&33u32.to_le_bytes());
+        bare_ms_pd4.extend_from_slice(&pk);
+        bare_ms_pd4.extend_from_slice(&[0x51, 0xae]);
+        assert_eq!(
+            classify_script_quantum_posture(&bare_ms_pd4),
+            ScriptQuantumPosture::ExposedKeyAtRest
+        );
+
+        // 4. Truncated / overflowed u32::MAX OP_PUSHDATA4 never panics or wraps
+        let mut bad_pd4 = vec![0x4e, 0xff, 0xff, 0xff, 0xff, 0xae];
+        assert_eq!(
+            classify_script_quantum_posture(&bad_pd4),
+            ScriptQuantumPosture::UnknownScript
+        );
+        bad_pd4.push(0x00);
+        let tx_bad_pd4 = Transaction {
+            version: 2,
+            inputs: vec![TxIn {
+                previous_output: OutPoint::from_display_hex(&"8b".repeat(32), 0).unwrap(),
+                script_sig: bad_pd4,
+                sequence: 0xffff_ffff,
+                witness: vec![],
+            }],
+            outputs: vec![],
+            lock_time: 0,
+        };
+        assert!(audit_tx_quantum_exposure(&tx_bad_pd4).reused_input_key_vouts.is_empty());
     }
 }

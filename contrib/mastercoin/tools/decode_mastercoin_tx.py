@@ -27,6 +27,7 @@ Supported Mastercoin/Omni message types:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import struct
 import sys
@@ -546,7 +547,39 @@ def _decode_shielded_carrier(witnesses: List[List[bytes]]) -> Optional[Dict[str,
     return decode_mcpt_wire(wire)
 
 
-def decode_bitcoin_tx(raw_tx: bytes) -> Dict[str, Any]:
+def _hash160(data: bytes) -> Optional[bytes]:
+    sha = hashlib.sha256(data).digest()
+    try:
+        h = hashlib.new("ripemd160")
+        h.update(sha)
+        return h.digest()
+    except ValueError:
+        return None
+
+
+def _infer_vin0_sender_spk(script_sig: bytes, witness: List[bytes]) -> Optional[str]:
+    """Infer vin[0]'s spent scriptPubKey from signed P2WPKH, P2SH-P2WPKH, or P2PKH input data."""
+    if len(script_sig) == 0 and len(witness) == 2 and len(witness[1]) in (33, 65):
+        h160 = _hash160(witness[1])
+        if h160 is not None:
+            return ("0014" + h160.hex())
+    if len(script_sig) == 23 and script_sig[:3] == b"\x16\x00\x14" and len(witness) == 2:
+        h160 = _hash160(script_sig[1:])
+        if h160 is not None:
+            return ("a914" + h160.hex() + "87")
+    if len(witness) == 0 and len(script_sig) >= 35:
+        if script_sig[-34] == 0x21 and script_sig[-33] in (0x02, 0x03):
+            h160 = _hash160(script_sig[-33:])
+            if h160 is not None:
+                return ("76a914" + h160.hex() + "88ac")
+        if len(script_sig) >= 67 and script_sig[-66] == 0x41 and script_sig[-65] == 0x04:
+            h160 = _hash160(script_sig[-65:])
+            if h160 is not None:
+                return ("76a914" + h160.hex() + "88ac")
+    return None
+
+
+def decode_bitcoin_tx(raw_tx: bytes, sender_spk_hex: Optional[str] = None) -> Dict[str, Any]:
     """Parse a serialized Bitcoin tx (legacy or SegWit) and extract Mastercoin Class C data."""
     if len(raw_tx) < 10:
         raise ValueError("raw Bitcoin transaction too short")
@@ -562,6 +595,7 @@ def decode_bitcoin_tx(raw_tx: bytes) -> Dict[str, Any]:
     vin_count, pos = _read_varint(raw_tx, pos)
     if vin_count == 0 or vin_count > 10_000:
         raise ValueError(f"unreasonable vin_count={vin_count}")
+    vin_scripts: List[bytes] = []
     for _ in range(vin_count):
         if pos + 36 > len(raw_tx):
             raise ValueError("truncated txin outpoint")
@@ -569,6 +603,7 @@ def decode_bitcoin_tx(raw_tx: bytes) -> Dict[str, Any]:
         script_len, pos = _read_varint(raw_tx, pos)
         if pos + script_len + 4 > len(raw_tx):
             raise ValueError("truncated txin script/sequence")
+        vin_scripts.append(raw_tx[pos : pos + script_len])
         pos += script_len + 4
 
     vout_count, pos = _read_varint(raw_tx, pos)
@@ -577,8 +612,7 @@ def decode_bitcoin_tx(raw_tx: bytes) -> Dict[str, Any]:
 
     outputs: List[Dict[str, Any]] = []
     class_c_payloads: List[Dict[str, Any]] = []
-    reference_vout: Optional[int] = None
-    reference_spk_hex: Optional[str] = None
+    candidate_refs: List[Tuple[int, str]] = []
     exodus_skipped_vouts: List[int] = []
 
     for vout in range(vout_count):
@@ -618,9 +652,7 @@ def decode_bitcoin_tx(raw_tx: bytes) -> Dict[str, Any]:
         elif is_exodus:
             exodus_skipped_vouts.append(vout)
         else:
-            # omnicored Class C rule: highest-vout spendable non-Exodus output is recipient reference
-            reference_vout = vout
-            reference_spk_hex = spk.hex()
+            candidate_refs.append((vout, spk.hex()))
 
     witnesses: List[List[bytes]] = []
     if is_segwit:
@@ -641,6 +673,25 @@ def decode_bitcoin_tx(raw_tx: bytes) -> Dict[str, Any]:
         raise ValueError(f"trailing or truncated bytes at locktime (pos={pos}, len={len(raw_tx)})")
     locktime = struct.unpack_from("<I", raw_tx, pos)[0]
 
+    # Mirror src/omnicore/omnicore.cpp:1141-1171 Class C reference selection (including changeRemoved!).
+    resolved_sender_spk = (
+        sender_spk_hex.lower()
+        if sender_spk_hex
+        else _infer_vin0_sender_spk(vin_scripts[0], witnesses[0] if witnesses else [])
+    )
+    reference_vout: Optional[int] = None
+    reference_spk_hex: Optional[str] = None
+    if len(candidate_refs) == 1:
+        reference_vout, reference_spk_hex = candidate_refs[0]
+    elif len(candidate_refs) > 1:
+        change_removed = False
+        for cand_vout, cand_spk in candidate_refs:
+            if resolved_sender_spk is not None and cand_spk == resolved_sender_spk and not change_removed:
+                change_removed = True
+                continue
+            reference_vout = cand_vout
+            reference_spk_hex = cand_spk
+
     return {
         "mode": "bitcoin_tx",
         "tx_version": tx_version,
@@ -648,6 +699,7 @@ def decode_bitcoin_tx(raw_tx: bytes) -> Dict[str, Any]:
         "vin_count": vin_count,
         "vout_count": vout_count,
         "locktime": locktime,
+        "inferred_sender_script_pubkey_hex": resolved_sender_spk,
         "class_c_reference_vout": reference_vout,
         "class_c_reference_script_pubkey_hex": reference_spk_hex,
         "exodus_skipped_vouts": exodus_skipped_vouts,

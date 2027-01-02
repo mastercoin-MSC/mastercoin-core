@@ -89,6 +89,49 @@ class DecodeMastercoinTxTests(unittest.TestCase):
         self.assertEqual(len(res["class_c_payloads"]), 1)
         self.assertEqual(res["class_c_payloads"][0]["type_name"], "SimpleSend")
 
+    def test_change_removed_strips_first_sender_output_when_multiple_candidates(self) -> None:
+        # Mirror src/omnicore/omnicore.cpp:1141-1171: when >1 non-Exodus outputs exist,
+        # the FIRST output matching strSender is stripped as change (changeRemoved = True).
+        import hashlib
+
+        pub33 = bytes.fromhex("02" + "11" * 32)
+        h160 = hashlib.new("ripemd160", hashlib.sha256(pub33).digest()).digest()
+        sender_spk = b"\x00\x14" + h160
+        foreign_change_spk = bytes.fromhex("0014" + "cc" * 20)
+        op_ret = _wrap_op_return(struct.pack(">HHIQ", 0, 55, 3, 100_000_000))
+
+        def _segwit_tx(vouts: list[tuple[int, bytes]]) -> bytes:
+            tx = bytearray()
+            tx += struct.pack("<i", 2) + b"\x00\x01"  # version + segwit marker/flag
+            tx.append(1)  # 1 input
+            tx += b"\x22" * 32 + struct.pack("<I", 0) + b"\x00" + struct.pack("<I", 0xFFFFFFFF)
+            tx.append(len(vouts))
+            for sats, spk in vouts:
+                tx += struct.pack("<Q", sats) + bytes([len(spk)]) + spk
+            # P2WPKH witness: [71-byte dummy DER sig, 33-byte compressed pubkey]
+            sig71 = b"\x30" + b"\x44" * 69 + b"\x01"
+            tx += bytes([2, len(sig71)]) + sig71 + bytes([len(pub33)]) + pub33
+            tx += struct.pack("<I", 0)
+            return bytes(tx)
+
+        # Buggy ordering [OP_RETURN, foreign_change, sender]: first sender match (vout=2)
+        # gets stripped as change, misrouting tokens to foreign_change (vout=1)!
+        bad_tx = _segwit_tx([(0, op_ret), (49_000, foreign_change_spk), (546, sender_spk)])
+        res_bad = dmt.inspect_hex(bad_tx.hex())
+        self.assertEqual(res_bad["inferred_sender_script_pubkey_hex"], sender_spk.hex())
+        self.assertEqual(res_bad["class_c_reference_vout"], 1)
+        self.assertEqual(res_bad["class_c_reference_script_pubkey_hex"], foreign_change_spk.hex())
+
+        # Safe self-recipient ordering [OP_RETURN, sender_dust, foreign_change, sender_ref]:
+        # vout=1 strips changeRemoved, leaving vout=3 (sender_spk) as highest remaining vout!
+        good_tx = _segwit_tx(
+            [(0, op_ret), (546, sender_spk), (48_000, foreign_change_spk), (546, sender_spk)]
+        )
+        res_good = dmt.inspect_hex(good_tx.hex())
+        self.assertEqual(res_good["class_c_reference_vout"], 3)
+        self.assertEqual(res_good["class_c_reference_script_pubkey_hex"], sender_spk.hex())
+
+
     def test_decodes_anydata_dcan_and_mcpr1_and_metadex(self) -> None:
         dcan = b"DCAN" + bytes([1]) + struct.pack(">QI", 9, 42) + (b"\x11" * 32) + (b"\x22" * 16)
         spk_dcan = _wrap_op_return(struct.pack(">HH", 0, 200) + dcan)

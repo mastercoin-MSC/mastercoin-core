@@ -12,10 +12,13 @@ Signet only. Never touches mainnet. Never exposes RPC or credentials.
 import base64
 import hashlib
 import html
+import ipaddress
 import json
 import os
 import re
+import socket
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
@@ -43,14 +46,70 @@ MIN_RESERVE_SATS = 10000
 
 TXID_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 ADDR_RE = re.compile(r"^[a-zA-Z0-9]{14,100}$")
-# Mastercoin private receive addresses (Bech32m). They never appear on chain, so they have no public history.
-PRIVATE_ADDR_RE = re.compile(r"^(?:(?:smsc1|tmsc1|rmsc1|msc1)[02-9ac-hj-np-z]{20,200}|(?:smscpool1|tmscpool1|rmscpool1|mscpool1)[02-9ac-hj-np-z]{20,2100})$", re.I)
+# Candidate Mastercoin private address prefixes (must pass strict BIP-350 Bech32m validation below).
+PRIVATE_ADDR_PREFIX_RE = re.compile(r"^(?:smsc1|tmsc1|rmsc1|msc1|smscpool1|tmscpool1|rmscpool1|mscpool1|mscp1|smscp1|tmscp1|rmscp1|mscq1)", re.I)
+PRIVATE_ADDR_RE = re.compile(r"^(?:smsc1|tmsc1|rmsc1|msc1)[02-9ac-hj-np-z]{58,113}$", re.I)
+_BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+_BECH32_MAP = {c: i for i, c in enumerate(_BECH32_CHARSET)}
+_BECH32M_CONST = 0x2BC830A3
+
+
+def _bech32_polymod(values):
+    gen = (0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3)
+    chk = 1
+    for v in values:
+        b = chk >> 25
+        chk = ((chk & 0x1FFFFFF) << 5) ^ v
+        for i in range(5):
+            if (b >> i) & 1:
+                chk ^= gen[i]
+    return chk
+
+
+def is_valid_private_address(addr):
+    """Validate unified Mastercoin BIP-350 Bech32m private addresses (v0 33B / v1 66B)."""
+    if not isinstance(addr, str) or not addr:
+        return False
+    if addr != addr.lower() and addr != addr.upper():
+        return False
+    low = addr.lower()
+    sep = low.rfind("1")
+    if sep <= 0 or sep + 7 > len(low):
+        return False
+    hrp, data_part = low[:sep], low[sep + 1:]
+    if hrp not in ("smsc", "tmsc", "rmsc", "msc"):
+        return False
+    try:
+        words = [_BECH32_MAP[ch] for ch in data_part]
+    except KeyError:
+        return False
+    hrp_exp = [ord(x) >> 5 for x in hrp] + [0] + [ord(x) & 31 for x in hrp]
+    if _bech32_polymod(hrp_exp + words) != _BECH32M_CONST:
+        return False
+    payload_words = words[:-6]
+    acc = 0
+    bits = 0
+    out = bytearray()
+    for w in payload_words:
+        acc = (acc << 5) | w
+        bits += 5
+        while bits >= 8:
+            bits -= 8
+            out.append((acc >> bits) & 0xFF)
+    if bits >= 5 or ((acc << (8 - bits)) & 0xFF) != 0:
+        return False
+    if len(out) == 33 and out[0] == 0x00:
+        return bytes(out[1:33]) != (b"\x00" * 32)
+    if len(out) == 66 and out[0] == 0x01:
+        return bytes(out[1:33]) != (b"\x00" * 32) and bytes(out[34:66]) != (b"\x00" * 32)
+    return False
+
 
 def private_address_response(addr):
     a = addr.lower()
     net = "Signet" if a.startswith("smsc") else "Testnet" if a.startswith("tmsc") else "Regtest" if a.startswith("rmsc") else "Mainnet"
     return {
-        "address": addr,
+        "address": a,
         "kind": "mastercoin private receive address",
         "address_network": net,
         "public_history": False,
@@ -250,17 +309,48 @@ def shielded_pool_summary():
             supply[p] += e["delta"]
         elif e["mode"] == 2:
             supply[p] -= e["delta"]
-    return {
-        "source": ("Mastercoin Core #767 consensus log (MCPT apply/refuse records), local public Signet node"
-                   if mc_status().get("synced") else
+
+    formatted_supply = {p: "%.8f" % (v / 1e8) for p, v in supply.items()}
+    pool_rpc_meta = {}
+    ms = mc_status()
+    if ms.get("available"):
+        # Prefer authoritative reorg-safe, divisibility-aware omni_getprivatepoolinfo per property
+        cand_props = sorted({int(p) for p in supply.keys() if p.isdigit()} | {1, 3})
+        try:
+            base_pool = rpc("mc", "omni_getprivatepoolinfo", [])
+            if isinstance(base_pool, dict):
+                pool_rpc_meta = {
+                    k: base_pool.get(k)
+                    for k in ("activated", "note_count", "current_note_root", "exit_only_mode", "terminal_drain_mode")
+                    if k in base_pool
+                }
+            rpc_supply = {}
+            for pid in cand_props:
+                try:
+                    pinfo = rpc("mc", "omni_getprivatepoolinfo", [pid])
+                    raw_s = pinfo.get("shielded_supply_raw", 0)
+                    if pid == 1 or raw_s > 0 or str(pid) in supply:
+                        rpc_supply[str(pid)] = str(pinfo.get("shielded_supply", "%.8f" % (raw_s / 1e8)))
+                except Exception:
+                    pass
+            if rpc_supply:
+                formatted_supply = rpc_supply
+        except Exception:
+            pass
+
+    res = {
+        "source": ("Mastercoin Core #767 consensus state (omni_getprivatepoolinfo + MCPT log), local public Signet node"
+                   if ms.get("synced") else
                    "Mastercoin Core #767 consensus log (MCPT apply/refuse records); local #767 node is still replaying, so records come from a snapshot of the synced #767 public Signet node (identical binary) taken 24 Dec 2026"),
-        "local_mc767_node": mc_status(),
+        "local_mc767_node": ms,
         "applied_total": len(applied),
         "applied_by_mode": counts,
         "refused_records": refused,
-        "shielded_supply_by_property": {p: "%.8f" % (v / 1e8) for p, v in supply.items()},
+        "shielded_supply_by_property": formatted_supply,
         "applied_txids": sorted({t for t, _ in applied}),
     }
+    res.update(pool_rpc_meta)
+    return res
 
 # ---------------------------------------------------------------- script parsing
 def read_push(s, pos):
@@ -293,41 +383,51 @@ def parse_mcpt_leaf(leaf):
     if len(leaf) < 4 or leaf[0] != 0x00 or leaf[1] != 0x63:
         return None
     pos = 2
-    wire = b""
-    slices = 0
+    slice_list = []
     while pos < len(leaf) and leaf[pos] != 0x68:
         p = read_push(leaf, pos)
         if p is None:
             return {"canonical": False, "reason": "bad push in envelope"}
-        wire += p[0]
-        slices += 1
+        slice_list.append(p[0])
         pos = p[1]
-    if pos >= len(leaf):
-        return {"canonical": False, "reason": "unterminated envelope"}
+    if pos >= len(leaf) or not slice_list:
+        return {"canonical": False, "reason": "unterminated or empty envelope"}
+    wire = b"".join(slice_list)
+    slices = len(slice_list)
+    slices_canonical = all(len(chunk) == 520 for chunk in slice_list[:-1]) and 0 < len(slice_list[-1]) <= 520
     pos += 1
     p = read_push(leaf, pos)
-    xonly = p[0].hex() if p and len(p[0]) == 32 else None
+    xonly = p[0].hex() if p and len(p[0]) == 32 and p[2] == 1 else None
     if p:
         pos = p[1]
-    checksig = pos < len(leaf) and leaf[pos] == 0xAC
+    checksig = pos + 1 == len(leaf) and leaf[pos] == 0xAC
     out = {"slices": slices, "wire_bytes": len(wire), "leaf_bytes": len(leaf), "leaf_xonly_key": xonly,
            "ends_with_checksig": checksig}
     if len(wire) < 20 or wire[:4] != b"MCPT":
         out["canonical"] = False
         out["reason"] = "wire does not start with MCPT"
         return out
+    prop_id = int.from_bytes(wire[6:10], "big")
+    delta_raw = int.from_bytes(wire[11:19], "big")
     out.update({
         "magic": "MCPT",
         "version": wire[4],
         "network": NET_NAMES.get(wire[5], str(wire[5])),
-        "property": int.from_bytes(wire[6:10], "big"),
+        "property": prop_id,
         "mode": wire[10],
         "mode_name": MODE_NAMES.get(wire[10], "unknown(%d)" % wire[10]),
-        "delta_raw": int.from_bytes(wire[11:19], "big"),
+        "delta_raw": delta_raw,
         "bound_account": bool(wire[19]),
     })
-    out["delta"] = "%.8f" % (out["delta_raw"] / 1e8)
-    out["canonical"] = bool(xonly and checksig and wire[4] == 1)
+    out["delta"] = "%.8f" % (delta_raw / 1e8)
+    out["canonical"] = bool(
+        xonly
+        and checksig
+        and slices_canonical
+        and wire[4] == 1
+        and prop_id > 0
+        and delta_raw <= ((1 << 63) - 1)
+    )
     pub = decode_mcpt_public_fields(wire)
     if pub is None:
         out["canonical"] = False
@@ -382,29 +482,42 @@ def decode_mcpt_public_fields(wire):
         return None
 
 def find_omni_payloads(tx):
-    res = []
+    """Match src/omnicore/omnicore.cpp:1277-1314 Class C OP_RETURN extraction strictly:
+    every OP_RETURN push must parse cleanly, push[0] must start with b'omni' (never
+    substring-match b'xxxxomni'), and multi-OP_RETURN Class C segments concatenate in vout order."""
+    segments = []
+    first_vout = None
     for n, o in enumerate(tx["vout"]):
         spk = bytes.fromhex(o["scriptPubKey"]["hex"])
-        # Class C: OP_RETURN <push ... 'omni' ...>
-        if spk[:1] == b"\x6a":
-            data = b""
-            pos = 1
-            while pos < len(spk):
-                p = read_push(spk, pos)
-                if p is None:
-                    data += spk[pos:]
-                    break
-                data += p[0]
-                pos = p[1]
-            if b"omni" in data:
-                idx = data.index(b"omni")
-                payload = data[idx + 4:]
-                item = {"vout": n, "class": "C (OP_RETURN)", "payload": payload.hex()}
-                if len(payload) >= 4:
-                    item["tx_version"] = int.from_bytes(payload[0:2], "big")
-                    item["tx_type"] = int.from_bytes(payload[2:4], "big")
-                res.append(item)
-    return res
+        if spk[:1] != b"\x6a":
+            continue
+        pushes = []
+        pos = 1
+        valid_script = True
+        while pos < len(spk):
+            p = read_push(spk, pos)
+            if p is None:
+                valid_script = False
+                break
+            pushes.append(p[0])
+            pos = p[1]
+        if not valid_script or not pushes:
+            continue
+        if pushes[0].startswith(b"omni"):
+            joined = b"".join(pushes)[4:]
+            if first_vout is None:
+                first_vout = n
+            segments.append((n, joined))
+    if not segments:
+        return []
+    combined = b"".join(seg for _, seg in segments)
+    item = {"vout": first_vout, "class": "C (OP_RETURN)", "payload": combined.hex()}
+    if len(segments) > 1:
+        item["vouts"] = [v for v, _ in segments]
+    if len(combined) >= 4:
+        item["tx_version"] = int.from_bytes(combined[0:2], "big")
+        item["tx_type"] = int.from_bytes(combined[2:4], "big")
+    return [item]
 
 def analyze_inputs(tx):
     notes = []
@@ -412,14 +525,17 @@ def analyze_inputs(tx):
         if "coinbase" in vin:
             continue
         w = vin.get("txinwitness", [])
-        prev = vin.get("prevout", {})
-        ptype = prev.get("scriptPubKey", {}).get("type")
-        ss = bytes.fromhex(vin.get("scriptSig", {}).get("hex", ""))
+        prev = vin.get("prevout") or {}
+        ptype = (prev.get("scriptPubKey") or {}).get("type")
+        ss = bytes.fromhex((vin.get("scriptSig") or {}).get("hex", ""))
         info = {"input": i, "prevout_type": ptype, "witness_items": len(w),
                 "witness_bytes": sum(len(x) // 2 for x in w)}
         # P2SH-P2WSH: scriptSig pushes a 34-byte 0x0020<32> redeem script
         nested = ss.hex().startswith("220020") and len(ss) == 35
-        if w and (ptype == "witness_v0_scripthash" or nested):
+        taproot_shape = len(w) >= 3 and len(w[-1]) in (66, 130) and w[-1][:2].lower() in ("c0", "c1") and len(w[0]) in (128, 130)
+        # Native P2WSH without txindex/prevout has empty scriptSig, >=2 witness items, and non-Taproot witness
+        inferred_native_p2wsh = (ptype is None and not nested and len(ss) == 0 and len(w) >= 2 and not taproot_shape and not (len(w) == 2 and len(w[1]) in (66, 130)))
+        if w and (ptype == "witness_v0_scripthash" or nested or inferred_native_p2wsh):
             ws = bytes.fromhex(w[-1])
             info["spend_type"] = "P2SH-P2WSH" if nested else "P2WSH"
             info["witness_script_bytes"] = len(ws)
@@ -428,25 +544,37 @@ def analyze_inputs(tx):
             if len(ws) >= 1000 or info["witness_bytes"] >= 2000:
                 info["pqsb_candidate"] = True
                 info["note"] = "Large hash-based witness script: consistent with a PQSB-SegWit (hash-based, post-quantum) spend"
-        # prevout is not returned without txindex; a script-path spend has [sig, leaf, control block]
-        taproot_shape = len(w) >= 3 and len(w[-1]) in (66, 130) and w[-1][:2] in ("c0", "c1") and len(w[0]) in (128, 130)
         if len(w) >= 2 and (ptype == "witness_v1_taproot" or (ptype is None and taproot_shape)):
-            leaf_hex = w[-2] if (len(w) >= 3 and len(w[-1]) == 66) else w[-1]
-            # strip annex if present
-            if len(w) >= 2 and w[-1].startswith("50"):
-                pass
-            leaf = bytes.fromhex(w[-2]) if len(w) >= 3 else bytes.fromhex(w[-1])
-            ctrl = bytes.fromhex(w[-1]) if len(w) >= 3 else b""
+            # Strip BIP-341 annex (0x50...) if present before inspecting script-path stack
+            eff_w = w[:-1] if (len(w) >= 2 and w[-1][:2].lower() == "50") else w
+            leaf = bytes.fromhex(eff_w[-2]) if len(eff_w) >= 3 else bytes.fromhex(eff_w[-1])
+            ctrl = bytes.fromhex(eff_w[-1]) if len(eff_w) >= 3 else b""
             if leaf[:2] == b"\x00\x63":
                 m = parse_mcpt_leaf(leaf)
                 if m:
                     info["spend_type"] = "P2TR script path"
                     info["control_block_bytes"] = len(ctrl)
-                    info["mcpt_carrier"] = m
+                    # Consensus (src/omnicore/privatetransfer.cpp:318-335) only accepts MCPT on vin[0]
+                    # with exact 3-item witness (no annex), 64-byte signature, and 33-byte control block matching xonly.
+                    witness_canonical = (
+                        i == 0
+                        and len(w) == 3
+                        and len(w[0]) == 128
+                        and len(ctrl) == 33
+                        and (ctrl[0] & 0xFE) == 0xC0
+                        and m.get("leaf_xonly_key") == ctrl[1:].hex()
+                    )
+                    if not witness_canonical:
+                        m["canonical"] = False
+                        m.setdefault("reason", "non-canonical MCPT witness stack or non-zero input index")
+                    if i == 0:
+                        info["mcpt_carrier"] = m
+                    else:
+                        info["ignored_non_vin0_mcpt"] = m
             elif len(leaf) > 0:
                 info.setdefault("spend_type", "P2TR script path")
                 info["leaf_bytes"] = len(leaf)
-        if info.get("pqsb_candidate") or info.get("mcpt_carrier") or info.get("witness_script_bytes", 0) > 500:
+        if info.get("pqsb_candidate") or info.get("mcpt_carrier") or info.get("ignored_non_vin0_mcpt") or info.get("witness_script_bytes", 0) > 500:
             notes.append(info)
         elif len(w) > 0 and info["witness_bytes"] > 1000:
             info["note"] = "Large witness"
@@ -944,7 +1072,11 @@ def decode_class_c(payload_hex, divisible=None, omni_tx=None):
                     "offchain_reserves_raw": reserves,
                     "offchain_reserves": "%.8f" % (reserves / 1e8),
                     "reserve_ratio_bps": ratio_bps,
-                    "solvency_verified": reserves >= l1_circ,
+                    "self_reported_solvent": reserves >= l1_circ,
+                    "solvency_verified": False,
+                    "l1_anchor_verified": False,
+                    "auditor_quorum_verified": False,
+                    "verification_status": "packet_decoded_unverified",
                     "expiry_unix": expiry,
                     "attestation_digest": digest,
                 }
@@ -986,6 +1118,19 @@ def analyze_outputs(tx):
             notes.append({"vout": n, "type": "P2WSH", "address": o["scriptPubKey"].get("address")})
     return notes
 
+def _parse_omni_amount_raw(amount_str, divisible):
+    s = str(amount_str or "").strip()
+    m = re.match(r"^(\d+)(?:\.(\d+))?$", s)
+    if not m:
+        return None
+    whole = int(m.group(1))
+    frac = m.group(2) or ""
+    if not divisible:
+        return whole if frac in ("", "0" * len(frac)) else None
+    if len(frac) > 8:
+        return None
+    return whole * 100_000_000 + int(frac.ljust(8, "0"))
+
 # ---------------------------------------------------------------- tx lookup
 def locate_tx(txid):
     """Return (tx_verbose, source) using local node; mempool first, then block hash from mempool.space."""
@@ -1010,6 +1155,37 @@ def locate_tx(txid):
         return tx, "local node (block %d)" % hdr["height"]
     return None, None
 
+def _resolve_local_prevout(prev_txid, prev_vout):
+    """Resolve an input's spent prevout trustlessly from the local Bitcoin Core Signet node."""
+    try:
+        ptx, _ = locate_tx(prev_txid)
+        if not ptx or prev_vout >= len(ptx.get("vout", [])):
+            return None
+        pout = ptx["vout"][prev_vout]
+        spk = pout.get("scriptPubKey") or {}
+        return {
+            "address": spk.get("address"),
+            "type": spk.get("type"),
+            "value": pout.get("value"),
+            "scriptPubKey": spk,
+        }
+    except Exception:
+        return None
+
+def _fetch_peg_info(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    try:
+        info = rpc("mc", "omni_getpeginfo", [pid])
+        if isinstance(info, dict):
+            norm = dict(info)
+            if "coveragebps" in norm and "coverage_bps" not in norm:
+                norm["coverage_bps"] = norm["coveragebps"]
+            return norm
+    except Exception:
+        pass
+    return None
+
 def mc_decode(txid, blockhash=None):
     out = {}
     try:
@@ -1017,11 +1193,10 @@ def mc_decode(txid, blockhash=None):
         r = rpc("mc", "omni_gettransaction", params)
         out["omni_gettransaction"] = r
         pid = r.get("propertyid")
-        if isinstance(pid, int) and pid > 0:
-            try:
-                out["omni_getpegstatus"] = rpc("mc", "omni_getpegstatus", [pid])
-            except Exception:
-                pass
+        peg_info = _fetch_peg_info(pid)
+        if peg_info is not None:
+            out["omni_getpeginfo"] = peg_info
+            out["omni_getpegstatus"] = peg_info
     except RpcError as e:
         out["omni_gettransaction_note"] = e.msg
     except Exception as e:
@@ -1034,6 +1209,1133 @@ def mc_decode(txid, blockhash=None):
     except Exception:
         pass
     return out
+
+# ---------------------------------------------------------------- EVM proxy-dollar & PoR disclosure
+RESERVE_REPORT_SCHEMA = "mcpr1_reserve_report_v1"
+EVM_ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
+EVM_UINT256_RE = re.compile(r"^0x[0-9a-fA-F]{64}$")
+EVM_HEX_QTY_RE = re.compile(r"^0x(?:0|[1-9a-fA-F][0-9a-fA-F]*)$")
+EVM_ZERO_ADDR = "0x" + ("0" * 40)
+
+CANONICAL_EVM_CHAINS = {
+    1: {
+        "name": "Ethereum Mainnet",
+        "explorer": "https://etherscan.io",
+        "default_rpc": "https://ethereum-rpc.publicnode.com",
+        "testnet": False,
+    },
+    10: {
+        "name": "Optimism",
+        "explorer": "https://optimistic.etherscan.io",
+        "default_rpc": "https://optimism-rpc.publicnode.com",
+        "testnet": False,
+    },
+    42161: {
+        "name": "Arbitrum One",
+        "explorer": "https://arbiscan.io",
+        "default_rpc": "https://arbitrum-one-rpc.publicnode.com",
+        "testnet": False,
+    },
+    8453: {
+        "name": "Base",
+        "explorer": "https://basescan.org",
+        "default_rpc": "https://base-rpc.publicnode.com",
+        "testnet": False,
+    },
+    11155111: {
+        "name": "Ethereum Sepolia (Testnet)",
+        "explorer": "https://sepolia.etherscan.io",
+        "default_rpc": "",
+        "testnet": True,
+    },
+    11155420: {
+        "name": "OP Sepolia (Testnet)",
+        "explorer": "https://sepolia-optimism.etherscan.io",
+        "default_rpc": "",
+        "testnet": True,
+    },
+    421614: {
+        "name": "Arbitrum Sepolia (Testnet)",
+        "explorer": "https://sepolia.arbiscan.io",
+        "default_rpc": "",
+        "testnet": True,
+    },
+    84532: {
+        "name": "Base Sepolia (Testnet)",
+        "explorer": "https://sepolia.basescan.org",
+        "default_rpc": "",
+        "testnet": True,
+    },
+}
+
+CANONICAL_EVM_TOKENS = {
+    (1, "usdt"): ("0xdac17f958d2ee523a2206206994597c13d831ec7", 6),
+    (1, "usdc"): ("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", 6),
+    (1, "eurc"): ("0x1abaea1f7c830bd89acc67ec4af516284b1bc33c", 6),
+    (1, "paxg"): ("0x45804880de22913dafe09f4980848ece6ecbaf78", 18),
+    (1, "xaut"): ("0x68749665ff8d2d112fa859aa293f07a622782f38", 6),
+    (10, "usdt"): ("0x94b008aa00579c1307b0ef2c499ad98a8ce58e58", 6),
+    (10, "usdc"): ("0x0b2c639c533813f4aa9d7837caf62653d097ff85", 6),
+    (42161, "usdt"): ("0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9", 6),
+    (42161, "usdc"): ("0xaf88d065e77c8cc2239327c5edb3a432268e5831", 6),
+    (8453, "usdt"): ("0xfde4c96c8593536e31f229ea8f37b2ada2699bb2", 6),
+    (8453, "usdc"): ("0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", 6),
+    (8453, "eurc"): ("0x60a3e35cc302bfa44cb288bc5a4f316fdb1adb42", 6),
+}
+
+_EVM_MODEL_ASSET = {
+    "evm_usdc_backed": "usdc",
+    "evm_usdt_backed": "usdt",
+    "evm_eurc_backed": "eurc",
+    "evm_paxg_backed": "paxg",
+    "evm_xaut_backed": "xaut",
+}
+
+_FORBIDDEN_PROXY_LABELS = frozenset((
+    "usdc",
+    "usdt",
+    "usd coin",
+    "tether",
+    "usdcx",
+    "eurc",
+    "euro coin",
+    "paxg",
+    "pax gold",
+    "paxos gold",
+    "xaut",
+    "tether gold",
+))
+_EVM_BAL_CACHE = {}
+_EVM_CACHE_LOCK = threading.Lock()
+_EVM_CACHE_TTL_S = 60
+
+
+def evm_balance_to_willets(raw_units, decimals):
+    """Convert raw ERC-20 integer units to 8-decimal Mastercoin willets (floor if decimals > 8)."""
+    if not isinstance(raw_units, int) or isinstance(raw_units, bool) or raw_units < 0:
+        raise ValueError("raw_units must be a non-negative integer")
+    if not isinstance(decimals, int) or isinstance(decimals, bool) or decimals < 0 or decimals > 18:
+        raise ValueError("decimals must be an integer in 0..=18")
+    if decimals <= 8:
+        return raw_units * (10 ** (8 - decimals))
+    return raw_units // (10 ** (decimals - 8))
+
+
+def _fmt_willets_exact(willets):
+    return "%d.%08d" % (willets // 100_000_000, willets % 100_000_000)
+
+
+def _validate_evm_rpc_url(url):
+    """SSRF-safe HTTPS-only validator rejecting loopback/private/link-local/reserved IPs."""
+    if not isinstance(url, str) or not url.startswith("https://"):
+        raise ValueError("EVM RPC URL must use https://")
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").strip()
+    if not host or parsed.username or parsed.password:
+        raise ValueError("EVM RPC URL must have a plain hostname without credentials")
+    if host.lower() in ("localhost", "ip6-localhost"):
+        raise ValueError("EVM RPC URL cannot target localhost")
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError("EVM RPC hostname could not be resolved: %s" % str(exc)[:80])
+    if not infos:
+        raise ValueError("EVM RPC hostname resolved to no addresses")
+    for info in infos:
+        ip_str = info[4][0]
+        ip = ipaddress.ip_address(ip_str)
+        if (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        ):
+            raise ValueError("EVM RPC URL resolves to disallowed non-public IP %s" % ip_str)
+    return url
+
+
+def _evm_rpc_url_for_chain(chain_id):
+    env_url = os.environ.get("SIGNET_EVM_RPC_%d" % chain_id, "").strip()
+    if env_url:
+        return env_url
+    if os.environ.get("SIGNET_EVM_PUBLIC_RPC", "").strip() == "1":
+        info = CANONICAL_EVM_CHAINS.get(chain_id)
+        if info and info.get("default_rpc"):
+            return info["default_rpc"]
+    return ""
+
+
+def _evm_jsonrpc_post(url, method, params):
+    _validate_evm_rpc_url(url)
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "mastercoin-signet-verifier/1.0",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        raw = resp.read(65536)
+    parsed = json.loads(raw.decode("utf-8"))
+    if not isinstance(parsed, dict):
+        raise ValueError("invalid JSON-RPC response")
+    if parsed.get("error"):
+        raise ValueError(str(parsed["error"])[:120])
+    return parsed.get("result")
+
+
+def fetch_evm_erc20_balance(chain_id, token_contract, vault_address, decimals=6):
+    """Query ERC-20 balanceOf(vault_address) via env-configured SSRF-safe HTTPS JSON-RPC."""
+    tok = str(token_contract or "").lower()
+    vault = str(vault_address or "").lower()
+    if not isinstance(chain_id, int) or chain_id not in CANONICAL_EVM_CHAINS:
+        return {"ok": False, "status": "unsupported_chain", "rpc_error": "unsupported EVM chain_id"}
+    if not EVM_ADDR_RE.match(tok) or tok == EVM_ZERO_ADDR:
+        return {"ok": False, "status": "invalid_token", "rpc_error": "invalid token_contract"}
+    if not EVM_ADDR_RE.match(vault) or vault == EVM_ZERO_ADDR:
+        return {"ok": False, "status": "invalid_vault", "rpc_error": "invalid vault_address"}
+    if not isinstance(decimals, int) or isinstance(decimals, bool) or decimals < 0 or decimals > 18:
+        return {"ok": False, "status": "invalid_decimals", "rpc_error": "decimals must be 0..=18"}
+
+    rpc_url = _evm_rpc_url_for_chain(chain_id)
+    if not rpc_url:
+        return {
+            "ok": False,
+            "status": "rpc_unconfigured",
+            "rpc_error": "Set SIGNET_EVM_RPC_%d or SIGNET_EVM_PUBLIC_RPC=1 to enable live EVM balance checks" % chain_id,
+        }
+
+    cache_key = (chain_id, tok, vault, decimals)
+    now_m = time.monotonic()
+    with _EVM_CACHE_LOCK:
+        cached = _EVM_BAL_CACHE.get(cache_key)
+        if cached and (now_m - cached[0]) < _EVM_CACHE_TTL_S:
+            return dict(cached[1])
+
+    calldata = "0x70a08231" + ("0" * 24) + vault[2:]
+    try:
+        res_hex = _evm_jsonrpc_post(rpc_url, "eth_call", [{"to": tok, "data": calldata}, "latest"])
+        if not isinstance(res_hex, str) or not EVM_UINT256_RE.match(res_hex):
+            raise ValueError("eth_call returned empty or non-uint256 payload")
+        raw_bal = int(res_hex, 16)
+        willets = evm_balance_to_willets(raw_bal, decimals)
+        blk_num = None
+        try:
+            blk_hex = _evm_jsonrpc_post(rpc_url, "eth_blockNumber", [])
+            if isinstance(blk_hex, str) and EVM_HEX_QTY_RE.match(blk_hex):
+                blk_num = int(blk_hex, 16)
+        except Exception:
+            blk_num = None
+        out = {
+            "ok": True,
+            "status": "live",
+            "raw_balance": str(raw_bal),
+            "willets": willets,
+            "formatted": _fmt_willets_exact(willets),
+            "block_number": blk_num,
+            "rpc_error": None,
+        }
+        with _EVM_CACHE_LOCK:
+            if len(_EVM_BAL_CACHE) > 256:
+                _EVM_BAL_CACHE.clear()
+            _EVM_BAL_CACHE[cache_key] = (now_m, out)
+        return dict(out)
+    except Exception as exc:
+        return {"ok": False, "status": "rpc_error", "rpc_error": str(exc)[:140]}
+
+
+def validate_reserve_report_obj(obj):
+    """Validate an mcpr1_reserve_report_v1 dict and return (normalized_obj, canonical_json, sha256_hex)."""
+    if not isinstance(obj, dict):
+        raise ValueError("reserve report must be a JSON object")
+    req_keys = ("schema", "network_tag", "property_id", "token_label", "backing_model", "l1_freeze_enabled", "evm_reserve")
+    if set(obj.keys()) != set(req_keys):
+        raise ValueError("reserve report must contain exact mcpr1_reserve_report_v1 keys")
+    if obj["schema"] != RESERVE_REPORT_SCHEMA:
+        raise ValueError("unsupported reserve report schema")
+    net = obj["network_tag"]
+    if net not in ("mainnet", "testnet", "signet", "regtest"):
+        raise ValueError("invalid network_tag")
+    pid = obj["property_id"]
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid < 1 or pid > 0xFFFFFFFF:
+        raise ValueError("property_id must be integer >= 1")
+    label = obj["token_label"]
+    if (
+        not isinstance(label, str)
+        or not (1 <= len(label) <= 64)
+        or label != label.strip()
+        or any(ord(c) < 0x20 or ord(c) > 0x7E or c in ('"', "\\") for c in label)
+    ):
+        raise ValueError("token_label must be 1..=64 printable ASCII chars without quotes/backslashes")
+    model = obj["backing_model"]
+    if model not in (
+        "bank_custody_usd",
+        "evm_usdc_backed",
+        "evm_usdt_backed",
+        "evm_eurc_backed",
+        "evm_paxg_backed",
+        "evm_xaut_backed",
+        "bankless_mbtc_bond",
+    ):
+        raise ValueError("unsupported backing_model")
+    if model in _EVM_MODEL_ASSET and label.strip().lower() in _FORBIDDEN_PROXY_LABELS:
+        raise ValueError("proxy token_label must not impersonate native Circle/Tether/Paxos tokens")
+    l1_freeze = obj["l1_freeze_enabled"]
+    if not isinstance(l1_freeze, bool):
+        raise ValueError("l1_freeze_enabled must be boolean")
+    if model == "bankless_mbtc_bond" and l1_freeze:
+        raise ValueError("bankless_mbtc_bond cannot have l1_freeze_enabled=true")
+
+    evm_in = obj["evm_reserve"]
+    evm_norm = None
+    if model in _EVM_MODEL_ASSET:
+        if not isinstance(evm_in, dict):
+            raise ValueError("evm_reserve object is required for EVM-backed models")
+        ekeys = (
+            "chain_id", "asset", "token_contract", "canonical_token_pinned",
+            "token_decimals", "vault_address", "vault_kind", "snapshot_block", "snapshot_balance_raw",
+        )
+        if set(evm_in.keys()) != set(ekeys):
+            raise ValueError("evm_reserve must contain exact canonical keys")
+        cid = evm_in["chain_id"]
+        if not isinstance(cid, int) or isinstance(cid, bool) or cid not in CANONICAL_EVM_CHAINS:
+            raise ValueError("unsupported evm_reserve.chain_id")
+        if net == "mainnet" and CANONICAL_EVM_CHAINS[cid]["testnet"]:
+            raise ValueError("mainnet reserve report refuses testnet EVM chain_id")
+        expected_asset = _EVM_MODEL_ASSET[model]
+        asset = evm_in["asset"]
+        if asset != expected_asset:
+            raise ValueError("evm_reserve.asset does not match backing_model")
+        tok = evm_in["token_contract"]
+        if not isinstance(tok, str) or not EVM_ADDR_RE.match(tok) or tok != tok.lower() or tok == EVM_ZERO_ADDR:
+            raise ValueError("evm_reserve.token_contract must be lowercase non-zero 0x address")
+        pinned = evm_in["canonical_token_pinned"]
+        if not isinstance(pinned, bool):
+            raise ValueError("evm_reserve.canonical_token_pinned must be boolean")
+        dec = evm_in["token_decimals"]
+        if not isinstance(dec, int) or isinstance(dec, bool) or dec < 0 or dec > 18:
+            raise ValueError("evm_reserve.token_decimals must be 0..=18")
+        canon = CANONICAL_EVM_TOKENS.get((cid, asset))
+        if canon is not None:
+            if pinned and (tok != canon[0] or dec != canon[1]):
+                raise ValueError("evm_reserve token_contract/decimals do not match pinned canonical token")
+        elif pinned:
+            raise ValueError("no canonical pinned token for this EVM chain/asset pair")
+        vault = evm_in["vault_address"]
+        if not isinstance(vault, str) or not EVM_ADDR_RE.match(vault) or vault != vault.lower() or vault == EVM_ZERO_ADDR:
+            raise ValueError("evm_reserve.vault_address must be lowercase non-zero 0x address")
+        vkind = evm_in["vault_kind"]
+        if vkind not in ("multisig", "immutable_contract", "circle_xreserve", "eoa_custodian"):
+            raise ValueError("invalid evm_reserve.vault_kind")
+        if vkind == "circle_xreserve" and model not in ("evm_usdc_backed", "evm_eurc_backed"):
+            raise ValueError("vault_kind 'circle_xreserve' is only valid for Circle-issued assets (evm_usdc_backed or evm_eurc_backed)")
+        sblk = evm_in["snapshot_block"]
+        if sblk is not None and (not isinstance(sblk, int) or isinstance(sblk, bool) or sblk < 0):
+            raise ValueError("evm_reserve.snapshot_block must be uint or null")
+        sbal = evm_in["snapshot_balance_raw"]
+        if sbal is not None:
+            if not isinstance(sbal, str) or not re.match(r"^(?:0|[1-9][0-9]*)$", sbal):
+                raise ValueError("evm_reserve.snapshot_balance_raw must be canonical decimal string or null")
+        evm_norm = {
+            "chain_id": cid,
+            "asset": asset,
+            "token_contract": tok,
+            "canonical_token_pinned": pinned,
+            "token_decimals": dec,
+            "vault_address": vault,
+            "vault_kind": vkind,
+            "snapshot_block": sblk,
+            "snapshot_balance_raw": sbal,
+        }
+    elif evm_in is not None:
+        raise ValueError("evm_reserve must be null for non-EVM backing_model")
+
+    norm = {
+        "schema": RESERVE_REPORT_SCHEMA,
+        "network_tag": net,
+        "property_id": pid,
+        "token_label": label,
+        "backing_model": model,
+        "l1_freeze_enabled": l1_freeze,
+        "evm_reserve": evm_norm,
+    }
+    canon_json = json.dumps(norm, separators=(",", ":"), ensure_ascii=True)
+    digest_hex = hashlib.sha256(canon_json.encode("utf-8")).hexdigest()
+    return norm, canon_json, digest_hex
+
+
+def build_backing_disclosure(report_obj, live_l1_supply_raw=None, evm_check=None):
+    """Build deterministic, non-suppressible Trust & Freeze-Risk Disclosure metadata."""
+    if not isinstance(report_obj, dict):
+        return {
+            "backing_model": "undisclosed_offchain",
+            "trust_tier_badge": "Undisclosed Off-Chain Custody (Verify Report)",
+            "upstream_freeze_risk": True,
+            "custody_model": "Undisclosed Reserve Model (bare 72-byte MCPR1 digest)",
+            "freeze_risk_summary": "No reserve_report.json disclosure is attached to this anchor. Holders must inspect the published reserve report and dual BIP-340 auditor attestation to determine whether funds rely on a bank, EVM vault, or bankless mBTC bond.",
+            "shielding_note": "Shielding into smsc1/msc1 hides Mastercoin senders, recipients, and internal amounts inside Plonky3 STARKs, but cannot remove upstream issuer/custodian freeze power over the backing reserve.",
+            "l1_freeze_enabled": None,
+            "token_label": None,
+            "evm_reserve": None,
+        }
+
+    model = report_obj["backing_model"]
+    if model == "evm_usdc_backed":
+        badge = "Proxy Dollar — Circle EVM Freeze Risk"
+        custody = "EVM USDC Vault Proxy (Custodial/Contract Wrapper)"
+        freeze_sum = "Circle holds a global EVM blacklist/freeze switch over USDC; freezing the reserve vault freezes backing even inside an immutable contract. Holders also assume wrapper/bridge custody or smart-contract risk."
+        shield_note = "Shielding into smsc1/msc1 hides Mastercoin senders, recipients, and transfer amounts inside Plonky3 STARKs (and blocks L1 Type 185 freezes on internal transfers), but does NOT remove Circle's upstream freeze power over the EVM vault or hide Shield/Unshield edge amounts."
+        freeze_risk = True
+    elif model == "evm_usdt_backed":
+        badge = "Proxy Dollar — Tether EVM Freeze Risk"
+        custody = "EVM USDT Vault Proxy (Custodial/Contract Wrapper)"
+        freeze_sum = "Tether holds a global EVM blacklist/freeze switch over USDT; freezing the reserve vault freezes backing even inside an immutable contract. Holders also assume wrapper/bridge custody or smart-contract risk."
+        shield_note = "Shielding into smsc1/msc1 hides Mastercoin senders, recipients, and transfer amounts inside Plonky3 STARKs (and blocks L1 Type 185 freezes on internal transfers), but does NOT remove Tether's upstream freeze power over the EVM vault or hide Shield/Unshield edge amounts."
+        freeze_risk = True
+    elif model == "evm_eurc_backed":
+        badge = "Proxy Euro — Circle EURC Freeze Risk"
+        custody = "EVM EURC Euro Vault Proxy (Custodial/Contract Wrapper)"
+        freeze_sum = "Circle holds a global EVM blacklist/freeze switch over EURC; freezing the reserve vault freezes Euro backing even inside an immutable contract. Holders also assume wrapper/bridge custody or smart-contract risk."
+        shield_note = "Shielding into smsc1/msc1 hides Mastercoin senders, recipients, and transfer amounts inside Plonky3 STARKs (and blocks L1 Type 185 freezes on internal transfers), but does NOT remove Circle's upstream freeze power over the EVM EURC vault or hide Shield/Unshield edge amounts."
+        freeze_risk = True
+    elif model == "evm_paxg_backed":
+        badge = "Proxy Gold — Paxos PAXG Freeze & Vault Risk"
+        custody = "EVM PAXG Gold Vault Proxy (Custodial/Contract Wrapper)"
+        freeze_sum = "Paxos holds a global EVM freeze/wipe switch over PAXG and custodies the underlying London Good Delivery gold bars; freezing the reserve vault freezes backing even inside an immutable contract. Holders also assume wrapper/bridge custody or smart-contract risk."
+        shield_note = "Shielding into smsc1/msc1 hides Mastercoin senders, recipients, and transfer amounts inside Plonky3 STARKs (and blocks L1 Type 185 freezes on internal transfers), but does NOT remove Paxos's upstream freeze power over the EVM PAXG vault or hide Shield/Unshield edge amounts."
+        freeze_risk = True
+    elif model == "evm_xaut_backed":
+        badge = "Proxy Gold — Tether XAUt Freeze & Vault Risk"
+        custody = "EVM XAUt Gold Vault Proxy (Custodial/Contract Wrapper)"
+        freeze_sum = "Tether Gold holds a global EVM freeze/blacklist switch over XAUt and custodies the underlying Swiss gold bars; freezing the reserve vault freezes backing even inside an immutable contract. Holders also assume wrapper/bridge custody or smart-contract risk."
+        shield_note = "Shielding into smsc1/msc1 hides Mastercoin senders, recipients, and transfer amounts inside Plonky3 STARKs (and blocks L1 Type 185 freezes on internal transfers), but does NOT remove Tether's upstream freeze power over the EVM XAUt vault or hide Shield/Unshield edge amounts."
+        freeze_risk = True
+    elif model == "bank_custody_usd":
+        badge = "Bank/T-Bill Custody — Off-Chain Freeze & Audit Risk"
+        custody = "Off-Chain Bank / T-Bill Custody (Dual-Signed MCPR1)"
+        freeze_sum = "Off-chain bank deposits and T-bills carry custodian insolvency, legal seizure, and issuer+auditor collusion risk. Bitcoin L1 cannot inspect bank vaults directly."
+        shield_note = "Shielding into smsc1/msc1 hides Mastercoin senders, recipients, and internal transfer amounts inside Plonky3 STARKs (blocking L1 Type 185 freezes on internal transfers), while transparent Shield/Unshield edges obey L1 freeze rules."
+        freeze_risk = True
+    else:
+        badge = "Bankless mBTC Bond — Zero Issuer Freeze"
+        custody = "Protocol-Locked mBTC Bond (Feature 22 Phase B)"
+        freeze_sum = "Zero issuer freeze or arbitrary minting on Mastercoin L1. Residual risks: BTC volatility (>16.7% drop below 120% buffer triggers pro-rata haircuts), >50% oracle quorum capture (bounded by rolling circuit breaker), and underlying mBTC bridge vault security."
+        shield_note = "Shielding into smsc1/msc1 hides Mastercoin senders, recipients, and internal transfer amounts inside Plonky3 STARKs; transparent Shield/Unshield edges expose the property ID and boundary amounts."
+        freeze_risk = False
+
+    evm_out = None
+    ptr = report_obj.get("evm_reserve")
+    if isinstance(ptr, dict):
+        cid = ptr["chain_id"]
+        cmeta = CANONICAL_EVM_CHAINS.get(cid, {})
+        explorer = cmeta.get("explorer", "")
+        vault = ptr["vault_address"]
+        tok = ptr["token_contract"]
+        evm_out = {
+            "chain_id": cid,
+            "chain_name": cmeta.get("name", "EVM Chain %d" % cid),
+            "asset": ptr["asset"],
+            "token_contract": tok,
+            "canonical_token_pinned": ptr["canonical_token_pinned"],
+            "token_decimals": ptr["token_decimals"],
+            "vault_address": vault,
+            "vault_kind": ptr["vault_kind"],
+            "snapshot_block": ptr.get("snapshot_block"),
+            "snapshot_balance_raw": ptr.get("snapshot_balance_raw"),
+            "vault_explorer_url": ("%s/token/%s?a=%s" % (explorer, tok, vault)) if explorer else None,
+            "live_check": evm_check,
+            "evm_covers_l1_supply": None,
+            "evm_coverage_bps": None,
+        }
+        if isinstance(evm_check, dict) and evm_check.get("ok") and live_l1_supply_raw is not None:
+            bal_w = evm_check["willets"]
+            evm_out["evm_covers_l1_supply"] = bal_w >= live_l1_supply_raw
+            evm_out["evm_coverage_bps"] = (
+                10000 if live_l1_supply_raw == 0 else min((bal_w * 10000) // live_l1_supply_raw, (1 << 64) - 1)
+            )
+
+    return {
+        "backing_model": model,
+        "trust_tier_badge": badge,
+        "upstream_freeze_risk": freeze_risk,
+        "custody_model": custody,
+        "freeze_risk_summary": freeze_sum,
+        "shielding_note": shield_note,
+        "l1_freeze_enabled": report_obj.get("l1_freeze_enabled"),
+        "token_label": report_obj.get("token_label"),
+        "evm_reserve": evm_out,
+    }
+
+
+def load_por_disclosures():
+    """Load optional operator-pinned MCPR1 disclosure reports keyed by attestation_digest."""
+    path = os.environ.get("SIGNET_POR_DISCLOSURES_JSON", STATE_DIR + "/por-disclosures.json")
+    try:
+        st = os.stat(path)
+        if st.st_size <= 0 or st.st_size > 65536:
+            return {}
+        with open(path, encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    entries = raw.get("disclosures", raw)
+    if not isinstance(entries, dict):
+        return {}
+    out = {}
+    for k, val in list(entries.items())[:32]:
+        key = str(k).strip().lower()
+        if not TXID_RE.match(key) or not isinstance(val, dict):
+            continue
+        out[key] = val
+    return out
+
+
+def evm_reserve_report(chain_id, asset, vault, prop_id=None):
+    """Public live check for a canonical EVM USDC/USDT/EURC/PAXG/XAUT vault vs optional Mastercoin L1 property supply."""
+    if chain_id not in (1, 10, 42161, 8453):
+        return 400, {"error": "chain_id must be 1 (Ethereum), 10 (Optimism), 42161 (Arbitrum One), or 8453 (Base)"}
+    asset_l = str(asset or "").lower()
+    if asset_l not in ("usdc", "usdt", "eurc", "paxg", "xaut"):
+        return 400, {"error": "asset must be usdc, usdt, eurc, paxg, or xaut"}
+    if (chain_id, asset_l) not in CANONICAL_EVM_TOKENS:
+        return 400, {"error": "no canonical pinned %s contract on chain %d" % (asset_l.upper(), chain_id)}
+    vault_l = str(vault or "").lower()
+    if not EVM_ADDR_RE.match(vault_l) or vault_l == EVM_ZERO_ADDR:
+        return 400, {"error": "vault must be a non-zero 0x + 40 hex EVM address"}
+    tok_addr, tok_dec = CANONICAL_EVM_TOKENS[(chain_id, asset_l)]
+    live_check = fetch_evm_erc20_balance(chain_id, tok_addr, vault_l, decimals=tok_dec)
+
+    live_supply_raw = None
+    live_supply_str = None
+    prop_name = None
+    prop_issuer = None
+    if prop_id is not None:
+        if not isinstance(prop_id, int) or isinstance(prop_id, bool) or prop_id <= 0 or prop_id > 0xFFFFFFFF:
+            return 400, {"error": "property query parameter must be an integer in 1..=4294967295"}
+        try:
+            pi = rpc("mc", "omni_getproperty", [prop_id])
+            if isinstance(pi, dict):
+                prop_name = pi.get("name")
+                prop_issuer = pi.get("issuer")
+                live_supply_str = pi.get("totaltokens")
+                live_supply_raw = _parse_omni_amount_raw(live_supply_str, bool(pi.get("divisible", True)))
+        except Exception:
+            pass
+
+    unit_prefix = "mEUR" if asset_l == "eurc" else ("mXAU" if asset_l in ("paxg", "xaut") else "mUSD")
+    synth_report = {
+        "schema": RESERVE_REPORT_SCHEMA,
+        "network_tag": "signet",
+        "property_id": prop_id or 1,
+        "token_label": "%s (EVM %s-backed)" % (unit_prefix, asset_l.upper()),
+        "backing_model": "evm_%s_backed" % asset_l,
+        "l1_freeze_enabled": None,
+        "evm_reserve": {
+            "chain_id": chain_id,
+            "asset": asset_l,
+            "token_contract": tok_addr,
+            "canonical_token_pinned": True,
+            "token_decimals": tok_dec,
+            "vault_address": vault_l,
+            "vault_kind": "multisig",
+            "snapshot_block": None,
+            "snapshot_balance_raw": None,
+        },
+    }
+    disc = build_backing_disclosure(synth_report, live_l1_supply_raw=live_supply_raw, evm_check=live_check)
+    return 200, {
+        "ok": True,
+        "property_id": prop_id,
+        "property_name": prop_name,
+        "property_issuer": prop_issuer,
+        "actual_l1_supply": str(live_supply_str) if live_supply_str is not None else None,
+        "actual_l1_supply_raw": live_supply_raw,
+        "backing_disclosure": disc,
+        "evm_reserve": disc["evm_reserve"],
+    }
+
+
+_UINT32_MAX = 0xFFFFFFFF
+_UINT32_RE = re.compile(r"\A[1-9][0-9]{0,9}\Z")
+_DEX_CACHE_LOCK = threading.Lock()
+_DEX_CACHE = {}
+_DEX_CACHE_TTL_S = 15.0
+_DEX_MAX_ITEMS = 200
+
+
+def _parse_uint32_id(raw):
+    """Parse a positive uint32 decimal string without triggering Python 4300-digit int() DoS."""
+    if not isinstance(raw, str) or not _UINT32_RE.fullmatch(raw):
+        return None
+    val = int(raw)
+    if val < 1 or val > _UINT32_MAX:
+        return None
+    return val
+
+
+def _is_valid_uint32_int(val):
+    return isinstance(val, int) and not isinstance(val, bool) and 1 <= val <= _UINT32_MAX
+
+
+def _safe_price_key(raw):
+    try:
+        v = float(raw)
+        return v if v >= 0 else float("inf")
+    except (TypeError, ValueError):
+        return float("inf")
+
+
+def _disclosures_by_property():
+    """Map property_id -> compact Trust & Freeze-Risk summary from operator-pinned disclosures."""
+    by_prop = {}
+    for _digest, val in load_por_disclosures().items():
+        try:
+            norm, _, _ = validate_reserve_report_obj(val)
+        except Exception:
+            continue
+        pid = norm.get("property_id")
+        if not _is_valid_uint32_int(pid) or pid in by_prop:
+            continue
+        disc = build_backing_disclosure(norm)
+        by_prop[pid] = {
+            "backing_model": disc["backing_model"],
+            "trust_tier_badge": disc["trust_tier_badge"],
+            "upstream_freeze_risk": disc["upstream_freeze_risk"],
+            "token_label": disc.get("token_label"),
+        }
+    return by_prop
+
+
+def _fetch_dex_props_map():
+    props = {}
+    raw_props = rpc("mc", "omni_listproperties", [])
+    if isinstance(raw_props, list):
+        for p in raw_props:
+            if not isinstance(p, dict):
+                continue
+            pid = p.get("propertyid")
+            if _is_valid_uint32_int(pid):
+                props[pid] = {
+                    "propertyid": pid,
+                    "name": p.get("name") or ("Property #%d" % pid),
+                    "divisible": bool(p.get("divisible", True)),
+                    "issuer": p.get("issuer"),
+                    "category": p.get("category"),
+                    "subcategory": p.get("subcategory"),
+                }
+    return props
+
+
+def _enrich_dex_sell(sell, props_map, disc_map):
+    pid = sell.get("propertyid")
+    pinfo = props_map.get(pid) if isinstance(pid, int) else None
+    out = dict(sell)
+    out["property_name"] = pinfo["name"] if pinfo else ("Property #%s" % pid)
+    out["divisible"] = pinfo["divisible"] if pinfo else True
+    out["backing_disclosure"] = disc_map.get(pid) if isinstance(pid, int) else None
+    return out
+
+
+def _get_global_dex_snapshot():
+    """Fetch & cache (raw_sells, raw_markets, props_map, disc_map) once per TTL window."""
+    cache_key = ("global_snapshot",)
+    now_m = time.monotonic()
+    with _DEX_CACHE_LOCK:
+        cached = _DEX_CACHE.get(cache_key)
+        if cached and (now_m - cached[0]) < _DEX_CACHE_TTL_S:
+            return cached[1]
+    raw_sells = rpc("mc", "omni_getactivedexsells", [])
+    raw_markets = rpc("mc", "omni_getactivemarkets", [])
+    props_map = _fetch_dex_props_map()
+    disc_map = _disclosures_by_property()
+    snap = (raw_sells, raw_markets, props_map, disc_map)
+    with _DEX_CACHE_LOCK:
+        if len(_DEX_CACHE) > 64:
+            _DEX_CACHE.clear()
+        _DEX_CACHE[cache_key] = (now_m, snap)
+    return snap
+
+
+def dex_orderbook_overview(prop_id=None, address=None):
+    """Return active L1 DEx (Token -> BTC) offers and MetaDEx markets from the local Signet node."""
+    if prop_id is not None and not _is_valid_uint32_int(prop_id):
+        return 400, {"error": "property query parameter must be an integer in 1..=4294967295"}
+
+    try:
+        if address:
+            raw_sells = rpc("mc", "omni_getactivedexsells", [address])
+            _all_sells, raw_markets, props_map, disc_map = _get_global_dex_snapshot()
+        else:
+            raw_sells, raw_markets, props_map, disc_map = _get_global_dex_snapshot()
+    except RpcError as e:
+        msg = str(e)
+        if address and (getattr(e, "code", None) == -5 or "invalid address" in msg.lower()):
+            return 400, {"error": "invalid address query parameter"}
+        return 200, {
+            "network": "public Bitcoin Signet",
+            "available": False,
+            "freedex_active": True,
+            "metadex_active": True,
+            "error": msg[:180],
+            "property_filter": prop_id,
+            "address_filter": address,
+            "dex_btc_count": 0,
+            "dex_btc_sells": [],
+            "metadex_market_count": 0,
+            "metadex_markets": [],
+        }
+    except Exception as e:
+        return 200, {
+            "network": "public Bitcoin Signet",
+            "available": False,
+            "freedex_active": True,
+            "metadex_active": True,
+            "error": str(e)[:180],
+            "property_filter": prop_id,
+            "address_filter": address,
+            "dex_btc_count": 0,
+            "dex_btc_sells": [],
+            "metadex_market_count": 0,
+            "metadex_markets": [],
+        }
+
+    sells = []
+    if isinstance(raw_sells, list):
+        for s in raw_sells:
+            if not isinstance(s, dict):
+                continue
+            if prop_id is not None and s.get("propertyid") != prop_id:
+                continue
+            sells.append(_enrich_dex_sell(s, props_map, disc_map))
+    sells.sort(key=lambda s: (int(s.get("propertyid") or 0), _safe_price_key(s.get("unitprice"))))
+    sells_capped = sells[:_DEX_MAX_ITEMS]
+
+    markets = []
+    if isinstance(raw_markets, list):
+        for m in raw_markets:
+            if not isinstance(m, dict):
+                continue
+            p_sale = m.get("propertyidforsale")
+            p_des = m.get("propertyiddesired")
+            if prop_id is not None and prop_id not in (p_sale, p_des):
+                continue
+            em = dict(m)
+            em["for_sale_name"] = props_map[p_sale]["name"] if p_sale in props_map else ("Property #%s" % p_sale)
+            em["desired_name"] = props_map[p_des]["name"] if p_des in props_map else ("Property #%s" % p_des)
+            em["for_sale_disclosure"] = disc_map.get(p_sale) if isinstance(p_sale, int) else None
+            em["desired_disclosure"] = disc_map.get(p_des) if isinstance(p_des, int) else None
+            markets.append(em)
+    markets_capped = markets[:_DEX_MAX_ITEMS]
+
+    return 200, {
+        "network": "public Bitcoin Signet",
+        "available": True,
+        "freedex_active": True,
+        "metadex_active": True,
+        "property_filter": prop_id,
+        "address_filter": address,
+        "dex_btc_count": len(sells),
+        "dex_btc_sells": sells_capped,
+        "metadex_market_count": len(markets),
+        "metadex_markets": markets_capped,
+    }
+
+
+def pair_orderbook(prop_a, prop_b=None):
+    """Return MetaDEx orderbook for prop_a (or two-sided prop_a <-> prop_b) plus L1 DEx BTC sells for prop_a."""
+    if not _is_valid_uint32_int(prop_a):
+        return 400, {"error": "property ID must be an integer in 1..=4294967295"}
+    if prop_b is not None:
+        if not _is_valid_uint32_int(prop_b):
+            return 400, {"error": "counterparty property ID must be an integer in 1..=4294967295"}
+        if prop_a == prop_b:
+            return 400, {"error": "property IDs must differ for a trading pair"}
+
+    cache_key = ("pair", prop_a, prop_b)
+    now_m = time.monotonic()
+    with _DEX_CACHE_LOCK:
+        cached = _DEX_CACHE.get(cache_key)
+        if cached and (now_m - cached[0]) < _DEX_CACHE_TTL_S:
+            return cached[1]
+
+    try:
+        raw_sells, _raw_markets, props_map, disc_map = _get_global_dex_snapshot()
+        if prop_b is not None:
+            raw_asks = rpc("mc", "omni_getorderbook", [prop_a, prop_b])
+            raw_bids = rpc("mc", "omni_getorderbook", [prop_b, prop_a])
+        else:
+            raw_asks = rpc("mc", "omni_getorderbook", [prop_a])
+            raw_bids = []
+    except RpcError as e:
+        msg = str(e)
+        low = msg.lower()
+        code_err = getattr(e, "code", None)
+        if "out of range" in low or code_err == -3:
+            return 400, {"error": msg[:180]}
+        if "does not exist" in low or "not found" in low:
+            return 404, {"error": msg[:180]}
+        return 200, {
+            "network": "public Bitcoin Signet",
+            "available": False,
+            "property_a": prop_a,
+            "property_b": prop_b,
+            "error": msg[:180],
+            "asks": [],
+            "bids": [],
+            "dex_btc_sells": [],
+        }
+    except Exception as e:
+        return 200, {
+            "network": "public Bitcoin Signet",
+            "available": False,
+            "property_a": prop_a,
+            "property_b": prop_b,
+            "error": str(e)[:180],
+            "asks": [],
+            "bids": [],
+            "dex_btc_sells": [],
+        }
+
+    asks = raw_asks[:_DEX_MAX_ITEMS] if isinstance(raw_asks, list) else []
+    bids = raw_bids[:_DEX_MAX_ITEMS] if isinstance(raw_bids, list) else []
+    dex_sells = []
+    if isinstance(raw_sells, list):
+        for s in raw_sells:
+            if isinstance(s, dict) and s.get("propertyid") == prop_a:
+                dex_sells.append(_enrich_dex_sell(s, props_map, disc_map))
+    dex_sells.sort(key=lambda s: _safe_price_key(s.get("unitprice")))
+
+    res = (200, {
+        "network": "public Bitcoin Signet",
+        "available": True,
+        "property_a": prop_a,
+        "property_a_name": props_map[prop_a]["name"] if prop_a in props_map else ("Property #%d" % prop_a),
+        "property_a_disclosure": disc_map.get(prop_a),
+        "property_b": prop_b,
+        "property_b_name": (
+            props_map[prop_b]["name"] if prop_b in props_map else ("Property #%d" % prop_b)
+        ) if prop_b is not None else None,
+        "property_b_disclosure": disc_map.get(prop_b) if prop_b is not None else None,
+        "asks": asks,
+        "bids": bids,
+        "dex_btc_sells": dex_sells[:_DEX_MAX_ITEMS],
+    })
+    with _DEX_CACHE_LOCK:
+        if len(_DEX_CACHE) > 64:
+            _DEX_CACHE.clear()
+        _DEX_CACHE[cache_key] = (now_m, res)
+    return res
+
+
+def _try_run_issuer_por_verify(att_obj, report_canon_json, mcpr1_hex=None):
+    """Optionally verify dual BIP-340 Schnorr sigs via SIGNET_ISSUER_BIN (shell=False, 0600 files)."""
+    issuer_bin = os.environ.get("SIGNET_ISSUER_BIN", "").strip()
+    if not issuer_bin or not os.path.isfile(issuer_bin) or not os.access(issuer_bin, os.X_OK):
+        return None, "SIGNET_ISSUER_BIN not configured; run `mastercoin-issuer por-verify` locally to verify dual BIP-340 signatures"
+    try:
+        ipub = str(att_obj["issuer_pubkey"])
+        apub = str(att_obj["auditor_pubkey"])
+        net = str(att_obj["network_tag"])
+        with tempfile.TemporaryDirectory(prefix="mc-por-verify-") as td:
+            os.chmod(td, 0o700)
+            ap = os.path.join(td, "att.json")
+            rp = os.path.join(td, "rep.json")
+            with open(ap, "w", encoding="utf-8") as f:
+                os.chmod(ap, 0o600)
+                f.write(json.dumps(att_obj, separators=(",", ":"), ensure_ascii=True))
+            with open(rp, "w", encoding="utf-8") as f:
+                os.chmod(rp, 0o600)
+                f.write(report_canon_json)
+            cmd = [
+                issuer_bin, "por-verify",
+                "--issuer-pubkey", ipub,
+                "--auditor-pubkey", apub,
+                "--network-tag", net,
+                "--attestation-file", ap,
+                "--report-file", rp,
+            ]
+            if mcpr1_hex and re.match(r"^[0-9a-f]{144}$", mcpr1_hex):
+                cmd.extend(["--mcpr1-hex", mcpr1_hex])
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
+            if proc.returncode == 0:
+                return True, None
+            return False, (proc.stderr or proc.stdout or "por-verify failed").strip()[:160]
+    except Exception as exc:
+        return False, str(exc)[:140]
+
+
+def inspect_por_disclosure(body_obj):
+    """Validate pasted reserve_report.json + optional por_attestation.json + optional Signet txid."""
+    if not isinstance(body_obj, dict):
+        return 400, {"ok": False, "error": "request body must be a JSON object"}
+
+    raw_rep_str = body_obj.get("reserve_report_json")
+    rep_obj = body_obj.get("reserve_report")
+    if isinstance(raw_rep_str, str) and raw_rep_str.strip():
+        try:
+            rep_parsed = json.loads(raw_rep_str)
+        except Exception:
+            return 400, {"ok": False, "error": "reserve_report_json is not valid JSON"}
+        try:
+            rep_norm, rep_canon, rep_sha = validate_reserve_report_obj(rep_parsed)
+        except ValueError as exc:
+            return 400, {"ok": False, "error": str(exc)}
+        if raw_rep_str != rep_canon:
+            return 400, {"ok": False, "error": "reserve_report_json must be in exact canonical JSON form (matching mastercoin-issuer reserve-report --out)"}
+    elif isinstance(rep_obj, dict):
+        try:
+            rep_norm, rep_canon, rep_sha = validate_reserve_report_obj(rep_obj)
+        except ValueError as exc:
+            return 400, {"ok": False, "error": str(exc)}
+    else:
+        return 400, {"ok": False, "error": "reserve_report_json (or reserve_report) is required"}
+
+    att = body_obj.get("attestation")
+    if isinstance(att, str) and att.strip():
+        try:
+            att = json.loads(att)
+        except Exception:
+            return 400, {"ok": False, "error": "attestation is not valid JSON"}
+    txid = str(body_obj.get("txid") or "").strip().lower()
+    if txid and not TXID_RE.match(txid):
+        return 400, {"ok": False, "error": "txid must be 64 hex characters"}
+
+    warnings = []
+    report_sha_matches = None
+    mcpr1_hex = None
+    dual_sig_verified = None
+    tx_digest_matches = None
+
+    if att is not None:
+        if not isinstance(att, dict):
+            return 400, {"ok": False, "error": "attestation must be a JSON object"}
+        att_rep_sha = str(att.get("report_sha256") or "").lower()
+        if not TXID_RE.match(att_rep_sha):
+            return 400, {"ok": False, "error": "attestation.report_sha256 must be 64 lowercase hex chars"}
+        report_sha_matches = (att_rep_sha == rep_sha)
+        if not report_sha_matches:
+            warnings.append("SHA-256 of reserve_report.json (%s...) does NOT match attestation.report_sha256 (%s...)" % (rep_sha[:12], att_rep_sha[:12]))
+        if att.get("property_id") != rep_norm["property_id"]:
+            warnings.append("attestation.property_id does not match reserve_report.property_id")
+            report_sha_matches = False
+        if att.get("network_tag") != rep_norm["network_tag"]:
+            warnings.append("attestation.network_tag does not match reserve_report.network_tag")
+            report_sha_matches = False
+        if isinstance(att.get("mcpr1_anchor_hex"), str) and re.match(r"^[0-9a-f]{144}$", att["mcpr1_anchor_hex"]):
+            mcpr1_hex = att["mcpr1_anchor_hex"]
+        if report_sha_matches:
+            dual_sig_verified, verify_note = _try_run_issuer_por_verify(att, rep_canon, mcpr1_hex=mcpr1_hex)
+            if verify_note:
+                warnings.append(verify_note)
+        else:
+            dual_sig_verified = False
+
+    if txid:
+        txr = tx_report(txid)
+        if txr is None:
+            warnings.append("txid not found on local public Signet node")
+            tx_digest_matches = False
+        else:
+            tx_mcpr1 = ((txr.get("mastercoin") or {}).get("decoded_payload") or {}).get("mcpr1")
+            if not tx_mcpr1:
+                warnings.append("Signet transaction does not contain an MCPR1 anchor")
+                tx_digest_matches = False
+            elif att is not None:
+                tx_digest_matches = (tx_mcpr1.get("attestation_digest") == str(att.get("attestation_digest") or "").lower())
+                if not tx_digest_matches:
+                    warnings.append("On-chain MCPR1 attestation_digest does NOT match supplied attestation")
+
+    live_supply_raw = None
+    live_supply_str = None
+    if rep_norm["network_tag"] == "signet":
+        try:
+            pi = rpc("mc", "omni_getproperty", [rep_norm["property_id"]])
+            if isinstance(pi, dict):
+                live_supply_str = pi.get("totaltokens")
+                live_supply_raw = _parse_omni_amount_raw(live_supply_str, bool(pi.get("divisible", True)))
+        except Exception:
+            pass
+
+    evm_check = None
+    if isinstance(rep_norm.get("evm_reserve"), dict):
+        ptr = rep_norm["evm_reserve"]
+        evm_check = fetch_evm_erc20_balance(
+            ptr["chain_id"], ptr["token_contract"], ptr["vault_address"], decimals=ptr["token_decimals"]
+        )
+        if evm_check.get("ok") and live_supply_raw is not None and evm_check["willets"] < live_supply_raw:
+            warnings.append(
+                "Live EVM vault balance (%s) < live Mastercoin L1 supply (%s)"
+                % (evm_check["formatted"], live_supply_str)
+            )
+
+    disc = build_backing_disclosure(rep_norm, live_l1_supply_raw=live_supply_raw, evm_check=evm_check)
+    cli_cmd = (
+        "mastercoin-issuer por-verify --issuer-pubkey <ISSUER_XONLY> --auditor-pubkey <AUDITOR_XONLY> "
+        "--network-tag %s --attestation-file por_attestation.json --report-file reserve_report.json"
+        % rep_norm["network_tag"]
+    )
+    return 200, {
+        "ok": (report_sha_matches is not False and tx_digest_matches is not False and dual_sig_verified is not False),
+        "report_sha256": rep_sha,
+        "report_sha_matches": report_sha_matches,
+        "dual_sig_verified": dual_sig_verified,
+        "tx_digest_matches": tx_digest_matches,
+        "actual_l1_supply": str(live_supply_str) if live_supply_str is not None else None,
+        "actual_l1_supply_raw": live_supply_raw,
+        "backing_disclosure": disc,
+        "verify_cli_command": cli_cmd,
+        "warnings": warnings,
+    }
+
+
+def verify_mcpr1_on_node(por, tx, mc, sender_addr, now_unix=None):
+    """Cross-verify an MCPR1 Type 200 L1 digest commitment against live Mastercoin Core state:
+      1. Confirmed & consensus-valid on local Signet node
+      2. Unexpired (`expiry_unix >= max(blocktime, now)`)
+      3. `sender_addr == omni_getproperty(prop)['issuer']` (blocks 3rd-party Type 200 spoofing!)
+      4. `l1_circulating_raw >= actual_totaltokens_raw` and `offchain_reserves_raw >= actual_totaltokens_raw`
+         (blocks issuers who mint extra L1 tokens not covered by the anchor!).
+      5. If a pinned `mcpr1_reserve_report_v1` disclosure exists for `attestation_digest`,
+         binds it to `report_sha256` (when attestation present) and fails closed if a live EVM
+         vault balance is strictly below live Mastercoin L1 `totaltokens`.
+    Note: `solvency_verified` remains False on bare L1 anchors because the dual BIP-340
+    auditor signature lives in off-chain `por_attestation.json` (verified via `mastercoin-issuer por-verify`)."""
+    now_ts = int(now_unix if now_unix is not None else time.time())
+    blocktime = int(tx.get("blocktime") or 0)
+    ref_ts = max(blocktime, now_ts)
+    conf = int(tx.get("confirmations") or 0)
+    omni = mc.get("omni_gettransaction")
+    omni_valid = (
+        omni.get("valid")
+        if isinstance(omni, dict) and isinstance(omni.get("valid"), bool)
+        else mc.get("consensus_valid")
+    )
+
+    warnings = []
+    expired = por["expiry_unix"] < ref_ts
+    if conf <= 0:
+        warnings.append("Unconfirmed (0-conf mempool transaction)")
+    if omni_valid is False:
+        warnings.append("Rejected by Mastercoin Core L1 consensus")
+    if expired:
+        warnings.append("MCPR1 anchor expired at unix %d" % por["expiry_unix"])
+
+    resolved_sender = (omni.get("sendingaddress") if isinstance(omni, dict) else None) or sender_addr
+    por["sender_address"] = resolved_sender
+    por["expired"] = expired
+
+    prop_info = None
+    try:
+        prop_info = rpc("mc", "omni_getproperty", [por["property"]])
+    except Exception as e:
+        warnings.append("Could not query omni_getproperty(%s): %s" % (por["property"], str(getattr(e, "msg", e))[:80]))
+
+    issuer_authorized = None
+    supply_covered = None
+    actual_raw = None
+    actual_str = None
+    if isinstance(prop_info, dict):
+        issuer_addr = prop_info.get("issuer")
+        por["issuer_address"] = issuer_addr
+        por["property_name"] = prop_info.get("name")
+        if resolved_sender and issuer_addr:
+            issuer_authorized = (resolved_sender == issuer_addr)
+            if not issuer_authorized:
+                warnings.append("Unauthorized sender %s != property issuer %s" % (resolved_sender, issuer_addr))
+        else:
+            warnings.append("Sender address could not be verified against property issuer")
+
+        actual_str = prop_info.get("totaltokens")
+        divisible = bool(prop_info.get("divisible", True))
+        actual_raw = _parse_omni_amount_raw(actual_str, divisible)
+        if actual_str is not None:
+            por["actual_l1_supply"] = str(actual_str)
+        if actual_raw is not None:
+            por["actual_l1_supply_raw"] = actual_raw
+            supply_covered = (
+                por["l1_circulating_raw"] >= actual_raw
+                and por["offchain_reserves_raw"] >= actual_raw
+            )
+            if not supply_covered:
+                warnings.append(
+                    "Claimed L1 supply (%s) or reserves (%s) < live L1 totaltokens (%s)"
+                    % (por["l1_circulating"], por["offchain_reserves"], actual_str)
+                )
+
+    # Optional pinned disclosure report lookup (never suppresses risk disclosure!)
+    rep_norm = None
+    evm_check = None
+    evm_supply_covered = None
+    disclosures = load_por_disclosures()
+    entry = disclosures.get(str(por.get("attestation_digest") or "").lower())
+    if isinstance(entry, dict):
+        raw_rep = entry.get("reserve_report_json")
+        raw_rep_obj = entry.get("reserve_report")
+        try:
+            if isinstance(raw_rep, str):
+                rep_norm, rep_canon, rep_sha = validate_reserve_report_obj(json.loads(raw_rep))
+                if raw_rep != rep_canon:
+                    raise ValueError("pinned reserve_report_json is non-canonical")
+            elif isinstance(raw_rep_obj, dict):
+                rep_norm, _, rep_sha = validate_reserve_report_obj(raw_rep_obj)
+            else:
+                raise ValueError("pinned disclosure missing reserve_report_json")
+            att_entry = entry.get("attestation")
+            if isinstance(att_entry, dict):
+                expected_sha = str(att_entry.get("report_sha256") or "").lower()
+                if expected_sha != rep_sha:
+                    raise ValueError("pinned reserve report SHA-256 != attestation.report_sha256")
+            if isinstance(rep_norm.get("evm_reserve"), dict):
+                ptr = rep_norm["evm_reserve"]
+                evm_check = fetch_evm_erc20_balance(
+                    ptr["chain_id"], ptr["token_contract"], ptr["vault_address"], decimals=ptr["token_decimals"]
+                )
+                if evm_check.get("ok") and actual_raw is not None:
+                    evm_supply_covered = evm_check["willets"] >= actual_raw
+                    if not evm_supply_covered:
+                        warnings.append(
+                            "Live EVM vault balance (%s) < live Mastercoin L1 supply (%s)"
+                            % (evm_check["formatted"], actual_str)
+                        )
+        except Exception as exc:
+            rep_norm = None
+            evm_supply_covered = False
+            warnings.append("Invalid pinned reserve disclosure: %s" % str(exc)[:100])
+
+    por["backing_disclosure"] = build_backing_disclosure(
+        rep_norm, live_l1_supply_raw=actual_raw, evm_check=evm_check
+    )
+    por["evm_supply_covered"] = evm_supply_covered
+    por["issuer_authorized"] = issuer_authorized
+    por["supply_covered"] = supply_covered
+    l1_ok = bool(
+        conf > 0
+        and omni_valid is not False
+        and not expired
+        and issuer_authorized is True
+        and supply_covered is True
+        and evm_supply_covered is not False
+    )
+    por["l1_anchor_verified"] = l1_ok
+    por["solvency_verified"] = False
+    por["auditor_quorum_verified"] = False
+    if l1_ok:
+        por["verification_status"] = "issuer_anchored_l1_supply_verified"
+        warnings.append("Off-chain dual-signed auditor attestation must still be verified via `mastercoin-issuer por-verify`")
+    elif issuer_authorized is False or supply_covered is False or evm_supply_covered is False or expired or omni_valid is False:
+        por["verification_status"] = "rejected_or_spoofed"
+    else:
+        por["verification_status"] = "unverified"
+    por["verification_warnings"] = warnings
+    return por
 
 def tx_report(txid):
     txid = txid.lower()
@@ -1063,22 +2365,32 @@ def tx_report(txid):
     if tx.get("blockhash") and conf > 0:
         rep["block_height"] = tip - conf + 1
     fee_in = 0
+    all_inputs_valued = True
     for i, vin in enumerate(tx["vin"]):
         if "coinbase" in vin:
+            all_inputs_valued = False
             rep["inputs"].append({"coinbase": True})
             continue
-        prev = vin.get("prevout", {})
+        prev = vin.get("prevout") or {}
+        if not prev and i < 8:
+            resolved = _resolve_local_prevout(vin["txid"], vin["vout"])
+            if resolved:
+                prev = resolved
+                vin["prevout"] = resolved
         val = prev.get("value")
         if val is not None:
             fee_in += round(val * 1e8)
+        else:
+            all_inputs_valued = False
         w = vin.get("txinwitness", [])
+        spk = prev.get("scriptPubKey") or {}
         rep["inputs"].append({
             "n": i, "txid": vin["txid"], "vout": vin["vout"],
-            "address": prev.get("scriptPubKey", {}).get("address"),
-            "type": prev.get("scriptPubKey", {}).get("type"),
+            "address": prev.get("address") or spk.get("address"),
+            "type": prev.get("type") or spk.get("type"),
             "value_sats": round(val * 1e8) if val is not None else None,
             "sequence": vin.get("sequence"),
-            "scriptsig": vin.get("scriptSig", {}).get("hex", ""),
+            "scriptsig": (vin.get("scriptSig") or {}).get("hex", ""),
             "witness_items": len(w),
             "witness_item_bytes": [len(x) // 2 for x in w],
         })
@@ -1091,20 +2403,28 @@ def tx_report(txid):
             "address": o["scriptPubKey"].get("address"),
             "scriptpubkey": o["scriptPubKey"]["hex"],
         })
-    if fee_in:
+    if fee_in and all_inputs_valued:
         rep["fee_sats"] = fee_in - fee_out
     # script-level analysis
     rep["input_script_analysis"] = analyze_inputs(tx)
     rep["output_script_analysis"] = analyze_outputs(tx)
     # Mastercoin layer
-    mc = {"omni_class_c_payloads": find_omni_payloads(tx)}
+    decoded = mc_decode(txid)
     carriers = [a for a in rep["input_script_analysis"] if a.get("mcpt_carrier")]
+    # Consensus skips Class C OP_RETURN parsing on MCPT shielded carrier transactions
+    mc = {"omni_class_c_payloads": [] if carriers else find_omni_payloads(tx)}
     if carriers:
         c = dict(carriers[0]["mcpt_carrier"])
+        omni_mcpt = decoded.get("omni_gettransaction")
         ev = mcpt_events().get(tx["txid"], [])
         applied = [e for e in ev if e.get("applied")]
         refused = [e for e in ev if not e.get("applied")]
-        if applied:
+        if isinstance(omni_mcpt, dict) and omni_mcpt.get("valid") is True:
+            c["consensus_verdict"] = "valid: applied by Mastercoin Core #767 consensus"
+        elif isinstance(omni_mcpt, dict) and omni_mcpt.get("valid") is False:
+            reason = omni_mcpt.get("invalidreason")
+            c["consensus_verdict"] = "invalid/refused by Mastercoin Core #767 consensus" + (": %s" % reason if reason else "")
+        elif applied:
             c["consensus_verdict"] = "valid: applied by Mastercoin Core #767 consensus"
             c["consensus_record"] = applied[-1]["message"]
         elif refused:
@@ -1117,20 +2437,29 @@ def tx_report(txid):
             else:
                 c["consensus_verdict"] = "no consensus record found in Mastercoin Core #767 log"
         mc["shielded_mcpt_carrier"] = c
-    decoded = mc_decode(txid)
-    if mc["omni_class_c_payloads"]:
+    if not carriers and mc["omni_class_c_payloads"]:
+        payload_hex = (decoded.get("omni_payload") or {}).get("payload") or mc["omni_class_c_payloads"][0]["payload"]
         decoded.update(decode_class_c(
-            mc["omni_class_c_payloads"][0]["payload"],
+            payload_hex,
             omni_tx=decoded.get("omni_gettransaction"),
         ))
     mc.update(decoded)
+    dp = mc.get("decoded_payload") or {}
+    if not carriers and "omni_getpeginfo" not in mc and (dp.get("peg") or dp.get("peg_operation")):
+        peg_pid = dp.get("property")
+        peg_info = _fetch_peg_info(peg_pid)
+        if peg_info is not None:
+            mc["omni_getpeginfo"] = peg_info
+            mc["omni_getpegstatus"] = peg_info
     ms = mc_status()
     mc["mastercoin_core_status"] = ms
     if "omni_gettransaction" not in mc and mc["omni_class_c_payloads"]:
         rec = recordtx_lookup(txid)
         if rec is not None:
             mc["consensus_valid"] = rec
-    dp = mc.get("decoded_payload") or {}
+    if not carriers and dp.get("mcpr1"):
+        vin0_addr = rep["inputs"][0].get("address") if rep["inputs"] and not rep["inputs"][0].get("coinbase") else None
+        verify_mcpr1_on_node(dp["mcpr1"], tx, mc, vin0_addr)
     if not mc["omni_class_c_payloads"] and not carriers and "omni_gettransaction" not in mc:
         mc["summary"] = "No Mastercoin-layer payload detected (plain Bitcoin Signet transaction)"
     elif carriers:
@@ -1139,8 +2468,13 @@ def tx_report(txid):
             c.get("mode_name"), c.get("property"), c.get("delta"), c.get("consensus_verdict"))
     elif dp.get("mcpr1"):
         por = dp["mcpr1"]
-        mc["summary"] = "Mastercoin Proof-of-Reserve Anchor (MCPR1), property #%s, epoch %s, reserves %s >= circulating %s (%s bps)" % (
-            por["property"], por["epoch"], por["offchain_reserves"], por["l1_circulating"], por["reserve_ratio_bps"])
+        status_tag = (
+            "issuer & L1 supply verified"
+            if por.get("l1_anchor_verified")
+            else ("REJECTED/UNVERIFIED (%s)" % (por.get("verification_warnings") or ["unverified"])[0])
+        )
+        mc["summary"] = "Mastercoin Proof-of-Reserve Anchor (MCPR1), property #%s, epoch %s, claimed reserves %s / circulating %s (%s bps) — %s" % (
+            por["property"], por["epoch"], por["offchain_reserves"], por["l1_circulating"], por["reserve_ratio_bps"], status_tag)
     elif "omni_gettransaction" in mc:
         mc["summary"] = _format_omni_summary(mc["omni_gettransaction"])
     elif dp:
@@ -1163,10 +2497,6 @@ def address_report(addr):
         raise
     if stats is None:
         return None
-    try:
-        rpc("btc", "validateaddress", [addr])
-    except Exception:
-        pass
     try:
         valid = rpc("btc", "validateaddress", [addr]).get("isvalid", False)
     except Exception:
@@ -1210,14 +2540,14 @@ def address_report(addr):
                 item["block_on_local_node"] = hdr.get("confirmations", 0) > 0
             except Exception:
                 item["block_on_local_node"] = False
-        # role
+        # role (guard against coinbase inputs where Esplora sets "prevout": null)
         recv = sum(o["value"] for o in t["vout"] if o.get("scriptpubkey_address") == addr)
-        spent = sum(i["prevout"]["value"] for i in t["vin"] if i.get("prevout", {}).get("scriptpubkey_address") == addr)
+        spent = sum((i.get("prevout") or {}).get("value", 0) for i in t["vin"] if (i.get("prevout") or {}).get("scriptpubkey_address") == addr)
         item["received_sats"] = recv
         item["spent_sats"] = spent
         sp = []
         for i in t["vin"]:
-            if i.get("prevout", {}).get("scriptpubkey_address") == addr:
+            if (i.get("prevout") or {}).get("scriptpubkey_address") == addr:
                 w = i.get("witness", [])
                 if w and len(w[-1]) // 2 >= 1000:
                     sp.append("large witness script (%d bytes)" % (len(w[-1]) // 2))
@@ -1274,7 +2604,9 @@ def verify_report(txid):
         v["proof_of_reserve_mcpr1"] = dp["mcpr1"]
     if dp.get("peg") or dp.get("peg_operation"):
         v["peg_payload"] = dp
-    if "omni_getpegstatus" in rep["mastercoin"]:
+    if "omni_getpeginfo" in rep["mastercoin"]:
+        v["peg_status"] = rep["mastercoin"]["omni_getpeginfo"]
+    elif "omni_getpegstatus" in rep["mastercoin"]:
         v["peg_status"] = rep["mastercoin"]["omni_getpegstatus"]
     if "consensus_valid" in rep["mastercoin"]:
         v["mastercoin_consensus_valid"] = rep["mastercoin"]["consensus_valid"]
@@ -1413,12 +2745,13 @@ def faucet_claim(addr, ip):
     ok, why = is_signet_address(addr)
     if not ok:
         return 400, {"ok": False, "error": why}
+    norm_addr = addr.lower() if addr.lower().startswith("tb1") else addr
     with _faucet_lock:
         now = time.time()
         s = faucet_state()
         s["claims"] = [c for c in s["claims"] if now - c["t"] < 7 * WINDOW_S]
         recent = [c for c in s["claims"] if now - c["t"] < WINDOW_S and c.get("ok")]
-        if any(c["address"] == addr for c in recent):
+        if any((c["address"].lower() if c["address"].lower().startswith("tb1") else c["address"]) == norm_addr for c in recent):
             return 429, {"ok": False, "error": "this address already claimed in the last 24h"}
         if any(c["ip"] == ip for c in recent):
             return 429, {"ok": False, "error": "this IP already claimed in the last 24h"}
@@ -1431,12 +2764,12 @@ def faucet_claim(addr, ip):
         if bal < DRIP_SATS + MIN_RESERVE_SATS:
             return 503, {"ok": False, "error": "faucet is low on Signet sats", "status": faucet_status()}
         try:
-            txid = rpc("btc", "sendtoaddress", [addr, "%.8f" % (DRIP_SATS / 1e8)], wallet=FAUCET_WALLET, timeout=60)
+            txid = rpc("btc", "sendtoaddress", [norm_addr, "%.8f" % (DRIP_SATS / 1e8)], wallet=FAUCET_WALLET, timeout=60)
         except RpcError as e:
             return 500, {"ok": False, "error": "send failed: %s" % e.msg}
-        s["claims"].append({"t": now, "address": addr, "ip": ip, "sats": DRIP_SATS, "txid": txid, "ok": True})
+        s["claims"].append({"t": now, "address": norm_addr, "ip": ip, "sats": DRIP_SATS, "txid": txid, "ok": True})
         save_faucet_state(s)
-        return 200, {"ok": True, "txid": txid, "amount_sats": DRIP_SATS, "address": addr,
+        return 200, {"ok": True, "txid": txid, "amount_sats": DRIP_SATS, "address": norm_addr,
                      "explorer": "https://signet.mastercoin.org/#/tx/" + txid,
                      "cross_check": "https://mempool.space/signet/tx/" + txid}
 
@@ -1475,12 +2808,33 @@ class ApiHandler(BaseHTTPRequestHandler):
         self._send(204, b"", extra={"Access-Control-Allow-Methods": "GET, POST, OPTIONS", "Access-Control-Allow-Headers": "Content-Type"})
 
     def do_POST(self):
+        u = urlparse(self.path)
+        p = u.path.rstrip("/") or "/"
         try:
             if self.role == "faucet":
                 return self.faucet_post()
-            self._send(405, {"error": "read-only API"})
+            if self.role == "api" and p == "/por/inspect":
+                return self.por_inspect_post()
+            self._send(405, {"error": "read-only API (only POST /por/inspect is accepted)"})
         except Exception:
             self._send(500, {"ok": False, "error": "internal error"})
+
+    def por_inspect_post(self):
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self._send(400, {"ok": False, "error": "invalid Content-Length"})
+        if n < 0:
+            return self._send(400, {"ok": False, "error": "invalid Content-Length"})
+        if n > 16384:
+            return self._send(413, {"ok": False, "error": "request body exceeds 16 KiB limit"})
+        raw = self.rfile.read(n) if n else b""
+        try:
+            body_obj = json.loads(raw.decode("utf-8"))
+        except Exception:
+            return self._send(400, {"ok": False, "error": "request body must be valid UTF-8 JSON"})
+        code, res = inspect_por_disclosure(body_obj)
+        return self._send(code, res)
 
     def do_GET(self):
         u = urlparse(self.path)
@@ -1490,18 +2844,64 @@ class ApiHandler(BaseHTTPRequestHandler):
                 return self.ui_get(p, u)
             if self.role == "faucet":
                 return self.faucet_get(p)
-            return self.api_get(p)
+            return self.api_get(p, u)
         except Exception as e:
             self._send(500, {"error": "internal error", "detail": str(e)[:200]})
 
-    def api_get(self, p):
+    def api_get(self, p, u=None):
         if p == "/":
             return self._send(200, {
                 "name": "Mastercoin Public Signet API (read-only)",
                 "network": "public Bitcoin Signet",
-                "endpoints": ["/blocks/tip/height", "/blocks/tip/hash", "/tx/<txid>", "/address/<addr>", "/verify/<txid>", "/summary", "/health"],
+                "endpoints": ["/blocks/tip/height", "/blocks/tip/hash", "/tx/<txid>", "/address/<addr>", "/verify/<txid>", "/evm-reserve/<chain_id>/<asset>/<vault>", "/por/inspect (POST)", "/dex", "/orderbook/<prop_a>[/<prop_b>]", "/summary", "/health"],
                 "ui": "https://signet.mastercoin.org/",
             })
+        if p == "/dex":
+            prop_id = None
+            addr = None
+            if u is not None:
+                qs = parse_qs(u.query or "")
+                raw_prop = (qs.get("property") or [""])[0]
+                if raw_prop:
+                    prop_id = _parse_uint32_id(raw_prop)
+                    if prop_id is None:
+                        return self._send(400, {"error": "property query parameter must be an integer in 1..=4294967295"})
+                raw_addr = (qs.get("address") or [""])[0]
+                if raw_addr:
+                    if not ADDR_RE.fullmatch(raw_addr):
+                        return self._send(400, {"error": "invalid address query parameter"})
+                    addr = raw_addr
+            code, res = dex_orderbook_overview(prop_id=prop_id, address=addr)
+            return self._send(code, res)
+        m = re.fullmatch(r"/orderbook/([^/]+)(?:/([^/]+))?", p)
+        if m:
+            prop_a = _parse_uint32_id(m.group(1))
+            if prop_a is None:
+                return self._send(400, {"error": "property ID must be an integer in 1..=4294967295"})
+            prop_b = None
+            if m.group(2) is not None:
+                prop_b = _parse_uint32_id(m.group(2))
+                if prop_b is None:
+                    return self._send(400, {"error": "counterparty property ID must be an integer in 1..=4294967295"})
+            code, res = pair_orderbook(prop_a, prop_b)
+            return self._send(code, res)
+        m = re.fullmatch(r"/evm-reserve/([^/]+)/([^/]+)/([^/]+)", p)
+        if m:
+            cid = _parse_uint32_id(m.group(1))
+            if cid is None:
+                return self._send(400, {"error": "chain_id must be a valid positive integer"})
+            asset = m.group(2)
+            vault = m.group(3)
+            prop_id = None
+            if u is not None:
+                qs = parse_qs(u.query or "")
+                raw_prop = (qs.get("property") or [""])[0]
+                if raw_prop:
+                    prop_id = _parse_uint32_id(raw_prop)
+                    if prop_id is None:
+                        return self._send(400, {"error": "property query parameter must be an integer in 1..=4294967295"})
+            code, res = evm_reserve_report(cid, asset, vault, prop_id=prop_id)
+            return self._send(code, res)
         if p == "/blocks/tip/height":
             return self._send(200, str(btc_tip()), "text/plain")
         if p == "/blocks/tip/hash":
@@ -1529,8 +2929,10 @@ class ApiHandler(BaseHTTPRequestHandler):
         m = re.match(r"^/address/([^/]+)(/txs|/utxo)?$", p)
         if m:
             addr = m.group(1)
-            if PRIVATE_ADDR_RE.match(addr):
-                return self._send(200, private_address_response(addr))
+            if PRIVATE_ADDR_PREFIX_RE.match(addr):
+                if is_valid_private_address(addr):
+                    return self._send(200, private_address_response(addr))
+                return self._send(400, {"error": "invalid Mastercoin private address checksum or format"})
             if not ADDR_RE.match(addr):
                 return self._send(400, {"error": "invalid address"})
             if m.group(2):

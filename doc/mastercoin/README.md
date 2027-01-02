@@ -19,6 +19,7 @@ Start here: **[MASTERCOIN-SPEC.md](MASTERCOIN-SPEC.md)** — the canonical end-t
 - **[authority-rotation.md](authority-rotation.md)** — Height-gated steward key rotation (`AUTHORITY_ROTATION_BLOCK`) for feature activations, deactivations, and alerts.
 - **[COST-MODEL.md](COST-MODEL.md)** — What a transfer costs and why (one compact Bitcoin fee vs. Ethereum L1 gas-metered execution), plus why Bitcoin — not Ethereum — serves as the global settlement clock, with congestion, L2, and no-general-computation caveats attached. Sizes from [FEES.md](FEES.md).
 - **[ISSUER-QUICKSTART.md](ISSUER-QUICKSTART.md)** — Short issuer quick-start: get test coins, issue a token, send it, and check balances on signet (or regtest).
+- **[PEGGED-CURRENCIES-GUIDE.md](PEGGED-CURRENCIES-GUIDE.md)** — End-to-end pegged currency guide: Mainnet/Signet/Regtest readiness matrix, disclosed EVM (`USDC`/`USDT`/`EURC`/`PAXG`/`XAUt`, Circle `xReserve`) & bank `MCPR1` launch playbook, native L1 DEx (`build-dex-sell`/`accept`/`pay`) & MetaDEx BTC liquidity, public verifier HTTP API, and `smsc1`/`msc1` Plonky3 STARK private transfers. Companion rehearsal: [SIGNET-MUSD-DEMO.md](SIGNET-MUSD-DEMO.md).
 
 ## 2. L1 Protocol Extensions & Whitepaper Completions
 

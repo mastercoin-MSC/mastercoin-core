@@ -5,9 +5,10 @@ use std::env;
 use std::process::ExitCode;
 
 use mastercoin_tx::{
-    audit_tx_quantum_exposure, build_class_c_tx, build_ductor_anchor_tx, build_pq_recovery_bind_tx,
-    build_send_to_many_with_hygiene, build_simple_send_with_hygiene, sign_p2pkh_input,
-    sign_p2sh_p2wpkh_input, sign_p2tr_keypath_input, sign_p2wpkh_input, BuildClassCRequest,
+    audit_tx_quantum_exposure, build_class_c_tx, build_class_c_tx_with_min_fee, build_dex_pay_tx,
+    build_ductor_anchor_tx, build_pq_recovery_bind_tx, build_send_to_many_with_hygiene,
+    build_simple_send_with_hygiene, sign_p2pkh_input, sign_p2sh_p2wpkh_input,
+    sign_p2tr_keypath_input, sign_p2wpkh_input, BuildClassCRequest, BuildDExPayRequest,
     BuildSendToManyRequest, BuildSimpleSendRequest, BuiltTransaction, PrevOut,
     QuantumHygienePolicy, SecretKey, SendToManyRecipient, SpendingKind, UtxoInput,
 };
@@ -21,6 +22,7 @@ use mastercoin_wire::pq_hash::{
 };
 use mastercoin_wire::script::{extract_tx_omni_class_c_payload, omni_class_c_script, p2tr_script_pubkey};
 use mastercoin_wire::single_use::{SingleUseStore, WotsLeafKey};
+use mastercoin_wire::tx::MAX_MONEY_SATS;
 use mastercoin_wire::vsize::{estimate_vsize, fee_sats, op_return_output_size, InputType, OutputType};
 use mastercoin_wire::vote::{
     offchain_ballot_digest, proposal_id_from_hex, McvtMessage, ProposalCreate, ProposalVote,
@@ -33,8 +35,10 @@ fn usage() {
         "mastercoin-tx — offline Mastercoin Class C transaction builder & signer
 
 Usage:
-  mastercoin-tx derive-address --wif <wif> [--network <mainnet|testnet|regtest>]
+  mastercoin-tx derive-address (--wif <wif|@path> | --wif-file <path>) [--network <mainnet|testnet|regtest>]
   mastercoin-tx payload simple-send --property <id> --amount <willets>
+  mastercoin-tx payload dex-sell --property <id> [--action <new|update|cancel>] [--amount <willets>] [--btc-desired <sats>] [--time-limit <1..255>] [--min-fee <sats>]
+  mastercoin-tx payload dex-accept --property <id> --amount <willets>
   mastercoin-tx payload proposal-create --property <id> --snapshot-height <h> --close-height <h> --options <2..16> --quorum-bps <0..10000> --threshold-bps <5001..10000> --proposal-hash <64hex> [--allow-offchain] [--include-reserves] [--min-proposer-bps <0..10000>]
   mastercoin-tx payload proposal-vote --proposal-id <64hex> --choice <0..16>
   mastercoin-tx payload offchain-vote-digest --network <mainnet|testnet|signet|regtest> --proposal-id <64hex> --voter <address> --choice <0..16> --nonce <u64>
@@ -42,8 +46,8 @@ Usage:
   mastercoin-tx estimate-fee --inputs <p2wpkh|p2sh-p2wpkh|p2pkh[,...]> --rate <sat/vB> [--payload-bytes <n>]
   mastercoin-tx build-send \\
       --property <id> --amount <willets> --to <address> \\
-      --utxo <txid:vout:sats:kind[:wif]> [--utxo ...] \\
-      [--fee-utxo <txid:vout:sats:kind[:wif]>] \\
+      --utxo <txid:vout:sats:kind[:wif|@wif_file]> [--utxo ...] \\
+      [--fee-utxo <txid:vout:sats:kind[:wif|@wif_file]>] \\
       --change <address> --rate <sat/vB> [--min-relay-kvb <3000>] [--ref-sats <n>] [--quantum-safe-hygiene]
   mastercoin-tx build-send-to-many \\
       --property <id> --to <address:willets> [--to <address:willets> ...] \\
@@ -62,6 +66,9 @@ Usage:
   mastercoin-tx payload close-crowdsale --property <id>
   mastercoin-tx build-send-nft --property <id> --start <u64> --end <u64> --to <address> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
   mastercoin-tx build-set-nft-data --property <id> --start <u64> --end <u64> --issuer-data <true|false> --data <str> --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
+  mastercoin-tx build-dex-sell --property <id> [--action <new|update|cancel>] [--amount <willets>] [--btc-desired <sats>] [--time-limit <1..255>] [--min-fee <sats>] --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB> [--min-relay-kvb <3000>]
+  mastercoin-tx build-dex-accept --property <id> --amount <willets> --seller <address> [--min-fee-sats <sats>] --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB> [--min-relay-kvb <3000>] [--ref-sats <n>]
+  mastercoin-tx build-dex-pay --seller <address> --amount-sats <sats> [--expected-seller <address>] [--expected-amount-sats <sats>] --utxo <...> [--utxo ...] --change <address> --rate <sat/vB> [--min-relay-kvb <3000>]
   mastercoin-tx build-swap ...
   mastercoin-tx build-activate-feature --feature <id> --activation-block <h> [--min-version <v>] --utxo <...> --change <address> --rate <sat/vB>
   mastercoin-tx build-proposal-create --property <id> --snapshot-height <h> --close-height <h> --options <2..16> --quorum-bps <0..10000> --threshold-bps <5001..10000> --proposal-hash <64hex> [--allow-offchain] [--include-reserves] [--min-proposer-bps <0..10000>] --utxo <...> [--fee-utxo <...>] --change <address> --rate <sat/vB>
@@ -77,18 +84,114 @@ Usage:
   mastercoin-tx audit-quantum --tx <raw_tx_hex>
   mastercoin-tx audit-wallet-quantum --import <file> [--format json|text]
   mastercoin-tx plan-wallet-migration --import <file> --destination <address> [--format json|text]  (UNSIGNED migration plan: sweep skeletons for exposed entries to the user-supplied hashed-at-rest destination + MCQR bind plan for unbound hashed entries; never signs, never broadcasts, no network)  (read-only wallet scan: no keys/WIF/seeds accepted, no network, never signs or broadcasts; import = JSON array / CSV with header / plain address list; fields: address,txid,vout,sats,spent_from,first_reveal_txid,mcqr_bound,script_hex)
-  mastercoin-tx sign-input --tx <hex> --index <n> --kind <p2pkh|p2sh-p2wpkh|p2wpkh> [--sats <n>] --wif <wif>
+  mastercoin-tx sign-input --tx <hex> --index <n> --kind <p2pkh|p2sh-p2wpkh|p2wpkh|p2tr> [--sats <n>] (--wif <wif|@path> | --wif-file <path>)
   mastercoin-tx decode-tx <raw_tx_hex>
 "
     );
 }
 
+const MAX_WIF_FILE_BYTES: usize = 256;
+
+fn scrub_string_buf(s: &mut String) {
+    unsafe {
+        for b in s.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    s.clear();
+}
+
+fn read_trimmed_wif_file(path: &str) -> Result<String, String> {
+    use std::io::Read;
+    if path.is_empty() {
+        return Err("WIF file path must not be empty".to_string());
+    }
+    let file =
+        std::fs::File::open(path).map_err(|e| format!("cannot open WIF secret file: {}", e))?;
+    let mut buf = Vec::new();
+    file.take((MAX_WIF_FILE_BYTES as u64) + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("cannot read WIF secret file: {}", e))?;
+    if buf.len() > MAX_WIF_FILE_BYTES {
+        for b in &mut buf {
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        return Err("WIF secret file exceeds 256-byte limit".to_string());
+    }
+    let mut raw = match String::from_utf8(buf) {
+        Ok(s) => s,
+        Err(e) => {
+            let mut bad = e.into_bytes();
+            for b in &mut bad {
+                unsafe { std::ptr::write_volatile(b, 0) };
+            }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+            return Err("WIF secret file is not valid UTF-8".to_string());
+        }
+    };
+    let trimmed = raw.trim().to_string();
+    scrub_string_buf(&mut raw);
+    if trimmed.is_empty() {
+        return Err("WIF secret file is empty".to_string());
+    }
+    Ok(trimmed)
+}
+
+fn secret_key_from_wif_or_at_file(spec: &str) -> Result<SecretKey, String> {
+    if let Some(path) = spec.strip_prefix('@') {
+        let mut wif = read_trimmed_wif_file(path)?;
+        let res = SecretKey::from_wif(&wif);
+        scrub_string_buf(&mut wif);
+        res
+    } else {
+        SecretKey::from_wif(spec)
+    }
+}
+
+fn load_cli_wif(inline: Option<String>, file: Option<String>) -> Result<SecretKey, String> {
+    if inline.is_some() && file.is_some() {
+        if let Some(mut s) = inline {
+            scrub_string_buf(&mut s);
+        }
+        return Err("specify only one of --wif or --wif-file".to_string());
+    }
+    if let Some(path) = file {
+        let mut wif = read_trimmed_wif_file(&path)?;
+        let res = SecretKey::from_wif(&wif);
+        scrub_string_buf(&mut wif);
+        res
+    } else if let Some(mut w) = inline {
+        let res = secret_key_from_wif_or_at_file(&w);
+        scrub_string_buf(&mut w);
+        res
+    } else {
+        Err("--wif or --wif-file is required".to_string())
+    }
+}
+
+fn format_unknown_flag(other: &str) -> String {
+    if !other.starts_with('-') {
+        return "unexpected positional argument '<redacted>'".to_string();
+    }
+    match other.split_once('=') {
+        Some((flag, _)) => format!("unknown flag '{}=<redacted>'", flag),
+        None => format!("unknown flag '{}'", other),
+    }
+}
+
 fn parse_utxo_spec(spec: &str) -> Result<UtxoInput, String> {
-    let parts: Vec<&str> = spec.split(':').collect();
+    let parts: Vec<&str> = spec.splitn(5, ':').collect();
     if parts.len() != 4 && parts.len() != 5 {
         // Never echo the spec: the optional 5th field is a WIF secret.
         return Err(
-            "invalid --utxo (expected txid:vout:sats:kind[:wif])".to_string(),
+            "invalid --utxo (expected txid:vout:sats:kind[:wif|@wif_file])".to_string(),
+        );
+    }
+    if parts.len() == 5 && !parts[4].starts_with('@') && parts[4].contains(':') {
+        return Err(
+            "invalid --utxo (expected txid:vout:sats:kind[:wif|@wif_file])".to_string(),
         );
     }
     let outpoint = OutPoint::from_display_hex(
@@ -103,7 +206,7 @@ fn parse_utxo_spec(spec: &str) -> Result<UtxoInput, String> {
         .map_err(|_| format!("invalid sats '{}'", parts[2]))?;
     let kind = SpendingKind::from_str_name(parts[3])?;
     let secret_key = if parts.len() == 5 && !parts[4].is_empty() {
-        Some(SecretKey::from_wif(parts[4])?)
+        Some(secret_key_from_wif_or_at_file(parts[4])?)
     } else {
         None
     };
@@ -146,7 +249,7 @@ fn cmd_payload(args: &[String]) -> Result<(), String> {
                                 .map_err(|_| "invalid --amount u64")?,
                         );
                     }
-                    other => return Err(format!("unknown flag '{}'", other)),
+                    other => return Err(format_unknown_flag(other)),
                 }
                 i += 1;
             }
@@ -154,6 +257,30 @@ fn cmd_payload(args: &[String]) -> Result<(), String> {
                 property_id: prop.ok_or("--property is required")?,
                 amount: amount.ok_or("--amount is required")?,
             };
+            let raw = payload.encode();
+            let spk = omni_class_c_script(&raw, true).map_err(|e| e.to_string())?;
+            println!(
+                "{{\"payload_hex\":\"{}\",\"op_return_script_hex\":\"{}\",\"script_bytes\":{}}}",
+                hex::encode(&raw),
+                hex::encode(&spk),
+                spk.len()
+            );
+            Ok(())
+        }
+        Some("dex-sell") => {
+            let payload = parse_dex_sell_payload(&args[1..])?;
+            let raw = payload.encode();
+            let spk = omni_class_c_script(&raw, true).map_err(|e| e.to_string())?;
+            println!(
+                "{{\"payload_hex\":\"{}\",\"op_return_script_hex\":\"{}\",\"script_bytes\":{}}}",
+                hex::encode(&raw),
+                hex::encode(&spk),
+                spk.len()
+            );
+            Ok(())
+        }
+        Some("dex-accept") => {
+            let payload = parse_dex_accept_payload(&args[1..])?;
             let raw = payload.encode();
             let spk = omni_class_c_script(&raw, true).map_err(|e| e.to_string())?;
             println!(
@@ -205,7 +332,7 @@ fn cmd_payload(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         _ => Err(
-            "usage: mastercoin-tx payload <simple-send | proposal-create | proposal-vote | offchain-vote-digest | decode> ..."
+            "usage: mastercoin-tx payload <simple-send | dex-sell | dex-accept | proposal-create | proposal-vote | offchain-vote-digest | decode> ..."
                 .to_string(),
         ),
     }
@@ -238,7 +365,7 @@ fn cmd_estimate_fee(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|_| "invalid --payload-bytes")?;
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -359,7 +486,7 @@ fn cmd_build_send(args: &[String]) -> Result<(), String> {
             "--quantum-safe-hygiene" => {
                 hygiene_policy = QuantumHygienePolicy::StrictAtRest;
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -456,6 +583,7 @@ fn cmd_sign_input(args: &[String]) -> Result<(), String> {
     let mut kind = SpendingKind::P2pkh;
     let mut sats: u64 = 0;
     let mut wif: Option<String> = None;
+    let mut wif_file: Option<String> = None;
     let mut prevouts_arg: Vec<PrevOut> = Vec::new();
 
     let mut i = 0;
@@ -504,7 +632,15 @@ fn cmd_sign_input(args: &[String]) -> Result<(), String> {
                 i += 1;
                 wif = Some(args.get(i).ok_or("missing --wif")?.clone());
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            "--wif-file" => {
+                i += 1;
+                let p = args.get(i).ok_or("missing --wif-file")?;
+                if p.starts_with("--") {
+                    return Err("missing --wif-file".to_string());
+                }
+                wif_file = Some(p.clone());
+            }
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -514,16 +650,7 @@ fn cmd_sign_input(args: &[String]) -> Result<(), String> {
     if index >= tx.inputs.len() {
         return Err(format!("input index {} out of range", index));
     }
-    let mut wif_str = wif.ok_or("--wif is required")?;
-    let sk_res = SecretKey::from_wif(&wif_str);
-    unsafe {
-        for b in wif_str.as_bytes_mut() {
-            std::ptr::write_volatile(b, 0);
-        }
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-    wif_str.clear();
-    let sk = sk_res?;
+    let sk = load_cli_wif(wif, wif_file)?;
     match kind {
         SpendingKind::P2pkh => sign_p2pkh_input(&mut tx, index, &sk)?,
         SpendingKind::P2shP2wpkh => {
@@ -562,6 +689,507 @@ fn cmd_sign_input(args: &[String]) -> Result<(), String> {
         index,
         signed_hex
     );
+    Ok(())
+}
+
+fn parse_dex_sell_action(s: &str) -> Result<u8, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "new" | "1" => Ok(1),
+        "update" | "2" => Ok(2),
+        "cancel" | "3" => Ok(3),
+        other => Err(format!(
+            "invalid --action '{}' (expected new|update|cancel or 1|2|3)",
+            other
+        )),
+    }
+}
+
+fn parse_dex_sell_payload(args: &[String]) -> Result<OmniPayload, String> {
+    let mut property_id: Option<u32> = None;
+    let mut sub_action: u8 = 1;
+    let mut amount_for_sale: u64 = 0;
+    let mut amount_desired: u64 = 0;
+    let mut time_limit: Option<u8> = None;
+    let mut min_fee: u64 = 0;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--property" => {
+                i += 1;
+                property_id = Some(
+                    args.get(i)
+                        .ok_or("missing --property")?
+                        .parse()
+                        .map_err(|_| "invalid --property u32")?,
+                );
+            }
+            "--action" => {
+                i += 1;
+                sub_action = parse_dex_sell_action(args.get(i).ok_or("missing --action")?)?;
+            }
+            "--amount" => {
+                i += 1;
+                amount_for_sale = args
+                    .get(i)
+                    .ok_or("missing --amount")?
+                    .parse()
+                    .map_err(|_| "invalid --amount u64")?;
+            }
+            "--btc-desired" => {
+                i += 1;
+                amount_desired = args
+                    .get(i)
+                    .ok_or("missing --btc-desired")?
+                    .parse()
+                    .map_err(|_| "invalid --btc-desired u64")?;
+            }
+            "--time-limit" => {
+                i += 1;
+                time_limit = Some(
+                    args.get(i)
+                        .ok_or("missing --time-limit")?
+                        .parse()
+                        .map_err(|_| "invalid --time-limit u8")?,
+                );
+            }
+            "--min-fee" => {
+                i += 1;
+                min_fee = args
+                    .get(i)
+                    .ok_or("missing --min-fee")?
+                    .parse()
+                    .map_err(|_| "invalid --min-fee u64")?;
+            }
+            other => return Err(format_unknown_flag(other)),
+        }
+        i += 1;
+    }
+
+    let property_id = property_id.ok_or("--property is required")?;
+    if property_id == 0 {
+        return Err("--property must be >= 1".to_string());
+    }
+    let resolved_time_limit = if sub_action == 3 {
+        if amount_for_sale != 0 || amount_desired != 0 || min_fee != 0 || time_limit.unwrap_or(0) != 0
+        {
+            return Err(
+                "cancel action requires --amount, --btc-desired, --time-limit, and --min-fee to be 0 or omitted"
+                    .to_string(),
+            );
+        }
+        0
+    } else {
+        let tl = time_limit.unwrap_or(10);
+        if amount_for_sale == 0 || amount_for_sale > i64::MAX as u64 {
+            return Err(
+                "--amount must be in 1..=9223372036854775807 (i64::MAX) for new/update"
+                    .to_string(),
+            );
+        }
+        if amount_desired == 0 || amount_desired > MAX_MONEY_SATS {
+            return Err(format!(
+                "--btc-desired must be in 1..={} sats for new/update",
+                MAX_MONEY_SATS
+            ));
+        }
+        if tl == 0 {
+            return Err("--time-limit must be in 1..=255 blocks for new/update".to_string());
+        }
+        if min_fee > MAX_MONEY_SATS {
+            return Err(format!("--min-fee must be <= {} sats", MAX_MONEY_SATS));
+        }
+        tl
+    };
+
+    Ok(OmniPayload::DexSell {
+        property_id,
+        amount_for_sale,
+        amount_desired,
+        time_limit: resolved_time_limit,
+        min_fee,
+        sub_action,
+    })
+}
+
+fn parse_dex_accept_payload(args: &[String]) -> Result<OmniPayload, String> {
+    let mut property_id: Option<u32> = None;
+    let mut amount: Option<u64> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--property" => {
+                i += 1;
+                property_id = Some(
+                    args.get(i)
+                        .ok_or("missing --property")?
+                        .parse()
+                        .map_err(|_| "invalid --property u32")?,
+                );
+            }
+            "--amount" => {
+                i += 1;
+                amount = Some(
+                    args.get(i)
+                        .ok_or("missing --amount")?
+                        .parse()
+                        .map_err(|_| "invalid --amount u64")?,
+                );
+            }
+            other => return Err(format_unknown_flag(other)),
+        }
+        i += 1;
+    }
+    let property_id = property_id.ok_or("--property is required")?;
+    let amount = amount.ok_or("--amount is required")?;
+    if property_id == 0 {
+        return Err("--property must be >= 1".to_string());
+    }
+    if amount == 0 || amount > i64::MAX as u64 {
+        return Err("--amount must be in 1..=9223372036854775807 (i64::MAX)".to_string());
+    }
+    Ok(OmniPayload::DexAccept {
+        property_id,
+        amount,
+    })
+}
+
+fn build_dex_sell_json(args: &[String]) -> Result<String, String> {
+    let mut payload_args = Vec::new();
+    let mut sender_inputs = Vec::new();
+    let mut fee_inputs = Vec::new();
+    let mut change_addr: Option<Address> = None;
+    let mut fee_rate: Option<u64> = None;
+    let mut min_relay_kvb: u64 = DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--utxo" => {
+                i += 1;
+                sender_inputs.push(parse_utxo_spec(args.get(i).ok_or("missing --utxo")?)?);
+            }
+            "--fee-utxo" => {
+                i += 1;
+                fee_inputs.push(parse_utxo_spec(args.get(i).ok_or("missing --fee-utxo")?)?);
+            }
+            "--change" => {
+                i += 1;
+                change_addr = Some(
+                    Address::parse(args.get(i).ok_or("missing --change")?)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            "--rate" => {
+                i += 1;
+                fee_rate = Some(
+                    args.get(i)
+                        .ok_or("missing --rate")?
+                        .parse()
+                        .map_err(|_| "invalid --rate")?,
+                );
+            }
+            "--min-relay-kvb" => {
+                i += 1;
+                min_relay_kvb = args
+                    .get(i)
+                    .ok_or("missing --min-relay-kvb")?
+                    .parse()
+                    .map_err(|_| "invalid --min-relay-kvb")?;
+            }
+            other @ ("--property" | "--action" | "--amount" | "--btc-desired" | "--time-limit"
+            | "--min-fee") => {
+                payload_args.push(other.to_string());
+                i += 1;
+                payload_args.push(
+                    args.get(i)
+                        .ok_or_else(|| format!("missing {} value", other))?
+                        .clone(),
+                );
+            }
+            other => return Err(format_unknown_flag(other)),
+        }
+        i += 1;
+    }
+
+    let payload = parse_dex_sell_payload(&payload_args)?;
+    let built = build_class_c_tx(&BuildClassCRequest {
+        payload,
+        recipient: None,
+        sender_inputs,
+        fee_inputs,
+        change_address: change_addr.ok_or("--change is required")?,
+        fee_rate_sat_vb: fee_rate.ok_or("--rate is required")?,
+        min_relay_fee_sat_kvb: min_relay_kvb,
+        reference_amount_sats: None,
+    })?;
+
+    let raw_hex = hex::encode(&built.tx.serialize());
+    Ok(format!(
+        "{{\"txid\":\"{}\",\"signed\":{},\"payload_hex\":\"{}\",\"fee_sats\":{},\"change_sats\":{},\"vsize\":{},\"raw_tx_hex\":\"{}\"}}",
+        built.tx.txid_hex(),
+        built.signed,
+        built.payload_hex,
+        built.fee_sats,
+        built.change_sats,
+        built.actual_vsize,
+        raw_hex
+    ))
+}
+
+fn cmd_build_dex_sell(args: &[String]) -> Result<(), String> {
+    println!("{}", build_dex_sell_json(args)?);
+    Ok(())
+}
+
+fn build_dex_accept_json(args: &[String]) -> Result<String, String> {
+    let mut payload_args = Vec::new();
+    let mut seller: Option<Address> = None;
+    let mut min_fee_sats: u64 = 0;
+    let mut sender_inputs = Vec::new();
+    let mut fee_inputs = Vec::new();
+    let mut change_addr: Option<Address> = None;
+    let mut fee_rate: Option<u64> = None;
+    let mut min_relay_kvb: u64 = DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB;
+    let mut ref_sats: Option<u64> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--seller" => {
+                i += 1;
+                seller = Some(
+                    Address::parse(args.get(i).ok_or("missing --seller")?)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            "--min-fee-sats" => {
+                i += 1;
+                min_fee_sats = args
+                    .get(i)
+                    .ok_or("missing --min-fee-sats")?
+                    .parse()
+                    .map_err(|_| "invalid --min-fee-sats u64")?;
+            }
+            "--utxo" => {
+                i += 1;
+                sender_inputs.push(parse_utxo_spec(args.get(i).ok_or("missing --utxo")?)?);
+            }
+            "--fee-utxo" => {
+                i += 1;
+                fee_inputs.push(parse_utxo_spec(args.get(i).ok_or("missing --fee-utxo")?)?);
+            }
+            "--change" => {
+                i += 1;
+                change_addr = Some(
+                    Address::parse(args.get(i).ok_or("missing --change")?)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            "--rate" => {
+                i += 1;
+                fee_rate = Some(
+                    args.get(i)
+                        .ok_or("missing --rate")?
+                        .parse()
+                        .map_err(|_| "invalid --rate")?,
+                );
+            }
+            "--min-relay-kvb" => {
+                i += 1;
+                min_relay_kvb = args
+                    .get(i)
+                    .ok_or("missing --min-relay-kvb")?
+                    .parse()
+                    .map_err(|_| "invalid --min-relay-kvb")?;
+            }
+            "--ref-sats" => {
+                i += 1;
+                ref_sats = Some(
+                    args.get(i)
+                        .ok_or("missing --ref-sats")?
+                        .parse()
+                        .map_err(|_| "invalid --ref-sats")?,
+                );
+            }
+            other @ ("--property" | "--amount") => {
+                payload_args.push(other.to_string());
+                i += 1;
+                payload_args.push(
+                    args.get(i)
+                        .ok_or_else(|| format!("missing {} value", other))?
+                        .clone(),
+                );
+            }
+            other => return Err(format_unknown_flag(other)),
+        }
+        i += 1;
+    }
+
+    if min_fee_sats > MAX_MONEY_SATS {
+        return Err(format!("--min-fee-sats must be <= {} sats", MAX_MONEY_SATS));
+    }
+    let payload = parse_dex_accept_payload(&payload_args)?;
+    let built = build_class_c_tx_with_min_fee(
+        &BuildClassCRequest {
+            payload,
+            recipient: Some(seller.ok_or("--seller is required")?),
+            sender_inputs,
+            fee_inputs,
+            change_address: change_addr.ok_or("--change is required")?,
+            fee_rate_sat_vb: fee_rate.ok_or("--rate is required")?,
+            min_relay_fee_sat_kvb: min_relay_kvb,
+            reference_amount_sats: ref_sats,
+        },
+        min_fee_sats,
+    )?;
+
+    let raw_hex = hex::encode(&built.tx.serialize());
+    Ok(format!(
+        "{{\"txid\":\"{}\",\"signed\":{},\"payload_hex\":\"{}\",\"reference_sats\":{},\"min_fee_sats\":{},\"fee_sats\":{},\"change_sats\":{},\"vsize\":{},\"raw_tx_hex\":\"{}\"}}",
+        built.tx.txid_hex(),
+        built.signed,
+        built.payload_hex,
+        built.reference_sats,
+        min_fee_sats,
+        built.fee_sats,
+        built.change_sats,
+        built.actual_vsize,
+        raw_hex
+    ))
+}
+
+fn cmd_build_dex_accept(args: &[String]) -> Result<(), String> {
+    println!("{}", build_dex_accept_json(args)?);
+    Ok(())
+}
+
+fn build_dex_pay_json(args: &[String]) -> Result<String, String> {
+    let mut seller: Option<Address> = None;
+    let mut amount_sats: Option<u64> = None;
+    let mut expected_seller: Option<Address> = None;
+    let mut expected_amount_sats: Option<u64> = None;
+    let mut buyer_inputs = Vec::new();
+    let mut change_addr: Option<Address> = None;
+    let mut fee_rate: Option<u64> = None;
+    let mut min_relay_kvb: u64 = DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--seller" => {
+                i += 1;
+                seller = Some(
+                    Address::parse(args.get(i).ok_or("missing --seller")?)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            "--amount-sats" => {
+                i += 1;
+                amount_sats = Some(
+                    args.get(i)
+                        .ok_or("missing --amount-sats")?
+                        .parse()
+                        .map_err(|_| "invalid --amount-sats u64")?,
+                );
+            }
+            "--expected-seller" => {
+                i += 1;
+                expected_seller = Some(
+                    Address::parse(args.get(i).ok_or("missing --expected-seller")?)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            "--expected-amount-sats" => {
+                i += 1;
+                expected_amount_sats = Some(
+                    args.get(i)
+                        .ok_or("missing --expected-amount-sats")?
+                        .parse()
+                        .map_err(|_| "invalid --expected-amount-sats u64")?,
+                );
+            }
+            "--utxo" => {
+                i += 1;
+                buyer_inputs.push(parse_utxo_spec(args.get(i).ok_or("missing --utxo")?)?);
+            }
+            "--change" => {
+                i += 1;
+                change_addr = Some(
+                    Address::parse(args.get(i).ok_or("missing --change")?)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            "--rate" => {
+                i += 1;
+                fee_rate = Some(
+                    args.get(i)
+                        .ok_or("missing --rate")?
+                        .parse()
+                        .map_err(|_| "invalid --rate")?,
+                );
+            }
+            "--min-relay-kvb" => {
+                i += 1;
+                min_relay_kvb = args
+                    .get(i)
+                    .ok_or("missing --min-relay-kvb")?
+                    .parse()
+                    .map_err(|_| "invalid --min-relay-kvb")?;
+            }
+            other => return Err(format_unknown_flag(other)),
+        }
+        i += 1;
+    }
+
+    let seller_addr = seller.ok_or("--seller is required")?;
+    let pay_sats = amount_sats.ok_or("--amount-sats is required")?;
+    if let Some(exp_seller) = expected_seller {
+        if seller_addr.script_pubkey() != exp_seller.script_pubkey()
+            || seller_addr.network != exp_seller.network
+        {
+            return Err(format!(
+                "seller address {} does not match --expected-seller {}",
+                seller_addr.encode(),
+                exp_seller.encode()
+            ));
+        }
+    }
+    if let Some(exp_sats) = expected_amount_sats {
+        if pay_sats != exp_sats {
+            return Err(format!(
+                "amount {} sat does not match --expected-amount-sats {} sat",
+                pay_sats, exp_sats
+            ));
+        }
+    }
+
+    let built = build_dex_pay_tx(&BuildDExPayRequest {
+        seller: seller_addr,
+        amount_sats: pay_sats,
+        buyer_inputs,
+        change_address: change_addr.ok_or("--change is required")?,
+        fee_rate_sat_vb: fee_rate.ok_or("--rate is required")?,
+        min_relay_fee_sat_kvb: min_relay_kvb,
+    })?;
+
+    let exodus_sats = built.tx.outputs.first().map(|o| o.value).unwrap_or(0);
+    let raw_hex = hex::encode(&built.tx.serialize());
+    Ok(format!(
+        "{{\"txid\":\"{}\",\"signed\":{},\"exodus_sats\":{},\"payment_sats\":{},\"fee_sats\":{},\"change_sats\":{},\"vsize\":{},\"raw_tx_hex\":\"{}\"}}",
+        built.tx.txid_hex(),
+        built.signed,
+        exodus_sats,
+        built.reference_sats,
+        built.fee_sats,
+        built.change_sats,
+        built.actual_vsize,
+        raw_hex
+    ))
+}
+
+fn cmd_build_dex_pay(args: &[String]) -> Result<(), String> {
+    println!("{}", build_dex_pay_json(args)?);
     Ok(())
 }
 
@@ -640,7 +1268,7 @@ fn cmd_build_swap(args: &[String]) -> Result<(), String> {
                         .map_err(|_| "invalid --rate")?,
                 );
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -751,7 +1379,7 @@ fn cmd_build_activate_feature(args: &[String]) -> Result<(), String> {
                         .map_err(|_| "invalid --rate")?,
                 );
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -787,6 +1415,7 @@ fn cmd_build_activate_feature(args: &[String]) -> Result<(), String> {
 
 fn cmd_derive_address(args: &[String]) -> Result<(), String> {
     let mut wif: Option<String> = None;
+    let mut wif_file: Option<String> = None;
     let mut net_override: Option<Network> = None;
 
     let mut i = 0;
@@ -795,6 +1424,14 @@ fn cmd_derive_address(args: &[String]) -> Result<(), String> {
             "--wif" => {
                 i += 1;
                 wif = Some(args.get(i).ok_or("missing --wif")?.clone());
+            }
+            "--wif-file" => {
+                i += 1;
+                let p = args.get(i).ok_or("missing --wif-file")?;
+                if p.starts_with("--") {
+                    return Err("missing --wif-file".to_string());
+                }
+                wif_file = Some(p.clone());
             }
             "--network" => {
                 i += 1;
@@ -811,21 +1448,12 @@ fn cmd_derive_address(args: &[String]) -> Result<(), String> {
                     }
                 });
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
 
-    let mut wif_str = wif.ok_or("--wif is required")?;
-    let sk_res = SecretKey::from_wif(&wif_str);
-    unsafe {
-        for b in wif_str.as_bytes_mut() {
-            std::ptr::write_volatile(b, 0);
-        }
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-    wif_str.clear();
-    let sk = sk_res?;
+    let sk = load_cli_wif(wif, wif_file)?;
     if !sk.compressed {
         return Err(
             "derive-address requires a compressed WIF (SegWit requires compressed public keys)"
@@ -925,7 +1553,7 @@ fn cmd_build_send_to_many(args: &[String]) -> Result<(), String> {
             "--quantum-safe-hygiene" => {
                 hygiene_policy = QuantumHygienePolicy::StrictAtRest;
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -1008,7 +1636,7 @@ fn cmd_build_delegate(args: &[String], add: bool) -> Result<(), String> {
                     .parse()
                     .map_err(|_| "invalid --rate")?;
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -1144,7 +1772,7 @@ fn parse_managed_op(sub: &str, args: &[String]) -> Result<ManagedOpArgs, String>
                     .parse()
                     .map_err(|_| "invalid --rate")?;
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -1441,7 +2069,7 @@ fn cmd_build_send_nft(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|_| "invalid --rate")?;
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -1565,7 +2193,7 @@ fn cmd_build_set_nft_data(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|_| "invalid --rate")?;
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -1683,7 +2311,7 @@ fn compute_offchain_vote_digest_from_args(args: &[String]) -> Result<[u8; 32], S
                         .map_err(|_| "invalid --nonce u64")?,
                 );
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -1814,7 +2442,7 @@ fn parse_proposal_create_args(
                     .parse()
                     .map_err(|_| "invalid --rate u64")?;
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -1883,7 +2511,7 @@ fn parse_proposal_vote_args(
                     .parse()
                     .map_err(|_| "invalid --rate u64")?;
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -2052,7 +2680,7 @@ fn cmd_pq_keygen(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|_| "invalid --height u8")?;
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -2161,7 +2789,7 @@ fn cmd_pq_sign(args: &[String]) -> Result<(), String> {
             "--create-leaf-registry" => {
                 create_leaf_registry = true;
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -2223,7 +2851,7 @@ fn cmd_pq_verify(args: &[String]) -> Result<(), String> {
                 }
                 sig_hex = Some(s.clone());
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -2409,7 +3037,7 @@ fn build_pq_sign_claim_json(args: &[String]) -> Result<String, String> {
                 }
                 destination = Some(s.clone());
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -2533,7 +3161,7 @@ fn build_pq_verify_claim_json(args: &[String]) -> Result<String, String> {
                 }
                 sig_hex = Some(s.clone());
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -2633,7 +3261,7 @@ fn cmd_build_pq_recovery_bind(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|_| "invalid --min-relay-kvb u64")?;
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -2679,7 +3307,7 @@ fn cmd_audit_quantum(args: &[String]) -> Result<(), String> {
             other if i == 0 && !other.starts_with("--") => {
                 tx_hex = Some(other.to_string());
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -2746,7 +3374,7 @@ fn cmd_audit_wallet_quantum(args: &[String]) -> Result<(), String> {
                 i += 1;
                 format = args.get(i).ok_or("missing --format value")?.clone();
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -2781,7 +3409,7 @@ fn cmd_plan_wallet_migration(args: &[String]) -> Result<(), String> {
                 i += 1;
                 format = args.get(i).ok_or("missing --format value")?.clone();
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -2901,7 +3529,7 @@ fn build_ductor_anchor_json(args: &[String]) -> Result<String, String> {
             "--quantum-safe-hygiene" => {
                 quantum_hygiene = QuantumHygienePolicy::StrictAtRest;
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -3039,7 +3667,7 @@ fn verify_ductor_anchor_json(args: &[String]) -> Result<String, String> {
                 i += 1;
                 path_csv = Some(args.get(i).ok_or("missing --path")?.clone());
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -3176,6 +3804,9 @@ fn main() -> ExitCode {
         "build-close-crowdsale" => cmd_build_managed("close-crowdsale", &args[2..]),
         "build-send-nft" => cmd_build_send_nft(&args[2..]),
         "build-set-nft-data" => cmd_build_set_nft_data(&args[2..]),
+        "build-dex-sell" => cmd_build_dex_sell(&args[2..]),
+        "build-dex-accept" => cmd_build_dex_accept(&args[2..]),
+        "build-dex-pay" => cmd_build_dex_pay(&args[2..]),
         "build-swap" => cmd_build_swap(&args[2..]),
         "build-activate-feature" => cmd_build_activate_feature(&args[2..]),
         "build-proposal-create" => cmd_build_proposal(&args[2..], true),
@@ -3197,7 +3828,10 @@ fn main() -> ExitCode {
             usage();
             Ok(())
         }
-        other => Err(format!("unknown subcommand '{}'", other)),
+        other => match other.split_once('=') {
+            Some((k, _)) => Err(format!("unknown subcommand '{}=<redacted>'", k)),
+            None => Err(format!("unknown subcommand '{}'", other)),
+        },
     };
     match res {
         Ok(()) => ExitCode::SUCCESS,
@@ -3239,6 +3873,81 @@ mod tests {
         .map(|x| x.to_string())
         .collect();
         assert!(cmd_build_send(&args).is_err(), "testnet recipient with mainnet change/WIF must refuse");
+
+        // Zero-argv @wif_file in --utxo, --wif-file / --wif @path on derive-address & sign-input,
+        // and --flag=SECRET redaction across unknown-flag errors.
+        let wif_path = std::env::temp_dir().join(format!(
+            "mc_tx_wif_file_{}_{}.key",
+            std::process::id(),
+            hex::encode(&[0x9a, 0xbc])
+        ));
+        std::fs::write(&wif_path, format!("  {}\n", wif)).unwrap();
+        let wif_path_s = wif_path.to_string_lossy().into_owned();
+
+        let parsed_at = parse_utxo_spec(&format!("{}:0:50000:p2wpkh:@{}", "33".repeat(32), wif_path_s))
+            .expect("parse --utxo with @wif_file");
+        assert_eq!(
+            parsed_at.secret_key.as_ref().unwrap().compressed_pubkey(),
+            sk.compressed_pubkey()
+        );
+
+        cmd_derive_address(&["--wif-file".into(), wif_path_s.clone()]).expect("--wif-file");
+        cmd_derive_address(&["--wif".into(), format!("@{wif_path_s}")]).expect("--wif @path");
+        assert!(
+            cmd_derive_address(&[
+                "--wif".into(),
+                wif.clone(),
+                "--wif-file".into(),
+                wif_path_s.clone()
+            ])
+            .is_err(),
+            "passing both --wif and --wif-file must fail closed"
+        );
+
+        // sign-input with --wif-file
+        let unsigned = build_class_c_tx(&BuildClassCRequest {
+            payload: OmniPayload::CloseCrowdsale { property_id: 2 },
+            recipient: None,
+            sender_inputs: vec![UtxoInput {
+                outpoint: OutPoint::from_display_hex(&"33".repeat(32), 0).unwrap(),
+                value_sats: 50_000,
+                kind: SpendingKind::P2wpkh,
+                secret_key: None,
+            }],
+            fee_inputs: vec![],
+            change_address: Address::p2wpkh_from_pubkey(&sk.compressed_pubkey(), Network::Regtest),
+            fee_rate_sat_vb: 5,
+            min_relay_fee_sat_kvb: 3_000,
+            reference_amount_sats: None,
+        })
+        .unwrap();
+        let unsigned_hex = hex::encode(&unsigned.tx.serialize());
+        cmd_sign_input(&[
+            "--tx".into(),
+            unsigned_hex,
+            "--index".into(),
+            "0".into(),
+            "--kind".into(),
+            "p2wpkh".into(),
+            "--sats".into(),
+            "50000".into(),
+            "--wif-file".into(),
+            wif_path_s,
+        ])
+        .expect("sign-input --wif-file");
+        let _ = std::fs::remove_file(&wif_path);
+
+        // --flag=SECRET must be redacted to --flag=<redacted> and never echo SECRET
+        let secret_val = "cTopSecretWifShouldNeverBeEchoed999";
+        for err in [
+            cmd_derive_address(&[format!("--wif={secret_val}")]).unwrap_err(),
+            cmd_sign_input(&[format!("--wif={secret_val}")]).unwrap_err(),
+            cmd_build_send(&[format!("--utxo={secret_val}")]).unwrap_err(),
+            cmd_derive_address(&[secret_val.to_string()]).unwrap_err(),
+        ] {
+            assert!(!err.contains(secret_val), "leaked secret in error: {err}");
+            assert!(err.contains("<redacted>"), "missing redaction marker: {err}");
+        }
     }
 
     #[test]
@@ -4018,6 +4727,206 @@ mod tests {
             change_addr_str,
             "--rate".into(),
             "5".into(),
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn dex_cli_golden_payloads_and_bounds_tests() {
+        let seller_sk = SecretKey::from_bytes([0x41u8; 32], Network::Testnet).unwrap();
+        let buyer_sk = SecretKey::from_bytes([0x42u8; 32], Network::Testnet).unwrap();
+        let seller_addr = Address::p2wpkh_from_pubkey(&seller_sk.compressed_pubkey(), Network::Testnet).encode();
+        let buyer_addr = Address::p2wpkh_from_pubkey(&buyer_sk.compressed_pubkey(), Network::Testnet).encode();
+        let seller_utxo = format!("{}:0:100000:p2wpkh:{}", hex::encode(&[0xd1u8; 32]), seller_sk.to_wif());
+        let buyer_utxo = format!("{}:0:100000:p2wpkh:{}", hex::encode(&[0xd2u8; 32]), buyer_sk.to_wif());
+
+        // 1. Golden Type 20 DexSell (new) matches payload.rs vector byte-for-byte.
+        let sell_json = build_dex_sell_json(&[
+            "--property".into(), "1".into(),
+            "--action".into(), "new".into(),
+            "--amount".into(), "100000000".into(),
+            "--btc-desired".into(), "20000000".into(),
+            "--time-limit".into(), "10".into(),
+            "--min-fee".into(), "10000".into(),
+            "--utxo".into(), seller_utxo.clone(),
+            "--change".into(), seller_addr.clone(),
+            "--rate".into(), "2".into(),
+        ])
+        .unwrap();
+        assert!(
+            sell_json.contains(
+                "\"payload_hex\":\"00010014000000010000000005f5e1000000000001312d000a000000000000271001\""
+            ),
+            "unexpected sell_json: {sell_json}"
+        );
+        assert!(sell_json.contains("\"signed\":true"), "got: {sell_json}");
+
+        // Cancel action produces sub_action=3 with zero fields.
+        let cancel_p = parse_dex_sell_payload(&[
+            "--property".into(), "8".into(),
+            "--action".into(), "cancel".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            cancel_p,
+            OmniPayload::DexSell {
+                property_id: 8,
+                amount_for_sale: 0,
+                amount_desired: 0,
+                time_limit: 0,
+                min_fee: 0,
+                sub_action: 3,
+            }
+        );
+
+        // Update action parses cleanly.
+        let update_p = parse_dex_sell_payload(&[
+            "--property".into(), "8".into(),
+            "--action".into(), "update".into(),
+            "--amount".into(), "500".into(),
+            "--btc-desired".into(), "1000".into(),
+            "--time-limit".into(), "20".into(),
+            "--min-fee".into(), "500".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            update_p,
+            OmniPayload::DexSell {
+                property_id: 8,
+                amount_for_sale: 500,
+                amount_desired: 1000,
+                time_limit: 20,
+                min_fee: 500,
+                sub_action: 2,
+            }
+        );
+
+        // Negative bounds checks for dex-sell.
+        assert!(parse_dex_sell_payload(&[
+            "--property".into(), "0".into(),
+            "--amount".into(), "100".into(),
+            "--btc-desired".into(), "1000".into(),
+        ]).is_err());
+        assert!(parse_dex_sell_payload(&[
+            "--property".into(), "8".into(),
+            "--amount".into(), "0".into(),
+            "--btc-desired".into(), "1000".into(),
+        ]).is_err());
+        assert!(parse_dex_sell_payload(&[
+            "--property".into(), "8".into(),
+            "--amount".into(), (i64::MAX as u64 + 1).to_string(),
+            "--btc-desired".into(), "1000".into(),
+        ]).is_err());
+        assert!(parse_dex_sell_payload(&[
+            "--property".into(), "8".into(),
+            "--amount".into(), "100".into(),
+            "--btc-desired".into(), "1000".into(),
+            "--time-limit".into(), "0".into(),
+        ]).is_err());
+        assert!(parse_dex_sell_payload(&[
+            "--property".into(), "8".into(),
+            "--action".into(), "cancel".into(),
+            "--amount".into(), "1".into(),
+        ]).is_err());
+
+        // 2. Golden Type 22 DexAccept matches payload.rs vector and enforces --min-fee-sats.
+        let accept_json = build_dex_accept_json(&[
+            "--property".into(), "1".into(),
+            "--amount".into(), "130000000".into(),
+            "--seller".into(), seller_addr.clone(),
+            "--min-fee-sats".into(), "10000".into(),
+            "--utxo".into(), buyer_utxo.clone(),
+            "--change".into(), buyer_addr.clone(),
+            "--rate".into(), "1".into(),
+        ])
+        .unwrap();
+        assert!(
+            accept_json.contains("\"payload_hex\":\"00000016000000010000000007bfa480\""),
+            "unexpected accept_json: {accept_json}"
+        );
+        assert!(accept_json.contains("\"fee_sats\":10000"), "got: {accept_json}");
+        assert!(accept_json.contains("\"min_fee_sats\":10000"), "got: {accept_json}");
+        assert!(parse_dex_accept_payload(&[
+            "--property".into(), "1".into(),
+            "--amount".into(), (i64::MAX as u64 + 1).to_string(),
+        ]).is_err());
+
+        // 3. Class A build-dex-pay JSON carries exodus_sats=546 and payment_sats=20000.
+        let pay_json = build_dex_pay_json(&[
+            "--seller".into(), seller_addr.clone(),
+            "--amount-sats".into(), "20000".into(),
+            "--expected-seller".into(), seller_addr.clone(),
+            "--expected-amount-sats".into(), "20000".into(),
+            "--utxo".into(), buyer_utxo.clone(),
+            "--change".into(), buyer_addr.clone(),
+            "--rate".into(), "2".into(),
+        ])
+        .unwrap();
+        assert!(pay_json.contains("\"signed\":true"), "got: {pay_json}");
+        assert!(pay_json.contains("\"exodus_sats\":546"), "got: {pay_json}");
+        assert!(pay_json.contains("\"payment_sats\":20000"), "got: {pay_json}");
+
+        // 4. B-2 / B-3 CLI attack refusals:
+        let wrong_seller = Address::p2wpkh_from_pubkey(
+            &SecretKey::from_bytes([0x43u8; 32], Network::Testnet).unwrap().compressed_pubkey(),
+            Network::Testnet,
+        )
+        .encode();
+        let err_exp_seller = build_dex_pay_json(&[
+            "--seller".into(), seller_addr.clone(),
+            "--amount-sats".into(), "20000".into(),
+            "--expected-seller".into(), wrong_seller,
+            "--utxo".into(), buyer_utxo.clone(),
+            "--change".into(), buyer_addr.clone(),
+            "--rate".into(), "2".into(),
+        ])
+        .unwrap_err();
+        assert!(err_exp_seller.contains("--expected-seller"), "got: {err_exp_seller}");
+
+        let err_exp_amt = build_dex_pay_json(&[
+            "--seller".into(), seller_addr.clone(),
+            "--amount-sats".into(), "20001".into(),
+            "--expected-amount-sats".into(), "20000".into(),
+            "--utxo".into(), buyer_utxo.clone(),
+            "--change".into(), buyer_addr.clone(),
+            "--rate".into(), "2".into(),
+        ])
+        .unwrap_err();
+        assert!(err_exp_amt.contains("--expected-amount-sats"), "got: {err_exp_amt}");
+
+        // Dust, MAX_MONEY+1, underfunded, and mixed-address inputs fail closed on CLI.
+        for bad_amt in ["0", "293", "2100000000000001", "99900"] {
+            assert!(
+                build_dex_pay_json(&[
+                    "--seller".into(), seller_addr.clone(),
+                    "--amount-sats".into(), bad_amt.into(),
+                    "--utxo".into(), buyer_utxo.clone(),
+                    "--change".into(), buyer_addr.clone(),
+                    "--rate".into(), "2".into(),
+                ])
+                .is_err(),
+                "dex-pay amount {bad_amt} must fail closed"
+            );
+        }
+        assert!(build_dex_pay_json(&[
+            "--seller".into(), seller_addr.clone(),
+            "--amount-sats".into(), "20000".into(),
+            "--utxo".into(), buyer_utxo.clone(),
+            "--utxo".into(), seller_utxo,
+            "--change".into(), buyer_addr,
+            "--rate".into(), "2".into(),
+        ])
+        .is_err());
+
+        // build-dex-accept refuses --change == --seller.
+        assert!(build_dex_accept_json(&[
+            "--property".into(), "1".into(),
+            "--amount".into(), "100000".into(),
+            "--seller".into(), seller_addr.clone(),
+            "--min-fee-sats".into(), "1000".into(),
+            "--utxo".into(), buyer_utxo,
+            "--change".into(), seller_addr,
+            "--rate".into(), "2".into(),
         ])
         .is_err());
     }

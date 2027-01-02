@@ -171,6 +171,7 @@
       <div class="section-head">
         <h2>mUSD Stablecoin Sandbox &amp; Peg Engine</h2>
         <div class="doc-links">
+          <a class="doc-link-pill" href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/PEGGED-CURRENCIES-GUIDE.md" target="_blank" rel="noopener noreferrer">Pegged Currencies Guide <span aria-hidden="true">&#8599;</span></a>
           <a class="doc-link-pill" href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/PEG-DESIGN.md" target="_blank" rel="noopener noreferrer">PEG-DESIGN.md <span aria-hidden="true">&#8599;</span></a>
           <a class="doc-link-pill" href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/SIGNET-MUSD-DEMO.md" target="_blank" rel="noopener noreferrer">Signet mUSD Demo <span aria-hidden="true">&#8599;</span></a>
         </div>
@@ -241,6 +242,186 @@
             <a class="doc-link-pill" href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/ISSUER-QUICKSTART.md" target="_blank" rel="noopener noreferrer">Issuer Quick-Start <span aria-hidden="true">&#8599;</span></a>
             <a class="doc-link-pill" href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/SIGNET-MUSD-DEMO.md" target="_blank" rel="noopener noreferrer">Signet mUSD Guide <span aria-hidden="true">&#8599;</span></a>
           </div>
+        </div>
+      </div>
+
+      <div id="proxy-por-verifier" class="sheet proxy-sheet">
+        <div class="sheet-head">
+          <div>
+            <h3 class="sheet-title">Disclosed Multi-Currency Peg Verifier &amp; Launch Kit (<code>mcpr1_reserve_report_v1</code>)</h3>
+          </div>
+          <span class="badge badge-warn">Trust &amp; Freeze-Risk Disclosure Required</span>
+        </div>
+        <div class="sheet-body">
+          <p class="peg-intro">
+            Compare all USD, EUR, and Gold models on Mastercoin and verify a public EVM reserve vault (USDC, USDT, EURC, PAXG, XAUt &mdash; or Circle <code>xReserve</code>) directly against live Mastercoin L1 supply. <strong>Plonky3 STARK shielding (<code>smsc1...</code>)</strong> lets holders send <em>any</em> pegged property peer-to-peer privately on Mastercoin (hiding senders, recipients, and internal amounts) &mdash; but <em>cannot</em> remove Circle/Tether/Paxos&rsquo;s freeze switch over an upstream EVM reserve vault.
+          </p>
+          <div class="kv-grid proxy-grid">
+            <div class="kv-item">
+              <div class="kv-key">Bank / T-Bill MCPR1</div>
+              <div class="kv-val"><span class="badge badge-warn">Custodial Freeze &amp; Audit Risk</span></div>
+            </div>
+            <div class="kv-item">
+              <div class="kv-key">EVM Proxy (USDC/USDT/EURC/Gold)</div>
+              <div class="kv-val"><span class="badge badge-warn">Issuer Freeze + Wrapper Risk</span></div>
+            </div>
+            <div class="kv-item">
+              <div class="kv-key">Phase B mBTC-Backed mUSD</div>
+              <div class="kv-val"><span class="badge badge-ok">Zero Issuer Freeze (BTC Volatility/Oracle Risk)</span></div>
+            </div>
+          </div>
+
+          <form id="evm-check-form" class="peg-sim-grid" autocomplete="off">
+            <label class="peg-field">
+              <span class="kv-key">EVM Chain</span>
+              <select id="evm-chain-id" class="peg-input mono">
+                <option value="42161">Arbitrum One (42161)</option>
+                <option value="8453">Base (8453)</option>
+                <option value="10">Optimism (10)</option>
+                <option value="1">Ethereum Mainnet (1)</option>
+              </select>
+            </label>
+            <label class="peg-field">
+              <span class="kv-key">Canonical Backing Asset</span>
+              <select id="evm-asset" class="peg-input mono">
+                <option value="usdc">USDC (Circle USD &middot; Eth/Arb/Base/OP &middot; 6 dec)</option>
+                <option value="usdt">USDT (Tether USD &middot; Eth/Arb/Base/OP &middot; 6 dec)</option>
+                <option value="eurc">EURC (Circle Euro &middot; Eth/Base &middot; 6 dec)</option>
+                <option value="paxg">PAXG (Paxos Gold &middot; Eth &middot; 18 dec)</option>
+                <option value="xaut">XAUt (Tether Gold &middot; Eth &middot; 6 dec)</option>
+              </select>
+            </label>
+            <label class="peg-field">
+              <span class="kv-key">EVM Vault Address (0x&hellip;)</span>
+              <input id="evm-vault-addr" class="peg-input mono" type="text" placeholder="0x0000000000000000000000000000000000000000" spellcheck="false" />
+            </label>
+            <label class="peg-field">
+              <span class="kv-key">Mastercoin Property ID (optional)</span>
+              <input id="evm-prop-id" class="peg-input mono" type="number" min="1" step="1" placeholder="e.g. 3" />
+            </label>
+            <div class="proxy-actions">
+              <button id="evm-check-btn" type="submit" class="btn btn-primary">Check Live EVM Reserve</button>
+            </div>
+          </form>
+          <div id="evm-check-out" class="proxy-out" aria-live="polite"></div>
+
+          <details id="peg-launch-details" class="json-box proxy-details">
+            <summary>Launch Your Own Pegged Currency (Self-Serve CLI, Canonical Report &amp; <code>smsc1</code> Privacy Kit)</summary>
+            <form id="peg-launch-form" class="proxy-form" autocomplete="off">
+              <p class="summary-note">
+                100% local &amp; non-custodial: generate a canonical <code>mcpr1_reserve_report_v1</code> JSON, preview the mandatory Trust &amp; Freeze-Risk Disclosure holders will see, and copy the exact <code>mastercoin-issuer</code> + <code>smsc1</code> private-send CLI workflow.
+              </p>
+              <div class="peg-sim-grid">
+                <label class="peg-field">
+                  <span class="kv-key">Mastercoin Network</span>
+                  <select id="launch-network" class="peg-input mono">
+                    <option value="signet">Signet (public testing + smsc1 active)</option>
+                    <option value="mainnet">Mainnet (real Bitcoin L1)</option>
+                  </select>
+                </label>
+                <label class="peg-field">
+                  <span class="kv-key">Backing Currency Model</span>
+                  <select id="launch-model" class="peg-input mono">
+                    <option value="evm_usdc_backed">USD &mdash; EVM USDC (Circle)</option>
+                    <option value="evm_usdt_backed">USD &mdash; EVM USDT (Tether)</option>
+                    <option value="evm_eurc_backed">EUR &mdash; EVM EURC (Circle Euro)</option>
+                    <option value="evm_paxg_backed">Gold &mdash; EVM PAXG (Paxos Gold)</option>
+                    <option value="evm_xaut_backed">Gold &mdash; EVM XAUt (Tether Gold)</option>
+                    <option value="bank_custody_usd">USD &mdash; Bank / T-Bill Custody</option>
+                  </select>
+                </label>
+                <label class="peg-field">
+                  <span class="kv-key">EVM Reserve Chain</span>
+                  <select id="launch-chain" class="peg-input mono">
+                    <option value="42161">Arbitrum One (42161)</option>
+                    <option value="8453">Base (8453)</option>
+                    <option value="10">Optimism (10)</option>
+                    <option value="1">Ethereum Mainnet (1)</option>
+                  </select>
+                </label>
+                <label class="peg-field">
+                  <span class="kv-key">EVM Vault Control</span>
+                  <select id="launch-vault-kind" class="peg-input mono">
+                    <option value="multisig">multisig (Safe / M-of-N)</option>
+                    <option value="immutable_contract">immutable_contract (Lock/Burn)</option>
+                    <option value="circle_xreserve">circle_xreserve (Circle USDCx/EURC)</option>
+                    <option value="eoa_custodian">eoa_custodian (Single Key)</option>
+                  </select>
+                </label>
+                <label class="peg-field">
+                  <span class="kv-key">Public EVM Vault Address (0x&hellip;)</span>
+                  <input id="launch-vault-addr" class="peg-input mono" type="text" value="0x1111111111111111111111111111111111111111" spellcheck="false" />
+                </label>
+                <label class="peg-field">
+                  <span class="kv-key">Mastercoin Property ID</span>
+                  <input id="launch-prop-id" class="peg-input mono" type="number" min="1" step="1" value="8" />
+                </label>
+                <label class="peg-field">
+                  <span class="kv-key">Transparent Token Label (no bare trademarks)</span>
+                  <input id="launch-label" class="peg-input mono" type="text" value="mUSD (Arb USDC-backed)" maxlength="64" spellcheck="false" />
+                </label>
+                <label class="peg-field">
+                  <span class="kv-key">L1 Type 185 Freeze Flag</span>
+                  <select id="launch-l1-freeze" class="peg-input mono">
+                    <option value="true">true (Compliance-compatible L1 freeze)</option>
+                    <option value="false">false (No L1 freeze; upstream EVM freeze still applies)</option>
+                  </select>
+                </label>
+              </div>
+              <div class="mt-md">
+                <button id="peg-launch-btn" type="submit" class="btn btn-primary">Generate Canonical Report &amp; Launch CLI</button>
+              </div>
+              <div id="peg-launch-out" class="mt-md" aria-live="polite"></div>
+            </form>
+          </details>
+
+          <details class="json-box proxy-details">
+            <summary>Verify Published <code>por_attestation.json</code> &amp; <code>reserve_report.json</code></summary>
+            <form id="por-inspect-form" class="proxy-form" autocomplete="off">
+              <label class="peg-field proxy-field">
+                <span class="kv-key">Canonical <code>reserve_report.json</code> (from <code>mastercoin-issuer reserve-report --out</code>)</span>
+                <textarea id="por-rep-input" class="peg-input mono proxy-input" rows="3" placeholder='{"schema":"mcpr1_reserve_report_v1",...}' spellcheck="false"></textarea>
+              </label>
+              <label class="peg-field proxy-field">
+                <span class="kv-key">Signed <code>por_attestation.json</code> (optional, checks SHA-256 binding)</span>
+                <textarea id="por-att-input" class="peg-input mono proxy-input" rows="3" placeholder='{"tag":"MC_ISSUER_POR_V1",...}' spellcheck="false"></textarea>
+              </label>
+              <label class="peg-field proxy-field-last">
+                <span class="kv-key">Anchored Signet TXID (optional, 64 hex)</span>
+                <input id="por-txid-input" class="peg-input mono proxy-input" type="text" placeholder="e982190e..." spellcheck="false" />
+              </label>
+              <button id="por-inspect-btn" type="submit" class="btn btn-secondary">Inspect Disclosure &amp; Binding</button>
+              <div id="por-inspect-out" class="mt-md" aria-live="polite"></div>
+            </form>
+          </details>
+        </div>
+      </div>
+
+      <div id="dex-orderbook-section" class="sheet proxy-sheet">
+        <div class="sheet-head">
+          <div>
+            <h3 class="sheet-title">Live Native Bitcoin L1 DEx &amp; MetaDEx Orderbook (Stablecoin &harr; BTC)</h3>
+          </div>
+          <span class="badge badge-ok">FREEDEX Active (Mainnet &amp; Signet)</span>
+        </div>
+        <div class="sheet-body">
+          <p class="peg-intro">
+            Any Mastercoin pegged currency can be listed directly for <strong>native L1 BTC</strong> via <code>Type 20</code> (<code>build-dex-sell</code>), accepted with <code>Type 22</code> (<code>build-dex-accept</code>), and settled with an Exodus-marked payment (<code>build-dex-pay</code>) &mdash; live on Bitcoin Mainnet since block <code>627,250</code> and Signet genesis. Use a counterparty property ID below for the two-sided <strong>MetaDEx</strong> (<code>Type 25</code>) limit order book.
+          </p>
+          <form id="dex-filter-form" class="peg-sim-grid" autocomplete="off">
+            <label class="peg-field">
+              <span class="kv-key">Property ID (optional, e.g. 3 or 8)</span>
+              <input id="dex-prop-filter" class="peg-input mono" type="number" min="1" step="1" placeholder="All properties" />
+            </label>
+            <label class="peg-field">
+              <span class="kv-key">Counterparty Property ID (optional, MetaDEx pair)</span>
+              <input id="dex-pair-filter" class="peg-input mono" type="number" min="1" step="1" placeholder="e.g. 1 (OMN/MSC)" />
+            </label>
+            <div class="proxy-actions">
+              <button id="dex-refresh-btn" type="submit" class="btn btn-primary">Refresh Live Orderbook</button>
+            </div>
+          </form>
+          <div id="dex-orderbook-out" class="proxy-out" aria-live="polite"></div>
         </div>
       </div>
     </section>
