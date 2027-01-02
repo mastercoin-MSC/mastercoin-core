@@ -320,7 +320,26 @@ fn maker_refund_fixture(confirmations: u64, discover: bool) -> RefundFixture {
         } else if body.contains(r#""method":"getblockhash""#) {
             format!(r#"{{"result":"{bhash}","error":null,"id":"m"}}"#)
         } else if body.contains(r#""method":"getblock""#) {
-            format!(r#"{{"result":{{"tx":["{rtx}"]}},"error":null,"id":"m"}}"#)
+            if body.contains(",2]") {
+                let tx = Transaction::deserialize(&hex::decode(&refund_tx_hex).unwrap()).unwrap();
+                let vin: Vec<String> = tx
+                    .inputs
+                    .iter()
+                    .map(|inp| {
+                        format!(
+                            r#"{{"txid":"{}","vout":{}}}"#,
+                            inp.previous_output.display_txid(),
+                            inp.previous_output.vout
+                        )
+                    })
+                    .collect();
+                format!(
+                    r#"{{"result":{{"tx":[{{"txid":"{rtx}","vin":[{}]}}]}},"error":null,"id":"m"}}"#,
+                    vin.join(",")
+                )
+            } else {
+                format!(r#"{{"result":{{"tx":["{rtx}"]}},"error":null,"id":"m"}}"#)
+            }
         } else if body.contains(r#""method":"getrawtransaction""#) {
             if body.contains(",true") {
                 format!(
@@ -377,6 +396,8 @@ fn maker_refund_fixture(confirmations: u64, discover: bool) -> RefundFixture {
         btc_funding_height: Some(100),
         btc_claim_txid: None,
         btc_refund_txid: None,
+        btc_claim_block_hash: None,
+        btc_refund_block_hash: None,
         btc_claim_dest_spk: Some(dest_spk.clone()),
         btc_refund_dest_spk: Some(dest_spk),
         xmr_lock_address: "55".repeat(47),

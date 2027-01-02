@@ -56,6 +56,8 @@ fn sample_record(
         btc_refund_dest_spk: None,
         btc_claim_txid: None,
         btc_refund_txid: None,
+        btc_claim_block_hash: None,
+        btc_refund_block_hash: None,
         xmr_lock_txid: None,
         xmr_restore_height: None,
         xmr_claim_dest_address: None,
@@ -370,9 +372,31 @@ fn test_msc_high_01_maker_force_refund_falls_back_to_claim_sweep_and_msc_high_02
                         } else if req.contains(r#""getblockhash""#) {
                             format!(r#"{{"result":"{block_hash}","error":null,"id":"1"}}"#)
                         } else if req.contains(r#""getblock""#) {
-                            format!(
-                                r#"{{"result":{{"hash":"{block_hash}","height":{tip_height},"tx":["{spend_txid}"]}},"error":null,"id":"1"}}"#
-                            )
+                            if req.contains(",2]") {
+                                let tx = mastercoin_wire::tx::Transaction::deserialize(
+                                    &hex::decode(&spend_hex).unwrap(),
+                                )
+                                .unwrap();
+                                let vin: Vec<String> = tx
+                                    .inputs
+                                    .iter()
+                                    .map(|inp| {
+                                        format!(
+                                            r#"{{"txid":"{}","vout":{}}}"#,
+                                            inp.previous_output.display_txid(),
+                                            inp.previous_output.vout
+                                        )
+                                    })
+                                    .collect();
+                                format!(
+                                    r#"{{"result":{{"hash":"{block_hash}","height":{tip_height},"tx":[{{"txid":"{spend_txid}","vin":[{}]}}]}},"error":null,"id":"1"}}"#,
+                                    vin.join(",")
+                                )
+                            } else {
+                                format!(
+                                    r#"{{"result":{{"hash":"{block_hash}","height":{tip_height},"tx":["{spend_txid}"]}},"error":null,"id":"1"}}"#
+                                )
+                            }
                         } else if req.contains(r#""getrawtransaction""#) {
                             if req.contains("true") {
                                 format!(
@@ -488,6 +512,8 @@ fn test_msc_high_01_maker_force_refund_falls_back_to_claim_sweep_and_msc_high_02
         btc_refund_dest_spk: Some(refund_dest_spk.clone()),
         btc_claim_txid: None, // Watchtower doesn't know claim txid yet!
         btc_refund_txid: None,
+        btc_claim_block_hash: None,
+        btc_refund_block_hash: None,
         xmr_lock_txid: Some("44".repeat(32)),
         xmr_restore_height: Some(1000),
         xmr_claim_dest_address: Some("5MakerClaimDestAddress".into()),
@@ -578,6 +604,8 @@ fn test_msc_high_01_maker_force_refund_falls_back_to_claim_sweep_and_msc_high_02
         btc_refund_dest_spk: Some(refund_dest_spk),
         btc_claim_txid: None,
         btc_refund_txid: None,
+        btc_claim_block_hash: None,
+        btc_refund_block_hash: None,
         xmr_lock_txid: Some("55".repeat(32)),
         xmr_restore_height: Some(1000),
         xmr_claim_dest_address: None,

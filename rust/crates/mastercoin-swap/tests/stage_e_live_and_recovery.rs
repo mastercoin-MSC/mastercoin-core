@@ -383,6 +383,8 @@ fn test_stage_e_crash_recovery_witness_extraction_xmr_sweep_and_csv_refund() {
         btc_refund_dest_spk: Some(refund_dest_spk),
         btc_claim_txid: None,
         btc_refund_txid: None,
+        btc_claim_block_hash: None,
+        btc_refund_block_hash: None,
         xmr_lock_txid: Some("22".repeat(32)),
         xmr_restore_height: Some(2_271_340),
         xmr_claim_dest_address: Some("5TakerDestAddress".to_string()),
@@ -1033,6 +1035,8 @@ fn test_stage_e_live_regtest_and_stagenet_e2e() {
         btc_refund_dest_spk: Some(refund_dest_spk.clone()),
         btc_claim_txid: None,
         btc_refund_txid: None,
+        btc_claim_block_hash: None,
+        btc_refund_block_hash: None,
         xmr_lock_txid: xmr_funding.as_ref().map(|f| f.txid.clone()),
         xmr_restore_height: xmr_funding.as_ref().map(|f| f.restore_height),
         xmr_claim_dest_address: xmr_primary_addr.clone(),
@@ -1439,7 +1443,29 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
             getblockhash_bg.fetch_add(1, Ordering::SeqCst);
             format!(r#"{{"result":"{bhash_bg}","error":null,"id":1}}"#)
         } else if body.contains("\"getblock\"") {
-            format!(r#"{{"result":{{"tx":["{claim_txid_bg}"]}},"error":null,"id":1}}"#)
+            if body.contains(",2]") {
+                let tx = mastercoin_wire::tx::Transaction::deserialize(
+                    &mastercoin_wire::hex::decode(&claim_hex_bg).expect("valid claim hex"),
+                )
+                .expect("deserialize claim tx");
+                let vin: Vec<String> = tx
+                    .inputs
+                    .iter()
+                    .map(|inp| {
+                        format!(
+                            r#"{{"txid":"{}","vout":{}}}"#,
+                            inp.previous_output.display_txid(),
+                            inp.previous_output.vout
+                        )
+                    })
+                    .collect();
+                format!(
+                    r#"{{"result":{{"tx":[{{"txid":"{claim_txid_bg}","vin":[{}]}}]}},"error":null,"id":1}}"#,
+                    vin.join(",")
+                )
+            } else {
+                format!(r#"{{"result":{{"tx":["{claim_txid_bg}"]}},"error":null,"id":1}}"#)
+            }
         } else if body.contains("\"getrawtransaction\"") {
             // Standard `-txindex=0` check: MUST include `confirm_block_hash` in params!
             if !body.contains(&bhash_bg) {
@@ -1496,6 +1522,8 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
         btc_refund_dest_spk: Some(claim_dest_spk),
         btc_claim_txid: None,
         btc_refund_txid: None,
+        btc_claim_block_hash: None,
+        btc_refund_block_hash: None,
         xmr_lock_txid: Some("ee".repeat(32)),
         xmr_restore_height: Some(100),
         xmr_claim_dest_address: Some("5dest".to_string()),

@@ -1287,6 +1287,8 @@ fn test_use_case_8_adversarial_qa_regressions_e2e() {
         btc_refund_dest_spk: None,
         btc_claim_txid: None,
         btc_refund_txid: None,
+        btc_claim_block_hash: None,
+        btc_refund_block_hash: None,
         xmr_lock_txid: None,
         xmr_restore_height: Some(0),
         xmr_claim_dest_address: None,

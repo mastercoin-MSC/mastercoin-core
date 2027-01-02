@@ -924,6 +924,23 @@ impl Drop for MakerLiveBackend {
 /// on-chain (~20 minutes for 10 Monero blocks) can never be evicted by proposal spam.
 const PROPOSAL_UNFUNDED_TTL: Duration = Duration::from_secs(7_200);
 
+/// Journal phase to persist when a refund presig is registered. A
+/// staged funding transaction already has a `btc_funding_txid` (its
+/// non-malleable SegWit txid is known before broadcast), so
+/// `BtcFunded` must be gated on `btc_funding_broadcast`, never on the
+/// mere presence of the txid: journaling `BtcFunded` for a staged tx
+/// makes crash recovery/watchtower believe BTC is locked on-chain
+/// when nothing has left the wallet.
+fn refund_presig_journal_phase(rec: &MakerSwapRecord) -> SwapPhase {
+    if rec.xmr_lock_txid.is_some() {
+        SwapPhase::XmrFunded
+    } else if rec.btc_funding_broadcast && rec.btc_funding_txid.is_some() {
+        SwapPhase::BtcFunded
+    } else {
+        SwapPhase::Proposed
+    }
+}
+
 #[derive(Clone)]
 struct MakerSwapRecord {
     created_seq: u64,
@@ -1384,6 +1401,8 @@ impl MakerSwapState {
             btc_refund_dest_spk: Some(p2tr_spk_from_xonly(&self.config.refund_xonly)),
             btc_claim_txid: rec.btc_claim_txid.clone(),
             btc_refund_txid: None,
+            btc_claim_block_hash: None,
+            btc_refund_block_hash: None,
             xmr_lock_txid: rec.xmr_lock_txid.clone(),
             xmr_restore_height: rec.xmr_restore_height,
             xmr_claim_dest_address: live.xmr_claim_dest_address.clone(),
@@ -2550,13 +2569,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
         }
         rec.refund_presig = Some(refund_presig);
         let rec_clone = rec.clone();
-        let phase = if rec_clone.xmr_lock_txid.is_some() {
-            SwapPhase::XmrFunded
-        } else if rec_clone.btc_funding_txid.is_some() {
-            SwapPhase::BtcFunded
-        } else {
-            SwapPhase::Proposed
-        };
+        let phase = refund_presig_journal_phase(&rec_clone);
         if let Err(e) = st.persist_record(&swap_id, &rec_clone, phase) {
             write_error(stream, "500 Internal Server Error", &format!("journal save failed: {e}"));
             return;
@@ -5417,6 +5430,8 @@ impl TakerSwapClient {
             btc_refund_dest_spk: Some(maker_refund_dest_spk),
             btc_claim_txid: None,
             btc_refund_txid: None,
+            btc_claim_block_hash: None,
+            btc_refund_block_hash: None,
             xmr_lock_txid: None,
             xmr_restore_height: None,
             xmr_claim_dest_address: None,
@@ -6222,5 +6237,88 @@ mod auth_gate_tests {
         assert!(!bind_addr_is_loopback("0.0.0.0:0"));
         assert!(!bind_addr_is_loopback("192.168.1.5:18800"));
         assert!(!bind_addr_is_loopback("maker.example:18800"));
+    }
+}
+
+mod refund_presig_phase_tests {
+    use super::{refund_presig_journal_phase, MakerSwapRecord};
+    use crate::journal::SwapPhase;
+    use crate::secp340::Bip340AdaptorPreSig;
+
+    fn test_record() -> MakerSwapRecord {
+        MakerSwapRecord {
+            created_seq: 1,
+            participant_token_hash: None,
+            created_at: std::time::Instant::now(),
+            t_secp: [0u8; 33],
+            t_ed: [0u8; 32],
+            claim_sighash: [0u8; 32],
+            btc_p2tr_address: String::new(),
+            btc_output_xonly: [0u8; 32],
+            xmr_lock_spend_pk: [0u8; 32],
+            maker_xmr_spend_pk: [0u8; 32],
+            maker_xmr_spend_share_le: [0u8; 32],
+            xmr_lock_address: String::new(),
+            xmr_lock_view_pk: [0u8; 32],
+            btc_internal_xonly: [0u8; 32],
+            agg_internal_claim: true,
+            presig: Bip340AdaptorPreSig {
+                r_compressed: [0u8; 33],
+                s_hat: [0u8; 32],
+                negated_t: false,
+            },
+            taker_refund_xonly: None,
+            refund_presig: None,
+            taker_msc1_address: None,
+            shielded_lock_in_progress: false,
+            shielded_swap_id: None,
+            shielded_expected_pool_id: None,
+            shielded_refund_epoch: None,
+            claimed: false,
+            extracted_ed_verified: false,
+            btc_fund_in_progress: false,
+            live_claim_presig_issued: false,
+            btc_claim_dest_spk: None,
+            btc_claim_fee_sats: None,
+            staged_btc_funding_raw_hex: None,
+            btc_funding_broadcast: false,
+            btc_funding_txid: None,
+            btc_funding_vout: None,
+            btc_funding_height: None,
+            btc_claim_txid: None,
+            xmr_lock_txid: None,
+            xmr_restore_height: None,
+            xmr_sweep_txid: None,
+            adaptor_secret_be: None,
+        }
+    }
+
+    #[test]
+    fn staged_funding_txid_alone_is_not_btc_funded() {
+        // `prepare_btc_funding` state: txid known, raw tx staged,
+        // nothing broadcast. Journaling BtcFunded here was the bug.
+        let mut rec = test_record();
+        rec.btc_funding_txid = Some("ab".repeat(32));
+        rec.btc_funding_vout = Some(0);
+        rec.staged_btc_funding_raw_hex = Some("deadbeef".to_string());
+        rec.btc_funding_broadcast = false;
+        assert_eq!(refund_presig_journal_phase(&rec), SwapPhase::Proposed);
+    }
+
+    #[test]
+    fn broadcast_funding_is_btc_funded_and_xmr_wins() {
+        let mut rec = test_record();
+        rec.btc_funding_txid = Some("ab".repeat(32));
+        rec.btc_funding_broadcast = true;
+        assert_eq!(refund_presig_journal_phase(&rec), SwapPhase::BtcFunded);
+        rec.xmr_lock_txid = Some("cd".repeat(32));
+        assert_eq!(refund_presig_journal_phase(&rec), SwapPhase::XmrFunded);
+    }
+
+    #[test]
+    fn broadcast_flag_without_txid_is_not_btc_funded() {
+        let mut rec = test_record();
+        rec.btc_funding_broadcast = true;
+        assert_eq!(refund_presig_journal_phase(&rec), SwapPhase::Proposed);
     }
 }
