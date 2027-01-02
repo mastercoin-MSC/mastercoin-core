@@ -150,6 +150,7 @@
           <div class="alert alert-warn">
             <strong>Honest caveat:</strong> Mainnet addresses (<code>bc1...</code>, <code>1...</code>, <code>3...</code>) are refused here.
             Direct-to-vault peg-ins and rotated vaults can exit immediately after CLTV with zero operators.
+            <strong>Pinning defense (BIP-125 Rule 3):</strong> exit unilaterally to your own cold address first (not a third-party exchange) so no third party can pin output 0 before confirmation.
           </div>
           <div id="exit-error" class="alert alert-err hidden" role="alert"></div>
         </div>

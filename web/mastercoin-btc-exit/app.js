@@ -58,12 +58,24 @@ function renderAudit(audit) {
   }
 }
 
+function parseStrictUint(raw, label) {
+  const s = String(raw ?? "").trim();
+  if (!/^\d+$/.test(s)) {
+    throw new Error(`${label} must be a non-negative integer`);
+  }
+  const n = Number(s);
+  if (!Number.isSafeInteger(n)) {
+    throw new Error(`${label} is out of range`);
+  }
+  return n;
+}
+
 function renderExitPlan() {
   if (!currentVault) return;
   const dest = document.getElementById("input-dest")?.value || "";
-  const feeRate = parseInt(document.getElementById("input-fee-rate")?.value || "1", 10);
-  const rbfRate = parseInt(document.getElementById("input-rbf-rate")?.value || "4", 10);
   try {
+    const feeRate = parseStrictUint(document.getElementById("input-fee-rate")?.value, "Initial fee rate");
+    const rbfRate = parseStrictUint(document.getElementById("input-rbf-rate")?.value, "BIP-125 RBF fee rate");
     const initial = planUnilateralExit({
       denominationSats: currentVault.denominationSats,
       feeRateSatPerVb: feeRate,
@@ -115,14 +127,14 @@ function renderExitPlan() {
 
 function rebuildVault() {
   const seedHex = document.getElementById("input-seed")?.value || DEMO_SEED;
-  const index = parseInt(document.getElementById("input-index")?.value || "0", 10);
-  const denom = parseInt(document.getElementById("input-denom")?.value || "100000", 10);
-  const fundingHeight = parseInt(document.getElementById("input-height")?.value || "337812", 10);
-  const cltvDelay = parseInt(
-    document.getElementById("input-cltv-delay")?.value || String(SIGNET_REHEARSAL_CLTV_DELAY),
-    10,
-  );
   try {
+    const index = parseStrictUint(document.getElementById("input-index")?.value, "Vault index");
+    const denom = parseStrictUint(document.getElementById("input-denom")?.value, "Denomination");
+    const fundingHeight = parseStrictUint(document.getElementById("input-height")?.value, "Funding height");
+    const cltvDelay = parseStrictUint(
+      document.getElementById("input-cltv-delay")?.value ?? String(SIGNET_REHEARSAL_CLTV_DELAY),
+      "CLTV delay",
+    );
     currentVault = buildRehearsalVault({
       network: "signet",
       seedHex,

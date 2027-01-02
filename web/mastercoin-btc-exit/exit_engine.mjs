@@ -810,7 +810,30 @@ export function formatCliCommand({
   cltvDelayBlocks = SIGNET_REHEARSAL_CLTV_DELAY,
 }) {
   const normalizedNetwork = normalizeRehearsalNetwork(network);
-  const safeQuorum = quorumHexList.join(",");
+  if (
+    !Array.isArray(quorumHexList) ||
+    quorumHexList.length !== 3 ||
+    !quorumHexList.every((pk) => typeof pk === "string" && /^[0-9a-f]{66}$/i.test(pk))
+  ) {
+    throw new Error("quorumHexList must contain exactly 3 66-hex compressed pubkeys");
+  }
+  const destCheck = validateDestinationAddress(destinationAddress, normalizedNetwork);
+  if (!destCheck.valid) {
+    throw new Error(`Invalid destinationAddress for CLI command: ${destCheck.reason}`);
+  }
+  for (const [label, val] of [
+    ["atHeight", atHeight],
+    ["feeRate", feeRate],
+    ["cltvDelayBlocks", cltvDelayBlocks],
+  ]) {
+    if (!Number.isSafeInteger(val) || val <= 0) {
+      throw new Error(`${label} must be a positive safe integer`);
+    }
+  }
+  if (rbfFeeRate !== undefined && (!Number.isSafeInteger(rbfFeeRate) || rbfFeeRate < 0)) {
+    throw new Error("rbfFeeRate must be a non-negative safe integer");
+  }
+  const safeQuorum = quorumHexList.map((pk) => pk.toLowerCase()).join(",");
   const rbfFlag = rbfFeeRate > feeRate ? ` --rbf-fee-rate ${rbfFeeRate}` : "";
   return [
     `mastercoin-shielded-exit exit-recover \\`,
@@ -818,7 +841,7 @@ export function formatCliCommand({
     `  --seed-file ./my-signet-seed.hex \\`,
     `  --quorum ${safeQuorum} \\`,
     `  --utxos-file ./signet-vault-utxos.json \\`,
-    `  --payout-address ${destinationAddress} \\`,
+    `  --payout-address ${destCheck.address} \\`,
     `  --at-height ${atHeight} \\`,
     `  --fee-rate ${feeRate}${rbfFlag} \\`,
     `  --cltv-delays ${cltvDelayBlocks},26208`,

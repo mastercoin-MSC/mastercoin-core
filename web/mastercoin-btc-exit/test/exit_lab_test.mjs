@@ -271,4 +271,55 @@ test("strict CSP, zero external CDNs, Sapphire Teal tokens, and safe DOM renderi
   assert.match(css, /\.finality-meta\b/);
   assert.match(css, /\.finality-summary\b/);
   assert.match(css, /\.finality-c4\b/);
+  assert.match(js, /function parseStrictUint/);
+  assert.doesNotMatch(js, /\bparseInt\s*\(/);
+});
+
+test("formatCliCommand rejects shell injection and malformed inputs", () => {
+  assert.throws(
+    () =>
+      formatCliCommand({
+        network: "signet",
+        quorumHexList: GOLDEN.quorum,
+        destinationAddress: "tb1qdf3mjfsy9z2rjdn3p3szrcfwjg5w2k3ctxjxst; rm -rf /",
+        atHeight: 337_818,
+        feeRate: 1,
+        rbfFeeRate: 4,
+      }),
+    /Invalid destinationAddress/,
+  );
+  assert.throws(
+    () =>
+      formatCliCommand({
+        network: "signet",
+        quorumHexList: ["bad", GOLDEN.quorum[1], GOLDEN.quorum[2]],
+        destinationAddress: "tb1qdf3mjfsy9z2rjdn3p3szrcfwjg5w2k3ctxjxst",
+        atHeight: 337_818,
+        feeRate: 1,
+        rbfFeeRate: 4,
+      }),
+    /66-hex/,
+  );
+  assert.throws(
+    () =>
+      formatCliCommand({
+        network: "signet",
+        quorumHexList: GOLDEN.quorum,
+        destinationAddress: "tb1qdf3mjfsy9z2rjdn3p3szrcfwjg5w2k3ctxjxst",
+        atHeight: 337_818,
+        feeRate: 0,
+        rbfFeeRate: 4,
+      }),
+    /positive safe integer/,
+  );
+  const cmd = formatCliCommand({
+    network: "signet",
+    quorumHexList: GOLDEN.quorum,
+    destinationAddress: "tb1qdf3mjfsy9z2rjdn3p3szrcfwjg5w2k3ctxjxst",
+    atHeight: 337_818,
+    feeRate: 1,
+    rbfFeeRate: 4,
+  });
+  assert.match(cmd, /--payout-address tb1qdf3mjfsy9z2rjdn3p3szrcfwjg5w2k3ctxjxst/);
+  assert.match(cmd, /--rbf-fee-rate 4/);
 });
