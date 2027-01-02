@@ -767,12 +767,12 @@ pub fn script_dust_limit_sats(script_pubkey: &[u8]) -> u64 {
 ///   `"omni" || 16-byte version-0 Type-0 SimpleSend` matching `property_id`
 ///   and `amount`);
 /// - exactly one output paying `descriptor.lock_script_pubkey`
-///   (`>= script_dust_limit_sats`, i.e. `540` sats for P2SH), which MUST be
-///   the highest-`vout` spendable non-`OP_RETURN` output (so any BTC change
-///   output strictly precedes it, matching both `build_simple_send` and
-///   `omni_send` / `CreateFundedTransaction`);
-/// - at most one BTC change output, which if present MUST precede `lock_vout`
-///   and pay `sender_script_pubkey` (`!= descriptor.lock_script_pubkey`);
+///   (`>= script_dust_limit_sats`, i.e. `540` sats for P2SH);
+/// - at most one BTC change output, which if present MUST pay
+///   `sender_script_pubkey` (`!= descriptor.lock_script_pubkey`, accepting both
+///   `build_simple_send` ordering and all `3! = 6` shuffled output permutations
+///   emitted by `omni_send` / `CreateFundedTransaction`, while rejecting any
+///   third-party output);
 /// - `identify_omni_class_c_reference_vout` uniquely resolves to `expected_lock_vout`.
 pub fn validate_lock_tx(
     tx: &Transaction,
@@ -921,11 +921,6 @@ pub fn validate_lock_tx(
         let change_idx = (0..3)
             .find(|&i| i != op_ret_idx && i != lock_idx)
             .expect("third index exists");
-        if change_idx >= lock_idx {
-            return Err(OutputAssetError::InvalidLockShape(format!(
-                "BTC change output (vout {change_idx}) must precede derived lock output (vout {lock_idx})"
-            )));
-        }
         let change_out = &tx.outputs[change_idx];
         if change_out.value == 0 || change_out.script_pubkey != sender_script_pubkey {
             return Err(OutputAssetError::InvalidLockShape(
@@ -1917,44 +1912,50 @@ mod tests {
         )
         .unwrap();
 
-        // Ambiguous reversed lock shape (change placed AFTER lock output) must fail!
-        let mut reversed_lock = lock_tx.clone();
-        reversed_lock.outputs.swap(1, 2);
-        assert!(validate_lock_tx(
-            &reversed_lock,
-            &desc,
-            1,
-            1,
-            250_000_000,
-            &sender_addr.script_pubkey()
-        )
-        .is_err());
-
-        // `omni_send` (`CreateFundedTransaction`) places `sender_change` at vout 0 and
-        // shuffles `[OP_RETURN, lock]`, producing `[sender_change (0), lock (1), OP_RETURN (2)]`
-        // half the time (where `lock` is still the highest-vout spendable non-OP_RETURN output):
-        let omni_send_shuffled = Transaction {
-            outputs: vec![
-                lock_tx.outputs[1].clone(), // sender_change (vout 0)
-                lock_tx.outputs[2].clone(), // lock (vout 1)
-                lock_tx.outputs[0].clone(), // OP_RETURN (vout 2)
-            ],
-            ..lock_tx.clone()
-        };
-        validate_lock_tx(
-            &omni_send_shuffled,
-            &desc,
-            1,
-            1,
-            250_000_000,
-            &sender_addr.script_pubkey(),
-        )
-        .unwrap();
+        // `omni_send` (`CreateFundedTransaction` -> Bitcoin Core `CreateTransaction`)
+        // randomly shuffles `(OP_RETURN, sender_change, lock)` across all `3! = 6`
+        // permutations; because `sender_change != lock`, Omni Core's `changeRemoved`
+        // Class C rule unambiguously resolves `lock` in every permutation:
+        let orig = [
+            lock_tx.outputs[0].clone(), // OP_RETURN
+            lock_tx.outputs[1].clone(), // sender_change
+            lock_tx.outputs[2].clone(), // lock
+        ];
+        for perm in [
+            [0usize, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let perm_lock_vout = perm.iter().position(|&x| x == 2).unwrap() as u32;
+            let perm_tx = Transaction {
+                outputs: vec![
+                    orig[perm[0]].clone(),
+                    orig[perm[1]].clone(),
+                    orig[perm[2]].clone(),
+                ],
+                ..lock_tx.clone()
+            };
+            validate_lock_tx(
+                &perm_tx,
+                &desc,
+                perm_lock_vout,
+                1,
+                250_000_000,
+                &sender_addr.script_pubkey(),
+            )
+            .unwrap();
+        }
 
         // `omni_send` funds 23-byte P2SH reference outputs at Bitcoin Core's P2SH dust
         // floor (`540` sat at 3,000 sat/kvB); `540` sat MUST pass while `539` sat MUST fail:
         assert_eq!(script_dust_limit_sats(&desc.lock_script_pubkey), 540);
-        let mut omni_send_540 = omni_send_shuffled.clone();
+        let mut omni_send_540 = Transaction {
+            outputs: vec![orig[1].clone(), orig[2].clone(), orig[0].clone()],
+            ..lock_tx.clone()
+        };
         omni_send_540.outputs[1].value = 540;
         validate_lock_tx(
             &omni_send_540,
@@ -1976,19 +1977,13 @@ mod tests {
         )
         .is_err());
 
-        // Conversely `[lock (0), sender_change (1), OP_RETURN (2)]` (change after lock) MUST fail:
-        let bad_shuffled = Transaction {
-            outputs: vec![
-                lock_tx.outputs[2].clone(), // lock (vout 0)
-                lock_tx.outputs[1].clone(), // sender_change (vout 1)
-                lock_tx.outputs[0].clone(), // OP_RETURN (vout 2)
-            ],
-            ..lock_tx.clone()
-        };
+        // Ambiguous third-party output (paying `bob_spk != sender_spk`) MUST fail!
+        let mut ambiguous_third_party = lock_tx.clone();
+        ambiguous_third_party.outputs[1].script_pubkey = bob_spk.clone();
         assert!(validate_lock_tx(
-            &bad_shuffled,
+            &ambiguous_third_party,
             &desc,
-            0,
+            2,
             1,
             250_000_000,
             &sender_addr.script_pubkey(),
