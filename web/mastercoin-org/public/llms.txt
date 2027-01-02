@@ -20,7 +20,7 @@
 - [Live Network Status](https://mastercoin.org/status.html): Signet node sync, shielded supply, and faucet balance
 - [Web Wallet (Signet Preview)](https://wallet.mastercoin.org/): Self-custodial WASM PWA with isolated mainnet lookup at `/lookup.html`
 - [Signet Verifier](https://signet.mastercoin.org/): Read-only explorer for Class C, QSB spends, and MCPT proofs ([API](https://signet-api.mastercoin.org/summary))
-- [Signet Faucet](https://faucet.mastercoin.org/): Free test sats for `tb1...` addresses and community refill instructions ([API](https://faucet.mastercoin.org/status))
+- [Signet Faucet](https://signet.mastercoin.org/faucet): Free test sats for `tb1...` addresses and community refill instructions ([API](https://signet.mastercoin.org/faucet/status))
 - [Record Vault Demo](https://records-demo.mastercoin.org/): Client-side encrypted attestations anchored via OpenTimestamps and Signet Class C
 - [Integrate in 5 Minutes](https://mastercoin.org/integrate.html): Omni RPCs, verified checkpoint, zero-dep Rust indexer
 - [Contribute](https://mastercoin.org/contribute.html): Testing, code/consensus review, audits, and sponsorship

@@ -677,5 +677,108 @@ class TestFaucetAndFaviconHtml(unittest.TestCase):
         self.assertNotIn("style=", self.v.UI_HTML)
 
 
+class TestFaucetUnderSignetRoutes(unittest.TestCase):
+    """Smoke tests: faucet served at /faucet on the signet (ui) host, old root paths kept on the faucet host."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.v = _load_verifier()
+
+    def _dispatch(self, role, method, path, body=b"", headers=None):
+        # Drive ApiHandler routing without a socket (sandboxes may forbid listen()).
+        import io
+
+        handler = object.__new__(self.v.ApiHandler)
+        handler.role = role
+        handler.command = method
+        handler.path = path
+        handler.headers = dict(headers or {})
+        handler.client_address = ("127.0.0.1", 0)
+        handler.rfile = io.BytesIO(body)
+        captured = {}
+
+        def fake_send(code, payload, ctype="application/json", extra=None):
+            if isinstance(payload, (dict, list)):
+                payload = self.v.json_bytes(payload).decode()
+            elif isinstance(payload, bytes):
+                payload = payload.decode("utf-8", "replace")
+            captured.update(status=code, body=payload, ctype=ctype)
+
+        handler._send = fake_send
+        if method == "GET":
+            handler.do_GET()
+        else:
+            handler.do_POST()
+        return captured["status"], captured["body"]
+
+    def test_smoke_faucet_route_renders_with_prefill(self) -> None:
+        from unittest import mock
+
+        addr = "tb1qprefilltest0000000000000000000000000"
+        with mock.patch.object(
+            self.v,
+            "faucet_status",
+            return_value={"available": True, "wallet_balance_sats": 10_000_000, "refill_address": None},
+        ):
+            status, doc = self._dispatch("ui", "GET", "/faucet?address=" + addr)
+            self.assertEqual(status, 200)
+            self.assertIn('value="' + addr + '"', doc)
+            self.assertIn('action="/faucet/claim"', doc)
+            self.assertIn('id="refill"', doc)
+            self.assertIn('href="#refill"', doc)
+            self.assertIn('<link rel="canonical" href="https://signet.mastercoin.org/faucet">', doc)
+            self.assertIn('og:url" content="https://signet.mastercoin.org/faucet"', doc)
+            self.assertIn('og:image" content="https://mastercoin.org/og/faucet.png"', doc)
+            self.assertNotIn("faucet.mastercoin.org", doc)
+
+            status, body = self._dispatch("ui", "GET", "/faucet/status")
+            self.assertEqual(status, 200)
+            self.assertIn('"available": true', body)
+
+    def test_old_root_paths_still_work_on_faucet_host(self) -> None:
+        from unittest import mock
+
+        with mock.patch.object(
+            self.v,
+            "faucet_status",
+            return_value={"available": True, "wallet_balance_sats": 10_000_000, "refill_address": None},
+        ):
+            status, doc = self._dispatch("faucet", "GET", "/?address=tb1qroot000000000000000000000000000000")
+            self.assertEqual(status, 200)
+            self.assertIn('action="/claim"', doc)
+            status, body = self._dispatch("faucet", "GET", "/status")
+            self.assertEqual(status, 200)
+            self.assertIn('"available": true', body)
+            status, doc2 = self._dispatch("faucet", "GET", "/faucet")
+            self.assertEqual(status, 200)
+            self.assertIn('action="/faucet/claim"', doc2)
+            status, body = self._dispatch("faucet", "GET", "/faucet/status")
+            self.assertEqual(status, 200)
+            self.assertIn('"available": true', body)
+
+    def test_claim_posts_under_faucet_and_root(self) -> None:
+        import json as _json
+        from unittest import mock
+
+        ok = (200, {"ok": True, "txid": "b" * 64, "amount_sats": 50000,
+                    "address": "tb1qclaim00000000000000000000000000000",
+                    "explorer": "https://signet.mastercoin.org/#/tx/" + "b" * 64})
+        with mock.patch.object(self.v, "faucet_claim", return_value=ok) as m_claim, \
+             mock.patch.object(
+                 self.v,
+                 "faucet_status",
+                 return_value={"available": True, "wallet_balance_sats": 10_000_000, "refill_address": None},
+             ):
+            payload = _json.dumps({"address": "tb1qclaim00000000000000000000000000000"}).encode()
+            for role, path in (("ui", "/faucet/claim"), ("faucet", "/faucet/claim"), ("faucet", "/claim")):
+                status, body = self._dispatch(
+                    role, "POST", path, body=payload,
+                    headers={"Content-Type": "application/json", "Content-Length": str(len(payload))},
+                )
+                self.assertEqual(status, 200)
+                self.assertIn('"ok": true', body)
+            self.assertEqual(m_claim.call_count, 3)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -8,7 +8,7 @@
   <meta name="theme-color" content="#005b99" />
   <meta name="color-scheme" content="light dark" />
   <meta name="referrer" content="no-referrer" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self' https://signet-api.mastercoin.org https://faucet.mastercoin.org; object-src 'none'; base-uri 'none'; form-action 'none'" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self' https://signet-api.mastercoin.org https://signet.mastercoin.org/faucet; object-src 'none'; base-uri 'none'; form-action 'none'" />
   <script src="/theme-init.js"></script>
   <link rel="canonical" href="https://mastercoin.org/status.html" />
   <meta property="og:type" content="website" />
@@ -75,7 +75,7 @@
       <a href="/status.html">Live Status</a>
       <span class="mobile-drawer-sep">Apps &amp; Live Networks</span>
       <a href="https://wallet.mastercoin.org/">Web Wallet →</a>
-      <a href="https://faucet.mastercoin.org/">Signet Faucet →</a>
+      <a href="https://signet.mastercoin.org/faucet">Signet Faucet →</a>
       <a href="https://signet.mastercoin.org/">Signet Verifier →</a>
       <a href="https://records-demo.mastercoin.org/">Record Vault Demo →</a>
     </div>
@@ -91,7 +91,7 @@
         </p>
         <div class="dl-actions">
           <a class="btn btn-primary" href="https://signet.mastercoin.org/">Open Signet Verifier</a>
-          <a class="btn btn-ghost" href="https://faucet.mastercoin.org/">Open Signet Faucet</a>
+          <a class="btn btn-ghost" href="https://signet.mastercoin.org/faucet">Open Signet Faucet</a>
           <button type="button" class="btn btn-ghost" id="st-refresh">Refresh</button>
           <a class="btn btn-ghost" href="https://signet-api.mastercoin.org/summary" target="_blank" rel="noopener">Raw JSON →</a>
         </div>
@@ -111,12 +111,12 @@
         <div class="faucet-status-panel" id="faucet-health">
           <div class="faucet-status-head">
             <div>
-              <p class="kicker">Public Signet Faucet · faucet.mastercoin.org/status</p>
+              <p class="kicker">Public Signet Faucet · signet.mastercoin.org/faucet/status</p>
               <h2>Signet Faucet Health</h2>
             </div>
             <div class="faucet-refill-actions">
-              <a class="btn btn-primary" href="https://faucet.mastercoin.org/">Claim test sats →</a>
-              <a class="btn btn-ghost" href="https://faucet.mastercoin.org/#refill">Refill instructions →</a>
+              <a class="btn btn-primary" href="https://signet.mastercoin.org/faucet">Claim test sats →</a>
+              <a class="btn btn-ghost" href="https://signet.mastercoin.org/faucet#refill">Refill instructions →</a>
             </div>
           </div>
           <div class="status-kpis">
@@ -131,7 +131,7 @@
               <button type="button" class="btn btn-ghost" id="ft-copy-refill" disabled>Copy address</button>
             </div>
           </div>
-          <p class="footer-copy" id="ft-note">Querying <code>https://faucet.mastercoin.org/status</code>…</p>
+          <p class="footer-copy" id="ft-note">Querying <code>https://signet.mastercoin.org/faucet/status</code>…</p>
         </div>
       </div>
     </section>
@@ -167,7 +167,7 @@
               <tr><td><strong>Web Wallet</strong></td><td>Signet / Preview</td><td><a href="https://wallet.mastercoin.org/"><code>wallet.mastercoin.org</code></a></td><td>Self-custodial WASM PWA with isolated mainnet lookup at <code>/lookup.html</code>.</td></tr>
               <tr><td><strong>Signet Verifier</strong></td><td>Public Signet</td><td><a href="https://signet.mastercoin.org/"><code>signet.mastercoin.org</code></a></td><td>Read-only explorer for Class C, QSB spends, and shielded MCPT proofs.</td></tr>
               <tr><td><strong>Signet API</strong></td><td>Public Signet</td><td><a href="https://signet-api.mastercoin.org/summary" target="_blank" rel="noopener"><code>signet-api.mastercoin.org</code></a></td><td>Read-only JSON telemetry and transaction verification backend.</td></tr>
-              <tr><td><strong>Signet Faucet</strong></td><td>Public Signet</td><td><a href="https://faucet.mastercoin.org/"><code>faucet.mastercoin.org</code></a></td><td>Free Signet test sats for <code>tb1…</code> addresses (zero real value).</td></tr>
+              <tr><td><strong>Signet Faucet</strong></td><td>Public Signet</td><td><a href="https://signet.mastercoin.org/faucet"><code>signet.mastercoin.org/faucet</code></a></td><td>Free Signet test sats for <code>tb1…</code> addresses (zero real value).</td></tr>
               <tr><td><strong>Records Demo</strong></td><td>Browser / Signet</td><td><a href="https://records-demo.mastercoin.org/"><code>records-demo.mastercoin.org</code></a></td><td>Concept demo of Bitcoin-anchored receipts, escrow, and selective proofs.</td></tr>
             </tbody>
           </table>
@@ -217,7 +217,7 @@
             <h4>Live Apps</h4>
             <a href="https://wallet.mastercoin.org/">Web Wallet</a>
             <a href="https://signet.mastercoin.org/">Signet Verifier</a>
-            <a href="https://faucet.mastercoin.org/">Signet Faucet</a>
+            <a href="https://signet.mastercoin.org/faucet">Signet Faucet</a>
             <a href="https://records-demo.mastercoin.org/">Records Demo</a>
             <a href="/updates/feed.xml">Atom Feed</a>
           </div>

@@ -387,5 +387,5 @@ test("wow-upgrade assets, telemetry, local SHA verifier, same-tab doors, and dri
   }
   const statusJs = fs.readFileSync(path.join(PUBLIC_DIR, "status.js"), "utf8");
   assert.doesNotMatch(statusJs, /\.innerHTML\s*=/, "status.js must not use innerHTML");
-  assert.ok(statusJs.includes("faucet.mastercoin.org/status"), "status.js must poll faucet status");
+  assert.ok(statusJs.includes("signet.mastercoin.org/faucet/status"), "status.js must poll faucet status");
 });

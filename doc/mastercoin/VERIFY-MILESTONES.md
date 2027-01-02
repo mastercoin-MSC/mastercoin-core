@@ -4,7 +4,7 @@ One self-contained, zero-dependency (Python 3.9+ stdlib) verification pack so an
 
 1. **#30 — BTC ↔ XMR Atomic Swap** (Public Bitcoin Signet ↔ Monero Stagenet proof + local zero-dep Rust swap E2E suite)
 2. **#65 — Mainnet & Signet BTC-only QSB Spend** (Confirmed Bitcoin Mainnet `bits80` spend in block `981,797` + Public Bitcoin Signet `rehearsal56` spend in block `336,864`, plus Gate 2 security-math derivation)
-3. **#751 — Shielded Quantum-Safe Mastercoin Transfer** (Wraps [SIGNET-PQ-TRY-IT.md](SIGNET-PQ-TRY-IT.md) / `contrib/mastercoin/tools/signet_pq_try_it.py` against `https://signet.mastercoin.org/` and `https://faucet.mastercoin.org/`)
+3. **#751 — Shielded Quantum-Safe Mastercoin Transfer** (Wraps [SIGNET-PQ-TRY-IT.md](SIGNET-PQ-TRY-IT.md) / `contrib/mastercoin/tools/signet_pq_try_it.py` against `https://signet.mastercoin.org/` and `https://signet.mastercoin.org/faucet`)
 
 ---
 
@@ -35,7 +35,7 @@ python3 contrib/mastercoin/tools/verify_milestones.py --live --with-cargo
 
 ## macOS Prerequisites (System Python vs Homebrew Python)
 
-macOS system Python (`/usr/bin/python3`, Python 3.9) links against **LibreSSL 2.8.3**, whose TLS stack predates modern TLS 1.3 and fails with `TLSv1_ALERT_PROTOCOL_VERSION` against `https://faucet.mastercoin.org/` and `https://signet.mastercoin.org/`. Homebrew Python (OpenSSL) works fine.
+macOS system Python (`/usr/bin/python3`, Python 3.9) links against **LibreSSL 2.8.3**, whose TLS stack predates modern TLS 1.3 and fails with `TLSv1_ALERT_PROTOCOL_VERSION` against `https://signet.mastercoin.org/faucet` and `https://signet.mastercoin.org/`. Homebrew Python (OpenSSL) works fine.
 
 `verify_milestones.py` handles this automatically: when `urllib` fails with an SSL/TLS error — or when `ssl.OPENSSL_VERSION` is LibreSSL < 3.x — it retries via system `/usr/bin/curl` (Apple SecureTransport, modern TLS), so `--live` works out-of-the-box with no extra setup. If both paths fail it prints an actionable hint. As an alternative you can install Homebrew Python (`brew install python`) and rerun with that `python3`.
 
@@ -45,7 +45,7 @@ macOS system Python (`/usr/bin/python3`, Python 3.9) links against **LibreSSL 2.
 
 | Architecture Layer | Role | Security / Cost Profile | Live Status |
 | --- | --- | --- | --- |
-| **Native Mastercoin-Layer PQ** (`MCQR` hash-only L1 recovery + Plonky3 STARK shielded pool `smscp1...` / Hybrid-PQ `tmsc1...`) | **Everyday workhorse** — private, post-quantum transfers inside the Mastercoin layer | Seconds on CPU (sub-second in `--release`), **zero GPU grinding**, ordinary Bitcoin fee | **Live on Public Bitcoin Signet** ([signet.mastercoin.org](https://signet.mastercoin.org/), [faucet.mastercoin.org](https://faucet.mastercoin.org/)); **OFF on Mainnet** (`NEVER_ACTIVATED_BLOCK`, gated on #306) |
+| **Native Mastercoin-Layer PQ** (`MCQR` hash-only L1 recovery + Plonky3 STARK shielded pool `smscp1...` / Hybrid-PQ `tmsc1...`) | **Everyday workhorse** — private, post-quantum transfers inside the Mastercoin layer | Seconds on CPU (sub-second in `--release`), **zero GPU grinding**, ordinary Bitcoin fee | **Live on Public Bitcoin Signet** ([signet.mastercoin.org](https://signet.mastercoin.org/), [signet.mastercoin.org/faucet](https://signet.mastercoin.org/faucet)); **OFF on Mainnet** (`NEVER_ACTIVATED_BLOCK`, gated on #306) |
 | **QSB / PQSB-SegWit / PQB (#65)** (`3...` / `2...` P2SH-P2WSH) | **Bitcoin L1 UTXO vault complement** — protects raw L1 UTXOs behind a hash-based Bitcoin Script | Hash-grinding applies **only** at the L1 vault boundary. Mainnet #65 used **`bits80`**: **~80 bits classical in-flight** during the mempool window (~40-bit Grover query bound) and **~150 bits** (`153.29` bits) **at rest**. Config A QSB remains the higher-assurance treasury line. | **Confirmed on Bitcoin Mainnet** (block `981,797`) and **Public Bitcoin Signet** (block `336,864`) |
 | **Trustless BTC ↔ XMR Atomic Swaps (#30)** (`mastercoin-swap`) | **Zero-custodian cross-chain settlement** via BIP-340 Schnorr adaptors + 128-round `secp256k1 ↔ ed25519` DLEQ + BIP-68 CSV refund | Zero external `crates.io` dependencies; standard Taproot key-path claim + script-path timeout refund | **Verified & CLOSED** on Public Bitcoin Signet ↔ Monero Stagenet and Regtest ↔ Stagenet (PR #232) |
 
@@ -87,7 +87,7 @@ macOS system Python (`/usr/bin/python3`, Python 3.9) links against **LibreSSL 2.
 ### Milestone #751 — Shielded Quantum-Safe Mastercoin Transfer (Signet Rehearsal)
 
 - **Wraps `contrib/mastercoin/tools/signet_pq_try_it.py` (PR #867):**
-  - **Live checks (`--live`):** Read-only reachability check on **https://faucet.mastercoin.org/** (never auto-claims) + live consensus verification against **https://signet.mastercoin.org/** (`https://signet-api.mastercoin.org/summary` and `/tx/<txid>`) confirming the `#767` Signet `Shield -> Private Transfer -> Unshield` loop and cross-checking Signet tip height against `mempool.space/signet`.
+  - **Live checks (`--live`):** Read-only reachability check on **https://signet.mastercoin.org/faucet** (never auto-claims) + live consensus verification against **https://signet.mastercoin.org/** (`https://signet-api.mastercoin.org/summary` and `/tx/<txid>`) confirming the `#767` Signet `Shield -> Private Transfer -> Unshield` loop and cross-checking Signet tip height against `mempool.space/signet`.
   - **Custom Signet Txid Check:** Pass `--verify-txid <64_HEX_TXID>` to query your own broadcast Signet reveal tx on `signet-api.mastercoin.org`.
   - **Local Rust Rehearsal (`--with-cargo`):** Runs `signet_pq_try_it.py`'s local `tmsc1...` Hybrid-PQ address check, offline Plonky3 STARK `Shield -> Transfer -> Unshield` loop (`smscp1...`), and in-process `mastercoin-consensus-ffi::Pool` acceptance test.
   - **Mainnet Gate:** Mainnet shielded activation remains parked at `NEVER_ACTIVATED_BLOCK` pending #306 (audit, canonical spent-registry repair, and guaranteed unilateral exit bar).

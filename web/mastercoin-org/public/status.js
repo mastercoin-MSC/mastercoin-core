@@ -1,7 +1,7 @@
 (function () {
   "use strict";
   const API = "https://signet-api.mastercoin.org/summary";
-  const FAUCET_API = "https://faucet.mastercoin.org/status";
+  const FAUCET_API = "https://signet.mastercoin.org/faucet/status";
   const $ = (id) => document.getElementById(id);
 
   function fmt(n) {
@@ -123,7 +123,7 @@
       })
       .catch(() => {
         $("ft-avail").textContent = "Offline";
-        note.textContent = "Could not reach faucet.mastercoin.org/status right now. Visit faucet.mastercoin.org directly to check availability.";
+        note.textContent = "Could not reach signet.mastercoin.org/faucet/status right now. Visit signet.mastercoin.org/faucet directly to check availability.";
       });
   }
 

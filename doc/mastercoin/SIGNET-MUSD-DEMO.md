@@ -47,7 +47,7 @@ python3 contrib/mastercoin/tools/signet_musd_demo.py --online
 
 ## 3. Broadcast a Live `mUSD` + `MCPR1` Lifecycle on Public Bitcoin Signet
 
-Once you have a single funded Signet P2WPKH UTXO (`>= 12,000` sats, e.g. a `50,000`-sat drip from `https://faucet.mastercoin.org/`), you can chain and broadcast the 4-transaction Signet `mUSD` + `MCPR1` Proof-of-Reserve sequence directly to public Bitcoin Signet (passing the WIF via `--wif-file` or `SIGNET_SENDER_WIF` so secrets stay off `argv`; the sender `tb1q...` address is derived automatically from the WIF):
+Once you have a single funded Signet P2WPKH UTXO (`>= 12,000` sats, e.g. a `50,000`-sat drip from `https://signet.mastercoin.org/faucet`), you can chain and broadcast the 4-transaction Signet `mUSD` + `MCPR1` Proof-of-Reserve sequence directly to public Bitcoin Signet (passing the WIF via `--wif-file` or `SIGNET_SENDER_WIF` so secrets stay off `argv`; the sender `tb1q...` address is derived automatically from the WIF):
 
 ```sh
 python3 contrib/mastercoin/tools/signet_musd_demo.py \
