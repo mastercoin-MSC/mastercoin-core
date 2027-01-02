@@ -1,14 +1,20 @@
 //! Phase 2B permissionless inner-proof relay: accept, refuse, bound, aggregate.
 
-use mastercoin_batcher::{InnerProofRelay, InnerRelayError};
+use std::time::Instant;
+
+use mastercoin_batcher::{
+    verify_folded_p3a4_batch, InnerProofRelay, InnerRelayError, MAX_P3A4_RELAY_BATCH,
+};
 use mastercoin_ledger_core::{
     AccountId, LedgerError, LedgerNetwork, PrivateDeltaMode, BABY_BEAR_P,
 };
 use mastercoin_stark::params::MAX_INNER_STARK_PROOF_BYTES;
 use mastercoin_stark::poseidon2::empty_root;
 use mastercoin_stark::{
-    keypair_from_seed, prove_inner_private_transfer, verify_recursive_inner_batch,
-    InputNoteWitness, OutputNoteWitness, StarkDigest, TransferWitness, AGG_PROOF_MAGIC,
+    build_p3a4_public_inputs, compute_statements_merkle_root, keypair_from_seed,
+    prove_inner_private_transfer, verify_recursive_inner_batch, InputNoteWitness,
+    OutputNoteWitness, StarkDigest, TransferWitness, AGG_PROOF_MAGIC, FOLD_PROOF_MAGIC,
+    MAX_P3A4_PROOF_BYTES,
 };
 
 /// Property ID 1 is MSC.
@@ -347,3 +353,284 @@ fn relay_drain_sixteen_distinct_roots_without_wedging() {
     assert_eq!(relay.queued_len(), 0);
     assert_eq!(relay.queued_bytes(), 0);
 }
+
+#[test]
+fn relay_p3a4_empty_queue_returns_none() {
+    let mut relay = InnerProofRelay::new(LedgerNetwork::Regtest).unwrap();
+    assert_eq!(relay.queued_len(), 0);
+    assert_eq!(
+        relay.fold_next_batch_p3a4().expect("empty fold returns Ok(None)"),
+        None
+    );
+    assert_eq!(relay.queued_len(), 0);
+    assert_eq!(relay.queued_bytes(), 0);
+}
+
+#[test]
+fn relay_p3a4_two_user_multi_leaf_fold_and_fail_closed_verification() {
+    let net = LedgerNetwork::Regtest;
+    let mut relay = InnerProofRelay::new(net).unwrap();
+
+    // Two independent users prove their P3I3 inner proofs client-side.
+    let (stmt1, proof1) = sample_msc_shield(net, 0x91, 60_000);
+    let (stmt2, proof2) = sample_msc_shield(net, 0x92, 85_000);
+    relay
+        .submit(stmt1.clone(), proof1, "alice-p3a4", 400)
+        .expect("alice P3I3 submit");
+    relay
+        .submit(stmt2.clone(), proof2, "bob-p3a4", 401)
+        .expect("bob P3I3 submit");
+    assert_eq!(relay.queued_len(), 2);
+
+    let batch = relay
+        .fold_next_batch_p3a4()
+        .expect("N=2 P3A4 fold must succeed")
+        .expect("queue was non-empty");
+    assert_eq!(batch.batch_count, 2);
+    assert_eq!(batch.statements, vec![stmt1.clone(), stmt2.clone()]);
+    assert_eq!(batch.wire_bytes, batch.proof_bytes.len());
+    assert!(
+        batch.proof_bytes.starts_with(&FOLD_PROOF_MAGIC),
+        "P3A4 folded batch must start with P3A4 magic"
+    );
+    assert!(
+        batch.proof_bytes.len() <= MAX_P3A4_PROOF_BYTES,
+        "P3A4 proof ({} bytes) must fit within MAX_P3A4_PROOF_BYTES ({})",
+        batch.proof_bytes.len(),
+        MAX_P3A4_PROOF_BYTES
+    );
+
+    let expected_root_vals = compute_statements_merkle_root(net, &batch.statements)
+        .expect("compute statements merkle root");
+    let expected_pi = build_p3a4_public_inputs(net, 2, &expected_root_vals)
+        .expect("build P3A4 public inputs");
+    assert_eq!(&batch.statements_merkle_root[..], &expected_pi[4..12]);
+
+    assert_eq!(relay.queued_len(), 0);
+    assert_eq!(relay.queued_bytes(), 0);
+
+    // Independent verifier checks ONLY (network, statements, proof_bytes) — zero inner_proofs.
+    let verify_start = Instant::now();
+    verify_folded_p3a4_batch(net, &batch.statements, &batch.proof_bytes)
+        .expect("N=2 P3A4 folded batch must verify from statements + P3A4 bytes only");
+    let verify_elapsed = verify_start.elapsed();
+    InnerProofRelay::verify_folded_p3a4_batch(net, &batch.statements, &batch.proof_bytes)
+        .expect("associated verifier must accept valid P3A4 batch");
+    eprintln!(
+        "[p3a4-batcher-n2] wire_bytes={} verify_ms={:.2}",
+        batch.wire_bytes,
+        verify_elapsed.as_secs_f64() * 1000.0
+    );
+
+    // Replay of a folded spend remains rejected by seen nullifiers.
+    let (_stmt1_replay, proof1_replay) = sample_msc_shield(net, 0x91, 60_000);
+    assert_eq!(
+        relay
+            .submit(stmt1.clone(), proof1_replay, "alice-p3a4", 402)
+            .unwrap_err(),
+        InnerRelayError::Duplicate
+    );
+
+    // Negative 1: Tampered statement (mutated delta_amount) fails closed.
+    let mut tampered_amt = stmt1.clone();
+    tampered_amt.delta_amount = tampered_amt.delta_amount.saturating_add(1);
+    assert!(matches!(
+        verify_folded_p3a4_batch(net, &[tampered_amt, stmt2.clone()], &batch.proof_bytes),
+        Err(InnerRelayError::Invalid(_))
+    ));
+
+    // Negative 2: Tampered statement (mutated merkle_root) fails closed.
+    let mut tampered_root = stmt2.clone();
+    tampered_root.merkle_root[31] ^= 0x01;
+    assert!(matches!(
+        verify_folded_p3a4_batch(net, &[stmt1.clone(), tampered_root], &batch.proof_bytes),
+        Err(InnerRelayError::Invalid(_))
+    ));
+
+    // Negative 3: Swapped statement order fails closed (order is committed in Merkle tree).
+    assert!(matches!(
+        verify_folded_p3a4_batch(net, &[stmt2.clone(), stmt1.clone()], &batch.proof_bytes),
+        Err(InnerRelayError::Invalid(_))
+    ));
+
+    // Negative 4: Subset / wrong statement count fails closed.
+    assert!(matches!(
+        verify_folded_p3a4_batch(net, std::slice::from_ref(&stmt1), &batch.proof_bytes),
+        Err(InnerRelayError::Invalid(_))
+    ));
+
+    // Negative 5: Duplicate statement fails closed with Duplicate.
+    assert_eq!(
+        verify_folded_p3a4_batch(net, &[stmt1.clone(), stmt1.clone()], &batch.proof_bytes)
+            .unwrap_err(),
+        InnerRelayError::Duplicate
+    );
+
+    // Negative 6: Truncated proof (by 1 byte, sub-header, and empty) fails closed.
+    let truncated_one = &batch.proof_bytes[..batch.proof_bytes.len() - 1];
+    assert!(matches!(
+        verify_folded_p3a4_batch(net, &batch.statements, truncated_one),
+        Err(InnerRelayError::Invalid(_))
+    ));
+    assert!(matches!(
+        verify_folded_p3a4_batch(net, &batch.statements, &batch.proof_bytes[..45]),
+        Err(InnerRelayError::Invalid(_))
+    ));
+    assert_eq!(
+        verify_folded_p3a4_batch(net, &batch.statements, &[]).unwrap_err(),
+        InnerRelayError::EmptyProof
+    );
+
+    // Negative 7: Trailing byte appended fails closed.
+    let mut with_trailing = batch.proof_bytes.clone();
+    with_trailing.push(0x00);
+    assert!(matches!(
+        verify_folded_p3a4_batch(net, &batch.statements, &with_trailing),
+        Err(InnerRelayError::Invalid(_))
+    ));
+
+    // Negative 8: Bit-flipped outer proof payload fails closed.
+    let mut bit_flipped = batch.proof_bytes.clone();
+    let flip_idx = bit_flipped.len() - 17;
+    bit_flipped[flip_idx] ^= 0x01;
+    assert!(matches!(
+        verify_folded_p3a4_batch(net, &batch.statements, &bit_flipped),
+        Err(InnerRelayError::Invalid(_))
+    ));
+
+    // Negative 9: Bad magic & oversized proof fail closed before decode.
+    let mut bad_magic = batch.proof_bytes.clone();
+    bad_magic[..4].copy_from_slice(&AGG_PROOF_MAGIC);
+    assert_eq!(
+        verify_folded_p3a4_batch(net, &batch.statements, &bad_magic).unwrap_err(),
+        InnerRelayError::BadMagic
+    );
+    let oversized = vec![0u8; MAX_P3A4_PROOF_BYTES + 1];
+    assert_eq!(
+        verify_folded_p3a4_batch(net, &batch.statements, &oversized).unwrap_err(),
+        InnerRelayError::Oversized
+    );
+
+    // Negative 10: Non-regtest network rejected fail-closed.
+    assert_eq!(
+        verify_folded_p3a4_batch(LedgerNetwork::Mainnet, &batch.statements, &batch.proof_bytes)
+            .unwrap_err(),
+        InnerRelayError::MainnetRefused
+    );
+    assert_eq!(
+        verify_folded_p3a4_batch(LedgerNetwork::Testnet, &batch.statements, &batch.proof_bytes)
+            .unwrap_err(),
+        InnerRelayError::NetworkNotLocal
+    );
+}
+
+#[test]
+fn relay_p3a4_five_proofs_caps_first_fold_at_four_and_preserves_fifth() {
+    let net = LedgerNetwork::Regtest;
+    let mut relay = relay_for_n(5);
+    assert_eq!(MAX_P3A4_RELAY_BATCH, 4);
+
+    let mut total_bytes = 0usize;
+    for i in 0..5usize {
+        let seed = 0xA1u8.wrapping_add(i as u8);
+        let (stmt, proof) =
+            sample_msc_shield_with_root(net, seed, 70_000 + i as u64, distinct_root(100 + i as u32));
+        total_bytes += proof.len();
+        relay
+            .submit(stmt, proof, &format!("p3a4-peer-{i}"), 500 + i as u64)
+            .unwrap_or_else(|e| panic!("submit proof {i} failed: {e}"));
+    }
+    assert_eq!(relay.queued_len(), 5);
+    assert_eq!(relay.queued_bytes(), total_bytes);
+
+    // Submitting a 5th proof caps the first P3A4 fold cleanly at MAX_P3A4_RELAY_BATCH (4),
+    // never attempting an out-of-range 5-leaf fold and never dropping the 5th queued proof.
+    assert_eq!(
+        relay.next_p3a4_batch_len(),
+        MAX_P3A4_RELAY_BATCH,
+        "first P3A4 fold must cap at MAX_P3A4_RELAY_BATCH (4)"
+    );
+    assert_eq!(
+        relay
+            .fold_next_batch_p3a4_capped(MAX_P3A4_RELAY_BATCH + 1)
+            .unwrap_err(),
+        InnerRelayError::Invalid(LedgerError::InvalidPrivateStatement)
+    );
+    assert_eq!(
+        relay.fold_next_batch_p3a4_capped(0).unwrap_err(),
+        InnerRelayError::Invalid(LedgerError::InvalidPrivateStatement)
+    );
+    assert_eq!(
+        relay.queued_len(),
+        5,
+        "fail-closed cap rejections must preserve all 5 queued proofs"
+    );
+    assert_eq!(relay.queued_bytes(), total_bytes);
+}
+
+#[test]
+#[ignore = "proves K=4 (65,536-row) + K=1 P3A4 batches (~10m on 4 vCPU); run with --ignored"]
+fn relay_p3a4_five_proofs_full_n4_then_n1_e2e() {
+    let net = LedgerNetwork::Regtest;
+    let mut relay = relay_for_n(5);
+    assert_eq!(MAX_P3A4_RELAY_BATCH, 4);
+
+    let mut submitted_stmts = Vec::with_capacity(5);
+    let mut fifth_proof_len = 0usize;
+    for i in 0..5usize {
+        let seed = 0xB1u8.wrapping_add(i as u8);
+        let (stmt, proof) =
+            sample_msc_shield_with_root(net, seed, 70_000 + i as u64, distinct_root(200 + i as u32));
+        if i == 4 {
+            fifth_proof_len = proof.len();
+        }
+        relay
+            .submit(stmt.clone(), proof, &format!("p3a4-e2e-{i}"), 600 + i as u64)
+            .unwrap_or_else(|e| panic!("submit proof {i} failed: {e}"));
+        submitted_stmts.push(stmt);
+    }
+    assert_eq!(relay.queued_len(), 5);
+
+    // First fold MUST cap cleanly at MAX_P3A4_RELAY_BATCH (4) and leave the 5th queued.
+    let first = relay
+        .fold_next_batch_p3a4()
+        .expect("first P3A4 fold of 4 proofs must succeed")
+        .expect("non-empty batch");
+    assert_eq!(first.batch_count, MAX_P3A4_RELAY_BATCH);
+    assert_eq!(first.statements, submitted_stmts[..4]);
+    assert!(first.proof_bytes.starts_with(&FOLD_PROOF_MAGIC));
+    assert!(first.proof_bytes.len() <= MAX_P3A4_PROOF_BYTES);
+    verify_folded_p3a4_batch(net, &first.statements, &first.proof_bytes)
+        .expect("N=4 P3A4 folded batch must verify");
+
+    assert_eq!(
+        relay.queued_len(),
+        1,
+        "5th proof must remain queued after 4-leaf P3A4 fold"
+    );
+    assert_eq!(
+        relay.queued_bytes(),
+        fifth_proof_len,
+        "queued_bytes must equal exact byte length of remaining 5th proof"
+    );
+
+    // Second fold drains the remaining 5th proof cleanly as N=1.
+    let second = relay
+        .fold_next_batch_p3a4()
+        .expect("second P3A4 fold of remaining 5th proof must succeed")
+        .expect("remaining 1-leaf batch");
+    assert_eq!(second.batch_count, 1);
+    assert_eq!(second.statements, vec![submitted_stmts[4].clone()]);
+    assert!(second.proof_bytes.starts_with(&FOLD_PROOF_MAGIC));
+    assert!(second.proof_bytes.len() <= MAX_P3A4_PROOF_BYTES);
+    verify_folded_p3a4_batch(net, &second.statements, &second.proof_bytes)
+        .expect("N=1 remainder P3A4 folded batch must verify");
+
+    assert_eq!(relay.queued_len(), 0);
+    assert_eq!(relay.queued_bytes(), 0);
+    assert_eq!(
+        relay.fold_next_batch_p3a4().expect("empty fold after drain"),
+        None
+    );
+}
+
