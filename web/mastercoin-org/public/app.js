@@ -311,6 +311,18 @@
           link.textContent = "Inspect live proof on Signet →";
           detailEl.appendChild(link);
         }
+        try {
+          window.dispatchEvent(new CustomEvent("mc:inspector-change", {
+            detail: {
+              mode: activeMode,
+              sliceIndex: activeSlice,
+              tag: cur.tag || "",
+              title: cur.title || "",
+              meta: Array.isArray(cur.meta) ? cur.meta : [],
+              txid: cur.txid || ""
+            }
+          }));
+        } catch (e) {}
       }
 
       document.querySelectorAll(".inspector-head [role='tab']").forEach(function (tab) {
@@ -568,6 +580,14 @@
             if (hbSupply) {
               hbSupply.textContent = ((sp.shielded_supply_by_property || {})["1"] || "0") + " MSC";
             }
+            try {
+              window.dispatchEvent(new CustomEvent("mc:signet-tip", {
+                detail: {
+                  tipHeight: d.tip_height,
+                  mcptTotal: sp.applied_total
+                }
+              }));
+            } catch (e) {}
 
             const f = d.featured || {};
             const sh = Array.isArray(f.shielded) ? f.shielded : [];
