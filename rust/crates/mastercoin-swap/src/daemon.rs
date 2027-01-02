@@ -624,15 +624,13 @@ impl MakerConfig {
     /// lock before the Bitcoin leg settles. Binding the share to `swap_id`
     /// under a separate domain tag makes a revealed share useful only for
     /// the swap that revealed it.
-    pub fn xmr_spend_share_le_for_swap(&self, swap_id: &[u8; 32]) -> [u8; 32] {
+    pub fn derive_xmr_spend_share_le(internal_sk_be: &[u8; 32], swap_id: &[u8; 32]) -> [u8; 32] {
         const TAG: &[u8] = b"Mastercoin:MakerXmrSpendShare:v2:per-swap";
-        let mut sk_be = self.internal_sk.to_be_bytes();
         let mut preimage = Vec::with_capacity(TAG.len() + 64);
         preimage.extend_from_slice(TAG);
-        preimage.extend_from_slice(&sk_be);
+        preimage.extend_from_slice(internal_sk_be);
         preimage.extend_from_slice(swap_id);
         let mut digest = sha256(&preimage);
-        zeroize_bytes(&mut sk_be);
         zeroize_bytes(&mut preimage);
         // 742-F2: mask to the 192-bit cross-curve range so the maker can
         // DLEQ-prove `S_maker_secp == s_maker * G_secp` for exactly the
@@ -645,6 +643,13 @@ impl MakerConfig {
             s_ed = U256([1, 0, 0, 0]);
         }
         s_ed.to_le_bytes()
+    }
+
+    pub fn xmr_spend_share_le_for_swap(&self, swap_id: &[u8; 32]) -> [u8; 32] {
+        let mut sk_be = self.internal_sk.to_be_bytes();
+        let share = Self::derive_xmr_spend_share_le(&sk_be, swap_id);
+        zeroize_bytes(&mut sk_be);
+        share
     }
 
     /// Per-swap spend-share public point for `swap_id`; see
@@ -1188,7 +1193,6 @@ impl MakerSwapState {
         let Ok(records) = journal.list() else {
             return 0;
         };
-        let config_internal_be = self.config.internal_sk.to_be_bytes();
         let mut loaded = 0usize;
         for rec in records {
             if rec.role != SwapRole::Maker || rec.phase.is_terminal() {
@@ -1203,23 +1207,24 @@ impl MakerSwapState {
             let Some(presig) = rec.presig.clone() else {
                 continue;
             };
-            // Per-swap spend-share derivation is a function of the
-            // internal secret the swap was created with. When the
-            // journal carries a different secret than this process's
-            // config, only the journaled share secret can serve the
-            // swap; without it the record cannot be served correctly.
-            let journaled_internal_differs = rec
-                .secrets
-                .btc_internal_sk_be
-                .map(|sk| sk != config_internal_be)
-                .unwrap_or(false);
-            if journaled_internal_differs && rec.secrets.xmr_spend_share_le.is_none() {
-                continue;
+            // Per-swap spend-share derivation is a pure function of
+            // `(internal_sk_be, swap_id)`. Recover it from the record's
+            // own persisted internal secret when the explicit share is
+            // absent so swaps created under different maker sessions are
+            // never stranded by filesystem ordering.
+            let maker_xmr_spend_share_le = if let Some(share_le) = rec.secrets.xmr_spend_share_le {
+                share_le
+            } else if let Some(sk_be) = rec.secrets.btc_internal_sk_be.as_ref() {
+                MakerConfig::derive_xmr_spend_share_le(sk_be, &rec.swap_id)
+            } else {
+                self.config.xmr_spend_share_le_for_swap(&rec.swap_id)
+            };
+            let derived_spend_pk = monero_public_from_secret_le(&maker_xmr_spend_share_le);
+            if let Some(expected_pk) = rec.maker_xmr_spend_pk {
+                if derived_spend_pk != expected_pk {
+                    continue;
+                }
             }
-            let maker_xmr_spend_share_le = rec
-                .secrets
-                .xmr_spend_share_le
-                .unwrap_or_else(|| self.config.xmr_spend_share_le_for_swap(&rec.swap_id));
             let (shielded_swap_id, shielded_expected_pool_id, shielded_refund_epoch, taker_msc1) =
                 match &rec.shielded_swap {
                     Some(meta) if meta.is_locked() => (
@@ -1243,9 +1248,7 @@ impl MakerSwapState {
                     btc_p2tr_address: rec.btc_p2tr_address.clone(),
                     btc_output_xonly: rec.btc_output_xonly,
                     xmr_lock_spend_pk: rec.xmr_lock_spend_pk,
-                    maker_xmr_spend_pk: rec
-                        .maker_xmr_spend_pk
-                        .unwrap_or_else(|| monero_public_from_secret_le(&maker_xmr_spend_share_le)),
+                    maker_xmr_spend_pk: rec.maker_xmr_spend_pk.unwrap_or(derived_spend_pk),
                     maker_xmr_spend_share_le,
                     xmr_lock_address: rec.xmr_lock_address.clone(),
                     xmr_lock_view_pk: rec.xmr_lock_view_pk,

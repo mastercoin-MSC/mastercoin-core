@@ -945,6 +945,7 @@ impl SwapJournal {
                 out.push(rec);
             }
         }
+        out.sort_by_key(|r| r.swap_id);
         Ok(out)
     }
 
