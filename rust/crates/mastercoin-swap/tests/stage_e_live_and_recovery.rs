@@ -46,6 +46,49 @@ use mastercoin_wire::tx::OutPoint;
 /// blocks, the sibling daemon-test convention) is safely accepted.
 const SAFE_CSV_REFUND_BLOCKS: u32 = 144;
 
+/// Read a whole HTTP/1.1 request (headers + Content-Length body)
+/// before answering. A single short read can leave unread request
+/// bytes in the socket when it closes, which Winsock turns into an
+/// RST (os error 10053 WSAECONNABORTED) inside the client's later
+/// reads — deterministic under Windows debug runs.
+fn read_framed_http_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
+    let mut raw: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut want_total: Option<usize> = None;
+    while want_total.map(|w| raw.len() < w).unwrap_or(true) {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&chunk[..n]);
+                if want_total.is_none() {
+                    if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let mut body_len = 0usize;
+                        for line in String::from_utf8_lossy(&raw[..hdr_end]).lines() {
+                            if let Some(v) =
+                                line.to_ascii_lowercase().strip_prefix("content-length:")
+                            {
+                                body_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        want_total = Some(hdr_end + 4 + body_len);
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    raw
+}
+
+/// Half-close after responding and drain, so the client sees a
+/// clean FIN after the response, never an RST.
+fn finish_mock_response(stream: &mut std::net::TcpStream) {
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let mut sink = [0u8; 1024];
+    while matches!(stream.read(&mut sink), Ok(n) if n > 0) {}
+}
+
 struct MockHttpServer {
     addr: String,
     stop: Arc<AtomicBool>,
@@ -70,9 +113,8 @@ impl MockHttpServer {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                        let mut buf = vec![0u8; 65536];
-                        let n = stream.read(&mut buf).unwrap_or(0);
-                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        let raw = read_framed_http_request(&mut stream);
+                        let req = String::from_utf8_lossy(&raw).to_string();
                         let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
                         let resp_body = handler(body);
                         let resp = format!(
@@ -81,6 +123,8 @@ impl MockHttpServer {
                             resp_body
                         );
                         let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                        finish_mock_response(&mut stream);
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(2));
@@ -374,6 +418,8 @@ fn test_stage_e_crash_recovery_witness_extraction_xmr_sweep_and_csv_refund() {
         t_ed,
         claim_sighash,
         presig: Some(presig.clone()),
+        live_claim_presig_issued: false,
+        btc_claim_fee_sats: None,
         btc_funding_txid: Some(funding_txid.clone()),
         btc_funding_vout: Some(0),
         btc_funding_sats: Some(100_000),
@@ -639,6 +685,8 @@ fn test_stage_e_daemon_security_guards_txid_validation_and_idempotent_settle() {
     // Mock Monero RPC that counts how many times `sweep_all` is invoked.
     let sweep_calls = Arc::new(AtomicUsize::new(0));
     let sweep_calls_bg = sweep_calls.clone();
+    let xmr_primary_addr =
+        encode_monero_standard_address(MoneroNetwork::Stagenet, &[0x11; 32], &[0x22; 32]);
     let xmr_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let xmr_addr = xmr_listener.local_addr().unwrap().to_string();
     xmr_listener.set_nonblocking(true).unwrap();
@@ -648,21 +696,27 @@ fn test_stage_e_daemon_security_guards_txid_validation_and_idempotent_settle() {
         while !stop_xmr_bg.load(Ordering::Relaxed) {
             match xmr_listener.accept() {
                 Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                    let mut buf = vec![0u8; 8192];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let resp_body = if req.contains("\"sweep_all\"") {
+                    let raw = read_framed_http_request(&mut stream);
+                    let req = String::from_utf8_lossy(&raw);
+                    let resp_body: String = if req.contains("\"get_address\"") {
+                        format!(
+                            r#"{{"id":"0","jsonrpc":"2.0","result":{{"address":"{xmr_primary_addr}"}}}}"#
+                        )
+                    } else if req.contains("\"sweep_all\"") {
                         sweep_calls_bg.fetch_add(1, Ordering::SeqCst);
-                        r#"{"id":"0","jsonrpc":"2.0","result":{"tx_hash_list":["1111111111111111111111111111111111111111111111111111111111111111"]}}"#
+                        r#"{"id":"0","jsonrpc":"2.0","result":{"tx_hash_list":["1111111111111111111111111111111111111111111111111111111111111111"]}}"#.to_string()
                     } else {
-                        r#"{"id":"0","jsonrpc":"2.0","result":{}}"#
+                        r#"{"id":"0","jsonrpc":"2.0","result":{}}"#.to_string()
                     };
                     let http = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
                         resp_body.len()
                     );
                     let _ = stream.write_all(http.as_bytes());
+                    let _ = stream.flush();
+                    finish_mock_response(&mut stream);
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(10));
@@ -1024,6 +1078,8 @@ fn test_stage_e_live_regtest_and_stagenet_e2e() {
         t_ed,
         claim_sighash,
         presig: Some(presig.clone()),
+        live_claim_presig_issued: false,
+        btc_claim_fee_sats: None,
         btc_funding_txid: Some(btc_fund.txid.clone()),
         btc_funding_vout: Some(btc_fund.vout),
         btc_funding_sats: Some(btc_fund.amount_sats),
@@ -1230,7 +1286,12 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
     let sweep_bg = sweep_calls.clone();
 
     let xmr_mock = MockHttpServer::start(move |body| {
-        if body.contains("\"generate_from_keys\"") {
+        if body.contains("\"get_address\"") {
+            format!(
+                r#"{{"id":"0","jsonrpc":"2.0","result":{{"address":"{}"}}}}"#,
+                encode_monero_standard_address(MoneroNetwork::Stagenet, &[0x11; 32], &[0x22; 32])
+            )
+        } else if body.contains("\"generate_from_keys\"") {
             let n = gen_bg.fetch_add(1, Ordering::SeqCst);
             if n == 0 {
                 r#"{"id":"0","jsonrpc":"2.0","result":{"address":"5lock","info":"ok"}}"#.to_string()
@@ -1487,6 +1548,8 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
         t_ed,
         claim_sighash: real_sighash,
         presig: Some(real_presig),
+        live_claim_presig_issued: false,
+        btc_claim_fee_sats: None,
         btc_funding_txid: Some(funding_txid),
         btc_funding_vout: Some(0),
         btc_funding_sats: Some(100_000),

@@ -25,6 +25,10 @@ use crate::monero_leg::{
     encode_monero_standard_address, monero_public_from_secret_le, MoneroNetwork,
     MoneroWalletRpcClient,
 };
+use crate::network_gate::{
+    ensure_btc_network_allowed_for_new_swap, ensure_xmr_address_allowed_for_new_swap,
+    verify_btc_rpc_chain,
+};
 use crate::omni_leg::{validate_omni_lock_form, OmniPropertyLeg};
 use crate::secp340::{
     bip340_adaptor_extract, bip340_verify, mul_g_ct, AffinePoint, Bip340AdaptorPreSig, Scalar,
@@ -175,11 +179,19 @@ pub struct BroadcastTxResult {
 }
 
 /// Fund a P2TR Taproot lock address on-chain via `sendtoaddress` and locate its exact `(vout, value_sats)`.
+///
+/// This opens a new swap, so it refuses new mainnet swaps until external
+/// audit: a mainnet descriptor is refused before any RPC, and the
+/// connected node's actual chain must verify as the descriptor's test
+/// network before funds move. Claim/refund of existing swaps uses the
+/// broadcast helpers below, never this function.
 pub fn fund_taproot_lock(
     btc_rpc: &BitcoinRpcClient,
     descriptor: &TaprootLockDescriptor,
     amount_sats: u64,
 ) -> Result<BtcFundingInfo, SwapError> {
+    ensure_btc_network_allowed_for_new_swap(descriptor.network)?;
+    verify_btc_rpc_chain(btc_rpc, descriptor.network)?;
     if amount_sats == 0 {
         return Err(SwapError::InvalidProof("amount_sats must be > 0".to_string()));
     }
@@ -376,6 +388,12 @@ pub fn fund_monero_lock(
     lock_address: &str,
     amount_piconero: u64,
 ) -> Result<XmrFundingInfo, SwapError> {
+    // Refuse new mainnet swaps until external audit: the destination
+    // lock address itself must verify as a test network before any RPC,
+    // whichever wrapper (or direct caller) funds through here. Sweeps
+    // and refunds of existing locks transfer through `sweep_all`, not
+    // this function.
+    ensure_xmr_address_allowed_for_new_swap(lock_address)?;
     if amount_piconero == 0 {
         return Err(SwapError::InvalidProof(
             "amount_piconero must be > 0".to_string(),
@@ -930,6 +948,12 @@ pub fn resume_swap_from_journal(
 
     // 1. Shielded Pool crash recovery (`sBTC`, `sMSC`, `sUSDT`, Smart Property <-> XMR)
     if let Some(sh) = rec.shielded_swap.clone() {
+        if !sh.is_locked() {
+            return Err(SwapError::InvalidState(
+                "shielded swap was only proposed (never locked); nothing to claim or refund on pool"
+                    .to_string(),
+            ));
+        }
         let leg = ShieldedPoolLeg {
             pool_addr: sh.pool_addr,
             expected_pool_id: sh.expected_pool_id,
@@ -951,11 +975,27 @@ pub fn resume_swap_from_journal(
             journal.save(&rec)?;
             return Ok(rec);
         }
-        let secret = extract_secret_from_shielded_pool_claim(&leg, poll_interval, timeout)?;
-        rec.btc_claim_txid = Some(hex::encode(&sh.shielded_swap_id));
-        rec.phase = SwapPhase::BtcClaimed;
-        rec.secrets.adaptor_secret_be = Some(secret.0);
-        journal.save(&rec)?;
+        let secret = if let Some(persisted_t) = rec.secrets.adaptor_secret_be {
+            let mut t_secp = Scalar::from_be_bytes_exact(&persisted_t).ok_or_else(|| {
+                SwapError::Crypto("invalid persisted adaptor_secret_be".to_string())
+            })?;
+            let cross_ok = extract_cross_curve_scalar(t_secp, &rec.t_secp, &rec.t_ed).is_some();
+            t_secp.zeroize();
+            if !cross_ok {
+                return Err(SwapError::InvalidProof(
+                    "persisted adaptor_secret_be failed cross-curve secp256k1 <-> Ed25519 verification"
+                        .to_string(),
+                ));
+            }
+            ZeroizingSecret(persisted_t)
+        } else {
+            let secret = extract_secret_from_shielded_pool_claim(&leg, poll_interval, timeout)?;
+            rec.btc_claim_txid = Some(hex::encode(&sh.shielded_swap_id));
+            rec.phase = SwapPhase::BtcClaimed;
+            rec.secrets.adaptor_secret_be = Some(secret.0);
+            journal.save(&rec)?;
+            secret
+        };
 
         if let (Some(xmr_rpc), Some(view_sk_le), Some(dest_addr)) = (
             xmr_rpc,

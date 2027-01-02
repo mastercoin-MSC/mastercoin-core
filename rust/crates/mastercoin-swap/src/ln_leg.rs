@@ -26,6 +26,7 @@ use mastercoin_wire::hash::sha256;
 use mastercoin_wire::hex;
 
 use crate::btc_rpc::connect_tcp_or_socks5_isolated;
+use crate::network_gate::{ensure_ln_network_allowed_for_new_swap, verify_ln_rpc_network};
 use crate::swap_leg::{ClaimArtifact, LockReceipt, RefundArtifact, SwapError, SwapLeg};
 
 const BECH32_CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
@@ -36,6 +37,19 @@ pub enum LightningNetwork {
     Testnet,
     Signet,
     Regtest,
+}
+
+/// Map an LND `getinfo` `chains[].network` value, or a CLN `getinfo`
+/// `network` value (`bitcoin` is CLN's mainnet), to a network.
+/// Unknown values map to `None` and fail closed at the caller.
+pub fn ln_network_from_node_name(name: &str) -> Option<LightningNetwork> {
+    match name {
+        "mainnet" | "bitcoin" => Some(LightningNetwork::Mainnet),
+        "testnet" => Some(LightningNetwork::Testnet),
+        "signet" => Some(LightningNetwork::Signet),
+        "regtest" => Some(LightningNetwork::Regtest),
+        _ => None,
+    }
 }
 
 impl LightningNetwork {
@@ -1226,6 +1240,58 @@ impl LightningRpcClient {
         json_strict_u64(required_field(&root, field)?, field)
     }
 
+    /// Bitcoin network the connected node itself reports via
+    /// `getinfo` (LND: `chains[]` entries with `chain == "bitcoin"`;
+    /// CLN: the `network` field). Strictly parsed: a missing,
+    /// empty, ambiguous, or unrecognized network is an error, so
+    /// callers gating new swaps on this fail closed.
+    pub fn node_network(&self) -> Result<LightningNetwork, SwapError> {
+        let resp = match self.backend {
+            LightningBackend::LndRest => self.http_call("GET", "/v1/getinfo", None)?,
+            LightningBackend::ClnRest => self.http_call("POST", "/v1/getinfo", Some("{}"))?,
+        };
+        let root = parse_json(&resp)?;
+        match self.backend {
+            LightningBackend::LndRest => {
+                let chains = required_field(&root, "chains")?;
+                let Json::Arr(entries) = chains else {
+                    return Err(SwapError::Rpc(
+                        "LN RPC field 'chains' is not an array".into(),
+                    ));
+                };
+                let mut found: Option<LightningNetwork> = None;
+                for entry in entries {
+                    if required_str_field(entry, "chain")? != "bitcoin" {
+                        continue;
+                    }
+                    let name = required_str_field(entry, "network")?;
+                    let network = ln_network_from_node_name(&name).ok_or_else(|| {
+                        SwapError::Rpc(format!(
+                            "LN node reported unknown network '{name}'"
+                        ))
+                    })?;
+                    if let Some(prev) = found {
+                        if prev != network {
+                            return Err(SwapError::Rpc(
+                                "LN node reported multiple bitcoin networks".into(),
+                            ));
+                        }
+                    }
+                    found = Some(network);
+                }
+                found.ok_or_else(|| {
+                    SwapError::Rpc("LN node reported no bitcoin chain in getinfo".into())
+                })
+            }
+            LightningBackend::ClnRest => {
+                let name = required_str_field(&root, "network")?;
+                ln_network_from_node_name(&name).ok_or_else(|| {
+                    SwapError::Rpc(format!("LN node reported unknown network '{name}'"))
+                })
+            }
+        }
+    }
+
     pub fn settle_hold_invoice(&self, preimage: &[u8; 32]) -> Result<(), SwapError> {
         let body = settle_hold_invoice_body(self.backend, preimage);
         let path = match self.backend {
@@ -1293,6 +1359,17 @@ pub struct LightningSwapLeg {
 }
 
 impl LightningSwapLeg {
+    /// New-swap network binding for this leg: `lock_address` and
+    /// `verify_lock` open a new swap (a session funds its
+    /// counterparty leg against them), so both refuse a mainnet leg
+    /// outright and `verify_lock` additionally verifies the
+    /// connected node's own network. Claim (settle) and refund
+    /// (cancel) of an existing hold invoice do not pass through
+    /// here, so existing mainnet swaps stay completable.
+    fn ensure_allowed_for_new_swap(&self) -> Result<(), SwapError> {
+        ensure_ln_network_allowed_for_new_swap(self.network)
+    }
+
     pub fn new(
         network: LightningNetwork,
         bolt11_invoice: impl Into<String>,
@@ -1323,6 +1400,7 @@ impl SwapLeg for LightningSwapLeg {
     }
 
     fn lock_address(&self) -> Result<String, SwapError> {
+        self.ensure_allowed_for_new_swap()?;
         let parsed = parse_bolt11_invoice(&self.bolt11_invoice)?;
         if parsed.network != self.network {
             return Err(SwapError::InvalidProof("BOLT-11 network mismatch".into()));
@@ -1335,6 +1413,11 @@ impl SwapLeg for LightningSwapLeg {
     }
 
     fn verify_lock(&self, expected_amount_sats: u64) -> Result<LockReceipt, SwapError> {
+        self.ensure_allowed_for_new_swap()?;
+        // The invoice HRP alone does not bind the connected node: a
+        // mainnet node must never be the node whose held HTLCs a new
+        // swap is funded against.
+        verify_ln_rpc_network(&self.rpc, self.network)?;
         if expected_amount_sats == 0 {
             return Err(SwapError::InvalidProof(
                 "expected LN lock amount must be greater than zero".into(),

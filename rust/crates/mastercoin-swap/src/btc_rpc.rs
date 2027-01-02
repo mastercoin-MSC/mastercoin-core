@@ -475,6 +475,14 @@ impl BitcoinRpcClient {
         Ok(resp_body.to_string())
     }
 
+    /// Actual chain of the connected node from `getblockchaininfo`
+    /// (`"main"`, `"test"`, `"signet"`, or `"regtest"` on Bitcoin Core).
+    pub fn get_blockchain_chain_name(&self) -> Result<String, SwapError> {
+        let resp = self.call_raw("getblockchaininfo", "[]")?;
+        extract_json_string(&resp, "chain")
+            .ok_or_else(|| SwapError::Rpc(format!("missing chain in getblockchaininfo: {resp}")))
+    }
+
     pub fn get_block_count(&self) -> Result<u64, SwapError> {
         let resp = self.call_raw("getblockcount", "[]")?;
         extract_json_u64(&resp, "result")

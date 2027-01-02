@@ -398,6 +398,11 @@ fn spawn_mock_arbitrum_and_btc(
     let btc_bg = btc_state.clone();
     let btc_server = MockHttpServer::start(move |body| {
         let mut st = btc_bg.lock().unwrap();
+        if body.contains(r#""method":"getblockchaininfo""#) {
+            // The live funding gate verifies the connected node's actual
+            // chain; this mock node is a signet node.
+            return r#"{"result":{"chain":"signet","blocks":880000},"error":null,"id":"mastercoin-swap"}"#.to_string();
+        }
         if body.contains(r#""method":"getblockcount""#) {
             return r#"{"result":880000,"error":null,"id":"mastercoin-swap"}"#.to_string();
         }
@@ -494,8 +499,12 @@ fn test_direct_btc_taproot_to_arbitrum_one_usdt_atomic_swap_e2e() {
     let usdt_amount_atomic = 100_000_000u128; // 100.000000 USDT (6 decimals)
 
     // Seed initial USDT allowance = 50 USDT (< 100 USDT) to verify USDT zero-reset approve(0) -> approve(100)!
+    // The live flow runs on Arbitrum Sepolia + Signet: new mainnet swaps
+    // are refused until external audit, so fund-moving steps are
+    // exercised on test networks (mainnet parameter guards stay covered
+    // by the pure timelock/pinning tests below).
     let (arb_mock, btc_mock, arb_state, btc_state) =
-        spawn_mock_arbitrum_and_btc(42161, now_unix, btc_amount_sats, 50_000_000);
+        spawn_mock_arbitrum_and_btc(421614, now_unix, btc_amount_sats, 50_000_000);
 
     let escrow = [0xEEu8; 20];
     let alice_evm_sk = Scalar::from_be_bytes_mod_n(&sha256(b"alice-arb-usdt-depositor"));
@@ -515,11 +524,11 @@ fn test_direct_btc_taproot_to_arbitrum_one_usdt_atomic_swap_e2e() {
     let t_pt = mul_g_ct(alice_secret_t);
     let r_pt = mul_g_ct(alice_refund_r);
 
-    let chain = chain_by_id(42161).unwrap();
+    let chain = chain_by_id(421614).unwrap();
     let (t0_unix, t1_unix) = btc_evm_timelocks_for(chain, DEFAULT_BTC_EVM_CSV_BLOCKS, now_unix);
     let terms = BtcEvmSwapTerms {
-        btc_network: TaprootNetwork::Mainnet,
-        evm_chain_id: 42161,
+        btc_network: TaprootNetwork::Signet,
+        evm_chain_id: 421614,
         escrow,
         evm_asset: usdt_addr,
         btc_amount_sats,
@@ -536,14 +545,14 @@ fn test_direct_btc_taproot_to_arbitrum_one_usdt_atomic_swap_e2e() {
     };
     let bundle = derive_btc_evm_lock_bundle_at_time(&terms, t_pt, r_pt, now_unix)
         .expect("derive BTC <-> Arbitrum USDT 2-of-2 MuSig2 lock bundle");
-    assert!(bundle.taproot_descriptor.address.starts_with("bc1p"));
+    assert!(bundle.taproot_descriptor.address.starts_with("tb1p"));
 
     let expected_code_hash = keccak256(&arb_state.lock().unwrap().escrow_code);
-    let alice_arb = EvmAdapter::new(42161, format!("http://{}", arb_mock.addr), escrow)
+    let alice_arb = EvmAdapter::new(421614, format!("http://{}", arb_mock.addr), escrow)
         .unwrap()
         .with_signer_sk(alice_evm_sk)
         .with_expected_escrow_code_hash(expected_code_hash);
-    let bob_arb = EvmAdapter::new(42161, format!("http://{}", arb_mock.addr), escrow)
+    let bob_arb = EvmAdapter::new(421614, format!("http://{}", arb_mock.addr), escrow)
         .unwrap()
         .with_signer_sk(bob_evm_sk)
         .with_expected_escrow_code_hash(expected_code_hash);
@@ -582,7 +591,7 @@ fn test_direct_btc_taproot_to_arbitrum_one_usdt_atomic_swap_e2e() {
     };
     assert_eq!(
         lock_receipt.evm_handle.swap_id,
-        compute_evm_swap_id(42161, &escrow, &expected_tuple)
+        compute_evm_swap_id(421614, &escrow, &expected_tuple)
     );
 
     // CRITICAL security invariant: while Arbitrum escrow is still Stage.Pending and timestamp < t0,
@@ -630,12 +639,12 @@ fn test_direct_btc_taproot_to_arbitrum_one_usdt_atomic_swap_e2e() {
 
     let alice_btc_dest_x = mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"alice-btc-dest"))).x_only_bytes();
     let alice_btc_dest_spk = Address {
-        network: Network::Mainnet,
+        network: Network::Testnet,
         kind: AddressKind::P2tr(alice_btc_dest_x),
     }
     .script_pubkey();
     let bob_btc_refund_spk = Address {
-        network: Network::Mainnet,
+        network: Network::Testnet,
         kind: AddressKind::P2tr(bob_btc_refund_x),
     }
     .script_pubkey();
@@ -645,7 +654,9 @@ fn test_direct_btc_taproot_to_arbitrum_one_usdt_atomic_swap_e2e() {
         funding_outpoint: OutPoint::from_display_hex(&btc_fund.txid, btc_fund.vout).unwrap(),
         funding_amount_sats: btc_amount_sats,
         funding_confirmations: 2,
-        min_confs: 1,
+        // Keep the 6-confirmation floor under test on signet by
+        // configuring it explicitly (mainnet applies it automatically).
+        min_confs: 6,
         claim_dest_script_pubkey: alice_btc_dest_spk,
         refund_dest_script_pubkey: bob_btc_refund_spk,
         fee_sats: 500,
@@ -739,11 +750,11 @@ fn test_direct_btc_taproot_to_arbitrum_one_usdt_atomic_swap_e2e() {
         evm_depositor_verify_and_claim_btc(&btc_rpc, &leg, &t_be, DEFAULT_BTC_CLAIM_SAFETY_BLOCKS).is_err(),
         "live 0-conf UTXO MUST fail closed"
     );
-    // 3b. 2 confs (< 6 mainnet floor) on live Bitcoin RPC -> FAIL CLOSED
+    // 3b. 2 confs (< 6 configured floor) on live Bitcoin RPC -> FAIL CLOSED
     btc_state.lock().unwrap().utxos.get_mut(&btc_fund.txid).unwrap().3 = 2;
     assert!(
         evm_depositor_verify_and_claim_btc(&btc_rpc, &leg, &t_be, DEFAULT_BTC_CLAIM_SAFETY_BLOCKS).is_err(),
-        "live 2-conf mainnet UTXO MUST fail closed"
+        "live 2-conf UTXO below the 6-conf floor MUST fail closed"
     );
     // 3c. 60 confs (60 + 12 >= 72 CSV danger zone) on live Bitcoin RPC -> FAIL CLOSED
     btc_state.lock().unwrap().utxos.get_mut(&btc_fund.txid).unwrap().3 = 60;
@@ -945,8 +956,13 @@ fn test_btc_arbitrum_usdt_adversarial_guards_and_abort_refunds() {
     assert!(inj_err.to_string().contains("invalid characters"));
 
     // 5. Abort / refund path on BOTH chains (BTC CSV refund + Arbitrum USDT refund)
+    // Fund-moving steps run on Arbitrum Sepolia + Signet (new mainnet
+    // swaps are refused until external audit); the refund mechanics
+    // under test are network-agnostic.
     let (arb_mock, btc_mock, arb_state, btc_state) =
-        spawn_mock_arbitrum_and_btc(42161, now_unix, 100_000, 100_000_000);
+        spawn_mock_arbitrum_and_btc(421614, now_unix, 100_000, 100_000_000);
+    let (t0_abort, t1_abort) =
+        btc_evm_timelocks_for(chain_by_id(421614).unwrap(), 72, now_unix);
     let alice_sk = Scalar::from_be_bytes_mod_n(&sha256(b"abort-alice-sk"));
     let bob_internal_sk = Scalar::from_be_bytes_mod_n(&sha256(b"abort-bob-internal"));
     let alice_claim_sk = Scalar::from_be_bytes_mod_n(&sha256(b"abort-alice-claim"));
@@ -956,6 +972,10 @@ fn test_btc_arbitrum_usdt_adversarial_guards_and_abort_refunds() {
     let r_sk = Scalar::from_u64(67890);
     let r_pt = mul_g_ct(r_sk);
     let abort_terms = BtcEvmSwapTerms {
+        btc_network: TaprootNetwork::Signet,
+        evm_chain_id: 421614,
+        t0_unix: t0_abort,
+        t1_unix: t1_abort,
         evm_depositor: alice_addr,
         btc_locker_internal_pubkey: mul_g_ct(bob_internal_sk).to_compressed_bytes(),
         btc_taker_claim_pubkey: mul_g_ct(alice_claim_sk).to_compressed_bytes(),
@@ -964,7 +984,7 @@ fn test_btc_arbitrum_usdt_adversarial_guards_and_abort_refunds() {
     };
     let bundle = derive_btc_evm_lock_bundle_at_time(&abort_terms, t_pt, r_pt, now_unix).unwrap();
     let expected_abort_code_hash = keccak256(&arb_state.lock().unwrap().escrow_code);
-    let alice_arb = EvmAdapter::new(42161, format!("http://{}", arb_mock.addr), [0xEE; 20])
+    let alice_arb = EvmAdapter::new(421614, format!("http://{}", arb_mock.addr), [0xEE; 20])
         .unwrap()
         .with_signer_sk(alice_sk)
         .with_expected_escrow_code_hash(expected_abort_code_hash);
@@ -973,7 +993,7 @@ fn test_btc_arbitrum_usdt_adversarial_guards_and_abort_refunds() {
     let lock_rcpt = evm_depositor_lock_asset_at_time(&alice_arb, &bundle, now_unix).unwrap();
     // Advance finalized Arbitrum block timestamp to t0 so Stage.Pending is now irrevocable
     // (early-abort refund window closed on-chain) and Bob may safely lock BTC.
-    arb_state.lock().unwrap().block_timestamp = t0;
+    arb_state.lock().unwrap().block_timestamp = t0_abort;
     let btc_fund = btc_locker_verify_evm_and_fund_btc_at_time(
         &alice_arb,
         &btc_rpc,
@@ -996,7 +1016,7 @@ fn test_btc_arbitrum_usdt_adversarial_guards_and_abort_refunds() {
         min_confs: 1,
         claim_dest_script_pubkey: Vec::new(),
         refund_dest_script_pubkey: Address {
-            network: Network::Mainnet,
+            network: Network::Testnet,
             kind: AddressKind::P2tr(mul_g_ct(bob_refund_sk).x_only_bytes()),
         }
         .script_pubkey(),
@@ -1039,7 +1059,7 @@ fn test_btc_arbitrum_usdt_adversarial_guards_and_abort_refunds() {
             "--rpc",
             &format!("http://{}", arb_mock.addr),
             "--chain-id",
-            "42161",
+            "421614",
         ])
         .output()
         .expect("run evm-status");
@@ -1049,16 +1069,19 @@ fn test_btc_arbitrum_usdt_adversarial_guards_and_abort_refunds() {
         String::from_utf8_lossy(&st_out.stderr)
     );
     let st_stdout = String::from_utf8_lossy(&st_out.stdout);
-    assert!(st_stdout.contains(r#""evm_chain_id": 42161"#), "got: {st_stdout}");
-    assert!(st_stdout.contains(r#""chain_name": "arbitrum-one""#), "got: {st_stdout}");
+    assert!(st_stdout.contains(r#""evm_chain_id": 421614"#), "got: {st_stdout}");
+    assert!(st_stdout.contains(r#""chain_name": "arbitrum-sepolia""#), "got: {st_stdout}");
 
+    // btc-evm-plan on a testnet chain (mainnet plans are refused as new
+    // mainnet swaps); the token is passed by explicit address because
+    // Sepolia has no canonical USDT pin.
     let plan_out = Command::new(bin)
         .args([
             "btc-evm-plan",
             "--chain-id",
-            "42161",
+            "421614",
             "--asset",
-            "usdt",
+            "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9",
             "--escrow",
             "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
             "--btc-sats",
@@ -1076,7 +1099,7 @@ fn test_btc_arbitrum_usdt_adversarial_guards_and_abort_refunds() {
             "--btc-refund-xonly",
             &hex::encode(&mul_g_ct(bob_refund_sk).x_only_bytes()),
             "--network",
-            "mainnet",
+            "signet",
         ])
         .output()
         .expect("run btc-evm-plan");
@@ -1096,7 +1119,7 @@ fn test_btc_arbitrum_usdt_adversarial_guards_and_abort_refunds() {
     );
     assert!(
         plan_stdout.contains("0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9"),
-        "expected Arbitrum One USDT address, got: {plan_stdout}"
+        "expected the explicitly passed USDT token address, got: {plan_stdout}"
     );
     assert!(plan_stdout.contains(r#""protocol_fee_msc": 0"#), "got: {plan_stdout}");
 }
@@ -1104,10 +1127,13 @@ fn test_btc_arbitrum_usdt_adversarial_guards_and_abort_refunds() {
 #[test]
 fn test_btc_arbitrum_usdt_bytecode_pin_and_receipt_nonce_recovery() {
     let now_unix = 1_800_000_000u64;
-    let arb_one = chain_by_id(42161).unwrap();
+    // Fund-moving steps run on Arbitrum Sepolia + Signet (new mainnet
+    // swaps are refused until external audit); bytecode pinning is
+    // enforced identically on test networks when a pin is configured.
+    let arb_one = chain_by_id(421614).unwrap();
     let escrow = [0xEEu8; 20];
     let (arb_mock, btc_mock, arb_state, btc_state) =
-        spawn_mock_arbitrum_and_btc(42161, now_unix, 100_000, 100_000_000);
+        spawn_mock_arbitrum_and_btc(421614, now_unix, 100_000, 100_000_000);
 
     let alice_sk = Scalar::from_be_bytes_mod_n(&sha256(b"pin-alice"));
     let bob_sk = Scalar::from_be_bytes_mod_n(&sha256(b"pin-bob"));
@@ -1118,8 +1144,8 @@ fn test_btc_arbitrum_usdt_bytecode_pin_and_receipt_nonce_recovery() {
     let (t0, t1) = btc_evm_timelocks_for(arb_one, 72, now_unix);
 
     let terms = BtcEvmSwapTerms {
-        btc_network: TaprootNetwork::Mainnet,
-        evm_chain_id: 42161,
+        btc_network: TaprootNetwork::Signet,
+        evm_chain_id: 421614,
         escrow,
         evm_asset: ARBITRUM_ONE_USDT,
         btc_amount_sats: 100_000,
@@ -1137,7 +1163,7 @@ fn test_btc_arbitrum_usdt_bytecode_pin_and_receipt_nonce_recovery() {
     let bundle = derive_btc_evm_lock_bundle_at_time(&terms, t_pt, r_pt, now_unix).unwrap();
     let btc_rpc = BitcoinRpcClient::new(btc_mock.addr.clone());
 
-    let alice_arb = EvmAdapter::new(42161, format!("http://{}", arb_mock.addr), escrow)
+    let alice_arb = EvmAdapter::new(421614, format!("http://{}", arb_mock.addr), escrow)
         .unwrap()
         .with_signer_sk(alice_sk);
     let lock_rcpt = evm_depositor_lock_asset_at_time(&alice_arb, &bundle, now_unix).unwrap();
@@ -1145,7 +1171,7 @@ fn test_btc_arbitrum_usdt_bytecode_pin_and_receipt_nonce_recovery() {
 
     // 1. Pinned wrong runtime bytecode hash MUST fail closed (blocks fake/proxy escrow contracts).
     let wrong_pin = [0xAAu8; 32];
-    let bob_wrong_pin = EvmAdapter::new(42161, format!("http://{}", arb_mock.addr), escrow)
+    let bob_wrong_pin = EvmAdapter::new(421614, format!("http://{}", arb_mock.addr), escrow)
         .unwrap()
         .with_expected_escrow_code_hash(wrong_pin);
     let pin_err = btc_locker_verify_evm_and_fund_btc_at_time(
@@ -1165,7 +1191,7 @@ fn test_btc_arbitrum_usdt_bytecode_pin_and_receipt_nonce_recovery() {
     // 2. Empty runtime bytecode (EOA / undeployed address) MUST fail closed even without explicit pin.
     let saved_code = arb_state.lock().unwrap().escrow_code.clone();
     arb_state.lock().unwrap().escrow_code.clear();
-    let bob_unpinned = EvmAdapter::new(42161, format!("http://{}", arb_mock.addr), escrow).unwrap();
+    let bob_unpinned = EvmAdapter::new(421614, format!("http://{}", arb_mock.addr), escrow).unwrap();
     let empty_err = btc_locker_verify_evm_and_fund_btc_at_time(
         &bob_unpinned,
         &btc_rpc,
@@ -1195,7 +1221,7 @@ fn test_btc_arbitrum_usdt_bytecode_pin_and_receipt_nonce_recovery() {
         t1,
         nonce: actual_nonce,
     };
-    let actual_swap_id = compute_evm_swap_id(42161, &escrow, &actual_tuple);
+    let actual_swap_id = compute_evm_swap_id(421614, &escrow, &actual_tuple);
     let mut event_data = vec![0u8; 9 * 32];
     event_data[8 * 32 + 24..9 * 32].copy_from_slice(&actual_nonce.to_be_bytes());
     let topic0 = hex::encode(&swap_locked_event_topic());
@@ -1232,12 +1258,12 @@ fn test_btc_arbitrum_usdt_bytecode_pin_and_receipt_nonce_recovery() {
     assert!(forge_err.to_string().contains("recomputed canonical swap_id"), "got: {forge_err}");
 
     // 5. Zero escrow address MUST be refused by EvmAdapter::new
-    assert!(EvmAdapter::new(42161, format!("http://{}", arb_mock.addr), [0u8; 20]).is_err());
+    assert!(EvmAdapter::new(421614, format!("http://{}", arb_mock.addr), [0u8; 20]).is_err());
 
     // 6. Alice-side approve() / lock() bytecode pin enforcement: ZERO approve or lock txs
     //    may be broadcast if escrow runtime bytecode is empty (EOA) or mismatches pinned hash!
     let tx_count_before = arb_state.lock().unwrap().raw_txs.len();
-    let alice_wrong_pin = EvmAdapter::new(42161, format!("http://{}", arb_mock.addr), escrow)
+    let alice_wrong_pin = EvmAdapter::new(421614, format!("http://{}", arb_mock.addr), escrow)
         .unwrap()
         .with_signer_sk(alice_sk)
         .with_expected_escrow_code_hash([0xeeu8; 32]);
@@ -1620,8 +1646,15 @@ fn test_bf2_bundle_derivation_refuses_fake_clocks_and_doa_windows() {
 fn test_bf2_lock_and_set_ready_refuse_stalled_sequencer_and_short_t1() {
     let now_unix = 1_800_000_000u64;
     let escrow = [0xEEu8; 20];
+    // Arbitrum Sepolia + Signet: the lock/setReady steps under test
+    // move funds, and new mainnet swaps are refused until external
+    // audit before the stall/margin checks can even run. The stall,
+    // t0-lead, and t1-margin refusals are exercised on test networks
+    // with the testnet margin (72 * 600 + 600 = 43_800s for csv=72);
+    // the literal mainnet margin stays covered by the pure
+    // derivation/presign tests above, which move no funds.
     let (arb_mock, _btc_mock, arb_state, _btc_state) =
-        spawn_mock_arbitrum_and_btc(42161, now_unix, 100_000, 100_000_000);
+        spawn_mock_arbitrum_and_btc(421614, now_unix, 100_000, 100_000_000);
 
     let alice_evm_sk = Scalar::from_be_bytes_mod_n(&sha256(b"bf2-alice-evm"));
     let bob_evm_sk = Scalar::from_be_bytes_mod_n(&sha256(b"bf2-bob-evm"));
@@ -1630,13 +1663,14 @@ fn test_bf2_lock_and_set_ready_refuse_stalled_sequencer_and_short_t1() {
     let t_pt = mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"bf-clock-t")));
     let r_pt = mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"bf-clock-r")));
 
-    let chain = chain_by_id(42161).unwrap();
+    let chain = chain_by_id(421614).unwrap();
     let (t0, t1) = btc_evm_timelocks_for(chain, 72, now_unix);
     assert_eq!(t0, now_unix + 2_700);
-    assert_eq!(t1, t0 + 136_800);
+    // Testnet window for csv=72: 72 * 600 + 600 = 43_800s.
+    assert_eq!(t1, t0 + 43_800);
     let terms = BtcEvmSwapTerms {
-        btc_network: TaprootNetwork::Mainnet,
-        evm_chain_id: 42161,
+        btc_network: TaprootNetwork::Signet,
+        evm_chain_id: 421614,
         escrow,
         evm_asset: ARBITRUM_ONE_USDT,
         btc_amount_sats: 100_000,
@@ -1653,7 +1687,7 @@ fn test_bf2_lock_and_set_ready_refuse_stalled_sequencer_and_short_t1() {
     };
     let bundle = derive_btc_evm_lock_bundle_at_time(&terms, t_pt, r_pt, now_unix).unwrap();
     let code_hash = keccak256(&arb_state.lock().unwrap().escrow_code);
-    let alice_arb = EvmAdapter::new(42161, format!("http://{}", arb_mock.addr), escrow)
+    let alice_arb = EvmAdapter::new(421614, format!("http://{}", arb_mock.addr), escrow)
         .unwrap()
         .with_signer_sk(alice_evm_sk)
         .with_expected_escrow_code_hash(code_hash);
@@ -1673,12 +1707,13 @@ fn test_bf2_lock_and_set_ready_refuse_stalled_sequencer_and_short_t1() {
         assert!(st.raw_txs.is_empty());
     }
 
-    // Attack 2: counterparty-shortened t1 (t0 + 100_000s, i.e. 36_800s
-    // short of the literal 136_800s margin). The t0 lead still passes,
-    // so only the t1 margin can refuse this lock.
+    // Attack 2: counterparty-shortened t1 (t0 + 40_000s, leaving only
+    // 42_700s from now, short of the literal 43_800s testnet margin).
+    // The t0 lead still passes, so only the t1 margin can refuse this
+    // lock.
     arb_state.lock().unwrap().block_timestamp = now_unix;
     let mut short_bundle = bundle.clone();
-    short_bundle.evm_params.t1 = t0 + 100_000;
+    short_bundle.evm_params.t1 = t0 + 40_000;
     let err = evm_depositor_lock_asset_at_time(&alice_arb, &short_bundle, now_unix)
         .expect_err("lock with a shortened t1 must be refused")
         .to_string();

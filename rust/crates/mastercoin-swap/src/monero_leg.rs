@@ -12,6 +12,7 @@ use std::sync::atomic::{compiler_fence, Ordering};
 use mastercoin_wire::hex;
 
 use crate::dleq::{ed_add_mod_l, ed_mul_g_ct, ed_point_to_bytes, ed_reduce_mod_l, U256};
+use crate::network_gate::{ensure_xmr_network_allowed_for_new_swap, verify_xmr_rpc_network};
 use crate::swap_leg::{ClaimArtifact, LockReceipt, RefundArtifact, SwapError, SwapLeg};
 
 // ---------------------------------------------------------------------------
@@ -169,6 +170,31 @@ pub fn encode_monero_standard_address(
     let checksum = keccak256(&payload[0..65]);
     payload[65..69].copy_from_slice(&checksum[0..4]);
     monero_base58_encode(&payload)
+}
+
+/// Network of a Monero address from the prefix byte of its first
+/// Base58 block (standard, integrated, and subaddress prefixes).
+/// Returns `None` for undecodable input or an unknown prefix.
+pub fn monero_network_from_address(address: &str) -> Option<MoneroNetwork> {
+    let bytes = address.as_bytes();
+    if bytes.len() < ENCODED_BLOCK_SIZES[8] {
+        return None;
+    }
+    let mut num: u128 = 0;
+    for &c in &bytes[..ENCODED_BLOCK_SIZES[8]] {
+        let digit = MONERO_B58_ALPHABET.iter().position(|&a| a == c)? as u128;
+        num = num * 58 + digit;
+    }
+    if num > u64::MAX as u128 {
+        return None;
+    }
+    match (num >> 56) as u8 {
+        // Standard, integrated, and subaddress prefixes per network.
+        0x12 | 0x13 | 0x2a => Some(MoneroNetwork::Mainnet),
+        0x18 | 0x19 | 0x24 => Some(MoneroNetwork::Stagenet),
+        0x35 | 0x36 | 0x3f => Some(MoneroNetwork::Testnet),
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -925,10 +951,19 @@ impl SwapLeg for MoneroAdapterLeg {
     }
 
     fn lock_address(&self) -> Result<String, SwapError> {
+        // Opening a new swap: a mainnet lock address must never be
+        // handed out as a funding target. Claim/refund of existing
+        // locks do not pass through here.
+        ensure_xmr_network_allowed_for_new_swap(self.network)?;
         Ok(self.lock_standard_address())
     }
 
     fn verify_lock(&self, expected_amount: u64) -> Result<LockReceipt, SwapError> {
+        ensure_xmr_network_allowed_for_new_swap(self.network)?;
+        // The configured network alone does not bind the connected
+        // wallet: verify its actual network before crediting any
+        // transfer it reports for a new swap.
+        verify_xmr_rpc_network(&self.rpc, self.network)?;
         let lock_addr = self.lock_standard_address();
         let transfers = self.rpc.get_incoming_transfers()?;
         // Find an unencumbered (unlock_time == 0, !double_spend_seen, not abnormally locked)

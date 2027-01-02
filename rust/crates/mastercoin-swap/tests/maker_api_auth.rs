@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use mastercoin_shielded::subaddress::ShieldedNetwork;
 use mastercoin_shielded::wallet_daemon::ShieldedWallet;
 use mastercoin_swap::daemon::{
     compute_swap_id, maker_operator_token_hash, maker_participant_token_hash, MakerConfig,
@@ -389,13 +390,17 @@ fn missing_wrong_malformed_and_cross_swap_tokens_are_refused_without_state_chang
 #[test]
 fn shielded_routes_require_the_same_swap_participant_token() {
     let context = "mastercoin-swap:auth-shielded:test";
+    // Test-network shielded wallets matching the signet maker config
+    // (new mainnet swaps are refused until external audit).
     let maker_wallet =
-        ShieldedWallet::from_seed(&sha256(b"auth-shielded-maker-wallet"), "127.0.0.1:9");
+        ShieldedWallet::from_seed(&sha256(b"auth-shielded-maker-wallet"), "127.0.0.1:9")
+            .with_network(ShieldedNetwork::Signet);
     let taker_wallet =
-        ShieldedWallet::from_seed(&sha256(b"auth-shielded-taker-wallet"), "127.0.0.1:9");
+        ShieldedWallet::from_seed(&sha256(b"auth-shielded-taker-wallet"), "127.0.0.1:9")
+            .with_network(ShieldedNetwork::Signet);
     let taker_msc1 = taker_wallet
         .address()
-        .encode_unified()
+        .encode_unified_for_network(ShieldedNetwork::Signet)
         .expect("encode taker msc1 address");
 
     let mut server = MakerSwapServer::start_with_mode(

@@ -134,8 +134,10 @@ fn b2_builder_outputs_have_equal_envelope_lengths() {
     let state = ShieldedPoolState::new(pool_id, vec![1], 4, None).unwrap();
     let mut pool = ShieldedPoolServer::start("127.0.0.1:0", state, admin_tok, None).unwrap();
 
-    let mut alice = ShieldedWallet::from_seed(&sha256(b"gem1048-alice"), pool.bind_addr.clone());
-    let mut bob = ShieldedWallet::from_seed(&sha256(b"gem1048-bob"), pool.bind_addr.clone());
+    let mut alice = ShieldedWallet::from_seed(&sha256(b"gem1048-alice"), pool.bind_addr.clone())
+        .with_network(mastercoin_shielded::subaddress::ShieldedNetwork::Regtest);
+    let mut bob = ShieldedWallet::from_seed(&sha256(b"gem1048-bob"), pool.bind_addr.clone())
+        .with_network(mastercoin_shielded::subaddress::ShieldedNetwork::Regtest);
     let decoy = ShieldedWallet::from_seed(&sha256(b"gem1048-decoy"), pool.bind_addr.clone());
     let alice_addr = alice.address();
     let bob_primary = bob.address();
@@ -425,7 +427,10 @@ fn b1_cover_to_account_zero_index_survives_save_restore() {
 fn b1_refund_to_account_zero_index_survives_save_restore() {
     let (mut pool, mut alice, _admin_hex, path) =
         explicit_subnote_fixture("refund53", b"gem1048-b1-refund", 5, 3);
-    let bob = ShieldedWallet::from_seed(&sha256(b"gem1048-b1-bob"), pool.bind_addr.clone());
+    // New mainnet swaps are refused until external audit.
+    alice = alice.with_network(mastercoin_shielded::subaddress::ShieldedNetwork::Regtest);
+    let bob = ShieldedWallet::from_seed(&sha256(b"gem1048-b1-bob"), pool.bind_addr.clone())
+        .with_network(mastercoin_shielded::subaddress::ShieldedNetwork::Regtest);
     let t_secp = mul_g_ct(Scalar::from_u64(0xFEED)).to_bytes();
     let lock = alice
         .lock_adaptor_swap(&ShieldedRecipient::Primary(bob.address()), 1, 400, &t_secp, 5, b"swap-memo")
@@ -484,8 +489,10 @@ fn b1_cover_and_refund_fail_closed_near_persisted_capacity() {
     )
     .unwrap();
     let stored = decrypt_wallet_bytes(&raw, "correct-horse-1").unwrap();
+    // New mainnet swaps are refused until external audit.
     let mut alice =
-        ShieldedWallet::from_stored_wallet(&stored, stored.pool_addr.clone()).unwrap();
+        ShieldedWallet::from_stored_wallet(&stored, stored.pool_addr.clone()).unwrap()
+            .with_network(mastercoin_shielded::subaddress::ShieldedNetwork::Regtest);
     let alice_sub = alice.subaddress(SubaddressIndex::new(4, 2)).unwrap();
     let decoy = ShieldedWallet::from_seed(&sha256(b"gem1048-b1-cap-decoy"), pool.bind_addr.clone());
     for i in 0..3u8 {
@@ -504,7 +511,8 @@ fn b1_cover_and_refund_fail_closed_near_persisted_capacity() {
         .send_cover_traffic(1)
         .expect_err("cover past persisted capacity must fail closed");
     assert!(err.contains("capacity"), "got: {err}");
-    let bob = ShieldedWallet::from_seed(&sha256(b"gem1048-b1-cap-bob"), pool.bind_addr.clone());
+    let bob = ShieldedWallet::from_seed(&sha256(b"gem1048-b1-cap-bob"), pool.bind_addr.clone())
+        .with_network(mastercoin_shielded::subaddress::ShieldedNetwork::Regtest);
     let t_secp = mul_g_ct(Scalar::from_u64(0xBEEF)).to_bytes();
     let err = alice
         .lock_adaptor_swap(&ShieldedRecipient::Primary(bob.address()), 1, 400, &t_secp, 5, b"m")

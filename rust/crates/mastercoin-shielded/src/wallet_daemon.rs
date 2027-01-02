@@ -863,6 +863,23 @@ impl ShieldedWallet {
         self
     }
 
+    /// Refuse to open a new swap from a mainnet-bound wallet. This is
+    /// the shielded crate's own choke point for new-swap refusals: the
+    /// wallet's network is the only binding between a shielded pool
+    /// and an L1 network, and `from_seed` defaults it to mainnet, so
+    /// every fund-moving swap-opening method must pass through here
+    /// before proving or submitting anything. Settlement and refund
+    /// of existing locks do not pass through here.
+    pub fn ensure_new_swap_allowed(&self) -> Result<(), String> {
+        if self.network == ShieldedNetwork::Mainnet {
+            return Err(
+                "refuse new mainnet swaps until external audit: shielded wallet network is mainnet"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
     pub fn persistent_path(&self) -> Option<&std::path::Path> {
         self.persistent_path.as_deref()
     }
@@ -1802,6 +1819,7 @@ impl ShieldedWallet {
         refund_epoch: u32,
         memo: &[u8],
     ) -> Result<crate::swap_lock::ShieldedAdaptorLockM2, String> {
+        self.ensure_new_swap_allowed()?;
         if amount == 0 {
             return Err("swap amount must be > 0".into());
         }
@@ -2162,6 +2180,7 @@ impl ShieldedWallet {
         ),
         String,
     > {
+        self.ensure_new_swap_allowed()?;
         let iso = self.scan_token();
         let status_body = http_request_via_isolated(
             &self.pool_addr,
@@ -2227,6 +2246,7 @@ impl ShieldedWallet {
         send_amount: u64,
         memo: &[u8],
     ) -> Result<(usize, [u8; 33], DecoyInputWitnessM2, Vec<BlindedOutputSpecM2>), String> {
+        self.ensure_new_swap_allowed()?;
         if send_amount == 0 {
             return Err("send_amount must be > 0".into());
         }

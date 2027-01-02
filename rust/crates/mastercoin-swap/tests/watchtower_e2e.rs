@@ -47,6 +47,8 @@ fn sample_record(
         t_ed: [6u8; 32],
         claim_sighash: [7u8; 32],
         presig: None,
+        live_claim_presig_issued: false,
+        btc_claim_fee_sats: None,
         btc_funding_txid: Some("aa".repeat(32)),
         btc_funding_vout: Some(0),
         btc_funding_sats: Some(100_000),
@@ -346,6 +348,50 @@ fn test_msc_high_01_maker_force_refund_falls_back_to_claim_sweep_and_msc_high_02
     let refund_tx_hex = refund_artifact.txid_or_hex;
     let refund_txid = "33".repeat(32);
 
+    // Framed HTTP request reader for the mock RPC servers below: a
+    // single `read()` can return a partial request (and closing the
+    // socket with unread bytes resets the connection on Windows,
+    // surfacing as Winsock 10053 in the client), so read until the
+    // headers plus the full Content-Length body have arrived.
+    fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+        use std::io::Read as _;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut data = Vec::with_capacity(1024);
+        let mut buf = [0u8; 8192];
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    data.extend_from_slice(&buf[..n]);
+                    if let Some(hdr_end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdrs = String::from_utf8_lossy(&data[..hdr_end]);
+                        let content_len = hdrs
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())?
+                            })
+                            .unwrap_or(0);
+                        if data.len() >= hdr_end + 4 + content_len {
+                            break;
+                        }
+                    }
+                }
+                Err(ref e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::Interrupted =>
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&data).to_string()
+    }
+
     // Helper to spawn a minimal mock Bitcoin RPC serving a single confirmed spending tx
     let spawn_mock_btc = |spend_txid: String, spend_hex: String, tip_height: u64| {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -359,9 +405,7 @@ fn test_msc_high_01_maker_force_refund_falls_back_to_claim_sweep_and_msc_high_02
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
-                        let mut buf = [0u8; 8192];
-                        let n = stream.read(&mut buf).unwrap_or(0);
-                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        let req = read_http_request(&mut stream);
                         let body = if req.contains(r#""getblockcount""#) {
                             format!(r#"{{"result":{tip_height},"error":null,"id":"1"}}"#)
                         } else if req.contains(r#""gettxout""#) {
@@ -390,6 +434,8 @@ fn test_msc_high_01_maker_force_refund_falls_back_to_claim_sweep_and_msc_high_02
                             body
                         );
                         let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
@@ -415,9 +461,7 @@ fn test_msc_high_01_maker_force_refund_falls_back_to_claim_sweep_and_msc_high_02
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
-                        let mut buf = [0u8; 8192];
-                        let n = stream.read(&mut buf).unwrap_or(0);
-                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        let req = read_http_request(&mut stream);
                         reqs_bg.lock().unwrap().push(req.clone());
                         let body = if req.contains(r#""generate_from_keys""#) {
                             r#"{"id":"0","jsonrpc":"2.0","result":{"address":"","info":"ok"}}"#
@@ -436,6 +480,8 @@ fn test_msc_high_01_maker_force_refund_falls_back_to_claim_sweep_and_msc_high_02
                             body
                         );
                         let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
@@ -479,6 +525,8 @@ fn test_msc_high_01_maker_force_refund_falls_back_to_claim_sweep_and_msc_high_02
         t_ed,
         claim_sighash,
         presig: Some(claim_presig),
+        live_claim_presig_issued: false,
+        btc_claim_fee_sats: None,
         btc_funding_txid: Some(funding_txid.clone()),
         btc_funding_vout: Some(0),
         btc_funding_sats: Some(100_000),
@@ -569,6 +617,8 @@ fn test_msc_high_01_maker_force_refund_falls_back_to_claim_sweep_and_msc_high_02
         t_ed,
         claim_sighash,
         presig: None,
+        live_claim_presig_issued: false,
+        btc_claim_fee_sats: None,
         btc_funding_txid: Some(funding_txid),
         btc_funding_vout: Some(0),
         btc_funding_sats: Some(100_000),

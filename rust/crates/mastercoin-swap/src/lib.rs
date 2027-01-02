@@ -23,6 +23,7 @@ pub mod journal;
 pub mod live;
 pub mod ln_leg;
 pub mod monero_leg;
+pub mod network_gate;
 pub mod omni_leg;
 pub mod private_link;
 pub mod omni_p2sh_leg;

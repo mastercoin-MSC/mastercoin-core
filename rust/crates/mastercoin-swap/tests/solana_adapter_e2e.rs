@@ -18,8 +18,52 @@ use mastercoin_swap::dleq::{ed_reduce_mod_l, generate_adaptor_secret, U256};
 use mastercoin_swap::monero_leg::{
     combine_monero_spend_keys, monero_public_from_secret_le, MoneroNetwork,
 };
+use mastercoin_swap::network_gate::SOLANA_DEVNET_GENESIS_HASH;
 use mastercoin_swap::swap_leg::SwapError;
 use mastercoin_wire::hash::sha256;
+
+/// Read a whole HTTP/1.1 request (headers + Content-Length body)
+/// before answering. A single short read can leave unread request
+/// bytes in the socket when it closes, which Winsock turns into an
+/// RST (os error 10053 WSAECONNABORTED) inside the client's later
+/// reads — deterministic under Windows debug runs.
+fn read_framed_http_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
+    let mut raw: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut want_total: Option<usize> = None;
+    while want_total.map(|w| raw.len() < w).unwrap_or(true) {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&chunk[..n]);
+                if want_total.is_none() {
+                    if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let mut body_len = 0usize;
+                        for line in String::from_utf8_lossy(&raw[..hdr_end]).lines() {
+                            if let Some(v) =
+                                line.to_ascii_lowercase().strip_prefix("content-length:")
+                            {
+                                body_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        want_total = Some(hdr_end + 4 + body_len);
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    raw
+}
+
+/// Half-close after responding and drain, so the client sees a
+/// clean FIN after the response, never an RST.
+fn finish_mock_response(stream: &mut std::net::TcpStream) {
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let mut sink = [0u8; 1024];
+    while matches!(stream.read(&mut sink), Ok(n) if n > 0) {}
+}
 
 struct MockSolState {
     slot: u64,
@@ -47,9 +91,8 @@ impl MockSolServer {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                        let mut buf = vec![0u8; 65536];
-                        let n = stream.read(&mut buf).unwrap_or(0);
-                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        let raw = read_framed_http_request(&mut stream);
+                        let req = String::from_utf8_lossy(&raw).to_string();
                         let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
                         let resp_body = handle_sol_rpc(body, &state);
                         let resp = format!(
@@ -58,6 +101,8 @@ impl MockSolServer {
                             resp_body
                         );
                         let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                        finish_mock_response(&mut stream);
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(2));
@@ -85,6 +130,15 @@ impl Drop for MockSolServer {
 
 fn handle_sol_rpc(body: &str, state: &Arc<Mutex<MockSolState>>) -> String {
     let st = state.lock().unwrap();
+    // The fund/ready paths verify the connected node's actual cluster
+    // via `getGenesisHash` before sending anything (new mainnet swaps
+    // are refused until external audit, fail closed when unverifiable);
+    // this mock node is a devnet node.
+    if body.contains(r#""method":"getGenesisHash""#) {
+        return format!(
+            r#"{{"jsonrpc":"2.0","id":1,"result":"{SOLANA_DEVNET_GENESIS_HASH}"}}"#
+        );
+    }
     if body.contains(r#""method":"getSlot""#) {
         return format!(r#"{{"jsonrpc":"2.0","id":1,"result":{}}}"#, st.slot);
     }
@@ -119,12 +173,14 @@ fn test_solana_adapter_full_usdc_xmr_lifecycle_and_adversarial() {
     let sb_be = secret_b.to_secp_scalar().to_be_bytes();
 
     let now = 1_750_000_000u64;
+    // Devnet + Stagenet: fund-moving steps run on test networks (new
+    // mainnet swaps are refused until external audit).
     let params = SolanaLockParams {
-        cluster: SolanaCluster::MainnetBeta,
+        cluster: SolanaCluster::Devnet,
         program_id,
         mint: usdc_mint,
         amount_atomic: 500_000_000, // 500 USDC
-        monero_network: MoneroNetwork::Mainnet,
+        monero_network: MoneroNetwork::Stagenet,
         xmr_amount_piconero: 250_000_000_000,
         depositor,
         recipient,
@@ -155,7 +211,7 @@ fn test_solana_adapter_full_usdc_xmr_lifecycle_and_adversarial() {
         },
     }));
     let srv = MockSolServer::start(st.clone());
-    let adapter = SolanaAdapter::new(SolanaCluster::MainnetBeta, srv.url.clone(), program_id);
+    let adapter = SolanaAdapter::new(SolanaCluster::Devnet, srv.url.clone(), program_id);
     assert_eq!(adapter.curve_mode(), CounterpartyCurve::Ed25519NativeSameCurve);
 
     // 1. Fund lock & verify journal envelope roundtrip
@@ -168,7 +224,7 @@ fn test_solana_adapter_full_usdc_xmr_lifecycle_and_adversarial() {
     let verified = adapter
         .verify_lock_finalized(&params, &handle, None, &sa_ed, None, &sb_ed)
         .expect("verify finalized");
-    assert_eq!(verified.chain_domain_id, "solana:mainnet-beta");
+    assert_eq!(verified.chain_domain_id, "solana:devnet");
     assert_eq!(verified.amount_atomic, 500_000_000);
 
     // Adversarial: wrong Ed25519 key rejected

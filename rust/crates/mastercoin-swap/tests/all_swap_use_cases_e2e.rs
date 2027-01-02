@@ -29,6 +29,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use mastercoin_shielded::l1_bridge::BTC_ASSET_ID;
 use mastercoin_shielded::pool_server::{ShieldedPoolServer, ShieldedPoolState};
 use mastercoin_shielded::sha256::sha256 as shielded_sha256;
+use mastercoin_shielded::subaddress::ShieldedNetwork;
 use mastercoin_shielded::wallet_daemon::{
     build_hybrid_pegin_note, ShieldedRecipient, ShieldedWallet,
 };
@@ -69,6 +70,49 @@ use mastercoin_swap::utxo_leg::{UtxoChainParams, UtxoTaprootLeg, UtxoTaprootLock
 use mastercoin_wire::hash::sha256;
 use mastercoin_wire::hex;
 use mastercoin_wire::tx::OutPoint;
+
+/// Read a whole HTTP/1.1 request (headers + Content-Length body)
+/// before answering. A single short read can leave unread request
+/// bytes in the socket when it closes, which Winsock turns into an
+/// RST (os error 10053 WSAECONNABORTED) inside the client's later
+/// reads — deterministic under Windows debug runs.
+fn read_framed_http_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
+    let mut raw: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut want_total: Option<usize> = None;
+    while want_total.map(|w| raw.len() < w).unwrap_or(true) {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&chunk[..n]);
+                if want_total.is_none() {
+                    if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let mut body_len = 0usize;
+                        for line in String::from_utf8_lossy(&raw[..hdr_end]).lines() {
+                            if let Some(v) =
+                                line.to_ascii_lowercase().strip_prefix("content-length:")
+                            {
+                                body_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        want_total = Some(hdr_end + 4 + body_len);
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    raw
+}
+
+/// Half-close after responding and drain, so the client sees a
+/// clean FIN after the response, never an RST.
+fn finish_mock_response(stream: &mut std::net::TcpStream) {
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let mut sink = [0u8; 1024];
+    while matches!(stream.read(&mut sink), Ok(n) if n > 0) {}
+}
 
 fn unique_temp_path(prefix: &str) -> std::path::PathBuf {
     let nanos = SystemTime::now()
@@ -125,11 +169,19 @@ fn spawn_mock_monero_rpc_with_confs(
                 Ok((mut s, _)) => {
                     let _ = s.set_nonblocking(false);
                     let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-                    let mut buf = [0u8; 8192];
-                    let n = s.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let raw = read_framed_http_request(&mut s);
+                    let req = String::from_utf8_lossy(&raw).to_string();
                     calls_bg.lock().unwrap().push(req.clone());
-                    let body = if req.contains(r#""method":"generate_from_keys""#) {
+                    let body = if req.contains(r#""method":"get_address""#) {
+                        format!(
+                            r#"{{"jsonrpc":"2.0","id":"0","result":{{"address":"{}"}}}}"#,
+                            encode_monero_standard_address(
+                                MoneroNetwork::Stagenet,
+                                &[0x11u8; 32],
+                                &[0x22u8; 32]
+                            )
+                        )
+                    } else if req.contains(r#""method":"generate_from_keys""#) {
                         r#"{"jsonrpc":"2.0","id":"0","result":{"address":"5mock","info":"ok"}}"#
                             .to_string()
                     } else if req.contains(r#""method":"refresh""#) {
@@ -160,6 +212,8 @@ fn spawn_mock_monero_rpc_with_confs(
                         body
                     );
                     let _ = s.write_all(resp.as_bytes());
+                    let _ = s.flush();
+                    finish_mock_response(&mut s);
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(2));
@@ -181,8 +235,12 @@ fn test_use_case_1_shielded_bitcoin_sbtc_to_monero_xmr_full_daemon_and_subaddres
     let state = ShieldedPoolState::new(pool_id, allowed.clone(), 4, Some(wal_path.clone())).unwrap();
     let mut pool = ShieldedPoolServer::start("127.0.0.1:0", state, admin_token, None).unwrap();
 
-    let maker_wallet = ShieldedWallet::from_seed(&sha256(b"maker-sbtc"), pool.bind_addr.clone());
-    let taker_wallet = ShieldedWallet::from_seed(&sha256(b"taker-sbtc"), pool.bind_addr.clone());
+    // Test-network shielded wallets to match the signet daemon config
+    // below (new mainnet swaps are refused until external audit).
+    let maker_wallet = ShieldedWallet::from_seed(&sha256(b"maker-sbtc"), pool.bind_addr.clone())
+        .with_network(ShieldedNetwork::Signet);
+    let taker_wallet = ShieldedWallet::from_seed(&sha256(b"taker-sbtc"), pool.bind_addr.clone())
+        .with_network(ShieldedNetwork::Signet);
     let decoy1 = ShieldedWallet::from_seed(&sha256(b"decoy1"), pool.bind_addr.clone());
     let decoy2 = ShieldedWallet::from_seed(&sha256(b"decoy2"), pool.bind_addr.clone());
     let decoy3 = ShieldedWallet::from_seed(&sha256(b"decoy3"), pool.bind_addr.clone());
@@ -310,8 +368,11 @@ fn test_use_case_2_shielded_msc_usdt_and_smart_property_to_xmr_swap_session_e2e(
     let state = ShieldedPoolState::new(pool_id, vec![BTC_ASSET_ID, 1, 31, 777], 4, None).unwrap();
     let mut pool = ShieldedPoolServer::start("127.0.0.1:0", state, admin_token, None).unwrap();
 
-    let mut maker = ShieldedWallet::from_seed(&sha256(b"maker-tokens"), pool.bind_addr.clone());
-    let taker = ShieldedWallet::from_seed(&sha256(b"taker-tokens"), pool.bind_addr.clone());
+    // Test-network shielded wallets (new mainnet swaps are refused until external audit).
+    let mut maker = ShieldedWallet::from_seed(&sha256(b"maker-tokens"), pool.bind_addr.clone())
+        .with_network(ShieldedNetwork::Signet);
+    let taker = ShieldedWallet::from_seed(&sha256(b"taker-tokens"), pool.bind_addr.clone())
+        .with_network(ShieldedNetwork::Signet);
     let d1 = ShieldedWallet::from_seed(&sha256(b"d1"), pool.bind_addr.clone());
     let d2 = ShieldedWallet::from_seed(&sha256(b"d2"), pool.bind_addr.clone());
 
@@ -332,11 +393,15 @@ fn test_use_case_2_shielded_msc_usdt_and_smart_property_to_xmr_swap_session_e2e(
             .lock()
             .unwrap()
             .address()
-            .encode_unified()
+            .encode_unified_for_network(ShieldedNetwork::Signet)
             .unwrap();
         let lock = maker
             .lock_adaptor_swap(
-                &ShieldedRecipient::decode_unified(&taker_addr_str).unwrap(),
+                &ShieldedRecipient::decode_unified_for_network(
+                    &taker_addr_str,
+                    ShieldedNetwork::Signet,
+                )
+                .unwrap(),
                 asset_id,
                 swap_amt,
                 &t_secp,
@@ -418,11 +483,15 @@ fn test_use_case_3_shielded_swap_anti_frontrun_disjoint_timelock_and_timeout_ref
     let state = ShieldedPoolState::new(pool_id, vec![BTC_ASSET_ID, 1], 4, None).unwrap();
     let mut pool = ShieldedPoolServer::start("127.0.0.1:0", state, admin_token, None).unwrap();
 
-    let mut maker = ShieldedWallet::from_seed(&sha256(b"adv-maker"), pool.bind_addr.clone());
+    // Test-network shielded wallets (new mainnet swaps are refused until external audit).
+    let mut maker = ShieldedWallet::from_seed(&sha256(b"adv-maker"), pool.bind_addr.clone())
+        .with_network(ShieldedNetwork::Signet);
     // Separate clone of Maker wallet BEFORE lock to simulate malicious Maker attempting a double-spend!
     let mut malicious_maker_clone =
-        ShieldedWallet::from_seed(&sha256(b"adv-maker"), pool.bind_addr.clone());
-    let taker = ShieldedWallet::from_seed(&sha256(b"adv-taker"), pool.bind_addr.clone());
+        ShieldedWallet::from_seed(&sha256(b"adv-maker"), pool.bind_addr.clone())
+            .with_network(ShieldedNetwork::Signet);
+    let taker = ShieldedWallet::from_seed(&sha256(b"adv-taker"), pool.bind_addr.clone())
+        .with_network(ShieldedNetwork::Signet);
     let d1 = ShieldedWallet::from_seed(&sha256(b"adv-d1"), pool.bind_addr.clone());
     let d2 = ShieldedWallet::from_seed(&sha256(b"adv-d2"), pool.bind_addr.clone());
     let d3 = ShieldedWallet::from_seed(&sha256(b"adv-d3"), pool.bind_addr.clone());
@@ -436,7 +505,10 @@ fn test_use_case_3_shielded_swap_anti_frontrun_disjoint_timelock_and_timeout_ref
     malicious_maker_clone.sync_from_pool().unwrap();
 
     let (secret, t_secp, t_ed) = generate_adaptor_secret();
-    let taker_addr_str = taker.address().encode_unified().unwrap();
+    let taker_addr_str = taker
+        .address()
+        .encode_unified_for_network(ShieldedNetwork::Signet)
+        .unwrap();
     let lock = maker
         .lock_adaptor_swap(
             &ShieldedRecipient::Primary(taker.address()),
@@ -625,9 +697,8 @@ fn test_use_case_4_l1_omni_property_to_monero_xmr_daemon_and_onchain_witness_ext
         while !stop_rpc_c.load(Ordering::Relaxed) {
             if let Ok((mut s, _)) = rpc_listener.accept() {
                 let _ = s.set_nonblocking(false);
-                let mut buf = [0u8; 8192];
-                let n = s.read(&mut buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let raw = read_framed_http_request(&mut s);
+                let req = String::from_utf8_lossy(&raw).to_string();
                 let body = if req.contains(r#""method":"gettxout""#) {
                     format!(
                         r#"{{"result":{{"confirmations":3,"value":0.00001746,"scriptPubKey":{{"hex":"{spk_hex}"}}}},"error":null}}"#
@@ -660,6 +731,8 @@ fn test_use_case_4_l1_omni_property_to_monero_xmr_daemon_and_onchain_witness_ext
                     body
                 );
                 let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+                finish_mock_response(&mut s);
             } else {
                 thread::sleep(Duration::from_millis(2));
             }
@@ -707,8 +780,12 @@ fn test_use_case_5_cross_layer_l1_taproot_btc_to_shielded_susdt_and_sbtc_submari
     let state = ShieldedPoolState::new(pool_id, vec![BTC_ASSET_ID, 31], 4, None).unwrap();
     let mut pool = ShieldedPoolServer::start("127.0.0.1:0", state, admin_token, None).unwrap();
 
-    let mut shielded_lp = ShieldedWallet::from_seed(&sha256(b"shielded-lp"), pool.bind_addr.clone());
-    let mut user_wallet = ShieldedWallet::from_seed(&sha256(b"sub-user"), pool.bind_addr.clone());
+    // Test-network shielded wallets matching the signet L1 leg below
+    // (new mainnet swaps are refused until external audit).
+    let mut shielded_lp = ShieldedWallet::from_seed(&sha256(b"shielded-lp"), pool.bind_addr.clone())
+        .with_network(ShieldedNetwork::Signet);
+    let mut user_wallet = ShieldedWallet::from_seed(&sha256(b"sub-user"), pool.bind_addr.clone())
+        .with_network(ShieldedNetwork::Signet);
     let d1 = ShieldedWallet::from_seed(&sha256(b"sub-d1"), pool.bind_addr.clone());
     let d2 = ShieldedWallet::from_seed(&sha256(b"sub-d2"), pool.bind_addr.clone());
 
@@ -763,7 +840,9 @@ fn test_use_case_5_cross_layer_l1_taproot_btc_to_shielded_susdt_and_sbtc_submari
 
     // Leg B: LP locks 199,000 sats of Shielded BTC (asset_id = 0) to User's fresh PQ subaddress!
     let (_, user_sub) = user_wallet.next_receiving_subaddress(0).unwrap();
-    let user_sub_str = user_sub.encode_unified().unwrap();
+    let user_sub_str = user_sub
+        .encode_unified_for_network(ShieldedNetwork::Signet)
+        .unwrap();
     let lock_b = shielded_lp
         .lock_adaptor_swap(
             &ShieldedRecipient::Subaddress(user_sub),
@@ -819,8 +898,10 @@ fn test_use_case_6_in_pool_2party_non_custodial_shielded_sbtc_to_smsc_and_susdt_
     let state = ShieldedPoolState::new(pool_id, vec![BTC_ASSET_ID, 1, 31], 4, None).unwrap();
     let mut pool = ShieldedPoolServer::start("127.0.0.1:0", state, admin_token, None).unwrap();
 
-    let mut alice = ShieldedWallet::from_seed(&sha256(b"alice-dex"), pool.bind_addr.clone());
-    let mut bob = ShieldedWallet::from_seed(&sha256(b"bob-dex"), pool.bind_addr.clone());
+    let mut alice = ShieldedWallet::from_seed(&sha256(b"alice-dex"), pool.bind_addr.clone())
+        .with_network(ShieldedNetwork::Regtest);
+    let mut bob = ShieldedWallet::from_seed(&sha256(b"bob-dex"), pool.bind_addr.clone())
+        .with_network(ShieldedNetwork::Regtest);
     let d1 = ShieldedWallet::from_seed(&sha256(b"dex-d1"), pool.bind_addr.clone());
     let d2 = ShieldedWallet::from_seed(&sha256(b"dex-d2"), pool.bind_addr.clone());
 
@@ -887,8 +968,11 @@ fn test_use_case_7_shielded_sbtc_to_litecoin_taproot_utxo_leg() {
     let state = ShieldedPoolState::new(pool_id, vec![BTC_ASSET_ID, 1], 4, None).unwrap();
     let mut pool = ShieldedPoolServer::start("127.0.0.1:0", state, admin_token, None).unwrap();
 
-    let mut maker = ShieldedWallet::from_seed(&sha256(b"sbtc-ltc-maker"), pool.bind_addr.clone());
-    let taker = ShieldedWallet::from_seed(&sha256(b"sbtc-ltc-taker"), pool.bind_addr.clone());
+    // Test-network shielded wallets (new mainnet swaps are refused until external audit).
+    let mut maker = ShieldedWallet::from_seed(&sha256(b"sbtc-ltc-maker"), pool.bind_addr.clone())
+        .with_network(ShieldedNetwork::Signet);
+    let taker = ShieldedWallet::from_seed(&sha256(b"sbtc-ltc-taker"), pool.bind_addr.clone())
+        .with_network(ShieldedNetwork::Signet);
     let d1 = ShieldedWallet::from_seed(&sha256(b"ltc-d1"), pool.bind_addr.clone());
     let d2 = ShieldedWallet::from_seed(&sha256(b"ltc-d2"), pool.bind_addr.clone());
     let d3 = ShieldedWallet::from_seed(&sha256(b"ltc-d3"), pool.bind_addr.clone());
@@ -904,7 +988,10 @@ fn test_use_case_7_shielded_sbtc_to_litecoin_taproot_utxo_leg() {
     t_secp[0] = if t_pt.is_odd_y() { 0x03 } else { 0x02 };
     t_secp[1..33].copy_from_slice(&t_pt.x_only_bytes());
 
-    let taker_addr = taker.address().encode_unified().unwrap();
+    let taker_addr = taker
+        .address()
+        .encode_unified_for_network(ShieldedNetwork::Signet)
+        .unwrap();
     let lock = maker
         .lock_adaptor_swap(
             &ShieldedRecipient::Primary(taker.address()),
@@ -1037,8 +1124,10 @@ fn test_use_case_8_adversarial_qa_regressions_e2e() {
     let state = ShieldedPoolState::new(pool_id, vec![BTC_ASSET_ID, 1, 31], 4, None).unwrap();
     let mut pool = ShieldedPoolServer::start("127.0.0.1:0", state, admin_token, None).unwrap();
 
-    let maker_w = ShieldedWallet::from_seed(&sha256(b"qa-maker"), pool.bind_addr.clone());
-    let taker_w = ShieldedWallet::from_seed(&sha256(b"qa-taker"), pool.bind_addr.clone());
+    let maker_w = ShieldedWallet::from_seed(&sha256(b"qa-maker"), pool.bind_addr.clone())
+        .with_network(ShieldedNetwork::Signet);
+    let taker_w = ShieldedWallet::from_seed(&sha256(b"qa-taker"), pool.bind_addr.clone())
+        .with_network(ShieldedNetwork::Signet);
     let d1 = ShieldedWallet::from_seed(&sha256(b"qa-d1"), pool.bind_addr.clone());
     let d2 = ShieldedWallet::from_seed(&sha256(b"qa-d2"), pool.bind_addr.clone());
     let d3 = ShieldedWallet::from_seed(&sha256(b"qa-d3"), pool.bind_addr.clone());
@@ -1103,7 +1192,10 @@ fn test_use_case_8_adversarial_qa_regressions_e2e() {
     let (secret, t_secp, t_ed) = generate_adaptor_secret();
     let (_, _, dleq) =
         prove_cross_curve_dleq(&secret, quote.context.as_bytes(), REQUIRED_DLEQ_ROUNDS).unwrap();
-    let taker_addr_str = taker_w.address().encode_unified().unwrap();
+    let taker_addr_str = taker_w
+        .address()
+        .encode_unified_for_network(ShieldedNetwork::Signet)
+        .unwrap();
     let prop = client
         .propose_shielded_swap(&t_secp, &t_ed, &dleq, &taker_addr_str)
         .unwrap();
@@ -1182,7 +1274,11 @@ fn test_use_case_8_adversarial_qa_regressions_e2e() {
         .lock()
         .unwrap()
         .lock_adaptor_swap(
-            &ShieldedRecipient::decode_unified(&taker_addr_str).unwrap(),
+            &ShieldedRecipient::decode_unified_for_network(
+                &taker_addr_str,
+                ShieldedNetwork::Signet,
+            )
+            .unwrap(),
             BTC_ASSET_ID,
             50_000,
             &t_secp,
@@ -1278,6 +1374,8 @@ fn test_use_case_8_adversarial_qa_regressions_e2e() {
         t_ed,
         claim_sighash: [0x44u8; 32],
         presig: None,
+        live_claim_presig_issued: false,
+        btc_claim_fee_sats: None,
         btc_funding_txid: None,
         btc_funding_vout: None,
         btc_funding_sats: None,
@@ -1337,8 +1435,10 @@ fn test_use_case_8_adversarial_qa_regressions_e2e() {
     // -------------------------------------------------------------------------
     // 5. [BLOCKING-5] 2-Party DEX MuSig2 + Schnorr PoK + Incoming Payout Verification
     // -------------------------------------------------------------------------
-    let mut alice = ShieldedWallet::from_seed(&sha256(b"qa-dex-a"), pool.bind_addr.clone());
-    let mut bob = ShieldedWallet::from_seed(&sha256(b"qa-dex-b"), pool.bind_addr.clone());
+    let mut alice = ShieldedWallet::from_seed(&sha256(b"qa-dex-a"), pool.bind_addr.clone())
+        .with_network(ShieldedNetwork::Signet);
+    let mut bob = ShieldedWallet::from_seed(&sha256(b"qa-dex-b"), pool.bind_addr.clone())
+        .with_network(ShieldedNetwork::Signet);
     seed_pegin(&pool, &alice, BTC_ASSET_ID, 100_000, b"a-sbtc");
     seed_pegin(&pool, &bob, 31, 500_000_000, b"b-susdt");
     alice.sync_from_pool().unwrap();
@@ -1465,7 +1565,8 @@ fn test_use_case_8_adversarial_qa_regressions_e2e() {
     let (conf_xmr_addr, stop_conf_xmr, _conf_calls, conf_xmr_handle) =
         spawn_mock_monero_rpc_with_confs(500_000_000_000, 12);
     // Seed Maker with 3 distinct sBTC notes so an unguarded race could lock multiple notes!
-    let race_maker_w = ShieldedWallet::from_seed(&sha256(b"race-maker"), pool.bind_addr.clone());
+    let race_maker_w = ShieldedWallet::from_seed(&sha256(b"race-maker"), pool.bind_addr.clone())
+        .with_network(ShieldedNetwork::Signet);
     seed_pegin(&pool, &race_maker_w, BTC_ASSET_ID, 90_000, b"rm1");
     seed_pegin(&pool, &race_maker_w, BTC_ASSET_ID, 90_000, b"rm2");
     seed_pegin(&pool, &race_maker_w, BTC_ASSET_ID, 90_000, b"rm3");
@@ -1575,9 +1676,8 @@ fn test_use_case_8_adversarial_qa_regressions_e2e() {
         while !stop_bad_omni_c.load(Ordering::Relaxed) {
             if let Ok((mut s, _)) = bad_omni_listener.accept() {
                 let _ = s.set_nonblocking(false);
-                let mut buf = [0u8; 4096];
-                let n = s.read(&mut buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
+                let raw = read_framed_http_request(&mut s);
+                let req = String::from_utf8_lossy(&raw);
                 let body = if req.contains(r#""method":"gettxout""#) {
                     format!(
                         r#"{{"result":{{"confirmations":5,"value":0.00001746,"scriptPubKey":{{"hex":"{spk_hex}"}}}},"error":null}}"#
@@ -1595,6 +1695,8 @@ fn test_use_case_8_adversarial_qa_regressions_e2e() {
                     body
                 );
                 let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+                finish_mock_response(&mut s);
             } else {
                 thread::sleep(Duration::from_millis(2));
             }
