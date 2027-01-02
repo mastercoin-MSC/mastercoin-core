@@ -63,13 +63,28 @@ pub fn classify_omni_dest_script(script: &[u8]) -> OmniDestKind {
     }
 }
 
+/// Verified P2PKH hash160 of Mainnet Omni Exodus address `1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P`.
+pub const MAINNET_EXODUS_HASH160: [u8; 20] = [
+    0x94, 0x6c, 0xb2, 0xe0, 0x80, 0x75, 0xbc, 0xba, 0xf1, 0x57,
+    0xe4, 0x7b, 0xcb, 0x67, 0xeb, 0x2b, 0x23, 0x39, 0xd2, 0x42,
+];
+
+/// Verified P2PKH hash160 of Testnet/Regtest Omni Exodus address `mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv`.
+pub const TESTNET_EXODUS_HASH160: [u8; 20] = [
+    0x64, 0x3c, 0xe1, 0x2b, 0x15, 0x90, 0x63, 0x30, 0x77, 0xb8,
+    0x62, 0x03, 0x16, 0xf4, 0x3a, 0x93, 0x62, 0xef, 0x18, 0xe5,
+];
+
 /// Validate a token-carrying destination script for `network`.
 ///
-/// On [`TaprootNetwork::Mainnet`] only `P2PKH` and `P2SH` are accepted;
-/// witness (`P2WPKH` / `P2WSH` / `P2TR`) and unrecognised scripts are
-/// refused with [`SwapError::InvalidProof`] before any signing happens.
-/// On testnet, signet, and regtest every script is accepted, preserving
-/// the pre-#382 behaviour on those networks.
+/// On ALL networks (RT-M7):
+/// - empty scripts and `OP_RETURN` (`0x6a`) outputs are rejected,
+/// - the network's `ExodusAddress` P2PKH is rejected because `omnicored` explicitly
+///   skips `ExodusAddress` during Class C recipient reference output selection.
+///
+/// Additionally, on [`TaprootNetwork::Mainnet`], only `P2PKH` and `P2SH` are accepted;
+/// witness (`P2WPKH` / `P2WSH` / `P2TR`) and unrecognised scripts are refused with
+/// [`SwapError::InvalidProof`] before any signing happens.
 ///
 /// `role` names the destination in the error (for example `"maker refund"`).
 pub fn validate_omni_dest_script(
@@ -77,10 +92,32 @@ pub fn validate_omni_dest_script(
     role: &str,
     script: &[u8],
 ) -> Result<(), SwapError> {
+    if script.is_empty() {
+        return Err(SwapError::InvalidProof(format!(
+            "Omni {role} destination script must not be empty"
+        )));
+    }
+    if script[0] == 0x6a {
+        return Err(SwapError::InvalidProof(format!(
+            "Omni {role} destination must not be OP_RETURN"
+        )));
+    }
+    let kind = classify_omni_dest_script(script);
+    if kind == OmniDestKind::P2pkh {
+        let exodus = if network == TaprootNetwork::Mainnet {
+            &MAINNET_EXODUS_HASH160
+        } else {
+            &TESTNET_EXODUS_HASH160
+        };
+        if &script[3..23] == exodus {
+            return Err(SwapError::InvalidProof(format!(
+                "Omni {role} destination must not be the ExodusAddress (omnicored skips it for Class C routing)"
+            )));
+        }
+    }
     if network != TaprootNetwork::Mainnet {
         return Ok(());
     }
-    let kind = classify_omni_dest_script(script);
     if kind.is_mainnet_omni_recognised() {
         return Ok(());
     }

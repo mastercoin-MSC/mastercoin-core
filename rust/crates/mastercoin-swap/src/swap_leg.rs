@@ -138,6 +138,27 @@ pub struct SwapSession<A: SwapLeg, B: SwapLeg> {
     pub receipt_b: Option<LockReceipt>,
 }
 
+/// Validate that the first-locking leg carries a strictly longer timeout than the
+/// second-locking leg by at least `min_margin_secs` (`> 0`) (RT-H9).
+pub fn validate_asymmetric_timelocks(
+    first_lock_secs: u64,
+    second_lock_secs: u64,
+    min_margin_secs: u64,
+) -> Result<(), SwapError> {
+    if min_margin_secs == 0 {
+        return Err(SwapError::InvalidState(
+            "min_margin_secs must be greater than zero".into(),
+        ));
+    }
+    let required = second_lock_secs.saturating_add(min_margin_secs);
+    if first_lock_secs < required {
+        return Err(SwapError::InvalidState(format!(
+            "asymmetric timelock inversion: first_lock_secs={first_lock_secs} < second_lock_secs ({second_lock_secs}) + margin ({min_margin_secs})"
+        )));
+    }
+    Ok(())
+}
+
 impl<A: SwapLeg, B: SwapLeg> SwapSession<A, B> {
     pub fn new(quote: SwapQuote, leg_a: A, leg_b: B) -> Self {
         Self {
@@ -148,6 +169,19 @@ impl<A: SwapLeg, B: SwapLeg> SwapSession<A, B> {
             receipt_a: None,
             receipt_b: None,
         }
+    }
+
+    /// Construct a `SwapSession` after enforcing strict cross-leg timelock ordering.
+    pub fn new_with_timelock_check(
+        quote: SwapQuote,
+        leg_a: A,
+        leg_b: B,
+        first_lock_secs: u64,
+        second_lock_secs: u64,
+        min_margin_secs: u64,
+    ) -> Result<Self, SwapError> {
+        validate_asymmetric_timelocks(first_lock_secs, second_lock_secs, min_margin_secs)?;
+        Ok(Self::new(quote, leg_a, leg_b))
     }
 
     /// Verify Leg A lock (e.g. Bitcoin Taproot adaptor lock) and transition to `LegALocked`.

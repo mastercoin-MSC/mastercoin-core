@@ -511,9 +511,9 @@ fn pay_intent_rejects_zero_evm_address_and_scheme_spoofs() {
         classify_destination("dash:1111111111").is_err(),
         "dash: scheme must not accept a short non-X address"
     );
-    // A well-formed Dogecoin address still classifies.
-    let doge = format!("dogecoin:D{}", "1".repeat(33));
-    assert!(classify_destination(&doge).is_ok(), "valid DOGE must pass");
+    // A well-formed, checksum-valid Dogecoin address still classifies.
+    let doge = "dogecoin:D8vFz4p1L37jdg47HXKtSujChhP9f3doTK";
+    assert!(classify_destination(doge).is_ok(), "valid DOGE must pass");
 }
 
 // ---------------------------------------------------------------------------

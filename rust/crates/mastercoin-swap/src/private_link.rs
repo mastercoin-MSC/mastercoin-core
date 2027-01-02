@@ -372,9 +372,6 @@ pub fn is_valid_tor_v3_onion(host: &str) -> bool {
 
 pub fn is_loopback_host(host: &str) -> bool {
     let trimmed = host.trim_matches(|c| c == '[' || c == ']');
-    if trimmed.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
     if let Ok(ip) = trimmed.parse::<IpAddr>() {
         return ip.is_loopback();
     }

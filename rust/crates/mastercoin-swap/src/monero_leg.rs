@@ -231,7 +231,7 @@ impl MoneroIncomingTransfer {
         if self.amount_piconero < expected_amount {
             return false;
         }
-        if !self.address.is_empty() && self.address != lock_address {
+        if lock_address.is_empty() || self.address.is_empty() || self.address != lock_address {
             return false;
         }
         if self.unlock_time != 0 {
@@ -246,13 +246,16 @@ impl MoneroIncomingTransfer {
         true
     }
 
-    /// Returns `true` if this transfer is both unencumbered and confirmed to at least `min_confs`.
+    /// Returns `true` if this transfer is unencumbered, unlocked, and confirmed to at least `min_confs` (`>= 1`).
     pub fn is_safe_lock(
         &self,
         lock_address: &str,
         expected_amount: u64,
         min_confs: u64,
     ) -> bool {
+        if min_confs == 0 || self.locked {
+            return false;
+        }
         self.is_unencumbered_lock_candidate(lock_address, expected_amount)
             && self.confirmations >= min_confs
     }
@@ -620,23 +623,20 @@ fn parse_incoming_transfers(json: &str) -> Vec<MoneroIncomingTransfer> {
                 confs_opt,
             ) {
                 let address = extract_json_string(obj, "address").unwrap_or_default();
-                // Fail closed if a safety field is present in the JSON object but malformed
-                // (e.g., negative/overflowing unlock_time or non-boolean locked/double_spend_seen).
-                let unlock_time = if obj.contains(r#""unlock_time""#) {
-                    extract_json_u64(obj, "unlock_time").unwrap_or(u64::MAX)
-                } else {
-                    0
-                };
-                let locked = if obj.contains(r#""locked""#) {
-                    extract_json_bool(obj, "locked").unwrap_or(true)
-                } else {
-                    false
-                };
-                let double_spend_seen = if obj.contains(r#""double_spend_seen""#) {
-                    extract_json_bool(obj, "double_spend_seen").unwrap_or(true)
-                } else {
-                    false
-                };
+                // RT-H4: fail closed if safety fields are absent OR malformed.
+                let unlock_time = extract_json_u64(obj, "unlock_time").unwrap_or(u64::MAX);
+                let mut locked = extract_json_bool(obj, "locked").unwrap_or(true);
+                let double_spend_seen =
+                    extract_json_bool(obj, "double_spend_seen").unwrap_or(true);
+                // If `subaddr_index` is present, enforce standard primary account/index (0, 0).
+                if let Some(sub_idx) = obj.find(r#""subaddr_index""#) {
+                    let sub_slice = &obj[sub_idx..];
+                    let major = extract_json_u64(sub_slice, "major");
+                    let minor = extract_json_u64(sub_slice, "minor");
+                    if major != Some(0) || minor != Some(0) {
+                        locked = true;
+                    }
+                }
                 out.push(MoneroIncomingTransfer {
                     txid,
                     amount_piconero: amount,

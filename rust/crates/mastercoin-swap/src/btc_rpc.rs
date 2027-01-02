@@ -3,7 +3,7 @@
 
 use std::fmt;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, TcpStream, ToSocketAddrs};
+use std::net::{Ipv4Addr, Ipv6Addr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 use crate::swap_leg::SwapError;
@@ -121,9 +121,16 @@ pub fn connect_tcp_or_socks5_isolated(
         return Ok(stream);
     };
 
-    let (host, port_str) = target
-        .rsplit_once(':')
-        .ok_or_else(|| SwapError::Rpc(format!("invalid host:port target '{target}'")))?;
+    let (host, port_str) = if let Some(rest) = target.strip_prefix('[') {
+        let (h, p) = rest
+            .split_once("]:")
+            .ok_or_else(|| SwapError::Rpc(format!("invalid bracketed host:port target '{target}'")))?;
+        (h, p)
+    } else {
+        target
+            .rsplit_once(':')
+            .ok_or_else(|| SwapError::Rpc(format!("invalid host:port target '{target}'")))?
+    };
     let port: u16 = port_str
         .parse()
         .map_err(|_| SwapError::Rpc(format!("invalid port in '{target}'")))?;
@@ -132,10 +139,10 @@ pub fn connect_tcp_or_socks5_isolated(
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
-    // Greeting: VER=5, methods offered depend on whether an isolation token
-    // is present: [0x00] alone, or [0x00, 0x02] (RFC 1929) with a token.
+    // Greeting: VER=5. When stream isolation is requested, offer ONLY RFC 1929
+    // username/password auth (0x02) so the proxy cannot downgrade to NO-AUTH (0x00).
     let greeting: &[u8] = if isolation_token.is_some() {
-        &[0x05, 0x02, 0x00, 0x02]
+        &[0x05, 0x01, 0x02]
     } else {
         &[0x05, 0x01, 0x00]
     };
@@ -153,7 +160,14 @@ pub fn connect_tcp_or_socks5_isolated(
         )));
     }
     match greet_resp[1] {
-        0x00 => {}
+        0x00 => {
+            if isolation_token.is_some() {
+                return Err(SwapError::Rpc(
+                    "SOCKS5 proxy refused RFC 1929 stream isolation (selected 0x00 NO-AUTH)"
+                        .to_string(),
+                ));
+            }
+        }
         0x02 => {
             let token = isolation_token.ok_or_else(|| {
                 SwapError::Rpc("SOCKS5 proxy requires RFC 1929 auth but no isolation token was supplied".to_string())
@@ -193,6 +207,9 @@ pub fn connect_tcp_or_socks5_isolated(
     if let Ok(ip) = host.parse::<Ipv4Addr>() {
         req.push(0x01); // IPv4
         req.extend_from_slice(&ip.octets());
+    } else if let Ok(ip6) = host.parse::<Ipv6Addr>() {
+        req.push(0x04); // IPv6
+        req.extend_from_slice(&ip6.octets());
     } else {
         let host_bytes = host.as_bytes();
         if host_bytes.len() > 255 {
@@ -747,6 +764,20 @@ impl BitcoinRpcClient {
             .find_spending_txid_with_block(funding_txid, funding_vout, start_height)?
             .map(|(txid, _)| txid))
     }
+    /// Release previously locked wallet outpoints via `lockunspent true [...]` (RT-C8).
+    pub fn unlock_unspent(&self, outpoints: &[(String, u32)]) -> Result<bool, SwapError> {
+        if outpoints.is_empty() {
+            return Ok(true);
+        }
+        let items: Vec<String> = outpoints
+            .iter()
+            .map(|(txid, vout)| format!(r#"{{"txid":"{}","vout":{vout}}}"#, json_escape(txid)))
+            .collect();
+        let params = format!(r#"[true,[{}]]"#, items.join(","));
+        let resp = self.call_raw("lockunspent", &params)?;
+        Ok(resp.contains(r#""result":true"#) || resp.contains(r#""result": true"#))
+    }
+
     /// Mine `blocks` on regtest (`generatetoaddress <blocks> <address>`).
     pub fn generate_to_address(&self, blocks: u32, address: &str) -> Result<Vec<String>, SwapError> {
         let params = format!(r#"[{},"{}"]"#, blocks, json_escape(address));

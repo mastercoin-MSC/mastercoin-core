@@ -118,8 +118,16 @@ fn spawn_mock_monero_rpc_with_confs(
     let stop_bg = stop.clone();
     let calls = Arc::new(Mutex::new(Vec::new()));
     let calls_bg = calls.clone();
+    let last_addr: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
 
     let handle = thread::spawn(move || {
+        let extract_addr = |req: &str| -> Option<String> {
+            let key = r#""address":""#;
+            let idx = req.find(key)?;
+            let rest = &req[idx + key.len()..];
+            let end = rest.find('"')?;
+            Some(rest[..end].to_string())
+        };
         while !stop_bg.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut s, _)) => {
@@ -130,11 +138,17 @@ fn spawn_mock_monero_rpc_with_confs(
                     let req = String::from_utf8_lossy(&buf[..n]).to_string();
                     calls_bg.lock().unwrap().push(req.clone());
                     let body = if req.contains(r#""method":"generate_from_keys""#) {
+                        if let Some(a) = extract_addr(&req) {
+                            *last_addr.lock().unwrap() = a;
+                        }
                         r#"{"jsonrpc":"2.0","id":"0","result":{"address":"5mock","info":"ok"}}"#
                             .to_string()
                     } else if req.contains(r#""method":"refresh""#) {
                         r#"{"jsonrpc":"2.0","id":"0","result":{"blocks_fetched":10}}"#.to_string()
                     } else if req.contains(r#""method":"transfer""#) {
+                        if let Some(a) = extract_addr(&req) {
+                            *last_addr.lock().unwrap() = a;
+                        }
                         format!(
                             r#"{{"jsonrpc":"2.0","id":"0","result":{{"tx_hash":"{}"}}}}"#,
                             "d".repeat(64)
@@ -145,11 +159,13 @@ fn spawn_mock_monero_rpc_with_confs(
                             "e".repeat(64)
                         )
                     } else if req.contains(r#""method":"get_transfers""#) {
+                        let tracked = last_addr.lock().unwrap().clone();
                         format!(
-                            r#"{{"jsonrpc":"2.0","id":"0","result":{{"in":[{{"txid":"{}","amount":{},"confirmations":{}}}]}}}}"#,
+                            r#"{{"jsonrpc":"2.0","id":"0","result":{{"in":[{{"txid":"{}","amount":{},"confirmations":{},"address":"{}","unlock_time":0,"locked":false,"double_spend_seen":false}}]}}}}"#,
                             "c".repeat(64),
                             expected_piconero,
-                            confs
+                            confs,
+                            tracked
                         )
                     } else {
                         r#"{"jsonrpc":"2.0","id":"0","result":{"height":100}}"#.to_string()
@@ -391,6 +407,8 @@ fn test_use_case_2_shielded_msc_usdt_and_smart_property_to_xmr_swap_session_e2e(
             leg_b_refund_blocks: 10,
         };
 
+        let lock_addr = leg_b.lock_address().unwrap();
+        let _ = leg_b.rpc.transfer(&lock_addr, 300_000_000_000).unwrap();
         let mut session = SwapSession::new(quote, leg_a, leg_b);
         session.confirm_leg_a_lock().unwrap();
         session.confirm_leg_b_lock().unwrap();

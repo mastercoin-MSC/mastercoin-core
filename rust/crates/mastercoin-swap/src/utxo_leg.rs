@@ -382,6 +382,11 @@ impl SwapLeg for UtxoTaprootLeg {
     }
 
     fn verify_lock(&self, expected_amount: u64) -> Result<LockReceipt, SwapError> {
+        if self.min_confs == 0 {
+            return Err(SwapError::InvalidState(
+                "0-conf UTXO lock is forbidden".into(),
+            ));
+        }
         if self.funding_amount_atomic < expected_amount {
             return Err(SwapError::InvalidProof(format!(
                 "{} lock underfunded: have {}, need {expected_amount}",
@@ -407,7 +412,7 @@ impl SwapLeg for UtxoTaprootLeg {
             )));
         }
         Ok(LockReceipt {
-            txid: hex::encode(&self.funding_outpoint.txid),
+            txid: self.funding_outpoint.display_txid(),
             amount_atomic: self.funding_amount_atomic,
             confirmations: self.funding_confirmations,
             lock_address: self.descriptor.address.clone(),

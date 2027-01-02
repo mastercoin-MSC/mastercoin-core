@@ -165,6 +165,17 @@ impl ShieldedPoolLeg {
         let lock =
             ShieldedAdaptorLockM2::deserialize(&lock_bytes).map_err(SwapError::InvalidProof)?;
 
+        // RT-C6: top-level presig fields are untrusted server metadata; they must
+        // match the cryptographically verified `lock.presig` byte-for-byte.
+        if r_nonce != lock.presig.r_nonce
+            || r_total != lock.presig.r_total
+            || s_hat != lock.presig.s_hat
+        {
+            return Err(SwapError::InvalidProof(
+                "top-level pool presig does not match signed lock.presig".into(),
+            ));
+        }
+
         let completed_sig = if status == "claimed" {
             let comp_r = parse_hex_33(&body, "completed_r_point")?;
             let comp_s_bytes = parse_hex_32(&body, "completed_s")?;
@@ -183,11 +194,7 @@ impl ShieldedPoolLeg {
             current_epoch,
             refund_epoch,
             t_secp,
-            presig: AdaptorBalancePreSig {
-                r_nonce,
-                r_total,
-                s_hat,
-            },
+            presig: lock.presig.clone(),
             claim_digest,
             claim_balance_pt,
             lock,
@@ -326,6 +333,14 @@ impl SwapLeg for ShieldedPoolLeg {
     }
 
     fn claim_with_secret(&self, secret: &[u8; 32]) -> Result<ClaimArtifact, SwapError> {
+        // RT-C6: never complete an adaptor balance signature without pinning and
+        // re-verifying the lock proof and decrypted output value in our own wallet.
+        let Some(ref w_arc) = self.taker_wallet else {
+            return Err(SwapError::InvalidState(
+                "ShieldedPoolLeg::claim_with_secret requires taker_wallet to verify locked output before signing"
+                    .into(),
+            ));
+        };
         let snap = self.fetch_pool_swap_snapshot()?;
         if snap.status != "locked" {
             return Err(SwapError::InvalidState(format!(
@@ -333,8 +348,48 @@ impl SwapLeg for ShieldedPoolLeg {
                 snap.status
             )));
         }
+        if snap.current_epoch >= snap.refund_epoch {
+            return Err(SwapError::InvalidState(format!(
+                "shielded swap lock expired at epoch {} (current={})",
+                snap.refund_epoch, snap.current_epoch
+            )));
+        }
+        if snap.t_secp != self.t_secp || snap.lock.t_secp != self.t_secp {
+            return Err(SwapError::InvalidProof(
+                "shielded swap lock t_secp does not match expected adaptor point".into(),
+            ));
+        }
+        if snap.lock.swap_id != self.swap_id {
+            return Err(SwapError::InvalidProof(
+                "shielded swap lock swap_id mismatch".into(),
+            ));
+        }
+        let (pool_id, allowed_assets, decoy_ring_size, ring_pts) = self.fetch_pool_ring_context()?;
+        verify_shielded_adaptor_lock(
+            &ring_pts,
+            &pool_id,
+            &allowed_assets,
+            decoy_ring_size,
+            &snap.lock,
+        )
+        .map_err(SwapError::InvalidProof)?;
+        {
+            let mut w = w_arc.lock().unwrap_or_else(|e| e.into_inner());
+            if w.pool_addr != self.pool_addr {
+                return Err(SwapError::InvalidState(format!(
+                    "taker wallet pool_addr '{}' does not match leg pool_addr '{}'",
+                    w.pool_addr, self.pool_addr
+                )));
+            }
+            if !w.verify_locked_swap_output(&snap.lock, self.asset_id, self.expected_amount) {
+                return Err(SwapError::InvalidProof(format!(
+                    "locked shielded swap output does not decrypt to asset_id={} amount={}",
+                    self.asset_id, self.expected_amount
+                )));
+            }
+        }
         let completed =
-            complete_adaptor_balance_sig(&snap.presig, secret, &self.t_secp)
+            complete_adaptor_balance_sig(&snap.lock.presig, secret, &self.t_secp)
                 .map_err(SwapError::Crypto)?;
         let req_body = format!(
             r#"{{"swap_id":"{}","r_point":"{}","s":"{}"}}"#,

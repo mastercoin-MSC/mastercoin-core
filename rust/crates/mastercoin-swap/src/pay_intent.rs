@@ -170,6 +170,178 @@ fn parse_bolt11_amount_hint(lower_inv: &str, hrp_prefix: &str) -> Option<String>
     }
 }
 
+fn base58_decode_raw(s: &str) -> Option<Vec<u8>> {
+    const ALPH: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    let mut num = vec![0u8];
+    for b in s.bytes() {
+        let digit = ALPH.iter().position(|&c| c == b)? as u32;
+        let mut carry = digit;
+        for byte in num.iter_mut().rev() {
+            let val = (*byte as u32) * 58 + carry;
+            *byte = (val & 0xff) as u8;
+            carry = val >> 8;
+        }
+        while carry > 0 {
+            num.insert(0, (carry & 0xff) as u8);
+            carry >>= 8;
+        }
+    }
+    let zeros = s.bytes().take_while(|&b| b == b'1').count();
+    let trimmed_start = num.iter().position(|&b| b != 0).unwrap_or(num.len());
+    let mut out = vec![0u8; zeros];
+    out.extend_from_slice(&num[trimmed_start..]);
+    Some(out)
+}
+
+fn verify_base58check(s: &str) -> bool {
+    let Some(raw) = base58_decode_raw(s) else {
+        return false;
+    };
+    if raw.len() < 5 {
+        return false;
+    }
+    let (payload, csum) = raw.split_at(raw.len() - 4);
+    let h1 = mastercoin_wire::hash::sha256(payload);
+    let h2 = mastercoin_wire::hash::sha256(&h1);
+    &h2[..4] == csum
+}
+
+fn verify_bech32_or_bech32m(hrp: &str, payload: &str) -> bool {
+    const CHARSET: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+    const GEN: [u32; 5] = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+    if payload.len() < 7 {
+        return false;
+    }
+    let mut values = Vec::with_capacity(hrp.len() * 2 + 1 + payload.len());
+    for b in hrp.bytes() {
+        values.push((b.to_ascii_lowercase() >> 5) as u32);
+    }
+    values.push(0);
+    for b in hrp.bytes() {
+        values.push((b.to_ascii_lowercase() & 31) as u32);
+    }
+    for b in payload.bytes() {
+        let Some(idx) = CHARSET.iter().position(|&c| c == b.to_ascii_lowercase()) else {
+            return false;
+        };
+        values.push(idx as u32);
+    }
+    let wit_ver = values[hrp.len() * 2 + 1];
+    let mut chk: u32 = 1;
+    for v in values {
+        let top = chk >> 25;
+        chk = ((chk & 0x01ff_ffff) << 5) ^ v;
+        for (i, g) in GEN.iter().enumerate() {
+            if ((top >> i) & 1) != 0 {
+                chk ^= *g;
+            }
+        }
+    }
+    match wit_ver {
+        0 => chk == 1,
+        1..=16 => chk == 0x2bc8_30a3,
+        _ => false,
+    }
+}
+
+fn verify_eip55_if_mixed(hex_body: &str) -> bool {
+    let has_lower = hex_body.bytes().any(|b| matches!(b, b'a'..=b'f'));
+    let has_upper = hex_body.bytes().any(|b| matches!(b, b'A'..=b'F'));
+    if !(has_lower && has_upper) {
+        return true;
+    }
+    let lower = hex_body.to_ascii_lowercase();
+    let digest = crate::monero_leg::keccak256(lower.as_bytes());
+    for (i, b) in hex_body.bytes().enumerate() {
+        if b.is_ascii_alphabetic() {
+            let nibble = if i % 2 == 0 {
+                digest[i / 2] >> 4
+            } else {
+                digest[i / 2] & 0x0f
+            };
+            let expect_upper = nibble >= 8;
+            if b.is_ascii_uppercase() != expect_upper {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn verify_monero_base58_checksum(addr: &str) -> bool {
+    const ALPH: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    const BLOCK_SIZES: [usize; 9] = [0, 2, 3, 5, 6, 7, 9, 10, 11];
+    let bytes = addr.as_bytes();
+    let mut out = Vec::with_capacity(77);
+    let mut off = 0;
+    while off < bytes.len() {
+        let end = (off + 11).min(bytes.len());
+        let chunk = &bytes[off..end];
+        let Some(out_len) = BLOCK_SIZES.iter().position(|&sz| sz == chunk.len()) else {
+            return false;
+        };
+        let mut n: u128 = 0;
+        for &c in chunk {
+            let Some(d) = ALPH.iter().position(|&a| a == c) else {
+                return false;
+            };
+            n = match n.checked_mul(58).and_then(|v| v.checked_add(d as u128)) {
+                Some(v) => v,
+                None => return false,
+            };
+        }
+        let max_val = if out_len == 8 {
+            u64::MAX as u128
+        } else {
+            (1u128 << (out_len * 8)) - 1
+        };
+        if n > max_val {
+            return false;
+        }
+        let be = n.to_be_bytes();
+        out.extend_from_slice(&be[16 - out_len..]);
+        off = end;
+    }
+    let expected_len = if addr.len() == 95 { 69 } else { 77 };
+    if out.len() != expected_len {
+        return false;
+    }
+    let (payload, csum) = out.split_at(out.len() - 4);
+    let hash = crate::monero_leg::keccak256(payload);
+    &hash[..4] == csum
+}
+
+fn check_scheme_rail(scheme_opt: Option<&str>, rail: PaymentRail) -> Result<(), SwapError> {
+    let Some(scheme) = scheme_opt else {
+        return Ok(());
+    };
+    let ok = match scheme {
+        "bitcoin" => rail == PaymentRail::BitcoinL1,
+        "lightning" => rail == PaymentRail::BitcoinLightning,
+        "monero" => rail == PaymentRail::Monero,
+        "ethereum" => rail == PaymentRail::Evm,
+        "solana" => rail == PaymentRail::Solana,
+        "dogecoin" => rail == PaymentRail::Dogecoin,
+        "dash" => rail == PaymentRail::Dash,
+        "zcash" => rail == PaymentRail::ZcashTransparent,
+        "bitcoincash" | "bchtest" => rail == PaymentRail::BitcoinCash,
+        "mastercoin" => matches!(
+            rail,
+            PaymentRail::MastercoinPlonky3Private
+                | PaymentRail::MastercoinShieldedPool
+                | PaymentRail::MastercoinQsb
+        ),
+        _ => false,
+    };
+    if !ok {
+        return Err(SwapError::InvalidProof(format!(
+            "URI scheme '{scheme}:' does not match destination rail '{}'",
+            rail.as_str()
+        )));
+    }
+    Ok(())
+}
+
 /// Automatically classify and strictly validate any supported blockchain address or payment URI.
 pub fn classify_destination(raw_input: &str) -> Result<ClassifiedDestination, SwapError> {
     let trimmed = raw_input.trim();
@@ -275,6 +447,12 @@ pub fn classify_destination(raw_input: &str) -> Result<ClassifiedDestination, Sw
             ));
         }
         if hex_body.len() == 40 && is_hex_str(hex_body) {
+            check_scheme_rail(scheme_opt.as_deref(), PaymentRail::Evm)?;
+            if !verify_eip55_if_mixed(hex_body) {
+                return Err(SwapError::InvalidProof(
+                    "EVM mixed-case address failed EIP-55 checksum verification".into(),
+                ));
+            }
             let net = match evm_chain_id {
                 Some(11_155_111 | 421_614 | 84_532 | 11_155_420 | 80_002 | 31_337) => {
                     NetworkClass::Testnet
@@ -310,6 +488,7 @@ pub fn classify_destination(raw_input: &str) -> Result<ClassifiedDestination, Sw
         ));
     }
     if let Ok(decoded) = mastercoin_wire::decode_unified_address(target_raw) {
+        check_scheme_rail(scheme_opt.as_deref(), PaymentRail::MastercoinPlonky3Private)?;
         let net = match decoded.network {
             mastercoin_wire::UnifiedNetwork::Mainnet => NetworkClass::Mainnet,
             mastercoin_wire::UnifiedNetwork::Signet
@@ -339,6 +518,7 @@ pub fn classify_destination(raw_input: &str) -> Result<ClassifiedDestination, Sw
                 "invalid Mastercoin unified or Hybrid-PQ prototype address".into(),
             )
         })?;
+        check_scheme_rail(scheme_opt.as_deref(), PaymentRail::MastercoinShieldedPool)?;
         let net = match parsed.network {
             mastercoin_wire::UriNetwork::Mainnet => NetworkClass::Mainnet,
             mastercoin_wire::UriNetwork::Signet
@@ -389,6 +569,7 @@ pub fn classify_destination(raw_input: &str) -> Result<ClassifiedDestination, Sw
                     "invalid Mastercoin Bech32 address with prefix '{prefix}'"
                 )));
             }
+            check_scheme_rail(scheme_opt.as_deref(), PaymentRail::MastercoinQsb)?;
             return Ok(ClassifiedDestination {
                 rail,
                 network: net,
@@ -424,6 +605,7 @@ pub fn classify_destination(raw_input: &str) -> Result<ClassifiedDestination, Sw
                     "invalid BOLT-11 Bech32 data".into(),
                 ));
             }
+            check_scheme_rail(scheme_opt.as_deref(), PaymentRail::BitcoinLightning)?;
             if uri_amount_hint.is_none() {
                 uri_amount_hint = parse_bolt11_amount_hint(&lower, prefix);
             }
@@ -451,6 +633,13 @@ pub fn classify_destination(raw_input: &str) -> Result<ClassifiedDestination, Sw
                     "invalid Bitcoin Bech32/Bech32m address".into(),
                 ));
             }
+            let hrp = &prefix[..prefix.len() - 1];
+            if !verify_bech32_or_bech32m(hrp, payload) {
+                return Err(SwapError::InvalidProof(
+                    "Bitcoin Bech32/Bech32m checksum verification failed".into(),
+                ));
+            }
+            check_scheme_rail(scheme_opt.as_deref(), PaymentRail::BitcoinL1)?;
             return Ok(ClassifiedDestination {
                 rail: PaymentRail::BitcoinL1,
                 network: net,
@@ -472,6 +661,12 @@ pub fn classify_destination(raw_input: &str) -> Result<ClassifiedDestination, Sw
             _ => None,
         };
         if let Some(net) = net {
+            if !verify_monero_base58_checksum(target_raw) {
+                return Err(SwapError::InvalidProof(
+                    "Monero Base58 Keccak checksum verification failed".into(),
+                ));
+            }
+            check_scheme_rail(scheme_opt.as_deref(), PaymentRail::Monero)?;
             return Ok(ClassifiedDestination {
                 rail: PaymentRail::Monero,
                 network: net,
@@ -494,6 +689,16 @@ pub fn classify_destination(raw_input: &str) -> Result<ClassifiedDestination, Sw
                     "invalid Solana Base58 pubkey length".into(),
                 ));
             }
+            let Some(raw) = base58_decode_raw(target_raw) else {
+                return Err(SwapError::InvalidProof(
+                    "invalid Solana Base58 public key".into(),
+                ));
+            };
+            if raw.len() != 32 || raw.iter().all(|&b| b == 0) {
+                return Err(SwapError::InvalidProof(
+                    "Solana public key must decode to 32 non-zero bytes".into(),
+                ));
+            }
             return Ok(ClassifiedDestination {
                 rail: PaymentRail::Solana,
                 network: NetworkClass::Mainnet,
@@ -507,6 +712,12 @@ pub fn classify_destination(raw_input: &str) -> Result<ClassifiedDestination, Sw
 
         // Zcash transparent (`t1...` / `t3...`, 35 chars)
         if len == 35 && (target_raw.starts_with("t1") || target_raw.starts_with("t3")) {
+            if !verify_base58check(target_raw) {
+                return Err(SwapError::InvalidProof(
+                    "Zcash transparent Base58Check checksum verification failed".into(),
+                ));
+            }
+            check_scheme_rail(scheme_opt.as_deref(), PaymentRail::ZcashTransparent)?;
             return Ok(ClassifiedDestination {
                 rail: PaymentRail::ZcashTransparent,
                 network: NetworkClass::Mainnet,
@@ -521,6 +732,12 @@ pub fn classify_destination(raw_input: &str) -> Result<ClassifiedDestination, Sw
         // Dogecoin (`D...` / `A...`, 34 chars). The scheme label alone
         // must not rescue a malformed address.
         if len == 34 && (target_raw.starts_with('D') || target_raw.starts_with('A')) {
+            if !verify_base58check(target_raw) {
+                return Err(SwapError::InvalidProof(
+                    "Dogecoin Base58Check checksum verification failed".into(),
+                ));
+            }
+            check_scheme_rail(scheme_opt.as_deref(), PaymentRail::Dogecoin)?;
             return Ok(ClassifiedDestination {
                 rail: PaymentRail::Dogecoin,
                 network: NetworkClass::Mainnet,
@@ -535,6 +752,12 @@ pub fn classify_destination(raw_input: &str) -> Result<ClassifiedDestination, Sw
         // Dash (`X...`, 34 chars). The scheme label alone must not
         // rescue a malformed address.
         if len == 34 && target_raw.starts_with('X') {
+            if !verify_base58check(target_raw) {
+                return Err(SwapError::InvalidProof(
+                    "Dash Base58Check checksum verification failed".into(),
+                ));
+            }
+            check_scheme_rail(scheme_opt.as_deref(), PaymentRail::Dash)?;
             return Ok(ClassifiedDestination {
                 rail: PaymentRail::Dash,
                 network: NetworkClass::Mainnet,
@@ -550,6 +773,12 @@ pub fn classify_destination(raw_input: &str) -> Result<ClassifiedDestination, Sw
         if (26..=35).contains(&len) {
             let b0 = target_raw.as_bytes()[0];
             if matches!(b0, b'1' | b'3') {
+                check_scheme_rail(scheme_opt.as_deref(), PaymentRail::BitcoinL1)?;
+                if !verify_base58check(target_raw) {
+                    return Err(SwapError::InvalidProof(
+                        "Bitcoin Base58Check checksum verification failed".into(),
+                    ));
+                }
                 return Ok(ClassifiedDestination {
                     rail: PaymentRail::BitcoinL1,
                     network: NetworkClass::Mainnet,
@@ -561,6 +790,12 @@ pub fn classify_destination(raw_input: &str) -> Result<ClassifiedDestination, Sw
                 });
             }
             if matches!(b0, b'm' | b'n' | b'2') {
+                check_scheme_rail(scheme_opt.as_deref(), PaymentRail::BitcoinL1)?;
+                if !verify_base58check(target_raw) {
+                    return Err(SwapError::InvalidProof(
+                        "Bitcoin testnet Base58Check checksum verification failed".into(),
+                    ));
+                }
                 return Ok(ClassifiedDestination {
                     rail: PaymentRail::BitcoinL1,
                     network: NetworkClass::Testnet,
@@ -573,8 +808,19 @@ pub fn classify_destination(raw_input: &str) -> Result<ClassifiedDestination, Sw
             }
         }
 
-        // Bare Solana Ed25519 Base58 pubkey (43..=44 chars — 32-byte Ed25519 key)
+        // Bare Solana Ed25519 Base58 pubkey (43..=44 chars — 32-byte non-zero Ed25519 key)
         if (43..=44).contains(&len) {
+            let Some(raw) = base58_decode_raw(target_raw) else {
+                return Err(SwapError::InvalidProof(
+                    "invalid Solana Base58 public key".into(),
+                ));
+            };
+            if raw.len() != 32 || raw.iter().all(|&b| b == 0) {
+                return Err(SwapError::InvalidProof(
+                    "Solana public key must decode to 32 non-zero bytes".into(),
+                ));
+            }
+            check_scheme_rail(scheme_opt.as_deref(), PaymentRail::Solana)?;
             return Ok(ClassifiedDestination {
                 rail: PaymentRail::Solana,
                 network: NetworkClass::Mainnet,
@@ -730,10 +976,36 @@ pub fn plan_pay_intent(req: &PayIntentRequest) -> Result<PayExecutionPlan, SwapE
             | PaymentRail::MastercoinQsb => GasSponsorshipMode::MastercoinSponsorPsbt {
                 fee_asset: req.source_asset_symbol.clone(),
             },
-            PaymentRail::Evm => GasSponsorshipMode::EvmGaslessPaymaster {
-                chain_id: dest.evm_chain_id.unwrap_or(42_161),
-                fee_asset: req.source_asset_symbol.clone(),
-            },
+            PaymentRail::Evm => {
+                let chain_id = match dest.evm_chain_id {
+                    Some(cid) => {
+                        let cid_net = match cid {
+                            11_155_111 | 421_614 | 84_532 | 11_155_420 | 80_002 | 31_337 => {
+                                NetworkClass::Testnet
+                            }
+                            _ => NetworkClass::Mainnet,
+                        };
+                        if cid_net != req.source_network {
+                            return Err(SwapError::InvalidState(format!(
+                                "cross-network paymaster block: chain_id={cid} does not match source network {}",
+                                req.source_network.as_str()
+                            )));
+                        }
+                        cid
+                    }
+                    None => {
+                        if req.source_network == NetworkClass::Mainnet {
+                            42_161 // Arbitrum One
+                        } else {
+                            421_614 // Arbitrum Sepolia
+                        }
+                    }
+                };
+                GasSponsorshipMode::EvmGaslessPaymaster {
+                    chain_id,
+                    fee_asset: req.source_asset_symbol.clone(),
+                }
+            }
             PaymentRail::BitcoinLightning => GasSponsorshipMode::NoneRequired,
             other => {
                 return Err(SwapError::InvalidState(format!(
@@ -780,4 +1052,64 @@ pub fn plan_pay_intent(req: &PayIntentRequest) -> Result<PayExecutionPlan, SwapE
         estimated_hops,
         summary,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn solana_uri_rejects_zero_burn_and_malformed_decoded_lengths() {
+        // 32 zero bytes (System Program / burn address)
+        assert!(
+            classify_destination("solana:11111111111111111111111111111111").is_err(),
+            "32-byte all-zero Solana burn URI must fail closed"
+        );
+        assert!(
+            classify_destination("solana:11111111111111111111111111111111?amount=1.0").is_err(),
+            "32-byte all-zero Solana burn URI with query must fail closed"
+        );
+        // 44 zero bytes (wrong decoded length AND all zero)
+        assert!(
+            classify_destination(&format!("solana:{}", "1".repeat(44))).is_err(),
+            "44-char all-zero Solana URI must fail closed"
+        );
+        // 32 'z' chars -> decodes to 24 bytes (!= 32)
+        assert!(
+            classify_destination(&format!("solana:{}", "z".repeat(32))).is_err(),
+            "32-char Solana URI decoding to <32 bytes must fail closed"
+        );
+        // 44 'z' chars -> decodes to 33 bytes (!= 32)
+        assert!(
+            classify_destination(&format!("solana:{}", "z".repeat(44))).is_err(),
+            "44-char Solana URI decoding to >32 bytes must fail closed"
+        );
+        // Too short
+        assert!(
+            classify_destination("solana:EPjFWdd5AufqSSqe").is_err(),
+            "short Solana URI must fail closed"
+        );
+    }
+
+    #[test]
+    fn solana_uri_accepts_valid_32_byte_non_zero_pubkeys() {
+        let usdc_mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+        let d = classify_destination(&format!("solana:{usdc_mint}")).unwrap();
+        assert_eq!(d.rail, PaymentRail::Solana);
+        assert_eq!(d.network, NetworkClass::Mainnet);
+        assert_eq!(d.normalized_target, usdc_mint);
+        assert_eq!(d.suggested_asset, "SOL");
+        assert_eq!(d.uri_amount_hint, None);
+
+        let with_amt = classify_destination(&format!("solana:{usdc_mint}?amount=2.5")).unwrap();
+        assert_eq!(with_amt.rail, PaymentRail::Solana);
+        assert_eq!(with_amt.normalized_target, usdc_mint);
+        assert_eq!(with_amt.uri_amount_hint.as_deref(), Some("2.5"));
+
+        // 32-char key with 31 leading zero bytes + 0x01 byte -> valid 32-byte non-zero key
+        let leading_zero_key = "11111111111111111111111111111112";
+        let d_short = classify_destination(&format!("solana:{leading_zero_key}")).unwrap();
+        assert_eq!(d_short.rail, PaymentRail::Solana);
+        assert_eq!(d_short.normalized_target, leading_zero_key);
+    }
 }

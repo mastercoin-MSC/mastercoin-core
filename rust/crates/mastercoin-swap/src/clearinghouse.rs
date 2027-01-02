@@ -65,6 +65,8 @@ pub fn read_bounded_clearinghouse_response<R: Read>(
 /// so the intermediate Maker always has time to claim Hop 1 after Hop 2 reveals `t`.
 pub const MIN_MULTI_HOP_TIMELOCK_STAGGER_SECS: u64 = 3_600;
 pub const DEFAULT_BASE_TIMELOCK_SECS: u64 = 7_200;
+/// Maximum permitted self-reported maker reputation score (`0..=10_000` bps scale).
+pub const MAX_REPUTATION_SCORE: u32 = 10_000;
 
 /// Supported settlement rail families across the Mastercoin cross-chain clearinghouse.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -83,6 +85,22 @@ pub enum RailKind {
 impl RailKind {
     pub fn is_privacy_rail(&self) -> bool {
         matches!(self, RailKind::Monero | RailKind::MastercoinShielded)
+    }
+
+    /// Minimum safe claim window (seconds) required for this settlement rail (RT-H6).
+    /// EVM L2s require 26h (`93_600s`) to exceed Arbitrum's 24h forced-inclusion delay.
+    pub fn min_claim_window_secs(&self) -> u64 {
+        match self {
+            RailKind::Evm { .. } => 93_600,
+            RailKind::BitcoinTaproot
+            | RailKind::MastercoinOmni
+            | RailKind::UtxoTaproot
+            | RailKind::LegacyUtxoHtlc => 14_400,
+            RailKind::Monero
+            | RailKind::MastercoinShielded
+            | RailKind::Solana
+            | RailKind::Lightning => 7_200,
+        }
     }
 
     pub fn canonical_tag(&self) -> String {
@@ -304,6 +322,12 @@ impl SignedMakerQuote {
         }
         if self.rate_num == 0 || self.rate_den == 0 {
             return Err(SwapError::InvalidProof("quote rate must be non-zero".into()));
+        }
+        if self.reputation_score > MAX_REPUTATION_SCORE {
+            return Err(SwapError::InvalidProof(format!(
+                "reputation_score {} exceeds MAX_REPUTATION_SCORE ({MAX_REPUTATION_SCORE})",
+                self.reputation_score
+            )));
         }
         let expected_id = Self::compute_digest(
             &self.maker_xonly,
@@ -587,11 +611,14 @@ impl ClearinghouseOrderbook {
                     if require_privacy_hop && !privacy {
                         continue;
                     }
+                    let hop_tl = DEFAULT_BASE_TIMELOCK_SECS
+                        .max(q.from_asset.rail.min_claim_window_secs())
+                        .max(q.to_asset.rail.min_claim_window_secs());
                     let hops = vec![RouteHop {
                         quote: (*q).clone(),
                         input_atomic: from_amount,
                         output_atomic: out,
-                        timelock_secs: DEFAULT_BASE_TIMELOCK_SECS,
+                        timelock_secs: hop_tl,
                     }];
                     let route_id = AtomicRoute::compute_route_id(&hops);
                     routes.push(AtomicRoute {
@@ -628,9 +655,18 @@ impl ClearinghouseOrderbook {
                     if require_privacy_hop && !privacy {
                         continue;
                     }
-                    // Strictly staggered timelocks: Hop 1 > Hop 2 + MIN_MULTI_HOP_TIMELOCK_STAGGER_SECS
-                    let hop2_tl = DEFAULT_BASE_TIMELOCK_SECS;
-                    let hop1_tl = hop2_tl + MIN_MULTI_HOP_TIMELOCK_STAGGER_SECS;
+                    // Strictly staggered, rail-aware timelocks (RT-H6):
+                    // Hop 2 meets its own rails' floors; Hop 1 meets its own rails' floors
+                    // AND strictly exceeds Hop 2 + MIN_MULTI_HOP_TIMELOCK_STAGGER_SECS.
+                    let hop2_tl = DEFAULT_BASE_TIMELOCK_SECS
+                        .max(q2.from_asset.rail.min_claim_window_secs())
+                        .max(q2.to_asset.rail.min_claim_window_secs());
+                    let hop1_tl = q1
+                        .from_asset
+                        .rail
+                        .min_claim_window_secs()
+                        .max(q1.to_asset.rail.min_claim_window_secs())
+                        .max(hop2_tl.saturating_add(MIN_MULTI_HOP_TIMELOCK_STAGGER_SECS));
                     let hops = vec![
                         RouteHop {
                             quote: (*q1).clone(),
@@ -671,6 +707,11 @@ impl ClearinghouseOrderbook {
     /// Insert a `ClearingTicket` whose 128-round cross-curve DLEQ proof has ALREADY been
     /// verified outside the state mutex. Validates hop invariants, active quotes, replay,
     /// and prunes expired tickets before enforcing `MAX_CLEARING_TICKETS`.
+    ///
+    /// Note (RT-H6): for 2-hop routes binding a single shared `(t_secp, t_ed)` across both
+    /// hops, `privacy_preserving` is forced to `false` because revealing the same scalar on
+    /// both hops links Chain A to Chain B. Use [`Self::insert_verified_blinded_2hop_ticket`]
+    /// with distinct per-hop adaptor points for unlinked 2-hop privacy routes.
     pub fn insert_verified_ticket(
         &mut self,
         route: &AtomicRoute,
@@ -719,11 +760,93 @@ impl ClearinghouseOrderbook {
             ));
         }
 
+        // RT-H6: a single shared secret across 2 hops trivially correlates Hop 1 and Hop 2.
+        let effective_privacy = if route.hops.len() == 2 {
+            false
+        } else {
+            route.privacy_preserving
+        };
+
         let ticket = ClearingTicket {
             clearing_id,
             route_id: route.route_id,
             t_secp,
             t_ed,
+            hop_quote_ids: route.hops.iter().map(|h| h.quote.quote_id).collect(),
+            hop_endpoints: route.hops.iter().map(|h| h.quote.endpoint.clone()).collect(),
+            hop_timelock_secs: route.hops.iter().map(|h| h.timelock_secs).collect(),
+            total_input_atomic: route.input_atomic,
+            total_output_atomic: route.output_atomic,
+            privacy_preserving: effective_privacy,
+            dleq_verified: true,
+            expires_at_unix: min_valid_until,
+        };
+        self.tickets.insert(clearing_id, ticket.clone());
+        Ok(ticket)
+    }
+
+    /// Insert a 2-hop `ClearingTicket` bound to DISTINCT per-hop adaptor points
+    /// `(hop1_t_secp, hop1_t_ed) != (hop2_t_secp, hop2_t_ed)` so Hop 1 and Hop 2 are
+    /// cryptographically unlinkable on-chain (RT-H6). Preserves `route.privacy_preserving`.
+    pub fn insert_verified_blinded_2hop_ticket(
+        &mut self,
+        route: &AtomicRoute,
+        hop1_t_secp: [u8; 33],
+        hop1_t_ed: [u8; 32],
+        hop2_t_secp: [u8; 33],
+        hop2_t_ed: [u8; 32],
+        now_unix: u64,
+    ) -> Result<ClearingTicket, SwapError> {
+        if route.hops.len() != 2 {
+            return Err(SwapError::InvalidProof(
+                "blinded 2-hop ticket requires exactly 2 hops".into(),
+            ));
+        }
+        if hop1_t_secp == hop2_t_secp || hop1_t_ed == hop2_t_ed {
+            return Err(SwapError::InvalidProof(
+                "blinded 2-hop ticket forbids reusing adaptor points across hops".into(),
+            ));
+        }
+        let h1 = route.hops[0].timelock_secs;
+        let h2 = route.hops[1].timelock_secs;
+        if h1 < h2.saturating_add(MIN_MULTI_HOP_TIMELOCK_STAGGER_SECS) {
+            return Err(SwapError::InvalidProof(
+                "2-hop route violates minimum timelock stagger".into(),
+            ));
+        }
+        let mut min_valid_until = u64::MAX;
+        for hop in &route.hops {
+            let stored = self.quotes.get(&hop.quote.quote_id).ok_or_else(|| {
+                SwapError::InvalidState("referenced quote not found in clearinghouse book".into())
+            })?;
+            stored.verify(now_unix)?;
+            min_valid_until = min_valid_until.min(stored.valid_until_unix);
+        }
+
+        let mut id_pre = Vec::with_capacity(32 + 65 + 65);
+        id_pre.extend_from_slice(b"Mastercoin:Blinded2HopTicket:v1:");
+        id_pre.extend_from_slice(&route.route_id);
+        id_pre.extend_from_slice(&hop1_t_secp);
+        id_pre.extend_from_slice(&hop1_t_ed);
+        id_pre.extend_from_slice(&hop2_t_secp);
+        id_pre.extend_from_slice(&hop2_t_ed);
+        let clearing_id = sha256(&id_pre);
+
+        self.prune_expired_tickets(now_unix);
+        if self.tickets.contains_key(&clearing_id) {
+            return Err(SwapError::InvalidState("duplicate clearing_id replay".into()));
+        }
+        if self.tickets.len() >= MAX_CLEARING_TICKETS {
+            return Err(SwapError::InvalidState(
+                "clearinghouse ticket capacity reached".into(),
+            ));
+        }
+
+        let ticket = ClearingTicket {
+            clearing_id,
+            route_id: route.route_id,
+            t_secp: hop1_t_secp,
+            t_ed: hop1_t_ed,
             hop_quote_ids: route.hops.iter().map(|h| h.quote.quote_id).collect(),
             hop_endpoints: route.hops.iter().map(|h| h.quote.endpoint.clone()).collect(),
             hop_timelock_secs: route.hops.iter().map(|h| h.timelock_secs).collect(),

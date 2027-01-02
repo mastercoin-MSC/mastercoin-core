@@ -215,7 +215,7 @@ fn test_desktop_swap_bridge_live_quotes_exchange_ranking_tor_fail_closed_and_jou
     assert_eq!(code_onion, 400, "expected 400 for .onion without tor: {body_onion}");
 
     // 7. POST /api/v1/exchange/quote with live maker_endpoints selects maker_b (520B > 480B piconero)
-    let stagenet_xmr_dest = "55LTR8KniP4LQGJSPtbYDacR7dz8RBFnsfAKMaMuwUNj6aQbB8iG7sQ2x9rA11111111111111111111111111111111111";
+    let stagenet_xmr_dest = "56DSbb3txTCUHK2TBWZJZaKYBRUy7dw6U67DDYm6JxEf6Bpb3teXUdwizfujUUyhub73kAGFCtEi3N8FaTvaUgbr74oD1sv";
     let (ex_code, ex_body) = http_req(
         &desktop_addr,
         Some(srv.session_token()),

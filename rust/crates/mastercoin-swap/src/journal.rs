@@ -469,10 +469,54 @@ impl SwapJournalRecord {
         s
     }
 
-    /// Deserialize from canonical journal JSON.
+    /// Deserialize from canonical journal JSON using strict recursive-descent parsing
+    /// (blocks duplicate keys, string-value key shadowing, and invalid escapes).
     pub fn from_json(json: &str) -> Result<Self, SwapError> {
+        let obj = crate::json_strict::parse_object(json)
+            .map_err(|e| SwapError::InvalidState(format!("invalid journal JSON: {e}")))?;
+        let extract_str = |key: &str| -> Option<String> {
+            obj.get(key).and_then(|v| v.as_str()).map(|s| s.to_string())
+        };
+        let extract_u64 = |key: &str| -> Option<u64> {
+            obj.get(key).and_then(|v| v.as_u64())
+        };
+        let extract_bool = |key: &str| -> Option<bool> {
+            obj.get(key).and_then(|v| v.as_bool())
+        };
+        let parse_req_hex32 = |key: &str| -> Result<[u8; 32], SwapError> {
+            let h = extract_str(key)
+                .ok_or_else(|| SwapError::InvalidState(format!("journal missing '{key}'")))?;
+            let v = hex::decode(&h)
+                .map_err(|e| SwapError::InvalidState(format!("invalid hex for '{key}': {e}")))?;
+            if v.len() != 32 {
+                return Err(SwapError::InvalidState(format!("'{key}' must be 32 bytes")));
+            }
+            Ok(v.try_into().unwrap())
+        };
+        let parse_req_hex33 = |key: &str| -> Result<[u8; 33], SwapError> {
+            let h = extract_str(key)
+                .ok_or_else(|| SwapError::InvalidState(format!("journal missing '{key}'")))?;
+            let v = hex::decode(&h)
+                .map_err(|e| SwapError::InvalidState(format!("invalid hex for '{key}': {e}")))?;
+            if v.len() != 33 {
+                return Err(SwapError::InvalidState(format!("'{key}' must be 33 bytes")));
+            }
+            Ok(v.try_into().unwrap())
+        };
+        let parse_opt_hex32 = |key: &str| -> Result<Option<[u8; 32]>, SwapError> {
+            let Some(h) = extract_str(key) else {
+                return Ok(None);
+            };
+            let v = hex::decode(&h)
+                .map_err(|e| SwapError::InvalidState(format!("invalid hex for '{key}': {e}")))?;
+            if v.len() != 32 {
+                return Err(SwapError::InvalidState(format!("'{key}' must be 32 bytes")));
+            }
+            Ok(Some(v.try_into().unwrap()))
+        };
+
         let version = u32::try_from(
-            extract_u64(json, "version")
+            extract_u64("version")
                 .ok_or_else(|| SwapError::InvalidState("journal missing version".to_string()))?,
         )
         .map_err(|_| SwapError::InvalidState("journal version overflow".to_string()))?;
@@ -482,26 +526,26 @@ impl SwapJournalRecord {
             )));
         }
         let role = SwapRole::parse(
-            &extract_str(json, "role")
+            &extract_str("role")
                 .ok_or_else(|| SwapError::InvalidState("journal missing role".to_string()))?,
         )?;
         let phase = SwapPhase::parse(
-            &extract_str(json, "phase")
+            &extract_str("phase")
                 .ok_or_else(|| SwapError::InvalidState("journal missing phase".to_string()))?,
         )?;
         let btc_network = parse_btc_net(
-            &extract_str(json, "btc_network")
+            &extract_str("btc_network")
                 .ok_or_else(|| SwapError::InvalidState("journal missing btc_network".to_string()))?,
         )?;
         let xmr_network = parse_xmr_net(
-            &extract_str(json, "xmr_network")
+            &extract_str("xmr_network")
                 .ok_or_else(|| SwapError::InvalidState("journal missing xmr_network".to_string()))?,
         )?;
 
         let presig = match (
-            extract_str(json, "presig_r"),
-            extract_str(json, "presig_s_hat"),
-            extract_bool(json, "presig_negated_t"),
+            extract_str("presig_r"),
+            extract_str("presig_s_hat"),
+            extract_bool("presig_negated_t"),
         ) {
             (Some(r_hex), Some(s_hex), Some(neg)) => {
                 let r_v = hex::decode(&r_hex)
@@ -527,14 +571,14 @@ impl SwapJournalRecord {
             }
         };
 
-        let btc_claim_dest_spk = match extract_str(json, "btc_claim_dest_spk") {
+        let btc_claim_dest_spk = match extract_str("btc_claim_dest_spk") {
             Some(h) => Some(
                 hex::decode(&h)
                     .map_err(|e| SwapError::InvalidState(format!("invalid btc_claim_dest_spk: {e}")))?,
             ),
             None => None,
         };
-        let btc_refund_dest_spk = match extract_str(json, "btc_refund_dest_spk") {
+        let btc_refund_dest_spk = match extract_str("btc_refund_dest_spk") {
             Some(h) => Some(
                 hex::decode(&h)
                     .map_err(|e| SwapError::InvalidState(format!("invalid btc_refund_dest_spk: {e}")))?,
@@ -543,8 +587,8 @@ impl SwapJournalRecord {
         };
 
         let omni_property = match (
-            extract_u64(json, "omni_property_id"),
-            extract_u64(json, "omni_property_amount"),
+            extract_u64("omni_property_id"),
+            extract_u64("omni_property_amount"),
         ) {
             (Some(pid), Some(amt)) => Some(OmniJournalMeta {
                 property_id: u32::try_from(pid)
@@ -559,23 +603,23 @@ impl SwapJournalRecord {
             }
         };
 
-        let shielded_swap = if let Some(pool_addr) = extract_str(json, "shielded_pool_addr") {
-            let expected_pool_id = parse_req_hex32(json, "shielded_expected_pool_id")?;
-            let shielded_swap_id = parse_req_hex32(json, "shielded_swap_id")?;
+        let shielded_swap = if let Some(pool_addr) = extract_str("shielded_pool_addr") {
+            let expected_pool_id = parse_req_hex32("shielded_expected_pool_id")?;
+            let shielded_swap_id = parse_req_hex32("shielded_swap_id")?;
             let asset_id = u32::try_from(
-                extract_u64(json, "shielded_asset_id")
+                extract_u64("shielded_asset_id")
                     .ok_or_else(|| SwapError::InvalidState("missing shielded_asset_id".into()))?,
             )
             .map_err(|_| SwapError::InvalidState("shielded_asset_id overflow".into()))?;
-            let shielded_amount = extract_u64(json, "shielded_amount")
+            let shielded_amount = extract_u64("shielded_amount")
                 .ok_or_else(|| SwapError::InvalidState("missing shielded_amount".into()))?;
             let refund_epoch = u32::try_from(
-                extract_u64(json, "shielded_refund_epoch").ok_or_else(|| {
+                extract_u64("shielded_refund_epoch").ok_or_else(|| {
                     SwapError::InvalidState("missing shielded_refund_epoch".into())
                 })?,
             )
             .map_err(|_| SwapError::InvalidState("shielded_refund_epoch overflow".into()))?;
-            let taker_msc1_address = extract_str(json, "shielded_taker_msc1_address")
+            let taker_msc1_address = extract_str("shielded_taker_msc1_address")
                 .ok_or_else(|| {
                     SwapError::InvalidState("missing shielded_taker_msc1_address".into())
                 })?;
@@ -593,68 +637,68 @@ impl SwapJournalRecord {
         };
 
         let secrets = SwapJournalSecrets {
-            adaptor_secret_be: parse_opt_hex32(json, "secret_adaptor_be")?,
-            btc_internal_sk_be: parse_opt_hex32(json, "secret_btc_internal_sk_be")?,
-            btc_refund_sk_be: parse_opt_hex32(json, "secret_btc_refund_sk_be")?,
-            xmr_view_sk_le: parse_opt_hex32(json, "secret_xmr_view_sk_le")?,
-            xmr_spend_share_le: parse_opt_hex32(json, "secret_xmr_spend_share_le")?,
+            adaptor_secret_be: parse_opt_hex32("secret_adaptor_be")?,
+            btc_internal_sk_be: parse_opt_hex32("secret_btc_internal_sk_be")?,
+            btc_refund_sk_be: parse_opt_hex32("secret_btc_refund_sk_be")?,
+            xmr_view_sk_le: parse_opt_hex32("secret_xmr_view_sk_le")?,
+            xmr_spend_share_le: parse_opt_hex32("secret_xmr_spend_share_le")?,
         };
 
         Ok(Self {
             version,
             role,
-            swap_id: parse_req_hex32(json, "swap_id")?,
+            swap_id: parse_req_hex32("swap_id")?,
             phase,
             btc_network,
             xmr_network,
-            btc_amount_sats: extract_u64(json, "btc_amount_sats")
+            btc_amount_sats: extract_u64("btc_amount_sats")
                 .ok_or_else(|| SwapError::InvalidState("journal missing btc_amount_sats".to_string()))?,
-            xmr_amount_piconero: extract_u64(json, "xmr_amount_piconero")
+            xmr_amount_piconero: extract_u64("xmr_amount_piconero")
                 .ok_or_else(|| SwapError::InvalidState("journal missing xmr_amount_piconero".to_string()))?,
             csv_refund_blocks: u32::try_from(
-                extract_u64(json, "csv_refund_blocks")
+                extract_u64("csv_refund_blocks")
                     .ok_or_else(|| SwapError::InvalidState("journal missing csv_refund_blocks".to_string()))?,
             )
             .map_err(|_| SwapError::InvalidState("csv_refund_blocks overflow".to_string()))?,
-            btc_min_confs: extract_u64(json, "btc_min_confs").unwrap_or(1),
-            xmr_min_confs: extract_u64(json, "xmr_min_confs").unwrap_or(10),
-            btc_internal_xonly: parse_req_hex32(json, "btc_internal_xonly")?,
-            btc_refund_xonly: parse_req_hex32(json, "btc_refund_xonly")?,
-            btc_p2tr_address: extract_str(json, "btc_p2tr_address")
+            btc_min_confs: extract_u64("btc_min_confs").unwrap_or(1),
+            xmr_min_confs: extract_u64("xmr_min_confs").unwrap_or(10),
+            btc_internal_xonly: parse_req_hex32("btc_internal_xonly")?,
+            btc_refund_xonly: parse_req_hex32("btc_refund_xonly")?,
+            btc_p2tr_address: extract_str("btc_p2tr_address")
                 .ok_or_else(|| SwapError::InvalidState("journal missing btc_p2tr_address".to_string()))?,
-            btc_output_xonly: parse_req_hex32(json, "btc_output_xonly")?,
-            xmr_lock_spend_pk: parse_req_hex32(json, "xmr_lock_spend_pk")?,
-            xmr_lock_view_pk: parse_req_hex32(json, "xmr_lock_view_pk")?,
-            xmr_lock_address: extract_str(json, "xmr_lock_address")
+            btc_output_xonly: parse_req_hex32("btc_output_xonly")?,
+            xmr_lock_spend_pk: parse_req_hex32("xmr_lock_spend_pk")?,
+            xmr_lock_view_pk: parse_req_hex32("xmr_lock_view_pk")?,
+            xmr_lock_address: extract_str("xmr_lock_address")
                 .ok_or_else(|| SwapError::InvalidState("journal missing xmr_lock_address".to_string()))?,
-            t_secp: parse_req_hex33(json, "t_secp")?,
-            t_ed: parse_req_hex32(json, "t_ed")?,
-            claim_sighash: parse_req_hex32(json, "claim_sighash")?,
+            t_secp: parse_req_hex33("t_secp")?,
+            t_ed: parse_req_hex32("t_ed")?,
+            claim_sighash: parse_req_hex32("claim_sighash")?,
             presig,
-            btc_funding_txid: extract_str(json, "btc_funding_txid"),
-            btc_funding_vout: match extract_u64(json, "btc_funding_vout") {
+            btc_funding_txid: extract_str("btc_funding_txid"),
+            btc_funding_vout: match extract_u64("btc_funding_vout") {
                 Some(v) => Some(
                     u32::try_from(v)
                         .map_err(|_| SwapError::InvalidState("btc_funding_vout overflow".to_string()))?,
                 ),
                 None => None,
             },
-            btc_funding_sats: extract_u64(json, "btc_funding_sats"),
-            btc_funding_height: extract_u64(json, "btc_funding_height"),
-            btc_fee_sats: extract_u64(json, "btc_fee_sats").unwrap_or(500),
+            btc_funding_sats: extract_u64("btc_funding_sats"),
+            btc_funding_height: extract_u64("btc_funding_height"),
+            btc_fee_sats: extract_u64("btc_fee_sats").unwrap_or(500),
             btc_claim_dest_spk,
             btc_refund_dest_spk,
-            btc_claim_txid: extract_str(json, "btc_claim_txid"),
-            btc_refund_txid: extract_str(json, "btc_refund_txid"),
-            xmr_lock_txid: extract_str(json, "xmr_lock_txid"),
-            xmr_restore_height: extract_u64(json, "xmr_restore_height"),
-            xmr_claim_dest_address: extract_str(json, "xmr_claim_dest_address"),
-            xmr_sweep_txid: extract_str(json, "xmr_sweep_txid"),
-            taker_refund_xonly: parse_opt_hex32(json, "taker_refund_xonly")?,
+            btc_claim_txid: extract_str("btc_claim_txid"),
+            btc_refund_txid: extract_str("btc_refund_txid"),
+            xmr_lock_txid: extract_str("xmr_lock_txid"),
+            xmr_restore_height: extract_u64("xmr_restore_height"),
+            xmr_claim_dest_address: extract_str("xmr_claim_dest_address"),
+            xmr_sweep_txid: extract_str("xmr_sweep_txid"),
+            taker_refund_xonly: parse_opt_hex32("taker_refund_xonly")?,
             refund_presig: match (
-                extract_str(json, "refund_presig_r"),
-                extract_str(json, "refund_presig_s_hat"),
-                extract_bool(json, "refund_presig_negated_t"),
+                extract_str("refund_presig_r"),
+                extract_str("refund_presig_s_hat"),
+                extract_bool("refund_presig_negated_t"),
             ) {
                 (Some(r_hex), Some(s_hex), Some(neg)) => {
                     let r_v = hex::decode(&r_hex).map_err(|e| {
@@ -681,7 +725,7 @@ impl SwapJournalRecord {
                     ))
                 }
             },
-            maker_share_secp: match extract_str(json, "maker_share_secp") {
+            maker_share_secp: match extract_str("maker_share_secp") {
                 Some(h) => {
                     let v = hex::decode(&h).map_err(|e| {
                         SwapError::InvalidState(format!("invalid maker_share_secp: {e}"))
@@ -695,13 +739,13 @@ impl SwapJournalRecord {
                 }
                 None => None,
             },
-            maker_xmr_spend_pk: parse_opt_hex32(json, "maker_xmr_spend_pk")?,
-            agg_internal_claim: extract_bool(json, "agg_internal_claim").unwrap_or(false),
-            xmr_refund_sweep_txid: extract_str(json, "xmr_refund_sweep_txid"),
-            xmr_refund_dest_address: extract_str(json, "xmr_refund_dest_address"),
+            maker_xmr_spend_pk: parse_opt_hex32("maker_xmr_spend_pk")?,
+            agg_internal_claim: extract_bool("agg_internal_claim").unwrap_or(false),
+            xmr_refund_sweep_txid: extract_str("xmr_refund_sweep_txid"),
+            xmr_refund_dest_address: extract_str("xmr_refund_dest_address"),
             omni_property,
             shielded_swap,
-            participant_token_hash: parse_opt_hex32(json, "participant_token_hash")?,
+            participant_token_hash: parse_opt_hex32("participant_token_hash")?,
             secrets,
         })
     }
@@ -739,10 +783,76 @@ impl SwapJournal {
         self.dir.join(format!("{}.json", hex::encode(swap_id)))
     }
 
-    /// Atomically persist `record` with `0600` permissions and full `sync_all`.
-    pub fn save(&self, record: &SwapJournalRecord) -> Result<PathBuf, SwapError> {
+    fn lock_path(&self, swap_id: &[u8; 32]) -> PathBuf {
+        self.dir.join(format!("{}.lock", hex::encode(swap_id)))
+    }
+
+    fn acquire_lock(&self, swap_id: &[u8; 32]) -> Result<SwapLockGuard, SwapError> {
+        let lock_path = self.lock_path(swap_id);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let stale_after = std::time::Duration::from_secs(30);
+        loop {
+            match OpenOptions::new().write(true).create_new(true).open(&lock_path) {
+                Ok(mut f) => {
+                    let _ = writeln!(f, "{}", std::process::id());
+                    return Ok(SwapLockGuard { path: lock_path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if let Ok(meta) = fs::metadata(&lock_path) {
+                        if let Ok(mtime) = meta.modified() {
+                            if let Ok(age) = mtime.elapsed() {
+                                if age >= stale_after {
+                                    let _ = fs::remove_file(&lock_path);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err(SwapError::InvalidState(format!(
+                            "timed out acquiring swap journal lock {}",
+                            lock_path.display()
+                        )));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => {
+                    return Err(SwapError::InvalidState(format!(
+                        "create swap journal lock {}: {e}",
+                        lock_path.display()
+                    )));
+                }
+            }
+        }
+    }
+
+    fn is_terminal_phase(phase: SwapPhase) -> bool {
+        matches!(
+            phase,
+            SwapPhase::XmrSwept
+                | SwapPhase::BtcRefunded
+                | SwapPhase::XmrRefunded
+                | SwapPhase::Aborted
+        )
+    }
+
+    fn save_locked(&self, record: &SwapJournalRecord) -> Result<PathBuf, SwapError> {
         static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let final_path = self.record_path(&record.swap_id);
+
+        // Refuse to regress an already-terminal swap journal back to a non-terminal phase
+        // (prevents a stale Watchtower or daemon instance from clobbering settled state).
+        if final_path.exists() {
+            if let Ok(existing) = self.load(&record.swap_id) {
+                if Self::is_terminal_phase(existing.phase) && record.phase != existing.phase {
+                    return Err(SwapError::InvalidState(format!(
+                        "refusing to regress terminal swap journal phase from {:?} to {:?}",
+                        existing.phase, record.phase
+                    )));
+                }
+            }
+        }
+
         let pid = std::process::id();
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_path = self
@@ -793,6 +903,13 @@ impl SwapJournal {
         }
         write_res?;
         Ok(final_path)
+    }
+
+    /// Atomically persist `record` with per-swap lockfile, terminal-phase guard,
+    /// `0600` permissions, and full `sync_all`.
+    pub fn save(&self, record: &SwapJournalRecord) -> Result<PathBuf, SwapError> {
+        let _lock = self.acquire_lock(&record.swap_id)?;
+        self.save_locked(record)
     }
 
     /// Load a single swap record by `swap_id`.
@@ -929,18 +1046,30 @@ impl SwapJournal {
         swap_id: &[u8; 32],
         proof: &ConfirmedSpendProof,
     ) -> Result<(), SwapError> {
+        let _lock = self.acquire_lock(swap_id)?;
         let mut rec = self.load(swap_id)?;
         rec.scrub_after_confirmed_spend(proof)?;
-        self.save(&rec)?;
+        self.save_locked(&rec)?;
         Ok(())
     }
 
     /// Explicit abort scrub: cancel the swap and destroy recovery secrets.
     pub fn scrub_secrets_on_abort(&self, swap_id: &[u8; 32]) -> Result<(), SwapError> {
+        let _lock = self.acquire_lock(swap_id)?;
         let mut rec = self.load(swap_id)?;
         rec.scrub_on_abort();
-        self.save(&rec)?;
+        self.save_locked(&rec)?;
         Ok(())
+    }
+}
+
+struct SwapLockGuard {
+    path: PathBuf,
+}
+
+impl Drop for SwapLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -974,100 +1103,6 @@ fn push_kv_u64(out: &mut String, key: &str, val: u64, comma: bool) {
 
 fn push_kv_bool(out: &mut String, key: &str, val: bool, comma: bool) {
     out.push_str(&format!("  \"{key}\": {val}{}\n", if comma { "," } else { "" }));
-}
-
-fn extract_str(json: &str, key: &str) -> Option<String> {
-    let needle = format!(r#""{key}""#);
-    let idx = json.find(&needle)?;
-    let rest = &json[idx + needle.len()..];
-    let after_colon = rest.trim_start().strip_prefix(':')?;
-    let after = after_colon.trim_start();
-    if !after.starts_with('"') {
-        return None;
-    }
-    let inner = &after[1..];
-    let mut out = String::new();
-    let mut chars = inner.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => return Some(out),
-            '\\' => {
-                let esc = chars.next()?;
-                match esc {
-                    '"' => out.push('"'),
-                    '\\' => out.push('\\'),
-                    'n' => out.push('\n'),
-                    'r' => out.push('\r'),
-                    't' => out.push('\t'),
-                    other => out.push(other),
-                }
-            }
-            other => out.push(other),
-        }
-    }
-    None
-}
-
-fn extract_u64(json: &str, key: &str) -> Option<u64> {
-    let needle = format!(r#""{key}""#);
-    let idx = json.find(&needle)?;
-    let rest = &json[idx + needle.len()..];
-    let after_colon = rest.trim_start().strip_prefix(':')?;
-    let after = after_colon.trim_start();
-    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() {
-        return None;
-    }
-    digits.parse::<u64>().ok()
-}
-
-fn extract_bool(json: &str, key: &str) -> Option<bool> {
-    let needle = format!(r#""{key}""#);
-    let idx = json.find(&needle)?;
-    let rest = &json[idx + needle.len()..];
-    let after_colon = rest.trim_start().strip_prefix(':')?;
-    let val = after_colon.trim_start();
-    if val.starts_with("true") {
-        Some(true)
-    } else if val.starts_with("false") {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-fn parse_req_hex32(json: &str, key: &str) -> Result<[u8; 32], SwapError> {
-    let h = extract_str(json, key)
-        .ok_or_else(|| SwapError::InvalidState(format!("journal missing '{key}'")))?;
-    let v = hex::decode(&h)
-        .map_err(|e| SwapError::InvalidState(format!("invalid hex for '{key}': {e}")))?;
-    if v.len() != 32 {
-        return Err(SwapError::InvalidState(format!("'{key}' must be 32 bytes")));
-    }
-    Ok(v.try_into().unwrap())
-}
-
-fn parse_req_hex33(json: &str, key: &str) -> Result<[u8; 33], SwapError> {
-    let h = extract_str(json, key)
-        .ok_or_else(|| SwapError::InvalidState(format!("journal missing '{key}'")))?;
-    let v = hex::decode(&h)
-        .map_err(|e| SwapError::InvalidState(format!("invalid hex for '{key}': {e}")))?;
-    if v.len() != 33 {
-        return Err(SwapError::InvalidState(format!("'{key}' must be 33 bytes")));
-    }
-    Ok(v.try_into().unwrap())
-}
-
-fn parse_opt_hex32(json: &str, key: &str) -> Result<Option<[u8; 32]>, SwapError> {
-    let Some(h) = extract_str(json, key) else {
-        return Ok(None);
-    };
-    let v = hex::decode(&h)
-        .map_err(|e| SwapError::InvalidState(format!("invalid hex for '{key}': {e}")))?;
-    if v.len() != 32 {
-        return Err(SwapError::InvalidState(format!("'{key}' must be 32 bytes")));
-    }
-    Ok(Some(v.try_into().unwrap()))
 }
 
 fn btc_net_to_str(net: TaprootNetwork) -> &'static str {
