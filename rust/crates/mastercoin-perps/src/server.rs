@@ -235,6 +235,12 @@ impl PerpEngineState {
                     o.config.network_tag
                 ));
             }
+            if o.config.market_symbol != market.params.symbol {
+                return Err(format!(
+                    "oracle market_symbol '{}' does not match market symbol '{}'",
+                    o.config.market_symbol, market.params.symbol
+                ));
+            }
         }
         Ok(Self {
             network_tag,
@@ -266,6 +272,11 @@ impl PerpEngineState {
     /// Authoritative server-side Unix timestamp (seconds).
     pub fn now_unix_secs(&self) -> u64 {
         (self.clock)()
+    }
+
+    /// Number of owner keys currently tracked in the anti-replay nonce map.
+    pub fn tracked_owner_nonce_count(&self) -> usize {
+        self.last_owner_nonce.len()
     }
 
     fn check_and_advance_session_nonce(
@@ -787,6 +798,9 @@ fn handle_deposit(
             Ok(a) => a,
             Err(e) => return (400, err_json(&e)),
         };
+        if let Err(e) = validate_xonly_pubkey(&acct) {
+            return (400, err_json(&e));
+        }
         match state.market.deposit_collateral(acct, amount) {
             Ok(()) => {
                 let col = state
@@ -847,6 +861,9 @@ fn handle_withdraw(body: &[u8], state: &mut PerpEngineState) -> (u16, String) {
     let sig_ok = verify_bip340_schnorr(&acct, &digest, &owner_sig).unwrap_or(false);
     if !sig_ok {
         return (403, err_json("invalid BIP-340 owner withdrawal signature"));
+    }
+    if !state.market.accounts.contains_key(&acct) {
+        return (400, err_json("unknown account"));
     }
     if let Err(e) = state.check_and_advance_owner_nonce(acct, nonce) {
         return (403, err_json(&e));
@@ -912,6 +929,9 @@ fn handle_session_authorize(body: &[u8], state: &mut PerpEngineState) -> (u16, S
             err_json("invalid BIP-340 owner session authorization signature"),
         );
     }
+    if !state.market.accounts.contains_key(&owner) {
+        return (400, err_json("unknown account (deposit required before authorizing session key)"));
+    }
     if let Err(e) = state.check_and_advance_owner_nonce(owner, nonce) {
         return (403, err_json(&e));
     }
@@ -961,6 +981,9 @@ fn handle_session_revoke(body: &[u8], state: &mut PerpEngineState) -> (u16, Stri
             403,
             err_json("invalid BIP-340 owner session revocation signature"),
         );
+    }
+    if !state.sessions.has_grant_for_owner(&owner, &session_key) {
+        return (400, err_json("unknown session_key for owner"));
     }
     if let Err(e) = state.check_and_advance_owner_nonce(owner, nonce) {
         return (403, err_json(&e));
@@ -1017,7 +1040,21 @@ fn handle_order(body: &[u8], state: &mut PerpEngineState) -> (u16, String) {
         };
         // Server-authoritative wall clock only (never trust client-supplied now_unix).
         let now_unix = state.now_unix_secs();
-        let order_notional = ((price as i128).saturating_mul(size as i128) / crate::SCALE).max(1);
+        // HIGH #6: Evaluate order notional at max(limit_price, mark_price) with ceiling division
+        // so a low-capped session key cannot dump a large position via a $1 off-mark limit price.
+        let ref_price = price.max(state.market.mark_price);
+        let scale_u128 = crate::SCALE as u128;
+        let order_notional_u128 = match (ref_price as u128)
+            .checked_mul(size as u128)
+            .and_then(|p| p.checked_add(scale_u128 - 1))
+            .map(|p| p / scale_u128)
+        {
+            Some(v) => v.max(1),
+            None => return (400, err_json("order notional overflow")),
+        };
+        let Ok(order_notional) = i128::try_from(order_notional_u128) else {
+            return (400, err_json("order notional exceeds i128::MAX"));
+        };
         match state
             .sessions
             .verify_trade_permission(&session_key, order_notional, now_unix)
@@ -1387,14 +1424,31 @@ impl<'a> JsonParser<'a> {
                     }
                 }
                 0x00..=0x1f => return Err("unescaped control character in JSON string".to_string()),
+                0x20..=0x7f => {
+                    // O(1) ASCII fast path (avoids O(N^2) full-suffix UTF-8 rescan on 256 KiB strings).
+                    out.push(b as char);
+                }
                 _ => {
-                    // Consume UTF-8 char from remaining slice.
+                    // Decode a single multi-byte UTF-8 scalar in O(1) (at most 4 bytes).
                     let start = self.pos - 1;
-                    let rest = std::str::from_utf8(&self.bytes[start..])
+                    let expected_len = if (b & 0b1110_0000) == 0b1100_0000 {
+                        2
+                    } else if (b & 0b1111_0000) == 0b1110_0000 {
+                        3
+                    } else if (b & 0b1111_1000) == 0b1111_0000 {
+                        4
+                    } else {
+                        return Err("invalid UTF-8 leading byte in JSON string".to_string());
+                    };
+                    let end = start + expected_len;
+                    if end > self.bytes.len() {
+                        return Err("truncated UTF-8 sequence in JSON string".to_string());
+                    }
+                    let slice = std::str::from_utf8(&self.bytes[start..end])
                         .map_err(|_| "invalid UTF-8 in JSON string".to_string())?;
-                    let ch = rest.chars().next().unwrap();
+                    let ch = slice.chars().next().unwrap();
                     out.push(ch);
-                    self.pos = start + ch.len_utf8();
+                    self.pos = end;
                 }
             }
         }
