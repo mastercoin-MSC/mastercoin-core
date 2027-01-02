@@ -24,7 +24,8 @@
 //!      Poly1305 verification, bounded replay cache, volatile secret zeroization,
 //!      and power-of-two fixed-size padding (`512 B` .. `128 KiB`).
 
-use std::collections::{HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
@@ -940,23 +941,31 @@ enum ReplayReject {
     CapacityFull,
 }
 
+struct ZeroizingVec(Vec<u8>);
+
+impl Drop for ZeroizingVec {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
+}
+
 struct ReplayCache {
     seen: HashSet<[u8; 32]>,
-    order: VecDeque<([u8; 32], u64)>,
+    expiry_heap: BinaryHeap<Reverse<(u64, [u8; 32])>>,
 }
 
 impl ReplayCache {
     fn new() -> Self {
         Self {
             seen: HashSet::new(),
-            order: VecDeque::new(),
+            expiry_heap: BinaryHeap::new(),
         }
     }
 
     fn insert_once(&mut self, token: [u8; 32], now_unix: u64) -> Result<(), ReplayReject> {
-        while let Some(&(_, exp)) = self.order.front() {
+        while let Some(&Reverse((exp, _))) = self.expiry_heap.peek() {
             if exp < now_unix {
-                if let Some((old, _)) = self.order.pop_front() {
+                if let Some(Reverse((_, old))) = self.expiry_heap.pop() {
                     self.seen.remove(&old);
                 }
             } else {
@@ -973,11 +982,13 @@ impl ReplayCache {
         self.seen.insert(token);
         // An accepted envelope may carry client_ts up to now_unix + SKEW, and stays within
         // the acceptance window until client_ts + SKEW <= now_unix + 2 * SKEW. Retaining until
-        // now_unix + 2 * SKEW keeps FIFO pruning O(1) while closing the future-skew replay gap.
-        self.order.push_back((
-            token,
+        // now_unix + 2 * SKEW in an expiry-ordered min-heap closes the future-skew replay gap
+        // while ensuring earliest-expiring entries always prune first even after backward NTP
+        // wall-clock steps or out-of-order concurrent timestamp samples.
+        self.expiry_heap.push(Reverse((
             now_unix.saturating_add(MAX_ENVELOPE_CLOCK_SKEW_SECS.saturating_mul(2)),
-        ));
+            token,
+        )));
         Ok(())
     }
 }
@@ -1250,7 +1261,7 @@ fn handle_private_conn<F: Fn(&[u8]) -> Vec<u8>>(
     let plaintext = match unpad_from_fixed_bucket(&padded_pt) {
         Ok(p) => {
             zeroize_bytes(&mut padded_pt);
-            p
+            ZeroizingVec(p)
         }
         Err(_) => {
             zeroize_bytes(&mut padded_pt);
@@ -1260,12 +1271,12 @@ fn handle_private_conn<F: Fn(&[u8]) -> Vec<u8>>(
         }
     };
 
-    if plaintext.len() < ENVELOPE_TS_HEADER_LEN || &plaintext[0..4] != ENVELOPE_TS_MAGIC {
+    if plaintext.0.len() < ENVELOPE_TS_HEADER_LEN || &plaintext.0[0..4] != ENVELOPE_TS_MAGIC {
         zeroize_bytes(&mut resp_key);
         write_raw(stream, "401 Unauthorized", b"missing envelope timestamp header");
         return;
     }
-    let client_ts = u64::from_be_bytes(plaintext[4..12].try_into().unwrap());
+    let client_ts = u64::from_be_bytes(plaintext.0[4..12].try_into().unwrap());
     let Ok(now) = now_unix_secs() else {
         zeroize_bytes(&mut resp_key);
         write_raw(stream, "503 Service Unavailable", b"clock unavailable");
@@ -1300,12 +1311,14 @@ fn handle_private_conn<F: Fn(&[u8]) -> Vec<u8>>(
         }
     }
 
-    let resp_plain = handler(&plaintext[ENVELOPE_TS_HEADER_LEN..]);
-    let Ok(mut resp_padded) = pad_to_fixed_bucket(&resp_plain) else {
+    let resp_plain = ZeroizingVec(handler(&plaintext.0[ENVELOPE_TS_HEADER_LEN..]));
+    drop(plaintext);
+    let Ok(mut resp_padded) = pad_to_fixed_bucket(&resp_plain.0) else {
         zeroize_bytes(&mut resp_key);
         write_raw(stream, "500 Internal Server Error", b"response too large");
         return;
     };
+    drop(resp_plain);
 
     let mut resp_nonce = env.nonce;
     for b in resp_nonce.iter_mut() {
@@ -1783,5 +1796,62 @@ mod tests {
             cache.insert_once(overflow, t0 + MAX_ENVELOPE_CLOCK_SKEW_SECS * 2 + 1),
             Ok(())
         );
+        assert_eq!(cache.seen.len(), 1);
+        assert_eq!(cache.expiry_heap.len(), 1);
+    }
+
+    #[test]
+    fn replay_cache_prunes_post_step_entries_after_backward_ntp_jump() {
+        let mut cache = ReplayCache::new();
+        let t_pre = 10_000u64;
+        let t_post = 5_000u64;
+        let horizon = MAX_ENVELOPE_CLOCK_SKEW_SECS * 2; // 240s
+
+        // 1. Accept entry A before a backward NTP wall-clock step (exp = 10_240).
+        let mut entry_a = [0u8; 32];
+        entry_a[0] = 0xAA;
+        assert_eq!(cache.insert_once(entry_a, t_pre), Ok(()));
+
+        // 2. Wall-clock steps backward to T = 5_000; fill all remaining capacity with
+        //    post-step entries B_1..B_{MAX_REPLAY_CACHE-1} (exp = 5_240).
+        for i in 1..MAX_REPLAY_CACHE {
+            let mut tok = [0u8; 32];
+            tok[0] = 0xBB;
+            tok[1..9].copy_from_slice(&(i as u64).to_le_bytes());
+            assert_eq!(cache.insert_once(tok, t_post), Ok(()));
+        }
+        assert_eq!(cache.seen.len(), MAX_REPLAY_CACHE);
+        assert_eq!(cache.expiry_heap.len(), MAX_REPLAY_CACHE);
+
+        // At exact expiry boundary (T = 5_240), nothing is strictly expired yet -> fail closed.
+        let mut entry_c = [0u8; 32];
+        entry_c[0] = 0xCC;
+        assert_eq!(
+            cache.insert_once(entry_c, t_post + horizon),
+            Err(ReplayReject::CapacityFull)
+        );
+
+        // 3. Advance wall-clock to T = 5_241 (strictly past B_1..B_k expiry of 5_240,
+        //    well before A's expiry of 10_240). Entry A MUST NOT head-of-line block pruning!
+        assert_eq!(cache.insert_once(entry_c, t_post + horizon + 1), Ok(()));
+        assert_eq!(cache.seen.len(), 2);
+        assert_eq!(cache.expiry_heap.len(), 2);
+
+        // 4. Entry A MUST remain cached and reject replays until strictly past T = 10_240.
+        assert_eq!(
+            cache.insert_once(entry_a, t_post + horizon + 1),
+            Err(ReplayReject::Duplicate)
+        );
+        assert_eq!(
+            cache.insert_once(entry_a, t_pre + horizon),
+            Err(ReplayReject::Duplicate)
+        );
+
+        // 5. Once strictly past A's expiry (T = 10_241), A and C are pruned cleanly (1:1 invariant).
+        let mut entry_d = [0u8; 32];
+        entry_d[0] = 0xDD;
+        assert_eq!(cache.insert_once(entry_d, t_pre + horizon + 1), Ok(()));
+        assert_eq!(cache.seen.len(), 1);
+        assert_eq!(cache.expiry_heap.len(), 1);
     }
 }
