@@ -354,3 +354,88 @@ fn test_private_link_loopback_http_tunnel_wrapping_live_maker_and_cli_e2e() {
     assert!(scalar_mul_ct(Scalar::ZERO, pb).infinity);
     assert!(scalar_mul_ct(a, AffinePoint::INFINITY).infinity);
 }
+
+#[test]
+fn test_rt_m2_authenticated_timestamp_window_and_restart_replay_rejection() {
+    use mastercoin_swap::private_link::{seal_private_request_at, MAX_ENVELOPE_CLOCK_SKEW_SECS};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let server_sk = Scalar::from_be_bytes_mod_n(&sha256(b"rt-m2-server-sk"));
+    let srv = PrivateLinkServer::start(
+        "127.0.0.1:0",
+        server_sk,
+        "mainnet",
+        vec!["swap".into()],
+        "loopback-only",
+        None,
+        |req| req.to_vec(),
+    )
+    .expect("start srv1");
+    let link = srv.connect_link.clone();
+    let client = PrivateLinkClient::from_uri(&link.to_uri().unwrap(), PrivacyTransportPolicy::LoopbackOnly)
+        .expect("client");
+
+    // Stale envelope (now - 121s) rejected with 401
+    let (stale_env, stale_sess) =
+        seal_private_request_at(&link, b"stale", now - MAX_ENVELOPE_CLOCK_SKEW_SECS - 1).unwrap();
+    let err_stale = client
+        .send_raw_envelope(&stale_env.to_bytes(), &stale_sess)
+        .unwrap_err()
+        .to_string();
+    assert!(err_stale.contains("401"), "expected 401 for stale envelope: {err_stale}");
+
+    // Future-dated envelope (now + 121s) rejected with 401
+    let (fut_env, fut_sess) =
+        seal_private_request_at(&link, b"future", now + MAX_ENVELOPE_CLOCK_SKEW_SECS + 1).unwrap();
+    let err_fut = client
+        .send_raw_envelope(&fut_env.to_bytes(), &fut_sess)
+        .unwrap_err()
+        .to_string();
+    assert!(err_fut.contains("401"), "expected 401 for future envelope: {err_fut}");
+
+    // Fresh envelope (now - 60s) accepted once, replay rejected with 409
+    let (fresh_env, fresh_sess) = seal_private_request_at(&link, b"fresh-ok", now - 60).unwrap();
+    let wire = fresh_env.to_bytes();
+    assert_eq!(client.send_raw_envelope(&wire, &fresh_sess).unwrap(), b"fresh-ok");
+    let err_rep = client.send_raw_envelope(&wire, &fresh_sess).unwrap_err().to_string();
+    assert!(err_rep.contains("409"), "expected 409 for replay: {err_rep}");
+
+    drop(srv);
+
+    // Freshly restarted server with empty in-memory cache still rejects the stale & future envelopes!
+    let srv2 = PrivateLinkServer::start(
+        "127.0.0.1:0",
+        server_sk,
+        "mainnet",
+        vec!["swap".into()],
+        "loopback-only",
+        None,
+        |req| req.to_vec(),
+    )
+    .expect("start srv2");
+    let client2 = PrivateLinkClient::from_uri(
+        &srv2.connect_link.to_uri().unwrap(),
+        PrivacyTransportPolicy::LoopbackOnly,
+    )
+    .expect("client2");
+    let err_stale_restart = client2
+        .send_raw_envelope(&stale_env.to_bytes(), &stale_sess)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err_stale_restart.contains("401"),
+        "restarted server must still reject stale envelope: {err_stale_restart}"
+    );
+    let err_fut_restart = client2
+        .send_raw_envelope(&fut_env.to_bytes(), &fut_sess)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err_fut_restart.contains("401"),
+        "restarted server must still reject future envelope: {err_fut_restart}"
+    );
+}
