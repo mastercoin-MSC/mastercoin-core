@@ -63,6 +63,8 @@
 //! funds via the anchor after broadcast. [`max_fee_sats`] exposes
 //! the exact fee budget the floor leaves for a given pegged amount.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use mastercoin_tx::{bip143_p2wsh_sighash, validate_compressed_pubkey, verify_ecdsa_der};
 use mastercoin_wire::address::Address;
 use mastercoin_wire::tx::{OutPoint as WireOutPoint, Transaction, TxIn, TxOut};
@@ -75,10 +77,11 @@ use crate::exit_l1::{
 };
 use crate::force_exit::{
     build_unilateral_exit, derive_nullifier, ExitPackage, ExitTx, ForceExitError, Outpoint,
-    CPFP_ANCHOR_SATS, EXIT_MARKER, EXIT_SEQUENCE,
+    VaultDescriptor, VaultOuterForm, CPFP_ANCHOR_SATS, DENOMINATIONS_SATS, EXIT_MARKER,
+    EXIT_SEQUENCE,
 };
-use crate::secp256k1::AffinePoint;
-use crate::sha256::sha256;
+use crate::secp256k1::{mul_g_ct, AffinePoint, Scalar};
+use crate::sha256::{sha256, Sha256};
 
 /// Payout floor: no wallet-built (or wallet-audited) exit may pay the
 /// holder less than this. See the module docs for the policy.
@@ -759,4 +762,260 @@ pub fn audit_signed_exit(
     raw: &[u8],
 ) -> ExitWalletResult<ParsedExit> {
     audit_signed_exit_with_fee_rate(position, raw, 1)
+}
+
+// --- Seed-only vault recovery for the Quorum-Death Exit Problem (#306) ---
+
+/// Number of CLTV height grid steps scanned per `(index, funding_height)`:
+/// `cltv_k = funding_height + 26_208 - k * 1_008` for `k in 0..25`
+/// (from initial delay `26_208` down to floor delay `2_016`).
+pub const CLTV_GRID_STEPS: u32 = 25;
+
+/// Hard upper bound on `max_index` accepted by [`recover_vaults_from_seed`]
+/// to prevent unbounded CPU DoS on untrusted inputs.
+pub const MAX_SEED_SCAN_INDEX: u32 = 100_000;
+
+fn domain_hash_index(domain: &[u8], seed: &[u8; 32], index: u32) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(domain);
+    h.update(seed);
+    h.update(&index.to_be_bytes());
+    h.finalize()
+}
+
+fn scalar_bytes_from_domain(domain: &[u8], seed: &[u8; 32], index: u32) -> [u8; 32] {
+    let digest = domain_hash_index(domain, seed, index);
+    let mut s = Scalar::from_be_bytes_mod_n(&digest);
+    if s.is_zero() {
+        s = Scalar::from_u64(1);
+    }
+    s.to_be_bytes()
+}
+
+/// Deterministically derive the 32-byte secp256k1 holder secret key for
+/// vault derivation index `index` from a 32-byte master seed.
+pub fn derive_holder_secret(seed: &[u8; 32], index: u32) -> [u8; 32] {
+    scalar_bytes_from_domain(
+        b"Mastercoin:ForceExit:SeedRecovery:HolderSecret:v1",
+        seed,
+        index,
+    )
+}
+
+/// Deterministically derive the 33-byte compressed secp256k1 holder public key
+/// for vault derivation index `index` from a 32-byte master seed.
+pub fn derive_holder_pubkey(seed: &[u8; 32], index: u32) -> [u8; 33] {
+    let secret = derive_holder_secret(seed, index);
+    mul_g_ct(Scalar::from_be_bytes_mod_n(&secret)).to_bytes()
+}
+
+/// Deterministically derive the 32-byte exit preimage for vault derivation
+/// index `index` from a 32-byte master seed.
+pub fn derive_exit_preimage(seed: &[u8; 32], index: u32) -> [u8; 32] {
+    domain_hash_index(
+        b"Mastercoin:ForceExit:SeedRecovery:ExitPreimage:v1",
+        seed,
+        index,
+    )
+}
+
+/// Deterministically derive the 33-byte note commitment for vault derivation
+/// index `index` from a 32-byte master seed.
+pub fn derive_note_commitment(seed: &[u8; 32], index: u32) -> [u8; 33] {
+    let secret = scalar_bytes_from_domain(
+        b"Mastercoin:ForceExit:SeedRecovery:NoteCommitment:v1",
+        seed,
+        index,
+    );
+    mul_g_ct(Scalar::from_be_bytes_mod_n(&secret)).to_bytes()
+}
+
+/// Deterministically derive a P2WPKH payout address for vault derivation
+/// index `index` from a 32-byte master seed.
+pub fn derive_payout_address(seed: &[u8; 32], index: u32, network: Network) -> Address {
+    let secret = scalar_bytes_from_domain(
+        b"Mastercoin:ForceExit:SeedRecovery:PayoutKey:v1",
+        seed,
+        index,
+    );
+    let pk = mul_g_ct(Scalar::from_be_bytes_mod_n(&secret)).to_bytes();
+    Address::p2wpkh_from_pubkey(&pk, network)
+}
+
+/// Deterministically derive a P2WPKH CPFP-anchor address for vault derivation
+/// index `index` from a 32-byte master seed.
+pub fn derive_anchor_address(seed: &[u8; 32], index: u32, network: Network) -> Address {
+    let secret = scalar_bytes_from_domain(
+        b"Mastercoin:ForceExit:SeedRecovery:AnchorKey:v1",
+        seed,
+        index,
+    );
+    let pk = mul_g_ct(Scalar::from_be_bytes_mod_n(&secret)).to_bytes();
+    Address::p2wpkh_from_pubkey(&pk, network)
+}
+
+/// A candidate L1 P2WSH UTXO observed on-chain for seed-only vault recovery.
+///
+/// The holder obtains these from any L1 UTXO set or block scanner — no local
+/// `ExitWallet` files or operator cooperation are required.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CandidateVaultUtxo {
+    pub outpoint: Outpoint,
+    pub value_sats: u64,
+    pub script_pubkey: Vec<u8>,
+    pub funding_height: u32,
+}
+
+/// A vault recovered purely from a 32-byte seed and L1 UTXOs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveredVault {
+    /// Derivation index `i` in `0..=max_index` that matched this UTXO.
+    pub index: u32,
+    /// CLTV grid step `k` in `0..25` (`cltv_height = funding_height + 26_208 - k * 1_008`).
+    pub cltv_step: u32,
+    /// Reconstructed canonical P2WSH `witness_script` (219 bytes for 3-byte block heights).
+    pub witness_script: Vec<u8>,
+    /// Fully validated, ready-to-exit holder position.
+    pub position: ExitPosition,
+}
+
+impl RecoveredVault {
+    /// Derive the matching 32-byte holder secret key needed to sign the
+    /// unilateral exit transaction for this recovered vault.
+    pub fn holder_secret(&self, seed: &[u8; 32]) -> [u8; 32] {
+        derive_holder_secret(seed, self.index)
+    }
+}
+
+/// Scan candidate L1 P2WSH UTXOs using only a 32-byte master `seed` and the
+/// 3-of-3 operator `quorum_pks` across derivation indices `0..=max_index` and
+/// the 25-step CLTV height grid (`funding_height + 26_208 - k * 1_008`,
+/// `k in 0..25`), reconstructing the exact `witness_script`, `cltv_height`,
+/// deterministic `nullifier`, and ready-to-exit [`ExitPosition`]s.
+///
+/// Uses [`Network::Mainnet`] for derived payout/anchor addresses; see
+/// [`recover_vaults_from_seed_on_network`] to target Regtest/Signet/Testnet.
+pub fn recover_vaults_from_seed(
+    seed: &[u8; 32],
+    quorum_pks: &[[u8; 33]; 3],
+    utxos: &[CandidateVaultUtxo],
+    max_index: u32,
+) -> ExitWalletResult<Vec<RecoveredVault>> {
+    recover_vaults_from_seed_on_network(seed, quorum_pks, utxos, max_index, Network::Mainnet)
+}
+
+/// Network-parameterized variant of [`recover_vaults_from_seed`].
+pub fn recover_vaults_from_seed_on_network(
+    seed: &[u8; 32],
+    quorum_pks: &[[u8; 33]; 3],
+    utxos: &[CandidateVaultUtxo],
+    max_index: u32,
+    network: Network,
+) -> ExitWalletResult<Vec<RecoveredVault>> {
+    if max_index > MAX_SEED_SCAN_INDEX {
+        return Err(ForceExitError::CountTooLarge.into());
+    }
+    let distinct = quorum_pks[0] != quorum_pks[1]
+        && quorum_pks[0] != quorum_pks[2]
+        && quorum_pks[1] != quorum_pks[2];
+    if !distinct {
+        return Err(ForceExitError::DegenerateQuorum.into());
+    }
+    for op in quorum_pks {
+        require_on_curve_pubkey(op, "operator pubkey")?;
+    }
+
+    // Index valid P2WSH, fixed-denomination candidate UTXOs by
+    // (32-byte witness program, funding_height) for O(1) lookup.
+    let mut by_wsh_height: BTreeMap<([u8; 32], u32), Vec<&CandidateVaultUtxo>> = BTreeMap::new();
+    let mut funding_heights: BTreeSet<u32> = BTreeSet::new();
+    for u in utxos {
+        if u.script_pubkey.len() != 34
+            || u.script_pubkey[0] != 0x00
+            || u.script_pubkey[1] != 0x20
+        {
+            continue;
+        }
+        if !DENOMINATIONS_SATS.contains(&u.value_sats) {
+            continue;
+        }
+        let mut wsh = [0u8; 32];
+        wsh.copy_from_slice(&u.script_pubkey[2..34]);
+        by_wsh_height
+            .entry((wsh, u.funding_height))
+            .or_default()
+            .push(u);
+        funding_heights.insert(u.funding_height);
+    }
+
+    if by_wsh_height.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut recovered = Vec::new();
+    for index in 0..=max_index {
+        let holder_pk = derive_holder_pubkey(seed, index);
+        if quorum_pks.contains(&holder_pk) {
+            continue;
+        }
+        let preimage = derive_exit_preimage(seed, index);
+        let preimage_hash = sha256(&preimage);
+
+        for &funding_height in &funding_heights {
+            for k in 0..CLTV_GRID_STEPS {
+                let probe_vault = match VaultDescriptor::from_cltv_step(
+                    VaultOuterForm::P2wsh,
+                    DENOMINATIONS_SATS[0],
+                    holder_pk,
+                    *quorum_pks,
+                    funding_height,
+                    k,
+                    preimage_hash,
+                ) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                let witness_script = probe_vault.witness_script();
+                let wsh = sha256(&witness_script);
+                if let Some(matches) = by_wsh_height.get(&(wsh, funding_height)) {
+                    let note_commitment = derive_note_commitment(seed, index);
+                    let payout_addr = derive_payout_address(seed, index, network);
+                    let anchor_addr = derive_anchor_address(seed, index, network);
+                    for u in matches {
+                        let vault = VaultDescriptor::from_cltv_step(
+                            VaultOuterForm::P2wsh,
+                            u.value_sats,
+                            holder_pk,
+                            *quorum_pks,
+                            funding_height,
+                            k,
+                            preimage_hash,
+                        )?;
+                        let nullifier = derive_nullifier(&note_commitment, &u.outpoint);
+                        let pkg = ExitPackage::new(
+                            u.outpoint,
+                            vault,
+                            preimage,
+                            nullifier,
+                            note_commitment,
+                        )?;
+                        let position = ExitPosition::new(
+                            pkg,
+                            payout_addr.clone(),
+                            anchor_addr.clone(),
+                            network,
+                        )?;
+                        recovered.push(RecoveredVault {
+                            index,
+                            cltv_step: k,
+                            witness_script: witness_script.clone(),
+                            position,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(recovered)
 }

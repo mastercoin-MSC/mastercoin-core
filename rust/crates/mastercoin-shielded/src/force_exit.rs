@@ -454,6 +454,39 @@ impl VaultDescriptor {
         v.validate()?;
         Ok(v)
     }
+    /// Construct a `VaultDescriptor` at an explicit CLTV ladder step `k`
+    /// (`cltv_height = funding_height + CLTV_INITIAL_DELAY - k * CLTV_DECREMENT_STEP`).
+    /// Used by seed-only vault recovery (`exit_wallet::recover_vaults_from_seed`)
+    /// to reconstruct vaults across the full 25-step grid (`k in 0..25`).
+    pub(crate) fn from_cltv_step(
+        form: VaultOuterForm,
+        denomination_sats: u64,
+        holder_pubkey: [u8; 33],
+        operator_pubkeys: [[u8; 33]; 3],
+        funding_height: u32,
+        rebind_count: u32,
+        exit_preimage_hash: [u8; 32],
+    ) -> FxResult<Self> {
+        let ladder_drop = CLTV_DECREMENT_STEP
+            .checked_mul(rebind_count)
+            .ok_or(ForceExitError::Overflow)?;
+        let cltv = funding_height
+            .checked_add(CLTV_INITIAL_DELAY)
+            .and_then(|v| v.checked_sub(ladder_drop))
+            .ok_or(ForceExitError::Overflow)?;
+        let v = Self {
+            form,
+            denomination_sats,
+            holder_pubkey,
+            operator_pubkeys,
+            cltv_height: cltv,
+            exit_preimage_hash,
+            funding_height,
+            rebind_count,
+        };
+        v.validate()?;
+        Ok(v)
+    }
     /// Decrementing-CLTV re-binding (ss5/ss9.4 fallback between
     /// rotations). New holder matures strictly earlier. Fails closed at
     /// the floor: a fresh vault (peg-out + re-vault) is then required.
