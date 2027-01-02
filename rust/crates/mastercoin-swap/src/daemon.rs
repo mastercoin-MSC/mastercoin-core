@@ -4754,6 +4754,18 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             swap_view_sk_le,
         ) = {
             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            // Per-swap gate: a restored unfunded record carrying a
+            // mainnet leg must not be newly locked for, even when this
+            // daemon is configured for test networks. Checked before
+            // mode validation or any watch-wallet provisioning below.
+            let funding_refusal = st
+                .records
+                .get(&proposal_id)
+                .and_then(|rec| st.new_funding_refusal_for(rec));
+            if let Some(msg) = funding_refusal {
+                write_error(stream, "403 Forbidden", &msg);
+                return;
+            }
             // Per-swap terms win over daemon-wide config: a restarted
             // daemon may serve this swap under a different mode,
             // amount, or confirmation floor than it was proposed
@@ -4793,22 +4805,10 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             let live_snapshot = st.live.clone();
             let xmr_rpc_mutex = st.xmr_rpc_mutex.clone();
 
-            // Per-swap gate: a restored unfunded record carrying a
-            // mainnet leg must not be newly locked for, even when this
-            // daemon is configured for test networks. Checked before
-            // any watch-wallet provisioning below.
-            let funding_refusal = st
-                .records
-                .get(&proposal_id)
-                .and_then(|rec| st.new_funding_refusal_for(rec));
             let Some(rec) = st.records.get_mut(&proposal_id) else {
                 write_error(stream, "404 Not Found", "unknown proposal_id");
                 return;
             };
-            if let Some(msg) = funding_refusal {
-                write_error(stream, "403 Forbidden", &msg);
-                return;
-            }
             // Idempotent short-circuit if already locked (before marking lock_in_progress!)
             if let (Some(sh_id), Some(exp_pool_id), Some(ref_ep)) = (
                 rec.shielded_swap_id,

@@ -1943,7 +1943,29 @@ fn normal_mode_testnet_daemon_refuses_shielded_lock_of_restored_unfunded_mainnet
     // the check that refuses /swap/lock_shielded.
     rec.agg_internal_claim = false;
     rec.taker_refund_xonly = None;
-    journal.save(&rec).expect("save unfunded mainnet swap");
+    journal.save(&rec).expect("save unfunded mainnet shielded swap");
+
+    // Also verify a restored unfunded mainnet record with a non-ShieldedPool
+    // effective_asset_mode (L1Omni) still gets 403 Forbidden (not 400 Bad
+    // Request) on /swap/lock_shielded, proving funding_refusal runs before
+    // mode validation.
+    let mainnet_non_shielded_id = sha256(b"restored-unfunded-mainnet-non-shielded-swap");
+    let mut rec_non_shielded = unfunded_journal_record(
+        mainnet_non_shielded_id,
+        TaprootNetwork::Mainnet,
+        MoneroNetwork::Mainnet,
+    );
+    rec_non_shielded.refund_presig = None;
+    rec_non_shielded.agg_internal_claim = false;
+    rec_non_shielded.taker_refund_xonly = None;
+    rec_non_shielded.omni_property = Some(OmniJournalMeta {
+        property_id: 31,
+        property_amount: 250_00000000,
+    });
+    journal
+        .save(&rec_non_shielded)
+        .expect("save unfunded mainnet non-shielded swap");
+
     let mut backend = live_backend(
         None,
         Some(MoneroWalletRpcClient::new(xmr_mock.addr.clone())),
@@ -1964,7 +1986,7 @@ fn normal_mode_testnet_daemon_refuses_shielded_lock_of_restored_unfunded_mainnet
         Some(Arc::new(std::sync::Mutex::new(wallet))),
     )
     .expect("signet/stagenet shielded maker must start over a mixed journal");
-    assert_eq!(server.state.lock().unwrap().active_swap_count(), 1);
+    assert_eq!(server.state.lock().unwrap().active_swap_count(), 2);
 
     let resp = post_operator(
         &server.bind_addr,
@@ -1973,7 +1995,19 @@ fn normal_mode_testnet_daemon_refuses_shielded_lock_of_restored_unfunded_mainnet
     );
     assert!(
         resp.contains("403") && resp.contains(REFUSAL),
-        "lock_shielded for a restored unfunded mainnet swap must 403, got: {resp}"
+        "lock_shielded for a restored unfunded mainnet ShieldedPool swap must 403, got: {resp}"
+    );
+    let resp_non_shielded = post_operator(
+        &server.bind_addr,
+        "/swap/lock_shielded",
+        &format!(
+            r#"{{"proposal_id":"{}"}}"#,
+            hex::encode(&mainnet_non_shielded_id)
+        ),
+    );
+    assert!(
+        resp_non_shielded.contains("403") && resp_non_shielded.contains(REFUSAL),
+        "lock_shielded for a restored unfunded mainnet non-shielded swap must 403 before 400, got: {resp_non_shielded}"
     );
     assert_eq!(
         watch_calls.load(Ordering::SeqCst),
