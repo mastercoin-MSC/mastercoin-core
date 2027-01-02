@@ -27,7 +27,7 @@ use mastercoin_tx::builder::{SpendingKind, UtxoInput};
 use mastercoin_tx::crypto::SecretKey;
 use mastercoin_wire::address::{Address, Network};
 use mastercoin_wire::hex;
-use mastercoin_wire::tx::{OutPoint, Transaction};
+use mastercoin_wire::tx::{OutPoint, Transaction, MAX_MONEY_SATS};
 
 const MAX_FILE_BYTES: usize = 1_000_000;
 
@@ -741,10 +741,17 @@ fn load_escrow(path: &str) -> Result<BtcEscrow, String> {
         Json::Null => {}
         Json::Obj(_) => {
             let f = json.req("funding")?;
+            let value_sats = f.u64_field("value_sats")?;
+            if value_sats < escrow.terms.amount_sats || value_sats > MAX_MONEY_SATS {
+                return Err(format!(
+                    "stored funding value_sats {value_sats} is out of range {}..={MAX_MONEY_SATS}",
+                    escrow.terms.amount_sats
+                ));
+            }
             escrow.funding = Some(BtcFundingRef {
                 outpoint: OutPoint::from_display_hex(&f.str_field("txid")?, f.u32_field("vout")?)
                     .map_err(|e| e.to_string())?,
-                value_sats: f.u64_field("value_sats")?,
+                value_sats,
             });
         }
         _ => return Err("field 'funding' must be an object or null".to_string()),
@@ -1557,5 +1564,92 @@ mod tests {
         let err = load_trusted_revocation_evidence(&f).unwrap_err();
         assert!(err.contains("--no-revocations is refused"), "{err}");
         assert!(load_revocations_checked(&f).is_err());
+    }
+
+    #[test]
+    fn load_escrow_rejects_underfunded_and_over_max_money_funding() {
+        use mastercoin_wire::address::Address as WAddress;
+        let dir = std::env::temp_dir().join(format!(
+            "mastercoin_home_escrow_load_funding_bounds_test_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, text: &str| -> String {
+            let p = dir.join(name);
+            std::fs::write(&p, text).unwrap();
+            p.to_string_lossy().into_owned()
+        };
+        let key = |seed: u8| {
+            let mut b = [0u8; 32];
+            b[31] = seed;
+            SecretKey::from_bytes(b, Network::Regtest).unwrap()
+        };
+        let (homeowner, contractor, arbiter, insurer) = (key(11), key(22), key(33), key(44));
+        let now = 1_700_000_000u64;
+        let profile = mastercoin_channel_escrow::issue_profile(
+            &arbiter, &insurer, 0, 1_000_000, None, [9u8; 32], now - 10, now + 100_000,
+        )
+        .unwrap();
+        let mut st = ArbiterRevocationStatus::for_revocations(
+            arbiter.compressed_pubkey(),
+            insurer.compressed_pubkey(),
+            now,
+            &[],
+        );
+        st.sign(&insurer).unwrap();
+        let escrow_path = dir.join("escrow.json").to_string_lossy().into_owned();
+        let create_args: Vec<String> = [
+            "--network", "regtest",
+            "--homeowner-pubkey-file", &write("h.pk", &hex::encode(&homeowner.compressed_pubkey())),
+            "--contractor-pubkey-file", &write("c.pk", &hex::encode(&contractor.compressed_pubkey())),
+            "--arbiter-pubkey-file", &write("a.pk", &hex::encode(&arbiter.compressed_pubkey())),
+            "--homeowner-address", &WAddress::p2pkh_from_pubkey(&homeowner.compressed_pubkey(), Network::Regtest).encode(),
+            "--contractor-address", &WAddress::p2pkh_from_pubkey(&contractor.compressed_pubkey(), Network::Regtest).encode(),
+            "--amount-sats", "100000",
+            "--refund-locktime", "500000",
+            "--job-digest", &hex::encode(&[7u8; 32]),
+            "--surety-profile-file", &write("profile.json", &surety_profile_json(&profile)),
+            "--trusted-insurer-pubkey-file", &write("i.pk", &hex::encode(&insurer.compressed_pubkey())),
+            "--revocation-status-file", &write("status.json", &format!(
+                "{{\"arbiter_pubkey\":\"{}\",\"insurer_pubkey\":\"{}\",\"as_of_unix\":{},\"revocation_digests\":[],\"insurer_signature_hex\":\"{}\"}}",
+                hex::encode(&st.arbiter_pubkey), hex::encode(&st.insurer_pubkey), st.as_of_unix, hex::encode(&st.insurer_signature)
+            )),
+            "--now-unix", &now.to_string(),
+            "--out", &escrow_path,
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        cmd_create(&create_args).unwrap();
+        let base = load_escrow(&escrow_path).unwrap();
+
+        let write_with_funding = |name: &str, value_sats: u64| -> String {
+            let mut e = base.clone();
+            e.funding = Some(BtcFundingRef {
+                outpoint: OutPoint::from_display_hex(&"aa".repeat(32), 0).unwrap(),
+                value_sats,
+            });
+            e.state = BtcEscrowState::Funded;
+            write(name, &escrow_state_json(&e))
+        };
+
+        for (i, bad_val) in [0u64, 2, 1_000, 99_999, MAX_MONEY_SATS + 1].iter().enumerate() {
+            let p = write_with_funding(&format!("bad_{i}.json"), *bad_val);
+            let err = load_escrow(&p).unwrap_err();
+            assert!(
+                err.contains("stored funding value_sats"),
+                "value_sats={bad_val} should fail funding range check, got: {err}"
+            );
+            let decode_args = vec!["--escrow".to_string(), p];
+            assert!(cmd_decode(&decode_args).is_err());
+        }
+
+        for (i, ok_val) in [100_000u64, 200_000, MAX_MONEY_SATS].iter().enumerate() {
+            let p = write_with_funding(&format!("ok_{i}.json"), *ok_val);
+            let loaded = load_escrow(&p).unwrap();
+            assert_eq!(loaded.funding.unwrap().value_sats, *ok_val);
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -310,6 +310,15 @@ impl BtcEscrow {
             return Err("funding already recorded; never overwrite funding".to_string());
         }
         ensure_state_transition(self.state, BtcEscrowState::Funded)?;
+        if self.terms.amount_sats == 0 || self.terms.amount_sats > MAX_MONEY_SATS {
+            return Err("amount_sats must be in 1..=MAX_MONEY_SATS".to_string());
+        }
+        if funding.value_sats < self.terms.amount_sats || funding.value_sats > MAX_MONEY_SATS {
+            return Err(format!(
+                "funding value_sats {} out of range {}..={MAX_MONEY_SATS}",
+                funding.value_sats, self.terms.amount_sats
+            ));
+        }
         self.funding = Some(funding);
         self.state = BtcEscrowState::Funded;
         Ok(())
@@ -1622,8 +1631,21 @@ pub fn verify_btc_spend(
         return Err("spend must have exactly one payout output".to_string());
     }
     let payout = tx.outputs[0].value;
-    if payout == 0 || payout > MAX_MONEY_SATS || funding.value_sats > MAX_MONEY_SATS {
+    if escrow.terms.amount_sats == 0 || escrow.terms.amount_sats > MAX_MONEY_SATS {
+        return Err("amount_sats must be in 1..=MAX_MONEY_SATS".to_string());
+    }
+    if payout == 0
+        || payout > MAX_MONEY_SATS
+        || funding.value_sats == 0
+        || funding.value_sats > MAX_MONEY_SATS
+    {
         return Err("payout/funding value out of range 1..=MAX_MONEY_SATS".to_string());
+    }
+    if funding.value_sats < escrow.terms.amount_sats {
+        return Err(format!(
+            "funding output below amount: {} < {} sats",
+            funding.value_sats, escrow.terms.amount_sats
+        ));
     }
     if payout > funding.value_sats {
         return Err("payout exceeds recorded funding value".to_string());
@@ -1654,6 +1676,10 @@ pub fn verify_btc_spend(
                 return Err("refund must carry refund_locktime and sequence 0xFFFFFFFE".to_string());
             }
         }
+    }
+    let dust = get_dust_threshold(&dest_spk, DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB);
+    if payout < dust {
+        return Err(format!("payout {payout} below dust threshold {dust}"));
     }
     let signers = verify_p2sh_multisig_script_sig(tx, 0, &escrow.escrow_script.script_pubkey)?;
     check_spend_signer_policy(escrow, kind, &signers)?;
@@ -2305,5 +2331,140 @@ mod tests {
         assert_eq!(f.escrow.terms.network, Network::Testnet);
         let j = f.escrow.to_public_json();
         assert!(j.contains("\"network\":\"signet\""));
+    }
+
+    #[test]
+    fn mb157_p1_verify_btc_spend_rejects_underfunded_record_and_dust_payout() {
+        let f = fixture(Network::Regtest); // terms.amount_sats == 100_000
+        let sign_release = |tx: &mut Transaction| {
+            let s1 = sign_p2sh_multisig_input(tx, 0, &f.escrow.escrow_script, &f.homeowner).unwrap();
+            let s2 = sign_p2sh_multisig_input(tx, 0, &f.escrow.escrow_script, &f.contractor).unwrap();
+            tx.inputs[0].script_sig = assemble_p2sh_multisig_script_sig(tx, 0, &f.escrow.escrow_script, &[s1, s2]).unwrap();
+        };
+        let release_tx = |value: u64| Transaction {
+            version: 2,
+            inputs: vec![TxIn { previous_output: funded_op(), script_sig: Vec::new(), sequence: DEFAULT_SEQUENCE, witness: Vec::new() }],
+            outputs: vec![TxOut { value, script_pubkey: f.escrow.terms.contractor_address.script_pubkey() }],
+            lock_time: 0,
+        };
+
+        // Underfunded record: funding 1,000 sats for a 100,000 sat escrow, release pays 500 (fee 500).
+        let mut underfunded = f.escrow.clone();
+        underfunded.funding = Some(BtcFundingRef { outpoint: funded_op(), value_sats: 1_000 });
+        underfunded.state = BtcEscrowState::Funded;
+        let mut tx = release_tx(500);
+        sign_release(&mut tx);
+        assert!(verify_btc_spend(&underfunded, &tx, BtcSpendKind::Release).is_err(), "spend derived from funding.value_sats < escrow.terms.amount_sats must be rejected");
+
+        // Dust payout: funding 2 sats, payout 1 sat (fee 1).
+        let mut dust = f.escrow.clone();
+        dust.funding = Some(BtcFundingRef { outpoint: funded_op(), value_sats: 2 });
+        dust.state = BtcEscrowState::Funded;
+        let mut dtx = release_tx(1);
+        sign_release(&mut dtx);
+        assert!(verify_btc_spend(&dust, &dtx, BtcSpendKind::Release).is_err(), "dust payout must be rejected");
+    }
+
+    #[test]
+    fn verify_btc_spend_and_mark_funded_enforce_amount_and_dust_boundaries() {
+        let f = fixture(Network::Regtest);
+
+        // BtcEscrow::mark_funded rejects funding below terms.amount_sats or above MAX_MONEY_SATS.
+        for bad_val in [0, 1, 99_999, MAX_MONEY_SATS + 1] {
+            let mut e = f.escrow.clone();
+            assert!(
+                e.mark_funded(BtcFundingRef { outpoint: funded_op(), value_sats: bad_val }).is_err(),
+                "mark_funded must reject value_sats={bad_val}"
+            );
+            assert_eq!(e.state, BtcEscrowState::Created);
+            assert!(e.funding.is_none());
+        }
+        for ok_val in [100_000, 200_000, MAX_MONEY_SATS] {
+            let mut e = f.escrow.clone();
+            e.mark_funded(BtcFundingRef { outpoint: funded_op(), value_sats: ok_val }).unwrap();
+            assert_eq!(e.state, BtcEscrowState::Funded);
+            assert_eq!(e.funding.unwrap().value_sats, ok_val);
+        }
+
+        // Isolate the dust check when funding.value_sats >= escrow.terms.amount_sats holds:
+        // P2PKH dust threshold at 3,000 sat/kvB is 546 sats.
+        let p2pkh_dust = get_dust_threshold(
+            &f.escrow.terms.contractor_address.script_pubkey(),
+            DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB,
+        );
+        assert_eq!(p2pkh_dust, 546);
+        let mut small_terms = f.escrow.terms.clone();
+        small_terms.amount_sats = p2pkh_dust;
+        let mut small_escrow = create_btc_escrow(small_terms).unwrap();
+        small_escrow
+            .mark_funded(BtcFundingRef { outpoint: funded_op(), value_sats: p2pkh_dust })
+            .unwrap();
+
+        let sign_with = |escrow: &BtcEscrow, tx: &mut Transaction, k1: &SecretKey, k2: &SecretKey| {
+            let s1 = sign_p2sh_multisig_input(tx, 0, &escrow.escrow_script, k1).unwrap();
+            let s2 = sign_p2sh_multisig_input(tx, 0, &escrow.escrow_script, k2).unwrap();
+            tx.inputs[0].script_sig =
+                assemble_p2sh_multisig_script_sig(tx, 0, &escrow.escrow_script, &[s1, s2]).unwrap();
+        };
+
+        // Release payout = 545 (1 sat below P2PKH dust, fee = 1) fails specifically on dust.
+        let mut below_dust_release = Transaction {
+            version: 2,
+            inputs: vec![TxIn {
+                previous_output: funded_op(),
+                script_sig: Vec::new(),
+                sequence: DEFAULT_SEQUENCE,
+                witness: Vec::new(),
+            }],
+            outputs: vec![TxOut {
+                value: p2pkh_dust - 1,
+                script_pubkey: small_escrow.terms.contractor_address.script_pubkey(),
+            }],
+            lock_time: 0,
+        };
+        sign_with(&small_escrow, &mut below_dust_release, &f.homeowner, &f.contractor);
+        let err = verify_btc_spend(&small_escrow, &below_dust_release, BtcSpendKind::Release).unwrap_err();
+        assert!(err.contains("below dust threshold"), "{err}");
+
+        // Refund payout = 545 (1 sat below P2PKH dust, fee = 1) also fails on dust.
+        let mut below_dust_refund = Transaction {
+            version: 2,
+            inputs: vec![TxIn {
+                previous_output: funded_op(),
+                script_sig: Vec::new(),
+                sequence: LOCKTIME_ENABLED_SEQUENCE,
+                witness: Vec::new(),
+            }],
+            outputs: vec![TxOut {
+                value: p2pkh_dust - 1,
+                script_pubkey: small_escrow.terms.homeowner_address.script_pubkey(),
+            }],
+            lock_time: small_escrow.terms.refund_locktime,
+        };
+        sign_with(&small_escrow, &mut below_dust_refund, &f.homeowner, &f.arbiter);
+        let err = verify_btc_spend(&small_escrow, &below_dust_refund, BtcSpendKind::Refund).unwrap_err();
+        assert!(err.contains("below dust threshold"), "{err}");
+
+        // Funding = p2pkh_dust + 1 (547), payout = p2pkh_dust (546), fee = 1 succeeds.
+        let mut exact_dust_escrow = create_btc_escrow(small_escrow.terms.clone()).unwrap();
+        exact_dust_escrow
+            .mark_funded(BtcFundingRef { outpoint: funded_op(), value_sats: p2pkh_dust + 1 })
+            .unwrap();
+        let mut exact_dust_release = Transaction {
+            version: 2,
+            inputs: vec![TxIn {
+                previous_output: funded_op(),
+                script_sig: Vec::new(),
+                sequence: DEFAULT_SEQUENCE,
+                witness: Vec::new(),
+            }],
+            outputs: vec![TxOut {
+                value: p2pkh_dust,
+                script_pubkey: exact_dust_escrow.terms.contractor_address.script_pubkey(),
+            }],
+            lock_time: 0,
+        };
+        sign_with(&exact_dust_escrow, &mut exact_dust_release, &f.homeowner, &f.contractor);
+        assert!(verify_btc_spend(&exact_dust_escrow, &exact_dust_release, BtcSpendKind::Release).is_ok());
     }
 }
