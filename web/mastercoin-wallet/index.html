@@ -86,6 +86,7 @@
             <button type="button" class="btn primary wide" data-auth-tab="create" id="btn-start-create">Create wallet</button>
             <button type="button" class="btn secondary wide" data-auth-tab="restore" id="btn-start-restore">Restore wallet</button>
             <button type="button" class="btn secondary wide hidden" data-auth-tab="unlock" id="tab-unlock">Open saved wallet</button>
+            <button type="button" class="btn secondary wide" id="btn-open-cold-welcome">Cold storage &amp; backup tools</button>
             <a class="btn secondary wide" href="./lookup.html">Look up a balance</a>
           </div>
         </div>
@@ -329,6 +330,10 @@
                 <span>About this wallet</span>
                 <span aria-hidden="true">›</span>
               </button>
+              <button type="button" class="settings-row" id="btn-open-cold-settings">
+                <span>Cold storage &amp; Shamir backup</span>
+                <span aria-hidden="true">›</span>
+              </button>
               <button type="button" class="settings-row" id="btn-dev">
                 <span>Developer tools</span>
                 <span aria-hidden="true">›</span>
@@ -373,6 +378,90 @@
         <li><a href="https://github.com/mastercoin-MSC/mastercoin-core/tree/main/mobile/mastercoin_wallet" target="_blank" rel="noopener noreferrer">Phone app source</a></li>
         <li><a href="https://github.com/mastercoin-MSC/mastercoin-core/releases" target="_blank" rel="noopener noreferrer">Release page</a></li>
       </ul>
+    </article>
+  </div>
+
+  <div class="dev-shell hidden" id="view-cold">
+    <header class="dev-top no-print">
+      <p>Mastercoin Wallet · Cold Storage &amp; Backup Kit</p>
+      <button type="button" class="text-btn" id="btn-close-cold">Back to wallet</button>
+    </header>
+    <article class="dev-doc">
+      <div class="no-print">
+        <h2>Dead-Easy Backup &amp; Cold Storage</h2>
+        <p>Everything here runs 100% locally in WebAssembly with zero network requests. Test your encrypted backups before trusting them, split seeds into M-of-N Shamir shares, or print a blank offline recovery sheet.</p>
+        <div id="cold-banner" class="banner hidden" role="status"></div>
+
+        <h3>1. Dry-Run Verify Encrypted MCW1 Backup</h3>
+        <p>Prove your <code>.mcw.b64</code> backup file and passphrase decrypt cleanly to your exact wallet — without touching or overwriting your active browser vault.</p>
+        <label>Load .mcw.b64 backup file
+          <input type="file" id="cold-verify-file" accept=".b64,.mcw,.txt,text/plain" />
+        </label>
+        <label>Or paste MCW1 base64
+          <textarea id="cold-verify-mcw" rows="3" class="mono" autocomplete="off" spellcheck="false"></textarea>
+        </label>
+        <label>Vault Passphrase
+          <input type="password" id="cold-verify-pass" autocomplete="off" spellcheck="false" />
+        </label>
+        <label>Expected Address (optional — confirms exact match)
+          <input type="text" id="cold-verify-expected" class="mono" autocomplete="off" spellcheck="false" placeholder="msc1..." />
+        </label>
+        <div class="dev-actions">
+          <button type="button" id="btn-cold-verify-mcw" class="btn primary">Verify Backup</button>
+        </div>
+        <pre id="cold-verify-out" class="mono-box hidden"></pre>
+
+        <h3>2. Split Seed Into M-of-N Shamir Shares (GF(256))</h3>
+        <p>Eliminate single points of failure: split your 24-word recovery phrase into e.g. <strong>2-of-3</strong> or <strong>3-of-5</strong> checksummed shares (<code>mscshare1-...</code>). Fewer than M shares leak mathematically zero bits.</p>
+        <label>Recovery phrase or secret to split
+          <textarea id="cold-split-secret" rows="3" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Paste 24-word mnemonic or mscseed1..."></textarea>
+        </label>
+        <div class="split">
+          <label>Threshold (M required)
+            <input type="text" id="cold-threshold" value="2" inputmode="numeric" autocomplete="off" />
+          </label>
+          <label>Total shares (N created)
+            <input type="text" id="cold-total" value="3" inputmode="numeric" autocomplete="off" />
+          </label>
+        </div>
+        <div class="dev-actions">
+          <button type="button" id="btn-cold-split" class="btn primary">Generate Shamir Shares</button>
+          <button type="button" id="btn-cold-scrub" class="btn secondary">Clear Screen</button>
+        </div>
+        <div id="cold-shares-list" class="stack hidden"></div>
+
+        <h3>3. Test Shamir Recovery (Combine M Shares)</h3>
+        <p>Paste M or more <code>mscshare1-...</code> lines (one per line) to verify offline reconstruction.</p>
+        <label>Shares (one per line)
+          <textarea id="cold-combine-input" rows="4" class="mono" autocomplete="off" spellcheck="false"></textarea>
+        </label>
+        <div class="dev-actions">
+          <button type="button" id="btn-cold-combine" class="btn secondary">Reconstruct &amp; Verify</button>
+        </div>
+        <pre id="cold-combine-out" class="mono-box hidden"></pre>
+
+        <h3>4. Printable Blank Offline Recovery Sheet</h3>
+        <p>Prints a clean black-on-white numbered 24-word paper vault template (never prints plaintext secrets automatically) so you can write your words by hand and seal them offline.</p>
+        <div class="dev-actions">
+          <button type="button" id="btn-cold-print" class="btn secondary">Print Blank Cold-Storage Sheet</button>
+        </div>
+      </div>
+
+      <section class="print-sheet" aria-label="Printable Cold Storage Recovery Sheet">
+        <h2>MASTERCOIN COLD-STORAGE RECOVERY SHEET</h2>
+        <p><strong>Store offline in a fireproof/waterproof location. Never photograph or upload.</strong></p>
+        <p>Wallet Label: ___________________________ &nbsp; Date: ______________ &nbsp; Scheme: [ ] Single Seed &nbsp; [ ] M-of-N (___ of ___)</p>
+        <p>Public Watch-Only / Receive Address: ________________________________________________________________</p>
+        <ol class="print-grid">
+          <li>________________</li><li>________________</li><li>________________</li><li>________________</li>
+          <li>________________</li><li>________________</li><li>________________</li><li>________________</li>
+          <li>________________</li><li>________________</li><li>________________</li><li>________________</li>
+          <li>________________</li><li>________________</li><li>________________</li><li>________________</li>
+          <li>________________</li><li>________________</li><li>________________</li><li>________________</li>
+          <li>________________</li><li>________________</li><li>________________</li><li>________________</li>
+        </ol>
+        <p><strong>Recovery Checklist:</strong> 1) Download verified Mastercoin Wallet from <code>github.com/mastercoin-MSC/mastercoin-core/releases</code> (check <code>SHA256SUMS</code>). 2) Choose <em>Restore wallet</em> and enter all 24 words (or combine M Shamir shares in <em>Cold storage &amp; backup tools</em>). 3) Optional passphrase stored separately: ________________________</p>
+      </section>
     </article>
   </div>
 
@@ -471,5 +560,6 @@
 
   <script type="module" src="./app.js"></script>
   <script type="module" src="./rollover.js"></script>
+  <script type="module" src="./cold_storage.js"></script>
 </body>
 </html>
