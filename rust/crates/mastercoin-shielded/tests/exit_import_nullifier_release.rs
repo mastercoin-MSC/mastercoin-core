@@ -310,3 +310,189 @@ fn reconfirmed_exit_after_reorg_cannot_respend_nullifier() {
     );
     assert_exit_still_spent(&ledger, &pkg);
 }
+
+/// Post-import deep reorg coverage for a canonical-pinned vault-bound note
+/// (closing #1105 LOW gap): once a confirmed unilateral exit is imported into
+/// `ShieldedPoolState`, reorging out the confirming block — or re-mining the
+/// exit on a replacement chain — must leave BOTH the pair-derived exit
+/// nullifier AND the pinned canonical Triptych tag `J` permanently retired so
+/// neither an in-pool spend nor a second exit import can succeed.
+#[test]
+fn pinned_canonical_nullifier_reorg_cannot_restore_pool_spend_or_exit() {
+    use mastercoin_shielded::pool_server::ShieldedPoolState;
+    use mastercoin_shielded::secp256k1::{asset_generator, mul_g_ct, point_add, scalar_mul_ct, Scalar};
+    use mastercoin_shielded::shielded_m2::{
+        prove_transfer_m2, BlindedOutputSpecM2, DecoyInputWitnessM2,
+    };
+    use mastercoin_shielded::spent_registry::{
+        prove_canonical_nullifier, prove_vault_value_opening, vault_value_proof_context, SpentError,
+    };
+    use mastercoin_shielded::triptych::compute_triptych_nullifier;
+
+    let pool_id = sha256(b"exit-reorg-pinned-j-pool");
+    let allowed = vec![0u32, 1u32];
+    let mut pool = ShieldedPoolState::new(pool_id, allowed.clone(), 4, None).unwrap();
+
+    let denom = 100_000u64;
+    let holder_sks: [_; 4] = [
+        holder_secret(),
+        sha256(b"exit-reorg-pinned-j holder 1"),
+        sha256(b"exit-reorg-pinned-j holder 2"),
+        sha256(b"exit-reorg-pinned-j holder 3"),
+    ];
+    let note_sks: [Scalar; 4] = std::array::from_fn(|i| {
+        Scalar::from_be_bytes_mod_n(&sha256(&[b"exit-reorg-note-sk-".as_slice(), &[i as u8]].concat()))
+    });
+    let blindings: [Scalar; 4] = std::array::from_fn(|i| {
+        Scalar::from_be_bytes_mod_n(&sha256(&[b"exit-reorg-blinding-".as_slice(), &[i as u8]].concat()))
+    });
+
+    let mut cms = [[0u8; 33]; 4];
+    let mut pkgs = Vec::with_capacity(4);
+    for i in 0..4usize {
+        let cm = point_add(
+            scalar_mul_ct(Scalar::from_u64(denom), asset_generator(0)),
+            mul_g_ct(blindings[i]),
+        )
+        .to_bytes();
+        let pk = mul_g_ct(note_sks[i]).to_bytes();
+        cms[i] = cm;
+        let holder_pk = SecretKey::from_bytes(holder_sks[i], Network::Regtest)
+            .unwrap()
+            .compressed_pubkey();
+        let preimage = sha256(&[b"exit-reorg-preimage-".as_slice(), &[i as u8]].concat());
+        let vault = VaultDescriptor::new(
+            VaultOuterForm::default_form(),
+            denom,
+            holder_pk,
+            ops(),
+            FUNDING_HEIGHT,
+            sha256(&preimage),
+        )
+        .unwrap();
+        let op = Outpoint {
+            tx_hash: sha256(&[b"exit-reorg-outpoint-".as_slice(), &[i as u8]].concat()),
+            vout: 0,
+        };
+        let (j, pin_proof) = prove_canonical_nullifier(note_sks[i], &cm);
+        let ctx = vault_value_proof_context(
+            &pool_id,
+            2,
+            &op.tx_hash,
+            op.vout,
+            denom,
+            &cm,
+            &pk,
+            &j,
+        );
+        let vproof = prove_vault_value_opening(blindings[i], &ctx);
+        pool.peg_in_vault_backed(
+            cm,
+            pk,
+            vec![0xAA; 16],
+            op,
+            vault.clone(),
+            2,
+            j,
+            &pin_proof,
+            &vproof,
+        )
+        .unwrap();
+        let nf = derive_nullifier(&cm, &op);
+        pkgs.push(ExitPackage::new(op, vault, preimage, nf, cm).unwrap());
+    }
+
+    let pkg0 = &pkgs[0];
+    let j0 = compute_triptych_nullifier(note_sks[0]).to_bytes();
+    let (mut chain, exit_height) = chain_with_exit(pkg0);
+    let scanned = scan_block_at_height(&chain, exit_height, &pool.exit_registry, MIN_CONFS)
+        .unwrap()
+        .exits[0]
+        .clone();
+
+    assert_eq!(pool.import_confirmed_l1_exit(&scanned.evidence), Ok(true));
+    assert!(pool.nullifiers().contains(&j0));
+    assert_eq!(
+        pool.spent_registry().check_pool_nullifier(&j0),
+        Err(SpentError::CanonicalNullifierSpent)
+    );
+    assert!(pool.exit_ledger.is_note_spent(&cms[0]));
+    assert!(pool.exit_ledger.is_nullifier_spent(&pkg0.nullifier));
+
+    // Reorg away the confirming block (5 empty blocks after replacement at exit_height).
+    chain.reorg_replace(exit_height, &[], 99);
+    for n in 100..=104 {
+        chain.append(&[], n);
+    }
+
+    // 1. Replacement block has no exits, and orphaned evidence cannot enter a fresh ledger.
+    let rescan_empty =
+        scan_block_at_height(&chain, exit_height, &pool.exit_registry, MIN_CONFS).unwrap();
+    assert!(rescan_empty.exits.is_empty());
+    let mut fresh_ledger = ExitLedger::new();
+    assert_eq!(
+        import_scanned_exit(
+            &mut fresh_ledger,
+            &pool.exit_registry,
+            &chain,
+            &scanned,
+            MIN_CONFS
+        ),
+        Err(ExitL1Error::ReorgedOut)
+    );
+
+    // 2. Pool retains canonical tag J permanently retired and rejects an in-pool spend of note 0.
+    assert!(pool.nullifiers().contains(&j0));
+    assert_eq!(
+        pool.spent_registry().check_pool_nullifier(&j0),
+        Err(SpentError::CanonicalNullifierSpent)
+    );
+    let ring_pts = pool.ring_points().unwrap();
+    let recip_pk = mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"exit-reorg-recip"))).to_bytes();
+    let (pool_tx, _) = prove_transfer_m2(
+        &ring_pts,
+        pool_id,
+        &allowed,
+        &[DecoyInputWitnessM2 {
+            ring_indices: vec![0, 1, 2, 3],
+            secret_pos_in_ring: 0,
+            amount: denom,
+            asset_id: 0,
+            blinding: blindings[0],
+            note_sk: note_sks[0],
+        }],
+        &[BlindedOutputSpecM2 {
+            amount: denom,
+            asset_id: 0,
+            note_pk: recip_pk,
+            envelope_bytes: vec![0xBB; 16],
+            r_a: None,
+            r_v: None,
+        }],
+        &[],
+    )
+    .unwrap();
+    assert!(
+        pool.submit_transfer_m2(&pool_tx.serialize()).is_err(),
+        "reorg must not restore pinned canonical nullifier J for pool spending"
+    );
+
+    // 3. Re-mining the same exit tx on the replacement chain to MIN_CONFS is still rejected as double claim.
+    chain.reorg_replace(exit_height, &[], 177);
+    chain.append(&[signed_exit_tx(pkg0)], 178);
+    for n in 179..=183 {
+        chain.append(&[], n);
+    }
+    let rescanned = scan_block_at_height(&chain, exit_height + 1, &pool.exit_registry, MIN_CONFS)
+        .unwrap()
+        .exits[0]
+        .clone();
+    assert_ne!(rescanned.block_hash, scanned.block_hash);
+    assert!(
+        pool.import_confirmed_l1_exit(&rescanned.evidence).is_err(),
+        "re-mined exit after reorg must remain refused as double claim"
+    );
+    assert!(pool.nullifiers().contains(&j0));
+    assert!(pool.exit_ledger.is_nullifier_spent(&pkg0.nullifier));
+}
+

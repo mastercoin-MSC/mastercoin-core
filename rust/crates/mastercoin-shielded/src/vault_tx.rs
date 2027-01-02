@@ -32,7 +32,7 @@ use crate::exit_l1::{
 };
 use crate::force_exit::{
     cpfp_child_fee, derive_nullifier, verify_rotation_outputs, wallet_verify_vault, ExitPackage,
-    ForceExitError, Outpoint, VaultDescriptor, CPFP_ANCHOR_SATS, EXIT_PREIMAGE_LEN,
+    ForceExitError, Outpoint, VaultDescriptor, CPFP_ANCHOR_SATS, EXIT_PREIMAGE_LEN, EXIT_SEQUENCE,
 };
 use crate::sha256::sha256;
 
@@ -606,13 +606,16 @@ pub fn build_cpfp_exit_bump_tx(
             TxIn {
                 previous_output: to_wire_outpoint(&anchor_outpoint),
                 script_sig: Vec::new(),
-                sequence: NORMAL_SEQUENCE,
+                // Signal BIP-125 opt-in RBF (0xFFFF_FFFD) so an unconfirmed CPFP
+                // exit child can be directly fee-replaced during escalating
+                // mempool spikes without chaining a grandchild under BIP-125 limits.
+                sequence: EXIT_SEQUENCE,
                 witness: vec![vec![0u8; 72], anchor_key.compressed_pubkey().to_vec()],
             },
             TxIn {
                 previous_output: to_wire_outpoint(&fee_utxo.outpoint),
                 script_sig: Vec::new(),
-                sequence: NORMAL_SEQUENCE,
+                sequence: EXIT_SEQUENCE,
                 witness: vec![vec![0u8; 72], fee_key.compressed_pubkey().to_vec()],
             },
         ],
@@ -688,3 +691,82 @@ pub fn build_cpfp_exit_bump_tx(
         change_sats,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exit_l1::build_and_serialize_exit;
+    use crate::force_exit::{synthetic_pubkey, VaultOuterForm};
+
+    #[test]
+    fn cpfp_exit_bump_signals_bip125_rbf_on_all_inputs() {
+        let holder_secret = sha256(b"vault-tx-cpfp-rbf-holder");
+        let holder_pk = SecretKey::from_bytes(holder_secret, Network::Regtest)
+            .unwrap()
+            .compressed_pubkey();
+        let fee_secret = sha256(b"vault-tx-cpfp-rbf-fee");
+        let fee_pk = SecretKey::from_bytes(fee_secret, Network::Regtest)
+            .unwrap()
+            .compressed_pubkey();
+        let holder_spk = p2wpkh_script_pubkey(&hash160(&holder_pk));
+        let fee_spk = p2wpkh_script_pubkey(&hash160(&fee_pk));
+        let preimage = sha256(b"vault-tx-cpfp-rbf-preimage");
+        let vault = VaultDescriptor::new(
+            VaultOuterForm::default_form(),
+            100_000,
+            holder_pk,
+            [
+                synthetic_pubkey(b"op1"),
+                synthetic_pubkey(b"op2"),
+                synthetic_pubkey(b"op3"),
+            ],
+            800_000,
+            sha256(&preimage),
+        )
+        .unwrap();
+        let outpoint = Outpoint {
+            tx_hash: sha256(b"vault-tx-cpfp-rbf-outpoint"),
+            vout: 0,
+        };
+        let mut note = [0u8; 33];
+        note[0] = 0x02;
+        note[1..].copy_from_slice(&sha256(b"vault-tx-cpfp-rbf-note"));
+        let nf = derive_nullifier(&note, &outpoint);
+        let pkg = ExitPackage::new(outpoint, vault.clone(), preimage, nf, note).unwrap();
+        let parent = build_and_serialize_exit(
+            &pkg,
+            &holder_secret,
+            2,
+            vault.cltv_height(),
+            &holder_spk,
+            &holder_spk,
+        )
+        .unwrap();
+        let bump = build_cpfp_exit_bump_tx(
+            &parent,
+            &holder_secret,
+            FundingUtxo {
+                outpoint: Outpoint {
+                    tx_hash: sha256(b"vault-tx-cpfp-rbf-fee-utxo"),
+                    vout: 1,
+                },
+                value_sats: 300_000,
+            },
+            &fee_secret,
+            &fee_spk,
+            500,
+            Network::Regtest,
+        )
+        .unwrap();
+        assert_eq!(bump.tx.inputs.len(), 2);
+        assert!(
+            bump.tx
+                .inputs
+                .iter()
+                .all(|inp| inp.sequence == EXIT_SEQUENCE && inp.sequence <= 0xFFFF_FFFD),
+            "CPFP exit child inputs must signal BIP-125 RBF (0xFFFF_FFFD)"
+        );
+        assert!(bump.effective_fee_rate_sat_per_vb >= 500);
+    }
+}
+
