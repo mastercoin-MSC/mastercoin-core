@@ -49,6 +49,23 @@ test("Issue 001 has its headline, dated byline and updates sections", () => {
   assert.match(html, /not live on mainnet/);
 });
 
+test("Issue 002 has its headline, PR-linked dated byline and updates sections", () => {
+  const issue = issues.find((entry) => entry.number === 2);
+  assert.ok(issue);
+  assert.equal(issue.file, "002-phases-0-2-complete.html");
+  const html = read("updates/" + issue.file);
+  assert.equal((html.match(/<h1>/g) || []).length, 1);
+  assert.ok(html.includes("<h1>" + escape(issue.title) + "</h1>"));
+  assert.match(html, /<p class="updates-byline">Post · Antony Vo · <a href="https:\/\/github\.com\/mastercoin-MSC\/mastercoin-core\/pull\/\d+"><time datetime="[^"]+">[^<]+<\/time><\/a><\/p>/);
+  for (const id of ["contents", "roadmap", "why", "previously", "now", "next"]) {
+    assert.ok(html.includes('id="' + id + '"'), "missing section " + id);
+  }
+  assert.match(html, /not live on mainnet/);
+  assert.ok(html.includes('href="/updates/002-phases-0-2-complete.asc"'), "signature link");
+  assert.ok(fs.existsSync(path.join(PUBLIC_DIR, "updates", "002-phases-0-2-complete.asc")), "signature file");
+  assert.ok(fs.existsSync(path.join(PUBLIC_DIR, "updates", "002-phases-0-2-complete.md")), "signed source");
+});
+
 test("updates index lists every issue newest first with headline, date and summary", () => {
   const items = [...index.matchAll(/<ol class="updates-list">([\s\S]*?)<\/ol>/g)];
   assert.equal(items.length, 1);
@@ -127,12 +144,12 @@ test("new issues are ordered newest first and XML characters are escaped", (t) =
     .replace(/<h1>[\s\S]*?<\/h1>/, "<h1>Second &amp; later &lt;issue&gt;</h1>")
     .replace("Post · Antony Vo","Release notes · Antony Vo")
     .replace(/datetime="[^"]+"/, 'datetime="2027-02-01T00:00:00-05:00"');
-  const nextFile = path.join(updates, "002-second-issue.html");
+  const nextFile = path.join(updates, "003-third-issue.html");
   fs.writeFileSync(nextFile, next);
   assert.equal(f.run("--check").status, 1);
   assert.equal(f.run().status, 0);
   const generated = fs.readFileSync(f.feedFile, "utf8");
-  assert.ok(generated.indexOf("002-second-issue.html") < generated.indexOf("001-entering-2027.html"));
+  assert.ok(generated.indexOf("003-third-issue.html") < generated.indexOf("001-entering-2027.html"));
   assert.ok(generated.includes("Second &amp; later &lt;issue&gt;"));
   assert.ok(generated.includes('<category term="Release notes"/>'));
   assert.ok(generated.includes("<updated>2027-02-01T00:00:00-05:00</updated>"));
@@ -203,7 +220,7 @@ test("post pages carry the giscus comments embed, pinned to the Updates comments
   const headers = read("_headers");
   const blocks = headers.split(/\n(?=\/)/);
   for (const block of blocks) {
-    if (block.startsWith("/updates/001-entering-2027.html")) {
+    if (/^\/updates\/\d{3,}-/.test(block)) {
       assert.ok(block.includes("https://giscus.app"), block);
     } else {
       assert.doesNotMatch(block, /giscus/, block);
@@ -217,6 +234,8 @@ test("the frame-src exception exists only in the Issue 001 header rule", () => {
   for (const block of blocks) {
     if (block.startsWith("/updates/001-entering-2027.html")) {
       assert.ok(block.includes("frame-src https://www.youtube-nocookie.com"), block);
+    } else if (/^\/updates\/\d{3,}-/.test(block)) {
+      assert.doesNotMatch(block, /youtube-nocookie/, block);
     } else {
       assert.doesNotMatch(block, /frame-src/, block);
     }
