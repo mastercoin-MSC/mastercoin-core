@@ -25,6 +25,7 @@ Deployment paths, ports and the faucet wallet name are read from the environment
 | `SIGNET_MC_COOKIE` | `<SIGNET_MC_DATADIR>/signet/.cookie` | Mastercoin Core RPC cookie |
 | `SIGNET_VERIFIER_STATE_DIR` | directory of `verifier.py` | faucet state and the consensus log snapshot |
 | `SIGNET_FAUCET_WALLET` | `signet-faucet` | Bitcoin Core wallet the faucet pays from |
+| `SIGNET_FAUCET_REFILL_ADDRESS` | auto (`faucet-refill` label) | optional explicit public Signet `tb1…` address displayed for community refills |
 | `SIGNET_UI_PORT`, `SIGNET_API_PORT`, `SIGNET_FAUCET_PORT` | `5000`, `3002`, `8124` | loopback listen ports |
 | `MC_BUILD_LABEL` | `Mastercoin Core #767 (8c2d808e4d)` | build label shown in status output |
 

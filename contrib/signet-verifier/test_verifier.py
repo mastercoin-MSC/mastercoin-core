@@ -574,6 +574,103 @@ class TestFaucetAndFaviconHtml(unittest.TestCase):
         self.assertNotIn("<script>alert", doc_xss)
         self.assertIn("&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;", doc_xss)
 
+    def test_faucet_refill_address_env_override_and_mainnet_refusal(self) -> None:
+        from unittest import mock
+
+        with mock.patch.object(self.v, "_refill_addr_cache", None), \
+             mock.patch.object(self.v, "FAUCET_REFILL_ADDRESS", "tb1qoverride0000000000000000000000000000"):
+            self.assertEqual(self.v.faucet_refill_address(), "tb1qoverride0000000000000000000000000000")
+
+        for bad in ("bc1qmainnet0000000000000000000000000000", "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"):
+            with mock.patch.object(self.v, "_refill_addr_cache", None), \
+                 mock.patch.object(self.v, "FAUCET_REFILL_ADDRESS", bad), \
+                 mock.patch.object(self.v, "rpc", side_effect=RuntimeError("offline")):
+                self.assertIsNone(self.v.faucet_refill_address())
+
+    def test_faucet_refill_address_label_reuse_create_and_cache(self) -> None:
+        from unittest import mock
+
+        with mock.patch.object(self.v, "_refill_addr_cache", None), \
+             mock.patch.object(self.v, "FAUCET_REFILL_ADDRESS", ""), \
+             mock.patch.dict("os.environ", {"SIGNET_FAUCET_REFILL_ADDRESS": ""}, clear=False), \
+             mock.patch.object(
+                 self.v,
+                 "rpc",
+                 return_value={"tb1qzeta0000000000000000000000000000000": {}, "tb1qalpha000000000000000000000000000000": {}},
+             ) as m_rpc:
+            self.assertEqual(self.v.faucet_refill_address(), "tb1qalpha000000000000000000000000000000")
+            self.assertEqual(self.v.faucet_refill_address(), "tb1qalpha000000000000000000000000000000")
+            self.assertEqual(m_rpc.call_count, 1)
+
+        calls = []
+
+        def fake_rpc(_which, method, params=None, wallet=None, timeout=30):
+            calls.append((method, params, wallet))
+            if method == "getaddressesbylabel":
+                raise self.v.RpcError(-11, "No addresses with label faucet-refill")
+            if method == "getnewaddress":
+                return "tb1qcreated00000000000000000000000000000"
+            raise AssertionError(f"unexpected rpc {method}")
+
+        with mock.patch.object(self.v, "_refill_addr_cache", None), \
+             mock.patch.object(self.v, "FAUCET_REFILL_ADDRESS", ""), \
+             mock.patch.dict("os.environ", {"SIGNET_FAUCET_REFILL_ADDRESS": ""}, clear=False), \
+             mock.patch.object(self.v, "rpc", side_effect=fake_rpc):
+            self.assertEqual(self.v.faucet_refill_address(), "tb1qcreated00000000000000000000000000000")
+            self.assertEqual(self.v.faucet_refill_address(), "tb1qcreated00000000000000000000000000000")
+        self.assertEqual([c[0] for c in calls], ["getaddressesbylabel", "getnewaddress"])
+
+        with mock.patch.object(self.v, "_refill_addr_cache", None), \
+             mock.patch.object(self.v, "FAUCET_REFILL_ADDRESS", ""), \
+             mock.patch.dict("os.environ", {"SIGNET_FAUCET_REFILL_ADDRESS": ""}, clear=False), \
+             mock.patch.object(self.v, "rpc", side_effect=RuntimeError("rpc down")):
+            self.assertIsNone(self.v.faucet_refill_address())
+            self.assertIsNone(self.v._refill_addr_cache)
+
+    def test_faucet_html_refill_card_and_escaping(self) -> None:
+        from unittest import mock
+
+        addr = "tb1qrefilltest000000000000000000000000000"
+        with mock.patch.object(
+            self.v,
+            "faucet_status",
+            return_value={"available": True, "wallet_balance_sats": 1_111_899, "refill_address": addr},
+        ):
+            doc = self.v.faucet_html()
+
+        self.assertIn('id="refill"', doc)
+        self.assertIn('href="#refill"', doc)
+        self.assertIn("https://alt.signetfaucet.com/", doc)
+        self.assertIn("https://signetfaucet.com/", doc)
+        self.assertIn(f'id="refill-addr">{addr}</code>', doc)
+        self.assertIn('id="btn-copy-refill"', doc)
+        self.assertIn(f"https://mempool.space/signet/address/{addr}", doc)
+        self.assertIn(f"https://signet.mastercoin.org/?q={addr}", doc)
+        self.assertIn(f"bitcoin-cli -signet sendtoaddress {addr} 0.01", doc)
+
+        with mock.patch.object(
+            self.v,
+            "faucet_status",
+            return_value={"available": False, "wallet_balance_sats": 0, "refill_address": None},
+        ):
+            doc_none = self.v.faucet_html()
+
+        self.assertIn('id="refill"', doc_none)
+        self.assertIn("https://alt.signetfaucet.com/", doc_none)
+        self.assertIn("Help refill this faucet", doc_none)
+        self.assertNotIn('id="refill-addr">None</code>', doc_none)
+        self.assertNotIn("sendtoaddress None", doc_none)
+
+        with mock.patch.object(
+            self.v,
+            "faucet_status",
+            return_value={"available": True, "wallet_balance_sats": 100_000, "refill_address": '"><script>alert(1)</script>'},
+        ):
+            doc_xss = self.v.faucet_html()
+
+        self.assertNotIn("<script>alert(1)</script>", doc_xss)
+        self.assertIn("&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;", doc_xss)
+
     def test_favicon_and_ui_html_hygiene(self) -> None:
         self.assertTrue(self.v.FAVICON_SVG.lstrip().startswith("<svg"))
         self.assertIn("/favicon.svg", self.v.UI_HTML)
