@@ -559,6 +559,9 @@ class OmniOutputAssetsE2ETest(BitcoinTestFramework):
         self.assert_locked_balance(lock1_addr, 1, "2.50000000")
 
         # Fresh independent verifier process checks Carol's 3-step proof chain:
+        inspected_carol, _ = self.run_cli_no_rpc("inspect-proof", "--proof", carol_proof_path)
+        assert_equal(inspected_carol["current_owner_address"], carol_addr)
+        assert_equal(self.spk_bytes(inspected_carol["current_owner_address"]), carol_spk)
         v_carol, _ = self.run_cli("verify", "--proof", carol_proof_path)
         assert_equal(v_carol["verified"], "true")
         assert_equal(v_carol["steps"], "3")
@@ -664,7 +667,17 @@ class OmniOutputAssetsE2ETest(BitcoinTestFramework):
                 {"data": (MCOA_MARKER + b"\x01" + bob_double_commit).hex()},
             ],
         )
-        signed_double = node.signrawtransactionwithwallet(raw_double)
+        signed_double = node.signrawtransactionwithwallet(
+            raw_double,
+            [
+                {
+                    "txid": xfer1_txid,
+                    "vout": 0,
+                    "scriptPubKey": bob_spk.hex(),
+                    "amount": Decimal("0.00049500"),
+                }
+            ],
+        )
         assert_equal(signed_double["complete"], True)
         assert_raises_rpc_error(-25, None, node.sendrawtransaction, signed_double["hex"])
 
@@ -1342,7 +1355,18 @@ class OmniOutputAssetsE2ETest(BitcoinTestFramework):
             [{"txid": reorg_lock_utxo[0], "vout": reorg_lock_utxo[1]}],
             [{self.coinbase_addr: Decimal("0.00248000")}],
         )
-        conflict_signed = node.signrawtransactionwithwallet(conflict_raw)
+        reorg_sender_spk = self.spk_bytes(reorg_sender)
+        conflict_signed = node.signrawtransactionwithwallet(
+            conflict_raw,
+            [
+                {
+                    "txid": reorg_lock_utxo[0],
+                    "vout": reorg_lock_utxo[1],
+                    "scriptPubKey": reorg_sender_spk.hex(),
+                    "amount": Decimal("0.00250000"),
+                }
+            ],
+        )
         assert_equal(conflict_signed["complete"], True)
         self.generateblock(
             node, output=self.coinbase_addr, transactions=[conflict_signed["hex"]]

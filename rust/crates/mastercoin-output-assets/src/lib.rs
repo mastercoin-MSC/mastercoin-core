@@ -53,6 +53,7 @@ use mastercoin_tx::builder::{
 use mastercoin_tx::crypto::{validate_compressed_pubkey, verify_ecdsa_der};
 use mastercoin_tx::sighash::{try_bip143_p2wpkh_sighash, SIGHASH_ALL};
 use mastercoin_wire::address::{Address, AddressKind, Network};
+use mastercoin_wire::dust::{get_dust_threshold, DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB};
 use mastercoin_wire::hash::{hash160, sha256};
 use mastercoin_wire::hex;
 use mastercoin_wire::payload::OmniPayload;
@@ -749,6 +750,12 @@ pub fn tx_display_txid_bytes(tx: &Transaction) -> [u8; 32] {
     id
 }
 
+/// Bitcoin Core standard dust floor for `script_pubkey` at 3,000 sat/kvB
+/// (`540` sat for P2SH, `294` sat for P2WPKH, `546` sat for P2PKH, `330` sat for P2WSH/P2TR).
+pub fn script_dust_limit_sats(script_pubkey: &[u8]) -> u64 {
+    get_dust_threshold(script_pubkey, DEFAULT_DUST_RELAY_FEE_SAT_PER_KVB).max(1)
+}
+
 /// Strictly validate a raw Omni lock transaction against the recomputed
 /// [`LockDescriptor`], expected `lock_vout`, `property_id`, `amount`, and the
 /// Omni `sender_script_pubkey` reported by `omni_gettransaction`.
@@ -759,10 +766,11 @@ pub fn tx_display_txid_bytes(tx: &Transaction) -> [u8; 32] {
 /// - exactly one `OP_RETURN` output (zero BTC value, single-push Class C
 ///   `"omni" || 16-byte version-0 Type-0 SimpleSend` matching `property_id`
 ///   and `amount`);
-/// - exactly one output paying `descriptor.lock_script_pubkey` (`>= 546` sats),
-///   which MUST be the highest-`vout` spendable non-`OP_RETURN` output (so any
-///   BTC change output strictly precedes it, matching both `build_simple_send`
-///   and `omni_send` / `CreateFundedTransaction`);
+/// - exactly one output paying `descriptor.lock_script_pubkey`
+///   (`>= script_dust_limit_sats`, i.e. `540` sats for P2SH), which MUST be
+///   the highest-`vout` spendable non-`OP_RETURN` output (so any BTC change
+///   output strictly precedes it, matching both `build_simple_send` and
+///   `omni_send` / `CreateFundedTransaction`);
 /// - at most one BTC change output, which if present MUST precede `lock_vout`
 ///   and pay `sender_script_pubkey` (`!= descriptor.lock_script_pubkey`);
 /// - `identify_omni_class_c_reference_vout` uniquely resolves to `expected_lock_vout`.
@@ -901,9 +909,10 @@ pub fn validate_lock_tx(
             "proof lock_vout {expected_lock_vout} does not match actual lock output index {lock_idx}"
         )));
     }
-    if tx.outputs[lock_idx].value < DUST_LIMIT_SATS {
+    let lock_dust = script_dust_limit_sats(&descriptor.lock_script_pubkey);
+    if tx.outputs[lock_idx].value < lock_dust || tx.outputs[lock_idx].value > MAX_MONEY_SATS {
         return Err(OutputAssetError::InvalidLockShape(format!(
-            "lock reference output value {} sat is below dust ({DUST_LIMIT_SATS} sat)",
+            "lock reference output value {} sat is out of non-dust range ({lock_dust}..={MAX_MONEY_SATS} sat)",
             tx.outputs[lock_idx].value
         )));
     }
@@ -1941,6 +1950,31 @@ mod tests {
             &sender_addr.script_pubkey(),
         )
         .unwrap();
+
+        // `omni_send` funds 23-byte P2SH reference outputs at Bitcoin Core's P2SH dust
+        // floor (`540` sat at 3,000 sat/kvB); `540` sat MUST pass while `539` sat MUST fail:
+        assert_eq!(script_dust_limit_sats(&desc.lock_script_pubkey), 540);
+        let mut omni_send_540 = omni_send_shuffled.clone();
+        omni_send_540.outputs[1].value = 540;
+        validate_lock_tx(
+            &omni_send_540,
+            &desc,
+            1,
+            1,
+            250_000_000,
+            &sender_addr.script_pubkey(),
+        )
+        .unwrap();
+        omni_send_540.outputs[1].value = 539;
+        assert!(validate_lock_tx(
+            &omni_send_540,
+            &desc,
+            1,
+            1,
+            250_000_000,
+            &sender_addr.script_pubkey(),
+        )
+        .is_err());
 
         // Conversely `[lock (0), sender_change (1), OP_RETURN (2)]` (change after lock) MUST fail:
         let bad_shuffled = Transaction {
