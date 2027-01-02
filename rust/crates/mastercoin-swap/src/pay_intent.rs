@@ -689,6 +689,16 @@ pub fn classify_destination(raw_input: &str) -> Result<ClassifiedDestination, Sw
                     "invalid Solana Base58 pubkey length".into(),
                 ));
             }
+            let Some(raw) = base58_decode_raw(target_raw) else {
+                return Err(SwapError::InvalidProof(
+                    "invalid Solana Base58 public key".into(),
+                ));
+            };
+            if raw.len() != 32 || raw.iter().all(|&b| b == 0) {
+                return Err(SwapError::InvalidProof(
+                    "Solana public key must decode to 32 non-zero bytes".into(),
+                ));
+            }
             return Ok(ClassifiedDestination {
                 rail: PaymentRail::Solana,
                 network: NetworkClass::Mainnet,
@@ -1042,4 +1052,64 @@ pub fn plan_pay_intent(req: &PayIntentRequest) -> Result<PayExecutionPlan, SwapE
         estimated_hops,
         summary,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn solana_uri_rejects_zero_burn_and_malformed_decoded_lengths() {
+        // 32 zero bytes (System Program / burn address)
+        assert!(
+            classify_destination("solana:11111111111111111111111111111111").is_err(),
+            "32-byte all-zero Solana burn URI must fail closed"
+        );
+        assert!(
+            classify_destination("solana:11111111111111111111111111111111?amount=1.0").is_err(),
+            "32-byte all-zero Solana burn URI with query must fail closed"
+        );
+        // 44 zero bytes (wrong decoded length AND all zero)
+        assert!(
+            classify_destination(&format!("solana:{}", "1".repeat(44))).is_err(),
+            "44-char all-zero Solana URI must fail closed"
+        );
+        // 32 'z' chars -> decodes to 24 bytes (!= 32)
+        assert!(
+            classify_destination(&format!("solana:{}", "z".repeat(32))).is_err(),
+            "32-char Solana URI decoding to <32 bytes must fail closed"
+        );
+        // 44 'z' chars -> decodes to 33 bytes (!= 32)
+        assert!(
+            classify_destination(&format!("solana:{}", "z".repeat(44))).is_err(),
+            "44-char Solana URI decoding to >32 bytes must fail closed"
+        );
+        // Too short
+        assert!(
+            classify_destination("solana:EPjFWdd5AufqSSqe").is_err(),
+            "short Solana URI must fail closed"
+        );
+    }
+
+    #[test]
+    fn solana_uri_accepts_valid_32_byte_non_zero_pubkeys() {
+        let usdc_mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+        let d = classify_destination(&format!("solana:{usdc_mint}")).unwrap();
+        assert_eq!(d.rail, PaymentRail::Solana);
+        assert_eq!(d.network, NetworkClass::Mainnet);
+        assert_eq!(d.normalized_target, usdc_mint);
+        assert_eq!(d.suggested_asset, "SOL");
+        assert_eq!(d.uri_amount_hint, None);
+
+        let with_amt = classify_destination(&format!("solana:{usdc_mint}?amount=2.5")).unwrap();
+        assert_eq!(with_amt.rail, PaymentRail::Solana);
+        assert_eq!(with_amt.normalized_target, usdc_mint);
+        assert_eq!(with_amt.uri_amount_hint.as_deref(), Some("2.5"));
+
+        // 32-char key with 31 leading zero bytes + 0x01 byte -> valid 32-byte non-zero key
+        let leading_zero_key = "11111111111111111111111111111112";
+        let d_short = classify_destination(&format!("solana:{leading_zero_key}")).unwrap();
+        assert_eq!(d_short.rail, PaymentRail::Solana);
+        assert_eq!(d_short.normalized_target, leading_zero_key);
+    }
 }

@@ -772,7 +772,7 @@ impl CounterpartySettlementAdapter for SolanaAdapter {
         let confs = if finalized_slot < h.lock_slot {
             0
         } else {
-            finalized_slot - h.lock_slot + 1
+            (finalized_slot - h.lock_slot).saturating_add(1)
         };
 
         match acc.stage {
@@ -1063,5 +1063,92 @@ mod tests {
         assert!(a.effective_isolation_token().len() <= 255);
         let c = a.clone().with_isolation_token("per-adapter-token");
         assert_eq!(c.effective_isolation_token(), "per-adapter-token");
+    }
+
+    #[test]
+    fn inspect_settlement_saturates_confirmations_on_u64_max_slot() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        let program_id = sha256(b"solana-max-slot-program");
+        let depositor = sha256(b"solana-max-slot-depositor");
+        let recipient = sha256(b"solana-max-slot-recipient");
+        let (_, _, sa_ed) = crate::dleq::generate_adaptor_secret();
+        let (_, _, sb_ed) = crate::dleq::generate_adaptor_secret();
+        let params = SolanaLockParams {
+            cluster: SolanaCluster::Devnet,
+            program_id,
+            mint: [0u8; 32],
+            amount_atomic: 1_000,
+            monero_network: MoneroNetwork::Stagenet,
+            xmr_amount_piconero: 1_000,
+            depositor,
+            recipient,
+            claim_pk_ed: sb_ed,
+            refund_pk_ed: sa_ed,
+            t0: 2_000_000_000,
+            t1: 2_000_010_000,
+            quote_nonce: sha256(b"solana-max-slot-nonce"),
+        };
+        let swap_id = compute_solana_swap_id(&params);
+        let escrow_pda = derive_solana_escrow_pda(&program_id, &swap_id);
+        let handle = SolanaLockHandle {
+            swap_id,
+            escrow_pda,
+            lock_signature: "sig".into(),
+            lock_slot: 0,
+        };
+        let acc = SolanaEscrowAccount {
+            stage: SolanaEscrowStage::Pending,
+            swap_id,
+            depositor,
+            recipient,
+            mint: [0u8; 32],
+            amount_atomic: params.amount_atomic,
+            claim_pk_ed: sb_ed,
+            refund_pk_ed: sa_ed,
+            t0: params.t0,
+            t1: params.t1,
+            revealed_secret: [0u8; 32],
+        };
+        let b64 = base64_encode(&acc.encode());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mock_addr = listener.local_addr().unwrap().to_string();
+        let server = thread::spawn(move || {
+            for _ in 0..3 {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.contains("getSlot") {
+                        format!(r#"{{"jsonrpc":"2.0","id":1,"result":{}}}"#, u64::MAX)
+                    } else if req.contains("getBlockTime") {
+                        r#"{"jsonrpc":"2.0","id":1,"result":1999999000}"#.to_string()
+                    } else {
+                        format!(
+                            r#"{{"jsonrpc":"2.0","id":1,"result":{{"value":{{"data":["{b64}","base64"]}}}}}}"#
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            }
+        });
+        let adapter = SolanaAdapter::new(
+            SolanaCluster::Devnet,
+            format!("http://{mock_addr}"),
+            program_id,
+        );
+        let status = adapter.inspect_settlement(&params, &handle).unwrap();
+        server.join().unwrap();
+        assert_eq!(
+            status,
+            CounterpartySettlementStatus::LockedPending {
+                confirmations: u64::MAX
+            }
+        );
     }
 }
