@@ -13,6 +13,7 @@ pub mod antispam;
 pub mod clearing;
 pub mod envelope;
 pub mod inner_relay;
+pub mod l1_reconcile;
 pub mod sequencer;
 pub mod server;
 
@@ -39,6 +40,14 @@ pub use inner_relay::{
     InnerProofRelay, InnerRelayError, DEFAULT_RELAY_MAX_SUBMITS_PER_WINDOW,
     DEFAULT_RELAY_RATE_WINDOW_SECS, MAX_RELAY_QUEUE_BYTES, MAX_RELAY_QUEUE_ITEMS,
     MAX_RELAY_SEEN_DIGESTS,
+};
+pub use l1_reconcile::{
+    encode_mcpt_tapscript_leaf, extract_canonical_mcpt_wire_from_tx,
+    extract_mcpt_wire_from_tapscript, extract_verified_l1_mcpt_transfers_from_block,
+    scan_confirmed_l1_mcpt_blocks, L1NullifierConflict, L1NullifierRecord, L1ReconcileBatch,
+    L1ReconcileError, L1ReconcileReport, VerifiedL1McptTx, DEFAULT_L1_MIN_CONFIRMATIONS,
+    MAX_L1_CONFLICTS, MAX_L1_INGESTED_NULLIFIERS, MAX_L1_SCAN_BLOCKS_PER_PASS, MAX_MCPT_WIRE_BYTES,
+    MCPT_SLICE_BYTES,
 };
 pub use sequencer::{
     snapshot_tmp_path, verify_zero_fee_submission_offlock, ApprovedL1Deposit, BatcherConfig,

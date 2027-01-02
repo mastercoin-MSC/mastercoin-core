@@ -7,8 +7,13 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use mastercoin_batcher::{spawn_batcher_server, BatcherConfig, ZeroFeeSequencer};
+use mastercoin_batcher::{
+    scan_confirmed_l1_mcpt_blocks, spawn_batcher_server, BatcherConfig, ZeroFeeSequencer,
+    DEFAULT_L1_MIN_CONFIRMATIONS, MAX_L1_SCAN_BLOCKS_PER_PASS,
+};
 use mastercoin_ledger_core::LedgerNetwork;
+use mastercoin_shielded::exit_l1::RpcChainView;
+use mastercoin_shielded::l1_bridge::OmniRpcClient;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -16,7 +21,9 @@ fn main() {
         println!(
             "mastercoin-batcher — Zero-Fee Off-Chain Mastercoin Sequencer & STARK Batch Aggregator\n\
              Usage: mastercoin-batcher [--listen 127.0.0.1:18900] [--network signet|regtest|mainnet] \
-             [--pow-bits 12] [--target-batch 64] [--admin-token <secret>] [--state-file <path>]"
+             [--pow-bits 12] [--target-batch 64] [--admin-token <secret>] [--state-file <path>] \
+             [--l1-rpc-url <host:port>] [--l1-rpc-user <user>] [--l1-rpc-pass <pass>] \
+             [--l1-min-confs 6] [--l1-start-height 0] [--l1-poll-secs 15]"
         );
         return;
     }
@@ -35,6 +42,20 @@ fn main() {
         .unwrap_or(64);
     let admin_token = flag_val(&args, "--admin-token");
     let state_file = flag_val(&args, "--state-file").map(PathBuf::from);
+    let l1_rpc_url = flag_val(&args, "--l1-rpc-url");
+    let l1_rpc_user = flag_val(&args, "--l1-rpc-user");
+    let l1_rpc_pass = flag_val(&args, "--l1-rpc-pass");
+    let l1_min_confs = flag_val(&args, "--l1-min-confs")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(DEFAULT_L1_MIN_CONFIRMATIONS)
+        .max(1);
+    let l1_start_height = flag_val(&args, "--l1-start-height")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    let l1_poll_secs = flag_val(&args, "--l1-poll-secs")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(15)
+        .max(1);
 
     let cfg = BatcherConfig {
         network,
@@ -51,9 +72,8 @@ fn main() {
         ZeroFeeSequencer::new(cfg).expect("valid batcher config")
     };
     // When a state file is configured, fsync every accepted submit (and
-    // settlement) before its receipt is issued, so a crash never loses an
-    // accepted payment; without `--state-file` the daemon stays ephemeral.
-    // The 30s loop below remains as a snapshot backstop.
+    // settlement / L1 reconciliation batch) before returning; without
+    // `--state-file` the daemon stays ephemeral.
     seq.set_state_path(state_file.clone());
 
     let admin_status = if admin_token.as_deref().map_or(true, str::is_empty) {
@@ -63,11 +83,70 @@ fn main() {
     };
 
     let seq_arc = Arc::new(Mutex::new(seq));
+    if let Some(rpc_url) = l1_rpc_url.clone() {
+        let seq_l1 = seq_arc.clone();
+        let mut rpc = OmniRpcClient::new(rpc_url.clone());
+        if let (Some(u), Some(p)) = (l1_rpc_user, l1_rpc_pass) {
+            rpc = rpc.with_basic_auth(&u, &p);
+        }
+        let chain = RpcChainView::new(rpc);
+        thread::spawn(move || loop {
+            let cursor = match seq_l1.lock() {
+                Ok(g) => {
+                    if g.poisoned_reason().is_some() {
+                        break;
+                    }
+                    g.l1_reconcile_cursor()
+                }
+                Err(_) => break,
+            };
+            // Off-lock RPC fetch + block Merkle verification + Plonky3 STARK verification.
+            match scan_confirmed_l1_mcpt_blocks(
+                &chain,
+                network,
+                l1_min_confs,
+                cursor,
+                l1_start_height,
+                MAX_L1_SCAN_BLOCKS_PER_PASS,
+            ) {
+                Ok(batch) if batch.blocks_scanned > 0 => {
+                    if let Ok(mut g) = seq_l1.lock() {
+                        match g.apply_l1_reconcile_batch(batch) {
+                            Ok(rep) => {
+                                if rep.new_conflicts_recorded > 0 {
+                                    eprintln!(
+                                        "[mastercoin-batcher] CRITICAL: L1 nullifier conflict detected (conflicts={}, sequencer halted)",
+                                        rep.new_conflicts_recorded
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "[mastercoin-batcher] warning: failed to commit L1 reconcile batch: {e}"
+                                );
+                            }
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    eprintln!("[mastercoin-batcher] warning: L1 nullifier scan failed: {e}");
+                }
+            }
+            thread::sleep(Duration::from_secs(l1_poll_secs));
+        });
+    }
+
+    let l1_status = match &l1_rpc_url {
+        Some(url) => format!("ENABLED (rpc={url}, min_confs={l1_min_confs}, poll={l1_poll_secs}s)"),
+        None => "DISABLED (pass --l1-rpc-url to enable automatic L1 nullifier reconciliation)".to_string(),
+    };
+
     let srv = spawn_batcher_server(&listen, seq_arc.clone(), admin_token)
         .expect("start mastercoin-batcher HTTP server");
     println!(
-        "[mastercoin-batcher] listening on http://{} (network={:?}, user_fee_sats=0, pow_bits={}, admin={})",
-        srv.addr, network, pow_bits, admin_status
+        "[mastercoin-batcher] listening on http://{} (network={:?}, user_fee_sats=0, pow_bits={}, admin={}, l1_reconcile={})",
+        srv.addr, network, pow_bits, admin_status, l1_status
     );
     loop {
         thread::sleep(Duration::from_secs(30));

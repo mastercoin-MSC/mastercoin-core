@@ -30,6 +30,7 @@ use mastercoin_consensus_ffi::{wire, Pool, MCPT_OK};
 use mastercoin_ledger_core::{
     LedgerNetwork, PrivateDeltaMode, PrivateProofVerifier, PrivateTransfer,
 };
+use mastercoin_shielded::exit_l1::ConfirmedChainView;
 use mastercoin_shielded::secp256k1::AffinePoint;
 use mastercoin_stark::Plonky3PrivateVerifier;
 use mastercoin_wire::hash::sha256;
@@ -41,6 +42,10 @@ use crate::aggregator::{
     compute_l1_anchor_commitment, BatchInclusionProof, BatchProofBackend, SponsoredL1AnchorTx,
 };
 use crate::antispam::{verify_pow, ZeroFeeRateLimiter, MAX_POW_DIFFICULTY_BITS};
+use crate::l1_reconcile::{
+    scan_confirmed_l1_mcpt_blocks, L1NullifierConflict, L1NullifierRecord, L1ReconcileBatch,
+    L1ReconcileReport, MAX_L1_CONFLICTS, MAX_L1_INGESTED_NULLIFIERS,
+};
 
 /// Hard cap on pending transfers per un-settled batch to bound memory and proving work.
 pub const MAX_PENDING_BATCH_SIZE: usize = 1024;
@@ -69,7 +74,11 @@ const SNAPSHOT_VERSION_V3: u8 = 3;
 /// L1 anchor tx, in the same atomic snapshot that clears pending. Without
 /// it a crash after settlement left receipts claiming `SettledOnBitcoin`
 /// with no way to recover the anchor to sign/broadcast.
-const SNAPSHOT_VERSION: u8 = 4;
+const SNAPSHOT_VERSION_V4: u8 = 4;
+/// Version 5 additionally persists reconciled Bitcoin L1 `MCPT` nullifiers,
+/// the L1 scan cursor `(height, block_hash)`, sequencer-seen nullifier digests,
+/// and any durable L1↔L2 conflict-halt records.
+const SNAPSHOT_VERSION: u8 = 5;
 
 /// Bounds for settled-batch fields in a v4 snapshot. Anything outside these
 /// on load is corruption and fails closed; the save path refuses to write
@@ -227,6 +236,15 @@ pub struct SequencerStatus {
     /// True once the sequencer has failed closed after a durability
     /// failure; it rejects further mutations until restarted.
     pub poisoned: bool,
+    /// Last confirmed Bitcoin L1 block height reconciled by the L1 `MCPT` watcher, if any.
+    pub l1_reconciled_height: Option<u32>,
+    /// Total distinct non-zero L1 `MCPT` nullifiers ingested (monotonic across restarts/reorgs).
+    pub l1_ingested_nullifier_count: usize,
+    /// True once a confirmed L1 `MCPT` escape conflicted with a different off-chain transfer
+    /// spending the same nullifier; rejects all further off-chain submits & settlements.
+    pub l1_conflict_halted: bool,
+    /// Number of recorded L1↔L2 nullifier conflicts.
+    pub l1_conflict_count: usize,
 }
 
 /// Immutable snapshot of pending batch data taken under a brief lock so
@@ -369,6 +387,19 @@ pub struct ZeroFeeSequencer {
     sponsor_pot_sats: u64,
     next_batch_id: u64,
     total_zero_fee_txs: u64,
+    /// Last confirmed Bitcoin L1 block `(height, block_hash)` reconciled for `MCPT` nullifiers.
+    l1_reconciled_height: Option<u32>,
+    l1_reconciled_hash: Option<[u8; 32]>,
+    /// Monotonic registry of non-zero nullifiers proven spent by STARK-verified confirmed L1
+    /// `MCPT` transactions. Never un-spent on reorg; persisted in Snapshot v5.
+    l1_ingested_nullifiers: BTreeMap<[u8; 32], L1NullifierRecord>,
+    /// Non-zero input nullifiers accepted by this sequencer mapped to their `transfer_digest`,
+    /// retained across batch settlements and restarts so L1 reconciliation distinguishes benign
+    /// self-escapes (same digest) from genuine L1↔L2 double-spend conflicts (different digest).
+    sequencer_nullifiers: BTreeMap<[u8; 32], [u8; 32]>,
+    /// Recorded L1↔L2 double-spend conflicts keyed by nullifier. Non-empty => sequencer halts
+    /// all further off-chain submits, settlements, and approvals fail-closed.
+    l1_conflicts: BTreeMap<[u8; 32], L1NullifierConflict>,
     /// When set, accepted submits and settlements are fsynced to this
     /// snapshot path before a receipt / settled batch is returned.
     state_path: Option<PathBuf>,
@@ -414,6 +445,11 @@ impl ZeroFeeSequencer {
             sponsor_pot_sats: 0,
             next_batch_id: 1,
             total_zero_fee_txs: 0,
+            l1_reconciled_height: None,
+            l1_reconciled_hash: None,
+            l1_ingested_nullifiers: BTreeMap::new(),
+            sequencer_nullifiers: BTreeMap::new(),
+            l1_conflicts: BTreeMap::new(),
             state_path: None,
             poisoned: None,
             #[cfg(test)]
@@ -454,6 +490,40 @@ impl ZeroFeeSequencer {
         self.poisoned.as_deref()
     }
 
+    /// Whether the sequencer has halted off-chain mutations due to a recorded L1↔L2
+    /// nullifier conflict.
+    pub fn is_l1_conflict_halted(&self) -> bool {
+        !self.l1_conflicts.is_empty()
+    }
+
+    /// Whether the sequencer is halted for either durability poisoning or an L1 conflict.
+    pub fn is_halted(&self) -> bool {
+        self.poisoned.is_some() || !self.l1_conflicts.is_empty()
+    }
+
+    /// Current reconciled Bitcoin L1 cursor `(height, block_hash)`, if any.
+    pub fn l1_reconcile_cursor(&self) -> Option<(u32, [u8; 32])> {
+        match (self.l1_reconciled_height, self.l1_reconciled_hash) {
+            (Some(h), Some(hash)) => Some((h, hash)),
+            _ => None,
+        }
+    }
+
+    /// Read-only view of all STARK-verified confirmed L1 nullifiers ingested into this sequencer.
+    pub fn l1_ingested_nullifiers(&self) -> &BTreeMap<[u8; 32], L1NullifierRecord> {
+        &self.l1_ingested_nullifiers
+    }
+
+    /// Whether `nullifier` has been proven spent on Bitcoin L1 via confirmed `MCPT` reconciliation.
+    pub fn is_l1_nullifier_ingested(&self, nullifier: &[u8; 32]) -> bool {
+        *nullifier != [0u8; 32] && self.l1_ingested_nullifiers.contains_key(nullifier)
+    }
+
+    /// Read-only view of recorded L1↔L2 nullifier conflicts.
+    pub fn l1_conflicts(&self) -> &BTreeMap<[u8; 32], L1NullifierConflict> {
+        &self.l1_conflicts
+    }
+
     fn ensure_not_poisoned(&self) -> Result<(), String> {
         match &self.poisoned {
             Some(reason) => Err(format!(
@@ -461,6 +531,17 @@ impl ZeroFeeSequencer {
             )),
             None => Ok(()),
         }
+    }
+
+    fn ensure_operational(&self) -> Result<(), String> {
+        self.ensure_not_poisoned()?;
+        if !self.l1_conflicts.is_empty() {
+            return Err(format!(
+                "sequencer halted due to L1 nullifier conflict ({} conflicting L1 escape(s) recorded): new off-chain mutations refused",
+                self.l1_conflicts.len()
+            ));
+        }
+        Ok(())
     }
 
     /// Latch the fail-closed state after a snapshot was committed to the
@@ -487,7 +568,7 @@ impl ZeroFeeSequencer {
         deposit_id: [u8; 36],
         deposit: ApprovedL1Deposit,
     ) -> Result<(), String> {
-        self.ensure_not_poisoned()?;
+        self.ensure_operational()?;
         deposit.validate()?;
         if let Some(existing) = self.approved_shield_deposits.get(&deposit_id) {
             if *existing != deposit {
@@ -523,7 +604,8 @@ impl ZeroFeeSequencer {
             current_batch_id: self.next_batch_id,
             pending_count: self.pending.len(),
             target_batch_size: self.config.target_batch_size,
-            ready_to_settle: self.pending.len() >= self.config.target_batch_size
+            ready_to_settle: !self.is_halted()
+                && self.pending.len() >= self.config.target_batch_size
                 && self.sponsor_pot_sats >= self.config.target_l1_fee_sats,
             settled_batches: self.settled_batches.len(),
             total_zero_fee_txs: self.total_zero_fee_txs,
@@ -533,13 +615,17 @@ impl ZeroFeeSequencer {
             target_l1_fee_sats: self.config.target_l1_fee_sats,
             wal_checkpoint: self.pool.checkpoint(),
             poisoned: self.poisoned.is_some(),
+            l1_reconciled_height: self.l1_reconciled_height,
+            l1_ingested_nullifier_count: self.l1_ingested_nullifiers.len(),
+            l1_conflict_halted: self.is_l1_conflict_halted(),
+            l1_conflict_count: self.l1_conflicts.len(),
         }
     }
 
     /// Top up the sponsor fee pot that pays the single Bitcoin L1 settlement fee
     /// so transacting Mastercoin users pay 0 satoshis.
     pub fn fund_sponsor_pot(&mut self, sats: u64) -> Result<u64, String> {
-        self.ensure_not_poisoned()?;
+        self.ensure_operational()?;
         if sats == 0 {
             return Err("sponsor funding amount must be > 0".into());
         }
@@ -560,7 +646,7 @@ impl ZeroFeeSequencer {
         rate_limit_key: &str,
         now_secs: u64,
     ) -> Result<(LedgerNetwork, u8), String> {
-        self.ensure_not_poisoned()?;
+        self.ensure_operational()?;
         if self.pending.len() >= self.config.max_pending_batch {
             return Err(format!(
                 "pending batch full ({}); settle batch before submitting more transfers",
@@ -589,7 +675,7 @@ impl ZeroFeeSequencer {
             pt,
         } = preverified;
 
-        self.ensure_not_poisoned()?;
+        self.ensure_operational()?;
         if self.pending.len() >= self.config.max_pending_batch {
             return Err(format!(
                 "pending batch full ({}); settle batch before submitting more transfers",
@@ -598,6 +684,16 @@ impl ZeroFeeSequencer {
         }
         if self.receipts.contains_key(&transfer_digest) {
             return Err("duplicate transfer already sequenced".into());
+        }
+        // Fail closed against confirmed Bitcoin L1 escapes: any non-zero input
+        // nullifier already proven spent in a confirmed L1 `MCPT` transfer is
+        // rejected before touching the off-chain `Pool`.
+        for (idx, nf) in pt.statement.nullifiers.iter().enumerate() {
+            if *nf != [0u8; 32] && self.l1_ingested_nullifiers.contains_key(nf) {
+                return Err(format!(
+                    "input {idx} nullifier already spent on Bitcoin L1 (reconciled L1 escape; double-spend rejected)"
+                ));
+            }
         }
 
         // Fail-closed Shield funding authorization (Issue #483 / Settlement R2):
@@ -675,6 +771,13 @@ impl ZeroFeeSequencer {
             inclusion_proof: None,
         };
 
+        let mut recorded_seq_nfs: Vec<[u8; 32]> = Vec::new();
+        for nf in pt.statement.nullifiers {
+            if nf != [0u8; 32] && !self.sequencer_nullifiers.contains_key(&nf) {
+                self.sequencer_nullifiers.insert(nf, transfer_digest);
+                recorded_seq_nfs.push(nf);
+            }
+        }
         self.pending.push(PendingZeroFeeTx {
             transfer_digest,
             wire_bytes: wire_bytes.clone(),
@@ -696,6 +799,9 @@ impl ZeroFeeSequencer {
                 // receipt describes on-disk state, so issue it, then halt.
                 self.poison_after_committed_persist_failure(&e);
                 return Ok(receipt);
+            }
+            for nf in recorded_seq_nfs {
+                self.sequencer_nullifiers.remove(&nf);
             }
             self.pending
                 .retain(|p| p.transfer_digest != transfer_digest);
@@ -805,7 +911,7 @@ impl ZeroFeeSequencer {
         &self,
         fee_sats: u64,
     ) -> Result<PendingSettlementSnapshot, String> {
-        self.ensure_not_poisoned()?;
+        self.ensure_operational()?;
         if self.pending.is_empty() {
             return Err("no pending zero-fee transfers to settle".into());
         }
@@ -851,7 +957,7 @@ impl ZeroFeeSequencer {
         fee_sats: u64,
         now_secs: u64,
     ) -> Result<SettledBatch, String> {
-        self.ensure_not_poisoned()?;
+        self.ensure_operational()?;
         if self.next_batch_id != snap.batch_id {
             return Err("concurrent settlement modified batch_id; retry settlement".into());
         }
@@ -993,6 +1099,193 @@ impl ZeroFeeSequencer {
             ));
         }
         Ok(settled)
+    }
+
+    /// Commit an off-lock [`L1ReconcileBatch`] into this sequencer atomically.
+    ///
+    /// - Re-checks cursor continuity (`expected_prev_cursor`) as a TOCTOU guard.
+    /// - Ingests every non-zero STARK-verified L1 nullifier monotonically (never un-spent).
+    /// - Distinguishes benign self-escapes (L1 `transfer_digest == sequencer_digest`) from
+    ///   genuine L1↔L2 double-spend conflicts (`transfer_digest != sequencer_digest`), latching
+    ///   a durable conflict halt when any conflict is detected.
+    /// - Atomically fsyncs Snapshot v5 if `state_path` is configured (with pre-commit rollback
+    ///   or post-rename poisoning on disk errors).
+    pub fn apply_l1_reconcile_batch(
+        &mut self,
+        batch: L1ReconcileBatch,
+    ) -> Result<L1ReconcileReport, String> {
+        self.ensure_not_poisoned()?;
+        if self.l1_reconcile_cursor() != batch.expected_prev_cursor {
+            return Err("L1 reconcile cursor changed concurrently; retry L1 scan".into());
+        }
+        let mut staged_nullifiers = self.l1_ingested_nullifiers.clone();
+        let mut staged_conflicts = self.l1_conflicts.clone();
+        let mut new_nullifiers_ingested = 0usize;
+        let mut benign_self_escapes = 0usize;
+        let mut new_conflicts_recorded = 0usize;
+
+        for tx in &batch.verified_txs {
+            for &nf in &tx.nullifiers {
+                if nf == [0u8; 32] {
+                    continue;
+                }
+                if let Some(&seq_digest) = self.sequencer_nullifiers.get(&nf) {
+                    if seq_digest == tx.transfer_digest {
+                        benign_self_escapes += 1;
+                    } else if !staged_conflicts.contains_key(&nf) {
+                        if staged_conflicts.len() >= MAX_L1_CONFLICTS {
+                            return Err(format!(
+                                "L1 conflict registry full ({MAX_L1_CONFLICTS})"
+                            ));
+                        }
+                        staged_conflicts.insert(
+                            nf,
+                            L1NullifierConflict {
+                                nullifier: nf,
+                                l1_txid: tx.l1_txid,
+                                l1_height: tx.block_height,
+                                l1_transfer_digest: tx.transfer_digest,
+                                sequencer_transfer_digest: seq_digest,
+                            },
+                        );
+                        new_conflicts_recorded += 1;
+                    }
+                }
+                if let Some(existing) = staged_nullifiers.get(&nf) {
+                    if existing.transfer_digest != tx.transfer_digest
+                        && !staged_conflicts.contains_key(&nf)
+                    {
+                        if staged_conflicts.len() >= MAX_L1_CONFLICTS {
+                            return Err(format!(
+                                "L1 conflict registry full ({MAX_L1_CONFLICTS})"
+                            ));
+                        }
+                        staged_conflicts.insert(
+                            nf,
+                            L1NullifierConflict {
+                                nullifier: nf,
+                                l1_txid: tx.l1_txid,
+                                l1_height: tx.block_height,
+                                l1_transfer_digest: tx.transfer_digest,
+                                sequencer_transfer_digest: existing.transfer_digest,
+                            },
+                        );
+                        new_conflicts_recorded += 1;
+                    }
+                } else {
+                    if staged_nullifiers.len() >= MAX_L1_INGESTED_NULLIFIERS {
+                        return Err(format!(
+                            "L1 ingested nullifier registry full ({MAX_L1_INGESTED_NULLIFIERS})"
+                        ));
+                    }
+                    staged_nullifiers.insert(
+                        nf,
+                        L1NullifierRecord {
+                            transfer_digest: tx.transfer_digest,
+                            l1_txid: tx.l1_txid,
+                            block_height: tx.block_height,
+                        },
+                    );
+                    new_nullifiers_ingested += 1;
+                }
+            }
+        }
+
+        let prev_height = self.l1_reconciled_height;
+        let prev_hash = self.l1_reconciled_hash;
+        let prev_nullifiers = std::mem::replace(&mut self.l1_ingested_nullifiers, staged_nullifiers);
+        let prev_conflicts = std::mem::replace(&mut self.l1_conflicts, staged_conflicts);
+        if let Some((h, hash)) = batch.new_cursor {
+            self.l1_reconciled_height = Some(h);
+            self.l1_reconciled_hash = Some(hash);
+        }
+
+        let mutated = batch.blocks_scanned > 0
+            || new_nullifiers_ingested > 0
+            || new_conflicts_recorded > 0;
+        if mutated {
+            if let Err(e) = self.persist_state_if_configured() {
+                if e.committed {
+                    self.poison_after_committed_persist_failure(&e);
+                } else {
+                    self.l1_reconciled_height = prev_height;
+                    self.l1_reconciled_hash = prev_hash;
+                    self.l1_ingested_nullifiers = prev_nullifiers;
+                    self.l1_conflicts = prev_conflicts;
+                    return Err(format!(
+                        "failed to persist L1 reconciliation batch (rolled back): {}",
+                        e.message
+                    ));
+                }
+            }
+        }
+
+        Ok(L1ReconcileReport {
+            blocks_scanned: batch.blocks_scanned,
+            tip_height: batch.tip_height,
+            reconciled_height: self.l1_reconciled_height,
+            new_nullifiers_ingested,
+            benign_self_escapes,
+            new_conflicts_recorded,
+            conflict_halted: self.is_l1_conflict_halted(),
+        })
+    }
+
+    /// Synchronous convenience wrapper: scans newly confirmed Bitcoin L1 blocks via
+    /// [`scan_confirmed_l1_mcpt_blocks`] and commits them via [`Self::apply_l1_reconcile_batch`].
+    pub fn reconcile_l1_blocks(
+        &mut self,
+        chain: &dyn ConfirmedChainView,
+        min_confirmations: u32,
+        start_height: u32,
+        max_blocks: u32,
+    ) -> Result<L1ReconcileReport, String> {
+        self.ensure_not_poisoned()?;
+        let batch = scan_confirmed_l1_mcpt_blocks(
+            chain,
+            self.config.network,
+            min_confirmations,
+            self.l1_reconcile_cursor(),
+            start_height,
+            max_blocks,
+        )
+        .map_err(|e| e.to_string())?;
+        self.apply_l1_reconcile_batch(batch)
+    }
+
+    /// Rewind the L1 scan cursor after an operator-confirmed chain reorganization so scanning
+    /// can resume from the common ancestor. **Monotonicity invariant:** previously ingested
+    /// L1 nullifiers and recorded conflicts are NEVER erased.
+    pub fn reset_l1_cursor_after_reorg(
+        &mut self,
+        common_ancestor: Option<(u32, [u8; 32])>,
+    ) -> Result<(), String> {
+        self.ensure_not_poisoned()?;
+        let prev_h = self.l1_reconciled_height;
+        let prev_hash = self.l1_reconciled_hash;
+        match common_ancestor {
+            Some((h, hash)) => {
+                self.l1_reconciled_height = Some(h);
+                self.l1_reconciled_hash = Some(hash);
+            }
+            None => {
+                self.l1_reconciled_height = None;
+                self.l1_reconciled_hash = None;
+            }
+        }
+        if let Err(e) = self.persist_state_if_configured() {
+            if e.committed {
+                self.poison_after_committed_persist_failure(&e);
+            } else {
+                self.l1_reconciled_height = prev_h;
+                self.l1_reconciled_hash = prev_hash;
+                return Err(format!(
+                    "failed to persist L1 cursor reset (rolled back): {}",
+                    e.message
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Aggregate all pending zero-fee transfers into one STARK-verified batch and build
@@ -1248,6 +1541,65 @@ impl ZeroFeeSequencer {
             buf.extend_from_slice(anchor.anchor_txid_hex.as_bytes());
         }
 
+        // v5: Bitcoin L1 `MCPT` nullifier reconciliation state (cursor, ingested
+        // L1 nullifiers, sequencer-seen nullifier digests, and conflict-halt records).
+        match (self.l1_reconciled_height, self.l1_reconciled_hash) {
+            (Some(h), Some(hash)) => {
+                buf.push(1u8);
+                buf.extend_from_slice(&h.to_le_bytes());
+                buf.extend_from_slice(&hash);
+            }
+            (None, None) => {
+                buf.push(0u8);
+            }
+            _ => {
+                return Err(PersistError::pre_commit(
+                    "inconsistent L1 reconcile cursor state".to_string(),
+                ));
+            }
+        }
+        if self.l1_ingested_nullifiers.len() > MAX_L1_INGESTED_NULLIFIERS {
+            return Err(PersistError::pre_commit(
+                "L1 ingested nullifiers exceed cap".to_string(),
+            ));
+        }
+        let l1_nf_count = u32::try_from(self.l1_ingested_nullifiers.len())
+            .map_err(|_| "L1 ingested nullifiers exceed u32::MAX".to_string())?;
+        buf.extend_from_slice(&l1_nf_count.to_le_bytes());
+        for (nf, rec) in &self.l1_ingested_nullifiers {
+            buf.extend_from_slice(nf);
+            buf.extend_from_slice(&rec.transfer_digest);
+            buf.extend_from_slice(&rec.l1_txid);
+            buf.extend_from_slice(&rec.block_height.to_le_bytes());
+        }
+        if self.sequencer_nullifiers.len() > MAX_L1_INGESTED_NULLIFIERS {
+            return Err(PersistError::pre_commit(
+                "sequencer nullifiers exceed cap".to_string(),
+            ));
+        }
+        let seq_nf_count = u32::try_from(self.sequencer_nullifiers.len())
+            .map_err(|_| "sequencer nullifiers exceed u32::MAX".to_string())?;
+        buf.extend_from_slice(&seq_nf_count.to_le_bytes());
+        for (nf, digest) in &self.sequencer_nullifiers {
+            buf.extend_from_slice(nf);
+            buf.extend_from_slice(digest);
+        }
+        if self.l1_conflicts.len() > MAX_L1_CONFLICTS {
+            return Err(PersistError::pre_commit(
+                "L1 conflicts exceed cap".to_string(),
+            ));
+        }
+        let conf_count = u32::try_from(self.l1_conflicts.len())
+            .map_err(|_| "L1 conflicts exceed u32::MAX".to_string())?;
+        buf.extend_from_slice(&conf_count.to_le_bytes());
+        for (nf, c) in &self.l1_conflicts {
+            buf.extend_from_slice(nf);
+            buf.extend_from_slice(&c.l1_txid);
+            buf.extend_from_slice(&c.l1_height.to_le_bytes());
+            buf.extend_from_slice(&c.l1_transfer_digest);
+            buf.extend_from_slice(&c.sequencer_transfer_digest);
+        }
+
         let checksum = sha256(&buf);
         buf.extend_from_slice(&checksum);
 
@@ -1358,6 +1710,7 @@ impl ZeroFeeSequencer {
         }
         let version = take(body, &mut pos, 1)?[0];
         if version != SNAPSHOT_VERSION
+            && version != SNAPSHOT_VERSION_V4
             && version != SNAPSHOT_VERSION_V3
             && version != SNAPSHOT_VERSION_V2
         {
@@ -1425,6 +1778,13 @@ impl ZeroFeeSequencer {
                 status: ReceiptStatus::SequencedOffChain,
                 inclusion_proof: None,
             };
+            for nf in pt.statement.nullifiers {
+                if nf != [0u8; 32] {
+                    seq.sequencer_nullifiers
+                        .entry(nf)
+                        .or_insert(transfer_digest);
+                }
+            }
             seq.pending.push(PendingZeroFeeTx {
                 transfer_digest,
                 wire_bytes: wbytes.to_vec(),
@@ -1434,7 +1794,7 @@ impl ZeroFeeSequencer {
             seq.receipts.insert(transfer_digest, receipt);
         }
 
-        if version == SNAPSHOT_VERSION || version == SNAPSHOT_VERSION_V3 {
+        if version >= SNAPSHOT_VERSION_V3 {
             // v3+ settled receipts.
             let sr_count =
                 u32::from_le_bytes(take(body, &mut pos, 4)?.try_into().unwrap()) as usize;
@@ -1560,21 +1920,26 @@ impl ZeroFeeSequencer {
                 if sha256(wbytes) != digest {
                     return Err("settled escape carrier digest mismatch in snapshot".into());
                 }
-                let (dnet, _) = wire::decode(wbytes)
+                let (dnet, pt) = wire::decode(wbytes)
                     .map_err(|e| format!("corrupt settled wire_bytes in snapshot: {e:?}"))?;
                 if dnet != seq.config.network {
                     return Err("settled tx network mismatch in snapshot".into());
+                }
+                for nf in pt.statement.nullifiers {
+                    if nf != [0u8; 32] {
+                        seq.sequencer_nullifiers.entry(nf).or_insert(digest);
+                    }
                 }
                 seq.escape_carriers.insert(digest, wbytes.to_vec());
                 seq.settled_escape_order.push_back(digest);
             }
         }
 
-        // v4 settled batches: parsed into a local map and cross-checked
+        // v4+ settled batches: parsed into a local map and cross-checked
         // against receipts/next_batch_id before being installed, so a
         // corrupt entry never yields a partially restored sequencer.
         let mut restored_batches: BTreeMap<u64, SettledBatch> = BTreeMap::new();
-        if version == SNAPSHOT_VERSION {
+        if version >= SNAPSHOT_VERSION_V4 {
             let sb_count =
                 u32::from_le_bytes(take(body, &mut pos, 4)?.try_into().unwrap()) as usize;
             if sb_count > MAX_SETTLED_BATCH_HISTORY {
@@ -1752,6 +2117,106 @@ impl ZeroFeeSequencer {
                     return Err(
                         "snapshot settled receipts exceed batch tx_count".into()
                     );
+                }
+            }
+        }
+
+        // v5: Bitcoin L1 `MCPT` nullifier reconciliation state.
+        if version >= SNAPSHOT_VERSION {
+            match take(body, &mut pos, 1)?[0] {
+                0 => {
+                    seq.l1_reconciled_height = None;
+                    seq.l1_reconciled_hash = None;
+                }
+                1 => {
+                    let h = u32::from_le_bytes(take(body, &mut pos, 4)?.try_into().unwrap());
+                    let hash: [u8; 32] = take(body, &mut pos, 32)?.try_into().unwrap();
+                    seq.l1_reconciled_height = Some(h);
+                    seq.l1_reconciled_hash = Some(hash);
+                }
+                _ => return Err("invalid L1 reconcile cursor tag in snapshot".into()),
+            }
+            let l1_nf_count =
+                u32::from_le_bytes(take(body, &mut pos, 4)?.try_into().unwrap()) as usize;
+            if l1_nf_count > MAX_L1_INGESTED_NULLIFIERS {
+                return Err("snapshot L1 ingested nullifiers exceed cap".into());
+            }
+            for _ in 0..l1_nf_count {
+                let nf: [u8; 32] = take(body, &mut pos, 32)?.try_into().unwrap();
+                if nf == [0u8; 32] {
+                    return Err("snapshot contains all-zero L1 ingested nullifier".into());
+                }
+                let transfer_digest: [u8; 32] = take(body, &mut pos, 32)?.try_into().unwrap();
+                let l1_txid: [u8; 32] = take(body, &mut pos, 32)?.try_into().unwrap();
+                let block_height =
+                    u32::from_le_bytes(take(body, &mut pos, 4)?.try_into().unwrap());
+                if seq
+                    .l1_ingested_nullifiers
+                    .insert(
+                        nf,
+                        L1NullifierRecord {
+                            transfer_digest,
+                            l1_txid,
+                            block_height,
+                        },
+                    )
+                    .is_some()
+                {
+                    return Err("duplicate L1 ingested nullifier in snapshot".into());
+                }
+            }
+            let seq_nf_count =
+                u32::from_le_bytes(take(body, &mut pos, 4)?.try_into().unwrap()) as usize;
+            if seq_nf_count > MAX_L1_INGESTED_NULLIFIERS {
+                return Err("snapshot sequencer nullifiers exceed cap".into());
+            }
+            let mut persisted_seq_nfs: BTreeMap<[u8; 32], [u8; 32]> = BTreeMap::new();
+            for _ in 0..seq_nf_count {
+                let nf: [u8; 32] = take(body, &mut pos, 32)?.try_into().unwrap();
+                if nf == [0u8; 32] {
+                    return Err("snapshot contains all-zero sequencer nullifier".into());
+                }
+                let digest: [u8; 32] = take(body, &mut pos, 32)?.try_into().unwrap();
+                if persisted_seq_nfs.insert(nf, digest).is_some() {
+                    return Err("duplicate sequencer nullifier in snapshot".into());
+                }
+            }
+            for (nf, digest) in persisted_seq_nfs {
+                seq.sequencer_nullifiers.entry(nf).or_insert(digest);
+            }
+            let conf_count =
+                u32::from_le_bytes(take(body, &mut pos, 4)?.try_into().unwrap()) as usize;
+            if conf_count > MAX_L1_CONFLICTS {
+                return Err("snapshot L1 conflicts exceed cap".into());
+            }
+            for _ in 0..conf_count {
+                let nf: [u8; 32] = take(body, &mut pos, 32)?.try_into().unwrap();
+                if nf == [0u8; 32] {
+                    return Err("snapshot contains all-zero L1 conflict nullifier".into());
+                }
+                let l1_txid: [u8; 32] = take(body, &mut pos, 32)?.try_into().unwrap();
+                let l1_height = u32::from_le_bytes(take(body, &mut pos, 4)?.try_into().unwrap());
+                let l1_transfer_digest: [u8; 32] = take(body, &mut pos, 32)?.try_into().unwrap();
+                let sequencer_transfer_digest: [u8; 32] =
+                    take(body, &mut pos, 32)?.try_into().unwrap();
+                if l1_transfer_digest == sequencer_transfer_digest {
+                    return Err("snapshot L1 conflict has identical digests".into());
+                }
+                if seq
+                    .l1_conflicts
+                    .insert(
+                        nf,
+                        L1NullifierConflict {
+                            nullifier: nf,
+                            l1_txid,
+                            l1_height,
+                            l1_transfer_digest,
+                            sequencer_transfer_digest,
+                        },
+                    )
+                    .is_some()
+                {
+                    return Err("duplicate L1 conflict nullifier in snapshot".into());
                 }
             }
         }
@@ -2384,7 +2849,7 @@ mod tests {
             + batch.anchor_tx.anchor_txid_hex.len()
     }
 
-    fn settled_snapshot(name: &str) -> (PathBuf, Vec<u8>, SettledBatch, [u8; 32]) {
+    fn settled_snapshot(name: &str) -> (PathBuf, Vec<u8>, SettledBatch, [u8; 32], usize) {
         let mut seq = ZeroFeeSequencer::new(test_cfg()).unwrap();
         seq.fund_sponsor_pot(5_000).unwrap();
         let (wire_bytes, digest) = shield_fixture(&mut seq, [0x99; 36]);
@@ -2402,15 +2867,16 @@ mod tests {
                 7_110,
             )
             .unwrap();
+        let v5_trailer_len = 1 + 4 + 4 + seq.sequencer_nullifiers.len() * 64 + 4;
         drop(seq);
         let orig = std::fs::read(&path).unwrap();
-        (path, orig, settled, digest)
+        (path, orig, settled, digest, v5_trailer_len)
     }
 
     #[test]
     fn malformed_settled_batch_entries_are_refused_on_load() {
-        let (path, orig, settled, _digest) = settled_snapshot("malformed_settled");
-        assert_eq!(orig[4], SNAPSHOT_VERSION, "new snapshots must be v4");
+        let (path, orig, settled, _digest, v5_trailer_len) = settled_snapshot("malformed_settled");
+        assert_eq!(orig[4], SNAPSHOT_VERSION, "new snapshots must be v5");
 
         // Tampered anchor txid (valid checksum): txid recomputation and
         // receipt consistency must fail closed with no partial state.
@@ -2443,7 +2909,7 @@ mod tests {
         // Settled-batch count above the retention cap must fail closed.
         let section_len = settled_section_len(&settled);
         rewrite_snapshot(&path, &orig, |body| {
-            let count_at = body.len() - section_len;
+            let count_at = body.len() - v5_trailer_len - section_len;
             body[count_at..count_at + 4]
                 .copy_from_slice(&((MAX_SETTLED_BATCH_HISTORY as u32 + 1).to_le_bytes()));
         });
@@ -2457,11 +2923,21 @@ mod tests {
 
     #[test]
     fn v3_snapshot_loads_without_inventing_settled_anchor() {
-        let (path, orig, settled, digest) = settled_snapshot("v3_compat");
+        let (path, orig, settled, digest, v5_trailer_len) = settled_snapshot("v3_compat");
         let section_len = settled_section_len(&settled);
-        // Downgrade to v3 by dropping the v4 settled-batches section.
+        // Verify v4 backward compatibility (drop only the v5 L1 reconciliation trailer).
         rewrite_snapshot(&path, &orig, |body| {
-            body.truncate(body.len() - section_len);
+            body.truncate(body.len() - v5_trailer_len);
+            body[4] = SNAPSHOT_VERSION_V4;
+        });
+        let reloaded_v4 = ZeroFeeSequencer::load_snapshot(&path, test_cfg())
+            .expect("v4 snapshots must still load");
+        assert!(reloaded_v4.settled_batch(1).is_some());
+        assert_eq!(reloaded_v4.status().l1_reconciled_height, None);
+
+        // Downgrade to v3 by dropping both the v4 settled-batches section and v5 trailer.
+        rewrite_snapshot(&path, &orig, |body| {
+            body.truncate(body.len() - v5_trailer_len - section_len);
             body[4] = SNAPSHOT_VERSION_V3;
         });
         let reloaded = ZeroFeeSequencer::load_snapshot(&path, test_cfg())

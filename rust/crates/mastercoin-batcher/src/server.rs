@@ -323,8 +323,12 @@ fn dispatch_request(
                 return ("500 Internal Server Error", POISONED_JSON.to_string());
             };
             let st = seq.status();
+            let l1_h = match st.l1_reconciled_height {
+                Some(h) => h.to_string(),
+                None => "null".to_string(),
+            };
             let resp = format!(
-                r#"{{"ok":true,"network_tag":{},"current_batch_id":{},"pending_count":{},"target_batch_size":{},"ready_to_settle":{},"settled_batches":{},"total_zero_fee_txs":{},"user_fee_sats":{},"pow_difficulty_bits":{},"sponsor_pot_sats":{},"target_l1_fee_sats":{},"wal_checkpoint":{},"poisoned":{}}}"#,
+                r#"{{"ok":true,"network_tag":{},"current_batch_id":{},"pending_count":{},"target_batch_size":{},"ready_to_settle":{},"settled_batches":{},"total_zero_fee_txs":{},"user_fee_sats":{},"pow_difficulty_bits":{},"sponsor_pot_sats":{},"target_l1_fee_sats":{},"wal_checkpoint":{},"poisoned":{},"l1_reconciled_height":{},"l1_ingested_nullifier_count":{},"l1_conflict_halted":{},"l1_conflict_count":{}}}"#,
                 st.network_tag,
                 st.current_batch_id,
                 st.pending_count,
@@ -337,7 +341,11 @@ fn dispatch_request(
                 st.sponsor_pot_sats,
                 st.target_l1_fee_sats,
                 st.wal_checkpoint,
-                st.poisoned
+                st.poisoned,
+                l1_h,
+                st.l1_ingested_nullifier_count,
+                st.l1_conflict_halted,
+                st.l1_conflict_count
             );
             ("200 OK", resp)
         }
@@ -393,8 +401,13 @@ fn dispatch_request(
                 match seq.precheck_submit_intake(&transfer_digest, peer_ip, now) {
                     Ok(v) => v,
                     Err(e) => {
+                        let status = if seq.is_halted() {
+                            "503 Service Unavailable"
+                        } else {
+                            "400 Bad Request"
+                        };
                         return (
-                            "400 Bad Request",
+                            status,
                             format!(r#"{{"error":"{}"}}"#, json_escape(&e)),
                         );
                     }
@@ -433,10 +446,14 @@ fn dispatch_request(
                     );
                     ("200 OK", resp)
                 }
-                Err(e) => (
-                    "400 Bad Request",
-                    format!(r#"{{"error":"{}"}}"#, json_escape(&e)),
-                ),
+                Err(e) => {
+                    let status = if seq.is_halted() {
+                        "503 Service Unavailable"
+                    } else {
+                        "400 Bad Request"
+                    };
+                    (status, format!(r#"{{"error":"{}"}}"#, json_escape(&e)))
+                }
             }
         }
         ("POST", "/v1/sponsor/fund") => {
@@ -457,10 +474,14 @@ fn dispatch_request(
                     "200 OK",
                     format!(r#"{{"ok":true,"sponsor_pot_sats":{new_bal}}}"#),
                 ),
-                Err(e) => (
-                    "400 Bad Request",
-                    format!(r#"{{"error":"{}"}}"#, json_escape(&e)),
-                ),
+                Err(e) => {
+                    let status = if seq.is_halted() {
+                        "503 Service Unavailable"
+                    } else {
+                        "400 Bad Request"
+                    };
+                    (status, format!(r#"{{"error":"{}"}}"#, json_escape(&e)))
+                }
             }
         }
         ("POST", "/v1/l1-deposit/approve") => {
@@ -545,10 +566,14 @@ fn dispatch_request(
                         amount
                     ),
                 ),
-                Err(e) => (
-                    "400 Bad Request",
-                    format!(r#"{{"error":"{}"}}"#, json_escape(&e)),
-                ),
+                Err(e) => {
+                    let status = if seq.is_halted() {
+                        "503 Service Unavailable"
+                    } else {
+                        "400 Bad Request"
+                    };
+                    (status, format!(r#"{{"error":"{}"}}"#, json_escape(&e)))
+                }
             }
         }
         ("POST", "/v1/settle-now") => {
@@ -618,8 +643,13 @@ fn dispatch_request(
                 match seq.prepare_settlement_snapshot(fee_sats) {
                     Ok(s) => s,
                     Err(e) => {
+                        let status = if seq.is_halted() {
+                            "503 Service Unavailable"
+                        } else {
+                            "400 Bad Request"
+                        };
                         return (
-                            "400 Bad Request",
+                            status,
                             format!(r#"{{"error":"{}"}}"#, json_escape(&e)),
                         );
                     }
@@ -667,10 +697,14 @@ fn dispatch_request(
                     );
                     ("200 OK", resp)
                 }
-                Err(e) => (
-                    "400 Bad Request",
-                    format!(r#"{{"error":"{}"}}"#, json_escape(&e)),
-                ),
+                Err(e) => {
+                    let status = if seq.is_halted() {
+                        "503 Service Unavailable"
+                    } else {
+                        "400 Bad Request"
+                    };
+                    (status, format!(r#"{{"error":"{}"}}"#, json_escape(&e)))
+                }
             }
         }
         ("GET", p) if p.starts_with("/v1/settled-batch/") => {
