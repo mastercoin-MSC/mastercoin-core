@@ -31,7 +31,7 @@ Slice A implementation notes (this branch):
 ## 1. Minimal Note & Commitment Model (100% Hash-Based)
 
 ### 1.1 Field, Canonical Bijection & Integer Decomposition
-- **Base Prime Field:** `BabyBear` ($\mathbb{F}_p$, $p = 2^{31} - 2^{27} + 1 = \text{0x7800\_0001} = 2{,}013{,}265{,}921$, two-adicity $27$).
+- **Base Prime Field:** `BabyBear` ($\mathbb{F}_p$, $p = 2^{31} - 2^{27} + 1 = 2{,}013{,}265{,}921$ = `0x7800_0001`, two-adicity $27$).
 - **Canonical Digest Encoding (`StarkDigest = [u8; 32]` $\leftrightarrow$ `[BabyBear; 8]`):**
   - Every note commitment, public key hash, nullifier, and Merkle node is `[BabyBear; 8]`, serialized on the wire as `8` big-endian `u32` words (`[u8; 32]`, matching `commitment.rs` and `wal.rs` big-endian convention).
   - **Strict Canonicality Rule (Anti-Aliasing):** Deserializing `[u8; 32] -> [BabyBear; 8]` **must reject (`Err(NonCanonicalFieldEncoding)`)** any 4-byte word $\ge p$ (`0x7800_0001`). Implicit modular reduction `% p` on public digests is forbidden (otherwise `nf` and `nf + p` would look distinct in `BTreeSet<[u8; 32]>` while colliding inside the STARK circuit).
@@ -71,7 +71,7 @@ state[23] = 1                              // SAFE fixed-arity lock bit
 Private notes sit **inside** the single `LedgerState` (`state.rs`) behind an explicit per-asset turnstile `shielded_pool_supply: BTreeMap<AssetId, Amount>`:
 
 1. **Extended Conservation Invariant (`I4'`):**
-   $$\forall \text{asset}: \quad \text{total\_balances}(\text{asset}) + \text{shielded\_supply}(\text{asset}) == \text{reserve}(\text{asset})$$
+   $\forall$ asset: `total_balances(asset) + shielded_supply(asset) == reserve(asset)`
    (Checked `u64` arithmetic everywhere; when `shielded_supply(asset) == 0`, `I4'` reduces identically to `#748`'s `total_balances(asset) == reserve(asset)`.)
 2. **Shield / Peg-In (`delta_mode = 1`, `+delta_amount` from `#748` account $\to$ private notes):**
    - Holder signs canonical `"MCL1" || network(u8) || 0x04 (MESSAGE_TAG_SHIELD) || from(33) || asset(u32 BE) || delta_amount(u64 BE) || nonce(u64 BE) || cm_out_0(32) || cm_out_1(32)`.
@@ -333,6 +333,6 @@ mastercoin send --private --network mainnet --wallet ~/.mastercoin/david-pq.wall
 - **Traps hit:**
   - **Plonky3 `0.9.0-rc` churn:** `0.9.0-rc` deprecates `p3-poseidon2-air`; pin all `p3-*` crates strictly to `"=0.8.0"`.
   - **Non-ZK default in `TwoAdicFriPcs` & `Winterfell`:** Using `TwoAdicFriPcs` without `HidingFriPcs` + dual `MerkleTreeHidingMmcs` leaks private witness trace evaluations on FRI queries.
-  - **Mod-$p$ limb aliasing & wrap:** Because $p = \text{0x7800\_0001} < 2^{32}$, public `[u8; 32]` digests must reject limbs $\ge p$ before verification, and `u64` conservation must use 4-limb base-$2^{16}$ carry-ripple addition with top carry $c_3 = 0$.
+  - **Mod-$p$ limb aliasing & wrap:** Because $p < 2^{32}$ (`0x7800_0001`), public `[u8; 32]` digests must reject limbs $\ge p$ before verification, and `u64` conservation must use 4-limb base-$2^{16}$ carry-ripple addition with top carry $c_3 = 0$.
 
 Model used: gemini-4-carbon (effort high), via Antigravity CLI (agy --print) on vo-lenovo.

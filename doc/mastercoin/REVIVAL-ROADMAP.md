@@ -6,7 +6,7 @@
 specification this plan sequences the delivery of.
 
 Sequenced plan adopted 11 Dec 2026 (the maintainers), reassessed 13 Dec 2026
-and synced 26 Dec 2026 against the live `main` tree (`8aa2e6915`). Each item
+and synced 26 Dec 2026 and 1 Jan 2027 against the live `main` tree. Each item
 names its status and its gate. The base line is `main` (Bitcoin Core 24.1,
 v0.12.0.1 consensus rules); the stable v0.12.0.1 reference is
 `muse/20261210-2325-se-muse-omnicore-maintained-branch-stable` @ `4c2d24bb`.
@@ -216,25 +216,31 @@ as soon as the maintainer has the authority to activate the change.
 Until then the current rule remains in effect. The planned removal
 covers the STO per-recipient fee in both versions (`v0` and `v1`).
 
-## Phase 0 — Credible 24.1 base & consensus oracle (in progress)
+## Phase 0 — Credible 24.1 base & consensus oracle (complete)
 
 1. **Ship the 24.1 line properly.** Guix reproducible builds (issue #62)
    plus cross-platform release bundles (Linux, macOS, Windows — PR #119)
    publishing unsigned binaries and GPG-signed `SHA256SUMS` (key in
    `SECURITY.md`). Gate: green CI on `main` + verifiable release
-   artifacts. (Status, 18 Dec 2026: the bundle machinery merged in
-   PR #119 and issue #62 is closed; the first signed release has not
-   yet been cut, so this gate remains open.)
+   artifacts. (Status, 1 Jan 2027: **gate passed.** Mastercoin Core
+   `v24.1.0rc1` is published with Linux, macOS and Windows bundles and
+   a GPG-signed `SHA256SUMS` under the maintainer's release key
+   (`antonyvo@mastercoin.org`, fingerprint in `SECURITY.md`). Issue
+   #448 is closed.)
 2. **Stage 0 mainnet replay proof.** Mainnet replay of `main`
    capturing `omni_getcurrentconsensushash` checkpoints as the authoritative
    consensus oracle against v0.12.0.1. Gate: replay reaches tip;
    consensus hashes published with the release notes. (Status,
-   26 Dec 2026: a full reparse to tip completed on 17 Dec 2026 with
-   zero mismatches against the embedded checkpoints
-   (design/FAST-SYNC-STATE-SNAPSHOT.md §2), and the Rust indexer
-   differential harness (issue #449) is closed. Oracle publication
-   remains held pending the verified state snapshot & cross-check
-   (issue #425); the oracle is published only once that completes.)
+   1 Jan 2027: **gate passed.** A clean replay of the release build
+   reached the tip (block 982,194) on 1 Jan 2027 with zero mismatches,
+   and the checkpoint table is published in the `v24.1.0rc1` release
+   notes: the hashes at 562,708 and 982,029 match Omni Core v0.12.0.1
+   exactly, and at block 980,413 the replay reproduces this tree's
+   consensus hash; the differing value reported from a reference
+   v0.12.0.1 node is recorded in the notes beside it. Two consensus
+   fixes that rode in the replay build as candidates (PRs #1061 and
+   #1062) are not in rc1; they are tracked under the `24.1 rc2`
+   milestone.)
 
 *(Note: `port/core-v32.1`, whose Stage 1 CMake baseline landed at
 `de927bbe`, is tracked as a secondary C++ maintenance line rather than a
@@ -318,7 +324,14 @@ maintainer height decision. Activation sequence:
    range hazards in DEx sell offers and Send-to-Many prior to new L1
    feature activations. (Status, 18 Dec 2026: not yet executed — the
    rotation and the activation remain open, and Send-to-Many waits
-   behind both.)
+   behind both.) (Update, 1 Jan 2027: the maintainer has proposed
+   deprecating the legacy feature-activation multisig outright in
+   favour of height-gated activation set in code by a maintainer
+   change; the proposal is under discussion with the upstream
+   maintainer and the org's historical keyholders, and this item is
+   being reshaped by that discussion. The Send-To-Owners fee removal
+   decided on 30 Dec 2026 (see the dedicated section above) rides on
+   the same activation path once it settles.)
 9. **Quantum-Safe Bitcoin (QSB) spend authorization (issues #41, #65).**
    Core QSB recognition, Bech32 addressing (`qs1`/`qst1`/`qsrt1`), and
    wallet/pregen/RPC tooling are landed on `main` (PRs #108, #110),

@@ -293,6 +293,7 @@ dependencies = [
 name = "mastercoin-escrow"
 version = "0.1.0"
 dependencies = [
+ "mastercoin-channel-escrow",
  "mastercoin-tx",
  "mastercoin-wire",
 ]
