@@ -99,15 +99,23 @@ being retired) are stated plainly:
    Discussion #315 (18 Dec 2026) first considered replacing the legacy
    `v0` `0.00000001 MSC` per-recipient burn (live since block 342650
    solely for `v0.12.0.1` mainnet consensus compatibility) with a
-   Bitcoin miner-fee floor at `STOV1` activation. The current code does
-   not do that: `v1` still charges a per-recipient MSC/TMSC fee, and no
-   such floor exists in the code. On 30 Dec 2026 the maintainer decided
-   to remove the Send-To-Owners per-recipient MSC/TMSC fee outright
-   (both `v0` and `v1`), leaving only the normal Bitcoin transaction
-   fee paid to miners, with no additional STO-specific fee floor. The
-   live rule stays in effect until the removal consensus change is
-   activated (see "Planned removal of the Send-To-Owners MSC fee"
-   below).
+   Bitcoin miner-fee floor at `STOV1` activation. The code on `main`
+   does not do that: `v1` still charges a per-recipient MSC/TMSC fee,
+   and no such floor exists in the code on `main`. On 30 Dec 2026 the
+   maintainer decided to remove the Send-To-Owners per-recipient
+   MSC/TMSC fee outright (both `v0` and `v1`), leaving only the normal
+   Bitcoin transaction fee paid to miners, with no additional
+   STO-specific fee floor. The live rule stays in effect until the
+   removal consensus change is activated (see "Planned removal of the
+   Send-To-Owners MSC fee" below). This branch builds that removal
+   behind `FEATURE_STO_FEE_REMOVAL` (28), parked at
+   `NEVER_ACTIVATED_BLOCK`, so the protocol never burns an
+   undilutable currency. The 30 Dec 2026 decision rejected the
+   Discussion #315 miner-fee-floor proposal: no STO-specific fee
+   floor is implemented on this branch either, because a
+   per-recipient floor would recreate a per-recipient STO fee, and
+   after activation the only fee is the normal Bitcoin transaction
+   fee under existing Bitcoin relay policy.
 The legacy BTC-for-asset DEx (Type 20) is not an MSC use: any
 Mastercoin asset can be offered for BTC on it. `FEATURE_FREEDEX` (15) was
 activated on mainnet by an on-chain feature activation and has been
@@ -138,12 +146,13 @@ and the legacy DEx pair run today; the peg bond option is built and
 gated; operator bonds are opt-in, with no on-chain slashing yet.
 Optionality is the maintainer's stated policy direction going
 forward (Discussion #315; the Send-To-Owners fee's removal decided
-30 Dec 2026): no new MSC use should be a requirement the protocol
-imposes. That is a forward policy, not a description of the live
-rules today — the Send-To-Owners fee (use 3) remains a live MSC
-requirement until the removal consensus change ships and activates
-(no activation date or block height yet). Beyond the options the
-protocol offers no functional reason to buy MSC.
+30 Dec 2026, built on this branch behind `FEATURE_STO_FEE_REMOVAL`
+(28) at `NEVER_ACTIVATED_BLOCK`): no new MSC use should be a
+requirement the protocol imposes. That is a forward policy, not a
+description of the live rules today — the Send-To-Owners fee (use 3)
+remains a live MSC requirement until the removal consensus change
+ships and activates (no activation date or block height yet). Beyond
+the options the protocol offers no functional reason to buy MSC.
 
 On distribution: the protocol takes no position on MSC's price and
 promises nothing to holders. If MSC is to matter beyond provenance,
@@ -215,6 +224,15 @@ There is no activation date or block height yet. It will be removed
 as soon as the maintainer has the authority to activate the change.
 Until then the current rule remains in effect. The planned removal
 covers the STO per-recipient fee in both versions (`v0` and `v1`).
+
+**Branch implementation note.** This branch implements the removal
+behind `FEATURE_STO_FEE_REMOVAL` (28) at `NEVER_ACTIVATED_BLOCK`,
+with no STO-specific BTC fee floor: after activation the only fee
+is the normal Bitcoin transaction fee under existing Bitcoin relay
+policy. The older Discussion #315 (18 Dec 2026) proposal for such
+a floor was rejected by the 30 Dec 2026 decision above, because a
+per-recipient floor would recreate a per-recipient STO fee.
+Feature 28 is not activated by this branch.
 
 ## Phase 0 — Credible 24.1 base & consensus oracle (complete)
 

@@ -143,6 +143,7 @@ BOOST_AUTO_TEST_CASE(unactivated_features_stay_disabled_past_999999)
         FEATURE_SEND_TO_MANY,
         FEATURE_NFTS,
         FEATURE_AMOUNTBOUNDS,
+        FEATURE_STO_FEE_REMOVAL,
     };
 
     for (int height : {999998, 999999, 1000000, 2000000}) {
@@ -196,6 +197,39 @@ BOOST_AUTO_TEST_CASE(retired_features_refused_on_mainnet)
     const int rtActBlock = rtTxBlock + ConsensusParams().MIN_ACTIVATION_BLOCKS;
     BOOST_CHECK(ActivateFeature(FEATURE_FEES, rtActBlock, 0, rtTxBlock));
     BOOST_CHECK(IsFeatureActivated(FEATURE_FEES, rtActBlock));
+
+    ResetConsensusParams();
+    SelectParams(CBaseChainParams::MAIN);
+}
+
+BOOST_AUTO_TEST_CASE(sto_fee_removal_activation_lifecycle)
+{
+    // Never activated by default on any network
+    SelectParams(CBaseChainParams::MAIN);
+    BOOST_CHECK_EQUAL(ConsensusParams().STO_FEE_REMOVAL_FEATURE_BLOCK, NEVER_ACTIVATED_BLOCK);
+    BOOST_CHECK(!IsFeatureActivated(FEATURE_STO_FEE_REMOVAL, 2000000));
+    BOOST_CHECK(GetFeatureName(FEATURE_STO_FEE_REMOVAL) != "Unknown feature");
+    BOOST_CHECK(!IsFeatureRetired(FEATURE_STO_FEE_REMOVAL));
+    SelectParams(CBaseChainParams::TESTNET);
+    BOOST_CHECK_EQUAL(ConsensusParams().STO_FEE_REMOVAL_FEATURE_BLOCK, NEVER_ACTIVATED_BLOCK);
+    SelectParams(CBaseChainParams::SIGNET);
+    BOOST_CHECK_EQUAL(ConsensusParams().STO_FEE_REMOVAL_FEATURE_BLOCK, NEVER_ACTIVATED_BLOCK);
+    BOOST_CHECK(!IsFeatureActivated(FEATURE_STO_FEE_REMOVAL, 0));
+    SelectParams(CBaseChainParams::MAIN);
+
+    // Activation on regtest flips at exactly the activation block
+    SelectParams(CBaseChainParams::REGTEST);
+    BOOST_CHECK_EQUAL(ConsensusParams().STO_FEE_REMOVAL_FEATURE_BLOCK, NEVER_ACTIVATED_BLOCK);
+    const int txBlock = 100;
+    const int actBlock = txBlock + ConsensusParams().MIN_ACTIVATION_BLOCKS;
+    BOOST_CHECK(ActivateFeature(FEATURE_STO_FEE_REMOVAL, actBlock, 0, txBlock));
+    BOOST_CHECK_EQUAL(ConsensusParams().STO_FEE_REMOVAL_FEATURE_BLOCK, actBlock);
+    BOOST_CHECK(!IsFeatureActivated(FEATURE_STO_FEE_REMOVAL, actBlock - 1));
+    BOOST_CHECK(IsFeatureActivated(FEATURE_STO_FEE_REMOVAL, actBlock));
+
+    // Emergency deactivation returns to the old fee
+    BOOST_CHECK(DeactivateFeature(FEATURE_STO_FEE_REMOVAL, actBlock));
+    BOOST_CHECK(!IsFeatureActivated(FEATURE_STO_FEE_REMOVAL, actBlock));
 
     ResetConsensusParams();
     SelectParams(CBaseChainParams::MAIN);

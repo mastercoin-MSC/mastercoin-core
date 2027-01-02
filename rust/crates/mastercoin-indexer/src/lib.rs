@@ -2475,6 +2475,202 @@ mod tests {
         assert_eq!(idx.state.balance_of(&recip, 1), 100_000_000);
     }
 
+    /// Issuer creates property #3 (10_000 units), sends 100 to Alice, 300 to
+    /// Bob and 1_000 to Z (who holds zero MSC), and is seeded 10_000 willets
+    /// of MSC (#1). Returns `(indexer, issuer, alice, bob, z)` at height 2.
+    fn sto_fee_test_setup() -> (ReorgSafeIndexer, String, String, String, String) {
+        let mut idx = ReorgSafeIndexer::new(Network::Regtest, 32);
+        let issuer = addr(21, Network::Regtest);
+        let alice = addr(22, Network::Regtest);
+        let bob = addr(23, Network::Regtest);
+        let z = addr(24, Network::Regtest);
+        let r1 = idx.connect_block(
+            1,
+            "sto-fee-h1".into(),
+            &[omni_tx(
+                0x51,
+                &issuer,
+                None,
+                OmniPayload::IssuanceFixed {
+                    ecosystem: 1,
+                    property_type: 1,
+                    previous_property_id: 0,
+                    category: "Fin".into(),
+                    subcategory: "Eq".into(),
+                    name: "StoShares".into(),
+                    url: String::new(),
+                    data: String::new(),
+                    amount: 10_000,
+                },
+            )],
+        );
+        assert!(r1.iter().all(|r| r.valid), "issuance of #3 must be valid");
+        idx.state.balances.insert((issuer.clone(), 1), 10_000);
+        let r2 = idx.connect_block(
+            2,
+            "sto-fee-h2".into(),
+            &[
+                omni_tx(
+                    0x52,
+                    &issuer,
+                    Some(&alice),
+                    OmniPayload::SimpleSend { property_id: 3, amount: 100 },
+                ),
+                omni_tx(
+                    0x53,
+                    &issuer,
+                    Some(&bob),
+                    OmniPayload::SimpleSend { property_id: 3, amount: 300 },
+                ),
+                omni_tx(
+                    0x54,
+                    &issuer,
+                    Some(&z),
+                    OmniPayload::SimpleSend { property_id: 3, amount: 1_000 },
+                ),
+            ],
+        );
+        assert!(r2.iter().all(|r| r.valid), "seed sends of #3 must be valid");
+        assert_eq!(idx.state.balance_of(&z, 1), 0, "z must hold zero MSC");
+        (idx, issuer, alice, bob, z)
+    }
+
+    fn sto_tx(txid_byte: u8, sender: &str, amount: u64, fee_paid: u64) -> ParsedOmniTx {
+        let mut tx = omni_tx(
+            txid_byte,
+            sender,
+            None,
+            OmniPayload::SendToOwners {
+                property_id: 3,
+                amount,
+                distribution_property: 3,
+            },
+        );
+        tx.fee_paid = fee_paid;
+        tx
+    }
+
+    // B-1 attack/regression: feature 28 (FEATURE_STO_FEE_REMOVAL) must be a
+    // known feature, and once it activates the indexer must stop debiting
+    // the per-recipient MSC fee exactly like omnicored. Before the fix the
+    // activation was rejected as "unknown feature id" and every
+    // post-activation STO from a zero-MSC sender was wrongly rejected.
+    #[test]
+    fn sto_fee_removal_feature28_activation_zero_msc_deactivation_and_reorg() {
+        let (mut idx, issuer, _alice, _bob, z) = sto_fee_test_setup();
+
+        // Before activation, Z (zero MSC) cannot pay the 1-willet/recipient
+        // fee for the 3 eligible holders, so the STO is invalid and no
+        // balance moves.
+        let r = idx.connect_block(3, "sto-fee-h3".into(), &[sto_tx(0x55, &z, 140, 1_000_000)]);
+        assert!(!r[0].valid, "pre-activation zero-MSC STO must be invalid");
+        assert_eq!(idx.state.balance_of(&z, 3), 1_000);
+
+        // Authorized activation of feature 28 (regtest notice window 5..=10).
+        let r = idx.connect_block(
+            10,
+            "sto-fee-h10".into(),
+            &[omni_tx(
+                0x56,
+                &issuer,
+                None,
+                OmniPayload::ActivateFeature {
+                    feature_id: 28,
+                    activation_block: 15,
+                    min_client_version: 0,
+                },
+            )],
+        );
+        assert!(r[0].valid, "activation of feature 28 must be valid: {:?}", r[0].reason);
+
+        // One block before activation the old fee still applies: the issuer
+        // pays 3 recipients * 1 willet.
+        let r = idx.connect_block(14, "sto-fee-h14".into(), &[sto_tx(0x57, &issuer, 90, 1_000_000)]);
+        assert!(r[0].valid, "pre-activation issuer STO must be valid");
+        assert_eq!(idx.state.balance_of(&issuer, 1), 10_000 - 3);
+        assert_eq!(idx.state.balance_of(&z, 3), 1_065);
+
+        // At the activation block the MSC fee is zero: Z's STO is now valid
+        // with exactly zero MSC before and after, and the full amount moves.
+        let r = idx.connect_block(15, "sto-fee-h15".into(), &[sto_tx(0x58, &z, 140, 1_000_000)]);
+        assert!(r[0].valid, "post-activation zero-MSC STO must be valid: {:?}", r[0].reason);
+        assert_eq!(idx.state.balance_of(&z, 1), 0);
+        assert_eq!(idx.state.balance_of(&z, 3), 1_065 - 140);
+        assert_eq!(idx.state.balance_of(&issuer, 1), 10_000 - 3, "no MSC fee after activation");
+
+        // Reorg: rolling back the activation-height block restores the
+        // pre-STO balances, and reconnecting it reproduces them exactly.
+        idx.rollback_to_before(15).expect("rollback to before 15");
+        assert_eq!(idx.state.balance_of(&z, 3), 1_065);
+        assert!(!idx.state.feature_active(28, 15));
+        let r = idx.connect_block(15, "sto-fee-h15b".into(), &[sto_tx(0x58, &z, 140, 1_000_000)]);
+        assert!(r[0].valid, "reconnected post-activation STO must be valid");
+        assert_eq!(idx.state.balance_of(&z, 3), 1_065 - 140);
+
+        // Deactivation restores the legacy fee: Z is rejected again and the
+        // issuer pays 1 willet per recipient again.
+        let r = idx.connect_block(
+            16,
+            "sto-fee-h16".into(),
+            &[omni_tx(0x59, &issuer, None, OmniPayload::DeactivateFeature { feature_id: 28 })],
+        );
+        assert!(r[0].valid, "deactivation of live feature 28 must be valid: {:?}", r[0].reason);
+        let r = idx.connect_block(17, "sto-fee-h17".into(), &[sto_tx(0x5a, &z, 10, 1_000_000)]);
+        assert!(!r[0].valid, "zero-MSC STO must be invalid again after deactivation");
+        let r = idx.connect_block(18, "sto-fee-h18".into(), &[sto_tx(0x5b, &issuer, 90, 1_000_000)]);
+        assert!(r[0].valid, "post-deactivation issuer STO must be valid");
+        assert_eq!(idx.state.balance_of(&issuer, 1), 10_000 - 3 - 3);
+    }
+
+    // B-1 (version parity): omnicored picks 1 vs 1000 willets from the
+    // packet version, not from distribution_property == property_id. A raw
+    // v1 STO whose distribution property equals the sent property charges
+    // 1000 willets per recipient before feature 28.
+    #[test]
+    fn sto_v1_same_property_charges_v1_fee_before_removal() {
+        let (mut idx, issuer, _alice, _bob, _z) = sto_fee_test_setup();
+        let mut tx = sto_tx(0x5c, &issuer, 90, 0);
+        tx.raw_payload[0] = 0;
+        tx.raw_payload[1] = 1; // packet version 1
+        let r = idx.connect_block(3, "sto-v1-h3".into(), &[tx]);
+        assert!(r[0].valid, "v1 same-property STO must be valid: {:?}", r[0].reason);
+        assert_eq!(idx.state.balance_of(&issuer, 1), 10_000 - 3_000);
+    }
+
+    // Maintainer decision, 30 Dec 2026 (overriding the Discussion #315
+    // floor proposal and reviewer finding B-3): once feature 28 removes
+    // the MSC fee there is no additional STO-specific BTC fee floor, so
+    // the indexer must not condition STO validity on the Bitcoin fee
+    // paid. A post-activation STO whose synthetic fee_paid is 0 or 1 sat
+    // -- far below the removed vsize + 100 + 100 * recipients floor --
+    // is valid, distributes the full amount, and charges no MSC fee.
+    // (On a live chain the transaction still pays the normal Bitcoin
+    // transaction fee under existing Bitcoin relay policy; that policy
+    // is Bitcoin's, not an Omni validity rule.)
+    #[test]
+    fn sto_fee_removal_no_btc_fee_floor_after_activation() {
+        let (mut idx, _issuer, alice, bob, z) = sto_fee_test_setup();
+        idx.state.activated_features.insert(28);
+        for (byte, fee_paid) in [(0x5du8, 0u64), (0x5e, 1)] {
+            let z_before = idx.state.balance_of(&z, 3);
+            let others_before = idx.state.balance_of(&_issuer, 3)
+                + idx.state.balance_of(&alice, 3)
+                + idx.state.balance_of(&bob, 3);
+            let r = idx.connect_block(3, format!("sto-nofloor-{byte}"), &[sto_tx(byte, &z, 140, fee_paid)]);
+            assert!(r[0].valid, "post-activation STO paying {fee_paid} sats must be valid (no STO fee floor): {:?}", r[0].reason);
+            assert_eq!(idx.state.balance_of(&z, 3), z_before - 140);
+            assert_eq!(
+                idx.state.balance_of(&_issuer, 3)
+                    + idx.state.balance_of(&alice, 3)
+                    + idx.state.balance_of(&bob, 3),
+                others_before + 140,
+                "the full STO amount must reach the recipients"
+            );
+            idx.rollback_to_before(3).expect("rollback no-floor block");
+        }
+        assert_eq!(idx.state.balance_of(&z, 1), 0, "no MSC fee after activation");
+    }
+
     #[test]
     fn dual_class_c_send_and_exodus_purchase_credits_exodus_first() {
         let sender = addr(9, Network::Regtest);

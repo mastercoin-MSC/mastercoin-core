@@ -543,7 +543,7 @@ void populateRPCTypeSendToOwners(CMPTransaction& omniObj, UniValue& txobj, bool 
     txobj.pushKV("propertyid", (uint64_t)propertyId);
     txobj.pushKV("divisible", isPropertyDivisible(propertyId));
     txobj.pushKV("amount", FormatMP(propertyId, omniObj.getAmount()));
-    if (extendedDetails) populateRPCExtendedTypeSendToOwners(omniObj.getHash(), extendedDetailsFilter, txobj, omniObj.getVersion(), iWallet);
+    if (extendedDetails) populateRPCExtendedTypeSendToOwners(omniObj.getHash(), extendedDetailsFilter, txobj, omniObj.getVersion(), omniObj.getBlock(), iWallet);
 }
 
 void populateRPCTypeSendAll(CMPTransaction& omniObj, UniValue& txobj, int confirmations)
@@ -838,15 +838,25 @@ void populateRPCTypeAnyData(CMPTransaction& omniObj, UniValue& txobj)
     txobj.pushKV("data", omniObj.getPayloadData());
 }
 
-void populateRPCExtendedTypeSendToOwners(const uint256 txid, std::string extendedDetailsFilter, UniValue& txobj, uint16_t version, interfaces::Wallet *iWallet)
+void populateRPCExtendedTypeSendToOwners(const uint256 txid, std::string extendedDetailsFilter, UniValue& txobj, uint16_t version, int txBlock, interfaces::Wallet *iWallet)
 {
     UniValue receiveArray(UniValue::VARR);
     uint64_t tmpAmount = 0, stoFee = 0, numRecipients = 0;
     pDbStoList->getRecipients(txid, extendedDetailsFilter, &receiveArray, &tmpAmount, &numRecipients, iWallet);
-    if (version == MP_TX_PKT_V0) {
-        stoFee = numRecipients * TRANSFER_FEE_PER_OWNER;
-    } else {
-        stoFee = numRecipients * TRANSFER_FEE_PER_OWNER_V1;
+    // Report the fee actually charged when the STO executed, as persisted
+    // by recordSTOReceives. Inferring it from the live
+    // STO_FEE_REMOVAL_FEATURE_BLOCK would falsify historical STOs after a
+    // deactivation (which resets the block to NEVER_ACTIVATED_BLOCK),
+    // after a later re-activation, and for STOs straddling a deactivation
+    // within one block. Records written before fee persistence existed
+    // are all pre-feature-28 history, where the per-version formula is
+    // exactly what was charged.
+    if (!pDbStoList->getSTOFee(txid, txBlock, &stoFee)) {
+        if (version == MP_TX_PKT_V0) {
+            stoFee = numRecipients * TRANSFER_FEE_PER_OWNER;
+        } else {
+            stoFee = numRecipients * TRANSFER_FEE_PER_OWNER_V1;
+        }
     }
     txobj.pushKV("totalstofee", FormatDivisibleMP(stoFee)); // fee always OMNI so always divisible
     txobj.pushKV("recipients", receiveArray);

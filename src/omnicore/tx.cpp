@@ -1732,7 +1732,11 @@ int CMPTransaction::logicMath_SendToOwners()
 
     // determine which property the fee will be paid in
     uint32_t feeProperty = isTestEcosystemProperty(property) ? OMNI_PROPERTY_TMSC : OMNI_PROPERTY_MSC;
-    int64_t feePerOwner = (version == MP_TX_PKT_V0) ? TRANSFER_FEE_PER_OWNER : TRANSFER_FEE_PER_OWNER_V1;
+    // From the STO fee removal activation block onward there is no fee.
+    // The only fee is the normal Bitcoin transaction fee under existing
+    // Bitcoin relay policy; there is no additional STO-specific fee floor.
+    int64_t feePerOwner = IsFeatureActivated(FEATURE_STO_FEE_REMOVAL, block) ? 0
+        : (version == MP_TX_PKT_V0) ? TRANSFER_FEE_PER_OWNER : TRANSFER_FEE_PER_OWNER_V1;
     int64_t transferFee = feePerOwner * numberOfReceivers;
     PrintToLog("\t    Transfer fee: %s %s\n", FormatDivisibleMP(transferFee), strMPProperty(feeProperty));
 
@@ -1750,8 +1754,9 @@ int CMPTransaction::logicMath_SendToOwners()
         }
     } else {
         // special case check, only if distributing MSC or TMSC -- the property the fee will be paid in
+        // (subtraction form: nValue may be INT64_MAX, so nValue + transferFee could overflow int64_t)
         int64_t nBalanceFee = GetTokenBalance(sender, feeProperty, BALANCE);
-        if (nBalanceFee < ((int64_t) nValue + transferFee)) {
+        if (nBalanceFee < transferFee || nBalanceFee - transferFee < (int64_t)nValue) {
             PrintToLog("%s(): rejected: sender %s has insufficient balance of %d to pay for amount + fee [%s < %s + %s]\n",
                     __func__,
                     sender,
@@ -1765,16 +1770,22 @@ int CMPTransaction::logicMath_SendToOwners()
 
     // ------------------------------------------
 
-    assert(update_tally_map(sender, feeProperty, -transferFee, BALANCE));
-    if (version == MP_TX_PKT_V0) {
-        // v0 - do not credit the subtracted fee to any tally (ie burn the tokens)
-    } else {
-        // v1 - credit the subtracted fee to the fee cache
-        pDbFeeCache->AddFee(feeProperty, block, transferFee);
+    // update_tally_map() rejects a zero amount, so skip the debit entirely
+    // when no fee is charged (after STO fee removal activation).
+    if (transferFee != 0) {
+        assert(update_tally_map(sender, feeProperty, -transferFee, BALANCE));
+        if (version == MP_TX_PKT_V0) {
+            // v0 - do not credit the subtracted fee to any tally (ie burn the tokens)
+        } else {
+            // v1 - credit the subtracted fee to the fee cache
+            pDbFeeCache->AddFee(feeProperty, block, transferFee);
+        }
     }
 
     // split up what was taken and distribute between all holders
     int64_t sent_so_far = 0;
+    std::vector<std::pair<std::string, uint64_t>> stoRecipients;
+    stoRecipients.reserve(numberOfReceivers);
     for (OwnerAddrType::reverse_iterator it = receiversSet.rbegin(); it != receiversSet.rend(); ++it) {
         const std::string& address = it->second;
 
@@ -1785,8 +1796,7 @@ int CMPTransaction::logicMath_SendToOwners()
         assert(update_tally_map(sender, property, -will_really_receive, BALANCE));
         assert(update_tally_map(address, property, will_really_receive, BALANCE));
 
-        // add to stodb
-        pDbStoList->recordSTOReceive(address, txid, block, property, will_really_receive);
+        stoRecipients.emplace_back(address, (uint64_t)will_really_receive);
 
         if (sent_so_far != (int64_t)nValue) {
             PrintToLog("sent_so_far= %14d, nValue= %14d, n_owners= %d\n", sent_so_far, nValue, numberOfReceivers);
@@ -1795,11 +1805,25 @@ int CMPTransaction::logicMath_SendToOwners()
         }
     }
 
+    // Persist recipients and the fee actually charged in one batch, so
+    // omni_getsto can report the historical fee even after feature 28 is
+    // deactivated or re-activated (the live activation block alone cannot
+    // reconstruct it, e.g. for STOs straddling a same-block deactivation).
+    pDbStoList->recordSTOReceives(stoRecipients, txid, block, property, (uint64_t)transferFee);
+
     // sent_so_far must equal nValue here
     assert(sent_so_far == (int64_t)nValue);
 
-    // Number of tokens has changed, update fee distribution thresholds
-    if (version == MP_TX_PKT_V0) NotifyTotalTokensChanged(OMNI_PROPERTY_MSC, block); // fee was burned
+    // Number of tokens has changed, update fee distribution thresholds.
+    // Until FEATURE_STO_FEE_REMOVAL activates (and again after any
+    // deactivation), keep the legacy notification for OMNI_PROPERTY_MSC:
+    // notifying feeProperty instead would newly update the TMSC fee
+    // distribution threshold and evaluate the TMSC fee cache for
+    // test-ecosystem STOs, changing pre-activation consensus state.
+    // Only while the feature is active may the fee property be notified.
+    if (version == MP_TX_PKT_V0 && transferFee != 0) {
+        NotifyTotalTokensChanged(IsFeatureActivated(FEATURE_STO_FEE_REMOVAL, block) ? feeProperty : OMNI_PROPERTY_MSC, block); // fee was burned
+    }
 
     return 0;
 }

@@ -59,6 +59,8 @@ const uint16_t FEATURE_AMOUNTBOUNDS = 21;
 const uint16_t FEATURE_PEGGED = 22;
 //! Feature identifier to enable Plonky3 private transfers verified on-chain and carried in one taproot script envelope on input 0 (issue #751)
 const uint16_t FEATURE_PRIVATE_TRANSFER = 26;
+//! Feature identifier to remove the per-recipient MSC/TMSC fee for Send To Owners transactions
+const uint16_t FEATURE_STO_FEE_REMOVAL = 28;
 
 //! Witness version bytes to not match base58 prefixes
 const uint8_t WITNESS_V0_BYTE = 0xFF;
@@ -200,6 +202,10 @@ public:
     //! NEVER_ACTIVATED_BLOCK so every network stays inert unless its
     //! consensus params explicitly activate it (regtest/signet: genesis).
     int PRIVATE_TRANSFER_FEATURE_BLOCK{std::numeric_limits<int>::max()};
+    //! Block to remove the per-recipient MSC/TMSC fee for Send To Owners.
+    //! Default-initialized to NEVER_ACTIVATED_BLOCK (INT_MAX) so derived
+    //! consensus params stay inert unless explicitly activated.
+    int STO_FEE_REMOVAL_FEATURE_BLOCK{std::numeric_limits<int>::max()};
 
     //! Block at which the authorized sender sets for feature activation,
     //! deactivation and alerts rotate from the legacy (Omni Foundation) sets

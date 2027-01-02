@@ -356,6 +356,8 @@ BASE_SCRIPTS = [
     'omni_metadexphase3.py',
     'omni_activemarkets.py',
     'omni_stov1.py',
+    'omni_sto_fee_removal.py',
+    'omni_sto_fee_notify.py',
     'omni_deactivation.py',
     'omni_freeze.py',
     'omni_property_ledger_report.py',

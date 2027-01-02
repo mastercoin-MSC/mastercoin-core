@@ -285,6 +285,11 @@ MAINNET_NEVER_DISPOSITIONS = {
         "target": "Issue #751 (Signet/Regtest active; Mainnet parked)",
         "rationale": "Plonky3 hash-only STARK private transfers verified on-chain (issue #751); active from genesis on signet and regtest, parked at NEVER_ACTIVATED_BLOCK on mainnet pending explicit activation.",
     },
+    "STO_FEE_REMOVAL_FEATURE_BLOCK": {
+        "status": "PLANNED",
+        "target": "Pending maintainer activation",
+        "rationale": "Remove the per-recipient MSC/TMSC fee for Send-To-Owners (tx type 3); parked at NEVER_ACTIVATED_BLOCK on all networks pending an explicit activation decision.",
+    },
     "QSB_BLOCK": {
         "status": "PLANNED",
         "target": "QSB milestone (#41/#65)",
