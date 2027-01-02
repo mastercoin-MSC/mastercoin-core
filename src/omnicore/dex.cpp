@@ -23,6 +23,7 @@
 #include <stdint.h>
 
 #include <fstream>
+#include <limits>
 #include <map>
 #include <set>
 #include <string>
@@ -168,8 +169,8 @@ static int64_t calculateDesiredBTC(const int64_t amountOffered, const int64_t am
  */
 int64_t calculateDesiredBTC(const int64_t amountOffered, const int64_t amountDesired, const int64_t amountAvailable)
 {
-    if (amountOffered == 0) {
-        return 0; // divide by null protection
+    if (amountOffered <= 0 || amountDesired <= 0 || amountAvailable <= 0) {
+        return 0; // divide by zero and negative input protection (ConvertTo256 asserts >= 0)
     }
 
     arith_uint256 amountOffered256 = ConvertTo256(amountOffered);
@@ -177,6 +178,10 @@ int64_t calculateDesiredBTC(const int64_t amountOffered, const int64_t amountDes
     arith_uint256 amountAvailable256 = ConvertTo256(amountAvailable);
 
     amountDesired256 = DivideAndRoundUp((amountDesired256 * amountAvailable256), amountOffered256);
+
+    if (amountDesired256 > uint256_const::max_int64) {
+        return std::numeric_limits<int64_t>::max();
+    }
 
     return ConvertTo64(amountDesired256);
 }
@@ -626,11 +631,16 @@ unsigned int eraseExpiredAccepts(int blockNow)
             PrintToLog("%s: erasing at block: %d, order confirmed at block: %d, payment window: %d\n",
                     __func__, blockNow, acceptOrder.getAcceptBlock(), acceptOrder.getBlockTimeLimit());
 
-            // extract the seller, buyer and property from the key
+            // extract the seller and buyer from the key; use getProperty() directly
+            // because atoi() clamps test-ecosystem IDs (> INT_MAX) on 32-bit/LLP64 platforms.
             std::vector<std::string> vstr;
             boost::split(vstr, it->first, boost::is_any_of("-+"), boost::token_compress_on);
+            if (vstr.size() < 3) {
+                ++it;
+                continue;
+            }
             std::string addressSeller = vstr[0];
-            uint32_t propertyId = atoi(vstr[1]);
+            const uint32_t propertyId = acceptOrder.getProperty();
             std::string addressBuyer = vstr[2];
 
             DEx_acceptDestroy(addressBuyer, addressSeller, propertyId);
