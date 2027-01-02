@@ -126,6 +126,10 @@ public:
         bool issuance_breaker_active;
         uint64_t breaker_candidate_price;
         int32_t breaker_trigger_block;
+        uint64_t breaker_anchor_price;
+        int32_t breaker_anchor_block;
+        uint64_t breaker_prev_anchor_price;
+        int32_t breaker_prev_anchor_block;
         uint8_t oracle_threshold;
         std::vector<std::string> oracles;
         uint8_t pending_oracle_threshold;
@@ -215,6 +219,26 @@ public:
                 READWRITE(obj.pending_oracle_threshold);
                 READWRITE(obj.pending_oracles);
                 READWRITE(obj.pending_oracle_effective_block);
+                if constexpr (std::is_same_v<Operation, CSerActionUnserialize>) {
+                    // Guard rolling-breaker anchor fields so pre-existing peg_flag=true
+                    // records deserialize cleanly without EOF.
+                    if (!s.empty()) {
+                        READWRITE(obj.breaker_anchor_price);
+                        READWRITE(obj.breaker_anchor_block);
+                        READWRITE(obj.breaker_prev_anchor_price);
+                        READWRITE(obj.breaker_prev_anchor_block);
+                    } else {
+                        obj.breaker_anchor_price = 0;
+                        obj.breaker_anchor_block = 0;
+                        obj.breaker_prev_anchor_price = 0;
+                        obj.breaker_prev_anchor_block = 0;
+                    }
+                } else {
+                    READWRITE(obj.breaker_anchor_price);
+                    READWRITE(obj.breaker_anchor_block);
+                    READWRITE(obj.breaker_prev_anchor_price);
+                    READWRITE(obj.breaker_prev_anchor_block);
+                }
             }
         }
 

@@ -33,6 +33,8 @@ CMPSPInfo::Entry::Entry()
     sunk_windfall_bond(0), last_price(0), last_attestation_block(0), pending_price(0), pending_block(0),
     next_pending_price(0), next_pending_block(0), active_backed_supply(0), is_bridge_bond(false),
     issuance_breaker_active(false), breaker_candidate_price(0), breaker_trigger_block(0),
+    breaker_anchor_price(0), breaker_anchor_block(0),
+    breaker_prev_anchor_price(0), breaker_prev_anchor_block(0),
     oracle_threshold(0), pending_oracle_threshold(0), pending_oracle_effective_block(0) {}
 
 void CMPSPInfo::Entry::resetPegFields()
@@ -63,6 +65,10 @@ void CMPSPInfo::Entry::resetPegFields()
     issuance_breaker_active = false;
     breaker_candidate_price = 0;
     breaker_trigger_block = 0;
+    breaker_anchor_price = 0;
+    breaker_anchor_block = 0;
+    breaker_prev_anchor_price = 0;
+    breaker_prev_anchor_block = 0;
     oracle_threshold = 0;
     oracles.clear();
     pending_oracle_threshold = 0;

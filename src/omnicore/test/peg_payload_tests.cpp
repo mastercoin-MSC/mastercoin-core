@@ -289,9 +289,14 @@ BOOST_AUTO_TEST_CASE(dbspinfo_legacy_entry_deserializes_without_peg_flag)
     pegged.last_price = 6500000000000ULL;
     pegged.oracle_threshold = 2;
     pegged.oracles = {"1oracleA", "1oracleB", "1oracleC"};
+    pegged.breaker_anchor_price = 6400000000000ULL;
+    pegged.breaker_anchor_block = 510;
+    pegged.breaker_prev_anchor_price = 6300000000000ULL;
+    pegged.breaker_prev_anchor_block = 438;
 
     CMPSPInfo::Entry peggedOut;
-    BOOST_CHECK(StringToValue(ValueToString(pegged), peggedOut));
+    const std::string peggedRaw = ValueToString(pegged);
+    BOOST_CHECK(StringToValue(peggedRaw, peggedOut));
     BOOST_CHECK(peggedOut.peg_flag);
     BOOST_CHECK_EQUAL(peggedOut.peg_creation_block, 500);
     BOOST_CHECK_EQUAL(peggedOut.peg_mode, PEG_MODE_PHASE_B);
@@ -300,6 +305,27 @@ BOOST_AUTO_TEST_CASE(dbspinfo_legacy_entry_deserializes_without_peg_flag)
     BOOST_CHECK_EQUAL(peggedOut.last_price, 6500000000000ULL);
     BOOST_CHECK_EQUAL(peggedOut.oracle_threshold, 2u);
     BOOST_CHECK(peggedOut.oracles == pegged.oracles);
+    BOOST_CHECK_EQUAL(peggedOut.breaker_anchor_price, 6400000000000ULL);
+    BOOST_CHECK_EQUAL(peggedOut.breaker_anchor_block, 510);
+    BOOST_CHECK_EQUAL(peggedOut.breaker_prev_anchor_price, 6300000000000ULL);
+    BOOST_CHECK_EQUAL(peggedOut.breaker_prev_anchor_block, 438);
+
+    // Strip the 4 trailing anchor fields (2 * uint64 + 2 * int32 = 24 bytes) to confirm
+    // pre-anchor peg_flag=true records deserialize cleanly with zeroed anchors.
+    BOOST_REQUIRE_GT(peggedRaw.size(), 24u);
+    const std::string preAnchorRaw = peggedRaw.substr(0, peggedRaw.size() - 24u);
+    CMPSPInfo::Entry preAnchorOut;
+    preAnchorOut.breaker_anchor_price = 999;
+    preAnchorOut.breaker_anchor_block = 123;
+    preAnchorOut.breaker_prev_anchor_price = 888;
+    preAnchorOut.breaker_prev_anchor_block = 45;
+    BOOST_CHECK(StringToValue(preAnchorRaw, preAnchorOut));
+    BOOST_CHECK(preAnchorOut.peg_flag);
+    BOOST_CHECK_EQUAL(preAnchorOut.oracle_threshold, 2u);
+    BOOST_CHECK_EQUAL(preAnchorOut.breaker_anchor_price, 0u);
+    BOOST_CHECK_EQUAL(preAnchorOut.breaker_anchor_block, 0);
+    BOOST_CHECK_EQUAL(preAnchorOut.breaker_prev_anchor_price, 0u);
+    BOOST_CHECK_EQUAL(preAnchorOut.breaker_prev_anchor_block, 0);
 }
 
 BOOST_AUTO_TEST_CASE(peg_feature_inactive_on_signet_and_derived_params)
@@ -397,6 +423,64 @@ BOOST_AUTO_TEST_CASE(createpayload_issuance_pegged_phase_a_and_b_roundtrip)
     BOOST_CHECK_EQUAL(txB.getPegCoverageBufferBps(), 12000u);
     BOOST_CHECK_EQUAL(txB.getPegOracleThreshold(), 2u);
     BOOST_CHECK(txB.getPegOracles() == oracles);
+}
+
+BOOST_AUTO_TEST_CASE(oracle_threshold_requires_strict_majority_ac4)
+{
+    const int oldPegBlock = ConsensusParams().PEGGED_FEATURE_BLOCK;
+    struct RestorePegBlock {
+        int oldVal;
+        ~RestorePegBlock() { MutableConsensusParams().PEGGED_FEATURE_BLOCK = oldVal; }
+    } restore{oldPegBlock};
+    MutableConsensusParams().PEGGED_FEATURE_BLOCK = 100;
+
+    auto makeOracles = [](size_t count) {
+        std::vector<std::string> out;
+        out.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            out.push_back("1OracleAC4Addr" + std::to_string(i + 1));
+        }
+        return out;
+    };
+
+    auto checkPair = [&](uint8_t threshold, size_t count, bool expectValid) {
+        const auto oracles = makeOracles(count);
+        uint256 txid;
+        txid.SetNull();
+
+        auto p54 = CreatePayload_IssuancePegged(
+            OMNI_PROPERTY_MSC, MSC_PROPERTY_TYPE_DIVISIBLE, 0,
+            "Finance", "USD", "AC4USD", "", "",
+            PEG_MODE_PHASE_B, 1, 0, 0, 12000, 6, 500000, 144,
+            threshold, oracles);
+        CMPTransaction tx54;
+        tx54.Set("1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P", "", 0, txid, 150, 0,
+                 p54.data(), static_cast<unsigned int>(p54.size()), OMNI_CLASS_C, 0);
+        BOOST_CHECK_EQUAL(tx54.interpret_Transaction(), expectValid);
+
+        auto p62 = CreatePayload_OracleSetUpdate(42, threshold, oracles);
+        CMPTransaction tx62;
+        tx62.Set("1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P", "", 0, txid, 150, 0,
+                 p62.data(), static_cast<unsigned int>(p62.size()), OMNI_CLASS_C, 0);
+        BOOST_CHECK_EQUAL(tx62.interpret_Transaction(), expectValid);
+    };
+
+    // Rejected minority/tie quorums (Attack Card #4 break #1)
+    checkPair(0, 1, false);
+    checkPair(1, 2, false);
+    checkPair(1, 3, false);
+    checkPair(2, 4, false);
+    checkPair(2, 5, false);
+    checkPair(1, 15, false);
+    checkPair(7, 15, false);
+
+    // Accepted strict-majority quorums
+    checkPair(1, 1, true);
+    checkPair(2, 2, true);
+    checkPair(2, 3, true);
+    checkPair(3, 4, true);
+    checkPair(3, 5, true);
+    checkPair(8, 15, true);
 }
 
 BOOST_AUTO_TEST_CASE(redteam_parser_bounds_and_oracle_sanitation)

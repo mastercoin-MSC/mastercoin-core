@@ -81,14 +81,16 @@ std::string GenerateConsensusString(const CMPTally& tallyObj, const std::string&
 // Generates a Stage 7 consensus string for a flagged pegged property (PEG-DESIGN.md §6.2)
 std::string GeneratePegPropertyConsensusString(const uint32_t propertyId, const CMPSPInfo::Entry& sp)
 {
-    return strprintf("%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d",
+    return strprintf("%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d",
             propertyId, sp.bond_total, sp.bond_supply_at_deposit,
             sp.rounding_dust_bound, sp.sunk_windfall_bond,
             sp.last_price, sp.last_attestation_block,
             sp.pending_price, sp.pending_block,
             sp.next_pending_price, sp.next_pending_block,
             sp.active_backed_supply, sp.is_bridge_bond ? 1 : 0,
-            sp.issuance_breaker_active ? 1 : 0, sp.breaker_trigger_block);
+            sp.issuance_breaker_active ? 1 : 0, sp.breaker_trigger_block,
+            sp.breaker_anchor_price, sp.breaker_anchor_block,
+            sp.breaker_prev_anchor_price, sp.breaker_prev_anchor_block);
 }
 
 // Generates a consensus string for hashing based on a DEx sell offer object

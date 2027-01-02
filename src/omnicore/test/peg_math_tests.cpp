@@ -137,12 +137,35 @@ BOOST_AUTO_TEST_CASE(graduated_issuance_and_named_regimes)
 BOOST_AUTO_TEST_CASE(oracle_median_breaker_and_backed_supply_tripwire)
 {
     BOOST_CHECK_EQUAL(PegComputeMedian({300, 100, 200}), 200ULL);
-    BOOST_CHECK_EQUAL(PegComputeMedian({400, 100, 200, 300}), 200ULL);
+    BOOST_CHECK_EQUAL(PegComputeMedian({400, 100, 200, 300}), 250ULL);
+    // Attack Card #4 even-t lower-median bias regression: {1, 1, $100, $100} must not collapse to 1
+    BOOST_CHECK_EQUAL(PegComputeMedian({1ULL, 1ULL, 100ULL * PEG_PRICE_SCALE, 100ULL * PEG_PRICE_SCALE}),
+                      50ULL * PEG_PRICE_SCALE);
+    BOOST_CHECK_EQUAL(PegComputeMedian({std::numeric_limits<uint64_t>::max(), std::numeric_limits<uint64_t>::max()}),
+                      std::numeric_limits<uint64_t>::max());
+    BOOST_CHECK_EQUAL(PegComputeMedian({0ULL, std::numeric_limits<uint64_t>::max()}),
+                      std::numeric_limits<uint64_t>::max() / 2ULL);
 
     // >50% circuit breaker (§8.2)
     BOOST_CHECK(!PegExceedsBreaker50Pct(1000, 1500)); // exactly +50%
     BOOST_CHECK(PegExceedsBreaker50Pct(1000, 1501));  // > +50%
     BOOST_CHECK(PegExceedsBreaker50Pct(1000, 499));   // > -50%
+
+    // Rolling cumulative breaker window (Attack Card #4 staircase bypass)
+    BOOST_CHECK_EQUAL(PegBreakerWindowBlocks(3), 144);
+    BOOST_CHECK_EQUAL(PegBreakerWindowBlocks(6), 144);
+    BOOST_CHECK_EQUAL(PegBreakerWindowBlocks(144), 576);
+    // Downward staircase $100 -> $50 (allowed) -> $25 (trips against $100 anchor)
+    BOOST_CHECK(!PegExceedsRollingBreaker50Pct(1000, 1000, 10, 0, 0, 500, 13, 144));
+    BOOST_CHECK(PegExceedsRollingBreaker50Pct(500, 1000, 10, 0, 0, 250, 16, 144));
+    // Upward staircase $100 -> $150 (allowed) -> $225 (trips against $100 anchor)
+    BOOST_CHECK(!PegExceedsRollingBreaker50Pct(1000, 1000, 10, 0, 0, 1500, 13, 144));
+    BOOST_CHECK(PegExceedsRollingBreaker50Pct(1500, 1000, 10, 0, 0, 2250, 16, 144));
+    // Window-boundary rotation guard: $100 @ 10 rotated to prev, $50 @ 153 is curr;
+    // at block 155 (155 - 153 = 2 < 72), $25 still trips against prev ($100 @ 10)!
+    BOOST_CHECK(PegExceedsRollingBreaker50Pct(500, 500, 153, 1000, 10, 250, 155, 144));
+    // Once anchor has aged past window_blocks without active prev guard, step is allowed
+    BOOST_CHECK(!PegExceedsRollingBreaker50Pct(500, 500, 153, 1000, 10, 250, 225, 144));
 
     // <=10% confirmation check
     BOOST_CHECK(PegWithinConfirmation10Pct(1000, 1100));

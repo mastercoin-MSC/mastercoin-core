@@ -857,7 +857,8 @@ bool CMPTransaction::interpret_CreatePropertyManaged()
                 }
                 if (peg_ratio_num != 0 || peg_ratio_den != 0) { peg_flag = false; return false; }
                 if (peg_coverage_buffer_bps < PEG_MIN_COVERAGE_BUFFER_BPS) { peg_flag = false; return false; }
-                if (peg_oracle_threshold == 0 || oracle_count < peg_oracle_threshold || oracle_count > PEG_MAX_ORACLES) {
+                if (peg_oracle_threshold == 0 || oracle_count < peg_oracle_threshold ||
+                    oracle_count > PEG_MAX_ORACLES || peg_oracle_threshold <= oracle_count / 2) {
                     peg_flag = false;
                     return false;
                 }
@@ -1040,7 +1041,8 @@ bool CMPTransaction::interpret_OracleSetUpdate()
     if (oracle_count == 0 || oracle_count > 15) {
         return false;
     }
-    if (peg_oracle_threshold == 0 || peg_oracle_threshold > oracle_count) {
+    if (peg_oracle_threshold == 0 || peg_oracle_threshold > oracle_count ||
+        peg_oracle_threshold <= oracle_count / 2) {
         return false;
     }
     peg_oracles.clear();
@@ -3991,87 +3993,28 @@ int CMPTransaction::logicMath_PriceAttestation()
         return (PKT_ERROR_TOKENS - 48);
     }
 
-    // Keep round open for the entire attest_window_blocks window so all >= t distinct
-    // oracles contribute to the median (prevents ceil(t/2) sub-threshold quorum hijack).
+    // Keep round open for the entire [first_block, first_block + PEG_DEFAULT_ATTEST_WINDOW_BLOCKS]
+    // window so partial (t <= size < n) Byzantine attestations cannot lock Slot 1 before honest
+    // oracles participate. Finalize immediately only once all n registered oracles have attested.
+    auto existingIt = g_peg_oracle_rounds.find(property);
+    if (existingIt != g_peg_oracle_rounds.end() &&
+        !existingIt->second.attestations.empty() &&
+        static_cast<int64_t>(block) - static_cast<int64_t>(existingIt->second.first_block) > PEG_DEFAULT_ATTEST_WINDOW_BLOCKS) {
+        if (FinalizePegOracleRound(property, block, pindex->GetBlockHash())) {
+            if (!pDbSpInfo->getSP(property, sp)) return (PKT_ERROR_TOKENS - 48);
+        }
+    }
+
     PegOracleRound& round = g_peg_oracle_rounds[property];
-    if (round.attestations.empty() || block - round.first_block >= PEG_DEFAULT_ATTEST_WINDOW_BLOCKS) {
+    if (round.attestations.empty()) {
         round.first_block = block;
         round.wrote_slot1 = false;
         round.wrote_slot2 = false;
-        round.attestations.clear();
     }
     round.attestations[sender] = std::make_pair(peg_price, peg_backed_supply);
 
-    if (round.attestations.size() >= sp.oracle_threshold) {
-        std::vector<uint64_t> prices;
-        std::vector<uint64_t> backed;
-        prices.reserve(round.attestations.size());
-        backed.reserve(round.attestations.size());
-        for (const auto& kv : round.attestations) {
-            prices.push_back(kv.second.first);
-            backed.push_back(kv.second.second);
-        }
-        const uint64_t medianPrice = PegComputeMedian(prices);
-        const uint64_t medianBacked = PegComputeMedian(backed);
-
-        // §8.5: backed_supply activates immediately on round completion for managed bridge bonds only
-        if (medianBacked > 0 && hasBondSP && bondSP.manual) {
-            sp.is_bridge_bond = true;
-        }
-        if (sp.is_bridge_bond) {
-            sp.active_backed_supply = medianBacked;
-        } else {
-            sp.active_backed_supply = 0;
-        }
-
-        // §8.2: >50% deviation circuit breaker on issuance, cleared once a post-breaker price
-        // has promoted to active last_price (last_attestation_block >= breaker_trigger_block)
-        // and a subsequent round confirms within 10% of active last_price (no deadlock).
-        const uint64_t refPrice = (sp.last_price > 0) ? sp.last_price : sp.pending_price;
-        if (sp.issuance_breaker_active) {
-            if (sp.last_attestation_block >= sp.breaker_trigger_block &&
-                sp.last_price > 0 &&
-                PegWithinConfirmation10Pct(sp.last_price, medianPrice)) {
-                sp.issuance_breaker_active = false;
-                sp.breaker_candidate_price = 0;
-                sp.breaker_trigger_block = 0;
-            } else if (!PegWithinConfirmation10Pct(sp.breaker_candidate_price, medianPrice)) {
-                sp.breaker_candidate_price = medianPrice;
-                sp.breaker_trigger_block = block;
-            }
-        } else if (refPrice > 0 && PegExceedsBreaker50Pct(refPrice, medianPrice)) {
-            sp.issuance_breaker_active = true;
-            sp.breaker_candidate_price = medianPrice;
-            sp.breaker_trigger_block = block;
-        }
-
-        // §8.2: Two-slot MakerDAO OSM pipeline:
-        // - If Slot 1 (pending_*) is empty, schedule Slot 1.
-        // - If this attestation belongs to the same open round that wrote Slot 1, update Slot 1's
-        //   median price in-place without advancing pending_block.
-        // - Otherwise (new round while Slot 1 is already scheduled), stage into Slot 2 (next_pending_*)
-        //   so continuous heartbeats never starve Slot 1's promotion.
-        // - If a 3rd+ distinct round completes while Slot 2 is already occupied, keep the conservative
-        //   minimum in Slot 2 without advancing next_pending_block so an adverse mid-epoch price
-        //   cannot be overwritten upward before promotion.
-        if (sp.pending_block == 0) {
-            sp.pending_price = medianPrice;
-            sp.pending_block = block;
-            round.wrote_slot1 = true;
-        } else if (round.wrote_slot1) {
-            sp.pending_price = medianPrice;
-        } else if (sp.next_pending_block == 0) {
-            sp.next_pending_price = medianPrice;
-            sp.next_pending_block = block;
-            round.wrote_slot2 = true;
-        } else if (round.wrote_slot2) {
-            sp.next_pending_price = medianPrice;
-        } else {
-            sp.next_pending_price = std::min(sp.next_pending_price, medianPrice);
-        }
-
-        sp.update_block = pindex->GetBlockHash();
-        assert(pDbSpInfo->updateSP(property, sp, block));
+    if (!sp.oracles.empty() && round.attestations.size() >= sp.oracles.size()) {
+        FinalizePegOracleRound(property, block, pindex->GetBlockHash());
     }
     return 0;
 }
