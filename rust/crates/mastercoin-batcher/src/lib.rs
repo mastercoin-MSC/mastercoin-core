@@ -1,10 +1,18 @@
 //! `mastercoin-batcher` — Zero-Fee Off-Chain Mastercoin Sequencer, Micro-PoW Anti-Spam,
-//! Trustless STARK Batch Aggregator, and Sponsored Bitcoin L1 Settlement Engine (Issue #381).
+//! STARK Batch Aggregator, and Sponsored Bitcoin L1 Settlement Engine (Issue #381).
 //!
-//! Enables users to conduct private Mastercoin transactions at **0 satoshis (zero BTC required)**
-//! with instant off-chain receipts, cryptographic Merkle inclusion proofs, an on-demand
-//! unilateral Bitcoin L1 escape hatch, and batched sponsored Bitcoin settlement (< 2 vB per
-//! transfer at batch 1,000).
+//! Verifies individual Plonky3 STARK proofs and maintains its own sequencer-side `Pool`
+//! state (`ZeroFeeSequencer`) with **0 satoshi user fees**, instant off-chain receipts,
+//! cryptographic Merkle inclusion proofs, wire-format escape-carrier exports
+//! (`export_unilateral_escape_carrier`), and batched sponsored Bitcoin L1 anchor
+//! commitments (< 2 vB per transfer at batch 1,000).
+//!
+//! ## Current trust / L1-reconciliation boundary
+//!
+//! `mastercoin-batcher` maintains its own sequencer `Pool` instance; automatic Bitcoin L1
+//! nullifier ingestion into the sequencer pool is **not yet wired**. Consequently, direct
+//! L1 escapes are not yet automatically reconciled against the sequencer's off-chain pool
+//! state, and the batcher is not yet trustless end-to-end.
 
 #![forbid(unsafe_code)]
 

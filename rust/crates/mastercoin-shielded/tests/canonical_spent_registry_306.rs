@@ -209,41 +209,39 @@ fn exit_evidence(fx: &Fixture, idx: usize) -> (ConfirmedExitEvidence, [u8; 32]) 
     )
 }
 
-/// (1) Pool-spend a note, then exit it on L1: refused because the
-/// canonical registry already spent the note. This direction was
-/// open before Gate 1 (the pool's Triptych set and the exit
-/// ledger's pair-derived set shared no writer or nullifier).
+/// (1) Attempting a live pool spend of a vault-bound note is now
+/// refused fail-closed (`VaultBoundNoteCannotSpendInPool`) until an
+/// atomic spend+vault-rotation primitive exists. Furthermore, if a
+/// legacy pre-guard WAL already recorded a pool spend for that pinned
+/// note, importing the confirmed L1 exit records a durable solvency
+/// fault (`DoubleClaim`) and halts subsequent pool spends.
 #[test]
 fn attack_pool_spend_then_l1_exit_refused_by_canonical_registry() {
     let mut fx = fixture(b"gate1-pool-then-exit");
     let cm0 = fx.notes[0].commitment;
     let j0 = canonical_j(&fx.notes[0]);
     assert_eq!(fx.pool.spent_registry().pinned_nullifier(&cm0), Some(j0));
-
-    fx.pool
-        .submit_transfer_m2(&spend_tx(&fx, 0))
-        .expect("first pool spend must succeed");
-    assert!(fx.pool.spent_registry().is_canonical_spent(&j0));
-    assert!(
-        fx.pool.spent_registry().is_note_spent(&cm0),
-        "pool spend of a pinned note must mark it spent in the one registry"
-    );
-
-    let (ev, exit_nf) = exit_evidence(&fx, 0);
     assert_eq!(
-        fx.pool.spent_registry().check_exit(&cm0, &exit_nf),
-        Err(SpentError::NoteSpent),
-        "exit must be refused for the registry reason: note already spent"
+        fx.pool.spent_registry().check_pool_nullifier(&j0),
+        Err(SpentError::VaultBoundNoteCannotSpendInPool)
     );
-    let err = fx
+
+    let err_spend = fx
         .pool
-        .import_confirmed_l1_exit(&ev)
-        .expect_err("L1 exit of a pool-spent note must be refused");
-    assert!(err.contains("DoubleClaim"), "got: {err}");
+        .submit_transfer_m2(&spend_tx(&fx, 0))
+        .expect_err("live pool spend of an active vault-bound note must fail closed");
     assert!(
-        !fx.pool.spent_registry().is_exit_nullifier_spent(&exit_nf),
-        "a refused exit import must spend nothing"
+        err_spend.contains("VaultBoundNoteCannotSpendInPool"),
+        "got: {err_spend}"
     );
+    assert!(!fx.pool.spent_registry().is_canonical_spent(&j0));
+    assert!(!fx.pool.spent_registry().is_note_spent(&cm0));
+
+    // Unspent vault-bound note can still exit cleanly on L1.
+    let (ev, _exit_nf) = exit_evidence(&fx, 0);
+    assert!(fx.pool.import_confirmed_l1_exit(&ev).expect("unspent exit imports"));
+    assert!(fx.pool.spent_registry().is_canonical_spent(&j0));
+    assert!(fx.pool.spent_registry().is_note_spent(&cm0));
 }
 
 /// (2) Exit a note on L1, then pool-spend it: refused because the
@@ -303,19 +301,49 @@ fn attack_double_l1_exit_refused_by_canonical_registry() {
     assert!(err.contains("DoubleClaim"), "got: {err}");
 }
 
-/// (4) Double-pool-spend: replaying the same valid M2 transfer is
-/// refused because its canonical nullifier is already spent.
+/// (4) Double-pool-spend: replaying the same valid M2 transfer (spending
+/// a plain note inside a ring with vault-bound decoys) is refused
+/// because its canonical nullifier is already spent.
 #[test]
 fn attack_double_pool_spend_refused_by_canonical_registry() {
     let mut fx = fixture(b"gate1-double-pool");
-    let j0 = canonical_j(&fx.notes[0]);
-    let tx_bytes = spend_tx(&fx, 0);
+    let plain = make_note(10_000, 88);
+    let plain_idx = fx
+        .pool
+        .peg_in(plain.commitment, plain.note_pk, vec![0xAB; 16])
+        .expect("plain pegin");
+    let j_plain = canonical_j(&plain);
+    let ring_pts = fx.pool.ring_points().expect("ring points");
+    let (tx, _) = prove_transfer_m2(
+        &ring_pts,
+        fx.pool_id,
+        &fx.allowed,
+        &[DecoyInputWitnessM2 {
+            ring_indices: vec![0, 1, 2, plain_idx as u32],
+            secret_pos_in_ring: 3,
+            amount: plain.amount,
+            asset_id: plain.asset_id,
+            blinding: plain.blinding,
+            note_sk: plain.note_sk,
+        }],
+        &[BlindedOutputSpecM2 {
+            amount: 10_000,
+            asset_id: 0,
+            note_pk: mul_g_ct(Scalar::from_be_bytes_mod_n(&secret_bytes(90))).to_bytes(),
+            envelope_bytes: vec![0xEE; 16],
+            r_a: None,
+            r_v: None,
+        }],
+        &[],
+    )
+    .expect("build M2 transfer");
+    let tx_bytes = tx.serialize();
     fx.pool
         .submit_transfer_m2(&tx_bytes)
         .expect("first pool spend must succeed");
 
     assert_eq!(
-        fx.pool.spent_registry().check_pool_nullifier(&j0),
+        fx.pool.spent_registry().check_pool_nullifier(&j_plain),
         Err(SpentError::CanonicalNullifierSpent),
         "replay must be refused for the registry reason: canonical nullifier spent"
     );
@@ -328,7 +356,10 @@ fn attack_double_pool_spend_refused_by_canonical_registry() {
         .pool
         .queue_transfer_m2(&tx_bytes)
         .expect_err("replayed queued spend must be refused");
-    assert!(err_q.contains("double-spend rejected") || err_q.contains("canonical spent registry"), "got: {err_q}");
+    assert!(
+        err_q.contains("double-spend rejected") || err_q.contains("canonical spent registry"),
+        "got: {err_q}"
+    );
 }
 
 /// (5) Supersession must not drop a confirmed exit: a later vault
@@ -513,83 +544,191 @@ fn lock_note0_swap(fx: &Fixture) -> (Vec<u8>, mastercoin_shielded::shielded::Sch
     (lock.serialize(), completed)
 }
 
-/// (7) B-1 sibling spend: an in-pool spend of pinned note 0 must
-/// NOT ban note 0 from Triptych decoy rings. Spending the unspent
-/// sibling note 1 (whose ring contains note 0 as a decoy) must
-/// still succeed, and the decoy-eligible index set must not shrink.
+/// Helper: build a transfer spending plain note `note` at `pos` in `ring`.
+fn spend_plain_tx(fx: &Fixture, note: &TestNote, ring: Vec<u32>, pos: usize, recip_seed: u8) -> Vec<u8> {
+    let ring_pts = fx.pool.ring_points().expect("ring points");
+    let recip_pk = mul_g_ct(Scalar::from_be_bytes_mod_n(&secret_bytes(recip_seed))).to_bytes();
+    let (tx, _) = prove_transfer_m2(
+        &ring_pts,
+        fx.pool_id,
+        &fx.allowed,
+        &[DecoyInputWitnessM2 {
+            ring_indices: ring,
+            secret_pos_in_ring: pos,
+            amount: note.amount,
+            asset_id: note.asset_id,
+            blinding: note.blinding,
+            note_sk: note.note_sk,
+        }],
+        &[BlindedOutputSpecM2 {
+            amount: note.amount,
+            asset_id: note.asset_id,
+            note_pk: recip_pk,
+            envelope_bytes: vec![0xEE; 16],
+            r_a: None,
+            r_v: None,
+        }],
+        &[],
+    )
+    .expect("build plain M2 transfer");
+    tx.serialize()
+}
+
+/// Helper: build an adaptor-swap lock spending plain `note` at `pos` in `ring`.
+fn lock_plain_swap(
+    fx: &Fixture,
+    note: &TestNote,
+    ring: Vec<u32>,
+    pos: usize,
+) -> (Vec<u8>, mastercoin_shielded::shielded::SchnorrProof) {
+    let ring_pts = fx.pool.ring_points().expect("ring points");
+    let t_secret = Scalar::from_be_bytes_mod_n(&secret_bytes(200));
+    let t_point = mul_g_ct(t_secret);
+    let witness = DecoyInputWitnessM2 {
+        ring_indices: ring,
+        secret_pos_in_ring: pos,
+        amount: note.amount,
+        asset_id: note.asset_id,
+        blinding: note.blinding,
+        note_sk: note.note_sk,
+    };
+    let (claim_tx, presig, _) = prove_transfer_m2_adaptor(
+        &ring_pts,
+        fx.pool_id,
+        &fx.allowed,
+        &[witness.clone()],
+        &[BlindedOutputSpecM2 {
+            amount: 10_000,
+            asset_id: 0,
+            note_pk: mul_g_ct(Scalar::from_be_bytes_mod_n(&secret_bytes(201))).to_bytes(),
+            envelope_bytes: vec![0x11; 16],
+            r_a: None,
+            r_v: None,
+        }],
+        &[],
+        t_point,
+    )
+    .expect("prove claim adaptor branch");
+    let (refund_tx, _) = prove_transfer_m2(
+        &ring_pts,
+        fx.pool_id,
+        &fx.allowed,
+        &[witness],
+        &[BlindedOutputSpecM2 {
+            amount: 10_000,
+            asset_id: 0,
+            note_pk: mul_g_ct(Scalar::from_be_bytes_mod_n(&secret_bytes(202))).to_bytes(),
+            envelope_bytes: vec![0x22; 16],
+            r_a: None,
+            r_v: None,
+        }],
+        &[],
+    )
+    .expect("prove refund branch");
+    let lock = ShieldedAdaptorLockM2::new(
+        &ring_pts,
+        t_point.to_bytes(),
+        1,
+        presig.clone(),
+        claim_tx,
+        refund_tx,
+    )
+    .expect("build adaptor lock");
+    let completed =
+        complete_adaptor_balance_sig(&presig, &t_secret.to_be_bytes(), &t_point.to_bytes())
+            .expect("complete sig");
+    (lock.serialize(), completed)
+}
+
+/// (7) B-1 sibling spend: an in-pool spend of a plain sibling note
+/// must NOT ban it (or any vault-bound decoy in its ring) from Triptych
+/// decoy rings. Spending a second plain sibling note whose ring contains
+/// both the previously spent plain note and vault-bound decoys must succeed.
 #[test]
 fn attack_pool_spent_pinned_note_must_remain_a_valid_decoy_for_sibling() {
     let mut fx = fixture(b"gate1-b1-sibling-decoy");
-    let cm0 = fx.notes[0].commitment;
+    let p0 = make_note(10_000, 81);
+    let p1 = make_note(10_000, 82);
+    let i0 = fx.pool.peg_in(p0.commitment, p0.note_pk, vec![0xAB; 16]).unwrap() as u32;
+    let i1 = fx.pool.peg_in(p1.commitment, p1.note_pk, vec![0xAB; 16]).unwrap() as u32;
     fx.pool
-        .submit_transfer_m2(&spend_tx(&fx, 0))
-        .expect("first pool spend must succeed");
+        .submit_transfer_m2(&spend_plain_tx(&fx, &p0, vec![0, 1, i0, i1], 2, 90))
+        .expect("first plain spend with vault decoys must succeed");
     assert!(
-        !fx.pool.spent_registry().spent_notes().contains(&cm0),
+        !fx.pool.spent_registry().spent_notes().contains(&p0.commitment),
         "an in-pool spend must not enter the L1-exited (ring-banned) note set"
     );
-    assert_eq!(fx.pool.unexited_note_indices(), vec![0, 1, 2, 3, 4]);
+    assert_eq!(fx.pool.unexited_note_indices(), vec![0, 1, 2, 3, 4, 5, 6]);
     fx.pool
-        .submit_transfer_m2(&spend_tx(&fx, 1))
-        .expect("sibling spend with pool-spent note 0 as decoy must succeed");
+        .submit_transfer_m2(&spend_plain_tx(&fx, &p1, vec![0, 1, i0, i1], 3, 91))
+        .expect("sibling spend with pool-spent p0 and vault decoys must succeed");
 }
 
-/// (8) B-1 epoch liveness: two queued transfers sharing a decoy
-/// ring must both settle on `flush_epoch` (the first staged spend
-/// must not poison the second one's ring).
+/// (8) B-1 epoch liveness: two queued plain transfers sharing a decoy
+/// ring (containing vault-bound decoys) must both settle on `flush_epoch`.
 #[test]
 fn attack_flush_epoch_with_shared_decoy_ring_must_not_wedge() {
     let mut fx = fixture(b"gate1-b1-flush-wedge");
+    let p0 = make_note(10_000, 83);
+    let p1 = make_note(10_000, 84);
+    let i0 = fx.pool.peg_in(p0.commitment, p0.note_pk, vec![0xAB; 16]).unwrap() as u32;
+    let i1 = fx.pool.peg_in(p1.commitment, p1.note_pk, vec![0xAB; 16]).unwrap() as u32;
     fx.pool
-        .queue_transfer_m2(&spend_tx(&fx, 0))
-        .expect("queue spend of note 0");
+        .queue_transfer_m2(&spend_plain_tx(&fx, &p0, vec![0, 1, i0, i1], 2, 92))
+        .expect("queue spend of plain p0");
     fx.pool
-        .queue_transfer_m2(&spend_tx(&fx, 1))
-        .expect("queue spend of note 1");
+        .queue_transfer_m2(&spend_plain_tx(&fx, &p1, vec![0, 1, i0, i1], 3, 93))
+        .expect("queue spend of plain p1");
     fx.pool
         .flush_epoch(None)
         .expect("flush must settle both queued spends");
-    assert_eq!(fx.pool.notes.len(), 6);
-    assert!(fx.pool.spent_registry().is_canonical_spent(&canonical_j(&fx.notes[0])));
-    assert!(fx.pool.spent_registry().is_canonical_spent(&canonical_j(&fx.notes[1])));
+    assert_eq!(fx.pool.notes.len(), 8);
+    assert!(fx.pool.spent_registry().is_canonical_spent(&canonical_j(&p0)));
+    assert!(fx.pool.spent_registry().is_canonical_spent(&canonical_j(&p1)));
     assert!(fx.pool.pending_epoch_txs.is_empty());
 }
 
-/// (9) B-1 swap theft: lock note 0 in an adaptor swap, pool-spend
-/// decoy note 1, then claim with the valid completed signature.
-/// The decoy's ordinary in-pool spend must not block the claim
-/// (that block is what let a malicious Maker keep both legs).
+/// (9) B-1 swap theft: lock plain note p0 in an adaptor swap (using
+/// vault-bound decoys + plain decoy p1), pool-spend decoy p1, then claim
+/// with the valid completed signature. The decoy's ordinary in-pool spend
+/// must not block the claim.
 #[test]
 fn attack_swap_claim_must_survive_decoy_pool_spend() {
     let mut fx = fixture(b"gate1-b1-swap-claim");
-    let (lock_bytes, completed_sig) = lock_note0_swap(&fx);
+    let p0 = make_note(10_000, 85);
+    let p1 = make_note(10_000, 86);
+    let i0 = fx.pool.peg_in(p0.commitment, p0.note_pk, vec![0xAB; 16]).unwrap() as u32;
+    let i1 = fx.pool.peg_in(p1.commitment, p1.note_pk, vec![0xAB; 16]).unwrap() as u32;
+    let (lock_bytes, completed_sig) = lock_plain_swap(&fx, &p0, vec![0, 1, i0, i1], 2);
     let swap_id = fx
         .pool
         .lock_adaptor_swap(&lock_bytes)
-        .expect("lock swap on note 0");
+        .expect("lock swap on plain p0");
     fx.pool
-        .submit_transfer_m2(&spend_tx(&fx, 1))
-        .expect("decoy note 1 pool spend");
+        .submit_transfer_m2(&spend_plain_tx(&fx, &p1, vec![0, 1, i0, i1], 3, 94))
+        .expect("decoy p1 pool spend");
     fx.pool
         .claim_adaptor_swap(&swap_id, completed_sig)
         .expect("valid taker claim must not be blocked by a decoy's pool spend");
 }
 
-/// (16) B-1 honest-Maker burn (refund side): lock note 0, let a
-/// decoy note 1 be pool-spent, advance past the refund epoch,
-/// and refund. The decoy's spend must not brick the refund
-/// (pre-fix, neither claim nor refund could ever settle).
+/// (16) B-1 honest-Maker burn (refund side): lock plain note p0, let
+/// decoy p1 be pool-spent, advance past the refund epoch, and refund.
 #[test]
 fn attack_swap_refund_must_survive_decoy_pool_spend() {
     let mut fx = fixture(b"gate1-b1-swap-refund");
-    let (lock_bytes, _completed_sig) = lock_note0_swap(&fx);
+    let p0 = make_note(10_000, 87);
+    let p1 = make_note(10_000, 88);
+    let i0 = fx.pool.peg_in(p0.commitment, p0.note_pk, vec![0xAB; 16]).unwrap() as u32;
+    let i1 = fx.pool.peg_in(p1.commitment, p1.note_pk, vec![0xAB; 16]).unwrap() as u32;
+    let (lock_bytes, _completed_sig) = lock_plain_swap(&fx, &p0, vec![0, 1, i0, i1], 2);
     let swap_id = fx
         .pool
         .lock_adaptor_swap(&lock_bytes)
-        .expect("lock swap on note 0");
+        .expect("lock swap on plain p0");
     fx.pool
-        .submit_transfer_m2(&spend_tx(&fx, 1))
-        .expect("decoy note 1 pool spend");
+        .submit_transfer_m2(&spend_plain_tx(&fx, &p1, vec![0, 1, i0, i1], 3, 95))
+        .expect("decoy p1 pool spend");
     fx.pool.flush_epoch(None).expect("advance to refund epoch 1");
     fx.pool
         .refund_adaptor_swap(&swap_id)
@@ -723,18 +862,22 @@ fn attack_vault_bind_must_not_alias_victim_commitment_or_duplicate_notes() {
     assert_eq!(fx.pool.notes.len(), 6);
 }
 
-/// (11) B-3 queued-spend rotation race: queue an in-pool spend of
-/// note 0, then rotate its vault to a new holder. Rotation must
-/// refuse while the canonical nullifier is queued, so the queued
-/// transfer can never settle behind the new holder's back.
+/// (11) B-3 queued-spend rotation race: queueing an in-pool spend of
+/// vault-bound note 0 is refused fail-closed (`VaultBoundNoteCannotSpendInPool`)
+/// so a queued spend can never race vault rotation in the first place.
 #[test]
 fn attack_rotation_must_refuse_queued_epoch_spend() {
     let mut fx = fixture(b"gate1-b3-queued-rotate");
-    fx.pool
-        .queue_transfer_m2(&spend_tx(&fx, 0))
-        .expect("queue spend of note 0");
-    let err = fx
+    let err_q = fx
         .pool
+        .queue_transfer_m2(&spend_tx(&fx, 0))
+        .expect_err("queueing a spend of an active vault-bound note must fail closed");
+    assert!(
+        err_q.contains("VaultBoundNoteCannotSpendInPool"),
+        "got: {err_q}"
+    );
+    // Rotation of the unqueued, unspent vault-bound note succeeds and retires J.
+    fx.pool
         .rotate_bound_vault(
             fx.notes[0].commitment,
             fx.outpoints[0],
@@ -743,7 +886,19 @@ fn attack_rotation_must_refuse_queued_epoch_spend() {
             sha256(b"gate1-b3-rot-pre"),
             fx.holders[0],
         )
-        .expect_err("rotation with a queued spend must be refused");
+        .expect("rotation of unspent vault-bound note must succeed");
+    // A second rotation is refused because the first retired the pin.
+    let err = fx
+        .pool
+        .rotate_bound_vault(
+            fx.notes[0].commitment,
+            Outpoint { tx_hash: sha256(b"gate1-b3-rot-vault"), vout: 0 },
+            Outpoint { tx_hash: sha256(b"gate1-b3-rot-vault-2"), vout: 0 },
+            fx.holders[2],
+            sha256(b"gate1-b3-rot-pre-2"),
+            fx.holders[1],
+        )
+        .expect_err("second rotation after retirement must be refused");
     assert!(err.contains("DoubleClaim"), "got: {err}");
 }
 
@@ -917,23 +1072,23 @@ fn attack_vault_bind_must_prove_commitment_opens_to_denomination() {
     assert_eq!(fx.pool.notes.len(), 4);
 }
 
-/// (14) Settled swap blocks L1 exit: lock note 0, claim the swap,
-/// then importing note 0's L1 exit must refuse as a double claim
-/// (the settled pool spend and the exit share the one registry).
+/// (14) Vault-bound swap lock refused fail-closed: locking a vault-bound
+/// note into an adaptor swap is refused (`VaultBoundNoteCannotSpendInPool`)
+/// so a vault-bound note cannot be swapped in-pool without atomic vault
+/// rotation.
 #[test]
 fn attack_settled_swap_spend_must_block_l1_exit() {
     let mut fx = fixture(b"gate1-swap-settle-exit");
-    let (lock_bytes, completed_sig) = lock_note0_swap(&fx);
-    let swap_id = fx.pool.lock_adaptor_swap(&lock_bytes).expect("lock swap");
-    fx.pool
-        .claim_adaptor_swap(&swap_id, completed_sig)
-        .expect("claim swap");
-    let (ev, _nf) = exit_evidence(&fx, 0);
+    let (lock_bytes, _completed_sig) = lock_note0_swap(&fx);
     let err = fx
         .pool
-        .import_confirmed_l1_exit(&ev)
-        .expect_err("L1 exit after settled swap spend must be refused");
-    assert!(err.contains("DoubleClaim"), "got: {err}");
+        .lock_adaptor_swap(&lock_bytes)
+        .expect_err("locking a vault-bound note into an adaptor swap must fail closed");
+    assert!(
+        err.contains("VaultBoundNoteCannotSpendInPool"),
+        "got: {err}"
+    );
+    assert!(fx.pool.swaps.is_empty());
 }
 
 

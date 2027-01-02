@@ -381,26 +381,33 @@ fn exit_h3_evicting_locked_swap_on_decoy_l1_exit_releases_innocent_maker_nullifi
     let operators = [pubkey_for(31), pubkey_for(32), pubkey_for(33)];
     let mut notes = Vec::new();
     let mut outpoints = Vec::new();
-    // Peg in 5 notes so Maker (note 0) has an alternative clean ring [0, 2, 3, 4] after decoy 1 exits.
+    // Peg in note 0 as a plain Maker note and notes 1..4 as vault-backed decoys so
+    // Maker can lock a swap using decoy 1 in ring [0, 1, 2, 3], then recover cleanly
+    // with ring [0, 2, 3, 4] after decoy 1 force-exits on L1.
     for i in 0..5u8 {
         let note = make_note(10_000, 0, 40 + i);
         let op = Outpoint {
             tx_hash: tagged_hash_byte(b"h3-vault:", i),
             vout: 0,
         };
-        let vault = VaultDescriptor::new(
-            VaultOuterForm::default_form(),
-            10_000,
-            pubkey_for(50 + i),
-            operators,
-            200_000,
-            tagged_hash_byte(b"h3-pre:", i),
-        )
-        .unwrap();
-        let (pin_j, pin_proof) = prove_canonical_nullifier(note.note_sk, &note.commitment);
-        let vproof = vault_value_proof(&pool_id, &op, &note, &pin_j);
-        pool.peg_in_vault_backed(note.commitment, note.note_pk, vec![0xCC; 16], op, vault, 2, pin_j, &pin_proof, &vproof)
+        if i == 0 {
+            pool.peg_in(note.commitment, note.note_pk, vec![0xCC; 16])
+                .unwrap();
+        } else {
+            let vault = VaultDescriptor::new(
+                VaultOuterForm::default_form(),
+                10_000,
+                pubkey_for(50 + i),
+                operators,
+                200_000,
+                tagged_hash_byte(b"h3-pre:", i),
+            )
             .unwrap();
+            let (pin_j, pin_proof) = prove_canonical_nullifier(note.note_sk, &note.commitment);
+            let vproof = vault_value_proof(&pool_id, &op, &note, &pin_j);
+            pool.peg_in_vault_backed(note.commitment, note.note_pk, vec![0xCC; 16], op, vault, 2, pin_j, &pin_proof, &vproof)
+                .unwrap();
+        }
         notes.push(note);
         outpoints.push(op);
     }

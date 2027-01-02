@@ -76,6 +76,11 @@ pub enum SpentError {
     /// vault rotation: the note is exit-only via the rotated
     /// vault, so the old holder's bearer key cannot pool-spend.
     NullifierRetiredByRotation,
+    /// The canonical nullifier is pinned to an active L1 force-exit
+    /// vault: in-pool spends are refused until an atomic
+    /// spend+vault-rotation primitive exists, preventing a holder
+    /// from spending in-pool and still exiting unilaterally on L1.
+    VaultBoundNoteCannotSpendInPool,
 }
 
 impl std::fmt::Display for SpentError {
@@ -344,11 +349,22 @@ impl SpentRegistry {
     pub fn is_rotation_retired(&self, nullifier_j: &[u8; 33]) -> bool {
         self.rotation_retired.contains(nullifier_j)
     }
-    /// Spent, queued, or rotation-retired: the pool admission
-    /// predicate, answered by the one registry. A retired
-    /// nullifier is not "spent" for exit purposes — the L1 exit
-    /// via the rotated vault stays open (`check_exit`) — but no
-    /// pool path may spend it again.
+    /// Whether `nullifier_j` is pinned to a vault-bound note.
+    pub fn is_vault_bound_nullifier(&self, nullifier_j: &[u8; 33]) -> bool {
+        self.note_by_nullifier.contains_key(nullifier_j)
+    }
+    /// Whether `nullifier_j` currently holds an active unsettled
+    /// adaptor-swap reservation (not permanently spent by an L1 exit
+    /// or settled spend, and not rotation-retired).
+    pub fn is_swap_reserved(&self, nullifier_j: &[u8; 33]) -> bool {
+        self.swap_reservations.contains(nullifier_j)
+            && self.canonical.contains(nullifier_j)
+            && !self.rotation_retired.contains(nullifier_j)
+    }
+    /// Spent, queued, or rotation-retired: the non-vault spent/queued
+    /// predicate consulted by vault rotation and legacy WAL replay.
+    /// Live pool admission MUST call [`Self::check_pool_nullifier`],
+    /// which additionally refuses active vault-bound pins.
     pub fn is_spent_or_queued(&self, nullifier_j: &[u8; 33]) -> bool {
         self.is_canonical_spent(nullifier_j)
             || self.is_pending(nullifier_j)
@@ -361,7 +377,9 @@ impl SpentRegistry {
 
     // --- consult-before-apply checks (typed registry reasons) ---
 
-    /// Pool path admission for one input nullifier.
+    /// Live pool path admission for one input nullifier: refuses
+    /// already-spent, rotation-retired, queued, and active
+    /// vault-bound nullifiers.
     pub fn check_pool_nullifier(&self, nullifier_j: &[u8; 33]) -> SpentResult<()> {
         if self.is_canonical_spent(nullifier_j) {
             return Err(SpentError::CanonicalNullifierSpent);
@@ -371,6 +389,24 @@ impl SpentRegistry {
         }
         if self.is_pending(nullifier_j) {
             return Err(SpentError::NullifierReserved);
+        }
+        if self.is_vault_bound_nullifier(nullifier_j) {
+            return Err(SpentError::VaultBoundNoteCannotSpendInPool);
+        }
+        Ok(())
+    }
+
+    /// Settlement-time check for an unsettled adaptor-swap input
+    /// nullifier (claim or refund): refuses unless the nullifier still
+    /// holds its active swap reservation. An L1 exit consuming the
+    /// same canonical nullifier revokes the reservation and leaves it
+    /// permanently spent in `canonical`.
+    pub fn check_swap_settlement_nullifier(&self, nullifier_j: &[u8; 33]) -> SpentResult<()> {
+        if self.is_rotation_retired(nullifier_j) {
+            return Err(SpentError::NullifierRetiredByRotation);
+        }
+        if !self.is_swap_reserved(nullifier_j) {
+            return Err(SpentError::CanonicalNullifierSpent);
         }
         Ok(())
     }
@@ -428,6 +464,9 @@ impl SpentRegistry {
         if self.is_canonical_spent(nullifier_j) {
             return Err(SpentError::CanonicalNullifierSpent);
         }
+        if self.is_pending(nullifier_j) {
+            return Err(SpentError::NullifierReserved);
+        }
         Ok(())
     }
 
@@ -453,11 +492,31 @@ impl SpentRegistry {
         Ok(())
     }
 
-    /// Record a settled pool spend. If the nullifier is pinned to
-    /// a vault-bound note, that note becomes pool-spent in the
-    /// same write — which (with `J` in `canonical`) refuses a
-    /// later L1 exit, WITHOUT banning the note from decoy rings.
+    /// Record a settled live pool spend. Refuses already-spent,
+    /// rotation-retired, and active vault-bound nullifiers.
     pub(crate) fn record_pool_spend(&mut self, nullifier_j: [u8; 33]) -> SpentResult<()> {
+        if self.is_canonical_spent(&nullifier_j) {
+            return Err(SpentError::CanonicalNullifierSpent);
+        }
+        if self.is_rotation_retired(&nullifier_j) {
+            return Err(SpentError::NullifierRetiredByRotation);
+        }
+        if self.is_vault_bound_nullifier(&nullifier_j) {
+            return Err(SpentError::VaultBoundNoteCannotSpendInPool);
+        }
+        self.canonical.insert(nullifier_j);
+        self.pending.remove(&nullifier_j);
+        Ok(())
+    }
+
+    /// Record a historical pool spend during legacy WAL replay only.
+    /// Pre-guard WALs may contain a vault-bound pool spend; replaying it
+    /// marks the pinned note in `pool_spent_notes` so any subsequent
+    /// conflicting L1 exit triggers the solvency-fault halt.
+    pub(crate) fn record_pool_spend_legacy_replay(
+        &mut self,
+        nullifier_j: [u8; 33],
+    ) -> SpentResult<()> {
         if self.is_canonical_spent(&nullifier_j) {
             return Err(SpentError::CanonicalNullifierSpent);
         }
@@ -533,28 +592,67 @@ impl SpentRegistry {
         Ok(())
     }
 
-    /// Record an adaptor-swap lock: the nullifier blocks other
-    /// spends immediately, but the pinned note is NOT exit-spent
-    /// until the swap settles.
+    /// Record a live adaptor-swap lock: refuses already-spent,
+    /// rotation-retired, pending, and active vault-bound nullifiers.
     pub(crate) fn record_swap_lock(&mut self, nullifier_j: [u8; 33]) -> SpentResult<()> {
+        self.check_pool_nullifier(&nullifier_j)?;
+        self.canonical.insert(nullifier_j);
+        self.swap_reservations.insert(nullifier_j);
+        Ok(())
+    }
+
+    /// Record a historical adaptor-swap lock during legacy WAL replay only.
+    pub(crate) fn record_swap_lock_legacy_replay(
+        &mut self,
+        nullifier_j: [u8; 33],
+    ) -> SpentResult<()> {
         if self.is_canonical_spent(&nullifier_j) {
             return Err(SpentError::CanonicalNullifierSpent);
         }
         if self.is_rotation_retired(&nullifier_j) {
             return Err(SpentError::NullifierRetiredByRotation);
         }
+        if self.is_pending(&nullifier_j) {
+            return Err(SpentError::NullifierReserved);
+        }
         self.canonical.insert(nullifier_j);
         self.swap_reservations.insert(nullifier_j);
         Ok(())
     }
 
-    /// Settle a swap (claim or refund): the spend becomes
-    /// permanent, including the pinned note's pool-spent mark
-    /// (exit-refusing, but never ring-banning).
-    pub(crate) fn settle_swap_lock(&mut self, nullifier_j: &[u8; 33]) {
+    /// Settle a swap (claim or refund): re-verifies that the nullifier
+    /// still holds an active swap reservation (rejecting any nullifier
+    /// whose reservation was revoked by a confirmed L1 exit) before
+    /// making the spend permanent.
+    pub(crate) fn settle_swap_lock(&mut self, nullifier_j: &[u8; 33]) -> SpentResult<()> {
+        self.check_swap_settlement_nullifier(nullifier_j)?;
         self.swap_reservations.remove(nullifier_j);
         if let Some(cm) = self.note_for_pinned(nullifier_j) {
             self.pool_spent_notes.insert(cm);
+        }
+        Ok(())
+    }
+
+    /// Record a verified L1 exit that conflicted with an already-settled
+    /// in-pool spend (solvency-fault belt-and-suspenders): ring-bans the
+    /// note, records the exit nullifier, and clears any residual pending
+    /// or swap reservation on the pinned canonical nullifier.
+    pub(crate) fn record_conflicting_exit_fault(
+        &mut self,
+        note_commitment: &[u8; 33],
+        exit_nullifier: [u8; 32],
+        first_vault: ([u8; 32], u32),
+    ) {
+        self.l1_exited_notes.insert(*note_commitment);
+        self.exit_nullifiers.insert(exit_nullifier);
+        self.first_spent_by
+            .entry(exit_nullifier)
+            .or_insert(first_vault);
+        if let Some(j) = self.pinned_nullifier(note_commitment) {
+            self.canonical.insert(j);
+            self.pending.remove(&j);
+            self.swap_reservations.remove(&j);
+            self.rotation_retired.remove(&j);
         }
     }
 
