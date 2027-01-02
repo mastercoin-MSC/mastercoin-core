@@ -1,10 +1,15 @@
 #include <omnicore/dex.h>
+#include <omnicore/omnicore.h>
+#include <omnicore/sp.h>
+#include <omnicore/tally.h>
 
 #include <test/util/setup_common.h>
 
 #include <boost/test/unit_test.hpp>
 
+#include <limits>
 #include <stdint.h>
+#include <string>
 
 using mastercore::calculateDExPurchase;
 
@@ -67,6 +72,51 @@ BOOST_AUTO_TEST_CASE(purchase_amount_fraction)
 BOOST_AUTO_TEST_CASE(overflow_protection)
 {
     BOOST_CHECK_EQUAL(0, calculateDExPurchase(100000000, 10000, 0));
+}
+
+
+BOOST_AUTO_TEST_CASE(calculate_desired_btc_bounds)
+{
+    using mastercore::calculateDesiredBTC;
+    const int64_t MAX = std::numeric_limits<int64_t>::max();
+    const int64_t MIN = std::numeric_limits<int64_t>::min();
+
+    BOOST_CHECK_EQUAL(25000000, calculateDesiredBTC(100000000, 50000000, 50000000));
+    BOOST_CHECK_EQUAL(0, calculateDesiredBTC(0, 100, 100));
+    BOOST_CHECK_EQUAL(0, calculateDesiredBTC(-1, 100, 100));
+    BOOST_CHECK_EQUAL(0, calculateDesiredBTC(100, 0, 100));
+    BOOST_CHECK_EQUAL(0, calculateDesiredBTC(100, -1, 100));
+    BOOST_CHECK_EQUAL(0, calculateDesiredBTC(100, MIN, 100));
+    BOOST_CHECK_EQUAL(0, calculateDesiredBTC(100, 100, 0));
+    BOOST_CHECK_EQUAL(0, calculateDesiredBTC(100, 100, -1));
+    BOOST_CHECK_EQUAL(MAX, calculateDesiredBTC(1, MAX, 2));
+    BOOST_CHECK_EQUAL(MAX, calculateDesiredBTC(100, MAX, 200));
+}
+
+BOOST_AUTO_TEST_CASE(erase_expired_accept_test_ecosystem_property)
+{
+    using namespace mastercore;
+    const uint32_t propId = TEST_ECO_PROPERTY_1; // 2147483651 > INT_MAX
+    const std::string seller = "1EraseExpiredSeller1111111111111";
+    const std::string buyer = "1EraseExpiredBuyer11111111111111";
+    const std::string key = STR_ACCEPT_ADDR_PROP_ADDR_COMBO(seller, buyer, propId);
+
+    my_accepts.erase(key);
+    const int64_t prevRes = GetTokenBalance(seller, propId, ACCEPT_RESERVE);
+    const int64_t prevBal = GetTokenBalance(seller, propId, BALANCE);
+    if (prevRes) update_tally_map(seller, propId, -prevRes, ACCEPT_RESERVE);
+    if (prevBal) update_tally_map(seller, propId, -prevBal, BALANCE);
+
+    BOOST_REQUIRE(update_tally_map(seller, propId, 500, ACCEPT_RESERVE));
+    CMPAccept accept(500, 100, 10, propId, 500, 1000, uint256());
+    my_accepts.insert(std::make_pair(key, accept));
+
+    BOOST_CHECK_EQUAL(eraseExpiredAccepts(110), 1U);
+    BOOST_CHECK_EQUAL(GetTokenBalance(seller, propId, ACCEPT_RESERVE), 0);
+    BOOST_CHECK_EQUAL(GetTokenBalance(seller, propId, BALANCE), 500);
+    BOOST_CHECK(!DEx_acceptExists(seller, propId, buyer));
+
+    BOOST_REQUIRE(update_tally_map(seller, propId, -500, BALANCE));
 }
 
 BOOST_AUTO_TEST_SUITE_END()
