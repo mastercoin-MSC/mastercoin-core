@@ -1190,7 +1190,271 @@
     recompute();
   }
 
+  const LAUNCH_CHAINS = {
+    1: { name: "Ethereum Mainnet", short: "Eth", explorer: "https://etherscan.io" },
+    10: { name: "Optimism", short: "OP", explorer: "https://optimistic.etherscan.io" },
+    42161: { name: "Arbitrum One", short: "Arb", explorer: "https://arbiscan.io" },
+    8453: { name: "Base", short: "Base", explorer: "https://basescan.org" },
+  };
+
+  const CANONICAL_LAUNCH_TOKENS = {
+    "1:usdc": { contract: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", decimals: 6 },
+    "1:usdt": { contract: "0xdac17f958d2ee523a2206206994597c13d831ec7", decimals: 6 },
+    "1:eurc": { contract: "0x1abaea1f7c830bd89acc67ec4af516284b1bc33c", decimals: 6 },
+    "1:paxg": { contract: "0x45804880de22913dafe09f4980848ece6ecbaf78", decimals: 18 },
+    "1:xaut": { contract: "0x68749665ff8d2d112fa859aa293f07a622782f38", decimals: 6 },
+    "10:usdc": { contract: "0x0b2c639c533813f4aa9d7837caf62653d097ff85", decimals: 6 },
+    "10:usdt": { contract: "0x94b008aa00579c1307b0ef2c499ad98a8ce58e58", decimals: 6 },
+    "42161:usdc": { contract: "0xaf88d065e77c8cc2239327c5edb3a432268e5831", decimals: 6 },
+    "42161:usdt": { contract: "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9", decimals: 6 },
+    "8453:usdc": { contract: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", decimals: 6 },
+    "8453:usdt": { contract: "0xfde4c96c8593536e31f229ea8f37b2ada2699bb2", decimals: 6 },
+    "8453:eurc": { contract: "0x60a3e35cc302bfa44cb288bc5a4f316fdb1adb42", decimals: 6 },
+  };
+
+  const FORBIDDEN_TRADEMARK_LABELS = new Set([
+    "usdc",
+    "usdt",
+    "usd coin",
+    "tether",
+    "usdcx",
+    "eurc",
+    "euro coin",
+    "paxg",
+    "pax gold",
+    "paxos gold",
+    "xaut",
+    "tether gold",
+  ]);
+
+  const LAUNCH_MODEL_META = {
+    evm_usdc_backed: {
+      asset: "usdc",
+      unit: "mUSD",
+      badge: "Proxy Dollar — Circle EVM Freeze Risk",
+      freeze: "Circle holds a global EVM blacklist/freeze switch over USDC; freezing the reserve vault freezes backing even inside an immutable contract. Holders also assume wrapper/bridge custody or smart-contract risk.",
+      shield: "Shielding into smsc1/msc1 hides Mastercoin senders, recipients, and transfer amounts inside Plonky3 STARKs (and blocks L1 Type 185 freezes on internal transfers), but does NOT remove Circle's upstream freeze power over the EVM vault or hide Shield/Unshield edge amounts.",
+    },
+    evm_usdt_backed: {
+      asset: "usdt",
+      unit: "mUSD",
+      badge: "Proxy Dollar — Tether EVM Freeze Risk",
+      freeze: "Tether holds a global EVM blacklist/freeze switch over USDT; freezing the reserve vault freezes backing even inside an immutable contract. Holders also assume wrapper/bridge custody or smart-contract risk.",
+      shield: "Shielding into smsc1/msc1 hides Mastercoin senders, recipients, and transfer amounts inside Plonky3 STARKs (and blocks L1 Type 185 freezes on internal transfers), but does NOT remove Tether's upstream freeze power over the EVM vault or hide Shield/Unshield edge amounts.",
+    },
+    evm_eurc_backed: {
+      asset: "eurc",
+      unit: "mEUR",
+      badge: "Proxy Euro — Circle EURC Freeze Risk",
+      freeze: "Circle holds a global EVM blacklist/freeze switch over EURC; freezing the reserve vault freezes Euro backing even inside an immutable contract. Holders also assume wrapper/bridge custody or smart-contract risk.",
+      shield: "Shielding into smsc1/msc1 hides Mastercoin senders, recipients, and transfer amounts inside Plonky3 STARKs (and blocks L1 Type 185 freezes on internal transfers), but does NOT remove Circle's upstream freeze power over the EVM EURC vault or hide Shield/Unshield edge amounts.",
+    },
+    evm_paxg_backed: {
+      asset: "paxg",
+      unit: "mXAU",
+      badge: "Proxy Gold — Paxos PAXG Freeze & Vault Risk",
+      freeze: "Paxos holds a global EVM freeze/wipe switch over PAXG and custodies the underlying London Good Delivery gold bars; freezing the reserve vault freezes backing even inside an immutable contract. Holders also assume wrapper/bridge custody or smart-contract risk.",
+      shield: "Shielding into smsc1/msc1 hides Mastercoin senders, recipients, and transfer amounts inside Plonky3 STARKs (and blocks L1 Type 185 freezes on internal transfers), but does NOT remove Paxos's upstream freeze power over the EVM PAXG vault or hide Shield/Unshield edge amounts.",
+    },
+    evm_xaut_backed: {
+      asset: "xaut",
+      unit: "mXAU",
+      badge: "Proxy Gold — Tether XAUt Freeze & Vault Risk",
+      freeze: "Tether Gold holds a global EVM freeze/blacklist switch over XAUt and custodies the underlying Swiss gold bars; freezing the reserve vault freezes backing even inside an immutable contract. Holders also assume wrapper/bridge custody or smart-contract risk.",
+      shield: "Shielding into smsc1/msc1 hides Mastercoin senders, recipients, and transfer amounts inside Plonky3 STARKs (and blocks L1 Type 185 freezes on internal transfers), but does NOT remove Tether's upstream freeze power over the EVM XAUt vault or hide Shield/Unshield edge amounts.",
+    },
+    bank_custody_usd: {
+      asset: null,
+      unit: "mUSD",
+      badge: "Bank/T-Bill Custody — Off-Chain Freeze & Audit Risk",
+      freeze: "Off-chain bank deposits and T-bills carry custodian insolvency, legal seizure, and issuer+auditor collusion risk. Bitcoin L1 cannot inspect bank vaults directly.",
+      shield: "Shielding into smsc1/msc1 hides Mastercoin senders, recipients, and internal transfer amounts inside Plonky3 STARKs (blocking L1 Type 185 freezes on internal transfers), while transparent Shield/Unshield edges obey L1 freeze rules.",
+    },
+  };
+
+  function shQuote(s) {
+    return `'${String(s).replace(/'/g, "'\"'\"'")}'`;
+  }
+
+  function initPegLaunchGenerator() {
+    const form = document.getElementById("peg-launch-form");
+    const out = document.getElementById("peg-launch-out");
+    if (!form || !out) return;
+
+    const modelEl = document.getElementById("launch-model");
+    const chainEl = document.getElementById("launch-chain");
+    const vaultKindEl = document.getElementById("launch-vault-kind");
+    const labelEl = document.getElementById("launch-label");
+
+    function suggestLabel() {
+      const m = LAUNCH_MODEL_META[modelEl?.value];
+      const cid = Number(chainEl?.value || 42161);
+      const cm = LAUNCH_CHAINS[cid] || { short: "EVM" };
+      if (!m || !labelEl) return;
+      if (m.asset === null) {
+        labelEl.value = "mUSD (Bank PoR)";
+      } else {
+        const suffix = vaultKindEl?.value === "circle_xreserve" ? `${m.asset.toUpperCase()}x` : m.asset.toUpperCase();
+        labelEl.value = `${m.unit} (${cm.short} ${suffix}-backed)`;
+      }
+    }
+
+    if (modelEl && chainEl && vaultKindEl) {
+      modelEl.addEventListener("change", () => {
+        const m = LAUNCH_MODEL_META[modelEl.value];
+        if (m && m.asset === "eurc" && chainEl.value !== "1" && chainEl.value !== "8453") {
+          chainEl.value = "8453";
+        } else if (m && (m.asset === "paxg" || m.asset === "xaut")) {
+          chainEl.value = "1";
+        }
+        if (vaultKindEl.value === "circle_xreserve" && modelEl.value !== "evm_usdc_backed" && modelEl.value !== "evm_eurc_backed") {
+          vaultKindEl.value = "multisig";
+        }
+        suggestLabel();
+      });
+      chainEl.addEventListener("change", suggestLabel);
+      vaultKindEl.addEventListener("change", suggestLabel);
+    }
+
+    function renderLaunchKit(ev) {
+      if (ev) ev.preventDefault();
+      const net = String(document.getElementById("launch-network")?.value || "signet").trim();
+      const model = String(modelEl?.value || "evm_usdc_backed").trim();
+      const cid = Number(chainEl?.value || 42161);
+      const vkind = String(vaultKindEl?.value || "multisig").trim();
+      const vaultRaw = String(document.getElementById("launch-vault-addr")?.value || "").trim().toLowerCase();
+      const propRaw = String(document.getElementById("launch-prop-id")?.value || "").trim();
+      const label = String(labelEl?.value || "").trim();
+      const l1Freeze = String(document.getElementById("launch-l1-freeze")?.value || "true") === "true";
+
+      const meta = LAUNCH_MODEL_META[model];
+      if (!meta) {
+        out.innerHTML = `<div class="status-card error"><strong>Unsupported backing model.</strong></div>`;
+        return;
+      }
+      if (!/^[1-9][0-9]*$/.test(propRaw)) {
+        out.innerHTML = `<div class="status-card error"><strong>Invalid Property ID:</strong> enter a positive integer (&ge; 1).</div>`;
+        return;
+      }
+      const propId = Number(propRaw);
+      if (!label || label.length > 64 || !/^[\x20-\x7e]+$/.test(label) || /["\\]/.test(label)) {
+        out.innerHTML = `<div class="status-card error"><strong>Invalid token label:</strong> use 1&ndash;64 printable ASCII characters without quotes or backslashes.</div>`;
+        return;
+      }
+      if (meta.asset && FORBIDDEN_TRADEMARK_LABELS.has(label.toLowerCase())) {
+        out.innerHTML = `<div class="status-card error"><strong>Anti-impersonation guard:</strong> bare trademark labels (USDC, USDT, EURC, PAXG, XAUt, USDCx) are refused. Use a transparent label like <code>${escapeHtml(meta.unit)} (${escapeHtml((LAUNCH_CHAINS[cid] || { short: "EVM" }).short)} ${escapeHtml(meta.asset.toUpperCase())}-backed)</code>.</div>`;
+        return;
+      }
+
+      let evmReserve = null;
+      let evmPreview = null;
+      if (meta.asset) {
+        if (!/^0x[0-9a-f]{40}$/.test(vaultRaw) || /^0x0{40}$/.test(vaultRaw)) {
+          out.innerHTML = `<div class="status-card error"><strong>Invalid EVM vault address:</strong> enter a non-zero <code>0x</code> + 40 hex address.</div>`;
+          return;
+        }
+        if (vkind === "circle_xreserve" && model !== "evm_usdc_backed" && model !== "evm_eurc_backed") {
+          out.innerHTML = `<div class="status-card error"><strong>Invalid vault kind:</strong> <code>circle_xreserve</code> is only valid for Circle-issued assets (<code>evm_usdc_backed</code> or <code>evm_eurc_backed</code>).</div>`;
+          return;
+        }
+        const tok = CANONICAL_LAUNCH_TOKENS[`${cid}:${meta.asset}`];
+        if (!tok) {
+          out.innerHTML = `<div class="status-card error"><strong>Unsupported canonical pair:</strong> no pinned canonical ${escapeHtml(meta.asset.toUpperCase())} contract on chain #${escapeHtml(cid)}. Switch to a canonical chain (e.g. Ethereum/Base for EURC; Ethereum for PAXG/XAUt).</div>`;
+          return;
+        }
+        const cm = LAUNCH_CHAINS[cid];
+        evmReserve = {
+          chain_id: cid,
+          asset: meta.asset,
+          token_contract: tok.contract,
+          canonical_token_pinned: true,
+          token_decimals: tok.decimals,
+          vault_address: vaultRaw,
+          vault_kind: vkind,
+          snapshot_block: null,
+          snapshot_balance_raw: null,
+        };
+        evmPreview = {
+          chain_id: cid,
+          chain_name: cm.name,
+          asset: meta.asset,
+          token_contract: tok.contract,
+          canonical_token_pinned: true,
+          vault_address: vaultRaw,
+          vault_explorer_url: `${cm.explorer}/token/${tok.contract}?a=${vaultRaw}`,
+          live_check: { status: "preview" },
+        };
+      }
+
+      const reportObj = {
+        schema: "mcpr1_reserve_report_v1",
+        network_tag: net,
+        property_id: propId,
+        token_label: label,
+        backing_model: model,
+        l1_freeze_enabled: l1Freeze,
+        evm_reserve: evmReserve,
+      };
+      const canonJson = JSON.stringify(reportObj);
+      const discPreview = {
+        backing_model: model,
+        trust_tier_badge: meta.badge,
+        upstream_freeze_risk: true,
+        freeze_risk_summary: meta.freeze,
+        shielding_note: meta.shield,
+        evm_reserve: evmPreview,
+      };
+
+      const changePlaceholder = net === "mainnet" ? "<your_bc1q_address>" : "<your_tb1q_address>";
+      const shieldPrefix = net === "mainnet" ? "msc1..." : "smsc1...";
+      const evmFlags = meta.asset
+        ? ` \\\n  --evm-chain-id ${cid} --evm-vault ${vaultRaw} --evm-vault-kind ${vkind}`
+        : "";
+      const cliRecipe = [
+        `# 1. Emit canonical reserve_report.json (hashed into MCPR1 report_sha256)`,
+        `./rust/target/release/mastercoin-issuer reserve-report \\`,
+        `  --backing-model ${model} --network-tag ${net} --property ${propId} \\`,
+        `  --token-label ${shQuote(label)} --l1-freeze-enabled ${l1Freeze}${evmFlags} \\`,
+        `  --out reserve_report.json`,
+        ``,
+        `# 2. Dual-sign MC_ISSUER_POR_V1 attestation (issuer + independent auditor)`,
+        `./rust/target/release/mastercoin-issuer por-sign \\`,
+        `  --network-tag ${net} --property ${propId} --epoch 1 \\`,
+        `  --l1-circulating 10000000000000 --offchain-reserves 10500000000000 \\`,
+        `  --issuer-wif-file issuer.wif --auditor-wif-file auditor.wif \\`,
+        `  --report-file reserve_report.json \\`,
+        `  --timestamp "$(date +%s)" --expiry "$(($(date +%s) + 2592000))" > por_epoch1.json`,
+        ``,
+        `# 3. Verify offline & anchor the 72-byte MCPR1 commitment on Bitcoin L1`,
+        `./rust/target/release/mastercoin-issuer por-verify \\`,
+        `  --issuer-pubkey "<issuer_xonly_64hex>" --auditor-pubkey "<auditor_xonly_64hex>" \\`,
+        `  --network-tag ${net} --attestation-file por_epoch1.json --report-file reserve_report.json`,
+        `./rust/target/release/mastercoin-issuer anchor-por \\`,
+        `  --issuer-pubkey "<issuer_xonly_64hex>" --auditor-pubkey "<auditor_xonly_64hex>" \\`,
+        `  --network-tag ${net} --attestation-file por_epoch1.json --report-file reserve_report.json \\`,
+        `  --utxo "<txid>:<vout>:<sats>:p2wpkh:@issuer.wif" --change "${changePlaceholder}" --rate 2`,
+        ``,
+        `# 4. Private peer-to-peer transfers (${shieldPrefix} Plonky3 STARK shielded pool; live on Signet today)`,
+        `#    Shield property #${propId} -> send privately to recipient ${shieldPrefix} -> Unshield anytime`,
+        `#    (See doc/mastercoin/PEGGED-CURRENCIES-GUIDE.md for mastercoin-private-sender & mastercoin-swap makers)`,
+      ].join("\n");
+
+      out.innerHTML = `
+        ${renderRiskDisclosureBanner(discPreview, evmPreview, null)}
+        <div class="kv-key table-heading mt-sm">Canonical <code>reserve_report.json</code> (100% deterministic)</div>
+        <div class="hash-bar"><span>${escapeHtml(canonJson)}</span>${copyBtn(canonJson, "Copy JSON")}</div>
+        <div class="kv-key table-heading mt-md">4-Step Launch, Anchor &amp; Private-Send CLI Recipe ${copyBtn(cliRecipe, "Copy CLI Script")}</div>
+        <pre class="code-block code-block-rounded">${escapeHtml(cliRecipe)}</pre>
+      `;
+    }
+
+    form.addEventListener("submit", renderLaunchKit);
+    renderLaunchKit();
+  }
+
   function initProxyPorVerifier() {
+    initPegLaunchGenerator();
+
     const evmForm = document.getElementById("evm-check-form");
     const evmOut = document.getElementById("evm-check-out");
     if (evmForm && evmOut) {
@@ -1200,6 +1464,10 @@
         const asset = String(document.getElementById("evm-asset")?.value || "").trim().toLowerCase();
         const vault = String(document.getElementById("evm-vault-addr")?.value || "").trim();
         const propRaw = String(document.getElementById("evm-prop-id")?.value || "").trim();
+        if (!CANONICAL_LAUNCH_TOKENS[`${chainId}:${asset}`]) {
+          evmOut.innerHTML = `<div class="status-card error"><strong>Unsupported canonical pair:</strong> no pinned canonical ${escapeHtml(asset.toUpperCase())} contract on chain #${escapeHtml(chainId)} (EURC is pinned on Ethereum/Base; PAXG and XAUt are pinned on Ethereum).</div>`;
+          return;
+        }
         if (!/^0x[0-9a-fA-F]{40}$/.test(vault) || /^0x0{40}$/i.test(vault)) {
           evmOut.innerHTML = `<div class="status-card error"><strong>Invalid vault address:</strong> enter a non-zero 0x + 40 hex EVM address.</div>`;
           return;

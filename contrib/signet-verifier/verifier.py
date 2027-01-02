@@ -1224,6 +1224,12 @@ CANONICAL_EVM_CHAINS = {
         "default_rpc": "https://ethereum-rpc.publicnode.com",
         "testnet": False,
     },
+    10: {
+        "name": "Optimism",
+        "explorer": "https://optimistic.etherscan.io",
+        "default_rpc": "https://optimism-rpc.publicnode.com",
+        "testnet": False,
+    },
     42161: {
         "name": "Arbitrum One",
         "explorer": "https://arbiscan.io",
@@ -1239,6 +1245,12 @@ CANONICAL_EVM_CHAINS = {
     11155111: {
         "name": "Ethereum Sepolia (Testnet)",
         "explorer": "https://sepolia.etherscan.io",
+        "default_rpc": "",
+        "testnet": True,
+    },
+    11155420: {
+        "name": "OP Sepolia (Testnet)",
+        "explorer": "https://sepolia-optimism.etherscan.io",
         "default_rpc": "",
         "testnet": True,
     },
@@ -1259,13 +1271,40 @@ CANONICAL_EVM_CHAINS = {
 CANONICAL_EVM_TOKENS = {
     (1, "usdt"): ("0xdac17f958d2ee523a2206206994597c13d831ec7", 6),
     (1, "usdc"): ("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", 6),
+    (1, "eurc"): ("0x1abaea1f7c830bd89acc67ec4af516284b1bc33c", 6),
+    (1, "paxg"): ("0x45804880de22913dafe09f4980848ece6ecbaf78", 18),
+    (1, "xaut"): ("0x68749665ff8d2d112fa859aa293f07a622782f38", 6),
+    (10, "usdt"): ("0x94b008aa00579c1307b0ef2c499ad98a8ce58e58", 6),
+    (10, "usdc"): ("0x0b2c639c533813f4aa9d7837caf62653d097ff85", 6),
     (42161, "usdt"): ("0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9", 6),
     (42161, "usdc"): ("0xaf88d065e77c8cc2239327c5edb3a432268e5831", 6),
     (8453, "usdt"): ("0xfde4c96c8593536e31f229ea8f37b2ada2699bb2", 6),
     (8453, "usdc"): ("0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", 6),
+    (8453, "eurc"): ("0x60a3e35cc302bfa44cb288bc5a4f316fdb1adb42", 6),
 }
 
-_FORBIDDEN_PROXY_LABELS = frozenset(("usdc", "usdt", "usd coin", "tether"))
+_EVM_MODEL_ASSET = {
+    "evm_usdc_backed": "usdc",
+    "evm_usdt_backed": "usdt",
+    "evm_eurc_backed": "eurc",
+    "evm_paxg_backed": "paxg",
+    "evm_xaut_backed": "xaut",
+}
+
+_FORBIDDEN_PROXY_LABELS = frozenset((
+    "usdc",
+    "usdt",
+    "usd coin",
+    "tether",
+    "usdcx",
+    "eurc",
+    "euro coin",
+    "paxg",
+    "pax gold",
+    "paxos gold",
+    "xaut",
+    "tether gold",
+))
 _EVM_BAL_CACHE = {}
 _EVM_CACHE_LOCK = threading.Lock()
 _EVM_CACHE_TTL_S = 60
@@ -1435,10 +1474,18 @@ def validate_reserve_report_obj(obj):
     ):
         raise ValueError("token_label must be 1..=64 printable ASCII chars without quotes/backslashes")
     model = obj["backing_model"]
-    if model not in ("bank_custody_usd", "evm_usdc_backed", "evm_usdt_backed", "bankless_mbtc_bond"):
+    if model not in (
+        "bank_custody_usd",
+        "evm_usdc_backed",
+        "evm_usdt_backed",
+        "evm_eurc_backed",
+        "evm_paxg_backed",
+        "evm_xaut_backed",
+        "bankless_mbtc_bond",
+    ):
         raise ValueError("unsupported backing_model")
-    if model in ("evm_usdc_backed", "evm_usdt_backed") and label.strip().lower() in _FORBIDDEN_PROXY_LABELS:
-        raise ValueError("proxy dollar token_label must not impersonate native USDC/USDT/Tether")
+    if model in _EVM_MODEL_ASSET and label.strip().lower() in _FORBIDDEN_PROXY_LABELS:
+        raise ValueError("proxy token_label must not impersonate native Circle/Tether/Paxos tokens")
     l1_freeze = obj["l1_freeze_enabled"]
     if not isinstance(l1_freeze, bool):
         raise ValueError("l1_freeze_enabled must be boolean")
@@ -1447,7 +1494,7 @@ def validate_reserve_report_obj(obj):
 
     evm_in = obj["evm_reserve"]
     evm_norm = None
-    if model in ("evm_usdc_backed", "evm_usdt_backed"):
+    if model in _EVM_MODEL_ASSET:
         if not isinstance(evm_in, dict):
             raise ValueError("evm_reserve object is required for EVM-backed models")
         ekeys = (
@@ -1461,7 +1508,7 @@ def validate_reserve_report_obj(obj):
             raise ValueError("unsupported evm_reserve.chain_id")
         if net == "mainnet" and CANONICAL_EVM_CHAINS[cid]["testnet"]:
             raise ValueError("mainnet reserve report refuses testnet EVM chain_id")
-        expected_asset = "usdc" if model == "evm_usdc_backed" else "usdt"
+        expected_asset = _EVM_MODEL_ASSET[model]
         asset = evm_in["asset"]
         if asset != expected_asset:
             raise ValueError("evm_reserve.asset does not match backing_model")
@@ -1479,13 +1526,15 @@ def validate_reserve_report_obj(obj):
             if pinned and (tok != canon[0] or dec != canon[1]):
                 raise ValueError("evm_reserve token_contract/decimals do not match pinned canonical token")
         elif pinned:
-            raise ValueError("testnet EVM chain cannot set canonical_token_pinned=true")
+            raise ValueError("no canonical pinned token for this EVM chain/asset pair")
         vault = evm_in["vault_address"]
         if not isinstance(vault, str) or not EVM_ADDR_RE.match(vault) or vault != vault.lower() or vault == EVM_ZERO_ADDR:
             raise ValueError("evm_reserve.vault_address must be lowercase non-zero 0x address")
         vkind = evm_in["vault_kind"]
-        if vkind not in ("multisig", "immutable_contract", "eoa_custodian"):
+        if vkind not in ("multisig", "immutable_contract", "circle_xreserve", "eoa_custodian"):
             raise ValueError("invalid evm_reserve.vault_kind")
+        if vkind == "circle_xreserve" and model not in ("evm_usdc_backed", "evm_eurc_backed"):
+            raise ValueError("vault_kind 'circle_xreserve' is only valid for Circle-issued assets (evm_usdc_backed or evm_eurc_backed)")
         sblk = evm_in["snapshot_block"]
         if sblk is not None and (not isinstance(sblk, int) or isinstance(sblk, bool) or sblk < 0):
             raise ValueError("evm_reserve.snapshot_block must be uint or null")
@@ -1529,7 +1578,7 @@ def build_backing_disclosure(report_obj, live_l1_supply_raw=None, evm_check=None
             "trust_tier_badge": "Undisclosed Off-Chain Custody (Verify Report)",
             "upstream_freeze_risk": True,
             "custody_model": "Undisclosed Reserve Model (bare 72-byte MCPR1 digest)",
-            "freeze_risk_summary": "No reserve_report.json disclosure is attached to this anchor. Holders must inspect the published reserve report and dual BIP-340 auditor attestation to determine whether funds rely on a bank, Circle/Tether EVM vault, or bankless mBTC bond.",
+            "freeze_risk_summary": "No reserve_report.json disclosure is attached to this anchor. Holders must inspect the published reserve report and dual BIP-340 auditor attestation to determine whether funds rely on a bank, EVM vault, or bankless mBTC bond.",
             "shielding_note": "Shielding into smsc1/msc1 hides Mastercoin senders, recipients, and internal amounts inside Plonky3 STARKs, but cannot remove upstream issuer/custodian freeze power over the backing reserve.",
             "l1_freeze_enabled": None,
             "token_label": None,
@@ -1548,6 +1597,24 @@ def build_backing_disclosure(report_obj, live_l1_supply_raw=None, evm_check=None
         custody = "EVM USDT Vault Proxy (Custodial/Contract Wrapper)"
         freeze_sum = "Tether holds a global EVM blacklist/freeze switch over USDT; freezing the reserve vault freezes backing even inside an immutable contract. Holders also assume wrapper/bridge custody or smart-contract risk."
         shield_note = "Shielding into smsc1/msc1 hides Mastercoin senders, recipients, and transfer amounts inside Plonky3 STARKs (and blocks L1 Type 185 freezes on internal transfers), but does NOT remove Tether's upstream freeze power over the EVM vault or hide Shield/Unshield edge amounts."
+        freeze_risk = True
+    elif model == "evm_eurc_backed":
+        badge = "Proxy Euro — Circle EURC Freeze Risk"
+        custody = "EVM EURC Euro Vault Proxy (Custodial/Contract Wrapper)"
+        freeze_sum = "Circle holds a global EVM blacklist/freeze switch over EURC; freezing the reserve vault freezes Euro backing even inside an immutable contract. Holders also assume wrapper/bridge custody or smart-contract risk."
+        shield_note = "Shielding into smsc1/msc1 hides Mastercoin senders, recipients, and transfer amounts inside Plonky3 STARKs (and blocks L1 Type 185 freezes on internal transfers), but does NOT remove Circle's upstream freeze power over the EVM EURC vault or hide Shield/Unshield edge amounts."
+        freeze_risk = True
+    elif model == "evm_paxg_backed":
+        badge = "Proxy Gold — Paxos PAXG Freeze & Vault Risk"
+        custody = "EVM PAXG Gold Vault Proxy (Custodial/Contract Wrapper)"
+        freeze_sum = "Paxos holds a global EVM freeze/wipe switch over PAXG and custodies the underlying London Good Delivery gold bars; freezing the reserve vault freezes backing even inside an immutable contract. Holders also assume wrapper/bridge custody or smart-contract risk."
+        shield_note = "Shielding into smsc1/msc1 hides Mastercoin senders, recipients, and transfer amounts inside Plonky3 STARKs (and blocks L1 Type 185 freezes on internal transfers), but does NOT remove Paxos's upstream freeze power over the EVM PAXG vault or hide Shield/Unshield edge amounts."
+        freeze_risk = True
+    elif model == "evm_xaut_backed":
+        badge = "Proxy Gold — Tether XAUt Freeze & Vault Risk"
+        custody = "EVM XAUt Gold Vault Proxy (Custodial/Contract Wrapper)"
+        freeze_sum = "Tether Gold holds a global EVM freeze/blacklist switch over XAUt and custodies the underlying Swiss gold bars; freezing the reserve vault freezes backing even inside an immutable contract. Holders also assume wrapper/bridge custody or smart-contract risk."
+        shield_note = "Shielding into smsc1/msc1 hides Mastercoin senders, recipients, and transfer amounts inside Plonky3 STARKs (and blocks L1 Type 185 freezes on internal transfers), but does NOT remove Tether's upstream freeze power over the EVM XAUt vault or hide Shield/Unshield edge amounts."
         freeze_risk = True
     elif model == "bank_custody_usd":
         badge = "Bank/T-Bill Custody — Off-Chain Freeze & Audit Risk"
@@ -1632,12 +1699,14 @@ def load_por_disclosures():
 
 
 def evm_reserve_report(chain_id, asset, vault, prop_id=None):
-    """Public live check for a canonical EVM USDC/USDT vault vs optional Mastercoin L1 property supply."""
-    if chain_id not in (1, 42161, 8453):
-        return 400, {"error": "chain_id must be 1 (Ethereum), 42161 (Arbitrum One), or 8453 (Base)"}
+    """Public live check for a canonical EVM USDC/USDT/EURC/PAXG/XAUT vault vs optional Mastercoin L1 property supply."""
+    if chain_id not in (1, 10, 42161, 8453):
+        return 400, {"error": "chain_id must be 1 (Ethereum), 10 (Optimism), 42161 (Arbitrum One), or 8453 (Base)"}
     asset_l = str(asset or "").lower()
-    if asset_l not in ("usdc", "usdt"):
-        return 400, {"error": "asset must be usdc or usdt"}
+    if asset_l not in ("usdc", "usdt", "eurc", "paxg", "xaut"):
+        return 400, {"error": "asset must be usdc, usdt, eurc, paxg, or xaut"}
+    if (chain_id, asset_l) not in CANONICAL_EVM_TOKENS:
+        return 400, {"error": "no canonical pinned %s contract on chain %d" % (asset_l.upper(), chain_id)}
     vault_l = str(vault or "").lower()
     if not EVM_ADDR_RE.match(vault_l) or vault_l == EVM_ZERO_ADDR:
         return 400, {"error": "vault must be a non-zero 0x + 40 hex EVM address"}
@@ -1661,11 +1730,12 @@ def evm_reserve_report(chain_id, asset, vault, prop_id=None):
         except Exception:
             pass
 
+    unit_prefix = "mEUR" if asset_l == "eurc" else ("mXAU" if asset_l in ("paxg", "xaut") else "mUSD")
     synth_report = {
         "schema": RESERVE_REPORT_SCHEMA,
         "network_tag": "signet",
         "property_id": prop_id or 1,
-        "token_label": "mUSD (EVM %s-backed)" % asset_l.upper(),
+        "token_label": "%s (EVM %s-backed)" % (unit_prefix, asset_l.upper()),
         "backing_model": "evm_%s_backed" % asset_l,
         "l1_freeze_enabled": None,
         "evm_reserve": {

@@ -733,6 +733,69 @@ class TestSignetVerifierAllTypesDecode(unittest.TestCase):
         self.assertFalse(res_tamper["report_sha_matches"])
         self.assertFalse(res_tamper["dual_sig_verified"])
 
+    def test_multicurrency_optimism_eurc_paxg_xaut_and_circle_xreserve(self) -> None:
+        import os
+        from unittest import mock
+
+        # 1. Optimism USDC with circle_xreserve passes and matches canonical contract
+        op_rep = {
+            "schema": "mcpr1_reserve_report_v1",
+            "network_tag": "mainnet",
+            "property_id": 21,
+            "token_label": "mUSD (OP USDCx-backed)",
+            "backing_model": "evm_usdc_backed",
+            "l1_freeze_enabled": True,
+            "evm_reserve": {
+                "chain_id": 10,
+                "asset": "usdc",
+                "token_contract": "0x0b2c639c533813f4aa9d7837caf62653d097ff85",
+                "canonical_token_pinned": True,
+                "token_decimals": 6,
+                "vault_address": "0x" + "22" * 20,
+                "vault_kind": "circle_xreserve",
+                "snapshot_block": None,
+                "snapshot_balance_raw": None,
+            },
+        }
+        norm_op, _, _ = self.v.validate_reserve_report_obj(op_rep)
+        self.assertEqual(norm_op["evm_reserve"]["vault_kind"], "circle_xreserve")
+
+        # 2. circle_xreserve refused for USDT and PAXG
+        bad_xr = dict(op_rep)
+        bad_xr["backing_model"] = "evm_usdt_backed"
+        bad_xr["evm_reserve"] = dict(op_rep["evm_reserve"], asset="usdt", token_contract="0x94b008aa00579c1307b0ef2c499ad98a8ce58e58")
+        with self.assertRaises(ValueError):
+            self.v.validate_reserve_report_obj(bad_xr)
+
+        # 3. Bare EURC / PAXG / XAUT / USDCx labels rejected
+        for bad_label in ("EURC", "PAXG", "XAUt", "USDCx", "Tether Gold"):
+            bad = dict(op_rep, token_label=bad_label)
+            with self.assertRaises(ValueError):
+                self.v.validate_reserve_report_obj(bad)
+
+        # 4. Unsupported canonical pair (EURC on Arbitrum 42161) returns HTTP 400
+        code_unsup, _ = self.v.evm_reserve_report(42161, "eurc", "0x" + "33" * 20)
+        self.assertEqual(code_unsup, 400)
+
+        # 5. Live PAXG (18 decimals) on Ethereum floors to 8-decimal Mastercoin willets
+        #    1.234567899999999999 PAXG -> 123456789 willets (1.23456789, never rounded up!)
+        paxg_raw = 1_234_567_899_999_999_999
+        paxg_hex = "0x" + f"{paxg_raw:064x}"
+        with mock.patch.dict(os.environ, {"SIGNET_EVM_RPC_1": "https://example.invalid/eth"}), \
+             mock.patch.object(self.v, "_evm_jsonrpc_post", side_effect=[paxg_hex, "0x14f9000"]):
+            with self.v._EVM_CACHE_LOCK:
+                self.v._EVM_BAL_CACHE.clear()
+            code_p, body_p = self.v.evm_reserve_report(1, "paxg", "0x" + "44" * 20)
+        self.assertEqual(code_p, 200)
+        self.assertEqual(body_p["evm_reserve"]["live_check"]["willets"], 123_456_789)
+        self.assertIn("Paxos", body_p["backing_disclosure"]["freeze_risk_summary"])
+
+        # 6. Base EURC and Optimism USDC endpoints succeed cleanly
+        for cid, asset, expected_word in ((8453, "eurc", "EURC"), (10, "usdc", "Circle"), (1, "xaut", "Tether Gold")):
+            code_m, body_m = self.v.evm_reserve_report(cid, asset, "0x" + "55" * 20)
+            self.assertEqual(code_m, 200)
+            self.assertIn(expected_word, body_m["backing_disclosure"]["freeze_risk_summary"])
+
 
 class TestFaucetAndFaviconHtml(unittest.TestCase):
     @classmethod

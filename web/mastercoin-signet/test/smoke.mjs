@@ -110,4 +110,28 @@ assert.match(js, /\/evm-reserve\//, "Missing /evm-reserve/ endpoint in app.js");
 assert.match(js, /\/por\/inspect/, "Missing /por/inspect endpoint in app.js");
 assert.match(js, /Undercollateralized EVM Reserve Vault/, "Missing undercollateralized EVM vault badge in app.js");
 
+// 7. Multi-currency (OP, EURC, PAXG, XAUt), Circle xReserve, Self-Serve Launch Kit & strict CSP checks
+for (const id of [
+  "peg-launch-details",
+  "peg-launch-form",
+  "launch-network",
+  "launch-model",
+  "launch-chain",
+  "launch-vault-kind",
+  "launch-vault-addr",
+  "launch-prop-id",
+  "launch-label",
+  "peg-launch-out",
+]) {
+  assert.ok(html.includes(`id="${id}"`), `Missing #${id} in index.html`);
+}
+assert.match(html, /value="10">Optimism/, "Missing Optimism (10) chain option");
+assert.match(html, /value="eurc"/, "Missing EURC asset option");
+assert.match(html, /value="paxg"/, "Missing PAXG asset option");
+assert.match(html, /value="xaut"/, "Missing XAUt asset option");
+assert.match(html, /circle_xreserve/, "Missing circle_xreserve vault kind option");
+assert.match(js, /initPegLaunchGenerator/, "Missing initPegLaunchGenerator in app.js");
+assert.doesNotMatch(html, /\bstyle=/i, "Strict CSP: index.html must have zero inline style= attributes");
+assert.doesNotMatch(js, /\bstyle="/i, "Strict CSP: app.js must have zero inline style= attributes");
+
 console.log("mastercoin-signet smoke test: PASS");

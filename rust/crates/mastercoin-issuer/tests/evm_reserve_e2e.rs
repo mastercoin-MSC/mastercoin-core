@@ -307,3 +307,123 @@ fn reserve_report_rejects_impersonation_wrong_contract_and_sepolia_on_mainnet() 
     assert!(out.contains(r#""backing_model":"bank_custody_usd""#));
     assert!(out.contains(r#""evm_reserve":null"#));
 }
+
+#[test]
+fn multicurrency_optimism_eurc_paxg_xaut_and_xreserve_cli_e2e() {
+    // 1. Optimism USDC with circle_xreserve succeeds and pins canonical OP USDC
+    let op = Command::new(bin())
+        .args([
+            "reserve-report",
+            "--backing-model",
+            "evm_usdc_backed",
+            "--network-tag",
+            "mainnet",
+            "--property",
+            "21",
+            "--token-label",
+            "mUSD (OP USDCx-backed)",
+            "--evm-chain-id",
+            "10",
+            "--evm-vault",
+            "0x1111111111111111111111111111111111111111",
+            "--evm-vault-kind",
+            "circle_xreserve",
+        ])
+        .output()
+        .unwrap();
+    assert!(op.status.success(), "stderr={}", String::from_utf8_lossy(&op.stderr));
+    let op_out = String::from_utf8(op.stdout).unwrap();
+    assert!(op_out.contains("0x0b2c639c533813f4aa9d7837caf62653d097ff85"));
+    assert!(op_out.contains(r#""vault_kind":"circle_xreserve""#));
+
+    // 2. Base EURC pins canonical Base EURC
+    let eur = Command::new(bin())
+        .args([
+            "reserve-report",
+            "--backing-model",
+            "evm_eurc_backed",
+            "--network-tag",
+            "mainnet",
+            "--property",
+            "22",
+            "--token-label",
+            "mEUR (Base EURC-backed)",
+            "--evm-chain-id",
+            "8453",
+            "--evm-vault",
+            "0x2222222222222222222222222222222222222222",
+        ])
+        .output()
+        .unwrap();
+    assert!(eur.status.success(), "stderr={}", String::from_utf8_lossy(&eur.stderr));
+    let eur_out = String::from_utf8(eur.stdout).unwrap();
+    assert!(eur_out.contains("0x60a3e35cc302bfa44cb288bc5a4f316fdb1adb42"));
+
+    // 3. Ethereum PAXG pins 18-decimal Paxos Gold contract
+    let paxg = Command::new(bin())
+        .args([
+            "reserve-report",
+            "--backing-model",
+            "evm_paxg_backed",
+            "--network-tag",
+            "mainnet",
+            "--property",
+            "23",
+            "--token-label",
+            "mXAU (Eth PAXG-backed)",
+            "--evm-chain-id",
+            "1",
+            "--evm-vault",
+            "0x3333333333333333333333333333333333333333",
+        ])
+        .output()
+        .unwrap();
+    assert!(paxg.status.success(), "stderr={}", String::from_utf8_lossy(&paxg.stderr));
+    let paxg_out = String::from_utf8(paxg.stdout).unwrap();
+    assert!(paxg_out.contains("0x45804880de22913dafe09f4980848ece6ecbaf78"));
+    assert!(paxg_out.contains(r#""token_decimals":18"#));
+
+    // 4. Negative: circle_xreserve refused for USDT
+    let bad_xr = Command::new(bin())
+        .args([
+            "reserve-report",
+            "--backing-model",
+            "evm_usdt_backed",
+            "--network-tag",
+            "mainnet",
+            "--property",
+            "24",
+            "--token-label",
+            "mUSD (OP USDT-backed)",
+            "--evm-chain-id",
+            "10",
+            "--evm-vault",
+            "0x4444444444444444444444444444444444444444",
+            "--evm-vault-kind",
+            "circle_xreserve",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_xr.status.success());
+
+    // 5. Negative: bare EURC / USDCx labels refused
+    let bad_lbl = Command::new(bin())
+        .args([
+            "reserve-report",
+            "--backing-model",
+            "evm_eurc_backed",
+            "--network-tag",
+            "signet",
+            "--property",
+            "25",
+            "--token-label",
+            "EURC",
+            "--evm-chain-id",
+            "8453",
+            "--evm-vault",
+            "0x5555555555555555555555555555555555555555",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_lbl.status.success());
+}

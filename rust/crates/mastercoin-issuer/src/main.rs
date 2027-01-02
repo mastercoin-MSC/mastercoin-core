@@ -34,7 +34,7 @@ fn usage() {
 
 Usage:
   mastercoin-issuer report --proxy <host:port> --api-key <key> --property <id> [--auditor-view-key <id>]
-  mastercoin-issuer reserve-report --backing-model <bank_custody_usd|evm_usdc_backed|evm_usdt_backed|bankless_mbtc_bond> --network-tag <tag> --property <id> --token-label <label> [--l1-freeze-enabled <true|false>] [--evm-chain-id <id> --evm-vault <0x40hex> [--evm-vault-kind <multisig|immutable_contract|eoa_custodian>] [--evm-token-contract <0x40hex>] [--evm-decimals <u8>] [--allow-custom-erc20] [--evm-block-number <n>] [--evm-observed-balance <u128>]] [--out <path>]
+  mastercoin-issuer reserve-report --backing-model <bank_custody_usd|evm_usdc_backed|evm_usdt_backed|evm_eurc_backed|evm_paxg_backed|evm_xaut_backed|bankless_mbtc_bond> --network-tag <tag> --property <id> --token-label <label> [--l1-freeze-enabled <true|false>] [--evm-chain-id <id> --evm-vault <0x40hex> [--evm-vault-kind <multisig|immutable_contract|circle_xreserve|eoa_custodian>] [--evm-token-contract <0x40hex>] [--evm-decimals <u8>] [--allow-custom-erc20] [--evm-block-number <n>] [--evm-observed-balance <u128>]] [--out <path>]
   mastercoin-issuer por-sign --network-tag <tag> --property <id> --epoch <n> --l1-circulating <willets> --offchain-reserves <willets> [--l2-shielded <willets>] [--issuer-wif <wif>|--issuer-wif-file <path>] [--auditor-wif <wif>|--auditor-wif-file <path>] [--issuer-pubkey <64hex>] [--auditor-pubkey <64hex>] [--issuer-sig <128hex>] (--report-sha256 <64hex> | --report-file <path>) [--attestation-uri-sha256 <64hex>] --timestamp <unix> --expiry <unix> [--now <unix>]
   mastercoin-issuer por-decode --mcpr1-hex <144hex> [--now <unix>]
   mastercoin-issuer por-verify --issuer-pubkey <64hex> --auditor-pubkey <64hex> --network-tag <tag> [--mcpr1-hex <144hex>] [--attestation-file <path>] [--report-file <path>] [--issuer-sig <128hex> --auditor-sig <128hex> --property <id> --epoch <n> --l1-circulating <willets> --offchain-reserves <willets> --report-sha256 <64hex> --timestamp <unix> --expiry <unix>] [--now <unix>]
@@ -923,9 +923,10 @@ fn parse_common_and_build(
                     }
                 } else {
                     let tok = evm_token_contract.ok_or(
-                        "--evm-token-contract is required for testnet/non-canonical EVM chain IDs",
+                        "--evm-token-contract is required for testnet/non-canonical EVM chain/asset pairs",
                     )?;
-                    let dec = evm_decimals.unwrap_or(6);
+                    let default_dec = if asset == "paxg" { 18 } else { 6 };
+                    let dec = evm_decimals.unwrap_or(default_dec);
                     (tok, dec, false)
                 };
             Some(EvmReservePointer {

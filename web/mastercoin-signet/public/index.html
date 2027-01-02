@@ -247,13 +247,13 @@
       <div id="proxy-por-verifier" class="sheet proxy-sheet">
         <div class="sheet-head">
           <div>
-            <h3 class="sheet-title">Disclosed Proxy Dollar &amp; EVM USDC/USDT Reserve Verifier (<code>mcpr1_reserve_report_v1</code>)</h3>
+            <h3 class="sheet-title">Disclosed Multi-Currency Peg Verifier &amp; Launch Kit (<code>mcpr1_reserve_report_v1</code>)</h3>
           </div>
           <span class="badge badge-warn">Trust &amp; Freeze-Risk Disclosure Required</span>
         </div>
         <div class="sheet-body">
           <p class="peg-intro">
-            Compare all three USD models on Mastercoin and verify a public EVM USDC/USDT reserve vault directly against live Mastercoin L1 supply. <strong>Plonky3 STARK shielding (<code>smsc1...</code>)</strong> hides senders, recipients, and internal amounts across <strong>all three</strong> models &mdash; but <em>cannot</em> remove Circle/Tether&rsquo;s freeze switch over an upstream EVM reserve vault.
+            Compare all USD, EUR, and Gold models on Mastercoin and verify a public EVM reserve vault (USDC, USDT, EURC, PAXG, XAUt &mdash; or Circle <code>xReserve</code>) directly against live Mastercoin L1 supply. <strong>Plonky3 STARK shielding (<code>smsc1...</code>)</strong> lets holders send <em>any</em> pegged property peer-to-peer privately on Mastercoin (hiding senders, recipients, and internal amounts) &mdash; but <em>cannot</em> remove Circle/Tether/Paxos&rsquo;s freeze switch over an upstream EVM reserve vault.
           </p>
           <div class="kv-grid proxy-grid">
             <div class="kv-item">
@@ -261,8 +261,8 @@
               <div class="kv-val"><span class="badge badge-warn">Custodial Freeze &amp; Audit Risk</span></div>
             </div>
             <div class="kv-item">
-              <div class="kv-key">EVM USDC/USDT Proxy MCPR1</div>
-              <div class="kv-val"><span class="badge badge-warn">Circle/Tether Freeze + Wrapper Risk</span></div>
+              <div class="kv-key">EVM Proxy (USDC/USDT/EURC/Gold)</div>
+              <div class="kv-val"><span class="badge badge-warn">Issuer Freeze + Wrapper Risk</span></div>
             </div>
             <div class="kv-item">
               <div class="kv-key">Phase B mBTC-Backed mUSD</div>
@@ -276,14 +276,18 @@
               <select id="evm-chain-id" class="peg-input mono">
                 <option value="42161">Arbitrum One (42161)</option>
                 <option value="8453">Base (8453)</option>
+                <option value="10">Optimism (10)</option>
                 <option value="1">Ethereum Mainnet (1)</option>
               </select>
             </label>
             <label class="peg-field">
               <span class="kv-key">Canonical Backing Asset</span>
               <select id="evm-asset" class="peg-input mono">
-                <option value="usdc">USDC (Circle &middot; 6 decimals)</option>
-                <option value="usdt">USDT (Tether &middot; 6 decimals)</option>
+                <option value="usdc">USDC (Circle USD &middot; Eth/Arb/Base/OP &middot; 6 dec)</option>
+                <option value="usdt">USDT (Tether USD &middot; Eth/Arb/Base/OP &middot; 6 dec)</option>
+                <option value="eurc">EURC (Circle Euro &middot; Eth/Base &middot; 6 dec)</option>
+                <option value="paxg">PAXG (Paxos Gold &middot; Eth &middot; 18 dec)</option>
+                <option value="xaut">XAUt (Tether Gold &middot; Eth &middot; 6 dec)</option>
               </select>
             </label>
             <label class="peg-field">
@@ -299,6 +303,76 @@
             </div>
           </form>
           <div id="evm-check-out" class="proxy-out" aria-live="polite"></div>
+
+          <details id="peg-launch-details" class="json-box proxy-details">
+            <summary>Launch Your Own Pegged Currency (Self-Serve CLI, Canonical Report &amp; <code>smsc1</code> Privacy Kit)</summary>
+            <form id="peg-launch-form" class="proxy-form" autocomplete="off">
+              <p class="summary-note">
+                100% local &amp; non-custodial: generate a canonical <code>mcpr1_reserve_report_v1</code> JSON, preview the mandatory Trust &amp; Freeze-Risk Disclosure holders will see, and copy the exact <code>mastercoin-issuer</code> + <code>smsc1</code> private-send CLI workflow.
+              </p>
+              <div class="peg-sim-grid">
+                <label class="peg-field">
+                  <span class="kv-key">Mastercoin Network</span>
+                  <select id="launch-network" class="peg-input mono">
+                    <option value="signet">Signet (public testing + smsc1 active)</option>
+                    <option value="mainnet">Mainnet (real Bitcoin L1)</option>
+                  </select>
+                </label>
+                <label class="peg-field">
+                  <span class="kv-key">Backing Currency Model</span>
+                  <select id="launch-model" class="peg-input mono">
+                    <option value="evm_usdc_backed">USD &mdash; EVM USDC (Circle)</option>
+                    <option value="evm_usdt_backed">USD &mdash; EVM USDT (Tether)</option>
+                    <option value="evm_eurc_backed">EUR &mdash; EVM EURC (Circle Euro)</option>
+                    <option value="evm_paxg_backed">Gold &mdash; EVM PAXG (Paxos Gold)</option>
+                    <option value="evm_xaut_backed">Gold &mdash; EVM XAUt (Tether Gold)</option>
+                    <option value="bank_custody_usd">USD &mdash; Bank / T-Bill Custody</option>
+                  </select>
+                </label>
+                <label class="peg-field">
+                  <span class="kv-key">EVM Reserve Chain</span>
+                  <select id="launch-chain" class="peg-input mono">
+                    <option value="42161">Arbitrum One (42161)</option>
+                    <option value="8453">Base (8453)</option>
+                    <option value="10">Optimism (10)</option>
+                    <option value="1">Ethereum Mainnet (1)</option>
+                  </select>
+                </label>
+                <label class="peg-field">
+                  <span class="kv-key">EVM Vault Control</span>
+                  <select id="launch-vault-kind" class="peg-input mono">
+                    <option value="multisig">multisig (Safe / M-of-N)</option>
+                    <option value="immutable_contract">immutable_contract (Lock/Burn)</option>
+                    <option value="circle_xreserve">circle_xreserve (Circle USDCx/EURC)</option>
+                    <option value="eoa_custodian">eoa_custodian (Single Key)</option>
+                  </select>
+                </label>
+                <label class="peg-field">
+                  <span class="kv-key">Public EVM Vault Address (0x&hellip;)</span>
+                  <input id="launch-vault-addr" class="peg-input mono" type="text" value="0x1111111111111111111111111111111111111111" spellcheck="false" />
+                </label>
+                <label class="peg-field">
+                  <span class="kv-key">Mastercoin Property ID</span>
+                  <input id="launch-prop-id" class="peg-input mono" type="number" min="1" step="1" value="8" />
+                </label>
+                <label class="peg-field">
+                  <span class="kv-key">Transparent Token Label (no bare trademarks)</span>
+                  <input id="launch-label" class="peg-input mono" type="text" value="mUSD (Arb USDC-backed)" maxlength="64" spellcheck="false" />
+                </label>
+                <label class="peg-field">
+                  <span class="kv-key">L1 Type 185 Freeze Flag</span>
+                  <select id="launch-l1-freeze" class="peg-input mono">
+                    <option value="true">true (Compliance-compatible L1 freeze)</option>
+                    <option value="false">false (No L1 freeze; upstream EVM freeze still applies)</option>
+                  </select>
+                </label>
+              </div>
+              <div class="mt-md">
+                <button id="peg-launch-btn" type="submit" class="btn btn-primary">Generate Canonical Report &amp; Launch CLI</button>
+              </div>
+              <div id="peg-launch-out" class="mt-md" aria-live="polite"></div>
+            </form>
+          </details>
 
           <details class="json-box proxy-details">
             <summary>Verify Published <code>por_attestation.json</code> &amp; <code>reserve_report.json</code></summary>

@@ -144,7 +144,7 @@ For teams holding **1:1 public on-chain USDC or USDT** on Ethereum (`1`), Arbitr
   --change "<your_tb1q_address>" --rate 2
 ```
 
-Operators hosting `contrib/signet-verifier/verifier.py` can enable live EVM `eth_call` `balanceOf()` cross-checks against `omni_getproperty(prop).totaltokens` by setting `SIGNET_EVM_RPC_42161` / `SIGNET_EVM_RPC_8453` / `SIGNET_EVM_RPC_1` (or `SIGNET_EVM_PUBLIC_RPC=1`), and pin published disclosures in `por-disclosures.json` (`SIGNET_POR_DISCLOSURES_JSON`).
+Operators hosting `contrib/signet-verifier/verifier.py` can enable live EVM `eth_call` `balanceOf()` cross-checks against `omni_getproperty(prop).totaltokens` by setting `SIGNET_EVM_RPC_42161` / `SIGNET_EVM_RPC_8453` / `SIGNET_EVM_RPC_10` / `SIGNET_EVM_RPC_1` (or `SIGNET_EVM_PUBLIC_RPC=1`), and pin published disclosures in `por-disclosures.json` (`SIGNET_POR_DISCLOSURES_JSON`). For Optimism, EUR (`EURC`), Gold (`PAXG` / `XAUt`), Circle xReserve (`circle_xreserve`), BTC exchange liquidity rails, and `smsc1` private transfers, see [PEGGED-CURRENCIES-GUIDE.md](PEGGED-CURRENCIES-GUIDE.md).
 
 ### Option A (Regtest / Feature-Branch Activation): Bankless `120%` `mBTC`-Backed Phase B `mUSD`
 
@@ -157,6 +157,7 @@ Run the full 6-binary bankless `mBTC` + `mUSD` stack locally in one command via 
 
 ## 5. Related Specifications
 
+- [PEGGED-CURRENCIES-GUIDE.md](PEGGED-CURRENCIES-GUIDE.md) — Everyday multi-currency launch kit (USD / EUR / Gold / Circle xReserve), BTC exchange rails & private `smsc1` transfers
 - [PEG-DESIGN.md](PEG-DESIGN.md) — Normative Phase A / Phase B bonded peg specification (`Types 54-pegged, 57–62`)
 - [BITVM-BRIDGE.md](BITVM-BRIDGE.md) & [BITVM-WATCHER-DESIGN.md](BITVM-WATCHER-DESIGN.md) — `mBTC` vault custody & `MBTC-PROFILE-V2` solvency receipts
 - [ISSUER-QUICKSTART.md](ISSUER-QUICKSTART.md) — Managed token issuance quick-start on Signet and Regtest

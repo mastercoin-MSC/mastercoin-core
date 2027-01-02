@@ -55,12 +55,51 @@ pub const BASE_USDC: [u8; 20] = [
     0xbd, 0xa0, 0x29, 0x13,
 ];
 
-/// Supported backing models for disclosed Mastercoin USD/pegged properties.
+/// Canonical Optimism (chain 10) USDT contract (6 decimals).
+pub const OPTIMISM_USDT: [u8; 20] = [
+    0x94, 0xb0, 0x08, 0xaa, 0x00, 0x57, 0x9c, 0x13, 0x07, 0xb0, 0xef, 0x2c, 0x49, 0x9a, 0xd9, 0x8a,
+    0x8c, 0xe5, 0x8e, 0x58,
+];
+
+/// Canonical Optimism (chain 10) native USDC contract (6 decimals).
+pub const OPTIMISM_USDC: [u8; 20] = [
+    0x0b, 0x2c, 0x63, 0x9c, 0x53, 0x38, 0x13, 0xf4, 0xaa, 0x9d, 0x78, 0x37, 0xca, 0xf6, 0x26, 0x53,
+    0xd0, 0x97, 0xff, 0x85,
+];
+
+/// Canonical Ethereum Mainnet (chain 1) Circle EURC contract (6 decimals).
+pub const ETHEREUM_EURC: [u8; 20] = [
+    0x1a, 0xba, 0xea, 0x1f, 0x7c, 0x83, 0x0b, 0xd8, 0x9a, 0xcc, 0x67, 0xec, 0x4a, 0xf5, 0x16, 0x28,
+    0x4b, 0x1b, 0xc3, 0x3c,
+];
+
+/// Canonical Base (chain 8453) Circle EURC contract (6 decimals).
+pub const BASE_EURC: [u8; 20] = [
+    0x60, 0xa3, 0xe3, 0x5c, 0xc3, 0x02, 0xbf, 0xa4, 0x4c, 0xb2, 0x88, 0xbc, 0x5a, 0x4f, 0x31, 0x6f,
+    0xdb, 0x1a, 0xdb, 0x42,
+];
+
+/// Canonical Ethereum Mainnet (chain 1) Paxos Gold (PAXG) contract (18 decimals).
+pub const ETHEREUM_PAXG: [u8; 20] = [
+    0x45, 0x80, 0x48, 0x80, 0xde, 0x22, 0x91, 0x3d, 0xaf, 0xe0, 0x9f, 0x49, 0x80, 0x84, 0x8e, 0xce,
+    0x6e, 0xcb, 0xaf, 0x78,
+];
+
+/// Canonical Ethereum Mainnet (chain 1) Tether Gold (XAUt) contract (6 decimals).
+pub const ETHEREUM_XAUT: [u8; 20] = [
+    0x68, 0x74, 0x96, 0x65, 0xff, 0x8d, 0x2d, 0x11, 0x2f, 0xa8, 0x59, 0xaa, 0x29, 0x3f, 0x07, 0xa6,
+    0x22, 0x78, 0x2f, 0x38,
+];
+
+/// Supported backing models for disclosed Mastercoin USD/EUR/Gold pegged properties.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackingModel {
     BankCustodyUsd,
     EvmUsdcBacked,
     EvmUsdtBacked,
+    EvmEurcBacked,
+    EvmPaxgBacked,
+    EvmXautBacked,
     BanklessMbtcBond,
 }
 
@@ -70,6 +109,9 @@ impl BackingModel {
             Self::BankCustodyUsd => "bank_custody_usd",
             Self::EvmUsdcBacked => "evm_usdc_backed",
             Self::EvmUsdtBacked => "evm_usdt_backed",
+            Self::EvmEurcBacked => "evm_eurc_backed",
+            Self::EvmPaxgBacked => "evm_paxg_backed",
+            Self::EvmXautBacked => "evm_xaut_backed",
             Self::BanklessMbtcBond => "bankless_mbtc_bond",
         }
     }
@@ -79,9 +121,12 @@ impl BackingModel {
             "bank_custody_usd" => Ok(Self::BankCustodyUsd),
             "evm_usdc_backed" => Ok(Self::EvmUsdcBacked),
             "evm_usdt_backed" => Ok(Self::EvmUsdtBacked),
+            "evm_eurc_backed" => Ok(Self::EvmEurcBacked),
+            "evm_paxg_backed" => Ok(Self::EvmPaxgBacked),
+            "evm_xaut_backed" => Ok(Self::EvmXautBacked),
             "bankless_mbtc_bond" => Ok(Self::BanklessMbtcBond),
             other => Err(format!(
-                "unsupported backing_model '{other}' (expected bank_custody_usd, evm_usdc_backed, evm_usdt_backed, or bankless_mbtc_bond)"
+                "unsupported backing_model '{other}' (expected bank_custody_usd, evm_usdc_backed, evm_usdt_backed, evm_eurc_backed, evm_paxg_backed, evm_xaut_backed, or bankless_mbtc_bond)"
             )),
         }
     }
@@ -90,16 +135,20 @@ impl BackingModel {
         match self {
             Self::EvmUsdcBacked => Some("usdc"),
             Self::EvmUsdtBacked => Some("usdt"),
+            Self::EvmEurcBacked => Some("eurc"),
+            Self::EvmPaxgBacked => Some("paxg"),
+            Self::EvmXautBacked => Some("xaut"),
             Self::BankCustodyUsd | Self::BanklessMbtcBond => None,
         }
     }
 }
 
-/// Custody control structure of an EVM USDC/USDT reserve vault.
+/// Custody control structure of an EVM reserve vault.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EvmVaultKind {
     Multisig,
     ImmutableContract,
+    CircleXReserve,
     EoaCustodian,
 }
 
@@ -108,6 +157,7 @@ impl EvmVaultKind {
         match self {
             Self::Multisig => "multisig",
             Self::ImmutableContract => "immutable_contract",
+            Self::CircleXReserve => "circle_xreserve",
             Self::EoaCustodian => "eoa_custodian",
         }
     }
@@ -116,9 +166,10 @@ impl EvmVaultKind {
         match raw.trim() {
             "multisig" => Ok(Self::Multisig),
             "immutable_contract" => Ok(Self::ImmutableContract),
+            "circle_xreserve" => Ok(Self::CircleXReserve),
             "eoa_custodian" => Ok(Self::EoaCustodian),
             other => Err(format!(
-                "unsupported vault_kind '{other}' (expected multisig, immutable_contract, or eoa_custodian)"
+                "unsupported vault_kind '{other}' (expected multisig, immutable_contract, circle_xreserve, or eoa_custodian)"
             )),
         }
     }
@@ -148,6 +199,24 @@ impl RiskDisclosure {
                 freeze_risk_summary: "Tether holds a global EVM blacklist/freeze switch over USDT; freezing the reserve vault freezes backing even inside an immutable contract. Holders also assume wrapper/bridge custody or smart-contract risk.",
                 shielding_note: "Shielding into smsc1/msc1 hides Mastercoin senders, recipients, and transfer amounts inside Plonky3 STARKs (and prevents L1 Type 185 freezing of internal transfers), but does NOT remove Tether's upstream freeze power over the EVM vault or hide Shield/Unshield edge amounts.",
             },
+            BackingModel::EvmEurcBacked => Self {
+                upstream_freeze_risk: true,
+                custody_model: "EVM EURC Euro Vault Proxy (Custodial/Contract Wrapper)",
+                freeze_risk_summary: "Circle holds a global EVM blacklist/freeze switch over EURC; freezing the reserve vault freezes Euro backing even inside an immutable contract. Holders also assume wrapper/bridge custody or smart-contract risk.",
+                shielding_note: "Shielding into smsc1/msc1 hides Mastercoin senders, recipients, and transfer amounts inside Plonky3 STARKs (and prevents L1 Type 185 freezing of internal transfers), but does NOT remove Circle's upstream freeze power over the EVM EURC vault or hide Shield/Unshield edge amounts.",
+            },
+            BackingModel::EvmPaxgBacked => Self {
+                upstream_freeze_risk: true,
+                custody_model: "EVM PAXG Gold Vault Proxy (Custodial/Contract Wrapper)",
+                freeze_risk_summary: "Paxos holds a global EVM freeze/wipe switch over PAXG and custodies the underlying London Good Delivery gold bars; freezing the reserve vault freezes backing even inside an immutable contract. Holders also assume wrapper/bridge custody or smart-contract risk.",
+                shielding_note: "Shielding into smsc1/msc1 hides Mastercoin senders, recipients, and transfer amounts inside Plonky3 STARKs (and prevents L1 Type 185 freezing of internal transfers), but does NOT remove Paxos's upstream freeze power over the EVM PAXG vault or hide Shield/Unshield edge amounts.",
+            },
+            BackingModel::EvmXautBacked => Self {
+                upstream_freeze_risk: true,
+                custody_model: "EVM XAUt Gold Vault Proxy (Custodial/Contract Wrapper)",
+                freeze_risk_summary: "Tether Gold holds a global EVM freeze/blacklist switch over XAUt and custodies the underlying Swiss gold bars; freezing the reserve vault freezes backing even inside an immutable contract. Holders also assume wrapper/bridge custody or smart-contract risk.",
+                shielding_note: "Shielding into smsc1/msc1 hides Mastercoin senders, recipients, and transfer amounts inside Plonky3 STARKs (and prevents L1 Type 185 freezing of internal transfers), but does NOT remove Tether's upstream freeze power over the EVM XAUt vault or hide Shield/Unshield edge amounts.",
+            },
             BackingModel::BankCustodyUsd => Self {
                 upstream_freeze_risk: true,
                 custody_model: "Off-Chain Bank / T-Bill Custody (Dual-Signed MCPR1)",
@@ -174,7 +243,7 @@ impl RiskDisclosure {
     }
 }
 
-/// Public EVM reserve pointer binding a Mastercoin proxy dollar to an on-chain USDC/USDT vault.
+/// Public EVM reserve pointer binding a Mastercoin pegged proxy to an on-chain ERC-20 vault.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvmReservePointer {
     pub chain_id: u64,
@@ -193,17 +262,28 @@ pub fn canonical_evm_token(chain_id: u64, asset: &str) -> Option<([u8; 20], u8)>
     match (chain_id, asset) {
         (1, "usdt") => Some((ETHEREUM_USDT, 6)),
         (1, "usdc") => Some((ETHEREUM_USDC, 6)),
+        (1, "eurc") => Some((ETHEREUM_EURC, 6)),
+        (1, "paxg") => Some((ETHEREUM_PAXG, 18)),
+        (1, "xaut") => Some((ETHEREUM_XAUT, 6)),
+        (10, "usdt") => Some((OPTIMISM_USDT, 6)),
+        (10, "usdc") => Some((OPTIMISM_USDC, 6)),
         (42161, "usdt") => Some((ARBITRUM_ONE_USDT, 6)),
         (42161, "usdc") => Some((ARBITRUM_ONE_USDC, 6)),
         (8453, "usdt") => Some((BASE_USDT, 6)),
         (8453, "usdc") => Some((BASE_USDC, 6)),
+        (8453, "eurc") => Some((BASE_EURC, 6)),
         _ => None,
     }
 }
 
+/// Return true if `chain_id` is a supported EVM mainnet chain.
+pub fn is_supported_evm_mainnet_chain(chain_id: u64) -> bool {
+    matches!(chain_id, 1 | 10 | 42161 | 8453)
+}
+
 /// Return true if `chain_id` is a supported EVM testnet chain.
 pub fn is_evm_testnet_chain(chain_id: u64) -> bool {
-    matches!(chain_id, 11155111 | 421614 | 84532)
+    matches!(chain_id, 11155111 | 11155420 | 421614 | 84532)
 }
 
 /// Parse a `0x`-prefixed (42-char) 20-byte Ethereum address.
@@ -262,7 +342,18 @@ fn validate_network_tag(tag: &str) -> Result<(), String> {
 fn is_forbidden_trademark_label(label: &str) -> bool {
     matches!(
         label.trim().to_ascii_lowercase().as_str(),
-        "usdc" | "usdt" | "usd coin" | "tether"
+        "usdc"
+            | "usdt"
+            | "usd coin"
+            | "tether"
+            | "usdcx"
+            | "eurc"
+            | "euro coin"
+            | "paxg"
+            | "pax gold"
+            | "paxos gold"
+            | "xaut"
+            | "tether gold"
     )
 }
 
@@ -283,11 +374,9 @@ fn validate_token_label(label: &str, model: BackingModel) -> Result<(), String> 
             "token_label must be printable ASCII without quotes or backslashes".to_string(),
         );
     }
-    if matches!(model, BackingModel::EvmUsdcBacked | BackingModel::EvmUsdtBacked)
-        && is_forbidden_trademark_label(label)
-    {
+    if model.expected_evm_asset().is_some() && is_forbidden_trademark_label(label) {
         return Err(format!(
-            "proxy dollar token_label '{label}' must not impersonate native Circle/Tether tokens (e.g. use 'mUSD (EVM USDC-backed)')"
+            "proxy token_label '{label}' must not impersonate native Circle/Tether/Paxos tokens (e.g. use 'mUSD (Arb USDC-backed)' or 'mEUR (Base EURC-backed)')"
         ));
     }
     Ok(())
@@ -348,6 +437,17 @@ impl ReserveDisclosureReport {
                         self.backing_model.as_str()
                     ));
                 }
+                if ptr.vault_kind == EvmVaultKind::CircleXReserve
+                    && !matches!(
+                        self.backing_model,
+                        BackingModel::EvmUsdcBacked | BackingModel::EvmEurcBacked
+                    )
+                {
+                    return Err(format!(
+                        "evm_reserve.vault_kind 'circle_xreserve' is only valid for Circle-issued assets (evm_usdc_backed or evm_eurc_backed), not '{}'",
+                        self.backing_model.as_str()
+                    ));
+                }
                 if ptr.token_contract == [0u8; 20] {
                     return Err("evm_reserve.token_contract must be non-zero".to_string());
                 }
@@ -384,6 +484,15 @@ impl ReserveDisclosureReport {
                             ));
                         }
                     }
+                } else if is_supported_evm_mainnet_chain(ptr.chain_id) {
+                    if ptr.canonical_token_pinned {
+                        return Err(format!(
+                            "no canonical pinned {} contract on chain {}; use a chain with canonical {} or pass --allow-custom-erc20 with --evm-token-contract",
+                            ptr.asset.to_ascii_uppercase(),
+                            ptr.chain_id,
+                            ptr.asset.to_ascii_uppercase(),
+                        ));
+                    }
                 } else if is_evm_testnet_chain(ptr.chain_id) {
                     if self.network_tag == "mainnet" {
                         return Err("testnet EVM chain refused on mainnet".to_string());
@@ -396,7 +505,7 @@ impl ReserveDisclosureReport {
                     }
                 } else {
                     return Err(format!(
-                        "unsupported evm_reserve.chain_id {} (expected 1, 42161, 8453, or testnet 11155111/421614/84532 on non-mainnet)",
+                        "unsupported evm_reserve.chain_id {} (expected 1, 10, 42161, 8453, or testnet 11155111/11155420/421614/84532 on non-mainnet)",
                         ptr.chain_id
                     ));
                 }
@@ -911,5 +1020,126 @@ mod tests {
         );
         assert!(evm_balance_to_mastercoin_willets(1, 19).is_err());
         assert!(evm_balance_to_mastercoin_willets(u128::MAX, 6).is_err());
+    }
+
+    #[test]
+    fn multicurrency_optimism_eurc_paxg_xaut_and_circle_xreserve_rules() {
+        // Optimism USDC + circle_xreserve
+        let op_usdc = ReserveDisclosureReport {
+            schema: RESERVE_REPORT_SCHEMA.to_string(),
+            network_tag: "mainnet".to_string(),
+            property_id: 11,
+            token_label: "mUSD (OP USDCx-backed)".to_string(),
+            backing_model: BackingModel::EvmUsdcBacked,
+            l1_freeze_enabled: true,
+            evm_reserve: Some(EvmReservePointer {
+                chain_id: 10,
+                asset: "usdc".to_string(),
+                token_contract: OPTIMISM_USDC,
+                canonical_token_pinned: true,
+                token_decimals: 6,
+                vault_address: [0x22; 20],
+                vault_kind: EvmVaultKind::CircleXReserve,
+                snapshot_block: None,
+                snapshot_balance_raw: None,
+            }),
+        };
+        let j_op = op_usdc.to_canonical_json().unwrap();
+        assert_eq!(ReserveDisclosureReport::from_canonical_json(&j_op).unwrap(), op_usdc);
+
+        // Base EURC + circle_xreserve
+        let base_eurc = ReserveDisclosureReport {
+            schema: RESERVE_REPORT_SCHEMA.to_string(),
+            network_tag: "mainnet".to_string(),
+            property_id: 12,
+            token_label: "mEUR (Base EURC-backed)".to_string(),
+            backing_model: BackingModel::EvmEurcBacked,
+            l1_freeze_enabled: true,
+            evm_reserve: Some(EvmReservePointer {
+                chain_id: 8453,
+                asset: "eurc".to_string(),
+                token_contract: BASE_EURC,
+                canonical_token_pinned: true,
+                token_decimals: 6,
+                vault_address: [0x33; 20],
+                vault_kind: EvmVaultKind::CircleXReserve,
+                snapshot_block: None,
+                snapshot_balance_raw: None,
+            }),
+        };
+        let j_eur = base_eurc.to_canonical_json().unwrap();
+        assert_eq!(ReserveDisclosureReport::from_canonical_json(&j_eur).unwrap(), base_eurc);
+        assert!(base_eurc.risk_disclosure().freeze_risk_summary.contains("EURC"));
+
+        // Ethereum PAXG (18 decimals) & XAUt (6 decimals)
+        let eth_paxg = ReserveDisclosureReport {
+            schema: RESERVE_REPORT_SCHEMA.to_string(),
+            network_tag: "mainnet".to_string(),
+            property_id: 13,
+            token_label: "mXAU (Eth PAXG-backed)".to_string(),
+            backing_model: BackingModel::EvmPaxgBacked,
+            l1_freeze_enabled: true,
+            evm_reserve: Some(EvmReservePointer {
+                chain_id: 1,
+                asset: "paxg".to_string(),
+                token_contract: ETHEREUM_PAXG,
+                canonical_token_pinned: true,
+                token_decimals: 18,
+                vault_address: [0x44; 20],
+                vault_kind: EvmVaultKind::Multisig,
+                snapshot_block: Some(22_000_000),
+                snapshot_balance_raw: Some(2_500_000_009_999_999_999u128),
+            }),
+        };
+        let j_paxg = eth_paxg.to_canonical_json().unwrap();
+        assert_eq!(ReserveDisclosureReport::from_canonical_json(&j_paxg).unwrap(), eth_paxg);
+        assert!(eth_paxg.risk_disclosure().freeze_risk_summary.contains("Paxos"));
+        // 18-decimal PAXG floors cleanly to 8-decimal Mastercoin willets (2.50000000)
+        assert_eq!(
+            evm_balance_to_mastercoin_willets(2_500_000_009_999_999_999u128, 18).unwrap(),
+            250_000_000
+        );
+
+        let eth_xaut = ReserveDisclosureReport {
+            schema: RESERVE_REPORT_SCHEMA.to_string(),
+            network_tag: "mainnet".to_string(),
+            property_id: 14,
+            token_label: "mXAU (Eth XAUt-backed)".to_string(),
+            backing_model: BackingModel::EvmXautBacked,
+            l1_freeze_enabled: false,
+            evm_reserve: Some(EvmReservePointer {
+                chain_id: 1,
+                asset: "xaut".to_string(),
+                token_contract: ETHEREUM_XAUT,
+                canonical_token_pinned: true,
+                token_decimals: 6,
+                vault_address: [0x55; 20],
+                vault_kind: EvmVaultKind::ImmutableContract,
+                snapshot_block: None,
+                snapshot_balance_raw: None,
+            }),
+        };
+        let j_xaut = eth_xaut.to_canonical_json().unwrap();
+        assert_eq!(ReserveDisclosureReport::from_canonical_json(&j_xaut).unwrap(), eth_xaut);
+        assert!(eth_xaut.risk_disclosure().freeze_risk_summary.contains("Tether Gold"));
+
+        // Negative: circle_xreserve rejected on USDT and PAXG
+        let mut bad_xr = eth_paxg.clone();
+        bad_xr.evm_reserve.as_mut().unwrap().vault_kind = EvmVaultKind::CircleXReserve;
+        assert!(bad_xr.validate().is_err());
+
+        // Negative: pinned EURC on Arbitrum (no canonical EURC there) fails closed
+        let mut bad_pin = base_eurc.clone();
+        bad_pin.evm_reserve.as_mut().unwrap().chain_id = 42161;
+        assert!(bad_pin.validate().is_err());
+        bad_pin.evm_reserve.as_mut().unwrap().canonical_token_pinned = false;
+        assert!(bad_pin.validate().is_ok());
+
+        // Negative: bare EURC/PAXG/XAUT/USDCx trademark labels refused
+        for bad_label in ["EURC", "Euro Coin", "PAXG", "Paxos Gold", "XAUt", "Tether Gold", "USDCx"] {
+            let mut r = base_eurc.clone();
+            r.token_label = bad_label.to_string();
+            assert!(r.validate().is_err(), "label {bad_label} must fail");
+        }
     }
 }
