@@ -5,12 +5,19 @@
 #
 # Usage:
 #   contrib/mastercoin/tools/bundle_macos_release.sh --tag v24.1.0 [--out-dir dist] [--dmg] [--allow-missing-rust]
+#       [--sign-identity "Developer ID Application: ..."] [--notarize-profile <profile>]
+#       [--flutter-app path/to/Mastercoin.app]
+# Without --sign-identity the bundle is ad-hoc signed (unchanged default).
+# --notarize-profile requires --sign-identity (Developer ID signing is mandatory for notarization).
 set -euo pipefail
 
 TAG=""
 OUT_DIR="dist"
 BUILD_DMG=0
 ALLOW_MISSING_RUST=0
+SIGN_IDENTITY=""
+NOTARIZE_PROFILE=""
+FLUTTER_APP=""
 ARCH="$(uname -m)"
 
 while [ $# -gt 0 ]; do
@@ -26,8 +33,17 @@ while [ $# -gt 0 ]; do
     --arch)
       if [ $# -lt 2 ]; then echo "error: --arch requires a value" >&2; exit 1; fi
       ARCH="$2"; shift 2 ;;
+    --sign-identity)
+      if [ $# -lt 2 ]; then echo "error: --sign-identity requires a value" >&2; exit 1; fi
+      SIGN_IDENTITY="$2"; shift 2 ;;
+    --notarize-profile)
+      if [ $# -lt 2 ]; then echo "error: --notarize-profile requires a value" >&2; exit 1; fi
+      NOTARIZE_PROFILE="$2"; shift 2 ;;
+    --flutter-app)
+      if [ $# -lt 2 ]; then echo "error: --flutter-app requires a value" >&2; exit 1; fi
+      FLUTTER_APP="$2"; shift 2 ;;
     -h|--help)
-      sed -n '2,8p' "$0"
+      sed -n '2,12p' "$0"
       exit 0
       ;;
     *)
@@ -53,6 +69,55 @@ if [ -z "${OUT_DIR}" ]; then
   echo "error: --out-dir must not be empty" >&2
   exit 1
 fi
+if [ -n "${NOTARIZE_PROFILE}" ] && [ -z "${SIGN_IDENTITY}" ]; then
+  echo "error: --notarize-profile requires --sign-identity (Developer ID signing is mandatory for notarization)" >&2
+  exit 1
+fi
+if [ -n "${FLUTTER_APP}" ]; then
+  if [ ! -d "${FLUTTER_APP}" ]; then
+    echo "error: --flutter-app path is not a directory: ${FLUTTER_APP}" >&2
+    exit 1
+  fi
+  case "${FLUTTER_APP}" in
+    *.app|*.app/) ;;
+    *) echo "error: --flutter-app must point to a .app bundle: ${FLUTTER_APP}" >&2; exit 1 ;;
+  esac
+fi
+
+# sign_path <path> [--deep]: ad-hoc by default; Developer ID + hardened runtime when requested.
+sign_path() {
+  local target="$1"; local deep="${2:-}"
+  if [ -n "${SIGN_IDENTITY}" ]; then
+    if [ "${deep}" = "--deep" ]; then
+      codesign --force --deep --options runtime --timestamp --sign "${SIGN_IDENTITY}" "${target}"
+    else
+      codesign --force --options runtime --timestamp --sign "${SIGN_IDENTITY}" "${target}"
+    fi
+  else
+    if [ "${deep}" = "--deep" ]; then
+      codesign --force --deep --sign - "${target}"
+    else
+      codesign --force --sign - "${target}"
+    fi
+  fi
+}
+
+# notarize_path <path-to-app-or-dmg>: submit, wait, staple. Apps are zipped first.
+notarize_path() {
+  local target="$1"
+  local submit_path="${target}"
+  local tmp_zip=""
+  if [ -d "${target}" ]; then
+    tmp_zip="$(mktemp -d)/notarize.zip"
+    ditto -c -k --keepParent "${target}" "${tmp_zip}"
+    submit_path="${tmp_zip}"
+  fi
+  echo "==> Notarizing ${target} (profile: ${NOTARIZE_PROFILE})"
+  xcrun notarytool submit "${submit_path}" --keychain-profile "${NOTARIZE_PROFILE}" --wait
+  xcrun stapler staple "${target}"
+  xcrun stapler validate "${target}"
+  if [ -n "${tmp_zip}" ]; then rm -rf "$(dirname "${tmp_zip}")"; fi
+}
 
 if [ -z "${QT5_PREFIX:-}" ]; then
   if command -v brew >/dev/null 2>&1; then
@@ -306,18 +371,34 @@ done
   ln -sf ../Mastercoin-Qt.app/Contents/MacOS/Mastercoin-Qt mastercoin-qt
 )
 
-echo "==> Ad-hoc code signing Mach-O binaries and Mastercoin-Qt.app (required on Apple Silicon)"
+FLUTTER_APP_DEST=""
+if [ -n "${FLUTTER_APP}" ]; then
+  flutter_base="$(basename "${FLUTTER_APP%/}")"
+  FLUTTER_APP_DEST="${STAGE}/${flutter_base}"
+  echo "==> Staging Flutter app ${FLUTTER_APP} as ${FLUTTER_APP_DEST}"
+  rm -rf "${FLUTTER_APP_DEST}"
+  cp -R "${FLUTTER_APP}" "${FLUTTER_APP_DEST}"
+fi
+
+if [ -n "${SIGN_IDENTITY}" ]; then
+  echo "==> Developer ID signing (${SIGN_IDENTITY}) with hardened runtime"
+else
+  echo "==> Ad-hoc code signing Mach-O binaries and Mastercoin-Qt.app (required on Apple Silicon)"
+fi
 for dylib in "${STAGE}/lib/"*.dylib; do
   if [ -f "${dylib}" ]; then
-    codesign --force --sign - "${dylib}"
+    sign_path "${dylib}"
   fi
 done
 for f in "${STAGE}/bin/"*; do
   if is_macho "$f"; then
-    codesign --force --sign - "$f"
+    sign_path "$f"
   fi
 done
-codesign --force --deep --sign - "${APP}"
+sign_path "${APP}" --deep
+if [ -n "${FLUTTER_APP_DEST}" ]; then
+  sign_path "${FLUTTER_APP_DEST}" --deep
+fi
 
 echo "==> Verifying zero host-local dependencies and complete transitive closure"
 LEAKS=0
@@ -385,6 +466,9 @@ fi
 
 echo "==> Verifying Apple Silicon code signatures"
 codesign --verify --deep --strict "${APP}"
+if [ -n "${FLUTTER_APP_DEST}" ]; then
+  codesign --verify --deep --strict "${FLUTTER_APP_DEST}"
+fi
 for dylib in "${STAGE}/lib/"*.dylib; do
   if [ -f "${dylib}" ]; then
     codesign --verify --strict "${dylib}"
@@ -410,6 +494,9 @@ if [ "${BUILD_DMG}" -eq 1 ]; then
   rm -rf "${DMG_STAGE}"
   mkdir -p "${DMG_STAGE}"
   cp -R "${APP}" "${DMG_STAGE}/Mastercoin-Qt.app"
+  if [ -n "${FLUTTER_APP_DEST}" ]; then
+    cp -R "${FLUTTER_APP_DEST}" "${DMG_STAGE}/$(basename "${FLUTTER_APP_DEST}")"
+  fi
   ln -s /Applications "${DMG_STAGE}/Applications"
   hdiutil create \
     -volname "Mastercoin Core ${TAG}" \
@@ -420,6 +507,17 @@ if [ "${BUILD_DMG}" -eq 1 ]; then
   (cd "${OUT_DIR}" && shasum -a 256 "${PKG}.dmg" > "${PKG}.dmg.sha256")
   ls -lh "${OUT_DIR}/${PKG}.dmg"
   cat "${OUT_DIR}/${PKG}.dmg.sha256"
+fi
+
+if [ -n "${NOTARIZE_PROFILE}" ]; then
+  notarize_path "${APP}"
+  if [ -n "${FLUTTER_APP_DEST}" ]; then
+    notarize_path "${FLUTTER_APP_DEST}"
+  fi
+  if [ "${BUILD_DMG}" -eq 1 ]; then
+    notarize_path "${OUT_DIR}/${PKG}.dmg"
+    (cd "${OUT_DIR}" && shasum -a 256 "${PKG}.dmg" > "${PKG}.dmg.sha256")
+  fi
 fi
 
 echo "==> macOS release bundle verified cleanly!"
