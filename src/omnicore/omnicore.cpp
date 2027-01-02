@@ -1813,7 +1813,7 @@ int mastercore_shutdown()
     if (omniValidationInterface) {
         UnregisterSharedValidationInterface(omniValidationInterface);
         auto blockIndex = GetActiveChain().Tip();
-        if (blockIndex && blockIndex->nHeight > ConsensusParams().GENESIS_BLOCK) {
+        if (blockIndex && blockIndex->nHeight > ConsensusParams().GENESIS_BLOCK && !omniValidationInterface->ScanIncomplete()) {
             PersistInMemoryState(blockIndex);
         }
         omniValidationInterface.reset();
