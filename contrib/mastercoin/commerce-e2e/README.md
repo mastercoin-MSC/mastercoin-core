@@ -109,3 +109,26 @@ python3 -W error::ResourceWarning -m unittest discover -s contrib/mastercoin/com
   (400), negative stock depletion (400), brick-in-box weight mismatch
   (`rejected_weight_mismatch`), tampered return receipt MACs, and duplicate
   `(sku, serial)` return replays (400) all fail closed.
+
+## Cross-Language Commerce -> `DCAN` v1 Settlement E2E (`regtest_commerce_dcan_e2e.py`)
+
+Connects the 4-stage local Commerce E2E above to real compiled Rust `mastercoin-tx`
+signing/verification and loopback JSON-RPC confirmation (both Omni Class C Type 0
+`SimpleSend` payment and Type 200 `AnyData` 75-byte `DCAN` v1 ownership/warranty
+transfer anchor):
+
+```sh
+# 1. Build real Rust mastercoin-tx binary:
+cargo build --release --manifest-path rust/Cargo.toml --bin mastercoin-tx
+
+# 2. Run in auto mode (uses omnicored -regtest if present, else simulated loopback RPC):
+python3 contrib/mastercoin/commerce-e2e/regtest_commerce_dcan_e2e.py --mode simulated --json
+
+# 3. Run against a live omnicored -regtest daemon:
+python3 contrib/mastercoin/commerce-e2e/regtest_commerce_dcan_e2e.py \
+  --mode regtest --omnicored ./src/omnicored --json
+
+# 4. Run all commerce-e2e unit tests with ResourceWarning as error:
+python3 -W error::ResourceWarning -m unittest discover -s contrib/mastercoin/commerce-e2e -v
+```
+
