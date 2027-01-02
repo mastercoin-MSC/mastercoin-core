@@ -9,7 +9,9 @@ documentation, and frontend security invariants across the repository:
      - Every crate declares MIT license and Rust 2021+ edition (directly or via workspace).
      - Every crate outside `PLONKY3_BOUNDARY_CRATES` has ZERO external `crates.io`
        dependencies across `[dependencies]`, `[dev-dependencies]`, `[build-dependencies]`,
-       and `[target.*.dependencies]`, and does not pull any Plonky3 boundary crate.
+       and `[target.*.dependencies]`, except the allowlisted RustCrypto wallet-custody
+       crates in `mastercoin-shielded` (inherited transitively by its dependents), and
+       does not pull any Plonky3 boundary crate.
   2. Shielded mirror parity:
      - Invokes `contrib/mastercoin/tools/check_shielded_mirror.py`.
   3. Web / Extension / Desktop / Commerce UI static security hygiene:
@@ -46,8 +48,9 @@ except ModuleNotFoundError:  # Python < 3.11
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 # Explicitly isolated STARK / Plonky3 crates permitted to depend on pinned
-# crates.io packages (and on each other). All other workspace crates must be
-# 100% pure-std zero-crates.io.
+# crates.io packages (and on each other). Other workspace crates must be
+# pure-std zero-crates.io except `mastercoin-shielded` (and transitive
+# dependents inheriting its allowlisted RustCrypto custody crates below).
 PLONKY3_BOUNDARY_CRATES: Set[str] = {
     "mastercoin-stark",
     "mastercoin-ledger-core",
@@ -58,7 +61,8 @@ PLONKY3_BOUNDARY_CRATES: Set[str] = {
     "mastercoin-wasm",
 }
 
-# PR #1026 review: wallet catalog custody may use these audited RustCrypto crates.
+# PR #1026 review: `mastercoin-shielded` wallet catalog custody may use these
+# RustCrypto crates (workspace crates depending on it inherit them transitively).
 SHIELDED_CUSTODY_CRATES: Set[str] = {
     "chacha20poly1305",
     "argon2",
@@ -179,8 +183,8 @@ def check_workspace_crates(repo_root: Path) -> AuditCheck:
     ws_license = ws_pkg.get("license")
     ws_edition = ws_pkg.get("edition")
 
-    zero_dep_count = 0
-    plonky3_count = 0
+    member_manifests: List[Tuple[Path, Dict[str, Any], str]] = []
+    dir_to_name: Dict[Path, str] = {}
 
     for rel in members:
         crate_toml = repo_root / "rust" / rel / "Cargo.toml"
@@ -191,6 +195,18 @@ def check_workspace_crates(repo_root: Path) -> AuditCheck:
         cdata = _load_toml(crate_toml)
         pkg = cdata.get("package", {})
         crate_name = pkg.get("name", Path(rel).name)
+        member_manifests.append((crate_toml, cdata, crate_name))
+        dir_to_name[crate_toml.parent.resolve()] = crate_name
+
+    internal_deps: Dict[str, Set[str]] = {}
+    direct_custody_crates: Set[str] = set()
+    direct_ext_crates: Set[str] = set()
+    forbidden_ext_crates: Set[str] = set()
+    plonky3_members: List[str] = []
+    non_boundary_members: List[str] = []
+
+    for crate_toml, cdata, crate_name in member_manifests:
+        pkg = cdata.get("package", {})
 
         # License check (MIT directly or via workspace inheritance)
         lic = pkg.get("license")
@@ -210,30 +226,50 @@ def check_workspace_crates(repo_root: Path) -> AuditCheck:
         if eff_ed not in ("2021", "2024"):
             findings.append(f"{crate_name}: expected edition 2021/2024, got {eff_ed!r}")
 
+        deps_for_crate: Set[str] = set()
+        internal_deps[crate_name] = deps_for_crate
+
         if crate_name in PLONKY3_BOUNDARY_CRATES:
-            plonky3_count += 1
+            plonky3_members.append(crate_name)
+            for _sec_name, dep_tbl in _iter_dep_tables(cdata):
+                for dep_key, dep_spec in dep_tbl.items():
+                    if not isinstance(dep_spec, dict) or "path" not in dep_spec:
+                        direct_ext_crates.add(crate_name)
+                        continue
+                    if "version" in dep_spec or "git" in dep_spec:
+                        direct_ext_crates.add(crate_name)
+                    dep_target = (crate_toml.parent / str(dep_spec["path"])).resolve()
+                    target_name = dir_to_name.get(dep_target, dep_spec.get("package", dep_key))
+                    deps_for_crate.add(target_name)
             continue
 
-        zero_dep_count += 1
+        non_boundary_members.append(crate_name)
         for sec_name, dep_tbl in _iter_dep_tables(cdata):
             for dep_key, dep_spec in dep_tbl.items():
                 if (
                     crate_name == "mastercoin-shielded"
                     and dep_key in SHIELDED_CUSTODY_CRATES
                 ):
+                    direct_custody_crates.add(crate_name)
+                    direct_ext_crates.add(crate_name)
                     continue
                 if not isinstance(dep_spec, dict) or "path" not in dep_spec:
+                    forbidden_ext_crates.add(crate_name)
+                    direct_ext_crates.add(crate_name)
                     findings.append(
                         f"{crate_name} [{sec_name}]: external crates.io dependency forbidden: {dep_key}"
                     )
                     continue
                 if "version" in dep_spec or "git" in dep_spec:
+                    forbidden_ext_crates.add(crate_name)
+                    direct_ext_crates.add(crate_name)
                     findings.append(
                         f"{crate_name} [{sec_name}]: mixed external spec forbidden: {dep_key}"
                     )
                     continue
                 dep_target = (crate_toml.parent / str(dep_spec["path"])).resolve()
-                dep_crate_name = dep_spec.get("package", dep_key)
+                dep_crate_name = dir_to_name.get(dep_target, dep_spec.get("package", dep_key))
+                deps_for_crate.add(dep_crate_name)
                 if not dep_target.is_dir():
                     findings.append(
                         f"{crate_name} [{sec_name}]: missing path target {dep_spec['path']}"
@@ -243,10 +279,48 @@ def check_workspace_crates(repo_root: Path) -> AuditCheck:
                         f"{crate_name} [{sec_name}]: zero-dep crate depends on Plonky3 boundary crate {dep_crate_name}"
                     )
 
+    def _reaches_any(start: str, targets: Set[str]) -> bool:
+        stack = list(internal_deps.get(start, ()))
+        seen: Set[str] = {start}
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            if cur in targets:
+                return True
+            stack.extend(internal_deps.get(cur, ()))
+        return False
+
+    pure_std_count = 0
+    direct_custody_count = 0
+    transitive_custody_count = 0
+    for crate_name in non_boundary_members:
+        if crate_name in forbidden_ext_crates:
+            continue
+        if crate_name in direct_custody_crates:
+            direct_custody_count += 1
+        elif _reaches_any(crate_name, direct_custody_crates):
+            transitive_custody_count += 1
+        else:
+            pure_std_count += 1
+
+    plonky3_count = len(plonky3_members)
+    plonky3_with_ext_count = sum(
+        1
+        for crate_name in plonky3_members
+        if crate_name in direct_ext_crates or _reaches_any(crate_name, direct_ext_crates)
+    )
+    plonky3_zero_dep_count = plonky3_count - plonky3_with_ext_count
+
     ok = len(findings) == 0
     detail = (
         f"{len(members)} workspace crates audited "
-        f"({zero_dep_count} pure-std zero-crates.io, {plonky3_count} Plonky3-boundary, "
+        f"({pure_std_count} pure-std zero-crates.io, "
+        f"{direct_custody_count} direct RustCrypto-custody, "
+        f"{transitive_custody_count} transitive RustCrypto-custody, "
+        f"{plonky3_count} Plonky3-boundary [{plonky3_with_ext_count} with external deps, "
+        f"{plonky3_zero_dep_count} currently zero-dep], "
         f"{len(findings)} finding(s))"
     )
     return AuditCheck("workspace_crate_inventory", ok, detail, findings)

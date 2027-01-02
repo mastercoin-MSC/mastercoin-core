@@ -117,6 +117,68 @@ class AuditCodebaseCohesionTests(unittest.TestCase):
             self.assertIn("inline HTML on* event handler", joined)
             self.assertIn("missing Content-Security-Policy", joined)
 
+    def test_classifies_rustcrypto_custody_honestly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(
+                root / "rust/Cargo.toml",
+                '[workspace]\nmembers = [\n'
+                '  "crates/mastercoin-pure",\n'
+                '  "crates/mastercoin-shielded",\n'
+                '  "crates/mastercoin-dependent",\n'
+                '  "crates/mastercoin-stark",\n'
+                '  "crates/mastercoin-ledger-core",\n'
+                ']\n[workspace.package]\nlicense = "MIT"\nedition = "2021"\n',
+            )
+            _write(
+                root / "rust/crates/mastercoin-pure/Cargo.toml",
+                '[package]\nname = "mastercoin-pure"\nversion = "0.1.0"\nedition = "2021"\nlicense = "MIT"\n',
+            )
+            _write(
+                root / "rust/crates/mastercoin-shielded/Cargo.toml",
+                '[package]\nname = "mastercoin-shielded"\nversion = "0.1.0"\nedition = "2021"\nlicense = "MIT"\n\n'
+                '[dependencies]\nchacha20poly1305 = "=0.11.0"\nargon2 = "=0.6.0"\n',
+            )
+            _write(
+                root / "rust/crates/mastercoin-dependent/Cargo.toml",
+                '[package]\nname = "mastercoin-dependent"\nversion = "0.1.0"\nedition = "2021"\nlicense = "MIT"\n\n'
+                '[dependencies]\nmastercoin-shielded = { path = "../mastercoin-shielded" }\n',
+            )
+            _write(
+                root / "rust/crates/mastercoin-stark/Cargo.toml",
+                '[package]\nname = "mastercoin-stark"\nversion = "0.1.0"\nedition = "2021"\nlicense = "MIT"\n\n'
+                '[dependencies]\np3-baby-bear = "0.2"\n',
+            )
+            _write(
+                root / "rust/crates/mastercoin-ledger-core/Cargo.toml",
+                '[package]\nname = "mastercoin-ledger-core"\nversion = "0.1.0"\nedition = "2021"\nlicense = "MIT"\n',
+            )
+            res = acc.check_workspace_crates(root)
+            self.assertTrue(res.ok, res.findings)
+            self.assertIn("1 pure-std zero-crates.io", res.detail)
+            self.assertIn("1 direct RustCrypto-custody", res.detail)
+            self.assertIn("1 transitive RustCrypto-custody", res.detail)
+            self.assertIn("2 Plonky3-boundary [1 with external deps, 1 currently zero-dep]", res.detail)
+
+    def test_rejects_custody_crate_outside_mastercoin_shielded(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(
+                root / "rust/Cargo.toml",
+                '[workspace]\nmembers = ["crates/mastercoin-other"]\n[workspace.package]\nlicense = "MIT"\nedition = "2021"\n',
+            )
+            _write(
+                root / "rust/crates/mastercoin-other/Cargo.toml",
+                '[package]\nname = "mastercoin-other"\nversion = "0.1.0"\nedition = "2021"\nlicense = "MIT"\n\n'
+                '[dependencies]\nchacha20poly1305 = "=0.11.0"\n',
+            )
+            res = acc.check_workspace_crates(root)
+            self.assertFalse(res.ok)
+            self.assertNotIn("1 pure-std zero-crates.io", res.detail)
+            self.assertTrue(
+                any("external crates.io dependency forbidden: chacha20poly1305" in f for f in res.findings)
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

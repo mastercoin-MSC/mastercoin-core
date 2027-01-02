@@ -107,37 +107,37 @@
           ]
         },
         msc1: {
-          label: "UNIFIED BECH32M ADDRESS (ZIP-316 STYLE TLV RECEIVERS)",
+          label: "UNIFIED BECH32M ADDRESS (FIXED VERSIONED v0 / v1 PAYLOADS)",
           segments: [
             "msc1",
-            "q9k4x7v2p0n8e5t6r3y2u8w4c7a9s1",
-            "d2f3g4h5j6k7l8m9n0p2",
-            "q3r4s5t6u7v8w9x0y1z2"
+            "0x00|0x01 ",
+            "pk_hash(32B) ",
+            "[mcqr_scheme(1B) || mcqr_pq_root(32B)]"
           ],
           slices: [
             {
               tag: "HRP: msc1",
               title: "Network-Scoped Bech32m Prefix",
-              desc: "Mainnet uses msc1, Signet uses smsc1, Testnet uses tmsc1. Checksum validation prevents cross-network mis-sends before signing.",
-              meta: ["Encoding: Bech32m (BIP-350)", "Spec: UNIFIED-MSC1-ADDRESS-SPEC.md"]
+              desc: "Mainnet uses msc1, Signet uses smsc1, Testnet uses tmsc1, Regtest uses rmsc1. Off-chain mastercoin-shielded pool addresses are evicted onto mscpool1/smscpool1/tmscpool1/rmscpool1.",
+              meta: ["Encoding: Bech32m (BIP-350)", "Codec: mastercoin-wire::unified_addr"]
             },
             {
-              tag: "TLV 0x01 · Shielded PQ",
-              title: "Hybrid ML-KEM-768 + X25519 Shielded Receiver",
-              desc: "Preferred private receiver for Plonky3 STARK shielded transfers. Notes are encrypted under both classical X25519 and post-quantum ML-KEM-768.",
-              meta: ["KEM: ML-KEM-768 + X25519", "Proof: Hash-only Plonky3 STARK"]
+              tag: "Version Byte",
+              title: "Fixed Versioned Payload (Not ZIP-316 TLV)",
+              desc: "Version 0x00 encodes a 33-byte pool-less Plonky3 STARK receiver; version 0x01 encodes a 66-byte STARK + hash-only MCQR receiver. Max length is 128 chars.",
+              meta: ["v0: 33 B (63-64 chars)", "v1: 66 B (116-117 chars)"]
             },
             {
-              tag: "TLV 0x02 · L1 Bitcoin",
-              title: "Transparent Bitcoin / Omni Fallback Receiver",
-              desc: "Lets legacy L1 Bitcoin or Omni senders pay directly on-chain while modern wallets automatically upgrade to shielded transfers.",
-              meta: ["Compat: P2PKH / P2WPKH / P2TR", "Zero wallet fragmentation"]
+              tag: "pk_hash(32B)",
+              title: "Pool-less Plonky3 STARK Receiver",
+              desc: "32-byte receiver hash for pool-less Plonky3 STARK private transfers (hash-based PQ soundness; active on Signet #751, parked on mainnet behind #306).",
+              meta: ["Offset: bytes 1..33", "Crate: mastercoin-stark"]
             },
             {
-              tag: "TLV 0x03 · Stealth Msg",
-              title: "MSCM1 Encrypted Commerce & Invoice Endpoint",
-              desc: "Carries wallet-key-native hybrid-PQ messaging metadata for private invoices, escrow handshakes, and zero-leakage receipts.",
-              meta: ["Protocol: MSCM1", "Zero cleartext metadata"]
+              tag: "v1 MCQR (33B)",
+              title: "Hash-Only Post-Quantum Recovery Root",
+              desc: "Optional v1 extension binding a 1-byte mcqr_scheme tag and 32-byte mcqr_pq_root hash-only recovery commitment.",
+              meta: ["Offset: bytes 33..66", "Spec: UNIFIED-MSC1-ADDRESS-SPEC.md"]
             }
           ]
         },
@@ -177,37 +177,37 @@
           ]
         },
         pq: {
-          label: "POST-QUANTUM CRYPTOGRAPHY STACK (HASH-ONLY & HYBRID DEFENSE)",
+          label: "CRYPTOGRAPHY LAYERS (PQ SOUNDNESS VS. PQ ENCRYPTION VS. CLASSICAL)",
           segments: [
-            "Plonky3 STARK  ·  ",
-            "SHA-256 Bonsai (40B / 7,812B)  ·  ",
-            "ML-KEM-768 + X25519  ·  ",
-            "QSB Mainnet #981,797"
+            "Plonky3 STARK (PQ proofs)  ·  ",
+            "ML-KEM-768+X25519 (M2 enc only)  ·  ",
+            "QSB #981,797 (bits80)  ·  ",
+            "force_exit (ECDSA)"
           ],
           slices: [
             {
               tag: "Plonky3 STARK",
-              title: "Hash-Only Zero-Knowledge Proofs",
-              desc: "Private transfer validity relies solely on collision-resistant hash functions—no trusted setup ceremony and no discrete-log curve assumptions.",
-              meta: ["Assumption: Hash-only", "Crate: mastercoin-stark"]
-            },
-            {
-              tag: "SHA-256 Bonsai",
-              title: "Stateless Hypertree-Pruned PQ Signatures",
-              desc: "ZIP 274-aligned pure-std SHA-256/HMAC-SHA256 stateless signer with 40-byte public keys, 7,812-byte signatures, and Hqk hardware-wallet split-proving.",
-              meta: ["PK: 40 B · Sig: 7,812 B", "Module: mastercoin-wire::bonsai_sig"]
+              title: "Hash-Only Zero-Knowledge Proofs (PQ Soundness)",
+              desc: "Private transfer validity and authorization rely solely on hash functions—no trusted setup and no discrete-log curve assumptions (Signet #751 live; mainnet parked behind #306).",
+              meta: ["Assumption: Hash-only PQ", "Crate: mastercoin-stark"]
             },
             {
               tag: "ML-KEM-768 + X25519",
-              title: "Hybrid Post-Quantum Note Encryption",
-              desc: "Defends shielded note confidentiality against harvest-now-decrypt-later adversaries while keeping classical X25519 defense-in-depth.",
-              meta: ["Envelope: v3 Hybrid PQ", "Crate: mastercoin-shielded"]
+              title: "M2 Pool: PQ Note Encryption Only",
+              desc: "mastercoin-shielded M2 uses hybrid ML-KEM-768 + X25519 strictly for note/memo confidentiality (pq_kem.rs). Its Bulletproofs, Triptych, and asset-surjection validity proofs remain classical secp256k1.",
+              meta: ["Soundness: Classical secp256k1", "Crate: mastercoin-shielded"]
             },
             {
               tag: "QSB Vaults",
-              title: "Quantum-Safe Bitcoin L1 Spend Authorization",
-              desc: "Bare-script hash-preimage authorization proven live on Bitcoin mainnet at block 981,797—no Bitcoin soft fork required.",
-              meta: ["Mainnet Proof: Block 981,797", "Crate: mastercoin-pqsb"]
+              title: "BTC-Only PQSB-SegWit Spend (#65)",
+              desc: "Mainnet block 981,797 (bits80: ~80-bit classical / ~40-bit Grover in-flight, 153.29-bit at rest; 33 ECDSA checks binding 105 HASH160 commitments, 0 OP_RETURN). Signet rehearsal56: block 336,864.",
+              meta: ["Mainnet: Block 981,797", "Crate: mastercoin-pqsb"]
+            },
+            {
+              tag: "Native BTC Exit",
+              title: "Classical P2WSH Today (PR #1204 Proposed)",
+              desc: "force_exit.rs builds classical secp256k1 P2WSH witness scripts (OP_CHECKSIGVERIFY, 2-of-3 OP_CHECKMULTISIG, OP_CHECKSIG, OP_SHA256) today. An opt-in hybrid QSB escape leaf is proposed in PR #1204.",
+              meta: ["Today: Classical ECDSA", "Proposed: PR #1204"]
             }
           ]
         },
@@ -222,7 +222,7 @@
           slices: [
             {
               tag: "Type 10 · 10 B",
-              title: "Savings Mark (FEATURE_SAVINGS = 23)",
+              title: "Savings Mark (spec-only; not in rules.h)",
               desc: "Binds an address to a block reversal window (6–12,960 blocks) and optional cold guardian. Tightening is immediate; loosening requires max(W_old, 144) blocks.",
               meta: ["Size: 10 bytes fixed", "Spec: design/REVERSIBLE-SENDS.md"]
             },
@@ -234,7 +234,7 @@
             },
             {
               tag: "Type 12 · 24 B",
-              title: "Rate-Limit Mark (FEATURE_RATELIMIT = 24)",
+              title: "Rate-Limit Mark (spec-only; not in rules.h)",
               desc: "Caps cumulative outbound spend per (address, property) over a rolling window (H - W, H] with an owner-chosen removal delay (144–4,320 blocks).",
               meta: ["Size: 24 bytes fixed", "Spec: design/RATE-LIMITED-ADDRESSES.md"]
             },
@@ -391,38 +391,38 @@
             "Bitcoin Core 24.1 on main; CMake-based Core 32.1 port under active CI verification."
           ],
           rows: [
-            ["Consensus Core", "<code>src/omnicore/</code> (C++20, v0.12.0.1 parity)"],
+            ["Consensus Core", "<code>src/omnicore/</code> (C++17 default; <code>--enable-c++20</code> opt-in; v0.12.0.1 parity)"],
             ["Wire Codec", "<code>mastercoin-wire</code> (pure-std, zero deps)"],
             ["Rust Indexer", "<code>mastercoin-indexer</code> (reorg-safe, JSON-RPC)"],
             ["TX Builder", "<code>mastercoin-tx</code> (offline Class C + quantum hygiene)"]
           ]
         },
         pq: {
-          title: "Unified msc1 Privacy & Hash-Only Post-Quantum Stack",
-          desc: "Built for multi-decade asset longevity: combine transparent Bitcoin liquidity with private Plonky3 STARK transfers, ML-KEM-768 encryption, and stateless SHA-256 Bonsai signatures.",
+          title: "Unified msc1 Privacy & Post-Quantum Layers",
+          desc: "Built for multi-decade asset longevity: combine transparent Bitcoin liquidity with hash-based Plonky3 STARK proofs (PQ soundness) and hybrid ML-KEM-768 + X25519 note encryption (M2 pool).",
           bullets: [
-            "Single Bech32m address (msc1 / smsc1) eliminates address-type confusion for users and wallets.",
-            "Plonky3 STARK private transfer prover + mastercoin-batcher relay + browser WASM view.",
-            "MCQR L1 emergency hash-only recovery registry anchored in AnyData payloads."
+            "Fixed versioned Bech32m addresses (msc1 / smsc1 v0/v1); pool prototypes evicted to mscpool1 / smscpool1.",
+            "Plonky3 STARK private transfer prover + mastercoin-batcher relay + browser WASM view (hash-based PQ soundness).",
+            "mastercoin-shielded M2 uses ML-KEM-768 + X25519 for note encryption only alongside classical secp256k1 proofs."
           ],
           rows: [
-            ["Unified Codec", "<code>mastercoin-wire::unified_addr</code>"],
-            ["STARK Prover", "<code>mastercoin-stark</code> + <code>mastercoin-private-sender</code>"],
-            ["Shielded Pool", "<code>mastercoin-shielded</code> (ML-KEM-768 + X25519)"],
-            ["Stateless PQ Sig", "<code>mastercoin-wire::bonsai_sig</code> (ZIP 274 layout)"]
+            ["Unified Codec", "<code>mastercoin-wire::unified_addr</code> (v0/v1 fixed layout)"],
+            ["STARK Prover", "<code>mastercoin-stark</code> + <code>mastercoin-private-sender</code> (PQ proofs)"],
+            ["Shielded Pool", "<code>mastercoin-shielded</code> (PQ encryption; classical secp256k1 proofs)"],
+            ["Native BTC Exit", "<code>force_exit.rs</code> (classical ECDSA; hybrid QSB escape in PR #1204)"]
           ]
         },
         safety: {
-          title: "Protocol-Level Custody Safety (Phase 3)",
-          desc: "Hardware wallets protect keys at rest; Mastercoin's whitepaper safety primitives protect funds even after a hot key is stolen, enforced deterministically at the protocol layer.",
+          title: "Protocol-Level Custody Safety (Phase 3 Designs)",
+          desc: "Hardware wallets protect keys at rest; Mastercoin's whitepaper safety specifications protect funds even after a hot key is stolen. Wire codecs exist in mastercoin-wire; L1 consensus enforcement is spec-only today.",
           bullets: [
             "Savings Addresses (Types 10, 11, 0 v1): hold outbound sends in SAVINGS_RESERVE for W blocks; cold guardian can claw back or sweep.",
             "Rate-Limited Addresses (Types 12, 14): rolling-window (H-W, H] outflow cap per property with delayed loosening/removal.",
-            "All L1 consensus gates stay at NEVER_ACTIVATED_BLOCK on mainnet until full replay and explicit governance activation."
+            "No FEATURE_SAVINGS / FEATURE_RATELIMIT gates exist in src/omnicore/rules.h yet."
           ],
           rows: [
-            ["Savings Engine", "<code>mastercoin-indexer::savings</code> (FEATURE_SAVINGS = 23)"],
-            ["Rate Limits", "<code>mastercoin-indexer::rate_limit</code> (FEATURE_RATELIMIT = 24)"],
+            ["Savings Spec", "<code>doc/mastercoin/design/REVERSIBLE-SENDS.md</code> (spec-only)"],
+            ["Rate Limits Spec", "<code>doc/mastercoin/design/RATE-LIMITED-ADDRESSES.md</code> (spec-only)"],
             ["Wire Codecs", "<code>mastercoin-wire::payload</code> (Types 10/11/12/14/0v1)"],
             ["Dust & Fees", "<code>design/DUST-MULTIPLIER-AND-FEE-FRICTION.md</code>"]
           ]
@@ -483,13 +483,13 @@
         },
         rust: {
           code: [
-            "# Build & test the pure-std Rust workspace (release mode runs big-int crypto in ~2s)",
+            "# Build & test the 27-crate Rust workspace (release mode runs big-int crypto in ~2s)",
             "cargo test --release --manifest-path rust/Cargo.toml",
             "",
-            "# Audit codebase cohesion & zero-crates.io boundary",
+            "# Audit codebase cohesion & crates.io boundary split",
             "python3 contrib/mastercoin/tools/audit_codebase_cohesion.py"
           ].join("\n"),
-          note: "20 core crates compile with zero external crates.io dependencies for reproducible offline and air-gapped builds."
+          note: "13 pure-std crates compile with zero external crates.io dependencies (7 inherit RustCrypto custody deps via mastercoin-shielded; 7 are in the Plonky3 STARK boundary)."
         },
         regtest: {
           code: [
