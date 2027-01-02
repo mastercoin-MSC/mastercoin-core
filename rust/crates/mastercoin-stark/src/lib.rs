@@ -61,6 +61,8 @@ pub mod recursive_sponge_air;
 pub mod sha256;
 #[cfg(feature = "prover")]
 pub mod verifier;
+#[cfg(feature = "prover")]
+pub mod verifier_ood_eval;
 pub mod witness;
 
 pub use address::{
@@ -137,6 +139,10 @@ pub use recursive_sponge_air::{
 };
 #[cfg(feature = "prover")]
 pub use verifier::{verify_stark_proof, Plonky3PrivateVerifier};
+#[cfg(feature = "prover")]
+pub use verifier_ood_eval::{
+    eval_batch_transfer_ood, eval_batch_transfer_ood_at_selectors, BATCH_TRANSFER_NUM_CONSTRAINTS,
+};
 pub use witness::{
     fold_merkle_path, keypair_from_seed, statement_for_witness, InputNoteWitness, NoteTree,
     OutputNoteWitness, TransferWitness,
