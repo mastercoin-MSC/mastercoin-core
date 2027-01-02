@@ -41,8 +41,18 @@ const GY: [u64; 4] = [
 
 #[inline(always)]
 fn ct_select_u64(choice: u64, a: u64, b: u64) -> u64 {
-    let mask = 0u64.wrapping_sub(choice & 1);
+    let mask = core::hint::black_box(0u64.wrapping_sub(choice & 1));
     (a & mask) | (b & !mask)
+}
+
+#[inline(always)]
+fn ct_select_u256_limbs(choice: u64, a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    [
+        ct_select_u64(choice, a[0], b[0]),
+        ct_select_u64(choice, a[1], b[1]),
+        ct_select_u64(choice, a[2], b[2]),
+        ct_select_u64(choice, a[3], b[3]),
+    ]
 }
 
 #[inline]
@@ -78,12 +88,6 @@ fn sub_u256_ct(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], u64) {
         borrow = (b1 as u64) | (b2 as u64);
     }
     (out, borrow)
-}
-
-#[inline]
-fn sub_u256(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], bool) {
-    let (out, b) = sub_u256_ct(a, b);
-    (out, b != 0)
 }
 
 #[inline]
@@ -183,42 +187,43 @@ impl Fe {
         ct_select_fe(self.ct_is_zero(), Fe::ZERO, Fe(r))
     }
 
+    #[inline(never)]
     pub fn mul(self, rhs: Fe) -> Fe {
-        let w = mul_u256_wide(&self.0, &rhs.0);
-        Self::reduce_wide(&w)
+        let t = mul_u256_wide(&self.0, &rhs.0);
+        // Reduce 512-bit t mod P using 2^256 ≡ P_COMPLEMENT (mod P), branchlessly.
+        let c = P_COMPLEMENT as u128;
+        let mut acc = [0u64; 5];
+        let mut carry = 0u128;
+        for i in 0..4 {
+            let v = (t[i] as u128) + (t[i + 4] as u128) * c + carry;
+            acc[i] = v as u64;
+            carry = v >> 64;
+        }
+        acc[4] = carry as u64;
+
+        let mut out = [0u64; 4];
+        let prod = (acc[4] as u128) * c;
+        let v0 = (acc[0] as u128) + (prod & 0xFFFF_FFFF_FFFF_FFFF);
+        out[0] = v0 as u64;
+        let mut carry2 = (v0 >> 64) + (prod >> 64);
+        for i in 1..4 {
+            let vi = (acc[i] as u128) + carry2;
+            out[i] = vi as u64;
+            carry2 = vi >> 64;
+        }
+        // Unconditional third fold for carry2 (0 or 1).
+        let (s3, c3) = add_u256(&out, &[P_COMPLEMENT.wrapping_mul(carry2 as u64), 0, 0, 0]);
+        out = s3;
+        // Two branchless conditional subtractions of P guarantee out < P since out < 2P.
+        let (r1, b1) = sub_u256_ct(&out, &P);
+        out = ct_select_u256_limbs((c3 as u64) | (b1 ^ 1), r1, out);
+        let (r2, b2) = sub_u256_ct(&out, &P);
+        out = ct_select_u256_limbs(b2 ^ 1, r2, out);
+        Fe(out)
     }
 
     pub fn sq(self) -> Fe {
         self.mul(self)
-    }
-
-    fn reduce_wide(w: &[u64; 8]) -> Fe {
-        // w = lo + hi * 2^256 ≡ lo + hi * P_COMPLEMENT (mod p)
-        let mut t = [0u64; 5];
-        let mut carry = 0u128;
-        for i in 0..4 {
-            let v = (w[i] as u128) + (w[i + 4] as u128) * (P_COMPLEMENT as u128) + carry;
-            t[i] = v as u64;
-            carry = v >> 64;
-        }
-        t[4] = carry as u64;
-
-        let mut out = [0u64; 4];
-        let mut c2 = (t[4] as u128) * (P_COMPLEMENT as u128);
-        for i in 0..4 {
-            let v = (t[i] as u128) + c2;
-            out[i] = v as u64;
-            c2 = v >> 64;
-        }
-        if c2 != 0 {
-            let extra = (c2 as u64) * P_COMPLEMENT;
-            let (s, _) = add_u256(&out, &[extra, 0, 0, 0]);
-            out = s;
-        }
-        if cmp_u256(&out, &P) != std::cmp::Ordering::Less {
-            out = sub_u256(&out, &P).0;
-        }
-        Fe(out)
     }
 
     pub fn pow_bytes(self, exp_be: &[u8; 32]) -> Fe {
@@ -295,12 +300,11 @@ impl Scalar {
         }
     }
 
+    #[inline(never)]
     pub fn from_be_bytes_mod_n(b: &[u8; 32]) -> Self {
-        let mut l = from_be(b);
-        if cmp_u256(&l, &N) != std::cmp::Ordering::Less {
-            l = sub_u256(&l, &N).0;
-        }
-        Scalar(l)
+        let l = from_be(b);
+        let (r, borrow) = sub_u256_ct(&l, &N);
+        Scalar(ct_select_u256_limbs(borrow ^ 1, r, l))
     }
 
     pub fn to_be_bytes(self) -> [u8; 32] {
@@ -311,35 +315,86 @@ impl Scalar {
         self.0 == [0, 0, 0, 0]
     }
 
+    #[inline(never)]
     pub fn add(self, rhs: Scalar) -> Scalar {
-        let (s, c) = add_u256(&self.0, &rhs.0);
-        if c || cmp_u256(&s, &N) != std::cmp::Ordering::Less {
-            Scalar(sub_u256(&s, &N).0)
-        } else {
-            Scalar(s)
-        }
+        let (s, carry) = add_u256(&self.0, &rhs.0);
+        let (r, borrow) = sub_u256_ct(&s, &N);
+        let reduce = (carry as u64) | (borrow ^ 1);
+        Scalar(ct_select_u256_limbs(reduce, r, s))
     }
 
+    #[inline(never)]
     pub fn sub(self, rhs: Scalar) -> Scalar {
-        let (d, b) = sub_u256(&self.0, &rhs.0);
-        if b {
-            Scalar(add_u256(&d, &N).0)
-        } else {
-            Scalar(d)
-        }
+        let (d, borrow) = sub_u256_ct(&self.0, &rhs.0);
+        let (r, _) = add_u256(&d, &N);
+        Scalar(ct_select_u256_limbs(borrow, r, d))
     }
 
+    #[inline(never)]
     pub fn neg(self) -> Scalar {
-        if self.is_zero() {
-            Scalar::ZERO
-        } else {
-            Scalar(sub_u256(&N, &self.0).0)
-        }
+        let (r, _) = sub_u256_ct(&N, &self.0);
+        let or_all = self.0[0] | self.0[1] | self.0[2] | self.0[3];
+        let is_zero = ((or_all | or_all.wrapping_neg()) >> 63) ^ 1;
+        Scalar(ct_select_u256_limbs(is_zero, [0, 0, 0, 0], r))
     }
 
+    #[inline(never)]
     pub fn mul(self, rhs: Scalar) -> Scalar {
-        let w = mul_u256_wide(&self.0, &rhs.0);
-        Self::reduce_wide(&w)
+        let t = mul_u256_wide(&self.0, &rhs.0);
+        // Fixed-iteration branchless reduction mod N using 2^256 ≡ N_COMPLEMENT (< 2^129).
+        // Fold 1: t[0..4] + t[4..8] * N_COMPLEMENT -> fits in 7 limbs (acc1[0..7], < 2^385).
+        let mut acc1 = [0u64; 8];
+        acc1[0..4].copy_from_slice(&t[0..4]);
+        for i in 0..4 {
+            let hi = t[i + 4] as u128;
+            let mut carry = 0u128;
+            for j in 0..3 {
+                let prod = hi * (N_COMPLEMENT[j] as u128) + (acc1[i + j] as u128) + carry;
+                acc1[i + j] = prod as u64;
+                carry = prod >> 64;
+            }
+            for k in (i + 3)..8 {
+                let s = (acc1[k] as u128) + carry;
+                acc1[k] = s as u64;
+                carry = s >> 64;
+            }
+        }
+        // Fold 2: acc1[0..4] + acc1[4..7] * N_COMPLEMENT -> fits in 5 limbs (acc2[0..5], acc2[4] <= 2).
+        let mut acc2 = [0u64; 6];
+        acc2[0..4].copy_from_slice(&acc1[0..4]);
+        for i in 0..3 {
+            let hi = acc1[i + 4] as u128;
+            let mut carry = 0u128;
+            for j in 0..3 {
+                let prod = hi * (N_COMPLEMENT[j] as u128) + (acc2[i + j] as u128) + carry;
+                acc2[i + j] = prod as u64;
+                carry = prod >> 64;
+            }
+            for k in (i + 3)..6 {
+                let s = (acc2[k] as u128) + carry;
+                acc2[k] = s as u64;
+                carry = s >> 64;
+            }
+        }
+        // Fold 3: acc2[0..4] + acc2[4] * N_COMPLEMENT -> < 2^256 + 3*2^129 < 2*N (carry3 in {0,1}).
+        let mut out = [acc2[0], acc2[1], acc2[2], acc2[3]];
+        let hi = acc2[4] as u128;
+        let mut carry = 0u128;
+        for j in 0..3 {
+            let prod = hi * (N_COMPLEMENT[j] as u128) + (out[j] as u128) + carry;
+            out[j] = prod as u64;
+            carry = prod >> 64;
+        }
+        let s3 = (out[3] as u128) + carry;
+        out[3] = s3 as u64;
+        let carry3 = (s3 >> 64) as u64;
+
+        // Two branchless conditional subtractions of N guarantee out < N.
+        let (r1, b1) = sub_u256_ct(&out, &N);
+        out = ct_select_u256_limbs(carry3 | (b1 ^ 1), r1, out);
+        let (r2, b2) = sub_u256_ct(&out, &N);
+        out = ct_select_u256_limbs(b2 ^ 1, r2, out);
+        Scalar(out)
     }
 
     /// True if `self > N / 2` (EIP-2 / BIP-62 high-S check).
@@ -377,74 +432,6 @@ impl Scalar {
             }
         }
         Some(res)
-    }
-
-    fn reduce_wide(w: &[u64; 8]) -> Scalar {
-        // Reduce 512-bit product mod N using 2^256 ≡ N_COMPLEMENT (mod N)
-        let mut acc = [0u64; 7];
-        for i in 0..4 {
-            acc[i] = w[i];
-        }
-        for i in 0..4 {
-            let hi = w[i + 4] as u128;
-            let mut carry = 0u128;
-            for j in 0..3 {
-                let prod = hi * (N_COMPLEMENT[j] as u128) + (acc[i + j] as u128) + carry;
-                acc[i + j] = prod as u64;
-                carry = prod >> 64;
-            }
-            let mut k = i + 3;
-            while carry > 0 {
-                let sum = (acc[k] as u128) + carry;
-                acc[k] = sum as u64;
-                carry = sum >> 64;
-                k += 1;
-            }
-        }
-        // Second pass for limbs 4..7
-        let mut out = [acc[0], acc[1], acc[2], acc[3]];
-        let mut top = [acc[4], acc[5], acc[6]];
-        while top != [0, 0, 0] {
-            let mut next_top = [0u64; 3];
-            for i in 0..3 {
-                let hi = top[i] as u128;
-                if hi == 0 {
-                    continue;
-                }
-                let mut carry = 0u128;
-                for j in 0..3 {
-                    let idx = i + j;
-                    if idx < 4 {
-                        let prod = hi * (N_COMPLEMENT[j] as u128) + (out[idx] as u128) + carry;
-                        out[idx] = prod as u64;
-                        carry = prod >> 64;
-                    } else {
-                        let prod =
-                            hi * (N_COMPLEMENT[j] as u128) + (next_top[idx - 4] as u128) + carry;
-                        next_top[idx - 4] = prod as u64;
-                        carry = prod >> 64;
-                    }
-                }
-                let mut k = i + 3;
-                while carry > 0 {
-                    if k < 4 {
-                        let s = (out[k] as u128) + carry;
-                        out[k] = s as u64;
-                        carry = s >> 64;
-                    } else {
-                        let s = (next_top[k - 4] as u128) + carry;
-                        next_top[k - 4] = s as u64;
-                        carry = s >> 64;
-                    }
-                    k += 1;
-                }
-            }
-            top = next_top;
-        }
-        while cmp_u256(&out, &N) != std::cmp::Ordering::Less {
-            out = sub_u256(&out, &N).0;
-        }
-        Scalar(out)
     }
 
     /// Modular inverse mod `N` via Fermat's little theorem (`self^(N-2)`).
@@ -562,6 +549,7 @@ impl JacPoint {
         }
     }
 
+    #[inline(never)]
     fn double_ct(self) -> JacPoint {
         let y_sq = self.y.sq();
         let s = self.x.mul(y_sq);
@@ -586,6 +574,7 @@ impl JacPoint {
         ct_select_jac(is_inf, JacPoint::INFINITY, res)
     }
 
+    #[inline(never)]
     fn add_ct(self, rhs: JacPoint) -> JacPoint {
         let z1_zero = self.z.ct_is_zero();
         let z2_zero = rhs.z.ct_is_zero();
@@ -629,6 +618,21 @@ impl JacPoint {
             x: self.x.mul(z_inv2),
             y: self.y.mul(z_inv3),
             infinity: false,
+        }
+    }
+
+    #[inline(never)]
+    fn to_affine_ct(self) -> AffinePoint {
+        let z_is_zero = self.z.ct_is_zero();
+        let z_inv = self.z.inv();
+        let z_inv2 = z_inv.sq();
+        let z_inv3 = z_inv2.mul(z_inv);
+        let x = ct_select_fe(z_is_zero, Fe::ZERO, self.x.mul(z_inv2));
+        let y = ct_select_fe(z_is_zero, Fe::ZERO, self.y.mul(z_inv3));
+        AffinePoint {
+            x,
+            y,
+            infinity: core::hint::black_box(z_is_zero) == 1,
         }
     }
 }
@@ -682,6 +686,19 @@ impl AffinePoint {
                 z: Fe::ONE,
             }
         }
+    }
+
+    #[inline(always)]
+    fn to_jac_ct(self) -> JacPoint {
+        ct_select_jac(
+            self.infinity as u64,
+            JacPoint::INFINITY,
+            JacPoint {
+                x: self.x,
+                y: self.y,
+                z: Fe::ONE,
+            },
+        )
     }
 
     pub fn is_odd_y(self) -> bool {
@@ -747,9 +764,10 @@ pub fn point_add(a: AffinePoint, b: AffinePoint) -> AffinePoint {
 }
 
 /// Branchless constant-time arbitrary-point scalar multiplication (for secret ECDH keys).
+#[inline(never)]
 pub fn scalar_mul_ct(k: Scalar, p: AffinePoint) -> AffinePoint {
     let mut acc = JacPoint::INFINITY;
-    let mut cur = p.to_jac();
+    let mut cur = p.to_jac_ct();
     for &limb in k.0.iter() {
         for bit in 0..64 {
             let b = (limb >> bit) & 1;
@@ -758,10 +776,11 @@ pub fn scalar_mul_ct(k: Scalar, p: AffinePoint) -> AffinePoint {
             cur = cur.double_ct();
         }
     }
-    acc.to_affine()
+    acc.to_affine_ct()
 }
 
 /// Branchless constant-time basepoint multiplication for secret keys/nonces.
+#[inline(never)]
 pub fn mul_g_ct(k: Scalar) -> AffinePoint {
     scalar_mul_ct(k, AffinePoint::G)
 }
