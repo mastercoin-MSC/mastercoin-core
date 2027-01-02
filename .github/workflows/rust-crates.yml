@@ -38,6 +38,8 @@ jobs:
         run: cargo test --release --locked --manifest-path rust/Cargo.toml
       - name: Run web wallet Signet send Node tests
         run: node --test web/mastercoin-wallet/test/signet_send_test.mjs
+      - name: Run desktop UI security hardening Node tests
+        run: node --test rust/crates/mastercoin-desktop/ui/security_hardening.test.mjs
       - name: Build release binaries
         run: cargo build --release --locked --manifest-path rust/Cargo.toml
 
