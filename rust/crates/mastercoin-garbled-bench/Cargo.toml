@@ -1,0 +1,9 @@
+[package]
+name = "mastercoin-garbled-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room, std-only benchmark harness for garbled-circuit (PFHG + Half-Gates/Free-XOR, SHA-256 + BLAKE3 PRFs) STARK-verifier feasibility. Benchmark tooling only; not consensus, not for custody."
+
+[dependencies]

@@ -1,0 +1,80 @@
+# garbled-bench run
+host_cores_available_parallelism=16
+sha256_circuit(abc)=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+
+## measured circuits
+circuit,scheme,prf,and_gates,xor_gates,wires,bytes_per_and,table_bytes,garble_s,garble_and_per_s,eval_s,eval_and_per_s,accounted_peak_bytes
+sha256-compress-1block,Pfhg,Sha256,44544,80128,125442,16,712704,0.0636,700429,0.0314,1419756,2719776
+sha256-compress-1block,Pfhg,Blake3,44544,80128,125442,16,712704,0.0177,2515260,0.0089,5015764,2719776
+sha256-compress-1block,HalfGates,Sha256,44544,80128,125442,32,1425408,0.1317,338302,0.0653,682123,3432480
+sha256-compress-1block,HalfGates,Blake3,44544,80128,125442,32,1425408,0.0389,1145912,0.0172,2591334,3432480
+sha256-p3-2block-padded,Pfhg,Sha256,89088,158562,248164,16,1425408,0.1329,670541,0.0610,1460284,5396032
+sha256-p3-2block-padded,Pfhg,Blake3,89088,158562,248164,16,1425408,0.0390,2284671,0.0198,4496215,5396032
+sha256-p3-2block-padded,HalfGates,Sha256,89088,158562,248164,32,2850816,0.2818,316189,0.1331,669514,6821440
+sha256-p3-2block-padded,HalfGates,Blake3,89088,158562,248164,32,2850816,0.0762,1169697,0.0344,2588511,6821440
+blake3-compress,Pfhg,Sha256,21504,39936,62338,16,344064,0.0346,621780,0.0150,1436982,1341472
+blake3-compress,Pfhg,Blake3,21504,39936,62338,16,344064,0.0091,2375240,0.0044,4890941,1341472
+blake3-compress,HalfGates,Sha256,21504,39936,62338,32,688128,0.0628,342624,0.0307,699683,1685536
+blake3-compress,HalfGates,Blake3,21504,39936,62338,32,688128,0.0197,1093934,0.0086,2494982,1685536
+
+parallel_pfhg_sha256: threads=16 instances=32 wall_s=0.379 aggregate_and_per_s=3763549 per_core_and_per_s=235222
+
+## field gadgets (actual built circuits)
+babybear_addmod: and=160 xor=320
+mul64_32x32: and=5120 xor=6112
+babybear_mul_model_and=5440 ext5_mul_model_and=139200 ext5_add_and=800
+gf2_128_mul_naive_and=16384
+sha256_compression_and=44544 blake3_compression_and=21504
+measured_single_thread_garble_and_per_s: pfhg_sha256=700429 hg_sha256=338302 pfhg_best_prf=2515260
+
+## extrapolation (a) mastercoin-stark v1 outer verifier (BabyBear^5 + SHA-256 FRI)
+width=608 (pinned, mastercoin-stark air.rs WIDTH): compressions=5118 hash_AND=227976192 ext_muls=8740 field_AND=1223600000 total_AND=1451576192 proof_bytes_structural_lower_bound=190996 proof_bytes_measured=240265 input_bits=1924328
+  Pfhg x1: table_GiB=21.630
+  Pfhg x40: table_GiB=865.207
+  Pfhg x100: table_GiB=2.163e3
+  Pfhg garble_time_s: sequential_1core=2072 idealised_8core_instance_parallel=259
+  HalfGates x1: table_GiB=43.260
+  HalfGates x40: table_GiB=1.730e3
+  HalfGates x100: table_GiB=4.326e3
+  HalfGates garble_time_s: sequential_1core=4291 idealised_8core_instance_parallel=536
+  onchain Winternitz(calibrated 7.55 vB/bit): assert=2400 challenge=500 input_pub=14520246 disprove=300 TOTAL_vB=14523446 (14523 kvB, 146 std txs for input pub)
+  onchain Lamport(floor 33 vB/bit): TOTAL_vB=63506024 (63506 kvB, 636 std txs)
+  input_labels_per_instance_MiB=29.4 input_translation_table_MiB=58.7 watcher_total_GiB(tables+labels,PFHG 1x)=21.66
+
+## extrapolation (b) GF(2^128) WHIR + BLAKE3 (published counts, our byte/time arithmetic)
+WHIR 2^18-row Keccak-f trace (2026/2877 line): AND=94100000 published_GB=1.51 our_16B_GB=1.51 input_bits=0
+  PFHG x1: GiB=1.4  HG x1: GiB=2.8
+  PFHG x40: GiB=56.1  HG x40: GiB=112.2
+  PFHG x100: GiB=140.2  HG x100: GiB=280.4
+WHIR recursive zkVM, 4 levels (ePrint 2026/2877): AND=175400000 published_GB=2.81 our_16B_GB=2.81 input_bits=520832
+  PFHG x1: GiB=2.6  HG x1: GiB=5.2
+  PFHG x40: GiB=104.5  HG x40: GiB=209.1
+  PFHG x100: GiB=261.4  HG x100: GiB=522.7
+  onchain Winternitz: TOTAL_vB=3933200 (3933 kvB)  Lamport floor: TOTAL_vB=17190656 (17191 kvB)
+  garble_time_s@measured_pfhg_rate: 1core=250 8core_ideal=31; input_labels_MiB=7.9 watcher_total_GiB(tables+labels,PFHG 1x)=2.62
+WHIR recursive zkVM, revised count (IACR news): AND=218000000 published_GB=3.49 our_16B_GB=3.49 input_bits=564552
+  PFHG x1: GiB=3.2  HG x1: GiB=6.5
+  PFHG x40: GiB=129.9  HG x40: GiB=259.9
+  PFHG x100: GiB=324.8  HG x100: GiB=649.7
+  onchain Winternitz: TOTAL_vB=4263094 (4263 kvB)  Lamport floor: TOTAL_vB=18633416 (18633 kvB)
+  garble_time_s@measured_pfhg_rate: 1core=311 8core_ideal=39; input_labels_MiB=8.6 watcher_total_GiB(tables+labels,PFHG 1x)=3.26
+
+## extrapolation (c) Groth16 wrapper + Argo reference (published sizes, not Boolean-garbled here)
+Argo_MAC_table_MB=25 (arithmetic garbling, BN254 pairing gadget; not PQ, needs pairing-friendly wrapper curve)
+BitVM3_boolean_garbled_Groth16_GB~42 per instance (Boolean reference)
+groth16_input_bits=3072 Winternitz TOTAL_vB=26380 (26.4 kvB) Lamport TOTAL_vB=104576 (104.6 kvB) input_labels_MiB=0.05
+
+VERDICT[mastercoin-stark direct] (best case for garbling: PFHG 16B/AND at fastest measured PRF rate, Winternitz, ideal 8-core instance parallelism)
+  (i)  off-chain table/instance: 1x=21.63 GiB, 40x C&C=865.2 GiB vs <= 2 GiB => FAIL
+       light-watcher storage (gc.tables + input labels; labels alone 29.4 MiB cannot evaluate): 22179 MiB vs <= 64 MiB => FAIL
+  (ii) on-chain worst-case dispute total: 14523 kvB vs <= 200 kvB => FAIL
+  (iii) garbling time/instance 8 cores (measured rate, idealised): 72 s vs <= 120 s => PASS
+
+VERDICT[WHIR GF(2^128)+BLAKE3 (175.4M ref)] (best case for garbling: PFHG 16B/AND at fastest measured PRF rate, Winternitz, ideal 8-core instance parallelism)
+  (i)  off-chain table/instance: 1x=2.61 GiB, 40x C&C=104.5 GiB vs <= 2 GiB => FAIL
+       light-watcher storage (gc.tables + input labels; labels alone 7.9 MiB cannot evaluate): 2684 MiB vs <= 64 MiB => FAIL
+  (ii) on-chain worst-case dispute total: 3933 kvB vs <= 200 kvB => FAIL
+  (iii) garbling time/instance 8 cores (measured rate, idealised): 9 s vs <= 120 s => PASS
+
+VERDICT[Groth16 wrapper + Argo encoding] not a Boolean-garbling candidate: table ~25 MB passes (i), on-chain passes (ii) on small input, but it is pairing-based (not post-quantum) and needs a STARK->Groth16 wrapper prover — outside a hash-based garbled-STARK bridge.
+OVERALL: garbled-STARK (direct mastercoin-stark and WHIR variants) FAILS at least one of (i)/(ii)/(iii) under every measured configuration; see report.
