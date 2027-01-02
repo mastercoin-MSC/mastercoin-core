@@ -4,7 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Shared Signet/regtest private-note view: smsc1/rmsc1 address, packet import, and WAL spent-status (extracted from mastercoin-private-sender; no STARK prover)"
+description = "Shared Signet/regtest private-note view: smsc1/rmsc1 address, packet import, WAL spent-status, and optional P3A4 folded batch verification (disabled by mastercoin-wasm for wasm32)"
+
+[features]
+default = ["p3a4-verify"]
+# Enables zero-trust P3A4 folded batch verification via mastercoin-stark/fold_tree.
+# Browser WASM builds disable default features so rand/getrandom/AIR crates stay out of wasm32.
+p3a4-verify = ["mastercoin-stark/prover"]
 
 [dependencies]
 mastercoin-ledger-core = { path = "../mastercoin-ledger-core" }
