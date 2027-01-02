@@ -46,78 +46,112 @@ code that is reported, fixed, and verified:
 
 ## The cards
 
-### 1. Double-spend the canonical registry
-- **Area:** the SpentRegistry merged in #1064 and every path that pins
-  or checks a nullifier, including the vault-bound note path.
-- **Manner:** construct an end-to-end double-spend, or a spend that
-  links a vault-bound note to its later pool spend.
-- **Not yet tried:** the repair was reviewed for registry disjointness;
-  nobody has attacked the merged result end to end.
-- **Issue:** #1171.
+Active shelf (Round 2 — Jan 2027). Round 1 cards (#1–#8) have already been
+attacked and are listed in the [Covered & Fix-in-Progress](#covered--fix-in-progress-round-1--jan-2027)
+table below so newcomers do not duplicate work.
 
-### 2. Find a gameable swap leg
-- **Area:** `rust/crates/mastercoin-swap` and its adapters, on `main`.
-- **Manner:** adversarial sequences against one leg or one abort/refund
-  path — free-option windows, profitable griefing, secrets leaked by
-  an abort, asymmetric timeouts, a refund an honest party cannot reach.
-- **Not yet tried:** reviews have targeted PR diffs; the merged stack
-  as a whole has not been attacked leg by leg.
-- **Issue:** #1170.
+### 9. Break the Plonky3 STARK verifier & P3B2 batch AIR
+- **Area:** `rust/crates/mastercoin-stark/` (`verifier.rs`, `batch_air.rs`,
+  `batch_codec.rs`, `batch_verifier.rs`, `inner_codec.rs`, `public_inputs.rs`,
+  `recursive_aggregator.rs`).
+- **Manner:** craft proofs or public inputs with non-canonical BabyBear field
+  encodings (`>= p`), inflate value via dummy-input rows in `P3B2` batches, or
+  replay a proof/commitment across `P3T1`, `P3B2`, and `P3A3` domain separators.
+- **Not yet tried:** unit tests cover honest proving and basic negative checks;
+  adversarial codec/boundary inputs across all three proof envelopes have not
+  been fuzzed together on `main`.
 
-### 3. Throw malformed payloads at the freeze/unfreeze decoder
-- **Area:** the Class B freeze/unfreeze payload decoding repaired in
-  #1061 (version bytes 0xFD / 0xFE / 0xFF; P2WPKH, P2WSH and P2TR
-  witness forms).
-- **Manner:** hand-built malformed payloads — truncated, oversized,
-  zero-padded and boundary-length witness data at each version byte.
-- **Not yet tried:** the fix was diff-reviewed and unit-tested; nobody
-  has fuzzed the merged decoder with adversarial payloads.
-- **Issue:** #1172.
+### 10. Attack the plain-BTC escrow arbiter surety path
+- **Area:** `rust/crates/mastercoin-escrow/` (`btc_escrow.rs`, `dispute.rs`,
+  `funding_policy.rs`, `multisig.rs`, merged in #1134).
+- **Manner:** model arbiter collusion with one counterparty, timeout/refund
+  race conditions around locktime boundaries, fee-sniping or RBF griefing of
+  settlement transactions, and surety bond exhaustion or under-collateralization.
+- **Not yet tried:** #1134 merged with unit tests for happy paths and basic
+  dispute transitions; adversarial game-theoretic sequences across the arbiter
+  surety lifecycle have not been exercised end to end.
 
-### 4. Attack the peg oracle at its quorum boundary
-- **Area:** the peg/oracle attestation code on `main`.
-- **Manner:** simulation — attestations at and below the t > n/2
-  boundary, partial-window collection, and price moves engineered
-  against the time-damping rule.
-- **Not yet tried:** the Phase B tightenings are designed from these
-  exact weaknesses; the merged code has not been attacked at the
-  boundary it will be tightened against.
+### 11. Probe QSB witness & grinder malleability
+- **Area:** `rust/crates/mastercoin-pqsb/` (`sighash.rs`, `grinder.rs`,
+  `distance.rs`, `mainnet_guard.rs`, `script_eval.rs`, `verifier.rs`).
+- **Manner:** test whether a witness or sighash can be malleated after signing,
+  whether the grinder accepts weak or under-bound distance thresholds, or
+  whether network/parameter inputs can bypass `mainnet_guard.rs`.
+- **Not yet tried:** individual modules have deterministic unit tests, but
+  adversarial witness mutation and guard-bypass probes across the full
+  prover-to-verifier path have not been run on `main`.
 
-### 5. Verify a public claim against the code
-- **Area:** any public claim — `llms.txt`, mastercoin.org copy, README,
-  release notes.
-- **Manner:** pick one claim, trace it to the code or the chain, and
-  show whether `main` backs it today.
-- **Not yet tried:** the one false claim found so far (a completed
-  replay that had not happened) was found by accident. Most claims
-  have never been traced.
-- **Issue:** #1173.
+### 12. Try to bypass WOTS+ leaf pinning
+- **Area:** `rust/crates/mastercoin-wire`, `rust/crates/mastercoin-tx`, and
+  `rust/crates/mastercoin-escrow` (WOTS+ leaf pinning closed in #1081).
+- **Manner:** attempt cross-context leaf reuse across distinct transactions or
+  escrow states, feed truncated signatures, or trigger leaf-index aliasing and
+  off-by-one boundary wraparound.
+- **Not yet tried:** #1081 closed the SR-2 pinning gaps with targeted
+  regression tests; nobody has attacked the merged three-crate boundary as a
+  single system.
 
-### 6. Hunt for tests that pass by not running
-- **Area:** CI workflows and the test suites they drive.
-- **Manner:** find checks that report success while executing nothing —
-  unset feature flags, environment-gated skips, empty collections,
-  tools run against no inputs.
-- **Not yet tried:** two specimens were found by accident (a security
-  scanner passing on empty input; the #306 force-exit Signet test
-  silently skipping because its flag is never set). Nobody has swept
-  for the species.
-- **Issue:** #1174.
+### 13. Attack shielded bridge reorg & wallet recovery
+- **Area:** `rust/crates/mastercoin-shielded/` (reorg handling merged in #1045;
+  subaddress recovery, note deduplication, and passphrase hardening merged in
+  #1048).
+- **Manner:** simulate multi-block chain reorgs around minted peg-ins and
+  legacy heights, probe subaddress gap-limit and note deduplication collisions,
+  and attempt to bypass the minimum passphrase or equal-output-length guards.
+- **Not yet tried:** #1045 and #1048 were reviewed and tested individually;
+  combined reorg-plus-recovery adversarial sequences have not been run against
+  the merged crate.
 
-### 7. Probe the DEx amount boundaries
-- **Area:** DEx amount arithmetic on `main`.
-- **Manner:** boundary construction — amounts at and past the integer
-  limits, through the merged trading math.
-- **Not yet tried:** a wrap in this area was found live once; the full
-  boundary sweep has never been run.
+### 14. Break private-sender seed & memo recovery
+- **Area:** `rust/crates/mastercoin-private-sender/` (`lib.rs`,
+  `exit_recovery.rs`, `hardening.rs`, merged in #1044).
+- **Manner:** inject corrupted, truncated, or oversized memo envelopes, replay
+  memos across epochs or keys, and provoke scanner desynchronization that drops
+  or misattributes recovered transfers.
+- **Not yet tried:** #1044 verified round-trip seed recovery for well-formed
+  memo sends; hostile on-chain memo payloads and partial-scan interruptions
+  have not been attacked.
 
-### 8. Attack exit liveness
-- **Area:** every holder exit path (force-exit, unshield, swap refund).
-- **Manner:** assume every counterparty and operator disappears at the
-  worst step of the flow; walk whether the holder can still leave,
-  alone, at each step.
-- **Not yet tried:** exit has been verified with counterparties alive;
-  the all-parties-dead walk has not been done path by path.
+### 15. Drain or stall the gasless sponsor & proxy relay
+- **Area:** `rust/crates/mastercoin-sponsor/` (`server.rs`, `relay.rs`,
+  `policy.rs`, `batch_pot.rs`, `clearing_router.rs`, `ratchet.rs`) and
+  `rust/crates/mastercoin-proxy/` (`server.rs`, `ratelimit.rs`, `jsonrpc.rs`,
+  `broadcast.rs`, `allowlist.rs`).
+- **Manner:** craft fee-drain griefing sequences against sponsor budgets,
+  trigger unauthenticated memory or connection exhaustion under concurrent
+  load, or smuggle malformed Class C payloads past proxy allowlist/validation
+  checks.
+- **Not yet tried:** live regtest E2E tests honest sponsor/proxy flows;
+  denial-of-service, quota bypass, and malformed-relay fuzzing have not been
+  attempted against the merged daemons.
+
+### 16. Poison the federated commerce crawler & merchant bridge
+- **Area:** `contrib/mastercoin/discovery-indexer/` (`catalog_crawler.py`,
+  `indexer_node.py`, merged in #1079) and `contrib/mastercoin/merchant-bridge/`
+  (`merchant_bridge.py`, merged in #1078).
+- **Manner:** attempt SSRF and DNS-rebinding against the `.well-known`
+  crawler, serve giant, deeply nested, or cyclic catalogs to exhaust CPU/RAM,
+  and inject adversarial CSV/JSON payloads through Shopify/WooCommerce/Square/GMC
+  imports.
+- **Not yet tried:** #1078 and #1079 shipped with unit tests for expected
+  schemas; hostile external servers and untrusted merchant exports have not
+  been red-teamed.
+
+## Covered & Fix-in-Progress (Round 1 — Jan 2027)
+
+These cards have already been attacked in Round 1. Check the linked report and
+fix PR before spending time here so work is not duplicated.
+
+| Card | Area / Issue | Round 1 Result & Report | Fix Status |
+| --- | --- | --- | --- |
+| 1 | Canonical `SpentRegistry` ([#1171](https://github.com/mastercoin-MSC/mastercoin-core/issues/1171)) | **PASS** — [#299 report](https://github.com/mastercoin-MSC/mastercoin-core/issues/299#issuecomment-8299758451) | Covered (no exploit found) |
+| 2 | Gameable Swap Leg ([#1170](https://github.com/mastercoin-MSC/mastercoin-core/issues/1170)) | **4 findings** — [#299 report](https://github.com/mastercoin-MSC/mastercoin-core/issues/299#issuecomment-8300167484) | Fix PR [#1202](https://github.com/mastercoin-MSC/mastercoin-core/pull/1202) (plus [#977](https://github.com/mastercoin-MSC/mastercoin-core/pull/977), [#1051](https://github.com/mastercoin-MSC/mastercoin-core/pull/1051), [#1109](https://github.com/mastercoin-MSC/mastercoin-core/pull/1109)) |
+| 3 | Freeze/Unfreeze Decoder ([#1172](https://github.com/mastercoin-MSC/mastercoin-core/issues/1172)) | **C++/Rust witness gate divergence** — [#299 report](https://github.com/mastercoin-MSC/mastercoin-core/issues/299#issuecomment-8300173643) | Fix PR [#1200](https://github.com/mastercoin-MSC/mastercoin-core/pull/1200) ([#1061](https://github.com/mastercoin-MSC/mastercoin-core/pull/1061) still open for Class B) |
+| 4 | Peg Oracle Quorum | **3 breaks** — [#299 report](https://github.com/mastercoin-MSC/mastercoin-core/issues/299#issuecomment-8299746176) | Draft fix in flight |
+| 5 | Public Claims vs Code ([#1173](https://github.com/mastercoin-MSC/mastercoin-core/issues/1173)) | **15 mismatches / 8 overstated** — [#1173 report](https://github.com/mastercoin-MSC/mastercoin-core/issues/1173#issuecomment-8300513082), [#299 summary](https://github.com/mastercoin-MSC/mastercoin-core/issues/299#issuecomment-8300513386) | Tracking on #1173 |
+| 6 | Silent / Skipped Tests ([#1174](https://github.com/mastercoin-MSC/mastercoin-core/issues/1174)) | **12 undiscovered contrib suites + 2 silent Rust E2E skips** — [#299 report](https://github.com/mastercoin-MSC/mastercoin-core/issues/299#issuecomment-8299732439) | Fix PR [#1190](https://github.com/mastercoin-MSC/mastercoin-core/pull/1190) |
+| 7 | DEx Amount Boundaries | **2 live C++ `assert()` DoS + Rust MetaDEx rounding** — [#299 report](https://github.com/mastercoin-MSC/mastercoin-core/issues/299#issuecomment-8299810255) | Rust Fix PR [#1199](https://github.com/mastercoin-MSC/mastercoin-core/pull/1199); C++ draft in flight |
+| 8 | Exit Liveness | **Held + 2 liveness improvements** — [#299 report](https://github.com/mastercoin-MSC/mastercoin-core/issues/299#issuecomment-8299807575) | BIP-125 RBF Fix PR [#1195](https://github.com/mastercoin-MSC/mastercoin-core/pull/1195) |
 
 ## Adding a card
 
