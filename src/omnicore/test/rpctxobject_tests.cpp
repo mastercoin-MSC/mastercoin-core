@@ -1,11 +1,16 @@
+#include <omnicore/errors.h>
+#include <omnicore/omnicore.h>
 #include <omnicore/rpctxobject.h>
 #include <omnicore/utilsbitcoin.h>
 
 #include <consensus/validation.h>
+#include <index/txindex.h>
+#include <interfaces/chain.h>
 #include <script/script.h>
 #include <sync.h>
 #include <test/util/setup_common.h>
 #include <uint256.h>
+#include <util/time.h>
 #include <validation.h>
 #include <validationinterface.h>
 
@@ -83,6 +88,56 @@ BOOST_FIXTURE_TEST_CASE(canonical_active_block_tracks_invalidateblock_immediatel
     BOOST_CHECK_EQUAL(chainHeight, 100);
     BOOST_CHECK(!hash100.IsNull());
     BOOST_CHECK_EQUAL(GetTxConfirmations(100, chainHeight, true), 1);
+}
+
+// Confirmed plain non-Omni Bitcoin transactions are not stored in Omni_TXDB,
+// but with -txindex active GetTransaction / populateRPCTransactionObject must
+// distinguish an existing non-Omni transaction (MP_TX_IS_NOT_OMNI_PROTOCOL)
+// from an unknown transaction hash (MP_TX_NOT_FOUND).
+BOOST_FIXTURE_TEST_CASE(plain_bitcoin_tx_returns_not_omni_protocol_while_unknown_returns_not_found, TestChain100Setup)
+{
+    struct TxIndexGuard {
+        ~TxIndexGuard()
+        {
+            if (g_txindex) {
+                g_txindex->Stop();
+                g_txindex.reset();
+            }
+        }
+    } guard;
+
+    g_txindex = std::make_unique<TxIndex>(interfaces::MakeChain(m_node), 1 << 20, /*f_memory=*/true);
+    BOOST_REQUIRE(g_txindex->Start());
+
+    constexpr int64_t timeout_ms = 10 * 1000;
+    const int64_t time_start = GetTimeMillis();
+    while (!g_txindex->BlockUntilSyncedToCurrentChain()) {
+        BOOST_REQUIRE(time_start + timeout_ms > GetTimeMillis());
+        UninterruptibleSleep(std::chrono::milliseconds{50});
+    }
+
+    const CBlock block101 = CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
+    BOOST_REQUIRE(!block101.vtx.empty());
+    BOOST_REQUIRE(g_txindex->BlockUntilSyncedToCurrentChain());
+
+    const uint256 plainTxid = block101.vtx[0]->GetHash();
+    CTransactionRef fetchedTx;
+    int fetchedHeight = 0;
+    BOOST_REQUIRE(GetTransaction(plainTxid, fetchedTx, fetchedHeight));
+    BOOST_REQUIRE(fetchedTx != nullptr);
+    BOOST_CHECK_EQUAL(fetchedTx->GetHash(), plainTxid);
+    BOOST_CHECK_EQUAL(fetchedHeight, 101);
+
+    UniValue txobj(UniValue::VOBJ);
+    BOOST_CHECK_EQUAL(populateRPCTransactionObject(plainTxid, txobj), MP_TX_IS_NOT_OMNI_PROTOCOL);
+    BOOST_CHECK_EQUAL(populateRPCExplorerTransactionObject(plainTxid, txobj), MP_TX_IS_NOT_OMNI_PROTOCOL);
+
+    const uint256 unknownTxid{};
+    CTransactionRef missingTx;
+    int missingHeight = -1;
+    BOOST_CHECK(!GetTransaction(unknownTxid, missingTx, missingHeight));
+    BOOST_CHECK_EQUAL(populateRPCTransactionObject(unknownTxid, txobj), MP_TX_NOT_FOUND);
+    BOOST_CHECK_EQUAL(populateRPCExplorerTransactionObject(unknownTxid, txobj), MP_TX_NOT_FOUND);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

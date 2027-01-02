@@ -31,6 +31,7 @@
 #include <omnicore/validationinterface.h>
 
 #include <chainparams.h>
+#include <interfaces/wallet.h>
 #include <util/strencodings.h>
 #include <validation.h>
 #include <primitives/transaction.h>
@@ -78,9 +79,23 @@ int populateRPCTransactionObject(const uint256& txid, UniValue& txobj, const std
 {
     // retrieve the transaction from the blockchain and obtain it's height/confs/time
     CTransactionRef tx;
-    int blockHeight;
+    int blockHeight = 0;
     if (!GetTransaction(txid, tx, blockHeight)) {
-        return MP_TX_NOT_FOUND;
+        if (iWallet != nullptr) {
+            tx = iWallet->getTx(txid);
+            if (tx != nullptr) {
+                interfaces::WalletTxStatus tx_status;
+                int num_blocks = 0;
+                int64_t block_time = 0;
+                if (iWallet->tryGetTxStatus(txid, tx_status, num_blocks, block_time) &&
+                    tx_status.is_in_main_chain && tx_status.block_height > 0) {
+                    blockHeight = tx_status.block_height;
+                }
+            }
+        }
+        if (!tx) {
+            return MP_TX_NOT_FOUND;
+        }
     }
 
     return populateRPCTransactionObject(*tx, {}, txobj, filterAddress, extendedDetails, extendedDetailsFilter, blockHeight, iWallet);

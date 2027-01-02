@@ -43,9 +43,10 @@ The harness keeps a per-node mapping from logical scenario steps
 `simple_send_frozen`, `unfreeze`, `simple_send`, `funded_send`,
 `issuance_fixed`, `simple_send_indiv`, `trade`, `funded_send_topup`,
 `simple_send_pending`, `multi_a`, `multi_b`, `plain_btc`) and block heights
-to the identifiers that node actually created, and normalizes only those
-proven correspondences (`normalize_identifiers`/`build_id_map` in the
-harness). Transaction content, amounts, types, order, fees and validity are
+(including `<blockhash:N_pre_reorg>` for the tip block invalidated and
+replaced during the one-block reorg) to the identifiers that node actually
+created, and normalizes only those proven correspondences
+(`normalize_identifiers`/`build_id_map` in the harness). Transaction content, amounts, types, order, fees and validity are
 still compared, and an unmapped or wrongly-mapped identifier still fails.
 Only timing fields (`blocktime`, `time`, `timereceived`) are exempt from
 value comparison; their types are still compared, a zero/negative

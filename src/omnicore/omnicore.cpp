@@ -2085,7 +2085,34 @@ bool GetTransaction(const uint256& hash, CTransactionRef& txOut, int& blockHeigh
 {
     blockHeight = 0;
     txOut = mastercore::GetMempoolTransaction(hash);
-    return txOut || pDbTransaction->GetTransaction(hash, txOut, blockHeight);
+    if (txOut || (pDbTransaction != nullptr && pDbTransaction->GetTransaction(hash, txOut, blockHeight))) {
+        return true;
+    }
+    // Omni_TXDB stores only Omni protocol transactions and shielded carriers.
+    // When Bitcoin Core's transaction index (-txindex) is active, fall back to
+    // g_txindex so RPC/explorer lookups (e.g. omni_gettransaction) distinguish
+    // an existing non-Omni Bitcoin transaction (MP_TX_IS_NOT_OMNI_PROTOCOL,
+    // "No Omni Layer Protocol transaction") from an unknown txid
+    // (MP_TX_NOT_FOUND, "No information available about transaction"),
+    // matching upstream Omni Core 0.12.0.1.
+    if (g_txindex != nullptr) {
+        uint256 blockHash;
+        CTransactionRef indexedTx;
+        if (g_txindex->FindTx(hash, blockHash, indexedTx) && indexedTx != nullptr) {
+            if (g_omni_chainman != nullptr && !blockHash.IsNull()) {
+                LOCK(cs_main);
+                const CBlockIndex* pindex = g_omni_chainman->m_blockman.LookupBlockIndex(blockHash);
+                if (pindex != nullptr && g_omni_chainman->ActiveChain().Contains(pindex)) {
+                    blockHeight = pindex->nHeight;
+                }
+            }
+            if (blockHash.IsNull() || blockHeight > 0) {
+                txOut = std::move(indexedTx);
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 bool GetCoin(const COutPoint& outpoint, Coin& coin)

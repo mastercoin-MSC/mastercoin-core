@@ -473,6 +473,46 @@ def remine_block(rpc, issuer, invalidated_time, priority_txids=()):
         rpc.call("setmocktime", 0)
 
 
+def fund_address_from(rpc, source_address, target_address,
+                      amount_sats=100_000_000, fee_sats=10_000):
+    """Send `amount_sats` to `target_address` spending strictly from `source_address`.
+
+    Wallet-wide `sendtoaddress(alice, 1.0)` lets Bitcoin Core 0.20's BnB
+    changeless coin selection sweep another wallet address's 1.0 BTC UTXO
+    (specifically `bob`'s 1.0 BTC combined with `bob`'s 540-sat Omni
+    reference outputs to pay 1.0 BTC + fee without change), leaving `bob`
+    with no UTXO above `GetEconomicThreshold` and causing `omni_send(bob,
+    ...)` to fail with -206 on upstream.
+    """
+    if source_address == target_address:
+        raise ValueError("source_address and target_address must differ")
+    utxos = rpc.call("listunspent", 1, 9999999, [source_address])
+    need = int(amount_sats) + int(fee_sats) + 1000
+    chosen = next(
+        (u for u in utxos if int(round(float(u["amount"]) * 100_000_000)) >= need),
+        None,
+    )
+    if chosen is None:
+        raise RuntimeError(
+            f"cannot fund {target_address} from {source_address}: "
+            f"no confirmed UTXO >= {need} sat")
+    in_sats = int(round(float(chosen["amount"]) * 100_000_000))
+    change_sats = in_sats - int(amount_sats) - int(fee_sats)
+    raw = rpc.call(
+        "createrawtransaction",
+        [{"txid": chosen["txid"], "vout": chosen["vout"]}],
+        {
+            target_address: f"{int(amount_sats) / 100_000_000:.8f}",
+            source_address: f"{change_sats / 100_000_000:.8f}",
+        },
+    )
+    signed = rpc.call("signrawtransactionwithwallet", raw)
+    if not isinstance(signed, dict) or not signed.get("complete"):
+        raise RuntimeError(
+            f"failed to sign funding transaction from {source_address}: {signed}")
+    return rpc.call("sendrawtransaction", signed["hex"])
+
+
 def drain_address_btc(rpc, address, sink_address, keep_sats=4000):
     """Consolidate `address`'s UTXOs into one `keep_sats` anchor output.
 
@@ -546,8 +586,8 @@ def run_scenario(node):
         raise RuntimeError(f"deterministic key import yielded {len(addresses)} addresses on '{node.label}'; refusing non-deterministic getnewaddress fallback")
     issuer, alice, bob = addresses[0], addresses[1], addresses[2]
     rpc.call("generatetoaddress", 105, issuer)
-    rpc.call("sendtoaddress", alice, 1.0)
-    rpc.call("sendtoaddress", bob, 1.0)
+    fund_address_from(rpc, issuer, alice)
+    fund_address_from(rpc, issuer, bob)
     rpc.call("generatetoaddress", 1, issuer)
 
     # Managed divisible property (id 3), grant, freeze lifecycle, plus an
@@ -586,10 +626,11 @@ def run_scenario(node):
     rpc.call("generatetoaddress", 1, issuer)
     # Upstream v0.12.0.1's omni_funded_send uses SelectAllCoins(alice) and
     # routes BTC change to feeAddress (issuer), leaving alice with 0 BTC on
-    # upstream; re-fund alice in a dedicated block so subsequent alice
-    # transactions have a 1-input UTXO on both nodes without shifting
+    # upstream; re-fund alice strictly from issuer in a dedicated block so
+    # subsequent alice transactions have a 1-input UTXO on both nodes without
+    # sweeping bob's 1.0 BTC UTXO via BnB coin selection or shifting
     # positioninblock on any Omni block.
-    rpc.call("sendtoaddress", alice, 1.0)
+    fund_address_from(rpc, issuer, alice)
     rpc.call("generatetoaddress", 1, issuer)
     rec("omni_sendissuancefixed", issuer, 1, 1, 0, "Cat", "Sub", "IndivFixed", "", "", "500", step="issuance_fixed")
     rpc.call("generatetoaddress", 1, issuer)
@@ -607,9 +648,9 @@ def run_scenario(node):
     rpc.call("generatetoaddress", 1, issuer)
     rec("omni_funded_send", alice, bob, 3, "5.00000000", issuer, step="funded_send_topup")
     rpc.call("generatetoaddress", 1, issuer)
-    # Re-fund alice after funded_send_topup (upstream again sent BTC change
-    # to issuer, leaving alice with 0 BTC on upstream).
-    rpc.call("sendtoaddress", alice, 1.0)
+    # Re-fund alice strictly from issuer after funded_send_topup (upstream
+    # again sent BTC change to issuer, leaving alice with 0 BTC on upstream).
+    fund_address_from(rpc, issuer, alice)
     rpc.call("generatetoaddress", 1, issuer)
     # Unconfirmed mempool state, then a two-transaction block.
     rec("omni_send", alice, bob, 3, "1.00000000", step="simple_send_pending")
@@ -658,9 +699,13 @@ def run_scenario(node):
             rec("omni_gettransaction", step_txids[step], step=f"get_{step}")
     # One-block reorg: the disconnected block's transactions must not
     # be listed as confirmed; after re-mining the state converges.
+    # Record the pre-reorg tip hash so pre-reorg omni_listtransactions
+    # snapshots normalize <blockhash:N_pre_reorg> separately from the
+    # post-reorg replacement <blockhash:N>.
     _tip = rpc.call("getblockcount")
     _tip_hash = rpc.call("getblockhash", _tip)
     _tip_time = rpc.call("getblock", _tip_hash)["time"]
+    pre_reorg_block_hashes = {f"{int(_tip)}_pre_reorg": _tip_hash}
     rpc.call("invalidateblock", _tip_hash)
     rpc.call("syncwithvalidationinterfacequeue")
     rec("getblockcount")
@@ -698,7 +743,7 @@ def run_scenario(node):
     if plain["ok"]:
         step_txids["plain_btc"] = plain["result"]
         rec("omni_gettransaction", plain["result"], expect="error")
-    block_hashes = {}
+    block_hashes = dict(pre_reorg_block_hashes)
     tip = node.rpc.call("getblockcount")
     for height in range(1, int(tip) + 1):
         block_hashes[height] = node.rpc.call("getblockhash", height)
@@ -902,6 +947,27 @@ def self_test():
         _bad_keep_failed = True
     check("drain_address_btc rejects empty UTXO set and out-of-window keep_sats",
           _empty_drain_failed and _bad_keep_failed)
+    _fund_rpc = _DrainFakeRpc([{"txid": "a1" * 32, "vout": 0, "amount": 50.0}])
+    _fund_res = fund_address_from(_fund_rpc, "issuer-addr", "alice-addr",
+                                  amount_sats=100_000_000, fee_sats=10_000)
+    check("fund_address_from scopes listunspent to source_address and sends exact amount + change",
+          _fund_res == "cc" * 32
+          and _fund_rpc.calls[0] == ("listunspent", (1, 9999999, ["issuer-addr"]))
+          and _fund_rpc.calls[1][1][1]["alice-addr"] == "1.00000000"
+          and _fund_rpc.calls[1][1][1]["issuer-addr"] == "48.99990000")
+    _same_addr_failed = False
+    try:
+        fund_address_from(_fund_rpc, "issuer-addr", "issuer-addr")
+    except ValueError:
+        _same_addr_failed = True
+    _insuff_fund_failed = False
+    try:
+        fund_address_from(_DrainFakeRpc([{"txid": "a2" * 32, "vout": 0, "amount": 0.5}]),
+                          "issuer-addr", "alice-addr")
+    except RuntimeError:
+        _insuff_fund_failed = True
+    check("fund_address_from rejects self-funding and insufficient source UTXOs",
+          _same_addr_failed and _insuff_fund_failed)
     _tuple_guard_failed = False
     try:
         record_call(_fake, [], {}, "omni_listtransactions", ())
@@ -921,6 +987,10 @@ def self_test():
         def __init__(self, upstream_mode):
             self.upstream_mode = upstream_mode
             self.height = 0
+            self.reorg_epoch = 0
+            self.block_hashes = {}
+            self.last_omni_txid = None
+            self.last_omni_height = 0
             self.n = 0
             self.addrs = [
                 "2Mw3uwwsAo3bsU8hgARFjaE5JH1oxsbwYx7",
@@ -937,8 +1007,10 @@ def self_test():
             return f"{prefix}{self.n:062x}"
 
         def _bhash(self, h):
+            if h in self.block_hashes:
+                return self.block_hashes[h]
             prefix = "cc" if self.upstream_mode else "dd"
-            return f"{prefix}{h:062x}"
+            return f"{prefix}{self.reorg_epoch:02x}{h:060x}"
 
         def with_wallet(self, _name):
             return self
@@ -958,7 +1030,10 @@ def self_test():
                 for _ in range(count):
                     self.height += 1
                     self.utxos[dest].append(50_0000_0000)
-                    out.append(self._bhash(self.height))
+                    prefix = "cc" if self.upstream_mode else "dd"
+                    bh = f"{prefix}{self.reorg_epoch:02x}{self.height:060x}"
+                    self.block_hashes[self.height] = bh
+                    out.append(bh)
                 return out
             if method in ("getblockcount",):
                 if args:
@@ -969,7 +1044,9 @@ def self_test():
             if method == "getblock":
                 return {"hash": args[0], "time": 1700000000 + self.height}
             if method == "invalidateblock":
+                self.block_hashes.pop(self.height, None)
                 self.height -= 1
+                self.reorg_epoch += 1
                 return None
             if method in ("setmocktime", "syncwithvalidationinterfacequeue"):
                 return None
@@ -978,23 +1055,39 @@ def self_test():
                 return True
             if method == "sendtoaddress":
                 dest, amt = args[0], int(round(float(args[1]) * 100_000_000))
+                if self.upstream_mode and amt == 1_0000_0000:
+                    # Simulate Core 0.20 SelectCoinsBnB sweeping another wallet
+                    # address's 1.0 BTC + 540-sat outputs as a changeless match.
+                    for other, coins in self.utxos.items():
+                        if other != dest and 1_0000_0000 in coins and coins.count(540) >= 2:
+                            self.utxos[other] = [c for c in coins if c != 1_0000_0000]
+                            break
                 self.utxos.setdefault(dest, []).append(amt)
                 return self._txid()
             if method == "listunspent":
+                minconf = int(args[0])
                 target = args[2][0]
-                return [{"txid": self._txid(), "vout": i, "amount": s / 100_000_000}
-                        for i, s in enumerate(self.utxos.get(target, []))]
+                return [{"txid": f"{target}:{i}", "vout": i, "amount": s / 100_000_000}
+                        for i, s in enumerate(self.utxos.get(target, []))
+                        if minconf >= 0]
             if method == "createrawtransaction":
-                return json.dumps(args[1])
+                return json.dumps({"inputs": args[0], "outputs": args[1]})
             if method == "signrawtransactionwithwallet":
                 return {"hex": args[0], "complete": True}
             if method == "sendrawtransaction":
-                outputs = json.loads(args[0])
-                for a in list(self.utxos):
-                    if a in outputs and a != self.addrs[0]:
-                        self.utxos[a] = [int(round(float(outputs[a]) * 100_000_000))]
-                    elif a in outputs:
-                        self.utxos[a].append(int(round(float(outputs[a]) * 100_000_000)))
+                spec = json.loads(args[0])
+                spent_by_addr = {}
+                for inp in spec["inputs"]:
+                    src_addr, idx_str = inp["txid"].rsplit(":", 1)
+                    spent_by_addr.setdefault(src_addr, set()).add(int(idx_str))
+                for src_addr, idxs in spent_by_addr.items():
+                    self.utxos[src_addr] = [
+                        s for i, s in enumerate(self.utxos.get(src_addr, []))
+                        if i not in idxs
+                    ]
+                for out_addr, val_str in spec["outputs"].items():
+                    self.utxos.setdefault(out_addr, []).append(
+                        int(round(float(val_str) * 100_000_000)))
                 return self._txid()
             if method == "omni_funded_send":
                 sender, recv, _pid, _amt, fee_addr = args
@@ -1034,7 +1127,10 @@ def self_test():
                 self.utxos[sender] = [eligible[0] - 3940] + eligible[1:]
                 if method in ("omni_send", "omni_sendgrant"):
                     self.utxos[args[1]].append(540)
-                return self._txid()
+                txid = self._txid()
+                self.last_omni_txid = txid
+                self.last_omni_height = self.height + 1
+                return txid
             if method == "omni_getbalance":
                 if not re.match(r"^[2m][A-Za-z0-9]+$", str(args[0])):
                     raise RpcError(-5, "Invalid address")
@@ -1066,6 +1162,11 @@ def self_test():
                     msg = ("JSON value is not a string as expected" if self.upstream_mode
                            else "JSON value of type array is not of expected type string")
                     raise RpcError(-1, msg)
+                if self.last_omni_txid and self.last_omni_height <= self.height:
+                    return [{"txid": self.last_omni_txid,
+                             "block": self.last_omni_height,
+                             "blockhash": self._bhash(self.last_omni_height),
+                             "confirmations": self.height - self.last_omni_height + 1}]
                 return []
             if method == "omni_gettransaction":
                 if args[0] == "00" * 32:
