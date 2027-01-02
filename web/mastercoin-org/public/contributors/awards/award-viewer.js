@@ -1,164 +1,24 @@
-/* Client-side Mastercoin Record & OpenTimestamps v1 verifier.
+/* Client-side Mastercoin Record, RFC 4880 Ed25519 & OpenTimestamps v1 verifier.
  * Strict CSP safe: zero inline styles, zero innerHTML, zero external requests.
- * Fetches only the local canonical JSON record and detached .ots proof on 'self'.
+ * Fetches only relative 'self' artifacts and verifies everything locally via MastercoinCryptoVerify.
  */
 (function () {
   "use strict";
 
-  var HEADER_MAGIC = [
-    0x00, 0x4f, 0x70, 0x65, 0x6e, 0x54, 0x69, 0x6d, 0x65, 0x73, 0x74, 0x61,
-    0x6d, 0x70, 0x73, 0x00, 0x00, 0x50, 0x72, 0x6f, 0x6f, 0x66, 0x00, 0xbf,
-    0x89, 0xe2, 0xe8, 0x84, 0xe8, 0x92, 0x94
-  ];
-  var TAG_PENDING = "83dfe30d2ef90c8e";
-  var TAG_BITCOIN = "0588960d73d71901";
-  var TAG_LITECOIN = "06860d73d71901d7";
-  var OP_SHA256 = 0x08;
-  var OP_APPEND = 0xf0;
-  var OP_PREPEND = 0xf1;
-
-  function toHex(bytes) {
-    var out = "";
-    for (var i = 0; i < bytes.length; i++) {
-      var h = bytes[i].toString(16);
-      out += h.length === 1 ? "0" + h : h;
-    }
-    return out;
-  }
-
-  function reverseHex(hex) {
-    var out = "";
-    for (var i = hex.length - 2; i >= 0; i -= 2) {
-      out += hex.slice(i, i + 2);
-    }
-    return out;
-  }
-
-  function concatBytes(a, b) {
-    var res = new Uint8Array(a.length + b.length);
-    res.set(a, 0);
-    res.set(b, a.length);
-    return res;
-  }
-
-  function Reader(bytes) {
-    this.bytes = bytes;
-    this.pos = 0;
-  }
-  Reader.prototype.byte = function () {
-    if (this.pos >= this.bytes.length) throw new Error("unexpected end of OTS proof");
-    return this.bytes[this.pos++];
-  };
-  Reader.prototype.read = function (n) {
-    if (this.pos + n > this.bytes.length) throw new Error("unexpected end of OTS proof");
-    var slice = this.bytes.subarray(this.pos, this.pos + n);
-    this.pos += n;
-    return slice;
-  };
-  Reader.prototype.varuint = function () {
-    var value = 0;
-    var shift = 0;
-    while (true) {
-      var b = this.byte();
-      value += (b & 0x7f) * Math.pow(2, shift);
-      if (!(b & 0x80)) return value;
-      shift += 7;
-      if (shift > 53) throw new Error("varuint overflow");
-    }
-  };
-  Reader.prototype.varbytes = function (maxLen) {
-    var len = this.varuint();
-    if (maxLen && len > maxLen) throw new Error("varbytes exceeds limit");
-    return this.read(len);
-  };
-
-  async function sha256Bytes(bytes) {
-    var buf = await window.crypto.subtle.digest("SHA-256", bytes);
-    return new Uint8Array(buf);
-  }
-
-  function decodeUtf8(bytes) {
-    if (window.TextDecoder) return new TextDecoder().decode(bytes);
-    var s = "";
-    for (var i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
-    return s;
-  }
-
-  function parseAttestation(r) {
-    var tagHex = toHex(r.read(8));
-    var payload = r.varbytes(100000);
-    var pr = new Reader(payload);
-    if (tagHex === TAG_PENDING) {
-      return { kind: "pending", uri: decodeUtf8(pr.varbytes(1024)) };
-    }
-    if (tagHex === TAG_BITCOIN) {
-      return { kind: "bitcoin", height: pr.varuint() };
-    }
-    if (tagHex === TAG_LITECOIN) {
-      return { kind: "litecoin", height: pr.varuint() };
-    }
-    return { kind: "unknown", tagHex: tagHex };
-  }
-
-  async function verifyOtsTree(r, msg, stats, out) {
-    async function step(tag) {
-      if (tag === 0x00) {
-        var att = parseAttestation(r);
-        out.push({ att: att, msgHex: toHex(msg) });
-        return;
-      }
-      var nextMsg;
-      if (tag === OP_SHA256) {
-        stats.ops++;
-        nextMsg = await sha256Bytes(msg);
-      } else if (tag === OP_APPEND) {
-        stats.ops++;
-        var suffix = r.varbytes(65536);
-        nextMsg = concatBytes(msg, suffix);
-      } else if (tag === OP_PREPEND) {
-        stats.ops++;
-        var prefix = r.varbytes(65536);
-        nextMsg = concatBytes(prefix, msg);
-      } else {
-        throw new Error("unsupported OTS op 0x" + tag.toString(16));
-      }
-      await verifyOtsTree(r, nextMsg, stats, out);
-    }
-
-    var tag = r.byte();
-    while (tag === 0xff) {
-      await step(r.byte());
-      tag = r.byte();
-    }
-    await step(tag);
-  }
-
-  async function parseAndWalkOts(proofBytes) {
-    var r = new Reader(proofBytes);
-    var magic = r.read(HEADER_MAGIC.length);
-    for (var i = 0; i < HEADER_MAGIC.length; i++) {
-      if (magic[i] !== HEADER_MAGIC[i]) throw new Error("invalid OpenTimestamps header");
-    }
-    var ver = r.varuint();
-    if (ver !== 1) throw new Error("unsupported OTS version " + ver);
-    var hashOp = r.byte();
-    if (hashOp !== OP_SHA256) throw new Error("unsupported OTS file hash op 0x" + hashOp.toString(16));
-    var fileDigest = r.read(32);
-    var stats = { ops: 0 };
-    var attestations = [];
-    await verifyOtsTree(r, fileDigest, stats, attestations);
-    return {
-      fileDigestHex: toHex(fileDigest),
-      ops: stats.ops,
-      attestations: attestations
-    };
+  function el(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = text;
+    return node;
   }
 
   function setPill(id, ok, text) {
     var node = document.getElementById(id);
     if (!node) return;
     node.textContent = text;
-    node.className = "verify-pill " + (ok === true ? "verify-pill-ok" : ok === false ? "verify-pill-err" : "verify-pill-pending");
+    node.className =
+      "verify-pill " +
+      (ok === true ? "verify-pill-ok" : ok === false ? "verify-pill-err" : "verify-pill-pending");
   }
 
   function setText(id, text) {
@@ -166,23 +26,172 @@
     if (node) node.textContent = text;
   }
 
+  function clearNode(node) {
+    while (node && node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  function opClass(op) {
+    if (op === "APPEND") return "merkle-op merkle-op-append";
+    if (op === "PREPEND") return "merkle-op merkle-op-prepend";
+    return "merkle-op merkle-op-hash";
+  }
+
+  function renderMerkleExplorer(trace, cryptoLib) {
+    var explorer = document.getElementById("merkle-explorer");
+    var summary = document.getElementById("merkle-explorer-summary");
+    var meta = document.getElementById("merkle-meta");
+    var leafBox = document.getElementById("merkle-leaf");
+    var stepsList = document.getElementById("merkle-steps");
+    var rootBox = document.getElementById("merkle-root-box");
+    if (!explorer || !summary || !meta || !leafBox || !stepsList || !rootBox) return;
+
+    var paths = trace.btcPaths && trace.btcPaths.length > 0 ? trace.btcPaths : trace.attestedPaths || [];
+    if (!paths.length) {
+      explorer.hidden = true;
+      return;
+    }
+
+    function drawPath(index) {
+      var pathObj = paths[index];
+      clearNode(meta);
+      clearNode(leafBox);
+      clearNode(stepsList);
+      clearNode(rootBox);
+
+      var infoText =
+        pathObj.steps.length +
+        " Merkle hop" +
+        (pathObj.steps.length === 1 ? "" : "s") +
+        (pathObj.kind === "bitcoin" && pathObj.height !== null
+          ? " · Attested in Bitcoin #" + pathObj.height.toLocaleString("en-US")
+          : pathObj.kind === "pending"
+            ? " · Pending calendar receipt"
+            : "");
+      meta.appendChild(el("span", "", infoText));
+
+      if (paths.length > 1) {
+        var tabs = el("div", "merkle-path-tabs");
+        paths.forEach(function (p, idx) {
+          var label =
+            p.kind === "bitcoin"
+              ? "BTC Path " + (idx + 1) + " (" + p.steps.length + " ops)"
+              : "Path " + (idx + 1) + " (" + p.steps.length + " ops)";
+          var btn = el(
+            "button",
+            "merkle-path-btn" + (idx === index ? " is-active" : ""),
+            label
+          );
+          btn.type = "button";
+          btn.setAttribute("aria-pressed", idx === index ? "true" : "false");
+          btn.addEventListener("click", function () { drawPath(idx); });
+          tabs.appendChild(btn);
+        });
+        meta.appendChild(tabs);
+      }
+
+      leafBox.className = "merkle-anchor-card";
+      leafBox.appendChild(el("span", "merkle-anchor-label", "Leaf · Record SHA-256 (32 B)"));
+      leafBox.appendChild(el("code", "merkle-anchor-hex", trace.fileDigestHex));
+
+      pathObj.steps.forEach(function (st) {
+        var li = el("li", "merkle-step");
+        var details = el("details", "merkle-step-details");
+        var sum = el("summary", "");
+        var num = String(st.index);
+        if (num.length < 2) num = "0" + num;
+        sum.appendChild(el("span", "merkle-step-idx", "#" + num));
+        sum.appendChild(el("span", opClass(st.op), st.op));
+
+        if (st.operandHex) {
+          var opSpan = el("code", "merkle-step-val", cryptoLib.shortHex(st.operandHex, 8, 6));
+          opSpan.title = st.operandHex;
+          sum.appendChild(opSpan);
+        }
+
+        sum.appendChild(el("span", "merkle-step-arrow", "→"));
+        var digSpan = el("code", "merkle-step-val", cryptoLib.shortHex(st.digestHex, 8, 6));
+        digSpan.title = st.digestHex;
+        sum.appendChild(digSpan);
+        sum.appendChild(el("span", "merkle-step-size", st.outputLen + " B"));
+        details.appendChild(sum);
+
+        var full = el("div", "merkle-step-full");
+        if (st.operandHex) {
+          var opRow = el("div", "");
+          opRow.appendChild(el("strong", "", st.op + " operand (" + st.operandHex.length / 2 + " B): "));
+          opRow.appendChild(document.createTextNode(st.operandHex));
+          full.appendChild(opRow);
+        }
+        var outRow = el("div", "");
+        outRow.appendChild(el("strong", "", "Result (" + st.outputLen + " B): "));
+        outRow.appendChild(document.createTextNode(st.digestHex));
+        full.appendChild(outRow);
+        details.appendChild(full);
+
+        li.appendChild(details);
+        stepsList.appendChild(li);
+      });
+
+      var isBtc = pathObj.kind === "bitcoin" && pathObj.merkleRootHex;
+      rootBox.className = "merkle-anchor-card" + (isBtc ? " is-root" : "");
+      rootBox.appendChild(
+        el(
+          "span",
+          "merkle-anchor-label",
+          isBtc
+            ? "Bitcoin Block #" + pathObj.height.toLocaleString("en-US") + " Merkle Root (byte-reversed)"
+            : pathObj.kind === "pending"
+              ? "Pending Calendar Commitment"
+              : "Final Attested Digest"
+        )
+      );
+      rootBox.appendChild(
+        el("code", "merkle-anchor-hex", isBtc ? pathObj.merkleRootHex : pathObj.rawDigestHex)
+      );
+
+      summary.textContent =
+        "Explore OpenTimestamps Merkle path (" +
+        pathObj.steps.length +
+        " hop" +
+        (pathObj.steps.length === 1 ? "" : "s") +
+        (isBtc ? " · BTC #" + pathObj.height.toLocaleString("en-US") : "") +
+        ")";
+    }
+
+    drawPath(0);
+    explorer.hidden = false;
+  }
+
   async function runVerification() {
     var panel = document.getElementById("verify-panel");
     if (!panel) return;
+    var cryptoLib = window.MastercoinCryptoVerify;
     var recordUrl = panel.getAttribute("data-record");
     var otsUrl = panel.getAttribute("data-ots");
+    var sigUrl = panel.getAttribute("data-sig");
+    var pubkeyUrl = panel.getAttribute("data-pubkey");
     var expectedSha = (panel.getAttribute("data-expected-sha") || "").toLowerCase();
     var expectedHeight = Number(panel.getAttribute("data-expected-height") || "0");
     var expectedMerkle = (panel.getAttribute("data-expected-merkle") || "").toLowerCase();
+    var expectedFpr = (panel.getAttribute("data-expected-fpr") || "").toUpperCase().replace(/\s+/g, "");
+
+    if (!cryptoLib) {
+      setPill("verify-sha-status", false, "Verifier module missing");
+      setPill("verify-ots-status", false, "Verifier module missing");
+      setPill("verify-pgp-status", false, "Verifier module missing");
+      return;
+    }
 
     if (!window.crypto || !window.crypto.subtle) {
       setPill("verify-sha-status", false, "Web Crypto unavailable");
       setPill("verify-ots-status", false, "Web Crypto unavailable");
+      setPill("verify-pgp-status", false, "Web Crypto unavailable");
       return;
     }
 
     setPill("verify-sha-status", null, "Hashing locally…");
     setPill("verify-ots-status", null, "Walking OTS tree…");
+    if (sigUrl && pubkeyUrl) setPill("verify-pgp-status", null, "Checking Ed25519…");
 
     var recBuf;
     var computedSha;
@@ -190,7 +199,7 @@
       var recResp = await fetch(recordUrl, { cache: "no-store" });
       if (!recResp.ok) throw new Error("HTTP " + recResp.status);
       recBuf = new Uint8Array(await recResp.arrayBuffer());
-      computedSha = toHex(await sha256Bytes(recBuf));
+      computedSha = cryptoLib.toHex(await cryptoLib.sha256Bytes(recBuf));
       setText("verify-sha-val", computedSha);
       if (computedSha === expectedSha) {
         setPill("verify-sha-status", true, "✓ Verified match");
@@ -200,59 +209,146 @@
       var rawPre = document.getElementById("raw-json-pre");
       if (rawPre) {
         try {
-          var parsed = JSON.parse(decodeUtf8(recBuf));
+          var parsed = JSON.parse(cryptoLib.decodeUtf8(recBuf));
           rawPre.textContent = JSON.stringify(parsed, null, 2);
         } catch (e) {
-          rawPre.textContent = decodeUtf8(recBuf);
+          rawPre.textContent = cryptoLib.decodeUtf8(recBuf);
         }
       }
     } catch (err) {
       setPill("verify-sha-status", false, "✕ Load error");
-      setText("verify-sha-val", String(err.message || err));
+      setText("verify-sha-val", String((err && err.message) || err));
       setPill("verify-ots-status", false, "Skipped");
+      setPill("verify-pgp-status", false, "Skipped");
       return;
     }
 
-    try {
-      var otsResp = await fetch(otsUrl, { cache: "no-store" });
-      if (!otsResp.ok) throw new Error("HTTP " + otsResp.status);
-      var otsBuf = new Uint8Array(await otsResp.arrayBuffer());
-      var walk = await parseAndWalkOts(otsBuf);
-      if (walk.fileDigestHex !== computedSha) {
-        setPill("verify-ots-status", false, "✕ Proof digest mismatch");
-        setText("verify-ots-detail", "OTS file digest " + walk.fileDigestHex + " does not equal record SHA-256.");
-        return;
+    var otsPromise = (async function () {
+      try {
+        var otsResp = await fetch(otsUrl, { cache: "no-store" });
+        if (!otsResp.ok) throw new Error("HTTP " + otsResp.status);
+        var otsBuf = new Uint8Array(await otsResp.arrayBuffer());
+        var trace = await cryptoLib.traceOtsProof(otsBuf, computedSha);
+        if (!trace.ok) {
+          setPill("verify-ots-status", false, "✕ OTS verify failed");
+          setText("verify-ots-detail", trace.error || "Invalid OTS proof.");
+          var expErr = document.getElementById("merkle-explorer");
+          if (expErr) expErr.hidden = true;
+          return;
+        }
+        var btcPaths = trace.btcPaths || [];
+        var pendingPaths = trace.pendingPaths || [];
+        var matched = btcPaths.filter(function (p) {
+          return (!expectedHeight || p.height === expectedHeight) &&
+            (!expectedMerkle || p.merkleRootHex === expectedMerkle);
+        });
+        if (matched.length > 0) {
+          var h = matched[0].height;
+          var merkleDisplay = matched[0].merkleRootHex;
+          setPill("verify-ots-status", true, "✓ Confirmed in BTC #" + h.toLocaleString("en-US"));
+          setText("verify-merkle-root", merkleDisplay);
+          setText(
+            "verify-ots-detail",
+            "Replayed " +
+              trace.totalOps +
+              " OpenTimestamps Merkle operations (" +
+              otsBuf.length.toLocaleString("en-US") +
+              " bytes) across " +
+              matched.length +
+              " Bitcoin-attested path" +
+              (matched.length === 1 ? "" : "s") +
+              (pendingPaths.length
+                ? " (" + pendingPaths.length + " calendar receipt" + (pendingPaths.length === 1 ? "" : "s") + ")"
+                : "") +
+              ". Byte-reversed root matches block header #" +
+              h.toLocaleString("en-US") +
+              "."
+          );
+          renderMerkleExplorer(trace, cryptoLib);
+        } else if (btcPaths.length > 0) {
+          setPill("verify-ots-status", false, "✕ Header root mismatch");
+          setText("verify-merkle-root", btcPaths[0].merkleRootHex);
+          setText(
+            "verify-ots-detail",
+            "Bitcoin attestation height " +
+              btcPaths[0].height +
+              " did not match expected block header Merkle root."
+          );
+          renderMerkleExplorer(trace, cryptoLib);
+        } else {
+          setPill("verify-ots-status", null, "Pending Bitcoin block");
+          setText(
+            "verify-ots-detail",
+            "Found " + pendingPaths.length + " calendar receipt(s), awaiting Bitcoin block attestation."
+          );
+          renderMerkleExplorer(trace, cryptoLib);
+        }
+      } catch (err) {
+        setPill("verify-ots-status", false, "✕ OTS verify error");
+        setText("verify-ots-detail", String((err && err.message) || err));
       }
-      var btcAtts = walk.attestations.filter(function (x) { return x.att.kind === "bitcoin"; });
-      var pendingAtts = walk.attestations.filter(function (x) { return x.att.kind === "pending"; });
-      var matched = btcAtts.filter(function (x) {
-        return (!expectedHeight || x.att.height === expectedHeight) &&
-          (!expectedMerkle || reverseHex(x.msgHex) === expectedMerkle);
-      });
-      if (matched.length > 0) {
-        var h = matched[0].att.height;
-        var merkleDisplay = reverseHex(matched[0].msgHex);
-        setPill("verify-ots-status", true, "✓ Confirmed in BTC #" + h.toLocaleString("en-US"));
-        setText("verify-merkle-root", merkleDisplay);
+    })();
+
+    var pgpPromise = (async function () {
+      if (!sigUrl || !pubkeyUrl) return;
+      var fprEl = document.getElementById("verify-pgp-fpr");
+      try {
+        var results = await Promise.all([
+          fetch(sigUrl, { cache: "no-store" }),
+          fetch(pubkeyUrl, { cache: "no-store" })
+        ]);
+        if (!results[0].ok) throw new Error("Signature HTTP " + results[0].status);
+        if (!results[1].ok) throw new Error("Public key HTTP " + results[1].status);
+        var sigText = await results[0].text();
+        var pubText = await results[1].text();
+        var res = await cryptoLib.verifyDetachedPgp(recBuf, sigText, pubText);
+        if (!res.ok) {
+          setPill("verify-pgp-status", false, "✕ Signature invalid");
+          setText("verify-pgp-detail", res.error || "OpenPGP Ed25519 verification failed.");
+          if (fprEl) fprEl.hidden = true;
+          return;
+        }
+        if (expectedFpr && res.fingerprint !== expectedFpr) {
+          setPill("verify-pgp-status", false, "✕ Unexpected signing key");
+          setText(
+            "verify-pgp-detail",
+            "Signature is valid for " +
+              res.fingerprintFormatted +
+              ", but this record expects " +
+              cryptoLib.formatFingerprint(expectedFpr) +
+              "."
+          );
+          if (fprEl) {
+            fprEl.textContent = res.fingerprintFormatted;
+            fprEl.hidden = false;
+          }
+          return;
+        }
+        var shortFpr = res.fingerprint.slice(0, 4) + "…" + res.fingerprint.slice(-4);
+        setPill("verify-pgp-status", true, "✓ Ed25519 Signature Verified (" + shortFpr + ")");
         setText(
-          "verify-ots-detail",
-          "Replayed " + walk.ops + " OpenTimestamps Merkle operations (" + otsBuf.length.toLocaleString("en-US") + " bytes) across " +
-          matched.length + " Bitcoin-attested path" + (matched.length === 1 ? "" : "s") +
-          (pendingAtts.length ? " (" + pendingAtts.length + " calendar receipt" + (pendingAtts.length === 1 ? "" : "s") + ")" : "") +
-          ". Byte-reversed root matches block header #" + h.toLocaleString("en-US") + "."
+          "verify-pgp-detail",
+          "Verified RFC 4880 EdDSA (" +
+            res.hashAlgo +
+            ") detached signature · Signed " +
+            (res.createdIso || "unknown time") +
+            " · Key ID " +
+            res.keyId +
+            (res.userId ? " · " + res.userId : "") +
+            "."
         );
-      } else if (btcAtts.length > 0) {
-        setPill("verify-ots-status", false, "✕ Header root mismatch");
-        setText("verify-merkle-root", reverseHex(btcAtts[0].msgHex));
-        setText("verify-ots-detail", "Bitcoin attestation height " + btcAtts[0].att.height + " did not match expected block header Merkle root.");
-      } else {
-        setPill("verify-ots-status", null, "Pending Bitcoin block");
-        setText("verify-ots-detail", "Found " + pendingAtts.length + " calendar receipt(s), awaiting Bitcoin block attestation.");
+        if (fprEl) {
+          fprEl.textContent = res.fingerprintFormatted;
+          fprEl.hidden = false;
+        }
+      } catch (err) {
+        setPill("verify-pgp-status", false, "✕ PGP verify error");
+        setText("verify-pgp-detail", String((err && err.message) || err));
+        if (fprEl) fprEl.hidden = true;
       }
-    } catch (err) {
-      setPill("verify-ots-status", false, "✕ OTS verify error");
-      setText("verify-ots-detail", String(err.message || err));
-    }
+    })();
+
+    await Promise.all([otsPromise, pgpPromise]);
   }
 
   function init() {

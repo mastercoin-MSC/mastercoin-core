@@ -456,29 +456,112 @@
         }
       };
 
+      function appendCodeText(parent, text) {
+        const parts = String(text || "").split(/(<code>[^<]*<\/code>)/g);
+        parts.forEach(function (part) {
+          const m = part.match(/^<code>([\s\S]*)<\/code>$/);
+          if (m) {
+            const c = document.createElement("code");
+            c.textContent = m[1];
+            parent.appendChild(c);
+          } else if (part) {
+            parent.appendChild(document.createTextNode(part));
+          }
+        });
+      }
+
+      function syncArchDiagram(key) {
+        const svgNodes = document.querySelectorAll(".arch-diagram [data-arch-target]");
+        svgNodes.forEach(function (node) {
+          const targets = (node.getAttribute("data-arch-target") || "").split(/\s+/);
+          const isMatch = targets.indexOf(key) !== -1;
+          node.classList.toggle("is-active", isMatch);
+          if (node.getAttribute("role") === "button") {
+            node.setAttribute("aria-pressed", isMatch ? "true" : "false");
+          }
+        });
+      }
+
       function renderArch(key) {
-        const d = ARCH[key];
-        const rowsHtml = d.rows.map(function (r) {
-          return "<tr><td>" + r[0] + "</td><td>" + r[1] + "</td></tr>";
-        }).join("");
-        document.getElementById("arch-panel").innerHTML =
-          '<div class="arch-copy">' +
-            "<h3>" + d.title + "</h3>" +
-            "<p>" + d.desc + "</p>" +
-            '<ul class="arch-list">' + d.bullets.map(function (b) { return "<li>" + b + "</li>"; }).join("") + "</ul>" +
-          "</div>" +
-          '<div class="table-scroll"><table class="spec-table"><thead><tr><th>Component</th><th>Implementation / Spec</th></tr></thead><tbody>' +
-            rowsHtml +
-          "</tbody></table></div>";
+        const d = ARCH[key] || ARCH.l1;
+        const panel = document.getElementById("arch-panel");
+        if (!panel) return;
+        panel.textContent = "";
+
+        const copy = document.createElement("div");
+        copy.className = "arch-copy";
+        const h3 = document.createElement("h3");
+        h3.textContent = d.title;
+        copy.appendChild(h3);
+        const p = document.createElement("p");
+        p.textContent = d.desc;
+        copy.appendChild(p);
+        const ul = document.createElement("ul");
+        ul.className = "arch-list";
+        d.bullets.forEach(function (b) {
+          const li = document.createElement("li");
+          li.textContent = b;
+          ul.appendChild(li);
+        });
+        copy.appendChild(ul);
+        panel.appendChild(copy);
+
+        const wrap = document.createElement("div");
+        wrap.className = "table-scroll";
+        const table = document.createElement("table");
+        table.className = "spec-table";
+        const thead = document.createElement("thead");
+        const hr = document.createElement("tr");
+        ["Component", "Implementation / Spec"].forEach(function (col) {
+          const th = document.createElement("th");
+          th.textContent = col;
+          hr.appendChild(th);
+        });
+        thead.appendChild(hr);
+        table.appendChild(thead);
+
+        const tbody = document.createElement("tbody");
+        d.rows.forEach(function (r) {
+          const tr = document.createElement("tr");
+          const td1 = document.createElement("td");
+          td1.textContent = r[0];
+          const td2 = document.createElement("td");
+          appendCodeText(td2, r[1]);
+          tr.appendChild(td1);
+          tr.appendChild(td2);
+          tbody.appendChild(tr);
+        });
+        table.appendChild(tbody);
+        wrap.appendChild(table);
+        panel.appendChild(wrap);
+        syncArchDiagram(key);
+      }
+
+      function selectArch(key) {
+        if (!ARCH[key]) return;
+        document.querySelectorAll(".arch-tabs [role='tab']").forEach(function (t) {
+          t.setAttribute("aria-selected", t.getAttribute("data-arch") === key ? "true" : "false");
+        });
+        renderArch(key);
       }
 
       document.querySelectorAll(".arch-tabs [role='tab']").forEach(function (tab) {
         tab.addEventListener("click", function () {
-          document.querySelectorAll(".arch-tabs [role='tab']").forEach(function (t) {
-            t.setAttribute("aria-selected", "false");
-          });
-          tab.setAttribute("aria-selected", "true");
-          renderArch(tab.getAttribute("data-arch"));
+          selectArch(tab.getAttribute("data-arch"));
+        });
+      });
+
+      document.querySelectorAll(".arch-diagram [data-arch-target][role='button']").forEach(function (node) {
+        function pick() {
+          const first = (node.getAttribute("data-arch-target") || "").trim().split(/\s+/)[0];
+          if (first) selectArch(first);
+        }
+        node.addEventListener("click", pick);
+        node.addEventListener("keydown", function (ev) {
+          if (ev.key === "Enter" || ev.key === " ") {
+            ev.preventDefault();
+            pick();
+          }
         });
       });
 
@@ -622,6 +705,73 @@
           .catch(function () {
             if (hbDot) hbDot.classList.add("hb-dot-warn");
             hbLabel.textContent = "Signet verifier";
+          });
+      }
+
+      /* Live project heartbeat & QA Swarm hook strip on homepage */
+      const hpStatus = document.getElementById("hb-swarm-status");
+      const hpMerged = document.getElementById("hb-merged-24h");
+      const hpReady = document.getElementById("hb-ready-prs");
+      const hpQuick = document.getElementById("hb-quick-qa");
+      const hpChips = document.getElementById("hb-recent-merges");
+      if (hpMerged && hpReady && hpQuick && hpChips) {
+        const FALLBACK_MERGES = [
+          { number: 1238, title: "ci: Commerce & Wallet Node tests" },
+          { number: 1243, title: "fix(desktop): harden swap bridge" },
+          { number: 1264, title: "web: sapphire mesh & proof stage" }
+        ];
+        function renderMergeChips(list) {
+          hpChips.textContent = "";
+          list.slice(0, 3).forEach(function (pr) {
+            const a = document.createElement("a");
+            a.className = "hb-merge-chip";
+            a.href = "https://github.com/mastercoin-MSC/mastercoin-core/pull/" + pr.number;
+            a.target = "_blank";
+            a.rel = "noopener";
+            const num = document.createElement("span");
+            num.className = "hb-merge-num";
+            num.textContent = "#" + pr.number;
+            a.appendChild(num);
+            const raw = String(pr.title || "").trim();
+            const shortTitle = raw.length > 36 ? raw.slice(0, 35) + "…" : raw;
+            a.appendChild(document.createTextNode(" " + shortTitle));
+            hpChips.appendChild(a);
+          });
+        }
+        renderMergeChips(FALLBACK_MERGES);
+
+        Promise.all([
+          fetch("https://api.github.com/repos/mastercoin-MSC/mastercoin-core/pulls?state=open&per_page=100", { cache: "no-store" }),
+          fetch("https://api.github.com/repos/mastercoin-MSC/mastercoin-core/pulls?state=closed&sort=updated&direction=desc&per_page=30", { cache: "no-store" })
+        ])
+          .then(function (resps) {
+            if (!resps[0].ok || !resps[1].ok) throw new Error("GitHub API status");
+            return Promise.all([resps[0].json(), resps[1].json()]);
+          })
+          .then(function (data) {
+            const openPrs = Array.isArray(data[0]) ? data[0] : [];
+            const closedPrs = Array.isArray(data[1]) ? data[1] : [];
+            const readyPrs = openPrs.filter(function (p) { return !p.draft; });
+            const quickPrs = readyPrs.filter(function (p) {
+              return Array.isArray(p.labels) && p.labels.some(function (l) { return l && l.name === "2-min-qa"; });
+            });
+            const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+            const merged = closedPrs
+              .filter(function (p) { return Boolean(p.merged_at); })
+              .sort(function (a, b) { return Date.parse(b.merged_at) - Date.parse(a.merged_at); });
+            const merged24 = merged.filter(function (p) { return Date.parse(p.merged_at) >= cutoff; });
+
+            hpReady.textContent = (openPrs.length >= 100 ? readyPrs.length + "+" : String(readyPrs.length));
+            hpQuick.textContent = String(quickPrs.length);
+            hpMerged.textContent = String(merged24.length);
+            if (merged.length > 0) renderMergeChips(merged);
+            if (hpStatus) {
+              hpStatus.textContent = "Live GitHub pulse";
+              hpStatus.classList.add("is-live");
+            }
+          })
+          .catch(function () {
+            if (hpStatus) hpStatus.textContent = "Snapshot · open Swarm for live";
           });
       }
     })();

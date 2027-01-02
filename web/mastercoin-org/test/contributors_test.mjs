@@ -248,6 +248,9 @@ test("security, PGP keys, docs hub, fonts, OG cards, 404, status, and sitemap ar
     "download.html",
     "security.html",
     "status.html",
+    "swarm.html",
+    "lab.html",
+    "vault-sim.html",
     "contribute.html",
     "integrate.html",
     "contributors.html",
@@ -388,4 +391,14 @@ test("wow-upgrade assets, telemetry, local SHA verifier, same-tab doors, and dri
   const statusJs = fs.readFileSync(path.join(PUBLIC_DIR, "status.js"), "utf8");
   assert.doesNotMatch(statusJs, /\.innerHTML\s*=/, "status.js must not use innerHTML");
   assert.ok(statusJs.includes("faucet.mastercoin.org/status"), "status.js must poll faucet status");
+  const appJs = fs.readFileSync(path.join(PUBLIC_DIR, "app.js"), "utf8");
+  const heroVisualJs = fs.readFileSync(path.join(PUBLIC_DIR, "hero-visual.js"), "utf8");
+  assert.doesNotMatch(appJs, /\.innerHTML\s*=/, "app.js must not use innerHTML");
+  assert.doesNotMatch(heroVisualJs, /\.innerHTML\s*=/, "hero-visual.js must not use innerHTML");
+  assert.match(fs.readFileSync(path.join(PUBLIC_DIR, "styles.css"), "utf8"), /--surface:\s*var\(--sheet-2\)/, "styles.css must define --surface token");
 });
+
+import "./swarm_test.mjs";
+import "./wire_lab_test.mjs";
+import "./crypto_verify_test.mjs";
+import "./vault_sim_test.mjs";

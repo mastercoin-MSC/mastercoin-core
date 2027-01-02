@@ -8,7 +8,7 @@
   <meta name="theme-color" content="#005b99" />
   <meta name="color-scheme" content="light dark" />
   <meta name="referrer" content="no-referrer" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self' https://signet-api.mastercoin.org; object-src 'none'; base-uri 'none'; form-action 'none'" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self' https://signet-api.mastercoin.org https://api.github.com; object-src 'none'; base-uri 'none'; form-action 'none'" />
   <script src="/theme-init.js"></script>
   <link rel="canonical" href="https://mastercoin.org/" />
   <meta property="og:type" content="website" />
@@ -25,7 +25,7 @@
   <meta name="twitter:image" content="https://mastercoin.org/og/default.png" />
   <link rel="apple-touch-icon" href="/logo-256.png" />
   <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
-  <link rel="stylesheet" href="/styles.css?v=20270102d" />
+  <link rel="stylesheet" href="/styles.css?v=20270102e" />
 </head>
 <body>
   <header class="nav-wrap">
@@ -74,6 +74,9 @@
       <a href="/contribute.html">Contribute</a>
       <a href="/contributors.html">Hall of Contributors</a>
       <a href="/status.html">Live Status</a>
+      <a href="/swarm.html">QA Swarm</a>
+      <a href="/lab.html">Wire &amp; msc1 Lab</a>
+      <a href="/vault-sim.html">Vault Attack Sim</a>
       <span class="mobile-drawer-sep">Apps &amp; Live Networks</span>
       <a href="https://wallet.mastercoin.org/">Web Wallet →</a>
       <a href="https://faucet.mastercoin.org/">Signet Faucet →</a>
@@ -163,6 +166,50 @@
           <strong>Integrate in 5 Min →</strong>
           <span>Verified <code>v0.12.0.1</code> checkpoint, RPCs, Rust indexer, and Signet API endpoints.</span>
         </a>
+      </div>
+    </section>
+
+    <section class="heartbeat-band" id="heartbeat" aria-label="Live project heartbeat and QA Swarm">
+      <div class="container">
+        <div class="heartbeat-card">
+          <div class="heartbeat-top">
+            <div>
+              <p class="kicker heartbeat-kicker">
+                <span class="hb-pulse-dot" aria-hidden="true"></span>
+                <span>Open-Source Heartbeat ·</span>
+                <span id="hb-swarm-status">Recent snapshot</span>
+              </p>
+              <h2>Active every hour. Jump in for 2 minutes.</h2>
+              <p class="heartbeat-sub">No claiming, no permission needed. Pick a ready PR with a 1-click AI agent prompt or isolated CLI check, play with real wire codecs, or try to rob a Phase 3 vault.</p>
+            </div>
+            <div class="heartbeat-kpis">
+              <div class="hb-kpi">
+                <strong id="hb-merged-24h">24</strong>
+                <span>Merged (24h)</span>
+              </div>
+              <div class="hb-kpi">
+                <strong id="hb-ready-prs">68</strong>
+                <span>Ready PRs</span>
+              </div>
+              <div class="hb-kpi hb-kpi-accent">
+                <strong id="hb-quick-qa">7</strong>
+                <span>2-min QA</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="heartbeat-bottom">
+            <div class="hb-merges-wrap">
+              <span class="hb-merges-label">Just shipped:</span>
+              <div class="hb-recent-merges" id="hb-recent-merges"></div>
+            </div>
+            <div class="hb-actions">
+              <a class="btn btn-primary" href="/swarm.html">Join the QA Swarm →</a>
+              <a class="btn btn-secondary" href="/lab.html">Wire &amp; msc1 Lab →</a>
+              <a class="btn btn-ghost" href="/vault-sim.html">Vault Attack Sim →</a>
+            </div>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -382,19 +429,27 @@
         <div class="arch-diagram-wrap">
           <svg class="arch-diagram" viewBox="0 0 960 340" role="img" aria-label="Mastercoin layered architecture from Bitcoin L1 consensus through modular Rust services to Web Wallet and verifier apps">
             <rect class="ad-tier-bg" x="16" y="16" width="928" height="84" rx="12" />
-            <text class="ad-tier-label" x="34" y="37">TIER 3 · WALLETS &amp; VERIFICATION APPS</text>
-            <rect class="ad-box" x="34" y="47" width="212" height="42" rx="8" />
-            <text class="ad-title" x="140" y="66" text-anchor="middle">wallet.mastercoin.org</text>
-            <text class="ad-sub" x="140" y="81" text-anchor="middle">WASM PWA · smsc1 PQ</text>
-            <rect class="ad-box" x="262" y="47" width="212" height="42" rx="8" />
-            <text class="ad-title" x="368" y="66" text-anchor="middle">signet.mastercoin.org</text>
-            <text class="ad-sub" x="368" y="81" text-anchor="middle">Read-only proof verifier</text>
-            <rect class="ad-box" x="490" y="47" width="212" height="42" rx="8" />
-            <text class="ad-title" x="596" y="66" text-anchor="middle">records-demo</text>
-            <text class="ad-sub" x="596" y="81" text-anchor="middle">Encrypted proofs &amp; escrow</text>
-            <rect class="ad-box" x="718" y="47" width="208" height="42" rx="8" />
-            <text class="ad-title" x="822" y="66" text-anchor="middle">CLI &amp; Mastercoin-Qt</text>
-            <text class="ad-sub" x="822" y="81" text-anchor="middle">mastercoin-tx / issuer</text>
+            <text class="ad-tier-label" x="34" y="37">TIER 3 · WALLETS &amp; VERIFICATION APPS (CLICK ANY NODE)</text>
+            <g data-arch-target="pq" role="button" tabindex="0" aria-label="Focus Shielded and Post-Quantum layer">
+              <rect class="ad-box" x="34" y="47" width="212" height="42" rx="8" />
+              <text class="ad-title" x="140" y="66" text-anchor="middle">wallet.mastercoin.org</text>
+              <text class="ad-sub" x="140" y="81" text-anchor="middle">WASM PWA · smsc1 PQ</text>
+            </g>
+            <g data-arch-target="pq l1" role="button" tabindex="0" aria-label="Focus Signet Verifier and proofs">
+              <rect class="ad-box" x="262" y="47" width="212" height="42" rx="8" />
+              <text class="ad-title" x="368" y="66" text-anchor="middle">signet.mastercoin.org</text>
+              <text class="ad-sub" x="368" y="81" text-anchor="middle">Read-only proof verifier</text>
+            </g>
+            <g data-arch-target="commerce" role="button" tabindex="0" aria-label="Focus Records Demo and Commerce">
+              <rect class="ad-box" x="490" y="47" width="212" height="42" rx="8" />
+              <text class="ad-title" x="596" y="66" text-anchor="middle">records-demo</text>
+              <text class="ad-sub" x="596" y="81" text-anchor="middle">Encrypted proofs &amp; escrow</text>
+            </g>
+            <g data-arch-target="l1" role="button" tabindex="0" aria-label="Focus CLI and Mastercoin-Qt">
+              <rect class="ad-box" x="718" y="47" width="208" height="42" rx="8" />
+              <text class="ad-title" x="822" y="66" text-anchor="middle">CLI &amp; Mastercoin-Qt</text>
+              <text class="ad-sub" x="822" y="81" text-anchor="middle">mastercoin-tx / issuer</text>
+            </g>
 
             <path class="ad-arrow" d="M140 100 L140 124 M368 100 L368 124 M596 100 L596 124 M822 100 L822 124" />
             <polygon class="ad-arrow-head" points="135,120 145,120 140,128" />
@@ -407,15 +462,21 @@
 
             <rect class="ad-tier-bg-accent" x="16" y="128" width="928" height="84" rx="12" />
             <text class="ad-tier-label" x="34" y="149">TIER 2 · MODULAR RUST SERVICES &amp; PROOFS</text>
-            <rect class="ad-box" x="34" y="159" width="286" height="42" rx="8" />
-            <text class="ad-title" x="177" y="178" text-anchor="middle">mastercoin-indexer &amp; proxy</text>
-            <text class="ad-sub" x="177" y="193" text-anchor="middle">std-only · Class C &amp; omni_* parity</text>
-            <rect class="ad-box" x="337" y="159" width="286" height="42" rx="8" />
-            <text class="ad-title" x="480" y="178" text-anchor="middle">Plonky3 STARK Pool (MCPT)</text>
-            <text class="ad-sub" x="480" y="193" text-anchor="middle">Hash-only PQ · zero trusted setup</text>
-            <rect class="ad-box" x="640" y="159" width="286" height="42" rx="8" />
-            <text class="ad-title" x="783" y="178" text-anchor="middle">Swaps, Oracles &amp; Commerce</text>
-            <text class="ad-sub" x="783" y="193" text-anchor="middle">mastercoin-swap · peg-oracle · sponsor</text>
+            <g data-arch-target="l1" role="button" tabindex="0" aria-label="Focus L1 indexer and proxy">
+              <rect class="ad-box" x="34" y="159" width="286" height="42" rx="8" />
+              <text class="ad-title" x="177" y="178" text-anchor="middle">mastercoin-indexer &amp; proxy</text>
+              <text class="ad-sub" x="177" y="193" text-anchor="middle">std-only · Class C &amp; omni_* parity</text>
+            </g>
+            <g data-arch-target="pq" role="button" tabindex="0" aria-label="Focus Plonky3 STARK Pool">
+              <rect class="ad-box" x="337" y="159" width="286" height="42" rx="8" />
+              <text class="ad-title" x="480" y="178" text-anchor="middle">Plonky3 STARK Pool (MCPT)</text>
+              <text class="ad-sub" x="480" y="193" text-anchor="middle">Hash-only PQ · zero trusted setup</text>
+            </g>
+            <g data-arch-target="commerce safety" role="button" tabindex="0" aria-label="Focus Swaps, Oracles and Commerce">
+              <rect class="ad-box" x="640" y="159" width="286" height="42" rx="8" />
+              <text class="ad-title" x="783" y="178" text-anchor="middle">Swaps, Oracles &amp; Commerce</text>
+              <text class="ad-sub" x="783" y="193" text-anchor="middle">mastercoin-swap · peg-oracle · sponsor</text>
+            </g>
 
             <path class="ad-arrow" d="M177 212 L177 236 M480 212 L480 236 M783 212 L783 236" />
             <polygon class="ad-arrow-head" points="172,232 182,232 177,240" />
@@ -427,15 +488,21 @@
 
             <rect class="ad-tier-bg" x="16" y="240" width="928" height="84" rx="12" />
             <text class="ad-tier-label" x="34" y="261">TIER 1 · BITCOIN L1 &amp; OMNI CONSENSUS CORE (C++)</text>
-            <rect class="ad-box-core" x="34" y="271" width="286" height="42" rx="8" />
-            <text class="ad-title" x="177" y="290" text-anchor="middle">Bitcoin Core 24.1 + Omni v0.12.0.1</text>
-            <text class="ad-sub" x="177" y="305" text-anchor="middle">100% consensus parity on main</text>
-            <rect class="ad-box-core" x="337" y="271" width="286" height="42" rx="8" />
-            <text class="ad-title" x="480" y="290" text-anchor="middle">Class C OP_RETURN &amp; MCPT Leaf</text>
-            <text class="ad-sub" x="480" y="305" text-anchor="middle">No Bitcoin softfork required</text>
-            <rect class="ad-box-core" x="640" y="271" width="286" height="42" rx="8" />
-            <text class="ad-title" x="783" y="290" text-anchor="middle">QSB Hash-Based Spend (Config A)</text>
-            <text class="ad-sub" x="783" y="305" text-anchor="middle">Mainnet 981,797 (bits80) &amp; Signet</text>
+            <g data-arch-target="l1" role="button" tabindex="0" aria-label="Focus Bitcoin Core 24.1 and Omni v0.12.0.1">
+              <rect class="ad-box-core" x="34" y="271" width="286" height="42" rx="8" />
+              <text class="ad-title" x="177" y="290" text-anchor="middle">Bitcoin Core 24.1 + Omni v0.12.0.1</text>
+              <text class="ad-sub" x="177" y="305" text-anchor="middle">100% consensus parity on main</text>
+            </g>
+            <g data-arch-target="safety l1" role="button" tabindex="0" aria-label="Focus Savings and Rate Limits wire packets">
+              <rect class="ad-box-core" x="337" y="271" width="286" height="42" rx="8" />
+              <text class="ad-title" x="480" y="290" text-anchor="middle">Class C OP_RETURN &amp; MCPT Leaf</text>
+              <text class="ad-sub" x="480" y="305" text-anchor="middle">No Bitcoin softfork required</text>
+            </g>
+            <g data-arch-target="pq" role="button" tabindex="0" aria-label="Focus QSB Hash-Based Spend">
+              <rect class="ad-box-core" x="640" y="271" width="286" height="42" rx="8" />
+              <text class="ad-title" x="783" y="290" text-anchor="middle">QSB Hash-Based Spend (Config A)</text>
+              <text class="ad-sub" x="783" y="305" text-anchor="middle">Mainnet 981,797 (bits80) &amp; Signet</text>
+            </g>
           </svg>
         </div>
 
@@ -637,12 +704,13 @@
           <a href="/status.html">Live Status</a>
         </div>
         <div class="footer-col">
-          <h4>Build</h4>
+          <h4>Labs &amp; Swarm</h4>
+          <a href="/swarm.html">QA Swarm</a>
+          <a href="/lab.html">Wire &amp; msc1 Lab</a>
+          <a href="/vault-sim.html">Vault Attack Sim</a>
           <a href="/contribute.html">Contribute</a>
           <a href="/integrate.html">Integrate</a>
           <a href="/contributors.html">Hall of Contributors</a>
-          <a href="https://github.com/mastercoin-MSC/mastercoin-core" target="_blank" rel="noopener">GitHub</a>
-          <a href="https://github.com/mastercoin-MSC/mastercoin-core/releases" target="_blank" rel="noopener">Releases</a>
         </div>
         <div class="footer-col">
           <h4>Live Apps</h4>
@@ -654,10 +722,16 @@
         </div>
       </div>
     </div>
+    <div class="container">
+      <div class="footer-bottom">
+        <span>© 2013–2027 Mastercoin Core contributors · MIT License · Zero analytics or trackers.</span>
+        <a href="#top">Back to top ↑</a>
+      </div>
+    </div>
   </footer>
 
-  <script src="/ux.js?v=20270102c"></script>
-  <script src="/app.js?v=20270102d" defer></script>
+  <script src="/ux.js?v=20270102e"></script>
+  <script src="/app.js?v=20270102e" defer></script>
   <script src="/hero-visual.js?v=20270102a" defer></script>
 </body>
 </html>

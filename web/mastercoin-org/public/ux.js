@@ -7,6 +7,9 @@
   "use strict";
 
   var ITEMS = [
+    { group: "Live Apps & Actions", title: "Live Heartbeat & QA Swarm", sub: "2-min PR QA queue, AI review prompts & feeds", href: "/swarm.html", keys: "swarm qa review pr queue heartbeat 2-min-qa needs-qa atom" },
+    { group: "Live Apps & Actions", title: "Protocol Wire & msc1 Lab", sub: "Interactive Bech32m mutator, Class C codec & router", href: "/lab.html", keys: "lab wire msc1 smsc1 bech32m op_return class c codec exodus" },
+    { group: "Live Apps & Actions", title: "Vault Safety Attack Simulator", sub: "Try to rob a Reversible / Rate-Limited vault (Phase 3)", href: "/vault-sim.html", keys: "vault sim simulator reversible rate limit clawback sweep type 10 11 12 14" },
     { group: "Live Apps & Actions", title: "Open Web Wallet", sub: "Self-custodial PQ browser PWA (Signet)", href: "https://wallet.mastercoin.org/", keys: "wallet pwa smsc1 send receive balance" },
     { group: "Live Apps & Actions", title: "Get Signet Test Coins", sub: "Free public Signet faucet for testing", href: "https://faucet.mastercoin.org/", keys: "faucet coins signet btc tb1" },
     { group: "Live Apps & Actions", title: "Signet Verifier", sub: "Inspect MCPT shielded proofs & PQSB spends", href: "https://signet.mastercoin.org/", keys: "verifier explorer proof stark qsb mcpt" },

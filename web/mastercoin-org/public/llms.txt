@@ -4,19 +4,22 @@
 
 ## Ground Truth (Verified as of January 2027)
 
-- **Mainnet consensus parity:** Full Bitcoin mainnet replay on Mastercoin Core matched Omni Core `v0.12.0.1` at every checkpoint (including block `980,413`). New L1 consensus features remain parked behind `NEVER_ACTIVATED_BLOCK`.
+- **Mainnet consensus parity:** Full Bitcoin mainnet replay on Mastercoin Core matched Omni Core `v0.12.0.1` at blocks `562,708` and `982,029` (note: block `980,413` differs from Adam's Omni Core `0.12.0.1` node pending `#1061`/`#1062` reconciliation). New L1 consensus features remain parked behind `NEVER_ACTIVATED_BLOCK`.
 - **Latest pre-release:** [`v24.1.0rc1`](https://github.com/mastercoin-MSC/mastercoin-core/releases/tag/v24.1.0rc1) (GPG-signed 1 Jan 2027; independent builder verification continues before final `v24.1.0`).
 - **Rust workspace (`rust/`, 27 crates):** 13 pure-`std` zero-`crates.io` crates, 7 RustCrypto-custody crates (via `mastercoin-shielded`'s `chacha20poly1305` + `argon2`), and 7 isolated Plonky3 STARK boundary crates (`mastercoin-ledger-core` itself has zero `[dependencies]`).
-- **Recorded contributor award #1:** Award `2027-001` (Alexis / `hypothesis-next`, 1 MSC promised), GPG-signed and anchored in Bitcoin mainnet block `#982,651` via OpenTimestamps: https://mastercoin.org/contributors/awards/2027-001-alexis/
+- **Recorded contributor award #1:** Award `2027-001` (Alexis / `hypothesis-next`, 1 MSC promised), GPG-signed and anchored in Bitcoin mainnet block `#982,651` via OpenTimestamps (browser-verifiable Ed25519 + OTS Merkle path): https://mastercoin.org/contributors/awards/2027-001-alexis/
 - **Experimental / Signet-only:** Plonky3 STARK `MCPT` shielded pool, Web Wallet PWA, Signet Verifier, Signet Faucet, and Record Vault Demo are for testing on public Signet (zero real value). Do not deposit real funds.
 
 ## Live Sites & Endpoints
 
-- [Mastercoin Portal](https://mastercoin.org/): Protocol overview, live telemetry, Wire Inspector, architecture diagram
+- [Mastercoin Portal](https://mastercoin.org/): Protocol overview, live telemetry, sapphire mesh hero & proof-flow stage, Wire Inspector, interactive architecture diagram
+- [Live Heartbeat & QA Swarm](https://mastercoin.org/swarm.html): Live PR velocity, prioritized `2-min-qa` queue, 1-click AI agent QA prompts, isolated CLI checks, and Atom feeds
+- [Protocol Wire & msc1 Lab](https://mastercoin.org/lab.html): Browser-local BIP-350 `msc1`/`smsc1` Bech32m mutator, Class C `OP_RETURN` codec (83 B relay budget), and `highest-vout / skip-Exodus` router
+- [Vault Safety Attack Simulator](https://mastercoin.org/vault-sim.html): Interactive Phase 3 Reversible Sends & Rate-Limit simulator (spec-only today; `NEVER_ACTIVATED_BLOCK` on mainnet)
 - [Docs & Specifications Hub](https://mastercoin.org/docs/): 27 rendered specifications and builder guides
 - [Updates Archive](https://mastercoin.org/updates/): PGP-signed engineering dispatches ([Atom feed](https://mastercoin.org/updates/feed.xml))
 - [Download v24.1.0rc1](https://mastercoin.org/download.html): Signed binaries, SHA-256 checksums, browser-local Web Crypto verifier
-- [Security & PGP Keys](https://mastercoin.org/security.html): Release key `5E2B CEFB ED00 B4FE 2F58  0628 11C9 6EA5 94D5 694D`, Updates/Awards key `1507 464E 0565 3535 9A5A  B43F 3A9B F5AC 2D33 12B6`, [security.txt](https://mastercoin.org/.well-known/security.txt)
+- [Security & PGP Keys](https://mastercoin.org/security.html): Release key `5E2B CEFB ED00 B4FE 2F58  0628 11C9 6EA5 94D5 694D`, Updates/Awards key `1507 464E 0565 3535 9A5A  B43F 3A9B F5AC 2D33 12B6`, browser-local RFC 4880 Ed25519 + OTS verifier, [security.txt](https://mastercoin.org/.well-known/security.txt)
 - [Live Network Status](https://mastercoin.org/status.html): Signet node sync, shielded supply, and faucet balance
 - [Web Wallet (Signet Preview)](https://wallet.mastercoin.org/): Self-custodial WASM PWA with isolated mainnet lookup at `/lookup.html`
 - [Signet Verifier](https://signet.mastercoin.org/): Read-only explorer for Class C, QSB spends, and MCPT proofs ([API](https://signet-api.mastercoin.org/summary))

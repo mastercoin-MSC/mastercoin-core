@@ -34,6 +34,7 @@
   --bg-2: #eaf0f6;
   --sheet: #ffffff;
   --sheet-2: #f7fafc;
+  --surface: var(--sheet-2);
   --ink: #0b1926;
   --muted: #4b6174;
   --line: #d6e1ea;
@@ -69,6 +70,7 @@
   --bg-2: #0c1621;
   --sheet: #0e1620;
   --sheet-2: #131f2d;
+  --surface: var(--sheet-2);
   --ink: #eef4f9;
   --muted: #93a8ba;
   --line: #1d2c3c;
@@ -99,6 +101,7 @@
     --bg-2: #0c1621;
     --sheet: #0e1620;
     --sheet-2: #131f2d;
+    --surface: var(--sheet-2);
     --ink: #eef4f9;
     --muted: #93a8ba;
     --line: #1d2c3c;
@@ -2337,6 +2340,190 @@ body.cmdk-open { overflow: hidden; }
   .proof-stage-bar {
     padding: 7px 12px;
   }
+}
+
+/* Live Project Heartbeat & QA Swarm Hook Band */
+.heartbeat-band {
+  padding: 0 0 28px;
+}
+.heartbeat-card {
+  position: relative;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--brand-2) 34%, var(--line));
+  border-radius: var(--radius-lg);
+  background:
+    radial-gradient(ellipse 68% 90% at 96% 10%, color-mix(in srgb, var(--brand-2) 13%, transparent), transparent 62%),
+    var(--sheet);
+  box-shadow: var(--shadow-md);
+  padding: 22px 24px;
+}
+.heartbeat-card::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: linear-gradient(90deg, #005b99 0%, #38bdf8 52%, #34d399 100%);
+  pointer-events: none;
+}
+.heartbeat-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 18px 28px;
+}
+.heartbeat-kicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 8px;
+}
+.hb-pulse-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--ok);
+  flex-shrink: 0;
+  animation: hb-pulse 2.2s ease-out infinite;
+}
+.heartbeat-card h2 {
+  margin: 0 0 6px;
+  font-size: clamp(1.3rem, 2.5vw, 1.68rem);
+  letter-spacing: -0.03em;
+}
+.heartbeat-sub {
+  margin: 0;
+  max-width: 58ch;
+  color: var(--muted);
+  font-size: 0.94rem;
+  line-height: 1.55;
+}
+.heartbeat-kpis {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(84px, 1fr));
+  gap: 10px;
+  flex-shrink: 0;
+}
+.hb-kpi {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--sheet-2);
+  padding: 10px 14px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.hb-kpi strong {
+  display: block;
+  font-size: 1.38rem;
+  font-weight: 700;
+  line-height: 1.15;
+  color: var(--ink);
+  letter-spacing: -0.03em;
+}
+.hb-kpi span {
+  display: block;
+  margin-top: 2px;
+  font-family: var(--font-mono);
+  font-size: 0.65rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.hb-kpi-accent {
+  border-color: color-mix(in srgb, var(--ok) 45%, var(--line));
+  background: color-mix(in srgb, var(--ok-soft) 72%, var(--sheet-2));
+}
+.hb-kpi-accent strong { color: var(--ok); }
+.heartbeat-bottom {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px 20px;
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+.hb-merges-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.hb-merges-label {
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.hb-recent-merges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  min-width: 0;
+}
+.hb-merge-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--sheet-2);
+  color: var(--ink);
+  font-size: 0.78rem;
+  font-weight: 500;
+  max-width: 100%;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+.hb-merge-chip:hover {
+  border-color: var(--brand-2);
+  background: var(--brand-soft);
+}
+.hb-merge-num {
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  font-weight: 700;
+  color: var(--copper);
+}
+.hb-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+#hb-swarm-status.is-live { color: var(--ok); }
+
+/* Interactive #architecture SVG sync */
+.arch-diagram [data-arch-target][role="button"] {
+  cursor: pointer;
+  outline: none;
+}
+.arch-diagram [data-arch-target][role="button"] rect {
+  transition: stroke 0.18s ease, stroke-width 0.18s ease, filter 0.18s ease, fill 0.18s ease;
+}
+.arch-diagram [data-arch-target][role="button"]:hover rect,
+.arch-diagram [data-arch-target][role="button"]:focus-visible rect {
+  stroke: var(--brand-2);
+  stroke-width: 2;
+}
+.arch-diagram [data-arch-target][role="button"].is-active rect {
+  stroke: var(--copper);
+  stroke-width: 2.2;
+  filter: drop-shadow(0 0 8px color-mix(in srgb, var(--copper) 38%, transparent));
+}
+
+@media (max-width: 720px) {
+  .heartbeat-card { padding: 18px 16px; }
+  .heartbeat-kpis { width: 100%; }
+  .hb-actions { width: 100%; }
+  .hb-actions .btn { flex: 1 1 auto; }
 }
 
 @media (prefers-reduced-motion: reduce) {

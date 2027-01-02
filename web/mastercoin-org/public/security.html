@@ -27,6 +27,7 @@
   <link rel="apple-touch-icon" href="/logo-256.png" />
   <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
   <link rel="stylesheet" href="/styles.css?v=20270102c" />
+  <link rel="stylesheet" href="/security-verify.css?v=20270102a" />
 </head>
 <body>
   <header class="nav-wrap">
@@ -133,6 +134,55 @@
               <a class="btn btn-ghost" href="/pgp.asc">Combined /pgp.asc</a>
             </div>
           </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="block" id="local-verifier">
+      <div class="container">
+        <div class="section-head">
+          <p class="kicker">Zero-Dep Browser Crypto</p>
+          <h2>Universal Local Proof Verifier</h2>
+          <p class="section-lede">Verify RFC 4880 Ed25519 detached signatures (<code>.asc</code>) and OpenTimestamps v1 Merkle proofs (<code>.ots</code>) 100% locally in your browser — zero uploads, zero external APIs.</p>
+        </div>
+        <div class="lv-shell">
+          <div class="lv-presets">
+            <span class="lv-presets-label">Live ’self’ presets</span>
+            <button type="button" class="lv-preset-btn" id="lv-preset-award">Verify Award 2027-001 (Ed25519 + BTC #982,651 OTS)</button>
+            <button type="button" class="lv-preset-btn" id="lv-preset-updates">Verify Updates #002 (Ed25519)</button>
+          </div>
+
+          <div class="lv-dropzone" id="lv-dropzone" role="button" tabindex="0" aria-label="Drop or select files to verify locally">
+            <strong>Drop local files here, or click to select</strong>
+            <span>Drop a target file together with its detached <code>.asc</code> signature or <code>.ots</code> proof (and optional custom public key <code>.asc</code>). Everything stays in local browser memory.</span>
+          </div>
+          <input type="file" id="lv-drop-input" multiple hidden />
+
+          <div class="lv-pickers">
+            <div class="lv-field">
+              <label class="lv-field-label" for="lv-file-target">1. Target file</label>
+              <input class="lv-file-input" type="file" id="lv-file-target" />
+              <span class="lv-file-name" id="lv-name-target">No file selected</span>
+            </div>
+            <div class="lv-field">
+              <label class="lv-field-label" for="lv-file-proof">2. Detached .asc or .ots proof</label>
+              <input class="lv-file-input" type="file" id="lv-file-proof" accept=".asc,.sig,.ots" />
+              <span class="lv-file-name" id="lv-name-proof">No .asc or .ots selected</span>
+            </div>
+            <div class="lv-field">
+              <label class="lv-field-label" for="lv-file-key">3. Custom public key (optional)</label>
+              <input class="lv-file-input" type="file" id="lv-file-key" accept=".asc,.gpg,.pgp" />
+              <span class="lv-file-name" id="lv-name-key">Auto-tries official /pgp-updates.asc &amp; /pgp-release.asc</span>
+            </div>
+          </div>
+
+          <div class="lv-actions">
+            <button type="button" class="btn btn-primary" id="lv-verify-btn">Verify locally</button>
+            <button type="button" class="btn btn-ghost" id="lv-clear-btn">Clear</button>
+            <span class="lv-note">Supports RFC 4880 v4 Ed25519 (SHA-512 / SHA-256) &amp; OpenTimestamps v1 Merkle proofs.</span>
+          </div>
+
+          <div class="lv-results" id="lv-results" aria-live="polite" hidden></div>
         </div>
       </div>
     </section>
@@ -295,6 +345,8 @@ ots verify alexis-award-record.json.ots</code></pre>
       </div>
     </div>
   </footer>
+  <script src="/crypto-verify.js?v=20270102a"></script>
+  <script src="/security-verify.js?v=20270102a"></script>
   <script src="/updates/theme.js?v=20270102c"></script>
   <script src="/ux.js?v=20270102c"></script>
 </body>
