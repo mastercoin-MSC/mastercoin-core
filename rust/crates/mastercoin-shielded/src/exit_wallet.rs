@@ -35,8 +35,8 @@
 //!
 //! Exit transaction shape (pinned from `force_exit`, unchanged):
 //! version 2, a single input spending the vault outpoint with
-//! `nSequence = EXIT_SEQUENCE` (0xFFFF_FFFE, `force_exit.rs`
-//! `EXIT_SEQUENCE`), `nLockTime = cltv_height` — an **absolute
+//! `nSequence = EXIT_SEQUENCE` (0xFFFF_FFFD, BIP-125 opt-in RBF +
+//! BIP-65 `nLockTime`, `force_exit.rs` `EXIT_SEQUENCE`), `nLockTime = cltv_height` — an **absolute
 //! block-height CLTV** (`OP_CHECKLOCKTIMEVERIFY` in the vault witness
 //! script); there is no CSV / relative timelock anywhere in the vault
 //! script or the exit. Three outputs in order: the holder payout,
