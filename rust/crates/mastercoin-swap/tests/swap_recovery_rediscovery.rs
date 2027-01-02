@@ -206,6 +206,10 @@ struct MockNode {
     utxo_mempool_spent: bool,
     mempoolentry_calls: usize,
     raw_fetch_calls: usize,
+    raw_fetch_txids: Vec<String>,
+    /// Optional multi-block map: height -> (block_hash, txids).
+    /// When empty, `getblockhash`/`getblock` serve `(block_hash, block_txids)`.
+    blocks: HashMap<u64, (String, Vec<String>)>,
 }
 
 fn spawn_mock_node(node: MockNode) -> (MockHttpServer, Arc<Mutex<MockNode>>) {
@@ -237,16 +241,22 @@ fn spawn_mock_node(node: MockNode) -> (MockHttpServer, Arc<Mutex<MockNode>>) {
             return r#"{"result":null,"error":null,"id":"m"}"#.to_string();
         }
         if body.contains(r#""method":"getrawtransaction""#) {
+            let txid = json_str_arg(body, 0).unwrap_or_default();
             if body.contains(",false") {
                 st.raw_fetch_calls += 1;
+                st.raw_fetch_txids.push(txid.clone());
             }
-            let txid = json_str_arg(body, 0).unwrap_or_default();
             if let Some((raw_hex, confs)) = st.txs.get(&txid).cloned() {
                 // `-txindex=0` (rawtransaction.cpp): a confirmed tx
                 // is only served with its confirming block hash.
                 if st.txindex_disabled && confs >= 1 {
                     let bhash = json_str_arg(body, 1);
-                    if bhash.as_deref() != Some(st.block_hash.as_str()) {
+                    let valid_bhash = bhash.as_deref() == Some(st.block_hash.as_str())
+                        || st
+                            .blocks
+                            .values()
+                            .any(|(bh, ids)| bhash.as_deref() == Some(bh.as_str()) && ids.contains(&txid));
+                    if !valid_bhash {
                         return r#"{"result":null,"error":{"code":-5,"message":"No such mempool or blockchain transaction. Use -txindex or provide a block hash to enable blockchain transaction queries"},"id":"m"}"#
                             .to_string();
                     }
@@ -270,12 +280,62 @@ fn spawn_mock_node(node: MockNode) -> (MockHttpServer, Arc<Mutex<MockNode>>) {
             return format!(r#"{{"result":{},"error":null,"id":"m"}}"#, st.height);
         }
         if body.contains(r#""method":"getblockhash""#) {
+            let h = body
+                .find(r#""params":["#)
+                .map(|p| &body[p + 10..])
+                .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
+                .and_then(|d| d.parse::<u64>().ok());
+            if let Some(bh) = h.and_then(|height| st.blocks.get(&height).map(|(bh, _)| bh)) {
+                return format!(r#"{{"result":"{bh}","error":null,"id":"m"}}"#);
+            }
             return format!(r#"{{"result":"{}","error":null,"id":"m"}}"#, st.block_hash);
         }
         if body.contains(r#""method":"getblock""#) {
             st.getblock_calls += 1;
-            let ids: Vec<String> =
-                st.block_txids.iter().map(|id| format!(r#""{id}""#)).collect();
+            let req_bhash = json_str_arg(body, 0).unwrap_or_default();
+            let txids: &[String] = st
+                .blocks
+                .values()
+                .find(|(bh, _)| *bh == req_bhash)
+                .map(|(_, ids)| ids.as_slice())
+                .unwrap_or(&st.block_txids);
+            if body.contains(",2]") {
+                let txs_json: Vec<String> = txids
+                    .iter()
+                    .map(|txid| {
+                        if let Some((raw_hex, _)) = st.txs.get(txid) {
+                            if let Ok(raw) = hex::decode(raw_hex) {
+                                if let Ok(tx) = Transaction::deserialize(&raw) {
+                                    let vin: Vec<String> = tx
+                                        .inputs
+                                        .iter()
+                                        .map(|inp| {
+                                            format!(
+                                                r#"{{"txid":"{}","vout":{}}}"#,
+                                                inp.previous_output.display_txid(),
+                                                inp.previous_output.vout
+                                            )
+                                        })
+                                        .collect();
+                                    return format!(
+                                        r#"{{"txid":"{txid}","vin":[{}]}}"#,
+                                        vin.join(",")
+                                    );
+                                }
+                            }
+                        }
+                        format!(
+                            r#"{{"txid":"{txid}","vin":[{{"txid":"{}","vout":0}}]}}"#,
+                            "00".repeat(32)
+                        )
+                    })
+                    .collect();
+                return format!(
+                    r#"{{"result":{{"tx":[{}]}},"error":null,"id":"m"}}"#,
+                    txs_json.join(",")
+                );
+            }
+            let ids: Vec<String> = txids.iter().map(|id| format!(r#""{id}""#)).collect();
             return format!(
                 r#"{{"result":{{"tx":[{}]}},"error":null,"id":"m"}}"#,
                 ids.join(",")
@@ -1526,6 +1586,231 @@ fn maker_claim_shallow_on_txindex0_with_journaled_bhash_does_not_scan() {
     assert_eq!(st.mempool_calls, 0, "no mempool scan with a journaled block hash");
     assert_eq!(st.getblock_calls, 0, "no block scan with a journaled block hash");
     drop(st);
+    cleanup(&fx);
+}
+
+fn make_filler_tx(tag: u32) -> (String, String) {
+    let tx = Transaction {
+        version: 2,
+        inputs: vec![TxIn {
+            previous_output: OutPoint {
+                txid: sha256(&tag.to_le_bytes()),
+                vout: 0,
+            },
+            script_sig: Vec::new(),
+            sequence: 0xffff_fffe,
+            witness: vec![vec![0x01; 64]],
+        }],
+        outputs: vec![TxOut {
+            value: 1_000,
+            script_pubkey: vec![0x51, 0x20]
+                .into_iter()
+                .chain([0x42u8; 32])
+                .collect(),
+        }],
+        lock_time: 0,
+    };
+    (tx.txid_hex(), hex::encode(&tx.serialize()))
+}
+
+/// Regression (B-1): a confirmed spend sitting behind >600 transactions
+/// in a realistic block (and behind a separate full 650-tx tip block)
+/// must be rediscovered via `getblock <hash> 2` with zero per-tx
+/// `getrawtransaction <txid> false` fetches, including on `-txindex=0`.
+#[test]
+fn confirmed_spend_past_512_txs_in_block_is_rediscovered() {
+    let mut fx = build_fixture(
+        "taker-big-block-refund",
+        SwapRole::Taker,
+        SwapPhase::BtcClaimed,
+    );
+    fx.record.btc_claim_txid = Some(fx.claim_txid.clone());
+    fx.record.btc_funding_height = Some(498);
+
+    let mut node = node_for(&fx);
+    node.height = 500;
+    node.txindex_disabled = true;
+    // Claim evicted/0-conf; maker's dual-key CSV refund confirmed in block 499 behind 650 txs.
+    node.txs
+        .insert(fx.claim_txid.clone(), (fx.claim_hex.clone(), 0));
+    let spend_block_hash = "11".repeat(32);
+    let tip_block_hash = "22".repeat(32);
+    node.txs
+        .insert(fx.real_refund_txid.clone(), (fx.real_refund_hex.clone(), 6));
+    let mut tip_txids = Vec::with_capacity(650);
+    for i in 0..650u32 {
+        let (tid, raw) = make_filler_tx(i);
+        node.txs.insert(tid.clone(), (raw, 1));
+        tip_txids.push(tid);
+    }
+    let mut spend_block_txids = Vec::with_capacity(651);
+    for i in 10_000..10_650u32 {
+        let (tid, raw) = make_filler_tx(i);
+        node.txs.insert(tid.clone(), (raw, 2));
+        spend_block_txids.push(tid);
+    }
+    spend_block_txids.push(fx.real_refund_txid.clone());
+    node.blocks.insert(500, (tip_block_hash, tip_txids));
+    node.blocks
+        .insert(499, (spend_block_hash.clone(), spend_block_txids));
+    node.utxo_present = false;
+    let (server, state) = spawn_mock_node(node);
+
+    let after = save_and_resume(&fx, &server.addr, Duration::from_millis(1500))
+        .expect("confirmed refund past 512 txs must be rediscovered via getblock v2");
+    assert_eq!(
+        after.btc_refund_txid.as_deref(),
+        Some(fx.real_refund_txid.as_str())
+    );
+    assert_eq!(
+        after.btc_refund_block_hash.as_deref(),
+        Some(spend_block_hash.as_str())
+    );
+    let st = state.lock().unwrap();
+    assert_eq!(st.getblock_calls, 2, "1 getblock v2 RPC per block scanned");
+    assert!(
+        st.raw_fetch_txids
+            .iter()
+            .all(|t| t == &fx.real_refund_txid),
+        "block scan must not fall back to per-tx getrawtransaction fetches on filler txs, got {:?}",
+        st.raw_fetch_txids
+    );
+    assert_eq!(
+        st.raw_fetch_calls, 2,
+        "only classify + extract fetches of the discovered refund txid should occur"
+    );
+    assert_eq!(st.mempool_calls, 0, "confirmed spend skips getrawmempool");
+    drop(st);
+    cleanup(&fx);
+}
+
+/// Regression (B-1): when `include_mempool = true` and the mempool has
+/// more unrelated transactions than `MAX_SPEND_SCAN_TX_FETCHES` (512),
+/// exhausting the mempool budget must NOT starve confirmed block discovery
+/// via `getblock <hash> 2`.
+#[test]
+fn full_mempool_does_not_starve_confirmed_block_discovery() {
+    let fx = build_fixture(
+        "mempool-no-starve",
+        SwapRole::Maker,
+        SwapPhase::XmrFunded,
+    );
+    let funding_txid = fx.record.btc_funding_txid.clone().unwrap();
+    let funding_vout = fx.record.btc_funding_vout.unwrap();
+
+    let mut node = node_for(&fx);
+    node.height = 500;
+    node.utxo_present = false;
+    for i in 20_000..20_600u32 {
+        let (tid, raw) = make_filler_tx(i);
+        node.txs.insert(tid.clone(), (raw, 0));
+        node.mempool.push(tid);
+    }
+    let mut block_txids = Vec::with_capacity(621);
+    for i in 30_000..30_620u32 {
+        let (tid, raw) = make_filler_tx(i);
+        node.txs.insert(tid.clone(), (raw, 6));
+        block_txids.push(tid);
+    }
+    node.txs
+        .insert(fx.claim_txid.clone(), (fx.claim_hex.clone(), 6));
+    block_txids.push(fx.claim_txid.clone());
+    node.block_txids = block_txids;
+    let (server, state) = spawn_mock_node(node);
+
+    let client = BitcoinRpcClient::new(server.addr.clone());
+    let found = client
+        .find_spending_txid_with_block(&funding_txid, funding_vout, 500)
+        .expect("scan must succeed");
+    assert_eq!(
+        found,
+        Some((fx.claim_txid.clone(), Some(fx.block_hash.clone()))),
+        "full mempool must not starve confirmed block discovery"
+    );
+    let st = state.lock().unwrap();
+    assert_eq!(st.mempool_calls, 1);
+    assert_eq!(
+        st.raw_fetch_calls,
+        mastercoin_swap::btc_rpc::MAX_SPEND_SCAN_TX_FETCHES,
+        "mempool scan must stay capped at MAX_SPEND_SCAN_TX_FETCHES"
+    );
+    assert_eq!(st.getblock_calls, 1, "block scan must still run once");
+    drop(st);
+    cleanup(&fx);
+}
+
+/// Regression (B-2): when a taker claim was previously observed at 1..=5
+/// confs (persisting `btc_claim_block_hash`), then reorged out and
+/// evicted so `confs = 0` and `gettxout` proves the funding UTXO unspent
+/// again, recovery MUST rebroadcast the claim and clear
+/// `btc_claim_block_hash` (not stall forever querying the orphaned block).
+#[test]
+fn taker_reorged_claim_with_persisted_block_hash_is_rebroadcast() {
+    let mut fx = build_fixture(
+        "taker-reorg-persisted-bhash",
+        SwapRole::Taker,
+        SwapPhase::BtcClaimed,
+    );
+    let orphaned_hash = "de".repeat(32);
+    fx.record.btc_claim_txid = Some(fx.claim_txid.clone());
+    fx.record.btc_claim_block_hash = Some(orphaned_hash);
+    let mut node = node_for(&fx);
+    node.txs
+        .insert(fx.claim_txid.clone(), (fx.claim_hex.clone(), 0));
+    node.utxo_present = true;
+    node.sendraw_confs = 6;
+    let (server, state) = spawn_mock_node(node);
+
+    let after = save_and_resume(&fx, &server.addr, Duration::from_millis(1500))
+        .expect("reorged claim with persisted orphaned block hash must rebroadcast");
+    assert_eq!(state.lock().unwrap().sendraw_count, 1);
+    assert_eq!(after.phase, SwapPhase::BtcClaimed);
+    assert_eq!(
+        after.btc_claim_txid.as_deref(),
+        Some(fx.claim_txid.as_str())
+    );
+    assert_eq!(
+        after.btc_claim_block_hash, None,
+        "rebroadcast must clear orphaned btc_claim_block_hash"
+    );
+    let saved = fx.journal.load(&fx.swap_id).unwrap();
+    assert_eq!(
+        saved.btc_claim_block_hash, None,
+        "cleared btc_claim_block_hash must be persisted to the journal"
+    );
+    cleanup(&fx);
+}
+
+/// Negative guard (B-2): when `btc_claim_block_hash` is persisted and
+/// the claim is still in the active chain (e.g. 3 confs, below floor),
+/// recovery must NOT rebroadcast and must retain `btc_claim_block_hash`.
+#[test]
+fn taker_confirmed_claim_below_floor_with_block_hash_is_not_rebroadcast() {
+    let mut fx = build_fixture(
+        "taker-shallow-persisted-bhash",
+        SwapRole::Taker,
+        SwapPhase::BtcClaimed,
+    );
+    fx.record.btc_claim_txid = Some(fx.claim_txid.clone());
+    fx.record.btc_claim_block_hash = Some(fx.block_hash.clone());
+    let mut node = node_for(&fx);
+    node.txindex_disabled = true;
+    node.txs
+        .insert(fx.claim_txid.clone(), (fx.claim_hex.clone(), 3));
+    node.utxo_present = true;
+    let (server, state) = spawn_mock_node(node);
+
+    let res = save_and_resume(&fx, &server.addr, Duration::from_millis(300));
+    assert!(matches!(
+        res,
+        Err(mastercoin_swap::swap_leg::SwapError::InsufficientConfirmations { .. })
+    ));
+    assert_eq!(state.lock().unwrap().sendraw_count, 0);
+    let saved = fx.journal.load(&fx.swap_id).unwrap();
+    assert_eq!(
+        saved.btc_claim_block_hash.as_deref(),
+        Some(fx.block_hash.as_str())
+    );
     cleanup(&fx);
 }
 

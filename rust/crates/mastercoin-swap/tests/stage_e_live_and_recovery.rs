@@ -1443,7 +1443,29 @@ fn test_stage_e_failed_sweep_secret_persistence_open_wallet_retry_and_no_txindex
             getblockhash_bg.fetch_add(1, Ordering::SeqCst);
             format!(r#"{{"result":"{bhash_bg}","error":null,"id":1}}"#)
         } else if body.contains("\"getblock\"") {
-            format!(r#"{{"result":{{"tx":["{claim_txid_bg}"]}},"error":null,"id":1}}"#)
+            if body.contains(",2]") {
+                let tx = mastercoin_wire::tx::Transaction::deserialize(
+                    &mastercoin_wire::hex::decode(&claim_hex_bg).expect("valid claim hex"),
+                )
+                .expect("deserialize claim tx");
+                let vin: Vec<String> = tx
+                    .inputs
+                    .iter()
+                    .map(|inp| {
+                        format!(
+                            r#"{{"txid":"{}","vout":{}}}"#,
+                            inp.previous_output.display_txid(),
+                            inp.previous_output.vout
+                        )
+                    })
+                    .collect();
+                format!(
+                    r#"{{"result":{{"tx":[{{"txid":"{claim_txid_bg}","vin":[{}]}}]}},"error":null,"id":1}}"#,
+                    vin.join(",")
+                )
+            } else {
+                format!(r#"{{"result":{{"tx":["{claim_txid_bg}"]}},"error":null,"id":1}}"#)
+            }
         } else if body.contains("\"getrawtransaction\"") {
             // Standard `-txindex=0` check: MUST include `confirm_block_hash` in params!
             if !body.contains(&bhash_bg) {

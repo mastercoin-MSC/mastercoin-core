@@ -13,11 +13,20 @@ use crate::swap_leg::SwapError;
 /// exhaust memory with an unbounded response body.
 pub const MAX_RPC_RESPONSE_BYTES: u64 = 32 * 1024 * 1024;
 
-/// Hard cap on raw-transaction fetches in one funding-spend scan.
-/// Bounds watchtower recovery work per tick regardless of mempool
-/// or block size; a spend beyond the budget stays undiscovered
-/// (fail closed) until a later tick or a journaled block hash.
+/// Hard cap on raw-transaction fetches when scanning the **mempool**
+/// (`getrawmempool` + `getrawtransaction`) in one funding-spend scan.
+/// Confirmed blocks are scanned via `getblock <hash> 2` (1 RPC per
+/// block, no per-tx cap) and are bounded independently by
+/// [`MAX_SPEND_SCAN_BLOCKS`], so a full mempool never starves
+/// confirmed block discovery.
 pub const MAX_SPEND_SCAN_TX_FETCHES: usize = 512;
+
+/// Maximum number of blocks scanned backwards from tip in one
+/// funding-spend scan (two weeks of Bitcoin blocks). Bounds RPC
+/// work when no journaled `btc_funding_height` is available (or on
+/// very old swaps) without a per-tx cutoff that breaks realistic
+/// 2,000–4,000-tx mainnet blocks.
+pub const MAX_SPEND_SCAN_BLOCKS: u64 = 2016;
 
 /// Connect with an explicit timeout: bare `TcpStream::connect` can block
 /// for the OS SYN timeout (minutes) on a filtered host, long past the
@@ -737,11 +746,33 @@ impl BitcoinRpcClient {
         Ok(extract_json_string_array(&resp, "result"))
     }
 
+    /// Scan a single block using `getblock <hash> 2` (verbosity 2:
+    /// 1 RPC call per block returning decoded txs + `vin` outpoints,
+    /// compatible with `-txindex=0`). Returns the `txid` of the first
+    /// transaction whose `vin` spends `(funding_txid, funding_vout)`.
+    pub fn find_spending_txid_in_block(
+        &self,
+        block_hash: &str,
+        funding_txid: &str,
+        funding_vout: u32,
+    ) -> Result<Option<String>, SwapError> {
+        let target_outpoint =
+            mastercoin_wire::tx::OutPoint::from_display_hex(funding_txid, funding_vout)
+                .map_err(|e| SwapError::InvalidProof(format!("invalid funding_txid: {e}")))?;
+        let target_txid_hex = target_outpoint.display_txid();
+        let params = format!(r#"["{}",2]"#, json_escape(block_hash));
+        let resp = self.call_raw("getblock", &params)?;
+        find_spending_txid_in_block_json(&resp, &target_txid_hex, funding_vout)
+    }
+
     /// Scan mempool and blocks from `start_height..=tip` for a transaction spending
     /// `(funding_txid, funding_vout)`, returning `(spending_txid, confirming_block_hash)`.
-    /// Passes each candidate block's `block_hash` to `getrawtransaction` so standard `bitcoind`
-    /// nodes running with `-txindex=0` succeed without error.
-    pub fn find_spending_txid_with_block(        &self,
+    /// Uses `getblock <hash> 2` (1 RPC per block, works with `-txindex=0`,
+    /// bounded by [`MAX_SPEND_SCAN_BLOCKS`]). Mempool scanning is bounded
+    /// separately by [`MAX_SPEND_SCAN_TX_FETCHES`] so a full mempool never
+    /// starves confirmed block discovery.
+    pub fn find_spending_txid_with_block(
+        &self,
         funding_txid: &str,
         funding_vout: u32,
         start_height: u64,
@@ -756,28 +787,32 @@ impl BitcoinRpcClient {
     }
 
     /// Bounded variant of [`Self::find_spending_txid_with_block`]:
-    /// at most `max_tx_fetches` raw-transaction fetches total across
-    /// the mempool and block scans (blocks scanned tip-backwards,
-    /// so a recent spend is found first). With `include_mempool`
-    /// the mempool is scanned first; without it (caller already
-    /// proved a confirmed spend) blocks are scanned first and
-    /// `getrawmempool` runs only as a bounded fallback when the
-    /// block scan finds nothing or cannot run. Exhausting the
-    /// budget returns `Ok(None)` (fail closed: callers keep
-    /// waiting instead of starving co-hosted work).
+    /// confirmed blocks are scanned tip-backwards using `getblock <hash> 2`
+    /// (1 RPC per block, bounded independently by [`MAX_SPEND_SCAN_BLOCKS`],
+    /// never capped by `max_mempool_tx_fetches`). Mempool scanning inspects
+    /// at most `max_mempool_tx_fetches` raw transactions via
+    /// `getrawtransaction`. With `include_mempool` the mempool is scanned
+    /// first (with its separate budget) and blocks are always scanned
+    /// afterwards if the mempool scan finds nothing; without it (caller
+    /// already proved a confirmed spend) blocks are scanned first and
+    /// `getrawmempool` runs only as a bounded fallback when the block scan
+    /// finds nothing or cannot run.
     pub fn find_spending_txid_with_block_bounded(
         &self,
         funding_txid: &str,
         funding_vout: u32,
         start_height: u64,
         include_mempool: bool,
-        max_tx_fetches: usize,
+        max_mempool_tx_fetches: usize,
     ) -> Result<Option<(String, Option<String>)>, SwapError> {
-        let target_outpoint = mastercoin_wire::tx::OutPoint::from_display_hex(funding_txid, funding_vout)
-            .map_err(|e| SwapError::InvalidProof(format!("invalid funding_txid: {e}")))?;
+        let target_outpoint =
+            mastercoin_wire::tx::OutPoint::from_display_hex(funding_txid, funding_vout)
+                .map_err(|e| SwapError::InvalidProof(format!("invalid funding_txid: {e}")))?;
+        let target_txid_hex = target_outpoint.display_txid();
 
-        let check_txid = |txid: &str, bhash: Option<&str>| -> bool {
-            let Ok(raw_hex) = self.get_raw_transaction_hex_in_block(txid, bhash) else {                return false;
+        let check_mempool_txid = |txid: &str| -> bool {
+            let Ok(raw_hex) = self.get_raw_transaction_hex_in_block(txid, None) else {
+                return false;
             };
             let Ok(raw) = mastercoin_wire::hex::decode(&raw_hex) else {
                 return false;
@@ -790,56 +825,55 @@ impl BitcoinRpcClient {
                 .any(|inp| inp.previous_output == target_outpoint)
         };
 
-        let mut fetches = 0usize;
-        let mut scan_mempool = |fetches: &mut usize| -> Option<String> {
+        let scan_mempool = || -> Option<String> {
+            if max_mempool_tx_fetches == 0 {
+                return None;
+            }
+            let mut fetches = 0usize;
             if let Ok(mempool) = self.get_raw_mempool() {
                 for txid in mempool {
-                    if *fetches >= max_tx_fetches {
+                    if fetches >= max_mempool_tx_fetches {
                         return None;
                     }
-                    *fetches += 1;
-                    if check_txid(&txid, None) {
+                    fetches += 1;
+                    if check_mempool_txid(&txid) {
                         return Some(txid);
                     }
                 }
             }
             None
         };
-        let mut scan_blocks =
-            |fetches: &mut usize| -> Result<Option<(String, String)>, SwapError> {
-                let tip = self.get_block_count()?;
-                let from = start_height.min(tip);
-                for h in (from..=tip).rev() {
-                    let bhash = self.get_block_hash(h)?;
-                    for txid in self.get_block_txids(&bhash)? {
-                        if *fetches >= max_tx_fetches {
-                            return Ok(None);
-                        }
-                        *fetches += 1;
-                        if check_txid(&txid, Some(&bhash)) {
-                            return Ok(Some((txid, bhash)));
-                        }
-                    }
+        let scan_blocks = || -> Result<Option<(String, String)>, SwapError> {
+            let tip = self.get_block_count()?;
+            let min_from = tip.saturating_sub(MAX_SPEND_SCAN_BLOCKS);
+            let from = start_height.max(min_from).min(tip);
+            for h in (from..=tip).rev() {
+                let bhash = self.get_block_hash(h)?;
+                if let Some(txid) =
+                    self.find_spending_txid_in_block(&bhash, &target_txid_hex, funding_vout)?
+                {
+                    return Ok(Some((txid, bhash)));
                 }
-                Ok(None)
-            };
+            }
+            Ok(None)
+        };
 
         if include_mempool {
-            if let Some(txid) = scan_mempool(&mut fetches) {
+            if let Some(txid) = scan_mempool() {
                 return Ok(Some((txid, None)));
             }
-            return Ok(scan_blocks(&mut fetches)?.map(|(t, b)| (t, Some(b))));
+            return Ok(scan_blocks()?.map(|(t, b)| (t, Some(b))));
         }
         // Confirmed-spend mode: blocks first, so the common case
         // never touches `getrawmempool`. Only when the block scan
         // finds nothing (or cannot run) fall back to a bounded
-        // mempool scan under the same fetch budget — the spend may
-        // have been reorged back into the mempool between the
-        // caller's `gettxout` proof and this scan.
-        match scan_blocks(&mut fetches) {
+        // mempool scan — the spend may have been reorged back into
+        // the mempool between the caller's `gettxout` proof and
+        // this scan.
+        match scan_blocks() {
             Ok(Some((txid, bhash))) => Ok(Some((txid, Some(bhash)))),
-            Ok(None) => Ok(scan_mempool(&mut fetches).map(|t| (t, None))),
-            Err(block_err) => match scan_mempool(&mut fetches) {
+            Ok(None) => Ok(scan_mempool().map(|t| (t, None))),
+            Err(block_err) => match scan_mempool() {
                 Some(txid) => Ok(Some((txid, None))),
                 None => Err(block_err),
             },
@@ -1069,6 +1103,477 @@ fn extract_btc_as_sats(json: &str, key: &str) -> Option<u64> {
     whole.checked_mul(100_000_000)?.checked_add(frac)
 }
 
+/// Maximum JSON nesting depth allowed when parsing `getblock <hash> 2`.
+const MAX_JSON_DEPTH: usize = 64;
+
+/// Minimal zero-dependency, nesting-aware JSON cursor for parsing
+/// `getblock <hash> 2` responses without confusing nested keys or
+/// blowing the stack on adversarial payloads.
+struct JsonCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonCursor<'a> {
+    fn new(s: &'a str) -> Self {
+        Self {
+            bytes: s.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn expect(&mut self, expected: u8) -> Result<(), SwapError> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b) if b == expected => {
+                self.pos += 1;
+                Ok(())
+            }
+            _ => Err(SwapError::Rpc(format!(
+                "malformed getblock verbosity-2 JSON: expected '{}' at byte {}",
+                expected as char, self.pos
+            ))),
+        }
+    }
+
+    /// Scan a JSON string literal starting at `"`, returning
+    /// `(inner_start, inner_end, has_escape)`.
+    fn scan_string(&mut self) -> Result<(usize, usize, bool), SwapError> {
+        self.skip_ws();
+        self.expect(b'"')?;
+        let start = self.pos;
+        let mut has_escape = false;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                let end = self.pos;
+                self.pos += 1;
+                return Ok((start, end, has_escape));
+            }
+            if b == b'\\' {
+                has_escape = true;
+                self.pos += 1;
+                let esc = self
+                    .bytes
+                    .get(self.pos)
+                    .copied()
+                    .ok_or_else(|| SwapError::Rpc("unterminated escape in JSON".to_string()))?;
+                if esc == b'u' {
+                    if self.pos + 5 > self.bytes.len()
+                        || !self.bytes[self.pos + 1..self.pos + 5]
+                            .iter()
+                            .all(|c| c.is_ascii_hexdigit())
+                    {
+                        return Err(SwapError::Rpc("invalid \\u escape in JSON".to_string()));
+                    }
+                    self.pos += 5;
+                } else if matches!(
+                    esc,
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't'
+                ) {
+                    self.pos += 1;
+                } else {
+                    return Err(SwapError::Rpc("invalid escape sequence in JSON".to_string()));
+                }
+            } else if b < 0x20 {
+                return Err(SwapError::Rpc(
+                    "unescaped control character in JSON string".to_string(),
+                ));
+            } else {
+                self.pos += 1;
+            }
+        }
+        Err(SwapError::Rpc("unterminated string in JSON".to_string()))
+    }
+
+    /// Parse a plain (unescaped) JSON string slice.
+    fn parse_plain_str(&mut self) -> Result<Option<&'a str>, SwapError> {
+        let (start, end, has_escape) = self.scan_string()?;
+        if has_escape {
+            return Ok(None);
+        }
+        let s = std::str::from_utf8(&self.bytes[start..end])
+            .map_err(|_| SwapError::Rpc("invalid utf-8 in JSON string".to_string()))?;
+        Ok(Some(s))
+    }
+
+    fn skip_number(&mut self) -> Result<(), SwapError> {
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        let int_start = self.pos;
+        match self.peek() {
+            Some(b'0') => {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err(SwapError::Rpc("leading zero in JSON number".to_string()));
+                }
+            }
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => {
+                return Err(SwapError::Rpc(format!(
+                    "malformed JSON number at byte {}",
+                    self.pos
+                )));
+            }
+        }
+        if self.pos == int_start {
+            return Err(SwapError::Rpc("empty JSON number".to_string()));
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            let frac_start = self.pos;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+            if self.pos == frac_start {
+                return Err(SwapError::Rpc("malformed JSON fraction".to_string()));
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let exp_start = self.pos;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+            if self.pos == exp_start {
+                return Err(SwapError::Rpc("malformed JSON exponent".to_string()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Parse an exact non-negative RFC 8259 integer fitting in `u32`.
+    /// Non-integer / negative / overflowing / non-numeric values are
+    /// skipped cleanly and return `Ok(None)`.
+    fn parse_u32_exact(&mut self, depth: usize) -> Result<Option<u32>, SwapError> {
+        self.skip_ws();
+        if !matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.skip_value(depth + 1)?;
+            return Ok(None);
+        }
+        let start = self.pos;
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.pos += 1;
+        }
+        let end = self.pos;
+        match self.peek() {
+            Some(b'.' | b'e' | b'E') => {
+                // Rewind and consume via strict JSON number validator.
+                self.pos = start;
+                self.skip_number()?;
+                return Ok(None);
+            }
+            None | Some(b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') => {}
+            _ => {
+                return Err(SwapError::Rpc(format!(
+                    "malformed JSON number at byte {}",
+                    self.pos
+                )));
+            }
+        }
+        if end - start > 1 && self.bytes[start] == b'0' {
+            return Ok(None);
+        }
+        let s = std::str::from_utf8(&self.bytes[start..end])
+            .map_err(|_| SwapError::Rpc("invalid utf-8 in JSON integer".to_string()))?;
+        Ok(s.parse::<u32>().ok())
+    }
+
+    fn skip_value(&mut self, depth: usize) -> Result<(), SwapError> {
+        if depth > MAX_JSON_DEPTH {
+            return Err(SwapError::Rpc(
+                "getblock verbosity-2 JSON exceeded maximum nesting depth".to_string(),
+            ));
+        }
+        self.skip_ws();
+        match self.peek() {
+            Some(b'"') => {
+                self.scan_string()?;
+                Ok(())
+            }
+            Some(b'{') => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.scan_string()?;
+                    self.expect(b':')?;
+                    self.skip_value(depth + 1)?;
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b'}') => {
+                            self.pos += 1;
+                            return Ok(());
+                        }
+                        _ => {
+                            return Err(SwapError::Rpc(
+                                "malformed JSON object in getblock response".to_string(),
+                            ));
+                        }
+                    }
+                }
+            }
+            Some(b'[') => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.peek() == Some(b']') {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.skip_value(depth + 1)?;
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b']') => {
+                            self.pos += 1;
+                            return Ok(());
+                        }
+                        _ => {
+                            return Err(SwapError::Rpc(
+                                "malformed JSON array in getblock response".to_string(),
+                            ));
+                        }
+                    }
+                }
+            }
+            Some(b't') if self.bytes[self.pos..].starts_with(b"true") => {
+                self.pos += 4;
+                Ok(())
+            }
+            Some(b'f') if self.bytes[self.pos..].starts_with(b"false") => {
+                self.pos += 5;
+                Ok(())
+            }
+            Some(b'n') if self.bytes[self.pos..].starts_with(b"null") => {
+                self.pos += 4;
+                Ok(())
+            }
+            Some(b'-' | b'0'..=b'9') => self.skip_number(),
+            _ => Err(SwapError::Rpc(format!(
+                "malformed JSON value at byte {}",
+                self.pos
+            ))),
+        }
+    }
+
+    /// Iterate object key/value pairs at the current `{`.
+    /// Calls `on_field(cursor, key)` for each field; the callback MUST
+    /// consume the entire field value.
+    fn for_each_object_field<F>(&mut self, mut on_field: F) -> Result<(), SwapError>
+    where
+        F: FnMut(&mut Self, Option<&'a str>) -> Result<(), SwapError>,
+    {
+        self.expect(b'{')?;
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(());
+        }
+        loop {
+            let key = self.parse_plain_str()?;
+            self.expect(b':')?;
+            on_field(self, key)?;
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                _ => {
+                    return Err(SwapError::Rpc(
+                        "malformed JSON object in getblock response".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Iterate array elements at the current `[`.
+    /// Calls `on_elem(cursor)` for each element; the callback MUST
+    /// consume the entire element value.
+    fn for_each_array_elem<F>(&mut self, mut on_elem: F) -> Result<(), SwapError>
+    where
+        F: FnMut(&mut Self) -> Result<(), SwapError>,
+    {
+        self.expect(b'[')?;
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(());
+        }
+        loop {
+            on_elem(self)?;
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                _ => {
+                    return Err(SwapError::Rpc(
+                        "malformed JSON array in getblock response".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// Parse a `getblock <hash> 2` JSON-RPC response and return the `txid`
+/// of the first transaction whose `vin` spends `(funding_txid, funding_vout)`.
+/// Returns `Err` if the response is malformed or is not verbosity 2
+/// (e.g., `result.tx` contains string txids from verbosity 1).
+fn find_spending_txid_in_block_json(
+    resp: &str,
+    funding_txid: &str,
+    funding_vout: u32,
+) -> Result<Option<String>, SwapError> {
+    let mut cursor = JsonCursor::new(resp);
+    let mut found: Option<String> = None;
+    let mut saw_result_tx = false;
+
+    cursor.for_each_object_field(|c, key| {
+        if key == Some("result") {
+            c.skip_ws();
+            if c.peek() != Some(b'{') {
+                return Err(SwapError::Rpc(
+                    "getblock verbosity-2 result is not an object".to_string(),
+                ));
+            }
+            c.for_each_object_field(|c2, bkey| {
+                if bkey == Some("tx") {
+                    saw_result_tx = true;
+                    c2.skip_ws();
+                    if c2.peek() != Some(b'[') {
+                        return Err(SwapError::Rpc(
+                            "getblock verbosity-2 result.tx is not an array".to_string(),
+                        ));
+                    }
+                    c2.for_each_array_elem(|c3| {
+                        c3.skip_ws();
+                        if c3.peek() != Some(b'{') {
+                            return Err(SwapError::Rpc(
+                                "getblock verbosity-2 tx entry is not an object".to_string(),
+                            ));
+                        }
+                        let mut tx_txid: Option<&str> = None;
+                        let mut matches_outpoint = false;
+                        c3.for_each_object_field(|c4, tkey| match tkey {
+                            Some("txid") => {
+                                let s = c4.parse_plain_str()?.ok_or_else(|| {
+                                    SwapError::Rpc(
+                                        "escaped characters in getblock txid".to_string(),
+                                    )
+                                })?;
+                                tx_txid = Some(s);
+                                Ok(())
+                            }
+                            Some("vin") => {
+                                c4.skip_ws();
+                                if c4.peek() != Some(b'[') {
+                                    return Err(SwapError::Rpc(
+                                        "getblock verbosity-2 tx.vin is not an array".to_string(),
+                                    ));
+                                }
+                                c4.for_each_array_elem(|c5| {
+                                    c5.skip_ws();
+                                    if c5.peek() != Some(b'{') {
+                                        return Err(SwapError::Rpc(
+                                            "getblock verbosity-2 vin entry is not an object"
+                                                .to_string(),
+                                        ));
+                                    }
+                                    let mut vin_txid_match = false;
+                                    let mut vin_vout_match = false;
+                                    c5.for_each_object_field(|c6, ikey| match ikey {
+                                        Some("txid") => {
+                                            c6.skip_ws();
+                                            if c6.peek() == Some(b'"') {
+                                                if let Some(s) = c6.parse_plain_str()? {
+                                                    vin_txid_match =
+                                                        s.eq_ignore_ascii_case(funding_txid);
+                                                }
+                                            } else {
+                                                c6.skip_value(5)?;
+                                            }
+                                            Ok(())
+                                        }
+                                        Some("vout") => {
+                                            vin_vout_match =
+                                                c6.parse_u32_exact(5)? == Some(funding_vout);
+                                            Ok(())
+                                        }
+                                        _ => c6.skip_value(5),
+                                    })?;
+                                    if vin_txid_match && vin_vout_match {
+                                        matches_outpoint = true;
+                                    }
+                                    Ok(())
+                                })
+                            }
+                            _ => c4.skip_value(3),
+                        })?;
+                        if matches_outpoint && found.is_none() {
+                            let id = tx_txid.filter(|s| !s.is_empty()).ok_or_else(|| {
+                                SwapError::Rpc(
+                                    "matching getblock verbosity-2 tx missing txid".to_string(),
+                                )
+                            })?;
+                            found = Some(id.to_string());
+                        }
+                        Ok(())
+                    })
+                } else {
+                    c2.skip_value(2)
+                }
+            })
+        } else {
+            c.skip_value(1)
+        }
+    })?;
+
+    cursor.skip_ws();
+    if cursor.pos != cursor.bytes.len() {
+        return Err(SwapError::Rpc(
+            "trailing data in getblock verbosity-2 JSON".to_string(),
+        ));
+    }
+    if !saw_result_tx {
+        return Err(SwapError::Rpc(
+            "getblock verbosity-2 response missing result.tx".to_string(),
+        ));
+    }
+    Ok(found)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1083,6 +1588,61 @@ mod tests {
             escaped,
             r#"aa\",true],\"method\":\"sendtoaddress\"\n\t\\"#
         );
+    }
+
+    #[test]
+    fn getblock_v2_parser_matches_outpoint_independent_of_key_order() {
+        let funding = "aa".repeat(32);
+        let spend = "bb".repeat(32);
+        let resp = format!(
+            r#"{{"result":{{"hash":"cc","tx":[{{"txid":"coinbase","vin":[{{"coinbase":"0301","sequence":4294967295}}]}},{{"vin":[{{"vout":1,"txid":"{}"}},{{"scriptSig":{{"asm":"escaped \"quote\" \\\\"}},"vout":2,"txid":"{}"}}],"vout":[{{"value":0.001,"n":2,"txid":"{}"}}],"txid":"{spend}"}}]}},"error":null,"id":"m"}}"#,
+            funding.to_ascii_uppercase(),
+            funding.to_ascii_uppercase(),
+            "dd".repeat(32),
+        );
+        // Exact (funding, 2) matches even with `vin` before `txid` and `vout` before `txid`.
+        assert_eq!(
+            find_spending_txid_in_block_json(&resp, &funding, 2).unwrap(),
+            Some(spend)
+        );
+        // Wrong vout must not match.
+        assert_eq!(
+            find_spending_txid_in_block_json(&resp, &funding, 0).unwrap(),
+            None
+        );
+        // Nested unrelated txid inside vout must not false-match.
+        assert_eq!(
+            find_spending_txid_in_block_json(&resp, &"dd".repeat(32), 2).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn getblock_v2_parser_rejects_verbosity1_and_malformed_json() {
+        let funding = "aa".repeat(32);
+        let v1 = format!(r#"{{"result":{{"tx":["{}"]}},"error":null,"id":"m"}}"#, "bb".repeat(32));
+        assert!(find_spending_txid_in_block_json(&v1, &funding, 0).is_err());
+
+        let missing_tx = r#"{"result":{"hash":"aa"},"error":null,"id":"m"}"#;
+        assert!(find_spending_txid_in_block_json(missing_tx, &funding, 0).is_err());
+
+        let deep = format!(
+            r#"{{"result":{{"tx":[{{"txid":"aa","vin":[],"extra":{}}}}},"error":null}}"#,
+            format!("{}{}", "[".repeat(80), "]".repeat(80))
+        );
+        assert!(find_spending_txid_in_block_json(&deep, &funding, 0).is_err());
+
+        // Non-integer / negative / leading-zero / overflowing vout values must not match.
+        for bad_vout in ["-0", "0.0", "00", "4294967296", r#""0""#] {
+            let bad = format!(
+                r#"{{"result":{{"tx":[{{"txid":"bb","vin":[{{"txid":"{funding}","vout":{bad_vout}}}]}}]}},"error":null}}"#
+            );
+            assert_eq!(
+                find_spending_txid_in_block_json(&bad, &funding, 0).unwrap(),
+                None,
+                "bad vout {bad_vout} must not match 0"
+            );
+        }
     }
 }
 

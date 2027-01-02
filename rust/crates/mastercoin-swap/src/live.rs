@@ -176,10 +176,9 @@ fn classify_spending_tx(
 }
 
 /// Maximum blocks a spend scan may walk when the journal has no
-/// funding height. Bounds watchtower work per tick; a spend older
-/// than the window stays undiscovered (fail closed) until an
-/// operator backfills `btc_funding_height`.
-const MAX_SPEND_SCAN_BLOCKS: u64 = 2016;
+/// funding height (shared with `btc_rpc::find_spending_txid_with_block_bounded`).
+/// Bounds watchtower work per tick without capping per-block txs.
+use crate::btc_rpc::MAX_SPEND_SCAN_BLOCKS;
 
 /// Start height for a funding-spend scan: the journaled funding
 /// height when present, otherwise a bounded recent window ending
@@ -234,10 +233,11 @@ fn find_funding_spend_bounded(
     let funding_vout = rec.btc_funding_vout.unwrap_or(0);
     let tip = btc_rpc.get_block_count()?;
     let start_h = scan_start_height(rec.btc_funding_height, tip);
-    // A spend already proven confirmed is found in blocks first,
-    // so the common case never walks `getrawmempool` (bounded
-    // mempool fallback only if blocks find nothing). Otherwise
-    // the spend may be mempool-only; the scan caps its fetches.
+    // A spend already proven confirmed is found in blocks first via
+    // `getblock <hash> 2` (1 RPC per block, bounded independently by
+    // `MAX_SPEND_SCAN_BLOCKS`), so the common case never walks
+    // `getrawmempool`. `MAX_SPEND_SCAN_TX_FETCHES` caps only mempool
+    // raw-tx fetches so a full mempool never starves block discovery.
     let include_mempool = !funding_utxo_confirmed_spent(rec, btc_rpc);
     btc_rpc.find_spending_txid_with_block_bounded(
         funding_txid,
@@ -1381,7 +1381,12 @@ pub fn resume_swap_from_journal(
         // spend), and never without a journaled presig: the rebuilt
         // leg falls back to a dummy presig then, which must fail
         // closed rather than broadcast a bogus claim.
-        if rec.btc_refund_txid.is_none() && spend_bhash.is_none() {
+        // Do NOT gate on `spend_bhash.is_none()`: a claim observed at
+        // 1..=5 confs persists `btc_claim_block_hash`, and if a reorg
+        // subsequently orphans that block and evicts the claim, the
+        // `get_tx_out` check below (include_mempool) is the authority
+        // proving the outpoint is unspent in both chain and mempool.
+        if rec.btc_refund_txid.is_none() {
             if let Some(claim_txid) = rec.btc_claim_txid.clone() {
                 // `Ok(0)` counts as unknown, not just `Err`: on a
                 // `-txindex=1` node a reorged-out/evicted claim is
@@ -1414,7 +1419,9 @@ pub fn resume_swap_from_journal(
                             let rebroadcast =
                                 broadcast_journaled_taker_claim(btc_rpc, &rec, &leg, &t_be)?;
                             rec.btc_claim_txid = Some(rebroadcast.txid.clone());
+                            rec.btc_claim_block_hash = None;
                             spend_txid = rebroadcast.txid;
+                            spend_bhash = None;
                             journal.save(&rec)?;
                         }
                     }
@@ -2176,9 +2183,12 @@ mod spend_classification_tests {
         assert_eq!(scan_start_height(Some(900), 500), 500);
         // No journaled height: bounded recent window, never genesis
         // on a tall chain. Literal bound, not the constant itself:
-        // a mutation raising the window must fail here.
+        // Literal block-window bound shared with `btc_rpc`: raising it
+        // must fail here. Confirmed blocks scan via `getblock <hash> 2`
+        // with no per-tx cutoff.
         assert_eq!(MAX_SPEND_SCAN_BLOCKS, 2016);
-        // Literal fetch budget: raising it must fail here.
+        assert_eq!(crate::btc_rpc::MAX_SPEND_SCAN_BLOCKS, 2016);
+        // Literal mempool-only raw-tx fetch budget: raising it must fail here.
         assert_eq!(crate::btc_rpc::MAX_SPEND_SCAN_TX_FETCHES, 512);
         assert_eq!(scan_start_height(None, 900_000), 900_000 - 2016);
         assert_eq!(scan_start_height(None, 100), 0);
