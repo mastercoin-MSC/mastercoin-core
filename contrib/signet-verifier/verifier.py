@@ -34,6 +34,8 @@ MEMPOOL = "https://mempool.space/signet/api"
 STATE_DIR = os.environ.get("SIGNET_VERIFIER_STATE_DIR", os.path.dirname(os.path.abspath(__file__)))
 FAUCET_STATE = STATE_DIR + "/faucet-state.json"
 FAUCET_WALLET = os.environ.get("SIGNET_FAUCET_WALLET", "signet-faucet")
+FAUCET_REFILL_ADDRESS = os.environ.get("SIGNET_FAUCET_REFILL_ADDRESS", "").strip()
+FAUCET_REFILL_LABEL = "faucet-refill"
 DRIP_SATS = 50000
 WINDOW_S = 24 * 3600
 DAILY_CAP_SATS = 2000000
@@ -1327,6 +1329,33 @@ def summary():
 
 # ---------------------------------------------------------------- faucet
 _faucet_lock = threading.Lock()
+_refill_addr_cache = None
+
+def faucet_refill_address():
+    global _refill_addr_cache
+    explicit = (FAUCET_REFILL_ADDRESS or os.environ.get("SIGNET_FAUCET_REFILL_ADDRESS", "")).strip()
+    if explicit:
+        if ADDR_RE.match(explicit) and not explicit.lower().startswith(("bc1", "mc1")) and explicit[:1] not in ("1", "3"):
+            return explicit
+    with _faucet_lock:
+        if _refill_addr_cache:
+            return _refill_addr_cache
+        try:
+            addrs = rpc("btc", "getaddressesbylabel", [FAUCET_REFILL_LABEL], wallet=FAUCET_WALLET)
+            if isinstance(addrs, dict) and addrs:
+                _refill_addr_cache = sorted(addrs.keys())[0]
+                return _refill_addr_cache
+        except RpcError:
+            try:
+                addr = rpc("btc", "getnewaddress", [FAUCET_REFILL_LABEL, "bech32"], wallet=FAUCET_WALLET)
+                if isinstance(addr, str) and ADDR_RE.match(addr):
+                    _refill_addr_cache = addr
+                    return _refill_addr_cache
+            except Exception:
+                return None
+        except Exception:
+            return None
+    return None
 
 def faucet_state():
     try:
@@ -1364,6 +1393,7 @@ def faucet_status():
         "limit": "one claim per address and per IP per 24h",
         "daily_cap_sats": DAILY_CAP_SATS,
         "sent_last_24h_sats": sent,
+        "refill_address": faucet_refill_address(),
     }
 
 def is_signet_address(addr):
@@ -1631,6 +1661,16 @@ CHROME_JS = """(function(){
       dr.querySelectorAll('a').forEach(function(a){a.addEventListener('click',function(){dr.classList.remove('open');bm.setAttribute('aria-expanded','false');});});
       document.addEventListener('keydown',function(e){if(e.key==='Escape'&&dr.classList.contains('open')){dr.classList.remove('open');bm.setAttribute('aria-expanded','false');bm.focus();}});
     }
+    var cb=document.getElementById('btn-copy-refill');
+    var ca=document.getElementById('refill-addr');
+    if(cb&&ca){
+      cb.addEventListener('click',function(){
+        var text=(ca.textContent||'').trim();
+        function flash(){var orig=cb.dataset.orig||cb.textContent;cb.dataset.orig=orig;cb.textContent='Copied ✓';cb.classList.add('is-copied');clearTimeout(cb._t);cb._t=setTimeout(function(){cb.textContent=orig;cb.classList.remove('is-copied');},1600);}
+        function fb(){var ta=document.createElement('textarea');ta.value=text;ta.setAttribute('readonly','');ta.className='sr-copy-buf';document.body.appendChild(ta);ta.select();try{document.execCommand('copy');flash();}catch(e){}document.body.removeChild(ta);}
+        if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(text).then(flash,fb);}else{fb();}
+      });
+    }
   });
 })();"""
 
@@ -1669,6 +1709,8 @@ def faucet_html(result=None, prefill_address=""):
     bal = st.get("wallet_balance_sats")
     bal_label = "{:,} sats".format(bal) if bal is not None else "Unavailable"
     safe_prefill = html.escape(str(prefill_address or "").strip()[:120], quote=True)
+    raw_refill = str(st.get("refill_address") or "").strip()
+    safe_refill = html.escape(raw_refill, quote=True) if raw_refill else ""
     msg = ""
     if result is not None:
         if result.get("ok"):
@@ -1708,9 +1750,58 @@ def faucet_html(result=None, prefill_address=""):
 <strong>Faucet temporarily paused</strong>
 <p>The faucet is paused right now (low balance or daily cap reached). You can get free public Signet coins from these public faucets instead:</p>
 <div class="result-links">
-<a href="https://signetfaucet.com/" target="_blank" rel="noopener">signetfaucet.com →</a>
 <a href="https://alt.signetfaucet.com/" target="_blank" rel="noopener">alt.signetfaucet.com →</a>
+<a href="https://signetfaucet.com/" target="_blank" rel="noopener">signetfaucet.com →</a>
+<a href="#refill">Help refill this faucet →</a>
 </div></div>"""
+    if safe_refill:
+        refill_box = (
+            '<div class="refill-addr-wrap">'
+            '<div class="refill-addr-label">Faucet wallet Signet refill address</div>'
+            '<div class="refill-addr-box">'
+            '<code class="refill-addr-code" id="refill-addr">%s</code>'
+            '<button type="button" class="btn btn-secondary btn-copy" id="btn-copy-refill">Copy address</button>'
+            '</div>'
+            '<div class="result-links">'
+            '<a href="https://mempool.space/signet/address/%s" target="_blank" rel="noopener">View on mempool.space ↗</a>'
+            '<a href="https://signet.mastercoin.org/?q=%s">Verify on Signet →</a>'
+            '</div></div>'
+        ) % (safe_refill, safe_refill, safe_refill)
+        cli_target = safe_refill
+    else:
+        refill_box = (
+            '<div class="result-banner result-warn" role="status">'
+            '<strong>Refill address temporarily unavailable</strong>'
+            '<p>The local Bitcoin Core node could not be queried for the faucet refill address right now. Please refresh in a moment or check back once the node is online.</p>'
+            '</div>'
+        )
+        cli_target = "&lt;faucet-tb1-address&gt;"
+    refill_section = """<section class="card refill-card" id="refill" aria-labelledby="refill-h">
+<p class="kicker">Community Powered · Public Signet</p>
+<h2 id="refill-h">Help refill the faucet wallet</h2>
+<p class="refill-lede">Signet test coins have no real value, and this faucet stays funded through community top-ups. Every <strong>%s sats</strong> received funds another free drip for testers.</p>
+%s
+<div class="refill-steps">
+<div class="refill-step refill-step-rec">
+<span class="refill-badge">Recommended · 10 sec</span>
+<h3>Top up with alt.signetfaucet.com</h3>
+<ol class="refill-ol">
+<li>Copy the faucet's Signet <code>tb1…</code> address above.</li>
+<li>Open <a href="https://alt.signetfaucet.com/" target="_blank" rel="noopener">alt.signetfaucet.com ↗</a> (no wallet needed).</li>
+<li>Paste the faucet address into their form and send.</li>
+</ol>
+<p class="refill-sub">Backup public faucet: <a href="https://signetfaucet.com/" target="_blank" rel="noopener">signetfaucet.com ↗</a></p>
+</div>
+<div class="refill-step">
+<span class="refill-badge refill-badge-muted">Wallet / CLI</span>
+<h3>Return leftover Signet change</h3>
+<p class="refill-sub">Done testing? Send unused Signet coins back from <a href="https://wallet.mastercoin.org/">wallet.mastercoin.org</a> or Bitcoin Core:</p>
+<pre class="refill-pre"><code>bitcoin-cli -signet sendtoaddress %s 0.01</code></pre>
+</div>
+</div>
+<p class="refill-note"><strong>Signet only (<code>tb1…</code>).</strong> Never send real mainnet BTC — coins sent here are used strictly for free public Signet testing.</p>
+</section>""" % ("{:,}".format(DRIP_SATS), refill_box, cli_target)
+    bal_sub = ('%s · <a href="#refill">Help refill →</a>' % ("Available now" if st["available"] else "Paused"))
     return """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="color-scheme" content="light dark"><meta name="theme-color" content="#005b99">
 <meta name="description" content="Free public Bitcoin Signet test sats for trying Mastercoin, Post-Quantum QSB spends, and Plonky3 STARK shielded transfers.">
@@ -1748,6 +1839,7 @@ def faucet_html(result=None, prefill_address=""):
 <div class="step-card step-card-active"><span class="kicker">02 · Fund Wallet</span><strong>Claim Test Sats</strong><span>Request %s free Signet sats above to test transactions without CLI setup.</span></div>
 <a class="step-card" href="https://signet.mastercoin.org/"><span class="kicker">03 · Verify Live</span><strong>Inspect on Signet</strong><span>Look up your transaction, Class C payloads, QSB spends, and shielded proofs.</span></a>
 </section>
+%s
 </main>
 <footer class="footer"><div class="container footer-row">
 <span>Mastercoin Public Signet Faucet · Testnet coins have no value</span>
@@ -1766,10 +1858,11 @@ def faucet_html(result=None, prefill_address=""):
         "{:,}".format(DRIP_SATS),
         "{:,}".format(DAILY_CAP_SATS),
         html.escape(bal_label),
-        "Available now" if st["available"] else "Paused",
+        bal_sub,
         msg,
         form,
         "{:,}".format(DRIP_SATS),
+        refill_section,
     )
 
 CSS = """
@@ -1879,6 +1972,28 @@ input:focus{outline:2px solid var(--brand-2);outline-offset:1px;border-color:var
 .stat{font-size:1.35rem;font-weight:700;font-variant-numeric:tabular-nums}
 table{width:100%;border-collapse:collapse;font-size:.84rem}td,th{border-bottom:1px solid var(--line);padding:7px 8px;text-align:left;vertical-align:top;word-break:break-all}
 pre{white-space:pre-wrap;word-break:break-all;background:var(--code-bg);color:var(--code-ink);padding:12px;border-radius:var(--radius-sm);font-size:.78rem;overflow-x:auto}
+.refill-card{margin-top:20px}
+.refill-card h2{margin:0 0 8px;font-size:1.35rem;letter-spacing:-.025em}
+.refill-lede{margin:0 0 18px;color:var(--muted);font-size:.94rem;line-height:1.58;max-width:66ch}
+.refill-addr-wrap{margin:0 0 20px;padding:16px 18px;border-radius:var(--radius-md);background:var(--sheet-2);border:1px solid var(--line)}
+.refill-addr-label{font-family:var(--font-mono);font-size:.7rem;font-weight:700;letter-spacing:.07em;text-transform:uppercase;color:var(--muted);margin-bottom:8px}
+.refill-addr-box{display:flex;gap:10px;align-items:center}
+.refill-addr-code{flex:1;min-width:0;padding:10px 12px;border-radius:var(--radius-sm);background:var(--sheet);border:1px solid var(--line-strong);font-family:var(--font-mono);font-size:.86rem;color:var(--ink);overflow-wrap:anywhere;word-break:break-all}
+.btn-copy{min-height:42px;flex-shrink:0}
+.btn-copy.is-copied{border-color:var(--ok);color:var(--ok)}
+.sr-copy-buf{position:fixed;top:-9999px;opacity:0}
+.refill-steps{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.refill-step{min-width:0;padding:18px;border-radius:var(--radius-md);background:var(--sheet-2);border:1px solid var(--line)}
+.refill-step-rec{border-color:color-mix(in srgb,var(--brand-2) 45%,var(--line));background:var(--brand-soft)}
+.refill-badge{display:inline-block;margin-bottom:8px;padding:2px 8px;border-radius:999px;background:var(--brand);color:var(--brand-ink);font-family:var(--font-mono);font-size:.68rem;font-weight:700;letter-spacing:.05em;text-transform:uppercase}
+.refill-badge-muted{background:var(--sheet);color:var(--muted);border:1px solid var(--line-strong)}
+.refill-step h3{margin:0 0 8px;font-size:1.02rem;letter-spacing:-.02em}
+.refill-ol{margin:0 0 10px;padding-left:1.2rem;font-size:.88rem;line-height:1.6;color:var(--ink)}
+.refill-ol li+li{margin-top:4px}
+.refill-sub{margin:0 0 10px;font-size:.85rem;color:var(--muted);line-height:1.5}
+.refill-sub:last-child{margin-bottom:0}
+.refill-pre{margin:0;white-space:pre-wrap;word-break:break-all;font-family:var(--font-mono);font-size:.76rem;line-height:1.5}
+.refill-note{margin:16px 0 0;font-size:.82rem;color:var(--muted);line-height:1.5}
 .footer{border-top:1px solid var(--line);background:var(--sheet);padding:22px 0 32px;color:var(--muted);font-size:.84rem;margin-top:auto}
 .footer-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px 20px}
 .footer-links{display:flex;flex-wrap:wrap;gap:8px 18px}
@@ -1887,9 +2002,9 @@ pre{white-space:pre-wrap;word-break:break-all;background:var(--code-bg);color:va
 @media (max-width:680px){
   .container,.faucet-main{width:calc(100% - 1.5rem)}
   .hero{padding:32px 0 20px}
-  .claim-row{flex-direction:column}
-  .claim-btn{width:100%}
-  .steps-grid{grid-template-columns:1fr}
+  .claim-row,.refill-addr-box{flex-direction:column;align-items:stretch}
+  .claim-btn,.btn-copy{width:100%}
+  .steps-grid,.refill-steps{grid-template-columns:1fr}
   .card{padding:18px}
 }
 """
