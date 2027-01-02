@@ -42,7 +42,7 @@ use crate::force_exit::{
 };
 use crate::secp256k1::{mul_g_ct, Scalar};
 use crate::sha256::{sha256, Sha256};
-use crate::zeroize::zeroize_bytes;
+use crate::zeroize::{zeroize_bytes, SecretBytes};
 
 /// Short CLTV delay (~1 hour on Public Signet) for live rehearsal drills.
 /// Strictly refused on `Network::Mainnet`.
@@ -70,6 +70,11 @@ pub const DRILL_CLTV_MIN_HEIGHT: u32 = 17;
 
 /// Maximum number of CLTV delays accepted in a single recovery scan call.
 pub const MAX_DRILL_CLTV_DELAYS: usize = 64;
+
+/// Hard upper bound on total `(index × unique_funding_heights × unique_cltv_delays)`
+/// probe iterations inside [`recover_rehearsal_vaults_to_address`] to prevent
+/// multiplicative CPU-DoS amplification from untrusted recovery inputs.
+pub const MAX_DRILL_RECOVERY_WORK: u64 = 1_000_000;
 
 /// Errors returned by Signet/Regtest vault rehearsal & exit-drill helpers.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -601,14 +606,23 @@ pub fn recover_rehearsal_vaults_to_address(
         return Ok(Vec::new());
     }
 
+    let work = (u64::from(max_index) + 1)
+        .saturating_mul(funding_heights.len() as u64)
+        .saturating_mul(unique_delays.len() as u64);
+    if work > MAX_DRILL_RECOVERY_WORK {
+        return Err(SignetDrillError::AuditMismatch(
+            "recovery scan work exceeds MAX_DRILL_RECOVERY_WORK",
+        ));
+    }
+
     let mut recovered = Vec::new();
     for index in 0..=max_index {
         let holder_pk = derive_drill_holder_pubkey(seed, index);
         if quorum_pks.contains(&holder_pk) {
             continue;
         }
-        let mut exit_preimage = derive_drill_exit_preimage(seed, index);
-        let preimage_hash = sha256(&exit_preimage);
+        let exit_preimage = SecretBytes::new(derive_drill_exit_preimage(seed, index));
+        let preimage_hash = sha256(exit_preimage.as_bytes());
 
         for &funding_height in &funding_heights {
             for &delay in &unique_delays {
@@ -651,7 +665,7 @@ pub fn recover_rehearsal_vaults_to_address(
                             cltv_delay_blocks: delay,
                             outpoint: u.outpoint,
                             vault,
-                            exit_preimage,
+                            exit_preimage: *exit_preimage.as_bytes(),
                             note_commitment,
                             nullifier,
                             payout_address: payout_address.clone(),
@@ -661,7 +675,6 @@ pub fn recover_rehearsal_vaults_to_address(
                 }
             }
         }
-        zeroize_bytes(&mut exit_preimage);
     }
 
     Ok(recovered)
@@ -876,6 +889,16 @@ pub fn build_rbf_bumped_drill_exit(
 /// OP_RETURN, witness stack structure, preimage hash, and holder ECDSA sig).
 pub fn audit_drill_exit_tx(raw: &[u8], recovered: &RecoveredDrillVault) -> DrillResult<()> {
     recovered.vault.validate()?;
+    validate_destination_address(
+        &recovered.payout_address,
+        recovered.vault.network(),
+        "payout_address",
+    )?;
+    validate_destination_address(
+        &recovered.anchor_address,
+        recovered.vault.network(),
+        "anchor_address",
+    )?;
     let tx = Transaction::deserialize(raw).map_err(wire_err)?;
     if tx.version != 2 {
         return Err(SignetDrillError::AuditMismatch("version must be 2"));

@@ -94,10 +94,13 @@ fn parse_hex_32(s: &str, label: &str) -> Result<[u8; 32], String> {
     if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!("invalid {label} (expected 64 hex chars)"));
     }
-    let bytes = hex::decode(trimmed).map_err(|e| format!("invalid {label}: {e}"))?;
-    bytes
-        .try_into()
-        .map_err(|_| format!("invalid {label} length"))
+    let bytes = ZeroizingBytes(hex::decode(trimmed).map_err(|e| format!("invalid {label}: {e}"))?);
+    if bytes.0.len() != 32 {
+        return Err(format!("invalid {label} length"));
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes.0);
+    Ok(out)
 }
 
 fn parse_hex_33(s: &str, label: &str) -> Result<[u8; 33], String> {
@@ -129,11 +132,14 @@ fn read_seed(seed_file: Option<&str>, seed_stdin: bool) -> Result<ZeroizingSeed,
     }
     let mut raw = ZeroizingBytes(Vec::new());
     if let Some(path) = seed_file {
-        let data = fs::read(path).map_err(|e| format!("failed to read --seed-file: {e}"))?;
-        if data.len() > 256 {
+        fs::File::open(path)
+            .map_err(|e| format!("failed to open --seed-file: {e}"))?
+            .take(257)
+            .read_to_end(&mut raw.0)
+            .map_err(|e| format!("failed to read --seed-file: {e}"))?;
+        if raw.0.len() > 256 {
             return Err("seed file unexpectedly large (>256 bytes)".into());
         }
-        raw.0 = data;
     } else if seed_stdin {
         io::stdin()
             .take(257)
@@ -555,13 +561,14 @@ fn cmd_exit_recover(args: &[String]) -> Result<(), String> {
 
     let mut entries = Vec::new();
     for rec in &recovered {
-        let mut holder_sec = rec.holder_secret(&seed.0);
-        let initial = build_and_sign_drill_exit(rec, &holder_sec, fee_rate, at_height)
+        let holder_sec = ZeroizingSeed(rec.holder_secret(&seed.0));
+        let initial = build_and_sign_drill_exit(rec, &holder_sec.0, fee_rate, at_height)
             .map_err(|e| e.to_string())?;
         let rbf_fields = match rbf_fee_rate {
             Some(rate) => {
-                let bumped = build_rbf_bumped_drill_exit(rec, &holder_sec, &initial, rate, at_height)
-                    .map_err(|e| e.to_string())?;
+                let bumped =
+                    build_rbf_bumped_drill_exit(rec, &holder_sec.0, &initial, rate, at_height)
+                        .map_err(|e| e.to_string())?;
                 format!(
                     ",\"rbf_raw_tx_hex\":\"{}\",\"rbf_txid\":\"{}\",\"rbf_fee_sats\":{},\"rbf_payout_sats\":{}",
                     hex::encode(&bumped.raw),
@@ -572,7 +579,6 @@ fn cmd_exit_recover(args: &[String]) -> Result<(), String> {
             }
             None => String::new(),
         };
-        zeroize_bytes(&mut holder_sec);
         entries.push(format!(
             "{{\"index\":{},\"cltv_delay_blocks\":{},\"cltv_height\":{},\"raw_tx_hex\":\"{}\",\"txid\":\"{}\",\"payout_address\":\"{}\",\"anchor_address\":\"{}\",\"payout_sats\":{},\"anchor_sats\":{},\"fee_sats\":{},\"sequence\":\"0x{:08x}\",\"nullifier_hex\":\"{}\"{}}}",
             rec.index,

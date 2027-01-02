@@ -12,7 +12,8 @@ use mastercoin_shielded::signet_vault_drill::{
     audit_drill_exit_tx, build_and_sign_cooperative_unshield, build_and_sign_drill_exit,
     build_rbf_bumped_drill_exit, derive_drill_exit_preimage, derive_drill_holder_pubkey,
     derive_drill_holder_secret, recover_rehearsal_vaults_to_address, DrillCandidateUtxo,
-    RehearsalVaultDescriptor, SignetDrillError, DRILL_EXIT_SEQUENCE, SIGNET_REHEARSAL_CLTV_DELAY,
+    RehearsalVaultDescriptor, SignetDrillError, DRILL_EXIT_SEQUENCE, MAX_DRILL_RECOVERY_WORK,
+    SIGNET_REHEARSAL_CLTV_DELAY,
 };
 use mastercoin_tx::{bip143_p2wsh_sighash, verify_ecdsa_der, SecretKey};
 use mastercoin_wire::address::{Address, Network};
@@ -372,8 +373,15 @@ fn golden_cross_language_vector_for_web_exit_lab() {
         addr,
         vault.cltv_height(),
     );
-    assert!(addr.starts_with("tb1q"));
+    assert_eq!(
+        addr,
+        "tb1qcj0y89klgfglqzmauew3tmyxsr2gef7k8kwd5232kv3zctk9ntqqkf7k38"
+    );
     assert_eq!(ws.len(), 219);
+    assert_eq!(
+        hex::encode(&ws),
+        "6321027ad0931a096529af9a4f280a1f04e03c7045d65db0d647357907702697ba908aad522103b989bb9cdd4e01742ff6f77a665dd7ebcaaa3cab308bfa3aa54e16ad8bcafad921030b1a1807f7b1cdb9de158d7154a38fd788da4d47aa4e416d1de45bca4fe445702103f7f9000e0494505748a114879b9b6d4aa7c120ac3ea23bfcfc9ecfc65069026d53ae67039a2705b175a820aa2202b19fad5594628ed6a887ee49c485312217d7448d1b64c230a1dd1ee1718821027ad0931a096529af9a4f280a1f04e03c7045d65db0d647357907702697ba908aac68"
+    );
     assert_eq!(vault.cltv_height(), 337_818);
 }
 
@@ -541,5 +549,115 @@ fn p2tr_payout_and_p2tr_anchor_measured_vsize_within_bound_and_non32_preimage_re
     assert_eq!(
         audit_drill_exit_tx(&bad_raw, &rec).unwrap_err(),
         SignetDrillError::AuditMismatch("exit preimage must be 32 bytes")
+    );
+}
+
+#[test]
+fn audit_refuses_mainnet_and_mismatched_network_destinations_on_recovered_vault() {
+    let seed = [0xaau8; 32];
+    let quorum = op_pubkeys(Network::Testnet);
+    let holder_pk = derive_drill_holder_pubkey(&seed, 0);
+    let preimage_hash = sha256(&derive_drill_exit_preimage(&seed, 0));
+    let vault = RehearsalVaultDescriptor::new(
+        Network::Testnet,
+        100_000,
+        holder_pk,
+        quorum,
+        SIGNET_HEIGHT,
+        SIGNET_REHEARSAL_CLTV_DELAY,
+        preimage_hash,
+    )
+    .unwrap();
+    let utxos = vec![DrillCandidateUtxo {
+        outpoint: Outpoint {
+            tx_hash: [0x78; 32],
+            vout: 0,
+        },
+        value_sats: 100_000,
+        script_pubkey: vault.script_pubkey(),
+        funding_height: SIGNET_HEIGHT,
+    }];
+    let rec = recover_rehearsal_vaults_to_address(
+        &seed,
+        &quorum,
+        &utxos,
+        1,
+        &[SIGNET_REHEARSAL_CLTV_DELAY],
+        Network::Testnet,
+        None,
+        None,
+    )
+    .unwrap()
+    .pop()
+    .unwrap();
+    let holder_sec = rec.holder_secret(&seed);
+    let exit = build_and_sign_drill_exit(&rec, &holder_sec, 1, vault.cltv_height()).unwrap();
+    audit_drill_exit_tx(&exit.raw, &rec).unwrap();
+
+    // Hand-constructed RecoveredDrillVault with Mainnet payout_address must fail closed.
+    let mut bad_payout = rec.clone();
+    bad_payout.payout_address = Address::p2tr_from_xonly(&[0x33u8; 32], Network::Mainnet);
+    assert_eq!(
+        audit_drill_exit_tx(&exit.raw, &bad_payout).unwrap_err(),
+        SignetDrillError::MainnetForbidden
+    );
+
+    // Hand-constructed RecoveredDrillVault with Mainnet anchor_address must fail closed.
+    let mut bad_anchor = rec.clone();
+    bad_anchor.anchor_address = Address::p2tr_from_xonly(&[0x44u8; 32], Network::Mainnet);
+    assert_eq!(
+        audit_drill_exit_tx(&exit.raw, &bad_anchor).unwrap_err(),
+        SignetDrillError::MainnetForbidden
+    );
+
+    // Cross-network (Regtest address on Testnet vault) must also fail closed.
+    let mut bad_net = rec;
+    bad_net.payout_address = Address::p2tr_from_xonly(&[0x55u8; 32], Network::Regtest);
+    assert_eq!(
+        audit_drill_exit_tx(&exit.raw, &bad_net).unwrap_err(),
+        SignetDrillError::NetworkMismatch("payout_address")
+    );
+}
+
+#[test]
+fn recovery_refuses_cpu_dos_work_exceeding_max_drill_recovery_work() {
+    let seed = [0xbbu8; 32];
+    let quorum = op_pubkeys(Network::Testnet);
+    let mut dummy_spk = vec![0x00, 0x20];
+    dummy_spk.extend_from_slice(&[0x42u8; 32]);
+
+    // 11 unique funding heights × 10 unique delays × 10_000 indices = 1_100_000 > MAX_DRILL_RECOVERY_WORK.
+    let mut utxos = Vec::new();
+    for h in 0u32..11 {
+        let mut tx_hash = [0u8; 32];
+        tx_hash[0] = h as u8;
+        utxos.push(DrillCandidateUtxo {
+            outpoint: Outpoint { tx_hash, vout: 0 },
+            value_sats: 10_000,
+            script_pubkey: dummy_spk.clone(),
+            funding_height: SIGNET_HEIGHT + h,
+        });
+    }
+    let delays: Vec<u32> = (1u32..=10).collect();
+    let max_index: u32 = 9_999;
+    assert!(
+        (u64::from(max_index) + 1) * (utxos.len() as u64) * (delays.len() as u64)
+            > MAX_DRILL_RECOVERY_WORK
+    );
+
+    let err = recover_rehearsal_vaults_to_address(
+        &seed,
+        &quorum,
+        &utxos,
+        max_index,
+        &delays,
+        Network::Testnet,
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err,
+        SignetDrillError::AuditMismatch("recovery scan work exceeds MAX_DRILL_RECOVERY_WORK")
     );
 }
