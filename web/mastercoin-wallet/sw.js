@@ -7,6 +7,8 @@ const ASSETS = [
   "./app.js",
   "./lookup.js",
   "./rollover.js",
+  "./hw_wallet.js",
+  "./hw_panel.js",
   "./manifest.webmanifest",
   "./favicon.svg",
   "./mastercoin_wasm.wasm",

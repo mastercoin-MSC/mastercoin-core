@@ -13,6 +13,8 @@
 //!   is supplied by the browser's `crypto.getRandomValues` so no OS `/dev/urandom`
 //!   syscall is ever invoked inside the browser WASM sandbox.
 
+pub mod hw_psbt;
+
 use std::collections::BTreeMap;
 use std::ffi::CStr;
 use std::os::raw::c_char;
@@ -1407,6 +1409,21 @@ pub extern "C" fn wasm_private_notes_seal(params_json: *const c_char) -> *mut c_
 #[no_mangle]
 pub extern "C" fn wasm_private_notes_open(params_json: *const c_char) -> *mut c_char {
     wasm_guard(|| private_notes_open_impl(read_c_str(params_json, "params_json")?))
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_hw_validate_watch_only(params_json: *const c_char) -> *mut c_char {
+    wasm_guard(|| hw_psbt::validate_watch_only_impl(read_c_str(params_json, "params_json")?))
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_hw_build_class_c_psbt(params_json: *const c_char) -> *mut c_char {
+    wasm_guard(|| hw_psbt::build_class_c_psbt_impl(read_c_str(params_json, "params_json")?))
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_hw_inspect_psbt(params_json: *const c_char) -> *mut c_char {
+    wasm_guard(|| hw_psbt::inspect_psbt_impl(read_c_str(params_json, "params_json")?))
 }
 
 #[no_mangle]
