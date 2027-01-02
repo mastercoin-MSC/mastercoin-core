@@ -17,6 +17,7 @@
 #![forbid(unsafe_code)]
 
 pub mod exit_recovery;
+pub mod innocence;
 
 use std::fs;
 use std::path::Path;
@@ -601,7 +602,150 @@ pub fn validate_packet_out(has_recipient_note: bool, out_path: Option<&Path>) ->
     Ok(())
 }
 
-fn write_secret_file(path: &Path, bytes: &[u8]) -> SResult<()> {
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+const O_NOFOLLOW_FLAG: i32 = 0o100_000;
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    ))
+))]
+const O_NOFOLLOW_FLAG: i32 = 0o400_000;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
+const O_NOFOLLOW_FLAG: i32 = 0x0100;
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const O_NOFOLLOW_FLAG: i32 = 0;
+
+/// Open an existing regular file for reading without following a final-component symlink.
+pub fn open_nofollow_read(path: &Path) -> SResult<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        if O_NOFOLLOW_FLAG == 0 {
+            return Err("O_NOFOLLOW unavailable on this Unix target (fail closed)".into());
+        }
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(O_NOFOLLOW_FLAG);
+    }
+    let f = opts
+        .open(path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    let meta = f
+        .metadata()
+        .map_err(|e| format!("stat {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    Ok(f)
+}
+
+/// Atomically create a brand-new `0o600` secret file (refusing symlinks and existing files)
+/// and write `chunks` sequentially with zero heap reallocation.
+pub fn write_secret_file_new(path: &Path, chunks: &[&[u8]]) -> SResult<()> {
+    use std::io::Write;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        if O_NOFOLLOW_FLAG == 0 {
+            return Err("O_NOFOLLOW unavailable on this Unix target (fail closed)".into());
+        }
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(O_NOFOLLOW_FLAG);
+    }
+    let mut f = opts
+        .open(path)
+        .map_err(|e| format!("create secret file {}: {e}", path.display()))?;
+    for c in chunks {
+        f.write_all(c)
+            .map_err(|e| format!("write secret file {}: {e}", path.display()))?;
+    }
+    f.sync_all()
+        .map_err(|e| format!("sync secret file {}: {e}", path.display()))?;
+    Ok(())
+}
+
+/// Stage `bytes` into a unique temp file in the destination directory (`O_NOFOLLOW`, `create_new`,
+/// `sync_all`) and return the temp path for subsequent atomic `rename`.
+pub fn stage_output_file(dest: &Path, bytes: &[u8]) -> SResult<std::path::PathBuf> {
+    use std::io::Write;
+    let parent = match dest.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let mut nonce = [0u8; 8];
+    fill_os_random(&mut nonce);
+    let tmp = parent.join(format!(
+        ".mcpt-tmp-{}-{}",
+        std::process::id(),
+        hex::encode(&nonce)
+    ));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        if O_NOFOLLOW_FLAG == 0 {
+            return Err("O_NOFOLLOW unavailable on this Unix target (fail closed)".into());
+        }
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(O_NOFOLLOW_FLAG);
+    }
+    let mut f = opts
+        .open(&tmp)
+        .map_err(|e| format!("stage {}: {e}", dest.display()))?;
+    if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("write staged {}: {e}", dest.display()));
+    }
+    Ok(tmp)
+}
+
+/// Atomically write `bytes` to `dest` via same-directory staging temp file + `rename`.
+pub fn atomic_write_file(dest: &Path, bytes: &[u8]) -> SResult<()> {
+    let tmp = stage_output_file(dest, bytes)?;
+    if let Err(e) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("rename {} into place: {e}", dest.display()));
+    }
+    Ok(())
+}
+
+pub fn write_secret_file(path: &Path, bytes: &[u8]) -> SResult<()> {
     #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt;
         let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600)
             .open(path).map_err(|e| format!("write {}: {e}", path.display()))?;
@@ -739,7 +883,50 @@ impl Wallet {
         }
         Ok(picked)
     }
-    fn prepare_with_inputs(
+    pub(crate) fn select_in_set(
+        &self,
+        asset: u32,
+        need: u64,
+        allowed_commitments: &std::collections::BTreeSet<[u8; 32]>,
+    ) -> SResult<Vec<usize>> {
+        let my_pk = self.stark_keypair().1;
+        let mut candidates: Vec<(usize, u64)> = self
+            .notes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| {
+                if n.spent || n.asset != asset || n.amount == 0 {
+                    return false;
+                }
+                let cm = OutputNoteWitness {
+                    amount: n.amount,
+                    pk_hash: my_pk,
+                    salt: n.salt,
+                }
+                .commitment(self.network, asset)
+                .to_bytes();
+                allowed_commitments.contains(&cm)
+            })
+            .map(|(i, n)| (i, n.amount))
+            .collect();
+        candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let mut picked = Vec::new();
+        let mut total = 0u64;
+        for (i, amt) in candidates {
+            picked.push(i);
+            total = total.checked_add(amt).ok_or("note selection overflow")?;
+            if total >= need || picked.len() == 2 {
+                break;
+            }
+        }
+        if total < need {
+            return Err(format!(
+                "insufficient 2-note association-set balance for asset {asset}: best 2 clean notes hold {total}, need {need}"
+            ));
+        }
+        Ok(picked)
+    }
+    pub(crate) fn prepare_with_inputs_and_witness(
         &self,
         mode: PrivateDeltaMode,
         asset: u32,
@@ -747,7 +934,7 @@ impl Wallet {
         to_pk: Option<StarkDigest>,
         unshield_to: Option<[u8; 33]>,
         explicit_inputs: Option<&[usize]>,
-    ) -> SResult<Prepared> {
+    ) -> SResult<(Prepared, TransferWitness)> {
         if self.network == LedgerNetwork::Mainnet { return Err("mainnet refused".into()); }
         if amount == 0 { return Err("amount must be positive".into()); }
         let net = self.network;
@@ -890,8 +1077,26 @@ impl Wallet {
             let der = key.sign_ecdsa_der(&sha256(&msg));
             Some(ShieldAuth { from, nonce: self.shield_nonce, signature: der_to_compact(&der)? })
         } else { None };
-        Ok(Prepared { pt: PrivateTransfer { statement: stmt, shield_auth, stark_proof: proof, encrypted_memos },
-                      spent, own_notes: own, recipient_amount: amount, recipient_salt, shield: mode == PrivateDeltaMode::Shield })
+        let prepared = Prepared {
+            pt: PrivateTransfer { statement: stmt, shield_auth, stark_proof: proof, encrypted_memos },
+            spent,
+            own_notes: own,
+            recipient_amount: amount,
+            recipient_salt,
+            shield: mode == PrivateDeltaMode::Shield,
+        };
+        Ok((prepared, witness))
+    }
+    fn prepare_with_inputs(
+        &self,
+        mode: PrivateDeltaMode,
+        asset: u32,
+        amount: u64,
+        to_pk: Option<StarkDigest>,
+        unshield_to: Option<[u8; 33]>,
+        explicit_inputs: Option<&[usize]>,
+    ) -> SResult<Prepared> {
+        Ok(self.prepare_with_inputs_and_witness(mode, asset, amount, to_pk, unshield_to, explicit_inputs)?.0)
     }
     pub(crate) fn prepare(
         &self,
@@ -911,6 +1116,48 @@ impl Wallet {
     }
     pub fn prepare_unshield(&self, asset: u32, amount: u64, to: [u8; 33]) -> SResult<Prepared> {
         self.prepare_with_inputs(PrivateDeltaMode::Unshield, asset, amount, None, Some(to), None)
+    }
+    pub fn prepare_unshield_with_poi(
+        &self,
+        asset: u32,
+        amount: u64,
+        to: [u8; 33],
+        asp: &innocence::AssociationSetManifest,
+        expected_asp_pubkey: &[u8; 32],
+        now_unix: u64,
+    ) -> SResult<(Prepared, innocence::ProofOfInnocence)> {
+        innocence::prepare_spend_with_poi(
+            self,
+            PrivateDeltaMode::Unshield,
+            asset,
+            amount,
+            None,
+            Some(to),
+            asp,
+            expected_asp_pubkey,
+            now_unix,
+        )
+    }
+    pub fn prepare_transfer_with_poi(
+        &self,
+        asset: u32,
+        amount: u64,
+        to: StarkDigest,
+        asp: &innocence::AssociationSetManifest,
+        expected_asp_pubkey: &[u8; 32],
+        now_unix: u64,
+    ) -> SResult<(Prepared, innocence::ProofOfInnocence)> {
+        innocence::prepare_spend_with_poi(
+            self,
+            PrivateDeltaMode::Transfer,
+            asset,
+            amount,
+            Some(to),
+            None,
+            asp,
+            expected_asp_pubkey,
+            now_unix,
+        )
     }
     pub fn prepare_unshield_exact_notes(
         &self,

@@ -4,8 +4,15 @@ mod por_cli;
 
 use std::env;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::process::ExitCode;
 
+use mastercoin_issuer::poi_gate::{
+    check_and_record_redemption_nullifiers, check_redemption_nullifiers_unused,
+    evaluate_redemption_poi, read_bounded_utf8_file, verify_poi_via_sender_bin,
+    AssociationSetManifest, PoiNetwork, ProofOfInnocence, RedemptionPoiPolicy,
+    MAX_ASP_MANIFEST_BYTES, MAX_POI_JSON_BYTES,
+};
 use mastercoin_issuer::rpc_client::jsonrpc_has_error;
 use mastercoin_issuer::{
     add_delegate, anchor_reserve_attestation, attest_price, batch_send_to_many, bind_pq_recovery,
@@ -15,7 +22,8 @@ use mastercoin_issuer::{
     update_oracle_set, withdraw_bond, IssuerFunding, ProxyRpcClient,
 };
 use mastercoin_tx::{
-    BuiltTransaction, QuantumHygienePolicy, SecretKey, SendToManyRecipient, SpendingKind, UtxoInput,
+    validate_compressed_pubkey, BuiltTransaction, QuantumHygienePolicy, SecretKey,
+    SendToManyRecipient, SpendingKind, UtxoInput,
 };
 use mastercoin_wire::pq_hash::McqrScheme;
 use mastercoin_wire::{hex, Address, BondWithdrawAction, OutPoint, PegConfig, PegMode};
@@ -33,6 +41,7 @@ Usage:
   mastercoin-issuer por-sign --network-tag <tag> --property <id> --epoch <n> --l1-circulating <willets> --offchain-reserves <willets> [--l2-shielded <willets>] [--issuer-wif <wif>|--issuer-wif-file <path>] [--auditor-wif <wif>|--auditor-wif-file <path>] [--issuer-pubkey <64hex>] [--auditor-pubkey <64hex>] [--issuer-sig <128hex>] --report-sha256 <64hex> [--attestation-uri-sha256 <64hex>] --timestamp <unix> --expiry <unix> [--now <unix>]
   mastercoin-issuer por-decode --mcpr1-hex <144hex> [--now <unix>]
   mastercoin-issuer por-verify --issuer-pubkey <64hex> --auditor-pubkey <64hex> --network-tag <tag> [--mcpr1-hex <144hex>] [--attestation-file <path>] [--issuer-sig <128hex> --auditor-sig <128hex> --property <id> --epoch <n> --l1-circulating <willets> --offchain-reserves <willets> --report-sha256 <64hex> --timestamp <unix> --expiry <unix>] [--now <unix>]
+  mastercoin-issuer poi-check --manifest <asp.json> --poi <poi.json> --asp-pubkey <64hex> --network <signet|regtest|testnet> --property <id> --desk-pubkey <66hex> --now <unix> [--min-redeem <willets>] [--expected-amount <willets>] [--spent-nullifiers <file>] [--sender-bin <path> --onchain-wire <file> | --policy-only]
   mastercoin-issuer anchor-por --issuer-pubkey <64hex> --auditor-pubkey <64hex> --network-tag <tag> [--attestation-file <path>] [--property <id> --epoch <n> --l1-circulating <willets> --offchain-reserves <willets> [--issuer-wif <wif>|--issuer-wif-file <path>] [--auditor-wif <wif>|--auditor-wif-file <path>] --report-sha256 <64hex> --timestamp <unix> --expiry <unix>] [--now <unix>] <funding-flags> [<broadcast-flags>]
   mastercoin-issuer issue-managed --name <name> [--category <c>] [--subcategory <s>] [--url <u>] [--data <d>] [--ecosystem 1] [--divisible] <funding-flags> [<broadcast-flags>]
   mastercoin-issuer enable-freezing --property <id> <funding-flags> [<broadcast-flags>]
@@ -199,10 +208,213 @@ fn parse_mcqr_scheme(raw: &str) -> Result<McqrScheme, String> {
     }
 }
 
+fn set_once<T>(slot: &mut Option<T>, flag: &str, value: T) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(format!("duplicate flag '{flag}'"));
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
+fn parse_cli_u64(flag: &str, raw: &str) -> Result<u64, String> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid {flag} (expected unsigned integer)"));
+    }
+    raw.parse::<u64>()
+        .map_err(|_| format!("invalid {flag} (overflows u64)"))
+}
+
+fn parse_cli_u32(flag: &str, raw: &str) -> Result<u32, String> {
+    let v = parse_cli_u64(flag, raw)?;
+    u32::try_from(v).map_err(|_| format!("invalid {flag} (overflows u32)"))
+}
+
+fn parse_desk_pubkey33(raw: &str) -> Result<[u8; 33], String> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 66 {
+        return Err("--desk-pubkey must be exactly 66 hex characters (33 bytes)".to_string());
+    }
+    let decoded =
+        hex::decode(trimmed).map_err(|_| "--desk-pubkey is not valid hexadecimal".to_string())?;
+    let mut pk = [0u8; 33];
+    pk.copy_from_slice(&decoded);
+    validate_compressed_pubkey(&pk).map_err(|e| format!("invalid --desk-pubkey: {e}"))?;
+    Ok(pk)
+}
+
+fn run_poi_check_cli(args: &[String]) -> Result<String, String> {
+    let mut manifest_path: Option<String> = None;
+    let mut poi_path: Option<String> = None;
+    let mut asp_pubkey: Option<[u8; 32]> = None;
+    let mut network: Option<PoiNetwork> = None;
+    let mut property_id: Option<u32> = None;
+    let mut desk_pubkey: Option<[u8; 33]> = None;
+    let mut now_unix: Option<u64> = None;
+    let mut min_redeem: Option<u64> = None;
+    let mut expected_amount: Option<u64> = None;
+    let mut spent_nullifiers_path: Option<String> = None;
+    let mut sender_bin: Option<String> = None;
+    let mut onchain_wire: Option<String> = None;
+    let mut policy_only = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--manifest" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing --manifest")?.clone();
+                set_once(&mut manifest_path, "--manifest", v)?;
+            }
+            "--poi" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing --poi")?.clone();
+                set_once(&mut poi_path, "--poi", v)?;
+            }
+            "--asp-pubkey" => {
+                i += 1;
+                let v = parse_hex32("--asp-pubkey", args.get(i).ok_or("missing --asp-pubkey")?)?;
+                set_once(&mut asp_pubkey, "--asp-pubkey", v)?;
+            }
+            "--network" => {
+                i += 1;
+                let v = PoiNetwork::parse(args.get(i).ok_or("missing --network")?)?;
+                set_once(&mut network, "--network", v)?;
+            }
+            "--property" => {
+                i += 1;
+                let v = parse_cli_u32("--property", args.get(i).ok_or("missing --property")?)?;
+                set_once(&mut property_id, "--property", v)?;
+            }
+            "--desk-pubkey" => {
+                i += 1;
+                let v = parse_desk_pubkey33(args.get(i).ok_or("missing --desk-pubkey")?)?;
+                set_once(&mut desk_pubkey, "--desk-pubkey", v)?;
+            }
+            "--now" => {
+                i += 1;
+                let v = parse_cli_u64("--now", args.get(i).ok_or("missing --now")?)?;
+                set_once(&mut now_unix, "--now", v)?;
+            }
+            "--min-redeem" => {
+                i += 1;
+                let v = parse_cli_u64("--min-redeem", args.get(i).ok_or("missing --min-redeem")?)?;
+                set_once(&mut min_redeem, "--min-redeem", v)?;
+            }
+            "--expected-amount" => {
+                i += 1;
+                let v = parse_cli_u64(
+                    "--expected-amount",
+                    args.get(i).ok_or("missing --expected-amount")?,
+                )?;
+                set_once(&mut expected_amount, "--expected-amount", v)?;
+            }
+            "--spent-nullifiers" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing --spent-nullifiers")?.clone();
+                set_once(&mut spent_nullifiers_path, "--spent-nullifiers", v)?;
+            }
+            "--sender-bin" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing --sender-bin")?.clone();
+                set_once(&mut sender_bin, "--sender-bin", v)?;
+            }
+            "--onchain-wire" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing --onchain-wire")?.clone();
+                set_once(&mut onchain_wire, "--onchain-wire", v)?;
+            }
+            "--policy-only" => {
+                if policy_only {
+                    return Err("duplicate flag '--policy-only'".to_string());
+                }
+                policy_only = true;
+            }
+            "--broadcast" | "--utxo" | "--fee-utxo" | "--change" => {
+                return Err(
+                    "poi-check is read-only and rejects --broadcast/--utxo/--fee-utxo/--change"
+                        .to_string(),
+                );
+            }
+            other => return Err(format!("unknown flag '{other}'")),
+        }
+        i += 1;
+    }
+
+    if policy_only && (sender_bin.is_some() || onchain_wire.is_some()) {
+        return Err("--policy-only cannot be combined with --sender-bin or --onchain-wire".to_string());
+    }
+    if !policy_only {
+        match (sender_bin.as_ref(), onchain_wire.as_ref()) {
+            (Some(_), Some(_)) => {}
+            _ => {
+                return Err(
+                    "poi-check requires both --sender-bin and --onchain-wire, or explicit --policy-only"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    let manifest_file = manifest_path.ok_or("--manifest is required")?;
+    let poi_file = poi_path.ok_or("--poi is required")?;
+    let policy = RedemptionPoiPolicy {
+        network: network.ok_or("--network is required")?,
+        property_id: property_id.ok_or("--property is required")?,
+        asp_pubkey_xonly: asp_pubkey.ok_or("--asp-pubkey is required")?,
+        redemption_desk_pubkey33: desk_pubkey.ok_or("--desk-pubkey is required")?,
+        min_redeem_willets: min_redeem.unwrap_or(0),
+        expected_amount,
+    };
+    let now = now_unix.ok_or("--now is required")?;
+
+    let manifest_raw =
+        read_bounded_utf8_file(Path::new(&manifest_file), MAX_ASP_MANIFEST_BYTES, "--manifest")?;
+    let poi_raw = read_bounded_utf8_file(Path::new(&poi_file), MAX_POI_JSON_BYTES, "--poi")?;
+    let manifest = AssociationSetManifest::from_json(&manifest_raw)?;
+    let poi = ProofOfInnocence::from_json(&poi_raw)?;
+
+    let decision = evaluate_redemption_poi(&manifest, &poi, &policy, now)?;
+
+    if let Some(ref nf_file) = spent_nullifiers_path {
+        check_redemption_nullifiers_unused(Path::new(nf_file), &decision.nullifiers)?;
+    }
+
+    let stark_verified = if policy_only {
+        false
+    } else {
+        let bin = sender_bin.as_deref().ok_or("--sender-bin is required")?;
+        let wire = onchain_wire.as_deref().ok_or("--onchain-wire is required")?;
+        let asp_pk_hex = hex::encode(&policy.asp_pubkey_xonly);
+        verify_poi_via_sender_bin(
+            Path::new(bin),
+            Path::new(&manifest_file),
+            Path::new(&poi_file),
+            Path::new(wire),
+            &asp_pk_hex,
+            policy.network,
+            now,
+        )?;
+        true
+    };
+
+    let recorded = if let Some(ref nf_file) = spent_nullifiers_path {
+        check_and_record_redemption_nullifiers(Path::new(nf_file), &decision.nullifiers)?;
+        true
+    } else {
+        false
+    };
+
+    Ok(decision.to_json(stark_verified, recorded))
+}
+
 fn parse_common_and_build(
     cmd: &str,
     args: &[String],
 ) -> Result<Option<(BuiltTransaction, CommonFlags)>, String> {
+    if cmd == "poi-check" {
+        println!("{}", run_poi_check_cli(args)?);
+        return Ok(None);
+    }
     let mut property_id: Option<u32> = None;
     let mut amount: Option<u64> = None;
     let mut to_addr: Option<Address> = None;
@@ -1227,5 +1439,187 @@ mod tests {
             bad[i + 1] = issuer_sk.to_wif();
         }
         assert!(parse_common_and_build("anchor-por", &bad).is_err());
+    }
+
+    #[test]
+    fn test_cli_poi_check_policy_only_subprocess_and_nullifiers() {
+        use mastercoin_issuer::poi_gate::{
+            asp_manifest_signing_digest, load_spent_nullifiers, PoiMode, ASP_SCHEMA_V1,
+            POI_SCHEMA_V1,
+        };
+        use std::fs;
+
+        let asp_sk = SecretKey::from_bytes([0x61; 32], Network::Testnet).unwrap();
+        let desk_sk = SecretKey::from_bytes([0x62; 32], Network::Testnet).unwrap();
+        let asp_pk = asp_sk.xonly_pubkey();
+        let desk_pk = desk_sk.compressed_pubkey();
+
+        let mut manifest = AssociationSetManifest {
+            schema: ASP_SCHEMA_V1.to_string(),
+            network: PoiNetwork::Signet,
+            asset: 77,
+            asp_id: "asp.cli.test".to_string(),
+            epoch: 2,
+            issued_at_unix: 1_767_300_000,
+            expiry_unix: 1_767_386_400,
+            asp_merkle_root: [0x11; 32],
+            clean_commitments: vec![[0x12; 32]],
+            asp_pubkey_xonly: asp_pk,
+            asp_sig: [0u8; 64],
+        };
+        manifest.asp_sig = asp_sk
+            .sign_bip340(&asp_manifest_signing_digest(&manifest))
+            .unwrap();
+
+        let poi = ProofOfInnocence {
+            schema: POI_SCHEMA_V1.to_string(),
+            network: PoiNetwork::Signet,
+            asp_id: manifest.asp_id.clone(),
+            asp_epoch: manifest.epoch,
+            asp_merkle_root: manifest.asp_merkle_root,
+            asp_pubkey_xonly: asp_pk,
+            onchain_merkle_root: [0x21; 32],
+            asset: 77,
+            mode: PoiMode::Unshield,
+            delta_amount: 50_000,
+            bound_account: Some(desk_pk),
+            nullifiers: [[0x31; 32], [0x32; 32]],
+            new_commitments: [[0x41; 32], [0x42; 32]],
+            poi_stark_proof: vec![0xab; 16],
+        };
+
+        let dir = std::env::temp_dir().join(format!("mc-issuer-cli-poi-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let m_path = dir.join("asp.json");
+        let p_path = dir.join("poi.json");
+        let w_path = dir.join("wire.mcpt");
+        let nf_path = dir.join("spent.txt");
+        fs::write(&m_path, manifest.to_canonical_json().unwrap()).unwrap();
+        fs::write(&p_path, poi.to_canonical_json().unwrap()).unwrap();
+        fs::write(&w_path, "MCPT").unwrap();
+
+        let base = vec![
+            "--manifest".into(),
+            m_path.to_str().unwrap().to_string(),
+            "--poi".into(),
+            p_path.to_str().unwrap().to_string(),
+            "--asp-pubkey".into(),
+            hex::encode(&asp_pk),
+            "--network".into(),
+            "signet".into(),
+            "--property".into(),
+            "77".into(),
+            "--desk-pubkey".into(),
+            hex::encode(&desk_pk),
+            "--now".into(),
+            "1767300100".into(),
+            "--min-redeem".into(),
+            "10000".into(),
+            "--expected-amount".into(),
+            "50000".into(),
+        ];
+
+        // Fail closed if neither --policy-only nor (--sender-bin + --onchain-wire) is supplied.
+        assert!(run_poi_check_cli(&base).is_err());
+
+        // Reject combining --policy-only with --sender-bin or --onchain-wire.
+        let mut combo = base.clone();
+        combo.extend([
+            "--policy-only".into(),
+            "--sender-bin".into(),
+            "/bin/true".into(),
+        ]);
+        assert!(run_poi_check_cli(&combo).is_err());
+        let mut combo2 = base.clone();
+        combo2.extend([
+            "--policy-only".into(),
+            "--onchain-wire".into(),
+            w_path.to_str().unwrap().to_string(),
+        ]);
+        assert!(run_poi_check_cli(&combo2).is_err());
+
+        // Reject half-specified --sender-bin without --onchain-wire.
+        let mut half = base.clone();
+        half.extend(["--sender-bin".into(), "/bin/true".into()]);
+        assert!(run_poi_check_cli(&half).is_err());
+
+        // Reject mutating/funding flags and duplicate flags.
+        let mut bad_mut = base.clone();
+        bad_mut.extend(["--policy-only".into(), "--broadcast".into()]);
+        assert!(run_poi_check_cli(&bad_mut).is_err());
+        let mut dup_flag = base.clone();
+        dup_flag.extend(["--policy-only".into(), "--property".into(), "77".into()]);
+        assert!(run_poi_check_cli(&dup_flag).is_err());
+        let mut signed_int = base.clone();
+        signed_int.extend(["--policy-only".into()]);
+        if let Some(i) = signed_int.iter().position(|s| s == "--now") {
+            signed_int[i + 1] = "+1767300100".into();
+        }
+        assert!(run_poi_check_cli(&signed_int).is_err());
+
+        // Policy-only via parse_common_and_build returns Ok(None) and emits expected JSON.
+        let mut policy_only_args = base.clone();
+        policy_only_args.push("--policy-only".into());
+        let out = run_poi_check_cli(&policy_only_args).unwrap();
+        assert!(out.contains("\"ok\":true"));
+        assert!(out.contains("\"stark_verified\":false"));
+        assert!(out.contains("\"asp_id\":\"asp.cli.test\""));
+        assert!(out.contains("\"epoch\":2"));
+        assert!(out.contains("\"property\":77"));
+        assert!(out.contains("\"delta_amount\":50000"));
+        assert!(out.contains("\"spent_nullifiers_recorded\":false"));
+        assert!(parse_common_and_build("poi-check", &policy_only_args)
+            .unwrap()
+            .is_none());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            // Failed subprocess must NOT record nullifiers.
+            let fail_stub = dir.join("fail.sh");
+            fs::write(&fail_stub, "#!/bin/sh\necho 'stark fail' >&2\nexit 1\n").unwrap();
+            fs::set_permissions(&fail_stub, fs::Permissions::from_mode(0o700)).unwrap();
+            let mut fail_args = base.clone();
+            fail_args.extend([
+                "--sender-bin".into(),
+                fail_stub.to_str().unwrap().to_string(),
+                "--onchain-wire".into(),
+                w_path.to_str().unwrap().to_string(),
+                "--spent-nullifiers".into(),
+                nf_path.to_str().unwrap().to_string(),
+            ]);
+            assert!(run_poi_check_cli(&fail_args).is_err());
+            assert!(!nf_path.exists(), "failed STARK check must not record nullifiers");
+
+            // Successful subprocess records both nullifiers and blocks immediate replay.
+            let ok_stub = dir.join("ok.sh");
+            fs::write(
+                &ok_stub,
+                "#!/bin/sh\nprintf 'valid mode=unshield asset=77 delta=50000 asp_id=asp.cli.test epoch=2\\n'\nexit 0\n",
+            )
+            .unwrap();
+            fs::set_permissions(&ok_stub, fs::Permissions::from_mode(0o700)).unwrap();
+            let mut ok_args = base;
+            ok_args.extend([
+                "--sender-bin".into(),
+                ok_stub.to_str().unwrap().to_string(),
+                "--onchain-wire".into(),
+                w_path.to_str().unwrap().to_string(),
+                "--spent-nullifiers".into(),
+                nf_path.to_str().unwrap().to_string(),
+            ]);
+            let out_ok = run_poi_check_cli(&ok_args).unwrap();
+            assert!(out_ok.contains("\"stark_verified\":true"));
+            assert!(out_ok.contains("\"spent_nullifiers_recorded\":true"));
+            assert_eq!(load_spent_nullifiers(&nf_path).unwrap().len(), 2);
+
+            // Replaying the same redemption fails closed.
+            let replay_err = run_poi_check_cli(&ok_args).unwrap_err();
+            assert!(replay_err.contains("double-redemption"), "err={replay_err}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
