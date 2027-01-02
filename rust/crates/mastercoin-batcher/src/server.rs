@@ -7,13 +7,14 @@
 //! - `GET  /v1/escape/<digest>`    — export raw `wire_hex` for unilateral Bitcoin L1 escape-hatch broadcast
 //! - `POST /v1/sponsor/fund`       — [ADMIN] top up sponsor fee pot (`sats`)
 //! - `POST /v1/l1-deposit/approve` — [ADMIN] register confirmed L1 Shield deposit ID (`funding_deposit_id_hex`)
+//! - `POST /v1/l1/sync-nullifiers` — [ADMIN] ingest confirmed L1 spent nullifiers (`nullifiers_hex` or `wal_hex`)
 //! - `POST /v1/settle-now`         — [ADMIN] flush pending zero-fee batch into 1 sponsored Bitcoin L1 anchor tx
 //! - `GET  /v1/settled-batch/<id>/anchor` — [ADMIN] recover a persisted unsigned L1 anchor after restart (never signs/broadcasts)
 //!
 //! Security hardening:
 //! - Fail-closed admin auth: `/v1/sponsor/fund`, `/v1/settle-now`, `/v1/l1-deposit/approve`,
-//!   and `/v1/settled-batch/<id>/anchor` require constant-time `x-batcher-admin` match and
-//!   return `403 Forbidden` when no admin token is configured.
+//!   `/v1/l1/sync-nullifiers`, and `/v1/settled-batch/<id>/anchor` require constant-time
+//!   `x-batcher-admin` match and return `403 Forbidden` when no admin token is configured.
 //! - Peer-IP keyed rate limiting on `/v1/submit` (never keyed by attacker-supplied JSON tags).
 //! - Off-lock Plonky3 STARK verification on BOTH `/v1/submit` and `/v1/settle-now`.
 //! - Single total read deadline (slowloris-resistant), strict premature-EOF rejection,
@@ -37,6 +38,7 @@ use mastercoin_wire::hex;
 use mastercoin_wire::tx::OutPoint;
 
 use crate::aggregator::{BatchProofBackend, Plonky3IndividualBackend};
+use crate::l1_sync::{extract_nullifiers_from_l1_wal, peek_wire_nullifiers, MAX_L1_INGEST_BATCH};
 use crate::sequencer::{verify_zero_fee_submission_offlock, ReceiptStatus, ZeroFeeSequencer};
 
 /// 768 KiB body cap: comfortably holds a max-cap 262,144 B STARK proof hex-encoded (~524 KiB)
@@ -324,7 +326,7 @@ fn dispatch_request(
             };
             let st = seq.status();
             let resp = format!(
-                r#"{{"ok":true,"network_tag":{},"current_batch_id":{},"pending_count":{},"target_batch_size":{},"ready_to_settle":{},"settled_batches":{},"total_zero_fee_txs":{},"user_fee_sats":{},"pow_difficulty_bits":{},"sponsor_pot_sats":{},"target_l1_fee_sats":{},"wal_checkpoint":{},"poisoned":{}}}"#,
+                r#"{{"ok":true,"network_tag":{},"current_batch_id":{},"pending_count":{},"target_batch_size":{},"ready_to_settle":{},"settled_batches":{},"total_zero_fee_txs":{},"user_fee_sats":{},"pow_difficulty_bits":{},"sponsor_pot_sats":{},"target_l1_fee_sats":{},"wal_checkpoint":{},"poisoned":{},"l1_synced_height":{},"l1_nullifiers_tracked":{},"l1_conflict_count":{}}}"#,
                 st.network_tag,
                 st.current_batch_id,
                 st.pending_count,
@@ -337,7 +339,10 @@ fn dispatch_request(
                 st.sponsor_pot_sats,
                 st.target_l1_fee_sats,
                 st.wal_checkpoint,
-                st.poisoned
+                st.poisoned,
+                st.l1_synced_height,
+                st.l1_nullifiers_tracked,
+                st.l1_conflict_count
             );
             ("200 OK", resp)
         }
@@ -382,15 +387,21 @@ fn dispatch_request(
             };
 
             let transfer_digest = sha256(&wire_bytes);
+            let peeked_nfs = peek_wire_nullifiers(&wire_bytes);
             let now = now_unix_secs();
 
             // Phase 1 (brief lock): rate-limit strictly by `peer_ip` (never attacker JSON),
-            // check capacity & duplicate, then RELEASE lock before STARK verification!
+            // check capacity, duplicate, & L1 spent nullifiers, then RELEASE lock before STARK!
             let (expected_net, pow_bits) = {
                 let Ok(mut seq) = sequencer.lock() else {
                     return ("500 Internal Server Error", POISONED_JSON.to_string());
                 };
-                match seq.precheck_submit_intake(&transfer_digest, peer_ip, now) {
+                match seq.precheck_submit_intake(
+                    &transfer_digest,
+                    peeked_nfs.as_ref(),
+                    peer_ip,
+                    now,
+                ) {
                     Ok(v) => v,
                     Err(e) => {
                         return (
@@ -545,6 +556,138 @@ fn dispatch_request(
                         amount
                     ),
                 ),
+                Err(e) => (
+                    "400 Bad Request",
+                    format!(r#"{{"error":"{}"}}"#, json_escape(&e)),
+                ),
+            }
+        }
+        ("POST", "/v1/l1/sync-nullifiers") => {
+            if let Err((status, msg)) = require_admin_auth(admin_token, headers) {
+                return (status, msg.to_string());
+            }
+            let Some(block_height) = extract_json_u64(body, "block_height") else {
+                return (
+                    "400 Bad Request",
+                    r#"{"error":"missing or invalid block_height"}"#.to_string(),
+                );
+            };
+            let nullifiers_hex =
+                match extract_json_str_array_optional(body, "nullifiers_hex", MAX_L1_INGEST_BATCH) {
+                    Ok(v) => v,
+                    Err(()) => {
+                        return (
+                            "400 Bad Request",
+                            r#"{"error":"invalid or oversized nullifiers_hex array"}"#.to_string(),
+                        );
+                    }
+                };
+            let wal_hex = match extract_json_str_optional(body, "wal_hex") {
+                Ok(v) => v,
+                Err(()) => {
+                    return (
+                        "400 Bad Request",
+                        r#"{"error":"invalid wal_hex"}"#.to_string(),
+                    );
+                }
+            };
+
+            let nullifiers = match (nullifiers_hex, wal_hex) {
+                (Some(_), Some(_)) => {
+                    return (
+                        "400 Bad Request",
+                        r#"{"error":"provide either nullifiers_hex or wal_hex, not both"}"#
+                            .to_string(),
+                    );
+                }
+                (None, None) => {
+                    return (
+                        "400 Bad Request",
+                        r#"{"error":"missing nullifiers_hex or wal_hex"}"#.to_string(),
+                    );
+                }
+                (Some(hex_items), None) => {
+                    let mut parsed = Vec::with_capacity(hex_items.len());
+                    for item in hex_items {
+                        let Ok(raw) = hex::decode(&item) else {
+                            return (
+                                "400 Bad Request",
+                                r#"{"error":"invalid hex in nullifiers_hex"}"#.to_string(),
+                            );
+                        };
+                        if raw.len() != 32 {
+                            return (
+                                "400 Bad Request",
+                                r#"{"error":"each nullifier in nullifiers_hex must be 32 bytes hex"}"#
+                                    .to_string(),
+                            );
+                        }
+                        let mut arr = [0u8; 32];
+                        arr.copy_from_slice(&raw);
+                        parsed.push(arr);
+                    }
+                    parsed
+                }
+                (None, Some(wh)) => {
+                    let Ok(wal_bytes) = hex::decode(&wh) else {
+                        return (
+                            "400 Bad Request",
+                            r#"{"error":"invalid wal_hex"}"#.to_string(),
+                        );
+                    };
+                    let expected_net = {
+                        let Ok(seq) = sequencer.lock() else {
+                            return ("500 Internal Server Error", POISONED_JSON.to_string());
+                        };
+                        if let Some(reason) = seq.poisoned_reason() {
+                            return (
+                                "400 Bad Request",
+                                format!(
+                                    r#"{{"error":"sequencer halted after snapshot durability failure (restart required): {}"}}"#,
+                                    json_escape(reason)
+                                ),
+                            );
+                        }
+                        if block_height < seq.l1_sync().last_l1_sync_height() {
+                            return (
+                                "400 Bad Request",
+                                format!(
+                                    r#"{{"error":"L1 sync block_height regression: got {}, current synced height is {}"}}"#,
+                                    block_height,
+                                    seq.l1_sync().last_l1_sync_height()
+                                ),
+                            );
+                        }
+                        seq.config().network
+                    };
+                    match extract_nullifiers_from_l1_wal(expected_net, &wal_bytes) {
+                        Ok(nfs) => nfs,
+                        Err(e) => {
+                            return (
+                                "400 Bad Request",
+                                format!(r#"{{"error":"{}"}}"#, json_escape(&e)),
+                            );
+                        }
+                    }
+                }
+            };
+
+            let Ok(mut seq) = sequencer.lock() else {
+                return ("500 Internal Server Error", POISONED_JSON.to_string());
+            };
+            match seq.ingest_l1_confirmed_nullifiers(block_height, &nullifiers) {
+                Ok(rep) => {
+                    let resp = format!(
+                        r#"{{"ok":true,"block_height":{},"added_nullifiers":{},"duplicate_nullifiers":{},"evicted_pending_transfers":{},"settled_conflict_alerts":{},"total_tracked_nullifiers":{}}}"#,
+                        rep.block_height,
+                        rep.added_nullifiers,
+                        rep.duplicate_nullifiers,
+                        rep.evicted_pending_transfers,
+                        rep.settled_conflict_alerts,
+                        rep.total_tracked_nullifiers
+                    );
+                    ("200 OK", resp)
+                }
                 Err(e) => (
                     "400 Bad Request",
                     format!(r#"{{"error":"{}"}}"#, json_escape(&e)),
@@ -769,6 +912,13 @@ fn dispatch_request(
                     anchor_txid_hex,
                     hex::encode(l1_anchor_commitment),
                     rec.inclusion_proof.is_some()
+                ),
+                ReceiptStatus::EvictedL1Conflict { l1_block_height } => format!(
+                    r#"{{"ok":true,"transfer_digest":"{}","batch_id":{},"seq_index":{},"user_fee_sats":0,"status":"evicted_l1_conflict","l1_block_height":{}}}"#,
+                    hex::encode(&rec.transfer_digest),
+                    rec.batch_id,
+                    rec.seq_index,
+                    l1_block_height
                 ),
             };
             ("200 OK", resp)
@@ -1084,6 +1234,100 @@ fn extract_json_u64_optional(json: &str, key: &str) -> Result<Option<u64>, ()> {
         None => Ok(None),
         Some(JsonVal::U64(n)) => Ok(Some(n)),
         Some(_) => Err(()),
+    }
+}
+
+/// Returns `Ok(None)` if field is absent, `Ok(Some(s))` if valid JSON string, `Err(())`
+/// if JSON is malformed or the field is present with a non-string value.
+fn extract_json_str_optional(json: &str, key: &str) -> Result<Option<String>, ()> {
+    match parse_top_level_json_field(json, key)? {
+        None => Ok(None),
+        Some(JsonVal::Str(s)) => Ok(Some(s)),
+        Some(_) => Err(()),
+    }
+}
+
+/// Strictly extract a top-level JSON array of strings with a hard item cap.
+/// Returns `Ok(None)` if `target_key` is absent, `Ok(Some(items))` if valid, and `Err(())`
+/// on malformed JSON, non-array value, non-string element, trailing comma, or `> max_items`.
+fn extract_json_str_array_optional(
+    json: &str,
+    target_key: &str,
+    max_items: usize,
+) -> Result<Option<Vec<String>>, ()> {
+    let bytes = json.as_bytes();
+    let mut i = 0usize;
+    let skip_ws = |b: &[u8], idx: &mut usize| {
+        while *idx < b.len() && matches!(b[*idx], b' ' | b'\t' | b'\r' | b'\n') {
+            *idx += 1;
+        }
+    };
+    skip_ws(bytes, &mut i);
+    if i >= bytes.len() || bytes[i] != b'{' {
+        return Err(());
+    }
+    i += 1;
+    skip_ws(bytes, &mut i);
+    if i < bytes.len() && bytes[i] == b'}' {
+        return Ok(None);
+    }
+
+    loop {
+        skip_ws(bytes, &mut i);
+        let key = parse_json_string(bytes, &mut i)?;
+        skip_ws(bytes, &mut i);
+        if i >= bytes.len() || bytes[i] != b':' {
+            return Err(());
+        }
+        i += 1;
+        skip_ws(bytes, &mut i);
+        if i >= bytes.len() {
+            return Err(());
+        }
+
+        if key == target_key {
+            if bytes[i] != b'[' {
+                return Err(());
+            }
+            i += 1;
+            skip_ws(bytes, &mut i);
+            let mut items = Vec::new();
+            if i < bytes.len() && bytes[i] == b']' {
+                return Ok(Some(items));
+            }
+            loop {
+                skip_ws(bytes, &mut i);
+                if items.len() >= max_items {
+                    return Err(());
+                }
+                let s = parse_json_string(bytes, &mut i)?;
+                items.push(s);
+                skip_ws(bytes, &mut i);
+                if i >= bytes.len() {
+                    return Err(());
+                }
+                match bytes[i] {
+                    b',' => i += 1,
+                    b']' => return Ok(Some(items)),
+                    _ => return Err(()),
+                }
+            }
+        }
+
+        if bytes[i] == b'"' {
+            let _ = parse_json_string(bytes, &mut i)?;
+        } else {
+            skip_json_value(bytes, &mut i)?;
+        }
+        skip_ws(bytes, &mut i);
+        if i >= bytes.len() {
+            return Err(());
+        }
+        match bytes[i] {
+            b',' => i += 1,
+            b'}' => return Ok(None),
+            _ => return Err(()),
+        }
     }
 }
 
