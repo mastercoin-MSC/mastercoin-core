@@ -74,6 +74,34 @@ test("Shamir 2-of-3 & 3-of-5 split/combine roundtrip and tamper/duplicate reject
   });
   assert.equal(badChk.ok, false);
   assert.match(badChk.error, /checksum mismatch/i);
+
+  // Extra consistent share in 2-of-3 succeeds; inconsistent valid-checksum share from backup B fails closed
+  const secretA = "alpha beta gamma delta";
+  const secretB = "ALPHA BETA GAMMA DELTA";
+  const splitA = call(e.wasm_backup_split_shares, {
+    secret: secretA,
+    threshold: 2,
+    total: 3,
+    random_hex: "aa".repeat(32),
+  });
+  const splitB = call(e.wasm_backup_split_shares, {
+    secret: secretB,
+    threshold: 2,
+    total: 3,
+    random_hex: "bb".repeat(32),
+  });
+  assert.equal(splitA.ok, true);
+  assert.equal(splitB.ok, true);
+  const allConsistent = call(e.wasm_backup_combine_shares, {
+    shares: [splitA.shares[0], splitA.shares[1], splitA.shares[2]],
+  });
+  assert.equal(allConsistent.ok, true);
+  assert.equal(allConsistent.secret, secretA);
+  const mixed = call(e.wasm_backup_combine_shares, {
+    shares: [splitA.shares[0], splitA.shares[1], splitB.shares[2]],
+  });
+  assert.equal(mixed.ok, false);
+  assert.match(mixed.error, /inconsistent/i);
 });
 
 test("Dry-run MCW1 backup verifier confirms valid backup & rejects wrong passphrase", async () => {

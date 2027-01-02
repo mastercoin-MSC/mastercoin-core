@@ -34,10 +34,24 @@ function clearColdBanner() {
   el.classList.remove("error");
 }
 
+function parseStrictUint(raw, label) {
+  const s = String(raw ?? "").trim();
+  if (!/^\d+$/.test(s)) {
+    throw new Error(`${label} must be a positive integer`);
+  }
+  const n = Number(s);
+  if (!Number.isSafeInteger(n) || n <= 0) {
+    throw new Error(`${label} must be a positive safe integer`);
+  }
+  return n;
+}
+
 function scrubColdDom() {
   for (const id of [
+    "cold-verify-file",
     "cold-verify-mcw",
     "cold-verify-pass",
+    "cold-verify-expected",
     "cold-split-secret",
     "cold-combine-input",
   ]) {
@@ -126,9 +140,10 @@ function getColdWasm() {
 function openColdView() {
   const cold = $("view-cold");
   if (!cold) return;
-  for (const id of ["app-wallet", "view-dev", "view-about"]) {
-    const el = $(id);
-    if (el) el.classList.add("hidden");
+  const app = $("app-wallet");
+  if (app) app.classList.add("hidden");
+  for (const el of document.querySelectorAll(".dev-shell")) {
+    el.classList.add("hidden");
   }
   cold.classList.remove("hidden");
   clearColdBanner();
@@ -206,8 +221,8 @@ function initColdStorage() {
       clearColdBanner();
       try {
         const wasm = await getColdWasm();
-        const threshold = Number($("cold-threshold")?.value || 2);
-        const total = Number($("cold-total")?.value || 3);
+        const threshold = parseStrictUint($("cold-threshold")?.value, "Threshold (M)");
+        const total = parseStrictUint($("cold-total")?.value, "Total shares (N)");
         const res = wasm.call(
           wasm.e.wasm_backup_split_shares,
           JSON.stringify({

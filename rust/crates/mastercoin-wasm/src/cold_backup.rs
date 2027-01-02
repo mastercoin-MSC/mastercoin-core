@@ -88,6 +88,12 @@ struct ParsedShare {
     payload: Vec<u8>,
 }
 
+impl Drop for ParsedShare {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.payload);
+    }
+}
+
 fn decode_share(s: &str) -> Result<ParsedShare, String> {
     let parts: Vec<&str> = s.trim().split('-').collect();
     if parts.len() != 6 || parts[0] != SHARE_PREFIX {
@@ -258,21 +264,8 @@ pub fn combine_shares_impl(params_json: &str) -> Result<String, String> {
     let used = &parsed[..threshold as usize];
     let mut recovered = vec![0u8; secret_len];
 
-    // Precompute Lagrange basis weights L_j(0) = prod_{m != j} x_m / (x_m ^ x_j) in GF(256).
-    let mut weights = Vec::with_capacity(used.len());
-    for (j, sj) in used.iter().enumerate() {
-        let mut num: u8 = 1;
-        let mut den: u8 = 1;
-        for (m, sm) in used.iter().enumerate() {
-            if m == j {
-                continue;
-            }
-            num = gf256_mul(num, sm.index);
-            den = gf256_mul(den, sm.index ^ sj.index);
-        }
-        let w = gf256_mul(num, gf256_inv(den)?);
-        weights.push(w);
-    }
+    // Precompute Lagrange basis weights L_j(0) in GF(256).
+    let weights = lagrange_weights_at(used, 0)?;
 
     for pos in 0..secret_len {
         let mut val: u8 = 0;
@@ -280,6 +273,26 @@ pub fn combine_shares_impl(params_json: &str) -> Result<String, String> {
             val ^= gf256_mul(sj.payload[pos], weights[j]);
         }
         recovered[pos] = val;
+    }
+
+    // If caller supplied more than `threshold` shares, cross-check every extra share
+    // against the reconstructed polynomial so a valid-checksummed share from a different
+    // backup fails loudly instead of being silently ignored.
+    for extra in &parsed[threshold as usize..] {
+        let extra_weights = lagrange_weights_at(used, extra.index)?;
+        for pos in 0..secret_len {
+            let mut expected: u8 = 0;
+            for (j, sj) in used.iter().enumerate() {
+                expected ^= gf256_mul(sj.payload[pos], extra_weights[j]);
+            }
+            if expected != extra.payload[pos] {
+                zeroize_bytes(&mut recovered);
+                return Err(format!(
+                    "share #{} is inconsistent with the other shares — shares may belong to different backups",
+                    extra.index
+                ));
+            }
+        }
     }
 
     let secret_str = String::from_utf8(recovered.clone())
@@ -291,6 +304,25 @@ pub fn combine_shares_impl(params_json: &str) -> Result<String, String> {
         used.len(),
         json_escape(&secret_str)
     ))
+}
+
+fn lagrange_weights_at(used: &[ParsedShare], x_eval: u8) -> Result<Vec<u8>, String> {
+    // L_j(x_eval) = prod_{m != j} (x_eval ^ x_m) / (x_j ^ x_m) in GF(256) (add == sub == XOR).
+    let mut weights = Vec::with_capacity(used.len());
+    for (j, sj) in used.iter().enumerate() {
+        let mut num: u8 = 1;
+        let mut den: u8 = 1;
+        for (m, sm) in used.iter().enumerate() {
+            if m == j {
+                continue;
+            }
+            num = gf256_mul(num, x_eval ^ sm.index);
+            den = gf256_mul(den, sj.index ^ sm.index);
+        }
+        let w = gf256_mul(num, gf256_inv(den)?);
+        weights.push(w);
+    }
+    Ok(weights)
 }
 
 fn decode_b64_mcw(input: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
@@ -418,5 +450,40 @@ mod tests {
         ))
         .unwrap_err();
         assert!(zero_err.contains("all-zero"), "got: {zero_err}");
+    }
+
+    #[test]
+    fn inconsistent_extra_share_fails_closed() {
+        let secret_a = "alpha beta gamma delta";
+        let secret_b = "ALPHA BETA GAMMA DELTA";
+
+        let split_a = split_shares_impl(&format!(
+            r#"{{"secret":"{secret_a}","threshold":2,"total":3,"random_hex":"{}"}}"#,
+            "aa".repeat(32)
+        ))
+        .expect("split A");
+        let split_b = split_shares_impl(&format!(
+            r#"{{"secret":"{secret_b}","threshold":2,"total":3,"random_hex":"{}"}}"#,
+            "bb".repeat(32)
+        ))
+        .expect("split B");
+        let shares_a = json_opt_str_array(&split_a, "shares").unwrap().unwrap();
+        let shares_b = json_opt_str_array(&split_b, "shares").unwrap().unwrap();
+
+        // All 3 consistent shares of A succeed.
+        let ok = combine_shares_impl(&format!(
+            r#"{{"shares":["{}","{}","{}"]}}"#,
+            shares_a[0], shares_a[1], shares_a[2]
+        ))
+        .expect("combine all 3 consistent shares");
+        assert_eq!(json_opt_str(&ok, "secret").unwrap().unwrap(), secret_a);
+
+        // Two shares from A + one valid-checksum share from B MUST fail closed.
+        let err = combine_shares_impl(&format!(
+            r#"{{"shares":["{}","{}","{}"]}}"#,
+            shares_a[0], shares_a[1], shares_b[2]
+        ))
+        .unwrap_err();
+        assert!(err.contains("inconsistent"), "got: {err}");
     }
 }
