@@ -468,35 +468,11 @@ fn unified_pool_closes_l1_exit_plus_inpool_double_spend_in_both_race_directions_
         .is_err());
 
     // --- RACE DIRECTION 2: Queue in-pool transfer FIRST, THEN L1 exit confirms before flush ---
-    // Add one more vault-backed note (index 4) so unexited ring of size 4 is [1, 2, 3, 4].
+    // Add one plain note (index 4) so unexited ring of size 4 is [1, 2, 3, 4], with vault-bound
+    // note 1 in the ring as a decoy while note 4 is the real spend.
     let note4 = make_m2_note(0, 10_000, 74);
-    let op4 = Outpoint {
-        tx_hash: sha256(b"vault-utxo-4"),
-        vout: 0,
-    };
-    let vault4 = VaultDescriptor::new(
-        VaultOuterForm::default_form(),
-        10_000,
-        pubkey_for(65),
-        operators,
-        200_000,
-        sha256(b"preimage-4"),
-    )
-    .unwrap();
-    let (pin4_j, pin4_proof) = canonical_pin(&note4);
-    let vproof4 = vault_value_proof(&pool_id, &op4, &note4, &pin4_j);
-    pool.peg_in_vault_backed(
-        note4.commitment,
-        note4.note_pk,
-        vec![0xAB; 32],
-        op4,
-        vault4,
-        2,
-        pin4_j,
-        &pin4_proof,
-        &vproof4,
-    )
-    .unwrap();
+    pool.peg_in(note4.commitment, note4.note_pk, vec![0xAB; 32])
+        .unwrap();
 
     let ring_pts2 = pool.ring_points().unwrap();
     let (racing_tx, _) = prove_transfer_m2(
@@ -505,11 +481,11 @@ fn unified_pool_closes_l1_exit_plus_inpool_double_spend_in_both_race_directions_
         &allowed_assets,
         &[DecoyInputWitnessM2 {
             ring_indices: vec![1, 2, 3, 4],
-            secret_pos_in_ring: 0, // spending note 1
-            amount: notes[1].amount,
-            asset_id: notes[1].asset_id,
-            blinding: notes[1].blinding,
-            note_sk: notes[1].note_sk,
+            secret_pos_in_ring: 3, // spending plain note 4 with vault-bound decoy 1
+            amount: note4.amount,
+            asset_id: note4.asset_id,
+            blinding: note4.blinding,
+            note_sk: note4.note_sk,
         }],
         &[BlindedOutputSpecM2 {
             amount: 10_000,
@@ -521,9 +497,9 @@ fn unified_pool_closes_l1_exit_plus_inpool_double_spend_in_both_race_directions_
         }],
         &[],
     )
-    .expect("build racing transfer for note 1");
+    .expect("build racing transfer referencing vault decoy 1");
     pool.queue_transfer_m2(&racing_tx.serialize())
-        .expect("note 1 is unexited so queueing initially succeeds");
+        .expect("note 4 with unexited decoy 1 queues initially");
     assert_eq!(pool.pending_epoch_txs.len(), 1);
 
     // Before epoch flushes, note 1's L1 unilateral force-exit confirms!
@@ -564,7 +540,7 @@ fn unified_pool_closes_l1_exit_plus_inpool_double_spend_in_both_race_directions_
         "superseded old_outpoint must be removed from vault_descriptors on rotation"
     );
     assert!(pool.vault_descriptors.contains_key(&(rot_op.tx_hash, rot_op.vout)));
-    assert_eq!(pool.vault_descriptors.len(), 5);
+    assert_eq!(pool.vault_descriptors.len(), 4);
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
@@ -606,26 +582,33 @@ fn l1_force_exit_voids_locked_adaptor_swap_and_blocks_claim_and_refund_double_sp
             tagged_hash(b"swap-vault-pre", i as u8),
         )
         .unwrap();
-        let (pin_j, pin_proof) = canonical_pin(&note);
-        let vproof = vault_value_proof(&pool_id, &op, &note, &pin_j);
-        pool.peg_in_vault_backed(
-            note.commitment,
-            note.note_pk,
-            vec![0xAA; 24],
-            op,
-            vault.clone(),
-            2,
-            pin_j,
-            &pin_proof,
-            &vproof,
-        )
-        .unwrap();
+        if i == 3 {
+            // Plain Maker note (index 3) locked in a ring containing vault-bound decoys 0..2.
+            pool.peg_in(note.commitment, note.note_pk, vec![0xAA; 24])
+                .unwrap();
+        } else {
+            let (pin_j, pin_proof) = canonical_pin(&note);
+            let vproof = vault_value_proof(&pool_id, &op, &note, &pin_j);
+            pool.peg_in_vault_backed(
+                note.commitment,
+                note.note_pk,
+                vec![0xAA; 24],
+                op,
+                vault.clone(),
+                2,
+                pin_j,
+                &pin_proof,
+                &vproof,
+            )
+            .unwrap();
+        }
         notes.push(note);
         outpoints.push(op);
         vaults.push(vault);
     }
 
-    // Build a real cryptographic ShieldedAdaptorLockM2 spending vault-backed note 0.
+    // Build a real cryptographic ShieldedAdaptorLockM2 spending plain Maker note 3 with
+    // vault-backed note 0 in its decoy ring [0, 1, 2, 3].
     let ring_pts = pool.ring_points().unwrap();
     let t_secret_scalar = Scalar::from_be_bytes_mod_n(&secret_bytes(200));
     let t_secret_be = t_secret_scalar.to_be_bytes();
@@ -637,11 +620,11 @@ fn l1_force_exit_voids_locked_adaptor_swap_and_blocks_claim_and_refund_double_sp
 
     let witness = DecoyInputWitnessM2 {
         ring_indices: vec![0, 1, 2, 3],
-        secret_pos_in_ring: 0,
-        amount: notes[0].amount,
-        asset_id: notes[0].asset_id,
-        blinding: notes[0].blinding,
-        note_sk: notes[0].note_sk,
+        secret_pos_in_ring: 3,
+        amount: notes[3].amount,
+        asset_id: notes[3].asset_id,
+        blinding: notes[3].blinding,
+        note_sk: notes[3].note_sk,
     };
 
     let (claim_tx_unsigned, presig, _) = prove_transfer_m2_adaptor(
@@ -691,14 +674,14 @@ fn l1_force_exit_voids_locked_adaptor_swap_and_blocks_claim_and_refund_double_sp
     let completed_sig =
         complete_adaptor_balance_sig(&presig, &t_secret_be, &t_secp).expect("complete sig");
 
-    // 1. Lock the swap while note 0 is still unexited on L1.
+    // 1. Lock the swap while vault decoy 0 is still unexited on L1.
     let swap_id = pool
         .lock_adaptor_swap(&lock.serialize())
-        .expect("locking unexited note 0 must succeed");
+        .expect("locking plain note 3 with unexited vault decoy 0 must succeed");
     let saved_swap_record = pool.swaps.get(&swap_id).cloned().expect("swap locked");
     assert_eq!(pool.notes.len(), 4);
 
-    // 2. Attacker force-exits note 0's BTC vault unilaterally on L1 and pool imports it.
+    // 2. Owner of vault 0 force-exits note 0's BTC vault unilaterally on L1 and pool imports it.
     let nf0 = derive_nullifier(&notes[0].commitment, &outpoints[0]);
     let mut opret0 = Vec::from(EXIT_MARKER.as_slice());
     opret0.extend_from_slice(&nf0);
@@ -734,21 +717,27 @@ fn l1_force_exit_voids_locked_adaptor_swap_and_blocks_claim_and_refund_double_sp
     // BOTH `claim_adaptor_swap` and `refund_adaptor_swap` MUST independently reject it.
     let mut defense_pool = ShieldedPoolState::new(pool_id, allowed_assets, 4, None).unwrap();
     for i in 0..4usize {
-        let (pin_j, pin_proof) = canonical_pin(&notes[i]);
-        let vproof = vault_value_proof(&pool_id, &outpoints[i], &notes[i], &pin_j);
-        defense_pool
-            .peg_in_vault_backed(
-                notes[i].commitment,
-                notes[i].note_pk,
-                vec![0xAA; 24],
-                outpoints[i],
-                vaults[i].clone(),
-                2,
-                pin_j,
-                &pin_proof,
-                &vproof,
-            )
-            .unwrap();
+        if i == 3 {
+            defense_pool
+                .peg_in(notes[i].commitment, notes[i].note_pk, vec![0xAA; 24])
+                .unwrap();
+        } else {
+            let (pin_j, pin_proof) = canonical_pin(&notes[i]);
+            let vproof = vault_value_proof(&pool_id, &outpoints[i], &notes[i], &pin_j);
+            defense_pool
+                .peg_in_vault_backed(
+                    notes[i].commitment,
+                    notes[i].note_pk,
+                    vec![0xAA; 24],
+                    outpoints[i],
+                    vaults[i].clone(),
+                    2,
+                    pin_j,
+                    &pin_proof,
+                    &vproof,
+                )
+                .unwrap();
+        }
     }
     defense_pool.import_confirmed_l1_exit(&ev0).unwrap();
     defense_pool.swaps.insert(swap_id, saved_swap_record);

@@ -116,7 +116,7 @@ fn add_vault_note(pool: &mut ShieldedPoolState, note: &TestNote, tag: u8) -> Out
 }
 
 
-use mastercoin_shielded::spent_registry::{prove_canonical_nullifier, prove_vault_value_opening, vault_value_proof_context, CanonicalNullifierProof, SpentError};
+use mastercoin_shielded::spent_registry::{prove_canonical_nullifier, prove_vault_value_opening, vault_value_proof_context, CanonicalNullifierProof};
 fn vault_pin(
     pool_id: &[u8; 32],
     op: &Outpoint,
@@ -190,9 +190,10 @@ fn vault_bound_first_inpool_spend_succeeds_and_later_l1_exit_refused_by_registry
         outpoints.push(op);
     }
 
-    // Main's contract (#306/#1064): the FIRST in-pool spend of a
-    // vault-bound note succeeds, even on an all-vault-bound ring. The
-    // canonical pin marks the note pool-spent in the one spent registry.
+    // Fail-closed #1171 contract: in-pool spends of a vault-bound note are
+    // refused with `VaultBoundNoteCannotSpendInPool` until an atomic
+    // spend+vault-rotation primitive exists, preventing the holder from
+    // spending in-pool and still exiting unilaterally on L1.
     let ring_pts = pool.ring_points().unwrap();
     let (tx, _) = prove_transfer_m2(
         &ring_pts,
@@ -204,15 +205,14 @@ fn vault_bound_first_inpool_spend_succeeds_and_later_l1_exit_refused_by_registry
     )
     .unwrap();
     let tx_bytes = tx.serialize();
-    pool.submit_transfer_m2(&tx_bytes)
-        .expect("first in-pool spend of a vault-bound note must succeed (immediate)");
-    assert_eq!(pool.notes.len(), 5, "the spend must mint its successor note");
-    assert!(
-        pool.spent_registry().is_note_spent(&notes[0].commitment),
-        "pool spend of a pinned vault-bound note must mark it spent in the one registry"
-    );
+    let err = pool
+        .submit_transfer_m2(&tx_bytes)
+        .expect_err("live in-pool spend of a vault-bound note must fail closed (immediate)");
+    assert!(err.contains("VaultBoundNoteCannotSpendInPool"), "got: {err}");
+    assert_eq!(pool.notes.len(), 4, "refused spend must mint zero notes");
+    assert!(!pool.spent_registry().is_note_spent(&notes[0].commitment));
 
-    // A queued first spend of another vault-bound note also succeeds.
+    // A queued spend of a vault-bound note is also refused.
     let (tx1, _) = prove_transfer_m2(
         &ring_pts,
         pool_id,
@@ -222,30 +222,14 @@ fn vault_bound_first_inpool_spend_succeeds_and_later_l1_exit_refused_by_registry
         &[],
     )
     .unwrap();
-    pool.queue_transfer_m2(&tx1.serialize())
-        .expect("first in-pool spend of a vault-bound note must succeed (queued)");
-    assert_eq!(pool.pending_epoch_txs.len(), 1);
-    let (cp, _) = pool.flush_epoch(None).expect("queued vault-bound spend must flush");
-    assert_eq!(cp.epoch, 1);
-    assert_eq!(pool.notes.len(), 6);
-    assert!(pool.spent_registry().is_note_spent(&notes[1].commitment));
+    let err_q = pool
+        .queue_transfer_m2(&tx1.serialize())
+        .expect_err("live in-pool spend of a vault-bound note must fail closed (queued)");
+    assert!(err_q.contains("VaultBoundNoteCannotSpendInPool"), "got: {err_q}");
+    assert!(pool.pending_epoch_txs.is_empty());
 
-    // The later L1 exit of a pool-spent note is refused FOR THE REGISTRY
-    // REASON, at both the registry and the pool API.
-    let nf0 = derive_nullifier(&notes[0].commitment, &outpoints[0]);
-    assert_eq!(
-        pool.spent_registry().check_exit(&notes[0].commitment, &nf0),
-        Err(SpentError::NoteSpent),
-        "exit must be refused for the registry reason: note already spent"
-    );
-    let ev0 = exit_evidence(&notes[0], &outpoints[0]);
-    let err = pool
-        .import_confirmed_l1_exit(&ev0)
-        .expect_err("L1 exit of a pool-spent vault-bound note must be refused");
-    assert!(err.contains("DoubleClaim"), "got: {err}");
-
-    // Normal exit still works: a vault-bound note that was never spent
-    // in-pool (note 2) can still be force-exited on L1.
+    // Normal exit still works: an unspent vault-bound note (note 2) can
+    // still be force-exited on L1 cleanly.
     let ev2 = exit_evidence(&notes[2], &outpoints[2]);
     assert!(pool.import_confirmed_l1_exit(&ev2).unwrap());
     assert!(!pool.unexited_note_indices().contains(&2));
@@ -397,6 +381,12 @@ fn http_transfer_and_epoch_submit_refuse_public_exit_and_allow_vault_bound_ring(
             .unwrap();
         vnotes.push(note);
     }
+    // Vault-bound spends over HTTP fail closed with VaultBoundNoteCannotSpendInPool,
+    // while a plain note using vault-bound notes as decoys still succeeds.
+    let plain_note = make_note(0, 10_000, 58);
+    pool2
+        .peg_in(plain_note.commitment, plain_note.note_pk, vec![0xAB; 16])
+        .unwrap();
     let ring2 = pool2.ring_points().unwrap();
     let (vtx, _) = prove_transfer_m2(
         &ring2,
@@ -416,6 +406,15 @@ fn http_transfer_and_epoch_submit_refuse_public_exit_and_allow_vault_bound_ring(
         &[],
     )
     .unwrap();
+    let (plain_decoy_tx, _) = prove_transfer_m2(
+        &ring2,
+        pool_id2,
+        &allowed2,
+        &[witness(&plain_note, vec![0, 1, 2, 4], 3)],
+        &[out_spec(10_000, 95)],
+        &[],
+    )
+    .unwrap();
     let cm0 = vnotes[0].commitment;
     let mut server2 = ShieldedPoolServer::start_with_policy(
         "127.0.0.1:0",
@@ -428,13 +427,18 @@ fn http_transfer_and_epoch_submit_refuse_public_exit_and_allow_vault_bound_ring(
     let addr2 = server2.bind_addr.clone();
     let payload = format!(r#"{{"tx_hex":"{}"}}"#, hex::encode(&vtx.serialize()));
     let (st, body) = http_post_json(&addr2, "/v2/transfer", &payload);
-    assert_eq!(st, 200, "HTTP transfer of a vault-bound ring must succeed: {body}");
+    assert_eq!(st, 400, "HTTP transfer spending a vault-bound note must fail closed: {body}");
+    assert!(body.contains("VaultBoundNoteCannotSpendInPool"), "got: {body}");
     let payload = format!(r#"{{"tx_hex":"{}"}}"#, hex::encode(&vtx2.serialize()));
     let (st, body) = http_post_json(&addr2, "/v2/epoch/submit", &payload);
-    assert_eq!(st, 200, "HTTP epoch submit of a vault-bound ring must succeed: {body}");
+    assert_eq!(st, 400, "HTTP epoch submit spending a vault-bound note must fail closed: {body}");
+    assert!(body.contains("VaultBoundNoteCannotSpendInPool"), "got: {body}");
+    let payload = format!(r#"{{"tx_hex":"{}"}}"#, hex::encode(&plain_decoy_tx.serialize()));
+    let (st, body) = http_post_json(&addr2, "/v2/epoch/submit", &payload);
+    assert_eq!(st, 200, "HTTP epoch submit of a plain note using vault decoys must succeed: {body}");
     {
         let st = server2.state.lock().unwrap();
-        assert!(st.spent_registry().is_note_spent(&cm0), "HTTP vault-bound spend must mark the pinned note spent");
+        assert!(!st.spent_registry().is_note_spent(&cm0));
         assert_eq!(st.pending_epoch_txs.len(), 1);
     }
     server2.stop();
@@ -560,45 +564,15 @@ fn adaptor_swap_vault_bound_succeeds_on_lock_http_claim_and_refund() {
     let completed_sig =
         complete_adaptor_balance_sig(&presig, &t_be, &t_pt.to_bytes()).unwrap();
 
-    // Lock, claim: the vault-bound swap settles under main's contract.
-    let swap_id = pool
+    // Fail-closed #1171 contract: locking a vault-bound note into an adaptor
+    // swap is refused on both the Rust API and HTTP `/v2/swap/lock`.
+    let err = pool
         .lock_adaptor_swap(&lock_bytes)
-        .expect("vault-bound swap lock must succeed (Rust API)");
-    assert_eq!(pool.swaps.len(), 1);
-    pool.claim_adaptor_swap(&swap_id, completed_sig)
-        .expect("vault-bound swap claim must succeed");
-    assert_eq!(pool.notes.len(), 5, "claim must mint its successor note");
-    assert!(pool.spent_registry().is_note_spent(&notes[0].commitment));
+        .expect_err("vault-bound swap lock must fail closed (Rust API)");
+    assert!(err.contains("VaultBoundNoteCannotSpendInPool"), "got: {err}");
+    assert!(pool.swaps.is_empty());
+    assert_eq!(pool.notes.len(), 4);
 
-    // Refund branch: a second vault-bound swap (note 1) refunds at epoch 1.
-    let w1 = witness(&notes[1], vec![0, 1, 2, 3], 1);
-    let (claim1, presig1, _) = prove_transfer_m2_adaptor(
-        &ring_pts, pool_id, &allowed, &[w1.clone()], &[out_spec(10_000, 99)], &[], t_pt,
-    )
-    .unwrap();
-    let (refund1, _) = prove_transfer_m2(
-        &ring_pts, pool_id, &allowed, &[w1], &[out_spec(10_000, 100)], &[],
-    )
-    .unwrap();
-    let lock1 = ShieldedAdaptorLockM2::new(&ring_pts, t_pt.to_bytes(), 1, presig1, claim1, refund1).unwrap();
-    let swap1 = pool.lock_adaptor_swap(&lock1.serialize()).expect("second vault-bound lock must succeed");
-    pool.epoch = 1;
-    pool.refund_adaptor_swap(&swap1).expect("vault-bound swap refund must succeed");
-    assert_eq!(pool.notes.len(), 6, "refund must mint its successor note");
-    pool.epoch = 0;
-
-    // HTTP lock: a third vault-bound swap (note 2) locks over HTTP.
-    let w2 = witness(&notes[2], vec![0, 1, 2, 3], 2);
-    let (claim2, presig2, _) = prove_transfer_m2_adaptor(
-        &ring_pts, pool_id, &allowed, &[w2.clone()], &[out_spec(10_000, 99)], &[], t_pt,
-    )
-    .unwrap();
-    let (refund2, _) = prove_transfer_m2(
-        &ring_pts, pool_id, &allowed, &[w2], &[out_spec(10_000, 100)], &[],
-    )
-    .unwrap();
-    let lock2 = ShieldedAdaptorLockM2::new(&ring_pts, t_pt.to_bytes(), 1, presig2, claim2, refund2).unwrap();
-    let lock2_bytes = lock2.serialize();
     let mut server = ShieldedPoolServer::start_with_policy(
         "127.0.0.1:0",
         pool,
@@ -608,14 +582,16 @@ fn adaptor_swap_vault_bound_succeeds_on_lock_http_claim_and_refund() {
     )
     .expect("start pool server");
     let addr = server.bind_addr.clone();
-    let payload = format!(r#"{{"lock_hex":"{}"}}"#, hex::encode(&lock2_bytes));
+    let payload = format!(r#"{{"lock_hex":"{}"}}"#, hex::encode(&lock_bytes));
     let (st, body) = http_post_json(&addr, "/v2/swap/lock", &payload);
-    assert_eq!(st, 200, "HTTP swap lock of a vault-bound ring must succeed: {body}");
+    assert_eq!(st, 400, "HTTP swap lock of a vault-bound note must fail closed: {body}");
+    assert!(body.contains("VaultBoundNoteCannotSpendInPool"), "got: {body}");
     {
         let st = server.state.lock().unwrap();
-        assert_eq!(st.swaps.len(), 3, "HTTP lock must be stored");
-        assert_eq!(st.notes.len(), 6);
+        assert!(st.swaps.is_empty(), "refused HTTP swap lock must not be stored");
+        assert_eq!(st.notes.len(), 4);
     }
+    let _ = completed_sig;
     server.stop();
 }
 
@@ -722,11 +698,13 @@ fn flush_epoch_commits_vault_bound_pending_entry() {
     )
     .unwrap();
     pool.pending_epoch_txs.push(vault_tx.serialize());
-    let (cp, _) = pool.flush_epoch(None).expect("flush of vault-bound pending entry must succeed");
-    assert_eq!(cp.epoch, 1);
-    assert_eq!(pool.notes.len(), 5);
-    assert!(pool.pending_epoch_txs.is_empty());
-    assert!(pool.spent_registry().is_note_spent(&notes[0].commitment));
+    let err = pool
+        .flush_epoch(None)
+        .expect_err("flush of vault-bound pending entry must fail closed");
+    assert!(err.contains("VaultBoundNoteCannotSpendInPool"), "got: {err}");
+    assert_eq!(pool.epoch, 0);
+    assert_eq!(pool.notes.len(), 4);
+    assert!(!pool.spent_registry().is_note_spent(&notes[0].commitment));
 }
 
 #[test]
@@ -811,15 +789,15 @@ fn wal_replay_allows_vault_bound_transfer_epoch_swap_and_refuses_public_exit() {
     let base_bytes = std::fs::read(&base_wal).unwrap();
 
     let vault_tx_bytes = vault_tx.serialize();
-    // The epoch checkpoint must carry the root replay computes after
-    // applying the batch, so derive it by replaying the base WAL into a
-    // scratch pool and applying the same vault-bound transfer there.
+    // The legacy epoch checkpoint must carry the root replay computes after
+    // applying the historical vault-bound batch, so derive it by replaying a
+    // scratch WAL with the same historical WAL_REC_TRANSFER_M2 record.
     let epoch_root_path = tmp.join("epoch-root.wal");
     std::fs::write(&epoch_root_path, &base_bytes).unwrap();
-    let (mut epoch_pool, epoch_torn) =
+    append_wal_record(&epoch_root_path, &[&[WAL_REC_TRANSFER_M2][..], &vault_tx_bytes].concat()).unwrap();
+    let (epoch_pool, epoch_torn) =
         ShieldedPoolState::replay_from_wal(pool_id, allowed.clone(), 4, &epoch_root_path).unwrap();
     assert_eq!(epoch_torn, 0);
-    epoch_pool.submit_transfer_m2(&vault_tx_bytes).unwrap();
     assert_eq!(epoch_pool.notes.len(), 5);
     let epoch_root = epoch_pool.state_root();
     let mut epoch_rec = vec![WAL_REC_EPOCH];

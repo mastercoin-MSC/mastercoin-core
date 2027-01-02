@@ -1,10 +1,12 @@
-//! Zero-Fee Off-Chain Sequencer, Instant Receipt Engine, and On-Demand Escape Hatch.
+//! Zero-Fee Off-Chain Sequencer, Instant Receipt Engine, and Escape-Carrier Export.
 //!
 //! Users submit Plonky3-proved `PrivateTransfer`s with **0 satoshi fee** and a lightweight
 //! client micro-PoW nonce. The sequencer verifies the real Plonky3 STARK proof (off-lock
-//! on HTTP intake), stages the state transition on the consensus `Pool`, issues an instant
-//! off-chain receipt, preserves bounded escape carriers, and rolls pending transfers into
-//! one sponsored Bitcoin L1 settlement anchor.
+//! on HTTP intake), stages the state transition on its own sequencer-side `Pool`, issues an
+//! instant off-chain receipt, preserves bounded escape carriers, and rolls pending transfers
+//! into one sponsored Bitcoin L1 settlement anchor. Note: Bitcoin L1 nullifier ingestion
+//! into this sequencer `Pool` is not yet wired, so direct L1 escapes are not yet
+//! automatically reconciled against off-chain sequencer state.
 //!
 //! Security hardening:
 //! - Fail-closed L1 Shield funding: `PrivateDeltaMode::Shield` transfers require an L1

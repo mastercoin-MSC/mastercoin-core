@@ -1892,6 +1892,29 @@ impl ExitLedger {
     ///
     /// Every refusal is checked before any mutation: a refused
     /// import spends nothing.
+    /// Verify `evidence` against `registry` without mutating spent state,
+    /// returning the registry-bound note commitment on success.
+    pub fn verify_confirmed_exit_evidence(
+        registry: &BindingRegistry,
+        evidence: &ConfirmedExitEvidence,
+    ) -> FxResult<[u8; 33]> {
+        // Registry-sourced bound pair: the ONLY note this vault's
+        // confirmed spend may burn.
+        let bound_note = registry
+            .bound_note_for_vault(&evidence.vault_outpoint)
+            .ok_or(ForceExitError::BindingMismatch)?;
+        if evidence.nullifier != derive_nullifier(&bound_note, &evidence.vault_outpoint) {
+            return Err(ForceExitError::BindingMismatch);
+        }
+        let mut expected_opreturn = Vec::with_capacity(EXIT_MARKER.len() + 32);
+        expected_opreturn.extend_from_slice(EXIT_MARKER);
+        expected_opreturn.extend_from_slice(&evidence.nullifier);
+        if evidence.nullifier_opreturn != expected_opreturn {
+            return Err(ForceExitError::BindingMismatch);
+        }
+        Ok(bound_note)
+    }
+
     pub fn import_confirmed_exit(
         &mut self,
         registry: &BindingRegistry,
@@ -1900,20 +1923,7 @@ impl ExitLedger {
         let Some(ev) = evidence else {
             return Ok(false);
         };
-        // Registry-sourced bound pair: the ONLY note this vault's
-        // confirmed spend may burn.
-        let bound_note = registry
-            .bound_note_for_vault(&ev.vault_outpoint)
-            .ok_or(ForceExitError::BindingMismatch)?;
-        if ev.nullifier != derive_nullifier(&bound_note, &ev.vault_outpoint) {
-            return Err(ForceExitError::BindingMismatch);
-        }
-        let mut expected_opreturn = Vec::with_capacity(EXIT_MARKER.len() + 32);
-        expected_opreturn.extend_from_slice(EXIT_MARKER);
-        expected_opreturn.extend_from_slice(&ev.nullifier);
-        if ev.nullifier_opreturn != expected_opreturn {
-            return Err(ForceExitError::BindingMismatch);
-        }
+        let bound_note = Self::verify_confirmed_exit_evidence(registry, ev)?;
         self.mark_spent(&bound_note, ev.nullifier, &ev.vault_outpoint)?;
         Ok(true)
     }

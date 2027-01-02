@@ -1,4 +1,4 @@
-//! Trustless STARK Batch Aggregator & Sponsored Bitcoin L1 Settlement Anchor.
+//! STARK Batch Aggregator & Sponsored Bitcoin L1 Settlement Anchor.
 //!
 //! Rolls `N` verified zero-fee `PrivateTransfer`s into:
 //! 1. A canonical domain-separated binary Merkle tree (`batch_root`) with O(log N)
