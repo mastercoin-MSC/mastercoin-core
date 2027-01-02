@@ -33,7 +33,7 @@ fn usage() {
         "mastercoin-tx — offline Mastercoin Class C transaction builder & signer
 
 Usage:
-  mastercoin-tx derive-address --wif <wif> [--network <mainnet|testnet|regtest>]
+  mastercoin-tx derive-address (--wif <wif|@path> | --wif-file <path>) [--network <mainnet|testnet|regtest>]
   mastercoin-tx payload simple-send --property <id> --amount <willets>
   mastercoin-tx payload proposal-create --property <id> --snapshot-height <h> --close-height <h> --options <2..16> --quorum-bps <0..10000> --threshold-bps <5001..10000> --proposal-hash <64hex> [--allow-offchain] [--include-reserves] [--min-proposer-bps <0..10000>]
   mastercoin-tx payload proposal-vote --proposal-id <64hex> --choice <0..16>
@@ -42,8 +42,8 @@ Usage:
   mastercoin-tx estimate-fee --inputs <p2wpkh|p2sh-p2wpkh|p2pkh[,...]> --rate <sat/vB> [--payload-bytes <n>]
   mastercoin-tx build-send \\
       --property <id> --amount <willets> --to <address> \\
-      --utxo <txid:vout:sats:kind[:wif]> [--utxo ...] \\
-      [--fee-utxo <txid:vout:sats:kind[:wif]>] \\
+      --utxo <txid:vout:sats:kind[:wif|@wif_file]> [--utxo ...] \\
+      [--fee-utxo <txid:vout:sats:kind[:wif|@wif_file]>] \\
       --change <address> --rate <sat/vB> [--min-relay-kvb <3000>] [--ref-sats <n>] [--quantum-safe-hygiene]
   mastercoin-tx build-send-to-many \\
       --property <id> --to <address:willets> [--to <address:willets> ...] \\
@@ -77,18 +77,114 @@ Usage:
   mastercoin-tx audit-quantum --tx <raw_tx_hex>
   mastercoin-tx audit-wallet-quantum --import <file> [--format json|text]
   mastercoin-tx plan-wallet-migration --import <file> --destination <address> [--format json|text]  (UNSIGNED migration plan: sweep skeletons for exposed entries to the user-supplied hashed-at-rest destination + MCQR bind plan for unbound hashed entries; never signs, never broadcasts, no network)  (read-only wallet scan: no keys/WIF/seeds accepted, no network, never signs or broadcasts; import = JSON array / CSV with header / plain address list; fields: address,txid,vout,sats,spent_from,first_reveal_txid,mcqr_bound,script_hex)
-  mastercoin-tx sign-input --tx <hex> --index <n> --kind <p2pkh|p2sh-p2wpkh|p2wpkh> [--sats <n>] --wif <wif>
+  mastercoin-tx sign-input --tx <hex> --index <n> --kind <p2pkh|p2sh-p2wpkh|p2wpkh|p2tr> [--sats <n>] (--wif <wif|@path> | --wif-file <path>)
   mastercoin-tx decode-tx <raw_tx_hex>
 "
     );
 }
 
+const MAX_WIF_FILE_BYTES: usize = 256;
+
+fn scrub_string_buf(s: &mut String) {
+    unsafe {
+        for b in s.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    s.clear();
+}
+
+fn read_trimmed_wif_file(path: &str) -> Result<String, String> {
+    use std::io::Read;
+    if path.is_empty() {
+        return Err("WIF file path must not be empty".to_string());
+    }
+    let file =
+        std::fs::File::open(path).map_err(|e| format!("cannot open WIF secret file: {}", e))?;
+    let mut buf = Vec::new();
+    file.take((MAX_WIF_FILE_BYTES as u64) + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("cannot read WIF secret file: {}", e))?;
+    if buf.len() > MAX_WIF_FILE_BYTES {
+        for b in &mut buf {
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        return Err("WIF secret file exceeds 256-byte limit".to_string());
+    }
+    let mut raw = match String::from_utf8(buf) {
+        Ok(s) => s,
+        Err(e) => {
+            let mut bad = e.into_bytes();
+            for b in &mut bad {
+                unsafe { std::ptr::write_volatile(b, 0) };
+            }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+            return Err("WIF secret file is not valid UTF-8".to_string());
+        }
+    };
+    let trimmed = raw.trim().to_string();
+    scrub_string_buf(&mut raw);
+    if trimmed.is_empty() {
+        return Err("WIF secret file is empty".to_string());
+    }
+    Ok(trimmed)
+}
+
+fn secret_key_from_wif_or_at_file(spec: &str) -> Result<SecretKey, String> {
+    if let Some(path) = spec.strip_prefix('@') {
+        let mut wif = read_trimmed_wif_file(path)?;
+        let res = SecretKey::from_wif(&wif);
+        scrub_string_buf(&mut wif);
+        res
+    } else {
+        SecretKey::from_wif(spec)
+    }
+}
+
+fn load_cli_wif(inline: Option<String>, file: Option<String>) -> Result<SecretKey, String> {
+    if inline.is_some() && file.is_some() {
+        if let Some(mut s) = inline {
+            scrub_string_buf(&mut s);
+        }
+        return Err("specify only one of --wif or --wif-file".to_string());
+    }
+    if let Some(path) = file {
+        let mut wif = read_trimmed_wif_file(&path)?;
+        let res = SecretKey::from_wif(&wif);
+        scrub_string_buf(&mut wif);
+        res
+    } else if let Some(mut w) = inline {
+        let res = secret_key_from_wif_or_at_file(&w);
+        scrub_string_buf(&mut w);
+        res
+    } else {
+        Err("--wif or --wif-file is required".to_string())
+    }
+}
+
+fn format_unknown_flag(other: &str) -> String {
+    if !other.starts_with('-') {
+        return "unexpected positional argument '<redacted>'".to_string();
+    }
+    match other.split_once('=') {
+        Some((flag, _)) => format!("unknown flag '{}=<redacted>'", flag),
+        None => format!("unknown flag '{}'", other),
+    }
+}
+
 fn parse_utxo_spec(spec: &str) -> Result<UtxoInput, String> {
-    let parts: Vec<&str> = spec.split(':').collect();
+    let parts: Vec<&str> = spec.splitn(5, ':').collect();
     if parts.len() != 4 && parts.len() != 5 {
         // Never echo the spec: the optional 5th field is a WIF secret.
         return Err(
-            "invalid --utxo (expected txid:vout:sats:kind[:wif])".to_string(),
+            "invalid --utxo (expected txid:vout:sats:kind[:wif|@wif_file])".to_string(),
+        );
+    }
+    if parts.len() == 5 && !parts[4].starts_with('@') && parts[4].contains(':') {
+        return Err(
+            "invalid --utxo (expected txid:vout:sats:kind[:wif|@wif_file])".to_string(),
         );
     }
     let outpoint = OutPoint::from_display_hex(
@@ -103,7 +199,7 @@ fn parse_utxo_spec(spec: &str) -> Result<UtxoInput, String> {
         .map_err(|_| format!("invalid sats '{}'", parts[2]))?;
     let kind = SpendingKind::from_str_name(parts[3])?;
     let secret_key = if parts.len() == 5 && !parts[4].is_empty() {
-        Some(SecretKey::from_wif(parts[4])?)
+        Some(secret_key_from_wif_or_at_file(parts[4])?)
     } else {
         None
     };
@@ -146,7 +242,7 @@ fn cmd_payload(args: &[String]) -> Result<(), String> {
                                 .map_err(|_| "invalid --amount u64")?,
                         );
                     }
-                    other => return Err(format!("unknown flag '{}'", other)),
+                    other => return Err(format_unknown_flag(other)),
                 }
                 i += 1;
             }
@@ -238,7 +334,7 @@ fn cmd_estimate_fee(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|_| "invalid --payload-bytes")?;
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -359,7 +455,7 @@ fn cmd_build_send(args: &[String]) -> Result<(), String> {
             "--quantum-safe-hygiene" => {
                 hygiene_policy = QuantumHygienePolicy::StrictAtRest;
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -456,6 +552,7 @@ fn cmd_sign_input(args: &[String]) -> Result<(), String> {
     let mut kind = SpendingKind::P2pkh;
     let mut sats: u64 = 0;
     let mut wif: Option<String> = None;
+    let mut wif_file: Option<String> = None;
     let mut prevouts_arg: Vec<PrevOut> = Vec::new();
 
     let mut i = 0;
@@ -504,7 +601,15 @@ fn cmd_sign_input(args: &[String]) -> Result<(), String> {
                 i += 1;
                 wif = Some(args.get(i).ok_or("missing --wif")?.clone());
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            "--wif-file" => {
+                i += 1;
+                let p = args.get(i).ok_or("missing --wif-file")?;
+                if p.starts_with("--") {
+                    return Err("missing --wif-file".to_string());
+                }
+                wif_file = Some(p.clone());
+            }
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -514,16 +619,7 @@ fn cmd_sign_input(args: &[String]) -> Result<(), String> {
     if index >= tx.inputs.len() {
         return Err(format!("input index {} out of range", index));
     }
-    let mut wif_str = wif.ok_or("--wif is required")?;
-    let sk_res = SecretKey::from_wif(&wif_str);
-    unsafe {
-        for b in wif_str.as_bytes_mut() {
-            std::ptr::write_volatile(b, 0);
-        }
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-    wif_str.clear();
-    let sk = sk_res?;
+    let sk = load_cli_wif(wif, wif_file)?;
     match kind {
         SpendingKind::P2pkh => sign_p2pkh_input(&mut tx, index, &sk)?,
         SpendingKind::P2shP2wpkh => {
@@ -640,7 +736,7 @@ fn cmd_build_swap(args: &[String]) -> Result<(), String> {
                         .map_err(|_| "invalid --rate")?,
                 );
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -751,7 +847,7 @@ fn cmd_build_activate_feature(args: &[String]) -> Result<(), String> {
                         .map_err(|_| "invalid --rate")?,
                 );
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -787,6 +883,7 @@ fn cmd_build_activate_feature(args: &[String]) -> Result<(), String> {
 
 fn cmd_derive_address(args: &[String]) -> Result<(), String> {
     let mut wif: Option<String> = None;
+    let mut wif_file: Option<String> = None;
     let mut net_override: Option<Network> = None;
 
     let mut i = 0;
@@ -795,6 +892,14 @@ fn cmd_derive_address(args: &[String]) -> Result<(), String> {
             "--wif" => {
                 i += 1;
                 wif = Some(args.get(i).ok_or("missing --wif")?.clone());
+            }
+            "--wif-file" => {
+                i += 1;
+                let p = args.get(i).ok_or("missing --wif-file")?;
+                if p.starts_with("--") {
+                    return Err("missing --wif-file".to_string());
+                }
+                wif_file = Some(p.clone());
             }
             "--network" => {
                 i += 1;
@@ -811,21 +916,12 @@ fn cmd_derive_address(args: &[String]) -> Result<(), String> {
                     }
                 });
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
 
-    let mut wif_str = wif.ok_or("--wif is required")?;
-    let sk_res = SecretKey::from_wif(&wif_str);
-    unsafe {
-        for b in wif_str.as_bytes_mut() {
-            std::ptr::write_volatile(b, 0);
-        }
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-    wif_str.clear();
-    let sk = sk_res?;
+    let sk = load_cli_wif(wif, wif_file)?;
     if !sk.compressed {
         return Err(
             "derive-address requires a compressed WIF (SegWit requires compressed public keys)"
@@ -925,7 +1021,7 @@ fn cmd_build_send_to_many(args: &[String]) -> Result<(), String> {
             "--quantum-safe-hygiene" => {
                 hygiene_policy = QuantumHygienePolicy::StrictAtRest;
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -1008,7 +1104,7 @@ fn cmd_build_delegate(args: &[String], add: bool) -> Result<(), String> {
                     .parse()
                     .map_err(|_| "invalid --rate")?;
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -1144,7 +1240,7 @@ fn parse_managed_op(sub: &str, args: &[String]) -> Result<ManagedOpArgs, String>
                     .parse()
                     .map_err(|_| "invalid --rate")?;
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -1441,7 +1537,7 @@ fn cmd_build_send_nft(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|_| "invalid --rate")?;
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -1565,7 +1661,7 @@ fn cmd_build_set_nft_data(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|_| "invalid --rate")?;
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -1683,7 +1779,7 @@ fn compute_offchain_vote_digest_from_args(args: &[String]) -> Result<[u8; 32], S
                         .map_err(|_| "invalid --nonce u64")?,
                 );
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -1814,7 +1910,7 @@ fn parse_proposal_create_args(
                     .parse()
                     .map_err(|_| "invalid --rate u64")?;
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -1883,7 +1979,7 @@ fn parse_proposal_vote_args(
                     .parse()
                     .map_err(|_| "invalid --rate u64")?;
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -2052,7 +2148,7 @@ fn cmd_pq_keygen(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|_| "invalid --height u8")?;
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -2161,7 +2257,7 @@ fn cmd_pq_sign(args: &[String]) -> Result<(), String> {
             "--create-leaf-registry" => {
                 create_leaf_registry = true;
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -2223,7 +2319,7 @@ fn cmd_pq_verify(args: &[String]) -> Result<(), String> {
                 }
                 sig_hex = Some(s.clone());
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -2409,7 +2505,7 @@ fn build_pq_sign_claim_json(args: &[String]) -> Result<String, String> {
                 }
                 destination = Some(s.clone());
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -2533,7 +2629,7 @@ fn build_pq_verify_claim_json(args: &[String]) -> Result<String, String> {
                 }
                 sig_hex = Some(s.clone());
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -2633,7 +2729,7 @@ fn cmd_build_pq_recovery_bind(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|_| "invalid --min-relay-kvb u64")?;
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -2679,7 +2775,7 @@ fn cmd_audit_quantum(args: &[String]) -> Result<(), String> {
             other if i == 0 && !other.starts_with("--") => {
                 tx_hex = Some(other.to_string());
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -2746,7 +2842,7 @@ fn cmd_audit_wallet_quantum(args: &[String]) -> Result<(), String> {
                 i += 1;
                 format = args.get(i).ok_or("missing --format value")?.clone();
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -2781,7 +2877,7 @@ fn cmd_plan_wallet_migration(args: &[String]) -> Result<(), String> {
                 i += 1;
                 format = args.get(i).ok_or("missing --format value")?.clone();
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -2901,7 +2997,7 @@ fn build_ductor_anchor_json(args: &[String]) -> Result<String, String> {
             "--quantum-safe-hygiene" => {
                 quantum_hygiene = QuantumHygienePolicy::StrictAtRest;
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -3039,7 +3135,7 @@ fn verify_ductor_anchor_json(args: &[String]) -> Result<String, String> {
                 i += 1;
                 path_csv = Some(args.get(i).ok_or("missing --path")?.clone());
             }
-            other => return Err(format!("unknown flag '{}'", other)),
+            other => return Err(format_unknown_flag(other)),
         }
         i += 1;
     }
@@ -3197,7 +3293,10 @@ fn main() -> ExitCode {
             usage();
             Ok(())
         }
-        other => Err(format!("unknown subcommand '{}'", other)),
+        other => match other.split_once('=') {
+            Some((k, _)) => Err(format!("unknown subcommand '{}=<redacted>'", k)),
+            None => Err(format!("unknown subcommand '{}'", other)),
+        },
     };
     match res {
         Ok(()) => ExitCode::SUCCESS,
@@ -3239,6 +3338,81 @@ mod tests {
         .map(|x| x.to_string())
         .collect();
         assert!(cmd_build_send(&args).is_err(), "testnet recipient with mainnet change/WIF must refuse");
+
+        // Zero-argv @wif_file in --utxo, --wif-file / --wif @path on derive-address & sign-input,
+        // and --flag=SECRET redaction across unknown-flag errors.
+        let wif_path = std::env::temp_dir().join(format!(
+            "mc_tx_wif_file_{}_{}.key",
+            std::process::id(),
+            hex::encode(&[0x9a, 0xbc])
+        ));
+        std::fs::write(&wif_path, format!("  {}\n", wif)).unwrap();
+        let wif_path_s = wif_path.to_string_lossy().into_owned();
+
+        let parsed_at = parse_utxo_spec(&format!("{}:0:50000:p2wpkh:@{}", "33".repeat(32), wif_path_s))
+            .expect("parse --utxo with @wif_file");
+        assert_eq!(
+            parsed_at.secret_key.as_ref().unwrap().compressed_pubkey(),
+            sk.compressed_pubkey()
+        );
+
+        cmd_derive_address(&["--wif-file".into(), wif_path_s.clone()]).expect("--wif-file");
+        cmd_derive_address(&["--wif".into(), format!("@{wif_path_s}")]).expect("--wif @path");
+        assert!(
+            cmd_derive_address(&[
+                "--wif".into(),
+                wif.clone(),
+                "--wif-file".into(),
+                wif_path_s.clone()
+            ])
+            .is_err(),
+            "passing both --wif and --wif-file must fail closed"
+        );
+
+        // sign-input with --wif-file
+        let unsigned = build_class_c_tx(&BuildClassCRequest {
+            payload: OmniPayload::CloseCrowdsale { property_id: 2 },
+            recipient: None,
+            sender_inputs: vec![UtxoInput {
+                outpoint: OutPoint::from_display_hex(&"33".repeat(32), 0).unwrap(),
+                value_sats: 50_000,
+                kind: SpendingKind::P2wpkh,
+                secret_key: None,
+            }],
+            fee_inputs: vec![],
+            change_address: Address::p2wpkh_from_pubkey(&sk.compressed_pubkey(), Network::Regtest),
+            fee_rate_sat_vb: 5,
+            min_relay_fee_sat_kvb: 3_000,
+            reference_amount_sats: None,
+        })
+        .unwrap();
+        let unsigned_hex = hex::encode(&unsigned.tx.serialize());
+        cmd_sign_input(&[
+            "--tx".into(),
+            unsigned_hex,
+            "--index".into(),
+            "0".into(),
+            "--kind".into(),
+            "p2wpkh".into(),
+            "--sats".into(),
+            "50000".into(),
+            "--wif-file".into(),
+            wif_path_s,
+        ])
+        .expect("sign-input --wif-file");
+        let _ = std::fs::remove_file(&wif_path);
+
+        // --flag=SECRET must be redacted to --flag=<redacted> and never echo SECRET
+        let secret_val = "cTopSecretWifShouldNeverBeEchoed999";
+        for err in [
+            cmd_derive_address(&[format!("--wif={secret_val}")]).unwrap_err(),
+            cmd_sign_input(&[format!("--wif={secret_val}")]).unwrap_err(),
+            cmd_build_send(&[format!("--utxo={secret_val}")]).unwrap_err(),
+            cmd_derive_address(&[secret_val.to_string()]).unwrap_err(),
+        ] {
+            assert!(!err.contains(secret_val), "leaked secret in error: {err}");
+            assert!(err.contains("<redacted>"), "missing redaction marker: {err}");
+        }
     }
 
     #[test]

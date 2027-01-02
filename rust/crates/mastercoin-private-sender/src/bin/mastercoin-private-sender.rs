@@ -59,8 +59,11 @@ fn run(args: Vec<String>) -> SResult<()> {
             }
         }
         "pq-shielded-notes" => {
+            let include_dummy = rest.iter().any(|a| a == "--include-dummy");
             let w = Wallet::load(&PathBuf::from(req(rest, "--wallet")?))?;
-            for n in &w.notes { println!("asset={} amount={} leaf={} spent={}", n.asset, n.amount, n.leaf, n.spent); }
+            for line in format_wallet_notes(&w, include_dummy) {
+                println!("{line}");
+            }
         }
         "pq-shielded-sync" => {
             let path = PathBuf::from(req(rest, "--wallet")?);
@@ -135,11 +138,18 @@ fn run(args: Vec<String>) -> SResult<()> {
             print!("{out}");
         }
         _ => {
-            eprintln!("usage:\n  pq-shielded-keygen --network <signet|regtest|testnet> --wallet <path>\n  pq-shielded-receive --wallet <path> [--network <signet|regtest|testnet>]\n  pq-shielded-send (alias: send --private) --wallet <path> [--network <signet|regtest|testnet>] --asset 1 --amount <base units> \\\n    (--shield [--to <smsc1|tmsc1|rmsc1 v0/v1 address>] | --to <smsc1|tmsc1|rmsc1 v0/v1 address> | --unshield-to <pubkey33 hex>) \\\n    --utxos <file of txid:vout:satoshis lines> [--fee-rate <sat/vb>] [--out <packet>] [--out-tx <file>]\n  pq-shielded-sync --wallet <path> --wal <privatepool-wal-file>\n  pq-shielded-drain-exit --wallet <path> --asset 1 --unshield-to <pubkey33 hex> --utxos <file> [--fee-rate <sat/vb>] [--out-tx <file>]\n  pq-shielded-import-note --wallet <path> --packet <file>\n  pq-shielded-notes --wallet <path>\nMainnet is refused. The raw transaction is printed, never broadcast.");
+            eprintln!("usage:\n  pq-shielded-keygen --network <signet|regtest|testnet> --wallet <path>\n  pq-shielded-receive --wallet <path> [--network <signet|regtest|testnet>]\n  pq-shielded-send (alias: send --private) --wallet <path> [--network <signet|regtest|testnet>] --asset 1 --amount <base units> \\\n    (--shield [--to <smsc1|tmsc1|rmsc1 v0/v1 address>] | --to <smsc1|tmsc1|rmsc1 v0/v1 address> | --unshield-to <pubkey33 hex>) \\\n    --utxos <file of txid:vout:satoshis lines> [--fee-rate <sat/vb>] [--out <packet>] [--out-tx <file>]\n  pq-shielded-sync --wallet <path> --wal <privatepool-wal-file>\n  pq-shielded-drain-exit --wallet <path> --asset 1 --unshield-to <pubkey33 hex> --utxos <file> [--fee-rate <sat/vb>] [--out-tx <file>]\n  pq-shielded-import-note --wallet <path> --packet <file>\n  pq-shielded-notes --wallet <path> [--include-dummy]\nMainnet is refused. The raw transaction is printed, never broadcast.");
             exit(2);
         }
     }
     Ok(())
+}
+fn format_wallet_notes(w: &Wallet, include_dummy: bool) -> Vec<String> {
+    w.notes
+        .iter()
+        .filter(|n| include_dummy || n.amount > 0)
+        .map(|n| format!("asset={} amount={} leaf={} spent={}", n.asset, n.amount, n.leaf, n.spent))
+        .collect()
 }
 fn send(args: Vec<String>, via_alias: bool) -> SResult<()> {
     let rest = &args[1..];
@@ -474,6 +484,38 @@ mod tests {
                 "expected bad private address for {bad}, got: {err}"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pq_shielded_notes_skips_zero_amount_dummy_notes_unless_include_dummy() {
+        let dir = make_temp_dir("notes-filter");
+        let w_path = dir.join("alice.wallet");
+        let mut w = Wallet::generate(LedgerNetwork::Regtest);
+        let prep = w.prepare_shield(ASSET_MSC, 75_000_000, None).expect("shield");
+        w.apply_prepared(&prep);
+        // Shield creates 1 positive note (75_000_000) and 1 zero-amount dummy padding note.
+        assert_eq!(w.notes.len(), 2);
+        assert_eq!(w.notes.iter().filter(|n| n.amount == 0).count(), 1);
+        w.save(&w_path).unwrap();
+
+        let default_lines = format_wallet_notes(&w, false);
+        assert_eq!(default_lines.len(), 1);
+        assert!(default_lines[0].contains("amount=75000000"));
+
+        let all_lines = format_wallet_notes(&w, true);
+        assert_eq!(all_lines.len(), 2);
+        assert!(all_lines.iter().any(|l| l.contains("amount=0")));
+
+        run(s(&["pq-shielded-notes", "--wallet", w_path.to_str().unwrap()])).unwrap();
+        run(s(&[
+            "pq-shielded-notes",
+            "--wallet",
+            w_path.to_str().unwrap(),
+            "--include-dummy",
+        ]))
+        .unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
     }
