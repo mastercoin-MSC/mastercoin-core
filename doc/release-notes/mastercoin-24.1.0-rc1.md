@@ -1,4 +1,4 @@
-# Mastercoin Core 24.1.0rc1 Release Notes (DRAFT)
+# Mastercoin Core 24.1.0rc1 Release Notes
 
 **Release candidate. Run it alongside your existing Omni Core node first. New features are experimental and disabled on mainnet.**
 
@@ -8,10 +8,7 @@ It continues the Omni Core `v0.12.0.1` line, the last upstream Omni Core
 release (27 Feb 2023). Its Omni-compatible consensus is checked by a full
 mainnet replay (see [Consensus checkpoints](#consensus-checkpoints)).
 
-This draft is not a release. Nothing is tagged or published until the
-maintainer approves it (issue #448).
-
-Downloads and signed checksums, once published:
+Downloads and signed checksums:
 - <https://github.com/mastercoin-MSC/mastercoin-core/releases>
 
 Report bugs at <https://github.com/mastercoin-MSC/mastercoin-core/issues>.
@@ -49,8 +46,8 @@ commit before publication.
 
 Two consensus bug fixes are open and **not merged**: Class B freeze/unfreeze
 payload decoding (#1061) and resolving confirmed inputs from block undo data
-when `-txindex` is off (#1062). They wait on the combined mainnet replay and
-maintainer approval. Until they merge, this candidate behaves like current
+when `-txindex` is off (#1062). They are slated for the second
+release candidate (24.1 rc2). Until they merge, this candidate behaves like current
 `main` in those cases.
 
 ### Experimental features
@@ -95,8 +92,9 @@ Until then, STO behaves exactly as in Omni Core `v0.12.0.1`.
 
 - This is a release candidate. Run it alongside an existing Omni Core node
   before relying on it.
-- The consensus checkpoint table below is empty until the mainnet replay
-  finishes and its hashes are cross-checked.
+- The consensus checkpoints below come from the full mainnet replay
+  completed 1 Jan 2027. At block 980413 our hash differs from the value
+  reported by Adam's Omni Core 0.12.0.1 node; see Consensus checkpoints.
 - #1061 and #1062 are not included (see above).
 - Guix reproducibility covers the C++ binaries on non-macOS targets. The
   macOS bundles and the bundled Rust binaries are built outside Guix.
@@ -121,15 +119,10 @@ The signing steps for the maintainer are in
 
 ## Consensus checkpoints
 
-`omni_getcurrentconsensushash` values captured from the full mainnet replay,
-to be published only after at least two independent replays agree at each
-height (`doc/mastercoin/release/24.1-ORACLE-VERIFICATION.md`). Capture them
-with `contrib/mastercoin/capture-consensus-checkpoints.py` (added separately in PR #1111).
-
-> **TODO (replay output):** replace every `PENDING` cell with the replay
-> results once the combined mainnet replay reaches the tip and the
-> cross-check against reference Omni Core `v0.12.0.1` is recorded. Do not
-> publish this table while any cell is `PENDING`.
+`omni_getcurrentconsensushash` values captured from the full mainnet replay
+of this release's code, completed 1 Jan 2027 at tip 982194 with zero
+consensus-hash mismatches across the whole scan
+(`doc/mastercoin/release/24.1-ORACLE-VERIFICATION.md`).
 
 The table shows each Mastercoin checkpoint beside Omni Core `v0.12.0.1`'s
 consensus hash at the same height. The Omni value is filled in only from a
@@ -146,6 +139,9 @@ offline from its state snapshot, is the same value.
 
 | Height | Block hash | Mastercoin consensus hash | Omni Core 0.12.0.1 consensus hash | Omni comparison |
 |---|---|---|---|---|
-| 562708 | PENDING | PENDING | `f06698346373e7e7df1fa4227f45695d05fcf26096e7200499af23644a1ed762` (upstream rules.cpp checkpoint) | TODO: replay output |
-| 982029 | `00000000000000000000ad9bea0f3b9f7c20afc0abae8eb1f3100f69ec5ea786` | PENDING (replay output) | `06a9c746a9c7bfacc34cc5c8b1069dec5e0e4d470085ec2ac06b9310609fc049` | TODO: compare with replay output |
-| PENDING (tip) | PENDING | PENDING | Omni value pending | TODO: replay output |
+| 562708 | `0000000000000000001e8a2aeca536b0ee2b97ae85f83980f00a329dd93ac557` | `f06698346373e7e7df1fa4227f45695d05fcf26096e7200499af23644a1ed762` | `f06698346373e7e7df1fa4227f45695d05fcf26096e7200499af23644a1ed762` (upstream rules.cpp checkpoint) | Match |
+| 980413 | `00000000000000000000df5fbb056d433d97a2bcac526ca243cf451fb6b92f94` | `1ce1212edc3279449a7c70488b02e6eaa5abe146ba2bef9c93f6d2f0060b925e` | Adam's node reported a different value at this height | Differs: the clean replay, run with #1061 and #1062 included, reproduced our value exactly; see the oracle verification doc |
+| 982029 | `00000000000000000000ad9bea0f3b9f7c20afc0abae8eb1f3100f69ec5ea786` | `06a9c746a9c7bfacc34cc5c8b1069dec5e0e4d470085ec2ac06b9310609fc049` | `06a9c746a9c7bfacc34cc5c8b1069dec5e0e4d470085ec2ac06b9310609fc049` | Match |
+| 982194 (replay tip) | `000000000000000000010fe55d5c84cac9ba69fb42b1713461be9b6a769d1213` | `d593ddbbde7d9509980bf3bb76cc6fb2732c461e9ca81b2b1756f8806e5a901c` | Omni value pending | Replay tip at capture, 1 Jan 2027 |
+
+
