@@ -3,19 +3,22 @@
 //! Security & privacy invariants:
 //! - Fail-closed Tor isolation: `.onion` maker endpoints (and non-loopback clearnet makers)
 //!   require a configured local `--socks5` proxy; direct connections are permitted ONLY to
-//!   loopback (`127.0.0.1`, `[::1]`, `localhost`) to block browser-to-LAN SSRF and IP leakage.
+//!   literal numeric loopback (`127.0.0.1`, `[::1]`) — never `"localhost"` hostnames — to
+//!   block OS DNS leaks, DNS-rebinding, browser-to-LAN SSRF, and IP leakage.
 //! - Zero secret exposure: `GET /api/v1/swap/list` reads crash-safe `SwapJournal` records
 //!   and emits only public metadata & transaction IDs — private keys, view secrets, and
 //!   adaptor scalars never leave the backend.
 //! - Zero protocol fees: every live maker quote converted for Easy Exchange carries
 //!   `protocol_fee_bps == 0`.
 
-use std::net::{IpAddr, SocketAddr};
+use std::collections::HashSet;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use mastercoin_swap::daemon::{MakerQuote, SwapAssetMode, TakerSwapClient};
 use mastercoin_swap::easy_exchange::{compute_solo_l1_fee_sats, ExchangeCandidateQuote};
 use mastercoin_swap::journal::SwapJournal;
 use mastercoin_swap::monero_leg::MoneroNetwork;
+use mastercoin_swap::omni_leg::validate_timeout_ordering;
 use mastercoin_swap::pay_intent::PaymentRail;
 use mastercoin_swap::shielded_leg::shielded_asset_symbol;
 use mastercoin_swap::taproot_leg::TaprootNetwork;
@@ -25,6 +28,15 @@ use crate::DesktopConfig;
 
 /// Maximum live maker endpoints fetched per Easy Exchange quote request (bounds latency/fanout).
 pub const MAX_LIVE_MAKER_ENDPOINTS: usize = 8;
+
+/// Dust floor for BTC Taproot swap quotes (matches standard P2TR/P2WPKH economic floor).
+const MIN_BTC_SWAP_SATS: u64 = 546;
+/// Maximum CSV relative timelock value representable in BIP-68 16-bit block count.
+const MAX_CSV_REFUND_BLOCKS: u32 = 65_535;
+/// Minimum Monero confirmation floor enforced when checking maker CSV timeout ordering.
+const MIN_XMR_CONFS_FOR_QUOTE_CHECK: u64 = 10;
+/// Maximum allowed length for untrusted text fields returned in a live maker quote.
+const MAX_QUOTE_TEXT_LEN: usize = 256;
 
 /// Validated maker endpoint classification.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,17 +59,76 @@ fn is_valid_tor_v3_host(host: &str) -> bool {
 }
 
 fn is_loopback_host(host: &str) -> bool {
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
+    if host.starts_with('[') && host.ends_with(']') {
+        let inner = &host[1..host.len() - 1];
+        return inner
+            .parse::<Ipv6Addr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false);
     }
-    let trimmed = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-    trimmed
-        .parse::<IpAddr>()
+    if host.contains(':') {
+        return false;
+    }
+    host.parse::<Ipv4Addr>()
         .map(|ip| ip.is_loopback())
         .unwrap_or(false)
+}
+
+fn is_non_global_v4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || ip.is_documentation()
+        || octets[0] == 0
+        || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
+        || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
+        || octets[0] >= 240
+}
+
+fn is_forbidden_local_or_private_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    let stripped = lower.trim_end_matches('.');
+    if stripped == "localhost"
+        || stripped.ends_with(".localhost")
+        || stripped.ends_with(".local")
+        || stripped.ends_with(".internal")
+        || stripped.ends_with(".home.arpa")
+    {
+        return true;
+    }
+
+    if host.contains(':') {
+        if !(host.starts_with('[') && host.ends_with(']')) {
+            // Unbracketed IPv6 literal (or ambiguous colon-bearing host).
+            return true;
+        }
+        let inner = &host[1..host.len() - 1];
+        if let Ok(ip) = inner.parse::<Ipv6Addr>() {
+            let seg0 = ip.segments()[0];
+            if ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00
+                || (seg0 & 0xffc0) == 0xfe80
+            {
+                return true;
+            }
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                return is_non_global_v4(v4);
+            }
+        }
+        return false;
+    }
+
+    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        return is_non_global_v4(ip);
+    }
+
+    false
 }
 
 /// Validate a user-supplied maker `host:port` endpoint under Desktop's privacy & anti-SSRF policy.
@@ -114,6 +185,13 @@ pub fn validate_maker_endpoint(
             is_tor_v3: false,
             use_socks5: false,
         });
+    }
+
+    if is_forbidden_local_or_private_host(host) {
+        return Err(
+            "refusing non-loopback private/local maker_endpoint (SSRF & DNS-leak protection; use literal 127.0.0.1/[::1] for local daemons or Tor .onion)"
+                .to_string(),
+        );
     }
 
     // Non-loopback clearnet makers are only reachable when Tor SOCKS5 is configured so
@@ -285,6 +363,98 @@ impl LiveMakerQuoteCard {
     }
 }
 
+/// Validate untrusted live maker quote invariants against `cfg` before displaying or ranking.
+pub fn validate_live_maker_quote(quote: &MakerQuote, cfg: &DesktopConfig) -> Result<(), String> {
+    let btc_is_mainnet = matches!(quote.btc_network, TaprootNetwork::Mainnet);
+    let xmr_is_mainnet = matches!(quote.xmr_network, MoneroNetwork::Mainnet);
+    if btc_is_mainnet != xmr_is_mainnet {
+        return Err(format!(
+            "refusing mixed-network maker quote (btc_network={}, xmr_network={})",
+            btc_net_str(quote.btc_network),
+            xmr_net_str(quote.xmr_network),
+        ));
+    }
+
+    let cfg_net = cfg.network.to_ascii_lowercase();
+    let net_ok = match cfg_net.as_str() {
+        "mainnet" | "main" => btc_is_mainnet && xmr_is_mainnet,
+        "signet" => matches!(quote.btc_network, TaprootNetwork::Signet) && !xmr_is_mainnet,
+        "testnet" | "testnet3" | "testnet4" => {
+            matches!(quote.btc_network, TaprootNetwork::Testnet) && !xmr_is_mainnet
+        }
+        "regtest" => matches!(quote.btc_network, TaprootNetwork::Regtest) && !xmr_is_mainnet,
+        _ => !btc_is_mainnet && !xmr_is_mainnet,
+    };
+    if !net_ok {
+        return Err(format!(
+            "refusing maker quote network mismatch (desktop={}, quote_btc={}, quote_xmr={})",
+            cfg.network,
+            btc_net_str(quote.btc_network),
+            xmr_net_str(quote.xmr_network),
+        ));
+    }
+
+    if quote.btc_amount_sats < MIN_BTC_SWAP_SATS {
+        return Err(format!(
+            "refusing maker quote with btc_amount_sats={} below dust floor {MIN_BTC_SWAP_SATS}",
+            quote.btc_amount_sats
+        ));
+    }
+    if quote.xmr_amount_piconero == 0 {
+        return Err("refusing maker quote with zero xmr_amount_piconero".to_string());
+    }
+    if quote.csv_refund_blocks == 0 || quote.csv_refund_blocks > MAX_CSV_REFUND_BLOCKS {
+        return Err(format!(
+            "refusing maker quote with csv_refund_blocks={} outside 1..={MAX_CSV_REFUND_BLOCKS}",
+            quote.csv_refund_blocks
+        ));
+    }
+    validate_timeout_ordering(quote.csv_refund_blocks, MIN_XMR_CONFS_FOR_QUOTE_CHECK)
+        .map_err(|e| format!("refusing maker quote with unsafe CSV timeout window: {e}"))?;
+
+    match &quote.asset_mode {
+        SwapAssetMode::L1Btc => {}
+        SwapAssetMode::L1Omni {
+            property_id,
+            property_amount,
+        } => {
+            if *property_id == 0 || *property_amount == 0 {
+                return Err(
+                    "refusing maker quote with zero omni property_id or property_amount"
+                        .to_string(),
+                );
+            }
+        }
+        SwapAssetMode::ShieldedPool {
+            pool_addr,
+            shielded_amount,
+            refund_epoch_delta,
+            ..
+        } => {
+            if pool_addr.trim().is_empty()
+                || pool_addr.len() > MAX_QUOTE_TEXT_LEN
+                || pool_addr.bytes().any(|b| b < 0x20 || b == 0x7f)
+            {
+                return Err("refusing maker quote with invalid shielded pool_addr".to_string());
+            }
+            if *shielded_amount == 0 || *refund_epoch_delta == 0 {
+                return Err(
+                    "refusing maker quote with zero shielded_amount or refund_epoch_delta"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    if quote.context.len() > MAX_QUOTE_TEXT_LEN
+        || quote.context.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err("refusing maker quote with oversized or control-char context".to_string());
+    }
+
+    Ok(())
+}
+
 /// Fetch a live `GET /swap/quote` from a validated Maker endpoint.
 pub fn fetch_live_maker_quote(
     raw_endpoint: &str,
@@ -300,6 +470,7 @@ pub fn fetch_live_maker_quote(
     let quote = client
         .fetch_quote()
         .map_err(|e| format!("failed to fetch maker quote from {}: {e}", validated.endpoint))?;
+    validate_live_maker_quote(&quote, cfg)?;
     Ok(LiveMakerQuoteCard {
         maker_endpoint: validated.endpoint,
         tor_routed: validated.use_socks5,
@@ -326,6 +497,12 @@ pub fn fetch_exchange_candidates(
             "maker_endpoints count {} exceeds cap of {MAX_LIVE_MAKER_ENDPOINTS}",
             eps.len()
         ));
+    }
+    let mut seen = HashSet::with_capacity(eps.len());
+    for ep in &eps {
+        if !seen.insert(ep.to_ascii_lowercase()) {
+            return Err(format!("duplicate maker_endpoint refused: {ep}"));
+        }
     }
     let mut out = Vec::with_capacity(eps.len());
     for (idx, ep) in eps.into_iter().enumerate() {
@@ -356,7 +533,8 @@ pub fn handle_swap_list(cfg: &DesktopConfig) -> Result<String, String> {
         return Ok(r#"{"ok":true,"journal_configured":false,"swaps":[]}"#.to_string());
     };
     let journal = SwapJournal::open(dir).map_err(|e| format!("open swap journal: {e}"))?;
-    let recs = journal.list().map_err(|e| format!("list swap journal: {e}"))?;
+    let mut recs = journal.list().map_err(|e| format!("list swap journal: {e}"))?;
+    recs.sort_by_key(|r| r.swap_id);
     let mut items = Vec::with_capacity(recs.len());
     for r in &recs {
         items.push(format!(
