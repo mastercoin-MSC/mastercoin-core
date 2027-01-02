@@ -1,0 +1,88 @@
+name: Commerce & Wallet Web Tests
+
+on:
+  push:
+    branches:
+      - main
+      - maintained
+    paths:
+      - 'sdk/mastercoin-commerce-js/**'
+      - 'web/mastercoin-classifieds/**'
+      - 'web/mastercoin-pos/**'
+      - 'web/mastercoin-subscriptions/**'
+      - 'web/mastercoin-extension/**'
+      - 'web/mastercoin-wallet/**'
+      - 'contrib/mastercoin/wallet-commerce-bridge/**'
+      - '.github/workflows/commerce-web-tests.yml'
+  pull_request:
+    paths:
+      - 'sdk/mastercoin-commerce-js/**'
+      - 'web/mastercoin-classifieds/**'
+      - 'web/mastercoin-pos/**'
+      - 'web/mastercoin-subscriptions/**'
+      - 'web/mastercoin-extension/**'
+      - 'web/mastercoin-wallet/**'
+      - 'contrib/mastercoin/wallet-commerce-bridge/**'
+      - '.github/workflows/commerce-web-tests.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/maintained' && github.ref != 'refs/heads/main' }}
+
+jobs:
+  commerce-web-node-tests:
+    name: Commerce & Wallet Node Suites
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Show Node version
+        run: node --version
+
+      - name: Run Commerce & Wallet Node test suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          run_suite() {
+            local label="$1"
+            shift
+            if [ "$#" -gt 0 ]; then
+              echo "::group::${label} ($# file(s))"
+              for f in "$@"; do
+                echo "Running: node --test ${f}"
+              done
+              node --test "$@"
+              echo "::endgroup::"
+            fi
+          }
+
+          run_suite "Commerce JS SDK" sdk/mastercoin-commerce-js/test/*.mjs
+          run_suite "Classifieds Explorer" web/mastercoin-classifieds/tests/*.mjs
+          run_suite "Merchant POS" web/mastercoin-pos/tests/*.mjs
+          run_suite "Subscriptions" web/mastercoin-subscriptions/tests/*.mjs
+          run_suite "Browser Extension" web/mastercoin-extension/test/*_test.mjs
+          run_suite "PWA Wallet" web/mastercoin-wallet/test/*_test.mjs
+          run_suite "Wallet Commerce Bridge" contrib/mastercoin/wallet-commerce-bridge/*test*.mjs
+
+          for required in \
+            web/mastercoin-extension/test/extension_test.mjs \
+            web/mastercoin-wallet/test/signet_send_test.mjs \
+            sdk/mastercoin-commerce-js/test/commerce_sdk.test.mjs \
+            web/mastercoin-classifieds/tests/classifieds_engine.test.mjs \
+            web/mastercoin-pos/tests/pos_engine.test.mjs \
+            web/mastercoin-subscriptions/tests/subscriptions_engine.test.mjs; do
+            test -f "$required"
+          done
+
+      - name: Run codebase cohesion audit
+        run: python3 contrib/mastercoin/tools/audit_codebase_cohesion.py
