@@ -1,0 +1,377 @@
+//! Tests for Milestone #1216 Signet/Regtest BTC vault rehearsal,
+//! arbitrary-address seed-only recovery, BIP-125 RBF exit bumping,
+//! cooperative unshield, and cross-language golden vector parity.
+
+use mastercoin_shielded::exit_l1::is_standard_spendable_script;
+use mastercoin_shielded::force_exit::{
+    Outpoint, VaultDescriptor, VaultOuterForm, CLTV_INITIAL_DELAY, CPFP_ANCHOR_SATS,
+};
+use mastercoin_shielded::sha256::sha256;
+use mastercoin_shielded::signet_vault_drill::{
+    audit_drill_exit_tx, build_and_sign_cooperative_unshield, build_and_sign_drill_exit,
+    build_rbf_bumped_drill_exit, derive_drill_exit_preimage, derive_drill_holder_pubkey,
+    derive_drill_holder_secret, recover_rehearsal_vaults_to_address, DrillCandidateUtxo,
+    RehearsalVaultDescriptor, SignetDrillError, DRILL_EXIT_SEQUENCE, SIGNET_REHEARSAL_CLTV_DELAY,
+};
+use mastercoin_tx::{bip143_p2wsh_sighash, verify_ecdsa_der, SecretKey};
+use mastercoin_wire::address::{Address, Network};
+use mastercoin_wire::hex;
+
+const SIGNET_HEIGHT: u32 = 337_812;
+
+fn op_secrets() -> [[u8; 32]; 3] {
+    [
+        sha256(b"milestone-1216-op-1"),
+        sha256(b"milestone-1216-op-2"),
+        sha256(b"milestone-1216-op-3"),
+    ]
+}
+
+fn op_pubkeys(net: Network) -> [[u8; 33]; 3] {
+    let secs = op_secrets();
+    [
+        SecretKey::from_bytes(secs[0], net).unwrap().compressed_pubkey(),
+        SecretKey::from_bytes(secs[1], net).unwrap().compressed_pubkey(),
+        SecretKey::from_bytes(secs[2], net).unwrap().compressed_pubkey(),
+    ]
+}
+
+#[test]
+fn mainnet_is_strictly_refused_across_descriptor_and_recovery() {
+    let seed = [0x11u8; 32];
+    let holder_pk = derive_drill_holder_pubkey(&seed, 0);
+    let preimage_hash = sha256(&derive_drill_exit_preimage(&seed, 0));
+    let quorum = op_pubkeys(Network::Testnet);
+
+    let err = RehearsalVaultDescriptor::new(
+        Network::Mainnet,
+        10_000,
+        holder_pk,
+        quorum,
+        SIGNET_HEIGHT,
+        SIGNET_REHEARSAL_CLTV_DELAY,
+        preimage_hash,
+    )
+    .unwrap_err();
+    assert_eq!(err, SignetDrillError::MainnetForbidden);
+
+    let rec_err = recover_rehearsal_vaults_to_address(
+        &seed,
+        &quorum,
+        &[],
+        4,
+        &[SIGNET_REHEARSAL_CLTV_DELAY],
+        Network::Mainnet,
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(rec_err, SignetDrillError::MainnetForbidden);
+}
+
+#[test]
+fn witness_script_matches_production_vault_descriptor_byte_for_byte() {
+    let seed = [0x22u8; 32];
+    let holder_pk = derive_drill_holder_pubkey(&seed, 3);
+    let preimage_hash = sha256(&derive_drill_exit_preimage(&seed, 3));
+    let quorum = op_pubkeys(Network::Testnet);
+
+    let prod = VaultDescriptor::new(
+        VaultOuterForm::P2wsh,
+        100_000,
+        holder_pk,
+        quorum,
+        SIGNET_HEIGHT,
+        preimage_hash,
+    )
+    .unwrap();
+    let rehearsal = RehearsalVaultDescriptor::new(
+        Network::Testnet,
+        100_000,
+        holder_pk,
+        quorum,
+        SIGNET_HEIGHT,
+        CLTV_INITIAL_DELAY,
+        preimage_hash,
+    )
+    .unwrap();
+
+    assert_eq!(rehearsal.cltv_height(), prod.cltv_height());
+    assert_eq!(rehearsal.witness_script(), prod.witness_script());
+    assert_eq!(rehearsal.script_pubkey(), prod.script_pubkey().unwrap());
+}
+
+#[test]
+fn seed_only_recovery_to_arbitrary_p2wpkh_and_p2tr_addresses_and_rbf_bump() {
+    let seed = [0x42u8; 32];
+    let quorum = op_pubkeys(Network::Testnet);
+    let idx = 5u32;
+    let holder_pk = derive_drill_holder_pubkey(&seed, idx);
+    let preimage_hash = sha256(&derive_drill_exit_preimage(&seed, idx));
+    let vault = RehearsalVaultDescriptor::new(
+        Network::Testnet,
+        100_000,
+        holder_pk,
+        quorum,
+        SIGNET_HEIGHT,
+        SIGNET_REHEARSAL_CLTV_DELAY,
+        preimage_hash,
+    )
+    .unwrap();
+
+    let outpoint = Outpoint {
+        tx_hash: [0xAB; 32],
+        vout: 1,
+    };
+    let utxos = vec![DrillCandidateUtxo {
+        outpoint,
+        value_sats: 100_000,
+        script_pubkey: vault.script_pubkey(),
+        funding_height: SIGNET_HEIGHT,
+    }];
+
+    // Arbitrary external P2WPKH destination (`tb1q...`).
+    let ext_p2wpkh = Address::p2wpkh_from_pubkey(
+        &SecretKey::from_bytes(sha256(b"external-p2wpkh"), Network::Testnet)
+            .unwrap()
+            .compressed_pubkey(),
+        Network::Testnet,
+    );
+    // Arbitrary external Taproot P2TR destination (`tb1p...`).
+    let ext_p2tr = Address::p2tr_from_xonly(&[0x77u8; 32], Network::Testnet);
+    assert!(ext_p2tr.encode().starts_with("tb1p"));
+    assert!(is_standard_spendable_script(&ext_p2tr.script_pubkey()));
+
+    for dest in [&ext_p2wpkh, &ext_p2tr] {
+        let recovered = recover_rehearsal_vaults_to_address(
+            &seed,
+            &quorum,
+            &utxos,
+            10,
+            &[SIGNET_REHEARSAL_CLTV_DELAY, CLTV_INITIAL_DELAY],
+            Network::Testnet,
+            Some(dest),
+            Some(&ext_p2wpkh),
+        )
+        .unwrap();
+        assert_eq!(recovered.len(), 1);
+        let rec = &recovered[0];
+        assert_eq!(rec.index, idx);
+        assert_eq!(rec.cltv_delay_blocks, SIGNET_REHEARSAL_CLTV_DELAY);
+        assert_eq!(rec.payout_address, *dest);
+
+        let holder_sec = rec.holder_secret(&seed);
+        let at_height = vault.cltv_height();
+        let initial = build_and_sign_drill_exit(rec, &holder_sec, 1, at_height).unwrap();
+        assert_eq!(initial.sequence, DRILL_EXIT_SEQUENCE);
+        assert_eq!(initial.locktime, vault.cltv_height());
+        assert_eq!(initial.anchor_sats, CPFP_ANCHOR_SATS);
+        assert_eq!(initial.payout_address, dest.encode());
+        audit_drill_exit_tx(&initial.raw, rec).unwrap();
+
+        // Non-increasing RBF fee rate must fail closed.
+        assert_eq!(
+            build_rbf_bumped_drill_exit(rec, &holder_sec, &initial, 1, at_height).unwrap_err(),
+            SignetDrillError::RbfFeeNotIncreased
+        );
+
+        // Strictly higher fee rate produces audited RBF replacement with new txid.
+        let bumped = build_rbf_bumped_drill_exit(rec, &holder_sec, &initial, 5, at_height).unwrap();
+        assert!(bumped.fee_sats > initial.fee_sats);
+        assert_eq!(bumped.payout_sats, initial.payout_sats - (bumped.fee_sats - initial.fee_sats));
+        assert_ne!(bumped.txid_hex, initial.txid_hex);
+        assert_eq!(bumped.sequence, DRILL_EXIT_SEQUENCE);
+        audit_drill_exit_tx(&bumped.raw, rec).unwrap();
+    }
+}
+
+#[test]
+fn cooperative_unshield_to_arbitrary_external_address_verifies_all_three_sigs() {
+    let seed = [0x55u8; 32];
+    let holder_sec = derive_drill_holder_secret(&seed, 0);
+    let holder_pk = derive_drill_holder_pubkey(&seed, 0);
+    let preimage_hash = sha256(&derive_drill_exit_preimage(&seed, 0));
+    let op_secs = op_secrets();
+    let quorum = op_pubkeys(Network::Testnet);
+
+    let vault = RehearsalVaultDescriptor::new(
+        Network::Testnet,
+        100_000,
+        holder_pk,
+        quorum,
+        SIGNET_HEIGHT,
+        SIGNET_REHEARSAL_CLTV_DELAY,
+        preimage_hash,
+    )
+    .unwrap();
+    let outpoint = Outpoint {
+        tx_hash: [0xCD; 32],
+        vout: 0,
+    };
+    let ext_p2tr = Address::p2tr_from_xonly(&[0x33u8; 32], Network::Testnet);
+
+    // Wrong operator order fails closed.
+    assert_eq!(
+        build_and_sign_cooperative_unshield(
+            &vault,
+            outpoint,
+            &holder_sec,
+            (2, &op_secs[2]),
+            (0, &op_secs[0]),
+            &ext_p2tr,
+            500,
+        )
+        .unwrap_err(),
+        SignetDrillError::DuplicateOperator
+    );
+
+    let spent = build_and_sign_cooperative_unshield(
+        &vault,
+        outpoint,
+        &holder_sec,
+        (0, &op_secs[0]),
+        (2, &op_secs[2]),
+        &ext_p2tr,
+        500,
+    )
+    .unwrap();
+    assert_eq!(spent.payout_sats, 99_500);
+    assert_eq!(spent.payout_address, ext_p2tr.encode());
+    let w = &spent.tx.inputs[0].witness;
+    assert_eq!(w.len(), 6);
+    assert!(w[0].is_empty(), "BIP-147 NULLDUMMY");
+    assert_eq!(w[4], vec![0x01], "MINIMALIF OP_IF selector");
+    assert_eq!(w[5], vault.witness_script());
+
+    let sighash = bip143_p2wsh_sighash(&spent.tx, 0, &vault.witness_script(), 100_000).unwrap();
+    assert!(verify_ecdsa_der(&quorum[0], &sighash, &w[1][..w[1].len() - 1]).unwrap());
+    assert!(verify_ecdsa_der(&quorum[2], &sighash, &w[2][..w[2].len() - 1]).unwrap());
+    assert!(verify_ecdsa_der(&holder_pk, &sighash, &w[3][..w[3].len() - 1]).unwrap());
+}
+
+#[test]
+fn negative_rejects_mainnet_payout_addr_immature_cltv_dust_fee_and_tampered_witness() {
+    let seed = [0x66u8; 32];
+    let quorum = op_pubkeys(Network::Testnet);
+    let holder_pk = derive_drill_holder_pubkey(&seed, 0);
+    let preimage_hash = sha256(&derive_drill_exit_preimage(&seed, 0));
+    let vault = RehearsalVaultDescriptor::new(
+        Network::Testnet,
+        10_000,
+        holder_pk,
+        quorum,
+        SIGNET_HEIGHT,
+        SIGNET_REHEARSAL_CLTV_DELAY,
+        preimage_hash,
+    )
+    .unwrap();
+    let outpoint = Outpoint {
+        tx_hash: [0xEE; 32],
+        vout: 0,
+    };
+    let utxos = vec![DrillCandidateUtxo {
+        outpoint,
+        value_sats: 10_000,
+        script_pubkey: vault.script_pubkey(),
+        funding_height: SIGNET_HEIGHT,
+    }];
+
+    // Mainnet destination address must be refused on Signet recovery.
+    let mainnet_dest = Address::p2wpkh_from_pubkey(&holder_pk, Network::Mainnet);
+    assert_eq!(
+        recover_rehearsal_vaults_to_address(
+            &seed,
+            &quorum,
+            &utxos,
+            1,
+            &[SIGNET_REHEARSAL_CLTV_DELAY],
+            Network::Testnet,
+            Some(&mainnet_dest),
+            None,
+        )
+        .unwrap_err(),
+        SignetDrillError::MainnetForbidden
+    );
+
+    let rec = recover_rehearsal_vaults_to_address(
+        &seed,
+        &quorum,
+        &utxos,
+        1,
+        &[SIGNET_REHEARSAL_CLTV_DELAY],
+        Network::Testnet,
+        None,
+        None,
+    )
+    .unwrap()
+    .pop()
+    .unwrap();
+    let holder_sec = rec.holder_secret(&seed);
+
+    // Immature CLTV rejected.
+    assert_eq!(
+        build_and_sign_drill_exit(&rec, &holder_sec, 1, vault.cltv_height() - 1).unwrap_err(),
+        SignetDrillError::CltvNotMature
+    );
+
+    // Fee rate eating below MIN_PAYOUT_SATS (5,460) rejected on 10,000-sat vault.
+    assert!(matches!(
+        build_and_sign_drill_exit(&rec, &holder_sec, 20, vault.cltv_height()).unwrap_err(),
+        SignetDrillError::FeeEatsPayoutFloor { .. }
+    ));
+
+    // Tampered witness rejected by audit.
+    let mut good = build_and_sign_drill_exit(&rec, &holder_sec, 1, vault.cltv_height()).unwrap();
+    good.tx.inputs[0].witness[1][0] ^= 0x01;
+    let tampered_raw = good.tx.serialize();
+    assert_eq!(
+        audit_drill_exit_tx(&tampered_raw, &rec).unwrap_err(),
+        SignetDrillError::BadPreimage
+    );
+
+    // Ruling-5 check rejects mutated witness_script.
+    let mut bad_ws = vault.witness_script();
+    bad_ws[0] = 0x64;
+    assert!(matches!(
+        vault.verify_ruling5_and_script(&vault.script_pubkey(), &bad_ws),
+        Err(SignetDrillError::AuditMismatch(_))
+    ));
+}
+
+#[test]
+fn golden_cross_language_vector_for_web_exit_lab() {
+    // Deterministic vector shared bit-for-bit with `web/mastercoin-btc-exit/test/exit_lab_test.mjs`.
+    let seed = [0x11u8; 32];
+    let index = 0u32;
+    let quorum = op_pubkeys(Network::Testnet);
+    let holder_pk = derive_drill_holder_pubkey(&seed, index);
+    let preimage = derive_drill_exit_preimage(&seed, index);
+    let preimage_hash = sha256(&preimage);
+    let vault = RehearsalVaultDescriptor::new(
+        Network::Testnet,
+        10_000,
+        holder_pk,
+        quorum,
+        SIGNET_HEIGHT,
+        SIGNET_REHEARSAL_CLTV_DELAY,
+        preimage_hash,
+    )
+    .unwrap();
+    let ws = vault.witness_script();
+    let addr = vault.p2wsh_address().encode();
+    println!(
+        "GOLDEN_VECTOR holder_pk={} op1={} op2={} op3={} preimage_hash={} ws_len={} ws_hex={} p2wsh_addr={} cltv_height={}",
+        hex::encode(&holder_pk),
+        hex::encode(&quorum[0]),
+        hex::encode(&quorum[1]),
+        hex::encode(&quorum[2]),
+        hex::encode(&preimage_hash),
+        ws.len(),
+        hex::encode(&ws),
+        addr,
+        vault.cltv_height(),
+    );
+    assert!(addr.starts_with("tb1q"));
+    assert_eq!(ws.len(), 219);
+    assert_eq!(vault.cltv_height(), 337_818);
+}
