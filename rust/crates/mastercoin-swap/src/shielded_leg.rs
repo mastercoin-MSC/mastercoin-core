@@ -271,12 +271,11 @@ impl SwapLeg for ShieldedPoolLeg {
                 snap.status
             )));
         }
-        if snap.current_epoch >= snap.refund_epoch {
-            return Err(SwapError::InvalidState(format!(
-                "shielded swap lock expired at epoch {} (current={})",
-                snap.refund_epoch, snap.current_epoch
-            )));
-        }
+        ensure_safe_shielded_claim_window(
+            snap.current_epoch,
+            snap.refund_epoch,
+            MIN_SHIELDED_CLAIM_MARGIN_EPOCHS,
+        )?;
         if snap.t_secp != self.t_secp || snap.lock.t_secp != self.t_secp {
             return Err(SwapError::InvalidProof(
                 "shielded swap lock t_secp does not match expected adaptor point".into(),
@@ -716,4 +715,54 @@ fn parse_pool_ring_points(json: &str) -> Result<Vec<(ShieldedPoint, ShieldedPoin
         cursor = &after_p[p_end + 1..];
     }
     Ok(out)
+}
+
+/// Minimum number of epochs that must remain before `refund_epoch` when verifying a
+/// shielded swap lock, preventing a race where the maker refunds before the taker's
+/// claim is included.
+pub const MIN_SHIELDED_CLAIM_MARGIN_EPOCHS: u32 = 2;
+
+/// Fail closed if fewer than `min_margin_epochs` remain before `refund_epoch`
+/// (i.e. `current_epoch >= refund_epoch` or `refund_epoch - current_epoch < margin`).
+pub fn ensure_safe_shielded_claim_window(
+    current_epoch: u32,
+    refund_epoch: u32,
+    min_margin_epochs: u32,
+) -> Result<(), SwapError> {
+    let margin = min_margin_epochs.max(1);
+    if current_epoch >= refund_epoch || refund_epoch - current_epoch < margin {
+        return Err(SwapError::InvalidState(format!(
+            "shielded swap lock too close to refund_epoch {} (current={}, min_margin={})",
+            refund_epoch, current_epoch, margin
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_shielded_claim_epoch_safety_margin() {
+        // Inside margin: only 1 epoch left (< MIN_SHIELDED_CLAIM_MARGIN_EPOCHS = 2) -> reject
+        assert!(matches!(
+            ensure_safe_shielded_claim_window(9, 10, MIN_SHIELDED_CLAIM_MARGIN_EPOCHS),
+            Err(SwapError::InvalidState(_))
+        ));
+        // Already expired -> reject
+        assert!(matches!(
+            ensure_safe_shielded_claim_window(10, 10, MIN_SHIELDED_CLAIM_MARGIN_EPOCHS),
+            Err(SwapError::InvalidState(_))
+        ));
+        // Overflow safety at u32::MAX (1 epoch left) -> reject
+        assert!(matches!(
+            ensure_safe_shielded_claim_window(u32::MAX - 1, u32::MAX, MIN_SHIELDED_CLAIM_MARGIN_EPOCHS),
+            Err(SwapError::InvalidState(_))
+        ));
+        // Exact boundary: 2 epochs left (== MIN_SHIELDED_CLAIM_MARGIN_EPOCHS) -> ok
+        assert!(ensure_safe_shielded_claim_window(8, 10, MIN_SHIELDED_CLAIM_MARGIN_EPOCHS).is_ok());
+        // Plenty of margin -> ok
+        assert!(ensure_safe_shielded_claim_window(0, 2, MIN_SHIELDED_CLAIM_MARGIN_EPOCHS).is_ok());
+    }
 }

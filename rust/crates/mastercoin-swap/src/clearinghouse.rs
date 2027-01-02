@@ -36,6 +36,10 @@ use crate::secp340::{bip340_sign, bip340_verify, mul_g_ct, Scalar};
 use crate::swap_leg::SwapError;
 
 pub const MAX_BOOK_QUOTES: usize = 4096;
+/// Maximum number of active quotes a single maker pubkey may hold in the orderbook.
+pub const MAX_QUOTES_PER_MAKER: usize = 32;
+/// Maximum allowed quote TTL from `now_unix` (7 days), preventing `u64::MAX` / immortal quote DoS.
+pub const MAX_QUOTE_TTL_SECS: u64 = 7 * 24 * 3600;
 pub const MAX_CLEARING_TICKETS: usize = 1024;
 pub const MAX_HTTP_HEADER_BYTES: usize = 16_384;
 pub const MAX_HTTP_BODY_BYTES: usize = 128_000;
@@ -329,13 +333,21 @@ impl SignedMakerQuote {
         Ok(())
     }
 
-    /// Verify quote signature, bounds, zero-fee invariant, and expiry against `now_unix`.
+    /// Verify quote signature, bounds, zero-fee invariant, expiry, and TTL cap against `now_unix`.
     pub fn verify(&self, now_unix: u64) -> Result<(), SwapError> {
         self.verify_structural()?;
         if now_unix > self.valid_until_unix {
             return Err(SwapError::InvalidState(format!(
                 "RFQ quote expired at {} (now={now_unix})",
                 self.valid_until_unix
+            )));
+        }
+        if self.valid_until_unix == u64::MAX
+            || self.valid_until_unix > now_unix.saturating_add(MAX_QUOTE_TTL_SECS)
+        {
+            return Err(SwapError::InvalidProof(format!(
+                "RFQ quote TTL exceeds maximum {}s (valid_until_unix={}, now={now_unix})",
+                MAX_QUOTE_TTL_SECS, self.valid_until_unix
             )));
         }
         Ok(())
@@ -531,6 +543,16 @@ impl ClearinghouseOrderbook {
         self.prune_expired(now_unix);
         if self.quotes.contains_key(&quote.quote_id) {
             return Err(SwapError::InvalidState("duplicate RFQ quote_id".into()));
+        }
+        let maker_count = self
+            .quotes
+            .values()
+            .filter(|q| q.maker_xonly == quote.maker_xonly)
+            .count();
+        if maker_count >= MAX_QUOTES_PER_MAKER {
+            return Err(SwapError::InvalidState(format!(
+                "per-maker RFQ quote limit ({MAX_QUOTES_PER_MAKER}) reached"
+            )));
         }
         if self.quotes.len() >= MAX_BOOK_QUOTES {
             return Err(SwapError::InvalidState(
@@ -1378,4 +1400,110 @@ fn parse_json_hex64(json: &str, key: &str) -> Result<[u8; 64], SwapError> {
         return Err(SwapError::Rpc(format!("'{key}' must be 64 bytes")));
     }
     Ok(v.try_into().unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_clearinghouse_rejects_excessive_ttl_and_enforces_per_maker_cap() {
+        let now = 1_750_000_000u64;
+        let maker_sk = Scalar::from_be_bytes_mod_n(&sha256(b"ch-ac2-maker"));
+        let other_maker_sk = Scalar::from_be_bytes_mod_n(&sha256(b"ch-ac2-other-maker"));
+        let btc = AssetRef::new(RailKind::BitcoinTaproot, "mainnet", "BTC");
+        let xmr = AssetRef::new(RailKind::Monero, "mainnet", "XMR");
+
+        let mut book = ClearinghouseOrderbook::new();
+
+        // u64::MAX TTL must be rejected
+        let q_max = SignedMakerQuote::sign(
+            maker_sk,
+            "http://127.0.0.1:9999",
+            btc.clone(),
+            xmr.clone(),
+            10_000,
+            1_000_000,
+            1,
+            1,
+            500,
+            u64::MAX,
+        )
+        .unwrap();
+        assert!(matches!(
+            book.insert_quote(q_max, now),
+            Err(SwapError::InvalidProof(_))
+        ));
+
+        // TTL > MAX_QUOTE_TTL_SECS must be rejected
+        let q_too_long = SignedMakerQuote::sign(
+            maker_sk,
+            "http://127.0.0.1:9999",
+            btc.clone(),
+            xmr.clone(),
+            10_000,
+            1_000_000,
+            1,
+            1,
+            500,
+            now + MAX_QUOTE_TTL_SECS + 1,
+        )
+        .unwrap();
+        assert!(matches!(
+            book.insert_quote(q_too_long, now),
+            Err(SwapError::InvalidProof(_))
+        ));
+
+        // Per-maker cap: up to MAX_QUOTES_PER_MAKER succeed, next fails
+        for i in 0..MAX_QUOTES_PER_MAKER {
+            let q = SignedMakerQuote::sign(
+                maker_sk,
+                format!("http://127.0.0.1:{}", 10_000 + i),
+                btc.clone(),
+                xmr.clone(),
+                10_000,
+                1_000_000,
+                1,
+                1,
+                500,
+                now + 3600,
+            )
+            .unwrap();
+            book.insert_quote(q, now).unwrap();
+        }
+        let q_overflow = SignedMakerQuote::sign(
+            maker_sk,
+            "http://127.0.0.1:19999",
+            btc.clone(),
+            xmr.clone(),
+            10_000,
+            1_000_000,
+            1,
+            1,
+            500,
+            now + 3600,
+        )
+        .unwrap();
+        assert!(matches!(
+            book.insert_quote(q_overflow, now),
+            Err(SwapError::InvalidState(_))
+        ));
+
+        // A different maker can still insert quotes
+        let q_other = SignedMakerQuote::sign(
+            other_maker_sk,
+            "http://127.0.0.1:20000",
+            btc,
+            xmr,
+            10_000,
+            1_000_000,
+            1,
+            1,
+            500,
+            now + 3600,
+        )
+        .unwrap();
+        book.insert_quote(q_other, now).unwrap();
+        assert_eq!(book.quote_count(), MAX_QUOTES_PER_MAKER + 1);
+    }
 }

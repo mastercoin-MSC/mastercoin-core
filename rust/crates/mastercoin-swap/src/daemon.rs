@@ -992,6 +992,17 @@ impl Drop for MakerSwapRecord {
     }
 }
 
+fn is_expired_unfunded(r: &MakerSwapRecord) -> bool {
+    !r.claimed
+        && !r.shielded_lock_in_progress
+        && !r.btc_fund_in_progress
+        && !r.btc_funding_broadcast
+        && r.shielded_swap_id.is_none()
+        && r.btc_funding_txid.is_none()
+        && r.xmr_lock_txid.is_none()
+        && r.created_at.elapsed() >= PROPOSAL_UNFUNDED_TTL
+}
+
 /// Shared state for a running `MakerSwapServer`.
 pub struct MakerSwapState {
     pub config: MakerConfig,
@@ -1160,14 +1171,40 @@ impl MakerSwapState {
         {
             return false;
         }
-        // 742-F3: hard cap, fail closed. Unauthenticated propose floods
-        // must never grow this registry (or maker RAM) without bound.
+        // 742-F3: hard cap, fail closed. Evict expired unfunded proposals first
+        // so unauthenticated propose floods cannot permanently exhaust the registry.
+        if self.used_maker_xmr_spend_pks.len() >= MAX_USED_MAKER_SPEND_PKS {
+            self.evict_expired_unfunded_spend_pks();
+        }
         if self.used_maker_xmr_spend_pks.len() >= MAX_USED_MAKER_SPEND_PKS {
             return false;
         }
         self.used_maker_xmr_spend_pks
             .insert(*maker_xmr_spend_pk, *swap_id);
         true
+    }
+
+    /// Reclaim expired unfunded proposal entries from `records`, `used_maker_xmr_spend_pks`,
+    /// and `used_proposal_commitments` so unauthenticated `POST /swap/propose` floods cannot
+    /// permanently exhaust `MAX_USED_MAKER_SPEND_PKS`. Funded, in-progress, or claimed swaps
+    /// are never evicted (preserving CP-10a spend-share non-reuse).
+    pub fn evict_expired_unfunded_spend_pks(&mut self) -> usize {
+        let expired_ids: Vec<[u8; 32]> = self
+            .records
+            .iter()
+            .filter(|(_, r)| is_expired_unfunded(r))
+            .map(|(k, _)| *k)
+            .collect();
+        let mut evicted = 0usize;
+        for id in expired_ids {
+            if let Some(rec) = self.records.remove(&id) {
+                self.used_maker_xmr_spend_pks.remove(&rec.maker_xmr_spend_pk);
+                let commitment = compute_swap_id(&rec.t_secp, &rec.t_ed, &rec.claim_sighash);
+                self.used_proposal_commitments.remove(&commitment);
+                evicted += 1;
+            }
+        }
+        evicted
     }
 
     /// Number of ever-used maker spend-share points currently registered
@@ -1235,19 +1272,15 @@ impl MakerSwapState {
         if let Some(expired_unfunded_id) = self
             .records
             .iter()
-            .filter(|(_, r)| {
-                !r.claimed
-                    && !r.shielded_lock_in_progress
-                    && !r.btc_fund_in_progress
-                    && r.shielded_swap_id.is_none()
-                    && r.btc_funding_txid.is_none()
-                    && r.xmr_lock_txid.is_none()
-                    && r.created_at.elapsed() >= PROPOSAL_UNFUNDED_TTL
-            })
+            .filter(|(_, r)| is_expired_unfunded(r))
             .min_by_key(|(_, r)| r.created_seq)
             .map(|(k, _)| *k)
         {
-            self.records.remove(&expired_unfunded_id);
+            if let Some(rec) = self.records.remove(&expired_unfunded_id) {
+                self.used_maker_xmr_spend_pks.remove(&rec.maker_xmr_spend_pk);
+                let commitment = compute_swap_id(&rec.t_secp, &rec.t_ed, &rec.claim_sighash);
+                self.used_proposal_commitments.remove(&commitment);
+            }
             return true;
         }
         false
@@ -2036,7 +2069,7 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
 
         // Snapshot context and check duplicate BEFORE releasing lock for heavy DLEQ verification
         let (context_bytes, maker_xmr_spend_pk, mut maker_share_le) = {
-            let st = state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
             if st.records.contains_key(&swap_id)
                 || st.used_proposal_commitments.contains(&proposal_commitment)
             {
@@ -2044,8 +2077,11 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
                 return;
             }
             if st.used_spend_pk_registry_full() {
-                write_error(stream, "503 Service Unavailable", "maker spend-share registry capacity reached");
-                return;
+                st.evict_expired_unfunded_spend_pks();
+                if st.used_spend_pk_registry_full() {
+                    write_error(stream, "503 Service Unavailable", "maker spend-share registry capacity reached");
+                    return;
+                }
             }
             (
                 st.config.context.as_bytes().to_vec(),
@@ -2113,9 +2149,12 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
             return;
         }
         if st.used_spend_pk_registry_full() {
-            zeroize_bytes(&mut maker_share_le);
-            write_error(stream, "503 Service Unavailable", "maker spend-share registry capacity reached");
-            return;
+            st.evict_expired_unfunded_spend_pks();
+            if st.used_spend_pk_registry_full() {
+                zeroize_bytes(&mut maker_share_le);
+                write_error(stream, "503 Service Unavailable", "maker spend-share registry capacity reached");
+                return;
+            }
         }
         if !st.ensure_capacity() {
             zeroize_bytes(&mut maker_share_le);
@@ -6222,5 +6261,105 @@ mod auth_gate_tests {
         assert!(!bind_addr_is_loopback("0.0.0.0:0"));
         assert!(!bind_addr_is_loopback("192.168.1.5:18800"));
         assert!(!bind_addr_is_loopback("maker.example:18800"));
+    }
+
+    #[test]
+    fn expired_unfunded_proposals_evict_from_spend_pk_registry_while_funded_stay_pinned() {
+        let cfg = MakerConfig {
+            internal_sk: Scalar::from_be_bytes_mod_n(&sha256(b"ac2-test-internal")),
+            refund_xonly: mul_g_ct(Scalar::from_be_bytes_mod_n(&sha256(b"ac2-test-refund")))
+                .x_only_bytes(),
+            xmr_view_pk: [0x11u8; 32],
+            xmr_lock_view_sk_le: None,
+            btc_network: TaprootNetwork::Regtest,
+            xmr_network: MoneroNetwork::Stagenet,
+            btc_amount_sats: 100_000,
+            xmr_amount_piconero: 1_000_000_000_000,
+            csv_refund_blocks: 144,
+            context: "ac2-test".to_string(),
+            operator_token_hash: None,
+        };
+        let mut st = MakerSwapState::new(cfg);
+
+        let make_rec = |seq: u64, created_at: Instant, funded: bool| -> ([u8; 32], MakerSwapRecord) {
+            let swap_id = sha256(&seq.to_be_bytes());
+            let mut t_secp = [0x02u8; 33];
+            t_secp[1..9].copy_from_slice(&seq.to_be_bytes());
+            let t_ed = sha256(&[&seq.to_be_bytes()[..], b"ed"].concat());
+            let claim_sighash = sha256(&[&seq.to_be_bytes()[..], b"sh"].concat());
+            let maker_pk = sha256(&[&seq.to_be_bytes()[..], b"pk"].concat());
+            let rec = MakerSwapRecord {
+                created_seq: seq,
+                created_at,
+                t_secp,
+                t_ed,
+                claim_sighash,
+                btc_p2tr_address: String::new(),
+                btc_output_xonly: [0u8; 32],
+                xmr_lock_spend_pk: [0u8; 32],
+                maker_xmr_spend_pk: maker_pk,
+                maker_xmr_spend_share_le: [0u8; 32],
+                xmr_lock_address: String::new(),
+                xmr_lock_view_pk: [0u8; 32],
+                btc_internal_xonly: [0u8; 32],
+                agg_internal_claim: true,
+                presig: Bip340AdaptorPreSig {
+                    r_compressed: [0x02; 33],
+                    s_hat: [0u8; 32],
+                    negated_t: false,
+                },
+                taker_refund_xonly: None,
+                refund_presig: None,
+                taker_msc1_address: None,
+                shielded_lock_in_progress: false,
+                shielded_swap_id: None,
+                shielded_expected_pool_id: None,
+                shielded_refund_epoch: None,
+                claimed: false,
+                extracted_ed_verified: false,
+                btc_fund_in_progress: false,
+                live_claim_presig_issued: false,
+                btc_claim_dest_spk: None,
+                btc_claim_fee_sats: None,
+                staged_btc_funding_raw_hex: None,
+                btc_funding_broadcast: false,
+                btc_funding_txid: None,
+                btc_funding_vout: None,
+                btc_funding_height: None,
+                btc_claim_txid: None,
+                xmr_lock_txid: if funded { Some("aa".repeat(32)) } else { None },
+                xmr_restore_height: None,
+                xmr_sweep_txid: None,
+                adaptor_secret_be: None,
+                participant_token_hash: None,
+            };
+            (swap_id, rec)
+        };
+
+        let expired_time = Instant::now()
+            .checked_sub(PROPOSAL_UNFUNDED_TTL + Duration::from_secs(60))
+            .unwrap();
+        let (id_unfunded_expired, rec_unfunded_expired) = make_rec(1, expired_time, false);
+        let (id_funded_expired, rec_funded_expired) = make_rec(2, expired_time, true);
+        let (id_unfunded_fresh, rec_unfunded_fresh) = make_rec(3, Instant::now(), false);
+
+        for (id, rec) in [
+            (id_unfunded_expired, rec_unfunded_expired),
+            (id_funded_expired, rec_funded_expired),
+            (id_unfunded_fresh, rec_unfunded_fresh),
+        ] {
+            assert!(st.claim_maker_xmr_spend_pk(&id, &rec.maker_xmr_spend_pk));
+            st.used_proposal_commitments
+                .insert(compute_swap_id(&rec.t_secp, &rec.t_ed, &rec.claim_sighash));
+            st.records.insert(id, rec);
+        }
+
+        assert_eq!(st.used_maker_spend_pk_count(), 3);
+        let evicted = st.evict_expired_unfunded_spend_pks();
+        assert_eq!(evicted, 1);
+        assert_eq!(st.used_maker_spend_pk_count(), 2);
+        assert!(!st.records.contains_key(&id_unfunded_expired));
+        assert!(st.records.contains_key(&id_funded_expired));
+        assert!(st.records.contains_key(&id_unfunded_fresh));
     }
 }

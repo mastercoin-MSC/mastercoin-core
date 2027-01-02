@@ -15,6 +15,7 @@
 use mastercoin_wire::hex;
 use mastercoin_wire::tx::{OutPoint, Transaction, TxIn, TxOut, DEFAULT_SEQUENCE};
 
+use crate::btc_evm_swap::{ensure_safe_btc_claim_window, DEFAULT_BTC_CLAIM_SAFETY_BLOCKS};
 use crate::secp340::{
     bip340_adaptor_complete, bip340_adaptor_extract, bip340_adaptor_preverify, bip340_sign,
     bip340_verify, encode_bech32m_p2tr, mul_g_ct, tapleaf_hash, taproot_tweak_pubkey, AffinePoint,
@@ -22,6 +23,23 @@ use crate::secp340::{
 };
 use crate::swap_leg::{ClaimArtifact, LockReceipt, RefundArtifact, SwapError, SwapLeg};
 use crate::taproot_leg::{build_csv_refund_tapscript, taproot_sighash_default};
+
+/// Standard UTXO dust floor (satoshis / litoshis) enforced on claim and refund outputs.
+pub const UTXO_DUST_FLOOR_ATOMIC: u64 = 546;
+
+fn validate_utxo_dest_script(script_pubkey: &[u8], label: &str) -> Result<(), SwapError> {
+    if script_pubkey.is_empty() {
+        return Err(SwapError::InvalidProof(format!(
+            "{label} destination scriptPubKey must not be empty"
+        )));
+    }
+    if script_pubkey[0] == 0x6a {
+        return Err(SwapError::InvalidProof(format!(
+            "{label} destination scriptPubKey must not be OP_RETURN (unspendable burn)"
+        )));
+    }
+    Ok(())
+}
 
 const BECH32_CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 const BECH32M_CONST: u32 = 0x2bc8_30a3;
@@ -300,10 +318,18 @@ impl Drop for UtxoTaprootLeg {
 
 impl UtxoTaprootLeg {
     pub fn claim_tx_template(&self) -> Result<Transaction, SwapError> {
+        validate_utxo_dest_script(&self.claim_dest_script_pubkey, "claim")?;
         if self.funding_amount_atomic <= self.fee_atomic {
             return Err(SwapError::InvalidProof(format!(
                 "{} funding {} <= fee {}",
                 self.descriptor.chain.asset_symbol, self.funding_amount_atomic, self.fee_atomic
+            )));
+        }
+        let output_value = self.funding_amount_atomic - self.fee_atomic;
+        if output_value < UTXO_DUST_FLOOR_ATOMIC {
+            return Err(SwapError::InvalidProof(format!(
+                "{} claim output {} below dust floor {}",
+                self.descriptor.chain.asset_symbol, output_value, UTXO_DUST_FLOOR_ATOMIC
             )));
         }
         Ok(Transaction {
@@ -315,7 +341,7 @@ impl UtxoTaprootLeg {
                 witness: Vec::new(),
             }],
             outputs: vec![TxOut {
-                value: self.funding_amount_atomic - self.fee_atomic,
+                value: output_value,
                 script_pubkey: self.claim_dest_script_pubkey.clone(),
             }],
             lock_time: 0,
@@ -323,10 +349,18 @@ impl UtxoTaprootLeg {
     }
 
     pub fn refund_tx_template(&self) -> Result<Transaction, SwapError> {
+        validate_utxo_dest_script(&self.refund_dest_script_pubkey, "refund")?;
         if self.funding_amount_atomic <= self.fee_atomic {
             return Err(SwapError::InvalidProof(format!(
                 "{} funding {} <= fee {}",
                 self.descriptor.chain.asset_symbol, self.funding_amount_atomic, self.fee_atomic
+            )));
+        }
+        let output_value = self.funding_amount_atomic - self.fee_atomic;
+        if output_value < UTXO_DUST_FLOOR_ATOMIC {
+            return Err(SwapError::InvalidProof(format!(
+                "{} refund output {} below dust floor {}",
+                self.descriptor.chain.asset_symbol, output_value, UTXO_DUST_FLOOR_ATOMIC
             )));
         }
         Ok(Transaction {
@@ -338,7 +372,7 @@ impl UtxoTaprootLeg {
                 witness: Vec::new(),
             }],
             outputs: vec![TxOut {
-                value: self.funding_amount_atomic - self.fee_atomic,
+                value: output_value,
                 script_pubkey: self.refund_dest_script_pubkey.clone(),
             }],
             lock_time: 0,
@@ -394,6 +428,11 @@ impl SwapLeg for UtxoTaprootLeg {
                 need: self.min_confs,
             });
         }
+        ensure_safe_btc_claim_window(
+            self.funding_confirmations,
+            self.descriptor.csv_refund_blocks,
+            DEFAULT_BTC_CLAIM_SAFETY_BLOCKS,
+        )?;
         let sighash = self.claim_sighash()?;
         if !bip340_adaptor_preverify(
             &self.descriptor.output_xonly,
@@ -415,6 +454,11 @@ impl SwapLeg for UtxoTaprootLeg {
     }
 
     fn claim_with_secret(&self, secret: &[u8; 32]) -> Result<ClaimArtifact, SwapError> {
+        ensure_safe_btc_claim_window(
+            self.funding_confirmations,
+            self.descriptor.csv_refund_blocks,
+            DEFAULT_BTC_CLAIM_SAFETY_BLOCKS,
+        )?;
         let mut t = Scalar::from_be_bytes_exact(secret)
             .ok_or_else(|| SwapError::Crypto("adaptor secret scalar out of range".into()))?;
         if mul_g_ct(t) != self.adaptor_point {
@@ -673,5 +717,110 @@ mod tests {
         let refund_omni = abort_session.refund_leg_a().unwrap();
         assert_eq!(abort_session.state, SwapState::Refunded);
         assert!(!refund_omni.txid_or_hex.is_empty());
+    }
+
+    #[test]
+    fn test_utxo_leg_csv_claim_safety_window_and_dust_and_dest_script_guards() {
+        let t = Scalar::from_be_bytes_mod_n(&sha256(b"utxo-ac2-t"));
+        let t_pt = mul_g_ct(t);
+        let int_sk = Scalar::from_be_bytes_mod_n(&sha256(b"utxo-ac2-int"));
+        let ref_sk = Scalar::from_be_bytes_mod_n(&sha256(b"utxo-ac2-ref"));
+        let desc = UtxoTaprootLockDescriptor::derive(
+            UtxoChainParams::LITECOIN_MAINNET,
+            mul_g_ct(int_sk).x_only_bytes(),
+            mul_g_ct(ref_sk).x_only_bytes(),
+            72,
+        )
+        .unwrap();
+        let (tweaked_sk, _) =
+            taproot_tweak_seckey(int_sk, Some(&desc.merkle_root)).unwrap();
+
+        let mut leg = UtxoTaprootLeg {
+            descriptor: desc,
+            funding_outpoint: OutPoint {
+                txid: [0x33u8; 32],
+                vout: 0,
+            },
+            funding_amount_atomic: 100_000,
+            funding_confirmations: 6,
+            min_confs: 6,
+            claim_dest_script_pubkey: vec![0x51, 0x20, 0xaa, 0xbb],
+            refund_dest_script_pubkey: vec![0x51, 0x20, 0xcc, 0xdd],
+            fee_atomic: 1_000,
+            adaptor_point: t_pt,
+            adaptor_presig: Bip340AdaptorPreSig {
+                r_compressed: [0x02; 33],
+                s_hat: [0u8; 32],
+                negated_t: false,
+            },
+            refund_sk: Some(ref_sk),
+        };
+        let sighash = leg.claim_sighash().unwrap();
+        leg.adaptor_presig =
+            bip340_adaptor_presign(tweaked_sk, t_pt, &sighash, &sha256(b"utxo-ac2-nonce")).unwrap();
+
+        // F1: At boundary (72 - 12 = 60 confs), both verify_lock and claim_with_secret must fail closed
+        let mut near_expiry = leg.clone();
+        near_expiry.funding_confirmations = 72 - DEFAULT_BTC_CLAIM_SAFETY_BLOCKS as u64;
+        assert!(matches!(
+            near_expiry.verify_lock(100_000),
+            Err(SwapError::InvalidState(_))
+        ));
+        assert!(matches!(
+            near_expiry.claim_with_secret(&t.to_be_bytes()),
+            Err(SwapError::InvalidState(_))
+        ));
+
+        // One block before the safety boundary (59 confs) succeeds
+        let mut safe_leg = leg.clone();
+        safe_leg.funding_confirmations = 72 - DEFAULT_BTC_CLAIM_SAFETY_BLOCKS as u64 - 1;
+        assert!(safe_leg.verify_lock(100_000).is_ok());
+        assert!(safe_leg.claim_with_secret(&t.to_be_bytes()).is_ok());
+
+        // F2: Dust floor (< 546 sats) rejected for both claim and refund
+        let mut dust_leg = leg.clone();
+        dust_leg.funding_amount_atomic = 1_545; // 1_545 - 1_000 = 545 < 546
+        assert!(matches!(
+            dust_leg.claim_tx_template(),
+            Err(SwapError::InvalidProof(_))
+        ));
+        assert!(matches!(
+            dust_leg.refund_tx_template(),
+            Err(SwapError::InvalidProof(_))
+        ));
+
+        // Exactly 546 sats succeeds
+        dust_leg.funding_amount_atomic = 1_546;
+        assert!(dust_leg.claim_tx_template().is_ok());
+        assert!(dust_leg.refund_tx_template().is_ok());
+
+        // F2: Empty and OP_RETURN destination scriptPubKeys rejected
+        let mut empty_claim = leg.clone();
+        empty_claim.claim_dest_script_pubkey.clear();
+        assert!(matches!(
+            empty_claim.claim_tx_template(),
+            Err(SwapError::InvalidProof(_))
+        ));
+
+        let mut op_return_claim = leg.clone();
+        op_return_claim.claim_dest_script_pubkey = vec![0x6a, 0x04, 0xde, 0xad, 0xbe, 0xef];
+        assert!(matches!(
+            op_return_claim.claim_tx_template(),
+            Err(SwapError::InvalidProof(_))
+        ));
+
+        let mut empty_refund = leg.clone();
+        empty_refund.refund_dest_script_pubkey.clear();
+        assert!(matches!(
+            empty_refund.refund_tx_template(),
+            Err(SwapError::InvalidProof(_))
+        ));
+
+        let mut op_return_refund = leg.clone();
+        op_return_refund.refund_dest_script_pubkey = vec![0x6a, 0x00];
+        assert!(matches!(
+            op_return_refund.refund_tx_template(),
+            Err(SwapError::InvalidProof(_))
+        ));
     }
 }
