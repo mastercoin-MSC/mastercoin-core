@@ -81,4 +81,29 @@ assert.ok(
 );
 assert.ok(!html.includes("mscp1qqqq"), "Easy Exchange must not default to retired mscp1 prefixes");
 
+// 7. Cross-Chain Swap Studio DOM controls and authenticated API routes
+for (const id of [
+  "ex-maker-endpoints",
+  "btn-ex-inspect-maker",
+  "ex-live-maker-status",
+  "swap-preflight-card",
+  "btn-swap-preflight",
+  "btn-swap-preflight-download",
+  "swap-preflight-verdict",
+  "swap-preflight-checks",
+  "swap-recovery-card",
+  "btn-swap-recovery-refresh",
+  "swap-active-list",
+]) {
+  assert.ok(html.includes(`id="${id}"`), `missing Swap Studio element #${id}`);
+}
+for (const route of [
+  "/api/v1/swap/maker-quote",
+  "/api/v1/swap/preflight",
+  "/api/v1/swap/recovery-health",
+  "/api/v1/swap/list",
+]) {
+  assert.ok(appJs.includes(route), `missing Swap Studio route wiring: ${route}`);
+}
+
 console.log("mastercoin-desktop UI security hardening checks: PASS");

@@ -39,6 +39,7 @@ pub mod batcher;
 pub mod hw;
 pub mod supervisor;
 pub mod swap_bridge;
+pub mod swap_studio;
 pub mod ux;
 use crate::hw::{
     build_class_c_simple_send_psbt, enumerate_hwi_devices, hwi_get_descriptors, hwi_sign_psbt,
@@ -924,6 +925,18 @@ fn handle_connection(
         ("GET", "/api/v1/swap/list") => match crate::swap_bridge::handle_swap_list(cfg) {
             Ok(j) => write_http(&mut stream, 200, "application/json", j.as_bytes()),
             Err(e) => write_json_error(&mut stream, 500, &e),
+        },
+        ("POST", "/api/v1/swap/preflight") => {
+            match crate::swap_studio::handle_swap_preflight_btc_xmr(body, cfg) {
+                Ok(j) => write_http(&mut stream, 200, "application/json", j.as_bytes()),
+                Err(e) => write_json_error(&mut stream, 400, &e),
+            }
+        }
+        ("GET", "/api/v1/swap/recovery-health") => {
+            match crate::swap_studio::handle_swap_recovery_health(cfg) {
+                Ok(j) => write_http(&mut stream, 200, "application/json", j.as_bytes()),
+                Err(e) => write_json_error(&mut stream, 500, &e),
+            }
         },
 
         // Guided 4-Step Quantum-Safe (QSB) Spend Wizard bundle safety auditor

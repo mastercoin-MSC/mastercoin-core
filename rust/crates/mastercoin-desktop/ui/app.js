@@ -42,6 +42,9 @@
     document.querySelectorAll(".view").forEach((v) => {
       v.classList.toggle("active", v.id === "view-" + target);
     });
+    if (target === "exchange" && typeof refreshSwapRecoveryAndList === "function") {
+      refreshSwapRecoveryAndList();
+    }
   }
 
   document.querySelectorAll(".nav-btn").forEach((btn) => {
@@ -2734,10 +2737,13 @@ function renderReceiveQr(text) {
   }
   if ($("btn-hw-psbt-inspect")) $("btn-hw-psbt-inspect").addEventListener("click", inspectLoadedPsbt);
 
-  // Easy Private Exchange live quote preview (loopback-only, safe textContent rendering)
+  // Easy Private Exchange live quote preview & Cross-Chain Swap Studio (safe textContent rendering only)
+  let lastPreflightReceiptJson = "";
+
   async function refreshEasyExchange() {
     if (!$("ex-from-select") || !$("ex-dest")) return;
     const parts = ($("ex-from-select").value || "mastercoin-shielded|sUSDT").split("|");
+    const makerEndpoints = ($("ex-maker-endpoints") && $("ex-maker-endpoints").value || "").trim();
     const payload = {
       from_rail: parts[0] || "mastercoin-shielded",
       from_asset: parts[1] || "sUSDT",
@@ -2748,6 +2754,7 @@ function renderReceiveQr(text) {
       l1_fee_rate_sat_vb: Number($("ex-fee-rate").value) || 10,
       batch_participants: Number($("ex-batch-size").value) || 256,
     };
+    if (makerEndpoints) payload.maker_endpoints = makerEndpoints;
     const res = await api("POST", "/api/v1/exchange/quote", payload);
     const warnBox = $("ex-warnings-box");
     const stepsEl = $("ex-steps-list");
@@ -2792,7 +2799,173 @@ function renderReceiveQr(text) {
       }
     }
   }
+
+  async function inspectFirstLiveMaker() {
+    const statusEl = $("ex-live-maker-status");
+    const rawCsv = ($("ex-maker-endpoints") && $("ex-maker-endpoints").value || "").trim();
+    const firstEp = rawCsv.split(",").map((s) => s.trim()).filter(Boolean)[0];
+    if (!firstEp) {
+      if (statusEl) statusEl.textContent = "Enter a literal loopback or Tor .onion maker endpoint first.";
+      return;
+    }
+    if (statusEl) statusEl.textContent = "Fetching live maker quote from " + firstEp + "...";
+    const res = await api("POST", "/api/v1/swap/maker-quote", { maker_endpoint: firstEp });
+    if (!res.ok || !res.data || !res.data.ok) {
+      const msg = (res.data && res.data.error) ? res.data.error : "Maker quote fetch refused.";
+      if (statusEl) statusEl.textContent = msg;
+      return;
+    }
+    const m = res.data;
+    if (statusEl) {
+      statusEl.textContent =
+        "Verified quote: " + m.btc_amount_sats + " sat BTC (" + m.btc_network + ") <-> " +
+        m.xmr_amount_piconero + " piconero XMR (" + m.xmr_network + "), CSV " + m.csv_refund_blocks +
+        " blocks, 0% protocol fee" + (m.tor_routed ? " [Tor routed]." : " [Loopback direct].");
+    }
+    if ($("pf-btc-net") && m.btc_network) $("pf-btc-net").value = m.btc_network;
+    if ($("pf-xmr-net") && m.xmr_network) $("pf-xmr-net").value = m.xmr_network;
+    if ($("pf-btc-sats") && m.btc_amount_sats !== undefined) $("pf-btc-sats").value = String(m.btc_amount_sats);
+    if ($("pf-csv-blocks") && m.csv_refund_blocks !== undefined) $("pf-csv-blocks").value = String(m.csv_refund_blocks);
+  }
+
+  async function runSwapPreflight() {
+    const verdictEl = $("swap-preflight-verdict");
+    const exitEl = $("swap-preflight-exit");
+    const checksEl = $("swap-preflight-checks");
+    const risksEl = $("swap-preflight-risks");
+    const dlBtn = $("btn-swap-preflight-download");
+    const payload = {
+      btc_network: ($("pf-btc-net") && $("pf-btc-net").value || "signet").trim(),
+      xmr_network: ($("pf-xmr-net") && $("pf-xmr-net").value || "stagenet").trim(),
+      btc_amount_sats: ($("pf-btc-sats") && $("pf-btc-sats").value || "").trim(),
+      btc_fee_sats: ($("pf-btc-fee") && $("pf-btc-fee").value || "500").trim(),
+      csv_refund_blocks: ($("pf-csv-blocks") && $("pf-csv-blocks").value || "144").trim(),
+      maker_internal_xonly: ($("pf-maker-internal") && $("pf-maker-internal").value || "").trim(),
+      maker_refund_xonly: ($("pf-maker-refund") && $("pf-maker-refund").value || "").trim(),
+      adaptor_point_t: ($("pf-adaptor-t") && $("pf-adaptor-t").value || "").trim(),
+    };
+    const res = await api("POST", "/api/v1/swap/preflight", payload);
+    if (checksEl) checksEl.textContent = "";
+    if (risksEl) risksEl.textContent = "";
+    if (!res.ok || !res.data || !res.data.ok || !res.data.receipt) {
+      const msg = (res.data && res.data.error) ? res.data.error : "Pre-flight verification failed.";
+      lastPreflightReceiptJson = "";
+      if (dlBtn) dlBtn.disabled = true;
+      if (verdictEl) { verdictEl.textContent = "REFUSE_TO_SIGN"; verdictEl.className = "badge"; }
+      if (exitEl) exitEl.textContent = msg;
+      return;
+    }
+    const r = res.data.receipt;
+    lastPreflightReceiptJson = pretty(r);
+    if (dlBtn) dlBtn.disabled = false;
+    if (verdictEl) {
+      verdictEl.textContent = r.verdict || (r.verdict_safe_to_sign ? "SAFE_TO_SIGN" : "REFUSE_TO_SIGN");
+      verdictEl.className = r.verdict_safe_to_sign ? "badge emerald" : "badge";
+    }
+    if (exitEl) exitEl.textContent = "Unilateral exit: " + (r.unilateral_exit_summary || "—");
+    if (checksEl && Array.isArray(r.checks)) {
+      r.checks.forEach((c) => {
+        const li = document.createElement("li");
+        li.textContent = (c.passed ? "[PASS] " : "[FAIL] ") + c.id + ": " + c.detail;
+        checksEl.appendChild(li);
+      });
+    }
+    if (risksEl && Array.isArray(r.external_risks)) {
+      r.external_risks.forEach((risk) => {
+        const li = document.createElement("li");
+        li.textContent = risk;
+        risksEl.appendChild(li);
+      });
+    }
+  }
+
+  function downloadPreflightReceipt() {
+    if (!lastPreflightReceiptJson) return;
+    const blob = new Blob([lastPreflightReceiptJson], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "mastercoin-swap-safety-receipt.json";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(a.href);
+    showToast("Downloaded mastercoin-swap-safety-receipt.json");
+  }
+
+  async function refreshSwapRecoveryAndList() {
+    const jBadge = $("swap-health-journal");
+    const tBadge = $("swap-health-tor");
+    const iBadge = $("swap-health-inflight");
+    const warnEl = $("swap-health-warnings");
+    const listEl = $("swap-active-list");
+    if (!jBadge || !listEl) return;
+
+    const [hRes, lRes] = await Promise.all([
+      api("GET", "/api/v1/swap/recovery-health"),
+      api("GET", "/api/v1/swap/list"),
+    ]);
+
+    if (hRes.ok && hRes.data && hRes.data.ok) {
+      const h = hRes.data;
+      jBadge.textContent = !h.journal_configured
+        ? "Journal: Off"
+        : (h.journal_perms_ok ? "Journal: 0700/0600 OK" : "Journal: Perms Warning");
+      jBadge.className = (h.journal_configured && h.journal_perms_ok) ? "badge emerald" : "badge";
+      if (tBadge) {
+        tBadge.textContent = h.tor_socks5_configured ? "Tor SOCKS5: Ready" : "Tor SOCKS5: Off (Loopback Only)";
+        tBadge.className = h.tor_socks5_configured ? "badge emerald" : "badge cyan";
+      }
+      if (iBadge) {
+        iBadge.textContent = "In-Flight: " + h.active_inflight_swaps + " / Total: " + h.total_swaps;
+        iBadge.className = h.needs_watchtower_attention ? "badge cyan" : "badge";
+      }
+      if (warnEl) {
+        if (Array.isArray(h.warnings) && h.warnings.length > 0) {
+          warnEl.style.display = "block";
+          warnEl.textContent = h.warnings.join(" • ");
+        } else {
+          warnEl.style.display = "none";
+          warnEl.textContent = "";
+        }
+      }
+    }
+
+    listEl.textContent = "";
+    if (!lRes.ok || !lRes.data || !lRes.data.ok) {
+      listEl.textContent = (lRes.data && lRes.data.error) ? lRes.data.error : "Unable to load swap journal.";
+      return;
+    }
+    const swaps = Array.isArray(lRes.data.swaps) ? lRes.data.swaps : [];
+    if (swaps.length === 0) {
+      listEl.textContent = lRes.data.journal_configured
+        ? "No persisted swaps recorded yet."
+        : "Configure --swap-journal-dir to track persisted crash-recovery swaps.";
+      return;
+    }
+    swaps.forEach((sw) => {
+      const card = document.createElement("div");
+      card.className = "card";
+      card.style.marginBottom = "8px";
+      const title = document.createElement("div");
+      title.style.fontWeight = "600";
+      title.textContent = sw.role + " · " + sw.phase + (sw.is_terminal ? " (terminal)" : " (watchtower active)");
+      const meta = document.createElement("div");
+      meta.className = "muted";
+      meta.textContent =
+        "id=" + String(sw.swap_id || "").slice(0, 16) + "... · " +
+        sw.btc_amount_sats + " sat (" + sw.btc_network + ") <-> " +
+        sw.xmr_amount_piconero + " piconero (" + sw.xmr_network + ") · CSV " + sw.csv_refund_blocks + " blk";
+      card.appendChild(title);
+      card.appendChild(meta);
+      listEl.appendChild(card);
+    });
+  }
+
   if ($("btn-ex-quote")) $("btn-ex-quote").addEventListener("click", refreshEasyExchange);
+  if ($("btn-ex-inspect-maker")) $("btn-ex-inspect-maker").addEventListener("click", inspectFirstLiveMaker);
+  if ($("btn-swap-preflight")) $("btn-swap-preflight").addEventListener("click", runSwapPreflight);
+  if ($("btn-swap-preflight-download")) $("btn-swap-preflight-download").addEventListener("click", downloadPreflightReceipt);
+  if ($("btn-swap-recovery-refresh")) $("btn-swap-recovery-refresh").addEventListener("click", refreshSwapRecoveryAndList);
   ["ex-from-select", "ex-preset", "ex-gasless", "ex-fee-rate", "ex-batch-size"].forEach((id) => {
     if ($(id)) $(id).addEventListener("change", refreshEasyExchange);
   });
