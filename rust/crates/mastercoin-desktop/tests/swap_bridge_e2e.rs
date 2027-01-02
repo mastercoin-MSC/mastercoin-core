@@ -10,7 +10,10 @@ use std::time::Duration;
 
 use mastercoin_desktop::swap_bridge::validate_maker_endpoint;
 use mastercoin_desktop::{spawn_desktop_server, DesktopConfig};
-use mastercoin_swap::daemon::{MakerConfig, MakerSwapServer};
+use mastercoin_swap::daemon::{maker_operator_token_hash, MakerConfig, MakerSwapServer};
+
+const TEST_OPERATOR_TOKEN: &str =
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 use mastercoin_swap::dleq::{ed_mul_g_ct, ed_point_to_bytes, ed_reduce_mod_l, U256};
 use mastercoin_swap::journal::{
     SwapJournal, SwapJournalRecord, SwapJournalSecrets, SwapPhase, SwapRole,
@@ -78,6 +81,7 @@ fn start_test_maker(btc_sats: u64, xmr_piconero: u64, tag: &[u8]) -> MakerSwapSe
         xmr_amount_piconero: xmr_piconero,
         csv_refund_blocks: 144,
         context: "mastercoin-swap:desktop-bridge:test".to_string(),
+        operator_token_hash: maker_operator_token_hash(TEST_OPERATOR_TOKEN).ok(),
     };
     MakerSwapServer::start("127.0.0.1:0", cfg).expect("start maker")
 }
@@ -169,6 +173,7 @@ fn test_desktop_swap_bridge_live_quotes_exchange_ranking_tor_fail_closed_and_jou
             xmr_view_sk_le: Some([0xEF; 32]),
             xmr_spend_share_le: Some([0xCA; 32]),
         },
+        participant_token_hash: None,
     };
     journal.save(&rec).unwrap();
 

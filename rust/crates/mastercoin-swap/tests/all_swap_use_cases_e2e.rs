@@ -35,9 +35,12 @@ use mastercoin_shielded::wallet_daemon::{
 
 use mastercoin_swap::btc_rpc::BitcoinRpcClient;
 use mastercoin_swap::daemon::{
-    derive_2of2_monero_lock_spend_pk, MakerConfig, MakerLiveBackend, MakerSwapServer,
-    SwapAssetMode, TakerSwapClient,
+    derive_2of2_monero_lock_spend_pk, maker_operator_token_hash, MakerConfig, MakerLiveBackend,
+    MakerSwapServer, SwapAssetMode, TakerSwapClient,
 };
+
+const TEST_OPERATOR_TOKEN: &str =
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 use mastercoin_swap::dleq::{
     ed_mul_g_ct, ed_point_to_bytes, ed_reduce_mod_l, generate_adaptor_secret,
     map_secp_adaptor_secret_to_ed_scalar, prove_cross_curve_dleq, ED_L, REQUIRED_DLEQ_ROUNDS, U256,
@@ -213,6 +216,7 @@ fn test_use_case_1_shielded_bitcoin_sbtc_to_monero_xmr_full_daemon_and_subaddres
         csv_refund_blocks: 144,
         xmr_lock_view_sk_le: Some(view_sk.to_le_bytes()),
         context: "mastercoin-swap:sbtc-xmr:v1".to_string(),
+        operator_token_hash: maker_operator_token_hash(TEST_OPERATOR_TOKEN).ok(),
     };
     let live = MakerLiveBackend {
         journal: None,
@@ -536,6 +540,7 @@ fn test_use_case_4_l1_omni_property_to_monero_xmr_daemon_and_onchain_witness_ext
         csv_refund_blocks: 144,
         xmr_lock_view_sk_le: Some(view_sk.to_le_bytes()),
         context: "mastercoin-swap:l1-omni-xmr:v1".to_string(),
+        operator_token_hash: maker_operator_token_hash(TEST_OPERATOR_TOKEN).ok(),
     };
     let mut server = MakerSwapServer::start_with_mode(
         "127.0.0.1:0",
@@ -1063,6 +1068,7 @@ fn test_use_case_8_adversarial_qa_regressions_e2e() {
         csv_refund_blocks: 144,
         xmr_lock_view_sk_le: Some(view_sk.to_le_bytes()),
         context: "mastercoin-swap:qa-reg:v1".to_string(),
+        operator_token_hash: maker_operator_token_hash(TEST_OPERATOR_TOKEN).ok(),
     };
     let live_underconf = MakerLiveBackend {
         journal: None,
@@ -1117,7 +1123,7 @@ fn test_use_case_8_adversarial_qa_regressions_e2e() {
 
     // [BLOCKING-2] Zero shielded notes locked on `propose_shielded`!
     assert!(pool.state.lock().unwrap().swaps.is_empty());
-    assert!(pool.state.lock().unwrap().nullifiers.is_empty());
+    assert!(pool.state.lock().unwrap().nullifiers().is_empty());
 
     // [BLOCKING-2] `lock_shielded` MUST reject when XMR confirmations (2) < xmr_min_confs (10)!
     assert!(client.lock_shielded_swap(&prop.proposal_id, Some(0)).is_err());
@@ -1306,6 +1312,7 @@ fn test_use_case_8_adversarial_qa_regressions_e2e() {
             refund_epoch: 2,
             taker_msc1_address: taker_addr_str.clone(),
         }),
+        participant_token_hash: None,
         secrets: SwapJournalSecrets::default(),
     };
     journal.save(&jrec).unwrap();

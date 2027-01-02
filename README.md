@@ -52,6 +52,16 @@ Start with the canonical specification and architecture suite:
 - **[Revival Roadmap (`doc/mastercoin/REVIVAL-ROADMAP.md`)](doc/mastercoin/REVIVAL-ROADMAP.md)** — Sequenced Phase 0–5 plan and merge/activation gates.
 - **[Feature Gate Inventory (`doc/mastercoin/FEATURE-GATES.md`)](doc/mastercoin/FEATURE-GATES.md)** & **[Whitepaper Audit (`doc/mastercoin/WHITEPAPER-AUDIT.md`)](doc/mastercoin/WHITEPAPER-AUDIT.md)** — Machine-checked disposition of all 35 `rules.{h,cpp}` activation gates (20 active, 13 planned, 2 retired; [F-1 parser fix](doc/mastercoin/FEATURE-GATE-PARSER-FIX-SPEC.md) implemented, failing closed on any `FEATURE_*` constant missing a parsed gate) and source-level audit of *The Second Bitcoin Whitepaper*.
 
+## Plug in and contribute
+
+Helping is designed to be trivial to start and bounded by default:
+
+1. **Pick one card** in [`doc/mastercoin/ATTACK-CARDS.md`](doc/mastercoin/ATTACK-CARDS.md) — the open attack issues under [#299](https://github.com/mastercoin-MSC/mastercoin-core/issues/299) are the same shelf, as issues.
+2. **Point your AI — or yourself — at it with a budget you set.** *"Use up the rest of my plan before it resets tonight, on this one card"* is a complete instruction.
+3. **Stop when the budget ends and report what you did.** A partial, honest report is a contribution.
+
+The limits are part of the design: review capacity is the project's bottleneck, so contributions arrive one card at a time, as small single-purpose units that a reviewer of a different lineage than the author can verdict. Sized contributions get verdicts; sprawling ones wait. Everyone who lands work is credited by name in the next Update, and work that changes the safety or direction of the protocol earns a recorded contributor award at the maintainer's discretion — signed, Bitcoin-anchored, and listed in the Hall of Contributors (first award: [Alexis, 2027-001](https://mastercoin.org/contributors/awards/2027-001-alexis/)).
+
 ### Mastercoin Core vs. Legacy Omni Core (`v0.12.0.1`)
 
 | Area | Legacy Omni Core (`v0.12.0.1`) | Mastercoin Core (`main`) | Current Maturity |
@@ -62,7 +72,7 @@ Start with the canonical specification and architecture suite:
 | **Quantum-Safe Bitcoin (QSB)** | Not supported | Hash-based `QSB_BLOCK` / `QSB_ID_V2_BLOCK` spend authorization (`qs1`/`qst1`/`qsrt1`, `qsb1` payment codes, encrypted `wallet.dat` persistence, 2-helper Class C spends, public-only GPU grind export) | **Built, gated** (`NEVER_ACTIVATED_BLOCK` for L1 QSB; BTC-only PQSB-SegWit [#65](https://github.com/mastercoin-MSC/mastercoin-core/issues/65) closed & confirmed on Bitcoin mainnet block `981,797`) |
 | **Hybrid-PQ Privacy Layer** | None (all transfers public on L1) | `mastercoin-shielded`: `ML-KEM-768 + X25519` note envelopes, 64-bit Bulletproofs, Triptych rings, `msc1...` PQ subaddresses, programmable time-boxed compliance disclosure, 2-of-3 Tor quorum, `"MSC1"` L1 anchors | **Built on `main`** (awaiting external crypto audit & multi-operator testnet pilot). Federation pool is **signet/prototype-only**; consensus-enforced pool is design only, not built ([doc](doc/mastercoin/design/SHIELDED-CONSENSUS-POOL.md)) |
 | **Cross-Chain Atomic Swaps & Clearinghouse** | None | `mastercoin-swap`: pair-agnostic `SwapLeg` engine, BIP-340 Schnorr adaptors, hardened 128-round `secp256k1 ↔ ed25519` DLEQ proofs, crash-safe `0600` journal & live `BTC/MSC/Shielded ↔ XMR` execution ([`CLEARINGHOUSE-AND-PRIVATE-LINK.md`](doc/mastercoin/CLEARINGHOUSE-AND-PRIVATE-LINK.md)) | **BTC/XMR merged on `main`** ([#30](https://github.com/mastercoin-MSC/mastercoin-core/issues/30) closed, PR [#232](https://github.com/mastercoin-MSC/mastercoin-core/pull/232), Signet ↔ Stagenet proven); multi-chain adapters, Clearinghouse RFQ & E2EE `private_link` open & CI-green in [#779](https://github.com/mastercoin-MSC/mastercoin-core/issues/779) (PRs [#780](https://github.com/mastercoin-MSC/mastercoin-core/pull/780)–[#783](https://github.com/mastercoin-MSC/mastercoin-core/pull/783), [#786](https://github.com/mastercoin-MSC/mastercoin-core/pull/786), [#788](https://github.com/mastercoin-MSC/mastercoin-core/pull/788); Sepolia ↔ Stagenet live-proven) |
-| **Rust Workspace (`rust/`) — Commerce, Swaps, STARKs, Perps & Wallets** | None | 23 workspace crates: **18 pure-`std` zero-`crates.io` crates** (`mastercoin-wire`, `mastercoin-tx`, `mastercoin-proxy`, `mastercoin-indexer`, `mastercoin-escrow`, `mastercoin-channel-escrow`, `mastercoin-sponsor`, `mastercoin-issuer`, `mastercoin-shielded`, `mastercoin-swap`, `mastercoin-desktop`, `mastercoin-mcp`, `mastercoin-mobile-ffi`, `mastercoin-pqsb`, `mastercoin-wasm`, `mastercoin-hyperliquid`, `mastercoin-perps`, `mastercoin-badge`) + **5 isolated Plonky3 STARK boundary crates** (`mastercoin-stark`, `mastercoin-ledger-core`, `mastercoin-consensus-ffi`, `mastercoin-private-sender`, `mastercoin-batcher`) | **Built & CI-verified** |
+| **Rust Workspace (`rust/`) — Commerce, Swaps, STARKs, Perps & Wallets** | None | 27 workspace crates: **20 pure-`std` zero-`crates.io` crates** (`mastercoin-wire`, `mastercoin-tx`, `mastercoin-proxy`, `mastercoin-indexer`, `mastercoin-escrow`, `mastercoin-channel-escrow`, `mastercoin-sponsor`, `mastercoin-issuer`, `mastercoin-shielded`, `mastercoin-swap`, `mastercoin-desktop`, `mastercoin-mcp`, `mastercoin-mobile-ffi`, `mastercoin-pqsb`, `mastercoin-hyperliquid`, `mastercoin-perps`, `mastercoin-badge`, `mastercoin-bitvm`, `mastercoin-bitvm-watcher`, `mastercoin-rail-router`) + **7 isolated Plonky3 STARK boundary crates** (`mastercoin-stark`, `mastercoin-ledger-core`, `mastercoin-consensus-ffi`, `mastercoin-private-sender`, `mastercoin-private-view`, `mastercoin-batcher`, `mastercoin-wasm`) | **Built & CI-verified** |
 | **Whitepaper L1 Extensions** | Unimplemented stubs | Bonded pegged currencies ([`PEG-DESIGN.md`](doc/mastercoin/PEG-DESIGN.md), [#38](https://github.com/mastercoin-MSC/mastercoin-core/issues/38)), guardian-reversible savings ([`REVERSIBLE-SENDS.md`](doc/mastercoin/design/REVERSIBLE-SENDS.md)), rate-limited addresses ([`RATE-LIMITED-ADDRESSES.md`](doc/mastercoin/design/RATE-LIMITED-ADDRESSES.md)), Tier 2 binding DAC execution ([`DAC-VOTING-DESIGN.md`](doc/mastercoin/DAC-VOTING-DESIGN.md)) | **Pegged C++ merged** ([#79](https://github.com/mastercoin-MSC/mastercoin-core/pull/79), 15 Dec 2026); reversible sends & rate-limited addresses **specified** ([#95](https://github.com/mastercoin-MSC/mastercoin-core/pull/95)); all gated at `NEVER_ACTIVATED_BLOCK` |
 
 Canonical binary naming: the autotools primary targets are **`omnicore-qt`**
@@ -80,17 +90,22 @@ until 11 Dec 2026.)*
 
 ### 1. Rust workspace (`rust/`) — fastest start
 
-The 23-crate Rust workspace consists of **18 pure-`std` crates with zero
+The 27-crate Rust workspace consists of **20 pure-`std` crates with zero
 external `crates.io` dependencies** (`mastercoin-wire`, `mastercoin-tx`,
 `mastercoin-proxy`, `mastercoin-indexer`, `mastercoin-escrow`,
 `mastercoin-channel-escrow`, `mastercoin-sponsor`, `mastercoin-issuer`,
 `mastercoin-shielded`, `mastercoin-swap`, `mastercoin-desktop`,
 `mastercoin-mcp`, `mastercoin-mobile-ffi`, `mastercoin-pqsb`,
-`mastercoin-wasm`, `mastercoin-hyperliquid`, `mastercoin-perps`,
-`mastercoin-badge`) plus **5 isolated Plonky3 STARK boundary crates**
+`mastercoin-hyperliquid`, `mastercoin-perps`, `mastercoin-badge`,
+`mastercoin-bitvm`, `mastercoin-bitvm-watcher`, `mastercoin-rail-router`)
+plus **7 isolated Plonky3 STARK boundary crates**
 (`mastercoin-stark`, `mastercoin-ledger-core`, `mastercoin-consensus-ffi`,
-`mastercoin-private-sender`, `mastercoin-batcher`, pinned in `rust/Cargo.lock`
-and enforced by `contrib/mastercoin/tools/audit_codebase_cohesion.py`):
+`mastercoin-private-sender`, `mastercoin-private-view`, `mastercoin-batcher`,
+`mastercoin-wasm`, pinned in `rust/Cargo.lock` and enforced by
+`contrib/mastercoin/tools/audit_codebase_cohesion.py`). `mastercoin-wasm`
+and `mastercoin-private-view` declare no crates.io packages of their own;
+they are boundary crates because they reuse `mastercoin-stark` Poseidon2
+and `mastercoin-ledger-core`:
 
 ```sh
 cargo build --release --manifest-path rust/Cargo.toml
@@ -140,7 +155,7 @@ make -j"$(nproc)"
 ### Rust workspace, Shielded PoC & live regtest E2E
 
 ```sh
-# 1. All 23 Rust workspace crates (18 pure-std + 5 Plonky3 STARK boundary; --release runs pure-Rust crypto in ~2s):
+# 1. All 27 Rust workspace crates (20 pure-std + 7 Plonky3 STARK boundary; --release runs pure-Rust crypto in ~2s):
 cargo test --release --manifest-path rust/Cargo.toml
 
 # 2. Shielded PoC (build the Rust poc-rs binary BEFORE running the Python suite):
@@ -186,7 +201,11 @@ For C++ parser libFuzzer harnesses, see [doc/mastercoin/fuzzing-omni.md](doc/mas
 - **Mainnet needs outside review.** Nothing new is activated on mainnet without
   outside human review and an audit. Until then, QSB and the Mastercoin v2
   features stay signet-only. Consensus changes are held to the review rule in
-  [CONTRIBUTING.md](CONTRIBUTING.md#consensus-review-rule).
+  [CONTRIBUTING.md](CONTRIBUTING.md#consensus-review-rule). One narrow
+  exception: a consensus bug fix that restores the intended behaviour may
+  be approved by the Lead Maintainer without an outside human after a full
+  mainnet replay and the other conditions in that rule. New rules and
+  activations still always need the outside human.
 
 ---
 
@@ -198,8 +217,9 @@ improvements, Core 32.1 CMake port), **cryptography & security review**
 (`mastercoin-shielded`, `mastercoin-swap`, `PEG-DESIGN.md`, `QSB`, BitVM),
 **QA / fuzzing / Guix verification**, and **documentation**.
 
-Read **[CONTRIBUTING.md](CONTRIBUTING.md)** for full details. You do not need
-permission to start:
+Read **[CONTRIBUTING.md](CONTRIBUTING.md)** for full details. See
+[Why C++ and Rust](CONTRIBUTING.md#why-c-and-rust) for the reason the
+project uses both languages. You do not need permission to start:
 
 **Join the official Mastercoin Discord:**
 [https://discord.gg/MDj3gHpMA9](https://discord.gg/MDj3gHpMA9) — a permanent

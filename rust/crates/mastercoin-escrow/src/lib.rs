@@ -13,6 +13,7 @@
 //!   `TradeSettlementMode` for direct payments, cold-start free samples, and optional
 //!   insured escrows (§1.7–§1.7.1 / issue #70)
 
+pub mod btc_escrow;
 pub mod commerce_link;
 pub mod commercial_desk;
 pub mod digital_goods;
@@ -36,14 +37,16 @@ pub mod wot_pq;
 pub mod wot_store;
 
 pub use commercial_desk::{
-    compute_milestone_retainage, csv_safe_cell, verify_scoped_proof_packet, CommercialAuditEntry,
-    CommercialError, CommercialProjectContract, DirectPaySplit, LienWaiverKind, MilestoneSpec,
-    MilestoneState, MilestoneStatus, PacketAudience, PunchListItem, PunchSeverity, PunchStatus,
-    ScopedProofPacket, SignedLienWaiver, VendorTrackRecord, WarrantyPassport, WarrantyRecord,
-    WarrantyStatus, COMMERCIAL_DESK_DCAN_PROFILE, COMMERCIAL_DESK_DOMAIN,
+    compute_milestone_retainage, csv_safe_cell, passport_transfer_payload, verify_passport_transfer_sig,
+    verify_scoped_proof_packet, verify_warranty_register_sig, warranty_register_payload,
+    CommercialAuditEntry, CommercialError, CommercialProjectContract, DirectPaySplit,
+    LienWaiverKind, MilestoneSpec, MilestoneState, MilestoneStatus, PacketAudience, PunchListItem,
+    PunchSeverity, PunchStatus, ScopedProofPacket, SignedLienWaiver, VendorTrackRecord,
+    WarrantyAttestation, WarrantyAttestationEntry, WarrantyChainEvent, WarrantyPassport, WarrantyRecord, WarrantyStatus,
+    WarrantyTransferRecord, COMMERCIAL_DESK_DCAN_PROFILE, COMMERCIAL_DESK_DOMAIN,
     COMMERCIAL_DESK_VERSION, COMMERCIAL_GENESIS_CHAIN_HASH, MAX_MILESTONES, MAX_PUNCH_LIST_ITEMS,
     MAX_RETAINAGE_BPS, MAX_SUPPLIER_SPLITS_PER_MILESTONE, MAX_WARRANTIES_PER_PASSPORT,
-    WARRANTY_PASSPORT_DCAN_PROFILE,
+    MAX_WARRANTY_ID_LEN, WARRANTY_PASSPORT_DCAN_PROFILE,
 };
 pub use digital_goods::{
     build_digital_good_purchase_tx, buyer_extract_secret_from_settled_tx,
@@ -155,14 +158,17 @@ pub use receipt_merkle::{
     MAX_WITNESS_KEY_ID_BYTES, MAX_WITNESS_PREFIX_ENTRIES,
 };
 pub use record_contract::{
-    assert_no_private_leak, compute_evidence_chain_hash_hex, evaluate_grant,
-    verify_record_selective_proof, DecisionEvidence, GrantEvaluation, GrantKind, LegalHold,
-    PaymentLane, ProjectStatus, PropertyVault, RecordContractError, RecordProject,
-    RecordSelectiveProof, SignedDisputeClearance, SignedGrantRequest, SignedPaymentCallback,
-    SignedProjectQuote, SubmittedPayment, VaultStatus, WarrantyManufacturerReply,
+    assert_no_private_leak, canonical_hold_authorities, compute_evidence_chain_hash_hex,
+    compute_title_chain_hashes, evaluate_grant, sign_vault_legal_hold, title_dcan_anchor,
+    title_genesis_payload, validate_hold_reason, vault_legal_hold_payload, vault_transfer_payload,
+    verify_record_selective_proof, verify_vault_legal_hold_sig, verify_vault_transfer_sig,
+    DecisionEvidence, GrantEvaluation, GrantKind, LegalHold, PaymentLane, ProjectStatus,
+    PropertyVault, RecordContractError, RecordProject, RecordSelectiveProof, SignedDisputeClearance,
+    SignedGrantRequest, SignedPaymentCallback, SignedProjectQuote, SubmittedPayment,
+    TitleAttestation, TitleLegalHoldRecord, TitleTransferRecord, VaultStatus, WarrantyManufacturerReply,
     KNOWN_CLAIM_POLICIES, MAX_CO_OWNERS, MAX_LEGAL_HOLDS_PER_VAULT, MAX_PRIVATE_FIELDS_SCAN,
     MAX_RECOVERY_RECIPIENTS, MAX_SPLIT_CHILDREN, RECORD_CHAIN_GENESIS_HEX,
-    RECORD_CONTRACT_DCAN_PROFILE, RECORD_CONTRACT_DOMAIN, RECORD_CONTRACT_VERSION,
+    RECORD_CONTRACT_DCAN_PROFILE, RECORD_CONTRACT_DOMAIN, RECORD_CONTRACT_VERSION, TITLE_DCAN_PROFILE,
 };
 pub use reputation::{
     AgentCard, DirectTradeReceipt, ReceiptOutcome, TradeReceipt, TradeSettlementMode,
@@ -750,5 +756,121 @@ mod tests {
             funded_no_change.built.tx.outputs[1].script_pubkey,
             funded_no_change.escrow_script.script_pubkey
         );
+    }
+
+    #[test]
+    fn escrow_terms_reject_zero_refund_locktime_and_unsafe_recipients() {
+        let (terms, buyer_sk, seller_sk, _agent_sk) = sample_terms_2of3();
+        let escrow_script = terms.validate_and_script().unwrap();
+        let op = OutPoint {
+            txid: [0x44; 32],
+            vout: 1,
+        };
+
+        // Zero refund_locktime would make the pre-signed refund immediately valid.
+        let mut zero = terms.clone();
+        zero.refund_locktime = 0;
+        let err = zero.validate_and_script().unwrap_err();
+        assert!(err.contains("refund_locktime"), "got: {err}");
+        assert!(build_refund_tx(
+            &zero,
+            op.clone(),
+            20_000,
+            None,
+            &zero.buyer_address,
+            5,
+            None
+        )
+        .is_err());
+
+        // Exodus recipients are skipped by Class C reference selection.
+        let exodus = Address::parse("mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv").unwrap();
+        let mut bad_buyer = terms.clone();
+        bad_buyer.buyer_address = exodus.clone();
+        let err = bad_buyer.validate_and_script().unwrap_err();
+        assert!(err.contains("Exodus"), "got: {err}");
+        let mut bad_seller = terms.clone();
+        bad_seller.seller_address = exodus.clone();
+        let err = bad_seller.validate_and_script().unwrap_err();
+        assert!(err.contains("Exodus"), "got: {err}");
+        let mut bad_agent = terms.clone();
+        bad_agent.agent_fee_amount = 1_000;
+        bad_agent.agent_fee_address = Some(exodus.clone());
+        let err = bad_agent.validate_and_script().unwrap_err();
+        assert!(err.contains("Exodus"), "got: {err}");
+
+        // The escrow P2SH address itself must not be a payout recipient.
+        let mut self_terms = terms.clone();
+        self_terms.seller_address = escrow_script.address.clone();
+        let err = self_terms.validate_and_script().unwrap_err();
+        assert!(err.contains("escrow"), "got: {err}");
+
+        // Mainnet native witness recipients are ignored by Omni v0.12.0.1
+        // during Class C reference selection.
+        let mut main_witness = terms.clone();
+        main_witness.network = Network::Mainnet;
+        main_witness.buyer_address = p2pkh_addr(&buyer_sk, Network::Mainnet);
+        main_witness.seller_address =
+            Address::p2wpkh_from_pubkey(&seller_sk.compressed_pubkey(), Network::Mainnet);
+        let err = main_witness.validate_and_script().unwrap_err();
+        assert!(err.contains("Mainnet"), "got: {err}");
+        let mut main_taproot = terms.clone();
+        main_taproot.network = Network::Mainnet;
+        main_taproot.seller_address = p2pkh_addr(&seller_sk, Network::Mainnet);
+        main_taproot.buyer_address = Address {
+            network: Network::Mainnet,
+            kind: mastercoin_wire::address::AddressKind::P2tr([0x66; 32]),
+        };
+        let err = main_taproot.validate_and_script().unwrap_err();
+        assert!(err.contains("Mainnet"), "got: {err}");
+
+        // Custom settlement legs bypass the terms addresses, so the spend
+        // builder itself must refuse unsafe recipients too.
+        for recipient in [exodus.clone(), escrow_script.address.clone()] {
+            let leg = SettlementLeg {
+                recipient,
+                amount: 1_000,
+            };
+            assert!(build_settlement_leg(
+                &terms,
+                &leg,
+                true,
+                op.clone(),
+                20_000,
+                None,
+                &terms.buyer_address,
+                5
+            )
+            .is_err());
+        }
+        let mut main_ok = terms.clone();
+        main_ok.network = Network::Mainnet;
+        main_ok.buyer_address = p2pkh_addr(&buyer_sk, Network::Mainnet);
+        main_ok.seller_address = p2pkh_addr(&seller_sk, Network::Mainnet);
+        let witness_leg = SettlementLeg {
+            recipient: Address::p2wpkh_from_pubkey(
+                &seller_sk.compressed_pubkey(),
+                Network::Mainnet,
+            ),
+            amount: 1_000,
+        };
+        assert!(build_settlement_leg(
+            &main_ok,
+            &witness_leg,
+            true,
+            op.clone(),
+            20_000,
+            None,
+            &main_ok.buyer_address,
+            5
+        )
+        .is_err());
+
+        // Positive controls: valid terms pass, and the documented immediate
+        // dispute refund (explicit override 0 on valid terms) still builds.
+        assert!(terms.validate_and_script().is_ok());
+        let immediate = build_refund_tx(&terms, op, 20_000, None, &terms.buyer_address, 5, Some(0))
+            .expect("immediate dispute refund");
+        assert_eq!(immediate.tx.lock_time, 0);
     }
 }

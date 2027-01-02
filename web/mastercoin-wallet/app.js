@@ -14,6 +14,7 @@ if (
 const DB_NAME = "mastercoin_web_vault_v1";
 const STORE_NAME = "vault";
 const MCW_KEY = "mcw_base64";
+const NOTES_KEY = "private_notes_base64";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -40,6 +41,26 @@ export async function idbGet(key) {
     const req = tx.objectStore(STORE_NAME).get(key);
     req.onsuccess = () => resolve(req.result ?? null);
     req.onerror = () => reject(req.error);
+  });
+}
+
+async function idbPut(key, val) {
+  const db = await openVaultDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, "readwrite");
+    tx.objectStore(STORE_NAME).put(val, key);
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error || new Error("Could not save private notes"));
+  });
+}
+
+async function idbDeleteKey(key) {
+  const db = await openVaultDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, "readwrite");
+    tx.objectStore(STORE_NAME).delete(key);
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error || new Error("Could not remove private notes"));
   });
 }
 
@@ -151,6 +172,12 @@ const REQUIRED_WASM_EXPORTS = [
   "wasm_wallet_subaddress",
   "wasm_validate_address",
   "wasm_build_payment_uri",
+  "wasm_private_address",
+  "wasm_private_import_note",
+  "wasm_private_sync_wal",
+  "wasm_private_balance",
+  "wasm_private_notes_seal",
+  "wasm_private_notes_open",
 ];
 
 function ctHexEqual(a, b) {
@@ -301,9 +328,93 @@ class MastercoinWasm {
   validateAddress(addr) { return this._callStr(this.e.wasm_validate_address, addr); }
   buildPaymentUri(params) { return this._callStr(this.e.wasm_build_payment_uri, JSON.stringify(params)); }
   estimateSend(params) { return this._callStr(this.e.wasm_estimate_send, JSON.stringify(params)); }
+  privateAddress(handle, network = "signet") {
+    return this._callStr(this.e.wasm_private_address.bind(null, handle), network);
+  }
+  privateImportNote(handle, packet) {
+    return this._callStr(this.e.wasm_private_import_note, JSON.stringify({ handle, packet }));
+  }
+  privateSyncWal(handle, walHex) {
+    return this._callStr(this.e.wasm_private_sync_wal, JSON.stringify({ handle, wal_hex: walHex }));
+  }
+  privateBalance(handle) { return this._readAndFree(this.e.wasm_private_balance(handle)); }
+  privateNotesSeal(handle) {
+    return this._callStr(
+      this.e.wasm_private_notes_seal,
+      JSON.stringify({ handle, salt_hex: randomHex(16) })
+    );
+  }
+  signetBuildSend(params) { const err = requireSignetSendSupport(this); if (err) throw new Error(err); return this._callStr(this.e.wasm_signet_build_send, JSON.stringify(params)); }
+  signetSignSend(params) { const err = requireSignetSendSupport(this); if (err) throw new Error(err); return this._callStr(this.e.wasm_signet_sign_send, JSON.stringify(params)); }
+  signetWalletAddresses(handle, network = "signet") { const err = requireSignetSendSupport(this); if (err) throw new Error(err); return this._callStr(this.e.wasm_signet_wallet_addresses, JSON.stringify({ handle, network })); }
+  privateNotesOpen(handle, notesBase64) {
+    return this._callStr(
+      this.e.wasm_private_notes_open,
+      JSON.stringify({ handle, notes_base64: notesBase64 })
+    );
+  }
 }
 
 const $ = (id) => document.getElementById(id);
+
+// --- Signet-only experimental send (Mastercoin home-services demo) ---
+// No broadcast endpoint exists on the public Signet API (read-only; POST
+// returns 405 except the faucet /claim), so the UI never auto-broadcasts:
+// it shows the signed hex with a copy button instead.
+export function isMainnetAddress(addr) {
+  const a = String(addr || "").trim();
+  return a.startsWith("1") || a.startsWith("3") || a.toLowerCase().startsWith("bc1");
+}
+const MAX_SAFE_BIG = BigInt(Number.MAX_SAFE_INTEGER);
+export function parseSafeInteger(raw, label) {
+  const text = String(raw ?? "").trim();
+  if (!/^\d+$/.test(text)) throw new Error(`${label} must be a non-negative integer.`);
+  const value = BigInt(text);
+  if (value > MAX_SAFE_BIG) throw new Error(`${label} exceeds the exact integer range (max ${Number.MAX_SAFE_INTEGER}); refused to avoid precision loss.`);
+  return Number(value);
+}
+function safeIntOk(v) {
+  if (typeof v === "number") return Number.isSafeInteger(v);
+  if (typeof v === "string" && /^\d+$/.test(v.trim())) return BigInt(v.trim()) <= MAX_SAFE_BIG;
+  return false;
+}
+export function validateSignetSendInput(v) {
+  if (!v || (v.network !== "signet" && v.network !== "regtest")) return "Sending is Signet-only and experimental: network must be signet or regtest.";
+  if (isMainnetAddress(v.to)) return "Mainnet addresses are refused: Signet-only, no real funds.";
+  if (!v.to) return "Enter a recipient address.";
+  const changeAddress = v.change_address ?? v.change;
+  if (!changeAddress) return "Enter a change address.";
+  if (isMainnetAddress(changeAddress)) return "Mainnet change addresses are refused: Signet-only, no real funds.";
+  for (const [val, label] of [[v.amount_sats, "amount_sats"], [v.amount, "amount"], [v.property_id, "property_id"], [v.fee_rate_sat_vb, "fee_rate_sat_vb"], [v.handle, "handle"]]) {
+    if (val !== undefined && val !== null && val !== "" && !safeIntOk(val)) return `${label} exceeds the exact integer range; refused to avoid precision loss.`;
+  }
+  if (v.kind === "btc" && !(Number(v.amount_sats) > 0)) return "Enter an amount in sats.";
+  if (v.kind === "omni-simple-send" && !(Number(v.property_id) >= 1 && Number(v.amount) > 0)) return "Enter a property ID and amount.";
+  if (!(Number(v.fee_rate_sat_vb) >= 1)) return "Fee rate must be at least 1 sat/vB.";
+  if (!Array.isArray(v.utxos) || v.utxos.length === 0) return "Add at least one UTXO (txid, vout, value_sats, script_pubkey).";
+  return null;
+}
+export function requireSignetSendSupport(wasmLike) {
+  const e = wasmLike && (wasmLike.e || wasmLike.exports || wasmLike);
+  if (!e || typeof e.wasm_signet_build_send !== "function" || typeof e.wasm_signet_sign_send !== "function" || typeof e.wasm_signet_wallet_addresses !== "function") {
+    return "This wallet build is out of date: the Signet send feature is missing from the loaded WASM. Reload the page to fetch the current build, and do not use a saved or copied older copy.";
+  }
+  return null;
+}
+export function signetParamsFingerprint(params) {
+  if (params === null || typeof params !== "object") return JSON.stringify(params);
+  if (Array.isArray(params)) return `[${params.map(signetParamsFingerprint).join(",")}]`;
+  return `{${Object.keys(params).sort().map((k) => `${JSON.stringify(k)}:${signetParamsFingerprint(params[k])}`).join(",")}}`;
+}
+export function reviewedSignetParamsMatch(reviewed, current) {
+  if (!reviewed || !current) return false;
+  return signetParamsFingerprint(reviewed) === signetParamsFingerprint(current);
+}
+export function parseUtxosJson(text) {
+  const parsed = JSON.parse(text);
+  if (!Array.isArray(parsed)) throw new Error("UTXOs must be a JSON array.");
+  return parsed;
+}
 let wasm = null;
 let session = null;
 let nextSubIdx = 1;
@@ -479,6 +590,117 @@ function shortenAddress(addr) {
 
 let addressExpanded = false;
 
+function formatAtomicMsc(atomic) {
+  const n = BigInt(atomic);
+  const whole = n / 100000000n;
+  const frac = (n % 100000000n).toString().padStart(8, "0");
+  return `${whole.toString()}.${frac}`;
+}
+
+function renderPrivateBalance(balance) {
+  const status = $("private-balance-status");
+  const list = $("private-balance-list");
+  if (!status || !list) return;
+  list.replaceChildren();
+  if (!balance) {
+    status.textContent = "Unlock the wallet to see imported notes.";
+    return;
+  }
+  if (!balance.wal_checked) {
+    status.textContent = "These amounts come only from the note packets you imported. Spent status has not been checked against a WAL file.";
+    status.className = "quiet-note balance-notes-only";
+  } else {
+    status.textContent = "Spent status was checked against the private-pool WAL file you imported. This page did not fetch chain data.";
+    status.className = "quiet-note balance-imported-wal";
+  }
+  const assets = Array.isArray(balance.assets) ? balance.assets : [];
+  if (assets.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "quiet-note";
+    empty.textContent = "No unspent private notes imported yet.";
+    list.append(empty);
+    return;
+  }
+  for (const row of assets) {
+    const el = document.createElement("div");
+    el.className = "balance-row";
+    const name = document.createElement("span");
+    name.textContent = row.asset === 1 ? "MSC" : row.name || `property ${row.asset}`;
+    const amt = document.createElement("strong");
+    const source = balance.wal_checked
+      ? "checked against your imported WAL"
+      : "from imported notes only";
+    amt.textContent = `${formatAtomicMsc(row.unspent_atomic)} (${source})`;
+    el.append(name, amt);
+    list.append(el);
+  }
+}
+
+const NOTES_LOAD_FAILED =
+  "Saved private notes could not be loaded. They were left unchanged. Reload the wallet before importing notes or a WAL file.";
+
+function requireSavedNotesWritable() {
+  if (session && session.notesLoadFailed) {
+    throw new Error(NOTES_LOAD_FAILED);
+  }
+}
+
+async function persistPrivateNotes() {
+  if (!session || !wasm) return;
+  requireSavedNotesWritable();
+  const sealed = wasm.privateNotesSeal(session.handle);
+  await idbPut(NOTES_KEY, sealed.notes_base64);
+}
+
+async function loadPrivateNotes() {
+  if (!session || !wasm) return;
+  session.notesLoadFailed = false;
+  const saved = await idbGet(NOTES_KEY);
+  if (typeof saved === "string" && saved.length > 0) {
+    try {
+      wasm.privateNotesOpen(session.handle, saved);
+    } catch (_) {
+      session.notesLoadFailed = true;
+      throw new Error(NOTES_LOAD_FAILED);
+    }
+  }
+}
+
+async function refreshPrivateView() {
+  if (!session || !wasm) {
+    renderPrivateBalance(null);
+    return;
+  }
+  const addr = wasm.privateAddress(session.handle, "signet");
+  session.smsc1 = addr.address;
+  $("primary-addr").value = addr.address;
+  renderHomeAddress(addr.address);
+  if ($("proto-addr")) $("proto-addr").textContent = groupAddress(session.address);
+  await loadPrivateNotes();
+  renderPrivateBalance(wasm.privateBalance(session.handle));
+}
+
+function readFileText(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(reader.error || new Error("Could not read file"));
+    reader.readAsText(file);
+  });
+}
+
+function readFileHex(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const bytes = new Uint8Array(reader.result);
+      resolve(Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join(""));
+    };
+    reader.onerror = () => reject(reader.error || new Error("Could not read file"));
+    reader.readAsArrayBuffer(file);
+  });
+}
+
 function renderHomeAddress(addr) {
   const el = $("home-addr");
   const toggle = $("btn-toggle-addr");
@@ -578,7 +800,92 @@ function currentTheme() {
   return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 }
 
+let signetReviewParams = null;
+const SIGNET_SEND_INPUT_IDS = ["send-kind", "send-to", "send-change", "send-amount", "send-property", "send-fee-rate", "send-utxos"];
+function invalidateSignetReview() {
+  signetReviewParams = null;
+  const confirm = $("btn-send-confirm");
+  if (confirm) confirm.classList.add("hidden");
+  const signedBox = $("send-signed-box");
+  if (signedBox) signedBox.classList.add("hidden");
+  const signedHex = $("send-signed-hex");
+  if (signedHex) signedHex.textContent = "";
+}
+function collectSignetSendParams() {
+  if (!session) throw new Error("Unlock the wallet first.");
+  const kind = $("send-kind").value;
+  const params = {
+    network: "signet", kind, handle: session.handle,
+    to: $("send-to").value.trim(),
+    change_address: $("send-change").value.trim(),
+    fee_rate_sat_vb: parseSafeInteger($("send-fee-rate").value, "fee_rate_sat_vb"),
+    utxos: parseUtxosJson($("send-utxos").value),
+  };
+  if (kind === "btc") params.amount_sats = parseSafeInteger($("send-amount").value, "amount_sats");
+  else { params.property_id = parseSafeInteger($("send-property").value, "property_id"); params.amount = parseSafeInteger($("send-amount").value, "amount"); }
+  return params;
+}
+export function renderSignetWalletAddresses() {
+  const p2pkh = $("send-addr-p2pkh");
+  if (!p2pkh || !wasm || !session) return;
+  try {
+    const a = wasm.signetWalletAddresses(session.handle, "signet");
+    if ($("send-addr-p2pkh")) $("send-addr-p2pkh").textContent = a.receive.p2pkh.address;
+    if ($("send-addr-p2wpkh")) $("send-addr-p2wpkh").textContent = a.receive.p2wpkh.address;
+    if ($("send-addr-change")) $("send-addr-change").textContent = a.change.p2pkh.address;
+    if ($("send-addr-spk")) $("send-addr-spk").textContent = a.receive.p2wpkh.script_pubkey;
+    const changeInput = $("send-change");
+    if (changeInput && !changeInput.value.trim()) changeInput.value = a.change.p2pkh.address;
+  } catch (e) {
+    if ($("send-addr-p2pkh")) $("send-addr-p2pkh").textContent = e.message;
+  }
+}
+function wireSignetSend() {
+  const reviewBtn = $("btn-send-review");
+  if (!reviewBtn) return;
+  for (const id of SIGNET_SEND_INPUT_IDS) {
+    const el = $(id);
+    if (el) {
+      el.addEventListener("input", invalidateSignetReview);
+      el.addEventListener("change", invalidateSignetReview);
+    }
+  }
+  reviewBtn.addEventListener("click", () => {
+    invalidateSignetReview();
+    try {
+      if (!wasm) throw new Error("Wallet engine is still loading.");
+      const supportErr = requireSignetSendSupport(wasm);
+      if (supportErr) throw new Error(supportErr);
+      const params = collectSignetSendParams();
+      const err = validateSignetSendInput(params);
+      if (err) throw new Error(err);
+      const built = wasm.signetBuildSend(params);
+      signetReviewParams = params;
+      $("send-review").textContent = `${built.summary}\nFee: ${built.fee_sats} sats · Change: ${built.change_sats} sats\nUnsigned: ${built.unsigned_tx_hex}`;
+      $("send-review-box").classList.remove("hidden");
+      $("btn-send-confirm").classList.remove("hidden");
+    } catch (e) { invalidateSignetReview(); $("send-review").textContent = e.message; $("send-review-box").classList.remove("hidden"); }
+  });
+  $("btn-send-confirm").addEventListener("click", () => {
+    try {
+      if (!signetReviewParams) throw new Error("Review the send first.");
+      if (!wasm || !session) throw new Error("Unlock the wallet first.");
+      let current;
+      try { current = collectSignetSendParams(); } catch (_) { invalidateSignetReview(); throw new Error("Send inputs changed since review. Review the send again."); }
+      if (!reviewedSignetParamsMatch(signetReviewParams, current)) { invalidateSignetReview(); throw new Error("Send inputs changed since review. Review the send again."); }
+      const signed = wasm.signetSignSend(signetReviewParams);
+      $("send-signed-hex").textContent = signed.signed_tx_hex;
+      $("send-signed-box").classList.remove("hidden");
+      $("send-broadcast-note").textContent = "No Signet broadcast endpoint exists (the public Signet API is read-only), and this page never auto-broadcasts. Copy the signed hex and broadcast it with your own Signet node (sendrawtransaction). Experimental Signet only — not audited, no real funds.";
+    } catch (e) { $("send-review").textContent = e.message; $("send-review-box").classList.remove("hidden"); }
+  });
+  $("btn-send-copy").addEventListener("click", async () => {
+    try { await navigator.clipboard.writeText($("send-signed-hex").textContent); } catch (_) {}
+  });
+}
+
 function wireChrome() {
+  wireSignetSend();
   const themeBtn = $("btn-theme");
   if (themeBtn) {
     themeBtn.addEventListener("click", () => {
@@ -637,9 +944,11 @@ function showUnlocked(sess, mnemonicOnce = null) {
   $("view-unlocked").classList.remove("hidden");
   showWalletShell();
   $("vault-fp").textContent = sess.seed_fingerprint;
-  $("primary-addr").value = sess.address;
+  $("primary-addr").value = sess.smsc1 || "";
   addressExpanded = false;
-  renderHomeAddress(sess.address);
+  renderHomeAddress(sess.smsc1 || "");
+  if ($("proto-addr")) $("proto-addr").textContent = groupAddress(sess.address);
+  refreshPrivateView().catch((e) => showBanner(e.message, true));
   $("subaddr-list").replaceChildren();
   if ($("subaddr-empty")) $("subaddr-empty").classList.remove("hidden");
   $("uri-output").textContent = "";
@@ -650,6 +959,7 @@ function showUnlocked(sess, mnemonicOnce = null) {
   if (mnemonicOnce) {
     showBackupStep(sess, mnemonicOnce);
   }
+  renderSignetWalletAddresses();
   refreshEstimate();
 }
 
@@ -660,6 +970,12 @@ function scrubUnlockedDomAndLock() {
     } catch (_) {}
   }
   scrubSessionSecrets();
+  invalidateSignetReview();
+  for (const id of SIGNET_SEND_INPUT_IDS) { const el = $(id); if (el) el.value = id === "send-kind" ? "btc" : ""; }
+  for (const id of ["send-addr-p2pkh", "send-addr-p2wpkh", "send-addr-change", "send-addr-spk"]) { const el = $(id); if (el) el.textContent = "—"; }
+  const srb = $("send-review-box"); if (srb) srb.classList.add("hidden");
+  const sr = $("send-review"); if (sr) sr.textContent = "";
+  const sh = $("send-signed-hex"); if (sh) sh.textContent = "";
   session = null;
   nextSubIdx = 1;
   $("backup-mnemonic").textContent = "";
@@ -667,12 +983,17 @@ function scrubUnlockedDomAndLock() {
   $("primary-addr").value = "";
   addressExpanded = false;
   renderHomeAddress("");
+  if ($("proto-addr")) $("proto-addr").textContent = "—";
+  renderPrivateBalance(null);
+  if ($("note-packet-file")) $("note-packet-file").value = "";
+  if ($("wal-sync-file")) $("wal-sync-file").value = "";
   if ($("btn-lock")) $("btn-lock").hidden = true;
   $("subaddr-list").replaceChildren();
   if ($("subaddr-empty")) $("subaddr-empty").classList.remove("hidden");
   $("uri-output").textContent = "";
   $("uri-output").classList.add("hidden");
   $("vault-fp").textContent = "—";
+  window.dispatchEvent(new Event("mastercoin-wallet-locked"));
 }
 
 function refreshEstimate() {
@@ -1042,6 +1363,7 @@ async function boot() {
       const unlocked = wasm.unlockMcw(mcw, pass);
       showBanner("Wallet opened.");
       showUnlocked(unlocked);
+      await refreshPrivateView();
     } catch (e) {
       showBanner(e.message, true);
     }
@@ -1067,6 +1389,7 @@ async function boot() {
       shownVault = restored.mcw_base64;
       showBanner("Wallet restored.");
       showUnlocked(restored);
+      await refreshPrivateView();
       restored = null;
     } catch (e) {
       if (restored) {
@@ -1099,6 +1422,7 @@ async function boot() {
       await readShownVault();
       await idbDeleteIfMatch(MCW_KEY, shownVault);
       shownVault = null;
+      await idbDeleteKey(NOTES_KEY);
       $("tab-unlock").classList.add("hidden");
       showWelcome();
       showBanner("Wallet removed from this browser. Restore it with the recovery phrase if you still have the words.");
@@ -1115,7 +1439,10 @@ async function boot() {
     const sess = session;
     scrubSessionSecrets();
     hideBanner();
-    if (sess) showUnlocked(sess);
+    if (sess) {
+      showUnlocked(sess);
+      refreshPrivateView().catch((e) => showBanner(e.message, true));
+    }
     maybeApplyPendingSwUpdate();
   });
 
@@ -1131,6 +1458,43 @@ async function boot() {
   window.addEventListener("pagehide", () => {
     scrubUnlockedDomAndLock();
   });
+
+  const noteFile = $("note-packet-file");
+  if (noteFile) {
+    noteFile.addEventListener("change", async () => {
+      if (!session || !noteFile.files || !noteFile.files[0]) return;
+      try {
+        requireSavedNotesWritable();
+        const packet = await readFileText(noteFile.files[0]);
+        wasm.privateImportNote(session.handle, packet);
+        await persistPrivateNotes();
+        renderPrivateBalance(wasm.privateBalance(session.handle));
+        showBanner("Note packet imported. Amounts come from that packet until you import a WAL file.");
+      } catch (e) {
+        showBanner(e.message, true);
+      } finally {
+        noteFile.value = "";
+      }
+    });
+  }
+  const walFile = $("wal-sync-file");
+  if (walFile) {
+    walFile.addEventListener("change", async () => {
+      if (!session || !walFile.files || !walFile.files[0]) return;
+      try {
+        requireSavedNotesWritable();
+        const walHex = await readFileHex(walFile.files[0]);
+        wasm.privateSyncWal(session.handle, walHex);
+        await persistPrivateNotes();
+        renderPrivateBalance(wasm.privateBalance(session.handle));
+        showBanner("Imported WAL file checked. Spent status comes from that file, not from a live chain lookup.");
+      } catch (e) {
+        showBanner(e.message, true);
+      } finally {
+        walFile.value = "";
+      }
+    });
+  }
 
   $("btn-copy-addr").addEventListener("click", async () => {
     const addr = $("primary-addr").value;
@@ -1220,6 +1584,7 @@ async function boot() {
       await readShownVault();
       await idbDeleteIfMatch(MCW_KEY, shownVault);
       shownVault = null;
+      await idbDeleteKey(NOTES_KEY);
       scrubUnlockedDomAndLock();
       $("view-unlocked").classList.add("hidden");
       $("view-locked").classList.remove("hidden");

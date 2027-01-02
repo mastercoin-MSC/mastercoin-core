@@ -24,6 +24,7 @@
 #include <omnicore/omnicore.h>
 #include <omnicore/parsing.h>
 #include <omnicore/peg.h>
+#include <omnicore/privatetransfer.h>
 #include <omnicore/rpcrequirements.h>
 #include <omnicore/rpctxobject.h>
 #include <omnicore/rpcvalues.h>
@@ -47,6 +48,7 @@
 #include <consensus/amount.h>
 #include <base58.h>
 #include <chainparams.h>
+#include <fs.h>
 #include <init.h>
 #include <interfaces/wallet.h>
 #include <node/context.h>
@@ -70,9 +72,12 @@ using namespace wallet;
 #include <univalue.h>
 
 #include <stdint.h>
+#include <algorithm>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <tuple>
 
 #include <boost/algorithm/string.hpp> // boost::split
@@ -328,12 +333,19 @@ UniValue omni_getnonfungibletokendata(const JSONRPCRequest& request)
         return NullUniValue;
     }
 
-    // Get token range
+    // Get token range. GetNonFungibleTokenRanges() follows LevelDB
+    // little-endian key order, not numeric order, so the last entry
+    // is not necessarily the highest token id: take the numerical
+    // maximum across every range.
+    int64_t maxTokenId = 0;
+    for (const auto& rangeEntry : range) {
+        maxTokenId = std::max(maxTokenId, rangeEntry.second.second);
+    }
     int64_t start{1};
-    int64_t end = std::prev(range.end())->second.second;
+    int64_t end = maxTokenId;
 
     if (!request.params[1].isNull()) {
-        start = request.params[1].getInt<int>();
+        start = request.params[1].getInt<int64_t>();
 
         // Make sure start sane.
         if (start < 1) {
@@ -349,31 +361,45 @@ UniValue omni_getnonfungibletokendata(const JSONRPCRequest& request)
     }
 
     if (!request.params[2].isNull()) {
-        end = request.params[2].getInt<int>();
+        end = request.params[2].getInt<int64_t>();
 
         // Make sure end sane.
         if (end < start) {
             end = start;
-        } else if (end > std::prev(range.end())->second.second) {
-            end = std::prev(range.end())->second.second;
+        } else if (end > maxTokenId) {
+            end = maxTokenId;
         }
     }
 
+    // Bound per-call token expansion so a single RPC call against a large
+    // NFT range cannot exhaust node memory or stall the RPC thread.
+    static constexpr int64_t MAX_NFT_DATA_RANGE = 10000;
+    // start/end are clamped to [1, maxTokenId] above, so end >= start
+    // here; compute the span in unsigned arithmetic regardless.
+    if (start > end || static_cast<uint64_t>(end) - static_cast<uint64_t>(start) >= static_cast<uint64_t>(MAX_NFT_DATA_RANGE)) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER,
+            strprintf("Requested token range exceeds maximum of %d tokens per call; specify tokenidstart and tokenidend",
+                      MAX_NFT_DATA_RANGE));
+    }
+
     UniValue result(UniValue::VARR);
-    for (; start <= end; ++start)
+    // Break on equality instead of ++start past end: incrementing
+    // INT64_MAX would be signed overflow (undefined behaviour).
+    for (int64_t tokenId = start;; ++tokenId)
     {
-        auto owner = pDbNFT->GetNonFungibleTokenValue(propertyId, start, NonFungibleStorage::RangeIndex);
-        auto grantData = pDbNFT->GetNonFungibleTokenValue(propertyId, start, NonFungibleStorage::GrantData);
-        auto issuerData = pDbNFT->GetNonFungibleTokenValue(propertyId, start, NonFungibleStorage::IssuerData);
-        auto holderData = pDbNFT->GetNonFungibleTokenValue(propertyId, start, NonFungibleStorage::HolderData);
+        auto owner = pDbNFT->GetNonFungibleTokenValue(propertyId, tokenId, NonFungibleStorage::RangeIndex);
+        auto grantData = pDbNFT->GetNonFungibleTokenValue(propertyId, tokenId, NonFungibleStorage::GrantData);
+        auto issuerData = pDbNFT->GetNonFungibleTokenValue(propertyId, tokenId, NonFungibleStorage::IssuerData);
+        auto holderData = pDbNFT->GetNonFungibleTokenValue(propertyId, tokenId, NonFungibleStorage::HolderData);
 
         UniValue rpcObj(UniValue::VOBJ);
-        rpcObj.pushKV("index", start);
+        rpcObj.pushKV("index", tokenId);
         rpcObj.pushKV("owner", TryEncodeOmniAddress(owner));
         rpcObj.pushKV("grantdata", grantData);
         rpcObj.pushKV("issuerdata", issuerData);
         rpcObj.pushKV("holderdata", holderData);
         result.push_back(rpcObj);
+        if (tokenId == end) break;
     }
 
     return result;
@@ -1001,6 +1027,9 @@ static UniValue mscrpc(const JSONRPCRequest& request)
 #ifdef ENABLE_WALLET
         case 11:
         {
+            if (!pwallet) {
+                throw JSONRPCError(RPC_WALLET_NOT_FOUND, "Wallet not found");
+            }
             PrintToConsole("Locking pwallet->cs_wallet for %d milliseconds..\n", extra2);
             LOCK(pwallet->cs_wallet);
             UninterruptibleSleep(std::chrono::milliseconds{extra2});
@@ -1220,6 +1249,9 @@ static std::set<std::string> getWalletAddresses(const JSONRPCRequest& request, b
     std::set<std::string> result;
 
 #ifdef ENABLE_WALLET
+    if (!pwallet) {
+        return result;
+    }
     LOCK(pwallet->cs_wallet);
 
     for(const auto& item : pwallet->m_address_book) {
@@ -2162,12 +2194,21 @@ static UniValue omni_gettradehistoryforaddress(const JSONRPCRequest& request)
     EnsureNotProcessingBlock();
 
     std::string address = ParseAddress(request.params[0]);
-    uint64_t count = (request.params.size() > 1) ? request.params[1].getInt<int64_t>() : 10;
+    int64_t countParam = (request.params.size() > 1 && !request.params[1].isNull()) ? request.params[1].getInt<int64_t>() : 10;
+    if (countParam < 0) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Negative count");
+    }
+    uint64_t count = static_cast<uint64_t>(countParam);
     uint32_t propertyId = 0;
 
-    if (request.params.size() > 2) {
+    if (request.params.size() > 2 && !request.params[2].isNull()) {
         propertyId = ParsePropertyId(request.params[2]);
         RequireExistingProperty(propertyId);
+    }
+
+    UniValue response(UniValue::VARR);
+    if (count == 0) {
+        return response;
     }
 
     // Obtain a sorted vector of txids for the address trade history
@@ -2181,8 +2222,7 @@ static UniValue omni_gettradehistoryforaddress(const JSONRPCRequest& request)
 #endif
 
     // Populate the address trade history into JSON objects until we have processed count transactions
-    UniValue response(UniValue::VARR);
-    uint32_t processed = 0;
+    uint64_t processed = 0;
     for(std::vector<uint256>::reverse_iterator it = vecTransactions.rbegin(); it != vecTransactions.rend(); ++it) {
         UniValue txobj(UniValue::VOBJ);
         int populateResult = populateRPCTransactionObject(*it, txobj, "", true, "", pWallet.get());
@@ -2234,7 +2274,11 @@ static UniValue omni_gettradehistoryforpair(const JSONRPCRequest& request)
     // obtain property identifiers for pair & check valid parameters
     uint32_t propertyIdSideA = ParsePropertyId(request.params[0]);
     uint32_t propertyIdSideB = ParsePropertyId(request.params[1]);
-    uint64_t count = (request.params.size() > 2) ? request.params[2].getInt<int64_t>() : 10;
+    int64_t countParam = (request.params.size() > 2 && !request.params[2].isNull()) ? request.params[2].getInt<int64_t>() : 10;
+    if (countParam < 0) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Negative count");
+    }
+    uint64_t count = static_cast<uint64_t>(countParam);
 
     RequireExistingProperty(propertyIdSideA);
     RequireExistingProperty(propertyIdSideB);
@@ -2243,6 +2287,9 @@ static UniValue omni_gettradehistoryforpair(const JSONRPCRequest& request)
 
     // request pair trade history from trade db
     UniValue response(UniValue::VARR);
+    if (count == 0) {
+        return response;
+    }
     pDbTradeList->getTradesForPair(propertyIdSideA, propertyIdSideB, response, count);
     return response;
 }
@@ -2437,7 +2484,23 @@ static UniValue omni_listblocktransactions(const JSONRPCRequest& request)
     // now we want to loop through each of the transactions in the block and run against CMPTxList::exists
     // those that return positive add to our response array
     for(const auto& tx : block.vtx) {
-        if (pDbTransactionList->existsMPTX(tx->GetHash())) {
+        bool isOmniTx = pDbTransactionList->existsMPTX(tx->GetHash());
+        // Shielded MCPT carriers are recorded in the transaction DB, not
+        // the MPTX list; include recorded carriers in block order. The
+        // shared predicate (activation at the recorded height, proven
+        // P2TR carrier input) is the same one omni_gettransaction uses,
+        // so a listed txid always describes -- and a carrier-shaped
+        // witness recorded by another path is never invented here.
+        bool isShieldedCarrier = false;
+        if (!isOmniTx && pDbTransaction != nullptr) {
+            int recordedBlock = 0;
+            uint32_t posInBlock = 0;
+            bool valid = false;
+            isShieldedCarrier = pDbTransaction->FetchTransactionRecord(tx->GetHash(), recordedBlock, posInBlock, valid) &&
+                                recordedBlock == pBlockIndex->nHeight &&
+                                IsRecordedShieldedCarrier(*tx, recordedBlock);
+        }
+        if (isOmniTx || isShieldedCarrier) {
             // later we can add a verbose flag to decode here, but for now callers can send returned txids into gettransaction_MP
             // add the txid into the response as it's an MP transaction
             response.push_back(tx->GetHash().GetHex());
@@ -2449,7 +2512,7 @@ static UniValue omni_listblocktransactions(const JSONRPCRequest& request)
 
 static UniValue omni_listblockstransactions(const JSONRPCRequest& request)
 {
-    RPCHelpMan{"omni_listblocktransactions",
+    RPCHelpMan{"omni_listblockstransactions",
        "\nLists all Omni transactions in a given range of blocks.\n",
        {
            {"firstblock", RPCArg::Type::NUM, RPCArg::Optional::NO, "the index of the first block to consider"},
@@ -2462,8 +2525,8 @@ static UniValue omni_listblockstransactions(const JSONRPCRequest& request)
                    }
        },
        RPCExamples{
-           HelpExampleCli("omni_listblocktransactions", "279007 300000")
-           + HelpExampleRpc("omni_listblocktransactions", "279007, 300000")
+           HelpExampleCli("omni_listblockstransactions", "279007 300000")
+           + HelpExampleRpc("omni_listblockstransactions", "279007, 300000")
        }
     }.Check(request);
 
@@ -2471,9 +2534,16 @@ static UniValue omni_listblockstransactions(const JSONRPCRequest& request)
 
     int blockFirst = request.params[0].getInt<int>();
     int blockLast = request.params[1].getInt<int>();
+    if (blockFirst < 0 || blockLast < 0) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Block height must not be negative");
+    }
+
+    UniValue response(UniValue::VARR);
+    if (blockFirst > blockLast) {
+        return response;
+    }
 
     std::set<uint256> txs;
-    UniValue response(UniValue::VARR);
     pDbTransactionList->GetOmniTxsInBlockRange(blockFirst, blockLast, txs);
 
     for(const uint256& tx : txs) {
@@ -2511,6 +2581,13 @@ static UniValue omni_gettransaction(const JSONRPCRequest& request)
                {RPCResult::Type::NUM, "version", "the transaction version"},
                {RPCResult::Type::NUM, "type_int", "the transaction type as number"},
                {RPCResult::Type::STR, "type", "the transaction type as string"},
+               {RPCResult::Type::STR, "network", /*optional=*/true, "shielded carrier network (MCPT only)"},
+               {RPCResult::Type::STR, "mode", /*optional=*/true, "shielded carrier mode: shield, transfer or unshield (MCPT only)"},
+               {RPCResult::Type::NUM, "propertyid", /*optional=*/true, "shielded carrier property identifier (MCPT only)"},
+               {RPCResult::Type::NUM, "delta", /*optional=*/true, "shielded carrier delta amount (MCPT only)"},
+               {RPCResult::Type::STR_HEX, "merkle_root", /*optional=*/true, "shielded carrier Merkle root (MCPT only)"},
+               {RPCResult::Type::NUM, "memo_len", /*optional=*/true, "shielded carrier memo length in bytes (MCPT only)"},
+               {RPCResult::Type::NUM, "proof_len", /*optional=*/true, "shielded carrier proof length in bytes; proof bytes are not returned (MCPT only)"},
                {RPCResult::Type::ELISION, "", "other transaction type specific properties"},
            }
        },
@@ -2531,8 +2608,13 @@ static UniValue omni_gettransaction(const JSONRPCRequest& request)
 #endif
 
     UniValue txobj(UniValue::VOBJ);
-    int populateResult = populateRPCTransactionObject(hash, txobj, "", false, "", pWallet.get());
-    if (populateResult != 0) PopulateFailure(populateResult);
+    // Recorded shielded carriers are described before Omni payload
+    // parsing (consensus carrier priority); everything else keeps
+    // the usual populate outcome, including -5 for plain Bitcoin txs.
+    int populateResult = populateRPCExplorerTransactionObject(hash, txobj, pWallet.get());
+    if (populateResult != 0) {
+        PopulateFailure(populateResult);
+    }
 
     return txobj;
 }
@@ -2605,7 +2687,7 @@ static UniValue omni_gettransactions(const JSONRPCRequest& request)
         try {
             uint256 hash = ParseHashV(txidValue, "txid");
             UniValue txobj(UniValue::VOBJ);
-            int populateResult = populateRPCTransactionObject(hash, txobj, "", false, "", pWallet.get());
+            int populateResult = populateRPCExplorerTransactionObject(hash, txobj, pWallet.get());
             if (populateResult != 0) PopulateFailure(populateResult);
             response.push_back(txobj);
         } catch (const UniValue& objError) {
@@ -2685,7 +2767,14 @@ static UniValue omni_listtransactions(const JSONRPCRequest& request)
     }
 
     // obtain a sorted list of Omni layer wallet transactions (including STO receipts and pending)
-    std::map<std::string,uint256> walletTransactions = FetchWalletOmniTransactions(*pWallet, nFrom+nCount, nStartBlock, nEndBlock);
+    const uint64_t totalNeeded = static_cast<uint64_t>(nFrom) + static_cast<uint64_t>(nCount);
+    const unsigned int fetchCount = static_cast<unsigned int>(
+        std::min<uint64_t>(totalNeeded, std::numeric_limits<unsigned int>::max()));
+    const int startBlockClamped = static_cast<int>(
+        std::min<int64_t>(nStartBlock, std::numeric_limits<int>::max()));
+    const int endBlockClamped = static_cast<int>(
+        std::min<int64_t>(nEndBlock, std::numeric_limits<int>::max()));
+    std::map<std::string,uint256> walletTransactions = FetchWalletOmniTransactions(*pWallet, fetchCount, startBlockClamped, endBlockClamped);
 
     // reverse iterate over (now ordered) transactions and populate RPC objects for each one
     UniValue response(UniValue::VARR);
@@ -3213,7 +3302,11 @@ static UniValue omni_getcurrentconsensushash(const JSONRPCRequest& request)
 
     EnsureNotProcessingBlock();
 
+    LOCK(cs_tally);
     auto* pblockindex = GetActiveChain().Tip();
+    if (pblockindex == nullptr) {
+        throw JSONRPCError(RPC_INTERNAL_ERROR, "No active chain tip");
+    }
     uint256 blockHash = pblockindex->GetBlockHash();
     uint256 consensusHash = GetConsensusHash();
 
@@ -3222,6 +3315,220 @@ static UniValue omni_getcurrentconsensushash(const JSONRPCRequest& request)
     response.pushKV("blockhash", blockHash.GetHex());
     response.pushKV("consensushash", consensusHash.GetHex());
 
+    return response;
+}
+
+static UniValue omni_getprivatepoolinfo(const JSONRPCRequest& request)
+{
+    RPCHelpMan{"omni_getprivatepoolinfo",
+       "\nReturns read-only state of the consensus-enforced Plonky3 shielded pool\n"
+       "(activation status, note tree capacity, exit-only reserve mode, current Merkle root,\n"
+       "and optional per-property shielded supply).\n",
+       {
+           {"propertyid", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "optional property identifier to include shielded supply for"},
+       },
+       RPCResult{
+           RPCResult::Type::OBJ, "", "",
+           {
+               {RPCResult::Type::BOOL, "activated", "whether FEATURE_PRIVATE_TRANSFER is active at the current block height"},
+               {RPCResult::Type::NUM, "block", "current Omni consensus block height"},
+               {RPCResult::Type::NUM, "note_count", "number of note commitments currently in the Merkle tree"},
+               {RPCResult::Type::NUM, "entry_cap", "leaf count at which new Shield/Transfer entries stop to reserve exit headroom"},
+               {RPCResult::Type::NUM, "tree_capacity", "total leaf capacity of the note Merkle tree (2^20)"},
+               {RPCResult::Type::NUM, "remaining_entry_slots", "remaining 2-leaf Shield/Transfer slots before exit-only mode"},
+               {RPCResult::Type::BOOL, "exit_only_mode", "true when Shield/Transfer are closed while Unshield exits remain unconditionally open"},
+               {RPCResult::Type::BOOL, "terminal_drain_mode", "true when the Merkle tree is full and Unshield drains without leaf insertion"},
+               {RPCResult::Type::STR_HEX, "current_note_root", "current 32-byte Poseidon2 Merkle root hex (empty string if tree is empty)"},
+               {RPCResult::Type::NUM, "propertyid", /*optional=*/true, "queried property identifier (when supplied)"},
+               {RPCResult::Type::STR, "shielded_supply", /*optional=*/true, "formatted shielded supply for propertyid (when supplied)"},
+               {RPCResult::Type::NUM, "shielded_supply_raw", /*optional=*/true, "raw base-unit shielded supply for propertyid (when supplied)"},
+           }
+       },
+       RPCExamples{
+           HelpExampleCli("omni_getprivatepoolinfo", "")
+           + HelpExampleCli("omni_getprivatepoolinfo", "1")
+           + HelpExampleRpc("omni_getprivatepoolinfo", "1")
+       }
+    }.Check(request);
+
+    EnsureNotProcessingBlock();
+
+    const bool hasProperty = request.params.size() > 0 && !request.params[0].isNull();
+    uint32_t propertyId = 0;
+    if (hasProperty) {
+        propertyId = ParsePropertyId(request.params[0]);
+        RequireExistingProperty(propertyId);
+    }
+
+    int height = 0;
+    bool activated = false;
+    PrivatePoolInfo info;
+    uint64_t supplyRaw = 0;
+    std::string supplyFormatted;
+    {
+        LOCK(cs_tally);
+        height = GetHeight();
+        activated = IsFeatureActivated(FEATURE_PRIVATE_TRANSFER, height);
+        if (!GetPrivatePoolInfo(info)) {
+            throw JSONRPCError(RPC_INTERNAL_ERROR, "Failed to query private pool state");
+        }
+        if (hasProperty) {
+            supplyRaw = PrivatePoolSupply(propertyId);
+            supplyFormatted = FormatMP(propertyId, static_cast<int64_t>(supplyRaw));
+        }
+    }
+
+    UniValue response(UniValue::VOBJ);
+    response.pushKV("activated", activated);
+    response.pushKV("block", height);
+    response.pushKV("note_count", static_cast<int64_t>(info.note_count));
+    response.pushKV("entry_cap", static_cast<int64_t>(info.entry_cap));
+    response.pushKV("tree_capacity", static_cast<int64_t>(info.tree_capacity));
+    response.pushKV("remaining_entry_slots", static_cast<int64_t>(info.remaining_entry_slots));
+    response.pushKV("exit_only_mode", info.exit_only_mode);
+    response.pushKV("terminal_drain_mode", info.terminal_drain_mode);
+    response.pushKV("current_note_root", info.current_note_root_hex);
+    if (hasProperty) {
+        response.pushKV("propertyid", static_cast<int64_t>(propertyId));
+        response.pushKV("shielded_supply", supplyFormatted);
+        response.pushKV("shielded_supply_raw", static_cast<int64_t>(supplyRaw));
+    }
+    return response;
+}
+
+static UniValue omni_getprivatepoolleaves(const JSONRPCRequest& request)
+{
+    RPCHelpMan{"omni_getprivatepoolleaves",
+       "\nReturns a paginated slice of ordered 32-byte note commitments from the\n"
+       "consensus-enforced Plonky3 shielded pool so wallets can rebuild Merkle\n"
+       "authentication paths for guaranteed Unshield exits directly over RPC.\n",
+       {
+           {"startindex", RPCArg::Type::NUM, RPCArg::Default{0}, "0-based leaf index to start reading from"},
+           {"count", RPCArg::Type::NUM, RPCArg::Default{1024}, "maximum leaves to return (1..4096)"},
+       },
+       RPCResult{
+           RPCResult::Type::OBJ, "", "",
+           {
+               {RPCResult::Type::BOOL, "activated", "whether FEATURE_PRIVATE_TRANSFER is active at the current block height"},
+               {RPCResult::Type::NUM, "block", "current Omni consensus block height"},
+               {RPCResult::Type::NUM, "total_leaves", "total number of leaves currently in the note Merkle tree"},
+               {RPCResult::Type::NUM, "start_index", "requested starting leaf index"},
+               {RPCResult::Type::NUM, "returned", "number of leaves returned in this page"},
+               {RPCResult::Type::STR_HEX, "current_note_root", "current 32-byte Poseidon2 Merkle root hex (empty string if empty)"},
+               {RPCResult::Type::ARR, "leaves", "ordered 64-char hex note commitments",
+                   {
+                       {RPCResult::Type::STR_HEX, "", "32-byte note commitment hex"},
+                   }
+               },
+           }
+       },
+       RPCExamples{
+           HelpExampleCli("omni_getprivatepoolleaves", "0 100")
+           + HelpExampleRpc("omni_getprivatepoolleaves", "0, 100")
+       }
+    }.Check(request);
+
+    EnsureNotProcessingBlock();
+
+    int64_t startArg = 0;
+    if (request.params.size() > 0 && !request.params[0].isNull()) {
+        startArg = request.params[0].getInt<int64_t>();
+        if (startArg < 0) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "startindex must be non-negative");
+        }
+    }
+    int64_t countArg = 1024;
+    if (request.params.size() > 1 && !request.params[1].isNull()) {
+        countArg = request.params[1].getInt<int64_t>();
+        if (countArg < 1 || static_cast<uint64_t>(countArg) > MAX_PRIVATE_POOL_LEAVES_PAGE) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER,
+                strprintf("count must be between 1 and %u", unsigned(MAX_PRIVATE_POOL_LEAVES_PAGE)));
+        }
+    }
+
+    int height = 0;
+    bool activated = false;
+    PrivatePoolInfo info;
+    std::vector<std::string> leaves;
+    uint64_t totalLeaves = 0;
+    {
+        LOCK(cs_tally);
+        height = GetHeight();
+        activated = IsFeatureActivated(FEATURE_PRIVATE_TRANSFER, height);
+        if (!GetPrivatePoolInfo(info) ||
+            !GetPrivatePoolLeaves(static_cast<uint64_t>(startArg),
+                                  static_cast<uint64_t>(countArg),
+                                  leaves,
+                                  totalLeaves)) {
+            throw JSONRPCError(RPC_INTERNAL_ERROR, "Failed to query private pool leaves");
+        }
+    }
+
+    UniValue leavesArr(UniValue::VARR);
+    for (const auto& leafHex : leaves) {
+        leavesArr.push_back(leafHex);
+    }
+
+    UniValue response(UniValue::VOBJ);
+    response.pushKV("activated", activated);
+    response.pushKV("block", height);
+    response.pushKV("total_leaves", static_cast<int64_t>(totalLeaves));
+    response.pushKV("start_index", startArg);
+    response.pushKV("returned", static_cast<int64_t>(leaves.size()));
+    response.pushKV("current_note_root", info.current_note_root_hex);
+    response.pushKV("leaves", leavesArr);
+    return response;
+}
+
+static UniValue omni_isprivatenullifierspent(const JSONRPCRequest& request)
+{
+    RPCHelpMan{"omni_isprivatenullifierspent",
+       "\nChecks whether a 32-byte Plonky3 note nullifier has been spent in the\n"
+       "consensus-enforced shielded pool.\n",
+       {
+           {"nullifier", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "64-character hex-encoded 32-byte nullifier"},
+       },
+       RPCResult{
+           RPCResult::Type::OBJ, "", "",
+           {
+               {RPCResult::Type::BOOL, "activated", "whether FEATURE_PRIVATE_TRANSFER is active at the current block height"},
+               {RPCResult::Type::NUM, "block", "current Omni consensus block height"},
+               {RPCResult::Type::STR_HEX, "nullifier", "normalized lowercase 64-char hex nullifier"},
+               {RPCResult::Type::BOOL, "spent", "true if the nullifier is in the spent set"},
+           }
+       },
+       RPCExamples{
+           HelpExampleCli("omni_isprivatenullifierspent", "\"0000000000000000000000000000000000000000000000000000000000000001\"")
+           + HelpExampleRpc("omni_isprivatenullifierspent", "\"0000000000000000000000000000000000000000000000000000000000000001\"")
+       }
+    }.Check(request);
+
+    EnsureNotProcessingBlock();
+
+    const std::string nfHex = request.params[0].get_str();
+    if (nfHex.size() != 64 || !IsHex(nfHex)) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "nullifier must be a 64-character hex string");
+    }
+    const std::vector<unsigned char> nfBytes = ParseHex(nfHex);
+    if (nfBytes.size() != 32) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "nullifier must decode to exactly 32 bytes");
+    }
+
+    int height = 0;
+    bool activated = false;
+    bool spent = true;
+    {
+        LOCK(cs_tally);
+        height = GetHeight();
+        activated = IsFeatureActivated(FEATURE_PRIVATE_TRANSFER, height);
+        spent = IsPrivateNullifierSpent(nfBytes.data());
+    }
+
+    UniValue response(UniValue::VOBJ);
+    response.pushKV("activated", activated);
+    response.pushKV("block", height);
+    response.pushKV("nullifier", HexStr(nfBytes));
+    response.pushKV("spent", spent);
     return response;
 }
 
@@ -3250,12 +3557,16 @@ static UniValue omni_getmetadexhash(const JSONRPCRequest& request)
     EnsureNotProcessingBlock();
 
     uint32_t propertyId = 0;
-    if (request.params.size() > 0) {
+    if (request.params.size() > 0 && !request.params[0].isNull()) {
         propertyId = ParsePropertyId(request.params[0]);
         RequireExistingProperty(propertyId);
     }
 
+    LOCK(cs_tally);
     auto* pblockindex = GetActiveChain().Tip();
+    if (pblockindex == nullptr) {
+        throw JSONRPCError(RPC_INTERNAL_ERROR, "No active chain tip");
+    }
     uint256 blockHash = pblockindex->GetBlockHash();
     uint256 metadexHash = GetMetaDExHash(propertyId);
 
@@ -3295,7 +3606,11 @@ static UniValue omni_getbalanceshash(const JSONRPCRequest& request)
     uint32_t propertyId = ParsePropertyId(request.params[0]);
     RequireExistingProperty(propertyId);
 
+    LOCK(cs_tally);
     auto* pblockindex = GetActiveChain().Tip();
+    if (pblockindex == nullptr) {
+        throw JSONRPCError(RPC_INTERNAL_ERROR, "No active chain tip");
+    }
     uint256 blockHash = pblockindex->GetBlockHash();
     uint256 balancesHash = GetBalancesHash(propertyId);
 
@@ -3333,10 +3648,36 @@ static UniValue omni_exportsnapshot(const JSONRPCRequest& request)
     EnsureNotProcessingBlock();
 
     const std::string dir = request.params[0].get_str();
+    if (dir.empty() || dir.find('\0') != std::string::npos) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Snapshot directory must be a non-empty path without NUL bytes");
+    }
+    const fs::path targetPath = fs::u8path(dir);
+    if (HasSymlinkedPathComponent(targetPath)) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Snapshot directory must not be a symlink");
+    }
+    std::error_code ec;
+    const std::filesystem::file_status symStatus = std::filesystem::symlink_status(targetPath, ec);
+    if (!ec && std::filesystem::exists(symStatus) && !std::filesystem::is_directory(symStatus)) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Snapshot directory path exists and is not a directory");
+    }
+    extern fs::path pathStateFiles;
+    if (!pathStateFiles.empty()) {
+        std::error_code ecTarget, ecPersist;
+        const fs::path canonTarget = std::filesystem::weakly_canonical(targetPath, ecTarget);
+        const fs::path canonPersist = std::filesystem::weakly_canonical(pathStateFiles, ecPersist);
+        if (!ecTarget && !ecPersist && canonTarget == canonPersist) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Snapshot directory must not be the live MP_persist directory");
+        }
+    }
+
+    // Hold cs_tally across tip lookup, export, and response hashing so a
+    // concurrently connecting block cannot skew the exported files against
+    // the reported cutover_height/blockhash/consensushash/statehash.
+    LOCK(cs_tally);
     auto* pblockindex = GetActiveChain().Tip();
     if (pblockindex == nullptr) throw JSONRPCError(RPC_INTERNAL_ERROR, "No active chain tip");
     std::string error;
-    if (!ExportSnapshot(fs::u8path(dir), pblockindex, error)) {
+    if (!ExportSnapshot(targetPath, pblockindex, error)) {
         throw JSONRPCError(RPC_INTERNAL_ERROR, "Snapshot export failed: " + error);
     }
     UniValue response(UniValue::VOBJ);
@@ -3374,7 +3715,10 @@ static UniValue omni_verifysnapshot(const JSONRPCRequest& request)
     EnsureNotProcessingBlock();
 
     const std::string dir = request.params[0].get_str();
-    const bool hasOracle = request.params.size() > 1;
+    if (dir.empty() || dir.find('\0') != std::string::npos) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Snapshot directory must be a non-empty path without NUL bytes");
+    }
+    const bool hasOracle = request.params.size() > 1 && !request.params[1].isNull();
     const uint256 oracleHash = hasOracle ? ParseHashV(request.params[1], "oracleconsensushash") : uint256();
     SnapshotManifest manifest;
     std::string error;
@@ -3613,6 +3957,9 @@ static const CRPCCommand commands[] =
     { "omni layer (data retrieval)", "omni_gettradehistoryforaddress", &omni_gettradehistoryforaddress,  {"address", "count", "propertyid"} },
     { "omni layer (data retrieval)", "omni_gettradehistoryforpair",    &omni_gettradehistoryforpair,     {"propertyid", "propertyidsecond", "count"} },
     { "omni layer (data retrieval)", "omni_getcurrentconsensushash",   &omni_getcurrentconsensushash,    {} },
+    { "omni layer (data retrieval)", "omni_getprivatepoolinfo",        &omni_getprivatepoolinfo,         {"propertyid"} },
+    { "omni layer (data retrieval)", "omni_getprivatepoolleaves",      &omni_getprivatepoolleaves,       {"startindex", "count"} },
+    { "omni layer (data retrieval)", "omni_isprivatenullifierspent",   &omni_isprivatenullifierspent,    {"nullifier"} },
     { "omni layer (data retrieval)", "omni_exportsnapshot",            &omni_exportsnapshot,             {"directory"} },
     { "omni layer (data retrieval)", "omni_verifysnapshot",            &omni_verifysnapshot,             {"directory", "oracleconsensushash"} },
     { "omni layer (data retrieval)", "omni_getpayload",                &omni_getpayload,                 {"txid"} },

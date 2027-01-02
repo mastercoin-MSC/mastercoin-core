@@ -1275,16 +1275,33 @@ function renderReceiveQr(text) {
   });
   $("send-contact-select").addEventListener("change", applySelectedContactAddress);
 
+  function isCanonicalStarkPrivate(s) {
+    const t = (s || "").trim();
+    if (!t) return false;
+    const hasLower = /[a-z]/.test(t);
+    const hasUpper = /[A-Z]/.test(t);
+    if (hasLower && hasUpper) return false;
+    const low = t.toLowerCase();
+    const lens = { msc1: [63, 116], smsc1: [64, 117], tmsc1: [64, 117], rmsc1: [64, 117] };
+    for (const prefix of Object.keys(lens)) {
+      if (low.startsWith(prefix) && lens[prefix].includes(low.length)) return true;
+    }
+    return false;
+  }
+
   function isShieldedAddr(s) {
     const t = (s || "").trim();
     if (t.startsWith("msc1:") || t.startsWith("MSC1:")) return false;
     const low = t.toLowerCase();
-    return low.startsWith("msc1") || low.startsWith("tmsc1") || low.startsWith("rmsc1");
+    return low.startsWith("msc1") || low.startsWith("smsc1") || low.startsWith("tmsc1") || low.startsWith("rmsc1");
   }
 
   function buildShieldedSendPayload(destText, assetId, amount, memo, batched) {
     const trimmed = (destText || "").trim();
     if (!trimmed) return { error: "Enter a recipient shielded address (msc1... / tmsc1... / rmsc1..., zero JSON)." };
+    if (isCanonicalStarkPrivate(trimmed)) {
+      return { error: "Canonical unified StarkPrivate recipients are not supported by Hybrid-PQ Send Studio." };
+    }
     if (isShieldedAddr(trimmed)) {
       return {
         payload: {
@@ -1369,7 +1386,10 @@ function renderReceiveQr(text) {
   function detectRail(addr) {
     const t = (addr || "").trim();
     const low = t.toLowerCase();
-    if (low.startsWith("msc1") || low.startsWith("tmsc1") || low.startsWith("rmsc1")) {
+    if (isCanonicalStarkPrivate(t)) {
+      return { rail: "stark_private", label: "STARK private (unsupported in Hybrid-PQ Send)" };
+    }
+    if (low.startsWith("msc1") || low.startsWith("smsc1") || low.startsWith("tmsc1") || low.startsWith("rmsc1")) {
       return { rail: "shielded_pq", label: "Private PQ (Shielded)" };
     }
     if (low.startsWith("qs1") || low.startsWith("qst1") || low.startsWith("qsbt1")) {
@@ -2973,6 +2993,12 @@ function renderReceiveQr(text) {
       return false;
     }
     const d = res.data;
+    if (d.recipient_kind === "stark_private") {
+      const msg = "Canonical unified StarkPrivate recipients are not supported by Hybrid-PQ Send Studio.";
+      showToast("Rejected payment link: " + msg);
+      if ($("quick-uri-status")) $("quick-uri-status").textContent = msg;
+      return false;
+    }
     if ($("send-dest") && d.recipient) {
       $("send-dest").value = d.recipient;
       updateSendRailBadge();

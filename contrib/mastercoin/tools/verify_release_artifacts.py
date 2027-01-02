@@ -16,7 +16,7 @@ ceremony (checklist Step 5 in `doc/mastercoin/release/24.1-RELEASE-CHECKLIST.md`
    `.sha256` files, when present, must agree with `SHA256SUMS`.
 3. Version consistency: every bundle embeds the same version label, the
    label matches the workflow tag pattern
-   `^v[0-9]+\\.[0-9]+\\.[0-9]+([.-][0-9A-Za-z.-]+)?$` (or `--tag`), and
+   `^v[0-9]+\\.[0-9]+\\.[0-9]+(rc[0-9]+|([.-][0-9A-Za-z.-]+))?$` (or `--tag`), and
    `dev-<short-sha>` dry-run labels are rejected unless `--allow-dev`.
 4. Bundle contents: each archive contains the expected C++ binaries
    (`omnicored`, `omnicore-cli`, `bitcoin-tx`, `bitcoin-wallet`,
@@ -64,7 +64,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_SECURITY_MD = REPO_ROOT / "SECURITY.md"
 RELEASE_GPG_FPR = "5E2BCEFBED00B4FE2F58062811C96EA594D5694D"
 
-TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?\Z")
+TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+|([.-][0-9A-Za-z.-]+))?\Z")
 DEV_RE = re.compile(r"^dev-[0-9a-f]{7,40}\Z")
 _SHA_LINE_RE = re.compile(r"^([0-9a-f]{64})[ ]([ *])([^ \t\r\n][^\r\n]*)\Z")
 _BUNDLE_RE = re.compile(

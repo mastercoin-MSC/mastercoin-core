@@ -15,7 +15,8 @@ use mastercoin_wire::tx::OutPoint;
 const NOW: u64 = 1_800_000_000;
 const CEILING: u64 = 50_000_000;
 const AMOUNT: u64 = 10_000_000;
-const FUNDING_SATS: u64 = 25_000;
+// BTC locks (property_id 0) require funding to cover amount_atomic sats.
+const FUNDING_SATS: u64 = AMOUNT + 25_000;
 
 fn sk(seed: u8) -> SecretKey {
     let mut bytes = [0u8; 32];
@@ -50,7 +51,7 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
-    fixture_with(Network::Regtest, 1, CEILING, NOW - 10, NOW + 10_000)
+    fixture_with(Network::Regtest, 0, CEILING, NOW - 10, NOW + 10_000)
 }
 
 fn fixture_with(
@@ -238,7 +239,7 @@ fn fund_twice_is_invalid_transition() {
 
 #[test]
 fn under_bonded_arbiter_rejected() {
-    let mut fx = fixture_with(Network::Regtest, 1, AMOUNT - 1, NOW - 10, NOW + 10_000);
+    let mut fx = fixture_with(Network::Regtest, 0, AMOUNT - 1, NOW - 10, NOW + 10_000);
     let err = ChannelEscrow::propose(fx.terms.clone(), &mut fx.registry, NOW).unwrap_err();
     assert!(matches!(err, ChannelEscrowError::UnderBonded { .. }));
 }
@@ -276,6 +277,130 @@ fn revoked_arbiter_rejected() {
     fx.registry.apply_revocation(&revocation).unwrap();
     let err = ChannelEscrow::propose(fx.terms.clone(), &mut fx.registry, NOW).unwrap_err();
     assert_eq!(err, ChannelEscrowError::ArbiterRevoked);
+}
+
+#[test]
+fn require_eligible_rejects_after_apply_revocation() {
+    // Regression (PR #1134 Gemini QA [B1]): apply_revocation no longer
+    // mutates the signed profile's `revoked` flag, so require_eligible
+    // must consult the registry's revoked_at map itself.
+    let mut fx = fixture();
+    fx.registry
+        .require_eligible(&fx.arbiter.compressed_pubkey(), AMOUNT, NOW)
+        .expect("eligible before revocation");
+    assert!(!fx.registry.is_revoked(&fx.arbiter.compressed_pubkey()));
+    let mut revocation = ArbiterRevocation {
+        arbiter_pubkey: fx.arbiter.compressed_pubkey(),
+        revoked_at_unix: NOW,
+        reason_code: 1,
+        signer_pubkey: fx.insurer.compressed_pubkey(),
+        signature: Vec::new(),
+    };
+    revocation.sign(&fx.insurer).unwrap();
+    fx.registry.apply_revocation(&revocation).unwrap();
+    assert!(fx.registry.is_revoked(&fx.arbiter.compressed_pubkey()));
+    // The stored profile still reads revoked == false (its signature
+    // covers the flag); that must not be treated as unrevoked.
+    assert!(!fx.registry.get(&fx.arbiter.compressed_pubkey()).unwrap().revoked);
+    let err = fx
+        .registry
+        .require_eligible(&fx.arbiter.compressed_pubkey(), AMOUNT, NOW)
+        .unwrap_err();
+    assert_eq!(err, ChannelEscrowError::ArbiterRevoked);
+}
+
+#[test]
+fn require_eligible_rejects_after_apply_bond_claim() {
+    // Same [B1] regression via the bond-claim path: a verified
+    // equivocation claim records revoked_at without touching the
+    // signed profile, and require_eligible must still fail closed.
+    let mut fx = fixture();
+    let escrow_id = [0x43; 32];
+    let claimant = fx.buyer.clone();
+    let mut claim = BondClaim {
+        arbiter_pubkey: fx.arbiter.compressed_pubkey(),
+        escrow_id,
+        reason: BondClaimReason::Equivocation,
+        evidence: EquivocationEvidence {
+            ruling_a: SignedAction::sign(
+                escrow_id,
+                ACTION_RULE,
+                nonce(1),
+                ruling_payload(RulingOutcome::ReleaseToSeller),
+                &fx.arbiter,
+            ),
+            ruling_b: SignedAction::sign(
+                escrow_id,
+                ACTION_RULE,
+                nonce(2),
+                ruling_payload(RulingOutcome::RefundToBuyer),
+                &fx.arbiter,
+            ),
+        },
+        claimant_pubkey: claimant.compressed_pubkey(),
+        signature: Vec::new(),
+    };
+    claim.sign(&claimant).unwrap();
+    fx.registry.apply_bond_claim(&claim, NOW).unwrap();
+    assert!(fx.registry.is_revoked(&fx.arbiter.compressed_pubkey()));
+    assert!(!fx.registry.get(&fx.arbiter.compressed_pubkey()).unwrap().revoked);
+    let err = fx
+        .registry
+        .require_eligible(&fx.arbiter.compressed_pubkey(), AMOUNT, NOW)
+        .unwrap_err();
+    assert_eq!(err, ChannelEscrowError::ArbiterRevoked);
+}
+
+#[test]
+fn clearing_signed_revoked_flag_without_resigning_is_rejected() {
+    // A profile the arbiter itself signed with revoked=true is revoked.
+    let arbiter = sk(33);
+    let insurer = sk(44);
+    let mut profile = issue_profile(
+        &arbiter,
+        &insurer,
+        10,
+        CEILING,
+        None,
+        [0x44; 32],
+        NOW - 100,
+        NOW + 10_000,
+    )
+    .unwrap();
+    profile.revoked = true;
+    profile.sign(&arbiter).unwrap();
+    assert_eq!(
+        verify_arbiter_eligible(&profile, AMOUNT, NOW).unwrap_err(),
+        ChannelEscrowError::ArbiterRevoked
+    );
+    // Clearing the flag without the arbiter's key (no re-sign) breaks
+    // the profile signature, which now covers `revoked`.
+    let mut cleared = profile.clone();
+    cleared.revoked = false;
+    assert!(cleared.verify_profile_signature().is_err());
+    assert!(verify_arbiter_eligible(&cleared, AMOUNT, NOW).is_err());
+    // A registry that applied a signed revocation still rejects a
+    // freshly presented copy whose signed flag reads revoked=false:
+    // revocation derives from the signed revocation, not the flag.
+    let mut fx = fixture();
+    let mut revocation = ArbiterRevocation {
+        arbiter_pubkey: fx.arbiter.compressed_pubkey(),
+        revoked_at_unix: NOW,
+        reason_code: 1,
+        signer_pubkey: fx.insurer.compressed_pubkey(),
+        signature: Vec::new(),
+    };
+    revocation.sign(&fx.insurer).unwrap();
+    fx.registry.apply_revocation(&revocation).unwrap();
+    let stored = fx.registry.get(&fx.arbiter.compressed_pubkey()).unwrap();
+    assert!(!stored.revoked);
+    assert!(stored.verify_profile_signature().is_ok());
+    assert_eq!(
+        fx.registry
+            .verify_registered_eligible(&fx.arbiter.compressed_pubkey(), AMOUNT, NOW)
+            .unwrap_err(),
+        ChannelEscrowError::ArbiterRevoked
+    );
 }
 
 #[test]
@@ -395,28 +520,11 @@ fn seller_cannot_be_arbiter() {
 
 #[test]
 fn omni_mainnet_token_p2tr_funding_refused() {
+    // Token locks are now refused on every network at validate/propose
+    // time, which subsumes the former mainnet-only funding refusal.
     let mut fx = fixture_with(Network::Mainnet, 1, CEILING, NOW - 10, NOW + 10_000);
-    let mut escrow = propose(&mut fx);
-    let auth = SignedAction::sign(
-        escrow.terms.escrow_id(),
-        ACTION_FUND,
-        nonce(1),
-        [0x21; 32],
-        &fx.buyer,
-    );
-    let err = escrow
-        .mark_funded(
-            &mut fx.registry,
-            NOW,
-            OutPoint {
-                txid: [0xab; 32],
-                vout: 1,
-            },
-            FUNDING_SATS,
-            &auth,
-        )
-        .unwrap_err();
-    assert_eq!(err, ChannelEscrowError::OmniMainnetTaprootRefused);
+    let err = ChannelEscrow::propose(fx.terms.clone(), &mut fx.registry, NOW).unwrap_err();
+    assert!(matches!(err, ChannelEscrowError::Policy(_)), "got: {err:?}");
 }
 
 #[test]
@@ -778,7 +886,7 @@ fn coordinator_rejects_nonzero_milestone_id() {
 
 #[test]
 fn aggregate_exposure_rejects_second_full_ceiling_escrow() {
-    let mut fx = fixture_with(Network::Regtest, 1, AMOUNT, NOW - 10, NOW + 10_000);
+    let mut fx = fixture_with(Network::Regtest, 0, AMOUNT, NOW - 10, NOW + 10_000);
     let mut first = ChannelEscrow::propose(fx.terms.clone(), &mut fx.registry, NOW).unwrap();
     fund(&mut first, &mut fx);
     let mut second_terms = fx.terms.clone();
@@ -845,7 +953,7 @@ fn propose_rejects_past_timeout() {
 
 #[test]
 fn surety_expiry_mid_dispute_allows_mutual_refund_not_buyer_only() {
-    let mut fx = fixture_with(Network::Regtest, 1, CEILING, NOW - 10, NOW + 50);
+    let mut fx = fixture_with(Network::Regtest, 0, CEILING, NOW - 10, NOW + 50);
     let mut escrow = propose(&mut fx);
     fund(&mut escrow, &mut fx);
     let dispute = SignedAction::sign(
@@ -943,7 +1051,7 @@ fn older_attestation_cannot_replace_live_profile() {
 
 #[test]
 fn propose_does_not_reserve_and_duplicate_escrow_id_rejected() {
-    let mut fx = fixture_with(Network::Regtest, 1, AMOUNT, NOW - 10, NOW + 10_000);
+    let mut fx = fixture_with(Network::Regtest, 0, AMOUNT, NOW - 10, NOW + 10_000);
     let first = ChannelEscrow::propose(fx.terms.clone(), &mut fx.registry, NOW).unwrap();
     assert_eq!(
         fx.registry
@@ -1096,7 +1204,7 @@ fn finding2_parity_negation_cannot_self_certify_or_bypass_revocation() {
 
 #[test]
 fn finding3_replacement_cannot_drop_ceiling_below_reserved_exposure() {
-    let mut fx = fixture_with(Network::Regtest, 1, AMOUNT, NOW - 10, NOW + 10_000);
+    let mut fx = fixture_with(Network::Regtest, 0, AMOUNT, NOW - 10, NOW + 10_000);
     let mut escrow = propose(&mut fx);
     fund(&mut escrow, &mut fx);
     let lowered = issue_profile(
@@ -1161,4 +1269,69 @@ fn finding4_coordinator_propose_and_fund_use_escrow_gates() {
     };
     let err = coordinator.handle(&fund, Some(&escrow)).unwrap_err();
     assert_eq!(err, ChannelEscrowError::ArbiterRevoked);
+}
+
+#[test]
+fn token_locks_refused_on_every_network_until_supported() {
+    // Settlement builds a BTC-only PSBT, so a token lock (property_id != 0)
+    // must be refused everywhere, not only on mainnet.
+    for network in [Network::Regtest, Network::Testnet, Network::Mainnet] {
+        let mut fx = fixture_with(network, 1, CEILING, NOW - 10, NOW + 10_000);
+        let err = fx.terms.validate().unwrap_err();
+        assert!(
+            matches!(err, ChannelEscrowError::Policy(_)),
+            "network {network:?} got: {err:?}"
+        );
+        let err = ChannelEscrow::propose(fx.terms.clone(), &mut fx.registry, NOW).unwrap_err();
+        assert!(
+            matches!(err, ChannelEscrowError::Policy(_)),
+            "network {network:?} got: {err:?}"
+        );
+    }
+
+    // A token lock smuggled in by mutating the public terms after a BTC
+    // propose must still be refused at funding time.
+    let mut fx = fixture_with(Network::Regtest, 0, CEILING, NOW - 10, NOW + 10_000);
+    let mut escrow = propose(&mut fx);
+    escrow.terms.property_id = 31;
+    let err = escrow.ensure_funding_script_allowed().unwrap_err();
+    assert!(matches!(err, ChannelEscrowError::Policy(_)), "got: {err:?}");
+    let auth = SignedAction::sign(
+        escrow.terms.escrow_id(),
+        ACTION_FUND,
+        nonce(1),
+        [0x21; 32],
+        &fx.buyer,
+    );
+    let err = escrow
+        .mark_funded(
+            &mut fx.registry,
+            NOW,
+            OutPoint {
+                txid: [0xab; 32],
+                vout: 1,
+            },
+            FUNDING_SATS,
+            &auth,
+        )
+        .unwrap_err();
+    assert!(matches!(err, ChannelEscrowError::Policy(_)), "got: {err:?}");
+    assert_eq!(escrow.state, ChannelEscrowState::Proposed);
+
+    // Positive control: a BTC lock (property_id 0) still proposes.
+    let mut fx = fixture_with(Network::Regtest, 0, CEILING, NOW - 10, NOW + 10_000);
+    assert!(ChannelEscrow::propose(fx.terms.clone(), &mut fx.registry, NOW).is_ok());
+}
+
+#[test]
+fn token_lock_smuggled_after_funding_cannot_settle() {
+    let mut fx = fixture();
+    let mut escrow = propose(&mut fx);
+    fund(&mut escrow, &mut fx);
+    milestone(&mut escrow, &fx);
+    escrow.terms.property_id = 31;
+    let err = escrow.release_psbt().unwrap_err();
+    assert!(matches!(err, ChannelEscrowError::Policy(_)), "got: {err:?}");
+    let err = escrow.refund_psbt().unwrap_err();
+    assert!(matches!(err, ChannelEscrowError::Policy(_)), "got: {err:?}");
 }

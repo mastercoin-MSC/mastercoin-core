@@ -293,6 +293,7 @@ dependencies = [
 name = "mastercoin-escrow"
 version = "0.1.0"
 dependencies = [
+ "mastercoin-channel-escrow",
  "mastercoin-tx",
  "mastercoin-wire",
 ]
@@ -366,9 +367,20 @@ version = "0.1.0"
 dependencies = [
  "mastercoin-consensus-ffi",
  "mastercoin-ledger-core",
+ "mastercoin-private-view",
  "mastercoin-shielded",
  "mastercoin-stark",
  "mastercoin-tx",
+ "mastercoin-wire",
+]
+
+[[package]]
+name = "mastercoin-private-view"
+version = "0.1.0"
+dependencies = [
+ "mastercoin-ledger-core",
+ "mastercoin-shielded",
+ "mastercoin-stark",
  "mastercoin-wire",
 ]
 
@@ -413,6 +425,7 @@ version = "0.1.0"
 dependencies = [
  "bincode",
  "mastercoin-ledger-core",
+ "mastercoin-wire",
  "p3-air",
  "p3-baby-bear",
  "p3-challenger",
@@ -436,6 +449,7 @@ name = "mastercoin-swap"
 version = "0.1.0"
 dependencies = [
  "mastercoin-shielded",
+ "mastercoin-swap",
  "mastercoin-tx",
  "mastercoin-wire",
 ]
@@ -452,7 +466,10 @@ dependencies = [
 name = "mastercoin-wasm"
 version = "0.1.0"
 dependencies = [
+ "mastercoin-ledger-core",
+ "mastercoin-private-view",
  "mastercoin-shielded",
+ "mastercoin-stark",
  "mastercoin-tx",
  "mastercoin-wire",
 ]

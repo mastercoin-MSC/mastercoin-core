@@ -38,7 +38,7 @@ Honest Framing:
     (153.29 bits) at rest before spend revelation. Config A QSB remains the
     higher-assurance treasury line.
   - Everyday workhorse vs L1 vault complement: Native Mastercoin layer-level PQ
-    (`MCQR` hash-only L1 recovery + Plonky3 STARK shielded pool `smscp1...` /
+    (`MCQR` hash-only L1 recovery + Plonky3 STARK shielded pool `smsc1...` /
     Hybrid-PQ `tmsc1...`) is the fast, zero-grinding everyday workhorse;
     QSB / PQSB-SegWit / PQB (#65) is the narrower Bitcoin L1 UTXO vault
     complement where hash-grinding applies only at the L1 vault boundary.
@@ -175,7 +175,7 @@ HONEST_FRAMING: Dict[str, Any] = {
     ),
     "everyday_workhorse_vs_l1_vault": (
         "Native Mastercoin layer-level PQ (`MCQR` hash-only L1 emergency recovery + "
-        "Plonky3 STARK shielded pool `smscp1...` / Hybrid-PQ `tmsc1...`) is the "
+        "Plonky3 STARK shielded pool `smsc1...` / Hybrid-PQ `tmsc1...`) is the "
         "everyday workhorse (seconds on CPU, sub-second in release, zero GPU "
         "grinding, ordinary transaction cost). QSB / PQSB-SegWit / PQB (#65, "
         "`3...`/`2...` P2SH-P2WSH) is the narrower Bitcoin L1 UTXO cold-vault "

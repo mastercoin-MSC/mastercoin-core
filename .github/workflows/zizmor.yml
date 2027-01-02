@@ -1,0 +1,56 @@
+# Static security analysis for GitHub Actions workflows via zizmor.
+#
+# Complements #966 (40-char SHA pinning) by auditing workflow permissions,
+# script injections, cache poisoning, and untrusted trigger hazards (#1055).
+name: Workflow Security Audit (zizmor)
+
+on:
+  push:
+    branches:
+      - main
+      - maintained
+    paths:
+      - '.github/workflows/**'
+      - '.github/actions/**'
+      - '.github/zizmor.yml'
+  pull_request:
+    paths:
+      - '.github/workflows/**'
+      - '.github/actions/**'
+      - '.github/zizmor.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/maintained' && github.ref != 'refs/heads/main' }}
+
+jobs:
+  zizmor:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Audit workflows with zizmor
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          # Audit the whole .github tree (workflows AND composite actions),
+          # fail loudly on any input that cannot be parsed instead of
+          # silently skipping it, and pin the audit policy to the reviewed
+          # config file so a PR cannot weaken its own audit. (#1057)
+          inputs: .github
+          collect: all
+          strict-collection: true
+          config: .github/zizmor.yml
+          fail-on-no-inputs: true
+          online-audits: false
+          persona: regular
+          min-severity: high
+          advanced-security: false
+          annotations: true

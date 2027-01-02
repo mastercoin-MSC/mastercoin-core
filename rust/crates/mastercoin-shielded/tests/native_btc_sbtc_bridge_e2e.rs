@@ -18,6 +18,15 @@ use mastercoin_shielded::sha256::sha256;
 use mastercoin_shielded::wallet_daemon::{HybridShieldedAddress, ShieldedWallet};
 use mastercoin_wire::hex;
 
+fn native_signed_tx() -> (String, String) {
+    let raw = mastercoin_wire::hex::decode(
+        "010000000100000000000000000000000000000000000000000000000000000000000000000000000000ffffffff01d0070000000000000000000000",
+    )
+    .unwrap();
+    let tx = mastercoin_wire::Transaction::deserialize(&raw).unwrap();
+    (hex::encode(&raw), tx.txid_hex())
+}
+
 #[test]
 fn parse_btc_decimal_to_sats_handles_exact_decimals_scientific_and_rejects_bad_inputs() {
     assert_eq!(parse_btc_decimal_to_sats("0"), Some(0));
@@ -161,9 +170,21 @@ fn qsb_sbtc_l1_pegin_private_mscs1_transfer_and_native_btc_pegout_e2e() {
                         format!(r#"{{"result":"{}","error":null}}"#, b300_h_c)
                     } else if req.contains(r#""method":"getblock""#) {
                         b300_j_c.clone()
-                    } else if req.contains(r#""method":"sendtoaddress""#) {
+                    } else if req.contains("walletcreatefundedpsbt") {
                         sent_btc_c.lock().unwrap().push(req.to_string());
-                        r#"{"result":"e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0","error":null}"#.to_string()
+                        r#"{"result":{"psbt":"cHNidP8BAA==","fee":0.00001000,"changepos":0},"error":null}"#.to_string()
+                    } else if req.contains("walletprocesspsbt") {
+                        r#"{"result":{"psbt":"cHNidP8BAA==","complete":true},"error":null}"#.to_string()
+                    } else if req.contains("finalizepsbt") {
+                        let (hex, _) = native_signed_tx();
+                        format!(r#"{{"result":{{"hex":"{hex}","complete":true}},"error":null}}"#)
+                    } else if req.contains(r#""method":"sendrawtransaction""#) {
+                        let (_, txid) = native_signed_tx();
+                        format!(r#"{{"result":"{txid}","error":null}}"#)
+                    } else if req.contains("getmempoolentry") {
+                        r#"{"result":{"vsize":100},"error":null}"#.to_string()
+                    } else if req.contains("gettransaction") {
+                        r#"{"result":{"confirmations":0,"walletconflicts":[],"details":[{"category":"send","abandoned":false}]},"error":null}"#.to_string()
                     } else {
                         r#"{"result":[],"error":null}"#.to_string()
                     };
@@ -229,12 +250,16 @@ fn qsb_sbtc_l1_pegin_private_mscs1_transfer_and_native_btc_pegout_e2e() {
         amount_atomic: 60_000,
         exit_address: "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx".to_string(),
         release_after_epoch: 0,
+        canonical_split_done: false,
+        pegout_uid: String::new(),
     }).unwrap();
     watcher.queue_pegout(PendingPegout {
         asset_id: BTC_ASSET_ID,
         amount_atomic: 10_000,
         exit_address: "tb1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq0l98cr".to_string(),
         release_after_epoch: 0,
+        canonical_split_done: false,
+        pegout_uid: String::new(),
     }).unwrap();
     let (sent, blocked) = watcher.flush_pegouts().unwrap();
     assert_eq!(sent.len(), 1);
@@ -242,7 +267,12 @@ fn qsb_sbtc_l1_pegin_private_mscs1_transfer_and_native_btc_pegout_e2e() {
     assert_eq!(blocked[0].exit_address, "tb1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq0l98cr");
     let calls = sent_btc_calls.lock().unwrap();
     assert_eq!(calls.len(), 1);
-    assert!(calls[0].contains(r#"["tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx","0.00060000"]"#), "got: {}", calls[0]);
+    assert!(
+        calls[0].contains("tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx")
+            && calls[0].contains("0.00060000"),
+        "got: {}",
+        calls[0]
+    );
 
     stop.store(true, Ordering::Relaxed);
     let _ = rpc_thread.join();

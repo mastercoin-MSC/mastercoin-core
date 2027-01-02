@@ -10,9 +10,14 @@ use std::net::TcpStream;
 
 use mastercoin_swap::btc_rpc::BitcoinRpcClient;
 use mastercoin_swap::daemon::{
-    compute_swap_id, MakerConfig, MakerLiveBackend, MakerSwapServer, MakerSwapState,
-    SwapAssetMode, TakerSwapClient,
+    compute_swap_id, maker_operator_token_hash, MakerConfig, MakerLiveBackend, MakerSwapServer,
+    MakerSwapState, SwapAssetMode, TakerSwapClient,
 };
+
+const OPERATOR_TOKEN: &str =
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const WRONG_TOKEN: &str =
+    "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -47,6 +52,7 @@ fn test_maker_config() -> MakerConfig {
         xmr_amount_piconero: 500_000_000_000,
         csv_refund_blocks: 144,
         context: "mastercoin-swap:auth-attack:test".to_string(),
+        operator_token_hash: maker_operator_token_hash(OPERATOR_TOKEN).ok(),
     }
 }
 
@@ -88,10 +94,19 @@ fn propose_one(
 /// credential at all. Must be refused at startup.
 #[test]
 fn attack_non_loopback_bind_without_token_refused() {
-    let res = MakerSwapServer::start("0.0.0.0:0", test_maker_config());
+    let mut cfg = test_maker_config();
+    cfg.operator_token_hash = None;
+    let res = MakerSwapServer::start("0.0.0.0:0", cfg);
     assert!(
         res.is_err(),
-        "non-loopback bind without a bearer token must be refused"
+        "non-loopback bind without an operator token must be refused"
+    );
+    let mut cfg_loopback = test_maker_config();
+    cfg_loopback.operator_token_hash = None;
+    let res_lb = MakerSwapServer::start("127.0.0.1:0", cfg_loopback);
+    assert!(
+        res_lb.is_err(),
+        "loopback bind without an operator token must also be refused"
     );
 }
 
@@ -124,11 +139,21 @@ fn attack_foreign_claim_destination_without_participant_token_refused() {
         &maker.bind_addr,
         "/swap/claim_presig",
         &body,
-        Some(&"00".repeat(32)),
+        Some(WRONG_TOKEN),
     );
     assert!(
         wrong.starts_with("HTTP/1.1 401"),
         "foreign claim_presig with wrong token must be 401, got: {wrong}"
+    );
+    let zero = post_raw(
+        &maker.bind_addr,
+        "/swap/claim_presig",
+        &body,
+        Some(&"00".repeat(32)),
+    );
+    assert!(
+        zero.starts_with("HTTP/1.1 400"),
+        "foreign claim_presig with all-zero malformed token must be 400, got: {zero}"
     );
 
     // The actual participant passes the auth gate (and then hits the
@@ -163,7 +188,7 @@ fn attack_fake_btc_funding_must_not_mark_funded_without_chain_check() {
         &maker.bind_addr,
         "/swap/fund",
         &format!(r#"{{"swap_id":"{id_hex}","btc_funding_txid":"{fake_txid}","btc_funding_vout":0}}"#),
-        None,
+        Some(proposal.participant_token.as_str()),
     );
     assert!(
         resp.starts_with("HTTP/1.1 200"),
@@ -197,7 +222,7 @@ fn attack_fake_btc_funding_must_not_mark_funded_without_chain_check() {
 /// the token, and must reach normal handling with it.
 #[test]
 fn attack_unauthenticated_mutating_calls_refused_with_operator_token() {
-    let state = MakerSwapState::new(test_maker_config()).with_api_bearer_token("operator-secret");
+    let state = MakerSwapState::new(test_maker_config());
     let mut maker = MakerSwapServer::start_from_state("127.0.0.1:0", state).expect("start maker");
     let unknown_id = "00".repeat(32);
     let fund_body = format!(
@@ -205,23 +230,24 @@ fn attack_unauthenticated_mutating_calls_refused_with_operator_token() {
         unknown_id,
         "ab".repeat(32)
     );
+    let settle_body = format!(r#"{{"swap_id":"{unknown_id}"}}"#);
     for (path, body) in [
         ("/swap/fund", fund_body.as_str()),
-        ("/swap/propose", "{}"),
-        ("/swap/settle", "{}"),
+        ("/swap/settle", settle_body.as_str()),
         ("/swap/fund_btc", "{}"),
+        ("/swap/prepare_btc_funding", "{}"),
     ] {
         let no_auth = post_raw(&maker.bind_addr, path, body, None);
         assert!(
             no_auth.starts_with("HTTP/1.1 401"),
             "POST {path} without token must be 401, got: {no_auth}"
         );
-        let wrong = post_raw(&maker.bind_addr, path, body, Some("wrong-token"));
+        let wrong = post_raw(&maker.bind_addr, path, body, Some(WRONG_TOKEN));
         assert!(
             wrong.starts_with("HTTP/1.1 401"),
             "POST {path} with wrong token must be 401, got: {wrong}"
         );
-        let ok = post_raw(&maker.bind_addr, path, body, Some("operator-secret"));
+        let ok = post_raw(&maker.bind_addr, path, body, Some(OPERATOR_TOKEN));
         assert!(
             !ok.starts_with("HTTP/1.1 401"),
             "POST {path} with operator token must pass auth, got: {ok}"
@@ -342,9 +368,9 @@ fn attack_wrong_or_unconfirmed_btc_funding_refused_on_chain() {
 /// propose) must still work.
 #[test]
 fn attack_cross_swap_participant_token_confusion_refused() {
-    let state = MakerSwapState::new(test_maker_config()).with_api_bearer_token("operator-secret");
+    let state = MakerSwapState::new(test_maker_config());
     let mut maker = MakerSwapServer::start_from_state("127.0.0.1:0", state).expect("start maker");
-    let client = TakerSwapClient::new(maker.bind_addr.clone()).with_bearer_token("operator-secret");
+    let client = TakerSwapClient::new(maker.bind_addr.clone()).with_operator_token(OPERATOR_TOKEN);
     let attacker = propose_one(&client, b"cross-swap-attacker-sighash");
     let victim = propose_one(&client, b"cross-swap-victim-sighash");
     let a_hex = hex::encode(&attacker.swap_id);
@@ -372,16 +398,16 @@ fn attack_cross_swap_participant_token_confusion_refused() {
         direct.starts_with("HTTP/1.1 401"),
         "foreign fund with another swap's token must be 401, got: {direct}"
     );
-    // Participant token must never authorize creating a new swap.
+    // Participant token must never authorize operator-only funding actions.
     let escalate = post_raw(
         &maker.bind_addr,
-        "/swap/propose",
-        &format!(r#"{{"proposal_id":"{a_hex}"}}"#),
+        "/swap/fund_btc",
+        &format!(r#"{{"swap_id":"{a_hex}"}}"#),
         Some(attacker.participant_token.as_str()),
     );
     assert!(
         escalate.starts_with("HTTP/1.1 401"),
-        "propose with a participant token must be 401, got: {escalate}"
+        "fund_btc with a participant token must be 401, got: {escalate}"
     );
     // Operator token alone must not pin a claim destination.
     let mut dest_spk = vec![0x51u8, 0x20];
@@ -390,14 +416,14 @@ fn attack_cross_swap_participant_token_confusion_refused() {
         &maker.bind_addr,
         "/swap/claim_presig",
         &format!(r#"{{"swap_id":"{v_hex}","btc_claim_dest_spk":"{}","btc_fee_sats":500}}"#, hex::encode(&dest_spk)),
-        Some("operator-secret"),
+        Some(OPERATOR_TOKEN),
     );
     assert!(
         op_claim.starts_with("HTTP/1.1 401"),
         "claim_presig with only the operator token must be 401, got: {op_claim}"
     );
     // Positive controls: victim's own token funds victim; operator
-    // passes the propose auth gate (then fails field validation).
+    // passes the operator-only auth gate (then fails missing RPC).
     let own = post_raw(
         &maker.bind_addr,
         "/swap/fund",
@@ -405,17 +431,23 @@ fn attack_cross_swap_participant_token_confusion_refused() {
         Some(victim.participant_token.as_str()),
     );
     assert!(own.starts_with("HTTP/1.1 200"), "victim's own fund must succeed, got: {own}");
-    let op_propose = post_raw(&maker.bind_addr, "/swap/propose", "{}", Some("operator-secret"));
+    let op_fund_btc = post_raw(
+        &maker.bind_addr,
+        "/swap/fund_btc",
+        &format!(r#"{{"swap_id":"{v_hex}"}}"#),
+        Some(OPERATOR_TOKEN),
+    );
     assert!(
-        !op_propose.starts_with("HTTP/1.1 401"),
-        "propose with operator token must pass auth, got: {op_propose}"
+        !op_fund_btc.starts_with("HTTP/1.1 401"),
+        "fund_btc with operator token must pass auth, got: {op_fund_btc}"
     );
     maker.stop();
 }
 
 /// Attack (B-2): non-ASCII bytes straddling byte 7 of the
-/// Authorization header must not panic the worker; the request is
-/// handled normally (quote needs no auth) and later requests work.
+/// Authorization header must not panic the worker; under #1072 the
+/// malformed header is cleanly rejected with 400 Bad Request and
+/// later requests work.
 #[test]
 fn attack_nonascii_authorization_header_must_not_panic_daemon() {
     let mut maker = MakerSwapServer::start("127.0.0.1:0", test_maker_config()).expect("start maker");
@@ -428,8 +460,8 @@ fn attack_nonascii_authorization_header_must_not_panic_daemon() {
     let mut raw = String::new();
     s.read_to_string(&mut raw).expect("read response");
     assert!(
-        raw.starts_with("HTTP/1.1 200"),
-        "garbage Authorization must not kill the request, got: {raw:?}"
+        raw.starts_with("HTTP/1.1 400"),
+        "malformed non-ASCII Authorization must return 400 without panicking, got: {raw:?}"
     );
     let client = TakerSwapClient::new(maker.bind_addr.clone());
     client.fetch_quote().expect("daemon must still serve after garbage header");
@@ -616,7 +648,7 @@ fn attack_refund_presig_must_not_promote_unverified_funding_in_journal() {
 /// authentication silently disabled.
 #[test]
 fn attack_invalid_operator_token_must_not_silently_disable_auth() {
-    for bad in ["operator-secret\n", "operator-secret\r\n", "bad token", "bad\"token", "tökén", ""] {
+    for bad in ["operator-secret\n", "operator-secret\r\n", "bad token", "bad\"token", "tökén", "", &"0".repeat(64)] {
         let res = MakerSwapServer::start_with_mode_and_token(
             "127.0.0.1:0",
             test_maker_config(),
@@ -630,33 +662,30 @@ fn attack_invalid_operator_token_must_not_silently_disable_auth() {
             "invalid operator token {bad:?} on loopback must refuse startup, not disable auth"
         );
     }
-    // The builder path is checked too: an invalid token must not be
-    // silently coerced to "no token configured".
-    let state = MakerSwapState::new(test_maker_config())
-        .with_api_bearer_token("operator-secret\n");
-    let res = MakerSwapServer::start_from_state("127.0.0.1:0", state);
-    assert!(
-        res.is_err(),
-        "builder-set invalid token must refuse loopback startup"
-    );
-    // And direct assignment to the pub field, loopback and not.
+    // Missing or all-zero operator token hashes must refuse startup
+    // on loopback and non-loopback alike.
     for bind in ["127.0.0.1:0", "0.0.0.0:0"] {
-        let mut state = MakerSwapState::new(test_maker_config());
-        state.api_bearer_token = Some("bad token".to_string());
-        let res = MakerSwapServer::start_from_state(bind, state);
+        let mut cfg = test_maker_config();
+        cfg.operator_token_hash = None;
         assert!(
-            res.is_err(),
-            "directly assigned invalid token must refuse startup on {bind}"
+            MakerSwapServer::start_from_state(bind, MakerSwapState::new(cfg)).is_err(),
+            "missing operator token must refuse startup on {bind}"
+        );
+        let mut cfg = test_maker_config();
+        cfg.operator_token_hash = Some([0u8; 32]);
+        assert!(
+            MakerSwapServer::start_from_state(bind, MakerSwapState::new(cfg)).is_err(),
+            "all-zero operator token must refuse startup on {bind}"
         );
     }
-    // Positive control: a valid token starts and actually gates POSTs.
+    // Positive control: a valid 64-hex token starts and actually gates POSTs.
     let mut maker = MakerSwapServer::start_with_mode_and_token(
         "127.0.0.1:0",
         test_maker_config(),
         SwapAssetMode::L1Btc,
         None,
         None,
-        Some("operator-secret".to_string()),
+        Some(OPERATOR_TOKEN.to_string()),
     )
     .expect("valid operator token must start");
     let body = format!(
@@ -669,7 +698,7 @@ fn attack_invalid_operator_token_must_not_silently_disable_auth() {
         no_auth.starts_with("HTTP/1.1 401"),
         "unauthenticated fund must be 401 with a valid token configured, got: {no_auth}"
     );
-    let ok = post_raw(&maker.bind_addr, "/swap/fund", &body, Some("operator-secret"));
+    let ok = post_raw(&maker.bind_addr, "/swap/fund", &body, Some(OPERATOR_TOKEN));
     assert!(
         !ok.starts_with("HTTP/1.1 401"),
         "fund with the operator token must pass auth, got: {ok}"

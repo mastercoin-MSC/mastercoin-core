@@ -36,9 +36,12 @@ use crate::shielded_m2::{
     prove_transfer_m2, BlindedOutputSpecM2, DecoyInputWitnessM2,
 };
 use crate::subaddress::{
-    encrypt_subaddress_note_envelope, ShieldedNetwork, ShieldedSubaddress, SubaddressIndex,
-    SubaddressViewKey, SubaddressWallet, ENV_VERSION_SUBADDR_V3,
+    encrypt_subaddress_note_envelope, encrypt_subaddress_note_envelope_padded,
+    uniform_subaddress_padded_len, ShieldedNetwork,
+    ShieldedSubaddress, SubaddressIndex, SubaddressViewKey, SubaddressWallet,
+    ENV_VERSION_SUBADDR_V3, MAX_LOOKAHEAD_ENTRIES,
 };
+use crate::wallet_store::WalletSubaddressState;
 use crate::timing::{
     drain_and_shed_overload, read_http_request_with_deadline, write_http_json_graceful,
     ConcurrencyCap, HttpReadOutcome, ResponsePacer, WalletTimingPolicy, WorkerTracker,
@@ -50,7 +53,13 @@ use crate::zeroize::{ct_eq_bytes, zeroize_bytes, zeroize_u64s, SecretBytes, Secr
 
 pub const ENV_VERSION_HYBRID_PQ: u8 = 2;
 const ENVELOPE_BLOCK_SIZE: usize = 80;
-const MAX_TRACKED_ISSUED_SUBADDRESSES: usize = 1_024;
+/// Display/session list cap. Persistence and scanning never read this
+/// list (they source `SubaddressWallet::issued_indices` and the scan
+/// table), so bounding the pre-encoded display entries — and only
+/// re-deriving the most recent ones on restore — can never drop an
+/// address from disk or make a payment invisible.
+const MAX_TRACKED_ISSUED_SUBADDRESSES: usize =
+    crate::wallet_store::MAX_PERSISTED_ISSUED_SUBADDRESSES;
 
 /// Public Hybrid PQ shielded receiving address (v1 primary).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -341,6 +350,14 @@ pub struct DecryptedNote {
 /// Owned note tracked by [`ShieldedWallet`] (includes derived one-time stealth `note_sk`).
 pub struct OwnedNote {
     pub pool_index: usize,
+    /// Real pool epoch when this note was first observed (PRIV-H4).
+    /// `None` means no pool epoch was known when the note was scanned;
+    /// the exit guard fails closed for such notes when
+    /// `--min-exit-epochs > 0` until a resync backfills a (conservative,
+    /// later) epoch. `Some(0)` is a legitimate note received in pool
+    /// epoch 0 and must be spendable once mature — `0` is never used as
+    /// an "unknown" sentinel.
+    pub received_epoch: Option<u64>,
     pub subaddress: Option<SubaddressIndex>,
     pub asset_id: u32,
     pub amount: u64,
@@ -367,6 +384,20 @@ fn envelope_mac(key: &[u8; 32], eph_pk: &[u8; 32], mlkem_ct: &[u8], ct: &[u8]) -
     sha3_256(&buf)
 }
 
+/// Padded plaintext length for an Envelope v2 note carrying `memo_len` memo bytes.
+pub fn hybrid_envelope_padded_len(memo_len: usize) -> usize {
+    (46 + memo_len).div_ceil(ENVELOPE_BLOCK_SIZE) * ENVELOPE_BLOCK_SIZE
+}
+
+/// Uniform Envelope v2 padded length covering every memo in `memo_lens`.
+pub fn uniform_hybrid_padded_len(memo_lens: &[usize]) -> usize {
+    memo_lens
+        .iter()
+        .map(|&n| hybrid_envelope_padded_len(n))
+        .max()
+        .unwrap_or(ENVELOPE_BLOCK_SIZE)
+}
+
 /// Encrypt a shielded note `(asset_id, amount, total_blinding, memo)` to `recipient`
 /// using Hybrid ML-KEM-768 + X25519, returning `(one_time_note_pk, envelope_bytes)`.
 pub fn encrypt_hybrid_note_envelope(
@@ -376,8 +407,27 @@ pub fn encrypt_hybrid_note_envelope(
     total_blinding: Scalar,
     memo: &[u8],
 ) -> Result<([u8; 33], Vec<u8>), String> {
+    encrypt_hybrid_note_envelope_padded(recipient, asset_id, amount, total_blinding, memo, 0)
+}
+
+/// Like [`encrypt_hybrid_note_envelope`] but zero-pads the plaintext to at
+/// least `min_padded_len` bytes (a multiple of the 80-byte block size), so
+/// payment and change outputs serialize to identical envelope lengths.
+pub fn encrypt_hybrid_note_envelope_padded(
+    recipient: &HybridShieldedAddress,
+    asset_id: u32,
+    amount: u64,
+    total_blinding: Scalar,
+    memo: &[u8],
+    min_padded_len: usize,
+) -> Result<([u8; 33], Vec<u8>), String> {
     if memo.len() > 65_000 {
         return Err("memo exceeds max length".to_string());
+    }
+    if min_padded_len % ENVELOPE_BLOCK_SIZE != 0
+        || min_padded_len > hybrid_envelope_padded_len(65_000)
+    {
+        return Err("invalid min_padded_len for hybrid envelope".to_string());
     }
     let eph_sk = read_urandom_32();
     let mlkem_msg = read_urandom_32();
@@ -394,7 +444,8 @@ pub fn encrypt_hybrid_note_envelope(
 
     // Plaintext: asset_id(4) || amount(8) || total_blinding(32) || memo_len(2) || memo || zero-pad to 80B multiple
     let raw_len = 4 + 8 + 32 + 2 + memo.len();
-    let padded_len = raw_len.div_ceil(ENVELOPE_BLOCK_SIZE) * ENVELOPE_BLOCK_SIZE;
+    let padded_len = (raw_len.div_ceil(ENVELOPE_BLOCK_SIZE) * ENVELOPE_BLOCK_SIZE)
+        .max(min_padded_len);
     let mut pt = vec![0u8; padded_len];
     pt[0..4].copy_from_slice(&asset_id.to_be_bytes());
     pt[4..12].copy_from_slice(&amount.to_be_bytes());
@@ -511,6 +562,9 @@ pub struct ShieldedWallet {
     pub network: ShieldedNetwork,
     /// Optional path to the encrypted `MCW1` wallet file backing this daemon (None = ephemeral).
     persistent_path: Option<std::path::PathBuf>,
+    /// Passphrase for `persistent_path`, held (zeroized on drop) alongside the
+    /// spend keys so newly issued subaddresses can be persisted immediately.
+    persistent_passphrase: Option<Vec<u8>>,
     /// Optional RFC 1928 SOCKS5 proxy (e.g. `"127.0.0.1:9050"` for Tor `.onion` privacy transport).
     pub socks5_proxy: Option<String>,
     /// Per-session Tor stream-isolation token (RFC 1929 password), if any.
@@ -521,6 +575,11 @@ pub struct ShieldedWallet {
     /// Fresh-note exit guard: warn/block exits of notes received fewer than
     /// this many pool epochs ago (0 = disabled).
     pub min_exit_epochs: u64,
+    /// Last pool epoch observed from `/v2/status` or `/v2/notes`
+    /// (PRIV-H4 real-epoch tracking). `None` until a pool epoch has
+    /// actually been observed, so epoch 0 is never conflated with
+    /// "unknown".
+    pub current_pool_epoch: Option<u64>,
     pub owned_notes: Vec<OwnedNote>,
     /// Monotonic global note index cursor used for incremental `GET /v2/notes?since=<N>` syncs.
     pub synced_note_count: usize,
@@ -533,6 +592,9 @@ impl Drop for ShieldedWallet {
     fn drop(&mut self) {
         zeroize_bytes(&mut self.pq_kp.x25519_sk);
         zeroize_bytes(&mut self.pq_kp.mlkem768_dk);
+        if let Some(pass) = self.persistent_passphrase.as_mut() {
+            zeroize_bytes(pass);
+        }
     }
 }
 
@@ -559,10 +621,12 @@ impl ShieldedWallet {
             pool_addr: pool_addr.into(),
             network: ShieldedNetwork::Mainnet,
             persistent_path: None,
+            persistent_passphrase: None,
             socks5_proxy: None,
             isolation_token: None,
             max_jitter_ms: 0,
             min_exit_epochs: 0,
+            current_pool_epoch: None,
             owned_notes: Vec::new(),
             synced_note_count: 0,
             cached_ring_points: Vec::new(),
@@ -574,8 +638,228 @@ impl ShieldedWallet {
         self
     }
 
+    /// Bind to `path` and retain its passphrase (zeroized on drop) so newly
+    /// issued subaddresses are written back to the encrypted file at once.
+    /// An empty passphrase fails closed at the first persist (the file is
+    /// never re-encrypted under `""`); see `wallet_store`.
+    pub fn with_wallet_file_and_passphrase(
+        mut self,
+        path: std::path::PathBuf,
+        passphrase: &str,
+    ) -> Self {
+        self.persistent_path = Some(path);
+        self.set_persistent_passphrase(passphrase);
+        self
+    }
+
+    pub fn set_persistent_passphrase(&mut self, passphrase: &str) {
+        if let Some(old) = self.persistent_passphrase.as_mut() {
+            zeroize_bytes(old);
+        }
+        self.persistent_passphrase = Some(passphrase.as_bytes().to_vec());
+    }
+
+    /// Build a wallet from a decrypted [`crate::wallet_store::StoredWalletSeed`],
+    /// restoring the full issued-subaddress range and next indices.
+    pub fn from_stored_wallet(
+        stored: &crate::wallet_store::StoredWalletSeed,
+        pool_addr: impl Into<String>,
+    ) -> Result<Self, String> {
+        let mut wallet = Self::from_seed(stored.seed.as_bytes(), pool_addr);
+        wallet.restore_subaddress_persistence(&stored.subaddress_state)?;
+        Ok(wallet)
+    }
+
+    /// Snapshot the issued-subaddress state for encrypted persistence.
+    /// `issued` comes from `SubaddressWallet::issued_indices` (the full
+    /// issuance record), never from the bounded display list
+    /// `issued_subaddresses`: sourcing it from the display FIFO silently
+    /// dropped sparse/old subaddresses from disk once the list filled.
+    pub fn subaddress_persistence_state(&self) -> WalletSubaddressState {
+        WalletSubaddressState {
+            next_minor_by_account: self
+                .subaddresses
+                .as_ref()
+                .map(|s| s.next_minor_by_account())
+                .unwrap_or_default(),
+            issued: self
+                .subaddresses
+                .as_ref()
+                .map(|s| {
+                    s.issued_indices()
+                        .iter()
+                        .map(|idx| (idx.major, idx.minor))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Restore persisted subaddress state: register the full scan range and
+    /// next indices, and re-derive the issued address list.
+    pub fn restore_subaddress_persistence(
+        &mut self,
+        state: &WalletSubaddressState,
+    ) -> Result<(), String> {
+        if state.next_minor_by_account.is_empty() && state.issued.is_empty() {
+            return Ok(());
+        }
+        let issued: Vec<SubaddressIndex> = state
+            .issued
+            .iter()
+            .map(|&(major, minor)| SubaddressIndex::new(major, minor))
+            .collect();
+        let net = self.network;
+        let mut encoded_issued: Vec<(SubaddressIndex, String)> = Vec::new();
+        {
+            let sub_w = self
+                .subaddresses
+                .as_mut()
+                .ok_or_else(|| "subaddress wallet unavailable".to_string())?;
+            let before: std::collections::BTreeSet<SubaddressIndex> =
+                sub_w.issued_indices().into_iter().collect();
+            sub_w.restore_persisted_state(&state.next_minor_by_account, &issued)?;
+            // Display entries are re-derived only for indices this
+            // restore actually added (a legacy sequential prefix can add
+            // tens of thousands) plus the explicitly persisted ones, and
+            // only the most recent `MAX_TRACKED_ISSUED_SUBADDRESSES` of
+            // those — the same entries the bounded display list would
+            // retain after eviction. Scanning and persistence use the
+            // full issued set regardless, so skipping an ML-KEM
+            // derivation here never hides a payment; it only keeps
+            // startup for very large wallets usable.
+            let explicit: std::collections::BTreeSet<SubaddressIndex> =
+                issued.iter().copied().collect();
+            let display: Vec<SubaddressIndex> = sub_w
+                .issued_indices()
+                .into_iter()
+                .filter(|idx| !before.contains(idx) || explicit.contains(idx))
+                .collect();
+            let skip = display.len().saturating_sub(MAX_TRACKED_ISSUED_SUBADDRESSES);
+            encoded_issued.reserve(display.len() - skip);
+            for idx in &display[skip..] {
+                // Read-only derivation: `subaddress()` would re-run
+                // issuance bookkeeping during restore and overflow on an
+                // already-issued `(major, u32::MAX)` index.
+                let addr = sub_w.derive_subaddress(*idx)?;
+                encoded_issued.push((*idx, addr.encode_unified_for_network(net)?));
+            }
+        }
+        for (idx, encoded) in encoded_issued {
+            self.record_issued_subaddress(idx, encoded);
+        }
+        Ok(())
+    }
+
+    /// Write seed, pool and issued-subaddress state to the bound wallet file
+    /// when both a path and passphrase are known; ephemeral wallets no-op.
+    fn persist_to_wallet_file(&self) -> Result<(), String> {
+        self.persist_state_to_wallet_file(&self.subaddress_persistence_state())
+    }
+
+    /// Persist an explicit (possibly not-yet-applied) subaddress state.
+    /// Issuance persists its candidate state *before* mutating in-memory
+    /// counters, so a failed write consumes no index and records nothing.
+    /// Uses the incumbent-passphrase path: the file already exists under
+    /// this passphrase (possibly a legacy short one predating the backup
+    /// minimum), and refusing to re-save would brick state updates without
+    /// improving the protection the file already has.
+    fn persist_state_to_wallet_file(
+        &self,
+        state: &WalletSubaddressState,
+    ) -> Result<(), String> {
+        let (Some(path), Some(pass_bytes)) = (&self.persistent_path, &self.persistent_passphrase)
+        else {
+            return Ok(());
+        };
+        let pass = std::str::from_utf8(pass_bytes)
+            .map_err(|_| "persistent passphrase is not valid UTF-8".to_string())?;
+        crate::wallet_store::save_encrypted_wallet_with_state_incumbent(
+            path,
+            self.root_seed.as_bytes(),
+            &self.pool_addr,
+            pass,
+            crate::wallet_store::DEFAULT_KDF_ROUNDS,
+            state,
+        )
+    }
+
+    /// Current persistence state plus one newly issued index (and its
+    /// sequential counter advance, when `next_after` is set). Fails
+    /// closed when the resulting state could not be persisted losslessly
+    /// (expanded issued count or version-3 range count beyond the format
+    /// caps), rather than issuing an address the wallet file cannot
+    /// remember (funds paid to it would be invisible after a restart).
+    /// Sequential issuance stays a single range per account, so it is
+    /// bounded by the expanded cap, not the old per-entry version 2 cap.
+    fn candidate_state_with_issued(
+        &self,
+        idx: SubaddressIndex,
+        next_after: Option<u32>,
+    ) -> Result<WalletSubaddressState, String> {
+        let mut state = self.subaddress_persistence_state();
+        let is_new = !state.issued.contains(&(idx.major, idx.minor));
+        if is_new {
+            state.issued.push((idx.major, idx.minor));
+        }
+        if let Some(next) = next_after {
+            match state
+                .next_minor_by_account
+                .iter_mut()
+                .find(|(major, _)| *major == idx.major)
+            {
+                Some(entry) => entry.1 = entry.1.max(next),
+                None => state.next_minor_by_account.push((idx.major, next)),
+            }
+        }
+        if is_new || next_after.is_some() {
+            if let Err(e) = crate::wallet_store::validate_persistable_subaddress_state(&state)
+            {
+                return Err(format!(
+                    "persisted issued-subaddress capacity reached ({e}); refusing to issue a subaddress that would not survive a restart"
+                ));
+            }
+        }
+        Ok(state)
+    }
+
+    /// Explicitly save this wallet (including subaddress state) to `path`.
+    pub fn save_to_wallet_file(
+        &self,
+        path: &std::path::Path,
+        passphrase: &str,
+    ) -> Result<(), String> {
+        crate::wallet_store::save_encrypted_wallet_with_state(
+            path,
+            self.root_seed.as_bytes(),
+            &self.pool_addr,
+            passphrase,
+            crate::wallet_store::DEFAULT_KDF_ROUNDS,
+            &self.subaddress_persistence_state(),
+        )
+    }
+
     pub fn with_network(mut self, network: ShieldedNetwork) -> Self {
         self.network = network;
+        // Issued subaddresses are stored pre-encoded; re-encode them for the
+        // new network so a wallet restored before `--network` was parsed
+        // never displays mainnet `msc1...` strings on testnet/signet/regtest.
+        // Entries that cannot be re-derived are dropped rather than shown
+        // with a wrong-network encoding.
+        if let Some(sub_w) = self.subaddresses.as_ref() {
+            let mut reencoded: Vec<(SubaddressIndex, String)> =
+                Vec::with_capacity(self.issued_subaddresses.len());
+            for (idx, _) in self.issued_subaddresses.drain(..) {
+                if let Ok(addr) = sub_w.derive_subaddress(idx) {
+                    if let Ok(encoded) = addr.encode_unified_for_network(network) {
+                        reencoded.push((idx, encoded));
+                    }
+                }
+            }
+            self.issued_subaddresses = reencoded;
+        } else {
+            self.issued_subaddresses.clear();
+        }
         self
     }
 
@@ -611,11 +895,12 @@ impl ShieldedWallet {
                 crate::wallet_store::MIN_BACKUP_PASSPHRASE_LEN
             ));
         }
-        crate::wallet_store::encrypt_wallet_bytes(
+        crate::wallet_store::encrypt_wallet_bytes_with_state(
             self.root_seed.as_bytes(),
             &self.pool_addr,
             passphrase,
             crate::wallet_store::DEFAULT_KDF_ROUNDS,
+            &self.subaddress_persistence_state(),
         )
     }
 
@@ -639,11 +924,20 @@ impl ShieldedWallet {
         self.owned_notes.clear();
         self.synced_note_count = 0;
         self.cached_ring_points.clear();
+        // PRIV-H4: reset epoch tracking so a stale monotonic epoch from
+        // the previous seed/pool cannot stamp rescanned notes.
+        self.current_pool_epoch = None;
         // Re-derive the subaddress wallet from the NEW seed and drop every
         // subaddress issued under the old seed, so restored wallets never keep
         // receiving on (or scanning for) the previous wallet's subaddresses.
         self.subaddresses = SubaddressWallet::from_seed(seed).ok();
         self.issued_subaddresses.clear();
+        // The old passphrase sealed the previous seed; forget it so the new
+        // seed is never auto-persisted under stale credentials.
+        if let Some(pass) = self.persistent_passphrase.as_mut() {
+            zeroize_bytes(pass);
+        }
+        self.persistent_passphrase = None;
     }
 
     pub fn with_socks5_proxy(mut self, proxy: impl Into<String>) -> Self {
@@ -669,6 +963,138 @@ impl ShieldedWallet {
         self
     }
 
+    /// PRIV-H6: per-request-class Tor isolation token. Scan traffic
+    /// (`GET /v2/notes`, `/v2/status`) and submission traffic
+    /// (`POST /v2/transfer`, `/v2/epoch/submit`, `/v2/swap/*`) get distinct
+    /// RFC 1929 passwords, hence distinct Tor circuits, so an exit/pool
+    /// cannot link a wallet's scan and spend on one circuit.
+    pub fn isolation_token_for(&self, class: TorRequestClass) -> Option<String> {
+        self.isolation_token.as_ref().map(|base| {
+            let suffix = class.suffix();
+            let scoped = format!("{}:{}", base, suffix);
+            if scoped.len() <= 255 {
+                return scoped;
+            }
+            // PRIV-H6: never truncate after appending the suffix (both
+            // suffixes start with 's', so any base >= 253 bytes would
+            // collapse scan == submit onto one Tor circuit). Hash an
+            // overlong base with domain separation so the full entropy
+            // is preserved and the `:{suffix}` discriminator always
+            // survives inside the 255-byte RFC 1929 password limit.
+            let mut buf = Vec::with_capacity(28 + base.len());
+            buf.extend_from_slice(b"Mastercoin:TorIsolation:v1\x00");
+            buf.extend_from_slice(base.as_bytes());
+            let digest = sha3_256(&buf);
+            format!("{}:{}", hex::encode(&digest), suffix)
+        })
+    }
+
+    pub fn scan_token(&self) -> Option<String> {
+        self.isolation_token_for(TorRequestClass::Scan)
+    }
+
+    pub fn submit_token(&self) -> Option<String> {
+        self.isolation_token_for(TorRequestClass::Submit)
+    }
+
+    /// PRIV-H4: enforce `--min-exit-epochs` against the selected note using
+    /// real pool epochs. Fails closed when epoch tracking is unknown.
+    pub fn enforce_fresh_note_exit_guard(
+        &self,
+        note_pos: usize,
+        current_epoch: Option<u64>,
+    ) -> Result<(), String> {
+        if self.min_exit_epochs == 0 {
+            return Ok(());
+        }
+        let note = self
+            .owned_notes
+            .get(note_pos)
+            .ok_or_else(|| "selected note out of range".to_string())?;
+        let current_epoch = current_epoch.ok_or_else(|| {
+            "fresh-note exit guard: current pool epoch unknown; resync pool before exit"
+                .to_string()
+        })?;
+        let received_epoch = note.received_epoch.ok_or_else(|| {
+            "fresh-note exit guard: note has unknown received epoch; resync pool before exit"
+                .to_string()
+        })?;
+        fresh_note_exit_guard(received_epoch, current_epoch, self.min_exit_epochs)
+    }
+
+    /// Record a pool epoch observed from `/v2/status` or `/v2/notes`
+    /// (monotonic within one pool lifetime; pool rewind and
+    /// `restore_from_seed` reset it to `None`).
+    pub fn observe_pool_epoch(&mut self, epoch: u64) {
+        if self.current_pool_epoch.map_or(true, |cur| epoch > cur) {
+            self.current_pool_epoch = Some(epoch);
+        }
+    }
+
+    /// Observe `reported_epoch` and backfill notes with an unknown
+    /// `received_epoch` with the monotonic observed epoch
+    /// (`current_pool_epoch` after observing), never the raw reported
+    /// value. A pool that legitimately rewound has already reset
+    /// `current_pool_epoch` (and cleared owned notes) in
+    /// `sync_from_pool_with_count`, so the observed epoch then equals the
+    /// reported one. Already-known epochs are preserved.
+    fn backfill_unknown_received_epochs(&mut self, reported_epoch: u64) {
+        self.observe_pool_epoch(reported_epoch);
+        if let Some(observed) = self.current_pool_epoch {
+            for n in &mut self.owned_notes {
+                if n.received_epoch.is_none() {
+                    n.received_epoch = Some(observed);
+                }
+            }
+        }
+    }
+
+    /// PRIV-H4 helper: fail closed when a live pool response that is
+    /// about to drive an exit-path guard check carries no `"epoch"`
+    /// while the guard is enabled. Never fall back to a stale epoch
+    /// observed from an earlier response or a different pool.
+    fn require_epoch_field(&self, fetched: Option<u64>, where_: &str) -> Result<(), String> {
+        if self.min_exit_epochs > 0 && fetched.is_none() {
+            return Err(format!(
+                "fresh-note exit guard: missing epoch in {where_} while --min-exit-epochs > 0; refusing to reuse a stale epoch"
+            ));
+        }
+        Ok(())
+    }
+
+    /// PRIV-H4 note selection: return the first unspent note matching
+    /// `asset_id` / `amount` / `extra` that also passes the fresh-note
+    /// exit guard, so an immature note never head-of-line blocks a
+    /// matured note of the same asset. If candidates exist but none is
+    /// mature, the first candidate's guard error is returned; if no
+    /// candidate exists, an insufficient-balance error is returned.
+    pub fn select_spendable_note(
+        &self,
+        asset_id: u32,
+        amount: u64,
+        current_epoch: Option<u64>,
+        extra: impl Fn(&OwnedNote) -> bool,
+    ) -> Result<usize, String> {
+        let mut first_guard_err: Option<String> = None;
+        for (pos, n) in self.owned_notes.iter().enumerate() {
+            if n.spent || n.asset_id != asset_id || n.amount < amount || !extra(n) {
+                continue;
+            }
+            match self.enforce_fresh_note_exit_guard(pos, current_epoch) {
+                Ok(()) => return Ok(pos),
+                Err(e) => {
+                    if first_guard_err.is_none() {
+                        first_guard_err = Some(e);
+                    }
+                }
+            }
+        }
+        match first_guard_err {
+            Some(e) => Err(e),
+            None => Err(format!("insufficient unspent balance for asset {asset_id}")),
+        }
+    }
+
     pub fn address(&self) -> HybridShieldedAddress {
         HybridShieldedAddress {
             spend_pk: self.spend_pk,
@@ -678,8 +1104,42 @@ impl ShieldedWallet {
     }
 
     /// Derive and register a specific PQ-safe Monero-style subaddress `(major, minor)`.
+    ///
+    /// The candidate persisted state is written to disk *before* any
+    /// in-memory mutation, so a persistence failure (unwritable file,
+    /// state-cap overflow) leaves counters, the scan table and the issued
+    /// list exactly as they were — no index is consumed or leaked.
     pub fn subaddress(&mut self, index: SubaddressIndex) -> Result<ShieldedSubaddress, String> {
         let net = self.network;
+        let next_after = {
+            let sub_w = self
+                .subaddresses
+                .as_ref()
+                .ok_or_else(|| "subaddress wallet unavailable".to_string())?;
+            let current = sub_w
+                .next_minor_by_account()
+                .into_iter()
+                .find(|(major, _)| *major == index.major)
+                .map(|(_, next)| next)
+                .unwrap_or(1);
+            // Already-issued indices are idempotent re-derivations and
+            // never advance the counter (notably `(major, u32::MAX)`).
+            if !sub_w.is_issued_index(index) && index.minor > 0 && index.minor == current {
+                Some(index.minor.checked_add(1).ok_or_else(|| {
+                    format!("subaddress index overflow on account {}", index.major)
+                })?)
+            } else {
+                None
+            }
+        };
+        {
+            let sub_w = self.subaddresses.as_ref().ok_or_else(|| "subaddress wallet unavailable".to_string())?;
+            if !sub_w.is_registered_index(index) && sub_w.registered_subaddress_count() >= MAX_LOOKAHEAD_ENTRIES {
+                return Err(format!("subaddress lookahead table reached max cap ({MAX_LOOKAHEAD_ENTRIES})"));
+            }
+        }
+        let candidate = self.candidate_state_with_issued(index, next_after)?;
+        self.persist_state_to_wallet_file(&candidate)?;
         let sub_w = self
             .subaddresses
             .as_mut()
@@ -691,22 +1151,51 @@ impl ShieldedWallet {
     }
 
     /// Issue the next fresh external receiving subaddress for `account` (`minor = 1, 2, 3, ...`),
-    /// registering it in the O(1) scan table.
+    /// registering it in the O(1) scan table. Persists the candidate state
+    /// before mutating in-memory state (see [`Self::subaddress`]).
     pub fn next_receiving_subaddress(
         &mut self,
         account: u32,
     ) -> Result<(SubaddressIndex, ShieldedSubaddress), String> {
         let net = self.network;
+        let idx = {
+            let sub_w = self
+                .subaddresses
+                .as_ref()
+                .ok_or_else(|| "subaddress wallet unavailable".to_string())?;
+            sub_w.peek_next_receiving_index(account)?
+        };
+        let next_after = idx
+            .minor
+            .checked_add(1)
+            .ok_or_else(|| format!("subaddress index overflow on account {account}"))?;
+        {
+            let sub_w = self.subaddresses.as_ref().ok_or_else(|| "subaddress wallet unavailable".to_string())?;
+            if !sub_w.is_registered_index(idx) && sub_w.registered_subaddress_count() >= MAX_LOOKAHEAD_ENTRIES {
+                return Err(format!("subaddress lookahead table reached max cap ({MAX_LOOKAHEAD_ENTRIES})"));
+            }
+        }
+        let candidate = self.candidate_state_with_issued(idx, Some(next_after))?;
+        self.persist_state_to_wallet_file(&candidate)?;
         let sub_w = self
             .subaddresses
             .as_mut()
             .ok_or_else(|| "subaddress wallet unavailable".to_string())?;
-        let (idx, addr) = sub_w.next_receiving_subaddress(account)?;
+        let (issued_idx, addr) = sub_w.next_receiving_subaddress(account)?;
         let encoded = addr.encode_unified_for_network(net)?;
-        self.record_issued_subaddress(idx, encoded);
-        Ok((idx, addr))
+        self.record_issued_subaddress(issued_idx, encoded);
+        if issued_idx != idx {
+            // Unreachable while peek and issue share one locked wallet, but
+            // keep the file in sync if issuance logic ever diverges.
+            self.persist_to_wallet_file()?;
+        }
+        Ok((issued_idx, addr))
     }
 
+    /// Record in the bounded display/session list only. Persistence and
+    /// scanning use `SubaddressWallet::issued_indices`, so display
+    /// eviction here can never drop an address from disk or the scan
+    /// table.
     fn record_issued_subaddress(&mut self, index: SubaddressIndex, encoded: String) {
         if self
             .issued_subaddresses
@@ -780,25 +1269,43 @@ impl ShieldedWallet {
     }
 
     /// Scan `pool_notes` starting at global index `0` and mark any spent nullifiers.
+    ///
+    /// PRIV-H4 (B-1): this entry point carries no freshly observed pool
+    /// epoch, so newly found notes fail closed with
+    /// `received_epoch == None` (refused by the fresh-note exit guard
+    /// until a later epoch-bearing sync backfills them). It must never
+    /// stamp the possibly stale `self.current_pool_epoch`.
     pub fn scan_notes(
         &mut self,
         pool_notes: &[PoolNoteRecord],
         spent_nullifiers: &BTreeSet<[u8; 33]>,
     ) -> usize {
-        self.scan_notes_from(0, pool_notes, spent_nullifiers)
+        self.scan_notes_from(0, pool_notes, spent_nullifiers, None)
     }
 
     /// Scan an incremental slice of `pool_notes` beginning at global pool index `start_index`,
     /// decrypting both Envelope v3 (PQ subaddress) and Envelope v2 (Hybrid PQ primary) notes
     /// locally and updating spent flags across all owned notes.
+    ///
+    /// PRIV-H4 (B-1): `observed_epoch` is the pool epoch freshly
+    /// observed by *this* scan's caller (already folded through the
+    /// monotonic `observe_pool_epoch`), or `None` when this scan could
+    /// not learn the current epoch. Newly found notes are stamped with
+    /// exactly this value — never with a pre-existing
+    /// `self.current_pool_epoch`, which may be stale and would fail
+    /// open (a stale `Some(old)` stamp is never corrected because
+    /// backfill only overwrites `None`).
     pub fn scan_notes_from(
         &mut self,
         start_index: usize,
         pool_notes: &[PoolNoteRecord],
         spent_nullifiers: &BTreeSet<[u8; 33]>,
+        observed_epoch: Option<u64>,
     ) -> usize {
         let mut known_indices: BTreeSet<usize> =
             self.owned_notes.iter().map(|n| n.pool_index).collect();
+        let mut known_nullifiers: BTreeSet<[u8; 33]> =
+            self.owned_notes.iter().map(|n| n.nullifier).collect();
         let mut newly_found = 0usize;
 
         for (offset, rec) in pool_notes.iter().enumerate() {
@@ -806,6 +1313,21 @@ impl ShieldedWallet {
                 break;
             };
             if known_indices.contains(&idx) {
+                // PRIV-H4 recovery: a note first scanned before any pool
+                // epoch was known (`None`) gets conservatively backfilled
+                // with this scan's freshly observed epoch on rescan, so
+                // it matures instead of being permanently bricked. B-1:
+                // never backfill from a stale `current_pool_epoch` when
+                // this scan observed no epoch.
+                if let Some(epoch) = observed_epoch {
+                    if let Some(existing) =
+                        self.owned_notes.iter_mut().find(|n| n.pool_index == idx)
+                    {
+                        if existing.received_epoch.is_none() {
+                            existing.received_epoch = Some(epoch);
+                        }
+                    }
+                }
                 continue;
             }
             if rec.envelope_bytes.first().copied() == Some(ENV_VERSION_SUBADDR_V3) {
@@ -817,8 +1339,12 @@ impl ShieldedWallet {
                         &rec.envelope_bytes,
                         spent_nullifiers,
                     ) {
+                        if !known_nullifiers.insert(owned_sub.nullifier) {
+                            continue;
+                        }
                         self.owned_notes.push(OwnedNote {
                             pool_index: owned_sub.pool_index,
+                            received_epoch: observed_epoch,
                             subaddress: Some(owned_sub.subaddress),
                             asset_id: owned_sub.asset_id,
                             amount: owned_sub.amount,
@@ -846,8 +1372,14 @@ impl ShieldedWallet {
                     if expected_c == rec.commitment && dec.amount > 0 {
                         let mut note_sk = self.spend_sk.expose_ref().add(tweak);
                         let nf = compute_triptych_nullifier(note_sk).to_bytes();
+                        if !known_nullifiers.insert(nf) {
+                            zeroize_u64s(&mut note_sk.0);
+                            zeroize_u64s(&mut bl.0);
+                            continue;
+                        }
                         self.owned_notes.push(OwnedNote {
                             pool_index: idx,
+                            received_epoch: observed_epoch,
                             subaddress: None,
                             asset_id: dec.asset_id,
                             amount: dec.amount,
@@ -896,10 +1428,11 @@ impl ShieldedWallet {
         } else {
             format!("/v2/notes?since={}", self.synced_note_count)
         };
+        let iso = self.scan_token();
         let body = http_request_via_isolated(
             &self.pool_addr,
             self.socks5_proxy.as_deref(),
-            self.isolation_token.as_deref(),
+            iso.as_deref(),
             "GET",
             &path,
             None,
@@ -913,13 +1446,61 @@ impl ShieldedWallet {
         };
         if let Some(total) = total_notes {
             if total < self.synced_note_count {
-                // Pool state reset or rewound -> reset cursor and perform full resync
+                // Pool state reset or rewound -> reset cursor and epoch
+                // tracking, then perform full resync. PRIV-H4: without
+                // resetting the monotonic epoch, rescanned notes would
+                // be stamped with the pre-rewind epoch and locked until
+                // the pool re-reached it.
                 self.synced_note_count = 0;
                 self.cached_ring_points.clear();
                 self.owned_notes.clear();
+                self.current_pool_epoch = None;
                 return self.sync_from_pool_with_count();
             }
         }
+        // PRIV-H4: learn the pool epoch BEFORE scanning so notes found
+        // by a plain `sync_from_pool()` / `POST /wallet/sync` (with no
+        // preceding spend-path `/v2/status` fetch) are stamped with the
+        // real epoch instead of unknown. Real pools carry `epoch` in
+        // the `/v2/notes` body; for older pools fall back to one
+        // `/v2/status` fetch, but only when the guard is enabled so
+        // guard-disabled syncs against minimal mocks are unaffected.
+        let mut notes_epoch = extract_json_u64(&body, "epoch");
+        if notes_epoch.is_none() && self.min_exit_epochs > 0 {
+            let iso = self.scan_token();
+            if let Ok(status_body) = http_request_via_isolated(
+                &self.pool_addr,
+                self.socks5_proxy.as_deref(),
+                iso.as_deref(),
+                "GET",
+                "/v2/status",
+                None,
+                None,
+            ) {
+                notes_epoch = extract_json_u64(&status_body, "epoch");
+            }
+        }
+        // PRIV-H4 (B-1): fail closed when the guard is enabled and this
+        // sync could not learn the current epoch from either
+        // `/v2/notes` or the `/v2/status` fallback (503, timeout, Tor
+        // drop, missing field). Returning `Err` here — before scanning
+        // or advancing `synced_note_count` — means no note is stamped
+        // and the same range is retried on the next sync. Silently
+        // proceeding previously stamped brand-new notes with the stale
+        // `current_pool_epoch` and failed open.
+        self.require_epoch_field(notes_epoch, "/v2/notes (and /v2/status fallback)")?;
+        if let Some(epoch) = notes_epoch {
+            // Conservative recovery for notes scanned earlier with an
+            // unknown epoch: stamp them with the monotonic observed epoch
+            // at which they were re-observed. This only ever delays
+            // maturity, even when this sync reports a lower epoch.
+            self.backfill_unknown_received_epochs(epoch);
+        }
+        // B-1: newly found notes get only the epoch freshly observed
+        // by THIS sync (monotonic-adjusted by the backfill above), or
+        // `None` when this sync learned no epoch (guard-disabled sync
+        // against an older pool). Never a stale pre-existing epoch.
+        let observed_for_scan = notes_epoch.and_then(|_| self.current_pool_epoch);
         let (indexed_notes, nfs) = parse_pool_notes_json_indexed(&body)?;
         let start_index = self.synced_note_count;
         if let Some(total) = total_notes {
@@ -947,7 +1528,7 @@ impl ShieldedWallet {
             notes.push(n);
         }
         let fetched_count = notes.len();
-        let newly_found = self.scan_notes_from(start_index, &notes, &nfs);
+        let newly_found = self.scan_notes_from(start_index, &notes, &nfs, observed_for_scan);
         self.cached_ring_points.extend(new_pts);
         self.synced_note_count = start_index
             .checked_add(fetched_count)
@@ -1018,18 +1599,24 @@ impl ShieldedWallet {
     /// v3 anonymity set, per-account balance, and `SubaddressViewKey` auditability are preserved.
     pub fn send_cover_traffic(&mut self, asset_id: u32) -> Result<String, String> {
         self.sync_from_pool()?;
-        let (note_amount, note_subaddr) = self
-            .owned_notes
-            .iter()
-            .find(|n| !n.spent && n.asset_id == asset_id && n.amount > 0)
-            .map(|n| (n.amount, n.subaddress))
-            .ok_or_else(|| format!("insufficient unspent balance for asset {asset_id}"))?;
+        // PRIV-H4: pick a guard-matured note so cover traffic spends the
+        // same note the inner transfer will select (and never bricks a
+        // fresh note scanned by the sync above, which now stamps the
+        // real pool epoch before scanning).
+        let note_pos =
+            self.select_spendable_note(asset_id, 1, self.current_pool_epoch, |n| n.amount > 0)?;
+        let (note_amount, note_subaddr) = {
+            let n = &self.owned_notes[note_pos];
+            (n.amount, n.subaddress)
+        };
         if let Some(sub_idx) = note_subaddr {
-            let cover_sub = self
-                .subaddresses
-                .as_mut()
-                .ok_or_else(|| "subaddress wallet unavailable".to_string())?
-                .subaddress(SubaddressIndex::new(sub_idx.major, 0))?;
+            // Route the internal (major, 0) cover target through
+            // ShieldedWallet::subaddress so its candidate state is
+            // capacity-checked and persisted before mutation; deriving
+            // it directly on SubaddressWallet left the covered note
+            // invisible after a restart (major past the default
+            // lookahead) and could break later saves near capacity.
+            let cover_sub = self.subaddress(SubaddressIndex::new(sub_idx.major, 0))?;
             self.send_private_recipient(
                 &ShieldedRecipient::Subaddress(cover_sub),
                 asset_id,
@@ -1059,10 +1646,11 @@ impl ShieldedWallet {
         // --max-jitter-ms).
         crate::timing::apply_submission_jitter(self.max_jitter_ms);
         // Fetch live pool status & incrementally sync any new notes (optionally via SOCKS5/Tor)
+        let iso = self.scan_token();
         let status_body = http_request_via_isolated(
             &self.pool_addr,
             self.socks5_proxy.as_deref(),
-            self.isolation_token.as_deref(),
+            iso.as_deref(),
             "GET",
             "/v2/status",
             None,
@@ -1078,8 +1666,16 @@ impl ShieldedWallet {
             .ok_or_else(|| "missing decoy_ring_size".to_string())?
             as usize;
         let allowed_assets = extract_json_u32_array(&status_body, "allowed_assets");
+        let fetched_epoch = extract_json_u64(&status_body, "epoch");
+        self.require_epoch_field(fetched_epoch, "/v2/status")?;
+        if let Some(epoch) = fetched_epoch {
+            self.observe_pool_epoch(epoch);
+        }
 
         self.sync_from_pool()?;
+        // Read the epoch after sync: sync may have observed a fresher
+        // epoch, or reset it on pool rewind and re-observed the lower one.
+        let current_epoch = self.current_pool_epoch;
 
         let pool_len = self.cached_ring_points.len();
         if pool_len < decoy_ring_size {
@@ -1090,12 +1686,9 @@ impl ShieldedWallet {
             ));
         }
 
-        // Select an unspent note of `asset_id` with balance >= amount
-        let note_pos = self
-            .owned_notes
-            .iter()
-            .position(|n| !n.spent && n.asset_id == asset_id && n.amount >= amount)
-            .ok_or_else(|| format!("insufficient unspent balance for asset {asset_id}"))?;
+        // PRIV-H4: select the first guard-matured note so an immature
+        // note never head-of-line blocks a matured one.
+        let note_pos = self.select_spendable_note(asset_id, amount, current_epoch, |_| true)?;
 
         let real_idx = self.owned_notes[note_pos].pool_index;
         let in_amount = self.owned_notes[note_pos].amount;
@@ -1112,6 +1705,12 @@ impl ShieldedWallet {
         // with uniform envelope version across both outputs so neither output count nor envelope
         // version leaks which output is payment vs. change.
         let mut out_specs = Vec::with_capacity(2);
+        let uniform_pad = match recipient {
+            ShieldedRecipient::Primary(_) => uniform_hybrid_padded_len(&[memo.len(), 0]),
+            ShieldedRecipient::Subaddress(_) => {
+                uniform_subaddress_padded_len(&[memo.len(), 0])
+            }
+        };
         let build_out = |target: &ShieldedRecipient,
                          val: u64,
                          m: &[u8]|
@@ -1120,12 +1719,12 @@ impl ShieldedWallet {
             let r_v = random_scalar_from_urandom();
             let total_bl = Scalar::from_u64(val).mul(r_a).add(r_v);
             let (note_pk, env) = match target {
-                ShieldedRecipient::Primary(addr) => {
-                    encrypt_hybrid_note_envelope(addr, asset_id, val, total_bl, m)?
-                }
-                ShieldedRecipient::Subaddress(sub) => {
-                    encrypt_subaddress_note_envelope(sub, asset_id, val, total_bl, m)?
-                }
+                ShieldedRecipient::Primary(addr) => encrypt_hybrid_note_envelope_padded(
+                    addr, asset_id, val, total_bl, m, uniform_pad,
+                )?,
+                ShieldedRecipient::Subaddress(sub) => encrypt_subaddress_note_envelope_padded(
+                    sub, asset_id, val, total_bl, m, uniform_pad,
+                )?,
             };
             Ok(BlindedOutputSpecM2 {
                 amount: val,
@@ -1150,7 +1749,10 @@ impl ShieldedWallet {
                 ShieldedRecipient::Subaddress(change_sub)
             }
         };
-        out_specs.push(build_out(&change_target, change, b"change")?);
+        out_specs.push(build_out(&change_target, change, b"")?);
+        // PRIV-M9: randomize [payment, change] order so output position
+        // never identifies the payment (50% swap via OS CSPRNG coin flip).
+        shuffle_two_outputs(&mut out_specs);
 
         let mut witnesses = [DecoyInputWitnessM2 {
             ring_indices,
@@ -1171,10 +1773,11 @@ impl ShieldedWallet {
         let tx_hex = hex::encode(&tx.serialize());
 
         let submit_body = format!(r#"{{"tx_hex":"{tx_hex}"}}"#);
+        let iso = self.submit_token();
         let resp = http_request_via_isolated(
             &self.pool_addr,
             self.socks5_proxy.as_deref(),
-            self.isolation_token.as_deref(),
+            iso.as_deref(),
             "POST",
             submit_path,
             None,
@@ -1207,10 +1810,11 @@ impl ShieldedWallet {
             return Err("t_secp must be a valid non-infinity secp256k1 point".into());
         }
 
+        let iso = self.scan_token();
         let status_body = http_request_via_isolated(
             &self.pool_addr,
             self.socks5_proxy.as_deref(),
-            self.isolation_token.as_deref(),
+            iso.as_deref(),
             "GET",
             "/v2/status",
             None,
@@ -1224,6 +1828,7 @@ impl ShieldedWallet {
             .map_err(|_| "pool_id not 32 bytes")?;
         let raw_epoch = extract_json_u64(&status_body, "epoch")
             .ok_or_else(|| "missing epoch in /v2/status".to_string())?;
+        self.observe_pool_epoch(raw_epoch);
         let current_epoch =
             u32::try_from(raw_epoch).map_err(|_| "pool epoch exceeds u32::MAX".to_string())?;
         if refund_epoch <= current_epoch {
@@ -1245,11 +1850,10 @@ impl ShieldedWallet {
             ));
         }
 
-        let note_pos = self
-            .owned_notes
-            .iter()
-            .position(|n| !n.spent && n.asset_id == asset_id && n.amount >= amount)
-            .ok_or_else(|| format!("insufficient unspent balance for asset {asset_id}"))?;
+        // PRIV-H4: adaptor-swap lock is an exit path; same fresh-note
+        // policy, with matured-note selection (no head-of-line block).
+        let note_pos =
+            self.select_spendable_note(asset_id, amount, self.current_pool_epoch, |_| true)?;
 
         let real_idx = self.owned_notes[note_pos].pool_index;
         let in_amount = self.owned_notes[note_pos].amount;
@@ -1269,20 +1873,25 @@ impl ShieldedWallet {
             }
         };
 
+        // All outputs in each pair are built with one uniform padded
+        // length and an empty change/dummy memo, so envelope byte length
+        // never distinguishes payment from change (same rule as
+        // `send_private_recipient_to_path`).
         let build_out = |target: &ShieldedRecipient,
                          val: u64,
-                         m: &[u8]|
+                         m: &[u8],
+                         uniform_pad: usize|
          -> Result<BlindedOutputSpecM2, String> {
             let r_a = random_scalar_from_urandom();
             let r_v = random_scalar_from_urandom();
             let mut total_bl = Scalar::from_u64(val).mul(r_a).add(r_v);
             let enc_res = match target {
-                ShieldedRecipient::Primary(addr) => {
-                    encrypt_hybrid_note_envelope(addr, asset_id, val, total_bl, m)
-                }
-                ShieldedRecipient::Subaddress(sub) => {
-                    encrypt_subaddress_note_envelope(sub, asset_id, val, total_bl, m)
-                }
+                ShieldedRecipient::Primary(addr) => encrypt_hybrid_note_envelope_padded(
+                    addr, asset_id, val, total_bl, m, uniform_pad,
+                ),
+                ShieldedRecipient::Subaddress(sub) => encrypt_subaddress_note_envelope_padded(
+                    sub, asset_id, val, total_bl, m, uniform_pad,
+                ),
             };
             zeroize_u64s(&mut total_bl.0);
             let (note_pk, env) = enc_res?;
@@ -1294,6 +1903,12 @@ impl ShieldedWallet {
                 r_a: Some(r_a),
                 r_v: Some(r_v),
             })
+        };
+        let uniform_pad_for = |target: &ShieldedRecipient, memo_lens: &[usize]| -> usize {
+            match target {
+                ShieldedRecipient::Primary(_) => uniform_hybrid_padded_len(memo_lens),
+                ShieldedRecipient::Subaddress(_) => uniform_subaddress_padded_len(memo_lens),
+            }
         };
 
         let res = (|| -> Result<crate::swap_lock::ShieldedAdaptorLockM2, String> {
@@ -1311,10 +1926,12 @@ impl ShieldedWallet {
                     ShieldedRecipient::Subaddress(change_sub)
                 }
             };
+            let claim_pad = uniform_pad_for(taker_recipient, &[memo.len(), 0]);
             let mut claim_outputs = vec![
-                build_out(taker_recipient, amount, memo)?,
-                build_out(&claim_change_target, in_amount - amount, b"swap:change")?,
+                build_out(taker_recipient, amount, memo, claim_pad)?,
+                build_out(&claim_change_target, in_amount - amount, b"", claim_pad)?,
             ];
+            shuffle_two_outputs(&mut claim_outputs);
             let mut claim_witness = [DecoyInputWitnessM2 {
                 ring_indices: claim_ring.clone(),
                 secret_pos_in_ring: claim_pos,
@@ -1346,19 +1963,24 @@ impl ShieldedWallet {
             let refund_ring = claim_ring;
             let refund_pos = claim_pos;
             let maker_refund_target = if let Some(sub_idx) = note_subaddr {
-                let sub = self
-                    .subaddresses
-                    .as_mut()
-                    .ok_or_else(|| "subaddress wallet unavailable".to_string())?
-                    .subaddress(SubaddressIndex::new(sub_idx.major, 0))?;
+                // Same persisting, capacity-checked issuance path as
+                // cover traffic (see send_cover_traffic): the refund
+                // target (major, 0) must be persisted before use so a
+                // refunded note stays visible after a restart and a
+                // near-capacity wallet fails closed here instead.
+                let sub = self.subaddress(SubaddressIndex::new(sub_idx.major, 0))?;
                 ShieldedRecipient::Subaddress(sub)
             } else {
                 ShieldedRecipient::Primary(self.address())
             };
+            // Refund and dummy carry no distinguishing memo; the maker
+            // tells them apart by decrypted amount alone.
+            let refund_pad = uniform_pad_for(&maker_refund_target, &[0, 0]);
             let mut refund_outputs = vec![
-                build_out(&maker_refund_target, in_amount, b"swap:refund")?,
-                build_out(&maker_refund_target, 0, b"swap:dummy")?,
+                build_out(&maker_refund_target, in_amount, b"", refund_pad)?,
+                build_out(&maker_refund_target, 0, b"", refund_pad)?,
             ];
+            shuffle_two_outputs(&mut refund_outputs);
             let mut refund_witness = [DecoyInputWitnessM2 {
                 ring_indices: refund_ring,
                 secret_pos_in_ring: refund_pos,
@@ -1393,10 +2015,11 @@ impl ShieldedWallet {
             )?;
             let lock_hex = hex::encode(&lock.serialize());
             let body = format!(r#"{{"lock_hex":"{lock_hex}"}}"#);
+            let iso = self.submit_token();
             let resp = http_request_via_isolated(
                 &self.pool_addr,
                 self.socks5_proxy.as_deref(),
-            self.isolation_token.as_deref(),
+                iso.as_deref(),
                 "POST",
                 "/v2/swap/lock",
                 None,
@@ -1539,10 +2162,11 @@ impl ShieldedWallet {
         ),
         String,
     > {
+        let iso = self.scan_token();
         let status_body = http_request_via_isolated(
             &self.pool_addr,
             self.socks5_proxy.as_deref(),
-            self.isolation_token.as_deref(),
+            iso.as_deref(),
             "GET",
             "/v2/status",
             None,
@@ -1558,6 +2182,11 @@ impl ShieldedWallet {
             .ok_or_else(|| "missing decoy_ring_size".to_string())?
             as usize;
         let allowed_assets = extract_json_u32_array(&status_body, "allowed_assets");
+        let fetched_epoch = extract_json_u64(&status_body, "epoch");
+        self.require_epoch_field(fetched_epoch, "/v2/status")?;
+        if let Some(epoch) = fetched_epoch {
+            self.observe_pool_epoch(epoch);
+        }
 
         self.sync_from_pool()?;
         let ring_pts = self.cached_ring_points.clone();
@@ -1601,10 +2230,11 @@ impl ShieldedWallet {
         if send_amount == 0 {
             return Err("send_amount must be > 0".into());
         }
+        let iso = self.scan_token();
         let status_body = http_request_via_isolated(
             &self.pool_addr,
             self.socks5_proxy.as_deref(),
-            self.isolation_token.as_deref(),
+            iso.as_deref(),
             "GET",
             "/v2/status",
             None,
@@ -1617,6 +2247,11 @@ impl ShieldedWallet {
             .try_into()
             .map_err(|_| "pool_id not 32 bytes")?;
         let allowed_assets = extract_json_u32_array(&status_body, "allowed_assets");
+        let fetched_epoch = extract_json_u64(&status_body, "epoch");
+        self.require_epoch_field(fetched_epoch, "/v2/status")?;
+        if let Some(epoch) = fetched_epoch {
+            self.observe_pool_epoch(epoch);
+        }
         if pool_id != expected_pool_id || allowed_assets != expected_allowed_assets {
             return Err("wallet connected to mismatched shielded pool_id or allowed_assets".into());
         }
@@ -1635,16 +2270,14 @@ impl ShieldedWallet {
             return Err("pool note prefix does not match agreed DEX snapshot".into());
         }
 
-        let note_pos = self
-            .owned_notes
-            .iter()
-            .position(|n| {
-                !n.spent
-                    && n.pool_index < snapshot_len
-                    && n.asset_id == send_asset_id
-                    && n.amount >= send_amount
-            })
-            .ok_or_else(|| format!("insufficient unspent balance for asset {send_asset_id}"))?;
+        // PRIV-H4: DEX swap spends are exit paths; same fresh-note
+        // policy, with matured-note selection inside the snapshot.
+        let note_pos = self.select_spendable_note(
+            send_asset_id,
+            send_amount,
+            self.current_pool_epoch,
+            |n| n.pool_index < snapshot_len,
+        )?;
 
         let real_idx = self.owned_notes[note_pos].pool_index;
         let in_amount = self.owned_notes[note_pos].amount;
@@ -1654,6 +2287,15 @@ impl ShieldedWallet {
         let (ring_indices, secret_pos_in_ring) =
             select_decoy_ring_recency_weighted(snapshot_len, real_idx, decoy_ring_size)?;
 
+        // Uniform padded length + empty change memo: envelope byte
+        // length must never distinguish payment from change (same rule
+        // as `send_private_recipient_to_path`).
+        let uniform_pad = match counterparty {
+            ShieldedRecipient::Primary(_) => uniform_hybrid_padded_len(&[memo.len(), 0]),
+            ShieldedRecipient::Subaddress(_) => {
+                uniform_subaddress_padded_len(&[memo.len(), 0])
+            }
+        };
         let build_out = |target: &ShieldedRecipient,
                          val: u64,
                          m: &[u8]|
@@ -1662,12 +2304,12 @@ impl ShieldedWallet {
             let r_v = random_scalar_from_urandom();
             let mut total_bl = Scalar::from_u64(val).mul(r_a).add(r_v);
             let enc_res = match target {
-                ShieldedRecipient::Primary(addr) => {
-                    encrypt_hybrid_note_envelope(addr, send_asset_id, val, total_bl, m)
-                }
-                ShieldedRecipient::Subaddress(sub) => {
-                    encrypt_subaddress_note_envelope(sub, send_asset_id, val, total_bl, m)
-                }
+                ShieldedRecipient::Primary(addr) => encrypt_hybrid_note_envelope_padded(
+                    addr, send_asset_id, val, total_bl, m, uniform_pad,
+                ),
+                ShieldedRecipient::Subaddress(sub) => encrypt_subaddress_note_envelope_padded(
+                    sub, send_asset_id, val, total_bl, m, uniform_pad,
+                ),
             };
             zeroize_u64s(&mut total_bl.0);
             let (note_pk, env) = enc_res?;
@@ -1692,10 +2334,11 @@ impl ShieldedWallet {
                 ShieldedRecipient::Subaddress(change_sub)
             }
         };
-        let out_specs = vec![
+        let mut out_specs = vec![
             build_out(counterparty, send_amount, memo)?,
-            build_out(&change_target, in_amount - send_amount, b"dex:change")?,
+            build_out(&change_target, in_amount - send_amount, b"")?,
         ];
+        shuffle_two_outputs(&mut out_specs);
         let witness = DecoyInputWitnessM2 {
             ring_indices,
             secret_pos_in_ring,
@@ -2869,7 +3512,7 @@ fn dispatch_wallet_http_inner(
             );
         }
 
-        let (restored_seed, restored_pool) = if let Some(b64) = mcw_b64 {
+        let (restored_seed, restored_pool, restored_subaddress_state) = if let Some(b64) = mcw_b64 {
             let Some(ref pass) = passphrase_opt else {
                 return (
                     "400 Bad Request",
@@ -2886,7 +3529,11 @@ fn dispatch_wallet_http_inner(
                 Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
             };
             match crate::wallet_store::decrypt_wallet_bytes(&raw, pass) {
-                Ok(stored) => (stored.seed, Some(stored.pool_addr)),
+                Ok(stored) => (
+                    stored.seed,
+                    Some(stored.pool_addr),
+                    stored.subaddress_state,
+                ),
                 Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
             }
         } else if let Some(phrase) = recovery_phrase {
@@ -2897,7 +3544,7 @@ fn dispatch_wallet_http_inner(
                 Ok(mut arr) => {
                     let s = SecretBytes::new(arr);
                     zeroize_bytes(&mut arr);
-                    (s, None)
+                    (s, None, WalletSubaddressState::default())
                 }
                 Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
             }
@@ -2906,7 +3553,7 @@ fn dispatch_wallet_http_inner(
             let mut cb = code.into_bytes();
             zeroize_bytes(&mut cb);
             match res {
-                Ok(s) => (s, None),
+                Ok(s) => (s, None, WalletSubaddressState::default()),
                 Err(e) => return ("400 Bad Request", wallet_error_json(&e), false, 0),
             }
         } else {
@@ -2933,7 +3580,7 @@ fn dispatch_wallet_http_inner(
             zeroize_bytes(&mut v);
             let s = SecretBytes::new(arr);
             zeroize_bytes(&mut arr);
-            (s, None)
+            (s, None, WalletSubaddressState::default())
         };
 
         let save_pass = save_passphrase_opt
@@ -2960,26 +3607,71 @@ fn dispatch_wallet_http_inner(
             }
             return ("500 Internal Server Error", WALLET_POISONED_JSON.to_string(), false, 0);
         };
-        let next_pool = if preserve_pool { None } else { restored_pool };
-        w.restore_from_seed(restored_seed.as_bytes(), next_pool);
+        // Build and validate the replacement wallet, and persist it,
+        // BEFORE swapping it into the live daemon. Any failure below
+        // returns an error with the live wallet (and its on-disk file)
+        // exactly as they were — never a half-restored wallet diverged
+        // from disk.
+        let candidate_pool = if preserve_pool {
+            w.pool_addr.clone()
+        } else {
+            match restored_pool {
+                Some(p) if !p.trim().is_empty() => p,
+                _ => w.pool_addr.clone(),
+            }
+        };
+        let mut candidate =
+            ShieldedWallet::from_seed(restored_seed.as_bytes(), candidate_pool);
+        candidate.network = w.network;
+        candidate.persistent_path = w.persistent_path.clone();
+        candidate.socks5_proxy = w.socks5_proxy.clone();
+        candidate.isolation_token = w.isolation_token.clone();
+        candidate.max_jitter_ms = w.max_jitter_ms;
+        candidate.min_exit_epochs = w.min_exit_epochs;
+        // Re-apply the backup's issued-subaddress range/counters; without
+        // this, payments to subaddresses past the default lookahead are
+        // invisible after an MCW restore.
+        if let Err(e) = candidate.restore_subaddress_persistence(&restored_subaddress_state) {
+            if let Some(p) = save_pass {
+                let mut pb = p.into_bytes();
+                zeroize_bytes(&mut pb);
+            }
+            return (
+                "500 Internal Server Error",
+                wallet_error_json(&format!(
+                    "failed to restore subaddress state; live wallet unchanged: {e}"
+                )),
+                false,
+                0,
+            );
+        }
 
         let mut persisted_to_disk = false;
-        if let (Some(path), Some(pass)) = (w.persistent_path().map(|p| p.to_path_buf()), save_pass)
-        {
-            let save_res = crate::wallet_store::save_encrypted_wallet(
+        if let (Some(path), Some(pass)) = (
+            candidate.persistent_path().map(|p| p.to_path_buf()),
+            save_pass,
+        ) {
+            // Save WITH subaddress state (never overwrite the file with an
+            // empty state) and retain the passphrase so subaddresses issued
+            // after the restore keep auto-persisting.
+            let save_res = crate::wallet_store::save_encrypted_wallet_with_state(
                 &path,
                 restored_seed.as_bytes(),
-                &w.pool_addr,
+                &candidate.pool_addr,
                 &pass,
                 crate::wallet_store::DEFAULT_KDF_ROUNDS,
+                &candidate.subaddress_persistence_state(),
             );
+            if save_res.is_ok() {
+                candidate.set_persistent_passphrase(&pass);
+            }
             let mut pb = pass.into_bytes();
             zeroize_bytes(&mut pb);
             if let Err(e) = save_res {
                 return (
                     "500 Internal Server Error",
                     wallet_error_json(&format!(
-                        "restored in memory, but failed to update wallet file: {e}"
+                        "failed to update wallet file; live wallet unchanged: {e}"
                     )),
                     false,
                     0,
@@ -2987,6 +3679,7 @@ fn dispatch_wallet_http_inner(
             }
             persisted_to_disk = true;
         }
+        *w = candidate;
 
         let unified = w
             .address()
@@ -4086,20 +4779,48 @@ mod unified_addr_tests {
     }
 }
 
-/// Fresh-note exit guard: returns `Err` when a note received at pool index
-/// `received_pool_index` would be exited at `current_pool_index` fewer than
-/// `min_exit_epochs` epochs later. Pool indices advance monotonically with
-/// epochs in the pool's accounting, so the index delta is the epoch delta
-/// the wallet can observe locally. `min_exit_epochs == 0` disables the guard.
+/// PRIV-M9: coin-flip swap of a 2-output `[payment, change]` vector.
+pub fn shuffle_two_outputs<T>(outputs: &mut Vec<T>) {
+    if outputs.len() == 2 {
+        let mut b = [0u8; 1];
+        crate::secp256k1::fill_os_random(&mut b);
+        if b[0] & 1 == 1 {
+            outputs.swap(0, 1);
+        }
+    }
+}
+
+/// PRIV-H6 request class for Tor stream isolation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TorRequestClass {
+    Scan,
+    Submit,
+}
+
+impl TorRequestClass {
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Self::Scan => "scan",
+            Self::Submit => "submit",
+        }
+    }
+}
+
+/// Fresh-note exit guard (PRIV-H4): returns `Err` when a note received at
+/// real pool epoch `received_epoch` would be exited at `current_epoch`
+/// fewer than `min_exit_epochs` epochs later. Epochs come from
+/// `/v2/status` — never from note `pool_index`, whose delta counts notes,
+/// not epochs, and can be gamed by pool note injection.
+/// `min_exit_epochs == 0` disables the guard.
 pub fn fresh_note_exit_guard(
-    received_pool_index: usize,
-    current_pool_index: usize,
+    received_epoch: u64,
+    current_epoch: u64,
     min_exit_epochs: u64,
 ) -> Result<(), String> {
     if min_exit_epochs == 0 {
         return Ok(());
     }
-    let age = current_pool_index.saturating_sub(received_pool_index) as u64;
+    let age = current_epoch.saturating_sub(received_epoch);
     if age < min_exit_epochs {
         return Err(format!(
             "fresh-note exit guard: note received {age} epochs ago (< --min-exit-epochs {min_exit_epochs}); immediate peg-in -> peg-out exits are linkable"
@@ -4116,7 +4837,19 @@ mod socks5_isolation_tests {
     use std::thread;
 
     fn mock_socks5(method: u8) -> (String, thread::JoinHandle<Option<(String, String)>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock socks5");
+        // Windows occasionally assigns an excluded ephemeral port
+        // (WSAEACCES 10013); retry a few times before giving up.
+        let mut bind_attempt = None;
+        for _ in 0..16 {
+            match TcpListener::bind("127.0.0.1:0") {
+                Ok(l) => {
+                    bind_attempt = Some(l);
+                    break;
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        }
+        let listener = bind_attempt.expect("bind mock socks5");
         let addr = listener.local_addr().expect("local addr").to_string();
         let handle = thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept");
@@ -4204,6 +4937,300 @@ mod socks5_isolation_tests {
         assert!(fresh_note_exit_guard(100, 103, 3).is_ok());
         assert!(fresh_note_exit_guard(100, 250, 3).is_ok());
     }
+
+    fn note_with_received_epoch(received_epoch: Option<u64>) -> OwnedNote {
+        OwnedNote {
+            pool_index: 0,
+            received_epoch,
+            subaddress: None,
+            asset_id: 1,
+            amount: 100,
+            total_blinding: SecretScalar::new(Scalar::ZERO),
+            note_sk: SecretScalar::new(Scalar::ZERO),
+            nullifier: [0u8; 33],
+            spent: false,
+            memo: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn priv_h4_enforce_guard_uses_real_epochs_and_fails_closed() {
+        let mut w = ShieldedWallet::from_seed(&[0x42u8; 32], "127.0.0.1:18700")
+            .with_min_exit_epochs(3);
+        w.owned_notes.push(note_with_received_epoch(Some(10)));
+        assert!(w.enforce_fresh_note_exit_guard(0, Some(12)).is_err());
+        assert!(w.enforce_fresh_note_exit_guard(0, Some(13)).is_ok());
+        // Unknown received epoch fails closed once a real epoch is known.
+        w.owned_notes[0].received_epoch = None;
+        let err = w.enforce_fresh_note_exit_guard(0, Some(99)).expect_err("unknown epoch");
+        assert!(err.contains("unknown received epoch"), "{err}");
+        // Unknown current epoch also fails closed when enabled.
+        w.owned_notes[0].received_epoch = Some(1);
+        let err = w.enforce_fresh_note_exit_guard(0, None).expect_err("unknown current");
+        assert!(err.contains("current pool epoch unknown"), "{err}");
+        // Disabled guard never blocks, and out-of-range is an error when enabled.
+        w.min_exit_epochs = 0;
+        assert!(w.enforce_fresh_note_exit_guard(0, Some(10)).is_ok());
+        w.min_exit_epochs = 1;
+        assert!(w.enforce_fresh_note_exit_guard(7, Some(10)).is_err());
+    }
+
+    #[test]
+    fn priv_h4_observe_pool_epoch_is_monotonic() {
+        let mut w = ShieldedWallet::from_seed(&[0x43u8; 32], "127.0.0.1:18700");
+        assert_eq!(w.current_pool_epoch, None);
+        w.observe_pool_epoch(7);
+        w.observe_pool_epoch(3);
+        assert_eq!(w.current_pool_epoch, Some(7));
+    }
+
+    #[test]
+    fn priv_h4_backfill_unknown_epoch_uses_monotonic_observed_epoch() {
+        // Forward case: no epoch observed yet, a sync reporting 5
+        // backfills an unknown note with 5.
+        let mut fwd = ShieldedWallet::from_seed(&[0x4Bu8; 32], "127.0.0.1:18700");
+        fwd.owned_notes.push(note_with_received_epoch(None));
+        fwd.backfill_unknown_received_epochs(5);
+        assert_eq!(fwd.current_pool_epoch, Some(5));
+        assert_eq!(fwd.owned_notes[0].received_epoch, Some(5));
+
+        // Rewind case: the wallet already observed 20, so a later sync
+        // reporting 12 must backfill with 20, not the raw 12 (the old
+        // backfill stamped `Some(12)` here and would fail this test).
+        // An already-known epoch is left unchanged.
+        let mut w = ShieldedWallet::from_seed(&[0x4Cu8; 32], "127.0.0.1:18700");
+        w.observe_pool_epoch(20);
+        w.owned_notes.push(note_with_received_epoch(None));
+        let mut known = note_with_received_epoch(Some(3));
+        known.pool_index = 1;
+        w.owned_notes.push(known);
+        w.backfill_unknown_received_epochs(12);
+        assert_eq!(w.current_pool_epoch, Some(20));
+        assert_eq!(
+            w.owned_notes[0].received_epoch,
+            Some(20),
+            "unknown epoch must backfill with monotonic observed epoch, not raw reported epoch"
+        );
+        assert_eq!(
+            w.owned_notes[1].received_epoch,
+            Some(3),
+            "already-known received_epoch must be preserved"
+        );
+    }
+
+    #[test]
+    fn priv_h4_scan_without_observed_epoch_never_stamps_stale_epoch() {
+        // B-1 attack/regression: wallet observed epoch 5 earlier; a fresh
+        // note is then scanned by a sync that could not learn the current
+        // epoch (`/v2/notes` lacked `epoch` and the `/v2/status` fallback
+        // failed). The note must fail closed with `received_epoch == None`
+        // (refused on immediate exit), never stamped with stale `Some(5)`
+        // which would let an age-0 note exit at epoch 10 under
+        // `--min-exit-epochs 3` (10 - 5 = 5 >= 3).
+        let mut w = ShieldedWallet::from_seed(&[0x4Eu8; 32], "127.0.0.1:18700")
+            .with_min_exit_epochs(3);
+        w.observe_pool_epoch(5);
+        let addr = w.address();
+        let (commitment, note_pk, envelope_bytes) =
+            build_hybrid_pegin_note(&addr, 1, 100, b"stale-epoch").expect("build note");
+        let rec = PoolNoteRecord {
+            commitment,
+            note_pk,
+            envelope_bytes,
+        };
+        // `observed_epoch: None` is what `sync_from_pool_with_count`
+        // passes when neither `/v2/notes` nor the `/v2/status`
+        // fallback yielded an epoch for this sync.
+        assert_eq!(
+            w.scan_notes_from(0, std::slice::from_ref(&rec), &BTreeSet::new(), None),
+            1
+        );
+        assert_eq!(
+            w.owned_notes[0].received_epoch, None,
+            "B-1: note scanned without a freshly observed epoch must fail closed as None, not stale Some(5)"
+        );
+        let err = w
+            .enforce_fresh_note_exit_guard(0, Some(10))
+            .expect_err("unknown-epoch note must be refused on immediate exit");
+        assert!(err.contains("unknown received epoch"), "{err}");
+        // A later rescan that still observes no epoch must not backfill
+        // the stale epoch either.
+        assert_eq!(
+            w.scan_notes_from(0, std::slice::from_ref(&rec), &BTreeSet::new(), None),
+            0
+        );
+        assert_eq!(w.owned_notes[0].received_epoch, None);
+        // A rescan with a freshly observed epoch conservatively
+        // backfills with that epoch (delays maturity, never fails open).
+        assert_eq!(
+            w.scan_notes_from(0, &[rec], &BTreeSet::new(), Some(10)),
+            0
+        );
+        assert_eq!(w.owned_notes[0].received_epoch, Some(10));
+        assert!(w.enforce_fresh_note_exit_guard(0, Some(12)).is_err());
+        assert!(w.enforce_fresh_note_exit_guard(0, Some(13)).is_ok());
+    }
+
+    #[test]
+    fn priv_h4_epoch_zero_note_matures_and_is_spendable() {
+        // Attack/regression [B-1]: epoch 0 is a real pool epoch. A note
+        // received at Some(0) must mature normally instead of being
+        // permanently bricked as an "unknown" sentinel.
+        let mut w = ShieldedWallet::from_seed(&[0x47u8; 32], "127.0.0.1:18700")
+            .with_min_exit_epochs(3);
+        w.owned_notes.push(note_with_received_epoch(Some(0)));
+        assert!(w.enforce_fresh_note_exit_guard(0, Some(0)).is_err());
+        assert!(w.enforce_fresh_note_exit_guard(0, Some(2)).is_err());
+        assert!(w.enforce_fresh_note_exit_guard(0, Some(3)).is_ok());
+        assert!(w.enforce_fresh_note_exit_guard(0, Some(100)).is_ok());
+    }
+
+    #[test]
+    fn priv_h4_selection_skips_immature_head_note() {
+        // [B-1] head-of-line blocking: first candidate immature, second
+        // mature -> selection must return the matured note, not fail.
+        let mut w = ShieldedWallet::from_seed(&[0x48u8; 32], "127.0.0.1:18700")
+            .with_min_exit_epochs(3);
+        w.owned_notes.push(note_with_received_epoch(Some(9)));
+        let mut mature = note_with_received_epoch(Some(1));
+        mature.pool_index = 1;
+        w.owned_notes.push(mature);
+        let pos = w
+            .select_spendable_note(1, 50, Some(10), |_| true)
+            .expect("matured second note must be selected");
+        assert_eq!(pos, 1);
+        // All immature -> guard error; wrong asset -> insufficient.
+        let err = w
+            .select_spendable_note(1, 50, Some(2), |_| true)
+            .expect_err("all immature");
+        assert!(err.contains("fresh-note exit guard"), "{err}");
+        assert!(w.select_spendable_note(31, 1, Some(10), |_| true).is_err());
+    }
+
+    #[test]
+    fn priv_h4_restore_from_seed_resets_pool_epoch() {
+        let mut w = ShieldedWallet::from_seed(&[0x49u8; 32], "127.0.0.1:18700");
+        w.observe_pool_epoch(50);
+        assert_eq!(w.current_pool_epoch, Some(50));
+        w.restore_from_seed(&[0x4Au8; 32], None);
+        assert_eq!(w.current_pool_epoch, None, "restore must reset stale epoch");
+        // After reset a lower-epoch pool can be observed normally.
+        w.observe_pool_epoch(5);
+        assert_eq!(w.current_pool_epoch, Some(5));
+    }
+
+    #[test]
+    fn priv_h6_scan_and_submit_tokens_differ() {
+        let w = ShieldedWallet::from_seed(&[0x44u8; 32], "127.0.0.1:18700")
+            .with_isolation_token("wallet-1");
+        let scan = w.scan_token().expect("scan token");
+        let submit = w.submit_token().expect("submit token");
+        assert_ne!(scan, submit);
+        assert_eq!(scan, "wallet-1:scan");
+        assert_eq!(submit, "wallet-1:submit");
+        assert_eq!(w.isolation_token_for(TorRequestClass::Scan).as_deref(), Some(scan.as_str()));
+        let bare = ShieldedWallet::from_seed(&[0x45u8; 32], "127.0.0.1:18700");
+        assert!(bare.scan_token().is_none() && bare.submit_token().is_none());
+        // Long non-ASCII base: discriminator must survive (regression:
+        // truncating after suffix made scan == submit here).
+        let long = ShieldedWallet::from_seed(&[0x46u8; 32], "127.0.0.1:18700")
+            .with_isolation_token("é".repeat(200));
+        let lscan = long.scan_token().expect("scan");
+        let lsubmit = long.submit_token().expect("submit");
+        assert_ne!(lscan, lsubmit, "long multibyte base must keep circuits apart");
+        assert!(lscan.len() <= 255 && lsubmit.len() <= 255);
+        assert!(lscan.ends_with(":scan"), "{lscan}");
+        assert!(lsubmit.ends_with(":submit"), "{lsubmit}");
+    }
+
+    #[test]
+    fn priv_h6_tokens_differ_at_every_boundary_length() {
+        // [B-2] Sweep the truncation boundary: for every base length,
+        // scan and submit must differ, fit RFC 1929's 255-byte limit,
+        // and retain their suffix. Fails on truncate-after-suffix.
+        for n in 240..=270usize {
+            let w = ShieldedWallet::from_seed(&[0x4Bu8; 32], "127.0.0.1:18700")
+                .with_isolation_token("a".repeat(n));
+            let scan = w.scan_token().expect("scan");
+            let submit = w.submit_token().expect("submit");
+            assert_ne!(scan, submit, "base len {n} collapsed scan/submit");
+            assert!(scan.len() <= 255 && submit.len() <= 255, "len {n}");
+            assert!(scan.ends_with(":scan"), "len {n}: {scan}");
+            assert!(submit.ends_with(":submit"), "len {n}: {submit}");
+        }
+        for (label, base) in [
+            ("e-acute x200", "é".repeat(200)),
+            ("e-acute x127", "é".repeat(127)),
+            ("euro x100", "€".repeat(100)),
+            ("emoji x70", "\u{1f600}".repeat(70)),
+        ] {
+            let w = ShieldedWallet::from_seed(&[0x4Cu8; 32], "127.0.0.1:18700")
+                .with_isolation_token(base);
+            let scan = w.scan_token().expect("scan");
+            let submit = w.submit_token().expect("submit");
+            assert_ne!(scan, submit, "{label} collapsed scan/submit");
+            assert!(scan.len() <= 255 && submit.len() <= 255, "{label}");
+            assert!(scan.ends_with(":scan") && submit.ends_with(":submit"), "{label}");
+        }
+    }
+
+    #[test]
+    fn priv_h6_scan_and_submit_send_distinct_socks5_passwords_on_wire() {
+        // [B-4] Wire-level: a long-token wallet must send distinct
+        // RFC 1929 passwords for scan vs submit through SOCKS5.
+        let w = ShieldedWallet::from_seed(&[0x4Du8; 32], "127.0.0.1:18700")
+            .with_isolation_token("é".repeat(200));
+        let mut passwords = Vec::new();
+        for token in [w.scan_token().expect("scan"), w.submit_token().expect("submit")] {
+            let (proxy, handle) = mock_socks5(0x02);
+            let stream = connect_tcp_or_socks5_isolated(
+                "poolnode.onion:18700",
+                Some(&proxy),
+                5,
+                Some(&token),
+            );
+            assert!(stream.is_ok(), "connect failed: {:?}", stream.err());
+            let creds = handle.join().expect("join").expect("creds recorded");
+            assert_eq!(creds.0, "mastercoin");
+            assert_eq!(creds.1, token);
+            passwords.push(creds.1);
+        }
+        assert_ne!(passwords[0], passwords[1], "wire passwords must isolate circuits");
+    }
+
+    #[test]
+    fn priv_m9_shuffle_two_outputs_preserves_outputs() {
+        let mut one = vec![7u32];
+        shuffle_two_outputs(&mut one);
+        assert_eq!(one, vec![7]);
+        // Non-vacuous [B-4]: over 128 trials both orders must occur, so
+        // an empty no-op `shuffle_two_outputs` fails this test (the
+        // false-failure probability of a fair coin is 2^-127).
+        let (mut saw_swapped, mut saw_unswapped) = (false, false);
+        for _ in 0..128 {
+            let mut two = vec![1u32, 2u32];
+            shuffle_two_outputs(&mut two);
+            let mut sorted = two.clone();
+            sorted.sort_unstable();
+            assert_eq!(sorted, vec![1, 2]);
+            assert_eq!(two.len(), 2);
+            if two == [2, 1] {
+                saw_swapped = true;
+            } else {
+                assert_eq!(two, [1, 2]);
+                saw_unswapped = true;
+            }
+        }
+        assert!(saw_swapped, "shuffle never swapped in 128 trials (no-op?)");
+        assert!(saw_unswapped, "shuffle always swapped in 128 trials");
+        // Non-2 lengths are untouched.
+        let mut three = vec![1u32, 2, 3];
+        shuffle_two_outputs(&mut three);
+        assert_eq!(three, vec![1, 2, 3]);
+        let mut empty: Vec<u32> = Vec::new();
+        shuffle_two_outputs(&mut empty);
+        assert!(empty.is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -4290,5 +5317,151 @@ mod audit_wave1b_wallet_tests {
             "subaddress after restore must derive from the NEW seed"
         );
         assert_ne!(before, after, "old-seed subaddress must not survive restore");
+    }
+
+    #[test]
+    fn issuance_fails_closed_at_persisted_cap_instead_of_dropping() {
+        // B-1: filling the persistable issued capacity must make further
+        // issuance fail closed, never silently evict an entry. With the
+        // version-3 range format the binding constraint for isolated
+        // sparse indices is the range count: fill every range slot with
+        // an isolated odd minor, leaving the next sequential candidate
+        // (an even/odd isolated minor past them) nowhere to go.
+        let seed = [0x5du8; 32];
+        let mut w = ShieldedWallet::from_seed(&seed, "127.0.0.1:18700");
+        let ranges = crate::wallet_store::MAX_PERSISTED_ISSUED_RANGES as u32;
+        let issued: Vec<SubaddressIndex> = (0..ranges)
+            .map(|i| SubaddressIndex::new(0, 2 * i + 1))
+            .collect();
+        let next = 2 * ranges + 1;
+        w.subaddresses
+            .as_mut()
+            .unwrap()
+            .restore_persisted_state(&[(0, next)], &issued)
+            .unwrap();
+        assert_eq!(
+            w.subaddress_persistence_state().issued.len(),
+            ranges as usize
+        );
+        let err = w
+            .next_receiving_subaddress(0)
+            .expect_err("issuance past persisted capacity must fail closed");
+        assert!(
+            err.contains("persisted issued-subaddress capacity"),
+            "got: {err}"
+        );
+        assert!(w.subaddress(SubaddressIndex::new(3, 7)).is_err());
+        // Re-deriving an already-issued index stays allowed at the cap.
+        assert!(w.subaddress(SubaddressIndex::new(0, 1)).is_ok());
+        assert_eq!(
+            w.subaddress_persistence_state().issued.len(),
+            ranges as usize
+        );
+        assert!(w
+            .subaddress_persistence_state()
+            .issued
+            .contains(&(0, 1)));
+    }
+
+    #[test]
+    fn legacy_short_passphrase_wallet_keeps_persisting_subaddresses() {
+        // B-5: a legacy v1 file created before the 8-char backup minimum
+        // must keep working: auto-persist re-saves under the incumbent
+        // passphrase instead of failing every issuance after mutating state.
+        let seed = [0x5cu8; 32];
+        let path = std::env::temp_dir()
+            .join(format!("mc_legacy_short_{}.mcw", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        crate::wallet_store::save_encrypted_wallet_with_state_incumbent(
+            &path,
+            &seed,
+            "127.0.0.1:18700",
+            "short",
+            100,
+            &crate::wallet_store::WalletSubaddressState::default(),
+        )
+        .unwrap();
+
+        let stored = crate::wallet_store::load_encrypted_wallet(&path, "short").unwrap();
+        let mut w = ShieldedWallet::from_stored_wallet(&stored, stored.pool_addr.clone())
+            .unwrap()
+            .with_wallet_file_and_passphrase(path.clone(), "short");
+        let (idx, _) = w
+            .next_receiving_subaddress(0)
+            .expect("legacy short-passphrase wallet must still issue and persist");
+        assert_eq!(idx, SubaddressIndex::new(0, 1));
+        drop(w);
+
+        let reloaded = crate::wallet_store::load_encrypted_wallet(&path, "short").unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(reloaded.subaddress_state.next_minor_by_account, vec![(0, 2)]);
+        assert_eq!(reloaded.subaddress_state.issued, vec![(0, 1)]);
+    }
+
+    #[test]
+    fn restore_dispatch_preserves_subaddress_state_and_keeps_persisting() {
+        // B-3: the /wallet/restore handler must apply the backup's
+        // subaddress state, write it back to disk, and retain the save
+        // passphrase for later auto-persist (socket-free dispatch level;
+        // the end-to-end HTTP variant lives in
+        // tests/shielded_wallet_redteam_1048.rs).
+        use std::sync::{Arc, Mutex};
+        let seed = [0x6bu8; 32];
+        let mut src = ShieldedWallet::from_seed(&seed, "127.0.0.1:18700");
+        for _ in 0..60 {
+            src.next_receiving_subaddress(0).unwrap();
+        }
+        let backup_b64 = crate::wallet_store::encode_base64(
+            &src.export_encrypted_backup_bytes("backup-pass-1").unwrap(),
+        );
+        let bl = crate::secp256k1::Scalar::from_be_bytes_exact(&[0x33; 32]).unwrap();
+        let addr60 = src.subaddress(SubaddressIndex::new(0, 60)).unwrap();
+        let (note_pk, env) =
+            encrypt_subaddress_note_envelope(&addr60, 3, 900, bl, b"pay").unwrap();
+        let rec = crate::pool_server::PoolNoteRecord {
+            commitment: crate::secp256k1::pedersen_commit_asset(900, bl, 3).to_bytes(),
+            note_pk,
+            envelope_bytes: env,
+        };
+        drop(src);
+
+        let path = std::env::temp_dir()
+            .join(format!("mc_restore_dispatch_{}.mcw", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let wallet = Arc::new(Mutex::new(
+            ShieldedWallet::from_seed(&[0x99u8; 32], "127.0.0.1:18700")
+                .with_wallet_file(path.clone()),
+        ));
+        let token = SecretBytes::new([0x67u8; 32]);
+        let headers = format!(
+            "POST /wallet/restore HTTP/1.1\r\nAuthorization: Bearer {}\r\n",
+            hex::encode(token.as_bytes())
+        );
+        let body = format!(
+            r#"{{"mcw_base64":"{backup_b64}","passphrase":"backup-pass-1","save_passphrase":"saved-pass-2","confirm_overwrite":true}}"#
+        );
+        let (status, resp, _, _) = dispatch_wallet_http_inner(
+            "POST /wallet/restore HTTP/1.1",
+            &headers,
+            &body,
+            &wallet,
+            &token,
+        );
+        assert_eq!(status, "200 OK", "got: {resp}");
+        assert!(resp.contains("\"persisted_to_disk\":true"), "got: {resp}");
+
+        {
+            let mut w = wallet.lock().unwrap();
+            assert_eq!(w.scan_notes(&[rec], &std::collections::BTreeSet::new()), 1);
+            assert_eq!(w.balances().get(&3), Some(&900));
+            // Post-restore issuance continues at 61 and auto-persists.
+            let (idx, _) = w.next_receiving_subaddress(0).unwrap();
+            assert_eq!(idx, SubaddressIndex::new(0, 61));
+        }
+        let on_disk = crate::wallet_store::load_encrypted_wallet(&path, "saved-pass-2").unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(on_disk.subaddress_state.issued.contains(&(0, 60)));
+        assert!(on_disk.subaddress_state.issued.contains(&(0, 61)));
+        assert_eq!(on_disk.subaddress_state.next_minor_by_account, vec![(0, 62)]);
     }
 }

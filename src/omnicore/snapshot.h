@@ -62,6 +62,17 @@ struct SnapshotManifest
 bool ReadSnapshotManifest(const fs::path& dir, SnapshotManifest& manifest, std::string& error);
 
 /**
+ * Returns true if path itself or any existing ancestor component is
+ * a symlink (or platform equivalent). Relative paths are anchored
+ * to the current working directory before walking (empty paths and
+ * anchoring errors fail closed as true). Trailing separators and
+ * trailing "." components are ignored, and ".." components are
+ * resolved lexically against preceding non-symlink components, so a
+ * trailing slash or "/." / "/.." suffix cannot hide a symlink.
+ */
+bool HasSymlinkedPathComponent(const fs::path& path);
+
+/**
  * Checks the trust anchors of a manifest (spec section 5.1-5.2):
  * version and network, the embedded checkpoint at the cutover height
  * when one exists, and the replay-oracle snapshot state hash when

@@ -31,6 +31,11 @@
 //!                           Maker verifies the BIP-340 signature and extracts the verified
 //!                           cross-curve Ed25519 adaptor scalar `t_ed` (`t_ed * G_ed == T_ed`).
 //! 4. `GET  /swap/status/<swap_id>` — Inspect swap session state (`proposed` / `claimed`).
+//!
+//! Authentication: `GET /swap/quote` is public. Proposal responses issue a
+//! per-swap participant bearer token required on every later per-swap call;
+//! preparing/broadcasting BTC funding requires the maker-operator token.
+//! Standard startup refuses to run without a configured operator token hash.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -87,43 +92,7 @@ const MAX_ACTIVE_SWAPS: usize = 256;
 const MAX_CONCURRENT_CONNS: usize = 16;
 const REQUEST_DEADLINE: Duration = Duration::from_secs(15);
 
-/// Whether `bind_addr` names a loopback interface (`localhost`,
-/// `127.0.0.0/8`, `::1`). Anything else — including `0.0.0.0`/`::`,
-/// routable IPs, and non-localhost hostnames — is non-loopback: the
-/// maker daemon refuses to listen there without an API bearer token.
-pub fn is_loopback_bind(bind_addr: &str) -> bool {
-    let host = if let Some(rest) = bind_addr.strip_prefix('[') {
-        // Bracketed form must be exactly `[host]` or `[host]:port`;
-        // trailing junk after `]` is not loopback.
-        let Some((h, tail)) = rest.split_once(']') else {
-            return false;
-        };
-        if !(tail.is_empty() || tail.starts_with(':')) {
-            return false;
-        }
-        h
-    } else {
-        bind_addr.rsplit_once(':').map(|(h, _)| h).unwrap_or(bind_addr)
-    };
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    host.parse::<std::net::IpAddr>()
-        .map(|ip| ip.is_loopback())
-        .unwrap_or(false)
-}
-
-/// A bearer/participant token must be a single header-safe word: no
-/// whitespace, control characters (CR/LF header injection), or
-/// non-ASCII bytes. A configured token failing this can never be
-/// presented, so it is a hard configuration error: startup rejects
-/// it (fail closed) rather than treating it as unset.
-fn valid_bearer_token(t: &str) -> bool {
-    !t.is_empty()
-        && t.bytes()
-            .all(|b| b.is_ascii_graphic() && b != b'"')
-}
-
+/// Constant-time byte-slice equality (used for hex scriptPubKey checks).
 fn ct_bytes_eq(a: &[u8], b: &[u8]) -> bool {
     let mut diff = (a.len() ^ b.len()) as u32;
     for i in 0..a.len().max(b.len()) {
@@ -132,55 +101,6 @@ fn ct_bytes_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= (x ^ y) as u32;
     }
     diff == 0
-}
-
-fn bearer_matches(provided: Option<&str>, expected: &str) -> bool {
-    // An invalid configured token matches nobody, not even itself:
-    // it can never arrive through `extract_bearer_token`, and a state
-    // carrying one must fail closed until startup rejects it.
-    if !valid_bearer_token(expected) {
-        return false;
-    }
-    match provided {
-        Some(t) if !t.is_empty() => ct_bytes_eq(t.as_bytes(), expected.as_bytes()),
-        _ => false,
-    }
-}
-
-/// Extract the `Authorization: Bearer <token>` value from raw HTTP
-/// headers (first header block, case-insensitive name and scheme).
-fn extract_bearer_token(headers: &str) -> Option<String> {
-    for line in headers.lines().skip(1) {
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        if name.trim().eq_ignore_ascii_case("authorization") {
-            let v = value.trim();
-            // Compare bytes, never slice `&str` at byte 7: `headers` is
-            // `from_utf8_lossy`, so a multi-byte char straddling byte 7
-            // would panic. Once the first 7 bytes are ASCII "bearer ",
-            // offset 7 is a char boundary.
-            if v.as_bytes().len() > 7 && v.as_bytes()[..7].eq_ignore_ascii_case(b"bearer ") {
-                let token = v[7..].trim();
-                if valid_bearer_token(token) {
-                    return Some(token.to_string());
-                }
-            }
-            return None;
-        }
-    }
-    None
-}
-
-fn participant_token_hash(token: &str) -> [u8; 32] {
-    sha256(token.as_bytes())
-}
-
-fn participant_matches(provided: Option<&str>, expected_hash: &[u8; 32]) -> bool {
-    match provided {
-        Some(t) if !t.is_empty() => ct_bytes_eq(&participant_token_hash(t), expected_hash),
-        _ => false,
-    }
 }
 
 /// Verify an observed `gettxout` result against the expected BTC lock
@@ -377,6 +297,83 @@ fn zeroize_bytes(buf: &mut [u8]) {
         unsafe { core::ptr::write_volatile(b, 0) };
     }
     core::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+// Maker HTTP API authentication. Tokens are 32 random bytes carried as
+// 64 lowercase hex chars in `Authorization: Bearer <hex>`. Only
+// domain-separated SHA-256 hashes of token bytes are ever stored (in
+// memory or in the journal); token strings are never logged.
+const OPERATOR_TOKEN_TAG: &[u8] = b"Mastercoin:SwapMakerAuth:v1:operator";
+const PARTICIPANT_TOKEN_TAG: &[u8] = b"Mastercoin:SwapMakerAuth:v1:participant";
+
+fn token_auth_hash(tag: &[u8], token_bytes: &[u8; 32]) -> [u8; 32] {
+    let mut preimage = Vec::with_capacity(tag.len() + 32);
+    preimage.extend_from_slice(tag);
+    preimage.extend_from_slice(token_bytes);
+    let digest = sha256(&preimage);
+    zeroize_bytes(&mut preimage);
+    digest
+}
+
+/// Constant-time equality over fixed 32-byte token hashes.
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    core::hint::black_box(diff) == 0
+}
+
+/// Decode a maker API token from its 64-char ASCII hex form. Rejects
+/// non-ASCII, wrong-length, non-hex, and all-zero tokens.
+fn token_bytes_from_hex(token_hex: &str) -> Option<[u8; 32]> {
+    if token_hex.len() != 64 || !token_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let v = hex::decode(token_hex).ok()?;
+    let bytes: [u8; 32] = v.try_into().ok()?;
+    if bytes == [0u8; 32] {
+        return None;
+    }
+    Some(bytes)
+}
+
+/// Hash an operator token for [`MakerConfig::operator_token_hash`].
+/// Returns an error for any malformed token so an invalid configured
+/// token prevents startup instead of silently disabling authentication.
+pub fn maker_operator_token_hash(token_hex: &str) -> Result<[u8; 32], SwapError> {
+    let mut bytes = token_bytes_from_hex(token_hex).ok_or_else(|| {
+        SwapError::InvalidState(
+            "maker operator token must be 64 ASCII hex chars (32 bytes) and non-zero".to_string(),
+        )
+    })?;
+    let hash = token_auth_hash(OPERATOR_TOKEN_TAG, &bytes);
+    zeroize_bytes(&mut bytes);
+    Ok(hash)
+}
+
+/// Hash a per-swap participant token (as returned in a proposal
+/// response) into the form stored in memory and in the journal.
+pub fn maker_participant_token_hash(token_hex: &str) -> Option<[u8; 32]> {
+    let mut bytes = token_bytes_from_hex(token_hex)?;
+    let hash = token_auth_hash(PARTICIPANT_TOKEN_TAG, &bytes);
+    zeroize_bytes(&mut bytes);
+    Some(hash)
+}
+
+/// Generate a fresh participant token: returns `(token_hex, token_hash)`.
+/// The caller conveys `token_hex` once, in the direct proposal
+/// response, and stores only `token_hash`.
+fn generate_participant_token() -> (String, [u8; 32]) {
+    let mut bytes = [0u8; 32];
+    fill_os_random(&mut bytes);
+    if bytes == [0u8; 32] {
+        bytes[0] = 1;
+    }
+    let token_hex = hex::encode(&bytes);
+    let hash = token_auth_hash(PARTICIPANT_TOKEN_TAG, &bytes);
+    zeroize_bytes(&mut bytes);
+    (token_hex, hash)
 }
 
 /// Deterministic proposal commitment binding `(t_secp, t_ed, claim_sighash)`
@@ -748,6 +745,13 @@ pub struct MakerConfig {
     pub xmr_amount_piconero: u64,
     pub csv_refund_blocks: u32,
     pub context: String,
+    /// Domain-separated hash of the maker-operator API token (see
+    /// [`maker_operator_token_hash`]). Standard startup refuses to run
+    /// when this is `None` or all-zero: operator-only routes (preparing
+    /// and broadcasting BTC funding) and every per-swap route require a
+    /// bearer token, so an unauthenticated production daemon must never
+    /// exist. The plaintext token is never stored or logged.
+    pub operator_token_hash: Option<[u8; 32]>,
 }
 
 impl Drop for MakerConfig {
@@ -762,6 +766,13 @@ impl Drop for MakerConfig {
 impl MakerConfig {
     pub fn internal_xonly(&self) -> [u8; 32] {
         mul_g_ct(self.internal_sk).x_only_bytes()
+    }
+
+    /// Set the operator API token from its 64-char hex form, storing
+    /// only its hash. Fails on any malformed token.
+    pub fn with_operator_token_hex(mut self, token_hex: &str) -> Result<Self, SwapError> {
+        self.operator_token_hash = Some(maker_operator_token_hash(token_hex)?);
+        Ok(self)
     }
 
     /// Deterministically derive Maker's local Ed25519 Monero private spend-key share `s_maker`
@@ -950,11 +961,11 @@ pub struct SwapProposalResponse {
     pub xmr_lock_view_pk: [u8; 32],
     pub xmr_lock_view_sk_le: [u8; 32],
     pub presig: Bip340AdaptorPreSig,
-    /// Per-swap participant bearer token (hex), conveyed only in this
-    /// direct propose response. The daemon stores only its SHA-256
-    /// hash; `POST /swap/claim_presig` for this swap requires it, so a
-    /// party that merely knows `swap_id` cannot pin the BTC claim
-    /// destination. Redacted from `Debug`; never log it.
+    /// Per-swap participant API token (64 hex chars) issued with this
+    /// proposal. Required as `Authorization: Bearer <token>` on every
+    /// later per-swap call for `swap_id` (and exclusively on
+    /// `POST /swap/claim_presig`). Redacted from `Debug`, zeroized on
+    /// drop; never log it.
     pub participant_token: String,
 }
 
@@ -979,7 +990,7 @@ impl fmt::Debug for SwapProposalResponse {
 impl Drop for SwapProposalResponse {
     fn drop(&mut self) {
         zeroize_bytes(&mut self.xmr_lock_view_sk_le);
-        // SAFETY: scrubbing the participant token bytes before drop.
+        // SAFETY: scrubbing ASCII hex token bytes before dropping the String.
         unsafe {
             zeroize_bytes(self.participant_token.as_bytes_mut());
         }
@@ -1031,6 +1042,9 @@ pub struct ShieldedSwapProposalResponse {
     /// Per-swap Monero lock view secret (see [`SwapProposalResponse`]); redacted
     /// from `Debug`, zeroized on drop, never log it.
     pub xmr_lock_view_sk_le: [u8; 32],
+    /// Per-swap participant API token for `proposal_id` (see
+    /// [`SwapProposalResponse::participant_token`]).
+    pub participant_token: String,
 }
 
 impl fmt::Debug for ShieldedSwapProposalResponse {
@@ -1044,6 +1058,7 @@ impl fmt::Debug for ShieldedSwapProposalResponse {
             .field("xmr_lock_address", &self.xmr_lock_address)
             .field("xmr_lock_view_pk", &self.xmr_lock_view_pk)
             .field("xmr_lock_view_sk_le", &"[redacted]")
+            .field("participant_token", &"[redacted]")
             .finish()
     }
 }
@@ -1051,6 +1066,10 @@ impl fmt::Debug for ShieldedSwapProposalResponse {
 impl Drop for ShieldedSwapProposalResponse {
     fn drop(&mut self) {
         zeroize_bytes(&mut self.xmr_lock_view_sk_le);
+        // SAFETY: scrubbing ASCII hex token bytes before dropping the String.
+        unsafe {
+            zeroize_bytes(self.participant_token.as_bytes_mut());
+        }
     }
 }
 
@@ -1188,15 +1207,6 @@ impl Drop for MakerSwapRecord {
 
 /// Shared state for a running `MakerSwapServer`.
 pub struct MakerSwapState {
-    /// Operator API bearer token. When set, every mutating (`POST`)
-    /// endpoint requires `Authorization: Bearer <token>` (a swap's own
-    /// participant token is also accepted for that swap on the L1
-    /// swap-scoped routes, except that `claim_presig` requires the
-    /// participant token specifically). Shielded routes
-    /// (`propose_shielded`, `lock_shielded`, `settle_shielded`) are
-    /// operator-only: shielded proposals issue no participant token.
-    /// Required for any non-loopback bind; see [`is_loopback_bind`].
-    pub api_bearer_token: Option<String>,
     pub config: MakerConfig,
     pub asset_mode: SwapAssetMode,
     pub live: Option<MakerLiveBackend>,
@@ -1230,12 +1240,17 @@ pub struct MakerSwapState {
     /// Reloaded from the journal at startup like the registries
     /// above, so the guarantee survives restarts.
     used_btc_funding_outpoints: UsedBtcFundingOutpoints,
+    /// Participant token hashes restored from the journal at startup,
+    /// keyed by swap id. In-memory records carry their own hash; this
+    /// map restores hashes for swaps journaled by a previous process
+    /// so authorization data survives restarts alongside the records
+    /// that recovery tooling rebuilds from the same journal.
+    restored_participant_token_hashes: HashMap<[u8; 32], [u8; 32]>,
 }
 
 impl MakerSwapState {
     pub fn new(config: MakerConfig) -> Self {
         Self {
-            api_bearer_token: None,
             config,
             asset_mode: SwapAssetMode::L1Btc,
             live: None,
@@ -1247,12 +1262,12 @@ impl MakerSwapState {
             used_maker_xmr_spend_pks: HashMap::new(),
             used_proposal_commitments: HashSet::new(),
             used_btc_funding_outpoints: HashMap::new(),
+            restored_participant_token_hashes: HashMap::new(),
         }
     }
 
     pub fn new_with_live(config: MakerConfig, live: MakerLiveBackend) -> Self {
         let mut st = Self {
-            api_bearer_token: None,
             config,
             asset_mode: SwapAssetMode::L1Btc,
             live: Some(live),
@@ -1264,6 +1279,7 @@ impl MakerSwapState {
             used_maker_xmr_spend_pks: HashMap::new(),
             used_proposal_commitments: HashSet::new(),
             used_btc_funding_outpoints: HashMap::new(),
+            restored_participant_token_hashes: HashMap::new(),
         };
         // 712-F5: the used-spend-share registry must survive restarts. The
         // journal is the durable boundary: every proposal is journaled
@@ -1314,9 +1330,49 @@ impl MakerSwapState {
                     .entry((txid.to_ascii_lowercase(), rec.btc_funding_vout))
                     .or_insert(rec.swap_id);
             }
+            // Restore the participant token hash issued for this swap.
+            // Old journals have none (`None`): such swaps simply have no
+            // participant credential and only the operator token passes.
+            if let Some(hash) = rec.participant_token_hash {
+                self.restored_participant_token_hashes
+                    .insert(rec.swap_id, hash);
+                if let Some(sh) = &rec.shielded_swap {
+                    self.restored_participant_token_hashes
+                        .insert(sh.shielded_swap_id, hash);
+                }
+            }
             loaded += 1;
         }
         loaded
+    }
+
+    /// Participant token hash for `swap_id`, resolving the shielded
+    /// swap-id alias the same way the handlers do (a record may be
+    /// addressed by its proposal key or by its `shielded_swap_id`).
+    /// Falls back to hashes restored from the journal.
+    fn participant_token_hash_for(&self, swap_id: &[u8; 32]) -> Option<[u8; 32]> {
+        // Mirror the handlers' resolution: direct record key first,
+        // shielded swap-id alias only when no direct record exists.
+        let rec_hash = match self.records.get(swap_id) {
+            Some(rec) => Some(rec.participant_token_hash),
+            None => self
+                .records
+                .values()
+                .find(|r| r.shielded_swap_id == Some(*swap_id))
+                .map(|rec| rec.participant_token_hash),
+        };
+        match rec_hash {
+            Some(hash) => hash.or_else(|| {
+                self.restored_participant_token_hashes.get(swap_id).copied()
+            }),
+            None => self.restored_participant_token_hashes.get(swap_id).copied(),
+        }
+    }
+
+    /// Number of participant token hashes restored from the journal at
+    /// startup; exposed for tests verifying journal restore.
+    pub fn restored_participant_token_hash_count(&self) -> usize {
+        self.restored_participant_token_hashes.len()
     }
 
     /// Claim `maker_xmr_spend_pk` for `swap_id`, refusing any reuse
@@ -1361,87 +1417,6 @@ impl MakerSwapState {
     pub fn used_spend_pk_registry_full(&self) -> bool {
         self.used_maker_xmr_spend_pks.len() >= MAX_USED_MAKER_SPEND_PKS
             || self.used_proposal_commitments.len() >= MAX_USED_MAKER_SPEND_PKS
-    }
-
-    /// Require `Authorization: Bearer <token>` on every mutating
-    /// endpoint. The token is stored verbatim: a whitespace/control/
-    /// non-ASCII (or empty) token can never be presented, so
-    /// `MakerSwapServer` startup rejects it with an error instead of
-    /// silently starting with authentication disabled.
-    pub fn with_api_bearer_token(mut self, token: impl Into<String>) -> Self {
-        self.api_bearer_token = Some(token.into());
-        self
-    }
-
-    /// Operator-only authorization (propose endpoints create new
-    /// swaps, so a participant token must never authorize them).
-    fn operator_authorized(&self, bearer: Option<&str>) -> bool {
-        let Some(expected) = self.api_bearer_token.as_deref() else {
-            return true;
-        };
-        // bearer_matches returns false for an invalid configured
-        // token, so a misconfigured state authorizes nobody.
-        bearer_matches(bearer, expected)
-    }
-
-    /// Whether `bearer` may mutate exactly record `target`: with no
-    /// operator token configured the daemon is loopback-only (see
-    /// `start_inner`) and local callers are trusted; with a token,
-    /// the operator token or `target`'s own participant token must
-    /// match. Never consults any other record.
-    fn swap_authorized(&self, bearer: Option<&str>, target: &[u8; 32]) -> bool {
-        let Some(expected) = self.api_bearer_token.as_deref() else {
-            return true; // loopback-trusted mode, no operator token set
-        };
-        if !valid_bearer_token(expected) {
-            return false; // misconfigured token: fail closed for everyone
-        }
-        if bearer_matches(bearer, expected) {
-            return true;
-        }
-        match self.records.get(target).and_then(|r| r.participant_token_hash) {
-            Some(hash) => participant_matches(bearer, &hash),
-            None => false,
-        }
-    }
-
-    /// Route-bound authorization for a mutating POST. `req_line`
-    /// selects exactly one target key — the same field the handler
-    /// itself extracts and mutates — so a second, attacker-chosen
-    /// id field naming a different swap can never authorize the
-    /// call. Conflicting `swap_id`/`proposal_id` values fail closed.
-    fn mutating_authorized(&self, bearer: Option<&str>, req_line: &str, body: &str) -> bool {
-        if self.operator_authorized(bearer) {
-            return true;
-        }
-        // Creation endpoints and all shielded routes: operator
-        // token only (checked above). Shielded proposals issue no
-        // participant token, so there is no per-swap participant
-        // routing for `lock_shielded` / `settle_shielded`.
-        if req_line.starts_with("POST /swap/propose ")
-            || req_line.starts_with("POST /swap/propose_shielded ")
-            || req_line.starts_with("POST /swap/lock_shielded ")
-            || req_line.starts_with("POST /swap/settle_shielded ")
-        {
-            return false;
-        }
-        let swap_id = extract_json_str(body, "swap_id")
-            .and_then(|h| hex::decode(&h).ok())
-            .and_then(|v| <[u8; 32]>::try_from(v.as_slice()).ok());
-        let proposal_id = extract_json_str(body, "proposal_id")
-            .and_then(|h| hex::decode(&h).ok())
-            .and_then(|v| <[u8; 32]>::try_from(v.as_slice()).ok());
-        if let (Some(a), Some(b)) = (swap_id, proposal_id) {
-            if a != b {
-                return false;
-            }
-        }
-        // Every remaining mutating route is keyed by swap_id.
-        let target = swap_id;
-        match target {
-            Some(id) => self.swap_authorized(bearer, &id),
-            None => false,
-        }
     }
 
     pub fn with_asset_mode(mut self, mode: SwapAssetMode) -> Self {
@@ -1696,6 +1671,7 @@ impl MakerSwapState {
             xmr_refund_dest_address: None,
             omni_property,
             shielded_swap,
+            participant_token_hash: rec.participant_token_hash,
             secrets,
         };
         journal.save(&jr).map(|_| ())
@@ -1778,93 +1754,70 @@ impl MakerSwapServer {
         live: Option<MakerLiveBackend>,
         maker_shielded_wallet: Option<Arc<Mutex<ShieldedWallet>>>,
     ) -> Result<Self, SwapError> {
-        Self::start_with_mode_and_token(
-            bind_addr,
-            config,
-            asset_mode,
-            live,
-            maker_shielded_wallet,
-            None,
-        )
-    }
-
-    /// Like [`Self::start_with_mode`], with an operator API bearer
-    /// token required on every mutating endpoint. A token is required
-    /// for any non-loopback `bind_addr`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn start_with_mode_and_token(
-        bind_addr: &str,
-        config: MakerConfig,
-        asset_mode: SwapAssetMode,
-        live: Option<MakerLiveBackend>,
-        maker_shielded_wallet: Option<Arc<Mutex<ShieldedWallet>>>,
-        api_bearer_token: Option<String>,
-    ) -> Result<Self, SwapError> {
-        // Fail closed before anything is built or bound: a token
-        // that can never be presented (e.g. a trailing newline from
-        // a secret file) must never degrade to "no token".
-        if let Some(t) = &api_bearer_token {
-            if !valid_bearer_token(t) {
-                return Err(SwapError::Rpc(
-                    "invalid API bearer token: must be a single non-empty ASCII word without whitespace, control, quote, or non-ASCII characters".to_string(),
-                ));
-            }
-        }
         let mut st = match live {
             Some(l) => MakerSwapState::new_with_live(config, l),
             None => MakerSwapState::new(config),
         };
         st.asset_mode = asset_mode;
-        if let Some(t) = api_bearer_token {
-            st = st.with_api_bearer_token(t);
-        }
         if let Some(w) = maker_shielded_wallet {
             st = st.with_shielded_wallet(w);
         }
         Self::start_inner(bind_addr, st)
     }
 
-    /// Start from a fully built [`MakerSwapState`] (e.g. one carrying
-    /// an API bearer token via `with_api_bearer_token`).
+    /// Like [`Self::start_with_mode`], overriding `config.operator_token_hash`
+    /// with the domain-separated hash of `operator_token` (64 non-zero hex
+    /// chars). Invalid tokens fail closed before binding.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_mode_and_token(
+        bind_addr: &str,
+        mut config: MakerConfig,
+        asset_mode: SwapAssetMode,
+        live: Option<MakerLiveBackend>,
+        maker_shielded_wallet: Option<Arc<Mutex<ShieldedWallet>>>,
+        operator_token: Option<String>,
+    ) -> Result<Self, SwapError> {
+        if let Some(t) = operator_token {
+            config.operator_token_hash = Some(maker_operator_token_hash(&t)?);
+        }
+        Self::start_with_mode(bind_addr, config, asset_mode, live, maker_shielded_wallet)
+    }
+
+    /// Start from a fully built [`MakerSwapState`].
     pub fn start_from_state(bind_addr: &str, state: MakerSwapState) -> Result<Self, SwapError> {
         Self::start_inner(bind_addr, state)
     }
 
     fn start_inner(bind_addr: &str, initial_state: MakerSwapState) -> Result<Self, SwapError> {
-        // A configured-but-invalid token is a hard error on every
-        // bind, loopback included (loopback is the standard bind
-        // behind Tor/reverse proxies, where silently dropping the
-        // token would open every mutating endpoint unauthenticated).
-        // Covers tokens set via `with_api_bearer_token` and direct
-        // assignment to the pub `api_bearer_token` field alike.
-        let has_valid_token = initial_state
-            .api_bearer_token
-            .as_deref()
-            .map(valid_bearer_token)
-            .unwrap_or(false);
-        if initial_state.api_bearer_token.is_some() && !has_valid_token {
-            return Err(SwapError::Rpc(
-                "invalid API bearer token: must be a single non-empty ASCII word without whitespace, control, quote, or non-ASCII characters".to_string(),
-            ));
-        }
-        // Loopback by default: a non-loopback listener exposes every
-        // mutating endpoint to the network, so it requires an operator
-        // bearer token. Refuse to start otherwise.
-        if !is_loopback_bind(bind_addr) && !has_valid_token {
-            return Err(SwapError::Rpc(format!(
-                "refusing non-loopback bind {bind_addr} without an API bearer token (bind to 127.0.0.1 or set a token)"
-            )));
+        // Standard startup always requires operator authentication, on
+        // loopback and non-loopback binds alike. A missing or all-zero
+        // operator token hash is a startup error, never a reason to run
+        // unauthenticated, and is refused before any socket is bound.
+        match initial_state.config.operator_token_hash {
+            Some(hash) if hash != [0u8; 32] => {}
+            _ => {
+                return Err(SwapError::InvalidState(format!(
+                    "maker operator authentication is not configured; refusing to start ({})",
+                    if bind_addr_is_loopback(bind_addr) {
+                        "standard startup requires an operator token"
+                    } else {
+                        "non-loopback bind without operator authentication"
+                    }
+                )));
+            }
         }
         let listener = TcpListener::bind(bind_addr)
             .map_err(|e| SwapError::Rpc(format!("bind {bind_addr}: {e}")))?;
         let local = listener
             .local_addr()
             .map_err(|e| SwapError::Rpc(format!("local_addr: {e}")))?;
-        // Re-check the bound address: `localhost` is trusted by name
-        // above, but name resolution could land on a non-loopback IP.
-        if !local.ip().is_loopback() && !has_valid_token {
-            return Err(SwapError::Rpc(format!(
-                "refusing non-loopback bind {bind_addr} (resolved {local}) without an API bearer token"
+        // Re-check the bound address against operator_token_hash for
+        // defense-in-depth (already verified above before binding).
+        if !local.ip().is_loopback()
+            && !matches!(initial_state.config.operator_token_hash, Some(h) if h != [0u8; 32])
+        {
+            return Err(SwapError::InvalidState(format!(
+                "refusing non-loopback bind {bind_addr} (resolved {local}) without operator authentication"
             )));
         }
         let actual_addr = local.to_string();
@@ -1943,6 +1896,303 @@ fn write_json<W: Write>(stream: &mut W, status: &str, body: &str) {
 
 fn write_error<W: Write>(stream: &mut W, status: &str, msg: &str) {
     write_json(stream, status, &format!(r#"{{"error":"{}"}}"#, json_escape(msg)));
+}
+
+/// Whether a bind address names only the loopback interface. Hostnames
+/// other than `localhost` and unparseable hosts are treated as
+/// non-loopback (fail closed).
+fn bind_addr_is_loopback(bind_addr: &str) -> bool {
+    if let Ok(sa) = bind_addr.parse::<std::net::SocketAddr>() {
+        return sa.ip().is_loopback();
+    }
+    let host = bind_addr
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(bind_addr);
+    let host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+enum PresentedToken {
+    None,
+    Token([u8; 32]),
+    Malformed,
+}
+
+/// Parse the single `Authorization: Bearer <64hex>` header from raw
+/// header bytes. Duplicate headers (any casing), non-ASCII values, a
+/// missing/wrong scheme, and any non-64-hex or all-zero token are
+/// malformed and must be rejected, never partially honoured.
+fn parse_authorization_token(header_bytes: &[u8]) -> PresentedToken {
+    let mut found: Option<&[u8]> = None;
+    for line in header_bytes.split(|b| *b == b'\n').skip(1) {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.len() >= 14 && line[..14].eq_ignore_ascii_case(b"authorization:") {
+            if found.is_some() {
+                return PresentedToken::Malformed;
+            }
+            found = Some(&line[14..]);
+        }
+    }
+    let Some(mut val) = found else {
+        return PresentedToken::None;
+    };
+    while matches!(val.first(), Some(b' ') | Some(b'\t')) {
+        val = &val[1..];
+    }
+    while matches!(val.last(), Some(b' ') | Some(b'\t')) {
+        val = &val[..val.len() - 1];
+    }
+    if val.is_empty() || !val.is_ascii() {
+        return PresentedToken::Malformed;
+    }
+    let Ok(s) = core::str::from_utf8(val) else {
+        return PresentedToken::Malformed;
+    };
+    if s.len() <= 7 || !s[..7].eq_ignore_ascii_case("bearer ") {
+        return PresentedToken::Malformed;
+    }
+    match token_bytes_from_hex(&s[7..]) {
+        Some(bytes) => PresentedToken::Token(bytes),
+        None => PresentedToken::Malformed,
+    }
+}
+
+fn json_key_count(body: &str, key: &str) -> usize {
+    body.matches(&format!("\"{key}\"")).count()
+}
+
+/// Extract the swap identifier an authenticated route is bound to,
+/// using exactly the JSON keys the handler itself reads. Duplicate
+/// keys, conflicting alias keys, and malformed values are errors so
+/// the authorization check and the handler can never disagree about
+/// which swap is being acted on.
+fn extract_bound_swap_id(body: &str, keys: &[&str]) -> Result<Option<[u8; 32]>, ()> {
+    let mut bound: Option<[u8; 32]> = None;
+    for key in keys {
+        if json_key_count(body, key) > 1 {
+            return Err(());
+        }
+        if let Some(v) = extract_json_str(body, key) {
+            let bytes = hex::decode(&v).map_err(|_| ())?;
+            let id: [u8; 32] = bytes.try_into().map_err(|_| ())?;
+            match bound {
+                None => bound = Some(id),
+                Some(prev) if prev != id => return Err(()),
+                _ => {}
+            }
+        }
+    }
+    Ok(bound)
+}
+
+enum MakerRouteClass {
+    /// `GET /swap/quote`: public terms only, no per-swap state.
+    Public,
+    /// Proposal routes: these issue the participant token, so no
+    /// bearer token exists yet. They remain gated by their DLEQ proof
+    /// and the daemon capacity caps.
+    CreateParticipant,
+    /// Maker-operator actions (prepare/broadcast BTC funding).
+    OperatorOnly,
+    /// Per-swap participant actions bound to the given ID keys.
+    Participant(&'static [&'static str]),
+    /// `GET /swap/status/<id>` bound to the path identifier.
+    ParticipantStatus,
+}
+
+/// Classify every route the maker API serves. Anything not listed
+/// here is unclassified: mutating requests to it fail closed in
+/// [`authorize_maker_request`] even if a dispatch arm is added later
+/// without updating this table.
+fn classify_maker_route(req_line: &str) -> Option<MakerRouteClass> {
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next()?;
+    let path = parts.next()?;
+    Some(match (method, path) {
+        ("GET", "/swap/quote") => MakerRouteClass::Public,
+        ("POST", "/swap/propose") | ("POST", "/swap/propose_shielded") => {
+            MakerRouteClass::CreateParticipant
+        }
+        ("POST", "/swap/prepare_btc_funding") | ("POST", "/swap/fund_btc") => {
+            MakerRouteClass::OperatorOnly
+        }
+        ("POST", "/swap/refund_presig")
+        | ("POST", "/swap/fund")
+        | ("POST", "/swap/claim_presig")
+        | ("POST", "/swap/settle") => MakerRouteClass::Participant(&["swap_id"]),
+        ("POST", "/swap/lock_shielded") => MakerRouteClass::Participant(&["proposal_id"]),
+        ("POST", "/swap/settle_shielded") => {
+            MakerRouteClass::Participant(&["proposal_id", "swap_id"])
+        }
+        ("GET", p) if p.starts_with("/swap/status/") => MakerRouteClass::ParticipantStatus,
+        _ => return None,
+    })
+}
+
+/// Central authorization gate for the maker HTTP API, run once in
+/// [`handle_maker_http`] after the request is fully read and before
+/// any route handler reads per-swap state or changes state. Returns
+/// `true` only when the handler may run; on `false` the response has
+/// already been written and no state was touched.
+fn authorize_maker_request<W: Write>(
+    stream: &mut W,
+    state: &Arc<Mutex<MakerSwapState>>,
+    req_line: &str,
+    header_bytes: &[u8],
+    body: &str,
+) -> bool {
+    let mut presented = parse_authorization_token(header_bytes);
+    let class = classify_maker_route(req_line);
+    let allowed = authorize_maker_request_inner(stream, state, req_line, body, class, &presented);
+    if let PresentedToken::Token(bytes) = &mut presented {
+        zeroize_bytes(bytes);
+    }
+    allowed
+}
+
+fn authorize_maker_request_inner<W: Write>(
+    stream: &mut W,
+    state: &Arc<Mutex<MakerSwapState>>,
+    req_line: &str,
+    body: &str,
+    class: Option<MakerRouteClass>,
+    presented: &PresentedToken,
+) -> bool {
+    let is_operator = |st: &MakerSwapState, token: &[u8; 32]| -> bool {
+        let presented_hash = token_auth_hash(OPERATOR_TOKEN_TAG, token);
+        match st.config.operator_token_hash {
+            Some(stored) => ct_eq_32(&presented_hash, &stored),
+            None => {
+                let _ = ct_eq_32(&presented_hash, &[0u8; 32]);
+                false
+            }
+        }
+    };
+    if matches!(presented, PresentedToken::Malformed) && class.is_some() {
+        write_error(stream, "400 Bad Request", "malformed Authorization header");
+        return false;
+    }
+    match class {
+        None => {
+            let method = req_line.split_whitespace().next().unwrap_or("");
+            if method == "GET" || method == "HEAD" {
+                // Unknown reads keep the existing 404 fallthrough.
+                return true;
+            }
+            // Unknown or newly added mutating routes fail closed,
+            // valid operator token or not.
+            write_error(stream, "403 Forbidden", "route not authorized");
+            false
+        }
+        Some(MakerRouteClass::Public) | Some(MakerRouteClass::CreateParticipant) => {
+            if matches!(presented, PresentedToken::Malformed) {
+                write_error(stream, "400 Bad Request", "malformed Authorization header");
+                return false;
+            }
+            true
+        }
+        Some(MakerRouteClass::OperatorOnly) => {
+            if json_key_count(body, "swap_id") > 1 {
+                write_error(stream, "400 Bad Request", "duplicate swap_id field");
+                return false;
+            }
+            match presented {
+                PresentedToken::Malformed => {
+                    write_error(stream, "400 Bad Request", "malformed Authorization header");
+                    false
+                }
+                PresentedToken::None => {
+                    write_error(stream, "401 Unauthorized", "authentication required");
+                    false
+                }
+                PresentedToken::Token(token) => {
+                    let st = state.lock().unwrap_or_else(|e| e.into_inner());
+                    if is_operator(&st, token) {
+                        true
+                    } else {
+                        write_error(stream, "401 Unauthorized", "authentication required");
+                        false
+                    }
+                }
+            }
+        }
+        Some(route) => {
+            let bound_id: Option<[u8; 32]> = match &route {
+                MakerRouteClass::Participant(keys) => match extract_bound_swap_id(body, keys) {
+                    Ok(id) => id,
+                    Err(()) => {
+                        write_error(
+                            stream,
+                            "400 Bad Request",
+                            "ambiguous or duplicate swap identifier",
+                        );
+                        return false;
+                    }
+                },
+                MakerRouteClass::ParticipantStatus => {
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                    let id_hex = path.strip_prefix("/swap/status/").unwrap_or("");
+                    match hex::decode(id_hex)
+                        .ok()
+                        .and_then(|v| <[u8; 32]>::try_from(v).ok())
+                    {
+                        Some(id) => Some(id),
+                        None => {
+                            write_error(stream, "400 Bad Request", "invalid swap_id");
+                            return false;
+                        }
+                    }
+                }
+                _ => None,
+            };
+            let PresentedToken::Token(token) = presented else {
+                write_error(stream, "401 Unauthorized", "authentication required");
+                return false;
+            };
+            let Some(swap_id) = bound_id else {
+                write_error(stream, "400 Bad Request", "missing swap_id");
+                return false;
+            };
+            let st = state.lock().unwrap_or_else(|e| e.into_inner());
+            let operator_ok = is_operator(&st, token);
+            let presented_participant = token_auth_hash(PARTICIPANT_TOKEN_TAG, token);
+            let stored_participant = st.participant_token_hash_for(&swap_id);
+            let participant_ok = match stored_participant {
+                Some(stored) => ct_eq_32(&presented_participant, &stored),
+                None => {
+                    let _ = ct_eq_32(&presented_participant, &[0u8; 32]);
+                    false
+                }
+            };
+            // Only the swap participant may pin the BTC claim destination:
+            // when a record carries a participant token hash, `claim_presig`
+            // refuses the operator token alone. Unknown swaps fail closed
+            // with 401 so existence/mode does not leak.
+            let allowed = if req_line.starts_with("POST /swap/claim_presig ") {
+                match stored_participant {
+                    Some(_) => participant_ok,
+                    None => st.records.contains_key(&swap_id) && operator_ok,
+                }
+            } else {
+                operator_ok | participant_ok
+            };
+            if allowed {
+                true
+            } else {
+                write_error(stream, "401 Unauthorized", "authentication required");
+                false
+            }
+        }
+    }
 }
 
 fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>) {
@@ -2028,35 +2278,26 @@ fn handle_maker_http(stream: &mut TcpStream, state: &Arc<Mutex<MakerSwapState>>)
     }
     let body = String::from_utf8_lossy(&raw[body_start..body_start + content_len]).to_string();
     let req_line_owned = headers.lines().next().unwrap_or("").to_string();
-    let bearer = extract_bearer_token(&headers);
-    dispatch_maker_http(stream, state, &req_line_owned, &body, bearer.as_deref());
+    dispatch_maker_http(stream, state, &req_line_owned, &raw[..header_end], &body);
 }
 
-/// Request dispatch for one parsed maker HTTP request: auth
-/// pre-check plus every route handler, generic over the response
-/// sink so tests can drive the real handlers in-process without
-/// binding sockets (response bytes are identical to the socket
-/// path, which only adds request reading with deadlines).
+/// Request dispatch for one parsed maker HTTP request: central auth
+/// gate plus every route handler, generic over the response sink so
+/// tests can drive the real handlers in-process without binding
+/// sockets (response bytes are identical to the socket path, which
+/// only adds request reading with deadlines).
 fn dispatch_maker_http<W: Write>(
     stream: &mut W,
     state: &Arc<Mutex<MakerSwapState>>,
     req_line: &str,
+    header_bytes: &[u8],
     body: &str,
-    bearer: Option<&str>,
 ) {
     let body = body.to_string();
-    // Authenticate every mutating endpoint before dispatch.
-    // `claim_presig` is checked inside its handler instead: it
-    // requires the swap's own participant token specifically.
-    if req_line.starts_with("POST ") && !req_line.starts_with("POST /swap/claim_presig ") {
-        let authorized = {
-            let st = state.lock().unwrap_or_else(|e| e.into_inner());
-            st.mutating_authorized(bearer, req_line, &body)
-        };
-        if !authorized {
-            write_error(stream, "401 Unauthorized", "bearer token required");
-            return;
-        }
+    // One central authorization gate for every route, before any
+    // handler reads per-swap private state or changes state.
+    if !authorize_maker_request(stream, state, req_line, header_bytes, &body) {
+        return;
     }
 
     if req_line.starts_with("GET /swap/quote ") {
@@ -2152,14 +2393,6 @@ fn dispatch_maker_http<W: Write>(
         let mut maker_nonce = [0u8; 32];
         fill_os_random(&mut maker_nonce);
         let swap_id = compute_swap_id_with_maker_nonce(&proposal_commitment, &maker_nonce);
-        // Per-swap participant token: conveyed only in this direct
-        // response; only its hash is stored. `claim_presig` for this
-        // swap requires it (only the participant pins the claim dest).
-        let mut participant_raw = [0u8; 32];
-        fill_os_random(&mut participant_raw);
-        let participant_token = hex::encode(&participant_raw);
-        zeroize_bytes(&mut participant_raw);
-        let participant_hash = participant_token_hash(&participant_token);
 
         let proof = match decode_dleq_proof(&dleq_v) {
             Ok(p) => p,
@@ -2364,8 +2597,13 @@ fn dispatch_maker_http<W: Write>(
         let mut lock_view_hex = hex::encode(&lock_view_sk_le);
         zeroize_bytes(&mut lock_view_sk_le);
 
+        // Issue this swap's participant API token: the plaintext goes
+        // only in this direct response to the DLEQ-proven proposer;
+        // the record and journal store only its hash.
+        let (mut participant_token, participant_token_hash) = generate_participant_token();
+
         let mut resp = format!(
-            r#"{{"ok":true,"swap_id":"{}","maker_nonce":"{}","btc_p2tr_address":"{}","btc_output_xonly":"{}","maker_xmr_spend_pk":"{}","maker_share_secp":"{}","maker_share_dleq":"{}","xmr_lock_address":"{}","xmr_lock_view_pk":"{}","xmr_lock_view_sk_le":"{}","agg_internal_claim":true,"participant_token":"{}","presig_r":"{}","presig_s_hat":"{}","presig_negated_t":{}}}"#,
+            r#"{{"ok":true,"swap_id":"{}","maker_nonce":"{}","btc_p2tr_address":"{}","btc_output_xonly":"{}","maker_xmr_spend_pk":"{}","maker_share_secp":"{}","maker_share_dleq":"{}","xmr_lock_address":"{}","xmr_lock_view_pk":"{}","xmr_lock_view_sk_le":"{}","participant_token":"{}","agg_internal_claim":true,"presig_r":"{}","presig_s_hat":"{}","presig_negated_t":{}}}"#,
             hex::encode(&swap_id),
             hex::encode(&maker_nonce),
             desc.address,
@@ -2384,6 +2622,7 @@ fn dispatch_maker_http<W: Write>(
         // SAFETY: zeroizing valid UTF-8 ASCII hex bytes with NULs before dropping String.
         unsafe {
             zeroize_bytes(lock_view_hex.as_bytes_mut());
+            zeroize_bytes(participant_token.as_bytes_mut());
         }
 
         let created_seq = st.alloc_seq();
@@ -2411,7 +2650,6 @@ fn dispatch_maker_http<W: Write>(
             shielded_swap_id: None,
             shielded_expected_pool_id: None,
             shielded_refund_epoch: None,
-            participant_token_hash: Some(participant_hash),
             journal_phase: SwapPhase::Proposed,
             claimed: false,
             extracted_ed_verified: false,
@@ -2429,6 +2667,7 @@ fn dispatch_maker_http<W: Write>(
             xmr_restore_height: None,
             xmr_sweep_txid: None,
             adaptor_secret_be: None,
+            participant_token_hash: Some(participant_token_hash),
         };
         if let Err(e) = st.persist_record(&swap_id, &rec, SwapPhase::Proposed) {
             // SAFETY: scrubbing the unsent response (it carries the view secret).
@@ -3246,32 +3485,6 @@ fn dispatch_maker_http<W: Write>(
             return;
         }
         let swap_id: [u8; 32] = id_v.try_into().unwrap();
-        // Only the swap participant may pin the claim destination: when
-        // the record carries a participant token hash (issued at
-        // propose), the request must present that token. The operator
-        // token alone does not substitute. Checked before any state is
-        // read for the presig, so a foreign caller learns nothing and
-        // pins nothing.
-        {
-            let st = state.lock().unwrap_or_else(|e| e.into_inner());
-            // Unknown swap: fail closed with 401 (never 404/400
-            // before auth), so existence/mode does not leak.
-            let ok = match st.records.get(&swap_id) {
-                Some(rec) => match rec.participant_token_hash {
-                    Some(hash) => participant_matches(bearer, &hash),
-                    None => st.swap_authorized(bearer, &swap_id),
-                },
-                None => false,
-            };
-            if !ok {
-                write_error(
-                    stream,
-                    "401 Unauthorized",
-                    "swap participant token required for claim_presig",
-                );
-                return;
-            }
-        }
         let req_fee_opt = extract_json_u64(&body, "btc_fee_sats");
 
         let (
@@ -4750,6 +4963,8 @@ fn dispatch_maker_http<W: Write>(
         };
         let mut lock_view_hex = hex::encode(&lock_view_sk_le);
         zeroize_bytes(&mut lock_view_sk_le);
+        // Same participant-token issuance as `/swap/propose`.
+        let (mut participant_token, participant_token_hash) = generate_participant_token();
         let created_seq = st.alloc_seq();
         let rec = MakerSwapRecord {
             created_seq,
@@ -4779,7 +4994,6 @@ fn dispatch_maker_http<W: Write>(
             shielded_swap_id: None,
             shielded_expected_pool_id: None,
             shielded_refund_epoch: None,
-            participant_token_hash: None,
             journal_phase: SwapPhase::Proposed,
             claimed: false,
             extracted_ed_verified: false,
@@ -4797,11 +5011,13 @@ fn dispatch_maker_http<W: Write>(
             xmr_restore_height: None,
             xmr_sweep_txid: None,
             adaptor_secret_be: None,
+            participant_token_hash: Some(participant_token_hash),
         };
         if let Err(e) = st.persist_record(&proposal_id, &rec, SwapPhase::Proposed) {
             // SAFETY: scrubbing the unsent view-secret hex before dropping it.
             unsafe {
                 zeroize_bytes(lock_view_hex.as_bytes_mut());
+                zeroize_bytes(participant_token.as_bytes_mut());
             }
             write_error(
                 stream,
@@ -4813,7 +5029,7 @@ fn dispatch_maker_http<W: Write>(
         st.records.insert(proposal_id, rec);
 
         let mut resp = format!(
-            r#"{{"ok":true,"proposal_id":"{}","shielded_pool_addr":"{}","shielded_asset_id":{},"shielded_amount":{},"maker_xmr_spend_pk":"{}","xmr_lock_address":"{}","xmr_lock_view_pk":"{}","xmr_lock_view_sk_le":"{}"}}"#,
+            r#"{{"ok":true,"proposal_id":"{}","shielded_pool_addr":"{}","shielded_asset_id":{},"shielded_amount":{},"maker_xmr_spend_pk":"{}","xmr_lock_address":"{}","xmr_lock_view_pk":"{}","xmr_lock_view_sk_le":"{}","participant_token":"{}"}}"#,
             hex::encode(&proposal_id),
             json_escape(&pool_addr),
             asset_id,
@@ -4821,11 +5037,13 @@ fn dispatch_maker_http<W: Write>(
             hex::encode(&maker_xmr_spend_pk),
             json_escape(&xmr_lock_addr),
             hex::encode(&xmr_view_pk),
-            lock_view_hex
+            lock_view_hex,
+            participant_token
         );
         // SAFETY: zeroizing valid UTF-8 ASCII hex bytes with NULs before dropping String.
         unsafe {
             zeroize_bytes(lock_view_hex.as_bytes_mut());
+            zeroize_bytes(participant_token.as_bytes_mut());
         }
         write_json(stream, "200 OK", &resp);
         // SAFETY: scrubbing the sent response buffer (it carries the view secret).
@@ -5421,15 +5639,25 @@ pub struct LiveBtcXmrSwapOutcome {
     pub maker_notified: bool,
 }
 
+#[derive(Clone, Copy)]
+enum MakerHttpAuth {
+    None,
+    Operator,
+    Participant([u8; 32]),
+}
+
 /// Zero-dependency HTTP/1.1 (+ optional SOCKS5/Tor) Taker client for `MakerSwapServer`.
+///
+/// Credentials: participant tokens returned by the proposal calls are
+/// remembered per swap and sent automatically on later per-swap calls.
+/// Maker-operator calls (preparing/broadcasting BTC funding) use the
+/// operator token set via [`Self::with_operator_token`]. Tokens are
+/// redacted from `Debug` and never logged by this client.
 #[derive(Clone)]
 pub struct TakerSwapClient {
     pub maker_addr: String,
     pub socks5_proxy: Option<String>,
-    /// Operator API bearer token, when the maker requires one.
-    bearer_token: Option<String>,
-    /// Per-swap participant tokens learned from propose responses,
-    /// keyed by authoritative `swap_id`. Shared across clones.
+    operator_token: Option<String>,
     participant_tokens: Arc<Mutex<HashMap<[u8; 32], String>>>,
 }
 
@@ -5438,9 +5666,20 @@ impl fmt::Debug for TakerSwapClient {
         f.debug_struct("TakerSwapClient")
             .field("maker_addr", &self.maker_addr)
             .field("socks5_proxy", &self.socks5_proxy)
-            .field("bearer_token", &self.bearer_token.as_ref().map(|_| "[redacted]"))
+            .field("operator_token", &"[redacted]")
             .field("participant_tokens", &"[redacted]")
             .finish()
+    }
+}
+
+impl Drop for TakerSwapClient {
+    fn drop(&mut self) {
+        if let Some(tok) = self.operator_token.as_mut() {
+            // SAFETY: scrubbing ASCII hex token bytes before dropping the String.
+            unsafe {
+                zeroize_bytes(tok.as_bytes_mut());
+            }
+        }
     }
 }
 
@@ -5449,7 +5688,7 @@ impl TakerSwapClient {
         Self {
             maker_addr: maker_addr.into(),
             socks5_proxy: None,
-            bearer_token: None,
+            operator_token: None,
             participant_tokens: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -5459,86 +5698,119 @@ impl TakerSwapClient {
         self
     }
 
-    /// Send `Authorization: Bearer <token>` (the maker's operator API
-    /// token) on every mutating call. Swap-scoped calls prefer the
-    /// swap's participant token when one is known.
-    pub fn with_bearer_token(mut self, token: impl Into<String>) -> Self {
-        // Stored verbatim: `http_call_with_token` rejects an invalid
-        // token with an explicit error, instead of silently sending
-        // requests with no credential at all.
-        self.bearer_token = Some(token.into());
+    /// Supply the maker-operator token (64 hex chars) used for
+    /// operator-only calls and as a fallback on per-swap calls with no
+    /// remembered participant token. Callers should load it from the
+    /// environment or a file, not from process arguments.
+    pub fn with_operator_token(mut self, token: impl Into<String>) -> Self {
+        self.operator_token = Some(token.into());
         self
     }
 
-    /// Register a participant token obtained out of band (or from an
-    /// earlier propose response) for `swap_id`, e.g. on a fresh client
-    /// that did not itself call `propose_swap`.
-    pub fn with_participant_token(self, swap_id: &[u8; 32], token: impl Into<String>) -> Self {
-        // Stored verbatim for the same reason as `with_bearer_token`:
-        // an invalid token fails loudly at send time, never silently.
-        if let Ok(mut m) = self.participant_tokens.lock() {
-            m.insert(*swap_id, token.into());
+    /// Remember a participant token for `swap_id` (for clients that did
+    /// not make the proposal call themselves, e.g. after a restart).
+    pub fn with_participant_token(
+        self,
+        swap_id: [u8; 32],
+        token: impl Into<String>,
+    ) -> Self {
+        self.set_participant_token(swap_id, token.into());
+        self
+    }
+
+    /// Store (or replace) the participant token for `swap_id`.
+    pub fn set_participant_token(&self, swap_id: [u8; 32], token: String) {
+        if let Ok(mut map) = self.participant_tokens.lock() {
+            map.insert(swap_id, token);
         }
-        self
     }
 
-    fn participant_token_for(&self, swap_id: &[u8; 32]) -> Option<String> {
+    /// The remembered participant token for `swap_id`, if any.
+    pub fn participant_token_for(&self, swap_id: &[u8; 32]) -> Option<String> {
         self.participant_tokens
             .lock()
             .ok()
-            .and_then(|m| m.get(swap_id).cloned())
+            .and_then(|map| map.get(swap_id).cloned())
     }
 
-    fn http_call_for_swap(
+    fn auth_header_value(&self, auth: MakerHttpAuth) -> Option<String> {
+        match auth {
+            MakerHttpAuth::None => None,
+            MakerHttpAuth::Operator => self.operator_token.clone(),
+            MakerHttpAuth::Participant(swap_id) => self
+                .participant_token_for(&swap_id)
+                .or_else(|| self.operator_token.clone()),
+        }
+    }
+
+    fn http_call(&self, method: &str, path: &str, body: Option<&str>) -> Result<(u16, String), SwapError> {
+        self.http_call_auth(method, path, body, MakerHttpAuth::None)
+    }
+
+    fn http_call_auth(
         &self,
         method: &str,
         path: &str,
         body: Option<&str>,
-        swap_id: Option<&[u8; 32]>,
+        auth: MakerHttpAuth,
     ) -> Result<(u16, String), SwapError> {
-        let token = swap_id
-            .and_then(|id| self.participant_token_for(id))
-            .or_else(|| self.bearer_token.clone());
-        self.http_call_with_token(method, path, body, token.as_deref())
-    }
-
-    fn http_call(&self, method: &str, path: &str, body: Option<&str>) -> Result<(u16, String), SwapError> {
-        self.http_call_with_token(method, path, body, self.bearer_token.as_deref())
-    }
-
-    fn http_call_with_token(&self, method: &str, path: &str, body: Option<&str>, token: Option<&str>) -> Result<(u16, String), SwapError> {
+        let payload = body.unwrap_or("");
+        let mut auth_token = self.auth_header_value(auth);
         // Never interpolate an unvalidated token into a header line:
-        // a maker-supplied participant_token with CR/LF would inject
-        // arbitrary headers into every later taker request.
-        if let Some(t) = token {
-            if !valid_bearer_token(t) {
+        // a malformed token with CR/LF would inject arbitrary headers.
+        if let Some(tok) = auth_token.as_ref() {
+            if token_bytes_from_hex(tok).is_none() {
+                if let Some(t) = auth_token.as_mut() {
+                    // SAFETY: scrubbing invalid token bytes before returning error.
+                    unsafe {
+                        zeroize_bytes(t.as_bytes_mut());
+                    }
+                }
                 return Err(SwapError::Rpc(
-                    "refusing to send empty or invalid bearer token (whitespace/control/non-ASCII characters)".to_string(),
+                    "refusing to send invalid bearer token (must be 64 non-zero ASCII hex chars)"
+                        .to_string(),
                 ));
             }
         }
         let mut stream =
             connect_tcp_or_socks5(&self.maker_addr, self.socks5_proxy.as_deref(), 60_000)?;
-        let payload = body.unwrap_or("");
-        let auth = match token {
-            Some(t) if !t.is_empty() => format!("Authorization: Bearer {t}\r\n"),
-            _ => String::new(),
+        let mut auth_line = match &auth_token {
+            Some(tok) => format!("Authorization: Bearer {tok}\r\n"),
+            None => String::new(),
         };
-        let req = if body.is_some() {
+        if let Some(tok) = auth_token.as_mut() {
+            // SAFETY: scrubbing the cloned token once it is inside the request line.
+            unsafe {
+                zeroize_bytes(tok.as_bytes_mut());
+            }
+        }
+        let mut req = if body.is_some() {
             format!(
-                "{method} {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\n{auth}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                "{method} {path} HTTP/1.1\r\nHost: {}\r\n{auth_line}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
                 self.maker_addr,
                 payload.len()
             )
         } else {
             format!(
-                "{method} {path} HTTP/1.1\r\nHost: {}\r\n{auth}Connection: close\r\n\r\n",
+                "{method} {path} HTTP/1.1\r\nHost: {}\r\n{auth_line}Connection: close\r\n\r\n",
                 self.maker_addr
             )
         };
-        stream
-            .write_all(req.as_bytes())
-            .map_err(|e| SwapError::Rpc(format!("http write: {e}")))?;
+        let had_token = !auth_line.is_empty();
+        if had_token {
+            // SAFETY: scrubbing the header buffer that carried the token.
+            unsafe {
+                zeroize_bytes(auth_line.as_bytes_mut());
+            }
+        }
+        let write_res = stream.write_all(req.as_bytes());
+        if had_token {
+            // SAFETY: scrubbing the request buffer that carried the token.
+            unsafe {
+                zeroize_bytes(req.as_bytes_mut());
+            }
+        }
+        write_res.map_err(|e| SwapError::Rpc(format!("http write: {e}")))?;
 
         let max_resp = (MAX_HTTP_HEADER_BYTES + MAX_HTTP_BODY_BYTES) as u64;
         let mut raw = Vec::new();
@@ -5560,6 +5832,18 @@ impl TakerSwapClient {
             .and_then(|s| s.parse::<u16>().ok())
             .unwrap_or(0);
         Ok((status_code, resp_body.to_string()))
+    }
+
+    /// Fetch per-swap status from `GET /swap/status/<swap_id>` using
+    /// the remembered participant token (or the operator token).
+    pub fn fetch_swap_status(&self, swap_id: &[u8; 32]) -> Result<String, SwapError> {
+        let path = format!("/swap/status/{}", hex::encode(swap_id));
+        let (code, body) =
+            self.http_call_auth("GET", &path, None, MakerHttpAuth::Participant(*swap_id))?;
+        if code != 200 {
+            return Err(SwapError::Rpc(format!("status HTTP {code}: {body}")));
+        }
+        Ok(body)
     }
 
     /// Fetch live swap quote from `GET /swap/quote`.
@@ -5754,14 +6038,14 @@ impl TakerSwapClient {
                     s_hat,
                     negated_t,
                 },
-                participant_token: extract_json_str(&body, "participant_token").ok_or_else(
-                    || {
+                participant_token: extract_json_str(&body, "participant_token")
+                    .filter(|t| token_bytes_from_hex(t).is_some())
+                    .ok_or_else(|| {
                         SwapError::Rpc(
-                            "maker did not convey participant_token in propose response"
+                            "maker did not convey a valid participant_token in propose response"
                                 .to_string(),
                         )
-                    },
-                )?,
+                    })?,
             })
         })();
         // SAFETY: scrubbing the response body (it carries the view secret).
@@ -5769,14 +6053,7 @@ impl TakerSwapClient {
             zeroize_bytes(body.as_bytes_mut());
         }
         if let Ok(resp) = &parsed {
-            if !valid_bearer_token(&resp.participant_token) {
-                return Err(SwapError::Rpc(
-                    "maker conveyed participant_token with whitespace/control/non-ASCII characters".to_string(),
-                ));
-            }
-            if let Ok(mut m) = self.participant_tokens.lock() {
-                m.insert(resp.swap_id, resp.participant_token.clone());
-            }
+            self.set_participant_token(resp.swap_id, resp.participant_token.clone());
         }
         parsed
     }
@@ -5802,7 +6079,7 @@ impl TakerSwapClient {
             hex::encode(&refund_presig.s_hat),
             refund_presig.negated_t
         );
-        let (code, body) = self.http_call_for_swap("POST", "/swap/refund_presig", Some(&req_body), Some(swap_id))?;
+        let (code, body) = self.http_call_auth("POST", "/swap/refund_presig", Some(&req_body), MakerHttpAuth::Participant(*swap_id))?;
         if code != 200 {
             return Err(SwapError::Rpc(format!("refund_presig HTTP {code}: {body}")));
         }
@@ -5813,7 +6090,7 @@ impl TakerSwapClient {
     /// a non-malleable SegWit BTC funding transaction via `POST /swap/prepare_btc_funding`.
     pub fn prepare_btc_funding(&self, swap_id: &[u8; 32]) -> Result<BtcFundingReceipt, SwapError> {
         let req_body = format!(r#"{{"swap_id":"{}"}}"#, hex::encode(swap_id));
-        let (code, body) = self.http_call_for_swap("POST", "/swap/prepare_btc_funding", Some(&req_body), Some(swap_id))?;
+        let (code, body) = self.http_call_auth("POST", "/swap/prepare_btc_funding", Some(&req_body), MakerHttpAuth::Operator)?;
         if code != 200 {
             return Err(SwapError::Rpc(format!(
                 "prepare_btc_funding HTTP {code}: {body}"
@@ -5841,7 +6118,7 @@ impl TakerSwapClient {
     /// (succeeds only after `POST /swap/refund_presig` has verified Taker's refund adaptor).
     pub fn request_btc_funding(&self, swap_id: &[u8; 32]) -> Result<BtcFundingReceipt, SwapError> {
         let req_body = format!(r#"{{"swap_id":"{}"}}"#, hex::encode(swap_id));
-        let (code, body) = self.http_call_for_swap("POST", "/swap/fund_btc", Some(&req_body), Some(swap_id))?;
+        let (code, body) = self.http_call_auth("POST", "/swap/fund_btc", Some(&req_body), MakerHttpAuth::Operator)?;
         if code != 200 {
             return Err(SwapError::Rpc(format!("fund_btc HTTP {code}: {body}")));
         }
@@ -5887,7 +6164,7 @@ impl TakerSwapClient {
             }
         }
         let req_body = format!("{{{}}}", fields.join(","));
-        let (code, body) = self.http_call_for_swap("POST", "/swap/fund", Some(&req_body), Some(swap_id))?;
+        let (code, body) = self.http_call_auth("POST", "/swap/fund", Some(&req_body), MakerHttpAuth::Participant(*swap_id))?;
         if code != 200 {
             return Err(SwapError::Rpc(format!("fund HTTP {code}: {body}")));
         }
@@ -5909,7 +6186,7 @@ impl TakerSwapClient {
             hex::encode(btc_claim_dest_spk),
             btc_fee_sats
         );
-        let (code, body) = self.http_call_for_swap("POST", "/swap/claim_presig", Some(&req_body), Some(swap_id))?;
+        let (code, body) = self.http_call_auth("POST", "/swap/claim_presig", Some(&req_body), MakerHttpAuth::Participant(*swap_id))?;
         if code != 200 {
             return Err(SwapError::Rpc(format!("claim_presig HTTP {code}: {body}")));
         }
@@ -5956,7 +6233,7 @@ impl TakerSwapClient {
             hex::encode(swap_id),
             hex::encode(bip340_sig)
         );
-        let (code, body) = self.http_call_for_swap("POST", "/swap/settle", Some(&req_body), Some(swap_id))?;
+        let (code, body) = self.http_call_auth("POST", "/swap/settle", Some(&req_body), MakerHttpAuth::Participant(*swap_id))?;
         if code != 200 {
             return Err(SwapError::Rpc(format!("settle HTTP {code}: {body}")));
         }
@@ -6237,6 +6514,7 @@ impl TakerSwapClient {
             xmr_refund_dest_address: params.xmr_refund_dest_address.clone(),
             omni_property: None,
             shielded_swap: None,
+            participant_token_hash: None,
             secrets: SwapJournalSecrets {
                 adaptor_secret_be: Some(t_be),
                 btc_internal_sk_be: None,
@@ -6428,11 +6706,22 @@ impl TakerSwapClient {
                                 .to_string(),
                         )
                     })?,
+                participant_token: extract_json_str(&body, "participant_token")
+                    .filter(|t| token_bytes_from_hex(t).is_some())
+                    .ok_or_else(|| {
+                        SwapError::Rpc(
+                            "maker did not convey a valid participant_token in propose_shielded response"
+                                .to_string(),
+                        )
+                    })?,
             })
         })();
         // SAFETY: scrubbing the response body (it carries the view secret).
         unsafe {
             zeroize_bytes(body.as_bytes_mut());
+        }
+        if let Ok(resp) = &parsed {
+            self.set_participant_token(resp.proposal_id, resp.participant_token.clone());
         }
         parsed
     }
@@ -6452,8 +6741,7 @@ impl TakerSwapClient {
             r#"{{"proposal_id":"{}"{height_field}}}"#,
             hex::encode(proposal_id)
         );
-        // Shielded routes are operator-only; no participant token exists.
-        let (code, body) = self.http_call("POST", "/swap/lock_shielded", Some(&req_body))?;
+        let (code, body) = self.http_call_auth("POST", "/swap/lock_shielded", Some(&req_body), MakerHttpAuth::Participant(*proposal_id))?;
         if code != 200 {
             return Err(SwapError::Rpc(format!(
                 "lock_shielded HTTP {code}: {body}"
@@ -6463,12 +6751,18 @@ impl TakerSwapClient {
             .ok_or_else(|| SwapError::Rpc("missing refund_epoch".into()))?;
         let refund_epoch = u32::try_from(rep)
             .map_err(|_| SwapError::Rpc("refund_epoch overflow".into()))?;
-        Ok(ShieldedSwapLockResponse {
+        let lock_resp = ShieldedSwapLockResponse {
             proposal_id: parse_json_hex32(&body, "proposal_id")?,
             shielded_swap_id: parse_json_hex32(&body, "shielded_swap_id")?,
             expected_pool_id: parse_json_hex32(&body, "expected_pool_id")?,
             refund_epoch,
-        })
+        };
+        // The shielded swap id aliases the proposal as a status/settle
+        // identifier; remember the same participant token under it.
+        if let Some(tok) = self.participant_token_for(&lock_resp.proposal_id) {
+            self.set_participant_token(lock_resp.shielded_swap_id, tok);
+        }
+        Ok(lock_resp)
     }
 
     /// Step 4: Notify Maker via `POST /swap/settle_shielded` after claiming the shielded lock on
@@ -6481,8 +6775,7 @@ impl TakerSwapClient {
             r#"{{"proposal_id":"{}"}}"#,
             hex::encode(proposal_id_or_swap_id)
         );
-        // Shielded routes are operator-only; no participant token exists.
-        let (code, body) = self.http_call("POST", "/swap/settle_shielded", Some(&req_body))?;
+        let (code, body) = self.http_call_auth("POST", "/swap/settle_shielded", Some(&req_body), MakerHttpAuth::Participant(*proposal_id_or_swap_id))?;
         if code != 200 {
             return Err(SwapError::Rpc(format!(
                 "settle_shielded HTTP {code}: {body}"
@@ -6897,43 +7190,71 @@ fn validate_txid_hex(s: &str) -> Result<String, &'static str> {
 mod auth_and_funding_tests {
     use super::*;
 
+    const UNIT_OPERATOR_TOKEN: &str =
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const UNIT_PARTICIPANT_A: &str =
+        "1111111111111111111111111111111111111111111111111111111111111111";
+    const UNIT_PARTICIPANT_V: &str =
+        "2222222222222222222222222222222222222222222222222222222222222222";
+    const UNIT_SETTLE_PARTICIPANT: &str =
+        "3333333333333333333333333333333333333333333333333333333333333333";
+
+    fn unit_participant_hash(token: &str) -> [u8; 32] {
+        maker_participant_token_hash(token)
+            .unwrap_or_else(|| token_auth_hash(PARTICIPANT_TOKEN_TAG, &sha256(token.as_bytes())))
+    }
+
     #[test]
     fn loopback_bind_classification() {
         for a in ["127.0.0.1:18800", "127.1.2.3:0", "[::1]:18800", "localhost:18800"] {
-            assert!(is_loopback_bind(a), "{a} must be loopback");
+            assert!(bind_addr_is_loopback(a), "{a} must be loopback");
         }
         for a in ["0.0.0.0:18800", "[::]:18800", "192.168.1.5:18800", "example.com:18800"] {
-            assert!(!is_loopback_bind(a), "{a} must not be loopback");
+            assert!(!bind_addr_is_loopback(a), "{a} must not be loopback");
         }
         // Attack: bracketed loopback with trailing junk.
-        assert!(!is_loopback_bind("[::1]junk:18800"));
-        assert!(!is_loopback_bind("[127.0.0.1]@evil:18800"));
+        assert!(!bind_addr_is_loopback("[::1]junk:18800"));
+        assert!(!bind_addr_is_loopback("[127.0.0.1]@evil:18800"));
     }
 
     #[test]
     fn bearer_and_participant_matching() {
-        assert!(bearer_matches(Some("s3cret"), "s3cret"));
-        assert!(!bearer_matches(Some("s3cret"), "other"));
-        assert!(!bearer_matches(None, "s3cret"));
-        assert!(!bearer_matches(Some(""), "s3cret"));
-        let hash = participant_token_hash("tok-abc");
-        assert!(participant_matches(Some("tok-abc"), &hash));
-        assert!(!participant_matches(Some("tok-abd"), &hash));
-        assert!(!participant_matches(None, &hash));
-        let headers = "POST /swap/fund HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer tok-abc\r\nContent-Length: 2";
-        assert_eq!(extract_bearer_token(headers).as_deref(), Some("tok-abc"));
-        let lower = "POST /x HTTP/1.1\r\nauthorization: bearer tok-abc";
-        assert_eq!(extract_bearer_token(lower).as_deref(), Some("tok-abc"));
-        assert_eq!(extract_bearer_token("POST /x HTTP/1.1\r\nHost: x"), None);
+        assert!(ct_bytes_eq(b"s3cret", b"s3cret"));
+        assert!(!ct_bytes_eq(b"s3cret", b"other"));
+        let hash = unit_participant_hash(UNIT_PARTICIPANT_A);
+        assert_eq!(maker_participant_token_hash(UNIT_PARTICIPANT_A), Some(hash));
+        assert_ne!(maker_participant_token_hash(UNIT_PARTICIPANT_V), Some(hash));
+        assert_ne!(maker_operator_token_hash(UNIT_PARTICIPANT_A).unwrap(), hash);
+        let headers = format!(
+            "POST /swap/fund HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {UNIT_PARTICIPANT_A}\r\nContent-Length: 2"
+        );
+        assert!(matches!(
+            parse_authorization_token(headers.as_bytes()),
+            PresentedToken::Token(_)
+        ));
+        let lower = format!("POST /x HTTP/1.1\r\nauthorization: bearer {UNIT_PARTICIPANT_A}");
+        assert!(matches!(
+            parse_authorization_token(lower.as_bytes()),
+            PresentedToken::Token(_)
+        ));
+        assert!(matches!(
+            parse_authorization_token(b"POST /x HTTP/1.1\r\nHost: x"),
+            PresentedToken::None
+        ));
         // Attack: multi-byte UTF-8 straddling byte 7 must not panic.
         let mb = "GET /swap/quote HTTP/1.1\r\nAuthorization: aaaaaa\u{00e9}\r\nHost: x";
-        assert_eq!(extract_bearer_token(mb), None);
+        assert!(matches!(
+            parse_authorization_token(mb.as_bytes()),
+            PresentedToken::Malformed
+        ));
         let repl = "GET /swap/quote HTTP/1.1\r\nAuthorization: \u{fffd}\u{fffd}\u{fffd}\r\nHost: x";
-        assert_eq!(extract_bearer_token(repl), None);
-        // Whitespace/control tokens are never valid credentials.
-        assert!(!valid_bearer_token("   "));
-        assert!(!valid_bearer_token("a\r\nInjected: 1"));
-        assert!(valid_bearer_token("tok-abc_123"));
+        assert!(matches!(
+            parse_authorization_token(repl.as_bytes()),
+            PresentedToken::Malformed
+        ));
+        assert!(token_bytes_from_hex("   ").is_none());
+        assert!(token_bytes_from_hex("a\r\nInjected: 1").is_none());
+        assert!(token_bytes_from_hex(UNIT_PARTICIPANT_A).is_some());
     }
 
     #[test]
@@ -6995,7 +7316,7 @@ mod auth_and_funding_tests {
             shielded_swap_id: None,
             shielded_expected_pool_id: None,
             shielded_refund_epoch: None,
-            participant_token_hash: Some(participant_token_hash(token)),
+            participant_token_hash: Some(unit_participant_hash(token)),
             journal_phase: SwapPhase::Proposed,
             claimed: false,
             extracted_ed_verified: false,
@@ -7018,52 +7339,51 @@ mod auth_and_funding_tests {
 
     #[test]
     fn cross_swap_authorization_is_route_bound() {
-        let cfg = MakerConfig {
-            internal_sk: Scalar::from_be_bytes_mod_n(&sha256(b"unit-auth-internal")),
-            refund_xonly: [7u8; 32],
-            xmr_view_pk: [8u8; 32],
-            xmr_lock_view_sk_le: None,
-            btc_network: TaprootNetwork::Signet,
-            xmr_network: crate::monero_leg::MoneroNetwork::Stagenet,
-            btc_amount_sats: 100_000,
-            xmr_amount_piconero: 500_000_000_000,
-            csv_refund_blocks: 144,
-            context: "unit-auth".to_string(),
-        };
-        let mut st = MakerSwapState::new(cfg).with_api_bearer_token("operator-secret");
+        let cfg = test_cfg();
+        let mut st = MakerSwapState::new(cfg);
         let a_id = [0xAAu8; 32];
         let v_id = [0xBBu8; 32];
-        st.records.insert(a_id, dummy_record("token-a"));
-        st.records.insert(v_id, dummy_record("token-v"));
+        st.records.insert(a_id, dummy_record(UNIT_PARTICIPANT_A));
+        st.records.insert(v_id, dummy_record(UNIT_PARTICIPANT_V));
+        let state = unit_state_arc(st);
         let a_hex = hex::encode(&a_id);
         let v_hex = hex::encode(&v_id);
+        let check = |bearer: Option<&str>, req_line: &str, body: &str| -> bool {
+            let hdr = match bearer {
+                Some(t) => format!("{req_line}\r\nAuthorization: Bearer {t}\r\n"),
+                None => format!("{req_line}\r\n"),
+            };
+            let mut out = Vec::new();
+            authorize_maker_request(&mut out, &state, req_line, hdr.as_bytes(), body)
+        };
 
         // Attack: A's token + victim swap_id + own proposal_id.
         let confused = format!(r#"{{"swap_id":"{v_hex}","proposal_id":"{a_hex}"}}"#);
-        assert!(!st.mutating_authorized(Some("token-a"), "POST /swap/fund HTTP/1.1", &confused));
+        assert!(!check(Some(UNIT_PARTICIPANT_A), "POST /swap/fund HTTP/1.1", &confused));
         // Attack: A's token directly on victim.
         let direct = format!(r#"{{"swap_id":"{v_hex}"}}"#);
-        assert!(!st.mutating_authorized(Some("token-a"), "POST /swap/fund HTTP/1.1", &direct));
-        // Attack: participant token escalates to propose.
-        let propose = format!(r#"{{"proposal_id":"{a_hex}"}}"#);
-        assert!(!st.mutating_authorized(Some("token-a"), "POST /swap/propose HTTP/1.1", &propose));
-        assert!(!st.mutating_authorized(Some("token-a"), "POST /swap/propose_shielded HTTP/1.1", &propose));
-        // Legitimate: own token on own swap; operator anywhere.
+        assert!(!check(Some(UNIT_PARTICIPANT_A), "POST /swap/fund HTTP/1.1", &direct));
+        // Legitimate: own token on own swap; operator on non-claim_presig routes.
         let own = format!(r#"{{"swap_id":"{a_hex}"}}"#);
-        assert!(st.mutating_authorized(Some("token-a"), "POST /swap/fund HTTP/1.1", &own));
-        assert!(st.mutating_authorized(Some("operator-secret"), "POST /swap/propose HTTP/1.1", "{}"));
-        assert!(st.mutating_authorized(Some("operator-secret"), "POST /swap/fund HTTP/1.1", &direct));
-        // Shielded routes are operator-only (propose_shielded
-        // issues no participant token): a participant token must
-        // authorize neither the victim nor even its own record on
-        // lock_shielded/settle_shielded; only the operator may.
+        assert!(check(Some(UNIT_PARTICIPANT_A), "POST /swap/fund HTTP/1.1", &own));
+        assert!(check(Some(UNIT_OPERATOR_TOKEN), "POST /swap/fund HTTP/1.1", &direct));
+        // claim_presig requires the swap's own participant token specifically;
+        // operator token alone is refused and unknown swaps fail closed with 401.
+        assert!(!check(Some(UNIT_OPERATOR_TOKEN), "POST /swap/claim_presig HTTP/1.1", &own));
+        assert!(!check(Some(UNIT_PARTICIPANT_V), "POST /swap/claim_presig HTTP/1.1", &own));
+        assert!(check(Some(UNIT_PARTICIPANT_A), "POST /swap/claim_presig HTTP/1.1", &own));
+        let unknown = format!(r#"{{"swap_id":"{}"}}"#, "cc".repeat(32));
+        assert!(!check(Some(UNIT_OPERATOR_TOKEN), "POST /swap/claim_presig HTTP/1.1", &unknown));
+        // Shielded routes (#1072): same-swap participant or operator passes;
+        // cross-swap and ambiguous ids are refused.
         let shielded_confused = format!(r#"{{"swap_id":"{a_hex}","proposal_id":"{v_hex}"}}"#);
-        assert!(!st.mutating_authorized(Some("token-a"), "POST /swap/lock_shielded HTTP/1.1", &shielded_confused));
+        assert!(!check(Some(UNIT_PARTICIPANT_A), "POST /swap/lock_shielded HTTP/1.1", &shielded_confused));
+        assert!(!check(Some(UNIT_OPERATOR_TOKEN), "POST /swap/settle_shielded HTTP/1.1", &shielded_confused));
         let shielded_own = format!(r#"{{"proposal_id":"{a_hex}"}}"#);
-        assert!(!st.mutating_authorized(Some("token-a"), "POST /swap/lock_shielded HTTP/1.1", &shielded_own));
-        assert!(!st.mutating_authorized(Some("token-a"), "POST /swap/settle_shielded HTTP/1.1", &shielded_own));
-        assert!(st.mutating_authorized(Some("operator-secret"), "POST /swap/lock_shielded HTTP/1.1", &shielded_own));
-        assert!(st.mutating_authorized(Some("operator-secret"), "POST /swap/settle_shielded HTTP/1.1", &shielded_own));
+        assert!(check(Some(UNIT_PARTICIPANT_A), "POST /swap/lock_shielded HTTP/1.1", &shielded_own));
+        assert!(!check(Some(UNIT_PARTICIPANT_V), "POST /swap/lock_shielded HTTP/1.1", &shielded_own));
+        assert!(check(Some(UNIT_OPERATOR_TOKEN), "POST /swap/lock_shielded HTTP/1.1", &shielded_own));
+        assert!(check(Some(UNIT_OPERATOR_TOKEN), "POST /swap/settle_shielded HTTP/1.1", &shielded_own));
     }
 
     fn test_cfg() -> MakerConfig {
@@ -7078,58 +7398,43 @@ mod auth_and_funding_tests {
             xmr_amount_piconero: 500_000_000_000,
             csv_refund_blocks: 144,
             context: "unit-token".to_string(),
+            operator_token_hash: maker_operator_token_hash(UNIT_OPERATOR_TOKEN).ok(),
         }
     }
 
     #[test]
     fn invalid_operator_token_is_never_coerced_to_unset() {
-        // Attack (B-1): a token with a trailing newline (secret file),
-        // spaces, a quote, or non-ASCII bytes must stay configured so
-        // startup can reject it; it must never silently become None
-        // (which loopback mode treats as "all callers trusted").
-        for bad in ["operator-secret\n", "bad token", "bad\"token", "tökén", ""] {
-            let st = MakerSwapState::new(test_cfg()).with_api_bearer_token(bad);
-            assert_eq!(
-                st.api_bearer_token.as_deref(),
-                Some(bad),
-                "invalid token {bad:?} must be kept for fail-closed startup rejection"
+        for bad in ["operator-secret\n", "bad token", "bad\"token", "tökén", "", &"0".repeat(64)] {
+            assert!(
+                maker_operator_token_hash(bad).is_err(),
+                "invalid operator token {bad:?} must fail closed"
             );
-            // And while configured, it authorizes nobody.
-            assert!(!st.operator_authorized(None), "no-token caller must not pass with {bad:?} configured");
-            assert!(!st.operator_authorized(Some(bad)), "invalid token {bad:?} must not authorize itself");
-            assert!(!st.operator_authorized(Some("operator-secret")));
         }
-        // Positive control: a valid token authorizes only itself.
-        let st = MakerSwapState::new(test_cfg()).with_api_bearer_token("operator-secret");
-        assert!(st.operator_authorized(Some("operator-secret")));
-        assert!(!st.operator_authorized(None));
-        assert!(!st.operator_authorized(Some("wrong")));
+        assert!(maker_operator_token_hash(UNIT_OPERATOR_TOKEN).is_ok());
     }
 
     #[test]
     fn invalid_operator_token_refuses_startup_before_bind() {
-        // Startup must reject an invalid token with a token error
-        // (not a bind outcome) on loopback and elsewhere, however
-        // the token was set.
         for bind in ["127.0.0.1:0", "0.0.0.0:0"] {
-            let st = MakerSwapState::new(test_cfg()).with_api_bearer_token("operator-secret\n");
-            let err = match MakerSwapServer::start_from_state(bind, st) {
-                Ok(_) => panic!("invalid token must refuse startup on {bind}"),
+            let mut cfg = test_cfg();
+            cfg.operator_token_hash = None;
+            let err = match MakerSwapServer::start_from_state(bind, MakerSwapState::new(cfg)) {
+                Ok(_) => panic!("missing operator token must refuse startup on {bind}"),
                 Err(e) => e.to_string(),
             };
             assert!(
-                err.contains("invalid API bearer token"),
-                "startup on {bind} must fail for the token, got: {err}"
+                err.contains("operator authentication is not configured"),
+                "startup on {bind} must fail for missing operator auth, got: {err}"
             );
-            let mut st = MakerSwapState::new(test_cfg());
-            st.api_bearer_token = Some("bad token".to_string());
-            let err = match MakerSwapServer::start_from_state(bind, st) {
-                Ok(_) => panic!("directly assigned invalid token must refuse startup on {bind}"),
+            let mut cfg = test_cfg();
+            cfg.operator_token_hash = Some([0u8; 32]);
+            let err = match MakerSwapServer::start_from_state(bind, MakerSwapState::new(cfg)) {
+                Ok(_) => panic!("all-zero operator token must refuse startup on {bind}"),
                 Err(e) => e.to_string(),
             };
             assert!(
-                err.contains("invalid API bearer token"),
-                "direct assignment on {bind} must fail for the token, got: {err}"
+                err.contains("operator authentication is not configured"),
+                "startup on {bind} must fail for zero operator auth, got: {err}"
             );
         }
         let err = match MakerSwapServer::start_with_mode_and_token(
@@ -7143,7 +7448,7 @@ mod auth_and_funding_tests {
             Ok(_) => panic!("start_with_mode_and_token must refuse an invalid token"),
             Err(e) => e.to_string(),
         };
-        assert!(err.contains("invalid API bearer token"), "got: {err}");
+        assert!(err.contains("64 ASCII hex"), "got: {err}");
     }
 
     #[test]
@@ -7326,6 +7631,7 @@ mod auth_and_funding_tests {
                 xmr_refund_dest_address: None,
                 omni_property: None,
                 shielded_swap: None,
+                participant_token_hash: None,
                 secrets: SwapJournalSecrets::default(),
             };
             journal.save(&rec).expect("save journal record");
@@ -7374,7 +7680,7 @@ mod auth_and_funding_tests {
         let mut s = TcpStream::connect(bind).expect("connect maker");
         s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
         let req = format!(
-            "POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {UNIT_OPERATOR_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
         s.write_all(req.as_bytes()).expect("write request");
@@ -7938,8 +8244,12 @@ mod auth_and_funding_tests {
         body: &str,
         bearer: Option<&str>,
     ) -> String {
+        let header_bytes = match bearer {
+            Some(t) => format!("{req_line}\r\nAuthorization: Bearer {t}\r\n").into_bytes(),
+            None => format!("{req_line}\r\n").into_bytes(),
+        };
         let mut out: Vec<u8> = Vec::new();
-        dispatch_maker_http(&mut out, state, req_line, body, bearer);
+        dispatch_maker_http(&mut out, state, req_line, &header_bytes, body);
         String::from_utf8_lossy(&out).to_string()
     }
 
@@ -7989,7 +8299,7 @@ mod auth_and_funding_tests {
             &sighash,
         )
         .expect("complete presig");
-        let mut rec = dummy_record("token-settle-live");
+        let mut rec = dummy_record(UNIT_SETTLE_PARTICIPANT);
         rec.t_secp = t_secp;
         rec.t_ed = t_ed;
         rec.claim_sighash = sighash;
@@ -8035,7 +8345,7 @@ mod auth_and_funding_tests {
                 hex::encode(&id),
                 hex::encode(&sig)
             ),
-            None,
+            Some(UNIT_OPERATOR_TOKEN),
         );
         assert!(
             resp.starts_with("HTTP/1.1 409") && resp.contains("live claim presig"),
@@ -8129,7 +8439,7 @@ mod auth_and_funding_tests {
                 hex::encode(&id),
                 hex::encode(&sig)
             ),
-            None,
+            Some(UNIT_OPERATOR_TOKEN),
         );
         assert!(
             resp.starts_with("HTTP/1.1 200"),
@@ -8165,7 +8475,7 @@ mod auth_and_funding_tests {
                 hex::encode(&id),
                 hex::encode(&sig)
             ),
-            None,
+            Some(UNIT_OPERATOR_TOKEN),
         );
         assert!(
             resp.starts_with("HTTP/1.1 503") && resp.contains("live bitcoind RPC"),
@@ -8524,7 +8834,7 @@ mod auth_and_funding_tests {
                 hex::encode(&id),
                 "e4".repeat(32)
             ),
-            None,
+            Some(UNIT_OPERATOR_TOKEN),
         );
         assert!(
             resp.starts_with("HTTP/1.1 503") && resp.contains("omnicored RPC"),
@@ -8534,12 +8844,12 @@ mod auth_and_funding_tests {
     }
 
     #[test]
-    fn attack_c95_b4_shielded_routes_are_operator_only_over_http() {
-        // c95f60e2 B-4: shielded proposals issue no participant
-        // token, so lock_shielded/settle_shielded are
-        // operator-only — a participant token gets 401 even for
-        // its own record, the operator passes auth.
-        let mut st = MakerSwapState::new(test_cfg()).with_api_bearer_token("operator-secret");
+    fn attack_c95_b4_shielded_routes_require_participant_or_operator_over_http() {
+        // Under #1072 (merged on main), shielded proposals issue a
+        // per-swap participant token: lock_shielded/settle_shielded
+        // refuse missing, wrong, and cross-swap tokens with 401, and
+        // allow the swap's own participant token or the operator token.
+        let mut st = MakerSwapState::new(test_cfg());
         st.asset_mode = SwapAssetMode::ShieldedPool {
             pool_addr: "127.0.0.1:9".to_string(),
             asset_id: 0,
@@ -8547,17 +8857,27 @@ mod auth_and_funding_tests {
             refund_epoch_delta: 10,
         };
         let id = [0xE5u8; 32];
-        st.records.insert(id, dummy_record("token-shielded-route"));
+        st.records.insert(id, dummy_record(UNIT_PARTICIPANT_A));
         let state = unit_state_arc(st);
         let body = format!(r#"{{"proposal_id":"{}"}}"#, hex::encode(&id));
         for path in ["/swap/lock_shielded", "/swap/settle_shielded"] {
             let req_line = format!("POST {path} HTTP/1.1");
-            let participant = unit_dispatch(&state, &req_line, &body, Some("token-shielded-route"));
+            let missing = unit_dispatch(&state, &req_line, &body, None);
             assert!(
-                participant.starts_with("HTTP/1.1 401"),
-                "POST {path} with a participant token must be 401 (operator-only), got: {participant}"
+                missing.starts_with("HTTP/1.1 401"),
+                "POST {path} without token must be 401, got: {missing}"
             );
-            let operator = unit_dispatch(&state, &req_line, &body, Some("operator-secret"));
+            let wrong = unit_dispatch(&state, &req_line, &body, Some(UNIT_PARTICIPANT_V));
+            assert!(
+                wrong.starts_with("HTTP/1.1 401"),
+                "POST {path} with another swap's participant token must be 401, got: {wrong}"
+            );
+            let participant = unit_dispatch(&state, &req_line, &body, Some(UNIT_PARTICIPANT_A));
+            assert!(
+                !participant.starts_with("HTTP/1.1 401"),
+                "POST {path} with its own participant token must pass auth, got: {participant}"
+            );
+            let operator = unit_dispatch(&state, &req_line, &body, Some(UNIT_OPERATOR_TOKEN));
             assert!(
                 !operator.starts_with("HTTP/1.1 401"),
                 "POST {path} with the operator token must pass auth, got: {operator}"
@@ -8634,7 +8954,7 @@ mod auth_and_funding_tests {
             &state,
             "POST /swap/claim_presig HTTP/1.1",
             &body,
-            Some("token-settle-live"),
+            Some(UNIT_SETTLE_PARTICIPANT),
         );
         assert!(
             first.starts_with("HTTP/1.1 500") && first.contains("journal save failed"),
@@ -8656,7 +8976,7 @@ mod auth_and_funding_tests {
             &state,
             "POST /swap/claim_presig HTTP/1.1",
             &body,
-            Some("token-settle-live"),
+            Some(UNIT_SETTLE_PARTICIPANT),
         );
         assert!(
             retry.starts_with("HTTP/1.1 500") && retry.contains("journal save failed"),
@@ -8714,7 +9034,7 @@ mod auth_and_funding_tests {
                 hex::encode(&sig),
                 "bb".repeat(32)
             ),
-            None,
+            Some(UNIT_OPERATOR_TOKEN),
         );
         assert!(
             resp.starts_with("HTTP/1.1 400")
@@ -8748,12 +9068,137 @@ mod auth_and_funding_tests {
                 hex::encode(&id),
                 hex::encode(&sig)
             ),
-            None,
+            Some(UNIT_OPERATOR_TOKEN),
         );
         assert!(
             resp.starts_with("HTTP/1.1 503") && resp.contains("live bitcoind RPC"),
             "funded L1Omni settle must pass the L1Btc-only claim_presig gate and reach live verification, got: {resp}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod auth_gate_tests {
+    use super::*;
+
+    const TOK: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn headers(lines: &[&str]) -> Vec<u8> {
+        let mut h = b"POST /swap/fund HTTP/1.1\r\n".to_vec();
+        for l in lines {
+            h.extend_from_slice(l.as_bytes());
+            h.extend_from_slice(b"\r\n");
+        }
+        h
+    }
+
+    #[test]
+    fn authorization_header_parsing_rejects_bad_forms() {
+        assert!(matches!(
+            parse_authorization_token(&headers(&[])),
+            PresentedToken::None
+        ));
+        let good = format!("Authorization: Bearer {TOK}");
+        assert!(matches!(
+            parse_authorization_token(&headers(&[&good])),
+            PresentedToken::Token(_)
+        ));
+        let lower = format!("authorization: bearer {TOK}");
+        assert!(matches!(
+            parse_authorization_token(&headers(&[&lower])),
+            PresentedToken::Token(_)
+        ));
+        assert!(matches!(
+            parse_authorization_token(&headers(&[&good, &good])),
+            PresentedToken::Malformed
+        ));
+        assert!(matches!(
+            parse_authorization_token(&headers(&["Authorization: Bearer [REDACTED]"])),
+            PresentedToken::Malformed
+        ));
+        assert!(matches!(
+            parse_authorization_token(&headers(&[&format!("Authorization: Basic {TOK}")])),
+            PresentedToken::Malformed
+        ));
+        let mut non_ascii = headers(&[&good]);
+        let pos = non_ascii.windows(7).position(|w| w == b"Bearer ").unwrap() + 7;
+        non_ascii[pos] = 0x80;
+        assert!(matches!(
+            parse_authorization_token(&non_ascii),
+            PresentedToken::Malformed
+        ));
+    }
+
+    #[test]
+    fn route_classification_covers_known_routes_and_fails_closed_on_unknown() {
+        assert!(matches!(
+            classify_maker_route("GET /swap/quote HTTP/1.1"),
+            Some(MakerRouteClass::Public)
+        ));
+        assert!(matches!(
+            classify_maker_route("POST /swap/propose HTTP/1.1"),
+            Some(MakerRouteClass::CreateParticipant)
+        ));
+        assert!(matches!(
+            classify_maker_route("POST /swap/fund_btc HTTP/1.1"),
+            Some(MakerRouteClass::OperatorOnly)
+        ));
+        assert!(matches!(
+            classify_maker_route("POST /swap/settle_shielded HTTP/1.1"),
+            Some(MakerRouteClass::Participant(_))
+        ));
+        assert!(matches!(
+            classify_maker_route("GET /swap/status/ab HTTP/1.1"),
+            Some(MakerRouteClass::ParticipantStatus)
+        ));
+        assert!(classify_maker_route("POST /swap/new_route HTTP/1.1").is_none());
+        assert!(classify_maker_route("DELETE /swap/fund HTTP/1.1").is_none());
+    }
+
+    #[test]
+    fn bound_swap_id_rejects_duplicates_and_conflicting_aliases() {
+        let a = "aa".repeat(32);
+        let b = "bb".repeat(32);
+        let dup = format!(r#"{{"swap_id":"{a}","swap_id":"{b}"}}"#);
+        assert!(extract_bound_swap_id(&dup, &["swap_id"]).is_err());
+        let conflict = format!(r#"{{"proposal_id":"{a}","swap_id":"{b}"}}"#);
+        assert!(extract_bound_swap_id(&conflict, &["proposal_id", "swap_id"]).is_err());
+        let agree = format!(r#"{{"proposal_id":"{a}","swap_id":"{a}"}}"#);
+        assert_eq!(
+            extract_bound_swap_id(&agree, &["proposal_id", "swap_id"]),
+            Ok(Some([0xaa; 32]))
+        );
+        assert_eq!(
+            extract_bound_swap_id("{}", &["swap_id"]),
+            Ok(None)
+        );
+        let bad_hex = format!(r#"{{"swap_id":"{}"}}"#, "zz".repeat(32));
+        assert!(extract_bound_swap_id(&bad_hex, &["swap_id"]).is_err());
+    }
+
+    #[test]
+    fn token_hashes_are_domain_separated_and_validated() {
+        let (token_hex, stored) = generate_participant_token();
+        assert_eq!(maker_participant_token_hash(&token_hex), Some(stored));
+        assert_ne!(maker_operator_token_hash(&token_hex).unwrap(), stored);
+        assert!(maker_operator_token_hash(&"0".repeat(64)).is_err());
+        assert!(maker_participant_token_hash("short").is_none());
+        assert!(ct_eq_32(&stored, &stored));
+        let mut other = stored;
+        other[0] ^= 1;
+        assert!(!ct_eq_32(&stored, &other));
+    }
+
+    #[test]
+    fn loopback_bind_detection_is_fail_closed() {
+        assert!(bind_addr_is_loopback("127.0.0.1:0"));
+        assert!(bind_addr_is_loopback("[::1]:18800"));
+        assert!(bind_addr_is_loopback("localhost:18800"));
+        assert!(!bind_addr_is_loopback("0.0.0.0:0"));
+        assert!(!bind_addr_is_loopback("192.168.1.5:18800"));
+        assert!(!bind_addr_is_loopback("maker.example:18800"));
+        assert!(!bind_addr_is_loopback("[::1]junk:18800"));
+        assert!(!bind_addr_is_loopback("[127.0.0.1]@evil:18800"));
     }
 }

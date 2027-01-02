@@ -1,0 +1,13 @@
+[package]
+name = "mastercoin-private-view"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shared Signet/regtest private-note view: smsc1/rmsc1 address, packet import, and WAL spent-status (extracted from mastercoin-private-sender; no STARK prover)"
+
+[dependencies]
+mastercoin-ledger-core = { path = "../mastercoin-ledger-core" }
+mastercoin-stark = { path = "../mastercoin-stark", default-features = false }
+mastercoin-wire = { path = "../mastercoin-wire" }
+mastercoin-shielded = { path = "../mastercoin-shielded" }

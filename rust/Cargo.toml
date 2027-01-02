@@ -19,6 +19,7 @@ members = [
     "crates/mastercoin-stark",
     "crates/mastercoin-consensus-ffi",
     "crates/mastercoin-private-sender",
+    "crates/mastercoin-private-view",
     "crates/mastercoin-wasm",
     "crates/mastercoin-hyperliquid",
     "crates/mastercoin-perps",

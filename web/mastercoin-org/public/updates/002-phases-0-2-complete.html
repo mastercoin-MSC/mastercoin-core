@@ -1,0 +1,454 @@
+<!doctype html>
+<html lang="en" id="top">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://giscus.app; style-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src https://giscus.app">
+<script src="/updates/theme.js"></script>
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#002D69">
+<meta name="referrer" content="no-referrer">
+<meta name="description" content="Phases 0–2 are complete: the replay matched at every checkpoint, 24.1.0rc1 is signed and published, the first recorded contributor award is anchored, and a proposal to retire the legacy activation multisigs.">
+<title>002: Phases 0–2 Complete — the signed 24.1 release, the first recorded award, and a proposal to retire the activation multisigs — Mastercoin</title>
+<link rel="canonical" href="https://mastercoin.org/updates/002-phases-0-2-complete.html">
+<link rel="alternate" type="application/atom+xml" title="Mastercoin Updates" href="/updates/feed.xml">
+<link rel="stylesheet" href="/styles.css?v=20261230g">
+<link rel="stylesheet" href="/updates/updates.css?v=20261231a">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+</head>
+<body>
+<header class="nav-wrap">
+<div class="container">
+<nav class="nav" aria-label="Primary navigation">
+<a class="brand" href="/"><span class="brand-mark"><img src="/logo.svg" alt="Mastercoin emblem" width="34" height="34"></span><span>Mastercoin</span></a>
+<div class="nav-links updates-nav">
+<a href="/">Overview</a>
+<a href="/updates/">Updates</a>
+<a href="/contribute.html">Contribute</a>
+<a href="/contributors.html">Contributors</a>
+<a href="https://github.com/mastercoin-MSC/mastercoin-core">GitHub</a>
+</div>
+<div class="nav-actions">
+<button type="button" class="icon-btn" id="btn-theme" aria-label="Switch color theme" title="Switch color theme">
+<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2.5v2M12 19.5v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2.5 12h2M19.5 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path></svg>
+</button>
+</div>
+</nav>
+</div>
+</header>
+<main class="container">
+<div class="updates-wrap">
+<article class="updates">
+<p class="updates-back"><a href="/updates/">← All updates</a></p>
+<h1>002: Phases 0–2 Complete — the signed 24.1 release, the first recorded award, and a proposal to retire the activation multisigs</h1>
+<p class="updates-byline">Post · Antony Vo · <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1186"><time datetime="2027-01-01T00:00:00-05:00">1 January 2027</time></a></p>
+<p class="updates-meta">Key fingerprint: <a href="https://keys.openpgp.org/vks/v1/by-fingerprint/1507464E056535359A5AB43F3A9BF5AC2D3312B6">1507 464E 0565 3535 9A5A B43F 3A9B F5AC 2D33 12B6</a></p>
+<p><a href="https://mastercoin.org/updates/001-entering-2027.html">Issue 001</a> ended with a list of what we were doing and waiting on, and a
+list of what we hoped to achieve. This Issue 002 answers to that list first.
+That is the standing shape of these posts: Previously reports against
+the previous post's Next, Now is what is in flight, and Next is what
+the following post will answer to. Happy New Year — we are starting
+it off strong.</p>
+<p>Since Issue 001, a full replay of Bitcoin's history on Mastercoin
+Core has matched the Omni Core 0.12.0.1 reference at every
+checkpoint, which completes Phase 0 of the
+<a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/REVIVAL-ROADMAP.md">revival roadmap</a>,
+and <a href="https://github.com/mastercoin-MSC/mastercoin-core/releases/tag/v24.1.0rc1">Mastercoin Core 24.1.0rc1</a> — the first signed release
+candidate of the revival — is published. Phases 1 and 2 were
+already complete in December: the disposition registry of the
+inherited feature gates, and the non-custodial Rust commerce
+rails. The first recorded contributor award — 1 MSC to Alexis,
+for adversarial review findings — is signed and anchored in
+Bitcoin block 982,649, and the Records builder kit that carries
+it is open for public testing, free of charge. Grant applications
+to OpenSats, Brink, Spiral, and Maelstrom are in preparation;
+none has been submitted yet. What remains is Phase 3, gated on a
+proposal to deprecate the legacy activation multisigs in favor of
+height-gated activation in code — its first exercise would remove
+the legacy Send-To-Owners fee — and beyond it Phases 4 and 5,
+shielded privacy assurance and a real economy on the layer, both
+already in progress. Shielded transfers are not live on mainnet.</p>
+<p id="contents"><strong>Contents:</strong> <a href="#roadmap">Where the roadmap stands</a> · <a href="#why">Why</a> · <a href="#previously">Previously</a> · <a href="#now">Now</a> · <a href="#next">Next</a></p>
+<section aria-labelledby="roadmap-h" id="roadmap"><h2 id="roadmap-h"><a href="#contents">Where the roadmap stands</a></h2>
+<p>Against the <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/REVIVAL-ROADMAP.md">revival roadmap</a>:</p>
+<ul>
+<li><strong>Phase 0 — a credible 24.1 base and consensus oracle: complete.</strong>
+  24.1.0rc1 is signed and published, and the full mainnet replay
+  matched the Omni Core 0.12.0.1 record at every checkpoint.</li>
+<li><strong>Phase 1 — retiring the dead-feature overhang: complete.</strong></li>
+<li><strong>Phase 2 — non-custodial Rust and commerce rails: complete.</strong></li>
+<li><strong>Phase 3 — L1 protocol upgrades: built, and off on mainnet.</strong> It
+  waits on the activation path, which is the multisig-retirement
+  proposal below. Nothing from Phase 3 is live.</li>
+<li><strong>Phase 4 — shielded federation and privacy assurance: its core
+  built.</strong> An outside audit and a pilot remain.</li>
+<li><strong>Phase 5 — a real economy on the layer, and independence for
+  it: in progress.</strong></li>
+</ul>
+</section><section aria-labelledby="why-h" id="why"><h2 id="why-h"><a href="#contents">Why</a></h2>
+<p>On 30 December 2026, five US agencies (ODNI, ONCD, NSA, CISA and NIST)
+published a <a href="https://www.nist.gov/news-events/news/2026/12/accelerating-cryptographic-algorithm-transition-timelines">joint statement on post-quantum
+cryptography</a>,
+and NIST replaced its migration schedule. Elliptic-curve cryptography on
+curves smaller than 384 bits — the family that includes the curve
+Bitcoin signs with — is deprecated now, and disallowed for new
+signatures after 31 December 2027. The agencies point migration toward
+the post-quantum standards, among them the hash-based signature
+standard SLH-DSA. They also say, and we quote the substance honestly,
+that the underlying findings do not present an immediate and widespread
+threat. This is a migration direction with dates on it, not a break. It
+is the direction this project has been building in.</p>
+<p>Why a layer, and why this one: Bitcoin's own signatures are of the
+deprecated kind, and the base layer changes its scheme slowly, if
+ever. A layer on top is where post-quantum authorization can exist
+today, without asking Bitcoin to move. That is the shape of the work
+here: the quantum-safe spend path authorizes with hash-based
+signatures — the family SLH-DSA standardizes — and has already spent
+on mainnet; the <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/HASH-ONLY-CRYPTO-RESILIENCE.md">hash-only program</a> removes curve dependence tier by
+tier; the shielded layer's proofs are STARKs, built from hashes, not
+curves. It gives Bitcoin assets a way to be authorized the way the
+agencies now say authorization should work, while settlement stays
+on Bitcoin.</p>
+</section><section aria-labelledby="previously-h" id="previously"><h2 id="previously-h"><a href="#contents">Previously — what Issue 001 said we were doing, and what happened</a></h2>
+<p><strong>The full mainnet replay, and the signature it gated. Done.</strong>
+Issue 001 said a full replay of Bitcoin's history was running, and that
+if it matched, the 24.1.0rc1 tag would be signed. The replay completed
+on 1 January 2027: every checkpoint matched, with no mismatches anywhere
+in the run. Consensus hashes from the replay:</p>
+<ul>
+<li>Block 750,000 — <code>63e9e3600f148e9d327e00857c67445a57fba5cf833dd45d9fde6e9a7bf05901</code></li>
+<li>Block 800,000 — <code>8cd6ef5a1b50c06114dee27795b96aac071a15365778f3c3d1565787ca896a27</code></li>
+<li>Block 850,000 — <code>709fb562358484fd18bbcff2acb65adda406b7fc5eaf459e4e6ae164b82e154f</code></li>
+<li>Block 900,000 — <code>adb2aa5302042266eca3138979bd9749370a8eb4b8b9d4056756084e4a502b62</code></li>
+<li>Block 950,000 — <code>69e01b9d515bec52696f74233149ff8fa84ff8ede9df008017267fee2899e6b0</code></li>
+<li>Block 980,413 — <code>1ce1212edc3279449a7c70488b02e6eaa5abe146ba2bef9c93f6d2f0060b925e</code></li>
+</ul>
+<p>Every checkpoint in the run matched the Omni Core 0.12.0.1 reference
+record.</p>
+<p><strong>Mastercoin Core 24.1.0rc1 is signed and released</strong> — the first signed
+release candidate of the revival. It ships the inherited Omni Core 0.12.0.1
+consensus, honestly labeled, with the new machinery inert. The release
+is live:
+<a href="https://github.com/mastercoin-MSC/mastercoin-core/releases/tag/v24.1.0rc1">Mastercoin Core 24.1.0rc1</a>.</p>
+<p>The replay ran on a build that also included two consensus fixes not
+yet merged
+(<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1061">#1061</a>,
+<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1062">#1062</a>).
+The rc1 release does not contain them; they are slated for rc2 once
+they clear review on their own merits. #1062 passed review at an
+earlier head and has been rebased since; its current head gets a
+delta re-check before it merges. #1061 is being reworked with a witness
+encoding fix that came out of upstream review (below).</p>
+<p><strong>Upstream, both directions.</strong> Our Class B payload decoding work is
+in review upstream at Omni Core
+(<a href="https://github.com/OmniLayer/omnicore/pull/1343">#1343</a>) — not yet merged.
+In review, Antoniy Shumanov (<a href="https://github.com/bvbfan">@bvbfan</a>) caught that our witness disambiguation spent
+a version byte reserved for a future witness version; the rework is in
+upstream, with a test pinning that the byte is never emitted, and the
+same rework is being ported into #1061 here. That is the review
+process working exactly as it should, and it improved both codebases.</p>
+<p><strong>Security fixes for shielding and swaps. Partly landed, still cycling.</strong>
+The shielded-deposit reorganization fix
+(<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1045">#1045</a>)
+has merged. The swap authentication fix
+(<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1050">#1050</a>)
+failed review — two independent reviewers, with named defects — and
+goes back for a fix round; the refund fix
+(<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1051">#1051</a>)
+is still in review. Issue 001 said they would keep going
+back until they hold. They are.</p>
+<p><strong>Reserve and ledger verification tooling. In progress.</strong>
+The property ledger report merged before Issue 001. The reserve-checking
+tool (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1133">#1133</a>)
+and the RPC-parity tests against Omni Core
+(<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1131">#1131</a>)
+remain in review and in progress respectively; neither is reported as
+done until it is.</p>
+<p><strong>Cheap private payments — an honest miss.</strong> Issue 001 hoped a
+private transfer would cost a fraction of an ordinary Bitcoin
+transaction, and be free to the person sending it. Measured on
+Signet, one unbatched shielded transfer costs about 60,000 vB of
+block space, nearly all of it the proof — the hope was wrong as
+stated. Batched settlement under one aggregate proof is how the
+cost divides across everyone in the batch; the divided figure is
+being measured now, and the next issue reports it. The goal stands
+in the Next below, with the real number attached.</p>
+<p><strong>Grant applications. Unblocked, targets named.</strong>
+Issue 001 said they go out once the signed release is in hand. It is in
+hand. Four programs are identified — <strong>OpenSats</strong>, <strong>Brink</strong>,
+<strong>Spiral</strong>, and <strong>Maelstrom</strong>. Applications are being prepared; none
+has been submitted yet, and none of this is money in hand — they are
+named here so the asking is as public as the receiving would be.</p>
+<p>And the asking talks numbers. This revival is built the way the
+frontier now builds: a maintainer directing swarms of AI agents,
+around the clock. The public benchmark for that way of working is
+Lauren Tan's at xAI — thousands of directed code changes a month,
+on AI usage
+<a href="https://x.com/ypzlslpzls/status/2138194852613443759">estimated at about $7,500 a day</a>.
+That is what serious agent-directed development costs when it is
+funded. Ours has run on personal subscriptions and personal
+resources. The applications carry a real budget on that basis: the
+AI tooling, and the stewardship time that directs it.</p>
+<p><strong>The Signet <a href="https://records-demo.mastercoin.org">home-services demo</a>. Advanced.</strong>
+The escrow (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1134">PR #1134</a>)
+has merged. The title and warranty records
+(<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1127">#1127</a>)
+— Mastercoin Records, the attestation system this issue's award
+runs on, applied to a home sale — are being redesigned against an adversarial acceptance suite
+(<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1178">#1178</a>)
+written to attack them — the demo waits for the redesign to pass it.</p>
+<p><strong>The first recorded award.</strong> The most valuable contribution right now
+is an attack on code that already merged; the
+<a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/ATTACK-CARDS.md">attack cards</a>
+name eight areas and the manner of attack each invites. To mark the
+work, the maintainer gives <strong>1 MSC, as a personal gift, as a recorded
+award</strong>: a signed promise record is made first and anchored; when the
+recipient provides an address, the coin is sent and the delivery
+completes the contract, provable on chain; both parties may then leave
+each other verifiable feedback, private by default. Awards are
+discretionary — there is no standing bounty and no award is automatic —
+and may be given for contributions including a genuine vulnerability
+reported, fixed, and verified by a different lineage, or a merged fix to
+merged code. The coin carries the hash of its story in a public ledger,
+so anyone can check the award and why it was given. It is a token of
+contribution, not compensation. And attacks are not the only work
+the coin marks: a proposed feature that gets built may earn the
+same MSC, its record carrying the hash of the contribution — and
+may earn a reward of a different kind on top of it, up to a flagship
+integration, the work becoming a featured part of the stack. Which
+shape fits a contribution is the maintainer's call; all of it is
+given in the open, and all of it is recorded.</p>
+<p>The first award is to <strong>Alexis (<a href="https://github.com/hypothesis-next">@hypothesis-next</a>)</strong>: seven bypasses found
+in the shielded stack before it could merge, and an eighth found while
+delivering the test suite that proved them — findings that became the
+acceptance bar the rebuild had to clear — and fourteen pull requests
+merged. The award record is signed and timestamped, and published
+on the
+<a href="https://mastercoin.org/contributors.html#recorded-awards">contributors page</a>.
+Its SHA-256 is
+<code>7b715cca14127aabc232ac35fdf6ca57dd020a9d708a816c2af094677e47d4a9</code> —
+anyone can recompute it from
+<a href="https://mastercoin.org/contributors/awards/2027-001-alexis/">the record</a>
+and verify the signature against the hash. The timestamp is anchored
+in Bitcoin block 982,649. The coin moves when Alexis provides an
+address; the receiving instructions are posted on
+<a href="https://github.com/mastercoin-MSC/mastercoin-core/issues/299">issue #299</a>.
+Congratulations, Alexis — and thank you.</p>
+<p>The awards run on <strong><a href="https://github.com/mastercoin-MSC/records-demo">Mastercoin Records</a></strong>
+— signed attestations anchored to Bitcoin — which is Records' first use
+case. The Records builder kit opened for public testing on Signet this
+week: <a href="https://github.com/mastercoin-MSC/records-demo/releases/tag/kit-v1.0.0">Builder Kit 1.0</a>.
+It is free, and it is for anyone who wants to make records like this
+one: an award, a credential, a receipt, a title or warranty attestation
+— anything whose whole value is that a named key said it, at a time
+anyone can prove, in a form anyone can check forever. The kit composes
+the record and anchors it; the timestamping is free, testing on Signet
+is free, and using it needs no account and no one's permission. The
+worked examples include the award record above, made with the same
+machinery. Testing software; mainnet recording is not live, and the
+node does not speak records yet. The home-services demo above runs
+on this same machinery: its title and warranty attestations are
+records, issued and verified exactly as the award is — the awards
+are simply the first workload that runs on it end to end. The same shape is there for commerce,
+whenever it is spun up on Mastercoin: a signed promise, completion
+proven on chain, and feedback held by the person's own key rather than
+by any platform — reputation a seller can carry anywhere. None of that
+is built yet; this award is the pattern's first use, and it completes
+when the coin moves.</p>
+<p><strong>Phases 0 through 2 are complete.</strong> The revival was staged — the
+<a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/REVIVAL-ROADMAP.md">revival roadmap</a>
+is the public document — and the first three stages are closed. Phase 0 — a credible 24.1 base and a
+consensus oracle — is the replay and the signed release above: this
+build reproduces Omni Core 0.12.0.1's state exactly, and can prove it
+checkpoint by checkpoint. Phase 1 — retiring the dead-feature overhang
+— closed in December: every one of the 35 feature gates in the
+public registry is dispositioned (20 active, 13 planned, 2 retired,
+none undecided), and the node itself refuses to activate the retired
+two on mainnet. Phase 2 — non-custodial Rust and commerce rails —
+closed at the same time: the commerce machinery exists as
+standard-library-only Rust, hardened by independent adversarial review
+and verified end to end against a live node on regtest, with zero
+consensus changes. One honest note on the order: Phases 1 and 2 —
+and much of the rest of the
+<a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/REVIVAL-ROADMAP.md">roadmap</a>,
+built and tested behind its gates — were already complete in
+December, while Phase 0 was still waiting on the slowest work in the
+project: a full replay of Bitcoin's history, run to the tip, then the
+release bundles, then the signature. A replay takes as long as it
+takes. Phase 0 closed last, this morning, and we are happy to
+announce it: the inheritance is proven, and the signed release above
+is that proof made public. What remains is Phase 3 —
+protocol upgrades, turned on — and it has one gate in front of it:
+how anything gets activated at all. That gate is the proposal in the Now below, and
+its first exercise, listed in the Next, is removing the
+Send-To-Owners fee. The Next section below is mostly the work
+of the roadmap's last two stages, Phases 4 and 5.</p>
+</section><section aria-labelledby="now-h" id="now"><h2 id="now-h"><a href="#contents">Now — in flight</a></h2>
+<ul>
+<li><strong>The shielded exit work (<a href="https://github.com/mastercoin-MSC/mastercoin-core/issues/306">#306</a>).</strong>
+  The canonical <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1064">spent-registry repair</a> is merged; the remaining gates are
+  named, ordered, and deliberately shut until they clear. Shielded
+  transfers are not live on mainnet.</li>
+<li><strong>The <a href="https://github.com/mastercoin-MSC/mastercoin-core/tree/port/core-v32.1">Core 32.1 port</a>.</strong> Its differential run against the current code
+  is under way.</li>
+<li><strong>Swaps.</strong> Working code in adversarial review (<a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1050">authentication</a>, <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/1051">refunds</a>). Defects are being found
+  and fixed in the open, which is exactly why it is not production yet.</li>
+<li><strong>The first award, completing.</strong> The promise recorded in
+  Previously is signed and anchored; the coin itself has not moved.
+  What remains is the recipient's address — the receiving
+  instructions are on
+  <a href="https://github.com/mastercoin-MSC/mastercoin-core/issues/299">issue #299</a> —
+  then the send, and a completion record chaining the promise to
+  the transaction. Behind that sits the next step for Records
+  itself: a Level 1 construction in which a Mastercoin send
+  carries the hash of the record it completes, so completion is
+  provable from chain data alone. It is specced; it is not built.</li>
+<li><strong>A proposal on the <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/REVIVAL-ROADMAP.md#phase-3--l1-protocol-upgrades--whitepaper-completion-in-progress">activation mechanism</a>.</strong> Feature activation today
+  runs through the legacy activation multisigs — a 4-of-5, with a 3-of-3
+  alternative — dating from 2013. The 4-of-5's holders are Zathras,
+  Dexx, J.R. Willett, Craig Sellars, and Adam Chamely; the 3-of-3
+  alternative is Dexx, Sellars, and Chamely. Thirteen years on, that arrangement
+  carries an unsureness no live protocol should accept. The 4-of-5's
+  full set is no longer reachable as a group (zathras where r u?);
+  fortunately, the 3-of-3
+  alternative is intact — all three of its holders are in contact.
+  But a protocol's ability to upgrade should not rest on which of two
+  aging quorums happens to survive. There is no rotation and no
+  recovery: the code cannot replace a holder, and if the surviving
+  quorum were lost, nothing on this protocol could ever be activated
+  again — a single point of failure made of people. Bitcoin itself
+  has no such switch: changes ship in code, activate at a set height
+  or by node adoption, and hold because operators choose to run them.
+  That is the model to migrate to. As a decentralist, I propose we
+  deprecate them entirely: no successor committee, no
+  rotation, no new keys. Activations should be height-gated in code,
+  reviewed in public like any other consensus change, in both
+  codebases. The proposal is with the people who hold the history on
+  it; what is decided will be reported here. And the proposal names its
+  own first exercise, listed in the Next below: if the legacy
+  maintainer activation is deprecated, the first activation under the
+  new way removes the Send-To-Owners fee. The mechanism earns its
+  legitimacy by taking a toll away before it is used for anything else.</li>
+</ul>
+</section><h3 id="hard-parts-h"><a href="#contents">The hard parts — where help is wanted</a></h3>
+<p>Three problems in this post are genuinely unsolved, and we would
+rather say so and ask than gesture at them.</p>
+<p><strong>The quorum-death exit.</strong> A shielded holder must be able to leave
+alone, even if the federation that runs the pool disappears. What
+makes it hard is that five constraints bind at once. There is no
+live quorum to sign the exit — that is the premise. Bitcoin can
+store commitments, not data: the chain can hold a hash of the
+holder's proofs, never the proofs themselves. The holder is an
+unreliable archivist — people lose files, so an exit that depends
+on perfect personal backups fails the people who need it most.
+The exit must prove freshness against the last anchored epoch,
+which leaves a limbo: what was spent after the anchor, and how
+does the exit know? And any challenge window on Bitcoin is slow
+and can be griefed by someone willing to spend fees to stall.
+Every published design we have found relaxes at least one of
+these, usually silently. Ours is
+<a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/QUORUM-DEATH-EXIT-PROBLEM.md">published as a problem</a>,
+with the constraints named, precisely so it can be attacked: a
+composition that holds all five, a proof that one must be
+relaxed, or a mapping of prior art against them are all results
+worth having. The work lives at
+<a href="https://github.com/mastercoin-MSC/mastercoin-core/issues/306">#306</a>.</p>
+<p><strong>Shielding itself</strong> needs an outside audit before anything
+activates — that gate is deliberate — and its proofs are too
+expensive unbatched, as the accounting above says plainly.</p>
+<p><strong>Pegged assets</strong> turn on the oracle: a peg is worth exactly what
+its price feed is worth at the moment someone tries to break it,
+and the design discussion at
+<a href="https://github.com/mastercoin-MSC/mastercoin-core/issues/38">#38</a>
+is where that is being worked out, in the open.</p>
+<p>If you work on problems like these — formally, in production, or
+by attacking them — the doors are the links above. Help on the
+hard parts is the most valuable contribution there is right now,
+and it is recognized the way the award above describes.</p>
+<section aria-labelledby="next-h" id="next"><h2 id="next-h"><a href="#contents">Next — what we hope to achieve</a></h2>
+<p>These are goals, not promises, and we are not putting dates on them.
+The next issue answers to this list.</p>
+<ul>
+<li>Make the <a href="https://github.com/mastercoin-MSC/mastercoin-core/releases/tag/v24.1.0rc1">signed 24.1</a> the standard — every operator on a build whose
+  consensus anyone can verify against Omni Core 0.12.0.1, checkpoint by
+  checkpoint — and land the <a href="https://github.com/mastercoin-MSC/mastercoin-core/tree/port/core-v32.1">Core 32.1 port</a> behind it.</li>
+<li>Private payments on Bitcoin, live on mainnet: <a href="https://github.com/mastercoin-MSC/mastercoin-core/issues/751">shielded transfers</a>
+  activated behind the independent audit, with the <a href="https://github.com/mastercoin-MSC/mastercoin-core/issues/306">exit</a> proven — anyone
+  can leave, alone, even if everyone else disappears.</li>
+<li>Cheap private payments: one shielded transfer measured on Signet
+  costs about 60,000 vB of block space, nearly all of it the proof.
+  <a href="https://github.com/mastercoin-MSC/mastercoin-core/issues/1151">Batched settlement</a> under one aggregate proof is how that cost divides
+  across everyone in the batch; the divided figure is being measured
+  now, and the next issue reports it. Other efforts are working the
+  same problems — proof aggregation, holder-held proofs, hash-based
+  signatures — and the design conversations are open: what we learn
+  is published, and what others publish, we read. The <a href="https://github.com/mastercoin-MSC/mastercoin-core/issues/306">quorum-death
+  exit</a> in particular has no complete answer anywhere we have found;
+  ours is <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/QUORUM-DEATH-EXIT-PROBLEM.md">published</a> to be attacked and improved, not admired.</li>
+<li>Any asset, <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/MULTICHAIN-XMR-SWAP-SPEC.md">swapped</a> with no gameable leg.</li>
+<li>Builder tooling worth using: documentation, examples, and a
+  one-command development environment for the <a href="https://github.com/mastercoin-MSC/records-demo">Records kit</a>, good enough
+  that a stranger's first attestation takes minutes. Developer
+  experience is part of the product; ours should be the standard other
+  chains are measured against.</li>
+<li><a href="https://github.com/mastercoin-MSC/mastercoin-core/issues/38">Pegged assets</a> live: a working mUSD and the real-economy layer on top
+  of it. <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/PEG-DESIGN.md">Design and oracle work</a> only today; the underlying <a href="https://github.com/mastercoin-MSC/mastercoin-core/pull/79">peg machinery</a> is already merged.</li>
+<li>Industry data, routed and settled — title, warranty and insurance
+  records, real-estate listing data — with real industry partners. The
+  only artifact today is a <a href="https://records-demo.mastercoin.org">Signet demo</a>; no partner has signed anything.</li>
+<li>A protocol that takes nothing from its users: the legacy
+  <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/REVIVAL-ROADMAP.md">Send-To-Owners fee</a> in MSC comes out. This is the same item as the
+  activation proposal above, seen from the other side: deprecating the
+  legacy maintainer multisigs has a first act, and the first act is
+  this — the protocol's own toll, removed by the new mechanism before
+  that mechanism is used for anything else. No tolls is part of owing
+  nothing to anyone.</li>
+<li>A protocol that no longer depends on any one person — a <a href="https://github.com/mastercoin-MSC/mastercoin-core/issues/299">bench of
+  maintainers and reviewers</a> deep enough to survive all of us. Today
+  the work runs on personal resources: I am not funded by grants or
+  gifts — I am the one who has funded and gifted, and who still
+  gives my time and energy at personal cost. The bench, when it
+  exists, is funded the same way and more —
+  grants, gifts, and the personal resources of everyone who wants
+  it to exist — and owing nothing to anyone.</li>
+</ul>
+<p>If you want to help, there is room for you in this, and joining is
+deliberately trivial: pick an <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/ATTACK-CARDS.md">attack card</a>, point your AI at it with a
+budget you set — "use up the rest of my plan before it resets
+tonight, on this project" is a complete instruction — one card at a
+time, the smallest test that proves the point, and stop and report
+when the budget ends. Contributions sized that way get verdicts; the
+shelf is stocked to exactly the rate review can clear. Start with
+the <a href="https://mastercoin.org/contribute.html">contributing page</a> or the <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/ATTACK-CARDS.md">attack cards</a>.</p>
+<p>— Antony Vo</p>
+<p><em><a href="/updates/002-phases-0-2-complete.asc">002-phases-0-2-complete.asc</a><a href="https://keys.openpgp.org/vks/v1/by-fingerprint/1507464E056535359A5AB43F3A9BF5AC2D3312B6">1507 464E 0565 3535 9A5A B43F 3A9B F5AC 2D33 12B6</a></em></p></section>
+<p class="updates-meta">Signed source: <a href="/updates/002-phases-0-2-complete.md">002-phases-0-2-complete.md</a> — verify with <code>gpg --verify 002-phases-0-2-complete.asc 002-phases-0-2-complete.md</code>.</p>
+<section class="comments" aria-labelledby="comments-h">
+<h2 id="comments-h">Comments</h2>
+<p>Comments are hosted in <a href="https://github.com/orgs/mastercoin-MSC/discussions/categories/updates-comments">GitHub Discussions</a> — sign in with GitHub to join in. The same thread appears here and there.</p>
+<script src="https://giscus.app/client.js"
+        data-repo="mastercoin-MSC/mastercoin-core"
+        data-repo-id="R_kgDOVd752Q"
+        data-category="Updates comments"
+        data-category-id="DIC_kwDOVd752c4DO4Go"
+        data-mapping="pathname"
+        data-strict="0"
+        data-reactions-enabled="1"
+        data-emit-metadata="0"
+        data-input-position="bottom"
+        data-theme="preferred_color_scheme"
+        data-lang="en"
+        crossorigin="anonymous"
+        async>
+</script>
+</section>
+</div>
+</main>
+<footer>
+<div class="container updates-footer">
+<p>Open-source MIT software. Maintained fork of Omni Core on Bitcoin.</p>
+<nav aria-label="Footer"><a href="/">Home</a><a href="/updates/">Updates</a><a href="/contribute.html">Contribute</a><a href="/updates/feed.xml">Atom feed</a><a href="/contributors.html">Hall of Contributors</a></nav>
+</div>
+</footer>
+</body>
+</html>

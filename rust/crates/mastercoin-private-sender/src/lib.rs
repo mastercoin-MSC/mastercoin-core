@@ -156,6 +156,53 @@ pub struct Wallet {
     /// (`NOTE_TREE_CAPACITY`): only zero-change `Unshield` drains are valid
     /// and new commitments are not inserted into `leaves`.
     pub terminal_drain_mode: bool,
+    /// Nullifiers spent in canonical chain state (WAL sync, chain
+    /// reconciliation, or seed recovery over accepted wires). Canonical
+    /// sync **replaces** this set, so reorged-out spends stop blocking
+    /// legitimate replacement transfers. Persisted compactly as one
+    /// concatenated hex blob (see `serialize_plaintext`), never as
+    /// one text line per nullifier; `canonical_nullifiers_known`
+    /// distinguishes a populated empty set from a never-synced one.
+    pub canonical_nullifiers: std::collections::BTreeSet<[u8; 32]>,
+    /// Nullifiers from speculative local acceptances only (standalone
+    /// scans and locally prepared, not yet canonical transfers).
+    /// Cleared whenever canonical sync replaces chain state, for the
+    /// same reorg reason as above.
+    pub speculative_nullifiers: std::collections::BTreeSet<[u8; 32]>,
+    /// Length of the canonical prefix of `leaves`. Only WAL sync,
+    /// `reconcile_chain_leaves`, and seed/wire recovery advance it;
+    /// `apply_prepared` / `import_packet` leaves beyond it stay
+    /// unconfirmed, so `scan_transfer` may not confirm against them.
+    pub canonical_leaf_len: usize,
+    /// Whether `canonical_nullifiers` was populated in this session
+    /// (WAL sync / reconcile / seed recovery / persisted blob) rather
+    /// than being the empty default of a freshly loaded wallet.
+    pub canonical_nullifiers_known: bool,
+    /// Canonical per-account next shield nonce from WAL `next_nonces`.
+    /// Scanning refuses any `Shield` with `nonce < next[from]`, even if
+    /// this wallet never scanned the shield that consumed the nonce.
+    pub canonical_next_shield_nonces: std::collections::BTreeMap<[u8; 33], u64>,
+    /// Shield output pairs that justified a shield nonce, keyed by `(from, nonce)`.
+    /// Populated from canonical WAL sync, seed recovery, and locally applied
+    /// shields. `reconcile_chain_leaves` can only lower a recorded next nonce
+    /// when every nonce below it is tracked here (fail-closed otherwise).
+    pub canonical_shield_outputs: std::collections::BTreeMap<([u8; 33], u64), [[u8; 32]; 2]>,
+    /// `(from, nonce)` pairs from speculative local acceptances only.
+    pub speculative_shield_auths: std::collections::BTreeSet<([u8; 33], u64)>,
+    /// Commitments from standalone scanned transfers that have not been
+    /// observed in canonical chain state yet, in scan order. Quarantined
+    /// outside `leaves` so an unauthenticated (e.g. unfunded or
+    /// consensus-rejected) transfer can never change the canonical tree
+    /// root that `prepare_*` proves against. The virtual scan tree is
+    /// `leaves ++ pending_leaves`.
+    pub pending_leaves: Vec<[u8; 32]>,
+    /// Notes discovered by standalone scanning, quarantined outside the
+    /// spendable `notes`: excluded from `unspent_balance`, selection and
+    /// every `prepare_*` path until canonical sync promotes them.
+    /// `leaf` indexes the virtual tree `leaves ++ pending_leaves`.
+    pub pending_notes: Vec<Note>,
+    /// Incremental prefix-root cache for scanning (rebuilt lazily).
+    pub(crate) scan_root_cache: Option<hardening::ScanRootCache>,
 }
 
 impl std::fmt::Debug for Wallet {
@@ -185,6 +232,9 @@ impl Drop for Wallet {
 impl Wallet {
     #[cfg(test)]
     pub(crate) fn from_seed_for_test(network: LedgerNetwork, seed: [u8; 32]) -> Wallet {
+        Wallet::blank(network, seed)
+    }
+    fn blank(network: LedgerNetwork, seed: [u8; 32]) -> Wallet {
         Wallet {
             network,
             seed,
@@ -192,39 +242,92 @@ impl Wallet {
             leaves: Vec::new(),
             notes: Vec::new(),
             terminal_drain_mode: false,
+            canonical_nullifiers: Default::default(),
+            canonical_leaf_len: 0,
+            canonical_nullifiers_known: false,
+            speculative_nullifiers: Default::default(),
+            canonical_next_shield_nonces: Default::default(),
+            canonical_shield_outputs: Default::default(),
+            speculative_shield_auths: Default::default(),
+            pending_leaves: Vec::new(),
+            pending_notes: Vec::new(),
+            scan_root_cache: None,
         }
     }
     pub fn generate(network: LedgerNetwork) -> Wallet {
         let mut seed = [0u8; 32]; fill_os_random(&mut seed);
-        let w = Wallet {
-            network,
-            seed,
-            shield_nonce: 0,
-            leaves: Vec::new(),
-            notes: Vec::new(),
-            terminal_drain_mode: false,
-        };
+        let w = Wallet::blank(network, seed);
         zeroize_bytes(&mut seed);
         w
     }
     /// Construct a fresh wallet from an existing 32-byte master seed (used by
     /// seed-only chain recovery in [`exit_recovery::recover_wallet_from_seed_and_wires`]).
     pub fn from_seed(network: LedgerNetwork, mut seed: [u8; 32]) -> Wallet {
-        let w = Wallet {
-            network,
-            seed,
-            shield_nonce: 0,
-            leaves: Vec::new(),
-            notes: Vec::new(),
-            terminal_drain_mode: false,
-        };
+        let w = Wallet::blank(network, seed);
         zeroize_bytes(&mut seed);
         w
+    }
+    /// Record a transfer's nullifiers (and shield authorization, if any)
+    /// as *speculatively* seen. Used by standalone scanning and locally
+    /// prepared transfers; canonical sync replaces this state wholesale
+    /// so a reorged or never-confirmed transfer cannot blackhole a
+    /// legitimate replacement spend.
+    pub(crate) fn record_seen_transfer(&mut self, pt: &PrivateTransfer) {
+        for nf in &pt.statement.nullifiers {
+            self.speculative_nullifiers.insert(*nf);
+        }
+        if let Some(auth) = &pt.shield_auth {
+            self.speculative_shield_auths.insert((auth.from, auth.nonce));
+        }
+    }
+    pub(crate) fn nullifier_seen(&self, nf: &[u8; 32]) -> bool {
+        self.canonical_nullifiers.contains(nf) || self.speculative_nullifiers.contains(nf)
+    }
+    /// Mark any owned note whose nullifier is in the canonical spent set
+    /// as spent. Never clears `spent`: a locally/spend-scanned note stays
+    /// spent until canonical sync (`reconcile`/`sync_from_wal`) replaces
+    /// the set and recomputes flags. Used on reload and after
+    /// `import_packet`, where a note can arrive with `spent=false` even
+    /// though its spend is already canonical — trusting that flag alone
+    /// would resurrect a spent note after a restart.
+    pub(crate) fn refresh_spent_from_canonical(&mut self) {
+        if self.canonical_nullifiers.is_empty() {
+            return;
+        }
+        let nfs: Vec<[u8; 32]> = self
+            .notes
+            .iter()
+            .chain(self.pending_notes.iter())
+            .map(|n| exit_recovery::note_nullifier(self, n))
+            .collect();
+        for (n, nf) in self.notes.iter_mut().chain(self.pending_notes.iter_mut()).zip(nfs.iter()) {
+            if n.amount > 0 && self.canonical_nullifiers.contains(nf) {
+                n.spent = true;
+            }
+        }
+    }
+    /// Length of the virtual scan tree `leaves ++ pending_leaves`.
+    pub(crate) fn virtual_leaf_len(&self) -> usize {
+        self.leaves.len() + self.pending_leaves.len()
+    }
+    pub(crate) fn virtual_leaf_at(&self, i: usize) -> Option<&[u8; 32]> {
+        if i < self.leaves.len() { self.leaves.get(i) } else { self.pending_leaves.get(i - self.leaves.len()) }
+    }
+    /// Position of `cm` in the virtual tree, and whether it sits in the
+    /// canonical `leaves` (vs the speculative `pending_leaves`).
+    pub(crate) fn virtual_position(&self, cm: &[u8; 32]) -> Option<(usize, bool)> {
+        if let Some(p) = self.leaves.iter().position(|l| l == cm) {
+            Some((p, true))
+        } else {
+            self.pending_leaves.iter().position(|l| l == cm).map(|p| (self.leaves.len() + p, false))
+        }
     }
     pub fn is_terminal_drain_mode(&self) -> bool {
         self.terminal_drain_mode || (self.leaves.len() as u64) > NOTE_TREE_CAPACITY - 2
     }
     pub fn seed_bytes(&self) -> &[u8; 32] { &self.seed }
+    /// Spendable balance over canonical/locally prepared `notes` only.
+    /// Quarantined `pending_notes` from standalone scans never count.
     pub fn unspent_balance(&self, asset: u32) -> u64 {
         self.notes.iter().filter(|n| !n.spent && n.asset == asset).fold(0u64, |acc, n| acc.saturating_add(n.amount))
     }
@@ -269,24 +372,75 @@ impl Wallet {
         t
     }
     pub(crate) fn serialize_plaintext(&self) -> String {
-        let mut s = String::new();
-        s.push_str("version=1\n");
-        s.push_str(&format!("network={}\nseed={}\nshield_nonce={}\n", self.network.tag_byte(), hex::encode(&self.seed), self.shield_nonce));
-        for l in &self.leaves { s.push_str(&format!("leaf={}\n", hex::encode(l))); }
-        for n in &self.notes {
+        fn note_line(s: &mut String, key: &str, n: &Note) {
             let mut sb = n.salt.to_bytes();
-            s.push_str(&format!("note={},{},{},{},{},{}\n", n.asset, n.amount, hex::encode(&sb), n.leaf, n.spent as u8, n.confirmed as u8));
+            s.push_str(&format!("{key}={},{},{},{},{},{}\n", n.asset, n.amount, hex::encode(&sb), n.leaf, n.spent as u8, n.confirmed as u8));
             zeroize_bytes(&mut sb);
         }
+        let mut s = String::new();
+        // v2 splits canonical replay state from speculative state and
+        // adds the pending quarantine. Canonical nullifiers persist as
+        // one concatenated blob (never one line per nullifier, see B-4)
+        // so a reload keeps canonical replay protection; v1 files stay
+        // loadable below.
+        s.push_str("version=2\n");
+        s.push_str(&format!("network={}\nseed={}\nshield_nonce={}\n", self.network.tag_byte(), hex::encode(&self.seed), self.shield_nonce));
+        s.push_str(&format!("canonical_leaf_len={}\ncanon_nullifiers_known={}\n", self.canonical_leaf_len, self.canonical_nullifiers_known as u8));
+        if !self.canonical_nullifiers.is_empty() { let mut blob = String::with_capacity(self.canonical_nullifiers.len()*64); for nf in &self.canonical_nullifiers { blob.push_str(&hex::encode(nf)); } s.push_str(&format!("canon_nullifiers={blob}\n")); }
+        for l in &self.leaves { s.push_str(&format!("leaf={}\n", hex::encode(l))); }
+        for n in &self.notes { note_line(&mut s, "note", n); }
+        for l in &self.pending_leaves { s.push_str(&format!("pending_leaf={}\n", hex::encode(l))); }
+        for n in &self.pending_notes { note_line(&mut s, "pending_note", n); }
+        for nf in &self.speculative_nullifiers { s.push_str(&format!("spec_nullifier={}\n", hex::encode(nf))); }
+        for (from, nonce) in &self.speculative_shield_auths { s.push_str(&format!("spec_shield={},{}\n", hex::encode(from), nonce)); }
+        for (from, next) in &self.canonical_next_shield_nonces { s.push_str(&format!("next_shield_nonce={},{}\n", hex::encode(from), next)); }
+        for ((from, nonce), cms) in &self.canonical_shield_outputs { s.push_str(&format!("shield_output={},{},{},{}\n", hex::encode(from), nonce, hex::encode(&cms[0]), hex::encode(&cms[1]))); }
         s
     }
     pub(crate) fn parse_plaintext(text: &str) -> SResult<Wallet> {
+        fn parse_note(v: &str) -> SResult<Note> {
+            let p: Vec<&str> = v.split(',').collect();
+            if p.len() != 5 && p.len() != 6 { return Err("bad note".into()); }
+            let mut sb = hex::decode(p[2]).map_err(|_| "bad salt")?;
+            let arr = <[u8; 32]>::try_from(&sb[..]).map_err(|_| "bad salt");
+            zeroize_bytes(&mut sb);
+            let mut salt_arr = arr?;
+            let salt = StarkDigest::from_bytes(&salt_arr).map_err(|_| "non-canonical salt");
+            zeroize_bytes(&mut salt_arr);
+            // Legacy 5-field notes predate the confirmed bit; treat them as
+            // previously observed so a vanished confirmed note still fails closed.
+            // A present confirmed field must be exactly 0 or 1.
+            let confirmed = match p.get(5) {
+                None => true,
+                Some(&"0") => false,
+                Some(&"1") => true,
+                Some(_) => return Err("bad note confirmed flag".into()),
+            };
+            Ok(Note { asset: p[0].parse().map_err(|_| "bad note")?,
+                amount: p[1].parse().map_err(|_| "bad note")?,
+                salt: salt?,
+                leaf: p[3].parse().map_err(|_| "bad note")?, spent: p[4] == "1",
+                confirmed })
+        }
+        fn parse_acct_nonce(v: &str, what: &str) -> SResult<([u8; 33], u64)> {
+            let (acct, n) = v.split_once(',').ok_or_else(|| format!("bad {what}"))?;
+            let b = hex::decode(acct).map_err(|_| format!("bad {what}"))?;
+            Ok((<[u8; 33]>::try_from(&b[..]).map_err(|_| format!("bad {what}"))?,
+                n.parse().map_err(|_| format!("bad {what}"))?))
+        }
         let (mut network, mut seed, mut nonce) = (None, None, 0u64);
         let (mut leaves, mut notes) = (Vec::new(), Vec::new());
+        let (mut pending_leaves, mut pending_notes) = (Vec::new(), Vec::new());
+        let mut speculative_nullifiers = std::collections::BTreeSet::new();
+        let mut speculative_shield_auths = std::collections::BTreeSet::new();
+        let mut canonical_next_shield_nonces = std::collections::BTreeMap::new();
+        let mut canonical_shield_outputs = std::collections::BTreeMap::new();
+        let (mut canonical_leaf_len, mut canon_known) = (0usize, None::<bool>);
+        let (mut canon_seen, mut canonical_nullifiers) = (false, std::collections::BTreeSet::new());
         for line in text.lines() {
             let (k, v) = line.split_once('=').ok_or("corrupt wallet line")?;
             match k {
-                "version" => if v != "1" { return Err("unsupported wallet version".into()); },
+                "version" => if v != "1" && v != "2" { return Err("unsupported wallet version".into()); },
                 "network" => network = LedgerNetwork::from_tag_byte(v.parse().map_err(|_| "bad network")?),
                 "seed" => {
                     let mut b = hex::decode(v).map_err(|_| "bad seed")?;
@@ -296,36 +450,48 @@ impl Wallet {
                 }
                 "shield_nonce" => nonce = v.parse().map_err(|_| "bad nonce")?,
                 "leaf" => { let b = hex::decode(v).map_err(|_| "bad leaf")?; leaves.push(<[u8; 32]>::try_from(&b[..]).map_err(|_| "bad leaf")?); }
-                "note" => {
-                    let p: Vec<&str> = v.split(',').collect();
-                    if p.len() != 5 && p.len() != 6 { return Err("bad note".into()); }
-                    let mut sb = hex::decode(p[2]).map_err(|_| "bad salt")?;
-                    let arr = <[u8; 32]>::try_from(&sb[..]).map_err(|_| "bad salt");
-                    zeroize_bytes(&mut sb);
-                    let mut salt_arr = arr?;
-                    let salt = StarkDigest::from_bytes(&salt_arr).map_err(|_| "non-canonical salt");
-                    zeroize_bytes(&mut salt_arr);
-                    notes.push(Note { asset: p[0].parse().map_err(|_| "bad note")?,
-                        amount: p[1].parse().map_err(|_| "bad note")?,
-                        salt: salt?,
-                        leaf: p[3].parse().map_err(|_| "bad note")?, spent: p[4] == "1",
-                        // Legacy 5-field notes predate the confirmed bit; treat them as
-                        // previously observed so a vanished confirmed note still fails closed.
-                        confirmed: p.get(5).map(|v| *v == "1").unwrap_or(true) });
-                }
+                "pending_leaf" => { let b = hex::decode(v).map_err(|_| "bad pending leaf")?; pending_leaves.push(<[u8; 32]>::try_from(&b[..]).map_err(|_| "bad pending leaf")?); }
+                "note" => notes.push(parse_note(v)?),
+                "pending_note" => pending_notes.push(parse_note(v)?),
+                // v1 mixed canonical and speculative entries in one list;
+                // load them as speculative (still replay-blocking, and
+                // replaced by the next canonical sync).
+                "seen_nullifier" | "spec_nullifier" => { let b = hex::decode(v).map_err(|_| "bad seen nullifier")?; speculative_nullifiers.insert(<[u8; 32]>::try_from(&b[..]).map_err(|_| "bad seen nullifier")?); }
+                "seen_shield" | "spec_shield" => { speculative_shield_auths.insert(parse_acct_nonce(v, "seen shield")?); }
+                "canonical_leaf_len" => canonical_leaf_len = v.parse().map_err(|_| "bad canonical leaf len")?,
+                "canon_nullifiers_known" => canon_known = Some(match v { "0" => false, "1" => true, _ => return Err("bad canon_nullifiers_known flag".into()) }),
+                "canon_nullifiers" => { canon_seen = true; let b = hex::decode(v).map_err(|_| "bad canon nullifiers")?; if b.len() % 32 != 0 { return Err("bad canon nullifiers".into()); } for c in b.chunks_exact(32) { canonical_nullifiers.insert(<[u8; 32]>::try_from(c).map_err(|_| "bad canon nullifiers")?); } },
+                "next_shield_nonce" => { let (acct, next) = parse_acct_nonce(v, "next shield nonce")?; canonical_next_shield_nonces.insert(acct, next); }
+                "shield_output" => { let p: Vec<&str> = v.split(',').collect(); if p.len() != 4 { return Err("bad shield output".into()); } let acct_b = hex::decode(p[0]).map_err(|_| "bad shield output")?; let acct = <[u8; 33]>::try_from(&acct_b[..]).map_err(|_| "bad shield output")?; let nonce: u64 = p[1].parse().map_err(|_| "bad shield output")?; let c0 = hex::decode(p[2]).map_err(|_| "bad shield output")?; let c1 = hex::decode(p[3]).map_err(|_| "bad shield output")?; canonical_shield_outputs.insert((acct, nonce), [<[u8; 32]>::try_from(&c0[..]).map_err(|_| "bad shield output")?, <[u8; 32]>::try_from(&c1[..]).map_err(|_| "bad shield output")?]); }
                 _ => return Err(format!("unknown wallet key {k}")),
             }
         }
+        if canonical_leaf_len > leaves.len() { return Err("bad canonical leaf len".into()); }
         let terminal_drain_mode = (leaves.len() as u64) > NOTE_TREE_CAPACITY - 2;
         let mut seed_val = seed.ok_or("wallet missing seed")?;
-        let w = Wallet {
+        let mut w = Wallet {
             network: network.ok_or("wallet missing network")?,
             seed: seed_val,
             shield_nonce: nonce,
             leaves,
             notes,
             terminal_drain_mode,
+            canonical_nullifiers,
+            canonical_leaf_len,
+            canonical_nullifiers_known: canon_known.unwrap_or(canon_seen),
+            speculative_nullifiers,
+            canonical_next_shield_nonces,
+            canonical_shield_outputs,
+            speculative_shield_auths,
+            pending_leaves,
+            pending_notes,
+            scan_root_cache: None,
         };
+        // The persisted per-note `spent` flag can lag the canonical set
+        // (e.g. a note imported after its spend became canonical). The
+        // canonical set is authoritative on reload: never let a file
+        // with `spent=0` resurrect a canonically spent note.
+        w.refresh_spent_from_canonical();
         zeroize_bytes(&mut seed_val);
         Ok(w)
     }
@@ -535,6 +701,7 @@ pub fn carrier_commit(wire: &[u8], key: &SecretKey) -> SResult<(Vec<u8>, Vec<u8>
     Ok((p2tr_script_pubkey(&output_key), leaf, control))
 }
 
+#[derive(Clone)]
 pub struct Prepared {
     pub pt: PrivateTransfer,
     spent: Vec<usize>,
@@ -777,13 +944,32 @@ impl Wallet {
     /// Advance wallet state for a prepared transfer. Call only when
     /// the built transaction will be submitted; there is no reorg
     /// tracking in this first sender.
+    pub(crate) fn reindex_pending_after_leaves_growth(&mut self, old_len: usize) {
+        if self.leaves.len() > old_len {
+            let d = self.leaves.len() - old_len;
+            // A pending note's `leaf` is a virtual index into
+            // `leaves ++ pending_leaves`. Only notes pointing into the
+            // pending region (`leaf >= old_len`) shift when `leaves`
+            // grows; a pending note pointing into `leaves` itself (a
+            // pair already in `leaves` but beyond `canonical_leaf_len`)
+            // keeps its absolute leaf index.
+            for n in &mut self.pending_notes {
+                if n.leaf >= old_len {
+                    n.leaf = n.leaf.saturating_add(d);
+                }
+            }
+            self.scan_root_cache = None;
+        }
+    }
     pub fn apply_prepared(&mut self, p: &Prepared) {
+        self.record_seen_transfer(&p.pt);
         for &i in &p.spent { self.notes[i].spent = true; }
         let terminal_drain =
             p.pt.statement.mode == PrivateDeltaMode::Unshield && self.is_terminal_drain_mode();
         if !terminal_drain {
             let first_leaf = self.leaves.len();
             for cm in &p.pt.statement.new_commitments { self.leaves.push(*cm); }
+            self.reindex_pending_after_leaves_growth(first_leaf);
             // own_notes are in output order, but only for outputs owned by
             // this wallet; recover their leaf indices from output position.
             let cms = p.pt.statement.new_commitments;
@@ -802,7 +988,10 @@ impl Wallet {
                 self.terminal_drain_mode = true;
             }
         }
-        if p.shield { self.shield_nonce += 1; }
+        if p.shield {
+            if let Some(auth) = &p.pt.shield_auth { self.canonical_shield_outputs.insert((auth.from, auth.nonce), p.pt.statement.new_commitments); }
+            self.shield_nonce += 1;
+        }
     }
     pub fn packet(&self, p: &Prepared) -> SResult<String> {
         let salt = p.recipient_salt.ok_or("no recipient note to export")?;
@@ -816,83 +1005,54 @@ impl Wallet {
         Ok(s)
     }
     pub fn import_packet(&mut self, text: &str) -> SResult<()> {
-        let (mut network, mut asset, mut amount, mut salt_cm) = (None, None, None, None);
-        let mut leaves: Vec<[u8; 32]> = Vec::new();
-        let mut salt = None;
-        for line in text.lines() {
-            let (k, v) = line.split_once('=').ok_or("corrupt packet")?;
-            match k {
-                "network" => {
-                    let net = v.parse::<u8>().map_err(|_| "packet has invalid network")?;
-                    if net != self.network.tag_byte() {
-                        return Err("packet is for another network".into());
-                    }
-                    network = Some(net);
-                }
-                "asset" => asset = Some(v.parse().map_err(|_| "packet has invalid asset")?),
-                "amount" => amount = Some(v.parse().map_err(|_| "packet has invalid amount")?),
-                "salt" => {
-                    let b = hex::decode(v).map_err(|_| "packet has invalid salt")?;
-                    let arr = <[u8; 32]>::try_from(&b[..]).map_err(|_| "packet has invalid salt")?;
-                    salt = Some(StarkDigest::from_bytes(&arr).map_err(|_| "non-canonical salt")?);
-                }
-                "commitment" => {
-                    let b = hex::decode(v).map_err(|_| "packet has invalid commitment")?;
-                    salt_cm = Some(
-                        <[u8; 32]>::try_from(&b[..]).map_err(|_| "packet has invalid commitment")?,
-                    );
-                }
-                "leaf" => {
-                    let b = hex::decode(v).map_err(|_| "packet has invalid leaf")?;
-                    leaves.push(
-                        <[u8; 32]>::try_from(&b[..]).map_err(|_| "packet has invalid leaf")?,
-                    );
-                }
-                "version" => {}
-                _ => return Err(format!("unknown packet key: {k}")),
-            }
-        }
-        let _network = network.ok_or("packet missing required field: network")?;
-        let asset = asset.ok_or("packet missing required field: asset")?;
-        let amount = amount.ok_or("packet missing required field: amount")?;
-        let salt = salt.ok_or("packet missing required field: salt")?;
-        let cm = salt_cm.ok_or("packet missing required field: commitment")?;
-        if leaves.is_empty() {
-            return Err("packet missing required field: leaf".into());
-        }
-        let check = OutputNoteWitness { amount, pk_hash: self.stark_keypair().1, salt }
-            .commitment(self.network, asset)
-            .to_bytes();
-        if check != cm {
-            return Err("packet does not open to this wallet's key".into());
-        }
-        let leaf = leaves
-            .iter()
-            .position(|l| l == &cm)
-            .ok_or("commitment not in packet tree")?;
-        let already_imported = self.notes.iter().any(|n| {
-            n.leaf == leaf && n.salt == salt && n.asset == asset && n.amount == amount
-        });
-        if already_imported {
-            let trees_consistent = if leaves.len() >= self.leaves.len() {
-                leaves[..self.leaves.len()] == self.leaves[..]
-            } else {
-                self.leaves[..leaves.len()] == leaves[..]
-            };
-            if !trees_consistent {
-                return Err("packet note tree does not extend this wallet's tree".into());
-            }
-            if leaves.len() > self.leaves.len() {
-                self.leaves = leaves;
-            }
-            return Ok(());
-        }
-        if leaves.len() < self.leaves.len() || leaves[..self.leaves.len()] != self.leaves[..] {
-            return Err("packet note tree does not extend this wallet's tree".into());
-        }
-        self.leaves = leaves;
-        self.notes.push(Note { asset, amount, salt, leaf, spent: false, confirmed: true });
+        let old_len = self.leaves.len();
+        let canonical_leaf_len = self.canonical_leaf_len;
+        let mut view = self.to_view_state()?;
+        mastercoin_private_view::import_note_packet(&mut view, text, false)?;
+        self.apply_view_state(&view);
+        // Imported leaves are not canonical evidence: they must never
+        // advance the canonical prefix, or a later scan could treat an
+        // unfunded pair sitting in them as confirmed.
+        self.canonical_leaf_len = canonical_leaf_len;
+        self.refresh_spent_from_canonical();
+        self.reindex_pending_after_leaves_growth(old_len);
         Ok(())
+    }
+
+    pub(crate) fn to_view_state(&self) -> SResult<mastercoin_private_view::PrivateViewState> {
+        let mut view = mastercoin_private_view::PrivateViewState::from_seed(self.network, self.seed)?;
+        view.leaves = self.leaves.clone();
+        view.notes = self
+            .notes
+            .iter()
+            .map(|n| mastercoin_private_view::PrivateNote {
+                asset: n.asset,
+                amount: n.amount,
+                salt: n.salt,
+                leaf: n.leaf,
+                spent: n.spent,
+                confirmed: n.confirmed,
+            })
+            .collect();
+        view.terminal_drain_mode = self.terminal_drain_mode;
+        Ok(view)
+    }
+
+    pub(crate) fn apply_view_state(&mut self, view: &mastercoin_private_view::PrivateViewState) {
+        self.leaves = view.leaves.clone();
+        self.notes = view
+            .notes
+            .iter()
+            .map(|n| Note {
+                asset: n.asset,
+                amount: n.amount,
+                salt: n.salt,
+                leaf: n.leaf,
+                spent: n.spent,
+                confirmed: n.confirmed,
+            })
+            .collect();
+        self.terminal_drain_mode = view.terminal_drain_mode;
     }
 }
 
@@ -1511,6 +1671,7 @@ mod tests {
         assert_eq!(bob.notes[0].amount, 30_000_000);
         assert_eq!(bob.notes[0].leaf, 1);
         assert!(!bob.notes[0].spent);
+        assert!(!bob.notes[0].confirmed);
 
         // Second import of the exact same packet is idempotent (no duplicate note).
         bob.import_packet(&pkt).expect("duplicate import must be idempotent");
@@ -1551,6 +1712,168 @@ mod tests {
             assert!(
                 err.contains(field),
                 "error for missing '{field}' should name the field, got: {err}"
+            );
+        }
+    }
+
+    fn wallet_plaintext_with_note(confirmed_field: Option<&str>) -> String {
+        let w = Wallet::from_seed(LedgerNetwork::Regtest, [0x5au8; 32]);
+        let salt = hex::encode(&[0u8; 32]);
+        let mut s = w.serialize_plaintext();
+        match confirmed_field {
+            Some(flag) => s.push_str(&format!("note=1,10,{salt},0,0,{flag}\n")),
+            None => s.push_str(&format!("note=1,10,{salt},0,0\n")),
+        }
+        s
+    }
+
+    #[test]
+    fn wallet_confirmed_flag_parses_strictly_as_zero_or_one() {
+        let legacy = Wallet::parse_plaintext(&wallet_plaintext_with_note(None))
+            .expect("legacy 5-field note");
+        assert!(legacy.notes[0].confirmed, "legacy notes stay confirmed");
+
+        let confirmed = Wallet::parse_plaintext(&wallet_plaintext_with_note(Some("1")))
+            .expect("confirmed=1");
+        assert!(confirmed.notes[0].confirmed);
+
+        let unconfirmed = Wallet::parse_plaintext(&wallet_plaintext_with_note(Some("0")))
+            .expect("confirmed=0");
+        assert!(!unconfirmed.notes[0].confirmed);
+
+        for garbage in ["x", "true", "2", ""] {
+            let err = Wallet::parse_plaintext(&wallet_plaintext_with_note(Some(garbage)))
+                .expect_err("garbage confirmed flag must be refused");
+            assert!(
+                err.contains("confirmed"),
+                "garbage confirmed flag {garbage:?} should name the field, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn imported_unlanded_note_does_not_wedge_sync_and_is_usable_before_sync() {
+        let net = LedgerNetwork::Regtest;
+        let mut pool = mastercoin_consensus_ffi::Pool::new(net);
+        let mut alice = Wallet::generate(net);
+        let mut bob = Wallet::generate(net);
+
+        let shield = alice.prepare_shield(ASSET_MSC, 40, None).expect("alice shield");
+        assert_eq!(pool.apply_wire(&wire_of(net, &shield.pt), Some([0x61u8; 36])), 0);
+        alice.apply_prepared(&shield);
+        alice.sync_from_wal(&pool.snapshot()).expect("alice sync after shield");
+
+        let xfer = alice
+            .prepare_transfer(ASSET_MSC, 15, bob.stark_keypair().1)
+            .expect("alice transfer to bob");
+        let packet = alice.packet(&xfer).expect("export packet");
+        alice.apply_prepared(&xfer);
+
+        bob.import_packet(&packet).expect("bob import");
+        assert_eq!(bob.notes.len(), 1);
+        assert!(!bob.notes[0].spent);
+        assert!(
+            !bob.notes[0].confirmed,
+            "imported packet notes must start unconfirmed"
+        );
+        assert_eq!(bob.unspent_balance(ASSET_MSC), 15);
+        let bob_spend = bob
+            .prepare_transfer(ASSET_MSC, 15, bob.stark_keypair().1)
+            .expect("freshly imported note must be locally spendable before sync");
+        assert_eq!(bob_spend.pt.statement.delta_amount, 0);
+
+        let pre_land = bob
+            .sync_from_wal(&pool.snapshot())
+            .expect("unlanded imported note must not wedge sync");
+        assert_eq!(pre_land.unspent_notes, 0);
+        assert!(
+            bob.notes[0].spent,
+            "absent unconfirmed import stays spent until it lands"
+        );
+        assert!(!bob.notes[0].confirmed);
+
+        assert_eq!(pool.apply_wire(&wire_of(net, &xfer.pt), None), 0);
+        let landed = bob
+            .sync_from_wal(&pool.snapshot())
+            .expect("landed import must sync");
+        assert_eq!(landed.unspent_notes, 1);
+        assert!(!bob.notes[0].spent);
+        assert!(bob.notes[0].confirmed);
+        assert_eq!(bob.unspent_balance(ASSET_MSC), 15);
+
+        let exit = bob
+            .prepare_unshield(ASSET_MSC, 15, bob.btc_key().unwrap().compressed_pubkey())
+            .expect("confirmed imported note must unshield");
+        assert_eq!(pool.apply_wire(&wire_of(net, &exit.pt), None), 0);
+    }
+
+    #[test]
+    fn unified_private_addresses_v0_and_v1_roundtrip_and_refusals() {
+        let cases = [
+            (LedgerNetwork::Mainnet, "msc1", 63usize, 116usize),
+            (LedgerNetwork::Signet, "smsc1", 64usize, 117usize),
+            (LedgerNetwork::Testnet, "tmsc1", 64usize, 117usize),
+            (LedgerNetwork::Regtest, "rmsc1", 64usize, 117usize),
+        ];
+        let mcqr_root = [0x42u8; 32];
+        let mut generated = Vec::new();
+        for (net, prefix, v0_len, v1_len) in cases {
+            let w = Wallet::generate(net);
+            let pk_hash = w.stark_keypair().1;
+
+            let addr_v0 = w.private_address();
+            assert!(
+                addr_v0.starts_with(prefix),
+                "{net:?} v0 {addr_v0} must start with {prefix}"
+            );
+            assert_eq!(addr_v0.len(), v0_len, "{net:?} v0 length");
+            assert_eq!(decode_recipient(net, &addr_v0).expect("decode v0"), pk_hash);
+
+            let addr_v1 = mastercoin_stark::encode_private_mcqr_address(
+                net,
+                &pk_hash,
+                mastercoin_stark::McqrScheme::HashMerkleWotsSha256,
+                &mcqr_root,
+            )
+            .expect("encode v1");
+            assert!(
+                addr_v1.starts_with(prefix),
+                "{net:?} v1 {addr_v1} must start with {prefix}"
+            );
+            assert_eq!(addr_v1.len(), v1_len, "{net:?} v1 length");
+            assert_eq!(decode_recipient(net, &addr_v1).expect("decode v1"), pk_hash);
+
+            generated.push((net, addr_v0, addr_v1));
+        }
+
+        // All 12 ordered cross-network pairs refuse for both v0 and v1.
+        for (minted, v0, v1) in &generated {
+            for (presented, _, _, _) in cases {
+                if presented != *minted {
+                    assert!(
+                        decode_recipient(presented, v0).is_err(),
+                        "{minted:?} v0 must fail on {presented:?}"
+                    );
+                    assert!(
+                        decode_recipient(presented, v1).is_err(),
+                        "{minted:?} v1 must fail on {presented:?}"
+                    );
+                }
+            }
+        }
+
+        // Legacy and internal pool prefixes fail closed.
+        for legacy in [
+            format!("smscp1{}", "q".repeat(59)),
+            format!("mscp1{}", "q".repeat(59)),
+            format!("tmscp1{}", "q".repeat(59)),
+            format!("rmscp1{}", "q".repeat(59)),
+            format!("mscq1{}", "q".repeat(59)),
+            format!("mscpool1{}", "q".repeat(2007)),
+        ] {
+            assert!(
+                decode_recipient(LedgerNetwork::Signet, &legacy).is_err(),
+                "legacy/pool address {legacy} must be refused"
             );
         }
     }

@@ -6,7 +6,9 @@ use std::env;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use mastercoin_shielded::l1_bridge::{L1BridgeWatcher, OmniRpcClient};
+use mastercoin_shielded::l1_bridge::{
+    L1BridgeWatcher, OmniRpcClient, DEFAULT_MIN_CONFIRMATIONS,
+};
 use mastercoin_shielded::subaddress::ShieldedNetwork;
 use mastercoin_shielded::timing::{
     next_grid_tick, sleep_until_deadline, BridgeTimingPolicy, DEFAULT_BRIDGE_CLI_SCAN_PAD_MS,
@@ -19,17 +21,37 @@ USAGE:\n\
   mastercoin-shielded-bridge status --omni-rpc <host:port> [--auth <user:pass>] [--socks5 <host:port>]\n\
   mastercoin-shielded-bridge watch  --omni-rpc <host:port> --pool <host:port> --pool-admin-token <64hex>\n\
                                     --peg-address <l1_addr> [--state-file <path>] [--assets 0,1,31]\n\
-                                    [--min-conf 1] [--start-height <H>] [--poll-secs 10] [--once]\n\
+                                    [--min-conf 6] [--start-height <H>] [--poll-secs 10] [--once]\n\
                                     [--scan-pad-ms <MS>] [--pegout-pace-ms <MS>] [--tick-ms <MS>]\n\
                                     [--btc-deposit <l1_addr>=<msc1...>]...\n\
                                     [--omni-intent <sender_l1_addr>=<msc1...>]...\n\
                                     [--network <mainnet|signet|testnet|regtest>] (default: mainnet)\n\
                                     [--auth <user:pass>] [--socks5 <host:port>]\n\
+  mastercoin-shielded-bridge clear-halt --state-file <path> --omni-rpc <host:port>\n\
+                                    --network <signet|testnet|regtest> [--min-conf 6]\n\
+                                    [--deposit-height <mint-key>=<height>]...\n\
+                                    [--write-off <mint-key>]... [--auth <user:pass>] [--socks5 <host:port>]\n\
   mastercoin-shielded-bridge --help\n\n\
 NOTES:\n\
   - Asset ID 0 is native Bitcoin / Signet sBTC (works with QSB Config A spends & pruned nodes).\n\
+  - Stop the watcher before clear-halt. Use --write-off only after burning or freezing\n\
+    the corresponding unbacked shielded credit.\n\
   - Use --state-file <path> for crash-proof restarts (atomic fsync + SHA-256 integrity check).\n\
   - RPC auth may also be supplied via MASTERCOIN_RPC_AUTH=\"user:pass\" env var.\n"
+}
+
+/// CLI `--min-conf` resolution: explicit flag wins, otherwise the
+/// crate default. Extracted so a test can pin the default to
+/// `DEFAULT_MIN_CONFIRMATIONS` (M-3).
+fn resolve_min_conf(args: &[String]) -> Result<u64, String> {
+    match flag_val(args, "--min-conf") {
+        Some(s) => s
+            .parse::<u64>()
+            .ok()
+            .filter(|v| *v >= 1)
+            .ok_or_else(|| "--min-conf must be an integer >= 1".to_string()),
+        None => Ok(DEFAULT_MIN_CONFIRMATIONS),
+    }
 }
 
 fn flag_val(args: &[String], name: &str) -> Option<String> {
@@ -100,6 +122,72 @@ fn build_rpc_client(args: &[String], ep: String) -> OmniRpcClient {
     client
 }
 
+fn clear_halt_cli(args: &[String]) -> Result<(), String> {
+    let state = flag_val(args, "--state-file").ok_or("missing --state-file <path>")?;
+    if !std::path::Path::new(&state).is_file() {
+        return Err(format!("bridge state file does not exist: {state}"));
+    }
+    let ep = flag_val(args, "--omni-rpc").ok_or("missing --omni-rpc <host:port>")?;
+    let network = selected_network(args)?;
+    if network == ShieldedNetwork::Mainnet {
+        return Err("clear-halt requires --network signet, testnet or regtest".to_string());
+    }
+    let min_conf = resolve_min_conf(args)?;
+    let mut write_offs = std::collections::BTreeSet::new();
+    let mut locations = std::collections::BTreeMap::new();
+
+    let mut i = 2;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let value = args
+            .get(i + 1)
+            .filter(|v| !v.starts_with("--"))
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        match flag {
+            "--write-off" => {
+                if !write_offs.insert(value.clone()) {
+                    return Err(format!("duplicate --write-off {value}"));
+                }
+            }
+            "--deposit-height" => {
+                let (key, h) = value
+                    .rsplit_once('=')
+                    .ok_or("--deposit-height must be <mint-key>=<height>")?;
+                let h: u64 = h
+                    .parse()
+                    .map_err(|_| format!("invalid --deposit-height '{value}'"))?;
+                if key.is_empty() || locations.insert(key.to_string(), h).is_some() {
+                    return Err(format!("invalid or duplicate --deposit-height '{value}'"));
+                }
+            }
+            "--state-file" | "--omni-rpc" | "--network" | "--min-conf" | "--auth"
+            | "--socks5" => {}
+            _ => return Err(format!("unknown clear-halt option {flag}")),
+        }
+        i += 2;
+    }
+
+    // The watcher must be stopped before running this offline command.
+    let mut watcher = L1BridgeWatcher::new(
+        build_rpc_client(args, ep),
+        "127.0.0.1:1",
+        "00",
+        "",
+        &[],
+        min_conf,
+    );
+    watcher.load_state_from_path(std::path::Path::new(&state))?;
+    watcher.state_path = Some(std::path::PathBuf::from(state));
+    let cleared = watcher.reconcile_reorg_halt(&write_offs, &locations)?;
+    println!(
+        "{{\"ok\":true,\"cleared\":{},\"written_off\":{},\"payouts_halted\":{}}}",
+        cleared,
+        write_offs.len(),
+        watcher.payouts_halted()
+    );
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if args.len() <= 1 || args.iter().any(|a| a == "-h" || a == "--help") {
@@ -125,6 +213,13 @@ fn main() -> ExitCode {
                 }
             }
         }
+        "clear-halt" => match clear_halt_cli(&args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        },
         "watch" => {
             let Some(ep) = flag_val(&args, "--omni-rpc") else {
                 eprintln!("error: missing --omni-rpc <host:port>");
@@ -164,15 +259,12 @@ fn main() -> ExitCode {
                 }
                 None => vec![0, 1, 31],
             };
-            let min_conf: u64 = match flag_val(&args, "--min-conf") {
-                Some(s) => match s.parse::<u64>() {
-                    Ok(v) if v >= 1 => v,
-                    _ => {
-                        eprintln!("error: --min-conf must be an integer >= 1");
-                        return ExitCode::FAILURE;
-                    }
-                },
-                None => 1,
+            let min_conf: u64 = match resolve_min_conf(&args) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
             };
             let poll_secs: u64 = match flag_val(&args, "--poll-secs") {
                 Some(s) => match s.parse::<u64>() {
@@ -234,6 +326,13 @@ fn main() -> ExitCode {
                 },
             };
 
+            let network = match selected_network(&args) {
+                Ok(n) => n,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
             let mut watcher =
                 L1BridgeWatcher::new(client, pool, pool_tok, peg_addr, &assets, min_conf)
                     .with_timing_policy(BridgeTimingPolicy {
@@ -241,6 +340,13 @@ fn main() -> ExitCode {
                         pegout_pace_ms,
                         tick_ms,
                     });
+            watcher.network = match network {
+                ShieldedNetwork::Mainnet => mastercoin_wire::Network::Mainnet,
+                ShieldedNetwork::Regtest => mastercoin_wire::Network::Regtest,
+                ShieldedNetwork::Signet | ShieldedNetwork::Testnet => {
+                    mastercoin_wire::Network::Testnet
+                }
+            };
 
             if let Some(state_path) = flag_val(&args, "--state-file") {
                 watcher = match watcher.with_state_file(state_path) {
@@ -252,13 +358,6 @@ fn main() -> ExitCode {
                 };
             }
 
-            let network = match selected_network(&args) {
-                Ok(n) => n,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return ExitCode::FAILURE;
-                }
-            };
             for spec in flag_vals(&args, "--btc-deposit") {
                 match parse_intent_pair(&spec, "--btc-deposit", network) {
                     Ok((addr, dest)) => watcher.register_btc_deposit_address(addr, dest),
@@ -286,11 +385,12 @@ fn main() -> ExitCode {
                 match watcher.scan_and_mint_pegins(start_height) {
                     Ok((minted, reorged)) => {
                         println!(
-                            "{{\"ok\":true,\"scanned_height\":{},\"minted\":{},\"reorg_detected\":{},\"minted_total\":{}}}",
+                            "{{\"ok\":true,\"scanned_height\":{},\"minted\":{},\"reorg_detected\":{},\"minted_total\":{},\"payouts_halted\":{}}}",
                             watcher.last_scanned_height.unwrap_or(start_height),
                             minted,
                             reorged,
-                            watcher.minted_txids.len()
+                            watcher.minted_txids.len(),
+                            watcher.payouts_halted()
                         );
                     }
                     Err(e) => {
@@ -374,6 +474,36 @@ mod tests {
         assert!(regtest.starts_with("rmsc1"));
         let spec = format!("bcrt1qexample={regtest}");
         assert!(parse_intent_pair(&spec, "--btc-deposit", ShieldedNetwork::Regtest).is_ok());
+    }
+
+    #[test]
+    fn cli_default_min_conf_is_default_min_confirmations() {
+        // M-3: fails if the CLI fallback diverges from the crate constant.
+        let args: Vec<String> = vec!["mastercoin-shielded-bridge".into(), "watch".into()];
+        assert_eq!(resolve_min_conf(&args).unwrap(), DEFAULT_MIN_CONFIRMATIONS);
+        let explicit: Vec<String> = vec![
+            "mastercoin-shielded-bridge".into(),
+            "watch".into(),
+            "--min-conf".into(),
+            "2".into(),
+        ];
+        assert_eq!(resolve_min_conf(&explicit).unwrap(), 2);
+        let bad: Vec<String> = vec![
+            "mastercoin-shielded-bridge".into(),
+            "watch".into(),
+            "--min-conf".into(),
+            "0".into(),
+        ];
+        assert!(resolve_min_conf(&bad).is_err());
+    }
+
+    #[test]
+    fn default_min_conf_is_raised_above_one() {
+        // No --min-conf flag: the watch loop falls back to
+        // DEFAULT_MIN_CONFIRMATIONS, and usage must advertise the same value.
+        assert_eq!(DEFAULT_MIN_CONFIRMATIONS, 6);
+        assert!(usage().contains("[--min-conf 6]"), "usage: {}", usage());
+        assert!(!usage().contains("[--min-conf 1]"));
     }
 
     #[test]

@@ -74,7 +74,11 @@ fn bridge_state_survives_restart_prevents_double_mint_and_persists_pegouts_and_r
                         };
                         format!(r#"{{"result":"{}","error":null}}"#, hash)
                     } else if req.contains(r#""method":"getblock""#) {
-                        b400_j.clone()
+                        if reorg_c.load(Ordering::Relaxed) {
+                            b400_j.replace(&h400_o, &h400_r)
+                        } else {
+                            b400_j.clone()
+                        }
                     } else {
                         r#"{"result":[],"error":null}"#.to_string()
                     };
@@ -120,6 +124,8 @@ fn bridge_state_survives_restart_prevents_double_mint_and_persists_pegouts_and_r
             amount_atomic: 50_000,
             exit_address: "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx".to_string(),
             release_after_epoch: 5,
+            canonical_split_done: false,
+            pegout_uid: String::new(),
         }).unwrap();
         assert!(state_file.is_file());
     }
@@ -153,7 +159,32 @@ fn bridge_state_survives_restart_prevents_double_mint_and_persists_pegouts_and_r
         let (minted_reorg, reorg_detected) = w2.scan_and_mint_pegins(400).unwrap();
         assert!(reorg_detected, "reorg must be detected against persisted block hash");
         assert_eq!(minted_reorg, 0, "already-minted outpoint must stay idempotent across reorg");
+        // The reorg orphaned the block that backed the mint at 400, so the
+        // bridge halts and freezes its scan cursor below 400: it must not
+        // advance onto the replacement chain (or mint from it) until an
+        // operator reconciles the unbacked credit.
+        assert!(w2.payouts_halted(), "orphaned minted deposit must halt the bridge");
+        assert_eq!(w2.reversed_minted_txids.len(), 1);
+        assert_eq!(w2.last_scanned_height, Some(399));
+        assert_eq!(
+            w2.block_hashes.get(&400),
+            None,
+            "halted scan must not record the replacement hash yet"
+        );
+        assert_eq!(pool.state.lock().unwrap().notes.len(), 1);
+
+        // Operator reconciliation: the same deposit is present in the
+        // replacement block 400 (the mock re-includes it), so clearing the
+        // halt and rescanning records the new hash without re-minting.
+        assert_eq!(w2.clear_reorg_halt().unwrap(), 1);
+        let (minted_after_clear, _) = w2.scan_and_mint_pegins(400).unwrap();
+        assert_eq!(
+            minted_after_clear, 0,
+            "re-confirmed deposit must stay idempotent after halt clears"
+        );
         assert_eq!(w2.block_hashes.get(&400), Some(&h400_reorg));
+        assert_eq!(w2.last_scanned_height, Some(400));
+        assert_eq!(pool.state.lock().unwrap().notes.len(), 1);
     }
 
     // 4. Tampering with 1 byte of the persisted state file MUST fail closed!

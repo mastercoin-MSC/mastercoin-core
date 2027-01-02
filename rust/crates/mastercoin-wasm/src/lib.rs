@@ -19,6 +19,11 @@ use std::os::raw::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Mutex, OnceLock};
 
+use mastercoin_ledger_core::LedgerNetwork;
+use mastercoin_private_view::{
+    classify_unified_address, parse_network_for_view, PrivateViewState,
+};
+use mastercoin_shielded::keccak::{sha3_256, shake256};
 use mastercoin_shielded::sha256::sha256;
 use mastercoin_shielded::subaddress::{ShieldedSubaddress, SubaddressIndex, SubaddressWallet};
 use mastercoin_shielded::wallet_daemon::{HybridShieldedAddress, ShieldedWallet};
@@ -27,11 +32,17 @@ use mastercoin_shielded::wallet_store::{
     encrypt_wallet_bytes_with_salt, seed_fingerprint_hex, DEFAULT_KDF_ROUNDS,
     MAX_KDF_ROUNDS, MAX_WALLET_FILE_BYTES, MIN_BACKUP_PASSPHRASE_LEN,
 };
-use mastercoin_shielded::zeroize::{zeroize_bytes, SecretBytes};
+use mastercoin_shielded::zeroize::{ct_eq_bytes, zeroize_bytes, SecretBytes};
 use mastercoin_wire::{bip39, decode_qsb_address, hex, Address, AddressKind, MastercoinPaymentUri, Network, PaymentRail};
 
+mod l1_anchor_verify;
+pub mod signet_send;
+
 const ABI_VERSION: u32 = 1;
-const MAX_WASM_INPUT_BYTES: usize = 256 * 1024;
+const MAX_WASM_INPUT_BYTES: usize = 2 * 1024 * 1024;
+const NOTES_MAGIC: [u8; 4] = *b"MCN1";
+const NOTES_VERSION: u8 = 1;
+const MAX_NOTES_BLOB_BYTES: usize = 2 * 1024 * 1024;
 const MAX_OPEN_SESSIONS: usize = 16;
 /// Floor for KDF rounds on *newly sealed* vaults. Accepting a caller-chosen
 /// `kdf_rounds: 1` would make an exported MCW1 backup trivially brute-forceable.
@@ -39,6 +50,7 @@ const MIN_NEW_VAULT_KDF_ROUNDS: u32 = 1_000;
 
 struct WasmWalletSession {
     root_seed: SecretBytes<32>,
+    private_view: PrivateViewState,
 }
 
 static SESSIONS: OnceLock<Mutex<BTreeMap<u32, WasmWalletSession>>> = OnceLock::new();
@@ -104,7 +116,7 @@ fn returned_strings() -> &'static Mutex<BTreeMap<usize, (usize, usize)>> {
     RETURNED_STRINGS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-fn json_escape(s: &str) -> String {
+pub(crate) fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
@@ -204,7 +216,7 @@ where
 /// decoded string and the index just past the closing quote. Rejects raw
 /// control characters, bad escapes and lone surrogates; combines valid
 /// `\uD800-\uDBFF` + `\uDC00-\uDFFF` surrogate pairs.
-fn parse_json_string_token(json: &str, quote_idx: usize) -> Option<(String, usize)> {
+pub(crate) fn parse_json_string_token(json: &str, quote_idx: usize) -> Option<(String, usize)> {
     let bytes = json.as_bytes();
     if bytes.get(quote_idx) != Some(&b'"') {
         return None;
@@ -276,7 +288,7 @@ struct JsonCtx {
 
 const MAX_POOL_ADDR_BYTES: usize = 256;
 
-fn find_json_key_value_checked<'a>(json: &'a str, key: &str) -> Result<Option<&'a str>, String> {
+pub(crate) fn find_json_key_value_checked<'a>(json: &'a str, key: &str) -> Result<Option<&'a str>, String> {
     let trimmed = json.trim();
     if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
         return Err("params_json must be a JSON object".to_string());
@@ -359,7 +371,7 @@ fn find_json_key_value_checked<'a>(json: &'a str, key: &str) -> Result<Option<&'
     Ok(found.map(|idx| &trimmed[idx..]))
 }
 
-fn is_json_null(val: &str) -> bool {
+pub(crate) fn is_json_null(val: &str) -> bool {
     val.starts_with("null")
         && val[4..]
             .chars()
@@ -367,7 +379,7 @@ fn is_json_null(val: &str) -> bool {
             .map_or(true, |c| matches!(c, ',' | '}' | ']' | ' ' | '\t' | '\r' | '\n'))
 }
 
-fn json_opt_str(json: &str, key: &str) -> Result<Option<String>, String> {
+pub(crate) fn json_opt_str(json: &str, key: &str) -> Result<Option<String>, String> {
     let Some(val) = find_json_key_value_checked(json, key)? else {
         return Ok(None);
     };
@@ -382,7 +394,7 @@ fn json_opt_str(json: &str, key: &str) -> Result<Option<String>, String> {
         .ok_or_else(|| format!("invalid JSON string for '{key}'"))
 }
 
-fn json_opt_u64(json: &str, key: &str) -> Result<Option<u64>, String> {
+pub(crate) fn json_opt_u64(json: &str, key: &str) -> Result<Option<u64>, String> {
     let Some(val) = find_json_key_value_checked(json, key)? else {
         return Ok(None);
     };
@@ -404,7 +416,7 @@ fn json_opt_u64(json: &str, key: &str) -> Result<Option<u64>, String> {
         .map_err(|_| format!("'{key}' integer out of u64 range"))
 }
 
-fn json_opt_bool(json: &str, key: &str) -> Result<Option<bool>, String> {
+pub(crate) fn json_opt_bool(json: &str, key: &str) -> Result<Option<bool>, String> {
     let Some(val) = find_json_key_value_checked(json, key)? else {
         return Ok(None);
     };
@@ -430,6 +442,97 @@ fn json_opt_bool(json: &str, key: &str) -> Result<Option<bool>, String> {
     Err(format!("'{key}' must be a JSON boolean"))
 }
 
+fn skip_json_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn json_value_span_end(val: &str, open: u8, close: u8) -> Result<usize, String> {
+    let bytes = val.as_bytes();
+    if bytes.first() != Some(&open) {
+        return Err("JSON value has unexpected opening delimiter".to_string());
+    }
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let Some((_, end)) = parse_json_string_token(val, i) else {
+                    return Err("malformed JSON string inside nested value".to_string());
+                };
+                i = end;
+                continue;
+            }
+            b if b == open => depth += 1,
+            b if b == close => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Err("unterminated nested JSON value".to_string())
+}
+
+pub(crate) fn json_opt_object<'a>(json: &'a str, key: &str) -> Result<Option<&'a str>, String> {
+    let Some(val) = find_json_key_value_checked(json, key)? else {
+        return Ok(None);
+    };
+    if is_json_null(val) {
+        return Ok(None);
+    }
+    if !val.starts_with('{') {
+        return Err(format!("'{key}' must be a JSON object"));
+    }
+    let end = json_value_span_end(val, b'{', b'}')?;
+    Ok(Some(&val[..end]))
+}
+
+pub(crate) fn json_opt_str_array(json: &str, key: &str) -> Result<Option<Vec<String>>, String> {
+    let Some(val) = find_json_key_value_checked(json, key)? else {
+        return Ok(None);
+    };
+    if is_json_null(val) {
+        return Ok(None);
+    }
+    if !val.starts_with('[') {
+        return Err(format!("'{key}' must be a JSON array of strings"));
+    }
+    let end = json_value_span_end(val, b'[', b']')?;
+    let arr = &val[..end];
+    let bytes = arr.as_bytes();
+    let mut i = skip_json_ws(bytes, 1);
+    let mut out = Vec::new();
+    if bytes.get(i) == Some(&b']') {
+        return Ok(Some(out));
+    }
+    loop {
+        if out.len() >= 64 {
+            return Err(format!("'{key}' exceeds maximum of 64 entries"));
+        }
+        if bytes.get(i) != Some(&b'"') {
+            return Err(format!("'{key}' entries must be JSON strings"));
+        }
+        let Some((decoded, next)) = parse_json_string_token(arr, i) else {
+            return Err(format!("invalid JSON string in '{key}'"));
+        };
+        out.push(decoded);
+        i = skip_json_ws(bytes, next);
+        match bytes.get(i) {
+            Some(&b',') => {
+                i = skip_json_ws(bytes, i + 1);
+            }
+            Some(&b']') => return Ok(Some(out)),
+            _ => return Err(format!("malformed JSON array for '{key}'")),
+        }
+    }
+}
+
 #[cfg(test)]
 fn json_str(json: &str, key: &str) -> Option<String> {
     json_opt_str(json, key).ok().flatten()
@@ -441,6 +544,7 @@ fn json_u64(json: &str, key: &str) -> Option<u64> {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 fn json_bool(json: &str, key: &str) -> Option<bool> {
     json_opt_bool(json, key).ok().flatten()
 }
@@ -563,7 +667,15 @@ fn insert_session(root_seed: SecretBytes<32>, pool_addr: String) -> Result<(u32,
         counter = counter.wrapping_add(1).max(1);
         handle = derive_session_handle(root_seed.as_bytes(), counter);
     }
-    guard.insert(handle, WasmWalletSession { root_seed });
+    let private_view = PrivateViewState::from_seed(LedgerNetwork::Signet, *root_seed.as_bytes())
+        .map_err(|e| format!("signet private view: {e}"))?;
+    guard.insert(
+        handle,
+        WasmWalletSession {
+            root_seed,
+            private_view,
+        },
+    );
     Ok((handle, unified, fp))
 }
 
@@ -573,7 +685,7 @@ fn insert_session(root_seed: SecretBytes<32>, pool_addr: String) -> Result<(u32,
 
 pub fn version_impl() -> String {
     format!(
-        r#"{{"ok":true,"abi_version":{},"crate_version":"{}","target":"wasm32","capabilities":["shielded_v1_msc1","subaddress_v2_msc1","bip39_24word","mcw1_backup","mscseed1_recovery","universal_payment_uri","send_studio_estimator","qsb_bundle_auditor"]}}"#,
+        r#"{{"ok":true,"abi_version":{},"crate_version":"{}","target":"wasm32","capabilities":["shielded_v1_msc1","subaddress_v2_msc1","bip39_24word","mcw1_backup","mscseed1_recovery","universal_payment_uri","send_studio_estimator","qsb_bundle_auditor","l1_dcan_salted_inclusion","signet_smsc1_private_view","signet_send_experimental"]}}"#,
         ABI_VERSION,
         env!("CARGO_PKG_VERSION")
     )
@@ -760,6 +872,18 @@ pub fn validate_address_impl(raw: &str) -> Result<String, String> {
     if trimmed.is_empty() || trimmed.len() > 2400 {
         return Ok(r#"{"ok":true,"valid":false,"kind":"invalid","error":"empty or oversized address"}"#.to_string());
     }
+    if let Some((network, v1)) = classify_unified_address(trimmed) {
+        let net_name = match network {
+            LedgerNetwork::Mainnet => "mainnet",
+            LedgerNetwork::Testnet => "testnet",
+            LedgerNetwork::Signet => "signet",
+            LedgerNetwork::Regtest => "regtest",
+        };
+        let ver = if v1 { "v1" } else { "v0" };
+        return Ok(format!(
+            r#"{{"ok":true,"valid":true,"kind":"unified_private_{ver}","network":"{net_name}","recommended_rail":"stark_private","private":true,"quantum_safe":true,"label":"Canonical private STARK address ({net_name}, {ver})"}}"#
+        ));
+    }
     if HybridShieldedAddress::decode_unified(trimmed).is_ok() {
         return Ok(r#"{"ok":true,"valid":true,"kind":"shielded_msc1_v1","recommended_rail":"shielded_pq","private":true,"quantum_safe":true,"label":"Shielded Hybrid-PQ Unified Address (msc1...)"}"#.to_string());
     }
@@ -869,6 +993,249 @@ pub fn estimate_send_impl(params_json: &str) -> Result<String, String> {
         json_escape(&rail),
         json_escape(privacy_level),
     ))
+}
+
+fn network_label(network: LedgerNetwork) -> &'static str {
+    match network {
+        LedgerNetwork::Mainnet => "mainnet",
+        LedgerNetwork::Testnet => "testnet",
+        LedgerNetwork::Signet => "signet",
+        LedgerNetwork::Regtest => "regtest",
+    }
+}
+
+fn asset_label(asset: u32) -> String {
+    if asset == 1 {
+        "MSC".to_string()
+    } else {
+        format!("property {asset}")
+    }
+}
+
+fn notes_kdf(seed: &[u8; 32], salt: &[u8; 16]) -> ([u8; 32], [u8; 32]) {
+    let mut pre = Vec::with_capacity(32 + 32 + 16);
+    pre.extend_from_slice(b"Mastercoin:WebPrivateNotes:v1:");
+    pre.extend_from_slice(seed);
+    pre.extend_from_slice(salt);
+    let master = sha3_256(&pre);
+    zeroize_bytes(&mut pre);
+    let mut enc_in = [0u8; 36];
+    enc_in[..32].copy_from_slice(&master);
+    enc_in[32..].copy_from_slice(b"ENC1");
+    let enc = sha3_256(&enc_in);
+    let mut mac_in = [0u8; 36];
+    mac_in[..32].copy_from_slice(&master);
+    mac_in[32..].copy_from_slice(b"MAC1");
+    let mac = sha3_256(&mac_in);
+    zeroize_bytes(&mut enc_in);
+    zeroize_bytes(&mut mac_in);
+    (enc, mac)
+}
+
+fn seal_notes_blob(seed: &[u8; 32], plaintext: &[u8], salt: [u8; 16]) -> Result<Vec<u8>, String> {
+    if plaintext.len() > MAX_NOTES_BLOB_BYTES {
+        return Err("notes record is too large".into());
+    }
+    let (mut enc_key, mut mac_key) = notes_kdf(seed, &salt);
+    let mut ks_in = [0u8; 48];
+    ks_in[..32].copy_from_slice(&enc_key);
+    ks_in[32..].copy_from_slice(&salt);
+    let mut keystream = shake256(&ks_in, plaintext.len());
+    let mut ct = vec![0u8; plaintext.len()];
+    for i in 0..plaintext.len() {
+        ct[i] = plaintext[i] ^ keystream[i];
+    }
+    let mut mac_buf = Vec::with_capacity(32 + 4 + 1 + 16 + ct.len());
+    mac_buf.extend_from_slice(&mac_key);
+    mac_buf.extend_from_slice(&NOTES_MAGIC);
+    mac_buf.push(NOTES_VERSION);
+    mac_buf.extend_from_slice(&salt);
+    mac_buf.extend_from_slice(&ct);
+    let mac = sha3_256(&mac_buf);
+    zeroize_bytes(&mut enc_key);
+    zeroize_bytes(&mut mac_key);
+    zeroize_bytes(&mut ks_in);
+    zeroize_bytes(&mut keystream);
+    zeroize_bytes(&mut mac_buf);
+    let mut out = Vec::with_capacity(4 + 1 + 16 + 32 + ct.len());
+    out.extend_from_slice(&NOTES_MAGIC);
+    out.push(NOTES_VERSION);
+    out.extend_from_slice(&salt);
+    out.extend_from_slice(&mac);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+fn open_notes_blob(seed: &[u8; 32], data: &[u8]) -> Result<String, String> {
+    if data.len() > MAX_NOTES_BLOB_BYTES + 53 {
+        return Err("encrypted notes exceed maximum size".into());
+    }
+    if data.len() < 4 + 1 + 16 + 32 {
+        return Err("encrypted notes too short".into());
+    }
+    if data[0..4] != NOTES_MAGIC {
+        return Err("invalid encrypted notes magic".into());
+    }
+    if data[4] != NOTES_VERSION {
+        return Err("unsupported encrypted notes version".into());
+    }
+    let salt: [u8; 16] = data[5..21].try_into().unwrap();
+    let mac_stored = &data[21..53];
+    let ct = &data[53..];
+    let (mut enc_key, mut mac_key) = notes_kdf(seed, &salt);
+    let mut mac_buf = Vec::with_capacity(32 + 4 + 1 + 16 + ct.len());
+    mac_buf.extend_from_slice(&mac_key);
+    mac_buf.extend_from_slice(&NOTES_MAGIC);
+    mac_buf.push(NOTES_VERSION);
+    mac_buf.extend_from_slice(&salt);
+    mac_buf.extend_from_slice(ct);
+    let mac_expected = sha3_256(&mac_buf);
+    let mac_ok = ct_eq_bytes(mac_stored, &mac_expected);
+    zeroize_bytes(&mut mac_key);
+    zeroize_bytes(&mut mac_buf);
+    if !mac_ok {
+        zeroize_bytes(&mut enc_key);
+        return Err("encrypted notes failed authentication".into());
+    }
+    let mut ks_in = [0u8; 48];
+    ks_in[..32].copy_from_slice(&enc_key);
+    ks_in[32..].copy_from_slice(&salt);
+    let mut keystream = shake256(&ks_in, ct.len());
+    let mut pt = vec![0u8; ct.len()];
+    for i in 0..ct.len() {
+        pt[i] = ct[i] ^ keystream[i];
+    }
+    zeroize_bytes(&mut enc_key);
+    zeroize_bytes(&mut ks_in);
+    zeroize_bytes(&mut keystream);
+    let text = String::from_utf8(pt).map_err(|_| "encrypted notes are not valid UTF-8".to_string())?;
+    Ok(text)
+}
+
+fn session_mut(handle: u32) -> Result<std::sync::MutexGuard<'static, BTreeMap<u32, WasmWalletSession>>, String> {
+    sessions()
+        .lock()
+        .map_err(|_| "WASM session lock poisoned".to_string())
+        .and_then(|g| {
+            if g.contains_key(&handle) {
+                Ok(g)
+            } else {
+                Err("invalid or locked wallet handle".to_string())
+            }
+        })
+}
+
+pub fn private_address_impl(handle: u32, network: &str) -> Result<String, String> {
+    let net = parse_network_for_view(network)?;
+    let mut guard = session_mut(handle)?;
+    let sess = guard.get_mut(&handle).unwrap();
+    if sess.private_view.network != net {
+        sess.private_view = PrivateViewState::from_seed(net, *sess.root_seed.as_bytes())?;
+    }
+    let addr = sess.private_view.private_address();
+    Ok(format!(
+        r#"{{"ok":true,"network":"{}","address":"{}"}}"#,
+        network_label(net),
+        json_escape(&addr)
+    ))
+}
+
+pub fn private_import_note_impl(params_json: &str) -> Result<String, String> {
+    let handle = json_opt_u64(params_json, "handle")?
+        .ok_or_else(|| "missing required 'handle'".to_string())? as u32;
+    let packet = json_opt_str(params_json, "packet")?
+        .ok_or_else(|| "missing required 'packet'".to_string())?;
+    let mut guard = session_mut(handle)?;
+    let sess = guard.get_mut(&handle).unwrap();
+    let outcome = sess.private_view.import_packet(&packet, true)?;
+    Ok(format!(
+        r#"{{"ok":true,"imported":{},"asset":{},"amount":{},"leaf":{},"wal_checked":{}}}"#,
+        outcome.imported, outcome.asset, outcome.amount, outcome.leaf, sess.private_view.wal_checked
+    ))
+}
+
+pub fn private_sync_wal_impl(params_json: &str) -> Result<String, String> {
+    let handle = json_opt_u64(params_json, "handle")?
+        .ok_or_else(|| "missing required 'handle'".to_string())? as u32;
+    let wal_hex = json_opt_str(params_json, "wal_hex")?;
+    let wal_text = json_opt_str(params_json, "wal")?;
+    let wal_bytes = if let Some(hx) = wal_hex.filter(|s| !s.trim().is_empty()) {
+        hex::decode(hx.trim()).map_err(|_| "wal_hex must be valid hex".to_string())?
+    } else if let Some(text) = wal_text {
+        text.into_bytes()
+    } else {
+        return Err("missing required 'wal' or 'wal_hex'".to_string());
+    };
+    let mut guard = session_mut(handle)?;
+    let sess = guard.get_mut(&handle).unwrap();
+    let summary = sess.private_view.sync_from_wal_file(&wal_bytes)?;
+    Ok(format!(
+        r#"{{"ok":true,"leaf_count":{},"unspent_notes":{},"newly_marked_spent":{},"exit_only_mode":{},"terminal_drain_mode":{},"wal_checked":true}}"#,
+        summary.leaf_count,
+        summary.unspent_notes,
+        summary.newly_marked_spent,
+        summary.exit_only_mode,
+        summary.terminal_drain_mode
+    ))
+}
+
+pub fn private_balance_impl(handle: u32) -> Result<String, String> {
+    let guard = session_mut(handle)?;
+    let sess = guard.get(&handle).unwrap();
+    let view = &sess.private_view;
+    let wal_checked = view.wal_checked;
+    let status = if wal_checked {
+        "checked_against_imported_wal"
+    } else {
+        "from_imported_notes_only"
+    };
+    let mut assets = String::from("[");
+    for (i, (asset, amount)) in view.unspent_by_asset().iter().enumerate() {
+        if i > 0 {
+            assets.push(',');
+        }
+        assets.push_str(&format!(
+            r#"{{"asset":{asset},"name":"{}","unspent_atomic":"{amount}","status":"{status}"}}"#,
+            json_escape(&asset_label(*asset))
+        ));
+    }
+    assets.push(']');
+    Ok(format!(
+        r#"{{"ok":true,"network":"{}","address":"{}","wal_checked":{wal_checked},"status":"{status}","note_count":{},"assets":{assets}}}"#,
+        network_label(view.network),
+        json_escape(&view.private_address()),
+        view.notes.len()
+    ))
+}
+
+pub fn private_notes_seal_impl(params_json: &str) -> Result<String, String> {
+    let handle = json_opt_u64(params_json, "handle")?
+        .ok_or_else(|| "missing required 'handle'".to_string())? as u32;
+    let salt_hex = json_opt_str(params_json, "salt_hex")?
+        .ok_or_else(|| "missing required 'salt_hex'".to_string())?;
+    let salt = parse_nonzero_hex_fixed::<16>(&salt_hex, "salt_hex")?;
+    let guard = session_mut(handle)?;
+    let sess = guard.get(&handle).unwrap();
+    let mut plaintext = sess.private_view.serialize_notes().into_bytes();
+    let blob = seal_notes_blob(sess.root_seed.as_bytes(), &plaintext, salt)?;
+    zeroize_bytes(&mut plaintext);
+    Ok(format!(
+        r#"{{"ok":true,"notes_base64":"{}"}}"#,
+        encode_base64(&blob)
+    ))
+}
+
+pub fn private_notes_open_impl(params_json: &str) -> Result<String, String> {
+    let handle = json_opt_u64(params_json, "handle")?
+        .ok_or_else(|| "missing required 'handle'".to_string())? as u32;
+    let blob_b64 = json_opt_str(params_json, "notes_base64")?
+        .ok_or_else(|| "missing required 'notes_base64'".to_string())?;
+    let raw = decode_base64(&blob_b64, MAX_NOTES_BLOB_BYTES + 53)?;
+    let mut guard = session_mut(handle)?;
+    let sess = guard.get_mut(&handle).unwrap();
+    let text = open_notes_blob(sess.root_seed.as_bytes(), &raw)?;
+    sess.private_view.restore_notes(&text)?;
+    Ok(r#"{"ok":true,"restored":true}"#.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -987,6 +1354,76 @@ pub extern "C" fn wasm_estimate_send(params_json: *const c_char) -> *mut c_char 
     wasm_guard(|| estimate_send_impl(read_c_str(params_json, "params_json")?))
 }
 
+/// Read-only rollover inspect. New export; does not overlap `wasm_verify_l1_anchor`.
+pub fn assess_address_exposure_impl(params_json: &str) -> Result<String, String> {
+    mastercoin_tx::assess_address_exposure_json(params_json)
+}
+
+/// Unsigned Send-All-then-BTC rollover plan + BIP-174 PSBT. New export.
+pub fn build_rollover_plan_impl(params_json: &str) -> Result<String, String> {
+    mastercoin_tx::build_rollover_plan_json(params_json)
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_assess_address_exposure(params_json: *const c_char) -> *mut c_char {
+    wasm_guard(|| assess_address_exposure_impl(read_c_str(params_json, "params_json")?))
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_build_rollover_plan(params_json: *const c_char) -> *mut c_char {
+    wasm_guard(|| build_rollover_plan_impl(read_c_str(params_json, "params_json")?))
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_verify_l1_anchor(params_json: *const c_char) -> *mut c_char {
+    wasm_guard(|| l1_anchor_verify::verify_l1_anchor_impl(read_c_str(params_json, "params_json")?))
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_private_address(handle: u32, network: *const c_char) -> *mut c_char {
+    wasm_guard(|| private_address_impl(handle, read_c_str(network, "network")?))
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_private_import_note(params_json: *const c_char) -> *mut c_char {
+    wasm_guard(|| private_import_note_impl(read_c_str(params_json, "params_json")?))
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_private_sync_wal(params_json: *const c_char) -> *mut c_char {
+    wasm_guard(|| private_sync_wal_impl(read_c_str(params_json, "params_json")?))
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_private_balance(handle: u32) -> *mut c_char {
+    wasm_guard(|| private_balance_impl(handle))
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_private_notes_seal(params_json: *const c_char) -> *mut c_char {
+    wasm_guard(|| private_notes_seal_impl(read_c_str(params_json, "params_json")?))
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_private_notes_open(params_json: *const c_char) -> *mut c_char {
+    wasm_guard(|| private_notes_open_impl(read_c_str(params_json, "params_json")?))
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_signet_build_send(params_json: *const c_char) -> *mut c_char {
+    wasm_guard(|| signet_send::signet_build_send_impl(read_c_str(params_json, "params_json")?))
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_signet_sign_send(params_json: *const c_char) -> *mut c_char {
+    wasm_guard(|| signet_send::signet_sign_send_impl(read_c_str(params_json, "params_json")?))
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_signet_wallet_addresses(params_json: *const c_char) -> *mut c_char {
+    wasm_guard(|| signet_send::signet_wallet_addresses_impl(read_c_str(params_json, "params_json")?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1101,6 +1538,185 @@ mod tests {
             "tampered shielded address must be rejected"
         );
         let _ = wallet_lock_impl(handle);
+    }
+
+    #[test]
+    fn payment_uri_build_preserves_canonical_stark_private_network() {
+        let addr = "smsc1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9swf7tvu";
+        let uri = build_payment_uri_impl(&format!(
+            r#"{{"recipient":"{addr}","asset_id":1,"amount_atomic":100000000}}"#
+        ))
+        .expect("canonical Signet StarkPrivate URI");
+        assert!(uri.contains(&format!("mastercoin:{addr}")), "uri: {uri}");
+        let parsed = MastercoinPaymentUri::parse(&format!("mastercoin:{addr}")).unwrap();
+        assert_eq!(
+            parsed.recipient_kind,
+            mastercoin_wire::RecipientKind::StarkPrivate
+        );
+        assert_eq!(parsed.network, mastercoin_wire::UriNetwork::Signet);
+        let val = validate_address_impl(addr).unwrap();
+        assert!(val.contains("\"ok\":true"), "val: {val}");
+        assert!(val.contains("\"valid\":true"), "val: {val}");
+        assert!(
+            val.contains("\"kind\":\"unified_private_v0\""),
+            "val: {val}"
+        );
+        assert!(val.contains("\"network\":\"signet\""), "val: {val}");
+        assert!(
+            val.contains("\"recommended_rail\":\"stark_private\""),
+            "val: {val}"
+        );
+        assert!(val.contains("\"private\":true"), "val: {val}");
+    }
+
+    #[test]
+    fn unified_private_v0_v1_vectors_validate_and_preserve_in_payment_uri() {
+        // Canonical vectors from UNIFIED-MSC1-ADDRESS-SPEC.md section 6.1.
+        let vectors: [(&str, &str, &str, mastercoin_wire::UriNetwork); 8] = [
+            (
+                "msc1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9srhmfr6",
+                "unified_private_v0",
+                "mainnet",
+                mastercoin_wire::UriNetwork::Mainnet,
+            ),
+            (
+                "smsc1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9swf7tvu",
+                "unified_private_v0",
+                "signet",
+                mastercoin_wire::UriNetwork::Signet,
+            ),
+            (
+                "tmsc1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9sgclhu0",
+                "unified_private_v0",
+                "testnet",
+                mastercoin_wire::UriNetwork::Testnet,
+            ),
+            (
+                "rmsc1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9sjpr0e8",
+                "unified_private_v0",
+                "regtest",
+                mastercoin_wire::UriNetwork::Regtest,
+            ),
+            (
+                "msc1qyqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9sqgszyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jctfw9ul680km",
+                "unified_private_v1",
+                "mainnet",
+                mastercoin_wire::UriNetwork::Mainnet,
+            ),
+            (
+                "smsc1qyqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9sqgszyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jctfw9u0hpdln",
+                "unified_private_v1",
+                "signet",
+                mastercoin_wire::UriNetwork::Signet,
+            ),
+            (
+                "tmsc1qyqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9sqgszyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jctfw9ue4ujr3",
+                "unified_private_v1",
+                "testnet",
+                mastercoin_wire::UriNetwork::Testnet,
+            ),
+            (
+                "rmsc1qyqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9sqgszyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jctfw9uxyc8mq",
+                "unified_private_v1",
+                "regtest",
+                mastercoin_wire::UriNetwork::Regtest,
+            ),
+        ];
+        for (addr, kind, network, uri_network) in vectors {
+            let val = validate_address_impl(addr).unwrap();
+            assert!(val.contains("\"ok\":true"), "{addr} val: {val}");
+            assert!(val.contains("\"valid\":true"), "{addr} val: {val}");
+            assert!(
+                val.contains(&format!("\"kind\":\"{kind}\"")),
+                "{addr} val: {val}"
+            );
+            assert!(
+                val.contains(&format!("\"network\":\"{network}\"")),
+                "{addr} val: {val}"
+            );
+            assert!(
+                val.contains("\"recommended_rail\":\"stark_private\""),
+                "{addr} val: {val}"
+            );
+            assert!(val.contains("\"private\":true"), "{addr} val: {val}");
+
+            let uri = build_payment_uri_impl(&format!(
+                r#"{{"recipient":"{addr}","asset_id":1,"amount_atomic":100000000}}"#
+            ))
+            .unwrap_or_else(|e| panic!("payment URI for {addr}: {e}"));
+            assert!(
+                uri.contains(&format!("mastercoin:{addr}")),
+                "{addr} uri: {uri}"
+            );
+            let parsed = MastercoinPaymentUri::parse(&format!("mastercoin:{addr}")).unwrap();
+            assert_eq!(parsed.recipient, addr, "{addr}");
+            assert_eq!(
+                parsed.recipient_kind,
+                mastercoin_wire::RecipientKind::StarkPrivate,
+                "{addr}"
+            );
+            assert_eq!(parsed.network, uri_network, "{addr}");
+        }
+    }
+
+    #[test]
+    fn unified_private_adversarial_vectors_are_refused() {
+        // Adversarial vectors from UNIFIED-MSC1-ADDRESS-SPEC.md section 6.2:
+        // bad checksum, plain Bech32, truncated/trailing payloads, and the
+        // retired mscp1/smscp1/tmscp1/rmscp1/mscq1 prefixes.
+        let refused = [
+            // ADV_BAD_CHECKSUM
+            "msc1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9srhmfrq",
+            // ADV_PLAIN_BECH32
+            "msc1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9sktt9xc",
+            // ADV_V0_TRUNCATED_32B
+            "smsc1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqqq54qyxv",
+            // ADV_V0_TRAILING_34B
+            "msc1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9sqqrh2ljw",
+            // ADV_V1_TRUNCATED_65B
+            "msc1qyqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9sqgszyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jctfwr5h608",
+            // ADV_V1_TRAILING_67B
+            "msc1qyqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9sqgszyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jctfw9uqqraar9p",
+            // ADV_LEGACY_HRP_MSCP / SMSCP / TMSCP / RMSCP / MSCQ
+            "mscp1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9s4tsk07",
+            "smscp1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9s8ymq8z",
+            "tmscp1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9s22y4g4",
+            "rmscp1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9stx38ck",
+            "mscq1qyqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9sqgszyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jctfw9uzy3yv0",
+        ];
+        for addr in refused {
+            let val = validate_address_impl(addr).unwrap();
+            assert!(val.contains("\"valid\":false"), "{addr} val: {val}");
+            assert!(
+                !val.contains("unified_private_v0"),
+                "{addr} val: {val}"
+            );
+            assert!(
+                !val.contains("unified_private_v1"),
+                "{addr} val: {val}"
+            );
+            assert!(
+                build_payment_uri_impl(&format!(r#"{{"recipient":"{addr}"}}"#)).is_err(),
+                "payment URI must refuse {addr}"
+            );
+        }
+
+        // ADV_POOL_HRP_REJECTED: the internal mscpool1 vector must never be
+        // classified as a unified private receiver, and URI building refuses it.
+        let pool = "mscpool1qqqqqqqtqqqqq9sqqqqzzqqqqqkqqqqqxuqqqqzzqqqqqngqqqq9swgpkk9";
+        let val = validate_address_impl(pool).unwrap();
+        assert!(
+            !val.contains("unified_private_v0"),
+            "pool val: {val}"
+        );
+        assert!(
+            !val.contains("unified_private_v1"),
+            "pool val: {val}"
+        );
+        assert!(
+            build_payment_uri_impl(&format!(r#"{{"recipient":"{pool}"}}"#)).is_err(),
+            "payment URI must refuse internal mscpool1 vector"
+        );
     }
 
     #[test]
@@ -1251,6 +1867,15 @@ mod tests {
     }
 
     #[test]
+    fn wasm_verify_l1_anchor_c_abi_roundtrip_and_free() {
+        let out = call_wasm_str("{", wasm_verify_l1_anchor);
+        assert!(out.contains("\"valid\":false"), "out: {out}");
+        assert!(out.contains("\"error\":"), "out: {out}");
+        let ver = take(wasm_version());
+        assert!(ver.contains("l1_dcan_salted_inclusion"), "ver: {ver}");
+    }
+
+    #[test]
     fn free_string_survives_host_zeroing_buffer_first() {
         // Regression for the live wallet.mastercoin.org panic: the old JS
         // `_readAndFree` zeroed the returned string in linear memory BEFORE
@@ -1360,5 +1985,160 @@ mod tests {
         )
         .is_err());
         assert!(estimate_send_impl(r#"{"rail":"public_l1","fee_rate_sat_vb":0}"#).is_err());
+    }
+
+    #[test]
+    fn signet_private_view_derives_smsc1_and_rejects_foreign_packets() {
+        let req = format!(
+            r#"{{"passphrase":"strong-browser-pass","entropy_hex":"{}","salt_hex":"{}","kdf_rounds":1000}}"#,
+            "42".repeat(32),
+            "11".repeat(16)
+        );
+        let created = wallet_create_impl(&req).expect("create wallet");
+        let handle = json_u64(&created, "handle").unwrap() as u32;
+        let addr = private_address_impl(handle, "signet").expect("smsc1");
+        let smsc1 = json_str(&addr, "address").unwrap();
+        assert!(smsc1.starts_with("smsc1"), "{smsc1}");
+        assert_eq!(smsc1.len(), 64);
+        assert!(private_address_impl(handle, "mainnet").is_err());
+
+        let other_req = format!(
+            r#"{{"passphrase":"strong-browser-pass","entropy_hex":"{}","salt_hex":"{}","kdf_rounds":1000}}"#,
+            "43".repeat(32),
+            "11".repeat(16)
+        );
+        let other = wallet_create_impl(&other_req).expect("other wallet");
+        let other_handle = json_u64(&other, "handle").unwrap() as u32;
+        let other_addr = json_str(
+            &private_address_impl(other_handle, "signet").unwrap(),
+            "address",
+        )
+        .unwrap();
+        assert_ne!(other_addr, smsc1);
+
+        let bal = private_balance_impl(handle).unwrap();
+        assert!(bal.contains("\"status\":\"from_imported_notes_only\""), "{bal}");
+        assert!(bal.contains("\"wal_checked\":false"), "{bal}");
+        assert!(!bal.contains("\"verified\""), "{bal}");
+
+        let bad = private_import_note_impl(&format!(
+            r#"{{"handle":{handle},"packet":"version=1\nnetwork=2\nasset=1\namount=1\nsalt={}\ncommitment={}\nleaf={}\n"}}"#,
+            "11".repeat(32),
+            "22".repeat(32),
+            "22".repeat(32)
+        ));
+        assert!(bad.is_err(), "tampered/foreign packet must fail: {bad:?}");
+
+        let sealed = private_notes_seal_impl(&format!(
+            r#"{{"handle":{handle},"salt_hex":"{}"}}"#,
+            "33".repeat(16)
+        ))
+        .unwrap();
+        let notes_b64 = json_str(&sealed, "notes_base64").unwrap();
+        private_notes_open_impl(&format!(
+            r#"{{"handle":{handle},"notes_base64":"{notes_b64}"}}"#
+        ))
+        .unwrap();
+        let restored = private_balance_impl(handle).unwrap();
+        assert!(
+            restored.contains("\"wal_checked\":false"),
+            "restored notes must not be trusted as WAL-checked: {restored}"
+        );
+        assert!(
+            restored.contains("\"status\":\"from_imported_notes_only\""),
+            "{restored}"
+        );
+
+        let _ = wallet_lock_impl(handle);
+        let _ = wallet_lock_impl(other_handle);
+    }
+
+    #[test]
+    fn wasm_rollover_inspect_plan_and_secret_reject() {
+        let src = {
+            let sk = mastercoin_tx::crypto::SecretKey::from_bytes([0x42; 32], Network::Mainnet).unwrap();
+            Address::p2pkh_from_pubkey(&sk.compressed_pubkey(), Network::Mainnet).encode()
+        };
+        let dst = {
+            let sk = mastercoin_tx::crypto::SecretKey::from_bytes([0x43; 32], Network::Mainnet).unwrap();
+            Address::p2pkh_from_pubkey(&sk.compressed_pubkey(), Network::Mainnet).encode()
+        };
+        let source = Address::parse(&src).unwrap();
+        let prev = mastercoin_wire::tx::Transaction {
+            version: 1,
+            inputs: vec![mastercoin_wire::tx::TxIn {
+                previous_output: mastercoin_wire::tx::OutPoint {
+                    txid: [0x11; 32],
+                    vout: 0xffff_ffff,
+                },
+                script_sig: vec![0x11],
+                sequence: mastercoin_wire::tx::DEFAULT_SEQUENCE,
+                witness: Vec::new(),
+            }],
+            outputs: vec![mastercoin_wire::tx::TxOut {
+                value: 500_000,
+                script_pubkey: source.script_pubkey(),
+            }],
+            lock_time: 0,
+        };
+        let prev_txid = prev.txid_hex();
+        let prev_hex = mastercoin_wire::hex::encode(&prev.serialize_legacy());
+        let inspect = format!(
+            r#"{{"address":"{src}","spent_from":true,"utxos":[{{"txid":"{prev_txid}","vout":0,"sats":500000}}],"properties":[{{"property_id":1,"balance":1000}}]}}"#
+        );
+        let report = call_wasm_str(&inspect, wasm_assess_address_exposure);
+        assert!(report.contains("\"ok\":true"), "{report}");
+        assert!(report.contains("\"pubkey_exposed\":true"), "{report}");
+        assert!(report.contains("\"legacy_p2pkh\":true"), "{report}");
+
+        let secret = format!(r#"{{"address":"{src}","wif":"not-a-real-wif","utxos":[]}}"#);
+        let rejected = call_wasm_str(&secret, wasm_assess_address_exposure);
+        assert!(rejected.contains("\"ok\":false"), "{rejected}");
+        assert!(rejected.contains("secret field"), "{rejected}");
+
+        let plan_req = format!(
+            r#"{{"address":"{src}","spent_from":true,"utxos":[{{"txid":"{prev_txid}","vout":0,"sats":500000,"prev_tx_hex":"{prev_hex}"}}],"properties":[{{"property_id":1,"balance":1000}},{{"property_id":31,"balance":9}}],"l1_destination":"{dst}","order":"send_all_then_btc"}}"#
+        );
+        let plan = call_wasm_str(&plan_req, wasm_build_rollover_plan);
+        assert!(plan.contains("\"ok\":true"), "{plan}");
+        assert!(plan.contains("send_all_ecosystem_1"), "{plan}");
+        assert!(plan.contains("btc_sweep"), "{plan}");
+        assert!(plan.contains("cHNidP8"), "{plan}");
+
+        let trap = format!(
+            r#"{{"address":"{src}","utxos":[{{"txid":"{prev_txid}","vout":0,"sats":500000,"prev_tx_hex":"{prev_hex}"}}],"properties":[{{"property_id":1,"balance":1}}],"l1_destination":"{dst}","order":"btc_first"}}"#
+        );
+        let trap_out = call_wasm_str(&trap, wasm_build_rollover_plan);
+        assert!(trap_out.contains("\"ok\":false"), "{trap_out}");
+        assert!(trap_out.contains("BTC-before-MSC"), "{trap_out}");
+
+        let frozen = format!(
+            r#"{{"address":"{src}","utxos":[{{"txid":"{prev_txid}","vout":0,"sats":500000,"prev_tx_hex":"{prev_hex}"}}],"properties":[{{"property_id":1,"balance":1,"frozen":true}}],"l1_destination":"{dst}"}}"#
+        );
+        let frozen_out = call_wasm_str(&frozen, wasm_build_rollover_plan);
+        assert!(frozen_out.contains("\"ok\":false"), "{frozen_out}");
+        assert!(frozen_out.contains("frozen"), "{frozen_out}");
+
+        let wif = "KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn";
+        let spk = mastercoin_wire::hex::encode(&source.script_pubkey());
+        for (field, value) in [
+            ("script_hex", wif),
+            ("redeem_script_hex", wif),
+            ("prev_tx_hex", wif),
+            ("script_hex", &format!(" {spk} ")),
+            ("prev_tx_hex", &format!(" {prev_hex} ")),
+        ] {
+            let inspect_bad = format!(
+                r#"{{"address":"{src}","utxos":[{{"txid":"{prev_txid}","vout":0,"sats":500000,"{field}":"{value}"}}]}}"#
+            );
+            let inspect_out = call_wasm_str(&inspect_bad, wasm_assess_address_exposure);
+            assert!(inspect_out.contains("\"ok\":false"), "{field}={value}: {inspect_out}");
+
+            let plan_bad = format!(
+                r#"{{"address":"{src}","utxos":[{{"txid":"{prev_txid}","vout":0,"sats":500000,"prev_tx_hex":"{prev_hex}","{field}":"{value}"}}],"l1_destination":"{dst}"}}"#
+            );
+            let plan_out = call_wasm_str(&plan_bad, wasm_build_rollover_plan);
+            assert!(plan_out.contains("\"ok\":false"), "{field}={value}: {plan_out}");
+        }
     }
 }

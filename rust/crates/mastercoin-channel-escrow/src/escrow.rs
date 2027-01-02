@@ -83,6 +83,18 @@ impl RulingOutcome {
     }
 }
 
+/// Settlement builds a BTC-only PSBT, so token locks are refused on every
+/// network until Omni token settlement is implemented.
+fn refuse_token_lock(property_id: u32) -> Result<()> {
+    if property_id != 0 {
+        return Err(ChannelEscrowError::Policy(
+            "token locks (property_id != 0) are not supported until Omni token settlement is implemented; settlement currently builds a BTC-only PSBT"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Immutable trade terms. Contains public keys and payout scripts only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChannelEscrowTerms {
@@ -127,6 +139,7 @@ impl ChannelEscrowTerms {
     }
 
     pub fn validate(&self) -> Result<TaprootEscrowLock> {
+        refuse_token_lock(self.property_id)?;
         if self.amount_atomic == 0 || self.amount_atomic > MAX_INT_8_BYTES {
             return Err(ChannelEscrowError::InvalidAmount);
         }
@@ -420,12 +433,11 @@ impl ChannelEscrow {
         self.state = next;
     }
 
-    /// Omni mainnet Class C cannot credit native P2TR recipients.
+    /// Token locks are refused on every network until Omni token
+    /// settlement is implemented; settlement is BTC-only today. This also
+    /// covers the former mainnet-only P2TR token refusal.
     pub fn ensure_funding_script_allowed(&self) -> Result<()> {
-        if self.terms.network == Network::Mainnet && self.terms.property_id > 0 {
-            return Err(ChannelEscrowError::OmniMainnetTaprootRefused);
-        }
-        Ok(())
+        refuse_token_lock(self.terms.property_id)
     }
 
     pub fn mark_funded(
@@ -583,6 +595,7 @@ impl ChannelEscrow {
         recipient_value_sats: u64,
         leaf: TapLeafKind,
     ) -> Result<UnsignedEscrowPsbt> {
+        refuse_token_lock(self.terms.property_id)?;
         let expected_recipient = match (self.state, leaf) {
             (ChannelEscrowState::MilestonePending, TapLeafKind::HappyPath)
                 if recipient_script == self.terms.seller_payout_spk =>

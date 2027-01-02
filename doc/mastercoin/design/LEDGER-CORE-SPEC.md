@@ -1,5 +1,16 @@
 # LEDGER-CORE-SPEC — frictionless transfer ledger (FROZEN, Slice A v2)
 
+> **TL;DR — Spec at a Glance**
+>
+> | Field | Summary |
+> |---|---|
+> | **Purpose** | Freezes the minimal account-model transfer ledger contract (`ONE LedgerState`, `ONE apply_transition` boundary, atomic WAL, and pre-committed unilateral L1 force-exit) as the acceptance specification for `mastercoin-ledger-core`. |
+> | **Status** | Frozen Slice A v2 spec with Slice B implemented in Rust (`mastercoin-ledger-core`, passing attack suite); not wired into the production daemon and not activated on mainnet. |
+> | **Activation / Gate** | `NEVER_ACTIVATED_BLOCK` (`i32::MAX` in `mastercoin-ledger-core`; zero L1 consensus changes in Slice A/B; private batch hook reserves `FEATURE_PRIVATE_BATCH = 27`). |
+> | **Wire / Surface** | `"MCL1"` network-bound signed transitions, `"MCL1STATE1"` / `"MCL1STATE2"` canonical state commitments, spec-allocated WAL tags, and hash-by-default epoch anchors. |
+> | **Code Entrypoints** | [`rust/crates/mastercoin-ledger-core/src/state.rs`](../../../rust/crates/mastercoin-ledger-core/src/state.rs), [`rust/crates/mastercoin-ledger-core/src/wal.rs`](../../../rust/crates/mastercoin-ledger-core/src/wal.rs), [`rust/crates/mastercoin-ledger-core/src/commitment.rs`](../../../rust/crates/mastercoin-ledger-core/src/commitment.rs), [`rust/crates/mastercoin-ledger-core/tests/attack_suite.rs`](../../../rust/crates/mastercoin-ledger-core/tests/attack_suite.rs) |
+> | **Read Next** | [LEDGER-SLICE-B-NOTES.md](LEDGER-SLICE-B-NOTES.md), [../STARK-PRIVATE-TRANSFER-SPEC.md](../STARK-PRIVATE-TRANSFER-SPEC.md) |
+
 **Status:** Frozen spec, Slice A (20 Dec 2026, Muse dispatch; Antony ruling
 22:24 ET rescoping the rebuild: a frictionless transfer ledger now, the
 shielded pool deferred to a later admission gate of its own). This document
@@ -439,10 +450,34 @@ anchors are the cross-check against rewritten history).
 | `0x07` | *(reserved, never emitted, never reused — the v1 standalone pre-commitment record superseded by `0x01` inline before any WAL was persisted; replay reports `WalUnknownTag(0x07)`)* | — |
 | `0x08` | `L1ExitImported` | exit_id, account, asset, amount, l1_destination, l1_height |
 
+> **Compatibility note — #872 pre-deployment reset.** PR #872
+> redefined the `PrivateUnshieldSettled` WAL record (tag `0x0a`, which
+> now carries the 64-byte nullifier pair), extended the WOTS pin
+> snapshot with a 32-byte checksum trailer (`mastercoin-wire`), and
+> bound the tree height into `HashMerkle` leaf-key derivation, so
+> roots derived from an existing seed change. State written before
+> #872 is refused on restore. This is an accepted pre-deployment reset
+> with no migration: discard and regenerate any test state or pinned
+> roots from before #872. After deployment, persisted-format changes
+> need a new tag or version.
+
 ## 8. Epoch anchor and data availability (R4, hash-by-default)
 
-Each active epoch settles behind ONE L1 anchor (~170 vB class) committing
-`(epoch, state_commitment, payload_commitment)`. The anchor commits hashes
+Each active epoch settles behind ONE L1 anchor committing
+`(epoch, state_commitment, payload_commitment)`. **Slice C pinning
+(29 Dec 2026; size amended 30 Dec 2026 per red-team B-5): the
+carrier measures in the pinned set {195, 196} vB (196 = pinned
+maximum), merged-root form — no floating size outside the pair,
+which is exactly the 70–72-byte DER witness variance.** The
+OP_RETURN payload is fixed-width `"MCLA" || epoch(u64 BE) ||
+merged_root(32)` (44 bytes) with `merged_root = SHA256("MCLA" ||
+state_commitment || payload_commitment)`; the carrier template
+is 1× P2WPKH input + OP_RETURN + P2WPKH change + a funded
+P2WPKH CPFP output (330 sats; a zero-value BIP-433 P2A output is
+dust-rejected on the Core 24.1 daemon)
+(`mastercoin_ledger_core::daemon::{anchor_carrier_vbytes,
+ANCHOR_CARRIER_PINNED_VBYTES, ANCHOR_CARRIER_VBYTES_ALLOWED}`,
+recomputed from BIP-141 weight arithmetic and pinned by test). The anchor commits hashes
 only; the epoch's ordered transition payloads are published off-chain,
 batched per epoch, under `payload_commitment`. If payloads are observed
 withheld, `payload_status` reports `WithheldEscalated` — the escalation path
@@ -478,6 +513,35 @@ slice, and any future activation sits at `NEVER_ACTIVATED_BLOCK` until a
 maintainer sets a height in a separate, explicit change. The constant
 ships in code as `mastercoin_ledger_core::NEVER_ACTIVATED_BLOCK: i32 = i32::MAX`,
 mirroring `mastercore::NEVER_ACTIVATED_BLOCK` in `src/omnicore/rules.h`.
+
+**Slice C amendment (29 Dec 2026, daemon wiring; see
+`LEDGER-SLICE-C-NOTES.md`):** the crate is now wired for daemon use
+through `src/daemon.rs` + `mastercoin-consensus-ffi` `mcl_*` reads,
+still inert on mainnet/testnet: `LedgerActivation::for_network`
+returns `NEVER_ACTIVATED_BLOCK` there and height 0 on signet/regtest,
+and every daemon-submitted transition passes the gate. Ledger state
+derives only from *confirmed* epoch anchors; competing anchors
+resolve first-valid by `(block_height, tx_index)` (FP-4), and a
+pre-confirmation RBF/reorg of a carrier never touches ledger state
+(a confirmed-anchor reorg pairs with the frozen `UnwindEpoch`).
+Anyone-can-relay uses `SIGHASH_ALL|ANYONECANPAY` envelopes whose
+holder prevout binding is authorized by a holder signature over
+`"MCL1RELAY1" || signing_bytes || signature || holder_prevout ||
+sighash_type` (30 Dec 2026, B-4; the signed-payload content
+digest alone is unkeyed and authenticates nothing). Sponsor
+Mode 2 attribution (`mastercoin-sponsor::mode2`) feeds the epoch
+`payload_commitment` through the two-branch single encoding
+`SHA256("MCL1PAY1" || network(1) || epoch(8 BE) ||
+transitions_root || sponsor_commitment)` (unsponsored branch:
+zero sponsor commitment), honouring FP-1/FP-2/FP-3 with a
+dual-key `SponsorAttributionV1`; dedications appear on-ledger
+only, as a hash. WAL handling at the daemon layer is crash-safe
+(sequential fsync'd appends plus an fsync'd `<wal>.ckpt`
+committed-length checkpoint; recovery truncates only an
+incomplete torn tail past the checkpoint and fails closed —
+truncating nothing — on any corrupted committed frame, 30 Dec
+2026, B-1) — the frozen core `replay*` semantics (I11) are
+unchanged.
 
 ## 11. Slice A acceptance contract
 

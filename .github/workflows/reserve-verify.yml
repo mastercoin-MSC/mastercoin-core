@@ -1,0 +1,33 @@
+# Reserve-verify offline tests (stdlib Python, synthetic fixtures, no network reads).
+name: Reserve Verify
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "contrib/mastercoin/reserve-verify/**"
+      - ".github/workflows/reserve-verify.yml"
+  pull_request:
+    paths:
+      - "contrib/mastercoin/reserve-verify/**"
+      - ".github/workflows/reserve-verify.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  reserve-verify-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Offline unit and negative tests
+        run: python3 -m unittest discover -s contrib/mastercoin/reserve-verify -p 'test_*.py' -v
