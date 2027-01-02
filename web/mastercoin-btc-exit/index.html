@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <meta name="theme-color" content="#063b52" />
+  <meta name="referrer" content="no-referrer" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'" />
+  <title>Mastercoin Signet BTC Shield &amp; Emergency Exit Lab</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-row">
+      <div class="brand">
+        <span class="brand-badge" aria-hidden="true">M</span>
+        <div>
+          <div class="brand-title">Mastercoin BTC Exit Lab</div>
+          <div class="brand-sub">Signet-Only &middot; Milestone #1216</div>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <span class="pill pill-warn">Signet Only &middot; No Mainnet</span>
+        <button type="button" class="btn btn-ghost" id="btn-theme" aria-label="Toggle color theme">Theme</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container main-stack">
+    <section class="hero">
+      <p class="eyebrow">Self-Sovereign Verification &middot; Ruling 5</p>
+      <h1>Shield BTC privately. Prove you can exit to <em>any</em> address alone.</h1>
+      <p class="lede">
+        Every shielded BTC vault is a client-verified P2WSH script where your key is required on both spend paths.
+        Test vault generation, Ruling-5 script disassembly, honest 2-state finality, and quorum-death recovery
+        to any external <code>tb1q...</code> or <code>tb1p...</code> address — offline in your browser, with zero server calls.
+      </p>
+      <div class="hero-links">
+        <a class="doc-pill" href="https://github.com/mastercoin-MSC/mastercoin-core/issues/1216" target="_blank" rel="noopener noreferrer">Milestone #1216 &#8599;</a>
+        <a class="doc-pill" href="https://signet.mastercoin.org/" target="_blank" rel="noopener noreferrer">Signet Verifier &#8599;</a>
+        <a class="doc-pill" href="https://faucet.mastercoin.org/" target="_blank" rel="noopener noreferrer">Signet Faucet &#8599;</a>
+        <a class="doc-pill" href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/design/FORCE-EXIT.md" target="_blank" rel="noopener noreferrer">FORCE-EXIT.md &#8599;</a>
+      </div>
+    </section>
+
+    <section class="sheet" id="sec-shield">
+      <div class="sheet-head">
+        <h2>1. Shield BTC &amp; Verify Your Vault Script</h2>
+        <span class="pill pill-ok" id="ruling5-badge">Auditing&hellip;</span>
+      </div>
+      <div class="sheet-body grid-2">
+        <div class="form-stack">
+          <label>Demo Signet seed (64 hex chars — synthetic test keys only!)
+            <input type="text" id="input-seed" class="mono" spellcheck="false" autocomplete="off" />
+          </label>
+          <div class="grid-3">
+            <label>Vault index
+              <input type="number" id="input-index" min="0" max="100000" value="0" />
+            </label>
+            <label>Denomination
+              <select id="input-denom">
+                <option value="10000">10,000 sats (0.0001 BTC)</option>
+                <option value="100000" selected>100,000 sats (0.001 BTC)</option>
+                <option value="1000000">1,000,000 sats (0.01 BTC)</option>
+                <option value="10000000">10,000,000 sats (0.1 BTC)</option>
+              </select>
+            </label>
+            <label>Funding height
+              <input type="number" id="input-height" min="17" max="499999000" value="337812" />
+            </label>
+          </div>
+          <label>Rehearsal CLTV delay (blocks — Signet default 6 &approx; 1h; mainnet stays immutable at 26,208 &approx; 6m)
+            <input type="number" id="input-cltv-delay" min="1" max="26208" value="6" />
+          </label>
+          <div class="btn-row">
+            <button type="button" class="btn btn-primary" id="btn-rebuild">Verify &amp; Rebuild Vault</button>
+            <button type="button" class="btn btn-ghost" id="btn-tamper-demo">Test Tamper Rejection</button>
+          </div>
+          <div id="vault-error" class="alert alert-err hidden" role="alert"></div>
+        </div>
+        <div class="output-stack">
+          <div class="kv">
+            <div class="kv-label">Signet P2WSH Vault Address</div>
+            <div class="kv-val mono break-all" id="out-p2wsh">&mdash;</div>
+          </div>
+          <div class="kv-row">
+            <div class="kv">
+              <div class="kv-label">CLTV Unlock Height</div>
+              <div class="kv-val mono" id="out-cltv">&mdash;</div>
+            </div>
+            <div class="kv">
+              <div class="kv-label">witnessScript Bytes</div>
+              <div class="kv-val mono" id="out-ws-len">&mdash;</div>
+            </div>
+          </div>
+          <div class="kv">
+            <div class="kv-label">Ruling-5 Opcode Audit</div>
+            <ul id="out-audit-checks" class="check-list"></ul>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="sheet" id="sec-finality">
+      <div class="sheet-head">
+        <h2>2. Cheap Private Transfers &amp; Honest 2-State Finality</h2>
+        <span class="pill pill-brand">Shape C #1151 + Mode 2 Sponsor</span>
+      </div>
+      <div class="sheet-body">
+        <div class="toggle-bar" role="group" aria-label="Balance finality state">
+          <button type="button" class="toggle-btn active" id="btn-state-pending">Shielded (Pending Rotation)</button>
+          <button type="button" class="toggle-btn" id="btn-state-vault">Vault-Backed (Exit Ready)</button>
+        </div>
+        <div id="finality-card" class="finality-card"></div>
+        <div class="mini-grid">
+          <div class="mini-card">
+            <h3>Fixed Denominations</h3>
+            <p><code>10k</code>, <code>100k</code>, <code>1M</code>, and <code>10M</code> sats break L1 amount-correlation links between deposits and exits.</p>
+          </div>
+          <div class="mini-card">
+            <h3>Batched Epoch Roots</h3>
+            <p>Private transfers amortize inside Plonky3 STARK epochs (<code>P3A4</code> recursion #1201/#1205) rather than one L1 tx per payment.</p>
+          </div>
+          <div class="mini-card">
+            <h3>Mode 2 Sponsor (FP-1)</h3>
+            <p>Sponsors pay L1 anchor fees strictly from their own UTXOs — never holder prevouts — driving user transfer fees toward zero.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="sheet" id="sec-exit">
+      <div class="sheet-head">
+        <h2>3. Simulate Quorum Death &rarr; Exit to ANY Address</h2>
+        <span class="pill pill-err" id="quorum-status-pill">Operators: Dead (Simulated)</span>
+      </div>
+      <div class="sheet-body grid-2">
+        <div class="form-stack">
+          <label>ANY Destination Signet Address (<code>tb1q...</code> P2WPKH/P2WSH or <code>tb1p...</code> Taproot)
+            <input type="text" id="input-dest" class="mono" value="tb1qdf3mjfsy9z2rjdn3p3szrcfwjg5w2k3ctxjxst" spellcheck="false" autocomplete="off" />
+          </label>
+          <div class="grid-2">
+            <label>Initial fee rate (sat/vB)
+              <input type="number" id="input-fee-rate" min="1" max="500" value="1" />
+            </label>
+            <label>BIP-125 RBF bump (sat/vB)
+              <input type="number" id="input-rbf-rate" min="2" max="500" value="4" />
+            </label>
+          </div>
+          <div class="alert alert-warn">
+            <strong>Honest caveat:</strong> Mainnet addresses (<code>bc1...</code>, <code>1...</code>, <code>3...</code>) are refused here.
+            Direct-to-vault peg-ins and rotated vaults can exit immediately after CLTV with zero operators.
+          </div>
+          <div id="exit-error" class="alert alert-err hidden" role="alert"></div>
+        </div>
+        <div class="output-stack">
+          <div class="kv-row">
+            <div class="kv">
+              <div class="kv-label">Initial Exit Payout</div>
+              <div class="kv-val mono" id="out-init-payout">&mdash;</div>
+            </div>
+            <div class="kv">
+              <div class="kv-label">BIP-125 RBF Bumped Payout</div>
+              <div class="kv-val mono" id="out-rbf-payout">&mdash;</div>
+            </div>
+          </div>
+          <div class="kv-row">
+            <div class="kv">
+              <div class="kv-label">nSequence</div>
+              <div class="kv-val mono" id="out-seq">0xfffffffd (RBF + CLTV)</div>
+            </div>
+            <div class="kv">
+              <div class="kv-label">CPFP Anchor Output</div>
+              <div class="kv-val mono">1,000 sats (holder-controlled)</div>
+            </div>
+          </div>
+          <div class="kv">
+            <div class="kv-label">Ready-to-Run Rust Signer Command (seed read from file, never argv)</div>
+            <pre class="code-box" id="out-cli"></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="sheet" id="sec-checklist">
+      <div class="sheet-head">
+        <h2>4. Milestone #1216 Public Signet Pass Checklist</h2>
+        <span class="pill pill-brand">Pre-Mainnet Gate</span>
+      </div>
+      <div class="sheet-body">
+        <ol class="milestone-list">
+          <li><strong>Self-sovereign BTC shield:</strong> Non-operator funds a fixed-denomination P2WSH vault verified client-side (Ruling 5).</li>
+          <li><strong>Cheap private transfer + 2-state UX:</strong> Plonky3 STARK transfer via batched settlement / Mode 2 Sponsor with honest C4 pending-rotation badge.</li>
+          <li><strong>Cooperative unshield (<code>OP_IF</code>):</strong> Holder + 2-of-3 operators unshield to any chosen external <code>tb1q...</code> / <code>tb1p...</code> address.</li>
+          <li><strong>Live Quorum-Death Exit Drill (<code>OP_ELSE</code>):</strong> Kill operators + batcher, drop local files, recover from seed alone via <code>mastercoin-shielded-exit</code>, broadcast exit + BIP-125 RBF bump, and confirm on Public Signet.</li>
+          <li><strong>Hybrid QSB escape (#1204) + public verifier:</strong> Verify PQ escape vault on Signet and feature all drill txids on <a href="https://signet.mastercoin.org/" target="_blank" rel="noopener noreferrer">signet.mastercoin.org</a>.</li>
+        </ol>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-row">
+      <div>Mastercoin Signet BTC Shield &amp; Exit Lab &middot; Zero external dependencies &middot; Offline safe</div>
+      <div class="footer-links">
+        <a href="https://mempool.space/signet" target="_blank" rel="noopener noreferrer">mempool.space/signet</a>
+        <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/QUORUM-DEATH-EXIT-PROBLEM.md" target="_blank" rel="noopener noreferrer">Quorum-Death Problem</a>
+        <a href="https://github.com/mastercoin-MSC/mastercoin-core/blob/main/doc/mastercoin/design/FORCE-EXIT.md" target="_blank" rel="noopener noreferrer">FORCE-EXIT.md</a>
+      </div>
+    </div>
+  </footer>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
