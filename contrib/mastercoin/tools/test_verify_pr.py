@@ -40,6 +40,12 @@ class TestVerifyPr(unittest.TestCase):
         self.assertEqual(consensus_tier["tier"], "maintainer-only")
         self.assertTrue(consensus_tier["touches_omnicore"])
 
+        for gov_file in ("AGENTS.md", "CONTRIBUTING.md", "SECURITY.md"):
+            gov_tier = verify_pr.classify_pr_tier([gov_file, "contrib/mastercoin/tools/verify_pr.py"])
+            self.assertEqual(gov_tier["tier"], "maintainer-only", f"{gov_file} must never be fast-track")
+            self.assertTrue(gov_tier["touches_governance"])
+            self.assertNotEqual(gov_tier["tier"], "1-of-1-fast-track")
+
     def test_plan_test_suites_selects_matching_node_python_rust_and_cohesion(self) -> None:
         suites = verify_pr.plan_test_suites(
             self.repo_root,
@@ -64,7 +70,7 @@ class TestVerifyPr(unittest.TestCase):
         )
         self.assertFalse(any(label.startswith("Rust crate") for label, _ in no_rust))
 
-    def test_format_verdict_markdown_renders_pass_and_fail(self) -> None:
+    def test_format_verdict_markdown_withholds_pass_as_draft_and_renders_fail(self) -> None:
         report = {
             "ok": True,
             "pr_number": 1215,
@@ -76,7 +82,8 @@ class TestVerifyPr(unittest.TestCase):
             ],
         }
         md = verify_pr.format_verdict_markdown(report)
-        self.assertIn("Community QA verdict: PASS", md)
+        self.assertIn("Community QA verdict: DRAFT", md)
+        self.assertNotIn("Community QA verdict: PASS", md)
         self.assertIn("PR #1215", md)
         self.assertIn("0 changes", md)
 

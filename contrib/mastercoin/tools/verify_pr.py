@@ -38,6 +38,12 @@ CRYPTO_FUND_SAFETY_CRATES = frozenset({
     "mastercoin-badge",
 })
 
+GOVERNANCE_RULE_FILES = frozenset({
+    "AGENTS.md",
+    "CONTRIBUTING.md",
+    "SECURITY.md",
+})
+
 # Path prefix -> (label, command_builder(repo_root))
 NODE_SUITE_MAP: tuple[tuple[str, str, str], ...] = (
     ("sdk/mastercoin-commerce-js/", "Commerce JS SDK", "sdk/mastercoin-commerce-js/test/*.mjs"),
@@ -53,8 +59,9 @@ NODE_SUITE_MAP: tuple[tuple[str, str, str], ...] = (
 
 
 def classify_pr_tier(changed_files: list[str]) -> dict:
-    """Classify merge tier & consensus impact strictly per AGENTS.md Rule 4."""
+    """Classify merge tier & consensus/governance impact strictly per AGENTS.md Rule 4."""
     touches_omnicore = any(p.startswith("src/omnicore/") for p in changed_files)
+    touches_governance = any(p in GOVERNANCE_RULE_FILES for p in changed_files)
     touches_src_non_omni = any(p.startswith("src/") and not p.startswith("src/omnicore/") for p in changed_files)
     touches_depends = any(p.startswith("depends/") for p in changed_files)
     touches_ci = any(p.startswith(".github/") for p in changed_files)
@@ -67,10 +74,13 @@ def classify_pr_tier(changed_files: list[str]) -> dict:
     crypto_crates = sorted(rust_crates & CRYPTO_FUND_SAFETY_CRATES)
 
     reasons: list[str] = []
-    if touches_omnicore:
+    if touches_omnicore or touches_governance:
         tier = "maintainer-only"
         required_verdicts = 2
-        reasons.append("touches src/omnicore/ (L1 consensus / RPC surface — maintainer review required)")
+        if touches_omnicore:
+            reasons.append("touches src/omnicore/ (L1 consensus / RPC surface — maintainer review required)")
+        if touches_governance:
+            reasons.append("touches repo governance/QA rule file(s) (AGENTS.md / CONTRIBUTING.md / SECURITY.md — maintainer review required)")
     elif crypto_crates or touches_src_non_omni or touches_depends or touches_ci:
         tier = "2-of-2"
         required_verdicts = 2
@@ -91,6 +101,7 @@ def classify_pr_tier(changed_files: list[str]) -> dict:
         "tier": tier,
         "required_verdicts": required_verdicts,
         "touches_omnicore": touches_omnicore,
+        "touches_governance": touches_governance,
         "rust_crates": sorted(rust_crates),
         "crypto_crates": crypto_crates,
         "reasons": reasons,
@@ -154,13 +165,17 @@ def plan_test_suites(
 
 
 def format_verdict_markdown(report: dict) -> str:
-    """Format a copy-pasteable GitHub QA verdict comment template."""
+    """Format a copy-pasteable GitHub QA review draft (never pre-fills PASS)."""
     all_ok = all(r["ok"] for r in report["results"])
-    verdict_word = "PASS" if all_ok else "FAIL"
     tier_info = report["tier_info"]
     pr_label = f"PR #{report['pr_number']}" if report.get("pr_number") else "local branch"
+    header = (
+        "**Community QA verdict: DRAFT (automated suites green — replace with PASS or FAIL only after completing the adversarial diff review below)**"
+        if all_ok
+        else "**Community QA verdict: FAIL** — automated suite failure (via `verify_pr.py`)"
+    )
     lines = [
-        f"**Community QA verdict: {verdict_word}** — Human reviewer (via `verify_pr.py`)",
+        header,
         "",
         f"- **Target:** {pr_label} at exact HEAD `{report['head_sha']}`",
         f"- **Tier:** `{tier_info['tier']}` ({'; '.join(tier_info['reasons'])})",
@@ -174,9 +189,9 @@ def format_verdict_markdown(report: dict) -> str:
         lines.append(f"- `{r['label']}` (`{' '.join(r['cmd'])}`): **{status}** ({r['duration_s']:.2f}s)")
     lines.extend([
         "",
-        "### Adversarial Diff Review Checklist (fill in before posting)",
-        "- [ ] Checked untrusted-input bounds, integer overflow / `BigInt` safety, and fail-closed defaults.",
-        "- [ ] Verified negative / replay / tamper test cases actually test the failure paths.",
+        "### Required Adversarial Diff Review (must complete before changing DRAFT -> PASS)",
+        "- [ ] Independently inspected the full diff for untrusted-input bounds, integer overflow / `BigInt` safety, and fail-closed defaults.",
+        "- [ ] Verified negative / replay / tamper test cases (and targeted attack tests for bug fixes) actually exercise the failure paths.",
         "- [ ] Confirmed zero external dependencies, strict CSP / zero `innerHTML` (for `web/`), and zero PII leakage.",
     ])
     return "\n".join(lines)
