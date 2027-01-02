@@ -5,6 +5,7 @@ const ASSETS = [
   "./lookup.html",
   "./styles.css",
   "./app.js",
+  "./commerce.js",
   "./lookup.js",
   "./rollover.js",
   "./manifest.webmanifest",
