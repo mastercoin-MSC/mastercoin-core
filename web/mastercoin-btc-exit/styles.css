@@ -218,6 +218,10 @@ input:focus-visible, select:focus-visible, button:focus-visible, a:focus-visible
 .toggle-btn.active { background: var(--brand-2); color: #f4f9fc; }
 
 .finality-card { padding: 14px 16px; border-radius: var(--radius-md); border: 1px solid var(--line); background: var(--sheet-2); }
+.finality-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 8px; }
+.finality-meta { font-size: 0.78rem; color: var(--muted); }
+.finality-summary { margin: 0 0 6px; }
+.finality-c4 { margin: 0; font-size: 0.82rem; color: var(--muted); }
 .mini-card { padding: 14px; border-radius: var(--radius-md); border: 1px solid var(--line); background: var(--sheet-2); }
 .mini-card h3 { margin: 0 0 6px; font-size: 0.92rem; }
 .mini-card p { margin: 0; font-size: 0.84rem; color: var(--muted); }

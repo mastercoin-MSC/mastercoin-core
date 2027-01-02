@@ -15,15 +15,6 @@ const DEMO_QUORUM = [
   "03f7f9000e0494505748a114879b9b6d4aa7c120ac3ea23bfcfc9ecfc65069026d",
 ];
 
-function escapeHtml(val) {
-  return String(val ?? "")
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#39;");
-}
-
 function fmtSats(n) {
   return `${Number(n).toLocaleString()} sats`;
 }
@@ -55,12 +46,15 @@ function renderAudit(audit) {
     badge.className = `pill ${audit.passed ? "pill-ok" : "pill-err"}`;
   }
   if (list) {
-    list.innerHTML = audit.checks
-      .map(
-        (c) =>
-          `<li class="${c.ok ? "check-ok" : "check-bad"}">${c.ok ? "&#10003;" : "&#10007;"} <strong>${escapeHtml(c.name)}</strong> &mdash; ${escapeHtml(c.detail)}</li>`,
-      )
-      .join("");
+    const items = audit.checks.map((c) => {
+      const li = document.createElement("li");
+      li.className = c.ok ? "check-ok" : "check-bad";
+      const strong = document.createElement("strong");
+      strong.textContent = c.name;
+      li.append(`${c.ok ? "\u2713" : "\u2717"} `, strong, ` \u2014 ${c.detail}`);
+      return li;
+    });
+    list.replaceChildren(...items);
   }
 }
 
@@ -153,15 +147,31 @@ function renderFinality(state) {
   const info = balanceFinalitySummary(state);
   const el = document.getElementById("finality-card");
   if (!el) return;
-  const pillClass = info.tone === "ok" ? "pill-ok" : "pill-warn";
-  el.innerHTML = `
-    <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:8px;">
-      <span class="pill ${pillClass}">${escapeHtml(info.badge)}</span>
-      <span class="mono" style="font-size:0.78rem;color:var(--muted);">Exit without operators: ${info.exitWithoutOperators ? "YES" : "NOT YET"}</span>
-    </div>
-    <p style="margin:0 0 6px;">${escapeHtml(info.summary)}</p>
-    <p style="margin:0;font-size:0.82rem;color:var(--muted);"><strong>C4 status:</strong> ${escapeHtml(info.c4Exposure)}</p>
-  `;
+
+  const head = document.createElement("div");
+  head.className = "finality-head";
+
+  const pill = document.createElement("span");
+  pill.className = `pill ${info.tone === "ok" ? "pill-ok" : "pill-warn"}`;
+  pill.textContent = info.badge;
+
+  const meta = document.createElement("span");
+  meta.className = "mono finality-meta";
+  meta.textContent = `Exit without operators: ${info.exitWithoutOperators ? "YES" : "NOT YET"}`;
+
+  head.append(pill, meta);
+
+  const summary = document.createElement("p");
+  summary.className = "finality-summary";
+  summary.textContent = info.summary;
+
+  const c4 = document.createElement("p");
+  c4.className = "finality-c4";
+  const c4Label = document.createElement("strong");
+  c4Label.textContent = "C4 status:";
+  c4.append(c4Label, ` ${info.c4Exposure}`);
+
+  el.replaceChildren(head, summary, c4);
   document.getElementById("btn-state-pending")?.classList.toggle("active", state !== "vault_backed");
   document.getElementById("btn-state-vault")?.classList.toggle("active", state === "vault_backed");
 }

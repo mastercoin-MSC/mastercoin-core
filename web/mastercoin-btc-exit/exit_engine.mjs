@@ -14,6 +14,25 @@ export const EXIT_TX_MAX_VSIZE_VB = 267;
 export const CPFP_ANCHOR_SATS = 1_000;
 export const MIN_PAYOUT_SATS = 5_460;
 export const EXIT_SEQUENCE = 0xfffffffd;
+export const ALLOWED_REHEARSAL_NETWORKS = Object.freeze(["signet", "testnet", "regtest"]);
+
+export function normalizeRehearsalNetwork(network) {
+  if (typeof network !== "string") {
+    throw new Error(
+      `Unsupported network: expected one of ${ALLOWED_REHEARSAL_NETWORKS.join(", ")} (mainnet is strictly forbidden).`,
+    );
+  }
+  const normalized = network.trim().toLowerCase();
+  if (normalized === "mainnet" || normalized === "main" || normalized === "bitcoin") {
+    throw new Error("Mainnet is strictly forbidden in this Signet rehearsal lab.");
+  }
+  if (!ALLOWED_REHEARSAL_NETWORKS.includes(normalized)) {
+    throw new Error(
+      `Unsupported network '${network}': only ${ALLOWED_REHEARSAL_NETWORKS.join(", ")} are permitted.`,
+    );
+  }
+  return normalized;
+}
 
 const DOMAIN_HOLDER_SECRET = "Mastercoin:ForceExit:SeedRecovery:HolderSecret:v1";
 const DOMAIN_EXIT_PREIMAGE = "Mastercoin:ForceExit:SeedRecovery:ExitPreimage:v1";
@@ -390,11 +409,14 @@ export function encodeP2wshAddress(wshBytes, hrp = "tb") {
 }
 
 export function validateDestinationAddress(rawAddress, network = "signet") {
+  let normalizedNetwork;
+  try {
+    normalizedNetwork = normalizeRehearsalNetwork(network);
+  } catch (err) {
+    return { valid: false, reason: err.message };
+  }
   const addr = String(rawAddress || "").trim();
   if (!addr) return { valid: false, reason: "Enter a destination Signet Bitcoin address." };
-  if (network === "mainnet") {
-    return { valid: false, reason: "Mainnet mode is disabled in this Signet rehearsal lab." };
-  }
   const lower = addr.toLowerCase();
   if (lower.startsWith("bc1") || /^[13]/.test(addr)) {
     return {
@@ -405,14 +427,14 @@ export function validateDestinationAddress(rawAddress, network = "signet") {
   if (addr !== lower && addr !== addr.toUpperCase()) {
     return { valid: false, reason: "Mixed-case Bech32/Bech32m address is invalid." };
   }
-  const expectedHrp = network === "regtest" ? "bcrt" : "tb";
+  const expectedHrp = normalizedNetwork === "regtest" ? "bcrt" : "tb";
   const sep = lower.lastIndexOf("1");
   if (sep < 1 || sep + 7 > lower.length) {
     return { valid: false, reason: "Address must be a valid Bech32/Bech32m address." };
   }
   const hrp = lower.slice(0, sep);
   if (hrp !== expectedHrp) {
-    return { valid: false, reason: `Expected HRP '${expectedHrp}' for ${network}, got '${hrp}'.` };
+    return { valid: false, reason: `Expected HRP '${expectedHrp}' for ${normalizedNetwork}, got '${hrp}'.` };
   }
   const data = [];
   for (let i = sep + 1; i < lower.length; i++) {
@@ -645,9 +667,7 @@ export function buildRehearsalVault({
   fundingHeight = 337_812,
   cltvDelayBlocks = SIGNET_REHEARSAL_CLTV_DELAY,
 }) {
-  if (network === "mainnet") {
-    throw new Error("Mainnet is strictly forbidden in this Signet rehearsal lab.");
-  }
+  const normalizedNetwork = normalizeRehearsalNetwork(network);
   if (!DENOMINATIONS_SATS.includes(denominationSats)) {
     throw new Error(`Denomination must be one of ${DENOMINATIONS_SATS.join(", ")} sats`);
   }
@@ -667,11 +687,11 @@ export function buildRehearsalVault({
     exitPreimageHash,
   });
   const wsh = sha256(witnessScript);
-  const hrp = network === "regtest" ? "bcrt" : "tb";
+  const hrp = normalizedNetwork === "regtest" ? "bcrt" : "tb";
   const p2wshAddress = encodeP2wshAddress(wsh, hrp);
   const audit = auditVaultScript(witnessScript);
   return {
-    network,
+    network: normalizedNetwork,
     index,
     denominationSats,
     fundingHeight,
@@ -789,11 +809,12 @@ export function formatCliCommand({
   rbfFeeRate,
   cltvDelayBlocks = SIGNET_REHEARSAL_CLTV_DELAY,
 }) {
+  const normalizedNetwork = normalizeRehearsalNetwork(network);
   const safeQuorum = quorumHexList.join(",");
   const rbfFlag = rbfFeeRate > feeRate ? ` --rbf-fee-rate ${rbfFeeRate}` : "";
   return [
     `mastercoin-shielded-exit exit-recover \\`,
-    `  --network ${network} \\`,
+    `  --network ${normalizedNetwork} \\`,
     `  --seed-file ./my-signet-seed.hex \\`,
     `  --quorum ${safeQuorum} \\`,
     `  --utxos-file ./signet-vault-utxos.json \\`,

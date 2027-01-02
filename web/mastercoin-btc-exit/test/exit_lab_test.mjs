@@ -9,7 +9,9 @@ import {
   auditVaultScript,
   balanceFinalitySummary,
   buildRehearsalVault,
+  formatCliCommand,
   hexToBytes,
+  normalizeRehearsalNetwork,
   planRbfBump,
   planUnilateralExit,
   validateDestinationAddress,
@@ -85,21 +87,111 @@ test("destination address validator accepts arbitrary tb1q/tb1p and rejects main
   assert.equal(okP2wsh.valid, true);
   assert.equal(okP2wsh.kind, "P2WSH");
 
-  // Mainnet addresses strictly refused on Signet.
+  // Official BIP-350 testnet/signet witness-v1 Taproot (Bech32m) address vector.
+  const taprootAddr = "tb1pqqqqp399et2xygdj5xreqhjjvcmzhxw4aywxecjdzew6hylgvsesf3hn0c";
+  const okP2tr = validateDestinationAddress(taprootAddr, "signet");
+  assert.equal(okP2tr.valid, true);
+  assert.equal(okP2tr.kind, "P2TR (Taproot)");
+  assert.equal(okP2tr.hrp, "tb");
+  assert.equal(okP2tr.programLen, 32);
+
+  // Unilateral exit planner accepts a real tb1p Taproot destination.
+  const taprootExit = planUnilateralExit({
+    denominationSats: 10_000,
+    feeRateSatPerVb: 1,
+    destinationAddress: taprootAddr,
+    network: "signet",
+    cltvHeight: 337_818,
+  });
+  assert.equal(taprootExit.destinationAddress, taprootAddr);
+  assert.equal(taprootExit.destinationKind, "P2TR (Taproot)");
+
+  // Corrupted Bech32m checksum on tb1p address must fail closed.
+  const badTaproot = "tb1pqqqqp399et2xygdj5xreqhjjvcmzhxw4aywxecjdzew6hylgvsesf3hn0d";
+  assert.equal(validateDestinationAddress(badTaproot, "signet").valid, false);
+
+  // Mainnet addresses (including bc1p Taproot) strictly refused on Signet.
   assert.equal(validateDestinationAddress("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", "signet").valid, false);
+  assert.equal(
+    validateDestinationAddress("bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0", "signet").valid,
+    false,
+  );
   assert.equal(validateDestinationAddress("1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P", "signet").valid, false);
   assert.equal(validateDestinationAddress("3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy", "signet").valid, false);
+});
 
-  // Mainnet mode strictly refused.
-  assert.throws(
-    () =>
-      buildRehearsalVault({
-        network: "mainnet",
-        seedHex: GOLDEN.seedHex,
-        operatorPubkeysHex: GOLDEN.quorum,
-      }),
-    /Mainnet is strictly forbidden/,
-  );
+test("network allowlist fails closed on mainnet case variants and unknown or empty networks", () => {
+  assert.equal(normalizeRehearsalNetwork("signet"), "signet");
+  assert.equal(normalizeRehearsalNetwork("Signet"), "signet");
+  assert.equal(normalizeRehearsalNetwork("testnet"), "testnet");
+  assert.equal(normalizeRehearsalNetwork("regtest"), "regtest");
+
+  const regtestVault = buildRehearsalVault({
+    network: "regtest",
+    seedHex: GOLDEN.seedHex,
+    operatorPubkeysHex: GOLDEN.quorum,
+  });
+  assert.equal(regtestVault.network, "regtest");
+  assert.match(regtestVault.p2wshAddress, /^bcrt1q/);
+
+  const forbiddenMainnets = ["mainnet", "Mainnet", "MAINNET", " main ", "Bitcoin"];
+  for (const net of forbiddenMainnets) {
+    assert.throws(() => normalizeRehearsalNetwork(net), /Mainnet is strictly forbidden/);
+    assert.equal(
+      validateDestinationAddress("tb1qdf3mjfsy9z2rjdn3p3szrcfwjg5w2k3ctxjxst", net).valid,
+      false,
+    );
+    assert.throws(
+      () =>
+        buildRehearsalVault({
+          network: net,
+          seedHex: GOLDEN.seedHex,
+          operatorPubkeysHex: GOLDEN.quorum,
+        }),
+      /Mainnet is strictly forbidden/,
+    );
+    assert.throws(
+      () =>
+        formatCliCommand({
+          network: net,
+          quorumHexList: GOLDEN.quorum,
+          destinationAddress: "tb1qdf3mjfsy9z2rjdn3p3szrcfwjg5w2k3ctxjxst",
+          atHeight: 337_818,
+          feeRate: 1,
+          rbfFeeRate: 4,
+        }),
+      /Mainnet is strictly forbidden/,
+    );
+  }
+
+  const forbiddenUnknowns = ["unknown", "", "   ", "devnet", "signet-bad", null, 42];
+  for (const net of forbiddenUnknowns) {
+    assert.throws(() => normalizeRehearsalNetwork(net), /Unsupported network/);
+    assert.equal(
+      validateDestinationAddress("tb1qdf3mjfsy9z2rjdn3p3szrcfwjg5w2k3ctxjxst", net).valid,
+      false,
+    );
+    assert.throws(
+      () =>
+        buildRehearsalVault({
+          network: net,
+          seedHex: GOLDEN.seedHex,
+          operatorPubkeysHex: GOLDEN.quorum,
+        }),
+      /Unsupported network/,
+    );
+    assert.throws(
+      () =>
+        planUnilateralExit({
+          denominationSats: 10_000,
+          feeRateSatPerVb: 1,
+          destinationAddress: "tb1qdf3mjfsy9z2rjdn3p3szrcfwjg5w2k3ctxjxst",
+          network: net,
+          cltvHeight: 337_818,
+        }),
+      /Unsupported network/,
+    );
+  }
 });
 
 test("unilateral exit, BIP-125 RBF bump, and payout floor enforcement", () => {
@@ -159,7 +251,7 @@ test("honest 2-state balance finality summary distinguishes pending rotation vs 
   assert.match(backed.badge, /Sovereign Exit Ready/);
 });
 
-test("strict CSP, zero external CDNs, Sapphire Teal tokens, and XSS escaping", () => {
+test("strict CSP, zero external CDNs, Sapphire Teal tokens, and safe DOM rendering", () => {
   const html = fs.readFileSync(path.join(root, "index.html"), "utf8");
   const css = fs.readFileSync(path.join(root, "styles.css"), "utf8");
   const js = fs.readFileSync(path.join(root, "app.js"), "utf8");
@@ -167,8 +259,16 @@ test("strict CSP, zero external CDNs, Sapphire Teal tokens, and XSS escaping", (
   assert.match(html, /Content-Security-Policy/);
   assert.match(html, /default-src 'self'; script-src 'self'; style-src 'self'/);
   assert.doesNotMatch(html, /fonts\.googleapis|unpkg\.com|jsdelivr\.net|cdnjs|unsafe-inline/);
+  assert.doesNotMatch(html, /\bstyle\s*=/i);
+  assert.doesNotMatch(js, /\bstyle\s*=/i);
+  assert.doesNotMatch(js, /\.(?:innerHTML|outerHTML)\b|insertAdjacentHTML\b/);
+  assert.match(js, /document\.createElement/);
+  assert.match(js, /\.textContent\s*=/);
   assert.match(css, /--brand:\s*#063b52/i);
   assert.match(css, /--brand-2:\s*#0066ac/i);
   assert.match(css, /\[data-theme="dark"\]/);
-  assert.match(js, /function escapeHtml/);
+  assert.match(css, /\.finality-head\b/);
+  assert.match(css, /\.finality-meta\b/);
+  assert.match(css, /\.finality-summary\b/);
+  assert.match(css, /\.finality-c4\b/);
 });
