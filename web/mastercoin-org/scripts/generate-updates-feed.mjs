@@ -64,7 +64,7 @@ export function readIssues(updatesDir = UPDATES_DIR) {
       return value;
     };
     const title = required(/<h1>([^<]*)<\/h1>/, "h1 headline");
-    const date = required(/<p class="updates-byline">[^<]*<time datetime="([^"]+)">/, "byline date");
+    const date = required(/<p class="updates-byline">[^<]*(?:<a\b[^>]*>)?<time datetime="([^"]+)">/, "byline date");
     const summary = required(/<meta name="description" content="([^"]*)">/, "summary");
     if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})$/.test(date) || Number.isNaN(Date.parse(date))) {
       throw new Error(file + ": invalid date " + date);
@@ -73,7 +73,7 @@ export function readIssues(updatesDir = UPDATES_DIR) {
     if (new Date(day + "T00:00:00Z").toISOString().slice(0, 10) !== day) {
       throw new Error(file + ": invalid date " + date);
     }
-    const byline = required(/<p class="updates-byline">([^<]*)<time/, "byline category");
+    const byline = required(/<p class="updates-byline">([^<]*)(?:<a\b[^>]*>)?<time/, "byline category");
     const category = byline.split("·")[0].trim();
     if (!["Post", "Announcement", "Release notes"].includes(category)) {
       throw new Error(file + ": unknown category " + category);

@@ -6,6 +6,7 @@
 .updates li + li { margin-top: 12px; }
 .updates section { margin-top: 40px; }
 .updates h2 { font-size: clamp(1.5rem, 3vw, 2rem); margin-bottom: 18px; }
+.updates h2 a, .updates h3 a { color: inherit; text-decoration: none; }
 .updates a, .updates-footer a { color: var(--copper); text-decoration: underline; text-underline-offset: 3px; }
 .updates .updates-byline { color: var(--muted); font-size: .92rem; margin-bottom: 32px; }
 .video-embed { margin: 0 0 32px; }
