@@ -1413,6 +1413,77 @@ mod tests {
     }
 
     #[test]
+    fn load_escrow_rejects_opposite_parity_role_key_collision() {
+        use mastercoin_wire::address::Address as WAddress;
+        const N_BE: [u8; 32] = [
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xFF, 0xFE, 0xBA, 0xAE, 0xDC, 0xE6, 0xAF, 0x48, 0xA0, 0x3B, 0xBF, 0xD2, 0x5E, 0x8C,
+            0xD0, 0x36, 0x41, 0x41,
+        ];
+        let mut d1 = [0u8; 32];
+        d1[31] = 1;
+        let mut d_neg = N_BE;
+        d_neg[31] -= 1;
+        let net = Network::Regtest;
+        let k_pos = SecretKey::from_bytes(d1, net).unwrap();
+        let k_neg = SecretKey::from_bytes(d_neg, net).unwrap();
+        let other = {
+            let mut b = [0u8; 32];
+            b[31] = 11;
+            SecretKey::from_bytes(b, net).unwrap()
+        };
+        let addr_other = WAddress::p2pkh_from_pubkey(&other.compressed_pubkey(), net).encode();
+        let addr_pos = WAddress::p2pkh_from_pubkey(&k_pos.compressed_pubkey(), net).encode();
+
+        let dir = std::env::temp_dir().join(format!(
+            "mastercoin_home_escrow_parity_test_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for (label, h_pk, c_pk, a_pk) in [
+            (
+                "contractor_arbiter",
+                other.compressed_pubkey(),
+                k_pos.compressed_pubkey(),
+                k_neg.compressed_pubkey(),
+            ),
+            (
+                "homeowner_arbiter",
+                k_pos.compressed_pubkey(),
+                other.compressed_pubkey(),
+                k_neg.compressed_pubkey(),
+            ),
+            (
+                "homeowner_contractor",
+                k_pos.compressed_pubkey(),
+                k_neg.compressed_pubkey(),
+                other.compressed_pubkey(),
+            ),
+        ] {
+            let json = format!(
+                "{{\"v\":1,\"network\":\"regtest\",\"escrow_id\":\"{}\",\"homeowner_pubkey\":\"{}\",\"contractor_pubkey\":\"{}\",\"arbiter_pubkey\":\"{}\",\"homeowner_address\":\"{}\",\"contractor_address\":\"{}\",\"redeem_script_hex\":\"00\",\"p2sh_address\":\"{}\",\"amount_sats\":100000,\"refund_locktime\":500000,\"funding\":null,\"state\":\"created\",\"settlement\":null,\"job_digest\":\"{}\",\"arbiter_surety\":null,\"arbiter_surety_profile\":null,\"arbiter_revocations\":[]}}",
+                "11".repeat(32),
+                hex::encode(&h_pk),
+                hex::encode(&c_pk),
+                hex::encode(&a_pk),
+                addr_other,
+                addr_pos,
+                addr_other,
+                "07".repeat(32),
+            );
+            let path = dir.join(format!("{label}.json"));
+            std::fs::write(&path, json).unwrap();
+            let err = load_escrow(&path.to_string_lossy()).unwrap_err();
+            assert!(
+                err.contains("role key collision"),
+                "{label}: expected role key collision, got {err}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn verify_surety_honors_stored_revocations_and_records_new_ones() {
         use mastercoin_wire::address::Address as WAddress;
         let dir = std::env::temp_dir().join(format!(

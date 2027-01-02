@@ -9,7 +9,8 @@
 //! Does not change `flow.rs` (Omni SimpleSend escrow) behaviour.
 
 use mastercoin_channel_escrow::{
-    verify_arbiter_eligible, ArbiterRegistry, ArbiterRevocation, ArbiterRevocationStatus, ArbiterSuretyProfile,
+    taproot::distinct_role_keys, verify_arbiter_eligible, ArbiterRegistry, ArbiterRevocation,
+    ArbiterRevocationStatus, ArbiterSuretyProfile,
 };
 use mastercoin_tx::builder::{SpendingKind, UtxoInput};
 use mastercoin_tx::crypto::{verify_bip340_schnorr, verify_ecdsa_der, verify_ecdsa_der_sec1, SecretKey};
@@ -207,6 +208,12 @@ impl BtcEscrowTerms {
         }
         ensure_address_network(&self.homeowner_address, self.network)?;
         ensure_address_network(&self.contractor_address, self.network)?;
+        distinct_role_keys(
+            &self.homeowner_pubkey,
+            &self.contractor_pubkey,
+            &self.arbiter_pubkey,
+        )
+        .map_err(|e| e.to_string())?;
         let escrow_script = self.topology().to_escrow_script(self.network)?;
         if self.homeowner_address.script_pubkey() == escrow_script.script_pubkey
             || self.contractor_address.script_pubkey() == escrow_script.script_pubkey
@@ -1747,6 +1754,148 @@ mod tests {
         assert!(ensure_btc_escrow_network(Network::Mainnet).is_err());
         assert!(ensure_btc_escrow_network(Network::Testnet).is_ok());
         assert!(ensure_btc_escrow_network(Network::Regtest).is_ok());
+    }
+
+    #[test]
+    fn mb157_p1_opposite_parity_role_key_collision_is_rejected() {
+        const N_BE: [u8; 32] = [
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xFF, 0xFE, 0xBA, 0xAE, 0xDC, 0xE6, 0xAF, 0x48, 0xA0, 0x3B, 0xBF, 0xD2, 0x5E, 0x8C,
+            0xD0, 0x36, 0x41, 0x41,
+        ];
+        let mut d1 = [0u8; 32];
+        d1[31] = 1;
+        let mut d_neg = N_BE;
+        d_neg[31] -= 1; // n - 1
+        let net = Network::Regtest;
+        let homeowner = key(11, net);
+        let contractor = SecretKey::from_bytes(d1, net).unwrap();
+        let arbiter_same_holder = SecretKey::from_bytes(d_neg, net).unwrap();
+        let insurer = key(44, net);
+        assert_ne!(
+            contractor.compressed_pubkey(),
+            arbiter_same_holder.compressed_pubkey()
+        );
+        assert_eq!(
+            contractor.compressed_pubkey()[1..],
+            arbiter_same_holder.compressed_pubkey()[1..]
+        );
+        let now = 1_700_000_000u64;
+        let profile = issue_profile(
+            &arbiter_same_holder,
+            &insurer,
+            0,
+            1_000_000,
+            None,
+            [9u8; 32],
+            now - 10,
+            now + 10_000,
+        )
+        .unwrap();
+        let terms = BtcEscrowTerms {
+            network: net,
+            homeowner_pubkey: homeowner.compressed_pubkey(),
+            contractor_pubkey: contractor.compressed_pubkey(),
+            arbiter_pubkey: arbiter_same_holder.compressed_pubkey(),
+            homeowner_address: Address::p2pkh_from_pubkey(&homeowner.compressed_pubkey(), net),
+            contractor_address: Address::p2pkh_from_pubkey(&contractor.compressed_pubkey(), net),
+            amount_sats: 100_000,
+            refund_locktime: 500_000,
+            job_digest: [7u8; 32],
+        };
+        assert!(
+            create_btc_escrow(terms.clone()).is_err(),
+            "opposite-parity contractor/arbiter keys accepted by create_btc_escrow"
+        );
+        assert!(
+            create_btc_escrow_with_surety(
+                terms,
+                profile.clone(),
+                &[insurer.compressed_pubkey()],
+                &[],
+                now,
+                0,
+            )
+            .is_err(),
+            "opposite-parity contractor/arbiter keys accepted by create_btc_escrow_with_surety"
+        );
+
+        // Homeowner / arbiter opposite-parity collision.
+        let distinct_contractor = key(22, net);
+        let ha_terms = BtcEscrowTerms {
+            network: net,
+            homeowner_pubkey: contractor.compressed_pubkey(),
+            contractor_pubkey: distinct_contractor.compressed_pubkey(),
+            arbiter_pubkey: arbiter_same_holder.compressed_pubkey(),
+            homeowner_address: Address::p2pkh_from_pubkey(&contractor.compressed_pubkey(), net),
+            contractor_address: Address::p2pkh_from_pubkey(
+                &distinct_contractor.compressed_pubkey(),
+                net,
+            ),
+            amount_sats: 100_000,
+            refund_locktime: 500_000,
+            job_digest: [7u8; 32],
+        };
+        assert!(
+            create_btc_escrow(ha_terms.clone()).is_err(),
+            "opposite-parity homeowner/arbiter keys accepted by create_btc_escrow"
+        );
+        assert!(
+            create_btc_escrow_with_surety(
+                ha_terms,
+                profile,
+                &[insurer.compressed_pubkey()],
+                &[],
+                now,
+                0,
+            )
+            .is_err(),
+            "opposite-parity homeowner/arbiter keys accepted by create_btc_escrow_with_surety"
+        );
+
+        // Homeowner / contractor opposite-parity collision.
+        let distinct_arbiter = key(33, net);
+        let hc_profile = issue_profile(
+            &distinct_arbiter,
+            &insurer,
+            0,
+            1_000_000,
+            None,
+            [9u8; 32],
+            now - 10,
+            now + 10_000,
+        )
+        .unwrap();
+        let hc_terms = BtcEscrowTerms {
+            network: net,
+            homeowner_pubkey: contractor.compressed_pubkey(),
+            contractor_pubkey: arbiter_same_holder.compressed_pubkey(),
+            arbiter_pubkey: distinct_arbiter.compressed_pubkey(),
+            homeowner_address: Address::p2pkh_from_pubkey(&contractor.compressed_pubkey(), net),
+            contractor_address: Address::p2pkh_from_pubkey(
+                &arbiter_same_holder.compressed_pubkey(),
+                net,
+            ),
+            amount_sats: 100_000,
+            refund_locktime: 500_000,
+            job_digest: [7u8; 32],
+        };
+        assert!(
+            create_btc_escrow(hc_terms.clone()).is_err(),
+            "opposite-parity homeowner/contractor keys accepted by create_btc_escrow"
+        );
+        assert!(
+            create_btc_escrow_with_surety(
+                hc_terms,
+                hc_profile,
+                &[insurer.compressed_pubkey()],
+                &[],
+                now,
+                0,
+            )
+            .is_err(),
+            "opposite-parity homeowner/contractor keys accepted by create_btc_escrow_with_surety"
+        );
     }
 
     #[test]
